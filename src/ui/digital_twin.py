@@ -221,7 +221,12 @@ def render_digital_twin_map(height=650, key_suffix=""):
 
     # 1. 准备序列化数据 (带 ?v={mtime} 缓存穿透查询串)
     b_data_json = f"'{_versioned_static_url('buildings.geojson')}'" if show_buildings else "null"
-    shadow_data_json = f"'{_versioned_static_url('building_shadows.geojson')}'" if (show_buildings and show_lighting) else "null"
+    has_static_shadows = (Path(STATIC_DIR) / "building_shadows.geojson").exists()
+    shadow_data_json = (
+        f"'{_versioned_static_url('building_shadows.geojson')}'"
+        if (show_buildings and show_lighting and has_static_shadows)
+        else "null"
+    )
     bound_data_json = json.dumps(load_map_data(str(GIS_FILES["boundary"]))) if show_boundary else "null"
     plots_data_json = json.dumps(load_map_data(str(GIS_FILES["plots"]))) if show_plots else "null"
     poi_data_json = _load_poi_json() if show_poi else "null"

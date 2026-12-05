@@ -22,7 +22,7 @@ LAYERS = {
     "water": STATIC_DIR / "water.geojson",
     "roads": STATIC_DIR / "road_clipped.geojson",
     "rails": STATIC_DIR / "rail_clipped.geojson",
-    "buildings": STATIC_DIR / "buildings.geojson",
+    "buildings": GIS_DIR / "Building_Footprints.geojson",
     "landuse": GIS_DIR / "landuse_clipped.geojson",
     "key_plots": GIS_DIR / "Key_Plots_District.json",
     "protected": STATIC_DIR / "protected_buildings.geojson",

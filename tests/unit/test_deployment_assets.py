@@ -21,9 +21,16 @@ def test_deployment_assets_exclude_static_atlas():
     assert all(not asset.startswith("static/atlas_enhanced/") for asset in all_assets)
 
 
-def test_heavy_atlas_assets_are_not_tracked_for_deployment():
+def test_heavy_atlas_and_duplicate_static_gis_are_not_tracked():
     result = subprocess.run(
-        ["git", "ls-files", "static/atlas", "static/atlas_enhanced"],
+        [
+            "git",
+            "ls-files",
+            "static/atlas",
+            "static/atlas_enhanced",
+            "static/buildings.geojson",
+            "static/building_shadows.geojson",
+        ],
         capture_output=True,
         text=True,
         check=True,
@@ -33,8 +40,10 @@ def test_heavy_atlas_assets_are_not_tracked_for_deployment():
 
 
 def test_prefetch_assets_include_default_3d_map_assets_only():
-    assert "static/buildings.geojson" in PREFETCH_ASSETS
-    assert "static/building_shadows.geojson" in PREFETCH_ASSETS
+    assert "static/landuse.geojson" in PREFETCH_ASSETS
+    assert "static/road_clipped.geojson" in PREFETCH_ASSETS
+    assert "static/buildings.geojson" not in PREFETCH_ASSETS
+    assert "static/building_shadows.geojson" not in PREFETCH_ASSETS
     assert "static/atlas/项目汇报.pptx" not in PREFETCH_ASSETS
     assert all(not asset.startswith("static/atlas/") for asset in PREFETCH_ASSETS)
 
@@ -43,7 +52,7 @@ def test_prefetch_script_uses_idle_callback_and_static_urls():
     script = build_prefetch_script()
     assert "requestIdleCallback" in script
     assert 'fetch(url, { cache: "force-cache" })' in script
-    assert "/app/static/buildings.geojson" in script
+    assert "/app/static/landuse.geojson" in script
     assert "static/atlas" not in script
 
 

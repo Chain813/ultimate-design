@@ -72,11 +72,10 @@ def sync_building_landuse():
     print(f"  🟣 Historical/Protected buildings: {n_hist}")
     print(f"  ⬜ Normal buildings: {n_normal}")
 
-    # 6. Save to both locations
+    # 6. Save to canonical GIS file
     print("\n💾 Saving updated GeoJSON...")
     buildings.to_file("data/gis/Building_Footprints.geojson", driver='GeoJSON')
-    buildings.to_file("static/buildings.geojson", driver='GeoJSON')
-    print("✅ Done! Both data and static files synchronized.")
+    print("✅ Done! Canonical building footprints updated.")
 
 if __name__ == "__main__":
     sync_building_landuse()

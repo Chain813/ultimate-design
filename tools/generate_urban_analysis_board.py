@@ -52,7 +52,10 @@ def load_layers():
     roads = gpd.read_file(STATIC_DIR / "road_clipped.geojson").to_crs(epsg=3857)
     rails = gpd.read_file(STATIC_DIR / "rail_clipped.geojson").to_crs(epsg=3857)
     water = gpd.read_file(STATIC_DIR / "water.geojson").to_crs(epsg=3857)
-    buildings = gpd.read_file(STATIC_DIR / "buildings.geojson").to_crs(epsg=3857)
+    buildings_path = GIS_DIR / "Building_Footprints.geojson"
+    if not buildings_path.exists():
+        buildings_path = STATIC_DIR / "buildings.geojson"
+    buildings = gpd.read_file(buildings_path).to_crs(epsg=3857)
     landuse = gpd.read_file(GIS_DIR / "landuse_clipped.geojson").to_crs(epsg=3857)
     key_plots = gpd.read_file(GIS_DIR / "Key_Plots_District.json").to_crs(epsg=3857)
     return {

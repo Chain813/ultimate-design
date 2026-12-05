@@ -684,7 +684,7 @@ def render_page() -> None:
     SPATIAL_DATA = {
         "boundary": {"path": GIS_FILES.get("boundary", ROOT / "data/gis/Boundary_Scope.geojson"), "label": "🔲 研究边界", "default_weight": 1.0},
         "roads": {"path": GIS_FILES.get("roads", ROOT / "static/road_clipped.geojson"), "label": "🛣️ 道路网络", "default_weight": 0.9},
-        "buildings": {"path": GIS_FILES.get("buildings", ROOT / "static/buildings.geojson"), "label": "🏢 建筑轮廓", "default_weight": 0.8},
+        "buildings": {"path": GIS_FILES.get("buildings", ROOT / "data/gis/Building_Footprints.geojson"), "label": "🏢 建筑轮廓", "default_weight": 0.8},
         "plots": {"path": GIS_FILES.get("plots", ROOT / "data/gis/Key_Plots_District.json"), "label": "✴️ 重点地块", "default_weight": 1.0},
         "landuse": {"path": GIS_FILES.get("landuse", ROOT / "data/gis/landuse_clipped.geojson"), "label": "🗺️ 用地类型", "default_weight": 0.6},
     }
