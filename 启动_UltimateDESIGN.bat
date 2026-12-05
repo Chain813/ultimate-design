@@ -1,26 +1,28 @@
 @echo off
-title UltimateDESIGN Æô¶¯Æ÷
+chcp 65001 >nul
+title UltimateDESIGN å¯åŠ¨å™¨
 color 0A
 
 echo ===================================================
 echo.
-echo      UltimateDESIGN ³ÇÊÐÉè¼ÆÓëÎ¢¸üÐÂ¸¨ÖúÆ½Ì¨
-echo      ÕýÔÚ³õÊ¼»¯±ãÐ¯Ê½ÔËÐÐ»·¾³£¬ÇëÉÔºò...
+echo      UltimateDESIGN åŸŽå¸‚è®¾è®¡ä¸Žå¾®æ›´æ–°è¾…åŠ©å¹³å°
+echo      æ­£åœ¨åˆå§‹åŒ–ä¾¿æºå¼è¿è¡ŒçŽ¯å¢ƒï¼Œè¯·ç¨å€™...
 echo.
 echo ===================================================
 
 set PYTHONNOUSERSITE=1
+set PYTHONUTF8=1
 set WINPYTHON_DIR=%~dp0WinPython
 
 if not exist "%WINPYTHON_DIR%\python\python.exe" (
-    echo [´íÎó] Î´ÕÒµ½±ãÐ¯Ê½ Python »·¾³£¡
-    echo ÊÇ·ñÒÑ½« WinPython ½âÑ¹ÖÁ´ËÄ¿Â¼£¿
+    echo [é”™è¯¯] æœªæ‰¾åˆ°ä¾¿æºå¼ Python çŽ¯å¢ƒï¼
+    echo æ˜¯å¦å·²å°† WinPython è§£åŽ‹è‡³æ­¤ç›®å½•ï¼Ÿ
     pause
     exit /b 1
 )
 
 set PATH=%WINPYTHON_DIR%\python;%WINPYTHON_DIR%\python\Scripts;%PATH%
 
-echo [INFO] »·¾³¼ÓÔØ³É¹¦£¡ÕýÔÚÆô¶¯ºËÐÄÒýÇæ...
+echo [INFO] çŽ¯å¢ƒåŠ è½½æˆåŠŸï¼æ­£åœ¨å¯åŠ¨æ ¸å¿ƒå¼•æ“Ž...
 "%WINPYTHON_DIR%\python\python.exe" -m streamlit run app.py
 pause
