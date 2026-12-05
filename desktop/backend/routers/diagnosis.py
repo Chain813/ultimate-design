@@ -174,12 +174,21 @@ def get_geojson_layer(layer: str) -> dict[str, Any]:
 
 @router.get("/fused-plots")
 def get_fused_plots() -> dict[str, Any]:
-    """Return multi-source fused plot table and GeoJSON FeatureCollection."""
+    """Return multi-source fused plot table, GeoJSON, parametric massing, boundary, and project viewport."""
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
     engine = get_spatial_engine_v2()
     plots = engine.build_fused_plots_table()
     geojson = engine.get_fused_plots_geojson()
+    viewport = engine.get_project_viewport()
+    try:
+        boundary_geojson = engine.get_layer_geojson("boundary")
+    except Exception:
+        boundary_geojson = {"type": "FeatureCollection", "features": []}
+    try:
+        massing_geojson = engine.generate_parametric_massing_geojson()
+    except Exception:
+        massing_geojson = {"type": "FeatureCollection", "features": []}
     target_plot = load_stage_output("04", "target_plot", None)
 
     return {
@@ -188,8 +197,109 @@ def get_fused_plots() -> dict[str, Any]:
         "count": len(plots) if isinstance(plots, list) else 0,
         "plots": plots,
         "geojson": geojson,
+        "viewport": viewport,
+        "boundary_geojson": boundary_geojson,
+        "massing": massing_geojson,
         "target_plot": target_plot,
     }
+
+
+@router.get("/plots/massing")
+def get_plots_parametric_massing() -> dict[str, Any]:
+    """Return all plots enriched with parametric massing schemes and stepped podium/tower GeoJSON."""
+    from src.core.spatial_engine_v2 import GB_LANDUSE_CATALOG, get_spatial_engine_v2
+
+    engine = get_spatial_engine_v2()
+    plots = engine.build_fused_plots_table()
+    massing = engine.generate_parametric_massing_geojson()
+    viewport = engine.get_project_viewport()
+    return {
+        "status": "ok",
+        "active_project_id": get_active_project_id(),
+        "plots": plots,
+        "massing": massing,
+        "viewport": viewport,
+        "landuse_catalog": GB_LANDUSE_CATALOG,
+    }
+
+
+@router.put("/plots/{plot_id}/massing")
+def update_plot_parametric_massing(
+    plot_id: str,
+    payload: dict[str, Any] = Body(default_factory=dict),
+) -> dict[str, Any]:
+    """Update custom height / height limit / podium / setback / FAR for a plot and sync locked target_plot."""
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+    engine = get_spatial_engine_v2()
+    try:
+        res = engine.upsert_plot_massing(plot_id, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    updated_plot = res.get("plot") or {}
+    # Synchronize locked target_plot if this plot is currently anchored downstream
+    cur_tp = load_stage_output("04", "target_plot", None)
+    if isinstance(cur_tp, dict) and (
+        str(cur_tp.get("plot_id")) == str(updated_plot.get("plot_id"))
+        or cur_tp.get("name") == updated_plot.get("name")
+    ):
+        synced_tp = {
+            **cur_tp,
+            "far_max": float(updated_plot.get("planned_far") or cur_tp.get("far_max", 1.4)),
+            "height_max": float(updated_plot.get("effective_height_m") or cur_tp.get("height_max", 18.0)),
+            "height_limit_m": float(updated_plot.get("height_limit_m") or 24.0),
+            "land_use": str(updated_plot.get("landuse_label") or cur_tp.get("land_use", "混合用地")),
+            "density_max": round(float(updated_plot.get("planned_bcr") or 0.32) * 100.0, 1),
+            "green_min": round(float(updated_plot.get("planned_green_ratio") or 0.28) * 100.0, 1),
+        }
+        save_stage_output("04", "target_plot", synced_tp)
+        save_stage_output("05", "target_plot", synced_tp)
+        save_stage_output("07", "target_plot", synced_tp)
+
+    return res
+
+
+@router.post("/plots/massing/preset")
+def apply_plots_height_preset(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+    """Batch-apply a skyline & height preset (heritage_stepped | human_scale | tod_intensive | reset_existing)."""
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+    preset = str(payload.get("preset") or "human_scale").strip()
+    engine = get_spatial_engine_v2()
+    return engine.batch_apply_height_preset(preset)
+
+
+@router.post("/plots/draw")
+def create_drawn_plot(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+    """Create a custom student-drawn polygon plot in DuckDB + plots.parquet."""
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+    name = str(payload.get("name") or "手绘更新地块").strip()
+    coords = payload.get("coordinates") or []
+    props = payload.get("properties") if isinstance(payload.get("properties"), dict) else {}
+    # Also accept flat massing attributes at top level
+    for k in ("height_m", "height_limit_m", "podium_height_m", "setback_m", "target_far", "target_bcr", "landuse_code", "solve_mode"):
+        if k in payload and k not in props:
+            props[k] = payload[k]
+
+    engine = get_spatial_engine_v2()
+    try:
+        return engine.create_custom_plot(name=name, coordinates=coords, properties=props)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/plots/{plot_id}")
+def delete_drawn_plot(plot_id: str) -> dict[str, Any]:
+    """Delete a custom plot and its massing scheme."""
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+    engine = get_spatial_engine_v2()
+    try:
+        return engine.delete_custom_plot(plot_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/mpi/compute")

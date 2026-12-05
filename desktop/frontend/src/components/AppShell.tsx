@@ -115,7 +115,12 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [creatingProject, setCreatingProject] = useState(false);
   const [newProjectName, setNewProjectName] = useState("");
-  const [newProjectCity, setNewProjectCity] = useState("长春市");
+  const [newProjectCity, setNewProjectCity] = useState("南京市");
+  const [newProjectPresetId, setNewProjectPresetId] = useState<string>("nanjing_laomendong");
+  const [newProjectCloneDefault, setNewProjectCloneDefault] = useState<boolean>(false);
+  const [studioPresets, setStudioPresets] = useState<
+    Array<{ id: string; city: string; name: string; bbox: [number, number, number, number]; clone_default: boolean }>
+  >([]);
 
   // Copilot states
   const [messages, setMessages] = useState<CopilotMessage[]>([
@@ -151,6 +156,11 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
     llm_api_key: "",
     llm_api_key_masked: "",
     sd_api_url: "http://127.0.0.1:7860",
+    student_name: "",
+    student_id: "",
+    student_school: "",
+    student_major: "城乡规划",
+    course_name: "城市更新与城市设计课程作业",
   });
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [settingsFeedback, setSettingsFeedback] = useState<string | null>(null);
@@ -202,6 +212,20 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
         // Keep welcome message if history endpoint not yet populated
       });
   }, [copilotOpen]);
+
+  // Load 16 university city studio presets when project menu opens
+  useEffect(() => {
+    if (!projectMenuOpen || studioPresets.length > 0) return;
+    apiGet<any>("/api/v1/assets/studio-presets")
+      .then((res) => {
+        if (Array.isArray(res?.presets)) {
+          setStudioPresets(res.presets);
+        }
+      })
+      .catch(() => {
+        // fallback handled cleanly
+      });
+  }, [projectMenuOpen, studioPresets.length]);
 
   // Load settings when settings modal opens
   useEffect(() => {
@@ -306,10 +330,15 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
 
   const handleCreateProject = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newProjectName.trim()) return;
+    const chosenPreset = studioPresets.find((p) => p.id === newProjectPresetId);
+    const finalName = newProjectName.trim() || chosenPreset?.name || "课程设计新建基地";
+    const finalCity = newProjectCity.trim() || chosenPreset?.city || "自定义城市";
     await createProject({
-      name: newProjectName.trim(),
-      city: newProjectCity.trim() || "长春市",
+      name: finalName,
+      city: finalCity,
+      clone_default: newProjectCloneDefault,
+      preset_id: newProjectPresetId !== "custom_blank" ? newProjectPresetId : undefined,
+      bbox: chosenPreset?.bbox,
     });
     setNewProjectName("");
     setCreatingProject(false);
@@ -466,6 +495,11 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
       if (settingsForm.baidu_ak && settingsForm.baidu_ak.trim()) {
         payload.baidu_ak = settingsForm.baidu_ak.trim();
       }
+      payload.student_name = settingsForm.student_name || "";
+      payload.student_id = settingsForm.student_id || "";
+      payload.student_school = settingsForm.student_school || "";
+      payload.student_major = settingsForm.student_major || "城乡规划";
+      payload.course_name = settingsForm.course_name || "城市更新与城市设计课程作业";
       const saved = await apiPut<any>("/api/v1/system/settings", payload);
       await refreshSystemHud();
       setSettingsFeedback("配置已保存至本机用户配置目录（~/.ultimatedesign/config.json）并即时生效");
@@ -561,14 +595,37 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                     onSubmit={handleCreateProject}
                     className="mb-3 p-2.5 rounded-xl bg-[#f5f5f7] border border-black/8 space-y-2"
                   >
-                    <div className="text-[11px] font-semibold text-[#1d1d1f]">
-                      创建新城市设计工程
+                    <div className="text-[11px] font-bold text-[#0071e3]">
+                      🎓 学生课程设计建库向导（纯净隔离 · 零串库污染）
                     </div>
+                    <select
+                      value={newProjectPresetId}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setNewProjectPresetId(val);
+                        const found = studioPresets.find((p) => p.id === val);
+                        if (found) {
+                          setNewProjectCity(found.city);
+                          setNewProjectName(found.name);
+                          setNewProjectCloneDefault(Boolean(found.clone_default));
+                        } else {
+                          setNewProjectCloneDefault(false);
+                        }
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-black/12 text-[11.5px] font-semibold text-[#1d1d1f]"
+                    >
+                      {studioPresets.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.city} · {p.name}
+                        </option>
+                      ))}
+                      <option value="custom_blank">自定义城市 / 手绘空白课程基地</option>
+                    </select>
                     <input
                       type="text"
                       value={newProjectName}
                       onChange={(e) => setNewProjectName(e.target.value)}
-                      placeholder="工程名称（如：南关区历史街区微更新）"
+                      placeholder="课题名称（如：老门东历史街区微更新设计）"
                       className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-black/12 text-[12px] text-[#1d1d1f] focus:outline-none focus:border-[#0071e3]"
                     />
                     <div className="flex items-center gap-2">
@@ -586,6 +643,15 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                         创建并切换
                       </button>
                     </div>
+                    <label className="flex items-center gap-1.5 text-[10.5px] text-[#515154] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={newProjectCloneDefault}
+                        onChange={(e) => setNewProjectCloneDefault(e.target.checked)}
+                        className="accent-[#0071e3]"
+                      />
+                      <span>复制长春示范库全量 11 万栋建筑底座（做其他城市请勿勾选）</span>
+                    </label>
                   </form>
                 )}
 
@@ -1285,6 +1351,51 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                   placeholder="请前往 lbsyun.baidu.com 申请服务端 AK（安装包不预置个人街景与密钥）"
                   className="w-full px-3 py-2 rounded-xl bg-[#f5f5f7] border border-black/12 text-[12.5px] text-[#1d1d1f]"
                 />
+              </div>
+
+              {/* Student / Studio Course Titleblock Metadata (Local Only, Never Committed) */}
+              <div className="p-3 rounded-xl bg-[#f5f5f7] border border-black/8 space-y-2">
+                <div className="text-[11.5px] font-bold text-[#1d1d1f]">
+                  🎓 城乡规划课程设计图签信息（仅保存在本机，自动注入 A3 图框与 Word 报告）
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={settingsForm.student_name || ""}
+                    onChange={(e) =>
+                      setSettingsForm((s) => ({ ...s, student_name: e.target.value }))
+                    }
+                    placeholder="学生姓名（如：张规划）"
+                    className="px-2.5 py-1.5 rounded-lg bg-white border border-black/12 text-[12px] text-[#1d1d1f]"
+                  />
+                  <input
+                    type="text"
+                    value={settingsForm.student_id || ""}
+                    onChange={(e) =>
+                      setSettingsForm((s) => ({ ...s, student_id: e.target.value }))
+                    }
+                    placeholder="学号 / 组号"
+                    className="px-2.5 py-1.5 rounded-lg bg-white border border-black/12 text-[12px] text-[#1d1d1f]"
+                  />
+                  <input
+                    type="text"
+                    value={settingsForm.student_school || ""}
+                    onChange={(e) =>
+                      setSettingsForm((s) => ({ ...s, student_school: e.target.value }))
+                    }
+                    placeholder="院校院系（如：XX大学建筑与城乡规划学院）"
+                    className="px-2.5 py-1.5 rounded-lg bg-white border border-black/12 text-[12px] text-[#1d1d1f]"
+                  />
+                  <input
+                    type="text"
+                    value={settingsForm.course_name || ""}
+                    onChange={(e) =>
+                      setSettingsForm((s) => ({ ...s, course_name: e.target.value }))
+                    }
+                    placeholder="课程名称（如：城市更新专题设计）"
+                    className="px-2.5 py-1.5 rounded-lg bg-white border border-black/12 text-[12px] text-[#1d1d1f]"
+                  />
+                </div>
               </div>
 
               {settingsFeedback && (

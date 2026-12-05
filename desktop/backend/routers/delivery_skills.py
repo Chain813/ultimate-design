@@ -820,6 +820,13 @@ def post_stage13_compose_a3(req: Stage13ComposeA3Request) -> dict[str, Any]:
         ("历史风貌保护核", "#A855F7"),
     ]
 
+    from src.config.user_settings import load_user_settings
+
+    settings = load_user_settings()
+    student_author = str(settings.get("STUDENT_NAME") or "").strip()
+    student_id = str(settings.get("STUDENT_ID") or "").strip()
+    student_school = str(settings.get("STUDENT_SCHOOL") or "").strip()
+
     framed = compose_framed_sheet(
         main_image=main_img,
         title=req.title,
@@ -828,9 +835,9 @@ def post_stage13_compose_a3(req: Stage13ComposeA3Request) -> dict[str, Any]:
         legend_items=legend_items,
         drawing_number=req.drawing_number,
         scale_text=req.scale_text,
-        author=req.author or "规划设计组",
-        author_id=req.author_id or "UD-2026",
-        organization=req.organization or "UltimateDESIGN 城市设计工作站",
+        author=req.author or student_author or "规划设计组",
+        author_id=req.author_id or student_id or "UD-2026",
+        organization=req.organization or student_school or "UltimateDESIGN 城市设计工作站",
         site_name=site_name,
         city_name=city,
     )
@@ -852,8 +859,9 @@ def post_stage13_compose_a3(req: Stage13ComposeA3Request) -> dict[str, Any]:
 
 @router.post("/stage13/export-dxf")
 def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[str, Any]:
-    """Export AutoCAD 2000 (AC1015 / ANSI_936) 1:1 metric UTM projection DXF with 5 GB/T layers to `output/deliverables/`."""
+    """Export AutoCAD 2000 (AC1015 / ANSI_936) 1:1 metric UTM projection DXF with Group 39 3D plot heights."""
     import geopandas as gpd
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
     body = req or Stage13ExportDxfRequest()
     deliverables_dir = get_writable_output_dir() / "deliverables"
@@ -865,36 +873,95 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
     out_path = deliverables_dir / safe_fname
 
     layers_dict: dict[str, Any] = {}
+    engine = get_spatial_engine_v2()
 
-    # 1. 01_BOUNDARY
-    b_path = resolve_path(str(GIS_FILES["boundary"]))
-    if b_path.exists():
-        layers_dict["01_BOUNDARY"] = gpd.read_file(str(b_path))
+    def _fc_to_gdf(fc: dict[str, Any] | None) -> gpd.GeoDataFrame | None:
+        if not isinstance(fc, dict) or not fc.get("features"):
+            return None
+        try:
+            gdf = gpd.GeoDataFrame.from_features(fc["features"], crs="EPSG:4326")
+            return gdf if not gdf.empty else None
+        except Exception:
+            return None
 
-    # 2. 02_EXISTING_BLDG (bounded row count for sub-second CAD export during interactive & test runs)
-    bldg_path = resolve_path(str(GIS_FILES["buildings"]))
-    if bldg_path.exists():
-        layers_dict["02_EXISTING_BLDG"] = gpd.read_file(str(bldg_path), rows=int(body.max_buildings))
+    # 1. 01_BOUNDARY (active DuckDB boundary first -> static GIS fallback)
+    try:
+        bnd_gdf = _fc_to_gdf(engine.get_layer_geojson("boundary"))
+    except Exception:
+        bnd_gdf = None
+    if bnd_gdf is not None:
+        layers_dict["01_BOUNDARY"] = bnd_gdf
+    else:
+        b_path = resolve_path(str(GIS_FILES["boundary"]))
+        if b_path.exists():
+            layers_dict["01_BOUNDARY"] = gpd.read_file(str(b_path))
 
-    # 3. 03_PROPOSED_BLDG (Key plots)
-    plots_path = resolve_path(str(GIS_FILES["plots"]))
-    if plots_path.exists():
-        layers_dict["03_PROPOSED_BLDG"] = gpd.read_file(str(plots_path))
+    # 2. 02_EXISTING_BLDG (bounded row count for sub-second CAD export)
+    try:
+        bldg_gdf = _fc_to_gdf(engine.get_layer_geojson("buildings", limit=int(body.max_buildings)))
+    except Exception:
+        bldg_gdf = None
+    if bldg_gdf is not None:
+        layers_dict["02_EXISTING_BLDG"] = bldg_gdf
+    else:
+        bldg_path = resolve_path(str(GIS_FILES["buildings"]))
+        if bldg_path.exists():
+            layers_dict["02_EXISTING_BLDG"] = gpd.read_file(str(bldg_path), rows=int(body.max_buildings))
+
+    # 3. 03_PROPOSED_BLDG (Parametric stepped podium + tower + custom plot heights for 2.5D CAD extrusion)
+    try:
+        massing_fc = engine.generate_parametric_massing_geojson()
+        massing_feats = [
+            f
+            for f in (massing_fc.get("features") or [])
+            if f.get("properties", {}).get("tier") == "podium"
+            or (
+                f.get("properties", {}).get("tier") == "tower"
+                and float(f.get("properties", {}).get("height_m", 0) or 0)
+                > float(f.get("properties", {}).get("base_height_m", 0) or 0) + 1.0
+            )
+        ]
+        proposed_gdf = _fc_to_gdf({"type": "FeatureCollection", "features": massing_feats}) if massing_feats else None
+        if proposed_gdf is None:
+            proposed_gdf = _fc_to_gdf(engine.get_fused_plots_geojson())
+    except Exception:
+        proposed_gdf = None
+
+    if proposed_gdf is not None:
+        layers_dict["03_PROPOSED_BLDG"] = proposed_gdf
+    else:
+        plots_path = resolve_path(str(GIS_FILES["plots"]))
+        if plots_path.exists():
+            layers_dict["03_PROPOSED_BLDG"] = gpd.read_file(str(plots_path))
 
     # 4. 04_ROAD_CENTER
-    roads_path = resolve_path(str(GIS_FILES["roads"]))
-    if roads_path.exists():
-        layers_dict["04_ROAD_CENTER"] = gpd.read_file(str(roads_path), rows=600)
+    try:
+        roads_gdf = _fc_to_gdf(engine.get_layer_geojson("roads", limit=600))
+    except Exception:
+        roads_gdf = None
+    if roads_gdf is not None:
+        layers_dict["04_ROAD_CENTER"] = roads_gdf
+    else:
+        roads_path = resolve_path(str(GIS_FILES["roads"]))
+        if roads_path.exists():
+            layers_dict["04_ROAD_CENTER"] = gpd.read_file(str(roads_path), rows=600)
 
     # 5. 05_GREEN_SPACE
-    lu_path = resolve_path(str(GIS_FILES["landuse"]))
-    if lu_path.exists():
-        gdf_lu = gpd.read_file(str(lu_path), rows=400)
-        if "Type" in gdf_lu.columns:
-            gdf_green = gdf_lu[gdf_lu["Type"].astype(str).str.contains("绿|园|广场|G|park|green", case=False, na=False)]
-            layers_dict["05_GREEN_SPACE"] = gdf_green if not gdf_green.empty else gdf_lu.head(15)
+    try:
+        lu_gdf = _fc_to_gdf(engine.get_layer_geojson("landuse", limit=400))
+    except Exception:
+        lu_gdf = None
+    if lu_gdf is None:
+        lu_path = resolve_path(str(GIS_FILES["landuse"]))
+        if lu_path.exists():
+            lu_gdf = gpd.read_file(str(lu_path), rows=400)
+    if lu_gdf is not None and not lu_gdf.empty:
+        col_t = "lu_type" if "lu_type" in lu_gdf.columns else ("Type" if "Type" in lu_gdf.columns else None)
+        if col_t:
+            gdf_green = lu_gdf[lu_gdf[col_t].astype(str).str.contains("绿|园|广场|G|park|green", case=False, na=False)]
+            layers_dict["05_GREEN_SPACE"] = gdf_green if not gdf_green.empty else lu_gdf.head(15)
         else:
-            layers_dict["05_GREEN_SPACE"] = gdf_lu.head(15)
+            layers_dict["05_GREEN_SPACE"] = lu_gdf.head(15)
 
     export_multi_layer_dxf(
         gdfs=layers_dict,
@@ -908,6 +975,7 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
         "acad_version": "AC1015",
         "codepage": "ANSI_936",
         "metric_projection": True,
+        "extrusion_thickness_39": True,
         "layers": list(STANDARD_GB_LAYERS.keys()),
         "active_layers_exported": list(layers_dict.keys()),
         "file_path": str(out_path.resolve()),
@@ -919,15 +987,18 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
 @router.post("/stage13/compile-report")
 def post_stage13_compile_report(req: Stage13CompileReportRequest | None = None) -> dict[str, Any]:
     """Submit an async job via JobManager running `document_pipeline` (`light` or `full`) and saving `.docx` to `output/deliverables/`."""
+    from src.config.user_settings import load_user_settings
+
     body = req or Stage13CompileReportRequest()
     deliverables_dir = get_writable_output_dir() / "deliverables"
     deliverables_dir.mkdir(parents=True, exist_ok=True)
 
+    settings = load_user_settings()
     a_info = get_author_info() or {}
     inst_info = get_institution_info() or {}
-    author_name = body.author_name or a_info.get("name", "规划设计组")
-    author_id = body.author_id or a_info.get("id", "UD-2026")
-    org_name = body.organization or inst_info.get("name", "建筑与规划学院")
+    author_name = body.author_name or str(settings.get("STUDENT_NAME") or "").strip() or a_info.get("name", "规划设计组")
+    author_id = body.author_id or str(settings.get("STUDENT_ID") or "").strip() or a_info.get("id", "UD-2026")
+    org_name = body.organization or str(settings.get("STUDENT_SCHOOL") or "").strip() or inst_info.get("name", "建筑与规划学院")
 
     mode = "full" if (body.mode or "").lower() == "full" else "light"
     out_path = deliverables_dir / f"urban_design_report_{mode}_{int(time.time())}.docx"

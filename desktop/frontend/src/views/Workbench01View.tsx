@@ -219,7 +219,7 @@ export const Workbench01View: React.FC = () => {
   const [ingestLayerType, setIngestLayerType] = useState<LayerIngestType>("plots");
   const [ingestStatusMsg, setIngestStatusMsg] = useState<string>("");
   const [ingesting, setIngesting] = useState<boolean>(false);
-  const [osmQuery, setOsmQuery] = useState<string>("Changchun, China");
+  const [osmQuery, setOsmQuery] = useState<string>("Nanjing Laomendong");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Stage 01: 16 Categories Catalog

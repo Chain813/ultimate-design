@@ -12,7 +12,7 @@
 [![Electron](https://img.shields.io/badge/Desktop-Electron%20%2B%20React%2019-47848F?logo=electron)](./desktop/)
 [![DuckDB Spatial](https://img.shields.io/badge/Spatial-DuckDB%20%2B%20rustworkx-FFF000?logo=duckdb)](./src/core/spatial_engine_v2.py)
 [![Streamlit](https://img.shields.io/badge/Streamlit-1.55-FF4B4B?logo=streamlit)](https://streamlit.io)
-[![Tests](https://img.shields.io/badge/Tests-382%20passed-brightgreen?logo=pytest)](./tests/)
+[![Tests](https://img.shields.io/badge/Tests-385%20passed-brightgreen?logo=pytest)](./tests/)
 [![License](https://img.shields.io/badge/License-Academic-orange)]()
 
 </div>
@@ -45,7 +45,8 @@ UltimateDESIGN 是面向城乡规划与城市设计的 **本地原生专业桌�
 | **空间句法与形态学** | 基于 `rustworkx` 全路网并行计算多半径 DepthMapX 拓扑整合度（R400m/R800m/Rn）与真实 Brandes 穿行度（Choice），彻底打破 300 路段上限 |
 | **DuckDB Spatial 空间融合** | 嵌入式 C++ SIMD 列式空间数据库，毫秒级完成 11 万栋建筑 × 用地 × 地块 × POI × GVI × 路网向量化空间连接与原生 `ST_AsMVT` 矢量瓦片直出 |
 | **sc-datav 全屏与副屏大屏** | 工作台 01 支持 `sc-datav` 全屏态势监控看板与 3D 沙盘双模切换，Electron 桌面端支持一键弹出独立副屏全屏窗口供双屏答辩投影 |
-| **382 项自动化测试** | Pytest 全覆盖（含桌面端空间融合内核与 FastAPI 7 大领域路由全链路集成测试）+ CI 集成 lint / 密钥扫描 / 冒烟测试 / 数据质量检查 |
+| **参数化 3D 控规与学生分发** | 面向城乡规划学生课程设计：内置 16 城教学基地纯净建库向导（零长春数据串库）、支持 **3D 地块自定义高度/FAR 双向耦合推演**、超限高红色包络盒预警、地图交互手绘新地块、大寒日动态纬度阴影、本机私密学生图签与 AutoCAD DXF 组码 `39` 三维厚度导出 |
+| **385 项自动化测试** | Pytest 全覆盖（含桌面端空间融合内核、参数化 3D 体块求解与 FastAPI 7 大领域路由全链路集成测试）+ CI 集成 lint / 密钥扫描 / 冒烟测试 / 数据质量检查 |
 | **Apple HIG 浅色设计** | 遵循 Apple 人机交互指南（#f5f5f7 / #ffffff），全站高对比度与毛玻璃质感，内置可折叠 AI 规划副驾 |
 | **408-helper 级 RAG 架构** | 文档级上下文增强切片（Contextual Chunker）、父子块追溯、BM25 + 密集向量双路召回，100% 保留国家政策法规知识库 |
 | **专属研发规范与技能** | 根目录配备 [SKILLS.md](./SKILLS.md)，固化法规库持久化、CSS 对比度安全与多智能体并行守则 |

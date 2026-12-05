@@ -37,6 +37,7 @@ import {
   openInExplorer,
   streamSSE,
 } from "../services/apiClient";
+import { SpatialMap3D } from "../components/SpatialMap3D";
 import { useStudioStore } from "../store/useStudioStore";
 import type { FusedPlot, StudioSubTab } from "../types/api";
 
@@ -1965,7 +1966,7 @@ export const Workbench02View: React.FC = () => {
             </div>
 
             <div className="flex items-center justify-between pt-2 border-t border-black/8 text-[11.5px] text-[#515154]">
-              <span>数据联动：空间句法 R400m 高整合度主干路网已叠加</span>
+              <span>数据联动：三维参数化控高体块与空间句法路网实时联动</span>
               <button
                 type="button"
                 onClick={() => navigateToStage("09")}
@@ -1976,8 +1977,21 @@ export const Workbench02View: React.FC = () => {
             </div>
           </div>
 
-          {/* Right 50% (6 cols): Interactive Landuse Balance Sandbox */}
-          <div className="lg:col-span-6 ud-card p-4 space-y-4">
+          {/* Right 50% (6 cols): 3D Skyline Viewport + Interactive Landuse Balance Sandbox */}
+          <div className="lg:col-span-6 space-y-4">
+            <div className="ud-card p-3 bg-white border border-black/8 space-y-2">
+              <div className="flex items-center justify-between px-1">
+                <span className="text-[12.5px] font-bold text-[#1d1d1f]">
+                  总体城市设计 · 三维天际线与自定义控高实时沙盘
+                </span>
+                <span className="text-[11px] text-[#515154]">
+                  点击任一地块即可实时调节高度 H、裙房退界与控规限高盒
+                </span>
+              </div>
+              <SpatialMap3D height={340} compactHud />
+            </div>
+
+            <div className="ud-card p-4 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-black/8">
               <div>
                 <div className="flex items-center gap-2">
@@ -2270,6 +2284,7 @@ export const Workbench02View: React.FC = () => {
                 </tbody>
               </table>
             </div>
+          </div>
           </div>
         </div>
       )}

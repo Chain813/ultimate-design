@@ -18,6 +18,11 @@ DEFAULT_SETTINGS = {
     "OLLAMA_URL": "http://localhost:11434",
     "BAIDU_MAP_AK": "",
     "STREETVIEW_DIR": "",
+    "STUDENT_NAME": "",
+    "STUDENT_ID": "",
+    "STUDENT_SCHOOL": "",
+    "STUDENT_MAJOR": "城乡规划",
+    "COURSE_NAME": "城市更新与城市设计课程作业",
 }
 
 

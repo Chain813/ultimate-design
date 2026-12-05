@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { apiGet, apiPost } from "../services/apiClient";
+import { apiDelete, apiGet, apiPost, apiPut } from "../services/apiClient";
 import type {
   BackgroundJob,
   EngineStatusHud,
@@ -7,6 +7,7 @@ import type {
   GeoJsonFeatureCollection,
   MpiResult,
   ProjectInfo,
+  ProjectViewport,
   SpatialSyntaxSummary,
   StageMetadata,
   StudioRoute,
@@ -169,7 +170,9 @@ export interface StudioStoreState {
   enginesHud: EngineStatusHud | null;
   fusedPlots: FusedPlot[];
   fusedPlotsGeojson: GeoJsonFeatureCollection | null;
+  massingGeojson: GeoJsonFeatureCollection | null;
   boundaryGeojson: GeoJsonFeatureCollection | null;
+  projectViewport: ProjectViewport | null;
   selectedPlotId: string | null;
   lockedTargetPlot: FusedPlot | null;
   mpiResult: MpiResult | null;
@@ -196,7 +199,18 @@ export interface StudioStoreState {
     name: string;
     city?: string;
     description?: string;
+    clone_default?: boolean;
+    preset_id?: string;
+    bbox?: [number, number, number, number];
   }) => Promise<void>;
+  updatePlotMassing: (plotId: string | number, params: Record<string, any>) => Promise<any>;
+  applyMassingPreset: (preset: string) => Promise<any>;
+  createCustomPlot: (payload: {
+    name: string;
+    coordinates: Array<[number, number]>;
+    properties?: Record<string, any>;
+  }) => Promise<any>;
+  deleteCustomPlot: (plotId: string | number) => Promise<any>;
   lockTargetPlot: (plotOrId: FusedPlot | string) => Promise<void>;
   refreshJobs: () => Promise<void>;
 }
@@ -217,7 +231,9 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   enginesHud: null,
   fusedPlots: [],
   fusedPlotsGeojson: null,
+  massingGeojson: null,
   boundaryGeojson: null,
+  projectViewport: null,
   selectedPlotId: null,
   lockedTargetPlot: null,
   mpiResult: null,
@@ -393,6 +409,14 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
           updates.boundaryGeojson = payload.boundary_geojson;
         }
 
+        if (payload.massing && payload.massing.type === "FeatureCollection") {
+          updates.massingGeojson = payload.massing;
+        }
+
+        if (payload.viewport && typeof payload.viewport === "object") {
+          updates.projectViewport = payload.viewport;
+        }
+
         if (payload.target_plot && typeof payload.target_plot === "object") {
           updates.lockedTargetPlot = payload.target_plot;
         } else if (payload.locked_plot_id) {
@@ -427,15 +451,17 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
     if (!projectId) return;
     set({ loading: true });
     try {
-      await apiPost("/api/v1/system/projects", {
-        action: "switch",
+      const res = await apiPost<any>(`/api/v1/system/projects/${encodeURIComponent(projectId)}/switch`, {
         project_id: projectId,
-        id: projectId,
       });
       set({
         activeProjectId: projectId,
         selectedPlotId: null,
         lockedTargetPlot: null,
+        fusedPlotsGeojson: null,
+        massingGeojson: null,
+        boundaryGeojson: null,
+        ...(res?.viewport ? { projectViewport: res.viewport } : {}),
       });
       await Promise.all([get().refreshSystemHud(), get().refreshFusedPlots()]);
     } catch (_err) {
@@ -453,12 +479,93 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
       const newId =
         res?.active_project_id || res?.project?.id || res?.project_id || payload.id;
       if (newId) {
-        set({ activeProjectId: newId });
+        set({
+          activeProjectId: newId,
+          selectedPlotId: null,
+          lockedTargetPlot: null,
+          fusedPlotsGeojson: null,
+          massingGeojson: null,
+          boundaryGeojson: null,
+          ...(res?.viewport ? { projectViewport: res.viewport } : {}),
+        });
       }
       await Promise.all([get().refreshSystemHud(), get().refreshFusedPlots()]);
     } finally {
       set({ loading: false });
     }
+  },
+
+  updatePlotMassing: async (plotId, params) => {
+    const res = await apiPut<any>(
+      `/api/v1/diagnosis/plots/${encodeURIComponent(String(plotId))}/massing`,
+      params
+    );
+    const updatedPlot = res?.plot;
+    set((state) => {
+      const nextPlots = updatedPlot
+        ? state.fusedPlots.map((p) =>
+            String(p.plot_id) === String(plotId) ? { ...p, ...updatedPlot } : p
+          )
+        : state.fusedPlots;
+      const nextFc =
+        updatedPlot && state.fusedPlotsGeojson
+          ? {
+              ...state.fusedPlotsGeojson,
+              features: state.fusedPlotsGeojson.features.map((f) => {
+                const pid = f?.properties?.plot_id ?? f?.id;
+                if (String(pid) !== String(plotId)) return f;
+                return {
+                  ...f,
+                  properties: { ...f.properties, ...updatedPlot },
+                };
+              }),
+            }
+          : state.fusedPlotsGeojson;
+      const nextLocked =
+        updatedPlot &&
+        state.lockedTargetPlot &&
+        String(state.lockedTargetPlot.plot_id) === String(plotId)
+          ? { ...state.lockedTargetPlot, ...updatedPlot }
+          : state.lockedTargetPlot;
+      return {
+        fusedPlots: nextPlots,
+        fusedPlotsGeojson: nextFc,
+        ...(res?.massing ? { massingGeojson: res.massing } : {}),
+        lockedTargetPlot: nextLocked,
+      };
+    });
+    return res;
+  },
+
+  applyMassingPreset: async (preset) => {
+    const res = await apiPost<any>("/api/v1/diagnosis/plots/massing/preset", { preset });
+    await get().refreshFusedPlots();
+    return res;
+  },
+
+  createCustomPlot: async (payload) => {
+    const res = await apiPost<any>("/api/v1/diagnosis/plots/draw", payload);
+    await get().refreshFusedPlots();
+    if (res?.plot?.plot_id) {
+      set({ selectedPlotId: String(res.plot.plot_id) });
+    }
+    return res;
+  },
+
+  deleteCustomPlot: async (plotId) => {
+    const res = await apiDelete<any>(
+      `/api/v1/diagnosis/plots/${encodeURIComponent(String(plotId))}`
+    );
+    set((state) => ({
+      selectedPlotId:
+        String(state.selectedPlotId) === String(plotId) ? null : state.selectedPlotId,
+      lockedTargetPlot:
+        String(state.lockedTargetPlot?.plot_id) === String(plotId)
+          ? null
+          : state.lockedTargetPlot,
+    }));
+    await get().refreshFusedPlots();
+    return res;
   },
 
   lockTargetPlot: async (plotOrId) => {

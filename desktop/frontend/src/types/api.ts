@@ -65,6 +65,26 @@ export interface FusedPlot {
   bcr: number;
   far: number;
   avg_floor: number;
+  existing_height_m?: number;
+  custom_height_m?: number | null;
+  effective_height_m?: number;
+  height_limit_m?: number;
+  podium_height_m?: number;
+  tower_coverage_ratio?: number;
+  setback_m?: number;
+  floor_height_m?: number;
+  planned_far?: number;
+  planned_bcr?: number;
+  planned_green_ratio?: number;
+  planned_gfa_m2?: number;
+  estimated_floors?: number;
+  landuse_code?: string;
+  landuse_label?: string;
+  landuse_color?: [number, number, number];
+  renewal_mode?: string;
+  height_exceeded?: boolean;
+  solar_spacing_coeff?: number;
+  solar_spacing_m?: number;
   hist_bldg_count?: number;
   dominant_landuse?: string;
   poi_count?: number;
@@ -185,11 +205,35 @@ export interface SystemSettingsPayload {
   baidu_ak_masked?: string;
   has_baidu_ak?: boolean;
   streetview_dir?: string;
+  student_name?: string;
+  student_id?: string;
+  student_school?: string;
+  student_major?: string;
+  course_name?: string;
   amap_api_key?: string;
   amap_key_masked?: string;
   [key: string]: any;
 }
 
+export interface ProjectViewport {
+  project_id?: string;
+  bbox?: [number, number, number, number];
+  center?: [number, number];
+  longitude?: number;
+  latitude?: number;
+  zoom?: number;
+  solar_coeff?: number;
+}
+
+export interface StudioCityPreset {
+  id: string;
+  city: string;
+  name: string;
+  center: [number, number];
+  bbox: [number, number, number, number];
+  clone_default: boolean;
+}
+
 export type SyntaxMetricKey = "int_r400" | "int_r800" | "int_rn" | "choice_norm";
 
-export type SolarSeasonKey = "winter" | "equinox" | "summer";
+export type SolarSeasonKey = "winter" | "great_cold" | "equinox" | "summer";

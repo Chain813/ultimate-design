@@ -12,7 +12,7 @@
 [![Electron](https://img.shields.io/badge/Desktop-Electron%20%2B%20React%2019-47848F?logo=electron)](./desktop/)
 [![DuckDB Spatial](https://img.shields.io/badge/Spatial-DuckDB%20%2B%20rustworkx-FFF000?logo=duckdb)](./src/core/spatial_engine_v2.py)
 [![Streamlit](https://img.shields.io/badge/Streamlit-1.55-FF4B4B?logo=streamlit)](https://streamlit.io)
-[![Tests](https://img.shields.io/badge/Tests-382%20passed-brightgreen?logo=pytest)](./tests/)
+[![Tests](https://img.shields.io/badge/Tests-385%20passed-brightgreen?logo=pytest)](./tests/)
 [![License](https://img.shields.io/badge/License-Academic-orange)]()
 
 </div>
@@ -44,7 +44,8 @@ UltimateDESIGN is a **Local Native Desktop Workstation (Electron + React 19 + Ma
 | **Spatial Syntax & Morphometrics** | Full-network `rustworkx` multi-radius DepthMapX integration (R400m/R800m/Rn) & Brandes betweenness choice (eliminating the 300-segment cap) + Momepy BCR/FAR/SVF |
 | **DuckDB Spatial Fusion & MVT** | Embedded C++ SIMD spatial engine performing vectorized spatial joins across 110k+ buildings and streaming native `ST_AsMVT` vector tiles + binary Float32Array buffers to MapLibre GL & Deck.GL |
 | **sc-datav Dual-Monitor Bigscreen** | Dual-mode `sc-datav` dashboard & 3D sandbox with native Electron secondary-monitor pop-out window support |
-| **382 Automated Tests** | Pytest + CI integration (including desktop spatial engine v2, SPA bundle serving & FastAPI 7-router integration suite): lint / secret scan / smoke test / data quality check |
+| **Parametric 3D Massing & Studio Kit** | Built-in 16-city clean academic studio wizard (`clone_default=False`), **coupled Height ↔ FAR 3D plot massing slider** with GB50180 daylight spacing & regulatory height envelopes, interactive map polygon drawing, local student titleblock metadata, and AC1015 DXF Group 39 extrusion export |
+| **385 Automated Tests** | Pytest + CI integration (including desktop spatial engine v2, parametric 3D massing & FastAPI 7-router integration suite): lint / secret scan / smoke test / data quality check |
 | **Apple HIG Light Theme** | Implements Apple Human Interface Guidelines (#f5f5f7 / #ffffff) with glassmorphism blur and collapsible AI Copilot |
 | **Contextual Hybrid RAG** | Document-level contextual chunker, parent-child retrieval, BM25 + dense vector search with 100% vector store preservation |
 | **Platform Skills & Rules** | Standardized [SKILLS.md](./SKILLS.md) at root defining legal DB persistence, CSS contrast safety, and multi-agent standards |

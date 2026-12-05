@@ -2,6 +2,26 @@
 
 本项目所有的核心重构与功能更新将记录在此。
 
+## [v7.1.0-exp] - 2026-11-24
+### 🎓 面向城乡规划专业学生分发的异地课程基地建库向导 & 三维地块自定义高度/参数化控规体块系统 (Experimental)
+
+**诊断与解决学生分发五大卡点 + 自定义高度全链路闭环**
+* **空间计算与参数化三维体块内核 (`src/core/spatial_engine_v2.py`)**：
+  * 新增 DuckDB ACID 持久化表 `plot_massing_schemes` 与双向规划指标耦合求解器 `upsert_plot_massing`：支持「**定高推算容积率 (`height_driven`)**」与「**按目标 FAR 反算高度 (`far_driven`)**」双模实时联动计算，自动核算裙房/退台塔楼层数、计容总建面 `GFA` 及国标 GB50180 大寒日最小日照间距系数（随纬度自动分档 `1.0H` / `1.2H` / `1.5H` / `1.75H`）；
+  * 新增 `generate_parametric_massing_geojson`：通过 Shapely 沿红线内缩生成退界裙房（`podium`）、缩比退台塔楼（`tower`，预生成全地块几何实现 0ms 滑块实时拔高）及法定限高包络盒（`envelope`）；新增四档全区一键天际线预设 `batch_apply_height_preset`（`heritage_stepped` / `human_scale` / `tod_intensive` / `reset_existing`）；
+  * 新增交互式地图绘地引擎 `create_custom_plot` / `delete_custom_plot`（WGS-84 闭合校验与 `plots.parquet` 实时持久化）；
+  * 修复异地学生建库默认污染隐患：`create_project(..., clone_default=False, bbox=...)` 彻底不再混入长春 11 万栋建筑底座，且支持基于任意城市 `bbox` 自动初始化研究红线与 `2×2` 可编辑网格示范地块，同时严格保护 `data/rag_knowledge.json` 零改动；新增 `get_project_viewport()` 自动适配不同城市的相机视野与太阳物理纬度。
+* **后端多城教学基地库与 2.5D DXF 直出 (`desktop/backend/routers/` & `src/utils/vector_exporter.py` & `src/config/user_settings.py`)**：
+  * `desktop/backend/routers/site_assets.py` 内置 **16 个全国高校城乡规划高频教学更新基地预设库**（京沪穗宁汉津蓉渝杭苏哈厦青长等）与 `GET /api/v1/assets/studio-presets`，修复 `POST /ingest/osm` 仅传城市名时静默回退长春经纬度的历史缺陷（支持预设模糊命中 + Nominatim 动态边界解析）；
+  * `desktop/backend/routers/diagnosis.py` 扩展 `/fused-plots` 返回 `viewport`/`boundary_geojson`/`massing`，新增 `/plots/massing`、`PUT /plots/{plot_id}/massing`、`POST /plots/massing/preset`、`POST /plots/draw`、`DELETE /plots/{plot_id}` 五大接口，锁定地块参数变动实时回写下游 Stage 04/05/07 总线；
+  * `src/config/user_settings.py` 与 `desktop/backend/routers/system.py` / `delivery_skills.py` 新增本机私密保存的「学生姓名 / 学号 / 院校院系 / 课程名称」课程图签配置（不入 Git），自动注入 Stage 13 A3 图框与 Word 报告封面；切换工程自动同步 `custom_site_context`；
+  * `src/utils/vector_exporter.py` 与 Stage 13 `export-dxf` 升级支持输出 AutoCAD DXF 组码 `39`（三维拉伸厚度 Height）与 `H / FAR` 标签，直接拉入 CAD / SketchUp / Rhino 形成 2.5D/3D 体块。
+* **前端三维控规交互面板、地图手绘建块与学生建库向导 (`desktop/frontend/src/`)**：
+  * 重构 `SpatialMap3D.tsx`：移除固定 `6/16/22m` 拔高硬编码，接入本地 `liveHeightMap` 实现拖动高度/密度/退界/FAR 滑块时的 **WebGL2 0 延迟双层体块拔高、按国标 GB50137 用地分类着色、红色超限高警示包络盒、大寒日照时相及跨城 `fitBounds` 自动飞抵**；新增左上角「✏️ 绘地建块」左键点选多边形画地块工具与右上角参数化调节器；
+  * 升级 `AppShell.tsx`、`HomeView.tsx`、`Workbench02View.tsx`、`Workbench01View.tsx`：新建工程升级为「16 城高校课程基地纯净建库向导」，Stage 08「总体城市设计」嵌入 3D 天际线实时沙盘。
+* **专项自动化测试与全量回归验证 (`tests/desktop/test_student_custom_massing.py`)**：
+  * 新增 3 项端到端测试（纯净异地建库零串库、手绘地块+双向耦合求解+天际线预设、16 城检索+学生图签+DXF 组码 `39` 三维导出），全量测试扩充至 **385 项 100% PASSED**；同步重编译更新本地免安装桌面可执行程序 `release/win-unpacked/UltimateDESIGN.exe`。
+
 ## [v7.0.0] - 2026-11-22
 ### 🖥️ 本地原生专业桌面工作站与 DuckDB Spatial / rustworkx 高性能空间计算融合重构 (v7.0 Native Desktop Studio & High-Performance Spatial Engine)
 

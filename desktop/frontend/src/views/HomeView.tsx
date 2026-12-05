@@ -489,12 +489,12 @@ export const HomeView: React.FC = () => {
                     </div>
 
                     <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/80 p-3">
-                      <div className="text-xs text-[#515154]">现状容积率 FAR</div>
+                      <div className="text-xs text-[#515154]">现状容积率 / 控高 H</div>
                       <div className="text-sm font-bold text-[#0071e3] font-mono mt-0.5">
-                        {Number(displayPlot.far || 0).toFixed(2)}
+                        {(displayPlot.planned_far ?? displayPlot.far ?? 0).toFixed(2)} · {(displayPlot.effective_height_m ?? 18).toFixed(1)}m
                       </div>
                       <div className="text-[11px] text-[#515154]">
-                        平均层数 {Number(displayPlot.avg_floor || 4.2).toFixed(1)} 层
+                        控规限高 ≤{(displayPlot.height_limit_m ?? 24).toFixed(0)}m
                       </div>
                     </div>
 

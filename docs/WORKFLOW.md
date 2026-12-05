@@ -37,7 +37,9 @@
 - **MarkItDown 规划文档语义萃取**：支持上传 PDF/Word/PPT 任务书与上位规划文件，自动解析并导出结构化 Markdown 文本存入阶段总线。
 - **街景采样点 4 方向实景巡检**：基于 Apple HIG 浅色地图联动预览采样点 `0° / 90° / 180° / 270°` 四向全景实拍。
 
-### 2. `?sub=diagnosis` · 3D 全息底座、空间句法与 AHP-MPI 潜力诊断 (Stage 04–05)
+### 2. `?sub=diagnosis` · 3D 全息底座、参数化自定义控高与 AHP-MPI 潜力诊断 (Stage 04–05)
+- **学生异地课程基地纯净建库 & 地图绘地建块**：支持通过顶栏「🎓 学生课程设计建库向导」一键创建 16 座城市教学基地（零长春建筑污染，自动生成可编辑初始地块并随纬度适配大寒日太阳高度角与 GB50180 日照间距），亦可在 3D 沙盘顶部点击「✏️ 绘地建块」左键点选闭合新地块。
+- **3D 地块自定义高度与双向控规体量推演**：点击任意地块可在右上角实时调节规划高度 `H` / 控规限高 / 裙房高度 / 退红线距离 / 建筑密度 `BCR` / 目标 `FAR`，实现退界裙房与退台塔楼 0ms 实时拔高、限高超标红色包络框预警及 4 档一键天际线策略，并在 Stage 13 自动导出含 AutoCAD 组码 `39`（三维拉伸厚度）的 DXF 文件与带学生课程图签的 A3 图框/Word 报告。
 - **3D 现状全息底座 & 空间句法测度**：展示建筑体量、用地底色、POI 热力、GVI 柱体与天际线 HUD；集成 `SpatialSyntaxEngine` 一键测算 DepthMapX 拓扑整合度（Integration/Choice）与 Momepy 建筑覆盖率（BCR）、容积率（FAR）、H/W 高宽比、SVF 及微气候舒适度评级。
 - **AHP-MPI 潜力评估与靶向锁定**：动态调节空间潜力、社会需求与环境紧迫度三维权重，支持在线修订候选地块指标并自由锁定任意单元作为全流程更新靶向地块。
 - **地块雷达、AI 诊断报告与专项资源分析**：输出多维雷达图、定量痛点清单及文化/产业/人群需求三类专题文本。
@@ -93,5 +95,5 @@
 ## 🛡️ 架构完整性与 CI 检测规范
 
 - **路径与数据解耦**：空间矢量数据集中于 `data/gis/`，表格数据集中于 `data/csv/`，由 `src/config/paths.py` 中的 `PAGE_ROUTES` 与 `DATA_FILES` / `GIS_FILES` 作为单一真理源统一管理。
-- **本地 CI 检测（自动化）**：提交前在根目录执行 `python -m pytest` 跑通全部 **382 个自动化测试用例**（含 `tests/desktop/` 桌面端内核与 FastAPI 7 大领域路由测试），并配合 `tools/check_env.py`、`tools/startup_smoke.py`、`tools/secret_scan.py` 与 `tools/data_quality_check.py` 完成全量体检。
+- **本地 CI 检测（自动化）**：提交前在根目录执行 `python -m pytest` 跑通全部 **385 个自动化测试用例**（含 `tests/desktop/` 桌面端内核、参数化 3D 体块与 FastAPI 7 大领域路由测试），并配合 `tools/check_env.py`、`tools/startup_smoke.py`、`tools/secret_scan.py` 与 `tools/data_quality_check.py` 完成全量体检。
 - **环境变量隔离**：敏感凭证严禁硬编码，统一通过本地 `.env` 或系统设置面板配置。

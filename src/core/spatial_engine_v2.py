@@ -72,10 +72,39 @@ DEFAULT_AHP_WEIGHTS: dict[str, float] = {
     "traffic_access": 0.15,
 }
 
-# Approximate metric conversion factors at Changchun latitude (~43.896°N)
+# Approximate metric conversion factors (dynamic helper + Changchun default)
 _LAT_M_PER_DEG = 111132.95
 _LON_M_PER_DEG_439 = 111319.49 * math.cos(math.radians(43.896))
 _DEG2_TO_M2_439 = _LAT_M_PER_DEG * _LON_M_PER_DEG_439
+
+GB_LANDUSE_CATALOG: dict[str, dict[str, Any]] = {
+    "R2": {"label": "二类居住用地 (R2)", "color": [250, 204, 21], "default_height": 24.0, "default_far": 2.1, "default_bcr": 0.28},
+    "B1B2": {"label": "商业/商务混合 (B1/B2)", "color": [239, 68, 68], "default_height": 36.0, "default_far": 3.2, "default_bcr": 0.40},
+    "B4": {"label": "文旅微更新混合 (B4/W)", "color": [245, 158, 11], "default_height": 18.0, "default_far": 1.6, "default_bcr": 0.35},
+    "A3": {"label": "教育文化公服 (A2/A3)", "color": [139, 92, 246], "default_height": 21.0, "default_far": 1.8, "default_bcr": 0.32},
+    "G1": {"label": "公园绿地/口袋广场 (G1)", "color": [16, 185, 129], "default_height": 4.5, "default_far": 0.15, "default_bcr": 0.08},
+    "MIX": {"label": "商住综合更新单元 (R/B)", "color": [0, 113, 227], "default_height": 24.0, "default_far": 2.2, "default_bcr": 0.35},
+}
+
+
+def _metric_factors_for_lat(lat_deg: float) -> tuple[float, float, float]:
+    """Return (lon_m_per_deg, lat_m_per_deg, deg2_to_m2) scaled by latitude cosine."""
+    clamped_lat = max(-85.0, min(85.0, float(lat_deg)))
+    lon_m = 111319.49 * max(0.05, math.cos(math.radians(clamped_lat)))
+    lat_m = _LAT_M_PER_DEG
+    return lon_m, lat_m, lon_m * lat_m
+
+
+def _solar_spacing_coeff_for_lat(lat_deg: float) -> float:
+    """Return GB 50180 Great Cold / Winter Solstice daylight spacing factor by latitude."""
+    a = abs(float(lat_deg))
+    if a < 25.0:
+        return 1.0
+    if a < 32.0:
+        return 1.2
+    if a < 40.0:
+        return 1.5
+    return 1.75
 
 _POSITIVE_LEXICON = (
     "好", "赞", "喜欢", "震撼", "值得", "推荐", "漂亮", "历史", "文化", "浪漫",
@@ -356,6 +385,54 @@ class SpatialEngineV2:
         meta["is_active"] = True
         return meta
 
+    def _project_clone_default(self, project_id: str) -> bool:
+        reg = self._ensure_registry()
+        meta = reg.get("projects", {}).get(project_id, {})
+        if "clone_default" in meta:
+            return bool(meta["clone_default"])
+        return True
+
+    def get_project_viewport(self, project_id: str | None = None) -> dict[str, Any]:
+        """Compute active project bbox, center [lon, lat], and GB50180 daylight coefficient."""
+        proj_id = self._resolve_project_id(project_id)
+        plock = self._get_project_lock(proj_id)
+        with plock:
+            self.ensure_project_initialized(proj_id)
+            conn = self._get_connection(proj_id)
+            bbox: list[float] | None = None
+            for tbl in ("plots", "boundary", "buildings", "roads"):
+                if self._table_exists(conn, tbl) and self._table_count(conn, tbl) > 0:
+                    row = self._fetch_one(
+                        conn,
+                        f'SELECT MIN(min_lon), MIN(min_lat), MAX(max_lon), MAX(max_lat) FROM "{tbl}"',
+                    )
+                    if row and all(v is not None and math.isfinite(float(v)) for v in row):
+                        bbox = [round(float(row[0]), 6), round(float(row[1]), 6), round(float(row[2]), 6), round(float(row[3]), 6)]
+                        break
+
+            if not bbox:
+                meta = self._ensure_registry().get("projects", {}).get(proj_id, {})
+                meta_bbox = meta.get("bbox")
+                if isinstance(meta_bbox, (list, tuple)) and len(meta_bbox) == 4:
+                    bbox = [float(x) for x in meta_bbox]
+
+            if not bbox:
+                bbox = [125.316, 43.876, 125.348, 43.912]
+
+            center_lon = round((bbox[0] + bbox[2]) * 0.5, 6)
+            center_lat = round((bbox[1] + bbox[3]) * 0.5, 6)
+            span_deg = max(abs(bbox[2] - bbox[0]), abs(bbox[3] - bbox[1]), 0.005)
+            zoom = round(max(11.5, min(16.2, 13.7 - math.log2(span_deg / 0.032))), 2)
+            return {
+                "project_id": proj_id,
+                "bbox": bbox,
+                "center": [center_lon, center_lat],
+                "longitude": center_lon,
+                "latitude": center_lat,
+                "zoom": zoom,
+                "solar_coeff": _solar_spacing_coeff_for_lat(center_lat),
+            }
+
     def create_project(
         self,
         project_id: str,
@@ -363,23 +440,34 @@ class SpatialEngineV2:
         city: str = "自定义基地",
         clone_default: bool = True,
         description: str = "",
+        bbox: list[float] | None = None,
     ) -> dict[str, Any]:
         """Create a new isolated project workspace under data/projects/<project_id>/."""
         clean_id = re.sub(r"[^a-zA-Z0-9_\-]", "_", (project_id or "").strip()).strip("_")
         if not clean_id:
             raise ValueError("Invalid project_id: must contain alphanumeric characters.")
 
+        parsed_bbox: list[float] | None = None
+        if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+            try:
+                parsed_bbox = [float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])]
+            except (TypeError, ValueError):
+                parsed_bbox = None
+
         with self._lock:
             reg = self._ensure_registry()
             now = _utc_now_iso()
-            entry = {
+            entry: dict[str, Any] = {
                 "project_id": clean_id,
                 "name": (name or clean_id).strip(),
                 "city": (city or "自定义基地").strip(),
                 "created_at": reg["projects"].get(clean_id, {}).get("created_at", now),
                 "updated_at": now,
                 "description": description or f"{city}独立规划工作区",
+                "clone_default": bool(clone_default),
             }
+            if parsed_bbox:
+                entry["bbox"] = parsed_bbox
             reg["projects"][clean_id] = entry
             self._write_registry(reg)
             self._project_dir(clean_id)
@@ -394,9 +482,106 @@ class SpatialEngineV2:
                     shutil.copy2(pq_file, target_pq)
 
         self.ensure_project_initialized(clean_id)
+        if not clone_default and parsed_bbox:
+            self._seed_custom_bbox_workspace(clean_id, entry["name"], entry["city"], parsed_bbox)
+
         entry_out = dict(entry)
         entry_out["is_active"] = clean_id == reg["active_project_id"]
         return entry_out
+
+    def _seed_custom_bbox_workspace(
+        self,
+        project_id: str,
+        site_name: str,
+        city_name: str,
+        bbox: list[float],
+    ) -> None:
+        """Seed a clean 1-boundary + 2x2 starter editable plots from a student's custom city bbox."""
+        min_lon, min_lat, max_lon, max_lat = [float(v) for v in bbox]
+        if min_lon > max_lon:
+            min_lon, max_lon = max_lon, min_lon
+        if min_lat > max_lat:
+            min_lat, max_lat = max_lat, min_lat
+        lon_m, lat_m, deg2_m2 = _metric_factors_for_lat((min_lat + max_lat) * 0.5)
+        plock = self._get_project_lock(project_id)
+        with plock:
+            conn = self._get_connection(project_id)
+            pq_dir = self._parquet_dir(project_id)
+            if self._table_count(conn, "plots") > 0:
+                return
+
+            bnd_area = abs(max_lon - min_lon) * abs(max_lat - min_lat) * deg2_m2
+            conn.execute("DELETE FROM boundary").fetchall()
+            conn.execute(
+                """
+                INSERT INTO boundary (id, name, area_m2, min_lon, min_lat, max_lon, max_lat, geom)
+                SELECT 1, ?, ?, ?, ?, ?, ?, ST_MakeEnvelope(?, ?, ?, ?)
+                """,
+                [f"{city_name}·{site_name}研究红线", bnd_area, min_lon, min_lat, max_lon, max_lat, min_lon, min_lat, max_lon, max_lat],
+            ).fetchall()
+            self._normalize_geom_crs(conn, "boundary")
+
+            # Seed 2x2 editable starter planning plots inside the central 64% of the study boundary
+            dlon = max(0.002, (max_lon - min_lon) * 0.32)
+            dlat = max(0.002, (max_lat - min_lat) * 0.32)
+            cx = (min_lon + max_lon) * 0.5
+            cy = (min_lat + max_lat) * 0.5
+            gap_lon = dlon * 0.14
+            gap_lat = dlat * 0.14
+            starter_cells = [
+                (1, f"{site_name}-A1 商住混合单元", cx - dlon, cy + gap_lat * 0.5, cx - gap_lon * 0.5, cy + dlat, "MIX", 24.0, 2.2),
+                (2, f"{site_name}-B1 商务文创单元", cx + gap_lon * 0.5, cy + gap_lat * 0.5, cx + dlon, cy + dlat, "B1B2", 36.0, 3.0),
+                (3, f"{site_name}-R1 宜居社区单元", cx - dlon, cy - dlat, cx - gap_lon * 0.5, cy - gap_lat * 0.5, "R2", 18.0, 1.8),
+                (4, f"{site_name}-G1 生态口袋公园", cx + gap_lon * 0.5, cy - dlat, cx + dlon, cy - gap_lat * 0.5, "G1", 6.0, 0.2),
+            ]
+            conn.execute("DELETE FROM plots").fetchall()
+            for pid, pname, x0, y0, x1, y1, lu_code, h_m, far_val in starter_cells:
+                area_m2 = max(1800.0, abs(x1 - x0) * abs(y1 - y0) * deg2_m2)
+                conn.execute(
+                    """
+                    INSERT INTO plots (plot_id, name, shape_area, min_lon, min_lat, max_lon, max_lat, geom)
+                    SELECT ?, ?, ?, ?, ?, ?, ?, ST_MakeEnvelope(?, ?, ?, ?)
+                    """,
+                    [pid, pname, area_m2, x0, y0, x1, y1, x0, y0, x1, y1],
+                ).fetchall()
+                lu_meta = GB_LANDUSE_CATALOG.get(lu_code, GB_LANDUSE_CATALOG["MIX"])
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO plot_massing_schemes (
+                        plot_id, landuse_code, landuse_label, renewal_mode,
+                        height_m, height_limit_m, podium_height_m, tower_coverage_ratio,
+                        target_far, target_bcr, target_green_ratio, setback_m, floor_height_m, notes, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        pid,
+                        lu_code,
+                        lu_meta["label"],
+                        "微更新改造",
+                        h_m,
+                        round(max(24.0, h_m * 1.2), 1),
+                        min(12.0, h_m),
+                        0.65,
+                        far_val,
+                        lu_meta["default_bcr"],
+                        0.28,
+                        5.0,
+                        3.6,
+                        "学生课程基地初始可编辑控规地块",
+                        time.time(),
+                    ],
+                ).fetchall()
+
+            self._normalize_geom_crs(conn, "plots")
+            for tbl_name, pq_name in (("boundary", "boundary.parquet"), ("plots", "plots.parquet")):
+                try:
+                    posix_pq = str((pq_dir / pq_name).resolve()).replace("\\", "/")
+                    conn.execute(f'COPY (SELECT * FROM "{tbl_name}") TO \'{posix_pq}\' (FORMAT PARQUET)').fetchall()
+                except Exception:
+                    pass
+            conn.execute("DROP TABLE IF EXISTS fused_plots").fetchall()
+            self._bump_version(project_id)
+            self._mvt_cache.clear()
 
     def switch_project(self, project_id: str) -> dict[str, Any]:
         """Switch active project, update runtime_adapter state, and invalidate MVT cache.
@@ -1067,6 +1252,93 @@ class SpatialEngineV2:
         conn.unregister("_tmp_nlp_df")
         return cnt
 
+    def _ensure_empty_schema(self, conn: duckdb.DuckDBPyConnection, pq_dir: Path) -> dict[str, int]:
+        """Initialize clean zero-contamination tables when clone_default=False (loads project-local parquet if present)."""
+        counts: dict[str, int] = {}
+        empty_ddls: dict[str, str] = {
+            "boundary": """
+                CREATE TABLE IF NOT EXISTS boundary (
+                    id INTEGER, name VARCHAR, area_m2 DOUBLE,
+                    min_lon DOUBLE, min_lat DOUBLE, max_lon DOUBLE, max_lat DOUBLE,
+                    geom GEOMETRY
+                )
+            """,
+            "plots": """
+                CREATE TABLE IF NOT EXISTS plots (
+                    plot_id INTEGER, name VARCHAR, shape_area DOUBLE,
+                    min_lon DOUBLE, min_lat DOUBLE, max_lon DOUBLE, max_lat DOUBLE,
+                    geom GEOMETRY
+                )
+            """,
+            "buildings": """
+                CREATE TABLE IF NOT EXISTS buildings (
+                    bldg_id INTEGER, floor DOUBLE, height_m DOUBLE, is_historical BOOLEAN,
+                    prop_style VARCHAR, hist_name VARCHAR, hist_batch VARCHAR, footprint_m2 DOUBLE,
+                    min_lon DOUBLE, min_lat DOUBLE, max_lon DOUBLE, max_lat DOUBLE,
+                    geom GEOMETRY
+                )
+            """,
+            "landuse": """
+                CREATE TABLE IF NOT EXISTS landuse (
+                    lu_id INTEGER, class_code INTEGER, lu_type VARCHAR, gb_code VARCHAR, color VARCHAR,
+                    area_m2 DOUBLE, min_lon DOUBLE, min_lat DOUBLE, max_lon DOUBLE, max_lat DOUBLE,
+                    geom GEOMETRY
+                )
+            """,
+            "roads": """
+                CREATE TABLE IF NOT EXISTS roads (
+                    road_id INTEGER, osm_id VARCHAR, name VARCHAR, fclass VARCHAR, level INTEGER,
+                    road_type VARCHAR, length_m DOUBLE,
+                    min_lon DOUBLE, min_lat DOUBLE, max_lon DOUBLE, max_lat DOUBLE,
+                    geom GEOMETRY
+                )
+            """,
+            "rails": """
+                CREATE TABLE IF NOT EXISTS rails (
+                    rail_id INTEGER, osm_id VARCHAR, name VARCHAR, fclass VARCHAR,
+                    min_lon DOUBLE, min_lat DOUBLE, max_lon DOUBLE, max_lat DOUBLE,
+                    geom GEOMETRY
+                )
+            """,
+            "water": """
+                CREATE TABLE IF NOT EXISTS water (
+                    water_id INTEGER, name VARCHAR, fclass VARCHAR,
+                    min_lon DOUBLE, min_lat DOUBLE, max_lon DOUBLE, max_lat DOUBLE,
+                    geom GEOMETRY
+                )
+            """,
+            "poi": """
+                CREATE TABLE IF NOT EXISTS poi (
+                    poi_id INTEGER, name VARCHAR, category VARCHAR, address VARCHAR,
+                    lon DOUBLE, lat DOUBLE, geom GEOMETRY
+                )
+            """,
+            "traffic": """
+                CREATE TABLE IF NOT EXISTS traffic (
+                    node_id INTEGER, name VARCHAR, node_type VARCHAR, volume DOUBLE, congestion DOUBLE,
+                    lon DOUBLE, lat DOUBLE, geom GEOMETRY
+                )
+            """,
+            "gvi": """
+                CREATE TABLE IF NOT EXISTS gvi (
+                    point_id INTEGER, gvi DOUBLE, svf DOUBLE, enclosure DOUBLE, clutter DOUBLE, bvi DOUBLE,
+                    lon DOUBLE, lat DOUBLE, geom GEOMETRY
+                )
+            """,
+            "nlp": """
+                CREATE TABLE IF NOT EXISTS nlp (
+                    doc_id INTEGER, sentiment DOUBLE, topic VARCHAR, source VARCHAR, text VARCHAR,
+                    lon DOUBLE, lat DOUBLE, geom GEOMETRY
+                )
+            """,
+        }
+        for tbl_name, ddl in empty_ddls.items():
+            cnt = self._try_load_cached_table(conn, tbl_name, pq_dir / f"{tbl_name}.parquet")
+            if cnt == 0 and not self._table_exists(conn, tbl_name):
+                conn.execute(ddl).fetchall()
+            counts[tbl_name] = self._table_count(conn, tbl_name)
+        return counts
+
     def ensure_project_initialized(self, project_id: str | None = None) -> dict[str, Any]:
         """Ensure project's DuckDB spatial tables and GeoParquet cache are initialized."""
         proj_id = self._resolve_project_id(project_id)
@@ -1087,19 +1359,43 @@ class SpatialEngineV2:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS plot_massing_schemes (
+                    plot_id INTEGER PRIMARY KEY,
+                    landuse_code VARCHAR,
+                    landuse_label VARCHAR,
+                    renewal_mode VARCHAR,
+                    height_m DOUBLE,
+                    height_limit_m DOUBLE,
+                    podium_height_m DOUBLE,
+                    tower_coverage_ratio DOUBLE,
+                    target_far DOUBLE,
+                    target_bcr DOUBLE,
+                    target_green_ratio DOUBLE,
+                    setback_m DOUBLE,
+                    floor_height_m DOUBLE,
+                    notes VARCHAR,
+                    updated_at DOUBLE
+                )
+                """
+            )
 
             counts: dict[str, int] = {}
-            counts["boundary"] = self._ingest_boundary(conn, Path(GIS_FILES["boundary"]), pq_dir / "boundary.parquet")
-            counts["plots"] = self._ingest_plots(conn, Path(GIS_FILES["plots"]), pq_dir / "plots.parquet")
-            counts["buildings"] = self._ingest_buildings(conn, Path(GIS_FILES["buildings"]), pq_dir / "buildings.parquet")
-            counts["landuse"] = self._ingest_landuse(conn, Path(GIS_FILES["landuse"]), pq_dir / "landuse.parquet")
-            counts["roads"] = self._ingest_roads(conn, Path(GIS_FILES["roads"]), pq_dir / "roads.parquet")
-            counts["rails"] = self._ingest_rails(conn, Path(GIS_FILES["rails"]), pq_dir / "rails.parquet")
-            counts["water"] = self._ingest_water(conn, STATIC_DIR / "water.geojson", pq_dir / "water.parquet")
-            counts["poi"] = self._ingest_poi(conn, pq_dir / "poi.parquet")
-            counts["traffic"] = self._ingest_traffic(conn, pq_dir / "traffic.parquet")
-            counts["gvi"] = self._ingest_gvi(conn, pq_dir / "gvi.parquet")
-            counts["nlp"] = self._ingest_nlp(conn, pq_dir / "nlp.parquet")
+            if proj_id != DEFAULT_PROJECT_ID and not self._project_clone_default(proj_id):
+                counts = self._ensure_empty_schema(conn, pq_dir)
+            else:
+                counts["boundary"] = self._ingest_boundary(conn, Path(GIS_FILES["boundary"]), pq_dir / "boundary.parquet")
+                counts["plots"] = self._ingest_plots(conn, Path(GIS_FILES["plots"]), pq_dir / "plots.parquet")
+                counts["buildings"] = self._ingest_buildings(conn, Path(GIS_FILES["buildings"]), pq_dir / "buildings.parquet")
+                counts["landuse"] = self._ingest_landuse(conn, Path(GIS_FILES["landuse"]), pq_dir / "landuse.parquet")
+                counts["roads"] = self._ingest_roads(conn, Path(GIS_FILES["roads"]), pq_dir / "roads.parquet")
+                counts["rails"] = self._ingest_rails(conn, Path(GIS_FILES["rails"]), pq_dir / "rails.parquet")
+                counts["water"] = self._ingest_water(conn, STATIC_DIR / "water.geojson", pq_dir / "water.parquet")
+                counts["poi"] = self._ingest_poi(conn, pq_dir / "poi.parquet")
+                counts["traffic"] = self._ingest_traffic(conn, pq_dir / "traffic.parquet")
+                counts["gvi"] = self._ingest_gvi(conn, pq_dir / "gvi.parquet")
+                counts["nlp"] = self._ingest_nlp(conn, pq_dir / "nlp.parquet")
 
             self._initialized_projects.add(proj_id)
             if proj_id not in self._project_versions:
@@ -1132,7 +1428,8 @@ class SpatialEngineV2:
             if not force_rebuild and self._table_exists(conn, "fused_plots") and self._table_count(conn, "fused_plots") > 0:
                 df_cached = conn.execute("SELECT * FROM fused_plots ORDER BY plot_id").df()
                 if not df_cached.empty:
-                    return df_cached.to_dict(orient="records")
+                    records = df_cached.to_dict(orient="records")
+                    return self._enrich_fused_with_massing(conn, records)
 
             # Ensure uniform CRS once before spatial join (0.05ms no-op if already OGC:CRS84)
             for _tbl in ("plots", "buildings", "landuse", "poi", "gvi", "nlp", "traffic", "road_syntax_v2"):
@@ -1157,14 +1454,14 @@ class SpatialEngineV2:
 
             # Global fallback averages from point tables
             gvi_global = self._fetch_one(conn, "SELECT COALESCE(AVG(gvi), 15.5), COALESCE(AVG(svf), 36.0) FROM gvi")
-            global_gvi_mean = float(gvi_global[0]) if gvi_global else 15.5
-            global_svf_mean = float(gvi_global[1]) if gvi_global else 36.0
+            global_gvi_mean = float(gvi_global[0]) if (gvi_global and gvi_global[0] is not None) else 15.5
+            global_svf_mean = float(gvi_global[1]) if (gvi_global and gvi_global[1] is not None) else 36.0
 
             nlp_global = self._fetch_one(conn, "SELECT COALESCE(AVG(sentiment), 0.65) FROM nlp")
-            global_nlp_mean = float(nlp_global[0]) if nlp_global else 0.65
+            global_nlp_mean = float(nlp_global[0]) if (nlp_global and nlp_global[0] is not None) else 0.65
 
             tr_global = self._fetch_one(conn, "SELECT COALESCE(AVG(volume * (1.0 + congestion)), 650.0) FROM traffic")
-            global_traffic_mean = float(tr_global[0]) if tr_global else 650.0
+            global_traffic_mean = float(tr_global[0]) if (tr_global and tr_global[0] is not None) else 650.0
 
             has_syntax = self._table_exists(conn, "road_syntax_v2") and self._table_count(conn, "road_syntax_v2") > 0
             global_syntax_mean = 1.25
@@ -1177,6 +1474,9 @@ class SpatialEngineV2:
             fused_records: list[dict[str, Any]] = []
 
             for pid, pname, area_m2, min_lon, min_lat, max_lon, max_lat in plot_rows:
+                center_lon = round((float(min_lon) + float(max_lon)) * 0.5, 6)
+                center_lat = round((float(min_lat) + float(max_lat)) * 0.5, 6)
+                _, _, local_deg2_m2 = _metric_factors_for_lat(center_lat)
                 area_m2 = float(area_m2)
 
                 # 1. Buildings join (direct intersection first; buffered catchment fallback if 0)
@@ -1240,8 +1540,8 @@ class SpatialEngineV2:
                 far = round(max(0.10, gfa_sum / max(1.0, area_m2)), 4)
                 avg_floor = round(max(1.0, avg_floor), 2)
 
-                # 2. Dominant landuse join
-                lu_row = conn.execute(
+                # 2. Dominant landuse join (safe when landuse table is empty in clean student projects)
+                lu_rows = conn.execute(
                     """
                     SELECT l.lu_type, SUM(ST_Area(ST_Intersection(p.geom, l.geom))) AS overlap_area
                     FROM plots p
@@ -1255,8 +1555,8 @@ class SpatialEngineV2:
                     LIMIT 1
                     """,
                     [pid],
-                ).fetchall()[0]
-                dominant_lu = str(lu_row[0]) if (lu_row and lu_row[0]) else "商业服务业"
+                ).fetchall()
+                dominant_lu = str(lu_rows[0][0]) if (lu_rows and lu_rows[0][0]) else "综合更新混合"
 
                 # 3. POI count & density (plot + walkable street frontage catchment)
                 poi_cnt = 0
@@ -1352,12 +1652,15 @@ class SpatialEngineV2:
                     "name": str(pname),
                     "area_m2": round(area_m2, 2),
                     "area_ha": round(area_m2 / 10000.0, 2),
+                    "lon": center_lon,
+                    "lat": center_lat,
                     "bldg_count": int(bldg_count),
                     "footprint_sum_m2": round(fp_sum, 2),
                     "gfa_sum_m2": round(gfa_sum, 2),
                     "bcr": bcr,
                     "far": far,
                     "avg_floor": avg_floor,
+                    "existing_height_m": round(max(3.2, avg_floor * 3.2), 1),
                     "hist_bldg_count": int(hist_cnt),
                     "dominant_landuse": dominant_lu,
                     "poi_count": int(poi_cnt),
@@ -1376,10 +1679,124 @@ class SpatialEngineV2:
             conn.execute("CREATE TABLE fused_plots AS SELECT * FROM _tmp_fused_plots")
             conn.unregister("_tmp_fused_plots")
 
-            return fused_records
+            return self._enrich_fused_with_massing(conn, fused_records)
+
+    def _enrich_fused_with_massing(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        records: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Attach custom parametric massing, height control envelopes, and GB50180 daylight spacing."""
+        if not records:
+            return []
+
+        schemes: dict[int, dict[str, Any]] = {}
+        if self._table_exists(conn, "plot_massing_schemes"):
+            rows = conn.execute(
+                """
+                SELECT
+                    plot_id, landuse_code, landuse_label, renewal_mode,
+                    height_m, height_limit_m, podium_height_m, tower_coverage_ratio,
+                    target_far, target_bcr, target_green_ratio, setback_m, floor_height_m, notes
+                FROM plot_massing_schemes
+                """
+            ).fetchall()
+            for r in rows:
+                schemes[int(r[0])] = {
+                    "landuse_code": r[1],
+                    "landuse_label": r[2],
+                    "renewal_mode": r[3],
+                    "height_m": r[4],
+                    "height_limit_m": r[5],
+                    "podium_height_m": r[6],
+                    "tower_coverage_ratio": r[7],
+                    "target_far": r[8],
+                    "target_bcr": r[9],
+                    "target_green_ratio": r[10],
+                    "setback_m": r[11],
+                    "floor_height_m": r[12],
+                    "notes": r[13],
+                }
+
+        enriched: list[dict[str, Any]] = []
+        for rec in records:
+            item = dict(rec)
+            pid = int(item.get("plot_id", 0))
+            area_m2 = max(500.0, float(item.get("area_m2", 10000.0)))
+            existing_h = float(item.get("existing_height_m") or max(3.2, float(item.get("avg_floor", 3.0)) * 3.2))
+            item["existing_height_m"] = round(existing_h, 1)
+
+            # Determine default center lat for solar spacing if lon/lat not stored on cached table
+            lat_val = float(item.get("lat") or 43.896)
+            if "lon" not in item or "lat" not in item or not item.get("lat"):
+                pbox = self._fetch_one(conn, "SELECT min_lon, min_lat, max_lon, max_lat FROM plots WHERE plot_id = ?", [pid])
+                if pbox and pbox[0] is not None:
+                    item["lon"] = round((float(pbox[0]) + float(pbox[2])) * 0.5, 6)
+                    item["lat"] = round((float(pbox[1]) + float(pbox[3])) * 0.5, 6)
+                    lat_val = float(item["lat"])
+                else:
+                    item.setdefault("lon", 125.335)
+                    item.setdefault("lat", 43.896)
+
+            sch = schemes.get(pid)
+            if sch and sch.get("height_m") is not None:
+                custom_h = float(sch["height_m"])
+                effective_h = custom_h
+                h_limit = float(sch.get("height_limit_m") or max(24.0, round(custom_h * 1.2, 1)))
+                podium_h = float(sch.get("podium_height_m") or min(12.0, effective_h))
+                podium_h = max(3.0, min(effective_h, podium_h))
+                tower_cov = float(sch.get("tower_coverage_ratio") or 0.65)
+                setback_m = float(sch.get("setback_m") if sch.get("setback_m") is not None else 4.0)
+                floor_h = float(sch.get("floor_height_m") or 3.6)
+                planned_far = float(sch.get("target_far") or round(float(item.get("far", 1.4)), 2))
+                planned_bcr = float(sch.get("target_bcr") or round(float(item.get("bcr", 0.32)), 3))
+                planned_green = float(sch.get("target_green_ratio") if sch.get("target_green_ratio") is not None else 0.28)
+                lu_code = str(sch.get("landuse_code") or "MIX")
+                lu_label = str(sch.get("landuse_label") or GB_LANDUSE_CATALOG.get(lu_code, {}).get("label") or item.get("dominant_landuse", "综合更新单元"))
+                renewal_mode = str(sch.get("renewal_mode") or "微更新改造")
+            else:
+                custom_h = None
+                effective_h = existing_h
+                h_limit = 24.0 if existing_h <= 20.0 else round(math.ceil(existing_h / 6.0) * 6.0 + 6.0, 1)
+                podium_h = min(12.0, effective_h)
+                tower_cov = 0.65
+                setback_m = 4.0
+                floor_h = 3.6
+                planned_far = round(float(item.get("far", 1.4)), 2)
+                planned_bcr = round(float(item.get("bcr", 0.32)), 3)
+                planned_green = 0.28
+                lu_code = "MIX"
+                lu_label = str(item.get("dominant_landuse") or "混合更新用地")
+                renewal_mode = "现状保留评估"
+
+            solar_k = _solar_spacing_coeff_for_lat(lat_val)
+            lu_rgb = GB_LANDUSE_CATALOG.get(lu_code, GB_LANDUSE_CATALOG["MIX"])["color"]
+            item.update({
+                "custom_height_m": round(custom_h, 1) if custom_h is not None else None,
+                "effective_height_m": round(effective_h, 1),
+                "height_limit_m": round(h_limit, 1),
+                "podium_height_m": round(podium_h, 1),
+                "tower_coverage_ratio": round(tower_cov, 2),
+                "setback_m": round(setback_m, 1),
+                "floor_height_m": round(floor_h, 2),
+                "planned_far": round(planned_far, 2),
+                "planned_bcr": round(planned_bcr, 3),
+                "planned_green_ratio": round(planned_green, 3),
+                "planned_gfa_m2": round(area_m2 * planned_far, 1),
+                "estimated_floors": max(1, int(round(effective_h / max(2.8, floor_h)))),
+                "landuse_code": lu_code,
+                "landuse_label": lu_label,
+                "landuse_color": lu_rgb,
+                "renewal_mode": renewal_mode,
+                "height_exceeded": bool(effective_h > h_limit + 0.05),
+                "solar_spacing_coeff": solar_k,
+                "solar_spacing_m": round(effective_h * solar_k, 1),
+            })
+            enriched.append(item)
+        return enriched
 
     def get_fused_plots_geojson(self, project_id: str | None = None) -> dict[str, Any]:
-        """Return a GeoJSON FeatureCollection of key plots enriched with all fused_plots metrics and MPI score."""
+        """Return a GeoJSON FeatureCollection of key plots enriched with all fused_plots metrics, custom heights, and MPI."""
         proj_id = self._resolve_project_id(project_id)
         plock = self._get_project_lock(proj_id)
 
@@ -1390,64 +1807,72 @@ class SpatialEngineV2:
                 self.build_fused_plots_table(proj_id)
 
             mpi_res = self.compute_ahp_mpi(project_id=proj_id)
-            mpi_by_id = {int(item["plot_id"]): item for item in mpi_res.get("ranking", [])}
+            ranked = mpi_res.get("ranking", [])
+            mpi_by_id = {int(item["plot_id"]): item for item in ranked}
+            fused_by_id = {int(f["plot_id"]): f for f in self._enrich_fused_with_massing(conn, ranked)}
 
             rows = conn.execute(
                 """
                 SELECT
-                    f.plot_id,
-                    f.name,
-                    f.area_m2,
-                    f.bldg_count,
-                    f.footprint_sum_m2,
-                    f.gfa_sum_m2,
-                    f.bcr,
-                    f.far,
-                    f.avg_floor,
-                    f.hist_bldg_count,
-                    f.dominant_landuse,
-                    f.poi_count,
-                    f.poi_density,
-                    f.gvi_mean,
-                    f.svf_mean,
-                    f.nlp_sentiment_mean,
-                    f.syntax_int_mean,
-                    f.traffic_load_mean,
-                    f.updated_at,
+                    p.plot_id,
+                    p.name,
+                    GREATEST(1000.0, COALESCE(p.shape_area, ST_Area(p.geom) * ?)) AS area_m2,
                     ST_AsGeoJSON(p.geom) AS geom_json
-                FROM fused_plots f
-                JOIN plots p ON f.plot_id = p.plot_id
-                ORDER BY f.plot_id
-                """
+                FROM plots p
+                ORDER BY p.plot_id
+                """,
+                [_DEG2_TO_M2_439],
             ).fetchall()
 
             features: list[dict[str, Any]] = []
             for r in rows:
                 pid = int(r[0])
                 mpi_info = mpi_by_id.get(pid, {})
+                f = fused_by_id.get(pid, {})
+                area_m2 = float(f.get("area_m2") or r[2] or 10000.0)
                 props = {
                     "plot_id": pid,
                     "OBJECTID": pid,
-                    "name": r[1],
-                    "area_m2": float(r[2]),
-                    "Shape_Area": float(r[2]),
-                    "area_ha": round(float(r[2]) / 10000.0, 2),
-                    "bldg_count": int(r[3]),
-                    "footprint_sum_m2": float(r[4]),
-                    "gfa_sum_m2": float(r[5]),
-                    "bcr": float(r[6]),
-                    "far": float(r[7]),
-                    "avg_floor": float(r[8]),
-                    "hist_bldg_count": int(r[9]),
-                    "dominant_landuse": r[10],
-                    "poi_count": int(r[11]),
-                    "poi_density": float(r[12]),
-                    "gvi_mean": float(r[13]),
-                    "svf_mean": float(r[14]),
-                    "nlp_sentiment_mean": float(r[15]),
-                    "syntax_int_mean": float(r[16]),
-                    "traffic_load_mean": float(r[17]),
-                    "updated_at": float(r[18]),
+                    "name": f.get("name") or r[1],
+                    "area_m2": area_m2,
+                    "Shape_Area": area_m2,
+                    "area_ha": round(area_m2 / 10000.0, 2),
+                    "lon": float(f.get("lon", 125.335)),
+                    "lat": float(f.get("lat", 43.896)),
+                    "bldg_count": int(f.get("bldg_count", 0)),
+                    "footprint_sum_m2": float(f.get("footprint_sum_m2", 0.0)),
+                    "gfa_sum_m2": float(f.get("gfa_sum_m2", 0.0)),
+                    "bcr": float(f.get("bcr", 0.3)),
+                    "far": float(f.get("far", 1.4)),
+                    "avg_floor": float(f.get("avg_floor", 3.0)),
+                    "existing_height_m": float(f.get("existing_height_m", 9.6)),
+                    "custom_height_m": f.get("custom_height_m"),
+                    "effective_height_m": float(f.get("effective_height_m", 9.6)),
+                    "height_limit_m": float(f.get("height_limit_m", 24.0)),
+                    "podium_height_m": float(f.get("podium_height_m", 9.6)),
+                    "tower_coverage_ratio": float(f.get("tower_coverage_ratio", 0.65)),
+                    "setback_m": float(f.get("setback_m", 4.0)),
+                    "floor_height_m": float(f.get("floor_height_m", 3.6)),
+                    "planned_far": float(f.get("planned_far", f.get("far", 1.4))),
+                    "planned_bcr": float(f.get("planned_bcr", f.get("bcr", 0.3))),
+                    "planned_green_ratio": float(f.get("planned_green_ratio", 0.28)),
+                    "planned_gfa_m2": float(f.get("planned_gfa_m2", area_m2 * 1.4)),
+                    "estimated_floors": int(f.get("estimated_floors", 3)),
+                    "landuse_code": str(f.get("landuse_code", "MIX")),
+                    "landuse_label": str(f.get("landuse_label", "混合更新用地")),
+                    "landuse_color": f.get("landuse_color", [0, 113, 227]),
+                    "renewal_mode": str(f.get("renewal_mode", "现状保留评估")),
+                    "height_exceeded": bool(f.get("height_exceeded", False)),
+                    "solar_spacing_m": float(f.get("solar_spacing_m", 16.0)),
+                    "hist_bldg_count": int(f.get("hist_bldg_count", 0)),
+                    "dominant_landuse": f.get("dominant_landuse", "混合用地"),
+                    "poi_count": int(f.get("poi_count", 0)),
+                    "poi_density": float(f.get("poi_density", 0.0)),
+                    "gvi_mean": float(f.get("gvi_mean", 15.0)),
+                    "svf_mean": float(f.get("svf_mean", 35.0)),
+                    "nlp_sentiment_mean": float(f.get("nlp_sentiment_mean", 0.65)),
+                    "syntax_int_mean": float(f.get("syntax_int_mean", 1.2)),
+                    "traffic_load_mean": float(f.get("traffic_load_mean", 500.0)),
                     "mpi_score": float(mpi_info.get("mpi_score", 78.0)),
                     "rank": int(mpi_info.get("rank", pid)),
                     "priority": mpi_info.get("priority", "P2 重点更新"),
@@ -1456,13 +1881,393 @@ class SpatialEngineV2:
                     "type": "Feature",
                     "id": pid,
                     "properties": props,
-                    "geometry": json.loads(r[19]) if r[19] else None,
+                    "geometry": json.loads(r[3]) if r[3] else None,
                 })
 
             return {
                 "type": "FeatureCollection",
                 "features": features,
             }
+
+    # ═══════════════════════════════════════════════════════════════════
+    # 3B. Parametric Massing, Custom Plot Height & Interactive Plot Drawing
+    # ═══════════════════════════════════════════════════════════════════
+
+    def upsert_plot_massing(
+        self,
+        plot_id: int | str,
+        params: dict[str, Any],
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Upsert parametric plot height & regulatory metrics using height_driven or far_driven coupling."""
+        proj_id = self._resolve_project_id(project_id)
+        plock = self._get_project_lock(proj_id)
+
+        with plock:
+            self.ensure_project_initialized(proj_id)
+            conn = self._get_connection(proj_id)
+            plots_list = self.build_fused_plots_table(proj_id)
+            target = next((p for p in plots_list if str(p.get("plot_id")) == str(plot_id)), None)
+            if not target:
+                raise ValueError(f"Plot '{plot_id}' not found in project '{proj_id}'.")
+
+            pid = int(target["plot_id"])
+            area_m2 = max(500.0, float(target.get("area_m2", 10000.0)))
+            lat_val = float(target.get("lat") or 43.896)
+
+            solve_mode = str(params.get("solve_mode") or "height_driven").strip().lower()
+            lu_code = str(params.get("landuse_code") or target.get("landuse_code") or "MIX").strip()
+            lu_meta = GB_LANDUSE_CATALOG.get(lu_code, GB_LANDUSE_CATALOG["MIX"])
+            lu_label = str(params.get("landuse_label") or lu_meta["label"])
+            renewal_mode = str(params.get("renewal_mode") or target.get("renewal_mode") or "微更新改造")
+
+            floor_h = max(2.8, min(6.0, float(params.get("floor_height_m") or target.get("floor_height_m") or 3.6)))
+            setback_m = max(0.0, min(25.0, float(params.get("setback_m") if params.get("setback_m") is not None else target.get("setback_m", 4.0))))
+            tower_cov = max(0.35, min(0.95, float(params.get("tower_coverage_ratio") or target.get("tower_coverage_ratio") or 0.65)))
+            bcr = max(0.05, min(0.75, float(params.get("target_bcr") if params.get("target_bcr") is not None else target.get("planned_bcr", 0.32))))
+            green_ratio = max(0.05, min(0.85, float(params.get("target_green_ratio") if params.get("target_green_ratio") is not None else max(0.15, round(1.0 - bcr - 0.18, 2)))))
+            h_limit = max(6.0, min(250.0, float(params.get("height_limit_m") or target.get("height_limit_m") or 24.0)))
+
+            # Shrinkage factor due to perimeter setback inside the parcel
+            eff_side_m = max(20.0, math.sqrt(area_m2))
+            buildable_ratio = max(0.35, min(1.0, ((eff_side_m - 2.0 * setback_m) / eff_side_m) ** 2))
+
+            if solve_mode == "far_driven":
+                target_far = max(0.1, min(12.0, float(params.get("target_far") or target.get("planned_far") or 2.0)))
+                podium_h = max(3.0, min(24.0, float(params.get("podium_height_m") or target.get("podium_height_m") or 9.0)))
+                podium_floors = max(1.0, podium_h / floor_h)
+                effective_bcr = max(0.08, bcr * buildable_ratio)
+                podium_far = effective_bcr * podium_floors
+                if target_far <= podium_far:
+                    height_m = max(3.5, (target_far / effective_bcr) * floor_h)
+                    podium_h = min(podium_h, height_m)
+                else:
+                    rem_far = target_far - podium_far
+                    tower_bcr = max(0.05, effective_bcr * tower_cov)
+                    tower_floors = rem_far / tower_bcr
+                    height_m = podium_h + tower_floors * floor_h
+                height_m = round(max(3.5, min(240.0, height_m)), 1)
+            else:
+                raw_h = params.get("height_m") if params.get("height_m") is not None else params.get("effective_height_m")
+                height_m = max(3.5, min(240.0, float(raw_h if raw_h is not None else target.get("effective_height_m", 18.0))))
+                podium_h = max(3.0, min(height_m, float(params.get("podium_height_m") or min(12.0, height_m))))
+                effective_bcr = max(0.08, bcr * buildable_ratio)
+                podium_floors = podium_h / floor_h
+                tower_floors = max(0.0, (height_m - podium_h) / floor_h)
+                target_far = round(max(0.1, effective_bcr * (podium_floors + tower_floors * tower_cov)), 2)
+
+            notes = str(params.get("notes") or f"{solve_mode} 参数化控高推导")
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO plot_massing_schemes (
+                    plot_id, landuse_code, landuse_label, renewal_mode,
+                    height_m, height_limit_m, podium_height_m, tower_coverage_ratio,
+                    target_far, target_bcr, target_green_ratio, setback_m, floor_height_m, notes, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    pid,
+                    lu_code,
+                    lu_label,
+                    renewal_mode,
+                    round(height_m, 1),
+                    round(h_limit, 1),
+                    round(podium_h, 1),
+                    round(tower_cov, 2),
+                    round(target_far, 2),
+                    round(bcr, 3),
+                    round(green_ratio, 3),
+                    round(setback_m, 1),
+                    round(floor_h, 2),
+                    notes,
+                    time.time(),
+                ],
+            ).fetchall()
+
+        updated_plots = self.build_fused_plots_table(proj_id)
+        updated_plot = next((p for p in updated_plots if int(p.get("plot_id", 0)) == pid), {})
+        massing_fc = self.generate_parametric_massing_geojson(proj_id)
+        total_area = sum(float(p.get("area_m2", 0.0)) for p in updated_plots)
+        total_gfa = sum(float(p.get("planned_gfa_m2", 0.0)) for p in updated_plots)
+        return {
+            "status": "ok",
+            "project_id": proj_id,
+            "plot": updated_plot,
+            "massing": massing_fc,
+            "district_summary": {
+                "plots_count": len(updated_plots),
+                "total_area_m2": round(total_area, 1),
+                "total_planned_gfa_m2": round(total_gfa, 1),
+                "avg_planned_far": round(total_gfa / max(1.0, total_area), 2),
+                "solar_coeff": _solar_spacing_coeff_for_lat(lat_val),
+            },
+        }
+
+    def batch_apply_height_preset(
+        self,
+        preset: str,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Batch-apply a skyline & height control preset across all plots in the active project."""
+        proj_id = self._resolve_project_id(project_id)
+        plock = self._get_project_lock(proj_id)
+        clean_preset = (preset or "human_scale").strip().lower()
+
+        with plock:
+            self.ensure_project_initialized(proj_id)
+            conn = self._get_connection(proj_id)
+            plots_list = self.build_fused_plots_table(proj_id)
+            if clean_preset == "reset_existing":
+                conn.execute("DELETE FROM plot_massing_schemes").fetchall()
+                plots_out = self.build_fused_plots_table(proj_id)
+                return {
+                    "status": "ok",
+                    "preset": clean_preset,
+                    "updated_count": len(plots_out),
+                    "plots": plots_out,
+                    "massing": self.generate_parametric_massing_geojson(proj_id),
+                }
+
+        # Apply outside inner lock via upsert_plot_massing (sorted by syntax accessibility descending)
+        sorted_plots = sorted(
+            plots_list,
+            key=lambda x: (float(x.get("syntax_int_mean", 0.0)), float(x.get("poi_density", 0.0))),
+            reverse=True,
+        )
+        n = max(1, len(sorted_plots))
+        for idx, p in enumerate(sorted_plots):
+            ratio = idx / max(1, n - 1) if n > 1 else 0.0
+            if clean_preset == "heritage_stepped":
+                # Front-line core heritage zone low-rise (12m) -> middle transition (18m) -> outer (24-30m)
+                h = 12.0 if ratio > 0.65 else (18.0 if ratio > 0.3 else 24.0)
+                h_limit = 15.0 if ratio > 0.65 else (21.0 if ratio > 0.3 else 27.0)
+                lu = "B4" if ratio > 0.4 else "R2"
+                bcr, setback = 0.34, 5.0
+            elif clean_preset == "tod_intensive":
+                # Highest syntax/transit hub plots get taller stepped TOD towers (up to 78m), outer stays 24-36m
+                h = round(78.0 - ratio * 50.0, 1)
+                h_limit = round(max(30.0, h + 6.0), 1)
+                lu = "B1B2" if ratio < 0.35 else ("MIX" if ratio < 0.7 else "R2")
+                bcr, setback = 0.38, 6.0
+            else:
+                # human_scale default: warm walkable 15m - 24m skyline
+                h = round(24.0 - ratio * 9.0, 1)
+                h_limit = 27.0
+                lu = "MIX" if ratio < 0.5 else "R2"
+                bcr, setback = 0.32, 4.5
+
+            self.upsert_plot_massing(
+                p["plot_id"],
+                {
+                    "solve_mode": "height_driven",
+                    "height_m": h,
+                    "height_limit_m": h_limit,
+                    "podium_height_m": min(12.0, round(h * 0.45, 1)),
+                    "target_bcr": bcr,
+                    "setback_m": setback,
+                    "landuse_code": lu,
+                    "notes": f"Preset:{clean_preset}",
+                },
+                project_id=proj_id,
+            )
+
+        plots_out = self.build_fused_plots_table(proj_id)
+        return {
+            "status": "ok",
+            "preset": clean_preset,
+            "updated_count": len(plots_out),
+            "plots": plots_out,
+            "massing": self.generate_parametric_massing_geojson(proj_id),
+        }
+
+    def generate_parametric_massing_geojson(self, project_id: str | None = None) -> dict[str, Any]:
+        """Generate Shapely-inset setback podium + stepped tower + height envelope GeoJSON FeatureCollection."""
+        from shapely import affinity
+        from shapely.geometry import mapping, shape
+
+        proj_id = self._resolve_project_id(project_id)
+        fc = self.get_fused_plots_geojson(project_id=proj_id)
+        features: list[dict[str, Any]] = []
+
+        for feat in fc.get("features", []):
+            props = dict(feat.get("properties") or {})
+            geom_raw = feat.get("geometry")
+            if not geom_raw:
+                continue
+            try:
+                geom = shape(geom_raw)
+                if geom.is_empty:
+                    continue
+            except Exception:
+                continue
+
+            pid = int(props.get("plot_id", 0))
+            lat_val = float(props.get("lat") or geom.centroid.y or 43.896)
+            lon_m, lat_m, _ = _metric_factors_for_lat(lat_val)
+            meters_per_deg = max(1.0, (lon_m + lat_m) * 0.5)
+
+            eff_h = float(props.get("effective_height_m", 12.0))
+            h_limit = float(props.get("height_limit_m", 24.0))
+            podium_h = float(props.get("podium_height_m", min(12.0, eff_h)))
+            setback_m = float(props.get("setback_m", 4.0))
+            tower_cov = float(props.get("tower_coverage_ratio", 0.65))
+
+            # 1. Envelope (full parcel footprint extruded at height_limit_m)
+            features.append({
+                "type": "Feature",
+                "id": f"env_{pid}",
+                "properties": {**props, "tier": "envelope", "height_m": h_limit, "base_height_m": 0.0},
+                "geometry": geom_raw,
+            })
+
+            # 2. Podium (perimeter setback inside parcel)
+            setback_deg = max(0.0, setback_m / meters_per_deg)
+            podium_geom = geom.buffer(-setback_deg, join_style=2) if setback_deg > 0 else geom
+            if podium_geom.is_empty or podium_geom.area < geom.area * 0.08:
+                podium_geom = affinity.scale(geom, xfact=0.82, yfact=0.82, origin="center")
+
+            features.append({
+                "type": "Feature",
+                "id": f"podium_{pid}",
+                "properties": {**props, "tier": "podium", "height_m": min(eff_h, podium_h), "base_height_m": 0.0},
+                "geometry": mapping(podium_geom),
+            })
+
+            # 3. Stepped Tower (always emit scaled tower polygon so frontend live height sliders extrude towers at 0ms latency)
+            scale_f = max(0.45, min(0.88, math.sqrt(tower_cov)))
+            tower_geom = affinity.scale(podium_geom, xfact=scale_f, yfact=scale_f, origin="center")
+            if not tower_geom.is_empty:
+                features.append({
+                    "type": "Feature",
+                    "id": f"tower_{pid}",
+                    "properties": {
+                        **props,
+                        "tier": "tower",
+                        "height_m": eff_h,
+                        "base_height_m": min(eff_h, podium_h),
+                    },
+                    "geometry": mapping(tower_geom),
+                })
+
+        return {
+            "type": "FeatureCollection",
+            "features": features,
+        }
+
+    def create_custom_plot(
+        self,
+        name: str,
+        coordinates: list[list[float]],
+        properties: dict[str, Any] | None = None,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Validate & insert a student-drawn polygon plot into DuckDB `plots` + `plots.parquet` + massing."""
+        if not isinstance(coordinates, (list, tuple)) or len(coordinates) < 3:
+            raise ValueError("多边形至少需要 3 个有效坐标顶点 [lon, lat]。")
+
+        ring: list[tuple[float, float]] = []
+        for pt in coordinates:
+            if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                continue
+            lon, lat = float(pt[0]), float(pt[1])
+            if not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):
+                raise ValueError(f"坐标超出 WGS-84 合法范围: ({lon}, {lat})")
+            ring.append((lon, lat))
+        if len(ring) < 3:
+            raise ValueError("有效坐标顶点不足 3 个。")
+        if ring[0] != ring[-1]:
+            ring.append(ring[0])
+
+        from shapely.geometry import Polygon
+
+        poly = Polygon(ring)
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        if poly.is_empty or poly.area <= 1e-11:
+            raise ValueError("手绘多边形面积无效或发生严重自相交，请重新绘制闭合地块。")
+        if poly.geom_type == "MultiPolygon":
+            poly = max(poly.geoms, key=lambda g: g.area)
+
+        minx, miny, maxx, maxy = poly.bounds
+        c_lat = (miny + maxy) * 0.5
+        _, _, local_deg2_m2 = _metric_factors_for_lat(c_lat)
+        area_m2 = round(max(500.0, float(poly.area) * local_deg2_m2), 2)
+        wkt_str = poly.wkt
+
+        proj_id = self._resolve_project_id(project_id)
+        plock = self._get_project_lock(proj_id)
+        clean_name = (name or "").strip() or "学生手绘更新地块"
+        props = dict(properties or {})
+
+        with plock:
+            self.ensure_project_initialized(proj_id)
+            conn = self._get_connection(proj_id)
+            self._normalize_geom_crs(conn, "plots")
+            max_row = self._fetch_one(conn, "SELECT COALESCE(MAX(plot_id), 0) FROM plots")
+            new_pid = int(max_row[0]) + 1 if max_row else 1
+
+            conn.execute(
+                """
+                INSERT INTO plots (plot_id, name, shape_area, min_lon, min_lat, max_lon, max_lat, geom)
+                SELECT ?, ?, ?, ?, ?, ?, ?, ST_SetCRS(ST_GeomFromText(?), 'OGC:CRS84')
+                """,
+                [new_pid, clean_name, area_m2, minx, miny, maxx, maxy, wkt_str],
+            ).fetchall()
+
+            pq_path = self._parquet_dir(proj_id) / "plots.parquet"
+            try:
+                posix_pq = str(pq_path.resolve()).replace("\\", "/")
+                conn.execute(f'COPY (SELECT * FROM plots) TO \'{posix_pq}\' (FORMAT PARQUET)').fetchall()
+            except Exception:
+                pass
+
+            conn.execute("DROP TABLE IF EXISTS fused_plots").fetchall()
+            self._bump_version(proj_id)
+            self._mvt_cache.clear()
+
+        if any(k in props for k in ("height_m", "target_far", "landuse_code", "height_limit_m")):
+            return self.upsert_plot_massing(new_pid, props, project_id=proj_id)
+
+        plots_out = self.build_fused_plots_table(proj_id)
+        created_plot = next((p for p in plots_out if int(p.get("plot_id", 0)) == new_pid), {})
+        return {
+            "status": "ok",
+            "project_id": proj_id,
+            "plot": created_plot,
+            "massing": self.generate_parametric_massing_geojson(proj_id),
+        }
+
+    def delete_custom_plot(self, plot_id: int | str, project_id: str | None = None) -> dict[str, Any]:
+        """Delete a plot and its parametric massing scheme from active DuckDB & GeoParquet."""
+        proj_id = self._resolve_project_id(project_id)
+        plock = self._get_project_lock(proj_id)
+        pid = int(plot_id)
+
+        with plock:
+            self.ensure_project_initialized(proj_id)
+            conn = self._get_connection(proj_id)
+            cnt_before = self._table_count(conn, "plots")
+            if cnt_before <= 1:
+                raise ValueError("工程内至少需保留 1 个重点地块。")
+            conn.execute("DELETE FROM plots WHERE plot_id = ?", [pid]).fetchall()
+            conn.execute("DELETE FROM plot_massing_schemes WHERE plot_id = ?", [pid]).fetchall()
+            pq_path = self._parquet_dir(proj_id) / "plots.parquet"
+            try:
+                posix_pq = str(pq_path.resolve()).replace("\\", "/")
+                conn.execute(f'COPY (SELECT * FROM plots) TO \'{posix_pq}\' (FORMAT PARQUET)').fetchall()
+            except Exception:
+                pass
+            conn.execute("DROP TABLE IF EXISTS fused_plots").fetchall()
+            self._bump_version(proj_id)
+            self._mvt_cache.clear()
+
+        plots_out = self.build_fused_plots_table(proj_id)
+        return {
+            "status": "ok",
+            "deleted_plot_id": pid,
+            "plots_count": len(plots_out),
+            "massing": self.generate_parametric_massing_geojson(proj_id),
+        }
 
     # ═══════════════════════════════════════════════════════════════════
     # 4. AHP-MPI Multi-Criteria Computation

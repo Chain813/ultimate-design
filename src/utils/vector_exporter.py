@@ -252,6 +252,17 @@ class VectorExporter:
                     rgb = LANDUSE_RGB.get(lu_type, LANDUSE_RGB.get(cad_layer, (180, 180, 180)))
                 tc = rgb_to_truecolor(*rgb)
 
+                # Optional 3D extrusion thickness (AutoCAD DXF Group Code 39)
+                raw_h = row.get("height_m", row.get("effective_height_m", row.get("thickness")))
+                extrude_h: Optional[float] = None
+                if raw_h is not None:
+                    try:
+                        h_val = float(raw_h)
+                        if h_val > 0.0 and h_val == h_val:
+                            extrude_h = h_val
+                    except (TypeError, ValueError):
+                        extrude_h = None
+
                 # Recursively flatten all geometries (MultiPolygon, MultiLineString, etc.)
                 atomic_geoms = flatten_geometries(geom)
 
@@ -259,12 +270,12 @@ class VectorExporter:
                     if gtype == "polygon":
                         # Exterior boundary
                         coords = list(gpart.exterior.coords)
-                        dxf_lines.extend(self._polygon_to_dxf_polyline(coords, cad_layer, tc))
+                        dxf_lines.extend(self._polygon_to_dxf_polyline(coords, cad_layer, tc, thickness=extrude_h))
 
                         # Interior rings (holes/courtyards)
                         for interior in gpart.interiors:
                             int_coords = list(interior.coords)
-                            dxf_lines.extend(self._polygon_to_dxf_polyline(int_coords, cad_layer, tc))
+                            dxf_lines.extend(self._polygon_to_dxf_polyline(int_coords, cad_layer, tc, thickness=extrude_h))
 
                         # TEXT label
                         centroid = gpart.centroid
@@ -272,6 +283,8 @@ class VectorExporter:
                         if label and label != "nan":
                             if "Floor" in row and not str(row["Floor"]).endswith("F"):
                                 label += f" ({row['Floor']}F)"
+                            elif extrude_h is not None and row.get("planned_far") is not None:
+                                label += f" H={extrude_h:.1f}m FAR={float(row['planned_far']):.2f}"
                             dxf_lines.extend(self._text_to_dxf(centroid.x, centroid.y, label, cad_layer, default_text_height))
 
                     elif gtype == "line":
@@ -386,8 +399,14 @@ class VectorExporter:
     def _dxf_entities_end(self) -> List[str]:
         return ["0", "ENDSEC", "0", "EOF"]
 
-    def _polygon_to_dxf_polyline(self, coords: List[tuple], layer: str, truecolor: int) -> List[str]:
-        """Exports polygon boundary as modern AutoCAD 2000 LWPOLYLINE entity."""
+    def _polygon_to_dxf_polyline(
+        self,
+        coords: List[tuple],
+        layer: str,
+        truecolor: int,
+        thickness: Optional[float] = None,
+    ) -> List[str]:
+        """Exports polygon boundary as modern AutoCAD 2000 LWPOLYLINE entity (with optional Group 39 3D height)."""
         pts = list(coords)
         if len(pts) > 1 and pts[0] == pts[-1]:
             pts = pts[:-1]
@@ -403,6 +422,8 @@ class VectorExporter:
             "70", "1",  # 1 = Closed polyline
             "43", "0.0",
         ]
+        if thickness is not None and thickness > 0.0:
+            lines.extend(["39", str(round(float(thickness), 2))])
         for pt in pts:
             lines.extend([
                 "10", str(round(float(pt[0]), 6)),

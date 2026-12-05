@@ -266,6 +266,11 @@ def get_settings() -> dict[str, Any]:
         "baidu_ak_masked": baidu_masked,
         "has_baidu_ak": bool(raw_baidu and raw_baidu.strip()),
         "streetview_dir": streetview_dir,
+        "student_name": settings.get("STUDENT_NAME", ""),
+        "student_id": settings.get("STUDENT_ID", ""),
+        "student_school": settings.get("STUDENT_SCHOOL", ""),
+        "student_major": settings.get("STUDENT_MAJOR", DEFAULT_SETTINGS["STUDENT_MAJOR"]),
+        "course_name": settings.get("COURSE_NAME", DEFAULT_SETTINGS["COURSE_NAME"]),
         "base_url": base_url,
         "api_url": base_url,
         "model": model,
@@ -332,6 +337,13 @@ def update_settings(payload: dict[str, Any] = Body(default_factory=dict)) -> dic
         else current.get("STREETVIEW_DIR", "")
     ).strip()
 
+    def _pick_str(snake_k: str, upper_k: str, default_val: str = "") -> str:
+        if snake_k in payload and payload[snake_k] is not None:
+            return str(payload[snake_k]).strip()
+        if upper_k in payload and payload[upper_k] is not None:
+            return str(payload[upper_k]).strip()
+        return str(current.get(upper_k, default_val) or default_val).strip()
+
     to_save = {
         "DEEPSEEK_API_KEY": final_key,
         "LLM_API_URL": str(base_url).strip(),
@@ -339,6 +351,11 @@ def update_settings(payload: dict[str, Any] = Body(default_factory=dict)) -> dic
         "OLLAMA_URL": str(ollama_url).strip(),
         "BAIDU_MAP_AK": final_baidu,
         "STREETVIEW_DIR": streetview_dir,
+        "STUDENT_NAME": _pick_str("student_name", "STUDENT_NAME"),
+        "STUDENT_ID": _pick_str("student_id", "STUDENT_ID"),
+        "STUDENT_SCHOOL": _pick_str("student_school", "STUDENT_SCHOOL"),
+        "STUDENT_MAJOR": _pick_str("student_major", "STUDENT_MAJOR", DEFAULT_SETTINGS["STUDENT_MAJOR"]),
+        "COURSE_NAME": _pick_str("course_name", "COURSE_NAME", DEFAULT_SETTINGS["COURSE_NAME"]),
     }
     save_user_settings(to_save)
 
@@ -363,6 +380,11 @@ def update_settings(payload: dict[str, Any] = Body(default_factory=dict)) -> dic
         "baidu_ak_masked": baidu_masked,
         "has_baidu_ak": bool(final_baidu),
         "streetview_dir": streetview_dir,
+        "student_name": to_save["STUDENT_NAME"],
+        "student_id": to_save["STUDENT_ID"],
+        "student_school": to_save["STUDENT_SCHOOL"],
+        "student_major": to_save["STUDENT_MAJOR"],
+        "course_name": to_save["COURSE_NAME"],
         "base_url": to_save["LLM_API_URL"],
         "api_url": to_save["LLM_API_URL"],
         "model": str(model).strip(),
@@ -500,19 +522,60 @@ def list_projects() -> dict[str, Any]:
     }
 
 
+def _sync_custom_site_context(engine: Any, project_meta: dict[str, Any]) -> dict[str, Any]:
+    """Synchronize active custom_site_context and return project viewport."""
+    pid = str(project_meta.get("project_id") or "changchun_default")
+    viewport = engine.get_project_viewport(pid) if hasattr(engine, "get_project_viewport") else {}
+    if pid == "changchun_default":
+        runtime_state.pop("custom_site_context", None)
+    else:
+        runtime_state["custom_site_context"] = {
+            "name": str(project_meta.get("name") or pid),
+            "city": str(project_meta.get("city") or "自定义城市"),
+            "center": viewport.get("center") or [125.335, 43.896],
+        }
+    return viewport
+
+
 @router.post("/projects", dependencies=[Depends(verify_session_token)])
 def create_project(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-    """Create a new isolated planning project workspace and optionally switch to it."""
+    """Create a new isolated planning project workspace (supports 16-city studio presets & clean blank bases)."""
+    from desktop.backend.routers.site_assets import UNIVERSITY_STUDIO_CITY_PRESETS, resolve_place_bbox
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
-    name = str(payload.get("name") or payload.get("project_name") or "新建城市更新工程").strip()
-    city = str(payload.get("city") or payload.get("city_name") or "自定义城市").strip()
+    preset_id = str(payload.get("preset_id") or "").strip()
+    preset_entry = next((p for p in UNIVERSITY_STUDIO_CITY_PRESETS if p["id"] == preset_id), None)
+
+    name = str(
+        payload.get("name")
+        or payload.get("project_name")
+        or (preset_entry["name"] if preset_entry else "新建城市更新工程")
+    ).strip()
+    city = str(
+        payload.get("city")
+        or payload.get("city_name")
+        or (preset_entry["city"] if preset_entry else "自定义城市")
+    ).strip()
+
     raw_id = payload.get("project_id") or payload.get("id")
     if raw_id:
         project_id = re.sub(r"[^a-zA-Z0-9_\-\u4e00-\u9fa5]", "_", str(raw_id).strip())
     else:
-        slug = re.sub(r"[^a-zA-Z0-9_\-]", "", name.lower())[:16] or "project"
+        slug_src = preset_id or name.lower()
+        slug = re.sub(r"[^a-zA-Z0-9_\-]", "", slug_src)[:18] or "studio"
         project_id = f"{slug}_{int(time.time() * 1000) % 1000000}"
+
+    clone_default = (
+        bool(payload["clone_default"])
+        if "clone_default" in payload
+        else (bool(preset_entry.get("clone_default", False)) if preset_entry else True)
+    )
+    bbox = payload.get("bbox")
+    if not bbox and preset_entry:
+        bbox = list(preset_entry["bbox"])
+    elif not bbox and not clone_default:
+        resolved_bb, _ = resolve_place_bbox(f"{city} {name}")
+        bbox = resolved_bb
 
     switch = bool(payload.get("switch", True))
     engine = get_spatial_engine_v2()
@@ -528,6 +591,10 @@ def create_project(payload: dict[str, Any] = Body(default_factory=dict)) -> dict
         kwargs["city"] = city
     if (has_varkw or "description" in sig.parameters) and "description" in payload:
         kwargs["description"] = payload["description"]
+    if has_varkw or "clone_default" in sig.parameters:
+        kwargs["clone_default"] = clone_default
+    if (has_varkw or "bbox" in sig.parameters) and bbox:
+        kwargs["bbox"] = bbox
     if has_varkw or "switch" in sig.parameters:
         kwargs["switch"] = switch
 
@@ -544,10 +611,14 @@ def create_project(payload: dict[str, Any] = Body(default_factory=dict)) -> dict
     if switch and get_active_project_id() != created_id and hasattr(engine, "switch_project"):
         engine.switch_project(created_id)
 
+    proj_meta = created if isinstance(created, dict) else {"project_id": created_id, "name": name, "city": city}
+    viewport = _sync_custom_site_context(engine, proj_meta) if switch else {}
+
     return {
         "status": "ok",
         "project_id": created_id,
         "project": created,
+        "viewport": viewport,
         "active_project_id": get_active_project_id(),
         "rag_protected": bool(DATA_FILES["rag"].exists()),
     }
@@ -555,15 +626,17 @@ def create_project(payload: dict[str, Any] = Body(default_factory=dict)) -> dict
 
 @router.post("/projects/{project_id}/switch", dependencies=[Depends(verify_session_token)])
 def switch_project(project_id: str) -> dict[str, Any]:
-    """Switch active project workspace via SpatialEngineV2."""
+    """Switch active project workspace via SpatialEngineV2 and sync city viewport/context."""
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
     engine = get_spatial_engine_v2()
     res = engine.switch_project(project_id)
+    viewport = _sync_custom_site_context(engine, res if isinstance(res, dict) else {"project_id": project_id})
     return {
         "status": "ok",
         "active_project_id": get_active_project_id(),
         "project": res,
+        "viewport": viewport,
         "rag_protected": bool(DATA_FILES["rag"].exists()),
     }
 
