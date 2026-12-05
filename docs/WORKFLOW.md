@@ -2,7 +2,7 @@
 
 本平台的核心使命是**面向图纸、工程矢量与设计报告的全流程自动化、数字化城市设计决策支持**。
 平台专属研发守则、RAG 法规库跨项目永久保留规范与前端层叠对比度安全规范详见根目录 [**`SKILLS.md`**](../SKILLS.md)。
-项目现提供 **v7.0 独立 Windows 桌面可执行程序（`UltimateDESIGN.lnk` → `release/win-unpacked/UltimateDESIGN.exe` / `UltimateDESIGN-Setup-7.0.0-x64.exe`，由 [`tools/build_desktop_release.py`](file:///e:/AI-based-project/urban-platform/tools/build_desktop_release.py) 基于 `electron-builder` + `app.asar` 编译，支持高刷与无上限 FPS 解锁）** 与 **Streamlit 网页工作台（[`启动_UltimateDESIGN.bat`](file:///e:/AI-based-project/urban-platform/启动_UltimateDESIGN.bat) / [`app.py`](file:///e:/AI-based-project/urban-platform/app.py) + `pages/01~03_*.py`）** 双轨并存入口，共享底层 `src/core/runtime_adapter.py`、`src/core/spatial_engine_v2.py` 与 29 个 Python 领域引擎，承载完整的 **17 个标准化逻辑阶段 (`00`–`16`)**，实现「GIS 多源向量化空间融合 → 全路网 `rustworkx` 空间句法与 AHP-MPI 诊断 → 多主体博弈与 ControlNet 生形 → 法定导则与 AutoCAD DXF/A3/Word 交付」全链路闭环。
+项目现提供 **v7.0 独立 Windows 桌面可执行程序（`UltimateDESIGN.lnk` → `release/win-unpacked/UltimateDESIGN.exe` / `UltimateDESIGN-Setup-7.0.0-x64.exe`，由 [`tools/build_desktop_release.py`](../tools/build_desktop_release.py) 基于 `electron-builder` + `app.asar` 编译，支持高刷与无上限 FPS 解锁）** 与 **Streamlit 网页工作台（[`启动_UltimateDESIGN.bat`](../启动_UltimateDESIGN.bat) / [`app.py`](../app.py) + `pages/01~03_*.py`）** 双轨并存入口，共享底层 `src/core/runtime_adapter.py`、`src/core/spatial_engine_v2.py` 与 29 个 Python 领域引擎，承载完整的 **17 个标准化逻辑阶段 (`00`–`16`)**，实现「GIS 多源向量化空间融合 → 全路网 `rustworkx` 空间句法与 AHP-MPI 诊断 → 多主体博弈与 ControlNet 生形 → 法定导则与 AutoCAD DXF/A3/Word 交付」全链路闭环。
 
 > [!NOTE]
 > 📹 **关于视频模块**：视频与动画录制生成相关的模块（`tools/video_generator/`）属于平台研发的**附加拓展功能**，日常制图与报告编译核心工作流并不强制依赖此部分。
@@ -14,18 +14,18 @@
 | 工作台物理页面 | URL 路由参数 (`?sub=`) | 承载逻辑阶段 | 核心功能模块 |
 |---|---|---|---|
 | **总控主页** (`app.py`) | `/` | 全局枢纽 | 算力 HUD、研究范围 3D 底图、AI 吞吐监控、全新项目缓存重置 |
-| **工作台 1**：[`01_全息空间诊断与数据沙盘.py`](file:///e:/AI-based-project/urban-platform/pages/01_全息空间诊断与数据沙盘.py) | `?sub=diagnosis` | Stage 04–05 | 3D 现状全息底座、DepthMapX 空间句法与 Momepy 形态测度、AHP-MPI 评估、地块雷达、AI 诊断报告、专项资源分析 |
-| **工作台 1**：[`01_全息空间诊断与数据沙盘.py`](file:///e:/AI-based-project/urban-platform/pages/01_全息空间诊断与数据沙盘.py) | `?sub=assets` | Stage 00–03 | 双轨基地自主接入 (GeoJSON/OSM)、16 类数据上传与在线质量体检、MarkItDown 语义萃取、4 方向街景实景巡检 |
-| **工作台 1**：[`01_全息空间诊断与数据沙盘.py`](file:///e:/AI-based-project/urban-platform/pages/01_全息空间诊断与数据沙盘.py) | `?sub=datav` | Stage 14 | `sc-datav` 全屏数据态势监控看板与轻量 3D 沙盘双模切换（含移动端响应式布局） |
-| **工作台 2**：[`02_多主体博弈与空间AIGC工坊.py`](file:///e:/AI-based-project/urban-platform/pages/02_多主体博弈与空间AIGC工坊.py) | `?sub=strategy` | Stage 06–07 | Stage 06 目标定位与案例对标快捷面板、三方主体多轮博弈协商、RAG 法规合规校验、共识雷达与设计纲要 |
-| **工作台 2**：[`02_多主体博弈与空间AIGC工坊.py`](file:///e:/AI-based-project/urban-platform/pages/02_多主体博弈与空间AIGC工坊.py) | `?sub=master_plan` | Stage 08 | 总体空间结构推演、用地结构交互式优化沙盘、概念总平面 AIGC 引导 |
-| **工作台 2**：[`02_多主体博弈与空间AIGC工坊.py`](file:///e:/AI-based-project/urban-platform/pages/02_多主体博弈与空间AIGC工坊.py) | `?sub=aigc` | Stage 10 | 重点地段诊断雷达、控规指标反推、微观人群画像、Before/After 街景对比推演 |
-| **工作台 2**：[`02_多主体博弈与空间AIGC工坊.py`](file:///e:/AI-based-project/urban-platform/pages/02_多主体博弈与空间AIGC工坊.py) | `?sub=aigc_studio` | Stage 15 | 空间 AIGC 推演工坊（ControlNet 路网/建筑/高度深度约束 + 6 类策略风格 + SD 渲染） |
-| **工作台 3**：[`03_数字图则与工程交付枢纽.py`](file:///e:/AI-based-project/urban-platform/pages/03_数字图则与工程交付枢纽.py) | `?sub=delivery` | Stage 13 | Python 空间矢量绘图、A3 图框图册自动组装、AutoCAD 2000 (AC1015/ANSI_936) DXF 导出、Word 设计报告汇编 |
-| **工作台 3**：[`03_数字图则与工程交付枢纽.py`](file:///e:/AI-based-project/urban-platform/pages/03_数字图则与工程交付枢纽.py) | `?sub=guideline` | Stage 12 | 9 大章节城市设计法定导则两步法生成、RAG 政策检索、Word 导则导出 |
-| **工作台 3**：[`03_数字图则与工程交付枢纽.py`](file:///e:/AI-based-project/urban-platform/pages/03_数字图则与工程交付枢纽.py) | `?sub=systems` | Stage 09 | 交通 TOD / 15 分钟生活圈 / 建筑形态 / 风貌景观四大专项深度策划 |
-| **工作台 3**：[`03_数字图则与工程交付枢纽.py`](file:///e:/AI-based-project/urban-platform/pages/03_数字图则与工程交付枢纽.py) | `?sub=timing` | Stage 11 | 全域+重点地块双层实施路径、六类更新模式与三期实施时序规划 |
-| **工作台 3**：[`03_数字图则与工程交付枢纽.py`](file:///e:/AI-based-project/urban-platform/pages/03_数字图则与工程交付枢纽.py) | `?sub=skill` | Stage 16 | 制图与设计智能体 Skill 规范手册、A3 图纸在线编译、多主体听证会博弈仿真沙盘 |
+| **工作台 1**：[`01_全息空间诊断与数据沙盘.py`](../pages/01_全息空间诊断与数据沙盘.py) | `?sub=diagnosis` | Stage 04–05 | 3D 现状全息底座、DepthMapX 空间句法与 Momepy 形态测度、AHP-MPI 评估、地块雷达、AI 诊断报告、专项资源分析 |
+| **工作台 1**：[`01_全息空间诊断与数据沙盘.py`](../pages/01_全息空间诊断与数据沙盘.py) | `?sub=assets` | Stage 00–03 | 双轨基地自主接入 (GeoJSON/OSM)、16 类数据上传与在线质量体检、MarkItDown 语义萃取、4 方向街景实景巡检 |
+| **工作台 1**：[`01_全息空间诊断与数据沙盘.py`](../pages/01_全息空间诊断与数据沙盘.py) | `?sub=datav` | Stage 14 | `sc-datav` 全屏数据态势监控看板与轻量 3D 沙盘双模切换（含移动端响应式布局） |
+| **工作台 2**：[`02_多主体博弈与空间AIGC工坊.py`](../pages/02_多主体博弈与空间AIGC工坊.py) | `?sub=strategy` | Stage 06–07 | Stage 06 目标定位与案例对标快捷面板、三方主体多轮博弈协商、RAG 法规合规校验、共识雷达与设计纲要 |
+| **工作台 2**：[`02_多主体博弈与空间AIGC工坊.py`](../pages/02_多主体博弈与空间AIGC工坊.py) | `?sub=master_plan` | Stage 08 | 总体空间结构推演、用地结构交互式优化沙盘、概念总平面 AIGC 引导 |
+| **工作台 2**：[`02_多主体博弈与空间AIGC工坊.py`](../pages/02_多主体博弈与空间AIGC工坊.py) | `?sub=aigc` | Stage 10 | 重点地段诊断雷达、控规指标反推、微观人群画像、Before/After 街景对比推演 |
+| **工作台 2**：[`02_多主体博弈与空间AIGC工坊.py`](../pages/02_多主体博弈与空间AIGC工坊.py) | `?sub=aigc_studio` | Stage 15 | 空间 AIGC 推演工坊（ControlNet 路网/建筑/高度深度约束 + 6 类策略风格 + SD 渲染） |
+| **工作台 3**：[`03_数字图则与工程交付枢纽.py`](../pages/03_数字图则与工程交付枢纽.py) | `?sub=delivery` | Stage 13 | Python 空间矢量绘图、A3 图框图册自动组装、AutoCAD 2000 (AC1015/ANSI_936) DXF 导出、Word 设计报告汇编 |
+| **工作台 3**：[`03_数字图则与工程交付枢纽.py`](../pages/03_数字图则与工程交付枢纽.py) | `?sub=guideline` | Stage 12 | 9 大章节城市设计法定导则两步法生成、RAG 政策检索、Word 导则导出 |
+| **工作台 3**：[`03_数字图则与工程交付枢纽.py`](../pages/03_数字图则与工程交付枢纽.py) | `?sub=systems` | Stage 09 | 交通 TOD / 15 分钟生活圈 / 建筑形态 / 风貌景观四大专项深度策划 |
+| **工作台 3**：[`03_数字图则与工程交付枢纽.py`](../pages/03_数字图则与工程交付枢纽.py) | `?sub=timing` | Stage 11 | 全域+重点地块双层实施路径、六类更新模式与三期实施时序规划 |
+| **工作台 3**：[`03_数字图则与工程交付枢纽.py`](../pages/03_数字图则与工程交付枢纽.py) | `?sub=skill` | Stage 16 | 制图与设计智能体 Skill 规范手册、A3 图纸在线编译、多主体听证会博弈仿真沙盘 |
 
 ---
 
@@ -88,7 +88,7 @@
 
 ## 📹 [附加功能] 视频生成与动画制作 (Optional Video Generator)
 
-除三大工作台网页交互外，平台在 [**`tools/video_generator/`**](file:///e:/AI-based-project/urban-platform/tools/video_generator) 中保留了可选的大屏汇报视频分镜与动画脚本辅助工具（日常核心制图与报告导出流程不强依赖此目录）。
+除三大工作台网页交互外，平台在 [**`tools/video_generator/`**](../tools/video_generator) 中保留了可选的大屏汇报视频分镜与动画脚本辅助工具（日常核心制图与报告导出流程不强依赖此目录）。
 
 ---
 
