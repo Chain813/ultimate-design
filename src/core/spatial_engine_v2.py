@@ -312,17 +312,23 @@ class SpatialEngineV2:
     def _parquet_dir(self, project_id: str) -> Path:
         return self._project_dir(project_id) / "cache_geoparquet"
 
-    def _load_spatial_extension(self, conn: duckdb.DuckDBPyConnection) -> None:
-        """Load DuckDB spatial extension with bundled offline extension priority (zero internet needed)."""
-        ext_dir_candidates: list[Path] = []
+    @staticmethod
+    def _extension_dir_candidates() -> list[Path]:
+        """Ordered offline extension directories: env > bundled runtime > repo dev copy."""
+        cands: list[Path] = []
         env_ext = os.environ.get("UD_DUCKDB_EXT_DIR", "").strip()
         if env_ext:
-            ext_dir_candidates.append(Path(env_ext))
-        # Co-located bundled runtime sibling (`resources/runtime/duckdb_extensions`)
-        exe_ext = Path(sys.executable).resolve().parent.parent / "duckdb_extensions"
-        ext_dir_candidates.append(exe_ext)
+            cands.append(Path(env_ext))
+        # Installed app: resources/runtime/python/python.exe -> resources/runtime/duckdb_extensions
+        cands.append(Path(sys.executable).resolve().parent.parent / "duckdb_extensions")
+        # Source checkout (dev mode): repo/desktop/electron/bundled/runtime/duckdb_extensions
+        repo_root = Path(__file__).resolve().parents[2]
+        cands.append(repo_root / "desktop" / "electron" / "bundled" / "runtime" / "duckdb_extensions")
+        return cands
 
-        for ext_dir in ext_dir_candidates:
+    def _load_spatial_extension(self, conn: duckdb.DuckDBPyConnection) -> None:
+        """Load DuckDB spatial extension with bundled offline extension priority (zero internet needed)."""
+        for ext_dir in self._extension_dir_candidates():
             if not ext_dir.exists():
                 continue
             posix_dir = str(ext_dir.resolve()).replace("\\", "/")
@@ -340,6 +346,11 @@ class SpatialEngineV2:
                     except Exception:
                         pass
 
+        # Never let an online INSTALL write into a bundled/repo directory.
+        try:
+            conn.execute("RESET extension_directory;")
+        except Exception:
+            pass
         try:
             conn.execute("LOAD spatial;")
         except Exception:
