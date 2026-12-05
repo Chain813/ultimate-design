@@ -475,9 +475,9 @@ if not engine_status_home.sd or not engine_status_home.gemma:
         #### 1. 获取项目源码与核心数据
         前往本项目的 GitHub 仓库 Clone 最新代码，并安装项目所需的全部 Python 依赖。
         ```bash
-        git clone https://github.com/YourUsername/ultimateDESIGN.git
-        cd ultimateDESIGN
-        pip install -r requirements.txt
+        git clone https://github.com/YourUsername/urban-planning-system.git
+        cd urban-planning-system
+        pip install -e ".[dev]"
         ```
 
         #### 2. 挂载本地大模型引擎 (Ollama)
