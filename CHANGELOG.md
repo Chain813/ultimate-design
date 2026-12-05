@@ -146,16 +146,16 @@ equirements.txt；
 ### 🧹 工具目录净化、全局隐私脱敏与工作流对齐重构
 
 **`tools/` 根目录净化与工具箱说明文档**：
-* 建立了 [**`tools/archive/`**](file:///e:/AI-based-project/urban-platform/tools/archive) 归档目录，物理移动所有过渡、陈旧及测试脚本（包括 `test_overlay.py`，`replace_weekly_figures.py` v1-v3 等），保持 `tools/` 主目录的清爽度；
-* 编写了详尽的 [**`tools/README.md`**](file:///e:/AI-based-project/urban-platform/tools/README.md) 中文工具手册，将 50 多个辅助脚本归入地理空间数据清洗、地图绘制自适应、图表生成、排版设计、周志编译和测试大盘等 6 大模块，提供一目了然的功能定位与跳转指南。
+* 建立了 [**`tools/archive/`**](./tools/archive) 归档目录，物理移动所有过渡、陈旧及测试脚本（包括 `test_overlay.py`，`replace_weekly_figures.py` v1-v3 等），保持 `tools/` 主目录的清爽度；
+* 编写了详尽的 [**`tools/README.md`**](./tools/README.md) 中文工具手册，将 50 多个辅助脚本归入地理空间数据清洗、地图绘制自适应、图表生成、排版设计、周志编译和测试大盘等 6 大模块，提供一目了然的功能定位与跳转指南。
 
 **全局隐私信息与个人主机绝对路径脱敏**：
-* 全量排查并修改了 [**`replace_weekly_figures_v4.py`**](file:///e:/AI-based-project/urban-platform/tools/replace_weekly_figures_v4.py)、[**`test_local_draft_loader.py`**](file:///e:/AI-based-project/urban-platform/tests/test_local_draft_loader.py)、[**`local_draft_loader.py`**](file:///e:/AI-based-project/urban-platform/src/engines/local_draft_loader.py)、[**`thesis_composer.py`**](file:///e:/AI-based-project/urban-platform/src/engines/thesis_composer.py)、[**`rebuild_all.py`**](file:///e:/AI-based-project/urban-platform/scripts/rebuild_all.py) 以及 [**`format_report.py`**](file:///e:/AI-based-project/urban-platform/scripts/format_report.py) 中的硬编码隐私路径；
+* 全量排查并修改了 [**`replace_weekly_figures_v4.py`**](./tools/replace_weekly_figures_v4.py)、[**`test_local_draft_loader.py`**](./tests/test_local_draft_loader.py)、[**`local_draft_loader.py`**](./src/engines/local_draft_loader.py)、[**`thesis_composer.py`**](./src/engines/thesis_composer.py)、[**`rebuild_all.py`**](./scripts/rebuild_all.py) 以及 [**`format_report.py`**](./scripts/format_report.py) 中的硬编码隐私路径；
 * 彻底清除了硬编码的 Windows 用户个人 profile ID（`C:\Users\<username>\`）以及相关的个人绝对目录，改用通用的 `os.path.expanduser("~")` 获取系统桌面路径，实现项目在任意 Windows 终端中运行的无感自适应与完全解耦；
 * 将 `rebuild_all.py` 内部硬编码的 Anaconda Python 解释器路径重构为 `sys.executable`，使其在跨虚拟环境下运行时能自动继承运行环境，消除 regression 隐患。
 
 **全局工作流说明文档对齐**：
-* 深度更新了核心工作流说明文档 [**`WORKFLOW.md`**](file:///e:/AI-based-project/urban-platform/WORKFLOW.md)，使描述逻辑与 Streamlit 当前真实的 14 个物理页面完美契合；
+* 深度更新了核心工作流说明文档 [**`WORKFLOW.md`**](./WORKFLOW.md)，使描述逻辑与 Streamlit 当前真实的 14 个物理页面完美契合；
 * 在文档首部及视频段落添加了显著标记，说明 `tools/video_generator/` 视频录屏辅助及动画生成仅作为平台附加拓展功能，确保核心图册与报告交付的主线逻辑清晰分明。
 
 ## [v5.7.0] - 2026-06-19
@@ -216,7 +216,7 @@ equirements.txt；
 ### 📊 地块通用化重构计划可行性与不足评估
 
 **可行性与局限性全面审计**：
-* 新增并编写了规划研究文档 [地块通用化重构计划可行性与不足评估报告.md](file:///e:/AI-based-project/urban-platform/plan/%E5%9C%B0%E5%9D%97%E9%80%9A%E7%94%A8%E5%8C%96%E9%87%8D%E6%9E%84%E8%AE%A1%E5%88%92%E5%8F%AF%E8%A1%8C%E6%80%A7%E4%B8%8E%E4%B8%8D%E8%B6%B3%E8%AF%84%E4%BC%B0%E6%8A%A5%E5%91%8A.md)；
+* 新增并编写了规划研究文档 [地块通用化重构计划可行性与不足评估报告.md](./plan/%E5%9C%B0%E5%9D%97%E9%80%9A%E7%94%A8%E5%8C%96%E9%87%8D%E6%9E%84%E8%AE%A1%E5%88%92%E5%8F%AF%E8%A1%8C%E6%80%A7%E4%B8%8E%E4%B8%8D%E8%B6%B3%E8%AF%84%E4%BC%B0%E6%8A%A5%E5%91%8A.md)；
 * 详细梳理了 2D 制图脚本（`dr_*.py`）与长春特定地理坐标、地标名称、指标分析文本的深度硬编码耦合；
 * 指出了 `spatial_engine.py` 内部计算边界面积的 `80 * 111` 经纬度长度近似公式在不同纬度下的计算偏差；
 * 提出了三阶段过渡优化方案：即“1. 3D沙盘视口解耦”、“2. 空间计算投影化升级”与“3. 2D制图分级抽象与图签模板化”。
