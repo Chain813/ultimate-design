@@ -1,7 +1,7 @@
 {
   "name": "ultimatedesign-desktop",
-  "version": "7.0.0",
-  "description": "UltimateDESIGN v7.0 Local Native Urban Design & Renewal Desktop Workstation",
+  "version": "7.1.0",
+  "description": "UltimateDESIGN Local Native Urban Design & Renewal Desktop Workstation",
   "author": "UltimateDESIGN Team",
   "main": "main.cjs",
   "private": true,

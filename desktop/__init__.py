@@ -1,3 +1,5 @@
-"""UltimateDESIGN v7.0 Desktop Studio package."""
+"""UltimateDESIGN Desktop Studio package."""
 
-__version__ = "7.0.0"
+from src.__version__ import __version__
+
+__all__ = ["__version__"]

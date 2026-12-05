@@ -122,10 +122,12 @@ def create_app() -> FastAPI:
     ):
         logging.getLogger(_st_logger_name).setLevel(logging.ERROR)
 
+    from src.__version__ import __version__
+
     application = FastAPI(
-        title="UltimateDESIGN v7.0 Desktop Sidecar",
+        title=f"UltimateDESIGN v{__version__} Desktop Sidecar",
         description="Local High-Performance Urban Planning & Spatial Computing Desktop Sidecar API",
-        version="7.0.0",
+        version=__version__,
         default_response_class=JSONResponse,
         lifespan=_lifespan,
     )
@@ -217,8 +219,8 @@ def create_app() -> FastAPI:
         @application.get("/", tags=["root"])
         def root_info() -> dict[str, Any]:
             return {
-                "service": "UltimateDESIGN v7.0 Desktop Sidecar",
-                "version": "7.0.0",
+                "service": f"UltimateDESIGN v{__version__} Desktop Sidecar",
+                "version": __version__,
                 "status": "running",
                 "health_url": "/api/v1/system/health",
                 "docs_url": "/docs",
