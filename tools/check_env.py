@@ -1,5 +1,7 @@
 import importlib.util
+import re
 import sys
+import tomllib
 from pathlib import Path
 
 PACKAGE_IMPORT_NAMES = {
@@ -11,6 +13,7 @@ PACKAGE_IMPORT_NAMES = {
     "pymupdf": "fitz",
     "python-docx": "docx",
     "python-dotenv": "dotenv",
+    "python-multipart": "multipart",
     "PyYAML": "yaml",
     "scikit-learn": "sklearn",
     "streamlit-folium": "streamlit_folium",
@@ -39,28 +42,26 @@ def main():
     print("[OK] Python version is compatible.")
 
     print("\n[2/3] Checking core dependencies...")
-    requirements_path = project_root / "requirements.txt"
+    pyproject_path = project_root / "pyproject.toml"
     missing = []
-    if requirements_path.exists():
-        with requirements_path.open("r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                import re
-                pkg = re.split(r'==|>=|<=|>|<|~=', line)[0].strip()
-                import_name = package_import_name(pkg)
-
-                if not check_package(import_name):
-                    missing.append(pkg)
+    if pyproject_path.exists():
+        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        deps = data.get("project", {}).get("dependencies", [])
+        for spec in deps:
+            pkg = re.split(r"==|>=|<=|>|<|~=|\[|;", str(spec).strip())[0].strip()
+            if not pkg:
+                continue
+            import_name = package_import_name(pkg)
+            if not check_package(import_name):
+                missing.append(pkg)
 
         if missing:
             print(f"[ERROR] Missing packages: {', '.join(missing)}")
-            print(">>> Run: pip install -r requirements.txt")
+            print(">>> Run: pip install -r requirements.lock.txt  (or: pip install -e .[dev])")
         else:
             print("[OK] All core dependencies are installed.")
     else:
-        print("[!] requirements.txt not found, skipping dependency check.")
+        print("[!] pyproject.toml not found, skipping dependency check.")
 
     print("\n[3/3] Checking critical data files...")
     critical_files = [

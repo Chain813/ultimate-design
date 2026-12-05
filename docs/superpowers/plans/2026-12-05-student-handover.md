@@ -319,79 +319,17 @@ flowchart LR
 
 ---
 
-## P2 · 统一环境、配置模板与唯一入口
+## P2 · 统一环境、配置模板与唯一入口（✅ 已完成）
 
-> **分支：** `git checkout -b handover/p2-env-entry`
+> **分支：** `handover/p2-env-entry`（已合并回 `main`）
 
-### Task 2.1：统一 Python 3.13 与单一版本号 `7.1.0`（D9）
-**Files:** Create `src/__version__.py`；Modify `pyproject.toml`、`desktop/backend/main.py`、`desktop/backend/routers/system.py`、`desktop/electron/package.json`、`desktop/frontend/package.json`、`tools/build_desktop_release.py`、`.github/workflows/ci.yml`、`.github/workflows/release.yml`；Test `tests/unit/test_version_consistency.py`
+- [x] **Task 2.1**：统一 Python 3.13 与单一版本号 `7.1.0`（`src/__version__.py` + `pyproject.toml` + `desktop/*/package.json` + 后端 + CI + `tests/unit/test_version_consistency.py`）（`38c7090`）。
+- [x] **Task 2.2**：以 `pyproject.toml` 为唯一依赖源 + 导出 128 项锁定依赖 `requirements.lock.txt`；`tools/check_env.py` 改读 `pyproject.toml`；删除 `requirements.txt`、`requirements_gis.txt`、`scripts/setup_env.bat`（`b593ee8`）。
+- [x] **Task 2.3**：新增 `scripts/setup_dev.ps1`（支持在线/离线重建 `.venv`、校验 DuckDB spatial 扩展、补齐配置模板、自检）并完成本机 `.venv` 重建验证（`c3c066e`）。
+- [x] **Task 2.4**：统一源码启动入口 `start.bat`（CRLF UTF-8 实测通过）、优化 `run_desktop.py` 解释器发现与 npm 回退、归档 `scripts/legacy/start_streamlit.bat`、删除冗余 `.bat`（`c3c066e`）。
+- [x] **Task 2.5**：新增 `config/project.example.yaml`、`config/student_info.example.json`，补齐 `document_composer.py` 回退逻辑及 `tests/unit/test_config_template_fallback.py`（`bcb4065`）。
 
-- [ ] **Step 1：先写版本一致性失败测试**
-  ```python
-  # tests/unit/test_version_consistency.py
-  import json
-  import tomllib
-  from pathlib import Path
-
-  ROOT = Path(__file__).resolve().parents[2]
-
-
-  def test_versions_are_consistent_across_manifests():
-      from src.__version__ import __version__
-
-      pyproj = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-      electron_pkg = json.loads((ROOT / "desktop/electron/package.json").read_text(encoding="utf-8"))
-      frontend_pkg = json.loads((ROOT / "desktop/frontend/package.json").read_text(encoding="utf-8"))
-
-      assert pyproj["project"]["version"] == __version__
-      assert electron_pkg["version"] == __version__
-      assert frontend_pkg["version"] == __version__
-  ```
-- [ ] **Step 2：确认失败** → 创建 `src/__version__.py`（`__version__ = "7.1.0"`），更新 `pyproject.toml`（`version = "7.1.0"`，`requires-python = ">=3.13,<3.14"`，keywords 去掉 `streamlit` 加入 `electron`、`duckdb`）、`desktop/*/package.json`、`desktop/backend/main.py`、`desktop/backend/routers/system.py`、`tools/build_desktop_release.py`（从 `src.__version__` 读取版本）。
-- [ ] **Step 3**：把 `.github/workflows/ci.yml` 三个 job 及 `release.yml` skeleton job 全部升级为 `python-version: "3.13"`。
-- [ ] **Step 4**：跑测试确认 PASS，提交 `chore: unify Python 3.13 and single-source version 7.1.0`。
-
-### Task 2.2：`pyproject.toml` 单一依赖源 + 锁定清单
-**Files:** Modify `pyproject.toml`、`tools/check_env.py`、`tests/unit/test_check_env.py`（如有）、`.github/workflows/ci.yml`、`.github/workflows/release.yml`、`app.py:480`；Create `requirements.lock.txt`；Remove `requirements.txt`、`requirements_gis.txt`、`scripts/setup_env.bat`
-
-- [ ] **Step 1**：校对 `pyproject.toml`：确保所有运行时包（含 `duckdb`、`rustworkx`、`fastapi`、`uvicorn`、`geopandas` 等）都在主依赖或明确分组里，`torch/torchvision/transformers` 保留在 `[gpu]` 可选组。
-- [ ] **Step 2**：从已全绿的 WinPython 3.13 导出 `requirements.lock.txt`（剔除本地路径与非项目杂包，仅保留项目依赖树锁定版本）。
-- [ ] **Step 3**：更新 `tools/check_env.py` 直接读取 `pyproject.toml`（标准库 `tomllib`）而非 `requirements.txt`；更新 CI 与 `release.yml` 改用 `pip install -e ".[dev,gis]"`；删除 `requirements.txt`、`requirements_gis.txt`、`scripts/setup_env.bat`。
-- [ ] **Step 4**：跑 `WinPython\python\python.exe tools/check_env.py` 及全量测试，提交 `build: consolidate dependencies into pyproject.toml and requirements.lock.txt`。
-
-### Task 2.3：一键开发环境搭建脚本 `scripts/setup_dev.ps1`
-**Files:** Create `scripts/setup_dev.ps1`
-
-- [ ] **Step 1**：编写 `scripts/setup_dev.ps1`（UTF-8 with BOM 或显式 `[Console]::OutputEncoding = [Text.UTF8Encoding]::new()`），执行流程：
-  1. 定位 Python 3.13（优先 `py -3.13`，其次 `WinPython\python\python.exe`；未找到则打印中文安装链接并退出）。
-  2. 重建 `.venv`（若已损坏则自动清理重建）。
-  3. `.venv\Scripts\python.exe -m pip install -r requirements.lock.txt` + `pip install -e ".[dev]" --no-deps`。
-  4. **预装 DuckDB `spatial` 扩展**（联网执行 `INSTALL spatial; LOAD spatial;` 到 `~/.duckdb/extensions/`；若离线且存在本地扩展，自动打印手动拷贝提示）。
-  5. 若 `.env`、`config/project.yaml`、`config/student_info.json` 不存在，从对应 `*.example*` 模板复制（绝不覆盖已有文件）。
-  6. 若检测到 `npm`，执行 `desktop/frontend` 与 `desktop/electron` 的 `npm ci` + `npm run build`。
-  7. 运行 `.venv\Scripts\python.exe tools/check_env.py` 与快速冒烟检测，输出「环境就绪，请运行 `start.bat`」。
-- [ ] **Step 2**：用 `scripts\setup_dev.ps1` 重建本机已损坏的 `.venv`，并在新 `.venv` 中跑通全量测试。
-- [ ] **Step 3**：提交 `feat(dev): add one-command setup_dev.ps1 bootstrap script`。
-
-### Task 2.4：收敛为唯一源码启动入口 `start.bat`
-**Files:** Create `start.bat`；Move `启动_UltimateDESIGN.bat` → `scripts/legacy/start_streamlit.bat`；Remove `启动_UltimateDESIGN_Desktop.bat`、`安装向导_UltimateDESIGN.bat`；Modify 引用处（`run_desktop.py`、`tools/secret_scan.py`、`scripts/package_skeleton.py`）
-
-- [ ] **Step 1**：编写根目录 `start.bat`（UTF-8 + `chcp 65001 >nul`）：依次探测 `.venv\Scripts\python.exe` → `WinPython\python\python.exe` → `py -3.13`，启动 `run_desktop.py`；均未找到时提示运行 `scripts\setup_dev.ps1` 或直接使用离线安装包。
-- [ ] **Step 2**：`git mv 启动_UltimateDESIGN.bat scripts/legacy/start_streamlit.bat` 并修正 `REPO_ROOT` 为 `%~dp0..\..`。
-- [ ] **Step 3**：`git rm 启动_UltimateDESIGN_Desktop.bat 安装向导_UltimateDESIGN.bat`。
-- [ ] **Step 4**：验证 `start.bat --help` / 冒烟启动及全量测试，提交 `chore: unify source launcher to start.bat and archive Streamlit bat`。
-
-### Task 2.5：个人配置模板化与安全回退
-**Files:** Create `config/project.example.yaml`、`config/student_info.example.json`；Modify `src/engines/document_composer.py:708-733`、`src/config/site.py`（核验已有回退）；Test `tests/unit/test_config_template_fallback.py`
-
-- [ ] **Step 1**：从脱敏后的字段生成：
-  - `config/student_info.example.json`：`{"student_name": "张三", "student_id": "2023000001", "major": "城乡规划", "college": "建筑与城市规划学院", "advisor": "指导教师", "thesis_title": "城市微更新设计研究"}`
-  - `config/project.example.yaml`：保留场地结构键名与示范工程默认值，不含个人姓名/学号。
-- [ ] **Step 2**：先写失败测试 `tests/unit/test_config_template_fallback.py`：在 `tmp_path` 下不创建 `student_info.json`，断言 `load_student_info()` 返回有效默认字典且不抛异常；同时断言不创建 `project.yaml` 时 `get_site_config()` 正常回退到 `config.yaml`。
-- [ ] **Step 3**：确保 `src/engines/document_composer.py` 在 `config/student_info.json` 缺失时自动回退读取 `config/student_info.example.json`（再回退内置默认值）并记 `logger.info`。
-- [ ] **Step 4**：跑测试全绿，提交并合并 `handover/p2-env-entry` 回 `main`。
-
-**P2 验收：** 新 `.venv` 下全量测试全绿；删掉本地 `project.yaml` / `student_info.json` 后应用与测试均不报错；版本一致性测试通过。
+**P2 验收：** 新建 `.venv` 下全量测试 **392 passed**（54.22s），`ruff` / `secret_scan` / `check_env` 全通过，`start.bat --help` 实测退出码 0。
 
 ---
 

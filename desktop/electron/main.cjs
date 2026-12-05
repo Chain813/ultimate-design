@@ -389,7 +389,7 @@ function getRuntimeConfigObject() {
   return {
     apiBaseUrl: `http://127.0.0.1:${sidecarPort}`,
     sessionToken,
-    version: "7.0.0",
+    version: app.getVersion(),
     platform: process.platform,
     isPackaged: app.isPackaged,
     sidecarMode,

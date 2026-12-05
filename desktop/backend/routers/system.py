@@ -127,9 +127,11 @@ def _build_17_stage_map(bus_dict: dict[str, Any]) -> dict[str, dict[str, Any]]:
 @router.get("/health")
 def get_health() -> dict[str, Any]:
     """Health check endpoint polled by Electron main process on startup."""
+    from src.__version__ import __version__
+
     return {
         "status": "ok",
-        "version": "7.0.0",
+        "version": __version__,
         "active_project_id": get_active_project_id(),
         "rag_protected": bool(DATA_FILES["rag"].exists()),
     }
@@ -183,10 +185,11 @@ def get_engines_hud() -> dict[str, Any]:
     completed_codes = [code for code, info in stage_map.items() if info["completed"]]
 
     llm_ready = bool(effective_key) or bool(svc_status.ollama)
+    from src.__version__ import __version__
 
     return {
         "status": "ok",
-        "version": "7.0.0",
+        "version": __version__,
         "active_project_id": get_active_project_id(),
         "site_name": get_site_name() or "长春伪满皇宫周边历史街区",
         "city_name": get_site_city() or "长春",

@@ -84,7 +84,9 @@ def test_01_system_health_engines_and_projects(client: TestClient, rag_baseline_
     assert r_health.status_code == 200
     h_data = r_health.json()
     assert h_data["status"] == "ok"
-    assert h_data["version"] == "7.0.0"
+    from src.__version__ import __version__
+
+    assert h_data["version"] == __version__
     assert h_data["rag_protected"] is True
 
     # 2. /api/v1/system/engines

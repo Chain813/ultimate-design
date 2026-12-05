@@ -1,12 +1,16 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "ultimatedesign"
-version = "2.1.0"
+version = "7.1.0"
 description = "AI-powered urban design and micro-renewal planning decision support platform"
-requires-python = ">=3.12"
-license = {text = "Academic"}
+requires-python = ">=3.13,<3.14"
+license = {text = "CC-BY-NC-4.0"}
 authors = [{name = "Chain813"}]
 readme = "README.md"
-keywords = ["urban-design", "aigc", "city-planning", "streamlit", "stable-diffusion"]
+keywords = ["urban-design", "aigc", "city-planning", "electron", "duckdb", "stable-diffusion"]
 
 dependencies = [
     "streamlit>=1.55",
@@ -32,6 +36,7 @@ dependencies = [
     "PyYAML>=6.0",
     "pywebview>=6.2",
     "matplotlib>=3.8.0",
+    "geopandas>=1.1",
     "shapely>=2.0.0",
     "pyproj>=3.6.0",
     "markdown>=3.6",
@@ -48,6 +53,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=9.0",
+    "pytest-xdist>=3.8",
     "ruff>=0.15",
     "pre-commit>=3.8",
 ]
@@ -70,7 +76,10 @@ all = [
 ]
 
 [project.scripts]
-ultimatedesign = "app:main"
+ultimatedesign = "run_desktop:main"
+
+[tool.setuptools.packages.find]
+include = ["src*", "desktop*"]
 
 # ── Tool configurations ──────────────────────────────────────
 
@@ -81,7 +90,7 @@ addopts = "-v --tb=short -n auto"
 
 [tool.ruff]
 line-length = 120
-target-version = "py312"
+target-version = "py313"
 
 [tool.ruff.lint]
 select = ["E9", "F63", "F7", "F82"]

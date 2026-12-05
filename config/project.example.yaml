@@ -1,0 +1,30 @@
+# UltimateDESIGN 项目与场地配置模板
+# 复制本文件为 config/project.yaml 后按需修改（config/project.yaml 已被 .gitignore 忽略）
+
+project:
+  name: "UltimateDESIGN 城市微更新示范工程"
+  subtitle: "历史街区空间诊断与智能化更新设计"
+
+institution:
+  name: "建筑与城市规划学院"
+  department: "城乡规划系"
+
+site:
+  city: "长春市"
+  district: "宽城区"
+  name: "伪满皇宫周边历史街区"
+  center: [125.34064, 43.90095]
+  area_ha: 170.2
+  description: "默认示范工程地块（可在工作台首页切换至 16 城教学基地或导入自定义 GeoJSON 地块）。"
+  landmarks:
+    - "伪满皇宫博物院"
+    - "陕西路历史街区"
+  viewport:
+    center: [125.34064, 43.90095]
+    zoom: 14.4
+    pitch: 60.0
+    bearing: 30.0
+
+author:
+  name: "规划设计作者"
+  id: "2023000001"

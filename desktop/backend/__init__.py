@@ -1,3 +1,5 @@
-"""UltimateDESIGN v7.0 FastAPI local sidecar backend."""
+"""UltimateDESIGN FastAPI local sidecar backend."""
 
-__version__ = "7.0.0"
+from src.__version__ import __version__
+
+__all__ = ["__version__"]
