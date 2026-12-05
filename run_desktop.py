@@ -24,13 +24,16 @@ ELECTRON_DIR = REPO_ROOT / "desktop" / "electron"
 
 
 def discover_python_executable() -> str:
-    """Discover portable WinPython first, then current sys.executable."""
-    win_py = REPO_ROOT / "WinPython" / "python" / "python.exe"
-    if win_py.exists():
-        return str(win_py)
+    """Discover env override > repo .venv > portable WinPython > current sys.executable."""
     env_py = os.environ.get("UD_PYTHON_PATH")
     if env_py and Path(env_py).exists():
         return env_py
+    venv_py = REPO_ROOT / ".venv" / "Scripts" / "python.exe"
+    if venv_py.exists():
+        return str(venv_py)
+    win_py = REPO_ROOT / "WinPython" / "python" / "python.exe"
+    if win_py.exists():
+        return str(win_py)
     return sys.executable or "python"
 
 
@@ -40,40 +43,48 @@ def ensure_frontend_dist(force_build: bool = False) -> bool:
         return True
 
     pnpm_bin = shutil.which("pnpm")
-    if not pnpm_bin:
+    npm_bin = shutil.which("npm")
+    if not pnpm_bin and not npm_bin:
         print(
-            "[WARN] 未检测到 pnpm，跳过前端自动构建。若 dist 已存在将直接使用现有静态包。",
+            "[WARN] 未检测到 pnpm/npm，跳过前端自动构建。若 dist 已存在将直接使用现有静态包。",
             file=sys.stderr,
         )
         return FRONTEND_DIST_INDEX.exists()
 
-    if not (FRONTEND_DIR / "node_modules").exists():
-        print("[INFO] 正在安装前端依赖 (pnpm --dir desktop/frontend install)...")
-        subprocess.run(
+    if pnpm_bin:
+        if not (FRONTEND_DIR / "node_modules").exists():
+            print("[INFO] 正在安装前端依赖 (pnpm --dir desktop/frontend install)...")
+            subprocess.run(
+                [
+                    pnpm_bin,
+                    "--dir",
+                    str(FRONTEND_DIR),
+                    "--config.strict-dep-builds=false",
+                    "install",
+                ],
+                cwd=str(REPO_ROOT),
+                check=False,
+            )
+
+        print("[INFO] 正在构建前端静态产物 (pnpm --dir desktop/frontend build)...")
+        res = subprocess.run(
             [
                 pnpm_bin,
                 "--dir",
                 str(FRONTEND_DIR),
                 "--config.strict-dep-builds=false",
-                "install",
+                "--verify-deps-before-run=false",
+                "build",
             ],
             cwd=str(REPO_ROOT),
             check=False,
         )
-
-    print("[INFO] 正在构建前端静态产物 (pnpm --dir desktop/frontend build)...")
-    res = subprocess.run(
-        [
-            pnpm_bin,
-            "--dir",
-            str(FRONTEND_DIR),
-            "--config.strict-dep-builds=false",
-            "--verify-deps-before-run=false",
-            "build",
-        ],
-        cwd=str(REPO_ROOT),
-        check=False,
-    )
+    else:
+        if not (FRONTEND_DIR / "node_modules").exists():
+            print("[INFO] 正在安装前端依赖 (npm --prefix desktop/frontend install)...")
+            subprocess.run([npm_bin, "--prefix", str(FRONTEND_DIR), "install"], cwd=str(REPO_ROOT), check=False)
+        print("[INFO] 正在构建前端静态产物 (npm --prefix desktop/frontend run build)...")
+        res = subprocess.run([npm_bin, "--prefix", str(FRONTEND_DIR), "run", "build"], cwd=str(REPO_ROOT), check=False)
     return res.returncode == 0 and FRONTEND_DIST_INDEX.exists()
 
 
