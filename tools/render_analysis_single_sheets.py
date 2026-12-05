@@ -10,9 +10,6 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 ROOT = Path(__file__).resolve().parent.parent
 OUTPUT_DIR = ROOT / "static" / "analysis_board"
 REFERENCE_DIR = OUTPUT_DIR / "reference_exact"
-RUNTIME_PACKAGES = ROOT / ".runtime-packages"
-if RUNTIME_PACKAGES.exists():
-    sys.path.insert(0, str(RUNTIME_PACKAGES))
 
 CANVAS_W = 2240
 CANVAS_H = 1584
