@@ -52,4 +52,4 @@ def compress_geojson(input_path, output_path, precision=6):
 if __name__ == "__main__":
     # Compress both main data files
     compress_geojson("static/landuse.geojson", "static/landuse.geojson")
-    compress_geojson("static/buildings.geojson", "static/buildings.geojson")
+    compress_geojson("data/gis/Building_Footprints.geojson", "data/gis/Building_Footprints.geojson")

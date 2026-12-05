@@ -122,7 +122,9 @@ def draw_map_early(output_path, view_w, view_h, STATIC_DIR):
     water_path = STATIC_DIR / "water.geojson"
     roads_path = STATIC_DIR / "road_clipped.geojson"
     rails_path = STATIC_DIR / "rail_clipped.geojson"
-    buildings_path = STATIC_DIR / "buildings.geojson"
+    buildings_path = GIS_DIR / "Building_Footprints.geojson"
+    if not buildings_path.exists():
+        buildings_path = STATIC_DIR / "buildings.geojson"
     key_plots_path = GIS_DIR / "Key_Plots_District.json"
 
     # Set up matplotlib figure for map insert (larger size to fill container)

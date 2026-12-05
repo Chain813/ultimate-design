@@ -185,7 +185,7 @@
 
 ### 执行动作
 
-1. **动态家目录解析**：绝对禁止在代码中硬编码任何带有个人计算机用户 profile ID 的绝对路径（如 `C:\Users\23902\...`）。必须使用标准库 `os.path.expanduser("~")` 来动态构建与解析主目录路径。
+1. **动态家目录解析**：绝对禁止在代码中硬编码任何带有个人计算机用户 profile ID 的绝对路径（如 `C:\Users\<username>\...`）。必须使用标准库 `os.path.expanduser("~")` 来动态构建与解析主目录路径。
 2. **环境隔离与 Python 解释器调用**：在多进程子脚本中进行交叉调用（如通过 `subprocess.run` 运行 `rebuild_all.py`）时，绝对禁止硬编码系统特定的 Anaconda 或 Python 可执行路径。必须调用标准库 `sys.executable` 来自动获取并继承当前运行的 Python 虚拟环境解释器。
 3. **依赖关系声明**：对新增的第三方工具库，应统一在 `requirements.txt` 或 `environment.yml` 中进行声明，严禁引入未声明的系统本地依赖。
 

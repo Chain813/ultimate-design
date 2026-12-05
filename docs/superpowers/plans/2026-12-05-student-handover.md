@@ -289,101 +289,33 @@ flowchart LR
 
 ---
 
-## P1 · 清理瘦身与遗留分支处理
+## P1 · 清理瘦身与遗留分支处理（✅ 已完成）
 
 > **安全原则：** 所有删除先 `git grep` 确认引用，执行前再次向作者确认；每完成一个 Task 跑全量测试并单独提交。
 > **分支：** `git checkout -b handover/p1-cleanup`
 
 ### Task 1.1：按 D12 清理 4 个旧分支与 2 个 worktree
-- [ ] **Step 1**：为 `codex/dynamic-key-plots-gis` 打本地归档 tag（保留 `drawing_layout_engine.py` 以备将来参考）
-  ```powershell
-  git tag -a archive/codex-dynamic-key-plots-gis codex/dynamic-key-plots-gis -m "Archived 2026-07 experiment containing drawing_layout_engine.py"
-  ```
-- [ ] **Step 2**：移除 2 个 worktree（`deployment-assets-lazy-loading` 内含 62 个旧未提交文件，需 `--force`）
-  ```powershell
-  git worktree remove --force .worktrees/deployment-assets-lazy-loading
-  git worktree remove .worktrees/dynamic-key-plots-gis
-  if (Test-Path .worktrees) { Remove-Item .worktrees -Recurse -Force }
-  ```
-- [ ] **Step 3**：删除 4 个旧分支（仅本地；如需清理远端 `origin/codex/*`，另行确认）
-  ```powershell
-  git branch -d codex/deployment-assets-lazy-loading codex/image-prompt-workflow-ui
-  git branch -D codex/a1-policy-board codex/dynamic-key-plots-gis
-  ```
-- [ ] **Step 4**：验证 `git worktree list` 仅剩主目录（释放 ~390 MB）。
+- [x] **Step 1**：为 `codex/dynamic-key-plots-gis` 打本地归档 tag（保留 `drawing_layout_engine.py` 以备将来参考）
+- [x] **Step 2**：移除 2 个 worktree（`deployment-assets-lazy-loading` 用 `--force`）并删除 `.worktrees/`
+- [x] **Step 3**：删除 4 个本地旧分支
+- [x] **Step 4**：验证 `git worktree list` 仅剩主目录（释放 ~390 MB）。
 
 ### Task 1.2：移除已淘汰的旧便携包链路（`dist/` + Inno Setup）
-**Files:** Remove `dist/`（未跟踪，1.2 GB）、`scripts/build_portable_env.py`、`scripts/compile_installer.iss`、`scripts/launcher.bat`；Modify 引用处（`scripts/package_skeleton.py`、`tools/secret_scan.py` 等）
-- [ ] **Step 1**：全局排查引用 `git grep -n -E "python_embed|compile_installer|build_portable_env|launcher\.bat"`
-- [ ] **Step 2**：删除上述文件与本地 `dist/` 目录，清理残留引用。
-- [ ] **Step 3**：跑全量测试并提交 `chore: remove legacy embedded-python and Inno Setup packaging chain`。
+- [x] **Step 1–3**：删除 `dist/`（1.2 GB）、`scripts/build_portable_env.py`、`scripts/compile_installer.iss`、`scripts/launcher.bat`、`scripts/install_inno_setup.ps1` 并提交（`86910e0`）。
 
 ### Task 1.3：移除 `.runtime-packages/`（750 MB）
-**Files:** Modify `tools/render_analysis_single_sheets.py`、`scripts/package_skeleton.py`、`tools/secret_scan.py`
-- [ ] **Step 1**：移除 `tools/render_analysis_single_sheets.py` 中硬编码插入 `.runtime-packages` 到 `sys.path` 的逻辑，改由当前 Python 环境提供依赖。
-- [ ] **Step 2**：删除本地 `.runtime-packages/` 目录。
-- [ ] **Step 3**：跑全量测试并提交 `chore: remove obsolete .runtime-packages dependency`。
+- [x] **Step 1–3**：移除 `tools/render_analysis_single_sheets.py` 中的 `.runtime-packages` `sys.path` 注入、删除本地 `.runtime-packages/` 并提交（`5db55fb`）。
 
 ### Task 1.4：去重 `static/buildings.geojson` 与退场 `static/building_shadows.geojson`（减重 70.8 MB）
-> 实查确认：`static/buildings.geojson` 与 `data/gis/Building_Footprints.geojson` SHA256 哈希完全一致（32.9 MB）；`static/building_shadows.geojson`（37.9 MB）已在 v7.0 被 Deck.GL 实时光照替代（`tools/build_desktop_release.py:62`）。
-
-**Files:**
-- Remove: `static/buildings.geojson`, `static/building_shadows.geojson`
-- Modify: `src/ui/asset_prefetch.py`, `src/ui/digital_twin.py`, `src/stages/stage15_aigc/page.py:687`, `tools/redraw_dr054_atlas_layout.py:134`, `tools/compress_geojson.py`, `tools/sync_building_landuse.py`, `tools/generate_building_shadows.py`
-- Update tests: `tests/test_custom_site_pipeline.py`, `tests/unit/test_deployment_assets.py`
-
-- [ ] **Step 1**：把 `static/buildings.geojson` 引用统一改为通过 `GIS_FILES["buildings"]`（`data/gis/Building_Footprints.geojson`）读取；在 `src/ui/digital_twin.py:224` 中对 `building_shadows.geojson` 加存在性判断（不存在时 `shadow_data_json = "null"`，保证 Streamlit 冻结模式也不报错）。
-- [ ] **Step 2**：同步更新 `src/ui/asset_prefetch.py`、`tests/unit/test_deployment_assets.py` 与 `tests/test_custom_site_pipeline.py`（注意确认自定义场地同步逻辑是否写入 `static/buildings.geojson` — 若写入，保持运行时可按需写入到 ignored 路径而非提交 33 MB 示范文件）。
-- [ ] **Step 3**：执行 `git rm static/buildings.geojson static/building_shadows.geojson`。
-- [ ] **Step 4**：跑全量测试（含 `tests/unit/test_deployment_assets.py`、`tests/test_custom_site_pipeline.py`）并提交 `chore(assets): deduplicate buildings.geojson and retire static building_shadows.geojson`。
+- [x] **Step 1–4**：更新 `src/ui/asset_prefetch.py`、`src/ui/digital_twin.py`、`src/stages/stage15_aigc/page.py`、`tests/unit/test_deployment_assets.py` 与 5 个出图/处理脚本，移除两份静态 GeoJSON 并提交（`7c74515`）。
 
 ### Task 1.5：清理根目录杂项与个人路径痕迹
-- [ ] **Step 1**：`git rm update_readme.py`（一次性脚本，硬编码 `e:/AI-based-project/...`）。
-- [ ] **Step 2**：删除本地 `UltimateDESIGN.lnk` 与无代码引用的本地 `config/author.json`。
-- [ ] **Step 3**：核查 `data/meta/project_inventory.csv` 引用（`git grep -n project_inventory`）；无代码引用则 `git rm data/meta/project_inventory.csv`，有引用则剔除 `C:\Users\23902\...` 前缀改为相对路径。
-- [ ] **Step 4**：替换 `CHANGELOG.md` 中的本机绝对路径链接为相对路径：
-  ```powershell
-  (Get-Content CHANGELOG.md -Raw -Encoding UTF8) -replace 'file:///e:/AI-based-project/urban-platform/', './' | Set-Content CHANGELOG.md -Encoding UTF8
-  ```
-- [ ] **Step 5**：清理本地可再生缓存（`logs/*`、`.pytest_cache`、`.ruff_cache`）。
-- [ ] **Step 6**：跑全量测试并提交 `chore: remove personal paths, stray shortcut, and one-off readme script`。
+- [x] **Step 1–6**：删除 `update_readme.py`、`data/meta/project_inventory.csv`、`UltimateDESIGN.lnk`、无用 `config/author.json`；替换 `CHANGELOG.md`、`docs/WORKFLOW.md`、`plan/*.md` 绝对路径并匿名化 `SKILLS.md` 用户 ID 示例；清理本地缓存并提交（`c1d4386`、`792e4a9`）。
 
 ### Task 1.6：重写 `.gitignore` 并统一编码规范
-**Files:** Modify `.gitignore`；Create `.gitattributes`、`.editorconfig`
-- [ ] **Step 1**：重写 `.gitignore`，将粗粒度的 `docs/` 替换为精准私有/资料目录黑名单：
-  ```gitignore
-  # 私有/版权资料（不进源码仓库；其中 planning_materials/regulations 另打资料包）
-  docs/essays/
-  docs/academic/
-  docs/planning_materials/
-  docs/regulations/
-  docs/example/
+- [x] **Step 1–5**：重写分区 `.gitignore`、新增 `.gitattributes` 与 `.editorconfig`、`启动_UltimateDESIGN.bat` 转 UTF-8、纳入 `data/projects/changchun_default/cache_geoparquet/*.parquet`（18.57 MB）并提交（`8cc060b`）。
 
-  # 构建产物、便携环境与测试残留
-  *.lnk
-  dist/
-  release/
-  WinPython/
-  desktop/electron/bundled/
-  desktop/**/node_modules/
-  desktop/frontend/dist/
-  data/projects/pytest_*
-
-  # 静态运行时可生成大文件（不入库）
-  static/buildings.geojson
-  static/building_shadows.geojson
-
-  # Parquet 默认忽略，但放行示范工程 18.6 MB 预烘焙缓存（冷启动 <1s）
-  *.parquet
-  !data/projects/changchun_default/cache_geoparquet/
-  !data/projects/changchun_default/cache_geoparquet/*.parquet
-  ```
-- [ ] **Step 2**：新建 `.gitattributes`（`*.bat` / `*.ps1` 用 CRLF，`*.py` / `*.ts` / `*.tsx` 用 LF，`*.geojson` / `*.png` / `*.duckdb` / `*.parquet` 标为二进制/不换行转换）和 `.editorconfig`（`charset = utf-8`）。
-- [ ] **Step 3**：将 `启动_UltimateDESIGN.bat` 从 GBK 转为 UTF-8 并加 `chcp 65001 >nul`。
-- [ ] **Step 4**：将 `data/projects/changchun_default/cache_geoparquet/*.parquet` 纳入 git 跟踪（18.6 MB，验证总大小 ≤ 25 MB）。
-- [ ] **Step 5**：验证 `git status --ignored --short` 符合预期，跑全量测试并提交，合并回 `main`。
-
-**P1 验收：** 全量测试全绿；跟踪体量从 193.4 MB 降至 ~140 MB；本地释放 >2.3 GB 空间；`git worktree list` 仅剩主目录。
+**P1 验收：** 全量测试全绿（388 passed / 48.65s）；`ruff` / `secret_scan` / `check_env` / `startup_smoke` 全通过；跟踪体量从 193.4 MB 降至 **140.8 MB**；本地释放 ~2.3 GB；`git worktree list` 仅剩主目录。
 
 ---
 

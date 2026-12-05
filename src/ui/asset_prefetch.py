@@ -21,8 +21,6 @@ DEPLOYMENT_ASSETS: dict[str, tuple[str, ...]] = {
         "data/gis/Key_Plots_District.json",
     ),
     "default_map": (
-        "static/buildings.geojson",
-        "static/building_shadows.geojson",
         "data/gis/Building_Footprints.geojson",
     ),
     "optional_layers": (
@@ -38,12 +36,11 @@ DEPLOYMENT_ASSETS: dict[str, tuple[str, ...]] = {
 }
 
 PREFETCH_ASSETS: tuple[str, ...] = (
-    "static/buildings.geojson",
-    "static/building_shadows.geojson",
     "static/landuse.geojson",
     "static/rail_clipped.geojson",
     "static/road_clipped.geojson",
     "static/road_syntax.geojson",
+    "static/water.geojson",
 )
 
 

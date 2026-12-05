@@ -1,107 +1,78 @@
-# Python 缓存
+# ============================================================
+# 1. Python / 虚拟环境 / 测试与 Lint 缓存
+# ============================================================
 __pycache__/
 *.py[cod]
 *$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.runtime-packages/
 dist/
 build/
 *.egg-info/
+!desktop/electron/build/
+!desktop/electron/build/*
 
-# Streamlit 缓存与配置
-.streamlit/*
-!.streamlit/config.toml
-.runtime-packages/
-
-# 本地环境变量
+# ============================================================
+# 2. 本地密钥、个人配置与运行日志（绝不提交）
+# ============================================================
 .env
+.env.local
 .python_path
-
-# 离线大数据与媒体文件 (排除 GB 级大文件)
-data/streetview/
-data/raw_images/
-data/raw/
-data/template_assets/
-/archive/
-tools/archive/*
-!tools/archive/__init__.py
-!tools/archive/local_draft_loader.py
-data/gis/raw/road_network.json
-data/gis/raw/rail_network.json
-
-# 日志与临时元数据
+config/student_info.json
+config/project.yaml
+config/author.json
+assets/default_cover.jpg
 logs/
 *.log
 *.err
 *.err.log
 
-config/student_info.json
-config/project.yaml
-config/author.json
-assets/default_cover.jpg
+# ============================================================
+# 3. 私有论文、个人学术材料与大型规划资料（另打资料包或不分发）
+# ============================================================
+docs/essays/
+docs/academic/
+docs/planning_materials/
+docs/regulations/
+docs/example/
+docs/superpowers/
+docs/STAGE2_DATA_QUALITY_REPORT.md
+*.resolved
 
-# 内部文档与代理运行痕迹
-docs/
-.agents/
-.claude/
-
-
-# IDE & 系统文件
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db
-
-# 排除所有 PDF (防止 GitHub 大文件限制)
-*.pdf
-
-# Node.js 依赖
-node_modules/
-
-# 视频生成输出（大文件）
-tools/video_generator/output/
-tools/video_generator/composer/node_modules/
-
-# 临时工作目录
-*.tmp
-*.bak
-.gemini/
-scratch/
-output/
-
-# 坐标系备份与系统跟踪文件夹
-*.gcj02_backup
-.superpowers/
-
-# IDE, 工具与索引目录
-.codegraph/
-.worktrees
-.worktrees/
-
-# 本地数据格式转换与预计算静态指标缓存
-*.parquet
+# ============================================================
+# 4. 离线原始大数据、街景与项目运行库（GB 级，不入源码仓）
+# ============================================================
+data/streetview/
+data/raw_images/
+data/raw/
+data/template_assets/
+data/gis/raw/road_network.json
+data/gis/raw/rail_network.json
 data/precomputed_metrics.json
+*.gcj02_backup
 
-# 本地 Claude Code 启动脚本
-start_cc.bat
+# 多工程运行态数据库忽略，但放行示范工程预烘焙 GeoParquet 缓存（18.6 MB）与演示输出
+*.parquet
+data/projects/*
+!data/projects/changchun_default/
+data/projects/changchun_default/*
+!data/projects/changchun_default/cache_geoparquet/
+!data/projects/changchun_default/cache_geoparquet/*.parquet
+!data/projects/changchun_default/demo_outputs.json
 
-# 本地生成的超大底图与图册输出
+# ============================================================
+# 5. 静态大产物、已去重/退场 GeoJSON 与汇报展板
+# ============================================================
+static/buildings.geojson
+static/building_shadows.geojson
 static/assets/generated_base/satellite_cropped.png
 static/atlas/
 static/atlas_enhanced/
-
-# 录屏与汇报视频指南
-obs_recording_guide.md
-image_preview.md
-
-# 排除大型附件与交付包（含潜在隐私与超大文件）
 static/附件/
 static/附件.zip
-
-# 排除包含个人/学业隐私信息的模板与中间提取文件
-tools/template.doc
-tools/template_large.doc
-tools/template_extracted.txt
-
-# 本地生成的展板预览与大块切图
 static/exhibition_boards/a1_board_*.png
 static/exhibition_boards/a1_boards_*_preview.png
 static/exhibition_boards/atlas_crops/
@@ -111,36 +82,68 @@ static/exhibition_boards/board_tiles_fitted/
 static/exhibition_boards/project_shots/
 static/exhibition_boards/psd_editable/
 static/exhibition_boards/tech_diagrams/
-
-# 提取的本地大媒体与视频
 static/extracted_images/
 static/extracted_pptx_images/
 static/project_video/
-
-# 本地中间文档
 static/图册结构.docx
 static/演讲稿.docx
 static/atlas_structure.*
+
+# ============================================================
+# 6. 桌面端构建产物、便携环境与 Node 依赖
+# ============================================================
+node_modules/
+WinPython/
+release/
+desktop/electron/frontend-dist/
+desktop/electron/bundled/
+desktop/frontend/dist/
+*.tsbuildinfo
+*.lnk
+
+# ============================================================
+# 7. Streamlit / 工具归档 / 大媒体二进制
+# ============================================================
+.streamlit/*
+!.streamlit/config.toml
+/archive/
+tools/archive/*
+!tools/archive/__init__.py
+!tools/archive/local_draft_loader.py
+tools/realesrgan-ncnn-vulkan/
+tools/*.zip
+tools/template.doc
+tools/template_large.doc
+tools/template_extracted.txt
+tools/video_generator/output/
+tools/video_generator/composer/node_modules/
+
+# 排除常见大文档与压缩包（避免仓库膨胀）
+*.pdf
 *.docx
 *.xlsx
 *.csv
 *.zip
 *.rar
 
-# 本地 Real-ESRGAN 二进制可执行文件目录与包
-tools/realesrgan-ncnn-vulkan/
-tools/*.zip
-
-# Portable Environments & Desktop Compiled Releases
-WinPython/
-.runtime-packages/
-release/
-desktop/electron/frontend-dist/
-desktop/electron/bundled/
-desktop/frontend/dist/
-data/projects/
-*.lnk
-*.tsbuildinfo
-!desktop/electron/build/
-!desktop/electron/build/*
-
+# ============================================================
+# 8. IDE、AI 代理痕迹与临时目录
+# ============================================================
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+.agents/
+.claude/
+.gemini/
+.superpowers/
+.codegraph/
+.worktrees
+.worktrees/
+scratch/
+output/
+*.tmp
+*.bak
+start_cc.bat
+obs_recording_guide.md
+image_preview.md
