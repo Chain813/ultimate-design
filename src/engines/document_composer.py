@@ -705,15 +705,19 @@ class AuthorInfo:
 
 
 def load_author_info_json() -> AuthorInfo:
-    """从 config/student_info.json 加载学生配置，确保不硬编码隐私数据"""
+    """从 config/student_info.json 加载学生配置，缺失时安全回退至 student_info.example.json"""
     import json
-    import os
 
     from src.config.runtime import resolve_path
-    
+
     default_info = AuthorInfo()
     try:
         config_path = resolve_path("config/student_info.json")
+        if not config_path.exists():
+            example_path = resolve_path("config/student_info.example.json")
+            if example_path.exists():
+                logger.info("config/student_info.json 未找到，已回退使用模板 config/student_info.example.json")
+                config_path = example_path
         if config_path.exists():
             with open(config_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
