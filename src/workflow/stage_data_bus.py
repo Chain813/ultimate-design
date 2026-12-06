@@ -416,11 +416,54 @@ def _get_adaptive_baseline_value(full_key: str):
         return BASELINE_STAGE_DATA.get(full_key)
 
 
+_DEMO_OUTPUTS_CACHE: dict | None = None
+
+
+def load_demo_outputs() -> dict:
+    """Load pre-baked Changchun offline demo stage outputs (cached)."""
+    global _DEMO_OUTPUTS_CACHE
+    if _DEMO_OUTPUTS_CACHE is not None:
+        return _DEMO_OUTPUTS_CACHE
+    try:
+        from src.config.runtime import resolve_path
+
+        demo_path = resolve_path("data/projects/changchun_default/demo_outputs.json")
+        if demo_path.exists():
+            parsed = json.loads(demo_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                _DEMO_OUTPUTS_CACHE = parsed
+                return _DEMO_OUTPUTS_CACHE
+    except Exception:
+        logger.debug("Failed to load Changchun demo_outputs.json", exc_info=True)
+    _DEMO_OUTPUTS_CACHE = {}
+    return _DEMO_OUTPUTS_CACHE
+
+
+def _is_changchun_default_active() -> bool:
+    """Return True only when the active project is the Changchun default demo site."""
+    try:
+        from src.config.site import get_site_city, get_site_name
+
+        city = str(get_site_city() or "")
+        site = str(get_site_name() or "")
+        if city and "长春" not in city and "伪满" not in site:
+            return False
+    except Exception:
+        pass
+    try:
+        from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID, get_spatial_engine_v2
+
+        return get_spatial_engine_v2().get_active_project_id() == DEFAULT_PROJECT_ID
+    except Exception:
+        return True
+
+
 def load_stage_output(stage_code: str, key: str, default=None):
     """从总线读取上游阶段的产出。
     
     具有防御性降级机制：如果请求的数据不存在或为空，
-    自动回退至因地制宜自适应基准数据，确保跨阶段管线 100% 顺畅，杜绝 KeyError / AttributeError。
+    在离线演示模式下优先加载示范工程预置结果，否则回退至因地制宜自适应基准数据，
+    确保跨阶段管线 100% 顺畅，杜绝 KeyError / AttributeError。
     """
     full_key = f"{stage_code}_{key}"
     bus_dict = _bus()
@@ -450,6 +493,21 @@ def load_stage_output(stage_code: str, key: str, default=None):
     # 3. 如果调用方传递了有实际内容的默认值，返回默认值
     if _is_meaningful(default):
         return default
+
+    # 3.5 离线演示模式（未配置 API Key 且处于长春示范工程）：读取脱敏预置 demo_outputs.json
+    try:
+        from src.engines.llm_engine import is_llm_configured
+
+        if not is_llm_configured() and _is_changchun_default_active():
+            demo_data = load_demo_outputs()
+            if full_key in demo_data and _is_meaningful(demo_data[full_key]):
+                return demo_data[full_key]
+            for ac in alias_codes:
+                alt_key = f"{ac}_{key}"
+                if alt_key in demo_data and _is_meaningful(demo_data[alt_key]):
+                    return demo_data[alt_key]
+    except Exception:
+        pass
 
     # 4. 防御性降级到因地制宜自适应基准数据
     baseline_val = _get_adaptive_baseline_value(full_key)
