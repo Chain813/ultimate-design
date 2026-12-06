@@ -89,12 +89,21 @@ def get_copilot_response(user_msg: str) -> str:
     # Note: To avoid sending excessive history, we slice the last 6 messages (3 turns).
     recent_history = history[-6:]
     
+    from src.engines.llm_engine import LLMNotConfiguredError
+
     try:
         response = call_llm_engine(
             prompt=user_msg,
             system_prompt=system_prompt,
             history=recent_history,
             model="deepseek-v4-pro"  # Use Pro model for higher quality chat guidance
+        )
+    except LLMNotConfiguredError:
+        logger.info("Copilot offline demo mode: DEEPSEEK_API_KEY not configured")
+        response = (
+            "当前处于【离线演示模式】（未配置 DEEPSEEK_API_KEY）。\n\n"
+            "您可以继续浏览示范工程的所有空间诊断、3D 沙盘、预置策略与图纸导出功能；"
+            "如需实时 AI 规划问答，请点击顶部“系统设置”填写个人 DeepSeek API Key。"
         )
     except Exception as e:
         logger.error(f"Copilot LLM call failed: {e}")

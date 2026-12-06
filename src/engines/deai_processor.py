@@ -16,11 +16,14 @@ Usage:
 
 from __future__ import annotations
 
+import logging
 import random
 import re
 from collections.abc import Callable
 
 from src.engines.llm_engine import call_llm_engine
+
+logger = logging.getLogger("ultimateDESIGN")
 
 # ═══════════════════════════════════════════════════════════════
 # 多模型指纹混淆 — 不同章节使用不同模型
@@ -238,11 +241,17 @@ def deai_llm_rewrite(text: str, section_id: str = "", model: str = "deepseek-v4-
 
 只输出改写后的正文。"""
 
-    result = call_llm_engine(
-        prompt=prompt,
-        system_prompt=DEAI_SYSTEM_PROMPT,
-        model=rewrite_model,
-    )
+    from src.engines.llm_engine import LLMNotConfiguredError
+
+    try:
+        result = call_llm_engine(
+            prompt=prompt,
+            system_prompt=DEAI_SYSTEM_PROMPT,
+            model=rewrite_model,
+        )
+    except LLMNotConfiguredError:
+        logger.info("未配置 DEEPSEEK_API_KEY，跳过 LLM 风格微调并保留原文。")
+        return text
 
     if result and len(result) > 30:
         return result.strip()
