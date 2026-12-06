@@ -396,6 +396,10 @@ class SpatialEngineV2:
         meta["is_active"] = True
         return meta
 
+    def get_active_project_id(self) -> str:
+        """Return the project_id string of the currently active project."""
+        return str(self.get_active_project().get("project_id") or DEFAULT_PROJECT_ID)
+
     def _project_clone_default(self, project_id: str) -> bool:
         reg = self._ensure_registry()
         meta = reg.get("projects", {}).get(project_id, {})

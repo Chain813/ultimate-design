@@ -31,7 +31,7 @@ UltimateDESIGN 将城市更新与城市设计拆解为 **17 个标准化阶段�
 > 需要 Windows 10/11、Python 3.13（64-bit）与 Node.js 22+（仅修改前端时需要）。
 
 ```powershell
-git clone https://github.com/<owner>/urban-planning-system.git
+git clone https://github.com/Chain813/urban-planning-system.git
 cd urban-planning-system
 .\scripts\setup_dev.ps1
 .\start.bat
@@ -59,8 +59,10 @@ cd urban-planning-system
 |---|---|---|
 | [快速上手指南](./docs/handover/GETTING_STARTED.md) | 所有使用者 | 安装包安装、演示模式导览、DeepSeek Key 与百度 AK 申请图文指引 |
 | [工作台与 17 阶段手册](./docs/handover/USER_GUIDE.md) | 使用者 | 每个阶段的输入、产出、是否必做、无 Key 离线表现 |
-| [毕业设计实战指南](./docs/handover/THESIS_GUIDE.md) | 毕设同学 | 毕设章程映射、3 天最小完成路径、图纸/报告进 CAD 与排版建议 |
+| [毕业设计实战指南](./docs/handover/THESIS_GUIDE.md) | 毕设同学 | 毕设章程映射、3 天最小完成路径、成果骨架生成与排版建议 |
+| [毕设与科研延伸选题清单](./docs/handover/THESIS_TOPICS.md) | 毕设/科研 | 8 个可直接依托本平台展开的本科/硕士论文与课程选题 |
 | [16 城新地块建库教程](./docs/handover/NEW_SITE_TUTORIAL.md) | 使用者 | 切换自己的城市地块、地图手绘建块、高度与 FAR 耦合推演 |
+| [本地 Ollama 零费用推理指南](./docs/handover/OLLAMA_GUIDE.md) | 有独显/隐私需求 | 无需 API Key，用本机 `qwen2.5` / `deepseek-r1` 离线运行 AI 推演 |
 | [常见问题与排错 (FAQ)](./docs/handover/FAQ.md) | 所有人 | 杀毒误报、日志位置、端口占用、DuckDB 扩展与 API 报错排查 |
 | [数据来源与合规说明](./docs/handover/DATA_SOURCES.md) | 所有人 | 每份数据的来源、坐标系、分发范围与第三方版权条款 |
 | [参考文献清单](./docs/handover/REFERENCES.md) | 毕设同学 | 20 篇相关学术论文题名、作者与检索出处（供自行合规下载） |

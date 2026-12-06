@@ -6,7 +6,7 @@
 
 1. 克隆仓库并一键初始化虚拟环境与配置模板：
    ```powershell
-   git clone https://github.com/<owner>/urban-planning-system.git
+   git clone https://github.com/Chain813/urban-planning-system.git
    cd urban-planning-system
    .\scripts\setup_dev.ps1
    ```

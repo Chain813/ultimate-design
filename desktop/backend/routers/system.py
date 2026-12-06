@@ -267,7 +267,12 @@ def get_settings() -> dict[str, Any]:
     raw_baidu = os.environ.get("BAIDU_MAP_AK") or settings.get("BAIDU_MAP_AK", "")
     baidu_masked = _mask_api_key(raw_baidu)
     streetview_dir = settings.get("STREETVIEW_DIR", "")
-    model = os.environ.get("UD_LLM_MODEL") or runtime_state.get("llm_model") or "deepseek-v4-pro"
+    model = (
+        os.environ.get("UD_LLM_MODEL")
+        or runtime_state.get("llm_model")
+        or settings.get("LLM_MODEL")
+        or DEFAULT_SETTINGS["LLM_MODEL"]
+    )
 
     return {
         "status": "ok",
@@ -359,6 +364,7 @@ def update_settings(payload: dict[str, Any] = Body(default_factory=dict)) -> dic
     to_save = {
         "DEEPSEEK_API_KEY": final_key,
         "LLM_API_URL": str(base_url).strip(),
+        "LLM_MODEL": str(model).strip(),
         "SD_WEBUI_URL": str(sd_url).strip(),
         "OLLAMA_URL": str(ollama_url).strip(),
         "BAIDU_MAP_AK": final_baidu,
@@ -428,6 +434,10 @@ def test_llm_connectivity(payload: dict[str, Any] = Body(default_factory=dict)) 
     if "api.deepseek.com" in str(api_url).lower() and model in ("deepseek-v4-pro", "deepseek-v4-flash"):
         model = "deepseek-chat"
 
+    from src.engines.llm_engine import _normalize_chat_endpoint, is_local_ollama_endpoint
+
+    endpoint_url = _normalize_chat_endpoint(str(api_url))
+    is_ollama_local = is_local_ollama_endpoint(endpoint_url)
     if "pytest" in sys.modules or runtime_state.get("demo_mode"):
         return {
             "status": "ok",
@@ -438,7 +448,7 @@ def test_llm_connectivity(payload: dict[str, Any] = Body(default_factory=dict)) 
             "message": "演示/测试模式：大模型离线兜底引擎已就绪",
         }
 
-    if not raw_key:
+    if not raw_key and not is_ollama_local:
         return {
             "status": "offline",
             "ok": False,
@@ -448,14 +458,15 @@ def test_llm_connectivity(payload: dict[str, Any] = Body(default_factory=dict)) 
             "message": "未配置 API Key，系统将自动启用因地制宜规则与混合 RAG 离线推演模式",
         }
 
+    req_headers: dict[str, str] = {"Content-Type": "application/json"}
+    if raw_key:
+        req_headers["Authorization"] = f"Bearer {raw_key}"
+
     t0 = time.perf_counter()
     try:
         resp = requests.post(
-            str(api_url),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {raw_key}",
-            },
+            endpoint_url,
+            headers=req_headers,
             json={
                 "model": model,
                 "messages": [{"role": "user", "content": "ping"}],
