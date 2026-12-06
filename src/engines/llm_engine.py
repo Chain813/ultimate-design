@@ -8,6 +8,7 @@ import json as _json
 import logging
 import os
 import time
+from urllib.parse import urlparse
 
 import requests
 from dotenv import load_dotenv
@@ -69,9 +70,45 @@ def _select_demo_response(system_prompt: str) -> str:
     return _DEFAULT_DEMO
 
 
+def is_local_ollama_endpoint(api_url: str) -> bool:
+    """Return True when api_url explicitly targets a local Ollama daemon (port 11434 on loopback)."""
+    raw = str(api_url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return False
+    return (
+        parsed.scheme in ("http", "https")
+        and (parsed.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+        and parsed.port == 11434
+    )
+
+
+def _normalize_chat_endpoint(api_url: str) -> str:
+    """Normalize OpenAI-compatible base URLs (e.g. .../v1) or bare Ollama root to chat completions endpoint."""
+    raw = str(api_url or "").strip().rstrip("/")
+    if not raw:
+        return "https://api.deepseek.com/chat/completions"
+    if raw.endswith("/v1"):
+        return f"{raw}/chat/completions"
+    if is_local_ollama_endpoint(raw):
+        parsed = urlparse(raw)
+        if not parsed.path or parsed.path == "/":
+            return f"{raw}/v1/chat/completions"
+    return raw
+
+
 def _resolve_api_model(api_url: str, model: str) -> str:
-    """Map logical internal model names to official DeepSeek endpoint model IDs when calling api.deepseek.com."""
-    if "api.deepseek.com" in str(api_url or "").lower() and model in ("deepseek-v4-pro", "deepseek-v4-flash"):
+    """Map logical internal model names to effective endpoint model IDs (DeepSeek / explicit UD_LLM_MODEL override)."""
+    logical_defaults = ("deepseek-v4-pro", "deepseek-v4-flash")
+    env_model = os.environ.get("UD_LLM_MODEL", "").strip()
+    if env_model and model in logical_defaults:
+        if "api.deepseek.com" in str(api_url or "").lower() and env_model in logical_defaults:
+            return "deepseek-chat"
+        return env_model
+    if "api.deepseek.com" in str(api_url or "").lower() and model in logical_defaults:
         return "deepseek-chat"
     return model
 
@@ -89,12 +126,16 @@ _PLACEHOLDER_API_KEYS = {
 
 
 class LLMNotConfiguredError(RuntimeError):
-    """Raised when an online LLM call is requested without a valid DEEPSEEK_API_KEY."""
+    """Raised when an online LLM call is requested without a valid DEEPSEEK_API_KEY or local Ollama endpoint."""
 
 
 def is_llm_configured() -> bool:
-    """Return True when a non-placeholder DEEPSEEK_API_KEY is available."""
+    """Return True when either a local Ollama endpoint or a non-placeholder API key is configured."""
     from src.config.user_settings import get_effective_setting
+
+    api_url = str(get_effective_setting("LLM_API_URL", "") or "").strip()
+    if is_local_ollama_endpoint(api_url):
+        return True
 
     key = str(get_effective_setting("DEEPSEEK_API_KEY", "") or "").strip()
     if not key or key in _PLACEHOLDER_API_KEYS or key.upper().startswith("YOUR_"):
@@ -127,14 +168,15 @@ def call_llm_engine(prompt: str, system_prompt: str = "你是一位专业的城�
 
     from src.config.user_settings import get_effective_setting
     llm_cfg = config.get("engines", {}).get("llm", {})
-    url = get_effective_setting("LLM_API_URL", llm_cfg.get("api_url", "https://api.deepseek.com/chat/completions"))
+    url = _normalize_chat_endpoint(
+        get_effective_setting("LLM_API_URL", llm_cfg.get("api_url", "https://api.deepseek.com/chat/completions"))
+    )
     timeout_val = llm_cfg.get("timeout", 120)
     api_key = str(get_effective_setting("DEEPSEEK_API_KEY", "")).strip()
 
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key}"
-    }
+    headers = {"Content-Type": "application/json"}
+    if api_key and api_key not in _PLACEHOLDER_API_KEYS and not api_key.upper().startswith("YOUR_"):
+        headers["Authorization"] = f"Bearer {api_key}"
 
     messages = [{"role": "system", "content": system_prompt}]
     if history:
@@ -153,7 +195,12 @@ def call_llm_engine(prompt: str, system_prompt: str = "你是一位专业的城�
         try:
             response = requests.post(url, headers=headers, json=payload, timeout=timeout_val)
             if response.status_code == 200:
-                res_text = response.json().get("choices", [{}])[0].get("message", {}).get("content", "")
+                body = response.json()
+                res_text = (
+                    body.get("choices", [{}])[0].get("message", {}).get("content", "")
+                    if "choices" in body
+                    else body.get("message", {}).get("content", "")
+                )
                 break
             res_text = f"DeepSeek \u62a5\u9519: {response.status_code} - {response.text}"
             if response.status_code >= 500:
@@ -217,14 +264,15 @@ def call_llm_engine_stream(prompt: str, system_prompt: str = "你是一位专业
 
     from src.config.user_settings import get_effective_setting
     llm_cfg = config.get("engines", {}).get("llm", {})
-    url = get_effective_setting("LLM_API_URL", llm_cfg.get("api_url", "https://api.deepseek.com/chat/completions"))
+    url = _normalize_chat_endpoint(
+        get_effective_setting("LLM_API_URL", llm_cfg.get("api_url", "https://api.deepseek.com/chat/completions"))
+    )
     timeout_val = llm_cfg.get("timeout", 120)
     api_key = str(get_effective_setting("DEEPSEEK_API_KEY", "")).strip()
 
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key}"
-    }
+    headers = {"Content-Type": "application/json"}
+    if api_key and api_key not in _PLACEHOLDER_API_KEYS and not api_key.upper().startswith("YOUR_"):
+        headers["Authorization"] = f"Bearer {api_key}"
 
     messages = [{"role": "system", "content": system_prompt}]
     if history:
@@ -255,6 +303,18 @@ def call_llm_engine_stream(prompt: str, system_prompt: str = "你是一位专业
                                 if token:
                                     accumulated += token
                                     yield token
+                            except _json.JSONDecodeError:
+                                continue
+                        elif decoded_line.startswith("{"):
+                            # Ollama native /api/chat NDJSON stream fallback
+                            try:
+                                chunk = _json.loads(decoded_line)
+                                token = chunk.get("message", {}).get("content", "")
+                                if token:
+                                    accumulated += token
+                                    yield token
+                                if chunk.get("done"):
+                                    break
                             except _json.JSONDecodeError:
                                 continue
             else:

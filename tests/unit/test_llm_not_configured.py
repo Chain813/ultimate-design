@@ -55,3 +55,53 @@ def test_document_composer_returns_clean_draft_when_llm_unconfigured(monkeypatch
     draft = document_composer.generate_single_section(sec, ctx={})
     assert "离线演示草稿" in draft
     assert "错误：未配置" not in draft
+
+
+def test_is_llm_configured_true_for_local_ollama_without_api_key(monkeypatch):
+    def _fake_setting(k, default=""):
+        if k == "LLM_API_URL":
+            return "http://127.0.0.1:11434/v1/chat/completions"
+        return ""
+
+    monkeypatch.setattr("src.config.user_settings.get_effective_setting", _fake_setting)
+    assert llm_engine.is_local_ollama_endpoint("http://127.0.0.1:11434/api/chat") is True
+    assert llm_engine.is_local_ollama_endpoint("http://localhost:11434") is True
+    assert llm_engine.is_local_ollama_endpoint("https://api.deepseek.com/chat/completions") is False
+    assert llm_engine.is_llm_configured() is True
+
+
+def test_call_llm_engine_local_ollama_omits_empty_auth_and_parses_native_chat(monkeypatch):
+    captured: dict = {}
+
+    class _FakeResponse:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"message": {"role": "assistant", "content": "本地 Ollama 规划分析输出"}}
+
+    def _fake_post(url, headers=None, json=None, timeout=None):
+        captured["url"] = url
+        captured["headers"] = headers
+        captured["json"] = json
+        return _FakeResponse()
+
+    def _fake_setting(k, default=""):
+        if k == "LLM_API_URL":
+            return "http://127.0.0.1:11434/api/chat"
+        return ""
+
+    monkeypatch.setenv("UD_LLM_MODEL", "qwen2.5:7b")
+    monkeypatch.setattr(llm_engine, "_should_use_demo_shortcut", lambda: False)
+    monkeypatch.setattr(llm_engine, "_augment_with_rag", lambda p, s: s)
+    monkeypatch.setattr("src.config.user_settings.get_effective_setting", _fake_setting)
+    monkeypatch.setattr(llm_engine.requests, "post", _fake_post)
+
+    out = llm_engine.call_llm_engine("请分析街区肌理")
+    assert out == "本地 Ollama 规划分析输出"
+    assert captured["url"] == "http://127.0.0.1:11434/api/chat"
+    assert "Authorization" not in captured["headers"]
+    assert captured["json"]["model"] == "qwen2.5:7b"
+    assert llm_engine._normalize_chat_endpoint("https://api.deepseek.com/v1") == "https://api.deepseek.com/v1/chat/completions"
+    assert llm_engine._normalize_chat_endpoint("http://127.0.0.1:11434") == "http://127.0.0.1:11434/v1/chat/completions"
+

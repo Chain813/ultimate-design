@@ -56,3 +56,16 @@
 3. **规范引用本平台**：
    - 中文 GB/T 7714：`Chain813. UltimateDESIGN (urban-planning-system): 基于多源空间计算与大模型的城市微更新设计决策支持平台 [CP/OL]. (2026).`
    - 参考文献延伸阅读清单见 👉 [REFERENCES.md](./REFERENCES.md)。
+
+---
+
+## 5. 一键生成通用毕设成果目录与说明书骨架
+
+开题确定基地后，源码用户可直接运行内置骨架脚本，自动建立规范的 5 级成果文件夹、A3 图册目录（`00_图册目录_A3.md`）与 6 章节 Word 说明书骨架（`01_毕业设计说明书骨架.docx`，自动读取 `config/student_info.json` 图签信息）：
+
+```powershell
+.venv\Scripts\python.exe scripts/generate_thesis_scaffold.py --city 南京市 --site 老门东历史地段 --out-dir output/my_thesis
+```
+
+- 寻找毕设或科研创新切入点，请参阅 👉 [毕设与科研延伸选题清单 (THESIS_TOPICS.md)](./THESIS_TOPICS.md)。
+- 希望使用本机独显零费用离线跑大模型，请参阅 👉 [本地 Ollama 零费用推理指南 (OLLAMA_GUIDE.md)](./OLLAMA_GUIDE.md)。

@@ -32,7 +32,7 @@
 在 PowerShell 中依次执行：
 
 ```powershell
-git clone https://github.com/<owner>/urban-planning-system.git
+git clone https://github.com/Chain813/urban-planning-system.git
 cd urban-planning-system
 .\scripts\setup_dev.ps1
 .\start.bat
@@ -47,7 +47,7 @@ cd urban-planning-system
 
 刚打开软件时，你不需要填任何密钥即可立即体验全部核心界面：
 
-1. **顶部提示横幅**：顶部会出现浅黄色提示条「**离线演示模式** · 未配置 DeepSeek API Key：示范工程展示预置结果，新建其他城市地块使用本地规则草稿」。
+1. **顶部提示横幅**：顶部会出现浅黄色提示条「**离线演示模式** · 未配置 DeepSeek API Key：示范工程展示预置结果，新建其他城市地块使用本地规则草稿」（若你配备独立显卡并希望零费用本地推理，也可参阅 [本地 Ollama 零费用推理指南](./OLLAMA_GUIDE.md)）。
 2. **浏览示范工程（长春伪满皇宫周边 170.2 公顷）**：
    - 点击顶部 **工作台 01（空间诊断）**：在 3D 地图上查看 110,289 栋建筑、开启/关闭空间句法与绿视率图层、点击任意高亮重点地块查看雷达图与 AHP-MPI 评分，并尝试拖动右上角**自定义建筑高度 / FAR 滑块**实时观察 3D 体块与超限高红色包络盒变化。
    - 点击顶部 **工作台 02（博弈与 AIGC）**：查看预置的三主体多轮协商记录、共识雷达图、用地平衡沙盘与重点地段更新方案。

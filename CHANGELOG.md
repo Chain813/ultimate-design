@@ -4,10 +4,11 @@
 
 ## [v7.1.0] - 2026-12-05
 ### 🎓 面向高校学弟学妹的毕业设计交接版 (urban-planning-system)
-* **统一工程底座与环境**：统一 Python 3.13 与单一版本号管理 (src/__version__.py)；收敛依赖至 pyproject.toml + equirements.lock.txt；新增一键建环境脚本 scripts/setup_dev.ps1 与唯一源码启动入口 start.bat；旧 Streamlit 入口归档至 scripts/legacy/start_streamlit.bat。
-* **全离线演示模式（零 API Key 可用）**：src/engines/llm_engine.py 引入 LLMNotConfiguredError 杜绝错误文案污染报告；新增长春示范工程脱敏预置结果 data/projects/changchun_default/demo_outputs.json；前端 AppShell.tsx 增加离线演示横幅与 DeepSeek Key / 百度 AK 申请指引。
-* **源码模式零网运行 & 仓库瘦身**：SpatialEngineV2 支持源码模式自动加载内置 DuckDB Spatial 扩展；去重 70.8 MB 静态重复 GeoJSON，纳入 18.6 MB 预烘焙 GeoParquet 缓存；加强 	ools/secret_scan.py 支持 JSON/TS/隐私路径严格门禁。
-* **完整交接文档体系与许可**：正式采用 **CC BY-NC 4.0** 学术许可 (LICENSE)，精简 README.md，新增 docs/handover/ 10 份全流程教学、毕设、数据合规与维护文档；扩展 scripts/package_skeleton.py --student 支持一键导出干净学生仓 urban-planning-system。
+* **统一工程底座与环境**：统一 Python 3.13 与单一版本号管理 (`src/__version__.py`)；收敛依赖至 `pyproject.toml` + `requirements.lock.txt`；新增一键建环境脚本 `scripts/setup_dev.ps1` 与唯一源码启动入口 `start.bat`；旧 Streamlit 入口归档至 `scripts/legacy/start_streamlit.bat`。
+* **全离线演示模式 & 本地 Ollama 零费用推理**：`src/engines/llm_engine.py` 引入 `LLMNotConfiguredError` 杜绝错误文案污染报告，并原生支持本地 Ollama（`127.0.0.1:11434`，零 API Key 直连，支持 `/v1/chat/completions` 与 `/api/chat`）；新增长春示范工程脱敏预置结果 `data/projects/changchun_default/demo_outputs.json`；前端 `AppShell.tsx` 增加离线演示横幅、DeepSeek/Ollama 服务商一键预设切换与密钥申请指引。
+* **桌面后端彻底解耦 Streamlit (P6)**：下沉 `src/stages/stage12_guideline/sections.py`、`src/stages/stage16_skills/logic.py` 与 `src/engines/gis_raster.py`，清除核心引擎与工作流模块的顶层 `streamlit` 导入；`desktop/backend/main.py` 移除 Streamlit 日志补丁并注入 `UD_DESKTOP_MODE=1`（顺带修复桌面端 `is_demo_mode()` 误判）；新增子进程测试 `tests/desktop/test_backend_no_streamlit.py` 强制守护桌面后端零加载 `streamlit`。
+* **源码模式零网运行 & 双城端到端实测 (P7)**：`SpatialEngineV2` 支持源码模式自动加载内置 DuckDB Spatial 扩展并补齐 `get_active_project_id()`；去重 70.8 MB 静态重复 GeoJSON，纳入 18.6 MB 预烘焙 GeoParquet 缓存；加强 `tools/secret_scan.py` 支持 JSON/TS/隐私路径严格门禁；新增南京老门东 + 成都猛追湾双城全流程端到端测试 `tests/desktop/test_two_city_studio_e2e.py`。
+* **完整交接文档体系、毕设骨架工具与许可**：正式采用 **CC BY-NC 4.0** 学术许可 (`LICENSE`)，精简 `README.md`，新增 `docs/handover/` 12 份全流程教学、毕设、Ollama、延伸选题、数据合规与维护文档；新增通用毕设目录/A3 图册/Word 说明书骨架生成器 `scripts/generate_thesis_scaffold.py`；扩展 `scripts/package_skeleton.py --student` 支持一键导出干净学生仓 `urban-planning-system`。
 
 ## [v7.1.0-exp] - 2026-11-24
 ### 🎓 面向城乡规划专业学生分发的异地课程基地建库向导 & 三维地块自定义高度/参数化控规体块系统 (Experimental)

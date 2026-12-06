@@ -1277,9 +1277,43 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                   </label>
                   <select
                     value={settingsForm.llm_provider || "deepseek"}
-                    onChange={(e) =>
-                      setSettingsForm((s) => ({ ...s, llm_provider: e.target.value }))
-                    }
+                    onChange={(e) => {
+                      const nextProvider = e.target.value;
+                      setSettingsForm((s) => {
+                        if (nextProvider === "ollama") {
+                          return {
+                            ...s,
+                            llm_provider: nextProvider,
+                            llm_base_url: "http://127.0.0.1:11434/v1/chat/completions",
+                            llm_model:
+                              !s.llm_model || s.llm_model.startsWith("deepseek")
+                                ? "qwen2.5:7b"
+                                : s.llm_model,
+                          };
+                        }
+                        if (nextProvider === "deepseek") {
+                          return {
+                            ...s,
+                            llm_provider: nextProvider,
+                            llm_base_url: "https://api.deepseek.com/chat/completions",
+                            llm_model:
+                              !s.llm_model || s.llm_model.includes(":")
+                                ? "deepseek-chat"
+                                : s.llm_model,
+                          };
+                        }
+                        if (nextProvider === "qwen") {
+                          return {
+                            ...s,
+                            llm_provider: nextProvider,
+                            llm_base_url:
+                              "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+                            llm_model: "qwen-plus",
+                          };
+                        }
+                        return { ...s, llm_provider: nextProvider };
+                      });
+                    }}
                     className="w-full px-3 py-2 rounded-xl bg-[#f5f5f7] border border-black/12 text-[12.5px] text-[#1d1d1f]"
                   >
                     <option value="deepseek">DeepSeek (OpenAI 兼容)</option>
@@ -1330,12 +1364,20 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                     )}
                   </label>
                   <a
-                    href="https://platform.deepseek.com/api_keys"
+                    href={
+                      settingsForm.llm_provider === "ollama"
+                        ? "https://ollama.com/download"
+                        : "https://platform.deepseek.com/api_keys"
+                    }
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-1 text-[11px] text-[#0071e3] hover:underline"
                   >
-                    <span>如何申请 DeepSeek Key</span>
+                    <span>
+                      {settingsForm.llm_provider === "ollama"
+                        ? "本地 Ollama 无需 Key（留空保存即可）"
+                        : "如何申请 DeepSeek Key"}
+                    </span>
                     <ExternalLink className="w-3 h-3" />
                   </a>
                 </div>

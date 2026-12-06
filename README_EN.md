@@ -27,7 +27,7 @@ It ships with a full **Changchun demonstration site (170.2 ha, 110,289 buildings
 Requires Windows 10/11, Python 3.13 (64-bit), and Node.js 22+ (for frontend builds):
 
 ```powershell
-git clone https://github.com/<owner>/urban-planning-system.git
+git clone https://github.com/Chain813/urban-planning-system.git
 cd urban-planning-system
 .\scripts\setup_dev.ps1
 .\start.bat
@@ -42,8 +42,8 @@ Run tests:
 
 ## Documentation Index
 
-- [Getting Started](./docs/handover/GETTING_STARTED.md) · [17-Stage User Guide](./docs/handover/USER_GUIDE.md) · [Thesis Workflow Guide](./docs/handover/THESIS_GUIDE.md)
-- [16-City New Site Tutorial](./docs/handover/NEW_SITE_TUTORIAL.md) · [FAQ & Troubleshooting](./docs/handover/FAQ.md)
+- [Getting Started](./docs/handover/GETTING_STARTED.md) · [17-Stage User Guide](./docs/handover/USER_GUIDE.md) · [Thesis Workflow Guide](./docs/handover/THESIS_GUIDE.md) · [Thesis Topics](./docs/handover/THESIS_TOPICS.md)
+- [16-City New Site Tutorial](./docs/handover/NEW_SITE_TUTORIAL.md) · [Local Ollama Guide](./docs/handover/OLLAMA_GUIDE.md) · [FAQ & Troubleshooting](./docs/handover/FAQ.md)
 - [Data Sources & Licensing](./docs/handover/DATA_SOURCES.md) · [Academic References](./docs/handover/REFERENCES.md)
 - [System Architecture](./docs/handover/ARCHITECTURE.md) · [Maintainer Handover SOP](./docs/handover/MAINTAINER_HANDOVER.md)
 

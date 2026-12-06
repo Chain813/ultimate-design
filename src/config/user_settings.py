@@ -15,6 +15,7 @@ DEFAULT_SETTINGS = {
     "DEEPSEEK_API_KEY": "",
     "SD_WEBUI_URL": "http://127.0.0.1:7860",
     "LLM_API_URL": "https://api.deepseek.com/chat/completions",
+    "LLM_MODEL": "deepseek-chat",
     "OLLAMA_URL": "http://localhost:11434",
     "BAIDU_MAP_AK": "",
     "STREETVIEW_DIR": "",
@@ -47,6 +48,8 @@ def load_user_settings() -> dict:
         os.environ["DEEPSEEK_API_KEY"] = settings["DEEPSEEK_API_KEY"]
     if settings.get("BAIDU_MAP_AK"):
         os.environ["BAIDU_MAP_AK"] = settings["BAIDU_MAP_AK"]
+    if settings.get("LLM_MODEL") and "UD_LLM_MODEL" not in os.environ:
+        os.environ["UD_LLM_MODEL"] = settings["LLM_MODEL"]
 
     return settings
 
