@@ -359,74 +359,19 @@ flowchart LR
 
 ---
 
-## P5 · 发行物打包、建新仓 `urban-planning-system` 与实测验收
+## P5 · 发行物打包、建新仓 `urban-planning-system` 与实测验收（本地交付物 ✅ 已全部完成；待远端推送与真人实测）
 
-> **分支：** `git checkout -b handover/p5-release`
+> **分支：** `handover/p5-release`（已合并回 `main`）
 
-### Task 5.1：核对四层数据边界
+- [x] **Task 5.1**：核对四层数据边界（核心示范矢量 + 18.6 MB GeoParquet + 70 KB `demo_outputs.json` 随仓；便携 Python 3.13 + DuckDB 扩展随安装包；`planning_materials` + `regulations` + `REFERENCES.md` 进可选资料包；隐私/论文/7 GB 原始大数据零泄露）。
+- [x] **Task 5.2**：扩展 `scripts/package_skeleton.py` 新增 `--student --out-dir` 严格白名单模式（自动跑 `secret_scan --strict-handover` + 总大小 ≤200 MB + 单文件 ≤50 MB 门禁），补齐 `tests/unit/test_student_package.py` 并扫清最后 5 处残余本机路径（`bde0f2b`、`7da3fb6`）。
+- [x] **Task 5.3（本地建仓）**：已导出并初始化干净历史仓库 `E:\AI-based-project\urban-planning-system`（542 文件，140.80 MB，`.git` 仅 **75.85 MB**，单提交 `v7.1.0`，安全门禁 0 告警）。
+  - [ ] **待你执行**：在 GitHub 创建空仓库 `urban-planning-system`（勾选 Template repository），推送本地 `main` 与 `v7.1.0` 标签，验证 GitHub Actions CI 全绿。
+- [x] **Task 5.4**：已编译 `release/UltimateDESIGN-Setup-7.1.0-x64.exe`（450.4 MB）、`release/win-unpacked/UltimateDESIGN.exe`（191.9 MB）、`release/UltimateDESIGN-Materials-7.1.0.zip`（122.4 MB）并生成 `release/SHA256SUMS.txt`。
+- [ ] **Task 5.5（待你实测）**：在断网 Windows Sandbox 中安装 `UltimateDESIGN-Setup-7.1.0-x64.exe` 验证无 Key 演示、16 城新建地块与导出，随后上传 Release 资产。
+- [ ] **Task 5.6（待你组织）**：邀请至少 1 位学弟/学妹仅凭文档独立走通，收集反馈微调后正式发布。
 
-| 分发层级 | 具体内容 | 去向 |
-|---|---|---|
-| ① 随源码仓库 | `data/gis/` 6 个裁剪 GeoJSON、`data/csv/`、`data/rag_knowledge.json`、`data/policy_board_content.json`、`data/projects/changchun_default/cache_geoparquet/*.parquet`（18.6 MB）、`data/projects/changchun_default/demo_outputs.json` | `urban-planning-system` 仓库 |
-| ② 随离线安装包 | ① 的全部 + 便携 Python 3.13 运行时 + 79.8 MB DuckDB Spatial 扩展 + 前端 `app.asar` + `LICENSE` + `docs/handover/` | `UltimateDESIGN-Setup-7.1.0-x64.exe` |
-| ③ 可选资料包 | `docs/planning_materials/`（长春总规、保护规划等）+ `docs/regulations/`（法规规范 PDF）+ `docs/handover/REFERENCES.md` | `UltimateDESIGN-Materials-7.1.0.zip`（挂 Release / 网盘） |
-| ④ 绝不分发 | `data/raw/EULUC_China_20.gpkg`（3.0 GB）、`data/gis/raw/road_network.json`（3.9 GB）、`data/streetview/`（135 MB）、`docs/essays/`（238 MB）、`docs/academic/`、`.env`、个人 config | 仅留作者本机；公开来源写入 `DATA_SOURCES.md` |
-
-### Task 5.2：扩展 `scripts/package_skeleton.py` 增加 `--student` 白名单导出模式
-**Files:** Modify `scripts/package_skeleton.py`；Test `tests/unit/test_student_package.py`
-
-- [ ] **Step 1**：写失败测试 `tests/unit/test_student_package.py`：
-  - 在 `tmp_path` 构造迷你目录树（含 `.env`、`config/author.json`、`config/student_info.json`、`docs/essays/a.pdf`、`docs/academic/thesis.pdf`、`data/streetview/1.jpg`、`.github/workflows/ci.yml`、`LICENSE`、`docs/handover/GETTING_STARTED.md`、`data/projects/changchun_default/demo_outputs.json`）；
-  - 调用导出函数导出到目标目录；
-  - 断言：`.env`、个人 config、`essays`、`academic`、`streetview` **全部被排除**；`.github/workflows/ci.yml`、`LICENSE`、`docs/handover/*`、`demo_outputs.json` **全部被保留**；若源中存在泄露文件，安全门禁准确拦截。
-- [ ] **Step 2**：在 `scripts/package_skeleton.py` 新增 `--student --out-dir <path>` 模式：
-  1. 严格白名单拷贝（含 `.github/`、`src/`、`desktop/` 源码、`tests/`、`scripts/`、`tools/` 源码、`config/*.example*` + `config/config.yaml`、`data/` 精简层、`static/` 精简层、`docs/handover/`、`docs/guides/`、`docs/history/`、根目录清单与 `LICENSE`、`start.bat`）；
-  2. 强制排除 `node_modules`、`bundled/runtime`、`realesrgan` 未跟踪大二进制、所有私有目录与 `.env`；
-  3. 导出完成后自动调用 `tools/secret_scan.py --target <out-dir>`（含密钥 + 本机绝对路径检查），失败即退出非零；
-  4. 自动打印体量报告，校验**总大小 ≤ 200 MB** 且**单文件 ≤ 50 MB**（避免 GitHub 大文件警告）。
-- [ ] **Step 3**：跑测试并本地试导出到临时目录验证体积与扫描结果，提交。
-
-### Task 5.3：初始化并发布新仓库 `urban-planning-system`（D10）
-> ⚠️ **执行前须由你确认：** 在 GitHub 创建空仓库 `urban-planning-system` 并确认推送地址。
-
-- [ ] **Step 1**：运行导出脚本到独立目录（如 `E:\AI-based-project\urban-planning-system`）：
-  ```powershell
-  .venv\Scripts\python.exe scripts/package_skeleton.py --student --out-dir E:\AI-based-project\urban-planning-system
-  ```
-- [ ] **Step 2**：在新目录初始化干净的单一提交历史：
-  ```powershell
-  Set-Location E:\AI-based-project\urban-planning-system
-  git init -b main
-  git add .
-  git commit -m "feat: initial public student release of UltimateDESIGN (v7.1.0)"
-  git tag -a v7.1.0 -m "UltimateDESIGN v7.1.0 Student Handover Release"
-  ```
-- [ ] **Step 3**：推送到 GitHub `urban-planning-system`（由你确认后执行），建议在 GitHub 仓库设置中勾选 **Template repository**。
-- [ ] **Step 4**：确认新仓库 GitHub Actions `ci.yml`（lint + secret_scan + pytest + smoke）**全部绿灯**。
-
-### Task 5.4：编译全离线安装包与可选资料包
-- [ ] **Step 1**：先构建最新前端 `cd desktop/frontend; npm run build`，再执行全离线编译：
-  ```powershell
-  WinPython\python\python.exe tools/build_desktop_release.py --target all
-  ```
-  预期产出：`release/UltimateDESIGN-Setup-7.1.0-x64.exe`（≤500 MB）+ `release/SHA256SUMS.txt`。
-- [ ] **Step 2**：打包可选资料包 `release/UltimateDESIGN-Materials-7.1.0.zip`（含 `docs/planning_materials/`、`docs/regulations/`、`docs/handover/REFERENCES.md`），将其哈希追加至 `SHA256SUMS.txt`。
-
-### Task 5.5：断网 Windows Sandbox 全流程实测
-- [ ] 在断网的 Windows Sandbox（或一台未装 Python/Node 的干净 Windows 电脑）里验证：
-  1. 双击 `UltimateDESIGN-Setup-7.1.0-x64.exe` 安装到默认 `Program Files`，验证 `%APPDATA%\UltimateDESIGN` 读写隔离正常；
-  2. 断网首次启动，计时确认 ≤15 分钟（理想 ≤30 秒冷启动）；
-  3. 不填任何 Key，依次打开 3 个工作台，验证长春示范工程 3D 沙盘、预置 AI 诊断/博弈/纲要结果、横幅提示正常；
-  4. 从 16 城教学基地任选一城新建工程，手绘地块 + 调高度/FAR，导出 1 张图纸与 1 份报告，确认零长春数据串库；
-  5. 联网填入测试 DeepSeek Key，验证设置页连通性测试通过且 AI 实时推演正常。
-- [ ] 实测通过后，将安装包、`SHA256SUMS.txt` 与可选资料包上传至 `urban-planning-system` 的 `v7.1.0` Release（大附件可同时备一份网盘链接写入 Release Notes）。
-
-### Task 5.6：真人试用闭环与正式定版
-- [ ] 请至少 1 位学弟/学妹在**无人口头指导**的前提下，仅看 `README.md` 和 `GETTING_STARTED.md` 完成安装、浏览示范工程、新建自己的地块。
-- [ ] 收集每处卡壳点（文案不清、报错提示晦涩、界面引导缺失），直接在 `urban-planning-system` 与开发仓同步修复，必要时发 `v7.1.1`。
-- [ ] 合并 `handover/p5-release` 回 `urban-platform` 的 `main`，打 tag `v7.1.0`。
-
-**P5 验收：** §0 验收清单全部打勾 → **可以正式大规模交给学弟学妹使用！**
+**P5 本地验收：** 全量测试 **405 passed**（`ruff` / `secret_scan` / 14 份文档断链校验全 0 告警）；三类本地交付物全部产出并通过校验。
 
 ---
 

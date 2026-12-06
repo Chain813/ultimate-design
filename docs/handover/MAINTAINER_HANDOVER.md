@@ -44,7 +44,7 @@ Push-Location desktop\frontend; npx --no-install tsc -b; npx --no-install vite b
 
 ### 步骤 2：导出干净学生仓库快照（如从开发仓同步）
 ```powershell
-.venv\Scripts\python.exe scripts/package_skeleton.py --student --out-dir E:\AI-based-project\urban-planning-system
+.venv\Scripts\python.exe scripts/package_skeleton.py --student --out-dir ..\urban-planning-system
 ```
 脚本会自动执行：白名单拷贝 → 严格密钥与隐私路径扫描（`--strict-handover`）→ 体量门禁校验（总大小 ≤ 200 MB、单文件 ≤ 50 MB）。
 

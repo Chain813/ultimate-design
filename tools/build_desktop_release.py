@@ -340,7 +340,7 @@ def create_windows_shortcut(target_exe: Path, shortcut_path: Path, icon_path: Pa
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="UltimateDESIGN v7.0 Zero-Omission Desktop Release Compiler")
+    parser = argparse.ArgumentParser(description=f"UltimateDESIGN v{APP_VERSION} Zero-Omission Desktop Release Compiler")
     parser.add_argument(
         "--target",
         choices=["dir", "nsis", "all"],
@@ -365,7 +365,7 @@ def main() -> int:
     args = parser.parse_args()
 
     print("=" * 74)
-    print("  UltimateDESIGN v7.0 Zero-Omission All-in-One Standalone Release Compiler")
+    print(f"  UltimateDESIGN v{APP_VERSION} Zero-Omission All-in-One Standalone Release Compiler")
     print("=" * 74)
 
     build_frontend(skip=args.skip_frontend)
@@ -379,7 +379,7 @@ def main() -> int:
         create_windows_shortcut(unpacked_exe, REPO_ROOT / "UltimateDESIGN.lnk", ICON_ICO)
 
     print("\n" + "=" * 74)
-    print("  [SUCCESS] UltimateDESIGN v7.0 Zero-Omission Standalone Artifacts:")
+    print(f"  [SUCCESS] UltimateDESIGN v{APP_VERSION} Zero-Omission Standalone Artifacts:")
     if unpacked_exe.exists():
         print(f"   - 独立免安装可执行程序: {unpacked_exe} ({unpacked_exe.stat().st_size / 1024 / 1024:.1f} MB)")
     for setup_exe in sorted(RELEASE_DIR.glob("UltimateDESIGN-Setup-*.exe")):
