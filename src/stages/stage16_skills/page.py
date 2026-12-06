@@ -17,91 +17,13 @@ from src.ui.app_shell import render_engine_status_alert, render_top_nav
 from src.ui.design_system import render_page_banner
 from src.ui.streamlit_compat import stretch_width
 
+from src.stages.stage16_skills.logic import (
+    _build_fallback_simulation_data,
+    _is_changchun_default_site,
+    get_skill_conflict_scenarios,
+)
+
 ROOT = Path(__file__).resolve().parents[3]
-
-
-def _is_changchun_default_site(site_name: str, city_name: str) -> bool:
-    return (
-        ("伪满" in site_name)
-        or ("长春" in city_name and ("水产" in site_name or "伪满" in site_name))
-    )
-
-
-def get_skill_conflict_scenarios(site_name: str = "", city_name: str = "") -> dict[str, str]:
-    """根据当前激活基地返回多主体听证会冲突论证场景（零预设自适应）。"""
-    s_name = (site_name or get_site_name() or "城市更新示范片区").strip()
-    c_name = (city_name or get_site_city() or "当地").strip()
-
-    if _is_changchun_default_site(s_name, c_name):
-        return {
-            "冲突场景 A：伪满皇宫风貌区限高放宽": (
-                "伪满皇宫周边高度控制分区，开发商要求限高从9米放宽至24米，以实现项目资金平衡；"
-                "居民强烈抗拒高楼，要求视廊保护与日照；规划师严守紫线和历史街区风貌限制。"
-            ),
-            "冲突场景 B：伊通河沿岸大面积绿地（现状2.9%）增设": (
-                "街区绿地率实测仅2.9%（严重偏低）。规划师与居民代表联手要求开发商腾退工业院落配建5公顷口袋绿化；"
-                "开发商抗议成本过高、折算项目净收益骤降。"
-            ),
-            "冲突场景 C：长春站TOD枢纽高强度开发": (
-                "火车站南侧地块更新，开发商要求将容积率提高至2.5，配建高层写字楼；"
-                "居民投诉高强度开发将带来严重的交通拥堵、工作日噪声和日照遮挡。"
-            ),
-        }
-
-    return {
-        f"冲突场景 A：{s_name}风貌控制区限高协调": (
-            f"{c_name}{s_name}周边高度控制分区，开发商建议适当放宽建筑限高以平衡更新改造成本；"
-            f"居民关注社区采光与历史视廊保护；规划师依据上位控规与风貌导则严守控制底线。"
-        ),
-        f"冲突场景 B：{s_name}公共绿地与微空间生态织补": (
-            f"{s_name}现状公共绿地与绿视率有待提升。规划师与居民代表建议盘活低效院落增设口袋公园；"
-            f"开发运营商关注配建运维成本与项目整体收益平衡。"
-        ),
-        f"冲突场景 C：{s_name}交通门户 TOD 复合开发": (
-            f"{c_name}{s_name}门户节点更新，开发商提出提高容积率并导入商办复合业态；"
-            f"居民关注高强度开发带来的慢行安全、交通疏解及邻里噪声控制。"
-        ),
-    }
-
-
-def _build_fallback_simulation_data(selected_scen: str, site_name: str, city_name: str) -> dict:
-    """当 LLM 离线或响应解析异常时，构造与当前基地匹配的博弈演示结果。"""
-    if _is_changchun_default_site(site_name, city_name):
-        if "限高" in selected_scen:
-            return {
-                "dialogue": [
-                    {"role": "居民代表", "text": "我们坚决反对放宽限高。伪满皇宫是我们宽城区的历史标志，如果盖起24米的高楼，不仅阳光被彻底挡住，整个历史风貌的视线走廊全被截断了！我们希望严守9米的核心区限高，多建老幼游憩绿地。", "satisfaction": 45},
-                    {"role": "开发运营商", "text": "我们理解居民对采光的要求，但在核心区保留9米限高下，容积率仅为0.8，这导致前期拆迁补偿和工业遗存加固的几亿资金完全无法平衡。放宽到24米是为了引入青年文创民宿，我们将退让红线增加地下车库供社区共用。", "satisfaction": 80},
-                    {"role": "注册规划师", "text": "作为规划协调方，紫线控制是法定红线，不能随意突破。我们建议采取折中方案：临伪满皇宫一侧30米内执行9米绝对限高，过渡区地块阶梯状退台至18米（约5层），容积率限制在1.2，通过开发商配建老幼中心交换部分面积奖励。", "satisfaction": 65},
-                ],
-                "reasoning": "开发商获得了一定容积率让步，但高度仍受限；居民保护了最近的日照但退让了远期视廊；规划局在严守法律前提下完成了更新破局。",
-            }
-        if "绿地" in selected_scen:
-            return {
-                "dialogue": [
-                    {"role": "居民代表", "text": "现状绿地率只有2.9%，全是水泥地，夏天热得像火炉，老人小孩连个散步的地方都没有！必须把闲置的机车厂院落全部改成口袋公园，种树铺草，还我们绿视率和生态健康！", "satisfaction": 90},
-                    {"role": "开发运营商", "text": "机车厂废弃车间原计划改造成商业街区，租金是主要收入来源。无偿配建5公顷绿地并负责后期维护，会使我们的静态投资回收期延长至15年，我们要求政府在土地出让金或税收上给予生态修补专项补贴。", "satisfaction": 50},
-                    {"role": "注册规划师", "text": "根据《城市居住区规划设计标准》，该片区绿地赤字极为严重。我们支持增设绿地以盘活生态资产。规划建议采用‘绿地指标占补平衡’：开发商无偿移口袋公园，规划局允许其在商铺楼顶做垂直绿化并折算50%绿地指标，同时减免5%契税。", "satisfaction": 85},
-                ],
-                "reasoning": "居民获得了高额生态补偿，满意度极高；开发商虽然损失了部分商铺面积，但通过楼顶绿化折算和税收减免回收了资金；规划师成功推行了生态织补目标。",
-            }
-        return {
-            "dialogue": [
-                {"role": "居民代表", "text": "火车站南侧本来就拥堵，如果建起2.5容积率的高楼大厦，交通肯定瘫痪！而且高楼风和铁路噪音叠加，简直没法居住。我们要求限制容积率在1.4以内，严控高层开发。", "satisfaction": 55},
-                {"role": "开发运营商", "text": "火车站TOD地块是黄金地段，必须通过高强度开发实现溢出效应。2.5的容积率能够容纳更多数字创新产业，创造几千个就业岗位，我们将无偿配建二层人行连廊直通火车站，彻底解决地面人车混行拥堵。", "satisfaction": 85},
-                {"role": "注册规划师", "text": "TOD开发符合城市高质量收缩与更新导向。我们建议把容积率控制在2.0。开发商必须把配建的二层连廊向全社会免费开放，且建筑裙房必须引入平价社区菜市，以对冲高强度开发对居民生活造成的负面冲击。", "satisfaction": 75},
-            ],
-            "reasoning": "TOD高强度开发基本实现，开发商满意度较高；居民虽然承担了开发密度，但获得了二层连廊便利与菜市配套；规划局成功将商业溢出效应反哺给了社会基础设施。",
-        }
-
-    return {
-        "dialogue": [
-            {"role": "居民代表", "text": f"在{city_name}{site_name}更新中，我们希望优先保障住宅日照采光、街道慢行安全及社区口袋绿地配置，控制夜间商业噪声，避免大拆大建破坏邻里肌理。", "satisfaction": 68},
-            {"role": "开发运营商", "text": f"{site_name}前期微更新与业态升级资金压力较大，建议在过渡区适度提升混合商业与文创办公比例，并通过地下空间连通与立体停车提升运营效率。", "satisfaction": 74},
-            {"role": "注册规划师", "text": f"依据控规红线，核心风貌敏感区严控建筑高度与界面连续性，引导实施渐进式街区织补，采用开发强度奖励换取开放绿地与公共服务设施配建。", "satisfaction": 82},
-        ],
-        "reasoning": f"结合{city_name}{site_name}空间条件，通过分层限高退台与公共空间反哺机制，兼顾民生品质提升与市场运营可行性。",
-    }
 
 
 def render_page() -> None:

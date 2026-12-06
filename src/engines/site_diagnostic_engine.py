@@ -11,7 +11,6 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pyproj
-import streamlit as st
 from shapely.geometry import shape
 
 from src.config import DATA_FILES, SHP_FILES

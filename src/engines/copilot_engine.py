@@ -2,8 +2,7 @@
 """
 
 import logging
-
-import streamlit as st
+import sys
 
 from src.config import get_site_city, get_site_desc, get_site_district, get_site_name
 from src.core.runtime_adapter import delete_state, get_state, runtime_state, set_state
@@ -14,7 +13,8 @@ logger = logging.getLogger("ultimateDESIGN")
 
 def init_copilot_state():
     """Initialize session state variables for the global sidebar Copilot."""
-    st_state = getattr(st, "session_state", None)
+    st_mod = sys.modules.get("streamlit")
+    st_state = getattr(st_mod, "session_state", None) if st_mod is not None else None
     if isinstance(st_state, dict):
         if "copilot_history" not in st_state:
             delete_state("copilot_history")

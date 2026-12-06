@@ -6,11 +6,9 @@ Usage:
 
 import json
 import logging
-import os
+import sys
 import time
 from pathlib import Path
-
-import streamlit as st
 
 from src.core.runtime_adapter import delete_state, get_state, runtime_state, set_state
 
@@ -37,7 +35,8 @@ def log_llm_call(model: str, system_prompt: str, prompt: str, response: str, lat
     }
     
     # Store in runtime state / Streamlit session state for live update (cap at 100 entries)
-    st_state = getattr(st, "session_state", None)
+    st_mod = sys.modules.get("streamlit")
+    st_state = getattr(st_mod, "session_state", None) if st_mod is not None else None
     if isinstance(st_state, dict) and "llm_metrics" not in st_state:
         delete_state("llm_metrics")
     if "llm_metrics" not in runtime_state or not isinstance(get_state("llm_metrics"), list):
@@ -68,7 +67,8 @@ def log_llm_call(model: str, system_prompt: str, prompt: str, response: str, lat
 
 def get_llm_metrics():
     """Retrieve all LLM metrics from session state and disk."""
-    st_state = getattr(st, "session_state", None)
+    st_mod = sys.modules.get("streamlit")
+    st_state = getattr(st_mod, "session_state", None) if st_mod is not None else None
     if isinstance(st_state, dict) and "llm_metrics" not in st_state:
         delete_state("llm_metrics")
     cached = get_state("llm_metrics")

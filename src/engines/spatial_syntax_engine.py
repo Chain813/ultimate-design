@@ -11,7 +11,6 @@ from typing import Any, Dict, List, Optional
 import geopandas as gpd
 import numpy as np
 import pandas as pd
-import streamlit as st
 from shapely.geometry import LineString, Point, Polygon
 
 from src.core.runtime_adapter import cache_resource
