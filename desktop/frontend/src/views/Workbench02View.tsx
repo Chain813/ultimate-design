@@ -1327,13 +1327,17 @@ export const Workbench02View: React.FC = () => {
               far: sandboxFar,
             };
             setRenderGallery((prev) => [newItem, ...prev]);
+            const billingNote =
+              jobRes.charged_yuan && jobRes.balance_yuan
+                ? `｜实扣 ¥${jobRes.charged_yuan} · 余额 ¥${jobRes.balance_yuan}`
+                : "";
             if (fallbackReason) {
               setAigcFeedback(
                 `提示：云端接口暂未连通（${fallbackReason}），已自动为您切换内置离线合成出图。`
               );
             } else {
               setAigcFeedback(
-                `🎉 效果图已生成完毕（引擎：${engineBadge}），已加入下方成果画廊！`
+                `🎉 效果图已生成完毕（引擎：${engineBadge}${billingNote}），已加入下方成果画廊！`
               );
             }
             resolve();

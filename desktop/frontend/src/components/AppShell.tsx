@@ -1514,7 +1514,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                     <div>
                       <div className="flex items-center justify-between mb-1">
                         <label className="block text-[11.5px] font-semibold text-[#1d1d1f]">
-                          Google Gemini API Key{" "}
+                          生图密钥（支持官方 Gemini Key 或中转站 `ud_live_` 个人密钥）{" "}
                           {settingsForm.gemini_api_key_masked && (
                             <span className="text-[11px] text-[#10b981] font-normal">
                               (已配置: {settingsForm.gemini_api_key_masked})
@@ -1527,7 +1527,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                           rel="noreferrer"
                           className="inline-flex items-center gap-1 text-[11px] text-[#0071e3] hover:underline"
                         >
-                          <span>获取 Google AI Studio 密钥</span>
+                          <span>获取官方 AI Studio 密钥</span>
                           <ExternalLink className="w-3 h-3" />
                         </a>
                       </div>
@@ -1541,7 +1541,29 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                             gemini_api_key: e.target.value,
                           }))
                         }
-                        placeholder="粘贴 AIzaSy 开头的密钥（留空则保持既有密钥不变）"
+                        placeholder="粘贴 AIzaSy... 或中转站个人密钥 ud_live_...（留空保持不变）"
+                        className="w-full px-3 py-2 rounded-xl bg-white border border-black/12 text-[12.5px] text-[#1d1d1f]"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11.5px] font-semibold text-[#1d1d1f] mb-1">
+                        生图接口地址（填官方密钥保持默认即可；用中转站填站点网址）
+                      </label>
+                      <input
+                        type="text"
+                        data-testid="settings-gemini-base-url"
+                        value={
+                          settingsForm.gemini_base_url ||
+                          "https://generativelanguage.googleapis.com"
+                        }
+                        onChange={(e) =>
+                          setSettingsForm((s) => ({
+                            ...s,
+                            gemini_base_url: e.target.value,
+                          }))
+                        }
+                        placeholder="https://generativelanguage.googleapis.com"
                         className="w-full px-3 py-2 rounded-xl bg-white border border-black/12 text-[12.5px] text-[#1d1d1f]"
                       />
                     </div>
@@ -1564,13 +1586,10 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                         className="w-full px-3 py-2 rounded-xl bg-white border border-black/12 text-[12.5px] text-[#1d1d1f]"
                       >
                         <option value="gemini-nano-banana-2.1">
-                          ⚡ 标准均衡 · Gemini Nano Banana 2.1（推荐，速度与建筑质感兼顾）
+                          ⚡ 标准主力 · Gemini Nano Banana 2.1（推荐，速度快且宽幅无拼缝）
                         </option>
                         <option value="gemini-3-pro-image">
-                          🏛️ 大师精绘 · Gemini 3 Pro Image（复杂立面细节与中文字牌更准）
-                        </option>
-                        <option value="gemini-3.1-flash-lite-image">
-                          🚀 极速草图 · Gemini 3.1 Flash Lite（秒级出图，适合多方案比选）
+                          🏛️ 终期精绘 · Gemini 3 Pro Image（复杂立面细节与中文字牌最强，1K/2K 同价）
                         </option>
                       </select>
                     </div>
@@ -1592,29 +1611,9 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
 
                 <details className="pt-1 text-[11.5px] text-[#515154]">
                   <summary className="cursor-pointer font-semibold hover:text-[#1d1d1f] select-none">
-                    高级网络代理与本地 SD 端口（可选，默认无需修改）
+                    本地 Stable Diffusion WebUI 端口（可选，无独显无需修改）
                   </summary>
                   <div className="mt-2 space-y-2">
-                    <div>
-                      <label className="block text-[11px] font-semibold text-[#515154] mb-0.5">
-                        Gemini 接口地址 / 自定义反代网关 (Base URL)
-                      </label>
-                      <input
-                        type="text"
-                        value={
-                          settingsForm.gemini_base_url ||
-                          "https://generativelanguage.googleapis.com"
-                        }
-                        onChange={(e) =>
-                          setSettingsForm((s) => ({
-                            ...s,
-                            gemini_base_url: e.target.value,
-                          }))
-                        }
-                        placeholder="https://generativelanguage.googleapis.com"
-                        className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-black/12 text-[12px] text-[#1d1d1f]"
-                      />
-                    </div>
                     <div>
                       <label className="block text-[11px] font-semibold text-[#515154] mb-0.5">
                         本地 Stable Diffusion WebUI 地址

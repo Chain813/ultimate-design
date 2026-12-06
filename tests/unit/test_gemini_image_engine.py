@@ -31,10 +31,17 @@ def _make_sample_png_b64(color: tuple[int, int, int] = (40, 120, 200), size: tup
 
 
 class _DummyResponse:
-    def __init__(self, status_code: int, json_data: dict[str, Any] | None = None, text: str = "") -> None:
+    def __init__(
+        self,
+        status_code: int,
+        json_data: dict[str, Any] | None = None,
+        text: str = "",
+        headers: dict[str, str] | None = None,
+    ) -> None:
         self.status_code = status_code
         self._json_data = json_data
         self.text = text
+        self.headers = headers or {}
 
     def json(self) -> dict[str, Any]:
         if self._json_data is None:
@@ -69,8 +76,8 @@ def test_resolve_gemini_image_model_upgrades_deprecated_names() -> None:
     assert resolve_gemini_image_model(None) == DEFAULT_GEMINI_IMAGE_MODEL
     assert resolve_gemini_image_model("") == "gemini-nano-banana-2.1"
     assert resolve_gemini_image_model("gemini-3-pro-image") == "gemini-3-pro-image"
-    assert resolve_gemini_image_model("gemini-3.1-flash-lite-image") == "gemini-3.1-flash-lite-image"
-    # Deprecated image models must upgrade cleanly to gemini-nano-banana-2.1
+    # Deprecated & lite image models upgrade cleanly to gemini-nano-banana-2.1
+    assert resolve_gemini_image_model("gemini-3.1-flash-lite-image") == "gemini-nano-banana-2.1"
     assert resolve_gemini_image_model("gemini-3.1-flash-image") == "gemini-nano-banana-2.1"
     assert resolve_gemini_image_model("gemini-2.5-flash-image") == "gemini-nano-banana-2.1"
     assert resolve_gemini_image_model("gemini-2.0-flash") == "gemini-nano-banana-2.1"
@@ -182,6 +189,15 @@ def test_error_handling_for_invalid_key_and_rate_limit(monkeypatch) -> None:
         engine.generate(prompt="测试场景")
     assert "密钥" in str(exc_info.value) or "权限" in str(exc_info.value)
 
+    def _fake_402(url: str, **kwargs):
+        return _DummyResponse(402, {"error": {"message": "账户余额不足，请前往中转站充值"}}, "Payment Required")
+
+    monkeypatch.setattr(requests, "post", _fake_402)
+    with pytest.raises(GeminiImageError) as exc_402:
+        engine.generate(prompt="测试余额不足")
+    assert exc_402.value.status_code == 402
+    assert "余额不足" in str(exc_402.value)
+
     def _fake_429(url: str, **kwargs):
         return _DummyResponse(429, {"error": {"message": "Resource has been exhausted"}}, "Quota exceeded")
 
@@ -199,7 +215,7 @@ def test_probe_connection_and_configured_check(monkeypatch) -> None:
     def _fake_get(url: str, *, headers: dict[str, str], timeout: float):
         assert "/v1beta/models/gemini-nano-banana-2.1" in url
         assert headers["x-goog-api-key"] == "sk-test-probe-key"
-        return _DummyResponse(200, {"name": "models/gemini-nano-banana-2.1"})
+        return _DummyResponse(200, {"name": "models/gemini-nano-banana-2.1", "balance_yuan": "5.60"})
 
     monkeypatch.setattr(requests, "get", _fake_get)
     probe = probe_gemini_image_connection(
@@ -210,3 +226,5 @@ def test_probe_connection_and_configured_check(monkeypatch) -> None:
     assert probe["ok"] is True
     assert probe["reachable"] is True
     assert probe["model"] == "gemini-nano-banana-2.1"
+    assert probe["balance_yuan"] == "5.60"
+    assert "¥5.60" in probe["message"]

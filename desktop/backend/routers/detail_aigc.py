@@ -1244,9 +1244,16 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
                         "image_size": gem_res.image_size,
                     },
                 )
+                charged_yuan = str(gem_res.metadata.get("charged_yuan", "") or "")
+                balance_yuan = str(gem_res.metadata.get("balance_yuan", "") or "")
+                billing_suffix = (
+                    f"（实扣 ¥{charged_yuan} · 余额 ¥{balance_yuan}）"
+                    if charged_yuan and balance_yuan
+                    else ""
+                )
                 ctx.update(
                     progress=100,
-                    message=f"{model_short} 规划效果图生成完成！",
+                    message=f"{model_short} 规划效果图生成完成！{billing_suffix}",
                     log=f"已保存至 {output_path} ({gem_res.latency_ms} ms)",
                     output_path=str(output_path),
                 )
@@ -1258,6 +1265,8 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
                     "engine_label": model_short,
                     "model": gem_res.model,
                     "interaction_id": gem_res.interaction_id,
+                    "charged_yuan": charged_yuan,
+                    "balance_yuan": balance_yuan,
                 }
             except GeminiImageError as gem_exc:
                 fallback_warning = str(gem_exc)

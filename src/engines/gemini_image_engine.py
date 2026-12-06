@@ -36,28 +36,23 @@ API_REVISION_HEADER = "2026-05-20"
 GEMINI_IMAGE_MODELS: tuple[dict[str, str], ...] = (
     {
         "id": "gemini-nano-banana-2.1",
-        "label": "标准均衡 · Gemini Nano Banana 2.1（推荐，兼顾速度与建筑质感）",
+        "label": "标准主力 · Gemini Nano Banana 2.1（推荐，速度快且宽幅无拼缝）",
         "short_label": "Gemini Nano Banana 2.1",
         "tier": "balanced",
     },
     {
         "id": "gemini-3-pro-image",
-        "label": "大师精绘 · Gemini 3 Pro Image（复杂立面细部与牌匾文字更准）",
+        "label": "终期精绘 · Gemini 3 Pro Image（复杂立面细节与中文字牌最强，1K/2K 同价）",
         "short_label": "Gemini 3 Pro Image",
         "tier": "pro",
-    },
-    {
-        "id": "gemini-3.1-flash-lite-image",
-        "label": "极速草图 · Gemini 3.1 Flash Lite（秒级出图，适合多方案快选）",
-        "short_label": "Gemini 3.1 Flash Lite",
-        "tier": "fast",
     },
 )
 
 SUPPORTED_ASPECT_RATIOS = {"16:9", "4:3", "1:1", "3:4", "9:16"}
-SUPPORTED_IMAGE_SIZES = {"1K", "2K", "4K"}
+SUPPORTED_IMAGE_SIZES = {"1K", "2K"}
 
 _DEPRECATED_MODEL_PREFIXES = (
+    "gemini-3.1-flash-lite-image",
     "gemini-3.1-flash-image",
     "gemini-2.5-",
     "gemini-2.0-",
@@ -342,10 +337,17 @@ class GeminiImageEngine:
 
         latency_ms = int((time.perf_counter() - t0) * 1000)
 
+        if resp.status_code == 402:
+            detail = _extract_api_error_detail(resp)
+            raise GeminiImageError(
+                detail or "生图账户余额不足，请前往中转充值站随充随用后重试。",
+                status_code=402,
+                code="insufficient_balance",
+            )
         if resp.status_code in (401, 403):
             detail = _extract_api_error_detail(resp)
             raise GeminiImageError(
-                f"Gemini API 密钥无效或权限不足（HTTP {resp.status_code}）：{detail or '请核对 Google AI Studio 密钥'}",
+                f"生图密钥无效或权限不足（HTTP {resp.status_code}）：{detail or '请核对密钥配置'}",
                 status_code=resp.status_code,
                 code="auth_error",
             )
@@ -384,6 +386,23 @@ class GeminiImageEngine:
             raise GeminiImageError(f"解析 Gemini 生成图像失败：{exc}", code="decode_error") from exc
 
         interaction_id = str(resp_json.get("id", "") or "")
+        resp_headers = getattr(resp, "headers", None) or {}
+        charged_yuan = str(resp_headers.get("X-UD-Charged-Yuan", "") or "").strip()
+        balance_yuan = str(resp_headers.get("X-UD-Balance-Yuan", "") or "").strip()
+        meta_dict: dict[str, Any] = {
+            "provider": "gemini",
+            "model": self.model,
+            "model_label": get_gemini_model_short_label(self.model),
+            "interaction_id": interaction_id,
+            "generation_mode": generation_mode if has_ref else "text_only",
+            "aspect_ratio": safe_aspect,
+            "image_size": safe_size,
+            "latency_ms": latency_ms,
+        }
+        if charged_yuan:
+            meta_dict["charged_yuan"] = charged_yuan
+        if balance_yuan:
+            meta_dict["balance_yuan"] = balance_yuan
         return GeminiImageResult(
             image=pil_img,
             model=self.model,
@@ -393,16 +412,7 @@ class GeminiImageEngine:
             image_size=safe_size,
             latency_ms=latency_ms,
             notes=notes,
-            metadata={
-                "provider": "gemini",
-                "model": self.model,
-                "model_label": get_gemini_model_short_label(self.model),
-                "interaction_id": interaction_id,
-                "generation_mode": generation_mode if has_ref else "text_only",
-                "aspect_ratio": safe_aspect,
-                "image_size": safe_size,
-                "latency_ms": latency_ms,
-            },
+            metadata=meta_dict,
         )
 
 
@@ -447,14 +457,24 @@ def probe_gemini_image_connection(
         resp = requests.get(probe_url, headers=headers, timeout=timeout)
         latency_ms = int((time.perf_counter() - t0) * 1000)
         if resp.status_code == 200:
+            bal_text = ""
+            bal_val = ""
+            try:
+                body = resp.json()
+                if isinstance(body, dict) and body.get("balance_yuan") is not None:
+                    bal_val = str(body["balance_yuan"])
+                    bal_text = f"，当前可用余额 ¥{bal_val}"
+            except Exception:
+                pass
             return {
                 "status": "ok",
                 "ok": True,
                 "reachable": True,
                 "provider": "gemini",
                 "model": eff_model,
+                "balance_yuan": bal_val,
                 "latency_ms": latency_ms,
-                "message": f"连接成功！{get_gemini_model_short_label(eff_model)} 云端生图已就绪（{latency_ms} ms）",
+                "message": f"连接成功！{get_gemini_model_short_label(eff_model)} 已就绪{bal_text}（{latency_ms} ms）",
             }
         if resp.status_code in (401, 403):
             detail = _extract_api_error_detail(resp)
