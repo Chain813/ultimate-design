@@ -15,7 +15,7 @@ DEFAULT_SETTINGS = {
     "DEEPSEEK_API_KEY": "",
     "SD_WEBUI_URL": "http://127.0.0.1:7860",
     "LLM_API_URL": "https://api.deepseek.com/chat/completions",
-    "LLM_MODEL": "deepseek-chat",
+    "LLM_MODEL": "",
     "OLLAMA_URL": "http://localhost:11434",
     "BAIDU_MAP_AK": "",
     "STREETVIEW_DIR": "",

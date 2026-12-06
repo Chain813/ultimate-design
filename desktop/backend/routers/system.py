@@ -271,7 +271,7 @@ def get_settings() -> dict[str, Any]:
         os.environ.get("UD_LLM_MODEL")
         or runtime_state.get("llm_model")
         or settings.get("LLM_MODEL")
-        or DEFAULT_SETTINGS["LLM_MODEL"]
+        or "deepseek-chat"
     )
 
     return {

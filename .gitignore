@@ -118,13 +118,17 @@ tools/template_extracted.txt
 tools/video_generator/output/
 tools/video_generator/composer/node_modules/
 
-# 排除常见大文档与压缩包（避免仓库膨胀）
+# 排除常见大文档与压缩包（避免仓库膨胀），但显式放行示范工程核心表格数据 data/csv/
 *.pdf
 *.docx
 *.xlsx
 *.csv
 *.zip
 *.rar
+!data/csv/
+!data/csv/*.csv
+!data/csv/*.xlsx
+!data/csv/*.parquet
 
 # ============================================================
 # 8. IDE、AI 代理痕迹与临时目录

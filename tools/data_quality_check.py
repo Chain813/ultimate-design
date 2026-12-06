@@ -130,6 +130,7 @@ def check_csv_or_excel(name: str, cfg: dict) -> dict:
             report["grade"] = "N/A"
         else:
             report["status"] = "MISSING"
+            report["grade"] = "F"
             report["issues"].append(f"文件不存在: {path}")
         return report
 
@@ -144,6 +145,7 @@ def check_csv_or_excel(name: str, cfg: dict) -> dict:
                 df = pd.read_csv(path, encoding="gbk")
     except Exception as e:
         report["status"] = "ERROR"
+        report["grade"] = "F"
         report["issues"].append(f"无法读取文件: {e}")
         return report
 
@@ -371,7 +373,7 @@ def main():
     for name, cfg in DATA_REGISTRY.items():
         r = check_csv_or_excel(name, cfg)
         all_reports.append(r)
-        icon = "✅" if r["grade"] in ("A", "B") else "⚠️" if r["status"] != "MISSING" else "❌"
+        icon = "✅" if r.get("grade") in ("A", "B") else "⚠️" if r.get("status") != "MISSING" else "❌"
         print(f"  {icon} [{r.get('grade', 'N/A')}] {name}: {r['stats'].get('rows', 'N/A')} 行, {len(r['issues'])} 个问题")
         for issue in r["issues"]:
             print(f"      ⮑ {issue}")
