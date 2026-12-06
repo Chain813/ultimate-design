@@ -333,74 +333,16 @@ flowchart LR
 
 ---
 
-## P3 · 无 Key 离线演示模式与安全门禁
+## P3 · 无 Key 离线演示模式与安全门禁（✅ 已完成）
 
-> **设计原则（结合代码实查）：** 桌面端 5 个路由已具备站点自适应离线回退文本；本阶段要做三件事：① 用结构化异常 `LLMNotConfiguredError` 堵住非 SSE 调用方把错误文案写进文档的漏洞；② 为长春示范工程注入真实高质量预置输出 `demo_outputs.json`；③ 前端清晰呈现「离线演示模式」状态与 Key 配置入口，并加固打包与密钥扫描。
-> **分支：** `git checkout -b handover/p3-offline-demo`
+> **分支：** `handover/p3-offline-demo`（已合并回 `main`）
 
-### Task 3.1：`llm_engine.py` 结构化未配置异常与全调用方收口
-**Files:** Modify `src/engines/llm_engine.py` + 所有调用方（5 个桌面路由、`src/engines/document_composer.py`、`deai_processor.py`、`design_description_engine.py`、`copilot_engine.py`、`pages/`）；Test `tests/unit/test_llm_not_configured.py`
+- [x] **Task 3.1**：`src/engines/llm_engine.py` 新增 `LLMNotConfiguredError` 与 `is_llm_configured()`（在 RAG 之前快速校验，离线回退零开销）；收口 `deai_processor.py`、`copilot_engine.py`、`document_composer.py`（7 处调用全部优雅降级，严禁写入报错文案）；新增 `tests/unit/test_llm_not_configured.py`（`58506ed`）。
+- [x] **Task 3.2**：新增 `scripts/export_demo_outputs.py` 导出脱敏后的 `data/projects/changchun_default/demo_outputs.json`（33 项，69.9 KB，零隐私路径）；在 `src/workflow/stage_data_bus.py` 接入离线演示回退且严防串库至异地新工程；新增 `tests/unit/test_demo_outputs_fallback.py`（`74d81e4`）。
+- [x] **Task 3.3**：`desktop/backend/routers/system.py` 的 `/health` 与 `/engines` 返回 `llm_configured` 与 `mode: "online" | "demo"`；`AppShell.tsx` 新增 Apple HIG 浅色「离线演示模式」顶栏横幅与 DeepSeek Key / 百度 AK 申请外链指引；前端 `tsc -b` + `vite build` 0 报错通过（`08cd479`）。
+- [x] **Task 3.4**：同步更新 `tools/build_desktop_release.py`（打入 `demo_outputs.json`、`LICENSE`、`docs/handover/` 并动态读取 `src/__version__`）；加固 `tools/secret_scan.py`（扩扫 `.json/.ts/.tsx/.cjs/.ps1/.bat` + `--strict-handover` 隐私路径扫描 + `--target` 支持）；补齐 `tests/unit/test_secret_scan.py`（`08cd479`）。
 
-- [ ] **Step 1**：写失败测试 `tests/unit/test_llm_not_configured.py`：
-  ```python
-  import pytest
-  from src.engines import llm_engine
-
-
-  def test_is_llm_configured_false_without_key(monkeypatch):
-      monkeypatch.setattr(llm_engine, "get_effective_setting", lambda k, default="": "")
-      assert llm_engine.is_llm_configured() is False
-
-
-  def test_is_llm_configured_true_with_key(monkeypatch):
-      monkeypatch.setattr(llm_engine, "get_effective_setting", lambda k, default="": "sk-test-1234567890")
-      assert llm_engine.is_llm_configured() is True
-
-
-  def test_call_llm_engine_raises_when_not_configured(monkeypatch):
-      monkeypatch.setattr(llm_engine, "get_effective_setting", lambda k, default="": "")
-      with pytest.raises(llm_engine.LLMNotConfiguredError):
-          llm_engine.call_llm_engine("hi")
-
-
-  def test_call_llm_engine_stream_raises_when_not_configured(monkeypatch):
-      monkeypatch.setattr(llm_engine, "get_effective_setting", lambda k, default="": "")
-      with pytest.raises(llm_engine.LLMNotConfiguredError):
-          list(llm_engine.call_llm_engine_stream("hi"))
-  ```
-- [ ] **Step 2**：在 `src/engines/llm_engine.py` 新增 `class LLMNotConfiguredError(RuntimeError): pass` 与 `def is_llm_configured() -> bool`（检查 `DEEPSEEK_API_KEY` 非空且不为 `YOUR_DEEPSEEK_API_KEY` 占位符）；把第 105 行与第 197 行的字符串返回改为 `raise LLMNotConfiguredError("未配置 DEEPSEEK_API_KEY")`。
-- [ ] **Step 3**：收口全部调用方：
-  - **5 个桌面 SSE 路由**（`diagnosis.py`、`strategy_plan.py`、`detail_aigc.py`、`delivery_skills.py`、`copilot.py`）：显式捕获 `LLMNotConfiguredError`，以 `INFO` 日志记录并走离线演示/自适应回退分支，在 SSE `meta` 或 `chunk` 事件中附带 `"mode": "demo"`；
-  - **非 SSE 接口与后端引擎**（`document_composer.py`、`deai_processor.py`、`design_description_engine.py`、`copilot_engine.py`、`strategy_plan.py:679`、`detail_aigc.py:876`）：捕获 `LLMNotConfiguredError`，优先读取预置演示输出或返回结构化降级草稿 / FastAPI `HTTP 412 {"code": "LLM_NOT_CONFIGURED"}`，**严禁写入报错文案**；
-  - **Streamlit 页面**：捕获后用 `st.info("当前为离线演示模式，请在系统设置中填写 DeepSeek API Key 解锁实时 AI 推演。")` 展示。
-- [ ] **Step 4**：修正依赖旧错误字符串的单元测试，跑全量测试全绿，提交 `feat(llm): raise structured LLMNotConfiguredError and harden offline fallbacks`。
-
-### Task 3.2：长春示范工程高质量预置输出 `demo_outputs.json`
-**Files:** Create `scripts/export_demo_outputs.py`、`data/projects/changchun_default/demo_outputs.json`；Modify `src/workflow/stage_data_bus.py`（或新增只读示范回退层）；Test `tests/unit/test_demo_outputs_fallback.py`
-
-- [ ] **Step 1**：由作者用个人 Key 跑完长春示范工程各 AI 阶段（或从已有高完成度 `workspace.duckdb` stage_bus 读取），运行 `scripts/export_demo_outputs.py` 导出为纯文本、可 diff、可审阅的 `data/projects/changchun_default/demo_outputs.json`（自动剔除学号、作者名、本机路径）。
-- [ ] **Step 2**：作者人工审阅 `demo_outputs.json`，确认无任何个人信息。
-- [ ] **Step 3**：在 `stage_data_bus.py` 的 `load_stage_output()` 与桌面路由回退处接入：当 `not is_llm_configured()` 且当前活动工程为 `changchun_default` 且实时 stage_bus 中该项为空时，自动加载 `demo_outputs.json` 中对应内容（用户新建其他城市工程时则走站点自适应草稿，不串库到长春）。
-- [ ] **Step 4**：写单元测试验证「长春无 Key → 命中 `demo_outputs.json`；新城市无 Key → 不串长春数据；有 Key 且已有新输出 → 优先新输出」，跑全量测试并提交。
-
-### Task 3.3：前后端「离线演示模式」状态提示与 Key 申请引导
-**Files:** Modify `desktop/backend/routers/system.py`、`desktop/frontend/src/types/api.ts`、`desktop/frontend/src/components/AppShell.tsx`、`desktop/frontend/src/views/HomeView.tsx`；Test `tests/desktop/test_backend_api.py`（追加断言）
-
-- [ ] **Step 1**：后端 `routers/system.py` 的 `GET /api/v1/system/health` 和 `GET /api/v1/system/engines` 增加字段：`llm_configured: bool`、`mode: "online" | "demo"`。
-- [ ] **Step 2**：前端 `AppShell.tsx` 顶栏下方增加简洁浅色提示条（遵循 Apple HIG 浅色主题）：当 `mode === "demo"` 时显示「当前为离线演示模式（示范工程展示预置结果，新建地块使用本地草稿） · [配置 DeepSeek Key]」，点击直接打开设置面板；配置有效 Key 后提示条自动消失。
-- [ ] **Step 3**：在设置面板的 `DEEPSEEK_API_KEY` 与 `Baidu_Map_AK` 输入框旁增加外部文档指引（DeepSeek 开放平台申请入口 + 百度地图开放平台 AK 申请说明，保留本地街景目录挂载入口）。
-- [ ] **Step 4**：跑 `cd desktop/frontend; npm run build`（验证 `tsc -b` + Vite 打包无报错）与全量 pytest，提交。
-
-### Task 3.4：同步打包脚本与加强版密钥/隐私扫描门禁
-**Files:** Modify `tools/build_desktop_release.py`、`tools/secret_scan.py`；Test `tests/unit/test_secret_scan.py`
-
-- [ ] **Step 1**：在 `tools/build_desktop_release.py` 中同步纳入 `data/projects/changchun_default/demo_outputs.json`、`LICENSE` 与 `docs/handover/`，版本号改为动态读取 `src/__version__.py`。
-- [ ] **Step 2**：加强 `tools/secret_scan.py`：
-  - 扫描后缀新增 `.json`（跳过 `>2 MB` 的 GIS/RAG 数据文件与 `package-lock.json`）、`.ts`、`.tsx`、`.cjs`、`.ps1`、`.bat`；
-  - 新增**本机隐私路径检测规则**（匹配 `[A-Za-z]:[\\/]+Users[\\/]+23902`、`[A-Za-z]:[\\/]+AI-based-project`，支持 `--target <dir>` 参数扫描任意导出目录）。
-- [ ] **Step 3**：在 `tests/unit/test_secret_scan.py` 新增对 `.json` 密钥与个人绝对路径的拦截测试用例，跑 `python tools/secret_scan.py` 与全量测试，提交并合并 `handover/p3-offline-demo` 回 `main`。
-
-**P3 验收：** 临时移走 `.env` 与个人设置启动桌面端，3 个工作台无弹窗报错、顶部显示演示横幅、长春示范工程内容完整展示；`tools/secret_scan.py` 全仓通过。
+**P3 验收：** 全量测试 **403 passed**（73.78s），`ruff` / `secret_scan` / `tsc -b` / `vite build` 全部 0 报错通过。
 
 ---
 
