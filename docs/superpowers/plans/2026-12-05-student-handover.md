@@ -365,11 +365,10 @@ flowchart LR
 
 - [x] **Task 5.1**：核对四层数据边界（核心示范矢量 + 18.6 MB GeoParquet + 70 KB `demo_outputs.json` 随仓；便携 Python 3.13 + DuckDB 扩展随安装包；`planning_materials` + `regulations` + `REFERENCES.md` 进可选资料包；隐私/论文/7 GB 原始大数据零泄露）。
 - [x] **Task 5.2**：扩展 `scripts/package_skeleton.py` 新增 `--student --out-dir` 严格白名单模式（自动跑 `secret_scan --strict-handover` + 总大小 ≤200 MB + 单文件 ≤50 MB 门禁），补齐 `tests/unit/test_student_package.py` 并扫清最后 5 处残余本机路径（`bde0f2b`、`7da3fb6`）。
-- [x] **Task 5.3（本地建仓）**：已导出并初始化干净历史仓库 `E:\AI-based-project\urban-planning-system`（542 文件，140.80 MB，`.git` 仅 **75.85 MB**，单提交 `v7.1.0`，安全门禁 0 告警）。
-  - [ ] **待你执行**：在 GitHub 创建空仓库 `urban-planning-system`（勾选 Template repository），推送本地 `main` 与 `v7.1.0` 标签，验证 GitHub Actions CI 全绿。
-- [x] **Task 5.4**：已编译 `release/UltimateDESIGN-Setup-7.1.0-x64.exe`（450.4 MB）、`release/win-unpacked/UltimateDESIGN.exe`（191.9 MB）、`release/UltimateDESIGN-Materials-7.1.0.zip`（122.4 MB）并生成 `release/SHA256SUMS.txt`。
-- [ ] **Task 5.5（待你实测）**：在断网 Windows Sandbox 中安装 `UltimateDESIGN-Setup-7.1.0-x64.exe` 验证无 Key 演示、16 城新建地块与导出，随后上传 Release 资产。
-- [ ] **Task 5.6（待你组织）**：邀请至少 1 位学弟/学妹仅凭文档独立走通，收集反馈微调后正式发布。
+- [x] **Task 5.3（本地建仓 & 远端发布）**：已导出并初始化干净单提交仓库 `E:\AI-based-project\urban-planning-system`（548 文件，140.78 MB，`.git` 约 76 MB，安全门禁 0 告警）；已创建公开模板仓库 `https://github.com/Chain813/urban-planning-system`（Template 已开启），推送 `main` 并验证 GitHub Actions CI（`lint` / `test` / `smoke` 3/3 全绿），正式发布 `v7.1.0` Release（全部 5 件资产上线且 Release Workflow 通过）。
+- [x] **Task 5.4**：已编译对齐版 `release/UltimateDESIGN-Setup-7.1.0-x64.exe`（450.4 MB）、`release/win-unpacked/UltimateDESIGN.exe`（191.9 MB）、`release/UltimateDESIGN-Materials-7.1.0.zip`（122.4 MB）并生成 `release/SHA256SUMS.txt` 上传至 GitHub Release `v7.1.0`。
+- [ ] **Task 5.5（待你按需实测）**：在断网 Windows Sandbox 中安装 `UltimateDESIGN-Setup-7.1.0-x64.exe` 做最终干净机核验。
+- [ ] **Task 5.6（待你组织）**：邀请至少 1 位学弟/学妹仅凭文档独立走通，收集反馈微调并完成交接会与协作者权限移交。
 
 **P5 本地验收：** 全量测试 **405 passed**（`ruff` / `secret_scan` / 14 份文档断链校验全 0 告警）；三类本地交付物全部产出并通过校验。
 
