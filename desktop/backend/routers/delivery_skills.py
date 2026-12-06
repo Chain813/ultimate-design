@@ -151,19 +151,22 @@ class Stage12StreamRequest(BaseModel):
 class Stage12ExportDocxRequest(BaseModel):
     title: str | None = None
     content: str | None = None
+    chapters: list[dict[str, Any]] | dict[str, Any] | None = None
     filename: str | None = None
 
 
 class Stage13RenderDrawingRequest(BaseModel):
     drawing_type: str = Field(default="dr_004", description="e.g. dr_004, dr_014, dr_051 or Chinese title like 现状区位图")
+    code: str | None = None
     title: str | None = None
 
 
 class Stage13ComposeA3Request(BaseModel):
     drawing_type: str = "现状区位图"
-    drawing_number: str = "DR-004"
-    title: str = "现状区位与规划范围图"
-    chapter: str = "01 项目认知篇"
+    code: str | None = None
+    drawing_number: str = ""
+    title: str = ""
+    chapter: str = ""
     summary: str = ""
     description_lines: list[str] = Field(default_factory=list)
     scale_text: str = "1:5000"
@@ -663,7 +666,24 @@ def post_stage12_export_docx(req: Stage12ExportDocxRequest | None = None) -> dic
 
     _, default_full = _build_default_9_chapters(tp)
     saved_full = load_stage_output("12", SK.DESIGN_GUIDELINE, "")
-    text_content = body.content or (saved_full if (isinstance(saved_full, str) and len(saved_full) > 200) else default_full)
+    assembled_chapters = ""
+    if isinstance(body.chapters, list) and body.chapters:
+        parts = []
+        for ch in body.chapters:
+            if isinstance(ch, dict):
+                ch_title = str(ch.get("title") or ch.get("heading") or "").strip()
+                ch_body = str(ch.get("content") or ch.get("body") or "").strip()
+                if ch_body:
+                    parts.append(f"## {ch_title}\n\n{ch_body}" if (ch_title and not ch_body.startswith("#")) else ch_body)
+        assembled_chapters = "\n\n".join(parts)
+    elif isinstance(body.chapters, dict) and body.chapters:
+        assembled_chapters = "\n\n".join(str(v).strip() for v in body.chapters.values() if str(v).strip())
+
+    text_content = (
+        body.content
+        or assembled_chapters
+        or (saved_full if (isinstance(saved_full, str) and len(saved_full) > 200) else default_full)
+    )
     doc_title = body.title or f"{city}{site_name}更新规划设计·法定城市设计导则"
 
     deliverables_dir = get_writable_output_dir() / "deliverables"
@@ -676,10 +696,13 @@ def post_stage12_export_docx(req: Stage12ExportDocxRequest | None = None) -> dic
     buf = generate_official_word_doc(title=doc_title, text_content=text_content)
     out_path.write_bytes(buf.getvalue())
 
+    resolved_p = str(out_path.resolve())
     return {
         "status": "ok",
         "title": doc_title,
-        "file_path": str(out_path.resolve()),
+        "file_path": resolved_p,
+        "output_path": resolved_p,
+        "docx_path": resolved_p,
         "download_url": f"/output/deliverables/{out_path.name}",
         "size_bytes": out_path.stat().st_size,
     }
@@ -782,11 +805,13 @@ def post_stage13_render_drawing(req: Stage13RenderDrawingRequest) -> dict[str, A
         img = Image.new("RGB", (1280, 900), (248, 250, 252))
         img.save(out_path, "PNG")
 
+    resolved_p = str(out_path.resolve())
     return {
         "status": "ok",
-        "drawing_type": req.drawing_type,
+        "drawing_type": req.code or req.drawing_type,
         "title": title,
-        "file_path": str(out_path.resolve()),
+        "file_path": resolved_p,
+        "output_path": resolved_p,
         "image_url": f"/output/deliverables/{out_path.name}",
     }
 
@@ -796,6 +821,21 @@ def post_stage13_compose_a3(req: Stage13ComposeA3Request) -> dict[str, Any]:
     """Compose a standard A3 framed engineering drawing sheet via `frame_generator` and save to `output/deliverables/`."""
     deliverables_dir = get_writable_output_dir() / "deliverables"
     deliverables_dir.mkdir(parents=True, exist_ok=True)
+
+    lookup_key = (req.code or req.drawing_type or "dr_004").strip()
+    cat_item = next(
+        (
+            c
+            for c in DRAWING_CATALOG
+            if c["code"] == lookup_key.lower()
+            or c["number"] == lookup_key.upper()
+            or c["title"] == lookup_key
+        ),
+        None,
+    )
+    eff_number = req.drawing_number or (cat_item["number"] if cat_item else "DR-004")
+    eff_title = req.title or (cat_item["title"] if cat_item else "现状区位与规划范围图")
+    eff_chapter = req.chapter or (cat_item["chapter"] if cat_item else "01 项目认知篇")
 
     city = get_site_city() or "长春市"
     site_name = get_site_name() or "伪满皇宫周边街区"
@@ -829,11 +869,11 @@ def post_stage13_compose_a3(req: Stage13ComposeA3Request) -> dict[str, Any]:
 
     framed = compose_framed_sheet(
         main_image=main_img,
-        title=req.title,
-        chapter=req.chapter,
+        title=eff_title,
+        chapter=eff_chapter,
         summary=summary_text,
         legend_items=legend_items,
-        drawing_number=req.drawing_number,
+        drawing_number=eff_number,
         scale_text=req.scale_text,
         author=req.author or student_author or "规划设计组",
         author_id=req.author_id or student_id or "UD-2026",
@@ -843,16 +883,20 @@ def post_stage13_compose_a3(req: Stage13ComposeA3Request) -> dict[str, Any]:
     )
     # Resize to crisp 2240x1584 A3 preview for fast disk write & web preview
     preview_sheet = framed.resize((2240, 1584), Image.Resampling.LANCZOS)
-    safe_num = re.sub(r"[^a-zA-Z0-9_-]", "_", req.drawing_number or "DR_004")
+    safe_num = re.sub(r"[^a-zA-Z0-9_-]", "_", eff_number or "DR_004")
     out_path = deliverables_dir / f"A3_{safe_num}_{int(time.time())}.png"
     preview_sheet.save(out_path, "PNG")
 
+    resolved_p = str(out_path.resolve())
+    rel_url = f"/output/deliverables/{out_path.name}"
     return {
         "status": "ok",
-        "title": req.title,
-        "drawing_number": req.drawing_number,
-        "file_path": str(out_path.resolve()),
-        "image_url": f"/output/deliverables/{out_path.name}",
+        "title": eff_title,
+        "drawing_number": eff_number,
+        "file_path": resolved_p,
+        "output_path": resolved_p,
+        "image_url": rel_url,
+        "a3_url": rel_url,
         "resolution": "2240x1584 (A3 Landscape)",
     }
 
@@ -970,6 +1014,7 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
         target_crs=body.target_crs,
     )
 
+    resolved_p = str(out_path.resolve())
     return {
         "status": "ok",
         "acad_version": "AC1015",
@@ -978,7 +1023,9 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
         "extrusion_thickness_39": True,
         "layers": list(STANDARD_GB_LAYERS.keys()),
         "active_layers_exported": list(layers_dict.keys()),
-        "file_path": str(out_path.resolve()),
+        "file_path": resolved_p,
+        "output_path": resolved_p,
+        "dxf_path": resolved_p,
         "download_url": f"/output/deliverables/{out_path.name}",
         "size_bytes": out_path.stat().st_size,
     }
@@ -1064,12 +1111,15 @@ def post_stage13_compile_report(req: Stage13CompileReportRequest | None = None) 
         fn=_compile_worker,
     )
 
+    resolved_p = str(out_path.resolve())
     return {
         "status": "ok",
         "mode": mode,
         "job_id": job_snap["job_id"],
         "job": job_snap,
-        "file_path": str(out_path.resolve()),
+        "file_path": resolved_p,
+        "output_path": resolved_p,
+        "docx_path": resolved_p,
         "download_url": download_url,
     }
 

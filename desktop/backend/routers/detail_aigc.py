@@ -353,8 +353,10 @@ class BeforeAfterUpdateRequest(BaseModel):
 
 class Stage15DepthPreviewRequest(BaseModel):
     mode: str = Field(default="white_model", description="white_model | depth | canny | landuse")
+    control_mode: str | None = None
     view_preset: str = "birdseye_sw"
     plot_name: str | None = None
+    target_plot_name: str | None = None
     width: int = Field(default=1024, ge=256, le=2048)
     height: int = Field(default=768, ge=256, le=2048)
 
@@ -362,7 +364,10 @@ class Stage15DepthPreviewRequest(BaseModel):
 class Stage15PolishPromptRequest(BaseModel):
     description: str = Field(default="", description="User Chinese/English planning description")
     scene_description: str | None = None
+    raw_prompt: str | None = None
     strategy_styles: list[str] = Field(default_factory=lambda: ["历史街区修缮"])
+    style_preset: str | None = None
+    target_plot_name: str | None = None
     view_type: str = "街景人视透视"
     drawing_name: str = "地块1AIGC推演效果图"
     model: str = "deepseek-v4-flash"
@@ -372,9 +377,12 @@ class Stage15RenderRequest(BaseModel):
     prompt: str = ""
     negative_prompt: str = ""
     strategy_style: str = "历史街区修缮"
+    style_preset: str | None = None
     mode: str = "img2img"
     base_image_path: str | None = None
     controlnet_type: str = "depth"
+    control_mode: str | None = None
+    target_plot_name: str | None = None
     controlnet_weight: float = 0.9
     denoising_strength: float = 0.52
     steps: int = 20
@@ -618,9 +626,11 @@ def post_stage10_before_after(req: BeforeAfterUpdateRequest) -> dict[str, Any]:
 # ═══════════════════════════════════════════════════════════════════
 
 def _check_sd_webui_status() -> dict[str, Any]:
-    """Non-blocking probe of local Stable Diffusion WebUI (:7860)."""
+    """Non-blocking probe of configured Stable Diffusion WebUI endpoint."""
     import requests
-    sd_url = "http://127.0.0.1:7860"
+    from src.config.user_settings import DEFAULT_SETTINGS, get_effective_setting
+
+    sd_url = str(get_effective_setting("SD_WEBUI_URL", DEFAULT_SETTINGS["SD_WEBUI_URL"]) or "http://127.0.0.1:7860").rstrip("/")
     try:
         resp = requests.get(f"{sd_url}/sdapi/v1/sd-models", timeout=0.6)
         if resp.status_code == 200:
@@ -797,10 +807,14 @@ def _synthesize_conditioning_image(mode: str, view_preset: str, plot_name: str |
 @router.post("/stage15/depth-preview")
 def post_stage15_depth_preview(req: Stage15DepthPreviewRequest) -> dict[str, Any]:
     """Generate GIS white-model / depth / canny conditioning preview image and return URL + metadata."""
+    eff_mode = req.control_mode or req.mode or "white_model"
+    if eff_mode == "normal":
+        eff_mode = "white_model"
+    eff_plot = req.plot_name or req.target_plot_name
     out_path, meta = _synthesize_conditioning_image(
-        mode=req.mode,
+        mode=eff_mode,
         view_preset=req.view_preset,
-        plot_name=req.plot_name,
+        plot_name=eff_plot,
         width=req.width,
         height=req.height,
     )
@@ -808,7 +822,10 @@ def post_stage15_depth_preview(req: Stage15DepthPreviewRequest) -> dict[str, Any
     return {
         "status": "ok",
         "image_url": rel_url,
+        "preview_url": rel_url,
         "file_path": str(out_path),
+        "output_path": str(out_path),
+        "bldg_count": meta.get("buildings_count"),
         "metadata": meta,
     }
 
@@ -817,20 +834,21 @@ def post_stage15_depth_preview(req: Stage15DepthPreviewRequest) -> dict[str, Any
 def post_stage15_polish_prompt(req: Stage15PolishPromptRequest) -> dict[str, Any]:
     """Polish user planning description into bilingual architectural prompt + negative prompt."""
     tp, _ = _resolve_target_plot_and_candidates()
-    tp_name = tp.get("name", "长春水产大市场")
+    tp_name = req.target_plot_name or tp.get("name", "长春水产大市场")
     site_city = get_site_city() or "长春市"
     site_name = get_site_name() or "伪满皇宫周边街区"
 
-    raw_desc = (req.description or req.scene_description or "").strip()
+    raw_desc = (req.description or req.scene_description or req.raw_prompt or "").strip()
     if not raw_desc:
         raw_desc = (
             f"{site_city}{site_name}靶向地块【{tp_name}】城市微更新，保留大跨度工业桁架与红砖立面肌理，"
             f"植入新中式文旅客厅、首层活力便民市集与滨水海绵生态慢行绿道。"
         )
 
+    requested_styles = [req.style_preset] if req.style_preset else list(req.strategy_styles or [])
     matched_styles = [
         s for s in RENEWAL_STRATEGY_STYLES
-        if s["name"] in req.strategy_styles or s["legacy_name"] in req.strategy_styles or s["id"] in req.strategy_styles
+        if s["name"] in requested_styles or s["legacy_name"] in requested_styles or s["id"] in requested_styles
     ]
     if not matched_styles:
         matched_styles = [RENEWAL_STRATEGY_STYLES[0]]
@@ -893,6 +911,7 @@ def post_stage15_polish_prompt(req: Stage15PolishPromptRequest) -> dict[str, Any
         "strategy_styles": [s["name"] for s in matched_styles],
         "drawing_precision": profile.precision,
         "prompt": prompt_en,
+        "polished_prompt": prompt_en,
         "prompt_en": prompt_en,
         "prompt_zh": deterministic_zh,
         "bilingual_prompt": f"{deterministic_zh}\n\n[EN Prompt]: {prompt_en}",
@@ -908,16 +927,22 @@ def _render_architectural_concept_fallback(
 ) -> Path:
     """Deterministic high-res architectural concept synthesis when local SD WebUI (:7860) is offline."""
     w, h = max(512, req.width), max(384, req.height)
-    # Start from GIS white model or existing design inference asset and apply style grading + HUD overlay
+    eff_style = req.style_preset or req.strategy_style or "历史街区修缮"
+    eff_cn = req.control_mode or req.controlnet_type or "depth"
+    site_city = str(get_site_city() or "")
+    site_name = str(get_site_name() or "")
+    is_changchun = (not site_city and not site_name) or ("长春" in site_city) or ("伪满" in site_name)
+
     base_candidates = []
     if req.base_image_path and Path(req.base_image_path).exists():
         base_candidates.append(Path(req.base_image_path))
-    base_candidates.extend(
-        [
-            ROOT_DIR / "assets" / "05_design_inference.png",
-            ROOT_DIR / "static" / "research_scope_2d.png",
-        ]
-    )
+    if is_changchun:
+        base_candidates.extend(
+            [
+                ROOT_DIR / "assets" / "05_design_inference.png",
+                ROOT_DIR / "static" / "research_scope_2d.png",
+            ]
+        )
 
     base_img: Image.Image | None = None
     for cand in base_candidates:
@@ -943,7 +968,7 @@ def _render_architectural_concept_fallback(
         "混合TOD社区": (125, 175, 230),
         "寒地全季漫步街区": (235, 185, 120),
     }
-    tint_rgb = tint_map.get(req.strategy_style, (200, 170, 130))
+    tint_rgb = tint_map.get(eff_style, (200, 170, 130))
     overlay = Image.new("RGB", (w, h), tint_rgb)
     blended = Image.blend(base_img, overlay, alpha=0.14)
     blended = ImageEnhance.Contrast(blended).enhance(1.08)
@@ -955,8 +980,8 @@ def _render_architectural_concept_fallback(
     draw.rectangle([0, h - banner_h, w, h], fill=(15, 23, 42))
     draw.rectangle([0, h - banner_h, w, h - banner_h + 3], fill=(56, 189, 248))
     label_text = (
-        f"UltimateDESIGN v7.0 Spatial AIGC | Plot: {tp.get('name', 'Target Plot')} | "
-        f"Style: {req.strategy_style} | ControlNet: {req.controlnet_type} (w={req.controlnet_weight})"
+        f"UltimateDESIGN v7.1 Spatial AIGC | Plot: {tp.get('name', 'Target Plot')} | "
+        f"Style: {eff_style} | ControlNet: {eff_cn} (w={req.controlnet_weight})"
     )
     draw.text((18, h - banner_h + 18), label_text[:110], fill=(226, 232, 240))
 
@@ -969,6 +994,10 @@ def _render_architectural_concept_fallback(
 def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
     """Submit an async job via JobManager calling `stable_diffusion_engine` with deterministic architectural synthesis fallback."""
     tp, _ = _resolve_target_plot_and_candidates()
+    if req.target_plot_name:
+        tp = {**tp, "name": req.target_plot_name}
+    eff_style = req.style_preset or req.strategy_style or "历史街区修缮"
+    eff_cn = req.control_mode or req.controlnet_type or "depth"
     aigc_dir = get_writable_output_dir() / "aigc"
     aigc_dir.mkdir(parents=True, exist_ok=True)
     seed_val = req.seed if req.seed >= 0 else int(time.time() * 1000) % 1000000
@@ -987,12 +1016,12 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
     def _aigc_worker(ctx: JobContext) -> dict[str, Any]:
         ctx.update(progress=15, message="正在初始化 GIS ControlNet 空间骨架与深度约束...", log="加载靶向地块边界与建筑白模")
         sd_status = _check_sd_webui_status()
-        prompt_text = req.prompt or f"architectural visualization of {tp.get('name')}, {req.strategy_style}, 8k"
+        prompt_text = req.prompt or f"architectural visualization of {tp.get('name')}, {eff_style}, 8k"
         neg_text = req.negative_prompt or "low quality, blurry, watermark, distorted"
 
         if sd_status["online"]:
             try:
-                ctx.update(progress=40, message="已连接本地 SD WebUI (:7860)，正在执行 ControlNet 渲染...", log="调用 SDPipeline 执行生图")
+                ctx.update(progress=40, message=f"已连接本地 SD WebUI ({sd_status['url']})，正在执行 ControlNet 渲染...", log="调用 SDPipeline 执行生图")
                 pipe = SDPipeline(base_url=sd_status["url"])
                 pipe.txt2img(
                     prompt=prompt_text,
@@ -1003,6 +1032,14 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
                     cfg_scale=req.cfg_scale,
                     seed=seed_val,
                 )
+                try:
+                    cn_mode = "white_model" if eff_cn == "normal" else eff_cn
+                    cond_path, _ = _synthesize_conditioning_image(cn_mode, "birdseye_sw", tp.get("name"), req.width, req.height)
+                    with Image.open(cond_path) as cond_img:
+                        cn_mod = "canny" if eff_cn == "canny" else "depth"
+                        pipe.add_controlnet(cond_img.convert("RGB"), module=cn_mod, model=f"control_v11p_sd15_{cn_mod}", weight=req.controlnet_weight)
+                except Exception as cn_exc:
+                    ctx.log(f"ControlNet 预处理跳过，继续基础生图: {cn_exc}")
                 sd_res = pipe.run()
                 if sd_res.images:
                     sd_res.images[0].save(output_path, "PNG")
@@ -1039,7 +1076,7 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
         }
 
     job_snap = get_job_manager().submit_job(
-        name=f"Stage 15 空间 AIGC 渲染 ({req.strategy_style})",
+        name=f"Stage 15 空间 AIGC 渲染 ({eff_style})",
         category="aigc_render",
         fn=_aigc_worker,
     )
