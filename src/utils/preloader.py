@@ -11,8 +11,6 @@ import logging
 import os
 import threading
 
-import streamlit as st
-
 logger = logging.getLogger("ultimateDESIGN")
 
 _preload_lock = threading.Lock()
@@ -96,6 +94,8 @@ def _run_preload():
 
 def start_preloading():
     """启动后台预热线程。每个 session 只执行一次。"""
+    import streamlit as st
+
     if st.session_state.get("_preloader_started"):
         return
     st.session_state["_preloader_started"] = True

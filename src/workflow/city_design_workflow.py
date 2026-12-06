@@ -2,10 +2,6 @@ import re
 import urllib.parse
 from html import escape
 
-import streamlit as st
-
-from src.ui.design_system import load_design_css
-
 CITY_DESIGN_STAGES = [
     {"code": "00", "title": "数据准备与任务解读", "focus": "上传项目原始数据、查阅获取教程、锁定研究范围与任务要求。"},
     {"code": "01", "title": "数据准备与任务解读", "focus": "上传项目原始数据、查阅获取教程、锁定研究范围与任务要求。"},
@@ -296,6 +292,8 @@ def stage_code_from_option(option):
 
 
 def resolve_stage_option(board_key, default_index=0):
+    import streamlit as st
+
     options = board_stage_options(board_key)
     requested = st.query_params.get("sub")
     if isinstance(requested, list):
@@ -309,6 +307,8 @@ def resolve_stage_option(board_key, default_index=0):
 
 
 def sync_stage_query(board_key, session_key):
+    import streamlit as st
+
     options = board_stage_options(board_key)
     selected = st.session_state.get(session_key)
     if selected in options:
@@ -327,6 +327,9 @@ def stage_primary_href(stage_code):
 
 
 def render_stage_workbench(stage_code):
+    import streamlit as st
+    from src.ui.design_system import load_design_css
+
     load_design_css()
     stage = STAGE_LOOKUP[stage_code]
     resource = STAGE_RESOURCE_MAP[stage_code]
@@ -902,7 +905,12 @@ def _normalize_label(value):
 
 
 def resolve_subpage_option(options, default_index=0, aliases=None, query_params=None):
-    qp = query_params if query_params is not None else st.query_params
+    if query_params is not None:
+        qp = query_params
+    else:
+        import streamlit as st
+
+        qp = st.query_params
     aliases = {**SUBPAGE_ALIASES, **(aliases or {})}
     for param_key in ("tab", "sub"):
         requested = qp.get(param_key)
@@ -941,6 +949,9 @@ def page_entries(page_key):
 
 
 def render_stage_strip():
+    import streamlit as st
+    from src.ui.design_system import load_design_css
+
     load_design_css()
     items = []
     for stage in CITY_DESIGN_STAGES:
@@ -955,6 +966,9 @@ def render_stage_strip():
 
 
 def render_project_flow_overview():
+    import streamlit as st
+    from src.ui.design_system import load_design_css
+
     load_design_css()
     cards = []
     for item in PROJECT_FLOW_STEPS:
@@ -969,6 +983,9 @@ def render_project_flow_overview():
 
 
 def render_function_stage_matrix(page_key=None, max_items=None):
+    import streamlit as st
+    from src.ui.design_system import load_design_css
+
     load_design_css()
     entries = page_entries(page_key) if page_key else PROJECT_FUNCTION_MAP
     if max_items:

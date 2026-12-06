@@ -4,21 +4,29 @@ Usage:
     from src.utils.runtime_flags import is_demo_mode
 """
 
-import streamlit as st
+import os
+import sys
 
 
 def is_demo_mode() -> bool:
-    """Return True when the platform is running with pre-canned demo data or in CLI/bare Python."""
-    import os
+    """Return True when running in explicit demo mode or bare CLI outside Desktop/Streamlit."""
+    if os.getenv("UD_DEMO_MODE") == "1":
+        return True
     if os.getenv("FORCE_REAL_LLM") == "1":
         return False
+    if os.getenv("UD_DESKTOP_MODE") == "1":
+        return False
+    st_mod = sys.modules.get("streamlit")
+    if st_mod is None:
+        return True
     try:
         from streamlit.runtime.scriptrunner import get_script_run_ctx
+
         if get_script_run_ctx() is None:
             return True
     except Exception:
         return True
-    return bool(st.session_state.get("demo_mode", False))
+    return bool(st_mod.session_state.get("demo_mode", False))
 
 
 def is_mobile_client() -> bool:

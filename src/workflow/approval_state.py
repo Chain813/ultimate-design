@@ -7,8 +7,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timezone
 from enum import Enum, StrEnum
 
-import streamlit as st
-
 from src.core.runtime_adapter import runtime_state
 from src.workflow.stage_keys import SK
 from src.workflow.stage_data_bus import load_stage_output, save_stage_output, stage_ready
@@ -132,6 +130,8 @@ def render_dependency_gate(dependencies: Iterable[StageDependency], title: str =
     missing = collect_missing_dependencies(deps_list)
     if not missing:
         return True
+
+    import streamlit as st
 
     lines = []
     for item in missing:

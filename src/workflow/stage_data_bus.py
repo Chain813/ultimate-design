@@ -9,9 +9,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sys
 from pathlib import Path
-
-import streamlit as st
 
 from src.config.paths import get_writable_output_dir
 from src.config.runtime import resolve_path
@@ -295,7 +294,8 @@ def _load_cache_from_disk() -> dict:
 
 
 def _bus() -> dict:
-    st_state = getattr(st, "session_state", None)
+    st_mod = sys.modules.get("streamlit")
+    st_state = getattr(st_mod, "session_state", None) if st_mod is not None else None
     if isinstance(st_state, dict) and "stage_bus" not in st_state:
         delete_state("stage_bus")
     if "stage_bus" not in runtime_state or not isinstance(get_state("stage_bus"), dict):
@@ -551,6 +551,8 @@ def require_upstream(current_stage: str, upstream_stage: str, key: str,
     if stage_ready(upstream_stage, key):
         return True
 
+    import streamlit as st
+
     stage_name = STAGE_MAP.get(upstream_stage, f"Stage {upstream_stage}")
     data_label = friendly_name or key
     st.error(
@@ -582,6 +584,8 @@ STAGE_MAP = {
 
 def render_evidence_chain_bar(current_stage: str, required_stages: list[str]):
     """渲染增强型功能胶囊进度条，支持点击跳转页面。"""
+    import streamlit as st
+
     completed = list_completed_stages()
     pills = []
     for idx, code in enumerate(required_stages):

@@ -375,50 +375,17 @@ flowchart LR
 
 ---
 
-## P6 · 解耦后端对 Streamlit 页面的依赖（交接后可选）
+## P6 · 解耦后端对 Streamlit 页面的依赖（✅ 已完成）
 
-> **说明：** 当前仅 3 处后端导入了 `src/stages/*/page.py`，且 `desktop/backend/main.py` 有一段压制 Streamlit 日志的补丁。本阶段用目标测试兜底，把 3 处纯逻辑下沉，使桌面后端彻底摆脱 Streamlit 运行时依赖。
-> **分支：** `git checkout -b handover/p6-decouple-st`
+> **说明：** 已将后端引用的 3 处纯逻辑下沉为独立模块，清除 10+ 处核心引擎与工作流模块的顶层 `import streamlit`，移除 `desktop/backend/main.py` 的 Streamlit 日志压制补丁并显式设置 `UD_DESKTOP_MODE=1`（顺带修复了桌面端 `is_demo_mode()` 误判的问题）。
+> **分支：** `handover/p6-decouple-st`（已合并回 `main`）
 
-### Task 6.0：先写阶段级目标失败测试
-**Files:** Create `tests/desktop/test_backend_no_streamlit.py`
-```python
-import subprocess
-import sys
-
-
-def test_backend_import_does_not_pull_streamlit():
-    code = (
-        "import sys; import desktop.backend.main as m; m.create_app(); "
-        "import desktop.backend.routers.delivery_skills, desktop.backend.routers.detail_aigc; "
-        "assert 'streamlit' not in sys.modules, 'streamlit was imported by desktop backend'"
-    )
-    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
-    assert res.returncode == 0, res.stderr
-```
-- [ ] 运行确认 FAIL（因 `delivery_skills.py` 导入了 `page.py` 进而拉起 `streamlit`）。
-
-### Task 6.1：下沉 Stage 12 `GUIDELINE_SECTIONS`
-- [ ] Create `src/stages/stage12_guideline/sections.py`，原样移入 `GUIDELINE_SECTIONS`。
-- [ ] `src/stages/stage12_guideline/page.py` 改为 `from src.stages.stage12_guideline.sections import GUIDELINE_SECTIONS`。
-- [ ] `desktop/backend/routers/delivery_skills.py:50` 改为从 `sections` 导入。
-
-### Task 6.2：下沉 Stage 16 模拟与冲突场景逻辑
-- [ ] Create `src/stages/stage16_skills/logic.py`，原样移入 `_build_fallback_simulation_data`、`get_skill_conflict_scenarios` 及其纯 Python 依赖函数（确认不导入 `streamlit`）。
-- [ ] `src/stages/stage16_skills/page.py` 重新导入；`desktop/backend/routers/delivery_skills.py:51-54` 改为从 `logic` 导入。
-
-### Task 6.3：下沉 Stage 15 GIS 栅格渲染函数
-- [ ] Create `src/engines/gis_raster.py`，原样移入 `_get_boundary_range`、`render_depth_map`、`render_geojson_to_image`、`render_landuse_overlay`（确认不导入 `streamlit`）。
-- [ ] `src/stages/stage15_aigc/page.py` 重新导入；`desktop/backend/routers/detail_aigc.py:739` 改为从 `src.engines.gis_raster` 导入。
-
-### Task 6.4：移除日志补丁并验收
-- [ ] 删除 `desktop/backend/main.py:117-122` 中压制 Streamlit `ScriptRunContext` 日志的补丁。
-- [ ] 运行 `tests/desktop/test_backend_no_streamlit.py` 确认 **PASS**，再跑全量测试全绿，提交。
-
-### Task 6.5：评估 Streamlit 去留
-- [ ] 若决定彻底移除：`git rm app.py pages/ src/stages/*/page.py src/ui/*`（仅移除 Streamlit 专用模块），更新 `tools/startup_smoke.py`、`pyproject.toml`（可移除 `streamlit`、`streamlit-folium`、`pywebview` 显著缩小安装包）。
-- [ ] 若决定继续冻结保留：在文档中标为 Legacy。
-- [ ] **大文件拆分**（`spatial_engine_v2.py` 2905 行、`data_categories.py` 1484 行等）独立另立重构计划，不混入本次交接。
+- [x] **Task 6.0**：新增子进程目标测试 `tests/desktop/test_backend_no_streamlit.py`（断言导入 `create_app()`、全 7 路由及真实请求多个接口后 `streamlit` 均不进入 `sys.modules`，且 `is_demo_mode() is False`）。
+- [x] **Task 6.1**：下沉 `src/stages/stage12_guideline/sections.py`（`GUIDELINE_SECTIONS`），原 `page.py` 兼容重导出，`delivery_skills.py` 改由 `sections` 导入。
+- [x] **Task 6.2**：下沉 `src/stages/stage16_skills/logic.py`（模拟与冲突场景逻辑），原 `page.py` 兼容重导出，`delivery_skills.py` 改由 `logic` 导入。
+- [x] **Task 6.3**：下沉 `src/engines/gis_raster.py`（4 个 GIS 栅格渲染函数），原 `stage15_aigc/page.py` 兼容重导出，`detail_aigc.py` 改由 `gis_raster` 导入。
+- [x] **Task 6.4**：移除 `desktop/backend/main.py` 日志压制补丁，清理核心引擎与 `src/workflow/*` 的顶层 `streamlit` 导入；`test_backend_no_streamlit.py`、`ruff check` 与全量测试全绿通过。
+- [x] **Task 6.5**：按 D2 将旧版 Streamlit 入口（`app.py`、`pages/`、`scripts/legacy/start_streamlit.bat`）冻结为 Legacy 维护模式并在 `MAINTAINER_HANDOVER.md` 记录；大文件拆分独立另立重构计划，不混入本次交接。
 
 ---
 

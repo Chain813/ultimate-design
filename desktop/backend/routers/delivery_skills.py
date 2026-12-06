@@ -47,8 +47,8 @@ from src.engines.llm_engine import call_llm_engine, call_llm_engine_stream
 from src.engines.rag_engine import retrieve_rag_context
 from src.engines.site_diagnostic_engine import get_plot_diagnostics
 from src.engines.spatial_data_injector import get_full_spatial_context
-from src.stages.stage12_guideline.page import GUIDELINE_SECTIONS
-from src.stages.stage16_skills.page import (
+from src.stages.stage12_guideline.sections import GUIDELINE_SECTIONS
+from src.stages.stage16_skills.logic import (
     _build_fallback_simulation_data,
     get_skill_conflict_scenarios,
 )

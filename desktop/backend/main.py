@@ -111,16 +111,9 @@ async def _lifespan(app: FastAPI):
 
 
 def create_app() -> FastAPI:
-    """Create and configure the UltimateDESIGN v7.0 FastAPI Sidecar application."""
+    """Create and configure the UltimateDESIGN Desktop Sidecar application."""
+    os.environ.setdefault("UD_DESKTOP_MODE", "1")
     _ensure_static_directories()
-
-    # Suppress harmless Streamlit bare-mode ScriptRunContext warnings in FastAPI worker threads
-    for _st_logger_name in (
-        "streamlit.runtime.scriptrunner_utils.script_run_context",
-        "streamlit.runtime.caching.cache_data_api",
-        "streamlit.runtime.state.session_state_proxy",
-    ):
-        logging.getLogger(_st_logger_name).setLevel(logging.ERROR)
 
     from src.__version__ import __version__
 

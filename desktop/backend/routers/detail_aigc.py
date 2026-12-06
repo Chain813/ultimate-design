@@ -736,7 +736,7 @@ def _synthesize_conditioning_image(mode: str, view_preset: str, plot_name: str |
 
     try:
         if mode in ("depth", "canny", "landuse"):
-            from src.stages.stage15_aigc.page import (
+            from src.engines.gis_raster import (
                 _get_boundary_range,
                 render_depth_map,
                 render_geojson_to_image,

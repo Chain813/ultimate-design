@@ -72,13 +72,12 @@ WinPython\python\python.exe tools/build_desktop_release.py --target all
 
 ---
 
-## 4. 已知技术债与后续演进方向（P6 / P7）
+## 4. 已知技术债与后续演进方向
 
 | 优先级 | 事项 | 现状说明 | 建议做法 |
 |---|---|---|---|
-| **中** | **解耦后端对 Streamlit 页面的 3 处引用（P6）** | `delivery_skills.py` 导入了 `stage12_guideline/page.py`（`GUIDELINE_SECTIONS`）与 `stage16_skills/page.py`（2 个纯函数）；`detail_aigc.py` 导入了 `stage15_aigc/page.py`（4 个栅格渲染函数）；`main.py` 保留 6 行压制 Streamlit 日志补丁 | 将这 3 处纯逻辑下沉至独立 `.py` 模块并加子进程测试断言 `streamlit not in sys.modules`，此后即可彻底移除 Streamlit 依赖并大幅缩减安装包体积 |
+| **已完成 (P6)** | **桌面后端解耦 Streamlit 运行时** | `GUIDELINE_SECTIONS`、`stage16_skills/logic.py`、`src/engines/gis_raster.py` 已下沉为纯 Python 模块；`desktop/backend/main.py` 已移除 Streamlit 日志补丁并注入 `UD_DESKTOP_MODE=1`；由 `tests/desktop/test_backend_no_streamlit.py` 强制守护桌面后端零加载 `streamlit` | 旧版 Streamlit 入口（`app.py`、`pages/`、`scripts/legacy/start_streamlit.bat`）已按 D2 冻结为 Legacy 维护模式，未来若确认不再需要可直接裁剪并从 `pyproject.toml` 移除 `streamlit` 进一步瘦身安装包 |
 | **中** | **核心大文件拆分** | `src/core/spatial_engine_v2.py`（~3200 行）、`src/data/data_categories.py`（~1480 行）、`desktop/backend/routers/{delivery_skills,strategy_plan,detail_aigc}.py`（~1000 行）体量偏大 | 未来新增功能时优先拆分为职责单一的子模块，避免继续往大文件堆叠 |
-| **低** | **本地 Ollama 零费用推理引导** | `config/config.yaml` 与设置页已预留 `ollama_url` 选项 | 可补充一篇本地 Ollama 部署教程，方便有独显的同学零费用跑本地大模型 |
 | **低** | **旧版 A3 多版式引擎参考** | 原开发仓保留了归档标签 `archive/codex-dynamic-key-plots-gis`（含 `src/engines/drawing_layout_engine.py`） | 如未来希望在 Stage 13 增加 A3 多版式自动拼版，可直接从该归档标签提取参考 |
 
 ---

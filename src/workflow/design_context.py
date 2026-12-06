@@ -17,10 +17,9 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Optional
-
-import streamlit as st
 
 from src.core.runtime_adapter import runtime_state
 from src.workflow.stage_keys import SK
@@ -378,7 +377,16 @@ def ensure_design_brief(force: bool = False) -> str:
     if not force and "07" not in ctx.completed_stages and not ctx.strategy_matrix:
         return ""
 
-    with st.spinner("🧠 正在合成设计纲要..."):
+    from src.utils.runtime_flags import is_streamlit_runtime
+
+    if is_streamlit_runtime():
+        import streamlit as st
+
+        spinner_ctx = st.spinner("🧠 正在合成设计纲要...")
+    else:
+        spinner_ctx = nullcontext()
+
+    with spinner_ctx:
         brief = synthesize_design_brief(ctx)
         if brief:
             from src.workflow.stage_data_bus import save_stage_output
