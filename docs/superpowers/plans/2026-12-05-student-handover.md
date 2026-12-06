@@ -346,50 +346,16 @@ flowchart LR
 
 ---
 
-## P4 · 完整文档体系与 CC BY-NC 4.0 许可（发版前完成）
+## P4 · 完整文档体系与 CC BY-NC 4.0 许可（✅ 已完成）
 
-> **说明：** 文档与 `LICENSE` 必须在建新仓库与编译安装包**之前**完成，这样 `urban-planning-system` 首次提交、离线安装包与可选资料包都能一次性带齐全部文档。
-> **分支：** `git checkout -b handover/p4-docs-license`
+> **分支：** `handover/p4-docs-license`（已合并回 `main`，标签 `v7.1.0-rc1`）
 
-### Task 4.1：新增根目录 `LICENSE`（CC BY-NC 4.0，D11）
-**Files:** Create `LICENSE`
-- [ ] 写入正式 CC BY-NC 4.0 许可正文，在顶部附中文摘要说明：① 允许非商业教学、课程设计、毕业设计使用与二次修改；② 必须署名原作者与项目名；③ 禁止用于商业盈利；④ 第三方底图/街景/政策文件遵循各自原版权条款（见 `docs/handover/DATA_SOURCES.md`）。
+- [x] **Task 4.1**：新增根目录 `LICENSE`（CC BY-NC 4.0 全文 + 中文摘要与第三方数据免责声明）。
+- [x] **Task 4.2**：精简重写 `README.md`（79 行，≤150 行）与 `README_EN.md`（56 行）；更新 `CONTRIBUTING.md`（Python 3.13 + Electron 主线 + 安全红线）；拆分 `CHANGELOG.md`（63 行，v6.5.0 及之前 809 行归档至 `docs/history/CHANGELOG_ARCHIVE.md`）。
+- [x] **Task 4.3**：补齐 `docs/handover/` 全套 10 份文档（`GETTING_STARTED.md`、`USER_GUIDE.md`、`THESIS_GUIDE.md`、`NEW_SITE_TUTORIAL.md`、`FAQ.md`、`DATA_SOURCES.md`、`REFERENCES.md`、`ARCHITECTURE.md`、`MAINTAINER_HANDOVER.md`、`BASELINE.md`）。
+- [x] **Task 4.4**：新增 3 个中文 GitHub Issue 模板（`.github/ISSUE_TEMPLATE/01_usage_question.md`、`02_bug_report.md`、`03_feature_request.md`）与 `scripts/check_docs_links.py` 自动化断链与隐私路径检查。
 
-### Task 4.2：重写 `README.md` 与 `README_EN.md`（精简至 ≤150 行）
-**Files:** Modify `README.md`、`README_EN.md`、`CONTRIBUTING.md`；Move 历史记录至 `docs/history/CHANGELOG_ARCHIVE.md`
-- [ ] `README.md` 结构（严格 ≤150 行，面向使用者优先）：
-  1. 一句话定位 + 3 张核心界面截图（首页、3D 沙盘、成果交付）
-  2. **两条快速上手路径**：
-     - 🎓 **我是课程设计 / 毕设使用者（推荐）**：去 `urban-planning-system` Releases 下载 `UltimateDESIGN-Setup-7.1.0-x64.exe`，双击安装，无需配环境，无 Key 可直接演示 → 详见 [快速上手指南](./docs/handover/GETTING_STARTED.md)
-     - 💻 **我是二次开发者**：`git clone .../urban-planning-system.git` → `scripts\setup_dev.ps1` → `start.bat` → 详见 [架构指南](./docs/handover/ARCHITECTURE.md)
-  3. 核心功能一览（精简表格，不再堆砌版本广告语）
-  4. 文档导航表（指向 `docs/handover/*`）
-  5. 致谢、引用格式（GB/T 7714 + BibTeX）与 CC BY-NC 4.0 许可声明
-  6. 底部一行注明：旧版 Streamlit 入口已归档至 `scripts/legacy/start_streamlit.bat`（冻结维护）
-- [ ] 同步精简 `README_EN.md`；将 `CHANGELOG.md` 中 v7.0 之前的 100 KB 开发日志移至 `docs/history/CHANGELOG_ARCHIVE.md`，根目录仅保留 v7.0+ 清晰变更记录；更新 `CONTRIBUTING.md` 为 Python 3.13 + `pyproject.toml` + Electron 主线。
-
-### Task 4.3：编写 `docs/handover/` 核心交接文档集
-**Files:** Create 以下 9 份新文档（连同 P0 的 `BASELINE.md` 共 10 份）：
-
-| 文件 | 目标读者 | 核心内容（具体到可照做） |
-|---|---|---|
-| `docs/handover/GETTING_STARTED.md` | 使用者 | 系统要求（Win10/11、无需独显说明）→ 安装包安装 → 首次启动（演示模式导览）→ 如何申请 DeepSeek Key 并充值少量测试额度（附截图步骤）→ 如何申请百度地图 AK 或挂载本地街景（可选） |
-| `docs/handover/USER_GUIDE.md` | 使用者 | 3 大工作台 × 17 个逻辑阶段总表：每个阶段的「用途、所需输入、导出产物、是否必做、无 Key 表现」 |
-| `docs/handover/THESIS_GUIDE.md` | 毕设学生 | 城乡规划毕设标准章程（开题 → 现状调研 → 问题诊断 → 策略定位 → 总平 → 专项 → 详细设计 → 图册与说明书）与平台 17 阶段的逐一映射；**3 天最小可用路径**；导出 DXF/PNG/Word 如何进 CAD/InDesign 排版；论文中如何规范引用与说明 AI 辅助边界 |
-| `docs/handover/NEW_SITE_TUTORIAL.md` | 使用者 | 完整截图教程：从 16 城教学基地选择自己城市 → 独立建库（确认零长春数据串库）→ 地图交互手绘地块 + 高度/FAR 耦合推演 → 导出图纸与报告 |
-| `docs/handover/FAQ.md` | 使用者 | 10+ 高频问题：Windows SmartScreen/杀毒误报如何放行、日志在哪（`%APPDATA%\UltimateDESIGN\logs`）、端口占用、高刷屏 VSync 解锁、DuckDB 扩展离线加载、API 余额不足/超时排查 |
-| `docs/handover/DATA_SOURCES.md` | 所有人 | 完整数据血缘表：每类数据（建筑、路网、用地、POI、街景、EULUC、法规）的原始来源、坐标系（WGS84/GCJ02）、体积、是否随包分发、**许可与合规边界**（明确百度街景/OSM/EULUC 再分发与学术引用注意项） |
-| `docs/handover/REFERENCES.md` | 毕设学生 | 从本地 `docs/essays/` 20 篇 PDF 自动提取整理规范参考文献表（题名、作者、来源/年份、建议检索平台如知网/万方），供学弟学妹自行合规下载（D5） |
-| `docs/handover/ARCHITECTURE.md` | 开发者 | 系统架构图、17 阶段 ↔ `src/` & `desktop/backend/routers/` & `desktop/frontend/src/views/` 代码对照表、`stage_bus` 数据流、DuckDB 表结构简表、如何扩展新指标/新图纸模板 |
-| `docs/handover/MAINTAINER_HANDOVER.md` | 下任维护者 | 维护与发版 SOP：版本号同步清单、CI 说明、`build_desktop_release.py` 打包步骤、`package_skeleton.py --student` 同步到 `urban-planning-system` 的方法、已知技术债清单（含 P6 Streamlit 解耦与大文件列表）、原作者联系方式 |
-
-### Task 4.4：补齐中文 Issue 模板与全文档断链检查
-**Files:** Update `.github/ISSUE_TEMPLATE/`；Create `scripts/check_docs_links.py`
-- [ ] 在 `.github/ISSUE_TEMPLATE/` 增加 3 个面向学弟学妹的中文模板：`01_usage_question.md`（使用咨询）、`02_bug_report.md`（报错反馈，提醒附带日志与截图）、`03_feature_request.md`（毕设需求建议）。
-- [ ] 运行文档检查脚本，验证所有 `.md` 内无 `file:///e:` / `C:\Users\` 绝对路径、内部相对链接全部指向真实存在的文件。
-- [ ] 跑全量测试 + `python tools/secret_scan.py`，提交并合并 `handover/p4-docs-license` 回 `main`，打预发布 tag `v7.1.0-rc1`。
-
-**P4 验收：** 所有 10 份交接文档、精简 `README.md`、`LICENSE` 与 Issue 模板就绪；断链与隐私扫描 0 告警。
+**P4 验收：** 14 份核心/交接文档断链与隐私路径检查 0 告警；`secret_scan` 与 `ruff` 全通过。
 
 ---
 
