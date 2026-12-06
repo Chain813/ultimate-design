@@ -128,12 +128,16 @@ def _build_17_stage_map(bus_dict: dict[str, Any]) -> dict[str, dict[str, Any]]:
 def get_health() -> dict[str, Any]:
     """Health check endpoint polled by Electron main process on startup."""
     from src.__version__ import __version__
+    from src.engines.llm_engine import is_llm_configured
 
+    configured = is_llm_configured()
     return {
         "status": "ok",
         "version": __version__,
         "active_project_id": get_active_project_id(),
         "rag_protected": bool(DATA_FILES["rag"].exists()),
+        "llm_configured": configured,
+        "mode": "online" if configured else "demo",
     }
 
 
@@ -184,8 +188,11 @@ def get_engines_hud() -> dict[str, Any]:
     stage_map = _build_17_stage_map(bus_dict)
     completed_codes = [code for code, info in stage_map.items() if info["completed"]]
 
-    llm_ready = bool(effective_key) or bool(svc_status.ollama)
     from src.__version__ import __version__
+    from src.engines.llm_engine import is_llm_configured
+
+    has_valid_key = is_llm_configured()
+    llm_ready = has_valid_key or bool(svc_status.ollama)
 
     return {
         "status": "ok",
@@ -195,6 +202,8 @@ def get_engines_hud() -> dict[str, Any]:
         "city_name": get_site_city() or "长春",
         "rag_protected": rag_exists,
         "llm_ready": llm_ready,
+        "llm_configured": llm_ready,
+        "mode": "online" if llm_ready else "demo",
         "rag_ready": rag_exists and rag_chunk_count > 0,
         "rag_chunks": rag_chunk_count,
         "sd_online": bool(svc_status.sd),
@@ -202,7 +211,7 @@ def get_engines_hud() -> dict[str, Any]:
         "rustworkx_ready": rustworkx_available,
         "llm": {
             "configured": llm_ready,
-            "has_api_key": bool(effective_key),
+            "has_api_key": has_valid_key,
             "api_key_masked": _mask_api_key(effective_key),
             "api_url": api_url,
             "model": model_name,

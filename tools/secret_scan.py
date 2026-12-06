@@ -1,5 +1,8 @@
-"""Basic secret pattern scanner for repository and local env files."""
+"""Secret & privacy-path scanner for repository and student handover packages."""
 
+from __future__ import annotations
+
+import argparse
 import logging
 import os
 import re
@@ -7,9 +10,21 @@ import sys
 from pathlib import Path
 
 PATTERNS = [
-    re.compile(r"(?i)(api[_-]?key|secret|token)\s*[:=]\s*[\"']?[A-Za-z0-9_\-]{12,}"),
-    re.compile(r"(?i)Baidu_Map_AK\s*=\s*(?!YOUR_)[A-Za-z0-9]{10,}"),
+    # Quoted secret literals in Python / JSON / TypeScript / YAML / TOML
+    re.compile(r"(?i)(api[_-]?key|secret|token)[\"']?\s*[:=]\s*[\"'][A-Za-z0-9_\-]{12,}[\"']"),
+    # Unquoted secret values in .env / YAML / text (end of line, not code expressions)
+    re.compile(r"(?i)(api[_-]?key|secret|token)\s*[:=]\s*[A-Za-z0-9_\-]{12,}\s*(?:#.*)?$"),
+    # Explicit provider key prefixes anywhere
+    re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),
+    re.compile(r"(?i)Baidu_Map_AK[\"']?\s*[:=]\s*[\"']?(?!YOUR_)[A-Za-z0-9]{10,}"),
 ]
+
+PERSONAL_PATH_PATTERNS = [
+    re.compile(r"(?i)[A-Za-z]:[\\/]+Users[\\/]+23902"),
+    re.compile(r"(?i)[A-Za-z]:[\\/]+AI-based-project"),
+    re.compile(r"(?i)file:///[A-Za-z]:/AI-based-project"),
+]
+
 # Tutorial / documentation placeholder patterns that are safe to ignore
 KNOWN_SAFE_PATTERNS = [
     re.compile(r"(?i)your_\w+_key"),
@@ -20,9 +35,27 @@ KNOWN_SAFE_PATTERNS = [
     re.compile(r"(?i)ghp_xxxx"),
     re.compile(r"(?i)AIzaSyx"),
     re.compile(r"(?i)PLACEHOLDER"),
+    re.compile(r"(?i)sk-live-test-key"),
+    re.compile(r"(?i)sk-test-"),
+    re.compile(r"(?i)sessionToken"),
 ]
-SCANNED_SUFFIXES = {".py", ".md", ".txt", ".yaml", ".yml", ".toml"}
+
+SCANNED_SUFFIXES = {
+    ".py",
+    ".md",
+    ".txt",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".json",
+    ".ts",
+    ".tsx",
+    ".cjs",
+    ".ps1",
+    ".bat",
+}
 SCANNED_FILENAMES = {".env.example"}
+MAX_SCAN_BYTES = 2 * 1024 * 1024  # Skip >2 MB bulk JSON/lock files
 
 EXCLUDED_PARTS = {
     ".agents",
@@ -46,14 +79,27 @@ EXCLUDED_PREFIXES = {
     "data/streetview/",
     "docs/",
 }
+EXCLUDED_FILENAMES = {
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "rag_knowledge.json",
+    "AUDIT.md",
+}
 ALLOWED_FILES = {".env.example"}
 
 
-def should_skip(path: Path, root: Path) -> bool:
+def should_skip(path: Path, root: Path, *, include_docs: bool = False) -> bool:
     rel = path.relative_to(root).as_posix()
-    return any(part in EXCLUDED_PARTS for part in path.parts) or any(
-        rel.startswith(prefix) for prefix in EXCLUDED_PREFIXES
+    if any(part in EXCLUDED_PARTS for part in path.parts):
+        return True
+    if path.name in EXCLUDED_FILENAMES:
+        return True
+    prefixes = (
+        {p for p in EXCLUDED_PREFIXES if p != "docs/"}
+        if include_docs
+        else EXCLUDED_PREFIXES
     )
+    return any(rel.startswith(prefix) for prefix in prefixes)
 
 
 def _iter_candidate_files(root: Path):
@@ -64,12 +110,16 @@ def _iter_candidate_files(root: Path):
             yield base / fname
 
 
-def main() -> int:
-    root = Path(__file__).resolve().parents[1]
-    findings = []
-
+def scan_directory(
+    root: Path,
+    *,
+    include_docs: bool = False,
+    check_personal_paths: bool = False,
+) -> list[tuple[str, int, str]]:
+    """Scan a directory tree and return (rel_path, line_number, reason) findings."""
+    findings: list[tuple[str, int, str]] = []
     for path in _iter_candidate_files(root):
-        if not path.is_file() or should_skip(path, root):
+        if not path.is_file() or should_skip(path, root, include_docs=include_docs):
             continue
         rel = path.relative_to(root).as_posix()
         if rel in ALLOWED_FILES:
@@ -77,22 +127,48 @@ def main() -> int:
         if path.suffix.lower() not in SCANNED_SUFFIXES and path.name not in SCANNED_FILENAMES:
             continue
         try:
+            if path.stat().st_size > MAX_SCAN_BYTES:
+                continue
             text = path.read_text(encoding="utf-8", errors="ignore")
         except Exception:
             logging.debug("无法读取文件: %s", path, exc_info=True)
             continue
 
+        is_scanner_self = rel in {"tools/secret_scan.py", "scripts/export_demo_outputs.py", "tests/unit/test_secret_scan.py", "tests/unit/test_demo_outputs_fallback.py"}
         for line_number, line in enumerate(text.splitlines(), start=1):
             if any(pattern.search(line) for pattern in PATTERNS):
-                # Skip known-safe tutorial/placeholder patterns
                 if any(safe.search(line) for safe in KNOWN_SAFE_PATTERNS):
                     continue
-                findings.append((rel, line_number))
+                findings.append((rel, line_number, "secret"))
+                continue
+            if check_personal_paths and not is_scanner_self:
+                if any(p.search(line) for p in PERSONAL_PATH_PATTERNS):
+                    findings.append((rel, line_number, "personal_path"))
+
+    return findings
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Scan repository for secrets and personal paths")
+    parser.add_argument("--target", type=Path, default=None, help="Directory to scan (defaults to repo root)")
+    parser.add_argument(
+        "--strict-handover",
+        action="store_true",
+        help="Also scan docs/ and reject hardcoded local user paths",
+    )
+    args = parser.parse_args(argv if argv is not None else [])
+
+    root = args.target.resolve() if args.target else Path(__file__).resolve().parents[1]
+    findings = scan_directory(
+        root,
+        include_docs=bool(args.strict_handover),
+        check_personal_paths=bool(args.strict_handover),
+    )
 
     if findings:
-        print("[ERROR] Potential secrets found:")
-        for rel, line_number in findings:
-            print(f" - {rel}:{line_number}")
+        print("[ERROR] Potential secrets or privacy leaks found:")
+        for rel, line_number, reason in findings:
+            print(f" - [{reason}] {rel}:{line_number}")
         return 1
 
     print("[OK] No obvious secrets found.")
@@ -100,4 +176,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

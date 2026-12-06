@@ -45,6 +45,7 @@ export interface EngineStatusHud {
   llm_provider?: string;
   llm_model?: string;
   llm_configured?: boolean;
+  mode?: "online" | "demo";
   sd_configured?: boolean;
   sd_url?: string;
   rag_rules_count?: number;
