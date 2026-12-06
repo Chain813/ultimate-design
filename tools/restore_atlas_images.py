@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.stdout.reconfigure(encoding='utf-8')
 
-ROOT = Path(r"e:\AI-based-project\urban-platform")
+ROOT = Path(__file__).resolve().parent.parent
 BACKUP_DIR = ROOT / "static" / "atlas_backup"
 ATLAS_DIR = ROOT / "static" / "atlas"
 

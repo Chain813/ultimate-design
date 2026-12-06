@@ -9,7 +9,7 @@ from PIL import Image
 
 sys.stdout.reconfigure(encoding='utf-8')
 
-ROOT_DIR = r"e:\AI-based-project\urban-platform"
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ATLAS_DIR = os.path.join(ROOT_DIR, "static", "atlas")
 WIND_ROSE_PATH = os.path.join(ROOT_DIR, "assets", "长春市风玫瑰.png")
 

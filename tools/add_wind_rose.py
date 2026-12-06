@@ -11,7 +11,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 sys.stdout.reconfigure(encoding='utf-8')
 
-ATLAS_DIR = r"e:\AI-based-project\urban-platform\static\atlas"
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ATLAS_DIR = os.path.join(ROOT_DIR, "static", "atlas")
 
 # Target images that need wind rose added
 TARGETS = [
