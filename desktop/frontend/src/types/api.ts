@@ -48,6 +48,8 @@ export interface EngineStatusHud {
   mode?: "online" | "demo";
   sd_configured?: boolean;
   sd_url?: string;
+  image_provider?: "auto" | "gemini" | "sd_webui" | "offline" | string;
+  gemini_image_configured?: boolean;
   rag_rules_count?: number;
   total_buildings?: number;
   total_plots?: number;
@@ -201,6 +203,12 @@ export interface SystemSettingsPayload {
   llm_base_url?: string;
   llm_api_key?: string;
   llm_api_key_masked?: string;
+  image_provider?: "auto" | "gemini" | "sd_webui" | "offline" | string;
+  gemini_api_key?: string;
+  gemini_api_key_masked?: string;
+  has_gemini_key?: boolean;
+  gemini_base_url?: string;
+  gemini_image_model?: string;
   sd_api_url?: string;
   baidu_ak?: string;
   baidu_ak_masked?: string;

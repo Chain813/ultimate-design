@@ -1,0 +1,212 @@
+"""Unit tests for Google Gemini Native Image Generation Engine (Interactions API)."""
+
+from __future__ import annotations
+
+import base64
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+import pytest
+import requests
+
+from src.engines.gemini_image_engine import (
+    API_REVISION_HEADER,
+    DEFAULT_GEMINI_IMAGE_MODEL,
+    GeminiImageEngine,
+    GeminiImageError,
+    is_gemini_image_configured,
+    normalize_gemini_interactions_url,
+    probe_gemini_image_connection,
+    resolve_gemini_image_model,
+)
+
+
+def _make_sample_png_b64(color: tuple[int, int, int] = (40, 120, 200), size: tuple[int, int] = (64, 48)) -> str:
+    img = Image.new("RGB", size, color)
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+class _DummyResponse:
+    def __init__(self, status_code: int, json_data: dict[str, Any] | None = None, text: str = "") -> None:
+        self.status_code = status_code
+        self._json_data = json_data
+        self.text = text
+
+    def json(self) -> dict[str, Any]:
+        if self._json_data is None:
+            raise ValueError("No JSON body")
+        return self._json_data
+
+
+def test_normalize_gemini_interactions_url_variants() -> None:
+    assert (
+        normalize_gemini_interactions_url("")
+        == "https://generativelanguage.googleapis.com/v1beta/interactions"
+    )
+    assert (
+        normalize_gemini_interactions_url("https://generativelanguage.googleapis.com/")
+        == "https://generativelanguage.googleapis.com/v1beta/interactions"
+    )
+    assert (
+        normalize_gemini_interactions_url("https://my-worker.example.dev")
+        == "https://my-worker.example.dev/v1beta/interactions"
+    )
+    assert (
+        normalize_gemini_interactions_url("https://my-worker.example.dev/v1")
+        == "https://my-worker.example.dev/v1/interactions"
+    )
+    assert (
+        normalize_gemini_interactions_url("https://my-worker.example.dev/v1beta/interactions")
+        == "https://my-worker.example.dev/v1beta/interactions"
+    )
+
+
+def test_resolve_gemini_image_model_upgrades_deprecated_names() -> None:
+    assert resolve_gemini_image_model(None) == DEFAULT_GEMINI_IMAGE_MODEL
+    assert resolve_gemini_image_model("") == "gemini-nano-banana-2.1"
+    assert resolve_gemini_image_model("gemini-3-pro-image") == "gemini-3-pro-image"
+    assert resolve_gemini_image_model("gemini-3.1-flash-lite-image") == "gemini-3.1-flash-lite-image"
+    # Deprecated image models must upgrade cleanly to gemini-nano-banana-2.1
+    assert resolve_gemini_image_model("gemini-3.1-flash-image") == "gemini-nano-banana-2.1"
+    assert resolve_gemini_image_model("gemini-2.5-flash-image") == "gemini-nano-banana-2.1"
+    assert resolve_gemini_image_model("gemini-2.0-flash") == "gemini-nano-banana-2.1"
+
+
+def test_generate_text_only_sends_canonical_interactions_payload(monkeypatch) -> None:
+    captured: dict[str, Any] = {}
+    out_b64 = _make_sample_png_b64((80, 180, 120), (160, 90))
+
+    def _fake_post(url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: float):
+        captured["url"] = url
+        captured["headers"] = headers
+        captured["json"] = json
+        captured["timeout"] = timeout
+        return _DummyResponse(
+            200,
+            {
+                "id": "inter_urban_001",
+                "steps": [
+                    {
+                        "type": "model_output",
+                        "content": [
+                            {"type": "text", "text": "Rendered pedestrian historic street."},
+                            {"type": "image", "mime_type": "image/png", "data": out_b64},
+                        ],
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(requests, "post", _fake_post)
+    engine = GeminiImageEngine(
+        api_key="sk-test-unit-key",
+        base_url="https://proxy.urban-test.local",
+        model="gemini-nano-banana-2.1",
+    )
+    res = engine.generate(
+        prompt="历史街区红砖骑楼微更新，首层咖啡馆与银杏步道",
+        generation_mode="text_only",
+        aspect_ratio="16:9",
+        image_size="2K",
+    )
+
+    assert captured["url"] == "https://proxy.urban-test.local/v1beta/interactions"
+    assert captured["headers"]["x-goog-api-key"] == "sk-test-unit-key"
+    assert captured["headers"]["Api-Revision"] == API_REVISION_HEADER
+    payload = captured["json"]
+    assert payload["model"] == "gemini-nano-banana-2.1"
+    assert len(payload["input"]) == 1
+    assert payload["input"][0]["type"] == "text"
+    assert "历史街区红砖骑楼微更新" in payload["input"][0]["text"]
+    assert payload["response_format"] == {
+        "type": "image",
+        "mime_type": "image/png",
+        "aspect_ratio": "16:9",
+        "image_size": "2K",
+    }
+    assert res.image.size == (160, 90)
+    assert res.interaction_id == "inter_urban_001"
+    assert res.model == "gemini-nano-banana-2.1"
+    assert res.generation_mode == "text_only"
+    assert "pedestrian" in res.notes
+
+
+def test_generate_gis_guided_attaches_base64_reference_image(tmp_path: Path, monkeypatch) -> None:
+    captured: dict[str, Any] = {}
+    ref_path = tmp_path / "gis_white_model.png"
+    Image.new("RGB", (320, 240), (200, 210, 220)).save(ref_path, "PNG")
+    out_b64 = _make_sample_png_b64((210, 140, 90), (320, 240))
+
+    def _fake_post(url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: float):
+        captured["json"] = json
+        return _DummyResponse(
+            200,
+            {
+                "id": "inter_gis_002",
+                "output_image": {"mime_type": "image/png", "data": out_b64},
+            },
+        )
+
+    monkeypatch.setattr(requests, "post", _fake_post)
+    engine = GeminiImageEngine(api_key="sk-test-unit-key", model="gemini-3-pro-image")
+    res = engine.generate(
+        prompt="寒地历史商业街区鸟瞰图，严格控制建筑高度不超过18m",
+        reference_image=ref_path,
+        generation_mode="gis_guided",
+        aspect_ratio="4:3",
+        image_size="1K",
+    )
+
+    inp = captured["json"]["input"]
+    assert len(inp) == 2
+    assert inp[0]["type"] == "text"
+    assert "GIS" in inp[0]["text"] or "红线" in inp[0]["text"]
+    assert inp[1]["type"] == "image"
+    assert inp[1]["mime_type"] == "image/png"
+    assert len(inp[1]["data"]) > 40
+    assert res.image.size == (320, 240)
+    assert res.generation_mode == "gis_guided"
+
+
+def test_error_handling_for_invalid_key_and_rate_limit(monkeypatch) -> None:
+    def _fake_401(url: str, **kwargs):
+        return _DummyResponse(403, {"error": {"message": "API key not valid"}}, "API key not valid")
+
+    monkeypatch.setattr(requests, "post", _fake_401)
+    engine = GeminiImageEngine(api_key="bad_key")
+    with pytest.raises(GeminiImageError) as exc_info:
+        engine.generate(prompt="测试场景")
+    assert "密钥" in str(exc_info.value) or "权限" in str(exc_info.value)
+
+    def _fake_429(url: str, **kwargs):
+        return _DummyResponse(429, {"error": {"message": "Resource has been exhausted"}}, "Quota exceeded")
+
+    monkeypatch.setattr(requests, "post", _fake_429)
+    with pytest.raises(GeminiImageError) as exc_429:
+        engine.generate(prompt="测试场景")
+    assert "配额" in str(exc_429.value) or "频繁" in str(exc_429.value)
+
+
+def test_probe_connection_and_configured_check(monkeypatch) -> None:
+    monkeypatch.setattr("src.engines.gemini_image_engine.get_effective_setting", lambda k, fb="": "")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    assert is_gemini_image_configured() is False
+
+    def _fake_get(url: str, *, headers: dict[str, str], timeout: float):
+        assert "/v1beta/models/gemini-nano-banana-2.1" in url
+        assert headers["x-goog-api-key"] == "sk-test-probe-key"
+        return _DummyResponse(200, {"name": "models/gemini-nano-banana-2.1"})
+
+    monkeypatch.setattr(requests, "get", _fake_get)
+    probe = probe_gemini_image_connection(
+        api_key="sk-test-probe-key",
+        base_url="https://generativelanguage.googleapis.com",
+        model="gemini-nano-banana-2.1",
+    )
+    assert probe["ok"] is True
+    assert probe["reachable"] is True
+    assert probe["model"] == "gemini-nano-banana-2.1"

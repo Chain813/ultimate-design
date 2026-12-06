@@ -16,6 +16,7 @@ PATTERNS = [
     re.compile(r"(?i)(api[_-]?key|secret|token)\s*[:=]\s*[A-Za-z0-9_\-]{12,}\s*(?:#.*)?$"),
     # Explicit provider key prefixes anywhere
     re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bAIzaSy[0-9A-Za-z_\-]{33}\b"),
     re.compile(r"(?i)Baidu_Map_AK[\"']?\s*[:=]\s*[\"']?(?!YOUR_)[A-Za-z0-9]{10,}"),
 ]
 
@@ -31,6 +32,7 @@ KNOWN_SAFE_PATTERNS = [
     re.compile(r"(?i)your_\w+_ak"),
     re.compile(r"(?i)YOUR_BAIDU_MAP_AK"),
     re.compile(r"(?i)YOUR_DEEPSEEK_API_KEY"),
+    re.compile(r"(?i)YOUR_GEMINI_API_KEY"),
     re.compile(r'(?i)API_KEY\s*=\s*"your_'),
     re.compile(r"(?i)ghp_xxxx"),
     re.compile(r"(?i)AIzaSyx"),

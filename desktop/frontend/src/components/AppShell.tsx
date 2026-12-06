@@ -27,6 +27,7 @@ import {
 import {
   apiDelete,
   apiGet,
+  apiPost,
   apiPut,
   openDatavPopout,
   openInExplorer,
@@ -155,6 +156,12 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
     llm_base_url: "https://api.deepseek.com/chat/completions",
     llm_api_key: "",
     llm_api_key_masked: "",
+    image_provider: "auto",
+    gemini_api_key: "",
+    gemini_api_key_masked: "",
+    has_gemini_key: false,
+    gemini_base_url: "https://generativelanguage.googleapis.com",
+    gemini_image_model: "gemini-nano-banana-2.1",
     sd_api_url: "http://127.0.0.1:7860",
     student_name: "",
     student_id: "",
@@ -164,6 +171,11 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
   });
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [settingsFeedback, setSettingsFeedback] = useState<string | null>(null);
+  const [imageTesting, setImageTesting] = useState(false);
+  const [imageTestFeedback, setImageTestFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
 
   // JobTray states
   const [jobTrayExpanded, setJobTrayExpanded] = useState(false);
@@ -231,13 +243,29 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
   useEffect(() => {
     if (!settingsOpen) return;
     setSettingsFeedback(null);
+    setImageTestFeedback(null);
     apiGet<SystemSettingsPayload>("/api/v1/system/settings")
       .then((res) => {
         if (res && typeof res === "object") {
           setSettingsForm((prev) => ({
             ...prev,
             ...res,
+            llm_model: res.model || res.llm_model || prev.llm_model,
+            llm_base_url: res.base_url || res.llm_base_url || prev.llm_base_url,
             llm_api_key: "",
+            llm_api_key_masked:
+              res.api_key_masked || res.llm_api_key_masked || prev.llm_api_key_masked,
+            image_provider: res.image_provider || prev.image_provider || "auto",
+            gemini_api_key: "",
+            gemini_api_key_masked:
+              res.gemini_api_key_masked || prev.gemini_api_key_masked || "",
+            gemini_base_url:
+              res.gemini_base_url || prev.gemini_base_url || "https://generativelanguage.googleapis.com",
+            gemini_image_model:
+              res.gemini_image_model || prev.gemini_image_model || "gemini-nano-banana-2.1",
+            sd_api_url: res.sd_url || res.sd_api_url || prev.sd_api_url,
+            baidu_ak: "",
+            baidu_ak_masked: res.baidu_ak_masked || prev.baidu_ak_masked || "",
           }));
         }
       })
@@ -474,6 +502,31 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
     ]);
   };
 
+  const handleTestImageConnection = async () => {
+    setImageTesting(true);
+    setImageTestFeedback(null);
+    try {
+      const res = await apiPost<any>("/api/v1/system/settings/test-image", {
+        image_provider: settingsForm.image_provider || "auto",
+        gemini_api_key: settingsForm.gemini_api_key?.trim() || undefined,
+        gemini_base_url: settingsForm.gemini_base_url?.trim() || undefined,
+        gemini_image_model: settingsForm.gemini_image_model || "gemini-nano-banana-2.1",
+        sd_url: settingsForm.sd_api_url || "http://127.0.0.1:7860",
+      });
+      setImageTestFeedback({
+        ok: Boolean(res?.ok),
+        message: String(res?.message || (res?.ok ? "生图接口连接正常" : "未能连通生图服务")),
+      });
+    } catch (err: any) {
+      setImageTestFeedback({
+        ok: false,
+        message: `测试失败：${err?.message || String(err)}`,
+      });
+    } finally {
+      setImageTesting(false);
+    }
+  };
+
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     setSettingsSaving(true);
@@ -485,12 +538,20 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
         llm_model: settingsForm.llm_model,
         base_url: settingsForm.llm_base_url,
         llm_base_url: settingsForm.llm_base_url,
+        image_provider: settingsForm.image_provider || "auto",
+        gemini_base_url:
+          settingsForm.gemini_base_url || "https://generativelanguage.googleapis.com",
+        gemini_image_model:
+          settingsForm.gemini_image_model || "gemini-nano-banana-2.1",
         sd_url: settingsForm.sd_api_url,
         sd_api_url: settingsForm.sd_api_url,
       };
       if (settingsForm.llm_api_key && settingsForm.llm_api_key.trim()) {
         payload.api_key = settingsForm.llm_api_key.trim();
         payload.llm_api_key = settingsForm.llm_api_key.trim();
+      }
+      if (settingsForm.gemini_api_key && settingsForm.gemini_api_key.trim()) {
+        payload.gemini_api_key = settingsForm.gemini_api_key.trim();
       }
       if (settingsForm.baidu_ak && settingsForm.baidu_ak.trim()) {
         payload.baidu_ak = settingsForm.baidu_ak.trim();
@@ -502,12 +563,16 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
       payload.course_name = settingsForm.course_name || "城市更新与城市设计课程作业";
       const saved = await apiPut<any>("/api/v1/system/settings", payload);
       await refreshSystemHud();
-      setSettingsFeedback("配置已保存至本机用户配置目录（~/.ultimatedesign/config.json）并即时生效");
+      setSettingsFeedback("配置已保存至本机（~/.ultimatedesign/config.json）并立即生效！");
       setSettingsForm((prev) => ({
         ...prev,
         llm_api_key: "",
+        gemini_api_key: "",
         baidu_ak: "",
         llm_api_key_masked: saved?.api_key_masked || prev.llm_api_key_masked,
+        gemini_api_key_masked:
+          saved?.gemini_api_key_masked || prev.gemini_api_key_masked,
+        has_gemini_key: Boolean(saved?.has_gemini_key ?? prev.has_gemini_key),
         baidu_ak_masked: saved?.baidu_ak_masked || prev.baidu_ak_masked,
       }));
     } catch (err: any) {
@@ -1225,7 +1290,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
       {/* System & API Keys Configuration Modal */}
       {settingsOpen && (
         <div className="fixed inset-0 z-50 bg-black/35 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="ud-card w-full max-w-[540px] p-6 space-y-4">
+          <div className="ud-card w-full max-w-[580px] max-h-[90vh] overflow-y-auto p-6 space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-black/8">
               <div className="flex items-center gap-2.5">
                 <div className="w-9 h-9 rounded-xl bg-[#0071e3]/10 text-[#0071e3] flex items-center justify-center">
@@ -1233,10 +1298,10 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                 </div>
                 <div>
                   <h2 className="text-[16px] font-bold text-[#1d1d1f]">
-                    系统引擎与大模型密钥配置
+                    系统模型与生图密钥设置
                   </h2>
                   <p className="text-[12px] text-[#515154]">
-                    遵循零明文泄露规范 · 支持离线规则回退与本地 SD ControlNet
+                    密钥仅加密掩码保存在本机 · 不填密钥也可全流程离线运行
                   </p>
                 </div>
               </div>
@@ -1396,19 +1461,179 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                 />
               </div>
 
-              <div>
-                <label className="block text-[12px] font-semibold text-[#1d1d1f] mb-1">
-                  Stable Diffusion WebUI / ControlNet 本地端点
-                </label>
-                <input
-                  type="text"
-                  value={settingsForm.sd_api_url || ""}
-                  onChange={(e) =>
-                    setSettingsForm((s) => ({ ...s, sd_api_url: e.target.value }))
-                  }
-                  placeholder="http://127.0.0.1:7860"
-                  className="w-full px-3 py-2 rounded-xl bg-[#f5f5f7] border border-black/12 text-[12.5px] text-[#1d1d1f]"
-                />
+              {/* AI Image Generation Engine Card (Simple & Beginner-Friendly) */}
+              <div className="p-3.5 rounded-2xl bg-[#0071e3]/[0.04] border border-[#0071e3]/20 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div className="text-[12.5px] font-bold text-[#1d1d1f] flex items-center gap-1.5">
+                    <Sparkles className="w-4 h-4 text-[#0071e3]" />
+                    <span>🎨 AI 规划效果图生图引擎（免显卡云端 / 本地并存）</span>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="test-image-conn-btn"
+                    onClick={handleTestImageConnection}
+                    disabled={imageTesting}
+                    className="px-2.5 py-1 rounded-lg bg-white hover:bg-[#0071e3]/10 border border-[#0071e3]/30 text-[11px] font-semibold text-[#0071e3] flex items-center gap-1"
+                  >
+                    {imageTesting && <Loader2 className="w-3 h-3 animate-spin" />}
+                    <span>测试连接</span>
+                  </button>
+                </div>
+
+                <div>
+                  <label className="block text-[11.5px] font-semibold text-[#1d1d1f] mb-1">
+                    首选生图方式
+                  </label>
+                  <select
+                    data-testid="settings-image-provider"
+                    value={settingsForm.image_provider || "auto"}
+                    onChange={(e) =>
+                      setSettingsForm((s) => ({ ...s, image_provider: e.target.value }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-black/12 text-[12.5px] text-[#1d1d1f]"
+                  >
+                    <option value="auto">
+                      ✨ 自动选择（推荐：已填密钥用 Gemini 云端，否则用本地 SD / 离线兜底）
+                    </option>
+                    <option value="gemini">
+                      🌐 Google Gemini 云端生图（免显卡，支持三维白模与现状照片改造）
+                    </option>
+                    <option value="sd_webui">
+                      🖥️ 本地 Stable Diffusion WebUI（需本机显卡运行 :7860）
+                    </option>
+                    <option value="offline">
+                      📦 仅用内置离线概念合成（无网络 / 零密钥课堂演示）
+                    </option>
+                  </select>
+                </div>
+
+                {(settingsForm.image_provider === "auto" ||
+                  settingsForm.image_provider === "gemini" ||
+                  !settingsForm.image_provider) && (
+                  <>
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="block text-[11.5px] font-semibold text-[#1d1d1f]">
+                          Google Gemini API Key{" "}
+                          {settingsForm.gemini_api_key_masked && (
+                            <span className="text-[11px] text-[#10b981] font-normal">
+                              (已配置: {settingsForm.gemini_api_key_masked})
+                            </span>
+                          )}
+                        </label>
+                        <a
+                          href="https://aistudio.google.com/apikey"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-[11px] text-[#0071e3] hover:underline"
+                        >
+                          <span>获取 Google AI Studio 密钥</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
+                      <input
+                        type="password"
+                        data-testid="settings-gemini-key"
+                        value={settingsForm.gemini_api_key || ""}
+                        onChange={(e) =>
+                          setSettingsForm((s) => ({
+                            ...s,
+                            gemini_api_key: e.target.value,
+                          }))
+                        }
+                        placeholder="粘贴 AIzaSy 开头的密钥（留空则保持既有密钥不变）"
+                        className="w-full px-3 py-2 rounded-xl bg-white border border-black/12 text-[12.5px] text-[#1d1d1f]"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11.5px] font-semibold text-[#1d1d1f] mb-1">
+                        出图画质档位
+                      </label>
+                      <select
+                        data-testid="settings-gemini-model"
+                        value={
+                          settingsForm.gemini_image_model || "gemini-nano-banana-2.1"
+                        }
+                        onChange={(e) =>
+                          setSettingsForm((s) => ({
+                            ...s,
+                            gemini_image_model: e.target.value,
+                          }))
+                        }
+                        className="w-full px-3 py-2 rounded-xl bg-white border border-black/12 text-[12.5px] text-[#1d1d1f]"
+                      >
+                        <option value="gemini-nano-banana-2.1">
+                          ⚡ 标准均衡 · Gemini Nano Banana 2.1（推荐，速度与建筑质感兼顾）
+                        </option>
+                        <option value="gemini-3-pro-image">
+                          🏛️ 大师精绘 · Gemini 3 Pro Image（复杂立面细节与中文字牌更准）
+                        </option>
+                        <option value="gemini-3.1-flash-lite-image">
+                          🚀 极速草图 · Gemini 3.1 Flash Lite（秒级出图，适合多方案比选）
+                        </option>
+                      </select>
+                    </div>
+                  </>
+                )}
+
+                {imageTestFeedback && (
+                  <div
+                    className={`p-2 rounded-xl text-[11.5px] font-medium ${
+                      imageTestFeedback.ok
+                        ? "bg-[#10b981]/12 text-[#065f46]"
+                        : "bg-[#f59e0b]/15 text-[#92400e]"
+                    }`}
+                  >
+                    {imageTestFeedback.ok ? "✅ " : "💡 "}
+                    {imageTestFeedback.message}
+                  </div>
+                )}
+
+                <details className="pt-1 text-[11.5px] text-[#515154]">
+                  <summary className="cursor-pointer font-semibold hover:text-[#1d1d1f] select-none">
+                    高级网络代理与本地 SD 端口（可选，默认无需修改）
+                  </summary>
+                  <div className="mt-2 space-y-2">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-[#515154] mb-0.5">
+                        Gemini 接口地址 / 自定义反代网关 (Base URL)
+                      </label>
+                      <input
+                        type="text"
+                        value={
+                          settingsForm.gemini_base_url ||
+                          "https://generativelanguage.googleapis.com"
+                        }
+                        onChange={(e) =>
+                          setSettingsForm((s) => ({
+                            ...s,
+                            gemini_base_url: e.target.value,
+                          }))
+                        }
+                        placeholder="https://generativelanguage.googleapis.com"
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-black/12 text-[12px] text-[#1d1d1f]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-[#515154] mb-0.5">
+                        本地 Stable Diffusion WebUI 地址
+                      </label>
+                      <input
+                        type="text"
+                        value={settingsForm.sd_api_url || ""}
+                        onChange={(e) =>
+                          setSettingsForm((s) => ({
+                            ...s,
+                            sd_api_url: e.target.value,
+                          }))
+                        }
+                        placeholder="http://127.0.0.1:7860"
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-black/12 text-[12px] text-[#1d1d1f]"
+                      />
+                    </div>
+                  </div>
+                </details>
               </div>
 
               <div>

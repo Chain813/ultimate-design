@@ -21,11 +21,13 @@ import {
   RefreshCw,
   Save,
   Scale,
+  Settings,
   ShieldCheck,
   Sliders,
   Sparkles,
   Target,
   Trash2,
+  Upload,
   Users,
   Wand2,
 } from "lucide-react";
@@ -89,9 +91,11 @@ interface RenderGalleryItem {
   stylePreset: string;
   prompt: string;
   imageUrl?: string;
+  rawImageUrl?: string;
   outputPath?: string;
   createdAt: string;
   controlMode: string;
+  engineLabel?: string;
   far: number;
 }
 
@@ -122,8 +126,8 @@ const WB2_TABS: Array<{
   {
     key: "aigc",
     stageBadge: "阶段 15",
-    label: "GIS刚性骨架 ControlNet 空间AIGC工坊",
-    subtitle: "三维体块深度图约束、六大规划风格提示词润色与空间生形渲染",
+    label: "AI 规划效果图工坊",
+    subtitle: "三步极简出图 · 支持地块三维白模约束、上传现状图改造与云端免显卡生图",
   },
 ];
 
@@ -169,50 +173,50 @@ const STYLE_PRESETS = [
   {
     id: "historic_conservation",
     name: "历史街区修缮",
-    badge: "砖木肌理 · 坡屋顶天际线",
-    desc: "保留近代历史街区红砖灰瓦立面尺度，植入庭院式文创商业与慢行步道",
+    badge: "红砖灰瓦 · 坡屋顶街巷",
+    desc: "保留近代历史街区砖木立面尺度，首层植入庭院书店、非遗工坊与慢行步道",
     defaultPrompt:
-      "urban renewal of historic district, red brick heritage facade restoration, pedestrian courtyard, warm street lighting, human scale arcade, trees, architectural photography, 8k",
+      "保留近代历史街区红砖灰瓦坡屋顶建筑肌理，首层改造为通透木框玻璃的社区书店与文创咖啡外摆，街道铺设花岗岩透水步砖并种植银杏行道树，温暖午后阳光，写实建筑摄影质感",
   },
   {
     id: "vibrant_commercial",
     name: "现代商业活力街区",
-    badge: "首层通透界面 · 退台绿化",
-    desc: "连续首层商业外摆界面、二层空中连廊与高通透玻璃结合暖色石材",
+    badge: "首层外摆 · 退台绿植",
+    desc: "连续首层商业通透界面、二层慢行连廊与暖色石材结合玻璃幕墙",
     defaultPrompt:
-      "vibrant mixed-use commercial street, transparent ground floor retail, outdoor cafe seating, stepped green terrace, contemporary urban design, daylight, photorealistic",
+      "现代活力商业步行街区，首层高通透玻璃橱窗与咖啡外摆座椅，二层退台屋顶花园与慢行空中连廊，暖色红砖与深灰金属细部搭配，晴朗自然光影，高品质建筑表现图",
   },
   {
     id: "sponge_ecocorridor",
     name: "生态海绵绿轴",
-    badge: "雨水花园 · 透水慢行道",
-    desc: "结合蓝绿开敞空间与下沉式雨水花园，大幅提升街区绿视率与微气候舒适度",
+    badge: "雨水花园 · 林荫绿道",
+    desc: "结合下沉式雨水花园与连续骑行慢行道，显著提升街区绿视率与亲水性",
     defaultPrompt:
-      "sponge city ecological green corridor, bioswale rain garden, permeable paving bike lane, pocket park in high density neighborhood, lush canopy, sunny architectural render",
+      "生态海绵城市绿轴景观，下沉式生态雨水花园与木栈道，透水彩色慢行步道与骑行道并列，丰富的乡土乔灌木树阵提升绿视率，阳光明媚，真实城市景观摄影",
   },
   {
     id: "industrial_creative",
     name: "工业遗产文创园",
-    badge: "钢构桁架 · 新旧碰撞",
-    desc: "利用既有大跨度厂房与工业肌理改造为数字创意工坊、艺术展馆与市民广场",
+    badge: "红砖厂房 · 钢构焕新",
+    desc: "利用既有大跨度红砖厂房与钢桁架改造为创意展馆、创客空间与市民广场",
     defaultPrompt:
-      "adaptive reuse of industrial heritage, red brick and steel truss structure, cultural creative park, public plaza, contemporary glass insertion, architectural visualization",
+      "工业遗产老厂房适应性再生，保留红砖墙体与黑色钢结构桁架，局部嵌入超白玻璃体块作为艺术展厅与青年创客工坊，前场开敞市民活力广场，写实建筑表现",
   },
   {
     id: "tod_mixed_community",
     name: "混合TOD社区",
-    badge: "轨交微中心 · 立体慢行",
-    desc: "围绕轨道站点打造集约紧凑的社区公服综合体、全天候风雨连廊与立体公园",
+    badge: "站点微中心 · 风雨连廊",
+    desc: "围绕轨道站点打造紧凑复合的社区公服综合体、全天候风雨连廊与口袋公园",
     defaultPrompt:
-      "transit oriented development urban core, multi-level pedestrian skywalk, community center, vertical greenery, compact mixed-use buildings, high resolution architectural render",
+      "以公共交通为导向的混合TOD社区中心，多层立体风雨连廊串联地铁出入口与社区商业综合体，垂直绿化立面与下沉绿化广场，宜人街区尺度，高清建筑效果图",
   },
   {
     id: "winter_city_promenade",
     name: "寒地全季漫步街区",
-    badge: "挡风暖廊 · 冬日向阳庭院",
-    desc: "针对东北寒地气候优化南向日照开口、暖房骑楼与四季常绿乔灌木景观带",
+    badge: "阳光暖廊 · 四季常绿",
+    desc: "针对北方寒地气候优化南向向阳院落、玻璃暖房骑楼与常绿松柏景观带",
     defaultPrompt:
-      "winter city all-season pedestrian street, sunlit south-facing plaza, warm timber and glass winter gallery, pine trees, cozy urban microclimate design, realistic lighting",
+      "北方寒地全季友好漫步街区，南向采光充沛的防风内院广场，暖色木构与双层玻璃结合的阳光暖廊骑楼，搭配四季常绿樟子松与暖黄夜景地灯，温馨宜居写实光影",
   },
 ];
 
@@ -239,10 +243,12 @@ export const Workbench02View: React.FC = () => {
     activeProjectId,
     fusedPlots,
     lockedTargetPlot,
+    settingsOpen,
     setActiveSubTab,
     navigateToStage,
     lockTargetPlot,
     refreshJobs,
+    setSettingsOpen,
   } = useStudioStore();
 
   const currentTab: StudioSubTab = useMemo(() => {
@@ -499,8 +505,30 @@ export const Workbench02View: React.FC = () => {
   const isDraggingSwipeRef = useRef(false);
 
   // ============================================================================
-  // SUB-VIEW 4: Stage 15 (GIS 刚性骨架 ControlNet 空间 AIGC 工坊)
+  // SUB-VIEW 4: Stage 15 (AI 规划效果图工坊 — 三步极简交互)
   // ============================================================================
+  const [generationMode, setGenerationMode] = useState<
+    "gis_guided" | "photo_guided" | "text_only"
+  >("gis_guided");
+  const [aspectRatio, setAspectRatio] = useState<"16:9" | "4:3" | "1:1">("16:9");
+  const [imageSize, setImageSize] = useState<"1K" | "2K">("1K");
+  const [uploadedRefPath, setUploadedRefPath] = useState<string>("");
+  const [uploadedRefPreviewUrl, setUploadedRefPreviewUrl] = useState<string>("");
+  const [uploadingRef, setUploadingRef] = useState<boolean>(false);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const [providerStatus, setProviderStatus] = useState<{
+    effectiveProvider: string;
+    effectiveLabel: string;
+    geminiConfigured: boolean;
+    geminiModelLabel: string;
+  }>({
+    effectiveProvider: "offline",
+    effectiveLabel: "内置离线概念合成（配置 Gemini 密钥可开启云端写实效果图）",
+    geminiConfigured: false,
+    geminiModelLabel: "Gemini Nano Banana 2.1",
+  });
+  const [renderProgressMsg, setRenderProgressMsg] = useState<string>("");
+
   const [controlMode, setControlMode] = useState<"depth" | "canny" | "normal">("depth");
   const [depthPreviewUrl, setDepthPreviewUrl] = useState<string>("");
   const [depthPreviewLoading, setDepthPreviewLoading] = useState(false);
@@ -511,7 +539,7 @@ export const Workbench02View: React.FC = () => {
   }>({
     bldgCount: targetPlot.bldg_count || 42,
     maxHeightM: Math.round((targetPlot.avg_floor || 5.6) * 3.2 + 8),
-    viewAngle: "45° 轴测鸟瞰与人视双轨刚性骨架",
+    viewAngle: "西南向 45° 规划鸟瞰视角",
   });
 
   const [selectedPresetId, setSelectedPresetId] = useState<string>(
@@ -537,8 +565,9 @@ export const Workbench02View: React.FC = () => {
       title: `${targetPlot.name} · 历史街区修缮方案`,
       stylePreset: "历史街区修缮",
       prompt: STYLE_PRESETS[0].defaultPrompt,
-      createdAt: "预设基准渲染",
-      controlMode: "Depth 深度体块刚性约束",
+      createdAt: "预设示例",
+      controlMode: "地块三维体块约束",
+      engineLabel: "内置示范方案",
       far: targetPlot.far || 1.92,
     },
     {
@@ -546,8 +575,9 @@ export const Workbench02View: React.FC = () => {
       title: `${targetPlot.name} · 寒地全季漫步街区方案`,
       stylePreset: "寒地全季漫步街区",
       prompt: STYLE_PRESETS[5].defaultPrompt,
-      createdAt: "预设基准渲染",
-      controlMode: "Canny 建筑边缘约束",
+      createdAt: "预设示例",
+      controlMode: "建筑线稿边界约束",
+      engineLabel: "内置示范方案",
       far: 2.15,
     },
   ]);
@@ -609,31 +639,46 @@ export const Workbench02View: React.FC = () => {
       })
       .catch(() => {});
 
-    // Stage 15 config
+    // Stage 15 config & active provider status
     apiGet<any>("/api/v1/aigc/stage15/config")
       .then((res) => {
         if (!res) return;
+        if (res.image_provider_status) {
+          const ps = res.image_provider_status;
+          setProviderStatus({
+            effectiveProvider: ps.effective_provider || "offline",
+            effectiveLabel:
+              ps.effective_label || "内置离线概念合成",
+            geminiConfigured: Boolean(ps.gemini_configured),
+            geminiModelLabel: ps.gemini_model_label || "Gemini Nano Banana 2.1",
+          });
+        }
         if (res.depth_preview_url) {
           setDepthPreviewUrl(buildApiUrl(res.depth_preview_url, true));
         }
         if (Array.isArray(res.gallery) && res.gallery.length > 0) {
           setRenderGallery(
-            res.gallery.map((g: any, idx: number) => ({
-              id: g.id || `gal-${idx}`,
-              title: g.title || `${targetPlot.name} · 空间生形方案 #${idx + 1}`,
-              stylePreset: g.style_preset || g.stylePreset || "历史街区修缮",
-              prompt: g.prompt || "",
-              imageUrl: g.image_url ? buildApiUrl(g.image_url, true) : undefined,
-              outputPath: g.output_path || g.file_path || "",
-              createdAt: g.created_at || "刚生成",
-              controlMode: g.control_mode || "Depth 刚性骨架",
-              far: g.far || targetPlot.far || 2.1,
-            }))
+            res.gallery.map((g: any, idx: number) => {
+              const rawUrl = g.image_url || g.url || "";
+              return {
+                id: g.id || `gal-${idx}`,
+                title: g.title || `${targetPlot.name} · 规划效果图 #${idx + 1}`,
+                stylePreset: g.style_preset || g.stylePreset || "历史街区修缮",
+                prompt: g.prompt || "",
+                rawImageUrl: rawUrl,
+                imageUrl: rawUrl ? buildApiUrl(rawUrl, true) : undefined,
+                outputPath: g.output_path || g.file_path || "",
+                createdAt: g.created_at || "刚生成",
+                controlMode: g.control_mode || "地块三维白模约束",
+                engineLabel: g.engine_label || "内置离线概念合成",
+                far: g.far || targetPlot.far || 2.1,
+              };
+            })
           );
         }
       })
       .catch(() => {});
-  }, [activeProjectId, targetPlot.name, targetPlot.far]);
+  }, [activeProjectId, targetPlot.name, targetPlot.far, settingsOpen]);
 
   // ============================================================================
   // ECharts 5: Stage 07 Dynamic Consensus Radar
@@ -1122,76 +1167,214 @@ export const Workbench02View: React.FC = () => {
         raw_prompt: aigcPrompt,
         far: targetPlot.far,
       });
-      if (res?.polished_prompt || res?.prompt) {
+      if (providerStatus.effectiveProvider === "sd_webui" && (res?.polished_prompt || res?.prompt)) {
         setAigcPrompt(String(res.polished_prompt || res.prompt));
-      } else {
-        setAigcPrompt(
-          `${preset.defaultPrompt}, strict height limit ${stage10Redlines.height_limit_m}m, FAR ${sandboxFar.toFixed(
-            2
-          )}, target green view index 30%, Changchun urban renewal masterplan, ultra detailed architectural visualization`
-        );
+      } else if (res?.prompt_zh) {
+        setAigcPrompt(String(res.prompt_zh));
+      } else if (res?.polished_prompt || res?.prompt) {
+        setAigcPrompt(String(res.polished_prompt || res.prompt));
       }
       if (res?.negative_prompt) {
         setAigcNegativePrompt(String(res.negative_prompt));
       }
-      setAigcFeedback("已结合靶向地块控规限高与风貌导则完成建筑规划提示词润色");
+      setAigcFeedback("已自动补充当前地块的控规限高、容积率与绿地率要求！");
     } catch (_err) {
       setAigcPrompt(
-        `${preset.defaultPrompt}, height limit ${stage10Redlines.height_limit_m}m, FAR ${sandboxFar.toFixed(
+        `${aigcPrompt}（控规约束：建筑限高≤${stage10Redlines.height_limit_m}m，容积率≤${sandboxFar.toFixed(
           2
-        )}, green view index > 28%, professional architectural photography, 8k`
+        )}，目标绿视率≥28%）`
       );
-      setAigcFeedback("已注入靶向地块控规指标完成建筑规划提示词专业润色");
+      setAigcFeedback("已注入当前地块控规限高与绿视率指标！");
     } finally {
       setPolishingPrompt(false);
     }
   };
 
+  const handleUploadReferencePhoto = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadingRef(true);
+    setAigcFeedback(null);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(new Error("读取本地图片失败"));
+        reader.readAsDataURL(file);
+      });
+      const res = await apiPost<any>("/api/v1/aigc/stage15/upload-reference", {
+        filename: file.name,
+        data_base64: dataUrl,
+      });
+      if (res?.file_path && res?.image_url) {
+        setUploadedRefPath(String(res.file_path));
+        setUploadedRefPreviewUrl(buildApiUrl(String(res.image_url), true));
+        setGenerationMode("photo_guided");
+        setAigcFeedback(`已载入现状照片「${file.name}」，点击右侧生成即可查看改造后实景效果！`);
+      }
+    } catch (err: any) {
+      setAigcFeedback(`上传现状图失败：${err?.message || String(err)}`);
+    } finally {
+      setUploadingRef(false);
+      e.target.value = "";
+    }
+  };
+
+  const handleApplyToBeforeAfter = async (item: RenderGalleryItem) => {
+    const targetUrl = item.rawImageUrl || item.imageUrl;
+    if (!targetUrl) return;
+    try {
+      const payload: Record<string, any> = {
+        plot_name: targetPlot.name,
+        after_url: item.rawImageUrl || targetUrl,
+      };
+      if (uploadedRefPreviewUrl) {
+        payload.before_url = uploadedRefPreviewUrl;
+      }
+      await apiPost("/api/v1/aigc/stage10/before-after", payload);
+      setAfterImageUrl(item.imageUrl || buildApiUrl(targetUrl, true));
+      if (uploadedRefPreviewUrl) {
+        setBeforeImageUrl(uploadedRefPreviewUrl);
+      }
+      setAigcFeedback(
+        "已将该效果图设为「阶段 10 · 改造前后卷帘对比」的更新后方案！您可点击上方【阶段 10】标签拖动卷帘查看对比。"
+      );
+    } catch (_err) {
+      if (item.imageUrl) {
+        setAfterImageUrl(item.imageUrl);
+      }
+      setAigcFeedback("已同步至「阶段 10 · 改造前后卷帘对比」画面！");
+    }
+  };
+
   const handleDispatchControlNetRender = async () => {
     setRenderingAigc(true);
+    setRenderProgressMsg("正在提交生图任务...");
     setAigcFeedback(null);
     const preset =
       STYLE_PRESETS.find((p) => p.id === selectedPresetId) || STYLE_PRESETS[0];
+    const dims =
+      aspectRatio === "16:9"
+        ? { width: 1024, height: 576 }
+        : aspectRatio === "4:3"
+        ? { width: 1024, height: 768 }
+        : { width: 896, height: 896 };
+
     try {
       const res = await apiPost<any>("/api/v1/aigc/stage15/render", {
         target_plot_id: targetPlot.plot_id,
         target_plot_name: targetPlot.name,
         style_preset: preset.name,
+        provider: "auto",
+        generation_mode: generationMode,
+        aspect_ratio: aspectRatio,
+        image_size: imageSize,
+        base_image_path:
+          generationMode === "photo_guided" && uploadedRefPath
+            ? uploadedRefPath
+            : undefined,
         control_mode: controlMode,
         prompt: aigcPrompt,
         negative_prompt: aigcNegativePrompt,
         denoising_strength: denoisingStrength,
         controlnet_weight: controlNetWeight,
         steps: sampleSteps,
+        width: dims.width,
+        height: dims.height,
         seed: renderSeed,
       });
 
-      const newItem: RenderGalleryItem = {
-        id: res?.job_id || `render-${Date.now()}`,
-        title: `${targetPlot.name} · ${preset.name}`,
-        stylePreset: preset.name,
-        prompt: aigcPrompt,
-        imageUrl: res?.image_url ? buildApiUrl(res.image_url, true) : undefined,
-        outputPath: res?.output_path || res?.artifact_path || "",
-        createdAt: new Date().toLocaleTimeString("zh-CN", {
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-        controlMode:
-          controlMode === "depth"
-            ? "Depth 深度体块刚性约束"
-            : controlMode === "canny"
-            ? "Canny 建筑边缘约束"
-            : "Normal 法线体量控制",
-        far: sandboxFar,
-      };
-      setRenderGallery((prev) => [newItem, ...prev]);
-      await refreshJobs();
-      setAigcFeedback(
-        res?.job_id
-          ? `ControlNet 空间生形渲染作业已派发（任务编号: ${res.job_id}），成果画廊已更新`
-          : "ControlNet 空间生形渲染已完成并加入成果画廊"
-      );
+      const rawImgUrl = String(res?.image_url || "");
+      const modeText =
+        generationMode === "photo_guided"
+          ? "现状照片微更新改造"
+          : generationMode === "text_only"
+          ? "纯文字灵感探索"
+          : "地块三维白模空间约束";
+
+      if (res?.job_id) {
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = (ev?: any) => {
+            if (settled) return;
+            settled = true;
+            const jobRes = ev?.result || {};
+            const finalRawUrl = String(jobRes.image_url || rawImgUrl);
+            const cacheBusted = finalRawUrl
+              ? `${buildApiUrl(finalRawUrl, true)}&v=${Date.now()}`
+              : undefined;
+            const engineBadge = String(
+              jobRes.engine_label || providerStatus.effectiveLabel.split("（")[0]
+            );
+            const fallbackReason = String(jobRes.fallback_reason || "");
+
+            const newItem: RenderGalleryItem = {
+              id: `${res.job_id}-${Date.now()}`,
+              title: `${targetPlot.name} · ${preset.name}`,
+              stylePreset: preset.name,
+              prompt: aigcPrompt,
+              rawImageUrl: finalRawUrl,
+              imageUrl: cacheBusted,
+              outputPath: jobRes.output_path || res?.output_path || "",
+              createdAt: new Date().toLocaleTimeString("zh-CN", {
+                hour: "2-digit",
+                minute: "2-digit",
+              }),
+              controlMode: modeText,
+              engineLabel: engineBadge,
+              far: sandboxFar,
+            };
+            setRenderGallery((prev) => [newItem, ...prev]);
+            if (fallbackReason) {
+              setAigcFeedback(
+                `提示：云端接口暂未连通（${fallbackReason}），已自动为您切换内置离线合成出图。`
+              );
+            } else {
+              setAigcFeedback(
+                `🎉 效果图已生成完毕（引擎：${engineBadge}），已加入下方成果画廊！`
+              );
+            }
+            resolve();
+          };
+
+          streamSSE(
+            `/api/v1/system/jobs/${encodeURIComponent(res.job_id)}/stream`,
+            null,
+            (ev) => {
+              if (ev?.message) {
+                setRenderProgressMsg(String(ev.message));
+              }
+              if (ev?.status === "succeeded" || ev?.status === "failed") {
+                finish(ev);
+              }
+            },
+            () => finish(),
+            () => finish()
+          );
+        });
+        await refreshJobs();
+      } else {
+        const newItem: RenderGalleryItem = {
+          id: `render-${Date.now()}`,
+          title: `${targetPlot.name} · ${preset.name}`,
+          stylePreset: preset.name,
+          prompt: aigcPrompt,
+          rawImageUrl: rawImgUrl,
+          imageUrl: rawImgUrl ? `${buildApiUrl(rawImgUrl, true)}&v=${Date.now()}` : undefined,
+          outputPath: res?.output_path || "",
+          createdAt: new Date().toLocaleTimeString("zh-CN", {
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+          controlMode: modeText,
+          engineLabel: providerStatus.effectiveLabel.split("（")[0],
+          far: sandboxFar,
+        };
+        setRenderGallery((prev) => [newItem, ...prev]);
+        setAigcFeedback("效果图已生成完毕并加入下方成果画廊！");
+      }
     } catch (_err) {
       const fallbackItem: RenderGalleryItem = {
         id: `local-render-${Date.now()}`,
@@ -1202,16 +1385,15 @@ export const Workbench02View: React.FC = () => {
           hour: "2-digit",
           minute: "2-digit",
         }),
-        controlMode:
-          controlMode === "depth"
-            ? "Depth 深度体块刚性约束"
-            : "Canny 建筑边缘约束",
+        controlMode: "地块三维体块约束",
+        engineLabel: "内置离线概念合成",
         far: sandboxFar,
       };
       setRenderGallery((prev) => [fallbackItem, ...prev]);
-      setAigcFeedback("已完成本地 GIS 刚性骨架方案合成并更新至渲染成果画廊");
+      setAigcFeedback("已完成本地规划概念方案合成并更新至成果画廊");
     } finally {
       setRenderingAigc(false);
+      setRenderProgressMsg("");
     }
   };
 
@@ -1241,7 +1423,7 @@ export const Workbench02View: React.FC = () => {
                 </span>
               </div>
               <p className="text-[12px] text-[#515154] mt-1">
-                工作台 02 的三主体博弈权重、用地平衡容量沙盘、卷帘改造对比及 ControlNet 空间生形均实时锚定该靶向地块的 DuckDB 空间诊断指标。
+                工作台 02 的三主体博弈权重、用地平衡容量沙盘、卷帘改造对比及 AI 规划效果图工坊均实时锚定该靶向地块的 DuckDB 空间诊断指标。
               </p>
             </div>
           </div>
@@ -2632,63 +2814,90 @@ export const Workbench02View: React.FC = () => {
       )}
 
       {/* ========================================================================
-          SUB-VIEW 4: "aigc" (Stage 15 — GIS 刚性骨架 ControlNet 空间 AIGC 工坊)
+          SUB-VIEW 4: "aigc" (Stage 15 — AI 规划效果图工坊：极简三步交互)
       ======================================================================== */}
       {currentTab === "aigc" && (
         <div className="space-y-4">
+          {/* Top One-Glance Active Engine Bar */}
+          <div className="ud-card px-4 py-3 flex flex-wrap items-center justify-between gap-3 bg-white border border-black/8">
+            <div className="flex items-center gap-2.5">
+              <span
+                className={`w-2.5 h-2.5 rounded-full ${
+                  providerStatus.effectiveProvider === "gemini" ||
+                  providerStatus.effectiveProvider === "sd_webui"
+                    ? "bg-[#10b981]"
+                    : "bg-[#0071e3]"
+                }`}
+              />
+              <div className="text-[13px] font-bold text-[#1d1d1f]">
+                当前生图引擎：{providerStatus.effectiveLabel}
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="open-aigc-settings-btn"
+              onClick={() => setSettingsOpen(true)}
+              className="px-3 py-1.5 rounded-xl bg-[#0071e3]/10 hover:bg-[#0071e3]/18 text-[#0071e3] text-[12px] font-semibold flex items-center gap-1.5"
+            >
+              <Settings className="w-3.5 h-3.5" />
+              <span>
+                {providerStatus.geminiConfigured
+                  ? "切换画质档位 / 修改设置"
+                  : "填入 Gemini 密钥开启云端写实生图"}
+              </span>
+            </button>
+          </div>
+
           {aigcFeedback && (
-            <div className="px-4 py-2.5 rounded-2xl bg-[#0071e3]/10 border border-[#0071e3]/25 text-[12.5px] font-semibold text-[#0071e3] flex items-center justify-between">
+            <div className="px-4 py-2.5 rounded-2xl bg-[#0071e3]/10 border border-[#0071e3]/25 text-[12.5px] font-semibold text-[#0071e3] flex items-center justify-between gap-3">
               <span>{aigcFeedback}</span>
-              <button
-                type="button"
-                onClick={() => setAigcFeedback(null)}
-                className="text-[11px] underline"
-              >
-                收起
-              </button>
+              <div className="flex items-center gap-3 shrink-0">
+                {aigcFeedback.includes("阶段 10") && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveSubTab("detail")}
+                    className="px-2.5 py-1 rounded-lg bg-[#0071e3] text-white text-[11px] font-bold"
+                  >
+                    去查看卷帘对比 →
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setAigcFeedback(null)}
+                  className="text-[11px] underline"
+                >
+                  收起
+                </button>
+              </div>
             </div>
           )}
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-            {/* Step 1 (4 cols): GIS Rigid Skeleton & ControlNet Conditioning Preview */}
+            {/* Step 1 (4 cols): Choose Spatial Base Mode */}
             <div className="lg:col-span-4 ud-card p-4 space-y-3.5">
-              <div className="flex items-center justify-between pb-2 border-b border-black/8">
-                <div>
-                  <span className="px-2 py-0.5 rounded-full bg-[#0071e3]/10 text-[#0071e3] text-[10.5px] font-bold">
-                    步骤 01 · GIS 刚性骨架
-                  </span>
-                  <h3 className="text-[14px] font-bold text-[#1d1d1f] mt-0.5">
-                    三维白模深度图 / 线稿约束提取
-                  </h3>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleGenerateDepthPreview}
-                  disabled={depthPreviewLoading}
-                  className="px-3 py-1.5 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-[11.5px] font-semibold flex items-center gap-1"
-                >
-                  {depthPreviewLoading ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <RefreshCw className="w-3.5 h-3.5" />
-                  )}
-                  <span>提取 GIS 骨架</span>
-                </button>
+              <div className="pb-2 border-b border-black/8">
+                <span className="px-2 py-0.5 rounded-full bg-[#0071e3]/10 text-[#0071e3] text-[10.5px] font-bold">
+                  第 1 步 · 选底图方式
+                </span>
+                <h3 className="text-[14px] font-bold text-[#1d1d1f] mt-0.5">
+                  如何控制建筑体量与街道透视？
+                </h3>
               </div>
 
-              {/* ControlNet Mode Switcher */}
+              {/* 3 Beginner-Friendly Mode Tabs */}
               <div className="grid grid-cols-3 gap-1.5 bg-[#f5f5f7] p-1 rounded-xl border border-black/6">
                 {[
-                  { key: "depth", label: "Depth 深度场" },
-                  { key: "canny", label: "Canny 线稿" },
-                  { key: "normal", label: "Normal 法线" },
+                  { key: "gis_guided", label: "🗺️ 按地块白模" },
+                  { key: "photo_guided", label: "📷 传照片改造" },
+                  { key: "text_only", label: "💡 纯文字生图" },
                 ].map((m) => (
                   <button
                     key={m.key}
                     type="button"
-                    onClick={() => setControlMode(m.key as any)}
-                    className={`py-1.5 rounded-lg text-[11.5px] font-semibold transition-all ${
-                      controlMode === m.key
+                    data-testid={`aigc-mode-${m.key}`}
+                    onClick={() => setGenerationMode(m.key as any)}
+                    className={`py-2 px-1 rounded-lg text-[11.5px] font-bold transition-all ${
+                      generationMode === m.key
                         ? "bg-white text-[#0071e3] shadow-2xs"
                         : "text-[#515154] hover:text-[#1d1d1f]"
                     }`}
@@ -2698,105 +2907,189 @@ export const Workbench02View: React.FC = () => {
                 ))}
               </div>
 
-              {/* Conditioning Preview Canvas */}
-              <div className="relative h-[230px] rounded-2xl overflow-hidden border border-black/12 bg-[#1d1d1f] flex items-center justify-center">
-                {depthPreviewUrl ? (
-                  <img
-                    src={depthPreviewUrl}
-                    alt="GIS ControlNet Conditioning"
-                    className="w-full h-full object-cover"
-                  />
-                ) : (
-                  <svg
-                    viewBox="0 0 400 230"
-                    className="w-full h-full"
-                    preserveAspectRatio="none"
+              {/* Hidden file input for streetview / site photo upload */}
+              <input
+                ref={photoInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                onChange={handleUploadReferencePhoto}
+                className="hidden"
+              />
+
+              {generationMode === "gis_guided" && (
+                <>
+                  <div className="relative h-[220px] rounded-2xl overflow-hidden border border-black/12 bg-[#1d1d1f] flex items-center justify-center">
+                    {depthPreviewUrl ? (
+                      <img
+                        src={depthPreviewUrl}
+                        alt="地块三维白模底图"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <svg
+                        viewBox="0 0 400 230"
+                        className="w-full h-full"
+                        preserveAspectRatio="none"
+                      >
+                        <defs>
+                          <linearGradient id="depthGrad" x1="0" y1="0" x2="1" y2="1">
+                            <stop offset="0%" stopColor="#1e293b" />
+                            <stop offset="100%" stopColor="#0f172a" />
+                          </linearGradient>
+                        </defs>
+                        <rect width="400" height="230" fill="url(#depthGrad)" />
+                        <g
+                          stroke={controlMode === "canny" ? "#38bdf8" : "#e2e8f0"}
+                          strokeWidth="1.5"
+                          fill={
+                            controlMode === "canny"
+                              ? "none"
+                              : "rgba(255,255,255,0.16)"
+                          }
+                        >
+                          <polygon points="50,150 120,120 175,145 105,175" />
+                          <polygon points="50,150 50,95 105,120 105,175" />
+                          <polygon points="105,175 105,120 175,90 175,145" />
+                          <polygon points="195,135 275,100 340,130 260,165" />
+                          <polygon points="195,135 195,65 260,95 260,165" />
+                          <polygon points="260,165 260,95 340,60 340,130" />
+                        </g>
+                        <line
+                          x1="20"
+                          y1="205"
+                          x2="380"
+                          y2="75"
+                          stroke="#10b981"
+                          strokeWidth="2.5"
+                          strokeDasharray="6 4"
+                        />
+                        <text
+                          x="18"
+                          y="26"
+                          fill="#f8fafc"
+                          fontSize="11.5"
+                          fontWeight="bold"
+                        >
+                          地块三维体块参考 ({targetPlot.name})
+                        </text>
+                      </svg>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-[11.5px]">
+                      <button
+                        type="button"
+                        onClick={() => setControlMode("depth")}
+                        className={`px-2.5 py-1 rounded-lg font-semibold ${
+                          controlMode !== "canny"
+                            ? "bg-[#0071e3]/12 text-[#0071e3]"
+                            : "bg-[#f5f5f7] text-[#515154]"
+                        }`}
+                      >
+                        三维白模体块
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setControlMode("canny")}
+                        className={`px-2.5 py-1 rounded-lg font-semibold ${
+                          controlMode === "canny"
+                            ? "bg-[#0071e3]/12 text-[#0071e3]"
+                            : "bg-[#f5f5f7] text-[#515154]"
+                        }`}
+                      >
+                        建筑边界线稿
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleGenerateDepthPreview}
+                      disabled={depthPreviewLoading}
+                      className="px-3 py-1.5 rounded-xl bg-[#f5f5f7] hover:bg-black/8 text-[#1d1d1f] text-[11.5px] font-semibold flex items-center gap-1"
+                    >
+                      {depthPreviewLoading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      )}
+                      <span>刷新地块底图</span>
+                    </button>
+                  </div>
+
+                  <div className="p-2.5 rounded-xl bg-[#f5f5f7] border border-black/6 text-[11.5px] text-[#515154]">
+                    ✨ 推荐模式：自动提取当前地块的{" "}
+                    <strong className="text-[#1d1d1f]">{depthMeta.bldgCount} 栋建筑</strong>{" "}
+                    与红线（限高 ≤ {stage10Redlines.height_limit_m}m），让 AI 按真实街廓生成效果图。
+                  </div>
+                </>
+              )}
+
+              {generationMode === "photo_guided" && (
+                <div className="space-y-3">
+                  <div
+                    onClick={() => photoInputRef.current?.click()}
+                    className="relative h-[220px] rounded-2xl overflow-hidden border-2 border-dashed border-[#0071e3]/40 hover:border-[#0071e3] bg-[#f5f5f7] flex flex-col items-center justify-center cursor-pointer transition-colors"
                   >
-                    <defs>
-                      <linearGradient id="depthGrad" x1="0" y1="0" x2="1" y2="1">
-                        <stop offset="0%" stopColor="#1e293b" />
-                        <stop offset="100%" stopColor="#0f172a" />
-                      </linearGradient>
-                    </defs>
-                    <rect width="400" height="230" fill="url(#depthGrad)" />
-                    {/* 3D Axonometric GIS Massing Wireframe */}
-                    <g
-                      stroke={
-                        controlMode === "canny"
-                          ? "#38bdf8"
-                          : controlMode === "normal"
-                          ? "#a78bfa"
-                          : "#e2e8f0"
-                      }
-                      strokeWidth="1.5"
-                      fill={
-                        controlMode === "canny"
-                          ? "none"
-                          : "rgba(255,255,255,0.16)"
-                      }
-                    >
-                      <polygon points="50,150 120,120 175,145 105,175" />
-                      <polygon points="50,150 50,95 105,120 105,175" />
-                      <polygon points="105,175 105,120 175,90 175,145" />
+                    {uploadedRefPreviewUrl ? (
+                      <img
+                        src={uploadedRefPreviewUrl}
+                        alt="已上传现状照片"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <div className="p-5 text-center space-y-2">
+                        <Upload className="w-8 h-8 text-[#0071e3] mx-auto" />
+                        <div className="text-[13px] font-bold text-[#1d1d1f]">
+                          点击选择一张现场街景或手机实拍图
+                        </div>
+                        <div className="text-[11px] text-[#515154]">
+                          支持 JPG / PNG · 保留原街道透视，一键生成微更新改造后实景
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => photoInputRef.current?.click()}
+                    disabled={uploadingRef}
+                    className="w-full py-2 rounded-xl bg-[#0071e3]/10 hover:bg-[#0071e3]/18 text-[#0071e3] text-[12px] font-semibold flex items-center justify-center gap-1.5"
+                  >
+                    {uploadingRef ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Upload className="w-4 h-4" />
+                    )}
+                    <span>
+                      {uploadedRefPreviewUrl ? "更换现状参考照片" : "选择本地照片上传"}
+                    </span>
+                  </button>
+                </div>
+              )}
 
-                      <polygon points="195,135 275,100 340,130 260,165" />
-                      <polygon points="195,135 195,65 260,95 260,165" />
-                      <polygon points="260,165 260,95 340,60 340,130" />
-                    </g>
-                    {/* Street Redline Axis */}
-                    <line
-                      x1="20"
-                      y1="205"
-                      x2="380"
-                      y2="75"
-                      stroke="#10b981"
-                      strokeWidth="2.5"
-                      strokeDasharray="6 4"
-                    />
-                    <text
-                      x="18"
-                      y="26"
-                      fill="#f8fafc"
-                      fontSize="11.5"
-                      fontWeight="bold"
-                    >
-                      GIS 刚性体块边界 ({targetPlot.plot_id}) · 严锁退界与高度
-                    </text>
-                  </svg>
-                )}
-              </div>
-
-              <div className="p-3 rounded-xl bg-[#f5f5f7] border border-black/8 space-y-1 text-[11.5px]">
-                <div className="flex justify-between">
-                  <span className="text-[#515154]">提取建筑基底矢量化体块：</span>
-                  <span className="font-bold text-[#1d1d1f]">
-                    {depthMeta.bldgCount} 栋
-                  </span>
+              {generationMode === "text_only" && (
+                <div className="h-[268px] rounded-2xl bg-gradient-to-br from-[#eff6ff] via-[#f5f3ff] to-[#ecfdf5] border border-black/8 p-5 flex flex-col justify-center space-y-2.5">
+                  <div className="w-10 h-10 rounded-2xl bg-white shadow-2xs flex items-center justify-center text-[#0071e3]">
+                    <Sparkles className="w-5 h-5" />
+                  </div>
+                  <div className="text-[14px] font-bold text-[#1d1d1f]">
+                    纯文字概念意向探索模式
+                  </div>
+                  <p className="text-[12px] text-[#515154] leading-relaxed">
+                    不受现状建筑轮廓限制，只需在中间选择规划风貌或用中文描述空间设想（如“滨水雨水花园慢行绿道”、“红砖骑楼文创市集”），即可快速生成多组前期概念意向图。
+                  </p>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-[#515154]">控规最高天际线包络：</span>
-                  <span className="font-bold text-[#0071e3]">
-                    ≤ {stage10Redlines.height_limit_m} m
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-[#515154]">透视相机锁定模式：</span>
-                  <span className="font-semibold text-[#1d1d1f]">
-                    {depthMeta.viewAngle}
-                  </span>
-                </div>
-              </div>
+              )}
             </div>
 
-            {/* Step 2 (4 cols): 6 Planning Style Presets & Prompt Polisher */}
+            {/* Step 2 (4 cols): 6 Planning Style Presets & Plain-Chinese Description */}
             <div className="lg:col-span-4 ud-card p-4 space-y-3.5">
               <div className="flex items-center justify-between pb-2 border-b border-black/8">
                 <div>
                   <span className="px-2 py-0.5 rounded-full bg-[#8b5cf6]/15 text-[#5b21b6] text-[10.5px] font-bold">
-                    步骤 02 · 六大规划风格
+                    第 2 步 · 选风貌与描述
                   </span>
                   <h3 className="text-[14px] font-bold text-[#1d1d1f] mt-0.5">
-                    风貌预设选择与 AI 规划提示词润色
+                    点选更新风格，直接用中文改描述
                   </h3>
                 </div>
                 <button
@@ -2810,7 +3103,7 @@ export const Workbench02View: React.FC = () => {
                   ) : (
                     <Wand2 className="w-3.5 h-3.5" />
                   )}
-                  <span>AI 建筑规划提示词润色</span>
+                  <span>AI 补充控规指标</span>
                 </button>
               </div>
 
@@ -2848,128 +3141,185 @@ export const Workbench02View: React.FC = () => {
 
               <div>
                 <label className="block text-[11.5px] font-bold text-[#1d1d1f] mb-1">
-                  正向规划生形提示词 (Prompt)
+                  画面效果描述（可直接输入中文，比如材质、业态、绿化与天气）
                 </label>
                 <textarea
                   value={aigcPrompt}
                   onChange={(e) => setAigcPrompt(e.target.value)}
                   rows={4}
+                  placeholder="例如：保留历史红砖坡屋顶建筑，首层改为社区咖啡馆与花店，街道两侧增加银杏树与林荫步道..."
                   className="w-full p-2.5 rounded-xl bg-[#f5f5f7] border border-black/10 text-[12px] text-[#1d1d1f] focus:outline-none focus:border-[#0071e3]"
                 />
               </div>
 
-              <div>
-                <label className="block text-[11px] font-semibold text-[#515154] mb-1">
-                  负向防失真约束词 (Negative Prompt · 严禁违章加建与透视畸变)
-                </label>
-                <input
-                  type="text"
-                  value={aigcNegativePrompt}
-                  onChange={(e) => setAigcNegativePrompt(e.target.value)}
-                  className="w-full px-2.5 py-1.5 rounded-xl bg-[#f5f5f7] border border-black/10 text-[11.5px] text-[#515154]"
-                />
-              </div>
+              <details className="text-[11.5px] text-[#515154]">
+                <summary className="cursor-pointer font-semibold hover:text-[#1d1d1f] select-none">
+                  高级微调参数（负向防失真词 / 本地 SD 参数，默认无需修改）
+                </summary>
+                <div className="mt-2 space-y-2 p-2.5 rounded-xl bg-[#f5f5f7] border border-black/8">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-[#515154] mb-0.5">
+                      负向约束词 (Negative Prompt)
+                    </label>
+                    <input
+                      type="text"
+                      value={aigcNegativePrompt}
+                      onChange={(e) => setAigcNegativePrompt(e.target.value)}
+                      className="w-full px-2 py-1 rounded-lg bg-white border border-black/10 text-[11px] text-[#515154]"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <span className="text-[10.5px]">本地 SD 重绘幅度：{denoisingStrength.toFixed(2)}</span>
+                      <input
+                        type="range"
+                        min={0.25}
+                        max={0.85}
+                        step={0.01}
+                        value={denoisingStrength}
+                        onChange={(e) => setDenoisingStrength(Number(e.target.value))}
+                        className="w-full accent-[#0071e3]"
+                      />
+                    </div>
+                    <div>
+                      <span className="text-[10.5px]">本地 SD 骨架权重：{controlNetWeight.toFixed(2)}</span>
+                      <input
+                        type="range"
+                        min={0.5}
+                        max={1.8}
+                        step={0.05}
+                        value={controlNetWeight}
+                        onChange={(e) => setControlNetWeight(Number(e.target.value))}
+                        className="w-full accent-[#10b981]"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="number"
+                      min={15}
+                      max={60}
+                      value={sampleSteps}
+                      onChange={(e) => setSampleSteps(Number(e.target.value) || 28)}
+                      placeholder="采样步数"
+                      className="px-2 py-1 rounded-lg bg-white border border-black/10 text-[11px]"
+                    />
+                    <input
+                      type="number"
+                      value={renderSeed}
+                      onChange={(e) => setRenderSeed(Number(e.target.value) || 20260701)}
+                      placeholder="随机种子"
+                      className="px-2 py-1 rounded-lg bg-white border border-black/10 text-[11px] font-mono"
+                    />
+                  </div>
+                </div>
+              </details>
             </div>
 
-            {/* Step 3 (4 cols): ControlNet Parameters & Render Dispatch */}
+            {/* Step 3 (4 cols): Aspect Ratio, Clarity & One-Click Generate */}
             <div className="lg:col-span-4 ud-card p-4 flex flex-col justify-between space-y-4">
-              <div className="space-y-3.5">
+              <div className="space-y-4">
                 <div className="pb-2 border-b border-black/8">
                   <span className="px-2 py-0.5 rounded-full bg-[#10b981]/15 text-[#065f46] text-[10.5px] font-bold">
-                    步骤 03 · 参数与生形渲染
+                    第 3 步 · 选画幅并生成
                   </span>
                   <h3 className="text-[14px] font-bold text-[#1d1d1f] mt-0.5">
-                    ControlNet 刚性权重与异步渲染派发
+                    选择展板图幅比例，一键出图
                   </h3>
                 </div>
 
                 <div className="space-y-3 bg-[#f5f5f7] p-3.5 rounded-2xl border border-black/8">
                   <div>
-                    <div className="flex justify-between text-[12px] font-semibold">
-                      <span>重绘幅度 (Denoising Strength)</span>
-                      <span className="text-[#0071e3] font-bold">
-                        {denoisingStrength.toFixed(2)}
-                      </span>
+                    <label className="block text-[12px] font-bold text-[#1d1d1f] mb-1.5">
+                      图面比例（适配课程展板与汇报 PPT）
+                    </label>
+                    <div className="grid grid-cols-3 gap-2">
+                      {[
+                        { key: "16:9", title: "16 : 9", sub: "横版展板/PPT" },
+                        { key: "4:3", title: "4 : 3", sub: "文本标准插图" },
+                        { key: "1:1", title: "1 : 1", sub: "方形节点小品" },
+                      ].map((item) => (
+                        <button
+                          key={item.key}
+                          type="button"
+                          onClick={() => setAspectRatio(item.key as any)}
+                          className={`p-2 rounded-xl border text-center transition-all ${
+                            aspectRatio === item.key
+                              ? "bg-white border-[#0071e3] text-[#0071e3] shadow-2xs"
+                              : "bg-white/60 border-black/8 text-[#515154] hover:text-[#1d1d1f]"
+                          }`}
+                        >
+                          <div className="text-[12.5px] font-bold">{item.title}</div>
+                          <div className="text-[10px] mt-0.5">{item.sub}</div>
+                        </button>
+                      ))}
                     </div>
-                    <input
-                      type="range"
-                      min={0.25}
-                      max={0.85}
-                      step={0.01}
-                      value={denoisingStrength}
-                      onChange={(e) =>
-                        setDenoisingStrength(Number(e.target.value))
-                      }
-                      className="w-full mt-1 accent-[#0071e3]"
-                    />
                   </div>
 
                   <div>
-                    <div className="flex justify-between text-[12px] font-semibold">
-                      <span>ControlNet GIS 骨架锁死权重</span>
-                      <span className="text-[#10b981] font-bold">
-                        {controlNetWeight.toFixed(2)}
-                      </span>
+                    <label className="block text-[12px] font-bold text-[#1d1d1f] mb-1.5">
+                      输出清晰度
+                    </label>
+                    <div className="grid grid-cols-2 gap-2">
+                      {[
+                        { key: "1K", title: "标准高清 (1K)", sub: "日常推演 · 速度最快" },
+                        { key: "2K", title: "展板超清 (2K)", sub: "最终排版 · 细节更丰富" },
+                      ].map((sz) => (
+                        <button
+                          key={sz.key}
+                          type="button"
+                          onClick={() => setImageSize(sz.key as any)}
+                          className={`p-2 rounded-xl border text-left transition-all ${
+                            imageSize === sz.key
+                              ? "bg-white border-[#0071e3] text-[#0071e3] shadow-2xs"
+                              : "bg-white/60 border-black/8 text-[#515154] hover:text-[#1d1d1f]"
+                          }`}
+                        >
+                          <div className="text-[12px] font-bold">{sz.title}</div>
+                          <div className="text-[10px] mt-0.5">{sz.sub}</div>
+                        </button>
+                      ))}
                     </div>
-                    <input
-                      type="range"
-                      min={0.5}
-                      max={1.8}
-                      step={0.05}
-                      value={controlNetWeight}
-                      onChange={(e) =>
-                        setControlNetWeight(Number(e.target.value))
-                      }
-                      className="w-full mt-1 accent-[#10b981]"
-                    />
                   </div>
+                </div>
 
-                  <div className="grid grid-cols-2 gap-2.5 pt-1">
-                    <div>
-                      <label className="block text-[11px] font-semibold text-[#515154] mb-1">
-                        采样步数 (Steps)
-                      </label>
-                      <input
-                        type="number"
-                        min={15}
-                        max={60}
-                        value={sampleSteps}
-                        onChange={(e) =>
-                          setSampleSteps(Number(e.target.value) || 28)
-                        }
-                        className="w-full px-2.5 py-1.5 rounded-xl bg-white border border-black/12 text-[12px] font-bold text-[#1d1d1f]"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-semibold text-[#515154] mb-1">
-                        随机种子 (Seed)
-                      </label>
-                      <input
-                        type="number"
-                        value={renderSeed}
-                        onChange={(e) =>
-                          setRenderSeed(Number(e.target.value) || 20260701)
-                        }
-                        className="w-full px-2.5 py-1.5 rounded-xl bg-white border border-black/12 text-[12px] font-mono text-[#1d1d1f]"
-                      />
-                    </div>
+                <div className="p-3 rounded-xl bg-[#0071e3]/[0.05] border border-[#0071e3]/15 text-[11.5px] text-[#515154] space-y-1">
+                  <div className="font-bold text-[#1d1d1f]">📌 当前出图摘要</div>
+                  <div>• 目标地块：{targetPlot.name}</div>
+                  <div>
+                    • 底图约束：
+                    {generationMode === "photo_guided"
+                      ? "现状照片微更新改造"
+                      : generationMode === "text_only"
+                      ? "纯文字灵感探索"
+                      : "地块三维白模体块锁定"}
+                  </div>
+                  <div>
+                    • 图幅规格：{aspectRatio} · {imageSize}
                   </div>
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={handleDispatchControlNetRender}
-                disabled={renderingAigc}
-                className="w-full py-3 rounded-2xl bg-[#0071e3] hover:bg-[#0077ed] disabled:opacity-60 text-white text-[13.5px] font-bold shadow-sm flex items-center justify-center gap-2"
-              >
-                {renderingAigc ? (
-                  <Loader2 className="w-4.5 h-4.5 animate-spin" />
-                ) : (
-                  <Sparkles className="w-4.5 h-4.5" />
-                )}
-                <span>启动 ControlNet 空间生形渲染</span>
-              </button>
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  data-testid="aigc-generate-btn"
+                  onClick={handleDispatchControlNetRender}
+                  disabled={renderingAigc}
+                  className="w-full py-3.5 rounded-2xl bg-[#0071e3] hover:bg-[#0077ed] disabled:opacity-65 text-white text-[14px] font-bold shadow-sm flex items-center justify-center gap-2 transition-colors"
+                >
+                  {renderingAigc ? (
+                    <Loader2 className="w-4.5 h-4.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-4.5 h-4.5" />
+                  )}
+                  <span>
+                    {renderingAigc
+                      ? renderProgressMsg || "正在生成规划效果图..."
+                      : "✨ 一键生成规划效果图"}
+                  </span>
+                </button>
+              </div>
             </div>
           </div>
 
@@ -2979,10 +3329,10 @@ export const Workbench02View: React.FC = () => {
               <div className="flex items-center gap-2">
                 <ImageIcon className="w-4.5 h-4.5 text-[#0071e3]" />
                 <h3 className="text-[14.5px] font-bold text-[#1d1d1f]">
-                  渲染成果画廊 (Render Gallery)
+                  规划效果图成果画廊
                 </h3>
                 <span className="px-2 py-0.5 rounded-full bg-black/6 text-[11px] font-semibold text-[#515154]">
-                  共 {renderGallery.length} 组空间生形方案
+                  共 {renderGallery.length} 张方案图
                 </span>
               </div>
             </div>
@@ -2994,7 +3344,7 @@ export const Workbench02View: React.FC = () => {
                   className="p-3 rounded-2xl bg-[#f5f5f7] border border-black/8 flex flex-col justify-between space-y-2.5"
                 >
                   <div>
-                    <div className="h-[165px] rounded-xl overflow-hidden bg-gradient-to-br from-[#dbeafe] via-[#e0e7ff] to-[#d1fae5] border border-black/8 relative flex items-center justify-center">
+                    <div className="h-[175px] rounded-xl overflow-hidden bg-gradient-to-br from-[#dbeafe] via-[#e0e7ff] to-[#d1fae5] border border-black/8 relative flex items-center justify-center">
                       {item.imageUrl ? (
                         <img
                           src={item.imageUrl}
@@ -3005,7 +3355,7 @@ export const Workbench02View: React.FC = () => {
                         <div className="p-4 text-center space-y-1">
                           <Building2 className="w-8 h-8 text-[#0071e3] mx-auto" />
                           <div className="text-[12px] font-bold text-[#1d1d1f]">
-                            {item.stylePreset} · 刚性体块渲染图
+                            {item.stylePreset} · 示范效果图
                           </div>
                           <div className="text-[10.5px] text-[#515154]">
                             {item.controlMode} · FAR {item.far.toFixed(2)}
@@ -3015,32 +3365,49 @@ export const Workbench02View: React.FC = () => {
                       <span className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-white/90 text-[#1d1d1f] text-[10px] font-bold shadow-2xs">
                         {item.stylePreset}
                       </span>
+                      {item.engineLabel && (
+                        <span className="absolute top-2 right-2 px-2 py-0.5 rounded-full bg-[#1d1d1f]/80 text-white text-[10px] font-semibold">
+                          {item.engineLabel}
+                        </span>
+                      )}
                     </div>
 
                     <div className="mt-2">
                       <div className="text-[13px] font-bold text-[#1d1d1f] truncate">
                         {item.title}
                       </div>
-                      <div className="text-[11px] text-[#515154] line-clamp-2 mt-0.5 font-mono">
+                      <div className="text-[11px] text-[#515154] line-clamp-2 mt-0.5">
                         {item.prompt}
                       </div>
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between pt-2 border-t border-black/8 text-[11px]">
-                    <span className="text-[#515154]">{item.createdAt}</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        openInExplorer(
-                          item.outputPath || "data/outputs/aigc_renders"
-                        )
-                      }
-                      className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-[#0071e3]/10 border border-black/10 text-[#0071e3] font-semibold"
-                    >
-                      <FolderOpen className="w-3.5 h-3.5" />
-                      <span>在资源管理器中定位</span>
-                    </button>
+                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-black/8 text-[11px]">
+                    <span className="text-[#515154] truncate">{item.createdAt}</span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {item.imageUrl && (
+                        <button
+                          type="button"
+                          onClick={() => handleApplyToBeforeAfter(item)}
+                          className="flex items-center gap-1 px-2 py-1 rounded-lg bg-[#10b981]/12 hover:bg-[#10b981]/20 text-[#065f46] font-semibold"
+                        >
+                          <ArrowLeftRight className="w-3 h-3" />
+                          <span>设为前后对比</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openInExplorer(
+                            item.outputPath || "output/aigc"
+                          )
+                        }
+                        className="flex items-center gap-1 px-2 py-1 rounded-lg bg-white hover:bg-[#0071e3]/10 border border-black/10 text-[#0071e3] font-semibold"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                        <span>打开目录</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               ))}

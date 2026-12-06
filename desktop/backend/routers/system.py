@@ -32,6 +32,13 @@ from src.core.runtime_adapter import (
     set_active_project_id,
 )
 from src.data import get_data_readiness
+from src.engines.gemini_image_engine import (
+    GEMINI_IMAGE_MODELS,
+    get_configured_gemini_api_key,
+    is_gemini_image_configured,
+    probe_gemini_image_connection,
+    resolve_gemini_image_model,
+)
 from src.utils.llm_monitor import get_llm_metrics
 from src.utils.service_check import check_engine_status
 from src.workflow.stage_data_bus import (
@@ -194,6 +201,15 @@ def get_engines_hud() -> dict[str, Any]:
     has_valid_key = is_llm_configured()
     llm_ready = has_valid_key or bool(svc_status.ollama)
 
+    img_provider = get_effective_setting("IMAGE_PROVIDER", DEFAULT_SETTINGS["IMAGE_PROVIDER"]) or "auto"
+    gemini_ready = is_gemini_image_configured()
+    gemini_model = resolve_gemini_image_model(
+        get_effective_setting("GEMINI_IMAGE_MODEL", DEFAULT_SETTINGS["GEMINI_IMAGE_MODEL"])
+    )
+    gemini_base_url = get_effective_setting(
+        "GEMINI_API_BASE_URL", DEFAULT_SETTINGS["GEMINI_API_BASE_URL"]
+    )
+
     return {
         "status": "ok",
         "version": __version__,
@@ -207,6 +223,8 @@ def get_engines_hud() -> dict[str, Any]:
         "rag_ready": rag_exists and rag_chunk_count > 0,
         "rag_chunks": rag_chunk_count,
         "sd_online": bool(svc_status.sd),
+        "image_provider": img_provider,
+        "gemini_image_configured": gemini_ready,
         "duckdb_ready": duckdb_available,
         "rustworkx_ready": rustworkx_available,
         "llm": {
@@ -227,6 +245,15 @@ def get_engines_hud() -> dict[str, Any]:
         "sd": {
             "online": bool(svc_status.sd),
             "url": sd_url,
+        },
+        "image": {
+            "provider": img_provider,
+            "gemini_configured": gemini_ready,
+            "gemini_model": gemini_model,
+            "gemini_base_url": gemini_base_url,
+            "sd_online": bool(svc_status.sd),
+            "sd_url": sd_url,
+            "available_models": list(GEMINI_IMAGE_MODELS),
         },
         "spatial_v2": {
             "duckdb_available": duckdb_available,
@@ -266,6 +293,23 @@ def get_settings() -> dict[str, Any]:
     )
     raw_baidu = os.environ.get("BAIDU_MAP_AK") or settings.get("BAIDU_MAP_AK", "")
     baidu_masked = _mask_api_key(raw_baidu)
+    raw_gemini = get_configured_gemini_api_key() or settings.get("GEMINI_API_KEY", "")
+    gemini_masked = _mask_api_key(raw_gemini)
+    image_provider = (
+        os.environ.get("IMAGE_PROVIDER")
+        or settings.get("IMAGE_PROVIDER")
+        or DEFAULT_SETTINGS["IMAGE_PROVIDER"]
+    )
+    gemini_base_url = (
+        os.environ.get("GEMINI_API_BASE_URL")
+        or settings.get("GEMINI_API_BASE_URL")
+        or DEFAULT_SETTINGS["GEMINI_API_BASE_URL"]
+    )
+    gemini_image_model = resolve_gemini_image_model(
+        os.environ.get("GEMINI_IMAGE_MODEL")
+        or settings.get("GEMINI_IMAGE_MODEL")
+        or DEFAULT_SETTINGS["GEMINI_IMAGE_MODEL"]
+    )
     streetview_dir = settings.get("STREETVIEW_DIR", "")
     model = (
         os.environ.get("UD_LLM_MODEL")
@@ -279,6 +323,12 @@ def get_settings() -> dict[str, Any]:
         "api_key": masked,
         "api_key_masked": masked,
         "has_api_key": bool(raw_key and raw_key.strip()),
+        "image_provider": image_provider,
+        "gemini_api_key": gemini_masked,
+        "gemini_api_key_masked": gemini_masked,
+        "has_gemini_key": bool(raw_gemini and raw_gemini.strip()),
+        "gemini_base_url": gemini_base_url,
+        "gemini_image_model": gemini_image_model,
         "baidu_ak": baidu_masked,
         "baidu_ak_masked": baidu_masked,
         "has_baidu_ak": bool(raw_baidu and raw_baidu.strip()),
@@ -361,12 +411,42 @@ def update_settings(payload: dict[str, Any] = Body(default_factory=dict)) -> dic
             return str(payload[upper_k]).strip()
         return str(current.get(upper_k, default_val) or default_val).strip()
 
+    existing_gemini = os.environ.get("GEMINI_API_KEY") or current.get("GEMINI_API_KEY", "")
+    incoming_gemini = payload.get("gemini_api_key")
+    if incoming_gemini is None:
+        incoming_gemini = payload.get("GEMINI_API_KEY")
+    if incoming_gemini is not None:
+        g_str = str(incoming_gemini).strip()
+        final_gemini = existing_gemini if (not g_str or "****" in g_str) else g_str
+    else:
+        final_gemini = existing_gemini
+
+    image_provider = _pick_str("image_provider", "IMAGE_PROVIDER", DEFAULT_SETTINGS["IMAGE_PROVIDER"])
+    if image_provider not in {"auto", "gemini", "sd_webui", "offline"}:
+        image_provider = "auto"
+    gemini_base_url = _pick_str(
+        "gemini_base_url",
+        "GEMINI_API_BASE_URL",
+        DEFAULT_SETTINGS["GEMINI_API_BASE_URL"],
+    )
+    gemini_image_model = resolve_gemini_image_model(
+        _pick_str(
+            "gemini_image_model",
+            "GEMINI_IMAGE_MODEL",
+            DEFAULT_SETTINGS["GEMINI_IMAGE_MODEL"],
+        )
+    )
+
     to_save = {
         "DEEPSEEK_API_KEY": final_key,
         "LLM_API_URL": str(base_url).strip(),
         "LLM_MODEL": str(model).strip(),
         "SD_WEBUI_URL": str(sd_url).strip(),
         "OLLAMA_URL": str(ollama_url).strip(),
+        "IMAGE_PROVIDER": image_provider,
+        "GEMINI_API_KEY": final_gemini,
+        "GEMINI_API_BASE_URL": gemini_base_url,
+        "GEMINI_IMAGE_MODEL": gemini_image_model,
         "BAIDU_MAP_AK": final_baidu,
         "STREETVIEW_DIR": streetview_dir,
         "STUDENT_NAME": _pick_str("student_name", "STUDENT_NAME"),
@@ -380,6 +460,9 @@ def update_settings(payload: dict[str, Any] = Body(default_factory=dict)) -> dic
     os.environ["LLM_API_URL"] = to_save["LLM_API_URL"]
     os.environ["SD_WEBUI_URL"] = to_save["SD_WEBUI_URL"]
     os.environ["OLLAMA_URL"] = to_save["OLLAMA_URL"]
+    os.environ["IMAGE_PROVIDER"] = to_save["IMAGE_PROVIDER"]
+    os.environ["GEMINI_API_BASE_URL"] = to_save["GEMINI_API_BASE_URL"]
+    os.environ["GEMINI_IMAGE_MODEL"] = to_save["GEMINI_IMAGE_MODEL"]
     os.environ["BAIDU_MAP_AK"] = to_save["BAIDU_MAP_AK"]
     os.environ["UD_LLM_MODEL"] = str(model).strip()
     runtime_state["llm_model"] = str(model).strip()
@@ -389,11 +472,18 @@ def update_settings(payload: dict[str, Any] = Body(default_factory=dict)) -> dic
 
     masked = _mask_api_key(final_key)
     baidu_masked = _mask_api_key(final_baidu)
+    gemini_masked = _mask_api_key(final_gemini)
     return {
         "status": "ok",
         "api_key": masked,
         "api_key_masked": masked,
         "has_api_key": bool(final_key),
+        "image_provider": to_save["IMAGE_PROVIDER"],
+        "gemini_api_key": gemini_masked,
+        "gemini_api_key_masked": gemini_masked,
+        "has_gemini_key": bool(final_gemini),
+        "gemini_base_url": to_save["GEMINI_API_BASE_URL"],
+        "gemini_image_model": to_save["GEMINI_IMAGE_MODEL"],
         "baidu_ak": baidu_masked,
         "baidu_ak_masked": baidu_masked,
         "has_baidu_ak": bool(final_baidu),
@@ -504,6 +594,87 @@ def test_llm_connectivity(payload: dict[str, Any] = Body(default_factory=dict)) 
             "latency_ms": latency_ms,
             "message": f"无法连接远端大模型 ({exc})，已自动启用离线规则兜底模式",
         }
+
+
+@router.post("/settings/test-image", dependencies=[Depends(verify_session_token)])
+def test_image_connectivity(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+    """Verify Gemini Native Image API or local SD WebUI connectivity gracefully."""
+    import requests
+
+    settings = load_user_settings()
+    provider = str(
+        payload.get("image_provider")
+        or os.environ.get("IMAGE_PROVIDER")
+        or settings.get("IMAGE_PROVIDER")
+        or "auto"
+    ).strip()
+
+    if provider == "offline":
+        return {
+            "status": "ok",
+            "ok": True,
+            "reachable": True,
+            "provider": "offline",
+            "model": "deterministic_concept_synthesis",
+            "latency_ms": 1,
+            "message": "已切换为内置离线概念合成引擎（无需网络或显卡，零报错出图）",
+        }
+
+    if provider == "sd_webui":
+        sd_url = str(
+            payload.get("sd_url")
+            or os.environ.get("SD_WEBUI_URL")
+            or settings.get("SD_WEBUI_URL")
+            or DEFAULT_SETTINGS["SD_WEBUI_URL"]
+        ).rstrip("/")
+        t0 = time.perf_counter()
+        try:
+            resp = requests.get(f"{sd_url}/sdapi/v1/sd-models", timeout=3.0)
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            if resp.status_code == 200:
+                return {
+                    "status": "ok",
+                    "ok": True,
+                    "reachable": True,
+                    "provider": "sd_webui",
+                    "model": "sd_webui",
+                    "latency_ms": latency_ms,
+                    "message": f"本地 Stable Diffusion WebUI ({sd_url}) 在线就绪 ({latency_ms} ms)",
+                }
+        except Exception:
+            pass
+        return {
+            "status": "offline",
+            "ok": False,
+            "reachable": False,
+            "provider": "sd_webui",
+            "model": "sd_webui",
+            "latency_ms": 0,
+            "message": f"未检测到本地 SD WebUI ({sd_url})，请启动 WebUI (--api) 或改用 Google Gemini 云端生图",
+        }
+
+    raw_gemini_key = payload.get("gemini_api_key")
+    if not raw_gemini_key or "****" in str(raw_gemini_key):
+        raw_gemini_key = get_configured_gemini_api_key() or settings.get("GEMINI_API_KEY", "")
+    gemini_base_url = str(
+        payload.get("gemini_base_url")
+        or os.environ.get("GEMINI_API_BASE_URL")
+        or settings.get("GEMINI_API_BASE_URL")
+        or DEFAULT_SETTINGS["GEMINI_API_BASE_URL"]
+    ).strip()
+    gemini_model = resolve_gemini_image_model(
+        str(
+            payload.get("gemini_image_model")
+            or os.environ.get("GEMINI_IMAGE_MODEL")
+            or settings.get("GEMINI_IMAGE_MODEL")
+            or DEFAULT_SETTINGS["GEMINI_IMAGE_MODEL"]
+        )
+    )
+    return probe_gemini_image_connection(
+        api_key=str(raw_gemini_key or "").strip(),
+        base_url=gemini_base_url,
+        model=gemini_model,
+    )
 
 
 @router.get("/llm-metrics", dependencies=[Depends(verify_session_token)])

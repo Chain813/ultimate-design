@@ -17,6 +17,10 @@ DEFAULT_SETTINGS = {
     "LLM_API_URL": "https://api.deepseek.com/chat/completions",
     "LLM_MODEL": "",
     "OLLAMA_URL": "http://localhost:11434",
+    "IMAGE_PROVIDER": "auto",
+    "GEMINI_API_KEY": "",
+    "GEMINI_API_BASE_URL": "https://generativelanguage.googleapis.com",
+    "GEMINI_IMAGE_MODEL": "gemini-nano-banana-2.1",
     "BAIDU_MAP_AK": "",
     "STREETVIEW_DIR": "",
     "STUDENT_NAME": "",
@@ -46,6 +50,8 @@ def load_user_settings() -> dict:
     # Backport keys to environment variables for dotenv/getenv compatibility
     if settings.get("DEEPSEEK_API_KEY"):
         os.environ["DEEPSEEK_API_KEY"] = settings["DEEPSEEK_API_KEY"]
+    if settings.get("GEMINI_API_KEY") and "GEMINI_API_KEY" not in os.environ:
+        os.environ["GEMINI_API_KEY"] = settings["GEMINI_API_KEY"]
     if settings.get("BAIDU_MAP_AK"):
         os.environ["BAIDU_MAP_AK"] = settings["BAIDU_MAP_AK"]
     if settings.get("LLM_MODEL") and "UD_LLM_MODEL" not in os.environ:
@@ -76,6 +82,11 @@ def save_user_settings(settings: dict) -> bool:
             os.environ["DEEPSEEK_API_KEY"] = to_save["DEEPSEEK_API_KEY"]
         elif "DEEPSEEK_API_KEY" in os.environ:
             del os.environ["DEEPSEEK_API_KEY"]
+
+        if to_save.get("GEMINI_API_KEY"):
+            os.environ["GEMINI_API_KEY"] = to_save["GEMINI_API_KEY"]
+        elif "GEMINI_API_KEY" in os.environ:
+            del os.environ["GEMINI_API_KEY"]
 
         return True
     except Exception:

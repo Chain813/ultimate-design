@@ -7,6 +7,8 @@ Covers:
 
 from __future__ import annotations
 
+import base64
+from io import BytesIO
 import json
 import logging
 import math
@@ -15,7 +17,7 @@ import re
 import time
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 from pydantic import BaseModel, Field
@@ -24,7 +26,16 @@ from desktop.backend.job_manager import JobContext, get_job_manager
 from src.config import GIS_FILES, ROOT_DIR, resolve_path
 from src.config.paths import get_writable_output_dir
 from src.config.site import get_site_city, get_site_config, get_site_name
+from src.config.user_settings import DEFAULT_SETTINGS, get_effective_setting
 from src.engines.drawing_prompt_engine import NEGATIVE_COMMON, get_drawing_profile
+from src.engines.gemini_image_engine import (
+    GEMINI_IMAGE_MODELS,
+    GeminiImageEngine,
+    GeminiImageError,
+    get_gemini_model_short_label,
+    is_gemini_image_configured,
+    resolve_gemini_image_model,
+)
 from src.engines.llm_engine import call_llm_engine, call_llm_engine_stream
 from src.engines.site_diagnostic_engine import get_plot_diagnostics
 from src.engines.stable_diffusion_engine import SDPipeline
@@ -341,6 +352,8 @@ class BeforeAfterUpdateRequest(BaseModel):
     plot_name: str | None = None
     before_url: str | None = None
     after_url: str | None = None
+    before_image_url: str | None = None
+    after_image_url: str | None = None
     gvi_before: float | None = None
     gvi_after: float | None = None
     pedestrian_width_before_m: float | None = None
@@ -373,11 +386,21 @@ class Stage15PolishPromptRequest(BaseModel):
     model: str = "deepseek-v4-flash"
 
 
+class Stage15UploadReferenceRequest(BaseModel):
+    filename: str = "reference.png"
+    data_base64: str
+
+
 class Stage15RenderRequest(BaseModel):
     prompt: str = ""
     negative_prompt: str = ""
     strategy_style: str = "历史街区修缮"
     style_preset: str | None = None
+    provider: str = "auto"
+    generation_mode: str = "gis_guided"
+    gemini_model: str | None = None
+    aspect_ratio: str = "16:9"
+    image_size: str = "1K"
     mode: str = "img2img"
     base_image_path: str | None = None
     controlnet_type: str = "depth"
@@ -548,7 +571,7 @@ def _build_before_after_payload(
     src = {**saved, **(overrides or {})}
 
     # Resolve Before image URL (streetview / white-model / diagnostic snapshot)
-    before_url = src.get("before_url")
+    before_url = src.get("before_url") or src.get("before_image_url")
     if not before_url:
         sv_candidates = [
             ROOT_DIR / "static" / "research_scope_2d.png",
@@ -557,7 +580,7 @@ def _build_before_after_payload(
         before_url = "/static/research_scope_2d.png" if sv_candidates[0].exists() else "/assets/03_spatial_diagnosis.png"
 
     # Resolve After image URL (latest AIGC render or renewal scheme asset)
-    after_url = src.get("after_url")
+    after_url = src.get("after_url") or src.get("after_image_url")
     if not after_url:
         aigc_dir = get_writable_output_dir() / "aigc"
         latest_aigc = None
@@ -580,7 +603,9 @@ def _build_before_after_payload(
         "status": "ok",
         "plot_name": p_name,
         "before_url": before_url,
+        "before_image_url": before_url,
         "after_url": after_url,
+        "after_image_url": after_url,
         "before_label": f"改造前现状基底（GVI {gvi_before:.1f}% · 人行道 {ped_before:.1f}m）",
         "after_label": f"改造后微更新方案（GVI {gvi_after:.1f}% · 慢行绿廊 {ped_after:.1f}m）",
         "before_metrics": {
@@ -674,11 +699,31 @@ def _scan_aigc_gallery_and_basemaps() -> tuple[list[dict[str, Any]], list[dict[s
     aigc_dir = get_writable_output_dir() / "aigc"
     if aigc_dir.exists():
         for p in sorted(aigc_dir.glob("*.png"), key=lambda x: x.stat().st_mtime, reverse=True)[:16]:
+            sidecar: dict[str, Any] = {}
+            meta_file = p.with_suffix(".json")
+            if meta_file.exists():
+                try:
+                    loaded_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded_meta, dict):
+                        sidecar = loaded_meta
+                except Exception:
+                    pass
+            rel_url = f"/output/aigc/{p.name}"
             gallery.append(
                 {
+                    "id": sidecar.get("id") or p.stem,
+                    "title": sidecar.get("title") or p.stem,
+                    "style_preset": sidecar.get("style_preset") or "历史街区修缮",
+                    "prompt": sidecar.get("prompt") or "",
+                    "engine": sidecar.get("engine") or "deterministic_concept_synthesis",
+                    "engine_label": sidecar.get("engine_label") or "内置离线概念合成",
+                    "generation_mode": sidecar.get("generation_mode") or "gis_guided",
+                    "control_mode": sidecar.get("control_mode") or "GIS 三维白模约束",
                     "filename": p.name,
                     "file_path": str(p),
-                    "url": f"/output/aigc/{p.name}",
+                    "output_path": str(p),
+                    "url": rel_url,
+                    "image_url": rel_url,
                     "created_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(p.stat().st_mtime)),
                     "size_kb": round(p.stat().st_size / 1024.0, 1),
                 }
@@ -687,12 +732,55 @@ def _scan_aigc_gallery_and_basemaps() -> tuple[list[dict[str, Any]], list[dict[s
     return base_maps, gallery
 
 
+def _resolve_image_provider_status(sd_status: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Compute effective image generation provider status for UI HUD and dispatch."""
+    sd_info = sd_status or _check_sd_webui_status()
+    configured_provider = str(get_effective_setting("IMAGE_PROVIDER", DEFAULT_SETTINGS["IMAGE_PROVIDER"]) or "auto")
+    gemini_ready = is_gemini_image_configured()
+    gemini_model = resolve_gemini_image_model(
+        get_effective_setting("GEMINI_IMAGE_MODEL", DEFAULT_SETTINGS["GEMINI_IMAGE_MODEL"])
+    )
+    gemini_model_label = get_gemini_model_short_label(gemini_model)
+
+    if configured_provider == "gemini":
+        effective = "gemini" if gemini_ready else "offline"
+    elif configured_provider == "sd_webui":
+        effective = "sd_webui" if sd_info.get("online") else "offline"
+    elif configured_provider == "offline":
+        effective = "offline"
+    else:
+        if gemini_ready:
+            effective = "gemini"
+        elif sd_info.get("online"):
+            effective = "sd_webui"
+        else:
+            effective = "offline"
+
+    label_map = {
+        "gemini": f"Google Gemini 云端生图 ({gemini_model_label})",
+        "sd_webui": f"本地 Stable Diffusion WebUI ({sd_info.get('url', '127.0.0.1:7860')})",
+        "offline": "内置离线概念合成（配置 Gemini 密钥可开启云端写实效果图）",
+    }
+    return {
+        "configured_provider": configured_provider,
+        "effective_provider": effective,
+        "effective_label": label_map.get(effective, label_map["offline"]),
+        "gemini_configured": gemini_ready,
+        "gemini_model": gemini_model,
+        "gemini_model_label": gemini_model_label,
+        "gemini_models": list(GEMINI_IMAGE_MODELS),
+        "sd_online": bool(sd_info.get("online")),
+        "sd_url": sd_info.get("url", "http://127.0.0.1:7860"),
+    }
+
+
 @router.get("/stage15/config")
 @router.get("/stage15/controlnet-layers")
 def get_stage15_config() -> dict[str, Any]:
-    """Return the 6 urban renewal strategy styles, ControlNet base maps, SD WebUI status, and render gallery."""
+    """Return the 6 urban renewal strategy styles, ControlNet base maps, provider status, and render gallery."""
     base_maps, gallery = _scan_aigc_gallery_and_basemaps()
     sd_status = _check_sd_webui_status()
+    provider_status = _resolve_image_provider_status(sd_status)
     tp, _ = _resolve_target_plot_and_candidates()
 
     gis_layers = []
@@ -725,7 +813,46 @@ def get_stage15_config() -> dict[str, Any]:
             for k, v in PRESET_VIEWS.items()
         ],
         "sd_status": sd_status,
+        "image_provider_status": provider_status,
         "gallery": gallery,
+    }
+
+
+@router.post("/stage15/upload-reference")
+def post_stage15_upload_reference(req: Stage15UploadReferenceRequest) -> dict[str, Any]:
+    """Save a user-uploaded streetview or site reference image to `output/aigc/uploads/`."""
+    raw_b64 = (req.data_base64 or "").strip()
+    if not raw_b64:
+        raise HTTPException(status_code=400, detail="上传图片内容为空")
+    if "," in raw_b64 and raw_b64.startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1]
+
+    try:
+        img_bytes = base64.b64decode(raw_b64)
+        with Image.open(BytesIO(img_bytes)) as opened:
+            img = opened.convert("RGB")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"无法解析图片文件，请选择 PNG 或 JPG 格式：{exc}") from exc
+
+    max_dim = max(img.size)
+    if max_dim > 2048:
+        scale = 2048.0 / float(max_dim)
+        img = img.resize((max(64, int(img.width * scale)), max(64, int(img.height * scale))), Image.Resampling.LANCZOS)
+
+    uploads_dir = get_writable_output_dir() / "aigc" / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    stem = re.sub(r"[^a-zA-Z0-9_\u4e00-\u9fa5-]", "_", Path(req.filename or "site").stem)[:40] or "site"
+    out_name = f"ref_{int(time.time() * 1000)}_{stem}.png"
+    out_path = uploads_dir / out_name
+    img.save(out_path, "PNG")
+    rel_url = f"/output/aigc/uploads/{out_name}"
+    return {
+        "status": "ok",
+        "filename": out_name,
+        "file_path": str(out_path),
+        "image_url": rel_url,
+        "width": img.width,
+        "height": img.height,
     }
 
 
@@ -1013,13 +1140,133 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
     save_stage_output("15", SK.AIGC_PROMPT, req.prompt)
     save_stage_output("15", SK.AIGC_SEED, seed_val)
 
+    def _write_sidecar_meta(engine_code: str, engine_label: str, extra: dict[str, Any] | None = None) -> None:
+        meta_payload = {
+            "id": output_path.stem,
+            "title": f"{tp.get('name', '重点地块')} · {eff_style}",
+            "style_preset": eff_style,
+            "prompt": req.prompt,
+            "engine": engine_code,
+            "engine_label": engine_label,
+            "generation_mode": req.generation_mode or "gis_guided",
+            "control_mode": (
+                "现状实景微更新"
+                if req.generation_mode == "photo_guided"
+                else "纯文字概念探索"
+                if req.generation_mode == "text_only"
+                else f"GIS 三维体块约束 ({eff_cn})"
+            ),
+            **(extra or {}),
+        }
+        try:
+            output_path.with_suffix(".json").write_text(
+                json.dumps(meta_payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    _write_sidecar_meta("deterministic_concept_synthesis", "内置离线概念合成")
+
     def _aigc_worker(ctx: JobContext) -> dict[str, Any]:
-        ctx.update(progress=15, message="正在初始化 GIS ControlNet 空间骨架与深度约束...", log="加载靶向地块边界与建筑白模")
+        ctx.update(progress=15, message="正在准备地块空间底图与规划控制约束...", log="加载靶向地块边界与建筑白模")
         sd_status = _check_sd_webui_status()
-        prompt_text = req.prompt or f"architectural visualization of {tp.get('name')}, {eff_style}, 8k"
+        prompt_text = req.prompt or f"{tp.get('name')} {eff_style} 城市更新建筑效果图，温暖光影，写实摄影"
         neg_text = req.negative_prompt or "low quality, blurry, watermark, distorted"
 
-        if sd_status["online"]:
+        requested_provider = (req.provider or "auto").strip().lower()
+        if requested_provider == "auto":
+            requested_provider = str(
+                get_effective_setting("IMAGE_PROVIDER", DEFAULT_SETTINGS["IMAGE_PROVIDER"]) or "auto"
+            ).strip().lower()
+
+        use_gemini = (
+            requested_provider == "gemini"
+            or (requested_provider == "auto" and is_gemini_image_configured())
+        )
+        use_sd = (
+            requested_provider == "sd_webui"
+            or (requested_provider == "auto" and not use_gemini and sd_status["online"])
+        )
+
+        fallback_warning = ""
+
+        if use_gemini:
+            eff_gemini_model = resolve_gemini_image_model(
+                req.gemini_model
+                or get_effective_setting("GEMINI_IMAGE_MODEL", DEFAULT_SETTINGS["GEMINI_IMAGE_MODEL"])
+            )
+            model_short = get_gemini_model_short_label(eff_gemini_model)
+            try:
+                ref_img_path: Path | None = None
+                gen_mode = req.generation_mode or "gis_guided"
+                if gen_mode == "photo_guided":
+                    if req.base_image_path and Path(req.base_image_path).exists():
+                        ref_img_path = Path(req.base_image_path)
+                    else:
+                        cn_mode = "white_model" if eff_cn == "normal" else eff_cn
+                        ref_img_path, _ = _synthesize_conditioning_image(
+                            cn_mode, "birdseye_sw", tp.get("name"), req.width, req.height
+                        )
+                        gen_mode = "gis_guided"
+                elif gen_mode != "text_only":
+                    if req.base_image_path and Path(req.base_image_path).exists():
+                        ref_img_path = Path(req.base_image_path)
+                    else:
+                        cn_mode = "white_model" if eff_cn == "normal" else eff_cn
+                        ref_img_path, _ = _synthesize_conditioning_image(
+                            cn_mode, "birdseye_sw", tp.get("name"), req.width, req.height
+                        )
+
+                ctx.update(
+                    progress=45,
+                    message=f"正在调用 {model_short} 云端生成规划效果图...",
+                    log=f"发送多模态规划请求 ({gen_mode}, {req.aspect_ratio}, {req.image_size})",
+                )
+                gem_engine = GeminiImageEngine(model=eff_gemini_model)
+                gem_res = gem_engine.generate(
+                    prompt=prompt_text,
+                    reference_image=ref_img_path,
+                    generation_mode=gen_mode,
+                    aspect_ratio=req.aspect_ratio or "16:9",
+                    image_size=req.image_size or "1K",
+                )
+                gem_res.image.save(output_path, "PNG")
+                save_stage_output("15", SK.AIGC_IMAGE, str(output_path))
+                save_stage_output("15", "sd_result_path", str(output_path))
+                _write_sidecar_meta(
+                    "gemini",
+                    model_short,
+                    {
+                        "model": gem_res.model,
+                        "interaction_id": gem_res.interaction_id,
+                        "aspect_ratio": gem_res.aspect_ratio,
+                        "image_size": gem_res.image_size,
+                    },
+                )
+                ctx.update(
+                    progress=100,
+                    message=f"{model_short} 规划效果图生成完成！",
+                    log=f"已保存至 {output_path} ({gem_res.latency_ms} ms)",
+                    output_path=str(output_path),
+                )
+                return {
+                    "output_path": str(output_path),
+                    "image_url": image_url,
+                    "seed": seed_val,
+                    "engine": "gemini",
+                    "engine_label": model_short,
+                    "model": gem_res.model,
+                    "interaction_id": gem_res.interaction_id,
+                }
+            except GeminiImageError as gem_exc:
+                fallback_warning = str(gem_exc)
+                ctx.log(f"Gemini 云端生图自动降级至离线概念合成：{gem_exc}")
+            except Exception as gem_exc:
+                fallback_warning = f"Gemini 调用异常：{gem_exc}"
+                ctx.log(f"Gemini 云端生图异常降级：{gem_exc}")
+
+        if use_sd and sd_status["online"]:
             try:
                 ctx.update(progress=40, message=f"已连接本地 SD WebUI ({sd_status['url']})，正在执行 ControlNet 渲染...", log="调用 SDPipeline 执行生图")
                 pipe = SDPipeline(base_url=sd_status["url"])
@@ -1033,19 +1280,25 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
                     seed=seed_val,
                 )
                 try:
-                    cn_mode = "white_model" if eff_cn == "normal" else eff_cn
-                    cond_path, _ = _synthesize_conditioning_image(cn_mode, "birdseye_sw", tp.get("name"), req.width, req.height)
-                    with Image.open(cond_path) as cond_img:
-                        cn_mod = "canny" if eff_cn == "canny" else "depth"
-                        pipe.add_controlnet(cond_img.convert("RGB"), module=cn_mod, model=f"control_v11p_sd15_{cn_mod}", weight=req.controlnet_weight)
+                    if req.generation_mode != "text_only":
+                        cn_mode = "white_model" if eff_cn == "normal" else eff_cn
+                        cond_path = (
+                            Path(req.base_image_path)
+                            if req.base_image_path and Path(req.base_image_path).exists()
+                            else _synthesize_conditioning_image(cn_mode, "birdseye_sw", tp.get("name"), req.width, req.height)[0]
+                        )
+                        with Image.open(cond_path) as cond_img:
+                            cn_mod = "canny" if eff_cn == "canny" else "depth"
+                            pipe.add_controlnet(cond_img.convert("RGB"), module=cn_mod, model=f"control_v11p_sd15_{cn_mod}", weight=req.controlnet_weight)
                 except Exception as cn_exc:
                     ctx.log(f"ControlNet 预处理跳过，继续基础生图: {cn_exc}")
                 sd_res = pipe.run()
                 if sd_res.images:
                     sd_res.images[0].save(output_path, "PNG")
+                    _write_sidecar_meta("sd_webui_live", "本地 SD WebUI")
                     ctx.update(
                         progress=100,
-                        message="SD WebUI ControlNet 渲染完成",
+                        message="本地 SD WebUI 空间渲染完成",
                         log=f"已保存至 {output_path}",
                         output_path=str(output_path),
                     )
@@ -1054,17 +1307,26 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
                         "image_url": image_url,
                         "seed": sd_res.seed,
                         "engine": "sd_webui_live",
+                        "engine_label": "本地 SD WebUI",
                     }
             except Exception as exc:
+                fallback_warning = f"本地 SD WebUI 调用失败：{exc}"
                 ctx.log(f"SD WebUI 调用降级至内置高分概念合成引擎: {exc}")
 
-        ctx.update(progress=65, message="正在运行 GIS 刚性骨架建筑概念合成引擎...", log="合成三维白模、风格色彩分级与控规图签")
+        ctx.update(progress=65, message="正在运行内置离线规划概念合成引擎...", log="合成三维白模、风格色彩分级与控规图签")
         _render_architectural_concept_fallback(req, tp, output_path)
         save_stage_output("15", SK.AIGC_IMAGE, str(output_path))
         save_stage_output("15", "sd_result_path", str(output_path))
+        offline_label = "内置离线概念合成（云端降级）" if fallback_warning else "内置离线概念合成"
+        _write_sidecar_meta("deterministic_concept_synthesis", offline_label, {"fallback_reason": fallback_warning} if fallback_warning else None)
+        done_msg = (
+            f"已使用离线概念合成出图（提示：{fallback_warning}）"
+            if fallback_warning
+            else "离线规划概念方案合成完成"
+        )
         ctx.update(
             progress=100,
-            message="空间 AIGC 概念方案渲染完成",
+            message=done_msg,
             log=f"成果已存盘: {output_path}",
             output_path=str(output_path),
         )
@@ -1073,6 +1335,8 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
             "image_url": image_url,
             "seed": seed_val,
             "engine": "deterministic_concept_synthesis",
+            "engine_label": offline_label,
+            "fallback_reason": fallback_warning,
         }
 
     job_snap = get_job_manager().submit_job(

@@ -76,8 +76,13 @@ cd urban-planning-system
 - 本软件不预置街景照片与个人密钥。如需抓取自己基地的 4 方向街景图，前往 [百度地图开放平台控制台](https://lbsyun.baidu.com/apiconsole/key) 申请「服务端 AK」，填入设置页的「百度地图开放平台街景 AK」栏；
 - 或者直接把你实地拍摄的街景照片放入本地文件夹，在 **工作台 01 → 资料资产 → 街景巡检** 中点击「挂载本地街景目录」即可离线使用。
 
-### 6.2 本地 Stable Diffusion WebUI（可选，需要独显）
-- 若希望在 Stage 15 使用 ControlNet 实时渲染建筑意向图，可在本地启动 Automatic1111 / Forge WebUI（附加 `--api` 参数监听 `http://127.0.0.1:7860`），软件会自动探测并接入；未启动时不影响任何 GIS 分析、DXF 与 Word 交付。
+### 6.2 AI 规划效果图生图（Google Gemini 免显卡云端 / 本地 SD 双支持）
+- **方式一（推荐，无需独立显卡）：Google Gemini 原生云端生图**
+  1. 前往 [Google AI Studio](https://aistudio.google.com/apikey) 申请 API Key；
+  2. 点击软件右上角 **⚙️ 设置** → 在「🎨 AI 规划效果图生图引擎」中粘贴密钥，可按需选择 `标准均衡 (Gemini Nano Banana 2.1)`、`大师精绘 (Gemini 3 Pro Image)` 或 `极速草图 (Gemini 3.1 Flash Lite)`，点击「测试连接」后保存（若在国内网络环境，可在折叠的「高级网络代理」中填入自定义反代网关地址或开启系统代理）；
+  3. 进入 **工作台 02 → 阶段 15 AI 规划效果图工坊**，按「选底图（地块三维白模 / 上传现状图 / 纯文字）→ 选风貌与中文描述 → 选画幅并一键生成」三步即可出图，并支持一键设为「阶段 10 改造前后卷帘对比图」。
+- **方式二（本地独显）：Stable Diffusion WebUI**
+  - 若本机配有 NVIDIA 8GB+ 独显并启动了 Automatic1111 / Forge WebUI（附加 `--api` 监听 `http://127.0.0.1:7860`），软件也可自动接入；未填密钥且未装 SD 时自动使用内置离线概念合成兜底，全程零报错。
 
 ---
 
