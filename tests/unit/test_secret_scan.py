@@ -72,3 +72,18 @@ class TestMain:
         """Verify .env.example is in the scanned filenames."""
         from tools.secret_scan import SCANNED_FILENAMES
         assert ".env.example" in SCANNED_FILENAMES
+
+    def test_detects_secret_in_json_and_personal_path_in_strict_mode(self, tmp_path):
+        from tools.secret_scan import scan_directory
+
+        fake_secret = "sk-" + "z" * 18
+        (tmp_path / "settings.json").write_text(f'{{"api_key": "{fake_secret}"}}\n', encoding="utf-8")
+        (tmp_path / "docs").mkdir()
+        leak_path = "C:\\Users\\" + "23902" + "\\secret.txt"
+        (tmp_path / "docs" / "guide.md").write_text(f"open {leak_path}\n", encoding="utf-8")
+
+        normal_findings = scan_directory(tmp_path)
+        assert any(rel == "settings.json" and reason == "secret" for rel, _, reason in normal_findings)
+
+        strict_findings = scan_directory(tmp_path, include_docs=True, check_personal_paths=True)
+        assert any(rel == "docs/guide.md" and reason == "personal_path" for rel, _, reason in strict_findings)

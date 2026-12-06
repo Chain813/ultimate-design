@@ -87,6 +87,8 @@ def test_01_system_health_engines_and_projects(client: TestClient, rag_baseline_
     from src.__version__ import __version__
 
     assert h_data["version"] == __version__
+    assert isinstance(h_data.get("llm_configured"), bool)
+    assert h_data.get("mode") in ("online", "demo")
     assert h_data["rag_protected"] is True
 
     # 2. /api/v1/system/engines

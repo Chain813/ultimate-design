@@ -542,7 +542,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                   UltimateDESIGN
                 </span>
                 <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded-md bg-[#0071e3]/10 text-[#0071e3]">
-                  v7.0 Studio
+                  v7.1 Studio
                 </span>
               </div>
               <div className="text-[11px] text-[#515154] truncate max-w-[180px]">
@@ -884,8 +884,28 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
       </header>
 
       {/* Main Content Workspace below 52px Top Bar */}
-      <div className="flex-1 flex pt-[52px] min-h-0 relative overflow-hidden">
-        <main className="flex-1 min-w-0 h-full overflow-y-auto">{children}</main>
+      <div className="flex-1 flex flex-col pt-[52px] min-h-0 relative overflow-hidden">
+        {enginesHud && enginesHud.mode === "demo" && (
+          <div className="shrink-0 px-4 py-1.5 bg-[#fff8e6] border-b border-[#f59e0b]/25 flex items-center justify-between gap-3 text-[12px] text-[#7c2d12]">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="px-1.5 py-0.5 rounded-md bg-[#f59e0b]/15 text-[#92400e] font-semibold text-[11px] shrink-0">
+                离线演示模式
+              </span>
+              <span className="truncate">
+                未配置 DeepSeek API Key：示范工程展示预置结果，新建其他城市地块使用本地规则草稿。
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="shrink-0 px-2.5 py-1 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] text-white text-[11px] font-semibold transition-colors"
+            >
+              配置 API Key
+            </button>
+          </div>
+        )}
+        <div className="flex-1 flex min-h-0 relative overflow-hidden">
+          <main className="flex-1 min-w-0 h-full overflow-y-auto">{children}</main>
 
         {/* Collapsible Right Hybrid RAG Copilot Drawer */}
         {copilotOpen && (
@@ -1049,6 +1069,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
             </div>
           </aside>
         )}
+        </div>
 
         {/* Floating Bottom-Left Background Task Tray (JobTray) */}
         <div className="fixed bottom-3.5 left-3.5 z-40">
@@ -1299,14 +1320,25 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
               </div>
 
               <div>
-                <label className="block text-[12px] font-semibold text-[#1d1d1f] mb-1">
-                  API Key 密钥{" "}
-                  {settingsForm.llm_api_key_masked && (
-                    <span className="text-[11px] text-[#10b981] font-normal">
-                      (当前已配置: {settingsForm.llm_api_key_masked})
-                    </span>
-                  )}
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-[12px] font-semibold text-[#1d1d1f]">
+                    API Key 密钥{" "}
+                    {settingsForm.llm_api_key_masked && (
+                      <span className="text-[11px] text-[#10b981] font-normal">
+                        (当前已配置: {settingsForm.llm_api_key_masked})
+                      </span>
+                    )}
+                  </label>
+                  <a
+                    href="https://platform.deepseek.com/api_keys"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] text-[#0071e3] hover:underline"
+                  >
+                    <span>如何申请 DeepSeek Key</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
                 <input
                   type="password"
                   value={settingsForm.llm_api_key || ""}
@@ -1334,14 +1366,25 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
               </div>
 
               <div>
-                <label className="block text-[12px] font-semibold text-[#1d1d1f] mb-1">
-                  百度地图开放平台街景 AK (BYOK 自带密钥){" "}
-                  {settingsForm.baidu_ak_masked && (
-                    <span className="text-[11px] text-[#10b981] font-normal">
-                      (当前已配置: {settingsForm.baidu_ak_masked})
-                    </span>
-                  )}
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-[12px] font-semibold text-[#1d1d1f]">
+                    百度地图开放平台街景 AK (BYOK 自带密钥){" "}
+                    {settingsForm.baidu_ak_masked && (
+                      <span className="text-[11px] text-[#10b981] font-normal">
+                        (当前已配置: {settingsForm.baidu_ak_masked})
+                      </span>
+                    )}
+                  </label>
+                  <a
+                    href="https://lbsyun.baidu.com/apiconsole/key"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] text-[#0071e3] hover:underline"
+                  >
+                    <span>如何申请百度 AK</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
                 <input
                   type="password"
                   value={settingsForm.baidu_ak || ""}

@@ -30,6 +30,9 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from src.__version__ import __version__ as APP_VERSION
 FRONTEND_DIR = REPO_ROOT / "desktop" / "frontend"
 FRONTEND_DIST = FRONTEND_DIR / "dist"
 ELECTRON_DIR = REPO_ROOT / "desktop" / "electron"
@@ -174,9 +177,13 @@ def stage_standalone_workspace() -> None:
         if f.is_file() and f.name not in EXCLUDED_CONFIG_FILES:
             shutil.copy2(f, cfg_dst / f.name)
 
-    # 3. SKILLS.md + essential drawing tools
-    if (REPO_ROOT / "SKILLS.md").exists():
-        shutil.copy2(REPO_ROOT / "SKILLS.md", BUNDLED_WORKSPACE / "SKILLS.md")
+    # 3. SKILLS.md + LICENSE + handover docs + essential drawing tools
+    for root_doc in ("SKILLS.md", "LICENSE"):
+        if (REPO_ROOT / root_doc).exists():
+            shutil.copy2(REPO_ROOT / root_doc, BUNDLED_WORKSPACE / root_doc)
+    handover_src = REPO_ROOT / "docs" / "handover"
+    if handover_src.exists():
+        _robocopy(handover_src, BUNDLED_WORKSPACE / "docs" / "handover")
     tools_dst = BUNDLED_WORKSPACE / "tools"
     tools_dst.mkdir(parents=True, exist_ok=True)
     if (REPO_ROOT / "tools" / "drawings").exists():
@@ -205,13 +212,18 @@ def stage_standalone_workspace() -> None:
     if rag_src.exists():
         shutil.copy2(rag_src, BUNDLED_WORKSPACE / "data" / "rag_knowledge.json")
 
-    # 6. Pre-baked GeoParquet cache for instant <1s cold start on blank machine
+    # 6. Pre-baked GeoParquet cache & sanitized Offline Demo Mode outputs
     pq_src = REPO_ROOT / "data" / "projects" / "changchun_default" / "cache_geoparquet"
     if pq_src.exists():
         pq_dst = BUNDLED_WORKSPACE / "data" / "projects" / "changchun_default" / "cache_geoparquet"
         pq_dst.mkdir(parents=True, exist_ok=True)
         for pf in pq_src.glob("*.parquet"):
             shutil.copy2(pf, pq_dst / pf.name)
+    demo_src = REPO_ROOT / "data" / "projects" / "changchun_default" / "demo_outputs.json"
+    if demo_src.exists():
+        demo_dst = BUNDLED_WORKSPACE / "data" / "projects" / "changchun_default" / "demo_outputs.json"
+        demo_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(demo_src, demo_dst)
 
     # 7. Essential static files (water.geojson + flowcharts/previews; skips 3.8 GB atlas/exhibition boards & retired shadow GeoJSON)
     static_dst = BUNDLED_WORKSPACE / "static"

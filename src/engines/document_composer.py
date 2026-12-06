@@ -489,14 +489,22 @@ def generate_single_section(
     model: str = "deepseek-v4-pro",
 ) -> str:
     """生成单个小节的正文内容"""
-    from src.engines.llm_engine import call_llm_engine
+    from src.engines.llm_engine import LLMNotConfiguredError, call_llm_engine
 
     prompt = build_chapter_prompt(sec, ctx)
-    result = call_llm_engine(
-        prompt=prompt,
-        system_prompt=get_document_system_prompt(),
-        model=model,
-    )
+    try:
+        result = call_llm_engine(
+            prompt=prompt,
+            system_prompt=get_document_system_prompt(),
+            model=model,
+        )
+    except LLMNotConfiguredError:
+        logger.info("Offline demo draft for report section %s %s (no API key)", sec.section_id, sec.title)
+        return (
+            f"【离线演示草稿 · 第{sec.section_id}节 {sec.title}】\n"
+            f"本节骨架已基于当前工程空间量化指标自动生成。配置个人 DEEPSEEK_API_KEY 后，"
+            f"系统将结合上游阶段推演结论与国家政策法规知识库自动扩写完整学术正文。"
+        )
 
     if not result or len(result) < 10:
         return f"[生成失败] 请检查 LLM API 连接后重试。章节: {sec.section_id} {sec.title}"
@@ -1062,11 +1070,20 @@ def _generate_abstract_from_chapters(chapters: dict[str, str]) -> str:
 {ctx}
 
 只输出摘要正文，不包含标题。"""
-    result = call_llm_engine(
-        prompt=prompt,
-        system_prompt="你是一个学术摘要撰写工具。严格基于提供的章节内容撰写摘要，摘要中所有技术方法的描述必须与正文实际使用的方法一致。不得编造正文中没有的技术方案、实验数据或结论。使用规范的学术语言，第三人称，客观简洁。",
-        model="deepseek-v4-pro",
-    )
+    from src.engines.llm_engine import LLMNotConfiguredError
+
+    try:
+        result = call_llm_engine(
+            prompt=prompt,
+            system_prompt="你是一个学术摘要撰写工具。严格基于提供的章节内容撰写摘要，摘要中所有技术方法的描述必须与正文实际使用的方法一致。不得编造正文中没有的技术方案、实验数据或结论。使用规范的学术语言，第三人称，客观简洁。",
+            model="deepseek-v4-pro",
+        )
+    except LLMNotConfiguredError:
+        return (
+            "本设计依托 UltimateDESIGN 城市设计决策支持平台，融合多源 GIS 空间计算、空间句法分析、"
+            "多主体博弈推演与受控 AIGC 空间生形方法，形成从现状量化诊断到法定控规导则与图册交付的全流程微更新方案。"
+            "（离线演示草稿：配置 DEEPSEEK_API_KEY 后可基于全部章节自动精炼完整摘要。）"
+        )
     return result.strip() if result else "摘要生成失败，请检查 LLM API。"
 
 
@@ -1096,11 +1113,16 @@ def _extract_keywords_from_chapters(chapters: dict[str, str]) -> str:
 {ctx}
 
 只输出关键词，用分号分隔。关键词必须包含至少1个AI技术类术语和至少1个城市规划类术语。"""
-    result = call_llm_engine(
-        prompt=prompt,
-        system_prompt="你是学术关键词提取工具。严格基于内容提取3-5个核心关键词，不添加内容中未涉及的主题词。",
-        model="deepseek-v4-pro",
-    )
+    from src.engines.llm_engine import LLMNotConfiguredError
+
+    try:
+        result = call_llm_engine(
+            prompt=prompt,
+            system_prompt="你是学术关键词提取工具。严格基于内容提取3-5个核心关键词，不添加内容中未涉及的主题词。",
+            model="deepseek-v4-pro",
+        )
+    except LLMNotConfiguredError:
+        result = ""
     return result.strip() if result else "城市更新；大语言模型；AIGC；多智能体协商；AI辅助设计"
 
 
@@ -1166,11 +1188,21 @@ Chinese abstract to translate:
 {cn_abstract}
 
 Output only the English abstract text. No title."""
-    result = call_llm_engine(
-        prompt=prompt,
-        system_prompt="You are an academic translation tool. Translate the Chinese abstract precisely into natural academic English. Do not add content not present in the original, and do not fabricate data, statistics, or findings.",
-        model="deepseek-v4-pro",
-    )
+    from src.engines.llm_engine import LLMNotConfiguredError
+
+    try:
+        result = call_llm_engine(
+            prompt=prompt,
+            system_prompt="You are an academic translation tool. Translate the Chinese abstract precisely into natural academic English. Do not add content not present in the original, and do not fabricate data, statistics, or findings.",
+            model="deepseek-v4-pro",
+        )
+    except LLMNotConfiguredError:
+        return (
+            "This study establishes an intelligent urban micro-renewal design workflow integrating "
+            "multi-source GIS spatial analytics, space syntax, LLM-driven multi-agent negotiation, "
+            "and spatially aligned AIGC rendering. (Offline demo draft: configure DEEPSEEK_API_KEY "
+            "to generate a full abstract tailored to your chapters.)"
+        )
     return result.strip() if result else "Abstract generation failed."
 
 
@@ -1185,11 +1217,16 @@ Content:
 {ctx}
 
 Output only keywords, e.g.: Urban Renewal; Historic District; Digital Twin; AIGC; Micro-Renewal"""
-    result = call_llm_engine(
-        prompt=prompt,
-        system_prompt="You are an academic keyword extraction tool. Extract keywords strictly based on the provided content. Do not add topics not covered in the text.",
-        model="deepseek-v4-pro",
-    )
+    from src.engines.llm_engine import LLMNotConfiguredError
+
+    try:
+        result = call_llm_engine(
+            prompt=prompt,
+            system_prompt="You are an academic keyword extraction tool. Extract keywords strictly based on the provided content. Do not add topics not covered in the text.",
+            model="deepseek-v4-pro",
+        )
+    except LLMNotConfiguredError:
+        result = ""
     return result.strip() if result else "Urban Renewal; Historic District; Digital Twin; AI-Assisted Design"
 
 
@@ -1222,11 +1259,20 @@ def _generate_references_from_chapters(chapters: dict[str, str]) -> str:
 {ctx}
 
 请直接输出参考文献列表，每行一条，无需其他解释。"""
-    result = call_llm_engine(
-        prompt=prompt,
-        system_prompt="你是学术参考文献生成工具。生成与论文内容主题相关的参考文献，格式遵循 GB/T 7714-2015。优先输出经典和公认的学术文献，不要编造不存在的作者、期刊或DOI。",
-        model="deepseek-v4-pro",
-    )
+    from src.engines.llm_engine import LLMNotConfiguredError
+
+    try:
+        result = call_llm_engine(
+            prompt=prompt,
+            system_prompt="你是学术参考文献生成工具。生成与论文内容主题相关的参考文献，格式遵循 GB/T 7714-2015。优先输出经典和公认的学术文献，不要编造不存在的作者、期刊或DOI。",
+            model="deepseek-v4-pro",
+        )
+    except LLMNotConfiguredError:
+        return (
+            "[1] 住房和城乡建设部. 历史文化名城保护规划标准: GB/T 50357-2018[S]. 北京: 中国建筑工业出版社, 2018.\n"
+            "[2] 住房和城乡建设部. 城市居住区规划设计标准: GB 50180-2018[S]. 北京: 中国建筑工业出版社, 2018.\n"
+            "[3] HILLIER B, HANSON J. The Social Logic of Space[M]. Cambridge: Cambridge University Press, 1984."
+        )
     return result.strip() if result else "[1] 参考文献生成失败，请检查 LLM API。"
 
 
@@ -1254,10 +1300,15 @@ def _generate_acknowledgments(student: AuthorInfo) -> str:
 5. 不使用夸张的形容词堆砌
 
 只输出致谢正文。"""
-    result = call_llm_engine(
-        prompt=prompt,
-        system_prompt="你是一个致谢文本撰写工具。撰写简洁真挚的致谢，不要编造具体的人物对话、故事或场景。感情真挚但避免夸张和虚构。",
-        model="deepseek-v4-pro",
-    )
+    from src.engines.llm_engine import LLMNotConfiguredError
+
     fallback_inst = f"{inst_name}{inst_dept}" if inst_dept else inst_name
+    try:
+        result = call_llm_engine(
+            prompt=prompt,
+            system_prompt="你是一个致谢文本撰写工具。撰写简洁真挚的致谢，不要编造具体的人物对话、故事或场景。感情真挚但避免夸张和虚构。",
+            model="deepseek-v4-pro",
+        )
+    except LLMNotConfiguredError:
+        result = ""
     return result.strip() if result else f"感谢指导教师{student.advisor}的悉心指导，感谢{fallback_inst}的支持。"

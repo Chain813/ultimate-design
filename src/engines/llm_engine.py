@@ -80,12 +80,42 @@ def _resolve_api_model(api_url: str, model: str) -> str:
 # Ollama / DeepSeek API callers
 # ═══════════════════════════════════════════
 
+_PLACEHOLDER_API_KEYS = {
+    "",
+    "YOUR_DEEPSEEK_API_KEY",
+    "your_deepseek_api_key",
+    "PLACEHOLDER",
+}
+
+
+class LLMNotConfiguredError(RuntimeError):
+    """Raised when an online LLM call is requested without a valid DEEPSEEK_API_KEY."""
+
+
+def is_llm_configured() -> bool:
+    """Return True when a non-placeholder DEEPSEEK_API_KEY is available."""
+    from src.config.user_settings import get_effective_setting
+
+    key = str(get_effective_setting("DEEPSEEK_API_KEY", "") or "").strip()
+    if not key or key in _PLACEHOLDER_API_KEYS or key.upper().startswith("YOUR_"):
+        return False
+    return True
+
+
+def _should_use_demo_shortcut() -> bool:
+    import sys
+
+    return is_demo_mode() or "pytest" in sys.modules
+
+
 def call_llm_engine(prompt: str, system_prompt: str = "你是一位专业的城市规划专家。",
                     model: str = "deepseek-v4-pro", history: list | None = None) -> str:
-    """Call DeepSeek API (non-streaming). Falls back to demo responses."""
-    import sys
-    if is_demo_mode() or "pytest" in sys.modules:
+    """Call DeepSeek API (non-streaming). Raises LLMNotConfiguredError when no key is configured."""
+    if _should_use_demo_shortcut():
         return _select_demo_response(system_prompt)
+
+    if not is_llm_configured():
+        raise LLMNotConfiguredError("未配置 DEEPSEEK_API_KEY，请在“系统设置”或 .env 中配置个人 API Key。")
 
     t0 = time.time()
     # RAG augmentation -- graceful degradation on failure
@@ -99,10 +129,7 @@ def call_llm_engine(prompt: str, system_prompt: str = "你是一位专业的城�
     llm_cfg = config.get("engines", {}).get("llm", {})
     url = get_effective_setting("LLM_API_URL", llm_cfg.get("api_url", "https://api.deepseek.com/chat/completions"))
     timeout_val = llm_cfg.get("timeout", 120)
-    api_key = (get_effective_setting("DEEPSEEK_API_KEY"))
-
-    if not api_key:
-        return "错误：未配置 DEEPSEEK_API_KEY，请在“系统设置”页面或环境变量中配置。"
+    api_key = str(get_effective_setting("DEEPSEEK_API_KEY", "")).strip()
 
     headers = {
         "Content-Type": "application/json",
@@ -162,9 +189,8 @@ def call_llm_engine(prompt: str, system_prompt: str = "你是一位专业的城�
 
 def call_llm_engine_stream(prompt: str, system_prompt: str = "你是一位专业的城市规划专家。",
                            model: str = "deepseek-v4-pro", history: list | None = None):
-    """Call DeepSeek API (streaming generator). Falls back to character-by-character demo."""
-    import sys
-    if is_demo_mode() or "pytest" in sys.modules:
+    """Call DeepSeek API (streaming generator). Raises LLMNotConfiguredError when no key is configured."""
+    if _should_use_demo_shortcut():
         text = _select_demo_response(system_prompt)
 
         def _demo_gen():
@@ -178,6 +204,9 @@ def call_llm_engine_stream(prompt: str, system_prompt: str = "你是一位专业
 
         return _demo_gen()
 
+    if not is_llm_configured():
+        raise LLMNotConfiguredError("未配置 DEEPSEEK_API_KEY，请在“系统设置”或 .env 中配置个人 API Key。")
+
     t0 = time.time()
     # RAG augmentation -- graceful degradation on failure
     try:
@@ -190,12 +219,7 @@ def call_llm_engine_stream(prompt: str, system_prompt: str = "你是一位专业
     llm_cfg = config.get("engines", {}).get("llm", {})
     url = get_effective_setting("LLM_API_URL", llm_cfg.get("api_url", "https://api.deepseek.com/chat/completions"))
     timeout_val = llm_cfg.get("timeout", 120)
-    api_key = (get_effective_setting("DEEPSEEK_API_KEY"))
-
-    if not api_key:
-        def _err_gen():
-            yield "错误：未配置 DEEPSEEK_API_KEY，请在“系统设置”页面或环境变量中配置。"
-        return _err_gen()
+    api_key = str(get_effective_setting("DEEPSEEK_API_KEY", "")).strip()
 
     headers = {
         "Content-Type": "application/json",
