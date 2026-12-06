@@ -671,7 +671,7 @@ function buildNativeApplicationMenu() {
         },
         { type: "separator" },
         {
-          label: "关于 UltimateDESIGN v7.0 Desktop Studio",
+          label: "关于 UltimateDESIGN v7.1 Desktop Studio",
           click: () => openHardwareDiagnosticsDialog(),
         },
       ],
@@ -800,7 +800,7 @@ async function createMainWindow(hasCustomProtocol) {
     minWidth: 1200,
     minHeight: 720,
     icon: resolveAppIcon(),
-    title: "UltimateDESIGN v7.0 Studio — 城市设计与微更新原生桌面工作站",
+    title: "UltimateDESIGN v7.1 Studio — 城市设计与微更新原生桌面工作站",
     backgroundColor: "#f5f5f7",
     show: true,
     webPreferences: {

@@ -118,7 +118,8 @@ function computeSolarLighting(
   latitudeDeg: number = 43.8868
 ) {
   const latRad = (Math.max(-85, Math.min(85, latitudeDeg)) * Math.PI) / 180;
-  const declRad = (SEASON_DECLINATION[season].declDeg * Math.PI) / 180;
+  const seasonMeta = SEASON_DECLINATION[season] || SEASON_DECLINATION.great_cold;
+  const declRad = (seasonMeta.declDeg * Math.PI) / 180;
   const hourAngleRad = ((hour - 12) * 15 * Math.PI) / 180;
 
   const sinAlt =

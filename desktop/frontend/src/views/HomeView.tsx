@@ -140,9 +140,37 @@ export const HomeView: React.FC = () => {
     [projects, activeProjectId, enginesHud]
   );
 
-  // Target plot displayed on the right card: lockedTargetPlot -> selectedPlot -> top MPI plot
+  // Target plot displayed on the right card: enrich lockedTargetPlot with real DuckDB fused metrics when partial
   const displayPlot: FusedPlot | null = useMemo(() => {
-    if (lockedTargetPlot) return lockedTargetPlot;
+    const findFusedMatch = (candidate: FusedPlot | null): FusedPlot | null => {
+      if (!fusedPlots.length) return candidate;
+      if (candidate) {
+        const byId = fusedPlots.find((p) => String(p.plot_id) === String(candidate.plot_id));
+        if (byId) return { ...byId, ...candidate, area_m2: Number(candidate.area_m2) > 0 ? candidate.area_m2 : byId.area_m2, building_count: Number(candidate.building_count) > 0 ? candidate.building_count : byId.building_count, bcr: Number(candidate.bcr) > 0 ? candidate.bcr : byId.bcr, far: Number(candidate.far) > 0 ? candidate.far : byId.far, gvi: Number(candidate.gvi) > 0 ? candidate.gvi : byId.gvi, svf: Number(candidate.svf) > 0 ? candidate.svf : byId.svf, integration_r800: Number(candidate.integration_r800) > 0 ? candidate.integration_r800 : byId.integration_r800, poi_density: Number(candidate.poi_density) > 0 ? candidate.poi_density : byId.poi_density };
+        const cname = String(candidate.name || "");
+        const byName = fusedPlots.find(
+          (p) =>
+            cname &&
+            (String(p.name || "").includes(cname) ||
+              cname.includes(String(p.name || "")) ||
+              (cname.includes("水产") && String(p.name || "").includes("水产")))
+        );
+        const fallback =
+          byName ||
+          [...fusedPlots].sort((a, b) => Number(b.mpi_score ?? 0) - Number(a.mpi_score ?? 0))[0];
+        if (fallback && !(Number(candidate.area_m2) > 0)) {
+          return {
+            ...fallback,
+            name: candidate.name || fallback.name,
+            mpi_score: Number(candidate.mpi_score) > 0 ? candidate.mpi_score : fallback.mpi_score,
+          };
+        }
+        return candidate;
+      }
+      return null;
+    };
+
+    if (lockedTargetPlot) return findFusedMatch(lockedTargetPlot);
     if (selectedPlotId) {
       const hit = fusedPlots.find((p) => String(p.plot_id) === String(selectedPlotId));
       if (hit) return hit;
@@ -201,7 +229,7 @@ export const HomeView: React.FC = () => {
           <div className="space-y-1.5">
             <div className="flex flex-wrap items-center gap-2">
               <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#0071e3]/10 text-[#0071e3] border border-[#0071e3]/20">
-                UltimateDESIGN Studio v7.0 · 桌面原生指挥中枢
+                UltimateDESIGN Studio v7.1 · 桌面原生指挥中枢
               </span>
               <span className="px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-[#1d1d1f] border border-slate-200 flex items-center gap-1">
                 <MapPin className="w-3.5 h-3.5 text-[#0071e3]" />
@@ -501,7 +529,7 @@ export const HomeView: React.FC = () => {
                     <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/80 p-3">
                       <div className="text-xs text-[#515154]">建筑密度 BCR</div>
                       <div className="text-sm font-bold text-[#1d1d1f] font-mono mt-0.5">
-                        {(Number(displayPlot.bcr || 0) * 100).toFixed(1)}%
+                        {((Number(displayPlot.bcr || 0) > 1 ? Number(displayPlot.bcr || 0) : Number(displayPlot.bcr || 0) * 100)).toFixed(1)}%
                       </div>
                       <div className="text-[11px] text-[#515154]">基底覆盖率</div>
                     </div>
@@ -509,10 +537,10 @@ export const HomeView: React.FC = () => {
                     <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/80 p-3">
                       <div className="text-xs text-[#515154]">街景绿视率 GVI</div>
                       <div className="text-sm font-bold text-emerald-700 font-mono mt-0.5">
-                        {(Number(displayPlot.gvi_mean || 0) * 100).toFixed(1)}%
+                        {((Number(displayPlot.gvi_mean || 0) > 1 ? Number(displayPlot.gvi_mean || 0) : Number(displayPlot.gvi_mean || 0) * 100)).toFixed(1)}%
                       </div>
                       <div className="text-[11px] text-[#515154]">
-                        开阔度 SVF {(Number(displayPlot.svf_mean || 0) * 100).toFixed(0)}%
+                        开阔度 SVF {((Number(displayPlot.svf_mean || 0) > 1 ? Number(displayPlot.svf_mean || 0) : Number(displayPlot.svf_mean || 0) * 100)).toFixed(1)}%
                       </div>
                     </div>
 

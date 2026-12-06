@@ -51,9 +51,9 @@ const MAIN_NAV_ITEMS: Array<{
   shortBadge: string;
 }> = [
   { route: "home", label: "首页指挥中枢", shortBadge: "HUB" },
-  { route: "wb1", label: "工作台 01 · 全息空间诊断", shortBadge: "00-05 · 14" },
-  { route: "wb2", label: "工作台 02 · 博弈与AIGC", shortBadge: "06-08 · 10 · 15" },
-  { route: "wb3", label: "工作台 03 · 数字图则交付", shortBadge: "09 · 11-13 · 16" },
+  { route: "wb1", label: "工作台 01 · 空间诊断", shortBadge: "00-05" },
+  { route: "wb2", label: "工作台 02 · 博弈与AIGC", shortBadge: "06-08·10" },
+  { route: "wb3", label: "工作台 03 · 图则交付", shortBadge: "09·11-16" },
 ];
 
 const QUICK_COPILOT_PROMPTS = [
@@ -128,7 +128,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
       id: "welcome-0",
       role: "assistant",
       content:
-        "您好！我是 **UltimateDESIGN v7.0 全局规划师副驾**。我已实时连接当前工程的 **DuckDB Spatial 空间融合宽表** 与 **Hybrid RAG 城乡规划法定规范库**。您可以在任意工作台随时向我提问法规条文、地块指标或策略建议。",
+        "您好！我是 **UltimateDESIGN v7.1 全局规划师副驾**。我已实时连接当前工程的 **DuckDB Spatial 空间融合宽表** 与 **Hybrid RAG 城乡规划法定规范库**。您可以在任意工作台随时向我提问法规条文、地块指标或策略建议。",
       timestamp: "刚刚",
       stage_label: "全局规划知识引擎已就绪",
       citations: [
@@ -152,7 +152,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
   const [settingsForm, setSettingsForm] = useState<SystemSettingsPayload>({
     llm_provider: "deepseek",
     llm_model: "deepseek-chat",
-    llm_base_url: "https://api.deepseek.com/v1",
+    llm_base_url: "https://api.deepseek.com/chat/completions",
     llm_api_key: "",
     llm_api_key_masked: "",
     sd_api_url: "http://127.0.0.1:7860",
@@ -527,16 +527,16 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
       {/* Fixed 52px Apple HIG Light Frosted Top Navigation Bar */}
       <header className="ud-glass-bar fixed top-0 left-0 right-0 z-40 h-[52px] px-4 flex items-center justify-between gap-3 select-none">
         {/* Left: Brand Identity & Multi-Project Switcher */}
-        <div className="flex items-center gap-3 min-w-0">
+        <div className="flex items-center gap-2.5 shrink-0 min-w-0">
           <button
             type="button"
             onClick={() => setActiveRoute("home")}
-            className="flex items-center gap-2.5 text-left group focus:outline-none"
+            className="flex items-center gap-2 text-left group focus:outline-none shrink-0"
           >
-            <div className="w-8 h-8 rounded-xl bg-[#0071e3] text-white flex items-center justify-center shadow-sm group-hover:bg-[#0077ed] transition-colors">
+            <div className="w-8 h-8 rounded-xl bg-[#0071e3] text-white flex items-center justify-center shadow-sm group-hover:bg-[#0077ed] transition-colors shrink-0">
               <Compass className="w-4.5 h-4.5" />
             </div>
-            <div className="leading-tight">
+            <div className="leading-tight whitespace-nowrap">
               <div className="flex items-center gap-1.5">
                 <span className="font-bold text-[14px] tracking-tight text-[#1d1d1f]">
                   UltimateDESIGN
@@ -545,28 +545,29 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                   v7.1 Studio
                 </span>
               </div>
-              <div className="text-[11px] text-[#515154] truncate max-w-[180px]">
+              <div className="hidden min-[1820px]:block text-[11px] text-[#515154] truncate max-w-[180px]">
                 DuckDB Spatial · 原生桌面工作站
               </div>
             </div>
           </button>
 
-          <div className="h-5 w-[1px] bg-black/10 mx-1" />
+          <div className="h-5 w-[1px] bg-black/10 mx-0.5 shrink-0" />
 
           {/* Multi-Project Switcher Dropdown */}
-          <div className="relative">
+          <div className="relative shrink-0">
             <button
               type="button"
+              data-testid="project-switcher-btn"
               onClick={() => {
                 setProjectMenuOpen((v) => !v);
                 setStageMenuOpen(false);
               }}
-              className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white/90 hover:bg-white border border-black/10 text-[12px] font-medium text-[#1d1d1f] shadow-2xs transition-all"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/90 hover:bg-white border border-black/10 text-[12px] font-medium text-[#1d1d1f] shadow-2xs transition-all whitespace-nowrap"
               title="切换或新建独立 DuckDB Spatial 规划工程库"
             >
-              <Database className="w-3.5 h-3.5 text-[#0071e3]" />
-              <span className="truncate max-w-[175px]">{activeProject.name}</span>
-              <ChevronDown className="w-3.5 h-3.5 text-[#515154]" />
+              <Database className="w-3.5 h-3.5 text-[#0071e3] shrink-0" />
+              <span className="truncate max-w-[120px] min-[1820px]:max-w-[175px]">{activeProject.name}</span>
+              <ChevronDown className="w-3.5 h-3.5 text-[#515154] shrink-0" />
             </button>
 
             {projectMenuOpen && (
@@ -599,6 +600,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                       🎓 学生课程设计建库向导（纯净隔离 · 零串库污染）
                     </div>
                     <select
+                      data-testid="new-project-preset"
                       value={newProjectPresetId}
                       onChange={(e) => {
                         const val = e.target.value;
@@ -693,7 +695,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
         </div>
 
         {/* Center: Main Workbench Navigation Pills */}
-        <nav className="flex items-center gap-1 bg-black/[0.04] p-1 rounded-xl border border-black/[0.05]">
+        <nav className="flex items-center gap-1 bg-black/[0.04] p-1 rounded-xl border border-black/[0.05] shrink-0">
           {MAIN_NAV_ITEMS.map((item) => {
             const isActive = activeRoute === item.route;
             return (
@@ -701,7 +703,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                 key={item.route}
                 type="button"
                 onClick={() => setActiveRoute(item.route)}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-semibold transition-all ${
+                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-semibold whitespace-nowrap transition-all ${
                   isActive
                     ? "bg-white text-[#0071e3] shadow-xs border border-black/6"
                     : "text-[#515154] hover:text-[#1d1d1f] hover:bg-white/50"
@@ -709,7 +711,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
               >
                 <span>{item.label}</span>
                 <span
-                  className={`text-[10px] px-1.5 py-0.2 rounded-full ${
+                  className={`hidden min-[1820px]:inline-block text-[10px] px-1.5 py-0.2 rounded-full ${
                     isActive
                       ? "bg-[#0071e3]/10 text-[#0071e3]"
                       : "bg-black/6 text-[#515154]"
@@ -723,40 +725,40 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
         </nav>
 
         {/* Right: 17-Stage Matrix Dropdown, Locked Target Plot Badge, sc-datav Popout, Settings & Copilot */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 shrink-0">
           {/* Locked Target Plot Pill */}
           {lockedTargetPlot && (
             <button
               type="button"
               onClick={() => navigateToStage("05")}
-              className="hidden xl:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#10b981]/12 text-[#065f46] border border-[#10b981]/25 text-[11px] font-semibold"
+              className="hidden min-[1820px]:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#10b981]/12 text-[#065f46] border border-[#10b981]/25 text-[11px] font-semibold whitespace-nowrap"
               title="当前工作台已锁定的靶向更新地块"
             >
-              <MapPin className="w-3.5 h-3.5 text-[#10b981]" />
-              <span className="truncate max-w-[125px]">
+              <MapPin className="w-3.5 h-3.5 text-[#10b981] shrink-0" />
+              <span className="truncate max-w-[110px]">
                 靶向: {lockedTargetPlot.name}
               </span>
             </button>
           )}
 
           {/* 17-Stage Quick Jump Matrix */}
-          <div className="relative">
+          <div className="relative shrink-0">
             <button
               type="button"
               onClick={() => {
                 setStageMenuOpen((v) => !v);
                 setProjectMenuOpen(false);
               }}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white hover:bg-white/95 border border-black/10 text-[12px] font-semibold text-[#1d1d1f] shadow-2xs"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white hover:bg-white/95 border border-black/10 text-[12px] font-semibold text-[#1d1d1f] shadow-2xs whitespace-nowrap"
             >
-              <Layers className="w-3.5 h-3.5 text-[#0071e3]" />
+              <Layers className="w-3.5 h-3.5 text-[#0071e3] shrink-0" />
               <span>
-                阶段 {currentStageMeta.code} · {currentStageMeta.name.slice(0, 8)}
+                阶段 {currentStageMeta.code}
               </span>
               <span className="px-1.5 py-0.2 rounded-full bg-[#10b981]/15 text-[#065f46] text-[10px] font-bold">
                 {completedCount}/17
               </span>
-              <ChevronDown className="w-3.5 h-3.5 text-[#515154]" />
+              <ChevronDown className="w-3.5 h-3.5 text-[#515154] shrink-0" />
             </button>
 
             {stageMenuOpen && (
@@ -850,18 +852,19 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
           <button
             type="button"
             onClick={() => openDatavPopout(activeProjectId)}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white hover:bg-[#0071e3]/8 border border-black/10 text-[12px] font-semibold text-[#1d1d1f] transition-colors"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white hover:bg-[#0071e3]/8 border border-black/10 text-[12px] font-semibold text-[#1d1d1f] whitespace-nowrap shrink-0 transition-colors"
             title="在独立副屏窗口中弹出 sc-datav 全屏空间态势驾驶舱（双屏答辩投影）"
           >
-            <MonitorUp className="w-3.5 h-3.5 text-[#0071e3]" />
-            <span className="hidden md:inline">副屏大屏</span>
+            <MonitorUp className="w-3.5 h-3.5 text-[#0071e3] shrink-0" />
+            <span className="hidden lg:inline">副屏大屏</span>
           </button>
 
           {/* System & API Settings Modal Trigger */}
           <button
             type="button"
+            data-testid="settings-open-btn"
             onClick={() => setSettingsOpen(true)}
-            className="p-2 rounded-lg bg-white hover:bg-black/5 border border-black/10 text-[#1d1d1f] transition-colors"
+            className="p-2 rounded-lg bg-white hover:bg-black/5 border border-black/10 text-[#1d1d1f] shrink-0 transition-colors"
             title="大模型与本地引擎设置"
           >
             <Settings className="w-4 h-4 text-[#515154]" />
@@ -871,7 +874,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
           <button
             type="button"
             onClick={() => setCopilotOpen(!copilotOpen)}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-semibold transition-all ${
+            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-semibold whitespace-nowrap shrink-0 transition-all ${
               copilotOpen
                 ? "bg-[#0071e3] text-white shadow-xs"
                 : "bg-white hover:bg-[#0071e3]/10 text-[#0071e3] border border-[#0071e3]/30"
@@ -1276,6 +1279,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                     大模型服务商
                   </label>
                   <select
+                    data-testid="settings-llm-provider"
                     value={settingsForm.llm_provider || "deepseek"}
                     onChange={(e) => {
                       const nextProvider = e.target.value;
