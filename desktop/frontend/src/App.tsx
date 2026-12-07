@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useState } from "react";
 import { AppShell } from "./components/AppShell";
 import { ensureRuntimeInitialized } from "./services/apiClient";
 import { useStudioStore } from "./store/useStudioStore";
@@ -8,17 +8,28 @@ import { Workbench02View } from "./views/Workbench02View";
 import { Workbench03View } from "./views/Workbench03View";
 import { DatavPopoutView } from "./views/DatavPopoutView";
 
+function isTypingInInput(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.dataset.udCommandInput === "true") return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+    return true;
+  }
+  return Boolean(target.isContentEditable || target.closest("[contenteditable='true']"));
+}
+
 export const App: React.FC = () => {
   const {
     activeRoute,
     setActiveRoute,
-    copilotOpen,
     setCopilotOpen,
     setSettingsOpen,
     refreshSystemHud,
     refreshFusedPlots,
     refreshJobs,
   } = useStudioStore();
+
+  const [stageSwitcherOpen, setStageSwitcherOpen] = useState(false);
 
   useEffect(() => {
     const syncRouteFromHash = () => {
@@ -62,7 +73,74 @@ export const App: React.FC = () => {
       window.removeEventListener("hashchange", syncRouteFromHash);
       unsubscribeMenu?.();
     };
-  }, [setActiveRoute, setCopilotOpen, setSettingsOpen, refreshSystemHud, refreshFusedPlots, refreshJobs, copilotOpen]);
+  }, [setActiveRoute, setCopilotOpen, setSettingsOpen, refreshSystemHud, refreshFusedPlots, refreshJobs]);
+
+  // Global keyboard shortcuts & cross-view stage switcher event bridge
+  useEffect(() => {
+    const handleToggleEvent = () => {
+      setStageSwitcherOpen((prev) => !prev);
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+
+      if (e.key === "Escape") {
+        const popoversEvent = new CustomEvent("ud:close-shell-popovers", {
+          cancelable: true,
+        });
+        const notConsumed = window.dispatchEvent(popoversEvent);
+        if (!notConsumed) {
+          e.preventDefault();
+          return;
+        }
+
+        const state = useStudioStore.getState();
+        if (state.settingsOpen) {
+          e.preventDefault();
+          setSettingsOpen(false);
+          return;
+        }
+
+        // Respect any view-level dialog/lightbox before closing the Copilot drawer
+        if (document.querySelector("[data-ud-view-modal='true']")) {
+          return;
+        }
+
+        if (state.copilotOpen) {
+          e.preventDefault();
+          setCopilotOpen(false);
+        }
+        return;
+      }
+
+      if (isTypingInInput(e.target)) {
+        return;
+      }
+
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod || e.altKey || e.shiftKey) return;
+
+      const keyLower = e.key.toLowerCase();
+      if (keyLower === "k") {
+        e.preventDefault();
+        setStageSwitcherOpen((prev) => !prev);
+      } else if (e.key === ",") {
+        e.preventDefault();
+        setStageSwitcherOpen(false);
+        setSettingsOpen(true);
+      } else if (e.key === "/") {
+        e.preventDefault();
+        setCopilotOpen(!useStudioStore.getState().copilotOpen);
+      }
+    };
+
+    window.addEventListener("ud:toggle-stage-switcher", handleToggleEvent);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("ud:toggle-stage-switcher", handleToggleEvent);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [setCopilotOpen, setSettingsOpen]);
 
   if (
     activeRoute === "datav-popout" ||
@@ -73,11 +151,16 @@ export const App: React.FC = () => {
   }
 
   return (
-    <AppShell>
-      {activeRoute === "home" && <HomeView />}
-      {activeRoute === "wb1" && <Workbench01View />}
-      {activeRoute === "wb2" && <Workbench02View />}
-      {activeRoute === "wb3" && <Workbench03View />}
+    <AppShell
+      stageSwitcherOpen={stageSwitcherOpen}
+      onStageSwitcherOpenChange={setStageSwitcherOpen}
+    >
+      <div key={activeRoute} className="ud-page-enter min-h-full">
+        {activeRoute === "home" && <HomeView />}
+        {activeRoute === "wb1" && <Workbench01View />}
+        {activeRoute === "wb2" && <Workbench02View />}
+        {activeRoute === "wb3" && <Workbench03View />}
+      </div>
     </AppShell>
   );
 };

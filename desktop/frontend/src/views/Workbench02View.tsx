@@ -5,17 +5,20 @@ import {
   ArrowLeftRight,
   BookOpen,
   Building2,
+  Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Compass,
+  Copy,
   FolderOpen,
   Image as ImageIcon,
   Layers,
   Loader2,
   Lock,
   MapPin,
-  PieChart,
   Play,
   Plus,
   RefreshCw,
@@ -23,12 +26,12 @@ import {
   Scale,
   Settings,
   ShieldCheck,
-  Sliders,
   Sparkles,
   Target,
   Trash2,
   Upload,
   Users,
+  X,
 } from "lucide-react";
 import {
   apiGet,
@@ -220,6 +223,12 @@ const DEFAULT_FALLBACK_PLOT: FusedPlot = {
   priority_tier: "近期示范更新 (Tier 1)",
 };
 
+const formatRatioPct = (val: unknown, fallbackFraction: number): string => {
+  const num = Number(val);
+  const safe = Number.isFinite(num) && val !== null && val !== undefined ? num : fallbackFraction;
+  return (safe > 1 ? safe : safe * 100).toFixed(1);
+};
+
 export const Workbench02View: React.FC = () => {
   const {
     activeSubTab,
@@ -399,6 +408,10 @@ export const Workbench02View: React.FC = () => {
   ]);
   const [matrixSaving, setMatrixSaving] = useState(false);
   const [matrixFeedback, setMatrixFeedback] = useState<string | null>(null);
+  const [expandedCitations, setExpandedCitations] = useState<Record<string, boolean>>({
+    "r2-consensus": true,
+    "r3-final": true,
+  });
 
   const radarChartRef = useRef<HTMLDivElement | null>(null);
   const radarInstanceRef = useRef<echarts.ECharts | null>(null);
@@ -457,7 +470,7 @@ export const Workbench02View: React.FC = () => {
   const [beforeAfterDeltas, setBeforeAfterDeltas] = useState<BeforeAfterMetric[]>([
     {
       label: "绿视率 GVI 提升",
-      before: `${((targetPlot.gvi_mean || 0.21) * 100).toFixed(1)}%`,
+      before: `${formatRatioPct(targetPlot.gvi_mean, 0.21)}%`,
       after: "31.4%",
       delta: "+10.4%",
       positive: true,
@@ -486,6 +499,7 @@ export const Workbench02View: React.FC = () => {
   ]);
   const swipeContainerRef = useRef<HTMLDivElement | null>(null);
   const isDraggingSwipeRef = useRef(false);
+  const [isDraggingSwipe, setIsDraggingSwipe] = useState(false);
 
   // ============================================================================
   // SUB-VIEW 4: Stage 15 (AI 效果图工坊 — 极简全自定义 + 多参考图 + 迭代微调)
@@ -503,6 +517,8 @@ export const Workbench02View: React.FC = () => {
   const [imageSize, setImageSize] = useState<"1K" | "2K">("1K");
   const [uploadedRefs, setUploadedRefs] = useState<UploadedRefItem[]>([]);
   const [uploadingRef, setUploadingRef] = useState<boolean>(false);
+  const [isDragOverRef, setIsDragOverRef] = useState<boolean>(false);
+  const dragDepthRef = useRef<number>(0);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const [refineSource, setRefineSource] = useState<{
     title: string;
@@ -510,6 +526,8 @@ export const Workbench02View: React.FC = () => {
     outputPath: string;
   } | null>(null);
   const [lightboxItem, setLightboxItem] = useState<RenderGalleryItem | null>(null);
+  const [copiedLightboxPrompt, setCopiedLightboxPrompt] = useState<boolean>(false);
+  const [renderElapsedSec, setRenderElapsedSec] = useState<number>(0);
   const [providerStatus, setProviderStatus] = useState<{
     effectiveProvider: string;
     effectiveLabel: string;
@@ -642,30 +660,61 @@ export const Workbench02View: React.FC = () => {
   }, [activeProjectId, targetPlot.name, targetPlot.far, settingsOpen]);
 
   // ============================================================================
+  // ECharts 5 Lifecycle Cleanup Across Sub-Tabs
+  // ============================================================================
+  useEffect(() => {
+    if (currentTab !== "strategy" && radarInstanceRef.current) {
+      radarInstanceRef.current.dispose();
+      radarInstanceRef.current = null;
+    }
+    if (currentTab !== "master-plan" && landuseInstanceRef.current) {
+      landuseInstanceRef.current.dispose();
+      landuseInstanceRef.current = null;
+    }
+  }, [currentTab]);
+
+  useEffect(() => {
+    return () => {
+      radarInstanceRef.current?.dispose();
+      radarInstanceRef.current = null;
+      landuseInstanceRef.current?.dispose();
+      landuseInstanceRef.current = null;
+    };
+  }, []);
+
+  // ============================================================================
   // ECharts 5: Stage 07 Dynamic Consensus Radar
   // ============================================================================
   useEffect(() => {
-    if (currentTab !== "strategy" || !radarChartRef.current) return;
-    if (!radarInstanceRef.current) {
-      radarInstanceRef.current = echarts.init(radarChartRef.current);
-    }
-    const chart = radarInstanceRef.current;
+    const el = radarChartRef.current;
+    if (currentTab !== "strategy" || !el) return;
+    const existing = echarts.getInstanceByDom(el);
+    const chart = existing || echarts.init(el);
+    radarInstanceRef.current = chart;
 
     const option: echarts.EChartsOption = {
+      animation: true,
+      animationDuration: 680,
+      animationDurationUpdate: 520,
+      animationEasing: "cubicOut",
+      animationEasingUpdate: "cubicOut",
       tooltip: {
         trigger: "item",
-        backgroundColor: "rgba(255,255,255,0.96)",
-        borderColor: "rgba(0,0,0,0.1)",
+        backgroundColor: "rgba(255,255,255,0.97)",
+        borderColor: "rgba(15,23,42,0.08)",
+        borderWidth: 1,
         textStyle: { color: "#1d1d1f", fontSize: 12 },
       },
       legend: {
         bottom: 0,
+        itemWidth: 12,
+        itemHeight: 8,
         data: ["首轮初始分歧态", "三轮博弈达成共识态"],
         textStyle: { color: "#515154", fontSize: 11, fontWeight: 600 },
       },
       radar: {
         radius: "62%",
-        center: ["50%", "46%"],
+        center: ["50%", "45%"],
         indicator: [
           { name: "空间品质", max: 100 },
           { name: "经济可行", max: 100 },
@@ -680,31 +729,35 @@ export const Workbench02View: React.FC = () => {
         },
         splitArea: {
           areaStyle: {
-            color: ["rgba(0,113,227,0.02)", "rgba(0,113,227,0.05)"],
+            color: ["rgba(0,113,227,0.018)", "rgba(0,113,227,0.045)"],
           },
         },
         splitLine: {
-          lineStyle: { color: "rgba(0,0,0,0.08)" },
+          lineStyle: { color: "rgba(15,23,42,0.075)" },
+        },
+        axisLine: {
+          lineStyle: { color: "rgba(15,23,42,0.075)" },
         },
       },
       series: [
         {
           name: "三主体博弈共识演进",
           type: "radar",
+          symbolSize: 5,
           data: [
             {
               value: consensusScores.initial,
               name: "首轮初始分歧态",
-              lineStyle: { color: "#f59e0b", width: 2, type: "dashed" },
+              lineStyle: { color: "#f59e0b", width: 1.8, type: "dashed" },
               itemStyle: { color: "#f59e0b" },
-              areaStyle: { color: "rgba(245, 158, 11, 0.14)" },
+              areaStyle: { color: "rgba(245, 158, 11, 0.12)" },
             },
             {
               value: consensusScores.final,
               name: "三轮博弈达成共识态",
-              lineStyle: { color: "#0071e3", width: 2.5 },
+              lineStyle: { color: "#0071e3", width: 2.4 },
               itemStyle: { color: "#0071e3" },
-              areaStyle: { color: "rgba(0, 113, 227, 0.22)" },
+              areaStyle: { color: "rgba(0, 113, 227, 0.20)" },
             },
           ],
         },
@@ -712,9 +765,17 @@ export const Workbench02View: React.FC = () => {
     };
 
     chart.setOption(option);
-    const handleResize = () => chart.resize();
+    const handleResize = () => {
+      if (!chart.isDisposed()) chart.resize();
+    };
+    const resizeObserver =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => handleResize())
+        : null;
+    resizeObserver?.observe(el);
     window.addEventListener("resize", handleResize);
     return () => {
+      resizeObserver?.disconnect();
       window.removeEventListener("resize", handleResize);
     };
   }, [currentTab, consensusScores]);
@@ -738,7 +799,29 @@ export const Workbench02View: React.FC = () => {
     const her = Number((100 - comm - resi - grn - pub).toFixed(1));
 
     const siteAreaM2 = targetPlot.area_m2 || 148500;
+    const baselineFar = targetPlot.far ?? 1.92;
+    const baselineGfaM2 = Math.round(siteAreaM2 * baselineFar);
     const totalGfaM2 = Math.round(siteAreaM2 * sandboxFar);
+    const gfaDeltaWan = (totalGfaM2 - baselineGfaM2) / 10000;
+    const greenCompliant = grn >= 20;
+    const farCompliant = sandboxFar <= 2.5;
+    const pubCompliant = pub >= 8;
+
+    let equilibriumTone: "emerald" | "amber" | "crimson" = "emerald";
+    let equilibriumText = "动态容量平衡 · 控规与财务自平衡达标";
+    if (!greenCompliant) {
+      equilibriumTone = "crimson";
+      equilibriumText = "绿地率低于 20% 国标底线 · 建议上调开敞绿地";
+    } else if (!farCompliant) {
+      equilibriumTone = "amber";
+      equilibriumText = "FAR 超出风貌协调区 2.50 上限 · 建议适度降容";
+    } else if (!pubCompliant) {
+      equilibriumTone = "amber";
+      equilibriumText = "社区公服低于 8% 建议线 · 需补齐养老托育配建";
+    } else if (sandboxFar < 1.5) {
+      equilibriumTone = "amber";
+      equilibriumText = "开发容量偏低 · 修缮改造成本回收周期偏长";
+    }
 
     return {
       comm,
@@ -747,7 +830,10 @@ export const Workbench02View: React.FC = () => {
       pub,
       her: Math.max(0, her),
       siteAreaM2,
+      baselineFar,
+      baselineGfaM2,
       totalGfaM2,
+      gfaDeltaWan,
       commGfa: Math.round(totalGfaM2 * (comm / 100)),
       resiGfa: Math.round(totalGfaM2 * (resi / 100)),
       pubGfa: Math.round(totalGfaM2 * (pub / 100)),
@@ -755,8 +841,11 @@ export const Workbench02View: React.FC = () => {
       greenAreaM2: Math.round(siteAreaM2 * (grn / 100)),
       estimatedResidents: Math.round((totalGfaM2 * (resi / 100)) / 35),
       estimatedJobs: Math.round((totalGfaM2 * ((comm + her) / 100)) / 22),
-      greenCompliant: grn >= 20,
-      farCompliant: sandboxFar <= 2.5,
+      greenCompliant,
+      farCompliant,
+      pubCompliant,
+      equilibriumTone,
+      equilibriumText,
     };
   }, [
     commercialPct,
@@ -766,36 +855,61 @@ export const Workbench02View: React.FC = () => {
     heritageMixPct,
     sandboxFar,
     targetPlot.area_m2,
+    targetPlot.far,
   ]);
 
   useEffect(() => {
-    if (currentTab !== "master-plan" || !landuseChartRef.current) return;
-    if (!landuseInstanceRef.current) {
-      landuseInstanceRef.current = echarts.init(landuseChartRef.current);
-    }
-    const chart = landuseInstanceRef.current;
+    const el = landuseChartRef.current;
+    if (currentTab !== "master-plan" || !el) return;
+    const existing = echarts.getInstanceByDom(el);
+    const chart = existing || echarts.init(el);
+    landuseInstanceRef.current = chart;
 
     const option: echarts.EChartsOption = {
+      animation: true,
+      animationDuration: 620,
+      animationDurationUpdate: 460,
+      animationEasing: "cubicOut",
+      animationEasingUpdate: "cubicOut",
+      title: {
+        text: `${(normalizedLanduse.totalGfaM2 / 10000).toFixed(2)}`,
+        subtext: "万㎡ 计容总建面",
+        left: "center",
+        top: "35%",
+        textStyle: {
+          fontSize: 16,
+          fontWeight: 700,
+          color: "#1d1d1f",
+        },
+        subtextStyle: {
+          fontSize: 10,
+          color: "#6e6e73",
+          fontWeight: 600,
+        },
+      },
       tooltip: {
         trigger: "item",
         formatter: "{b}: {c}% ({d}%)",
-        backgroundColor: "rgba(255,255,255,0.96)",
-        borderColor: "rgba(0,0,0,0.1)",
+        backgroundColor: "rgba(255,255,255,0.97)",
+        borderColor: "rgba(15,23,42,0.08)",
+        borderWidth: 1,
         textStyle: { color: "#1d1d1f", fontSize: 12 },
       },
       legend: {
         bottom: 0,
-        textStyle: { color: "#515154", fontSize: 11 },
+        itemWidth: 10,
+        itemHeight: 10,
+        textStyle: { color: "#515154", fontSize: 10.5 },
       },
       series: [
         {
           name: "规划用地构成",
           type: "pie",
-          radius: ["45%", "72%"],
+          radius: ["48%", "73%"],
           center: ["50%", "44%"],
           avoidLabelOverlap: true,
           itemStyle: {
-            borderRadius: 8,
+            borderRadius: 7,
             borderColor: "#ffffff",
             borderWidth: 2,
           },
@@ -803,33 +917,33 @@ export const Workbench02View: React.FC = () => {
             show: true,
             formatter: "{b}\n{c}%",
             color: "#1d1d1f",
-            fontSize: 11,
+            fontSize: 10.5,
             fontWeight: 600,
           },
           data: [
             {
               value: normalizedLanduse.comm,
-              name: "商业服务业设施",
+              name: "商业服务业",
               itemStyle: { color: "#f59e0b" },
             },
             {
               value: normalizedLanduse.resi,
-              name: "居住与社区生活",
+              name: "居住与生活",
               itemStyle: { color: "#0071e3" },
             },
             {
               value: normalizedLanduse.grn,
-              name: "绿地与开敞空间",
+              name: "绿地与开敞",
               itemStyle: { color: "#10b981" },
             },
             {
               value: normalizedLanduse.pub,
-              name: "公共管理与公服",
+              name: "公管与公服",
               itemStyle: { color: "#8b5cf6" },
             },
             {
               value: normalizedLanduse.her,
-              name: "文化保护与混合留白",
+              name: "文保与混合",
               itemStyle: { color: "#ec4899" },
             },
           ],
@@ -838,9 +952,17 @@ export const Workbench02View: React.FC = () => {
     };
 
     chart.setOption(option);
-    const handleResize = () => chart.resize();
+    const handleResize = () => {
+      if (!chart.isDisposed()) chart.resize();
+    };
+    const resizeObserver =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => handleResize())
+        : null;
+    resizeObserver?.observe(el);
     window.addEventListener("resize", handleResize);
     return () => {
+      resizeObserver?.disconnect();
       window.removeEventListener("resize", handleResize);
     };
   }, [currentTab, normalizedLanduse]);
@@ -931,6 +1053,9 @@ export const Workbench02View: React.FC = () => {
           };
           streamedTurns.push(newTurn);
           setDebateTurns([...streamedTurns]);
+          if (newTurn.citations.length > 0) {
+            setExpandedCitations((prev) => ({ ...prev, [newTurn.id]: true }));
+          }
         } else if (ev?.radar && Array.isArray(ev.radar.final)) {
           setConsensusScores({
             initial: Array.isArray(ev.radar.initial)
@@ -1079,13 +1204,123 @@ export const Workbench02View: React.FC = () => {
     );
   };
 
-  // Swipe pointer drag handling
+  // Swipe pointer drag handling (60fps sub-pixel smooth clamping)
   const updateSwipeFromClientX = useCallback((clientX: number) => {
     if (!swipeContainerRef.current) return;
     const rect = swipeContainerRef.current.getBoundingClientRect();
     if (rect.width <= 0) return;
     const rel = ((clientX - rect.left) / rect.width) * 100;
-    setSwipePercent(Math.max(2, Math.min(98, Math.round(rel))));
+    const clamped = Math.max(2, Math.min(98, rel));
+    setSwipePercent(Number(clamped.toFixed(2)));
+  }, []);
+
+  // Stage 15 live 0.1s rendering timer choreography
+  useEffect(() => {
+    if (!renderingAigc) {
+      setRenderElapsedSec(0);
+      return;
+    }
+    const startedAt = performance.now();
+    setRenderElapsedSec(0);
+    const timerId = window.setInterval(() => {
+      setRenderElapsedSec((performance.now() - startedAt) / 1000);
+    }, 100);
+    return () => window.clearInterval(timerId);
+  }, [renderingAigc]);
+
+  const liveRenderStepMessage = useMemo(() => {
+    if (
+      renderProgressMsg &&
+      renderProgressMsg !== "正在提交生图任务..." &&
+      renderProgressMsg !== "正在基于当前图微调..."
+    ) {
+      return renderProgressMsg;
+    }
+    if (renderElapsedSec < 1.4) {
+      return refineSource
+        ? "正在锁定上一轮图像底稿与局部微调指令..."
+        : "正在封装空间底图约束与提示词上下文...";
+    }
+    if (renderElapsedSec < 4.5) {
+      return "云端多模态引擎正在推演建筑体块、立面材质与光影...";
+    }
+    return "正在精绘高分辨率街道肌理与建筑细部并回传画布...";
+  }, [renderProgressMsg, renderElapsedSec, refineSource]);
+
+  const estimatedUnitCostLabel = useMemo(() => {
+    if (providerStatus.effectiveProvider === "sd_webui") {
+      return "本地算力 · ¥0.00";
+    }
+    if (!providerStatus.geminiConfigured && providerStatus.effectiveProvider === "offline") {
+      return "离线概念合成 · 免费";
+    }
+    if (selectedGeminiModel === "gemini-3-pro-image") {
+      return "按 Token 实结 · 约 ¥1.20/张";
+    }
+    return imageSize === "2K"
+      ? "按 Token 实结 · 约 ¥0.45/张"
+      : "按 Token 实结 · 约 ¥0.30/张";
+  }, [
+    providerStatus.effectiveProvider,
+    providerStatus.geminiConfigured,
+    selectedGeminiModel,
+    imageSize,
+  ]);
+
+  const navigableGallery = useMemo(
+    () => renderGallery.filter((item) => Boolean(item.imageUrl)),
+    [renderGallery]
+  );
+
+  const currentLightboxIndex = useMemo(() => {
+    if (!lightboxItem) return -1;
+    return navigableGallery.findIndex((item) => item.id === lightboxItem.id);
+  }, [lightboxItem, navigableGallery]);
+
+  useEffect(() => {
+    if (!lightboxItem) return;
+    setCopiedLightboxPrompt(false);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setLightboxItem(null);
+      } else if (e.key === "ArrowLeft" && navigableGallery.length > 1) {
+        e.preventDefault();
+        const prevIdx =
+          (currentLightboxIndex - 1 + navigableGallery.length) %
+          navigableGallery.length;
+        setLightboxItem(navigableGallery[prevIdx]);
+      } else if (e.key === "ArrowRight" && navigableGallery.length > 1) {
+        e.preventDefault();
+        const nextIdx = (currentLightboxIndex + 1) % navigableGallery.length;
+        setLightboxItem(navigableGallery[nextIdx]);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [lightboxItem, navigableGallery, currentLightboxIndex]);
+
+  const handleCopyPromptText = useCallback(async (promptText: string) => {
+    if (!promptText) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(promptText);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = promptText;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      setCopiedLightboxPrompt(true);
+      window.setTimeout(() => setCopiedLightboxPrompt(false), 1800);
+    } catch (_err) {
+      setAigcFeedback("提示词已准备就绪，可手动选中复制。");
+    }
   }, []);
 
   // Stage 15 handlers
@@ -1108,61 +1343,120 @@ export const Workbench02View: React.FC = () => {
     }
   };
 
+  const uploadReferenceFiles = useCallback(
+    async (rawFiles: File[], source: "picker" | "drop" | "paste" = "picker") => {
+      const imageFiles = rawFiles.filter(
+        (f) =>
+          f.type.startsWith("image/") || /\.(png|jpe?g|webp|bmp)$/i.test(f.name)
+      );
+      if (imageFiles.length === 0) {
+        if (source === "drop") {
+          setAigcFeedback("请拖入 PNG / JPG / WebP 格式的图像文件。");
+        }
+        return;
+      }
+
+      const effectiveMode =
+        generationMode === "text_only" ? "photo_guided" : generationMode;
+      const maxSlots = effectiveMode === "gis_guided" ? 3 : 4;
+      const remaining = Math.max(0, maxSlots - uploadedRefs.length);
+      if (remaining === 0) {
+        setAigcFeedback(
+          `当前模式最多附带 ${maxSlots} 张参考图，请先移除已有图片后再添加。`
+        );
+        return;
+      }
+
+      const picked = imageFiles.slice(0, remaining);
+      setUploadingRef(true);
+      setAigcFeedback(null);
+      try {
+        const added: UploadedRefItem[] = [];
+        const stamp = new Date()
+          .toTimeString()
+          .slice(0, 8)
+          .replace(/:/g, "");
+        for (let i = 0; i < picked.length; i += 1) {
+          const file = picked[i];
+          const ext =
+            file.type === "image/jpeg"
+              ? "jpg"
+              : file.type === "image/webp"
+              ? "webp"
+              : "png";
+          const safeName =
+            !file.name || file.name === "image.png"
+              ? `${source === "paste" ? "粘贴参考图" : "拖入参考图"}-${stamp}-${i + 1}.${ext}`
+              : file.name;
+          const dataUrl = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ""));
+            reader.onerror = () =>
+              reject(new Error(`读取图片「${safeName}」失败`));
+            reader.readAsDataURL(file);
+          });
+          const res = await apiPost<any>("/api/v1/aigc/stage15/upload-reference", {
+            filename: safeName,
+            data_base64: dataUrl,
+          });
+          if (res?.file_path && res?.image_url) {
+            added.push({
+              path: String(res.file_path),
+              url: buildApiUrl(String(res.image_url), true),
+              name: safeName,
+            });
+          }
+        }
+        if (added.length > 0) {
+          if (generationMode === "text_only") {
+            setGenerationMode("photo_guided");
+            setStrictReference(false);
+          }
+          setUploadedRefs((prev) => [...prev, ...added].slice(0, maxSlots));
+          const verb =
+            source === "paste" ? "粘贴" : source === "drop" ? "拖入" : "添加";
+          setAigcFeedback(
+            added.length === 1
+              ? `已${verb}参考图「${added[0].name}」`
+              : `已批量${verb} ${added.length} 张参考图`
+          );
+        }
+      } catch (err: any) {
+        setAigcFeedback(`上传参考图失败：${err?.message || String(err)}`);
+      } finally {
+        setUploadingRef(false);
+      }
+    },
+    [generationMode, uploadedRefs.length]
+  );
+
   const handleUploadReferencePhoto = async (
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
     const files = Array.from(e.target.files || []);
+    e.target.value = "";
     if (files.length === 0) return;
-    const maxSlots = generationMode === "gis_guided" ? 3 : 4;
-    const remaining = Math.max(0, maxSlots - uploadedRefs.length);
-    if (remaining === 0) {
-      setAigcFeedback(`当前模式最多附带 ${maxSlots} 张参考图，请先移除已有图片后再添加。`);
-      e.target.value = "";
-      return;
-    }
-    const picked = files.slice(0, remaining);
-    setUploadingRef(true);
-    setAigcFeedback(null);
-    try {
-      const added: UploadedRefItem[] = [];
-      for (const file of picked) {
-        const dataUrl = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result || ""));
-          reader.onerror = () => reject(new Error(`读取图片「${file.name}」失败`));
-          reader.readAsDataURL(file);
-        });
-        const res = await apiPost<any>("/api/v1/aigc/stage15/upload-reference", {
-          filename: file.name,
-          data_base64: dataUrl,
-        });
-        if (res?.file_path && res?.image_url) {
-          added.push({
-            path: String(res.file_path),
-            url: buildApiUrl(String(res.image_url), true),
-            name: file.name,
-          });
-        }
-      }
-      if (added.length > 0) {
-        setUploadedRefs((prev) => [...prev, ...added].slice(0, maxSlots));
-        if (generationMode === "text_only") {
-          setGenerationMode("photo_guided");
-          setStrictReference(false);
-        }
-        setAigcFeedback(
-          added.length === 1
-            ? `已添加参考图「${added[0].name}」`
-            : `已批量添加 ${added.length} 张参考图`
-        );
-      }
-    } catch (err: any) {
-      setAigcFeedback(`上传参考图失败：${err?.message || String(err)}`);
-    } finally {
-      setUploadingRef(false);
-      e.target.value = "";
-    }
+    await uploadReferenceFiles(files, "picker");
   };
+
+  const handleStage15Paste = useCallback(
+    (e: React.ClipboardEvent<HTMLElement>) => {
+      const items = Array.from(e.clipboardData?.items || []);
+      const pastedImages: File[] = [];
+      for (const item of items) {
+        if (item.kind === "file" && item.type.startsWith("image/")) {
+          const f = item.getAsFile();
+          if (f) pastedImages.push(f);
+        }
+      }
+      if (pastedImages.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        void uploadReferenceFiles(pastedImages, "paste");
+      }
+    },
+    [uploadReferenceFiles]
+  );
 
   const handleRemoveRefAt = (idx: number) => {
     setUploadedRefs((prev) => prev.filter((_, i) => i !== idx));
@@ -1415,67 +1709,80 @@ export const Workbench02View: React.FC = () => {
     }
   };
 
+  const activeTabIndex = Math.max(
+    0,
+    WB2_TABS.findIndex((t) => t.key === currentTab)
+  );
+  const totalWeightSum = Math.max(1, govWeight + residentWeight + developerWeight);
+  const allCitationsExpanded = useMemo(() => {
+    const withCitations = debateTurns.filter((t) => t.citations && t.citations.length > 0);
+    return (
+      withCitations.length > 0 &&
+      withCitations.every((t) => Boolean(expandedCitations[t.id]))
+    );
+  }, [debateTurns, expandedCitations]);
+
   return (
-    <div className="min-h-full bg-[#f5f5f7] text-[#1d1d1f] p-5 space-y-4">
+    <div className="min-h-full bg-[var(--ud-bg-canvas,#f6f7f9)] text-[#1d1d1f] px-5 py-4 space-y-3.5">
       {/* Top Target Plot Anchor Banner */}
-      <section className="ud-card p-4 bg-white border border-black/8">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-start gap-3">
-            <div className="w-10 h-10 rounded-2xl bg-[#0071e3]/10 text-[#0071e3] flex items-center justify-center shrink-0 mt-0.5">
-              <Target className="w-5 h-5" />
+      <section className="ud-card px-4 py-3 bg-white border border-black/[0.075]">
+        <div className="flex flex-wrap items-center justify-between gap-3.5">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#0071e3]/14 to-[#0071e3]/6 text-[#0071e3] ring-1 ring-[#0071e3]/15 flex items-center justify-center shrink-0">
+              <Target className="w-4.5 h-4.5" />
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="px-2 py-0.5 rounded-full bg-[#10b981]/15 text-[#065f46] text-[11px] font-bold flex items-center gap-1">
+                <span className="px-2 py-0.5 rounded-full bg-[#10b981]/12 text-[#047857] ring-1 ring-[#10b981]/20 text-[11px] font-semibold flex items-center gap-1">
                   <Lock className="w-3 h-3" />
                   <span>当前锚定靶向地块</span>
                 </span>
-                <h1 className="text-[16px] font-bold text-[#1d1d1f]">
+                <h1 className="text-[15px] font-bold tracking-[-0.01em] text-[#1d1d1f] truncate">
                   {targetPlot.name}
                 </h1>
-                <span className="px-2 py-0.5 rounded-md bg-[#f5f5f7] border border-black/8 text-[11px] font-mono text-[#515154]">
-                  单元编码 {targetPlot.plot_id}
+                <span className="px-2 py-0.5 rounded-md bg-[#f5f6f8] border border-black/[0.07] text-[11px] font-mono ud-tabular tabular-nums text-[#515154]">
+                  {targetPlot.plot_id || "CC-CORE-01"}
                 </span>
-                <span className="px-2 py-0.5 rounded-md bg-[#0071e3]/10 text-[#0071e3] text-[11px] font-semibold">
+                <span className="px-2 py-0.5 rounded-md bg-[#0071e3]/[0.08] text-[#0071e3] text-[11px] font-medium">
                   {targetPlot.dominant_landuse || "历史风貌与商住混合更新单元"}
                 </span>
               </div>
-              <p className="text-[12px] text-[#515154] mt-1">
-                工作台 02 的三主体博弈权重、用地平衡容量沙盘、卷帘改造对比及 AI 规划效果图工坊均实时锚定该靶向地块的 DuckDB 空间诊断指标。
+              <p className="text-[11.5px] text-[#6e6e73] mt-0.5 truncate">
+                三主体博弈权重、用地平衡容量沙盘、卷帘改造对比与 AI 规划效果图工坊均实时联动该靶向单元 DuckDB 空间诊断指标
               </p>
             </div>
           </div>
 
-          {/* Target Plot Key Metrics & Switcher */}
-          <div className="flex flex-wrap items-center gap-2.5">
-            <div className="grid grid-cols-5 gap-2 bg-[#f5f5f7] p-2 rounded-xl border border-black/6">
-              <div className="px-2.5 border-r border-black/8">
-                <div className="text-[10px] text-[#515154]">现状容积率 FAR</div>
-                <div className="text-[13px] font-bold text-[#1d1d1f]">
+          {/* Target Plot Key Metrics (.ud-tabular) & Switcher */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="grid grid-cols-5 bg-[#f6f7f9] px-1.5 py-1.5 rounded-xl border border-black/[0.06] ud-tabular tabular-nums">
+              <div className="px-2.5 border-r border-black/[0.07]">
+                <div className="text-[10px] text-[#6e6e73] font-medium">现状 FAR</div>
+                <div className="text-[13px] font-bold text-[#1d1d1f] ud-tabular tabular-nums">
                   {(targetPlot.far ?? 1.92).toFixed(2)}
                 </div>
               </div>
-              <div className="px-2.5 border-r border-black/8">
-                <div className="text-[10px] text-[#515154]">建筑密度 BCR</div>
-                <div className="text-[13px] font-bold text-[#1d1d1f]">
-                  {((targetPlot.bcr ?? 0.34) * 100).toFixed(1)}%
+              <div className="px-2.5 border-r border-black/[0.07]">
+                <div className="text-[10px] text-[#6e6e73] font-medium">密度 BCR</div>
+                <div className="text-[13px] font-bold text-[#1d1d1f] ud-tabular tabular-nums">
+                  {formatRatioPct(targetPlot.bcr, 0.34)}%
                 </div>
               </div>
-              <div className="px-2.5 border-r border-black/8">
-                <div className="text-[10px] text-[#515154]">绿视率 GVI</div>
-                <div className="text-[13px] font-bold text-[#10b981]">
-                  {((targetPlot.gvi_mean ?? 0.21) * 100).toFixed(1)}%
+              <div className="px-2.5 border-r border-black/[0.07]">
+                <div className="text-[10px] text-[#6e6e73] font-medium">绿视率 GVI</div>
+                <div className="text-[13px] font-bold text-[#059669] ud-tabular tabular-nums">
+                  {formatRatioPct(targetPlot.gvi_mean, 0.21)}%
                 </div>
               </div>
-              <div className="px-2.5 border-r border-black/8">
-                <div className="text-[10px] text-[#515154]">路网整合度</div>
-                <div className="text-[13px] font-bold text-[#0071e3]">
+              <div className="px-2.5 border-r border-black/[0.07]">
+                <div className="text-[10px] text-[#6e6e73] font-medium">路网整合度</div>
+                <div className="text-[13px] font-bold text-[#0071e3] ud-tabular tabular-nums">
                   {(targetPlot.syntax_int_mean ?? 1.48).toFixed(2)}
                 </div>
               </div>
               <div className="px-2.5">
-                <div className="text-[10px] text-[#515154]">MPI 更新指数</div>
-                <div className="text-[13px] font-bold text-[#8b5cf6]">
+                <div className="text-[10px] text-[#6e6e73] font-medium">MPI 指数</div>
+                <div className="text-[13px] font-bold text-[#7c3aed] ud-tabular tabular-nums">
                   {(targetPlot.mpi_score ?? 86.5).toFixed(1)}
                 </div>
               </div>
@@ -1485,7 +1792,7 @@ export const Workbench02View: React.FC = () => {
               <select
                 value={targetPlot.plot_id}
                 onChange={(e) => lockTargetPlot(e.target.value)}
-                className="px-3 py-2 rounded-xl bg-white border border-black/12 text-[12px] font-semibold text-[#1d1d1f] focus:outline-none focus:border-[#0071e3]"
+                className="px-2.5 py-1.5 rounded-xl bg-white border border-black/10 text-[12px] font-semibold text-[#1d1d1f] ud-tabular tabular-nums focus:outline-none focus:border-[#0071e3] transition-colors"
                 title="切换当前锚定的靶向更新地块"
               >
                 {fusedPlots.map((p) => (
@@ -1499,78 +1806,105 @@ export const Workbench02View: React.FC = () => {
             <button
               type="button"
               onClick={() => navigateToStage("05")}
-              className="px-3 py-2 rounded-xl bg-[#f5f5f7] hover:bg-black/8 border border-black/8 text-[12px] font-semibold text-[#1d1d1f] flex items-center gap-1.5"
+              className="ud-btn-press px-3 py-1.5 rounded-xl bg-white hover:bg-[#f5f6f8] border border-black/10 text-[12px] font-semibold text-[#1d1d1f] shadow-2xs flex items-center gap-1.5 transition-all"
             >
               <MapPin className="w-3.5 h-3.5 text-[#0071e3]" />
-              <span>返回 3D 靶向诊断</span>
+              <span>返回 3D 诊断</span>
             </button>
           </div>
         </div>
       </section>
 
-      {/* Sub-Navigation Bar */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5">
-        {WB2_TABS.map((tab) => {
-          const active = currentTab === tab.key;
-          return (
-            <button
-              key={tab.key}
-              type="button"
-              onClick={() => setActiveSubTab(tab.key)}
-              className={`p-3.5 rounded-2xl text-left transition-all border ${
-                active
-                  ? "bg-white border-[#0071e3] shadow-sm ring-2 ring-[#0071e3]/15"
-                  : "bg-white/80 hover:bg-white border-black/8 text-[#1d1d1f]"
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2 mb-1">
-                <span
-                  className={`px-2 py-0.5 rounded-full text-[10.5px] font-bold ${
-                    active
-                      ? "bg-[#0071e3] text-white"
-                      : "bg-black/6 text-[#515154]"
+      {/* Apple Segmented 4-Tab Control */}
+      <nav
+        aria-label="工作台 02 阶段切换"
+        className="relative p-1.5 rounded-2xl bg-[#e9ecf1]/85 border border-black/[0.06] shadow-[inset_0_1px_2px_rgba(15,23,42,0.04)]"
+      >
+        {/* Sliding GPU active pill on desktop 4-col grid */}
+        <div
+          aria-hidden="true"
+          className="hidden md:block pointer-events-none absolute top-1.5 bottom-1.5 left-1.5 w-[calc((100%-0.75rem)/4)] rounded-xl bg-white shadow-[0_3px_10px_rgba(15,23,42,0.08),0_1px_2px_rgba(15,23,42,0.04)] ring-1 ring-black/[0.06] transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+          style={{ transform: `translateX(${activeTabIndex * 100}%)` }}
+        />
+
+        <div className="relative z-10 grid grid-cols-1 md:grid-cols-4 gap-1 md:gap-0">
+          {WB2_TABS.map((tab) => {
+            const active = currentTab === tab.key;
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setActiveSubTab(tab.key)}
+                className={`ud-btn-press px-3.5 py-2 rounded-xl text-left transition-colors ${
+                  active
+                    ? "max-md:bg-white max-md:shadow-xs text-[#1d1d1f]"
+                    : "text-[#515154] hover:text-[#1d1d1f]"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 mb-0.5">
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold tracking-tight transition-colors ${
+                      active
+                        ? "bg-[#0071e3] text-white shadow-2xs"
+                        : "bg-black/[0.055] text-[#515154]"
+                    }`}
+                  >
+                    {tab.stageBadge}
+                  </span>
+                  {active && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#0071e3]" />
+                  )}
+                </div>
+                <div
+                  className={`text-[13px] tracking-[-0.01em] truncate ${
+                    active ? "font-bold text-[#1d1d1f]" : "font-semibold"
                   }`}
                 >
-                  {tab.stageBadge}
-                </span>
-                {active && (
-                  <span className="w-2 h-2 rounded-full bg-[#0071e3]" />
-                )}
-              </div>
-              <div className="text-[13.5px] font-bold text-[#1d1d1f]">
-                {tab.label}
-              </div>
-              <div className="text-[11px] text-[#515154] line-clamp-1 mt-0.5">
-                {tab.subtitle}
-              </div>
-            </button>
-          );
-        })}
-      </div>
+                  {tab.label}
+                </div>
+                <div className="text-[10.5px] text-[#6e6e73] line-clamp-1 mt-0.5">
+                  {tab.subtitle}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
 
       {/* ========================================================================
           SUB-VIEW 1: "strategy" (Stage 06 & Stage 07)
       ======================================================================== */}
       {currentTab === "strategy" && (
-        <div className="space-y-4">
+        <div key="panel-strategy" className="ud-panel-enter space-y-4">
           {/* Collapsible Stage 06 Quick Panel */}
           <div className="ud-card p-4 space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <span className="px-2.5 py-0.5 rounded-full bg-[#0071e3]/10 text-[#0071e3] text-[11px] font-bold">
                   阶段 06
                 </span>
-                <h2 className="text-[14.5px] font-bold text-[#1d1d1f]">
+                <h2 className="text-[14.5px] font-bold tracking-[-0.01em] text-[#1d1d1f]">
                   更新目标定位与国内外标杆案例对标
                 </h2>
-                <span className="text-[11.5px] text-[#515154]">
+                <span className="text-[11.5px] text-[#6e6e73]">
                   五大愿景模块实时 SSE 推演与人工精修
                 </span>
+                {stage06Streaming && (
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[#0071e3]/10 text-[#0071e3] text-[10.5px] font-semibold">
+                    <span className="relative flex h-2 w-2">
+                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#0071e3] opacity-75" />
+                      <span className="relative inline-flex rounded-full h-2 w-2 bg-[#0071e3]" />
+                    </span>
+                    <span>正在流式推演</span>
+                  </span>
+                )}
               </div>
               <button
                 type="button"
                 onClick={() => setStage06Collapsed((v) => !v)}
-                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#f5f5f7] hover:bg-black/8 text-[12px] font-semibold text-[#1d1d1f]"
+                className="ud-btn-press flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#f5f6f8] hover:bg-black/[0.07] border border-black/[0.06] text-[12px] font-semibold text-[#1d1d1f] transition-colors"
               >
                 <span>{stage06Collapsed ? "展开定位面板" : "折叠面板"}</span>
                 {stage06Collapsed ? (
@@ -1591,22 +1925,27 @@ export const Workbench02View: React.FC = () => {
                       <div
                         key={meta.key}
                         onClick={() => setActiveStage06Key(meta.key)}
-                        className={`p-3 rounded-xl border cursor-pointer transition-all flex items-center justify-between gap-2 ${
+                        className={`ud-card-interactive p-3 rounded-xl border cursor-pointer transition-all flex items-center justify-between gap-2 ${
                           isSelected
-                            ? "bg-[#0071e3]/[0.06] border-[#0071e3] text-[#1d1d1f]"
-                            : "bg-[#f5f5f7]/70 hover:bg-[#f5f5f7] border-black/8"
+                            ? "bg-[#0071e3]/[0.055] border-[#0071e3]/60 ring-1 ring-[#0071e3]/15 text-[#1d1d1f]"
+                            : "bg-[#f8f9fb] hover:bg-white border-black/[0.07]"
                         }`}
                       >
                         <div className="min-w-0">
                           <div className="flex items-center gap-2">
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                isSelected ? "bg-[#0071e3]" : "bg-black/20"
+                              }`}
+                            />
                             <span className="text-[13px] font-bold text-[#1d1d1f]">
                               {meta.title}
                             </span>
-                            <span className="px-2 py-0.2 rounded-full bg-white border border-black/8 text-[10px] font-semibold text-[#515154]">
+                            <span className="px-2 py-0.5 rounded-full bg-white border border-black/[0.07] text-[10px] font-semibold text-[#515154]">
                               {meta.badge}
                             </span>
                           </div>
-                          <div className="text-[11px] text-[#515154] truncate mt-0.5">
+                          <div className="text-[11px] text-[#6e6e73] truncate mt-0.5 pl-3.5">
                             {meta.promptHint}
                           </div>
                         </div>
@@ -1617,7 +1956,7 @@ export const Workbench02View: React.FC = () => {
                             handleGenerateStage06Section(meta.key);
                           }}
                           disabled={stage06Streaming}
-                          className="shrink-0 px-2.5 py-1.5 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] disabled:opacity-50 text-white text-[11px] font-semibold flex items-center gap-1"
+                          className="ud-btn-press shrink-0 px-2.5 py-1.5 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] disabled:opacity-50 text-white text-[11px] font-semibold shadow-2xs flex items-center gap-1 transition-all"
                         >
                           {stage06Streaming && isSelected ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1632,7 +1971,7 @@ export const Workbench02View: React.FC = () => {
                 </div>
 
                 {/* Right Active Section Editor */}
-                <div className="lg:col-span-7 flex flex-col bg-[#f5f5f7] rounded-2xl p-3.5 border border-black/8">
+                <div className="lg:col-span-7 flex flex-col bg-[#f7f8fa] rounded-2xl p-3.5 border border-black/[0.07]">
                   <div className="flex items-center justify-between mb-2">
                     <div className="flex items-center gap-2">
                       <Compass className="w-4 h-4 text-[#0071e3]" />
@@ -1644,9 +1983,12 @@ export const Workbench02View: React.FC = () => {
                         }
                       </span>
                     </div>
-                    <span className="text-[11px] text-[#515154]">
-                      支持直接编辑修订 · 自动锚定 {targetPlot.name}
-                    </span>
+                    <div className="flex items-center gap-2 text-[11px] text-[#6e6e73]">
+                      <span>锚定 {targetPlot.name}</span>
+                      <span className="px-1.5 py-0.5 rounded bg-white border border-black/[0.06] font-mono ud-tabular tabular-nums text-[10.5px]">
+                        {(stage06Sections[activeStage06Key] || "").length} 字
+                      </span>
+                    </div>
                   </div>
                   <textarea
                     value={stage06Sections[activeStage06Key]}
@@ -1657,7 +1999,7 @@ export const Workbench02View: React.FC = () => {
                       }))
                     }
                     rows={8}
-                    className="flex-1 w-full p-3 rounded-xl bg-white border border-black/10 text-[12.5px] leading-relaxed text-[#1d1d1f] focus:outline-none focus:border-[#0071e3]"
+                    className="flex-1 w-full p-3 rounded-xl bg-white border border-black/[0.08] text-[12.5px] leading-relaxed text-[#1d1d1f] shadow-2xs focus:outline-none focus:border-[#0071e3] focus:ring-3 focus:ring-[#0071e3]/12 transition-all"
                   />
                 </div>
               </div>
@@ -1666,17 +2008,26 @@ export const Workbench02View: React.FC = () => {
 
           {/* Stage 07 Tri-Stakeholder Live SSE Negotiation Arena */}
           <div className="ud-card p-4 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-black/8">
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-black/[0.075]">
               <div>
-                <div className="flex items-center gap-2">
-                  <span className="px-2.5 py-0.5 rounded-full bg-[#8b5cf6]/15 text-[#5b21b6] text-[11px] font-bold">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="px-2.5 py-0.5 rounded-full bg-[#8b5cf6]/12 text-[#6d28d9] ring-1 ring-[#8b5cf6]/20 text-[11px] font-bold">
                     阶段 07 · 多智能体协商
                   </span>
-                  <h2 className="text-[15px] font-bold text-[#1d1d1f]">
+                  <h2 className="text-[15px] font-bold tracking-[-0.01em] text-[#1d1d1f]">
                     政·民·企三主体三轮博弈剧场与混合 RAG 法条锚定
                   </h2>
+                  {negotiating && (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#0071e3]/10 text-[#0071e3] text-[11px] font-semibold">
+                      <span className="relative flex h-2 w-2">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#0071e3] opacity-75" />
+                        <span className="relative inline-flex rounded-full h-2 w-2 bg-[#0071e3]" />
+                      </span>
+                      <span>SSE 实时质证中</span>
+                    </span>
+                  )}
                 </div>
-                <p className="text-[12px] text-[#515154] mt-0.5">
+                <p className="text-[12px] text-[#6e6e73] mt-0.5">
                   设定三方利益权重并启动实时 SSE 推演，自动检索国家强制性规划规范条文化解容积率、风貌与民生配套冲突。
                 </p>
               </div>
@@ -1685,19 +2036,23 @@ export const Workbench02View: React.FC = () => {
                 type="button"
                 onClick={handleStartStage07Negotiation}
                 disabled={negotiating}
-                className="px-4 py-2.5 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] disabled:opacity-60 text-white text-[12.5px] font-bold shadow-xs flex items-center gap-2"
+                className="ud-btn-press px-4 py-2.5 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] disabled:opacity-65 text-white text-[12.5px] font-bold shadow-xs flex items-center gap-2 transition-all"
               >
                 {negotiating ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
                 ) : (
-                  <Play className="w-4 h-4" />
+                  <Play className="w-4 h-4 fill-current" />
                 )}
-                <span>启动三主体三轮博弈推演 (SSE)</span>
+                <span>
+                  {negotiating
+                    ? "正在流式推演三轮协商..."
+                    : "启动三主体三轮博弈推演 (SSE)"}
+                </span>
               </button>
             </div>
 
             {/* Topic & Weight Sliders Control Bar */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 p-3.5 rounded-2xl bg-[#f5f5f7] border border-black/8">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 p-3.5 rounded-2xl bg-[#f7f8fa] border border-black/[0.07]">
               <div className="lg:col-span-5">
                 <label className="block text-[11.5px] font-bold text-[#1d1d1f] mb-1">
                   当前博弈核心议题
@@ -1706,15 +2061,23 @@ export const Workbench02View: React.FC = () => {
                   type="text"
                   value={debateTopic}
                   onChange={(e) => setDebateTopic(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-white border border-black/12 text-[12px] text-[#1d1d1f] focus:outline-none focus:border-[#0071e3]"
+                  className="w-full px-3 py-2 rounded-xl bg-white border border-black/10 text-[12px] text-[#1d1d1f] shadow-2xs focus:outline-none focus:border-[#0071e3] focus:ring-3 focus:ring-[#0071e3]/12 transition-all"
                 />
               </div>
 
-              <div className="lg:col-span-7 grid grid-cols-3 gap-3">
-                <div className="p-2.5 rounded-xl bg-white border border-black/8">
+              <div className="lg:col-span-7 grid grid-cols-3 gap-2.5">
+                <div className="p-2.5 rounded-xl bg-white border border-black/[0.07] shadow-2xs space-y-1.5">
                   <div className="flex items-center justify-between text-[11px] font-bold text-[#1d1d1f]">
                     <span>政府公利权重</span>
-                    <span className="text-[#0071e3]">{govWeight}%</span>
+                    <span className="text-[#0071e3] ud-tabular tabular-nums">
+                      {govWeight}% · 占 {Math.round((govWeight / totalWeightSum) * 100)}%
+                    </span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-black/[0.05] overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-[#0071e3] transition-[width] duration-300 ease-out"
+                      style={{ width: `${Math.round((govWeight / 70) * 100)}%` }}
+                    />
                   </div>
                   <input
                     type="range"
@@ -1722,14 +2085,22 @@ export const Workbench02View: React.FC = () => {
                     max={70}
                     value={govWeight}
                     onChange={(e) => setGovWeight(Number(e.target.value))}
-                    className="w-full mt-1.5 accent-[#0071e3]"
+                    className="w-full accent-[#0071e3] cursor-pointer"
                   />
                 </div>
 
-                <div className="p-2.5 rounded-xl bg-white border border-black/8">
+                <div className="p-2.5 rounded-xl bg-white border border-black/[0.07] shadow-2xs space-y-1.5">
                   <div className="flex items-center justify-between text-[11px] font-bold text-[#1d1d1f]">
                     <span>居民民生权重</span>
-                    <span className="text-[#10b981]">{residentWeight}%</span>
+                    <span className="text-[#059669] ud-tabular tabular-nums">
+                      {residentWeight}% · 占 {Math.round((residentWeight / totalWeightSum) * 100)}%
+                    </span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-black/[0.05] overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-[#10b981] transition-[width] duration-300 ease-out"
+                      style={{ width: `${Math.round((residentWeight / 70) * 100)}%` }}
+                    />
                   </div>
                   <input
                     type="range"
@@ -1737,14 +2108,22 @@ export const Workbench02View: React.FC = () => {
                     max={70}
                     value={residentWeight}
                     onChange={(e) => setResidentWeight(Number(e.target.value))}
-                    className="w-full mt-1.5 accent-[#10b981]"
+                    className="w-full accent-[#10b981] cursor-pointer"
                   />
                 </div>
 
-                <div className="p-2.5 rounded-xl bg-white border border-black/8">
+                <div className="p-2.5 rounded-xl bg-white border border-black/[0.07] shadow-2xs space-y-1.5">
                   <div className="flex items-center justify-between text-[11px] font-bold text-[#1d1d1f]">
-                    <span>市场开发收益权重</span>
-                    <span className="text-[#f59e0b]">{developerWeight}%</span>
+                    <span>市场收益权重</span>
+                    <span className="text-[#d97706] ud-tabular tabular-nums">
+                      {developerWeight}% · 占 {Math.round((developerWeight / totalWeightSum) * 100)}%
+                    </span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-black/[0.05] overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-[#f59e0b] transition-[width] duration-300 ease-out"
+                      style={{ width: `${Math.round((developerWeight / 70) * 100)}%` }}
+                    />
                   </div>
                   <input
                     type="range"
@@ -1752,15 +2131,22 @@ export const Workbench02View: React.FC = () => {
                     max={70}
                     value={developerWeight}
                     onChange={(e) => setDeveloperWeight(Number(e.target.value))}
-                    className="w-full mt-1.5 accent-[#f59e0b]"
+                    className="w-full accent-[#f59e0b] cursor-pointer"
                   />
                 </div>
               </div>
             </div>
 
             {debateStreamLog && (
-              <div className="px-3.5 py-2 rounded-xl bg-[#0071e3]/8 border border-[#0071e3]/20 text-[11.5px] text-[#0071e3] font-medium flex items-center gap-2">
-                <Sparkles className="w-4 h-4 shrink-0" />
+              <div className="px-3.5 py-2 rounded-xl bg-[#0071e3]/[0.07] border border-[#0071e3]/20 text-[11.5px] text-[#0071e3] font-medium flex items-center gap-2.5">
+                {negotiating ? (
+                  <span className="relative flex h-2.5 w-2.5 shrink-0">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#0071e3] opacity-75" />
+                    <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#0071e3]" />
+                  </span>
+                ) : (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 text-[#059669]" />
+                )}
                 <span className="truncate">{debateStreamLog}</span>
               </div>
             )}
@@ -1769,55 +2155,93 @@ export const Workbench02View: React.FC = () => {
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
               {/* Left 60% (7 cols): Live Debate Theater */}
               <div className="lg:col-span-7 space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-[13px] font-bold text-[#1d1d1f] flex items-center gap-2">
                     <Users className="w-4 h-4 text-[#0071e3]" />
-                    <span>三主体多轮交锋实录与 Hybrid RAG 法条引用徽章</span>
+                    <span>三主体多轮交锋实录与 Hybrid RAG 法条引用</span>
                   </div>
-                  <span className="text-[11px] text-[#515154]">
-                    共 {debateTurns.length} 条博弈质证发言
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] text-[#6e6e73] ud-tabular tabular-nums">
+                      共 {debateTurns.length} 条质证发言
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (allCitationsExpanded) {
+                          setExpandedCitations({});
+                        } else {
+                          const next: Record<string, boolean> = {};
+                          debateTurns.forEach((t) => {
+                            if (t.citations && t.citations.length > 0) {
+                              next[t.id] = true;
+                            }
+                          });
+                          setExpandedCitations(next);
+                        }
+                      }}
+                      className="ud-btn-press px-2 py-0.5 rounded-lg bg-[#f5f6f8] hover:bg-black/[0.06] border border-black/[0.06] text-[10.5px] font-semibold text-[#515154]"
+                    >
+                      {allCitationsExpanded ? "折叠全部法条" : "展开全部法条"}
+                    </button>
+                  </div>
                 </div>
 
-                <div className="space-y-3 max-h-[680px] overflow-y-auto pr-1">
-                  {debateTurns.map((turn) => {
-                    const roleColor =
+                <div className="space-y-2.5 max-h-[660px] overflow-y-auto pr-1">
+                  {debateTurns.map((turn, turnIdx) => {
+                    const isLatestStreamingTurn =
+                      negotiating && turnIdx === debateTurns.length - 1;
+                    const isCitationOpen = Boolean(expandedCitations[turn.id]);
+                    const roleStyle =
                       turn.role === "gov"
                         ? {
-                            badgeBg: "bg-[#0071e3]/12 text-[#0071e3]",
-                            border: "border-l-4 border-l-[#0071e3]",
+                            pill: "bg-[#0071e3]/10 text-[#0071e3] ring-1 ring-[#0071e3]/20",
+                            accentBar: "bg-[#0071e3]",
+                            avatarBg: "bg-[#0071e3]/12 text-[#0071e3]",
                             tag: "规资与风貌管控方",
                           }
                         : turn.role === "resident"
                         ? {
-                            badgeBg: "bg-[#10b981]/15 text-[#065f46]",
-                            border: "border-l-4 border-l-[#10b981]",
+                            pill: "bg-[#10b981]/12 text-[#047857] ring-1 ring-[#10b981]/25",
+                            accentBar: "bg-[#10b981]",
+                            avatarBg: "bg-[#10b981]/14 text-[#047857]",
                             tag: "社区原住民代表",
                           }
                         : {
-                            badgeBg: "bg-[#f59e0b]/15 text-[#b45309]",
-                            border: "border-l-4 border-l-[#f59e0b]",
+                            pill: "bg-[#f59e0b]/14 text-[#b45309] ring-1 ring-[#f59e0b]/25",
+                            accentBar: "bg-[#f59e0b]",
+                            avatarBg: "bg-[#f59e0b]/15 text-[#b45309]",
                             tag: "市场更新实施主体",
                           };
 
                     return (
-                      <div
+                      <article
                         key={turn.id}
-                        className={`p-3.5 rounded-2xl bg-[#f5f5f7]/80 border border-black/8 ${roleColor.border} space-y-2`}
+                        className="relative pl-4 pr-3.5 py-3.5 rounded-2xl bg-white border border-black/[0.075] shadow-[0_2px_10px_rgba(15,23,42,0.03)] hover:border-black/[0.12] transition-all space-y-2"
                       >
+                        <span
+                          aria-hidden="true"
+                          className={`absolute left-0 top-3.5 bottom-3.5 w-1 rounded-r-full ${roleStyle.accentBar}`}
+                        />
+
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span
-                              className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${roleColor.badgeBg}`}
+                              className={`px-2.5 py-0.5 rounded-full text-[10.5px] font-bold ud-tabular tabular-nums ${roleStyle.pill}`}
                             >
                               第 {turn.round} 轮 · {turn.roleLabel}
                             </span>
                             <span className="text-[12.5px] font-bold text-[#1d1d1f]">
                               {turn.speakerTitle}
                             </span>
+                            {isLatestStreamingTurn && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#0071e3]/10 text-[#0071e3] text-[10px] font-bold">
+                                <span className="w-1.5 h-1.5 rounded-full bg-[#0071e3] animate-pulse" />
+                                <span>发言中</span>
+                              </span>
+                            )}
                           </div>
-                          <span className="px-2 py-0.5 rounded bg-white border border-black/8 text-[10.5px] text-[#515154] font-medium">
-                            {roleColor.tag}
+                          <span className="px-2 py-0.5 rounded-full bg-[#f6f7f9] border border-black/[0.06] text-[10.5px] text-[#515154] font-medium">
+                            {roleStyle.tag}
                           </span>
                         </div>
 
@@ -1825,39 +2249,67 @@ export const Workbench02View: React.FC = () => {
                           {turn.content}
                         </p>
 
-                        <div className="flex items-center gap-2 text-[11px] text-[#515154] bg-white/80 px-2.5 py-1.5 rounded-xl border border-black/6">
-                          <Scale className="w-3.5 h-3.5 text-[#0071e3] shrink-0" />
-                          <span className="font-semibold text-[#1d1d1f]">
-                            核心诉求锚点：
-                          </span>
-                          <span className="truncate">{turn.keyDemand}</span>
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                          <div className="flex items-center gap-1.5 text-[11px] text-[#515154] bg-[#f7f8fa] px-2.5 py-1 rounded-xl border border-black/[0.06] min-w-0">
+                            <Scale className="w-3.5 h-3.5 text-[#0071e3] shrink-0" />
+                            <span className="font-semibold text-[#1d1d1f] shrink-0">
+                              诉求锚点：
+                            </span>
+                            <span className="truncate">{turn.keyDemand}</span>
+                          </div>
+
+                          {/* Collapsible Hybrid RAG Statutory Citation Trigger Pill */}
+                          {turn.citations && turn.citations.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedCitations((prev) => ({
+                                  ...prev,
+                                  [turn.id]: !prev[turn.id],
+                                }))
+                              }
+                              className="ud-btn-press inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-[#8b5cf6]/[0.09] hover:bg-[#8b5cf6]/[0.15] border border-[#8b5cf6]/20 text-[#5b21b6] text-[11px] font-semibold transition-colors shrink-0"
+                            >
+                              <BookOpen className="w-3.5 h-3.5 text-[#7c3aed]" />
+                              <span className="ud-tabular tabular-nums">
+                                法条依据 ({turn.citations.length})
+                              </span>
+                              {isCitationOpen ? (
+                                <ChevronUp className="w-3.5 h-3.5" />
+                              ) : (
+                                <ChevronDown className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )}
                         </div>
 
-                        {/* Inline Hybrid RAG Statutory Citations */}
-                        {turn.citations && turn.citations.length > 0 && (
-                          <div className="flex flex-wrap gap-1.5 pt-1">
-                            {turn.citations.map((cit, idx) => (
-                              <div
-                                key={`${turn.id}-cit-${idx}`}
-                                className="flex items-start gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#8b5cf6]/10 border border-[#8b5cf6]/25 text-[11px]"
-                              >
-                                <BookOpen className="w-3.5 h-3.5 text-[#8b5cf6] shrink-0 mt-0.5" />
-                                <div>
-                                  <div className="font-bold text-[#5b21b6]">
-                                    Hybrid RAG 法条引用：{cit.source}{" "}
-                                    {cit.clause ? `· ${cit.clause}` : ""}
-                                  </div>
-                                  {cit.snippet && (
-                                    <div className="text-[10.5px] text-[#515154]">
-                                      {cit.snippet}
+                        {/* Collapsible Hybrid RAG Statutory Citations Body */}
+                        {turn.citations &&
+                          turn.citations.length > 0 &&
+                          isCitationOpen && (
+                            <div className="ud-panel-enter space-y-1.5 pt-1">
+                              {turn.citations.map((cit, idx) => (
+                                <div
+                                  key={`${turn.id}-cit-${idx}`}
+                                  className="flex items-start gap-2 px-3 py-2 rounded-xl bg-[#faf8ff] border border-[#8b5cf6]/20 text-[11px]"
+                                >
+                                  <BookOpen className="w-3.5 h-3.5 text-[#7c3aed] shrink-0 mt-0.5" />
+                                  <div className="min-w-0">
+                                    <div className="font-bold text-[#5b21b6]">
+                                      {cit.source}
+                                      {cit.clause ? ` · ${cit.clause}` : ""}
                                     </div>
-                                  )}
+                                    {cit.snippet && (
+                                      <div className="text-[10.5px] text-[#515154] mt-0.5 leading-relaxed">
+                                        “{cit.snippet}”
+                                      </div>
+                                    )}
+                                  </div>
                                 </div>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
+                              ))}
+                            </div>
+                          )}
+                      </article>
                     );
                   })}
                 </div>
@@ -1865,12 +2317,12 @@ export const Workbench02View: React.FC = () => {
 
               {/* Right 40% (5 cols): ECharts 5 Consensus Radar + Design Brief */}
               <div className="lg:col-span-5 space-y-3">
-                <div className="p-3.5 rounded-2xl bg-[#f5f5f7] border border-black/8">
+                <div className="p-3.5 rounded-2xl bg-[#f7f8fa] border border-black/[0.07]">
                   <div className="flex items-center justify-between mb-1">
                     <span className="text-[13px] font-bold text-[#1d1d1f]">
-                      五维博弈共识演进雷达 (ECharts 5)
+                      五维博弈共识演进雷达
                     </span>
-                    <span className="px-2 py-0.5 rounded-full bg-[#10b981]/15 text-[#065f46] text-[10.5px] font-bold">
+                    <span className="px-2.5 py-0.5 rounded-full bg-[#10b981]/14 text-[#047857] text-[10.5px] font-bold ud-tabular tabular-nums">
                       综合共识度{" "}
                       {Math.round(
                         consensusScores.final.reduce((a, b) => a + b, 0) /
@@ -1886,20 +2338,20 @@ export const Workbench02View: React.FC = () => {
                 </div>
 
                 {/* Generated Design Brief */}
-                <div className="p-3.5 rounded-2xl bg-[#f5f5f7] border border-black/8 space-y-2">
+                <div className="p-3.5 rounded-2xl bg-[#f7f8fa] border border-black/[0.07] space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="text-[12.5px] font-bold text-[#1d1d1f]">
                       博弈产出：法定城市设计共识纲要
                     </span>
-                    <span className="text-[10.5px] text-[#515154]">
-                      自动传导至阶段 08/12 图则
+                    <span className="text-[10.5px] text-[#6e6e73]">
+                      自动传导至阶段 08 / 12 图则
                     </span>
                   </div>
                   <textarea
                     value={designBrief}
                     onChange={(e) => setDesignBrief(e.target.value)}
                     rows={4}
-                    className="w-full p-2.5 rounded-xl bg-white border border-black/10 text-[12px] leading-relaxed text-[#1d1d1f] focus:outline-none focus:border-[#0071e3]"
+                    className="w-full p-2.5 rounded-xl bg-white border border-black/[0.08] text-[12px] leading-relaxed text-[#1d1d1f] shadow-2xs focus:outline-none focus:border-[#0071e3] focus:ring-3 focus:ring-[#0071e3]/12 transition-all"
                   />
                 </div>
               </div>
@@ -2076,16 +2528,24 @@ export const Workbench02View: React.FC = () => {
           SUB-VIEW 2: "master-plan" (Stage 08 — 总体城市设计与用地构成沙盘)
       ======================================================================== */}
       {currentTab === "master-plan" && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div key="panel-master-plan" className="ud-panel-enter grid grid-cols-1 lg:grid-cols-12 gap-4">
           {/* Left 50% (6 cols): Spatial Structure Generation */}
           <div className="lg:col-span-6 ud-card p-4 flex flex-col justify-between space-y-4">
             <div className="space-y-3">
-              <div className="flex items-center justify-between pb-2.5 border-b border-black/8">
+              <div className="flex items-center justify-between pb-2.5 border-b border-black/[0.075]">
                 <div>
-                  <span className="px-2.5 py-0.5 rounded-full bg-[#0071e3]/10 text-[#0071e3] text-[11px] font-bold">
-                    阶段 08 · 空间骨架
-                  </span>
-                  <h2 className="text-[15px] font-bold text-[#1d1d1f] mt-1">
+                  <div className="flex items-center gap-2">
+                    <span className="px-2.5 py-0.5 rounded-full bg-[#0071e3]/10 text-[#0071e3] text-[11px] font-bold">
+                      阶段 08 · 空间骨架
+                    </span>
+                    {structureStreaming && (
+                      <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[#0071e3]/10 text-[#0071e3] text-[10.5px] font-semibold">
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#0071e3] animate-ping" />
+                        <span>流式生成中</span>
+                      </span>
+                    )}
+                  </div>
+                  <h2 className="text-[15px] font-bold tracking-[-0.01em] text-[#1d1d1f] mt-1">
                     总体城市设计空间结构与形态廊道推演
                   </h2>
                 </div>
@@ -2093,7 +2553,7 @@ export const Workbench02View: React.FC = () => {
                   type="button"
                   onClick={handleStreamStage08Structure}
                   disabled={structureStreaming}
-                  className="px-3.5 py-2 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] disabled:opacity-50 text-white text-[12px] font-semibold flex items-center gap-1.5"
+                  className="ud-btn-press px-3.5 py-2 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] disabled:opacity-50 text-white text-[12px] font-semibold shadow-2xs flex items-center gap-1.5 transition-all"
                 >
                   {structureStreaming ? (
                     <Loader2 className="w-4 h-4 animate-spin" />
@@ -2104,7 +2564,7 @@ export const Workbench02View: React.FC = () => {
                 </button>
               </div>
 
-              <div className="p-3 rounded-xl bg-[#0071e3]/[0.06] border border-[#0071e3]/20">
+              <div className="p-3 rounded-xl bg-[#0071e3]/[0.055] border border-[#0071e3]/20">
                 <div className="text-[11px] text-[#0071e3] font-bold">
                   总体空间结构凝练范式
                 </div>
@@ -2118,35 +2578,35 @@ export const Workbench02View: React.FC = () => {
 
               {/* 4 Key Spatial Structure Pillars */}
               <div className="grid grid-cols-2 gap-2.5">
-                <div className="p-3 rounded-xl bg-[#f5f5f7] border border-black/6">
+                <div className="p-3 rounded-xl bg-[#f7f8fa] border border-black/[0.06]">
                   <div className="text-[11.5px] font-bold text-[#0071e3]">
                     一轴 · 历史风貌与公共活力主轴
                   </div>
-                  <div className="text-[11px] text-[#515154] mt-1">
+                  <div className="text-[11px] text-[#515154] mt-1 leading-relaxed">
                     串联历史文化保护建筑群与轨交站点，控制D/H在1.0–1.2，首层界面通透率≥70%。
                   </div>
                 </div>
-                <div className="p-3 rounded-xl bg-[#f5f5f7] border border-black/6">
-                  <div className="text-[11.5px] font-bold text-[#10b981]">
+                <div className="p-3 rounded-xl bg-[#f7f8fa] border border-black/[0.06]">
+                  <div className="text-[11.5px] font-bold text-[#059669]">
                     两带 · 蓝绿海绵与社区漫步绿带
                   </div>
-                  <div className="text-[11px] text-[#515154] mt-1">
+                  <div className="text-[11px] text-[#515154] mt-1 leading-relaxed">
                     打通高整合度步行毛细血管，植入雨水花园与向阳口袋公园，实现300米见园。
                   </div>
                 </div>
-                <div className="p-3 rounded-xl bg-[#f5f5f7] border border-black/6">
-                  <div className="text-[11.5px] font-bold text-[#8b5cf6]">
+                <div className="p-3 rounded-xl bg-[#f7f8fa] border border-black/[0.06]">
+                  <div className="text-[11.5px] font-bold text-[#7c3aed]">
                     四核 · 文商旅居复合功能中枢
                   </div>
-                  <div className="text-[11px] text-[#515154] mt-1">
+                  <div className="text-[11px] text-[#515154] mt-1 leading-relaxed">
                     非遗文博展陈核、数字青年创客核、全龄医养公服核与全季夜经济商业核。
                   </div>
                 </div>
-                <div className="p-3 rounded-xl bg-[#f5f5f7] border border-black/6">
-                  <div className="text-[11.5px] font-bold text-[#f59e0b]">
+                <div className="p-3 rounded-xl bg-[#f7f8fa] border border-black/[0.06]">
+                  <div className="text-[11.5px] font-bold text-[#d97706]">
                     多廊道 · 三级天际线与寒地通风日照廊
                   </div>
-                  <div className="text-[11px] text-[#515154] mt-1">
+                  <div className="text-[11px] text-[#515154] mt-1 leading-relaxed">
                     严格锁定18m–24m–36m阶梯退台高度控制，阻挡冬季西北寒风并引阳光入院。
                   </div>
                 </div>
@@ -2160,12 +2620,12 @@ export const Workbench02View: React.FC = () => {
                   value={spatialStructureNarrative}
                   onChange={(e) => setSpatialStructureNarrative(e.target.value)}
                   rows={9}
-                  className="w-full p-3 rounded-xl bg-[#f5f5f7] border border-black/10 text-[12.5px] leading-relaxed text-[#1d1d1f] focus:outline-none focus:border-[#0071e3]"
+                  className="w-full p-3 rounded-xl bg-[#f7f8fa] border border-black/[0.08] text-[12.5px] leading-relaxed text-[#1d1d1f] focus:bg-white focus:outline-none focus:border-[#0071e3] focus:ring-3 focus:ring-[#0071e3]/12 transition-all"
                 />
               </div>
             </div>
 
-            <div className="flex items-center justify-between pt-2 border-t border-black/8 text-[11.5px] text-[#515154]">
+            <div className="flex items-center justify-between pt-2 border-t border-black/[0.075] text-[11.5px] text-[#6e6e73]">
               <span>数据联动：三维参数化控高体块与空间句法路网实时联动</span>
               <button
                 type="button"
@@ -2179,216 +2639,264 @@ export const Workbench02View: React.FC = () => {
 
           {/* Right 50% (6 cols): 3D Skyline Viewport + Interactive Landuse Balance Sandbox */}
           <div className="lg:col-span-6 space-y-4">
-            <div className="ud-card p-3 bg-white border border-black/8 space-y-2">
+            <div className="ud-card p-3 bg-white border border-black/[0.075] space-y-2">
               <div className="flex items-center justify-between px-1">
                 <span className="text-[12.5px] font-bold text-[#1d1d1f]">
                   总体城市设计 · 三维天际线与自定义控高实时沙盘
                 </span>
-                <span className="text-[11px] text-[#515154]">
+                <span className="text-[11px] text-[#6e6e73]">
                   点击任一地块即可实时调节高度 H、裙房退界与控规限高盒
                 </span>
               </div>
               <SpatialMap3D height={340} compactHud />
             </div>
 
-            <div className="ud-card p-4 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-black/8">
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="px-2.5 py-0.5 rounded-full bg-[#10b981]/15 text-[#065f46] text-[11px] font-bold">
+            <div className="ud-card p-4 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-black/[0.075]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="px-2.5 py-0.5 rounded-full bg-[#10b981]/14 text-[#047857] text-[11px] font-bold">
                     阶段 08 · 用地平衡沙盘
                   </span>
-                  <h2 className="text-[15px] font-bold text-[#1d1d1f]">
-                    用地构成比例与计容建筑面积动态核算沙盘
+                  <h2 className="text-[15px] font-bold tracking-[-0.01em] text-[#1d1d1f]">
+                    用地构成比例与计容建筑面积动态核算
                   </h2>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={handleSyncLanduseSandbox}
+                  disabled={sandboxSyncing}
+                  className="ud-btn-press px-3.5 py-1.5 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-[12px] font-semibold shadow-2xs flex items-center gap-1.5 transition-all"
+                >
+                  {sandboxSyncing ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Save className="w-3.5 h-3.5" />
+                  )}
+                  <span>同步用地平衡至总图库</span>
+                </button>
               </div>
 
-              <button
-                type="button"
-                onClick={handleSyncLanduseSandbox}
-                disabled={sandboxSyncing}
-                className="px-3.5 py-2 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-[12px] font-semibold flex items-center gap-1.5"
-              >
-                {sandboxSyncing ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Save className="w-3.5 h-3.5" />
-                )}
-                <span>同步用地平衡至总图库</span>
-              </button>
-            </div>
+              {sandboxFeedback && (
+                <div className="px-3 py-1.5 rounded-xl bg-[#10b981]/12 text-[#047857] text-[11.5px] font-semibold">
+                  {sandboxFeedback}
+                </div>
+              )}
 
-            {sandboxFeedback && (
-              <div className="px-3 py-1.5 rounded-xl bg-[#10b981]/12 text-[#065f46] text-[11.5px] font-semibold">
-                {sandboxFeedback}
-              </div>
-            )}
-
-            {/* Statutory Green-Ratio & FAR Compliance Badges */}
-            <div className="flex flex-wrap items-center gap-2">
-              <span
-                className={`px-3 py-1 rounded-full text-[11.5px] font-bold flex items-center gap-1.5 ${
-                  normalizedLanduse.greenCompliant
-                    ? "bg-[#10b981]/15 text-[#065f46] border border-[#10b981]/30"
-                    : "bg-[#ef4444]/15 text-[#991b1b] border border-[#ef4444]/30"
-                }`}
-              >
-                {normalizedLanduse.greenCompliant ? (
-                  <ShieldCheck className="w-4 h-4 text-[#10b981]" />
-                ) : (
-                  <AlertTriangle className="w-4 h-4 text-[#ef4444]" />
-                )}
-                <span>
-                  法定绿地与开敞空间红线校验：{normalizedLanduse.grn}%{" "}
-                  {normalizedLanduse.greenCompliant
-                    ? "(≥20% 符合国标GB50180旧区改建标准)"
-                    : "(低于20%法定下限，请上调绿地占比)"}
+              {/* Real-time FAR / GFA Equilibrium Status Pill + Compliance Pills */}
+              <div className="flex flex-wrap items-center gap-2 ud-tabular tabular-nums">
+                <span
+                  className={`px-3 py-1 rounded-full text-[11.5px] font-bold flex items-center gap-1.5 border ${
+                    normalizedLanduse.equilibriumTone === "emerald"
+                      ? "bg-[#10b981]/12 text-[#047857] border-[#10b981]/25"
+                      : normalizedLanduse.equilibriumTone === "amber"
+                      ? "bg-[#f59e0b]/14 text-[#b45309] border-[#f59e0b]/30"
+                      : "bg-[#ef4444]/12 text-[#b91c1c] border-[#ef4444]/25"
+                  }`}
+                >
+                  {normalizedLanduse.equilibriumTone === "emerald" ? (
+                    <ShieldCheck className="w-3.5 h-3.5 text-[#059669]" />
+                  ) : (
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                  )}
+                  <span>{normalizedLanduse.equilibriumText}</span>
                 </span>
-              </span>
 
-              <span
-                className={`px-3 py-1 rounded-full text-[11.5px] font-bold flex items-center gap-1.5 ${
-                  normalizedLanduse.farCompliant
-                    ? "bg-[#0071e3]/10 text-[#0071e3]"
-                    : "bg-[#f59e0b]/15 text-[#b45309]"
-                }`}
-              >
-                <span>
-                  目标综合容积率 FAR {sandboxFar.toFixed(2)}{" "}
-                  {normalizedLanduse.farCompliant
-                    ? "(符合历史风貌协调区容量上限)"
-                    : "(超出风貌区建议上限 2.50)"}
+                <span className="px-2.5 py-1 rounded-full bg-[#0071e3]/[0.08] text-[#0071e3] border border-[#0071e3]/15 text-[11px] font-bold ud-tabular tabular-nums">
+                  FAR {sandboxFar.toFixed(2)} · 总计容{" "}
+                  {(normalizedLanduse.totalGfaM2 / 10000).toFixed(2)} 万㎡ (
+                  {normalizedLanduse.gfaDeltaWan >= 0 ? "+" : ""}
+                  {normalizedLanduse.gfaDeltaWan.toFixed(2)} 万㎡)
                 </span>
-              </span>
-            </div>
 
-            {/* Sliders + ECharts Donut Grid */}
-            <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-center">
-              {/* Sliders (7 cols) */}
-              <div className="md:col-span-7 space-y-2.5 bg-[#f5f5f7] p-3.5 rounded-2xl border border-black/8">
-                <div>
-                  <div className="flex justify-between text-[11.5px] font-semibold">
-                    <span>商业服务业设施用地 (%)</span>
-                    <span className="text-[#f59e0b] font-bold">
-                      {normalizedLanduse.comm}%
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={5}
-                    max={60}
-                    value={commercialPct}
-                    onChange={(e) => setCommercialPct(Number(e.target.value))}
-                    className="w-full accent-[#f59e0b]"
-                  />
-                </div>
-
-                <div>
-                  <div className="flex justify-between text-[11.5px] font-semibold">
-                    <span>居住与社区生活用地 (%)</span>
-                    <span className="text-[#0071e3] font-bold">
-                      {normalizedLanduse.resi}%
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={10}
-                    max={65}
-                    value={residentialPct}
-                    onChange={(e) => setResidentialPct(Number(e.target.value))}
-                    className="w-full accent-[#0071e3]"
-                  />
-                </div>
-
-                <div>
-                  <div className="flex justify-between text-[11.5px] font-semibold">
-                    <span>绿地与开敞空间 (%)</span>
-                    <span className="text-[#10b981] font-bold">
-                      {normalizedLanduse.grn}%
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={10}
-                    max={50}
-                    value={greenPct}
-                    onChange={(e) => setGreenPct(Number(e.target.value))}
-                    className="w-full accent-[#10b981]"
-                  />
-                </div>
-
-                <div>
-                  <div className="flex justify-between text-[11.5px] font-semibold">
-                    <span>公共管理与公共服务 (%)</span>
-                    <span className="text-[#8b5cf6] font-bold">
-                      {normalizedLanduse.pub}%
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={5}
-                    max={35}
-                    value={publicServicePct}
-                    onChange={(e) => setPublicServicePct(Number(e.target.value))}
-                    className="w-full accent-[#8b5cf6]"
-                  />
-                </div>
-
-                <div>
-                  <div className="flex justify-between text-[11.5px] font-semibold">
-                    <span>文化保护与混合留白 (%)</span>
-                    <span className="text-[#ec4899] font-bold">
-                      {normalizedLanduse.her}%
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={2}
-                    max={30}
-                    value={heritageMixPct}
-                    onChange={(e) => setHeritageMixPct(Number(e.target.value))}
-                    className="w-full accent-[#ec4899]"
-                  />
-                </div>
-
-                <div className="pt-1.5 border-t border-black/8">
-                  <div className="flex justify-between text-[12px] font-bold">
-                    <span>目标综合容积率 (FAR)</span>
-                    <span className="text-[#0071e3]">
-                      {sandboxFar.toFixed(2)} (现状 {(targetPlot.far || 1.92).toFixed(2)})
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={1.0}
-                    max={3.5}
-                    step={0.05}
-                    value={sandboxFar}
-                    onChange={(e) => setSandboxFar(Number(e.target.value))}
-                    className="w-full accent-[#0071e3]"
-                  />
-                </div>
-              </div>
-
-              {/* ECharts 5 Donut (5 cols) */}
-              <div className="md:col-span-5 flex flex-col items-center">
-                <div
-                  ref={landuseChartRef}
-                  className="w-full h-[240px]"
-                />
-              </div>
-            </div>
-
-            {/* GFA Capacity Balance Table */}
-            <div className="rounded-2xl border border-black/10 overflow-hidden bg-white">
-              <div className="px-3.5 py-2 bg-[#f5f5f7] border-b border-black/8 flex items-center justify-between text-[12px] font-bold text-[#1d1d1f]">
-                <span>用地平衡与计容总建筑面积 (GFA) 容量核算表</span>
-                <span className="text-[#0071e3]">
-                  靶向用地面积 {(normalizedLanduse.siteAreaM2 / 10000).toFixed(2)} 公顷 ·
-                  计容总建面 {(normalizedLanduse.totalGfaM2 / 10000).toFixed(2)} 万㎡
+                <span
+                  className={`px-2.5 py-1 rounded-full text-[11px] font-semibold ud-tabular tabular-nums ${
+                    normalizedLanduse.greenCompliant
+                      ? "bg-[#f6f7f9] text-[#515154] border border-black/[0.06]"
+                      : "bg-[#ef4444]/12 text-[#b91c1c] border border-[#ef4444]/25 font-bold"
+                  }`}
+                >
+                  绿地率 {normalizedLanduse.grn}%{" "}
+                  {normalizedLanduse.greenCompliant ? "(≥20% 达标)" : "(<20% 预警)"}
                 </span>
               </div>
+
+              {/* Stacked Animated Multi-Segment Land-Use Composition Strip */}
+              <div className="space-y-1">
+                <div className="h-2.5 w-full rounded-full overflow-hidden flex bg-black/[0.05] p-0.5 gap-0.5">
+                  <div
+                    className="h-full rounded-l-full bg-[#f59e0b] transition-[width] duration-300 ease-out"
+                    style={{ width: `${normalizedLanduse.comm}%` }}
+                    title={`商业服务业 ${normalizedLanduse.comm}%`}
+                  />
+                  <div
+                    className="h-full bg-[#0071e3] transition-[width] duration-300 ease-out"
+                    style={{ width: `${normalizedLanduse.resi}%` }}
+                    title={`居住与社区生活 ${normalizedLanduse.resi}%`}
+                  />
+                  <div
+                    className="h-full bg-[#10b981] transition-[width] duration-300 ease-out"
+                    style={{ width: `${normalizedLanduse.grn}%` }}
+                    title={`绿地与开敞空间 ${normalizedLanduse.grn}%`}
+                  />
+                  <div
+                    className="h-full bg-[#8b5cf6] transition-[width] duration-300 ease-out"
+                    style={{ width: `${normalizedLanduse.pub}%` }}
+                    title={`公共管理与公服 ${normalizedLanduse.pub}%`}
+                  />
+                  <div
+                    className="h-full rounded-r-full bg-[#ec4899] transition-[width] duration-300 ease-out"
+                    style={{ width: `${normalizedLanduse.her}%` }}
+                    title={`文化保护与混合留白 ${normalizedLanduse.her}%`}
+                  />
+                </div>
+              </div>
+
+              {/* Tactile Sliders with Smooth Progress Meters + ECharts Donut Grid */}
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-center">
+                {/* Sliders (7 cols) */}
+                <div className="md:col-span-7 space-y-2.5 bg-[#f7f8fa] p-3.5 rounded-2xl border border-black/[0.07] ud-tabular tabular-nums">
+                  {[
+                    {
+                      label: "商业服务业设施用地",
+                      pct: normalizedLanduse.comm,
+                      raw: commercialPct,
+                      min: 5,
+                      max: 60,
+                      onChange: setCommercialPct,
+                      barColor: "bg-[#f59e0b]",
+                      textColor: "text-[#d97706]",
+                      accent: "accent-[#f59e0b]",
+                    },
+                    {
+                      label: "居住与社区生活用地",
+                      pct: normalizedLanduse.resi,
+                      raw: residentialPct,
+                      min: 10,
+                      max: 65,
+                      onChange: setResidentialPct,
+                      barColor: "bg-[#0071e3]",
+                      textColor: "text-[#0071e3]",
+                      accent: "accent-[#0071e3]",
+                    },
+                    {
+                      label: "绿地与开敞空间",
+                      pct: normalizedLanduse.grn,
+                      raw: greenPct,
+                      min: 10,
+                      max: 50,
+                      onChange: setGreenPct,
+                      barColor: "bg-[#10b981]",
+                      textColor: "text-[#059669]",
+                      accent: "accent-[#10b981]",
+                    },
+                    {
+                      label: "公共管理与公共服务",
+                      pct: normalizedLanduse.pub,
+                      raw: publicServicePct,
+                      min: 5,
+                      max: 35,
+                      onChange: setPublicServicePct,
+                      barColor: "bg-[#8b5cf6]",
+                      textColor: "text-[#7c3aed]",
+                      accent: "accent-[#8b5cf6]",
+                    },
+                    {
+                      label: "文化保护与混合留白",
+                      pct: normalizedLanduse.her,
+                      raw: heritageMixPct,
+                      min: 2,
+                      max: 30,
+                      onChange: setHeritageMixPct,
+                      barColor: "bg-[#ec4899]",
+                      textColor: "text-[#db2777]",
+                      accent: "accent-[#ec4899]",
+                    },
+                  ].map((slider) => (
+                    <div key={slider.label} className="space-y-1">
+                      <div className="flex items-center justify-between text-[11.5px]">
+                        <span className="flex items-center gap-1.5 font-semibold text-[#1d1d1f]">
+                          <span
+                            className={`w-2 h-2 rounded-full ${slider.barColor}`}
+                          />
+                          <span>{slider.label}</span>
+                        </span>
+                        <span className={`font-bold ud-tabular tabular-nums ${slider.textColor}`}>
+                          {slider.pct.toFixed(1)}%
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-black/[0.06] overflow-hidden">
+                        <div
+                          className={`h-full rounded-full ${slider.barColor} transition-[width] duration-300 ease-out`}
+                          style={{ width: `${Math.min(100, slider.pct)}%` }}
+                        />
+                      </div>
+                      <input
+                        type="range"
+                        min={slider.min}
+                        max={slider.max}
+                        value={slider.raw}
+                        onChange={(e) => slider.onChange(Number(e.target.value))}
+                        className={`w-full h-1.5 cursor-pointer ${slider.accent}`}
+                      />
+                    </div>
+                  ))}
+
+                  <div className="pt-2 border-t border-black/[0.075] space-y-1">
+                    <div className="flex justify-between text-[12px] font-bold">
+                      <span>目标综合容积率 (FAR)</span>
+                      <span className="text-[#0071e3] ud-tabular tabular-nums">
+                        {sandboxFar.toFixed(2)}{" "}
+                        <span className="text-[11px] font-medium text-[#6e6e73]">
+                          (现状 {normalizedLanduse.baselineFar.toFixed(2)})
+                        </span>
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-black/[0.06] overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-[width] duration-300 ease-out ${
+                          normalizedLanduse.farCompliant
+                            ? "bg-[#0071e3]"
+                            : "bg-[#f59e0b]"
+                        }`}
+                        style={{
+                          width: `${Math.min(
+                            100,
+                            Math.max(4, ((sandboxFar - 1.0) / 2.5) * 100)
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                    <input
+                      type="range"
+                      min={1.0}
+                      max={3.5}
+                      step={0.05}
+                      value={sandboxFar}
+                      onChange={(e) => setSandboxFar(Number(e.target.value))}
+                      className="w-full cursor-pointer accent-[#0071e3]"
+                    />
+                  </div>
+                </div>
+
+                {/* ECharts 5 Donut (5 cols) */}
+                <div className="md:col-span-5 flex flex-col items-center">
+                  <div
+                    ref={landuseChartRef}
+                    className="w-full h-[250px]"
+                  />
+                </div>
+              </div>
+
+              {/* GFA Capacity Balance Table */}
+              <div className="rounded-2xl border border-black/[0.08] overflow-hidden bg-white ud-tabular tabular-nums">
+                <div className="px-3.5 py-2 bg-[#f7f8fa] border-b border-black/[0.075] flex flex-wrap items-center justify-between gap-2 text-[12px] font-bold text-[#1d1d1f]">
+                  <span>用地平衡与计容总建筑面积 (GFA) 容量核算表</span>
+                  <span className="text-[#0071e3] ud-tabular tabular-nums">
+                    用地 {(normalizedLanduse.siteAreaM2 / 10000).toFixed(2)} 公顷 ·
+                    计容总建面 {(normalizedLanduse.totalGfaM2 / 10000).toFixed(2)} 万㎡
+                  </span>
+                </div>
               <table className="w-full text-left border-collapse text-[12px]">
                 <thead>
                   <tr className="border-b border-black/8 text-[#515154] bg-[#f5f5f7]/50">
@@ -2493,48 +3001,48 @@ export const Workbench02View: React.FC = () => {
           SUB-VIEW 3: "detail" (Stage 10 — 重点地段深化与 Before/After 卷帘对比)
       ======================================================================== */}
       {currentTab === "detail" && (
-        <div className="space-y-4">
+        <div key="panel-detail" className="ud-panel-enter space-y-4">
           {/* Top Statutory Control Redlines Cards */}
-          <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-3 ud-tabular tabular-nums">
             <div className="ud-card p-3.5 bg-white">
-              <div className="text-[11px] text-[#515154]">法定建筑限高红线</div>
-              <div className="text-[16px] font-bold text-[#ef4444] mt-0.5">
+              <div className="text-[11px] text-[#6e6e73] font-medium">法定建筑限高红线</div>
+              <div className="text-[16px] font-bold text-[#dc2626] mt-0.5 ud-tabular tabular-nums">
                 ≤ {stage10Redlines.height_limit_m} m
               </div>
-              <div className="text-[10.5px] text-[#515154] mt-0.5">
+              <div className="text-[10.5px] text-[#6e6e73] mt-0.5">
                 沿历史主街一线严控 ≤ 18m
               </div>
             </div>
             <div className="ud-card p-3.5 bg-white">
-              <div className="text-[11px] text-[#515154]">综合容积率上限</div>
-              <div className="text-[16px] font-bold text-[#0071e3] mt-0.5">
+              <div className="text-[11px] text-[#6e6e73] font-medium">综合容积率上限</div>
+              <div className="text-[16px] font-bold text-[#0071e3] mt-0.5 ud-tabular tabular-nums">
                 FAR ≤ {stage10Redlines.far_cap.toFixed(2)}
               </div>
-              <div className="text-[10.5px] text-[#515154] mt-0.5">
+              <div className="text-[10.5px] text-[#6e6e73] mt-0.5">
                 含公益配建容积率转移奖励
               </div>
             </div>
             <div className="ud-card p-3.5 bg-white">
-              <div className="text-[11px] text-[#515154]">绿地率法定下限</div>
-              <div className="text-[16px] font-bold text-[#10b981] mt-0.5">
+              <div className="text-[11px] text-[#6e6e73] font-medium">绿地率法定下限</div>
+              <div className="text-[16px] font-bold text-[#059669] mt-0.5 ud-tabular tabular-nums">
                 ≥ {stage10Redlines.green_ratio_min_pct}%
               </div>
-              <div className="text-[10.5px] text-[#515154] mt-0.5">
+              <div className="text-[10.5px] text-[#6e6e73] mt-0.5">
                 配套立体绿化与下沉雨水花园
               </div>
             </div>
             <div className="ud-card p-3.5 bg-white">
-              <div className="text-[11px] text-[#515154]">建筑贴线与退界控制</div>
-              <div className="text-[16px] font-bold text-[#1d1d1f] mt-0.5">
+              <div className="text-[11px] text-[#6e6e73] font-medium">建筑贴线与退界控制</div>
+              <div className="text-[16px] font-bold text-[#1d1d1f] mt-0.5 ud-tabular tabular-nums">
                 退主街 ≥ {stage10Redlines.setback_main_street_m} m
               </div>
-              <div className="text-[10.5px] text-[#515154] mt-0.5">
+              <div className="text-[10.5px] text-[#6e6e73] mt-0.5">
                 首层贴线率 ≥ 75% 保持连续界面
               </div>
             </div>
             <div className="ud-card p-3.5 bg-white">
-              <div className="text-[11px] text-[#515154]">历史保护紫线刚性要求</div>
-              <div className="text-[12px] font-bold text-[#8b5cf6] mt-1 line-clamp-2">
+              <div className="text-[11px] text-[#6e6e73] font-medium">历史保护紫线刚性要求</div>
+              <div className="text-[12px] font-bold text-[#7c3aed] mt-1 line-clamp-2">
                 {stage10Redlines.heritage_purple_line}
               </div>
             </div>
@@ -2545,12 +3053,20 @@ export const Workbench02View: React.FC = () => {
             {/* Left (6 cols): Node Design & Micro-Personas SSE Generator */}
             <div className="lg:col-span-6 ud-card p-4 flex flex-col justify-between space-y-3">
               <div className="space-y-3">
-                <div className="flex items-center justify-between pb-2.5 border-b border-black/8">
+                <div className="flex items-center justify-between pb-2.5 border-b border-black/[0.075]">
                   <div>
-                    <span className="px-2.5 py-0.5 rounded-full bg-[#0071e3]/10 text-[#0071e3] text-[11px] font-bold">
-                      阶段 10 · 节点深化
-                    </span>
-                    <h2 className="text-[15px] font-bold text-[#1d1d1f] mt-1">
+                    <div className="flex items-center gap-2">
+                      <span className="px-2.5 py-0.5 rounded-full bg-[#0071e3]/10 text-[#0071e3] text-[11px] font-bold">
+                        阶段 10 · 节点深化
+                      </span>
+                      {stage10Streaming && (
+                        <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[#0071e3]/10 text-[#0071e3] text-[10.5px] font-semibold">
+                          <span className="w-1.5 h-1.5 rounded-full bg-[#0071e3] animate-ping" />
+                          <span>流式深化中</span>
+                        </span>
+                      )}
+                    </div>
+                    <h2 className="text-[15px] font-bold tracking-[-0.01em] text-[#1d1d1f] mt-1">
                       重要节点空间设计、人群画像与寒地微气候专项
                     </h2>
                   </div>
@@ -2570,10 +3086,10 @@ export const Workbench02View: React.FC = () => {
                       <div
                         key={topic}
                         onClick={() => setActiveStage10NodeTopic(topic)}
-                        className={`p-2.5 rounded-xl border cursor-pointer transition-all flex flex-col justify-between gap-2 ${
+                        className={`ud-card-interactive p-2.5 rounded-xl border cursor-pointer transition-all flex flex-col justify-between gap-2 ${
                           active
-                            ? "bg-[#0071e3]/8 border-[#0071e3]"
-                            : "bg-[#f5f5f7] border-black/8 hover:bg-black/5"
+                            ? "bg-[#0071e3]/[0.06] border-[#0071e3] ring-1 ring-[#0071e3]/15"
+                            : "bg-[#f7f8fa] border-black/[0.07] hover:bg-white"
                         }`}
                       >
                         <div className="text-[12px] font-bold text-[#1d1d1f]">
@@ -2586,7 +3102,7 @@ export const Workbench02View: React.FC = () => {
                             handleStreamStage10Node(topic);
                           }}
                           disabled={stage10Streaming}
-                          className="w-full py-1 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] text-white text-[11px] font-semibold flex items-center justify-center gap-1"
+                          className="ud-btn-press w-full py-1 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] disabled:opacity-50 text-white text-[11px] font-semibold flex items-center justify-center gap-1 transition-all"
                         >
                           {stage10Streaming && active ? (
                             <Loader2 className="w-3 h-3 animate-spin" />
@@ -2605,7 +3121,7 @@ export const Workbench02View: React.FC = () => {
                     <span className="text-[12.5px] font-bold text-[#1d1d1f]">
                       {activeStage10NodeTopic} · 深化设计方案文本
                     </span>
-                    <span className="text-[11px] text-[#515154]">
+                    <span className="text-[11px] text-[#6e6e73]">
                       靶向锚定：{targetPlot.name}
                     </span>
                   </div>
@@ -2618,72 +3134,130 @@ export const Workbench02View: React.FC = () => {
                       }))
                     }
                     rows={12}
-                    className="w-full p-3.5 rounded-xl bg-[#f5f5f7] border border-black/10 text-[12.5px] leading-relaxed text-[#1d1d1f] focus:outline-none focus:border-[#0071e3]"
+                    className="w-full p-3.5 rounded-xl bg-[#f7f8fa] border border-black/[0.08] text-[12.5px] leading-relaxed text-[#1d1d1f] focus:bg-white focus:outline-none focus:border-[#0071e3] focus:ring-3 focus:ring-[#0071e3]/12 transition-all"
                   />
                 </div>
               </div>
 
-              <div className="text-[11.5px] text-[#515154] pt-2 border-t border-black/8 flex items-center justify-between">
+              <div className="text-[11.5px] text-[#6e6e73] pt-2 border-t border-black/[0.075] flex items-center justify-between">
                 <span>上述节点深化成果将自动汇入阶段 12 分地块导则与阶段 13 全本说明书</span>
                 <button
                   type="button"
                   onClick={() => setActiveSubTab("aigc")}
                   className="text-[#0071e3] font-semibold hover:underline"
                 >
-                  推送至阶段 15 ControlNet 渲染 →
+                  前往阶段 15 AI 效果图工坊 →
                 </button>
               </div>
             </div>
 
-            {/* Right (6 cols): Interactive Before / After Swipe Comparator */}
+            {/* Right (6 cols): Silky 60fps Pointer-Capture Before / After Swipe Comparator */}
             <div className="lg:col-span-6 ud-card p-4 space-y-3.5">
-              <div className="flex items-center justify-between pb-2 border-b border-black/8">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-black/[0.075]">
                 <div>
-                  <span className="px-2.5 py-0.5 rounded-full bg-[#10b981]/15 text-[#065f46] text-[11px] font-bold">
+                  <span className="px-2.5 py-0.5 rounded-full bg-[#10b981]/14 text-[#047857] text-[11px] font-bold">
                     阶段 10 · 卷帘对比
                   </span>
-                  <h2 className="text-[15px] font-bold text-[#1d1d1f] mt-1">
+                  <h2 className="text-[15px] font-bold tracking-[-0.01em] text-[#1d1d1f] mt-1">
                     改造前现状底图 (Before) vs 微更新生形方案 (After)
                   </h2>
                 </div>
-                <span className="px-2.5 py-1 rounded-lg bg-[#f5f5f7] border border-black/8 text-[11.5px] font-mono font-bold text-[#0071e3]">
-                  卷帘分界 {swipePercent}%
-                </span>
+                <div className="flex items-center gap-1.5">
+                  {[
+                    { label: "现状", val: 85 },
+                    { label: "50:50", val: 50 },
+                    { label: "方案", val: 15 },
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => setSwipePercent(preset.val)}
+                      className="ud-btn-press px-2 py-1 rounded-lg bg-[#f5f6f8] hover:bg-black/[0.06] border border-black/[0.06] text-[10.5px] font-semibold text-[#515154]"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                  <span className="px-2.5 py-1 rounded-lg bg-[#0071e3]/[0.08] border border-[#0071e3]/15 text-[11.5px] font-mono ud-tabular tabular-nums font-bold text-[#0071e3]">
+                    {Math.round(swipePercent)}%
+                  </span>
+                </div>
               </div>
 
-              {/* Interactive Split-Curtain Viewport */}
+              {/* Interactive 60fps Pointer-Capture & Keyboard Split-Curtain Viewport */}
               <div
                 ref={swipeContainerRef}
-                onMouseDown={(e) => {
+                role="slider"
+                tabIndex={0}
+                aria-label="改造前后卷帘对比分界滑块（支持鼠标拖拽与左右方向键）"
+                aria-valuemin={2}
+                aria-valuemax={98}
+                aria-valuenow={Math.round(swipePercent)}
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  e.currentTarget.setPointerCapture(e.pointerId);
                   isDraggingSwipeRef.current = true;
+                  setIsDraggingSwipe(true);
                   updateSwipeFromClientX(e.clientX);
                 }}
-                onMouseMove={(e) => {
-                  if (isDraggingSwipeRef.current) {
-                    updateSwipeFromClientX(e.clientX);
+                onPointerMove={(e) => {
+                  if (!isDraggingSwipeRef.current) return;
+                  updateSwipeFromClientX(e.clientX);
+                }}
+                onPointerUp={(e) => {
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
+                  isDraggingSwipeRef.current = false;
+                  setIsDraggingSwipe(false);
+                }}
+                onPointerCancel={(e) => {
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
+                  isDraggingSwipeRef.current = false;
+                  setIsDraggingSwipe(false);
+                }}
+                onLostPointerCapture={() => {
+                  isDraggingSwipeRef.current = false;
+                  setIsDraggingSwipe(false);
+                }}
+                onKeyDown={(e) => {
+                  const step = e.shiftKey ? 10 : 2;
+                  if (e.key === "ArrowLeft") {
+                    e.preventDefault();
+                    setSwipePercent((prev) =>
+                      Math.max(2, Number((prev - step).toFixed(2)))
+                    );
+                  } else if (e.key === "ArrowRight") {
+                    e.preventDefault();
+                    setSwipePercent((prev) =>
+                      Math.min(98, Number((prev + step).toFixed(2)))
+                    );
+                  } else if (e.key === "Home") {
+                    e.preventDefault();
+                    setSwipePercent(2);
+                  } else if (e.key === "End") {
+                    e.preventDefault();
+                    setSwipePercent(98);
                   }
                 }}
-                onMouseUp={() => {
-                  isDraggingSwipeRef.current = false;
-                }}
-                onMouseLeave={() => {
-                  isDraggingSwipeRef.current = false;
-                }}
-                className="relative w-full h-[310px] rounded-2xl overflow-hidden border border-black/12 select-none cursor-ew-resize bg-[#e5e7eb]"
+                className="relative w-full h-[310px] rounded-2xl overflow-hidden border border-black/10 select-none touch-none cursor-ew-resize bg-[#e5e7eb] focus:outline-none focus-visible:ring-3 focus-visible:ring-[#0071e3]/30 group"
               >
                 {/* AFTER Layer (Full width background) */}
-                <div className="absolute inset-0 w-full h-full bg-gradient-to-br from-[#ecfdf5] via-[#e0f2fe] to-[#fef3c7] flex flex-col justify-between p-4">
+                <div className="pointer-events-none select-none absolute inset-0 w-full h-full bg-gradient-to-br from-[#ecfdf5] via-[#e0f2fe] to-[#fef3c7] flex flex-col justify-between p-4">
                   {afterImageUrl ? (
                     <img
                       src={afterImageUrl}
                       alt="微更新生形方案 After"
-                      className="absolute inset-0 w-full h-full object-cover"
+                      draggable={false}
+                      onError={() => setAfterImageUrl("")}
+                      className="pointer-events-none select-none absolute inset-0 w-full h-full object-cover"
                     />
                   ) : (
                     /* Architectural Vector Scheme Schematic for After */
                     <svg
                       viewBox="0 0 600 310"
-                      className="absolute inset-0 w-full h-full"
+                      className="pointer-events-none select-none absolute inset-0 w-full h-full"
                       preserveAspectRatio="none"
                     >
                       <rect width="600" height="310" fill="#eef7f2" />
@@ -2717,74 +3291,82 @@ export const Workbench02View: React.FC = () => {
                     </svg>
                   )}
                   <div className="relative z-10 flex justify-end">
-                    <span className="px-3 py-1 rounded-full bg-[#10b981] text-white text-[11.5px] font-bold shadow-sm">
-                      改造后 · 微更新生形方案 (After)
+                    <span className="px-3 py-1 rounded-full bg-[#10b981]/95 backdrop-blur-xs text-white text-[11px] font-bold shadow-sm">
+                      改造后 · 微更新方案 (After)
                     </span>
                   </div>
                 </div>
 
-                {/* BEFORE Layer (Clipped by swipePercent) */}
+                {/* BEFORE Layer (GPU clip-path inset so aspect & coordinates never squish!) */}
                 <div
-                  className="absolute inset-y-0 left-0 overflow-hidden"
-                  style={{ width: `${swipePercent}%` }}
+                  className="pointer-events-none select-none absolute inset-0 w-full h-full bg-[#e2e8f0] p-4 will-change-[clip-path]"
+                  style={{
+                    clipPath: `inset(0 ${(100 - swipePercent).toFixed(2)}% 0 0)`,
+                  }}
                 >
-                  <div className="relative w-full h-full bg-[#e2e8f0] p-4">
-                    {beforeImageUrl ? (
-                      <img
-                        src={beforeImageUrl}
-                        alt="改造前现状底图 Before"
-                        className="absolute inset-0 w-full h-full object-cover"
+                  {beforeImageUrl ? (
+                    <img
+                      src={beforeImageUrl}
+                      alt="改造前现状底图 Before"
+                      draggable={false}
+                      onError={() => setBeforeImageUrl("")}
+                      className="pointer-events-none select-none absolute inset-0 w-full h-full object-cover"
+                    />
+                  ) : (
+                    <svg
+                      viewBox="0 0 600 310"
+                      className="pointer-events-none select-none absolute inset-0 w-full h-full"
+                      preserveAspectRatio="none"
+                    >
+                      <rect width="600" height="310" fill="#e5e7eb" />
+                      {/* Congested mixed road */}
+                      <rect x="0" y="142" width="600" height="44" fill="#9ca3af" />
+                      <path
+                        d="M 0 164 L 600 164"
+                        stroke="#4b5563"
+                        strokeWidth="4"
+                        strokeDasharray="14 10"
                       />
-                    ) : (
-                      <svg
-                        viewBox="0 0 600 310"
-                        className="absolute inset-0 w-full h-full"
-                        preserveAspectRatio="none"
-                      >
-                        <rect width="600" height="310" fill="#e5e7eb" />
-                        {/* Congested mixed road */}
-                        <rect x="0" y="142" width="600" height="44" fill="#9ca3af" />
-                        <path
-                          d="M 0 164 L 600 164"
-                          stroke="#4b5563"
-                          strokeWidth="4"
-                          strokeDasharray="14 10"
-                        />
-                        {/* Fragmented aging blocks */}
-                        <rect x="40" y="32" width="120" height="95" fill="#6b7280" />
-                        <rect x="175" y="35" width="150" height="92" fill="#64748b" />
-                        <rect x="345" y="30" width="200" height="96" fill="#475569" />
-                        <rect x="55" y="200" width="160" height="86" fill="#64748b" />
-                        <rect x="235" y="198" width="155" height="88" fill="#6b7280" />
-                        <rect x="410" y="202" width="140" height="82" fill="#475569" />
-                        <text x="55" y="84" fill="#ffffff" fontSize="13" fontWeight="bold">
-                          现状老旧围墙阻隔 · 院落采光局促
-                        </text>
-                        <text x="70" y="246" fill="#ffffff" fontSize="12" fontWeight="bold">
-                          路侧占道停车严重 · 绿视率仅 21.0%
-                        </text>
-                      </svg>
-                    )}
-                    <div className="relative z-10 flex justify-start">
-                      <span className="px-3 py-1 rounded-full bg-[#1d1d1f]/85 text-white text-[11.5px] font-bold shadow-sm">
-                        改造前 · 现状空间底图 (Before)
-                      </span>
-                    </div>
+                      {/* Fragmented aging blocks */}
+                      <rect x="40" y="32" width="120" height="95" fill="#6b7280" />
+                      <rect x="175" y="35" width="150" height="92" fill="#64748b" />
+                      <rect x="345" y="30" width="200" height="96" fill="#475569" />
+                      <rect x="55" y="200" width="160" height="86" fill="#64748b" />
+                      <rect x="235" y="198" width="155" height="88" fill="#6b7280" />
+                      <rect x="410" y="202" width="140" height="82" fill="#475569" />
+                      <text x="55" y="84" fill="#ffffff" fontSize="13" fontWeight="bold">
+                        现状老旧围墙阻隔 · 院落采光局促
+                      </text>
+                      <text x="70" y="246" fill="#ffffff" fontSize="12" fontWeight="bold">
+                        路侧占道停车严重 · 绿视率仅 21.0%
+                      </text>
+                    </svg>
+                  )}
+                  <div className="relative z-10 flex justify-start">
+                    <span className="px-3 py-1 rounded-full bg-[#1d1d1f]/85 backdrop-blur-xs text-white text-[11px] font-bold shadow-sm">
+                      改造前 · 现状底图 (Before)
+                    </span>
                   </div>
                 </div>
 
                 {/* Vertical Divider Handle */}
                 <div
-                  className="absolute inset-y-0 z-20 w-1 bg-white shadow-lg flex items-center justify-center"
-                  style={{ left: `calc(${swipePercent}% - 2px)` }}
+                  className="pointer-events-none absolute inset-y-0 z-20 w-0.5 bg-white shadow-[0_0_10px_rgba(0,0,0,0.35)] flex items-center justify-center"
+                  style={{ left: `${swipePercent}%`, transform: "translateX(-50%)" }}
                 >
-                  <div className="w-8 h-8 rounded-full bg-[#0071e3] text-white shadow-md border-2 border-white flex items-center justify-center">
+                  <div
+                    className={`w-9 h-9 rounded-full bg-white text-[#0071e3] shadow-[0_4px_14px_rgba(0,0,0,0.22)] ring-2 ring-[#0071e3] flex items-center justify-center transition-transform duration-150 ${
+                      isDraggingSwipe
+                        ? "scale-110 ring-4 ring-[#0071e3]/30"
+                        : "group-hover:scale-105"
+                    }`}
+                  >
                     <ArrowLeftRight className="w-4 h-4" />
                   </div>
                 </div>
               </div>
 
-              {/* Range Slider Control */}
+              {/* Range Slider Control + Keyboard Hint */}
               <div className="flex items-center gap-3 px-1">
                 <span className="text-[11px] font-semibold text-[#515154]">
                   现状底图
@@ -2793,34 +3375,38 @@ export const Workbench02View: React.FC = () => {
                   type="range"
                   min={2}
                   max={98}
+                  step={0.5}
                   value={swipePercent}
                   onChange={(e) => setSwipePercent(Number(e.target.value))}
-                  className="flex-1 accent-[#0071e3]"
+                  className="flex-1 accent-[#0071e3] cursor-pointer"
                 />
-                <span className="text-[11px] font-semibold text-[#10b981]">
+                <span className="text-[11px] font-semibold text-[#059669]">
                   微更新方案
+                </span>
+                <span className="hidden sm:inline text-[10.5px] text-[#6e6e73]">
+                  支持 ← / → 键微调
                 </span>
               </div>
 
               {/* Quantitative Delta Pills */}
-              <div className="grid grid-cols-2 gap-2.5 pt-1">
+              <div className="grid grid-cols-2 gap-2.5 pt-1 ud-tabular tabular-nums">
                 {beforeAfterDeltas.map((item, idx) => (
                   <div
                     key={idx}
-                    className="p-2.5 rounded-xl bg-[#f5f5f7] border border-black/8 flex items-center justify-between"
+                    className="p-2.5 rounded-xl bg-[#f7f8fa] border border-black/[0.07] flex items-center justify-between gap-2"
                   >
-                    <div>
-                      <div className="text-[11.5px] font-bold text-[#1d1d1f]">
+                    <div className="min-w-0">
+                      <div className="text-[11.5px] font-bold text-[#1d1d1f] truncate">
                         {item.label}
                       </div>
-                      <div className="text-[11px] text-[#515154] mt-0.5">
+                      <div className="text-[11px] text-[#6e6e73] mt-0.5 truncate ud-tabular tabular-nums">
                         {item.before} →{" "}
                         <span className="font-bold text-[#1d1d1f]">
                           {item.after}
                         </span>
                       </div>
                     </div>
-                    <span className="px-2 py-0.5 rounded-full bg-[#10b981]/15 text-[#065f46] text-[11.5px] font-bold">
+                    <span className="px-2 py-0.5 rounded-full bg-[#10b981]/14 text-[#047857] text-[11px] font-bold ud-tabular tabular-nums shrink-0">
                       {item.delta}
                     </span>
                   </div>
@@ -2832,22 +3418,32 @@ export const Workbench02View: React.FC = () => {
       )}
 
       {/* ========================================================================
-          SUB-VIEW 4: "aigc" (Stage 15 — AI 规划效果图工坊：极简三步交互)
+          SUB-VIEW 4: "aigc" (Stage 15 — AI 规划效果图工坊：极简三步全自定义交互)
       ======================================================================== */}
       {currentTab === "aigc" && (
-        <div className="space-y-4">
+        <div
+          key="panel-aigc"
+          onPaste={handleStage15Paste}
+          className="ud-panel-enter space-y-3.5"
+        >
           {/* Top One-Glance Active Engine Bar */}
-          <div className="ud-card px-4 py-3 flex flex-wrap items-center justify-between gap-3 bg-white border border-black/8">
-            <div className="flex items-center gap-2.5">
-              <span
-                className={`w-2.5 h-2.5 rounded-full ${
-                  providerStatus.effectiveProvider === "gemini" ||
-                  providerStatus.effectiveProvider === "sd_webui"
-                    ? "bg-[#10b981]"
-                    : "bg-[#0071e3]"
-                }`}
-              />
-              <div className="text-[13px] font-bold text-[#1d1d1f]">
+          <div className="ud-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 bg-white border border-black/[0.075]">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="relative flex h-2.5 w-2.5 shrink-0">
+                {(providerStatus.effectiveProvider === "gemini" ||
+                  providerStatus.effectiveProvider === "sd_webui") && (
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#10b981] opacity-65" />
+                )}
+                <span
+                  className={`relative inline-flex rounded-full h-2.5 w-2.5 ${
+                    providerStatus.effectiveProvider === "gemini" ||
+                    providerStatus.effectiveProvider === "sd_webui"
+                      ? "bg-[#10b981]"
+                      : "bg-[#0071e3]"
+                  }`}
+                />
+              </span>
+              <div className="text-[13px] font-bold text-[#1d1d1f] truncate">
                 当前生图引擎：{providerStatus.effectiveLabel}
               </div>
             </div>
@@ -2855,7 +3451,7 @@ export const Workbench02View: React.FC = () => {
               type="button"
               data-testid="open-aigc-settings-btn"
               onClick={() => setSettingsOpen(true)}
-              className="px-3 py-1.5 rounded-xl bg-[#0071e3]/10 hover:bg-[#0071e3]/18 text-[#0071e3] text-[12px] font-semibold flex items-center gap-1.5"
+              className="ud-btn-press px-3 py-1.5 rounded-xl bg-[#0071e3]/[0.09] hover:bg-[#0071e3]/[0.15] text-[#0071e3] text-[12px] font-semibold flex items-center gap-1.5 transition-colors"
             >
               <Settings className="w-3.5 h-3.5" />
               <span>
@@ -2867,14 +3463,14 @@ export const Workbench02View: React.FC = () => {
           </div>
 
           {aigcFeedback && (
-            <div className="px-4 py-2.5 rounded-2xl bg-[#0071e3]/10 border border-[#0071e3]/25 text-[12.5px] font-semibold text-[#0071e3] flex items-center justify-between gap-3">
+            <div className="ud-panel-enter px-4 py-2.5 rounded-2xl bg-[#0071e3]/[0.08] border border-[#0071e3]/20 text-[12.5px] font-semibold text-[#0071e3] flex items-center justify-between gap-3">
               <span>{aigcFeedback}</span>
               <div className="flex items-center gap-3 shrink-0">
                 {aigcFeedback.includes("阶段 10") && (
                   <button
                     type="button"
                     onClick={() => setActiveSubTab("detail")}
-                    className="px-2.5 py-1 rounded-lg bg-[#0071e3] text-white text-[11px] font-bold"
+                    className="ud-btn-press px-2.5 py-1 rounded-lg bg-[#0071e3] text-white text-[11px] font-bold"
                   >
                     去查看卷帘对比 →
                   </button>
@@ -2882,7 +3478,7 @@ export const Workbench02View: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setAigcFeedback(null)}
-                  className="text-[11px] underline"
+                  className="text-[11px] hover:underline"
                 >
                   收起
                 </button>
@@ -2890,25 +3486,76 @@ export const Workbench02View: React.FC = () => {
             </div>
           )}
 
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-            {/* Step 1 (4 cols): Spatial Base & Multi-Reference Images */}
-            <div className="lg:col-span-4 ud-card p-4 flex flex-col justify-between space-y-3">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5">
+            {/* Step 1 (4 cols): Spatial Base & Multi-Reference Images (Drag & Drop + Ctrl+V Paste) */}
+            <div
+              onDragEnter={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                dragDepthRef.current += 1;
+                setIsDragOverRef(true);
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (e.dataTransfer) {
+                  e.dataTransfer.dropEffect = "copy";
+                }
+                if (!isDragOverRef) setIsDragOverRef(true);
+              }}
+              onDragLeave={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+                if (dragDepthRef.current === 0) {
+                  setIsDragOverRef(false);
+                }
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                dragDepthRef.current = 0;
+                setIsDragOverRef(false);
+                const droppedFiles = Array.from(e.dataTransfer?.files || []);
+                if (droppedFiles.length > 0) {
+                  void uploadReferenceFiles(droppedFiles, "drop");
+                }
+              }}
+              className={`lg:col-span-4 ud-card relative p-4 flex flex-col justify-between space-y-3 transition-all ${
+                isDragOverRef
+                  ? "ring-2 ring-[#0071e3] border-[#0071e3] bg-[#f0f7ff]"
+                  : ""
+              }`}
+            >
+              {/* Crisp Blue Drop-Zone Highlight Overlay */}
+              {isDragOverRef && (
+                <div className="pointer-events-none absolute inset-2 z-20 rounded-xl border-2 border-dashed border-[#0071e3] bg-white/90 backdrop-blur-xs flex flex-col items-center justify-center gap-1.5 text-center p-4">
+                  <Upload className="w-7 h-7 text-[#0071e3] animate-bounce" />
+                  <div className="text-[13px] font-bold text-[#0071e3]">
+                    松开鼠标导入参考图
+                  </div>
+                  <div className="text-[11px] text-[#515154]">
+                    自动填入参考槽位（支持 1~{generationMode === "gis_guided" ? 3 : 4} 张）
+                  </div>
+                </div>
+              )}
+
               <div className="space-y-3">
-                <div className="flex items-center justify-between pb-2 border-b border-black/8">
-                  <h3 className="text-[14px] font-bold text-[#1d1d1f]">
+                <div className="flex items-center justify-between pb-2 border-b border-black/[0.075]">
+                  <h3 className="text-[14px] font-bold tracking-[-0.01em] text-[#1d1d1f]">
                     1. 底图与参考图
                   </h3>
-                  <span className="text-[11px] text-[#86868b]">
+                  <span className="text-[11px] text-[#6e6e73] ud-tabular tabular-nums">
                     {generationMode === "text_only"
-                      ? "不附带图像"
+                      ? "纯文字 · 拖入图片自动转参考"
                       : generationMode === "gis_guided"
                       ? `白模 + ${uploadedRefs.length}/3 风格图`
                       : `已选 ${uploadedRefs.length}/4 张`}
                   </span>
                 </div>
 
-                {/* 3 Mode Tabs */}
-                <div className="grid grid-cols-3 gap-1.5 bg-[#f5f5f7] p-1 rounded-xl border border-black/6">
+                {/* 3 Mode Segmented Tabs */}
+                <div className="grid grid-cols-3 gap-1 bg-[#eff1f5] p-1 rounded-xl border border-black/[0.05]">
                   {[
                     { key: "gis_guided", label: "🗺️ 地块白模" },
                     { key: "photo_guided", label: "📷 参考图" },
@@ -2919,13 +3566,16 @@ export const Workbench02View: React.FC = () => {
                       type="button"
                       data-testid={`aigc-mode-${m.key}`}
                       onClick={() => {
-                        const nextMode = m.key as "gis_guided" | "photo_guided" | "text_only";
+                        const nextMode = m.key as
+                          | "gis_guided"
+                          | "photo_guided"
+                          | "text_only";
                         setGenerationMode(nextMode);
                         setStrictReference(nextMode === "gis_guided");
                       }}
-                      className={`py-1.5 px-1 rounded-lg text-[11.5px] font-bold transition-all ${
+                      className={`ud-btn-press py-1.5 px-1 rounded-lg text-[11.5px] font-bold transition-all ${
                         generationMode === m.key
-                          ? "bg-white text-[#0071e3] shadow-2xs"
+                          ? "bg-white text-[#0071e3] shadow-2xs ring-1 ring-black/[0.05]"
                           : "text-[#515154] hover:text-[#1d1d1f]"
                       }`}
                     >
@@ -2946,11 +3596,12 @@ export const Workbench02View: React.FC = () => {
 
                 {generationMode === "gis_guided" && (
                   <>
-                    <div className="relative h-[190px] rounded-2xl overflow-hidden border border-black/12 bg-[#1d1d1f] flex items-center justify-center">
+                    <div className="relative h-[180px] rounded-2xl overflow-hidden border border-black/10 bg-[#1d1d1f] flex items-center justify-center">
                       {depthPreviewUrl ? (
                         <img
                           src={depthPreviewUrl}
                           alt="地块三维白模底图"
+                          onError={() => setDepthPreviewUrl("")}
                           className="w-full h-full object-cover"
                         />
                       ) : (
@@ -3009,10 +3660,10 @@ export const Workbench02View: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => setControlMode("depth")}
-                          className={`px-2.5 py-1 rounded-lg font-semibold ${
+                          className={`ud-btn-press px-2.5 py-1 rounded-lg font-semibold transition-colors ${
                             controlMode !== "canny"
                               ? "bg-[#0071e3]/12 text-[#0071e3]"
-                              : "bg-[#f5f5f7] text-[#515154]"
+                              : "bg-[#f5f6f8] text-[#515154]"
                           }`}
                         >
                           三维白模
@@ -3020,10 +3671,10 @@ export const Workbench02View: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => setControlMode("canny")}
-                          className={`px-2.5 py-1 rounded-lg font-semibold ${
+                          className={`ud-btn-press px-2.5 py-1 rounded-lg font-semibold transition-colors ${
                             controlMode === "canny"
                               ? "bg-[#0071e3]/12 text-[#0071e3]"
-                              : "bg-[#f5f5f7] text-[#515154]"
+                              : "bg-[#f5f6f8] text-[#515154]"
                           }`}
                         >
                           边界线稿
@@ -3033,7 +3684,7 @@ export const Workbench02View: React.FC = () => {
                         type="button"
                         onClick={handleGenerateDepthPreview}
                         disabled={depthPreviewLoading}
-                        className="px-2.5 py-1 rounded-lg bg-[#f5f5f7] hover:bg-black/8 text-[#1d1d1f] text-[11.5px] font-semibold flex items-center gap-1"
+                        className="ud-btn-press px-2.5 py-1 rounded-lg bg-[#f5f6f8] hover:bg-black/[0.07] text-[#1d1d1f] text-[11.5px] font-semibold flex items-center gap-1 transition-colors"
                       >
                         {depthPreviewLoading ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -3045,19 +3696,23 @@ export const Workbench02View: React.FC = () => {
                     </div>
 
                     {/* Optional style/material reference images alongside GIS white model */}
-                    <div className="space-y-1.5 pt-2 border-t border-black/8">
-                      <div className="flex items-center justify-between">
+                    <div className="space-y-1.5 pt-2 border-t border-black/[0.075]">
+                      <div className="flex items-center justify-between gap-2">
                         <span className="text-[11px] font-semibold text-[#515154]">
-                          附加风格 / 材质参考图（可选，最多 3 张）
+                          附加风格图（可拖拽 / Ctrl+V，最多 3 张）
                         </span>
                         {uploadedRefs.length < 3 && (
                           <button
                             type="button"
                             onClick={() => photoInputRef.current?.click()}
                             disabled={uploadingRef}
-                            className="text-[11px] font-semibold text-[#0071e3] hover:underline flex items-center gap-0.5"
+                            className="text-[11px] font-semibold text-[#0071e3] hover:underline flex items-center gap-0.5 shrink-0"
                           >
-                            <Plus className="w-3 h-3" />
+                            {uploadingRef ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Plus className="w-3 h-3" />
+                            )}
                             <span>添加</span>
                           </button>
                         )}
@@ -3067,7 +3722,7 @@ export const Workbench02View: React.FC = () => {
                           {uploadedRefs.slice(0, 3).map((refItem, idx) => (
                             <div
                               key={`${refItem.path}-${idx}`}
-                              className="relative h-[54px] rounded-lg overflow-hidden border border-black/10 bg-[#f5f5f7]"
+                              className="relative h-[52px] rounded-lg overflow-hidden border border-black/10 bg-[#f5f6f8] group"
                             >
                               <img
                                 src={refItem.url}
@@ -3095,14 +3750,16 @@ export const Workbench02View: React.FC = () => {
                     {uploadedRefs.length === 0 ? (
                       <div
                         onClick={() => photoInputRef.current?.click()}
-                        className="h-[210px] rounded-2xl border-2 border-dashed border-[#0071e3]/35 hover:border-[#0071e3] bg-[#f5f5f7] flex flex-col items-center justify-center cursor-pointer transition-colors p-5 text-center space-y-2"
+                        className="h-[205px] rounded-2xl border-2 border-dashed border-[#0071e3]/35 hover:border-[#0071e3] hover:bg-[#0071e3]/[0.03] bg-[#f7f8fa] flex flex-col items-center justify-center cursor-pointer transition-all p-5 text-center space-y-2"
                       >
-                        <Upload className="w-7 h-7 text-[#0071e3]" />
-                        <div className="text-[13px] font-bold text-[#1d1d1f]">
-                          上传 1~4 张参考图
+                        <div className="w-10 h-10 rounded-2xl bg-[#0071e3]/10 text-[#0071e3] flex items-center justify-center">
+                          <Upload className="w-5 h-5" />
                         </div>
-                        <div className="text-[11px] text-[#515154]">
-                          可组合街景/白模定构图 + 风格图定材质与光影
+                        <div className="text-[13px] font-bold text-[#1d1d1f]">
+                          拖拽、点击或 Ctrl+V 粘贴参考图 (1~4 张)
+                        </div>
+                        <div className="text-[11px] text-[#6e6e73] leading-relaxed">
+                          支持街景现状 / 体块白模定构图，搭配意向图定材质与光影
                         </div>
                       </div>
                     ) : (
@@ -3110,14 +3767,14 @@ export const Workbench02View: React.FC = () => {
                         {uploadedRefs.map((refItem, idx) => (
                           <div
                             key={`${refItem.path}-${idx}`}
-                            className="relative h-[98px] rounded-xl overflow-hidden border border-black/10 bg-[#f5f5f7]"
+                            className="relative h-[96px] rounded-xl overflow-hidden border border-black/10 bg-[#f5f6f8]"
                           >
                             <img
                               src={refItem.url}
                               alt={refItem.name}
                               className="w-full h-full object-cover"
                             />
-                            <span className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded bg-black/65 text-white text-[10px] font-semibold">
+                            <span className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded bg-black/65 backdrop-blur-xs text-white text-[10px] font-semibold ud-tabular tabular-nums">
                               图 {idx + 1}
                             </span>
                             <button
@@ -3135,14 +3792,14 @@ export const Workbench02View: React.FC = () => {
                             type="button"
                             onClick={() => photoInputRef.current?.click()}
                             disabled={uploadingRef}
-                            className="h-[98px] rounded-xl border-2 border-dashed border-black/15 hover:border-[#0071e3] bg-[#f5f5f7] flex flex-col items-center justify-center text-[#515154] hover:text-[#0071e3] text-[11.5px] font-semibold gap-1 transition-colors"
+                            className="h-[96px] rounded-xl border-2 border-dashed border-black/15 hover:border-[#0071e3] hover:bg-[#0071e3]/[0.03] bg-[#f7f8fa] flex flex-col items-center justify-center text-[#515154] hover:text-[#0071e3] text-[11px] font-semibold gap-1 transition-all"
                           >
                             {uploadingRef ? (
                               <Loader2 className="w-4 h-4 animate-spin" />
                             ) : (
                               <Plus className="w-4 h-4" />
                             )}
-                            <span>继续添加</span>
+                            <span>继续拖入 / 粘贴</span>
                           </button>
                         )}
                       </div>
@@ -3153,26 +3810,26 @@ export const Workbench02View: React.FC = () => {
                         type="button"
                         onClick={() => photoInputRef.current?.click()}
                         disabled={uploadingRef || uploadedRefs.length >= 4}
-                        className="flex-1 py-2 rounded-xl bg-[#0071e3]/10 hover:bg-[#0071e3]/18 disabled:opacity-50 text-[#0071e3] text-[12px] font-semibold flex items-center justify-center gap-1.5"
+                        className="ud-btn-press flex-1 py-2 rounded-xl bg-[#0071e3]/10 hover:bg-[#0071e3]/16 disabled:opacity-50 text-[#0071e3] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition-colors"
                       >
                         {uploadingRef ? (
                           <Loader2 className="w-4 h-4 animate-spin" />
                         ) : (
                           <Upload className="w-4 h-4" />
                         )}
-                        <span>
+                        <span className="ud-tabular tabular-nums">
                           {uploadedRefs.length >= 4
                             ? "已达 4 张上限"
                             : uploadedRefs.length > 0
                             ? `添加参考图 (${uploadedRefs.length}/4)`
-                            : "选择图片（可多选）"}
+                            : "选择图片（支持多选）"}
                         </span>
                       </button>
                       {uploadedRefs.length > 0 && (
                         <button
                           type="button"
                           onClick={() => setUploadedRefs([])}
-                          className="px-3 py-2 rounded-xl bg-[#f5f5f7] hover:bg-black/8 text-[#515154] text-[12px] font-semibold"
+                          className="ud-btn-press px-3 py-2 rounded-xl bg-[#f5f6f8] hover:bg-black/[0.07] text-[#515154] text-[12px] font-semibold"
                         >
                           清空
                         </button>
@@ -3182,13 +3839,15 @@ export const Workbench02View: React.FC = () => {
                 )}
 
                 {generationMode === "text_only" && (
-                  <div className="h-[210px] rounded-2xl bg-[#f5f5f7] border border-black/8 p-5 flex flex-col justify-center items-center text-center space-y-2">
-                    <Sparkles className="w-6 h-6 text-[#0071e3]" />
-                    <div className="text-[13px] font-bold text-[#1d1d1f]">
-                      纯文字生图
+                  <div className="h-[205px] rounded-2xl bg-[#f7f8fa] border border-black/[0.07] p-5 flex flex-col justify-center items-center text-center space-y-2">
+                    <div className="w-10 h-10 rounded-2xl bg-[#0071e3]/10 text-[#0071e3] flex items-center justify-center">
+                      <Sparkles className="w-5 h-5" />
                     </div>
-                    <p className="text-[11.5px] text-[#515154] leading-relaxed max-w-[240px]">
-                      不附带底图，中间提示词原样直传模型。
+                    <div className="text-[13px] font-bold text-[#1d1d1f]">
+                      纯文字自由生图
+                    </div>
+                    <p className="text-[11px] text-[#6e6e73] leading-relaxed max-w-[240px]">
+                      不附带底图，中间提示词原样直传模型；若拖入或 Ctrl+V 粘贴图片将自动切至参考图模式。
                     </p>
                   </div>
                 )}
@@ -3196,7 +3855,7 @@ export const Workbench02View: React.FC = () => {
 
               {(generationMode === "gis_guided" ||
                 (generationMode === "photo_guided" && uploadedRefs.length > 0)) && (
-                <label className="flex items-center gap-2 pt-2 border-t border-black/8 text-[12px] text-[#1d1d1f] cursor-pointer select-none">
+                <label className="flex items-center gap-2 pt-2 border-t border-black/[0.075] text-[12px] text-[#1d1d1f] cursor-pointer select-none">
                   <input
                     type="checkbox"
                     checked={strictReference}
@@ -3208,22 +3867,28 @@ export const Workbench02View: React.FC = () => {
               )}
             </div>
 
-            {/* Step 2 (4 cols): Pure Freeform Prompt & Iterative Refinement */}
+            {/* Step 2 (4 cols): Pure Freeform Prompt & Iterative Refinement (Cmd/Ctrl+Enter + Ctrl+V Paste) */}
             <div className="lg:col-span-4 ud-card p-4 flex flex-col justify-between space-y-3">
               <div className="flex-1 flex flex-col space-y-2.5">
-                <div className="flex items-center justify-between gap-2 pb-2 border-b border-black/8">
-                  <h3 className="text-[14px] font-bold text-[#1d1d1f]">
+                <div className="flex items-center justify-between gap-2 pb-2 border-b border-black/[0.075]">
+                  <h3 className="text-[14px] font-bold tracking-[-0.01em] text-[#1d1d1f]">
                     {refineSource ? "2. 继续微调指令" : "2. 画面提示词"}
                   </h3>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span className="text-[11px] font-mono text-[#86868b]">
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span
+                      title="按 Ctrl+Enter 或 Cmd+Enter 立即生成效果图"
+                      className="px-1.5 py-0.5 rounded-md bg-[#f5f6f8] border border-black/[0.07] text-[10.5px] font-medium text-[#6e6e73] select-none"
+                    >
+                      ⌘↵ 生成
+                    </span>
+                    <span className="text-[11px] font-mono ud-tabular tabular-nums text-[#86868b]">
                       {aigcPrompt.trim().length} 字
                     </span>
                     {aigcPrompt.trim().length > 0 && (
                       <button
                         type="button"
                         onClick={() => setAigcPrompt("")}
-                        className="px-2 py-0.5 rounded-lg bg-[#f5f5f7] hover:bg-black/8 text-[#515154] text-[11px] font-semibold flex items-center gap-1"
+                        className="ud-btn-press px-2 py-0.5 rounded-lg bg-[#f5f6f8] hover:bg-black/[0.07] text-[#515154] text-[11px] font-semibold flex items-center gap-1"
                       >
                         <Trash2 className="w-3 h-3" />
                         <span>清空</span>
@@ -3233,12 +3898,12 @@ export const Workbench02View: React.FC = () => {
                 </div>
 
                 {refineSource && (
-                  <div className="p-2 rounded-xl bg-[#0071e3]/8 border border-[#0071e3]/25 flex items-center justify-between gap-2.5">
+                  <div className="ud-panel-enter p-2 rounded-xl bg-[#0071e3]/[0.07] border border-[#0071e3]/20 flex items-center justify-between gap-2.5">
                     <div className="flex items-center gap-2 min-w-0">
                       <img
                         src={refineSource.imageUrl}
                         alt={refineSource.title}
-                        className="w-11 h-11 rounded-lg object-cover border border-black/10 shrink-0"
+                        className="w-10 h-10 rounded-lg object-cover border border-black/10 shrink-0"
                       />
                       <div className="min-w-0">
                         <div className="text-[11.5px] font-bold text-[#0071e3]">
@@ -3252,7 +3917,7 @@ export const Workbench02View: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => setRefineSource(null)}
-                      className="px-2 py-1 rounded-lg bg-white hover:bg-black/5 border border-black/10 text-[11px] font-semibold text-[#515154] shrink-0"
+                      className="ud-btn-press px-2 py-1 rounded-lg bg-white hover:bg-black/5 border border-black/10 text-[11px] font-semibold text-[#515154] shrink-0"
                     >
                       退出
                     </button>
@@ -3263,13 +3928,22 @@ export const Workbench02View: React.FC = () => {
                   data-testid="aigc-custom-prompt"
                   value={aigcPrompt}
                   onChange={(e) => setAigcPrompt(e.target.value)}
-                  rows={refineSource ? 8 : 11}
+                  onPaste={handleStage15Paste}
+                  onKeyDown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      if (!renderingAigc) {
+                        void handleDispatchControlNetRender();
+                      }
+                    }
+                  }}
+                  rows={refineSource ? 8 : 10}
                   placeholder={
                     refineSource
-                      ? "直接写想修改的细节，例如：\n把前景路树换成金黄银杏，天空改成雨后黄昏暖光，首层增加暖黄咖啡馆外摆灯光..."
-                      : "中英文均可，原样直传模型：\n例如：雨后黄昏的滨水慢行步道，浅灰清水混凝土与暖色木构挑檐，首层玻璃书店透出暖黄灯光，人视街景摄影质感，地面倒映灯影..."
+                      ? "直接写想修改的细节（按 Ctrl+Enter 立即微调），例如：\n把前景路树换成金黄银杏，天空改成雨后黄昏暖光，首层增加暖黄咖啡馆外摆灯光..."
+                      : "中英文均可，原样直传模型（支持 Ctrl+V 直接粘贴截图作参考图）：\n例如：雨后黄昏的滨水慢行步道，浅灰清水混凝土与暖色木构挑檐，首层玻璃书店透出暖黄灯光，人视街景摄影质感，地面倒映灯影..."
                   }
-                  className="w-full flex-1 min-h-[210px] p-3 rounded-xl bg-[#f5f5f7] border border-black/10 text-[12.5px] leading-relaxed text-[#1d1d1f] focus:outline-none focus:bg-white focus:border-[#0071e3] transition-colors resize-y"
+                  className="w-full flex-1 min-h-[205px] p-3 rounded-xl bg-[#f7f8fa] border border-black/[0.08] text-[12.5px] leading-relaxed text-[#1d1d1f] focus:outline-none focus:bg-white focus:border-[#0071e3] focus:ring-3 focus:ring-[#0071e3]/12 transition-all resize-y"
                 />
               </div>
 
@@ -3278,7 +3952,7 @@ export const Workbench02View: React.FC = () => {
                   <summary className="cursor-pointer font-semibold hover:text-[#1d1d1f] select-none">
                     本地 SD WebUI 采样参数
                   </summary>
-                  <div className="mt-2 space-y-2 p-2.5 rounded-xl bg-[#f5f5f7] border border-black/8">
+                  <div className="mt-2 space-y-2 p-2.5 rounded-xl bg-[#f7f8fa] border border-black/[0.07] ud-tabular tabular-nums">
                     <div>
                       <label className="block text-[11px] font-semibold text-[#515154] mb-0.5">
                         负向排除词 (Negative Prompt)
@@ -3293,7 +3967,9 @@ export const Workbench02View: React.FC = () => {
                     </div>
                     <div className="grid grid-cols-2 gap-2">
                       <div>
-                        <span className="text-[10.5px]">重绘幅度：{denoisingStrength.toFixed(2)}</span>
+                        <span className="text-[10.5px]">
+                          重绘幅度：{denoisingStrength.toFixed(2)}
+                        </span>
                         <input
                           type="range"
                           min={0.25}
@@ -3305,7 +3981,9 @@ export const Workbench02View: React.FC = () => {
                         />
                       </div>
                       <div>
-                        <span className="text-[10.5px]">骨架权重：{controlNetWeight.toFixed(2)}</span>
+                        <span className="text-[10.5px]">
+                          骨架权重：{controlNetWeight.toFixed(2)}
+                        </span>
                         <input
                           type="range"
                           min={0.5}
@@ -3341,17 +4019,20 @@ export const Workbench02View: React.FC = () => {
             </div>
 
             {/* Step 3 (4 cols): Model, Aspect Ratio, Resolution & Generate */}
-            <div className="lg:col-span-4 ud-card p-4 flex flex-col justify-between space-y-4">
-              <div className="space-y-3.5">
-                <div className="pb-2 border-b border-black/8">
-                  <h3 className="text-[14px] font-bold text-[#1d1d1f]">
+            <div className="lg:col-span-4 ud-card p-4 flex flex-col justify-between space-y-3.5">
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2 pb-2 border-b border-black/[0.075]">
+                  <h3 className="text-[14px] font-bold tracking-[-0.01em] text-[#1d1d1f]">
                     3. 模型与画幅
                   </h3>
+                  <span className="px-2 py-0.5 rounded-full bg-[#0071e3]/[0.08] text-[#0071e3] text-[10.5px] font-semibold ud-tabular tabular-nums">
+                    {estimatedUnitCostLabel}
+                  </span>
                 </div>
 
-                <div className="space-y-3">
+                <div className="space-y-2.5">
                   <div>
-                    <label className="block text-[11.5px] font-bold text-[#515154] mb-1.5">
+                    <label className="block text-[11.5px] font-bold text-[#515154] mb-1">
                       生图模型
                     </label>
                     <div className="grid grid-cols-1 gap-1.5">
@@ -3360,10 +4041,10 @@ export const Workbench02View: React.FC = () => {
                           key={m.id}
                           type="button"
                           onClick={() => setSelectedGeminiModel(m.id)}
-                          className={`px-3 py-2 rounded-xl border text-left transition-all ${
+                          className={`ud-btn-press px-3 py-2 rounded-xl border text-left transition-all ${
                             selectedGeminiModel === m.id
-                              ? "bg-[#0071e3]/6 border-[#0071e3] text-[#0071e3]"
-                              : "bg-[#f5f5f7] border-black/8 text-[#515154] hover:text-[#1d1d1f]"
+                              ? "bg-[#0071e3]/[0.06] border-[#0071e3] ring-1 ring-[#0071e3]/15 text-[#0071e3]"
+                              : "bg-[#f7f8fa] border-black/[0.07] text-[#515154] hover:bg-white hover:text-[#1d1d1f]"
                           }`}
                         >
                           <div className="text-[12px] font-bold">{m.title}</div>
@@ -3374,19 +4055,19 @@ export const Workbench02View: React.FC = () => {
                   </div>
 
                   <div>
-                    <label className="block text-[11.5px] font-bold text-[#515154] mb-1.5">
+                    <label className="block text-[11.5px] font-bold text-[#515154] mb-1">
                       画幅比例
                     </label>
-                    <div className="grid grid-cols-5 gap-1.5">
+                    <div className="grid grid-cols-5 gap-1.5 ud-tabular tabular-nums">
                       {ASPECT_RATIO_CHOICES.map((item) => (
                         <button
                           key={item.key}
                           type="button"
                           onClick={() => setAspectRatio(item.key)}
-                          className={`py-2 px-1 rounded-xl border text-center transition-all ${
+                          className={`ud-btn-press py-1.5 px-1 rounded-xl border text-center transition-all ${
                             aspectRatio === item.key
-                              ? "bg-[#0071e3]/6 border-[#0071e3] text-[#0071e3]"
-                              : "bg-[#f5f5f7] border-black/8 text-[#515154] hover:text-[#1d1d1f]"
+                              ? "bg-[#0071e3]/[0.06] border-[#0071e3] ring-1 ring-[#0071e3]/15 text-[#0071e3]"
+                              : "bg-[#f7f8fa] border-black/[0.07] text-[#515154] hover:bg-white hover:text-[#1d1d1f]"
                           }`}
                         >
                           <div className="text-[11.5px] font-bold">{item.title}</div>
@@ -3397,7 +4078,7 @@ export const Workbench02View: React.FC = () => {
                   </div>
 
                   <div>
-                    <label className="block text-[11.5px] font-bold text-[#515154] mb-1.5">
+                    <label className="block text-[11.5px] font-bold text-[#515154] mb-1">
                       清晰度
                     </label>
                     <div className="grid grid-cols-2 gap-2">
@@ -3408,11 +4089,11 @@ export const Workbench02View: React.FC = () => {
                         <button
                           key={sz.key}
                           type="button"
-                          onClick={() => setImageSize(sz.key as any)}
-                          className={`px-3 py-2 rounded-xl border text-left transition-all ${
+                          onClick={() => setImageSize(sz.key as "1K" | "2K")}
+                          className={`ud-btn-press px-3 py-2 rounded-xl border text-left transition-all ${
                             imageSize === sz.key
-                              ? "bg-[#0071e3]/6 border-[#0071e3] text-[#0071e3]"
-                              : "bg-[#f5f5f7] border-black/8 text-[#515154] hover:text-[#1d1d1f]"
+                              ? "bg-[#0071e3]/[0.06] border-[#0071e3] ring-1 ring-[#0071e3]/15 text-[#0071e3]"
+                              : "bg-[#f7f8fa] border-black/[0.07] text-[#515154] hover:bg-white hover:text-[#1d1d1f]"
                           }`}
                         >
                           <div className="text-[12px] font-bold">{sz.title}</div>
@@ -3429,16 +4110,16 @@ export const Workbench02View: React.FC = () => {
                 data-testid="aigc-generate-btn"
                 onClick={handleDispatchControlNetRender}
                 disabled={renderingAigc}
-                className="w-full py-3.5 rounded-2xl bg-[#0071e3] hover:bg-[#0077ed] disabled:opacity-65 text-white text-[14px] font-bold shadow-sm flex items-center justify-center gap-2 transition-colors"
+                className="ud-btn-press w-full py-3 rounded-2xl bg-[#0071e3] hover:bg-[#0077ed] disabled:opacity-75 text-white text-[13.5px] font-bold shadow-[0_6px_18px_rgba(0,113,227,0.24)] flex items-center justify-center gap-2 transition-all"
               >
                 {renderingAigc ? (
-                  <Loader2 className="w-4.5 h-4.5 animate-spin" />
+                  <Loader2 className="w-4 h-4 animate-spin" />
                 ) : (
-                  <Sparkles className="w-4.5 h-4.5" />
+                  <Sparkles className="w-4 h-4" />
                 )}
-                <span>
+                <span className="ud-tabular tabular-nums">
                   {renderingAigc
-                    ? renderProgressMsg || "正在生成..."
+                    ? `正在生成 · ${renderElapsedSec.toFixed(1)}s`
                     : refineSource
                     ? "✨ 应用微调修改"
                     : "✨ 生成效果图"}
@@ -3447,152 +4128,233 @@ export const Workbench02View: React.FC = () => {
             </div>
           </div>
 
+          {/* Inline Pearlescent Live Rendering Choreography Card */}
+          {renderingAigc && (
+            <div className="ud-panel-enter ud-card relative overflow-hidden p-4 bg-gradient-to-r from-[#f0f7ff] via-[#f7f4ff] to-[#ecfdf5] border border-[#0071e3]/20">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div className="relative w-24 h-16 rounded-xl overflow-hidden border border-white/80 shadow-xs bg-gradient-to-br from-[#dbeafe] via-[#ede9fe] to-[#d1fae5] ud-shimmer flex items-center justify-center shrink-0">
+                    <Sparkles className="w-5 h-5 text-[#0071e3] animate-pulse" />
+                  </div>
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[#0071e3] text-white text-[10.5px] font-bold">
+                        <span className="w-1.5 h-1.5 rounded-full bg-white animate-ping" />
+                        <span>实时云端渲染中</span>
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full bg-white/85 border border-black/[0.06] text-[10.5px] font-semibold text-[#515154] ud-tabular tabular-nums">
+                        {aspectRatio} · {imageSize}
+                      </span>
+                    </div>
+                    <div className="text-[13px] font-bold text-[#1d1d1f] truncate">
+                      {liveRenderStepMessage}
+                    </div>
+                    <div className="text-[11px] text-[#6e6e73] truncate max-w-xl">
+                      提示词：{aigcPrompt.trim()}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2.5 shrink-0">
+                  <div className="px-3.5 py-2 rounded-xl bg-white/90 border border-[#0071e3]/20 shadow-2xs text-right">
+                    <div className="text-[10px] font-semibold text-[#6e6e73]">
+                      已耗时
+                    </div>
+                    <div className="text-[16px] font-mono font-bold text-[#0071e3] ud-tabular tabular-nums">
+                      {renderElapsedSec.toFixed(1)}s
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Render Gallery */}
           <div className="ud-card p-4 space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <ImageIcon className="w-4.5 h-4.5 text-[#0071e3]" />
-                <h3 className="text-[14.5px] font-bold text-[#1d1d1f]">
+                <h3 className="text-[14.5px] font-bold tracking-[-0.01em] text-[#1d1d1f]">
                   成果画廊
                 </h3>
-                <span className="px-2 py-0.5 rounded-full bg-black/6 text-[11px] font-semibold text-[#515154]">
+                <span className="px-2 py-0.5 rounded-full bg-black/[0.055] text-[11px] font-semibold text-[#515154] ud-tabular tabular-nums">
                   {renderGallery.length} 张
                 </span>
               </div>
-              <span className="text-[11px] text-[#86868b]">
-                点击图片放大预览 · 支持直接基于任意历史图继续微调
+              <span className="text-[11px] text-[#6e6e73]">
+                点击大图预览（支持 ←/→ 切换与一键复制提示词）· 可基于任意成品继续微调
               </span>
             </div>
 
             {renderGallery.length === 0 ? (
-              <div className="py-10 px-4 rounded-2xl border-2 border-dashed border-black/10 bg-[#f5f5f7]/60 text-center space-y-1.5">
+              <div className="py-9 px-4 rounded-2xl border border-dashed border-black/12 bg-[#f7f8fa] text-center space-y-1.5">
                 <div className="text-[13px] font-bold text-[#1d1d1f]">
                   暂无历史生成图
                 </div>
-                <div className="text-[11.5px] text-[#515154]">
-                  在上方输入提示词点击生成后，成品会自动归档到这里。
+                <div className="text-[11.5px] text-[#6e6e73]">
+                  在上方输入画面提示词并按 ⌘↵ 或点击生成后，成品会自动归档至此处。
                 </div>
               </div>
             ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
-              {renderGallery.map((item) => (
-                <div
-                  key={item.id}
-                  className="p-3 rounded-2xl bg-[#f5f5f7] border border-black/8 flex flex-col justify-between space-y-2.5"
-                >
-                  <div>
-                    <div
-                      onClick={() => item.imageUrl && setLightboxItem(item)}
-                      className={`h-[175px] rounded-xl overflow-hidden bg-gradient-to-br from-[#dbeafe] via-[#e0e7ff] to-[#d1fae5] border border-black/8 relative flex items-center justify-center ${
-                        item.imageUrl ? "cursor-zoom-in" : ""
-                      }`}
-                    >
-                      {item.imageUrl ? (
-                        <img
-                          src={item.imageUrl}
-                          alt={item.title}
-                          className="w-full h-full object-cover hover:scale-[1.02] transition-transform"
-                        />
-                      ) : (
-                        <div className="p-4 text-center space-y-1">
-                          <Building2 className="w-8 h-8 text-[#0071e3] mx-auto" />
-                          <div className="text-[11px] text-[#515154]">
-                            {item.controlMode}
-                          </div>
-                        </div>
-                      )}
-                      {item.aspectRatio && (
-                        <span className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-white/90 text-[#1d1d1f] text-[10px] font-bold shadow-2xs">
-                          {item.aspectRatio}
-                          {item.imageSize ? ` · ${item.imageSize}` : ""}
-                        </span>
-                      )}
-                      {item.engineLabel && (
-                        <span className="absolute top-2 right-2 px-2 py-0.5 rounded-full bg-[#1d1d1f]/80 text-white text-[10px] font-semibold">
-                          {item.engineLabel}
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="mt-2">
-                      <div className="text-[12.5px] font-bold text-[#1d1d1f] truncate">
-                        {item.title}
-                      </div>
-                      {item.prompt && (
-                        <div className="text-[11px] text-[#515154] line-clamp-2 mt-0.5">
-                          {item.prompt}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-1.5 pt-2 border-t border-black/8 text-[11px] flex-wrap">
-                    <span className="text-[#86868b] text-[10.5px] truncate">{item.createdAt}</span>
-                    <div className="flex items-center gap-1 shrink-0 flex-wrap">
-                      {item.imageUrl && item.outputPath && (
-                        <button
-                          type="button"
-                          onClick={() => handleStartRefine(item)}
-                          className="px-2 py-1 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] text-white font-semibold"
-                        >
-                          继续微调
-                        </button>
-                      )}
-                      {item.prompt && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRefineSource(null);
-                            setAigcPrompt(item.prompt);
-                            window.scrollTo({ top: 0, behavior: "smooth" });
-                          }}
-                          className="px-2 py-1 rounded-lg bg-white hover:bg-black/5 border border-black/10 text-[#1d1d1f] font-semibold"
-                        >
-                          复用词
-                        </button>
-                      )}
-                      {item.imageUrl && (
-                        <button
-                          type="button"
-                          onClick={() => handleApplyToBeforeAfter(item)}
-                          className="flex items-center gap-0.5 px-2 py-1 rounded-lg bg-[#10b981]/12 hover:bg-[#10b981]/20 text-[#065f46] font-semibold"
-                        >
-                          <ArrowLeftRight className="w-3 h-3" />
-                          <span>对比</span>
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          openInExplorer(item.outputPath || "output/aigc")
-                        }
-                        title="打开本地目录"
-                        className="p-1 rounded-lg bg-white hover:bg-[#0071e3]/10 border border-black/10 text-[#0071e3]"
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                {renderGallery.map((item) => (
+                  <div
+                    key={item.id}
+                    className="ud-card-interactive p-3 rounded-2xl bg-[#f7f8fa] border border-black/[0.075] flex flex-col justify-between space-y-2.5"
+                  >
+                    <div>
+                      <div
+                        onClick={() => item.imageUrl && setLightboxItem(item)}
+                        className={`h-[175px] rounded-xl overflow-hidden bg-gradient-to-br from-[#dbeafe] via-[#e0e7ff] to-[#d1fae5] border border-black/[0.07] relative flex items-center justify-center group ${
+                          item.imageUrl ? "cursor-zoom-in" : ""
+                        }`}
                       >
-                        <FolderOpen className="w-3.5 h-3.5" />
-                      </button>
+                        {item.imageUrl ? (
+                          <img
+                            src={item.imageUrl}
+                            alt={item.title}
+                            className="w-full h-full object-cover group-hover:scale-[1.025] transition-transform duration-300 ease-out"
+                          />
+                        ) : (
+                          <div className="p-4 text-center space-y-1">
+                            <Building2 className="w-8 h-8 text-[#0071e3] mx-auto" />
+                            <div className="text-[11px] text-[#515154]">
+                              {item.controlMode}
+                            </div>
+                          </div>
+                        )}
+                        {item.aspectRatio && (
+                          <span className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-white/92 backdrop-blur-xs text-[#1d1d1f] text-[10px] font-bold shadow-2xs ud-tabular tabular-nums">
+                            {item.aspectRatio}
+                            {item.imageSize ? ` · ${item.imageSize}` : ""}
+                          </span>
+                        )}
+                        {item.engineLabel && (
+                          <span className="absolute top-2 right-2 px-2 py-0.5 rounded-full bg-[#1d1d1f]/80 backdrop-blur-xs text-white text-[10px] font-semibold">
+                            {item.engineLabel}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="mt-2">
+                        <div className="text-[12.5px] font-bold text-[#1d1d1f] truncate">
+                          {item.title}
+                        </div>
+                        {item.prompt && (
+                          <div className="text-[11px] text-[#515154] line-clamp-2 mt-0.5">
+                            {item.prompt}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-1.5 pt-2 border-t border-black/[0.075] text-[11px] flex-wrap">
+                      <span className="text-[#86868b] text-[10.5px] ud-tabular tabular-nums truncate">
+                        {item.createdAt}
+                      </span>
+                      <div className="flex items-center gap-1 shrink-0 flex-wrap">
+                        {item.imageUrl && item.outputPath && (
+                          <button
+                            type="button"
+                            onClick={() => handleStartRefine(item)}
+                            className="ud-btn-press px-2 py-1 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] text-white font-semibold"
+                          >
+                            继续微调
+                          </button>
+                        )}
+                        {item.prompt && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRefineSource(null);
+                              setAigcPrompt(item.prompt);
+                              window.scrollTo({ top: 0, behavior: "smooth" });
+                            }}
+                            className="ud-btn-press px-2 py-1 rounded-lg bg-white hover:bg-black/5 border border-black/10 text-[#1d1d1f] font-semibold"
+                          >
+                            复用词
+                          </button>
+                        )}
+                        {item.imageUrl && (
+                          <button
+                            type="button"
+                            onClick={() => handleApplyToBeforeAfter(item)}
+                            className="ud-btn-press flex items-center gap-0.5 px-2 py-1 rounded-lg bg-[#10b981]/12 hover:bg-[#10b981]/20 text-[#047857] font-semibold"
+                          >
+                            <ArrowLeftRight className="w-3 h-3" />
+                            <span>对比</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openInExplorer(item.outputPath || "output/aigc")
+                          }
+                          title="打开本地目录"
+                          className="ud-btn-press p-1 rounded-lg bg-white hover:bg-[#0071e3]/10 border border-black/10 text-[#0071e3]"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
             )}
           </div>
 
+          {/* Pro Lightbox Modal (.ud-modal-backdrop + .ud-modal-panel + Keyboard Esc / Left / Right) */}
           {lightboxItem?.imageUrl && (
             <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={lightboxItem.title}
               onClick={() => setLightboxItem(null)}
-              className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-6"
+              className="ud-modal-backdrop fixed inset-0 z-50 bg-black/72 backdrop-blur-md flex items-center justify-center p-4 sm:p-6"
             >
               <div
                 onClick={(e) => e.stopPropagation()}
-                className="max-w-5xl w-full bg-white rounded-2xl overflow-hidden shadow-2xl border border-black/10"
+                className="ud-modal-panel max-w-5xl w-full bg-white rounded-2xl overflow-hidden shadow-2xl border border-white/20"
               >
-                <div className="flex items-center justify-between px-4 py-3 border-b border-black/8">
-                  <div className="text-[13px] font-bold text-[#1d1d1f] truncate">
-                    {lightboxItem.title}
+                {/* Lightbox Header Toolbar */}
+                <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-black/[0.075] bg-white">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <div className="text-[13.5px] font-bold text-[#1d1d1f] truncate">
+                      {lightboxItem.title}
+                    </div>
+                    {navigableGallery.length > 1 && currentLightboxIndex >= 0 && (
+                      <span className="px-2 py-0.5 rounded-full bg-[#f5f6f8] border border-black/[0.06] text-[11px] font-semibold text-[#515154] ud-tabular tabular-nums shrink-0">
+                        {currentLightboxIndex + 1} / {navigableGallery.length}
+                      </span>
+                    )}
+                    {lightboxItem.aspectRatio && (
+                      <span className="hidden sm:inline-flex px-2 py-0.5 rounded-full bg-[#0071e3]/[0.08] text-[#0071e3] text-[10.5px] font-bold ud-tabular tabular-nums shrink-0">
+                        {lightboxItem.aspectRatio}
+                        {lightboxItem.imageSize ? ` · ${lightboxItem.imageSize}` : ""}
+                      </span>
+                    )}
                   </div>
+
                   <div className="flex items-center gap-2 shrink-0">
+                    {lightboxItem.prompt && (
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyPromptText(lightboxItem.prompt)}
+                        className={`ud-btn-press px-3 py-1.5 rounded-xl border text-[12px] font-semibold flex items-center gap-1.5 transition-colors ${
+                          copiedLightboxPrompt
+                            ? "bg-[#10b981]/14 border-[#10b981]/30 text-[#047857]"
+                            : "bg-[#f5f6f8] hover:bg-black/[0.07] border-black/[0.07] text-[#1d1d1f]"
+                        }`}
+                      >
+                        {copiedLightboxPrompt ? (
+                          <Check className="w-3.5 h-3.5" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>{copiedLightboxPrompt ? "已复制提示词" : "复制提示词"}</span>
+                      </button>
+                    )}
+
                     {lightboxItem.outputPath && (
                       <button
                         type="button"
@@ -3601,32 +4363,75 @@ export const Workbench02View: React.FC = () => {
                           setLightboxItem(null);
                           handleStartRefine(target);
                         }}
-                        className="px-3 py-1 rounded-lg bg-[#0071e3] text-white text-[12px] font-semibold"
+                        className="ud-btn-press px-3 py-1.5 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-[12px] font-semibold shadow-2xs flex items-center gap-1.5 transition-colors"
                       >
-                        基于此图继续微调
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>基于此图继续微调</span>
                       </button>
                     )}
+
                     <button
                       type="button"
                       onClick={() => setLightboxItem(null)}
-                      className="px-2.5 py-1 rounded-lg bg-[#f5f5f7] hover:bg-black/8 text-[12px] font-semibold text-[#1d1d1f]"
+                      title="关闭 (Esc)"
+                      className="ud-btn-press p-1.5 rounded-xl bg-[#f5f6f8] hover:bg-black/[0.08] text-[#515154] hover:text-[#1d1d1f] transition-colors"
                     >
-                      关闭
+                      <X className="w-4 h-4" />
                     </button>
                   </div>
                 </div>
-                <div className="bg-[#111318] flex items-center justify-center max-h-[75vh]">
+
+                {/* Lightbox Image Stage with Left / Right Arrow Navigation */}
+                <div className="relative bg-[#0f1115] flex items-center justify-center min-h-[320px] max-h-[72vh] select-none">
+                  {navigableGallery.length > 1 && (
+                    <button
+                      type="button"
+                      aria-label="上一张效果图"
+                      onClick={() => {
+                        const prevIdx =
+                          (currentLightboxIndex - 1 + navigableGallery.length) %
+                          navigableGallery.length;
+                        setLightboxItem(navigableGallery[prevIdx]);
+                      }}
+                      className="ud-btn-press absolute left-3 z-10 w-10 h-10 rounded-full bg-white/15 hover:bg-white/28 backdrop-blur-md border border-white/20 text-white flex items-center justify-center transition-colors"
+                    >
+                      <ChevronLeft className="w-5 h-5" />
+                    </button>
+                  )}
+
                   <img
                     src={lightboxItem.imageUrl}
                     alt={lightboxItem.title}
-                    className="max-h-[75vh] max-w-full object-contain"
+                    className="max-h-[72vh] max-w-full object-contain"
                   />
+
+                  {navigableGallery.length > 1 && (
+                    <button
+                      type="button"
+                      aria-label="下一张效果图"
+                      onClick={() => {
+                        const nextIdx =
+                          (currentLightboxIndex + 1) % navigableGallery.length;
+                        setLightboxItem(navigableGallery[nextIdx]);
+                      }}
+                      className="ud-btn-press absolute right-3 z-10 w-10 h-10 rounded-full bg-white/15 hover:bg-white/28 backdrop-blur-md border border-white/20 text-white flex items-center justify-center transition-colors"
+                    >
+                      <ChevronRight className="w-5 h-5" />
+                    </button>
+                  )}
                 </div>
-                {lightboxItem.prompt && (
-                  <div className="px-4 py-2.5 text-[12px] text-[#515154] bg-[#f5f5f7] border-t border-black/8">
-                    {lightboxItem.prompt}
+
+                {/* Lightbox Prompt & Keyboard Hint Footer */}
+                <div className="px-4 py-2.5 bg-[#f7f8fa] border-t border-black/[0.075] flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-[12px] text-[#515154] leading-relaxed flex-1 min-w-[240px]">
+                    {lightboxItem.prompt || "自定义空间规划渲染成果"}
                   </div>
-                )}
+                  <div className="text-[11px] text-[#86868b] shrink-0 select-none">
+                    {navigableGallery.length > 1
+                      ? "← / → 切换画廊效果图 · Esc 关闭"
+                      : "按 Esc 键快速关闭"}
+                  </div>
+                </div>
               </div>
             </div>
           )}

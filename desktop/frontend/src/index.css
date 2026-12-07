@@ -2,22 +2,45 @@
 @import "maplibre-gl/dist/maplibre-gl.css";
 
 :root {
-  --ud-bg-canvas: #f5f5f7;
+  /* Porcelain Neutral Canvas & Pure Surfaces */
+  --ud-bg-canvas: #f6f7f9;
   --ud-bg-surface: #ffffff;
-  --ud-bg-glass: rgba(255, 255, 255, 0.85);
-  --ud-border-subtle: rgba(0, 0, 0, 0.08);
-  --ud-border-strong: rgba(0, 0, 0, 0.14);
-  --ud-text-primary: #1d1d1f;
-  --ud-text-secondary: #515154;
-  --ud-text-muted: #6e6e73;
+  --ud-bg-subtle: #f1f3f7;
+  --ud-bg-glass: rgba(255, 255, 255, 0.84);
+
+  /* Hairline Borders */
+  --ud-border-subtle: rgba(15, 23, 42, 0.075);
+  --ud-border-strong: rgba(15, 23, 42, 0.14);
+
+  /* Harmonized Slate-Charcoal Typography */
+  --ud-text-primary: #14171f;
+  --ud-text-secondary: #475569;
+  --ud-text-muted: #64748b;
+
+  /* Semantic Accents */
   --ud-accent: #0071e3;
   --ud-accent-hover: #0077ed;
+  --ud-accent-soft: rgba(0, 113, 227, 0.09);
   --ud-success: #10b981;
   --ud-purple: #8b5cf6;
   --ud-warning: #f59e0b;
   --ud-danger: #ef4444;
-  --ud-shadow-card: 0 4px 18px rgba(0, 0, 0, 0.04), 0 1px 3px rgba(0, 0, 0, 0.03);
-  --ud-shadow-floating: 0 14px 36px rgba(0, 0, 0, 0.09), 0 2px 8px rgba(0, 0, 0, 0.04);
+
+  /* Multi-Layer Cupertino Ambient + Key Shadows */
+  --ud-shadow-card:
+    0 1px 2px rgba(15, 23, 42, 0.028),
+    0 6px 20px -4px rgba(15, 23, 42, 0.045);
+  --ud-shadow-card-hover:
+    0 2px 6px rgba(15, 23, 42, 0.045),
+    0 14px 30px -6px rgba(15, 23, 42, 0.085);
+  --ud-shadow-floating:
+    0 4px 14px rgba(15, 23, 42, 0.06),
+    0 22px 48px -10px rgba(15, 23, 42, 0.135);
+
+  /* Focus Ring & Spring Motion Curves */
+  --ud-ring-focus: 0 0 0 3px rgba(0, 113, 227, 0.20);
+  --ud-ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ud-ease-snappy: cubic-bezier(0.32, 0.72, 0, 1);
 }
 
 * {
@@ -32,24 +55,51 @@ body,
   width: 100%;
   height: 100%;
   background-color: var(--ud-bg-canvas);
+  background-image: radial-gradient(
+    1100px 360px at 50% -110px,
+    rgba(0, 113, 227, 0.042),
+    transparent 70%
+  );
+  background-repeat: no-repeat;
   color: var(--ud-text-primary);
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
-    "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
+    "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI",
+    Roboto, sans-serif;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
 
-/* Apple HIG Light Frosted Glass & High-Contrast Surfaces */
+/* Accessible Focus Ring without Mouse-Click Noise */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[role="button"]:focus-visible {
+  outline: none;
+  box-shadow: var(--ud-ring-focus);
+}
+
+/* Tabular Numerics Utility for KPIs, Prices, Coordinates & Tables */
+.ud-tabular {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+/* Apple Sequoia Light Frosted Glass & High-Contrast Surfaces */
 .ud-glass-bar {
-  background: rgba(255, 255, 255, 0.84);
-  backdrop-filter: saturate(180%) blur(20px);
-  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  background: rgba(255, 255, 255, 0.82);
+  backdrop-filter: saturate(180%) blur(22px);
+  -webkit-backdrop-filter: saturate(180%) blur(22px);
   border-bottom: 1px solid var(--ud-border-subtle);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.022);
 }
 
 .ud-glass-panel {
-  background: rgba(255, 255, 255, 0.88);
-  backdrop-filter: saturate(180%) blur(18px);
-  -webkit-backdrop-filter: saturate(180%) blur(18px);
+  background: rgba(255, 255, 255, 0.90);
+  backdrop-filter: saturate(180%) blur(22px);
+  -webkit-backdrop-filter: saturate(180%) blur(22px);
   border: 1px solid var(--ud-border-subtle);
   box-shadow: var(--ud-shadow-floating);
 }
@@ -57,8 +107,40 @@ body,
 .ud-card {
   background: var(--ud-bg-surface);
   border: 1px solid var(--ud-border-subtle);
-  border-radius: 14px;
+  border-radius: 16px;
   box-shadow: var(--ud-shadow-card);
+}
+
+.ud-card-interactive {
+  transition:
+    transform 220ms var(--ud-ease-spring),
+    box-shadow 220ms var(--ud-ease-spring),
+    border-color 180ms ease,
+    background-color 180ms ease;
+}
+
+.ud-card-interactive:hover {
+  transform: translateY(-1.5px);
+  box-shadow: var(--ud-shadow-card-hover);
+  border-color: rgba(15, 23, 42, 0.125);
+}
+
+.ud-card-interactive:active {
+  transform: translateY(-0.5px) scale(0.995);
+}
+
+.ud-btn-press {
+  transition:
+    transform 140ms var(--ud-ease-snappy),
+    box-shadow 180ms var(--ud-ease-spring),
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    opacity 150ms ease;
+}
+
+.ud-btn-press:active:not(:disabled) {
+  transform: scale(0.982);
 }
 
 .ud-pill-badge {
@@ -70,6 +152,173 @@ body,
   font-size: 12px;
   font-weight: 600;
   line-height: 1.4;
+  letter-spacing: -0.01em;
+}
+
+/* Route, Sub-Panel, Modal & Drawer Spring Motion Choreography
+   Note: Final keyframes end at `transform: none` without forwards retention
+   so nested `position: fixed` or `sticky` descendants are never trapped. */
+@keyframes ud-page-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes ud-panel-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes ud-backdrop-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ud-modal-spring {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes ud-popover-spring {
+  from {
+    opacity: 0;
+    transform: scale(0.975) translate3d(0, -4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes ud-drawer-slide {
+  from {
+    opacity: 0;
+    transform: translate3d(16px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes ud-shimmer-glide {
+  0% {
+    transform: translate3d(-100%, 0, 0);
+  }
+  100% {
+    transform: translate3d(100%, 0, 0);
+  }
+}
+
+.ud-page-enter {
+  animation: ud-page-enter 260ms var(--ud-ease-spring);
+}
+
+.ud-panel-enter {
+  animation: ud-panel-enter 200ms var(--ud-ease-spring);
+}
+
+.ud-modal-backdrop {
+  background: rgba(15, 23, 42, 0.34);
+  backdrop-filter: saturate(140%) blur(8px);
+  -webkit-backdrop-filter: saturate(140%) blur(8px);
+  animation: ud-backdrop-fade 180ms var(--ud-ease-snappy);
+}
+
+.ud-modal-panel {
+  animation: ud-modal-spring 240ms var(--ud-ease-spring);
+  box-shadow: var(--ud-shadow-floating);
+}
+
+.ud-popover-enter {
+  transform-origin: top right;
+  animation: ud-popover-spring 190ms var(--ud-ease-spring);
+}
+
+.ud-popover-enter-left {
+  transform-origin: top left;
+  animation: ud-popover-spring 190ms var(--ud-ease-spring);
+}
+
+.ud-popover-enter-up {
+  transform-origin: bottom left;
+  animation: ud-modal-spring 200ms var(--ud-ease-spring);
+}
+
+.ud-drawer-enter {
+  animation: ud-drawer-slide 220ms var(--ud-ease-spring);
+}
+
+/* Smooth GPU Pearlescent Shimmer Skeleton */
+.ud-shimmer {
+  position: relative;
+  overflow: hidden;
+  background-color: #eef1f6;
+}
+
+.ud-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.68) 48%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  transform: translate3d(-100%, 0, 0);
+  animation: ud-shimmer-glide 1.55s var(--ud-ease-spring) infinite;
+  pointer-events: none;
+}
+
+/* Reduced-Motion Accessibility Safety */
+@media (prefers-reduced-motion: reduce) {
+  .ud-page-enter,
+  .ud-panel-enter,
+  .ud-modal-backdrop,
+  .ud-modal-panel,
+  .ud-popover-enter,
+  .ud-popover-enter-left,
+  .ud-popover-enter-up,
+  .ud-drawer-enter {
+    animation: none !important;
+  }
+
+  .ud-shimmer::after {
+    animation: none !important;
+  }
+
+  .ud-card-interactive,
+  .ud-btn-press {
+    transition: none !important;
+  }
+
+  .ud-card-interactive:hover,
+  .ud-card-interactive:active,
+  .ud-btn-press:active:not(:disabled) {
+    transform: none !important;
+  }
 }
 
 /* Custom Clean Scrollbar */
@@ -83,21 +332,21 @@ body,
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(0, 0, 0, 0.16);
+  background: rgba(15, 23, 42, 0.15);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(0, 0, 0, 0.28);
+  background: rgba(15, 23, 42, 0.28);
 }
 
-/* MapLibre Popup Override for Apple HIG Light */
+/* MapLibre Popup Override for Cupertino Light */
 .maplibregl-popup-content {
   background: rgba(255, 255, 255, 0.96) !important;
-  color: #1d1d1f !important;
-  border: 1px solid rgba(0, 0, 0, 0.1) !important;
-  border-radius: 12px !important;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.12) !important;
+  color: var(--ud-text-primary) !important;
+  border: 1px solid var(--ud-border-subtle) !important;
+  border-radius: 14px !important;
+  box-shadow: var(--ud-shadow-floating) !important;
   padding: 10px 12px !important;
   font-size: 12px !important;
 }

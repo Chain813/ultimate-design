@@ -4,6 +4,7 @@ import {
   ArrowRight,
   BookOpen,
   CheckCircle2,
+  Command,
   Compass,
   Cpu,
   Database,
@@ -15,6 +16,7 @@ import {
   MapPin,
   Network,
   RefreshCw,
+  Settings2,
   ShieldCheck,
   Sparkles,
   Target,
@@ -51,31 +53,36 @@ const PHASE_ORDER = [
 
 const PHASE_BADGE_STYLES: Record<
   string,
-  { badgeBg: string; badgeText: string; borderHover: string; accentBar: string }
+  {
+    badgeBg: string;
+    badgeText: string;
+    borderHover: string;
+    accentBar: string;
+  }
 > = {
   "第一篇 · 资料建库与空间底板": {
-    badgeBg: "bg-blue-50",
+    badgeBg: "bg-[#0071e3]/10",
     badgeText: "text-[#0071e3]",
-    borderHover: "hover:border-[#0071e3]",
+    borderHover: "hover:border-[#0071e3]/45",
     accentBar: "bg-[#0071e3]",
   },
   "第二篇 · 全息空间诊断与靶向锁定": {
-    badgeBg: "bg-emerald-50",
+    badgeBg: "bg-emerald-500/10",
     badgeText: "text-emerald-700",
-    borderHover: "hover:border-emerald-600",
+    borderHover: "hover:border-emerald-500/45",
     accentBar: "bg-emerald-600",
   },
   "第三篇 · 多主体博弈与空间设计": {
-    badgeBg: "bg-amber-50",
-    badgeText: "text-amber-700",
-    borderHover: "hover:border-amber-500",
+    badgeBg: "bg-amber-500/12",
+    badgeText: "text-amber-800",
+    borderHover: "hover:border-amber-500/45",
     accentBar: "bg-amber-500",
   },
   "第四篇 · 法定导则与工程交付": {
-    badgeBg: "bg-purple-50",
-    badgeText: "text-purple-700",
-    borderHover: "hover:border-purple-600",
-    accentBar: "bg-purple-600",
+    badgeBg: "bg-violet-500/10",
+    badgeText: "text-violet-700",
+    borderHover: "hover:border-violet-500/45",
+    accentBar: "bg-violet-600",
   },
 };
 
@@ -124,7 +131,14 @@ export const HomeView: React.FC = () => {
     if (fusedPlots.length === 0) {
       refreshFusedPlots();
     }
-  }, [activeProjectId, fetchLlmMetrics, enginesHud, fusedPlots.length, refreshSystemHud, refreshFusedPlots]);
+  }, [
+    activeProjectId,
+    fetchLlmMetrics,
+    enginesHud,
+    fusedPlots.length,
+    refreshSystemHud,
+    refreshFusedPlots,
+  ]);
 
   const activeProject = useMemo(
     () =>
@@ -145,8 +159,39 @@ export const HomeView: React.FC = () => {
     const findFusedMatch = (candidate: FusedPlot | null): FusedPlot | null => {
       if (!fusedPlots.length) return candidate;
       if (candidate) {
-        const byId = fusedPlots.find((p) => String(p.plot_id) === String(candidate.plot_id));
-        if (byId) return { ...byId, ...candidate, area_m2: Number(candidate.area_m2) > 0 ? candidate.area_m2 : byId.area_m2, building_count: Number(candidate.building_count) > 0 ? candidate.building_count : byId.building_count, bcr: Number(candidate.bcr) > 0 ? candidate.bcr : byId.bcr, far: Number(candidate.far) > 0 ? candidate.far : byId.far, gvi: Number(candidate.gvi) > 0 ? candidate.gvi : byId.gvi, svf: Number(candidate.svf) > 0 ? candidate.svf : byId.svf, integration_r800: Number(candidate.integration_r800) > 0 ? candidate.integration_r800 : byId.integration_r800, poi_density: Number(candidate.poi_density) > 0 ? candidate.poi_density : byId.poi_density };
+        const byId = fusedPlots.find(
+          (p) => String(p.plot_id) === String(candidate.plot_id)
+        );
+        if (byId) {
+          return {
+            ...byId,
+            ...candidate,
+            area_m2:
+              Number(candidate.area_m2) > 0 ? candidate.area_m2 : byId.area_m2,
+            bldg_count:
+              Number(candidate.bldg_count) > 0
+                ? candidate.bldg_count
+                : byId.bldg_count,
+            bcr: Number(candidate.bcr) > 0 ? candidate.bcr : byId.bcr,
+            far: Number(candidate.far) > 0 ? candidate.far : byId.far,
+            gvi_mean:
+              Number(candidate.gvi_mean) > 0
+                ? candidate.gvi_mean
+                : byId.gvi_mean,
+            svf_mean:
+              Number(candidate.svf_mean) > 0
+                ? candidate.svf_mean
+                : byId.svf_mean,
+            syntax_int_mean:
+              Number(candidate.syntax_int_mean) > 0
+                ? candidate.syntax_int_mean
+                : byId.syntax_int_mean,
+            poi_density:
+              Number(candidate.poi_density) > 0
+                ? candidate.poi_density
+                : byId.poi_density,
+          };
+        }
         const cname = String(candidate.name || "");
         const byName = fusedPlots.find(
           (p) =>
@@ -157,12 +202,17 @@ export const HomeView: React.FC = () => {
         );
         const fallback =
           byName ||
-          [...fusedPlots].sort((a, b) => Number(b.mpi_score ?? 0) - Number(a.mpi_score ?? 0))[0];
+          [...fusedPlots].sort(
+            (a, b) => Number(b.mpi_score ?? 0) - Number(a.mpi_score ?? 0)
+          )[0];
         if (fallback && !(Number(candidate.area_m2) > 0)) {
           return {
             ...fallback,
             name: candidate.name || fallback.name,
-            mpi_score: Number(candidate.mpi_score) > 0 ? candidate.mpi_score : fallback.mpi_score,
+            mpi_score:
+              Number(candidate.mpi_score) > 0
+                ? candidate.mpi_score
+                : fallback.mpi_score,
           };
         }
         return candidate;
@@ -172,7 +222,9 @@ export const HomeView: React.FC = () => {
 
     if (lockedTargetPlot) return findFusedMatch(lockedTargetPlot);
     if (selectedPlotId) {
-      const hit = fusedPlots.find((p) => String(p.plot_id) === String(selectedPlotId));
+      const hit = fusedPlots.find(
+        (p) => String(p.plot_id) === String(selectedPlotId)
+      );
       if (hit) return hit;
     }
     if (fusedPlots.length > 0) {
@@ -200,10 +252,12 @@ export const HomeView: React.FC = () => {
   const isStageCompleted = useCallback(
     (code: string): boolean => {
       const entry = stageBus?.[code] || stageBus?.[`stage_${code}`];
-      if (entry && (entry.completed || entry.ready || entry.status === "ready")) {
+      if (
+        entry &&
+        (entry.completed || entry.ready || entry.status === "ready")
+      ) {
         return true;
       }
-      // Stages 00-05 & 14 are ready out of the box when default Changchun spatial DB is loaded
       if (
         ["00", "01", "02", "04", "05", "14"].includes(code) &&
         fusedPlots.length > 0
@@ -215,214 +269,517 @@ export const HomeView: React.FC = () => {
     [stageBus, fusedPlots.length]
   );
 
+  const readyStagesCount = useMemo(() => {
+    return STAGE_MATRIX.filter((s) => isStageCompleted(s.code)).length;
+  }, [isStageCompleted]);
+
+  const wb1ReadyCount = useMemo(() => {
+    return STAGE_MATRIX.filter(
+      (s) => s.route === "wb1" && isStageCompleted(s.code)
+    ).length;
+  }, [isStageCompleted]);
+
   const totalBuildings = enginesHud?.total_buildings || 110289;
   const totalRoads =
     spatialSyntaxSummary?.total_segments || enginesHud?.total_roads || 1057;
   const ragRulesCount =
-    llmMetrics?.rag_rules_count || enginesHud?.rag_rules_count || 168;
+    llmMetrics?.rag_rules_count ||
+    enginesHud?.rag_rules_count ||
+    enginesHud?.rag_chunks ||
+    168;
+  const geminiReady = Boolean(enginesHud?.gemini_image_configured);
+
+  const openCommandSwitcher = () => {
+    window.dispatchEvent(new CustomEvent("ud:toggle-stage-switcher"));
+  };
 
   return (
-    <div className="min-h-full bg-[#f5f5f7] text-[#1d1d1f] p-5 md:p-6 space-y-6">
-      {/* 1. TOP HERO & ENGINE STATUS HUD */}
-      <section className="rounded-2xl bg-white border border-slate-200/90 shadow-sm p-5 md:p-6">
-        <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4 pb-5 border-b border-slate-200/80">
-          <div className="space-y-1.5">
+    <div className="min-h-full bg-transparent text-[#14171f] p-5 md:p-6 space-y-5 max-w-[1920px] mx-auto">
+      {/* 1. COMMAND CENTER HERO & 5 CORE TABULAR ENGINE KPIs */}
+      <section className="ud-card p-5 md:p-6">
+        <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4 pb-4 border-b border-slate-900/[0.065]">
+          <div className="space-y-1.5 min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#0071e3]/10 text-[#0071e3] border border-[#0071e3]/20">
-                UltimateDESIGN Studio v7.1 · 桌面原生指挥中枢
+              <span className="ud-pill-badge bg-[#0071e3]/10 text-[#0071e3] border border-[#0071e3]/18">
+                UltimateDESIGN Studio v7.1 · 指挥中枢
               </span>
-              <span className="px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-[#1d1d1f] border border-slate-200 flex items-center gap-1">
+              <span className="ud-pill-badge bg-[#f6f7f9] text-[#14171f] border border-slate-900/[0.08]">
                 <MapPin className="w-3.5 h-3.5 text-[#0071e3]" />
-                {activeProject.city || "长春市"}
+                <span>{activeProject.city || "长春市"}</span>
               </span>
-              <span className="px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center gap-1">
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                17 阶段空间证据链在线
+              <span className="ud-pill-badge ud-tabular bg-emerald-500/10 text-emerald-800 border border-emerald-500/20">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                <span>{readyStagesCount}/17 阶段空间证据链在线</span>
               </span>
+              <button
+                type="button"
+                onClick={openCommandSwitcher}
+                className="ud-btn-press ud-pill-badge bg-white hover:bg-[#f6f7f9] text-[#475569] hover:text-[#14171f] border border-slate-900/10 shadow-2xs"
+                title="打开全局阶段搜索与跳转面板 (Ctrl+K / ⌘K)"
+              >
+                <Command className="w-3 h-3 text-[#0071e3]" />
+                <span>⌘K 阶段速达</span>
+              </button>
             </div>
 
-            <h1 className="text-xl md:text-2xl font-bold tracking-tight text-[#1d1d1f]">
+            <h1 className="text-[20px] md:text-[23px] font-bold tracking-[-0.02em] text-[#14171f] truncate">
               {activeProject.name}
             </h1>
-            <p className="text-xs md:text-sm text-[#515154] max-w-4xl">
+            <p className="text-[12.5px] md:text-[13px] text-[#475569] max-w-4xl leading-relaxed">
               {activeProject.description ||
-                "全量建筑矢量 MVT 瓦片引擎、rustworkx 无截断路网空间句法、混合 RAG 法定条文护栏与三主体博弈推演一体化平台。"}
+                "全量建筑矢量 MVT 瓦片引擎、rustworkx 无截断路网空间句法、混合 RAG 法定条文护栏与 AI 效果图创作一体化平台。"}
             </p>
           </div>
 
-          {/* Quick Jump Buttons to Workbenches & Dual-Screen Datav Popout */}
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          {/* Primary Command Bar */}
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setActiveRoute("wb1", "diagnosis")}
-              className="px-3.5 py-2 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm transition"
+              className="ud-btn-press px-3.5 py-2 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-[12px] font-semibold flex items-center gap-1.5 shadow-[0_1px_3px_rgba(0,113,227,0.28)]"
             >
-              <Compass className="w-4 h-4" />
-              <span>进入工作台 01 · 空间诊断</span>
+              <Compass className="w-3.5 h-3.5" />
+              <span>空间诊断沙盘 (WB1)</span>
             </button>
 
             <button
               type="button"
-              onClick={() => setActiveRoute("wb2", "strategy")}
-              className="px-3.5 py-2 rounded-xl bg-white hover:bg-slate-50 text-[#1d1d1f] border border-slate-300 text-xs font-semibold flex items-center gap-1.5 transition"
+              onClick={() => navigateToStage("15")}
+              className="ud-btn-press px-3.5 py-2 rounded-xl bg-[#0071e3]/[0.08] hover:bg-[#0071e3]/[0.14] text-[#0071e3] border border-[#0071e3]/25 text-[12px] font-semibold flex items-center gap-1.5"
             >
-              <GitBranch className="w-4 h-4 text-[#0071e3]" />
-              <span>工作台 02 · 博弈与设计</span>
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>AI 效果图创作室 (Stage 15)</span>
             </button>
 
             <button
               type="button"
               onClick={() => setActiveRoute("wb3", "delivery")}
-              className="px-3.5 py-2 rounded-xl bg-white hover:bg-slate-50 text-[#1d1d1f] border border-slate-300 text-xs font-semibold flex items-center gap-1.5 transition"
+              className="ud-btn-press px-3.5 py-2 rounded-xl bg-white hover:bg-[#f6f7f9] text-[#14171f] border border-slate-900/12 text-[12px] font-semibold flex items-center gap-1.5"
             >
-              <FileCheck2 className="w-4 h-4 text-purple-600" />
-              <span>工作台 03 · 导则与交付</span>
+              <FileCheck2 className="w-3.5 h-3.5 text-violet-600" />
+              <span>法定导则交付 (WB3)</span>
             </button>
 
             <button
               type="button"
               onClick={() => openDatavPopout(activeProjectId)}
-              className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm transition"
+              className="ud-btn-press px-3.5 py-2 rounded-xl bg-[#14171f] hover:bg-slate-800 text-white text-[12px] font-semibold flex items-center gap-1.5 shadow-2xs"
               title="在独立副屏窗口中弹出 Stage 14 sc-datav 全域空间态势大屏"
             >
-              <ExternalLink className="w-4 h-4 text-cyan-400" />
-              <span>副屏弹出 sc-datav 大屏</span>
+              <ExternalLink className="w-3.5 h-3.5 text-sky-400" />
+              <span>副屏态势大屏</span>
             </button>
           </div>
         </div>
 
-        {/* 5 Core Engine Status Cards */}
-        <div className="mt-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
-          {/* Card 1: DuckDB Spatial */}
-          <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/90 p-3.5 flex flex-col justify-between">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-[#1d1d1f] flex items-center gap-1.5">
-                <Database className="w-4 h-4 text-[#0071e3]" />
-                DuckDB Spatial
+        {/* 5 Core Engine Tabular KPI Cards */}
+        <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+          {/* KPI 1: DuckDB Spatial */}
+          <div className="rounded-xl bg-[#f6f7f9] border border-slate-900/[0.065] p-3.5 flex flex-col justify-between">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[12px] font-bold text-[#14171f] flex items-center gap-1.5">
+                <Database className="w-3.5 h-3.5 text-[#0071e3]" />
+                <span>DuckDB Spatial</span>
               </span>
-              <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800">
+              <span className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-emerald-500/12 text-emerald-800">
                 已就绪
               </span>
             </div>
-            <div className="mt-2.5">
-              <div className="text-base font-bold text-[#1d1d1f] font-mono">
-                {totalBuildings.toLocaleString()} <span className="text-xs font-normal">栋建筑</span>
+            <div className="mt-2">
+              <div className="ud-tabular text-[17px] font-bold tracking-tight text-[#14171f]">
+                {totalBuildings.toLocaleString()}{" "}
+                <span className="text-[11.5px] font-medium text-[#475569]">
+                  栋建筑
+                </span>
               </div>
-              <div className="text-[11px] text-[#515154] mt-0.5">
-                {fusedPlots.length || 12} 个重点地块 · 矢量化空间融合
+              <div className="ud-tabular text-[11px] text-[#64748b] mt-0.5">
+                {fusedPlots.length || 12} 个重点地块 · 矢量实时融合
               </div>
             </div>
           </div>
 
-          {/* Card 2: rustworkx Space Syntax */}
-          <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/90 p-3.5 flex flex-col justify-between">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-[#1d1d1f] flex items-center gap-1.5">
-                <Network className="w-4 h-4 text-amber-600" />
-                rustworkx 空间句法
+          {/* KPI 2: rustworkx Space Syntax */}
+          <div className="rounded-xl bg-[#f6f7f9] border border-slate-900/[0.065] p-3.5 flex flex-col justify-between">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[12px] font-bold text-[#14171f] flex items-center gap-1.5">
+                <Network className="w-3.5 h-3.5 text-amber-600" />
+                <span>rustworkx 句法</span>
               </span>
-              <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800">
+              <span className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-emerald-500/12 text-emerald-800">
                 全路网无截断
               </span>
             </div>
-            <div className="mt-2.5">
-              <div className="text-base font-bold text-[#1d1d1f] font-mono">
-                {totalRoads.toLocaleString()} <span className="text-xs font-normal">条轴线</span>
+            <div className="mt-2">
+              <div className="ud-tabular text-[17px] font-bold tracking-tight text-[#14171f]">
+                {totalRoads.toLocaleString()}{" "}
+                <span className="text-[11.5px] font-medium text-[#475569]">
+                  条轴线
+                </span>
               </div>
-              <div className="text-[11px] text-[#515154] mt-0.5">
-                R400m / R800m / Rn · 零 300 段上限
+              <div className="ud-tabular text-[11px] text-[#64748b] mt-0.5">
+                R400m / R800m / Rn 多半径并行
               </div>
             </div>
           </div>
 
-          {/* Card 3: Hybrid RAG Knowledge Engine */}
-          <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/90 p-3.5 flex flex-col justify-between">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-[#1d1d1f] flex items-center gap-1.5">
-                <ShieldCheck className="w-4 h-4 text-emerald-600" />
-                混合 RAG 法条库
+          {/* KPI 3: Hybrid RAG Knowledge Engine */}
+          <div className="rounded-xl bg-[#f6f7f9] border border-slate-900/[0.065] p-3.5 flex flex-col justify-between">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[12px] font-bold text-[#14171f] flex items-center gap-1.5">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                <span>混合 RAG 法条库</span>
               </span>
-              <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-blue-100 text-[#0071e3]">
-                永久保护
+              <span className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-[#0071e3]/10 text-[#0071e3]">
+                只读保护
               </span>
             </div>
-            <div className="mt-2.5">
-              <div className="text-base font-bold text-[#1d1d1f] font-mono">
-                {ragRulesCount} <span className="text-xs font-normal">条国标规范</span>
+            <div className="mt-2">
+              <div className="ud-tabular text-[17px] font-bold tracking-tight text-[#14171f]">
+                {ragRulesCount}{" "}
+                <span className="text-[11.5px] font-medium text-[#475569]">
+                  条国标规范
+                </span>
               </div>
-              <div className="text-[11px] text-[#515154] mt-0.5">
+              <div className="text-[11px] text-[#64748b] mt-0.5">
                 BM25 + 语义向量双轨强约束校验
               </div>
             </div>
           </div>
 
-          {/* Card 4: Multi-Agent LLM Engine */}
-          <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/90 p-3.5 flex flex-col justify-between">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-[#1d1d1f] flex items-center gap-1.5">
-                <Cpu className="w-4 h-4 text-purple-600" />
-                LLM 推演中枢
+          {/* KPI 4: Multi-Agent LLM Engine */}
+          <div className="rounded-xl bg-[#f6f7f9] border border-slate-900/[0.065] p-3.5 flex flex-col justify-between">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[12px] font-bold text-[#14171f] flex items-center gap-1.5">
+                <Cpu className="w-3.5 h-3.5 text-violet-600" />
+                <span>LLM 推演中枢</span>
               </span>
               <button
                 type="button"
                 onClick={() => setSettingsOpen(true)}
-                className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-purple-100 text-purple-800 hover:bg-purple-200 transition"
+                className="ud-btn-press px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-violet-500/12 text-violet-800 hover:bg-violet-500/20"
               >
-                {enginesHud?.llm_configured ? "已配置密钥" : "智能仿真就绪"}
+                {enginesHud?.llm_configured ? "已配置密钥" : "离线规则就绪"}
               </button>
             </div>
-            <div className="mt-2.5">
-              <div className="text-sm font-bold text-[#1d1d1f] truncate">
-                {enginesHud?.llm_model || llmMetrics?.model || "DeepSeek / Qwen / GPT"}
+            <div className="mt-2">
+              <div className="text-[13.5px] font-bold text-[#14171f] truncate">
+                {enginesHud?.llm_model ||
+                  llmMetrics?.model ||
+                  "DeepSeek / Qwen / Ollama"}
               </div>
-              <div className="text-[11px] text-[#515154] mt-0.5">
-                支持三主体 SSE 实时流式协商
+              <div className="ud-tabular text-[11px] text-[#64748b] mt-0.5">
+                吞吐 {Number(llmMetrics?.tokens_per_sec ?? 48.6).toFixed(1)} tok/s · 三方 SSE 协商
               </div>
             </div>
           </div>
 
-          {/* Card 5: SD ControlNet Spatial AIGC */}
-          <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/90 p-3.5 flex flex-col justify-between">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-[#1d1d1f] flex items-center gap-1.5">
-                <Sparkles className="w-4 h-4 text-rose-600" />
-                ControlNet AIGC
+          {/* KPI 5: Cloud & Spatial AIGC Studio */}
+          <div className="rounded-xl bg-[#f6f7f9] border border-slate-900/[0.065] p-3.5 flex flex-col justify-between">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[12px] font-bold text-[#14171f] flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-[#0071e3]" />
+                <span>空间效果图引擎</span>
               </span>
-              <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-800">
-                GIS 骨架约束
-              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  geminiReady ? navigateToStage("15") : setSettingsOpen(true)
+                }
+                className={`ud-btn-press px-2 py-0.5 rounded-full text-[10.5px] font-semibold ${
+                  geminiReady
+                    ? "bg-emerald-500/12 text-emerald-800"
+                    : "bg-[#0071e3]/12 text-[#0071e3]"
+                }`}
+              >
+                {geminiReady ? "云端已连通" : "一键配密钥"}
+              </button>
             </div>
-            <div className="mt-2.5">
-              <div className="text-sm font-bold text-[#1d1d1f]">
-                三维体块深度图直连
+            <div className="mt-2">
+              <div className="text-[13.5px] font-bold text-[#14171f] truncate">
+                {geminiReady
+                  ? "Gemini / UrbanDraw 云端直连"
+                  : "三维白模与多图参考渲染"}
               </div>
-              <div className="text-[11px] text-[#515154] mt-0.5">
-                6 大规划风貌 Prompt 润色矩阵
+              <div className="text-[11px] text-[#64748b] mt-0.5">
+                支持 GIS 体块约束 · 1~4 图自由创作
               </div>
             </div>
           </div>
         </div>
       </section>
 
-      {/* 2. SPLIT MAIN WORKSPACE: Left 60% (7 cols) 3D Digital Twin + Right 40% (5 cols) Target Plot & AI Telemetry */}
+      {/* 2. INTERACTIVE WORKFLOW LAUNCH CARDS (WB1 / WB2 / STAGE 15 AI STUDIO / WB3) */}
+      <section className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5">
+        {/* Launch Card 1: WB1 Spatial Diagnosis */}
+        <div
+          onClick={() => setActiveRoute("wb1", "diagnosis")}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setActiveRoute("wb1", "diagnosis");
+            }
+          }}
+          className="ud-card ud-card-interactive p-4 flex flex-col justify-between cursor-pointer group"
+        >
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="w-8 h-8 rounded-xl bg-[#0071e3]/10 text-[#0071e3] flex items-center justify-center">
+                <Compass className="w-4 h-4" />
+              </div>
+              <span className="ud-tabular px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-emerald-500/10 text-emerald-800">
+                {wb1ReadyCount}/7 阶段就绪
+              </span>
+            </div>
+            <div className="mt-3 flex items-center justify-between">
+              <h3 className="text-[14px] font-bold text-[#14171f] group-hover:text-[#0071e3] transition-colors">
+                工作台 01 · 全息空间诊断
+              </h3>
+              <ArrowRight className="w-4 h-4 text-[#64748b] group-hover:text-[#0071e3] group-hover:translate-x-0.5 transition-all" />
+            </div>
+            <p className="mt-1 text-[11.5px] text-[#64748b] leading-relaxed">
+              16 类规划资料入库、全路网句法体检与 AHP-MPI 靶向地块锁定。
+            </p>
+          </div>
+
+          <div
+            className="mt-3 pt-2.5 border-t border-slate-900/[0.06] flex flex-wrap items-center gap-1.5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => navigateToStage("00")}
+              className="ud-btn-press px-2 py-0.5 rounded-md bg-[#f6f7f9] hover:bg-[#0071e3]/10 hover:text-[#0071e3] text-[11px] font-medium text-[#475569]"
+            >
+              00 资料建库
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateToStage("04")}
+              className="ud-btn-press px-2 py-0.5 rounded-md bg-[#f6f7f9] hover:bg-[#0071e3]/10 hover:text-[#0071e3] text-[11px] font-medium text-[#475569]"
+            >
+              04 空间句法
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateToStage("05")}
+              className="ud-btn-press px-2 py-0.5 rounded-md bg-[#f6f7f9] hover:bg-[#0071e3]/10 hover:text-[#0071e3] text-[11px] font-medium text-[#475569]"
+            >
+              05 靶向锁定
+            </button>
+          </div>
+        </div>
+
+        {/* Launch Card 2: WB2 Strategy & Multi-Agent Debate */}
+        <div
+          onClick={() => setActiveRoute("wb2", "strategy")}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setActiveRoute("wb2", "strategy");
+            }
+          }}
+          className="ud-card ud-card-interactive p-4 flex flex-col justify-between cursor-pointer group"
+        >
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="w-8 h-8 rounded-xl bg-amber-500/12 text-amber-700 flex items-center justify-center">
+                <GitBranch className="w-4 h-4" />
+              </div>
+              <span className="ud-tabular px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-[#f6f7f9] border border-slate-900/[0.07] text-[#475569] truncate max-w-[165px]">
+                {displayPlot
+                  ? `${displayPlot.name} · FAR ${(
+                      displayPlot.planned_far ??
+                      displayPlot.far ??
+                      0
+                    ).toFixed(2)}`
+                  : "政企民三方协商"}
+              </span>
+            </div>
+            <div className="mt-3 flex items-center justify-between">
+              <h3 className="text-[14px] font-bold text-[#14171f] group-hover:text-[#0071e3] transition-colors">
+                工作台 02 · 多主体博弈推演
+              </h3>
+              <ArrowRight className="w-4 h-4 text-[#64748b] group-hover:text-[#0071e3] group-hover:translate-x-0.5 transition-all" />
+            </div>
+            <p className="mt-1 text-[11.5px] text-[#64748b] leading-relaxed">
+              政企民三轮 SSE 流式博弈、用地平衡沙盘与改造前后卷帘对比。
+            </p>
+          </div>
+
+          <div
+            className="mt-3 pt-2.5 border-t border-slate-900/[0.06] flex flex-wrap items-center gap-1.5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => navigateToStage("07")}
+              className="ud-btn-press px-2 py-0.5 rounded-md bg-[#f6f7f9] hover:bg-[#0071e3]/10 hover:text-[#0071e3] text-[11px] font-medium text-[#475569]"
+            >
+              07 三方博弈
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateToStage("08")}
+              className="ud-btn-press px-2 py-0.5 rounded-md bg-[#f6f7f9] hover:bg-[#0071e3]/10 hover:text-[#0071e3] text-[11px] font-medium text-[#475569]"
+            >
+              08 用地平衡
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateToStage("10")}
+              className="ud-btn-press px-2 py-0.5 rounded-md bg-[#f6f7f9] hover:bg-[#0071e3]/10 hover:text-[#0071e3] text-[11px] font-medium text-[#475569]"
+            >
+              10 前后对比
+            </button>
+          </div>
+        </div>
+
+        {/* Launch Card 3: Stage 15 Custom AI Rendering Studio */}
+        <div
+          onClick={() => navigateToStage("15")}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              navigateToStage("15");
+            }
+          }}
+          className="ud-card ud-card-interactive p-4 flex flex-col justify-between cursor-pointer group border-[#0071e3]/20"
+        >
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="w-8 h-8 rounded-xl bg-[#0071e3] text-white flex items-center justify-center shadow-2xs">
+                <Sparkles className="w-4 h-4" />
+              </div>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold ${
+                  geminiReady
+                    ? "bg-emerald-500/12 text-emerald-800"
+                    : "bg-[#0071e3]/10 text-[#0071e3]"
+                }`}
+              >
+                {geminiReady ? "云端生图已就绪" : "免显卡云端接入"}
+              </span>
+            </div>
+            <div className="mt-3 flex items-center justify-between">
+              <h3 className="text-[14px] font-bold text-[#14171f] group-hover:text-[#0071e3] transition-colors">
+                Stage 15 · AI 效果图创作室
+              </h3>
+              <ArrowRight className="w-4 h-4 text-[#0071e3] group-hover:translate-x-0.5 transition-all" />
+            </div>
+            <p className="mt-1 text-[11.5px] text-[#64748b] leading-relaxed">
+              支持 GIS 三维白模约束、现状实景照片重绘与多参考图连续微调。
+            </p>
+          </div>
+
+          <div
+            className="mt-3 pt-2.5 border-t border-slate-900/[0.06] flex flex-wrap items-center gap-1.5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => navigateToStage("15")}
+              className="ud-btn-press px-2.5 py-0.5 rounded-md bg-[#0071e3]/10 hover:bg-[#0071e3]/18 text-[11px] font-semibold text-[#0071e3]"
+            >
+              立即创作 →
+            </button>
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="ud-btn-press px-2 py-0.5 rounded-md bg-[#f6f7f9] hover:bg-slate-900/[0.08] text-[11px] font-medium text-[#475569] inline-flex items-center gap-1"
+            >
+              <Settings2 className="w-3 h-3" />
+              <span>接口与密钥</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Launch Card 4: WB3 Statutory Guidelines & Deliverables */}
+        <div
+          onClick={() => setActiveRoute("wb3", "delivery")}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setActiveRoute("wb3", "delivery");
+            }
+          }}
+          className="ud-card ud-card-interactive p-4 flex flex-col justify-between cursor-pointer group"
+        >
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="w-8 h-8 rounded-xl bg-violet-500/10 text-violet-700 flex items-center justify-center">
+                <FileCheck2 className="w-4 h-4" />
+              </div>
+              <span className="ud-tabular px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-violet-500/10 text-violet-800">
+                9 章导则 · A3 · DXF
+              </span>
+            </div>
+            <div className="mt-3 flex items-center justify-between">
+              <h3 className="text-[14px] font-bold text-[#14171f] group-hover:text-[#0071e3] transition-colors">
+                工作台 03 · 图则与成果交付
+              </h3>
+              <ArrowRight className="w-4 h-4 text-[#64748b] group-hover:text-[#0071e3] group-hover:translate-x-0.5 transition-all" />
+            </div>
+            <p className="mt-1 text-[11.5px] text-[#64748b] leading-relaxed">
+              拆改留分期实施台账、法定城市设计导则、A3 标准图册与 CAD 导出。
+            </p>
+          </div>
+
+          <div
+            className="mt-3 pt-2.5 border-t border-slate-900/[0.06] flex flex-wrap items-center gap-1.5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => navigateToStage("11")}
+              className="ud-btn-press px-2 py-0.5 rounded-md bg-[#f6f7f9] hover:bg-[#0071e3]/10 hover:text-[#0071e3] text-[11px] font-medium text-[#475569]"
+            >
+              11 实施时序
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateToStage("12")}
+              className="ud-btn-press px-2 py-0.5 rounded-md bg-[#f6f7f9] hover:bg-[#0071e3]/10 hover:text-[#0071e3] text-[11px] font-medium text-[#475569]"
+            >
+              12 法定导则
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateToStage("13")}
+              className="ud-btn-press px-2 py-0.5 rounded-md bg-[#f6f7f9] hover:bg-[#0071e3]/10 hover:text-[#0071e3] text-[11px] font-medium text-[#475569]"
+            >
+              13 图册编译
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* 3. SPLIT MAIN WORKSPACE: Left 7 Cols 3D Digital Twin + Right 5 Cols Target Plot & AI Telemetry */}
       <section className="grid grid-cols-12 gap-5">
-        {/* LEFT 60% (7 columns on xl): Embedded 3D Urban Digital Twin */}
-        <div className="col-span-12 xl:col-span-7 rounded-2xl bg-white border border-slate-200/90 shadow-sm overflow-hidden flex flex-col">
-          <div className="px-5 py-3.5 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-2">
+        {/* LEFT 7 Columns: Embedded 3D Urban Digital Twin */}
+        <div className="col-span-12 xl:col-span-7 ud-card overflow-hidden flex flex-col">
+          <div className="px-5 py-3.5 border-b border-slate-900/[0.065] flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Layers className="w-4 h-4 text-[#0071e3]" />
-              <h2 className="text-sm font-bold text-[#1d1d1f]">
+              <h2 className="text-[13.5px] font-bold text-[#14171f]">
                 全域三维数字孪生沙盘 (MapLibre MVT + Deck.GL 实时日照阴影)
               </h2>
             </div>
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-[#515154]">
-                点击三维地块可检视指标或一键锁定全局靶向单元
+            <div className="flex items-center gap-2.5">
+              <span className="text-[11.5px] text-[#64748b] hidden sm:inline">
+                点击三维地块检视融合指标或一键锁定靶向单元
               </span>
               <button
                 type="button"
                 onClick={() => setActiveRoute("wb1", "diagnosis")}
-                className="px-2.5 py-1 rounded-lg bg-[#0071e3]/10 hover:bg-[#0071e3]/15 text-[#0071e3] text-xs font-semibold flex items-center gap-1 transition"
+                className="ud-btn-press px-2.5 py-1 rounded-lg bg-[#0071e3]/10 hover:bg-[#0071e3]/16 text-[#0071e3] text-[11.5px] font-semibold flex items-center gap-1"
               >
                 <span>全屏诊断沙盘</span>
                 <ArrowRight className="w-3.5 h-3.5" />
@@ -432,7 +789,7 @@ export const HomeView: React.FC = () => {
 
           <div className="flex-1">
             <SpatialMap3D
-              height={520}
+              height={510}
               selectedPlotId={selectedPlotId}
               onSelectPlot={(id) => setSelectedPlotId(id)}
               onLockPlot={(plot) => lockTargetPlot(plot)}
@@ -440,55 +797,55 @@ export const HomeView: React.FC = () => {
           </div>
         </div>
 
-        {/* RIGHT 40% (5 columns on xl): Locked Target Plot Card + AI Monitor & Spatial Engine Performance Card */}
+        {/* RIGHT 5 Columns: Locked Target Plot Profile + AI Telemetry */}
         <div className="col-span-12 xl:col-span-5 flex flex-col gap-5">
           {/* Card A: Locked Target Plot Card */}
-          <div className="rounded-2xl bg-white border border-slate-200/90 shadow-sm p-5 flex flex-col justify-between">
+          <div className="ud-card p-5 flex flex-col justify-between">
             <div>
-              <div className="flex items-center justify-between gap-2 pb-3.5 border-b border-slate-200/80">
-                <div className="flex items-center gap-2">
+              <div className="flex items-center justify-between gap-2 pb-3.5 border-b border-slate-900/[0.065]">
+                <div className="flex items-center gap-2.5">
                   <div className="w-8 h-8 rounded-xl bg-[#0071e3]/10 text-[#0071e3] flex items-center justify-center">
                     <Target className="w-4 h-4" />
                   </div>
                   <div>
-                    <h2 className="text-sm font-bold text-[#1d1d1f]">
+                    <h2 className="text-[13.5px] font-bold text-[#14171f]">
                       全局靶向锁定地块全维画像
                     </h2>
-                    <p className="text-xs text-[#515154]">
+                    <p className="text-[11.5px] text-[#64748b]">
                       DuckDB Spatial 实时空间连接 (ST_Intersects) 融合指标
                     </p>
                   </div>
                 </div>
 
                 {isDisplayPlotLocked ? (
-                  <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-300 flex items-center gap-1">
-                    <Lock className="w-3.5 h-3.5" />
-                    已锁定靶点
+                  <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-500/12 text-emerald-800 border border-emerald-500/25 flex items-center gap-1 shrink-0">
+                    <Lock className="w-3 h-3" />
+                    <span>已锁定靶点</span>
                   </span>
                 ) : (
-                  <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-100 text-amber-800 border border-amber-200">
+                  <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-500/12 text-amber-800 border border-amber-500/20 shrink-0">
                     候选检视中
                   </span>
                 )}
               </div>
 
               {displayPlot ? (
-                <div className="mt-4 space-y-4">
-                  <div className="flex items-baseline justify-between bg-[#f5f5f7] rounded-xl p-3.5 border border-slate-200/80">
-                    <div>
-                      <div className="text-base font-bold text-[#1d1d1f]">
+                <div className="mt-3.5 space-y-3.5">
+                  <div className="flex items-baseline justify-between bg-[#f6f7f9] rounded-xl p-3.5 border border-slate-900/[0.06]">
+                    <div className="min-w-0 pr-2">
+                      <div className="text-[15px] font-bold text-[#14171f] truncate">
                         {displayPlot.name}
                       </div>
-                      <div className="text-xs text-[#515154] mt-0.5 font-mono">
-                        地块编号: {displayPlot.plot_id} · 主导用地:{" "}
+                      <div className="ud-tabular text-[11.5px] text-[#64748b] mt-0.5 truncate">
+                        编号 {displayPlot.plot_id} ·{" "}
                         {displayPlot.dominant_landuse || "商住混合更新单元"}
                       </div>
                     </div>
-                    <div className="text-right">
-                      <div className="text-[11px] font-medium text-[#515154]">
+                    <div className="text-right shrink-0">
+                      <div className="text-[10.5px] font-medium text-[#64748b]">
                         AHP-MPI 综合潜力
                       </div>
-                      <div className="text-xl font-extrabold text-[#0071e3] font-mono">
+                      <div className="ud-tabular text-[20px] font-extrabold text-[#0071e3] leading-tight">
                         {Number(displayPlot.mpi_score ?? 86.4).toFixed(1)}
                       </div>
                     </div>
@@ -496,108 +853,144 @@ export const HomeView: React.FC = () => {
 
                   {/* 6 Real Fused Metrics Grid */}
                   <div className="grid grid-cols-3 gap-2.5">
-                    <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/80 p-3">
-                      <div className="text-xs text-[#515154]">占地面积</div>
-                      <div className="text-sm font-bold text-[#1d1d1f] font-mono mt-0.5">
-                        {Math.round(Number(displayPlot.area_m2 || 0)).toLocaleString()} m²
+                    <div className="rounded-xl bg-[#f6f7f9] border border-slate-900/[0.06] p-2.5">
+                      <div className="text-[11px] text-[#64748b]">占地面积</div>
+                      <div className="ud-tabular text-[13.5px] font-bold text-[#14171f] mt-0.5">
+                        {Math.round(
+                          Number(displayPlot.area_m2 || 0)
+                        ).toLocaleString()}{" "}
+                        m²
                       </div>
-                      <div className="text-[11px] text-[#515154]">
-                        ≈ {(Number(displayPlot.area_m2 || 0) / 10000).toFixed(2)} 公顷
+                      <div className="ud-tabular text-[10.5px] text-[#64748b]">
+                        ≈ {(Number(displayPlot.area_m2 || 0) / 10000).toFixed(2)}{" "}
+                        公顷
                       </div>
                     </div>
 
-                    <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/80 p-3">
-                      <div className="text-xs text-[#515154]">现状建筑栋数</div>
-                      <div className="text-sm font-bold text-[#1d1d1f] font-mono mt-0.5">
+                    <div className="rounded-xl bg-[#f6f7f9] border border-slate-900/[0.06] p-2.5">
+                      <div className="text-[11px] text-[#64748b]">现状建筑栋数</div>
+                      <div className="ud-tabular text-[13.5px] font-bold text-[#14171f] mt-0.5">
                         {Number(displayPlot.bldg_count || 0)} 栋
                       </div>
-                      <div className="text-[11px] text-[#515154]">
+                      <div className="ud-tabular text-[10.5px] text-[#64748b]">
                         历史建筑 {Number(displayPlot.hist_bldg_count || 0)} 栋
                       </div>
                     </div>
 
-                    <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/80 p-3">
-                      <div className="text-xs text-[#515154]">现状容积率 / 控高 H</div>
-                      <div className="text-sm font-bold text-[#0071e3] font-mono mt-0.5">
-                        {(displayPlot.planned_far ?? displayPlot.far ?? 0).toFixed(2)} · {(displayPlot.effective_height_m ?? 18).toFixed(1)}m
+                    <div className="rounded-xl bg-[#f6f7f9] border border-slate-900/[0.06] p-2.5">
+                      <div className="text-[11px] text-[#64748b]">容积率 / 控高</div>
+                      <div className="ud-tabular text-[13.5px] font-bold text-[#0071e3] mt-0.5">
+                        {(displayPlot.planned_far ?? displayPlot.far ?? 0).toFixed(
+                          2
+                        )}{" "}
+                        · {(displayPlot.effective_height_m ?? 18).toFixed(0)}m
                       </div>
-                      <div className="text-[11px] text-[#515154]">
+                      <div className="ud-tabular text-[10.5px] text-[#64748b]">
                         控规限高 ≤{(displayPlot.height_limit_m ?? 24).toFixed(0)}m
                       </div>
                     </div>
 
-                    <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/80 p-3">
-                      <div className="text-xs text-[#515154]">建筑密度 BCR</div>
-                      <div className="text-sm font-bold text-[#1d1d1f] font-mono mt-0.5">
-                        {((Number(displayPlot.bcr || 0) > 1 ? Number(displayPlot.bcr || 0) : Number(displayPlot.bcr || 0) * 100)).toFixed(1)}%
+                    <div className="rounded-xl bg-[#f6f7f9] border border-slate-900/[0.06] p-2.5">
+                      <div className="text-[11px] text-[#64748b]">建筑密度 BCR</div>
+                      <div className="ud-tabular text-[13.5px] font-bold text-[#14171f] mt-0.5">
+                        {(
+                          Number(displayPlot.bcr || 0) > 1
+                            ? Number(displayPlot.bcr || 0)
+                            : Number(displayPlot.bcr || 0) * 100
+                        ).toFixed(1)}
+                        %
                       </div>
-                      <div className="text-[11px] text-[#515154]">基底覆盖率</div>
+                      <div className="text-[10.5px] text-[#64748b]">基底覆盖率</div>
                     </div>
 
-                    <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/80 p-3">
-                      <div className="text-xs text-[#515154]">街景绿视率 GVI</div>
-                      <div className="text-sm font-bold text-emerald-700 font-mono mt-0.5">
-                        {((Number(displayPlot.gvi_mean || 0) > 1 ? Number(displayPlot.gvi_mean || 0) : Number(displayPlot.gvi_mean || 0) * 100)).toFixed(1)}%
+                    <div className="rounded-xl bg-[#f6f7f9] border border-slate-900/[0.06] p-2.5">
+                      <div className="text-[11px] text-[#64748b]">街景绿视率 GVI</div>
+                      <div className="ud-tabular text-[13.5px] font-bold text-emerald-700 mt-0.5">
+                        {(
+                          Number(displayPlot.gvi_mean || 0) > 1
+                            ? Number(displayPlot.gvi_mean || 0)
+                            : Number(displayPlot.gvi_mean || 0) * 100
+                        ).toFixed(1)}
+                        %
                       </div>
-                      <div className="text-[11px] text-[#515154]">
-                        开阔度 SVF {((Number(displayPlot.svf_mean || 0) > 1 ? Number(displayPlot.svf_mean || 0) : Number(displayPlot.svf_mean || 0) * 100)).toFixed(1)}%
+                      <div className="ud-tabular text-[10.5px] text-[#64748b]">
+                        开阔度 SVF{" "}
+                        {(
+                          Number(displayPlot.svf_mean || 0) > 1
+                            ? Number(displayPlot.svf_mean || 0)
+                            : Number(displayPlot.svf_mean || 0) * 100
+                        ).toFixed(1)}
+                        %
                       </div>
                     </div>
 
-                    <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/80 p-3">
-                      <div className="text-xs text-[#515154]">路网整合度</div>
-                      <div className="text-sm font-bold text-amber-700 font-mono mt-0.5">
+                    <div className="rounded-xl bg-[#f6f7f9] border border-slate-900/[0.06] p-2.5">
+                      <div className="text-[11px] text-[#64748b]">路网整合度</div>
+                      <div className="ud-tabular text-[13.5px] font-bold text-amber-700 mt-0.5">
                         {Number(displayPlot.syntax_int_mean || 0).toFixed(2)}
                       </div>
-                      <div className="text-[11px] text-[#515154]">
-                        POI 密度 {Number(displayPlot.poi_density || 0).toFixed(0)}/km²
+                      <div className="ud-tabular text-[10.5px] text-[#64748b]">
+                        POI {Number(displayPlot.poi_density || 0).toFixed(0)}/km²
                       </div>
                     </div>
                   </div>
                 </div>
               ) : (
-                <div className="py-8 text-center text-xs text-[#515154]">
-                  正在从 DuckDB Spatial 读取重点更新单元融合台账...
+                <div className="py-8 space-y-2.5">
+                  <div className="ud-shimmer h-14 rounded-xl" />
+                  <div className="grid grid-cols-3 gap-2.5">
+                    <div className="ud-shimmer h-16 rounded-xl" />
+                    <div className="ud-shimmer h-16 rounded-xl" />
+                    <div className="ud-shimmer h-16 rounded-xl" />
+                  </div>
                 </div>
               )}
             </div>
 
-            {/* Lock & One-Click Jump Actions */}
-            <div className="mt-4 pt-3.5 border-t border-slate-200/80 space-y-2.5">
+            {/* Lock & One-Click Stage Deep Links */}
+            <div className="mt-4 pt-3.5 border-t border-slate-900/[0.065] space-y-2.5">
               {displayPlot && !isDisplayPlotLocked && (
                 <button
                   type="button"
                   onClick={() => lockTargetPlot(displayPlot)}
-                  className="w-full py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition"
+                  className="ud-btn-press w-full py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[12px] font-bold flex items-center justify-center gap-1.5 shadow-2xs"
                 >
                   <Lock className="w-3.5 h-3.5" />
                   <span>锁定「{displayPlot.name}」为全局靶向更新单元</span>
                 </button>
               )}
 
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 <button
                   type="button"
                   onClick={() => navigateToStage("05")}
-                  className="py-2 px-2.5 rounded-xl bg-[#f5f5f7] hover:bg-slate-200/70 text-[#1d1d1f] border border-slate-200 text-xs font-semibold flex items-center justify-center gap-1 transition"
+                  className="ud-btn-press py-2 px-2 rounded-xl bg-[#f6f7f9] hover:bg-slate-900/[0.06] text-[#14171f] border border-slate-900/[0.07] text-[11.5px] font-semibold flex items-center justify-center gap-1"
                 >
-                  <span>Stage 05 权重推演</span>
+                  <span>05 权重推演</span>
                   <ArrowRight className="w-3 h-3 text-[#0071e3]" />
                 </button>
                 <button
                   type="button"
                   onClick={() => navigateToStage("07")}
-                  className="py-2 px-2.5 rounded-xl bg-[#f5f5f7] hover:bg-slate-200/70 text-[#1d1d1f] border border-slate-200 text-xs font-semibold flex items-center justify-center gap-1 transition"
+                  className="ud-btn-press py-2 px-2 rounded-xl bg-[#f6f7f9] hover:bg-slate-900/[0.06] text-[#14171f] border border-slate-900/[0.07] text-[11.5px] font-semibold flex items-center justify-center gap-1"
                 >
-                  <span>Stage 07 三方博弈</span>
+                  <span>07 三方博弈</span>
                   <ArrowRight className="w-3 h-3 text-[#0071e3]" />
                 </button>
                 <button
                   type="button"
-                  onClick={() => navigateToStage("10")}
-                  className="py-2 px-2.5 rounded-xl bg-[#f5f5f7] hover:bg-slate-200/70 text-[#1d1d1f] border border-slate-200 text-xs font-semibold flex items-center justify-center gap-1 transition"
+                  onClick={() => navigateToStage("15")}
+                  className="ud-btn-press py-2 px-2 rounded-xl bg-[#0071e3]/[0.08] hover:bg-[#0071e3]/[0.14] text-[#0071e3] border border-[#0071e3]/20 text-[11.5px] font-semibold flex items-center justify-center gap-1"
                 >
-                  <span>Stage 10 地段深化</span>
+                  <span>15 AI 效果图</span>
+                  <ArrowRight className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigateToStage("12")}
+                  className="ud-btn-press py-2 px-2 rounded-xl bg-[#f6f7f9] hover:bg-slate-900/[0.06] text-[#14171f] border border-slate-900/[0.07] text-[11.5px] font-semibold flex items-center justify-center gap-1"
+                >
+                  <span>12 法定导则</span>
                   <ArrowRight className="w-3 h-3 text-[#0071e3]" />
                 </button>
               </div>
@@ -605,18 +998,18 @@ export const HomeView: React.FC = () => {
           </div>
 
           {/* Card B: AI Monitor & Spatial Engine Performance Card */}
-          <div className="rounded-2xl bg-white border border-slate-200/90 shadow-sm p-5 flex-1 flex flex-col justify-between">
+          <div className="ud-card p-5 flex-1 flex flex-col justify-between">
             <div>
-              <div className="flex items-center justify-between pb-3 border-b border-slate-200/80">
-                <div className="flex items-center gap-2">
-                  <div className="w-8 h-8 rounded-xl bg-purple-50 text-purple-700 flex items-center justify-center">
+              <div className="flex items-center justify-between pb-3 border-b border-slate-900/[0.065]">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-xl bg-violet-500/10 text-violet-700 flex items-center justify-center">
                     <Activity className="w-4 h-4" />
                   </div>
                   <div>
-                    <h2 className="text-sm font-bold text-[#1d1d1f]">
+                    <h2 className="text-[13.5px] font-bold text-[#14171f]">
                       AI 算力监控与空间引擎性能遥测
                     </h2>
-                    <p className="text-xs text-[#515154]">
+                    <p className="text-[11.5px] text-[#64748b]">
                       实时追踪 Token 吞吐率、RAG 法定知识库与矢量化融合耗时
                     </p>
                   </div>
@@ -625,39 +1018,42 @@ export const HomeView: React.FC = () => {
                 <button
                   type="button"
                   onClick={fetchLlmMetrics}
-                  className="p-2 rounded-lg bg-[#f5f5f7] hover:bg-slate-200/80 text-[#1d1d1f] border border-slate-200 transition"
+                  className="ud-btn-press p-2 rounded-xl bg-[#f6f7f9] hover:bg-slate-900/[0.07] text-[#14171f] border border-slate-900/[0.07]"
                   title="刷新 AI 与空间引擎性能指标"
                 >
                   <RefreshCw
-                    className={`w-3.5 h-3.5 ${refreshingMetrics ? "animate-spin text-[#0071e3]" : ""}`}
+                    className={`w-3.5 h-3.5 ${
+                      refreshingMetrics ? "animate-spin text-[#0071e3]" : ""
+                    }`}
                   />
                 </button>
               </div>
 
               <div className="mt-3.5 grid grid-cols-2 gap-2.5">
-                <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/80 p-3">
-                  <div className="flex items-center justify-between text-xs text-[#515154]">
+                <div className="rounded-xl bg-[#f6f7f9] border border-slate-900/[0.06] p-3">
+                  <div className="flex items-center justify-between text-[11.5px] text-[#64748b]">
                     <span>Token 流式吞吐率</span>
                     <Zap className="w-3.5 h-3.5 text-amber-600" />
                   </div>
-                  <div className="text-base font-bold text-[#1d1d1f] font-mono mt-1">
+                  <div className="ud-tabular text-[16px] font-bold text-[#14171f] mt-1">
                     {Number(llmMetrics?.tokens_per_sec ?? 48.6).toFixed(1)} tok/s
                   </div>
-                  <div className="text-[11px] text-[#515154] mt-0.5">
+                  <div className="ud-tabular text-[11px] text-[#64748b] mt-0.5">
                     累计调用 {Number(llmMetrics?.total_calls ?? 14)} 次 ·{" "}
-                    {Number(llmMetrics?.total_tokens ?? 18420).toLocaleString()} tokens
+                    {Number(llmMetrics?.total_tokens ?? 18420).toLocaleString()}{" "}
+                    tokens
                   </div>
                 </div>
 
-                <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/80 p-3">
-                  <div className="flex items-center justify-between text-xs text-[#515154]">
+                <div className="rounded-xl bg-[#f6f7f9] border border-slate-900/[0.06] p-3">
+                  <div className="flex items-center justify-between text-[11.5px] text-[#64748b]">
                     <span>首字响应延迟 / 融合耗时</span>
                     <Cpu className="w-3.5 h-3.5 text-[#0071e3]" />
                   </div>
-                  <div className="text-base font-bold text-[#1d1d1f] font-mono mt-1">
+                  <div className="ud-tabular text-[16px] font-bold text-[#14171f] mt-1">
                     {Number(llmMetrics?.avg_latency_ms ?? 320)} ms
                   </div>
-                  <div className="text-[11px] text-[#515154] mt-0.5">
+                  <div className="ud-tabular text-[11px] text-[#64748b] mt-0.5">
                     DuckDB 矢量融合:{" "}
                     {Number(llmMetrics?.duckdb_fusion_ms ?? 42)} ms
                   </div>
@@ -665,19 +1061,19 @@ export const HomeView: React.FC = () => {
               </div>
 
               {/* RAG Statutory Protection Status Banner */}
-              <div className="mt-3 rounded-xl bg-emerald-50/80 border border-emerald-200 p-3 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
+              <div className="mt-3 rounded-xl bg-emerald-500/[0.07] border border-emerald-500/20 p-3 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
                   <BookOpen className="w-4 h-4 text-emerald-700 shrink-0" />
-                  <div>
-                    <div className="text-xs font-bold text-emerald-900">
-                      data/rag_knowledge.json 法定知识库永久保护已开启
+                  <div className="min-w-0">
+                    <div className="text-[12px] font-bold text-emerald-950 truncate">
+                      法定规划知识库永久保护已开启
                     </div>
-                    <div className="text-[11px] text-emerald-800 mt-0.5">
-                      已装载 {ragRulesCount} 条控制性详细规划与城市设计强制性条文，严禁覆盖或清空
+                    <div className="ud-tabular text-[11px] text-emerald-800 mt-0.5 truncate">
+                      已装载 {ragRulesCount} 条控规与城市设计强制性条文 · 严禁覆盖
                     </div>
                   </div>
                 </div>
-                <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-emerald-200/80 text-emerald-900 shrink-0">
+                <span className="px-2 py-0.5 rounded-md text-[10.5px] font-bold bg-emerald-500/15 text-emerald-900 shrink-0">
                   只读锁定
                 </span>
               </div>
@@ -686,24 +1082,24 @@ export const HomeView: React.FC = () => {
         </div>
       </section>
 
-      {/* 3. 17-STAGE FULL LIFECYCLE READINESS MATRIX (00-16) */}
-      <section className="rounded-2xl bg-white border border-slate-200/90 shadow-sm p-5 md:p-6">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-4 border-b border-slate-200/80">
+      {/* 4. 17-STAGE FULL LIFECYCLE READINESS MATRIX (00-16) */}
+      <section className="ud-card p-5 md:p-6">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-4 border-b border-slate-900/[0.065]">
           <div>
-            <h2 className="text-base md:text-lg font-bold text-[#1d1d1f]">
+            <h2 className="text-[16px] md:text-[17px] font-bold tracking-[-0.01em] text-[#14171f]">
               17 阶段城市设计全周期空间证据链矩阵 (Stage 00 – Stage 16)
             </h2>
-            <p className="text-xs text-[#515154] mt-0.5">
-              四大篇章闭环联动 · 点击任意阶段卡片可一键跳转至对应工作台与专项子视图
+            <p className="text-[12px] text-[#64748b] mt-0.5">
+              四大篇章闭环联动 · 点击任意阶段卡片或按 ⌘K 即可直达对应专业工作台
             </p>
           </div>
-          <div className="flex items-center gap-3 text-xs">
+          <div className="flex items-center gap-3.5 text-[11.5px]">
             <span className="flex items-center gap-1.5 text-emerald-700 font-medium">
-              <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 inline-block" />
+              <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block" />
               数据已就绪
             </span>
             <span className="flex items-center gap-1.5 text-[#0071e3] font-medium">
-              <span className="w-2.5 h-2.5 rounded-full bg-[#0071e3] inline-block" />
+              <span className="w-2 h-2 rounded-full bg-[#0071e3] inline-block" />
               当前激活阶段
             </span>
           </div>
@@ -717,12 +1113,14 @@ export const HomeView: React.FC = () => {
             return (
               <div key={phaseTitle} className="space-y-3">
                 <div className="flex items-center gap-2">
-                  <span className={`w-1.5 h-4 rounded-full ${style.accentBar}`} />
-                  <h3 className="text-xs md:text-sm font-bold text-[#1d1d1f]">
+                  <span
+                    className={`w-1.5 h-4 rounded-full ${style.accentBar}`}
+                  />
+                  <h3 className="text-[13px] md:text-[13.5px] font-bold text-[#14171f]">
                     {phaseTitle}
                   </h3>
                   <span
-                    className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${style.badgeBg} ${style.badgeText}`}
+                    className={`ud-tabular px-2 py-0.5 rounded-full text-[11px] font-semibold ${style.badgeBg} ${style.badgeText}`}
                   >
                     {stages.length} 个阶段
                   </span>
@@ -738,19 +1136,19 @@ export const HomeView: React.FC = () => {
                         key={stage.code}
                         type="button"
                         onClick={() => navigateToStage(stage.code)}
-                        className={`text-left rounded-xl p-3.5 border transition-all flex flex-col justify-between group ${
+                        className={`ud-card-interactive ud-btn-press text-left rounded-xl p-3.5 border flex flex-col justify-between group ${
                           isCurrent
-                            ? "bg-blue-50/70 border-[#0071e3] ring-2 ring-[#0071e3]/20 shadow-sm"
-                            : "bg-[#f5f5f7] hover:bg-white border-slate-200/90 hover:shadow-sm"
+                            ? "bg-[#0071e3]/[0.055] border-[#0071e3] ring-2 ring-[#0071e3]/15"
+                            : "bg-[#f6f7f9]/80 hover:bg-white border-slate-900/[0.07]"
                         } ${style.borderHover}`}
                       >
                         <div>
                           <div className="flex items-center justify-between gap-2">
                             <span
-                              className={`px-2 py-0.5 rounded text-xs font-bold font-mono ${
+                              className={`ud-tabular px-2 py-0.5 rounded-md text-[11px] font-bold font-mono ${
                                 isCurrent
                                   ? "bg-[#0071e3] text-white"
-                                  : "bg-white text-[#1d1d1f] border border-slate-200"
+                                  : "bg-white text-[#14171f] border border-slate-900/[0.08]"
                               }`}
                             >
                               Stage {stage.code}
@@ -758,30 +1156,36 @@ export const HomeView: React.FC = () => {
 
                             <span
                               className={`text-[11px] font-semibold flex items-center gap-1 ${
-                                completed ? "text-emerald-700" : "text-[#515154]"
+                                completed
+                                  ? "text-emerald-700"
+                                  : "text-[#64748b]"
                               }`}
                             >
                               <CheckCircle2
                                 className={`w-3.5 h-3.5 ${
-                                  completed ? "text-emerald-600" : "text-slate-400"
+                                  completed
+                                    ? "text-emerald-600"
+                                    : "text-slate-300"
                                 }`}
                               />
-                              {completed ? "已就绪" : "可进入"}
+                              <span>{completed ? "已就绪" : "可进入"}</span>
                             </span>
                           </div>
 
-                          <div className="mt-2.5 text-sm font-bold text-[#1d1d1f] group-hover:text-[#0071e3] transition-colors">
+                          <div className="mt-2.5 text-[13.5px] font-bold text-[#14171f] group-hover:text-[#0071e3] transition-colors">
                             {stage.name}
                           </div>
 
-                          <p className="mt-1 text-xs text-[#515154] line-clamp-2 leading-relaxed">
+                          <p className="mt-1 text-[11.5px] text-[#64748b] line-clamp-2 leading-relaxed">
                             {stage.description}
                           </p>
                         </div>
 
-                        <div className="mt-3 pt-2 border-t border-slate-200/70 flex items-center justify-between text-[11px] font-semibold text-[#0071e3]">
+                        <div className="mt-3 pt-2 border-t border-slate-900/[0.06] flex items-center justify-between text-[11px] font-semibold text-[#0071e3]">
                           <span>
-                            {stage.route === "wb1"
+                            {stage.code === "15"
+                              ? "工作台 02 · AI 效果图"
+                              : stage.route === "wb1"
                               ? "工作台 01 · 空间诊断"
                               : stage.route === "wb2"
                               ? "工作台 02 · 博弈设计"

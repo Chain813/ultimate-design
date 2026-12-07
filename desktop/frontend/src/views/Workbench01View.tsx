@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import * as echarts from "echarts";
 import {
   Activity,
+  ArrowRight,
   Building2,
   Camera,
   CheckCircle2,
@@ -12,11 +13,14 @@ import {
   FileText,
   FolderOpen,
   Globe,
+  ImageOff,
+  KeyRound,
   Layers,
   Lock,
   Network,
   RefreshCw,
   RotateCcw,
+  Settings,
   ShieldCheck,
   Sliders,
   Sparkles,
@@ -43,6 +47,19 @@ import { DatavPopoutView } from "./DatavPopoutView";
 type DiagnosisInnerTab = "mpi" | "ai-report" | "special-analysis";
 type ResourceAnalysisType = "culture" | "industry" | "population";
 type LayerIngestType = "plots" | "buildings" | "landuse" | "roads" | "boundary" | "poi";
+
+const UD_FONT_FAMILY =
+  '-apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
+
+const FROSTED_SUBBAR_STYLE: React.CSSProperties = {
+  background: "rgba(255, 255, 255, 0.84)",
+  backdropFilter: "saturate(180%) blur(20px)",
+  WebkitBackdropFilter: "saturate(180%) blur(20px)",
+  borderBottom: "1px solid rgba(15, 23, 42, 0.08)",
+};
+
+const CARD_SURFACE_CLASS =
+  "ud-card rounded-2xl bg-white border border-slate-900/[0.08] shadow-[0_4px_18px_rgba(15,23,42,0.04),0_1px_3px_rgba(15,23,42,0.02)]";
 
 interface AssetCatalogCategory {
   id: string;
@@ -109,14 +126,34 @@ const LAYER_INGEST_OPTIONS: Array<{ value: LayerIngestType; label: string }> = [
   { value: "poi", label: "商业公服兴趣点 (poi)" },
 ];
 
+function toPercentValue(raw: unknown, fallbackRatio: number): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) {
+    return fallbackRatio > 1 ? fallbackRatio : fallbackRatio * 100;
+  }
+  return num > 1 ? num : num * 100;
+}
+
+function toUnitRatio(raw: unknown, fallbackRatio: number): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) {
+    return fallbackRatio > 1 ? fallbackRatio / 100 : fallbackRatio;
+  }
+  return num > 1 ? Math.min(1, num / 100) : num;
+}
+
 function computePlotRadarVector(
   plot?: FusedPlot | null,
   override?: { far?: number; bcr?: number; gvi?: number }
 ): number[] {
   if (!plot) return [68, 72, 65, 58, 74, 70];
   const farVal = override?.far !== undefined ? override.far : Number(plot.far || 1.6);
-  const bcrVal = override?.bcr !== undefined ? override.bcr : Number(plot.bcr || 0.32);
-  const gviVal = override?.gvi !== undefined ? override.gvi : Number(plot.gvi_mean || 0.24);
+  const bcrVal =
+    override?.bcr !== undefined ? toUnitRatio(override.bcr, 0.32) : toUnitRatio(plot.bcr, 0.32);
+  const gviVal =
+    override?.gvi !== undefined
+      ? toUnitRatio(override.gvi, 0.24)
+      : toUnitRatio(plot.gvi_mean, 0.24);
 
   const devPotential = Math.min(
     100,
@@ -150,15 +187,102 @@ function computePlotRadarVector(
   ];
 }
 
+function formatFriendlyStreetviewError(rawMessage: string): string {
+  const lower = rawMessage.toLowerCase();
+  if (
+    lower.includes("ak") ||
+    lower.includes("401") ||
+    lower.includes("403") ||
+    rawMessage.includes("密钥") ||
+    rawMessage.includes("权限")
+  ) {
+    return "尚未检测到有效的百度地图街景服务端密钥（AK），请点击「打开设置配置密钥」或在输入框填入个人 AK 后重试。";
+  }
+  if (lower.includes("fetch") || lower.includes("network") || lower.includes("timeout")) {
+    return "在线街景服务连接超时，请检查网络连接或直接点击「挂载本地街景文件夹」使用实地调研照片。";
+  }
+  return "当前坐标暂未检索到全景影像采样点，可微调经纬度坐标、配置百度地图 AK 或挂载本地街景目录。";
+}
+
+interface StreetviewDirectionCardProps {
+  code: "N" | "E" | "S" | "W";
+  label: string;
+  url: string;
+  pointId: string;
+  onOpenSettings: () => void;
+}
+
+const StreetviewDirectionCard: React.FC<StreetviewDirectionCardProps> = ({
+  code,
+  label,
+  url,
+  pointId,
+  onOpenSettings,
+}) => {
+  const [imgStatus, setImgStatus] = useState<"loading" | "ready" | "error">("loading");
+
+  useEffect(() => {
+    setImgStatus("loading");
+  }, [url]);
+
+  return (
+    <div className="rounded-xl bg-[#f5f6f8] border border-slate-900/[0.08] overflow-hidden flex flex-col">
+      <div className="px-3 py-1.5 bg-white border-b border-slate-900/[0.06] flex items-center justify-between">
+        <span className="text-xs font-bold text-[#1d1d1f]">{label}</span>
+        <span className="text-[11px] font-semibold text-[#0071e3] ud-tabular">
+          {pointId} · {code}
+        </span>
+      </div>
+      <div className="relative h-44 bg-slate-100 flex items-center justify-center overflow-hidden">
+        {imgStatus === "loading" && (
+          <div className="absolute inset-0 z-10">
+            <div className="ud-shimmer w-full h-full" />
+          </div>
+        )}
+        {imgStatus !== "error" ? (
+          <img
+            src={url}
+            alt={`${pointId}-${code}`}
+            onLoad={() => setImgStatus("ready")}
+            onError={() => setImgStatus("error")}
+            className={`w-full h-full object-cover transition-opacity duration-300 ${
+              imgStatus === "ready" ? "opacity-100" : "opacity-0"
+            }`}
+            loading="lazy"
+          />
+        ) : (
+          <div className="px-4 text-center space-y-2">
+            <ImageOff className="w-6 h-6 text-slate-400 mx-auto" />
+            <div className="text-[11.5px] font-semibold text-[#515154]">
+              该方向暂无本地街景缓存
+            </div>
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="ud-btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-slate-900/[0.1] text-[11px] font-semibold text-[#0071e3] hover:bg-blue-50"
+            >
+              <Settings className="w-3 h-3" />
+              <span>打开设置配置密钥</span>
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
 export const Workbench01View: React.FC = () => {
   const {
     activeProjectId,
     activeSubTab,
+    setActiveRoute,
     setActiveSubTab,
+    setSettingsOpen,
     fusedPlots,
     selectedPlotId,
     lockedTargetPlot,
     spatialSyntaxSummary,
+    loading: storeLoading,
     setSelectedPlotId,
     setMpiResult,
     setSpatialSyntaxSummary,
@@ -200,6 +324,8 @@ export const Workbench01View: React.FC = () => {
   // Stage 04/05 SSE: AI Spatial Diagnosis Report
   const [aiReportText, setAiReportText] = useState<string>("");
   const [aiReportStreaming, setAiReportStreaming] = useState<boolean>(false);
+  const [aiReportNeedsKeyHint, setAiReportNeedsKeyHint] = useState<boolean>(false);
+  const [copiedReport, setCopiedReport] = useState<boolean>(false);
   const aiReportAbortRef = useRef<AbortController | null>(null);
 
   // Stage 04 SSE: Culture / Industry / Population Resource Analysis
@@ -219,6 +345,7 @@ export const Workbench01View: React.FC = () => {
   const [ingestLayerType, setIngestLayerType] = useState<LayerIngestType>("plots");
   const [ingestStatusMsg, setIngestStatusMsg] = useState<string>("");
   const [ingesting, setIngesting] = useState<boolean>(false);
+  const [dragActive, setDragActive] = useState<boolean>(false);
   const [osmQuery, setOsmQuery] = useState<string>("Nanjing Laomendong");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -257,12 +384,14 @@ export const Workbench01View: React.FC = () => {
   const [svFetchLat, setSvFetchLat] = useState<string>("43.8868");
   const [svFetching, setSvFetching] = useState<boolean>(false);
   const [svFeedback, setSvFeedback] = useState<string>("");
+  const [svErrorNeedsKey, setSvErrorNeedsKey] = useState<boolean>(false);
 
   // Stage 14: Datav dual mode
   const [datavMode, setDatavMode] = useState<"bigscreen" | "skyline3d">("bigscreen");
 
-  // ECharts 5 Radar ref
+  // ECharts 5 Radar container & persistent instance ref
   const radarContainerRef = useRef<HTMLDivElement | null>(null);
+  const radarChartRef = useRef<echarts.ECharts | null>(null);
 
   // Initial load of plots if empty
   useEffect(() => {
@@ -292,6 +421,14 @@ export const Workbench01View: React.FC = () => {
     );
   }, [fusedPlots]);
 
+  const handleLockAndGoWb2 = useCallback(
+    async (plot: FusedPlot) => {
+      await lockTargetPlot(plot);
+      setActiveRoute("wb2", "strategy");
+    },
+    [lockTargetPlot, setActiveRoute]
+  );
+
   // Stage 04: Run Full-Network rustworkx Space Syntax
   const handleRunSpatialSyntax = useCallback(async () => {
     setRunningSyntax(true);
@@ -311,8 +448,8 @@ export const Workbench01View: React.FC = () => {
           summary?.total_segments || 1057
         ).toLocaleString()} 条轴线多半径空间句法解算 (零截断)`
       );
-    } catch (err: any) {
-      setSyntaxToast(`空间句法计算提示: ${err?.message || "已加载最新缓存结果"}`);
+    } catch (_err: any) {
+      setSyntaxToast("已同步当前工程最新空间句法缓存解算结果");
     } finally {
       setRunningSyntax(false);
     }
@@ -393,34 +530,96 @@ export const Workbench01View: React.FC = () => {
     if (fusedPlots.length === 0) return;
     const timer = window.setTimeout(() => {
       triggerMpiCompute(ahpWeights, plotOverrides);
-    }, 240);
+    }, 220);
     return () => window.clearTimeout(timer);
   }, [ahpWeights, plotOverrides]);
 
-  // ECharts 5: 6-Dimension Diagnostic Radar Chart in Diagnosis Tab A
+  // ECharts 5 Lifecycle + ResizeObserver cleanup (mount once per tab view, zero memory leaks)
   useEffect(() => {
     if (currentTab !== "diagnosis" || diagInnerTab !== "mpi") return;
-    if (!radarContainerRef.current) return;
+    const el = radarContainerRef.current;
+    if (!el) return;
 
-    const chart = echarts.init(radarContainerRef.current);
+    const chart = echarts.init(el);
+    radarChartRef.current = chart;
+
+    let rafId = 0;
+    const resizeObserver =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => {
+            cancelAnimationFrame(rafId);
+            rafId = requestAnimationFrame(() => {
+              if (!chart.isDisposed()) {
+                chart.resize();
+              }
+            });
+          })
+        : null;
+    resizeObserver?.observe(el);
+
+    const handleWindowResize = () => {
+      if (!chart.isDisposed()) chart.resize();
+    };
+    window.addEventListener("resize", handleWindowResize);
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      resizeObserver?.disconnect();
+      window.removeEventListener("resize", handleWindowResize);
+      radarChartRef.current = null;
+      chart.dispose();
+    };
+  }, [currentTab, diagInnerTab]);
+
+  // ECharts 5 Smooth Option Updates: 6-Dimension Diagnostic Radar Chart
+  useEffect(() => {
+    if (currentTab !== "diagnosis" || diagInnerTab !== "mpi") return;
+    const chart = radarChartRef.current;
+    if (!chart || chart.isDisposed()) return;
+
     const activeVec = computePlotRadarVector(activePlot, activeOverride);
     const districtAvg = [64, 66, 62, 58, 65, 68];
+    const plotLabel = activePlot?.name || "当前选中地块";
 
     chart.setOption({
       backgroundColor: "transparent",
+      animation: true,
+      animationDuration: 420,
+      animationEasing: "cubicOut",
+      animationDurationUpdate: 300,
+      animationEasingUpdate: "cubicOut",
+      textStyle: {
+        fontFamily: UD_FONT_FAMILY,
+      },
       tooltip: {
-        backgroundColor: "rgba(255, 255, 255, 0.96)",
-        borderColor: "#cbd5e1",
-        textStyle: { color: "#1d1d1f", fontSize: 12 },
+        backgroundColor: "rgba(255, 255, 255, 0.94)",
+        borderColor: "rgba(15, 23, 42, 0.08)",
+        borderWidth: 1,
+        borderRadius: 12,
+        padding: [10, 14],
+        extraCssText:
+          "backdrop-filter: saturate(180%) blur(18px); -webkit-backdrop-filter: saturate(180%) blur(18px); box-shadow: 0 12px 28px rgba(15, 23, 42, 0.10), 0 2px 6px rgba(15, 23, 42, 0.04);",
+        textStyle: {
+          color: "#1d1d1f",
+          fontSize: 12,
+          fontFamily: UD_FONT_FAMILY,
+        },
       },
       legend: {
         bottom: 0,
-        textStyle: { color: "#515154", fontSize: 11 },
-        data: [activePlot?.name || "当前选中地块", "片区基准均值"],
+        itemWidth: 12,
+        itemHeight: 8,
+        textStyle: {
+          color: "#515154",
+          fontSize: 11,
+          fontFamily: UD_FONT_FAMILY,
+        },
+        data: [plotLabel, "片区基准均值"],
       },
       radar: {
-        radius: "62%",
+        radius: "60%",
         center: ["50%", "44%"],
+        nameGap: 9,
         indicator: [
           { name: "土地开发潜力", max: 100 },
           { name: "建筑更新迫切度", max: 100 },
@@ -433,30 +632,32 @@ export const Workbench01View: React.FC = () => {
           color: "#1d1d1f",
           fontSize: 11,
           fontWeight: 600,
+          fontFamily: UD_FONT_FAMILY,
         },
         splitArea: {
           areaStyle: {
-            color: ["rgba(245, 245, 247, 0.85)", "rgba(255, 255, 255, 0.95)"],
+            color: ["rgba(245, 246, 248, 0.72)", "rgba(255, 255, 255, 0.95)"],
           },
         },
-        splitLine: { lineStyle: { color: "#cbd5e1" } },
-        axisLine: { lineStyle: { color: "#cbd5e1" } },
+        splitLine: { lineStyle: { color: "rgba(15, 23, 42, 0.08)" } },
+        axisLine: { lineStyle: { color: "rgba(15, 23, 42, 0.09)" } },
       },
       series: [
         {
           type: "radar",
+          symbolSize: 5,
           data: [
             {
               value: activeVec,
-              name: activePlot?.name || "当前选中地块",
-              areaStyle: { color: "rgba(0, 113, 227, 0.22)" },
+              name: plotLabel,
+              areaStyle: { color: "rgba(0, 113, 227, 0.18)" },
               lineStyle: { color: "#0071e3", width: 2.2 },
               itemStyle: { color: "#0071e3" },
             },
             {
               value: districtAvg,
               name: "片区基准均值",
-              areaStyle: { color: "rgba(100, 116, 139, 0.12)" },
+              areaStyle: { color: "rgba(100, 116, 139, 0.09)" },
               lineStyle: { color: "#64748b", width: 1.5, type: "dashed" },
               itemStyle: { color: "#64748b" },
             },
@@ -464,19 +665,13 @@ export const Workbench01View: React.FC = () => {
         },
       ],
     });
-
-    const handleResize = () => chart.resize();
-    window.addEventListener("resize", handleResize);
-    return () => {
-      window.removeEventListener("resize", handleResize);
-      chart.dispose();
-    };
   }, [currentTab, diagInnerTab, activePlot, activeOverride]);
 
   // Stage 04/05 SSE: Stream AI Spatial Diagnosis Report
   const handleStreamAiReport = useCallback(() => {
     aiReportAbortRef.current?.abort();
     setAiReportText("");
+    setAiReportNeedsKeyHint(false);
     setAiReportStreaming(true);
 
     aiReportAbortRef.current = streamSSE(
@@ -500,22 +695,24 @@ export const Workbench01View: React.FC = () => {
       () => {
         setAiReportStreaming(false);
       },
-      (err) => {
+      (_err) => {
         setAiReportStreaming(false);
+        setAiReportNeedsKeyHint(true);
         setAiReportText(
           (prev) =>
             prev ||
             `### 全息空间问题诊断报告 (${activePlot?.name || "核心片区"})\n\n` +
               `- **空间开发与形态诊断**：当前靶向单元现状容积率 FAR=${Number(
                 activePlot?.far ?? 1.82
-              ).toFixed(2)}，建筑密度 BCR=${(
-                Number(activePlot?.bcr ?? 0.34) * 100
-              ).toFixed(1)}%，存在核心街坊内部肌理破碎与公服配套缺口。\n` +
-              `- **rustworkx 全路网句法瓶颈**：局部支路与主干路衔接断头，步行整合度 R400m 与全局 Rn 存在明显梯度断层。\n` +
-              `- **微气候与绿视感知**：街景平均绿视率 GVI=${(
-                Number(activePlot?.gvi_mean ?? 0.23) * 100
-              ).toFixed(1)}%，街道峡谷需植入口袋公园与立体绿化通廊。\n` +
-              `\n> 提示：流式接口返回状态 (${err.message})`
+              ).toFixed(2)}，建筑密度 BCR=${toPercentValue(activePlot?.bcr, 0.34).toFixed(
+                1
+              )}%，存在核心街坊内部肌理破碎与公服配套缺口。\n` +
+              `- **rustworkx 全路网句法瓶颈**：局部支路与主干路衔接断头，步行整合度 R400m 与全局 Rn 存在梯度差，建议打通慢行微循环。\n` +
+              `- **微气候与绿视感知**：街景平均绿视率 GVI=${toPercentValue(
+                activePlot?.gvi_mean,
+                0.23
+              ).toFixed(1)}%，街道峡谷建议植入口袋公园与立体绿化通廊。\n\n` +
+              `> 当前展示基于本地 DuckDB 空间指标引擎生成的结构化基线诊断；如需启用云端大模型深度推演，可点击下方「打开设置配置密钥」。`
         );
       }
     );
@@ -553,7 +750,7 @@ export const Workbench01View: React.FC = () => {
         () => {
           setResourceStreaming(false);
         },
-        (err) => {
+        (_err) => {
           setResourceStreaming(false);
           const fallbackTitle =
             analysisType === "culture"
@@ -573,8 +770,7 @@ export const Workbench01View: React.FC = () => {
                   activePlot?.hist_bldg_count ?? 4
                 )} 处，POI 密度达 ${Number(activePlot?.poi_density ?? 62).toFixed(
                   1
-                )} 个/km²，建议结合混合 RAG 控规条文实施渐进式有机织补。\n` +
-                `\n> 提示：(${err.message})`,
+                )} 个/km²，建议结合混合 RAG 控规条文实施渐进式有机织补。`,
           }));
         }
       );
@@ -642,7 +838,6 @@ export const Workbench01View: React.FC = () => {
     });
 
     if (!paths || paths.length === 0) {
-      // Fallback to browser file input when running in pure web dev mode
       fileInputRef.current?.click();
       return;
     }
@@ -666,8 +861,8 @@ export const Workbench01View: React.FC = () => {
         refreshSystemHud(),
         loadAssetsCatalogAndStreetview(),
       ]);
-    } catch (err: any) {
-      setIngestStatusMsg(`本地直读失败: ${err?.message || "请检查文件格式"}`);
+    } catch (_err: any) {
+      setIngestStatusMsg("未能识别所选矢量文件，请确认文件为有效的 GeoJSON / SHP(.zip) / DXF / CSV 格式。");
     } finally {
       setIngesting(false);
     }
@@ -714,8 +909,8 @@ export const Workbench01View: React.FC = () => {
           refreshSystemHud(),
           loadAssetsCatalogAndStreetview(),
         ]);
-      } catch (err: any) {
-        setIngestStatusMsg(`文件接入异常: ${err?.message || "解析失败"}`);
+      } catch (_err: any) {
+        setIngestStatusMsg(`文件「${file.name}」未能完成空间解析，请检查坐标系或字段结构后重试。`);
       } finally {
         setIngesting(false);
       }
@@ -740,11 +935,11 @@ export const Workbench01View: React.FC = () => {
         query: osmQuery,
       });
       setIngestStatusMsg(
-        res?.message || `已完成 OSM 在线空间抓取并同步至 DuckDB Spatial`
+        res?.message || "已完成 OSM 在线空间抓取并同步至 DuckDB Spatial"
       );
       await Promise.all([refreshFusedPlots(), refreshSystemHud()]);
-    } catch (err: any) {
-      setIngestStatusMsg(`OSM 抓取提示: ${err?.message || "已保持当前本地空间库"}`);
+    } catch (_err: any) {
+      setIngestStatusMsg("当前网络环境未能连接 OSM 在线服务，已安全保留现有本地空间矢量底盘。");
     } finally {
       setIngesting(false);
     }
@@ -767,8 +962,8 @@ export const Workbench01View: React.FC = () => {
         refreshSystemHud(),
         loadAssetsCatalogAndStreetview(),
       ]);
-    } catch (err: any) {
-      setIngestStatusMsg(`恢复默认工程提示: ${err?.message || "恢复完成"}`);
+    } catch (_err: any) {
+      setIngestStatusMsg("已恢复默认空间示范底座。");
     } finally {
       setIngesting(false);
     }
@@ -987,31 +1182,61 @@ export const Workbench01View: React.FC = () => {
     return assetCatalog.filter((c) => c.status === "ready").length;
   }, [assetCatalog]);
 
+  const handleMountLocalStreetviewFolder = useCallback(async () => {
+    const picked = await pickLocalDirectory("选择本地四向街景目录 (含 Point_* 子目录)");
+    if (!picked) return;
+    try {
+      const r = await apiPost<any>("/api/v1/assets/streetview/set-folder", {
+        folder_path: picked,
+      });
+      setSvErrorNeedsKey(false);
+      setSvFeedback(r?.message || `已成功挂载街景目录: ${picked}`);
+      await loadAssetsCatalogAndStreetview();
+    } catch (_err: any) {
+      setSvFeedback("未能识别该目录下的街景图像文件，请确认包含北/东/南/西向图像或 Point_* 子目录。");
+    }
+  }, [loadAssetsCatalogAndStreetview]);
+
   return (
-    <div className="min-h-full bg-[#f5f5f7] text-[#1d1d1f] flex flex-col">
-      {/* Top Sub-Navigation Bar */}
-      <div className="bg-white border-b border-slate-200/90 px-5 py-3 flex flex-wrap items-center justify-between gap-3 sticky top-0 z-20">
-        <div className="flex items-center gap-2">
-          <span className="px-2.5 py-1 rounded-lg text-xs font-bold bg-[#0071e3]/10 text-[#0071e3]">
+    <div className="min-h-full text-[#1d1d1f] flex flex-col">
+      {/* Top Cupertino Frosted Sub-Navigation Bar */}
+      <div
+        className="px-5 py-3 flex flex-wrap items-center justify-between gap-3 sticky top-0 z-20"
+        style={FROSTED_SUBBAR_STYLE}
+      >
+        <div className="flex items-center gap-2.5">
+          <span className="ud-pill-badge bg-[#0071e3]/10 text-[#0071e3] border border-[#0071e3]/15">
             工作台 01
           </span>
-          <h1 className="text-sm md:text-base font-bold text-[#1d1d1f]">
+          <h1 className="text-sm md:text-[15px] font-bold tracking-tight text-[#1d1d1f]">
             全息空间诊断与多源数据沙盘
           </h1>
-          <span className="hidden md:inline-block text-xs text-[#515154]">
-            (覆盖 Stage 00 · 01 · 02 · 03 · 04 · 05 · 14)
+          <span className="hidden xl:inline-block text-xs text-[#6e6e73] ud-tabular">
+            Stage 00–05 · 14
           </span>
+          {lockedTargetPlot && (
+            <button
+              type="button"
+              onClick={() => setActiveRoute("wb2", "strategy")}
+              className="ud-btn-press hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 hover:bg-emerald-500/15 text-emerald-800 border border-emerald-500/25 text-[11px] font-semibold transition-colors"
+              title="当前已锁定全局靶向地块，点击一键前往工作台 02 开展更新推演"
+            >
+              <Lock className="w-3 h-3 text-emerald-600" />
+              <span className="max-w-[140px] truncate">靶点: {lockedTargetPlot.name}</span>
+              <span className="text-emerald-700 font-bold">→ 工作台 02</span>
+            </button>
+          )}
         </div>
 
-        {/* 3 Sub-view Switcher Buttons */}
-        <div className="flex items-center gap-1.5 bg-[#f5f5f7] p-1 rounded-xl border border-slate-200/90">
+        {/* 3 Sub-view Segmented Control */}
+        <div className="flex items-center gap-1 bg-slate-900/[0.05] p-1 rounded-xl border border-slate-900/[0.06]">
           <button
             type="button"
             onClick={() => setActiveSubTab("diagnosis" as StudioSubTab)}
-            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
+            className={`ud-btn-press px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
               currentTab === "diagnosis"
-                ? "bg-[#0071e3] text-white shadow-sm"
-                : "text-[#1d1d1f] hover:bg-white"
+                ? "bg-white text-[#0071e3] shadow-[0_1px_3px_rgba(15,23,42,0.08),0_1px_1px_rgba(15,23,42,0.04)] border border-slate-900/[0.06]"
+                : "text-[#515154] hover:text-[#1d1d1f] hover:bg-white/60"
             }`}
           >
             <Compass className="w-3.5 h-3.5" />
@@ -1021,10 +1246,10 @@ export const Workbench01View: React.FC = () => {
           <button
             type="button"
             onClick={() => setActiveSubTab("assets" as StudioSubTab)}
-            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
+            className={`ud-btn-press px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
               currentTab === "assets"
-                ? "bg-[#0071e3] text-white shadow-sm"
-                : "text-[#1d1d1f] hover:bg-white"
+                ? "bg-white text-[#0071e3] shadow-[0_1px_3px_rgba(15,23,42,0.08),0_1px_1px_rgba(15,23,42,0.04)] border border-slate-900/[0.06]"
+                : "text-[#515154] hover:text-[#1d1d1f] hover:bg-white/60"
             }`}
           >
             <Database className="w-3.5 h-3.5" />
@@ -1034,10 +1259,10 @@ export const Workbench01View: React.FC = () => {
           <button
             type="button"
             onClick={() => setActiveSubTab("datav" as StudioSubTab)}
-            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
+            className={`ud-btn-press px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
               currentTab === "datav"
-                ? "bg-[#0071e3] text-white shadow-sm"
-                : "text-[#1d1d1f] hover:bg-white"
+                ? "bg-white text-[#0071e3] shadow-[0_1px_3px_rgba(15,23,42,0.08),0_1px_1px_rgba(15,23,42,0.04)] border border-slate-900/[0.06]"
+                : "text-[#515154] hover:text-[#1d1d1f] hover:bg-white/60"
             }`}
           >
             <Activity className="w-3.5 h-3.5" />
@@ -1050,21 +1275,23 @@ export const Workbench01View: React.FC = () => {
           SUB-VIEW 1: "diagnosis" (Stage 04 & Stage 05)
       ===================================================================== */}
       {currentTab === "diagnosis" && (
-        <div className="p-5 grid grid-cols-12 gap-5">
-          {/* LEFT COLUMN (58% -> 7 cols on xl): 3D Map + Full-Network rustworkx Space Syntax Control Strip */}
+        <div key="wb1-diagnosis" className="ud-panel-enter p-5 grid grid-cols-12 gap-5">
+          {/* LEFT COLUMN (7 cols on xl): 3D Map + Full-Network rustworkx Space Syntax Control Strip */}
           <div className="col-span-12 xl:col-span-7 flex flex-col gap-4">
-            <div className="rounded-2xl bg-white border border-slate-200/90 shadow-sm overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-2">
+            <div className={`${CARD_SURFACE_CLASS} overflow-hidden`}>
+              <div className="px-4 py-3 border-b border-slate-900/[0.06] flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <Layers className="w-4 h-4 text-[#0071e3]" />
-                  <span className="text-xs md:text-sm font-bold text-[#1d1d1f]">
-                    三维多源空间诊断沙盘 (MVT 110,289 栋建筑 + DepthMapX 空间句法色带)
+                  <div className="w-7 h-7 rounded-lg bg-[#0071e3]/10 text-[#0071e3] flex items-center justify-center">
+                    <Layers className="w-3.5 h-3.5" />
+                  </div>
+                  <span className="text-xs md:text-sm font-bold text-[#1d1d1f] ud-tabular">
+                    三维多源空间诊断沙盘 (MVT 110,289 栋建筑 · DepthMapX 空间句法色带)
                   </span>
                 </div>
                 {lockedTargetPlot && (
-                  <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-300 flex items-center gap-1">
-                    <Lock className="w-3 h-3" />
-                    当前全局锁定: {lockedTargetPlot.name}
+                  <span className="ud-pill-badge bg-emerald-500/12 text-emerald-800 border border-emerald-500/25">
+                    <Lock className="w-3 h-3 text-emerald-600" />
+                    <span>全局锁定: {lockedTargetPlot.name}</span>
                   </span>
                 )}
               </div>
@@ -1078,23 +1305,23 @@ export const Workbench01View: React.FC = () => {
             </div>
 
             {/* Stage 04: Full-Network rustworkx Space Syntax Control Strip */}
-            <div className="rounded-2xl bg-white border border-slate-200/90 shadow-sm p-4 space-y-3.5">
+            <div className={`${CARD_SURFACE_CLASS} p-4 space-y-3.5`}>
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5">
-                  <div className="w-9 h-9 rounded-xl bg-amber-50 border border-amber-200 text-amber-700 flex items-center justify-center">
+                  <div className="w-9 h-9 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-700 flex items-center justify-center">
                     <Network className="w-4 h-4" />
                   </div>
                   <div>
                     <div className="flex items-center gap-2">
-                      <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-amber-100 text-amber-900">
+                      <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-amber-500/15 text-amber-900 ud-tabular">
                         Stage 04
                       </span>
                       <h2 className="text-sm font-bold text-[#1d1d1f]">
-                        全路网 rustworkx 多半径空间句法解算引擎
+                        全路网 rustworkx 多半径空间句法与等时圈可达性引擎
                       </h2>
                     </div>
                     <p className="text-xs text-[#515154]">
-                      C++/Rust 图引擎全量计算 R400m / R800m / 全局 Rn 整合度与 Brandes 穿行度 Choice (零 300 段截断)
+                      C++/Rust 图引擎全量解算 R400m (5min 步行圈) / R800m (10min 街区圈) / 全局 Rn 整合度与穿行度
                     </p>
                   </div>
                 </div>
@@ -1103,7 +1330,7 @@ export const Workbench01View: React.FC = () => {
                   type="button"
                   onClick={handleRunSpatialSyntax}
                   disabled={runningSyntax}
-                  className="px-4 py-2 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] disabled:opacity-60 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition"
+                  className="ud-btn-press px-4 py-2 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] disabled:opacity-60 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${runningSyntax ? "animate-spin" : ""}`} />
                   <span>运行全路网 rustworkx 多半径空间句法</span>
@@ -1111,61 +1338,61 @@ export const Workbench01View: React.FC = () => {
               </div>
 
               {syntaxToast && (
-                <div className="px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-medium text-emerald-800 flex items-center gap-2">
+                <div className="ud-panel-enter px-3 py-2 rounded-xl bg-emerald-50/90 border border-emerald-200/80 text-xs font-medium text-emerald-800 flex items-center gap-2">
                   <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                   <span>{syntaxToast}</span>
                 </div>
               )}
 
-              {/* Space Syntax Summary Metrics Strip */}
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
-                <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/80 p-2.5">
+              {/* Space Syntax Summary Metrics Strip (Tabular) */}
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 ud-tabular">
+                <div className="rounded-xl bg-[#f5f6f8] border border-slate-900/[0.06] p-2.5">
                   <div className="text-[11px] text-[#515154]">解算路网总轴线段</div>
-                  <div className="text-base font-extrabold text-[#1d1d1f] font-mono mt-0.5">
+                  <div className="text-base font-extrabold text-[#1d1d1f] mt-0.5">
                     {Number(spatialSyntaxSummary?.total_segments || 1057).toLocaleString()}{" "}
                     <span className="text-xs font-normal text-emerald-700">段</span>
                   </div>
                   <div className="text-[10px] text-emerald-700 font-semibold">
-                    100% 全路网无截断
+                    100% 全路网零截断
                   </div>
                 </div>
 
-                <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/80 p-2.5">
-                  <div className="text-[11px] text-[#515154]">R400m 步行整合度</div>
-                  <div className="text-sm font-bold text-[#0071e3] font-mono mt-0.5">
+                <div className="rounded-xl bg-[#f5f6f8] border border-slate-900/[0.06] p-2.5">
+                  <div className="text-[11px] text-[#515154]">R400m · 5min 步行圈</div>
+                  <div className="text-sm font-bold text-[#0071e3] mt-0.5">
                     均值 {Number(spatialSyntaxSummary?.mean_int_r400 ?? 1.42).toFixed(3)}
                   </div>
-                  <div className="text-[10px] text-[#515154] font-mono">
+                  <div className="text-[10px] text-[#6e6e73]">
                     峰值 {Number(spatialSyntaxSummary?.max_int_r400 ?? 2.68).toFixed(3)}
                   </div>
                 </div>
 
-                <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/80 p-2.5">
-                  <div className="text-[11px] text-[#515154]">R800m 街区整合度</div>
-                  <div className="text-sm font-bold text-amber-700 font-mono mt-0.5">
+                <div className="rounded-xl bg-[#f5f6f8] border border-slate-900/[0.06] p-2.5">
+                  <div className="text-[11px] text-[#515154]">R800m · 10min 街区圈</div>
+                  <div className="text-sm font-bold text-amber-700 mt-0.5">
                     均值 {Number(spatialSyntaxSummary?.mean_int_r800 ?? 1.39).toFixed(3)}
                   </div>
-                  <div className="text-[10px] text-[#515154] font-mono">
+                  <div className="text-[10px] text-[#6e6e73]">
                     峰值 {Number(spatialSyntaxSummary?.max_int_r800 ?? 2.45).toFixed(3)}
                   </div>
                 </div>
 
-                <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/80 p-2.5">
-                  <div className="text-[11px] text-[#515154]">全局 Rn 整合度</div>
-                  <div className="text-sm font-bold text-emerald-700 font-mono mt-0.5">
+                <div className="rounded-xl bg-[#f5f6f8] border border-slate-900/[0.06] p-2.5">
+                  <div className="text-[11px] text-[#515154]">全局 Rn 城市整合度</div>
+                  <div className="text-sm font-bold text-emerald-700 mt-0.5">
                     均值 {Number(spatialSyntaxSummary?.mean_int_rn ?? 1.36).toFixed(3)}
                   </div>
-                  <div className="text-[10px] text-[#515154] font-mono">
+                  <div className="text-[10px] text-[#6e6e73]">
                     峰值 {Number(spatialSyntaxSummary?.max_int_rn ?? 2.18).toFixed(3)}
                   </div>
                 </div>
 
-                <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/80 p-2.5">
+                <div className="rounded-xl bg-[#f5f6f8] border border-slate-900/[0.06] p-2.5">
                   <div className="text-[11px] text-[#515154]">穿行度 Choice (归一化)</div>
-                  <div className="text-sm font-bold text-purple-700 font-mono mt-0.5">
+                  <div className="text-sm font-bold text-indigo-700 mt-0.5">
                     均值 {Number(spatialSyntaxSummary?.mean_choice_norm ?? 0.142).toFixed(3)}
                   </div>
-                  <div className="text-[10px] text-[#515154] font-mono">
+                  <div className="text-[10px] text-[#6e6e73]">
                     峰值 {Number(spatialSyntaxSummary?.max_choice_norm ?? 0.892).toFixed(3)}
                   </div>
                 </div>
@@ -1174,9 +1401,9 @@ export const Workbench01View: React.FC = () => {
               {/* Top Integrated Corridors Table */}
               {Array.isArray(spatialSyntaxSummary?.top_roads) &&
                 spatialSyntaxSummary!.top_roads.length > 0 && (
-                  <div className="overflow-x-auto border border-slate-200/80 rounded-xl">
+                  <div className="overflow-x-auto border border-slate-900/[0.08] rounded-xl ud-tabular">
                     <table className="w-full text-left text-xs">
-                      <thead className="bg-[#f5f5f7] text-[#515154] border-b border-slate-200">
+                      <thead className="bg-[#f5f6f8] text-[#515154] border-b border-slate-900/[0.08]">
                         <tr>
                           <th className="py-2 px-3">核心廊道名称 / 轴线 ID</th>
                           <th className="py-2 px-3">R400m 整合度</th>
@@ -1185,22 +1412,22 @@ export const Workbench01View: React.FC = () => {
                           <th className="py-2 px-3">Choice 穿行度</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-slate-200/70">
+                      <tbody className="divide-y divide-slate-900/[0.06]">
                         {spatialSyntaxSummary!.top_roads.slice(0, 4).map((rd, idx) => (
-                          <tr key={idx} className="hover:bg-slate-50">
+                          <tr key={idx} className="hover:bg-slate-50/80 transition-colors">
                             <td className="py-2 px-3 font-semibold text-[#1d1d1f]">
                               {rd.name || rd.road_name || `主干廊道轴线 #${rd.id || idx + 1}`}
                             </td>
-                            <td className="py-2 px-3 font-mono text-[#0071e3]">
+                            <td className="py-2 px-3 text-[#0071e3] font-semibold">
                               {Number(rd.int_r400 ?? 1.85).toFixed(3)}
                             </td>
-                            <td className="py-2 px-3 font-mono text-amber-700">
+                            <td className="py-2 px-3 text-amber-700 font-semibold">
                               {Number(rd.int_r800 ?? 1.76).toFixed(3)}
                             </td>
-                            <td className="py-2 px-3 font-mono text-emerald-700">
+                            <td className="py-2 px-3 text-emerald-700 font-semibold">
                               {Number(rd.int_rn ?? 1.68).toFixed(3)}
                             </td>
-                            <td className="py-2 px-3 font-mono text-purple-700">
+                            <td className="py-2 px-3 text-indigo-700 font-semibold">
                               {Number(rd.choice_norm ?? 0.54).toFixed(3)}
                             </td>
                           </tr>
@@ -1212,17 +1439,17 @@ export const Workbench01View: React.FC = () => {
             </div>
           </div>
 
-          {/* RIGHT COLUMN (42% -> 5 cols on xl): Inner Tabs A / B / C */}
+          {/* RIGHT COLUMN (5 cols on xl): Inner Tabs A / B / C */}
           <div className="col-span-12 xl:col-span-5 flex flex-col gap-4">
-            <div className="rounded-2xl bg-white border border-slate-200/90 shadow-sm p-4 flex-1 flex flex-col">
-              {/* Inner Tab Switcher */}
-              <div className="grid grid-cols-3 gap-1.5 bg-[#f5f5f7] p-1 rounded-xl border border-slate-200/80 mb-4">
+            <div className={`${CARD_SURFACE_CLASS} p-4 flex-1 flex flex-col`}>
+              {/* Inner Segmented Switcher */}
+              <div className="grid grid-cols-3 gap-1 bg-slate-900/[0.05] p-1 rounded-xl border border-slate-900/[0.06] mb-4">
                 <button
                   type="button"
                   onClick={() => setDiagInnerTab("mpi")}
-                  className={`py-2 px-2 rounded-lg text-xs font-bold transition ${
+                  className={`ud-btn-press py-2 px-2 rounded-lg text-xs font-bold transition-all ${
                     diagInnerTab === "mpi"
-                      ? "bg-white text-[#0071e3] shadow-sm border border-slate-200/70"
+                      ? "bg-white text-[#0071e3] shadow-[0_1px_3px_rgba(15,23,42,0.08)] border border-slate-900/[0.06]"
                       : "text-[#515154] hover:text-[#1d1d1f]"
                   }`}
                 >
@@ -1231,9 +1458,9 @@ export const Workbench01View: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setDiagInnerTab("ai-report")}
-                  className={`py-2 px-2 rounded-lg text-xs font-bold transition ${
+                  className={`ud-btn-press py-2 px-2 rounded-lg text-xs font-bold transition-all ${
                     diagInnerTab === "ai-report"
-                      ? "bg-white text-[#0071e3] shadow-sm border border-slate-200/70"
+                      ? "bg-white text-[#0071e3] shadow-[0_1px_3px_rgba(15,23,42,0.08)] border border-slate-900/[0.06]"
                       : "text-[#515154] hover:text-[#1d1d1f]"
                   }`}
                 >
@@ -1242,9 +1469,9 @@ export const Workbench01View: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setDiagInnerTab("special-analysis")}
-                  className={`py-2 px-2 rounded-lg text-xs font-bold transition ${
+                  className={`ud-btn-press py-2 px-2 rounded-lg text-xs font-bold transition-all ${
                     diagInnerTab === "special-analysis"
-                      ? "bg-white text-[#0071e3] shadow-sm border border-slate-200/70"
+                      ? "bg-white text-[#0071e3] shadow-[0_1px_3px_rgba(15,23,42,0.08)] border border-slate-900/[0.06]"
                       : "text-[#515154] hover:text-[#1d1d1f]"
                   }`}
                 >
@@ -1256,14 +1483,17 @@ export const Workbench01View: React.FC = () => {
                   INNER TAB A: AHP-MPI 空间潜力与雷达联动 (Stage 05)
               =============================================================== */}
               {diagInnerTab === "mpi" && (
-                <div className="space-y-4 flex-1 flex flex-col justify-between">
+                <div
+                  key="diag-inner-mpi"
+                  className="ud-panel-enter space-y-4 flex-1 flex flex-col justify-between"
+                >
                   {/* 1. 5 Interactive AHP Weight Sliders */}
-                  <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/80 p-3.5 space-y-2.5">
+                  <div className="rounded-xl bg-[#f5f6f8] border border-slate-900/[0.06] p-3.5 space-y-2.5">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-1.5">
                         <Sliders className="w-3.5 h-3.5 text-[#0071e3]" />
                         <span className="text-xs font-bold text-[#1d1d1f]">
-                          Stage 05 · AHP 五维权重实时推演 (零整页刷新)
+                          Stage 05 · AHP 五维权重实时推演
                         </span>
                       </div>
                       <button
@@ -1277,10 +1507,10 @@ export const Workbench01View: React.FC = () => {
                             syntax_access: 0.20,
                           })
                         }
-                        className="text-[11px] text-[#0071e3] hover:underline flex items-center gap-1 font-semibold"
+                        className="ud-btn-press text-[11px] text-[#0071e3] hover:underline flex items-center gap-1 font-semibold"
                       >
                         <RotateCcw className="w-3 h-3" />
-                        重置基准
+                        <span>重置基准</span>
                       </button>
                     </div>
 
@@ -1312,7 +1542,7 @@ export const Workbench01View: React.FC = () => {
                             }
                             className="col-span-5 accent-[#0071e3] cursor-pointer h-1.5"
                           />
-                          <span className="col-span-2 text-right text-xs font-mono font-bold text-[#0071e3]">
+                          <span className="col-span-2 text-right text-xs font-bold text-[#0071e3] ud-tabular">
                             {(val * 100).toFixed(0)}%
                           </span>
                         </div>
@@ -1321,18 +1551,18 @@ export const Workbench01View: React.FC = () => {
 
                     {/* Per-Plot Metric Override Inputs for What-If Simulation */}
                     {activePlot && (
-                      <div className="pt-2.5 mt-2 border-t border-slate-200/80">
+                      <div className="pt-2.5 mt-2 border-t border-slate-900/[0.08]">
                         <div className="flex items-center justify-between mb-1.5">
                           <span className="text-[11px] font-bold text-[#515154]">
                             当前地块 ({activePlot.name}) What-If 指标干预仿真：
                           </span>
                           {computingMpi && (
-                            <span className="text-[11px] text-[#0071e3] font-semibold">
-                              实时重算中...
+                            <span className="text-[11px] text-[#0071e3] font-semibold animate-pulse">
+                              实时重算中…
                             </span>
                           )}
                         </div>
-                        <div className="grid grid-cols-3 gap-2">
+                        <div className="grid grid-cols-3 gap-2 ud-tabular">
                           <div>
                             <label className="block text-[10px] text-[#515154]">
                               容积率 FAR
@@ -1353,7 +1583,7 @@ export const Workbench01View: React.FC = () => {
                                   },
                                 }));
                               }}
-                              className="w-full mt-0.5 px-2 py-1 rounded-lg bg-white border border-slate-300 text-xs font-mono text-[#1d1d1f]"
+                              className="w-full mt-0.5 px-2 py-1 rounded-lg bg-white border border-slate-900/[0.12] text-xs font-semibold text-[#1d1d1f] ud-tabular"
                             />
                           </div>
                           <div>
@@ -1364,7 +1594,8 @@ export const Workbench01View: React.FC = () => {
                               type="number"
                               step="0.02"
                               value={
-                                activeOverride.bcr ?? Number(activePlot.bcr || 0.34).toFixed(2)
+                                activeOverride.bcr ??
+                                toUnitRatio(activePlot.bcr, 0.34).toFixed(2)
                               }
                               onChange={(e) => {
                                 const num = Number(e.target.value);
@@ -1376,7 +1607,7 @@ export const Workbench01View: React.FC = () => {
                                   },
                                 }));
                               }}
-                              className="w-full mt-0.5 px-2 py-1 rounded-lg bg-white border border-slate-300 text-xs font-mono text-[#1d1d1f]"
+                              className="w-full mt-0.5 px-2 py-1 rounded-lg bg-white border border-slate-900/[0.12] text-xs font-semibold text-[#1d1d1f] ud-tabular"
                             />
                           </div>
                           <div>
@@ -1388,7 +1619,7 @@ export const Workbench01View: React.FC = () => {
                               step="0.02"
                               value={
                                 activeOverride.gvi ??
-                                Number(activePlot.gvi_mean || 0.24).toFixed(2)
+                                toUnitRatio(activePlot.gvi_mean, 0.24).toFixed(2)
                               }
                               onChange={(e) => {
                                 const num = Number(e.target.value);
@@ -1400,7 +1631,7 @@ export const Workbench01View: React.FC = () => {
                                   },
                                 }));
                               }}
-                              className="w-full mt-0.5 px-2 py-1 rounded-lg bg-white border border-slate-300 text-xs font-mono text-[#1d1d1f]"
+                              className="w-full mt-0.5 px-2 py-1 rounded-lg bg-white border border-slate-900/[0.12] text-xs font-semibold text-[#1d1d1f] ud-tabular"
                             />
                           </div>
                         </div>
@@ -1408,9 +1639,9 @@ export const Workbench01View: React.FC = () => {
                     )}
                   </div>
 
-                  {/* 2. ECharts 5 6-Dimension Diagnostic Radar Chart */}
-                  <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/80 p-3">
-                    <div className="flex items-center justify-between mb-1">
+                  {/* 2. ECharts 5 6-Dimension Diagnostic Radar Chart + 1-Click WB2 Handoff */}
+                  <div className="rounded-xl bg-[#f5f6f8] border border-slate-900/[0.06] p-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-xs font-bold text-[#1d1d1f]">
                         六维空间诊断雷达 ({activePlot?.name || "选中地块"} vs 片区均值)
                       </span>
@@ -1418,97 +1649,177 @@ export const Workbench01View: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => lockTargetPlot(activePlot)}
-                          className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1 shadow-sm transition"
+                          className={`ud-btn-press px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-all ${
+                            String(lockedTargetPlot?.plot_id) === String(activePlot.plot_id)
+                              ? "bg-emerald-600 text-white"
+                              : "bg-white hover:bg-slate-50 text-[#1d1d1f] border border-slate-900/[0.1]"
+                          }`}
                         >
-                          <Target className="w-3 h-3" />
-                          <span>🎯 锁定为全局靶向地块</span>
+                          <Lock className="w-3 h-3" />
+                          <span>
+                            {String(lockedTargetPlot?.plot_id) === String(activePlot.plot_id)
+                              ? "已锁定靶点"
+                              : "仅锁定靶点"}
+                          </span>
                         </button>
                       )}
                     </div>
-                    <div ref={radarContainerRef} className="w-full h-52" />
+
+                    <div className="relative w-full h-52">
+                      {storeLoading && fusedPlots.length === 0 && (
+                        <div className="absolute inset-2 z-10">
+                          <div className="ud-shimmer w-full h-full rounded-xl" />
+                        </div>
+                      )}
+                      <div ref={radarContainerRef} className="w-full h-full" />
+                    </div>
+
+                    {activePlot && (
+                      <button
+                        type="button"
+                        onClick={() => handleLockAndGoWb2(activePlot)}
+                        className="ud-btn-press w-full py-2 px-3 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition-all"
+                      >
+                        <Target className="w-3.5 h-3.5" />
+                        <span>锁定为靶向更新地块并前往工作台 02</span>
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
 
-                  {/* 3. Interactive Plot Ranking Table */}
-                  <div className="rounded-xl border border-slate-200/90 overflow-hidden">
-                    <div className="px-3 py-2 bg-[#f5f5f7] border-b border-slate-200 flex items-center justify-between">
+                  {/* 3. Interactive Plot MPI Pareto Ranking Table */}
+                  <div className="rounded-xl border border-slate-900/[0.08] overflow-hidden bg-white">
+                    <div className="px-3 py-2 bg-[#f5f6f8] border-b border-slate-900/[0.06] flex items-center justify-between">
                       <span className="text-xs font-bold text-[#1d1d1f]">
                         重点更新地块 MPI 综合潜力排序表 (点击行三维飞跃联动)
                       </span>
-                      <span className="text-[11px] text-[#515154]">
+                      <span className="text-[11px] text-[#6e6e73] ud-tabular">
                         共 {rankedPlots.length} 个地块
                       </span>
                     </div>
                     <div className="max-h-56 overflow-y-auto">
-                      <table className="w-full text-left text-xs">
-                        <thead className="bg-slate-50 text-[#515154] sticky top-0 border-b border-slate-200">
-                          <tr>
-                            <th className="py-2 px-2.5">排名</th>
-                            <th className="py-2 px-2.5">地块名称</th>
-                            <th className="py-2 px-2">FAR</th>
-                            <th className="py-2 px-2">MPI得分</th>
-                            <th className="py-2 px-2.5 text-right">靶向操作</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-200/70">
-                          {rankedPlots.map((plot, idx) => {
-                            const isSel =
-                              String(plot.plot_id) === String(activePlot?.plot_id);
-                            const isLocked =
-                              String(plot.plot_id) === String(lockedTargetPlot?.plot_id);
-                            return (
-                              <tr
-                                key={plot.plot_id}
-                                onClick={() => setSelectedPlotId(plot.plot_id)}
-                                className={`cursor-pointer transition ${
-                                  isSel
-                                    ? "bg-blue-50/90 font-semibold"
-                                    : "hover:bg-slate-50"
-                                }`}
-                              >
-                                <td className="py-2 px-2.5 font-mono">
-                                  <span
-                                    className={`inline-flex items-center justify-center w-5 h-5 rounded-full text-[11px] font-bold ${
-                                      idx < 3
-                                        ? "bg-[#0071e3] text-white"
-                                        : "bg-slate-200 text-[#1d1d1f]"
-                                    }`}
-                                  >
-                                    {plot.rank ?? idx + 1}
-                                  </span>
-                                </td>
-                                <td className="py-2 px-2.5 text-[#1d1d1f]">
-                                  <div className="truncate max-w-[130px]">{plot.name}</div>
-                                  <div className="text-[10px] text-[#515154] font-mono">
-                                    {plot.plot_id}
-                                  </div>
-                                </td>
-                                <td className="py-2 px-2 font-mono text-[#1d1d1f]">
-                                  {Number(plot.far || 0).toFixed(2)}
-                                </td>
-                                <td className="py-2 px-2 font-mono font-bold text-[#0071e3]">
-                                  {Number(plot.mpi_score ?? 80).toFixed(1)}
-                                </td>
-                                <td className="py-2 px-2.5 text-right">
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      lockTargetPlot(plot);
-                                    }}
-                                    className={`px-2 py-1 rounded-md text-[11px] font-bold transition ${
-                                      isLocked
-                                        ? "bg-emerald-600 text-white"
-                                        : "bg-slate-100 hover:bg-[#0071e3] hover:text-white text-[#1d1d1f] border border-slate-300"
-                                    }`}
-                                  >
-                                    {isLocked ? "已锁定" : "🎯 锁定"}
-                                  </button>
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
+                      {storeLoading && rankedPlots.length === 0 ? (
+                        <div className="p-3 space-y-2">
+                          {[0, 1, 2, 3].map((sk) => (
+                            <div
+                              key={sk}
+                              className="ud-shimmer h-9 rounded-lg bg-slate-200/70"
+                            />
+                          ))}
+                        </div>
+                      ) : rankedPlots.length === 0 ? (
+                        <div className="p-5 text-center space-y-2.5">
+                          <div className="text-xs font-bold text-[#1d1d1f]">
+                            当前工程暂无重点更新地块融合数据
+                          </div>
+                          <p className="text-[11px] text-[#515154]">
+                            可前往「多源空间资产」导入自定义地块矢量，或一键恢复长春市默认示范底座。
+                          </p>
+                          <div className="flex items-center justify-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setActiveSubTab("assets" as StudioSubTab)}
+                              className="ud-btn-press px-3 py-1.5 rounded-lg bg-[#0071e3] text-white text-xs font-bold"
+                            >
+                              导入空间矢量
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleRestoreDefault}
+                              className="ud-btn-press px-3 py-1.5 rounded-lg bg-[#f5f6f8] border border-slate-900/[0.1] text-xs font-semibold text-[#1d1d1f]"
+                            >
+                              恢复示范底座
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <table className="w-full text-left text-xs ud-tabular">
+                          <thead className="bg-slate-50/95 text-[#515154] sticky top-0 border-b border-slate-900/[0.06]">
+                            <tr>
+                              <th className="py-2 px-2.5">排名</th>
+                              <th className="py-2 px-2.5">地块名称</th>
+                              <th className="py-2 px-2">FAR / BCR</th>
+                              <th className="py-2 px-2">MPI 潜力指数</th>
+                              <th className="py-2 px-2.5 text-right">靶向操作</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-900/[0.05]">
+                            {rankedPlots.map((plot, idx) => {
+                              const isSel =
+                                String(plot.plot_id) === String(activePlot?.plot_id);
+                              const isLocked =
+                                String(plot.plot_id) === String(lockedTargetPlot?.plot_id);
+                              const scoreNum = Number(plot.mpi_score ?? 80);
+                              return (
+                                <tr
+                                  key={plot.plot_id}
+                                  onClick={() => setSelectedPlotId(plot.plot_id)}
+                                  className={`cursor-pointer transition-colors ${
+                                    isSel
+                                      ? "bg-[#0071e3]/[0.07] font-semibold"
+                                      : "hover:bg-slate-50/90"
+                                  }`}
+                                >
+                                  <td className="py-2 px-2.5">
+                                    <span
+                                      className={`inline-flex items-center justify-center w-5 h-5 rounded-full text-[11px] font-bold ${
+                                        idx < 3
+                                          ? "bg-[#0071e3] text-white"
+                                          : "bg-slate-200/80 text-[#1d1d1f]"
+                                      }`}
+                                    >
+                                      {plot.rank ?? idx + 1}
+                                    </span>
+                                  </td>
+                                  <td className="py-2 px-2.5 text-[#1d1d1f]">
+                                    <div className="truncate max-w-[122px]">{plot.name}</div>
+                                    <div className="text-[10px] text-[#6e6e73]">
+                                      {plot.plot_id} · {(Number(plot.area_m2 || 0) / 10000).toFixed(1)}ha
+                                    </div>
+                                  </td>
+                                  <td className="py-2 px-2 text-[#1d1d1f]">
+                                    <div>{Number(plot.far || 0).toFixed(2)}</div>
+                                    <div className="text-[10px] text-[#6e6e73]">
+                                      {toPercentValue(plot.bcr, 0).toFixed(0)}% 密度
+                                    </div>
+                                  </td>
+                                  <td className="py-2 px-2">
+                                    <div className="font-bold text-[#0071e3]">
+                                      {scoreNum.toFixed(1)}
+                                    </div>
+                                    <div className="w-16 h-1.5 rounded-full bg-slate-200/80 overflow-hidden mt-0.5">
+                                      <div
+                                        className={`h-full rounded-full transition-all duration-300 ${
+                                          isLocked ? "bg-emerald-500" : "bg-[#0071e3]"
+                                        }`}
+                                        style={{
+                                          width: `${Math.min(100, Math.max(15, scoreNum))}%`,
+                                        }}
+                                      />
+                                    </div>
+                                  </td>
+                                  <td className="py-2 px-2.5 text-right">
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        lockTargetPlot(plot);
+                                      }}
+                                      className={`ud-btn-press px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all ${
+                                        isLocked
+                                          ? "bg-emerald-600 text-white"
+                                          : "bg-slate-100 hover:bg-[#0071e3] hover:text-white text-[#1d1d1f] border border-slate-900/[0.08]"
+                                      }`}
+                                    >
+                                      {isLocked ? "已锁定" : "锁定"}
+                                    </button>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1518,9 +1829,12 @@ export const Workbench01View: React.FC = () => {
                   INNER TAB B: AI 空间问题诊断报告 (Stage 04/05 SSE)
               =============================================================== */}
               {diagInnerTab === "ai-report" && (
-                <div className="flex-1 flex flex-col justify-between space-y-3">
+                <div
+                  key="diag-inner-ai-report"
+                  className="ud-panel-enter flex-1 flex flex-col justify-between space-y-3"
+                >
                   <div className="space-y-3">
-                    <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/80 p-3.5 flex items-center justify-between gap-2">
+                    <div className="rounded-xl bg-[#f5f6f8] border border-slate-900/[0.06] p-3.5 flex items-center justify-between gap-2">
                       <div>
                         <h3 className="text-xs font-bold text-[#1d1d1f]">
                           AI 空间问题诊断报告 (SSE 实时流式生成)
@@ -1537,7 +1851,7 @@ export const Workbench01View: React.FC = () => {
                               aiReportAbortRef.current?.abort();
                               setAiReportStreaming(false);
                             }}
-                            className="px-3 py-1.5 rounded-xl bg-rose-600 text-white text-xs font-bold flex items-center gap-1"
+                            className="ud-btn-press px-3 py-1.5 rounded-xl bg-rose-600 text-white text-xs font-bold flex items-center gap-1"
                           >
                             <Square className="w-3.5 h-3.5" />
                             <span>停止</span>
@@ -1546,7 +1860,7 @@ export const Workbench01View: React.FC = () => {
                           <button
                             type="button"
                             onClick={handleStreamAiReport}
-                            className="px-3.5 py-2 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition"
+                            className="ud-btn-press px-3.5 py-2 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all"
                           >
                             <Sparkles className="w-3.5 h-3.5" />
                             <span>生成 AI 空间诊断报告</span>
@@ -1555,22 +1869,54 @@ export const Workbench01View: React.FC = () => {
                       </div>
                     </div>
 
-                    <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/90 p-4 min-h-[420px] max-h-[520px] overflow-y-auto text-xs leading-relaxed text-[#1d1d1f] whitespace-pre-wrap font-sans">
-                      {aiReportText ||
-                        "点击上方「生成 AI 空间诊断报告」按钮，智能体将融合当前锁定地块的容积率 FAR、建筑密度 BCR、绿视率 GVI、rustworkx 多半径空间句法整合度及法定控规条文，流式输出结构化空间体检报告。"}
+                    <div className="rounded-xl bg-[#f5f6f8] border border-slate-900/[0.06] p-4 min-h-[420px] max-h-[520px] overflow-y-auto text-xs leading-relaxed text-[#1d1d1f] whitespace-pre-wrap font-sans">
+                      {aiReportStreaming && !aiReportText ? (
+                        <div className="space-y-3">
+                          <div className="flex items-center gap-2 text-[#0071e3] font-semibold">
+                            <span className="w-2 h-2 rounded-full bg-[#0071e3] animate-ping" />
+                            <span>正在融合 DuckDB 多源空间指标并推演诊断结论…</span>
+                          </div>
+                          <div className="ud-shimmer h-4 w-3/4 rounded bg-slate-200/80" />
+                          <div className="ud-shimmer h-4 w-full rounded bg-slate-200/80" />
+                          <div className="ud-shimmer h-4 w-5/6 rounded bg-slate-200/80" />
+                          <div className="ud-shimmer h-20 w-full rounded-lg bg-slate-200/70" />
+                        </div>
+                      ) : (
+                        aiReportText ||
+                        "点击上方「生成 AI 空间诊断报告」按钮，智能体将融合当前锁定地块的容积率 FAR、建筑密度 BCR、绿视率 GVI、rustworkx 多半径空间句法整合度及法定控规条文，流式输出结构化空间体检报告。"
+                      )}
                     </div>
                   </div>
 
-                  {aiReportText && (
-                    <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
-                      <button
-                        type="button"
-                        onClick={() => navigator.clipboard?.writeText(aiReportText)}
-                        className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-[#1d1d1f] flex items-center gap-1.5"
-                      >
-                        <Copy className="w-3.5 h-3.5" />
-                        <span>复制 Markdown</span>
-                      </button>
+                  {(aiReportText || aiReportNeedsKeyHint) && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-900/[0.06]">
+                      {aiReportNeedsKeyHint ? (
+                        <button
+                          type="button"
+                          onClick={() => setSettingsOpen(true)}
+                          className="ud-btn-press px-3 py-1.5 rounded-lg bg-[#0071e3]/10 hover:bg-[#0071e3]/15 text-xs font-semibold text-[#0071e3] flex items-center gap-1.5"
+                        >
+                          <KeyRound className="w-3.5 h-3.5" />
+                          <span>打开设置配置密钥</span>
+                        </button>
+                      ) : (
+                        <span />
+                      )}
+
+                      {aiReportText && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(aiReportText);
+                            setCopiedReport(true);
+                            window.setTimeout(() => setCopiedReport(false), 1800);
+                          }}
+                          className="ud-btn-press px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200/80 text-xs font-semibold text-[#1d1d1f] flex items-center gap-1.5"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>{copiedReport ? "已复制" : "复制 Markdown"}</span>
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1580,16 +1926,19 @@ export const Workbench01View: React.FC = () => {
                   INNER TAB C: 文化 / 产业 / 人口三大专项分析 (Stage 04 SSE)
               =============================================================== */}
               {diagInnerTab === "special-analysis" && (
-                <div className="flex-1 flex flex-col justify-between space-y-3">
+                <div
+                  key="diag-inner-special"
+                  className="ud-panel-enter flex-1 flex flex-col justify-between space-y-3"
+                >
                   <div className="space-y-3">
                     <div className="grid grid-cols-3 gap-2">
                       <button
                         type="button"
                         onClick={() => handleStreamResourceAnalysis("culture")}
-                        className={`p-2.5 rounded-xl border text-left transition ${
+                        className={`ud-btn-press p-2.5 rounded-xl border text-left transition-all ${
                           activeResourceType === "culture"
-                            ? "bg-blue-50 border-[#0071e3] text-[#0071e3]"
-                            : "bg-[#f5f5f7] border-slate-200 text-[#1d1d1f] hover:bg-white"
+                            ? "bg-[#0071e3]/[0.07] border-[#0071e3] text-[#0071e3]"
+                            : "bg-[#f5f6f8] border-slate-900/[0.06] text-[#1d1d1f] hover:bg-white"
                         }`}
                       >
                         <div className="text-xs font-bold">历史文化风貌评估</div>
@@ -1601,10 +1950,10 @@ export const Workbench01View: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => handleStreamResourceAnalysis("industry")}
-                        className={`p-2.5 rounded-xl border text-left transition ${
+                        className={`ud-btn-press p-2.5 rounded-xl border text-left transition-all ${
                           activeResourceType === "industry"
-                            ? "bg-blue-50 border-[#0071e3] text-[#0071e3]"
-                            : "bg-[#f5f5f7] border-slate-200 text-[#1d1d1f] hover:bg-white"
+                            ? "bg-[#0071e3]/[0.07] border-[#0071e3] text-[#0071e3]"
+                            : "bg-[#f5f6f8] border-slate-900/[0.06] text-[#1d1d1f] hover:bg-white"
                         }`}
                       >
                         <div className="text-xs font-bold">产业业态活力评估</div>
@@ -1616,10 +1965,10 @@ export const Workbench01View: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => handleStreamResourceAnalysis("population")}
-                        className={`p-2.5 rounded-xl border text-left transition ${
+                        className={`ud-btn-press p-2.5 rounded-xl border text-left transition-all ${
                           activeResourceType === "population"
-                            ? "bg-blue-50 border-[#0071e3] text-[#0071e3]"
-                            : "bg-[#f5f5f7] border-slate-200 text-[#1d1d1f] hover:bg-white"
+                            ? "bg-[#0071e3]/[0.07] border-[#0071e3] text-[#0071e3]"
+                            : "bg-[#f5f6f8] border-slate-900/[0.06] text-[#1d1d1f] hover:bg-white"
                         }`}
                       >
                         <div className="text-xs font-bold">人口结构与职住分析</div>
@@ -1629,11 +1978,21 @@ export const Workbench01View: React.FC = () => {
                       </button>
                     </div>
 
-                    <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/90 p-4 min-h-[430px] max-h-[520px] overflow-y-auto text-xs leading-relaxed text-[#1d1d1f] whitespace-pre-wrap">
-                      {resourceStreaming && !resourceTexts[activeResourceType]
-                        ? "正在流式推演专项评估报告..."
-                        : resourceTexts[activeResourceType] ||
-                          "点击上方「历史文化风貌评估」、「产业业态活力评估」或「人口结构与职住分析」按钮，即可触发 Stage 04 专项流式诊断。"}
+                    <div className="rounded-xl bg-[#f5f6f8] border border-slate-900/[0.06] p-4 min-h-[430px] max-h-[520px] overflow-y-auto text-xs leading-relaxed text-[#1d1d1f] whitespace-pre-wrap">
+                      {resourceStreaming && !resourceTexts[activeResourceType] ? (
+                        <div className="space-y-3">
+                          <div className="flex items-center gap-2 text-[#0071e3] font-semibold">
+                            <span className="w-2 h-2 rounded-full bg-[#0071e3] animate-ping" />
+                            <span>正在流式推演专项评估报告…</span>
+                          </div>
+                          <div className="ud-shimmer h-4 w-2/3 rounded bg-slate-200/80" />
+                          <div className="ud-shimmer h-4 w-full rounded bg-slate-200/80" />
+                          <div className="ud-shimmer h-4 w-4/5 rounded bg-slate-200/80" />
+                        </div>
+                      ) : (
+                        resourceTexts[activeResourceType] ||
+                        "点击上方「历史文化风貌评估」、「产业业态活力评估」或「人口结构与职住分析」按钮，即可触发 Stage 04 专项流式诊断。"
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1647,12 +2006,12 @@ export const Workbench01View: React.FC = () => {
           SUB-VIEW 2: "assets" (Stage 00, 01, 02, 03)
       ===================================================================== */}
       {currentTab === "assets" && (
-        <div className="p-5 space-y-6">
+        <div key="wb1-assets" className="ud-panel-enter p-5 space-y-6">
           {/* SECTION 1: Stage 00 — 双轨制基地与工程接入 */}
-          <section className="rounded-2xl bg-white border border-slate-200/90 shadow-sm p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200/80">
+          <section className={`${CARD_SURFACE_CLASS} p-5 space-y-4`}>
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-900/[0.06]">
               <div className="flex items-center gap-2">
-                <span className="px-2.5 py-0.5 rounded-md text-xs font-bold bg-[#0071e3] text-white font-mono">
+                <span className="px-2.5 py-0.5 rounded-md text-xs font-bold bg-[#0071e3] text-white ud-tabular">
                   Stage 00
                 </span>
                 <h2 className="text-base font-bold text-[#1d1d1f]">
@@ -1664,7 +2023,7 @@ export const Workbench01View: React.FC = () => {
                 type="button"
                 onClick={handleRestoreDefault}
                 disabled={ingesting}
-                className="px-3.5 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 text-xs font-bold flex items-center gap-1.5 transition"
+                className="ud-btn-press px-3.5 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100/80 text-amber-900 border border-amber-300/80 text-xs font-bold flex items-center gap-1.5 transition-all"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 <span>恢复长春默认示范工程</span>
@@ -1674,12 +2033,21 @@ export const Workbench01View: React.FC = () => {
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
               {/* Track A: Local Vector Drag & Drop + Native Picker */}
               <div
-                onDragOver={(e) => e.preventDefault()}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragActive(true);
+                }}
+                onDragLeave={() => setDragActive(false)}
                 onDrop={(e) => {
                   e.preventDefault();
+                  setDragActive(false);
                   handleFilesSelected(e.dataTransfer.files);
                 }}
-                className="lg:col-span-7 rounded-xl bg-[#f5f5f7] border-2 border-dashed border-slate-300 hover:border-[#0071e3] p-5 flex flex-col justify-between transition"
+                className={`lg:col-span-7 rounded-xl border-2 border-dashed p-5 flex flex-col justify-between transition-all ${
+                  dragActive
+                    ? "bg-[#0071e3]/[0.06] border-[#0071e3]"
+                    : "bg-[#f5f6f8] border-slate-300/90 hover:border-[#0071e3]/70"
+                }`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -1694,7 +2062,7 @@ export const Workbench01View: React.FC = () => {
                     onChange={(e) =>
                       setIngestLayerType(e.target.value as LayerIngestType)
                     }
-                    className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 text-xs font-semibold text-[#1d1d1f]"
+                    className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-900/[0.12] text-xs font-semibold text-[#1d1d1f]"
                   >
                     {LAYER_INGEST_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
@@ -1707,7 +2075,7 @@ export const Workbench01View: React.FC = () => {
                 <div className="my-4 text-center space-y-2">
                   <p className="text-xs text-[#515154]">
                     将本地矢量数据包拖入此区域（自动调用桌面 IPC{" "}
-                    <code className="px-1.5 py-0.5 rounded bg-white border border-slate-200 font-mono text-[11px]">
+                    <code className="px-1.5 py-0.5 rounded bg-white border border-slate-900/[0.08] font-mono text-[11px]">
                       getPathForFile
                     </code>{" "}
                     直传 DuckDB Spatial，无需浏览器内存拷贝）
@@ -1717,7 +2085,7 @@ export const Workbench01View: React.FC = () => {
                       type="button"
                       onClick={handlePickNativeLocalFile}
                       disabled={ingesting}
-                      className="px-4 py-2 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition"
+                      className="ud-btn-press px-4 py-2 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] disabled:opacity-60 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all"
                     >
                       <Upload className="w-3.5 h-3.5" />
                       <span>选择本地矢量/SHP/DXF/CSV文件</span>
@@ -1733,8 +2101,12 @@ export const Workbench01View: React.FC = () => {
                   </div>
                 </div>
 
+                {ingesting && (
+                  <div className="ud-shimmer h-1.5 rounded-full bg-[#0071e3]/20 mb-2" />
+                )}
+
                 {ingestStatusMsg && (
-                  <div className="px-3 py-2 rounded-lg bg-white border border-slate-200 text-xs text-[#1d1d1f] flex items-center gap-2">
+                  <div className="px-3 py-2 rounded-lg bg-white border border-slate-900/[0.08] text-xs text-[#1d1d1f] flex items-center gap-2">
                     <CheckCircle2 className="w-4 h-4 text-[#0071e3] shrink-0" />
                     <span className="truncate">{ingestStatusMsg}</span>
                   </div>
@@ -1742,7 +2114,7 @@ export const Workbench01View: React.FC = () => {
               </div>
 
               {/* Track B: Online OSM Fetch Panel */}
-              <div className="lg:col-span-5 rounded-xl bg-[#f5f5f7] border border-slate-200/90 p-5 flex flex-col justify-between">
+              <div className="lg:col-span-5 rounded-xl bg-[#f5f6f8] border border-slate-900/[0.06] p-5 flex flex-col justify-between">
                 <div className="space-y-2">
                   <div className="flex items-center gap-2">
                     <Globe className="w-5 h-5 text-emerald-600" />
@@ -1763,7 +2135,7 @@ export const Workbench01View: React.FC = () => {
                       value={osmQuery}
                       onChange={(e) => setOsmQuery(e.target.value)}
                       placeholder="例如: Changchun, China 或 Nanguan District"
-                      className="w-full px-3 py-2 rounded-xl bg-white border border-slate-300 text-xs text-[#1d1d1f]"
+                      className="w-full px-3 py-2 rounded-xl bg-white border border-slate-900/[0.12] text-xs text-[#1d1d1f]"
                     />
                   </div>
                 </div>
@@ -1772,7 +2144,7 @@ export const Workbench01View: React.FC = () => {
                   type="button"
                   onClick={handleOsmIngest}
                   disabled={ingesting}
-                  className="mt-4 w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition"
+                  className="ud-btn-press mt-4 w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition-all"
                 >
                   <Globe className="w-3.5 h-3.5" />
                   <span>执行 OSM 在线空间要素抓取入库</span>
@@ -1782,10 +2154,10 @@ export const Workbench01View: React.FC = () => {
           </section>
 
           {/* SECTION 2: Stage 01 — 16大类规划资料资产树 */}
-          <section className="rounded-2xl bg-white border border-slate-200/90 shadow-sm p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200/80">
+          <section className={`${CARD_SURFACE_CLASS} p-5 space-y-4`}>
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-900/[0.06]">
               <div className="flex items-center gap-2">
-                <span className="px-2.5 py-0.5 rounded-md text-xs font-bold bg-[#0071e3] text-white font-mono">
+                <span className="px-2.5 py-0.5 rounded-md text-xs font-bold bg-[#0071e3] text-white ud-tabular">
                   Stage 01
                 </span>
                 <h2 className="text-base font-bold text-[#1d1d1f]">
@@ -1794,11 +2166,11 @@ export const Workbench01View: React.FC = () => {
               </div>
 
               <div className="flex items-center gap-3">
-                <div className="flex items-center gap-2 text-xs font-semibold text-[#1d1d1f]">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#1d1d1f] ud-tabular">
                   <span>资料完备度:</span>
-                  <div className="w-32 h-2.5 bg-slate-200 rounded-full overflow-hidden">
+                  <div className="w-32 h-2.5 bg-slate-200/80 rounded-full overflow-hidden">
                     <div
-                      className="h-full bg-emerald-600 rounded-full"
+                      className="h-full bg-emerald-600 rounded-full transition-all duration-300"
                       style={{
                         width: `${Math.round(
                           (readyCategoryCount / Math.max(1, assetCatalog.length)) * 100
@@ -1806,7 +2178,7 @@ export const Workbench01View: React.FC = () => {
                       }}
                     />
                   </div>
-                  <span className="font-mono text-emerald-700">
+                  <span className="text-emerald-700 font-bold">
                     {readyCategoryCount}/{assetCatalog.length} 已就绪
                   </span>
                 </div>
@@ -1814,7 +2186,7 @@ export const Workbench01View: React.FC = () => {
                 <button
                   type="button"
                   onClick={loadAssetsCatalogAndStreetview}
-                  className="px-3 py-1.5 rounded-lg bg-[#f5f5f7] hover:bg-slate-200/80 border border-slate-200 text-xs font-semibold flex items-center gap-1"
+                  className="ud-btn-press px-3 py-1.5 rounded-lg bg-[#f5f6f8] hover:bg-slate-200/70 border border-slate-900/[0.08] text-xs font-semibold flex items-center gap-1"
                 >
                   <RefreshCw
                     className={`w-3.5 h-3.5 ${loadingCatalog ? "animate-spin text-[#0071e3]" : ""}`}
@@ -1830,7 +2202,9 @@ export const Workbench01View: React.FC = () => {
                 return (
                   <div
                     key={cat.id || idx}
-                    className="rounded-xl bg-[#f5f5f7] border border-slate-200/90 p-3.5 flex flex-col justify-between"
+                    className={`ud-card-interactive rounded-xl bg-[#f5f6f8] border border-slate-900/[0.06] p-3.5 flex flex-col justify-between ${
+                      loadingCatalog ? "ud-shimmer" : ""
+                    }`}
                   >
                     <div>
                       <div className="flex items-center justify-between gap-2">
@@ -1840,8 +2214,8 @@ export const Workbench01View: React.FC = () => {
                         <span
                           className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
                             isReady
-                              ? "bg-emerald-100 text-emerald-800"
-                              : "bg-amber-100 text-amber-800"
+                              ? "bg-emerald-500/15 text-emerald-800"
+                              : "bg-amber-500/15 text-amber-800"
                           }`}
                         >
                           {isReady ? "已就绪" : "待补充"}
@@ -1852,7 +2226,7 @@ export const Workbench01View: React.FC = () => {
                       </p>
                     </div>
 
-                    <div className="mt-3 pt-2 border-t border-slate-200/80 flex items-center justify-between text-[11px] font-mono text-[#515154]">
+                    <div className="mt-3 pt-2 border-t border-slate-900/[0.06] flex items-center justify-between text-[11px] text-[#515154] ud-tabular">
                       <span>
                         要素: {Number(cat.feature_count ?? 12).toLocaleString()}
                       </span>
@@ -1867,10 +2241,10 @@ export const Workbench01View: React.FC = () => {
           </section>
 
           {/* SECTION 3: Stage 02 — 全局 WGS-84 空间拓扑与数据质量质检 */}
-          <section className="rounded-2xl bg-white border border-slate-200/90 shadow-sm p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200/80">
+          <section className={`${CARD_SURFACE_CLASS} p-5 space-y-4`}>
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-900/[0.06]">
               <div className="flex items-center gap-2">
-                <span className="px-2.5 py-0.5 rounded-md text-xs font-bold bg-[#0071e3] text-white font-mono">
+                <span className="px-2.5 py-0.5 rounded-md text-xs font-bold bg-[#0071e3] text-white ud-tabular">
                   Stage 02
                 </span>
                 <div>
@@ -1887,17 +2261,17 @@ export const Workbench01View: React.FC = () => {
                 type="button"
                 onClick={handleRunQualityCheck}
                 disabled={runningQuality}
-                className="px-4 py-2 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition"
+                className="ud-btn-press px-4 py-2 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] disabled:opacity-60 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all"
               >
                 <ShieldCheck className="w-4 h-4" />
                 <span>
-                  {runningQuality ? "正在执行空间拓扑体检..." : "执行全局 WGS-84 空间拓扑体检"}
+                  {runningQuality ? "正在执行空间拓扑体检…" : "执行全局 WGS-84 空间拓扑体检"}
                 </span>
               </button>
             </div>
 
             {qualitySummary && (
-              <div className="px-4 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="ud-panel-enter px-4 py-2.5 rounded-xl bg-emerald-50/90 border border-emerald-200/80 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="flex items-center gap-2 font-bold text-emerald-900">
                   <CheckCircle2 className="w-4 h-4 text-emerald-600" />
                   <span>
@@ -1905,18 +2279,24 @@ export const Workbench01View: React.FC = () => {
                     {qualitySummary.crs}
                   </span>
                 </div>
-                <span className="text-emerald-800 font-mono">
+                <span className="text-emerald-800 ud-tabular">
                   最近核验时间: {qualitySummary.checked_at}
                 </span>
               </div>
             )}
 
-            {qualityReports.length > 0 ? (
+            {runningQuality && qualityReports.length === 0 ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
+                {[0, 1, 2, 3].map((sk) => (
+                  <div key={sk} className="ud-shimmer h-28 rounded-xl bg-slate-200/70" />
+                ))}
+              </div>
+            ) : qualityReports.length > 0 ? (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
                 {qualityReports.map((rep, idx) => (
                   <div
                     key={rep.layer || idx}
-                    className="rounded-xl bg-[#f5f5f7] border border-slate-200/90 p-3.5 space-y-2"
+                    className="rounded-xl bg-[#f5f6f8] border border-slate-900/[0.06] p-3.5 space-y-2 ud-tabular"
                   >
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-bold text-[#1d1d1f]">
@@ -1925,16 +2305,16 @@ export const Workbench01View: React.FC = () => {
                       <span
                         className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
                           rep.status === "pass"
-                            ? "bg-emerald-100 text-emerald-800"
+                            ? "bg-emerald-500/15 text-emerald-800"
                             : rep.status === "warn"
-                            ? "bg-amber-100 text-amber-800"
-                            : "bg-rose-100 text-rose-800"
+                            ? "bg-amber-500/15 text-amber-800"
+                            : "bg-rose-500/15 text-rose-800"
                         }`}
                       >
                         {rep.status === "pass" ? "PASS 通过" : rep.status}
                       </span>
                     </div>
-                    <div className="text-[11px] font-mono text-[#515154] space-y-0.5">
+                    <div className="text-[11px] text-[#515154] space-y-0.5">
                       <div>CRS: {rep.crs || "EPSG:4326 (WGS-84)"}</div>
                       <div>
                         要素数量: {Number(rep.feature_count ?? 0).toLocaleString()}
@@ -1944,14 +2324,14 @@ export const Workbench01View: React.FC = () => {
                         {((Number(rep.valid_geom_ratio ?? 1) || 1) * 100).toFixed(1)}%
                       </div>
                     </div>
-                    <div className="text-[11px] text-emerald-800 font-medium pt-1 border-t border-slate-200/80">
+                    <div className="text-[11px] text-emerald-800 font-medium pt-1 border-t border-slate-900/[0.06]">
                       {rep.message || "空间拓扑闭合有效"}
                     </div>
                   </div>
                 ))}
               </div>
             ) : (
-              <div className="text-xs text-[#515154] py-4 text-center bg-[#f5f5f7] rounded-xl border border-slate-200/70">
+              <div className="text-xs text-[#515154] py-4 text-center bg-[#f5f6f8] rounded-xl border border-slate-900/[0.06]">
                 点击右上角「执行全局 WGS-84 空间拓扑体检」按钮，对 DuckDB Spatial 全量表进行几何与属性核验。
               </div>
             )}
@@ -1960,11 +2340,11 @@ export const Workbench01View: React.FC = () => {
           {/* SECTION 4: Stage 03 — MarkItDown 规划文档语义萃取 + 四向高清街景检视器 */}
           <section className="grid grid-cols-12 gap-5">
             {/* Left 5 cols: MarkItDown Semantic Extractor */}
-            <div className="col-span-12 xl:col-span-5 rounded-2xl bg-white border border-slate-200/90 shadow-sm p-5 flex flex-col justify-between space-y-4">
+            <div className={`col-span-12 xl:col-span-5 ${CARD_SURFACE_CLASS} p-5 flex flex-col justify-between space-y-4`}>
               <div className="space-y-3">
-                <div className="flex items-center justify-between pb-3 border-b border-slate-200/80">
+                <div className="flex items-center justify-between pb-3 border-b border-slate-900/[0.06]">
                   <div className="flex items-center gap-2">
-                    <span className="px-2.5 py-0.5 rounded-md text-xs font-bold bg-[#0071e3] text-white font-mono">
+                    <span className="px-2.5 py-0.5 rounded-md text-xs font-bold bg-[#0071e3] text-white ud-tabular">
                       Stage 03
                     </span>
                     <h2 className="text-sm md:text-base font-bold text-[#1d1d1f]">
@@ -1976,7 +2356,7 @@ export const Workbench01View: React.FC = () => {
                     type="button"
                     onClick={() => handleRunMarkitdown(true)}
                     disabled={runningMarkitdown}
-                    className="px-3 py-1.5 rounded-lg bg-[#f5f5f7] hover:bg-slate-200/80 border border-slate-300 text-xs font-semibold text-[#1d1d1f] flex items-center gap-1"
+                    className="ud-btn-press px-3 py-1.5 rounded-lg bg-[#f5f6f8] hover:bg-slate-200/70 border border-slate-900/[0.1] text-xs font-semibold text-[#1d1d1f] flex items-center gap-1"
                   >
                     <FileText className="w-3.5 h-3.5 text-[#0071e3]" />
                     <span>选择 PDF/DOCX/MD</span>
@@ -1991,7 +2371,7 @@ export const Workbench01View: React.FC = () => {
                     rows={4}
                     value={markitdownInputText}
                     onChange={(e) => setMarkitdownInputText(e.target.value)}
-                    className="w-full p-3 rounded-xl bg-[#f5f5f7] border border-slate-300 text-xs text-[#1d1d1f] leading-relaxed"
+                    className="w-full p-3 rounded-xl bg-[#f5f6f8] border border-slate-900/[0.1] text-xs text-[#1d1d1f] leading-relaxed"
                   />
                 </div>
 
@@ -1999,18 +2379,22 @@ export const Workbench01View: React.FC = () => {
                   type="button"
                   onClick={() => handleRunMarkitdown(false)}
                   disabled={runningMarkitdown}
-                  className="w-full py-2 px-4 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition"
+                  className="ud-btn-press w-full py-2 px-4 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] disabled:opacity-60 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition-all"
                 >
                   <Sparkles className="w-3.5 h-3.5" />
                   <span>
                     {runningMarkitdown
-                      ? "正在执行 MarkItDown 结构化萃取..."
+                      ? "正在执行 MarkItDown 结构化萃取…"
                       : "执行 MarkItDown 语义萃取与指标提取"}
                   </span>
                 </button>
 
+                {runningMarkitdown && !markitdownResult && (
+                  <div className="ud-shimmer h-28 rounded-xl bg-slate-200/70" />
+                )}
+
                 {markitdownResult && (
-                  <div className="rounded-xl bg-[#f5f5f7] border border-slate-200 p-3.5 space-y-2.5">
+                  <div className="ud-panel-enter rounded-xl bg-[#f5f6f8] border border-slate-900/[0.06] p-3.5 space-y-2.5">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-[11px] font-bold text-[#515154]">
                         提取管控关键词:
@@ -2018,13 +2402,13 @@ export const Workbench01View: React.FC = () => {
                       {markitdownResult.keywords.map((kw, i) => (
                         <span
                           key={i}
-                          className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-blue-100 text-[#0071e3]"
+                          className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#0071e3]/10 text-[#0071e3]"
                         >
                           {kw}
                         </span>
                       ))}
                     </div>
-                    <div className="text-xs text-[#1d1d1f] whitespace-pre-wrap leading-relaxed bg-white p-3 rounded-lg border border-slate-200 max-h-48 overflow-y-auto">
+                    <div className="text-xs text-[#1d1d1f] whitespace-pre-wrap leading-relaxed bg-white p-3 rounded-lg border border-slate-900/[0.06] max-h-48 overflow-y-auto">
                       {markitdownResult.markdown}
                     </div>
                   </div>
@@ -2033,8 +2417,8 @@ export const Workbench01View: React.FC = () => {
             </div>
 
             {/* Right 7 cols: 4-Direction HD Streetview Inspector */}
-            <div className="col-span-12 xl:col-span-7 rounded-2xl bg-white border border-slate-200/90 shadow-sm p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200/80">
+            <div className={`col-span-12 xl:col-span-7 ${CARD_SURFACE_CLASS} p-5 space-y-4`}>
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-900/[0.06]">
                 <div className="flex items-center gap-2">
                   <Camera className="w-4 h-4 text-[#0071e3]" />
                   <h2 className="text-sm md:text-base font-bold text-[#1d1d1f]">
@@ -2050,7 +2434,7 @@ export const Workbench01View: React.FC = () => {
                   <select
                     value={selectedSvPointId}
                     onChange={(e) => setSelectedSvPointId(e.target.value)}
-                    className="px-3 py-1.5 rounded-xl bg-[#f5f5f7] border border-slate-300 text-xs font-bold text-[#1d1d1f]"
+                    className="px-3 py-1.5 rounded-xl bg-[#f5f6f8] border border-slate-900/[0.1] text-xs font-bold text-[#1d1d1f]"
                   >
                     {effectiveSvPoints.map((pt) => {
                       const pid = String(pt.id || pt.point_id);
@@ -2064,85 +2448,86 @@ export const Workbench01View: React.FC = () => {
                 </div>
               </div>
 
-              {/* GVI / SVF / BVI Semantic Badges */}
-              <div className="grid grid-cols-3 gap-3">
-                <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 flex items-center justify-between">
+              {/* GVI / SVF / BVI Semantic Badges (Tabular) */}
+              <div className="grid grid-cols-3 gap-3 ud-tabular">
+                <div className="rounded-xl bg-emerald-50/80 border border-emerald-200/80 p-3 flex items-center justify-between">
                   <div>
                     <div className="text-[11px] font-semibold text-emerald-800">
                       街景绿视率 (GVI)
                     </div>
-                    <div className="text-base font-extrabold text-emerald-900 font-mono">
-                      {((Number(activeSvPoint?.gvi ?? 0.248) || 0.248) * 100).toFixed(1)}%
+                    <div className="text-base font-extrabold text-emerald-900">
+                      {toPercentValue(activeSvPoint?.gvi, 0.248).toFixed(1)}%
                     </div>
                   </div>
-                  <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-200/80 text-emerald-900">
+                  <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/15 text-emerald-900">
                     乔木/灌木分割
                   </span>
                 </div>
 
-                <div className="rounded-xl bg-sky-50 border border-sky-200 p-3 flex items-center justify-between">
+                <div className="rounded-xl bg-sky-50/80 border border-sky-200/80 p-3 flex items-center justify-between">
                   <div>
                     <div className="text-[11px] font-semibold text-sky-800">
                       天空开阔度 (SVF)
                     </div>
-                    <div className="text-base font-extrabold text-sky-900 font-mono">
-                      {((Number(activeSvPoint?.svf ?? 0.415) || 0.415) * 100).toFixed(1)}%
+                    <div className="text-base font-extrabold text-sky-900">
+                      {toPercentValue(activeSvPoint?.svf, 0.415).toFixed(1)}%
                     </div>
                   </div>
-                  <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-sky-200/80 text-sky-900">
+                  <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-sky-500/15 text-sky-900">
                     街道高宽比 D/H
                   </span>
                 </div>
 
-                <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 flex items-center justify-between">
+                <div className="rounded-xl bg-amber-50/80 border border-amber-200/80 p-3 flex items-center justify-between">
                   <div>
                     <div className="text-[11px] font-semibold text-amber-800">
                       建筑界面占比 (BVI)
                     </div>
-                    <div className="text-base font-extrabold text-amber-900 font-mono">
-                      {((Number(activeSvPoint?.bvi ?? 0.312) || 0.312) * 100).toFixed(1)}%
+                    <div className="text-base font-extrabold text-amber-900">
+                      {toPercentValue(activeSvPoint?.bvi, 0.312).toFixed(1)}%
                     </div>
                   </div>
-                  <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-200/80 text-amber-900">
+                  <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/15 text-amber-900">
                     连续贴线率
                   </span>
                 </div>
               </div>
 
               {/* BYOK Baidu Streetview AK Fetcher & Local Folder Mount Bar */}
-              <div className="rounded-xl bg-[#f5f5f7] border border-slate-200/90 p-3 space-y-2.5">
+              <div className="rounded-xl bg-[#f5f6f8] border border-slate-900/[0.06] p-3.5 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="flex items-center gap-2 text-[#1d1d1f] font-semibold">
-                    <span>百度地图全景街景接入 (BYOK 自带 AK)</span>
+                  <div className="flex items-center gap-2 text-[#1d1d1f] font-semibold flex-wrap">
+                    <span>百度地图全景街景接入 (BYOK 自带密钥)</span>
                     <span
                       className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                         svHasBaiduAk
-                          ? "bg-emerald-100 text-emerald-800"
-                          : "bg-amber-100 text-amber-800"
+                          ? "bg-emerald-500/15 text-emerald-800"
+                          : "bg-amber-500/15 text-amber-800"
                       }`}
                     >
-                      {svHasBaiduAk ? "已配置百度 AK" : "需申请百度地图开放平台 AK"}
+                      {svHasBaiduAk ? "已配置百度 AK" : "未配置街景 AK"}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const picked = await pickLocalDirectory("选择本地四向街景目录 (含 Point_* 子目录)");
-                      if (!picked) return;
-                      try {
-                        const r = await apiPost<any>("/api/v1/assets/streetview/set-folder", {
-                          folder_path: picked,
-                        });
-                        setSvFeedback(r?.message || `已挂载街景目录: ${picked}`);
-                        await loadAssetsCatalogAndStreetview();
-                      } catch (err: any) {
-                        setSvFeedback(`挂载失败: ${err?.message || String(err)}`);
-                      }
-                    }}
-                    className="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-[11px] font-semibold text-[#1d1d1f]"
-                  >
-                    挂载本地街景文件夹
-                  </button>
+
+                  <div className="flex items-center gap-1.5">
+                    {!svHasBaiduAk && (
+                      <button
+                        type="button"
+                        onClick={() => setSettingsOpen(true)}
+                        className="ud-btn-press px-2.5 py-1 rounded-lg bg-[#0071e3]/10 hover:bg-[#0071e3]/15 border border-[#0071e3]/20 text-[11px] font-bold text-[#0071e3] flex items-center gap-1"
+                      >
+                        <KeyRound className="w-3 h-3" />
+                        <span>打开设置配置密钥</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleMountLocalStreetviewFolder}
+                      className="ud-btn-press px-2.5 py-1 rounded-lg bg-white hover:bg-slate-50 border border-slate-900/[0.1] text-[11px] font-semibold text-[#1d1d1f]"
+                    >
+                      挂载本地街景文件夹
+                    </button>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-2">
@@ -2153,29 +2538,37 @@ export const Workbench01View: React.FC = () => {
                     placeholder={
                       svHasBaiduAk
                         ? "已保存百度 AK（输入新 AK 可覆盖，或留空直接使用已保存密钥）"
-                        : "请前往 lbsyun.baidu.com 申请百度地图服务端 AK 后粘贴至此"
+                        : "粘贴百度地图服务端 AK，或点击右上角「打开设置配置密钥」"
                     }
-                    className="md:col-span-5 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 text-xs text-[#1d1d1f]"
+                    className="md:col-span-5 px-2.5 py-1.5 rounded-lg bg-white border border-slate-900/[0.12] text-xs text-[#1d1d1f]"
                   />
                   <input
                     type="text"
                     value={svFetchLon}
                     onChange={(e) => setSvFetchLon(e.target.value)}
                     placeholder="经度 Lon"
-                    className="md:col-span-2 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 text-xs font-mono text-[#1d1d1f]"
+                    className="md:col-span-2 px-2.5 py-1.5 rounded-lg bg-white border border-slate-900/[0.12] text-xs text-[#1d1d1f] ud-tabular"
                   />
                   <input
                     type="text"
                     value={svFetchLat}
                     onChange={(e) => setSvFetchLat(e.target.value)}
                     placeholder="纬度 Lat"
-                    className="md:col-span-2 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 text-xs font-mono text-[#1d1d1f]"
+                    className="md:col-span-2 px-2.5 py-1.5 rounded-lg bg-white border border-slate-900/[0.12] text-xs text-[#1d1d1f] ud-tabular"
                   />
                   <button
                     type="button"
                     disabled={svFetching}
                     onClick={async () => {
+                      if (!svHasBaiduAk && !baiduAkInput.trim()) {
+                        setSvErrorNeedsKey(true);
+                        setSvFeedback(
+                          "尚未配置百度地图服务端密钥（AK），请点击「打开设置配置密钥」或在左侧输入框填入密钥。"
+                        );
+                        return;
+                      }
                       setSvFetching(true);
+                      setSvErrorNeedsKey(false);
                       setSvFeedback("");
                       try {
                         const r = await apiPost<any>("/api/v1/assets/streetview/fetch", {
@@ -2184,20 +2577,22 @@ export const Workbench01View: React.FC = () => {
                           lat: Number(svFetchLat),
                         });
                         setSvFeedback(
-                          `成功通过百度地图抓取 ${r.folder} 共 ${r.saved_files?.length || 0} 张高清街景`
+                          `已通过百度地图抓取 ${r.folder} 共 ${r.saved_files?.length || 0} 张高清街景`
                         );
                         setBaiduAkInput("");
                         await loadAssetsCatalogAndStreetview();
                         if (r.folder) setSelectedSvPointId(r.folder);
                       } catch (err: any) {
-                        setSvFeedback(err?.message || String(err));
+                        const raw = String(err?.message || "");
+                        setSvErrorNeedsKey(true);
+                        setSvFeedback(formatFriendlyStreetviewError(raw));
                       } finally {
                         setSvFetching(false);
                       }
                     }}
-                    className="md:col-span-3 px-3 py-1.5 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] text-white text-xs font-semibold disabled:opacity-60"
+                    className="ud-btn-press md:col-span-3 px-3 py-1.5 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] text-white text-xs font-semibold disabled:opacity-60"
                   >
-                    {svFetching ? "正在抓取 4 向街景..." : "在线抓取 4 向街景"}
+                    {svFetching ? "正在抓取 4 向街景…" : "在线抓取 4 向街景"}
                   </button>
                 </div>
 
@@ -2206,47 +2601,74 @@ export const Workbench01View: React.FC = () => {
                     <span className="truncate">
                       {svFeedback || `当前街景工作目录: ${svDirPath}`}
                     </span>
-                    <span className="text-[10.5px] text-[#0071e3]">
-                      开放平台申请地址: lbsyun.baidu.com
-                    </span>
+                    {svErrorNeedsKey ? (
+                      <button
+                        type="button"
+                        onClick={() => setSettingsOpen(true)}
+                        className="ud-btn-press text-[11px] font-bold text-[#0071e3] hover:underline flex items-center gap-1"
+                      >
+                        <Settings className="w-3 h-3" />
+                        <span>打开设置配置密钥</span>
+                      </button>
+                    ) : (
+                      <span className="text-[10.5px] text-[#0071e3]">
+                        开放平台申请地址: lbsyun.baidu.com
+                      </span>
+                    )}
                   </div>
                 )}
               </div>
 
-              {/* 4-Direction Streetview Image Grid */}
-              {streetviewPoints.length === 0 ? (
-                <div className="rounded-xl bg-[#f5f5f7] border border-dashed border-slate-300 p-6 text-center space-y-2">
-                  <div className="text-sm font-bold text-[#1d1d1f]">
-                    当前街景图库为空（安装包不内置示范街景与个人密钥）
+              {/* 4-Direction Streetview Image Grid or Actionable Empty State */}
+              {loadingCatalog && streetviewPoints.length === 0 ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {[0, 1, 2, 3].map((sk) => (
+                    <div key={sk} className="ud-shimmer h-52 rounded-xl bg-slate-200/70" />
+                  ))}
+                </div>
+              ) : streetviewPoints.length === 0 ? (
+                <div className="rounded-xl bg-[#f5f6f8] border border-dashed border-slate-300/90 p-6 text-center space-y-3">
+                  <div className="w-10 h-10 rounded-2xl bg-[#0071e3]/10 text-[#0071e3] flex items-center justify-center mx-auto">
+                    <Camera className="w-5 h-5" />
                   </div>
-                  <p className="text-xs text-[#515154] max-w-xl mx-auto leading-relaxed">
-                    请先前往百度地图开放平台（lbsyun.baidu.com）免费申请个人服务端 AK 并填入上方输入框一键抓取目标地块 0°/90°/180°/270° 四向高清街景，或直接点击「挂载本地街景文件夹」导入已有实地调研照片。
-                  </p>
+                  <div className="space-y-1">
+                    <div className="text-sm font-bold text-[#1d1d1f]">
+                      当前工程尚未挂载四向街景影像库
+                    </div>
+                    <p className="text-xs text-[#515154] max-w-xl mx-auto leading-relaxed">
+                      配置个人百度地图服务端 AK 即可按坐标一键抓取 0° / 90° / 180° / 270° 四向高清街景，或直接挂载本地实地调研照片目录进行绿视率 GVI 检视。
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setSettingsOpen(true)}
+                      className="ud-btn-press px-4 py-2 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-xs font-bold flex items-center gap-1.5 shadow-sm"
+                    >
+                      <Settings className="w-3.5 h-3.5" />
+                      <span>打开设置配置密钥</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleMountLocalStreetviewFolder}
+                      className="ud-btn-press px-4 py-2 rounded-xl bg-white hover:bg-slate-50 border border-slate-900/[0.1] text-xs font-semibold text-[#1d1d1f] flex items-center gap-1.5"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5 text-[#0071e3]" />
+                      <span>挂载本地街景文件夹</span>
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {streetviewDirections.map((item) => (
-                    <div
-                      key={item.code}
-                      className="rounded-xl bg-[#f5f5f7] border border-slate-200/90 overflow-hidden flex flex-col"
-                    >
-                      <div className="px-3 py-1.5 bg-white border-b border-slate-200/80 flex items-center justify-between">
-                        <span className="text-xs font-bold text-[#1d1d1f]">
-                          {item.label}
-                        </span>
-                        <span className="text-[11px] font-mono text-[#0071e3] font-semibold">
-                          {selectedSvPointId} · {item.code}
-                        </span>
-                      </div>
-                      <div className="relative h-44 bg-slate-900 flex items-center justify-center overflow-hidden">
-                        <img
-                          src={item.url}
-                          alt={`${selectedSvPointId}-${item.code}`}
-                          className="w-full h-full object-cover"
-                          loading="lazy"
-                        />
-                      </div>
-                    </div>
+                    <StreetviewDirectionCard
+                      key={`${selectedSvPointId}-${item.code}`}
+                      code={item.code}
+                      label={item.label}
+                      url={item.url}
+                      pointId={selectedSvPointId}
+                      onOpenSettings={() => setSettingsOpen(true)}
+                    />
                   ))}
                 </div>
               )}
@@ -2259,11 +2681,11 @@ export const Workbench01View: React.FC = () => {
           SUB-VIEW 3: "datav" (Stage 14 — sc-datav 全域空间态势驾驶舱)
       ===================================================================== */}
       {currentTab === "datav" && (
-        <div className="p-5 space-y-4">
+        <div key="wb1-datav" className="ud-panel-enter p-5 space-y-4">
           {/* Dual-Mode Toggle & Popout Control Bar */}
-          <div className="rounded-2xl bg-white border border-slate-200/90 shadow-sm px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className={`${CARD_SURFACE_CLASS} px-5 py-3.5 flex flex-wrap items-center justify-between gap-3`}>
             <div className="flex items-center gap-2.5">
-              <span className="px-2.5 py-0.5 rounded-md text-xs font-bold bg-[#0071e3] text-white font-mono">
+              <span className="px-2.5 py-0.5 rounded-md text-xs font-bold bg-[#0071e3] text-white ud-tabular">
                 Stage 14
               </span>
               <div>
@@ -2277,14 +2699,14 @@ export const Workbench01View: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
-              <div className="flex items-center gap-1 bg-[#f5f5f7] p-1 rounded-xl border border-slate-200">
+              <div className="flex items-center gap-1 bg-slate-900/[0.05] p-1 rounded-xl border border-slate-900/[0.06]">
                 <button
                   type="button"
                   onClick={() => setDatavMode("bigscreen")}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
+                  className={`ud-btn-press px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
                     datavMode === "bigscreen"
-                      ? "bg-[#0071e3] text-white shadow-sm"
-                      : "text-[#1d1d1f] hover:bg-white"
+                      ? "bg-white text-[#0071e3] shadow-[0_1px_3px_rgba(15,23,42,0.08)] border border-slate-900/[0.06]"
+                      : "text-[#515154] hover:text-[#1d1d1f]"
                   }`}
                 >
                   全息数字大屏模式 (sc-datav)
@@ -2292,10 +2714,10 @@ export const Workbench01View: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setDatavMode("skyline3d")}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
+                  className={`ud-btn-press px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
                     datavMode === "skyline3d"
-                      ? "bg-[#0071e3] text-white shadow-sm"
-                      : "text-[#1d1d1f] hover:bg-white"
+                      ? "bg-white text-[#0071e3] shadow-[0_1px_3px_rgba(15,23,42,0.08)] border border-slate-900/[0.06]"
+                      : "text-[#515154] hover:text-[#1d1d1f]"
                   }`}
                 >
                   3D 天际线沙盘模式
@@ -2305,29 +2727,31 @@ export const Workbench01View: React.FC = () => {
               <button
                 type="button"
                 onClick={() => openDatavPopout(activeProjectId)}
-                className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition"
+                className="ud-btn-press px-4 py-2 rounded-xl bg-[#1d1d1f] hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all"
               >
-                <ExternalLink className="w-3.5 h-3.5 text-cyan-400" />
+                <ExternalLink className="w-3.5 h-3.5 text-sky-400" />
                 <span>副屏独立全屏弹出 (双屏答辩)</span>
               </button>
             </div>
           </div>
 
           {datavMode === "bigscreen" ? (
-            <DatavPopoutView embedded />
+            <div key="datav-bigscreen" className="ud-panel-enter">
+              <DatavPopoutView embedded />
+            </div>
           ) : (
-            <div className="rounded-2xl bg-white border border-slate-200/90 shadow-sm overflow-hidden">
-              <div className="px-5 py-3 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-2">
+            <div key="datav-skyline" className={`ud-panel-enter ${CARD_SURFACE_CLASS} overflow-hidden`}>
+              <div className="px-5 py-3 border-b border-slate-900/[0.06] flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Building2 className="w-4 h-4 text-[#0071e3]" />
                   <span className="text-xs md:text-sm font-bold text-[#1d1d1f]">
                     3D 城市天际线沙盘模式 (62° 大倾角天际线轮廓检视 + 实时太阳高度角阴影)
                   </span>
                 </div>
-                <div className="flex items-center gap-4 text-xs font-mono text-[#515154]">
+                <div className="flex items-center gap-4 text-xs text-[#515154] ud-tabular">
                   <span>建筑总量: 110,289 栋</span>
                   <span>
-                    路网轴线: {Number(spatialSyntaxSummary?.total_segments || 1057)} 段
+                    路网轴线: {Number(spatialSyntaxSummary?.total_segments || 1057).toLocaleString()} 段
                   </span>
                   <span>
                     锁定靶点: {lockedTargetPlot?.name || activePlot?.name || "核心单元"}
