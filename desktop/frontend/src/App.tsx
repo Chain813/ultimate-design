@@ -1,5 +1,6 @@
 import React, { Suspense, lazy, useEffect, useState } from "react";
 import { AppShell } from "./components/AppShell";
+import { DesertRingIntro } from "./components/intro/DesertRingIntro";
 import { ensureRuntimeInitialized } from "./services/apiClient";
 import { useStudioStore } from "./store/useStudioStore";
 
@@ -33,6 +34,7 @@ function isTypingInInput(target: EventTarget | null): boolean {
 export const App: React.FC = () => {
   const {
     activeRoute,
+    introVisible,
     setActiveRoute,
     setCopilotOpen,
     setSettingsOpen,
@@ -98,6 +100,7 @@ export const App: React.FC = () => {
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
+      if (useStudioStore.getState().introVisible) return;
 
       if (e.key === "Escape") {
         const popoversEvent = new CustomEvent("ud:close-shell-popovers", {
@@ -170,19 +173,22 @@ export const App: React.FC = () => {
   }
 
   return (
-    <AppShell
-      stageSwitcherOpen={stageSwitcherOpen}
-      onStageSwitcherOpenChange={setStageSwitcherOpen}
-    >
-      <div key={activeRoute} className="ud-page-enter min-h-full">
-        <Suspense fallback={<RouteFallback />}>
-          {activeRoute === "home" && <HomeView />}
-          {activeRoute === "wb1" && <Workbench01View />}
-          {activeRoute === "wb2" && <Workbench02View />}
-          {activeRoute === "wb3" && <Workbench03View />}
-        </Suspense>
-      </div>
-    </AppShell>
+    <>
+      {introVisible && <DesertRingIntro />}
+      <AppShell
+        stageSwitcherOpen={stageSwitcherOpen}
+        onStageSwitcherOpenChange={setStageSwitcherOpen}
+      >
+        <div key={activeRoute} className="ud-page-enter min-h-full">
+          <Suspense fallback={<RouteFallback />}>
+            {activeRoute === "home" && <HomeView />}
+            {activeRoute === "wb1" && <Workbench01View />}
+            {activeRoute === "wb2" && <Workbench02View />}
+            {activeRoute === "wb3" && <Workbench03View />}
+          </Suspense>
+        </div>
+      </AppShell>
+    </>
   );
 };
 

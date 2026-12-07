@@ -176,11 +176,17 @@ let isQuitting = false;
  * Resolve bundled frontend dist directory (works inside app.asar AND dev tree)
  */
 function resolveFrontendDistDir() {
-  const candidates = [
-    path.join(__dirname, "frontend-dist"),
-    path.join(repoRoot, "desktop", "frontend", "dist"),
-    path.join(process.resourcesPath || "", "frontend-dist"),
-  ];
+  const candidates = app.isPackaged
+    ? [
+        path.join(__dirname, "frontend-dist"),
+        path.join(process.resourcesPath || "", "frontend-dist"),
+        path.join(repoRoot, "desktop", "frontend", "dist"),
+      ]
+    : [
+        path.join(repoRoot, "desktop", "frontend", "dist"),
+        path.join(__dirname, "frontend-dist"),
+        path.join(process.resourcesPath || "", "frontend-dist"),
+      ];
   for (const dir of candidates) {
     if (dir && fs.existsSync(path.join(dir, "index.html"))) {
       return dir;
@@ -464,6 +470,39 @@ function registerDesktopAppProtocol() {
     const finalFile = fs.existsSync(safeTarget) && fs.statSync(safeTarget).isFile()
       ? safeTarget
       : path.join(distDir, "index.html");
+
+    // Support HTTP Range (206 Partial Content) so HTML5 <video> scroll scrubbing seeks instantaneously on app://
+    const rangeHeader = request.headers.get("range");
+    if (rangeHeader) {
+      const stat = fs.statSync(finalFile);
+      const total = stat.size;
+      const match = /bytes=(\d*)-(\d*)/.exec(rangeHeader);
+      if (match) {
+        const start = match[1] ? Math.min(total - 1, parseInt(match[1], 10)) : 0;
+        const end = match[2] ? Math.min(total - 1, parseInt(match[2], 10)) : total - 1;
+        const chunkSize = Math.max(0, end - start + 1);
+        const ext = path.extname(finalFile).toLowerCase();
+        const mime =
+          ext === ".mp4"
+            ? "video/mp4"
+            : ext === ".webm"
+              ? "video/webm"
+              : ext === ".webp"
+                ? "image/webp"
+                : "application/octet-stream";
+        const stream = fs.createReadStream(finalFile, { start, end });
+        const { Readable } = require("stream");
+        return new Response(Readable.toWeb(stream), {
+          status: 206,
+          headers: {
+            "Content-Range": `bytes ${start}-${end}/${total}`,
+            "Accept-Ranges": "bytes",
+            "Content-Length": String(chunkSize),
+            "Content-Type": mime,
+          },
+        });
+      }
+    }
 
     const fileUrl = pathToFileURL(finalFile).toString();
     return require("electron").net.fetch(fileUrl);
@@ -857,14 +896,16 @@ app.on("second-instance", () => {
   }
 });
 
-app.whenReady().then(async () => {
-  const hasCustomProtocol = registerDesktopAppProtocol();
-  registerIpcHandlers();
-  buildNativeApplicationMenu();
-  sidecarPort = await allocateFreeLoopbackPort();
-  spawnSidecar(sidecarPort);
-  await createMainWindow(hasCustomProtocol);
-});
+if (gotSingleInstanceLock) {
+  app.whenReady().then(async () => {
+    const hasCustomProtocol = registerDesktopAppProtocol();
+    registerIpcHandlers();
+    buildNativeApplicationMenu();
+    sidecarPort = await allocateFreeLoopbackPort();
+    spawnSidecar(sidecarPort);
+    await createMainWindow(hasCustomProtocol);
+  });
+}
 
 app.on("before-quit", () => {
   isQuitting = true;

@@ -16,6 +16,10 @@
     "productName": "UltimateDESIGN",
     "copyright": "Copyright © 2026 UltimateDESIGN Urban Renewal Studio",
     "asar": true,
+    "asarUnpack": [
+      "frontend-dist/assets/*.mp4",
+      "frontend-dist/assets/*.webm"
+    ],
     "compression": "normal",
     "directories": {
       "buildResources": "build",

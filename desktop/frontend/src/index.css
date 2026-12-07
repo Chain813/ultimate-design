@@ -321,6 +321,16 @@ textarea:focus-visible,
   }
 }
 
+/* Desert Ring Intro Editorial Condensed Display Typography */
+.ud-intro-display {
+  font-family: "Bahnschrift Condensed", "DIN Condensed", "Roboto Condensed",
+    "Arial Narrow", "Impact", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-weight: 300;
+  line-height: 0.94;
+  letter-spacing: 0.025em;
+  font-stretch: condensed;
+}
+
 /* Custom Clean Scrollbar */
 ::-webkit-scrollbar {
   width: 7px;

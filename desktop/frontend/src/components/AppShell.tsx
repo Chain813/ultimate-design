@@ -111,6 +111,7 @@ export const AppShell: React.FC<AppShellProps> = ({
     refreshSystemHud,
     switchProject,
     createProject,
+    openIntro,
     refreshJobs,
   } = useStudioStore();
 
@@ -1380,6 +1381,19 @@ export const AppShell: React.FC<AppShellProps> = ({
               </div>
             )}
           </div>
+
+          {/* Replay Desert Ring Cinematic Intro Button */}
+          <button
+            type="button"
+            data-testid="replay-intro-btn"
+            onClick={() => openIntro()}
+            className="ud-btn-press hidden sm:flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-xl bg-white/95 hover:bg-white border border-slate-900/10 text-[12px] font-semibold text-[#14171f] shadow-[0_1px_2px_rgba(15,23,42,0.03)] whitespace-nowrap shrink-0"
+            title="重播「沙漠巨环」沉浸式启动引导页（答辩演示）"
+            aria-label="重播开场引导"
+          >
+            <Compass className="w-3.5 h-3.5 text-[#9A4326] shrink-0" />
+            <span className="hidden 2xl:inline">开场引导</span>
+          </button>
 
           {/* Dual-Monitor sc-datav Popout Window Button (in mobile strip on < sm so 390px header stays spacious) */}
           <button

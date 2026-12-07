@@ -179,7 +179,12 @@ def main() -> int:
         return run_server_only(args.host, args.port)
 
     compiled_exe = REPO_ROOT / "release" / "win-unpacked" / "UltimateDESIGN.exe"
-    if os.name == "nt" and compiled_exe.exists() and not args.rebuild_frontend:
+    dist_is_newer = (
+        compiled_exe.exists()
+        and FRONTEND_DIST_INDEX.exists()
+        and FRONTEND_DIST_INDEX.stat().st_mtime > compiled_exe.stat().st_mtime
+    )
+    if os.name == "nt" and compiled_exe.exists() and not args.rebuild_frontend and not dist_is_newer:
         print(f"[INFO] 检测到已编译独立桌面可执行程序 ({compiled_exe})，直接启动原生 GUI 进程...")
         env = os.environ.copy()
         env["UD_WORKSPACE_ROOT"] = str(REPO_ROOT)

@@ -191,6 +191,36 @@ const ROUTE_DEFAULT_SUBTAB: Record<StudioRoute, StudioSubTab> = {
   "datav-popout": "datav",
 };
 
+const INTRO_SKIP_STORAGE_KEY = "ud_intro_skip_v1";
+
+function readIntroSkipPreference(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(INTRO_SKIP_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeIntroSkipPreference(skip: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(INTRO_SKIP_STORAGE_KEY, skip ? "1" : "0");
+  } catch {
+    // Ignore storage restriction in private/locked contexts
+  }
+}
+
+function shouldShowIntroOnBoot(): boolean {
+  if (typeof window !== "undefined") {
+    const hash = window.location.hash || "";
+    if (hash.startsWith("#/datav-popout")) {
+      return false;
+    }
+  }
+  return !readIntroSkipPreference();
+}
+
 export interface StudioStoreState {
   activeRoute: StudioRoute;
   activeSubTab: StudioSubTab;
@@ -211,6 +241,8 @@ export interface StudioStoreState {
   jobs: BackgroundJob[];
   copilotOpen: boolean;
   settingsOpen: boolean;
+  introVisible: boolean;
+  introSkipPreference: boolean;
   loading: boolean;
 
   setActiveRoute: (route: StudioRoute, subTab?: StudioSubTab) => void;
@@ -221,6 +253,9 @@ export interface StudioStoreState {
   setSpatialSyntaxSummary: (summary: SpatialSyntaxSummary | null) => void;
   setCopilotOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
+  openIntro: () => void;
+  dismissIntro: (targetRoute?: StudioRoute) => void;
+  setIntroSkipPreference: (skip: boolean) => void;
   refreshSystemHud: () => Promise<void>;
   refreshFusedPlots: () => Promise<void>;
   switchProject: (projectId: string) => Promise<void>;
@@ -272,6 +307,8 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   jobs: [],
   copilotOpen: false,
   settingsOpen: false,
+  introVisible: shouldShowIntroOnBoot(),
+  introSkipPreference: readIntroSkipPreference(),
   loading: false,
 
   setActiveRoute: (route, subTab) => {
@@ -358,6 +395,22 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
 
   setSettingsOpen: (open) => {
     set({ settingsOpen: open });
+  },
+
+  openIntro: () => {
+    set({ introVisible: true });
+  },
+
+  dismissIntro: (targetRoute) => {
+    if (targetRoute) {
+      get().setActiveRoute(targetRoute);
+    }
+    set({ introVisible: false });
+  },
+
+  setIntroSkipPreference: (skip) => {
+    writeIntroSkipPreference(skip);
+    set({ introSkipPreference: skip });
   },
 
   refreshSystemHud: async () => {
