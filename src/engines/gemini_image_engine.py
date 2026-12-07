@@ -169,9 +169,23 @@ def _encode_reference_image(source: Path | str | Image.Image | bytes) -> tuple[s
     return base64.b64encode(buf.getvalue()).decode("ascii"), "image/png"
 
 
-def _build_urban_planning_prompt(prompt: str, generation_mode: str, has_reference: bool) -> str:
-    """Compose clean architectural prompt tailored to spatial conditioning mode."""
+def _build_urban_planning_prompt(
+    prompt: str,
+    generation_mode: str,
+    has_reference: bool,
+    *,
+    verbatim_prompt: bool = False,
+    strict_reference: bool = True,
+) -> str:
+    """Compose image prompt; supports full verbatim passthrough or optional spatial anchoring."""
     clean_prompt = (prompt or "").strip() or "现代宜居历史街区微更新城市设计效果图，温暖自然光影，建筑摄影写实风格"
+    if verbatim_prompt:
+        if not has_reference or generation_mode == "text_only" or not strict_reference:
+            return clean_prompt
+        if generation_mode == "photo_guided":
+            return f"保持所附参考图片的主体构图、道路透视与空间尺度，按以下要求进行重绘：\n{clean_prompt}"
+        return f"严格保持所附参考底图的建筑位置、道路红线、体量高度比例与透视视角，按以下要求进行渲染：\n{clean_prompt}"
+
     if not has_reference or generation_mode == "text_only":
         return (
             "Generate a high-resolution, photorealistic urban planning and architectural design visualization "
@@ -276,8 +290,10 @@ class GeminiImageEngine:
         aspect_ratio: str = "16:9",
         image_size: str = "1K",
         previous_interaction_id: str | None = None,
+        verbatim_prompt: bool = False,
+        strict_reference: bool = True,
     ) -> GeminiImageResult:
-        """Generate or edit an urban design rendering via Gemini Interactions API."""
+        """Generate or edit an image via Gemini Interactions API."""
         if not self.api_key:
             raise GeminiImageError(
                 "尚未配置 Google Gemini API Key，请在右上角「系统设置」中填入密钥后重试。",
@@ -288,7 +304,13 @@ class GeminiImageEngine:
         safe_size = image_size.upper() if image_size and image_size.upper() in SUPPORTED_IMAGE_SIZES else "1K"
         has_ref = reference_image is not None and generation_mode != "text_only"
 
-        final_text = _build_urban_planning_prompt(prompt, generation_mode, has_ref)
+        final_text = _build_urban_planning_prompt(
+            prompt,
+            generation_mode,
+            has_ref,
+            verbatim_prompt=verbatim_prompt,
+            strict_reference=strict_reference,
+        )
         input_blocks: list[dict[str, Any]] = [{"type": "text", "text": final_text}]
 
         if has_ref and reference_image is not None:

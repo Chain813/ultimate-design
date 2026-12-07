@@ -394,10 +394,12 @@ class Stage15UploadReferenceRequest(BaseModel):
 class Stage15RenderRequest(BaseModel):
     prompt: str = ""
     negative_prompt: str = ""
-    strategy_style: str = "历史街区修缮"
+    strategy_style: str = "自定义方案"
     style_preset: str | None = None
     provider: str = "auto"
     generation_mode: str = "gis_guided"
+    verbatim_prompt: bool = False
+    strict_reference: bool = True
     gemini_model: str | None = None
     aspect_ratio: str = "16:9"
     image_size: str = "1K"
@@ -1054,7 +1056,7 @@ def _render_architectural_concept_fallback(
 ) -> Path:
     """Deterministic high-res architectural concept synthesis when local SD WebUI (:7860) is offline."""
     w, h = max(512, req.width), max(384, req.height)
-    eff_style = req.style_preset or req.strategy_style or "历史街区修缮"
+    eff_style = (req.style_preset or "").strip() or (req.strategy_style or "").strip() or "自定义方案"
     eff_cn = req.control_mode or req.controlnet_type or "depth"
     site_city = str(get_site_city() or "")
     site_name = str(get_site_name() or "")
@@ -1123,7 +1125,7 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
     tp, _ = _resolve_target_plot_and_candidates()
     if req.target_plot_name:
         tp = {**tp, "name": req.target_plot_name}
-    eff_style = req.style_preset or req.strategy_style or "历史街区修缮"
+    eff_style = (req.style_preset or "").strip() or (req.strategy_style or "").strip() or "自定义方案"
     eff_cn = req.control_mode or req.controlnet_type or "depth"
     aigc_dir = get_writable_output_dir() / "aigc"
     aigc_dir.mkdir(parents=True, exist_ok=True)
@@ -1231,6 +1233,8 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
                     generation_mode=gen_mode,
                     aspect_ratio=req.aspect_ratio or "16:9",
                     image_size=req.image_size or "1K",
+                    verbatim_prompt=req.verbatim_prompt,
+                    strict_reference=req.strict_reference,
                 )
                 gem_res.image.save(output_path, "PNG")
                 save_stage_output("15", SK.AIGC_IMAGE, str(output_path))

@@ -271,3 +271,69 @@ def test_stage15_render_propagates_insufficient_balance_fallback_code(tmp_path: 
         sidecar_meta = json.loads(out_path.with_suffix(".json").read_text(encoding="utf-8"))
         assert sidecar_meta["fallback_code"] == "insufficient_balance"
         assert "余额不足" in sidecar_meta["fallback_reason"]
+
+
+def test_stage15_render_forwards_verbatim_and_flexible_reference_options(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("UD_SESSION_TOKEN", raising=False)
+    _isolate_gemini_env(monkeypatch)
+    cfg_dir = tmp_path / ".ultimatedesign"
+    monkeypatch.setattr(user_settings, "SETTINGS_DIR", cfg_dir)
+    monkeypatch.setattr(user_settings, "SETTINGS_FILE", cfg_dir / "config.json")
+    monkeypatch.setenv("GEMINI_API_KEY", "test_live_gemini_key_custom")
+
+    monkeypatch.setattr("src.config.paths.get_writable_output_dir", lambda: tmp_path)
+    monkeypatch.setattr("desktop.backend.main.get_writable_output_dir", lambda: tmp_path)
+    monkeypatch.setattr("desktop.backend.routers.detail_aigc.get_writable_output_dir", lambda: tmp_path)
+
+    captured: dict = {}
+
+    def _fake_generate(self, prompt: str, **kwargs):
+        captured["model"] = self.model
+        captured["prompt"] = prompt
+        captured.update(kwargs)
+        return GeminiImageResult(
+            image=Image.new("RGB", (108, 192), (50, 90, 140)),
+            model=self.model,
+            interaction_id="inter_custom_916",
+            generation_mode=kwargs.get("generation_mode", "text_only"),
+            aspect_ratio=kwargs.get("aspect_ratio", "9:16"),
+            image_size=kwargs.get("image_size", "2K"),
+        )
+
+    monkeypatch.setattr("src.engines.gemini_image_engine.GeminiImageEngine.generate", _fake_generate)
+
+    app = create_app()
+    with TestClient(app) as client:
+        rd_res = client.post(
+            "/api/v1/aigc/stage15/render",
+            json={
+                "provider": "gemini",
+                "generation_mode": "text_only",
+                "verbatim_prompt": True,
+                "strict_reference": False,
+                "gemini_model": "gemini-3-pro-image",
+                "aspect_ratio": "9:16",
+                "image_size": "2K",
+                "prompt": "雨后黄昏的极简木构美术馆中庭，建筑摄影质感",
+            },
+        )
+        assert rd_res.status_code == 200, rd_res.text
+        job_id = rd_res.json()["job_id"]
+
+        deadline = time.time() + 5.0
+        job_data = {}
+        while time.time() < deadline:
+            jobs = client.get("/api/v1/system/jobs").json().get("jobs", [])
+            matched = next((j for j in jobs if j.get("job_id") == job_id or j.get("id") == job_id), None)
+            if matched and matched.get("status") in ("succeeded", "failed"):
+                job_data = matched
+                break
+            time.sleep(0.05)
+
+        assert job_data.get("status") == "succeeded", job_data
+        assert captured["model"] == "gemini-3-pro-image"
+        assert captured["verbatim_prompt"] is True
+        assert captured["strict_reference"] is False
+        assert captured["aspect_ratio"] == "9:16"
+        assert captured["image_size"] == "2K"
+        assert captured["prompt"] == "雨后黄昏的极简木构美术馆中庭，建筑摄影质感"

@@ -270,3 +270,54 @@ def test_probe_connection_and_configured_check(monkeypatch) -> None:
     assert probe["model"] == "gemini-nano-banana-2.1"
     assert probe["balance_yuan"] == "5.60"
     assert "¥5.60" in probe["message"]
+
+
+def test_generate_verbatim_prompt_and_flexible_reference(tmp_path: Path, monkeypatch) -> None:
+    payloads: list[dict[str, Any]] = []
+    ref_path = tmp_path / "sketch.png"
+    Image.new("RGB", (160, 120), (240, 240, 240)).save(ref_path, "PNG")
+    out_b64 = _make_sample_png_b64((90, 130, 170), (120, 160))
+
+    def _fake_post(url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: float):
+        payloads.append(json)
+        return _DummyResponse(200, {"id": f"inter_v_{len(payloads)}", "output_image": {"data": out_b64}})
+
+    monkeypatch.setattr(requests, "post", _fake_post)
+    engine = GeminiImageEngine(api_key="sk-test-unit-key", model="gemini-nano-banana-2.1")
+
+    raw_prompt = "极简混凝土滨水书屋，水彩手绘表现，阴天柔和漫射光"
+    # 1) Pure text verbatim passthrough (zero boilerplate prefix)
+    engine.generate(
+        prompt=raw_prompt,
+        generation_mode="text_only",
+        aspect_ratio="3:4",
+        image_size="1K",
+        verbatim_prompt=True,
+    )
+    assert payloads[0]["input"][0]["text"] == raw_prompt
+    assert payloads[0]["response_format"]["aspect_ratio"] == "3:4"
+
+    # 2) Reference image with strict_reference=False -> verbatim prompt + attached image
+    engine.generate(
+        prompt=raw_prompt,
+        reference_image=ref_path,
+        generation_mode="photo_guided",
+        aspect_ratio="9:16",
+        image_size="2K",
+        verbatim_prompt=True,
+        strict_reference=False,
+    )
+    assert payloads[1]["input"][0]["text"] == raw_prompt
+    assert len(payloads[1]["input"]) == 2
+    assert payloads[1]["response_format"]["aspect_ratio"] == "9:16"
+
+    # 3) Reference image with strict_reference=True -> concise neutral anchor + exact prompt
+    engine.generate(
+        prompt=raw_prompt,
+        reference_image=ref_path,
+        generation_mode="gis_guided",
+        verbatim_prompt=True,
+        strict_reference=True,
+    )
+    assert payloads[2]["input"][0]["text"].endswith(raw_prompt)
+    assert "违章超高" not in payloads[2]["input"][0]["text"]
