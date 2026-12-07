@@ -87,7 +87,6 @@ interface BeforeAfterMetric {
 interface RenderGalleryItem {
   id: string;
   title: string;
-  stylePreset: string;
   prompt: string;
   imageUrl?: string;
   rawImageUrl?: string;
@@ -95,7 +94,14 @@ interface RenderGalleryItem {
   createdAt: string;
   controlMode: string;
   engineLabel?: string;
-  far: number;
+  aspectRatio?: string;
+  imageSize?: string;
+}
+
+interface UploadedRefItem {
+  path: string;
+  url: string;
+  name: string;
 }
 
 const WB2_TABS: Array<{
@@ -168,24 +174,6 @@ const STAGE06_SECTION_META: Array<{
   },
 ];
 
-const PROMPT_MODIFIER_GROUPS: Array<{
-  label: string;
-  chips: string[];
-}> = [
-  {
-    label: "镜头视角",
-    chips: ["人视街景", "低空鸟瞰 45°", "正立面视角", "轴测分析图"],
-  },
-  {
-    label: "光影天气",
-    chips: ["黄金午后光", "晴朗自然光", "蓝调黄昏夜景", "阴天柔和漫射"],
-  },
-  {
-    label: "表现媒介",
-    chips: ["实景建筑摄影", "水彩手绘表现", "极简拼贴风", "实体木质模型"],
-  },
-];
-
 const GEMINI_MODEL_CHOICES: Array<{
   id: string;
   title: string;
@@ -194,12 +182,12 @@ const GEMINI_MODEL_CHOICES: Array<{
   {
     id: "gemini-nano-banana-2.1",
     title: "⚡ Nano Banana 2.1",
-    sub: "推荐主力 · 速度快且宽幅稳定",
+    sub: "主力推荐 · 速度快、宽幅稳定",
   },
   {
     id: "gemini-3-pro-image",
     title: "🏛️ Nano Banana Pro",
-    sub: "终期精绘 · 复杂细节与中文字牌最强",
+    sub: "精绘档位 · 细节与中文字牌更强",
   },
 ];
 
@@ -208,11 +196,11 @@ const ASPECT_RATIO_CHOICES: Array<{
   title: string;
   sub: string;
 }> = [
-  { key: "16:9", title: "16:9", sub: "横版展板" },
-  { key: "4:3", title: "4:3", sub: "文本插图" },
-  { key: "1:1", title: "1:1", sub: "方形构图" },
-  { key: "3:4", title: "3:4", sub: "竖版海报" },
-  { key: "9:16", title: "9:16", sub: "竖屏长图" },
+  { key: "16:9", title: "16:9", sub: "横版" },
+  { key: "4:3", title: "4:3", sub: "标准" },
+  { key: "1:1", title: "1:1", sub: "方形" },
+  { key: "3:4", title: "3:4", sub: "竖版" },
+  { key: "9:16", title: "9:16", sub: "长图" },
 ];
 
 const DEFAULT_FALLBACK_PLOT: FusedPlot = {
@@ -500,7 +488,7 @@ export const Workbench02View: React.FC = () => {
   const isDraggingSwipeRef = useRef(false);
 
   // ============================================================================
-  // SUB-VIEW 4: Stage 15 (AI 规划效果图工坊 — 全自定义自由创作)
+  // SUB-VIEW 4: Stage 15 (AI 效果图工坊 — 极简全自定义 + 多参考图 + 迭代微调)
   // ============================================================================
   const [generationMode, setGenerationMode] = useState<
     "gis_guided" | "photo_guided" | "text_only"
@@ -513,10 +501,15 @@ export const Workbench02View: React.FC = () => {
     "16:9" | "4:3" | "1:1" | "3:4" | "9:16"
   >("16:9");
   const [imageSize, setImageSize] = useState<"1K" | "2K">("1K");
-  const [uploadedRefPath, setUploadedRefPath] = useState<string>("");
-  const [uploadedRefPreviewUrl, setUploadedRefPreviewUrl] = useState<string>("");
+  const [uploadedRefs, setUploadedRefs] = useState<UploadedRefItem[]>([]);
   const [uploadingRef, setUploadingRef] = useState<boolean>(false);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const [refineSource, setRefineSource] = useState<{
+    title: string;
+    imageUrl: string;
+    outputPath: string;
+  } | null>(null);
+  const [lightboxItem, setLightboxItem] = useState<RenderGalleryItem | null>(null);
   const [providerStatus, setProviderStatus] = useState<{
     effectiveProvider: string;
     effectiveLabel: string;
@@ -535,15 +528,6 @@ export const Workbench02View: React.FC = () => {
   const [controlMode, setControlMode] = useState<"depth" | "canny" | "normal">("depth");
   const [depthPreviewUrl, setDepthPreviewUrl] = useState<string>("");
   const [depthPreviewLoading, setDepthPreviewLoading] = useState(false);
-  const [depthMeta, setDepthMeta] = useState<{
-    bldgCount: number;
-    maxHeightM: number;
-    viewAngle: string;
-  }>({
-    bldgCount: targetPlot.bldg_count || 42,
-    maxHeightM: Math.round((targetPlot.avg_floor || 5.6) * 3.2 + 8),
-    viewAngle: "西南向 45° 规划鸟瞰视角",
-  });
 
   const [aigcPrompt, setAigcPrompt] = useState<string>("");
   const [aigcNegativePrompt, setAigcNegativePrompt] = useState<string>("");
@@ -639,16 +623,16 @@ export const Workbench02View: React.FC = () => {
               const rawUrl = g.image_url || g.url || "";
               return {
                 id: g.id || `gal-${idx}`,
-                title: g.title || `${targetPlot.name} · 规划效果图 #${idx + 1}`,
-                stylePreset: g.style_preset || g.stylePreset || "自定义方案",
+                title: g.title || `方案图 #${idx + 1}`,
                 prompt: g.prompt || "",
                 rawImageUrl: rawUrl,
                 imageUrl: rawUrl ? buildApiUrl(rawUrl, true) : undefined,
                 outputPath: g.output_path || g.file_path || "",
                 createdAt: g.created_at || "刚生成",
-                controlMode: g.control_mode || "地块三维白模约束",
+                controlMode: g.control_mode || "地块三维白模",
                 engineLabel: g.engine_label || "内置离线概念合成",
-                far: g.far || targetPlot.far || 2.1,
+                aspectRatio: g.aspect_ratio || "",
+                imageSize: g.image_size || "",
               };
             })
           );
@@ -1116,85 +1100,105 @@ export const Workbench02View: React.FC = () => {
       if (res?.preview_url || res?.image_url) {
         setDepthPreviewUrl(buildApiUrl(res.preview_url || res.image_url, true));
       }
-      if (res?.bldg_count) {
-        setDepthMeta((prev) => ({
-          ...prev,
-          bldgCount: res.bldg_count,
-          maxHeightM: res.max_height_m || prev.maxHeightM,
-        }));
-      }
-      setAigcFeedback("已根据靶向地块 GIS 三维建筑白模生成刚性 ControlNet 骨架底图");
+      setAigcFeedback("已刷新当前地块三维白模底图");
     } catch (_err) {
-      setAigcFeedback("已在本地合成靶向地块 GIS 刚性体块深度场预览");
+      setAigcFeedback("已在本地刷新当前地块底图预览");
     } finally {
       setDepthPreviewLoading(false);
     }
   };
 
-  const handleTogglePromptChip = (chip: string) => {
-    setAigcPrompt((prev) => {
-      const trimmed = prev.trim();
-      const escaped = chip.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const hasChip = new RegExp(`(^|[，,、\\s])${escaped}($|[，,、\\s])`).test(trimmed);
-      if (hasChip) {
-        return trimmed
-          .replace(new RegExp(`([，,、\\s]*)${escaped}(?=[，,、\\s]|$)`), "")
-          .replace(/^[，,、\s]+|[，,、\s]+$/g, "")
-          .replace(/[，,]{2,}/g, "，");
-      }
-      if (!trimmed) return chip;
-      const sep = /[，,。；;!！?？\n]$/.test(trimmed) ? "" : "，";
-      return `${trimmed}${sep}${chip}`;
-    });
-  };
-
   const handleUploadReferencePhoto = async (
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const files = Array.from(e.target.files || []);
+    if (files.length === 0) return;
+    const maxSlots = generationMode === "gis_guided" ? 3 : 4;
+    const remaining = Math.max(0, maxSlots - uploadedRefs.length);
+    if (remaining === 0) {
+      setAigcFeedback(`当前模式最多附带 ${maxSlots} 张参考图，请先移除已有图片后再添加。`);
+      e.target.value = "";
+      return;
+    }
+    const picked = files.slice(0, remaining);
     setUploadingRef(true);
     setAigcFeedback(null);
     try {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ""));
-        reader.onerror = () => reject(new Error("读取本地图片失败"));
-        reader.readAsDataURL(file);
-      });
-      const res = await apiPost<any>("/api/v1/aigc/stage15/upload-reference", {
-        filename: file.name,
-        data_base64: dataUrl,
-      });
-      if (res?.file_path && res?.image_url) {
-        setUploadedRefPath(String(res.file_path));
-        setUploadedRefPreviewUrl(buildApiUrl(String(res.image_url), true));
-        setGenerationMode("photo_guided");
-        setAigcFeedback(`已载入现状照片「${file.name}」，点击右侧生成即可查看改造后实景效果！`);
+      const added: UploadedRefItem[] = [];
+      for (const file of picked) {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(new Error(`读取图片「${file.name}」失败`));
+          reader.readAsDataURL(file);
+        });
+        const res = await apiPost<any>("/api/v1/aigc/stage15/upload-reference", {
+          filename: file.name,
+          data_base64: dataUrl,
+        });
+        if (res?.file_path && res?.image_url) {
+          added.push({
+            path: String(res.file_path),
+            url: buildApiUrl(String(res.image_url), true),
+            name: file.name,
+          });
+        }
+      }
+      if (added.length > 0) {
+        setUploadedRefs((prev) => [...prev, ...added].slice(0, maxSlots));
+        if (generationMode === "text_only") {
+          setGenerationMode("photo_guided");
+          setStrictReference(false);
+        }
+        setAigcFeedback(
+          added.length === 1
+            ? `已添加参考图「${added[0].name}」`
+            : `已批量添加 ${added.length} 张参考图`
+        );
       }
     } catch (err: any) {
-      setAigcFeedback(`上传现状图失败：${err?.message || String(err)}`);
+      setAigcFeedback(`上传参考图失败：${err?.message || String(err)}`);
     } finally {
       setUploadingRef(false);
       e.target.value = "";
     }
   };
 
+  const handleRemoveRefAt = (idx: number) => {
+    setUploadedRefs((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const handleStartRefine = (item: RenderGalleryItem) => {
+    if (!item.outputPath || !item.imageUrl) {
+      setAigcFeedback("该条目缺少本地图像文件，暂无法直接继续微调。");
+      return;
+    }
+    setRefineSource({
+      title: item.title,
+      imageUrl: item.imageUrl,
+      outputPath: item.outputPath,
+    });
+    setAigcPrompt("");
+    setAigcFeedback(`已载入「${item.title}」进入微调模式：直接写修改要求（如“前景增加银杏树，天空改成黄昏”）即可。`);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
   const handleApplyToBeforeAfter = async (item: RenderGalleryItem) => {
     const targetUrl = item.rawImageUrl || item.imageUrl;
     if (!targetUrl) return;
+    const primaryBeforeUrl = uploadedRefs[0]?.url || "";
     try {
       const payload: Record<string, any> = {
         plot_name: targetPlot.name,
         after_url: item.rawImageUrl || targetUrl,
       };
-      if (uploadedRefPreviewUrl) {
-        payload.before_url = uploadedRefPreviewUrl;
+      if (primaryBeforeUrl) {
+        payload.before_url = primaryBeforeUrl;
       }
       await apiPost("/api/v1/aigc/stage10/before-after", payload);
       setAfterImageUrl(item.imageUrl || buildApiUrl(targetUrl, true));
-      if (uploadedRefPreviewUrl) {
-        setBeforeImageUrl(uploadedRefPreviewUrl);
+      if (primaryBeforeUrl) {
+        setBeforeImageUrl(primaryBeforeUrl);
       }
       setAigcFeedback(
         "已将该效果图设为「阶段 10 · 改造前后卷帘对比」的更新后方案！您可点击上方【阶段 10】标签拖动卷帘查看对比。"
@@ -1210,15 +1214,18 @@ export const Workbench02View: React.FC = () => {
   const handleDispatchControlNetRender = async () => {
     const cleanPrompt = aigcPrompt.trim();
     if (!cleanPrompt) {
-      setAigcFeedback("请先在中间输入你的自定义画面描述（支持中英文），再点击生成。");
+      setAigcFeedback(
+        refineSource
+          ? "请先写下要对当前图做的修改要求，再点击应用微调。"
+          : "请先在中间输入画面描述，再点击生成。"
+      );
       return;
     }
     setRenderingAigc(true);
-    setRenderProgressMsg("正在提交生图任务...");
+    setRenderProgressMsg(refineSource ? "正在基于当前图微调..." : "正在提交生图任务...");
     setAigcFeedback(null);
     const shortSnippet =
-      cleanPrompt.length > 18 ? `${cleanPrompt.slice(0, 18)}…` : cleanPrompt;
-    const customLabel = "自定义方案";
+      cleanPrompt.length > 20 ? `${cleanPrompt.slice(0, 20)}…` : cleanPrompt;
     const dims =
       aspectRatio === "16:9"
         ? { width: 1024, height: 576 }
@@ -1230,22 +1237,25 @@ export const Workbench02View: React.FC = () => {
         ? { width: 576, height: 1024 }
         : { width: 896, height: 896 };
 
-    const modeText =
-      generationMode === "photo_guided"
-        ? strictReference
-          ? "参考图构图锁定"
-          : "参考图自由发挥"
-        : generationMode === "text_only"
-        ? "纯文字原样直传"
-        : strictReference
-        ? "地块三维白模锁定"
-        : "地块白模自由参考";
+    const refPaths = uploadedRefs.map((r) => r.path);
+    const isRefine = Boolean(refineSource?.outputPath);
+    const modeText = isRefine
+      ? "基于上轮微调"
+      : generationMode === "photo_guided"
+      ? refPaths.length > 0
+        ? `参考图 (${refPaths.length} 张)`
+        : "纯文字"
+      : generationMode === "text_only"
+      ? "纯文字"
+      : refPaths.length > 0
+      ? `地块白模 + ${refPaths.length} 张参考图`
+      : "地块三维白模";
 
     try {
       const res = await apiPost<any>("/api/v1/aigc/stage15/render", {
         target_plot_id: targetPlot.plot_id,
         target_plot_name: targetPlot.name,
-        style_preset: customLabel,
+        style_preset: isRefine ? "微调方案" : "自定义方案",
         provider: "auto",
         generation_mode: generationMode,
         verbatim_prompt: true,
@@ -1254,12 +1264,18 @@ export const Workbench02View: React.FC = () => {
         aspect_ratio: aspectRatio,
         image_size: imageSize,
         base_image_path:
-          generationMode === "photo_guided" && uploadedRefPath
-            ? uploadedRefPath
+          !isRefine && generationMode === "photo_guided" && refPaths[0]
+            ? refPaths[0]
             : undefined,
+        reference_image_paths:
+          generationMode === "text_only" && !isRefine ? [] : refPaths,
+        refine_source_path: refineSource?.outputPath || undefined,
         control_mode: controlMode,
         prompt: cleanPrompt,
-        negative_prompt: aigcNegativePrompt,
+        negative_prompt:
+          providerStatus.effectiveProvider === "sd_webui"
+            ? aigcNegativePrompt
+            : "",
         denoising_strength: denoisingStrength,
         controlnet_weight: controlNetWeight,
         steps: sampleSteps,
@@ -1286,24 +1302,32 @@ export const Workbench02View: React.FC = () => {
             );
             const fallbackReason = String(jobRes.fallback_reason || "");
             const fallbackCode = String(jobRes.fallback_code || "");
+            const outPath = String(jobRes.output_path || res?.output_path || "");
 
             const newItem: RenderGalleryItem = {
               id: `${res.job_id}-${Date.now()}`,
               title: shortSnippet,
-              stylePreset: customLabel,
               prompt: cleanPrompt,
               rawImageUrl: finalRawUrl,
               imageUrl: cacheBusted,
-              outputPath: jobRes.output_path || res?.output_path || "",
+              outputPath: outPath,
               createdAt: new Date().toLocaleTimeString("zh-CN", {
                 hour: "2-digit",
                 minute: "2-digit",
               }),
               controlMode: modeText,
               engineLabel: engineBadge,
-              far: sandboxFar,
+              aspectRatio,
+              imageSize,
             };
             setRenderGallery((prev) => [newItem, ...prev]);
+            if (isRefine && outPath && cacheBusted && !fallbackReason) {
+              setRefineSource({
+                title: shortSnippet,
+                imageUrl: cacheBusted,
+                outputPath: outPath,
+              });
+            }
             const billingNote =
               jobRes.charged_yuan && jobRes.balance_yuan
                 ? `｜实扣 ¥${jobRes.charged_yuan} · 余额 ¥${jobRes.balance_yuan}`
@@ -1327,7 +1351,7 @@ export const Workbench02View: React.FC = () => {
               }
             } else {
               setAigcFeedback(
-                `🎉 效果图已生成完毕（引擎：${engineBadge}${billingNote}），已加入下方成果画廊！`
+                `🎉 ${isRefine ? "微调" : "生成"}完成（${engineBadge}${billingNote}），已加入下方成果画廊！`
               );
             }
             resolve();
@@ -1353,7 +1377,6 @@ export const Workbench02View: React.FC = () => {
         const newItem: RenderGalleryItem = {
           id: `render-${Date.now()}`,
           title: shortSnippet,
-          stylePreset: customLabel,
           prompt: cleanPrompt,
           rawImageUrl: rawImgUrl,
           imageUrl: rawImgUrl ? `${buildApiUrl(rawImgUrl, true)}&v=${Date.now()}` : undefined,
@@ -1364,7 +1387,8 @@ export const Workbench02View: React.FC = () => {
           }),
           controlMode: modeText,
           engineLabel: providerStatus.effectiveLabel.split("（")[0],
-          far: sandboxFar,
+          aspectRatio,
+          imageSize,
         };
         setRenderGallery((prev) => [newItem, ...prev]);
         setAigcFeedback("效果图已生成完毕并加入下方成果画廊！");
@@ -1373,7 +1397,6 @@ export const Workbench02View: React.FC = () => {
       const fallbackItem: RenderGalleryItem = {
         id: `local-render-${Date.now()}`,
         title: shortSnippet,
-        stylePreset: customLabel,
         prompt: cleanPrompt,
         createdAt: new Date().toLocaleTimeString("zh-CN", {
           hour: "2-digit",
@@ -1381,7 +1404,8 @@ export const Workbench02View: React.FC = () => {
         }),
         controlMode: modeText,
         engineLabel: "内置离线概念合成",
-        far: sandboxFar,
+        aspectRatio,
+        imageSize,
       };
       setRenderGallery((prev) => [fallbackItem, ...prev]);
       setAigcFeedback("已完成本地规划概念方案合成并更新至成果画廊");
@@ -2867,279 +2891,331 @@ export const Workbench02View: React.FC = () => {
           )}
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-            {/* Step 1 (4 cols): Choose Spatial Base Mode */}
-            <div className="lg:col-span-4 ud-card p-4 space-y-3.5">
-              <div className="pb-2 border-b border-black/8">
-                <span className="px-2 py-0.5 rounded-full bg-[#0071e3]/10 text-[#0071e3] text-[10.5px] font-bold">
-                  第 1 步 · 选底图方式
-                </span>
-                <h3 className="text-[14px] font-bold text-[#1d1d1f] mt-0.5">
-                  如何控制建筑体量与街道透视？
-                </h3>
-              </div>
+            {/* Step 1 (4 cols): Spatial Base & Multi-Reference Images */}
+            <div className="lg:col-span-4 ud-card p-4 flex flex-col justify-between space-y-3">
+              <div className="space-y-3">
+                <div className="flex items-center justify-between pb-2 border-b border-black/8">
+                  <h3 className="text-[14px] font-bold text-[#1d1d1f]">
+                    1. 底图与参考图
+                  </h3>
+                  <span className="text-[11px] text-[#86868b]">
+                    {generationMode === "text_only"
+                      ? "不附带图像"
+                      : generationMode === "gis_guided"
+                      ? `白模 + ${uploadedRefs.length}/3 风格图`
+                      : `已选 ${uploadedRefs.length}/4 张`}
+                  </span>
+                </div>
 
-              {/* 3 Mode Tabs */}
-              <div className="grid grid-cols-3 gap-1.5 bg-[#f5f5f7] p-1 rounded-xl border border-black/6">
-                {[
-                  { key: "gis_guided", label: "🗺️ 地块白模" },
-                  { key: "photo_guided", label: "📷 参考图" },
-                  { key: "text_only", label: "💡 纯文字" },
-                ].map((m) => (
-                  <button
-                    key={m.key}
-                    type="button"
-                    data-testid={`aigc-mode-${m.key}`}
-                    onClick={() => setGenerationMode(m.key as any)}
-                    className={`py-2 px-1 rounded-lg text-[11.5px] font-bold transition-all ${
-                      generationMode === m.key
-                        ? "bg-white text-[#0071e3] shadow-2xs"
-                        : "text-[#515154] hover:text-[#1d1d1f]"
-                    }`}
-                  >
-                    {m.label}
-                  </button>
-                ))}
-              </div>
+                {/* 3 Mode Tabs */}
+                <div className="grid grid-cols-3 gap-1.5 bg-[#f5f5f7] p-1 rounded-xl border border-black/6">
+                  {[
+                    { key: "gis_guided", label: "🗺️ 地块白模" },
+                    { key: "photo_guided", label: "📷 参考图" },
+                    { key: "text_only", label: "💡 纯文字" },
+                  ].map((m) => (
+                    <button
+                      key={m.key}
+                      type="button"
+                      data-testid={`aigc-mode-${m.key}`}
+                      onClick={() => {
+                        const nextMode = m.key as "gis_guided" | "photo_guided" | "text_only";
+                        setGenerationMode(nextMode);
+                        setStrictReference(nextMode === "gis_guided");
+                      }}
+                      className={`py-1.5 px-1 rounded-lg text-[11.5px] font-bold transition-all ${
+                        generationMode === m.key
+                          ? "bg-white text-[#0071e3] shadow-2xs"
+                          : "text-[#515154] hover:text-[#1d1d1f]"
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
 
-              {/* Hidden file input for streetview / site photo upload */}
-              <input
-                ref={photoInputRef}
-                type="file"
-                accept="image/png,image/jpeg,image/webp"
-                onChange={handleUploadReferencePhoto}
-                className="hidden"
-              />
+                {/* Hidden multi-file input */}
+                <input
+                  ref={photoInputRef}
+                  type="file"
+                  multiple
+                  accept="image/png,image/jpeg,image/webp"
+                  onChange={handleUploadReferencePhoto}
+                  className="hidden"
+                />
 
-              {generationMode === "gis_guided" && (
-                <>
-                  <div className="relative h-[220px] rounded-2xl overflow-hidden border border-black/12 bg-[#1d1d1f] flex items-center justify-center">
-                    {depthPreviewUrl ? (
-                      <img
-                        src={depthPreviewUrl}
-                        alt="地块三维白模底图"
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <svg
-                        viewBox="0 0 400 230"
-                        className="w-full h-full"
-                        preserveAspectRatio="none"
-                      >
-                        <defs>
-                          <linearGradient id="depthGrad" x1="0" y1="0" x2="1" y2="1">
-                            <stop offset="0%" stopColor="#1e293b" />
-                            <stop offset="100%" stopColor="#0f172a" />
-                          </linearGradient>
-                        </defs>
-                        <rect width="400" height="230" fill="url(#depthGrad)" />
-                        <g
-                          stroke={controlMode === "canny" ? "#38bdf8" : "#e2e8f0"}
-                          strokeWidth="1.5"
-                          fill={
-                            controlMode === "canny"
-                              ? "none"
-                              : "rgba(255,255,255,0.16)"
-                          }
-                        >
-                          <polygon points="50,150 120,120 175,145 105,175" />
-                          <polygon points="50,150 50,95 105,120 105,175" />
-                          <polygon points="105,175 105,120 175,90 175,145" />
-                          <polygon points="195,135 275,100 340,130 260,165" />
-                          <polygon points="195,135 195,65 260,95 260,165" />
-                          <polygon points="260,165 260,95 340,60 340,130" />
-                        </g>
-                        <line
-                          x1="20"
-                          y1="205"
-                          x2="380"
-                          y2="75"
-                          stroke="#10b981"
-                          strokeWidth="2.5"
-                          strokeDasharray="6 4"
+                {generationMode === "gis_guided" && (
+                  <>
+                    <div className="relative h-[190px] rounded-2xl overflow-hidden border border-black/12 bg-[#1d1d1f] flex items-center justify-center">
+                      {depthPreviewUrl ? (
+                        <img
+                          src={depthPreviewUrl}
+                          alt="地块三维白模底图"
+                          className="w-full h-full object-cover"
                         />
-                        <text
-                          x="18"
-                          y="26"
-                          fill="#f8fafc"
-                          fontSize="11.5"
-                          fontWeight="bold"
+                      ) : (
+                        <svg
+                          viewBox="0 0 400 230"
+                          className="w-full h-full"
+                          preserveAspectRatio="none"
                         >
-                          地块三维体块参考 ({targetPlot.name})
-                        </text>
-                      </svg>
-                    )}
-                  </div>
+                          <defs>
+                            <linearGradient id="depthGrad" x1="0" y1="0" x2="1" y2="1">
+                              <stop offset="0%" stopColor="#1e293b" />
+                              <stop offset="100%" stopColor="#0f172a" />
+                            </linearGradient>
+                          </defs>
+                          <rect width="400" height="230" fill="url(#depthGrad)" />
+                          <g
+                            stroke={controlMode === "canny" ? "#38bdf8" : "#e2e8f0"}
+                            strokeWidth="1.5"
+                            fill={
+                              controlMode === "canny"
+                                ? "none"
+                                : "rgba(255,255,255,0.16)"
+                            }
+                          >
+                            <polygon points="50,150 120,120 175,145 105,175" />
+                            <polygon points="50,150 50,95 105,120 105,175" />
+                            <polygon points="105,175 105,120 175,90 175,145" />
+                            <polygon points="195,135 275,100 340,130 260,165" />
+                            <polygon points="195,135 195,65 260,95 260,165" />
+                            <polygon points="260,165 260,95 340,60 340,130" />
+                          </g>
+                          <line
+                            x1="20"
+                            y1="205"
+                            x2="380"
+                            y2="75"
+                            stroke="#10b981"
+                            strokeWidth="2.5"
+                            strokeDasharray="6 4"
+                          />
+                          <text
+                            x="18"
+                            y="26"
+                            fill="#f8fafc"
+                            fontSize="11.5"
+                            fontWeight="bold"
+                          >
+                            地块三维体块 ({targetPlot.name})
+                          </text>
+                        </svg>
+                      )}
+                    </div>
 
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 text-[11.5px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-[11.5px]">
+                        <button
+                          type="button"
+                          onClick={() => setControlMode("depth")}
+                          className={`px-2.5 py-1 rounded-lg font-semibold ${
+                            controlMode !== "canny"
+                              ? "bg-[#0071e3]/12 text-[#0071e3]"
+                              : "bg-[#f5f5f7] text-[#515154]"
+                          }`}
+                        >
+                          三维白模
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setControlMode("canny")}
+                          className={`px-2.5 py-1 rounded-lg font-semibold ${
+                            controlMode === "canny"
+                              ? "bg-[#0071e3]/12 text-[#0071e3]"
+                              : "bg-[#f5f5f7] text-[#515154]"
+                          }`}
+                        >
+                          边界线稿
+                        </button>
+                      </div>
                       <button
                         type="button"
-                        onClick={() => setControlMode("depth")}
-                        className={`px-2.5 py-1 rounded-lg font-semibold ${
-                          controlMode !== "canny"
-                            ? "bg-[#0071e3]/12 text-[#0071e3]"
-                            : "bg-[#f5f5f7] text-[#515154]"
-                        }`}
+                        onClick={handleGenerateDepthPreview}
+                        disabled={depthPreviewLoading}
+                        className="px-2.5 py-1 rounded-lg bg-[#f5f5f7] hover:bg-black/8 text-[#1d1d1f] text-[11.5px] font-semibold flex items-center gap-1"
                       >
-                        三维白模体块
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setControlMode("canny")}
-                        className={`px-2.5 py-1 rounded-lg font-semibold ${
-                          controlMode === "canny"
-                            ? "bg-[#0071e3]/12 text-[#0071e3]"
-                            : "bg-[#f5f5f7] text-[#515154]"
-                        }`}
-                      >
-                        建筑边界线稿
+                        {depthPreviewLoading ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        )}
+                        <span>刷新底图</span>
                       </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={handleGenerateDepthPreview}
-                      disabled={depthPreviewLoading}
-                      className="px-3 py-1.5 rounded-xl bg-[#f5f5f7] hover:bg-black/8 text-[#1d1d1f] text-[11.5px] font-semibold flex items-center gap-1"
-                    >
-                      {depthPreviewLoading ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <RefreshCw className="w-3.5 h-3.5" />
+
+                    {/* Optional style/material reference images alongside GIS white model */}
+                    <div className="space-y-1.5 pt-2 border-t border-black/8">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-semibold text-[#515154]">
+                          附加风格 / 材质参考图（可选，最多 3 张）
+                        </span>
+                        {uploadedRefs.length < 3 && (
+                          <button
+                            type="button"
+                            onClick={() => photoInputRef.current?.click()}
+                            disabled={uploadingRef}
+                            className="text-[11px] font-semibold text-[#0071e3] hover:underline flex items-center gap-0.5"
+                          >
+                            <Plus className="w-3 h-3" />
+                            <span>添加</span>
+                          </button>
+                        )}
+                      </div>
+                      {uploadedRefs.length > 0 && (
+                        <div className="grid grid-cols-3 gap-1.5">
+                          {uploadedRefs.slice(0, 3).map((refItem, idx) => (
+                            <div
+                              key={`${refItem.path}-${idx}`}
+                              className="relative h-[54px] rounded-lg overflow-hidden border border-black/10 bg-[#f5f5f7]"
+                            >
+                              <img
+                                src={refItem.url}
+                                alt={refItem.name}
+                                className="w-full h-full object-cover"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveRefAt(idx)}
+                                title="移除"
+                                className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-black/70 text-white text-[10px] leading-none flex items-center justify-center hover:bg-black"
+                              >
+                                ×
+                              </button>
+                            </div>
+                          ))}
+                        </div>
                       )}
-                      <span>刷新地块底图</span>
-                    </button>
-                  </div>
+                    </div>
+                  </>
+                )}
 
-                  <div className="p-2.5 rounded-xl bg-[#f5f5f7] border border-black/6 text-[11.5px] text-[#515154]">
-                    空间底图包含当前地块{" "}
-                    <strong className="text-[#1d1d1f]">{depthMeta.bldgCount} 栋建筑</strong>{" "}
-                    与道路轮廓，可配合下方“约束强度”按需控制体量还原度。
-                  </div>
-                </>
-              )}
-
-              {generationMode === "photo_guided" && (
-                <div className="space-y-3">
-                  <div
-                    onClick={() => photoInputRef.current?.click()}
-                    className="relative h-[220px] rounded-2xl overflow-hidden border-2 border-dashed border-[#0071e3]/40 hover:border-[#0071e3] bg-[#f5f5f7] flex flex-col items-center justify-center cursor-pointer transition-colors"
-                  >
-                    {uploadedRefPreviewUrl ? (
-                      <img
-                        src={uploadedRefPreviewUrl}
-                        alt="已上传参考图片"
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <div className="p-5 text-center space-y-2">
-                        <Upload className="w-8 h-8 text-[#0071e3] mx-auto" />
+                {generationMode === "photo_guided" && (
+                  <div className="space-y-2.5">
+                    {uploadedRefs.length === 0 ? (
+                      <div
+                        onClick={() => photoInputRef.current?.click()}
+                        className="h-[210px] rounded-2xl border-2 border-dashed border-[#0071e3]/35 hover:border-[#0071e3] bg-[#f5f5f7] flex flex-col items-center justify-center cursor-pointer transition-colors p-5 text-center space-y-2"
+                      >
+                        <Upload className="w-7 h-7 text-[#0071e3]" />
                         <div className="text-[13px] font-bold text-[#1d1d1f]">
-                          点击上传任意参考图（街景 / 草图 / 拼贴 / 风格图）
+                          上传 1~4 张参考图
                         </div>
                         <div className="text-[11px] text-[#515154]">
-                          支持 PNG / JPG / WebP · 可选择严格锁构图或自由风格参考
+                          可组合街景/白模定构图 + 风格图定材质与光影
                         </div>
                       </div>
+                    ) : (
+                      <div className="grid grid-cols-2 gap-2">
+                        {uploadedRefs.map((refItem, idx) => (
+                          <div
+                            key={`${refItem.path}-${idx}`}
+                            className="relative h-[98px] rounded-xl overflow-hidden border border-black/10 bg-[#f5f5f7]"
+                          >
+                            <img
+                              src={refItem.url}
+                              alt={refItem.name}
+                              className="w-full h-full object-cover"
+                            />
+                            <span className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded bg-black/65 text-white text-[10px] font-semibold">
+                              图 {idx + 1}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveRefAt(idx)}
+                              title="移除"
+                              className="absolute top-1 right-1 w-5 h-5 rounded-full bg-black/70 text-white text-[11px] leading-none flex items-center justify-center hover:bg-black"
+                            >
+                              ×
+                            </button>
+                          </div>
+                        ))}
+                        {uploadedRefs.length < 4 && (
+                          <button
+                            type="button"
+                            onClick={() => photoInputRef.current?.click()}
+                            disabled={uploadingRef}
+                            className="h-[98px] rounded-xl border-2 border-dashed border-black/15 hover:border-[#0071e3] bg-[#f5f5f7] flex flex-col items-center justify-center text-[#515154] hover:text-[#0071e3] text-[11.5px] font-semibold gap-1 transition-colors"
+                          >
+                            {uploadingRef ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <Plus className="w-4 h-4" />
+                            )}
+                            <span>继续添加</span>
+                          </button>
+                        )}
+                      </div>
                     )}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => photoInputRef.current?.click()}
-                      disabled={uploadingRef}
-                      className="flex-1 py-2 rounded-xl bg-[#0071e3]/10 hover:bg-[#0071e3]/18 text-[#0071e3] text-[12px] font-semibold flex items-center justify-center gap-1.5"
-                    >
-                      {uploadingRef ? (
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                      ) : (
-                        <Upload className="w-4 h-4" />
-                      )}
-                      <span>
-                        {uploadedRefPreviewUrl ? "更换参考图" : "选择本地图片上传"}
-                      </span>
-                    </button>
-                    {uploadedRefPreviewUrl && (
+
+                    <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => {
-                          setUploadedRefPath("");
-                          setUploadedRefPreviewUrl("");
-                        }}
-                        className="px-3 py-2 rounded-xl bg-[#f5f5f7] hover:bg-black/8 text-[#515154] text-[12px] font-semibold"
+                        onClick={() => photoInputRef.current?.click()}
+                        disabled={uploadingRef || uploadedRefs.length >= 4}
+                        className="flex-1 py-2 rounded-xl bg-[#0071e3]/10 hover:bg-[#0071e3]/18 disabled:opacity-50 text-[#0071e3] text-[12px] font-semibold flex items-center justify-center gap-1.5"
                       >
-                        清除
+                        {uploadingRef ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Upload className="w-4 h-4" />
+                        )}
+                        <span>
+                          {uploadedRefs.length >= 4
+                            ? "已达 4 张上限"
+                            : uploadedRefs.length > 0
+                            ? `添加参考图 (${uploadedRefs.length}/4)`
+                            : "选择图片（可多选）"}
+                        </span>
                       </button>
-                    )}
+                      {uploadedRefs.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setUploadedRefs([])}
+                          className="px-3 py-2 rounded-xl bg-[#f5f5f7] hover:bg-black/8 text-[#515154] text-[12px] font-semibold"
+                        >
+                          清空
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              )}
+                )}
 
-              {generationMode === "text_only" && (
-                <div className="h-[268px] rounded-2xl bg-gradient-to-br from-[#eff6ff] via-[#f5f3ff] to-[#ecfdf5] border border-black/8 p-5 flex flex-col justify-center space-y-2.5">
-                  <div className="w-10 h-10 rounded-2xl bg-white shadow-2xs flex items-center justify-center text-[#0071e3]">
-                    <Sparkles className="w-5 h-5" />
+                {generationMode === "text_only" && (
+                  <div className="h-[210px] rounded-2xl bg-[#f5f5f7] border border-black/8 p-5 flex flex-col justify-center items-center text-center space-y-2">
+                    <Sparkles className="w-6 h-6 text-[#0071e3]" />
+                    <div className="text-[13px] font-bold text-[#1d1d1f]">
+                      纯文字生图
+                    </div>
+                    <p className="text-[11.5px] text-[#515154] leading-relaxed max-w-[240px]">
+                      不附带底图，中间提示词原样直传模型。
+                    </p>
                   </div>
-                  <div className="text-[14px] font-bold text-[#1d1d1f]">
-                    纯文字自由创作模式
-                  </div>
-                  <p className="text-[12px] text-[#515154] leading-relaxed">
-                    不附加任何底图或固定规划套话前缀，中间输入的提示词将原样直传生图模型，适合任意风格、材质、尺度与题材的概念推演。
-                  </p>
-                </div>
-              )}
+                )}
+              </div>
 
-              {generationMode !== "text_only" && (
-                <div className="space-y-1.5 pt-1 border-t border-black/8">
-                  <div className="text-[11px] font-bold text-[#515154]">
-                    底图约束强度
-                  </div>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setStrictReference(true)}
-                      className={`p-2 rounded-xl border text-left transition-all ${
-                        strictReference
-                          ? "bg-[#0071e3]/8 border-[#0071e3] text-[#0071e3]"
-                          : "bg-[#f5f5f7] border-black/8 text-[#515154] hover:text-[#1d1d1f]"
-                      }`}
-                    >
-                      <div className="text-[11.5px] font-bold">🔒 严格锁定构图</div>
-                      <div className="text-[10px] opacity-80 mt-0.5">
-                        保留道路红线、体量与透视
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setStrictReference(false)}
-                      className={`p-2 rounded-xl border text-left transition-all ${
-                        !strictReference
-                          ? "bg-[#0071e3]/8 border-[#0071e3] text-[#0071e3]"
-                          : "bg-[#f5f5f7] border-black/8 text-[#515154] hover:text-[#1d1d1f]"
-                      }`}
-                    >
-                      <div className="text-[11.5px] font-bold">🎨 自由参考发挥</div>
-                      <div className="text-[10px] opacity-80 mt-0.5">
-                        提示词原样直传，不强制锁形
-                      </div>
-                    </button>
-                  </div>
-                </div>
+              {(generationMode === "gis_guided" ||
+                (generationMode === "photo_guided" && uploadedRefs.length > 0)) && (
+                <label className="flex items-center gap-2 pt-2 border-t border-black/8 text-[12px] text-[#1d1d1f] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={strictReference}
+                    onChange={(e) => setStrictReference(e.target.checked)}
+                    className="w-3.5 h-3.5 accent-[#0071e3] rounded"
+                  />
+                  <span className="font-medium">尽量保持底图构图与透视</span>
+                </label>
               )}
             </div>
 
-            {/* Step 2 (4 cols): 100% Freeform Custom Prompt Editor + Append-Only Visual Modifiers */}
+            {/* Step 2 (4 cols): Pure Freeform Prompt & Iterative Refinement */}
             <div className="lg:col-span-4 ud-card p-4 flex flex-col justify-between space-y-3">
-              <div className="space-y-3">
-                <div className="flex items-start justify-between gap-2 pb-2 border-b border-black/8">
-                  <div>
-                    <span className="px-2 py-0.5 rounded-full bg-[#8b5cf6]/15 text-[#5b21b6] text-[10.5px] font-bold">
-                      第 2 步 · 全自定义提示词
-                    </span>
-                    <h3 className="text-[14px] font-bold text-[#1d1d1f] mt-0.5">
-                      自由描述画面，无预设风貌限制
-                    </h3>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0 pt-0.5">
+              <div className="flex-1 flex flex-col space-y-2.5">
+                <div className="flex items-center justify-between gap-2 pb-2 border-b border-black/8">
+                  <h3 className="text-[14px] font-bold text-[#1d1d1f]">
+                    {refineSource ? "2. 继续微调指令" : "2. 画面提示词"}
+                  </h3>
+                  <div className="flex items-center gap-2 shrink-0">
                     <span className="text-[11px] font-mono text-[#86868b]">
                       {aigcPrompt.trim().length} 字
                     </span>
@@ -3147,7 +3223,7 @@ export const Workbench02View: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => setAigcPrompt("")}
-                        className="px-2 py-1 rounded-lg bg-[#f5f5f7] hover:bg-black/8 text-[#515154] text-[11px] font-semibold flex items-center gap-1"
+                        className="px-2 py-0.5 rounded-lg bg-[#f5f5f7] hover:bg-black/8 text-[#515154] text-[11px] font-semibold flex items-center gap-1"
                       >
                         <Trash2 className="w-3 h-3" />
                         <span>清空</span>
@@ -3156,143 +3232,127 @@ export const Workbench02View: React.FC = () => {
                   </div>
                 </div>
 
-                <div>
-                  <label className="block text-[11.5px] font-bold text-[#1d1d1f] mb-1">
-                    自定义画面提示词（支持中 / 英双语，原样直传模型）
-                  </label>
-                  <textarea
-                    data-testid="aigc-custom-prompt"
-                    value={aigcPrompt}
-                    onChange={(e) => setAigcPrompt(e.target.value)}
-                    rows={7}
-                    placeholder={
-                      "直接写你想生成的任意空间、材质、业态、人物、天气与画风（绝不强制覆盖或塞入数值套话）：\n例如：雨后黄昏的滨水慢行步道，清水混凝土与暖色木构挑檐，首层玻璃书店透出暖黄灯光，人视街景摄影质感，地面倒映灯影，自然构图..."
-                    }
-                    className="w-full p-3 rounded-xl bg-[#f5f5f7] border border-black/10 text-[12.5px] leading-relaxed text-[#1d1d1f] focus:outline-none focus:bg-white focus:border-[#0071e3] transition-colors resize-y"
-                  />
-                </div>
-
-                {/* Append-only visual modifier chips (never overwrite user text) */}
-                <div className="space-y-2 p-2.5 rounded-xl bg-[#f5f5f7]/80 border border-black/6">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="font-bold text-[#1d1d1f]">
-                      快捷视觉词片（可选）
-                    </span>
-                    <span className="text-[#86868b]">
-                      点击追加/移除，绝不覆盖原文
-                    </span>
-                  </div>
-                  {PROMPT_MODIFIER_GROUPS.map((group) => (
-                    <div
-                      key={group.label}
-                      className="flex items-center gap-1.5 flex-wrap"
-                    >
-                      <span className="text-[10.5px] font-semibold text-[#6e6e73] w-[46px] shrink-0">
-                        {group.label}
-                      </span>
-                      {group.chips.map((chip) => {
-                        const active = aigcPrompt.includes(chip);
-                        return (
-                          <button
-                            key={chip}
-                            type="button"
-                            onClick={() => handleTogglePromptChip(chip)}
-                            className={`px-2 py-0.5 rounded-lg text-[11px] font-medium border transition-all ${
-                              active
-                                ? "bg-[#0071e3] text-white border-[#0071e3]"
-                                : "bg-white hover:bg-[#0071e3]/8 text-[#1d1d1f] border-black/10"
-                            }`}
-                          >
-                            {active ? `✓ ${chip}` : `+ ${chip}`}
-                          </button>
-                        );
-                      })}
+                {refineSource && (
+                  <div className="p-2 rounded-xl bg-[#0071e3]/8 border border-[#0071e3]/25 flex items-center justify-between gap-2.5">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <img
+                        src={refineSource.imageUrl}
+                        alt={refineSource.title}
+                        className="w-11 h-11 rounded-lg object-cover border border-black/10 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-[11.5px] font-bold text-[#0071e3]">
+                          正在基于此图继续微调
+                        </div>
+                        <div className="text-[10.5px] text-[#515154] truncate">
+                          只需写要改动的地方，其余保持一致
+                        </div>
+                      </div>
                     </div>
-                  ))}
-                </div>
+                    <button
+                      type="button"
+                      onClick={() => setRefineSource(null)}
+                      className="px-2 py-1 rounded-lg bg-white hover:bg-black/5 border border-black/10 text-[11px] font-semibold text-[#515154] shrink-0"
+                    >
+                      退出
+                    </button>
+                  </div>
+                )}
+
+                <textarea
+                  data-testid="aigc-custom-prompt"
+                  value={aigcPrompt}
+                  onChange={(e) => setAigcPrompt(e.target.value)}
+                  rows={refineSource ? 8 : 11}
+                  placeholder={
+                    refineSource
+                      ? "直接写想修改的细节，例如：\n把前景路树换成金黄银杏，天空改成雨后黄昏暖光，首层增加暖黄咖啡馆外摆灯光..."
+                      : "中英文均可，原样直传模型：\n例如：雨后黄昏的滨水慢行步道，浅灰清水混凝土与暖色木构挑檐，首层玻璃书店透出暖黄灯光，人视街景摄影质感，地面倒映灯影..."
+                  }
+                  className="w-full flex-1 min-h-[210px] p-3 rounded-xl bg-[#f5f5f7] border border-black/10 text-[12.5px] leading-relaxed text-[#1d1d1f] focus:outline-none focus:bg-white focus:border-[#0071e3] transition-colors resize-y"
+                />
               </div>
 
-              <details className="text-[11.5px] text-[#515154]">
-                <summary className="cursor-pointer font-semibold hover:text-[#1d1d1f] select-none">
-                  高级微调参数（负向排除词 / 本地 SD 参数，默认留空）
-                </summary>
-                <div className="mt-2 space-y-2 p-2.5 rounded-xl bg-[#f5f5f7] border border-black/8">
-                  <div>
-                    <label className="block text-[11px] font-semibold text-[#515154] mb-0.5">
-                      负向排除词 (仅本地 SD WebUI 生效)
-                    </label>
-                    <input
-                      type="text"
-                      value={aigcNegativePrompt}
-                      onChange={(e) => setAigcNegativePrompt(e.target.value)}
-                      placeholder="选填：blurry, watermark, distorted..."
-                      className="w-full px-2 py-1 rounded-lg bg-white border border-black/10 text-[11px] text-[#515154]"
-                    />
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
+              {providerStatus.effectiveProvider === "sd_webui" && (
+                <details className="text-[11.5px] text-[#515154]">
+                  <summary className="cursor-pointer font-semibold hover:text-[#1d1d1f] select-none">
+                    本地 SD WebUI 采样参数
+                  </summary>
+                  <div className="mt-2 space-y-2 p-2.5 rounded-xl bg-[#f5f5f7] border border-black/8">
                     <div>
-                      <span className="text-[10.5px]">本地 SD 重绘幅度：{denoisingStrength.toFixed(2)}</span>
+                      <label className="block text-[11px] font-semibold text-[#515154] mb-0.5">
+                        负向排除词 (Negative Prompt)
+                      </label>
                       <input
-                        type="range"
-                        min={0.25}
-                        max={0.85}
-                        step={0.01}
-                        value={denoisingStrength}
-                        onChange={(e) => setDenoisingStrength(Number(e.target.value))}
-                        className="w-full accent-[#0071e3]"
+                        type="text"
+                        value={aigcNegativePrompt}
+                        onChange={(e) => setAigcNegativePrompt(e.target.value)}
+                        placeholder="选填：blurry, watermark, distorted..."
+                        className="w-full px-2 py-1 rounded-lg bg-white border border-black/10 text-[11px] text-[#515154]"
                       />
                     </div>
-                    <div>
-                      <span className="text-[10.5px]">本地 SD 骨架权重：{controlNetWeight.toFixed(2)}</span>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <span className="text-[10.5px]">重绘幅度：{denoisingStrength.toFixed(2)}</span>
+                        <input
+                          type="range"
+                          min={0.25}
+                          max={0.85}
+                          step={0.01}
+                          value={denoisingStrength}
+                          onChange={(e) => setDenoisingStrength(Number(e.target.value))}
+                          className="w-full accent-[#0071e3]"
+                        />
+                      </div>
+                      <div>
+                        <span className="text-[10.5px]">骨架权重：{controlNetWeight.toFixed(2)}</span>
+                        <input
+                          type="range"
+                          min={0.5}
+                          max={1.8}
+                          step={0.05}
+                          value={controlNetWeight}
+                          onChange={(e) => setControlNetWeight(Number(e.target.value))}
+                          className="w-full accent-[#10b981]"
+                        />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
                       <input
-                        type="range"
-                        min={0.5}
-                        max={1.8}
-                        step={0.05}
-                        value={controlNetWeight}
-                        onChange={(e) => setControlNetWeight(Number(e.target.value))}
-                        className="w-full accent-[#10b981]"
+                        type="number"
+                        min={15}
+                        max={60}
+                        value={sampleSteps}
+                        onChange={(e) => setSampleSteps(Number(e.target.value) || 28)}
+                        placeholder="采样步数"
+                        className="px-2 py-1 rounded-lg bg-white border border-black/10 text-[11px]"
+                      />
+                      <input
+                        type="number"
+                        value={renderSeed}
+                        onChange={(e) => setRenderSeed(Number(e.target.value) || 20260701)}
+                        placeholder="随机种子"
+                        className="px-2 py-1 rounded-lg bg-white border border-black/10 text-[11px] font-mono"
                       />
                     </div>
                   </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      type="number"
-                      min={15}
-                      max={60}
-                      value={sampleSteps}
-                      onChange={(e) => setSampleSteps(Number(e.target.value) || 28)}
-                      placeholder="采样步数"
-                      className="px-2 py-1 rounded-lg bg-white border border-black/10 text-[11px]"
-                    />
-                    <input
-                      type="number"
-                      value={renderSeed}
-                      onChange={(e) => setRenderSeed(Number(e.target.value) || 20260701)}
-                      placeholder="随机种子"
-                      className="px-2 py-1 rounded-lg bg-white border border-black/10 text-[11px] font-mono"
-                    />
-                  </div>
-                </div>
-              </details>
+                </details>
+              )}
             </div>
 
-            {/* Step 3 (4 cols): Model, Aspect Ratio (All 5), Clarity & One-Click Generate */}
+            {/* Step 3 (4 cols): Model, Aspect Ratio, Resolution & Generate */}
             <div className="lg:col-span-4 ud-card p-4 flex flex-col justify-between space-y-4">
               <div className="space-y-3.5">
                 <div className="pb-2 border-b border-black/8">
-                  <span className="px-2 py-0.5 rounded-full bg-[#10b981]/15 text-[#065f46] text-[10.5px] font-bold">
-                    第 3 步 · 模型、画幅与生成
-                  </span>
-                  <h3 className="text-[14px] font-bold text-[#1d1d1f] mt-0.5">
-                    自由切换模型与 5 档画幅，一键出图
+                  <h3 className="text-[14px] font-bold text-[#1d1d1f]">
+                    3. 模型与画幅
                   </h3>
                 </div>
 
-                <div className="space-y-3 bg-[#f5f5f7] p-3 rounded-2xl border border-black/8">
+                <div className="space-y-3">
                   <div>
-                    <label className="block text-[11.5px] font-bold text-[#1d1d1f] mb-1.5">
-                      云端生图模型（免进设置直接切换）
+                    <label className="block text-[11.5px] font-bold text-[#515154] mb-1.5">
+                      生图模型
                     </label>
                     <div className="grid grid-cols-1 gap-1.5">
                       {GEMINI_MODEL_CHOICES.map((m) => (
@@ -3300,22 +3360,22 @@ export const Workbench02View: React.FC = () => {
                           key={m.id}
                           type="button"
                           onClick={() => setSelectedGeminiModel(m.id)}
-                          className={`px-2.5 py-2 rounded-xl border text-left transition-all ${
+                          className={`px-3 py-2 rounded-xl border text-left transition-all ${
                             selectedGeminiModel === m.id
-                              ? "bg-white border-[#0071e3] text-[#0071e3] shadow-2xs"
-                              : "bg-white/65 border-black/8 text-[#515154] hover:text-[#1d1d1f]"
+                              ? "bg-[#0071e3]/6 border-[#0071e3] text-[#0071e3]"
+                              : "bg-[#f5f5f7] border-black/8 text-[#515154] hover:text-[#1d1d1f]"
                           }`}
                         >
                           <div className="text-[12px] font-bold">{m.title}</div>
-                          <div className="text-[10px] opacity-85 mt-0.5">{m.sub}</div>
+                          <div className="text-[10.5px] opacity-80 mt-0.5">{m.sub}</div>
                         </button>
                       ))}
                     </div>
                   </div>
 
                   <div>
-                    <label className="block text-[11.5px] font-bold text-[#1d1d1f] mb-1.5">
-                      图面比例（全 5 档画幅开放）
+                    <label className="block text-[11.5px] font-bold text-[#515154] mb-1.5">
+                      画幅比例
                     </label>
                     <div className="grid grid-cols-5 gap-1.5">
                       {ASPECT_RATIO_CHOICES.map((item) => (
@@ -3323,96 +3383,67 @@ export const Workbench02View: React.FC = () => {
                           key={item.key}
                           type="button"
                           onClick={() => setAspectRatio(item.key)}
-                          className={`py-1.5 px-1 rounded-xl border text-center transition-all ${
+                          className={`py-2 px-1 rounded-xl border text-center transition-all ${
                             aspectRatio === item.key
-                              ? "bg-white border-[#0071e3] text-[#0071e3] shadow-2xs"
-                              : "bg-white/65 border-black/8 text-[#515154] hover:text-[#1d1d1f]"
+                              ? "bg-[#0071e3]/6 border-[#0071e3] text-[#0071e3]"
+                              : "bg-[#f5f5f7] border-black/8 text-[#515154] hover:text-[#1d1d1f]"
                           }`}
                         >
                           <div className="text-[11.5px] font-bold">{item.title}</div>
-                          <div className="text-[9.5px] mt-0.5 leading-tight">{item.sub}</div>
+                          <div className="text-[10px] opacity-80 mt-0.5">{item.sub}</div>
                         </button>
                       ))}
                     </div>
                   </div>
 
                   <div>
-                    <label className="block text-[11.5px] font-bold text-[#1d1d1f] mb-1.5">
-                      输出清晰度
+                    <label className="block text-[11.5px] font-bold text-[#515154] mb-1.5">
+                      清晰度
                     </label>
                     <div className="grid grid-cols-2 gap-2">
                       {[
-                        { key: "1K", title: "标准高清 (1K)", sub: "日常推演 · 速度最快" },
-                        { key: "2K", title: "展板超清 (2K)", sub: "最终排版 · 细节丰富" },
+                        { key: "1K", title: "1K 标准高清", sub: "推演更快" },
+                        { key: "2K", title: "2K 展板超清", sub: "细节更丰富" },
                       ].map((sz) => (
                         <button
                           key={sz.key}
                           type="button"
                           onClick={() => setImageSize(sz.key as any)}
-                          className={`p-2 rounded-xl border text-left transition-all ${
+                          className={`px-3 py-2 rounded-xl border text-left transition-all ${
                             imageSize === sz.key
-                              ? "bg-white border-[#0071e3] text-[#0071e3] shadow-2xs"
-                              : "bg-white/65 border-black/8 text-[#515154] hover:text-[#1d1d1f]"
+                              ? "bg-[#0071e3]/6 border-[#0071e3] text-[#0071e3]"
+                              : "bg-[#f5f5f7] border-black/8 text-[#515154] hover:text-[#1d1d1f]"
                           }`}
                         >
                           <div className="text-[12px] font-bold">{sz.title}</div>
-                          <div className="text-[10px] mt-0.5">{sz.sub}</div>
+                          <div className="text-[10.5px] opacity-80 mt-0.5">{sz.sub}</div>
                         </button>
                       ))}
                     </div>
                   </div>
                 </div>
-
-                <div className="p-2.5 rounded-xl bg-[#0071e3]/[0.05] border border-[#0071e3]/15 text-[11.5px] text-[#515154] space-y-0.5">
-                  <div className="font-bold text-[#1d1d1f]">📌 当前出图配置</div>
-                  <div>
-                    • 空间方式：
-                    {generationMode === "photo_guided"
-                      ? strictReference
-                        ? "参考图（严格锁构图）"
-                        : "参考图（自由参考）"
-                      : generationMode === "text_only"
-                      ? "纯文字自由创作"
-                      : strictReference
-                      ? "地块三维白模（严格锁构图）"
-                      : "地块白模（自由参考）"}
-                  </div>
-                  <div>
-                    • 提示词策略：
-                    {generationMode === "text_only" || !strictReference
-                      ? "100% 原样直传（零前缀干扰）"
-                      : "简洁构图锁定 + 原样提示词"}
-                  </div>
-                  <div>
-                    • 模型规格：
-                    {selectedGeminiModel === "gemini-3-pro-image"
-                      ? "Nano Banana Pro"
-                      : "Nano Banana 2.1"}{" "}
-                    · {aspectRatio} · {imageSize}
-                  </div>
-                </div>
               </div>
 
-              <div className="space-y-2">
-                <button
-                  type="button"
-                  data-testid="aigc-generate-btn"
-                  onClick={handleDispatchControlNetRender}
-                  disabled={renderingAigc}
-                  className="w-full py-3.5 rounded-2xl bg-[#0071e3] hover:bg-[#0077ed] disabled:opacity-65 text-white text-[14px] font-bold shadow-sm flex items-center justify-center gap-2 transition-colors"
-                >
-                  {renderingAigc ? (
-                    <Loader2 className="w-4.5 h-4.5 animate-spin" />
-                  ) : (
-                    <Sparkles className="w-4.5 h-4.5" />
-                  )}
-                  <span>
-                    {renderingAigc
-                      ? renderProgressMsg || "正在生成效果图..."
-                      : "✨ 一键生成效果图"}
-                  </span>
-                </button>
-              </div>
+              <button
+                type="button"
+                data-testid="aigc-generate-btn"
+                onClick={handleDispatchControlNetRender}
+                disabled={renderingAigc}
+                className="w-full py-3.5 rounded-2xl bg-[#0071e3] hover:bg-[#0077ed] disabled:opacity-65 text-white text-[14px] font-bold shadow-sm flex items-center justify-center gap-2 transition-colors"
+              >
+                {renderingAigc ? (
+                  <Loader2 className="w-4.5 h-4.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-4.5 h-4.5" />
+                )}
+                <span>
+                  {renderingAigc
+                    ? renderProgressMsg || "正在生成..."
+                    : refineSource
+                    ? "✨ 应用微调修改"
+                    : "✨ 生成效果图"}
+                </span>
+              </button>
             </div>
           </div>
 
@@ -3422,12 +3453,15 @@ export const Workbench02View: React.FC = () => {
               <div className="flex items-center gap-2">
                 <ImageIcon className="w-4.5 h-4.5 text-[#0071e3]" />
                 <h3 className="text-[14.5px] font-bold text-[#1d1d1f]">
-                  效果图成果画廊
+                  成果画廊
                 </h3>
                 <span className="px-2 py-0.5 rounded-full bg-black/6 text-[11px] font-semibold text-[#515154]">
-                  共 {renderGallery.length} 张方案图
+                  {renderGallery.length} 张
                 </span>
               </div>
+              <span className="text-[11px] text-[#86868b]">
+                点击图片放大预览 · 支持直接基于任意历史图继续微调
+              </span>
             </div>
 
             {renderGallery.length === 0 ? (
@@ -3436,7 +3470,7 @@ export const Workbench02View: React.FC = () => {
                   暂无历史生成图
                 </div>
                 <div className="text-[11.5px] text-[#515154]">
-                  在上方自由写下画面描述并点击「一键生成效果图」，成品会自动归档到这里并支持一键导入阶段 10 卷帘对比。
+                  在上方输入提示词点击生成后，成品会自动归档到这里。
                 </div>
               </div>
             ) : (
@@ -3447,27 +3481,32 @@ export const Workbench02View: React.FC = () => {
                   className="p-3 rounded-2xl bg-[#f5f5f7] border border-black/8 flex flex-col justify-between space-y-2.5"
                 >
                   <div>
-                    <div className="h-[175px] rounded-xl overflow-hidden bg-gradient-to-br from-[#dbeafe] via-[#e0e7ff] to-[#d1fae5] border border-black/8 relative flex items-center justify-center">
+                    <div
+                      onClick={() => item.imageUrl && setLightboxItem(item)}
+                      className={`h-[175px] rounded-xl overflow-hidden bg-gradient-to-br from-[#dbeafe] via-[#e0e7ff] to-[#d1fae5] border border-black/8 relative flex items-center justify-center ${
+                        item.imageUrl ? "cursor-zoom-in" : ""
+                      }`}
+                    >
                       {item.imageUrl ? (
                         <img
                           src={item.imageUrl}
                           alt={item.title}
-                          className="w-full h-full object-cover"
+                          className="w-full h-full object-cover hover:scale-[1.02] transition-transform"
                         />
                       ) : (
                         <div className="p-4 text-center space-y-1">
                           <Building2 className="w-8 h-8 text-[#0071e3] mx-auto" />
-                          <div className="text-[12px] font-bold text-[#1d1d1f]">
-                            {item.stylePreset} · 示范效果图
-                          </div>
-                          <div className="text-[10.5px] text-[#515154]">
-                            {item.controlMode} · FAR {item.far.toFixed(2)}
+                          <div className="text-[11px] text-[#515154]">
+                            {item.controlMode}
                           </div>
                         </div>
                       )}
-                      <span className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-white/90 text-[#1d1d1f] text-[10px] font-bold shadow-2xs">
-                        {item.stylePreset}
-                      </span>
+                      {item.aspectRatio && (
+                        <span className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-white/90 text-[#1d1d1f] text-[10px] font-bold shadow-2xs">
+                          {item.aspectRatio}
+                          {item.imageSize ? ` · ${item.imageSize}` : ""}
+                        </span>
+                      )}
                       {item.engineLabel && (
                         <span className="absolute top-2 right-2 px-2 py-0.5 rounded-full bg-[#1d1d1f]/80 text-white text-[10px] font-semibold">
                           {item.engineLabel}
@@ -3476,39 +3515,61 @@ export const Workbench02View: React.FC = () => {
                     </div>
 
                     <div className="mt-2">
-                      <div className="text-[13px] font-bold text-[#1d1d1f] truncate">
+                      <div className="text-[12.5px] font-bold text-[#1d1d1f] truncate">
                         {item.title}
                       </div>
-                      <div className="text-[11px] text-[#515154] line-clamp-2 mt-0.5">
-                        {item.prompt}
-                      </div>
+                      {item.prompt && (
+                        <div className="text-[11px] text-[#515154] line-clamp-2 mt-0.5">
+                          {item.prompt}
+                        </div>
+                      )}
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-black/8 text-[11px]">
-                    <span className="text-[#515154] truncate">{item.createdAt}</span>
-                    <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex items-center justify-between gap-1.5 pt-2 border-t border-black/8 text-[11px] flex-wrap">
+                    <span className="text-[#86868b] text-[10.5px] truncate">{item.createdAt}</span>
+                    <div className="flex items-center gap-1 shrink-0 flex-wrap">
+                      {item.imageUrl && item.outputPath && (
+                        <button
+                          type="button"
+                          onClick={() => handleStartRefine(item)}
+                          className="px-2 py-1 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] text-white font-semibold"
+                        >
+                          继续微调
+                        </button>
+                      )}
+                      {item.prompt && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRefineSource(null);
+                            setAigcPrompt(item.prompt);
+                            window.scrollTo({ top: 0, behavior: "smooth" });
+                          }}
+                          className="px-2 py-1 rounded-lg bg-white hover:bg-black/5 border border-black/10 text-[#1d1d1f] font-semibold"
+                        >
+                          复用词
+                        </button>
+                      )}
                       {item.imageUrl && (
                         <button
                           type="button"
                           onClick={() => handleApplyToBeforeAfter(item)}
-                          className="flex items-center gap-1 px-2 py-1 rounded-lg bg-[#10b981]/12 hover:bg-[#10b981]/20 text-[#065f46] font-semibold"
+                          className="flex items-center gap-0.5 px-2 py-1 rounded-lg bg-[#10b981]/12 hover:bg-[#10b981]/20 text-[#065f46] font-semibold"
                         >
                           <ArrowLeftRight className="w-3 h-3" />
-                          <span>设为前后对比</span>
+                          <span>对比</span>
                         </button>
                       )}
                       <button
                         type="button"
                         onClick={() =>
-                          openInExplorer(
-                            item.outputPath || "output/aigc"
-                          )
+                          openInExplorer(item.outputPath || "output/aigc")
                         }
-                        className="flex items-center gap-1 px-2 py-1 rounded-lg bg-white hover:bg-[#0071e3]/10 border border-black/10 text-[#0071e3] font-semibold"
+                        title="打开本地目录"
+                        className="p-1 rounded-lg bg-white hover:bg-[#0071e3]/10 border border-black/10 text-[#0071e3]"
                       >
                         <FolderOpen className="w-3.5 h-3.5" />
-                        <span>打开目录</span>
                       </button>
                     </div>
                   </div>
@@ -3517,6 +3578,58 @@ export const Workbench02View: React.FC = () => {
             </div>
             )}
           </div>
+
+          {lightboxItem?.imageUrl && (
+            <div
+              onClick={() => setLightboxItem(null)}
+              className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-6"
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="max-w-5xl w-full bg-white rounded-2xl overflow-hidden shadow-2xl border border-black/10"
+              >
+                <div className="flex items-center justify-between px-4 py-3 border-b border-black/8">
+                  <div className="text-[13px] font-bold text-[#1d1d1f] truncate">
+                    {lightboxItem.title}
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {lightboxItem.outputPath && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = lightboxItem;
+                          setLightboxItem(null);
+                          handleStartRefine(target);
+                        }}
+                        className="px-3 py-1 rounded-lg bg-[#0071e3] text-white text-[12px] font-semibold"
+                      >
+                        基于此图继续微调
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setLightboxItem(null)}
+                      className="px-2.5 py-1 rounded-lg bg-[#f5f5f7] hover:bg-black/8 text-[12px] font-semibold text-[#1d1d1f]"
+                    >
+                      关闭
+                    </button>
+                  </div>
+                </div>
+                <div className="bg-[#111318] flex items-center justify-center max-h-[75vh]">
+                  <img
+                    src={lightboxItem.imageUrl}
+                    alt={lightboxItem.title}
+                    className="max-h-[75vh] max-w-full object-contain"
+                  />
+                </div>
+                {lightboxItem.prompt && (
+                  <div className="px-4 py-2.5 text-[12px] text-[#515154] bg-[#f5f5f7] border-t border-black/8">
+                    {lightboxItem.prompt}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

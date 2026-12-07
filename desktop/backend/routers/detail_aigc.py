@@ -405,6 +405,8 @@ class Stage15RenderRequest(BaseModel):
     image_size: str = "1K"
     mode: str = "img2img"
     base_image_path: str | None = None
+    reference_image_paths: list[str] = Field(default_factory=list)
+    refine_source_path: str | None = None
     controlnet_type: str = "depth"
     control_mode: str | None = None
     target_plot_name: str | None = None
@@ -715,10 +717,13 @@ def _scan_aigc_gallery_and_basemaps() -> tuple[list[dict[str, Any]], list[dict[s
                 {
                     "id": sidecar.get("id") or p.stem,
                     "title": sidecar.get("title") or p.stem,
-                    "style_preset": sidecar.get("style_preset") or "历史街区修缮",
+                    "style_preset": sidecar.get("style_preset") or "自定义方案",
                     "prompt": sidecar.get("prompt") or "",
                     "engine": sidecar.get("engine") or "deterministic_concept_synthesis",
                     "engine_label": sidecar.get("engine_label") or "内置离线概念合成",
+                    "model": sidecar.get("model") or "",
+                    "aspect_ratio": sidecar.get("aspect_ratio") or "",
+                    "image_size": sidecar.get("image_size") or "",
                     "generation_mode": sidecar.get("generation_mode") or "gis_guided",
                     "control_mode": sidecar.get("control_mode") or "GIS 三维白模约束",
                     "filename": p.name,
@@ -1196,40 +1201,67 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
             )
             model_short = get_gemini_model_short_label(eff_gemini_model)
             try:
-                ref_img_path: Path | None = None
+                ref_img_paths: list[Path] = []
+                seen_ref_keys: set[str] = set()
+
+                def _push_ref(candidate: str | Path | None) -> None:
+                    if not candidate or len(ref_img_paths) >= 4:
+                        return
+                    p = Path(candidate)
+                    if not p.exists():
+                        return
+                    key = str(p.resolve())
+                    if key in seen_ref_keys:
+                        return
+                    seen_ref_keys.add(key)
+                    ref_img_paths.append(p)
+
                 gen_mode = req.generation_mode or "gis_guided"
-                if gen_mode == "photo_guided":
-                    if req.base_image_path and Path(req.base_image_path).exists():
-                        ref_img_path = Path(req.base_image_path)
-                    else:
-                        cn_mode = "white_model" if eff_cn == "normal" else eff_cn
-                        ref_img_path, _ = _synthesize_conditioning_image(
-                            cn_mode, "birdseye_sw", tp.get("name"), req.width, req.height
-                        )
-                        gen_mode = "gis_guided"
+                is_refine = bool(req.refine_source_path and Path(req.refine_source_path).exists())
+
+                if is_refine:
+                    _push_ref(req.refine_source_path)
+                    for extra_p in req.reference_image_paths:
+                        _push_ref(extra_p)
+                elif gen_mode == "photo_guided":
+                    _push_ref(req.base_image_path)
+                    for extra_p in req.reference_image_paths:
+                        _push_ref(extra_p)
+                    if not ref_img_paths:
+                        gen_mode = "text_only"
                 elif gen_mode != "text_only":
                     if req.base_image_path and Path(req.base_image_path).exists():
-                        ref_img_path = Path(req.base_image_path)
+                        _push_ref(req.base_image_path)
                     else:
                         cn_mode = "white_model" if eff_cn == "normal" else eff_cn
-                        ref_img_path, _ = _synthesize_conditioning_image(
+                        gis_ref, _ = _synthesize_conditioning_image(
                             cn_mode, "birdseye_sw", tp.get("name"), req.width, req.height
                         )
+                        _push_ref(gis_ref)
+                    for extra_p in req.reference_image_paths:
+                        _push_ref(extra_p)
 
                 ctx.update(
                     progress=45,
-                    message=f"正在调用 {model_short} 云端生成规划效果图...",
-                    log=f"发送多模态规划请求 ({gen_mode}, {req.aspect_ratio}, {req.image_size})",
+                    message=f"正在调用 {model_short} 云端{'微调' if is_refine else '生成'}效果图...",
+                    log=f"发送多模态请求 ({'refine' if is_refine else gen_mode}, refs={len(ref_img_paths)}, {req.aspect_ratio}, {req.image_size})",
                 )
                 gem_engine = GeminiImageEngine(model=eff_gemini_model)
+                gen_kwargs: dict[str, Any] = {
+                    "reference_image": ref_img_paths[0] if ref_img_paths else None,
+                    "generation_mode": gen_mode,
+                    "aspect_ratio": req.aspect_ratio or "16:9",
+                    "image_size": req.image_size or "1K",
+                    "verbatim_prompt": req.verbatim_prompt,
+                    "strict_reference": req.strict_reference,
+                }
+                if len(ref_img_paths) > 1:
+                    gen_kwargs["reference_images"] = ref_img_paths[1:]
+                if is_refine:
+                    gen_kwargs["refine_mode"] = True
                 gem_res = gem_engine.generate(
                     prompt=prompt_text,
-                    reference_image=ref_img_path,
-                    generation_mode=gen_mode,
-                    aspect_ratio=req.aspect_ratio or "16:9",
-                    image_size=req.image_size or "1K",
-                    verbatim_prompt=req.verbatim_prompt,
-                    strict_reference=req.strict_reference,
+                    **gen_kwargs,
                 )
                 gem_res.image.save(output_path, "PNG")
                 save_stage_output("15", SK.AIGC_IMAGE, str(output_path))

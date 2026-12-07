@@ -321,3 +321,44 @@ def test_generate_verbatim_prompt_and_flexible_reference(tmp_path: Path, monkeyp
     )
     assert payloads[2]["input"][0]["text"].endswith(raw_prompt)
     assert "违章超高" not in payloads[2]["input"][0]["text"]
+
+
+def test_generate_multi_reference_images_and_refine_mode(tmp_path: Path, monkeypatch) -> None:
+    payloads: list[dict[str, Any]] = []
+    refs = []
+    for idx in range(5):
+        p = tmp_path / f"ref_{idx}.png"
+        Image.new("RGB", (160, 120), (40 * idx, 80, 160)).save(p, "PNG")
+        refs.append(p)
+    out_b64 = _make_sample_png_b64((100, 150, 200), (160, 90))
+
+    def _fake_post(url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: float):
+        payloads.append(json)
+        return _DummyResponse(200, {"id": f"inter_m_{len(payloads)}", "output_image": {"data": out_b64}})
+
+    monkeypatch.setattr(requests, "post", _fake_post)
+    engine = GeminiImageEngine(api_key="sk-test-unit-key", model="gemini-nano-banana-2.1")
+
+    # 1) Multi-reference images capped at 4
+    engine.generate(
+        prompt="图1定构图，图2定木构材质",
+        reference_image=refs[0],
+        reference_images=refs[1:],
+        generation_mode="photo_guided",
+        verbatim_prompt=True,
+        strict_reference=False,
+    )
+    img_blocks = [b for b in payloads[0]["input"] if b["type"] == "image"]
+    assert len(img_blocks) == 4
+    assert payloads[0]["input"][0]["text"] == "图1定构图，图2定木构材质"
+
+    # 2) Stateless iterative refine mode attaches source image + targeted edit instruction
+    engine.generate(
+        prompt="把前景行道树换成银杏，天空改成雨后黄昏",
+        reference_image=refs[0],
+        generation_mode="text_only",
+        refine_mode=True,
+    )
+    assert len(payloads[1]["input"]) == 2
+    assert "微调" in payloads[1]["input"][0]["text"]
+    assert "把前景行道树换成银杏" in payloads[1]["input"][0]["text"]

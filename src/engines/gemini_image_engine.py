@@ -144,8 +144,13 @@ def is_gemini_image_configured() -> bool:
     return bool(get_configured_gemini_api_key())
 
 
-def _encode_reference_image(source: Path | str | Image.Image | bytes) -> tuple[str, str]:
-    """Load, validate, cap max dimension to 2048px, and return `(base64_str, mime_type)`."""
+def _encode_reference_image(
+    source: Path | str | Image.Image | bytes,
+    *,
+    max_dim_limit: int = 2048,
+    max_bytes_soft: int = 2_400_000,
+) -> tuple[str, str]:
+    """Load, validate, cap max dimension, and return `(base64_str, mime_type)`."""
     if isinstance(source, Image.Image):
         img = source.copy()
     elif isinstance(source, (bytes, bytearray)):
@@ -159,14 +164,21 @@ def _encode_reference_image(source: Path | str | Image.Image | bytes) -> tuple[s
 
     img = img.convert("RGB")
     max_dim = max(img.size)
-    if max_dim > 2048:
-        scale = 2048.0 / float(max_dim)
+    if max_dim > max_dim_limit:
+        scale = float(max_dim_limit) / float(max_dim)
         new_size = (max(64, int(img.width * scale)), max(64, int(img.height * scale)))
         img = img.resize(new_size, Image.Resampling.LANCZOS)
 
     buf = BytesIO()
     img.save(buf, format="PNG")
-    return base64.b64encode(buf.getvalue()).decode("ascii"), "image/png"
+    raw_bytes = buf.getvalue()
+    mime_type = "image/png"
+    if len(raw_bytes) > max_bytes_soft:
+        jpg_buf = BytesIO()
+        img.save(jpg_buf, format="JPEG", quality=90, optimize=True)
+        raw_bytes = jpg_buf.getvalue()
+        mime_type = "image/jpeg"
+    return base64.b64encode(raw_bytes).decode("ascii"), mime_type
 
 
 def _build_urban_planning_prompt(
@@ -176,9 +188,15 @@ def _build_urban_planning_prompt(
     *,
     verbatim_prompt: bool = False,
     strict_reference: bool = True,
+    refine_mode: bool = False,
 ) -> str:
-    """Compose image prompt; supports full verbatim passthrough or optional spatial anchoring."""
+    """Compose image prompt; supports full verbatim passthrough, iterative refine, or optional spatial anchoring."""
     clean_prompt = (prompt or "").strip() or "现代宜居历史街区微更新城市设计效果图，温暖自然光影，建筑摄影写实风格"
+    if refine_mode and has_reference:
+        return (
+            "基于所附第 1 张当前效果图进行局部微调，保持未提及的构图、透视与主体场景一致，仅按以下要求修改：\n"
+            f"{clean_prompt}"
+        )
     if verbatim_prompt:
         if not has_reference or generation_mode == "text_only" or not strict_reference:
             return clean_prompt
@@ -286,14 +304,16 @@ class GeminiImageEngine:
         prompt: str,
         *,
         reference_image: Path | str | Image.Image | bytes | None = None,
+        reference_images: list[Path | str | Image.Image | bytes] | None = None,
         generation_mode: str = "gis_guided",
         aspect_ratio: str = "16:9",
         image_size: str = "1K",
         previous_interaction_id: str | None = None,
         verbatim_prompt: bool = False,
         strict_reference: bool = True,
+        refine_mode: bool = False,
     ) -> GeminiImageResult:
-        """Generate or edit an image via Gemini Interactions API."""
+        """Generate or edit an image via Gemini Interactions API (supports up to 4 reference images)."""
         if not self.api_key:
             raise GeminiImageError(
                 "尚未配置 Google Gemini API Key，请在右上角「系统设置」中填入密钥后重试。",
@@ -302,7 +322,22 @@ class GeminiImageEngine:
 
         safe_aspect = aspect_ratio if aspect_ratio in SUPPORTED_ASPECT_RATIOS else "16:9"
         safe_size = image_size.upper() if image_size and image_size.upper() in SUPPORTED_IMAGE_SIZES else "1K"
-        has_ref = reference_image is not None and generation_mode != "text_only"
+
+        all_refs: list[Path | str | Image.Image | bytes] = []
+        seen_paths: set[str] = set()
+        for item in ([reference_image] if reference_image is not None else []) + list(reference_images or []):
+            if item is None:
+                continue
+            if isinstance(item, (Path, str)):
+                norm = str(Path(item))
+                if norm in seen_paths:
+                    continue
+                seen_paths.add(norm)
+            all_refs.append(item)
+            if len(all_refs) >= 4:
+                break
+
+        has_ref = bool(all_refs) and (generation_mode != "text_only" or refine_mode)
 
         final_text = _build_urban_planning_prompt(
             prompt,
@@ -310,18 +345,26 @@ class GeminiImageEngine:
             has_ref,
             verbatim_prompt=verbatim_prompt,
             strict_reference=strict_reference,
+            refine_mode=refine_mode,
         )
         input_blocks: list[dict[str, Any]] = [{"type": "text", "text": final_text}]
 
-        if has_ref and reference_image is not None:
-            b64_data, mime_type = _encode_reference_image(reference_image)
-            input_blocks.append(
-                {
-                    "type": "image",
-                    "mime_type": mime_type,
-                    "data": b64_data,
-                }
-            )
+        if has_ref:
+            per_dim = 2048 if len(all_refs) == 1 else (1536 if len(all_refs) == 2 else 1280)
+            per_bytes = 2_400_000 if len(all_refs) == 1 else max(900_000, 4_200_000 // len(all_refs))
+            for ref_item in all_refs:
+                b64_data, mime_type = _encode_reference_image(
+                    ref_item,
+                    max_dim_limit=per_dim,
+                    max_bytes_soft=per_bytes,
+                )
+                input_blocks.append(
+                    {
+                        "type": "image",
+                        "mime_type": mime_type,
+                        "data": b64_data,
+                    }
+                )
 
         payload: dict[str, Any] = {
             "model": self.model,
