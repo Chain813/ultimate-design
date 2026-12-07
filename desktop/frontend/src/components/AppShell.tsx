@@ -509,7 +509,9 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
       const res = await apiPost<any>("/api/v1/system/settings/test-image", {
         image_provider: settingsForm.image_provider || "auto",
         gemini_api_key: settingsForm.gemini_api_key?.trim() || undefined,
-        gemini_base_url: settingsForm.gemini_base_url?.trim() || undefined,
+        gemini_base_url:
+          settingsForm.gemini_base_url?.trim() ||
+          "https://generativelanguage.googleapis.com",
         gemini_image_model: settingsForm.gemini_image_model || "gemini-nano-banana-2.1",
         sd_url: settingsForm.sd_api_url || "http://127.0.0.1:7860",
       });
@@ -540,7 +542,8 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
         llm_base_url: settingsForm.llm_base_url,
         image_provider: settingsForm.image_provider || "auto",
         gemini_base_url:
-          settingsForm.gemini_base_url || "https://generativelanguage.googleapis.com",
+          settingsForm.gemini_base_url?.trim() ||
+          "https://generativelanguage.googleapis.com",
         gemini_image_model:
           settingsForm.gemini_image_model || "gemini-nano-banana-2.1",
         sd_url: settingsForm.sd_api_url,
@@ -572,6 +575,10 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
         llm_api_key_masked: saved?.api_key_masked || prev.llm_api_key_masked,
         gemini_api_key_masked:
           saved?.gemini_api_key_masked || prev.gemini_api_key_masked,
+        gemini_base_url:
+          saved?.gemini_base_url ||
+          prev.gemini_base_url?.trim() ||
+          "https://generativelanguage.googleapis.com",
         has_gemini_key: Boolean(saved?.has_gemini_key ?? prev.has_gemini_key),
         baidu_ak_masked: saved?.baidu_ak_masked || prev.baidu_ak_masked,
       }));
@@ -1514,7 +1521,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                     <div>
                       <div className="flex items-center justify-between mb-1">
                         <label className="block text-[11.5px] font-semibold text-[#1d1d1f]">
-                          生图密钥（支持官方 Gemini Key 或中转站 `ud_live_` 个人密钥）{" "}
+                          生图密钥（支持官方 Gemini Key 或中转站 ud_live_ 个人密钥）{" "}
                           {settingsForm.gemini_api_key_masked && (
                             <span className="text-[11px] text-[#10b981] font-normal">
                               (已配置: {settingsForm.gemini_api_key_masked})
@@ -1553,10 +1560,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                       <input
                         type="text"
                         data-testid="settings-gemini-base-url"
-                        value={
-                          settingsForm.gemini_base_url ||
-                          "https://generativelanguage.googleapis.com"
-                        }
+                        value={settingsForm.gemini_base_url ?? ""}
                         onChange={(e) =>
                           setSettingsForm((s) => ({
                             ...s,

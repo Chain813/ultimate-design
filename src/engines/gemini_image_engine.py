@@ -3,7 +3,6 @@
 Supports:
 - `gemini-nano-banana-2.1` (default balanced workhorse)
 - `gemini-3-pro-image` (high-precision architectural detailing & text rendering)
-- `gemini-3.1-flash-lite-image` (fast concept exploration)
 
 Modes:
 - `gis_guided`: Locks road redlines, block footprints, and massing hierarchy using a GIS white-model/depth/canny diagram.
@@ -21,6 +20,7 @@ import os
 from pathlib import Path
 import time
 from typing import Any
+import uuid
 
 from PIL import Image
 import requests
@@ -319,6 +319,7 @@ class GeminiImageEngine:
             "x-goog-api-key": self.api_key,
             "Content-Type": "application/json",
             "Api-Revision": API_REVISION_HEADER,
+            "Idempotency-Key": f"desk_{uuid.uuid4().hex}",
         }
 
         t0 = time.perf_counter()
@@ -354,7 +355,7 @@ class GeminiImageEngine:
         if resp.status_code == 429:
             detail = _extract_api_error_detail(resp)
             raise GeminiImageError(
-                f"Gemini 生图请求过于频繁或免费配额已达上限（HTTP 429）：{detail or '请稍后再试或切换 Flash Lite 模型'}",
+                f"Gemini 生图请求过于频繁或免费配额已达上限（HTTP 429）：{detail or '请稍后再试'}",
                 status_code=429,
                 code="rate_limit",
             )

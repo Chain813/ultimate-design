@@ -1309,6 +1309,7 @@ export const Workbench02View: React.FC = () => {
               jobRes.engine_label || providerStatus.effectiveLabel.split("（")[0]
             );
             const fallbackReason = String(jobRes.fallback_reason || "");
+            const fallbackCode = String(jobRes.fallback_code || "");
 
             const newItem: RenderGalleryItem = {
               id: `${res.job_id}-${Date.now()}`,
@@ -1332,9 +1333,22 @@ export const Workbench02View: React.FC = () => {
                 ? `｜实扣 ¥${jobRes.charged_yuan} · 余额 ¥${jobRes.balance_yuan}`
                 : "";
             if (fallbackReason) {
-              setAigcFeedback(
-                `提示：云端接口暂未连通（${fallbackReason}），已自动为您切换内置离线合成出图。`
-              );
+              if (
+                fallbackCode === "insufficient_balance" ||
+                fallbackReason.includes("余额不足")
+              ) {
+                setAigcFeedback(
+                  `💳 生图余额不足：${fallbackReason}（当前已临时展示离线概念底图，充值后重新点击生成即可出写实效果图）`
+                );
+              } else if (fallbackCode === "auth_error") {
+                setAigcFeedback(
+                  `🔑 生图密钥无效或未授权：${fallbackReason}（请点击右上角「设置」核对密钥与接口地址）`
+                );
+              } else {
+                setAigcFeedback(
+                  `提示：云端接口暂未连通（${fallbackReason}），已自动为您切换内置离线合成出图。`
+                );
+              }
             } else {
               setAigcFeedback(
                 `🎉 效果图已生成完毕（引擎：${engineBadge}${billingNote}），已加入下方成果画廊！`

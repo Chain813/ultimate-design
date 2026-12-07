@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from io import BytesIO
+import json
 from pathlib import Path
 import time
 
@@ -12,7 +13,14 @@ from PIL import Image
 
 from desktop.backend.main import create_app
 from src.config import user_settings
-from src.engines.gemini_image_engine import GeminiImageResult
+from src.engines.gemini_image_engine import GeminiImageError, GeminiImageResult
+
+
+def _isolate_gemini_env(monkeypatch) -> None:
+    """Ensure Gemini env vars start unset and are restored/removed after test teardown."""
+    for key in ("GEMINI_API_KEY", "GEMINI_API_BASE_URL", "GEMINI_IMAGE_MODEL", "IMAGE_PROVIDER"):
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key, raising=False)
 
 
 def _png_data_url(color: tuple[int, int, int] = (120, 90, 60), size: tuple[int, int] = (120, 90)) -> str:
@@ -25,7 +33,7 @@ def _png_data_url(color: tuple[int, int, int] = (120, 90, 60), size: tuple[int, 
 
 def test_system_settings_mask_and_test_image_endpoint(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("UD_SESSION_TOKEN", raising=False)
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    _isolate_gemini_env(monkeypatch)
     cfg_dir = tmp_path / ".ultimatedesign"
     monkeypatch.setattr(user_settings, "SETTINGS_DIR", cfg_dir)
     monkeypatch.setattr(user_settings, "SETTINGS_FILE", cfg_dir / "config.json")
@@ -58,13 +66,22 @@ def test_system_settings_mask_and_test_image_endpoint(tmp_path: Path, monkeypatc
         assert put_res_2.json()["has_gemini_key"] is True
         assert put_res_2.json()["gemini_api_key_masked"] == "sk-t****9999"
 
+        # Simulate restart where .env injects default official URL into os.environ
+        monkeypatch.setenv("GEMINI_API_BASE_URL", user_settings.DEFAULT_SETTINGS["GEMINI_API_BASE_URL"])
+        get_res = client.get("/api/v1/system/settings")
+        assert get_res.status_code == 200
+        assert get_res.json()["gemini_base_url"] == "https://custom-gemini.example.org"
+
         hud = client.get("/api/v1/system/engines").json()
         assert hud["image_provider"] == "gemini"
         assert hud["gemini_image_configured"] is True
+        assert hud["image"]["gemini_base_url"] == "https://custom-gemini.example.org"
 
-        monkeypatch.setattr(
-            "desktop.backend.routers.system.probe_gemini_image_connection",
-            lambda **kwargs: {
+        captured_probe: dict = {}
+
+        def _fake_probe(**kwargs):
+            captured_probe.update(kwargs)
+            return {
                 "status": "ok",
                 "ok": True,
                 "reachable": True,
@@ -72,15 +89,18 @@ def test_system_settings_mask_and_test_image_endpoint(tmp_path: Path, monkeypatc
                 "model": kwargs.get("model") or "gemini-3-pro-image",
                 "latency_ms": 88,
                 "message": "连接成功",
-            },
-        )
+            }
+
+        monkeypatch.setattr("desktop.backend.routers.system.probe_gemini_image_connection", _fake_probe)
         probe_res = client.post("/api/v1/system/settings/test-image", json={})
         assert probe_res.status_code == 200, probe_res.text
         assert probe_res.json()["ok"] is True
+        assert captured_probe["base_url"] == "https://custom-gemini.example.org"
 
 
 def test_stage15_upload_reference_and_gemini_render_pipeline(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("UD_SESSION_TOKEN", raising=False)
+    _isolate_gemini_env(monkeypatch)
     cfg_dir = tmp_path / ".ultimatedesign"
     monkeypatch.setattr(user_settings, "SETTINGS_DIR", cfg_dir)
     monkeypatch.setattr(user_settings, "SETTINGS_FILE", cfg_dir / "config.json")
@@ -104,6 +124,7 @@ def test_stage15_upload_reference_and_gemini_render_pipeline(tmp_path: Path, mon
             image_size=kwargs.get("image_size", "1K"),
             latency_ms=210,
             notes="ok",
+            metadata={"charged_yuan": "0.3100", "balance_yuan": "9.6900"},
         )
 
     monkeypatch.setattr("src.engines.gemini_image_engine.GeminiImageEngine.generate", _fake_generate)
@@ -155,11 +176,18 @@ def test_stage15_upload_reference_and_gemini_render_pipeline(tmp_path: Path, mon
             time.sleep(0.05)
 
         assert job_data.get("status") == "succeeded", job_data
-        assert job_data.get("result", {}).get("engine") == "gemini"
+        result_data = job_data.get("result", {})
+        assert result_data.get("engine") == "gemini"
+        assert result_data.get("charged_yuan") == "0.3100"
+        assert result_data.get("balance_yuan") == "9.6900"
         assert captured_call["generation_mode"] == "photo_guided"
         assert captured_call["aspect_ratio"] == "16:9"
         assert captured_call["image_size"] == "2K"
         assert Path(captured_call["reference_image"]) == Path(up_json["file_path"])
+
+        sidecar_meta = json.loads(out_path.with_suffix(".json").read_text(encoding="utf-8"))
+        assert sidecar_meta["charged_yuan"] == "0.3100"
+        assert sidecar_meta["balance_yuan"] == "9.6900"
 
         with Image.open(out_path) as saved_im:
             assert saved_im.size == (192, 108)
@@ -184,3 +212,62 @@ def test_stage15_upload_reference_and_gemini_render_pipeline(tmp_path: Path, mon
         assert ba_json["after_url"] == rd_json["image_url"]
         assert ba_json["after_image_url"] == rd_json["image_url"]
         assert ba_json["before_image_url"] == up_json["image_url"]
+
+
+def test_stage15_render_propagates_insufficient_balance_fallback_code(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("UD_SESSION_TOKEN", raising=False)
+    _isolate_gemini_env(monkeypatch)
+    cfg_dir = tmp_path / ".ultimatedesign"
+    monkeypatch.setattr(user_settings, "SETTINGS_DIR", cfg_dir)
+    monkeypatch.setattr(user_settings, "SETTINGS_FILE", cfg_dir / "config.json")
+    monkeypatch.setenv("GEMINI_API_KEY", "test_live_gemini_key_402")
+
+    monkeypatch.setattr("src.config.paths.get_writable_output_dir", lambda: tmp_path)
+    monkeypatch.setattr("desktop.backend.main.get_writable_output_dir", lambda: tmp_path)
+    monkeypatch.setattr("desktop.backend.routers.detail_aigc.get_writable_output_dir", lambda: tmp_path)
+
+    def _raise_402(self, prompt: str, **kwargs):
+        raise GeminiImageError(
+            "账户余额不足（当前 ¥0.12，本次预冻结需 ¥0.45）",
+            status_code=402,
+            code="insufficient_balance",
+        )
+
+    monkeypatch.setattr("src.engines.gemini_image_engine.GeminiImageEngine.generate", _raise_402)
+
+    app = create_app()
+    with TestClient(app) as client:
+        rd_res = client.post(
+            "/api/v1/aigc/stage15/render",
+            json={
+                "target_plot_name": "测试历史街坊",
+                "style_preset": "历史街区修缮",
+                "provider": "gemini",
+                "generation_mode": "text_only",
+                "prompt": "历史街区微更新测试",
+            },
+        )
+        assert rd_res.status_code == 200, rd_res.text
+        rd_json = rd_res.json()
+        job_id = rd_json["job_id"]
+        out_path = Path(rd_json["output_path"])
+
+        deadline = time.time() + 5.0
+        job_data = {}
+        while time.time() < deadline:
+            jobs = client.get("/api/v1/system/jobs").json().get("jobs", [])
+            matched = next((j for j in jobs if j.get("job_id") == job_id or j.get("id") == job_id), None)
+            if matched and matched.get("status") in ("succeeded", "failed"):
+                job_data = matched
+                break
+            time.sleep(0.05)
+
+        assert job_data.get("status") == "succeeded", job_data
+        result_data = job_data.get("result", {})
+        assert result_data.get("engine") == "deterministic_concept_synthesis"
+        assert result_data.get("fallback_code") == "insufficient_balance"
+        assert "余额不足" in str(result_data.get("fallback_reason", ""))
+
+        sidecar_meta = json.loads(out_path.with_suffix(".json").read_text(encoding="utf-8"))
+        assert sidecar_meta["fallback_code"] == "insufficient_balance"
+        assert "余额不足" in sidecar_meta["fallback_reason"]

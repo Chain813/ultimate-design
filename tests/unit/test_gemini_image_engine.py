@@ -196,15 +196,57 @@ def test_error_handling_for_invalid_key_and_rate_limit(monkeypatch) -> None:
     with pytest.raises(GeminiImageError) as exc_402:
         engine.generate(prompt="测试余额不足")
     assert exc_402.value.status_code == 402
+    assert exc_402.value.code == "insufficient_balance"
     assert "余额不足" in str(exc_402.value)
 
     def _fake_429(url: str, **kwargs):
-        return _DummyResponse(429, {"error": {"message": "Resource has been exhausted"}}, "Quota exceeded")
+        return _DummyResponse(429, {}, "")
 
     monkeypatch.setattr(requests, "post", _fake_429)
     with pytest.raises(GeminiImageError) as exc_429:
         engine.generate(prompt="测试场景")
     assert "配额" in str(exc_429.value) or "频繁" in str(exc_429.value)
+    assert "请稍后再试" in str(exc_429.value)
+    assert "Flash Lite" not in str(exc_429.value)
+
+
+def test_generate_parses_billing_headers_and_sends_unique_idempotency_key(monkeypatch) -> None:
+    seen_headers: list[dict[str, str]] = []
+    out_b64 = _make_sample_png_b64((50, 140, 210), (128, 72))
+
+    def _fake_post(url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: float):
+        seen_headers.append(dict(headers))
+        return _DummyResponse(
+            200,
+            {
+                "id": f"inter_bill_{len(seen_headers)}",
+                "output_image": {"mime_type": "image/png", "data": out_b64},
+            },
+            headers={
+                "X-UD-Charged-Yuan": "0.3125",
+                "X-UD-Balance-Yuan": "4.6875",
+            },
+        )
+
+    monkeypatch.setattr(requests, "post", _fake_post)
+    engine = GeminiImageEngine(
+        api_key="sk-test-relay-key",
+        base_url="https://relay.urban-test.local",
+        model="gemini-nano-banana-2.1",
+    )
+    res1 = engine.generate(prompt="历史街区更新效果图一", generation_mode="text_only")
+    res2 = engine.generate(prompt="历史街区更新效果图二", generation_mode="text_only")
+
+    assert len(seen_headers) == 2
+    key1 = seen_headers[0].get("Idempotency-Key", "")
+    key2 = seen_headers[1].get("Idempotency-Key", "")
+    assert key1.startswith("desk_") and len(key1) > len("desk_")
+    assert key2.startswith("desk_") and len(key2) > len("desk_")
+    assert key1 != key2
+    assert res1.metadata["charged_yuan"] == "0.3125"
+    assert res1.metadata["balance_yuan"] == "4.6875"
+    assert res2.metadata["charged_yuan"] == "0.3125"
+    assert res2.metadata["balance_yuan"] == "4.6875"
 
 
 def test_probe_connection_and_configured_check(monkeypatch) -> None:

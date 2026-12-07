@@ -31,6 +31,38 @@ DEFAULT_SETTINGS = {
 }
 
 
+_USER_PREF_ENV_KEYS = ("GEMINI_API_BASE_URL", "GEMINI_IMAGE_MODEL", "IMAGE_PROVIDER")
+_PLACEHOLDER_SECRET_KEYS = ("DEEPSEEK_API_KEY", "GEMINI_API_KEY", "BAIDU_MAP_AK")
+
+
+def _load_raw_user_settings() -> dict:
+    """Read raw key-values explicitly persisted in config.json without default fallbacks."""
+    if not SETTINGS_FILE.exists():
+        return {}
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _is_default_or_placeholder_env(key: str, env_val: str) -> bool:
+    """Return True when an env var carries an empty value, a .env template placeholder, or an image default."""
+    cleaned = str(env_val or "").strip()
+    if not cleaned:
+        return True
+    if key in _PLACEHOLDER_SECRET_KEYS and cleaned.upper().startswith("YOUR_"):
+        return True
+    if key == "GEMINI_API_BASE_URL":
+        return cleaned.rstrip("/") == DEFAULT_SETTINGS["GEMINI_API_BASE_URL"].rstrip("/")
+    if key in ("GEMINI_IMAGE_MODEL", "IMAGE_PROVIDER"):
+        return cleaned == DEFAULT_SETTINGS[key]
+    return False
+
+
 def load_user_settings() -> dict:
     """Load settings from the local JSON config file, creating defaults if missing."""
     if not SETTINGS_DIR.exists():
@@ -38,20 +70,23 @@ def load_user_settings() -> dict:
             SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
 
     settings = DEFAULT_SETTINGS.copy()
-    if SETTINGS_FILE.exists():
-        try:
-            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    settings.update(data)
-        except Exception:
-            pass
+    raw_data = _load_raw_user_settings()
+    if raw_data:
+        settings.update(raw_data)
 
     # Backport keys to environment variables for dotenv/getenv compatibility
     if settings.get("DEEPSEEK_API_KEY"):
         os.environ["DEEPSEEK_API_KEY"] = settings["DEEPSEEK_API_KEY"]
-    if settings.get("GEMINI_API_KEY") and "GEMINI_API_KEY" not in os.environ:
-        os.environ["GEMINI_API_KEY"] = settings["GEMINI_API_KEY"]
+    gemini_key = str(settings.get("GEMINI_API_KEY", "") or "").strip()
+    if (
+        gemini_key
+        and not gemini_key.upper().startswith("YOUR_")
+        and (
+            "GEMINI_API_KEY" not in os.environ
+            or _is_default_or_placeholder_env("GEMINI_API_KEY", os.environ.get("GEMINI_API_KEY", ""))
+        )
+    ):
+        os.environ["GEMINI_API_KEY"] = gemini_key
     if settings.get("BAIDU_MAP_AK"):
         os.environ["BAIDU_MAP_AK"] = settings["BAIDU_MAP_AK"]
     if settings.get("LLM_MODEL") and "UD_LLM_MODEL" not in os.environ:
@@ -88,16 +123,35 @@ def save_user_settings(settings: dict) -> bool:
         elif "GEMINI_API_KEY" in os.environ:
             del os.environ["GEMINI_API_KEY"]
 
+        for env_key in _USER_PREF_ENV_KEYS:
+            val = str(to_save.get(env_key, "") or "").strip()
+            if val:
+                os.environ[env_key] = val
+            elif env_key in os.environ:
+                del os.environ[env_key]
+
         return True
     except Exception:
         return False
 
 
 def get_effective_setting(key: str, fallback_value: str = "") -> str:
-    """Get setting value, prioritizing env variables/user settings, then fallback."""
+    """Get setting value, prioritizing explicit env overrides while letting saved config.json beat default/placeholder env values."""
     # Check env var first
     if key in os.environ:
-        return os.environ[key]
+        env_val = os.environ[key]
+        if key in (*_USER_PREF_ENV_KEYS, "GEMINI_API_KEY"):
+            if not _is_default_or_placeholder_env(key, env_val):
+                return env_val
+            raw_saved = _load_raw_user_settings()
+            saved_val = str(raw_saved.get(key, "") or "").strip()
+            if saved_val and not (
+                key == "GEMINI_API_KEY"
+                and (saved_val.upper().startswith("YOUR_") or "****" in saved_val)
+            ):
+                return saved_val
+            return env_val or DEFAULT_SETTINGS.get(key, fallback_value)
+        return env_val
 
     # Load from user settings file
     settings = load_user_settings()

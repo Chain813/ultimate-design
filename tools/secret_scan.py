@@ -17,6 +17,7 @@ PATTERNS = [
     # Explicit provider key prefixes anywhere
     re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bAIzaSy[0-9A-Za-z_\-]{33}\b"),
+    re.compile(r"\bud_live_[0-9a-fA-F]{24,}\b"),
     re.compile(r"(?i)Baidu_Map_AK[\"']?\s*[:=]\s*[\"']?(?!YOUR_)[A-Za-z0-9]{10,}"),
 ]
 
@@ -39,6 +40,7 @@ KNOWN_SAFE_PATTERNS = [
     re.compile(r"(?i)PLACEHOLDER"),
     re.compile(r"(?i)sk-live-test-key"),
     re.compile(r"(?i)sk-test-"),
+    re.compile(r"(?i)ud_live_(?:your_|example|placeholder|xxxx)"),
     re.compile(r"(?i)sessionToken"),
 ]
 

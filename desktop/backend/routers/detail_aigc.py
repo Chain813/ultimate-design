@@ -1190,6 +1190,7 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
         )
 
         fallback_warning = ""
+        fallback_code = ""
 
         if use_gemini:
             eff_gemini_model = resolve_gemini_image_model(
@@ -1234,18 +1235,23 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
                 gem_res.image.save(output_path, "PNG")
                 save_stage_output("15", SK.AIGC_IMAGE, str(output_path))
                 save_stage_output("15", "sd_result_path", str(output_path))
+                charged_yuan = str(gem_res.metadata.get("charged_yuan", "") or "")
+                balance_yuan = str(gem_res.metadata.get("balance_yuan", "") or "")
+                sidecar_extra: dict[str, Any] = {
+                    "model": gem_res.model,
+                    "interaction_id": gem_res.interaction_id,
+                    "aspect_ratio": gem_res.aspect_ratio,
+                    "image_size": gem_res.image_size,
+                }
+                if charged_yuan:
+                    sidecar_extra["charged_yuan"] = charged_yuan
+                if balance_yuan:
+                    sidecar_extra["balance_yuan"] = balance_yuan
                 _write_sidecar_meta(
                     "gemini",
                     model_short,
-                    {
-                        "model": gem_res.model,
-                        "interaction_id": gem_res.interaction_id,
-                        "aspect_ratio": gem_res.aspect_ratio,
-                        "image_size": gem_res.image_size,
-                    },
+                    sidecar_extra,
                 )
-                charged_yuan = str(gem_res.metadata.get("charged_yuan", "") or "")
-                balance_yuan = str(gem_res.metadata.get("balance_yuan", "") or "")
                 billing_suffix = (
                     f"（实扣 ¥{charged_yuan} · 余额 ¥{balance_yuan}）"
                     if charged_yuan and balance_yuan
@@ -1270,9 +1276,11 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
                 }
             except GeminiImageError as gem_exc:
                 fallback_warning = str(gem_exc)
+                fallback_code = str(gem_exc.code or "gemini_error")
                 ctx.log(f"Gemini 云端生图自动降级至离线概念合成：{gem_exc}")
             except Exception as gem_exc:
                 fallback_warning = f"Gemini 调用异常：{gem_exc}"
+                fallback_code = "gemini_error"
                 ctx.log(f"Gemini 云端生图异常降级：{gem_exc}")
 
         if use_sd and sd_status["online"]:
@@ -1320,6 +1328,8 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
                     }
             except Exception as exc:
                 fallback_warning = f"本地 SD WebUI 调用失败：{exc}"
+                if not fallback_code:
+                    fallback_code = "sd_error"
                 ctx.log(f"SD WebUI 调用降级至内置高分概念合成引擎: {exc}")
 
         ctx.update(progress=65, message="正在运行内置离线规划概念合成引擎...", log="合成三维白模、风格色彩分级与控规图签")
@@ -1327,7 +1337,16 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
         save_stage_output("15", SK.AIGC_IMAGE, str(output_path))
         save_stage_output("15", "sd_result_path", str(output_path))
         offline_label = "内置离线概念合成（云端降级）" if fallback_warning else "内置离线概念合成"
-        _write_sidecar_meta("deterministic_concept_synthesis", offline_label, {"fallback_reason": fallback_warning} if fallback_warning else None)
+        fallback_meta: dict[str, Any] = {}
+        if fallback_warning:
+            fallback_meta["fallback_reason"] = fallback_warning
+        if fallback_code:
+            fallback_meta["fallback_code"] = fallback_code
+        _write_sidecar_meta(
+            "deterministic_concept_synthesis",
+            offline_label,
+            fallback_meta or None,
+        )
         done_msg = (
             f"已使用离线概念合成出图（提示：{fallback_warning}）"
             if fallback_warning
@@ -1346,6 +1365,7 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
             "engine": "deterministic_concept_synthesis",
             "engine_label": offline_label,
             "fallback_reason": fallback_warning,
+            "fallback_code": fallback_code,
         }
 
     job_snap = get_job_manager().submit_job(

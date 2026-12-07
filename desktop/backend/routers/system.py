@@ -293,21 +293,18 @@ def get_settings() -> dict[str, Any]:
     )
     raw_baidu = os.environ.get("BAIDU_MAP_AK") or settings.get("BAIDU_MAP_AK", "")
     baidu_masked = _mask_api_key(raw_baidu)
-    raw_gemini = get_configured_gemini_api_key() or settings.get("GEMINI_API_KEY", "")
+    raw_gemini = get_configured_gemini_api_key()
     gemini_masked = _mask_api_key(raw_gemini)
     image_provider = (
-        os.environ.get("IMAGE_PROVIDER")
-        or settings.get("IMAGE_PROVIDER")
+        get_effective_setting("IMAGE_PROVIDER", DEFAULT_SETTINGS["IMAGE_PROVIDER"])
         or DEFAULT_SETTINGS["IMAGE_PROVIDER"]
     )
     gemini_base_url = (
-        os.environ.get("GEMINI_API_BASE_URL")
-        or settings.get("GEMINI_API_BASE_URL")
+        get_effective_setting("GEMINI_API_BASE_URL", DEFAULT_SETTINGS["GEMINI_API_BASE_URL"])
         or DEFAULT_SETTINGS["GEMINI_API_BASE_URL"]
     )
     gemini_image_model = resolve_gemini_image_model(
-        os.environ.get("GEMINI_IMAGE_MODEL")
-        or settings.get("GEMINI_IMAGE_MODEL")
+        get_effective_setting("GEMINI_IMAGE_MODEL", DEFAULT_SETTINGS["GEMINI_IMAGE_MODEL"])
         or DEFAULT_SETTINGS["GEMINI_IMAGE_MODEL"]
     )
     streetview_dir = settings.get("STREETVIEW_DIR", "")
@@ -411,7 +408,11 @@ def update_settings(payload: dict[str, Any] = Body(default_factory=dict)) -> dic
             return str(payload[upper_k]).strip()
         return str(current.get(upper_k, default_val) or default_val).strip()
 
-    existing_gemini = os.environ.get("GEMINI_API_KEY") or current.get("GEMINI_API_KEY", "")
+    existing_gemini = get_configured_gemini_api_key() or (
+        ""
+        if str(current.get("GEMINI_API_KEY", "")).strip().upper().startswith("YOUR_")
+        else current.get("GEMINI_API_KEY", "")
+    )
     incoming_gemini = payload.get("gemini_api_key")
     if incoming_gemini is None:
         incoming_gemini = payload.get("GEMINI_API_KEY")
@@ -424,10 +425,13 @@ def update_settings(payload: dict[str, Any] = Body(default_factory=dict)) -> dic
     image_provider = _pick_str("image_provider", "IMAGE_PROVIDER", DEFAULT_SETTINGS["IMAGE_PROVIDER"])
     if image_provider not in {"auto", "gemini", "sd_webui", "offline"}:
         image_provider = "auto"
-    gemini_base_url = _pick_str(
-        "gemini_base_url",
-        "GEMINI_API_BASE_URL",
-        DEFAULT_SETTINGS["GEMINI_API_BASE_URL"],
+    gemini_base_url = (
+        _pick_str(
+            "gemini_base_url",
+            "GEMINI_API_BASE_URL",
+            DEFAULT_SETTINGS["GEMINI_API_BASE_URL"],
+        )
+        or DEFAULT_SETTINGS["GEMINI_API_BASE_URL"]
     )
     gemini_image_model = resolve_gemini_image_model(
         _pick_str(
@@ -604,8 +608,7 @@ def test_image_connectivity(payload: dict[str, Any] = Body(default_factory=dict)
     settings = load_user_settings()
     provider = str(
         payload.get("image_provider")
-        or os.environ.get("IMAGE_PROVIDER")
-        or settings.get("IMAGE_PROVIDER")
+        or get_effective_setting("IMAGE_PROVIDER", DEFAULT_SETTINGS["IMAGE_PROVIDER"])
         or "auto"
     ).strip()
 
@@ -655,18 +658,16 @@ def test_image_connectivity(payload: dict[str, Any] = Body(default_factory=dict)
 
     raw_gemini_key = payload.get("gemini_api_key")
     if not raw_gemini_key or "****" in str(raw_gemini_key):
-        raw_gemini_key = get_configured_gemini_api_key() or settings.get("GEMINI_API_KEY", "")
+        raw_gemini_key = get_configured_gemini_api_key()
     gemini_base_url = str(
         payload.get("gemini_base_url")
-        or os.environ.get("GEMINI_API_BASE_URL")
-        or settings.get("GEMINI_API_BASE_URL")
+        or get_effective_setting("GEMINI_API_BASE_URL", DEFAULT_SETTINGS["GEMINI_API_BASE_URL"])
         or DEFAULT_SETTINGS["GEMINI_API_BASE_URL"]
     ).strip()
     gemini_model = resolve_gemini_image_model(
         str(
             payload.get("gemini_image_model")
-            or os.environ.get("GEMINI_IMAGE_MODEL")
-            or settings.get("GEMINI_IMAGE_MODEL")
+            or get_effective_setting("GEMINI_IMAGE_MODEL", DEFAULT_SETTINGS["GEMINI_IMAGE_MODEL"])
             or DEFAULT_SETTINGS["GEMINI_IMAGE_MODEL"]
         )
     )
