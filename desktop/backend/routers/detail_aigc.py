@@ -997,24 +997,19 @@ def post_stage15_polish_prompt(req: Stage15PolishPromptRequest) -> dict[str, Any
     profile = get_drawing_profile(req.drawing_name)
 
     deterministic_en = (
-        f"masterpiece, best quality, 8k architectural visualization, urban renewal of {tp_name} in {site_city}, "
+        f"masterpiece, best quality, 8k architectural visualization, {tp_name} {site_city}, "
         f"{', '.join(kw_list)}, "
         f"materials: {'; '.join(mat_list)}, "
         f"lighting: {'; '.join(light_list)}, "
-        f"strict height control <= {tp.get('height_max', 18.0)}m, FAR <= {tp.get('far_max', 1.4)}, "
-        f"green ratio >= {tp.get('green_min', 25.0)}%, wide pedestrian promenade, tree-lined ginkgo street, "
-        f"photorealistic architectural photography, cinematic lighting, highly detailed"
+        f"photorealistic architectural photography, natural lighting, highly detailed"
     )
     deterministic_zh = (
-        f"【规划建筑可视化正向提示词（{style_names} · {req.view_type}）】\n"
-        f"核心场景：{raw_desc}\n"
-        f"空间与风貌约束：严格锚定【{tp_name}】控规红线（限高≤{tp.get('height_max', 18.0)}m，FAR≤{tp.get('far_max', 1.4)}，绿地率≥{tp.get('green_min', 25.0)}%），"
-        f"保留原有道路骨架与建筑体块肌理，融合{style_names}材质与温暖自然光影，8K 建筑摄影级质感。"
+        f"{raw_desc}，融合{style_names}材质细节与自然光影，写实建筑表现质感。"
     )
     negative_prompt = (
-        "low quality, blurry, distorted geometry, deformed buildings, extra floors, skyscrapers violating height limit, "
-        "watermark, text, signature, cartoon, anime, oversaturated, "
-        + ", ".join(neg_extra_list)
+        "low quality, blurry, distorted geometry, deformed buildings, "
+        "watermark, text, signature, oversaturated"
+        + (", " + ", ".join(neg_extra_list) if neg_extra_list else "")
     )
 
     # Attempt live LLM refinement if online
@@ -1022,10 +1017,10 @@ def post_stage15_polish_prompt(req: Stage15PolishPromptRequest) -> dict[str, Any
     try:
         llm_res = call_llm_engine(
             prompt=(
-                f"请将以下城市更新规划场景描述润色为 Stable Diffusion ControlNet 英文建筑可视化正向提示词（以 masterpiece, best quality 开头）：\n"
-                f"场景：{raw_desc}\n风格：{style_names}\n限高：≤{tp.get('height_max', 18.0)}m"
+                f"请将以下建筑与空间画面描述润色为简洁的英文视觉正向提示词（以 masterpiece, best quality 开头，聚焦材质、构图与光影，不要塞入容积率等数值）：\n"
+                f"画面：{raw_desc}\n表现风格：{style_names}"
             ),
-            system_prompt="你是专业建筑可视化提示词工程师，只输出英文正向提示词。",
+            system_prompt="你是专业建筑可视化提示词工程师，只输出英文视觉正向提示词。",
             model=req.model,
         )
         if not _is_llm_error_or_generic_demo(llm_res) and len(llm_res.strip()) > 40:
