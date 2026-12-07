@@ -11,6 +11,7 @@ import re
 import shutil
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 
@@ -36,6 +37,7 @@ from src.engines.gemini_image_engine import (
     GEMINI_IMAGE_MODELS,
     get_configured_gemini_api_key,
     is_gemini_image_configured,
+    normalize_gemini_root_url,
     probe_gemini_image_connection,
     resolve_gemini_image_model,
 )
@@ -201,6 +203,29 @@ def get_engines_hud() -> dict[str, Any]:
     has_valid_key = is_llm_configured()
     llm_ready = has_valid_key or bool(svc_status.ollama)
 
+    total_buildings = 0
+    total_plots = 0
+    total_roads = 0
+    try:
+        from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+        sp_engine = get_spatial_engine_v2()
+        proj_id = sp_engine._resolve_project_id(None)
+        sp_engine.ensure_project_initialized(proj_id)
+        conn = sp_engine._get_connection(proj_id)
+        if conn is not None:
+            total_buildings = int(sp_engine._table_count(conn, "buildings") or 0)
+            total_plots = int(sp_engine._table_count(conn, "plots") or 0)
+            total_roads = int(
+                sp_engine._table_count(conn, "road_syntax_v2")
+                or sp_engine._table_count(conn, "roads")
+                or 0
+            )
+    except Exception:
+        total_buildings = 0
+        total_plots = 0
+        total_roads = 0
+
     img_provider = get_effective_setting("IMAGE_PROVIDER", DEFAULT_SETTINGS["IMAGE_PROVIDER"]) or "auto"
     gemini_ready = is_gemini_image_configured()
     gemini_model = resolve_gemini_image_model(
@@ -216,6 +241,12 @@ def get_engines_hud() -> dict[str, Any]:
         "active_project_id": get_active_project_id(),
         "site_name": get_site_name() or "长春伪满皇宫周边历史街区",
         "city_name": get_site_city() or "长春",
+        "total_buildings": total_buildings,
+        "total_plots": total_plots,
+        "total_roads": total_roads,
+        "duckdb_version": duckdb_version,
+        "llm_model": model_name,
+        "rag_rules_count": rag_chunk_count,
         "rag_protected": rag_exists,
         "llm_ready": llm_ready,
         "llm_configured": llm_ready,
@@ -408,6 +439,29 @@ def update_settings(payload: dict[str, Any] = Body(default_factory=dict)) -> dic
             return str(payload[upper_k]).strip()
         return str(current.get(upper_k, default_val) or default_val).strip()
 
+    image_provider = _pick_str("image_provider", "IMAGE_PROVIDER", DEFAULT_SETTINGS["IMAGE_PROVIDER"])
+    if image_provider not in {"auto", "gemini", "sd_webui", "offline"}:
+        image_provider = "auto"
+    prev_gemini_base = str(
+        current.get("GEMINI_API_BASE_URL")
+        or get_effective_setting("GEMINI_API_BASE_URL", DEFAULT_SETTINGS["GEMINI_API_BASE_URL"])
+        or DEFAULT_SETTINGS["GEMINI_API_BASE_URL"]
+    ).strip()
+    gemini_base_url = (
+        _pick_str(
+            "gemini_base_url",
+            "GEMINI_API_BASE_URL",
+            DEFAULT_SETTINGS["GEMINI_API_BASE_URL"],
+        )
+        or DEFAULT_SETTINGS["GEMINI_API_BASE_URL"]
+    )
+
+    def _origin_pair(raw_url: str) -> tuple[str, str]:
+        parsed = urlsplit(normalize_gemini_root_url(raw_url))
+        return (parsed.scheme.lower(), parsed.netloc.lower())
+
+    host_changed = _origin_pair(gemini_base_url) != _origin_pair(prev_gemini_base)
+
     existing_gemini = get_configured_gemini_api_key() or (
         ""
         if str(current.get("GEMINI_API_KEY", "")).strip().upper().startswith("YOUR_")
@@ -418,21 +472,14 @@ def update_settings(payload: dict[str, Any] = Body(default_factory=dict)) -> dic
         incoming_gemini = payload.get("GEMINI_API_KEY")
     if incoming_gemini is not None:
         g_str = str(incoming_gemini).strip()
-        final_gemini = existing_gemini if (not g_str or "****" in g_str) else g_str
+        if g_str and "****" not in g_str:
+            final_gemini = g_str
+        else:
+            # Never pair an old host's stored secret with a different host
+            final_gemini = "" if host_changed else existing_gemini
     else:
-        final_gemini = existing_gemini
+        final_gemini = "" if host_changed else existing_gemini
 
-    image_provider = _pick_str("image_provider", "IMAGE_PROVIDER", DEFAULT_SETTINGS["IMAGE_PROVIDER"])
-    if image_provider not in {"auto", "gemini", "sd_webui", "offline"}:
-        image_provider = "auto"
-    gemini_base_url = (
-        _pick_str(
-            "gemini_base_url",
-            "GEMINI_API_BASE_URL",
-            DEFAULT_SETTINGS["GEMINI_API_BASE_URL"],
-        )
-        or DEFAULT_SETTINGS["GEMINI_API_BASE_URL"]
-    )
     gemini_image_model = resolve_gemini_image_model(
         _pick_str(
             "gemini_image_model",
@@ -656,14 +703,16 @@ def test_image_connectivity(payload: dict[str, Any] = Body(default_factory=dict)
             "message": f"未检测到本地 SD WebUI ({sd_url})，请启动 WebUI (--api) 或改用 Google Gemini 云端生图",
         }
 
-    raw_gemini_key = payload.get("gemini_api_key")
-    if not raw_gemini_key or "****" in str(raw_gemini_key):
-        raw_gemini_key = get_configured_gemini_api_key()
-    gemini_base_url = str(
-        payload.get("gemini_base_url")
-        or get_effective_setting("GEMINI_API_BASE_URL", DEFAULT_SETTINGS["GEMINI_API_BASE_URL"])
+    saved_gemini_base = str(
+        get_effective_setting("GEMINI_API_BASE_URL", DEFAULT_SETTINGS["GEMINI_API_BASE_URL"])
         or DEFAULT_SETTINGS["GEMINI_API_BASE_URL"]
     ).strip()
+    gemini_base_url = str(payload.get("gemini_base_url") or saved_gemini_base).strip()
+
+    def _origin_pair_probe(raw_url: str) -> tuple[str, str]:
+        parsed = urlsplit(normalize_gemini_root_url(raw_url))
+        return (parsed.scheme.lower(), parsed.netloc.lower())
+
     gemini_model = resolve_gemini_image_model(
         str(
             payload.get("gemini_image_model")
@@ -671,6 +720,22 @@ def test_image_connectivity(payload: dict[str, Any] = Body(default_factory=dict)
             or DEFAULT_SETTINGS["GEMINI_IMAGE_MODEL"]
         )
     )
+
+    raw_gemini_key = payload.get("gemini_api_key")
+    has_explicit_key = bool(raw_gemini_key and str(raw_gemini_key).strip() and "****" not in str(raw_gemini_key))
+    if not has_explicit_key:
+        if _origin_pair_probe(gemini_base_url) != _origin_pair_probe(saved_gemini_base):
+            return {
+                "status": "error",
+                "ok": False,
+                "reachable": False,
+                "provider": "gemini",
+                "model": gemini_model,
+                "latency_ms": 0,
+                "message": "您切换了新的生图接口地址；为防止将旧站点的密钥发往新主机，请先填入新站点的生图密钥后再测试连接。",
+            }
+        raw_gemini_key = get_configured_gemini_api_key()
+
     return probe_gemini_image_connection(
         api_key=str(raw_gemini_key or "").strip(),
         base_url=gemini_base_url,

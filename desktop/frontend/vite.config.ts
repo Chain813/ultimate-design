@@ -35,6 +35,24 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: true,
     sourcemap: false,
-    chunkSizeWarningLimit: 3000,
+    chunkSizeWarningLimit: 1600,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules/echarts") || id.includes("node_modules/zrender")) {
+            return "vendor-echarts";
+          }
+          if (id.includes("node_modules/maplibre-gl")) {
+            return "vendor-maplibre";
+          }
+          if (id.includes("node_modules/@deck.gl") || id.includes("node_modules/@luma.gl") || id.includes("node_modules/@loaders.gl")) {
+            return "vendor-deckgl";
+          }
+          if (id.includes("node_modules/react") || id.includes("node_modules/zustand") || id.includes("node_modules/lucide-react")) {
+            return "vendor-react";
+          }
+        },
+      },
+    },
   },
 });

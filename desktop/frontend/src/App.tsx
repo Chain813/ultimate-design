@@ -1,12 +1,24 @@
-import React, { useEffect, useState } from "react";
+import React, { Suspense, lazy, useEffect, useState } from "react";
 import { AppShell } from "./components/AppShell";
 import { ensureRuntimeInitialized } from "./services/apiClient";
 import { useStudioStore } from "./store/useStudioStore";
-import { HomeView } from "./views/HomeView";
-import { Workbench01View } from "./views/Workbench01View";
-import { Workbench02View } from "./views/Workbench02View";
-import { Workbench03View } from "./views/Workbench03View";
-import { DatavPopoutView } from "./views/DatavPopoutView";
+
+const HomeView = lazy(() => import("./views/HomeView"));
+const Workbench01View = lazy(() => import("./views/Workbench01View"));
+const Workbench02View = lazy(() => import("./views/Workbench02View"));
+const Workbench03View = lazy(() => import("./views/Workbench03View"));
+const DatavPopoutView = lazy(() => import("./views/DatavPopoutView"));
+
+const RouteFallback: React.FC = () => (
+  <div className="p-6 max-w-[1440px] mx-auto space-y-4">
+    <div className="h-14 rounded-2xl ud-shimmer" />
+    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <div className="h-56 rounded-2xl ud-shimmer" />
+      <div className="h-56 rounded-2xl ud-shimmer" />
+      <div className="h-56 rounded-2xl ud-shimmer" />
+    </div>
+  </div>
+);
 
 function isTypingInInput(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -34,6 +46,9 @@ export const App: React.FC = () => {
   useEffect(() => {
     const syncRouteFromHash = () => {
       const hash = window.location.hash || "";
+      if (hash.includes("openSettings=1")) {
+        setSettingsOpen(true);
+      }
       if (hash.startsWith("#/datav-popout")) {
         setActiveRoute("datav-popout", "datav");
       } else if (hash.startsWith("#/wb1")) {
@@ -147,7 +162,11 @@ export const App: React.FC = () => {
     (typeof window !== "undefined" &&
       (window.location.hash || "").startsWith("#/datav-popout"))
   ) {
-    return <DatavPopoutView />;
+    return (
+      <Suspense fallback={<div className="w-screen h-screen bg-[#0b1120]" />}>
+        <DatavPopoutView />
+      </Suspense>
+    );
   }
 
   return (
@@ -156,10 +175,12 @@ export const App: React.FC = () => {
       onStageSwitcherOpenChange={setStageSwitcherOpen}
     >
       <div key={activeRoute} className="ud-page-enter min-h-full">
-        {activeRoute === "home" && <HomeView />}
-        {activeRoute === "wb1" && <Workbench01View />}
-        {activeRoute === "wb2" && <Workbench02View />}
-        {activeRoute === "wb3" && <Workbench03View />}
+        <Suspense fallback={<RouteFallback />}>
+          {activeRoute === "home" && <HomeView />}
+          {activeRoute === "wb1" && <Workbench01View />}
+          {activeRoute === "wb2" && <Workbench02View />}
+          {activeRoute === "wb3" && <Workbench03View />}
+        </Suspense>
       </div>
     </AppShell>
   );

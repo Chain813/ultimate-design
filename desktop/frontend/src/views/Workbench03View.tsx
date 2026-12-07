@@ -43,6 +43,7 @@ import {
   streamSSE,
 } from "../services/apiClient";
 import { useStudioStore } from "../store/useStudioStore";
+import { bcrToPercent, percentPointValue } from "../utils/metrics";
 import type { FusedPlot, StudioSubTab, SystemSettingsPayload } from "../types/api";
 
 interface DrawingCatalogItem {
@@ -98,10 +99,11 @@ interface StudentTitleBlockInfo {
 interface DeliverableCompletionNotice {
   title: string;
   detail: string;
-  targetPath: string;
+  targetPath?: string;
   downloadUrl?: string;
   sizeBytes?: number;
   timestamp: string;
+  tone?: "success" | "info" | "warning" | "error";
 }
 
 const CUPERTINO_FONT_FAMILY =
@@ -900,8 +902,99 @@ export const Workbench03View: React.FC = () => {
   ]);
   const [savingPhasing, setSavingPhasing] = useState(false);
   const [phasingFeedback, setPhasingFeedback] = useState<string | null>(null);
+  const [phasingFeedbackTone, setPhasingFeedbackTone] = useState<"success" | "error">("success");
+  const activeStreamsRef = useRef<Set<AbortController>>(new Set());
   const ganttChartRef = useRef<HTMLDivElement | null>(null);
   const costDonutChartRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const streams = activeStreamsRef.current;
+    return () => {
+      streams.forEach((ctrl) => ctrl.abort());
+      streams.clear();
+    };
+  }, []);
+
+  const trackStream = useCallback((ctrl: AbortController): AbortController => {
+    activeStreamsRef.current.add(ctrl);
+    return ctrl;
+  }, []);
+
+  const releaseStream = useCallback((ctrl: AbortController) => {
+    activeStreamsRef.current.delete(ctrl);
+  }, []);
+
+  const awaitBackgroundJob = useCallback(
+    async (
+      jobId: string,
+      onProgress?: (msg: string) => void
+    ): Promise<{ ok: boolean; result: Record<string, any>; error?: string }> => {
+      return new Promise((resolve) => {
+        let settled = false;
+        let ctrl: AbortController | null = null;
+        const done = (payload: { ok: boolean; result: Record<string, any>; error?: string }) => {
+          if (settled) return;
+          settled = true;
+          if (ctrl) releaseStream(ctrl);
+          resolve(payload);
+        };
+        ctrl = trackStream(
+          streamSSE(
+            `/api/v1/system/jobs/${encodeURIComponent(jobId)}/stream`,
+            null,
+            (ev) => {
+              if (ev?.message && onProgress) {
+                onProgress(String(ev.message));
+              }
+              if (ev?.status === "succeeded") {
+                done({ ok: true, result: ev?.result || {} });
+              } else if (ev?.status === "failed" || ev?.status === "cancelled") {
+                done({
+                  ok: false,
+                  result: ev?.result || {},
+                  error: String(ev?.error || ev?.message || "后台编译作业失败"),
+                });
+              }
+            },
+            async () => {
+              if (settled) return;
+              try {
+                const polled = await apiGet<any>(
+                  `/api/v1/system/jobs/${encodeURIComponent(jobId)}`
+                );
+                const jobObj = polled?.job || polled;
+                if (jobObj?.status === "succeeded") {
+                  done({ ok: true, result: jobObj?.result || {} });
+                } else {
+                  done({
+                    ok: false,
+                    result: jobObj?.result || {},
+                    error: String(
+                      jobObj?.error || jobObj?.message || "后台编译作业未确认完成"
+                    ),
+                  });
+                }
+              } catch (err: any) {
+                done({
+                  ok: false,
+                  result: {},
+                  error: err?.message || "无法确认后台编译作业状态",
+                });
+              }
+            },
+            (err) => {
+              done({
+                ok: false,
+                result: {},
+                error: err?.message || "作业进度流连接中断",
+              });
+            }
+          )
+        );
+      });
+    },
+    [trackStream, releaseStream]
+  );
 
   // ============================================================================
   // SUB-VIEW 5: Stage 16 (Skill 规范手册与基地自适应多主体听证会)
@@ -921,8 +1014,9 @@ export const Workbench03View: React.FC = () => {
     `【基地自适应多主体听证会纪要 · 锚定单元：${targetPlot.name}】\n\n` +
       `1. 【听证主席（市规资局风貌处）】宣布听证开始：本次听证围绕靶向地块（现状 FAR ${(
         targetPlot.far || 1.92
-      ).toFixed(2)}，绿视率 ${(
-        (targetPlot.gvi_mean || 0.21) * 100
+      ).toFixed(2)}，绿视率 ${percentPointValue(
+        targetPlot.gvi_mean,
+        0
       ).toFixed(1)}%）在更新改造中的“历史风貌限高保护 vs 商业容积率平衡 vs 原住民日照与公服配建”展开质证。\n\n` +
       `2. 【原住居民听证代表（满意度 82%）】质证意见：我们支持街区改造，但新建商业体绝不能遮挡北侧既有住宅大寒日日照，且必须在一期工程内兑现无障碍电梯与社区医养结合驿站。\n\n` +
       `3. 【实施主体代表（满意度 85%）】陈述诉求：历史红砖立面修缮与管网下地成本较高，申请在非历史主街北翼节点适度放宽容积率至 2.15，用于建设寒地全天候文创商业综合体。\n\n` +
@@ -1589,23 +1683,23 @@ export const Workbench03View: React.FC = () => {
       }
       await refreshJobs();
       setCompletionNotice({
+        tone: "success",
         title: `单图高清渲染完成 · ${selectedDrawingCode.toUpperCase()}`,
         detail: `${currentDrawing.name} 已由独立图纸引擎输出至本地成果库`,
         targetPath: outPath,
         downloadUrl: res?.image_url,
-        sizeBytes: Number(res?.size_bytes) || currentDrawing.sizeBytes || 1680 * 1024,
+        sizeBytes: Number(res?.size_bytes) || undefined,
         timestamp: new Date().toLocaleTimeString("zh-CN", {
           hour: "2-digit",
           minute: "2-digit",
           second: "2-digit",
         }),
       });
-    } catch (_err) {
+    } catch (err: any) {
       setCompletionNotice({
-        title: `矢量底图合成就绪 · ${selectedDrawingCode.toUpperCase()}`,
-        detail: `${currentDrawing.name} 矢量底板与图例要素已就绪`,
-        targetPath: currentDrawing.outputPath || "output/deliverables",
-        sizeBytes: currentDrawing.sizeBytes || 1560 * 1024,
+        tone: "error",
+        title: `单图渲染失败 · ${selectedDrawingCode.toUpperCase()}`,
+        detail: `${currentDrawing.name} 渲染失败：${err?.message || String(err)}`,
         timestamp: new Date().toLocaleTimeString("zh-CN", {
           hour: "2-digit",
           minute: "2-digit",
@@ -1645,7 +1739,7 @@ export const Workbench03View: React.FC = () => {
                   ...d,
                   a3Url: sheetUrl ? buildApiUrl(sheetUrl, true) : d.a3Url,
                   outputPath: outPath,
-                  sizeBytes: Number(res?.size_bytes) || 2240 * 1024,
+                  sizeBytes: Number(res?.size_bytes) || d.sizeBytes,
                 }
               : d
           )
@@ -1653,6 +1747,7 @@ export const Workbench03View: React.FC = () => {
       }
       await refreshJobs();
       setCompletionNotice({
+        tone: "success",
         title: `A3 标准工程图册拼装完成 · ${
           res?.drawing_number || selectedDrawingCode.toUpperCase()
         }`,
@@ -1663,19 +1758,18 @@ export const Workbench03View: React.FC = () => {
         }`,
         targetPath: outPath,
         downloadUrl: sheetUrl,
-        sizeBytes: Number(res?.size_bytes) || 2240 * 1024,
+        sizeBytes: Number(res?.size_bytes) || undefined,
         timestamp: new Date().toLocaleTimeString("zh-CN", {
           hour: "2-digit",
           minute: "2-digit",
           second: "2-digit",
         }),
       });
-    } catch (_err) {
+    } catch (err: any) {
       setCompletionNotice({
-        title: `A3 标准图框合成就绪 · ${currentDrawing.code.toUpperCase()}`,
-        detail: `已完成 420×297mm (300 DPI) 标准工程图框合成预览`,
-        targetPath: currentDrawing.outputPath || "output/deliverables",
-        sizeBytes: 2150 * 1024,
+        tone: "error",
+        title: `A3 图册拼装失败 · ${currentDrawing.code.toUpperCase()}`,
+        detail: `后端拼装请求返回错误：${err?.message || String(err)}`,
         timestamp: new Date().toLocaleTimeString("zh-CN", {
           hour: "2-digit",
           minute: "2-digit",
@@ -1782,23 +1876,23 @@ export const Workbench03View: React.FC = () => {
       }
       await refreshJobs();
       setCompletionNotice({
+        tone: "success",
         title: "AutoCAD 2000 (AC1015) 米制工程 DXF 已生成",
         detail: `ANSI_936 中文零乱码 · 5 大国标图层 1:1 米制坐标已写入`,
         targetPath: outPath,
         downloadUrl: res?.download_url,
-        sizeBytes: Number(res?.size_bytes) || dxfSizeBytes,
+        sizeBytes: Number(res?.size_bytes) || undefined,
         timestamp: new Date().toLocaleTimeString("zh-CN", {
           hour: "2-digit",
           minute: "2-digit",
           second: "2-digit",
         }),
       });
-    } catch (_err) {
+    } catch (err: any) {
       setCompletionNotice({
-        title: "AutoCAD 2000 (AC1015) 米制工程 DXF 已就绪",
-        detail: `5 图层米制工程矢量已定位：${dxfOutputPath}`,
-        targetPath: dxfOutputPath,
-        sizeBytes: dxfSizeBytes,
+        tone: "error",
+        title: "AutoCAD DXF 导出失败",
+        detail: `DXF 导出请求失败：${err?.message || String(err)}`,
         timestamp: new Date().toLocaleTimeString("zh-CN", {
           hour: "2-digit",
           minute: "2-digit",
@@ -1832,18 +1926,46 @@ export const Workbench03View: React.FC = () => {
           organization: studentTitleBlock.studentSchool || undefined,
         }
       );
-      const outPath = res?.output_path || res?.docx_path || reportDocxPath;
-      setReportDocxPath(outPath);
-      if (res?.download_url) {
-        setReportDownloadUrl(res.download_url);
-      }
+
+      let finalOutPath = res?.output_path || res?.docx_path || "";
+      let finalDownloadUrl = res?.download_url || undefined;
+      let finalSizeBytes = Number(res?.size_bytes) || 0;
+
       if (res?.job_id) {
-        setActiveReportJobId(String(res.job_id));
+        const jobId = String(res.job_id);
+        setActiveReportJobId(jobId);
+        setCompletionNotice({
+          tone: "info",
+          title: `${modeTitle} 正在后台编译中…`,
+          detail: `后台任务 ${jobId} 已提交，正在等待 Word 文档实际落盘完成`,
+          timestamp: ts,
+        });
+        const jobOutcome = await awaitBackgroundJob(jobId, (msg) => {
+          setReportLogs((prev) => [...prev.slice(-8), `[${ts}] ${msg}`]);
+        });
+        await refreshJobs();
+        if (!jobOutcome.ok) {
+          throw new Error(jobOutcome.error || "后台 Word 编译任务执行失败");
+        }
+        finalOutPath =
+          jobOutcome.result.output_path ||
+          jobOutcome.result.docx_path ||
+          jobOutcome.result.file_path ||
+          finalOutPath;
+        finalDownloadUrl = jobOutcome.result.download_url || finalDownloadUrl;
+        finalSizeBytes = Number(jobOutcome.result.size_bytes) || finalSizeBytes;
       }
-      const estimatedBytes =
-        Number(res?.size_bytes) ||
-        (reportMode === "full_161" ? 4860 * 1024 : 1420 * 1024);
-      setReportSizeBytes(estimatedBytes);
+
+      const resolvedOutPath = finalOutPath || reportDocxPath;
+      if (finalOutPath) {
+        setReportDocxPath(finalOutPath);
+      }
+      if (finalDownloadUrl) {
+        setReportDownloadUrl(finalDownloadUrl);
+      }
+      if (finalSizeBytes > 0) {
+        setReportSizeBytes(finalSizeBytes);
+      }
 
       if (Array.isArray(res?.logs) && res.logs.length > 0) {
         setReportLogs((prev) => [...prev.slice(-6), ...res.logs]);
@@ -1851,28 +1973,29 @@ export const Workbench03View: React.FC = () => {
         setReportLogs((prev) => [
           ...prev.slice(-6),
           `[${ts}] 已汇总 Stage 00–16 空间诊断指标表、三方博弈实录与九章法定导则`,
-          `[${ts}] Word 说明书已输出至：${outPath}`,
+          `[${ts}] Word 说明书已输出至：${resolvedOutPath}`,
         ]);
       }
       await refreshJobs();
       setCompletionNotice({
+        tone: "success",
         title: `${modeTitle} 编译已交付`,
         detail: `已关联靶向地块 ${targetPlotDisplayLabel} 指标表与图签署名信息`,
-        targetPath: outPath,
-        downloadUrl: res?.download_url,
-        sizeBytes: estimatedBytes,
+        targetPath: resolvedOutPath,
+        downloadUrl: finalDownloadUrl,
+        sizeBytes: finalSizeBytes > 0 ? finalSizeBytes : undefined,
         timestamp: ts,
       });
-    } catch (_err) {
+    } catch (err: any) {
+      const errMsg = err?.message || String(err);
       setReportLogs((prev) => [
         ...prev.slice(-6),
-        `[${ts}] 本地排版引擎已合成靶向地块 (${targetPlot.name}) Word 规划说明书：${reportDocxPath}`,
+        `[${ts}] 编译失败：${errMsg}`,
       ]);
       setCompletionNotice({
-        title: `${modeTitle} 本地编译就绪`,
-        detail: `说明书文档已准备就绪：${reportDocxPath}`,
-        targetPath: reportDocxPath,
-        sizeBytes: reportSizeBytes,
+        tone: "error",
+        title: `${modeTitle} 编译失败`,
+        detail: `后端报告编译异常：${errMsg}`,
         timestamp: ts,
       });
     } finally {
@@ -1885,7 +2008,10 @@ export const Workbench03View: React.FC = () => {
     if (compilingPackage) return;
     setCompilingPackage(true);
     let totalBytes = 0;
-    let latestDirPath = "output/deliverables";
+    let latestDirPath = "";
+    let latestDownloadUrl: string | undefined;
+    const succeededItems: string[] = [];
+    const failedItems: string[] = [];
     const ts = () =>
       new Date().toLocaleTimeString("zh-CN", { hour12: false });
 
@@ -1894,102 +2020,205 @@ export const Workbench03View: React.FC = () => {
         pct: 18,
         label: "正在拼装 300DPI A3 标准工程图框与图签… (1/3)",
       });
-      const a3Res = await apiPost<any>("/api/v1/delivery/stage13/compose-a3", {
-        drawing_type: selectedDrawingCode,
-        code: selectedDrawingCode,
-        title: currentDrawing.name,
-        author: studentTitleBlock.studentName || undefined,
-        author_id: studentTitleBlock.studentId || undefined,
-        organization: studentTitleBlock.studentSchool || undefined,
-        target_plot_id: targetPlot.plot_id,
-      }).catch(() => null);
-      if (a3Res?.output_path) {
-        latestDirPath = a3Res.output_path;
-        const sheetUrl = a3Res.a3_url || a3Res.image_url;
-        setDrawings((prev) =>
-          prev.map((d) =>
-            d.code === selectedDrawingCode
-              ? {
-                  ...d,
-                  a3Url: sheetUrl ? buildApiUrl(sheetUrl, true) : d.a3Url,
-                  outputPath: a3Res.output_path,
-                }
-              : d
-          )
-        );
+      try {
+        const a3Res = await apiPost<any>("/api/v1/delivery/stage13/compose-a3", {
+          drawing_type: selectedDrawingCode,
+          code: selectedDrawingCode,
+          title: currentDrawing.name,
+          author: studentTitleBlock.studentName || undefined,
+          author_id: studentTitleBlock.studentId || undefined,
+          organization: studentTitleBlock.studentSchool || undefined,
+          target_plot_id: targetPlot.plot_id,
+        });
+        if (a3Res?.output_path) {
+          latestDirPath = a3Res.output_path;
+          const sheetUrl = a3Res.a3_url || a3Res.image_url;
+          setDrawings((prev) =>
+            prev.map((d) =>
+              d.code === selectedDrawingCode
+                ? {
+                    ...d,
+                    a3Url: sheetUrl ? buildApiUrl(sheetUrl, true) : d.a3Url,
+                    outputPath: a3Res.output_path,
+                  }
+                : d
+            )
+          );
+        }
+        if (Number(a3Res?.size_bytes) > 0) {
+          totalBytes += Number(a3Res.size_bytes);
+        }
+        succeededItems.push("A3 图册");
+      } catch (err: any) {
+        failedItems.push(`A3 图册(${err?.message || "失败"})`);
       }
-      totalBytes += Number(a3Res?.size_bytes) || 2240 * 1024;
 
       setPackageStepProgress({
-        pct: 54,
+        pct: 52,
         label: "正在导出 AutoCAD 2000 (AC1015 / ANSI_936) 5图层米制 DXF… (2/3)",
       });
-      const dxfRes = await apiPost<any>("/api/v1/delivery/stage13/export-dxf", {
-        target_plot_id: targetPlot.plot_id,
-        version: "R2000",
-        codepage: "ANSI_936",
-      }).catch(() => null);
-      if (dxfRes?.output_path || dxfRes?.dxf_path) {
-        const p = dxfRes.output_path || dxfRes.dxf_path;
-        setDxfOutputPath(p);
-        latestDirPath = p;
+      try {
+        const dxfRes = await apiPost<any>("/api/v1/delivery/stage13/export-dxf", {
+          target_plot_id: targetPlot.plot_id,
+          version: "R2000",
+          codepage: "ANSI_936",
+        });
+        if (dxfRes?.output_path || dxfRes?.dxf_path) {
+          const p = dxfRes.output_path || dxfRes.dxf_path;
+          setDxfOutputPath(p);
+          latestDirPath = p;
+        }
+        if (dxfRes?.download_url) {
+          setDxfDownloadUrl(dxfRes.download_url);
+          latestDownloadUrl = dxfRes.download_url;
+        }
+        if (Number(dxfRes?.size_bytes) > 0) {
+          setDxfSizeBytes(Number(dxfRes.size_bytes));
+          totalBytes += Number(dxfRes.size_bytes);
+        }
+        succeededItems.push("AC1015 DXF");
+      } catch (err: any) {
+        failedItems.push(`AC1015 DXF(${err?.message || "失败"})`);
       }
-      if (dxfRes?.size_bytes) {
-        setDxfSizeBytes(Number(dxfRes.size_bytes));
-      }
-      totalBytes += Number(dxfRes?.size_bytes) || dxfSizeBytes;
 
       setPackageStepProgress({
-        pct: 86,
+        pct: 84,
         label: "正在编译 Word 规划说明书与法定九章城市设计导则… (3/3)",
       });
-      const [repRes, guideRes] = await Promise.all([
+      const [repSettled, guideSettled] = await Promise.allSettled([
         apiPost<any>("/api/v1/delivery/stage13/compile-report", {
           mode: reportMode === "full_161" ? "full" : "light",
           target_plot_id: targetPlot.plot_id,
           author_name: studentTitleBlock.studentName || undefined,
           author_id: studentTitleBlock.studentId || undefined,
           organization: studentTitleBlock.studentSchool || undefined,
-        }).catch(() => null),
+        }),
         apiPost<any>("/api/v1/delivery/stage12/export-docx", {
           target_plot_id: targetPlot.plot_id,
           chapters,
-        }).catch(() => null),
+        }),
       ]);
 
-      if (repRes?.output_path || repRes?.docx_path) {
-        const p = repRes.output_path || repRes.docx_path;
-        setReportDocxPath(p);
-        latestDirPath = p;
+      if (repSettled.status === "fulfilled" && repSettled.value) {
+        const repRes = repSettled.value;
+        let repOk = true;
+        let repOut = repRes?.output_path || repRes?.docx_path || "";
+        let repDl = repRes?.download_url;
+        let repBytes = Number(repRes?.size_bytes) || 0;
+        if (repRes?.job_id) {
+          const jid = String(repRes.job_id);
+          setActiveReportJobId(jid);
+          const outcome = await awaitBackgroundJob(jid);
+          repOk = outcome.ok;
+          if (outcome.ok) {
+            repOut = outcome.result.output_path || outcome.result.docx_path || repOut;
+            repDl = outcome.result.download_url || repDl;
+            repBytes = Number(outcome.result.size_bytes) || repBytes;
+          } else {
+            failedItems.push(`Word 说明书(${outcome.error || "后台编译失败"})`);
+          }
+        }
+        if (repOk) {
+          if (repOut) {
+            setReportDocxPath(repOut);
+            latestDirPath = repOut;
+          }
+          if (repDl) {
+            setReportDownloadUrl(repDl);
+            latestDownloadUrl = repDl;
+          }
+          if (repBytes > 0) {
+            setReportSizeBytes(repBytes);
+            totalBytes += repBytes;
+          }
+          succeededItems.push("Word 说明书");
+        }
+      } else {
+        const reason =
+          repSettled.status === "rejected"
+            ? repSettled.reason?.message || String(repSettled.reason)
+            : "未知错误";
+        failedItems.push(`Word 说明书(${reason})`);
       }
-      if (repRes?.job_id) {
-        setActiveReportJobId(String(repRes.job_id));
-      }
-      if (guideRes?.output_path || guideRes?.docx_path) {
-        setGuidelineDocxPath(guideRes.output_path || guideRes.docx_path);
-      }
-      totalBytes +=
-        (Number(repRes?.size_bytes) || reportSizeBytes) +
-        (Number(guideRes?.size_bytes) || 128 * 1024);
 
-      setPackageStepProgress({
-        pct: 100,
-        label: "全套交付归档包 (A3图册 + CAD DXF + 说明书 + 法定导则) 已全部写入成果目录",
-      });
-      setReportLogs((prev) => [
-        ...prev.slice(-5),
-        `[${ts()}] 全套成果归档包编译完成：A3图册 + AC1015 DXF + Word说明书 + 九章法定导则`,
-      ]);
+      if (guideSettled.status === "fulfilled" && guideSettled.value) {
+        const guideRes = guideSettled.value;
+        if (guideRes?.output_path || guideRes?.docx_path) {
+          const gp = guideRes.output_path || guideRes.docx_path;
+          setGuidelineDocxPath(gp);
+          if (!latestDirPath) latestDirPath = gp;
+        }
+        if (guideRes?.download_url) {
+          setGuidelineDownloadUrl(guideRes.download_url);
+          if (!latestDownloadUrl) latestDownloadUrl = guideRes.download_url;
+        }
+        if (Number(guideRes?.size_bytes) > 0) {
+          setGuidelineSizeBytes(Number(guideRes.size_bytes));
+          totalBytes += Number(guideRes.size_bytes);
+        }
+        succeededItems.push("九章法定导则");
+      } else {
+        const reason =
+          guideSettled.status === "rejected"
+            ? guideSettled.reason?.message || String(guideSettled.reason)
+            : "未知错误";
+        failedItems.push(`九章法定导则(${reason})`);
+      }
+
       await refreshJobs();
 
-      setCompletionNotice({
-        title: "全套规划成果归档包编译完成 (4 项核心交付物)",
-        detail: "含 A3 300DPI 工程图册、AutoCAD 2000 DXF、规划说明书与九章法定导则 (.docx)",
-        targetPath: latestDirPath,
-        downloadUrl: repRes?.download_url || dxfRes?.download_url,
-        sizeBytes: totalBytes,
-        timestamp: ts(),
-      });
+      if (succeededItems.length === 0) {
+        setPackageStepProgress({
+          pct: 100,
+          label: "全套成果归档导出失败（0/4 成功）",
+        });
+        setReportLogs((prev) => [
+          ...prev.slice(-5),
+          `[${ts()}] 全套成果导出失败：${failedItems.join("；")}`,
+        ]);
+        setCompletionNotice({
+          tone: "error",
+          title: "全套规划成果导出失败 (0/4 项成功)",
+          detail: `全部 4 项交付物导出均返回错误：${failedItems.join("；")}`,
+          timestamp: ts(),
+        });
+      } else if (failedItems.length > 0) {
+        setPackageStepProgress({
+          pct: 100,
+          label: `部分交付物编译完成（${succeededItems.length}/4 成功，${failedItems.length} 项失败）`,
+        });
+        setReportLogs((prev) => [
+          ...prev.slice(-5),
+          `[${ts()}] 部分成果导出完成（成功：${succeededItems.join("、")}；失败：${failedItems.join("；")}）`,
+        ]);
+        setCompletionNotice({
+          tone: "warning",
+          title: `部分规划成果导出完成 (${succeededItems.length}/4 成功，${failedItems.length} 项失败)`,
+          detail: `成功：${succeededItems.join("、")} ｜ 失败：${failedItems.join("；")}`,
+          targetPath: latestDirPath || undefined,
+          downloadUrl: latestDownloadUrl,
+          sizeBytes: totalBytes > 0 ? totalBytes : undefined,
+          timestamp: ts(),
+        });
+      } else {
+        setPackageStepProgress({
+          pct: 100,
+          label: "全套交付归档包 (A3图册 + CAD DXF + 说明书 + 法定导则) 已全部写入成果目录",
+        });
+        setReportLogs((prev) => [
+          ...prev.slice(-5),
+          `[${ts()}] 全套成果归档包编译完成：A3图册 + AC1015 DXF + Word说明书 + 九章法定导则`,
+        ]);
+        setCompletionNotice({
+          tone: "success",
+          title: "全套规划成果归档包编译完成 (4 项核心交付物)",
+          detail: "含 A3 300DPI 工程图册、AutoCAD 2000 DXF、规划说明书与九章法定导则 (.docx)",
+          targetPath: latestDirPath || "output/deliverables",
+          downloadUrl: latestDownloadUrl,
+          sizeBytes: totalBytes > 0 ? totalBytes : undefined,
+          timestamp: ts(),
+        });
+      }
     } finally {
       window.setTimeout(() => {
         setCompilingPackage(false);
@@ -2009,77 +2238,81 @@ export const Workbench03View: React.FC = () => {
 
     const selectedChapter = chapters[activeChapterIdx] || chapters[0];
     let streamedText = "";
-    streamSSE(
-      "/api/v1/delivery/stage12/generate/stream",
-      {
-        target_plot_id: targetPlot.plot_id,
-        target_plot_name: targetPlot.name,
-        chapter_index: activeChapterIdx,
-        chapter_id: selectedChapter?.id || String(activeChapterIdx + 1),
-      },
-      (ev, eventType) => {
-        if (ev?.step_label) {
-          setGuidelineStepLabel(String(ev.step_label));
-        }
-        if (Array.isArray(ev?.chapters) && ev.chapters.length > 0) {
-          setChapters(
-            ev.chapters.map((c: any, idx: number) => ({
-              id: String(c.id || idx + 1),
-              num: c.num || GUIDELINE_CHAPTERS[idx]?.num || `第${idx + 1}章`,
-              title:
-                String(c.title || GUIDELINE_CHAPTERS[idx]?.title || "").replace(
-                  /^第[0-9一二三四五六七八九十]+章\s*/,
-                  ""
-                ),
-              mandatoryTag:
-                c.mandatory_tag ||
-                GUIDELINE_CHAPTERS[idx]?.mandatoryTag ||
-                "法定管控条文",
-              content: c.content || "",
-            }))
-          );
-          return;
-        }
-        const evKind = String(ev?.type || ev?.event || eventType || "");
-        if (evKind === "done") {
-          if (typeof ev?.content === "string" && ev.content.trim()) {
-            streamedText = ev.content;
+    const ctrl = trackStream(
+      streamSSE(
+        "/api/v1/delivery/stage12/generate/stream",
+        {
+          target_plot_id: targetPlot.plot_id,
+          target_plot_name: targetPlot.name,
+          chapter_index: activeChapterIdx,
+          chapter_id: selectedChapter?.id || String(activeChapterIdx + 1),
+        },
+        (ev, eventType) => {
+          if (ev?.step_label) {
+            setGuidelineStepLabel(String(ev.step_label));
+          }
+          if (Array.isArray(ev?.chapters) && ev.chapters.length > 0) {
+            setChapters(
+              ev.chapters.map((c: any, idx: number) => ({
+                id: String(c.id || idx + 1),
+                num: c.num || GUIDELINE_CHAPTERS[idx]?.num || `第${idx + 1}章`,
+                title:
+                  String(c.title || GUIDELINE_CHAPTERS[idx]?.title || "").replace(
+                    /^第[0-9一二三四五六七八九十]+章\s*/,
+                    ""
+                  ),
+                mandatoryTag:
+                  c.mandatory_tag ||
+                  GUIDELINE_CHAPTERS[idx]?.mandatoryTag ||
+                  "法定管控条文",
+                content: c.content || "",
+              }))
+            );
+            return;
+          }
+          const evKind = String(ev?.type || ev?.event || eventType || "");
+          if (evKind === "done") {
+            if (typeof ev?.content === "string" && ev.content.trim()) {
+              streamedText = ev.content;
+              setChapters((prev) =>
+                prev.map((ch, idx) =>
+                  idx === activeChapterIdx ? { ...ch, content: streamedText } : ch
+                )
+              );
+            }
+            return;
+          }
+          if (evKind === "start") {
+            return;
+          }
+          const delta =
+            typeof ev === "string"
+              ? ev
+              : ev?.delta ?? ev?.chunk ?? ev?.text ?? "";
+          if (delta) {
+            streamedText += String(delta);
             setChapters((prev) =>
               prev.map((ch, idx) =>
                 idx === activeChapterIdx ? { ...ch, content: streamedText } : ch
               )
             );
           }
-          return;
-        }
-        if (evKind === "start") {
-          return;
-        }
-        const delta =
-          typeof ev === "string"
-            ? ev
-            : ev?.delta ?? ev?.chunk ?? ev?.text ?? "";
-        if (delta) {
-          streamedText += String(delta);
-          setChapters((prev) =>
-            prev.map((ch, idx) =>
-              idx === activeChapterIdx ? { ...ch, content: streamedText } : ch
-            )
+        },
+        () => {
+          releaseStream(ctrl);
+          setGuidelineStreaming(false);
+          setGuidelineStepLabel(
+            "九章节法定城市设计导则（通则 + 靶向地块分图则）两步式推演已完成"
+          );
+        },
+        (err) => {
+          releaseStream(ctrl);
+          setGuidelineStreaming(false);
+          setGuidelineStepLabel(
+            `导则生成流中断：${err?.message || "连接异常"}`
           );
         }
-      },
-      () => {
-        setGuidelineStreaming(false);
-        setGuidelineStepLabel(
-          "九章节法定城市设计导则（通则 + 靶向地块分图则）两步式推演已完成"
-        );
-      },
-      () => {
-        setGuidelineStreaming(false);
-        setGuidelineStepLabel(
-          "已结合本地 Hybrid RAG 法规库与靶向地块控规红线完成导则条文校准"
-        );
-      }
+      )
     );
   };
 
@@ -2102,9 +2335,11 @@ export const Workbench03View: React.FC = () => {
       setGuidelineExportDone(true);
       await refreshJobs();
       setGuidelineStepLabel(`法定城市设计导则 (.docx) 已正式编译落盘`);
-    } catch (_err) {
-      setGuidelineExportDone(true);
-      setGuidelineStepLabel(`法定城市设计导则文档已就绪：${guidelineDocxPath}`);
+    } catch (err: any) {
+      setGuidelineExportDone(false);
+      setGuidelineStepLabel(
+        `法定城市设计导则导出失败：${err?.message || String(err)}`
+      );
     } finally {
       setExportingGuidelineDocx(false);
     }
@@ -2119,47 +2354,51 @@ export const Workbench03View: React.FC = () => {
     setSystemStreaming(true);
 
     let acc = "";
-    streamSSE(
-      "/api/v1/delivery/stage09/generate/stream",
-      {
-        section: targetSys.backendSection,
-        system_key: sysKey,
-        target_plot_id: targetPlot.plot_id,
-        target_plot_name: targetPlot.name,
-      },
-      (ev, eventType) => {
-        const evKind = String(ev?.type || ev?.event || eventType || "");
-        if (evKind === "start") return;
-        if (evKind === "done") {
-          if (typeof ev?.content === "string" && ev.content.trim()) {
-            acc = ev.content;
+    const ctrl = trackStream(
+      streamSSE(
+        "/api/v1/delivery/stage09/generate/stream",
+        {
+          section: targetSys.backendSection,
+          system_key: sysKey,
+          target_plot_id: targetPlot.plot_id,
+          target_plot_name: targetPlot.name,
+        },
+        (ev, eventType) => {
+          const evKind = String(ev?.type || ev?.event || eventType || "");
+          if (evKind === "start") return;
+          if (evKind === "done") {
+            if (typeof ev?.content === "string" && ev.content.trim()) {
+              acc = ev.content;
+              setSystemsData((prev) =>
+                prev.map((s) =>
+                  s.key === sysKey ? { ...s, defaultContent: acc } : s
+                )
+              );
+            }
+            return;
+          }
+          const delta =
+            typeof ev === "string"
+              ? ev
+              : ev?.delta ?? ev?.chunk ?? ev?.text ?? "";
+          if (delta) {
+            acc += String(delta);
             setSystemsData((prev) =>
               prev.map((s) =>
                 s.key === sysKey ? { ...s, defaultContent: acc } : s
               )
             );
           }
-          return;
+        },
+        () => {
+          releaseStream(ctrl);
+          setSystemStreaming(false);
+        },
+        () => {
+          releaseStream(ctrl);
+          setSystemStreaming(false);
         }
-        const delta =
-          typeof ev === "string"
-            ? ev
-            : ev?.delta ?? ev?.chunk ?? ev?.text ?? "";
-        if (delta) {
-          acc += String(delta);
-          setSystemsData((prev) =>
-            prev.map((s) =>
-              s.key === sysKey ? { ...s, defaultContent: acc } : s
-            )
-          );
-        }
-      },
-      () => {
-        setSystemStreaming(false);
-      },
-      () => {
-        setSystemStreaming(false);
-      }
+      )
     );
   };
 
@@ -2184,12 +2423,14 @@ export const Workbench03View: React.FC = () => {
           macro_role: r.keyAction,
         })),
       });
+      setPhasingFeedbackTone("success");
       setPhasingFeedback(
         "“留 / 改 / 拆”分类施策台账、分期甘特图与成本分布已持久化同步至工程空间库"
       );
-    } catch (_err) {
+    } catch (err: any) {
+      setPhasingFeedbackTone("error");
       setPhasingFeedback(
-        "“留 / 改 / 拆”分期台账已保存并实时刷新双图表视图"
+        `分期台账保存失败：${err?.message || String(err)}`
       );
     } finally {
       setSavingPhasing(false);
@@ -2207,71 +2448,75 @@ export const Workbench03View: React.FC = () => {
     const lines: string[] = [];
     let rawFallback = "";
 
-    streamSSE(
-      "/api/v1/delivery/stage16/hearing/stream",
-      {
-        scenario_key: scenario.backendKey,
-        scenario_id: scenario.id,
-        scenario_title: scenario.title,
-        target_plot_id: targetPlot.plot_id,
-        target_plot_name: targetPlot.name,
-      },
-      (ev, eventType) => {
-        const evKind = String(ev?.type || ev?.event || eventType || "");
-        if (evKind === "hearing_start") {
-          lines.push(
-            `【基地自适应公众听证会纪要 · 靶向单元：${
-              ev.target_plot || targetPlot.name
-            }】\n议题：${ev.scenario_key || scenario.title}`
-          );
-          setHearingTranscript(lines.join("\n\n"));
-          return;
-        }
-        if (evKind === "speaker_statement") {
-          const cite = ev.rag_citation?.source
-            ? `\n   ↳ 法条锚定：${ev.rag_citation.source}`
-            : "";
-          lines.push(
-            `${ev.order || lines.length}. 【${ev.role || "听证代表"}（满意度 ${
-              ev.satisfaction ?? 82
-            }%）】\n   ${ev.text || ""}${cite}`
-          );
-          setHearingTranscript(lines.join("\n\n"));
-          return;
-        }
-        if (evKind === "hearing_verdict") {
-          if (typeof ev.consensus_index === "number") {
-            setHearingConsensusScore(ev.consensus_index);
+    const ctrl = trackStream(
+      streamSSE(
+        "/api/v1/delivery/stage16/hearing/stream",
+        {
+          scenario_key: scenario.backendKey,
+          scenario_id: scenario.id,
+          scenario_title: scenario.title,
+          target_plot_id: targetPlot.plot_id,
+          target_plot_name: targetPlot.name,
+        },
+        (ev, eventType) => {
+          const evKind = String(ev?.type || ev?.event || eventType || "");
+          if (evKind === "hearing_start") {
+            lines.push(
+              `【基地自适应公众听证会纪要 · 靶向单元：${
+                ev.target_plot || targetPlot.name
+              }】\n议题：${ev.scenario_key || scenario.title}`
+            );
+            setHearingTranscript(lines.join("\n\n"));
+            return;
           }
-          if (typeof ev.passed === "boolean") {
-            setHearingPassed(ev.passed);
+          if (evKind === "speaker_statement") {
+            const cite = ev.rag_citation?.source
+              ? `\n   ↳ 法条锚定：${ev.rag_citation.source}`
+              : "";
+            lines.push(
+              `${ev.order || lines.length}. 【${ev.role || "听证代表"}（满意度 ${
+                ev.satisfaction ?? 82
+              }%）】\n   ${ev.text || ""}${cite}`
+            );
+            setHearingTranscript(lines.join("\n\n"));
+            return;
           }
-          lines.push(
-            `【Hybrid RAG 法定裁定结论 · 共识指数 ${
-              ev.consensus_index ?? 84.5
-            }% (${ev.passed === false ? "需二次调解" : "裁定通过"})】\n${
-              ev.reasoning || ""
-            }`
-          );
-          setHearingTranscript(lines.join("\n\n"));
-          return;
-        }
+          if (evKind === "hearing_verdict") {
+            if (typeof ev.consensus_index === "number") {
+              setHearingConsensusScore(ev.consensus_index);
+            }
+            if (typeof ev.passed === "boolean") {
+              setHearingPassed(ev.passed);
+            }
+            lines.push(
+              `【Hybrid RAG 法定裁定结论 · 共识指数 ${
+                ev.consensus_index ?? 84.5
+              }% (${ev.passed === false ? "需二次调解" : "裁定通过"})】\n${
+                ev.reasoning || ""
+              }`
+            );
+            setHearingTranscript(lines.join("\n\n"));
+            return;
+          }
 
-        const chunk =
-          typeof ev === "string"
-            ? ev
-            : ev?.delta ?? ev?.chunk ?? ev?.text ?? ev?.content ?? "";
-        if (chunk) {
-          rawFallback += String(chunk);
-          setHearingTranscript(rawFallback);
+          const chunk =
+            typeof ev === "string"
+              ? ev
+              : ev?.delta ?? ev?.chunk ?? ev?.text ?? ev?.content ?? "";
+          if (chunk) {
+            rawFallback += String(chunk);
+            setHearingTranscript(rawFallback);
+          }
+        },
+        () => {
+          releaseStream(ctrl);
+          setHearingStreaming(false);
+        },
+        () => {
+          releaseStream(ctrl);
+          setHearingStreaming(false);
         }
-      },
-      () => {
-        setHearingStreaming(false);
-      },
-      () => {
-        setHearingStreaming(false);
-      }
+      )
     );
   };
 
@@ -2279,11 +2524,10 @@ export const Workbench03View: React.FC = () => {
   const statutoryControlRows = useMemo(() => {
     const baseFar = Number(targetPlot.far || 1.92);
     const maxFar = Number(targetPlot.planned_far || 2.2);
-    const rawBcr = Number(targetPlot.bcr || 0.34);
-    const baseBcrPct = rawBcr <= 1 ? rawBcr * 100 : rawBcr;
+    const baseBcrPct = bcrToPercent(targetPlot.bcr, 34);
     const rawGreen = Number(targetPlot.planned_green_ratio || 0.25);
     const targetGreenPct = rawGreen <= 1 ? rawGreen * 100 : rawGreen;
-    const baseGviPct = Number((targetPlot.gvi_mean || 0.21) * 100);
+    const baseGviPct = percentPointValue(targetPlot.gvi_mean, 0);
     const curHeight = Number(
       targetPlot.existing_height_m || (targetPlot.avg_floor || 5.6) * 3.2
     );
@@ -2718,20 +2962,58 @@ export const Workbench03View: React.FC = () => {
                 </div>
               )}
 
-              {/* Clear Completion Feedback Pill with 1-click "打开成果目录" */}
+              {/* Clear Completion / Error Feedback Pill with 1-click "打开成果目录" */}
               {completionNotice && (
-                <div className="px-3.5 py-2.5 rounded-xl bg-[#10b981]/[0.09] border border-[#10b981]/30 flex flex-wrap items-center justify-between gap-3">
+                <div
+                  data-testid="wb3-completion-notice"
+                  role={completionNotice.tone === "error" ? "alert" : "status"}
+                  className={`px-3.5 py-2.5 rounded-xl border flex flex-wrap items-center justify-between gap-3 ${
+                    completionNotice.tone === "error"
+                      ? "bg-red-500/10 border-red-500/30"
+                      : completionNotice.tone === "warning"
+                      ? "bg-amber-500/10 border-amber-500/30"
+                      : completionNotice.tone === "info"
+                      ? "bg-[#0071e3]/10 border-[#0071e3]/30"
+                      : "bg-[#10b981]/[0.09] border-[#10b981]/30"
+                  }`}
+                >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <span className="w-7 h-7 rounded-lg bg-[#10b981]/18 text-[#059669] flex items-center justify-center shrink-0">
-                      <FileCheck2 className="w-4 h-4" />
+                    <span
+                      className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                        completionNotice.tone === "error"
+                          ? "bg-red-500/15 text-red-700"
+                          : completionNotice.tone === "warning"
+                          ? "bg-amber-500/15 text-amber-800"
+                          : completionNotice.tone === "info"
+                          ? "bg-[#0071e3]/15 text-[#0071e3]"
+                          : "bg-[#10b981]/18 text-[#059669]"
+                      }`}
+                    >
+                      {completionNotice.tone === "error" || completionNotice.tone === "warning" ? (
+                        <AlertCircle className="w-4 h-4" />
+                      ) : completionNotice.tone === "info" ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <FileCheck2 className="w-4 h-4" />
+                      )}
                     </span>
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-[12.5px] font-bold text-[#065f46]">
+                        <span
+                          className={`text-[12.5px] font-bold ${
+                            completionNotice.tone === "error"
+                              ? "text-red-800"
+                              : completionNotice.tone === "warning"
+                              ? "text-amber-900"
+                              : completionNotice.tone === "info"
+                              ? "text-[#0071e3]"
+                              : "text-[#065f46]"
+                          }`}
+                        >
                           {completionNotice.title}
                         </span>
                         {completionNotice.sizeBytes && (
-                          <span className="px-2 py-0.5 rounded-full bg-white/90 border border-[#10b981]/25 text-[10.5px] font-bold text-[#047857] ud-tabular">
+                          <span className="px-2 py-0.5 rounded-full bg-white/90 border border-black/10 text-[10.5px] font-bold text-[#1d1d1f] ud-tabular">
                             {formatBytesTabular(completionNotice.sizeBytes)}
                           </span>
                         )}
@@ -2739,14 +3021,24 @@ export const Workbench03View: React.FC = () => {
                           {completionNotice.timestamp}
                         </span>
                       </div>
-                      <div className="text-[11px] text-[#065f46]/85 truncate">
+                      <div
+                        className={`text-[11px] break-words ${
+                          completionNotice.tone === "error"
+                            ? "text-red-700"
+                            : completionNotice.tone === "warning"
+                            ? "text-amber-900/90"
+                            : completionNotice.tone === "info"
+                            ? "text-[#0071e3]/85"
+                            : "text-[#065f46]/85"
+                        }`}
+                      >
                         {completionNotice.detail}
                       </div>
                     </div>
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
-                    {completionNotice.downloadUrl && (
+                    {completionNotice.downloadUrl && completionNotice.tone !== "error" && (
                       <a
                         href={buildApiUrl(completionNotice.downloadUrl, true)}
                         target="_blank"
@@ -2757,23 +3049,25 @@ export const Workbench03View: React.FC = () => {
                         <span>直链预览/下载</span>
                       </a>
                     )}
-                    <button
-                      type="button"
-                      onClick={() =>
-                        handleOpenDeliverableDir(
-                          completionNotice.targetPath,
-                          completionNotice.downloadUrl
-                        )
-                      }
-                      className="ud-btn-press px-3 py-1.5 rounded-lg bg-[#059669] hover:bg-[#047857] text-white text-[11.5px] font-bold flex items-center gap-1.5 shadow-2xs"
-                    >
-                      <FolderOpen className="w-3.5 h-3.5" />
-                      <span>打开成果目录</span>
-                    </button>
+                    {completionNotice.targetPath && completionNotice.tone !== "error" && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleOpenDeliverableDir(
+                            completionNotice.targetPath!,
+                            completionNotice.downloadUrl
+                          )
+                        }
+                        className="ud-btn-press px-3 py-1.5 rounded-lg bg-[#059669] hover:bg-[#047857] text-white text-[11.5px] font-bold flex items-center gap-1.5 shadow-2xs"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                        <span>打开成果目录</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => setCompletionNotice(null)}
-                      className="ud-btn-press p-1 rounded-lg hover:bg-black/5 text-[#065f46]"
+                      className="ud-btn-press p-1 rounded-lg hover:bg-black/5 text-[#515154]"
                       title="收起提示"
                     >
                       <X className="w-3.5 h-3.5" />
@@ -3912,8 +4206,19 @@ export const Workbench03View: React.FC = () => {
               </div>
 
               {phasingFeedback && (
-                <div className="px-3.5 py-2 rounded-xl bg-[#10b981]/10 border border-[#10b981]/25 text-[#065f46] text-[12px] font-semibold flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-[#10b981] shrink-0" />
+                <div
+                  role={phasingFeedbackTone === "error" ? "alert" : "status"}
+                  className={`px-3.5 py-2 rounded-xl border text-[12px] font-semibold flex items-center gap-2 ${
+                    phasingFeedbackTone === "error"
+                      ? "bg-red-500/10 border-red-500/25 text-red-700"
+                      : "bg-[#10b981]/10 border-[#10b981]/25 text-[#065f46]"
+                  }`}
+                >
+                  {phasingFeedbackTone === "error" ? (
+                    <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 text-[#10b981] shrink-0" />
+                  )}
                   <span>{phasingFeedback}</span>
                 </div>
               )}

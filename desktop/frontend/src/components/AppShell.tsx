@@ -39,6 +39,11 @@ import {
   streamSSE,
 } from "../services/apiClient";
 import { STAGE_MATRIX, useStudioStore } from "../store/useStudioStore";
+import {
+  extractUrlOrigin,
+  isStageCodeCompleted,
+  trapFocusOnKeyDown,
+} from "../utils/metrics";
 import type {
   BackgroundJob,
   CopilotCitation,
@@ -59,12 +64,13 @@ const URBANDRAW_CLOUD_URL = "https://draw.239020.xyz";
 const MAIN_NAV_ITEMS: Array<{
   route: StudioRoute;
   label: string;
+  compactLabel: string;
   shortBadge: string;
 }> = [
-  { route: "home", label: "首页指挥中枢", shortBadge: "HUB" },
-  { route: "wb1", label: "工作台 01 · 空间诊断", shortBadge: "00-05" },
-  { route: "wb2", label: "工作台 02 · 博弈与AIGC", shortBadge: "06-08·15" },
-  { route: "wb3", label: "工作台 03 · 图则交付", shortBadge: "09·11-16" },
+  { route: "home", label: "首页指挥中枢", compactLabel: "首页", shortBadge: "HUB" },
+  { route: "wb1", label: "工作台 01 · 空间诊断", compactLabel: "WB1 诊断", shortBadge: "00-05" },
+  { route: "wb2", label: "工作台 02 · 博弈与AIGC", compactLabel: "WB2 博弈", shortBadge: "06-08·15" },
+  { route: "wb3", label: "工作台 03 · 图则交付", compactLabel: "WB3 交付", shortBadge: "09·11-16" },
 ];
 
 const QUICK_COPILOT_PROMPTS = [
@@ -73,29 +79,6 @@ const QUICK_COPILOT_PROMPTS = [
   "生成政企民三方利益平衡的微更新容积率奖励建议",
   "核查当前方案是否满足历史风貌保护街区高度与退界要求",
 ];
-
-function isStageCompleted(
-  code: string,
-  stageBus: Record<string, any>,
-  hasPlots: boolean,
-  hasLockedPlot: boolean
-): boolean {
-  if (!stageBus) return false;
-  const entry =
-    stageBus[code] ||
-    stageBus[`stage_${code}`] ||
-    stageBus[`STAGE_${code}`];
-  if (entry && (entry.completed || entry.done || Object.keys(entry).length > 0)) {
-    return true;
-  }
-  if ((code === "00" || code === "01" || code === "04") && hasPlots) {
-    return true;
-  }
-  if (code === "05" && hasLockedPlot) {
-    return true;
-  }
-  return false;
-}
 
 function normalizeUrlCompare(url?: string | null): string {
   return String(url || "")
@@ -126,7 +109,6 @@ export const AppShell: React.FC<AppShellProps> = ({
     setCopilotOpen,
     setSettingsOpen,
     refreshSystemHud,
-    refreshFusedPlots,
     switchProject,
     createProject,
     refreshJobs,
@@ -156,6 +138,9 @@ export const AppShell: React.FC<AppShellProps> = ({
   const projectMenuContainerRef = useRef<HTMLDivElement | null>(null);
   const jobTrayContainerRef = useRef<HTMLDivElement | null>(null);
   const jobTrayHeaderBtnRef = useRef<HTMLButtonElement | null>(null);
+  const settingsDialogRef = useRef<HTMLDivElement | null>(null);
+  const settingsOpenerRef = useRef<HTMLElement | null>(null);
+  const prevSettingsOpenRef = useRef(false);
 
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [creatingProject, setCreatingProject] = useState(false);
@@ -221,6 +206,9 @@ export const AppShell: React.FC<AppShellProps> = ({
   });
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [settingsFeedback, setSettingsFeedback] = useState<string | null>(null);
+  const [savedGeminiOrigin, setSavedGeminiOrigin] = useState<string>(
+    extractUrlOrigin(OFFICIAL_GOOGLE_GEMINI_URL)
+  );
   const [imageTesting, setImageTesting] = useState(false);
   const [imageTestFeedback, setImageTestFeedback] = useState<{
     ok: boolean;
@@ -236,17 +224,41 @@ export const AppShell: React.FC<AppShellProps> = ({
   const [liveJobLogs, setLiveJobLogs] = useState<Record<string, string[]>>({});
   const jobStreamRef = useRef<AbortController | null>(null);
 
-  // Initial bootstrap & periodic job polling
+  // Periodic job polling (App.tsx handles initial bootstrap; avoid duplicate mount bursts)
   useEffect(() => {
-    refreshSystemHud();
-    refreshFusedPlots();
-    refreshJobs();
-
     const timer = window.setInterval(() => {
       refreshJobs();
     }, 3500);
     return () => window.clearInterval(timer);
-  }, [refreshSystemHud, refreshFusedPlots, refreshJobs]);
+  }, [refreshJobs]);
+
+  // Abort active SSE streams on unmount
+  useEffect(() => {
+    return () => {
+      copilotAbortRef.current?.abort();
+      jobStreamRef.current?.abort();
+    };
+  }, []);
+
+  // Accessible focus management & focus restoration for Settings modal
+  useEffect(() => {
+    if (settingsOpen && !prevSettingsOpenRef.current) {
+      settingsOpenerRef.current = document.activeElement as HTMLElement | null;
+      const raf = window.requestAnimationFrame(() => {
+        settingsDialogRef.current?.focus();
+      });
+      prevSettingsOpenRef.current = true;
+      return () => window.cancelAnimationFrame(raf);
+    }
+    if (!settingsOpen && prevSettingsOpenRef.current) {
+      prevSettingsOpenRef.current = false;
+      const opener = settingsOpenerRef.current;
+      if (opener && typeof opener.focus === "function" && document.contains(opener)) {
+        opener.focus();
+      }
+      settingsOpenerRef.current = null;
+    }
+  }, [settingsOpen]);
 
   // Close shell popovers on Escape event from App.tsx or outside pointer click
   useEffect(() => {
@@ -370,6 +382,9 @@ export const AppShell: React.FC<AppShellProps> = ({
     apiGet<SystemSettingsPayload>("/api/v1/system/settings")
       .then((res) => {
         if (res && typeof res === "object") {
+          const loadedBaseUrl =
+            res.gemini_base_url || OFFICIAL_GOOGLE_GEMINI_URL;
+          setSavedGeminiOrigin(extractUrlOrigin(loadedBaseUrl));
           setSettingsForm((prev) => ({
             ...prev,
             ...res,
@@ -377,18 +392,17 @@ export const AppShell: React.FC<AppShellProps> = ({
             llm_base_url: res.base_url || res.llm_base_url || prev.llm_base_url,
             llm_api_key: "",
             llm_api_key_masked:
-              res.api_key_masked || res.llm_api_key_masked || prev.llm_api_key_masked,
+              res.api_key_masked ?? res.llm_api_key_masked ?? "",
             image_provider: res.image_provider || prev.image_provider || "auto",
             gemini_api_key: "",
-            gemini_api_key_masked:
-              res.gemini_api_key_masked || prev.gemini_api_key_masked || "",
-            gemini_base_url:
-              res.gemini_base_url || prev.gemini_base_url || OFFICIAL_GOOGLE_GEMINI_URL,
+            gemini_api_key_masked: res.gemini_api_key_masked ?? "",
+            has_gemini_key: Boolean(res.has_gemini_key),
+            gemini_base_url: loadedBaseUrl,
             gemini_image_model:
               res.gemini_image_model || prev.gemini_image_model || "gemini-nano-banana-2.1",
             sd_api_url: res.sd_url || res.sd_api_url || prev.sd_api_url,
             baidu_ak: "",
-            baidu_ak_masked: res.baidu_ak_masked || prev.baidu_ak_masked || "",
+            baidu_ak_masked: res.baidu_ak_masked ?? "",
           }));
         }
       })
@@ -472,14 +486,9 @@ export const AppShell: React.FC<AppShellProps> = ({
 
   const completedCount = useMemo(() => {
     return STAGE_MATRIX.filter((s) =>
-      isStageCompleted(
-        s.code,
-        stageBus,
-        fusedPlots.length > 0,
-        Boolean(lockedTargetPlot)
-      )
+      isStageCodeCompleted(s.code, stageBus, enginesHud)
     ).length;
-  }, [stageBus, fusedPlots.length, lockedTargetPlot]);
+  }, [stageBus, enginesHud]);
 
   const activeProject = useMemo(() => {
     return (
@@ -504,6 +513,17 @@ export const AppShell: React.FC<AppShellProps> = ({
     normalizedGeminiUrl === normalizeUrlCompare(URBANDRAW_CLOUD_URL);
   const isGoogleDefaultActive =
     normalizedGeminiUrl === normalizeUrlCompare(OFFICIAL_GOOGLE_GEMINI_URL);
+  const currentGeminiOrigin = extractUrlOrigin(
+    settingsForm.gemini_base_url || OFFICIAL_GOOGLE_GEMINI_URL
+  );
+  const geminiHostChanged =
+    Boolean(savedGeminiOrigin) &&
+    Boolean(currentGeminiOrigin) &&
+    currentGeminiOrigin !== savedGeminiOrigin;
+  const geminiNeedsNewKeyForHost =
+    geminiHostChanged &&
+    Boolean(settingsForm.has_gemini_key || settingsForm.gemini_api_key_masked) &&
+    !settingsForm.gemini_api_key?.trim();
 
   const handleStageSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "ArrowDown") {
@@ -690,11 +710,24 @@ export const AppShell: React.FC<AppShellProps> = ({
   };
 
   const handleTestImageConnection = async () => {
+    const providerMode = settingsForm.image_provider || "auto";
+    if (
+      (providerMode === "auto" || providerMode === "gemini") &&
+      geminiNeedsNewKeyForHost
+    ) {
+      setImageTestFeedback({
+        ok: false,
+        message:
+          "已切换生图接口主机：为防止旧密钥发送到新站点，请先填入新站点的密钥后再测试连接。",
+      });
+      return;
+    }
+
     setImageTesting(true);
     setImageTestFeedback(null);
     try {
       const res = await apiPost<any>("/api/v1/system/settings/test-image", {
-        image_provider: settingsForm.image_provider || "auto",
+        image_provider: providerMode,
         gemini_api_key: settingsForm.gemini_api_key?.trim() || undefined,
         gemini_base_url:
           settingsForm.gemini_base_url?.trim() || OFFICIAL_GOOGLE_GEMINI_URL,
@@ -769,23 +802,27 @@ export const AppShell: React.FC<AppShellProps> = ({
         settingsForm.course_name || "城市更新与城市设计课程作业";
       const saved = await apiPut<any>("/api/v1/system/settings", payload);
       await refreshSystemHud();
+      const persistedGeminiUrl =
+        saved?.gemini_base_url ||
+        settingsForm.gemini_base_url?.trim() ||
+        OFFICIAL_GOOGLE_GEMINI_URL;
+      setSavedGeminiOrigin(extractUrlOrigin(persistedGeminiUrl));
       setSettingsFeedback(
-        "配置已保存至本机（~/.ultimatedesign/config.json）并立即生效！"
+        geminiNeedsNewKeyForHost
+          ? "已保存新接口地址，并已自动清除原站点旧密钥（请填入新站点密钥以启用云端生图）。"
+          : "配置已保存至本机（~/.ultimatedesign/config.json）并立即生效！"
       );
       setSettingsForm((prev) => ({
         ...prev,
         llm_api_key: "",
         gemini_api_key: "",
         baidu_ak: "",
-        llm_api_key_masked: saved?.api_key_masked || prev.llm_api_key_masked,
-        gemini_api_key_masked:
-          saved?.gemini_api_key_masked || prev.gemini_api_key_masked,
-        gemini_base_url:
-          saved?.gemini_base_url ||
-          prev.gemini_base_url?.trim() ||
-          OFFICIAL_GOOGLE_GEMINI_URL,
-        has_gemini_key: Boolean(saved?.has_gemini_key ?? prev.has_gemini_key),
-        baidu_ak_masked: saved?.baidu_ak_masked || prev.baidu_ak_masked,
+        llm_api_key_masked:
+          saved?.api_key_masked ?? prev.llm_api_key_masked ?? "",
+        gemini_api_key_masked: saved?.gemini_api_key_masked ?? "",
+        gemini_base_url: persistedGeminiUrl,
+        has_gemini_key: Boolean(saved?.has_gemini_key),
+        baidu_ak_masked: saved?.baidu_ak_masked ?? prev.baidu_ak_masked ?? "",
       }));
     } catch (err: any) {
       setSettingsFeedback(`保存失败：${err.message || String(err)}`);
@@ -806,20 +843,21 @@ export const AppShell: React.FC<AppShellProps> = ({
   return (
     <div className="flex flex-col w-screen h-screen overflow-hidden bg-[#f6f7f9] text-[#14171f]">
       {/* Fixed 52px Apple Sequoia Frosted Top Navigation Bar */}
-      <header className="ud-glass-bar fixed top-0 left-0 right-0 z-40 h-[52px] px-4 flex items-center justify-between gap-3 select-none">
+      <header className="ud-glass-bar fixed top-0 left-0 right-0 z-40 h-[52px] w-full max-w-full overflow-x-clip px-2 sm:px-3 flex items-center justify-between gap-1.5 sm:gap-2 select-none">
         {/* Left: Brand Identity & Multi-Project Switcher */}
-        <div className="flex items-center gap-2.5 shrink-0 min-w-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 min-w-0">
           <button
             type="button"
             onClick={() => setActiveRoute("home")}
-            className="ud-btn-press flex items-center gap-2.5 text-left group rounded-xl px-1 py-0.5 shrink-0"
+            className="ud-btn-press flex items-center gap-1.5 sm:gap-2 text-left group rounded-xl px-0.5 sm:px-1 py-0.5 shrink-0"
+            aria-label="返回 UltimateDESIGN 首页指挥中枢"
           >
             <div className="w-8 h-8 rounded-[10px] bg-gradient-to-b from-[#0077ed] to-[#0062c8] text-white flex items-center justify-center shadow-[0_1px_3px_rgba(0,113,227,0.32),inset_0_1px_0_rgba(255,255,255,0.28)] group-hover:from-[#0080ff] group-hover:to-[#0068d6] transition-all shrink-0">
               <Compass className="w-4 h-4" />
             </div>
-            <div className="leading-tight whitespace-nowrap">
+            <div className="leading-tight whitespace-nowrap hidden sm:block">
               <div className="flex items-center gap-1.5">
-                <span className="font-bold text-[13.5px] tracking-[-0.015em] text-[#14171f]">
+                <span className="font-bold text-[13px] xl:text-[13.5px] tracking-[-0.015em] text-[#14171f]">
                   UltimateDESIGN
                 </span>
                 <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded-md bg-[#0071e3]/10 text-[#0071e3] border border-[#0071e3]/15">
@@ -832,7 +870,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             </div>
           </button>
 
-          <div className="h-4 w-[1px] bg-slate-900/10 mx-0.5 shrink-0" />
+          <div className="hidden sm:block h-4 w-[1px] bg-slate-900/10 mx-0.5 shrink-0" />
 
           {/* Multi-Project Switcher Dropdown */}
           <div ref={projectMenuContainerRef} className="relative shrink-0">
@@ -843,11 +881,11 @@ export const AppShell: React.FC<AppShellProps> = ({
                 setProjectMenuOpen((v) => !v);
                 setStageMenuOpen(false);
               }}
-              className="ud-btn-press flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/90 hover:bg-white border border-slate-900/10 text-[12px] font-medium text-[#14171f] shadow-[0_1px_2px_rgba(15,23,42,0.03)] whitespace-nowrap"
+              className="ud-btn-press flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-xl bg-white/90 hover:bg-white border border-slate-900/10 text-[11.5px] sm:text-[12px] font-medium text-[#14171f] shadow-[0_1px_2px_rgba(15,23,42,0.03)] whitespace-nowrap"
               title="切换或新建独立 DuckDB Spatial 规划工程库"
             >
               <Database className="w-3.5 h-3.5 text-[#0071e3] shrink-0" />
-              <span className="truncate max-w-[125px] min-[1820px]:max-w-[180px]">
+              <span className="truncate max-w-[54px] sm:max-w-[105px] xl:max-w-[125px] min-[1820px]:max-w-[180px]">
                 {activeProject.name}
               </span>
               <ChevronDown
@@ -860,7 +898,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             {projectMenuOpen && (
               <div
                 style={{ backgroundColor: "rgba(255, 255, 255, 0.97)" }}
-                className="ud-glass-panel ud-popover-enter-left absolute left-0 mt-2 w-[372px] rounded-2xl p-3.5 z-50"
+                className="ud-glass-panel ud-popover-enter-left fixed left-3 right-3 top-[58px] sm:left-3.5 sm:right-auto sm:w-[372px] max-w-[calc(100vw-24px)] rounded-2xl p-3.5 z-50"
               >
                 <div className="flex items-center justify-between pb-2.5 mb-2.5 border-b border-slate-900/[0.075]">
                   <div>
@@ -988,10 +1026,10 @@ export const AppShell: React.FC<AppShellProps> = ({
           </div>
         </div>
 
-        {/* Center: Tactile Segmented Route Navigation Pills */}
+        {/* Center: Tactile Segmented Route Navigation Pills (Desktop) */}
         <nav
           aria-label="主工作台导航"
-          className="flex items-center gap-1 bg-slate-900/[0.045] p-1 rounded-xl border border-slate-900/[0.055] shrink-0"
+          className="hidden lg:flex items-center gap-0.5 xl:gap-1 bg-slate-900/[0.045] p-1 rounded-xl border border-slate-900/[0.055] shrink-0"
         >
           {MAIN_NAV_ITEMS.map((item) => {
             const isActive = activeRoute === item.route;
@@ -1000,13 +1038,14 @@ export const AppShell: React.FC<AppShellProps> = ({
                 key={item.route}
                 type="button"
                 onClick={() => setActiveRoute(item.route)}
-                className={`ud-btn-press flex items-center gap-1.5 px-2.5 py-1.5 rounded-[9px] text-[12px] font-semibold whitespace-nowrap ${
+                className={`ud-btn-press flex items-center gap-1.5 px-2 xl:px-2.5 py-1.5 rounded-[9px] text-[11.5px] xl:text-[12px] font-semibold whitespace-nowrap ${
                   isActive
                     ? "bg-white text-[#0071e3] shadow-[0_1px_3px_rgba(15,23,42,0.08),0_1px_1px_rgba(15,23,42,0.04)] border border-slate-900/[0.06]"
                     : "text-[#475569] hover:text-[#14171f] hover:bg-white/60 border border-transparent"
                 }`}
               >
-                <span>{item.label}</span>
+                <span className="hidden xl:inline">{item.label}</span>
+                <span className="xl:hidden">{item.compactLabel}</span>
                 <span
                   className={`ud-tabular hidden min-[1820px]:inline-block text-[10px] px-1.5 py-0.2 rounded-full ${
                     isActive
@@ -1022,7 +1061,7 @@ export const AppShell: React.FC<AppShellProps> = ({
         </nav>
 
         {/* Right: 17-Stage ⌘K Command Switcher, Datav Popout, Settings & Copilot */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
           {/* Locked Target Plot Pill (Wide Displays) */}
           {lockedTargetPlot && (
             <button
@@ -1047,19 +1086,22 @@ export const AppShell: React.FC<AppShellProps> = ({
                 setStageMenuOpen((v) => !v);
                 setProjectMenuOpen(false);
               }}
-              className="ud-btn-press flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/95 hover:bg-white border border-slate-900/10 text-[12px] font-semibold text-[#14171f] shadow-[0_1px_2px_rgba(15,23,42,0.03)] whitespace-nowrap"
+              className="ud-btn-press flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-xl bg-white/95 hover:bg-white border border-slate-900/10 text-[11.5px] sm:text-[12px] font-semibold text-[#14171f] shadow-[0_1px_2px_rgba(15,23,42,0.03)] whitespace-nowrap"
               title="17 阶段速达矩阵与全局搜索 (Ctrl+K / ⌘K)"
             >
               <Layers className="w-3.5 h-3.5 text-[#0071e3] shrink-0" />
-              <span className="ud-tabular">阶段 {currentStageMeta.code}</span>
-              <span className="ud-tabular px-1.5 py-0.2 rounded-full bg-emerald-500/12 text-emerald-800 text-[10px] font-bold">
+              <span className="ud-tabular">
+                <span className="hidden sm:inline">阶段 </span>
+                {currentStageMeta.code}
+              </span>
+              <span className="hidden sm:inline-flex ud-tabular px-1.5 py-0.2 rounded-full bg-emerald-500/12 text-emerald-800 text-[10px] font-bold">
                 {completedCount}/17
               </span>
-              <kbd className="hidden sm:inline-flex items-center px-1.5 py-0.2 rounded-md bg-slate-900/[0.05] border border-slate-900/[0.08] text-[10px] font-mono font-medium text-[#64748b]">
+              <kbd className="hidden md:inline-flex items-center px-1.5 py-0.2 rounded-md bg-slate-900/[0.05] border border-slate-900/[0.08] text-[10px] font-mono font-medium text-[#64748b]">
                 ⌘K
               </kbd>
               <ChevronDown
-                className={`w-3.5 h-3.5 text-[#64748b] shrink-0 transition-transform duration-200 ${
+                className={`hidden sm:block w-3.5 h-3.5 text-[#64748b] shrink-0 transition-transform duration-200 ${
                   stageMenuOpen ? "rotate-180" : ""
                 }`}
               />
@@ -1068,7 +1110,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             {stageMenuOpen && (
               <div
                 style={{ backgroundColor: "rgba(255, 255, 255, 0.97)" }}
-                className="ud-glass-panel ud-popover-enter absolute right-0 mt-2 w-[640px] max-w-[calc(100vw-24px)] rounded-2xl p-4 z-50"
+                className="ud-glass-panel ud-popover-enter fixed left-3 right-3 top-[58px] sm:left-auto sm:right-3.5 sm:w-[620px] max-w-[calc(100vw-24px)] rounded-2xl p-3.5 sm:p-4 z-50"
               >
                 {/* ⌘K Instant Filter Bar */}
                 <div className="relative mb-3">
@@ -1178,11 +1220,10 @@ export const AppShell: React.FC<AppShellProps> = ({
                       </div>
                     ) : (
                       filteredStages.map((st, idx) => {
-                        const done = isStageCompleted(
+                        const done = isStageCodeCompleted(
                           st.code,
                           stageBus,
-                          fusedPlots.length > 0,
-                          Boolean(lockedTargetPlot)
+                          enginesHud
                         );
                         const isHighlighted = idx === stageHighlightIndex;
                         const isCurrent = st.code === activeStageCode;
@@ -1269,7 +1310,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                     )}
                   </div>
                 ) : (
-                  <div className="grid grid-cols-2 gap-3 max-h-[400px] overflow-y-auto pr-1">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-[62vh] sm:max-h-[400px] overflow-y-auto pr-1">
                     {stagesByPhase.map(([phaseTitle, items]) => (
                       <div
                         key={phaseTitle}
@@ -1279,11 +1320,10 @@ export const AppShell: React.FC<AppShellProps> = ({
                           {phaseTitle}
                         </div>
                         {items.map((st) => {
-                          const done = isStageCompleted(
+                          const done = isStageCodeCompleted(
                             st.code,
                             stageBus,
-                            fusedPlots.length > 0,
-                            Boolean(lockedTargetPlot)
+                            enginesHud
                           );
                           const isCurrent = st.code === activeStageCode;
                           return (
@@ -1341,15 +1381,16 @@ export const AppShell: React.FC<AppShellProps> = ({
             )}
           </div>
 
-          {/* Dual-Monitor sc-datav Popout Window Button */}
+          {/* Dual-Monitor sc-datav Popout Window Button (in mobile strip on < sm so 390px header stays spacious) */}
           <button
             type="button"
             onClick={() => openDatavPopout(activeProjectId)}
-            className="ud-btn-press flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/95 hover:bg-white border border-slate-900/10 text-[12px] font-semibold text-[#14171f] shadow-[0_1px_2px_rgba(15,23,42,0.03)] whitespace-nowrap shrink-0"
+            className="ud-btn-press hidden sm:flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-xl bg-white/95 hover:bg-white border border-slate-900/10 text-[12px] font-semibold text-[#14171f] shadow-[0_1px_2px_rgba(15,23,42,0.03)] whitespace-nowrap shrink-0"
             title="在独立副屏窗口中弹出 sc-datav 全屏空间态势驾驶舱（双屏答辩投影）"
+            aria-label="副屏大屏"
           >
             <MonitorUp className="w-3.5 h-3.5 text-[#0071e3] shrink-0" />
-            <span className="hidden lg:inline">副屏大屏</span>
+            <span className="hidden xl:inline">副屏大屏</span>
           </button>
 
           {/* Compact Background Job Queue Trigger (lives cleanly in header so page content is never occluded) */}
@@ -1358,7 +1399,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             type="button"
             data-testid="job-tray-toggle-btn"
             onClick={() => setJobTrayExpanded((v) => !v)}
-            className={`ud-btn-press relative p-2 rounded-xl border shadow-[0_1px_2px_rgba(15,23,42,0.03)] shrink-0 ${
+            className={`ud-btn-press relative p-1.5 sm:p-2 rounded-xl border shadow-[0_1px_2px_rgba(15,23,42,0.03)] shrink-0 ${
               jobTrayExpanded
                 ? "bg-[#0071e3]/10 border-[#0071e3]/30 text-[#0071e3]"
                 : "bg-white/95 hover:bg-white border-slate-900/10 text-[#475569]"
@@ -1391,8 +1432,9 @@ export const AppShell: React.FC<AppShellProps> = ({
             type="button"
             data-testid="settings-open-btn"
             onClick={() => setSettingsOpen(true)}
-            className="ud-btn-press p-2 rounded-xl bg-white/95 hover:bg-white border border-slate-900/10 text-[#14171f] shadow-[0_1px_2px_rgba(15,23,42,0.03)] shrink-0"
+            className="ud-btn-press p-1.5 sm:p-2 rounded-xl bg-white/95 hover:bg-white border border-slate-900/10 text-[#14171f] shadow-[0_1px_2px_rgba(15,23,42,0.03)] shrink-0"
             title="系统模型与生图密钥设置 (Ctrl+, / ⌘,)"
+            aria-label="系统模型与生图密钥设置"
           >
             <Settings className="w-4 h-4 text-[#475569]" />
           </button>
@@ -1400,26 +1442,60 @@ export const AppShell: React.FC<AppShellProps> = ({
           {/* Hybrid RAG AI Copilot Drawer Toggle */}
           <button
             type="button"
+            data-testid="copilot-toggle-btn"
             onClick={() => setCopilotOpen(!copilotOpen)}
             title="开启或收起规划师 AI 副驾 (Ctrl+/)"
-            className={`ud-btn-press flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[12px] font-semibold whitespace-nowrap shrink-0 ${
+            aria-label="规划师 AI 副驾"
+            className={`ud-btn-press flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-xl text-[12px] font-semibold whitespace-nowrap shrink-0 ${
               copilotOpen
                 ? "bg-[#0071e3] text-white shadow-[0_1px_3px_rgba(0,113,227,0.3)]"
                 : "bg-white/95 hover:bg-[#0071e3]/[0.08] text-[#0071e3] border border-[#0071e3]/25 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
             }`}
           >
             <Bot className="w-4 h-4" />
-            <span>AI 副驾</span>
+            <span className="hidden md:inline">AI 副驾</span>
           </button>
         </div>
       </header>
 
       {/* Main Content Workspace below 52px Top Bar */}
       <div className="flex-1 flex flex-col pt-[52px] min-h-0 relative overflow-hidden">
+        {/* Compact Responsive Workbench Nav Strip for Narrow Viewports (< 1024px) */}
+        <nav
+          aria-label="移动端主工作台导航"
+          className="lg:hidden shrink-0 px-2.5 py-1.5 bg-white/95 border-b border-slate-900/[0.08] flex items-center gap-1.5 overflow-x-auto"
+        >
+          {MAIN_NAV_ITEMS.map((item) => {
+            const isActive = activeRoute === item.route;
+            return (
+              <button
+                key={`mobile-${item.route}`}
+                type="button"
+                onClick={() => setActiveRoute(item.route)}
+                className={`ud-btn-press shrink-0 px-2.5 py-1 rounded-lg text-[11.5px] font-semibold whitespace-nowrap ${
+                  isActive
+                    ? "bg-[#0071e3] text-white shadow-2xs"
+                    : "bg-[#f6f7f9] text-[#475569] hover:text-[#14171f]"
+                }`}
+              >
+                {item.compactLabel}
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => openDatavPopout(activeProjectId)}
+            className="sm:hidden ud-btn-press shrink-0 ml-auto px-2 py-1 rounded-lg bg-[#0071e3]/10 text-[#0071e3] text-[11px] font-semibold whitespace-nowrap inline-flex items-center gap-1"
+          >
+            <MonitorUp className="w-3 h-3" />
+            <span>大屏</span>
+          </button>
+        </nav>
+
         {enginesHud && enginesHud.mode === "demo" && (
-          <div className="shrink-0 px-4 py-1.5 bg-amber-50/90 border-b border-amber-500/20 flex items-center justify-between gap-3 text-[12px] text-amber-950">
+          <div className="shrink-0 px-3 sm:px-4 py-1.5 bg-amber-50/90 border-b border-amber-500/20 flex items-center justify-between gap-2 sm:gap-3 text-[11.5px] sm:text-[12px] text-amber-950">
             <div className="flex items-center gap-2 min-w-0">
-              <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-900 font-semibold text-[11px] shrink-0">
+              <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-900 font-semibold text-[10.5px] sm:text-[11px] shrink-0">
                 离线演示模式
               </span>
               <span className="truncate text-[#475569]">
@@ -1439,9 +1515,12 @@ export const AppShell: React.FC<AppShellProps> = ({
         <div className="flex-1 flex min-h-0 relative overflow-hidden">
           <main className="flex-1 min-w-0 h-full overflow-y-auto">{children}</main>
 
-          {/* Smooth Slide-Over Right Hybrid RAG Copilot Drawer */}
+          {/* Smooth Slide-Over Right Hybrid RAG Copilot Drawer (Overlay on narrow viewports so main never shrinks to 0px) */}
           {copilotOpen && (
-            <aside className="ud-drawer-enter w-[400px] shrink-0 h-full bg-white/95 backdrop-blur-xl border-l border-slate-900/[0.08] flex flex-col shadow-[0_0_40px_rgba(15,23,42,0.08)] z-30">
+            <aside
+              data-testid="copilot-drawer"
+              className="ud-drawer-enter fixed inset-y-0 top-[52px] right-0 w-full max-w-[400px] lg:static lg:inset-auto lg:h-full lg:w-[400px] lg:shrink-0 bg-white/95 backdrop-blur-xl border-l border-slate-900/[0.08] flex flex-col shadow-[0_0_40px_rgba(15,23,42,0.12)] z-30"
+            >
               {/* Drawer Header */}
               <div className="p-3.5 border-b border-slate-900/[0.075] flex items-center justify-between bg-[#f6f7f9]/80">
                 <div className="flex items-center gap-2.5">
@@ -1784,18 +1863,21 @@ export const AppShell: React.FC<AppShellProps> = ({
         )}
       </div>
 
-      {/* System & API Keys Configuration Modal (Spring Frosted Choreography) */}
+      {/* System & API Keys Configuration Modal (Spring Frosted Choreography + Accessible Focus Trap) */}
       {settingsOpen && (
         <div
           role="dialog"
           aria-modal="true"
           aria-label="系统模型与生图密钥设置"
           onClick={() => setSettingsOpen(false)}
-          className="ud-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
+          onKeyDown={(e) => trapFocusOnKeyDown(e, settingsDialogRef.current)}
+          className="ud-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4"
         >
           <div
+            ref={settingsDialogRef}
+            tabIndex={-1}
             onClick={(e) => e.stopPropagation()}
-            className="ud-card ud-modal-panel w-full max-w-[624px] max-h-[88vh] flex flex-col overflow-hidden"
+            className="ud-card ud-modal-panel w-full max-w-[624px] max-h-[88vh] flex flex-col overflow-hidden outline-none"
           >
             {/* Sticky Modal Header */}
             <div className="shrink-0 px-6 pt-5 pb-3.5 border-b border-slate-900/[0.075] bg-white flex items-center justify-between">
@@ -2164,15 +2246,24 @@ export const AppShell: React.FC<AppShellProps> = ({
                         type="text"
                         data-testid="settings-gemini-base-url"
                         value={settingsForm.gemini_base_url ?? ""}
-                        onChange={(e) =>
+                        onChange={(e) => {
                           setSettingsForm((s) => ({
                             ...s,
                             gemini_base_url: e.target.value,
-                          }))
-                        }
+                          }));
+                          setImageTestFeedback(null);
+                        }}
                         placeholder={OFFICIAL_GOOGLE_GEMINI_URL}
                         className="w-full px-3 py-2 rounded-xl bg-white border border-slate-900/12 text-[12.5px] font-mono text-[#14171f]"
                       />
+                      {geminiNeedsNewKeyForHost && (
+                        <div
+                          data-testid="gemini-host-change-warning"
+                          className="p-2.5 rounded-xl bg-amber-500/12 border border-amber-500/30 text-[11px] font-medium text-amber-950"
+                        >
+                          已切换生图接口主机：为防止原站点的已存密钥发送到新地址，请输入新站点的密钥后再测试连接；若直接留空保存，原站点旧密钥将被自动清除。
+                        </div>
+                      )}
                     </div>
 
                     <div>

@@ -14,6 +14,36 @@ import type {
   StudioSubTab,
 } from "../types/api";
 
+// In-flight deduplication and monotonic sequence guards to eliminate burst duplicates & stale overwrites
+let _inFlightHudPromise: Promise<void> | null = null;
+let _hudReqSeq = 0;
+let _inFlightPlotsPromise: Promise<void> | null = null;
+let _plotsReqSeq = 0;
+let _inFlightJobsPromise: Promise<void> | null = null;
+let _jobsReqSeq = 0;
+
+function extractStageBusFromHud(hud: EngineStatusHud | null | undefined): Record<string, any> {
+  const nextBus: Record<string, any> = {};
+  if (!hud || typeof hud !== "object") return nextBus;
+  if (hud.stage_bus && typeof hud.stage_bus === "object") {
+    Object.assign(nextBus, hud.stage_bus);
+  }
+  if (hud.stages && typeof hud.stages === "object") {
+    for (const [code, val] of Object.entries(hud.stages)) {
+      if (val && typeof val === "object") {
+        nextBus[String(code).padStart(2, "0")] = val;
+      }
+    }
+  }
+  if (Array.isArray(hud.completed_stages)) {
+    for (const rawCode of hud.completed_stages) {
+      const code = String(rawCode).padStart(2, "0");
+      nextBus[code] = { ...(nextBus[code] || {}), completed: true };
+    }
+  }
+  return nextBus;
+}
+
 export const STAGE_MATRIX: StageMetadata[] = [
   {
     code: "00",
@@ -331,124 +361,154 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   },
 
   refreshSystemHud: async () => {
-    try {
-      const [enginesRes, projectsRes] = await Promise.allSettled([
-        apiGet<any>("/api/v1/system/engines"),
-        apiGet<any>("/api/v1/system/projects"),
-      ]);
+    if (_inFlightHudPromise) return _inFlightHudPromise;
+    const reqSeq = ++_hudReqSeq;
+    let task!: Promise<void>;
+    task = (async () => {
+      try {
+        const [enginesRes, projectsRes] = await Promise.allSettled([
+          apiGet<any>("/api/v1/system/engines"),
+          apiGet<any>("/api/v1/system/projects"),
+        ]);
 
-      const updates: Partial<StudioStoreState> = {};
+        if (reqSeq !== _hudReqSeq) return;
 
-      if (enginesRes.status === "fulfilled" && enginesRes.value) {
-        const hud = enginesRes.value as EngineStatusHud;
-        updates.enginesHud = hud;
-        if (hud.active_project_id) {
-          updates.activeProjectId = hud.active_project_id;
+        const updates: Partial<StudioStoreState> = {};
+
+        if (enginesRes.status === "fulfilled" && enginesRes.value) {
+          const hud = enginesRes.value as EngineStatusHud;
+          updates.enginesHud = hud;
+          if (hud.active_project_id) {
+            updates.activeProjectId = hud.active_project_id;
+          }
+          updates.stageBus = extractStageBusFromHud(hud);
         }
-        if (hud.stage_bus && typeof hud.stage_bus === "object") {
-          updates.stageBus = hud.stage_bus;
+
+        if (projectsRes.status === "fulfilled" && projectsRes.value) {
+          const pData = projectsRes.value;
+          const list: ProjectInfo[] = Array.isArray(pData)
+            ? pData
+            : Array.isArray(pData.projects)
+            ? pData.projects
+            : [];
+          if (list.length > 0) {
+            updates.projects = list.map((item) => ({
+              ...item,
+              id: item.id || item.project_id || "changchun_default",
+            }));
+          }
+          if (pData.active_project_id) {
+            updates.activeProjectId = pData.active_project_id;
+          }
+          if (pData.stage_bus && typeof pData.stage_bus === "object") {
+            updates.stageBus = { ...(updates.stageBus || {}), ...pData.stage_bus };
+          }
+        }
+
+        set(updates);
+      } catch (_err) {
+        // Keep existing state if backend is still warming up
+      } finally {
+        if (_inFlightHudPromise === task) {
+          _inFlightHudPromise = null;
         }
       }
-
-      if (projectsRes.status === "fulfilled" && projectsRes.value) {
-        const pData = projectsRes.value;
-        const list: ProjectInfo[] = Array.isArray(pData)
-          ? pData
-          : Array.isArray(pData.projects)
-          ? pData.projects
-          : [];
-        if (list.length > 0) {
-          updates.projects = list.map((item) => ({
-            ...item,
-            id: item.id || item.project_id || "changchun_default",
-          }));
-        }
-        if (pData.active_project_id) {
-          updates.activeProjectId = pData.active_project_id;
-        }
-        if (pData.stage_bus && typeof pData.stage_bus === "object") {
-          updates.stageBus = { ...(updates.stageBus || {}), ...pData.stage_bus };
-        }
-      }
-
-      set(updates);
-    } catch (_err) {
-      // Keep existing state if backend is still warming up
-    }
+    })();
+    _inFlightHudPromise = task;
+    return task;
   },
 
   refreshFusedPlots: async () => {
+    if (_inFlightPlotsPromise) return _inFlightPlotsPromise;
+    const reqSeq = ++_plotsReqSeq;
     set({ loading: true });
-    try {
-      const [plotsRes, syntaxRes] = await Promise.allSettled([
-        apiGet<any>("/api/v1/diagnosis/fused-plots"),
-        apiGet<any>("/api/v1/diagnosis/spatial-syntax/summary"),
-      ]);
+    let task!: Promise<void>;
+    task = (async () => {
+      try {
+        const [plotsRes, syntaxRes] = await Promise.allSettled([
+          apiGet<any>("/api/v1/diagnosis/fused-plots"),
+          apiGet<any>("/api/v1/diagnosis/spatial-syntax/summary"),
+        ]);
 
-      const updates: Partial<StudioStoreState> = { loading: false };
+        if (reqSeq !== _plotsReqSeq) return;
 
-      if (plotsRes.status === "fulfilled" && plotsRes.value) {
-        const payload = plotsRes.value;
-        const plots: FusedPlot[] = Array.isArray(payload.plots)
-          ? payload.plots
-          : Array.isArray(payload.items)
-          ? payload.items
-          : Array.isArray(payload)
-          ? payload
-          : [];
+        const updates: Partial<StudioStoreState> = { loading: false };
 
-        updates.fusedPlots = plots;
+        if (plotsRes.status === "fulfilled" && plotsRes.value) {
+          const payload = plotsRes.value;
+          const plots: FusedPlot[] = Array.isArray(payload.plots)
+            ? payload.plots
+            : Array.isArray(payload.items)
+            ? payload.items
+            : Array.isArray(payload)
+            ? payload
+            : [];
 
-        if (payload.geojson && payload.geojson.type === "FeatureCollection") {
-          updates.fusedPlotsGeojson = payload.geojson;
-        } else if (payload.plots_geojson && payload.plots_geojson.type === "FeatureCollection") {
-          updates.fusedPlotsGeojson = payload.plots_geojson;
+          updates.fusedPlots = plots;
+
+          if (payload.geojson && payload.geojson.type === "FeatureCollection") {
+            updates.fusedPlotsGeojson = payload.geojson;
+          } else if (payload.plots_geojson && payload.plots_geojson.type === "FeatureCollection") {
+            updates.fusedPlotsGeojson = payload.plots_geojson;
+          }
+
+          if (payload.boundary_geojson && payload.boundary_geojson.type === "FeatureCollection") {
+            updates.boundaryGeojson = payload.boundary_geojson;
+          }
+
+          if (payload.massing && payload.massing.type === "FeatureCollection") {
+            updates.massingGeojson = payload.massing;
+          }
+
+          if (payload.viewport && typeof payload.viewport === "object") {
+            updates.projectViewport = payload.viewport;
+          }
+
+          if (payload.target_plot && typeof payload.target_plot === "object") {
+            updates.lockedTargetPlot = payload.target_plot;
+          } else if (payload.locked_plot_id) {
+            const found = plots.find(
+              (p) => String(p.plot_id) === String(payload.locked_plot_id)
+            );
+            if (found) updates.lockedTargetPlot = found;
+          }
+
+          const currentSelected = get().selectedPlotId;
+          if (!currentSelected && plots.length > 0) {
+            updates.selectedPlotId =
+              updates.lockedTargetPlot?.plot_id || plots[0].plot_id;
+          }
+
+          if (payload.stage_bus && typeof payload.stage_bus === "object") {
+            updates.stageBus = { ...get().stageBus, ...payload.stage_bus };
+          }
         }
 
-        if (payload.boundary_geojson && payload.boundary_geojson.type === "FeatureCollection") {
-          updates.boundaryGeojson = payload.boundary_geojson;
+        if (syntaxRes.status === "fulfilled" && syntaxRes.value) {
+          updates.spatialSyntaxSummary = syntaxRes.value;
         }
 
-        if (payload.massing && payload.massing.type === "FeatureCollection") {
-          updates.massingGeojson = payload.massing;
+        set(updates);
+      } catch (_err) {
+        if (reqSeq === _plotsReqSeq) {
+          set({ loading: false });
         }
-
-        if (payload.viewport && typeof payload.viewport === "object") {
-          updates.projectViewport = payload.viewport;
-        }
-
-        if (payload.target_plot && typeof payload.target_plot === "object") {
-          updates.lockedTargetPlot = payload.target_plot;
-        } else if (payload.locked_plot_id) {
-          const found = plots.find(
-            (p) => String(p.plot_id) === String(payload.locked_plot_id)
-          );
-          if (found) updates.lockedTargetPlot = found;
-        }
-
-        const currentSelected = get().selectedPlotId;
-        if (!currentSelected && plots.length > 0) {
-          updates.selectedPlotId =
-            updates.lockedTargetPlot?.plot_id || plots[0].plot_id;
-        }
-
-        if (payload.stage_bus && typeof payload.stage_bus === "object") {
-          updates.stageBus = { ...get().stageBus, ...payload.stage_bus };
+      } finally {
+        if (_inFlightPlotsPromise === task) {
+          _inFlightPlotsPromise = null;
         }
       }
-
-      if (syntaxRes.status === "fulfilled" && syntaxRes.value) {
-        updates.spatialSyntaxSummary = syntaxRes.value;
-      }
-
-      set(updates);
-    } catch (_err) {
-      set({ loading: false });
-    }
+    })();
+    _inFlightPlotsPromise = task;
+    return task;
   },
 
   switchProject: async (projectId) => {
     if (!projectId) return;
+    _hudReqSeq += 1;
+    _plotsReqSeq += 1;
+    _inFlightHudPromise = null;
+    _inFlightPlotsPromise = null;
     set({ loading: true });
     try {
       const res = await apiPost<any>(`/api/v1/system/projects/${encodeURIComponent(projectId)}/switch`, {
@@ -458,6 +518,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
         activeProjectId: projectId,
         selectedPlotId: null,
         lockedTargetPlot: null,
+        stageBus: {},
         fusedPlotsGeojson: null,
         massingGeojson: null,
         boundaryGeojson: null,
@@ -470,6 +531,10 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   },
 
   createProject: async (payload) => {
+    _hudReqSeq += 1;
+    _plotsReqSeq += 1;
+    _inFlightHudPromise = null;
+    _inFlightPlotsPromise = null;
     set({ loading: true });
     try {
       const res = await apiPost<any>("/api/v1/system/projects", {
@@ -483,6 +548,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
           activeProjectId: newId,
           selectedPlotId: null,
           lockedTargetPlot: null,
+          stageBus: {},
           fusedPlotsGeojson: null,
           massingGeojson: null,
           boundaryGeojson: null,
@@ -617,16 +683,28 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   },
 
   refreshJobs: async () => {
-    try {
-      const res = await apiGet<any>("/api/v1/system/jobs");
-      const list: BackgroundJob[] = Array.isArray(res)
-        ? res
-        : Array.isArray(res?.jobs)
-        ? res.jobs
-        : [];
-      set({ jobs: list });
-    } catch (_err) {
-      // ignore polling error
-    }
+    if (_inFlightJobsPromise) return _inFlightJobsPromise;
+    const reqSeq = ++_jobsReqSeq;
+    let task!: Promise<void>;
+    task = (async () => {
+      try {
+        const res = await apiGet<any>("/api/v1/system/jobs");
+        if (reqSeq !== _jobsReqSeq) return;
+        const list: BackgroundJob[] = Array.isArray(res)
+          ? res
+          : Array.isArray(res?.jobs)
+          ? res.jobs
+          : [];
+        set({ jobs: list });
+      } catch (_err) {
+        // ignore polling error
+      } finally {
+        if (_inFlightJobsPromise === task) {
+          _inFlightJobsPromise = null;
+        }
+      }
+    })();
+    _inFlightJobsPromise = task;
+    return task;
   },
 }));

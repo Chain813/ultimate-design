@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import { fetchBinaryLayer, getMvtTileUrl } from "../services/apiClient";
 import { useStudioStore } from "../store/useStudioStore";
+import { bcrToPercent, bcrToUnitRatio, percentPointValue } from "../utils/metrics";
 import type {
   BinaryLayerPayload,
   FusedPlot,
@@ -195,25 +196,6 @@ function buildOfflineAppleHigStyle(): maplibregl.StyleSpecification {
   };
 }
 
-function toPercentValue(raw: unknown, fallbackRatio: number): number {
-  const num = Number(raw);
-  if (!Number.isFinite(num) || num <= 0) {
-    return fallbackRatio > 1 ? fallbackRatio : fallbackRatio * 100;
-  }
-  return num > 1 ? num : num * 100;
-}
-
-function toUnitRatio(raw: unknown, fallbackRatio: number): number {
-  const num = Number(raw);
-  if (!Number.isFinite(num) || num <= 0) {
-    return fallbackRatio > 1 ? fallbackRatio / 100 : fallbackRatio;
-  }
-  return num > 1 ? Math.min(1, num / 100) : num;
-}
-
-/**
- * Compute centroid [lon, lat] of a GeoJSON Polygon/MultiPolygon feature
- */
 /**
  * Compute centroid [lon, lat] of a GeoJSON Polygon/MultiPolygon feature
  */
@@ -1395,7 +1377,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       height_limit_m: Number(currentlySelectedPlot.height_limit_m ?? 24),
       podium_height_m: Number(currentlySelectedPlot.podium_height_m ?? 9),
       setback_m: Number(currentlySelectedPlot.setback_m ?? 4),
-      planned_bcr: toUnitRatio(
+      planned_bcr: bcrToUnitRatio(
         currentlySelectedPlot.planned_bcr ?? currentlySelectedPlot.bcr,
         0.32
       ),
@@ -2279,10 +2261,10 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             <span>建筑栋数: {hoverPlot.plot.bldg_count || 0} 栋</span>
             <span>容积率: {Number(hoverPlot.plot.far || 0).toFixed(2)}</span>
             <span>
-              建筑密度: {toPercentValue(hoverPlot.plot.bcr, 0).toFixed(1)}%
+              建筑密度: {bcrToPercent(hoverPlot.plot.bcr, 0).toFixed(1)}%
             </span>
             <span>
-              绿视率: {toPercentValue(hoverPlot.plot.gvi_mean, 0).toFixed(1)}%
+              绿视率: {percentPointValue(hoverPlot.plot.gvi_mean, 0).toFixed(1)}%
             </span>
             <span>
               POI密度: {Number(hoverPlot.plot.poi_density || 0).toFixed(1)}

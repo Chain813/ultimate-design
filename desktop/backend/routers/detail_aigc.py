@@ -343,6 +343,7 @@ class Stage10StreamRequest(BaseModel):
         default="plot_design",
         description="plot_design | plot_personas | specialized_study | plot_metrics",
     )
+    topic: str | None = None
     plot_name: str | None = None
     custom_prompt: str | None = None
     model: str = "deepseek-v4-pro"
@@ -511,7 +512,19 @@ def post_stage10_generate_stream(req: Stage10StreamRequest):
             tp["name"] = req.plot_name
 
     p_name = tp.get("name", "长春水产大市场")
-    section = (req.section or "plot_design").strip().lower()
+    raw_section = (req.topic or req.section or "plot_design").strip().lower()
+    topic_alias_map = {
+        "plot_design": "plot_design",
+        "spatial": "plot_design",
+        "spatial_design": "plot_design",
+        "plot_personas": "plot_personas",
+        "personas": "plot_personas",
+        "specialized_study": "specialized_study",
+        "specialized": "specialized_study",
+        "plot_metrics": "plot_metrics",
+        "metrics": "plot_metrics",
+    }
+    section = topic_alias_map.get(raw_section, raw_section)
     section_key_map = {
         "plot_design": SK.PLOT_DESIGN,
         "plot_personas": SK.PLOT_PERSONAS,
@@ -1063,8 +1076,13 @@ def _render_architectural_concept_fallback(
     is_changchun = (not site_city and not site_name) or ("长春" in site_city) or ("伪满" in site_name)
 
     base_candidates = []
+    if req.refine_source_path and Path(req.refine_source_path).exists():
+        base_candidates.append(Path(req.refine_source_path))
     if req.base_image_path and Path(req.base_image_path).exists():
         base_candidates.append(Path(req.base_image_path))
+    for extra_p in req.reference_image_paths:
+        if extra_p and Path(extra_p).exists():
+            base_candidates.append(Path(extra_p))
     if is_changchun:
         base_candidates.extend(
             [
@@ -1125,6 +1143,24 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
     tp, _ = _resolve_target_plot_and_candidates()
     if req.target_plot_name:
         tp = {**tp, "name": req.target_plot_name}
+
+    # Validate explicit refine source / photo_guided reference files BEFORE creating job or charging
+    if req.refine_source_path is not None and str(req.refine_source_path).strip():
+        if not Path(str(req.refine_source_path).strip()).exists():
+            raise HTTPException(
+                status_code=400,
+                detail="微调底稿文件已不存在或已被移动，请重新从画廊选择有效图片后再试。",
+            )
+    elif (req.generation_mode or "").strip().lower() == "photo_guided":
+        has_valid_photo = (
+            bool(req.base_image_path and Path(req.base_image_path).exists())
+            or any(bool(p and Path(p).exists()) for p in (req.reference_image_paths or []))
+        )
+        if not has_valid_photo:
+            raise HTTPException(
+                status_code=400,
+                detail="参考图模式下未检测到有效参考图文件，请先上传图片或切换为纯文字模式。",
+            )
     eff_style = (req.style_preset or "").strip() or (req.strategy_style or "").strip() or "自定义方案"
     eff_cn = req.control_mode or req.controlnet_type or "depth"
     aigc_dir = get_writable_output_dir() / "aigc"
@@ -1328,11 +1364,19 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
                     seed=seed_val,
                 )
                 try:
-                    if req.generation_mode != "text_only":
+                    if req.refine_source_path and Path(req.refine_source_path).exists():
+                        cond_path = Path(req.refine_source_path)
+                        with Image.open(cond_path) as cond_img:
+                            cn_mod = "canny" if eff_cn == "canny" else "depth"
+                            pipe.add_controlnet(cond_img.convert("RGB"), module=cn_mod, model=f"control_v11p_sd15_{cn_mod}", weight=req.controlnet_weight)
+                    elif req.generation_mode != "text_only":
                         cn_mode = "white_model" if eff_cn == "normal" else eff_cn
+                        first_ref = next((Path(p) for p in req.reference_image_paths if p and Path(p).exists()), None)
                         cond_path = (
                             Path(req.base_image_path)
                             if req.base_image_path and Path(req.base_image_path).exists()
+                            else first_ref
+                            if first_ref is not None
                             else _synthesize_conditioning_image(cn_mode, "birdseye_sw", tp.get("name"), req.width, req.height)[0]
                         )
                         with Image.open(cond_path) as cond_img:

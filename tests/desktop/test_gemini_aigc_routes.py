@@ -337,3 +337,125 @@ def test_stage15_render_forwards_verbatim_and_flexible_reference_options(tmp_pat
         assert captured["aspect_ratio"] == "9:16"
         assert captured["image_size"] == "2K"
         assert captured["prompt"] == "雨后黄昏的极简木构美术馆中庭，建筑摄影质感"
+
+
+def test_cross_origin_gemini_host_change_does_not_leak_old_key(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("UD_SESSION_TOKEN", raising=False)
+    _isolate_gemini_env(monkeypatch)
+    cfg_dir = tmp_path / ".ultimatedesign"
+    monkeypatch.setattr(user_settings, "SETTINGS_DIR", cfg_dir)
+    monkeypatch.setattr(user_settings, "SETTINGS_FILE", cfg_dir / "config.json")
+
+    probe_called = False
+
+    def _forbid_probe(**kwargs):
+        nonlocal probe_called
+        probe_called = True
+        return {"status": "ok", "ok": True}
+
+    monkeypatch.setattr("desktop.backend.routers.system.probe_gemini_image_connection", _forbid_probe)
+
+    app = create_app()
+    with TestClient(app) as client:
+        # 1. Save key bound to host A
+        r1 = client.put(
+            "/api/v1/system/settings",
+            json={
+                "gemini_api_key": "ud_live_placeholder_host_a",
+                "gemini_base_url": "https://host-a.example.org",
+            },
+        )
+        assert r1.status_code == 200
+        assert r1.json()["has_gemini_key"] is True
+
+        # 2. Probing host B without supplying a new key MUST refuse without calling probe
+        r_probe = client.post(
+            "/api/v1/system/settings/test-image",
+            json={"gemini_base_url": "https://host-b.example.org", "gemini_api_key": ""},
+        )
+        assert r_probe.status_code == 200
+        assert r_probe.json()["ok"] is False
+        assert probe_called is False
+
+        # 3. Saving host B without supplying a new key MUST clear stored key (never pair old key with new host)
+        r2 = client.put(
+            "/api/v1/system/settings",
+            json={"gemini_base_url": "https://host-b.example.org"},
+        )
+        assert r2.status_code == 200
+        assert r2.json()["gemini_base_url"] == "https://host-b.example.org"
+        assert r2.json()["has_gemini_key"] is False
+
+
+def test_deliverable_filename_path_traversal_and_stage15_missing_refs_rejected(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("UD_SESSION_TOKEN", raising=False)
+    monkeypatch.setattr("src.config.paths.get_writable_output_dir", lambda: tmp_path)
+    monkeypatch.setattr("desktop.backend.main.get_writable_output_dir", lambda: tmp_path)
+    monkeypatch.setattr("desktop.backend.routers.delivery_skills.get_writable_output_dir", lambda: tmp_path)
+    monkeypatch.setattr("desktop.backend.routers.detail_aigc.get_writable_output_dir", lambda: tmp_path)
+
+    app = create_app()
+    with TestClient(app) as client:
+        # Path traversal rejected on DXF & Stage 12 Word export
+        for endpoint, bad_name in [
+            ("/api/v1/delivery/stage13/export-dxf", "../escape.dxf"),
+            ("/api/v1/delivery/stage12/export-docx", "..\\escape.docx"),
+        ]:
+            resp = client.post(endpoint, json={"filename": bad_name})
+            assert resp.status_code == 400, f"{endpoint} accepted {bad_name}: {resp.text}"
+
+        # Missing refine source rejected (no silent fallback to normal render)
+        r_ref = client.post(
+            "/api/v1/aigc/stage15/render",
+            json={
+                "provider": "gemini",
+                "generation_mode": "gis_guided",
+                "refine_source_path": str(tmp_path / "does_not_exist.png"),
+                "prompt": "把树换成银杏",
+            },
+        )
+        assert r_ref.status_code == 400, r_ref.text
+
+        # photo_guided with no existing image rejected (no silent text_only downgrade)
+        r_photo = client.post(
+            "/api/v1/aigc/stage15/render",
+            json={
+                "provider": "gemini",
+                "generation_mode": "photo_guided",
+                "reference_image_paths": [],
+                "prompt": "测试无图",
+            },
+        )
+        assert r_photo.status_code == 400, r_photo.text
+
+
+def test_stage07_08_10_12_schema_contracts() -> None:
+    from desktop.backend.routers.delivery_skills import Stage12StreamRequest
+    from desktop.backend.routers.detail_aigc import Stage10StreamRequest
+    from desktop.backend.routers.strategy_plan import (
+        LanduseSandboxRequest,
+        Stage07MatrixUpdateRequest,
+        Stage07NegotiateRequest,
+    )
+
+    neg = Stage07NegotiateRequest(weights={"government": 40, "resident": 35, "developer": 25})
+    assert neg.weights.resolved() == (40.0, 35.0, 25.0)
+
+    mat = Stage07MatrixUpdateRequest(strategy_matrix=[{"problem": "缺绿地", "goal": "补口袋公园"}])
+    assert isinstance(mat.strategy_matrix, list)
+
+    sb = LanduseSandboxRequest(
+        commercial_pct=25,
+        residential_pct=35,
+        green_pct=20,
+        public_pct=12,
+        culture_pct=8,
+        target_far=1.35,
+    )
+    assert sb.commercial_pct == 25 and sb.residential_pct == 35 and sb.culture_pct == 8
+
+    s10 = Stage10StreamRequest(topic="personas")
+    assert s10.topic == "personas"
+
+    s12 = Stage12StreamRequest(chapter_id="2", target_plot_id="1", target_plot_name="农贸水产市场")
+    assert s12.target_plot_id == "1" and s12.target_plot_name == "农贸水产市场"

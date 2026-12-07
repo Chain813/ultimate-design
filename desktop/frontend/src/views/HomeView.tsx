@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowRight,
@@ -25,6 +25,12 @@ import {
 import { SpatialMap3D } from "../components/SpatialMap3D";
 import { apiGet, openDatavPopout } from "../services/apiClient";
 import { STAGE_MATRIX, useStudioStore } from "../store/useStudioStore";
+import {
+  bcrToPercent,
+  isStageCodeCompleted,
+  parseFiniteMetric,
+  percentPointValue,
+} from "../utils/metrics";
 import type { FusedPlot, StageMetadata } from "../types/api";
 
 interface LlmMetricsPayload {
@@ -101,13 +107,12 @@ export const HomeView: React.FC = () => {
     navigateToStage,
     setSelectedPlotId,
     lockTargetPlot,
-    refreshSystemHud,
-    refreshFusedPlots,
     setSettingsOpen,
   } = useStudioStore();
 
   const [llmMetrics, setLlmMetrics] = useState<LlmMetricsPayload | null>(null);
   const [refreshingMetrics, setRefreshingMetrics] = useState<boolean>(false);
+  const lastMetricsProjectRef = useRef<string | null>(null);
 
   const fetchLlmMetrics = useCallback(async () => {
     setRefreshingMetrics(true);
@@ -117,28 +122,17 @@ export const HomeView: React.FC = () => {
         setLlmMetrics(res);
       }
     } catch (_err) {
-      // Keep default fallback telemetry if endpoint is warming up
+      // Keep existing telemetry if endpoint is warming up
     } finally {
       setRefreshingMetrics(false);
     }
   }, []);
 
   useEffect(() => {
+    if (lastMetricsProjectRef.current === activeProjectId) return;
+    lastMetricsProjectRef.current = activeProjectId;
     fetchLlmMetrics();
-    if (!enginesHud) {
-      refreshSystemHud();
-    }
-    if (fusedPlots.length === 0) {
-      refreshFusedPlots();
-    }
-  }, [
-    activeProjectId,
-    fetchLlmMetrics,
-    enginesHud,
-    fusedPlots.length,
-    refreshSystemHud,
-    refreshFusedPlots,
-  ]);
+  }, [activeProjectId, fetchLlmMetrics]);
 
   const activeProject = useMemo(
     () =>
@@ -172,22 +166,28 @@ export const HomeView: React.FC = () => {
               Number(candidate.bldg_count) > 0
                 ? candidate.bldg_count
                 : byId.bldg_count,
-            bcr: Number(candidate.bcr) > 0 ? candidate.bcr : byId.bcr,
-            far: Number(candidate.far) > 0 ? candidate.far : byId.far,
+            bcr:
+              parseFiniteMetric(candidate.bcr) !== null
+                ? candidate.bcr
+                : byId.bcr,
+            far:
+              parseFiniteMetric(candidate.far) !== null
+                ? candidate.far
+                : byId.far,
             gvi_mean:
-              Number(candidate.gvi_mean) > 0
+              parseFiniteMetric(candidate.gvi_mean) !== null
                 ? candidate.gvi_mean
                 : byId.gvi_mean,
             svf_mean:
-              Number(candidate.svf_mean) > 0
+              parseFiniteMetric(candidate.svf_mean) !== null
                 ? candidate.svf_mean
                 : byId.svf_mean,
             syntax_int_mean:
-              Number(candidate.syntax_int_mean) > 0
+              parseFiniteMetric(candidate.syntax_int_mean) !== null
                 ? candidate.syntax_int_mean
                 : byId.syntax_int_mean,
             poi_density:
-              Number(candidate.poi_density) > 0
+              parseFiniteMetric(candidate.poi_density) !== null
                 ? candidate.poi_density
                 : byId.poi_density,
           };
@@ -250,23 +250,8 @@ export const HomeView: React.FC = () => {
   }, []);
 
   const isStageCompleted = useCallback(
-    (code: string): boolean => {
-      const entry = stageBus?.[code] || stageBus?.[`stage_${code}`];
-      if (
-        entry &&
-        (entry.completed || entry.ready || entry.status === "ready")
-      ) {
-        return true;
-      }
-      if (
-        ["00", "01", "02", "04", "05", "14"].includes(code) &&
-        fusedPlots.length > 0
-      ) {
-        return true;
-      }
-      return false;
-    },
-    [stageBus, fusedPlots.length]
+    (code: string): boolean => isStageCodeCompleted(code, stageBus, enginesHud),
+    [stageBus, enginesHud]
   );
 
   const readyStagesCount = useMemo(() => {
@@ -279,15 +264,38 @@ export const HomeView: React.FC = () => {
     ).length;
   }, [isStageCompleted]);
 
-  const totalBuildings = enginesHud?.total_buildings || 110289;
+  const totalBuildings =
+    parseFiniteMetric(enginesHud?.total_buildings) ??
+    fusedPlots.reduce((acc, p) => acc + Number(p.bldg_count || 0), 0);
   const totalRoads =
-    spatialSyntaxSummary?.total_segments || enginesHud?.total_roads || 1057;
+    (parseFiniteMetric(spatialSyntaxSummary?.total_segments) || 0) ||
+    (parseFiniteMetric(spatialSyntaxSummary?.summary?.total_segments) || 0) ||
+    (parseFiniteMetric(enginesHud?.total_roads) || 0);
   const ragRulesCount =
-    llmMetrics?.rag_rules_count ||
-    enginesHud?.rag_rules_count ||
-    enginesHud?.rag_chunks ||
-    168;
+    parseFiniteMetric(llmMetrics?.rag_rules_count) ??
+    parseFiniteMetric(enginesHud?.rag_rules_count) ??
+    parseFiniteMetric(enginesHud?.rag_chunks) ??
+    0;
   const geminiReady = Boolean(enginesHud?.gemini_image_configured);
+
+  const llmTotalCalls = parseFiniteMetric(llmMetrics?.total_calls) ?? 0;
+  const llmTotalTokens = parseFiniteMetric(llmMetrics?.total_tokens) ?? 0;
+  const llmAvgLatencyMs = useMemo(() => {
+    const ms = parseFiniteMetric(llmMetrics?.avg_latency_ms);
+    if (ms !== null && ms > 0) return Math.round(ms);
+    const sec = parseFiniteMetric(llmMetrics?.avg_latency_sec);
+    if (sec !== null && sec > 0) return Math.round(sec * 1000);
+    return null;
+  }, [llmMetrics]);
+  const llmTokensPerSec = useMemo(() => {
+    const direct = parseFiniteMetric(llmMetrics?.tokens_per_sec);
+    if (direct !== null && direct > 0) return direct;
+    const avgSec = parseFiniteMetric(llmMetrics?.avg_latency_sec);
+    if (llmTotalCalls > 0 && llmTotalTokens > 0 && avgSec !== null && avgSec > 0) {
+      return llmTotalTokens / (llmTotalCalls * avgSec);
+    }
+    return null;
+  }, [llmMetrics, llmTotalCalls, llmTotalTokens]);
 
   const openCommandSwitcher = () => {
     window.dispatchEvent(new CustomEvent("ud:toggle-stage-switcher"));
@@ -468,7 +476,11 @@ export const HomeView: React.FC = () => {
                   "DeepSeek / Qwen / Ollama"}
               </div>
               <div className="ud-tabular text-[11px] text-[#64748b] mt-0.5">
-                吞吐 {Number(llmMetrics?.tokens_per_sec ?? 48.6).toFixed(1)} tok/s · 三方 SSE 协商
+                {llmTokensPerSec !== null
+                  ? `吞吐 ${llmTokensPerSec.toFixed(1)} tok/s · 已调用 ${llmTotalCalls} 次`
+                  : llmTotalCalls > 0
+                  ? `已调用 ${llmTotalCalls} 次 · ${llmTotalTokens.toLocaleString()} tokens`
+                  : "待发起推演 · 支持三方 SSE 协商"}
               </div>
             </div>
           </div>
@@ -516,6 +528,7 @@ export const HomeView: React.FC = () => {
           role="button"
           tabIndex={0}
           onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) return;
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
               setActiveRoute("wb1", "diagnosis");
@@ -577,6 +590,7 @@ export const HomeView: React.FC = () => {
           role="button"
           tabIndex={0}
           onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) return;
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
               setActiveRoute("wb2", "strategy");
@@ -644,6 +658,7 @@ export const HomeView: React.FC = () => {
           role="button"
           tabIndex={0}
           onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) return;
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
               navigateToStage("15");
@@ -705,6 +720,7 @@ export const HomeView: React.FC = () => {
           role="button"
           tabIndex={0}
           onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) return;
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
               setActiveRoute("wb3", "delivery");
@@ -893,12 +909,7 @@ export const HomeView: React.FC = () => {
                     <div className="rounded-xl bg-[#f6f7f9] border border-slate-900/[0.06] p-2.5">
                       <div className="text-[11px] text-[#64748b]">建筑密度 BCR</div>
                       <div className="ud-tabular text-[13.5px] font-bold text-[#14171f] mt-0.5">
-                        {(
-                          Number(displayPlot.bcr || 0) > 1
-                            ? Number(displayPlot.bcr || 0)
-                            : Number(displayPlot.bcr || 0) * 100
-                        ).toFixed(1)}
-                        %
+                        {bcrToPercent(displayPlot.bcr, 0).toFixed(1)}%
                       </div>
                       <div className="text-[10.5px] text-[#64748b]">基底覆盖率</div>
                     </div>
@@ -906,21 +917,10 @@ export const HomeView: React.FC = () => {
                     <div className="rounded-xl bg-[#f6f7f9] border border-slate-900/[0.06] p-2.5">
                       <div className="text-[11px] text-[#64748b]">街景绿视率 GVI</div>
                       <div className="ud-tabular text-[13.5px] font-bold text-emerald-700 mt-0.5">
-                        {(
-                          Number(displayPlot.gvi_mean || 0) > 1
-                            ? Number(displayPlot.gvi_mean || 0)
-                            : Number(displayPlot.gvi_mean || 0) * 100
-                        ).toFixed(1)}
-                        %
+                        {percentPointValue(displayPlot.gvi_mean, 0).toFixed(1)}%
                       </div>
                       <div className="ud-tabular text-[10.5px] text-[#64748b]">
-                        开阔度 SVF{" "}
-                        {(
-                          Number(displayPlot.svf_mean || 0) > 1
-                            ? Number(displayPlot.svf_mean || 0)
-                            : Number(displayPlot.svf_mean || 0) * 100
-                        ).toFixed(1)}
-                        %
+                        开阔度 SVF {percentPointValue(displayPlot.svf_mean, 0).toFixed(1)}%
                       </div>
                     </div>
 
@@ -1032,30 +1032,34 @@ export const HomeView: React.FC = () => {
               <div className="mt-3.5 grid grid-cols-2 gap-2.5">
                 <div className="rounded-xl bg-[#f6f7f9] border border-slate-900/[0.06] p-3">
                   <div className="flex items-center justify-between text-[11.5px] text-[#64748b]">
-                    <span>Token 流式吞吐率</span>
+                    <span>推理吞吐 / 累计调用</span>
                     <Zap className="w-3.5 h-3.5 text-amber-600" />
                   </div>
                   <div className="ud-tabular text-[16px] font-bold text-[#14171f] mt-1">
-                    {Number(llmMetrics?.tokens_per_sec ?? 48.6).toFixed(1)} tok/s
+                    {llmTokensPerSec !== null
+                      ? `${llmTokensPerSec.toFixed(1)} tok/s`
+                      : `${llmTotalCalls} 次调用`}
                   </div>
                   <div className="ud-tabular text-[11px] text-[#64748b] mt-0.5">
-                    累计调用 {Number(llmMetrics?.total_calls ?? 14)} 次 ·{" "}
-                    {Number(llmMetrics?.total_tokens ?? 18420).toLocaleString()}{" "}
+                    累计调用 {llmTotalCalls} 次 · {llmTotalTokens.toLocaleString()}{" "}
                     tokens
                   </div>
                 </div>
 
                 <div className="rounded-xl bg-[#f6f7f9] border border-slate-900/[0.06] p-3">
                   <div className="flex items-center justify-between text-[11.5px] text-[#64748b]">
-                    <span>首字响应延迟 / 融合耗时</span>
+                    <span>平均响应耗时 / 引擎状态</span>
                     <Cpu className="w-3.5 h-3.5 text-[#0071e3]" />
                   </div>
                   <div className="ud-tabular text-[16px] font-bold text-[#14171f] mt-1">
-                    {Number(llmMetrics?.avg_latency_ms ?? 320)} ms
+                    {llmAvgLatencyMs !== null ? `${llmAvgLatencyMs} ms` : "待测"}
                   </div>
                   <div className="ud-tabular text-[11px] text-[#64748b] mt-0.5">
-                    DuckDB 矢量融合:{" "}
-                    {Number(llmMetrics?.duckdb_fusion_ms ?? 42)} ms
+                    DuckDB Spatial{" "}
+                    {enginesHud?.duckdb_version
+                      ? `v${enginesHud.duckdb_version}`
+                      : "已就绪"}{" "}
+                    · {fusedPlots.length} 地块
                   </div>
                 </div>
               </div>

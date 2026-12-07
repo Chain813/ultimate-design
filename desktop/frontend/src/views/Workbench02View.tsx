@@ -15,7 +15,6 @@ import {
   Copy,
   FolderOpen,
   Image as ImageIcon,
-  Layers,
   Loader2,
   Lock,
   MapPin,
@@ -37,12 +36,18 @@ import {
   apiGet,
   apiPost,
   apiPut,
+  appendCacheBust,
   buildApiUrl,
   openInExplorer,
   streamSSE,
 } from "../services/apiClient";
 import { SpatialMap3D } from "../components/SpatialMap3D";
 import { useStudioStore } from "../store/useStudioStore";
+import {
+  bcrToPercent,
+  percentPointValue,
+  trapFocusOnKeyDown,
+} from "../utils/metrics";
 import type { FusedPlot, StudioSubTab } from "../types/api";
 
 interface Stage06Sections {
@@ -216,18 +221,112 @@ const DEFAULT_FALLBACK_PLOT: FusedPlot = {
   avg_floor: 5.6,
   dominant_landuse: "商住混合与历史风貌特色街区",
   poi_density: 68.4,
-  gvi_mean: 0.21,
-  svf_mean: 0.44,
+  gvi_mean: 21.0,
+  svf_mean: 44.0,
   syntax_int_mean: 1.48,
   mpi_score: 86.5,
   priority_tier: "近期示范更新 (Tier 1)",
 };
 
-const formatRatioPct = (val: unknown, fallbackFraction: number): string => {
-  const num = Number(val);
-  const safe = Number.isFinite(num) && val !== null && val !== undefined ? num : fallbackFraction;
-  return (safe > 1 ? safe : safe * 100).toFixed(1);
+const STAGE10_SECTION_MAP: Record<
+  "重点节点空间设计" | "全龄人群活动画像" | "寒地微气候/特色专项研究",
+  string
+> = {
+  重点节点空间设计: "plot_design",
+  全龄人群活动画像: "plot_personas",
+  "寒地微气候/特色专项研究": "specialized_study",
 };
+
+function mapBackendMatrixRows(rawRows: any[]): StrategyMatrixRow[] {
+  return rawRows.map((r: any, idx: number) => ({
+    id: r.id || `sm-${idx}`,
+    problem: r.problem || r.issue || r["策略方向"] || r["问题痛点"] || "",
+    goal: r.goal || r.objective || r["空间落位"] || r["规划目标"] || "",
+    strategy: r.strategy || r.action || r["具体举措"] || "",
+    indicator: r.indicator || r.metric || r["政策依据"] || r["协同度"] || "",
+    stakeholder: r.stakeholder || r.owner || r["资金逻辑"] || "政企民协同",
+  }));
+}
+
+function buildBeforeAfterDeltasFromPayload(res: any): BeforeAfterMetric[] | null {
+  if (!res || typeof res !== "object") return null;
+  if (Array.isArray(res.deltas) && res.deltas.length > 0) {
+    return res.deltas;
+  }
+  if (res.deltas && typeof res.deltas === "object") {
+    const bm = res.before_metrics || {};
+    const am = res.after_metrics || {};
+    const d = res.deltas;
+    const fmtSigned = (v: unknown, suffix = "") => {
+      const n = Number(v);
+      if (!Number.isFinite(n)) return "—";
+      return `${n >= 0 ? "+" : ""}${n.toFixed(1)}${suffix}`;
+    };
+    return [
+      {
+        label: "绿视率 GVI 提升",
+        before: `${percentPointValue(bm.gvi_pct, 0).toFixed(1)}%`,
+        after: `${percentPointValue(am.gvi_pct, 0).toFixed(1)}%`,
+        delta: fmtSigned(d.gvi_delta, "%"),
+        positive: Number(d.gvi_delta ?? 0) >= 0,
+      },
+      {
+        label: "慢行空间有效宽度",
+        before: `${Number(bm.pedestrian_width_m ?? 0).toFixed(1)} m`,
+        after: `${Number(am.pedestrian_width_m ?? 0).toFixed(1)} m`,
+        delta: fmtSigned(d.pedestrian_width_delta, " m"),
+        positive: Number(d.pedestrian_width_delta ?? 0) >= 0,
+      },
+      {
+        label: "规划容积率 FAR",
+        before: `${Number(bm.far ?? 0).toFixed(2)}`,
+        after: `${Number(am.far ?? 0).toFixed(2)}`,
+        delta: `${Number(d.far_delta ?? 0) >= 0 ? "+" : ""}${Number(d.far_delta ?? 0).toFixed(2)}`,
+        positive: true,
+      },
+      {
+        label: "街区综合活力指数",
+        before: `${Number(bm.vitality_score ?? 0).toFixed(1)}`,
+        after: `${Number(am.vitality_score ?? 0).toFixed(1)}`,
+        delta: fmtSigned(d.vitality_delta, ""),
+        positive: Number(d.vitality_delta ?? 0) >= 0,
+      },
+    ];
+  }
+  return null;
+}
+
+function applySseTextEvent(
+  current: string,
+  ev: any,
+  eventType?: string
+): { next: string; changed: boolean } {
+  if (typeof ev === "string") {
+    return ev ? { next: current + ev, changed: true } : { next: current, changed: false };
+  }
+  if (!ev || typeof ev !== "object") {
+    return { next: current, changed: false };
+  }
+  const isDoneEvent =
+    eventType === "done" ||
+    ev.type === "done" ||
+    (ev.delta === undefined &&
+      ev.chunk === undefined &&
+      ev.text === undefined &&
+      ev.content !== undefined &&
+      ev.length !== undefined);
+  if (isDoneEvent && typeof ev.content === "string") {
+    return { next: ev.content, changed: true };
+  }
+  const incremental = ev.delta ?? ev.chunk ?? ev.text;
+  if (incremental !== undefined && incremental !== null && String(incremental) !== "") {
+    return { next: current + String(incremental), changed: true };
+  }
+  if (typeof ev.content === "string" && ev.content && !current) {
+    return { next: ev.content, changed: true };
+  }
+  return { next: current, changed: false };
+}
 
 export const Workbench02View: React.FC = () => {
   const {
@@ -470,7 +569,7 @@ export const Workbench02View: React.FC = () => {
   const [beforeAfterDeltas, setBeforeAfterDeltas] = useState<BeforeAfterMetric[]>([
     {
       label: "绿视率 GVI 提升",
-      before: `${formatRatioPct(targetPlot.gvi_mean, 0.21)}%`,
+      before: `${percentPointValue(targetPlot.gvi_mean, 0).toFixed(1)}%`,
       after: "31.4%",
       delta: "+10.4%",
       positive: true,
@@ -517,9 +616,15 @@ export const Workbench02View: React.FC = () => {
   const [imageSize, setImageSize] = useState<"1K" | "2K">("1K");
   const [uploadedRefs, setUploadedRefs] = useState<UploadedRefItem[]>([]);
   const [uploadingRef, setUploadingRef] = useState<boolean>(false);
+  const inFlightUploadSlotsRef = useRef<number>(0);
   const [isDragOverRef, setIsDragOverRef] = useState<boolean>(false);
   const dragDepthRef = useRef<number>(0);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const lightboxDialogRef = useRef<HTMLDivElement | null>(null);
+  const lightboxOpenerRef = useRef<HTMLElement | null>(null);
+  const prevLightboxOpenRef = useRef<boolean>(false);
+  const activeStreamsRef = useRef<Set<AbortController>>(new Set());
   const [refineSource, setRefineSource] = useState<{
     title: string;
     imageUrl: string;
@@ -556,7 +661,37 @@ export const Workbench02View: React.FC = () => {
   const [renderSeed, setRenderSeed] = useState(20260701);
   const [renderingAigc, setRenderingAigc] = useState(false);
   const [aigcFeedback, setAigcFeedback] = useState<string | null>(null);
+  const [aigcFeedbackTone, setAigcFeedbackTone] = useState<"info" | "success" | "error">("info");
   const [renderGallery, setRenderGallery] = useState<RenderGalleryItem[]>([]);
+
+  // Abort all active WB2 SSE streams on unmount
+  useEffect(() => {
+    const streams = activeStreamsRef.current;
+    return () => {
+      streams.forEach((ctrl) => ctrl.abort());
+      streams.clear();
+    };
+  }, []);
+
+  const trackStream = useCallback((ctrl: AbortController): AbortController => {
+    activeStreamsRef.current.add(ctrl);
+    return ctrl;
+  }, []);
+
+  const releaseStream = useCallback((ctrl: AbortController) => {
+    activeStreamsRef.current.delete(ctrl);
+  }, []);
+
+  const maxExtraRefs = useMemo(() => {
+    if (generationMode === "text_only") return 0;
+    if (refineSource) return 3;
+    return generationMode === "gis_guided" ? 3 : 4;
+  }, [generationMode, refineSource]);
+
+  const visibleUploadedRefs = useMemo(() => {
+    if (maxExtraRefs <= 0) return [];
+    return uploadedRefs.slice(0, maxExtraRefs);
+  }, [uploadedRefs, maxExtraRefs]);
 
   // ============================================================================
   // Load Initial Backend State for Stage 06, 10, 15
@@ -575,21 +710,44 @@ export const Workbench02View: React.FC = () => {
           design_positioning: sec.design_positioning || prev.design_positioning,
         }));
         if (Array.isArray(res.strategy_matrix) && res.strategy_matrix.length > 0) {
-          setStrategyMatrix(
-            res.strategy_matrix.map((r: any, idx: number) => ({
-              id: r.id || `sm-${idx}`,
-              problem: r.problem || r.issue || "",
-              goal: r.goal || r.objective || "",
-              strategy: r.strategy || r.action || "",
-              indicator: r.indicator || r.metric || "",
-              stakeholder: r.stakeholder || r.owner || "政企民协同",
-            }))
-          );
+          setStrategyMatrix(mapBackendMatrixRows(res.strategy_matrix));
         }
       })
       .catch(() => {
         // Keep rich local defaults
       });
+
+    // Stage 07 persisted strategy matrix & design brief
+    apiGet<any>("/api/v1/strategy/stage07/matrix")
+      .then((res) => {
+        if (!res || typeof res !== "object") return;
+        if (Array.isArray(res.rows) && res.rows.length > 0) {
+          setStrategyMatrix(mapBackendMatrixRows(res.rows));
+        }
+        if (typeof res.design_brief === "string" && res.design_brief.trim()) {
+          setDesignBrief(res.design_brief);
+        }
+      })
+      .catch(() => {});
+
+    // Stage 08 persisted landuse sandbox sliders & statutory thresholds
+    apiGet<any>("/api/v1/strategy/stage08/landuse-sandbox")
+      .then((res) => {
+        if (!res || typeof res !== "object") return;
+        const sl = res.sliders || res;
+        if (typeof sl.commercial === "number") setCommercialPct(sl.commercial);
+        if (typeof sl.residential === "number") setResidentialPct(sl.residential);
+        if (typeof sl.green_open === "number") setGreenPct(sl.green_open);
+        if (typeof sl.public_facility === "number") setPublicServicePct(sl.public_facility);
+        if (typeof sl.cultural_heritage === "number") setHeritageMixPct(sl.cultural_heritage);
+        if (typeof res.target_far === "number" && res.target_far > 0) {
+          setSandboxFar(res.target_far);
+        }
+        if (typeof res.statutory_far_max === "number" && res.statutory_far_max > 0) {
+          setStage10Redlines((prev) => ({ ...prev, far_cap: res.statutory_far_max }));
+        }
+      })
+      .catch(() => {});
 
     // Stage 10 profile & before-after
     apiGet<any>("/api/v1/aigc/stage10/profile")
@@ -609,8 +767,9 @@ export const Workbench02View: React.FC = () => {
         if (res.after_image_url) {
           setAfterImageUrl(buildApiUrl(res.after_image_url, true));
         }
-        if (Array.isArray(res.deltas) && res.deltas.length > 0) {
-          setBeforeAfterDeltas(res.deltas);
+        const parsedDeltas = buildBeforeAfterDeltasFromPayload(res);
+        if (parsedDeltas) {
+          setBeforeAfterDeltas(parsedDeltas);
         }
       })
       .catch(() => {});
@@ -803,24 +962,26 @@ export const Workbench02View: React.FC = () => {
     const baselineGfaM2 = Math.round(siteAreaM2 * baselineFar);
     const totalGfaM2 = Math.round(siteAreaM2 * sandboxFar);
     const gfaDeltaWan = (totalGfaM2 - baselineGfaM2) / 10000;
-    const greenCompliant = grn >= 20;
-    const farCompliant = sandboxFar <= 2.5;
+    const statutoryFarLimit = Number(stage10Redlines.far_cap || targetPlot.far_max || 2.5);
+    const statutoryGreenFloor = Number(stage10Redlines.green_ratio_min_pct || 20);
+    const greenCompliant = grn >= statutoryGreenFloor;
+    const farCompliant = sandboxFar <= statutoryFarLimit;
     const pubCompliant = pub >= 8;
 
     let equilibriumTone: "emerald" | "amber" | "crimson" = "emerald";
-    let equilibriumText = "动态容量平衡 · 控规与财务自平衡达标";
+    let equilibriumText = `控规容量指标合规（FAR ≤ ${statutoryFarLimit.toFixed(2)} · 绿地与公服满足底线）`;
     if (!greenCompliant) {
       equilibriumTone = "crimson";
-      equilibriumText = "绿地率低于 20% 国标底线 · 建议上调开敞绿地";
+      equilibriumText = `绿地率低于 ${statutoryGreenFloor}% 控规底线 · 建议上调开敞绿地`;
     } else if (!farCompliant) {
       equilibriumTone = "amber";
-      equilibriumText = "FAR 超出风貌协调区 2.50 上限 · 建议适度降容";
+      equilibriumText = `FAR 超出控规上限 ${statutoryFarLimit.toFixed(2)} · 建议适度降容`;
     } else if (!pubCompliant) {
       equilibriumTone = "amber";
       equilibriumText = "社区公服低于 8% 建议线 · 需补齐养老托育配建";
-    } else if (sandboxFar < 1.5) {
+    } else if (sandboxFar < Math.min(1.2, statutoryFarLimit * 0.7)) {
       equilibriumTone = "amber";
-      equilibriumText = "开发容量偏低 · 修缮改造成本回收周期偏长";
+      equilibriumText = "开发容量偏低 · 建议结合片区更新需求复核容积率";
     }
 
     return {
@@ -854,8 +1015,11 @@ export const Workbench02View: React.FC = () => {
     publicServicePct,
     heritageMixPct,
     sandboxFar,
+    stage10Redlines.far_cap,
+    stage10Redlines.green_ratio_min_pct,
     targetPlot.area_m2,
     targetPlot.far,
+    targetPlot.far_max,
   ]);
 
   useEffect(() => {
@@ -976,35 +1140,36 @@ export const Workbench02View: React.FC = () => {
     setStage06Streaming(true);
 
     let accumulated = "";
-    streamSSE(
-      "/api/v1/strategy/stage06/generate/stream",
-      {
-        section: sectionKey,
-        target_plot_id: targetPlot.plot_id,
-        target_plot_name: targetPlot.name,
-        far: targetPlot.far,
-        bcr: targetPlot.bcr,
-        gvi: targetPlot.gvi_mean,
-      },
-      (ev) => {
-        const chunk =
-          typeof ev === "string"
-            ? ev
-            : ev.delta ?? ev.chunk ?? ev.text ?? ev.content ?? "";
-        if (chunk) {
-          accumulated += String(chunk);
-          setStage06Sections((prev) => ({
-            ...prev,
-            [sectionKey]: accumulated,
-          }));
+    const ctrl = trackStream(
+      streamSSE(
+        "/api/v1/strategy/stage06/generate/stream",
+        {
+          section: sectionKey,
+          target_plot_id: targetPlot.plot_id,
+          target_plot_name: targetPlot.name,
+          far: targetPlot.far,
+          bcr: targetPlot.bcr,
+          gvi: targetPlot.gvi_mean,
+        },
+        (ev, eventType) => {
+          const { next, changed } = applySseTextEvent(accumulated, ev, eventType);
+          if (changed) {
+            accumulated = next;
+            setStage06Sections((prev) => ({
+              ...prev,
+              [sectionKey]: accumulated,
+            }));
+          }
+        },
+        () => {
+          releaseStream(ctrl);
+          setStage06Streaming(false);
+        },
+        () => {
+          releaseStream(ctrl);
+          setStage06Streaming(false);
         }
-      },
-      () => {
-        setStage06Streaming(false);
-      },
-      () => {
-        setStage06Streaming(false);
-      }
+      )
     );
   };
 
@@ -1014,85 +1179,148 @@ export const Workbench02View: React.FC = () => {
     setDebateStreamLog("正在召集政府规资部门、原住居民代表与城市更新开发商进入三轮博弈剧场…");
 
     const streamedTurns: DebateTurn[] = [];
-    streamSSE(
-      "/api/v1/strategy/stage07/negotiate/stream",
-      {
-        topic: debateTopic,
-        target_plot_id: targetPlot.plot_id,
-        target_plot_name: targetPlot.name,
-        weights: {
-          government: govWeight,
-          resident: residentWeight,
-          developer: developerWeight,
-        },
-      },
-      (ev) => {
-        if (ev?.turn && typeof ev.turn === "object") {
-          const t = ev.turn;
-          const roleKey: "gov" | "resident" | "developer" =
-            t.role === "resident"
-              ? "resident"
-              : t.role === "developer"
-              ? "developer"
-              : "gov";
-          const newTurn: DebateTurn = {
-            id: t.id || `turn-${Date.now()}-${streamedTurns.length}`,
-            round: Number(t.round || 1),
-            role: roleKey,
-            roleLabel:
-              t.role_label ||
-              (roleKey === "gov"
-                ? "政府规资与风貌主管部门"
-                : roleKey === "resident"
-                ? "原住居民与商户议事代表"
-                : "城市更新实施主体 / 开发商"),
-            speakerTitle: t.title || `第 ${t.round || 1} 轮博弈发言`,
-            content: t.content || t.text || "",
-            keyDemand: t.key_demand || "基于混合RAG法条与空间指标的利益诉求",
-            citations: Array.isArray(t.citations) ? t.citations : [],
-          };
-          streamedTurns.push(newTurn);
-          setDebateTurns([...streamedTurns]);
-          if (newTurn.citations.length > 0) {
-            setExpandedCitations((prev) => ({ ...prev, [newTurn.id]: true }));
-          }
-        } else if (ev?.radar && Array.isArray(ev.radar.final)) {
-          setConsensusScores({
-            initial: Array.isArray(ev.radar.initial)
-              ? ev.radar.initial
-              : [62, 54, 58, 70, 76],
-            final: ev.radar.final,
-          });
-        } else if (ev?.design_brief) {
-          setDesignBrief(String(ev.design_brief));
-        } else {
-          const chunk =
-            typeof ev === "string"
-              ? ev
-              : ev.delta ?? ev.chunk ?? ev.message ?? ev.text ?? "";
-          if (chunk) {
-            setDebateStreamLog((prev) => `${prev}\n${String(chunk)}`.slice(-600));
-          }
-        }
-      },
-      () => {
-        setNegotiating(false);
-        setDebateStreamLog("三主体三轮博弈推演已完成，共识雷达与策略矩阵已同步更新。");
-        setConsensusScores((prev) => ({
-          ...prev,
-          final: [
-            Math.min(98, Math.round(78 + govWeight * 0.25)),
-            Math.min(96, Math.round(74 + developerWeight * 0.35)),
-            Math.min(98, Math.round(80 + residentWeight * 0.32)),
-            93,
-            96,
-          ],
-        }));
-      },
-      () => {
-        setNegotiating(false);
-        setDebateStreamLog("已采用本地多智能体规则引擎完成三轮博弈共识推演。");
+    let receivedServerRadar = false;
+    let initialRadarCaptured = false;
+
+    const extractRadarVector = (raw: any): number[] | null => {
+      if (Array.isArray(raw) && raw.length >= 5) {
+        return raw.slice(0, 5).map((v) => Number(v) || 0);
       }
+      if (raw && typeof raw === "object") {
+        const keys = ["空间品质", "经济可行", "民生保障", "历史风貌", "法规合规"];
+        const vals = keys.map((k) => Number(raw[k]));
+        if (vals.every((n) => Number.isFinite(n))) {
+          return vals;
+        }
+      }
+      return null;
+    };
+
+    const ctrl = trackStream(
+      streamSSE(
+        "/api/v1/strategy/stage07/negotiate/stream",
+        {
+          topic: debateTopic,
+          target_plot_id: targetPlot.plot_id,
+          target_plot_name: targetPlot.name,
+          weights: {
+            gov: govWeight,
+            resident: residentWeight,
+            dev: developerWeight,
+            government: govWeight,
+            developer: developerWeight,
+          },
+        },
+        (ev, eventType) => {
+          if (eventType === "agent_speech" || ev?.role_key || ev?.speech || (ev?.turn && typeof ev.turn === "object")) {
+            const t = ev?.turn && typeof ev.turn === "object" ? ev.turn : ev;
+            const rawRole = String(t.role_key || t.role || "gov").toLowerCase();
+            const roleKey: "gov" | "resident" | "developer" =
+              rawRole.includes("resident") || rawRole.includes("居民")
+                ? "resident"
+                : rawRole.includes("dev") || rawRole.includes("开发")
+                ? "developer"
+                : "gov";
+            const rawCitations = Array.isArray(t.rag_citations)
+              ? t.rag_citations
+              : Array.isArray(t.citations)
+              ? t.citations
+              : [];
+            const newTurn: DebateTurn = {
+              id: t.id || `turn-${Date.now()}-${streamedTurns.length}`,
+              round: Number(t.round || 1),
+              role: roleKey,
+              roleLabel:
+                t.display_name ||
+                t.role_label ||
+                (roleKey === "gov"
+                  ? "政府规资与风貌主管部门"
+                  : roleKey === "resident"
+                  ? "原住居民与商户议事代表"
+                  : "城市更新实施主体 / 开发商"),
+              speakerTitle: t.round_label || t.title || `第 ${t.round || 1} 轮博弈发言`,
+              content: t.speech || t.formal || t.content || t.text || "",
+              keyDemand: t.thinking || t.key_demand || "基于混合RAG法条与空间指标的利益诉求",
+              citations: rawCitations,
+            };
+            streamedTurns.push(newTurn);
+            setDebateTurns([...streamedTurns]);
+            if (newTurn.citations.length > 0) {
+              setExpandedCitations((prev) => ({ ...prev, [newTurn.id]: true }));
+            }
+          } else if (
+            eventType === "round_consensus" ||
+            ev?.radar_scores ||
+            ev?.scores ||
+            (ev?.radar && Array.isArray(ev.radar.final))
+          ) {
+            const vec =
+              extractRadarVector(ev?.radar_scores) ||
+              extractRadarVector(ev?.scores) ||
+              extractRadarVector(ev?.radar?.final);
+            if (vec) {
+              receivedServerRadar = true;
+              setConsensusScores((prev) => {
+                const nextInit =
+                  !initialRadarCaptured && ev?.round === 1
+                    ? vec.map((v) => Math.max(40, Math.round(v - 14)))
+                    : Array.isArray(ev?.radar?.initial)
+                    ? ev.radar.initial
+                    : prev.initial;
+                initialRadarCaptured = true;
+                return { initial: nextInit, final: vec };
+              });
+            }
+            if (ev?.round_label && ev?.overall_consensus !== undefined) {
+              setDebateStreamLog(
+                `${ev.round_label} · 综合共识度 ${ev.overall_consensus}%`
+              );
+            }
+          } else if (eventType === "final_summary" || ev?.design_brief || ev?.matrix_rows) {
+            if (ev?.design_brief) {
+              setDesignBrief(String(ev.design_brief));
+            }
+            if (Array.isArray(ev?.matrix_rows) && ev.matrix_rows.length > 0) {
+              setStrategyMatrix(mapBackendMatrixRows(ev.matrix_rows));
+            }
+            const finalVec = extractRadarVector(ev?.consensus_radar);
+            if (finalVec) {
+              receivedServerRadar = true;
+              setConsensusScores((prev) => ({ ...prev, final: finalVec }));
+            }
+          } else {
+            const chunk =
+              typeof ev === "string"
+                ? ev
+                : ev?.delta ?? ev?.chunk ?? ev?.message ?? ev?.text ?? "";
+            if (chunk) {
+              setDebateStreamLog((prev) => `${prev}\n${String(chunk)}`.slice(-600));
+            }
+          }
+        },
+        () => {
+          releaseStream(ctrl);
+          setNegotiating(false);
+          setDebateStreamLog("三主体多轮博弈推演已完成，共识雷达与策略矩阵已同步更新。");
+          if (!receivedServerRadar) {
+            setConsensusScores((prev) => ({
+              ...prev,
+              final: [
+                Math.min(98, Math.round(78 + govWeight * 0.25)),
+                Math.min(96, Math.round(74 + developerWeight * 0.35)),
+                Math.min(98, Math.round(80 + residentWeight * 0.32)),
+                93,
+                96,
+              ],
+            }));
+          }
+        },
+        (err) => {
+          releaseStream(ctrl);
+          setNegotiating(false);
+          setDebateStreamLog(`多主体博弈流中断：${err?.message || "连接异常"}`);
+        }
+      )
     );
   };
 
@@ -1100,14 +1328,18 @@ export const Workbench02View: React.FC = () => {
     setMatrixSaving(true);
     setMatrixFeedback(null);
     try {
-      await apiPut("/api/v1/strategy/stage07/matrix", {
+      const saved = await apiPut<any>("/api/v1/strategy/stage07/matrix", {
         target_plot_id: targetPlot.plot_id,
+        rows: strategyMatrix,
         strategy_matrix: strategyMatrix,
         design_brief: designBrief,
       });
+      if (Array.isArray(saved?.rows) && saved.rows.length > 0) {
+        setStrategyMatrix(mapBackendMatrixRows(saved.rows));
+      }
       setMatrixFeedback("策略矩阵与法定设计纲要已持久化写入 DuckDB 阶段总线");
-    } catch (_err) {
-      setMatrixFeedback("策略矩阵已保存在当前工作台会话中");
+    } catch (err: any) {
+      setMatrixFeedback(`保存策略矩阵失败：${err?.message || String(err)}`);
     } finally {
       setMatrixSaving(false);
     }
@@ -1117,32 +1349,33 @@ export const Workbench02View: React.FC = () => {
     if (structureStreaming) return;
     setStructureStreaming(true);
     let acc = "";
-    streamSSE(
-      "/api/v1/strategy/stage08/structure/stream",
-      {
-        target_plot_id: targetPlot.plot_id,
-        target_plot_name: targetPlot.name,
-        target_far: sandboxFar,
-      },
-      (ev) => {
-        if (ev?.structure_title) {
-          setSpatialStructureTitle(String(ev.structure_title));
+    const ctrl = trackStream(
+      streamSSE(
+        "/api/v1/strategy/stage08/structure/stream",
+        {
+          target_plot_id: targetPlot.plot_id,
+          target_plot_name: targetPlot.name,
+          target_far: sandboxFar,
+        },
+        (ev, eventType) => {
+          if (ev?.structure_title) {
+            setSpatialStructureTitle(String(ev.structure_title));
+          }
+          const { next, changed } = applySseTextEvent(acc, ev, eventType);
+          if (changed) {
+            acc = next;
+            setSpatialStructureNarrative(acc);
+          }
+        },
+        () => {
+          releaseStream(ctrl);
+          setStructureStreaming(false);
+        },
+        () => {
+          releaseStream(ctrl);
+          setStructureStreaming(false);
         }
-        const chunk =
-          typeof ev === "string"
-            ? ev
-            : ev.delta ?? ev.chunk ?? ev.text ?? ev.content ?? "";
-        if (chunk) {
-          acc += String(chunk);
-          setSpatialStructureNarrative(acc);
-        }
-      },
-      () => {
-        setStructureStreaming(false);
-      },
-      () => {
-        setStructureStreaming(false);
-      }
+      )
     );
   };
 
@@ -1150,19 +1383,37 @@ export const Workbench02View: React.FC = () => {
     setSandboxSyncing(true);
     setSandboxFeedback(null);
     try {
-      await apiPut("/api/v1/strategy/stage08/landuse-sandbox", {
+      const saved = await apiPut<any>("/api/v1/strategy/stage08/landuse-sandbox", {
         target_plot_id: targetPlot.plot_id,
+        commercial: normalizedLanduse.comm,
+        residential: normalizedLanduse.resi,
+        green_open: normalizedLanduse.grn,
+        public_facility: normalizedLanduse.pub,
+        cultural_heritage: normalizedLanduse.her,
         commercial_pct: normalizedLanduse.comm,
         residential_pct: normalizedLanduse.resi,
         green_pct: normalizedLanduse.grn,
+        public_pct: normalizedLanduse.pub,
         public_service_pct: normalizedLanduse.pub,
+        culture_pct: normalizedLanduse.her,
         heritage_mix_pct: normalizedLanduse.her,
         target_far: sandboxFar,
         total_gfa_m2: normalizedLanduse.totalGfaM2,
       });
+      const sl = saved?.sliders;
+      if (sl && typeof sl === "object") {
+        if (typeof sl.commercial === "number") setCommercialPct(sl.commercial);
+        if (typeof sl.residential === "number") setResidentialPct(sl.residential);
+        if (typeof sl.green_open === "number") setGreenPct(sl.green_open);
+        if (typeof sl.public_facility === "number") setPublicServicePct(sl.public_facility);
+        if (typeof sl.cultural_heritage === "number") setHeritageMixPct(sl.cultural_heritage);
+      }
+      if (typeof saved?.statutory_far_max === "number" && saved.statutory_far_max > 0) {
+        setStage10Redlines((prev) => ({ ...prev, far_cap: saved.statutory_far_max }));
+      }
       setSandboxFeedback("用地平衡沙盘与容量指标已同步写入工程空间数据库");
-    } catch (_err) {
-      setSandboxFeedback("已完成本地用地平衡与计容建筑面积核算");
+    } catch (err: any) {
+      setSandboxFeedback(`同步用地平衡沙盘失败：${err?.message || String(err)}`);
     } finally {
       setSandboxSyncing(false);
     }
@@ -1175,32 +1426,34 @@ export const Workbench02View: React.FC = () => {
     setActiveStage10NodeTopic(topicKey);
     setStage10Streaming(true);
     let acc = "";
-    streamSSE(
-      "/api/v1/aigc/stage10/generate/stream",
-      {
-        topic: topicKey,
-        target_plot_id: targetPlot.plot_id,
-        target_plot_name: targetPlot.name,
-      },
-      (ev) => {
-        const chunk =
-          typeof ev === "string"
-            ? ev
-            : ev.delta ?? ev.chunk ?? ev.text ?? ev.content ?? "";
-        if (chunk) {
-          acc += String(chunk);
-          setStage10Outputs((prev) => ({
-            ...prev,
-            [topicKey]: acc,
-          }));
+    const ctrl = trackStream(
+      streamSSE(
+        "/api/v1/aigc/stage10/generate/stream",
+        {
+          section: STAGE10_SECTION_MAP[topicKey] || "plot_design",
+          topic: topicKey,
+          target_plot_id: targetPlot.plot_id,
+          target_plot_name: targetPlot.name,
+        },
+        (ev, eventType) => {
+          const { next, changed } = applySseTextEvent(acc, ev, eventType);
+          if (changed) {
+            acc = next;
+            setStage10Outputs((prev) => ({
+              ...prev,
+              [topicKey]: acc,
+            }));
+          }
+        },
+        () => {
+          releaseStream(ctrl);
+          setStage10Streaming(false);
+        },
+        () => {
+          releaseStream(ctrl);
+          setStage10Streaming(false);
         }
-      },
-      () => {
-        setStage10Streaming(false);
-      },
-      () => {
-        setStage10Streaming(false);
-      }
+      )
     );
   };
 
@@ -1251,11 +1504,11 @@ export const Workbench02View: React.FC = () => {
     if (providerStatus.effectiveProvider === "sd_webui") {
       return "本地算力 · ¥0.00";
     }
-    if (!providerStatus.geminiConfigured && providerStatus.effectiveProvider === "offline") {
+    if (providerStatus.effectiveProvider === "offline" || !providerStatus.geminiConfigured) {
       return "离线概念合成 · 免费";
     }
     if (selectedGeminiModel === "gemini-3-pro-image") {
-      return "按 Token 实结 · 约 ¥1.20/张";
+      return "按 Token 实结 · 约 ¥1.18/张";
     }
     return imageSize === "2K"
       ? "按 Token 实结 · 约 ¥0.45/张"
@@ -1278,10 +1531,32 @@ export const Workbench02View: React.FC = () => {
   }, [lightboxItem, navigableGallery]);
 
   useEffect(() => {
+    const isOpen = Boolean(lightboxItem?.imageUrl);
+    if (isOpen && !prevLightboxOpenRef.current) {
+      lightboxOpenerRef.current = document.activeElement as HTMLElement | null;
+      prevLightboxOpenRef.current = true;
+      const raf = window.requestAnimationFrame(() => {
+        lightboxDialogRef.current?.focus();
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+    if (!isOpen && prevLightboxOpenRef.current) {
+      prevLightboxOpenRef.current = false;
+      const opener = lightboxOpenerRef.current;
+      if (opener && typeof opener.focus === "function" && document.contains(opener)) {
+        opener.focus();
+      }
+      lightboxOpenerRef.current = null;
+    }
+  }, [lightboxItem]);
+
+  useEffect(() => {
     if (!lightboxItem) return;
     setCopiedLightboxPrompt(false);
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Tab") {
+        trapFocusOnKeyDown(e, lightboxDialogRef.current);
+      } else if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
         setLightboxItem(null);
@@ -1351,6 +1626,7 @@ export const Workbench02View: React.FC = () => {
       );
       if (imageFiles.length === 0) {
         if (source === "drop") {
+          setAigcFeedbackTone("info");
           setAigcFeedback("请拖入 PNG / JPG / WebP 格式的图像文件。");
         }
         return;
@@ -1358,9 +1634,13 @@ export const Workbench02View: React.FC = () => {
 
       const effectiveMode =
         generationMode === "text_only" ? "photo_guided" : generationMode;
-      const maxSlots = effectiveMode === "gis_guided" ? 3 : 4;
-      const remaining = Math.max(0, maxSlots - uploadedRefs.length);
+      const maxSlots = refineSource ? 3 : effectiveMode === "gis_guided" ? 3 : 4;
+      const remaining = Math.max(
+        0,
+        maxSlots - uploadedRefs.length - inFlightUploadSlotsRef.current
+      );
       if (remaining === 0) {
+        setAigcFeedbackTone("info");
         setAigcFeedback(
           `当前模式最多附带 ${maxSlots} 张参考图，请先移除已有图片后再添加。`
         );
@@ -1368,6 +1648,7 @@ export const Workbench02View: React.FC = () => {
       }
 
       const picked = imageFiles.slice(0, remaining);
+      inFlightUploadSlotsRef.current += picked.length;
       setUploadingRef(true);
       setAigcFeedback(null);
       try {
@@ -1415,6 +1696,7 @@ export const Workbench02View: React.FC = () => {
           setUploadedRefs((prev) => [...prev, ...added].slice(0, maxSlots));
           const verb =
             source === "paste" ? "粘贴" : source === "drop" ? "拖入" : "添加";
+          setAigcFeedbackTone("success");
           setAigcFeedback(
             added.length === 1
               ? `已${verb}参考图「${added[0].name}」`
@@ -1422,12 +1704,19 @@ export const Workbench02View: React.FC = () => {
           );
         }
       } catch (err: any) {
+        setAigcFeedbackTone("error");
         setAigcFeedback(`上传参考图失败：${err?.message || String(err)}`);
       } finally {
-        setUploadingRef(false);
+        inFlightUploadSlotsRef.current = Math.max(
+          0,
+          inFlightUploadSlotsRef.current - picked.length
+        );
+        if (inFlightUploadSlotsRef.current === 0) {
+          setUploadingRef(false);
+        }
       }
     },
-    [generationMode, uploadedRefs.length]
+    [generationMode, refineSource, uploadedRefs.length]
   );
 
   const handleUploadReferencePhoto = async (
@@ -1462,8 +1751,19 @@ export const Workbench02View: React.FC = () => {
     setUploadedRefs((prev) => prev.filter((_, i) => i !== idx));
   };
 
+  const focusStage15Prompt = useCallback(() => {
+    window.requestAnimationFrame(() => {
+      promptTextareaRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "center",
+      });
+      promptTextareaRef.current?.focus();
+    });
+  }, []);
+
   const handleStartRefine = (item: RenderGalleryItem) => {
     if (!item.outputPath || !item.imageUrl) {
+      setAigcFeedbackTone("error");
       setAigcFeedback("该条目缺少本地图像文件，暂无法直接继续微调。");
       return;
     }
@@ -1472,15 +1772,23 @@ export const Workbench02View: React.FC = () => {
       imageUrl: item.imageUrl,
       outputPath: item.outputPath,
     });
+    if (uploadedRefs.length > 3) {
+      setUploadedRefs((prev) => prev.slice(0, 3));
+    }
     setAigcPrompt("");
-    setAigcFeedback(`已载入「${item.title}」进入微调模式：直接写修改要求（如“前景增加银杏树，天空改成黄昏”）即可。`);
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    setAigcFeedbackTone("info");
+    setAigcFeedback(
+      uploadedRefs.length > 3
+        ? `已载入「${item.title}」进入微调模式（底图占 1 槽，已保留前 3 张附加参考图）：直接写修改要求即可。`
+        : `已载入「${item.title}」进入微调模式：直接写修改要求（如“前景增加银杏树，天空改成黄昏”）即可。`
+    );
+    focusStage15Prompt();
   };
 
   const handleApplyToBeforeAfter = async (item: RenderGalleryItem) => {
     const targetUrl = item.rawImageUrl || item.imageUrl;
     if (!targetUrl) return;
-    const primaryBeforeUrl = uploadedRefs[0]?.url || "";
+    const primaryBeforeUrl = visibleUploadedRefs[0]?.url || "";
     try {
       const payload: Record<string, any> = {
         plot_name: targetPlot.name,
@@ -1494,20 +1802,26 @@ export const Workbench02View: React.FC = () => {
       if (primaryBeforeUrl) {
         setBeforeImageUrl(primaryBeforeUrl);
       }
+      setAigcFeedbackTone("success");
       setAigcFeedback(
         "已将该效果图设为「阶段 10 · 改造前后卷帘对比」的更新后方案！您可点击上方【阶段 10】标签拖动卷帘查看对比。"
       );
-    } catch (_err) {
-      if (item.imageUrl) {
-        setAfterImageUrl(item.imageUrl);
-      }
-      setAigcFeedback("已同步至「阶段 10 · 改造前后卷帘对比」画面！");
+    } catch (err: any) {
+      setAigcFeedbackTone("error");
+      setAigcFeedback(`同步至阶段 10 失败：${err?.message || String(err)}`);
     }
   };
 
   const handleDispatchControlNetRender = async () => {
+    if (renderingAigc) return;
+    if (uploadingRef) {
+      setAigcFeedbackTone("info");
+      setAigcFeedback("参考图正在上传中，请稍候上传完成后再发起生成。");
+      return;
+    }
     const cleanPrompt = aigcPrompt.trim();
     if (!cleanPrompt) {
+      setAigcFeedbackTone("info");
       setAigcFeedback(
         refineSource
           ? "请先写下要对当前图做的修改要求，再点击应用微调。"
@@ -1515,8 +1829,22 @@ export const Workbench02View: React.FC = () => {
       );
       return;
     }
+    const isRefine = Boolean(refineSource?.outputPath);
+    const refPaths =
+      generationMode === "text_only"
+        ? []
+        : visibleUploadedRefs.map((r) => r.path);
+
+    if (!isRefine && generationMode === "photo_guided" && refPaths.length === 0) {
+      setAigcFeedbackTone("error");
+      setAigcFeedback(
+        "当前为「参考图」模式但尚未上传图片，请先上传 1~4 张参考图，或切换至「纯文字」/「地块白模」模式。"
+      );
+      return;
+    }
+
     setRenderingAigc(true);
-    setRenderProgressMsg(refineSource ? "正在基于当前图微调..." : "正在提交生图任务...");
+    setRenderProgressMsg(isRefine ? "正在基于当前图微调..." : "正在提交生图任务...");
     setAigcFeedback(null);
     const shortSnippet =
       cleanPrompt.length > 20 ? `${cleanPrompt.slice(0, 20)}…` : cleanPrompt;
@@ -1531,14 +1859,12 @@ export const Workbench02View: React.FC = () => {
         ? { width: 576, height: 1024 }
         : { width: 896, height: 896 };
 
-    const refPaths = uploadedRefs.map((r) => r.path);
-    const isRefine = Boolean(refineSource?.outputPath);
     const modeText = isRefine
-      ? "基于上轮微调"
-      : generationMode === "photo_guided"
       ? refPaths.length > 0
-        ? `参考图 (${refPaths.length} 张)`
-        : "纯文字"
+        ? `微调 + ${refPaths.length} 参考图`
+        : "基于上轮微调"
+      : generationMode === "photo_guided"
+      ? `参考图 (${refPaths.length} 张)`
       : generationMode === "text_only"
       ? "纯文字"
       : refPaths.length > 0
@@ -1561,8 +1887,7 @@ export const Workbench02View: React.FC = () => {
           !isRefine && generationMode === "photo_guided" && refPaths[0]
             ? refPaths[0]
             : undefined,
-        reference_image_paths:
-          generationMode === "text_only" && !isRefine ? [] : refPaths,
+        reference_image_paths: refPaths,
         refine_source_path: refineSource?.outputPath || undefined,
         control_mode: controlMode,
         prompt: cleanPrompt,
@@ -1581,15 +1906,19 @@ export const Workbench02View: React.FC = () => {
       const rawImgUrl = String(res?.image_url || "");
 
       if (res?.job_id) {
+        const jobId = String(res.job_id);
         await new Promise<void>((resolve) => {
           let settled = false;
-          const finish = (ev?: any) => {
+          let streamCtrl: AbortController | null = null;
+
+          const finishSuccess = (ev: any) => {
             if (settled) return;
             settled = true;
+            if (streamCtrl) releaseStream(streamCtrl);
             const jobRes = ev?.result || {};
             const finalRawUrl = String(jobRes.image_url || rawImgUrl);
             const cacheBusted = finalRawUrl
-              ? `${buildApiUrl(finalRawUrl, true)}&v=${Date.now()}`
+              ? appendCacheBust(buildApiUrl(finalRawUrl, true))
               : undefined;
             const engineBadge = String(
               jobRes.engine_label || providerStatus.effectiveLabel.split("（")[0]
@@ -1599,7 +1928,7 @@ export const Workbench02View: React.FC = () => {
             const outPath = String(jobRes.output_path || res?.output_path || "");
 
             const newItem: RenderGalleryItem = {
-              id: `${res.job_id}-${Date.now()}`,
+              id: `${jobId}-${Date.now()}`,
               title: shortSnippet,
               prompt: cleanPrompt,
               rawImageUrl: finalRawUrl,
@@ -1627,6 +1956,7 @@ export const Workbench02View: React.FC = () => {
                 ? `｜实扣 ¥${jobRes.charged_yuan} · 余额 ¥${jobRes.balance_yuan}`
                 : "";
             if (fallbackReason) {
+              setAigcFeedbackTone("info");
               if (
                 fallbackCode === "insufficient_balance" ||
                 fallbackReason.includes("余额不足")
@@ -1644,6 +1974,7 @@ export const Workbench02View: React.FC = () => {
                 );
               }
             } else {
+              setAigcFeedbackTone("success");
               setAigcFeedback(
                 `🎉 ${isRefine ? "微调" : "生成"}完成（${engineBadge}${billingNote}），已加入下方成果画廊！`
               );
@@ -1651,29 +1982,69 @@ export const Workbench02View: React.FC = () => {
             resolve();
           };
 
-          streamSSE(
-            `/api/v1/system/jobs/${encodeURIComponent(res.job_id)}/stream`,
-            null,
-            (ev) => {
-              if (ev?.message) {
-                setRenderProgressMsg(String(ev.message));
+          const finishError = (errMessage: string) => {
+            if (settled) return;
+            settled = true;
+            if (streamCtrl) releaseStream(streamCtrl);
+            setAigcFeedbackTone("error");
+            setAigcFeedback(
+              `${isRefine ? "微调" : "生图"}失败：${errMessage || "后台任务异常终止，请查看作业队列日志或重试。"}`
+            );
+            resolve();
+          };
+
+          streamCtrl = trackStream(
+            streamSSE(
+              `/api/v1/system/jobs/${encodeURIComponent(jobId)}/stream`,
+              null,
+              (ev) => {
+                if (ev?.message) {
+                  setRenderProgressMsg(String(ev.message));
+                }
+                if (ev?.status === "succeeded") {
+                  finishSuccess(ev);
+                } else if (ev?.status === "failed" || ev?.status === "cancelled") {
+                  finishError(String(ev?.error || ev?.message || "后台生图任务执行失败"));
+                }
+              },
+              async () => {
+                if (settled) return;
+                try {
+                  const statusPayload = await apiGet<any>(
+                    `/api/v1/system/jobs/${encodeURIComponent(jobId)}`
+                  );
+                  const jobObj = statusPayload?.job || statusPayload;
+                  if (jobObj?.status === "succeeded") {
+                    finishSuccess(jobObj);
+                  } else {
+                    finishError(
+                      String(
+                        jobObj?.error ||
+                          jobObj?.message ||
+                          "生图流已结束但未确认任务成功，请检查后台作业队列。"
+                      )
+                    );
+                  }
+                } catch (pollErr: any) {
+                  finishError(
+                    pollErr?.message || "生图进度流提前结束，无法确认任务结果。"
+                  );
+                }
+              },
+              (err) => {
+                finishError(err?.message || "生图进度流连接中断");
               }
-              if (ev?.status === "succeeded" || ev?.status === "failed") {
-                finish(ev);
-              }
-            },
-            () => finish(),
-            () => finish()
+            )
           );
         });
         await refreshJobs();
-      } else {
+      } else if (rawImgUrl) {
         const newItem: RenderGalleryItem = {
           id: `render-${Date.now()}`,
           title: shortSnippet,
           prompt: cleanPrompt,
           rawImageUrl: rawImgUrl,
-          imageUrl: rawImgUrl ? `${buildApiUrl(rawImgUrl, true)}&v=${Date.now()}` : undefined,
+          imageUrl: appendCacheBust(buildApiUrl(rawImgUrl, true)),
           outputPath: res?.output_path || "",
           createdAt: new Date().toLocaleTimeString("zh-CN", {
             hour: "2-digit",
@@ -1685,24 +2056,17 @@ export const Workbench02View: React.FC = () => {
           imageSize,
         };
         setRenderGallery((prev) => [newItem, ...prev]);
+        setAigcFeedbackTone("success");
         setAigcFeedback("效果图已生成完毕并加入下方成果画廊！");
+      } else {
+        setAigcFeedbackTone("error");
+        setAigcFeedback("生图接口未返回有效任务或图像地址，请检查设置后重试。");
       }
-    } catch (_err) {
-      const fallbackItem: RenderGalleryItem = {
-        id: `local-render-${Date.now()}`,
-        title: shortSnippet,
-        prompt: cleanPrompt,
-        createdAt: new Date().toLocaleTimeString("zh-CN", {
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-        controlMode: modeText,
-        engineLabel: "内置离线概念合成",
-        aspectRatio,
-        imageSize,
-      };
-      setRenderGallery((prev) => [fallbackItem, ...prev]);
-      setAigcFeedback("已完成本地规划概念方案合成并更新至成果画廊");
+    } catch (err: any) {
+      setAigcFeedbackTone("error");
+      setAigcFeedback(
+        `${isRefine ? "微调" : "生图"}请求失败：${err?.message || String(err)}`
+      );
     } finally {
       setRenderingAigc(false);
       setRenderProgressMsg("");
@@ -1765,13 +2129,13 @@ export const Workbench02View: React.FC = () => {
               <div className="px-2.5 border-r border-black/[0.07]">
                 <div className="text-[10px] text-[#6e6e73] font-medium">密度 BCR</div>
                 <div className="text-[13px] font-bold text-[#1d1d1f] ud-tabular tabular-nums">
-                  {formatRatioPct(targetPlot.bcr, 0.34)}%
+                  {bcrToPercent(targetPlot.bcr, 0).toFixed(1)}%
                 </div>
               </div>
               <div className="px-2.5 border-r border-black/[0.07]">
                 <div className="text-[10px] text-[#6e6e73] font-medium">绿视率 GVI</div>
                 <div className="text-[13px] font-bold text-[#059669] ud-tabular tabular-nums">
-                  {formatRatioPct(targetPlot.gvi_mean, 0.21)}%
+                  {percentPointValue(targetPlot.gvi_mean, 0).toFixed(1)}%
                 </div>
               </div>
               <div className="px-2.5 border-r border-black/[0.07]">
@@ -3463,10 +3827,20 @@ export const Workbench02View: React.FC = () => {
           </div>
 
           {aigcFeedback && (
-            <div className="ud-panel-enter px-4 py-2.5 rounded-2xl bg-[#0071e3]/[0.08] border border-[#0071e3]/20 text-[12.5px] font-semibold text-[#0071e3] flex items-center justify-between gap-3">
+            <div
+              data-testid="aigc-feedback-banner"
+              role={aigcFeedbackTone === "error" ? "alert" : "status"}
+              className={`ud-panel-enter px-4 py-2.5 rounded-2xl border text-[12.5px] font-semibold flex items-center justify-between gap-3 ${
+                aigcFeedbackTone === "error"
+                  ? "bg-red-500/10 border-red-500/25 text-red-700"
+                  : aigcFeedbackTone === "success"
+                  ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-800"
+                  : "bg-[#0071e3]/[0.08] border-[#0071e3]/20 text-[#0071e3]"
+              }`}
+            >
               <span>{aigcFeedback}</span>
               <div className="flex items-center gap-3 shrink-0">
-                {aigcFeedback.includes("阶段 10") && (
+                {aigcFeedback.includes("阶段 10") && aigcFeedbackTone !== "error" && (
                   <button
                     type="button"
                     onClick={() => setActiveSubTab("detail")}
@@ -3535,7 +3909,7 @@ export const Workbench02View: React.FC = () => {
                     松开鼠标导入参考图
                   </div>
                   <div className="text-[11px] text-[#515154]">
-                    自动填入参考槽位（支持 1~{generationMode === "gis_guided" ? 3 : 4} 张）
+                    自动填入参考槽位（支持 1~{refineSource ? 3 : generationMode === "gis_guided" ? 3 : 4} 张）
                   </div>
                 </div>
               )}
@@ -3547,10 +3921,10 @@ export const Workbench02View: React.FC = () => {
                   </h3>
                   <span className="text-[11px] text-[#6e6e73] ud-tabular tabular-nums">
                     {generationMode === "text_only"
-                      ? "纯文字 · 拖入图片自动转参考"
+                      ? "纯文字 · 不携带附加参考图"
                       : generationMode === "gis_guided"
-                      ? `白模 + ${uploadedRefs.length}/3 风格图`
-                      : `已选 ${uploadedRefs.length}/4 张`}
+                      ? `白模 + ${visibleUploadedRefs.length}/3 风格图`
+                      : `已选 ${visibleUploadedRefs.length}/${maxExtraRefs} 张`}
                   </span>
                 </div>
 
@@ -3572,6 +3946,11 @@ export const Workbench02View: React.FC = () => {
                           | "text_only";
                         setGenerationMode(nextMode);
                         setStrictReference(nextMode === "gis_guided");
+                        if (nextMode === "gis_guided" && uploadedRefs.length > 3) {
+                          setUploadedRefs((prev) => prev.slice(0, 3));
+                          setAigcFeedbackTone("info");
+                          setAigcFeedback("「地块白模」模式已占 1 个底图槽位，附加风格图已同步保留前 3 张。");
+                        }
                       }}
                       className={`ud-btn-press py-1.5 px-1 rounded-lg text-[11.5px] font-bold transition-all ${
                         generationMode === m.key
@@ -3747,7 +4126,7 @@ export const Workbench02View: React.FC = () => {
 
                 {generationMode === "photo_guided" && (
                   <div className="space-y-2.5">
-                    {uploadedRefs.length === 0 ? (
+                    {visibleUploadedRefs.length === 0 ? (
                       <div
                         onClick={() => photoInputRef.current?.click()}
                         className="h-[205px] rounded-2xl border-2 border-dashed border-[#0071e3]/35 hover:border-[#0071e3] hover:bg-[#0071e3]/[0.03] bg-[#f7f8fa] flex flex-col items-center justify-center cursor-pointer transition-all p-5 text-center space-y-2"
@@ -3756,7 +4135,7 @@ export const Workbench02View: React.FC = () => {
                           <Upload className="w-5 h-5" />
                         </div>
                         <div className="text-[13px] font-bold text-[#1d1d1f]">
-                          拖拽、点击或 Ctrl+V 粘贴参考图 (1~4 张)
+                          拖拽、点击或 Ctrl+V 粘贴参考图 (1~{maxExtraRefs} 张)
                         </div>
                         <div className="text-[11px] text-[#6e6e73] leading-relaxed">
                           支持街景现状 / 体块白模定构图，搭配意向图定材质与光影
@@ -3764,7 +4143,7 @@ export const Workbench02View: React.FC = () => {
                       </div>
                     ) : (
                       <div className="grid grid-cols-2 gap-2">
-                        {uploadedRefs.map((refItem, idx) => (
+                        {visibleUploadedRefs.map((refItem, idx) => (
                           <div
                             key={`${refItem.path}-${idx}`}
                             className="relative h-[96px] rounded-xl overflow-hidden border border-black/10 bg-[#f5f6f8]"
@@ -3787,7 +4166,7 @@ export const Workbench02View: React.FC = () => {
                             </button>
                           </div>
                         ))}
-                        {uploadedRefs.length < 4 && (
+                        {visibleUploadedRefs.length < maxExtraRefs && (
                           <button
                             type="button"
                             onClick={() => photoInputRef.current?.click()}
@@ -3809,7 +4188,7 @@ export const Workbench02View: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => photoInputRef.current?.click()}
-                        disabled={uploadingRef || uploadedRefs.length >= 4}
+                        disabled={uploadingRef || visibleUploadedRefs.length >= maxExtraRefs}
                         className="ud-btn-press flex-1 py-2 rounded-xl bg-[#0071e3]/10 hover:bg-[#0071e3]/16 disabled:opacity-50 text-[#0071e3] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition-colors"
                       >
                         {uploadingRef ? (
@@ -3818,14 +4197,14 @@ export const Workbench02View: React.FC = () => {
                           <Upload className="w-4 h-4" />
                         )}
                         <span className="ud-tabular tabular-nums">
-                          {uploadedRefs.length >= 4
-                            ? "已达 4 张上限"
-                            : uploadedRefs.length > 0
-                            ? `添加参考图 (${uploadedRefs.length}/4)`
+                          {visibleUploadedRefs.length >= maxExtraRefs
+                            ? `已达 ${maxExtraRefs} 张上限`
+                            : visibleUploadedRefs.length > 0
+                            ? `添加参考图 (${visibleUploadedRefs.length}/${maxExtraRefs})`
                             : "选择图片（支持多选）"}
                         </span>
                       </button>
-                      {uploadedRefs.length > 0 && (
+                      {visibleUploadedRefs.length > 0 && (
                         <button
                           type="button"
                           onClick={() => setUploadedRefs([])}
@@ -3925,6 +4304,7 @@ export const Workbench02View: React.FC = () => {
                 )}
 
                 <textarea
+                  ref={promptTextareaRef}
                   data-testid="aigc-custom-prompt"
                   value={aigcPrompt}
                   onChange={(e) => setAigcPrompt(e.target.value)}
@@ -3932,8 +4312,11 @@ export const Workbench02View: React.FC = () => {
                   onKeyDown={(e) => {
                     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                       e.preventDefault();
-                      if (!renderingAigc) {
+                      if (!renderingAigc && !uploadingRef) {
                         void handleDispatchControlNetRender();
+                      } else if (uploadingRef) {
+                        setAigcFeedbackTone("info");
+                        setAigcFeedback("参考图正在上传中，请稍候上传完成后再发起生成。");
                       }
                     }
                   }}
@@ -4109,16 +4492,18 @@ export const Workbench02View: React.FC = () => {
                 type="button"
                 data-testid="aigc-generate-btn"
                 onClick={handleDispatchControlNetRender}
-                disabled={renderingAigc}
+                disabled={renderingAigc || uploadingRef}
                 className="ud-btn-press w-full py-3 rounded-2xl bg-[#0071e3] hover:bg-[#0077ed] disabled:opacity-75 text-white text-[13.5px] font-bold shadow-[0_6px_18px_rgba(0,113,227,0.24)] flex items-center justify-center gap-2 transition-all"
               >
-                {renderingAigc ? (
+                {renderingAigc || uploadingRef ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
                 ) : (
                   <Sparkles className="w-4 h-4" />
                 )}
                 <span className="ud-tabular tabular-nums">
-                  {renderingAigc
+                  {uploadingRef
+                    ? "参考图上传中…"
+                    : renderingAigc
                     ? `正在生成 · ${renderElapsedSec.toFixed(1)}s`
                     : refineSource
                     ? "✨ 应用微调修改"
@@ -4203,38 +4588,51 @@ export const Workbench02View: React.FC = () => {
                     className="ud-card-interactive p-3 rounded-2xl bg-[#f7f8fa] border border-black/[0.075] flex flex-col justify-between space-y-2.5"
                   >
                     <div>
-                      <div
-                        onClick={() => item.imageUrl && setLightboxItem(item)}
-                        className={`h-[175px] rounded-xl overflow-hidden bg-gradient-to-br from-[#dbeafe] via-[#e0e7ff] to-[#d1fae5] border border-black/[0.07] relative flex items-center justify-center group ${
-                          item.imageUrl ? "cursor-zoom-in" : ""
-                        }`}
-                      >
-                        {item.imageUrl ? (
+                      {item.imageUrl ? (
+                        <button
+                          type="button"
+                          onClick={() => setLightboxItem(item)}
+                          aria-label={`放大查看效果图：${item.title}`}
+                          className="w-full h-[175px] rounded-xl overflow-hidden bg-gradient-to-br from-[#dbeafe] via-[#e0e7ff] to-[#d1fae5] border border-black/[0.07] relative flex items-center justify-center group cursor-zoom-in text-left"
+                        >
                           <img
                             src={item.imageUrl}
                             alt={item.title}
                             className="w-full h-full object-cover group-hover:scale-[1.025] transition-transform duration-300 ease-out"
                           />
-                        ) : (
+                          {item.aspectRatio && (
+                            <span className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-white/92 backdrop-blur-xs text-[#1d1d1f] text-[10px] font-bold shadow-2xs ud-tabular tabular-nums">
+                              {item.aspectRatio}
+                              {item.imageSize ? ` · ${item.imageSize}` : ""}
+                            </span>
+                          )}
+                          {item.engineLabel && (
+                            <span className="absolute top-2 right-2 px-2 py-0.5 rounded-full bg-[#1d1d1f]/80 backdrop-blur-xs text-white text-[10px] font-semibold">
+                              {item.engineLabel}
+                            </span>
+                          )}
+                        </button>
+                      ) : (
+                        <div className="h-[175px] rounded-xl overflow-hidden bg-gradient-to-br from-[#dbeafe] via-[#e0e7ff] to-[#d1fae5] border border-black/[0.07] relative flex items-center justify-center">
                           <div className="p-4 text-center space-y-1">
                             <Building2 className="w-8 h-8 text-[#0071e3] mx-auto" />
                             <div className="text-[11px] text-[#515154]">
                               {item.controlMode}
                             </div>
                           </div>
-                        )}
-                        {item.aspectRatio && (
-                          <span className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-white/92 backdrop-blur-xs text-[#1d1d1f] text-[10px] font-bold shadow-2xs ud-tabular tabular-nums">
-                            {item.aspectRatio}
-                            {item.imageSize ? ` · ${item.imageSize}` : ""}
-                          </span>
-                        )}
-                        {item.engineLabel && (
-                          <span className="absolute top-2 right-2 px-2 py-0.5 rounded-full bg-[#1d1d1f]/80 backdrop-blur-xs text-white text-[10px] font-semibold">
-                            {item.engineLabel}
-                          </span>
-                        )}
-                      </div>
+                          {item.aspectRatio && (
+                            <span className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-white/92 backdrop-blur-xs text-[#1d1d1f] text-[10px] font-bold shadow-2xs ud-tabular tabular-nums">
+                              {item.aspectRatio}
+                              {item.imageSize ? ` · ${item.imageSize}` : ""}
+                            </span>
+                          )}
+                          {item.engineLabel && (
+                            <span className="absolute top-2 right-2 px-2 py-0.5 rounded-full bg-[#1d1d1f]/80 backdrop-blur-xs text-white text-[10px] font-semibold">
+                              {item.engineLabel}
+                            </span>
+                          )}
+                        </div>
+                      )}
 
                       <div className="mt-2">
                         <div className="text-[12.5px] font-bold text-[#1d1d1f] truncate">
@@ -4268,7 +4666,7 @@ export const Workbench02View: React.FC = () => {
                             onClick={() => {
                               setRefineSource(null);
                               setAigcPrompt(item.prompt);
-                              window.scrollTo({ top: 0, behavior: "smooth" });
+                              focusStage15Prompt();
                             }}
                             className="ud-btn-press px-2 py-1 rounded-lg bg-white hover:bg-black/5 border border-black/10 text-[#1d1d1f] font-semibold"
                           >
@@ -4303,18 +4701,21 @@ export const Workbench02View: React.FC = () => {
             )}
           </div>
 
-          {/* Pro Lightbox Modal (.ud-modal-backdrop + .ud-modal-panel + Keyboard Esc / Left / Right) */}
+          {/* Pro Lightbox Modal (.ud-modal-backdrop + .ud-modal-panel + Focus Trap + Keyboard Esc / Left / Right) */}
           {lightboxItem?.imageUrl && (
             <div
               role="dialog"
               aria-modal="true"
+              data-ud-view-modal="true"
               aria-label={lightboxItem.title}
               onClick={() => setLightboxItem(null)}
               className="ud-modal-backdrop fixed inset-0 z-50 bg-black/72 backdrop-blur-md flex items-center justify-center p-4 sm:p-6"
             >
               <div
+                ref={lightboxDialogRef}
+                tabIndex={-1}
                 onClick={(e) => e.stopPropagation()}
-                className="ud-modal-panel max-w-5xl w-full bg-white rounded-2xl overflow-hidden shadow-2xl border border-white/20"
+                className="ud-modal-panel max-w-5xl w-full bg-white rounded-2xl overflow-hidden shadow-2xl border border-white/20 outline-none"
               >
                 {/* Lightbox Header Toolbar */}
                 <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-black/[0.075] bg-white">

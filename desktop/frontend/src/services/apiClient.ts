@@ -96,6 +96,12 @@ export function buildApiUrl(path: string, includeQueryToken = false): string {
   return `${normalizedPath}${sep}token=${encodeURIComponent(token)}`;
 }
 
+export function appendCacheBust(url: string): string {
+  if (!url) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}v=${Date.now()}`;
+}
+
 function buildHeaders(extra?: Record<string, string>, isJson = true): HeadersInit {
   const headers: Record<string, string> = {};
   if (isJson) {

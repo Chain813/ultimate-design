@@ -25,6 +25,13 @@ import {
 import { SpatialMap3D } from "../components/SpatialMap3D";
 import { apiGet, openDatavPopout } from "../services/apiClient";
 import { useStudioStore } from "../store/useStudioStore";
+import {
+  bcrToPercent,
+  bcrToUnitRatio,
+  parseFiniteMetric,
+  percentPointToUnitRatio,
+  percentPointValue,
+} from "../utils/metrics";
 import type { FusedPlot } from "../types/api";
 
 export interface DatavPopoutViewProps {
@@ -60,7 +67,13 @@ const DATAV_TOOLTIP_BASE = {
 interface DatavPayload {
   project_id?: string;
   project_name?: string;
+  site_name?: string;
   city?: string;
+  city_name?: string;
+  building_count?: number;
+  poi_count?: number;
+  gvi_count?: number;
+  boundary_ha?: number;
   kpis?: {
     total_buildings?: number;
     total_plots?: number;
@@ -73,13 +86,20 @@ interface DatavPayload {
     mean_int_rn?: number;
     hist_bldg_count?: number;
   };
+  landuse_chart?: Array<{ name: string; value: number; code?: string; color?: string }>;
   landuse_breakdown?: Array<{ name: string; value: number; code?: string; color?: string }>;
+  spatial_syntax?: {
+    total_segments?: number;
+    mean_int_rn?: number;
+    [key: string]: any;
+  };
   evidence_chain?: Array<{
     stage: string;
     title: string;
     status: string;
     metric?: string;
   }>;
+  fused_plots?: FusedPlot[];
   plots?: FusedPlot[];
   [key: string]: any;
 }
@@ -94,22 +114,6 @@ const DEFAULT_LANDUSE_COLORS: Record<string, string> = {
   历史文化保护区: "#eab308",
 };
 
-function toPercentValue(raw: unknown, fallbackRatio: number): number {
-  const num = Number(raw);
-  if (!Number.isFinite(num) || num <= 0) {
-    return fallbackRatio > 1 ? fallbackRatio : fallbackRatio * 100;
-  }
-  return num > 1 ? num : num * 100;
-}
-
-function toUnitRatio(raw: unknown, fallbackRatio: number): number {
-  const num = Number(raw);
-  if (!Number.isFinite(num) || num <= 0) {
-    return fallbackRatio > 1 ? fallbackRatio / 100 : fallbackRatio;
-  }
-  return num > 1 ? Math.min(1, num / 100) : num;
-}
-
 function normalizeRadarMetrics(plot?: FusedPlot | null): number[] {
   if (!plot) return [68, 72, 65, 58, 74, 70];
   const farGapScore = Math.min(
@@ -120,7 +124,7 @@ function normalizeRadarMetrics(plot?: FusedPlot | null): number[] {
     100,
     Math.max(
       30,
-      Math.round(toUnitRatio(plot.bcr, 0.32) * 115 + (plot.hist_bldg_count || 2) * 4)
+      Math.round(bcrToUnitRatio(plot.bcr, 0.32) * 115 + (plot.hist_bldg_count || 2) * 4)
     )
   );
   const poiScore = Math.min(
@@ -129,7 +133,7 @@ function normalizeRadarMetrics(plot?: FusedPlot | null): number[] {
   );
   const greenScore = Math.min(
     100,
-    Math.max(25, Math.round(toUnitRatio(plot.gvi_mean, 0.24) * 260))
+    Math.max(25, Math.round(percentPointToUnitRatio(plot.gvi_mean, 0) * 260))
   );
   const syntaxScore = Math.min(
     100,
@@ -246,38 +250,33 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
     }
   }, []);
 
+  const lastLoadedProjectRef = useRef<string | null>(null);
+
   useEffect(() => {
+    if (lastLoadedProjectRef.current === activeProjectId) return;
+    lastLoadedProjectRef.current = activeProjectId;
     loadDatavPayload();
-    if (fusedPlots.length === 0) {
-      refreshFusedPlots();
-    }
-    if (!enginesHud) {
-      refreshSystemHud();
-    }
-  }, [
-    activeProjectId,
-    loadDatavPayload,
-    fusedPlots.length,
-    enginesHud,
-    refreshFusedPlots,
-    refreshSystemHud,
-  ]);
+  }, [activeProjectId, loadDatavPayload]);
 
   const activeProject = useMemo(
     () =>
       projects.find((p) => p.id === activeProjectId) || {
         id: activeProjectId,
         name:
+          datavPayload?.site_name ||
           datavPayload?.project_name ||
           enginesHud?.active_project_name ||
           "长春市历史文化街区与中心片区城市更新示范工程",
-        city: datavPayload?.city || "长春市",
+        city: datavPayload?.city_name || datavPayload?.city || "长春市",
       },
     [projects, activeProjectId, datavPayload, enginesHud]
   );
 
   const effectivePlots: FusedPlot[] = useMemo(() => {
     if (fusedPlots.length > 0) return fusedPlots;
+    if (Array.isArray(datavPayload?.fused_plots) && datavPayload!.fused_plots.length > 0) {
+      return datavPayload!.fused_plots;
+    }
     if (Array.isArray(datavPayload?.plots) && datavPayload!.plots.length > 0) {
       return datavPayload!.plots;
     }
@@ -299,66 +298,120 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
     return sortedPlots[0] || null;
   }, [selectedPlotId, effectivePlots, lockedTargetPlot, sortedPlots]);
 
-  // Compute aggregated KPI ribbon values
+  // Compute aggregated KPI ribbon values directly from backend payload & DuckDB fused plots (preserving valid 0s)
   const kpiSummary = useMemo(() => {
     const k = datavPayload?.kpis || {};
-    const count = Math.max(1, effectivePlots.length);
-    const sumFar = effectivePlots.reduce((acc, p) => acc + Number(p.far || 0), 0);
-    const sumBcr = effectivePlots.reduce((acc, p) => acc + toUnitRatio(p.bcr, 0.34), 0);
-    const sumGvi = effectivePlots.reduce((acc, p) => acc + toUnitRatio(p.gvi_mean, 0.248), 0);
-    const sumSvf = effectivePlots.reduce((acc, p) => acc + toUnitRatio(p.svf_mean, 0.412), 0);
-    const sumSyntax = effectivePlots.reduce(
-      (acc, p) => acc + Number(p.syntax_int_mean || 0),
-      0
-    );
+    const farVals = effectivePlots
+      .map((p) => parseFiniteMetric(p.far))
+      .filter((v): v is number => v !== null);
+    const bcrVals = effectivePlots
+      .map((p) => parseFiniteMetric(p.bcr))
+      .filter((v): v is number => v !== null)
+      .map((v) => bcrToPercent(v));
+    const gviVals = effectivePlots
+      .map((p) => parseFiniteMetric(p.gvi_mean))
+      .filter((v): v is number => v !== null)
+      .map((v) => percentPointValue(v));
+    const svfVals = effectivePlots
+      .map((p) => parseFiniteMetric(p.svf_mean))
+      .filter((v): v is number => v !== null)
+      .map((v) => percentPointValue(v));
+    const syntaxVals = effectivePlots
+      .map((p) => parseFiniteMetric(p.syntax_int_mean))
+      .filter((v): v is number => v !== null);
     const sumHist = effectivePlots.reduce(
       (acc, p) => acc + Number(p.hist_bldg_count || 0),
       0
     );
 
+    const mean = (arr: number[]): number | null =>
+      arr.length > 0 ? arr.reduce((a, b) => a + b, 0) / arr.length : null;
+
+    const totalBuildings =
+      parseFiniteMetric(datavPayload?.building_count) ??
+      parseFiniteMetric(k.total_buildings) ??
+      parseFiniteMetric(enginesHud?.total_buildings) ??
+      0;
+
+    const totalRoads =
+      (parseFiniteMetric(spatialSyntaxSummary?.total_segments) || 0) ||
+      (parseFiniteMetric(datavPayload?.spatial_syntax?.total_segments) || 0) ||
+      (parseFiniteMetric(k.total_roads) || 0) ||
+      (parseFiniteMetric(enginesHud?.total_roads) || 0);
+
+    const totalPlots =
+      effectivePlots.length ||
+      parseFiniteMetric(k.total_plots) ||
+      parseFiniteMetric(enginesHud?.total_plots) ||
+      0;
+
+    const ragRulesCount =
+      parseFiniteMetric(k.rag_rules_count) ??
+      parseFiniteMetric(enginesHud?.rag_rules_count) ??
+      parseFiniteMetric(enginesHud?.rag_chunks) ??
+      0;
+
+    const avgFarVal = parseFiniteMetric(k.avg_far) ?? mean(farVals) ?? 0;
+    const avgBcrVal =
+      parseFiniteMetric(k.avg_bcr) !== null
+        ? bcrToPercent(k.avg_bcr, 0)
+        : mean(bcrVals) ?? 0;
+    const avgGviVal =
+      parseFiniteMetric(k.avg_gvi) !== null
+        ? percentPointValue(k.avg_gvi, 0)
+        : mean(gviVals) ?? 0;
+    const avgSvfVal =
+      parseFiniteMetric(k.avg_svf) !== null
+        ? percentPointValue(k.avg_svf, 0)
+        : mean(svfVals) ?? 0;
+    const meanIntRnVal =
+      parseFiniteMetric(spatialSyntaxSummary?.mean_int_rn) ??
+      parseFiniteMetric(datavPayload?.spatial_syntax?.mean_int_rn) ??
+      parseFiniteMetric(k.mean_int_rn) ??
+      mean(syntaxVals) ??
+      0;
+
     return {
-      totalBuildings: k.total_buildings || enginesHud?.total_buildings || 110289,
-      totalRoads:
-        spatialSyntaxSummary?.total_segments ||
-        k.total_roads ||
-        enginesHud?.total_roads ||
-        1057,
-      totalPlots: effectivePlots.length || k.total_plots || enginesHud?.total_plots || 12,
-      ragRulesCount: k.rag_rules_count || enginesHud?.rag_rules_count || 168,
-      avgFar: Number(k.avg_far ?? (effectivePlots.length ? sumFar / count : 2.14)).toFixed(2),
-      avgBcr: toPercentValue(k.avg_bcr ?? (effectivePlots.length ? sumBcr / count : 0.34), 0.34).toFixed(1),
-      avgGvi: toPercentValue(k.avg_gvi ?? (effectivePlots.length ? sumGvi / count : 0.248), 0.248).toFixed(1),
-      avgSvf: toPercentValue(k.avg_svf ?? (effectivePlots.length ? sumSvf / count : 0.412), 0.412).toFixed(1),
-      meanIntRn: Number(
-        spatialSyntaxSummary?.mean_int_rn ??
-          k.mean_int_rn ??
-          (effectivePlots.length ? sumSyntax / count : 1.38)
-      ).toFixed(3),
-      histBldgCount: k.hist_bldg_count ?? (sumHist > 0 ? sumHist : 46),
+      totalBuildings,
+      totalRoads,
+      totalPlots,
+      ragRulesCount,
+      avgFar: avgFarVal.toFixed(2),
+      avgBcr: avgBcrVal.toFixed(1),
+      avgGvi: avgGviVal.toFixed(1),
+      avgSvf: avgSvfVal.toFixed(1),
+      meanIntRn: meanIntRnVal.toFixed(3),
+      histBldgCount: parseFiniteMetric(k.hist_bldg_count) ?? sumHist,
     };
   }, [datavPayload, effectivePlots, enginesHud, spatialSyntaxSummary]);
 
-  // Compute landuse breakdown data
+  // Compute landuse breakdown data from real backend landuse_chart first
   const landuseSeriesData = useMemo(() => {
-    if (
-      Array.isArray(datavPayload?.landuse_breakdown) &&
-      datavPayload!.landuse_breakdown.length > 0
-    ) {
-      return datavPayload!.landuse_breakdown.map((item) => ({
+    const palette = ["#0a84ff", "#fb7185", "#10b981", "#818cf8", "#f59e0b", "#38bdf8", "#eab308", "#94a3b8"];
+    const backendLanduse =
+      Array.isArray(datavPayload?.landuse_chart) && datavPayload!.landuse_chart.length > 0
+        ? datavPayload!.landuse_chart
+        : Array.isArray(datavPayload?.landuse_breakdown) &&
+          datavPayload!.landuse_breakdown.length > 0
+        ? datavPayload!.landuse_breakdown
+        : null;
+
+    if (backendLanduse) {
+      return backendLanduse.map((item, idx) => ({
         name: item.name,
         value: Number(item.value || 0),
         itemStyle: {
-          color: item.color || DEFAULT_LANDUSE_COLORS[item.name] || "#38bdf8",
+          color: item.color || DEFAULT_LANDUSE_COLORS[item.name] || palette[idx % palette.length],
         },
       }));
     }
+
     const grouped = new Map<string, number>();
     effectivePlots.forEach((p) => {
       const lu = p.dominant_landuse || "混合更新用地";
       grouped.set(lu, (grouped.get(lu) || 0) + Number(p.area_m2 || 25000));
     });
     if (grouped.size > 0) {
-      const palette = ["#0a84ff", "#fb7185", "#10b981", "#818cf8", "#f59e0b", "#38bdf8"];
       return Array.from(grouped.entries()).map(([name, val], idx) => ({
         name,
         value: Math.round(val / 100) / 100,
@@ -367,13 +420,7 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
         },
       }));
     }
-    return [
-      { name: "居住用地 (R)", value: 38.4, itemStyle: { color: "#38bdf8" } },
-      { name: "商业服务业设施 (B)", value: 24.6, itemStyle: { color: "#fb7185" } },
-      { name: "历史风貌与公服 (A)", value: 16.2, itemStyle: { color: "#818cf8" } },
-      { name: "绿地与开敞空间 (G)", value: 12.8, itemStyle: { color: "#10b981" } },
-      { name: "道路与慢行骨架 (S)", value: 8.0, itemStyle: { color: "#f59e0b" } },
-    ];
+    return [];
   }, [datavPayload, effectivePlots]);
 
   // Mount all 4 ECharts instances once + ResizeObserver cleanup
@@ -622,11 +669,11 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
         : ["地块01", "地块02", "地块03", "地块04", "地块05", "地块06"];
     const gviValues =
       samplePlots.length > 0
-        ? samplePlots.map((p) => Number(toPercentValue(p.gvi_mean, 0.24).toFixed(1)))
+        ? samplePlots.map((p) => Number(percentPointValue(p.gvi_mean, 0).toFixed(1)))
         : [28.4, 22.1, 31.5, 19.8, 25.6, 27.2];
     const svfValues =
       samplePlots.length > 0
-        ? samplePlots.map((p) => Number(toPercentValue(p.svf_mean, 0.42).toFixed(1)))
+        ? samplePlots.map((p) => Number(percentPointValue(p.svf_mean, 0).toFixed(1)))
         : [44.2, 38.6, 46.0, 35.4, 41.8, 43.5];
 
     chart.setOption({
@@ -973,19 +1020,19 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
                     <div className="p-2 rounded-xl bg-white/[0.04] border border-white/[0.06]">
                       <div className="text-[10px] text-slate-400">建筑密度 BCR</div>
                       <div className="text-xs font-bold text-amber-300 mt-0.5">
-                        {toPercentValue(activePlot.bcr, 0).toFixed(1)}%
+                        {bcrToPercent(activePlot.bcr, 0).toFixed(1)}%
                       </div>
                     </div>
                     <div className="p-2 rounded-xl bg-white/[0.04] border border-white/[0.06]">
                       <div className="text-[10px] text-slate-400">街景绿视率 GVI</div>
                       <div className="text-xs font-bold text-emerald-300 mt-0.5">
-                        {toPercentValue(activePlot.gvi_mean, 0).toFixed(1)}%
+                        {percentPointValue(activePlot.gvi_mean, 0).toFixed(1)}%
                       </div>
                     </div>
                     <div className="p-2 rounded-xl bg-white/[0.04] border border-white/[0.06]">
                       <div className="text-[10px] text-slate-400">天空开阔度 SVF</div>
                       <div className="text-xs font-bold text-sky-300 mt-0.5">
-                        {toPercentValue(activePlot.svf_mean, 0).toFixed(1)}%
+                        {percentPointValue(activePlot.svf_mean, 0).toFixed(1)}%
                       </div>
                     </div>
                     <div className="p-2 rounded-xl bg-white/[0.04] border border-white/[0.06]">
@@ -1013,7 +1060,13 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
                     )}
                     <button
                       type="button"
-                      onClick={() => setSettingsOpen(true)}
+                      onClick={() => {
+                        if (!embedded) {
+                          window.location.hash = "#/home?openSettings=1";
+                          setActiveRoute("home");
+                        }
+                        setSettingsOpen(true);
+                      }}
                       className="ud-btn-press px-2.5 py-1 rounded-lg bg-white/[0.08] border border-white/[0.12] text-slate-200 text-[11px] font-semibold flex items-center gap-1"
                     >
                       <Settings className="w-3 h-3" />

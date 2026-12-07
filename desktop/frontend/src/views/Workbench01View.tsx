@@ -41,6 +41,12 @@ import {
   streamSSE,
 } from "../services/apiClient";
 import { useStudioStore } from "../store/useStudioStore";
+import {
+  bcrToPercent,
+  bcrToUnitRatio,
+  percentPointToUnitRatio,
+  percentPointValue,
+} from "../utils/metrics";
 import type { FusedPlot, SpatialSyntaxSummary, StudioSubTab } from "../types/api";
 import { DatavPopoutView } from "./DatavPopoutView";
 
@@ -126,22 +132,6 @@ const LAYER_INGEST_OPTIONS: Array<{ value: LayerIngestType; label: string }> = [
   { value: "poi", label: "商业公服兴趣点 (poi)" },
 ];
 
-function toPercentValue(raw: unknown, fallbackRatio: number): number {
-  const num = Number(raw);
-  if (!Number.isFinite(num) || num <= 0) {
-    return fallbackRatio > 1 ? fallbackRatio : fallbackRatio * 100;
-  }
-  return num > 1 ? num : num * 100;
-}
-
-function toUnitRatio(raw: unknown, fallbackRatio: number): number {
-  const num = Number(raw);
-  if (!Number.isFinite(num) || num <= 0) {
-    return fallbackRatio > 1 ? fallbackRatio / 100 : fallbackRatio;
-  }
-  return num > 1 ? Math.min(1, num / 100) : num;
-}
-
 function computePlotRadarVector(
   plot?: FusedPlot | null,
   override?: { far?: number; bcr?: number; gvi?: number }
@@ -149,11 +139,13 @@ function computePlotRadarVector(
   if (!plot) return [68, 72, 65, 58, 74, 70];
   const farVal = override?.far !== undefined ? override.far : Number(plot.far || 1.6);
   const bcrVal =
-    override?.bcr !== undefined ? toUnitRatio(override.bcr, 0.32) : toUnitRatio(plot.bcr, 0.32);
+    override?.bcr !== undefined
+      ? bcrToUnitRatio(override.bcr, 0.32)
+      : bcrToUnitRatio(plot.bcr, 0.32);
   const gviVal =
     override?.gvi !== undefined
-      ? toUnitRatio(override.gvi, 0.24)
-      : toUnitRatio(plot.gvi_mean, 0.24);
+      ? Math.max(0, Math.min(1, override.gvi > 1 ? override.gvi / 100 : override.gvi))
+      : percentPointToUnitRatio(plot.gvi_mean, 0);
 
   const devPotential = Math.min(
     100,
@@ -340,6 +332,14 @@ export const Workbench01View: React.FC = () => {
   });
   const [resourceStreaming, setResourceStreaming] = useState<boolean>(false);
   const resourceAbortRef = useRef<AbortController | null>(null);
+
+  // Abort active WB1 SSE streams cleanly on unmount
+  useEffect(() => {
+    return () => {
+      aiReportAbortRef.current?.abort();
+      resourceAbortRef.current?.abort();
+    };
+  }, []);
 
   // Stage 00-03 Assets sub-view states
   const [ingestLayerType, setIngestLayerType] = useState<LayerIngestType>("plots");
@@ -704,13 +704,13 @@ export const Workbench01View: React.FC = () => {
             `### 全息空间问题诊断报告 (${activePlot?.name || "核心片区"})\n\n` +
               `- **空间开发与形态诊断**：当前靶向单元现状容积率 FAR=${Number(
                 activePlot?.far ?? 1.82
-              ).toFixed(2)}，建筑密度 BCR=${toPercentValue(activePlot?.bcr, 0.34).toFixed(
+              ).toFixed(2)}，建筑密度 BCR=${bcrToPercent(activePlot?.bcr, 0).toFixed(
                 1
               )}%，存在核心街坊内部肌理破碎与公服配套缺口。\n` +
               `- **rustworkx 全路网句法瓶颈**：局部支路与主干路衔接断头，步行整合度 R400m 与全局 Rn 存在梯度差，建议打通慢行微循环。\n` +
-              `- **微气候与绿视感知**：街景平均绿视率 GVI=${toPercentValue(
+              `- **微气候与绿视感知**：街景平均绿视率 GVI=${percentPointValue(
                 activePlot?.gvi_mean,
-                0.23
+                0
               ).toFixed(1)}%，街道峡谷建议植入口袋公园与立体绿化通廊。\n\n` +
               `> 当前展示基于本地 DuckDB 空间指标引擎生成的结构化基线诊断；如需启用云端大模型深度推演，可点击下方「打开设置配置密钥」。`
         );
@@ -1595,7 +1595,7 @@ export const Workbench01View: React.FC = () => {
                               step="0.02"
                               value={
                                 activeOverride.bcr ??
-                                toUnitRatio(activePlot.bcr, 0.34).toFixed(2)
+                                bcrToUnitRatio(activePlot.bcr, 0).toFixed(2)
                               }
                               onChange={(e) => {
                                 const num = Number(e.target.value);
@@ -1619,7 +1619,7 @@ export const Workbench01View: React.FC = () => {
                               step="0.02"
                               value={
                                 activeOverride.gvi ??
-                                toUnitRatio(activePlot.gvi_mean, 0.24).toFixed(2)
+                                percentPointToUnitRatio(activePlot.gvi_mean, 0).toFixed(2)
                               }
                               onChange={(e) => {
                                 const num = Number(e.target.value);
@@ -1780,7 +1780,7 @@ export const Workbench01View: React.FC = () => {
                                   <td className="py-2 px-2 text-[#1d1d1f]">
                                     <div>{Number(plot.far || 0).toFixed(2)}</div>
                                     <div className="text-[10px] text-[#6e6e73]">
-                                      {toPercentValue(plot.bcr, 0).toFixed(0)}% 密度
+                                      {bcrToPercent(plot.bcr, 0).toFixed(0)}% 密度
                                     </div>
                                   </td>
                                   <td className="py-2 px-2">
@@ -2456,7 +2456,7 @@ export const Workbench01View: React.FC = () => {
                       街景绿视率 (GVI)
                     </div>
                     <div className="text-base font-extrabold text-emerald-900">
-                      {toPercentValue(activeSvPoint?.gvi, 0.248).toFixed(1)}%
+                      {percentPointValue(activeSvPoint?.gvi, 0).toFixed(1)}%
                     </div>
                   </div>
                   <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/15 text-emerald-900">
@@ -2470,7 +2470,7 @@ export const Workbench01View: React.FC = () => {
                       天空开阔度 (SVF)
                     </div>
                     <div className="text-base font-extrabold text-sky-900">
-                      {toPercentValue(activeSvPoint?.svf, 0.415).toFixed(1)}%
+                      {percentPointValue(activeSvPoint?.svf, 0).toFixed(1)}%
                     </div>
                   </div>
                   <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-sky-500/15 text-sky-900">
@@ -2484,7 +2484,7 @@ export const Workbench01View: React.FC = () => {
                       建筑界面占比 (BVI)
                     </div>
                     <div className="text-base font-extrabold text-amber-900">
-                      {toPercentValue(activeSvPoint?.bvi, 0.312).toFixed(1)}%
+                      {percentPointValue(activeSvPoint?.bvi, 0).toFixed(1)}%
                     </div>
                   </div>
                   <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/15 text-amber-900">

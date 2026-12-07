@@ -237,9 +237,18 @@ class Stage06StreamRequest(BaseModel):
 
 
 class NegotiationWeights(BaseModel):
-    gov: float = 0.34
+    gov: float | None = None
     resident: float = 0.33
-    dev: float = 0.33
+    dev: float | None = None
+    # Frontend display aliases
+    government: float | None = None
+    developer: float | None = None
+
+    def resolved(self) -> tuple[float, float, float]:
+        g = self.government if self.government is not None else (self.gov if self.gov is not None else 0.34)
+        r = self.resident if self.resident is not None else 0.33
+        d = self.developer if self.developer is not None else (self.dev if self.dev is not None else 0.33)
+        return (max(0.05, float(g)), max(0.05, float(r)), max(0.05, float(d)))
 
 
 class Stage07NegotiateRequest(BaseModel):
@@ -251,7 +260,7 @@ class Stage07NegotiateRequest(BaseModel):
 
 
 class Stage07MatrixUpdateRequest(BaseModel):
-    strategy_matrix: str | None = None
+    strategy_matrix: str | list[dict[str, Any]] | None = None
     rows: list[dict[str, Any]] | None = None
 
 
@@ -267,12 +276,17 @@ class LanduseSandboxRequest(BaseModel):
     public_facility: float | None = None
     cultural_heritage: float | None = None
     target_far: float | None = None
-    # Legacy compatibility fields
+    # Frontend & legacy compatibility fields
+    commercial_pct: float | None = None
+    residential_pct: float | None = None
+    culture_pct: float | None = None
+    heritage_mix_pct: float | None = None
     res_pct: float | None = None
     com_pct: float | None = None
     off_pct: float | None = None
     green_pct: float | None = None
     public_pct: float | None = None
+    public_service_pct: float | None = None
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -575,9 +589,7 @@ def post_stage07_negotiate_stream(req: Stage07NegotiateRequest):
             f"协调历史风貌视廊保护、原住居民15分钟便民适老配套与文商旅更新开发投资平衡。"
         )
 
-    w_gov = max(0.05, float(req.weights.gov))
-    w_res = max(0.05, float(req.weights.resident))
-    w_dev = max(0.05, float(req.weights.dev))
+    w_gov, w_res, w_dev = req.weights.resolved()
     w_sum = w_gov + w_res + w_dev
     norm_weights = {
         "gov": round(w_gov / w_sum, 3),
@@ -875,8 +887,15 @@ def put_stage07_matrix(req: Stage07MatrixUpdateRequest) -> dict[str, Any]:
     """Update the Problem-Goal-Strategy matrix (`SK.STRATEGY_MATRIX`) and re-sync design brief."""
     if req.rows and isinstance(req.rows, list):
         rows = req.rows
-        matrix_md = req.strategy_matrix.strip() if (req.strategy_matrix and req.strategy_matrix.strip()) else _rows_to_markdown_matrix(rows)
-    elif req.strategy_matrix is not None:
+        matrix_md = (
+            req.strategy_matrix.strip()
+            if (isinstance(req.strategy_matrix, str) and req.strategy_matrix.strip())
+            else _rows_to_markdown_matrix(rows)
+        )
+    elif isinstance(req.strategy_matrix, list):
+        rows = req.strategy_matrix
+        matrix_md = _rows_to_markdown_matrix(rows)
+    elif isinstance(req.strategy_matrix, str):
         matrix_md = req.strategy_matrix.strip()
         rows = _parse_markdown_matrix(matrix_md)
     else:
@@ -918,19 +937,27 @@ def _compute_landuse_sandbox_payload(params: dict[str, Any] | None = None) -> di
     saved = load_stage_output("08", SK.LANDUSE_SANDBOX, {})
     if not isinstance(saved, dict):
         saved = {}
-    src = {**saved, **(params or {})}
+    saved_sliders = saved.get("sliders") if isinstance(saved.get("sliders"), dict) else {}
+    incoming = params or {}
+
+    def _pick_num(keys: tuple[str, ...], fallback: float) -> float:
+        for k in keys:
+            if incoming.get(k) is not None:
+                return float(incoming[k])
+        for k in keys:
+            if saved_sliders.get(k) is not None:
+                return float(saved_sliders[k])
+            if saved.get(k) is not None:
+                return float(saved[k])
+        return float(fallback)
 
     # Normalize 5 slider categories + residual road/municipal
-    commercial = float(src.get("commercial") if src.get("commercial") is not None else src.get("com_pct", 22.0))
-    residential = float(src.get("residential") if src.get("residential") is not None else src.get("res_pct", 38.0))
-    green_open = float(src.get("green_open") if src.get("green_open") is not None else src.get("green_pct", 18.0))
-    public_facility = float(src.get("public_facility") if src.get("public_facility") is not None else src.get("public_pct", 10.0))
-    cultural_heritage = float(
-        src.get("cultural_heritage")
-        if src.get("cultural_heritage") is not None
-        else src.get("off_pct", 7.0)
-    )
-    target_far = float(src.get("target_far") if src.get("target_far") is not None else min(1.35, float(target_plot.get("far_max", 1.4))))
+    commercial = _pick_num(("commercial", "commercial_pct", "com_pct"), 22.0)
+    residential = _pick_num(("residential", "residential_pct", "res_pct"), 38.0)
+    green_open = _pick_num(("green_open", "green_pct"), 18.0)
+    public_facility = _pick_num(("public_facility", "public_pct", "public_service_pct"), 10.0)
+    cultural_heritage = _pick_num(("cultural_heritage", "culture_pct", "heritage_mix_pct", "off_pct"), 7.0)
+    target_far = _pick_num(("target_far",), min(1.35, float(target_plot.get("far_max", 1.4))))
 
     allocated_sum = commercial + residential + green_open + public_facility + cultural_heritage
     if allocated_sum > 100.0 and allocated_sum > 0:
@@ -1033,7 +1060,10 @@ def _compute_landuse_sandbox_payload(params: dict[str, Any] | None = None) -> di
             "road_municipal": round(road_municipal, 1),
             "target_far": round(target_far, 2),
         },
-        # Legacy flat keys for backward compatibility with stage_bus consumers
+        # Legacy & frontend flat keys for backward compatibility
+        "commercial_pct": round(commercial, 1),
+        "residential_pct": round(residential, 1),
+        "culture_pct": round(cultural_heritage, 1),
         "res_pct": round(residential, 1),
         "com_pct": round(commercial, 1),
         "off_pct": round(cultural_heritage, 1),

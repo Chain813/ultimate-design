@@ -17,7 +17,7 @@ import re
 import time
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from PIL import Image, ImageDraw
 from pydantic import BaseModel, Field
@@ -89,7 +89,45 @@ def _is_llm_error_or_generic_demo(text: str) -> bool:
     return False
 
 
-def _resolve_target_plot() -> dict[str, Any]:
+def _safe_deliverable_path(
+    deliverables_dir: Path,
+    raw_filename: str | None,
+    required_ext: str,
+    default_stem: str,
+) -> Path:
+    """Validate and resolve a deliverable output path strictly inside `deliverables_dir`."""
+    base_dir = deliverables_dir.resolve()
+    base_dir.mkdir(parents=True, exist_ok=True)
+    if raw_filename is not None and str(raw_filename).strip():
+        candidate = str(raw_filename).strip()
+        if (
+            "/" in candidate
+            or "\\" in candidate
+            or ".." in candidate
+            or ":" in candidate
+            or "\x00" in candidate
+            or Path(candidate).name != candidate
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="导出文件名非法：仅允许纯文件名，禁止包含路径分隔符、盘符或上级目录引用。",
+            )
+        fname = candidate
+    else:
+        fname = f"{default_stem}_{int(time.time())}{required_ext}"
+
+    if not fname.lower().endswith(required_ext.lower()):
+        fname += required_ext
+    out_path = (base_dir / fname).resolve()
+    if not out_path.is_relative_to(base_dir):
+        raise HTTPException(status_code=400, detail="导出目标路径越界：文件必须位于成果目录内。")
+    return out_path
+
+
+def _resolve_target_plot(
+    target_plot_id: str | None = None,
+    target_plot_name: str | None = None,
+) -> dict[str, Any]:
     site_cfg = get_site_config() or {}
     city = get_site_city() or site_cfg.get("city", "长春市") or "长春市"
     site_name = get_site_name() or site_cfg.get("name", "伪满皇宫周边街区") or "伪满皇宫周边街区"
@@ -120,6 +158,34 @@ def _resolve_target_plot() -> dict[str, Any]:
         tp.setdefault("core_height_max", float(reg.get("core_zone_height_limit_m", 9.0)))
         tp.setdefault("density_max", float(reg.get("building_density_max_pct", 35.0)))
         tp.setdefault("green_min", float(reg.get("green_ratio_min_pct", 25.0)))
+
+    req_pid = str(target_plot_id or "").strip()
+    req_name = str(target_plot_name or "").strip()
+    if req_pid or req_name:
+        try:
+            from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+            fused = get_spatial_engine_v2().get_fused_plots() or []
+            matched = next(
+                (
+                    p
+                    for p in fused
+                    if isinstance(p, dict)
+                    and (
+                        (req_pid and str(p.get("plot_id", "")).strip() == req_pid)
+                        or (req_name and str(p.get("name", "")).strip() == req_name)
+                    )
+                ),
+                None,
+            )
+            if matched:
+                tp = {**tp, **matched}
+        except Exception:
+            pass
+        if req_pid:
+            tp["plot_id"] = req_pid
+        if req_name:
+            tp["name"] = req_name
     return tp
 
 
@@ -144,6 +210,8 @@ class Stage11PhasingUpdateRequest(BaseModel):
 
 class Stage12StreamRequest(BaseModel):
     chapter_id: str | None = Field(default=None, description="1..9 for single chapter, or None/all for full 9-chapter guideline")
+    target_plot_id: str | None = None
+    target_plot_name: str | None = None
     custom_prompt: str | None = None
     model: str = "deepseek-v4-pro"
 
@@ -588,7 +656,10 @@ def get_stage12_state() -> dict[str, Any]:
 def post_stage12_generate_stream(req: Stage12StreamRequest | None = None):
     """Stream SSE generation for full 9-chapter statutory guideline or specific chapter refinement."""
     body = req or Stage12StreamRequest()
-    tp = _resolve_target_plot()
+    tp = _resolve_target_plot(
+        target_plot_id=body.target_plot_id,
+        target_plot_name=body.target_plot_name,
+    )
     chapters_map, fallback_full = _build_default_9_chapters(tp)
 
     rag_chunks = retrieve_rag_context(f"{tp.get('name')} 城市设计导则 容积率 限高 绿地率 历史保护", top_k=3) or []
@@ -687,11 +758,7 @@ def post_stage12_export_docx(req: Stage12ExportDocxRequest | None = None) -> dic
     doc_title = body.title or f"{city}{site_name}更新规划设计·法定城市设计导则"
 
     deliverables_dir = get_writable_output_dir() / "deliverables"
-    deliverables_dir.mkdir(parents=True, exist_ok=True)
-    safe_fname = body.filename or f"statutory_guideline_{int(time.time())}.docx"
-    if not safe_fname.endswith(".docx"):
-        safe_fname += ".docx"
-    out_path = deliverables_dir / safe_fname
+    out_path = _safe_deliverable_path(deliverables_dir, body.filename, ".docx", "statutory_guideline")
 
     buf = generate_official_word_doc(title=doc_title, text_content=text_content)
     out_path.write_bytes(buf.getvalue())
@@ -909,12 +976,7 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
 
     body = req or Stage13ExportDxfRequest()
     deliverables_dir = get_writable_output_dir() / "deliverables"
-    deliverables_dir.mkdir(parents=True, exist_ok=True)
-
-    safe_fname = body.filename or f"statutory_masterplan_AC1015_{int(time.time())}.dxf"
-    if not safe_fname.endswith(".dxf"):
-        safe_fname += ".dxf"
-    out_path = deliverables_dir / safe_fname
+    out_path = _safe_deliverable_path(deliverables_dir, body.filename, ".dxf", "statutory_masterplan_AC1015")
 
     layers_dict: dict[str, Any] = {}
     engine = get_spatial_engine_v2()
