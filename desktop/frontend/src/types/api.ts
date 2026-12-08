@@ -1,3 +1,10 @@
+export type StudioId = "overview" | "site" | "diagnosis" | "strategy" | "masterplan" | "studio" | "delivery" | "datav-popout";
+
+export type InspectorTabId =
+  | "projects" | "jobs" | "intake" | "audit" | "documents"
+  | "syntax" | "targeting" | "massing" | "vision" | "negotiation" | "matrix"
+  | "landuse" | "systems" | "detail" | "aigc" | "phasing" | "guideline" | "atlas" | "hearing";
+
 export type StudioRoute = "home" | "wb1" | "wb2" | "wb3" | "datav-popout";
 
 export type StudioSubTab =

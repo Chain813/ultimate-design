@@ -211,16 +211,17 @@ def get_engines_hud() -> dict[str, Any]:
 
         sp_engine = get_spatial_engine_v2()
         proj_id = sp_engine._resolve_project_id(None)
-        sp_engine.ensure_project_initialized(proj_id)
-        conn = sp_engine._get_connection(proj_id)
-        if conn is not None:
-            total_buildings = int(sp_engine._table_count(conn, "buildings") or 0)
-            total_plots = int(sp_engine._table_count(conn, "plots") or 0)
-            total_roads = int(
-                sp_engine._table_count(conn, "road_syntax_v2")
-                or sp_engine._table_count(conn, "roads")
-                or 0
-            )
+        with sp_engine._get_project_lock(proj_id):
+            sp_engine.ensure_project_initialized(proj_id)
+            conn = sp_engine._get_connection(proj_id)
+            if conn is not None:
+                total_buildings = int(sp_engine._table_count(conn, "buildings") or 0)
+                total_plots = int(sp_engine._table_count(conn, "plots") or 0)
+                total_roads = int(
+                    sp_engine._table_count(conn, "road_syntax_v2")
+                    or sp_engine._table_count(conn, "roads")
+                    or 0
+                )
     except Exception:
         total_buildings = 0
         total_plots = 0

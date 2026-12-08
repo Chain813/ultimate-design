@@ -1,0 +1,179 @@
+import type { InspectorTabId, StudioId } from "../../types/api";
+import type { PopoverSide } from "./tourGeometry";
+
+export interface TourStepSpec {
+  id: string;
+  badge: string;
+  title: string;
+  body: string;
+  tip?: string;
+  targetSelector?: string;
+  preferredSide: PopoverSide;
+  studio?: StudioId;
+  inspectorTab?: InspectorTabId;
+  inspectorOpen?: boolean;
+  inspectorPaneMode?: "inspector" | "copilot";
+  sidebarCollapsed?: boolean;
+}
+
+export const INTERACTIVE_TOUR_STEPS: readonly TourStepSpec[] = [
+  {
+    id: "welcome",
+    badge: "认识工作台",
+    title: "欢迎使用 UltimateDESIGN",
+    body: "用 1 分钟熟悉从现状建库、空间诊断、方案推演到成果交付的完整设计流程。",
+    tip: "按左右方向键切换步骤，按 Esc 退出引导。",
+    targetSelector: "[data-tour='overview-hero']",
+    preferredSide: "bottom",
+    studio: "overview",
+    inspectorTab: "projects",
+    sidebarCollapsed: false,
+    inspectorOpen: true,
+    inspectorPaneMode: "inspector",
+  },
+  {
+    id: "sidebar",
+    badge: "设计顺序",
+    title: "左侧六个工作室，按设计流程排列",
+    body: "从「基地建库」逐步推进到「导则与交付」。每个工作室右侧圆点标示完成状态，底部进度条显示整体进展。",
+    tip: "按 Ctrl + 1~6 切换工作室，按 Ctrl + 0 返回概览。",
+    targetSelector: "[data-tour='sidebar-nav']",
+    preferredSide: "right",
+    studio: "overview",
+    sidebarCollapsed: false,
+    inspectorOpen: true,
+    inspectorPaneMode: "inspector",
+  },
+  {
+    id: "toolbar-project",
+    badge: "项目切换",
+    title: "随时切换或新建独立项目库",
+    body: "点击项目名称或「新建库」，可选用城市预设或创建空白项目。各项目数据独立保存，支持导入 SHP、GeoJSON、DXF 或抓取 OSM 路网。",
+    tip: "按 Ctrl + \\ 可收起侧栏，为三维地图留出更大画幅。",
+    targetSelector: "[data-tour='toolbar-project']",
+    preferredSide: "bottom",
+    studio: "overview",
+    sidebarCollapsed: false,
+    inspectorOpen: true,
+  },
+  {
+    id: "map-stage",
+    badge: "三维地图",
+    title: "常驻三维画布，切页保留当前视角",
+    body: "在基地建库、空间诊断与空间规划之间切换时，中央三维地图持续保留视角。单击地图上的地块即可选中查看指标。",
+    tip: "左键拖拽平移，右键拖拽旋转俯仰，滚轮缩放。",
+    targetSelector: "[data-tour='studio-stage']",
+    preferredSide: "bottom",
+    studio: "diagnosis",
+    inspectorTab: "syntax",
+    sidebarCollapsed: false,
+    inspectorOpen: true,
+    inspectorPaneMode: "inspector",
+  },
+  {
+    id: "inspector",
+    badge: "检视与助手",
+    title: "右侧检查器与 AI 规划助手",
+    body: "顶部在「检查器」与「AI 助手」之间切换；下方分段控件只展示当前工作室需要的分析工具。",
+    tip: "按 Ctrl + I 收放右侧面板，按 Ctrl + / 打开 AI 助手。",
+    targetSelector: "[data-tour='inspector-panel']",
+    preferredSide: "left",
+    studio: "diagnosis",
+    inspectorTab: "targeting",
+    sidebarCollapsed: false,
+    inspectorOpen: true,
+    inspectorPaneMode: "inspector",
+  },
+  {
+    id: "delivery",
+    badge: "成果导出",
+    title: "直接导出图册、CAD 与导则文档",
+    body: "在「导则与交付」中编排分期计划、编辑九章设计导则，并一键导出 A3 图册、AutoCAD DXF 和 Word 说明书。",
+    tip: "核心计算与导出均支持离线运行，无需配置云端密钥。",
+    targetSelector: "[data-tour='studio-stage']",
+    preferredSide: "left",
+    studio: "delivery",
+    inspectorTab: "atlas",
+    sidebarCollapsed: false,
+    inspectorOpen: true,
+    inspectorPaneMode: "inspector",
+  },
+  {
+    id: "utilities",
+    badge: "快捷工具",
+    title: "AI 生图、设置与使用说明入口",
+    body: "顶部右侧提供 AI 生图快捷入口、全局搜索（Ctrl + K）、汇报大屏、模型设置以及随时可重看的使用说明。",
+    tip: "随时按 F1 打开使用说明与快捷键列表。",
+    targetSelector: "[data-tour='toolbar-utilities']",
+    preferredSide: "bottom",
+    studio: "overview",
+    inspectorTab: "projects",
+    sidebarCollapsed: false,
+    inspectorOpen: true,
+    inspectorPaneMode: "inspector",
+  },
+];
+
+export interface StudioGuideItem {
+  id: StudioId;
+  step: string;
+  name: string;
+  role: string;
+  outputs: string;
+}
+
+export const STUDIO_MANUAL_ITEMS: readonly StudioGuideItem[] = [
+  {
+    id: "site",
+    step: "01",
+    name: "基地建库",
+    role: "导入研究边界、建筑白模、OSM 路网及文档街景，完成坐标核验与入库。",
+    outputs: "三维现状底板与资料档案",
+  },
+  {
+    id: "diagnosis",
+    step: "02",
+    name: "空间诊断",
+    role: "计算路网句法可达性与活力分布，按权重评分锁定优先更新地块。",
+    outputs: "路网热力图、地块排序与体块基线",
+  },
+  {
+    id: "strategy",
+    step: "03",
+    name: "博弈共识",
+    role: "梳理片区愿景，模拟政府、居民与开发商协商并整理落地策略矩阵。",
+    outputs: "三方协商纪要与更新策略表",
+  },
+  {
+    id: "masterplan",
+    step: "04",
+    name: "空间规划",
+    role: "在三维沙盘中调整用地配比与容积率平衡，编排四大专项系统方案。",
+    outputs: "用地平衡方案与专项规划文本",
+  },
+  {
+    id: "studio",
+    step: "05",
+    name: "地段生形",
+    role: "对比改造前后效果，结合地块白模与参考图对话生成建筑意象效果图。",
+    outputs: "节点深化文本与 AI 建筑效果图",
+  },
+  {
+    id: "delivery",
+    step: "06",
+    name: "导则与交付",
+    role: "排定留改拆实施时序，编写九章法定导则与听证材料，导出工程成果。",
+    outputs: "A3 图册、AutoCAD DXF 与 Word 文档",
+  },
+];
+
+export const KEYBOARD_SHORTCUTS: ReadonlyArray<{ keys: string; desc: string }> = [
+  { keys: "Ctrl + K", desc: "打开命令面板（搜索工作室、地块或操作）" },
+  { keys: "Ctrl + 0 ~ 6", desc: "在项目概览与六个工作室之间切换" },
+  { keys: "Ctrl + \\", desc: "展开或收起左侧导航栏" },
+  { keys: "Ctrl + I", desc: "展开或隐藏右侧检查器" },
+  { keys: "Ctrl + /", desc: "打开右侧 AI 规划助手" },
+  { keys: "Ctrl + Shift + D", desc: "打开独立演示大屏窗口" },
+  { keys: "Ctrl + ,", desc: "打开模型与生图设置" },
+  { keys: "F1", desc: "打开或关闭使用说明" },
+];

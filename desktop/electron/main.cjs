@@ -409,7 +409,7 @@ function buildLoadingSplashDataUrl(message) {
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
-<title>UltimateDESIGN v7.0 Studio</title>
+<title>UltimateDESIGN v7.2 Studio</title>
 <style>
   body {
     margin: 0; height: 100vh; display: flex; flex-direction: column;
@@ -440,7 +440,7 @@ function buildLoadingSplashDataUrl(message) {
 </head>
 <body>
   <div class="card">
-    <div class="badge">UltimateDESIGN v7.0 Native Desktop Workstation</div>
+    <div class="badge">UltimateDESIGN v7.2 Native Desktop Workstation</div>
     <h1>正在启动空间算力与 3D 数字孪生工作站</h1>
     <p>${message}</p>
     <div class="spinner"></div>
@@ -489,7 +489,11 @@ function registerDesktopAppProtocol() {
               ? "video/webm"
               : ext === ".webp"
                 ? "image/webp"
-                : "application/octet-stream";
+                : ext === ".png"
+                  ? "image/png"
+                  : ext === ".jpg" || ext === ".jpeg"
+                    ? "image/jpeg"
+                    : "application/octet-stream";
         const stream = fs.createReadStream(finalFile, { start, end });
         const { Readable } = require("stream");
         return new Response(Readable.toWeb(stream), {
@@ -524,8 +528,8 @@ async function openHardwareDiagnosticsDialog() {
     "Hardware Accelerated WebGL2 / ANGLE";
   await dialog.showMessageBox(mainWindow, {
     type: "info",
-    title: "UltimateDESIGN v7.0 · 硬件与空间算力诊断",
-    message: "UltimateDESIGN v7.0 原生桌面工作站运行状态",
+    title: "UltimateDESIGN v7.2 · 硬件与空间算力诊断",
+    message: "UltimateDESIGN v7.2 原生桌面工作站运行状态",
     detail: [
       `应用打包模式: ${cfg.isPackaged ? "独立编译可执行程序 (app.asar)" : "开发运行模式"}`,
       `空间后端内核: ${cfg.sidecarMode} (127.0.0.1:${sidecarPort})`,
@@ -573,7 +577,7 @@ async function openDatavPopout(projectId = "changchun_default") {
     minWidth: 1024,
     minHeight: 680,
     icon: resolveAppIcon(),
-    title: "UltimateDESIGN v7.0 · sc-datav 全域空间态势副屏指挥舱",
+    title: "UltimateDESIGN v7.2 · sc-datav 全域空间态势副屏指挥舱",
     backgroundColor: "#0b1120",
     autoHideMenuBar: true,
     fullscreenable: true,
@@ -604,7 +608,7 @@ function buildNativeApplicationMenu() {
         {
           label: "导入本地空间矢量/数据...",
           accelerator: "CmdOrCtrl+O",
-          click: () => sendMenuCommand("navigate", { route: "wb1", subTab: "assets" }),
+          click: () => sendMenuCommand("navigate", { route: "site", subTab: "intake" }),
         },
         {
           label: "打开工程输出目录 (output)",
@@ -628,37 +632,19 @@ function buildNativeApplicationMenu() {
     {
       label: "工作台(&W)",
       submenu: [
-        {
-          label: "首页指挥中枢",
-          accelerator: "CmdOrCtrl+0",
-          click: () => sendMenuCommand("navigate", { route: "home" }),
-        },
-        {
-          label: "工作台 01 · 全息空间诊断与数据沙盘",
-          accelerator: "CmdOrCtrl+1",
-          click: () => sendMenuCommand("navigate", { route: "wb1", subTab: "diagnosis" }),
-        },
-        {
-          label: "工作台 02 · 多主体博弈与空间 AIGC 工坊",
-          accelerator: "CmdOrCtrl+2",
-          click: () => sendMenuCommand("navigate", { route: "wb2", subTab: "strategy" }),
-        },
-        {
-          label: "工作台 03 · 数字图则与工程交付枢纽",
-          accelerator: "CmdOrCtrl+3",
-          click: () => sendMenuCommand("navigate", { route: "wb3", subTab: "delivery" }),
-        },
+        { label: "项目概览", accelerator: "CmdOrCtrl+0", click: () => sendMenuCommand("navigate", { route: "overview" }) },
+        { label: "01 基地建库", accelerator: "CmdOrCtrl+1", click: () => sendMenuCommand("navigate", { route: "site" }) },
+        { label: "02 空间诊断", accelerator: "CmdOrCtrl+2", click: () => sendMenuCommand("navigate", { route: "diagnosis" }) },
+        { label: "03 博弈共识", accelerator: "CmdOrCtrl+3", click: () => sendMenuCommand("navigate", { route: "strategy" }) },
+        { label: "04 空间规划", accelerator: "CmdOrCtrl+4", click: () => sendMenuCommand("navigate", { route: "masterplan" }) },
+        { label: "05 地段生形", accelerator: "CmdOrCtrl+5", click: () => sendMenuCommand("navigate", { route: "studio" }) },
+        { label: "06 导则与交付", accelerator: "CmdOrCtrl+6", click: () => sendMenuCommand("navigate", { route: "delivery" }) },
         { type: "separator" },
-        {
-          label: "独立副屏弹出 sc-datav 全屏大屏",
-          accelerator: "CmdOrCtrl+Shift+D",
-          click: () => openDatavPopout(),
-        },
-        {
-          label: "展开 / 折叠 AI 规划副驾",
-          accelerator: "CmdOrCtrl+Shift+A",
-          click: () => sendMenuCommand("toggle-copilot"),
-        },
+        { label: "命令面板", accelerator: "CmdOrCtrl+K", click: () => sendMenuCommand("toggle-command") },
+        { label: "折叠侧栏", accelerator: "CmdOrCtrl+\\", click: () => sendMenuCommand("toggle-sidebar") },
+        { label: "折叠检查器", accelerator: "CmdOrCtrl+I", click: () => sendMenuCommand("toggle-inspector") },
+        { label: "AI 助手", accelerator: "CmdOrCtrl+/", click: () => sendMenuCommand("toggle-copilot") },
+        { label: "态势大屏", accelerator: "CmdOrCtrl+Shift+D", click: () => openDatavPopout() },
       ],
     },
     {
@@ -689,7 +675,7 @@ function buildNativeApplicationMenu() {
         { type: "separator" },
         { label: "重新加载界面", accelerator: "CmdOrCtrl+R", role: "reload" },
         { label: "切换全屏显示", accelerator: "F11", role: "togglefullscreen" },
-        { label: "缩放恢复默认", accelerator: "CmdOrCtrl+0", role: "resetZoom" },
+        { label: "缩放恢复默认", accelerator: "CmdOrCtrl+Alt+0", role: "resetZoom" },
       ],
     },
     {
@@ -710,7 +696,7 @@ function buildNativeApplicationMenu() {
         },
         { type: "separator" },
         {
-          label: "关于 UltimateDESIGN v7.1 Desktop Studio",
+          label: "关于 UltimateDESIGN v7.2 Desktop Studio",
           click: () => openHardwareDiagnosticsDialog(),
         },
       ],
@@ -839,7 +825,7 @@ async function createMainWindow(hasCustomProtocol) {
     minWidth: 1200,
     minHeight: 720,
     icon: resolveAppIcon(),
-    title: "UltimateDESIGN v7.1 Studio — 城市设计与微更新原生桌面工作站",
+    title: "UltimateDESIGN v7.2 Studio — 城市设计与微更新原生桌面工作站",
     backgroundColor: "#f5f5f7",
     show: true,
     webPreferences: {

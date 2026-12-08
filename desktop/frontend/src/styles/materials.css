@@ -1,0 +1,133 @@
+/* Floating Navigation & Toolbar Chrome ONLY (Never on content cards) */
+.apple-glass-regular {
+  background: rgba(255, 255, 255, 0.76);
+  backdrop-filter: saturate(185%) blur(24px);
+  -webkit-backdrop-filter: saturate(185%) blur(24px);
+  border: 0.5px solid var(--sep-hairline);
+  box-shadow:
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.9),
+    0 6px 24px rgba(0, 0, 0, 0.06),
+    0 1px 3px rgba(0, 0, 0, 0.04);
+}
+
+/* Over-Media Floating Capsules ONLY (Map / AIGC Canvas Controls) */
+.apple-glass-clear {
+  background: rgba(255, 255, 255, 0.64);
+  backdrop-filter: saturate(195%) blur(20px);
+  -webkit-backdrop-filter: saturate(195%) blur(20px);
+  border: 0.5px solid rgba(255, 255, 255, 0.72);
+  box-shadow:
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.92),
+    0 8px 28px rgba(0, 0, 0, 0.12);
+}
+
+/* Scroll Edge Softening: apply ONLY to inner scrollable lists (never wrap popovers) */
+.apple-scroll-edge {
+  mask-image: linear-gradient(to bottom, transparent 0px, black 14px, black calc(100% - 10px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0px, black 14px, black calc(100% - 10px), transparent 100%);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .apple-glass-regular,
+  .apple-glass-clear {
+    background: var(--surface-paper);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border: 1px solid var(--sep-strong);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+
+/* Quiet Apple Content Surfaces & Native Controls (macOS Cupertino Light) */
+@layer components {
+  .apple-surface-group {
+    background: var(--surface-paper);
+    border: 1px solid var(--sep-hairline);
+    border-radius: var(--radius-card);
+  }
+
+  .apple-inset-group {
+    background: var(--surface-canvas);
+    border: 1px solid var(--sep-hairline);
+    border-radius: 10px;
+  }
+
+  .apple-stat-tile {
+    background: var(--surface-canvas);
+    border: 1px solid var(--sep-hairline);
+    border-radius: 10px;
+    padding: 10px 12px;
+  }
+
+  .apple-field {
+    border: 1px solid var(--sep-strong);
+    background: var(--surface-paper);
+    border-radius: var(--radius-control);
+    color: var(--label-primary);
+    font-size: 13px;
+    padding: 6px 10px;
+    transition: border-color var(--dur-fast) var(--ease-apple), box-shadow var(--dur-fast) var(--ease-apple);
+  }
+
+  .apple-field:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: var(--focus-ring);
+  }
+
+  .apple-badge-neutral {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: var(--radius-pill);
+    background: var(--surface-secondary);
+    color: var(--label-secondary);
+    font-size: 11px;
+    font-weight: 500;
+  }
+
+  .apple-badge-accent {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: var(--radius-pill);
+    background: var(--accent-tint);
+    color: var(--accent);
+    font-size: 11px;
+    font-weight: 600;
+  }
+}
+
+/* Workbench content keeps emphasis on the action associated with the current panel. */
+:where([data-inspector-content], [data-studio-content]) :is(.ud-card, .ud-card-interactive) {
+  box-shadow: none;
+  backdrop-filter: none;
+}
+
+:where([data-inspector-content], [data-studio-content]) button:is(
+  [class~="bg-[#0071e3]"], [class~="bg-blue-600"], [class~="bg-emerald-600"]
+):not([data-primary-action="true"]) {
+  color: var(--label-primary);
+  background: var(--surface-secondary);
+  border: 1px solid var(--sep-hairline);
+  box-shadow: none;
+}
+
+:where([data-inspector-content], [data-studio-content]) button[data-primary-action="true"] {
+  background: var(--accent);
+  color: white;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+:where([data-inspector-content], [data-studio-content]) button[data-primary-action="true"]:hover:not(:disabled) {
+  background: var(--accent-hover);
+}

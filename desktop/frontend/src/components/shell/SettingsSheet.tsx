@@ -1,0 +1,1005 @@
+import React, { useEffect, useRef, useState } from "react";
+import {
+  AlertCircle,
+  Bot,
+  Check,
+  CheckCircle2,
+  Cpu,
+  ExternalLink,
+  GraduationCap,
+  Loader2,
+  RotateCcw,
+  ShieldCheck,
+  Sparkles,
+  Wallet,
+  X,
+  Zap,
+} from "lucide-react";
+import { AppleButton } from "../ui";
+import { apiGet, apiPost, apiPut } from "../../services/apiClient";
+import { useStudioStore } from "../../store/useStudioStore";
+import {
+extractUrlOrigin,trapFocusOnKeyDown
+} from "../../utils/metrics";
+import type {
+SystemSettingsPayload
+} from "../../types/api";
+const OFFICIAL_GOOGLE_GEMINI_URL = "https://generativelanguage.googleapis.com";
+const URBANDRAW_CLOUD_URL = "https://draw.239020.xyz";
+function normalizeUrlCompare(url?: string | null): string {
+  return String(url || "")
+    .trim()
+    .replace(/\/+$/, "")
+    .toLowerCase();
+}
+export function SettingsSheet() {
+  const { settingsOpen, setSettingsOpen, enginesHud, refreshSystemHud } = useStudioStore();
+  const settingsDialogRef = useRef<HTMLDivElement | null>(null);
+  const settingsOpenerRef = useRef<HTMLElement | null>(null);
+  const prevSettingsOpenRef = useRef(false);
+  const [settingsForm, setSettingsForm] = useState<SystemSettingsPayload>({
+    llm_provider: "deepseek",
+    llm_model: "deepseek-chat",
+    llm_base_url: "https://api.deepseek.com/chat/completions",
+    llm_api_key: "",
+    llm_api_key_masked: "",
+    image_provider: "auto",
+    gemini_api_key: "",
+    gemini_api_key_masked: "",
+    has_gemini_key: false,
+    gemini_base_url: OFFICIAL_GOOGLE_GEMINI_URL,
+    gemini_image_model: "gemini-nano-banana-2.1",
+    sd_api_url: "http://127.0.0.1:7860",
+    student_name: "",
+    student_id: "",
+    student_school: "",
+    student_major: "城乡规划",
+    course_name: "城市更新与城市设计课程作业",
+  });
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [testingLlm, setTestingLlm] = useState(false);
+  const [unlockFps, setUnlockFps] = useState(false);
+  const [deviceFeedback, setDeviceFeedback] = useState("");
+  useEffect(() => {
+    if (!settingsOpen) return;
+    void window.udDesktop?.getDesktopPreferences?.().then((prefs) => {
+      setUnlockFps(Boolean(prefs.unlockFps));
+    }).catch(() => {});
+  }, [settingsOpen]);
+
+  const testLlm = async () => {
+    setTestingLlm(true);
+    try {
+      const response = await apiPost<{ message: string }>("/api/v1/system/settings/test-llm", {
+        model: settingsForm.llm_model, base_url: settingsForm.llm_base_url, api_key: settingsForm.llm_api_key,
+      });
+      setSettingsFeedback(response.message);
+    } catch (cause) {
+      setSettingsFeedback("连接测试失败：" + String(cause));
+    } finally {
+      setTestingLlm(false);
+    }
+  };
+
+  const changeRefreshMode = async (next: boolean) => {
+    try {
+      const result = await window.udDesktop?.setDesktopPreferences?.({ unlockFps: next });
+      if (result) setUnlockFps(Boolean(result.unlockFps));
+      setDeviceFeedback(result?.requiresRestart ? "重启应用后生效" : "");
+    } catch (cause) {
+      setDeviceFeedback(String(cause));
+    }
+  };
+
+  const [settingsFeedback, setSettingsFeedback] = useState<string | null>(null);
+  const [savedGeminiOrigin, setSavedGeminiOrigin] = useState<string>(
+    extractUrlOrigin(OFFICIAL_GOOGLE_GEMINI_URL)
+  );
+  const [imageTesting, setImageTesting] = useState(false);
+  const [imageTestFeedback, setImageTestFeedback] = useState<{
+    ok: boolean;
+    message: string;
+    latencyMs?: number;
+    balanceYuan?: string;
+    model?: string;
+  } | null>(null);
+  useEffect(() => {
+    if (settingsOpen && !prevSettingsOpenRef.current) {
+      settingsOpenerRef.current = document.activeElement as HTMLElement | null;
+      const raf = window.requestAnimationFrame(() => {
+        settingsDialogRef.current?.focus();
+      });
+      prevSettingsOpenRef.current = true;
+      return () => window.cancelAnimationFrame(raf);
+    }
+    if (!settingsOpen && prevSettingsOpenRef.current) {
+      prevSettingsOpenRef.current = false;
+      const opener = settingsOpenerRef.current;
+      if (opener && typeof opener.focus === "function" && document.contains(opener)) {
+        opener.focus();
+      }
+      settingsOpenerRef.current = null;
+    }
+  }, [settingsOpen]);
+  useEffect(() => {
+    if (!settingsOpen) return;
+    setSettingsFeedback(null);
+    setImageTestFeedback(null);
+    apiGet<SystemSettingsPayload>("/api/v1/system/settings")
+      .then((res) => {
+        if (res && typeof res === "object") {
+          const loadedBaseUrl =
+            res.gemini_base_url || OFFICIAL_GOOGLE_GEMINI_URL;
+          setSavedGeminiOrigin(extractUrlOrigin(loadedBaseUrl));
+          setSettingsForm((prev) => ({
+            ...prev,
+            ...res,
+            llm_model: res.model || res.llm_model || prev.llm_model,
+            llm_base_url: res.base_url || res.llm_base_url || prev.llm_base_url,
+            llm_api_key: "",
+            llm_api_key_masked:
+              res.api_key_masked ?? res.llm_api_key_masked ?? "",
+            image_provider: res.image_provider || prev.image_provider || "auto",
+            gemini_api_key: "",
+            gemini_api_key_masked: res.gemini_api_key_masked ?? "",
+            has_gemini_key: Boolean(res.has_gemini_key),
+            gemini_base_url: loadedBaseUrl,
+            gemini_image_model:
+              res.gemini_image_model || prev.gemini_image_model || "gemini-nano-banana-2.1",
+            sd_api_url: res.sd_url || res.sd_api_url || prev.sd_api_url,
+            baidu_ak: "",
+            baidu_ak_masked: res.baidu_ak_masked ?? "",
+          }));
+        }
+      })
+      .catch(() => {
+        // Keep defaults
+      });
+  }, [settingsOpen]);
+  const normalizedGeminiUrl = normalizeUrlCompare(settingsForm.gemini_base_url);
+  const isUrbanDrawPresetActive =
+    normalizedGeminiUrl === normalizeUrlCompare(URBANDRAW_CLOUD_URL);
+  const isGoogleDefaultActive =
+    normalizedGeminiUrl === normalizeUrlCompare(OFFICIAL_GOOGLE_GEMINI_URL);
+  const currentGeminiOrigin = extractUrlOrigin(
+    settingsForm.gemini_base_url || OFFICIAL_GOOGLE_GEMINI_URL
+  );
+  const geminiHostChanged =
+    Boolean(savedGeminiOrigin) &&
+    Boolean(currentGeminiOrigin) &&
+    currentGeminiOrigin !== savedGeminiOrigin;
+  const geminiNeedsNewKeyForHost =
+    geminiHostChanged &&
+    Boolean(settingsForm.has_gemini_key || settingsForm.gemini_api_key_masked) &&
+    !settingsForm.gemini_api_key?.trim();
+  const handleTestImageConnection = async () => {
+    const providerMode = settingsForm.image_provider || "auto";
+    if (
+      (providerMode === "auto" || providerMode === "gemini") &&
+      geminiNeedsNewKeyForHost
+    ) {
+      setImageTestFeedback({
+        ok: false,
+        message: "接口地址已变更。请先填入新站点的密钥，再测试连接。",
+      });
+      return;
+    }
+
+    setImageTesting(true);
+    setImageTestFeedback(null);
+    try {
+      const res = await apiPost<any>("/api/v1/system/settings/test-image", {
+        image_provider: providerMode,
+        gemini_api_key: settingsForm.gemini_api_key?.trim() || undefined,
+        gemini_base_url:
+          settingsForm.gemini_base_url?.trim() || OFFICIAL_GOOGLE_GEMINI_URL,
+        gemini_image_model:
+          settingsForm.gemini_image_model || "gemini-nano-banana-2.1",
+        sd_url: settingsForm.sd_api_url || "http://127.0.0.1:7860",
+      });
+      const rawBalance =
+        res?.balance_yuan !== undefined &&
+        res?.balance_yuan !== null &&
+        String(res.balance_yuan).trim() !== ""
+          ? String(res.balance_yuan).trim()
+          : undefined;
+      const rawLatency =
+        typeof res?.latency_ms === "number" && res.latency_ms > 0
+          ? Math.round(res.latency_ms)
+          : undefined;
+
+      setImageTestFeedback({
+        ok: Boolean(res?.ok),
+        message: String(
+          res?.message || (res?.ok ? "生图接口连接正常" : "未能连通生图服务")
+        ),
+        latencyMs: rawLatency,
+        balanceYuan: rawBalance,
+        model: res?.model ? String(res.model) : undefined,
+      });
+    } catch (err: any) {
+      setImageTestFeedback({
+        ok: false,
+        message: `测试失败：${err?.message || String(err)}`,
+      });
+    } finally {
+      setImageTesting(false);
+    }
+  };
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSettingsSaving(true);
+    setSettingsFeedback(null);
+    try {
+      const payload: Record<string, any> = {
+        llm_provider: settingsForm.llm_provider,
+        model: settingsForm.llm_model,
+        llm_model: settingsForm.llm_model,
+        base_url: settingsForm.llm_base_url,
+        llm_base_url: settingsForm.llm_base_url,
+        image_provider: settingsForm.image_provider || "auto",
+        gemini_base_url:
+          settingsForm.gemini_base_url?.trim() || OFFICIAL_GOOGLE_GEMINI_URL,
+        gemini_image_model:
+          settingsForm.gemini_image_model || "gemini-nano-banana-2.1",
+        sd_url: settingsForm.sd_api_url,
+        sd_api_url: settingsForm.sd_api_url,
+      };
+      if (settingsForm.llm_api_key && settingsForm.llm_api_key.trim()) {
+        payload.api_key = settingsForm.llm_api_key.trim();
+        payload.llm_api_key = settingsForm.llm_api_key.trim();
+      }
+      if (settingsForm.gemini_api_key && settingsForm.gemini_api_key.trim()) {
+        payload.gemini_api_key = settingsForm.gemini_api_key.trim();
+      }
+      if (settingsForm.baidu_ak && settingsForm.baidu_ak.trim()) {
+        payload.baidu_ak = settingsForm.baidu_ak.trim();
+      }
+      payload.student_name = settingsForm.student_name || "";
+      payload.student_id = settingsForm.student_id || "";
+      payload.student_school = settingsForm.student_school || "";
+      payload.student_major = settingsForm.student_major || "城乡规划";
+      payload.course_name =
+        settingsForm.course_name || "城市更新与城市设计课程作业";
+      const saved = await apiPut<any>("/api/v1/system/settings", payload);
+      await refreshSystemHud();
+      const persistedGeminiUrl =
+        saved?.gemini_base_url ||
+        settingsForm.gemini_base_url?.trim() ||
+        OFFICIAL_GOOGLE_GEMINI_URL;
+      setSavedGeminiOrigin(extractUrlOrigin(persistedGeminiUrl));
+      setSettingsFeedback(
+        geminiNeedsNewKeyForHost
+          ? "已保存新接口地址并清除旧站点密钥。请填入新密钥以启用云端生图。"
+          : "设置已保存并立即生效。"
+      );
+      setSettingsForm((prev) => ({
+        ...prev,
+        llm_api_key: "",
+        gemini_api_key: "",
+        baidu_ak: "",
+        llm_api_key_masked:
+          saved?.api_key_masked ?? prev.llm_api_key_masked ?? "",
+        gemini_api_key_masked: saved?.gemini_api_key_masked ?? "",
+        gemini_base_url: persistedGeminiUrl,
+        has_gemini_key: Boolean(saved?.has_gemini_key),
+        baidu_ak_masked: saved?.baidu_ak_masked ?? prev.baidu_ak_masked ?? "",
+      }));
+    } catch (err: any) {
+      setSettingsFeedback(`保存失败：${err.message || String(err)}`);
+    } finally {
+      setSettingsSaving(false);
+    }
+  };
+  if (!settingsOpen) return null;
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="模型与生图设置"
+      onClick={() => setSettingsOpen(false)}
+      onKeyDown={(e) => trapFocusOnKeyDown(e, settingsDialogRef.current)}
+      className="ud-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4"
+    >
+      <div
+        ref={settingsDialogRef}
+        tabIndex={-1}
+        onClick={(e) => e.stopPropagation()}
+        className="ud-modal-panel flex max-h-[88vh] w-full max-w-[624px] flex-col overflow-hidden rounded-[var(--radius-sheet)] border border-[var(--separator)] bg-[var(--surface-paper)] outline-none"
+      >
+        {/* Sticky Modal Header */}
+        <header className="flex shrink-0 items-center justify-between border-b border-[var(--separator)] bg-[var(--surface-paper)] px-6 pb-3.5 pt-5">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-[10px] bg-[var(--accent-tint)] text-[var(--accent)]">
+              <Cpu className="h-5 w-5" />
+            </div>
+            <div>
+              <h2 className="text-[16px] font-semibold tracking-[-0.015em] text-[var(--label-primary)]">
+                模型与生图设置
+              </h2>
+              <p className="text-[12px] text-[var(--label-secondary)]">
+                密钥仅保存在本机。不填密钥也可离线运行核心功能。
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <kbd className="hidden rounded-md border border-[var(--separator)] bg-[var(--surface-secondary)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--label-secondary)] sm:inline-block">
+              Esc
+            </kbd>
+            <button
+              type="button"
+              aria-label="关闭设置"
+              onClick={() => setSettingsOpen(false)}
+              className="rounded-lg p-1.5 text-[var(--label-secondary)] hover:bg-[var(--surface-secondary)] hover:text-[var(--label-primary)]"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
+        </header>
+
+        <form
+          onSubmit={handleSaveSettings}
+          className="flex min-h-0 flex-1 flex-col overflow-hidden"
+        >
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-4">
+            {/* Local Engines & Desktop Diagnostics */}
+            <section className="space-y-2.5">
+              <div className="grid grid-cols-3 gap-2.5">
+                <div className="apple-stat-tile">
+                  <div className="text-[11px] text-[var(--label-secondary)]">空间数据库</div>
+                  <div
+                    className="mt-0.5 flex items-center gap-1 text-[12px] font-semibold ud-tabular"
+                    style={{ color: "var(--status-ok)" }}
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">
+                      {enginesHud?.duckdb_version || "本地引擎就绪"}
+                    </span>
+                  </div>
+                </div>
+                <div className="apple-stat-tile">
+                  <div className="text-[11px] text-[var(--label-secondary)]">路网分析</div>
+                  <div
+                    className="mt-0.5 text-[12px] font-semibold"
+                    style={{ color: "var(--status-ok)" }}
+                  >
+                    离线并行就绪
+                  </div>
+                </div>
+                <div className="apple-stat-tile">
+                  <div className="text-[11px] text-[var(--label-secondary)]">规划规范库</div>
+                  <div className="mt-0.5 text-[12px] font-semibold text-[var(--accent)]">
+                    跨项目只读共享
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                <AppleButton
+                  variant="bordered"
+                  size="sm"
+                  onClick={() => void testLlm()}
+                  disabled={testingLlm}
+                >
+                  {testingLlm ? "正在测试…" : "测试对话模型"}
+                </AppleButton>
+                {window.udDesktop?.openHardwareDiagnostics && (
+                  <AppleButton
+                    variant="bordered"
+                    size="sm"
+                    onClick={() => void window.udDesktop?.openHardwareDiagnostics?.()}
+                  >
+                    硬件加速诊断
+                  </AppleButton>
+                )}
+                {window.udDesktop?.setDesktopPreferences && (
+                  <label className="ml-1 flex cursor-pointer select-none items-center gap-1.5 text-[12px] text-[var(--label-secondary)]">
+                    <input
+                      type="checkbox"
+                      checked={unlockFps}
+                      onChange={(event) => void changeRefreshMode(event.target.checked)}
+                      className="accent-[var(--accent)]"
+                    />
+                    <span>解除垂直同步帧率上限</span>
+                  </label>
+                )}
+                {deviceFeedback && (
+                  <span role="status" className="text-[11.5px] text-[var(--label-secondary)]">
+                    {deviceFeedback}
+                  </span>
+                )}
+              </div>
+            </section>
+
+            {/* Group 1: LLM Reasoning Engine */}
+            <section className="apple-inset-group space-y-3 p-4">
+              <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--label-primary)]">
+                <Bot className="h-4 w-4 text-[var(--accent)]" />
+                <span>对话与文本推演模型</span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1 block text-[11.5px] font-medium text-[var(--label-secondary)]">
+                    模型服务商
+                  </label>
+                  <select
+                    data-testid="settings-llm-provider"
+                    value={settingsForm.llm_provider || "deepseek"}
+                    onChange={(e) => {
+                      const nextProvider = e.target.value;
+                      setSettingsForm((s) => {
+                        if (nextProvider === "ollama") {
+                          return {
+                            ...s,
+                            llm_provider: nextProvider,
+                            llm_base_url:
+                              "http://127.0.0.1:11434/v1/chat/completions",
+                            llm_model:
+                              !s.llm_model || s.llm_model.startsWith("deepseek")
+                                ? "qwen2.5:7b"
+                                : s.llm_model,
+                          };
+                        }
+                        if (nextProvider === "deepseek") {
+                          return {
+                            ...s,
+                            llm_provider: nextProvider,
+                            llm_base_url:
+                              "https://api.deepseek.com/chat/completions",
+                            llm_model:
+                              !s.llm_model || s.llm_model.includes(":")
+                                ? "deepseek-chat"
+                                : s.llm_model,
+                          };
+                        }
+                        if (nextProvider === "qwen") {
+                          return {
+                            ...s,
+                            llm_provider: nextProvider,
+                            llm_base_url:
+                              "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+                            llm_model: "qwen-plus",
+                          };
+                        }
+                        return { ...s, llm_provider: nextProvider };
+                      });
+                    }}
+                    className="apple-field w-full"
+                  >
+                    <option value="deepseek">DeepSeek</option>
+                    <option value="openai">OpenAI 或兼容接口</option>
+                    <option value="qwen">通义千问 DashScope</option>
+                    <option value="ollama">本地 Ollama（离线）</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11.5px] font-medium text-[var(--label-secondary)]">
+                    模型名称
+                  </label>
+                  <input
+                    type="text"
+                    value={settingsForm.llm_model || ""}
+                    onChange={(e) =>
+                      setSettingsForm((s) => ({
+                        ...s,
+                        llm_model: e.target.value,
+                      }))
+                    }
+                    placeholder="deepseek-chat"
+                    className="apple-field w-full"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[11.5px] font-medium text-[var(--label-secondary)]">
+                  接口地址
+                </label>
+                <input
+                  type="text"
+                  value={settingsForm.llm_base_url || ""}
+                  onChange={(e) =>
+                    setSettingsForm((s) => ({
+                      ...s,
+                      llm_base_url: e.target.value,
+                    }))
+                  }
+                  placeholder="https://api.deepseek.com/chat/completions"
+                  className="apple-field w-full font-mono text-[12px]"
+                />
+              </div>
+
+              <div>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label className="block text-[11.5px] font-medium text-[var(--label-secondary)]">
+                    API 密钥
+                    {settingsForm.llm_api_key_masked && (
+                      <span
+                        className="ml-1.5 font-normal"
+                        style={{ color: "var(--status-ok)" }}
+                      >
+                        已保存 {settingsForm.llm_api_key_masked}
+                      </span>
+                    )}
+                  </label>
+                  <a
+                    href={
+                      settingsForm.llm_provider === "ollama"
+                        ? "https://ollama.com/download"
+                        : "https://platform.deepseek.com/api_keys"
+                    }
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] hover:underline"
+                  >
+                    <span>
+                      {settingsForm.llm_provider === "ollama"
+                        ? "下载 Ollama"
+                        : "获取密钥"}
+                    </span>
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                </div>
+                <input
+                  type="password"
+                  value={settingsForm.llm_api_key || ""}
+                  onChange={(e) =>
+                    setSettingsForm((s) => ({
+                      ...s,
+                      llm_api_key: e.target.value,
+                    }))
+                  }
+                  placeholder="输入新密钥以更新，留空保持当前配置"
+                  className="apple-field w-full"
+                />
+              </div>
+            </section>
+
+            {/* Group 2: AI Image Generation Engine with 1-Click UrbanDraw Preset */}
+            <section className="apple-inset-group space-y-3 p-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--label-primary)]">
+                  <Sparkles className="h-4 w-4 text-[var(--accent)]" />
+                  <span>AI 效果图生图接口</span>
+                </div>
+                <AppleButton
+                  variant="tinted"
+                  size="sm"
+                  data-testid="test-image-conn-btn"
+                  onClick={handleTestImageConnection}
+                  disabled={imageTesting}
+                >
+                  {imageTesting ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Zap className="h-3.5 w-3.5" />
+                  )}
+                  <span>测试连接</span>
+                </AppleButton>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[11.5px] font-medium text-[var(--label-secondary)]">
+                  生图引擎
+                </label>
+                <select
+                  data-testid="settings-image-provider"
+                  value={settingsForm.image_provider || "auto"}
+                  onChange={(e) =>
+                    setSettingsForm((s) => ({
+                      ...s,
+                      image_provider: e.target.value,
+                    }))
+                  }
+                  className="apple-field w-full"
+                >
+                  <option value="auto">
+                    自动选择（优先云端生图，未配置时使用本地或离线预览）
+                  </option>
+                  <option value="gemini">
+                    云端生图（UrbanDraw / Gemini，无需独显）
+                  </option>
+                  <option value="sd_webui">
+                    本地 Stable Diffusion WebUI（需运行于 7860 端口）
+                  </option>
+                  <option value="offline">仅离线预览（无网络演示）</option>
+                </select>
+              </div>
+
+              {(settingsForm.image_provider === "auto" ||
+                settingsForm.image_provider === "gemini" ||
+                !settingsForm.image_provider) && (
+                <>
+                  <div>
+                    <div className="mb-1 flex flex-wrap items-center justify-between gap-1">
+                      <label className="block text-[11.5px] font-medium text-[var(--label-secondary)]">
+                        生图 API 密钥
+                        {settingsForm.gemini_api_key_masked && (
+                          <span
+                            className="ml-1.5 font-normal"
+                            style={{ color: "var(--status-ok)" }}
+                          >
+                            已保存 {settingsForm.gemini_api_key_masked}
+                          </span>
+                        )}
+                      </label>
+                      <div className="flex items-center gap-2.5">
+                        <a
+                          href={URBANDRAW_CLOUD_URL}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] hover:underline"
+                        >
+                          <span>获取 UrbanDraw 密钥</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                        <a
+                          href="https://aistudio.google.com/apikey"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-[11px] text-[var(--label-secondary)] hover:text-[var(--accent)] hover:underline"
+                        >
+                          <span>Google AI Studio</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      </div>
+                    </div>
+                    <input
+                      type="password"
+                      data-testid="settings-gemini-key"
+                      value={settingsForm.gemini_api_key || ""}
+                      onChange={(e) =>
+                        setSettingsForm((s) => ({
+                          ...s,
+                          gemini_api_key: e.target.value,
+                        }))
+                      }
+                      placeholder="粘贴 ud_live_... 或 AIzaSy...，留空保持当前配置"
+                      className="apple-field w-full"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <label className="block text-[11.5px] font-medium text-[var(--label-secondary)]">
+                        接口地址
+                      </label>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid="preset-urbandraw-url-btn"
+                          onClick={() => {
+                            setSettingsForm((s) => ({
+                              ...s,
+                              image_provider:
+                                s.image_provider === "offline"
+                                  ? "auto"
+                                  : s.image_provider,
+                              gemini_base_url: URBANDRAW_CLOUD_URL,
+                            }));
+                            setImageTestFeedback(null);
+                          }}
+                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                            isUrbanDrawPresetActive
+                              ? "border-[var(--accent)] bg-[var(--accent-tint)] text-[var(--accent)]"
+                              : "border-[var(--separator-opaque)] bg-white text-[var(--label-primary)] hover:bg-[var(--surface-secondary)]"
+                          }`}
+                          title="填入 https://draw.239020.xyz"
+                        >
+                          {isUrbanDrawPresetActive ? (
+                            <Check className="h-3 w-3" />
+                          ) : (
+                            <Sparkles className="h-3 w-3 text-[var(--accent)]" />
+                          )}
+                          <span>填入 draw.239020.xyz</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          data-testid="preset-google-url-btn"
+                          onClick={() => {
+                            setSettingsForm((s) => ({
+                              ...s,
+                              gemini_base_url: OFFICIAL_GOOGLE_GEMINI_URL,
+                            }));
+                            setImageTestFeedback(null);
+                          }}
+                          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                            isGoogleDefaultActive
+                              ? "border-[var(--label-primary)] bg-[var(--label-primary)] text-white"
+                              : "border-[var(--separator-opaque)] bg-white text-[var(--label-secondary)] hover:bg-[var(--surface-secondary)]"
+                          }`}
+                          title="恢复 Google 官方地址"
+                        >
+                          <RotateCcw className="h-2.5 w-2.5" />
+                          <span>Google 默认</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <input
+                      type="text"
+                      data-testid="settings-gemini-base-url"
+                      value={settingsForm.gemini_base_url ?? ""}
+                      onChange={(e) => {
+                        setSettingsForm((s) => ({
+                          ...s,
+                          gemini_base_url: e.target.value,
+                        }));
+                        setImageTestFeedback(null);
+                      }}
+                      placeholder={OFFICIAL_GOOGLE_GEMINI_URL}
+                      className="apple-field w-full font-mono text-[12px]"
+                    />
+                    {geminiNeedsNewKeyForHost && (
+                      <div
+                        data-testid="gemini-host-change-warning"
+                        className="rounded-[8px] border px-2.5 py-2 text-[11.5px] leading-[1.5]"
+                        style={{
+                          background: "var(--status-warn-tint)",
+                          borderColor: "rgba(178, 80, 0, 0.22)",
+                          color: "var(--status-warn)",
+                        }}
+                      >
+                        接口地址已更换。请输入新站点的密钥后再测试；若留空保存，将清除原站点密钥。
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-[11.5px] font-medium text-[var(--label-secondary)]">
+                      默认画质模型
+                    </label>
+                    <select
+                      data-testid="settings-gemini-model"
+                      value={
+                        settingsForm.gemini_image_model ||
+                        "gemini-nano-banana-2.1"
+                      }
+                      onChange={(e) =>
+                        setSettingsForm((s) => ({
+                          ...s,
+                          gemini_image_model: e.target.value,
+                        }))
+                      }
+                      className="apple-field w-full"
+                    >
+                      <option value="gemini-nano-banana-2.1">
+                        Nano Banana 2.1（推荐，速度快且宽幅稳定）
+                      </option>
+                      <option value="gemini-3-pro-image">
+                        Nano Banana Pro（立面细节与中文字体更清晰）
+                      </option>
+                    </select>
+                  </div>
+                </>
+              )}
+
+              {/* Connection Test Feedback */}
+              {imageTestFeedback && (
+                <div
+                  data-testid="image-test-feedback"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border px-3 py-2 text-[12px]"
+                  style={
+                    imageTestFeedback.ok
+                      ? {
+                          background: "var(--status-ok-tint)",
+                          borderColor: "rgba(36, 138, 61, 0.22)",
+                          color: "var(--status-ok)",
+                        }
+                      : {
+                          background: "var(--status-warn-tint)",
+                          borderColor: "rgba(178, 80, 0, 0.22)",
+                          color: "var(--status-warn)",
+                        }
+                  }
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5 font-medium">
+                    {imageTestFeedback.ok ? (
+                      <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    ) : (
+                      <AlertCircle className="h-4 w-4 shrink-0" />
+                    )}
+                    <span className="break-words">
+                      {imageTestFeedback.message}
+                    </span>
+                  </div>
+
+                  {(typeof imageTestFeedback.latencyMs === "number" ||
+                    Boolean(imageTestFeedback.balanceYuan)) && (
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {imageTestFeedback.balanceYuan && (
+                        <span className="apple-badge-neutral ud-tabular bg-white text-[var(--label-primary)]">
+                          <Wallet className="h-3 w-3" />
+                          <span>余额 ¥{imageTestFeedback.balanceYuan}</span>
+                        </span>
+                      )}
+                      {typeof imageTestFeedback.latencyMs === "number" &&
+                        imageTestFeedback.latencyMs > 0 && (
+                          <span className="apple-badge-neutral ud-tabular bg-white text-[var(--label-primary)]">
+                            <Zap className="h-3 w-3 text-[var(--accent)]" />
+                            <span>{imageTestFeedback.latencyMs} ms</span>
+                          </span>
+                        )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <details className="pt-0.5 text-[11.5px] text-[var(--label-secondary)]">
+                <summary className="cursor-pointer select-none font-medium text-[var(--label-primary)]">
+                  本地 Stable Diffusion WebUI 端口（可选）
+                </summary>
+                <div className="mt-2">
+                  <input
+                    type="text"
+                    aria-label="本地 Stable Diffusion WebUI 地址"
+                    value={settingsForm.sd_api_url || ""}
+                    onChange={(e) =>
+                      setSettingsForm((s) => ({
+                        ...s,
+                        sd_api_url: e.target.value,
+                      }))
+                    }
+                    placeholder="http://127.0.0.1:7860"
+                    className="apple-field w-full font-mono text-[12px]"
+                  />
+                </div>
+              </details>
+            </section>
+
+            {/* Group 3: Streetview AK & Titleblock */}
+            <section className="apple-inset-group space-y-3 p-4">
+              <div>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label className="block text-[11.5px] font-medium text-[var(--label-secondary)]">
+                    百度街景服务端密钥（可选）
+                    {settingsForm.baidu_ak_masked && (
+                      <span
+                        className="ml-1.5 font-normal"
+                        style={{ color: "var(--status-ok)" }}
+                      >
+                        已保存 {settingsForm.baidu_ak_masked}
+                      </span>
+                    )}
+                  </label>
+                  <a
+                    href="https://lbsyun.baidu.com/apiconsole/key"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] hover:underline"
+                  >
+                    <span>申请密钥</span>
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                </div>
+                <input
+                  type="password"
+                  value={settingsForm.baidu_ak || ""}
+                  onChange={(e) =>
+                    setSettingsForm((s) => ({ ...s, baidu_ak: e.target.value }))
+                  }
+                  placeholder="用于在线抓取街景照片，无密钥可使用本地照片目录"
+                  className="apple-field w-full"
+                />
+              </div>
+
+              <div className="space-y-2 border-t border-[var(--separator)] pt-3">
+                <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--label-primary)]">
+                  <GraduationCap className="h-4 w-4 text-[var(--accent)]" />
+                  <span>成果图签署名</span>
+                </div>
+                <p className="text-[11.5px] text-[var(--label-secondary)]">
+                  导出 A3 图册和 Word 说明书时自动印制在图签与封面。
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={settingsForm.student_name || ""}
+                    onChange={(e) =>
+                      setSettingsForm((s) => ({
+                        ...s,
+                        student_name: e.target.value,
+                      }))
+                    }
+                    placeholder="姓名"
+                    className="apple-field"
+                  />
+                  <input
+                    type="text"
+                    value={settingsForm.student_id || ""}
+                    onChange={(e) =>
+                      setSettingsForm((s) => ({
+                        ...s,
+                        student_id: e.target.value,
+                      }))
+                    }
+                    placeholder="学号或组号"
+                    className="apple-field"
+                  />
+                  <input
+                    type="text"
+                    value={settingsForm.student_school || ""}
+                    onChange={(e) =>
+                      setSettingsForm((s) => ({
+                        ...s,
+                        student_school: e.target.value,
+                      }))
+                    }
+                    placeholder="院校院系"
+                    className="apple-field"
+                  />
+                  <input
+                    type="text"
+                    value={settingsForm.course_name || ""}
+                    onChange={(e) =>
+                      setSettingsForm((s) => ({
+                        ...s,
+                        course_name: e.target.value,
+                      }))
+                    }
+                    placeholder="课程名称"
+                    className="apple-field"
+                  />
+                </div>
+              </div>
+            </section>
+          </div>
+
+          {/* Sticky Footer */}
+          <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-[var(--separator)] bg-[var(--surface-canvas)] px-6 py-3.5">
+            <div className="min-w-0 flex-1">
+              {settingsFeedback ? (
+                <div
+                  title={settingsFeedback}
+                  className="line-clamp-2 rounded-[8px] border px-2.5 py-1.5 text-[11.5px] font-medium"
+                  style={
+                    settingsFeedback.startsWith("保存失败") ||
+                    settingsFeedback.startsWith("连接测试失败")
+                      ? {
+                          background: "var(--status-err-tint)",
+                          borderColor: "rgba(215, 0, 21, 0.22)",
+                          color: "var(--status-err)",
+                        }
+                      : {
+                          background: "var(--accent-tint)",
+                          borderColor: "rgba(0, 113, 227, 0.2)",
+                          color: "var(--accent)",
+                        }
+                  }
+                >
+                  {settingsFeedback}
+                </div>
+              ) : (
+                <div className="truncate text-[11.5px] text-[var(--label-secondary)]">
+                  配置保存在 ~/.ultimatedesign/config.json
+                </div>
+              )}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-2">
+              <AppleButton
+                variant="bordered"
+                onClick={() => setSettingsOpen(false)}
+              >
+                关闭
+              </AppleButton>
+              <AppleButton
+                type="submit"
+                variant="prominent"
+                data-testid="settings-save-btn"
+                disabled={settingsSaving}
+              >
+                {settingsSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>保存配置</span>
+              </AppleButton>
+            </div>
+          </footer>
+        </form>
+      </div>
+    </div>
+  );
+}

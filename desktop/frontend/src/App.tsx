@@ -1,195 +1,119 @@
-import React, { Suspense, lazy, useEffect, useState } from "react";
-import { AppShell } from "./components/AppShell";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { DesertRingIntro } from "./components/intro/DesertRingIntro";
-import { ensureRuntimeInitialized } from "./services/apiClient";
+import { WorkbenchShell } from "./components/shell/WorkbenchShell";
+import { ensureRuntimeInitialized, openDatavPopout } from "./services/apiClient";
+import { resolveStudioHash, STUDIOS } from "./store/studioRegistry";
 import { useStudioStore } from "./store/useStudioStore";
+import type { StudioDestination } from "./store/studioRegistry";
 
-const HomeView = lazy(() => import("./views/HomeView"));
-const Workbench01View = lazy(() => import("./views/Workbench01View"));
-const Workbench02View = lazy(() => import("./views/Workbench02View"));
-const Workbench03View = lazy(() => import("./views/Workbench03View"));
 const DatavPopoutView = lazy(() => import("./views/DatavPopoutView"));
 
-const RouteFallback: React.FC = () => (
-  <div className="p-6 max-w-[1440px] mx-auto space-y-4">
-    <div className="h-14 rounded-2xl ud-shimmer" />
-    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-      <div className="h-56 rounded-2xl ud-shimmer" />
-      <div className="h-56 rounded-2xl ud-shimmer" />
-      <div className="h-56 rounded-2xl ud-shimmer" />
-    </div>
-  </div>
-);
+const isTyping = (target: EventTarget | null) => target instanceof HTMLElement &&
+  Boolean(target.closest("input:not([data-ud-command-input]), textarea, select, [contenteditable='true']"));
 
-function isTypingInInput(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.dataset.udCommandInput === "true") return false;
-  const tag = target.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-    return true;
-  }
-  return Boolean(target.isContentEditable || target.closest("[contenteditable='true']"));
-}
-
-export const App: React.FC = () => {
-  const {
-    activeRoute,
-    introVisible,
-    setActiveRoute,
-    setCopilotOpen,
-    setSettingsOpen,
-    refreshSystemHud,
-    refreshFusedPlots,
-    refreshJobs,
-  } = useStudioStore();
-
-  const [stageSwitcherOpen, setStageSwitcherOpen] = useState(false);
+export function App() {
+  const [commandOpen, setCommandOpen] = useState(false);
+  const [inPopout, setInPopout] = useState(() => resolveStudioHash(window.location.hash)?.studio === "datav-popout");
+  const studio = useStudioStore((state) => state.activeStudio);
+  const introVisible = useStudioStore((state) => state.introVisible);
+  const previous = useRef<StudioDestination>({ studio: "overview" });
 
   useEffect(() => {
-    const syncRouteFromHash = () => {
-      const hash = window.location.hash || "";
-      if (hash.includes("openSettings=1")) {
-        setSettingsOpen(true);
-      }
-      if (hash.startsWith("#/datav-popout")) {
-        setActiveRoute("datav-popout", "datav");
-      } else if (hash.startsWith("#/wb1")) {
-        setActiveRoute("wb1");
-      } else if (hash.startsWith("#/wb2")) {
-        setActiveRoute("wb2");
-      } else if (hash.startsWith("#/wb3")) {
-        setActiveRoute("wb3");
-      } else if (hash.startsWith("#/home")) {
-        setActiveRoute("home");
-      }
+    const store = useStudioStore.getState();
+    const applyHash = () => {
+      const hash = window.location.hash;
+      const destination = resolveStudioHash(hash);
+      setInPopout(destination?.studio === "datav-popout");
+      if (destination) store.navigateToStudio(destination.studio, destination.tab);
+      if (hash.includes("openSettings=1")) store.setSettingsOpen(true);
     };
-
-    syncRouteFromHash();
-    window.addEventListener("hashchange", syncRouteFromHash);
-
-    const unsubscribeMenu = window.udDesktop?.onMenuCommand?.((cmd) => {
-      if (cmd.command === "navigate" && cmd.route) {
-        setActiveRoute(cmd.route, cmd.subTab as any);
-      } else if (cmd.command === "toggle-copilot") {
-        setCopilotOpen(!useStudioStore.getState().copilotOpen);
-      } else if (cmd.command === "open-settings") {
-        setSettingsOpen(true);
+    applyHash();
+    window.addEventListener("hashchange", applyHash);
+    const unsubscribeMenu = window.udDesktop?.onMenuCommand?.((event) => {
+      const state = useStudioStore.getState();
+      if (event.command === "navigate" && event.route) {
+        const found = resolveStudioHash("#/" + event.route + (event.subTab ? "/" + event.subTab : ""));
+        if (found) state.navigateToStudio(found.studio, found.tab);
+      } else if (event.command === "toggle-command") {
+        setCommandOpen((open) => !open);
+      } else if (event.command === "toggle-sidebar") {
+        state.setSidebarCollapsed(!state.sidebarCollapsed);
+      } else if (event.command === "toggle-inspector") {
+        state.setInspectorOpen(!state.inspectorOpen);
+      } else if (event.command === "toggle-copilot") {
+        state.setCopilotOpen(!state.copilotOpen);
+      } else if (event.command === "open-settings") {
+        state.setSettingsOpen(true);
       }
     });
-
-    (async () => {
-      await ensureRuntimeInitialized();
-      await Promise.allSettled([
-        refreshSystemHud(),
-        refreshFusedPlots(),
-        refreshJobs(),
-      ]);
-    })();
-
+    void ensureRuntimeInitialized().then(() => Promise.allSettled([
+      store.refreshSystemHud(), store.refreshFusedPlots(), store.refreshJobs(),
+    ]));
+    const poll = window.setInterval(() => void store.refreshJobs(), 3500);
     return () => {
-      window.removeEventListener("hashchange", syncRouteFromHash);
+      window.clearInterval(poll);
+      window.removeEventListener("hashchange", applyHash);
       unsubscribeMenu?.();
     };
-  }, [setActiveRoute, setCopilotOpen, setSettingsOpen, refreshSystemHud, refreshFusedPlots, refreshJobs]);
+  }, []);
 
-  // Global keyboard shortcuts & cross-view stage switcher event bridge
   useEffect(() => {
-    const handleToggleEvent = () => {
-      setStageSwitcherOpen((prev) => !prev);
-    };
+    const state = useStudioStore.getState();
+    if (studio !== "datav-popout") {
+      previous.current = { studio, tab: state.activeInspectorTab };
+    } else if (!inPopout) {
+      void openDatavPopout(state.activeProjectId);
+      state.navigateToStudio(previous.current.studio, previous.current.tab);
+    }
+  }, [studio, inPopout]);
 
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
-      if (useStudioStore.getState().introVisible) return;
-
-      if (e.key === "Escape") {
-        const popoversEvent = new CustomEvent("ud:close-shell-popovers", {
-          cancelable: true,
-        });
-        const notConsumed = window.dispatchEvent(popoversEvent);
-        if (!notConsumed) {
-          e.preventDefault();
-          return;
-        }
-
-        const state = useStudioStore.getState();
-        if (state.settingsOpen) {
-          e.preventDefault();
-          setSettingsOpen(false);
-          return;
-        }
-
-        // Respect any view-level dialog/lightbox before closing the Copilot drawer
-        if (document.querySelector("[data-ud-view-modal='true']")) {
-          return;
-        }
-
-        if (state.copilotOpen) {
-          e.preventDefault();
-          setCopilotOpen(false);
-        }
+  useEffect(() => {
+    const toggleCommand = () => setCommandOpen((open) => !open);
+    const onKeyDown = (event: KeyboardEvent) => {
+      const state = useStudioStore.getState();
+      if (event.defaultPrevented || state.introVisible || inPopout) return;
+      if (event.key === "Escape") {
+        if (state.tourActive) state.finishTour(true);
+        else if (state.guideOpen) state.setGuideOpen(false);
+        else if (state.settingsOpen) state.setSettingsOpen(false);
+        else if (document.querySelector("[data-ud-view-modal='true']")) return;
+        else if (state.copilotOpen) state.setCopilotOpen(false);
         return;
       }
-
-      if (isTypingInInput(e.target)) {
+      if (event.key === "F1" && !isTyping(event.target)) {
+        event.preventDefault();
+        state.setGuideOpen(!state.guideOpen);
         return;
       }
-
-      const mod = e.ctrlKey || e.metaKey;
-      if (!mod || e.altKey || e.shiftKey) return;
-
-      const keyLower = e.key.toLowerCase();
-      if (keyLower === "k") {
-        e.preventDefault();
-        setStageSwitcherOpen((prev) => !prev);
-      } else if (e.key === ",") {
-        e.preventDefault();
-        setStageSwitcherOpen(false);
-        setSettingsOpen(true);
-      } else if (e.key === "/") {
-        e.preventDefault();
-        setCopilotOpen(!useStudioStore.getState().copilotOpen);
-      }
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || isTyping(event.target)) return;
+      const key = event.key.toLowerCase();
+      if (event.shiftKey && key === "d") void openDatavPopout(state.activeProjectId);
+      else if (event.shiftKey) return;
+      else if (/^[0-6]$/.test(key)) state.navigateToStudio(key === "0" ? "overview" : STUDIOS[Number(key) - 1].id);
+      else if (key === "k") toggleCommand();
+      else if (key === "\\") state.setSidebarCollapsed(!state.sidebarCollapsed);
+      else if (key === "i") state.setInspectorOpen(!state.inspectorOpen);
+      else if (key === "/") state.setCopilotOpen(!state.copilotOpen);
+      else if (key === ",") { setCommandOpen(false); state.setSettingsOpen(true); }
+      else if (key === "o") state.navigateToStudio("site", "intake");
+      else return;
+      event.preventDefault();
     };
-
-    window.addEventListener("ud:toggle-stage-switcher", handleToggleEvent);
-    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("ud:toggle-stage-switcher", toggleCommand);
     return () => {
-      window.removeEventListener("ud:toggle-stage-switcher", handleToggleEvent);
-      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("ud:toggle-stage-switcher", toggleCommand);
     };
-  }, [setCopilotOpen, setSettingsOpen]);
+  }, [inPopout]);
 
-  if (
-    activeRoute === "datav-popout" ||
-    (typeof window !== "undefined" &&
-      (window.location.hash || "").startsWith("#/datav-popout"))
-  ) {
-    return (
-      <Suspense fallback={<div className="w-screen h-screen bg-[#0b1120]" />}>
-        <DatavPopoutView />
-      </Suspense>
-    );
-  }
+  if (inPopout) return <Suspense fallback={<div className="h-screen bg-[#0b1120]" />}><DatavPopoutView /></Suspense>;
 
-  return (
-    <>
-      {introVisible && <DesertRingIntro />}
-      <AppShell
-        stageSwitcherOpen={stageSwitcherOpen}
-        onStageSwitcherOpenChange={setStageSwitcherOpen}
-      >
-        <div key={activeRoute} className="ud-page-enter min-h-full">
-          <Suspense fallback={<RouteFallback />}>
-            {activeRoute === "home" && <HomeView />}
-            {activeRoute === "wb1" && <Workbench01View />}
-            {activeRoute === "wb2" && <Workbench02View />}
-            {activeRoute === "wb3" && <Workbench03View />}
-          </Suspense>
-        </div>
-      </AppShell>
-    </>
-  );
-};
+  return <>
+    {introVisible && <DesertRingIntro />}
+    <WorkbenchShell commandOpen={commandOpen} onToggleCommand={() => setCommandOpen(!commandOpen)}
+      onCloseCommand={() => setCommandOpen(false)} />
+  </>;
+}
 
 export default App;

@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import maplibregl from "maplibre-gl";
 import { MapboxOverlay } from "@deck.gl/mapbox";
 import { AmbientLight, DirectionalLight, LightingEffect } from "@deck.gl/core";
@@ -12,6 +13,8 @@ import {
   ChevronDown,
   ChevronUp,
   Layers,
+  Minus,
+  Plus,
   Lock,
   PenTool,
   RotateCcw,
@@ -47,6 +50,8 @@ export type LayerKey =
   | "poi"
   | "traffic";
 
+export type MapViewportPadding = Required<NonNullable<maplibregl.JumpToOptions["padding"]>>;
+
 export interface SpatialMap3DProps {
   selectedPlotId?: string | null;
   onSelectPlot?: (plotId: string, plot?: FusedPlot) => void;
@@ -59,9 +64,25 @@ export interface SpatialMap3DProps {
   defaultLayers?: Partial<Record<LayerKey, boolean>>;
   syntaxMetric?: SyntaxMetricKey;
   compactHud?: boolean;
+  paused?: boolean;
+  viewportPadding?: MapViewportPadding;
+  activeLayerPreset?: Partial<Record<LayerKey, boolean>>;
+  stageHud?: boolean;
+  inspectorControlsTarget?: HTMLElement | null;
+  onOpenInspector?: () => void;
 }
 
 const DEFAULT_CENTER: [number, number] = [125.3245, 43.8868]; // Changchun urban core
+
+const STAGE_TOOL = "flex min-h-8 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-semibold text-[#1d1d1f] hover:bg-black/5 focus-visible:outline-2 focus-visible:outline-[#0071e3] aria-pressed:bg-[#0071e3]/12 aria-expanded:bg-black/5";
+
+// MapboxOverlay has no pause method. Its interleaved Deck instance is attached to
+// the map, so only pause its Luma animation loop and keep the Deck layers alive.
+type DeckLoop = { start: () => Promise<unknown>; stop: () => void };
+
+function interleavedDeckLoop(map: maplibregl.Map): DeckLoop | undefined {
+  return (map as maplibregl.Map & { __deck?: { animationLoop?: DeckLoop } }).__deck?.animationLoop;
+}
 
 const FROSTED_HUD_STYLE: React.CSSProperties = {
   background: "rgba(255, 255, 255, 0.86)",
@@ -271,6 +292,12 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   defaultLayers,
   syntaxMetric: propSyntaxMetric,
   compactHud = false,
+  paused = false,
+  viewportPadding,
+  activeLayerPreset,
+  stageHud = false,
+  inspectorControlsTarget,
+  onOpenInspector,
 }) => {
   const {
     activeRoute,
@@ -302,12 +329,18 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const deckOverlayRef = useRef<MapboxOverlay | null>(null);
+  const deckReadyRef = useRef(false);
+  const pausedRef = useRef(paused);
+  const lastSelectionFocusRef = useRef("");
+  useLayoutEffect(() => {
+    pausedRef.current = paused;
+  }, [paused]);
   const [mapLoaded, setMapLoaded] = useState(false);
   const [offlineFallbackActive, setOfflineFallbackActive] = useState(false);
   const [liveFps, setLiveFps] = useState<number>(
-    () => window.udDesktop?.runtimeConfig?.displayRefreshHz || 60
+    () => (typeof window === "undefined" ? 60 : window.udDesktop?.runtimeConfig?.displayRefreshHz || 60)
   );
-  const unlockFpsActive = Boolean(window.udDesktop?.runtimeConfig?.unlockFps);
+  const unlockFpsActive = typeof window !== "undefined" && Boolean(window.udDesktop?.runtimeConfig?.unlockFps);
 
   // Subtle selection / lock pulse ring feedback on the floating Plot-Inspector Card
   const [selectionPulse, setSelectionPulse] = useState<"select" | "lock" | null>(null);
@@ -315,6 +348,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
 
   // Measure real native refresh cadence (60 / 120 / 144 / 240+ FPS)
   useEffect(() => {
+    if (paused) return;
     let rafId = 0;
     let frames = 0;
     let lastTs = performance.now();
@@ -330,7 +364,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, []);
+  }, [paused]);
 
   // Layer toggles
   const [visibleLayers, setVisibleLayers] = useState<Record<LayerKey, boolean>>({
@@ -345,8 +379,16 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     gvi: false,
     poi: false,
     traffic: false,
-    ...(defaultLayers || {}),
+    ...defaultLayers,
+    ...activeLayerPreset,
   });
+  const lastLayerPreset = useRef(activeLayerPreset);
+  useEffect(() => {
+    if (activeLayerPreset && activeLayerPreset !== lastLayerPreset.current) {
+      setVisibleLayers((prev) => ({ ...prev, ...activeLayerPreset }));
+      lastLayerPreset.current = activeLayerPreset;
+    }
+  }, [activeLayerPreset]);
 
   // Solar, Space Syntax, Regulatory Envelope & Interactive Height / Drawing states
   const [solarHour, setSolarHour] = useState<number>(14.5);
@@ -355,7 +397,8 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   const [syntaxMetric, setSyntaxMetric] = useState<SyntaxMetricKey>(
     propSyntaxMetric || "int_r800"
   );
-  const [layerDrawerOpen, setLayerDrawerOpen] = useState<boolean>(!isCompactViewport);
+  const [layerDrawerOpen, setLayerDrawerOpen] = useState<boolean>(!stageHud && !isCompactViewport);
+  const [solarPopoverOpen, setSolarPopoverOpen] = useState(false);
   const [showEnvelope, setShowEnvelope] = useState<boolean>(true);
   const [colorByLanduse, setColorByLanduse] = useState<boolean>(false);
 
@@ -421,9 +464,15 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     setBinaryStatus({ gvi: "idle", poi: "idle", traffic: "idle" });
   }, [activeProjectId]);
 
-  // Mount local MVT vector tile sources & layers onto MapLibre instance
+  const mvtSettingsRef = useRef({ syntaxMetric, visibleLayers });
+  useLayoutEffect(() => {
+    mvtSettingsRef.current = { syntaxMetric, visibleLayers };
+  }, [syntaxMetric, visibleLayers]);
+
+  // Mount MVT sources once per project. Layer changes only update the existing style.
   const attachLocalMvtLayers = useCallback(
     (map: maplibregl.Map) => {
+      const { syntaxMetric, visibleLayers } = mvtSettingsRef.current;
       const mvtConfigs: Array<{
         sourceId: string;
         layerName: string;
@@ -599,7 +648,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         }
       }
     },
-    [syntaxMetric, visibleLayers]
+    []
   );
 
   // Initialize MapLibre GL + Deck.GL MapboxOverlay + ResizeObserver
@@ -628,13 +677,21 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     const deckOverlay = new MapboxOverlay({
       interleaved: true,
       layers: [],
+      onLoad: () => {
+        if (mapRef.current !== map) return;
+        deckReadyRef.current = true;
+        if (pausedRef.current) interleavedDeckLoop(map)?.stop();
+      },
     });
 
     map.addControl(deckOverlay as any);
-    map.addControl(
-      new maplibregl.NavigationControl({ visualizePitch: true }),
-      "bottom-right"
-    );
+    if (!stageHud) {
+      map.addControl(
+        new maplibregl.NavigationControl({ visualizePitch: true }),
+        "bottom-right"
+      );
+    }
+    if (viewportPadding && !pausedRef.current) map.setPadding(viewportPadding);
 
     let fallbackTriggered = isOfflineEnv;
     map.on("error", (ev: any) => {
@@ -661,7 +718,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     });
 
     map.on("click", (e: maplibregl.MapMouseEvent) => {
-      if (!drawingModeRef.current) return;
+      if (pausedRef.current || !drawingModeRef.current) return;
       const { lng, lat } = e.lngLat;
       if (Number.isFinite(lng) && Number.isFinite(lat)) {
         setDrawCoords((prev) => [...prev, [Number(lng.toFixed(6)), Number(lat.toFixed(6))]]);
@@ -674,7 +731,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         ? new ResizeObserver(() => {
             cancelAnimationFrame(rafResize);
             rafResize = requestAnimationFrame(() => {
-              mapRef.current?.resize();
+              if (!pausedRef.current) mapRef.current?.resize();
             });
           })
         : null;
@@ -689,13 +746,49 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       map.remove();
       mapRef.current = null;
       deckOverlayRef.current = null;
+      deckReadyRef.current = false;
     };
   }, []);
 
-  // Re-attach MVT sources when activeProjectId changes
+  useLayoutEffect(() => {
+    const map = mapRef.current;
+    if (!map || !stageHud) return;
+    if (paused) {
+      map.stop();
+      if (deckReadyRef.current) interleavedDeckLoop(map)?.stop();
+    } else {
+      if (deckReadyRef.current) void interleavedDeckLoop(map)?.start();
+      map.triggerRepaint();
+    }
+  }, [paused, stageHud]);
+
+  useLayoutEffect(() => {
+    const map = mapRef.current;
+    if (!map || paused || !viewportPadding) return;
+    map.resize();
+    const current = map.getPadding();
+    if (
+      current.top !== viewportPadding.top ||
+      current.bottom !== viewportPadding.bottom ||
+      current.left !== viewportPadding.left ||
+      current.right !== viewportPadding.right
+    ) {
+      map.setPadding(viewportPadding);
+    }
+  }, [paused, viewportPadding]);
+
+  useEffect(() => {
+    if (paused) {
+      setHoverPlot(null);
+      setSelectionPulse(null);
+    }
+  }, [paused]);
+
+  const mvtProjectRef = useRef(activeProjectId);
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapLoaded) return;
+    if (!map || !mapLoaded || mvtProjectRef.current === activeProjectId) return;
+    mvtProjectRef.current = activeProjectId;
     const layerIds = [
       "ud-layer-water",
       "ud-layer-landuse",
@@ -725,7 +818,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   const lastCenteredProjectRef = useRef<string>("");
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapLoaded || !projectViewport?.bbox || projectViewport.bbox.length !== 4) {
+    if (paused || !map || !mapLoaded || !projectViewport?.bbox || projectViewport.bbox.length !== 4) {
       return;
     }
     const sig = `${activeProjectId}:${projectViewport.bbox.join(",")}`;
@@ -747,12 +840,12 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         }
       );
     }
-  }, [activeProjectId, projectViewport, mapLoaded, is3DPitch]);
+  }, [activeProjectId, projectViewport, mapLoaded, is3DPitch, paused]);
 
   // Sync MVT layer visibility & Space Syntax metric color ramp
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapLoaded) return;
+    if (paused || !map || !mapLoaded) return;
 
     const pairs: Array<[string, LayerKey]> = [
       ["ud-layer-water", "water"],
@@ -780,10 +873,11 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         buildDepthMapXColorExpression(syntaxMetric)
       );
     }
-  }, [visibleLayers, syntaxMetric, mapLoaded]);
+  }, [visibleLayers, syntaxMetric, mapLoaded, paused]);
 
   // Lazy load zero-copy binary TypedArray layers (gvi, poi, traffic) when toggled on
   useEffect(() => {
+    if (paused) return;
     const binaryKeys: Array<"gvi" | "poi" | "traffic"> = ["gvi", "poi", "traffic"];
     binaryKeys.forEach((bKey) => {
       if (visibleLayers[bKey] && !binaryCache[bKey] && binaryStatus[bKey] === "idle") {
@@ -802,11 +896,18 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           });
       }
     });
-  }, [visibleLayers, binaryCache, binaryStatus, activeProjectId]);
+  }, [visibleLayers, binaryCache, binaryStatus, activeProjectId, paused]);
 
   // Smooth camera flyTo + inspector feedback pulse when selectedPlotId changes
+  const canFocusSelection = !paused && (!stageHud || mapLoaded);
   useEffect(() => {
-    if (!effectiveSelectedPlotId) return;
+    if (!effectiveSelectedPlotId) {
+      lastSelectionFocusRef.current = "";
+      return;
+    }
+    if (!canFocusSelection) return;
+    const selectionKey = `${activeProjectId}:${effectiveSelectedPlotId}`;
+    if (stageHud && selectionKey === lastSelectionFocusRef.current) return;
     setSelectionPulse("select");
     const pulseTimer = window.setTimeout(() => {
       setSelectionPulse((cur) => (cur === "select" ? null : cur));
@@ -832,6 +933,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       }
 
       if (targetCoord && Number.isFinite(targetCoord[0]) && Number.isFinite(targetCoord[1])) {
+        lastSelectionFocusRef.current = selectionKey;
         map.flyTo({
           center: targetCoord,
           zoom: Math.max(map.getZoom(), 14.9),
@@ -844,7 +946,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     }
 
     return () => window.clearTimeout(pulseTimer);
-  }, [effectiveSelectedPlotId, fusedPlots, fusedPlotsGeojson, is3DPitch]);
+  }, [effectiveSelectedPlotId, fusedPlots, fusedPlotsGeojson, is3DPitch, canFocusSelection, stageHud, activeProjectId]);
 
   // Lookup plot metrics by plot_id
   const plotByIdMap = useMemo(() => {
@@ -887,10 +989,41 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
 
   const liveHeightSignature = useMemo(() => JSON.stringify(liveHeightMap), [liveHeightMap]);
 
-  // Build Deck.GL interleaved layers + GPU LightingEffect
+  const onSelectPlotRef = useRef(onSelectPlot);
+  useLayoutEffect(() => {
+    onSelectPlotRef.current = onSelectPlot;
+  }, [onSelectPlot]);
+
+  const deckLayerInputs = [
+    visibleLayers,
+    boundaryGeojson,
+    fusedPlotsGeojson,
+    massingGeojson,
+    effectiveSelectedPlotId,
+    lockedTargetPlot,
+    binaryCache,
+    solarState,
+    showEnvelope,
+    colorByLanduse,
+    liveHeightMap,
+    liveHeightSignature,
+    drawingMode,
+    drawCoords,
+    plotByIdMap,
+    buildBinaryPoints,
+    setSelectedPlotId,
+  ] as const;
+  const appliedDeckLayers = useRef<{ overlay: MapboxOverlay; inputs: typeof deckLayerInputs } | null>(null);
+
+  // Build Deck.GL interleaved layers + GPU LightingEffect only when inputs changed.
   useEffect(() => {
     const overlay = deckOverlayRef.current;
-    if (!overlay) return;
+    if (!overlay || paused) return;
+    const applied = appliedDeckLayers.current;
+    if (
+      applied?.overlay === overlay &&
+      deckLayerInputs.every((value, index) => Object.is(value, applied.inputs[index]))
+    ) return;
 
     const layers: any[] = [];
 
@@ -998,6 +1131,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             ],
           },
           onHover: (info: any) => {
+            if (pausedRef.current) return;
             if (!info?.object || drawingMode) {
               setHoverPlot(null);
               return;
@@ -1028,13 +1162,13 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             });
           },
           onClick: (info: any) => {
-            if (drawingMode || !info?.object) return;
+            if (pausedRef.current || drawingMode || !info?.object) return;
             const props = info.object.properties || {};
             const pid = String(props.plot_id || props.id || info.object.id || "");
             if (!pid) return;
             const plotObj = plotByIdMap.get(pid) || (props as FusedPlot);
             setSelectedPlotId(pid);
-            onSelectPlot?.(pid, plotObj);
+            onSelectPlotRef.current?.(pid, plotObj);
           },
         })
       );
@@ -1253,26 +1387,8 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       layers,
       effects: [lightingEffect],
     });
-  }, [
-    visibleLayers,
-    boundaryGeojson,
-    fusedPlotsGeojson,
-    massingGeojson,
-    effectiveSelectedPlotId,
-    lockedTargetPlot,
-    binaryCache,
-    solarState,
-    showEnvelope,
-    colorByLanduse,
-    liveHeightMap,
-    liveHeightSignature,
-    drawingMode,
-    drawCoords,
-    plotByIdMap,
-    buildBinaryPoints,
-    setSelectedPlotId,
-    onSelectPlot,
-  ]);
+    appliedDeckLayers.current = { overlay, inputs: deckLayerInputs };
+  }, [...deckLayerInputs, paused]);
 
   const toggleLayer = (key: LayerKey) => {
     setVisibleLayers((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -1312,6 +1428,12 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       bearing: -14,
       duration: 820,
     });
+  };
+
+  const handleToggleDrawing = () => {
+    setDrawingMode(!drawingMode);
+    setDrawCoords([]);
+    if (!drawingMode) onOpenInspector?.();
   };
 
   const formatSolarTime = (val: number) => {
@@ -1508,236 +1630,170 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     return labels;
   }, [visibleLayers, binaryStatus]);
 
-  return (
+  const solarControls = (
+    <>
+      <div className="flex items-center gap-1.5 text-[11.5px] font-bold text-[#1d1d1f] ud-tabular">
+        <Sun
+          className={`w-4 h-4 ${
+            solarState.isDaytime ? "text-[#f59e0b]" : "text-[#6366f1]"
+          }`}
+        />
+        <span>{formatSolarTime(solarHour)}</span>
+      </div>
+
+      <input
+        type="range"
+        aria-label="日照时间"
+        min={6}
+        max={20}
+        step={0.25}
+        value={solarHour}
+        onChange={(e) => setSolarHour(parseFloat(e.target.value))}
+        className="w-20 accent-[#0071e3] cursor-pointer"
+        title={`GPU 实时太阳高度角 ${solarState.altitudeDeg}° / 方位角 ${solarState.azimuthDeg}°`}
+      />
+
+      <select
+        aria-label="日照季节"
+        value={solarSeason}
+        onChange={(e) => setSolarSeason(e.target.value as SolarSeasonKey)}
+        className="px-2 py-1 rounded-lg bg-white/90 border border-slate-900/[0.08] text-[11px] font-semibold text-[#1d1d1f] focus:outline-none"
+      >
+        <option value="great_cold">大寒日照</option>
+        <option value="winter">冬至日照</option>
+        <option value="equinox">春秋分</option>
+        <option value="summer">夏至日照</option>
+      </select>
+    </>
+  );
+
+  const layerControls = (
     <div
-      className={`relative w-full overflow-hidden rounded-2xl border border-slate-900/[0.08] bg-[#eef2f6] select-none ${className}`}
-      style={{ height }}
+      className={`rounded-2xl p-3 space-y-2.5 ${stageHud
+        ? "apple-glass-regular w-[min(26rem,calc(100vw-24px))]"
+        : "ud-glass-panel ud-panel-enter"}`}
+      style={stageHud ? undefined : FROSTED_HUD_STYLE}
     >
-      {/* MapLibre GL + Deck.GL Interleaved WebGL2 Canvas */}
-      <div ref={containerRef} className="w-full h-full" />
-
-      {/* Non-blocking shimmer loading indicator positioned cleanly above bottom legend (never overlapping top HUD) */}
-      {(!mapLoaded || (storeLoading && fusedPlots.length === 0)) && (
-        <div
-          className="ud-glass-panel pointer-events-none absolute bottom-12 left-1/2 -translate-x-1/2 z-10 rounded-full px-3.5 py-1.5 text-[11px] font-semibold text-[#1d1d1f] flex items-center gap-2 overflow-hidden whitespace-nowrap"
-          style={FROSTED_HUD_STYLE}
-        >
-          <span className="w-2 h-2 rounded-full bg-[#0071e3] animate-pulse shrink-0" />
-          <span>正在同步三维空间矢量底盘与句法瓦片…</span>
-        </div>
-      )}
-
-      {/* Top-Left Floating GPU Sunlight, Space Syntax & Layer Control HUD */}
-      <div className="absolute top-3 left-3 z-20 flex flex-col gap-2 max-w-[436px]">
-        {/* Primary Bar: Solar Time Slider + Season + 2D/3D Pitch + Reset */}
-        <div
-          className="ud-glass-panel rounded-2xl px-3 py-2 flex flex-wrap items-center gap-2"
-          style={FROSTED_HUD_STYLE}
-        >
-          <div className="flex items-center gap-1.5 text-[11.5px] font-bold text-[#1d1d1f] ud-tabular">
-            <Sun
-              className={`w-4 h-4 ${
-                solarState.isDaytime ? "text-[#f59e0b]" : "text-[#6366f1]"
-              }`}
-            />
-            <span>{formatSolarTime(solarHour)}</span>
-          </div>
-
-          <input
-            type="range"
-            min={6}
-            max={20}
-            step={0.25}
-            value={solarHour}
-            onChange={(e) => setSolarHour(parseFloat(e.target.value))}
-            className="w-20 accent-[#0071e3] cursor-pointer"
-            title={`GPU 实时太阳高度角 ${solarState.altitudeDeg}° / 方位角 ${solarState.azimuthDeg}°`}
-          />
-
-          <select
-            value={solarSeason}
-            onChange={(e) => setSolarSeason(e.target.value as SolarSeasonKey)}
-            className="px-2 py-1 rounded-lg bg-white/90 border border-slate-900/[0.08] text-[11px] font-semibold text-[#1d1d1f] focus:outline-none"
-          >
-            <option value="great_cold">大寒日照</option>
-            <option value="winter">冬至日照</option>
-            <option value="equinox">春秋分</option>
-            <option value="summer">夏至日照</option>
-          </select>
-
-          <button
-            type="button"
-            onClick={handleTogglePitch}
-            className={`ud-btn-press px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all ${
-              is3DPitch
-                ? "bg-[#0071e3] text-white border-[#0071e3] shadow-2xs"
-                : "bg-white/90 text-[#1d1d1f] border-slate-900/[0.08] hover:bg-white"
-            }`}
-          >
-            {is3DPitch ? "3D 轴测" : "2D 平面"}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowEnvelope((v) => !v)}
-            className={`ud-btn-press flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold border transition-all ${
-              showEnvelope
-                ? "bg-amber-500/12 text-amber-800 border-amber-500/30"
-                : "bg-white/90 text-[#515154] border-slate-900/[0.08] hover:bg-white"
-            }`}
-            title="显示/隐藏控规法定限高三维包络盒"
-          >
-            <Box className="w-3.5 h-3.5" />
-            <span>限高盒</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setDrawingMode((v) => !v);
-              setDrawCoords([]);
-            }}
-            className={`ud-btn-press flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-bold border transition-all ${
-              drawingMode
-                ? "bg-[#10b981] text-white border-[#10b981]"
-                : "bg-white/90 text-[#1d1d1f] border-slate-900/[0.08] hover:border-[#0071e3]/40"
-            }`}
-            title="在地图上点选多边形顶点绘制新规划地块并自定义高度"
-          >
-            <PenTool className="w-3.5 h-3.5" />
-            <span>{drawingMode ? "绘地中…" : "绘地建块"}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleResetCamera}
-            className="ud-btn-press p-1.5 rounded-lg bg-white/90 hover:bg-white border border-slate-900/[0.08] text-[#515154]"
-            title="复位全域视角"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setLayerDrawerOpen((v) => !v)}
-            className={`ud-btn-press flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-all ${
-              layerDrawerOpen
-                ? "bg-[#1d1d1f] text-white border-[#1d1d1f]"
-                : "bg-white/90 text-[#1d1d1f] border-slate-900/[0.08] hover:bg-white"
-            }`}
-          >
-            <Layers className="w-3.5 h-3.5" />
-            <span>图层</span>
-          </button>
-        </div>
-
-        {/* Collapsible 11-Layer Pills + Space Syntax Metric Selector */}
-        {layerDrawerOpen && (
-          <div
-            className="ud-glass-panel ud-panel-enter rounded-2xl p-3 space-y-2.5"
-            style={FROSTED_HUD_STYLE}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-bold text-[#1d1d1f]">
-                多源空间矢量与动态 MVT 图层控制
-              </span>
-              {offlineFallbackActive ? (
-                <span className="ud-pill-badge bg-emerald-500/12 text-emerald-800 border border-emerald-500/20 !text-[10px] !py-0.5 !px-2">
-                  离线矢量底图已启用
-                </span>
-              ) : (
-                <span className="text-[10.5px] font-medium text-[#6e6e73] ud-tabular">
-                  {Object.values(visibleLayers).filter(Boolean).length}/11 已开启
-                </span>
-              )}
-            </div>
-
-            <div className="flex flex-wrap gap-1.5">
-              {LAYER_LABELS.map((ly) => {
-                const active = visibleLayers[ly.key];
-                const isBinKey = ly.key === "gvi" || ly.key === "poi" || ly.key === "traffic";
-                const binLoading =
-                  isBinKey && binaryStatus[ly.key as "gvi" | "poi" | "traffic"] === "loading";
-                return (
-                  <button
-                    key={ly.key}
-                    type="button"
-                    onClick={() => toggleLayer(ly.key)}
-                    className={`ud-btn-press flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold transition-all ${
-                      active
-                        ? "bg-white text-[#1d1d1f] shadow-2xs border border-slate-900/[0.12]"
-                        : "bg-slate-900/[0.04] text-[#6e6e73] border border-transparent opacity-75 hover:opacity-100 hover:bg-white/60"
-                    }`}
-                  >
-                    <span
-                      className={`w-2 h-2 rounded-full ${binLoading ? "animate-ping" : ""}`}
-                      style={{
-                        backgroundColor: active ? ly.color : "#94a3b8",
-                      }}
-                    />
-                    <span>{ly.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-
-            {missingOptionalLayers.length > 0 && (
-              <div className="rounded-xl bg-amber-50/90 border border-amber-200/80 px-2.5 py-1.5 flex items-center justify-between gap-2 text-[10.5px] text-amber-900">
-                <span className="truncate">
-                  可选图层（{missingOptionalLayers.join(" / ")}）尚未导入点位数据
-                </span>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setActiveRoute("wb1", "assets")}
-                    className="ud-btn-press px-2 py-0.5 rounded-md bg-white border border-amber-300 font-semibold text-amber-900 hover:bg-amber-100/60"
-                  >
-                    导入资产
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSettingsOpen(true)}
-                    className="ud-btn-press px-2 py-0.5 rounded-md bg-white border border-amber-300 font-semibold text-[#0071e3] hover:bg-blue-50"
-                  >
-                    配置密钥
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {visibleLayers.syntax && (
-              <div className="pt-2 border-t border-slate-900/[0.08] flex flex-wrap items-center justify-between gap-1.5">
-                <span className="text-[11px] font-semibold text-[#515154]">
-                  空间句法色阶:
-                </span>
-                <div className="flex flex-wrap items-center gap-1">
-                  {SYNTAX_METRICS.map((sm) => (
-                    <button
-                      key={sm.key}
-                      type="button"
-                      onClick={() => setSyntaxMetric(sm.key)}
-                      className={`ud-btn-press px-2 py-0.5 rounded-md text-[10.5px] font-semibold transition-all ${
-                        syntaxMetric === sm.key
-                          ? "bg-[#0071e3] text-white shadow-2xs"
-                          : "bg-white/85 hover:bg-white text-[#1d1d1f] border border-slate-900/[0.08]"
-                      }`}
-                      title={sm.label}
-                    >
-                      {sm.shortLabel}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[11px] font-bold text-[#1d1d1f]">
+          {stageHud ? "地图图层" : "多源空间矢量与动态 MVT 图层控制"}
+        </span>
+        {offlineFallbackActive ? (
+          <span className="ud-pill-badge bg-emerald-500/12 text-emerald-800 border border-emerald-500/20 !text-[10px] !py-0.5 !px-2">
+            离线矢量底图已启用
+          </span>
+        ) : (
+          <span className="text-[10.5px] font-medium text-[#6e6e73] ud-tabular">
+            {Object.values(visibleLayers).filter(Boolean).length}/11 已开启
+          </span>
         )}
       </div>
 
-      {/* Interactive Student Plot Polygon Drawing Bar */}
+      <div className="flex flex-wrap gap-1.5">
+        {LAYER_LABELS.map((ly) => {
+          const active = visibleLayers[ly.key];
+          const isBinKey = ly.key === "gvi" || ly.key === "poi" || ly.key === "traffic";
+          const binLoading =
+            isBinKey && binaryStatus[ly.key as "gvi" | "poi" | "traffic"] === "loading";
+          return (
+            <button
+              key={ly.key}
+              type="button"
+              onClick={() => toggleLayer(ly.key)}
+              aria-pressed={active}
+              className={`ud-btn-press flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold transition-all ${
+                active
+                  ? "bg-white text-[#1d1d1f] shadow-2xs border border-slate-900/[0.12]"
+                  : "bg-slate-900/[0.04] text-[#6e6e73] border border-transparent opacity-75 hover:opacity-100 hover:bg-white/60"
+              }`}
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${binLoading ? "animate-ping" : ""}`}
+                style={{
+                  backgroundColor: active ? ly.color : "#94a3b8",
+                }}
+              />
+              <span>{ly.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {missingOptionalLayers.length > 0 && (
+        <div className="apple-inset-group px-2.5 py-1.5 flex items-center justify-between gap-2 text-[10.5px] text-[var(--label-secondary)]">
+          <span className="truncate">
+            可选图层（{missingOptionalLayers.join(" / ")}）尚未导入数据
+          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveRoute("wb1", "assets")}
+              className="ud-btn-press px-2 py-0.5 rounded-md bg-white border border-[var(--sep-strong)] font-medium text-[var(--label-primary)] hover:bg-[var(--surface-secondary)]"
+            >
+              导入数据
+            </button>
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="ud-btn-press px-2 py-0.5 rounded-md bg-white border border-[var(--sep-strong)] font-medium text-[var(--accent)] hover:bg-[var(--accent-tint)]"
+            >
+              配置密钥
+            </button>
+          </div>
+        </div>
+      )}
+
+      {stageHud && (
+        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+          <button type="button" onClick={() => setShowEnvelope(!showEnvelope)}
+            aria-pressed={showEnvelope}
+            className="flex items-center gap-1 rounded-md border border-slate-900/10 px-2 py-1 aria-pressed:bg-[#0071e3]/10">
+            <Box className="size-3.5" /> 限高盒
+          </button>
+          {visibleLayers.syntax && (
+            <span className="flex items-center gap-1.5 text-[#515154]">
+              句法色阶 <span className="h-2 w-16 rounded-full bg-gradient-to-r from-[#2563eb] via-[#10b981] to-[#e11d48]" /> 低至高
+            </span>
+          )}
+          <span className="ml-auto text-[#515154] ud-tabular">{liveFps} FPS</span>
+        </div>
+      )}
+
+      {visibleLayers.syntax && (
+        <div className="pt-2 border-t border-slate-900/[0.08] flex flex-wrap items-center justify-between gap-1.5">
+          <span className="text-[11px] font-semibold text-[#515154]">
+            空间句法色阶:
+          </span>
+          <div className="flex flex-wrap items-center gap-1">
+            {SYNTAX_METRICS.map((sm) => (
+              <button
+                key={sm.key}
+                type="button"
+                onClick={() => setSyntaxMetric(sm.key)}
+                className={`ud-btn-press px-2 py-0.5 rounded-md text-[10.5px] font-semibold transition-all ${
+                  syntaxMetric === sm.key
+                    ? "bg-[#0071e3] text-white shadow-2xs"
+                    : "bg-white/85 hover:bg-white text-[#1d1d1f] border border-slate-900/[0.08]"
+                }`}
+                title={sm.label}
+              >
+                {sm.shortLabel}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  const inspectorControls = (
+    <>
       {drawingMode && (
         <div
-          className="ud-glass-panel ud-panel-enter absolute bottom-12 left-3 z-30 rounded-2xl p-3 w-[430px] space-y-2"
-          style={{
+          className={stageHud
+            ? "space-y-2 border-b border-slate-900/[0.08] p-3"
+            : "ud-glass-panel ud-panel-enter absolute bottom-12 left-3 z-30 rounded-2xl p-3 w-[430px] space-y-2"}
+          style={stageHud ? undefined : {
             ...FROSTED_HUD_STYLE,
             border: "1px solid rgba(16, 185, 129, 0.35)",
           }}
@@ -1816,17 +1872,18 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         </div>
       )}
 
-      {/* Top-Right Floating Plot-Inspector Card + 1-Click WB2 Handoff + Parametric 3D Regulator */}
       {currentlySelectedPlot && activeDraft ? (
         <div
-          className={`ud-glass-panel absolute top-3 right-3 z-20 rounded-2xl p-3 w-[314px] max-h-[calc(100%-54px)] overflow-y-auto space-y-2.5 transition-shadow duration-300 ${
+          className={`p-3 space-y-2.5 transition-shadow duration-300 ${stageHud
+            ? ""
+            : "ud-glass-panel absolute top-3 right-3 z-20 rounded-2xl w-[314px] max-h-[calc(100%-54px)] overflow-y-auto"} ${
             selectionPulse === "lock"
               ? "ring-2 ring-emerald-500/50"
               : selectionPulse === "select"
               ? "ring-2 ring-[#0071e3]/40"
               : ""
           }`}
-          style={FROSTED_HUD_STYLE}
+          style={stageHud ? undefined : FROSTED_HUD_STYLE}
         >
           {/* Header: Plot Identity + MPI Badge + Quick Lock */}
           <div className="flex items-start justify-between gap-2">
@@ -1919,7 +1976,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
                 className="ud-btn-press w-full py-2 px-3 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] disabled:opacity-60 text-white text-[11.5px] font-bold flex items-center justify-center gap-1.5 shadow-sm transition-all"
               >
                 <Target className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">锁定为靶向更新地块并前往工作台 02</span>
+                <span className="truncate">锁定此地块并进入博弈共识</span>
                 <ArrowRight className="w-3.5 h-3.5 shrink-0" />
               </button>
             )}
@@ -2207,8 +2264,8 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       ) : (
         !storeLoading && (
           <div
-            className="ud-glass-panel absolute top-3 right-3 z-20 rounded-2xl p-3 w-[280px] space-y-2 text-xs"
-            style={FROSTED_HUD_STYLE}
+            className={stageHud ? "p-3 space-y-2 text-xs" : "ud-glass-panel absolute top-3 right-3 z-20 rounded-2xl p-3 w-[280px] space-y-2 text-xs"}
+            style={stageHud ? undefined : FROSTED_HUD_STYLE}
           >
             <div className="font-bold text-[#1d1d1f]">尚未加载重点更新地块</div>
             <p className="text-[11px] text-[#515154] leading-relaxed">
@@ -2235,8 +2292,181 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         )
       )}
 
+    </>
+  );
+
+  return (
+    <div
+      className={`relative w-full overflow-hidden bg-[#eef2f6] select-none ${stageHud ? "" : "rounded-2xl border border-slate-900/[0.08]"} ${className}`}
+      style={{ height }}
+    >
+      {/* MapLibre GL + Deck.GL Interleaved WebGL2 Canvas */}
+      <div ref={containerRef} className="w-full h-full" />
+
+      {/* Non-blocking shimmer loading indicator positioned cleanly above bottom legend (never overlapping top HUD) */}
+      {!stageHud && (!mapLoaded || (storeLoading && fusedPlots.length === 0)) && (
+        <div
+          className="ud-glass-panel pointer-events-none absolute bottom-12 left-1/2 -translate-x-1/2 z-10 rounded-full px-3.5 py-1.5 text-[11px] font-semibold text-[#1d1d1f] flex items-center gap-2 overflow-hidden whitespace-nowrap"
+          style={FROSTED_HUD_STYLE}
+        >
+          <span className="w-2 h-2 rounded-full bg-[#0071e3] animate-pulse shrink-0" />
+          <span>正在同步三维空间矢量底盘与句法瓦片…</span>
+        </div>
+      )}
+
+      {stageHud ? (
+        <div
+          className="pointer-events-none absolute bottom-4 z-20 flex flex-col items-center gap-2"
+          style={{
+            left: viewportPadding?.left ?? 0,
+            right: viewportPadding?.right ?? 0,
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && (layerDrawerOpen || solarPopoverOpen)) {
+              event.stopPropagation();
+              setLayerDrawerOpen(false);
+              setSolarPopoverOpen(false);
+            }
+          }}
+        >
+          {layerDrawerOpen && (
+            <div className="pointer-events-auto">{layerControls}</div>
+          )}
+          {solarPopoverOpen && (
+            <div className="apple-glass-regular pointer-events-auto rounded-2xl px-3 py-2">
+              <div className="flex flex-wrap items-center gap-2">{solarControls}</div>
+              <p className="mt-1 text-[11px] text-[#515154]">太阳高度角 {solarState.altitudeDeg}° · GPU 实时阴影</p>
+            </div>
+          )}
+          <div
+            role="group"
+            aria-label="地图工具"
+            className="apple-glass-clear pointer-events-auto flex max-w-[calc(100vw-24px)] items-center gap-0.5 overflow-x-auto rounded-full p-1"
+          >
+            <button type="button" className={STAGE_TOOL} aria-expanded={layerDrawerOpen}
+              onClick={() => { setLayerDrawerOpen(!layerDrawerOpen); setSolarPopoverOpen(false); }}>
+              <Layers className="size-4" /> 图层
+            </button>
+            <button type="button" className={STAGE_TOOL} aria-expanded={solarPopoverOpen}
+              onClick={() => { setSolarPopoverOpen(!solarPopoverOpen); setLayerDrawerOpen(false); }}>
+              <Sun className="size-4" /> 日照
+            </button>
+            <button type="button" className={STAGE_TOOL} onClick={handleTogglePitch} aria-pressed={is3DPitch}>
+              {is3DPitch ? "3D 轴测" : "2D 平面"}
+            </button>
+            <button type="button" className={STAGE_TOOL} onClick={handleToggleDrawing} aria-pressed={drawingMode}
+              aria-label={drawingMode ? "取消绘地" : "手绘规划地块"}>
+              <PenTool className="size-4" /> {drawingMode ? `绘地 (${drawCoords.length})` : "绘地"}
+            </button>
+            <button type="button" className={STAGE_TOOL} onClick={() => mapRef.current?.zoomOut()}
+              aria-label="缩小地图" title="缩小地图">
+              <Minus className="size-4" />
+            </button>
+            <button type="button" className={STAGE_TOOL} onClick={() => mapRef.current?.zoomIn()}
+              aria-label="放大地图" title="放大地图">
+              <Plus className="size-4" />
+            </button>
+            <button type="button" className={STAGE_TOOL} onClick={handleResetCamera}
+              aria-label="复位视角" title="复位视角">
+              <RotateCcw className="size-4" />
+            </button>
+            {!mapLoaded && <span role="status" className="sr-only">正在载入地图</span>}
+            {onOpenInspector && (
+              <button type="button" className={STAGE_TOOL} onClick={onOpenInspector} aria-label="打开地图检查器" title="打开地图检查器">
+                <Sliders className="size-4" />
+              </button>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="absolute top-3 left-3 z-20 flex flex-col gap-2 max-w-[436px]">
+          {/* Primary Bar: Solar Time Slider + Season + 2D/3D Pitch + Reset */}
+          <div
+            className="ud-glass-panel rounded-2xl px-3 py-2 flex flex-wrap items-center gap-2"
+            style={FROSTED_HUD_STYLE}
+          >
+            {solarControls}
+
+            <button
+              type="button"
+              onClick={handleTogglePitch}
+              className={`ud-btn-press px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all ${
+                is3DPitch
+                  ? "bg-[#0071e3] text-white border-[#0071e3] shadow-2xs"
+                  : "bg-white/90 text-[#1d1d1f] border-slate-900/[0.08] hover:bg-white"
+              }`}
+            >
+              {is3DPitch ? "3D 轴测" : "2D 平面"}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowEnvelope((v) => !v)}
+              className={`ud-btn-press flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold border transition-all ${
+                showEnvelope
+                  ? "bg-[var(--accent-tint)] text-[var(--accent)] border-[var(--accent)]/30"
+                  : "bg-white/90 text-[#515154] border-slate-900/[0.08] hover:bg-white"
+              }`}
+              title="显示/隐藏控规法定限高三维包络盒"
+            >
+              <Box className="w-3.5 h-3.5" />
+              <span>限高盒</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleDrawing}
+              className={`ud-btn-press flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-bold border transition-all ${
+                drawingMode
+                  ? "bg-[#10b981] text-white border-[#10b981]"
+                  : "bg-white/90 text-[#1d1d1f] border-slate-900/[0.08] hover:border-[#0071e3]/40"
+              }`}
+              title="在地图上点选多边形顶点绘制新规划地块并自定义高度"
+            >
+              <PenTool className="w-3.5 h-3.5" />
+              <span>{drawingMode ? "绘地中…" : "绘地建块"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleResetCamera}
+              className="ud-btn-press p-1.5 rounded-lg bg-white/90 hover:bg-white border border-slate-900/[0.08] text-[#515154]"
+              title="复位全域视角"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setLayerDrawerOpen((v) => !v)}
+              className={`ud-btn-press flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-all ${
+                layerDrawerOpen
+                  ? "bg-[#1d1d1f] text-white border-[#1d1d1f]"
+                  : "bg-white/90 text-[#1d1d1f] border-slate-900/[0.08] hover:bg-white"
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>图层</span>
+            </button>
+          </div>
+
+          {layerDrawerOpen && layerControls}
+        </div>
+      )}
+
+      {stageHud
+        ? !paused && inspectorControlsTarget && createPortal(inspectorControls, inspectorControlsTarget)
+        : inspectorControls}
+
       {/* Hover Tooltip for 3D Target Plot */}
-      {hoverPlot && (
+      {!paused && hoverPlot && (stageHud ? (
+        <div
+          className="apple-glass-regular pointer-events-none absolute z-10 max-w-48 truncate rounded-lg px-2 py-1 text-xs font-medium text-[#1d1d1f]"
+          style={{ left: hoverPlot.x + 12, top: hoverPlot.y - 12 }}
+        >
+          {hoverPlot.plot.name}
+        </div>
+      ) : (
         <div
           className="ud-glass-panel pointer-events-none absolute z-30 rounded-xl p-2.5 w-[236px] text-[11.5px] space-y-1.5 ud-tabular"
           style={{
@@ -2277,10 +2507,10 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             点击地块联动多维诊断雷达与靶向锁定
           </div>
         </div>
-      )}
+      ))}
 
       {/* Bottom-Right DepthMapX & Solar Legend Pill */}
-      <div
+      {!stageHud && <div
         className="ud-glass-panel absolute bottom-3 right-12 z-20 rounded-xl px-3 py-1.5 flex items-center gap-3 text-[11px] text-[#1d1d1f] ud-tabular"
         style={FROSTED_HUD_STYLE}
       >
@@ -2304,7 +2534,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         >
           {liveFps} FPS {unlockFpsActive ? "· 无上限" : "· 原生刷"}
         </div>
-      </div>
+      </div>}
     </div>
   );
 };

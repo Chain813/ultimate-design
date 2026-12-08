@@ -36,7 +36,7 @@ export interface UdSaveFileOptions {
 
 export interface UdMenuCommand {
   command: "navigate" | "toggle-copilot" | "open-settings" | string;
-  route?: "home" | "wb1" | "wb2" | "wb3" | "datav-popout";
+  route?: import("./types/api").StudioRoute | import("./types/api").StudioId;
   subTab?: string;
 }
 

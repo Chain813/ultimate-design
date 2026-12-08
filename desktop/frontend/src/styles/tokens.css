@@ -1,0 +1,54 @@
+:root {
+  /* Apple Light-First Quiet Surfaces */
+  --surface-canvas: #f5f5f7;
+  --surface-paper: #ffffff;
+  --surface-primary: var(--surface-paper);
+  --surface-secondary: #efeff4;
+  --surface-tertiary: #e5e5ea;
+
+  /* Hairline Separators */
+  --sep-hairline: rgba(0, 0, 0, 0.08);
+  --sep-strong: rgba(0, 0, 0, 0.14);
+  --separator: var(--sep-hairline);
+  --separator-opaque: var(--sep-strong);
+
+  /* Typography */
+  --label-primary: #1d1d1f;
+  --label-secondary: #6e6e73;
+  --label-tertiary: #86868b;
+
+  /* Single System Accent */
+  --accent: #0071e3;
+  --accent-hover: #0077ed;
+  --accent-pressed: #0066cc;
+  --accent-tint: rgba(0, 113, 227, 0.10);
+
+  /* Restrained Semantic Status Dots & WCAG AA Text Tones */
+  --status-ok: #248a3d;
+  --status-ok-tint: rgba(36, 138, 61, 0.10);
+  --status-warn: #b25000;
+  --status-warn-tint: rgba(178, 80, 0, 0.10);
+  --status-err: #d70015;
+  --status-err-tint: rgba(215, 0, 21, 0.09);
+
+  /* Desktop Pointer Precision Geometry */
+  --radius-control: 7px;
+  --radius-card: 12px;
+  --radius-chrome: 14px;
+  --radius-sheet: 16px;
+  --radius-pill: 999px;
+
+  /* Apple Utility Springs (<= 260ms) */
+  --ease-apple: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 160ms;
+  --dur-base: 220ms;
+  --focus-ring: 0 0 0 3px rgba(0, 113, 227, 0.24);
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --sep-hairline: rgba(0, 0, 0, 0.24);
+    --sep-strong: rgba(0, 0, 0, 0.42);
+    --label-secondary: #3a3a3c;
+  }
+}

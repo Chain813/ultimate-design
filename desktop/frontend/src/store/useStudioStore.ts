@@ -1,15 +1,20 @@
 import { create } from "zustand";
 import { apiDelete, apiGet, apiPost, apiPut } from "../services/apiClient";
+import {
+  LEGACY_DEFAULT_TABS, STAGE_STUDIOS, STUDIOS, legacyRouteToStudio, resolveStudioHash, studioToLegacyLocation,
+} from "./studioRegistry";
 import type {
   BackgroundJob,
   EngineStatusHud,
   FusedPlot,
   GeoJsonFeatureCollection,
+  InspectorTabId,
   MpiResult,
   ProjectInfo,
   ProjectViewport,
   SpatialSyntaxSummary,
   StageMetadata,
+  StudioId,
   StudioRoute,
   StudioSubTab,
 } from "../types/api";
@@ -83,7 +88,7 @@ export const STAGE_MATRIX: StageMetadata[] = [
     phase: "第二篇 · 全息空间诊断与靶向锁定",
     route: "wb1",
     subTab: "diagnosis",
-    description: "rustworkx全路网多半径整合度/穿行度计算与文化/产业/人口专项诊断",
+    description: "全路网多半径整合度/穿行度计算与文化/产业/人口专项诊断",
   },
   {
     code: "05",
@@ -183,15 +188,36 @@ export const STAGE_MATRIX: StageMetadata[] = [
   },
 ];
 
-const ROUTE_DEFAULT_SUBTAB: Record<StudioRoute, StudioSubTab> = {
-  home: "diagnosis",
-  wb1: "diagnosis",
-  wb2: "strategy",
-  wb3: "delivery",
-  "datav-popout": "datav",
-};
+const SIDEBAR_STORAGE_KEY = "ud_sidebar_collapsed_v1";
+
+function readSidebarPreference(): boolean {
+  try {
+    return typeof window !== "undefined" && window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
 
 const INTRO_SKIP_STORAGE_KEY = "ud_intro_skip_v1";
+const TOUR_DONE_STORAGE_KEY = "ud_onboarding_tour_done_v1";
+
+function readTourCompleted(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(TOUR_DONE_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeTourCompleted(done: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(TOUR_DONE_STORAGE_KEY, done ? "1" : "0");
+  } catch {
+    // Ignore storage restriction
+  }
+}
 
 function readIntroSkipPreference(): boolean {
   if (typeof window === "undefined") return false;
@@ -214,7 +240,8 @@ function writeIntroSkipPreference(skip: boolean): void {
 function shouldShowIntroOnBoot(): boolean {
   if (typeof window !== "undefined") {
     const hash = window.location.hash || "";
-    if (hash.startsWith("#/datav-popout")) {
+    const destination = resolveStudioHash(hash);
+    if (destination && destination.studio !== "overview") {
       return false;
     }
   }
@@ -222,6 +249,11 @@ function shouldShowIntroOnBoot(): boolean {
 }
 
 export interface StudioStoreState {
+  activeStudio: StudioId;
+  activeInspectorTab: InspectorTabId;
+  sidebarCollapsed: boolean;
+  inspectorOpen: boolean;
+  inspectorPaneMode: "inspector" | "copilot";
   activeRoute: StudioRoute;
   activeSubTab: StudioSubTab;
   activeStageCode: string;
@@ -241,10 +273,18 @@ export interface StudioStoreState {
   jobs: BackgroundJob[];
   copilotOpen: boolean;
   settingsOpen: boolean;
+  guideOpen: boolean;
+  tourActive: boolean;
+  tourStepIndex: number;
+  tourCompleted: boolean;
   introVisible: boolean;
   introSkipPreference: boolean;
   loading: boolean;
 
+  navigateToStudio: (studio: StudioId, tab?: InspectorTabId, stageCode?: string) => void;
+  setSidebarCollapsed: (value: boolean) => void;
+  setInspectorOpen: (value: boolean) => void;
+  setInspectorPaneMode: (mode: "inspector" | "copilot") => void;
   setActiveRoute: (route: StudioRoute, subTab?: StudioSubTab) => void;
   setActiveSubTab: (subTab: StudioSubTab) => void;
   navigateToStage: (stageCode: string) => void;
@@ -253,6 +293,10 @@ export interface StudioStoreState {
   setSpatialSyntaxSummary: (summary: SpatialSyntaxSummary | null) => void;
   setCopilotOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
+  setGuideOpen: (open: boolean) => void;
+  startTour: (stepIndex?: number) => void;
+  setTourStepIndex: (index: number) => void;
+  finishTour: (markDone?: boolean) => void;
   openIntro: () => void;
   dismissIntro: (targetRoute?: StudioRoute) => void;
   setIntroSkipPreference: (skip: boolean) => void;
@@ -268,6 +312,7 @@ export interface StudioStoreState {
     preset_id?: string;
     bbox?: [number, number, number, number];
   }) => Promise<void>;
+  deleteProject: (projectId: string) => Promise<void>;
   updatePlotMassing: (plotId: string | number, params: Record<string, any>) => Promise<any>;
   applyMassingPreset: (preset: string) => Promise<any>;
   createCustomPlot: (payload: {
@@ -281,6 +326,11 @@ export interface StudioStoreState {
 }
 
 export const useStudioStore = create<StudioStoreState>((set, get) => ({
+  activeStudio: "overview",
+  activeInspectorTab: "projects",
+  sidebarCollapsed: readSidebarPreference(),
+  inspectorOpen: true,
+  inspectorPaneMode: "inspector",
   activeRoute: "home",
   activeSubTab: "diagnosis",
   activeStageCode: "05",
@@ -307,44 +357,56 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   jobs: [],
   copilotOpen: false,
   settingsOpen: false,
+  guideOpen: false,
+  tourActive: false,
+  tourStepIndex: 0,
+  tourCompleted: readTourCompleted(),
   introVisible: shouldShowIntroOnBoot(),
   introSkipPreference: readIntroSkipPreference(),
   loading: false,
 
-  setActiveRoute: (route, subTab) => {
-    const resolvedSubTab = subTab || ROUTE_DEFAULT_SUBTAB[route] || get().activeSubTab;
-    const matchingStage = STAGE_MATRIX.find(
-      (s) => s.route === route && s.subTab === resolvedSubTab
-    );
+  navigateToStudio: (studio, tab, stageCode) => {
+    const definition = STUDIOS.find((entry) => entry.id === studio);
+    const selectedTab = tab ?? definition?.tabs[0].id ?? "projects";
+    const legacy = studioToLegacyLocation(studio, selectedTab);
+    const stage = stageCode ?? Object.keys(STAGE_STUDIOS).sort().find((code) => {
+      const entry = STAGE_STUDIOS[code];
+      return entry.studio === studio && (!entry.tab || entry.tab === selectedTab);
+    }) ?? Object.keys(STAGE_STUDIOS).sort().find((code) => STAGE_STUDIOS[code].studio === studio);
     set({
-      activeRoute: route,
-      activeSubTab: resolvedSubTab,
-      ...(matchingStage ? { activeStageCode: matchingStage.code } : {}),
+      activeStudio: studio, activeInspectorTab: selectedTab,
+      activeRoute: legacy.route, activeSubTab: legacy.tab,
+      ...(stage ? { activeStageCode: stage } : {}),
     });
+  },
+
+  setSidebarCollapsed: (value) => {
+    set({ sidebarCollapsed: value });
+    try {
+      window.localStorage.setItem(SIDEBAR_STORAGE_KEY, value ? "1" : "0");
+    } catch {
+      // Restricted renderers can still use session state.
+    }
+  },
+
+  setInspectorOpen: (value) => set({ inspectorOpen: value, copilotOpen: value && get().inspectorPaneMode === "copilot" }),
+
+  setInspectorPaneMode: (mode) => set({ inspectorPaneMode: mode, copilotOpen: mode === "copilot" && get().inspectorOpen }),
+
+  setActiveRoute: (route, subTab) => {
+    const destination = legacyRouteToStudio(route, subTab ?? LEGACY_DEFAULT_TABS[route]);
+    get().navigateToStudio(destination.studio, destination.tab);
   },
 
   setActiveSubTab: (subTab) => {
-    const currentRoute = get().activeRoute;
-    const matchingStage = STAGE_MATRIX.find(
-      (s) => s.route === currentRoute && s.subTab === subTab
-    );
-    set({
-      activeSubTab: subTab,
-      ...(matchingStage ? { activeStageCode: matchingStage.code } : {}),
-    });
+    const current = get();
+    if (current.activeSubTab !== subTab) current.setActiveRoute(current.activeRoute, subTab);
   },
 
   navigateToStage: (stageCode) => {
-    const normalized = stageCode.replace(/^stage[_-]?/i, "").padStart(2, "0");
-    const target = STAGE_MATRIX.find((s) => s.code === normalized);
-    if (!target) {
-      return;
-    }
-    set({
-      activeRoute: target.route,
-      activeSubTab: target.subTab,
-      activeStageCode: target.code,
-    });
+    const code = stageCode.replace(/^stage[_-]?/i, "").padStart(2, "0");
+    const target = STAGE_STUDIOS[code];
+    if (target) get().navigateToStudio(target.studio, target.tab, code);
   },
 
   setSelectedPlotId: (plotId) => {
@@ -390,15 +452,47 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   },
 
   setCopilotOpen: (open) => {
-    set({ copilotOpen: open });
+    set({ copilotOpen: open, inspectorPaneMode: open ? "copilot" : "inspector", ...(open ? { inspectorOpen: true } : {}) });
   },
 
   setSettingsOpen: (open) => {
-    set({ settingsOpen: open });
+    set({ settingsOpen: open, ...(open ? { guideOpen: false } : {}) });
+  },
+
+  setGuideOpen: (open) => {
+    set({ guideOpen: open, ...(open ? { settingsOpen: false } : {}) });
+  },
+
+  startTour: (stepIndex = 0) => {
+    set({
+      introVisible: false,
+      guideOpen: false,
+      settingsOpen: false,
+      sidebarCollapsed: false,
+      inspectorOpen: true,
+      inspectorPaneMode: "inspector",
+      tourActive: true,
+      tourStepIndex: Math.max(0, stepIndex),
+    });
+  },
+
+  setTourStepIndex: (index) => {
+    set({ tourStepIndex: Math.max(0, index) });
+  },
+
+  finishTour: (markDone = true) => {
+    if (markDone) {
+      writeTourCompleted(true);
+    }
+    set({
+      tourActive: false,
+      tourStepIndex: 0,
+      ...(markDone ? { tourCompleted: true } : {}),
+    });
   },
 
   openIntro: () => {
-    set({ introVisible: true });
+    set({ introVisible: true, guideOpen: false, tourActive: false });
   },
 
   dismissIntro: (targetRoute) => {
@@ -608,6 +702,31 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
           ...(res?.viewport ? { projectViewport: res.viewport } : {}),
         });
       }
+      await Promise.all([get().refreshSystemHud(), get().refreshFusedPlots()]);
+    } finally {
+      set({ loading: false });
+    }
+  },
+
+  deleteProject: async (projectId) => {
+    if (!projectId || projectId === "changchun_default") return;
+    _hudReqSeq += 1;
+    _plotsReqSeq += 1;
+    _inFlightHudPromise = null;
+    _inFlightPlotsPromise = null;
+    set({ loading: true });
+    try {
+      const res = await apiDelete<any>(`/api/v1/system/projects/${encodeURIComponent(projectId)}`);
+      const nextId = res?.active_project_id || "changchun_default";
+      set({
+        activeProjectId: nextId,
+        selectedPlotId: null,
+        lockedTargetPlot: null,
+        stageBus: {},
+        fusedPlotsGeojson: null,
+        massingGeojson: null,
+        boundaryGeojson: null,
+      });
       await Promise.all([get().refreshSystemHud(), get().refreshFusedPlots()]);
     } finally {
       set({ loading: false });

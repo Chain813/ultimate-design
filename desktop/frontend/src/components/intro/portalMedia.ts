@@ -1,82 +1,51 @@
-export type PortalMediaMode = "video" | "layers" | "procedural";
+import type { IntroClipIndex, IntroPageIndex } from "./portalMath";
 
-export interface PortalMediaManifest {
-  mode: PortalMediaMode;
-  videoUrl: string | null;
-  layers: [
-    string | null,
-    string | null,
-    string | null,
-    string | null,
-    string | null,
-  ];
-  loadedLayerCount: number;
+export interface IntroMediaAssets {
+  plateUrls: readonly [string, string, string, string, string, string];
+  forwardVideoUrls: readonly [string, string, string, string, string];
+  reverseVideoUrls: readonly [string, string, string, string, string];
+  getPlateUrl: (page: IntroPageIndex) => string;
+  getVideoUrl: (clip: IntroClipIndex, direction: 1 | -1) => string;
 }
 
-const EXT_PRIORITY: readonly string[] = ["webp", "png", "jpg", "jpeg", "jfif"];
-const VIDEO_PRIORITY: readonly string[] = ["mp4", "webm"];
+export function resolveIntroAssets(): IntroMediaAssets {
+  const assetUrl = (path: string) =>
+    new URL(import.meta.env.BASE_URL + path, document.baseURI).href;
 
-// Eagerly bundle any drop-in local intro media so Electron offline file:// builds work seamlessly.
-const INTRO_ASSETS = import.meta.glob<string>(
-  "../../assets/intro/*.{mp4,webm,webp,png,jpg,jpeg,jfif}",
-  { eager: true, import: "default" }
-);
+  const plateUrls = [
+    assetUrl("intro/plates/plate-01.png"),
+    assetUrl("intro/plates/plate-02.jpg"),
+    assetUrl("intro/plates/plate-03.jpg"),
+    assetUrl("intro/plates/plate-04.jpg"),
+    assetUrl("intro/plates/plate-05.jpg"),
+    assetUrl("intro/plates/plate-06.jpg"),
+  ] as const;
 
-function pickByBasename(
-  entries: Array<[string, string]>,
-  baseName: string,
-  extPriority: readonly string[]
-): string | null {
-  const lowerBase = baseName.toLowerCase();
-  let bestUrl: string | null = null;
-  let bestRank = Number.POSITIVE_INFINITY;
+  const forwardVideoUrls = [
+    assetUrl("intro/videos/fwd-1.mp4"),
+    assetUrl("intro/videos/fwd-2.mp4"),
+    assetUrl("intro/videos/fwd-3.mp4"),
+    assetUrl("intro/videos/fwd-4.mp4"),
+    assetUrl("intro/videos/fwd-5.mp4"),
+  ] as const;
 
-  for (const [path, url] of entries) {
-    const file = path.split("/").pop()?.toLowerCase() ?? "";
-    const dotIdx = file.lastIndexOf(".");
-    if (dotIdx <= 0) continue;
-    const name = file.slice(0, dotIdx);
-    const ext = file.slice(dotIdx + 1);
-    if (name !== lowerBase) continue;
-    const rank = extPriority.indexOf(ext);
-    if (rank !== -1 && rank < bestRank) {
-      bestRank = rank;
-      bestUrl = url;
-    }
-  }
-  return bestUrl;
-}
-
-export function resolvePortalMedia(): PortalMediaManifest {
-  const entries = Object.entries(INTRO_ASSETS);
-  const videoUrl = pickByBasename(entries, "portal-transition", VIDEO_PRIORITY);
-
-  const layers: [
-    string | null,
-    string | null,
-    string | null,
-    string | null,
-    string | null,
-  ] = [
-    pickByBasename(entries, "layer-01", EXT_PRIORITY),
-    pickByBasename(entries, "layer-02", EXT_PRIORITY),
-    pickByBasename(entries, "layer-03", EXT_PRIORITY),
-    pickByBasename(entries, "layer-04", EXT_PRIORITY),
-    pickByBasename(entries, "layer-05", EXT_PRIORITY),
-  ];
-
-  const loadedLayerCount = layers.filter(Boolean).length;
-
-  const mode: PortalMediaMode = videoUrl
-    ? "video"
-    : loadedLayerCount > 0
-      ? "layers"
-      : "procedural";
+  const reverseVideoUrls = [
+    assetUrl("intro/videos/rev-1.mp4"),
+    assetUrl("intro/videos/rev-2.mp4"),
+    assetUrl("intro/videos/rev-3.mp4"),
+    assetUrl("intro/videos/rev-4.mp4"),
+    assetUrl("intro/videos/rev-5.mp4"),
+  ] as const;
 
   return {
-    mode,
-    videoUrl,
-    layers,
-    loadedLayerCount,
+    plateUrls,
+    forwardVideoUrls,
+    reverseVideoUrls,
+    getPlateUrl(page: IntroPageIndex) {
+      return plateUrls[page];
+    },
+    getVideoUrl(clip: IntroClipIndex, direction: 1 | -1) {
+      return direction === 1 ? forwardVideoUrls[clip - 1] : reverseVideoUrls[clip - 1];
+    },
   };
 }

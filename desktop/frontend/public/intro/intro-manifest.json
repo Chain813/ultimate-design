@@ -1,0 +1,35 @@
+{
+  "version": 2,
+  "plateCount": 6,
+  "clipCount": 5,
+  "plateResolution": [
+    2752,
+    1536
+  ],
+  "videoResolution": [
+    1920,
+    1080
+  ],
+  "plates": [
+    "intro/plates/plate-01.png",
+    "intro/plates/plate-02.jpg",
+    "intro/plates/plate-03.jpg",
+    "intro/plates/plate-04.jpg",
+    "intro/plates/plate-05.jpg",
+    "intro/plates/plate-06.jpg"
+  ],
+  "forwardVideos": [
+    "intro/videos/fwd-1.mp4",
+    "intro/videos/fwd-2.mp4",
+    "intro/videos/fwd-3.mp4",
+    "intro/videos/fwd-4.mp4",
+    "intro/videos/fwd-5.mp4"
+  ],
+  "reverseVideos": [
+    "intro/videos/rev-1.mp4",
+    "intro/videos/rev-2.mp4",
+    "intro/videos/rev-3.mp4",
+    "intro/videos/rev-4.mp4",
+    "intro/videos/rev-5.mp4"
+  ]
+}

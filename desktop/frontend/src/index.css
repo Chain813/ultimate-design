@@ -1,26 +1,28 @@
 @import "tailwindcss";
 @import "maplibre-gl/dist/maplibre-gl.css";
+@import "./styles/tokens.css";
+@import "./styles/materials.css";
 
 :root {
   /* Porcelain Neutral Canvas & Pure Surfaces */
-  --ud-bg-canvas: #f6f7f9;
-  --ud-bg-surface: #ffffff;
-  --ud-bg-subtle: #f1f3f7;
+  --ud-bg-canvas: var(--surface-canvas);
+  --ud-bg-surface: var(--surface-paper);
+  --ud-bg-subtle: var(--surface-secondary);
   --ud-bg-glass: rgba(255, 255, 255, 0.84);
 
   /* Hairline Borders */
-  --ud-border-subtle: rgba(15, 23, 42, 0.075);
-  --ud-border-strong: rgba(15, 23, 42, 0.14);
+  --ud-border-subtle: var(--sep-hairline);
+  --ud-border-strong: var(--sep-strong);
 
   /* Harmonized Slate-Charcoal Typography */
-  --ud-text-primary: #14171f;
-  --ud-text-secondary: #475569;
-  --ud-text-muted: #64748b;
+  --ud-text-primary: var(--label-primary);
+  --ud-text-secondary: var(--label-secondary);
+  --ud-text-muted: var(--label-tertiary);
 
   /* Semantic Accents */
-  --ud-accent: #0071e3;
-  --ud-accent-hover: #0077ed;
-  --ud-accent-soft: rgba(0, 113, 227, 0.09);
+  --ud-accent: var(--accent);
+  --ud-accent-hover: var(--accent-hover);
+  --ud-accent-soft: var(--accent-tint);
   --ud-success: #10b981;
   --ud-purple: #8b5cf6;
   --ud-warning: #f59e0b;
@@ -38,8 +40,8 @@
     0 22px 48px -10px rgba(15, 23, 42, 0.135);
 
   /* Focus Ring & Spring Motion Curves */
-  --ud-ring-focus: 0 0 0 3px rgba(0, 113, 227, 0.20);
-  --ud-ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ud-ring-focus: var(--focus-ring);
+  --ud-ease-spring: var(--ease-apple);
   --ud-ease-snappy: cubic-bezier(0.32, 0.72, 0, 1);
 }
 
@@ -55,12 +57,6 @@ body,
   width: 100%;
   height: 100%;
   background-color: var(--ud-bg-canvas);
-  background-image: radial-gradient(
-    1100px 360px at 50% -110px,
-    rgba(0, 113, 227, 0.042),
-    transparent 70%
-  );
-  background-repeat: no-repeat;
   color: var(--ud-text-primary);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
     "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI",
@@ -321,14 +317,25 @@ textarea:focus-visible,
   }
 }
 
-/* Desert Ring Intro Editorial Condensed Display Typography */
+/* Editorial Display Typography for Light-First Portal Intro */
 .ud-intro-display {
-  font-family: "Bahnschrift Condensed", "DIN Condensed", "Roboto Condensed",
-    "Arial Narrow", "Impact", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-family: "SF Pro Display", "PingFang SC", "Segoe UI Variable Display",
+    "Microsoft YaHei UI", "Hiragino Sans GB", sans-serif;
+  line-height: 1.12;
+  letter-spacing: -0.025em;
+}
+
+.ud-intro-display-light {
+  font-family: "SF Pro Display", "PingFang SC", "DengXian Light", "DengXian",
+    "Segoe UI Variable Display", "Microsoft YaHei UI", sans-serif;
   font-weight: 300;
-  line-height: 0.94;
-  letter-spacing: 0.025em;
-  font-stretch: condensed;
+  line-height: 1.14;
+  letter-spacing: -0.01em;
+}
+
+.ud-intro-mono {
+  font-family: "SF Mono", "Cascadia Mono", "Consolas", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
 }
 
 /* Custom Clean Scrollbar */
