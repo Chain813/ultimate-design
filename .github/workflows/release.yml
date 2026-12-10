@@ -271,8 +271,7 @@ jobs:
           $env:PYTHONPATH = $ws
           $env:UD_WORKSPACE_ROOT = $ws
           $env:UD_DUCKDB_EXT_DIR = $ext
-          $extPosix = $ext.Replace('\', '/')
-          & $py -c "import duckdb, fastapi, geopandas, desktop.backend.main; c=duckdb.connect(':memory:'); c.execute(\"SET extension_directory='$extPosix'; LOAD spatial;\"); c.close(); print('Packaged sidecar & offline DuckDB spatial verified')"
+          & $py -c "import os, duckdb, fastapi, geopandas, desktop.backend.main; c=duckdb.connect(':memory:'); c.execute('SET extension_directory=' + repr(os.environ['UD_DUCKDB_EXT_DIR'])); c.execute('LOAD spatial'); c.close(); print('Packaged sidecar and offline DuckDB spatial verified')"
           if (-not (Test-Path (Join-Path $unpacked "resources/app.asar.unpacked/frontend-dist/intro/plates/plate-01.webp"))) {
             throw "Missing unpacked intro assets in release/win-unpacked"
           }
