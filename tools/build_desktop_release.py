@@ -350,6 +350,12 @@ def create_windows_shortcut(target_exe: Path, shortcut_path: Path, icon_path: Pa
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(description=f"UltimateDESIGN v{APP_VERSION} Zero-Omission Desktop Release Compiler")
     parser.add_argument(
         "--target",

@@ -172,6 +172,9 @@ jobs:
       (needs.skeleton.result == 'success' || needs.skeleton.result == 'skipped') &&
       (github.event_name == 'push' || inputs.release_mode != 'hot-only')
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
 
     steps:
       - name: Resolve Release Tag & Check Existing Installer
@@ -268,7 +271,8 @@ jobs:
           $env:PYTHONPATH = $ws
           $env:UD_WORKSPACE_ROOT = $ws
           $env:UD_DUCKDB_EXT_DIR = $ext
-          & $py -c "import duckdb, fastapi, geopandas, desktop.backend.main; c=duckdb.connect(':memory:'); c.execute('LOAD spatial'); c.close(); print('Packaged sidecar & offline DuckDB spatial verified')"
+          $extPosix = $ext.Replace('\', '/')
+          & $py -c "import duckdb, fastapi, geopandas, desktop.backend.main; c=duckdb.connect(':memory:'); c.execute(\"SET extension_directory='$extPosix'; LOAD spatial;\"); c.close(); print('Packaged sidecar & offline DuckDB spatial verified')"
           if (-not (Test-Path (Join-Path $unpacked "resources/app.asar.unpacked/frontend-dist/intro/plates/plate-01.webp"))) {
             throw "Missing unpacked intro assets in release/win-unpacked"
           }

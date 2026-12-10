@@ -177,6 +177,12 @@ def build_hot_bundle(
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(description="Build UltimateDESIGN lightweight hot-update zip + manifest")
     parser.add_argument("--bundle-version", default=APP_VERSION, help="Version label advertised in hot-update-manifest.json")
     parser.add_argument("--min-shell-version", default="7.0.0", help="Minimum Electron shell version compatible with this bundle")
