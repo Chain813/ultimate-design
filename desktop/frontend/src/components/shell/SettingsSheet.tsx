@@ -72,23 +72,49 @@ export function SettingsSheet() {
   const [hotCheckResult, setHotCheckResult] = useState<UdHotUpdateCheckResult | null>(null);
   const [hotFeedback, setHotFeedback] = useState<string>("");
   const [hotReadyToRelaunch, setHotReadyToRelaunch] = useState(false);
+  const [autoUpdateEnabled, setAutoUpdateEnabled] = useState(true);
   useEffect(() => {
     if (!settingsOpen) return;
     void window.udDesktop?.getDesktopPreferences?.().then((prefs) => {
       setUnlockFps(Boolean(prefs.unlockFps));
+      setAutoUpdateEnabled(prefs.autoUpdateEnabled !== false);
       if (prefs.hotUpdateFeedUrl) setHotFeedUrl(prefs.hotUpdateFeedUrl);
     }).catch(() => {});
     void window.udDesktop?.getHotUpdateStatus?.().then((status) => {
       setHotStatus(status);
       if (status?.feedUrl) setHotFeedUrl((prev) => prev || status.feedUrl);
     }).catch(() => {});
+    void window.udDesktop?.getAutoUpdateState?.().then((st) => {
+      if (st?.phase === "ready") {
+        setHotReadyToRelaunch(true);
+        setHotFeedback(`后台已自动拉取并校验 ${st.latestVersion}，重启后立即生效。`);
+      } else if (st?.phase === "downloading") {
+        setHotProgress(st.percent ?? 0);
+        setHotFeedback(`正在后台拉取 ${st.latestVersion}…`);
+      }
+    }).catch(() => {});
     const offProgress = window.udDesktop?.onHotUpdateProgress?.((p) => {
       setHotProgress(p.percent);
     });
+    const offAuto = window.udDesktop?.onAutoUpdateState?.((st) => {
+      if (st.phase === "ready") {
+        setHotProgress(null);
+        setHotReadyToRelaunch(true);
+        setHotFeedback(`已自动下载并校验 ${st.latestVersion}，重启后立即生效。`);
+      } else if (st.phase === "downloading") {
+        setHotProgress(st.percent ?? 0);
+      }
+    });
     return () => {
       offProgress?.();
+      offAuto?.();
     };
   }, [settingsOpen]);
+
+  const toggleAutoUpdate = async (enabled: boolean) => {
+    setAutoUpdateEnabled(enabled);
+    await window.udDesktop?.setDesktopPreferences?.({ autoUpdateEnabled: enabled }).catch(() => {});
+  };
 
   const handleCheckHotUpdate = async () => {
     if (!window.udDesktop?.checkHotUpdate) return;
@@ -526,8 +552,18 @@ export function SettingsSheet() {
                   </div>
 
                   <p className="text-[11.5px] leading-relaxed text-[var(--label-secondary)]">
-                    仅拉取前端界面与空间引擎增量脚本（约 5 MB），通过 SHA-256 校验与启动自检防崩溃回退机制热替换，无需重新下载完整安装包。
+                    仅拉取前端界面与空间引擎增量脚本（约 2 MB），通过 SHA-256 校验与启动自检防崩溃回退机制热替换，无需重新下载完整安装包。
                   </p>
+
+                  <label className="flex cursor-pointer select-none items-center gap-1.5 text-[11.5px] text-[var(--label-primary)]">
+                    <input
+                      type="checkbox"
+                      checked={autoUpdateEnabled}
+                      onChange={(e) => void toggleAutoUpdate(e.target.checked)}
+                      className="accent-[var(--accent)]"
+                    />
+                    <span>每次启动自动检查更新并后台拉取轻量增量包</span>
+                  </label>
 
                   <div className="flex flex-wrap items-center gap-2">
                     <AppleButton

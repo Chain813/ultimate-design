@@ -1,11 +1,13 @@
 name: Release
 
-# Strictly triggered ONLY by explicit version tags (`v*`) or manual dispatch.
+# Strictly triggered ONLY by explicit version tags (`v*`, `hot-*`) or manual dispatch.
 # Routine pushes to `main` NEVER trigger releases or bump version numbers.
+# Tags containing `-hot` or starting with `hot-` automatically skip Windows NSIS compilation (~45s delta only).
 on:
   push:
     tags:
       - 'v*'
+      - 'hot-*'
   workflow_dispatch:
     inputs:
       tag:
@@ -42,7 +44,9 @@ permissions:
 jobs:
   skeleton:
     name: Source Skeleton Archive (Ubuntu)
-    if: github.event_name == 'push' || inputs.release_mode == 'all'
+    if: |
+      (github.event_name == 'push' && !contains(github.ref_name, '-hot') && !startsWith(github.ref_name, 'hot-')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'all')
     runs-on: ubuntu-latest
 
     steps:
@@ -170,7 +174,8 @@ jobs:
     needs: [skeleton]
     if: |
       (needs.skeleton.result == 'success' || needs.skeleton.result == 'skipped') &&
-      (github.event_name == 'push' || inputs.release_mode != 'hot-only')
+      ((github.event_name == 'push' && !contains(github.ref_name, '-hot') && !startsWith(github.ref_name, 'hot-')) ||
+       (github.event_name == 'workflow_dispatch' && inputs.release_mode != 'hot-only'))
     runs-on: windows-latest
     env:
       PYTHONUTF8: "1"

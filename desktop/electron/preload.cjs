@@ -37,6 +37,8 @@ contextBridge.exposeInMainWorld("udDesktop", {
    * Lightweight Hot-Bundle Update APIs (delta frontend/backend overlay + auto-rollback)
    */
   getHotUpdateStatus: () => ipcRenderer.invoke("ud:getHotUpdateStatus"),
+  getAutoUpdateState: () => ipcRenderer.invoke("ud:getAutoUpdateState"),
+  triggerAutoUpdateCheck: () => ipcRenderer.invoke("ud:triggerAutoUpdateCheck"),
   checkHotUpdate: (options = {}) => ipcRenderer.invoke("ud:checkHotUpdate", options),
   installHotUpdate: (payload = {}) => ipcRenderer.invoke("ud:installHotUpdate", payload),
   installLocalHotBundle: (zipPath = "") => ipcRenderer.invoke("ud:installLocalHotBundle", zipPath),
@@ -49,6 +51,12 @@ contextBridge.exposeInMainWorld("udDesktop", {
     const handler = (_event, payload) => callback(payload);
     ipcRenderer.on("ud:hot-update-progress", handler);
     return () => ipcRenderer.removeListener("ud:hot-update-progress", handler);
+  },
+  onAutoUpdateState: (callback) => {
+    if (typeof callback !== "function") return () => {};
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on("ud:auto-update-state", handler);
+    return () => ipcRenderer.removeListener("ud:auto-update-state", handler);
   },
 
   /**

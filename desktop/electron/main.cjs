@@ -118,6 +118,7 @@ function loadDesktopPreferences() {
     unlockFps: false, // Default: native display VSync (60/120/144/165/240Hz); true: unlimited FPS
     windowBounds: { width: 1600, height: 980 },
     hotUpdateFeedUrl: hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL,
+    autoUpdateEnabled: true,
   };
   try {
     const prefPath = resolvePreferencesPath();
@@ -169,6 +170,18 @@ if (!gotSingleInstanceLock) {
 
 const repoRoot = resolveWorkspaceRoot();
 let activeHotBundle = null;
+let autoUpdateState = {
+  phase: "idle",
+  currentVersion: "",
+  shellVersion: "",
+  latestVersion: "",
+  percent: 0,
+  notes: "",
+  installerUrl: "",
+  hotBundleBytes: 0,
+  error: "",
+};
+let autoUpdatePromise = null;
 let sidecarProc = null;
 let sidecarPort = 0;
 let sidecarMode = "winpython";
@@ -778,8 +791,69 @@ function buildNativeApplicationMenu() {
 }
 
 // ============================================================================
-// 3. IPC Handlers Registration
+// 3. Auto-Update Coordinator & IPC Handlers Registration
 // ============================================================================
+
+function setAutoUpdateState(nextState) {
+  autoUpdateState = { ...autoUpdateState, ...nextState };
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("ud:auto-update-state", autoUpdateState);
+  }
+}
+
+async function runBackgroundAutoUpdate(force = false) {
+  if (!force && !desktopPrefs.autoUpdateEnabled) {
+    return autoUpdateState;
+  }
+  if (!force && !app.isPackaged && desktopPrefs.hotUpdateFeedUrl === hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL) {
+    return autoUpdateState;
+  }
+  if (autoUpdatePromise) {
+    return autoUpdatePromise;
+  }
+  const fetcher =
+    electronNet && typeof electronNet.fetch === "function"
+      ? (...args) => electronNet.fetch(...args)
+      : globalThis.fetch;
+
+  autoUpdatePromise = hotUpdater
+    .autoCheckAndDownloadHotUpdate({
+      feedUrl: desktopPrefs.hotUpdateFeedUrl || hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL,
+      bundledShellVersion: app.getVersion(),
+      userDataDir: app.getPath("userData"),
+      fetchImpl: fetcher,
+      onStateChange: (next) => {
+        setAutoUpdateState(next);
+        if (next.phase === "downloading" && mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send("ud:hot-update-progress", {
+            receivedBytes: 0,
+            totalBytes: next.hotBundleBytes || 0,
+            percent: next.percent || 0,
+          });
+        }
+      },
+    })
+    .then(async (finalState) => {
+      if (finalState.phase === "ready") {
+        await session.defaultSession.clearCache().catch(() => {});
+      }
+      return finalState;
+    })
+    .finally(() => {
+      autoUpdatePromise = null;
+    });
+
+  return autoUpdatePromise;
+}
+
+function getHotUpdateStatusWithAuto() {
+  const shellVersion = app.getVersion();
+  return hotUpdater.getHotUpdateStatusSnapshot(
+    app.getPath("userData"),
+    shellVersion,
+    desktopPrefs.hotUpdateFeedUrl
+  );
+}
 
 function registerIpcHandlers() {
   ipcMain.on("ud:getRuntimeConfigSync", (event) => {
@@ -883,13 +957,17 @@ function registerIpcHandlers() {
     openDatavPopout(projectId)
   );
 
-  ipcMain.handle("ud:getHotUpdateStatus", async () =>
-    hotUpdater.getHotUpdateStatusSnapshot(
-      app.getPath("userData"),
-      app.getVersion(),
-      desktopPrefs.hotUpdateFeedUrl
-    )
-  );
+  ipcMain.handle("ud:getHotUpdateStatus", async () => getHotUpdateStatusWithAuto());
+
+  ipcMain.handle("ud:getAutoUpdateState", async () => ({
+    ...autoUpdateState,
+    currentVersion:
+      autoUpdateState.currentVersion ||
+      hotUpdater.getEffectiveAppVersion(app.getVersion(), activeHotBundle),
+    shellVersion: app.getVersion(),
+  }));
+
+  ipcMain.handle("ud:triggerAutoUpdateCheck", async () => runBackgroundAutoUpdate(true));
 
   ipcMain.handle("ud:checkHotUpdate", async (_event, options = {}) => {
     const feedUrl =
@@ -931,6 +1009,12 @@ function registerIpcHandlers() {
       },
     });
     await session.defaultSession.clearCache().catch(() => {});
+    setAutoUpdateState({
+      phase: "ready",
+      latestVersion: record.bundleVersion || "",
+      notes: record.notes || "",
+      percent: 100,
+    });
     return record;
   });
 
@@ -954,12 +1038,19 @@ function registerIpcHandlers() {
       bundledShellVersion: app.getVersion(),
     });
     await session.defaultSession.clearCache().catch(() => {});
+    setAutoUpdateState({
+      phase: "ready",
+      latestVersion: record.bundleVersion || "",
+      notes: record.notes || "",
+      percent: 100,
+    });
     return { canceled: false, record };
   });
 
   ipcMain.handle("ud:rollbackHotBundle", async () => {
     const res = hotUpdater.rollbackHotBundle(app.getPath("userData"));
     await session.defaultSession.clearCache().catch(() => {});
+    setAutoUpdateState({ phase: "idle", latestVersion: "", percent: 0, notes: "" });
     return res;
   });
 
@@ -1034,6 +1125,11 @@ async function createMainWindow(hasCustomProtocol) {
       await mainWindow.loadURL(
         `http://127.0.0.1:${sidecarPort}/?token=${encodeURIComponent(sessionToken)}`
       );
+    }
+    if (desktopPrefs.autoUpdateEnabled) {
+      setTimeout(() => {
+        void runBackgroundAutoUpdate(false);
+      }, 3500).unref();
     }
   } catch (err) {
     await mainWindow.loadURL(

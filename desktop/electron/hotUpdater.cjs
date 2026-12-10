@@ -662,6 +662,130 @@ async function downloadAndInstallHotBundle({
   return record;
 }
 
+async function autoCheckAndDownloadHotUpdate({
+  feedUrl = DEFAULT_HOT_UPDATE_FEED_URL,
+  bundledShellVersion,
+  userDataDir,
+  fetchImpl = globalThis.fetch,
+  onStateChange = null,
+}) {
+  const snapshot = getHotUpdateStatusSnapshot(userDataDir, bundledShellVersion, feedUrl);
+  const emit = (patch) => {
+    const next = {
+      currentVersion: snapshot.effectiveVersion,
+      shellVersion: bundledShellVersion,
+      latestVersion: "",
+      percent: 0,
+      notes: "",
+      installerUrl: "",
+      hotBundleBytes: 0,
+      error: "",
+      ...patch,
+    };
+    if (typeof onStateChange === "function") {
+      onStateChange(next);
+    }
+    return next;
+  };
+
+  // If a newly staged bundle is already waiting for restart, do not download again
+  const activeRecord = readActiveRecord(userDataDir);
+  if (
+    activeRecord &&
+    activeRecord.enabled !== false &&
+    activeRecord.pendingVerification &&
+    !activeRecord.verified &&
+    compareVersions(activeRecord.bundleVersion, bundledShellVersion) > 0
+  ) {
+    return emit({
+      phase: "ready",
+      latestVersion: activeRecord.bundleVersion,
+      notes: activeRecord.notes || "",
+      percent: 100,
+    });
+  }
+
+  emit({ phase: "checking" });
+  let checkRes;
+  try {
+    checkRes = await checkForHotUpdate({
+      feedUrl,
+      bundledShellVersion,
+      userDataDir,
+      fetchImpl,
+    });
+  } catch (err) {
+    // Auto-update checks on startup fail silently in offline/air-gapped studios
+    return emit({
+      phase: "idle",
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  if (checkRes.status === "up-to-date") {
+    return emit({
+      phase: "up-to-date",
+      latestVersion: checkRes.latestVersion,
+      notes: checkRes.notes || "",
+      installerUrl: checkRes.installerUrl || "",
+    });
+  }
+
+  if (checkRes.status === "installer-required") {
+    return emit({
+      phase: "installer-required",
+      latestVersion: checkRes.latestVersion,
+      notes: checkRes.notes || "",
+      installerUrl: checkRes.installerUrl || "",
+    });
+  }
+
+  emit({
+    phase: "downloading",
+    latestVersion: checkRes.latestVersion,
+    notes: checkRes.notes || "",
+    hotBundleBytes: Number(checkRes.hotBundleBytes || 0),
+    installerUrl: checkRes.installerUrl || "",
+    percent: 0,
+  });
+
+  try {
+    await downloadAndInstallHotBundle({
+      hotBundleUrl: checkRes.hotBundleUrl,
+      expectedSha256: checkRes.hotBundleSha256 || "",
+      latestVersion: checkRes.latestVersion,
+      notes: checkRes.notes || "",
+      userDataDir,
+      bundledShellVersion,
+      fetchImpl,
+      onProgress: (p) => {
+        emit({
+          phase: "downloading",
+          latestVersion: checkRes.latestVersion,
+          notes: checkRes.notes || "",
+          hotBundleBytes: Number(checkRes.hotBundleBytes || p.totalBytes || 0),
+          installerUrl: checkRes.installerUrl || "",
+          percent: Number(p.percent || 0),
+        });
+      },
+    });
+    return emit({
+      phase: "ready",
+      latestVersion: checkRes.latestVersion,
+      notes: checkRes.notes || "",
+      hotBundleBytes: Number(checkRes.hotBundleBytes || 0),
+      installerUrl: checkRes.installerUrl || "",
+      percent: 100,
+    });
+  } catch (err) {
+    return emit({
+      phase: "idle",
+      latestVersion: checkRes.latestVersion,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
 module.exports = {
   DEFAULT_HOT_UPDATE_FEED_URL,
   MAX_BOOT_FAILURES_BEFORE_ROLLBACK,
@@ -678,4 +802,5 @@ module.exports = {
   checkForHotUpdate,
   stageExtractedHotBundle,
   downloadAndInstallHotBundle,
+  autoCheckAndDownloadHotUpdate,
 };

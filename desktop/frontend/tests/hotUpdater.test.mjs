@@ -207,3 +207,87 @@ test("checkForHotUpdate detects hot-update-available, up-to-date, and installer-
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("autoCheckAndDownloadHotUpdate checks, pulls update, skips offline errors, and avoids duplicate staging", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ud-hot-auto-"));
+  try {
+    const userData = path.join(tmp, "userData");
+    const zipPath = path.join(tmp, "bundle.zip");
+    writeTestZip(zipPath, {
+      "hot-bundle-meta.json": JSON.stringify({
+        schemaVersion: 1,
+        bundleVersion: "7.2.1-hot.1",
+        minShellVersion: "7.0.0",
+        notes: "Auto background update",
+      }),
+      "frontend-dist/index.html": "<!doctype html><html><body>auto-updated</body></html>",
+    });
+    const zipBytes = fs.readFileSync(zipPath);
+    const sha = hotUpdater.computeFileSha256(zipPath);
+
+    // Offline network error must fail silently with phase="idle"
+    const offlineState = await hotUpdater.autoCheckAndDownloadHotUpdate({
+      feedUrl: "https://example.invalid/hot-update-manifest.json",
+      bundledShellVersion: "7.2.1",
+      userDataDir: userData,
+      fetchImpl: async () => {
+        throw new Error("ENOTFOUND offline");
+      },
+    });
+    assert.equal(offlineState.phase, "idle");
+
+    // Online check finds 7.2.1-hot.1 and downloads + stages cleanly
+    const phases = [];
+    const fetchImpl = async (url) => {
+      if (url.endsWith("manifest.json")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            bundleVersion: "7.2.1-hot.1",
+            minShellVersion: "7.0.0",
+            hotBundleUrl: "https://example.invalid/bundle.zip",
+            hotBundleSha256: sha,
+            hotBundleBytes: zipBytes.length,
+            notes: "Auto background update",
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([["content-length", String(zipBytes.length)]]),
+        arrayBuffer: async () => zipBytes.buffer.slice(zipBytes.byteOffset, zipBytes.byteOffset + zipBytes.byteLength),
+      };
+    };
+
+    const readyState = await hotUpdater.autoCheckAndDownloadHotUpdate({
+      feedUrl: "https://example.invalid/hot-update-manifest.json",
+      bundledShellVersion: "7.2.1",
+      userDataDir: userData,
+      fetchImpl,
+      onStateChange: (s) => phases.push(s.phase),
+    });
+    assert.equal(readyState.phase, "ready");
+    assert.equal(readyState.latestVersion, "7.2.1-hot.1");
+    assert.ok(phases.includes("checking"));
+    assert.ok(phases.includes("downloading"));
+    assert.equal(phases.at(-1), "ready");
+
+    // Calling again before restart short-circuits directly to ready without re-downloading
+    let fetchCalls = 0;
+    const cachedReady = await hotUpdater.autoCheckAndDownloadHotUpdate({
+      feedUrl: "https://example.invalid/hot-update-manifest.json",
+      bundledShellVersion: "7.2.1",
+      userDataDir: userData,
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        throw new Error("should not fetch again");
+      },
+    });
+    assert.equal(cachedReady.phase, "ready");
+    assert.equal(fetchCalls, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -25,6 +25,18 @@ export interface UdHotUpdateCheckResult {
   installerUrl?: string;
 }
 
+export interface UdAutoUpdateState {
+  phase: "idle" | "checking" | "downloading" | "ready" | "installer-required" | "up-to-date";
+  currentVersion: string;
+  shellVersion: string;
+  latestVersion: string;
+  percent: number;
+  notes: string;
+  installerUrl: string;
+  hotBundleBytes: number;
+  error: string;
+}
+
 export interface UdHotUpdateProgress {
   receivedBytes: number;
   totalBytes: number;
@@ -47,6 +59,7 @@ export interface UdRuntimeConfig {
 export interface UdDesktopPreferences {
   unlockFps?: boolean;
   hotUpdateFeedUrl?: string;
+  autoUpdateEnabled?: boolean;
   windowBounds?: { width: number; height: number };
   requiresRestart?: boolean;
 }
@@ -80,6 +93,8 @@ export interface UdDesktopBridge {
   getDesktopPreferences?: () => Promise<UdDesktopPreferences>;
   setDesktopPreferences?: (prefs: Partial<UdDesktopPreferences>) => Promise<UdDesktopPreferences>;
   getHotUpdateStatus?: () => Promise<UdHotUpdateStatus>;
+  getAutoUpdateState?: () => Promise<UdAutoUpdateState>;
+  triggerAutoUpdateCheck?: () => Promise<UdAutoUpdateState>;
   checkHotUpdate?: (options?: { feedUrl?: string }) => Promise<UdHotUpdateCheckResult>;
   installHotUpdate?: (payload: {
     hotBundleUrl: string;
@@ -93,6 +108,7 @@ export interface UdDesktopBridge {
   relaunchApp?: () => Promise<boolean>;
   openExternalUrl?: (url: string) => Promise<boolean>;
   onHotUpdateProgress?: (callback: (progress: UdHotUpdateProgress) => void) => () => void;
+  onAutoUpdateState?: (callback: (state: UdAutoUpdateState) => void) => () => void;
   pickFile: (options?: UdPickFileOptions) => Promise<string[]>;
   pickDirectory: (options?: { title?: string }) => Promise<string | null>;
   saveFileAs: (options?: UdSaveFileOptions) => Promise<string | null>;

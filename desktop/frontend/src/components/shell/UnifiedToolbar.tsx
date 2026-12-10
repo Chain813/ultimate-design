@@ -1,13 +1,29 @@
-import { AudioLines,CircleHelp,MonitorUp,PanelLeftClose,PanelRight,Search,Settings,Sparkles } from "lucide-react";
+import { useEffect, useState } from "react";
+import { AudioLines,CircleHelp,Download,MonitorUp,PanelLeftClose,PanelRight,RefreshCw,Search,Settings,Sparkles } from "lucide-react";
 import { openDatavPopout } from "../../services/apiClient";
 import { STUDIOS } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
+import type { UdAutoUpdateState } from "../../vite-env";
 import { AppleButton } from "../ui/AppleButton";
 import { ProjectSwitcherMenu } from "./ProjectSwitcherMenu";
 
 export function UnifiedToolbar({ onCommand }: { onCommand: () => void }) {
   const { activeProjectId, activeStudio, activeInspectorTab, introVisible, sidebarCollapsed, setSidebarCollapsed,
     inspectorOpen, setInspectorOpen, setSettingsOpen, guideOpen, setGuideOpen, navigateToStudio, openIntro } = useStudioStore();
+  const [autoUpdate, setAutoUpdate] = useState<UdAutoUpdateState | null>(null);
+
+  useEffect(() => {
+    void window.udDesktop?.getAutoUpdateState?.().then((state) => {
+      if (state) setAutoUpdate(state);
+    }).catch(() => {});
+    const off = window.udDesktop?.onAutoUpdateState?.((state) => {
+      setAutoUpdate(state);
+    });
+    return () => {
+      off?.();
+    };
+  }, []);
+
   const current = STUDIOS.find((studio) => studio.id === activeStudio);
   const inAigc = activeStudio === "studio" && activeInspectorTab === "aigc";
   return <header className="apple-glass-regular absolute inset-x-2.5 top-2.5 z-30 flex h-12 items-center gap-2.5 rounded-[var(--radius-chrome)] px-2.5">
@@ -18,6 +34,43 @@ export function UnifiedToolbar({ onCommand }: { onCommand: () => void }) {
       <span className="hidden min-w-0 flex-1 truncate text-xs text-[var(--label-secondary)] sm:inline">/ {current?.title ?? "项目概览"}</span>
     </div>
     <div data-tour="toolbar-utilities" className="ml-auto flex shrink-0 items-center gap-0.5">
+      {autoUpdate?.phase === "downloading" && (
+        <span
+          data-testid="toolbar-update-downloading"
+          className="mr-1 inline-flex h-7 items-center gap-1 rounded-full bg-black/[0.05] px-2.5 text-[11px] font-medium text-[var(--label-secondary)] ud-tabular"
+        >
+          <RefreshCw size={12} className="animate-spin text-[var(--accent)]" />
+          <span className="hidden md:inline">自动拉取更新 {autoUpdate.percent}%</span>
+        </span>
+      )}
+      {autoUpdate?.phase === "ready" && (
+        <button
+          type="button"
+          data-testid="toolbar-update-ready-btn"
+          title={autoUpdate.notes || `已后台拉取 ${autoUpdate.latestVersion}，点击立即重启应用`}
+          onClick={() => void window.udDesktop?.relaunchApp?.()}
+          className="mr-1 inline-flex h-7 items-center gap-1 rounded-full bg-[#34C759]/15 px-2.5 text-[11.5px] font-semibold text-[#1e8e3e] transition-colors hover:bg-[#34C759]/25 focus-visible:outline-2 focus-visible:outline-[#0071E3]"
+        >
+          <Download size={12} />
+          <span className="hidden sm:inline">已更新 {autoUpdate.latestVersion} · 重启</span>
+        </button>
+      )}
+      {autoUpdate?.phase === "installer-required" && (
+        <button
+          type="button"
+          data-testid="toolbar-installer-update-btn"
+          title={`新版本 ${autoUpdate.latestVersion} 需要完整安装包`}
+          onClick={() =>
+            autoUpdate.installerUrl
+              ? void window.udDesktop?.openExternalUrl?.(autoUpdate.installerUrl)
+              : setSettingsOpen(true)
+          }
+          className="mr-1 inline-flex h-7 items-center gap-1 rounded-full bg-[#FF9500]/15 px-2.5 text-[11.5px] font-medium text-[#b25000] transition-colors hover:bg-[#FF9500]/25"
+        >
+          <Download size={12} />
+          <span className="hidden sm:inline">新版本 {autoUpdate.latestVersion}</span>
+        </button>
+      )}
       <button
         type="button"
         data-testid="toolbar-aigc-btn"
