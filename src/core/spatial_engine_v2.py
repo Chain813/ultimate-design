@@ -16,11 +16,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+from tempfile import TemporaryDirectory
 import struct
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 import duckdb
 import numpy as np
@@ -40,6 +41,7 @@ from src.config.paths import (
 from src.core.runtime_adapter import (
     clear_all_caches,
     get_active_project_id,
+    get_bound_project_id,
     runtime_state,
     set_active_project_id,
     set_state,
@@ -286,8 +288,32 @@ class SpatialEngineV2:
     def _resolve_project_id(self, project_id: str | None = None) -> str:
         if project_id and str(project_id).strip():
             return str(project_id).strip()
+        if bound := get_bound_project_id():
+            return bound
         reg = self._ensure_registry()
         return str(reg.get("active_project_id") or DEFAULT_PROJECT_ID)
+
+    def get_boundary_area_m2(self, project_id: str | None = None) -> float | None:
+        pid = self._resolve_project_id(project_id)
+        with self._get_project_lock(pid):
+            self.ensure_project_initialized(pid)
+            conn = self._get_connection(pid)
+            row = self._fetch_one(
+                conn, "SELECT ST_Area_Spheroid(ST_FlipCoordinates(ST_Union_Agg(geom))) FROM boundary"
+            )
+            return float(row[0]) if row and row[0] is not None else None
+
+    def count_invalid_geometries(self, layer: str, project_id: str) -> int:
+        if layer not in SUPPORTED_MVT_LAYERS:
+            raise ValueError(f"Unknown spatial layer: {layer}")
+        with self._get_project_lock(project_id):
+            conn = self._get_connection(project_id)
+            row = conn.execute(
+                f'SELECT count(*) FROM "{layer}" WHERE geom IS NULL OR ST_IsEmpty(geom) '
+                'OR NOT ST_IsValid(geom) OR ST_XMin(geom) < -180 OR ST_XMax(geom) > 180 '
+                'OR ST_YMin(geom) < -90 OR ST_YMax(geom) > 90'
+            ).fetchone()
+            return int(row[0])
 
     def _project_dir(self, project_id: str) -> Path:
         pdir = self.projects_root / project_id
@@ -371,13 +397,17 @@ class SpatialEngineV2:
                 )
                 conn = duckdb.connect(":memory:")
             self._load_spatial_extension(conn)
+            try:
+                conn.execute("SET geometry_always_xy = false")
+            except duckdb.CatalogException:
+                pass  # Spatial releases before DuckDB 2.0 use latitude-first spheroid functions.
             self._connections[project_id] = conn
             return conn
 
     def list_projects(self) -> list[dict[str, Any]]:
         """Return all registered projects with active status flag."""
         reg = self._ensure_registry()
-        active_id = reg["active_project_id"]
+        active_id = get_bound_project_id() or reg["active_project_id"]
         result: list[dict[str, Any]] = []
         for pid, meta in reg["projects"].items():
             item = dict(meta)
@@ -390,7 +420,7 @@ class SpatialEngineV2:
     def get_active_project(self) -> dict[str, Any]:
         """Return metadata for the currently active project."""
         reg = self._ensure_registry()
-        active_id = reg["active_project_id"]
+        active_id = get_bound_project_id() or reg["active_project_id"]
         meta = dict(reg["projects"].get(active_id) or self._default_project_entry())
         meta["project_id"] = active_id
         meta["is_active"] = True
@@ -790,7 +820,7 @@ class SpatialEngineV2:
         SELECT
             CAST(row_number() OVER () AS INTEGER) AS id,
             {name_expr} AS name,
-            ST_Area("{geom_col}") * {_DEG2_TO_M2_439} AS area_m2,
+            ST_Area_Spheroid(ST_FlipCoordinates("{geom_col}")) AS area_m2,
             ST_XMin("{geom_col}") AS min_lon,
             ST_YMin("{geom_col}") AS min_lat,
             ST_XMax("{geom_col}") AS max_lon,
@@ -819,11 +849,7 @@ class SpatialEngineV2:
             if "name" in cols
             else "'地块_' || CAST(row_number() OVER () AS VARCHAR)"
         )
-        area_expr = (
-            f'COALESCE(TRY_CAST("{cols["shape_area"]}" AS DOUBLE), ST_Area("{geom_col}") * {_DEG2_TO_M2_439})'
-            if "shape_area" in cols
-            else f'ST_Area("{geom_col}") * {_DEG2_TO_M2_439}'
-        )
+        area_expr = f'ST_Area_Spheroid(ST_FlipCoordinates("{geom_col}"))'
         posix_src = str(src_path.resolve()).replace("\\", "/")
         sql = f"""
         CREATE TABLE plots AS
@@ -866,7 +892,7 @@ class SpatialEngineV2:
             {style_expr} AS prop_style,
             {hname_expr} AS hist_name,
             {hbatch_expr} AS hist_batch,
-            ST_Area("{geom_col}") * {_DEG2_TO_M2_439} AS footprint_m2,
+            ST_Area_Spheroid(ST_FlipCoordinates("{geom_col}")) AS footprint_m2,
             ST_XMin("{geom_col}") AS min_lon,
             ST_YMin("{geom_col}") AS min_lat,
             ST_XMax("{geom_col}") AS max_lon,
@@ -899,7 +925,7 @@ class SpatialEngineV2:
             {type_expr} AS lu_type,
             {gb_expr} AS gb_code,
             {color_expr} AS color,
-            ST_Area("{geom_col}") * {_DEG2_TO_M2_439} AS area_m2,
+            ST_Area_Spheroid(ST_FlipCoordinates("{geom_col}")) AS area_m2,
             ST_XMin("{geom_col}") AS min_lon,
             ST_YMin("{geom_col}") AS min_lat,
             ST_XMax("{geom_col}") AS max_lon,
@@ -1510,7 +1536,7 @@ class SpatialEngineV2:
                      AND ST_Intersects(p.geom, b.geom)
                     WHERE p.plot_id = ?
                     """,
-                    [_DEG2_TO_M2_439, _DEG2_TO_M2_439, pid],
+                    [local_deg2_m2, local_deg2_m2, pid],
                 ).fetchall()[0]
 
                 bldg_count = int(b_row[0]) if b_row else 0
@@ -1545,14 +1571,17 @@ class SpatialEngineV2:
                         avg_floor = float(b_fb[3])
                         gfa_sum = fp_sum * avg_floor
                         hist_cnt = int(b_fb[4])
-                    else:
+                    elif proj_id == DEFAULT_PROJECT_ID:
                         bldg_count = max(5, int(area_m2 / 2500.0))
                         fp_sum = area_m2 * 0.32
                         avg_floor = 2.5
                         gfa_sum = fp_sum * avg_floor
 
-                bcr = round(min(0.88, max(0.05, fp_sum / max(1.0, area_m2))), 4)
-                far = round(max(0.10, gfa_sum / max(1.0, area_m2)), 4)
+                bcr = round(min(0.88, fp_sum / max(1.0, area_m2)), 4)
+                far = round(gfa_sum / max(1.0, area_m2), 4)
+                if proj_id == DEFAULT_PROJECT_ID:
+                    bcr = max(0.05, bcr)
+                    far = max(0.10, far)
                 avg_floor = round(max(1.0, avg_floor), 2)
 
                 # 2. Dominant landuse join (safe when landuse table is empty in clean student projects)
@@ -1591,7 +1620,7 @@ class SpatialEngineV2:
                     poi_cnt = int(p_row[0]) if p_row else 0
                     if poi_cnt > 0:
                         break
-                if poi_cnt == 0:
+                if poi_cnt == 0 and proj_id == DEFAULT_PROJECT_ID:
                     poi_cnt = max(4, int(round(area_m2 / 5000.0)))
 
                 area_ha = max(0.1, area_m2 / 10000.0)
@@ -3023,13 +3052,36 @@ class SpatialEngineV2:
         layer_type: str,
         file_path: str | Path,
         project_id: str | None = None,
+        source_crs: str | None = None,
     ) -> dict[str, Any]:
         """Ingest a local vector or tabular file into the project's DuckDB workspace without modifying data/gis/."""
-        src_path = Path(file_path)
-        if not src_path.exists():
-            raise FileNotFoundError(f"Local file not found: {src_path}")
-
         clean_layer = (layer_type or "").strip().lower()
+        return self.ingest_local_layers({clean_layer: Path(file_path)}, project_id, source_crs)[clean_layer]
+
+    def ingest_local_layers(
+        self,
+        sources: dict[str, Path],
+        project_id: str | None = None,
+        source_crs: str | None = None,
+        check_cancelled: Callable[[], None] | None = None,
+        before_commit: Callable[[], None] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Validate and replace a batch of project layers together."""
+        vector_readers = {
+            "boundary": self._ingest_boundary, "plots": self._ingest_plots,
+            "buildings": self._ingest_buildings, "landuse": self._ingest_landuse,
+            "roads": self._ingest_roads, "rails": self._ingest_rails, "water": self._ingest_water,
+        }
+        csv_readers = {
+            "poi": self._ingest_poi, "traffic": self._ingest_traffic,
+            "gvi": self._ingest_gvi, "nlp": self._ingest_nlp,
+        }
+        for layer, source in sources.items():
+            if layer not in vector_readers and layer not in csv_readers:
+                raise ValueError(f"不支持的图层类型：{layer}")
+            if not source.is_file():
+                raise FileNotFoundError(f"文件不存在：{source}")
+
         proj_id = self._resolve_project_id(project_id)
         plock = self._get_project_lock(proj_id)
 
@@ -3039,53 +3091,88 @@ class SpatialEngineV2:
             pq_dir = self._parquet_dir(proj_id)
             raw_dir = self._project_dir(proj_id) / "raw"
 
-            # Copy snapshot into project's raw/ folder
-            snap_path = raw_dir / src_path.name
-            if src_path.resolve() != snap_path.resolve():
-                shutil.copy2(src_path, snap_path)
+            with TemporaryDirectory(prefix="ingest-", dir=raw_dir) as staging:
+                normalized_sources = {
+                    layer: self._normalize_import_source(source, layer, Path(staging), source_crs)
+                    if layer in vector_readers else source
+                    for layer, source in sources.items()
+                }
+                results = {}
+                conn.execute("BEGIN TRANSACTION")
+                try:
+                    for layer, source in normalized_sources.items():
+                        if check_cancelled:
+                            check_cancelled()
+                        staged_parquet = Path(staging) / f"{layer}.parquet"
+                        conn.execute(f'DROP TABLE IF EXISTS "{layer}"')
+                        if layer in vector_readers:
+                            cnt = vector_readers[layer](conn, source, staged_parquet)
+                        else:
+                            cnt = csv_readers[layer](conn, staged_parquet, custom_csv=source)
+                        if cnt == 0:
+                            raise ValueError(f"{layer} 图层没有可入库的有效记录。")
+                        conn.execute(
+                            "INSERT OR REPLACE INTO stage_bus VALUES ('00', ?, ?, ?)",
+                            [f"layer_source_{layer}", json.dumps({"file": sources[layer].name, "count": cnt}), time.time()],
+                        )
+                        results[layer] = {
+                            "status": "ok", "project_id": proj_id, "layer": layer,
+                            "feature_count": int(cnt), "source_path": str(sources[layer]),
+                        }
+                    if "roads" in sources:
+                        conn.execute("DROP TABLE IF EXISTS road_syntax_v2")
+                    conn.execute("DROP TABLE IF EXISTS fused_plots")
+                    if before_commit:
+                        before_commit()
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
 
-            pq_target = pq_dir / f"{clean_layer}.parquet"
-            if pq_target.exists():
-                pq_target.unlink()
-            conn.execute(f'DROP TABLE IF EXISTS "{clean_layer}"')
+                self._bump_version(proj_id)
+                self._mvt_cache.clear()
+                for layer in sources:
+                    cache = pq_dir / f"{layer}.parquet"
+                    staged = Path(staging) / cache.name
+                    try:
+                        if staged.exists():
+                            staged.replace(cache)
+                        else:
+                            cache.unlink(missing_ok=True)
+                    except OSError as exc:
+                        logger.warning("图层 %s 已提交，Parquet 缓存更新失败：%s", layer, exc)
+                if "roads" in sources:
+                    try:
+                        (pq_dir / "road_syntax_v2.parquet").unlink(missing_ok=True)
+                    except OSError as exc:
+                        logger.warning("旧路网句法缓存暂时无法删除：%s", exc)
+            return results
 
-            if clean_layer == "boundary":
-                cnt = self._ingest_boundary(conn, snap_path, pq_target)
-            elif clean_layer == "plots":
-                cnt = self._ingest_plots(conn, snap_path, pq_target)
-            elif clean_layer == "buildings":
-                cnt = self._ingest_buildings(conn, snap_path, pq_target)
-            elif clean_layer == "landuse":
-                cnt = self._ingest_landuse(conn, snap_path, pq_target)
-            elif clean_layer == "roads":
-                cnt = self._ingest_roads(conn, snap_path, pq_target)
-                conn.execute("DROP TABLE IF EXISTS road_syntax_v2")
-            elif clean_layer == "rails":
-                cnt = self._ingest_rails(conn, snap_path, pq_target)
-            elif clean_layer == "water":
-                cnt = self._ingest_water(conn, snap_path, pq_target)
-            elif clean_layer == "poi":
-                cnt = self._ingest_poi(conn, pq_target, custom_csv=snap_path)
-            elif clean_layer == "traffic":
-                cnt = self._ingest_traffic(conn, pq_target, custom_csv=snap_path)
-            elif clean_layer == "gvi":
-                cnt = self._ingest_gvi(conn, pq_target, custom_csv=snap_path)
-            elif clean_layer == "nlp":
-                cnt = self._ingest_nlp(conn, pq_target, custom_csv=snap_path)
-            else:
-                raise ValueError(f"Unsupported layer_type for ingestion: {layer_type}")
+    @staticmethod
+    def _normalize_import_source(source: Path, layer: str, staging: Path, source_crs: str | None) -> Path:
+        import geopandas as gpd
 
-            conn.execute("DROP TABLE IF EXISTS fused_plots")
-            self._bump_version(proj_id)
-            self._mvt_cache.clear()
-
-            return {
-                "status": "ok",
-                "project_id": proj_id,
-                "layer": clean_layer,
-                "feature_count": int(cnt),
-                "source_path": str(src_path),
-            }
+        try:
+            data = gpd.read_file(source)
+            if source_crs:
+                data = data.set_crs(source_crs, allow_override=True)
+            if data.crs is None:
+                raise ValueError("文件缺少坐标系，请指定源坐标系。")
+            data = data.to_crs("EPSG:4326")
+            if data.empty or not (data.geometry.is_valid & ~data.geometry.is_empty & data.geometry.notna()).all():
+                raise ValueError("图层为空或含无效几何，请检查自相交、空几何等问题。")
+            x0, y0, x1, y1 = data.total_bounds
+            if not (-180 <= x0 <= x1 <= 180 and -90 <= y0 <= y1 <= 90):
+                raise ValueError("坐标超出 WGS84 范围，请检查源坐标系。")
+            if layer in {"boundary", "plots", "buildings", "landuse"} and not data.geom_type.isin(["Polygon", "MultiPolygon"]).all():
+                raise ValueError("该图层需要面或多面几何。")
+            if layer in {"roads", "rails"} and not data.geom_type.isin(["LineString", "MultiLineString"]).all():
+                raise ValueError("该图层需要线或多线几何。")
+            normalized = staging / f"{layer}.geojson"
+            data.to_file(normalized, driver="GeoJSON", index=False)
+        except Exception as exc:
+            raise ValueError(f"无法导入 {layer} 图层：{exc}") from exc
+        return normalized
 
     # ═══════════════════════════════════════════════════════════════════
     # 7. Persistent Stage Bus (DuckDB ACID Table)
@@ -3177,7 +3264,7 @@ class SpatialEngineV2:
                 "COALESCE(SUM(CASE WHEN height_m >= 24 THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0), 0) "
                 "FROM buildings",
             )
-            bnd_row = self._fetch_one(conn, "SELECT COALESCE(SUM(area_m2), 1600000) / 10000.0 FROM boundary")
+            boundary_ha = round((self.get_boundary_area_m2(proj_id) or 0.0) / 10000.0, 1)
             poi_cnt_row = self._fetch_one(conn, "SELECT COUNT(*) FROM poi")
             gvi_cnt_row = self._fetch_one(conn, "SELECT COUNT(*) FROM gvi")
             poi_rows = conn.execute("SELECT name, lon, lat FROM poi LIMIT 80").fetchall()
@@ -3197,12 +3284,12 @@ class SpatialEngineV2:
             labels = ["≤2F", "3-4F", "5-7F", "8-14F", "15F+"]
             return {
                 "hud": {
-                    "boundary_ha": round(float(bnd_row[0]), 1) if bnd_row and bnd_row[0] else 156.4,
+                    "boundary_ha": boundary_ha,
                     "building_count": int(b_row[0]) if b_row else 0,
                     "poi_count": int(poi_cnt_row[0]) if poi_cnt_row else 342,
                     "gvi_count": int(gvi_cnt_row[0]) if gvi_cnt_row else 447,
                 },
-                "boundary_ha": round(float(bnd_row[0]), 1) if bnd_row and bnd_row[0] else 156.4,
+                "boundary_ha": boundary_ha,
                 "building_count": int(b_row[0]) if b_row else 0,
                 "poi_count": int(poi_cnt_row[0]) if poi_cnt_row else 342,
                 "gvi_count": int(gvi_cnt_row[0]) if gvi_cnt_row else 447,

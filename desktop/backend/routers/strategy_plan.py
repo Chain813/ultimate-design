@@ -931,7 +931,10 @@ def _compute_landuse_sandbox_payload(params: dict[str, Any] | None = None) -> di
     site_cfg = get_site_config() or {}
     site_city = get_site_city() or site_cfg.get("city", "长春市") or "长春市"
     site_name = get_site_name() or site_cfg.get("name", "伪满皇宫周边街区") or "伪满皇宫周边街区"
-    total_area_ha = float(site_cfg.get("area_ha", 160.0) or 160.0)
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+    boundary_area_m2 = get_spatial_engine_v2().get_boundary_area_m2()
+    total_area_ha = (boundary_area_m2 or 0.0) / 10000.0
     target_plot = _resolve_target_plot()
 
     saved = load_stage_output("08", SK.LANDUSE_SANDBOX, {})
@@ -1009,7 +1012,8 @@ def _compute_landuse_sandbox_payload(params: dict[str, Any] | None = None) -> di
 
     evaluation = (
         f"【{site_city}{site_name}用地沙盘实时核算】"
-        f"规划总用地 {total_area_ha:.1f} ha，目标综合容积率 {target_far:.2f}（法定上限 ≤{statutory_far_max:.2f}，{'✅ 合规' if far_compliant else '⚠️ 超限'}），"
+        + (f"规划总用地 {total_area_ha:.1f} ha，" if boundary_area_m2 else "工程缺少研究范围红线，无法计算用地规模。")
+        + f"目标综合容积率 {target_far:.2f}（试算上限 ≤{statutory_far_max:.2f}，{'范围内' if far_compliant else '超限'}），"
         f"总计容建筑面积约 {total_gfa_m2/10000.0:.2f} 万㎡。"
         f"绿地与开敞空间占比由现状 2.9% 提升至 {green_open:.1f}%（折算重点地块绿地率约 {plot_green_equivalent:.1f}%，"
         f"{'✅ 满足法定绿地底线' if green_compliant else '⚠️ 建议继续提高绿地占比至15%以上'}）；"

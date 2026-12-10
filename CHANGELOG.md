@@ -2,6 +2,16 @@
 
 本项目核心版本变更记录于此。v6.5.0 及更早历史日志已归档至 [docs/history/CHANGELOG_ARCHIVE.md](./docs/history/CHANGELOG_ARCHIVE.md)。
 
+## [v7.2.1] - 2026-12-10
+### 导言原片无损画质回归、轻量热更新引擎、WebGL 渲染稳定性修复与云端流水线加固
+* **导言原片画质回归与第 3 幕重构 (`DesertRingIntro`)**：
+  * 全部 5 段正向转场视频改回原始 `-c:v copy` 无重编码 1080p 码流、倒放视频采用原生 24fps 帧步输出，替换全新 `2720×1530` 水景拱门第 3 帧静画与穿门过渡视频（`fwd-3.mp4` / `rev-3.mp4`），并优化 Electron `app://` `app.asar.unpacked` 物理直读与 Blob 内存预缓存。
+* **轻量级热更新加载器 (`hotUpdater.cjs` & `tools/build_hot_bundle.py`)**：
+  * 新增零依赖安全热更新模块，支持优先从 `%APPDATA%/hot-bundles` 叠加加载前端静态包与 Python 后端 `PYTHONPATH` 增量补丁（约 2 MB，无需重复下载 500+ MB 安装包），支持 SHA-256 校验、`zip-slip` 防护、连续启动失败自动回退及离线 `.zip` 本地导入。
+* **三维画布与云端打包修复**：
+  * 修复 Windows ANGLE D3D11 下 `SpatialMap3D` GVI `ColumnLayer` 与 `_shadow` 引起的 `CONTEXT_LOST_WEBGL` 上下文丢失及高度单位比例问题。
+  * 修复 `.github/workflows/release.yml` PowerShell tag 预检报错、GeoParquet 预热方法名与 `pnpm` 环境初始化，新增 `hot-update`（约 45 秒）增量发布任务与打包端 Python/DuckDB 离线自检。
+
 ## [v7.2.0] - 2026-12-08
 ### 空间之门六页 2K 启动片头、全应用 Apple HIG 重构与对话式 AI 效果图工坊
 * **六页原画 2K + 五段原版 1080p 硬件视频整页片头 (`DesertRingIntro`)**：

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ultimatedesign"
-version = "7.2.0"
+version = "7.2.1"
 description = "AI-powered urban design and micro-renewal planning decision support platform"
 requires-python = ">=3.13,<3.14"
 license = {text = "CC-BY-NC-4.0"}

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, Compass, Download, FileArchive, FileCheck2, FileCode2, FileText, FolderOpen, GraduationCap, Layers, Loader2, MapPin, Printer, RefreshCw, RotateCcw, Settings, UserCheck, X, ZoomIn, ZoomOut } from "lucide-react";
 import { AppleButton } from "../../components/ui";
-import { apiGet, apiPost, buildApiUrl, streamSSE } from "../../services/apiClient";
+import { apiGet, apiPost, buildApiUrl, pickLocalFile, streamSSE } from "../../services/apiClient";
 import { useStudioStore } from "../../store/useStudioStore";
 import type { FusedPlot,SystemSettingsPayload } from "../../types/api";
 import { formatBytesTabular,type useGuidelineArtifact } from "./deliveryShared";
@@ -226,6 +226,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
   const refreshJobs = useStudioStore((store) => store.refreshJobs);
   const settingsOpen = useStudioStore((store) => store.settingsOpen);
   const activeProjectId = useStudioStore((store) => store.activeProjectId);
+  const [a3SourcePath, setA3SourcePath] = useState("");
   const navigateToStage = useStudioStore((store) => store.navigateToStage);
   const { trackStream, releaseStream } = useActiveStreams();
   const { chapters, fullManuscript, setGuidelineDocxPath, setGuidelineDownloadUrl, setGuidelineSizeBytes } = guidelineArtifact;
@@ -324,8 +325,16 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
   ]);
 
   useEffect(() => {
+    let current = true;
+    setDrawings(DEFAULT_DRAWINGS);
+    setA3SourcePath("");
+    setDxfDownloadUrl(undefined);
+    setReportDownloadUrl(undefined);
+    setGuidelineDownloadUrl(undefined);
+    setCompletionNotice(null);
     apiGet<any>("/api/v1/delivery/stage13/drawings")
       .then((res) => {
+        if (!current) return;
         const renderedList: Array<any> = Array.isArray(res?.rendered_drawings)
           ? res.rendered_drawings
           : [];
@@ -414,6 +423,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
         }
       })
       .catch(() => {});
+    return () => { current = false; };
   }, [activeProjectId]);
 
   const awaitBackgroundJob = useCallback(
@@ -577,6 +587,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
         drawing_type: selectedDrawingCode,
         code: selectedDrawingCode,
         title: currentDrawing.name,
+        image_path: a3SourcePath || undefined,
         chapter: currentDrawing.category,
         scale_text: currentDrawing.scale.replace(/\s+/g, ""),
         description_lines: currentDrawing.descriptionLines,
@@ -750,7 +761,9 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
       setCompletionNotice({
         tone: "success",
         title: "AutoCAD 2000 (AC1015) 米制工程 DXF 已生成",
-        detail: `ANSI_936 中文零乱码 · 5 大国标图层 1:1 米制坐标已写入`,
+        detail: res?.missing_layers?.length
+          ? `已导出当前工程图层。缺少 ${res.missing_layers.join("、")}。`
+          : "当前工程图层已按 1:1 米制坐标写入。",
         targetPath: outPath,
         downloadUrl: res?.download_url,
         sizeBytes: Number(res?.size_bytes) || undefined,
@@ -779,10 +792,9 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
   const handleCompileWordReport = async () => {
     setCompilingReport(true);
     const ts = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-    const modeTitle =
-      reportMode === "full_161"
-        ? "161页级全本答辩说明书"
-        : "轻量级核心成果报告 (~28页)";
+    const modeTitle = activeProjectId === "changchun_default"
+      ? (reportMode === "full_161" ? "全本答辩说明书" : "精简核心成果报告")
+      : (reportMode === "full_161" ? "完整工程阶段成果汇编" : "已完成阶段成果汇编");
     setReportLogs((prev) => [
       ...prev.slice(-8),
       `[${ts}] 正在启动 ${modeTitle} 编译流水线 (靶向单元：${targetPlot.name})…`,
@@ -1178,7 +1190,17 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
         <span>拼装 A3 图框</span>
       </AppleButton>
 
-      <AppleButton variant="secondary" size="sm" onClick={handlePrintA3Pdf}>
+      {activeProjectId !== "changchun_default" && (
+        <AppleButton variant="secondary" size="sm" onClick={async () => {
+          const [file] = await pickLocalFile({ filters: [{ name: "图纸", extensions: ["png", "jpg", "jpeg"] }] });
+          if (file) setA3SourcePath(file);
+        }}>
+          <FolderOpen className="h-3.5 w-3.5" />
+          <span>{a3SourcePath ? "已选工程底图" : "选择工程底图"}</span>
+        </AppleButton>
+      )}
+
+      <AppleButton variant="secondary" size="sm" onClick={handlePrintA3Pdf} disabled={!currentDrawing.a3Url && !currentDrawing.imageUrl}>
         <Printer className="h-3.5 w-3.5" />
         <span>导出 A3 PDF</span>
       </AppleButton>

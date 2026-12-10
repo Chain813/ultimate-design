@@ -170,7 +170,7 @@ def test_retrieve_rag_context_cross_city_isolation(monkeypatch):
 def test_add_custom_document_and_retrieval_boost(monkeypatch, tmp_path):
     """Verify add_custom_document chunks, persists, and boosts custom project documents."""
     custom_file = tmp_path / "custom_rag_knowledge.json"
-    monkeypatch.setattr("src.engines.rag_engine.resolve_path", lambda p: custom_file if "custom_rag" in str(p) else (ROOT_DIR / p))
+    monkeypatch.setattr("src.engines.rag_engine._custom_rag_path", lambda: custom_file)
     monkeypatch.setattr("src.config.site.get_site_city", lambda: "成都市")
     monkeypatch.setattr("src.config.site.get_site_name", lambda: "祠堂街城市更新单元")
 

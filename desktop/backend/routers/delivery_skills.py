@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import time
 from typing import Any
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
@@ -25,6 +26,8 @@ from pydantic import BaseModel, Field
 from desktop.backend.job_manager import JobContext, get_job_manager
 from src.config import GIS_FILES, ROOT_DIR, resolve_path
 from src.config.paths import get_writable_output_dir
+from src.core.runtime_adapter import bind_project, get_active_project_id
+from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID
 from src.config.site import (
     get_author_info,
     get_institution_info,
@@ -60,6 +63,44 @@ from src.workflow.stage_keys import SK
 logger = logging.getLogger("ultimateDESIGN.backend.delivery_skills")
 
 router = APIRouter(prefix="/api/v1/delivery", tags=["delivery"])
+
+
+def _delivery_folder() -> tuple[Path, str]:
+    folder = get_writable_output_dir() / "deliverables"
+    url = "/output/deliverables"
+    project_id = get_active_project_id()
+    if project_id != DEFAULT_PROJECT_ID:
+        return folder / project_id, f"{url}/{project_id}"
+    return folder, url
+
+
+def _project_base_map(code: str) -> Image.Image:
+    import geopandas as gpd
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+    engine = get_spatial_engine_v2()
+    if code not in {"dr_004", "dr_005"} or "00_layer_source_boundary" not in engine.load_stage_bus_flat():
+        raise HTTPException(422, "请先导入本工程红线生成区位或范围示意图，其他图种需要提供本工程的成图。")
+    features = engine.get_layer_geojson("boundary")["features"]
+    if not features:
+        raise HTTPException(422, "当前工程缺少可用的红线。")
+    frame = gpd.GeoDataFrame.from_features(features, crs="EPSG:4326")
+    frame = frame.to_crs(frame.estimate_utm_crs())
+    min_x, min_y, max_x, max_y = frame.total_bounds
+    scale = min(1440 / max(max_x - min_x, 1), 970 / max(max_y - min_y, 1))
+    cx, cy = (min_x + max_x) / 2, (min_y + max_y) / 2
+    img = Image.new("RGB", (1600, 1130), "#f6f8f6")
+    draw = ImageDraw.Draw(img)
+
+    def pixels(ring):
+        return [(800 + (x - cx) * scale, 565 - (y - cy) * scale) for x, y, *_ in ring.coords]
+
+    for geom in frame.geometry:
+        for poly in geom.geoms if geom.geom_type == "MultiPolygon" else (geom,):
+            draw.polygon(pixels(poly.exterior), fill="#e8efe8", outline="#c43136", width=4)
+            for hole in poly.interiors:
+                draw.polygon(pixels(hole), fill="#f6f8f6", outline="#c43136", width=2)
+    return img
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -203,6 +244,7 @@ class Stage09StreamRequest(BaseModel):
 
 
 class Stage11PhasingUpdateRequest(BaseModel):
+    project_id: str | None = None
     plots: list[dict[str, Any]] | None = None
     phases: list[dict[str, Any]] | None = None
     region_phasing: str | None = None
@@ -401,12 +443,31 @@ def post_stage09_generate_stream(req: Stage09StreamRequest):
 
 def _build_stage11_phasing_payload(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
     tp = _resolve_target_plot()
-    diags = get_plot_diagnostics() or []
     saved = load_stage_output("11", "phasing_payload", {})
     if not isinstance(saved, dict):
         saved = {}
     src = {**saved, **(overrides or {})}
 
+    if get_active_project_id() != DEFAULT_PROJECT_ID:
+        from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+        plots = src.get("plots")
+        if not isinstance(plots, list):
+            plots = [
+                {"plot_id": p["plot_id"], "name": p["name"], "area_ha": p["area_ha"]}
+                for p in get_spatial_engine_v2().build_fused_plots_table()
+            ]
+        phases = src.get("phases") or []
+        return {
+            "status": "ok", "target_plot": tp, "plots": plots, "classification_table": plots,
+            "phases": phases, "echarts_gantt": [],
+            "region_phasing": src.get("region_phasing") or "",
+            "investment_estimate": {
+                "total_investment_yi_cny": round(sum(float(p.get("investment_yi_cny") or 0) for p in plots), 2),
+            },
+        }
+
+    diags = get_plot_diagnostics() or []
     default_plots = []
     if diags:
         modes = ["改 (存量桁架活化+局部拆违)", "留 (工业遗产保护修缮)", "改 (街巷风貌微更新)", "留/改 (社区公服织补)", "拆/改 (TOD门户复合改造)"]
@@ -539,15 +600,15 @@ def _build_stage11_phasing_payload(overrides: dict[str, Any] | None = None) -> d
 def get_stage11_phasing() -> dict[str, Any]:
     """Return Stage 11 dual-layer '拆/改/留' classification table, 3-phase schedule, investment estimate, and Gantt dataset."""
     payload = _build_stage11_phasing_payload()
-    save_stage_output("11", "phasing_payload", payload)
-    save_stage_output("11", "region_phasing", payload["region_phasing"])
     return payload
 
 
 @router.put("/stage11/phasing")
 def put_stage11_phasing(req: Stage11PhasingUpdateRequest) -> dict[str, Any]:
     """Update Stage 11 '拆/改/留' classification table and 3-phase implementation schedule."""
-    raw = {k: v for k, v in req.model_dump().items() if v is not None}
+    if req.project_id and req.project_id != get_active_project_id():
+        raise HTTPException(409, "工程已切换，请重新打开分期台账。")
+    raw = req.model_dump(exclude={"project_id"}, exclude_none=True)
     payload = _build_stage11_phasing_payload(overrides=raw)
     save_stage_output("11", "phasing_payload", payload)
     save_stage_output("11", "region_phasing", payload["region_phasing"])
@@ -625,9 +686,10 @@ def _build_default_9_chapters(tp: dict[str, Any]) -> tuple[dict[str, str], str]:
 def get_stage12_state() -> dict[str, Any]:
     """Return 9-chapter statutory guideline structure and current generated text."""
     tp = _resolve_target_plot()
-    chapters_map, default_full = _build_default_9_chapters(tp)
+    demo = get_active_project_id() == DEFAULT_PROJECT_ID
+    chapters_map, default_full = _build_default_9_chapters(tp) if demo else ({}, "")
     saved_full = load_stage_output("12", SK.DESIGN_GUIDELINE, "")
-    full_text = saved_full if (isinstance(saved_full, str) and len(saved_full) > 300) else default_full
+    full_text = saved_full if (isinstance(saved_full, str) and saved_full.strip()) else default_full
 
     chapters_list = []
     for sec in GUIDELINE_SECTIONS:
@@ -638,7 +700,7 @@ def get_stage12_state() -> dict[str, Any]:
                 "title": f"第{cid}章 {sec['title']}",
                 "description": sec["description"],
                 "data_hint": sec["data_hint"],
-                "content": chapters_map.get(cid, ""),
+                "content": chapters_map.get(cid, "") if demo else load_stage_output("12", f"guideline_section_{cid}", ""),
             }
         )
 
@@ -660,7 +722,17 @@ def post_stage12_generate_stream(req: Stage12StreamRequest | None = None):
         target_plot_id=body.target_plot_id,
         target_plot_name=body.target_plot_name,
     )
-    chapters_map, fallback_full = _build_default_9_chapters(tp)
+    demo = get_active_project_id() == DEFAULT_PROJECT_ID
+    if demo:
+        chapters_map, fallback_full = _build_default_9_chapters(tp)
+    else:
+        chapters_map = {
+            section["id"]: "待编制。请依据本工程资料核对适用的属地规定，并填写经确认的指标。"
+            for section in GUIDELINE_SECTIONS
+        }
+        fallback_full = "\n\n".join(
+            f"## 第{s['id']}章 {s['title']}\n\n{chapters_map[s['id']]}" for s in GUIDELINE_SECTIONS
+        )
 
     rag_chunks = retrieve_rag_context(f"{tp.get('name')} 城市设计导则 容积率 限高 绿地率 历史保护", top_k=3) or []
     rag_policy_str = "\n".join(
@@ -690,6 +762,8 @@ def post_stage12_generate_stream(req: Stage12StreamRequest | None = None):
 
     if body.custom_prompt:
         prompt += f"\n补充要求：{body.custom_prompt}"
+    if not demo:
+        prompt += "\n形成待复核的编制草稿。未核实的数值请写待核对，案例和异地资料只用于参考。"
 
     def _event_gen():
         yield _sse_event("start", {"chapter_id": cid or "all", "target_plot": tp.get("name")})
@@ -717,7 +791,13 @@ def post_stage12_generate_stream(req: Stage12StreamRequest | None = None):
 
         if cid:
             save_stage_output("12", f"guideline_section_{cid}", accumulated)
-            _, updated_full = _build_default_9_chapters(tp)
+            if demo:
+                _, updated_full = _build_default_9_chapters(tp)
+            else:
+                updated_full = "\n\n".join(
+                    text for s in GUIDELINE_SECTIONS
+                    if isinstance(text := load_stage_output("12", f"guideline_section_{s['id']}", ""), str) and text.strip()
+                )
             save_stage_output("12", SK.DESIGN_GUIDELINE, updated_full)
         else:
             save_stage_output("12", SK.DESIGN_GUIDELINE, accumulated)
@@ -735,7 +815,8 @@ def post_stage12_export_docx(req: Stage12ExportDocxRequest | None = None) -> dic
     city = get_site_city() or "长春市"
     site_name = get_site_name() or "伪满皇宫周边街区"
 
-    _, default_full = _build_default_9_chapters(tp)
+    demo = get_active_project_id() == DEFAULT_PROJECT_ID
+    default_full = _build_default_9_chapters(tp)[1] if demo else ""
     saved_full = load_stage_output("12", SK.DESIGN_GUIDELINE, "")
     assembled_chapters = ""
     if isinstance(body.chapters, list) and body.chapters:
@@ -751,13 +832,17 @@ def post_stage12_export_docx(req: Stage12ExportDocxRequest | None = None) -> dic
         assembled_chapters = "\n\n".join(str(v).strip() for v in body.chapters.values() if str(v).strip())
 
     text_content = (
-        body.content
+        (body.content or "").strip()
         or assembled_chapters
-        or (saved_full if (isinstance(saved_full, str) and len(saved_full) > 200) else default_full)
+        or (saved_full.strip() if isinstance(saved_full, str) else "")
+        or default_full
     )
-    doc_title = body.title or f"{city}{site_name}更新规划设计·法定城市设计导则"
+    if not text_content:
+        raise HTTPException(422, "请先编制或填写当前工程的导则内容。")
+    default_title = "法定城市设计导则" if demo else "城市设计导则草稿（待复核）"
+    doc_title = body.title or f"{city}{site_name}更新规划设计·{default_title}"
 
-    deliverables_dir = get_writable_output_dir() / "deliverables"
+    deliverables_dir, url_prefix = _delivery_folder()
     out_path = _safe_deliverable_path(deliverables_dir, body.filename, ".docx", "statutory_guideline")
 
     buf = generate_official_word_doc(title=doc_title, text_content=text_content)
@@ -770,7 +855,7 @@ def post_stage12_export_docx(req: Stage12ExportDocxRequest | None = None) -> dic
         "file_path": resolved_p,
         "output_path": resolved_p,
         "docx_path": resolved_p,
-        "download_url": f"/output/deliverables/{out_path.name}",
+        "download_url": f"{url_prefix}/{out_path.name}",
         "size_bytes": out_path.stat().st_size,
     }
 
@@ -808,12 +893,14 @@ def get_stage13_drawings() -> dict[str, Any]:
     module_files = sorted(p.stem for p in drawings_dir.glob("dr_*.py")) if drawings_dir.exists() else []
 
     rendered_pngs: list[dict[str, Any]] = []
-    for folder, url_prefix in [
-        (get_writable_output_dir() / "deliverables", "/output/deliverables"),
-        (ROOT_DIR / "static" / "atlas", "/static/atlas"),
-        (get_writable_output_dir() / "high_precision", "/output/high_precision"),
-        (ROOT_DIR / "static", "/static"),
-    ]:
+    folders = [_delivery_folder()]
+    if get_active_project_id() == DEFAULT_PROJECT_ID:
+        folders.extend([
+            (ROOT_DIR / "static" / "atlas", "/static/atlas"),
+            (get_writable_output_dir() / "high_precision", "/output/high_precision"),
+            (ROOT_DIR / "static", "/static"),
+        ])
+    for folder, url_prefix in folders:
         if folder.exists():
             for p in sorted(folder.glob("*.png"), key=lambda x: x.stat().st_mtime, reverse=True)[:15]:
                 rendered_pngs.append(
@@ -836,7 +923,7 @@ def get_stage13_drawings() -> dict[str, Any]:
 @router.post("/stage13/render-drawing")
 def post_stage13_render_drawing(req: Stage13RenderDrawingRequest) -> dict[str, Any]:
     """Render a selected drawing (`dr_004`, `dr_014`, `dr_051`, etc.) and return image URL & file path."""
-    deliverables_dir = get_writable_output_dir() / "deliverables"
+    deliverables_dir, url_prefix = _delivery_folder()
     deliverables_dir.mkdir(parents=True, exist_ok=True)
 
     cat_item = next(
@@ -846,6 +933,14 @@ def post_stage13_render_drawing(req: Stage13RenderDrawingRequest) -> dict[str, A
     title = req.title or cat_item["title"]
     safe_code = re.sub(r"[^a-zA-Z0-9_-]", "_", cat_item["code"])
     out_path = deliverables_dir / f"{safe_code}_{int(time.time())}.png"
+
+    if get_active_project_id() != DEFAULT_PROJECT_ID:
+        _project_base_map(safe_code).save(out_path, "PNG")
+        return {
+            "status": "ok", "drawing_type": safe_code, "title": title,
+            "file_path": str(out_path), "output_path": str(out_path),
+            "image_url": f"{url_prefix}/{out_path.name}", "scale_text": "示意图",
+        }
 
     # Fast high-res engineering sheet rendering
     try:
@@ -879,14 +974,14 @@ def post_stage13_render_drawing(req: Stage13RenderDrawingRequest) -> dict[str, A
         "title": title,
         "file_path": resolved_p,
         "output_path": resolved_p,
-        "image_url": f"/output/deliverables/{out_path.name}",
+        "image_url": f"{url_prefix}/{out_path.name}",
     }
 
 
 @router.post("/stage13/compose-a3")
 def post_stage13_compose_a3(req: Stage13ComposeA3Request) -> dict[str, Any]:
     """Compose a standard A3 framed engineering drawing sheet via `frame_generator` and save to `output/deliverables/`."""
-    deliverables_dir = get_writable_output_dir() / "deliverables"
+    deliverables_dir, url_prefix = _delivery_folder()
     deliverables_dir.mkdir(parents=True, exist_ok=True)
 
     lookup_key = (req.code or req.drawing_type or "dr_004").strip()
@@ -908,8 +1003,13 @@ def post_stage13_compose_a3(req: Stage13ComposeA3Request) -> dict[str, Any]:
     site_name = get_site_name() or "伪满皇宫周边街区"
     tp = _resolve_target_plot()
 
-    base_path = Path(req.image_path) if (req.image_path and Path(req.image_path).exists()) else (ROOT_DIR / "static" / "research_scope_2d.png")
-    if base_path.exists():
+    base_path = Path(req.image_path) if req.image_path else None
+    if base_path is not None and not base_path.is_file():
+        raise HTTPException(422, "未找到所选底图。")
+    demo = get_active_project_id() == DEFAULT_PROJECT_ID
+    if base_path is None and not demo:
+        main_img = _project_base_map(lookup_key.lower().replace("-", "_"))
+    elif (base_path := base_path or (ROOT_DIR / "static" / "research_scope_2d.png")).is_file():
         with Image.open(base_path) as im:
             main_img = im.convert("RGB").copy()
     else:
@@ -926,6 +1026,9 @@ def post_stage13_compose_a3(req: Stage13ComposeA3Request) -> dict[str, Any]:
         ("公园绿地生态廊道 (G)", "#22C55E"),
         ("历史风貌保护核", "#A855F7"),
     ]
+    if not demo:
+        summary_text = req.summary or "本图基于当前工程数据绘制，供方案讨论和数据核对。"
+        legend_items = [("研究范围红线", "#C43136")] if not req.image_path else []
 
     from src.config.user_settings import load_user_settings
 
@@ -941,7 +1044,7 @@ def post_stage13_compose_a3(req: Stage13ComposeA3Request) -> dict[str, Any]:
         summary=summary_text,
         legend_items=legend_items,
         drawing_number=eff_number,
-        scale_text=req.scale_text,
+        scale_text=req.scale_text if demo or req.image_path else "示意图",
         author=req.author or student_author or "规划设计组",
         author_id=req.author_id or student_id or "UD-2026",
         organization=req.organization or student_school or "UltimateDESIGN 城市设计工作站",
@@ -955,7 +1058,7 @@ def post_stage13_compose_a3(req: Stage13ComposeA3Request) -> dict[str, Any]:
     preview_sheet.save(out_path, "PNG")
 
     resolved_p = str(out_path.resolve())
-    rel_url = f"/output/deliverables/{out_path.name}"
+    rel_url = f"{url_prefix}/{out_path.name}"
     return {
         "status": "ok",
         "title": eff_title,
@@ -975,11 +1078,12 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
     body = req or Stage13ExportDxfRequest()
-    deliverables_dir = get_writable_output_dir() / "deliverables"
+    deliverables_dir, url_prefix = _delivery_folder()
     out_path = _safe_deliverable_path(deliverables_dir, body.filename, ".dxf", "statutory_masterplan_AC1015")
 
     layers_dict: dict[str, Any] = {}
     engine = get_spatial_engine_v2()
+    demo = get_active_project_id() == DEFAULT_PROJECT_ID
 
     def _fc_to_gdf(fc: dict[str, Any] | None) -> gpd.GeoDataFrame | None:
         if not isinstance(fc, dict) or not fc.get("features"):
@@ -997,7 +1101,7 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
         bnd_gdf = None
     if bnd_gdf is not None:
         layers_dict["01_BOUNDARY"] = bnd_gdf
-    else:
+    elif demo:
         b_path = resolve_path(str(GIS_FILES["boundary"]))
         if b_path.exists():
             layers_dict["01_BOUNDARY"] = gpd.read_file(str(b_path))
@@ -1009,7 +1113,7 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
         bldg_gdf = None
     if bldg_gdf is not None:
         layers_dict["02_EXISTING_BLDG"] = bldg_gdf
-    else:
+    elif demo:
         bldg_path = resolve_path(str(GIS_FILES["buildings"]))
         if bldg_path.exists():
             layers_dict["02_EXISTING_BLDG"] = gpd.read_file(str(bldg_path), rows=int(body.max_buildings))
@@ -1035,7 +1139,7 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
 
     if proposed_gdf is not None:
         layers_dict["03_PROPOSED_BLDG"] = proposed_gdf
-    else:
+    elif demo:
         plots_path = resolve_path(str(GIS_FILES["plots"]))
         if plots_path.exists():
             layers_dict["03_PROPOSED_BLDG"] = gpd.read_file(str(plots_path))
@@ -1047,7 +1151,7 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
         roads_gdf = None
     if roads_gdf is not None:
         layers_dict["04_ROAD_CENTER"] = roads_gdf
-    else:
+    elif demo:
         roads_path = resolve_path(str(GIS_FILES["roads"]))
         if roads_path.exists():
             layers_dict["04_ROAD_CENTER"] = gpd.read_file(str(roads_path), rows=600)
@@ -1057,7 +1161,7 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
         lu_gdf = _fc_to_gdf(engine.get_layer_geojson("landuse", limit=400))
     except Exception:
         lu_gdf = None
-    if lu_gdf is None:
+    if lu_gdf is None and demo:
         lu_path = resolve_path(str(GIS_FILES["landuse"]))
         if lu_path.exists():
             lu_gdf = gpd.read_file(str(lu_path), rows=400)
@@ -1065,9 +1169,15 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
         col_t = "lu_type" if "lu_type" in lu_gdf.columns else ("Type" if "Type" in lu_gdf.columns else None)
         if col_t:
             gdf_green = lu_gdf[lu_gdf[col_t].astype(str).str.contains("绿|园|广场|G|park|green", case=False, na=False)]
-            layers_dict["05_GREEN_SPACE"] = gdf_green if not gdf_green.empty else lu_gdf.head(15)
-        else:
+            if not gdf_green.empty:
+                layers_dict["05_GREEN_SPACE"] = gdf_green
+            elif demo:
+                layers_dict["05_GREEN_SPACE"] = lu_gdf.head(15)
+        elif demo:
             layers_dict["05_GREEN_SPACE"] = lu_gdf.head(15)
+
+    if not layers_dict:
+        raise HTTPException(422, "当前工程缺少可导出的矢量图层，请先导入红线或地块。")
 
     export_multi_layer_dxf(
         gdfs=layers_dict,
@@ -1085,10 +1195,11 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
         "extrusion_thickness_39": True,
         "layers": list(STANDARD_GB_LAYERS.keys()),
         "active_layers_exported": list(layers_dict.keys()),
+        "missing_layers": [layer for layer in STANDARD_GB_LAYERS if layer not in layers_dict],
         "file_path": resolved_p,
         "output_path": resolved_p,
         "dxf_path": resolved_p,
-        "download_url": f"/output/deliverables/{out_path.name}",
+        "download_url": f"{url_prefix}/{out_path.name}",
         "size_bytes": out_path.stat().st_size,
     }
 
@@ -1110,17 +1221,9 @@ def post_stage13_compile_report(req: Stage13CompileReportRequest | None = None) 
     org_name = body.organization or str(settings.get("STUDENT_SCHOOL") or "").strip() or inst_info.get("name", "建筑与规划学院")
 
     mode = "full" if (body.mode or "").lower() == "full" else "light"
-    out_path = deliverables_dir / f"urban_design_report_{mode}_{int(time.time())}.docx"
-    download_url = f"/output/deliverables/{out_path.name}"
-
-    # Pre-create an initial valid .docx synchronously so immediate file existence checks pass
-    city = get_site_city() or "长春市"
-    site_name = get_site_name() or "伪满皇宫周边街区"
-    initial_buf = generate_official_word_doc(
-        title=f"{city}{site_name}城市更新规划设计完整报告 ({mode.upper()})",
-        text_content=str(load_stage_output("12", SK.DESIGN_GUIDELINE, "") or "正在后台编译全阶段章节..."),
-    )
-    out_path.write_bytes(initial_buf.getvalue())
+    project_id = get_active_project_id()
+    out_path = deliverables_dir / project_id / f"urban_design_report_{mode}_{uuid4().hex[:12]}.docx"
+    download_url = f"/output/deliverables/{project_id}/{out_path.name}"
 
     def _compile_worker(ctx: JobContext) -> dict[str, Any]:
         ctx.update(progress=10, message=f"启动 {mode} 报告编译流水线...", log=f"作者: {author_name} ({author_id})")
@@ -1138,32 +1241,61 @@ def post_stage13_compile_report(req: Stage13CompileReportRequest | None = None) 
         def _on_log(msg: str):
             ctx.log(msg)
 
-        if mode == "full":
-            chapters, docx_buf = run_full_pipeline(
-                student=student,
-                progress_callback=_on_prog,
-                log_callback=_on_log,
-            )
-        else:
-            chapters, docx_buf = run_light_pipeline(
-                student=student,
-                progress_callback=_on_prog,
-                log_callback=_on_log,
-            )
+        with bind_project(project_id):
+            if project_id == DEFAULT_PROJECT_ID:
+                pipeline = run_full_pipeline if mode == "full" else run_light_pipeline
+                chapters, docx_buf = pipeline(student=student, progress_callback=_on_prog, log_callback=_on_log)
+            else:
+                from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
-        raw_docx = docx_buf.getvalue() if hasattr(docx_buf, "getvalue") else bytes(docx_buf)
-        out_path.write_bytes(raw_docx)
-        save_stage_output("13", SK.FINAL_REPORT, str(out_path.resolve()))
+                engine = get_spatial_engine_v2()
+                stored = engine.load_stage_bus_flat(project_id)
+                selected = (
+                    ("空间诊断", f"04_{SK.DIAGNOSIS_REPORT}"),
+                    ("总体构思", f"06_{SK.DESIGN_CONCEPT}"),
+                    ("协商结果", f"07_{SK.NEGOTIATION_RESULT}"),
+                    ("空间结构", f"08_{SK.SPATIAL_STRUCTURE}"),
+                    ("设计导则", f"12_{SK.DESIGN_GUIDELINE}"),
+                )
+                chapters = {title: stored[key] for title, key in selected if isinstance(stored.get(key), str) and stored[key].strip()}
+                missing = [title for title, _ in selected if title not in chapters]
+                if not chapters or (mode == "full" and missing):
+                    raise RuntimeError("请先完成本工程阶段成果：" + "、".join(missing))
+                _on_prog(1, 2, "汇编已保存的工程阶段成果")
+                project_name = engine.get_active_project()["name"]
+                body_sections = "\n\n".join(f"## {title}\n{text}" for title, text in chapters.items())
+                header = f"阶段成果汇编 · {student.name} · {student.college}"
+                if missing:
+                    header += "\n尚未纳入：" + "、".join(missing)
+                docx_buf = generate_official_word_doc(
+                    title=f"{project_name}规划设计阶段成果（待复核）",
+                    text_content=f"{header}\n\n{body_sections}",
+                )
+            if any(text.startswith("[生成失败]") for text in chapters.values()):
+                raise RuntimeError("部分章节生成失败。请检查模型配置或任务日志。")
+            ctx.check_cancelled()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = out_path.with_suffix(".tmp")
+            try:
+                tmp_path.write_bytes(docx_buf.getvalue())
+                ctx.begin_commit()
+                tmp_path.replace(out_path)
+                save_stage_output("13", SK.FINAL_REPORT, str(out_path.resolve()))
+            except Exception:
+                out_path.unlink(missing_ok=True)
+                raise
+            finally:
+                tmp_path.unlink(missing_ok=True)
         ctx.update(
             progress=100,
             message="项目设计报告 Word 编译完成",
             log=f"已输出至 {out_path.resolve()} (共 {len(chapters)} 节)",
-            output_path=str(out_path.resolve()),
         )
         return {
             "output_path": str(out_path.resolve()),
             "download_url": download_url,
             "sections_count": len(chapters),
+            "size_bytes": out_path.stat().st_size,
             "mode": mode,
         }
 
@@ -1173,16 +1305,11 @@ def post_stage13_compile_report(req: Stage13CompileReportRequest | None = None) 
         fn=_compile_worker,
     )
 
-    resolved_p = str(out_path.resolve())
     return {
         "status": "ok",
         "mode": mode,
         "job_id": job_snap["job_id"],
         "job": job_snap,
-        "file_path": resolved_p,
-        "output_path": resolved_p,
-        "docx_path": resolved_p,
-        "download_url": download_url,
     }
 
 

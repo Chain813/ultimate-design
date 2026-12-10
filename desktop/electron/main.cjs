@@ -9,6 +9,8 @@ const {
   shell,
   protocol,
   screen,
+  session,
+  net: electronNet,
 } = require("electron");
 const path = require("path");
 const fs = require("fs");
@@ -17,6 +19,7 @@ const http = require("http");
 const crypto = require("crypto");
 const { pathToFileURL } = require("url");
 const { spawn, execSync } = require("child_process");
+const hotUpdater = require("./hotUpdater.cjs");
 
 // ============================================================================
 // 1. Pre-Ready GPU & High-Refresh-Rate Engine Configuration
@@ -114,6 +117,7 @@ function loadDesktopPreferences() {
   const defaults = {
     unlockFps: false, // Default: native display VSync (60/120/144/165/240Hz); true: unlimited FPS
     windowBounds: { width: 1600, height: 980 },
+    hotUpdateFeedUrl: hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL,
   };
   try {
     const prefPath = resolvePreferencesPath();
@@ -164,6 +168,7 @@ if (!gotSingleInstanceLock) {
 }
 
 const repoRoot = resolveWorkspaceRoot();
+let activeHotBundle = null;
 let sidecarProc = null;
 let sidecarPort = 0;
 let sidecarMode = "winpython";
@@ -331,11 +336,16 @@ function spawnSidecar(port) {
   const { command, args } = discoverSidecarCommand(port);
   const writableUserDir = resolveWritableUserDataDir();
   const bundledDuckdbExt = path.join(process.resourcesPath || "", "runtime", "duckdb_extensions");
+  const pythonPathEntries = [];
+  if (activeHotBundle && activeHotBundle.workspaceDir && fs.existsSync(activeHotBundle.workspaceDir)) {
+    pythonPathEntries.push(activeHotBundle.workspaceDir);
+  }
+  pythonPathEntries.push(repoRoot);
   const env = {
     ...process.env,
     PYTHONNOUSERSITE: "1",
     PYTHONUTF8: "1",
-    PYTHONPATH: repoRoot,
+    PYTHONPATH: pythonPathEntries.join(path.delimiter),
     UD_SESSION_TOKEN: sessionToken,
     UD_PARENT_PID: String(process.pid),
     UD_PORT: String(port),
@@ -392,13 +402,21 @@ function stopSidecar() {
 
 function getRuntimeConfigObject() {
   const primaryDisplay = screen.getPrimaryDisplay();
+  const shellVersion = app.getVersion();
+  const hotUpdateStatus = hotUpdater.getHotUpdateStatusSnapshot(
+    app.getPath("userData"),
+    shellVersion,
+    desktopPrefs.hotUpdateFeedUrl
+  );
   return {
     apiBaseUrl: `http://127.0.0.1:${sidecarPort}`,
     sessionToken,
-    version: app.getVersion(),
+    version: hotUpdater.getEffectiveAppVersion(shellVersion, activeHotBundle),
+    shellVersion,
+    hotUpdate: hotUpdateStatus,
     platform: process.platform,
     isPackaged: app.isPackaged,
-    sidecarMode,
+    sidecarMode: activeHotBundle?.workspaceDir ? `${sidecarMode}+hot` : sidecarMode,
     unlockFps: Boolean(desktopPrefs.unlockFps),
     displayRefreshHz: primaryDisplay?.displayFrequency || 60,
   };
@@ -451,11 +469,47 @@ function buildLoadingSplashDataUrl(message) {
 }
 
 /**
- * Register custom `app://ultimatedesign/` protocol serving bundled dist/ directly from app.asar
+ * Resolve `app.asar.unpacked` real disk path when a resource was unpacked via `asarUnpack`,
+ * bypassing Node/Electron's synchronous ASAR shim for zero-stall 60fps video streaming.
+ */
+function resolveUnpackedPhysicalFile(targetPath) {
+  const token = `${path.sep}app.asar${path.sep}`;
+  const idx = targetPath.indexOf(token);
+  if (idx !== -1) {
+    const unpackedCandidate =
+      targetPath.slice(0, idx) +
+      `${path.sep}app.asar.unpacked${path.sep}` +
+      targetPath.slice(idx + token.length);
+    if (fs.existsSync(unpackedCandidate)) {
+      return unpackedCandidate;
+    }
+  }
+  return targetPath;
+}
+
+function resolveSafeDistFile(baseDir, pathname) {
+  if (!baseDir || !fs.existsSync(baseDir)) return null;
+  const normalizedBase = path.normalize(baseDir);
+  const candidate = path.normalize(path.join(normalizedBase, pathname));
+  if (!candidate.startsWith(normalizedBase)) return null;
+  try {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      return candidate;
+    }
+  } catch (_err) {
+    // ignore stat error
+  }
+  return null;
+}
+
+/**
+ * Register custom `app://ultimatedesign/` protocol serving active lightweight hot-update
+ * bundle overlay first, falling back seamlessly to bundled app.asar / app.asar.unpacked assets.
  */
 function registerDesktopAppProtocol() {
   const distDir = resolveFrontendDistDir();
-  if (!distDir) return false;
+  const hotFrontendDir = activeHotBundle?.frontendDir || null;
+  if (!distDir && !hotFrontendDir) return false;
 
   protocol.handle("app", (request) => {
     const url = new URL(request.url);
@@ -463,15 +517,24 @@ function registerDesktopAppProtocol() {
     if (pathname === "/" || pathname === "") {
       pathname = "/index.html";
     }
-    const candidate = path.normalize(path.join(distDir, pathname));
-    const safeTarget = candidate.startsWith(path.normalize(distDir))
-      ? candidate
-      : path.join(distDir, "index.html");
-    const finalFile = fs.existsSync(safeTarget) && fs.statSync(safeTarget).isFile()
-      ? safeTarget
-      : path.join(distDir, "index.html");
+    const resolvedHot = resolveSafeDistFile(hotFrontendDir, pathname);
+    const resolvedBundled = resolveSafeDistFile(distDir, pathname);
+    const resolvedEntry =
+      resolvedHot ||
+      resolvedBundled ||
+      resolveSafeDistFile(hotFrontendDir, "/index.html") ||
+      path.join(distDir, "index.html");
+    const finalFile = resolveUnpackedPhysicalFile(resolvedEntry);
 
-    // Support HTTP Range (206 Partial Content) so HTML5 <video> scroll scrubbing seeks instantaneously on app://
+    const ext = path.extname(finalFile).toLowerCase();
+    const isImmutableMedia =
+      finalFile.includes(`${path.sep}intro${path.sep}`) ||
+      ext === ".mp4" ||
+      ext === ".webm" ||
+      ext === ".webp";
+    const cacheHeader = isImmutableMedia ? "public, max-age=31536000, immutable" : "no-cache";
+
+    // Support HTTP Range (206 Partial Content) so HTML5 <video> streams with zero-copy 1MB disk chunks on app://
     const rangeHeader = request.headers.get("range");
     if (rangeHeader) {
       const stat = fs.statSync(finalFile);
@@ -481,7 +544,6 @@ function registerDesktopAppProtocol() {
         const start = match[1] ? Math.min(total - 1, parseInt(match[1], 10)) : 0;
         const end = match[2] ? Math.min(total - 1, parseInt(match[2], 10)) : total - 1;
         const chunkSize = Math.max(0, end - start + 1);
-        const ext = path.extname(finalFile).toLowerCase();
         const mime =
           ext === ".mp4"
             ? "video/mp4"
@@ -494,7 +556,11 @@ function registerDesktopAppProtocol() {
                   : ext === ".jpg" || ext === ".jpeg"
                     ? "image/jpeg"
                     : "application/octet-stream";
-        const stream = fs.createReadStream(finalFile, { start, end });
+        const stream = fs.createReadStream(finalFile, {
+          start,
+          end,
+          highWaterMark: 1024 * 1024,
+        });
         const { Readable } = require("stream");
         return new Response(Readable.toWeb(stream), {
           status: 206,
@@ -503,6 +569,7 @@ function registerDesktopAppProtocol() {
             "Accept-Ranges": "bytes",
             "Content-Length": String(chunkSize),
             "Content-Type": mime,
+            "Cache-Control": cacheHeader,
           },
         });
       }
@@ -682,6 +749,10 @@ function buildNativeApplicationMenu() {
       label: "帮助(&H)",
       submenu: [
         {
+          label: "检查轻量热更新...",
+          click: () => sendMenuCommand("open-settings", { section: "hot-update" }),
+        },
+        {
           label: "硬件加速与空间算力诊断...",
           click: () => openHardwareDiagnosticsDialog(),
         },
@@ -811,6 +882,106 @@ function registerIpcHandlers() {
   ipcMain.handle("ud:openDatavPopoutWindow", async (_event, projectId = "changchun_default") =>
     openDatavPopout(projectId)
   );
+
+  ipcMain.handle("ud:getHotUpdateStatus", async () =>
+    hotUpdater.getHotUpdateStatusSnapshot(
+      app.getPath("userData"),
+      app.getVersion(),
+      desktopPrefs.hotUpdateFeedUrl
+    )
+  );
+
+  ipcMain.handle("ud:checkHotUpdate", async (_event, options = {}) => {
+    const feedUrl =
+      (options?.feedUrl && String(options.feedUrl).trim()) ||
+      desktopPrefs.hotUpdateFeedUrl ||
+      hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL;
+    if (options?.feedUrl && feedUrl !== desktopPrefs.hotUpdateFeedUrl) {
+      saveDesktopPreferences({ hotUpdateFeedUrl: feedUrl });
+    }
+    const fetcher =
+      electronNet && typeof electronNet.fetch === "function"
+        ? (...args) => electronNet.fetch(...args)
+        : globalThis.fetch;
+    return hotUpdater.checkForHotUpdate({
+      feedUrl,
+      bundledShellVersion: app.getVersion(),
+      userDataDir: app.getPath("userData"),
+      fetchImpl: fetcher,
+    });
+  });
+
+  ipcMain.handle("ud:installHotUpdate", async (_event, payload = {}) => {
+    const fetcher =
+      electronNet && typeof electronNet.fetch === "function"
+        ? (...args) => electronNet.fetch(...args)
+        : globalThis.fetch;
+    const record = await hotUpdater.downloadAndInstallHotBundle({
+      hotBundleUrl: payload.hotBundleUrl,
+      expectedSha256: payload.expectedSha256 || "",
+      latestVersion: payload.latestVersion || "",
+      notes: payload.notes || "",
+      userDataDir: app.getPath("userData"),
+      bundledShellVersion: app.getVersion(),
+      fetchImpl: fetcher,
+      onProgress: (progress) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send("ud:hot-update-progress", progress);
+        }
+      },
+    });
+    await session.defaultSession.clearCache().catch(() => {});
+    return record;
+  });
+
+  ipcMain.handle("ud:installLocalHotBundle", async (_event, explicitPath = "") => {
+    let zipPath = explicitPath;
+    if (!zipPath) {
+      const res = await dialog.showOpenDialog(mainWindow, {
+        title: "选择本地轻量热更新包 (.zip)",
+        filters: [{ name: "UltimateDESIGN 热更新包 (zip)", extensions: ["zip"] }],
+        properties: ["openFile"],
+      });
+      if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
+        return { canceled: true };
+      }
+      zipPath = res.filePaths[0];
+    }
+    const record = hotUpdater.stageExtractedHotBundle({
+      zipPath,
+      source: "local-zip",
+      userDataDir: app.getPath("userData"),
+      bundledShellVersion: app.getVersion(),
+    });
+    await session.defaultSession.clearCache().catch(() => {});
+    return { canceled: false, record };
+  });
+
+  ipcMain.handle("ud:rollbackHotBundle", async () => {
+    const res = hotUpdater.rollbackHotBundle(app.getPath("userData"));
+    await session.defaultSession.clearCache().catch(() => {});
+    return res;
+  });
+
+  ipcMain.handle("ud:confirmHotBundleBoot", async () =>
+    hotUpdater.confirmHotBundleBoot(app.getPath("userData"))
+  );
+
+  ipcMain.handle("ud:openExternalUrl", async (_event, targetUrl) => {
+    if (typeof targetUrl === "string" && /^https?:\/\//i.test(targetUrl.trim())) {
+      await shell.openExternal(targetUrl.trim());
+      return true;
+    }
+    return false;
+  });
+
+  ipcMain.handle("ud:relaunchApp", async () => {
+    isQuitting = true;
+    stopSidecar();
+    app.relaunch();
+    app.exit(0);
+    return true;
+  });
 }
 
 // ============================================================================
@@ -884,6 +1055,10 @@ app.on("second-instance", () => {
 
 if (gotSingleInstanceLock) {
   app.whenReady().then(async () => {
+    activeHotBundle = hotUpdater.resolveActiveHotBundle(
+      app.getPath("userData"),
+      app.getVersion()
+    );
     const hasCustomProtocol = registerDesktopAppProtocol();
     registerIpcHandlers();
     buildNativeApplicationMenu();

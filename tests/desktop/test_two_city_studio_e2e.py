@@ -160,7 +160,7 @@ def test_two_city_studio_wizard_end_to_end(
             # 5. Export statutory guideline DOCX — verify localized city text & zero Changchun leakage
             docx_resp = client.post(
                 "/api/v1/delivery/stage12/export-docx",
-                json={"filename": f"{preset_id}_guideline.docx"},
+                json={"filename": f"{preset_id}_guideline.docx", "content": f"{expected_city}自编控制条文样例。"},
             )
             assert docx_resp.status_code == 200, docx_resp.text
             docx_path = Path(docx_resp.json()["file_path"])

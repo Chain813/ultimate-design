@@ -25,6 +25,8 @@ from pydantic import BaseModel, Field
 from desktop.backend.job_manager import JobContext, get_job_manager
 from src.config import GIS_FILES, ROOT_DIR, resolve_path
 from src.config.paths import get_writable_output_dir
+from src.core.runtime_adapter import get_active_project_id
+from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID
 from src.config.site import get_site_city, get_site_config, get_site_name
 from src.config.user_settings import DEFAULT_SETTINGS, get_effective_setting
 from src.engines.drawing_prompt_engine import NEGATIVE_COMMON, get_drawing_profile
@@ -586,6 +588,22 @@ def _build_before_after_payload(
     if not isinstance(saved, dict):
         saved = {}
     src = {**saved, **(overrides or {})}
+    if get_active_project_id() != DEFAULT_PROJECT_ID:
+        def resolve_image(kind: str) -> str | None:
+            if image := (overrides or {}).get(f"{kind}_url") or (overrides or {}).get(f"{kind}_image_url"):
+                return str(image)
+            image = saved.get(f"{kind}_url") or saved.get(f"{kind}_image_url")
+            return image if saved.get("origin") == "project" else None
+
+        before, after = resolve_image("before"), resolve_image("after")
+        return {
+            "status": "ok", "plot_name": p_name, "origin": "project",
+            "before_url": before, "before_image_url": before,
+            "after_url": after, "after_image_url": after,
+            "before_label": "工程现状图" if before else "待提供现状图",
+            "after_label": "工程方案图" if after else "待提供方案图",
+            "before_metrics": {}, "after_metrics": {}, "deltas": {},
+        }
 
     # Resolve Before image URL (streetview / white-model / diagnostic snapshot)
     before_url = src.get("before_url") or src.get("before_image_url")
@@ -688,6 +706,14 @@ def _check_sd_webui_status() -> dict[str, Any]:
     }
 
 
+def _aigc_folder() -> tuple[Path, str]:
+    folder = get_writable_output_dir() / "aigc"
+    project = get_active_project_id()
+    if project == DEFAULT_PROJECT_ID:
+        return folder, "/output/aigc"
+    return folder / project, f"/output/aigc/{project}"
+
+
 def _scan_aigc_gallery_and_basemaps() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """List available ControlNet base maps from `static/` & `output/` and rendered AIGC gallery images."""
     base_maps: list[dict[str, Any]] = []
@@ -697,23 +723,24 @@ def _scan_aigc_gallery_and_basemaps() -> tuple[list[dict[str, Any]], list[dict[s
         ("重点地段空间诊断底图", ROOT_DIR / "assets" / "03_spatial_diagnosis.png", "/assets/03_spatial_diagnosis.png"),
         ("AIGC 街区微更新示范参考", ROOT_DIR / "assets" / "05_design_inference.png", "/assets/05_design_inference.png"),
     ]
-    for label, path, url in candidates:
-        if path.exists():
-            base_maps.append({"name": label, "file_path": str(path), "url": url})
+    if get_active_project_id() == DEFAULT_PROJECT_ID:
+        for label, path, url in candidates:
+            if path.exists():
+                base_maps.append({"name": label, "file_path": str(path), "url": url})
 
-    previews_dir = get_writable_output_dir() / "aigc" / "previews"
+    aigc_dir, url_prefix = _aigc_folder()
+    previews_dir = aigc_dir / "previews"
     if previews_dir.exists():
         for p in sorted(previews_dir.glob("*.png"), key=lambda x: x.stat().st_mtime, reverse=True)[:6]:
             base_maps.append(
                 {
                     "name": f"ControlNet 预览: {p.name}",
                     "file_path": str(p),
-                    "url": f"/output/aigc/previews/{p.name}",
+                    "url": f"{url_prefix}/previews/{p.name}",
                 }
             )
 
     gallery: list[dict[str, Any]] = []
-    aigc_dir = get_writable_output_dir() / "aigc"
     if aigc_dir.exists():
         for p in sorted(aigc_dir.glob("*.png"), key=lambda x: x.stat().st_mtime, reverse=True)[:16]:
             sidecar: dict[str, Any] = {}
@@ -725,7 +752,7 @@ def _scan_aigc_gallery_and_basemaps() -> tuple[list[dict[str, Any]], list[dict[s
                         sidecar = loaded_meta
                 except Exception:
                     pass
-            rel_url = f"/output/aigc/{p.name}"
+            rel_url = f"{url_prefix}/{p.name}"
             gallery.append(
                 {
                     "id": sidecar.get("id") or p.stem,
@@ -859,13 +886,14 @@ def post_stage15_upload_reference(req: Stage15UploadReferenceRequest) -> dict[st
         scale = 2048.0 / float(max_dim)
         img = img.resize((max(64, int(img.width * scale)), max(64, int(img.height * scale))), Image.Resampling.LANCZOS)
 
-    uploads_dir = get_writable_output_dir() / "aigc" / "uploads"
+    aigc_dir, url_prefix = _aigc_folder()
+    uploads_dir = aigc_dir / "uploads"
     uploads_dir.mkdir(parents=True, exist_ok=True)
     stem = re.sub(r"[^a-zA-Z0-9_\u4e00-\u9fa5-]", "_", Path(req.filename or "site").stem)[:40] or "site"
     out_name = f"ref_{int(time.time() * 1000)}_{stem}.png"
     out_path = uploads_dir / out_name
     img.save(out_path, "PNG")
-    rel_url = f"/output/aigc/uploads/{out_name}"
+    rel_url = f"{url_prefix}/uploads/{out_name}"
     return {
         "status": "ok",
         "filename": out_name,
@@ -878,7 +906,7 @@ def post_stage15_upload_reference(req: Stage15UploadReferenceRequest) -> dict[st
 
 def _synthesize_conditioning_image(mode: str, view_preset: str, plot_name: str | None, width: int, height: int) -> tuple[Path, dict[str, Any]]:
     """Generate GIS white-model / depth / canny conditioning preview image and save to `output/aigc/previews/`."""
-    out_dir = get_writable_output_dir() / "aigc" / "previews"
+    out_dir = _aigc_folder()[0] / "previews"
     out_dir.mkdir(parents=True, exist_ok=True)
     safe_mode = re.sub(r"[^a-zA-Z0-9_-]", "_", mode or "white_model")
     out_path = out_dir / f"cn_{safe_mode}_{view_preset}_{width}x{height}.png"
@@ -965,7 +993,7 @@ def post_stage15_depth_preview(req: Stage15DepthPreviewRequest) -> dict[str, Any
         width=req.width,
         height=req.height,
     )
-    rel_url = f"/output/aigc/previews/{out_path.name}"
+    rel_url = f"{_aigc_folder()[1]}/previews/{out_path.name}"
     return {
         "status": "ok",
         "image_url": rel_url,
@@ -1163,12 +1191,12 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
             )
     eff_style = (req.style_preset or "").strip() or (req.strategy_style or "").strip() or "自定义方案"
     eff_cn = req.control_mode or req.controlnet_type or "depth"
-    aigc_dir = get_writable_output_dir() / "aigc"
+    aigc_dir, url_prefix = _aigc_folder()
     aigc_dir.mkdir(parents=True, exist_ok=True)
     seed_val = req.seed if req.seed >= 0 else int(time.time() * 1000) % 1000000
     filename = f"aigc_{seed_val}_{int(time.time())}.png"
     output_path = aigc_dir / filename
-    image_url = f"/output/aigc/{filename}"
+    image_url = f"{url_prefix}/{filename}"
 
     # Pre-create fallback artifact synchronously so immediate file checks or gallery reads always succeed,
     # while the background job either overwrites with live SD WebUI output or finalizes the high-res synthesis.

@@ -1,6 +1,6 @@
 {
   "name": "ultimatedesign-desktop",
-  "version": "7.2.0",
+  "version": "7.2.1",
   "description": "UltimateDESIGN Local Native Urban Design & Renewal Desktop Workstation",
   "author": "UltimateDESIGN Team",
   "main": "main.cjs",
@@ -28,6 +28,7 @@
     },
     "files": [
       "main.cjs",
+      "hotUpdater.cjs",
       "preload.cjs",
       "package.json",
       "build/icon.ico",

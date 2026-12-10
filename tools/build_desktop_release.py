@@ -271,6 +271,16 @@ def stage_standalone_runtime(skip_sync: bool = False, python_dir: str | None = N
         exclude_files=["*.pyc", "*.pyo", "*.pdb"],
     )
 
+    # Remove host-specific editable install pointers so bundled resources/workspace resolves cleanly via PYTHONPATH
+    site_pkgs = py_dst / "Lib" / "site-packages"
+    if site_pkgs.exists():
+        for pattern in ("*ultimatedesign*.pth", "__editable__*ultimatedesign*"):
+            for stale in site_pkgs.glob(pattern):
+                if stale.is_dir():
+                    shutil.rmtree(stale, ignore_errors=True)
+                else:
+                    stale.unlink(missing_ok=True)
+
     # Ensure offline DuckDB spatial extension exists in ~/.duckdb/extensions before bundling
     duckdb_home_ext = Path.home() / ".duckdb" / "extensions"
     if not (duckdb_home_ext.exists() and any(duckdb_home_ext.rglob("spatial.duckdb_extension"))):

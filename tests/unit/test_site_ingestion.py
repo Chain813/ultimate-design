@@ -187,8 +187,23 @@ def test_custom_site_persistence(tmp_path):
     assert loaded["regulatory_limits"]["height_limit"] == 24.0
 
 
-def test_ingest_from_osm_bbox(tmp_path):
-    # Test OSM ingestion with fallback / Overpass query
+def test_ingest_from_osm_bbox(tmp_path, monkeypatch):
+    monkeypatch.setattr("src.engines.osm_fetcher.OSMDataFetcher._query_overpass", lambda *_: {
+        "elements": [
+            *[
+                {"type": "node", "id": idx, "lon": lon, "lat": lat}
+                for idx, (lon, lat) in enumerate(
+                    [(125.34, 43.86), (125.341, 43.86), (125.341, 43.861), (125.34, 43.861)],
+                    start=10,
+                )
+            ],
+            {
+                "type": "way", "id": 1, "tags": {"building": "yes"},
+                "nodes": [10, 11, 12, 13, 10],
+            },
+            {"type": "way", "id": 2, "tags": {"landuse": "commercial"}, "nodes": [10, 11, 12, 13, 10]},
+        ],
+    })
     res = ingest_from_osm_bbox(
         min_lat=43.85,
         min_lon=125.32,

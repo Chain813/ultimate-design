@@ -328,7 +328,7 @@ def test_05_aigc_stage10_and_stage15(client: TestClient) -> None:
     assert Path(r_ren.json()["output_path"]).exists()
 
 
-def test_06_delivery_stage11_stage12_stage13_and_stage16(client: TestClient) -> None:
+def test_06_delivery_stage11_stage12_stage13_and_stage16(client: TestClient, monkeypatch) -> None:
     # 0. Stage 09 state & SSE stream
     r_s09 = client.get("/api/v1/delivery/stage09/state")
     assert r_s09.status_code == 200
@@ -388,13 +388,31 @@ def test_06_delivery_stage11_stage12_stage13_and_stage16(client: TestClient) -> 
     dxf_head = dxf_path.read_text(encoding="utf-8", errors="ignore")[:1000]
     assert "AC1015" in dxf_head and "ANSI_936" in dxf_head
 
+    from time import monotonic, sleep
+    from docx import Document
+    from desktop.backend.routers import delivery_skills
+
+    monkeypatch.setattr(
+        delivery_skills,
+        "run_light_pipeline",
+        lambda **_: ({"01": "已完成阶段内容"}, delivery_skills.generate_official_word_doc("项目说明书", "已完成阶段内容")),
+    )
     r_rep = client.post(
         "/api/v1/delivery/stage13/compile-report",
         json={"mode": "light"},
     )
     assert r_rep.status_code == 200
     assert "job_id" in r_rep.json()
-    assert Path(r_rep.json()["file_path"]).exists()
+    assert "download_url" not in r_rep.json()
+    until = monotonic() + 5
+    while monotonic() < until:
+        report_job = delivery_skills.get_job_manager().get_job(r_rep.json()["job_id"])
+        if report_job["status"] in ("succeeded", "failed", "cancelled"):
+            break
+        sleep(0.02)
+    assert report_job["status"] == "succeeded", report_job["error"]
+    doc = Document(report_job["result"]["output_path"])
+    assert any("已完成阶段内容" in paragraph.text for paragraph in doc.paragraphs)
 
     # 4. /api/v1/delivery/stage16/skills & /hearing/stream
     r_sk = client.get("/api/v1/delivery/stage16/skills")

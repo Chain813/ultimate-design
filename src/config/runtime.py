@@ -1,8 +1,14 @@
+import os
 from pathlib import Path
 
 
 def project_root() -> Path:
-    """Return the repository root regardless of current working directory."""
+    """Return the workspace root, honoring UD_WORKSPACE_ROOT when overlayed via hot-update."""
+    env_root = os.environ.get("UD_WORKSPACE_ROOT", "").strip()
+    if env_root:
+        candidate = Path(env_root)
+        if candidate.exists():
+            return candidate.resolve()
     return Path(__file__).resolve().parents[2]
 
 

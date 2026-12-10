@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 import functools
 import hashlib
 import pickle
@@ -21,6 +23,7 @@ F = TypeVar("F", bound=Callable[..., Any])
 
 _LOCK = threading.RLock()
 _ACTIVE_PROJECT_ID: str = "changchun_default"
+_BOUND_PROJECT_ID: ContextVar[str | None] = ContextVar("bound_project_id", default=None)
 _PROJECT_STATES: dict[str, dict[str, Any]] = {"changchun_default": {}}
 _DATA_CACHES: list[_MemoryCache] = []
 _RESOURCE_CACHES: list[_MemoryCache] = []
@@ -51,8 +54,24 @@ def _get_st_session_state() -> Any | None:
 
 def get_active_project_id() -> str:
     """Get the currently active project workspace ID."""
+    if bound := get_bound_project_id():
+        return bound
     with _LOCK:
         return _ACTIVE_PROJECT_ID
+
+
+def get_bound_project_id() -> str | None:
+    return _BOUND_PROJECT_ID.get()
+
+
+@contextmanager
+def bind_project(project_id: str):
+    """Keep a background task on the project it was submitted for."""
+    token = _BOUND_PROJECT_ID.set(project_id)
+    try:
+        yield
+    finally:
+        _BOUND_PROJECT_ID.reset(token)
 
 
 def set_active_project_id(project_id: str, clear_cache: bool = True) -> str:
@@ -69,7 +88,7 @@ def set_active_project_id(project_id: str, clear_cache: bool = True) -> str:
 
 def _current_project_dict() -> dict[str, Any]:
     with _LOCK:
-        return _PROJECT_STATES.setdefault(_ACTIVE_PROJECT_ID, {})
+        return _PROJECT_STATES.setdefault(get_active_project_id(), {})
 
 
 def get_state(key: str, default: Any = None) -> Any:

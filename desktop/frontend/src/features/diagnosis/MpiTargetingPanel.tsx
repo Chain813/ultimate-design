@@ -25,6 +25,7 @@ export function MpiTargetingPanel({ model }: { model: SurveyWorkspaceModel }) {
     activePlot,
     activeOverride,
     rankedPlots,
+    mpiNotice,
     handleLockAndGoWb2,
     handleRestoreDefault,
   } = model;
@@ -35,6 +36,7 @@ export function MpiTargetingPanel({ model }: { model: SurveyWorkspaceModel }) {
 
   return (
     <div className="px-3.5 pb-4">
+      {mpiNotice && <p role="status" className="mb-3 text-sm text-[var(--label-secondary)]">{mpiNotice}</p>}
       <InspectorSection
         title="AHP 五维权重调校"
         action={

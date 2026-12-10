@@ -1,5 +1,6 @@
 {
-  "version": 2,
+  "version": 4,
+  "fps": 24,
   "plateCount": 6,
   "clipCount": 5,
   "plateResolution": [
@@ -11,7 +12,7 @@
     1080
   ],
   "plates": [
-    "intro/plates/plate-01.png",
+    "intro/plates/plate-01.webp",
     "intro/plates/plate-02.jpg",
     "intro/plates/plate-03.jpg",
     "intro/plates/plate-04.jpg",

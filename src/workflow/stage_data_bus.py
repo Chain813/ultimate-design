@@ -14,7 +14,7 @@ from pathlib import Path
 
 from src.config.paths import get_writable_output_dir
 from src.config.runtime import resolve_path
-from src.core.runtime_adapter import delete_state, get_state, runtime_state, set_state
+from src.core.runtime_adapter import delete_state, get_active_project_id, get_bound_project_id, get_state, runtime_state, set_state
 
 logger = logging.getLogger("ultimateDESIGN")
 
@@ -23,7 +23,9 @@ _last_written_hash: str = ""
 
 
 def _get_cache_path() -> Path:
-    cache_path = get_writable_output_dir() / "stage_bus_cache.json"
+    pid = get_active_project_id()
+    output_dir = get_writable_output_dir()
+    cache_path = (output_dir if pid == "changchun_default" else output_dir / pid) / "stage_bus_cache.json"
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     return cache_path
 
@@ -318,7 +320,13 @@ def save_stage_output(stage_code: str, key: str, data):
     bus_dict = _bus()
     bus_dict[f"{stage_code}_{key}"] = data
     set_state("stage_bus", bus_dict)
-    _save_cache_to_disk(bus_dict)
+    project_id = get_active_project_id()
+    if project_id != "changchun_default":
+        from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+        get_spatial_engine_v2().save_stage_bus_item(stage_code, key, data, project_id)
+    else:
+        _save_cache_to_disk(bus_dict)
 
 
 def _is_meaningful(val) -> bool:
@@ -492,6 +500,9 @@ def load_stage_output(stage_code: str, key: str, default=None):
 
     # 3. 如果调用方传递了有实际内容的默认值，返回默认值
     if _is_meaningful(default):
+        return default
+
+    if get_bound_project_id() and get_bound_project_id() != "changchun_default":
         return default
 
     # 3.5 离线演示模式（未配置 API Key 且处于长春示范工程）：读取脱敏预置 demo_outputs.json

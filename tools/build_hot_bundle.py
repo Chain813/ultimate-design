@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Build lightweight delta hot-update bundle (.zip) and hot-update-manifest.json.
+
+Produces a compact (~4-6 MB by default, excluding static 80 MB `intro/` media)
+hot-patch archive containing:
+  - `hot-bundle-meta.json` (version, minShellVersion, build metadata)
+  - `frontend-dist/` (Vite React SPA bundle)
+  - `workspace-patch/` (`desktop/backend`, `src`, `config` non-secret templates, `tools/drawings`)
+
+Pass `--include-intro` only when intro plates/videos themselves were updated.
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import zipfile
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.__version__ import __version__ as APP_VERSION  # noqa: E402
+
+FRONTEND_DIST = REPO_ROOT / "desktop" / "frontend" / "dist"
+RELEASE_DIR = REPO_ROOT / "release"
+EXCLUDED_CONFIG_FILES = {"student_info.json", "author.json", "project.yaml", "custom_site.json", ".env"}
+EXCLUDED_DIR_NAMES = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
+EXCLUDED_SUFFIXES = {".pyc", ".pyo"}
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _git_short_sha() -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(REPO_ROOT),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        return out.strip()
+    except Exception:
+        return "unknown"
+
+
+def _add_directory(
+    zf: zipfile.ZipFile,
+    src_dir: Path,
+    arc_prefix: str,
+    exclude_subpaths: tuple[str, ...] = (),
+) -> int:
+    count = 0
+    if not src_dir.exists():
+        return count
+    for root, dirs, files in os.walk(src_dir):
+        dirs[:] = [d for d in sorted(dirs) if d not in EXCLUDED_DIR_NAMES]
+        root_path = Path(root)
+        rel_dir = root_path.relative_to(src_dir).as_posix()
+        if rel_dir != "." and any(
+            rel_dir == prefix or rel_dir.startswith(f"{prefix}/")
+            for prefix in exclude_subpaths
+        ):
+            dirs[:] = []
+            continue
+        for name in sorted(files):
+            file_path = root_path / name
+            if file_path.suffix.lower() in EXCLUDED_SUFFIXES:
+                continue
+            rel_file = file_path.relative_to(src_dir).as_posix()
+            if any(
+                rel_file == prefix or rel_file.startswith(f"{prefix}/")
+                for prefix in exclude_subpaths
+            ):
+                continue
+            arc_name = f"{arc_prefix}/{rel_file}"
+            zf.write(file_path, arc_name, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+            count += 1
+    return count
+
+
+def build_hot_bundle(
+    *,
+    bundle_version: str,
+    min_shell_version: str,
+    release_tag: str,
+    repo_slug: str,
+    include_intro: bool,
+    notes: str,
+    out_dir: Path,
+) -> tuple[Path, Path]:
+    if not (FRONTEND_DIST / "index.html").exists():
+        raise RuntimeError(
+            f"Missing built frontend at {FRONTEND_DIST / 'index.html'}. Run frontend build first."
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    safe_ver = bundle_version.lstrip("v").replace("/", "_")
+    zip_name = f"UltimateDESIGN-HotUpdate-{safe_ver}.zip"
+    zip_path = out_dir / zip_name
+    manifest_path = out_dir / "hot-update-manifest.json"
+    built_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    commit = _git_short_sha()
+
+    meta = {
+        "schemaVersion": 1,
+        "appVersion": APP_VERSION,
+        "bundleVersion": bundle_version,
+        "minShellVersion": min_shell_version,
+        "includeIntro": include_intro,
+        "gitCommit": commit,
+        "builtAt": built_at,
+        "notes": notes,
+    }
+
+    total_files = 0
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        zf.writestr("hot-bundle-meta.json", json.dumps(meta, ensure_ascii=False, indent=2))
+        exclude_intro = () if include_intro else ("intro",)
+        total_files += _add_directory(zf, FRONTEND_DIST, "frontend-dist", exclude_subpaths=exclude_intro)
+
+        # Workspace Python overlay: backend routers, core engines, drawing tools, default config templates
+        if (REPO_ROOT / "desktop" / "__init__.py").exists():
+            zf.write(REPO_ROOT / "desktop" / "__init__.py", "workspace-patch/desktop/__init__.py")
+            total_files += 1
+        total_files += _add_directory(zf, REPO_ROOT / "desktop" / "backend", "workspace-patch/desktop/backend")
+        total_files += _add_directory(zf, REPO_ROOT / "src", "workspace-patch/src")
+        total_files += _add_directory(zf, REPO_ROOT / "tools" / "drawings", "workspace-patch/tools/drawings")
+
+        cfg_dir = REPO_ROOT / "config"
+        if cfg_dir.exists():
+            for cfg_file in sorted(cfg_dir.glob("*")):
+                if cfg_file.is_file() and cfg_file.name not in EXCLUDED_CONFIG_FILES:
+                    zf.write(cfg_file, f"workspace-patch/config/{cfg_file.name}")
+                    total_files += 1
+
+    sha256 = _sha256_file(zip_path)
+    byte_size = zip_path.stat().st_size
+    tag_or_ver = release_tag or f"v{APP_VERSION}"
+    base_dl = f"https://github.com/{repo_slug}/releases/download/{tag_or_ver}"
+
+    manifest = {
+        "schemaVersion": 1,
+        "version": APP_VERSION,
+        "bundleVersion": bundle_version,
+        "minShellVersion": min_shell_version,
+        "releaseTag": tag_or_ver,
+        "publishedAt": built_at,
+        "gitCommit": commit,
+        "includeIntro": include_intro,
+        "notes": notes,
+        "hotBundleUrl": f"{base_dl}/{zip_name}",
+        "hotBundleSha256": sha256,
+        "hotBundleBytes": byte_size,
+        "installerUrl": f"{base_dl}/UltimateDESIGN-Setup-{APP_VERSION}-x64.exe",
+    }
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    print(
+        f"[HOT-BUNDLE] Built {zip_path} ({byte_size / 1024 / 1024:.2f} MB, {total_files} files, sha256={sha256[:12]}...)"
+    )
+    print(f"[HOT-BUNDLE] Wrote manifest {manifest_path}")
+    return zip_path, manifest_path
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build UltimateDESIGN lightweight hot-update zip + manifest")
+    parser.add_argument("--bundle-version", default=APP_VERSION, help="Version label advertised in hot-update-manifest.json")
+    parser.add_argument("--min-shell-version", default="7.0.0", help="Minimum Electron shell version compatible with this bundle")
+    parser.add_argument("--release-tag", default="", help="GitHub Release tag for download URLs")
+    parser.add_argument("--repo", default="Chain813/ultimate-design", help="GitHub owner/repo slug")
+    parser.add_argument("--include-intro", action="store_true", help="Include desktop/frontend/dist/intro media in the hot-update zip")
+    parser.add_argument("--notes", default="", help="Human-readable release notes for the hot update")
+    parser.add_argument("--out-dir", default=str(RELEASE_DIR), help="Output directory")
+    args = parser.parse_args()
+
+    build_hot_bundle(
+        bundle_version=args.bundle_version,
+        min_shell_version=args.min_shell_version,
+        release_tag=args.release_tag,
+        repo_slug=args.repo,
+        include_intro=bool(args.include_intro),
+        notes=args.notes,
+        out_dir=Path(args.out_dir),
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

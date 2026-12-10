@@ -189,7 +189,7 @@ def get_fused_plots() -> dict[str, Any]:
         massing_geojson = engine.generate_parametric_massing_geojson()
     except Exception:
         massing_geojson = {"type": "FeatureCollection", "features": []}
-    target_plot = load_stage_output("04", "target_plot", None)
+    target_plot = get_target_plot()["target_plot"]
 
     return {
         "status": "ok",
@@ -305,7 +305,7 @@ def delete_drawn_plot(plot_id: str) -> dict[str, Any]:
 @router.post("/mpi/compute")
 def compute_ahp_mpi(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     """Compute AHP-MPI ranking over fused plots and persist results to Stage 05 bus."""
-    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+    from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID, get_spatial_engine_v2
 
     raw_weights = payload.get("weights")
     if not isinstance(raw_weights, dict):
@@ -317,6 +317,12 @@ def compute_ahp_mpi(payload: dict[str, Any] = Body(default_factory=dict)) -> dic
     overrides = payload.get("overrides") if isinstance(payload.get("overrides"), dict) else None
 
     engine = get_spatial_engine_v2()
+    if get_active_project_id() != DEFAULT_PROJECT_ID:
+        tables = engine.ensure_project_initialized()["tables"]
+        missing = [key for key in ("buildings", "poi", "gvi", "traffic") if not tables.get(key)]
+        if missing:
+            return {"status": "missing_data", "ranking": [], "mpi_ranking": [], "top_score": 0,
+                    "missing_layers": missing, "message": "当前工程缺少地块评分所需图层。"}
     fn = engine.compute_ahp_mpi
     sig = inspect.signature(fn)
     has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
@@ -373,8 +379,15 @@ def compute_ahp_mpi(payload: dict[str, Any] = Body(default_factory=dict)) -> dic
 @router.get("/target-plot")
 def get_target_plot() -> dict[str, Any]:
     """Return the currently locked target plot from Stage 04/05 bus."""
-    target = load_stage_output("04", "target_plot", None)
-    radar = load_stage_output("05", SK.RADAR_DATA, None)
+    from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID, get_spatial_engine_v2
+
+    if get_active_project_id() == DEFAULT_PROJECT_ID:
+        target = load_stage_output("04", "target_plot", None)
+        radar = load_stage_output("05", SK.RADAR_DATA, None)
+    else:
+        persisted = get_spatial_engine_v2().load_stage_bus_flat()
+        target = persisted.get("04_target_plot")
+        radar = persisted.get(f"05_{SK.RADAR_DATA}")
     return {
         "status": "ok",
         "target_plot": target,
@@ -385,9 +398,10 @@ def get_target_plot() -> dict[str, Any]:
 @router.post("/target-plot")
 def lock_target_plot(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     """Lock the selected plot into Stage 04, 05, and 07 bus so all downstream workbenches adapt to it."""
-    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+    from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID, get_spatial_engine_v2
 
     engine = get_spatial_engine_v2()
+    project_id = get_active_project_id()
     fused_plots = engine.build_fused_plots_table() or []
 
     requested_name = str(payload.get("plot_name") or payload.get("name") or "").strip()
@@ -405,6 +419,8 @@ def lock_target_plot(payload: dict[str, Any] = Body(default_factory=dict)) -> di
             matched_plot = dict(p)
             break
 
+    if not matched_plot and project_id != DEFAULT_PROJECT_ID:
+        raise HTTPException(422, "所选地块不在当前工程。")
     if not matched_plot and not requested_name and fused_plots:
         matched_plot = dict(fused_plots[0])
 
@@ -494,15 +510,28 @@ def lock_target_plot(payload: dict[str, Any] = Body(default_factory=dict)) -> di
     }
 
     radar_data = _build_radar_for_plot({**matched_plot, **target_data, "poi_count": poi_val, "gvi_mean": gvi_val, "svf_mean": svf_val})
+    if project_id != DEFAULT_PROJECT_ID:
+        tables = engine.ensure_project_initialized(project_id)["tables"]
+        required = {"buildings": ("bldg_count", "far", "bcr"), "poi": ("poi",), "gvi": ("gvi", "svf", "clutter")}
+        missing = [layer for layer in (*required, "traffic") if not tables.get(layer)]
+        target_data["missing_layers"] = missing
+        for layer in missing:
+            for metric in required.get(layer, ()):
+                target_data["metrics"][metric] = None
+        if missing:
+            target_data["mpi"] = target_data["mpi_score"] = None
+            target_data["priority"] = "待补充数据"
+            target_data["issues"] = ["现状资料不足，无法判定更新优先级。"]
+            radar_data = {}
 
     # Lock into Stage 04, 05, and 07 bus
     save_stage_output("04", "target_plot", target_data)
     save_stage_output("05", "target_plot", target_data)
     save_stage_output("07", "target_plot", target_data)
     save_stage_output("04", SK.TOP_PLOT, plot_name)
-    save_stage_output("04", SK.TOP_SCORE, mpi_val)
+    save_stage_output("04", SK.TOP_SCORE, target_data["mpi"])
     save_stage_output("05", SK.TOP_PLOT, plot_name)
-    save_stage_output("05", SK.TOP_SCORE, mpi_val)
+    save_stage_output("05", SK.TOP_SCORE, target_data["mpi"])
     save_stage_output("05", SK.RADAR_DATA, radar_data)
 
     return {
@@ -550,9 +579,15 @@ def get_spatial_syntax_summary() -> dict[str, Any]:
 @router.post("/ai-report/stream")
 def stream_ai_diagnosis_report(payload: dict[str, Any] = Body(default_factory=dict)):
     """Stream Stage 04/05 AI spatial diagnosis report grounded in fused_plots and target plot metrics."""
-    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+    from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID, get_spatial_engine_v2
 
     engine = get_spatial_engine_v2()
+    if get_active_project_id() != DEFAULT_PROJECT_ID:
+        counts = engine.ensure_project_initialized()["tables"]
+        required = {"plots": "重点地块", "buildings": "建筑", "poi": "兴趣点", "gvi": "街景指标"}
+        missing = [label for layer, label in required.items() if not counts.get(layer)]
+        if missing:
+            raise HTTPException(422, "缺少诊断图层：" + "、".join(missing))
     plots = engine.build_fused_plots_table() or []
     city_name = get_site_city() or "长春"
     site_name = get_site_name() or "历史文化街区更新单元"
@@ -585,7 +620,7 @@ def stream_ai_diagnosis_report(payload: dict[str, Any] = Body(default_factory=di
     issues_str = "\n".join(f"- {iss}" for iss in issues)
     prompt = (
         f"你是{city_name}{site_name}片区的资深城市更新规划顾问。\n"
-        f"基于以下 DuckDB 多源空间融合实测数据：\n"
+        f"基于以下来自当前工程的融合指标，结合数据来源区分实测与估算：\n"
         f"- 靶向地块：{plot_name}\n"
         f"- 主导用地：{plot_item.get('dominant_landuse') or plot_item.get('land_use', '混合用地')}\n"
         f"- 用地规模：{plot_item.get('area_m2', 32000)} 平方米\n"

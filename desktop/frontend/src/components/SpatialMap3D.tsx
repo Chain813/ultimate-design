@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import maplibregl from "maplibre-gl";
 import { MapboxOverlay } from "@deck.gl/mapbox";
 import { AmbientLight, DirectionalLight, LightingEffect } from "@deck.gl/core";
-import { ColumnLayer, GeoJsonLayer, ScatterplotLayer } from "@deck.gl/layers";
+import { GeoJsonLayer, ScatterplotLayer } from "@deck.gl/layers";
 import { HeatmapLayer } from "@deck.gl/aggregation-layers";
 import {
   AlertTriangle,
@@ -1309,23 +1309,43 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       }
     }
 
-    // 3. Zero-Copy Binary GVI / SVF 3D Cylinders
+    // 3. Zero-Copy Binary GVI / SVF 3D Extruded Prisms (GeoJsonLayer avoids ANGLE D3D11 ColumnLayer UBO context loss)
     if (visibleLayers.gvi && binaryCache.gvi) {
       const gviPts = buildBinaryPoints(binaryCache.gvi);
       if (gviPts.length > 0) {
+        const prismFeatures = gviPts.map((pt, idx) => {
+          const [lon, lat] = pt.position;
+          const rawVal = Number(pt.value || 0.25);
+          const gviNorm = Math.max(0.08, rawVal > 1 ? rawVal / 100 : rawVal);
+          const rMeters = 18;
+          const dLat = rMeters / 111132;
+          const dLon = rMeters / (111319 * Math.max(0.2, Math.cos((lat * Math.PI) / 180)));
+          const ring: Array<[number, number]> = [];
+          for (let k = 0; k < 8; k += 1) {
+            const ang = (k * Math.PI) / 4;
+            ring.push([lon + Math.cos(ang) * dLon, lat + Math.sin(ang) * dLat]);
+          }
+          ring.push(ring[0]);
+          return {
+            type: "Feature",
+            id: `gvi-${idx}`,
+            properties: { gviNorm, height_m: gviNorm * 180 },
+            geometry: { type: "Polygon", coordinates: [ring] },
+          };
+        });
         layers.push(
-          new ColumnLayer({
+          new GeoJsonLayer({
             id: "ud-deck-gvi-columns",
-            data: gviPts,
-            diskResolution: 12,
-            radius: 18,
+            data: { type: "FeatureCollection", features: prismFeatures } as any,
+            filled: true,
+            stroked: false,
             extruded: true,
             pickable: false,
-            elevationScale: 180,
-            getPosition: (d: any) => d.position,
-            getElevation: (d: any) => Math.max(0.08, Number(d.value || 0.25)),
-            getFillColor: (d: any) =>
-              d.value >= 0.25 ? [16, 185, 129, 210] : [245, 158, 11, 210],
+            getElevation: (ft: any) => Number(ft?.properties?.height_m || 45),
+            getFillColor: (ft: any) =>
+              Number(ft?.properties?.gviNorm || 0) >= 0.25
+                ? [16, 185, 129, 210]
+                : [245, 158, 11, 210],
           })
         );
       }
@@ -1376,7 +1396,6 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       color: solarState.sunColor,
       intensity: solarState.directionalIntensity,
       direction: solarState.direction,
-      _shadow: true,
     });
     const lightingEffect = new LightingEffect({
       ambientLight,

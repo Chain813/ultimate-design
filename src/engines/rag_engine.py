@@ -34,7 +34,7 @@ import numpy as np
 
 from src.config.loader import load_global_config, load_rag_knowledge
 from src.config.runtime import resolve_path
-from src.core.runtime_adapter import cache_data, cache_resource
+from src.core.runtime_adapter import cache_data, cache_resource, get_active_project_id
 from src.engines.contextual_chunker import (
     AcademicContextualChunker,
     clean_pdf_noise,
@@ -43,7 +43,11 @@ from src.engines.contextual_chunker import (
 
 logger = logging.getLogger("ultimateDESIGN")
 
-CUSTOM_RAG_REL_PATH = "data/custom_site/custom_rag_knowledge.json"
+def _custom_rag_path():
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+    engine = get_spatial_engine_v2()
+    return engine._project_dir(engine.get_active_project_id()) / "custom_rag_knowledge.json"
 
 # ─────────────────────────────────────────────────────────────
 # 0. 中文通用停用词表与城乡规划专业同义词扩展表
@@ -330,7 +334,7 @@ def compute_query_embedding(prompt: str):
 def load_custom_rag_knowledge() -> Dict[str, Dict[str, Any]]:
     """加载当前项目自定义上传的 RAG 切片库 (data/custom_site/custom_rag_knowledge.json)。"""
     try:
-        custom_path = resolve_path(CUSTOM_RAG_REL_PATH)
+        custom_path = _custom_rag_path()
         if custom_path.exists():
             with open(custom_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -396,7 +400,7 @@ def add_custom_document(filename: str, text: str, scope: str = "project_custom")
     existing = load_custom_rag_knowledge()
     existing.update(new_chunks)
 
-    custom_path = resolve_path(CUSTOM_RAG_REL_PATH)
+    custom_path = _custom_rag_path()
     custom_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_fd, tmp_path = tempfile.mkstemp(dir=str(custom_path.parent), suffix=".tmp")
     try:
@@ -424,7 +428,7 @@ def add_custom_document(filename: str, text: str, scope: str = "project_custom")
 def clear_custom_documents() -> None:
     """清空自定义项目 RAG 知识切片并重置检索缓存。"""
     try:
-        custom_path = resolve_path(CUSTOM_RAG_REL_PATH)
+        custom_path = _custom_rag_path()
         if custom_path.exists():
             custom_path.unlink()
     except Exception as e:
@@ -581,7 +585,7 @@ def retrieve_rag_context(query: str, top_k: int = 3) -> list:
         return []
 
     base_db = load_rag_knowledge() or {}
-    custom_db = load_custom_rag_knowledge() if base_db else {}
+    custom_db = load_custom_rag_knowledge()
     if not base_db and not custom_db:
         return []
 
@@ -621,7 +625,7 @@ def retrieve_rag_context(query: str, top_k: int = 3) -> list:
         sc_meta = classify_chunk_scope(src, cnt, explicit_scope=explicit_sc)
 
         # 非长春场地：严禁注入作者个人的长春毕业设计任务书与开题报告
-        if not is_changchun and sc_meta["scope"] == "case_thesis":
+        if (not is_changchun or get_active_project_id() != "changchun_default") and sc_meta["scope"] == "case_thesis":
             continue
 
         scope_meta_map[cid] = sc_meta

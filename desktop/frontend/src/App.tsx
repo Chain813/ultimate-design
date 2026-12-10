@@ -46,9 +46,14 @@ export function App() {
         state.setSettingsOpen(true);
       }
     });
-    void ensureRuntimeInitialized().then(() => Promise.allSettled([
-      store.refreshSystemHud(), store.refreshFusedPlots(), store.refreshJobs(),
-    ]));
+    void ensureRuntimeInitialized().then(() => {
+      void window.udDesktop?.confirmHotBundleBoot?.();
+      return Promise.allSettled([
+        store.refreshSystemHud(),
+        store.refreshFusedPlots(),
+        store.refreshJobs(),
+      ]);
+    });
     const poll = window.setInterval(() => void store.refreshJobs(), 3500);
     return () => {
       window.clearInterval(poll);

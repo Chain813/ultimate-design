@@ -9,9 +9,27 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag to attach assets to (leave empty for dry-run build only)'
+        description: 'Existing or new release tag to attach assets to (leave empty for dry-run build artifacts only)'
         required: false
         type: string
+      release_mode:
+        description: 'Build scope: all (skeleton + hot-update + NSIS installer), hot-only (~45s delta bundle), or full-only'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - hot-only
+          - full-only
+      bundle_version:
+        description: 'Optional hot-update version label (e.g. 7.2.0+hot.1; defaults to tag without leading v)'
+        required: false
+        type: string
+      include_intro:
+        description: 'Include 2K intro plates/videos inside hot-update zip (only enable when intro media changed)'
+        required: false
+        default: false
+        type: boolean
       force_rebuild:
         description: 'Rebuild & overwrite Windows installer even if one already exists on this release'
         required: false
@@ -24,6 +42,7 @@ permissions:
 jobs:
   skeleton:
     name: Source Skeleton Archive (Ubuntu)
+    if: github.event_name == 'push' || inputs.release_mode == 'all'
     runs-on: ubuntu-latest
 
     steps:
@@ -50,8 +69,101 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  hot-update:
+    name: Lightweight Hot-Update Bundle (Ubuntu)
+    needs: [skeleton]
+    if: |
+      (needs.skeleton.result == 'success' || needs.skeleton.result == 'skipped') &&
+      (github.event_name == 'push' || inputs.release_mode != 'full-only')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Resolve Release Tag & Bundle Version
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="${{ inputs.tag }}"
+          fi
+          BVER="${{ inputs.bundle_version }}"
+          if [ -z "$BVER" ] && [ -n "$TAG" ]; then
+            BVER="${TAG#v}"
+          fi
+          if [ -z "$BVER" ]; then
+            BVER=$(python3 -c "import re, pathlib; m=re.search(r'__version__\s*=\s*\"([^\"]+)\"', pathlib.Path('src/__version__.py').read_text()); print(m.group(1) if m else '7.2.0')" 2>/dev/null || echo "7.2.0")
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "bundle_version=$BVER" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: desktop/frontend/pnpm-lock.yaml
+
+      - name: Install, Test & Build Frontend
+        run: |
+          pnpm --dir desktop/frontend install --frozen-lockfile
+          node --experimental-strip-types --test desktop/frontend/tests/*.test.ts
+          node --test desktop/frontend/tests/*.test.mjs desktop/frontend/src/features/delivery/*.test.mjs
+          pnpm --dir desktop/frontend build
+
+      - name: Build Hot-Update ZIP & Manifest
+        run: |
+          EXTRA_ARGS=""
+          if [ "${{ inputs.include_intro }}" = "true" ]; then
+            EXTRA_ARGS="--include-intro"
+          fi
+          python tools/build_hot_bundle.py \
+            --bundle-version "${{ steps.meta.outputs.bundle_version }}" \
+            --release-tag "${{ steps.meta.outputs.tag }}" \
+            --repo "${{ github.repository }}" \
+            $EXTRA_ARGS
+
+      - name: Upload Hot-Update Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ultimatedesign-hot-update-${{ steps.meta.outputs.bundle_version }}
+          path: |
+            release/UltimateDESIGN-HotUpdate-*.zip
+            release/hot-update-manifest.json
+          retention-days: 30
+
+      - name: Attach Hot-Update Bundle & Manifest to Release
+        if: steps.meta.outputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          files: |
+            release/UltimateDESIGN-HotUpdate-*.zip
+            release/hot-update-manifest.json
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   windows-desktop:
     name: Standalone Windows Offline Installer (NSIS)
+    needs: [skeleton]
+    if: |
+      (needs.skeleton.result == 'success' || needs.skeleton.result == 'skipped') &&
+      (github.event_name == 'push' || inputs.release_mode != 'hot-only')
     runs-on: windows-latest
 
     steps:
@@ -61,6 +173,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
           $tag = if ("${{ github.event_name }}" -eq "push") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
           echo "tag=$tag" >> $env:GITHUB_OUTPUT
           $force = "${{ inputs.force_rebuild }}" -eq "true"
@@ -74,6 +188,8 @@ jobs:
                 Write-Host "Verified Windows installer already attached to $tag ($($hasSetup.name)); skipping cloud rebuild to preserve verified SHA-256."
                 $skip = "true"
               }
+            } else {
+              Write-Host "Release $tag not populated yet; proceeding with Windows NSIS build."
             }
           }
           echo "skip=$skip" >> $env:GITHUB_OUTPUT
@@ -88,16 +204,19 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Setup Node.js 24 & pnpm
+      - name: Setup pnpm
+        if: steps.check.outputs.skip != 'true'
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js 22 LTS
         if: steps.check.outputs.skip != 'true'
         uses: actions/setup-node@v4
         with:
-          node-version: "24"
-
-      - name: Enable pnpm
-        if: steps.check.outputs.skip != 'true'
-        shell: pwsh
-        run: corepack enable; corepack prepare pnpm@latest --activate
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: desktop/frontend/pnpm-lock.yaml
 
       - name: Install Python Spatial Runtime Dependencies
         if: steps.check.outputs.skip != 'true'
@@ -111,19 +230,36 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         shell: pwsh
         run: |
-          python -c "from src.core.spatial_engine_v2 import get_spatial_engine_v2; get_spatial_engine_v2().ensure_loaded(); print('GeoParquet cache warmed')"
+          python -c "from src.core.spatial_engine_v2 import get_spatial_engine_v2; info = get_spatial_engine_v2().ensure_project_initialized('changchun_default'); print('GeoParquet cache warmed:', info.get('project_id'))"
 
       - name: Install Frontend & Electron Dependencies
         if: steps.check.outputs.skip != 'true'
         shell: pwsh
         run: |
           pnpm --dir desktop/frontend install --frozen-lockfile
-          npm --prefix desktop/electron install
+          npm --prefix desktop/electron install --no-audit --no-fund
 
       - name: Compile Zero-Omission Offline Windows NSIS Installer
         if: steps.check.outputs.skip != 'true'
         shell: pwsh
-        run: python tools/build_desktop_release.py --target nsis
+        run: python tools/build_desktop_release.py --target all
+
+      - name: Verify Packaged Portable Sidecar Runtime
+        if: steps.check.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $unpacked = Resolve-Path "release/win-unpacked"
+          $py = Join-Path $unpacked "resources/runtime/python/python.exe"
+          $ws = Join-Path $unpacked "resources/workspace"
+          $ext = Join-Path $unpacked "resources/runtime/duckdb_extensions"
+          $env:PYTHONNOUSERSITE = "1"
+          $env:PYTHONPATH = $ws
+          $env:UD_WORKSPACE_ROOT = $ws
+          $env:UD_DUCKDB_EXT_DIR = $ext
+          & $py -c "import duckdb, fastapi, geopandas, desktop.backend.main; c=duckdb.connect(':memory:'); c.execute('LOAD spatial'); c.close(); print('Packaged sidecar & offline DuckDB spatial verified')"
+          if (-not (Test-Path (Join-Path $unpacked "resources/app.asar.unpacked/frontend-dist/intro/plates/plate-01.webp"))) {
+            throw "Missing unpacked intro assets in release/win-unpacked"
+          }
 
       - name: Generate SHA256SUMS.txt
         if: steps.check.outputs.skip != 'true'
@@ -135,6 +271,16 @@ jobs:
           }
           $lines | Set-Content -Path release/SHA256SUMS.txt -Encoding ascii
           Get-Content release/SHA256SUMS.txt
+
+      - name: Upload Windows Installer Artifact
+        if: steps.check.outputs.skip != 'true' && steps.check.outputs.tag == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ultimatedesign-windows-installer
+          path: |
+            release/UltimateDESIGN-Setup-*-x64.exe
+            release/SHA256SUMS.txt
+          retention-days: 14
 
       - name: Upload Windows Installer & Checksums to Release
         if: steps.check.outputs.skip != 'true' && steps.check.outputs.tag != ''

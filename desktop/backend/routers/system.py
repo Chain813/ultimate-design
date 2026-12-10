@@ -829,7 +829,7 @@ def create_project(payload: dict[str, Any] = Body(default_factory=dict)) -> dict
     clone_default = (
         bool(payload["clone_default"])
         if "clone_default" in payload
-        else (bool(preset_entry.get("clone_default", False)) if preset_entry else True)
+        else bool(preset_entry and preset_entry.get("clone_default"))
     )
     bbox = payload.get("bbox")
     if not bbox and preset_entry:

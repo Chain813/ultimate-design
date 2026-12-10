@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import datetime, timezone
 import inspect
 import logging
@@ -60,6 +61,10 @@ class JobContext:
         if self.is_cancelled():
             raise JobCancelledError(f"任务 {self.job_id} 已被用户取消")
 
+    def begin_commit(self) -> None:
+        """Reject further cancellation once an irreversible publish starts."""
+        self._manager._begin_commit(self.job_id)
+
 
 class JobManager:
     """Thread-safe background job queue using a bounded ThreadPoolExecutor."""
@@ -71,6 +76,7 @@ class JobManager:
         self._futures: dict[str, Future[Any]] = {}
         self._cancel_flags: dict[str, threading.Event] = {}
         self._version_counter: dict[str, int] = {}
+        self._committing: set[str] = set()
 
     def submit_job(
         self,
@@ -105,7 +111,7 @@ class JobManager:
             self._version_counter[job_id] = 1
 
         ctx = JobContext(self, job_id)
-        future = self._executor.submit(self._run_job_wrapper, job_id, ctx, fn, args, kwargs)
+        future = self._executor.submit(copy_context().run, self._run_job_wrapper, job_id, ctx, fn, args, kwargs)
         with self._lock:
             self._futures[job_id] = future
 
@@ -190,6 +196,9 @@ class JobManager:
                     job["logs"].append(f"[{job['updated_at']}] 错误: {exc}")
                     self._version_counter[job_id] = self._version_counter.get(job_id, 0) + 1
             return None
+        finally:
+            with self._lock:
+                self._committing.discard(job_id)
 
     def _finalize_cancelled(self, job_id: str, reason: str) -> None:
         with self._lock:
@@ -250,13 +259,19 @@ class JobManager:
             ev = self._cancel_flags.get(job_id)
             return bool(ev and ev.is_set())
 
+    def _begin_commit(self, job_id: str) -> None:
+        with self._lock:
+            if self.is_cancelled(job_id):
+                raise JobCancelledError(f"任务 {job_id} 已被用户取消")
+            self._committing.add(job_id)
+
     def cancel_job(self, job_id: str) -> bool:
         """Request cancellation of a queued or running job."""
         with self._lock:
             job = self._jobs.get(job_id)
             if job is None:
                 return False
-            if job["status"] in ("succeeded", "failed", "cancelled"):
+            if job_id in self._committing or job["status"] in ("succeeded", "failed", "cancelled"):
                 return False
             ev = self._cancel_flags.get(job_id)
             if ev is not None:

@@ -37,8 +37,10 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
   const [guidelineExportDone, setGuidelineExportDone] = useState(false);
 
   useEffect(() => {
+    let current = true;
     apiGet<any>("/api/v1/delivery/stage12/state")
       .then((res) => {
+        if (!current) return;
         if (Array.isArray(res?.chapters) && res.chapters.length > 0) {
           const draftChapters = res.chapters.map((c: any, idx: number) => {
               const fallback = GUIDELINE_CHAPTERS[idx];
@@ -53,7 +55,7 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
                   c.mandatory_tag ||
                   fallback?.mandatoryTag ||
                   "法定管控条文",
-                content: c.content || fallback?.content || "",
+                content: c.content || (activeProjectId === "changchun_default" ? fallback?.content : "") || "",
               };
             });
           setChapters(typeof res.design_guideline === "string"
@@ -65,6 +67,7 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
         }
       })
       .catch(() => {});
+    return () => { current = false; };
   }, [activeProjectId]);
 
   const handleStreamStage12Guideline = (wholeBook: boolean) => {

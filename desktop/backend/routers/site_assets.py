@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import inspect
-import io
 import json
 import logging
 import os
@@ -19,8 +18,9 @@ import pandas as pd
 
 from desktop.backend.deps import verify_session_token
 from desktop.backend.job_manager import JobContext, get_job_manager
-from src.config.paths import CSV_DIR, DATA_DIR, DATA_FILES, ROOT_DIR, STREETVIEW_DIR
+from src.config.paths import CSV_DIR, DATA_FILES, ROOT_DIR, STREETVIEW_DIR
 from src.core.runtime_adapter import clear_all_caches, get_active_project_id
+from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID
 from src.data import DATA_CATEGORIES, check_data_exists, get_data_readiness, get_data_size
 from src.engines.osm_fetcher import OSMDataFetcher
 from src.engines.rag_engine import add_custom_document
@@ -185,7 +185,9 @@ def _convert_file_to_markdown(file_path: Path) -> str:
         return f"文档解析降级摘要 ({file_path.name}): {exc}"
 
 
-def _invoke_ingest_local(engine: Any, layer_type: str, file_path: str, project_id: str | None = None) -> Any:
+def _invoke_ingest_local(
+    engine: Any, layer_type: str, file_path: str, project_id: str | None = None, source_crs: str | None = None
+) -> Any:
     """Invoke engine.ingest_local_file with flexible signature adaptation."""
     fn = getattr(engine, "ingest_local_file", None)
     if fn is None:
@@ -207,6 +209,8 @@ def _invoke_ingest_local(engine: Any, layer_type: str, file_path: str, project_i
 
     if project_id and (has_varkw or "project_id" in params):
         kwargs["project_id"] = project_id
+    if source_crs and (has_varkw or "source_crs" in params):
+        kwargs["source_crs"] = source_crs
 
     if len(kwargs) >= 2:
         return fn(**kwargs)
@@ -232,10 +236,17 @@ def ingest_local_file(payload: dict[str, Any] = Body(default_factory=dict)) -> d
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
     engine = get_spatial_engine_v2()
-    if project_id and project_id != get_active_project_id() and hasattr(engine, "switch_project"):
-        engine.switch_project(str(project_id))
+    if project_id and project_id != get_active_project_id():
+        raise HTTPException(409, "活动工程已切换，请重新选择文件。")
 
-    result = _invoke_ingest_local(engine, layer_type, str(path_obj), project_id=get_active_project_id())
+    try:
+        with tempfile.TemporaryDirectory(prefix="ud-vector-") as staging:
+            ingest_path = _unpack_vector_zip(path_obj, Path(staging)) if path_obj.suffix.lower() == ".zip" else path_obj
+            result = _invoke_ingest_local(
+                engine, layer_type, str(ingest_path), project_id=get_active_project_id(), source_crs=payload.get("source_crs")
+            )
+    except (ValueError, OSError) as exc:
+        raise HTTPException(422, str(exc)) from exc
     clear_all_caches()
     save_stage_output("00", f"ingested_{layer_type}", str(path_obj))
 
@@ -249,22 +260,34 @@ def ingest_local_file(payload: dict[str, Any] = Body(default_factory=dict)) -> d
     }
 
 
+def _unpack_vector_zip(archive: Path, target: Path) -> Path:
+    try:
+        with zipfile.ZipFile(archive) as zf:
+            zf.extractall(target)
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise ValueError("无法读取 ZIP 文件。") from exc
+    candidates = [p for p in target.rglob("*") if p.suffix.lower() in {".shp", ".geojson", ".gpkg", ".dxf", ".csv"}]
+    if len(candidates) != 1:
+        raise ValueError("ZIP 内应包含一个可导入图层和它的配套文件。")
+    return candidates[0]
+
+
 @router.post("/ingest/upload")
 async def ingest_uploaded_file(
     file: UploadFile = File(...),
     layer_type: str = Form(default="plots"),
     project_id: str | None = Form(default=None),
+    source_crs: str | None = Form(default=None),
 ) -> dict[str, Any]:
     """Multipart file upload fallback saving to data/projects/<active_id>/raw/ and ingesting into DuckDB."""
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
     engine = get_spatial_engine_v2()
-    if project_id and project_id != get_active_project_id() and hasattr(engine, "switch_project"):
-        engine.switch_project(str(project_id))
+    if project_id and project_id != get_active_project_id():
+        raise HTTPException(409, "活动工程已切换，请重新选择文件。")
 
     active_id = get_active_project_id()
-    raw_dir = DATA_DIR / "projects" / active_id / "raw"
-    raw_dir.mkdir(parents=True, exist_ok=True)
+    raw_dir = Path(tempfile.mkdtemp(prefix="upload-", dir=engine._project_dir(active_id) / "raw"))
 
     safe_name = Path(file.filename or f"{layer_type}.geojson").name
     dest_path = raw_dir / safe_name
@@ -272,19 +295,14 @@ async def ingest_uploaded_file(
     dest_path.write_bytes(raw_bytes)
 
     target_for_ingest = dest_path
-    if safe_name.lower().endswith(".zip"):
-        extract_dir = raw_dir / Path(safe_name).stem
-        extract_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
-                zf.extractall(extract_dir)
-            shp_candidates = list(extract_dir.glob("*.shp")) + list(extract_dir.glob("*.geojson"))
-            if shp_candidates:
-                target_for_ingest = shp_candidates[0]
-        except Exception as exc:
-            logger.warning("Zip extraction warning for %s: %s", safe_name, exc)
-
-    result = _invoke_ingest_local(engine, layer_type, str(target_for_ingest), project_id=active_id)
+    try:
+        if dest_path.suffix.lower() == ".zip":
+            target_for_ingest = _unpack_vector_zip(dest_path, raw_dir / "extracted")
+        result = _invoke_ingest_local(
+            engine, layer_type, str(target_for_ingest), project_id=active_id, source_crs=source_crs
+        )
+    except (ValueError, OSError) as exc:
+        raise HTTPException(422, str(exc)) from exc
     clear_all_caches()
     save_stage_output("00", f"uploaded_{layer_type}", str(target_for_ingest))
 
@@ -331,11 +349,13 @@ def ingest_osm_async(payload: dict[str, Any] = Body(default_factory=dict)) -> di
 
     place_name = place_name or (resolved_preset["name"] if resolved_preset else "OSM在线抓取区域")
     target_project_id = str(payload.get("project_id") or get_active_project_id())
+    engine = get_spatial_engine_v2()
+    if not any(item["project_id"] == target_project_id for item in engine.list_projects()):
+        raise HTTPException(404, "工程不存在。")
 
     def _osm_worker(ctx: JobContext) -> dict[str, Any]:
         ctx.update(progress=10, message=f"正在初始化 OSM 抓取引擎 ({place_name})...", log=f"BBox: {min_lon},{min_lat} -> {max_lon},{max_lat}")
-        raw_dir = DATA_DIR / "projects" / target_project_id / "raw"
-        raw_dir.mkdir(parents=True, exist_ok=True)
+        raw_dir = Path(tempfile.mkdtemp(prefix="osm-", dir=engine._project_dir(target_project_id) / "raw"))
 
         fetcher = OSMDataFetcher(timeout=18)
         ctx.check_cancelled()
@@ -350,9 +370,6 @@ def ingest_osm_async(payload: dict[str, Any] = Body(default_factory=dict)) -> di
 
         ctx.check_cancelled()
         ctx.update(progress=70, message="正在将 OSM 图层导入 DuckDB Spatial 工程库...", log="开始 DuckDB 入库")
-        from src.core.spatial_engine_v2 import get_spatial_engine_v2
-
-        engine = get_spatial_engine_v2()
         file_map = {
             "boundary": raw_dir / "Boundary_Scope.geojson",
             "buildings": raw_dir / "Building_Footprints.geojson",
@@ -360,15 +377,11 @@ def ingest_osm_async(payload: dict[str, Any] = Body(default_factory=dict)) -> di
             "landuse": raw_dir / "landuse_clipped.geojson",
             "plots": raw_dir / "Key_Plots_District.json",
         }
-        ingested_counts: dict[str, int] = {}
-        for l_type, f_path in file_map.items():
-            if f_path.exists():
-                try:
-                    _invoke_ingest_local(engine, l_type, str(f_path), project_id=target_project_id)
-                except Exception as exc:
-                    logger.warning("OSM layer %s ingest warning: %s", l_type, exc)
-            gdf = gdfs.get(l_type)
-            ingested_counts[l_type] = int(len(gdf)) if gdf is not None else 0
+        sources = {layer: path for layer, path in file_map.items() if layer in gdfs and not gdfs[layer].empty}
+        imported = engine.ingest_local_layers(
+            sources, target_project_id, check_cancelled=ctx.check_cancelled, before_commit=ctx.begin_commit
+        )
+        ingested_counts = {layer: imported.get(layer, {}).get("feature_count", 0) for layer in file_map}
 
         clear_all_caches()
         ctx.update(
@@ -415,14 +428,17 @@ def restore_default_project() -> dict[str, Any]:
 @router.get("/catalog")
 def get_asset_catalog() -> dict[str, Any]:
     """Return the 16-category urban planning data asset tree, file existence, sizes, and readiness."""
-    readiness = get_data_readiness()
+    project_id = get_active_project_id()
+    demo = project_id == DEFAULT_PROJECT_ID
+    project_counts = {} if demo else _project_asset_counts(project_id)
+    readiness = get_data_readiness() if demo else {}
     categories_out: list[dict[str, Any]] = []
 
     for cat in DATA_CATEGORIES:
         cid = cat["id"]
         target = Path(cat["target_path"])
-        exists = check_data_exists(cid)
-        size_str = get_data_size(cid)
+        exists = check_data_exists(cid) if demo else bool(project_counts.get(cid))
+        size_str = get_data_size(cid) if demo else f"{project_counts.get(cid, 0)} 条"
         try:
             rel_path = str(target.relative_to(ROOT_DIR)).replace("\\", "/")
         except Exception:
@@ -433,7 +449,7 @@ def get_asset_catalog() -> dict[str, Any]:
             "title": cat.get("title") or cat.get("name", ""),
             "icon": cat.get("icon", "📄"),
             "description": cat.get("description", ""),
-            "target_path": rel_path,
+            "target_path": rel_path if demo else "",
             "accept": list(cat.get("accept", [])),
             "format_desc": cat.get("format_desc", ""),
             "required": bool(cat.get("required", False)),
@@ -442,6 +458,15 @@ def get_asset_catalog() -> dict[str, Any]:
             "status_label": "已挂载" if exists else ("必备缺失" if cat.get("required") else "可选未传"),
         })
 
+    if not demo:
+        required = [item for item in categories_out if item["required"]]
+        readiness = {
+            "total": len(categories_out),
+            "loaded": sum(item["exists"] for item in categories_out),
+            "required_count": len(required),
+            "required_loaded": sum(item["exists"] for item in required),
+            "is_ready": all(item["exists"] for item in required),
+        }
     total = max(1, int(readiness.get("total", len(categories_out))))
     loaded = int(readiness.get("loaded", 0))
     req_total = max(1, int(readiness.get("required_count", 1)))
@@ -459,9 +484,27 @@ def get_asset_catalog() -> dict[str, Any]:
     }
 
 
+def _project_asset_counts(project_id: str) -> dict[str, int]:
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+    engine = get_spatial_engine_v2()
+    counts = dict(engine.ensure_project_initialized(project_id)["tables"])
+    counts["key_plots"] = counts.get("plots", 0)
+    counts["nlp_text"] = counts.get("nlp", 0)
+    counts["rag_knowledge"] = int(DATA_FILES["rag"].is_file())
+    root = _resolve_streetview_root()
+    counts["streetview"] = sum(p.is_dir() for p in root.glob("Point_*"))
+    return counts
+
+
 def run_assets_quality_check() -> list[dict[str, Any]]:
     """Run global WGS-84 spatial & CSV quality validation across all 16 DATA_CATEGORIES."""
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
     results: list[dict[str, Any]] = []
+    project_id = get_active_project_id()
+    counts = _project_asset_counts(project_id) if project_id != DEFAULT_PROJECT_ID else None
+    engine = get_spatial_engine_v2() if counts is not None else None
     for cat in DATA_CATEGORIES:
         cid = cat["id"]
         title = f"{cat.get('icon', '📄')} {cat.get('title') or cat.get('name', '')}"
@@ -475,7 +518,16 @@ def run_assets_quality_check() -> list[dict[str, Any]]:
             if target.exists() and target.is_dir()
             else target.exists()
         )
-        if has_data:
+        if counts is not None:
+            record_count = counts.get(cid, 0)
+            if record_count:
+                status = "已上传"
+                layer = "plots" if cid == "key_plots" else cid
+                if layer in ("boundary", "plots", "buildings"):
+                    invalid = engine.count_invalid_geometries(layer, project_id)
+                    if invalid:
+                        issues.append(f"{invalid} 条几何无效或超出 WGS84 坐标范围")
+        elif has_data:
             status = "已上传"
             suffix = target.suffix.lower()
             if suffix == ".csv":
@@ -695,6 +747,16 @@ def _resolve_streetview_root() -> Path:
     """Resolve active streetview directory: user-configured folder -> writable user dir -> repo data/streetview."""
     from src.config.paths import get_writable_streetview_dir
     from src.config.user_settings import load_user_settings
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+    project_id = get_active_project_id()
+    if project_id != DEFAULT_PROJECT_ID:
+        engine = get_spatial_engine_v2()
+        project_dir = engine._project_dir(project_id)
+        mounted = engine.load_stage_bus_flat(project_id).get("03_streetview_folder")
+        if mounted and Path(mounted).is_dir():
+            return Path(mounted)
+        return project_dir / "streetview"
 
     settings = load_user_settings()
     custom_dir = str(settings.get("STREETVIEW_DIR") or "").strip()
@@ -722,18 +784,19 @@ def list_streetview_points() -> dict[str, Any]:
     sv_root = _resolve_streetview_root()
     settings = load_user_settings()
     has_baidu_ak = bool((os.environ.get("BAIDU_MAP_AK") or settings.get("BAIDU_MAP_AK") or "").strip())
+    demo = get_active_project_id() == DEFAULT_PROJECT_ID and sv_root == STREETVIEW_DIR.resolve()
 
     # Load coordinates from Changchun_Precise_Points.csv or .xlsx
     coords_by_id: dict[int, tuple[float, float]] = {}
     csv_coords_path = CSV_DIR / "Changchun_Precise_Points.csv"
     xlsx_coords_path = DATA_FILES.get("points")
     try:
-        if csv_coords_path.exists():
+        if demo and csv_coords_path.exists():
             df_c = pd.read_csv(csv_coords_path, encoding="utf-8-sig")
             for _, row in df_c.iterrows():
                 pid = int(row["ID"])
                 coords_by_id[pid] = (float(row["Lat"]), float(row["Lng"]))
-        elif xlsx_coords_path and Path(xlsx_coords_path).exists():
+        elif demo and xlsx_coords_path and Path(xlsx_coords_path).exists():
             df_c = pd.read_excel(xlsx_coords_path)
             for _, row in df_c.iterrows():
                 pid = int(row["ID"])
@@ -744,7 +807,7 @@ def list_streetview_points() -> dict[str, Any]:
     # Load GVI/SVF/BVI metrics from GVI_Results_Analysis.csv
     metrics_by_id: dict[int, dict[str, float]] = {}
     gvi_path = DATA_FILES.get("gvi", CSV_DIR / "GVI_Results_Analysis.csv")
-    if gvi_path and Path(gvi_path).exists():
+    if demo and gvi_path and Path(gvi_path).exists():
         try:
             df_g = pd.read_csv(gvi_path, encoding="utf-8-sig")
             if "Folder" in df_g.columns and "ID" not in df_g.columns:
@@ -775,10 +838,17 @@ def list_streetview_points() -> dict[str, Any]:
             if not num_str:
                 continue
             pid = int(num_str)
-            lat, lng = coords_by_id.get(pid, (43.90095 + (pid % 20) * 0.0004, 125.34064 + (pid % 15) * 0.0004))
+            lat, lng = coords_by_id.get(pid, (None, None))
+            metadata_path = d / "coordinates.json"
+            if metadata_path.is_file():
+                try:
+                    coordinates = json.loads(metadata_path.read_text(encoding="utf-8"))
+                    lat, lng = float(coordinates["lat"]), float(coordinates["lon"])
+                except (ValueError, KeyError, TypeError, OSError):
+                    logger.warning("街景点坐标无法读取：%s", d.name)
             m = metrics_by_id.get(
                 pid,
-                {"gvi": 12.5, "svf": 35.0, "bvi": 48.0, "enclosure": 55.0, "clutter": 2.5},
+                dict.fromkeys(("gvi", "svf", "bvi", "enclosure", "clutter")),
             )
             img_files = sorted([f.name for f in d.iterdir() if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg", ".png")])
             dir_map = {
@@ -801,9 +871,9 @@ def list_streetview_points() -> dict[str, Any]:
                 "point_id": d.name,
                 "folder": d.name,
                 "name": d.name,
-                "lat": round(lat, 6),
-                "lon": round(lng, 6),
-                "lng": round(lng, 6),
+                "lat": round(lat, 6) if lat is not None else None,
+                "lon": round(lng, 6) if lng is not None else None,
+                "lng": round(lng, 6) if lng is not None else None,
                 "gvi": m["gvi"],
                 "svf": m["svf"],
                 "bvi": m["bvi"],
@@ -829,6 +899,7 @@ def list_streetview_points() -> dict[str, Any]:
 def set_streetview_folder(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     """Mount a user-selected local streetview folder (containing Point_* subdirectories)."""
     from src.config.user_settings import load_user_settings, save_user_settings
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
     folder = str(payload.get("folder_path") or payload.get("path") or "").strip()
     if not folder:
@@ -837,9 +908,13 @@ def set_streetview_folder(payload: dict[str, Any] = Body(default_factory=dict)) 
     if not p.exists() or not p.is_dir():
         raise HTTPException(status_code=404, detail=f"目录不存在: {folder}")
 
-    settings = load_user_settings()
-    settings["STREETVIEW_DIR"] = str(p.resolve())
-    save_user_settings(settings)
+    project_id = get_active_project_id()
+    if project_id == DEFAULT_PROJECT_ID:
+        settings = load_user_settings()
+        settings["STREETVIEW_DIR"] = str(p.resolve())
+        save_user_settings(settings)
+    else:
+        get_spatial_engine_v2().save_stage_bus_item("03", "streetview_folder", str(p.resolve()), project_id)
     return {
         "status": "ok",
         "streetview_dir": str(p.resolve()),
@@ -875,7 +950,10 @@ def fetch_baidu_streetview(payload: dict[str, Any] = Body(default_factory=dict))
     except Exception as exc:
         raise HTTPException(status_code=400, detail="经纬度格式无效") from exc
 
-    sv_root = get_writable_streetview_dir().resolve()
+    sv_root = (
+        get_writable_streetview_dir().resolve()
+        if get_active_project_id() == DEFAULT_PROJECT_ID else _resolve_streetview_root()
+    )
     existing_nums = [
         int(re.sub(r"\D", "", d.name) or "0")
         for d in sv_root.iterdir()
@@ -917,6 +995,7 @@ def fetch_baidu_streetview(payload: dict[str, Any] = Body(default_factory=dict))
             detail=f"百度街景抓取失败（请核对 AK 权限及坐标周边是否有街景覆盖）：{'; '.join(errors[:2])}",
         )
 
+    (target_dir / "coordinates.json").write_text(json.dumps({"lat": lat, "lon": lon}), encoding="utf-8")
     return {
         "status": "ok",
         "folder": folder_name,

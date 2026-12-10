@@ -22,7 +22,7 @@ percentPointValue,
 import type { FusedPlot,SpatialSyntaxSummary } from "../../types/api";
 type DiagnosisInnerTab = "mpi" | "ai-report" | "special-analysis";
 type ResourceAnalysisType = "culture" | "industry" | "population";
-export type LayerIngestType = "plots" | "buildings" | "landuse" | "roads" | "boundary" | "poi";
+export type LayerIngestType = "plots" | "buildings" | "landuse" | "roads" | "boundary" | "poi" | "traffic" | "gvi";
 
 export const UD_FONT_FAMILY =
   '-apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
@@ -99,6 +99,8 @@ export const LAYER_INGEST_OPTIONS: Array<{ value: LayerIngestType; label: string
   { value: "roads", label: "城市道路路网 (roads)" },
   { value: "boundary", label: "研究范围红线 (boundary)" },
   { value: "poi", label: "商业公服兴趣点 (poi)" },
+  { value: "traffic", label: "交通观测数据 (traffic CSV)" },
+  { value: "gvi", label: "街景指标 (gvi CSV)" },
 ];
 
 function computePlotRadarVector(
@@ -303,6 +305,8 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
 
   // Stage 00-03 Assets sub-view states
   const [ingestLayerType, setIngestLayerType] = useState<LayerIngestType>("plots");
+  const [sourceCrs, setSourceCrs] = useState("");
+  const [mpiNotice, setMpiNotice] = useState("");
   const [ingestStatusMsg, setIngestStatusMsg] = useState<string>("");
   const [ingesting, setIngesting] = useState<boolean>(false);
   const [dragActive, setDragActive] = useState<boolean>(false);
@@ -311,7 +315,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
 
   // Stage 01: 16 Categories Catalog
   const [assetCatalog, setAssetCatalog] = useState<AssetCatalogCategory[]>(
-    DEFAULT_16_ASSET_CATEGORIES
+    []
   );
   const [loadingCatalog, setLoadingCatalog] = useState<boolean>(false);
 
@@ -351,6 +355,19 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
   // ECharts 5 Radar container & persistent instance ref
   const radarContainerRef = useRef<HTMLDivElement | null>(null);
   const radarChartRef = useRef<echarts.ECharts | null>(null);
+
+  useEffect(() => {
+    setAssetCatalog([]);
+    setQualityReports([]);
+    setQualitySummary(null);
+    setStreetviewPoints([]);
+    setMarkitdownResult(null);
+    setMarkitdownInputText("");
+    setSvFetchLon("");
+    setSvFetchLat("");
+    setSourceCrs("");
+    setMpiNotice("");
+  }, [activeProjectId]);
 
   // Initial load of plots if empty
   useEffect(() => {
@@ -426,6 +443,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
           overrides: overridesPayload,
         });
         if (res) {
+          setMpiNotice(res.message || "");
           setMpiResult({
             ranking: Array.isArray(res.ranking)
               ? res.ranking
@@ -438,6 +456,10 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
           });
         }
       } catch (_err) {
+        if (activeProjectId !== "changchun_default") {
+          setMpiNotice("地块评分请求失败，请检查数据和本地服务。");
+          return;
+        }
         // Local responsive MPI fallback calculation so sliders always feel instantaneous
         const totalW =
           weightsPayload.far_gap +
@@ -806,6 +828,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
         project_id: activeProjectId,
         file_path: paths[0],
         layer_type: ingestLayerType,
+        source_crs: sourceCrs.trim() || undefined,
       });
       setIngestStatusMsg(
         res?.message ||
@@ -818,14 +841,15 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
         refreshSystemHud(),
         loadAssetsCatalogAndStreetview(),
       ]);
-    } catch (_err: any) {
-      setIngestStatusMsg("未能识别所选矢量文件，请确认文件为有效的 GeoJSON / SHP(.zip) / DXF / CSV 格式。");
+    } catch (error) {
+      setIngestStatusMsg(error instanceof Error ? error.message : "矢量文件导入失败。");
     } finally {
       setIngesting(false);
     }
   }, [
     activeProjectId,
     ingestLayerType,
+    sourceCrs,
     refreshFusedPlots,
     refreshSystemHud,
     loadAssetsCatalogAndStreetview,
@@ -865,6 +889,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
             project_id: activeProjectId,
             file_path: nativePath,
             layer_type: ingestLayerType,
+            source_crs: sourceCrs.trim() || undefined,
           });
           setIngestStatusMsg(
             res?.message || `已成功直读导入 ${file.name} 至 [${ingestLayerType}]`
@@ -875,6 +900,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
           formData.append("file", file);
           formData.append("layer_type", ingestLayerType);
           formData.append("project_id", activeProjectId);
+          if (sourceCrs.trim()) formData.append("source_crs", sourceCrs.trim());
           const res = await apiUpload<any>("/api/v1/assets/ingest/upload", formData);
           setIngestStatusMsg(
             res?.message || `已成功上传并入库 ${file.name} 至 [${ingestLayerType}]`
@@ -885,14 +911,15 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
           refreshSystemHud(),
           loadAssetsCatalogAndStreetview(),
         ]);
-      } catch (_err: any) {
-        setIngestStatusMsg(`文件「${file.name}」未能完成空间解析，请检查坐标系或字段结构后重试。`);
+      } catch (error) {
+        setIngestStatusMsg(error instanceof Error ? error.message : `文件「${file.name}」导入失败。`);
       } finally {
         setIngesting(false);
       }
     },
     [
       activeProjectId,
+      sourceCrs,
       navigateToStudio,
       ingestLayerType,
       refreshFusedPlots,
@@ -1109,18 +1136,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
   // Streetview Sampling Points list (with fallback Point_1..Point_10)
   const effectiveSvPoints: StreetviewPointItem[] = useMemo(() => {
     if (streetviewPoints.length > 0) return streetviewPoints;
-    return Array.from({ length: 10 }, (_, idx) => {
-      const num = idx + 1;
-      const pid = `Point_${num}`;
-      return {
-        id: pid,
-        point_id: pid,
-        name: `街景采样点 ${pid}`,
-        gvi: Number((0.21 + (idx % 5) * 0.032).toFixed(3)),
-        svf: Number((0.38 + (idx % 4) * 0.041).toFixed(3)),
-        bvi: Number((0.34 - (idx % 4) * 0.025).toFixed(3)),
-      };
-    });
+    return [];
   }, [streetviewPoints]);
 
   const activeSvPoint = useMemo(() => {
@@ -1174,7 +1190,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
     }
   }, [loadAssetsCatalogAndStreetview]);
 
-  return { setActiveSubTab, handleFilesSelected, setDragActive, setDiagInnerTab, activePlot, ingestLayerType, setIngestLayerType, ingestStatusMsg, ingesting, dragActive, osmQuery, setOsmQuery, fileInputRef, handlePickNativeLocalFile, handleOsmIngest, handleRestoreDefault, assetCatalog, loadingCatalog, qualityReports, qualitySummary, runningQuality, loadAssetsCatalogAndStreetview, handleRunQualityCheck, readyCategoryCount, setSettingsOpen, markitdownInputText, setMarkitdownInputText, markitdownResult, runningMarkitdown, streetviewPoints, selectedSvPointId, setSelectedSvPointId, baiduAkInput, setBaiduAkInput, svHasBaiduAk, svDirPath, svFetchLon, setSvFetchLon, svFetchLat, setSvFetchLat, svFetching, setSvFetching, svFeedback, setSvFeedback, svErrorNeedsKey, setSvErrorNeedsKey, handleRunMarkitdown, effectiveSvPoints, activeSvPoint, streetviewDirections, handleMountLocalStreetviewFolder, fusedPlots, lockedTargetPlot, storeLoading, setSelectedPlotId, lockTargetPlot, ahpWeights, setAhpWeights, setPlotOverrides, computingMpi, radarContainerRef, activeOverride, rankedPlots, handleLockAndGoWb2, spatialSyntaxSummary, diagInnerTab, runningSyntax, syntaxToast, aiReportText, aiReportStreaming, setAiReportStreaming, aiReportNeedsKeyHint, copiedReport, setCopiedReport, aiReportAbortRef, activeResourceType, resourceTexts, resourceStreaming, handleRunSpatialSyntax, handleStreamAiReport, handleStreamResourceAnalysis };
+  return { sourceCrs, setSourceCrs, mpiNotice, setActiveSubTab, handleFilesSelected, setDragActive, setDiagInnerTab, activePlot, ingestLayerType, setIngestLayerType, ingestStatusMsg, ingesting, dragActive, osmQuery, setOsmQuery, fileInputRef, handlePickNativeLocalFile, handleOsmIngest, handleRestoreDefault, assetCatalog, loadingCatalog, qualityReports, qualitySummary, runningQuality, loadAssetsCatalogAndStreetview, handleRunQualityCheck, readyCategoryCount, setSettingsOpen, markitdownInputText, setMarkitdownInputText, markitdownResult, runningMarkitdown, streetviewPoints, selectedSvPointId, setSelectedSvPointId, baiduAkInput, setBaiduAkInput, svHasBaiduAk, svDirPath, svFetchLon, setSvFetchLon, svFetchLat, setSvFetchLat, svFetching, setSvFetching, svFeedback, setSvFeedback, svErrorNeedsKey, setSvErrorNeedsKey, handleRunMarkitdown, effectiveSvPoints, activeSvPoint, streetviewDirections, handleMountLocalStreetviewFolder, fusedPlots, lockedTargetPlot, storeLoading, setSelectedPlotId, lockTargetPlot, ahpWeights, setAhpWeights, setPlotOverrides, computingMpi, radarContainerRef, activeOverride, rankedPlots, handleLockAndGoWb2, spatialSyntaxSummary, diagInnerTab, runningSyntax, syntaxToast, aiReportText, aiReportStreaming, setAiReportStreaming, aiReportNeedsKeyHint, copiedReport, setCopiedReport, aiReportAbortRef, activeResourceType, resourceTexts, resourceStreaming, handleRunSpatialSyntax, handleStreamAiReport, handleStreamResourceAnalysis };
 }
 
 export type SurveyWorkspaceModel = ReturnType<typeof useSurveyWorkspace>;

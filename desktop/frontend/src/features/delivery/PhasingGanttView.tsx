@@ -106,8 +106,14 @@ export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
   const costDonutChartRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    const demo = activeProjectId === "changchun_default";
+    let current = true;
+    setPhasingLedger([]);
+    setInspectedPlotId(undefined);
+    setPhasingFeedback(null);
     apiGet<any>("/api/v1/delivery/stage11/phasing")
       .then((res) => {
+        if (!current) return;
         const list = Array.isArray(res?.ledger)
           ? res.ledger
           : Array.isArray(res?.items)
@@ -136,7 +142,7 @@ export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
                 r.investmentWan ??
                 (r.investment_yi_cny
                   ? Math.round(Number(r.investment_yi_cny) * 10000)
-                  : 15000);
+                  : (demo ? 15000 : 0));
               return {
                 plot_id: String(r.plot_id || `CC-CORE-0${idx + 1}`),
                 plot_name: String(
@@ -150,17 +156,17 @@ export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
                 durationYears: Number(
                   r.duration_years || r.durationYears || defaultDuration
                 ),
-                investmentWan: Number.isFinite(Number(invWan)) ? Number(invWan) : 15000,
+                investmentWan: Number.isFinite(Number(invWan)) ? Number(invWan) : 0,
                 fundingSource: String(
                   r.funding_source ||
                     r.fundingSource ||
-                    "专项债 40% + 社会资本 45% + 更新基金 15%"
+                    (demo ? "专项债 40% + 社会资本 45% + 更新基金 15%" : "")
                 ),
                 keyAction: String(
                   r.key_action ||
                     r.keyAction ||
                     r.macro_role ||
-                    "空间微更新与公服配建"
+                    (demo ? "空间微更新与公服配建" : "")
                 ),
               };
             })
@@ -168,6 +174,7 @@ export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
         }
       })
       .catch(() => {});
+    return () => { current = false; };
   }, [activeProjectId]);
 
   const totalInvestmentWan = useMemo(() => {
@@ -493,6 +500,7 @@ export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
     setPhasingFeedback(null);
     try {
       await apiPut("/api/v1/delivery/stage11/phasing", {
+        project_id: activeProjectId,
         target_plot_id: targetPlot.plot_id,
         ledger: phasingLedger,
         plots: phasingLedger.map((r) => ({

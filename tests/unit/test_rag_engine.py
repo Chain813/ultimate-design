@@ -23,6 +23,7 @@ def test_retrieve_rag_context_empty_db(monkeypatch):
         "src.engines.rag_engine.load_rag_knowledge",
         lambda: {},
     )
+    monkeypatch.setattr("src.engines.rag_engine.load_custom_rag_knowledge", lambda: {})
     result = retrieve_rag_context("容积率", top_k=3)
     assert result == []
 

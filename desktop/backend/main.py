@@ -107,6 +107,13 @@ def _ensure_static_directories() -> None:
 async def _lifespan(app: FastAPI):
     _ensure_static_directories()
     _start_parent_watchdog_if_configured()
+    from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID, get_spatial_engine_v2
+
+    engine = get_spatial_engine_v2()
+    active = engine.get_active_project()
+    if active["project_id"] != DEFAULT_PROJECT_ID:
+        engine.switch_project(active["project_id"])
+        system._sync_custom_site_context(engine, active)
     yield
 
 
@@ -124,6 +131,16 @@ def create_app() -> FastAPI:
         default_response_class=JSONResponse,
         lifespan=_lifespan,
     )
+
+    @application.middleware("http")
+    async def keep_request_project(request, call_next):
+        from src.core.runtime_adapter import bind_project, get_active_project_id
+
+        route = request.url.path
+        if route.startswith("/api/v1/") and not route.startswith("/api/v1/system/") and route != "/api/v1/assets/ingest/restore-default":
+            with bind_project(get_active_project_id()):
+                return await call_next(request)
+        return await call_next(request)
 
     # 1. Middlewares: GZip & Loopback/Electron CORS
     application.add_middleware(GZipMiddleware, minimum_size=1024)

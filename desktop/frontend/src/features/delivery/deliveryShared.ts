@@ -1,4 +1,4 @@
-import { useMemo,useState } from "react";
+import { useEffect,useMemo,useState } from "react";
 import { useStudioStore } from "../../store/useStudioStore";
 import type { FusedPlot } from "../../types/api";
 import { useTargetPlot } from "../studioFeature";
@@ -49,7 +49,9 @@ export function useDeliveryTargetPlot() {
 }
 
 export function useGuidelineArtifact() {
-  const [chapters, setChapters] = useState(GUIDELINE_CHAPTERS);
+  const activeProjectId = useStudioStore((store) => store.activeProjectId);
+  const [chapters, setChapters] = useState(() => activeProjectId === "changchun_default"
+    ? GUIDELINE_CHAPTERS : GUIDELINE_CHAPTERS.map((chapter) => ({ ...chapter, content: "" })));
   const [fullManuscript, setFullManuscript] = useState("");
   const [guidelineDocxPath, setGuidelineDocxPath] = useState<string>(
     "output/deliverables/法定城市设计导则_九章节正式版.docx"
@@ -60,6 +62,15 @@ export function useGuidelineArtifact() {
   const [guidelineSizeBytes, setGuidelineSizeBytes] = useState<
     number | undefined
   >(undefined);
+
+  useEffect(() => {
+    setChapters(activeProjectId === "changchun_default"
+      ? GUIDELINE_CHAPTERS : GUIDELINE_CHAPTERS.map((chapter) => ({ ...chapter, content: "" })));
+    setFullManuscript("");
+    setGuidelineDocxPath("");
+    setGuidelineDownloadUrl(undefined);
+    setGuidelineSizeBytes(undefined);
+  }, [activeProjectId]);
 
   return {
     chapters,

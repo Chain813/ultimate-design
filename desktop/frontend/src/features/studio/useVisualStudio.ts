@@ -270,16 +270,10 @@ export function useVisualStudio() {
     apiGet<any>("/api/v1/aigc/stage10/before-after")
       .then((res) => {
         if (!res) return;
-        if (res.before_image_url) {
-          setBeforeImageUrl(buildApiUrl(res.before_image_url, true));
-        }
-        if (res.after_image_url) {
-          setAfterImageUrl(buildApiUrl(res.after_image_url, true));
-        }
+        setBeforeImageUrl(res.before_image_url ? buildApiUrl(res.before_image_url, true) : "");
+        setAfterImageUrl(res.after_image_url ? buildApiUrl(res.after_image_url, true) : "");
         const parsedDeltas = buildBeforeAfterDeltasFromPayload(res);
-        if (parsedDeltas) {
-          setBeforeAfterDeltas(parsedDeltas);
-        }
+        setBeforeAfterDeltas(parsedDeltas ?? []);
       })
       .catch(() => {});
 

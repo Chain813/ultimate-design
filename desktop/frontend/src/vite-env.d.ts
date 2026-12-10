@@ -1,9 +1,42 @@
 /// <reference types="vite/client" />
 
+export interface UdHotUpdateStatus {
+  shellVersion: string;
+  effectiveVersion: string;
+  hotUpdateActive: boolean;
+  verified: boolean;
+  installedAt: string;
+  notes: string;
+  lastDisabledReason?: string;
+  feedUrl: string;
+}
+
+export interface UdHotUpdateCheckResult {
+  status: "up-to-date" | "hot-update-available" | "installer-required";
+  currentVersion: string;
+  shellVersion: string;
+  latestVersion: string;
+  minShellVersion?: string;
+  hotBundleUrl?: string;
+  hotBundleSha256?: string;
+  hotBundleBytes?: number;
+  notes?: string;
+  publishedAt?: string;
+  installerUrl?: string;
+}
+
+export interface UdHotUpdateProgress {
+  receivedBytes: number;
+  totalBytes: number;
+  percent: number;
+}
+
 export interface UdRuntimeConfig {
   apiBaseUrl: string;
   sessionToken: string;
   version: string;
+  shellVersion?: string;
+  hotUpdate?: UdHotUpdateStatus;
   platform: string;
   isPackaged?: boolean;
   sidecarMode?: string;
@@ -13,6 +46,7 @@ export interface UdRuntimeConfig {
 
 export interface UdDesktopPreferences {
   unlockFps?: boolean;
+  hotUpdateFeedUrl?: string;
   windowBounds?: { width: number; height: number };
   requiresRestart?: boolean;
 }
@@ -45,6 +79,20 @@ export interface UdDesktopBridge {
   getRuntimeConfig: () => Promise<UdRuntimeConfig>;
   getDesktopPreferences?: () => Promise<UdDesktopPreferences>;
   setDesktopPreferences?: (prefs: Partial<UdDesktopPreferences>) => Promise<UdDesktopPreferences>;
+  getHotUpdateStatus?: () => Promise<UdHotUpdateStatus>;
+  checkHotUpdate?: (options?: { feedUrl?: string }) => Promise<UdHotUpdateCheckResult>;
+  installHotUpdate?: (payload: {
+    hotBundleUrl: string;
+    expectedSha256?: string;
+    latestVersion?: string;
+    notes?: string;
+  }) => Promise<unknown>;
+  installLocalHotBundle?: (zipPath?: string) => Promise<{ canceled: boolean; record?: unknown }>;
+  rollbackHotBundle?: () => Promise<{ rolledBack: boolean; previousVersion?: string }>;
+  confirmHotBundleBoot?: () => Promise<boolean>;
+  relaunchApp?: () => Promise<boolean>;
+  openExternalUrl?: (url: string) => Promise<boolean>;
+  onHotUpdateProgress?: (callback: (progress: UdHotUpdateProgress) => void) => () => void;
   pickFile: (options?: UdPickFileOptions) => Promise<string[]>;
   pickDirectory: (options?: { title?: string }) => Promise<string | null>;
   saveFileAs: (options?: UdSaveFileOptions) => Promise<string | null>;

@@ -13,7 +13,7 @@ export function resolveIntroAssets(): IntroMediaAssets {
     new URL(import.meta.env.BASE_URL + path, document.baseURI).href;
 
   const plateUrls = [
-    assetUrl("intro/plates/plate-01.png"),
+    assetUrl("intro/plates/plate-01.webp"),
     assetUrl("intro/plates/plate-02.jpg"),
     assetUrl("intro/plates/plate-03.jpg"),
     assetUrl("intro/plates/plate-04.jpg"),

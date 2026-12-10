@@ -185,22 +185,19 @@ class OSMDataFetcher:
         """
 
         raw_data = self._query_overpass(query)
-        if not raw_data or "elements" not in raw_data or not raw_data["elements"]:
-            logger.warning("Overpass API returned empty data or failed, generating fallback features.")
-            return self._generate_fallback_gdfs(min_lat, min_lon, max_lat, max_lon, utm_crs, output_dir)
+        if raw_data is None or "elements" not in raw_data:
+            raise RuntimeError("Overpass 请求失败，请稍后重试或导入本地矢量。")
+        if not raw_data["elements"]:
+            raise RuntimeError("Overpass 未返回所选范围内的要素，请检查抓取范围。")
 
         gdfs = self._parse_overpass_elements(
             raw_data["elements"], min_lat, min_lon, max_lat, max_lon, utm_crs
         )
 
-        # Ensure non-empty core layers when Overpass has sparse coverage
         if gdfs["buildings"].empty and gdfs["roads"].empty:
-            return self._generate_fallback_gdfs(min_lat, min_lon, max_lat, max_lon, utm_crs, output_dir)
-
+            raise RuntimeError("Overpass 未返回可入库的建筑或道路。")
         if gdfs["landuse"].empty:
-            fallback = self._generate_fallback_gdfs(min_lat, min_lon, max_lat, max_lon, utm_crs, output_dir=None)
-            gdfs["landuse"] = fallback["landuse"]
-            gdfs["plots"] = fallback["plots"]
+            gdfs["plots"] = gdfs["plots"].iloc[0:0]
 
         if output_dir:
             self._save_gdfs(gdfs, output_dir)
@@ -294,16 +291,8 @@ class OSMDataFetcher:
         utm_crs: str,
     ) -> gpd.GeoDataFrame:
         source_gdf = landuse_gdf
-        if source_gdf is None or len(source_gdf) < 3:
-            quad_gdf = self._build_quadrant_landuse_gdf(min_lat, min_lon, max_lat, max_lon, utm_crs)
-            if source_gdf is not None and not source_gdf.empty:
-                import pandas as pd
-                source_gdf = gpd.GeoDataFrame(
-                    pd.concat([source_gdf, quad_gdf], ignore_index=True),
-                    crs="EPSG:4326",
-                )
-            else:
-                source_gdf = quad_gdf
+        if source_gdf.empty:
+            return source_gdf.copy()
 
         # Sort by Shape_Area descending if available, take up to 5 candidate plots
         if "Shape_Area" in source_gdf.columns:

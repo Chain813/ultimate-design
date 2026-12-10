@@ -34,6 +34,24 @@ contextBridge.exposeInMainWorld("udDesktop", {
   setDesktopPreferences: (prefs) => ipcRenderer.invoke("ud:setDesktopPreferences", prefs),
 
   /**
+   * Lightweight Hot-Bundle Update APIs (delta frontend/backend overlay + auto-rollback)
+   */
+  getHotUpdateStatus: () => ipcRenderer.invoke("ud:getHotUpdateStatus"),
+  checkHotUpdate: (options = {}) => ipcRenderer.invoke("ud:checkHotUpdate", options),
+  installHotUpdate: (payload = {}) => ipcRenderer.invoke("ud:installHotUpdate", payload),
+  installLocalHotBundle: (zipPath = "") => ipcRenderer.invoke("ud:installLocalHotBundle", zipPath),
+  rollbackHotBundle: () => ipcRenderer.invoke("ud:rollbackHotBundle"),
+  confirmHotBundleBoot: () => ipcRenderer.invoke("ud:confirmHotBundleBoot"),
+  relaunchApp: () => ipcRenderer.invoke("ud:relaunchApp"),
+  openExternalUrl: (targetUrl) => ipcRenderer.invoke("ud:openExternalUrl", targetUrl),
+  onHotUpdateProgress: (callback) => {
+    if (typeof callback !== "function") return () => {};
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on("ud:hot-update-progress", handler);
+    return () => ipcRenderer.removeListener("ud:hot-update-progress", handler);
+  },
+
+  /**
    * Opens native OS file picker and returns array of absolute file paths
    */
   pickFile: (options = {}) => ipcRenderer.invoke("ud:pickFile", options),

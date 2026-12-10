@@ -1,0 +1,209 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import zlib from "node:zlib";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const hotUpdater = require("../../electron/hotUpdater.cjs");
+
+function crc32Raw(buf) {
+  let c = 0xffffffff;
+  for (const byte of buf) {
+    c ^= byte;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * Minimal standard ZIP writer for isolated unit tests (Deflate + Store).
+ */
+function writeTestZip(zipPath, filesMap) {
+  const localParts = [];
+  const cdParts = [];
+  let offset = 0;
+
+  for (const [name, content] of Object.entries(filesMap)) {
+    const nameBuf = Buffer.from(name, "utf-8");
+    const rawBuf = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf-8");
+    const deflated = zlib.deflateRawSync(rawBuf);
+    const useDeflate = deflated.length < rawBuf.length;
+    const body = useDeflate ? deflated : rawBuf;
+    const method = useDeflate ? 8 : 0;
+    const crc = crc32Raw(rawBuf);
+
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(method, 8);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(body.length, 18);
+    local.writeUInt32LE(rawBuf.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    nameBuf.copy(local, 30);
+
+    const cd = Buffer.alloc(46 + nameBuf.length);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(0x0800, 8);
+    cd.writeUInt16LE(method, 10);
+    cd.writeUInt32LE(crc, 16);
+    cd.writeUInt32LE(body.length, 20);
+    cd.writeUInt32LE(rawBuf.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(offset, 42);
+    nameBuf.copy(cd, 46);
+
+    localParts.push(local, body);
+    cdParts.push(cd);
+    offset += local.length + body.length;
+  }
+
+  const cdBuf = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(cdParts.length, 8);
+  eocd.writeUInt16LE(cdParts.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  fs.writeFileSync(zipPath, Buffer.concat([...localParts, cdBuf, eocd]));
+}
+
+test("compareVersions handles semver and +hot ordinals", () => {
+  assert.equal(hotUpdater.compareVersions("7.2.0+hot.1", "7.2.0"), 1);
+  assert.equal(hotUpdater.compareVersions("7.2.1", "7.2.0+hot.9"), 1);
+  assert.equal(hotUpdater.compareVersions("7.2.0+hot.2", "7.2.0+hot.1"), 1);
+  assert.equal(hotUpdater.compareVersions("7.2.0", "7.2.0"), 0);
+  assert.equal(hotUpdater.compareVersions("7.1.9", "7.2.0"), -1);
+});
+
+test("extractZipSafely blocks directory traversal / zip-slip", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ud-hot-slip-"));
+  try {
+    const badZip = path.join(tmp, "evil.zip");
+    writeTestZip(badZip, {
+      "../escape.txt": "pwned",
+    });
+    assert.throws(
+      () => hotUpdater.extractZipSafely(badZip, path.join(tmp, "out")),
+      /越界路径/
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("hot bundle lifecycle: stage, confirm boot, crash-loop rollback, and shell upgrade retirement", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ud-hot-life-"));
+  try {
+    const userData = path.join(tmp, "userData");
+    const zipPath = path.join(tmp, "bundle.zip");
+    writeTestZip(zipPath, {
+      "hot-bundle-meta.json": JSON.stringify({
+        schemaVersion: 1,
+        bundleVersion: "7.2.0+hot.1",
+        minShellVersion: "7.0.0",
+        notes: "UI polish hotfix",
+      }),
+      "frontend-dist/index.html": "<!doctype html><html><body>hot</body></html>",
+      "workspace-patch/src/__init__.py": "# hot patch\n",
+    });
+
+    const sha = hotUpdater.computeFileSha256(zipPath);
+    const staged = hotUpdater.stageExtractedHotBundle({
+      zipPath,
+      expectedSha256: sha,
+      userDataDir: userData,
+      bundledShellVersion: "7.2.0",
+    });
+    assert.equal(staged.bundleVersion, "7.2.0+hot.1");
+    assert.equal(staged.verified, false);
+
+    // Boot 1 & 2 succeed to resolve while unconfirmed
+    assert.ok(hotUpdater.resolveActiveHotBundle(userData, "7.2.0"));
+    assert.ok(hotUpdater.resolveActiveHotBundle(userData, "7.2.0"));
+    // Boot 3 without confirm triggers crash-loop auto-rollback!
+    assert.equal(hotUpdater.resolveActiveHotBundle(userData, "7.2.0"), null);
+
+    // Re-stage and confirm healthy boot -> persists across arbitrary restarts
+    hotUpdater.stageExtractedHotBundle({
+      zipPath,
+      expectedSha256: sha,
+      userDataDir: userData,
+      bundledShellVersion: "7.2.0",
+    });
+    const active = hotUpdater.resolveActiveHotBundle(userData, "7.2.0");
+    assert.ok(active);
+    assert.equal(hotUpdater.confirmHotBundleBoot(userData), true);
+    assert.ok(hotUpdater.resolveActiveHotBundle(userData, "7.2.0"));
+    assert.equal(
+      hotUpdater.getEffectiveAppVersion("7.2.0", active),
+      "7.2.0+hot.1"
+    );
+
+    // Installing a newer full installer (7.2.1) automatically retires older 7.2.0+hot.1
+    assert.equal(hotUpdater.resolveActiveHotBundle(userData, "7.2.1"), null);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("checkForHotUpdate detects hot-update-available, up-to-date, and installer-required", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ud-hot-check-"));
+  try {
+    const userData = path.join(tmp, "userData");
+    const mockFetch = (payload) => async () => ({
+      ok: true,
+      status: 200,
+      json: async () => payload,
+    });
+
+    const resAvail = await hotUpdater.checkForHotUpdate({
+      feedUrl: "https://example.invalid/hot-update-manifest.json",
+      bundledShellVersion: "7.2.0",
+      userDataDir: userData,
+      fetchImpl: mockFetch({
+        bundleVersion: "7.2.0+hot.2",
+        minShellVersion: "7.0.0",
+        hotBundleUrl: "https://example.invalid/bundle.zip",
+        hotBundleSha256: "abc",
+        hotBundleBytes: 5120000,
+      }),
+    });
+    assert.equal(resAvail.status, "hot-update-available");
+
+    const resReq = await hotUpdater.checkForHotUpdate({
+      feedUrl: "https://example.invalid/hot-update-manifest.json",
+      bundledShellVersion: "7.2.0",
+      userDataDir: userData,
+      fetchImpl: mockFetch({
+        bundleVersion: "8.0.0",
+        minShellVersion: "8.0.0",
+        installerUrl: "https://example.invalid/setup.exe",
+      }),
+    });
+    assert.equal(resReq.status, "installer-required");
+
+    const resUp = await hotUpdater.checkForHotUpdate({
+      feedUrl: "https://example.invalid/hot-update-manifest.json",
+      bundledShellVersion: "7.2.0",
+      userDataDir: userData,
+      fetchImpl: mockFetch({
+        bundleVersion: "7.2.0",
+        minShellVersion: "7.0.0",
+      }),
+    });
+    assert.equal(resUp.status, "up-to-date");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

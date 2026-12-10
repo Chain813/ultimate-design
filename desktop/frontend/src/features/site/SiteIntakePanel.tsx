@@ -11,6 +11,8 @@ export function SiteIntakePanel({ model }: { model: SurveyWorkspaceModel }) {
   const {
     ingestLayerType,
     setIngestLayerType,
+    sourceCrs,
+    setSourceCrs,
     ingestStatusMsg,
     ingesting,
     dragActive,
@@ -60,6 +62,18 @@ export function SiteIntakePanel({ model }: { model: SurveyWorkspaceModel }) {
             </select>
           </label>
 
+          <label className="block space-y-1">
+            <span className="text-[11.5px] font-medium text-[var(--label-secondary)]">
+              源坐标系（文件缺少 CRS 时填写）
+            </span>
+            <input
+              value={sourceCrs}
+              onChange={(event) => setSourceCrs(event.target.value)}
+              placeholder="例如 EPSG:32650"
+              className="apple-field h-8 w-full px-2.5 text-[12.5px]"
+            />
+          </label>
+
           <div
             onDragOver={(e) => {
               e.preventDefault();
@@ -84,7 +98,7 @@ export function SiteIntakePanel({ model }: { model: SurveyWorkspaceModel }) {
               拖拽 SHP / GeoJSON / DXF / CSV 至此
             </p>
             <p className="mt-1 text-[11px] leading-relaxed text-[var(--label-secondary)]">
-              支持本地零拷贝直读入库，自动校准坐标系
+              支持带配套文件的 SHP 或 ZIP。校验通过后替换当前图层。
             </p>
             <div className="mt-3 flex justify-center">
               <AppleButton

@@ -157,6 +157,7 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
   const fwdVideoRef = useRef<HTMLVideoElement>(null);
   const revVideoRef = useRef<HTMLVideoElement>(null);
   const progressBarRef = useRef<HTMLDivElement>(null);
+  const videoBlobCacheRef = useRef<Map<string, string>>(new Map());
   const audioRef = useRef<PortalAudioEngine>(null);
 
   const exitTimerRef = useRef<number | undefined>(undefined);
@@ -190,41 +191,101 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
     () => window.matchMedia("(prefers-reduced-motion: reduce)").matches,
   );
 
-  // Eagerly decode all 6 native 2K plates in the background so transitions never hitch
+  // Resolve in-RAM Blob ObjectURL when cached so playback starts in <2ms with zero disk seek or IPC stall
+  const resolvePlayableSrc = useCallback((url: string | undefined) => {
+    if (!url) return undefined;
+    return videoBlobCacheRef.current.get(url) ?? url;
+  }, []);
+
+  // Priority-warm all 10 60fps MP4 clips into RAM Blob ObjectURLs + sequentially decode plates 2..6 in idle time
   useEffect(() => {
-    const imgs: HTMLImageElement[] = [];
-    for (let i = 1; i < assets.plateUrls.length; i++) {
-      const img = new Image();
-      img.decoding = "async";
-      img.src = assets.plateUrls[i];
-      void img.decode?.().catch(() => undefined);
-      imgs.push(img);
-    }
+    const controller = new AbortController();
+    const cache = videoBlobCacheRef.current;
+    let disposed = false;
+
+    const prefetchVideos = async () => {
+      // Wait briefly so Page 1 first paint stays instant
+      await new Promise((r) => window.setTimeout(r, 80));
+      const queue = [
+        ...assets.forwardVideoUrls,
+        ...assets.reverseVideoUrls,
+      ];
+      for (const url of queue) {
+        if (disposed || cache.has(url)) continue;
+        try {
+          const resp = await fetch(url, { signal: controller.signal, cache: "force-cache" });
+          if (!resp.ok || disposed) continue;
+          const blob = await resp.blob();
+          if (disposed) continue;
+          const objectUrl = URL.createObjectURL(blob);
+          cache.set(url, objectUrl);
+          // Upgrade whichever standby <video> element holds this raw URL
+          const fwd = fwdVideoRef.current;
+          if (fwd && fwd.getAttribute("data-raw-src") === url && !isTransitioningRef.current) {
+            fwd.setAttribute("data-src", objectUrl);
+            fwd.src = objectUrl;
+            fwd.load();
+          }
+          const rev = revVideoRef.current;
+          if (rev && rev.getAttribute("data-raw-src") === url && !isTransitioningRef.current) {
+            rev.setAttribute("data-src", objectUrl);
+            rev.src = objectUrl;
+            rev.load();
+          }
+        } catch {
+          // Aborted or unavailable; falls back seamlessly to direct app:// URL
+        }
+      }
+    };
+
+    const decodePlatesSequentially = async () => {
+      await new Promise((r) => window.setTimeout(r, 220));
+      for (let i = 1; i < assets.plateUrls.length; i++) {
+        if (disposed) break;
+        const img = new Image();
+        img.decoding = "async";
+        img.src = assets.plateUrls[i];
+        await img.decode?.().catch(() => undefined);
+      }
+    };
+
+    void prefetchVideos();
+    void decodePlatesSequentially();
+
     return () => {
-      imgs.length = 0;
+      disposed = true;
+      controller.abort();
+      for (const objectUrl of cache.values()) {
+        URL.revokeObjectURL(objectUrl);
+      }
+      cache.clear();
     };
   }, [assets]);
 
-  // Preload adjacent forward & reverse 1080p MP4 clips whenever resting on a page
+  // Preload adjacent forward & reverse 60fps MP4 clips whenever resting on a page
   const adjacentClips = useMemo(() => getAdjacentClips(preloadPage), [preloadPage]);
-  const fwdSrc = adjacentClips.nextClip ? assets.getVideoUrl(adjacentClips.nextClip, 1) : undefined;
-  const revSrc = adjacentClips.prevClip ? assets.getVideoUrl(adjacentClips.prevClip, -1) : undefined;
+  const fwdRawSrc = adjacentClips.nextClip ? assets.getVideoUrl(adjacentClips.nextClip, 1) : undefined;
+  const revRawSrc = adjacentClips.prevClip ? assets.getVideoUrl(adjacentClips.prevClip, -1) : undefined;
 
   useEffect(() => {
     if (isTransitioningRef.current) return;
     const fwd = fwdVideoRef.current;
-    if (fwd && fwdSrc && fwd.getAttribute("data-src") !== fwdSrc) {
-      fwd.setAttribute("data-src", fwdSrc);
-      fwd.src = fwdSrc;
+    const fwdResolved = resolvePlayableSrc(fwdRawSrc);
+    if (fwd && fwdRawSrc && fwdResolved && fwd.getAttribute("data-src") !== fwdResolved) {
+      fwd.setAttribute("data-raw-src", fwdRawSrc);
+      fwd.setAttribute("data-src", fwdResolved);
+      fwd.src = fwdResolved;
       fwd.load();
     }
     const rev = revVideoRef.current;
-    if (rev && revSrc && rev.getAttribute("data-src") !== revSrc) {
-      rev.setAttribute("data-src", revSrc);
-      rev.src = revSrc;
+    const revResolved = resolvePlayableSrc(revRawSrc);
+    if (rev && revRawSrc && revResolved && rev.getAttribute("data-src") !== revResolved) {
+      rev.setAttribute("data-raw-src", revRawSrc);
+      rev.setAttribute("data-src", revResolved);
+      rev.src = revResolved;
       rev.load();
     }
-  }, [fwdSrc, revSrc]);
+  }, [fwdRawSrc, revRawSrc, resolvePlayableSrc]);
 
   const clearFlightTimers = useCallback(() => {
     cancelAnimationFrame(flightRafRef.current);
@@ -338,10 +399,11 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
         return;
       }
 
-      // Adjacent hop: play the full native 1080p hardware-decoded forward or reverse MP4 clip!
+      // Adjacent hop: play the full native 1080p 60fps hardware-decoded forward or reverse MP4 clip (preferring RAM Blob URL)
       const slot: "fwd" | "rev" = plan.direction === 1 ? "fwd" : "rev";
       const videoEl = slot === "fwd" ? fwdVideoRef.current : revVideoRef.current;
-      const expectedSrc = assets.getVideoUrl(plan.clipIndex, plan.direction);
+      const rawExpectedSrc = assets.getVideoUrl(plan.clipIndex, plan.direction);
+      const expectedSrc = resolvePlayableSrc(rawExpectedSrc) ?? rawExpectedSrc;
 
       if (!videoEl) {
         runCrossfade(fromPage, targetPage, 420, runId);
@@ -357,6 +419,7 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
       setVideoVisible(false);
 
       if (videoEl.getAttribute("data-src") !== expectedSrc) {
+        videoEl.setAttribute("data-raw-src", rawExpectedSrc);
         videoEl.setAttribute("data-src", expectedSrc);
         videoEl.src = expectedSrc;
         videoEl.load();
@@ -389,16 +452,17 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
         }
         audioRef.current?.update(computeJourneyProgress(targetPage, targetPage, 0), 0);
 
-        // Reveal UI & release transition lock immediately; swap standby preloads after video fade finishes
+        // Reveal UI cleanly; ensure standby neighbor clip preloads before next wheel gesture
         setIsFlying(false);
         isTransitioningRef.current = false;
-        wheelLockUntilRef.current = performance.now() + 260;
+        const settleMs = Math.max(120, plan.exitFadeMs);
+        wheelLockUntilRef.current = performance.now() + Math.max(260, settleMs + 20);
 
         swapPlateTimerRef.current = window.setTimeout(() => {
           if (transitionRunIdRef.current !== runId) return;
           setActiveSlot(null);
           setPreloadPage(targetPage);
-        }, Math.max(80, plan.exitFadeMs));
+        }, settleMs);
       };
 
       const startExitDissolve = () => {
@@ -493,7 +557,7 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
         flightRafRef.current = requestAnimationFrame(watchPlayback);
       }
     },
-    [assets, clearFlightTimers, runCrossfade],
+    [assets, clearFlightTimers, resolvePlayableSrc, runCrossfade],
   );
 
   // Input listeners: discrete full-page wheel snap, touch swipe, keyboard & reduced motion
@@ -668,7 +732,7 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
         />
       )}
 
-      {/* Layer 2: Preloaded Hardware-Decoded 1080p Forward Transition Video */}
+      {/* Layer 2: Preloaded Hardware-Decoded 1080p 60fps Forward Transition Video */}
       <video
         ref={fwdVideoRef}
         muted
@@ -677,15 +741,16 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
         disablePictureInPicture
         aria-hidden="true"
         data-testid="intro-video-fwd"
-        className="pointer-events-none absolute inset-0 size-full object-cover object-center will-change-[opacity]"
+        className="pointer-events-none absolute inset-0 size-full object-cover object-center will-change-[opacity,transform]"
         style={{
           opacity: activeSlot === "fwd" && videoVisible ? 1 : 0,
           visibility: activeSlot === "fwd" ? "visible" : "hidden",
+          transform: "translate3d(0, 0, 0)",
           transition: reducedMotion ? undefined : `opacity ${videoFadeMs}ms ease-out`,
         }}
       />
 
-      {/* Layer 3: Preloaded Hardware-Decoded 1080p Reverse Transition Video */}
+      {/* Layer 3: Preloaded Hardware-Decoded 1080p 60fps Reverse Transition Video */}
       <video
         ref={revVideoRef}
         muted
@@ -694,10 +759,11 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
         disablePictureInPicture
         aria-hidden="true"
         data-testid="intro-video-rev"
-        className="pointer-events-none absolute inset-0 size-full object-cover object-center will-change-[opacity]"
+        className="pointer-events-none absolute inset-0 size-full object-cover object-center will-change-[opacity,transform]"
         style={{
           opacity: activeSlot === "rev" && videoVisible ? 1 : 0,
           visibility: activeSlot === "rev" ? "visible" : "hidden",
+          transform: "translate3d(0, 0, 0)",
           transition: reducedMotion ? undefined : `opacity ${videoFadeMs}ms ease-out`,
         }}
       />
@@ -740,8 +806,14 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
         </span>
       </div>
 
-      {/* Top-right Floating Liquid Glass controls */}
-      <div className="apple-glass-regular absolute right-5 top-5 z-20 flex items-center gap-1 rounded-full p-1 pr-2">
+      {/* Top-right Floating Liquid Glass controls (disables GPU blur filter mid-flight for DirectComposition 60fps overlay) */}
+      <div
+        className={`${
+          isFlying
+            ? "border border-black/[0.08] bg-[#F6F8FB]/92 shadow-sm"
+            : "apple-glass-regular"
+        } absolute right-5 top-5 z-20 flex items-center gap-1 rounded-full p-1 pr-2`}
+      >
         <button
           type="button"
           data-testid="intro-sound-toggle"
@@ -1035,7 +1107,11 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
       <nav
         aria-label="开场章节导航"
         data-testid="intro-chapter-nav"
-        className="apple-glass-regular absolute bottom-6 right-5 z-20 flex items-center gap-0.5 rounded-full p-1"
+        className={`${
+          isFlying
+            ? "border border-black/[0.08] bg-[#F6F8FB]/92 shadow-sm"
+            : "apple-glass-regular"
+        } absolute bottom-6 right-5 z-20 flex items-center gap-0.5 rounded-full p-1`}
       >
         {CHAPTER_NAV.map((item) => {
           const active = currentPage === item.page;

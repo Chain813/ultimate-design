@@ -5,9 +5,12 @@ import {
   Check,
   CheckCircle2,
   Cpu,
+  Download,
   ExternalLink,
+  FolderUp,
   GraduationCap,
   Loader2,
+  RefreshCw,
   RotateCcw,
   ShieldCheck,
   Sparkles,
@@ -22,8 +25,9 @@ import {
 extractUrlOrigin,trapFocusOnKeyDown
 } from "../../utils/metrics";
 import type {
-SystemSettingsPayload
+  SystemSettingsPayload
 } from "../../types/api";
+import type { UdHotUpdateCheckResult, UdHotUpdateStatus } from "../../vite-env";
 const OFFICIAL_GOOGLE_GEMINI_URL = "https://generativelanguage.googleapis.com";
 const URBANDRAW_CLOUD_URL = "https://draw.239020.xyz";
 function normalizeUrlCompare(url?: string | null): string {
@@ -60,12 +64,105 @@ export function SettingsSheet() {
   const [testingLlm, setTestingLlm] = useState(false);
   const [unlockFps, setUnlockFps] = useState(false);
   const [deviceFeedback, setDeviceFeedback] = useState("");
+  const [hotStatus, setHotStatus] = useState<UdHotUpdateStatus | null>(null);
+  const [hotFeedUrl, setHotFeedUrl] = useState("");
+  const [hotChecking, setHotChecking] = useState(false);
+  const [hotInstalling, setHotInstalling] = useState(false);
+  const [hotProgress, setHotProgress] = useState<number | null>(null);
+  const [hotCheckResult, setHotCheckResult] = useState<UdHotUpdateCheckResult | null>(null);
+  const [hotFeedback, setHotFeedback] = useState<string>("");
+  const [hotReadyToRelaunch, setHotReadyToRelaunch] = useState(false);
   useEffect(() => {
     if (!settingsOpen) return;
     void window.udDesktop?.getDesktopPreferences?.().then((prefs) => {
       setUnlockFps(Boolean(prefs.unlockFps));
+      if (prefs.hotUpdateFeedUrl) setHotFeedUrl(prefs.hotUpdateFeedUrl);
     }).catch(() => {});
+    void window.udDesktop?.getHotUpdateStatus?.().then((status) => {
+      setHotStatus(status);
+      if (status?.feedUrl) setHotFeedUrl((prev) => prev || status.feedUrl);
+    }).catch(() => {});
+    const offProgress = window.udDesktop?.onHotUpdateProgress?.((p) => {
+      setHotProgress(p.percent);
+    });
+    return () => {
+      offProgress?.();
+    };
   }, [settingsOpen]);
+
+  const handleCheckHotUpdate = async () => {
+    if (!window.udDesktop?.checkHotUpdate) return;
+    setHotChecking(true);
+    setHotFeedback("");
+    try {
+      const res = await window.udDesktop.checkHotUpdate({
+        feedUrl: hotFeedUrl.trim() || undefined,
+      });
+      setHotCheckResult(res);
+      if (res.status === "up-to-date") {
+        setHotFeedback(`当前已是最新版本 (${res.currentVersion})`);
+      } else if (res.status === "installer-required") {
+        setHotFeedback(`发现新版本 ${res.latestVersion}，内核需升级，请下载完整安装包`);
+      } else {
+        const mb = res.hotBundleBytes ? `约 ${(res.hotBundleBytes / 1024 / 1024).toFixed(1)} MB` : "轻量增量包";
+        setHotFeedback(`发现轻量热更新 ${res.latestVersion}（${mb}）`);
+      }
+    } catch (cause) {
+      setHotFeedback(`检查失败：${cause instanceof Error ? cause.message : String(cause)}`);
+    } finally {
+      setHotChecking(false);
+    }
+  };
+
+  const handleInstallHotUpdate = async () => {
+    if (!window.udDesktop?.installHotUpdate || !hotCheckResult?.hotBundleUrl) return;
+    setHotInstalling(true);
+    setHotProgress(0);
+    setHotFeedback("正在下载并校验热更新包…");
+    try {
+      await window.udDesktop.installHotUpdate({
+        hotBundleUrl: hotCheckResult.hotBundleUrl,
+        expectedSha256: hotCheckResult.hotBundleSha256,
+        latestVersion: hotCheckResult.latestVersion,
+        notes: hotCheckResult.notes,
+      });
+      const nextStatus = await window.udDesktop.getHotUpdateStatus?.();
+      if (nextStatus) setHotStatus(nextStatus);
+      setHotReadyToRelaunch(true);
+      setHotFeedback(`热更新 ${hotCheckResult.latestVersion} 已就绪，重启后立即生效。`);
+    } catch (cause) {
+      setHotFeedback(`安装失败：${cause instanceof Error ? cause.message : String(cause)}`);
+    } finally {
+      setHotInstalling(false);
+      setHotProgress(null);
+    }
+  };
+
+  const handleInstallLocalHotBundle = async () => {
+    if (!window.udDesktop?.installLocalHotBundle) return;
+    setHotFeedback("");
+    try {
+      const res = await window.udDesktop.installLocalHotBundle();
+      if (res.canceled) return;
+      const nextStatus = await window.udDesktop.getHotUpdateStatus?.();
+      if (nextStatus) setHotStatus(nextStatus);
+      setHotReadyToRelaunch(true);
+      setHotFeedback("本地热更新包已校验并装载，重启后立即生效。");
+    } catch (cause) {
+      setHotFeedback(`导入失败：${cause instanceof Error ? cause.message : String(cause)}`);
+    }
+  };
+
+  const handleRollbackHotBundle = async () => {
+    if (!window.udDesktop?.rollbackHotBundle) return;
+    const res = await window.udDesktop.rollbackHotBundle();
+    if (res.rolledBack) {
+      const nextStatus = await window.udDesktop.getHotUpdateStatus?.();
+      if (nextStatus) setHotStatus(nextStatus);
+      setHotReadyToRelaunch(true);
+      setHotFeedback("已回退至程序内置版本，重启后生效。");
+    }
+  };
 
   const testLlm = async () => {
     setTestingLlm(true);
@@ -410,6 +507,131 @@ export function SettingsSheet() {
                   </span>
                 )}
               </div>
+
+              {window.udDesktop?.checkHotUpdate && (
+                <div
+                  data-testid="hot-update-section"
+                  className="apple-inset-group space-y-2.5 p-3.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[var(--label-primary)]">
+                      <RefreshCw className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      <span>轻量热更新（免重装全量包）</span>
+                    </div>
+                    <span className="rounded-full bg-[var(--accent-tint)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)] ud-tabular">
+                      {hotStatus?.hotUpdateActive
+                        ? `热更 ${hotStatus.effectiveVersion}（壳 ${hotStatus.shellVersion}）`
+                        : `当前 v${hotStatus?.effectiveVersion || window.udDesktop?.runtimeConfig?.version || "7.2.0"}`}
+                    </span>
+                  </div>
+
+                  <p className="text-[11.5px] leading-relaxed text-[var(--label-secondary)]">
+                    仅拉取前端界面与空间引擎增量脚本（约 5 MB），通过 SHA-256 校验与启动自检防崩溃回退机制热替换，无需重新下载完整安装包。
+                  </p>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <AppleButton
+                      variant="bordered"
+                      size="sm"
+                      data-testid="check-hot-update-btn"
+                      onClick={() => void handleCheckHotUpdate()}
+                      disabled={hotChecking || hotInstalling}
+                    >
+                      {hotChecking ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                      <span>{hotChecking ? "正在检查…" : "检查热更新"}</span>
+                    </AppleButton>
+
+                    <AppleButton
+                      variant="bordered"
+                      size="sm"
+                      data-testid="import-hot-bundle-btn"
+                      onClick={() => void handleInstallLocalHotBundle()}
+                      disabled={hotInstalling}
+                    >
+                      <FolderUp className="h-3.5 w-3.5" />
+                      <span>导入本地 .zip 更新包</span>
+                    </AppleButton>
+
+                    {hotCheckResult?.status === "hot-update-available" && (
+                      <AppleButton
+                        variant="prominent"
+                        size="sm"
+                        data-testid="install-hot-update-btn"
+                        onClick={() => void handleInstallHotUpdate()}
+                        disabled={hotInstalling}
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>
+                          {hotInstalling
+                            ? `下载中 ${hotProgress ?? 0}%`
+                            : `安装 ${hotCheckResult.latestVersion}`}
+                        </span>
+                      </AppleButton>
+                    )}
+
+                    {hotCheckResult?.status === "installer-required" && hotCheckResult.installerUrl && (
+                      <AppleButton
+                        variant="bordered"
+                        size="sm"
+                        onClick={() => void window.udDesktop?.openExternalUrl?.(hotCheckResult.installerUrl!)}
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        <span>下载完整安装包</span>
+                      </AppleButton>
+                    )}
+
+                    {hotStatus?.hotUpdateActive && (
+                      <AppleButton
+                        variant="bordered"
+                        size="sm"
+                        onClick={() => void handleRollbackHotBundle()}
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        <span>回退内置版本</span>
+                      </AppleButton>
+                    )}
+
+                    {hotReadyToRelaunch && (
+                      <AppleButton
+                        variant="prominent"
+                        size="sm"
+                        data-testid="relaunch-hot-update-btn"
+                        onClick={() => void window.udDesktop?.relaunchApp?.()}
+                      >
+                        <span>立即重启生效</span>
+                      </AppleButton>
+                    )}
+                  </div>
+
+                  {hotProgress !== null && (
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-secondary)]">
+                      <div
+                        className="h-full bg-[var(--accent)] transition-all duration-150"
+                        style={{ width: `${Math.max(4, Math.min(100, hotProgress))}%` }}
+                      />
+                    </div>
+                  )}
+
+                  {hotFeedback && (
+                    <div className="text-[11.5px] font-medium text-[var(--label-primary)]">
+                      {hotFeedback}
+                    </div>
+                  )}
+
+                  <details className="text-[11px] text-[var(--label-secondary)]">
+                    <summary className="cursor-pointer select-none hover:text-[var(--label-primary)]">
+                      更新源地址（默认 GitHub Releases，可替换为校内网/镜像源）
+                    </summary>
+                    <input
+                      type="url"
+                      value={hotFeedUrl}
+                      onChange={(e) => setHotFeedUrl(e.target.value)}
+                      placeholder="https://github.com/Chain813/ultimate-design/releases/latest/download/hot-update-manifest.json"
+                      className="apple-field mt-1.5 w-full font-mono text-[11px]"
+                    />
+                  </details>
+                </div>
+              )}
             </section>
 
             {/* Group 1: LLM Reasoning Engine */}
