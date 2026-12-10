@@ -110,19 +110,26 @@ jobs:
         with:
           version: 9
 
-      - name: Setup Node.js 22 LTS
+      - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
           cache: "pnpm"
           cache-dependency-path: desktop/frontend/pnpm-lock.yaml
 
-      - name: Install, Test & Build Frontend
+      - name: Install Frontend Dependencies
+        working-directory: desktop/frontend
+        run: pnpm install --frozen-lockfile
+
+      - name: Run Frontend Tests
+        working-directory: desktop/frontend
         run: |
-          pnpm --dir desktop/frontend install --frozen-lockfile
-          node --experimental-strip-types --test desktop/frontend/tests/*.test.ts
-          node --test desktop/frontend/tests/*.test.mjs desktop/frontend/src/features/delivery/*.test.mjs
-          pnpm --dir desktop/frontend build
+          node --experimental-strip-types --test tests/*.test.ts
+          node --test tests/*.test.mjs src/features/delivery/*.test.mjs
+
+      - name: Build Frontend Bundle
+        working-directory: desktop/frontend
+        run: pnpm build
 
       - name: Build Hot-Update ZIP & Manifest
         run: |
@@ -210,11 +217,11 @@ jobs:
         with:
           version: 9
 
-      - name: Setup Node.js 22 LTS
+      - name: Setup Node.js 24
         if: steps.check.outputs.skip != 'true'
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
           cache: "pnpm"
           cache-dependency-path: desktop/frontend/pnpm-lock.yaml
 
@@ -232,12 +239,17 @@ jobs:
         run: |
           python -c "from src.core.spatial_engine_v2 import get_spatial_engine_v2; info = get_spatial_engine_v2().ensure_project_initialized('changchun_default'); print('GeoParquet cache warmed:', info.get('project_id'))"
 
-      - name: Install Frontend & Electron Dependencies
+      - name: Install Frontend Dependencies
         if: steps.check.outputs.skip != 'true'
+        working-directory: desktop/frontend
         shell: pwsh
-        run: |
-          pnpm --dir desktop/frontend install --frozen-lockfile
-          npm --prefix desktop/electron install --no-audit --no-fund
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Electron Packaging Dependencies
+        if: steps.check.outputs.skip != 'true'
+        working-directory: desktop/electron
+        shell: pwsh
+        run: npm install --no-audit --no-fund
 
       - name: Compile Zero-Omission Offline Windows NSIS Installer
         if: steps.check.outputs.skip != 'true'

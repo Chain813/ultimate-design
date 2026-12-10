@@ -135,7 +135,7 @@ def build_frontend(skip: bool = False) -> None:
     pnpm = shutil.which("pnpm") or shutil.which("pnpm.cmd")
     if not pnpm:
         raise RuntimeError("未检测到 pnpm，无法构建前端静态资源。")
-    _run([pnpm, "--dir", str(FRONTEND_DIR), "build"], cwd=REPO_ROOT)
+    _run([pnpm, "build"], cwd=FRONTEND_DIR)
     if not (FRONTEND_DIST / "index.html").exists():
         raise RuntimeError(f"前端构建完成但未找到 {FRONTEND_DIST / 'index.html'}")
 
