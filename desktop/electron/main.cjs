@@ -10,6 +10,7 @@ const {
   protocol,
   screen,
   session,
+  safeStorage,
   net: electronNet,
 } = require("electron");
 const path = require("path");
@@ -20,6 +21,7 @@ const crypto = require("crypto");
 const { pathToFileURL } = require("url");
 const { spawn, execSync } = require("child_process");
 const hotUpdater = require("./hotUpdater.cjs");
+const urbanDrawAuth = require("./urbanDrawAuth.cjs");
 
 // ============================================================================
 // 1. Pre-Ready GPU & High-Refresh-Rate Engine Configuration
@@ -190,6 +192,24 @@ const sessionToken = crypto.randomBytes(32).toString("hex");
 let mainWindow = null;
 let datavPopoutWindow = null;
 let isQuitting = false;
+
+const urbanDrawAuthManager = urbanDrawAuth.createUrbanDrawAuthManager({
+  app,
+  shell,
+  safeStorage,
+  fetchImpl: (...args) =>
+    electronNet && typeof electronNet.fetch === "function"
+      ? electronNet.fetch(...args)
+      : globalThis.fetch(...args),
+  getSidecarPort: () => sidecarPort,
+  getSessionToken: () => sessionToken,
+  onFocusMainWindow: () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  },
+});
 
 /**
  * Resolve bundled frontend dist directory (works inside app.asar AND dev tree)
@@ -1070,8 +1090,17 @@ function registerIpcHandlers() {
     return false;
   });
 
+  ipcMain.handle("ud:startUrbanDrawLogin", async () => urbanDrawAuthManager.startLogin());
+  ipcMain.handle("ud:cancelUrbanDrawLogin", async () => urbanDrawAuthManager.cancelLogin());
+  ipcMain.handle("ud:getUrbanDrawAccount", async () => urbanDrawAuthManager.getAccount());
+  ipcMain.handle("ud:disconnectUrbanDraw", async () => urbanDrawAuthManager.disconnect());
+  ipcMain.handle("ud:openTrustedAlipayCheckout", async (_event, targetUrl) =>
+    urbanDrawAuthManager.openTrustedAlipayCheckout(targetUrl)
+  );
+
   ipcMain.handle("ud:relaunchApp", async () => {
     isQuitting = true;
+    urbanDrawAuthManager.cleanup();
     stopSidecar();
     app.relaunch();
     app.exit(0);
@@ -1128,7 +1157,12 @@ async function createMainWindow(hasCustomProtocol) {
     const pageUrl = hasCustomProtocol
       ? "app://ultimatedesign/index.html"
       : `http://127.0.0.1:${sidecarPort}/?token=${encodeURIComponent(sessionToken)}`;
-    sidecarHealth = waitForSidecarHealth(sidecarPort, 45000);
+    sidecarHealth = waitForSidecarHealth(sidecarPort, 45000).then(async (ok) => {
+      if (ok && !isQuitting) {
+        await urbanDrawAuthManager.syncPersistedSessionToSidecar().catch(() => {});
+      }
+      return ok;
+    });
     await Promise.all([
       sidecarHealth,
       mainWindow.loadURL(openEarly ? pageUrl : buildLoadingSplashDataUrl("正在准备工作台…")),
@@ -1172,28 +1206,33 @@ if (gotSingleInstanceLock) {
 
 app.on("before-quit", () => {
   isQuitting = true;
+  urbanDrawAuthManager.cleanup();
   stopSidecar();
 });
 
 app.on("will-quit", () => {
   isQuitting = true;
+  urbanDrawAuthManager.cleanup();
   stopSidecar();
 });
 
 app.on("window-all-closed", () => {
   isQuitting = true;
+  urbanDrawAuthManager.cleanup();
   stopSidecar();
   app.quit();
 });
 
 process.on("SIGINT", () => {
   isQuitting = true;
+  urbanDrawAuthManager.cleanup();
   stopSidecar();
   process.exit(0);
 });
 
 process.on("SIGTERM", () => {
   isQuitting = true;
+  urbanDrawAuthManager.cleanup();
   stopSidecar();
   process.exit(0);
 });

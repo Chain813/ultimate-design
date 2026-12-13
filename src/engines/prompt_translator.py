@@ -19,6 +19,7 @@ from src.config.user_settings import DEFAULT_SETTINGS, get_effective_setting
 from src.engines.gemini_image_engine import (
     _extract_api_error_detail,
     get_configured_gemini_api_key,
+    is_urban_draw_relay,
     normalize_gemini_root_url,
 )
 from src.engines.llm_engine import _normalize_chat_endpoint, is_local_ollama_endpoint
@@ -118,6 +119,8 @@ def _translate_via_gemini(prompt: str, media_type: str, timeout: float) -> str |
     root_url = normalize_gemini_root_url(
         get_effective_setting("GEMINI_API_BASE_URL", DEFAULT_SETTINGS["GEMINI_API_BASE_URL"])
     )
+    if is_urban_draw_relay(root_url, api_key):
+        raise RuntimeError("当前云端生图站暂不提供文本翻译接口，已保留原文直出（配置 DeepSeek 或本地 Ollama 后可自动英译）")
     headers = {
         "x-goog-api-key": api_key,
         "Content-Type": "application/json",

@@ -29,6 +29,7 @@
     "files": [
       "main.cjs",
       "hotUpdater.cjs",
+      "urbanDrawAuth.cjs",
       "preload.cjs",
       "package.json",
       "build/icon.ico",

@@ -17,6 +17,7 @@ from src.core.runtime_adapter import get_active_project_id
 def verify_session_token(
     request: Request,
     x_ud_token: str | None = Header(default=None, alias="X-UD-Token"),
+    x_ud_session_token: str | None = Header(default=None, alias="X-UD-Session-Token"),
     token: str | None = Query(default=None),
 ) -> bool:
     """Verify desktop session token when UD_SESSION_TOKEN is configured in env.
@@ -28,8 +29,8 @@ def verify_session_token(
     if not expected:
         return True
 
-    # Check X-UD-Token header or ?token= query parameter
-    if x_ud_token == expected or token == expected:
+    # Check X-UD-Token, X-UD-Session-Token, or ?token= query parameter
+    if x_ud_token == expected or x_ud_session_token == expected or token == expected:
         return True
 
     # Also support standard Authorization: Bearer <token>
@@ -39,9 +40,10 @@ def verify_session_token(
         if bearer_token == expected:
             return True
 
-    # Also check lowercase header fallback
+    # Also check lowercase header fallbacks
     raw_header = request.headers.get("x-ud-token", "").strip()
-    if raw_header == expected:
+    raw_session_header = request.headers.get("x-ud-session-token", "").strip()
+    if raw_header == expected or raw_session_header == expected:
         return True
 
     raise HTTPException(status_code=401, detail="未授权的桌面会话请求")

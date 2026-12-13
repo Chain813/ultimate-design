@@ -22,6 +22,7 @@ from src.engines.gemini_image_engine import (
 )
 from src.engines.gemini_video_engine import (
     GeminiVideoEngine,
+    GeminiVideoError,
     estimate_omni_video_cost,
 )
 from src.engines.prompt_translator import needs_english_translation, translate_prompt_to_english
@@ -96,11 +97,11 @@ def test_pricing_estimators_match_official_dec_2026_rates() -> None:
     c_1k = estimate_gemini_image_cost("gemini-nano-banana-3", "1K")
     c_8k = estimate_gemini_image_cost("gemini-nano-banana-3", "8K")
     c_layers = estimate_gemini_image_cost("gemini-nano-banana-3", "2K", mode="layer_decompose", expected_layers=4)
-    c_pro = estimate_gemini_image_cost("gemini-3-pro-image", "4K")
+    c_lite = estimate_gemini_image_cost("gemini-3.1-flash-lite-image", "1K")
     assert c_1k["usd"] == 0.0336
     assert c_8k["usd"] == 0.3402
     assert c_layers["usd"] == round(0.0504 * 4, 4)
-    assert c_pro["usd"] == 0.24
+    assert c_lite["usd"] == 0.0336
 
     v_360 = estimate_omni_video_cost("360p", 5)
     v_720 = estimate_omni_video_cost("720p", 10)
@@ -481,20 +482,16 @@ def test_nano_banana_router_end_to_end_sessions_image_video_handoff_and_guards(t
         # 1. Token enforcement
         assert client.get("/api/v1/nano-banana/catalog").status_code == 401
 
-        # 2. Catalog reports 4 image models + Omni 1.2 Flash
+        # 2. Catalog reports 2 active image models + Omni 1.2 Flash
         cat = client.get("/api/v1/nano-banana/catalog", headers=auth)
         assert cat.status_code == 200
         cat_data = cat.json()
         assert [m["id"] for m in cat_data["image_models"]] == [
             "gemini-nano-banana-3",
-            "gemini-nano-banana-2.1",
-            "gemini-3-pro-image",
             "gemini-3.1-flash-lite-image",
         ]
         assert [m["short_label"] for m in cat_data["image_models"]] == [
             "Nano Banana 3",
-            "Nano Banana 2.1",
-            "Nano Banana Pro",
             "Nano Banana 2 Lite",
         ]
         assert cat_data["video_model"]["id"] == "gemini-omni-1.2-flash"
@@ -554,7 +551,7 @@ def test_nano_banana_router_end_to_end_sessions_image_video_handoff_and_guards(t
         )
         assert bad_uri_res.status_code == 400
 
-        # 6. Preflight 422 guards (upscale 8K on tiny image, unsupported capability on 2.1, video > 10s first/last)
+        # 6. Preflight 422 guards (upscale 8K on tiny image, unsupported capability on Lite, video > 10s first/last)
         assert client.post(
             "/api/v1/nano-banana/generate-image",
             json={"model": "gemini-nano-banana-3", "studio_mode": "upscale", "image_size": "8K", "reference_paths": [ref_path]},
@@ -562,7 +559,7 @@ def test_nano_banana_router_end_to_end_sessions_image_video_handoff_and_guards(t
         ).status_code == 422
         assert client.post(
             "/api/v1/nano-banana/generate-image",
-            json={"model": "gemini-nano-banana-2.1", "studio_mode": "svg_layering", "prompt": "diagram"},
+            json={"model": "gemini-3.1-flash-lite-image", "studio_mode": "svg_layering", "prompt": "diagram"},
             headers=auth,
         ).status_code == 422
         assert client.post(
@@ -630,3 +627,170 @@ def test_nano_banana_router_end_to_end_sessions_image_video_handoff_and_guards(t
 
         # 11. Delete session cleanly
         assert client.delete(f"/api/v1/nano-banana/sessions/{sid}", headers=auth).status_code == 200
+
+
+def test_urbandraw_relay_guards_skip_translate_force_uri_and_cap_video_size(tmp_path: Path, monkeypatch) -> None:
+    _setup_isolated_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("UD_SESSION_TOKEN", "secret-relay-tok")
+    monkeypatch.setenv("GEMINI_API_KEY", "ud_live_relay_test_key")
+    monkeypatch.setenv("GEMINI_API_BASE_URL", "https://draw.239020.xyz")
+    auth = {"X-UD-Token": "secret-relay-tok"}
+
+    # 1. Prompt translator skips 4x 404 Gemini generateContent calls when targeting draw.239020.xyz
+    http_calls: list[str] = []
+    monkeypatch.setattr(
+        "src.engines.prompt_translator.requests.post",
+        lambda url, **kw: (http_calls.append(url), _FakeResp(status_code=404))[1],
+    )
+    tr = translate_prompt_to_english("长春历史红砖步行街黄昏", media_type="video")
+    assert tr["translated"] is False
+    assert tr["english"] == "长春历史红砖步行街黄昏"
+    assert http_calls == []
+
+    # 2. Catalog reports translation_available=False on relay without DeepSeek, and rejects 8K layer_decompose
+    app = create_app()
+    with TestClient(app) as client:
+        cat = client.get("/api/v1/nano-banana/catalog", headers=auth)
+        assert cat.status_code == 200
+        assert cat.json()["translation_available"] is False
+
+        r_8k_dec = client.post(
+            "/api/v1/nano-banana/generate-image",
+            json={
+                "model": "gemini-nano-banana-3",
+                "studio_mode": "layer_decompose",
+                "image_size": "8K",
+                "prompt": "拆层测试",
+            },
+            headers=auth,
+        )
+        assert r_8k_dec.status_code == 422
+
+    # 3. Video engine targeting draw.239020.xyz defaults to delivery='uri' even on 360p 5s, and caps local MP4 at 10 MB
+    posts: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "src.engines.gemini_video_engine.requests.post",
+        lambda url, headers, json, timeout: (
+            posts.append(json),
+            _FakeResp(
+                json_data={
+                    "id": "inter_relay_360",
+                    "steps": [{"type": "model_output", "content": [{"type": "video", "uri": "files/vid_relay_360"}]}],
+                }
+            ),
+        )[1],
+    )
+    monkeypatch.setattr(
+        "src.engines.gemini_video_engine.requests.get",
+        lambda url, headers, **kw: _FakeResp(content=b"\x00\x00\x00\x18ftypmp42OK")
+        if ":download" in url
+        else _FakeResp(json_data={"state": "ACTIVE"}),
+    )
+    v_eng = GeminiVideoEngine(api_key="ud_live_relay_test_key", base_url="https://draw.239020.xyz")
+    out_mp4 = tmp_path / "relay_360.mp4"
+    v_eng.generate("Aerial street walk", out_mp4, mode="text_to_video", resolution="360p", duration_sec=5)
+    assert posts[-1]["response_format"]["delivery"] == "uri"
+    assert posts[-1]["store"] is True
+
+    big_mp4 = tmp_path / "too_big.mp4"
+    big_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * (11 * 1024 * 1024))
+    try:
+        v_eng.generate("Edit big clip", tmp_path / "out_big.mp4", mode="edit", source_video_path=big_mp4)
+        raise AssertionError("Expected >10 MB MP4 on relay to raise GeminiVideoError")
+    except GeminiVideoError as exc:
+        assert exc.code == "video_too_large"
+
+
+def test_urbandraw_relay_guards_apply_to_draw_jiyan_ink_and_ud_live_keys(tmp_path: Path, monkeypatch) -> None:
+    """Verify https://draw.jiyan.ink and ud_live_ keys trigger all relay guards, while spoofed hosts do not."""
+    for idx, (base_url, api_key) in enumerate(
+        [
+            ("https://draw.jiyan.ink", "sk-non-ud-key-for-host-check"),
+            ("https://custom-mirror.example.org", "ud_live_example_personal_key"),
+        ]
+    ):
+        sub_dir = tmp_path / f"case_{idx}"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        _setup_isolated_env(sub_dir, monkeypatch)
+        monkeypatch.setenv("UD_SESSION_TOKEN", "placeholder-jiyan-tok")
+        monkeypatch.setenv("GEMINI_API_KEY", api_key)
+        monkeypatch.setenv("GEMINI_API_BASE_URL", base_url)
+        auth = {"X-UD-Token": "placeholder-jiyan-tok"}
+
+        # 1. Prompt translator skips Gemini :generateContent calls
+        http_calls: list[str] = []
+        monkeypatch.setattr(
+            "src.engines.prompt_translator.requests.post",
+            lambda url, **kw: (http_calls.append(url), _FakeResp(status_code=404))[1],
+        )
+        tr = translate_prompt_to_english("长春历史红砖街区夜景", media_type="image")
+        assert tr["translated"] is False
+        assert tr["english"] == "长春历史红砖街区夜景"
+        assert http_calls == []
+
+        # 2. Catalog detects UrbanDraw relay & disables Gemini translation; 8K layer_decompose rejected with 422
+        app = create_app()
+        with TestClient(app) as client:
+            cat = client.get("/api/v1/nano-banana/catalog", headers=auth)
+            assert cat.status_code == 200
+            cat_body = cat.json()
+            assert cat_body["gateway_label"] == "UrbanDraw 中转站"
+            assert cat_body["translation_available"] is False
+
+            r_8k_dec = client.post(
+                "/api/v1/nano-banana/generate-image",
+                json={
+                    "model": "gemini-nano-banana-3",
+                    "studio_mode": "layer_decompose",
+                    "image_size": "8K",
+                    "prompt": "拆层测试",
+                },
+                headers=auth,
+            )
+            assert r_8k_dec.status_code == 422
+
+        # 3. Video engine defaults to delivery='uri' on 360p 5s and enforces 10 MB source MP4 cap
+        posts: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            "src.engines.gemini_video_engine.requests.post",
+            lambda url, headers, json, timeout: (
+                posts.append(json),
+                _FakeResp(
+                    json_data={
+                        "id": f"inter_relay_case_{idx}",
+                        "steps": [{"type": "model_output", "content": [{"type": "video", "uri": f"files/vid_case_{idx}"}]}],
+                    }
+                ),
+            )[1],
+        )
+        monkeypatch.setattr(
+            "src.engines.gemini_video_engine.requests.get",
+            lambda url, headers, **kw: _FakeResp(content=b"\x00\x00\x00\x18ftypmp42OK")
+            if ":download" in url
+            else _FakeResp(json_data={"state": "ACTIVE"}),
+        )
+        v_eng = GeminiVideoEngine(api_key=api_key, base_url=base_url)
+        v_eng.generate("Aerial street walk", sub_dir / "relay.mp4", mode="text_to_video", resolution="360p", duration_sec=5)
+        assert posts[-1]["response_format"]["delivery"] == "uri"
+
+        big_mp4 = sub_dir / "too_big.mp4"
+        big_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * (11 * 1024 * 1024))
+        try:
+            v_eng.generate("Edit big clip", sub_dir / "out_big.mp4", mode="edit", source_video_path=big_mp4)
+            raise AssertionError("Expected >10 MB MP4 on relay to raise GeminiVideoError")
+        except GeminiVideoError as exc:
+            assert exc.code == "video_too_large"
+
+    # Spoofed hostname with non-ud_live_ key must NOT be classified as UrbanDraw relay
+    spoof_dir = tmp_path / "spoof_case"
+    spoof_dir.mkdir(parents=True, exist_ok=True)
+    _setup_isolated_env(spoof_dir, monkeypatch)
+    monkeypatch.setenv("UD_SESSION_TOKEN", "placeholder-spoof-tok")
+    monkeypatch.setenv("GEMINI_API_KEY", "sk-test-non-ud-key")
+    monkeypatch.setenv("GEMINI_API_BASE_URL", "https://draw.jiyan.ink.evil.com")
+    app = create_app()
+    with TestClient(app) as client:
+        cat = client.get("/api/v1/nano-banana/catalog", headers={"X-UD-Token": "placeholder-spoof-tok"})
+        assert cat.status_code == 200
+        assert cat.json()["gateway_label"] == "https://draw.jiyan.ink.evil.com"
+        assert cat.json()["translation_available"] is True

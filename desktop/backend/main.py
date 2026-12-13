@@ -34,6 +34,7 @@ from desktop.backend.routers import (
     site_assets,
     strategy_plan,
     system,
+    urban_draw,
 )
 from src.config.paths import ROOT_DIR, get_writable_output_dir
 
@@ -163,7 +164,7 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["X-UD-Token", "Content-Disposition"],
+        expose_headers=["X-UD-Token", "Content-Disposition", "Retry-After"],
     )
 
     # 2. Domain Routers (9 Routers)
@@ -204,6 +205,10 @@ def create_app() -> FastAPI:
     )
     application.include_router(
         nano_banana.router,
+        dependencies=[Depends(verify_session_token)],
+    )
+    application.include_router(
+        urban_draw.router,
         dependencies=[Depends(verify_session_token)],
     )
 

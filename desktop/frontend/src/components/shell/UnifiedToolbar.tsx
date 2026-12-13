@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AudioLines,CircleHelp,Download,MonitorUp,PanelLeftClose,PanelRight,RefreshCw,Search,Settings,Sparkles } from "lucide-react";
+import { AudioLines,CircleHelp,Download,MonitorUp,PanelLeftClose,PanelRight,RefreshCw,Search,Settings,Sparkles,Wallet } from "lucide-react";
 import { openDatavPopout } from "../../services/apiClient";
 import { STUDIOS } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
@@ -8,9 +8,14 @@ import { AppleButton } from "../ui/AppleButton";
 import { ProjectSwitcherMenu } from "./ProjectSwitcherMenu";
 
 export function UnifiedToolbar({ onCommand }: { onCommand: () => void }) {
-  const { activeProjectId, activeStudio, activeInspectorTab, introVisible, sidebarCollapsed, setSidebarCollapsed,
-    inspectorOpen, setInspectorOpen, setSettingsOpen, guideOpen, setGuideOpen, navigateToStudio, openIntro } = useStudioStore();
+  const { activeProjectId, activeStudio, introVisible, sidebarCollapsed, setSidebarCollapsed,
+    inspectorOpen, setInspectorOpen, setSettingsOpen, guideOpen, setGuideOpen, navigateToStudio, openIntro,
+    enginesHud, urbanDrawSession, urbanDrawWallet, refreshUrbanDrawState, openUrbanDrawRecharge } = useStudioStore();
   const [autoUpdate, setAutoUpdate] = useState<UdAutoUpdateState | null>(null);
+
+  useEffect(() => {
+    void refreshUrbanDrawState();
+  }, [refreshUrbanDrawState, enginesHud?.image?.gemini_base_url, enginesHud?.image?.urban_draw_connected]);
 
   useEffect(() => {
     void window.udDesktop?.getAutoUpdateState?.().then((state) => {
@@ -27,6 +32,28 @@ export function UnifiedToolbar({ onCommand }: { onCommand: () => void }) {
   const current = STUDIOS.find((studio) => studio.id === activeStudio);
   const currentTitle = activeStudio === "nano-banana" ? "Nano Banana 画室" : (current?.title ?? "项目概览");
   const inAigc = activeStudio === "nano-banana";
+  const isConfiguredUrbanDrawHost = (() => {
+    const raw = String(enginesHud?.image?.gemini_base_url || "").trim();
+    if (!raw) return false;
+    try {
+      const host = new URL(raw).hostname.toLowerCase();
+      return host === "draw.239020.xyz" || host === "draw.jiyan.ink";
+    } catch {
+      return false;
+    }
+  })();
+  const isUrbanDrawActive =
+    typeof urbanDrawWallet?.relay_active === "boolean"
+      ? urbanDrawWallet.relay_active
+      : isConfiguredUrbanDrawHost;
+  const isUrbanDrawConnected = Boolean(
+    urbanDrawWallet?.connected || urbanDrawSession?.connected || urbanDrawWallet?.auth_expired
+  );
+  const showUrbanDrawPill = isUrbanDrawActive && isUrbanDrawConnected;
+  const formattedBalance =
+    urbanDrawWallet?.available && urbanDrawWallet.balance_yuan != null
+      ? Number(urbanDrawWallet.balance_yuan).toFixed(2)
+      : null;
   return <header className="apple-glass-regular absolute inset-x-2.5 top-2.5 z-30 flex h-12 items-center gap-2.5 rounded-[var(--radius-chrome)] px-2.5">
     <div data-tour="toolbar-project" className="flex min-w-0 flex-1 items-center gap-2">
       <AppleButton variant="plain" aria-label={sidebarCollapsed ? "展开侧栏" : "折叠侧栏"}
@@ -71,6 +98,50 @@ export function UnifiedToolbar({ onCommand }: { onCommand: () => void }) {
           <Download size={12} />
           <span className="hidden sm:inline">新版本 {autoUpdate.latestVersion}</span>
         </button>
+      )}
+      {showUrbanDrawPill && (
+        <div
+          data-testid="toolbar-urbandraw-balance-pill"
+          className="mr-1 inline-flex h-7 items-center overflow-hidden rounded-full border border-black/[0.08] bg-white/85 text-[11.5px] shadow-2xs"
+        >
+          {urbanDrawWallet?.auth_expired ? (
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              title="UrbanDraw 授权已过期，点击前往设置重新登录"
+              className="inline-flex h-full items-center gap-1 bg-[#FF9500]/15 px-2.5 font-medium text-[#b25000] transition-colors hover:bg-[#FF9500]/25"
+            >
+              <Wallet size={12} />
+              <span>授权已过期</span>
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => void refreshUrbanDrawState()}
+                title={
+                  formattedBalance !== null
+                    ? `UrbanDraw 账户余额（${urbanDrawWallet?.email_masked || "已连接"}），点击刷新`
+                    : "UrbanDraw 余额暂不可用，点击重试"
+                }
+                className="inline-flex h-full items-center gap-1 px-2.5 font-medium text-[var(--label-primary)] ud-tabular transition-colors hover:bg-black/[0.04]"
+              >
+                <Wallet size={12} className="text-[var(--accent)]" />
+                <span>
+                  {formattedBalance !== null ? `余额 ¥${formattedBalance}` : "余额暂不可用"}
+                </span>
+              </button>
+              <button
+                type="button"
+                data-testid="toolbar-urbandraw-recharge-btn"
+                onClick={() => openUrbanDrawRecharge()}
+                className="inline-flex h-full items-center border-l border-black/[0.08] bg-[#0071E3]/[0.09] px-2.5 font-semibold text-[#0071E3] transition-colors hover:bg-[#0071E3]/[0.18]"
+              >
+                充值
+              </button>
+            </>
+          )}
+        </div>
       )}
       <button
         type="button"

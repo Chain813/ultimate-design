@@ -1,5 +1,14 @@
 import { create } from "zustand";
-import { apiDelete, apiGet, apiPost, apiPut } from "../services/apiClient";
+import {
+  apiDelete,
+  apiGet,
+  apiPost,
+  apiPut,
+  getUrbanDrawSession,
+  getUrbanDrawWallet,
+  type UrbanDrawSessionInfo,
+  type UrbanDrawWalletSummary,
+} from "../services/apiClient";
 import {
   LEGACY_DEFAULT_TABS, STAGE_STUDIOS, STUDIOS, legacyRouteToStudio, resolveStudioHash, studioToHash, studioToLegacyLocation,
 } from "./studioRegistry";
@@ -29,6 +38,8 @@ let _inFlightPlotsPromise: Promise<void> | null = null;
 let _plotsReqSeq = 0;
 let _inFlightJobsPromise: Promise<void> | null = null;
 let _jobsReqSeq = 0;
+let _inFlightUrbanDrawPromise: Promise<void> | null = null;
+let _urbanDrawReqSeq = 0;
 
 function extractStageBusFromHud(hud: EngineStatusHud | null | undefined): Record<string, any> {
   const nextBus: Record<string, any> = {};
@@ -288,8 +299,18 @@ export interface StudioStoreState {
   osmContextMeta: OsmContextMeta | null;
   mapDrawMode: MapDrawMode;
   syntaxScopePolygon: GeoJsonFeature | null;
+  urbanDrawSession: UrbanDrawSessionInfo | null;
+  urbanDrawWallet: UrbanDrawWalletSummary | null;
+  urbanDrawWalletLoading: boolean;
+  urbanDrawRechargeOpen: boolean;
+  urbanDrawRechargeSuggestedYuan: number | null;
+  urbanDrawLastPaidAt: number;
 
   navigateToStudio: (studio: StudioId, tab?: InspectorTabId, stageCode?: string) => void;
+  refreshUrbanDrawState: () => Promise<void>;
+  openUrbanDrawRecharge: (suggestedYuan?: number | null) => void;
+  closeUrbanDrawRecharge: () => void;
+  notifyUrbanDrawRecharged: () => void;
   bumpMvtRevision: (nextRevision?: number) => void;
   setShowOsmContext: (show: boolean) => void;
   setOsmContextMeta: (meta: OsmContextMeta | null) => void;
@@ -383,6 +404,68 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   osmContextMeta: null,
   mapDrawMode: "none",
   syntaxScopePolygon: null,
+  urbanDrawSession: null,
+  urbanDrawWallet: null,
+  urbanDrawWalletLoading: false,
+  urbanDrawRechargeOpen: false,
+  urbanDrawRechargeSuggestedYuan: null,
+  urbanDrawLastPaidAt: 0,
+
+  refreshUrbanDrawState: async () => {
+    if (_inFlightUrbanDrawPromise) return _inFlightUrbanDrawPromise;
+    const reqSeq = ++_urbanDrawReqSeq;
+    set({ urbanDrawWalletLoading: true });
+    let task!: Promise<void>;
+    task = (async () => {
+      try {
+        const [sessRes, walletRes] = await Promise.allSettled([
+          getUrbanDrawSession(),
+          getUrbanDrawWallet(),
+        ]);
+        if (reqSeq !== _urbanDrawReqSeq) return;
+        const updates: Partial<StudioStoreState> = { urbanDrawWalletLoading: false };
+        if (sessRes.status === "fulfilled" && sessRes.value) {
+          updates.urbanDrawSession = sessRes.value;
+        }
+        if (walletRes.status === "fulfilled" && walletRes.value) {
+          updates.urbanDrawWallet = walletRes.value;
+        }
+        set(updates);
+      } catch {
+        if (reqSeq === _urbanDrawReqSeq) {
+          set({ urbanDrawWalletLoading: false });
+        }
+      } finally {
+        if (_inFlightUrbanDrawPromise === task) {
+          _inFlightUrbanDrawPromise = null;
+        }
+      }
+    })();
+    _inFlightUrbanDrawPromise = task;
+    return task;
+  },
+
+  openUrbanDrawRecharge: (suggestedYuan = null) => {
+    set({
+      urbanDrawRechargeOpen: true,
+      urbanDrawRechargeSuggestedYuan:
+        typeof suggestedYuan === "number" && Number.isFinite(suggestedYuan) && suggestedYuan > 0
+          ? suggestedYuan
+          : null,
+    });
+  },
+
+  closeUrbanDrawRecharge: () => {
+    set({
+      urbanDrawRechargeOpen: false,
+      urbanDrawRechargeSuggestedYuan: null,
+    });
+  },
+
+  notifyUrbanDrawRecharged: () => {
+    set({ urbanDrawLastPaidAt: Date.now() });
+    void get().refreshUrbanDrawState();
+  },
 
   bumpMvtRevision: (nextRevision) =>
     set((state) => ({

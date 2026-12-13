@@ -1265,6 +1265,8 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
 
         fallback_warning = ""
         fallback_code = ""
+        fallback_status: int | None = None
+        fallback_details: dict[str, Any] = {}
 
         if use_gemini:
             eff_gemini_model = resolve_gemini_image_model(
@@ -1380,6 +1382,8 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
             except GeminiImageError as gem_exc:
                 fallback_warning = str(gem_exc)
                 fallback_code = str(gem_exc.code or "gemini_error")
+                fallback_status = gem_exc.status_code
+                fallback_details = dict(getattr(gem_exc, "details", {}) or {})
                 ctx.log(f"Gemini 云端生图自动降级至离线概念合成：{gem_exc}")
             except Exception as gem_exc:
                 fallback_warning = f"Gemini 调用异常：{gem_exc}"
@@ -1453,6 +1457,10 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
             fallback_meta["fallback_reason"] = fallback_warning
         if fallback_code:
             fallback_meta["fallback_code"] = fallback_code
+        if fallback_status is not None:
+            fallback_meta["fallback_status"] = fallback_status
+        if fallback_details:
+            fallback_meta["fallback_details"] = fallback_details
         _write_sidecar_meta(
             "deterministic_concept_synthesis",
             offline_label,
@@ -1477,6 +1485,8 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
             "engine_label": offline_label,
             "fallback_reason": fallback_warning,
             "fallback_code": fallback_code,
+            "fallback_status": fallback_status,
+            "fallback_details": fallback_details,
         }
 
     job_snap = get_job_manager().submit_job(

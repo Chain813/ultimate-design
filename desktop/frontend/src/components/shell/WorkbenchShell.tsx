@@ -10,6 +10,7 @@ import { InspectorDrawer } from "./InspectorDrawer";
 import { MapStageHost } from "./MapStageHost";
 import { SettingsSheet } from "./SettingsSheet";
 import { UnifiedToolbar } from "./UnifiedToolbar";
+import { UrbanDrawRechargeModal } from "./UrbanDrawRechargeModal";
 
 const Overview = lazy(() => import("../../features/overview/OverviewStudio"));
 const Survey = lazy(() => import("../../features/site/SurveyWorkspace").then(({ SurveyWorkspace }) => ({ default: SurveyWorkspace })));
@@ -61,6 +62,7 @@ export function WorkbenchShell({ commandOpen, onToggleCommand, onCloseCommand }:
     </main>
     <CommandPalette open={commandOpen} onClose={onCloseCommand} />
     <SettingsSheet />
+    <UrbanDrawRechargeModal />
     <GuideHubSheet />
     <InteractiveTourOverlay />
   </div>;

@@ -25,7 +25,7 @@ def test_default_settings_include_gemini_image_fields() -> None:
     )
     assert (
         user_settings.DEFAULT_SETTINGS["GEMINI_IMAGE_MODEL"]
-        == "gemini-nano-banana-2.1"
+        == "gemini-nano-banana-3"
     )
 
 
@@ -41,19 +41,19 @@ def test_save_and_load_gemini_settings_isolated(tmp_path: Path, monkeypatch) -> 
             "IMAGE_PROVIDER": "gemini",
             "GEMINI_API_KEY": "sk-test-gemini-secret-value",
             "GEMINI_API_BASE_URL": "https://my-gemini-proxy.example.com",
-            "GEMINI_IMAGE_MODEL": "gemini-3-pro-image",
+            "GEMINI_IMAGE_MODEL": "gemini-3.1-flash-lite-image",
         }
     )
     assert ok is True
     assert os.environ.get("IMAGE_PROVIDER") == "gemini"
     assert os.environ.get("GEMINI_API_BASE_URL") == "https://my-gemini-proxy.example.com"
-    assert os.environ.get("GEMINI_IMAGE_MODEL") == "gemini-3-pro-image"
+    assert os.environ.get("GEMINI_IMAGE_MODEL") == "gemini-3.1-flash-lite-image"
 
     loaded = user_settings.load_user_settings()
     assert loaded["IMAGE_PROVIDER"] == "gemini"
     assert loaded["GEMINI_API_KEY"] == "sk-test-gemini-secret-value"
     assert loaded["GEMINI_API_BASE_URL"] == "https://my-gemini-proxy.example.com"
-    assert loaded["GEMINI_IMAGE_MODEL"] == "gemini-3-pro-image"
+    assert loaded["GEMINI_IMAGE_MODEL"] == "gemini-3.1-flash-lite-image"
 
 
 def test_saved_custom_gemini_base_url_beats_default_env_from_dotenv(tmp_path: Path, monkeypatch) -> None:
@@ -68,18 +68,18 @@ def test_saved_custom_gemini_base_url_beats_default_env_from_dotenv(tmp_path: Pa
             "IMAGE_PROVIDER": "gemini",
             "GEMINI_API_KEY": "sk-test-saved-key-0001",
             "GEMINI_API_BASE_URL": "https://relay.example.xyz",
-            "GEMINI_IMAGE_MODEL": "gemini-3-pro-image",
+            "GEMINI_IMAGE_MODEL": "gemini-3.1-flash-lite-image",
         }
     )
 
     # Simulate app restart where load_dotenv() populates defaults/placeholders from .env
     monkeypatch.setenv("GEMINI_API_BASE_URL", "https://generativelanguage.googleapis.com")
-    monkeypatch.setenv("GEMINI_IMAGE_MODEL", "gemini-nano-banana-2.1")
+    monkeypatch.setenv("GEMINI_IMAGE_MODEL", "gemini-nano-banana-3")
     monkeypatch.setenv("IMAGE_PROVIDER", "auto")
     monkeypatch.setenv("GEMINI_API_KEY", "YOUR_GEMINI_API_KEY")
 
     assert user_settings.get_effective_setting("GEMINI_API_BASE_URL") == "https://relay.example.xyz"
-    assert user_settings.get_effective_setting("GEMINI_IMAGE_MODEL") == "gemini-3-pro-image"
+    assert user_settings.get_effective_setting("GEMINI_IMAGE_MODEL") == "gemini-3.1-flash-lite-image"
     assert user_settings.get_effective_setting("IMAGE_PROVIDER") == "gemini"
     assert user_settings.get_effective_setting("GEMINI_API_KEY") == "sk-test-saved-key-0001"
 

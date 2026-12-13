@@ -47,6 +47,16 @@ contextBridge.exposeInMainWorld("udDesktop", {
   confirmHotBundleBoot: () => ipcRenderer.invoke("ud:confirmHotBundleBoot"),
   relaunchApp: () => ipcRenderer.invoke("ud:relaunchApp"),
   openExternalUrl: (targetUrl) => ipcRenderer.invoke("ud:openExternalUrl", targetUrl),
+
+  /**
+   * UrbanDraw Desktop PKCE Authorization & Trusted Alipay Checkout (Main-process safeStorage)
+   */
+  startUrbanDrawLogin: () => ipcRenderer.invoke("ud:startUrbanDrawLogin"),
+  cancelUrbanDrawLogin: () => ipcRenderer.invoke("ud:cancelUrbanDrawLogin"),
+  getUrbanDrawAccount: () => ipcRenderer.invoke("ud:getUrbanDrawAccount"),
+  disconnectUrbanDraw: () => ipcRenderer.invoke("ud:disconnectUrbanDraw"),
+  openTrustedAlipayCheckout: (targetUrl) =>
+    ipcRenderer.invoke("ud:openTrustedAlipayCheckout", targetUrl),
   onHotUpdateProgress: (callback) => {
     if (typeof callback !== "function") return () => {};
     const handler = (_event, payload) => callback(payload);

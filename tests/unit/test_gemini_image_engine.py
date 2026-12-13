@@ -17,6 +17,7 @@ from src.engines.gemini_image_engine import (
     GeminiImageEngine,
     GeminiImageError,
     is_gemini_image_configured,
+    is_urban_draw_relay,
     normalize_gemini_interactions_url,
     probe_gemini_image_connection,
     resolve_gemini_image_model,
@@ -72,15 +73,49 @@ def test_normalize_gemini_interactions_url_variants() -> None:
     )
 
 
+def test_is_urban_draw_relay_host_and_key_detection() -> None:
+    # Recognized official UrbanDraw relay hosts (case-insensitive, with or without path/port/scheme)
+    assert is_urban_draw_relay("https://draw.239020.xyz") is True
+    assert is_urban_draw_relay("https://draw.jiyan.ink") is True
+    assert is_urban_draw_relay("https://DRAW.JIYAN.INK/v1beta/interactions") is True
+    assert is_urban_draw_relay("https://draw.239020.xyz:443/v1beta") is True
+    assert is_urban_draw_relay("https://draw.jiyan.ink./") is True
+    assert is_urban_draw_relay("draw.jiyan.ink") is True
+
+    # Recognized via personal ud_live_ key even on custom or default base URL
+    assert is_urban_draw_relay("https://generativelanguage.googleapis.com", "ud_live_example_personal_key") is True
+    assert is_urban_draw_relay("https://custom-mirror.example.org", "  ud_live_placeholder_token  ") is True
+    assert is_urban_draw_relay("", api_key="ud_live_example_key") is True
+
+    # Official Google Gemini endpoint & non-relay hosts must return False
+    assert is_urban_draw_relay("https://generativelanguage.googleapis.com") is False
+    assert is_urban_draw_relay("https://generativelanguage.googleapis.com", "AIzaSy_example_key") is False
+    assert is_urban_draw_relay("") is False
+    assert is_urban_draw_relay(None) is False
+
+    # Spoofed hostnames, subdomains, userinfo, and path/query substring attacks must return False
+    assert is_urban_draw_relay("https://draw.jiyan.ink.evil.com") is False
+    assert is_urban_draw_relay("https://evil-draw.jiyan.ink.attacker.com") is False
+    assert is_urban_draw_relay("https://draw.239020.xyz.evil.com") is False
+    assert is_urban_draw_relay("https://sub.draw.jiyan.ink") is False
+    assert is_urban_draw_relay("https://evil.com/draw.jiyan.ink") is False
+    assert is_urban_draw_relay("https://evil.com?next=https://draw.239020.xyz") is False
+    assert is_urban_draw_relay("https://draw.jiyan.ink@evil.com") is False
+    assert is_urban_draw_relay("ftp://draw.jiyan.ink") is False
+    assert is_urban_draw_relay("https://generativelanguage.googleapis.com", "not_ud_live_key") is False
+
+
 def test_resolve_gemini_image_model_upgrades_deprecated_names() -> None:
     assert resolve_gemini_image_model(None) == DEFAULT_GEMINI_IMAGE_MODEL
-    assert resolve_gemini_image_model("") == "gemini-nano-banana-2.1"
-    assert resolve_gemini_image_model("gemini-3-pro-image") == "gemini-3-pro-image"
-    # Deprecated & lite image models upgrade cleanly to gemini-nano-banana-2.1
-    assert resolve_gemini_image_model("gemini-3.1-flash-lite-image") == "gemini-nano-banana-2.1"
-    assert resolve_gemini_image_model("gemini-3.1-flash-image") == "gemini-nano-banana-2.1"
-    assert resolve_gemini_image_model("gemini-2.5-flash-image") == "gemini-nano-banana-2.1"
-    assert resolve_gemini_image_model("gemini-2.0-flash") == "gemini-nano-banana-2.1"
+    assert resolve_gemini_image_model("") == "gemini-nano-banana-3"
+    assert resolve_gemini_image_model("gemini-nano-banana-3") == "gemini-nano-banana-3"
+    assert resolve_gemini_image_model("gemini-3.1-flash-lite-image") == "gemini-3.1-flash-lite-image"
+    # Deprecated & retired image models upgrade cleanly to gemini-nano-banana-3
+    assert resolve_gemini_image_model("gemini-nano-banana-2.1") == "gemini-nano-banana-3"
+    assert resolve_gemini_image_model("gemini-3-pro-image") == "gemini-nano-banana-3"
+    assert resolve_gemini_image_model("gemini-3.1-flash-image") == "gemini-nano-banana-3"
+    assert resolve_gemini_image_model("gemini-2.5-flash-image") == "gemini-nano-banana-3"
+    assert resolve_gemini_image_model("gemini-2.0-flash") == "gemini-nano-banana-3"
 
 
 def test_generate_text_only_sends_canonical_interactions_payload(monkeypatch) -> None:
@@ -112,7 +147,7 @@ def test_generate_text_only_sends_canonical_interactions_payload(monkeypatch) ->
     engine = GeminiImageEngine(
         api_key="sk-test-unit-key",
         base_url="https://proxy.urban-test.local",
-        model="gemini-nano-banana-2.1",
+        model="gemini-nano-banana-3",
     )
     res = engine.generate(
         prompt="历史街区红砖骑楼微更新，首层咖啡馆与银杏步道",
@@ -125,7 +160,7 @@ def test_generate_text_only_sends_canonical_interactions_payload(monkeypatch) ->
     assert captured["headers"]["x-goog-api-key"] == "sk-test-unit-key"
     assert captured["headers"]["Api-Revision"] == API_REVISION_HEADER
     payload = captured["json"]
-    assert payload["model"] == "gemini-nano-banana-2.1"
+    assert payload["model"] == "gemini-nano-banana-3"
     assert len(payload["input"]) == 1
     assert payload["input"][0]["type"] == "text"
     assert "历史街区红砖骑楼微更新" in payload["input"][0]["text"]
@@ -137,7 +172,7 @@ def test_generate_text_only_sends_canonical_interactions_payload(monkeypatch) ->
     }
     assert res.image.size == (160, 90)
     assert res.interaction_id == "inter_urban_001"
-    assert res.model == "gemini-nano-banana-2.1"
+    assert res.model == "gemini-nano-banana-3"
     assert res.generation_mode == "text_only"
     assert "pedestrian" in res.notes
 
@@ -159,7 +194,7 @@ def test_generate_gis_guided_attaches_base64_reference_image(tmp_path: Path, mon
         )
 
     monkeypatch.setattr(requests, "post", _fake_post)
-    engine = GeminiImageEngine(api_key="sk-test-unit-key", model="gemini-3-pro-image")
+    engine = GeminiImageEngine(api_key="sk-test-unit-key", model="gemini-3.1-flash-lite-image")
     res = engine.generate(
         prompt="寒地历史商业街区鸟瞰图，严格控制建筑高度不超过18m",
         reference_image=ref_path,
@@ -232,7 +267,7 @@ def test_generate_parses_billing_headers_and_sends_unique_idempotency_key(monkey
     engine = GeminiImageEngine(
         api_key="sk-test-relay-key",
         base_url="https://relay.urban-test.local",
-        model="gemini-nano-banana-2.1",
+        model="gemini-nano-banana-3",
     )
     res1 = engine.generate(prompt="历史街区更新效果图一", generation_mode="text_only")
     res2 = engine.generate(prompt="历史街区更新效果图二", generation_mode="text_only")
@@ -255,19 +290,19 @@ def test_probe_connection_and_configured_check(monkeypatch) -> None:
     assert is_gemini_image_configured() is False
 
     def _fake_get(url: str, *, headers: dict[str, str], timeout: float):
-        assert "/v1beta/models/gemini-nano-banana-2.1" in url
+        assert "/v1beta/models/gemini-nano-banana-3" in url
         assert headers["x-goog-api-key"] == "sk-test-probe-key"
-        return _DummyResponse(200, {"name": "models/gemini-nano-banana-2.1", "balance_yuan": "5.60"})
+        return _DummyResponse(200, {"name": "models/gemini-nano-banana-3", "balance_yuan": "5.60"})
 
     monkeypatch.setattr(requests, "get", _fake_get)
     probe = probe_gemini_image_connection(
         api_key="sk-test-probe-key",
         base_url="https://generativelanguage.googleapis.com",
-        model="gemini-nano-banana-2.1",
+        model="gemini-nano-banana-3",
     )
     assert probe["ok"] is True
     assert probe["reachable"] is True
-    assert probe["model"] == "gemini-nano-banana-2.1"
+    assert probe["model"] == "gemini-nano-banana-3"
     assert probe["balance_yuan"] == "5.60"
     assert "¥5.60" in probe["message"]
 
@@ -283,7 +318,7 @@ def test_generate_verbatim_prompt_and_flexible_reference(tmp_path: Path, monkeyp
         return _DummyResponse(200, {"id": f"inter_v_{len(payloads)}", "output_image": {"data": out_b64}})
 
     monkeypatch.setattr(requests, "post", _fake_post)
-    engine = GeminiImageEngine(api_key="sk-test-unit-key", model="gemini-nano-banana-2.1")
+    engine = GeminiImageEngine(api_key="sk-test-unit-key", model="gemini-nano-banana-3")
 
     raw_prompt = "极简混凝土滨水书屋，水彩手绘表现，阴天柔和漫射光"
     # 1) Pure text verbatim passthrough (zero boilerplate prefix)
@@ -337,9 +372,9 @@ def test_generate_multi_reference_images_and_refine_mode(tmp_path: Path, monkeyp
         return _DummyResponse(200, {"id": f"inter_m_{len(payloads)}", "output_image": {"data": out_b64}})
 
     monkeypatch.setattr(requests, "post", _fake_post)
-    engine = GeminiImageEngine(api_key="sk-test-unit-key", model="gemini-nano-banana-2.1")
+    engine = GeminiImageEngine(api_key="sk-test-unit-key", model="gemini-nano-banana-3")
 
-    # 1) Multi-reference images capped at 4
+    # 1) Multi-reference images (Nano Banana 3 accepts up to 14 refs)
     engine.generate(
         prompt="图1定构图，图2定木构材质",
         reference_image=refs[0],
@@ -349,7 +384,7 @@ def test_generate_multi_reference_images_and_refine_mode(tmp_path: Path, monkeyp
         strict_reference=False,
     )
     img_blocks = [b for b in payloads[0]["input"] if b["type"] == "image"]
-    assert len(img_blocks) == 4
+    assert len(img_blocks) == 5
     assert payloads[0]["input"][0]["text"] == "图1定构图，图2定木构材质"
 
     # 2) Stateless iterative refine mode attaches source image + targeted edit instruction

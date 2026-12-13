@@ -455,3 +455,201 @@ export function resolveDroppedFilePath(file: File): string {
   }
   return (file as any)?.path || "";
 }
+
+// ============================================================================
+// UrbanDraw Desktop Session, Wallet & Recharge API Helpers
+// ============================================================================
+
+export interface UrbanDrawSessionInfo {
+  connected: boolean;
+  device_id: string;
+  device_name: string;
+  email_masked: string;
+  username: string;
+  expires_at: string;
+  api_base_url: string;
+  web_base_url: string;
+}
+
+export interface UrbanDrawWalletSummary {
+  connected: boolean;
+  available: boolean;
+  relay_active?: boolean;
+  auth_mode?: string;
+  auth_expired?: boolean;
+  email_masked: string;
+  username: string;
+  balance_micro: number | null;
+  balance_yuan: string | null;
+  alipay_ready: boolean;
+  site_name: string;
+  credit_unit: string;
+  merchant_name: string;
+}
+
+export interface UrbanDrawProduct {
+  id: string;
+  name?: string;
+  label?: string;
+  amount_yuan: number;
+  bonus_yuan?: number;
+  badge?: string;
+  description?: string;
+}
+
+export interface UrbanDrawProductsResponse {
+  products?: UrbanDrawProduct[];
+  presets?: number[];
+  min_yuan?: number;
+  max_yuan?: number;
+  allow_custom_amount?: boolean;
+  alipay_ready?: boolean;
+  merchant_name?: string;
+  site_name?: string;
+  [key: string]: any;
+}
+
+export interface UrbanDrawOrderResponse {
+  order_no: string;
+  pay_url?: string;
+  amount_yuan?: number | string;
+  status?: string;
+  expires_at?: string;
+  merchant_name?: string;
+  [key: string]: any;
+}
+
+export interface UrbanDrawOrderStatusResponse {
+  order_no: string;
+  status: string;
+  paid?: boolean;
+  amount_yuan?: number | string;
+  balance_yuan?: string;
+  balance_micro?: number;
+  paid_at?: string;
+  [key: string]: any;
+}
+
+export class UrbanDrawApiError extends Error {
+  status: number;
+  retryAfterSec?: number;
+
+  constructor(message: string, status: number, retryAfterSec?: number) {
+    super(message);
+    this.name = "UrbanDrawApiError";
+    this.status = status;
+    this.retryAfterSec = retryAfterSec;
+  }
+}
+
+export function isTrustedAlipayCheckoutUrl(rawUrl?: string | null): boolean {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed.startsWith("https://openapi.alipay.com/")) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.hostname.toLowerCase() === "openapi.alipay.com" &&
+      !parsed.username &&
+      !parsed.password &&
+      (parsed.port === "" || parsed.port === "443")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function parseRetryAfterSeconds(rawHeader: string | null): number | undefined {
+  if (!rawHeader) return undefined;
+  const trimmed = rawHeader.trim();
+  const asNum = Number(trimmed);
+  if (Number.isFinite(asNum) && asNum > 0) {
+    return Math.ceil(asNum);
+  }
+  const asDate = Date.parse(trimmed);
+  if (Number.isFinite(asDate)) {
+    const deltaSec = Math.ceil((asDate - Date.now()) / 1000);
+    if (deltaSec > 0) return deltaSec;
+  }
+  return undefined;
+}
+
+async function parseErrorDetail(res: Response): Promise<string> {
+  try {
+    const errJson = await res.json();
+    if (errJson && typeof errJson === "object") {
+      return String(errJson.detail || errJson.message || errJson.error || `${res.status} ${res.statusText}`);
+    }
+  } catch {
+    // ignore JSON parse failure
+  }
+  return `${res.status} ${res.statusText}`;
+}
+
+export async function getUrbanDrawSession(): Promise<UrbanDrawSessionInfo> {
+  return apiGet<UrbanDrawSessionInfo>("/api/urban-draw/session");
+}
+
+export async function deleteUrbanDrawSession(): Promise<{ status: string; connected: boolean }> {
+  return apiDelete<{ status: string; connected: boolean }>("/api/urban-draw/session");
+}
+
+export async function getUrbanDrawWallet(): Promise<UrbanDrawWalletSummary> {
+  return apiGet<UrbanDrawWalletSummary>("/api/urban-draw/wallet");
+}
+
+export async function getUrbanDrawProducts(): Promise<UrbanDrawProductsResponse> {
+  return apiGet<UrbanDrawProductsResponse>("/api/urban-draw/products");
+}
+
+export async function createUrbanDrawOrder(
+  payload: {
+    product_id?: string;
+    amount_yuan?: number | string;
+    custom_amount_yuan?: number | string;
+    channel?: string;
+  },
+  idempotencyKey?: string
+): Promise<UrbanDrawOrderResponse> {
+  await ensureRuntimeInitialized();
+  const url = buildApiUrl("/api/urban-draw/orders");
+  const extraHeaders: Record<string, string> = {};
+  if (idempotencyKey) {
+    extraHeaders["Idempotency-Key"] = idempotencyKey;
+  }
+  const res = await fetch(url, {
+    method: "POST",
+    headers: buildHeaders(extraHeaders, true),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const detail = await parseErrorDetail(res);
+    throw new UrbanDrawApiError(
+      detail,
+      res.status,
+      parseRetryAfterSeconds(res.headers.get("Retry-After"))
+    );
+  }
+  return (await res.json()) as UrbanDrawOrderResponse;
+}
+
+export async function getUrbanDrawOrderStatus(
+  orderNo: string
+): Promise<UrbanDrawOrderStatusResponse> {
+  await ensureRuntimeInitialized();
+  const url = buildApiUrl(`/api/urban-draw/orders/${encodeURIComponent(orderNo)}`);
+  const res = await fetch(url, {
+    method: "GET",
+    headers: buildHeaders(undefined, false),
+  });
+  if (!res.ok) {
+    const detail = await parseErrorDetail(res);
+    throw new UrbanDrawApiError(
+      detail,
+      res.status,
+      parseRetryAfterSeconds(res.headers.get("Retry-After"))
+    );
+  }
+  return (await res.json()) as UrbanDrawOrderStatusResponse;
+}

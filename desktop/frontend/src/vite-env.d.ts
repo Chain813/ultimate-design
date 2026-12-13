@@ -87,6 +87,37 @@ export interface UdMenuCommand {
   subTab?: string;
 }
 
+export interface UdUrbanDrawAccount {
+  connected: boolean;
+  device_id: string;
+  device_name: string;
+  email_masked: string;
+  username: string;
+  expires_at: string;
+  api_base_url: string;
+  web_base_url: string;
+  persisted?: boolean;
+}
+
+export interface UdUrbanDrawLoginResult {
+  ok: boolean;
+  canceled?: boolean;
+  timeout?: boolean;
+  error?: string;
+  account?: UdUrbanDrawAccount;
+}
+
+export interface UdUrbanDrawDisconnectResult {
+  ok: boolean;
+  remoteRevoked: boolean;
+  warning?: string;
+}
+
+export interface UdOpenCheckoutResult {
+  ok: boolean;
+  error?: string;
+}
+
 export interface UdDesktopBridge {
   runtimeConfig?: UdRuntimeConfig | null;
   getRuntimeConfig: () => Promise<UdRuntimeConfig>;
@@ -108,6 +139,11 @@ export interface UdDesktopBridge {
   confirmHotBundleBoot?: () => Promise<boolean>;
   relaunchApp?: () => Promise<boolean>;
   openExternalUrl?: (url: string) => Promise<boolean>;
+  startUrbanDrawLogin?: () => Promise<UdUrbanDrawLoginResult>;
+  cancelUrbanDrawLogin?: () => Promise<{ ok: boolean; canceled?: boolean }>;
+  getUrbanDrawAccount?: () => Promise<UdUrbanDrawAccount>;
+  disconnectUrbanDraw?: () => Promise<UdUrbanDrawDisconnectResult>;
+  openTrustedAlipayCheckout?: (url: string) => Promise<UdOpenCheckoutResult>;
   onHotUpdateProgress?: (callback: (progress: UdHotUpdateProgress) => void) => () => void;
   onAutoUpdateState?: (callback: (state: UdAutoUpdateState) => void) => () => void;
   pickFile: (options?: UdPickFileOptions) => Promise<string[]>;

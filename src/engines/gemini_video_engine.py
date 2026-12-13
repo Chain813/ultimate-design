@@ -27,11 +27,14 @@ from src.engines.gemini_image_engine import (
     DEFAULT_GEMINI_BASE_URL,
     USD_TO_CNY_REF,
     _encode_reference_image,
+    _extract_402_details,
     _extract_api_error_detail,
     _strip_data_url,
     get_configured_gemini_api_key,
+    is_urban_draw_relay,
     normalize_gemini_interactions_url,
     normalize_gemini_root_url,
+    resolve_gemini_api_key_for_url,
 )
 
 logger = logging.getLogger("ultimateDESIGN.engines.gemini_video")
@@ -80,10 +83,18 @@ OMNI_VIDEO_MODEL_SPEC: dict[str, Any] = {
 class GeminiVideoError(RuntimeError):
     """Human-readable error raised when Gemini Omni video generation fails."""
 
-    def __init__(self, message: str, *, status_code: int | None = None, code: str = "omni_video_error") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        code: str = "omni_video_error",
+        details: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
+        self.details: dict[str, Any] = dict(details or {})
 
 
 @dataclass
@@ -190,13 +201,15 @@ class GeminiVideoEngine:
         model: str = OMNI_VIDEO_MODEL,
         timeout: float = 360.0,
     ) -> None:
-        self.api_key = (api_key if api_key is not None else get_configured_gemini_api_key()).strip()
         raw_base = (
             base_url
             if base_url is not None
             else get_effective_setting("GEMINI_API_BASE_URL", DEFAULT_SETTINGS["GEMINI_API_BASE_URL"])
         )
         self.base_url = str(raw_base or DEFAULT_GEMINI_BASE_URL).strip()
+        self.api_key = (
+            api_key if api_key is not None else resolve_gemini_api_key_for_url(self.base_url)
+        ).strip()
         self.model = (model or OMNI_VIDEO_MODEL).strip()
         self.timeout = timeout
 
@@ -330,6 +343,8 @@ class GeminiVideoEngine:
         eff_source_uri = source_video_uri if (norm_mode in ("edit", "extend") and not eff_prev_id) else None
         eff_source_path = source_video_path if (norm_mode in ("edit", "extend") and not eff_prev_id) else None
 
+        is_relay = is_urban_draw_relay(self.base_url, self.api_key)
+
         # Build input blocks following official Omni 1.2 Flash REST schema (no deprecated tags)
         input_payload: Any
         if eff_prev_id and not refs:
@@ -343,7 +358,14 @@ class GeminiVideoEngine:
                 vp = Path(eff_source_path)
                 if not vp.exists():
                     raise GeminiVideoError(f"源视频文件不存在：{vp}", status_code=422, code="missing_source_video")
-                if vp.stat().st_size > 25 * 1024 * 1024:
+                max_video_bytes = 10 * 1024 * 1024 if is_relay else 25 * 1024 * 1024
+                if vp.stat().st_size > max_video_bytes:
+                    if is_relay:
+                        raise GeminiVideoError(
+                            "当前云端生图站单次源视频上限约 10 MB（经编码传输），请压缩 MP4 或直接选用历史视频续写。",
+                            status_code=422,
+                            code="video_too_large",
+                        )
                     raise GeminiVideoError("上传源视频不能超过 25 MB。", status_code=422, code="video_too_large")
                 v_b64 = base64.b64encode(vp.read_bytes()).decode("ascii")
                 blocks.append({"type": "video", "mime_type": "video/mp4", "data": v_b64})
@@ -368,7 +390,7 @@ class GeminiVideoEngine:
         want_uri = (
             use_uri_delivery
             if use_uri_delivery is not None
-            else (norm_res in ("1080p", "4k") or dur > 10)
+            else (is_relay or norm_res in ("1080p", "4k") or dur > 10)
         )
         response_format: dict[str, Any] = {
             "type": "video",
@@ -414,7 +436,12 @@ class GeminiVideoEngine:
 
         if resp.status_code == 402:
             detail = _extract_api_error_detail(resp)
-            raise GeminiVideoError(detail or "账户余额不足。", status_code=402, code="insufficient_balance")
+            raise GeminiVideoError(
+                detail or "账户余额不足。",
+                status_code=402,
+                code="insufficient_balance",
+                details=_extract_402_details(resp, detail),
+            )
         if resp.status_code in (401, 403):
             detail = _extract_api_error_detail(resp)
             raise GeminiVideoError(f"密钥无效或未开通 Paid Tier（HTTP {resp.status_code}）：{detail}", status_code=resp.status_code, code="auth_error")

@@ -19,6 +19,7 @@ import {
   Trash2,
   Undo2,
   Video,
+  Wallet,
   Wand2,
   X,
 } from "lucide-react";
@@ -84,8 +85,35 @@ function toSafeHttpUrl(raw?: string | null): string | null {
   return null;
 }
 
+interface InsufficientBalanceState {
+  message: string;
+  requiredYuan?: string;
+  balanceYuan?: string;
+  recharged: boolean;
+  openedAtPaidSeq: number;
+}
+
+function parsePreholdYuan(text?: string | null): string | undefined {
+  if (!text) return undefined;
+  const m = /(?:预冻结|预扣|本次需|需要|需)\s*[¥￥]\s*([0-9]+(?:\.[0-9]+)?)/.exec(text);
+  return m ? m[1] : undefined;
+}
+
+function parseBalanceYuan(text?: string | null): string | undefined {
+  if (!text) return undefined;
+  const m = /(?:当前余额|当前|余额)\s*[¥￥]\s*([0-9]+(?:\.[0-9]+)?)/.exec(text);
+  return m ? m[1] : undefined;
+}
+
 export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFeatureProps) {
-  const { navigateToStudio, settingsOpen, setSettingsOpen } = useStudioStore();
+  const {
+    navigateToStudio,
+    settingsOpen,
+    setSettingsOpen,
+    openUrbanDrawRecharge,
+    refreshUrbanDrawState,
+    urbanDrawLastPaidAt,
+  } = useStudioStore();
   const engineTab: NanoBananaEngineTab = tab === "video" ? "video" : "image";
 
   const [catalog, setCatalog] = useState<NanoBananaCatalog | null>(null);
@@ -141,6 +169,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
   const [jobMessage, setJobMessage] = useState("");
   const [uploading, setUploading] = useState(false);
   const [notice, setNotice] = useState<{ kind: "info" | "error"; text: string } | null>(null);
+  const [insufficientBalance, setInsufficientBalance] = useState<InsufficientBalanceState | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const feedEndRef = useRef<HTMLDivElement | null>(null);
@@ -232,9 +261,21 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
   useEffect(() => {
     if (prevSettingsOpenRef.current && !settingsOpen) {
       void refreshCatalog();
+      void refreshUrbanDrawState();
     }
     prevSettingsOpenRef.current = settingsOpen;
-  }, [settingsOpen, refreshCatalog]);
+  }, [settingsOpen, refreshCatalog, refreshUrbanDrawState]);
+
+  // After recharge completes, surface manual retry button — NEVER auto-resubmit paid generation calls
+  useEffect(() => {
+    setInsufficientBalance((prev) => {
+      if (!prev || prev.recharged) return prev;
+      if (urbanDrawLastPaidAt > prev.openedAtPaidSeq) {
+        return { ...prev, recharged: true };
+      }
+      return prev;
+    });
+  }, [urbanDrawLastPaidAt]);
 
   // Escape dismissal for lightbox modal
   useEffect(() => {
@@ -448,15 +489,48 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
             setSessions(list);
             if (resultSessionId) setActiveSessionId(resultSessionId);
             setMaskMedia(null);
+            setInsufficientBalance(null);
+            void refreshUrbanDrawState();
             window.setTimeout(() => feedEndRef.current?.scrollIntoView({ behavior: "smooth" }), 80);
             return;
           }
           if (job?.status === "failed" || job?.status === "cancelled") {
             stopPolling();
-            showNotice(
-              job.status === "cancelled" ? "已取消生成" : (job.error || job.message || "生成失败"),
-              job.status === "cancelled" ? "info" : "error",
-            );
+            const errText = String(job.error || job.message || "生成失败");
+            const errStatus = Number(job.error_status || 0);
+            const errCode = String(job.error_code || "").toLowerCase();
+            const errDetails =
+              job.error_details && typeof job.error_details === "object"
+                ? job.error_details
+                : {};
+            const is402 =
+              job.status === "failed" &&
+              (errStatus === 402 ||
+                errCode === "insufficient_balance" ||
+                errText.includes("余额不足") ||
+                errText.toUpperCase().includes("INSUFFICIENT_BALANCE"));
+            if (is402) {
+              // Preserve prompt, attachments, masks, video slots, and settings intact
+              setNotice(null);
+              setInsufficientBalance({
+                message: errText,
+                requiredYuan:
+                  (errDetails.required_prehold_yuan != null
+                    ? String(errDetails.required_prehold_yuan)
+                    : undefined) || parsePreholdYuan(errText),
+                balanceYuan:
+                  (errDetails.balance_yuan != null
+                    ? String(errDetails.balance_yuan)
+                    : undefined) || parseBalanceYuan(errText),
+                recharged: false,
+                openedAtPaidSeq: useStudioStore.getState().urbanDrawLastPaidAt,
+              });
+            } else {
+              showNotice(
+                job.status === "cancelled" ? "已取消生成" : errText,
+                job.status === "cancelled" ? "info" : "error",
+              );
+            }
             return;
           }
         } catch (err: any) {
@@ -477,7 +551,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
 
       void pollOnce();
     },
-    [showNotice, stopPolling],
+    [showNotice, stopPolling, refreshUrbanDrawState],
   );
 
   const handleCancelJob = async () => {
@@ -494,6 +568,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
   const handleSubmit = async () => {
     if (activeJobId) return;
     setNotice(null);
+    setInsufficientBalance(null);
 
     if (engineTab === "image") {
       if (imageMode === "upscale" && attachments.length === 0) {
@@ -541,7 +616,18 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
         setUndoOriginalPrompt(null);
         startPollingJob(res.job_id);
       } catch (err: any) {
-        showNotice(err?.message || "提交生图任务失败", "error");
+        const msg = String(err?.message || "提交生图任务失败");
+        if (msg.includes("余额不足") || msg.toUpperCase().includes("INSUFFICIENT_BALANCE") || /\b402\b/.test(msg)) {
+          setInsufficientBalance({
+            message: msg,
+            requiredYuan: parsePreholdYuan(msg),
+            balanceYuan: parseBalanceYuan(msg),
+            recharged: false,
+            openedAtPaidSeq: useStudioStore.getState().urbanDrawLastPaidAt,
+          });
+        } else {
+          showNotice(msg, "error");
+        }
       }
       return;
     }
@@ -601,7 +687,18 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
       setUndoOriginalPrompt(null);
       startPollingJob(res.job_id);
     } catch (err: any) {
-      showNotice(err?.message || "提交视频任务失败", "error");
+      const msg = String(err?.message || "提交视频任务失败");
+      if (msg.includes("余额不足") || msg.toUpperCase().includes("INSUFFICIENT_BALANCE") || /\b402\b/.test(msg)) {
+        setInsufficientBalance({
+          message: msg,
+          requiredYuan: parsePreholdYuan(msg),
+          balanceYuan: parseBalanceYuan(msg),
+          recharged: false,
+          openedAtPaidSeq: useStudioStore.getState().urbanDrawLastPaidAt,
+        });
+      } else {
+        showNotice(msg, "error");
+      }
     }
   };
 
@@ -975,6 +1072,82 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
             </AppleButton>
           </div>
         </div>
+
+        {/* Insufficient Balance (402) Banner — preserves prompt/refs/settings, manual retry ONLY */}
+        {insufficientBalance && (
+          <div
+            data-testid="nb-insufficient-balance-banner"
+            role="alert"
+            className={`flex flex-wrap items-center justify-between gap-2.5 border-b px-4 py-2 text-xs ${
+              insufficientBalance.recharged
+                ? "border-[#248A3D]/20 bg-[#34C759]/12 text-[#1e8e3e]"
+                : "border-[#FF9500]/25 bg-[#FF9500]/12 text-[#9a4700]"
+            }`}
+          >
+            <div className="min-w-0 flex-1">
+              <div className="font-semibold">
+                {insufficientBalance.recharged
+                  ? "余额已到账，当前提示词、参考图与参数均已保留"
+                  : insufficientBalance.message}
+              </div>
+              <div className="mt-0.5 text-[11px] opacity-90 ud-tabular">
+                {insufficientBalance.recharged
+                  ? "系统不会自动重发计费请求，请手动点击右侧按钮重新生成。"
+                  : [
+                      insufficientBalance.requiredYuan
+                        ? `本次预冻结需 ¥${insufficientBalance.requiredYuan}`
+                        : null,
+                      insufficientBalance.balanceYuan
+                        ? `当前余额 ¥${insufficientBalance.balanceYuan}`
+                        : null,
+                      "提示词、参考图与参数均已保留",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {insufficientBalance.recharged ? (
+                <AppleButton
+                  variant="prominent"
+                  size="sm"
+                  data-testid="nb-manual-retry-after-recharge-btn"
+                  disabled={Boolean(activeJobId)}
+                  onClick={() => {
+                    setInsufficientBalance(null);
+                    void handleSubmit();
+                  }}
+                >
+                  <Sparkles size={12} />
+                  <span>余额已到账，点击重新生成</span>
+                </AppleButton>
+              ) : (
+                <AppleButton
+                  variant="prominent"
+                  size="sm"
+                  data-testid="nb-open-recharge-btn"
+                  onClick={() => {
+                    const suggested = insufficientBalance.requiredYuan
+                      ? Number(insufficientBalance.requiredYuan)
+                      : null;
+                    openUrbanDrawRecharge(suggested);
+                  }}
+                >
+                  <Wallet size={12} />
+                  <span>去充值</span>
+                </AppleButton>
+              )}
+              <button
+                type="button"
+                onClick={() => setInsufficientBalance(null)}
+                aria-label="关闭余额不足提示"
+                className="opacity-80 hover:opacity-100"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Notice banner */}
         {notice && (

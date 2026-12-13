@@ -144,6 +144,7 @@ Thumbs.db
 .claude/
 .gemini/
 .superpowers/
+docs/superpowers/
 .codegraph/
 .worktrees
 .worktrees/

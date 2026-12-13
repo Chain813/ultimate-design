@@ -38,14 +38,14 @@ export const GEMINI_MODEL_CHOICES: Array<{
   sub: string;
 }> = [
   {
-    id: "gemini-nano-banana-2.1",
-    title: "Nano Banana 2.1",
-    sub: "默认推荐 · 速度快、宽幅稳定",
+    id: "gemini-nano-banana-3",
+    title: "Nano Banana 3",
+    sub: "默认推荐 · 全能旗舰，支持 1K/2K",
   },
   {
-    id: "gemini-3-pro-image",
-    title: "Nano Banana Pro",
-    sub: "高清精绘 · 细节与中文字体更清晰",
+    id: "gemini-3.1-flash-lite-image",
+    title: "Nano Banana 2 Lite",
+    sub: "极速草图 · 低延迟 1K 出图",
   },
 ];
 
@@ -118,9 +118,37 @@ function buildBeforeAfterDeltasFromPayload(res: any): BeforeAfterMetric[] | null
   return null;
 }
 
+export interface InsufficientBalanceAlert {
+  message: string;
+  requiredYuan?: string;
+  balanceYuan?: string;
+  recharged: boolean;
+  openedAtPaidSeq: number;
+}
+
+function parsePreholdFromText(text?: string | null): string | undefined {
+  if (!text) return undefined;
+  const m = /(?:预冻结|预扣|本次需|需要|需)\s*[¥￥]\s*([0-9]+(?:\.[0-9]+)?)/.exec(text);
+  return m ? m[1] : undefined;
+}
+
+function parseBalanceFromText(text?: string | null): string | undefined {
+  if (!text) return undefined;
+  const m = /(?:当前余额|当前|余额)\s*[¥￥]\s*([0-9]+(?:\.[0-9]+)?)/.exec(text);
+  return m ? m[1] : undefined;
+}
+
 export function useVisualStudio() {
-  const { activeProjectId, settingsOpen, navigateToStage, refreshJobs, setSettingsOpen } =
-    useStudioStore();
+  const {
+    activeProjectId,
+    settingsOpen,
+    navigateToStage,
+    refreshJobs,
+    setSettingsOpen,
+    openUrbanDrawRecharge,
+    refreshUrbanDrawState,
+    urbanDrawLastPaidAt,
+  } = useStudioStore();
   const targetPlot = useTargetPlot();
   const { trackStream, releaseStream } = useActiveStreams();
 
@@ -189,7 +217,7 @@ export function useVisualStudio() {
     "gis_guided"
   );
   const [strictReference, setStrictReference] = useState<boolean>(true);
-  const [selectedGeminiModel, setSelectedGeminiModel] = useState<string>("gemini-nano-banana-2.1");
+  const [selectedGeminiModel, setSelectedGeminiModel] = useState<string>("gemini-nano-banana-3");
   const [aspectRatio, setAspectRatio] = useState<"16:9" | "4:3" | "1:1" | "3:4" | "9:16">("16:9");
   const [imageSize, setImageSize] = useState<"1K" | "2K">("1K");
   const [uploadedRefs, setUploadedRefs] = useState<UploadedRefItem[]>([]);
@@ -221,8 +249,8 @@ export function useVisualStudio() {
     effectiveProvider: "offline",
     effectiveLabel: "内置离线预览（配置云端密钥后可生成写实效果图）",
     geminiConfigured: false,
-    geminiModel: "gemini-nano-banana-2.1",
-    geminiModelLabel: "Nano Banana 2.1",
+    geminiModel: "gemini-nano-banana-3",
+    geminiModelLabel: "Nano Banana 3",
   });
   const [renderProgressMsg, setRenderProgressMsg] = useState<string>("");
 
@@ -244,7 +272,20 @@ export function useVisualStudio() {
   const [renderingAigc, setRenderingAigc] = useState(false);
   const [aigcFeedback, setAigcFeedback] = useState<string | null>(null);
   const [aigcFeedbackTone, setAigcFeedbackTone] = useState<"info" | "success" | "error">("info");
+  const [insufficientBalanceAlert, setInsufficientBalanceAlert] =
+    useState<InsufficientBalanceAlert | null>(null);
   const [renderGallery, setRenderGallery] = useState<RenderGalleryItem[]>([]);
+
+  // When a recharge completes while a 402 alert is shown, flip banner to manual retry (NEVER auto-resubmit)
+  useEffect(() => {
+    setInsufficientBalanceAlert((prev) => {
+      if (!prev || prev.recharged) return prev;
+      if (urbanDrawLastPaidAt > prev.openedAtPaidSeq) {
+        return { ...prev, recharged: true };
+      }
+      return prev;
+    });
+  }, [urbanDrawLastPaidAt]);
 
   const maxExtraRefs = useMemo(() => {
     if (generationMode === "text_only") return 0;
@@ -290,13 +331,13 @@ export function useVisualStudio() {
         }
         if (res.image_provider_status) {
           const ps = res.image_provider_status;
-          const activeModel = ps.gemini_model || "gemini-nano-banana-2.1";
+          const activeModel = ps.gemini_model || "gemini-nano-banana-3";
           setProviderStatus({
             effectiveProvider: ps.effective_provider || "offline",
             effectiveLabel: ps.effective_label || "内置离线概念合成",
             geminiConfigured: Boolean(ps.gemini_configured),
             geminiModel: activeModel,
-            geminiModelLabel: ps.gemini_model_label || "Nano Banana 2.1",
+            geminiModelLabel: ps.gemini_model_label || "Nano Banana 3",
           });
           setSelectedGeminiModel(activeModel);
         }
@@ -408,6 +449,13 @@ export function useVisualStudio() {
     return "正在细化街道细节并回传成图…";
   }, [renderProgressMsg, renderElapsedSec, refineSource]);
 
+  // Clamp Stage 15 resolution to 1K when Nano Banana 2 Lite is selected
+  useEffect(() => {
+    if (selectedGeminiModel === "gemini-3.1-flash-lite-image" && imageSize !== "1K") {
+      setImageSize("1K");
+    }
+  }, [selectedGeminiModel, imageSize]);
+
   const estimatedUnitCostLabel = useMemo(() => {
     if (providerStatus.effectiveProvider === "sd_webui") {
       return "本地算力 · ¥0.00";
@@ -415,8 +463,8 @@ export function useVisualStudio() {
     if (providerStatus.effectiveProvider === "offline" || !providerStatus.geminiConfigured) {
       return "离线概念合成 · 免费";
     }
-    if (selectedGeminiModel === "gemini-3-pro-image") {
-      return "按 Token 实结 · 约 ¥1.18/张";
+    if (selectedGeminiModel === "gemini-3.1-flash-lite-image") {
+      return "按 Token 实结 · 约 ¥0.29/张";
     }
     return imageSize === "2K" ? "按 Token 实结 · 约 ¥0.45/张" : "按 Token 实结 · 约 ¥0.30/张";
   }, [
@@ -757,6 +805,7 @@ export function useVisualStudio() {
     setRenderingAigc(true);
     setRenderProgressMsg(isRefine ? "正在基于当前图微调..." : "正在提交生图任务...");
     setAigcFeedback(null);
+    setInsufficientBalanceAlert(null);
     const shortSnippet = cleanPrompt.length > 20 ? `${cleanPrompt.slice(0, 20)}…` : cleanPrompt;
     const dims =
       aspectRatio === "16:9"
@@ -830,44 +879,70 @@ export function useVisualStudio() {
             );
             const fallbackReason = String(jobRes.fallback_reason || "");
             const fallbackCode = String(jobRes.fallback_code || "");
+            const fallbackStatus = Number(jobRes.fallback_status || 0);
+            const fallbackDetails =
+              jobRes.fallback_details && typeof jobRes.fallback_details === "object"
+                ? jobRes.fallback_details
+                : {};
+            const isInsufficientBalance =
+              fallbackStatus === 402 ||
+              fallbackCode.toLowerCase() === "insufficient_balance" ||
+              fallbackReason.includes("余额不足") ||
+              fallbackReason.toUpperCase().includes("INSUFFICIENT_BALANCE");
             const outPath = String(jobRes.output_path || res?.output_path || "");
 
-            const newItem: RenderGalleryItem = {
-              id: `${jobId}-${Date.now()}`,
-              title: shortSnippet,
-              prompt: cleanPrompt,
-              rawImageUrl: finalRawUrl,
-              imageUrl: cacheBusted,
-              outputPath: outPath,
-              createdAt: new Date().toLocaleTimeString("zh-CN", {
-                hour: "2-digit",
-                minute: "2-digit",
-              }),
-              controlMode: modeText,
-              engineLabel: engineBadge,
-              aspectRatio,
-              imageSize,
-            };
-            setRenderGallery((prev) => [newItem, ...prev]);
-            setAigcPrompt("");
-            if (isRefine && outPath && cacheBusted && !fallbackReason) {
-              setRefineSource({
+            if (!isInsufficientBalance) {
+              const newItem: RenderGalleryItem = {
+                id: `${jobId}-${Date.now()}`,
                 title: shortSnippet,
+                prompt: cleanPrompt,
+                rawImageUrl: finalRawUrl,
                 imageUrl: cacheBusted,
                 outputPath: outPath,
-              });
+                createdAt: new Date().toLocaleTimeString("zh-CN", {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                }),
+                controlMode: modeText,
+                engineLabel: engineBadge,
+                aspectRatio,
+                imageSize,
+              };
+              setRenderGallery((prev) => [newItem, ...prev]);
+              setAigcPrompt("");
+              if (isRefine && outPath && cacheBusted && !fallbackReason) {
+                setRefineSource({
+                  title: shortSnippet,
+                  imageUrl: cacheBusted,
+                  outputPath: outPath,
+                });
+              }
             }
             const billingNote =
               jobRes.charged_yuan && jobRes.balance_yuan
                 ? `｜实扣 ¥${jobRes.charged_yuan} · 余额 ¥${jobRes.balance_yuan}`
                 : "";
-            if (fallbackReason) {
+            if (isInsufficientBalance) {
+              // Preserve prompt, reference images, and all studio settings intact on 402
+              const requiredYuan =
+                (fallbackDetails.required_prehold_yuan != null
+                  ? String(fallbackDetails.required_prehold_yuan)
+                  : undefined) || parsePreholdFromText(fallbackReason);
+              const balanceYuan =
+                (fallbackDetails.balance_yuan != null
+                  ? String(fallbackDetails.balance_yuan)
+                  : undefined) || parseBalanceFromText(fallbackReason);
+              setInsufficientBalanceAlert({
+                message: fallbackReason || "UrbanDraw 账户余额不足，请充值后手动重新生成。",
+                requiredYuan,
+                balanceYuan,
+                recharged: false,
+                openedAtPaidSeq: useStudioStore.getState().urbanDrawLastPaidAt,
+              });
+              setAigcFeedback(null);
+            } else if (fallbackReason) {
               setAigcFeedbackTone("info");
-              if (fallbackCode === "insufficient_balance" || fallbackReason.includes("余额不足")) {
-                setAigcFeedback(
-                  `生图余额不足：${fallbackReason}。已回退为离线预览，充值后可重新生成。`
-                );
-              } else if (fallbackCode === "auth_error") {
+              if (fallbackCode === "auth_error") {
                 setAigcFeedback(
                   `生图密钥无效或未授权：${fallbackReason}。请打开「生图 API 设置」核对密钥与地址。`
                 );
@@ -881,18 +956,43 @@ export function useVisualStudio() {
               setAigcFeedback(
                 `${isRefine ? "修改" : "生成"}完成（${engineBadge}${billingNote}）。`
               );
+              void refreshUrbanDrawState();
             }
             resolve();
           };
 
-          const finishError = (errMessage: string) => {
+          const finishError = (errMessage: string, errMeta?: { status?: number; code?: string; details?: Record<string, any> }) => {
             if (settled) return;
             settled = true;
             if (streamCtrl) releaseStream(streamCtrl);
-            setAigcFeedbackTone("error");
-            setAigcFeedback(
-              `${isRefine ? "微调" : "生图"}失败：${errMessage || "后台任务异常终止，请查看作业队列日志或重试。"}`
-            );
+            const is402 =
+              errMeta?.status === 402 ||
+              String(errMeta?.code || "").toLowerCase() === "insufficient_balance" ||
+              errMessage.includes("余额不足") ||
+              errMessage.toUpperCase().includes("INSUFFICIENT_BALANCE");
+            if (is402) {
+              const requiredYuan =
+                (errMeta?.details?.required_prehold_yuan != null
+                  ? String(errMeta.details.required_prehold_yuan)
+                  : undefined) || parsePreholdFromText(errMessage);
+              const balanceYuan =
+                (errMeta?.details?.balance_yuan != null
+                  ? String(errMeta.details.balance_yuan)
+                  : undefined) || parseBalanceFromText(errMessage);
+              setInsufficientBalanceAlert({
+                message: errMessage || "UrbanDraw 账户余额不足，请充值后手动重新生成。",
+                requiredYuan,
+                balanceYuan,
+                recharged: false,
+                openedAtPaidSeq: useStudioStore.getState().urbanDrawLastPaidAt,
+              });
+              setAigcFeedback(null);
+            } else {
+              setAigcFeedbackTone("error");
+              setAigcFeedback(
+                `${isRefine ? "微调" : "生图"}失败：${errMessage || "后台任务异常终止，请查看作业队列日志或重试。"}`
+              );
+            }
             resolve();
           };
 
@@ -907,7 +1007,11 @@ export function useVisualStudio() {
                 if (ev?.status === "succeeded") {
                   finishSuccess(ev);
                 } else if (ev?.status === "failed" || ev?.status === "cancelled") {
-                  finishError(String(ev?.error || ev?.message || "后台生图任务执行失败"));
+                  finishError(String(ev?.error || ev?.message || "后台生图任务执行失败"), {
+                    status: Number(ev?.error_status || 0),
+                    code: String(ev?.error_code || ""),
+                    details: ev?.error_details,
+                  });
                 }
               },
               async () => {
@@ -925,7 +1029,12 @@ export function useVisualStudio() {
                         jobObj?.error ||
                           jobObj?.message ||
                           "生图流已结束但未确认任务成功，请检查后台作业队列。"
-                      )
+                      ),
+                      {
+                        status: Number(jobObj?.error_status || 0),
+                        code: String(jobObj?.error_code || ""),
+                        details: jobObj?.error_details,
+                      }
                     );
                   }
                 } catch (pollErr: any) {
@@ -964,8 +1073,19 @@ export function useVisualStudio() {
         setAigcFeedback("接口未返回图像地址，请检查 API 设置后重试。");
       }
     } catch (err: any) {
-      setAigcFeedbackTone("error");
-      setAigcFeedback(`${isRefine ? "微调" : "生图"}请求失败：${err?.message || String(err)}`);
+      const errMsg = String(err?.message || String(err));
+      if (errMsg.includes("余额不足") || errMsg.toUpperCase().includes("INSUFFICIENT_BALANCE") || /\b402\b/.test(errMsg)) {
+        setInsufficientBalanceAlert({
+          message: errMsg,
+          requiredYuan: parsePreholdFromText(errMsg),
+          balanceYuan: parseBalanceFromText(errMsg),
+          recharged: false,
+          openedAtPaidSeq: useStudioStore.getState().urbanDrawLastPaidAt,
+        });
+      } else {
+        setAigcFeedbackTone("error");
+        setAigcFeedback(`${isRefine ? "微调" : "生图"}请求失败：${errMsg}`);
+      }
     } finally {
       setRenderingAigc(false);
       setRenderProgressMsg("");
@@ -1004,6 +1124,7 @@ export function useVisualStudio() {
     handleStreamStage10Node,
     handleUploadReferencePhoto,
     imageSize,
+    insufficientBalanceAlert,
     isDragOverRef,
     isDraggingSwipe,
     isDraggingSwipeRef,
@@ -1013,6 +1134,7 @@ export function useVisualStudio() {
     maxExtraRefs,
     navigableGallery,
     navigateToStage,
+    openUrbanDrawRecharge,
     photoInputRef,
     polishingPrompt,
     promptRevision,
@@ -1039,6 +1161,7 @@ export function useVisualStudio() {
     setDepthPreviewUrl,
     setGenerationMode,
     setImageSize,
+    setInsufficientBalanceAlert,
     setIsDragOverRef,
     setIsDraggingSwipe,
     setLightboxItem,

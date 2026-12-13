@@ -1,9 +1,7 @@
 """Google Gemini Native Image Generation Engine (Interactions REST API).
 
-Supports all official December 2026 Nano Banana models:
-- `gemini-nano-banana-3` (Flagship: 1K-8K, hard mask inpaint, upscale, transparent RGBA, layered SVG, layer decomposition, search grounding)
-- `gemini-nano-banana-2.1` (Balanced workhorse: 1K-4K, multi-turn & search grounding)
-- `gemini-3-pro-image` (Nano Banana Pro: 1K-4K, high-precision architectural detailing & text rendering)
+Supports active official December 2026 Nano Banana models:
+- `gemini-nano-banana-3` (Flagship default: 1K-8K, hard mask inpaint, upscale, transparent RGBA, layered SVG, layer decomposition, search grounding)
 - `gemini-3.1-flash-lite-image` (Nano Banana 2 Lite: fast 1K draft)
 
 Backward-compatible with existing Stage 15 callers (`gis_guided`, `photo_guided`, `text_only`).
@@ -12,14 +10,17 @@ Backward-compatible with existing Stage 15 callers (`gis_guided`, `photo_guided`
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from io import BytesIO
 import logging
 import math
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any
+from urllib.parse import urlsplit
 import uuid
 
 from PIL import Image
@@ -30,7 +31,13 @@ from src.config.user_settings import DEFAULT_SETTINGS, get_effective_setting
 logger = logging.getLogger("ultimateDESIGN.engines.gemini_image")
 
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
-DEFAULT_GEMINI_IMAGE_MODEL = "gemini-nano-banana-2.1"
+URBAN_DRAW_RELAY_HOSTS: frozenset[str] = frozenset(
+    {
+        "draw.239020.xyz",
+        "draw.jiyan.ink",
+    }
+)
+DEFAULT_GEMINI_IMAGE_MODEL = "gemini-nano-banana-3"
 STUDIO_DEFAULT_IMAGE_MODEL = "gemini-nano-banana-3"
 API_REVISION_HEADER = "2026-05-20"
 USD_TO_CNY_REF = 7.25
@@ -57,34 +64,6 @@ GEMINI_IMAGE_MODELS: tuple[dict[str, Any], ...] = (
         ),
         "pricing_usd": {"1K": 0.0336, "2K": 0.0504, "4K": 0.1130, "8K": 0.3402},
         "tokens": {"1K": 1120, "2K": 1680, "4K": 3780, "8K": 11340},
-        "supports_search_grounding": True,
-    },
-    {
-        "id": "gemini-nano-banana-2.1",
-        "label": "Nano Banana 2.1 · 标准主力（1K–4K / 多轮对话 / 稳定高速）",
-        "short_label": "Nano Banana 2.1",
-        "tier": "balanced",
-        "resolutions": ("1K", "2K", "4K"),
-        "max_refs": 14,
-        "thinking_levels": ("minimal", "medium", "high"),
-        "default_thinking": "medium",
-        "capabilities": ("generate", "search_grounding"),
-        "pricing_usd": {"1K": 0.0336, "2K": 0.0504, "4K": 0.1130},
-        "tokens": {"1K": 1120, "2K": 1680, "4K": 3780},
-        "supports_search_grounding": True,
-    },
-    {
-        "id": "gemini-3-pro-image",
-        "label": "Nano Banana Pro · 推理精绘（1K–4K / 复杂立面与文字排版）",
-        "short_label": "Nano Banana Pro",
-        "tier": "pro",
-        "resolutions": ("1K", "2K", "4K"),
-        "max_refs": 14,
-        "thinking_levels": (),
-        "default_thinking": "",
-        "capabilities": ("generate", "search_grounding"),
-        "pricing_usd": {"1K": 0.1340, "2K": 0.1340, "4K": 0.2400},
-        "tokens": {"1K": 1120, "2K": 1120, "4K": 2000},
         "supports_search_grounding": True,
     },
     {
@@ -134,7 +113,9 @@ SUPPORTED_BACKGROUNDS = {"auto", "opaque", "transparent"}
 SUPPORTED_THINKING_LEVELS = {"minimal", "medium", "high"}
 
 _DEPRECATED_MODEL_PREFIXES = (
-    "gemini-3.1-flash-image-",
+    "gemini-nano-banana-2",
+    "gemini-3-pro-image",
+    "gemini-3.1-flash-image",
     "gemini-2.5-",
     "gemini-2.0-",
     "gemini-1.5-",
@@ -144,10 +125,18 @@ _DEPRECATED_MODEL_PREFIXES = (
 class GeminiImageError(RuntimeError):
     """Human-readable error raised when Gemini image generation fails."""
 
-    def __init__(self, message: str, *, status_code: int | None = None, code: str = "gemini_error") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        code: str = "gemini_error",
+        details: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
+        self.details: dict[str, Any] = dict(details or {})
 
 
 @dataclass
@@ -182,12 +171,12 @@ def resolve_gemini_image_model(model: str | None) -> str:
 
 
 def get_gemini_model_spec(model: str | None) -> dict[str, Any]:
-    """Return the structured registry entry for `model`, falling back to Nano Banana 2.1."""
+    """Return the structured registry entry for `model`, falling back to Nano Banana 3."""
     resolved = resolve_gemini_image_model(model)
     for item in GEMINI_IMAGE_MODELS:
         if item["id"] == resolved:
             return item
-    return GEMINI_IMAGE_MODELS[1]
+    return GEMINI_IMAGE_MODELS[0]
 
 
 def get_gemini_model_short_label(model: str | None) -> str:
@@ -271,8 +260,38 @@ def normalize_gemini_interactions_url(base_url: str | None) -> str:
     return f"{raw}/v1beta/interactions"
 
 
+_DEVICE_TOKEN_PROVIDER: Callable[[str], str] | None = None
+
+
+def register_urban_draw_device_token_provider(provider: Callable[[str], str] | None) -> None:
+    """Register an in-memory provider returning a host-scoped UrbanDraw device token."""
+    global _DEVICE_TOKEN_PROVIDER
+    _DEVICE_TOKEN_PROVIDER = provider
+
+
+def is_urban_draw_relay(base_url: str | None = "", api_key: str = "") -> bool:
+    """Return True if targeting an UrbanDraw relay host or using a `ud_live_` / `ud_dev_` token."""
+    key_clean = str(api_key or "").strip()
+    if key_clean.startswith(("ud_live_", "ud_dev_")):
+        return True
+    raw = str(base_url or "").strip()
+    if not raw:
+        return False
+    normalized = normalize_gemini_root_url(raw)
+    try:
+        parsed = urlsplit(normalized)
+        if not parsed.scheme and not parsed.netloc:
+            parsed = urlsplit(f"https://{normalized}")
+        if parsed.scheme and parsed.scheme.lower() not in ("http", "https"):
+            return False
+        hostname = (parsed.hostname or "").rstrip(".").lower()
+    except ValueError:
+        return False
+    return hostname in URBAN_DRAW_RELAY_HOSTS
+
+
 def get_configured_gemini_api_key() -> str:
-    """Read effective Gemini API key from environment or user settings."""
+    """Read effective manual Gemini API key from environment or user settings (never returns device token)."""
     env_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if env_key and not env_key.startswith("YOUR_"):
         return env_key
@@ -282,9 +301,34 @@ def get_configured_gemini_api_key() -> str:
     return ""
 
 
-def is_gemini_image_configured() -> bool:
-    """Return True when a non-placeholder Gemini API key is configured."""
-    return bool(get_configured_gemini_api_key())
+def resolve_gemini_api_key_for_url(base_url: str | None = None) -> str:
+    """Resolve effective credential for `base_url`.
+
+    - On UrbanDraw relay hosts: prefers active in-memory UrbanDraw device token (`ud_dev_`)
+      when connected, otherwise falls back to manually configured Gemini API key.
+    - On non-relay hosts: NEVER attaches the UrbanDraw device token; uses manual key only.
+    """
+    raw_base = (
+        base_url
+        if base_url is not None
+        else get_effective_setting("GEMINI_API_BASE_URL", DEFAULT_SETTINGS["GEMINI_API_BASE_URL"])
+    )
+    target_base = str(raw_base or DEFAULT_GEMINI_BASE_URL).strip()
+    if is_urban_draw_relay(target_base):
+        provider = _DEVICE_TOKEN_PROVIDER
+        if provider is not None:
+            try:
+                dev_token = str(provider(target_base) or "").strip()
+                if dev_token:
+                    return dev_token
+            except Exception:
+                pass
+    return get_configured_gemini_api_key()
+
+
+def is_gemini_image_configured(base_url: str | None = None) -> bool:
+    """Return True when a non-placeholder Gemini key or active UrbanDraw device session is ready."""
+    return bool(resolve_gemini_api_key_for_url(base_url))
 
 
 def _load_pil_image(source: Path | str | Image.Image | bytes) -> Image.Image:
@@ -544,6 +588,57 @@ def _extract_api_error_detail(resp: requests.Response) -> str:
     return (resp.text or "").strip()[:240]
 
 
+def _extract_402_details(resp: requests.Response, detail_text: str = "") -> dict[str, Any]:
+    """Extract structured prehold / balance fields from HTTP 402 responses."""
+    info: dict[str, Any] = {}
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            err = body.get("error") if isinstance(body.get("error"), dict) else {}
+            for src in (body, err):
+                for key in (
+                    "balance_yuan",
+                    "required_yuan",
+                    "prehold_yuan",
+                    "required_prehold_yuan",
+                    "shortfall_yuan",
+                    "balance_micro",
+                    "required_micro",
+                    "prehold_micro",
+                ):
+                    if src.get(key) is not None and key not in info:
+                        info[key] = src[key]
+                code_val = src.get("code")
+                if code_val and "upstream_code" not in info:
+                    info["upstream_code"] = str(code_val)
+    except Exception:
+        pass
+    if "required_prehold_yuan" not in info:
+        if info.get("prehold_yuan") is not None:
+            info["required_prehold_yuan"] = str(info["prehold_yuan"])
+        elif info.get("required_yuan") is not None:
+            info["required_prehold_yuan"] = str(info["required_yuan"])
+        elif info.get("prehold_micro") is not None:
+            try:
+                info["required_prehold_yuan"] = f"{int(info['prehold_micro']) / 1_000_000:.2f}"
+            except (TypeError, ValueError):
+                pass
+        elif info.get("required_micro") is not None:
+            try:
+                info["required_prehold_yuan"] = f"{int(info['required_micro']) / 1_000_000:.2f}"
+            except (TypeError, ValueError):
+                pass
+    if "required_prehold_yuan" not in info and detail_text:
+        m = re.search(r"(?:预冻结|预扣|本次需|需要|需)\s*[¥￥]\s*([0-9]+(?:\.[0-9]+)?)", detail_text)
+        if m:
+            info["required_prehold_yuan"] = m.group(1)
+    if "balance_yuan" not in info and detail_text:
+        m = re.search(r"(?:当前余额|当前|余额)\s*[¥￥]\s*([0-9]+(?:\.[0-9]+)?)", detail_text)
+        if m:
+            info["balance_yuan"] = m.group(1)
+    return info
+
+
 def _decode_pil_output(img_bytes: bytes, *, preserve_alpha: bool) -> tuple[Image.Image, bool]:
     with Image.open(BytesIO(img_bytes)) as decoded:
         has_alpha = decoded.mode in ("RGBA", "LA") or "transparency" in decoded.info
@@ -564,13 +659,15 @@ class GeminiImageEngine:
         model: str | None = None,
         timeout: float = 180.0,
     ) -> None:
-        self.api_key = (api_key if api_key is not None else get_configured_gemini_api_key()).strip()
         raw_base = (
             base_url
             if base_url is not None
             else get_effective_setting("GEMINI_API_BASE_URL", DEFAULT_SETTINGS["GEMINI_API_BASE_URL"])
         )
         self.base_url = str(raw_base or DEFAULT_GEMINI_BASE_URL).strip()
+        self.api_key = (
+            api_key if api_key is not None else resolve_gemini_api_key_for_url(self.base_url)
+        ).strip()
         raw_model = (
             model
             if model is not None
@@ -864,6 +961,7 @@ class GeminiImageEngine:
                 detail or "生图账户余额不足，请前往中转充值站随充随用后重试。",
                 status_code=402,
                 code="insufficient_balance",
+                details=_extract_402_details(resp, detail),
             )
         if resp.status_code in (401, 403):
             detail = _extract_api_error_detail(resp)
@@ -983,16 +1081,16 @@ def probe_gemini_image_connection(
     timeout: float = 8.0,
 ) -> dict[str, Any]:
     """Lightweight, zero-cost connectivity & API key check against Gemini model metadata endpoint."""
-    eff_key = (api_key if api_key is not None else get_configured_gemini_api_key()).strip()
-    eff_model = resolve_gemini_image_model(
-        model
-        if model is not None
-        else get_effective_setting("GEMINI_IMAGE_MODEL", DEFAULT_SETTINGS["GEMINI_IMAGE_MODEL"])
-    )
     root_url = normalize_gemini_root_url(
         base_url
         if base_url is not None
         else get_effective_setting("GEMINI_API_BASE_URL", DEFAULT_SETTINGS["GEMINI_API_BASE_URL"])
+    )
+    eff_key = (api_key if api_key is not None else resolve_gemini_api_key_for_url(root_url)).strip()
+    eff_model = resolve_gemini_image_model(
+        model
+        if model is not None
+        else get_effective_setting("GEMINI_IMAGE_MODEL", DEFAULT_SETTINGS["GEMINI_IMAGE_MODEL"])
     )
 
     if not eff_key:

@@ -191,6 +191,12 @@ class JobManager:
                 if job is not None:
                     job["status"] = "failed"
                     job["error"] = str(exc)
+                    if getattr(exc, "status_code", None) is not None:
+                        job["error_status"] = int(getattr(exc, "status_code"))
+                    if getattr(exc, "code", None):
+                        job["error_code"] = str(getattr(exc, "code"))
+                    if isinstance(getattr(exc, "details", None), dict):
+                        job["error_details"] = dict(getattr(exc, "details"))
                     job["message"] = f"执行失败: {exc}"
                     job["updated_at"] = _utc_now_iso()
                     job["logs"].append(f"[{job['updated_at']}] 错误: {exc}")

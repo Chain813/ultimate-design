@@ -20,7 +20,7 @@ DEFAULT_SETTINGS = {
     "IMAGE_PROVIDER": "auto",
     "GEMINI_API_KEY": "",
     "GEMINI_API_BASE_URL": "https://generativelanguage.googleapis.com",
-    "GEMINI_IMAGE_MODEL": "gemini-nano-banana-2.1",
+    "GEMINI_IMAGE_MODEL": "gemini-nano-banana-3",
     "BAIDU_MAP_AK": "",
     "STREETVIEW_DIR": "",
     "STUDENT_NAME": "",

@@ -17,6 +17,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException
 
 from desktop.backend.deps import sse_response, verify_session_token
 from desktop.backend.job_manager import get_job_manager
+from desktop.backend.routers.urban_draw import get_active_urban_draw_device_token
 from src.config.loader import load_global_config, load_rag_knowledge
 from src.config.paths import DATA_DIR, DATA_FILES, ROOT_DIR
 from src.config.site import get_site_city, get_site_name
@@ -37,6 +38,7 @@ from src.engines.gemini_image_engine import (
     GEMINI_IMAGE_MODELS,
     get_configured_gemini_api_key,
     is_gemini_image_configured,
+    is_urban_draw_relay,
     normalize_gemini_root_url,
     probe_gemini_image_connection,
     resolve_gemini_image_model,
@@ -283,6 +285,7 @@ def get_engines_hud() -> dict[str, Any]:
             "gemini_configured": gemini_ready,
             "gemini_model": gemini_model,
             "gemini_base_url": gemini_base_url,
+            "urban_draw_connected": bool(get_active_urban_draw_device_token("https://draw.239020.xyz")),
             "sd_online": bool(svc_status.sd),
             "sd_url": sd_url,
             "available_models": list(GEMINI_IMAGE_MODELS),
@@ -725,7 +728,14 @@ def test_image_connectivity(payload: dict[str, Any] = Body(default_factory=dict)
     raw_gemini_key = payload.get("gemini_api_key")
     has_explicit_key = bool(raw_gemini_key and str(raw_gemini_key).strip() and "****" not in str(raw_gemini_key))
     if not has_explicit_key:
-        if _origin_pair_probe(gemini_base_url) != _origin_pair_probe(saved_gemini_base):
+        dev_token = (
+            get_active_urban_draw_device_token(gemini_base_url)
+            if is_urban_draw_relay(gemini_base_url)
+            else ""
+        )
+        if dev_token:
+            raw_gemini_key = dev_token
+        elif _origin_pair_probe(gemini_base_url) != _origin_pair_probe(saved_gemini_base):
             return {
                 "status": "error",
                 "ok": False,
@@ -735,7 +745,8 @@ def test_image_connectivity(payload: dict[str, Any] = Body(default_factory=dict)
                 "latency_ms": 0,
                 "message": "您切换了新的生图接口地址；为防止将旧站点的密钥发往新主机，请先填入新站点的生图密钥后再测试连接。",
             }
-        raw_gemini_key = get_configured_gemini_api_key()
+        else:
+            raw_gemini_key = get_configured_gemini_api_key()
 
     return probe_gemini_image_connection(
         api_key=str(raw_gemini_key or "").strip(),

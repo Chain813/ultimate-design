@@ -90,6 +90,7 @@ export function App() {
       if (cancelled) return;
       return Promise.allSettled([
         store.refreshSystemHud(),
+        store.refreshUrbanDrawState(),
         store.refreshFusedPlots(),
         store.refreshJobs(),
       ]);
@@ -118,6 +119,7 @@ export function App() {
       if (event.defaultPrevented || state.introVisible || inPopout) return;
       if (event.key === "Escape") {
         if (state.tourActive) state.finishTour(true);
+        else if (state.urbanDrawRechargeOpen) state.closeUrbanDrawRecharge();
         else if (state.guideOpen) state.setGuideOpen(false);
         else if (state.settingsOpen) state.setSettingsOpen(false);
         else if (document.querySelector("[data-ud-view-modal='true']")) return;

@@ -15,6 +15,7 @@ import {
   RefreshCw,
   Sparkles,
   Upload,
+  Wallet,
   Wand2,
   X,
   ZoomIn,
@@ -83,6 +84,7 @@ export function AigcCanvas({
   handleStartRefine,
   handleUploadReferencePhoto,
   imageSize,
+  insufficientBalanceAlert,
   isDragOverRef,
   lightboxDialogRef,
   lightboxItem,
@@ -90,6 +92,7 @@ export function AigcCanvas({
   maxExtraRefs,
   navigableGallery,
   navigateToStage,
+  openUrbanDrawRecharge,
   photoInputRef,
   polishingPrompt,
   promptRevision,
@@ -106,6 +109,7 @@ export function AigcCanvas({
   setAspectRatio,
   setGenerationMode,
   setImageSize,
+  setInsufficientBalanceAlert,
   setIsDragOverRef,
   setLightboxItem,
   setRefineSource,
@@ -245,6 +249,92 @@ export function AigcCanvas({
           </AppleButton>
         </div>
       </header>
+
+      {/* Insufficient Balance (402) Action Banner — preserves prompt/refs/settings, manual retry ONLY */}
+      {insufficientBalanceAlert && (
+        <div className="shrink-0 px-4 pt-2.5">
+          <div
+            data-testid="aigc-insufficient-balance-banner"
+            role="alert"
+            className="mx-auto flex max-w-[840px] flex-wrap items-center justify-between gap-3 rounded-[12px] border px-3.5 py-2.5 text-[12px]"
+            style={
+              insufficientBalanceAlert.recharged
+                ? {
+                    background: "var(--status-ok-tint)",
+                    borderColor: "rgba(36, 138, 61, 0.24)",
+                    color: "var(--status-ok)",
+                  }
+                : {
+                    background: "var(--status-warn-tint)",
+                    borderColor: "rgba(178, 80, 0, 0.24)",
+                    color: "var(--status-warn)",
+                  }
+            }
+          >
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="font-semibold">
+                {insufficientBalanceAlert.recharged
+                  ? "余额已到账，您的提示词、参考图与参数均已保留"
+                  : insufficientBalanceAlert.message}
+              </div>
+              <div className="text-[11.5px] opacity-90 ud-tabular">
+                {insufficientBalanceAlert.recharged
+                  ? "为避免重复扣费，系统不会自动重发任务，请手动点击重新生成。"
+                  : [
+                      insufficientBalanceAlert.requiredYuan
+                        ? `本次预冻结需 ¥${insufficientBalanceAlert.requiredYuan}`
+                        : null,
+                      insufficientBalanceAlert.balanceYuan
+                        ? `当前余额 ¥${insufficientBalanceAlert.balanceYuan}`
+                        : null,
+                      "提示词、参考图与参数已完整保留",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {insufficientBalanceAlert.recharged ? (
+                <AppleButton
+                  variant="prominent"
+                  size="sm"
+                  data-testid="aigc-manual-retry-after-recharge-btn"
+                  disabled={renderingAigc}
+                  onClick={() => {
+                    setInsufficientBalanceAlert(null);
+                    void handleDispatchControlNetRender();
+                  }}
+                >
+                  <Sparkles size={13} />
+                  <span>余额已到账，点击重新生成</span>
+                </AppleButton>
+              ) : (
+                <AppleButton
+                  variant="prominent"
+                  size="sm"
+                  data-testid="aigc-open-recharge-btn"
+                  onClick={() => {
+                    const suggested = insufficientBalanceAlert.requiredYuan
+                      ? Number(insufficientBalanceAlert.requiredYuan)
+                      : null;
+                    openUrbanDrawRecharge(suggested);
+                  }}
+                >
+                  <Wallet size={13} />
+                  <span>去充值</span>
+                </AppleButton>
+              )}
+              <button
+                type="button"
+                onClick={() => setInsufficientBalanceAlert(null)}
+                className="text-[11px] opacity-80 hover:opacity-100"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Optional Status Feedback Banner */}
       {aigcFeedback && (
@@ -701,15 +791,23 @@ export function AigcCanvas({
               <button
                 type="button"
                 aria-label="切换清晰度"
-                title="点击在 1K 与 2K 展板超清之间切换"
-                onClick={() => setImageSize(imageSize === "1K" ? "2K" : "1K")}
-                className={`h-7 rounded-full border px-2.5 text-[11.5px] font-semibold ud-tabular transition-colors ${
-                  imageSize === "2K"
+                disabled={selectedGeminiModel === "gemini-3.1-flash-lite-image"}
+                title={
+                  selectedGeminiModel === "gemini-3.1-flash-lite-image"
+                    ? "Nano Banana 2 Lite 仅支持 1K 分辨率"
+                    : "点击在 1K 与 2K 展板超清之间切换"
+                }
+                onClick={() => {
+                  if (selectedGeminiModel === "gemini-3.1-flash-lite-image") return;
+                  setImageSize(imageSize === "1K" ? "2K" : "1K");
+                }}
+                className={`h-7 rounded-full border px-2.5 text-[11.5px] font-semibold ud-tabular transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
+                  imageSize === "2K" && selectedGeminiModel !== "gemini-3.1-flash-lite-image"
                     ? "border-[#0071E3]/40 bg-[#0071E3]/[0.09] text-[#0071E3]"
                     : "border-black/[0.09] bg-[#F5F7FA] text-[#515154] hover:bg-black/[0.06]"
                 }`}
               >
-                {imageSize}
+                {selectedGeminiModel === "gemini-3.1-flash-lite-image" ? "1K" : imageSize}
               </button>
 
               {!refineSource && (

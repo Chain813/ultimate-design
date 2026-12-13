@@ -46,7 +46,7 @@ def test_system_settings_mask_and_test_image_endpoint(tmp_path: Path, monkeypatc
                 "image_provider": "gemini",
                 "gemini_api_key": "sk-test-gemini-9999",
                 "gemini_base_url": "https://custom-gemini.example.org",
-                "gemini_image_model": "gemini-3-pro-image",
+                "gemini_image_model": "gemini-3.1-flash-lite-image",
             },
         )
         assert put_res.status_code == 200, put_res.text
@@ -55,7 +55,7 @@ def test_system_settings_mask_and_test_image_endpoint(tmp_path: Path, monkeypatc
         assert body["has_gemini_key"] is True
         assert body["gemini_api_key_masked"] == "sk-t****9999"
         assert body["gemini_base_url"] == "https://custom-gemini.example.org"
-        assert body["gemini_image_model"] == "gemini-3-pro-image"
+        assert body["gemini_image_model"] == "gemini-3.1-flash-lite-image"
 
         # Updating other fields without resending gemini_api_key must keep existing secret
         put_res_2 = client.put(
@@ -86,7 +86,7 @@ def test_system_settings_mask_and_test_image_endpoint(tmp_path: Path, monkeypatc
                 "ok": True,
                 "reachable": True,
                 "provider": "gemini",
-                "model": kwargs.get("model") or "gemini-3-pro-image",
+                "model": kwargs.get("model") or "gemini-3.1-flash-lite-image",
                 "latency_ms": 88,
                 "message": "连接成功",
             }
@@ -152,7 +152,7 @@ def test_stage15_upload_reference_and_gemini_render_pipeline(tmp_path: Path, mon
                 "style_preset": "历史街区修缮",
                 "provider": "gemini",
                 "generation_mode": "photo_guided",
-                "gemini_model": "gemini-nano-banana-2.1",
+                "gemini_model": "gemini-nano-banana-3",
                 "aspect_ratio": "16:9",
                 "image_size": "2K",
                 "base_image_path": up_json["file_path"],
@@ -200,7 +200,7 @@ def test_stage15_upload_reference_and_gemini_render_pipeline(tmp_path: Path, mon
         assert len(cfg_json["gallery"]) >= 1
         top_gal = cfg_json["gallery"][0]
         assert top_gal["image_url"].startswith("/output/aigc/")
-        assert top_gal["engine_label"] == "Nano Banana 2.1"
+        assert top_gal["engine_label"] == "Nano Banana 3"
 
         # 4. Verify Stage 10 Before/After accepts the new image URL and returns both alias keys
         ba_res = client.post(
@@ -311,7 +311,7 @@ def test_stage15_render_forwards_verbatim_and_flexible_reference_options(tmp_pat
                 "generation_mode": "text_only",
                 "verbatim_prompt": True,
                 "strict_reference": False,
-                "gemini_model": "gemini-3-pro-image",
+                "gemini_model": "gemini-nano-banana-3",
                 "aspect_ratio": "9:16",
                 "image_size": "2K",
                 "prompt": "雨后黄昏的极简木构美术馆中庭，建筑摄影质感",
@@ -331,7 +331,7 @@ def test_stage15_render_forwards_verbatim_and_flexible_reference_options(tmp_pat
             time.sleep(0.05)
 
         assert job_data.get("status") == "succeeded", job_data
-        assert captured["model"] == "gemini-3-pro-image"
+        assert captured["model"] == "gemini-nano-banana-3"
         assert captured["verbatim_prompt"] is True
         assert captured["strict_reference"] is False
         assert captured["aspect_ratio"] == "9:16"

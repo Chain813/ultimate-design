@@ -10,6 +10,8 @@ import {
   FolderUp,
   GraduationCap,
   Loader2,
+  LogIn,
+  LogOut,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
@@ -19,7 +21,12 @@ import {
   Zap,
 } from "lucide-react";
 import { AppleButton } from "../ui";
-import { apiGet, apiPost, apiPut } from "../../services/apiClient";
+import {
+  apiGet,
+  apiPost,
+  apiPut,
+  deleteUrbanDrawSession,
+} from "../../services/apiClient";
 import { useStudioStore } from "../../store/useStudioStore";
 import {
 extractUrlOrigin,trapFocusOnKeyDown
@@ -27,7 +34,11 @@ extractUrlOrigin,trapFocusOnKeyDown
 import type {
   SystemSettingsPayload
 } from "../../types/api";
-import type { UdHotUpdateCheckResult, UdHotUpdateStatus } from "../../vite-env";
+import type {
+  UdHotUpdateCheckResult,
+  UdHotUpdateStatus,
+  UdUrbanDrawAccount,
+} from "../../vite-env";
 const OFFICIAL_GOOGLE_GEMINI_URL = "https://generativelanguage.googleapis.com";
 const URBANDRAW_CLOUD_URL = "https://draw.239020.xyz";
 function normalizeUrlCompare(url?: string | null): string {
@@ -37,7 +48,16 @@ function normalizeUrlCompare(url?: string | null): string {
     .toLowerCase();
 }
 export function SettingsSheet() {
-  const { settingsOpen, setSettingsOpen, enginesHud, refreshSystemHud } = useStudioStore();
+  const {
+    settingsOpen,
+    setSettingsOpen,
+    enginesHud,
+    refreshSystemHud,
+    urbanDrawSession,
+    urbanDrawWallet,
+    refreshUrbanDrawState,
+    openUrbanDrawRecharge,
+  } = useStudioStore();
   const settingsDialogRef = useRef<HTMLDivElement | null>(null);
   const settingsOpenerRef = useRef<HTMLElement | null>(null);
   const prevSettingsOpenRef = useRef(false);
@@ -52,7 +72,7 @@ export function SettingsSheet() {
     gemini_api_key_masked: "",
     has_gemini_key: false,
     gemini_base_url: OFFICIAL_GOOGLE_GEMINI_URL,
-    gemini_image_model: "gemini-nano-banana-2.1",
+    gemini_image_model: "gemini-nano-banana-3",
     sd_api_url: "http://127.0.0.1:7860",
     student_name: "",
     student_id: "",
@@ -226,6 +246,13 @@ export function SettingsSheet() {
     balanceYuan?: string;
     model?: string;
   } | null>(null);
+  const [urbanDrawAccount, setUrbanDrawAccount] = useState<UdUrbanDrawAccount | null>(null);
+  const [urbanDrawLoggingIn, setUrbanDrawLoggingIn] = useState(false);
+  const [urbanDrawDisconnecting, setUrbanDrawDisconnecting] = useState(false);
+  const [urbanDrawFeedback, setUrbanDrawFeedback] = useState<{
+    tone: "ok" | "warn" | "err" | "info";
+    text: string;
+  } | null>(null);
   useEffect(() => {
     if (settingsOpen && !prevSettingsOpenRef.current) {
       settingsOpenerRef.current = document.activeElement as HTMLElement | null;
@@ -248,6 +275,13 @@ export function SettingsSheet() {
     if (!settingsOpen) return;
     setSettingsFeedback(null);
     setImageTestFeedback(null);
+    setUrbanDrawFeedback(null);
+    void refreshUrbanDrawState();
+    void window.udDesktop?.getUrbanDrawAccount?.()
+      .then((acct) => {
+        if (acct) setUrbanDrawAccount(acct);
+      })
+      .catch(() => {});
     apiGet<SystemSettingsPayload>("/api/v1/system/settings")
       .then((res) => {
         if (res && typeof res === "object") {
@@ -268,7 +302,7 @@ export function SettingsSheet() {
             has_gemini_key: Boolean(res.has_gemini_key),
             gemini_base_url: loadedBaseUrl,
             gemini_image_model:
-              res.gemini_image_model || prev.gemini_image_model || "gemini-nano-banana-2.1",
+              res.gemini_image_model || prev.gemini_image_model || "gemini-nano-banana-3",
             sd_api_url: res.sd_url || res.sd_api_url || prev.sd_api_url,
             baidu_ak: "",
             baidu_ak_masked: res.baidu_ak_masked ?? "",
@@ -281,9 +315,22 @@ export function SettingsSheet() {
   }, [settingsOpen]);
   const normalizedGeminiUrl = normalizeUrlCompare(settingsForm.gemini_base_url);
   const isUrbanDrawPresetActive =
-    normalizedGeminiUrl === normalizeUrlCompare(URBANDRAW_CLOUD_URL);
+    normalizedGeminiUrl === normalizeUrlCompare(URBANDRAW_CLOUD_URL) ||
+    normalizedGeminiUrl === "https://draw.jiyan.ink";
   const isGoogleDefaultActive =
     normalizedGeminiUrl === normalizeUrlCompare(OFFICIAL_GOOGLE_GEMINI_URL);
+  const effectiveUrbanDrawConnected = Boolean(
+    urbanDrawAccount?.connected || urbanDrawSession?.connected
+  );
+  const connectedEmailDisplay =
+    urbanDrawWallet?.email_masked ||
+    urbanDrawAccount?.email_masked ||
+    urbanDrawSession?.email_masked ||
+    urbanDrawAccount?.username ||
+    urbanDrawSession?.username ||
+    "已授权账号";
+  const connectedDeviceDisplay =
+    urbanDrawAccount?.device_name || urbanDrawSession?.device_name || "";
   const currentGeminiOrigin = extractUrlOrigin(
     settingsForm.gemini_base_url || OFFICIAL_GOOGLE_GEMINI_URL
   );
@@ -294,7 +341,134 @@ export function SettingsSheet() {
   const geminiNeedsNewKeyForHost =
     geminiHostChanged &&
     Boolean(settingsForm.has_gemini_key || settingsForm.gemini_api_key_masked) &&
-    !settingsForm.gemini_api_key?.trim();
+    !settingsForm.gemini_api_key?.trim() &&
+    !(isUrbanDrawPresetActive && effectiveUrbanDrawConnected);
+
+  const handleUrbanDrawOneClickLogin = async () => {
+    if (urbanDrawLoggingIn) return;
+    if (!window.udDesktop?.startUrbanDrawLogin) {
+      setUrbanDrawFeedback({
+        tone: "info",
+        text: "一键浏览器授权仅在桌面端客户端可用；浏览器开发模式请在下方手动粘贴 ud_live_ 密钥。",
+      });
+      return;
+    }
+
+    setUrbanDrawLoggingIn(true);
+    setUrbanDrawFeedback({
+      tone: "info",
+      text: "已在系统浏览器打开 UrbanDraw 授权页，请在浏览器中确认登录…",
+    });
+
+    try {
+      const res = await window.udDesktop.startUrbanDrawLogin();
+      if (res?.ok && res.account) {
+        setUrbanDrawAccount(res.account);
+        setImageTestFeedback(null);
+
+        const savedIsUrbanDraw =
+          savedGeminiOrigin === extractUrlOrigin(URBANDRAW_CLOUD_URL) ||
+          savedGeminiOrigin === "https://draw.jiyan.ink";
+        const hasSavedCustomThirdPartyKey =
+          Boolean(settingsForm.has_gemini_key || settingsForm.gemini_api_key_masked) &&
+          !savedIsUrbanDraw;
+
+        const nextProvider =
+          settingsForm.image_provider === "offline"
+            ? "auto"
+            : settingsForm.image_provider || "auto";
+
+        setSettingsForm((s) => ({
+          ...s,
+          image_provider: nextProvider,
+          gemini_base_url: URBANDRAW_CLOUD_URL,
+        }));
+
+        if (!hasSavedCustomThirdPartyKey) {
+          await apiPut("/api/v1/system/settings", {
+            image_provider: nextProvider,
+            gemini_base_url: URBANDRAW_CLOUD_URL,
+            gemini_image_model:
+              settingsForm.gemini_image_model || "gemini-nano-banana-3",
+          });
+          setSavedGeminiOrigin(extractUrlOrigin(URBANDRAW_CLOUD_URL));
+          await Promise.all([refreshSystemHud(), refreshUrbanDrawState()]);
+          setUrbanDrawFeedback({
+            tone: "ok",
+            text: "UrbanDraw 桌面端授权成功，已自动启用 draw.239020.xyz 云端生图接口。",
+          });
+        } else {
+          await Promise.all([refreshSystemHud(), refreshUrbanDrawState()]);
+          setUrbanDrawFeedback({
+            tone: "ok",
+            text: "UrbanDraw 授权成功。已预填 draw.239020.xyz（未覆盖您保存的自定义第三方密钥），如需切换请点击下方「保存配置」。",
+          });
+        }
+      } else if (res?.canceled) {
+        setUrbanDrawFeedback({
+          tone: "info",
+          text: res.error || "已取消浏览器授权。",
+        });
+      } else {
+        setUrbanDrawFeedback({
+          tone: "err",
+          text: res?.error || "UrbanDraw 浏览器授权未完成，请重试。",
+        });
+      }
+    } catch (err: any) {
+      setUrbanDrawFeedback({
+        tone: "err",
+        text: `授权失败：${err?.message || String(err)}`,
+      });
+    } finally {
+      setUrbanDrawLoggingIn(false);
+    }
+  };
+
+  const handleCancelUrbanDrawLogin = async () => {
+    try {
+      await window.udDesktop?.cancelUrbanDrawLogin?.();
+    } catch {
+      // ignore
+    } finally {
+      setUrbanDrawLoggingIn(false);
+      setUrbanDrawFeedback({ tone: "info", text: "已取消等待浏览器授权。" });
+    }
+  };
+
+  const handleDisconnectUrbanDraw = async () => {
+    if (urbanDrawDisconnecting) return;
+    setUrbanDrawDisconnecting(true);
+    setUrbanDrawFeedback(null);
+    try {
+      const res = window.udDesktop?.disconnectUrbanDraw
+        ? await window.udDesktop.disconnectUrbanDraw()
+        : (await deleteUrbanDrawSession(), { ok: true, remoteRevoked: true as boolean, warning: undefined as string | undefined });
+      setUrbanDrawAccount({
+        connected: false,
+        device_id: "",
+        device_name: "",
+        email_masked: "",
+        username: "",
+        expires_at: "",
+        api_base_url: URBANDRAW_CLOUD_URL,
+        web_base_url: "https://draw.jiyan.ink",
+      });
+      await Promise.all([refreshSystemHud(), refreshUrbanDrawState()]);
+      if (res?.warning) {
+        setUrbanDrawFeedback({ tone: "warn", text: res.warning });
+      } else {
+        setUrbanDrawFeedback({ tone: "info", text: "已断开 UrbanDraw 桌面端设备连接。" });
+      }
+    } catch (err: any) {
+      setUrbanDrawFeedback({
+        tone: "err",
+        text: `断开连接失败：${err?.message || String(err)}`,
+      });
+    } finally {
+      setUrbanDrawDisconnecting(false);
+    }
+  };
   const handleTestImageConnection = async () => {
     const providerMode = settingsForm.image_provider || "auto";
     if (
@@ -317,7 +491,7 @@ export function SettingsSheet() {
         gemini_base_url:
           settingsForm.gemini_base_url?.trim() || OFFICIAL_GOOGLE_GEMINI_URL,
         gemini_image_model:
-          settingsForm.gemini_image_model || "gemini-nano-banana-2.1",
+          settingsForm.gemini_image_model || "gemini-nano-banana-3",
         sd_url: settingsForm.sd_api_url || "http://127.0.0.1:7860",
       });
       const rawBalance =
@@ -365,7 +539,7 @@ export function SettingsSheet() {
         gemini_base_url:
           settingsForm.gemini_base_url?.trim() || OFFICIAL_GOOGLE_GEMINI_URL,
         gemini_image_model:
-          settingsForm.gemini_image_model || "gemini-nano-banana-2.1",
+          settingsForm.gemini_image_model || "gemini-nano-banana-3",
         sd_url: settingsForm.sd_api_url,
         sd_api_url: settingsForm.sd_api_url,
       };
@@ -386,7 +560,7 @@ export function SettingsSheet() {
       payload.course_name =
         settingsForm.course_name || "城市更新与城市设计课程作业";
       const saved = await apiPut<any>("/api/v1/system/settings", payload);
-      await refreshSystemHud();
+      await Promise.all([refreshSystemHud(), refreshUrbanDrawState()]);
       const persistedGeminiUrl =
         saved?.gemini_base_url ||
         settingsForm.gemini_base_url?.trim() ||
@@ -870,10 +1044,133 @@ export function SettingsSheet() {
                 settingsForm.image_provider === "gemini" ||
                 !settingsForm.image_provider) && (
                 <>
+                  {/* UrbanDraw One-Click Browser PKCE Auth Card */}
+                  <div
+                    data-testid="urbandraw-device-auth-card"
+                    className="rounded-[12px] border border-[var(--separator)] bg-[var(--surface-secondary)]/55 p-3 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--label-primary)]">
+                          <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+                          <span>UrbanDraw 云端账号（免粘贴密钥）</span>
+                        </div>
+                        {effectiveUrbanDrawConnected ? (
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--label-secondary)]">
+                            <span
+                              className="inline-flex items-center gap-1 font-medium"
+                              style={{ color: "var(--status-ok)" }}
+                            >
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              <span>{connectedEmailDisplay}</span>
+                            </span>
+                            {connectedDeviceDisplay && (
+                              <span className="text-[11px] text-[var(--label-tertiary)]">
+                                · 设备 {connectedDeviceDisplay}
+                              </span>
+                            )}
+                            {urbanDrawWallet?.available && urbanDrawWallet.balance_yuan != null && (
+                              <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-medium text-[var(--label-primary)] ud-tabular">
+                                余额 ¥{Number(urbanDrawWallet.balance_yuan).toFixed(2)}
+                              </span>
+                            )}
+                          </div>
+                        ) : (
+                          <p className="mt-0.5 text-[11px] text-[var(--label-secondary)]">
+                            通过浏览器安全授权设备令牌（系统级加密存储，随时可断开撤销）。
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {effectiveUrbanDrawConnected ? (
+                          <>
+                            <AppleButton
+                              variant="tinted"
+                              size="sm"
+                              onClick={() => openUrbanDrawRecharge()}
+                            >
+                              <Wallet className="h-3.5 w-3.5" />
+                              <span>充值</span>
+                            </AppleButton>
+                            <AppleButton
+                              variant="bordered"
+                              size="sm"
+                              data-testid="urbandraw-disconnect-btn"
+                              disabled={urbanDrawDisconnecting}
+                              onClick={() => void handleDisconnectUrbanDraw()}
+                            >
+                              {urbanDrawDisconnecting ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <LogOut className="h-3.5 w-3.5" />
+                              )}
+                              <span>断开连接</span>
+                            </AppleButton>
+                          </>
+                        ) : urbanDrawLoggingIn ? (
+                          <AppleButton
+                            variant="bordered"
+                            size="sm"
+                            data-testid="urbandraw-cancel-login-btn"
+                            onClick={() => void handleCancelUrbanDrawLogin()}
+                          >
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            <span>取消授权等待</span>
+                          </AppleButton>
+                        ) : (
+                          <AppleButton
+                            variant="prominent"
+                            size="sm"
+                            data-testid="urbandraw-one-click-login-btn"
+                            onClick={() => void handleUrbanDrawOneClickLogin()}
+                          >
+                            <LogIn className="h-3.5 w-3.5" />
+                            <span>一键登录 UrbanDraw（浏览器授权）</span>
+                          </AppleButton>
+                        )}
+                      </div>
+                    </div>
+
+                    {urbanDrawFeedback && (
+                      <div
+                        data-testid="urbandraw-auth-feedback"
+                        className="rounded-[8px] border px-2.5 py-1.5 text-[11.5px] leading-[1.5]"
+                        style={
+                          urbanDrawFeedback.tone === "ok"
+                            ? {
+                                background: "var(--status-ok-tint)",
+                                borderColor: "rgba(36, 138, 61, 0.22)",
+                                color: "var(--status-ok)",
+                              }
+                            : urbanDrawFeedback.tone === "warn"
+                              ? {
+                                  background: "var(--status-warn-tint)",
+                                  borderColor: "rgba(178, 80, 0, 0.22)",
+                                  color: "var(--status-warn)",
+                                }
+                              : urbanDrawFeedback.tone === "err"
+                                ? {
+                                    background: "var(--status-err-tint)",
+                                    borderColor: "rgba(215, 0, 21, 0.22)",
+                                    color: "var(--status-err)",
+                                  }
+                                : {
+                                    background: "var(--accent-tint)",
+                                    borderColor: "rgba(0, 113, 227, 0.2)",
+                                    color: "var(--accent)",
+                                  }
+                        }
+                      >
+                        {urbanDrawFeedback.text}
+                      </div>
+                    )}
+                  </div>
+
                   <div>
                     <div className="mb-1 flex flex-wrap items-center justify-between gap-1">
                       <label className="block text-[11.5px] font-medium text-[var(--label-secondary)]">
-                        生图 API 密钥
+                        生图 API 密钥（手动配置 / 兼容模式）
                         {settingsForm.gemini_api_key_masked && (
                           <span
                             className="ml-1.5 font-normal"
@@ -1015,7 +1312,7 @@ export function SettingsSheet() {
                       data-testid="settings-gemini-model"
                       value={
                         settingsForm.gemini_image_model ||
-                        "gemini-nano-banana-2.1"
+                        "gemini-nano-banana-3"
                       }
                       onChange={(e) =>
                         setSettingsForm((s) => ({
@@ -1026,16 +1323,10 @@ export function SettingsSheet() {
                       className="apple-field w-full"
                     >
                       <option value="gemini-nano-banana-3">
-                        Nano Banana 3（旗舰：1K–8K / 蒙版 / 透明 / SVG / 拆层）
-                      </option>
-                      <option value="gemini-nano-banana-2.1">
-                        Nano Banana 2.1（均衡主力：1K–4K）
-                      </option>
-                      <option value="gemini-3-pro-image">
-                        Nano Banana Pro（推理精绘：1K–4K）
+                        Nano Banana 3（默认旗舰：1K–8K / 蒙版 / 透明 / SVG / 拆层）
                       </option>
                       <option value="gemini-3.1-flash-lite-image">
-                        Nano Banana 2 Lite（极速 1K）
+                        Nano Banana 2 Lite（极速 1K 草图）
                       </option>
                     </select>
                   </div>

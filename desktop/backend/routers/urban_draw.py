@@ -1,0 +1,686 @@
+"""FastAPI Router for UrbanDraw Desktop Account Session, Wallet & Alipay Recharge Proxy.
+
+Prefix: `/api/urban-draw` (mounted behind `verify_session_token` in `desktop/backend/main.py`).
+
+Security invariants:
+- The revocable least-privilege device token (`ud_dev_...`) is held strictly in memory
+  (`_DEVICE_SESSION`) and NEVER written to `user_settings.json`, environment variables,
+  logs, or HTTP responses.
+- `get_active_urban_draw_device_token(target_base_url)` returns the device token ONLY
+  when `is_urban_draw_relay(target_base_url)` is True, preventing credential leakage to
+  Google or third-party proxy hosts.
+- All outbound HTTP requests target `https://draw.jiyan.ink` with `follow_redirects=False`
+  and a 10s timeout.
+- Returned Alipay checkout URLs (`pay_url`) are strictly validated against
+  `https://openapi.alipay.com/`.
+- Order polling coalesces concurrent in-flight polls per `(account, session_epoch, order_no)`
+  and strictly isolates orders across account disconnect / switch.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+import hashlib
+import logging
+import re
+import threading
+from typing import Any
+from urllib.parse import urlsplit
+import uuid
+
+from fastapi import APIRouter, Header, HTTPException
+from fastapi.responses import JSONResponse
+import httpx
+from pydantic import BaseModel, ConfigDict, Field
+
+from src.config.user_settings import DEFAULT_SETTINGS, get_effective_setting
+from src.engines.gemini_image_engine import (
+    get_configured_gemini_api_key,
+    is_urban_draw_relay,
+    register_urban_draw_device_token_provider,
+)
+
+logger = logging.getLogger("ultimateDESIGN.backend.urban_draw")
+
+router = APIRouter(prefix="/api/urban-draw", tags=["urban-draw"])
+
+TRUSTED_WEB_ORIGIN = "https://draw.jiyan.ink"
+TRUSTED_API_ORIGIN = "https://draw.239020.xyz"
+TRUSTED_ALIPAY_HOST = "openapi.alipay.com"
+DEFAULT_MERCHANT_NAME = "官方认证收款商户"
+UPSTREAM_TIMEOUT_SEC = 10.0
+
+_ORDER_NO_RE = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
+_SECRET_FIELD_NAMES = frozenset({"device_token", "access_token", "api_key", "token", "secret"})
+_MAX_TRACKED_ORDERS = 500
+
+_SESSION_LOCK = threading.RLock()
+_DEVICE_SESSION: dict[str, Any] | None = None
+_SESSION_EPOCH: int = 0
+_ORDER_OWNERS: OrderedDict[str, tuple[str, int]] = OrderedDict()
+
+_POLL_LOCK = threading.Lock()
+
+
+class _InFlightPoll:
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.status_code: int = 0
+        self.payload: dict[str, Any] = {}
+        self.headers: dict[str, str] = {}
+        self.error_detail: str = ""
+        self.error_status: int = 0
+
+
+_IN_FLIGHT_POLLS: dict[tuple[str, int, str], _InFlightPoll] = {}
+
+
+def _sanitize_trusted_api_origin(raw_url: str | None) -> str:
+    cleaned = str(raw_url or "").strip()
+    if not cleaned:
+        return TRUSTED_API_ORIGIN
+    try:
+        parsed = urlsplit(cleaned)
+        host = (parsed.hostname or "").rstrip(".").lower()
+        if (
+            parsed.scheme.lower() == "https"
+            and host in ("draw.239020.xyz", "draw.jiyan.ink")
+            and not parsed.username
+            and not parsed.password
+            and parsed.port in (None, 443)
+        ):
+            return f"https://{host}"
+    except ValueError:
+        pass
+    return TRUSTED_API_ORIGIN
+
+
+def _sanitize_trusted_web_origin(raw_url: str | None) -> str:
+    cleaned = str(raw_url or "").strip()
+    if not cleaned:
+        return TRUSTED_WEB_ORIGIN
+    try:
+        parsed = urlsplit(cleaned)
+        host = (parsed.hostname or "").rstrip(".").lower()
+        if (
+            parsed.scheme.lower() == "https"
+            and host == "draw.jiyan.ink"
+            and not parsed.username
+            and not parsed.password
+            and parsed.port in (None, 443)
+        ):
+            return TRUSTED_WEB_ORIGIN
+    except ValueError:
+        pass
+    return TRUSTED_WEB_ORIGIN
+
+
+def is_trusted_alipay_checkout_url(raw_url: str | None) -> bool:
+    """Return True strictly for `https://openapi.alipay.com/...` without userinfo or non-443 port."""
+    if not isinstance(raw_url, str):
+        return False
+    cleaned = raw_url.strip()
+    if not cleaned.startswith("https://openapi.alipay.com/"):
+        return False
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if (parsed.hostname or "").rstrip(".").lower() != TRUSTED_ALIPAY_HOST:
+        return False
+    if parsed.username or parsed.password:
+        return False
+    if parsed.port not in (None, 443):
+        return False
+    return True
+
+
+def _strip_secret_fields(obj: Any) -> Any:
+    """Recursively strip any secret key fields or raw UrbanDraw token values from proxied payloads."""
+    if isinstance(obj, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in obj.items():
+            if str(k).lower() in _SECRET_FIELD_NAMES:
+                continue
+            if isinstance(v, str) and v.strip().startswith(("ud_live_", "ud_dev_")):
+                continue
+            cleaned[k] = _strip_secret_fields(v)
+        return cleaned
+    if isinstance(obj, list):
+        return [_strip_secret_fields(item) for item in obj]
+    return obj
+
+
+def _mask_session_metadata(session: dict[str, Any] | None) -> dict[str, Any]:
+    if not session or not session.get("device_token"):
+        return {
+            "connected": False,
+            "device_id": "",
+            "device_name": "",
+            "email_masked": "",
+            "username": "",
+            "expires_at": "",
+            "api_base_url": TRUSTED_API_ORIGIN,
+            "web_base_url": TRUSTED_WEB_ORIGIN,
+        }
+    return {
+        "connected": True,
+        "device_id": str(session.get("device_id") or ""),
+        "device_name": str(session.get("device_name") or ""),
+        "email_masked": str(session.get("email_masked") or ""),
+        "username": str(session.get("username") or ""),
+        "expires_at": str(session.get("expires_at") or ""),
+        "api_base_url": _sanitize_trusted_api_origin(session.get("api_base_url")),
+        "web_base_url": _sanitize_trusted_web_origin(session.get("web_base_url")),
+    }
+
+
+def _token_fingerprint(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+
+def _resolve_active_auth() -> tuple[str, str, str, int, dict[str, Any]]:
+    """Return `(token, auth_mode, account_key, session_epoch, session_meta)` for UrbanDraw web API."""
+    with _SESSION_LOCK:
+        epoch = _SESSION_EPOCH
+        if _DEVICE_SESSION and _DEVICE_SESSION.get("device_token"):
+            tok = str(_DEVICE_SESSION["device_token"]).strip()
+            did = str(_DEVICE_SESSION.get("device_id") or "")
+            acct_key = f"dev:{did}:{_token_fingerprint(tok)}"
+            return tok, "device", acct_key, epoch, _mask_session_metadata(_DEVICE_SESSION)
+
+    base_url = str(
+        get_effective_setting("GEMINI_API_BASE_URL", DEFAULT_SETTINGS["GEMINI_API_BASE_URL"])
+        or DEFAULT_SETTINGS["GEMINI_API_BASE_URL"]
+    ).strip()
+    manual_key = get_configured_gemini_api_key()
+    if manual_key and manual_key.startswith(("ud_live_", "ud_dev_")) and is_urban_draw_relay(base_url, manual_key):
+        acct_key = f"key:{_token_fingerprint(manual_key)}"
+        return manual_key, "manual_key", acct_key, epoch, _mask_session_metadata(None)
+
+    return "", "", "", epoch, _mask_session_metadata(None)
+
+
+def _record_order_owner(order_no: str, account_key: str, session_epoch: int) -> None:
+    if not order_no:
+        return
+    with _SESSION_LOCK:
+        _ORDER_OWNERS[order_no] = (account_key, session_epoch)
+        _ORDER_OWNERS.move_to_end(order_no)
+        while len(_ORDER_OWNERS) > _MAX_TRACKED_ORDERS:
+            _ORDER_OWNERS.popitem(last=False)
+
+
+def get_active_urban_draw_device_token(target_base_url: str) -> str:
+    """Return the active in-memory device token ONLY when `target_base_url` is an UrbanDraw relay host."""
+    if not is_urban_draw_relay(target_base_url):
+        return ""
+    with _SESSION_LOCK:
+        if not _DEVICE_SESSION:
+            return ""
+        return str(_DEVICE_SESSION.get("device_token") or "").strip()
+
+
+def clear_urban_draw_session(*, reset_orders: bool = False) -> None:
+    """Clear the in-memory device session and bump session epoch."""
+    global _DEVICE_SESSION, _SESSION_EPOCH
+    with _SESSION_LOCK:
+        _DEVICE_SESSION = None
+        _SESSION_EPOCH += 1
+        if reset_orders:
+            _ORDER_OWNERS.clear()
+
+
+# Register our host-scoped device token provider with the Gemini image/video engines
+register_urban_draw_device_token_provider(get_active_urban_draw_device_token)
+
+
+def _upstream_request(
+    method: str,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    json_body: dict[str, Any] | None = None,
+    timeout: float = UPSTREAM_TIMEOUT_SEC,
+) -> httpx.Response:
+    """Send a strict no-redirect request to the trusted UrbanDraw web origin."""
+    clean_path = path if path.startswith("/") else f"/{path}"
+    url = f"{TRUSTED_WEB_ORIGIN}{clean_path}"
+    req_headers = {"Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    return httpx.request(
+        method,
+        url,
+        headers=req_headers,
+        json=json_body,
+        follow_redirects=False,
+        timeout=timeout,
+    )
+
+
+def _parse_json_dict(resp: httpx.Response) -> dict[str, Any]:
+    try:
+        parsed = resp.json()
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    return {}
+
+
+def _extract_error_message(resp: httpx.Response, fallback: str) -> str:
+    body = _parse_json_dict(resp)
+    err = body.get("error")
+    if isinstance(err, dict) and err.get("message"):
+        return str(err["message"])
+    if isinstance(err, str) and err.strip():
+        return err.strip()
+    for key in ("detail", "message"):
+        if body.get(key):
+            return str(body[key])
+    return fallback
+
+
+def _is_relay_active_in_settings() -> bool:
+    base_url = str(
+        get_effective_setting("GEMINI_API_BASE_URL", DEFAULT_SETTINGS["GEMINI_API_BASE_URL"])
+        or DEFAULT_SETTINGS["GEMINI_API_BASE_URL"]
+    ).strip()
+    manual_key = get_configured_gemini_api_key()
+    return is_urban_draw_relay(base_url, manual_key)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Request Schemas
+# ═══════════════════════════════════════════════════════════════════
+
+
+class UrbanDrawSessionPayload(BaseModel):
+    device_token: str = Field(..., min_length=4, max_length=512)
+    device_id: str = Field(default="", max_length=128)
+    device_name: str = Field(default="", max_length=128)
+    email_masked: str = Field(default="", max_length=256)
+    username: str = Field(default="", max_length=128)
+    expires_at: str = Field(default="", max_length=128)
+    api_base_url: str = Field(default=TRUSTED_API_ORIGIN, max_length=256)
+    web_base_url: str = Field(default=TRUSTED_WEB_ORIGIN, max_length=256)
+
+
+class CreateUrbanDrawOrderRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    product_id: str | None = Field(default=None, max_length=128)
+    amount_yuan: float | str | None = Field(default=None)
+    custom_amount_yuan: float | str | None = Field(default=None)
+    channel: str | None = Field(default=None, max_length=64)
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Session Endpoints
+# ═══════════════════════════════════════════════════════════════════
+
+
+@router.post("/session")
+def post_urban_draw_session(payload: UrbanDrawSessionPayload) -> dict[str, Any]:
+    """Store the Electron-decrypted device session strictly in memory (never written to disk)."""
+    global _DEVICE_SESSION, _SESSION_EPOCH
+
+    clean_token = payload.device_token.strip()
+    if not clean_token:
+        raise HTTPException(status_code=400, detail="设备令牌不能为空")
+
+    record = {
+        "device_token": clean_token,
+        "device_id": payload.device_id.strip(),
+        "device_name": payload.device_name.strip(),
+        "email_masked": payload.email_masked.strip(),
+        "username": payload.username.strip(),
+        "expires_at": payload.expires_at.strip(),
+        "api_base_url": _sanitize_trusted_api_origin(payload.api_base_url),
+        "web_base_url": _sanitize_trusted_web_origin(payload.web_base_url),
+    }
+
+    with _SESSION_LOCK:
+        _DEVICE_SESSION = record
+        _SESSION_EPOCH += 1
+        meta = _mask_session_metadata(_DEVICE_SESSION)
+
+    return meta
+
+
+@router.get("/session")
+def get_urban_draw_session() -> dict[str, Any]:
+    """Return safe masked metadata for the currently synced UrbanDraw device session."""
+    with _SESSION_LOCK:
+        return _mask_session_metadata(_DEVICE_SESSION)
+
+
+@router.delete("/session")
+def delete_urban_draw_session() -> dict[str, Any]:
+    """Clear the active in-memory UrbanDraw device session."""
+    clear_urban_draw_session()
+    return {"status": "ok", "connected": False}
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Wallet & Payment Proxy Endpoints
+# ═══════════════════════════════════════════════════════════════════
+
+
+@router.get("/wallet")
+def get_urban_draw_wallet() -> dict[str, Any]:
+    """Fetch UrbanDraw wallet summary using active device session or relay `ud_live_` key."""
+    token, auth_mode, _, _, session_meta = _resolve_active_auth()
+    relay_active = _is_relay_active_in_settings()
+
+    if not token:
+        return {
+            "connected": False,
+            "available": False,
+            "relay_active": relay_active,
+            "auth_mode": "",
+            "email_masked": "",
+            "username": "",
+            "balance_micro": None,
+            "balance_yuan": None,
+            "alipay_ready": False,
+            "site_name": "UrbanDraw",
+            "credit_unit": "CNY",
+            "merchant_name": DEFAULT_MERCHANT_NAME,
+        }
+
+    try:
+        resp = _upstream_request(
+            "GET",
+            "/api/wallet/summary",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=UPSTREAM_TIMEOUT_SEC,
+        )
+    except httpx.HTTPError:
+        return {
+            "connected": True,
+            "available": False,
+            "relay_active": relay_active,
+            "auth_mode": auth_mode,
+            "email_masked": session_meta.get("email_masked", ""),
+            "username": session_meta.get("username", ""),
+            "balance_micro": None,
+            "balance_yuan": None,
+            "alipay_ready": False,
+            "site_name": "UrbanDraw",
+            "credit_unit": "CNY",
+            "merchant_name": DEFAULT_MERCHANT_NAME,
+        }
+
+    if resp.status_code in (401, 403):
+        return {
+            "connected": False,
+            "available": False,
+            "auth_expired": True,
+            "relay_active": relay_active,
+            "auth_mode": auth_mode,
+            "email_masked": session_meta.get("email_masked", ""),
+            "username": session_meta.get("username", ""),
+            "balance_micro": None,
+            "balance_yuan": None,
+            "alipay_ready": False,
+            "site_name": "UrbanDraw",
+            "credit_unit": "CNY",
+            "merchant_name": DEFAULT_MERCHANT_NAME,
+        }
+
+    if resp.status_code != 200:
+        return {
+            "connected": True,
+            "available": False,
+            "relay_active": relay_active,
+            "auth_mode": auth_mode,
+            "email_masked": session_meta.get("email_masked", ""),
+            "username": session_meta.get("username", ""),
+            "balance_micro": None,
+            "balance_yuan": None,
+            "alipay_ready": False,
+            "site_name": "UrbanDraw",
+            "credit_unit": "CNY",
+            "merchant_name": DEFAULT_MERCHANT_NAME,
+        }
+
+    raw_data = _strip_secret_fields(_parse_json_dict(resp))
+    if not raw_data:
+        return {
+            "connected": True,
+            "available": False,
+            "relay_active": relay_active,
+            "auth_mode": auth_mode,
+            "email_masked": session_meta.get("email_masked", ""),
+            "username": session_meta.get("username", ""),
+            "balance_micro": None,
+            "balance_yuan": None,
+            "alipay_ready": False,
+            "site_name": "UrbanDraw",
+            "credit_unit": "CNY",
+            "merchant_name": DEFAULT_MERCHANT_NAME,
+        }
+
+    raw_micro = raw_data.get("balance_micro")
+    balance_micro: int | None = None
+    if raw_micro is not None:
+        try:
+            balance_micro = int(raw_micro)
+        except (TypeError, ValueError):
+            balance_micro = None
+
+    raw_yuan = raw_data.get("balance_yuan")
+    balance_yuan: str | None = None
+    if raw_yuan is not None and str(raw_yuan).strip() != "":
+        balance_yuan = str(raw_yuan).strip()
+    elif balance_micro is not None:
+        balance_yuan = f"{balance_micro / 1_000_000:.2f}"
+
+    if balance_micro is None and balance_yuan is None:
+        return {
+            "connected": True,
+            "available": False,
+            "relay_active": relay_active,
+            "auth_mode": auth_mode,
+            "email_masked": str(raw_data.get("email_masked") or session_meta.get("email_masked") or ""),
+            "username": str(raw_data.get("username") or session_meta.get("username") or ""),
+            "balance_micro": None,
+            "balance_yuan": None,
+            "alipay_ready": bool(raw_data.get("alipay_ready", False)),
+            "site_name": str(raw_data.get("site_name") or "UrbanDraw"),
+            "credit_unit": str(raw_data.get("credit_unit") or "CNY"),
+            "merchant_name": str(raw_data.get("merchant_name") or DEFAULT_MERCHANT_NAME),
+        }
+
+    return {
+        "connected": True,
+        "available": True,
+        "relay_active": relay_active,
+        "auth_mode": auth_mode,
+        "email_masked": str(raw_data.get("email_masked") or session_meta.get("email_masked") or ""),
+        "username": str(raw_data.get("username") or session_meta.get("username") or ""),
+        "balance_micro": balance_micro,
+        "balance_yuan": balance_yuan,
+        "alipay_ready": bool(raw_data.get("alipay_ready", True)),
+        "site_name": str(raw_data.get("site_name") or "UrbanDraw"),
+        "credit_unit": str(raw_data.get("credit_unit") or "CNY"),
+        "merchant_name": str(raw_data.get("merchant_name") or DEFAULT_MERCHANT_NAME),
+    }
+
+
+@router.get("/products")
+def get_urban_draw_products() -> dict[str, Any]:
+    """Proxy recharge product catalog from UrbanDraw without following redirects."""
+    token, _, _, _, _ = _resolve_active_auth()
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    try:
+        resp = _upstream_request("GET", "/api/payment/products", headers=headers, timeout=UPSTREAM_TIMEOUT_SEC)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="无法连接 UrbanDraw 获取充值档位，请稍后重试") from exc
+
+    if 300 <= resp.status_code < 400:
+        raise HTTPException(status_code=502, detail="充值档位接口返回了非预期重定向")
+    if resp.status_code >= 400:
+        raise HTTPException(
+            status_code=502 if resp.status_code >= 500 else resp.status_code,
+            detail=_extract_error_message(resp, "获取充值档位失败"),
+        )
+    data = _strip_secret_fields(_parse_json_dict(resp))
+    if not data:
+        raise HTTPException(status_code=502, detail="充值档位接口返回格式异常")
+    data.setdefault("merchant_name", DEFAULT_MERCHANT_NAME)
+    data.setdefault("site_name", "UrbanDraw")
+    return data
+
+
+@router.post("/orders")
+def post_urban_draw_order(
+    req: CreateUrbanDrawOrderRequest,
+    idempotency_key_header: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict[str, Any]:
+    """Create a recharge order on UrbanDraw with Idempotency-Key and strict Alipay URL check."""
+    token, _, account_key, session_epoch, _ = _resolve_active_auth()
+    if not token:
+        raise HTTPException(status_code=401, detail="尚未连接 UrbanDraw 账号，请先完成登录")
+
+    idem_key = (idempotency_key_header or req.idempotency_key or "").strip() or f"ud_ord_{uuid.uuid4().hex}"
+    body_payload = req.model_dump(exclude_none=True, exclude={"idempotency_key"})
+    if not body_payload:
+        raise HTTPException(status_code=422, detail="请指定充值档位或充值金额")
+
+    try:
+        resp = _upstream_request(
+            "POST",
+            "/api/payment/create-order",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Idempotency-Key": idem_key,
+                "Content-Type": "application/json",
+            },
+            json_body=body_payload,
+            timeout=UPSTREAM_TIMEOUT_SEC,
+        )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="无法连接 UrbanDraw 创建充值订单，请稍后重试") from exc
+
+    if 300 <= resp.status_code < 400:
+        raise HTTPException(status_code=502, detail="创建订单接口返回了非预期重定向")
+    if resp.status_code == 429:
+        retry_after = str(resp.headers.get("Retry-After") or "5").strip() or "5"
+        return JSONResponse(
+            status_code=429,
+            content={"detail": _extract_error_message(resp, "下单过于频繁，请稍后再试")},
+            headers={"Retry-After": retry_after},
+        )
+    if resp.status_code >= 400:
+        raise HTTPException(
+            status_code=502 if resp.status_code >= 500 else resp.status_code,
+            detail=_extract_error_message(resp, "创建充值订单失败"),
+        )
+
+    data = _strip_secret_fields(_parse_json_dict(resp))
+    if not data:
+        raise HTTPException(status_code=502, detail="创建订单响应格式异常")
+
+    pay_url = str(data.get("pay_url") or data.get("checkout_url") or "").strip()
+    if pay_url and not is_trusted_alipay_checkout_url(pay_url):
+        logger.warning("Rejected untrusted checkout URL returned by order creation")
+        raise HTTPException(
+            status_code=502,
+            detail="上游返回了不受信任的支付链接，仅允许支付宝官方收银台 (https://openapi.alipay.com/)",
+        )
+    if pay_url:
+        data["pay_url"] = pay_url
+
+    order_no = str(data.get("order_no") or data.get("out_trade_no") or "").strip()
+    if order_no:
+        data["order_no"] = order_no
+        _record_order_owner(order_no, account_key, session_epoch)
+
+    data.setdefault("merchant_name", DEFAULT_MERCHANT_NAME)
+    return data
+
+
+@router.get("/orders/{order_no}")
+def get_urban_draw_order_status(order_no: str):
+    """Poll UrbanDraw order status with in-flight coalescing, 429 Retry-After forwarding, and account isolation."""
+    clean_order_no = (order_no or "").strip()
+    if not _ORDER_NO_RE.match(clean_order_no):
+        raise HTTPException(status_code=400, detail="无效的订单号格式")
+
+    token, _, account_key, session_epoch, _ = _resolve_active_auth()
+    if not token:
+        raise HTTPException(status_code=401, detail="尚未连接 UrbanDraw 账号")
+
+    with _SESSION_LOCK:
+        owner = _ORDER_OWNERS.get(clean_order_no)
+    if owner is not None and owner != (account_key, session_epoch):
+        raise HTTPException(status_code=404, detail="订单不存在或不属于当前登录账号")
+
+    poll_key = (account_key, session_epoch, clean_order_no)
+    is_leader = False
+    with _POLL_LOCK:
+        flight = _IN_FLIGHT_POLLS.get(poll_key)
+        if flight is None:
+            flight = _InFlightPoll()
+            _IN_FLIGHT_POLLS[poll_key] = flight
+            is_leader = True
+
+    if is_leader:
+        try:
+            resp = _upstream_request(
+                "GET",
+                f"/api/payment/order-status/{clean_order_no}",
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=UPSTREAM_TIMEOUT_SEC,
+            )
+            flight.status_code = resp.status_code
+            flight.payload = _strip_secret_fields(_parse_json_dict(resp))
+            retry_after = resp.headers.get("Retry-After")
+            if retry_after:
+                flight.headers["Retry-After"] = str(retry_after).strip()
+            if 300 <= resp.status_code < 400:
+                flight.error_status = 502
+                flight.error_detail = "订单状态接口返回了非预期重定向"
+            elif resp.status_code >= 400 and resp.status_code != 429:
+                flight.error_status = 502 if resp.status_code >= 500 else resp.status_code
+                flight.error_detail = _extract_error_message(resp, "查询订单状态失败")
+        except httpx.HTTPError:
+            flight.error_status = 502
+            flight.error_detail = "无法连接 UrbanDraw 查询订单状态，请稍后重试"
+        finally:
+            with _POLL_LOCK:
+                if _IN_FLIGHT_POLLS.get(poll_key) is flight:
+                    _IN_FLIGHT_POLLS.pop(poll_key, None)
+            flight.event.set()
+    else:
+        finished = flight.event.wait(timeout=UPSTREAM_TIMEOUT_SEC + 2.0)
+        if not finished:
+            raise HTTPException(status_code=504, detail="查询订单状态超时，请稍后重试")
+
+    # Verify account has not disconnected or switched while the poll was in flight
+    cur_token, _, cur_account_key, cur_epoch, _ = _resolve_active_auth()
+    if not cur_token or (cur_account_key, cur_epoch) != (account_key, session_epoch):
+        raise HTTPException(status_code=401, detail="UrbanDraw 登录状态已变更，请重新查询")
+
+    if flight.status_code == 429:
+        retry_after = flight.headers.get("Retry-After") or "5"
+        content = dict(flight.payload) if flight.payload else {"detail": "查询过于频繁，请稍后重试"}
+        content.setdefault("retry_after", retry_after)
+        return JSONResponse(
+            status_code=429,
+            content=content,
+            headers={"Retry-After": retry_after},
+        )
+
+    if flight.error_status:
+        raise HTTPException(status_code=flight.error_status, detail=flight.error_detail)
+
+    result = dict(flight.payload)
+    result.setdefault("order_no", clean_order_no)
+    return result

@@ -33,6 +33,7 @@ from pydantic import BaseModel, Field
 
 from desktop.backend.job_manager import JobContext, get_job_manager
 from desktop.backend.routers.detail_aigc import _build_before_after_payload
+from desktop.backend.routers.urban_draw import get_active_urban_draw_device_token
 from src.config import ROOT_DIR
 from src.config.paths import get_writable_output_dir
 from src.config.user_settings import DEFAULT_SETTINGS, get_effective_setting
@@ -51,6 +52,7 @@ from src.engines.gemini_image_engine import (
     get_configured_gemini_api_key,
     get_gemini_model_spec,
     is_gemini_image_configured,
+    is_urban_draw_relay,
     normalize_gemini_root_url,
     resolve_gemini_image_model,
 )
@@ -279,22 +281,32 @@ class SendToStage10Request(BaseModel):
 # ═══════════════════════════════════════════════════════════════════
 
 
-@router.get("/catalog")
-def get_nano_banana_catalog() -> dict[str, Any]:
-    """Return official Nano Banana 3 & Omni 1.2 Flash catalog, pricing, and connection state."""
+def _resolve_studio_gemini_credentials() -> tuple[str, str]:
+    """Resolve `(base_url, effective_api_key)` attaching UrbanDraw device token ONLY on relay hosts."""
     base_url = str(
         get_effective_setting("GEMINI_API_BASE_URL", DEFAULT_SETTINGS["GEMINI_API_BASE_URL"])
         or DEFAULT_SETTINGS["GEMINI_API_BASE_URL"]
     ).strip()
+    if is_urban_draw_relay(base_url):
+        dev_token = get_active_urban_draw_device_token(base_url)
+        if dev_token:
+            return base_url, dev_token
+    return base_url, get_configured_gemini_api_key()
+
+
+@router.get("/catalog")
+def get_nano_banana_catalog() -> dict[str, Any]:
+    """Return official Nano Banana 3 & Omni 1.2 Flash catalog, pricing, and connection state."""
+    base_url, effective_key = _resolve_studio_gemini_credentials()
     root_url = normalize_gemini_root_url(base_url)
-    is_relay = "draw.239020.xyz" in root_url.lower()
+    is_relay = is_urban_draw_relay(root_url, effective_key)
     configured_model = resolve_gemini_image_model(
         get_effective_setting("GEMINI_IMAGE_MODEL", DEFAULT_SETTINGS["GEMINI_IMAGE_MODEL"])
     )
     has_llm = bool(
         str(os.environ.get("DEEPSEEK_API_KEY", "") or get_effective_setting("DEEPSEEK_API_KEY", "") or "").strip()
     )
-    configured = is_gemini_image_configured()
+    configured = bool(effective_key)
 
     image_models_payload = []
     for item in GEMINI_IMAGE_MODELS:
@@ -328,7 +340,7 @@ def get_nano_banana_catalog() -> dict[str, Any]:
         "studio_default_model": STUDIO_DEFAULT_IMAGE_MODEL,
         "configured_default_model": configured_model,
         "usd_to_cny_ref": USD_TO_CNY_REF,
-        "translation_available": bool(has_llm or configured),
+        "translation_available": bool(has_llm or (configured and not is_relay)),
         "aspect_ratios": list(SUPPORTED_ASPECT_RATIOS_ORDERED),
         "image_models": image_models_payload,
         "video_model": {
@@ -518,8 +530,9 @@ def capture_site_base(req: CaptureSiteBaseRequest) -> dict[str, Any]:
 @router.post("/generate-image")
 def post_generate_image(req: GenerateImageRequest) -> dict[str, Any]:
     """Validate and dispatch an async Nano Banana image generation / editing job."""
-    if not get_configured_gemini_api_key():
-        raise HTTPException(status_code=400, detail="尚未配置 Gemini API Key，请先在右上角设置中填写")
+    base_url, api_key = _resolve_studio_gemini_credentials()
+    if not api_key:
+        raise HTTPException(status_code=400, detail="尚未配置 Gemini API Key 或连接 UrbanDraw 账号，请先在右上角设置中配置")
 
     model_id = resolve_gemini_image_model(req.model or STUDIO_DEFAULT_IMAGE_MODEL)
     spec = get_gemini_model_spec(model_id)
@@ -569,6 +582,16 @@ def post_generate_image(req: GenerateImageRequest) -> dict[str, Any]:
     elif mode == "layer_decompose" and not req.prompt.strip() and not ref_files:
         raise HTTPException(status_code=422, detail="拆层模式需要画面描述或参考图")
 
+    if mode == "layer_decompose" and img_size == "8K":
+        cur_root = normalize_gemini_root_url(
+            get_effective_setting("GEMINI_API_BASE_URL", DEFAULT_SETTINGS["GEMINI_API_BASE_URL"])
+        )
+        if is_urban_draw_relay(cur_root, api_key):
+            raise HTTPException(
+                status_code=422,
+                detail="拆层导出在云端生图站最高支持 4K 分辨率（避免多图层超大图触发网关体积上限）",
+            )
+
     if req.session_id:
         _validate_session_id(req.session_id)
 
@@ -598,30 +621,27 @@ def post_generate_image(req: GenerateImageRequest) -> dict[str, Any]:
 
         ctx.check_cancelled()
         ctx.update(progress=32, message=f"正在生成 {img_size} 图像…")
-        engine = GeminiImageEngine(model=model_id)
-        try:
-            res = engine.generate(
-                sent_prompt,
-                reference_images=ref_files if ref_files else None,
-                generation_mode="photo_guided" if ref_files else "text_only",
-                aspect_ratio=req.aspect_ratio,
-                image_size=img_size,
-                previous_interaction_id=req.previous_interaction_id if mode != "svg_layering" else None,
-                verbatim_prompt=True,
-                strict_reference=False,
-                studio_mode=mode,
-                mask_image=mask_file,
-                background=req.background,
-                thinking_level=req.thinking_level,
-                enable_search_grounding=req.enable_search_grounding,
-                layer_count=req.layer_count,
-                preserve_alpha=(
-                    mode in ("transparent", "segment", "layer_decompose")
-                    or req.background == "transparent"
-                ),
-            )
-        except GeminiImageError as exc:
-            raise RuntimeError(str(exc)) from exc
+        engine = GeminiImageEngine(api_key=api_key, base_url=base_url, model=model_id)
+        res = engine.generate(
+            sent_prompt,
+            reference_images=ref_files if ref_files else None,
+            generation_mode="photo_guided" if ref_files else "text_only",
+            aspect_ratio=req.aspect_ratio,
+            image_size=img_size,
+            previous_interaction_id=req.previous_interaction_id if mode != "svg_layering" else None,
+            verbatim_prompt=True,
+            strict_reference=False,
+            studio_mode=mode,
+            mask_image=mask_file,
+            background=req.background,
+            thinking_level=req.thinking_level,
+            enable_search_grounding=req.enable_search_grounding,
+            layer_count=req.layer_count,
+            preserve_alpha=(
+                mode in ("transparent", "segment", "layer_decompose")
+                or req.background == "transparent"
+            ),
+        )
 
         ctx.check_cancelled()
         ctx.begin_commit()
@@ -700,8 +720,9 @@ def post_generate_image(req: GenerateImageRequest) -> dict[str, Any]:
 @router.post("/generate-video")
 def post_generate_video(req: GenerateVideoRequest) -> dict[str, Any]:
     """Validate and dispatch an async Gemini Omni 1.2 Flash video generation job."""
-    if not get_configured_gemini_api_key():
-        raise HTTPException(status_code=400, detail="尚未配置 Gemini API Key，请先在右上角设置中填写")
+    base_url, api_key = _resolve_studio_gemini_credentials()
+    if not api_key:
+        raise HTTPException(status_code=400, detail="尚未配置 Gemini API Key 或连接 UrbanDraw 账号，请先在右上角设置中配置")
 
     mode = req.mode if req.mode in SUPPORTED_VIDEO_MODES else "text_to_video"
     res = (req.resolution or "360p").lower()
@@ -749,24 +770,21 @@ def post_generate_video(req: GenerateVideoRequest) -> dict[str, Any]:
             was_translated = bool(tr["translated"])
 
         ctx.check_cancelled()
-        engine = GeminiVideoEngine(model=OMNI_VIDEO_MODEL)
-        try:
-            result = engine.generate(
-                sent_prompt,
-                video_out,
-                mode=mode,
-                resolution=res,
-                aspect_ratio=aspect,
-                duration_sec=req.duration_sec,
-                reference_images=ref_files if ref_files else None,
-                source_video_path=src_vid,
-                source_video_uri=safe_vid_uri,
-                previous_interaction_id=req.previous_interaction_id if mode in ("edit", "extend") else None,
-                on_progress=lambda p, msg: ctx.update(progress=p, message=msg),
-                check_cancelled=ctx.check_cancelled,
-            )
-        except GeminiVideoError as exc:
-            raise RuntimeError(str(exc)) from exc
+        engine = GeminiVideoEngine(api_key=api_key, base_url=base_url, model=OMNI_VIDEO_MODEL)
+        result = engine.generate(
+            sent_prompt,
+            video_out,
+            mode=mode,
+            resolution=res,
+            aspect_ratio=aspect,
+            duration_sec=req.duration_sec,
+            reference_images=ref_files if ref_files else None,
+            source_video_path=src_vid,
+            source_video_uri=safe_vid_uri,
+            previous_interaction_id=req.previous_interaction_id if mode in ("edit", "extend") else None,
+            on_progress=lambda p, msg: ctx.update(progress=p, message=msg),
+            check_cancelled=ctx.check_cancelled,
+        )
 
         ctx.check_cancelled()
         ctx.begin_commit()
