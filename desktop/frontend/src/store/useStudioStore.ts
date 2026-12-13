@@ -1,15 +1,18 @@
 import { create } from "zustand";
 import { apiDelete, apiGet, apiPost, apiPut } from "../services/apiClient";
 import {
-  LEGACY_DEFAULT_TABS, STAGE_STUDIOS, STUDIOS, legacyRouteToStudio, resolveStudioHash, studioToLegacyLocation,
+  LEGACY_DEFAULT_TABS, STAGE_STUDIOS, STUDIOS, legacyRouteToStudio, resolveStudioHash, studioToHash, studioToLegacyLocation,
 } from "./studioRegistry";
 import type {
   BackgroundJob,
   EngineStatusHud,
   FusedPlot,
+  GeoJsonFeature,
   GeoJsonFeatureCollection,
   InspectorTabId,
+  MapDrawMode,
   MpiResult,
+  OsmContextMeta,
   ProjectInfo,
   ProjectViewport,
   SpatialSyntaxSummary,
@@ -280,8 +283,19 @@ export interface StudioStoreState {
   introVisible: boolean;
   introSkipPreference: boolean;
   loading: boolean;
+  mvtRevision: number;
+  showOsmContext: boolean;
+  osmContextMeta: OsmContextMeta | null;
+  mapDrawMode: MapDrawMode;
+  syntaxScopePolygon: GeoJsonFeature | null;
 
   navigateToStudio: (studio: StudioId, tab?: InspectorTabId, stageCode?: string) => void;
+  bumpMvtRevision: (nextRevision?: number) => void;
+  setShowOsmContext: (show: boolean) => void;
+  setOsmContextMeta: (meta: OsmContextMeta | null) => void;
+  refreshOsmContextStatus: () => Promise<void>;
+  setMapDrawMode: (mode: MapDrawMode) => void;
+  setSyntaxScopePolygon: (poly: GeoJsonFeature | null) => void;
   setSidebarCollapsed: (value: boolean) => void;
   setInspectorOpen: (value: boolean) => void;
   setInspectorPaneMode: (mode: "inspector" | "copilot") => void;
@@ -364,10 +378,42 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   introVisible: shouldShowIntroOnBoot(),
   introSkipPreference: readIntroSkipPreference(),
   loading: false,
+  mvtRevision: 1,
+  showOsmContext: true,
+  osmContextMeta: null,
+  mapDrawMode: "none",
+  syntaxScopePolygon: null,
+
+  bumpMvtRevision: (nextRevision) =>
+    set((state) => ({
+      mvtRevision:
+        typeof nextRevision === "number" && nextRevision > state.mvtRevision
+          ? nextRevision
+          : state.mvtRevision + 1,
+    })),
+
+  setShowOsmContext: (show) => set({ showOsmContext: Boolean(show) }),
+
+  setOsmContextMeta: (meta) => set({ osmContextMeta: meta }),
+
+  refreshOsmContextStatus: async () => {
+    try {
+      const res = await apiGet<any>("/api/v1/gis-catalog/context/status");
+      if (res && typeof res === "object") {
+        set({ osmContextMeta: res.mounted ? res : null });
+      }
+    } catch {
+      // Ignore if backend is offline or older overlay
+    }
+  },
+
+  setMapDrawMode: (mode) => set({ mapDrawMode: mode }),
+
+  setSyntaxScopePolygon: (poly) => set({ syntaxScopePolygon: poly }),
 
   navigateToStudio: (studio, tab, stageCode) => {
     const definition = STUDIOS.find((entry) => entry.id === studio);
-    const selectedTab = tab ?? definition?.tabs[0].id ?? "projects";
+    const selectedTab = tab ?? definition?.tabs[0].id ?? (studio === "nano-banana" ? "image" : "projects");
     const legacy = studioToLegacyLocation(studio, selectedTab);
     const stage = stageCode ?? Object.keys(STAGE_STUDIOS).sort().find((code) => {
       const entry = STAGE_STUDIOS[code];
@@ -378,6 +424,16 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
       activeRoute: legacy.route, activeSubTab: legacy.tab,
       ...(stage ? { activeStageCode: stage } : {}),
     });
+    if (typeof window !== "undefined") {
+      const nextHash = studioToHash(studio, selectedTab);
+      if (nextHash && window.location.hash !== nextHash) {
+        try {
+          window.history.replaceState(null, "", nextHash);
+        } catch {
+          // Restricted environments may block history updates.
+        }
+      }
+    }
   },
 
   setSidebarCollapsed: (value) => {
@@ -572,9 +628,10 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
     let task!: Promise<void>;
     task = (async () => {
       try {
-        const [plotsRes, syntaxRes] = await Promise.allSettled([
+        const [plotsRes, syntaxRes, osmCtxRes] = await Promise.allSettled([
           apiGet<any>("/api/v1/diagnosis/fused-plots"),
           apiGet<any>("/api/v1/diagnosis/spatial-syntax/summary"),
+          apiGet<any>("/api/v1/gis-catalog/context/status"),
         ]);
 
         if (reqSeq !== _plotsReqSeq) return;
@@ -635,6 +692,10 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
           updates.spatialSyntaxSummary = syntaxRes.value;
         }
 
+        if (osmCtxRes.status === "fulfilled" && osmCtxRes.value) {
+          updates.osmContextMeta = osmCtxRes.value.mounted ? osmCtxRes.value : null;
+        }
+
         set(updates);
       } catch (_err) {
         if (reqSeq === _plotsReqSeq) {
@@ -665,15 +726,25 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
         activeProjectId: projectId,
         selectedPlotId: null,
         lockedTargetPlot: null,
+        fusedPlots: [],
+        spatialSyntaxSummary: null,
+        mpiResult: null,
         stageBus: {},
         fusedPlotsGeojson: null,
         massingGeojson: null,
         boundaryGeojson: null,
-        ...(res?.viewport ? { projectViewport: res.viewport } : {}),
+        mapDrawMode: "none",
+        syntaxScopePolygon: null,
+        osmContextMeta: null,
+        mvtRevision: get().mvtRevision + 1,
+        ...(res?.viewport ? { projectViewport: res.viewport } : { projectViewport: null }),
       });
-      await Promise.all([get().refreshSystemHud(), get().refreshFusedPlots()]);
+      await Promise.all([
+        get().refreshSystemHud(),
+        get().refreshFusedPlots(),
+      ]);
     } catch (_err) {
-      set({ activeProjectId: projectId, loading: false });
+      set({ loading: false });
     }
   },
 
@@ -695,11 +766,18 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
           activeProjectId: newId,
           selectedPlotId: null,
           lockedTargetPlot: null,
+          fusedPlots: [],
+          spatialSyntaxSummary: null,
+          mpiResult: null,
           stageBus: {},
           fusedPlotsGeojson: null,
           massingGeojson: null,
           boundaryGeojson: null,
-          ...(res?.viewport ? { projectViewport: res.viewport } : {}),
+          mapDrawMode: "none",
+          syntaxScopePolygon: null,
+          osmContextMeta: null,
+          mvtRevision: get().mvtRevision + 1,
+          ...(res?.viewport ? { projectViewport: res.viewport } : { projectViewport: null }),
         });
       }
       await Promise.all([get().refreshSystemHud(), get().refreshFusedPlots()]);
@@ -722,10 +800,18 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
         activeProjectId: nextId,
         selectedPlotId: null,
         lockedTargetPlot: null,
+        fusedPlots: [],
+        spatialSyntaxSummary: null,
+        mpiResult: null,
+        projectViewport: null,
         stageBus: {},
         fusedPlotsGeojson: null,
         massingGeojson: null,
         boundaryGeojson: null,
+        mapDrawMode: "none",
+        syntaxScopePolygon: null,
+        osmContextMeta: null,
+        mvtRevision: get().mvtRevision + 1,
       });
       await Promise.all([get().refreshSystemHud(), get().refreshFusedPlots()]);
     } finally {

@@ -255,6 +255,7 @@ def ingest_local_file(payload: dict[str, Any] = Body(default_factory=dict)) -> d
         "layer_type": layer_type,
         "file_path": str(path_obj),
         "project_id": get_active_project_id(),
+        "project_version": engine.get_project_version(get_active_project_id()) if hasattr(engine, "get_project_version") else 1,
         "result": result,
         "rag_protected": bool(DATA_FILES["rag"].exists()),
     }
@@ -312,6 +313,7 @@ async def ingest_uploaded_file(
         "filename": safe_name,
         "saved_path": str(target_for_ingest),
         "project_id": active_id,
+        "project_version": engine.get_project_version(active_id) if hasattr(engine, "get_project_version") else 1,
         "result": result,
         "rag_protected": bool(DATA_FILES["rag"].exists()),
     }

@@ -40,7 +40,7 @@
 
 **测试套件扩充与专属研发规范固化 (356 Unit Tests & SKILLS.md)**
 * **自动化测试大扩充**：编写并新增了 `test_rag_hybrid_upgrade.py`、`test_custom_site_pipeline.py`、`test_deliverables_and_report.py` 与 `test_workbench_routing_and_stages.py`，测试用例由 239 项大幅扩充至 **356 项，达成 100% PASSED**；
-* **专属规范固化至根目录**：将平台专属研发规范同步复制至根目录 [**`SKILLS.md`**](./SKILLS.md)，正式收录 RAG 法规库跨项目永久保留规范、Streamlit 样式层叠与对比度守则、多智能体互斥切分交付标准。
+* **专属规范固化至根目录**：将平台专属研发规范同步复制至根目录 [**`SKILLS.md`**](../../SKILLS.md)，正式收录 RAG 法规库跨项目永久保留规范、Streamlit 样式层叠与对比度守则、多智能体互斥切分交付标准。
 
 ## [v6.0.0] - 2026-07-28
 ### 🚀 路由单一真理源重构、API Key 静默校验与空间句法引擎扩展 (v6.0 Major Upgrade)
@@ -75,15 +75,14 @@
 * 解决了传统 BAT 脚本在中文 Windows 上的 CMD 乱码问题，强制使用 GBK 纯净编码保障兼容性。
 
 **性能体验与缓存机制优化 (UX & Performance)**
-* 为提升本地用户体验，在系统主页 (pp.py) 核心位置新增了【🗑️ 开启全新项目 (清空缓存)】功能，彻底解决了历史设计进度残留导致的展示错乱问题，实现了一键重置状态；
-* 移除了冗余的 selenium 与 webdriver-manager 自动化依赖，大幅度精简了 
-equirements.txt；
-* 删除了与核心架构无关的 OBS 录屏演示脚本 (	ools/record_project_workflow_video.py 等)，减轻代码库体积。
+* 为提升本地用户体验，在系统主页 (`app.py`) 核心位置新增了【🗑️ 开启全新项目 (清空缓存)】功能，彻底解决了历史设计进度残留导致的展示错乱问题，实现了一键重置状态；
+* 移除了冗余的 selenium 与 webdriver-manager 自动化依赖，大幅度精简了 `requirements.txt`；
+* 删除了与核心架构无关的 OBS 录屏演示脚本 (`tools/record_project_workflow_video.py` 等)，减轻代码库体积。
 
 **工程化重构与 CI 并行测试提速 (Engineering & Testing)**
 * 引入了 pytest-xdist 将单元测试由单线程切换为多核并发模式，测试总耗时从 ~52 秒压缩至 ~36 秒，提速约 30%；
-* 将散落各处的 	ests/ 全部重构聚合入 	ests/unit/ 目录，修复了数百个测试重命名带来的路径冲突；
-* 对安全扫描工具 	ools/secret_scan.py 增加了对 WinPython 和 .runtime-packages 的白名单豁免，修复了 .env.example 校验测试；
+* 将散落各处的 `tests/` 全部重构聚合入 `tests/unit/` 目录，修复了数百个测试重命名带来的路径冲突；
+* 对安全扫描工具 `tools/secret_scan.py` 增加了对 WinPython 和 .runtime-packages 的白名单豁免，修复了 .env.example 校验测试；
 * 238 项自动化测试达成 100% 通过率。
 
 **根目录断舍离与文档重构 (Root Cleanup)**
@@ -95,16 +94,16 @@ equirements.txt；
 ### 🧹 工具目录净化、全局隐私脱敏与工作流对齐重构
 
 **`tools/` 根目录净化与工具箱说明文档**：
-* 建立了 [**`tools/archive/`**](./tools/archive) 归档目录，物理移动所有过渡、陈旧及测试脚本（包括 `test_overlay.py`，`replace_weekly_figures.py` v1-v3 等），保持 `tools/` 主目录的清爽度；
-* 编写了详尽的 [**`tools/README.md`**](./tools/README.md) 中文工具手册，将 50 多个辅助脚本归入地理空间数据清洗、地图绘制自适应、图表生成、排版设计、周志编译和测试大盘等 6 大模块，提供一目了然的功能定位与跳转指南。
+* 建立了 **`tools/archive/`** 归档目录，物理移动所有过渡、陈旧及测试脚本（包括 `test_overlay.py`，`replace_weekly_figures.py` v1-v3 等），保持 `tools/` 主目录的清爽度；
+* 编写了详尽的 [**`tools/README.md`**](../../tools/README.md) 中文工具手册，将 50 多个辅助脚本归入地理空间数据清洗、地图绘制自适应、图表生成、排版设计、周志编译和测试大盘等 6 大模块，提供一目了然的功能定位与跳转指南。
 
 **全局隐私信息与个人主机绝对路径脱敏**：
-* 全量排查并修改了 [**`replace_weekly_figures_v4.py`**](./tools/replace_weekly_figures_v4.py)、[**`test_local_draft_loader.py`**](./tests/test_local_draft_loader.py)、[**`local_draft_loader.py`**](./src/engines/local_draft_loader.py)、[**`thesis_composer.py`**](./src/engines/thesis_composer.py)、[**`rebuild_all.py`**](./scripts/rebuild_all.py) 以及 [**`format_report.py`**](./scripts/format_report.py) 中的硬编码隐私路径；
+* 全量排查并修改了 `replace_weekly_figures_v4.py`、`test_local_draft_loader.py`、`local_draft_loader.py`、`thesis_composer.py`、`rebuild_all.py` 以及 `format_report.py` 中的硬编码隐私路径；
 * 彻底清除了硬编码的 Windows 用户个人 profile ID（`C:\Users\<username>\`）以及相关的个人绝对目录，改用通用的 `os.path.expanduser("~")` 获取系统桌面路径，实现项目在任意 Windows 终端中运行的无感自适应与完全解耦；
 * 将 `rebuild_all.py` 内部硬编码的 Anaconda Python 解释器路径重构为 `sys.executable`，使其在跨虚拟环境下运行时能自动继承运行环境，消除 regression 隐患。
 
 **全局工作流说明文档对齐**：
-* 深度更新了核心工作流说明文档 [**`WORKFLOW.md`**](./WORKFLOW.md)，使描述逻辑与 Streamlit 当前真实的 14 个物理页面完美契合；
+* 深度更新了核心工作流说明文档 [**`docs/WORKFLOW.md`**](../WORKFLOW.md)，使描述逻辑与 Streamlit 当前真实的 14 个物理页面完美契合；
 * 在文档首部及视频段落添加了显著标记，说明 `tools/video_generator/` 视频录屏辅助及动画生成仅作为平台附加拓展功能，确保核心图册与报告交付的主线逻辑清晰分明。
 
 ## [v5.7.0] - 2026-06-19
@@ -165,7 +164,7 @@ equirements.txt；
 ### 📊 地块通用化重构计划可行性与不足评估
 
 **可行性与局限性全面审计**：
-* 新增并编写了规划研究文档 [地块通用化重构计划可行性与不足评估报告.md](./plan/%E5%9C%B0%E5%9D%97%E9%80%9A%E7%94%A8%E5%8C%96%E9%87%8D%E6%9E%84%E8%AE%A1%E5%88%92%E5%8F%AF%E8%A1%8C%E6%80%A7%E4%B8%8E%E4%B8%8D%E8%B6%B3%E8%AF%84%E4%BC%B0%E6%8A%A5%E5%91%8A.md)；
+* 新增并编写了规划研究文档 [地块通用化重构计划可行性与不足评估报告.md](./PLAN_PLOT_EVALUATION_REPORT.md)；
 * 详细梳理了 2D 制图脚本（`dr_*.py`）与长春特定地理坐标、地标名称、指标分析文本的深度硬编码耦合；
 * 指出了 `spatial_engine.py` 内部计算边界面积的 `80 * 111` 经纬度长度近似公式在不同纬度下的计算偏差；
 * 提出了三阶段过渡优化方案：即“1. 3D沙盘视口解耦”、“2. 空间计算投影化升级”与“3. 2D制图分级抽象与图签模板化”。

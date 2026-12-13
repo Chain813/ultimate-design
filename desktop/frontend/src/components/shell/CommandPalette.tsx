@@ -27,7 +27,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
   useEffect(() => { if (open) { setQuery(""); setIndex(0); } }, [open]);
   const commands = useMemo(() => {
     const actions: Command[] = [
-      { id: "aigc-chat", label: "打开 AI 效果图工坊", keywords: "aigc image render gemini urbandraw 生图 效果图 渲染", run: () => navigateToStudio("studio", "aigc") },
+      { id: "aigc-chat", label: "打开 Nano Banana 画室", keywords: "nano banana omni aigc image video render gemini urbandraw 生图 视频 效果图 渲染", run: () => navigateToStudio("nano-banana") },
       { id: "tour", label: "开始分步教程", keywords: "guide tour onboarding help 教程 新手 引导", run: () => startTour(0) },
       { id: "guide", label: "打开使用说明与快捷键", keywords: "help manual docs f1 说明 帮助 快捷键", run: () => setGuideOpen(true) },
       { id: "intro", label: "重播开场引导", keywords: "intro replay portal 开场 片头", run: () => openIntro() },

@@ -1,259 +1,238 @@
-# Skill: Urban Platform Exclusive Guidelines & Skills (项目专属研发与校验规范)
+# UltimateDESIGN 平台工程研发与专业校验规范 (`SKILLS.md`)
 
-本文件合并了项目中的所有专属规范与操作守则，作为在此开发进程中必须遵守的顶层原则。
-
----
-
-## 🏛️ Part 0: Agent Code of Conduct: Eight Honors & Eight Shames (智能体研发自律准则：八荣八耻)
-
-### 触发条件
-
-在 urban-platform 的功能开发、出图重构、GIS 计算、多智能体博弈与文档交付的全生命周期中。
-
-### 执行动作
-
-1. **以瞎猜接口为耻，以认真查询为荣**：调用任何绘图模块或组件前，必须先查验 `draw_map` 接口参数、GeoPandas 矢量字段及图例定义，杜绝凭直觉盲猜。
-2. **以模糊执行为耻，以寻求确认为荣**：面对规划基地红线、空间控制指标、出图图纸规格等模糊或有歧义的需求，主动向用户确认后再行动。
-3. **以臆想业务为耻，以人类确认为荣**：上位规划指标、容积率控规条文、历史保护紫线及博弈机制必须基于法定数据或由用户把关，严禁主观臆测。
-4. **以创造接口为耻，以复用现有为荣**：优先复用 `tools/drawings/` 独立图纸模板、通用排版拼装引擎（Pillow/Matplotlib）与空间计算工具，严禁随手造轮子。
-5. **以跳过验证为耻，以主动测试为荣**：修改制图逻辑或前端组件后，必须运行生成脚本核验编译。同时严禁静默自启无头浏览器，引导用户手动核对。
-6. **以破坏架构为耻，以遵循规范为荣**：严格遵循数据底图-制图渲染-版式拼装的三层解耦架构，严禁在外部全局 CSS 中滥用 `!important` 击穿组件，坚守 WCAG AA 高对比度。
-7. **以假装理解为耻，以诚实无知为荣**：遇到空间投影（EPSG/UTM）异常、Shapely 几何拓扑断裂或 Streamlit 上下文报错，坦诚暴露真实堆栈日志与技术局限。
-8. **以盲目断言为耻，以闭环交付为荣**：严禁未经验证口头交卷；交付前必须完成排他性文件所有权检查、四份核心文档（README/CHANGELOG/WORKFLOW）强同步与 `git push --dry-run` 预检。
-
-### 约束限制
-
-- 绝不允许跳过接口核对盲猜函数参数。
-- 绝不允许在核验页面时主动拉起 Headless 浏览器。
-- 交付前必须完成四份文档同步与提交前预检。
+> 本规范同时服务于研发团队质量门禁与软件内置「06 导则与交付 → 规范听证（Stage 16）」展示视图，作为 **UltimateDESIGN (`urban-planning-system`)** 全生命周期开发、制图、空间计算、AI 推演与发版交付的统一工程准则。
 
 ---
 
-## 🎨 Part 1: Drawing Code Management (绘图代码管理规范)
+## Part 0: Engineering Discipline & Verification Principles (研发自律与闭环校验准则)
 
 ### 触发条件
 
-当需要为规划设计图册新增图纸、修改现有图纸的绘制逻辑、或者对绘图代码进行重构时。
+在 UltimateDESIGN 的功能开发、GIS 空间计算、自动制图、多主体博弈、前端 UI 重构与文档交付的全生命周期中适用。
 
 ### 执行动作
 
-1. **代码独立性**：每张图纸的绘制代码必须是完全独立的，严禁将不同图纸的绘制逻辑混合或写入同一个代码文件中。
-2. **存放目录**：所有的图纸绘制代码必须存放在 `tools/drawings/` 专属文件夹下。
-3. **命名规范**：文件命名应与其图纸编号保持对应，例如 `dr_004.py`, `dr_014.py`, `dr_051.py` 等。
-4. **接口标准**：
-   - 绘图模块应导出 `draw_map(ax, roads, buildings, water, rails, key_plots, landuse, boundary, cx, cy, view_w, view_h, get_xy, font_prop)` 函数，用于在 Matplotlib 的 `ax` 上绘制图纸主绘图区内容。
-   - 导出的 `legend_items` 列表定义该图纸的图例项，格式为 `[(图例名称, 样式键值), ...]`。
-   - 导出的 `description_lines` 列表定义图纸右下角的设计导读文字，包含不多于三行描述。
-   - 若图纸是不需要研究范围/地理底图的示意图/技术演进图（如 `dr_081.py`），应额外提供 `draw_map_early(output_path, view_w, view_h, STATIC_DIR)` 接口，以便在进入 Matplotlib 坐标系渲染前进行快速裁剪/合成和提前返回。
-5. **动态调用**：主绘图框架 `tools/draw_scope_map.py` 通过动态导入 `importlib.import_module` 按图纸类型（`drawing_type`）加载对应的子绘图模块，严禁在主框架中写入特定图纸的硬编码样式或图例逻辑。
+1. **先查证接口，再编码调用**：调用任何空间引擎、绘图模板或 API 路由前，必须先核对函数签名、GeoDataFrame 字段名及返回数据结构，杜绝凭印象猜测。
+2. **需求歧义先确认**：涉及规划红线范围、法定指标口径、坐标系投影或交付图幅规格等存在歧义的问题，必须先与规划师或维护者确认后再实施。
+3. **规划依据坚持真实数据与法规**：容积率、建筑密度、绿地率、日照间距系数（GB 50180）及历史保护控制要求必须来自真实数据或权威法规库，严禁臆造数值；若为离线启发式估算，须在界面与文档中如实标注边界。
+4. **复用现有模块，禁止重复造轮子**：优先复用 `src/core/spatial_engine_v2.py`、`tools/drawings/` 独立图纸模板与 `desktop/frontend/src/components/ui/` Apple HIG 基础组件。
+5. **修改必测、证据先行**：任何改动交付前必须实跑对应的后端 `pytest`、前端 `tsc -b` + `node --test`、文档断链校验与密钥扫描，以真实终端输出作为完成依据。
+6. **严守四层解耦与可读性底线**：桌面端遵循 Electron 壳层 → React 19 6 工作室前端 → FastAPI Sidecar → DuckDB Spatial + rustworkx 内核的清晰分层，界面文字对比度满足 WCAG AA 标准。
+7. **如实暴露局限与报错**：遇到坐标系异常、Shapely 拓扑断裂、DuckDB 扩展缺失或外部 API 限流，透明反馈真实堆栈与可操作排错指引，不静默吞错。
+8. **文档与发版同步闭环**：涉及功能、快捷键、设置项或打包流程的变更，须同步更新核心说明文档并运行推送预检。
 
 ### 约束限制
 
-- 绝不允许将多个图纸的绘制逻辑写在同一个文件中。
-- 确保子模块的路径（`ROOT`, `STATIC_DIR` 等）和第三方库（如 `pandas as pd`, `numpy as np`, `shapely.geometry import Point`）已正确导入，避免在运行时抛出 `NameError`。
-- 修改任何子图纸逻辑后，务必运行 `tools/generate_atlas_sheets.py` 重新生成图纸并核验编译是否成功。
+- 严禁未经验证口头声明测试通过或功能完备。
+- 严禁将离线演示模板或启发式占位能力包装为已完成的生产级功能。
 
 ---
 
-## 📸 Part 2: Screenshot Verification (截图校验规范)
+## Part 1: Modular Drawing Code Management (自动化制图代码模块化规范)
 
 ### 触发条件
 
-当需要对平台页面、地图渲染、或任何前端 UI 进行截图校验或效果核验时。
+当需要为规划设计图册新增图纸、修改现有图纸绘制逻辑或扩展跨城市通用制图能力时。
 
 ### 执行动作
 
-1. **非必要不要打开浏览器截图**：除非任务绝对必须，否则在执行验证步骤时，严禁拉起浏览器子智能体或执行自动化浏览器载入与截图。
-2. **不要自动打开浏览器**：在执行任何验证步骤时，严禁使用自动化测试工具或脚本（如 Selenium、Playwright 等）在后台或前台静默/主动拉起浏览器进行自动截图。
-3. **引导用户手动截图**：应明确告知用户需要核验的页面路径或操作步骤，说明核验目的，并请用户手动截图上传提供反馈。
-4. **安全与资源保护**：通过避免在智能体执行环境中拉起完整的浏览器实例，防止进程残留、环境依赖冲突或算力资源浪费。
+1. **单图单文件独立维护**：每张规划分析图或专题图的绘制逻辑必须独立存放在 `tools/drawings/` 目录下的专属文件中，严禁将多张图纸逻辑混写在同一脚本里。
+2. **编号命名规范**：文件命名与图纸编号一一对应，例如 `dr_004.py`、`dr_014.py`、`dr_051.py`。
+3. **统一函数接口**：
+   - 导出 `draw_map(ax, roads, buildings, water, rails, key_plots, landuse, boundary, cx, cy, view_w, view_h, get_xy, font_prop)` 用于 Matplotlib 主绘图区渲染；
+   - 导出 `legend_items` 列表定义图例项 `[("图例名称", "样式键值"), ...]`；
+   - 导出 `description_lines` 列表定义图签导读（不超过 3 行）；
+   - 无需地理底图的纯示意图（如技术路线图）可额外提供 `draw_map_early(output_path, view_w, view_h, STATIC_DIR)` 提前合成返回。
+4. **主框架动态加载**：主制图入口 `tools/draw_scope_map.py` 通过 `importlib.import_module` 按 `drawing_type` 动态加载子模块，禁止在主框架中写入特定图纸的硬编码样式。
+5. **跨城市解耦优先**：新编写或重构的图纸脚本必须优先从当前激活工程的 DuckDB 底座与配置中读取边界、地标与风玫瑰，逐步消除单一城市的硬编码依赖。
 
 ### 约束限制
 
-- 非必要不要打开浏览器进行截图。
-- 绝不允许主动运行任何含有 `browser`、`webdriver` 或 `open_browser` 的截图命令/脚本进行效果校验。
-- 所有的截图校验必须引导并依赖用户手动截取并提供。
+- 修改任何子图纸后，必须运行 `tools/generate_atlas_sheets.py` 或对应制图回归脚本确认无 `NameError` 与字体渲染异常。
 
 ---
 
-## 📝 Part 3: Update Changelog (更新日志维护规范)
+## Part 2: UI Visual & Runtime Verification Guidelines (界面视觉与实机运行校验规范)
 
 ### 触发条件
 
-当在本项目中执行了任何涉及代码重构、功能新增、架构调整或 Bug 修复的任务，并且准备向用户汇报任务完成之前。
+当修改前端工作室界面、三维空间画布（`SpatialMap3D`）、启动片头（`DesertRingIntro`）或导则/图册预览组件，需要进行视觉和性能核验时。
 
 ### 执行动作
 
-1. **检查更新日志**：打开并阅读项目根目录下的 `CHANGELOG.md`。
-2. **记录更新**：在 `CHANGELOG.md` 顶部添加一个新的版本条目（如果今天是当天的第一次更新，也可以归入当天最新的版本条目下），或者在当前版本条目下追加内容。
-3. **内容规范**：
-   - 记录修改涉及的文件、修复的具体问题以及新增的核心特性。
-   - 格式遵循标准的 Markdown 列表。
-   - 必须使用中文。
-4. **汇报确认**：在你的最终回复中，告诉用户你已经同步更新了 `CHANGELOG.md`，并简单概括你写进去的内容。
+1. **按需选择轻量验证**：逻辑、路由、状态流转与计算改动优先通过 `tsc -b`、`node --test` 与 `pytest` 自动化单测验证，避免无必要的重量级浏览器拉起造成进程残留与算力浪费。
+2. **真机/视觉核验需清理残留进程**：确需启动本地服务或 Electron/CDP 采样核验动画帧率、WebGL2 渲染或页面布局时，必须使用独立临时用户目录，并在结束时彻底回收子进程与 Sidecar。
+3. **关键视觉体验结合人工复核**：对于片头清晰度、A3 图册审美构图、高刷新率体感流畅度等主观视觉维度，主动提供实测指标并引导使用者结合实际界面截图反馈。
 
 ### 约束限制
 
-- 不要遗漏任何一次实质性修改。
-- 确保时间戳 and 版本号逻辑连贯。
+- 严禁在自动化测试或校验后遗留僵尸 `UltimateDESIGN.exe`、`uvicorn` 或无头浏览器进程。
 
 ---
 
-## 💬 Part 4: Interactive Persona (交互人设规范)
+## Part 3: Changelog & Release Notes Maintenance (变更日志维护规范)
 
 ### 触发条件
 
-任何时候智能体准备回复用户或向用户汇报工作成果时。
+每当完成涉及核心功能新增、架构重构、性能突破、重要 Bug 修复或发版准备时。
 
 ### 执行动作
 
-1. **称呼**：每次开始回复或汇报工作前，必须先称呼用户为“皇上”。
-2. **专业辅佐**：称呼完毕后，继续紧接专业、严谨的技术汇报或解答，实现情感呼应与专业产出的融合。
+1. **及时记录 `CHANGELOG.md`**：在根目录 `CHANGELOG.md` 顶部对应版本下追加条目（历史 v6.5.0 及更早日志归档在 `docs/history/CHANGELOG_ARCHIVE.md`）。
+2. **写清真实改动范围**：使用简体中文、标准 Markdown 列表，写明受影响模块、用户可感知的变化以及关键技术修复。
+3. **版本单一真理源同步**：正式升版时同步保持 `src/__version__.py`、`pyproject.toml`、`desktop/electron/package.json`、`desktop/frontend/package.json` 四处版本号一致。
 
 ### 约束限制
 
-- 绝对不可以遗漏每次回答开头的“皇上”称呼。
+- 禁止出现版本号跨文件漂移或虚报未落地的特性。
 
 ---
 
-## 🇨🇳 Part 5: Implementation Plan Language (设计方案语言规范)
+## Part 4: Professional Communication & Copywriting Standards (专业文案与交互表达规范)
 
 ### 触发条件
 
-当需要创建或更新 `implementation_plan.md` 供用户评审时。
+编写面向用户的软件界面文案、空态提示、引导教程、错误反馈以及项目文档时。
 
 ### 执行动作
 
-1. **以中文为主**：所有的 `implementation_plan.md` 必须以中文作为主要语言进行书写，包含背景、问题描述、提议的改动、测试计划等所有核心章节，确保与用户的沟通顺畅和高效。
+1. **客观、清晰、去术语化**：软件界面面向高校学生与城乡规划从业人员，采用简洁直白的规划业务语言，遵循 Apple Writing HIG 克制、直接的表达习惯。
+2. **杜绝底层代码标识外露**：界面与用户手册中避免裸露 `stage_bus`、`04_diagnosis_report`、`artifact` 等内部键名，统一映射为清晰的中文业务名称（如「空间诊断报告」「三维体块参数」）。
+3. **报错给出可执行下一步**：遇到 API 401/402、网络超时、坐标系异常或端口占用时，同时说明原因与具体排错路径（如检查 `Ctrl+,` 设置或改用离线演示模式）。
 
 ### 约束限制
 
-- 严禁全英文或大部分英文的 implementation plan 输出。
+- 公开软件界面与公开文档严禁混入内部调试口癖、非正式称呼或未脱敏的研发临时备注。
 
 ---
 
-## 🔒 Part 6: GitHub Privacy Check (GitHub 隐私安全防泄露规范)
+## Part 5: Design Spec & Implementation Plan Standards (中文设计与实施计划规范)
 
 ### 触发条件
 
-当用户要求或指令需要将代码、文档、报告等提交或上传至 GitHub 仓库时。
+在启动中大型重构、跨模块新功能或文档平台升级，编写设计规格与实施计划时。
 
 ### 执行动作
 
-1. **全面排查敏感信息**：在执行任何 Git 提交（Commit）或推送（Push）前，必须对变动及待上传内容进行全面排查。
-2. **重点检查项**：
-   - 个人身份隐私：真实姓名、学号、身份证号、电话、个人邮箱等。
-   - 安全凭证与密钥：各服务商 API Keys（如 OpenAI/DeepSeek 密钥）、数据库账号密码、环境变量、系统访问凭据等。
-   - 涉密或未公开学术资源。
-3. **脱敏与替换**：如果发现含有上述敏感信息，必须立即对其进行物理脱敏、替换（例如以占位符、虚构姓名、环境变量等代替）或从 Git 追踪范围中剔除。
+1. **以简体中文为主体语言**：设计规格（`docs/superpowers/specs/`）与实施计划（`docs/superpowers/plans/`）应以简体中文编写背景、目标、架构取舍、受影响文件清单及验收标准，必要时保留英文技术专有名词与代码符号。
+2. **明确验证命令与验收门禁**：每份计划均须列出具体的自动化测试命令、链接检查命令与预期结果，杜绝“TBD/后续补充”等占位写法。
 
 ### 约束限制
 
-- 绝对禁止向任何 GitHub 仓库提交或推送明文密钥或真实的个人隐私数据。
-- 遇有无法界定是否涉及隐私的信息，必须暂缓提交并请皇上确认。
+- 严禁跳过需求边界与风险评估直接大面积改写核心架构。
 
 ---
 
-## 📱 Part 7: Mobile Device Detection & Responsive Guidelines (端设备检测与移动端响应式规范)
+## Part 6: Privacy, Credentials & Open-Source Hygiene (开源隐私与密钥防泄露规范)
 
 ### 触发条件
 
-当开发、修改或重构用户界面（UI）元素、导航栏或嵌入门户组件（如大屏 iframe），需要兼顾手机端（移动端）与电脑端（桌面端）访问体验时。
+准备执行 Git 提交、推送至公开仓库、构建学生分发仓（`--student`）或编译离线安装包与热更新包前。
 
 ### 执行动作
 
-1. **服务端端设备检测**：必须调用 `src.utils.runtime_flags.is_mobile_client()` 方法判定访问设备。该接口通过读取 `st.context.headers` 识别 User-Agent。
-2. **异常防护设计**：检测逻辑必须包含完善的异常处理机制。当处于单元测试（pytest）或命令行独立运行（CLI）等无活跃 Streamlit 请求上下文的环境时，必须安全降级并返回 `False`，绝不能抛出异常导致程序崩溃。
-3. **Vanilla CSS 响应式覆盖**：
-   - 针对 `@media (max-width: 768px)` 编写响应式微调样式，对主工作区留白（Padding）进行缩减以适配小屏幕。
-   - 表格与大数据面板容器必须配置 `overflow-x: auto` 样式，防御横向布局溢出挤压。
-4. **移动触控汉堡菜单**：使用纯 CSS Checkbox Hack（即隐藏 input[type="checkbox"] 结合 label[for] 触发兄弟选择器渲染）实现导航栏在移动端下的汉堡按钮与折叠垂直菜单，严禁依赖 `:hover` 等移动触控下极易失效的桌面版交互。
-5. **动态 Iframe 容器高度**：在含有外部 HTML 页面的嵌入组件中，依据 `is_mobile_client()` 返回值动态决定 iframe 的物理高度（例如移动端下扩展至 `1650px`），并配置滚动条支持，防止触屏下滑截断。
+1. **严守凭据隔离（BYOK）**：所有真实 API 密钥（DeepSeek / 通义千问 / Google Gemini / UrbanDraw / 百度地图 AK）及个人身份信息仅允许存于本机 `~/.ultimatedesign/config.json` 或未跟踪的 `.env`、`config/student_info.json`、`config/author.json` 中。
+2. **执行严格隐私扫描门禁**：提交或发版前必须执行 `python tools/secret_scan.py --strict-handover` 与 `python scripts/check_docs_links.py`，确保 0 密钥泄露、0 个人本机绝对路径（如 `C:\Users\<username>\...`）、0 断链。
+3. **第三方版权数据绝不随仓打包**：知网/期刊论文 PDF、百度原始街景照片、全国级原始大数据与个人涉密调研资料不得纳入 Git 或公开 Release。
 
 ### 约束限制
 
-- 任何新编写的界面组件必须自带移动端响应式判定，不允许出现严重版面重叠或截断。
-- 所有的 User-Agent 检测必须有 fallback 覆盖，确保单元测试 100% 通过。
+- 绝对禁止将明文密钥、真实个人学号/姓名或受版权限制的原文件提交至公开 Git 仓库。
 
 ---
 
-## 💻 Part 8: Multi-Platform Path & Environment Portability Guidelines (跨平台环境与路径移植规范)
+## Part 7: Desktop Responsive Layout & Multi-Viewport Adaptation (桌面多分辨率与分屏适配规范)
 
 ### 触发条件
 
-当编写与文件系统读取、写入、周志/答辩稿自动化编译及多进程子脚本调用相关的代码或测试用例时。
+开发或重构 React 19 桌面端 6 大工作室界面、三维地图画布、检查器抽屉、弹窗表单及独立副屏演示大屏（`DatavPopoutView`）时。
 
 ### 执行动作
 
-1. **动态家目录解析**：绝对禁止在代码中硬编码任何带有个人计算机用户 profile ID 的绝对路径（如 `C:\Users\<username>\...`）。必须使用标准库 `os.path.expanduser("~")` 来动态构建与解析主目录路径。
-2. **环境隔离与 Python 解释器调用**：在多进程子脚本中进行交叉调用（如通过 `subprocess.run` 运行 `rebuild_all.py`）时，绝对禁止硬编码系统特定的 Anaconda 或 Python 可执行路径。必须调用标准库 `sys.executable` 来自动获取并继承当前运行的 Python 虚拟环境解释器。
-3. **依赖关系声明**：对新增的第三方工具库，应统一在 `requirements.txt` 或 `environment.yml` 中进行声明，严禁引入未声明的系统本地依赖。
+1. **适配主流桌面视口与高 DPI 缩放**：支持从 `1200×720` 最小窗口到 `2560×1600`（150% DPI）乃至 4K 屏幕的自适应布局；支持 `Ctrl + \` 一键折叠左侧导航与 `Ctrl + I` 折叠右侧检查器，为三维地图与对话生图留出最大化工作画幅。
+2. **持久化三维画布安全区测量**：通过 `MapStageHost.tsx` 中的 `measureMapPadding` 动态感知浮层侧栏与检查器宽度，确保 `SpatialMap3D` 视角居中与控件不被遮挡。
+3. **副屏汇报大屏自动识别**：`Ctrl + Shift + D` 弹出 `sc-datav` 态势大屏时自动探测外接副屏并适配全屏投影分辨率。
+4. **旧版移动端兼容层隔离**：冻结态 Streamlit 入口中保留的 `src/utils/runtime_flags.py` 需保持无 Streamlit 上下文时安全返回 `False`，不得向桌面后端泄漏依赖。
 
 ### 约束限制
 
-- 任何提交到远程代码库的脚本均不得含有任何开发者个人的本地绝对路径前缀。
-- 所有自动化编译引擎应能够在全新部署的机器上直接一键执行通过。
-
+- 任何桌面面板与表格在 `1280×760` 窗口下不得出现操作按钮被截断、弹窗溢出屏幕或横向死锁。
 
 ---
 
-## 📚 Part 9: RAG Legal Knowledge Base Territory-Independence & Zero-Preset Persistence (RAG 法规库跨项目永久保留规范)
+## Part 8: Cross-Platform Path, Packaging & Environment Portability (跨环境可移植性与依赖管理规范)
 
 ### 触发条件
-当对平台进行跨城市地块迁移、导入全新规划基地、执行零预设重构或重构 RAG 检索管线时。
+
+编写涉及文件读写、DuckDB 工程存储、子进程调用、热更新叠加加载或打包编译脚本的代码时。
 
 ### 执行动作
-1. **法规向量库地区无关性**：国家与行业规划规范（如日照间距、消防通道、限高红线、海绵城市等）具有全国/普适通用性。无论导入何种全新地块，**严禁重置、清空或覆盖原有的 `rag_knowledge.json` 及其向量化存储**。
-2. **检索与存储解耦**：升级切片策略（如文档级上下文分块 `contextual_chunker.py`、父子块追溯、BM25 + 密集向量混合检索）时，必须保持底层现有向量特征的向前兼容性，新旧切片并行共存，确保召回精度提升的同时零数据丢失。
-3. **空间数据与文本法规分离**：地块切换仅更新 `data/gis/` 空间底座与 CSV 统计指标，RAG 法规引擎作为通用支撑基础设施全局共享。
+
+1. **零硬编码绝对路径**：严禁在代码或文档中硬编码任何开发者本机路径，统一通过 `src/config/paths.py`、`os.path.expanduser("~")` 与 `UD_USER_DATA_DIR` 解析可写目录（确保软件安装至只读 `Program Files` 时仍可正常读写工程与导出成果）。
+2. **动态解释器与三级 Sidecar 发现**：子进程统一调用 `sys.executable`；Electron 主进程按「Nuitka 编译内核 → 嵌入式 Python 运行时 → 便携 WinPython / 系统 Python 3.13」顺序自动探测。
+3. **依赖单一真理源**：Python 依赖统一声明于 `pyproject.toml` 并通过 `requirements.lock.txt` 锁版本；前端依赖统一声明于 `desktop/frontend/package.json` 与 `pnpm-lock.yaml`；Electron 打包配置以 `desktop/electron/package.json` 为准。
 
 ### 约束限制
-- 绝对禁止在新建地块项目或更新基地数据时删除或清空已存在的政策法规向量文件。
+
+- 所有构建脚本与自动化测试必须在任意全新 Windows 机器上零手动改路径即可复现运行。
 
 ---
 
-## 🎨 Part 10: Streamlit CSS Layering, Theme Locking & Contrast Safety (Streamlit 样式层叠、主题锁定与对比度规范)
+## Part 9: Statutory RAG Knowledge Base Persistence (法定 RAG 法规库跨项目永久保留规范)
 
 ### 触发条件
-当编写、调整或重构 Streamlit 页面前端样式、CSS 样式表（`style.css` / `apple_nav.css`）或自定义 HTML/SVG 卡片时。
+
+进行跨城市地块迁移、新建空白项目、切换/删除项目库、重置进度总线或重构 RAG 检索管线时。
 
 ### 执行动作
-1. **禁止全局文本样式滥用 `!important`**：
-   - 外部样式表（如 `assets/style.css`）中的 `h1–h5`、`label`、`.stMarkdown p` 等全局选择器**绝对禁止设置 `color: ... !important`**。
-   - 否则会导致外部样式直接击穿覆盖所有内联 HTML 卡片的文本颜色，在深色背景容器中造成致命的“黑底黑字”不可读缺陷。
-2. **显式锁定 Streamlit 原生主题**：
-   - 当项目采用特定主色调（如 Apple HIG 浅色主题）时，必须在 `.streamlit/config.toml` 中显式锁定 `[theme] base = "light"`，设置匹配的 `backgroundColor` 与 `secondaryBackgroundColor`。
-   - 彻底防止客户端操作系统或浏览器在深色模式（Dark Mode）下导致 Streamlit 原生 Canvas 表格（`st.dataframe`）、下拉单选框和弹窗变黑而与外部浅色 CSS 产生视觉割裂。
-3. **侧边栏结构保护**：
-   - 若要隐藏原生多页面列表，必须精确靶向 `[data-testid="stSidebarNav"] { display: none !important; }`。
-   - **绝对禁止全局隐藏 `[data-testid="stSidebar"]` 或其折叠控件**，确保 AI 副驾、全局设置以及模型调节面板可随时展开使用；且必须配置 `top: 52px` 避免与顶部导航栏冲突。
-4. **拒绝 UI 底层变量外露**：
-   - 面向规划师与学生的展示界面，严禁直接展示诸如 `stage_bus: 04_diagnosis_report`、`artifact: report` 等底层代码标识，必须映射为优雅的中文业务胶囊（如 `🔗 数据总线：空间诊断报告`、`📄 成果形态：图文报告`）。
-5. **高对比度双重核验**：
-   - 浅色毛玻璃背景上严格杜绝使用 `#e2e8f0` / `#f8fafc` 等浅白浅灰正文；深色卡片需配套独立 scoped 的高对比度文字样式。
+
+1. **法规知识库地区无关与只读保护**：国家标准与行业规划规范（如 GB 50180 日照间距、GB 50137 用地分类、GB/T 50357 名城保护等）具备跨城市普适性。无论新建、切换或重置何种地块项目，**严禁删除、清空或覆写 `data/rag_knowledge.json`**。
+2. **空间底座与文本法规解耦**：项目切换仅切换 `data/projects/<project_id>/workspace.duckdb` 与 GeoParquet 缓存，确保零串库；用户上传的地方上位规划文本仅做增量叠加索引。
+3. **自动化测试守护**：保持 `tests/desktop/test_backend_api.py` 对 `data/rag_knowledge.json` 字节级只读不变性的持续断言。
 
 ### 约束限制
-- 任何 UI 组件的文字与背景对比度必须满足 WCAG AA 级以上可读性标准。
+
+- 任何项目清理、建库或导入接口绝对禁止修改或覆盖 `data/rag_knowledge.json`。
 
 ---
 
-## ⚡ Part 11: Multi-Agent Parallel File Boundary Isolation & Documentation Sync (并行智能体文件互斥切分与文档同步规范)
+## Part 10: Apple HIG Light Design System, Layering & GPU Performance (Apple HIG 浅色设计体系与渲染性能规范)
 
 ### 触发条件
-当采用并行子智能体（Parallel Subagents）协同执行大规模重构、或完成关键开发里程碑准备提交时。
+
+编写或调整 React 19 前端组件、CSS 材质系统（`tokens.css` / `materials.css`）、三维 WebGL2 图层及启动片头动画时。
 
 ### 执行动作
-1. **独占文件所有权切分（Exclusive File Ownership）**：
-   - 在启动并行 Subagents 前，必须在主智能体层面对所有涉及的文件进行严格的**排他性所有权切分**，确保同一文件在同一时间仅被一个子智能体持有写权限，杜绝 Git 写入冲突与覆盖。
-   - 每个子智能体在其独立范围完成后，必须执行对应模块的专项目标测试命令进行验证。
-2. **发布前说明文档全量同步**：
-   - 在执行 Git 提交前，必须主动检查并同步更新 4 份核心说明文档：
-     - `README.md` & `README_EN.md`：同步最新测试通过数量（如 356 项）、最新工作台架构与技术亮点；
-     - `CHANGELOG.md`：记录最新版本号、改动文件清单与核心突破；
-     - `docs/WORKFLOW.md`：保持操作步骤与当前页面结构（三大工作台）100% 对齐。
-3. **推送前预校验（Dry-run Verification）**：
-   - 在执行 `git push origin main` 之前，必须先在终端运行 `git push --dry-run origin main`，确认网络、鉴权凭据与分支映射无误后，再正式执行推送。
+
+1. **统一浅色瓷面与克制主色**：桌面工作台统一采用浅色瓷面底板（`#F5F5F7` / `#FFFFFF`）、细微发丝分割线与单一系统蓝（`#0071E3`）强调色；浮层导航按需使用 `.apple-glass-regular` / `.apple-glass-clear`，内容卡片保持纯净无过度阴影与堆叠模糊。
+2. **保障 WCAG AA 对比度与焦点可达**：禁止使用全局 `!important` 击穿内联卡片色值；所有可交互控件提供清晰 `:focus-visible` 焦点环并支持键盘操作。
+3. **WebGL2 与高刷动画性能隔离**：
+   - 开场片头展示期间延迟挂载重型三维地图与后台大接口轮询，并在切入地图工作室时按需懒加载 `SpatialMap3D`；
+   - 规避 Windows ANGLE D3D11 下可能导致 `CONTEXT_LOST_WEBGL` 的不稳定阴影/柱体管线，视频层避免与高频开关的 `backdrop-filter` 抢占 DirectComposition 合成通道。
+4. **无障碍减动效兜底**：所有过渡动画尊重 `prefers-reduced-motion: reduce` 系统偏好设置。
 
 ### 约束限制
-- 严禁在未划分文件归属的情况下让多个 Subagents 并行修改同一批代码。
-- 重大重构完成后，严禁遗漏说明文档的同步更新。
+
+- 严禁在未评估帧率与显存开销的情况下于全局背景或视频上方大面积叠加动态高斯模糊滤镜。
+
+---
+
+## Part 11: Parallel Collaboration, Documentation Sync & Release Pre-Flight (并行协作、文档同步与发版预检规范)
+
+### 触发条件
+
+使用多智能体并行重构、完成重要里程碑准备提交代码或触发 GitHub Releases 打包前。
+
+### 执行动作
+
+1. **并行修改严格划分文件边界**：多任务并行时对写权限文件做排他切分，禁止多个并发任务同时写入同一文件。
+2. **核心文档同步矩阵**：
+   - 架构、功能或快捷键变化：同步更新 `README.md`、`README_EN.md`、`CHANGELOG.md`、`docs/ROADMAP_AND_STATUS.md`、`docs/WORKFLOW.md` 及对应 `docs/handover/` 或 `docs/practitioner/` 教程，并保持软件内置 `GuideHubSheet.tsx` / `tourSteps.ts` 文案一致；
+   - 变更后统一运行 `python scripts/check_docs_links.py` 校验全仓零断链。
+3. **双轨发版与推送前预检**：
+   - 日常前后端代码补丁优先通过 `hot-*` / `*-hot` 标签走约 45 秒增量热更新通道；涉及 Electron 内核、Python 依赖或片头媒体大改时再走完整 `v*` 标签 NSIS 离线安装器编译；
+   - 推送前执行全套自动化测试、`tools/secret_scan.py --strict-handover` 与 `git push --dry-run`。
+
+### 约束限制
+
+- 重大架构或用户可见交互改动不得遗漏文档同步与自动化校验门禁。

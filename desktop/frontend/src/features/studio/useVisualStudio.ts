@@ -222,7 +222,7 @@ export function useVisualStudio() {
     effectiveLabel: "内置离线预览（配置云端密钥后可生成写实效果图）",
     geminiConfigured: false,
     geminiModel: "gemini-nano-banana-2.1",
-    geminiModelLabel: "Gemini Nano Banana 2.1",
+    geminiModelLabel: "Nano Banana 2.1",
   });
   const [renderProgressMsg, setRenderProgressMsg] = useState<string>("");
 
@@ -296,7 +296,7 @@ export function useVisualStudio() {
             effectiveLabel: ps.effective_label || "内置离线概念合成",
             geminiConfigured: Boolean(ps.gemini_configured),
             geminiModel: activeModel,
-            geminiModelLabel: ps.gemini_model_label || "Gemini Nano Banana 2.1",
+            geminiModelLabel: ps.gemini_model_label || "Nano Banana 2.1",
           });
           setSelectedGeminiModel(activeModel);
         }

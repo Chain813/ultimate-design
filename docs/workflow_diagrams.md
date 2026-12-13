@@ -1,210 +1,112 @@
-# 城市更新平台核心流程图集
+# UltimateDESIGN 架构与数据流图集（`v7.3.0+`）
 
-以下是项目的三大核心流程图。**您可以在当前界面的右侧/独立窗口直接看到渲染出的图形！**
+> 本文档使用 Mermaid 图表直观呈现 **UltimateDESIGN (`urban-planning-system`)** 的四层原生桌面架构、六大工作室与 17 阶段业务数据流、对话式 AI 生图管线以及轻量化热更新校验与回滚时序。
 
-## 1. 核心系统架构图
+---
+
+## 一、四层原生桌面系统架构
+
+```mermaid
+flowchart TB
+    subgraph L1["L1 · Electron 35 原生壳层 (desktop/electron)"]
+        E1["main.cjs · 窗口 / 副屏大屏 / 令牌注入"]
+        E2["hotUpdater.cjs · SHA-256 校验 / 叠加加载 / 2次失败回滚"]
+        E3["app.asar.unpacked · 6张2K画幅 + 10段120fps视频"]
+    end
+
+    subgraph L2["L2 · React 19 工作台前端 (desktop/frontend)"]
+        F1["DesertRingIntro · 6页120fps开场导航"]
+        F2["WorkbenchShell · 6大工作室 + 快捷键 + GuideHub"]
+        F3["MapStageHost · 懒加载持久化 SpatialMap3D (MapLibre+Deck.gl)"]
+        F4["AigcCanvas · 类网页对话框 AI 生图与卷帘对比"]
+    end
+
+    subgraph L3["L3 · FastAPI Sidecar 服务层 (desktop/backend · 91接口)"]
+        B1["system.py (18) & copilot.py (3) · 设置 / 工程 / SSE RAG"]
+        B2["site_assets.py (13) & diagnosis.py (17) · 建库 / MVT / 句法 / 体块"]
+        B3["strategy_plan.py (12) & detail_aigc.py (12) · 博弈 / 总图 / 生图"]
+        B4["delivery_skills.py (16) · 导则 / 2.5D DXF / 图册 / SKILLS解析"]
+    end
+
+    subgraph L4["L4 · 空间计算、AI 与存储内核 (src/ + data/)"]
+        D1["单项目 workspace.duckdb + GeoParquet 缓存"]
+        D2["全局只读 data/rag_knowledge.json (国标/行标)"]
+        D3["rustworkx 空间句法 + AHP-MPI + GB 50180 日照估算"]
+        D4["BYOK 引擎: DeepSeek / Qwen / Ollama / Gemini / SD WebUI"]
+    end
+
+    E1 --> F1
+    E2 -. "覆盖前端 dist" .-> F2
+    E3 --> F1
+    F1 -->|"点击开始设计后才挂载"| F2
+    F2 --> F3
+    F2 --> F4
+    F2 & F3 & F4 -->|"127.0.0.1 + X-UD-Session-Token"| B1 & B2 & B3 & B4
+    E2 -. "前置 PYTHONPATH" .-> B1
+    B1 & B2 & B3 & B4 --> D1 & D2 & D3 & D4
+```
+
+---
+
+## 二、六大工作室与 17 阶段端到端数据流
 
 ```mermaid
 flowchart LR
-    classDef default fill:#1e293b,stroke:#64a0dc,stroke-width:1px,color:#e2e8f0;
-    classDef root fill:#0f172a,stroke:#38bdf8,stroke-width:2px,color:#38bdf8,font-weight:bold;
-    classDef group fill:#1e293b,stroke:#818cf8,stroke-width:1.5px,color:#818cf8;
-    
-    root(["城市更新智能推演平台"]):::root
-    
-    %% 层级 1
-    L1["🗄️ 数据底座层"]:::group
-    L2["🔧 引擎层"]:::group
-    L3["🖥️ 交互层 Streamlit"]:::group
-    L4["📡 数据总线"]:::group
-    
-    root --> L1
-    root --> L2
-    root --> L3
-    root --> L4
-    
-    %% 数据底座层子节点
-    L1 --> L1_1["空间矢量 (data/gis/)"]
-    L1_1 --> L1_1_1["Boundary_Scope.geojson"]
-    L1_1 --> L1_1_2["Building_Footprints.geojson"]
-    L1_1 --> L1_1_3["Key_Plots_District.json"]
-    L1_1 --> L1_1_4["road_clipped / rail_clipped / landuse_clipped"]
-    
-    L1 --> L1_2["统计表格 (data/csv/)"]
-    L1_2 --> L1_2_1["Changchun_POI_Real.csv POI兴趣点"]
-    L1_2 --> L1_2_2["Traffic_Real.csv / Traffic_Flow.csv"]
-    L1_2 --> L1_2_3["GVI_Results_Analysis.csv 街景品质"]
-    L1_2 --> L1_2_4["建筑年代 / 房价 / 地价 / 日照分析"]
-    
-    L1 --> L1_3["街景与文本 (data/streetview/ & meta/)"]
-    L1_3 --> L1_3_1["458个采样点四方向照片 (heading_*.jpg)"]
-    L1_3 --> L1_3_2["rag_knowledge.json 政策知识库"]
-    L1_3 --> L1_3_3["mission_text.txt 任务书 / 约束"]
-    
-    L1 --> L1_4["前端静态 (static/)"]
-    L1_4 --> L1_4_1["buildings / landuse / water / protected_buildings.geojson"]
-    
-    %% 引擎层子节点
-    L2 --> L2_1["LLM 引擎 Ollama"]
-    L2_1 --> L2_1_1["多主体角色推理"]
-    L2_1 --> L2_1_2["策略文书生成 / 导则条文翻译"]
-    
-    L2 --> L2_2["SD 引擎 Stable Diffusion"]
-    L2_2 --> L2_2_1["ControlNet 空间约束 (Canny/MLSD/Depth/Seg)"]
-    L2_2 --> L2_2_2["Before/After 推演 / 概念总平面生形"]
-    
-    L2 --> L2_3["空间分析 & RAG 引擎"]
-    L2_3 --> L2_3_1["AHP-MPI 更新潜力测度模型"]
-    L2_3 --> L2_3_2["BGE-Micro / Jieba 政策合规预审"]
-    
-    L2 --> L2_4["NLP / 提示词 / 评估引擎"]
-    L2_4 --> L2_4_1["社交媒体情感分析"]
-    L2_4 --> L2_4_2["三级精度图纸提示词引擎 / A3图框 PIL"]
-    L2_4 --> L2_4_3["Gemma Vision + DeepSeek 双重评分评级"]
-    
-    %% 交互层子节点
-    L3 --> L3_1["首页 数字孪生HUD"]
-    L3 --> L3_2["14个功能页面 (00-16 合并)"]
-    L3 --> L3_3["证据链进度条 (render_evidence_chain_bar)"]
-    
-    %% 数据总线子节点
-    L4 --> L4_1["stage_bus 跨阶段数据总线"]
-    L4 --> L4_2["stage_keys.py 键名常量防止硬编码"]
-    L4 --> L4_3["require_upstream 依赖自动校验"]
+    S0["项目概览 (Ctrl+0)\n新建库 / 工程隔离"] --> S1["01 基地建库 (Ctrl+1)\nStage 00-03\n16城预设 · OSM · 矢量 · 政策PDF"]
+    S1 --> S2["02 空间诊断 (Ctrl+2)\nStage 04-05\nrustworkx句法 · AHP-MPI · 体块参数"]
+    S2 --> S3["03 博弈共识 (Ctrl+3)\nStage 06-07\n愿景对标 · 三方协商 · 策略矩阵"]
+    S3 --> S4["04 空间规划 (Ctrl+4)\nStage 08-09\n总图与GB 50137平衡 · 四大专项"]
+    S4 --> S5["05 地段生形 (Ctrl+5)\nStage 15 / 10\nGIS白模锁形 · 对话生图 · 卷帘对比"]
+    S5 --> S6["06 导则与交付 (Ctrl+6)\nStage 11-13 / 16\n分期 · 9章Word · 2.5D DXF · A3图册 · 规范听证"]
+    S6 --> S7["独立副屏演示大屏\nCtrl+Shift+D · Stage 14"]
+    S2 -. "共享持久化 SpatialMap3D" .- S4
+    S1 -. "共享持久化 SpatialMap3D" .- S2
 ```
 
-## 2. 数据管线解析图
+---
+
+## 三、对话式 AI 视觉生图管线（`05 地段生形`）
 
 ```mermaid
 flowchart LR
-    classDef default fill:#1e293b,stroke:#64a0dc,stroke-width:1px,color:#e2e8f0;
-    classDef root fill:#0f172a,stroke:#38bdf8,stroke-width:2px,color:#38bdf8,font-weight:bold;
-    classDef group fill:#1e293b,stroke:#818cf8,stroke-width:1.5px,color:#818cf8;
-
-    root(["数据管线 Data Pipeline"]):::root
-    
-    L1["📥 原始数据入口"]:::group
-    L2["🔄 数据处理中枢"]:::group
-    L3["📤 数据总线输出 (stage_bus)"]:::group
-    
-    root --> L1
-    root --> L2
-    root --> L3
-    
-    %% 原始数据入口
-    L1 --> L1_1["GIS 空间数据"]
-    L1_1 --> L1_1_1["Boundary_Scope.geojson 研究红线边界"]
-    L1_1 --> L1_1_2["Building_Footprints.geojson 建筑轮廓底面"]
-    L1_1 --> L1_1_3["Key_Plots_District.json 5个重点地块"]
-    L1_1 --> L1_1_4["road_clipped / rail_clipped / landuse_clipped.geojson"]
-    
-    L1 --> L1_2["CSV 统计数据"]
-    L1_2 --> L1_2_1["Changchun_POI_Real.csv POI兴趣点"]
-    L1_2 --> L1_2_2["Traffic_Real.csv 交通设施 / Traffic_Flow.csv"]
-    L1_2 --> L1_2_3["GVI_Results_Analysis.csv 绿视率分析"]
-    L1_2 --> L1_2_4["Building_Years / House_Prices / Land_Prices / Sunshine_*.csv"]
-    
-    L1 --> L1_3["街景与文本资料"]
-    L1_3 --> L1_3_1["Point_*/heading_*.jpg 四方向街景照片"]
-    L1_3 --> L1_3_2["任务书 & 约束 / 政策法规 RAG 语料"]
-    
-    %% 数据处理中枢
-    L2 --> L2_1["paths.py 全局路径注册 / data_categories.py"]
-    L2 --> L2_2["spatial_data_injector.py 数据→文本桥梁"]
-    L2 --> L2_3["spatial_engine.py 空间统计 / site_diagnostic_engine.py"]
-    
-    %% 数据总线输出
-    L3 --> L3_1["05_diagnosis_report / 05_mpi_ranking / 05_radar_data"]
-    L3 --> L3_2["06_design_concept / 07_strategy_matrix / 07_negotiation_result"]
-    L3 --> L3_3["08_spatial_structure / 08_landuse_sandbox / 09_traffic_system"]
-    L3 --> L3_4["10_plot_design / 10_before_after / 12_design_guideline / 13_final_report"]
+    I1["目标地块 GIS 3D 白模\n(可选空间锚定)"] --> P["AigcCanvas 对话工作台\n模式: gis_guided / photo_guided / text_only"]
+    I2["最多 4 张参考图\n拖拽 / Ctrl+V 粘贴"] --> P
+    I3["自然语言提示词\n+ 4套学生范例 / LLM润色"] --> P
+    P --> R{"IMAGE_PROVIDER 路由"}
+    R -->|"1. 云端推荐 (零显卡)"| G["Gemini Interactions API\nUrbanDraw / Google AI Studio\n1K 或 2K 输出"]
+    R -->|"2. 内网保密 (本地显卡)"| SD["本地 SD WebUI + ControlNet\nhttp://127.0.0.1:7860"]
+    R -->|"3. 零配置兜底"| OF["离线概念合成引擎"]
+    G & SD & OF --> GAL["画廊卡片 + 全屏灯箱"]
+    GAL -->|"点击「继续修改」锁定基准图"| P
+    GAL -->|"一键「设为对比」"| SW["Stage 10 卷帘对比\n改造前 vs 改造后"]
 ```
 
-## 3. 规划图册清单总表
+---
+
+## 四、轻量化热更新与双次失败自动回滚时序（`hotUpdater.cjs`）
 
 ```mermaid
-flowchart LR
-    classDef default fill:#1e293b,stroke:#64a0dc,stroke-width:1px,color:#e2e8f0;
-    classDef root fill:#0f172a,stroke:#38bdf8,stroke-width:2px,color:#38bdf8,font-weight:bold;
-    classDef group fill:#1e293b,stroke:#818cf8,stroke-width:1.5px,color:#818cf8;
+sequenceDiagram
+    participant User as 用户 / 桌面壳 (Electron)
+    participant Updater as hotUpdater.cjs
+    participant Feed as GitHub Releases / 内网镜像
+    participant App as React 前端 + FastAPI 后端
 
-    root(["规划图册 (7大章节 / 84张图纸)"]):::root
-    
-    C1["01 项目认知篇"]:::group
-    C2["02 数据诊断篇"]:::group
-    C3["03 价值评估篇"]:::group
-    C4["04 策略生成篇"]:::group
-    C5["05 整体概念设计和更新"]:::group
-    C6["06 重点地段更新改造设计"]:::group
-    C7["07 技术推演与实施篇"]:::group
-    
-    root --> C1
-    root --> C2
-    root --> C3
-    root --> C4
-    root --> C5
-    root --> C6
-    root --> C7
-    
-    C1 --> C1_1["封面 / 目录 / 项目背景图"]
-    C1 --> C1_2["区位 / 研究范围 / 周边关系分析图"]
-    C1 --> C1_3["上位规划解读 / 历史沿革 / 案例借鉴图"]
-    
-    C2 --> C2_1["数字孪生技术框架图 / 用地现状分析图"]
-    C2 --> C2_2["建筑现状（高度/风貌）/ 道路交通现状图"]
-    C2 --> C2_3["空间句法可达性 / POI功能活力分析图"]
-    C2 --> C2_4["社交媒体情感分析图 / 四大问题诊断总图"]
-    
-    C3 --> C3_1["遗产价值评估热力图 / 风貌敏感度评价图"]
-    C3 --> C3_2["更新潜力评价图 / 保护与更新冲突图 / 综合评价分区图"]
-    
-    C4 --> C4_1["设计理念 / 更新目标体系 / 总体策略图"]
-    C4 --> C4_2["更新模式分区 / 功能策划 / 空间结构规划图"]
-    
-    C5 --> C5_1["总平面图 / 鸟瞰效果图"]
-    C5 --> C5_2["道路交通系统规划 / 公共空间系统 / 风貌控制图 / 规划指标表"]
-    
-    C6 --> C6_1["重点地块1-5深化设计（各9张）"]
-    C6_1 --> C6_2["现状/定位/平面 / AIGC推演/人视/建筑 / 街道断面/改造对比 / 运营场景"]
-    
-    C7 --> C7_1["AIGC技术推演过程图 / 实施分期图"]
-    C7 --> C7_2["运营管理建议图 / 更新成效评估图"]
+    User->>Updater: 启动 UltimateDESIGN
+    Updater->>Updater: 检查 %APPDATA%/UltimateDESIGN/hot-bundles 激活态
+    alt 存在待确认补丁且连续失败 >= 2 次
+        Updater->>Updater: 自动撤销坏补丁并回滚至原始安装基座
+    else 补丁正常有效
+        Updater->>App: 优先加载 hot-bundles 前端 dist 与 PYTHONPATH 补丁
+    end
+    App->>Updater: 页面渲染完成 -> IPC confirmHotBundleBoot()
+    Updater->>Updater: 清零失败计数，标记补丁稳定
+    Note over User,Updater: 启动 9 秒后低优先级静默检查更新（不卡首屏）
+    Updater->>Feed: GET hot-update-manifest.json (数 KB)
+    alt 发现新版且满足 minShellVersion
+        Feed-->>Updater: 返回下载地址与 SHA-256
+        User->>Updater: 确认拉取更新（或手动导入本地 .zip）
+        Updater->>Updater: 校验 SHA-256 + 逐条 CRC-32 + Zip-Slip 防护
+        Updater->>User: 写入 hot-bundles 并提示重启生效
+    end
 ```
-
-## 4. 「矢量-光栅-ControlNet」空间约束制图工作流图
-
-```mermaid
-flowchart LR
-    classDef default fill:#1e293b,stroke:#64a0dc,stroke-width:1px,color:#e2e8f0;
-    classDef root fill:#0f172a,stroke:#38bdf8,stroke-width:2px,color:#38bdf8,font-weight:bold;
-    classDef group fill:#1e293b,stroke:#818cf8,stroke-width:1.5px,color:#818cf8;
-
-    root(["「矢量-光栅-ControlNet」空间约束制图"]):::root
-    
-    C1["01 刚性投影转换"]:::group
-    C2["02 ControlNet 控制管线"]:::group
-    C3["03 动态设计说明生成"]:::group
-    C4["04 Pillow排版与多进程"]:::group
-    
-    root --> C1
-    root --> C2
-    root --> C3
-    root --> C4
-    
-    C1 --> C1_1["克服普通 AIGC 位置偏移与结构散乱缺点"]
-    C1 --> C1_2["将 GIS 用地/道路红线等矢量几何高分辨率渲染"]
-    C1 --> C1_3["生成带国标规范色值的光栅掩膜，保留精确物理轮廓"]
-    
-    C2 --> C2_1["将光栅掩膜作为 Stable Diffusion 控制输入"]
-    C2 --> C2_2["配合 Canny (边缘) 或 Segmentation (分割) 控制层"]
-    C2 --> C2_3["在建筑基底、道路中线和用地类型实现像素级位置对齐"]
-    
-    C3 --> C3_1["在出图封装排版阶段，自动调用 DeepSeek-V4-Pro"]
-    C3 --> C3_2["读取底层实测物理空间指标，自动生成设计说明文本"]
-    C3 --> C3_3["消除传统修改滞后性，实现『图面-指标-说明』绝对互锁"]
-    
-    C4 --> C4_1["使用 Pillow 画布拼合效果图、图框、图例与说明"]
-    C4 --> C4_2["使用 Python 多进程 (Multiprocessing) 编译引擎"]
-    C4 --> C4_3["快速并行编译 26 张 A3 规划图纸，大幅缩短出图时间"]
-```
-

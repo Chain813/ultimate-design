@@ -612,7 +612,11 @@ def _build_before_after_payload(
             ROOT_DIR / "static" / "research_scope_2d.png",
             ROOT_DIR / "assets" / "03_spatial_diagnosis.png",
         ]
-        before_url = "/static/research_scope_2d.png" if sv_candidates[0].exists() else "/assets/03_spatial_diagnosis.png"
+        before_url = (
+            "/static/research_scope_2d.png"
+            if sv_candidates[0].exists()
+            else "/legacy-assets/03_spatial_diagnosis.png"
+        )
 
     # Resolve After image URL (latest AIGC render or renewal scheme asset)
     after_url = src.get("after_url") or src.get("after_image_url")
@@ -623,7 +627,11 @@ def _build_before_after_payload(
             pngs = sorted(aigc_dir.glob("*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
             if pngs:
                 latest_aigc = f"/output/aigc/{pngs[0].name}"
-        after_url = latest_aigc or "/assets/05_design_inference.png"
+        after_url = latest_aigc or (
+            "/legacy-assets/05_design_inference.png"
+            if (ROOT_DIR / "assets" / "05_design_inference.png").exists()
+            else "/static/05_design_inference.png"
+        )
 
     gvi_before = float(src.get("gvi_before") or tp.get("gvi_mean", 13.8))
     gvi_after = float(src.get("gvi_after") or 28.6)
@@ -720,8 +728,8 @@ def _scan_aigc_gallery_and_basemaps() -> tuple[list[dict[str, Any]], list[dict[s
     candidates = [
         ("GIS 规划范围现状底图", ROOT_DIR / "static" / "research_scope_2d.png", "/static/research_scope_2d.png"),
         ("总体语义底稿图 (300DPI)", get_writable_output_dir() / "high_precision" / "总体语义底稿图_Masterplan_Semantic.png", "/output/high_precision/总体语义底稿图_Masterplan_Semantic.png"),
-        ("重点地段空间诊断底图", ROOT_DIR / "assets" / "03_spatial_diagnosis.png", "/assets/03_spatial_diagnosis.png"),
-        ("AIGC 街区微更新示范参考", ROOT_DIR / "assets" / "05_design_inference.png", "/assets/05_design_inference.png"),
+        ("重点地段空间诊断底图", ROOT_DIR / "assets" / "03_spatial_diagnosis.png", "/legacy-assets/03_spatial_diagnosis.png"),
+        ("AIGC 街区微更新示范参考", ROOT_DIR / "assets" / "05_design_inference.png", "/legacy-assets/05_design_inference.png"),
     ]
     if get_active_project_id() == DEFAULT_PROJECT_ID:
         for label, path, url in candidates:

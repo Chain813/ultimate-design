@@ -1,0 +1,147 @@
+export type NanoBananaEngineTab = "image" | "video";
+
+export type ImageStudioMode =
+  | "generate"
+  | "inpaint"
+  | "transparent"
+  | "segment"
+  | "upscale"
+  | "svg_layering"
+  | "layer_decompose";
+
+export type VideoStudioMode =
+  | "text_to_video"
+  | "image_to_video"
+  | "first_last_frame"
+  | "reference_to_video"
+  | "edit"
+  | "extend";
+
+export interface ImagePriceEntry {
+  usd: number;
+  cny_ref: number;
+  batch_usd: number;
+}
+
+export interface NanoBananaImageModel {
+  id: string;
+  label: string;
+  short_label: string;
+  tier: string;
+  resolutions: string[];
+  max_refs: number;
+  thinking_levels: string[];
+  default_thinking: string;
+  capabilities: string[];
+  pricing_usd: Record<string, number>;
+  pricing: Record<string, ImagePriceEntry>;
+  tokens: Record<string, number>;
+  supports_search_grounding: boolean;
+}
+
+export interface CostEstimate {
+  model?: string;
+  image_size?: string;
+  resolution?: string;
+  duration_sec?: number;
+  tokens?: number;
+  usd: number;
+  cny_ref: number;
+  batch_usd?: number;
+  unit_label?: string;
+  note?: string;
+}
+
+export interface OmniVideoModelSpec {
+  id: string;
+  label: string;
+  short_label: string;
+  resolutions: ("360p" | "720p" | "1080p" | "4k")[];
+  aspect_ratios: ("16:9" | "9:16")[];
+  modes: VideoStudioMode[];
+  max_refs: number;
+  duration_min: number;
+  duration_max: number;
+  interpolation_duration_max: number;
+  extension_duration_max: number;
+  pricing_usd_per_sec: Record<string, number>;
+  paid_tier_only: boolean;
+  sample_5s: Record<string, CostEstimate>;
+}
+
+export interface NanoBananaCatalog {
+  configured: boolean;
+  base_url: string;
+  gateway_label: string;
+  studio_default_model: string;
+  configured_default_model: string;
+  usd_to_cny_ref: number;
+  translation_available: boolean;
+  aspect_ratios: string[];
+  image_models: NanoBananaImageModel[];
+  video_model: OmniVideoModelSpec;
+  site_views: { id: string; label: string }[];
+}
+
+export interface UploadedMediaItem {
+  kind: "image" | "video";
+  filename: string;
+  path: string;
+  url: string;
+  width?: number;
+  height?: number;
+  has_alpha?: boolean;
+  size_bytes?: number;
+}
+
+export interface StudioCitation {
+  title: string;
+  url: string;
+}
+
+export interface NanoBananaTurn {
+  id: string;
+  kind: "image" | "video";
+  mode: string;
+  model: string;
+  model_label?: string;
+  prompt: string;
+  translated_prompt?: string;
+  was_translated?: boolean;
+  reference_urls?: string[];
+  reference_paths?: string[];
+  image_url?: string;
+  image_path?: string;
+  width?: number;
+  height?: number;
+  has_alpha?: boolean;
+  aspect_ratio?: string;
+  image_size?: string;
+  svg_url?: string;
+  svg_path?: string;
+  layer_urls?: string[];
+  layer_paths?: string[];
+  video_url?: string;
+  video_path?: string;
+  video_uri?: string;
+  resolution?: string;
+  duration_sec?: number;
+  file_size_bytes?: number;
+  interaction_id?: string;
+  latency_ms?: number;
+  notes?: string;
+  cost_estimate?: CostEstimate;
+  charged_yuan?: string;
+  balance_yuan?: string;
+  search_suggestions_html?: string;
+  citations?: StudioCitation[];
+  created_at: string;
+}
+
+export interface NanoBananaSession {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  turns: NanoBananaTurn[];
+}

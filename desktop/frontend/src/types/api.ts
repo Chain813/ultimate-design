@@ -1,9 +1,10 @@
-export type StudioId = "overview" | "site" | "diagnosis" | "strategy" | "masterplan" | "studio" | "delivery" | "datav-popout";
+export type StudioId = "overview" | "site" | "diagnosis" | "strategy" | "masterplan" | "studio" | "delivery" | "nano-banana" | "datav-popout";
 
 export type InspectorTabId =
   | "projects" | "jobs" | "intake" | "audit" | "documents"
   | "syntax" | "targeting" | "massing" | "vision" | "negotiation" | "matrix"
-  | "landuse" | "systems" | "detail" | "aigc" | "phasing" | "guideline" | "atlas" | "hearing";
+  | "landuse" | "systems" | "detail" | "aigc" | "phasing" | "guideline" | "atlas" | "hearing"
+  | "image" | "video";
 
 export type StudioRoute = "home" | "wb1" | "wb2" | "wb3" | "datav-popout";
 
@@ -137,8 +138,72 @@ export interface MpiResult {
   [key: string]: any;
 }
 
+export type MapDrawMode = "none" | "plot" | "syntax-scope";
+
+export interface OsmContextMeta {
+  mounted: boolean;
+  osm_dir?: string;
+  province_id?: string;
+  region?: string;
+  data_year?: string;
+  snapshot_date?: string;
+  buffer_m?: number;
+  dx_m?: number;
+  dy_m?: number;
+  mask_expand_m?: number;
+  layer_states?: Record<string, string>;
+  context_counts?: Record<string, number>;
+  fused_counts?: Record<string, { user: number; osm_context: number; status?: string }>;
+  attribution?: string;
+  project_version?: number;
+  [key: string]: any;
+}
+
+export interface GisProvinceEntry {
+  id: string;
+  name_zh: string;
+  pinyin: string;
+  adcode: string;
+  approx_mb: number;
+  geofabrik_url: string;
+  github_asset: string;
+  github_url: string;
+  crs: string;
+  license: string;
+  attribution: string;
+  mirror_snapshot_month: string;
+  mirror_snapshot_date?: string;
+  data_year: string;
+}
+
+export interface LocalGisDownloadItem {
+  dataset_id: string;
+  kind: "osm_province" | "admin_boundary" | string;
+  province_id?: string;
+  adcode?: string;
+  region: string;
+  data_year: string;
+  snapshot_month?: string;
+  snapshot_date?: string;
+  baseline?: string;
+  approval_no?: string;
+  crs: string;
+  source: string;
+  extract_dir?: string;
+  output_dir?: string;
+  geojson_path?: string | null;
+  shp_path?: string | null;
+  size_bytes?: number;
+  audit?: { status: string; layer_count: number; issue_count: number };
+  [key: string]: any;
+}
+
 export interface SpatialSyntaxSummary {
   total_segments: number;
+  computed_segments?: number;
+  user_segments?: number;
+  osm_segments?: number;
+  stitched_crossings?: number;
   max_int_r400?: number;
   mean_int_r400?: number;
   max_int_r800?: number;
@@ -147,6 +212,14 @@ export interface SpatialSyntaxSummary {
   mean_int_rn?: number;
   max_choice_norm?: number;
   mean_choice_norm?: number;
+  scope_mode?: "full" | "boundary" | "custom_polygon" | string;
+  buffer_m?: number;
+  include_osm_context?: boolean;
+  include_footpaths?: boolean;
+  osm_data_year?: string;
+  weight_model?: string;
+  scope_geojson?: GeoJsonFeature | null;
+  project_version?: number;
   top_roads?: Array<Record<string, any>>;
   [key: string]: any;
 }
@@ -253,3 +326,77 @@ export interface StudioCityPreset {
 export type SyntaxMetricKey = "int_r400" | "int_r800" | "int_rn" | "choice_norm";
 
 export type SolarSeasonKey = "winter" | "great_cold" | "equinox" | "summer";
+
+export type BuildingExtractTargetMode =
+  | "osm_context_enrich"
+  | "project_buildings"
+  | "export_only";
+
+export interface RsKernelStatus {
+  rust_available: boolean;
+  mode: "rust_cdylib" | "python_fallback" | string;
+  version: number | null;
+  dll_path: string | null;
+}
+
+export interface BuildingExtractStatusPayload {
+  status: string;
+  rust_kernel: RsKernelStatus;
+  default_city62_dir: string;
+  rar_extractor: string | null;
+  rar_extractor_path: string | null;
+  project_id: string;
+  project_name: string;
+  active_city: string;
+  project_bbox: [number, number, number, number] | null;
+  torch_device: string;
+  gba: {
+    data_year: string;
+    license: string;
+    citation: string;
+  };
+}
+
+export interface City62CatalogEntry {
+  city: string;
+  source_format: string;
+  source_path: string;
+  source_name: string;
+  source_size_bytes: number;
+  approx_mb: number;
+  cached: boolean;
+  parquet_path: string | null;
+  feature_count: number | null;
+  bbox: [number, number, number, number] | null;
+  mean_floor: number | null;
+  recommended: boolean;
+}
+
+export interface City62CatalogPayload {
+  status: string;
+  source_dir: string;
+  source_exists: boolean;
+  cache_dir: string;
+  rar_extractor: string | null;
+  rar_extractor_path: string | null;
+  city_count: number;
+  cached_count: number;
+  cities: City62CatalogEntry[];
+  license_notice: string;
+}
+
+export interface RsImageryInspectPayload {
+  status: string;
+  image_path: string;
+  file_name: string;
+  format: string;
+  width: number;
+  height: number;
+  bands: number;
+  georeferenced: boolean;
+  crs: string;
+  bbox: [number, number, number, number] | null;
+  gsd_m_per_px: number | null;
+  used_project_fallback_bbox?: boolean;
+  rust_kernel?: RsKernelStatus;
+}

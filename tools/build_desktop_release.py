@@ -5,7 +5,7 @@
 Stages and compiles a 100% self-contained Windows desktop application & NSIS setup installer
 that runs completely standalone and offline on a brand-new blank Windows PC:
   1. React 19 + TypeScript + MapLibre/Deck.GL + ECharts 5 (`resources/app.asar`, 0ms `app://` boot).
-  2. Complete Backend & Domain Engines (`resources/workspace/{desktop/backend,src,config,tools/drawings,SKILLS.md}`).
+  2. Complete Backend & Domain Engines (`resources/workspace/{desktop/backend,src,native/rs_building_kernel/bin,config,tools/drawings,SKILLS.md}`).
   3. Clean Core Spatial Data + Statutory RAG Knowledge Base + Pre-baked GeoParquet Cache
      (excludes 7.9 GB raw archives, excludes personal configs & `.env`, excludes `data/streetview/`
      since streetview uses BYOK user-supplied Baidu Map AK).
@@ -169,6 +169,14 @@ def stage_standalone_workspace() -> None:
         exclude_dirs=["__pycache__"],
         exclude_files=["*.pyc", "*.pyo"],
     )
+    rs_kernel_bin_src = REPO_ROOT / "native" / "rs_building_kernel" / "bin"
+    if rs_kernel_bin_src.exists():
+        _robocopy(
+            rs_kernel_bin_src,
+            BUNDLED_WORKSPACE / "native" / "rs_building_kernel" / "bin",
+            exclude_dirs=["target", "__pycache__"],
+            exclude_files=["*.pdb", "*.exp", "*.lib"],
+        )
 
     # 2. Safe config files only (zero personal student_info / .env)
     cfg_dst = BUNDLED_WORKSPACE / "config"
@@ -177,13 +185,22 @@ def stage_standalone_workspace() -> None:
         if f.is_file() and f.name not in EXCLUDED_CONFIG_FILES:
             shutil.copy2(f, cfg_dst / f.name)
 
-    # 3. SKILLS.md + LICENSE + handover docs + essential drawing tools
+    # 3. SKILLS.md + LICENSE + documentation platform + essential drawing tools
     for root_doc in ("SKILLS.md", "LICENSE"):
         if (REPO_ROOT / root_doc).exists():
             shutil.copy2(REPO_ROOT / root_doc, BUNDLED_WORKSPACE / root_doc)
+    docs_dst = BUNDLED_WORKSPACE / "docs"
+    docs_dst.mkdir(parents=True, exist_ok=True)
+    for top_doc in ("README.md", "ROADMAP_AND_STATUS.md"):
+        doc_path = REPO_ROOT / "docs" / top_doc
+        if doc_path.exists():
+            shutil.copy2(doc_path, docs_dst / top_doc)
     handover_src = REPO_ROOT / "docs" / "handover"
     if handover_src.exists():
-        _robocopy(handover_src, BUNDLED_WORKSPACE / "docs" / "handover")
+        _robocopy(handover_src, docs_dst / "handover")
+    practitioner_src = REPO_ROOT / "docs" / "practitioner"
+    if practitioner_src.exists():
+        _robocopy(practitioner_src, docs_dst / "practitioner")
     tools_dst = BUNDLED_WORKSPACE / "tools"
     tools_dst.mkdir(parents=True, exist_ok=True)
     if (REPO_ROOT / "tools" / "drawings").exists():
@@ -336,7 +353,7 @@ def create_windows_shortcut(target_exe: Path, shortcut_path: Path, icon_path: Pa
         f'$sc = $ws.CreateShortcut("{shortcut_path}"); '
         f'$sc.TargetPath = "{target_exe}"; '
         f'$sc.WorkingDirectory = "{target_exe.parent}"; '
-        f'$sc.Description = "UltimateDESIGN v7.0 原生桌面工作站 (全离线零依赖独立版)"; '
+        f'$sc.Description = "UltimateDESIGN v{APP_VERSION} 原生桌面工作站 (全离线零依赖独立版)"; '
     )
     if icon_path.exists():
         ps_script += f'$sc.IconLocation = "{icon_path},0"; '

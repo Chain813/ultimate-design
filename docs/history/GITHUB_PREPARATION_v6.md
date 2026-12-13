@@ -1,3 +1,5 @@
+﻿> **[历史归档文档]** 本文档为早期版本工程快照，仅作历史溯源参考，不再代表当前 `v7.2.1+` 平台现状。请前往 [项目主页](../../README.md) 与 [全平台文档中心](../README.md) 查看最新文档。
+
 # ultimateDESIGN GitHub 上传与发布准备指南
 
 本指南为团队及个人开发者提供将 **ultimateDESIGN** 决策支持平台安全、规范地上传至 GitHub 的标准流程。通过执行本流程，可以确保代码库的纯净度，避免泄露敏感密钥（API Key），并规避大体积 GIS 数据文件导致的推送失败问题。
@@ -24,7 +26,7 @@ python tools/check_env.py
 python -m pytest
 ```
 > [!IMPORTANT]
-> 必须确保测试通过率为 100%。如果存在失败用例，请参照 [BUG_REPORT.md](./BUG_REPORT.md) 的排查思路修复后再进行上传。
+> 必须确保测试通过率为 100%。如果存在失败用例，请参照历史排错记录排查修复后再进行上传。
 
 ---
 
@@ -36,7 +38,7 @@ python tools/secret_scan.py
 ```
 #### 凭证清理与轮换标准：
 1. **本地配置文件**：确保根目录下仅有本地专用的 `.env`，该文件已被 `.gitignore` 排除在外，绝对不会被提交。
-2. **凭据占位模版**：仓库中只应存在 [`.env.example`](./.env.example)，其中所有 API Key 必须使用标准的占位符说明（如 `YOUR_DEEPSEEK_API_KEY`）。
+2. **凭据占位模版**：仓库中只应存在 [`.env.example`](../../.env.example)，其中所有 API Key 必须使用标准的占位符说明（如 `YOUR_DEEPSEEK_API_KEY`）。
 3. **历史提交清理**：若通过 `secret_scan.py` 审计发现 Git 历史提交中包含真实密钥，必须使用工具清理历史提交：
    ```powershell
    git filter-repo --path <泄露文件名> --invert-paths
@@ -57,7 +59,7 @@ python scripts/package_skeleton.py
 - 自动读取并应用 `.gitignore` 中的过滤规则。
 - 自动对虚拟环境（`.venv`、`venv`、`.runtime-packages`）进行剪枝跳过。
 - 自动过滤所有体积超过 **10MB** 的大资产文件（如大型 geojson、mp4 录屏、psd 模板、bin 模型），并就地生成描述文件。
-- 打包结果将输出至项目根目录下的 [`ultimate_design_skeleton.zip`](./ultimate_design_skeleton.zip)。
+- 打包结果将输出至项目根目录下的 `ultimate_design_skeleton.zip`。
 
 ---
 

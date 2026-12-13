@@ -1,0 +1,522 @@
+import { Box, Globe, Layers, Loader2, Sparkles, Video } from "lucide-react";
+import { AppleButton } from "../../components/ui";
+import type {
+  ImageStudioMode,
+  NanoBananaCatalog,
+  NanoBananaEngineTab,
+  NanoBananaImageModel,
+  VideoStudioMode,
+} from "./types";
+
+const IMAGE_MODE_ITEMS: { id: ImageStudioMode; label: string; cap?: string }[] = [
+  { id: "generate", label: "标准生图" },
+  { id: "inpaint", label: "蒙版重绘", cap: "inpaint" },
+  { id: "transparent", label: "透明素材", cap: "transparent" },
+  { id: "segment", label: "主体抠图", cap: "segment" },
+  { id: "upscale", label: "无损超分", cap: "upscale" },
+  { id: "svg_layering", label: "矢量 SVG", cap: "svg_layering" },
+  { id: "layer_decompose", label: "拆层导出", cap: "layer_decompose" },
+];
+
+const VIDEO_MODE_ITEMS: { id: VideoStudioMode; label: string }[] = [
+  { id: "text_to_video", label: "文生视频" },
+  { id: "image_to_video", label: "图生视频" },
+  { id: "first_last_frame", label: "首尾帧过渡" },
+  { id: "reference_to_video", label: "多图参考" },
+  { id: "edit", label: "修改视频" },
+  { id: "extend", label: "续写视频" },
+];
+
+const COMMON_RATIOS = ["16:9", "4:3", "3:2", "1:1", "3:4", "9:16", "21:9", "4:1"];
+
+interface NanoBananaInspectorProps {
+  engineTab: NanoBananaEngineTab;
+  catalog: NanoBananaCatalog | null;
+  selectedModel: string;
+  onSelectModel: (id: string) => void;
+  imageMode: ImageStudioMode;
+  onSelectImageMode: (mode: ImageStudioMode) => void;
+  imageSize: string;
+  onSelectImageSize: (size: string) => void;
+  aspectRatio: string;
+  onSelectAspectRatio: (ratio: string) => void;
+  background: "auto" | "opaque" | "transparent";
+  onSelectBackground: (bg: "auto" | "opaque" | "transparent") => void;
+  thinkingLevel: "minimal" | "medium" | "high";
+  onSelectThinkingLevel: (level: "minimal" | "medium" | "high") => void;
+  enableSearchGrounding: boolean;
+  onToggleSearchGrounding: (v: boolean) => void;
+  layerCount: number;
+  onChangeLayerCount: (n: number) => void;
+  siteViewPreset: string;
+  onChangeSiteViewPreset: (v: string) => void;
+  siteControlMode: "depth" | "canny";
+  onChangeSiteControlMode: (v: "depth" | "canny") => void;
+  capturingSite: boolean;
+  onCaptureSiteBase: () => void;
+  // Video props
+  videoMode: VideoStudioMode;
+  onSelectVideoMode: (mode: VideoStudioMode) => void;
+  videoResolution: "360p" | "720p" | "1080p" | "4k";
+  onSelectVideoResolution: (res: "360p" | "720p" | "1080p" | "4k") => void;
+  videoAspectRatio: "16:9" | "9:16";
+  onSelectVideoAspectRatio: (ar: "16:9" | "9:16") => void;
+  videoDuration: number;
+  onChangeVideoDuration: (sec: number) => void;
+}
+
+function formatPriceLine(model: NanoBananaImageModel): string {
+  return model.resolutions
+    .map((res) => {
+      const p = model.pricing?.[res];
+      if (!p) return res;
+      return `${res} ¥${p.cny_ref.toFixed(2)}`;
+    })
+    .join(" · ");
+}
+
+export function NanoBananaInspector(props: NanoBananaInspectorProps) {
+  const {
+    engineTab,
+    catalog,
+    selectedModel,
+    onSelectModel,
+    imageMode,
+    onSelectImageMode,
+    imageSize,
+    onSelectImageSize,
+    aspectRatio,
+    onSelectAspectRatio,
+    background,
+    onSelectBackground,
+    thinkingLevel,
+    onSelectThinkingLevel,
+    enableSearchGrounding,
+    onToggleSearchGrounding,
+    layerCount,
+    onChangeLayerCount,
+    siteViewPreset,
+    onChangeSiteViewPreset,
+    siteControlMode,
+    onChangeSiteControlMode,
+    capturingSite,
+    onCaptureSiteBase,
+    videoMode,
+    onSelectVideoMode,
+    videoResolution,
+    onSelectVideoResolution,
+    videoAspectRatio,
+    onSelectVideoAspectRatio,
+    videoDuration,
+    onChangeVideoDuration,
+  } = props;
+
+  if (!catalog) {
+    return (
+      <div className="p-3 text-xs text-[var(--label-secondary)]">正在加载模型目录…</div>
+    );
+  }
+
+  const activeModel =
+    catalog.image_models.find((m) => m.id === selectedModel) ?? catalog.image_models[0];
+  const activeCaps = new Set(activeModel?.capabilities ?? ["generate"]);
+  const fx = catalog.usd_to_cny_ref || 7.25;
+
+  if (engineTab === "video") {
+    const maxDur =
+      videoMode === "first_last_frame" || videoMode === "extend" ? 10 : 15;
+    const clampedDur = Math.min(videoDuration, maxDur);
+    const usdPerSec = catalog.video_model.pricing_usd_per_sec[videoResolution] ?? 0.0232;
+    const estUsd = usdPerSec * clampedDur;
+    const estCny = estUsd * fx;
+
+    return (
+      <div className="space-y-4 px-3 pb-4 text-xs">
+        <section className="rounded-xl border border-[var(--sep-hairline)] bg-black/[0.02] p-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--label-primary)]">
+              <Video size={14} className="text-[var(--accent)]" />
+              Omni 1.2 Flash
+            </span>
+            <span className="rounded-full bg-[#FF9500]/15 px-2 py-0.5 text-[10.5px] font-medium text-[#b25000]">
+              Paid Tier
+            </span>
+          </div>
+          <div className="mt-1 text-[11px] text-[var(--label-secondary)]">
+            24fps + 原生音效 · 支持多轮改视频与续写
+          </div>
+        </section>
+
+        <section>
+          <div className="mb-1.5 font-medium text-[var(--label-secondary)]">生成模式</div>
+          <div className="grid grid-cols-2 gap-1.5">
+            {VIDEO_MODE_ITEMS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => onSelectVideoMode(item.id)}
+                className={`rounded-lg border px-2.5 py-1.5 text-left font-medium transition-colors ${
+                  videoMode === item.id
+                    ? "border-[var(--accent)] bg-[var(--accent-tint)] text-[var(--accent)]"
+                    : "border-[var(--sep-hairline)] hover:bg-black/[0.03]"
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        </section>
+
+        <section>
+          <div className="mb-1.5 flex items-center justify-between">
+            <span className="font-medium text-[var(--label-secondary)]">分辨率与单价</span>
+            <span className="text-[11px] text-[var(--label-tertiary)]">建议先 360p 试镜</span>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            {catalog.video_model.resolutions.map((res) => {
+              const rate = catalog.video_model.pricing_usd_per_sec[res] ?? 0;
+              const rateCny = rate * fx;
+              const selected = videoResolution === res;
+              return (
+                <button
+                  key={res}
+                  type="button"
+                  onClick={() => onSelectVideoResolution(res)}
+                  className={`rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
+                    selected
+                      ? "border-[var(--accent)] bg-[var(--accent-tint)] text-[var(--accent)]"
+                      : "border-[var(--sep-hairline)] hover:bg-black/[0.03]"
+                  }`}
+                >
+                  <div className="flex items-center justify-between font-semibold">
+                    <span className="uppercase">{res}</span>
+                    <span className="text-[10.5px] font-normal ud-tabular">¥{rateCny.toFixed(2)}/s</span>
+                  </div>
+                  <div className="text-[10.5px] text-[var(--label-tertiary)] ud-tabular">
+                    ${rate.toFixed(3)}/s
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        <section>
+          <div className="mb-1.5 flex items-center justify-between">
+            <span className="font-medium text-[var(--label-secondary)]">时长</span>
+            <span className="font-semibold text-[var(--accent)] ud-tabular">
+              {clampedDur}s（上限 {maxDur}s）
+            </span>
+          </div>
+          <input
+            type="range"
+            min={3}
+            max={maxDur}
+            step={1}
+            value={clampedDur}
+            onChange={(e) => onChangeVideoDuration(Number(e.target.value))}
+            className="w-full accent-[var(--accent)]"
+          />
+          <div className="mt-1 flex justify-between text-[10.5px] text-[var(--label-tertiary)] ud-tabular">
+            <span>3s</span>
+            <span>5s</span>
+            <span>{maxDur}s</span>
+          </div>
+        </section>
+
+        <section>
+          <div className="mb-1.5 font-medium text-[var(--label-secondary)]">画幅</div>
+          <div className="grid grid-cols-2 gap-1.5">
+            {catalog.video_model.aspect_ratios.map((ar) => (
+              <button
+                key={ar}
+                type="button"
+                onClick={() => onSelectVideoAspectRatio(ar)}
+                className={`rounded-lg border px-2.5 py-1.5 text-center font-medium ${
+                  videoAspectRatio === ar
+                    ? "border-[var(--accent)] bg-[var(--accent-tint)] text-[var(--accent)]"
+                    : "border-[var(--sep-hairline)] hover:bg-black/[0.03]"
+                }`}
+              >
+                {ar === "16:9" ? "16:9 横屏" : "9:16 竖屏"}
+              </button>
+            ))}
+          </div>
+        </section>
+
+        <section className="rounded-xl border border-[var(--sep-hairline)] bg-black/[0.02] p-2.5 ud-tabular">
+          <div className="flex items-center justify-between text-[11px] text-[var(--label-secondary)]">
+            <span>本次预估（官方参考）</span>
+            <span className="font-semibold text-[var(--label-primary)]">
+              ${estUsd.toFixed(2)} · ¥{estCny.toFixed(2)}
+            </span>
+          </div>
+          {(videoResolution === "1080p" || videoResolution === "4k" || clampedDur > 10) && (
+            <div className="mt-1 text-[10.5px] text-[var(--label-tertiary)]">
+              高清/长片段自动走 URI 异步下载
+            </div>
+          )}
+        </section>
+      </div>
+    );
+  }
+
+  // Image mode inspector
+  const currentResPrice = activeModel?.pricing?.[imageSize];
+  const layerMultiplier = imageMode === "layer_decompose" ? layerCount : 1;
+  const estImgUsd = (currentResPrice?.usd ?? 0.0336) * layerMultiplier;
+  const estImgCny = estImgUsd * fx;
+
+  return (
+    <div className="space-y-4 px-3 pb-4 text-xs">
+      <section>
+        <div className="mb-1.5 font-medium text-[var(--label-secondary)]">模型与官方参考价</div>
+        <div className="space-y-1.5">
+          {catalog.image_models.map((m) => {
+            const active = m.id === activeModel?.id;
+            return (
+              <button
+                key={m.id}
+                type="button"
+                data-testid={`nb-model-${m.id}`}
+                onClick={() => onSelectModel(m.id)}
+                className={`w-full rounded-xl border px-2.5 py-2 text-left transition-colors ${
+                  active
+                    ? "border-[var(--accent)] bg-[var(--accent-tint)]"
+                    : "border-[var(--sep-hairline)] hover:bg-black/[0.03]"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className={`font-semibold ${active ? "text-[var(--accent)]" : ""}`}>
+                    {m.short_label}
+                  </span>
+                  {m.tier === "flagship" && (
+                    <span className="inline-flex items-center gap-0.5 rounded-full bg-[var(--accent)]/15 px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+                      <Sparkles size={10} /> 旗舰
+                    </span>
+                  )}
+                </div>
+                <div className="mt-0.5 text-[10.5px] text-[var(--label-secondary)] ud-tabular">
+                  {formatPriceLine(m)}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      <section>
+        <div className="mb-1.5 font-medium text-[var(--label-secondary)]">画室模式</div>
+        <div className="grid grid-cols-2 gap-1.5">
+          {IMAGE_MODE_ITEMS.map((item) => {
+            const supported = !item.cap || activeCaps.has(item.cap);
+            const active = imageMode === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                disabled={!supported}
+                title={supported ? item.label : "仅 Nano Banana 3 支持"}
+                onClick={() => onSelectImageMode(item.id)}
+                className={`rounded-lg border px-2.5 py-1.5 text-left font-medium transition-colors ${
+                  active
+                    ? "border-[var(--accent)] bg-[var(--accent-tint)] text-[var(--accent)]"
+                    : supported
+                      ? "border-[var(--sep-hairline)] hover:bg-black/[0.03]"
+                      : "cursor-not-allowed border-transparent bg-black/[0.03] text-[var(--label-tertiary)] opacity-55"
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      <section>
+        <div className="mb-1.5 flex items-center justify-between">
+          <span className="font-medium text-[var(--label-secondary)]">分辨率</span>
+          <span className="text-[11px] font-medium text-[var(--label-primary)] ud-tabular">
+            约 ${estImgUsd.toFixed(4)} · ¥{estImgCny.toFixed(2)}
+          </span>
+        </div>
+        <div className="grid grid-cols-4 gap-1.5">
+          {(["1K", "2K", "4K", "8K"] as const).map((sz) => {
+            const supported =
+              activeModel?.resolutions.includes(sz) &&
+              !(imageMode === "upscale" && sz === "1K") &&
+              !(imageMode === "svg_layering" && (sz === "4K" || sz === "8K"));
+            const active = imageSize === sz;
+            return (
+              <button
+                key={sz}
+                type="button"
+                disabled={!supported}
+                onClick={() => onSelectImageSize(sz)}
+                className={`rounded-lg border py-1.5 text-center font-semibold ud-tabular ${
+                  active
+                    ? "border-[var(--accent)] bg-[var(--accent-tint)] text-[var(--accent)]"
+                    : supported
+                      ? "border-[var(--sep-hairline)] hover:bg-black/[0.03]"
+                      : "cursor-not-allowed border-transparent bg-black/[0.03] text-[var(--label-tertiary)] opacity-45"
+                }`}
+              >
+                {sz}
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {imageMode !== "upscale" && (
+        <section>
+          <div className="mb-1.5 font-medium text-[var(--label-secondary)]">画幅比例</div>
+          <div className="grid grid-cols-4 gap-1.5">
+            {(catalog.aspect_ratios?.length ? catalog.aspect_ratios : COMMON_RATIOS).map((ar) => (
+              <button
+                key={ar}
+                type="button"
+                onClick={() => onSelectAspectRatio(ar)}
+                className={`rounded-lg border py-1 text-center font-medium ud-tabular ${
+                  aspectRatio === ar
+                    ? "border-[var(--accent)] bg-[var(--accent-tint)] text-[var(--accent)]"
+                    : "border-[var(--sep-hairline)] hover:bg-black/[0.03]"
+                }`}
+              >
+                {ar}
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {imageMode === "generate" && activeCaps.has("transparent") && (
+        <section>
+          <div className="mb-1.5 font-medium text-[var(--label-secondary)]">背景通道</div>
+          <div className="grid grid-cols-3 gap-1.5">
+            {(
+              [
+                ["auto", "自动"],
+                ["opaque", "不透明"],
+                ["transparent", "透明 PNG"],
+              ] as const
+            ).map(([val, label]) => (
+              <button
+                key={val}
+                type="button"
+                onClick={() => onSelectBackground(val)}
+                className={`rounded-lg border py-1 text-center font-medium ${
+                  background === val
+                    ? "border-[var(--accent)] bg-[var(--accent-tint)] text-[var(--accent)]"
+                    : "border-[var(--sep-hairline)] hover:bg-black/[0.03]"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {imageMode === "layer_decompose" && (
+        <section>
+          <div className="mb-1.5 flex items-center justify-between">
+            <span className="inline-flex items-center gap-1 font-medium text-[var(--label-secondary)]">
+              <Layers size={12} /> 拆分层数
+            </span>
+            <span className="font-semibold text-[var(--accent)] ud-tabular">{layerCount} 层</span>
+          </div>
+          <input
+            type="range"
+            min={3}
+            max={6}
+            step={1}
+            value={layerCount}
+            onChange={(e) => onChangeLayerCount(Number(e.target.value))}
+            className="w-full accent-[var(--accent)]"
+          />
+          <div className="mt-0.5 text-[10.5px] text-[var(--label-tertiary)]">
+            按实际输出图层数计费
+          </div>
+        </section>
+      )}
+
+      {activeModel && activeModel.thinking_levels.length > 0 && imageMode !== "upscale" && (
+        <section>
+          <div className="mb-1.5 font-medium text-[var(--label-secondary)]">思考强度</div>
+          <div className="grid grid-cols-3 gap-1.5">
+            {activeModel.thinking_levels.map((lvl) => (
+              <button
+                key={lvl}
+                type="button"
+                onClick={() => onSelectThinkingLevel(lvl as "minimal" | "medium" | "high")}
+                className={`rounded-lg border py-1 text-center font-medium ${
+                  thinkingLevel === lvl
+                    ? "border-[var(--accent)] bg-[var(--accent-tint)] text-[var(--accent)]"
+                    : "border-[var(--sep-hairline)] hover:bg-black/[0.03]"
+                }`}
+              >
+                {lvl === "minimal" ? "极速" : lvl === "medium" ? "均衡" : "深度"}
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {activeModel?.supports_search_grounding &&
+        imageMode !== "svg_layering" &&
+        imageMode !== "upscale" && (
+          <label className="flex cursor-pointer items-center justify-between rounded-xl border border-[var(--sep-hairline)] px-2.5 py-2">
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              <Globe size={13} className="text-[var(--accent)]" />
+              Google 搜索接地
+            </span>
+            <input
+              type="checkbox"
+              checked={enableSearchGrounding}
+              onChange={(e) => onToggleSearchGrounding(e.target.checked)}
+              className="accent-[var(--accent)]"
+            />
+          </label>
+        )}
+
+      <section className="rounded-xl border border-[var(--sep-hairline)] bg-black/[0.02] p-2.5">
+        <div className="mb-2 flex items-center gap-1.5 font-medium text-[var(--label-primary)]">
+          <Box size={13} className="text-[var(--accent)]" />
+          引入当前项目 GIS 白模
+        </div>
+        <div className="grid grid-cols-2 gap-1.5">
+          <select
+            value={siteViewPreset}
+            onChange={(e) => onChangeSiteViewPreset(e.target.value)}
+            className="apple-field h-7 text-[11px]"
+          >
+            {catalog.site_views.map((v) => (
+              <option key={v.id} value={v.id}>
+                {v.label}
+              </option>
+            ))}
+          </select>
+          <select
+            value={siteControlMode}
+            onChange={(e) => onChangeSiteControlMode(e.target.value as "depth" | "canny")}
+            className="apple-field h-7 text-[11px]"
+          >
+            <option value="depth">深度白模</option>
+            <option value="canny">线稿轮廓</option>
+          </select>
+        </div>
+        <AppleButton
+          variant="secondary"
+          size="sm"
+          className="mt-2 w-full justify-center"
+          disabled={capturingSite}
+          onClick={onCaptureSiteBase}
+        >
+          {capturingSite ? <Loader2 size={13} className="animate-spin" /> : <Box size={13} />}
+          <span>{capturingSite ? "渲染中…" : "截取为参考图"}</span>
+        </AppleButton>
+      </section>
+    </div>
+  );
+}

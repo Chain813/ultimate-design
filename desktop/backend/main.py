@@ -1,6 +1,6 @@
-"""FastAPI Desktop Sidecar Entrypoint for UltimateDESIGN v7.0.
+"""FastAPI Desktop Sidecar Entrypoint for UltimateDESIGN v7.2+.
 
-Assembles all 7 domain routers, ORJSONResponse, GZip & CORS middlewares,
+Assembles all 9 domain routers, JSONResponse, GZip & CORS middlewares,
 static directory mounts (/static, /output, /assets, and production React SPA dist),
 and the optional Electron parent-process watchdog thread.
 """
@@ -24,10 +24,13 @@ from fastapi.staticfiles import StaticFiles
 
 from desktop.backend.deps import verify_session_token
 from desktop.backend.routers import (
+    building_extract,
     copilot,
     delivery_skills,
     detail_aigc,
     diagnosis,
+    gis_catalog,
+    nano_banana,
     site_assets,
     strategy_plan,
     system,
@@ -94,7 +97,7 @@ def _start_parent_watchdog_if_configured() -> None:
 def _ensure_static_directories() -> None:
     """Ensure writable output directories exist (safe even when ROOT_DIR is read-only under Program Files)."""
     out_dir = get_writable_output_dir()
-    for sub in ("deliverables", "aigc", "aigc/previews"):
+    for sub in ("deliverables", "aigc", "aigc/previews", "nano_banana/uploads", "nano_banana/outputs"):
         (out_dir / sub).mkdir(parents=True, exist_ok=True)
     for rel in ("static", "assets"):
         try:
@@ -163,7 +166,7 @@ def create_app() -> FastAPI:
         expose_headers=["X-UD-Token", "Content-Disposition"],
     )
 
-    # 2. Domain Routers (7 Routers)
+    # 2. Domain Routers (9 Routers)
     # Note: `system.router` keeps `/api/v1/system/health` public for startup health polling
     # and enforces `verify_session_token` on its other endpoints.
     application.include_router(system.router)
@@ -189,6 +192,18 @@ def create_app() -> FastAPI:
     )
     application.include_router(
         copilot.router,
+        dependencies=[Depends(verify_session_token)],
+    )
+    application.include_router(
+        gis_catalog.router,
+        dependencies=[Depends(verify_session_token)],
+    )
+    application.include_router(
+        building_extract.router,
+        dependencies=[Depends(verify_session_token)],
+    )
+    application.include_router(
+        nano_banana.router,
         dependencies=[Depends(verify_session_token)],
     )
 

@@ -1,6 +1,8 @@
-import { useCallback,useLayoutEffect,useRef,useState,type RefObject } from "react";
-import { isMapStudio,STUDIO_MAP_PRESETS } from "../../store/studioRegistry";
-import { SpatialMap3D,type LayerKey,type MapViewportPadding } from "../SpatialMap3D";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { isMapStudio, STUDIO_MAP_PRESETS } from "../../store/studioRegistry";
+import type { LayerKey, MapViewportPadding } from "../SpatialMap3D";
+
+const SpatialMap3D = lazy(() => import("../SpatialMap3D"));
 
 const DISABLED_LAYERS: Record<LayerKey, boolean> = {
   boundary: false,
@@ -35,6 +37,7 @@ export function measureMapPadding(sidebar?: HTMLElement | null, inspector?: HTML
 
 export interface MapStageHostProps {
   studio: string;
+  paused?: boolean;
   sidebarRef?: RefObject<HTMLElement | null>;
   inspectorRef?: RefObject<HTMLElement | null>;
   inspectorControlsRef?: RefObject<HTMLElement | null>;
@@ -43,6 +46,7 @@ export interface MapStageHostProps {
 
 export function MapStageHost({
   studio,
+  paused = false,
   sidebarRef,
   inspectorRef,
   inspectorControlsRef,
@@ -50,6 +54,12 @@ export function MapStageHost({
 }: MapStageHostProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const active = isMapStudio(studio);
+  const [mapActivated, setMapActivated] = useState(active);
+  useEffect(() => {
+    if (active && !mapActivated) {
+      setMapActivated(true);
+    }
+  }, [active, mapActivated]);
   const preset = active ? MAP_PRESETS[studio] : undefined;
   const [padding, setPadding] = useState(() => measureMapPadding());
   const [inspectorTarget, setInspectorTarget] = useState<HTMLElement | null>(null);
@@ -86,17 +96,21 @@ export function MapStageHost({
       inert={!active}
       className={`absolute inset-0 ${active ? "" : "invisible pointer-events-none opacity-0"}`}
     >
-      <SpatialMap3D
-        height="100%"
-        paused={!active}
-        defaultLayers={MAP_PRESETS.site}
-        viewportPadding={padding}
-        activeLayerPreset={preset}
-        stageHud
-        inspectorControlsTarget={inspectorTarget}
-        onOpenInspector={onOpenInspector}
-        onSelectPlot={onOpenInspector}
-      />
+      {mapActivated && (
+        <Suspense fallback={<div className="size-full bg-[#eef2f6]" />}>
+          <SpatialMap3D
+            height="100%"
+            paused={!active || paused}
+            defaultLayers={MAP_PRESETS.site}
+            viewportPadding={padding}
+            activeLayerPreset={preset}
+            stageHud
+            inspectorControlsTarget={inspectorTarget}
+            onOpenInspector={onOpenInspector}
+            onSelectPlot={onOpenInspector}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

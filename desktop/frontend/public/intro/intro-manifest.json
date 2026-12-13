@@ -1,6 +1,7 @@
 {
-  "version": 4,
-  "fps": 24,
+  "version": 5,
+  "fps": 120,
+  "clipDurationSec": 1.5,
   "plateCount": 6,
   "clipCount": 5,
   "plateResolution": [

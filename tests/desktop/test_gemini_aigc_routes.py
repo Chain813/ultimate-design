@@ -200,7 +200,7 @@ def test_stage15_upload_reference_and_gemini_render_pipeline(tmp_path: Path, mon
         assert len(cfg_json["gallery"]) >= 1
         top_gal = cfg_json["gallery"][0]
         assert top_gal["image_url"].startswith("/output/aigc/")
-        assert "Gemini" in top_gal["engine_label"]
+        assert top_gal["engine_label"] == "Nano Banana 2.1"
 
         # 4. Verify Stage 10 Before/After accepts the new image URL and returns both alias keys
         ba_res = client.post(

@@ -1,78 +1,94 @@
-# 系统架构与二次开发指南 (Architecture)
+# UltimateDESIGN 系统架构总览（`v7.3.0+` 四层原生桌面架构）
 
-> 本文面向计划阅读源码、修改指标权重、新增图纸模板或基于本平台做二次开发毕业设计的同学。
+> 本文件面向二次开发者、高校科研合作者与平台维护者，系统阐述 **UltimateDESIGN (`urban-planning-system`)** 的四层架构设计、91 条 FastAPI 路由分布、持久化懒加载三维画布、对话式 AI 生图管线、多项目 DuckDB 空间隔离以及轻量化热更新叠加加载机制。  
+> 配套可视化架构与时序图请查阅 [**workflow_diagrams.md**](../workflow_diagrams.md)。
 
 ---
 
-## 1. 四层本地原生桌面架构
+## 一、四层原生桌面架构总览
 
-```mermaid
-flowchart TB
-    subgraph L1["Layer 1 · Electron 桌面外壳 (desktop/electron/)"]
-        Main["main.cjs / preload.cjs<br/>单实例锁 · app:// 零延迟静态协议 · 副屏弹窗 · Sidecar 托管"]
-    end
+| 层级 | 核心技术栈 | 目录与入口 | 核心职责 |
+| :--- | :--- | :--- | :--- |
+| **L1 · Electron 原生壳层** | Electron 35 + Node.js + `hotUpdater.cjs` + NSIS | `desktop/electron/main.cjs`<br/>`desktop/electron/preload.cjs`<br/>`desktop/electron/hotUpdater.cjs` | 原生窗口管理、副屏演示大屏探测、三级 Python Sidecar 启动与存活监控、一次性 `UD_SESSION_TOKEN` 注入、`app.asar.unpacked` 2K/120fps 片头流式加载、轻量化热更新校验与双次失败自动回滚 |
+| **L2 · React 19 工作台前端** | React 19 + TypeScript + Vite 6 + Tailwind v4 + Zustand + MapLibre GL + Deck.gl | `desktop/frontend/src/App.tsx`<br/>`desktop/frontend/src/components/shell/`<br/>`desktop/frontend/src/features/` | Apple HIG 浅色瓷面体系、6 页 120fps 片头导航（`DesertRingIntro`）、延迟挂载 `WorkbenchShell`、6 大工作室与 17 阶段路由、懒加载持久化三维画布（`MapStageHost` / `SpatialMap3D`）、类网页对话框 AI 生图台、内置实机分步教程与 `F1` GuideHub |
+| **L3 · FastAPI Sidecar 接口层** | FastAPI + Uvicorn + SSE + JobManager + DuckDB MVT | `desktop/backend/main.py`<br/>`desktop/backend/routers/*.py` | 绑定 `127.0.0.1` 回环地址与 `X-UD-Session-Token` 鉴权、7 大业务路由共 **91 条端点**、长任务异步进度总线、Hybrid RAG SSE 流式问答、二进制 Float32Array & MVT `.pbf` 矢量切片输出 |
+| **L4 · 空间计算与 AI 内核层** | DuckDB Spatial + GeoParquet + `rustworkx` + Shapely + Matplotlib + `python-docx` + MarkItDown + Gemini / LLM 引擎 | `src/core/`<br/>`src/engines/`<br/>`tools/drawings/` | 单项目独立 `workspace.duckdb` 空间底座、跨城 UTM 自动投影、Rust 加速空间句法、AHP-MPI 综合评价、0ms 高度/容积率耦合求解、GB 50180 日照近似、Gemini Interactions API / SD WebUI / 离线概念生图、AutoCAD 2000 2.5D DXF 与 A3 图册渲染 |
 
-    subgraph L2["Layer 2 · React 19 前端工作台 (desktop/frontend/)"]
-        UI["AppShell + HomeView + Workbench01/02/03 + SpatialMap3D<br/>MapLibre GL + Deck.GL WebGL2 + ECharts 5 + Zustand"]
-    end
+---
 
-    subgraph L3["Layer 3 · FastAPI 本地 Sidecar (desktop/backend/)"]
-        API["main.py + 7 大领域路由 (ORJSON · SSE 流式推流 · MVT .pbf 瓦片 · 异步作业队列)"]
-    end
+## 二、后端 7 大路由模块与 91 条接口分布
 
-    subgraph L4["Layer 4 · Python 领域引擎与空间计算内核 (src/ + tools/)"]
-        Core["SpatialEngineV2 (DuckDB Spatial + rustworkx)<br/>runtime_adapter · stage_data_bus · 29 个领域引擎 · tools/drawings/"]
-    end
+后端位于 `desktop/backend/routers/`，统一通过 `verify_session_token` 校验 Electron 主进程下发的会话令牌（源码 `--server-only` 模式下本地开发可透传）：
 
-    L1 --> L2
-    L2 <-->|Loopback HTTP / SSE / MVT| L3
-    L3 --> L4
+| 路由文件 | 路由前缀 | 端点数 | 核心能力 |
+| :--- | :--- | :---: | :--- |
+| `system.py` | `/api/v1/system` | **18** | 健康检查、运行时信息、模型与生图设置读写（BYOK `~/.ultimatedesign/config.json`）、多项目创建/切换/克隆/删除、任务状态查询、日志与本地目录打开 |
+| `site_assets.py` | `/api/v1/assets` | **13** | 16 套高校示范城市预设、Nominatim + Overpass OSM 在线拉取、GeoJSON/SHP/CSV 导入、16 类资产盘点与拓扑质检、MarkItDown 政策 PDF/DOCX 解析入库、街景与绿视率接入 |
+| `diagnosis.py` | `/api/v1/diagnosis` | **17** | MVT `.pbf` 矢量瓦片服务、二进制 Float32Array 建筑高程流、`rustworkx` 空间句法计算、AHP-MPI 地块更新潜力评分、手绘地块（`draw`）、0ms 高度/容积率双向耦合求解与天际线预设 |
+| `strategy_plan.py` | `/api/v1/strategy` | **12** | 愿景与对标管理、三方（政府/开发主体/社区）多轮协商模拟、策略矩阵编辑、总图与 GB 50137 用地平衡实时汇总、交通/绿地/海绵/文保四大专项 |
+| `detail_aigc.py` | `/api/v1/aigc` | **12** | 地块 GIS 三维白模底图渲染、多参考图上传（最多 4 张）、提示词 LLM 润色、Gemini Interactions API（UrbanDraw / Google 官方）/ SD WebUI / 离线合成四通道生图、历史画廊、多轮精修与 Stage 10 卷帘对比绑定 |
+| `delivery_skills.py` | `/api/v1/delivery` | **16** | 分期时序甘特数据、9 章设计导则生成与 `.docx` 导出、AutoCAD 2000 2.5D DXF（组码 `39`）导出、A3 图册批量渲染、演示大屏（Stage 14）汇总数据、`SKILLS.md` Part 0–11 结构化解析（`_parse_skills_md`） |
+| `copilot.py` | `/api/v1/copilot` | **3** | Hybrid RAG 混合检索（全局只读国标库 + 项目增量上位规划文本 + 实时指标上下文）与 SSE 流式对话 |
+
+---
+
+## 三、前端架构关键性能设计（`v7.3.0+`）
+
+### 1. 开场动画与工作台解耦（零首帧卡顿）
+- `App.tsx` 在 `introVisible === true` 期间**延迟挂载 `<WorkbenchShell />`**，并延后后台大接口轮询与热更新检查（主进程延后至启动后 `9000ms`），彻底释放 CPU/GPU 与磁盘 I/O；
+- `DesertRingIntro.tsx` 播放 6 张原生 2K 画面与 10 段 `DISOpticalFlow` 120fps / 1.50 秒 H.264 视频（位于 `app.asar.unpacked` 支持直接流式范围读取），移除早期大体积 Blob 预取风暴，并在空闲期做轻量化 DXVA 硬件解码预热，规避 Windows DirectComposition 合成掉帧。
+
+### 2. 懒加载且视角持久化的三维空间画布
+- `MapStageHost.tsx` 仅在用户首次进入地图类工作室（`site` / `diagnosis` / `masterplan`）时**按需懒加载 `SpatialMap3D`**；
+- 一旦挂载，在这 3 个工作室之间切换时保持同一个 WebGL2 实例与相机状态常驻，通过 `measureMapPadding` 动态感知左右抽屉开合调整中心安全区，避免反复销毁/重建 WebGL 上下文引发的显存泄漏与 `CONTEXT_LOST_WEBGL`。
+
+### 3. 6 大工作室映射与路由表
+注册中心位于 `desktop/frontend/src/config/studioRegistry.ts`：
+- `#/overview`：项目概览（`Ctrl+0`）
+- `#/site`：01 基地建库（`Ctrl+1`，Stage `00`–`03`）
+- `#/diagnosis`：02 空间诊断（`Ctrl+2`，Stage `04`–`05`）
+- `#/strategy`：03 博弈共识（`Ctrl+3`，Stage `06`–`07`）
+- `#/masterplan`：04 空间规划（`Ctrl+4`，Stage `08`–`09`）
+- `#/studio`：05 地段生形（`Ctrl+5`，Stage `15` / `10`）
+- `#/delivery`：06 导则与交付（`Ctrl+6`，Stage `11`–`13` / `16`）
+- `#/datav-popout`：独立副屏演示大屏（`Ctrl+Shift+D`，Stage `14`）
+
+---
+
+## 四、空间存储隔离与只读法规保护
+
+```text
+%APPDATA%\UltimateDESIGN\               (安装版用户可写根目录；源码版为仓库内 data/)
+├── projects/
+│   ├── changchun_default/
+│   │   ├── workspace.duckdb            # 当前工程独立 DuckDB Spatial 空间库
+│   │   ├── cache_geoparquet/           # 预烘焙 GeoParquet 列式缓存
+│   │   └── demo_outputs.json           # 脱敏离线演示快照
+│   └── <custom_project_id>/
+│       └── workspace.duckdb            # 完全隔离，切换工程零串库
+├── hot-bundles/                        # 轻量化热更新叠加目录（含状态清单与回滚计数）
+└── logs/                               # 主进程与 Sidecar 运行日志
+
+~/.ultimatedesign/config.json           # 本机 BYOK 密钥与模型偏好（永不入仓）
+<workspace>/data/rag_knowledge.json     # 跨项目永久只读国家/行业标准库（绝对不可写覆）
 ```
 
-- **双模式运行**：日常开发可运行 `start.bat`（Electron 模式）或 `.venv\Scripts\python.exe run_desktop.py --server-only`（纯浏览器访问 `http://127.0.0.1:8765`）；原 Streamlit 入口（`app.py`、`pages/`、`scripts/legacy/start_streamlit.bat`）已冻结维护。
-- **安装版读写隔离**：安装到只读 `C:\Program Files\UltimateDESIGN` 后，`main.cjs` 自动设置 `UD_USER_DATA_DIR=%APPDATA%\UltimateDESIGN\workspace`，使 DuckDB 工程库、设置文件与导出成果全部写入用户可写目录，同时通过 `UD_DUCKDB_EXT_DIR` 加载内置离线 DuckDB 空间扩展。
+---
+
+## 五、轻量化增量热更新叠加架构（`hotUpdater.cjs`）
+
+为解决传统 Electron 全量安装包体积大（~550 MB）、小补丁发版慢的痛点，`v7.2.0+` 引入了安全可控的双层叠加加载机制：
+
+1. **补丁包结构**：`tools/build_hot_bundle.py` 将前端编译产物 `desktop/frontend/dist/`（默认不含 ~52 MB 片头视频，可选 `--include-intro`）与后端纯代码补丁（`desktop/backend/`、`src/`、`tools/drawings/` 等）打包为仅数 MB 的 `UltimateDESIGN-hot-<ver>.zip`，并输出含 SHA-256 与 `minShellVersion` 的 `hot-update-manifest.json`。
+2. **启动叠加优先级**：
+   - Electron 主进程先检测 `%APPDATA%/UltimateDESIGN/hot-bundles/` 中是否存在已校验通过的激活补丁；
+   - 若存在且满足 `minShellVersion`，静态前端优先从 `hot-bundles/<ver>/frontend-dist/` 加载（覆盖 `app.asar`），Python Sidecar 将 `hot-bundles/<ver>/workspace-patch/` 置于 `PYTHONPATH` 最前端（覆盖安装基座源码）。
+3. **完整性校验与防变砖回滚**：
+   - 解压前校验整包 SHA-256、逐条目 CRC-32 与 Zip-Slip 路径越界防护；
+   - 激活新补丁后进入待确认状态，渲染进程成功就绪后通过 IPC 调用 `confirmHotBundleBoot()` 清零计数；若连续 **2 次**未完成启动确认，主进程自动回滚至原安装包基座。
 
 ---
 
-## 2. 17 个阶段 ↔ 核心代码对照表
+## 六、冻结态遗留目录说明
 
-| 阶段 | 桌面前端视图 (`desktop/frontend/src/`) | 后端路由 (`desktop/backend/routers/`) | 核心领域引擎 (`src/`) |
-|---|---|---|---|
-| `00`–`03` 资料建库与质检 | `views/Workbench01View.tsx` (`assets`) | `site_assets.py`（16 城预设、OSM、街景 BYOK、MarkItDown） | `src/engines/osm_fetcher.py`、`src/data/data_categories.py` |
-| `04`–`05` 空间诊断与 MPI | `views/Workbench01View.tsx` (`diagnosis`) + `components/SpatialMap3D.tsx` | `diagnosis.py`（融合宽表、AHP-MPI、全路网句法、MVT、3D 体块与绘地） | `src/core/spatial_engine_v2.py`、`src/engines/spatial_syntax_engine.py` |
-| `06`–`07` 定位与三方博弈 | `views/Workbench02View.tsx` (`strategy`) | `strategy_plan.py`（SSE 三轮博弈、RAG 锚定、策略矩阵） | `src/engines/rag_engine.py`、`src/engines/llm_engine.py` |
-| `08` 总平与用地平衡 | `views/Workbench02View.tsx` (`master-plan`) + `SpatialMap3D.tsx` | `strategy_plan.py` + `diagnosis.py`（3D 体块耦合） | `src/core/spatial_engine_v2.py` |
-| `09` 四大专项策划 | `views/Workbench03View.tsx` (`systems`) | `delivery_skills.py` | `src/engines/llm_engine.py` |
-| `10` 重点地段深化 | `views/Workbench02View.tsx` (`detail`) | `detail_aigc.py` | `src/engines/site_diagnostic_engine.py` |
-| `11` 实施时序甘特图 | `views/Workbench03View.tsx` (`timing`) | `delivery_skills.py` | `src/workflow/stage_data_bus.py` |
-| `12` 九章节法定导则 | `views/Workbench03View.tsx` (`guideline`) | `delivery_skills.py` | `src/engines/guideline_prompt.py`、`src/stages/stage12_guideline/` |
-| `13` A3 图册 / DXF / Word | `views/Workbench03View.tsx` (`delivery`) | `delivery_skills.py` + `job_manager.py` | `src/utils/vector_exporter.py`、`src/engines/document_composer.py`、`tools/drawings/` |
-| `14` `sc-datav` 大屏 | `views/Workbench01View.tsx` (`datav`) + `views/DatavPopoutView.tsx` | `diagnosis.py` (`/datav`) | `src/core/spatial_engine_v2.py` |
-| `15` ControlNet AIGC | `views/Workbench02View.tsx` (`aigc`) | `detail_aigc.py` | `src/engines/drawing_pipeline.py`、`src/engines/stable_diffusion_engine.py` |
-| `16` Skill 手册与听证会 | `views/Workbench03View.tsx` (`skills`) | `delivery_skills.py` | `src/stages/stage16_skills/` |
-| 全局 AI 副驾 | `components/AppShell.tsx` | `copilot.py` | `src/engines/rag_engine.py`、`src/engines/contextual_chunker.py` |
-| 系统与工程管理 | `components/AppShell.tsx` + `views/HomeView.tsx` | `system.py`（`/health`、`/engines`、`/settings`、`/projects`） | `src/config/user_settings.py`、`src/__version__.py` |
-
----
-
-## 3. 核心数据流与离线降级机制
-
-1. **空间存储 (`SpatialEngineV2`)**：
-   - 每个工程对应 `data/projects/<project_id>/workspace.duckdb` 与 `cache_geoparquet/*.parquet`。
-   - 核心表包括 `boundary`、`buildings`、`roads`、`rails`、`water`、`landuse`、`plots`、`poi`、`gvi`、`traffic`、`nlp`、`fused_plots`、`road_syntax_v2`、`plot_massing_schemes` 与 `stage_bus`。
-   - 保护红线：`data/rag_knowledge.json` 永久全局共享只读，任何工程操作严禁修改。
-2. **阶段总线 (`src/workflow/stage_data_bus.py`)**：
-   - 统一使用 `save_stage_output(stage_code, key, data)` 与 `load_stage_output(stage_code, key)` 读写。
-   - **离线演示降级链**：实时 `stage_bus` → 跨阶段别名 → （无 API Key 且处于 `changchun_default` 时）`data/projects/changchun_default/demo_outputs.json` → 站点自适应基准数据。
-3. **LLM 调用与无 Key 保护 (`src/engines/llm_engine.py`)**：
-   - `is_llm_configured()` 检查是否存在非占位符 `DEEPSEEK_API_KEY`。
-   - 无 Key 时 `call_llm_engine` / `call_llm_engine_stream` 立即抛出 `LLMNotConfiguredError`（跳过 RAG 模型加载，毫秒级失败），由桌面路由与文档合成器优雅切换到预置结果或站点自适应草稿，杜绝把错误文案写入 Word 报告。
-
----
-
-## 4. 常见二次开发切入点
-
-- **新增一个教学城市预设**：在 `desktop/backend/routers/site_assets.py` 的 `UNIVERSITY_STUDIO_CITY_PRESETS` 列表追加一条 `{id, city, name, center, bbox, clone_default: False}`。
-- **修改 AHP-MPI 评价维度或公式**：查看 `src/core/spatial_engine_v2.py` 中的 `compute_ahp_mpi_ranking()` 与 `build_fused_plots_table()`。
-- **新增一张专业矢量图纸模板**：参考 `tools/drawings/dr_004.py` 的绘图签名，在 `tools/drawings/` 新增模板并在 `desktop/backend/routers/delivery_skills.py` 注册。
-- **新增测试**：后端/引擎单测放 `tests/unit/`，桌面 API 与 DuckDB 集成测试放 `tests/desktop/`，运行 `.venv\Scripts\python.exe -m pytest tests -q` 验证全绿。
+- `pages/` 与 `scripts/legacy/start_streamlit.bat` 保留为早期 Streamlit 原型冻结归档，用于历史对照与兼容回归，**不再承载新功能迭代**；全部新能力统一在 `desktop/` 与 `src/` 四层桌面架构内演进。

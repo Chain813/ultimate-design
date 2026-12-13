@@ -90,6 +90,7 @@ export interface UdMenuCommand {
 export interface UdDesktopBridge {
   runtimeConfig?: UdRuntimeConfig | null;
   getRuntimeConfig: () => Promise<UdRuntimeConfig>;
+  whenBackendReady?: () => Promise<boolean>;
   getDesktopPreferences?: () => Promise<UdDesktopPreferences>;
   setDesktopPreferences?: (prefs: Partial<UdDesktopPreferences>) => Promise<UdDesktopPreferences>;
   getHotUpdateStatus?: () => Promise<UdHotUpdateStatus>;

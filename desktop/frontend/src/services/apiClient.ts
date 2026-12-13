@@ -188,6 +188,17 @@ export async function apiPut<T = any>(path: string, body?: any): Promise<T> {
   return handleResponse<T>(res);
 }
 
+export async function apiPatch<T = any>(path: string, body?: any): Promise<T> {
+  await ensureRuntimeInitialized();
+  const url = buildApiUrl(path);
+  const res = await fetch(url, {
+    method: "PATCH",
+    headers: buildHeaders(undefined, true),
+    body: body !== undefined ? JSON.stringify(body) : JSON.stringify({}),
+  });
+  return handleResponse<T>(res);
+}
+
 export async function apiDelete<T = any>(path: string): Promise<T> {
   await ensureRuntimeInitialized();
   const url = buildApiUrl(path);
@@ -362,7 +373,11 @@ export async function fetchBinaryLayer(layer: string): Promise<BinaryLayerPayloa
 /**
  * Returns the Mapbox Vector Tile (.pbf) URL template for MapLibre GL `vector` source.
  */
-export function getMvtTileUrl(layer: string): string {
+export function getMvtTileUrl(
+  layer: string,
+  revision?: number,
+  includeOsmContext: boolean = true
+): string {
   const origin =
     runtimeBaseUrl ||
     (typeof window !== "undefined" && window.location?.origin
@@ -371,8 +386,16 @@ export function getMvtTileUrl(layer: string): string {
   const baseTilePath = `${origin}/api/v1/diagnosis/tiles/${encodeURIComponent(
     layer
   )}/{z}/{x}/{y}.pbf`;
+  const qs = new URLSearchParams();
+  if (revision !== undefined && Number.isFinite(revision)) {
+    qs.set("v", String(revision));
+  }
+  qs.set("include_osm_context", includeOsmContext ? "1" : "0");
   const token = getSessionToken();
-  return token ? `${baseTilePath}?token=${encodeURIComponent(token)}` : baseTilePath;
+  if (token) {
+    qs.set("token", token);
+  }
+  return `${baseTilePath}?${qs.toString()}`;
 }
 
 /**

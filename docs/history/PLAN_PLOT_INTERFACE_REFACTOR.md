@@ -1,3 +1,5 @@
+﻿> **[历史归档文档]** 本文档为早期版本工程快照，仅作历史溯源参考，不再代表当前 `v7.2.1+` 平台现状。请前往 [项目主页](../../README.md) 与 [全平台文档中心](../README.md) 查看最新文档。
+
 # 地块空间接口参数化与通用化重构计划
 
 ## 目标
@@ -7,7 +9,7 @@
 
 ### 1. 配置文件定义
 
-#### [MODIFY] [config.yaml](../config/config.yaml)
+#### [MODIFY] [config.yaml](../../config/config.yaml)
 在配置文件末尾增加 `site` 空间属性组：
 - `site_name` & `city_name`：地块名称与城市名称
 - `local_crs`：本地高精度投影 EPSG 代号，用于物理测算
@@ -18,7 +20,7 @@
 
 ### 2. 空间元数据获取接口
 
-#### [NEW] [site.py](../src/config/site.py)
+#### [NEW] [site.py](../../src/config/site.py)
 新建地块参数访问辅助模块，提供面向各个页面的标准 API：
 - `get_site_config() -> dict`
 - `get_site_center() -> list[float]`
@@ -30,24 +32,24 @@
 
 ### 3. WebGL 3D 地图引擎动态注入
 
-#### [MODIFY] [map3d_standalone.html](../assets/map3d_standalone.html)
+#### [MODIFY] `assets/map3d_standalone.html`
 - 废弃硬编码的 `viewState` 经纬度与高度参数。
 - 引入 `/*__MAP_CONFIG__*/` 模板替换标记。在运行时读取配置，初始化 Deck.GL 的 `viewState`。
 
-#### [MODIFY] [datav_bigscreen.html](../assets/datav_bigscreen.html)
+#### [MODIFY] `assets/datav_bigscreen.html`
 - 同步引入 `/*__MAP_CONFIG__*/` 模板替换占位符，支持动态中心点定位与视口自适应。
 
-#### [MODIFY] [digital_twin.py](../src/ui/digital_twin.py)
+#### [MODIFY] [digital_twin.py](../../src/ui/digital_twin.py)
 - 修改 `render_digital_twin_map` 逻辑，在载入 HTML 模板时，读取 `config.yaml` 中的 `site.map` 参数，并序列化注入 `map3d_standalone.html`。
 
-#### [MODIFY] [14_数据大屏.py](../pages/14_数据大屏.py)
+#### [MODIFY] `pages/14_数据大屏.py`（已归档）
 - 同步读取配置文件中的地图参数，并将其注入 `datav_bigscreen.html`。
 
 ---
 
 ### 4. 2D 制图地标接口解耦
 
-#### [MODIFY] [draw_scope_map.py](../tools/draw_scope_map.py)
+#### [MODIFY] [draw_scope_map.py](../../tools/draw_scope_map.py)
 - 重构主绘图底图组件中的地标标注绘制逻辑。
 - 废弃硬编码在代码内部的 `("伪满皇宫博物院", 125.3422, 43.9036)` 等定位点，修改为遍历从 `src.config.site.get_landmarks()` 返回的动态列表。
 

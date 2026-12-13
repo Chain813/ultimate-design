@@ -64,6 +64,7 @@ export function studioToLegacyLocation(studio: StudioId, tab?: InspectorTabId):
   { route: StudioRoute; tab: StudioSubTab } {
   if (studio === "overview") return { route: "home", tab: "diagnosis" };
   if (studio === "datav-popout") return { route: "datav-popout", tab: "datav" };
+  if (studio === "nano-banana") return { route: "wb2", tab: "aigc" };
   if (studio === "site") return { route: "wb1", tab: "assets" };
   if (studio === "diagnosis") return { route: "wb1", tab: "diagnosis" };
   if (studio === "strategy") return { route: "wb2", tab: "strategy" };
@@ -85,7 +86,20 @@ export function resolveStudioHash(hash: string): StudioDestination | undefined {
     return legacyRouteToStudio(base as StudioRoute, (tab || undefined) as StudioSubTab | undefined);
   }
   if (base === "overview") return { studio: "overview" };
+  if (base === "nano-banana") return { studio: "nano-banana", tab: tab === "video" ? "video" : "image" };
   return undefined;
+}
+
+export function studioToHash(studio: StudioId, tab?: InspectorTabId): string | null {
+  if (studio === "datav-popout") return null;
+  if (studio === "overview") return "#/overview";
+  if (studio === "nano-banana") return tab === "video" ? "#/nano-banana/video" : "#/nano-banana";
+  const definition = STUDIOS.find((entry) => entry.id === studio);
+  if (definition) {
+    const resolvedTab = definition.tabs.find((item) => item.id === tab)?.id ?? definition.tabs[0].id;
+    return `#/${studio}/${resolvedTab}`;
+  }
+  return `#/${studio}`;
 }
 
 interface StageState {

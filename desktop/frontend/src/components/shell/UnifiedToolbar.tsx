@@ -25,13 +25,14 @@ export function UnifiedToolbar({ onCommand }: { onCommand: () => void }) {
   }, []);
 
   const current = STUDIOS.find((studio) => studio.id === activeStudio);
-  const inAigc = activeStudio === "studio" && activeInspectorTab === "aigc";
+  const currentTitle = activeStudio === "nano-banana" ? "Nano Banana 画室" : (current?.title ?? "项目概览");
+  const inAigc = activeStudio === "nano-banana";
   return <header className="apple-glass-regular absolute inset-x-2.5 top-2.5 z-30 flex h-12 items-center gap-2.5 rounded-[var(--radius-chrome)] px-2.5">
     <div data-tour="toolbar-project" className="flex min-w-0 flex-1 items-center gap-2">
       <AppleButton variant="plain" aria-label={sidebarCollapsed ? "展开侧栏" : "折叠侧栏"}
         title="侧栏 (Ctrl+\\)" onClick={() => setSidebarCollapsed(!sidebarCollapsed)}><PanelLeftClose size={17} /></AppleButton>
       <ProjectSwitcherMenu />
-      <span className="hidden min-w-0 flex-1 truncate text-xs text-[var(--label-secondary)] sm:inline">/ {current?.title ?? "项目概览"}</span>
+      <span className="hidden min-w-0 flex-1 truncate text-xs text-[var(--label-secondary)] sm:inline">/ {currentTitle}</span>
     </div>
     <div data-tour="toolbar-utilities" className="ml-auto flex shrink-0 items-center gap-0.5">
       {autoUpdate?.phase === "downloading" && (
@@ -74,8 +75,8 @@ export function UnifiedToolbar({ onCommand }: { onCommand: () => void }) {
       <button
         type="button"
         data-testid="toolbar-aigc-btn"
-        title="打开对话式 AI 效果图工坊"
-        onClick={() => navigateToStudio("studio", "aigc")}
+        title="打开 Nano Banana 画室 (Ctrl+7)"
+        onClick={() => navigateToStudio("nano-banana")}
         className={`mr-1 inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[#0071E3] ${
           inAigc
             ? "bg-[#0071E3] text-white shadow-[0_2px_8px_rgba(0,113,227,0.28)]"
@@ -83,7 +84,7 @@ export function UnifiedToolbar({ onCommand }: { onCommand: () => void }) {
         }`}
       >
         <Sparkles size={13} />
-        <span className="hidden sm:inline">AI 生图</span>
+        <span className="hidden sm:inline">Nano Banana</span>
       </button>
       <AppleButton variant="plain" aria-label="命令面板" title="命令面板 (Ctrl+K)" onClick={onCommand}><Search size={16} /></AppleButton>
       <AppleButton variant="plain" aria-label="演示大屏" title="演示大屏 (Ctrl+Shift+D)" onClick={() => void openDatavPopout(activeProjectId)}><MonitorUp size={17} /></AppleButton>

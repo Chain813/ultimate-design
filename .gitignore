@@ -46,6 +46,8 @@ docs/STAGE2_DATA_QUALITY_REPORT.md
 # 4. 离线原始大数据、街景与项目运行库（GB 级，不入源码仓）
 # ============================================================
 data/streetview/
+data/gis_downloads/
+data/models/
 data/raw_images/
 data/raw/
 data/template_assets/
@@ -98,6 +100,7 @@ release/
 desktop/electron/frontend-dist/
 desktop/electron/bundled/
 desktop/frontend/dist/
+native/**/target/
 *.tsbuildinfo
 *.lnk
 

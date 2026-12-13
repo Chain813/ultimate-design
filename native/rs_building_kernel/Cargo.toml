@@ -1,0 +1,17 @@
+[package]
+name = "rs_building_kernel"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-std, zero-dependency Rust C-ABI acceleration kernel for UltimateDESIGN remote-sensing MBI, Moore-neighbor contour tracing, and shadow-length photogrammetry."
+license = "CC-BY-NC-4.0"
+
+[lib]
+name = "rs_building_kernel"
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = true

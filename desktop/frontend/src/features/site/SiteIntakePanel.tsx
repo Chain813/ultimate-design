@@ -1,6 +1,7 @@
 import { CheckCircle2, FolderOpen, Globe, RotateCcw, Upload } from "lucide-react";
 import { AppleButton } from "../../components/ui/AppleButton";
 import { InspectorSection } from "../../components/ui/InspectorSection";
+import { ChinaGisDownloadPanel } from "./ChinaGisDownloadPanel";
 import {
   LAYER_INGEST_OPTIONS,
   type LayerIngestType,
@@ -166,6 +167,8 @@ export function SiteIntakePanel({ model }: { model: SurveyWorkspaceModel }) {
           </AppleButton>
         </div>
       </InspectorSection>
+
+      <ChinaGisDownloadPanel />
     </div>
   );
 }

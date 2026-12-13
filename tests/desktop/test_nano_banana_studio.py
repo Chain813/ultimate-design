@@ -1,0 +1,632 @@
+"""Comprehensive tests for Nano Banana 3 Image Studio, Omni 1.2 Flash Video, and Real-Time Translation."""
+
+from __future__ import annotations
+
+import base64
+from io import BytesIO
+import json
+from pathlib import Path
+import time
+from typing import Any
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from desktop.backend.main import create_app
+from src.config import user_settings
+from src.engines.gemini_image_engine import (
+    GeminiImageEngine,
+    GeminiImageError,
+    _extract_outputs_from_response,
+    estimate_gemini_image_cost,
+)
+from src.engines.gemini_video_engine import (
+    GeminiVideoEngine,
+    estimate_omni_video_cost,
+)
+from src.engines.prompt_translator import needs_english_translation, translate_prompt_to_english
+
+
+def _png_bytes(size: tuple[int, int] = (64, 48), mode: str = "RGB", color: Any = (40, 120, 200)) -> bytes:
+    img = Image.new(mode, size, color)
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _b64(raw: bytes) -> str:
+    return base64.b64encode(raw).decode("ascii")
+
+
+class _FakeResp:
+    def __init__(
+        self,
+        status_code: int = 200,
+        json_data: dict[str, Any] | None = None,
+        content: bytes = b"",
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self._json = json_data
+        self.content = content or (json.dumps(json_data).encode("utf-8") if json_data is not None else b"")
+        self.text = self.content.decode("utf-8", errors="replace")
+        self.headers = headers or {}
+
+    def json(self) -> Any:
+        if self._json is None:
+            raise ValueError("not json")
+        return self._json
+
+    def iter_content(self, chunk_size: int = 65536):
+        yield self.content
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def _wait_job(client: TestClient, job_id: str, headers: dict[str, str] | None = None) -> dict[str, Any]:
+    deadline = time.time() + 8.0
+    while time.time() < deadline:
+        res = client.get(f"/api/v1/system/jobs/{job_id}", headers=headers or {})
+        if res.status_code == 200:
+            data = res.json()
+            if data.get("status") in ("succeeded", "failed", "cancelled"):
+                return data
+        time.sleep(0.05)
+    raise AssertionError(f"Job {job_id} did not finish in time")
+
+
+def _setup_isolated_env(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("UD_SESSION_TOKEN", raising=False)
+    for k in ("GEMINI_API_KEY", "GEMINI_API_BASE_URL", "GEMINI_IMAGE_MODEL", "DEEPSEEK_API_KEY", "LLM_API_URL"):
+        monkeypatch.delenv(k, raising=False)
+    cfg_dir = tmp_path / ".ultimatedesign"
+    monkeypatch.setattr(user_settings, "SETTINGS_DIR", cfg_dir)
+    monkeypatch.setattr(user_settings, "SETTINGS_FILE", cfg_dir / "config.json")
+    monkeypatch.setattr("src.config.paths.get_writable_output_dir", lambda: tmp_path)
+    monkeypatch.setattr("desktop.backend.main.get_writable_output_dir", lambda: tmp_path)
+    monkeypatch.setattr("desktop.backend.routers.nano_banana.get_writable_output_dir", lambda: tmp_path)
+    monkeypatch.setattr("desktop.backend.routers.detail_aigc.get_writable_output_dir", lambda: tmp_path)
+
+
+def test_pricing_estimators_match_official_dec_2026_rates() -> None:
+    c_1k = estimate_gemini_image_cost("gemini-nano-banana-3", "1K")
+    c_8k = estimate_gemini_image_cost("gemini-nano-banana-3", "8K")
+    c_layers = estimate_gemini_image_cost("gemini-nano-banana-3", "2K", mode="layer_decompose", expected_layers=4)
+    c_pro = estimate_gemini_image_cost("gemini-3-pro-image", "4K")
+    assert c_1k["usd"] == 0.0336
+    assert c_8k["usd"] == 0.3402
+    assert c_layers["usd"] == round(0.0504 * 4, 4)
+    assert c_pro["usd"] == 0.24
+
+    v_360 = estimate_omni_video_cost("360p", 5)
+    v_720 = estimate_omni_video_cost("720p", 10)
+    v_4k = estimate_omni_video_cost("4k", 5)
+    assert 0.11 <= v_360["usd"] <= 0.12
+    assert 0.69 <= v_720["usd"] <= 0.70
+    assert 1.04 <= v_4k["usd"] <= 1.05
+
+
+def test_nb3_wire_rules_inpaint_upscale_svg_decompose_transparent(tmp_path: Path, monkeypatch) -> None:
+    captured_payloads: list[dict[str, Any]] = []
+
+    rgba_png = _png_bytes((120, 80), mode="RGBA", color=(20, 180, 90, 128))
+    opaque_png = _png_bytes((120, 80), mode="RGB", color=(100, 120, 140))
+    svg_text = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><g id="bg"><rect width="100" height="100"/></g></svg>'
+
+    def _fake_post(url: str, headers: dict, json: dict, timeout: float):
+        captured_payloads.append(json)
+        task = ((json.get("generation_config") or {}).get("image_config") or {}).get("task")
+        if task == "svg_layering":
+            return _FakeResp(
+                json_data={
+                    "id": "inter_svg_1",
+                    "steps": [
+                        {
+                            "type": "model_output",
+                            "content": [
+                                {"type": "image", "mime_type": "image/svg+xml", "data": _b64(svg_text.encode("utf-8"))},
+                                {"type": "image", "mime_type": "image/png", "data": _b64(opaque_png)},
+                            ],
+                        }
+                    ],
+                }
+            )
+        if json.get("response_format", {}).get("background") == "auto":
+            return _FakeResp(
+                json_data={
+                    "id": "inter_layers_1",
+                    "steps": [
+                        {
+                            "type": "model_output",
+                            "content": [
+                                {"type": "image", "mime_type": "image/png", "data": _b64(opaque_png)},
+                                {"type": "image", "mime_type": "image/png", "data": _b64(rgba_png)},
+                                {"type": "image", "mime_type": "image/png", "data": _b64(rgba_png)},
+                            ],
+                        }
+                    ],
+                }
+            )
+        return _FakeResp(
+            json_data={
+                "id": "inter_std_1",
+                "steps": [
+                    {
+                        "type": "google_search_result",
+                        "results": [
+                            {"title": "ArchDaily", "url": "https://www.archdaily.com/test"},
+                            {"title": "XSS", "url": "javascript:alert(1)"},
+                        ],
+                    },
+                    {
+                        "type": "model_output",
+                        "content": [{"type": "image", "mime_type": "image/png", "data": _b64(rgba_png)}],
+                    },
+                ],
+            }
+        )
+
+    monkeypatch.setattr("src.engines.gemini_image_engine.requests.post", _fake_post)
+
+    engine = GeminiImageEngine(api_key="live_nb3_key", model="gemini-nano-banana-3")
+
+    # 1. Hard Mask Inpaint: annotations + matching mask dimensions
+    base_img = Image.new("RGB", (200, 120), (50, 60, 70))
+    mask_img = Image.new("RGBA", (100, 60), (255, 0, 0, 255))  # intentionally different size -> must align
+    res_inpaint = engine.generate(
+        "Replace sky with golden sunset",
+        reference_image=base_img,
+        mask_image=mask_img,
+        studio_mode="inpaint",
+        image_size="2K",
+    )
+    p_inpaint = captured_payloads[-1]
+    assert p_inpaint["response_modalities"] == ["text", "image"]
+    assert p_inpaint["input"][0]["annotations"] == [{"type": "image_metadata", "reference_type": "base_image"}]
+    assert p_inpaint["input"][1]["annotations"] == [{"type": "image_metadata", "reference_type": "mask"}]
+    decoded_mask = Image.open(BytesIO(base64.b64decode(p_inpaint["input"][1]["data"])))
+    assert decoded_mask.size == (200, 120)
+    assert res_inpaint.interaction_id == "inter_std_1"
+
+    # 2. Direct Upscale: image-only input (no text), omit aspect_ratio, reject 8K on 1K input
+    try:
+        engine.generate("ignored", reference_image=Image.new("RGB", (1024, 576)), studio_mode="upscale", image_size="8K")
+        raise AssertionError("Expected 8K upscale on 1K image to fail")
+    except GeminiImageError as exc:
+        assert exc.code == "upscale_input_too_small"
+
+    engine.generate("ignored", reference_image=Image.new("RGB", (2048, 1152)), studio_mode="upscale", image_size="8K")
+    p_up = captured_payloads[-1]
+    assert len(p_up["input"]) == 1 and p_up["input"][0]["type"] == "image"
+    assert "aspect_ratio" not in p_up["response_format"]
+    assert p_up["response_format"]["image_size"] == "8K"
+    assert p_up["generation_config"]["image_config"] == {"task": "upscale"}
+
+    # 3. Layered SVG: single-turn only (no previous_interaction_id) and no tools
+    res_svg = engine.generate(
+        "Minimalist urban masterplan diagram",
+        studio_mode="svg_layering",
+        previous_interaction_id="should_be_stripped",
+        enable_search_grounding=True,
+    )
+    p_svg = captured_payloads[-1]
+    assert "previous_interaction_id" not in p_svg
+    assert "tools" not in p_svg
+    assert p_svg["generation_config"]["image_config"] == {"task": "svg_layering"}
+    assert res_svg.svg_content.startswith("<svg")
+
+    # 4. Layer Decomposition: background=auto, thinking_level=high, returns all layers
+    res_layers = engine.generate("Street perspective", studio_mode="layer_decompose", layer_count=3)
+    p_lay = captured_payloads[-1]
+    assert p_lay["response_format"]["background"] == "auto"
+    assert p_lay["generation_config"]["thinking_level"] == "high"
+    assert len(res_layers.extra_images) == 2
+    assert res_layers.extra_images[0].mode == "RGBA"
+
+    # 5. Transparent RGBA + Google Search Grounding
+    res_alpha = engine.generate(
+        "Isolated ginkgo tree",
+        studio_mode="transparent",
+        enable_search_grounding=True,
+    )
+    p_tr = captured_payloads[-1]
+    assert p_tr["response_format"]["background"] == "transparent"
+    assert p_tr["response_format"]["mime_type"] == "image/png"
+    assert p_tr["tools"] == [{"type": "google_search", "search_types": ["web_search", "image_search"]}]
+    assert res_alpha.has_alpha is True
+    assert res_alpha.image.mode == "RGBA"
+    assert res_alpha.citations == [{"title": "ArchDaily", "url": "https://www.archdaily.com/test"}]
+
+
+def test_omni_video_engine_uri_download_and_interpolation_guards(tmp_path: Path, monkeypatch) -> None:
+    posts: list[dict[str, Any]] = []
+    gets: list[str] = []
+
+    def _fake_post(url: str, headers: dict, json: dict, timeout: float):
+        posts.append(json)
+        return _FakeResp(
+            json_data={
+                "id": "inter_vid_uri_1",
+                "steps": [
+                    {
+                        "type": "model_output",
+                        "content": [{"type": "video", "uri": "files/vid-abc-123"}],
+                    }
+                ],
+            },
+            headers={"X-UD-Charged-Yuan": "3.75", "X-UD-Balance-Yuan": "46.25"},
+        )
+
+    def _fake_get(url: str, headers: dict, **kwargs):
+        gets.append(url)
+        if ":download" in url:
+            return _FakeResp(content=b"\x00\x00\x00\x18ftypmp42FAKE_MP4_STREAM")
+        return _FakeResp(json_data={"state": "ACTIVE"})
+
+    monkeypatch.setattr("src.engines.gemini_video_engine.requests.post", _fake_post)
+    monkeypatch.setattr("src.engines.gemini_video_engine.requests.get", _fake_get)
+
+    img1 = tmp_path / "f1.png"
+    img2 = tmp_path / "f2.png"
+    img1.write_bytes(_png_bytes((120, 68)))
+    img2.write_bytes(_png_bytes((120, 68)))
+
+    engine = GeminiVideoEngine(api_key="live_omni_key")
+    out_mp4 = tmp_path / "clip.mp4"
+    res = engine.generate(
+        "Smooth aerial sunrise to twilight transition",
+        out_mp4,
+        mode="first_last_frame",
+        resolution="1080p",
+        duration_sec=8,
+        reference_images=[img1, img2],
+    )
+    assert out_mp4.exists() and out_mp4.read_bytes().startswith(b"\x00\x00\x00\x18ftypmp42")
+    assert res.interaction_id == "inter_vid_uri_1"
+    assert res.metadata["charged_yuan"] == "3.75"
+    p = posts[-1]
+    assert p["model"] == "gemini-omni-1.2-flash"
+    assert p["response_format"]["delivery"] == "uri"
+    assert p["response_format"]["resolution"] == "1080p"
+    assert p["response_format"]["duration"] == "8s"
+    assert "generation_config" not in p  # no rigid task lock on first_last_frame
+    text_block = [b["text"] for b in p["input"] if b["type"] == "text"][0]
+    assert "<FIRST_FRAME>" not in text_block
+    assert any("/v1beta/files/vid-abc-123" in u for u in gets)
+    assert any(":download?alt=media" in u for u in gets)
+
+
+def test_prompt_translator_passthrough_and_real_time_translation(tmp_path: Path, monkeypatch) -> None:
+    _setup_isolated_env(tmp_path, monkeypatch)
+    assert needs_english_translation("Golden hour courtyard") is False
+    assert needs_english_translation("夕阳下的红砖街区慢行道") is True
+
+    same = translate_prompt_to_english("Golden hour courtyard", media_type="video")
+    assert same["translated"] is False and same["english"] == "Golden hour courtyard"
+
+    # Translate via Gemini 4 Hydrogen primary (LOW thinking) & strip thought parts
+    monkeypatch.setenv("GEMINI_API_KEY", "live_gem_key")
+    called_reqs: list[tuple[str, dict[str, Any]]] = []
+
+    def _fake_translate_post(url: str, headers: dict, json: dict, timeout: float):
+        called_reqs.append((url, json))
+        return _FakeResp(
+            json_data={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"thought": True, "text": "Internal reasoning should be stripped"},
+                                {"text": 'Red-brick pedestrian street at golden hour with a wooden signboard reading "老茶馆".'},
+                            ]
+                        }
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr("src.engines.prompt_translator.requests.post", _fake_translate_post)
+    tr = translate_prompt_to_english("夕阳下的红砖街区慢行道，挂着写有“老茶馆”的木招牌", media_type="video")
+    assert tr["translated"] is True
+    assert tr["provider"] == "gemini"
+    assert tr["english"] == 'Red-brick pedestrian street at golden hour with a wooden signboard reading "老茶馆".'
+    assert "/models/gemini-4-hydrogen:generateContent" in called_reqs[0][0]
+    assert called_reqs[0][1]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "LOW"}
+    sys_txt = called_reqs[0][1]["systemInstruction"]["parts"][0]["text"]
+    assert "老茶馆" in sys_txt and "8k" in sys_txt
+
+    # HTTP 404 on Hydrogen falls back cleanly to gemini-3.5-flash-lite (MINIMAL thinking)
+    fallback_reqs: list[tuple[str, dict[str, Any]]] = []
+
+    def _fake_fallback_404(url: str, headers: dict, json: dict, timeout: float):
+        fallback_reqs.append((url, json))
+        if "gemini-4-hydrogen" in url:
+            return _FakeResp(
+                status_code=404,
+                json_data={"error": {"code": 404, "message": "model not mapped on relay"}},
+            )
+        return _FakeResp(
+            json_data={"candidates": [{"content": {"parts": [{"text": "Historic courtyard plaza"}]}}]}
+        )
+
+    monkeypatch.setattr("src.engines.prompt_translator.requests.post", _fake_fallback_404)
+    tr_fb = translate_prompt_to_english("历史庭院广场", media_type="image")
+    assert tr_fb["translated"] is True
+    assert tr_fb["english"] == "Historic courtyard plaza"
+    assert len(fallback_reqs) == 2
+    assert "gemini-3.5-flash-lite" in fallback_reqs[1][0]
+    assert fallback_reqs[1][1]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MINIMAL"}
+
+    # When all models fail, warning surfaces diagnostic API error message
+    monkeypatch.setattr(
+        "src.engines.prompt_translator.requests.post",
+        lambda url, headers, json, timeout: _FakeResp(
+            status_code=404,
+            json_data={"error": {"code": 404, "message": "This model is no longer available"}},
+        ),
+    )
+    tr_err = translate_prompt_to_english("历史街区", media_type="image")
+    assert tr_err["translated"] is False
+    assert "no longer available" in tr_err["warning"]
+
+
+def test_nb3_timeout_bumps_and_xml_prolog_svg_parser(monkeypatch) -> None:
+    captured_timeouts: list[float] = []
+    rgba_png = _png_bytes((64, 64), mode="RGBA", color=(10, 20, 30, 128))
+
+    def _fake_post(url: str, headers: dict, json: dict, timeout: float):
+        captured_timeouts.append(timeout)
+        return _FakeResp(
+            json_data={
+                "id": "inter_timeout_test",
+                "steps": [
+                    {
+                        "type": "model_output",
+                        "content": [{"type": "image", "mime_type": "image/png", "data": _b64(rgba_png)}],
+                    }
+                ],
+            }
+        )
+
+    monkeypatch.setattr("src.engines.gemini_image_engine.requests.post", _fake_post)
+
+    engine = GeminiImageEngine(api_key="live_nb3_key", model="gemini-nano-banana-3")
+    assert engine.timeout >= 180.0
+
+    engine.generate("Isolated tree", studio_mode="transparent", image_size="1K")
+    assert captured_timeouts[-1] >= 240.0
+
+    engine.generate("Cutout tree", studio_mode="segment", image_size="1K")
+    assert captured_timeouts[-1] >= 240.0
+
+    engine.generate("Detailed street", studio_mode="generate", image_size="2K")
+    assert captured_timeouts[-1] >= 240.0
+
+    # XML-prolog SVG detected in both image block (omitted mime_type) and text block
+    xml_svg = '<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>'
+    imgs_a, svg_a, notes_a, _, _ = _extract_outputs_from_response(
+        {
+            "steps": [
+                {
+                    "type": "model_output",
+                    "content": [
+                        {"type": "image", "data": _b64(xml_svg.encode("utf-8"))},
+                        {"type": "image", "mime_type": "image/png", "data": _b64(rgba_png)},
+                    ],
+                }
+            ]
+        }
+    )
+    assert len(imgs_a) == 1
+    assert svg_a.startswith("<?xml") and "<svg" in svg_a
+    assert notes_a == ""
+
+    _, svg_b, notes_b, _, _ = _extract_outputs_from_response(
+        {
+            "steps": [
+                {
+                    "type": "model_output",
+                    "content": [{"type": "text", "text": xml_svg}],
+                }
+            ]
+        }
+    )
+    assert svg_b == xml_svg
+    assert notes_b == ""
+
+
+def test_nano_banana_router_end_to_end_sessions_image_video_handoff_and_guards(tmp_path: Path, monkeypatch) -> None:
+    _setup_isolated_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("UD_SESSION_TOKEN", "secret-nb-tok")
+    monkeypatch.setenv("GEMINI_API_KEY", "live_nb_key")
+    auth = {"X-UD-Token": "secret-nb-tok"}
+
+    rgba_png = _png_bytes((160, 90), mode="RGBA", color=(30, 160, 220, 200))
+    mp4_bytes = b"\x00\x00\x00\x18ftypmp42TESTVIDEO"
+
+    def _fake_interactions_post(url: str, headers: dict, json: dict, timeout: float):
+        if json.get("model") == "gemini-omni-1.2-flash":
+            return _FakeResp(
+                json_data={
+                    "id": "inter_omni_e2e",
+                    "steps": [{"type": "model_output", "content": [{"type": "video", "mime_type": "video/mp4", "data": _b64(mp4_bytes)}]}],
+                }
+            )
+        return _FakeResp(
+            json_data={
+                "id": "inter_nb_e2e",
+                "steps": [{"type": "model_output", "content": [{"type": "image", "mime_type": "image/png", "data": _b64(rgba_png)}]}],
+            },
+            headers={"X-UD-Charged-Yuan": "0.36", "X-UD-Balance-Yuan": "19.64"},
+        )
+
+    monkeypatch.setattr("requests.post", _fake_interactions_post)
+    monkeypatch.setattr(
+        "desktop.backend.routers.nano_banana.translate_prompt_to_english",
+        lambda text, media_type="image": {
+            "translated": True,
+            "original": text,
+            "english": "Slow drone orbit over brick cultural plaza at dusk",
+            "provider": "gemini",
+            "warning": "",
+        },
+    )
+
+    app = create_app()
+    with TestClient(app) as client:
+        # 1. Token enforcement
+        assert client.get("/api/v1/nano-banana/catalog").status_code == 401
+
+        # 2. Catalog reports 4 image models + Omni 1.2 Flash
+        cat = client.get("/api/v1/nano-banana/catalog", headers=auth)
+        assert cat.status_code == 200
+        cat_data = cat.json()
+        assert [m["id"] for m in cat_data["image_models"]] == [
+            "gemini-nano-banana-3",
+            "gemini-nano-banana-2.1",
+            "gemini-3-pro-image",
+            "gemini-3.1-flash-lite-image",
+        ]
+        assert [m["short_label"] for m in cat_data["image_models"]] == [
+            "Nano Banana 3",
+            "Nano Banana 2.1",
+            "Nano Banana Pro",
+            "Nano Banana 2 Lite",
+        ]
+        assert cat_data["video_model"]["id"] == "gemini-omni-1.2-flash"
+
+        # 2b. Stage 10/15 default asset URLs must use mounted /legacy-assets or /static (never /assets)
+        ba_res = client.get("/api/v1/aigc/stage10/before-after", headers=auth)
+        assert ba_res.status_code == 200
+        ba_data = ba_res.json()
+        assert not str(ba_data.get("before_url") or "").startswith("/assets/")
+        assert not str(ba_data.get("after_url") or "").startswith("/assets/")
+        if str(ba_data.get("after_url") or "").startswith("/legacy-assets/"):
+            assert client.get(ba_data["after_url"]).status_code == 200
+
+        # 3. Session CRUD
+        s_create = client.post("/api/v1/nano-banana/sessions", json={"title": "街区更新"}, headers=auth)
+        assert s_create.status_code == 200
+        sid = s_create.json()["session"]["id"]
+        assert client.patch(f"/api/v1/nano-banana/sessions/{sid}", json={"title": "水产市场夜景"}, headers=auth).status_code == 200
+
+        # 4. Upload validation & corrupt cleanup (PNG + spoofed MP4)
+        bad_up = client.post(
+            "/api/v1/nano-banana/upload",
+            files={"file": ("corrupt.png", b"not-a-real-png", "image/png")},
+            headers=auth,
+        )
+        assert bad_up.status_code == 400
+        bad_detail = str(bad_up.json().get("detail") or "")
+        assert bad_detail == "无效或损坏的图像文件"
+        assert "uploads" not in bad_detail and "img_" not in bad_detail and "\\" not in bad_detail
+        bad_mp4 = client.post(
+            "/api/v1/nano-banana/upload",
+            files={"file": ("spoof.mp4", b"<html>not an mp4</html>", "video/mp4")},
+            headers=auth,
+        )
+        assert bad_mp4.status_code == 400
+        assert list((tmp_path / "nano_banana" / "uploads").glob("*")) == []
+
+        good_up = client.post(
+            "/api/v1/nano-banana/upload",
+            files={"file": ("ref.png", _png_bytes((256, 144)), "image/png")},
+            headers=auth,
+        )
+        assert good_up.status_code == 200
+        ref_path = good_up.json()["path"]
+
+        # 5. Path traversal & SSRF/URI guards
+        bad_path_res = client.post(
+            "/api/v1/nano-banana/generate-image",
+            json={"prompt": "test", "reference_paths": [str(Path("C:/Windows/win.ini"))]},
+            headers=auth,
+        )
+        assert bad_path_res.status_code == 400
+        bad_uri_res = client.post(
+            "/api/v1/nano-banana/generate-video",
+            json={"mode": "edit", "prompt": "test", "source_video_uri": "https://evil.example.com/files/../../etc"},
+            headers=auth,
+        )
+        assert bad_uri_res.status_code == 400
+
+        # 6. Preflight 422 guards (upscale 8K on tiny image, unsupported capability on 2.1, video > 10s first/last)
+        assert client.post(
+            "/api/v1/nano-banana/generate-image",
+            json={"model": "gemini-nano-banana-3", "studio_mode": "upscale", "image_size": "8K", "reference_paths": [ref_path]},
+            headers=auth,
+        ).status_code == 422
+        assert client.post(
+            "/api/v1/nano-banana/generate-image",
+            json={"model": "gemini-nano-banana-2.1", "studio_mode": "svg_layering", "prompt": "diagram"},
+            headers=auth,
+        ).status_code == 422
+        assert client.post(
+            "/api/v1/nano-banana/generate-video",
+            json={"mode": "first_last_frame", "duration_sec": 12, "prompt": "transition", "reference_paths": [ref_path, ref_path]},
+            headers=auth,
+        ).status_code == 422
+
+        # 7. Generate NB3 transparent RGBA image & verify persistence
+        gen_img = client.post(
+            "/api/v1/nano-banana/generate-image",
+            json={
+                "session_id": sid,
+                "model": "gemini-nano-banana-3",
+                "studio_mode": "transparent",
+                "image_size": "2K",
+                "prompt": "银杏树透明素材",
+            },
+            headers=auth,
+        )
+        assert gen_img.status_code == 200
+        job_img = _wait_job(client, gen_img.json()["job_id"], headers=auth)
+        assert job_img["status"] == "succeeded", job_img
+        img_turn = job_img["result"]["turn"]
+        assert img_turn["has_alpha"] is True
+        assert img_turn["charged_yuan"] == "0.36"
+        with Image.open(img_turn["image_path"]) as saved:
+            assert saved.mode == "RGBA"
+
+        # 8. Generate Omni 1.2 Flash video with real-time Chinese -> English translation
+        gen_vid = client.post(
+            "/api/v1/nano-banana/generate-video",
+            json={
+                "session_id": sid,
+                "mode": "image_to_video",
+                "resolution": "360p",
+                "duration_sec": 5,
+                "reference_paths": [img_turn["image_path"]],
+                "prompt": "黄昏无人机环绕红砖文创广场",
+                "auto_translate_en": True,
+            },
+            headers=auth,
+        )
+        assert gen_vid.status_code == 200
+        job_vid = _wait_job(client, gen_vid.json()["job_id"], headers=auth)
+        assert job_vid["status"] == "succeeded", job_vid
+        vid_turn = job_vid["result"]["turn"]
+        assert vid_turn["was_translated"] is True
+        assert vid_turn["translated_prompt"] == "Slow drone orbit over brick cultural plaza at dusk"
+        assert Path(vid_turn["video_path"]).read_bytes() == mp4_bytes
+
+        # 9. Session holds both turns
+        sess_list = client.get("/api/v1/nano-banana/sessions", headers=auth).json()["sessions"]
+        cur_sess = next(s for s in sess_list if s["id"] == sid)
+        assert len(cur_sess["turns"]) == 2
+
+        # 10. Handoff to Stage 10 Before/After swipe
+        handoff = client.post(
+            "/api/v1/nano-banana/send-to-stage10",
+            json={"image_path": img_turn["image_path"], "slot": "after"},
+            headers=auth,
+        )
+        assert handoff.status_code == 200
+        assert handoff.json()["before_after"]["after_url"].startswith("/output/aigc/nb_handoff_")
+
+        # 11. Delete session cleanly
+        assert client.delete(f"/api/v1/nano-banana/sessions/{sid}", headers=auth).status_code == 200

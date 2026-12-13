@@ -1,4 +1,4 @@
-import { Building2,Compass,FileOutput,House,Map,ScanLine,UsersRound } from "lucide-react";
+import { Building2,Compass,FileOutput,House,Map,ScanLine,Sparkles,UsersRound } from "lucide-react";
 import type { RefObject } from "react";
 import { computeStudioCompletion,STUDIOS } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
@@ -27,6 +27,14 @@ export function FloatingSidebar({ sidebarRef }: { sidebarRef: RefObject<HTMLElem
         {!sidebarCollapsed && <><span className="flex-1 truncate text-left">{title}</span><StatusDot status={status} label={status === "ok" ? "已完成" : status === "active" ? "进行中" : "尚未开始"} /></>}
       </button>;
     })}
-    <progress aria-label="工作室整体进度" value={done} max={1} className="mx-2 mt-auto mb-2 h-1 accent-[var(--accent)]" />
+    <div className="mt-auto pt-2">
+      <div className="mb-2 border-t border-[var(--sep-hairline)]" />
+      <button type="button" data-testid="sidebar-nano-banana" title="Nano Banana 画室 (Ctrl+7)" aria-label="Nano Banana 画室" className={button}
+        aria-current={activeStudio === "nano-banana" ? "page" : undefined} onClick={() => navigateToStudio("nano-banana")}>
+        <Sparkles size={16} className="shrink-0 text-[var(--accent)]" />
+        {!sidebarCollapsed && <span className="flex-1 truncate text-left">Nano Banana 画室</span>}
+      </button>
+      <progress aria-label="工作室整体进度" value={done} max={1} className="mx-2 mt-2 mb-1.5 block w-[calc(100%-1rem)] h-1 accent-[var(--accent)]" />
+    </div>
   </nav>;
 }

@@ -44,15 +44,15 @@
 
 ```mermaid
 graph TD
-    A[数据源 GeoJSON / JSON] --> B[Matplotlib 空间地图绘制 draw_spatial_map]
-    B -->|动态加载子模块| C[图纸特定子模块 dr_XXX.py]
-    C -->|输出要素色彩/线型与图例项| B
-    B -->|输出 17.05x13.69 英寸主图| D[Pillow A3 框架拼装 process_a3_layout]
-    D -->|集成风玫瑰/动态比例尺/图例渲染/图签文字| E[输出最终 A3 封装图纸 static/atlas/]
+    A["数据源 GeoJSON / DuckDB"] --> B["Matplotlib 空间地图绘制 (draw_spatial_map)"]
+    B -->|"动态加载子模块"| C["图纸特定子模块 (tools/drawings/dr_XXX.py)"]
+    C -->|"输出要素色彩 / 线型与图例项"| B
+    B -->|"输出 17.05x13.69 英寸主图"| D["Pillow A3 框架拼装 (process_a3_layout)"]
+    D -->|"集成风玫瑰 / 动态比例尺 / 图例渲染 / 图签文字"| E["输出最终 A3 封装图纸 (static/atlas/)"]
 ```
 
 ### 3.1 层次一：空间底图绘制（Matplotlib）
-位于 `tools/drawing/draw_scope_map.py` 中的 `draw_spatial_map` 函数：
+位于 `tools/draw_scope_map.py` 中的 `draw_spatial_map` 函数：
 1. **载入基础底图要素**：统一加载规划范围红线（`Boundary_Scope`）、水系（`water`）、道路网（`road_clipped`）、铁路线（`rail_clipped`）和建筑轮廓（`buildings`）。
 2. **计算视口范围**：获取研究范围的外包矩形，按高度方向外扩 $1.55$ 倍、长宽比 $1.2454$ 计算视口宽度 `view_w` 和高度 `view_h`，设置 X/Y 轴范围以保证图面居中且纵横比为 `equal`（等比例）。
 3. **导入子模块执行专项绘制**：
@@ -73,10 +73,10 @@ graph TD
 - `description_lines = [line1, line2, line3]`：默认的设计说明与核心指标。
 
 ### 3.3 层次三：图纸拼装与标准封装（Pillow）
-位于 `tools/drawing/draw_scope_map.py` 中的 `process_a3_layout` 函数：
+位于 `tools/draw_scope_map.py` 中的 `process_a3_layout` 函数：
 1. **加载 A3 背景底板**：打开 `static/a3_layout_preview_full.png` 作为 A3 拼装画布（包含了精美的灰色边框与空白网格）。
 2. **粘贴主图要素**：将 Matplotlib 渲染的临时主图缩放为 `(1705, 1369)` 像素，覆盖到画布 `(183, 289)` 处。
-3. **重绘右上角指北针**：在 `(1891, 292, 2309, 605)` 区域贴入 `assets/长春市风玫瑰.png`。
+3. **重绘右上角指北针**：在 `(1891, 292, 2309, 605)` 区域贴入风玫瑰图元（示范库默认使用 `assets/长春市风玫瑰.png`，跨城市扩展时应按当前项目配置动态替换）。
 4. **动态绘制矢量比例尺**：
    - 根据主图的真实地理宽度 `view_w` 计算 $1$ 像素代表的实际米数：`m_per_px = view_w / 1705`。
    - 动态计算 $500$ 米对应的像素宽度：`scale_bar_px = int(round(500 / m_per_px))`。
@@ -94,7 +94,7 @@ graph TD
 
 ## 4. 图例样式库标准清单 (Legend Style Library)
 
-为保障多张图纸的图例规范一致，系统建立了一个全局图例样式库。在 `tools/drawing/draw_scope_map.py` 的图例循环中，所有样式标识必须严格遵守以下配色与线宽规范：
+为保障多张图纸的图例规范一致，系统建立了一个全局图例样式库。在 `tools/draw_scope_map.py` 的图例循环中，所有样式标识必须严格遵守以下配色与线宽规范：
 
 ### 4.1 边框与范围类图例
 - **`rect_red_border`（规划研究范围）**：
@@ -200,21 +200,21 @@ graph TD
 1. **新建子模块**：
    在 `tools/drawings/` 下创建新文件 `dr_slow_traffic.py`，实现标准的 `draw_map` 函数，并在其中定义 `legend_items` 与 `description_lines`。
 2. **注册图纸映射**：
-   在 `tools/drawing/draw_scope_map.py` 的顶部配置字典 `MAP_TYPE_TO_MODULE` 中添加新纪录：
+   在 `tools/draw_scope_map.py` 的顶部配置字典 `MAP_TYPE_TO_MODULE` 中添加新记录：
    ```python
    "慢行系统规划图": "dr_slow_traffic",
    ```
 3. **补充图例（若有新样式）**：
-   若该图纸引入了未实现的图例样式，需在 `tools/drawing/draw_scope_map.py` 的 `process_a3_layout` 中的图例循环分支中，为该 `style` 补充定义 Pillow 的绘制色值与线宽。
+   若该图纸引入了未实现的图例样式，需在 `tools/draw_scope_map.py` 的 `process_a3_layout` 图例循环分支中，为该 `style` 补充定义 Pillow 的绘制色值与线宽。
 4. **加入编译清单**：
-   在 `tools/reporting/generate_atlas_sheets.py` 内部的 `gis_drawings` 数组中添加对应的元组：
+   在 `tools/generate_atlas_sheets.py` 内部的 `gis_drawings` 数组中添加对应的元组：
    ```python
    ("慢行系统规划图", "DR-053_慢行系统规划图.png", "DR-053"),
    ```
-5. **UI 侧注册展示**：
-   在 `pages/13_成果表达.py` 中更新下拉框映射 `drawing_type_to_code` 和默认说明文字，使 Web 用户可在 Streamlit 前端直接预览与导出该图纸。
-6. **一键并行测试编译**：
-   在控制台运行按需生成命令验证绘制与图签封装是否无报错：
-   ```bash
-   python tools/reporting/generate_atlas_sheets.py DR-053
+5. **桌面端 UI 与后端接口注册展示**：
+   在 `desktop/backend/routers/delivery_skills.py` 与 `desktop/frontend/src/features/delivery/` 对应图册导出列表中同步注册新图纸，使桌面用户可在 **「06 导则与交付 → 图册导出」** 直接预览与导出。
+6. **命令行按需验证编译**：
+   在控制台运行以下命令验证绘制与图签封装无报错：
+   ```powershell
+   python tools/generate_atlas_sheets.py DR-053
    ```

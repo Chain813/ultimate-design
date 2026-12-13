@@ -1,5 +1,6 @@
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, Sparkles } from "lucide-react";
 import { AppleButton } from "../../components/ui";
+import { useStudioStore } from "../../store/useStudioStore";
 import { StudioFeatureSlots, type StudioFeatureProps } from "../studioFeature";
 import { TargetPlotContext } from "../TargetPlotContext";
 import { useVisualStudio } from "./useVisualStudio";
@@ -11,20 +12,31 @@ import { AigcCanvas } from "./AigcCanvas";
 export function AigcStudio({ tab, stageTarget, inspectorTarget }: StudioFeatureProps) {
   const state = useVisualStudio();
   const { navigateToStage } = state;
+  const navigateToStudio = useStudioStore((s) => s.navigateToStudio);
   const isDetail = tab === "detail";
 
   const stage = isDetail ? (
     <div className="min-h-full space-y-4 p-4 text-[var(--label-primary)] md:p-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <TargetPlotContext />
-        <AppleButton
-          variant="secondary"
-          size="sm"
-          onClick={() => navigateToStage("15")}
-        >
-          <ArrowLeft className="h-3.5 w-3.5" />
-          <span>返回 AI 生图</span>
-        </AppleButton>
+        <div className="flex items-center gap-2">
+          <AppleButton
+            variant="prominent"
+            size="sm"
+            onClick={() => navigateToStudio("nano-banana")}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            <span>前往 Nano Banana 画室</span>
+          </AppleButton>
+          <AppleButton
+            variant="secondary"
+            size="sm"
+            onClick={() => navigateToStage("15")}
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span>旧版工坊</span>
+          </AppleButton>
+        </div>
       </div>
       <BeforeAfterSwipe {...state} />
       {!inspectorTarget && <DetailInspectorPanel {...state} />}

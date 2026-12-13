@@ -8,30 +8,30 @@ export interface IntroMediaAssets {
   getVideoUrl: (clip: IntroClipIndex, direction: 1 | -1) => string;
 }
 
-export function resolveIntroAssets(): IntroMediaAssets {
-  const assetUrl = (path: string) =>
-    new URL(import.meta.env.BASE_URL + path, document.baseURI).href;
+export function resolveIntroAssets(base = new URL(import.meta.env.BASE_URL, document.baseURI)): IntroMediaAssets {
+  const assetUrl = (path: string) => new URL(path, base).href;
 
+  // The desktop protocol caches media as immutable. Version replaced files by SHA-256 prefix.
   const plateUrls = [
     assetUrl("intro/plates/plate-01.webp"),
-    assetUrl("intro/plates/plate-02.jpg"),
+    assetUrl("intro/plates/plate-02.jpg?v=f22ad3e18e4c"),
     assetUrl("intro/plates/plate-03.jpg"),
     assetUrl("intro/plates/plate-04.jpg"),
-    assetUrl("intro/plates/plate-05.jpg"),
+    assetUrl("intro/plates/plate-05.jpg?v=b3003acce545"),
     assetUrl("intro/plates/plate-06.jpg"),
   ] as const;
 
   const forwardVideoUrls = [
-    assetUrl("intro/videos/fwd-1.mp4"),
-    assetUrl("intro/videos/fwd-2.mp4"),
+    assetUrl("intro/videos/fwd-1.mp4?v=35ca85e32995"),
+    assetUrl("intro/videos/fwd-2.mp4?v=0c8662ef7bf8"),
     assetUrl("intro/videos/fwd-3.mp4"),
     assetUrl("intro/videos/fwd-4.mp4"),
     assetUrl("intro/videos/fwd-5.mp4"),
   ] as const;
 
   const reverseVideoUrls = [
-    assetUrl("intro/videos/rev-1.mp4"),
-    assetUrl("intro/videos/rev-2.mp4"),
+    assetUrl("intro/videos/rev-1.mp4?v=92f08610d303"),
+    assetUrl("intro/videos/rev-2.mp4?v=87525d813679"),
     assetUrl("intro/videos/rev-3.mp4"),
     assetUrl("intro/videos/rev-4.mp4"),
     assetUrl("intro/videos/rev-5.mp4"),

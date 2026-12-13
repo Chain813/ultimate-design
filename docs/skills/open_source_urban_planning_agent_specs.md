@@ -1,6 +1,6 @@
 # 开源社区城市设计与城市更新 AI 智能体规范手册 (Community Open-Source Specs)
 
-本手册整理并集成了 GitHub 开源社区及学术界（如清华 CityAgent、哈佛 Generative Agents、开源 GIS 社区 OSMnx 等）关于**城乡规划与城市更新 AI 辅助设计**的先进技能与工作流范式。这些开源 Skill 可以直接作为本平台各阶段（Stage 00 - Stage 14）底层算法和智能体的演进规范。
+本手册整理并集成了开源社区及学术界（如清华 CityAgent、Stanford Generative Agents、开源 GIS 社区 OSMnx / rustworkx 等）关于**城乡规划与城市更新 AI 辅助设计**的技能与工作流范式，作为本平台六大工作室（Stage 00 – Stage 16）底层算法和智能体的演进规范。
 
 ---
 
@@ -26,9 +26,9 @@
 
 ## 技能二：空间图计算与结构可达性分析 (Graph-Based Spatial Syntax)
 
-### 2.1 开源思想来源
-- **参考项目**：*OSMnx* (Geoff Boeing), *Momepy* (Urban Morphology Library), *NetworkX*.
-- **核心逻辑**：将城市的物理路网、公共空间转化为拓扑图结构（Nodes & Edges），利用图神经网络 (GNN) 或图计算算法自动诊断片区的空间结构弊端（Stage 04-05）。
+### 2.1 开源思想来源与当前实现
+- **参考项目**：*OSMnx* (Geoff Boeing), *Momepy* (Urban Morphology Library), *rustworkx* / *NetworkX*。
+- **核心逻辑**：将城市的物理路网、公共空间转化为拓扑图结构（Nodes & Edges），在 `02 空间诊断`（Stage 04–05）中优先使用 Rust 加速的 `rustworkx` 计算全局整合度与穿行度，毫秒级诊断片区空间结构短板。
 
 ### 2.2 可复用 Skill 架构
 1. **自动路网拓扑纠错 (Topology Cleaning)**：
@@ -43,9 +43,11 @@
 
 ## 技能三：强约束 AIGC 城市设计生形 (Constraint-Satisfied Generative Design)
 
-### 3.1 开源思想来源
-- **参考项目**：*ControlNet* (Lvmin Zhang), *Segment Anything (SAM)* (Meta), *LoRA (Low-Rank Adaptation)*.
-- **核心逻辑**：解决 AI 绘图“过于随机”而无法用于严谨城乡规划的痛点。通过多通道 ControlNet 与色彩遮罩（Segmentation Mask）共同锁定空间红线与风貌尺度（Stage 08 & 10）。
+### 3.1 开源思想与双轨可控生图实现（`05 地段生形` · Stage 15 / 10）
+- **参考技术**：*Gemini Interactions API* 多模态视觉锚定、*ControlNet* (Lvmin Zhang)、*Segment Anything (SAM)*。
+- **核心逻辑**：解决 AI 绘图“脱离基地红线与建筑体块”的痛点。在 `UltimateDESIGN v7.2+` 中落地为双轨生图管线：
+  1. **云端零显卡多模态锚定（默认推荐）**：将当前地块的 GIS 三维白模底图或实地街景照片作为第 1 槽空间基准，叠加最多 3 张材质/风貌参考图，通过 Gemini Interactions API（UrbanDraw 中转或 Google AI Studio）完成多轮对话式精修与卷帘对比；
+  2. **本地 SD WebUI + Multi-ControlNet（涉密内网适用）**：通过 Canny / Depth / MLSD / Seg 通道在本机显存内离线锁定红线、天际线与用地分区。
 
 ### 3.2 可复用 Skill 架构
 1. **多 ControlNet 管道编排 (Multi-ControlNet Orchestration)**：

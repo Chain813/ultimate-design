@@ -310,6 +310,14 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     selectedPlotId: storeSelectedPlotId,
     lockedTargetPlot,
     loading: storeLoading,
+    mvtRevision,
+    showOsmContext,
+    setShowOsmContext,
+    osmContextMeta,
+    mapDrawMode,
+    setMapDrawMode,
+    syntaxScopePolygon,
+    setSyntaxScopePolygon,
     setActiveRoute,
     setSettingsOpen,
     setSelectedPlotId,
@@ -423,8 +431,9 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   const [presetBusy, setPresetBusy] = useState<boolean>(false);
   const [massingToast, setMassingToast] = useState<string>("");
 
-  // Interactive Polygon Plot Drawing mode
-  const [drawingMode, setDrawingMode] = useState<boolean>(false);
+  // Unified mutually exclusive interactive polygon drawing mode ("plot" vs "syntax-scope")
+  const drawingMode = mapDrawMode !== "none";
+  const isSyntaxScopeDrawing = mapDrawMode === "syntax-scope";
   const [drawCoords, setDrawCoords] = useState<Array<[number, number]>>([]);
   const [newPlotName, setNewPlotName] = useState<string>("课程设计新建地块");
   const [newPlotLanduse, setNewPlotLanduse] = useState<string>("MIX");
@@ -432,6 +441,14 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   const [drawingBusy, setDrawingBusy] = useState<boolean>(false);
   const drawingModeRef = useRef<boolean>(false);
   drawingModeRef.current = drawingMode;
+
+  // Reset in-progress vertices & clear hover tooltip whenever draw mode or active project changes
+  useEffect(() => {
+    setDrawCoords([]);
+    if (mapDrawMode !== "none") {
+      setHoverPlot(null);
+    }
+  }, [mapDrawMode, activeProjectId]);
 
   // Hover tooltip state
   const [hoverPlot, setHoverPlot] = useState<{
@@ -464,15 +481,15 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     setBinaryStatus({ gvi: "idle", poi: "idle", traffic: "idle" });
   }, [activeProjectId]);
 
-  const mvtSettingsRef = useRef({ syntaxMetric, visibleLayers });
+  const mvtSettingsRef = useRef({ syntaxMetric, visibleLayers, mvtRevision, showOsmContext });
   useLayoutEffect(() => {
-    mvtSettingsRef.current = { syntaxMetric, visibleLayers };
-  }, [syntaxMetric, visibleLayers]);
+    mvtSettingsRef.current = { syntaxMetric, visibleLayers, mvtRevision, showOsmContext };
+  }, [syntaxMetric, visibleLayers, mvtRevision, showOsmContext]);
 
-  // Mount MVT sources once per project. Layer changes only update the existing style.
+  // Mount MVT sources once per project/revision. Layer changes only update the existing style.
   const attachLocalMvtLayers = useCallback(
     (map: maplibregl.Map) => {
-      const { syntaxMetric, visibleLayers } = mvtSettingsRef.current;
+      const { syntaxMetric, visibleLayers, mvtRevision: rev, showOsmContext: incOsm } = mvtSettingsRef.current;
       const mvtConfigs: Array<{
         sourceId: string;
         layerName: string;
@@ -524,7 +541,12 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             source: "ud-mvt-roads",
             "source-layer": "roads",
             paint: {
-              "line-color": "#94a3b8",
+              "line-color": [
+                "case",
+                ["==", ["get", "data_source"], "osm_context"],
+                "#cbd5e1",
+                "#64748b",
+              ] as any,
               "line-width": [
                 "interpolate",
                 ["linear"],
@@ -534,7 +556,12 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
                 15,
                 2.4,
               ] as any,
-              "line-opacity": 0.72,
+              "line-opacity": [
+                "case",
+                ["==", ["get", "data_source"], "osm_context"],
+                0.55,
+                0.82,
+              ] as any,
             },
           },
         },
@@ -583,10 +610,36 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           layerName: "buildings",
           visibilityKey: "buildings",
           layerSpec: {
+            id: "ud-layer-buildings-osm",
+            type: "fill-extrusion",
+            source: "ud-mvt-buildings",
+            "source-layer": "buildings",
+            filter: ["==", ["get", "data_source"], "osm_context"] as any,
+            paint: {
+              "fill-extrusion-color": "#e2e8f0",
+              "fill-extrusion-height": [
+                "case",
+                [">", ["to-number", ["get", "height_m"], 0], 0],
+                ["to-number", ["get", "height_m"], 12],
+                [">", ["to-number", ["get", "floor"], 0], 0],
+                ["*", ["to-number", ["get", "floor"], 3], 3.2],
+                12,
+              ] as any,
+              "fill-extrusion-base": 0,
+              "fill-extrusion-opacity": 0.48,
+            },
+          },
+        },
+        {
+          sourceId: "ud-mvt-buildings",
+          layerName: "buildings",
+          visibilityKey: "buildings",
+          layerSpec: {
             id: "ud-layer-buildings",
             type: "fill-extrusion",
             source: "ud-mvt-buildings",
             "source-layer": "buildings",
+            filter: ["!=", ["get", "data_source"], "osm_context"] as any,
             paint: {
               "fill-extrusion-color": [
                 "case",
@@ -601,9 +654,11 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
                   "interpolate",
                   ["linear"],
                   [
-                    "coalesce",
-                    ["to-number", ["get", "height_m"]],
-                    ["*", ["to-number", ["get", "floor"]], 3.2],
+                    "case",
+                    [">", ["to-number", ["get", "height_m"], 0], 0],
+                    ["to-number", ["get", "height_m"], 12],
+                    [">", ["to-number", ["get", "floor"], 0], 0],
+                    ["*", ["to-number", ["get", "floor"], 3], 3.2],
                     12,
                   ],
                   0,
@@ -617,34 +672,43 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
                 ],
               ] as any,
               "fill-extrusion-height": [
-                "coalesce",
-                ["to-number", ["get", "height_m"]],
-                ["*", ["to-number", ["get", "floor"]], 3.2],
+                "case",
+                [">", ["to-number", ["get", "height_m"], 0], 0],
+                ["to-number", ["get", "height_m"], 12],
+                [">", ["to-number", ["get", "floor"], 0], 0],
+                ["*", ["to-number", ["get", "floor"], 3], 3.2],
                 12,
               ] as any,
               "fill-extrusion-base": 0,
-              "fill-extrusion-opacity": 0.86,
+              "fill-extrusion-opacity": 0.88,
             },
           },
         },
       ];
 
+      // Preserve z-order: insert MVT layers beneath any already-mounted interleaved Deck.GL layers (`ud-deck-*`)
+      const styleLayers = map.getStyle()?.layers || [];
+      const firstDeckLayerId = styleLayers.find((l) => String(l.id || "").startsWith("ud-deck-"))?.id;
+
       for (const cfg of mvtConfigs) {
         if (!map.getSource(cfg.sourceId)) {
           map.addSource(cfg.sourceId, {
             type: "vector",
-            tiles: [getMvtTileUrl(cfg.layerName)],
+            tiles: [getMvtTileUrl(cfg.layerName, rev, incOsm)],
             minzoom: 9,
             maxzoom: 18,
           });
         }
         if (!map.getLayer(cfg.layerSpec.id)) {
-          map.addLayer({
-            ...cfg.layerSpec,
-            layout: {
-              visibility: visibleLayers[cfg.visibilityKey] ? "visible" : "none",
-            },
-          } as any);
+          map.addLayer(
+            {
+              ...cfg.layerSpec,
+              layout: {
+                visibility: visibleLayers[cfg.visibilityKey] ? "visible" : "none",
+              },
+            } as any,
+            firstDeckLayerId
+          );
         }
       }
     },
@@ -784,17 +848,19 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     }
   }, [paused]);
 
-  const mvtProjectRef = useRef(activeProjectId);
+  const mvtSyncSigRef = useRef(`${activeProjectId}:${mvtRevision}:${showOsmContext ? 1 : 0}`);
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapLoaded || mvtProjectRef.current === activeProjectId) return;
-    mvtProjectRef.current = activeProjectId;
+    const nextSig = `${activeProjectId}:${mvtRevision}:${showOsmContext ? 1 : 0}`;
+    if (!map || !mapLoaded || mvtSyncSigRef.current === nextSig) return;
+    mvtSyncSigRef.current = nextSig;
     const layerIds = [
       "ud-layer-water",
       "ud-layer-landuse",
       "ud-layer-roads",
       "ud-layer-rails",
       "ud-layer-syntax",
+      "ud-layer-buildings-osm",
       "ud-layer-buildings",
     ];
     const sourceIds = [
@@ -812,7 +878,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       if (map.getSource(sid)) map.removeSource(sid);
     });
     attachLocalMvtLayers(map);
-  }, [activeProjectId, mapLoaded, attachLocalMvtLayers]);
+  }, [activeProjectId, mvtRevision, showOsmContext, mapLoaded, attachLocalMvtLayers]);
 
   // Smoothly fly camera to active project bbox whenever activeProjectId or viewport changes
   const lastCenteredProjectRef = useRef<string>("");
@@ -853,6 +919,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       ["ud-layer-roads", "roads"],
       ["ud-layer-rails", "rails"],
       ["ud-layer-syntax", "syntax"],
+      ["ud-layer-buildings-osm", "buildings"],
       ["ud-layer-buildings", "buildings"],
     ];
 
@@ -1008,7 +1075,9 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     liveHeightMap,
     liveHeightSignature,
     drawingMode,
+    mapDrawMode,
     drawCoords,
+    syntaxScopePolygon,
     plotByIdMap,
     buildBinaryPoints,
     setSelectedPlotId,
@@ -1265,7 +1334,8 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       }
     }
 
-    // 2C. Interactive Student Polygon Drawing Preview Layer
+    // 2C. Interactive Polygon Drawing Preview Layer (Blue = Custom Plot, Amber = Syntax Scope)
+    const drawRgb: [number, number, number] = isSyntaxScopeDrawing ? [217, 119, 6] : [0, 113, 227];
     if (drawCoords.length > 0) {
       layers.push(
         new ScatterplotLayer({
@@ -1274,7 +1344,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           getPosition: (d: any) => d.position,
           getRadius: 7,
           radiusUnits: "pixels",
-          getFillColor: [0, 113, 227, 255],
+          getFillColor: [...drawRgb, 255] as [number, number, number, number],
           getLineColor: [255, 255, 255, 255],
           stroked: true,
           lineWidthMinPixels: 2,
@@ -1302,11 +1372,29 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             filled: drawCoords.length >= 3,
             stroked: true,
             lineWidthMinPixels: 3,
-            getFillColor: [0, 113, 227, 65],
-            getLineColor: [0, 113, 227, 255],
+            getFillColor: [...drawRgb, 60] as [number, number, number, number],
+            getLineColor: [...drawRgb, 255] as [number, number, number, number],
           })
         );
       }
+    }
+
+    // 2D. Persisted Custom Space Syntax Scope Polygon Highlight
+    if (syntaxScopePolygon && !isSyntaxScopeDrawing) {
+      layers.push(
+        new GeoJsonLayer({
+          id: "ud-deck-syntax-scope",
+          data: {
+            type: "FeatureCollection",
+            features: [syntaxScopePolygon],
+          } as any,
+          filled: true,
+          stroked: true,
+          lineWidthMinPixels: 2.5,
+          getFillColor: [217, 119, 6, 26],
+          getLineColor: [217, 119, 6, 235],
+        })
+      );
     }
 
     // 3. Zero-Copy Binary GVI / SVF 3D Extruded Prisms (GeoJsonLayer avoids ANGLE D3D11 ColumnLayer UBO context loss)
@@ -1450,9 +1538,22 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   };
 
   const handleToggleDrawing = () => {
-    setDrawingMode(!drawingMode);
+    const nextMode = mapDrawMode !== "none" ? "none" : "plot";
+    setMapDrawMode(nextMode);
     setDrawCoords([]);
-    if (!drawingMode) onOpenInspector?.();
+    if (nextMode !== "none") onOpenInspector?.();
+  };
+
+  const handleConfirmSyntaxScope = () => {
+    if (drawCoords.length < 3) return;
+    const ring = [...drawCoords, drawCoords[0]];
+    setSyntaxScopePolygon({
+      type: "Feature",
+      properties: { mode: "custom_polygon", vertex_count: drawCoords.length },
+      geometry: { type: "Polygon", coordinates: [ring] },
+    });
+    setMapDrawMode("none");
+    setDrawCoords([]);
   };
 
   const formatSolarTime = (val: number) => {
@@ -1623,7 +1724,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           height_limit_m: Math.max(24, Math.round(newPlotHeight * 1.25)),
         },
       });
-      setDrawingMode(false);
+      setMapDrawMode("none");
       setDrawCoords([]);
       setMassingToast(`已生成手绘地块「${newPlotName.trim() || "新建地块"}」(${newPlotHeight}m)`);
     } catch (err: any) {
@@ -1736,6 +1837,28 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             </button>
           );
         })}
+
+        {osmContextMeta?.mounted && (
+          <button
+            type="button"
+            onClick={() => setShowOsmContext(!showOsmContext)}
+            aria-pressed={showOsmContext}
+            title={`© OpenStreetMap contributors · ${osmContextMeta.region || ""} (${osmContextMeta.snapshot_date || osmContextMeta.data_year || "2026"})`}
+            className={`ud-btn-press flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold transition-all ${
+              showOsmContext
+                ? "bg-sky-50 text-sky-800 shadow-2xs border border-sky-300"
+                : "bg-slate-900/[0.04] text-[#6e6e73] border border-transparent opacity-75 hover:opacity-100 hover:bg-white/60"
+            }`}
+          >
+            <span
+              className="w-2 h-2 rounded-full"
+              style={{ backgroundColor: showOsmContext ? "#0284c7" : "#94a3b8" }}
+            />
+            <span>
+              OSM 周边底图 · {osmContextMeta.snapshot_date || osmContextMeta.data_year || "2026"}
+            </span>
+          </button>
+        )}
       </div>
 
       {missingOptionalLayers.length > 0 && (
@@ -1807,25 +1930,31 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
 
   const inspectorControls = (
     <>
-      {drawingMode && (
+      {drawingMode && !isSyntaxScopeDrawing && (
         <div
           className={stageHud
             ? "space-y-2 border-b border-slate-900/[0.08] p-3"
-            : "ud-glass-panel ud-panel-enter absolute bottom-12 left-3 z-30 rounded-2xl p-3 w-[430px] space-y-2"}
+            : "ud-glass-panel ud-panel-enter absolute bottom-12 left-3 z-30 rounded-2xl p-3 w-[430px] max-w-[calc(100%-24px)] space-y-2"}
           style={stageHud ? undefined : {
             ...FROSTED_HUD_STYLE,
             border: "1px solid rgba(16, 185, 129, 0.35)",
           }}
         >
           <div className="flex items-center justify-between">
-            <span className="text-[12px] font-bold text-[#065f46] flex items-center gap-1.5 ud-tabular">
-              <PenTool className="w-3.5 h-3.5 text-[#10b981]" />
-              手绘规划地块 ({drawCoords.length} 个顶点 · 请在地图左键依次点击)
+            <span
+              className={`text-[12px] font-bold flex items-center gap-1.5 ud-tabular ${
+                isSyntaxScopeDrawing ? "text-[#92400e]" : "text-[#065f46]"
+              }`}
+            >
+              <PenTool className={`w-3.5 h-3.5 ${isSyntaxScopeDrawing ? "text-[#d97706]" : "text-[#10b981]"}`} />
+              {isSyntaxScopeDrawing
+                ? `手绘空间句法范围 (${drawCoords.length} 个顶点 · 请在地图左键依次点击)`
+                : `手绘规划地块 (${drawCoords.length} 个顶点 · 请在地图左键依次点击)`}
             </span>
             <button
               type="button"
               onClick={() => {
-                setDrawingMode(false);
+                setMapDrawMode("none");
                 setDrawCoords([]);
               }}
               className="ud-btn-press p-1 rounded-lg hover:bg-black/5 text-[#515154]"
@@ -1834,38 +1963,40 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             </button>
           </div>
 
-          <div className="grid grid-cols-3 gap-1.5 text-[11px]">
-            <input
-              type="text"
-              value={newPlotName}
-              onChange={(e) => setNewPlotName(e.target.value)}
-              placeholder="地块名称"
-              className="px-2 py-1 rounded-lg bg-white border border-slate-900/[0.1] text-[#1d1d1f]"
-            />
-            <select
-              value={newPlotLanduse}
-              onChange={(e) => setNewPlotLanduse(e.target.value)}
-              className="px-2 py-1 rounded-lg bg-white border border-slate-900/[0.1] text-[#1d1d1f]"
-            >
-              {GB_LANDUSE_OPTIONS.map((o) => (
-                <option key={o.code} value={o.code}>
-                  {o.label}
-                </option>
-              ))}
-            </select>
-            <div className="flex items-center gap-1 bg-white rounded-lg border border-slate-900/[0.1] px-2 py-1 ud-tabular">
-              <span className="text-[#515154]">控高</span>
+          {!isSyntaxScopeDrawing && (
+            <div className="grid grid-cols-3 gap-1.5 text-[11px]">
               <input
-                type="number"
-                min={3}
-                max={200}
-                value={newPlotHeight}
-                onChange={(e) => setNewPlotHeight(Number(e.target.value) || 24)}
-                className="w-full bg-transparent font-bold text-[#0071e3] focus:outline-none ud-tabular"
+                type="text"
+                value={newPlotName}
+                onChange={(e) => setNewPlotName(e.target.value)}
+                placeholder="地块名称"
+                className="px-2 py-1 rounded-lg bg-white border border-slate-900/[0.1] text-[#1d1d1f]"
               />
-              <span>m</span>
+              <select
+                value={newPlotLanduse}
+                onChange={(e) => setNewPlotLanduse(e.target.value)}
+                className="px-2 py-1 rounded-lg bg-white border border-slate-900/[0.1] text-[#1d1d1f]"
+              >
+                {GB_LANDUSE_OPTIONS.map((o) => (
+                  <option key={o.code} value={o.code}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+              <div className="flex items-center gap-1 bg-white rounded-lg border border-slate-900/[0.1] px-2 py-1 ud-tabular">
+                <span className="text-[#515154]">控高</span>
+                <input
+                  type="number"
+                  min={3}
+                  max={200}
+                  value={newPlotHeight}
+                  onChange={(e) => setNewPlotHeight(Number(e.target.value) || 24)}
+                  className="w-full bg-transparent font-bold text-[#0071e3] focus:outline-none ud-tabular"
+                />
+                <span>m</span>
+              </div>
             </div>
-          </div>
+          )}
 
           <div className="flex items-center justify-between gap-2">
             <button
@@ -1878,15 +2009,27 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
               <span>撤销顶点</span>
             </button>
 
-            <button
-              type="button"
-              disabled={drawCoords.length < 3 || drawingBusy}
-              onClick={handleFinishDrawPlot}
-              className="ud-btn-press px-3 py-1 rounded-lg bg-[#10b981] hover:bg-[#059669] disabled:opacity-40 text-white text-[11px] font-bold flex items-center gap-1"
-            >
-              <Check className="w-3.5 h-3.5" />
-              <span>{drawingBusy ? "入库中…" : "闭合生成 3D 地块"}</span>
-            </button>
+            {isSyntaxScopeDrawing ? (
+              <button
+                type="button"
+                disabled={drawCoords.length < 3}
+                onClick={handleConfirmSyntaxScope}
+                className="ud-btn-press px-3 py-1 rounded-lg bg-[#d97706] hover:bg-[#b45309] disabled:opacity-40 text-white text-[11px] font-bold flex items-center gap-1"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>确认句法计算范围</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={drawCoords.length < 3 || drawingBusy}
+                onClick={handleFinishDrawPlot}
+                className="ud-btn-press px-3 py-1 rounded-lg bg-[#10b981] hover:bg-[#059669] disabled:opacity-40 text-white text-[11px] font-bold flex items-center gap-1"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>{drawingBusy ? "入库中…" : "闭合生成 3D 地块"}</span>
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -2374,8 +2517,13 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
               {is3DPitch ? "3D 轴测" : "2D 平面"}
             </button>
             <button type="button" className={STAGE_TOOL} onClick={handleToggleDrawing} aria-pressed={drawingMode}
-              aria-label={drawingMode ? "取消绘地" : "手绘规划地块"}>
-              <PenTool className="size-4" /> {drawingMode ? `绘地 (${drawCoords.length})` : "绘地"}
+              aria-label={isSyntaxScopeDrawing ? "退出句法手绘范围" : drawingMode ? "取消绘地" : "手绘规划地块"}>
+              <PenTool className="size-4" />{" "}
+              {isSyntaxScopeDrawing
+                ? `取消句法手绘 (${drawCoords.length})`
+                : drawingMode
+                ? `绘地 (${drawCoords.length})`
+                : "绘地"}
             </button>
             <button type="button" className={STAGE_TOOL} onClick={() => mapRef.current?.zoomOut()}
               aria-label="缩小地图" title="缩小地图">
@@ -2470,6 +2618,55 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           </div>
 
           {layerDrawerOpen && layerControls}
+        </div>
+      )}
+
+      {/* Always-visible floating overlay for custom Space Syntax polygon drawing (works in both stageHud & standalone) */}
+      {!paused && isSyntaxScopeDrawing && (
+        <div
+          className="ud-glass-panel ud-panel-enter absolute bottom-14 left-1/2 -translate-x-1/2 z-30 rounded-2xl p-3 w-[440px] max-w-[calc(100%-24px)] space-y-2 shadow-lg"
+          style={{
+            ...FROSTED_HUD_STYLE,
+            border: "1px solid rgba(217, 119, 6, 0.55)",
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12px] font-bold flex items-center gap-1.5 text-[#92400e] ud-tabular">
+              <PenTool className="w-3.5 h-3.5 text-[#d97706] shrink-0" />
+              <span>手绘空间句法计算范围（已点 {drawCoords.length} 个顶点 · 左键点击地图落点）</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setMapDrawMode("none");
+                setDrawCoords([]);
+              }}
+              aria-label="退出手绘句法范围"
+              className="ud-btn-press p-1 rounded-lg hover:bg-black/5 text-[#515154]"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setDrawCoords((prev) => prev.slice(0, -1))}
+              disabled={drawCoords.length === 0}
+              className="ud-btn-press px-2.5 py-1 rounded-lg bg-white border border-slate-900/[0.1] text-[11px] font-semibold text-[#1d1d1f] disabled:opacity-40 flex items-center gap-1"
+            >
+              <Undo2 className="w-3 h-3" />
+              <span>撤销顶点</span>
+            </button>
+            <button
+              type="button"
+              disabled={drawCoords.length < 3}
+              onClick={handleConfirmSyntaxScope}
+              className="ud-btn-press px-3 py-1 rounded-lg bg-[#d97706] hover:bg-[#b45309] disabled:opacity-40 text-white text-[11px] font-bold flex items-center gap-1"
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>确认句法计算范围（至少 3 点）</span>
+            </button>
+          </div>
         </div>
       )}
 

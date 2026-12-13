@@ -231,10 +231,10 @@ export function GuideHubSheet() {
                 </span>
                 <div>
                   <div className="text-[13.5px] font-semibold text-[var(--label-primary)]">
-                    无需联网即可运行核心功能
+                    无需联网即可运行核心空间计算
                   </div>
                   <p className="mt-1 text-[12.5px] leading-[1.6] text-[var(--label-secondary)]">
-                    空间数据库、路网句法分析、地块评分以及 A3 图册和 DXF 导出均在本地运行，不配置密钥也可完成汇报演示。
+                    三维底图、路网句法、地块评分、体块联动及 2.5D DXF / 图册导出均在本地离线完成；未配密钥时，三方协商、导则成文与 AI 生图会自动回退为离线示范模板或概念预览。
                   </p>
                 </div>
               </div>
@@ -245,10 +245,10 @@ export function GuideHubSheet() {
                 </span>
                 <div className="flex-1">
                   <div className="text-[13.5px] font-semibold text-[var(--label-primary)]">
-                    按需开启大模型与云端生图
+                    按需开启大模型与零显卡 AI 生图
                   </div>
                   <p className="mt-1 text-[12.5px] leading-[1.6] text-[var(--label-secondary)]">
-                    配置 DeepSeek、通义千问或本地 Ollama 可启用文本推演；配置 UrbanDraw 或 Gemini 密钥可生成写实建筑效果图。
+                    对话推演支持 DeepSeek、通义千问、OpenAI 兼容或零费用本地 Ollama；「05 地段生形」支持 UrbanDraw / Google Gemini 零显卡高清生图，也支持内网本地 SD WebUI。
                   </p>
                   <button
                     type="button"
@@ -270,10 +270,10 @@ export function GuideHubSheet() {
                 </span>
                 <div>
                   <div className="text-[13.5px] font-semibold text-[var(--label-primary)]">
-                    数据与密钥仅保存在本机
+                    本机隐私隔离与轻量化热更新
                   </div>
                   <p className="mt-1 text-[12.5px] leading-[1.6] text-[var(--label-secondary)]">
-                    项目文件、导出成果和接口密钥均保存在本地目录（~/.ultimatedesign/），不会自动上传。
+                    工程库、导则文档与 BYOK 密钥均保存在本机（~/.ultimatedesign/），涉密项目可全程配合内网 Ollama 离线作业；设置中同时支持数 MB 增量热更新、离线 .zip 补丁导入与异常自动回滚。
                   </p>
                 </div>
               </div>

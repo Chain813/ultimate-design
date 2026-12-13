@@ -476,7 +476,207 @@ class SpatialEngineV2:
                 "latitude": center_lat,
                 "zoom": zoom,
                 "solar_coeff": _solar_spacing_coeff_for_lat(center_lat),
+                "project_version": int(self._project_versions.get(proj_id, 1)),
             }
+
+    def get_project_version(self, project_id: str | None = None) -> int:
+        """Return monotonic revision counter for MVT cache busting."""
+        proj_id = self._resolve_project_id(project_id)
+        return int(self._project_versions.get(proj_id, 1))
+
+    def get_osm_context_status(self, project_id: str | None = None) -> dict[str, Any]:
+        """Return persisted B2+ OSM context metadata for the active project."""
+        from src.core.osm_context_fusion import load_osm_context_meta
+
+        proj_id = self._resolve_project_id(project_id)
+        plock = self._get_project_lock(proj_id)
+        with plock:
+            self.ensure_project_initialized(proj_id)
+            conn = self._get_connection(proj_id)
+            meta = load_osm_context_meta(conn)
+            if not meta:
+                return {"mounted": False, "project_id": proj_id, "project_version": self.get_project_version(proj_id)}
+            return {**meta, "project_id": proj_id, "project_version": self.get_project_version(proj_id)}
+
+    def mount_osm_context(
+        self,
+        osm_dir: str | Path,
+        *,
+        buffer_m: float = 2000.0,
+        dx_m: float = 0.0,
+        dy_m: float = 0.0,
+        mask_expand_m: float = 0.0,
+        layer_states: dict[str, str] | None = None,
+        data_year: str = "",
+        snapshot_date: str = "",
+        province_id: str = "",
+        region_name: str = "",
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Mount a provincial OSM Shapefile directory as materialized 3D context around the project."""
+        from src.core.osm_context_fusion import mount_osm_context_layers
+
+        proj_id = self._resolve_project_id(project_id)
+        plock = self._get_project_lock(proj_id)
+        with plock:
+            self.ensure_project_initialized(proj_id)
+            conn = self._get_connection(proj_id)
+            pq_dir = self._parquet_dir(proj_id)
+            meta = mount_osm_context_layers(
+                conn,
+                pq_dir,
+                Path(osm_dir),
+                buffer_m=buffer_m,
+                dx_m=dx_m,
+                dy_m=dy_m,
+                mask_expand_m=mask_expand_m,
+                layer_states=layer_states,
+                data_year=data_year,
+                snapshot_date=snapshot_date,
+                province_id=province_id,
+                region_name=region_name,
+            )
+            self._bump_version(proj_id)
+            self._mvt_cache.clear()
+            return {**meta, "project_id": proj_id, "project_version": self.get_project_version(proj_id)}
+
+    def update_osm_context_settings(
+        self,
+        *,
+        mask_expand_m: float | None = None,
+        layer_states: dict[str, str] | None = None,
+        dx_m: float | None = None,
+        dy_m: float | None = None,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Re-materialize spatial cookie-cutter masks after transition-band or coverage-state edits."""
+        from src.core.osm_context_fusion import (
+            FUSABLE_LAYERS,
+            VALID_COVERAGE_STATES,
+            load_osm_context_meta,
+            mount_osm_context_layers,
+            rebuild_materialized_fusion_tables,
+            translate_osm_context_in_place,
+        )
+
+        proj_id = self._resolve_project_id(project_id)
+        plock = self._get_project_lock(proj_id)
+        with plock:
+            self.ensure_project_initialized(proj_id)
+            conn = self._get_connection(proj_id)
+            pq_dir = self._parquet_dir(proj_id)
+            meta = load_osm_context_meta(conn)
+            if not meta or not meta.get("mounted"):
+                raise ValueError("当前项目尚未挂载 OSM 周边语境底图。")
+
+            prev_dx = float(meta.get("dx_m", 0.0))
+            prev_dy = float(meta.get("dy_m", 0.0))
+            next_dx = float(dx_m) if dx_m is not None else prev_dx
+            next_dy = float(dy_m) if dy_m is not None else prev_dy
+            next_expand = max(0.0, min(15.0, float(mask_expand_m))) if mask_expand_m is not None else float(meta.get("mask_expand_m", 0.0))
+            next_states = dict(meta.get("layer_states") or {})
+            if layer_states:
+                for k, v in layer_states.items():
+                    clean_v = str(v).strip().lower()
+                    if k in FUSABLE_LAYERS and clean_v in VALID_COVERAGE_STATES:
+                        next_states[k] = clean_v
+
+            shift_changed = (abs(next_dx - prev_dx) > 1e-6) or (abs(next_dy - prev_dy) > 1e-6)
+            if shift_changed and meta.get("osm_dir") and Path(str(meta["osm_dir"])).is_dir():
+                updated = mount_osm_context_layers(
+                    conn,
+                    pq_dir,
+                    Path(str(meta["osm_dir"])),
+                    buffer_m=float(meta.get("buffer_m", 2000.0)),
+                    dx_m=next_dx,
+                    dy_m=next_dy,
+                    mask_expand_m=next_expand,
+                    layer_states=next_states,
+                    data_year=str(meta.get("data_year", "")),
+                    snapshot_date=str(meta.get("snapshot_date", "")),
+                    province_id=str(meta.get("province_id", "")),
+                    region_name=str(meta.get("region", "")),
+                )
+            else:
+                if shift_changed:
+                    translate_osm_context_in_place(conn, pq_dir, next_dx - prev_dx, next_dy - prev_dy)
+                    meta["dx_m"] = next_dx
+                    meta["dy_m"] = next_dy
+                meta["mask_expand_m"] = next_expand
+                meta["layer_states"] = next_states
+                meta["updated_at"] = time.time()
+                fused_counts = rebuild_materialized_fusion_tables(conn, pq_dir, meta=meta)
+                meta["fused_counts"] = fused_counts
+                conn.execute(
+                    "INSERT OR REPLACE INTO stage_bus VALUES ('00', 'osm_context_meta', ?, ?)",
+                    [json.dumps(meta, ensure_ascii=False), time.time()],
+                )
+                updated = meta
+
+            self._bump_version(proj_id)
+            self._mvt_cache.clear()
+            return {**updated, "project_id": proj_id, "project_version": self.get_project_version(proj_id)}
+
+    def get_project_bbox(self, project_id: str | None = None) -> tuple[float, float, float, float] | None:
+        """Return WGS-84 bounding box of active project's boundary (or fallback user layers)."""
+        from src.core.osm_context_fusion import resolve_project_bbox
+
+        proj_id = self._resolve_project_id(project_id)
+        plock = self._get_project_lock(proj_id)
+        with plock:
+            self.ensure_project_initialized(proj_id)
+            conn = self._get_connection(proj_id)
+            return resolve_project_bbox(conn)
+
+    def enrich_osm_context_buildings(
+        self,
+        geojson_path: str | Path,
+        *,
+        source_label: str = "gba_2025",
+        data_year: str = "2025",
+        snapshot_date: str = "2025",
+        region_name: str = "",
+        attribution: str = "",
+        buffer_m: float | None = None,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Replace/upgrade Domain 2 `osm_context_buildings` with real-height GeoJSON and rebuild fused MVT."""
+        from src.core.osm_context_fusion import mount_building_context_from_geojson
+
+        proj_id = self._resolve_project_id(project_id)
+        plock = self._get_project_lock(proj_id)
+        with plock:
+            self.ensure_project_initialized(proj_id)
+            conn = self._get_connection(proj_id)
+            pq_dir = self._parquet_dir(proj_id)
+            meta = mount_building_context_from_geojson(
+                conn,
+                pq_dir,
+                Path(geojson_path),
+                source_label=source_label,
+                data_year=data_year,
+                snapshot_date=snapshot_date,
+                region_name=region_name,
+                attribution=attribution,
+                buffer_m=buffer_m,
+            )
+            self._bump_version(proj_id)
+            self._mvt_cache.clear()
+            return {**meta, "project_id": proj_id, "project_version": self.get_project_version(proj_id)}
+
+    def clear_osm_context(self, project_id: str | None = None) -> dict[str, Any]:
+        """Unmount OSM context layers while leaving all authoritative user layers untouched."""
+        from src.core.osm_context_fusion import clear_osm_context_layers
+
+        proj_id = self._resolve_project_id(project_id)
+        plock = self._get_project_lock(proj_id)
+        with plock:
+            self.ensure_project_initialized(proj_id)
+            conn = self._get_connection(proj_id)
+            clear_osm_context_layers(conn, self._parquet_dir(proj_id))
+            self._bump_version(proj_id)
+            self._mvt_cache.clear()
+            return {"mounted": False, "project_id": proj_id, "project_version": self.get_project_version(proj_id)}
 
     def create_project(
         self,
@@ -876,7 +1076,28 @@ class SpatialEngineV2:
         cols = self._st_read_col_map(conn, src_path)
         geom_col = cols.get("geom") or cols.get("geometry") or "geom"
         floor_col = cols.get("floor") or cols.get("levels") or cols.get("building:levels")
-        floor_expr = f'GREATEST(1.0, COALESCE(TRY_CAST("{floor_col}" AS DOUBLE), 2.0))' if floor_col else "2.0"
+        height_col = cols.get("height_m") or cols.get("height")
+
+        def _pos_finite_sql(col_name: str) -> str:
+            c = f'TRY_CAST("{col_name}" AS DOUBLE)'
+            return f"(CASE WHEN {c} IS NOT NULL AND NOT isnan({c}) AND NOT isinf({c}) AND {c} > 0.0 THEN {c} ELSE NULL END)"
+
+        if floor_col and height_col:
+            f_clean = _pos_finite_sql(floor_col)
+            h_clean = _pos_finite_sql(height_col)
+            floor_expr = f"GREATEST(1.0, LEAST(180.0, COALESCE({f_clean}, ROUND(COALESCE({h_clean}, 6.4) / 3.2))))"
+            height_expr = f"GREATEST(2.5, LEAST(650.0, COALESCE({h_clean}, ({floor_expr}) * 3.2)))"
+        elif height_col:
+            h_clean = _pos_finite_sql(height_col)
+            height_expr = f"GREATEST(2.5, LEAST(650.0, COALESCE({h_clean}, 6.4)))"
+            floor_expr = f"GREATEST(1.0, LEAST(180.0, ROUND(({height_expr}) / 3.2)))"
+        elif floor_col:
+            f_clean = _pos_finite_sql(floor_col)
+            floor_expr = f"GREATEST(1.0, LEAST(180.0, COALESCE({f_clean}, 2.0)))"
+            height_expr = f"({floor_expr}) * 3.2"
+        else:
+            floor_expr = "2.0"
+            height_expr = "6.4"
         hist_expr = f'COALESCE(TRY_CAST("{cols["is_historical"]}" AS BOOLEAN), FALSE)' if "is_historical" in cols else "FALSE"
         style_expr = f'COALESCE(CAST("{cols["prop_style"]}" AS VARCHAR), \'normal\')' if "prop_style" in cols else "'normal'"
         hname_expr = f'COALESCE(CAST("{cols["hist_name"]}" AS VARCHAR), \'\')' if "hist_name" in cols else "''"
@@ -886,20 +1107,31 @@ class SpatialEngineV2:
         CREATE TABLE buildings AS
         SELECT
             CAST(row_number() OVER () AS INTEGER) AS bldg_id,
-            {floor_expr} AS floor,
-            ({floor_expr}) * 3.2 AS height_m,
-            {hist_expr} AS is_historical,
-            {style_expr} AS prop_style,
-            {hname_expr} AS hist_name,
-            {hbatch_expr} AS hist_batch,
-            ST_Area_Spheroid(ST_FlipCoordinates("{geom_col}")) AS footprint_m2,
-            ST_XMin("{geom_col}") AS min_lon,
-            ST_YMin("{geom_col}") AS min_lat,
-            ST_XMax("{geom_col}") AS max_lon,
-            ST_YMax("{geom_col}") AS max_lat,
-            "{geom_col}" AS geom
-        FROM ST_Read(?)
-        WHERE "{geom_col}" IS NOT NULL AND NOT ST_IsEmpty("{geom_col}")
+            floor_v AS floor,
+            height_v AS height_m,
+            hist_v AS is_historical,
+            style_v AS prop_style,
+            hname_v AS hist_name,
+            hbatch_v AS hist_batch,
+            ST_Area_Spheroid(ST_FlipCoordinates(valid_g)) AS footprint_m2,
+            ST_XMin(valid_g) AS min_lon,
+            ST_YMin(valid_g) AS min_lat,
+            ST_XMax(valid_g) AS max_lon,
+            ST_YMax(valid_g) AS max_lat,
+            valid_g AS geom
+        FROM (
+            SELECT
+                {floor_expr} AS floor_v,
+                {height_expr} AS height_v,
+                {hist_expr} AS hist_v,
+                {style_expr} AS style_v,
+                {hname_expr} AS hname_v,
+                {hbatch_expr} AS hbatch_v,
+                ST_CollectionExtract(ST_MakeValid("{geom_col}"), 3) AS valid_g
+            FROM ST_Read(?)
+            WHERE "{geom_col}" IS NOT NULL AND NOT ST_IsEmpty("{geom_col}")
+        ) sub
+        WHERE valid_g IS NOT NULL AND NOT ST_IsEmpty(valid_g)
         """
         return self._load_or_create_table_from_parquet(conn, "buildings", pq_path, sql, [posix_src])
 
@@ -1437,6 +1669,17 @@ class SpatialEngineV2:
                 counts["traffic"] = self._ingest_traffic(conn, pq_dir / "traffic.parquet")
                 counts["gvi"] = self._ingest_gvi(conn, pq_dir / "gvi.parquet")
                 counts["nlp"] = self._ingest_nlp(conn, pq_dir / "nlp.parquet")
+
+            # Reload persisted OSM context & materialized fusion caches if previously mounted
+            from src.core.osm_context_fusion import FUSABLE_LAYERS, load_osm_context_meta
+
+            ctx_meta = load_osm_context_meta(conn)
+            if ctx_meta and ctx_meta.get("mounted"):
+                for lyr in FUSABLE_LAYERS:
+                    for prefix in ("osm_context_", "fused_mvt_"):
+                        tbl = f"{prefix}{lyr}"
+                        if not self._table_exists(conn, tbl):
+                            self._try_load_cached_table(conn, tbl, pq_dir / f"{tbl}.parquet")
 
             self._initialized_projects.add(proj_id)
             if proj_id not in self._project_versions:
@@ -2457,176 +2700,322 @@ class SpatialEngineV2:
         self,
         project_id: str | None = None,
         snap_tolerance_m: float = 2.5,
+        scope_mode: str = "full",
+        scope_polygon: dict[str, Any] | None = None,
+        buffer_m: float = 0.0,
+        include_osm_context: bool = False,
+        include_footpaths: bool = True,
+        bridge_tolerance_m: float | None = None,
+        max_segments: int = 20000,
+        check_cancelled: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
-        """Compute full-network multi-radius DepthMapX Integration (R400, R800, Rn) & Brandes Choice via rustworkx."""
-        import rustworkx as rx
+        """Compute exact O(N)-RAM multi-radius DepthMapX Integration (R400, R800, Rn) & Brandes Choice.
+
+        Supports three calculation scopes (`full`, `boundary`, `custom_polygon`), optional buffer
+        separating computation domain from output domain (eliminating edge effects), optional B2+
+        OSM context road fusion with 1-to-1 grade-aware cross-source bridging, and dynamic local
+        metric projection centered on the actual road network.
+        """
+        from shapely.geometry import mapping as shapely_mapping, shape as shapely_shape
+        from shapely.validation import make_valid
+
+        from src.core.osm_context_fusion import load_osm_context_meta
+        from src.core.syntax_solver import (
+            FOOTPATH_FCLASSES,
+            build_road_graph_edges,
+            solve_space_syntax_exact,
+        )
 
         proj_id = self._resolve_project_id(project_id)
         plock = self._get_project_lock(proj_id)
+        clean_mode = (scope_mode or "full").strip().lower()
+        if clean_mode not in ("full", "boundary", "custom_polygon"):
+            raise ValueError(f"不支持的空间句法范围模式：{scope_mode}")
+        buf_m = max(0.0, min(3000.0, float(buffer_m or 0.0)))
 
         with plock:
             self.ensure_project_initialized(proj_id)
             conn = self._get_connection(proj_id)
+            ctx_meta = load_osm_context_meta(conn)
+            use_fused_roads = bool(
+                include_osm_context
+                and ctx_meta
+                and ctx_meta.get("mounted")
+                and self._table_exists(conn, "fused_mvt_roads")
+                and self._table_count(conn, "fused_mvt_roads") > 0
+            )
+            osm_data_year = str(ctx_meta.get("snapshot_date") or ctx_meta.get("data_year") or "") if use_fused_roads else ""
 
-            road_rows = conn.execute(
-                """
-                SELECT
-                    road_id,
-                    osm_id,
-                    name,
-                    fclass,
-                    length_m,
-                    min_lon, min_lat, max_lon, max_lat,
-                    ST_AsGeoJSON(geom) AS geom_json
-                FROM roads
-                ORDER BY road_id
-                """
-            ).fetchall()
+            # Build scope polygon (output domain) and optional buffered computation domain
+            scope_geom_wkt: str | None = None
+            comp_geom_wkt: str | None = None
+            scope_geojson_out: dict[str, Any] | None = None
 
+            if clean_mode == "boundary":
+                if self._table_count(conn, "boundary") == 0:
+                    raise ValueError("当前项目尚未导入研究区域红线（boundary），无法按红线范围计算空间句法。")
+                brow = conn.execute(
+                    "SELECT ST_AsGeoJSON(ST_MakeValid(ST_Union_Agg(ST_MakeValid(geom)))) FROM boundary WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom)"
+                ).fetchone()
+                if not brow or not brow[0]:
+                    raise ValueError("研究区域红线几何为空，无法作为计算范围。")
+                scope_geom = make_valid(shapely_shape(json.loads(brow[0])))
+                scope_geom_wkt = scope_geom.wkt
+                scope_geojson_out = {"type": "Feature", "properties": {"mode": "boundary", "buffer_m": buf_m}, "geometry": shapely_mapping(scope_geom)}
+            elif clean_mode == "custom_polygon":
+                if not isinstance(scope_polygon, dict):
+                    raise ValueError("选择地图手绘范围时必须提供有效的 GeoJSON Polygon。")
+                raw_g = scope_polygon.get("geometry") if scope_polygon.get("type") == "Feature" else scope_polygon
+                if not isinstance(raw_g, dict) or raw_g.get("type") not in ("Polygon", "MultiPolygon"):
+                    raise ValueError("手绘范围必须是 Polygon 或 MultiPolygon 几何对象。")
+                scope_geom = make_valid(shapely_shape(raw_g))
+                if scope_geom.is_empty or scope_geom.area <= 1e-10:
+                    raise ValueError("手绘多边形面积过小或无效，请重新绘制闭合多边形。")
+                scope_geom_wkt = scope_geom.wkt
+                scope_geojson_out = {"type": "Feature", "properties": {"mode": "custom_polygon", "buffer_m": buf_m}, "geometry": shapely_mapping(scope_geom)}
+
+            if scope_geom_wkt:
+                if buf_m > 0.0:
+                    c_lat = float(scope_geom.centroid.y)
+                    lon_m_deg, lat_m_deg, _ = _metric_factors_for_lat(c_lat)
+                    buf_deg = buf_m / (0.5 * (lon_m_deg + lat_m_deg))
+                    comp_geom = make_valid(scope_geom.buffer(buf_deg))
+                    comp_geom_wkt = comp_geom.wkt
+                else:
+                    comp_geom_wkt = scope_geom_wkt
+
+            # Query road rows inside computation domain
+            if use_fused_roads:
+                base_select = """
+                    SELECT
+                        road_id, osm_id, name, fclass, length_m,
+                        min_lon, min_lat, max_lon, max_lat,
+                        ST_AsGeoJSON(geom) AS geom_json,
+                        COALESCE(data_source, 'user') AS data_source,
+                        COALESCE(bridge, 'F') AS bridge,
+                        COALESCE(tunnel, 'F') AS tunnel,
+                        COALESCE(layer, 0) AS layer
+                    FROM fused_mvt_roads
+                """
+            else:
+                base_select = """
+                    SELECT
+                        road_id, osm_id, name, fclass, length_m,
+                        min_lon, min_lat, max_lon, max_lat,
+                        ST_AsGeoJSON(geom) AS geom_json,
+                        'user' AS data_source,
+                        'F' AS bridge,
+                        'F' AS tunnel,
+                        0 AS layer
+                    FROM roads
+                """
+
+            where_clauses = ["geom IS NOT NULL", "NOT ST_IsEmpty(geom)"]
+            params: list[Any] = []
+            if not include_footpaths:
+                placeholders = ", ".join(["?"] * len(FOOTPATH_FCLASSES))
+                where_clauses.append(f"LOWER(COALESCE(fclass, '')) NOT IN ({placeholders})")
+                params.extend(sorted(FOOTPATH_FCLASSES))
+            if comp_geom_wkt:
+                where_clauses.append("ST_Intersects(geom, ST_SetCRS(ST_GeomFromText(?), 'OGC:CRS84'))")
+                params.append(comp_geom_wkt)
+
+            if not use_fused_roads and not self._table_exists(conn, "roads"):
+                road_rows = []
+            else:
+                sql = f"{base_select} WHERE {' AND '.join(where_clauses)} ORDER BY road_id"
+                road_rows = conn.execute(sql, params).fetchall()
             n_seg = len(road_rows)
+
             if n_seg == 0:
+                conn.execute("DROP TABLE IF EXISTS road_syntax_v2")
+                (self._parquet_dir(proj_id) / "road_syntax_v2.parquet").unlink(missing_ok=True)
+                self._bump_version(proj_id)
+                self._mvt_cache.clear()
                 return {
                     "summary": {
                         "total_segments": 0,
+                        "computed_segments": 0,
+                        "user_segments": 0,
+                        "osm_segments": 0,
+                        "stitched_crossings": 0,
                         "mean_int_rn": 0.0,
                         "max_int_rn": 0.0,
                         "mean_int_r400": 0.0,
+                        "max_int_r400": 0.0,
                         "mean_int_r800": 0.0,
+                        "max_int_r800": 0.0,
                         "mean_choice": 0.0,
                         "max_choice": 0.0,
+                        "mean_choice_norm": 0.0,
+                        "max_choice_norm": 0.0,
+                        "scope_mode": clean_mode,
+                        "buffer_m": buf_m,
+                        "include_osm_context": use_fused_roads,
+                        "include_footpaths": bool(include_footpaths),
+                        "osm_data_year": osm_data_year,
+                        "weight_model": "legacy_metric_proxy",
+                        "scope_geojson": scope_geojson_out,
+                        "project_version": self.get_project_version(proj_id),
                         "top_roads": [],
                     },
                     "geojson": {"type": "FeatureCollection", "features": []},
                 }
 
-            # Convert vertices to local metric coordinates for cKDTree junction snapping
-            ref_lon, ref_lat = 125.335, 43.896
-            lon_scale = 111319.49 * math.cos(math.radians(ref_lat))
-            lat_scale = _LAT_M_PER_DEG
+            clamped_max_seg = max(1, min(50000, int(max_segments)))
+            if n_seg > clamped_max_seg:
+                raise ValueError(
+                    f"所选计算范围内路段数达 {n_seg:,} 段，超过安全计算上限 {clamped_max_seg:,} 段。"
+                    "请缩小手绘/缓冲范围，或关闭「包含细碎步行小径」后重试。"
+                )
 
-            vertex_xy_list: list[tuple[float, float]] = []
-            vertex_seg_idx: list[int] = []
+            # Dynamic local metric center from actual road network (no hardcoded Changchun coordinates!)
+            lons_mid = [0.5 * (float(r[5]) + float(r[7])) for r in road_rows if r[5] is not None and r[7] is not None]
+            lats_mid = [0.5 * (float(r[6]) + float(r[8])) for r in road_rows if r[6] is not None and r[8] is not None]
+            ref_lon = float(np.mean(lons_mid)) if lons_mid else 125.335
+            ref_lat = float(np.mean(lats_mid)) if lats_mid else 43.896
+            lon_scale, lat_scale, _ = _metric_factors_for_lat(ref_lat)
+
+            segment_xy_lists: list[list[tuple[float, float]]] = []
             centroids_m = np.zeros((n_seg, 2), dtype=np.float64)
             lengths_m = np.zeros(n_seg, dtype=np.float64)
             geoms_parsed: list[dict[str, Any]] = []
+            sources: list[str] = []
+            fclasses: list[str] = []
+            bridges: list[Any] = []
+            tunnels: list[Any] = []
+            layers_col: list[Any] = []
 
             for idx, row in enumerate(road_rows):
                 g_str = row[9] or "{}"
                 geoms_parsed.append(json.loads(g_str))
                 pts = _extract_linestring_coords(g_str)
                 lengths_m[idx] = max(5.0, float(row[4] or 50.0))
+                sources.append(str(row[10] or "user"))
+                fclasses.append(str(row[3] or "residential"))
+                bridges.append(row[11])
+                tunnels.append(row[12])
+                layers_col.append(row[13])
                 if pts:
-                    xs = [(p[0] - ref_lon) * lon_scale for p in pts]
-                    ys = [(p[1] - ref_lat) * lat_scale for p in pts]
-                    centroids_m[idx, 0] = float(np.mean(xs))
-                    centroids_m[idx, 1] = float(np.mean(ys))
-                    for x_m, y_m in zip(xs, ys):
-                        vertex_xy_list.append((x_m, y_m))
-                        vertex_seg_idx.append(idx)
+                    xy = [((p[0] - ref_lon) * lon_scale, (p[1] - ref_lat) * lat_scale) for p in pts]
+                    segment_xy_lists.append(xy)
+                    centroids_m[idx, 0] = float(np.mean([p[0] for p in xy]))
+                    centroids_m[idx, 1] = float(np.mean([p[1] for p in xy]))
                 else:
                     cx = ((float(row[5]) + float(row[7])) * 0.5 - ref_lon) * lon_scale
                     cy = ((float(row[6]) + float(row[8])) * 0.5 - ref_lat) * lat_scale
+                    segment_xy_lists.append([(cx, cy)])
                     centroids_m[idx, 0] = cx
                     centroids_m[idx, 1] = cy
 
-            g_topo = rx.PyGraph()
-            g_metric = rx.PyGraph()
-            g_topo.add_nodes_from(range(n_seg))
-            g_metric.add_nodes_from(range(n_seg))
+            # Compute transition band around boundary for safe 1-to-1 cross-source bridging
+            mask_expand_m = float((ctx_meta or {}).get("mask_expand_m", 0.0))
+            eff_bridge_tol = float(bridge_tolerance_m) if bridge_tolerance_m is not None else max(12.0, mask_expand_m + 6.0)
+            boundary_band_indices: set[int] | None = None
+            if use_fused_roads and self._table_count(conn, "boundary") > 0:
+                band_deg = (eff_bridge_tol + 20.0) / (0.5 * (lon_scale + lat_scale))
+                band_rows = conn.execute(
+                    f"""
+                    SELECT r.road_id
+                    FROM fused_mvt_roads r,
+                         (SELECT ST_SetCRS(ST_Buffer(ST_Boundary(ST_MakeValid(ST_Union_Agg(ST_MakeValid(geom)))), ?), 'OGC:CRS84') AS band_g FROM boundary) b
+                    WHERE ST_Intersects(r.geom, b.band_g)
+                    """,
+                    [band_deg],
+                ).fetchall()
+                band_ids = {int(br[0]) for br in band_rows}
+                boundary_band_indices = {i for i, r in enumerate(road_rows) if int(r[0]) in band_ids}
 
-            tol = max(0.5, float(snap_tolerance_m))
-            edge_set: set[tuple[int, int]] = set()
-            if vertex_xy_list:
-                coords_arr = np.asarray(vertex_xy_list, dtype=np.float64)
-                seg_arr = np.asarray(vertex_seg_idx, dtype=np.int32)
-                tree = cKDTree(coords_arr)
-                pairs = tree.query_pairs(r=tol, output_type="ndarray")
-                if len(pairs) > 0:
-                    u_arr = seg_arr[pairs[:, 0]]
-                    v_arr = seg_arr[pairs[:, 1]]
-                    diff_mask = u_arr != v_arr
-                    u_valid = np.minimum(u_arr[diff_mask], v_arr[diff_mask])
-                    v_valid = np.maximum(u_arr[diff_mask], v_arr[diff_mask])
-                    unique_uv = np.unique(np.column_stack([u_valid, v_valid]), axis=0)
-                    for u_i, v_i in unique_uv:
-                        edge_set.add((int(u_i), int(v_i)))
+            edge_set, synthetic_bridges = build_road_graph_edges(
+                segment_xy_lists,
+                sources,
+                fclasses,
+                bridges,
+                tunnels,
+                layers_col,
+                snap_tolerance_m=snap_tolerance_m,
+                enable_cross_source_bridge=use_fused_roads,
+                bridge_tolerance_m=eff_bridge_tol,
+                boundary_band_indices=boundary_band_indices,
+            )
 
-            topo_edges: list[tuple[int, int, float]] = []
-            metric_edges: list[tuple[int, int, float]] = []
-            for u_i, v_i in edge_set:
-                dx = centroids_m[u_i, 0] - centroids_m[v_i, 0]
-                dy = centroids_m[u_i, 1] - centroids_m[v_i, 1]
-                c_dist = math.hypot(dx, dy)
-                # Use step metric distance bounded so long avenues still connect to local 400m/800m walksheds
-                step_m = max(8.0, min(c_dist, 0.35 * (lengths_m[u_i] + lengths_m[v_i]), 95.0))
-                topo_edges.append((u_i, v_i, 1.0))
-                metric_edges.append((u_i, v_i, float(step_m)))
+            solved = solve_space_syntax_exact(
+                n_seg,
+                edge_set,
+                centroids_m,
+                lengths_m,
+                check_cancelled=check_cancelled,
+            )
+            int_r400_arr = solved["int_r400"]
+            int_r800_arr = solved["int_r800"]
+            int_rn_arr = solved["int_rn"]
+            choice_arr = solved["choice_norm"]
+            conn_arr = solved["connectivity"]
 
-            if topo_edges:
-                g_topo.add_edges_from(topo_edges)
-                g_metric.add_edges_from(metric_edges)
-
-            # Rust parallel graph algorithms
-            raw_choice = dict(rx.betweenness_centrality(g_topo, normalized=True))
-            topo_dists = rx.all_pairs_dijkstra_path_lengths(g_topo, lambda _: 1.0)
-            metric_dists = rx.all_pairs_dijkstra_path_lengths(g_metric, lambda w: float(w))
-
-            max_raw_choice = max((float(v) for v in raw_choice.values()), default=0.0)
-
-            int_r400_arr = np.zeros(n_seg, dtype=np.float64)
-            int_r800_arr = np.zeros(n_seg, dtype=np.float64)
-            int_rn_arr = np.zeros(n_seg, dtype=np.float64)
-            choice_arr = np.zeros(n_seg, dtype=np.float64)
-            conn_arr = np.zeros(n_seg, dtype=np.int32)
-
-            for i in range(n_seg):
-                deg = int(g_topo.degree(i))
-                conn_arr[i] = deg
-
-                c_val = float(raw_choice.get(i, 0.0))
-                if max_raw_choice > 1e-12:
-                    choice_arr[i] = round(c_val / max_raw_choice, 6)
-                else:
-                    choice_arr[i] = 0.0
-
-                t_map = dict(topo_dists[i]) if i in topo_dists else {}
-                m_map = dict(metric_dists[i]) if i in metric_dists else {}
-
-                # Global topological Integration (Rn)
-                rn_steps = [float(d) for j, d in t_map.items() if j != i and d > 0]
-                k_rn = len(rn_steps) + 1
-                int_rn_arr[i] = _depthmapx_integration(rn_steps, k_rn)
-
-                # R400m Integration
-                r400_steps = [
-                    float(t_map[j])
-                    for j, dist_m in m_map.items()
-                    if j != i and dist_m <= 400.0 and j in t_map and t_map[j] > 0
-                ]
-                int_r400_arr[i] = _depthmapx_integration(r400_steps, len(r400_steps) + 1)
-
-                # R800m Integration
-                r800_steps = [
-                    float(t_map[j])
-                    for j, dist_m in m_map.items()
-                    if j != i and dist_m <= 800.0 and j in t_map and t_map[j] > 0
-                ]
-                int_r800_arr[i] = _depthmapx_integration(r800_steps, len(r800_steps) + 1)
+            # Separate output domain from buffered computation domain when scope_geom_wkt + buffer_m > 0
+            if scope_geom_wkt and buf_m > 0.0:
+                out_id_rows = conn.execute(
+                    f"""
+                    SELECT road_id FROM {"fused_mvt_roads" if use_fused_roads else "roads"}
+                    WHERE ST_Intersects(geom, ST_SetCRS(ST_GeomFromText(?), 'OGC:CRS84'))
+                    """,
+                    [scope_geom_wkt],
+                ).fetchall()
+                out_id_set = {int(r[0]) for r in out_id_rows}
+                keep_indices = [i for i, r in enumerate(road_rows) if int(r[0]) in out_id_set]
+                if not keep_indices:
+                    conn.execute("DROP TABLE IF EXISTS road_syntax_v2")
+                    (self._parquet_dir(proj_id) / "road_syntax_v2.parquet").unlink(missing_ok=True)
+                    self._bump_version(proj_id)
+                    self._mvt_cache.clear()
+                    return {
+                        "summary": {
+                            "total_segments": 0,
+                            "computed_segments": n_seg,
+                            "user_segments": 0,
+                            "osm_segments": 0,
+                            "stitched_crossings": len(synthetic_bridges),
+                            "mean_int_rn": 0.0,
+                            "max_int_rn": 0.0,
+                            "mean_int_r400": 0.0,
+                            "max_int_r400": 0.0,
+                            "mean_int_r800": 0.0,
+                            "max_int_r800": 0.0,
+                            "mean_choice": 0.0,
+                            "max_choice": 0.0,
+                            "mean_choice_norm": 0.0,
+                            "max_choice_norm": 0.0,
+                            "scope_mode": clean_mode,
+                            "buffer_m": buf_m,
+                            "include_osm_context": use_fused_roads,
+                            "include_footpaths": bool(include_footpaths),
+                            "osm_data_year": osm_data_year,
+                            "weight_model": "legacy_metric_proxy",
+                            "scope_geojson": scope_geojson_out,
+                            "project_version": self.get_project_version(proj_id),
+                            "top_roads": [],
+                        },
+                        "geojson": {"type": "FeatureCollection", "features": []},
+                    }
+            else:
+                keep_indices = list(range(n_seg))
 
             syntax_df = pd.DataFrame({
-                "road_id": [int(r[0]) for r in road_rows],
-                "int_r400": int_r400_arr,
-                "int_r800": int_r800_arr,
-                "int_rn": int_rn_arr,
-                "choice_norm": choice_arr,
-                "connectivity": conn_arr,
-                "degree": conn_arr,
+                "road_id": [int(road_rows[i][0]) for i in keep_indices],
+                "int_r400": [float(int_r400_arr[i]) for i in keep_indices],
+                "int_r800": [float(int_r800_arr[i]) for i in keep_indices],
+                "int_rn": [float(int_rn_arr[i]) for i in keep_indices],
+                "choice_norm": [float(choice_arr[i]) for i in keep_indices],
+                "connectivity": [int(conn_arr[i]) for i in keep_indices],
+                "degree": [int(conn_arr[i]) for i in keep_indices],
+                "data_source": [sources[i] for i in keep_indices],
             })
 
+            src_tbl = "fused_mvt_roads" if use_fused_roads else "roads"
             conn.register("_tmp_syntax_metrics", syntax_df)
             conn.execute("DROP TABLE IF EXISTS road_syntax_v2")
             conn.execute(
-                """
+                f"""
                 CREATE TABLE road_syntax_v2 AS
                 SELECT
                     r.road_id,
@@ -2639,12 +3028,13 @@ class SpatialEngineV2:
                     s.choice_norm,
                     s.connectivity,
                     s.degree,
+                    s.data_source,
                     r.min_lon,
                     r.min_lat,
                     r.max_lon,
                     r.max_lat,
                     r.geom
-                FROM roads r
+                FROM "{src_tbl}" r
                 JOIN _tmp_syntax_metrics s ON r.road_id = s.road_id
                 ORDER BY r.road_id
                 """
@@ -2661,13 +3051,20 @@ class SpatialEngineV2:
             self._bump_version(proj_id)
             self._mvt_cache.clear()
 
+            keep_r400 = np.asarray([int_r400_arr[i] for i in keep_indices], dtype=np.float64)
+            keep_r800 = np.asarray([int_r800_arr[i] for i in keep_indices], dtype=np.float64)
+            keep_rn = np.asarray([int_rn_arr[i] for i in keep_indices], dtype=np.float64)
+            keep_choice = np.asarray([choice_arr[i] for i in keep_indices], dtype=np.float64)
+
             features: list[dict[str, Any]] = []
-            for idx, r in enumerate(road_rows):
+            for idx in keep_indices:
+                r = road_rows[idx]
                 props = {
                     "road_id": int(r[0]),
                     "osm_id": str(r[1]),
                     "name": str(r[2]),
                     "fclass": str(r[3]),
+                    "data_source": sources[idx],
                     "int_r400": float(int_r400_arr[idx]),
                     "int_r800": float(int_r800_arr[idx]),
                     "int_rn": float(int_rn_arr[idx]),
@@ -2682,29 +3079,49 @@ class SpatialEngineV2:
                     "geometry": geoms_parsed[idx],
                 })
 
-            top_indices = np.argsort(-int_rn_arr)[:10]
+            top_local = np.argsort(-keep_rn)[:10]
             top_roads = [
                 {
-                    "road_id": int(road_rows[i][0]),
-                    "name": str(road_rows[i][2]),
-                    "fclass": str(road_rows[i][3]),
-                    "int_rn": float(int_rn_arr[i]),
-                    "int_r800": float(int_r800_arr[i]),
-                    "int_r400": float(int_r400_arr[i]),
-                    "choice_norm": float(choice_arr[i]),
-                    "connectivity": int(conn_arr[i]),
+                    "road_id": int(road_rows[keep_indices[pos]][0]),
+                    "name": str(road_rows[keep_indices[pos]][2]),
+                    "fclass": str(road_rows[keep_indices[pos]][3]),
+                    "data_source": sources[keep_indices[pos]],
+                    "int_rn": float(int_rn_arr[keep_indices[pos]]),
+                    "int_r800": float(int_r800_arr[keep_indices[pos]]),
+                    "int_r400": float(int_r400_arr[keep_indices[pos]]),
+                    "choice_norm": float(choice_arr[keep_indices[pos]]),
+                    "connectivity": int(conn_arr[keep_indices[pos]]),
                 }
-                for i in top_indices
+                for pos in top_local
             ]
 
+            user_seg_cnt = sum(1 for i in keep_indices if sources[i] == "user")
+            osm_seg_cnt = sum(1 for i in keep_indices if sources[i] == "osm_context")
+
             summary = {
-                "total_segments": int(n_seg),
-                "mean_int_rn": round(float(np.mean(int_rn_arr)), 4),
-                "max_int_rn": round(float(np.max(int_rn_arr)), 4),
-                "mean_int_r400": round(float(np.mean(int_r400_arr)), 4),
-                "mean_int_r800": round(float(np.mean(int_r800_arr)), 4),
-                "mean_choice": round(float(np.mean(choice_arr)), 6),
-                "max_choice": round(float(np.max(choice_arr)), 6),
+                "total_segments": int(len(keep_indices)),
+                "computed_segments": int(n_seg),
+                "user_segments": int(user_seg_cnt),
+                "osm_segments": int(osm_seg_cnt),
+                "stitched_crossings": int(len(synthetic_bridges)),
+                "mean_int_rn": round(float(np.mean(keep_rn)), 4),
+                "max_int_rn": round(float(np.max(keep_rn)), 4),
+                "mean_int_r400": round(float(np.mean(keep_r400)), 4),
+                "max_int_r400": round(float(np.max(keep_r400)), 4),
+                "mean_int_r800": round(float(np.mean(keep_r800)), 4),
+                "max_int_r800": round(float(np.max(keep_r800)), 4),
+                "mean_choice": round(float(np.mean(keep_choice)), 6),
+                "max_choice": round(float(np.max(keep_choice)), 6),
+                "mean_choice_norm": round(float(np.mean(keep_choice)), 6),
+                "max_choice_norm": round(float(np.max(keep_choice)), 6),
+                "scope_mode": clean_mode,
+                "buffer_m": buf_m,
+                "include_osm_context": use_fused_roads,
+                "include_footpaths": bool(include_footpaths),
+                "osm_data_year": osm_data_year,
+                "weight_model": "legacy_metric_proxy",
+                "scope_geojson": scope_geojson_out,
+                "project_version": self.get_project_version(proj_id),
                 "top_roads": top_roads,
             }
 
@@ -2728,7 +3145,8 @@ class SpatialEngineV2:
                 pq_path = self._parquet_dir(proj_id) / "road_syntax_v2.parquet"
                 if pq_path.exists() and pq_path.stat().st_size > 128:
                     posix_pq = str(pq_path.resolve()).replace("\\", "/")
-                    conn.execute("CREATE TABLE road_syntax_v2 AS SELECT * FROM read_parquet(?)", [posix_pq])
+                    conn.execute("CREATE OR REPLACE TABLE road_syntax_v2 AS SELECT * FROM read_parquet(?)", [posix_pq])
+                    self._normalize_geom_crs(conn, "road_syntax_v2")
                 else:
                     return self.analyze_full_network_syntax(project_id=proj_id)["summary"]
 
@@ -2739,7 +3157,9 @@ class SpatialEngineV2:
                     COALESCE(AVG(int_rn), 0.0),
                     COALESCE(MAX(int_rn), 0.0),
                     COALESCE(AVG(int_r400), 0.0),
+                    COALESCE(MAX(int_r400), 0.0),
                     COALESCE(AVG(int_r800), 0.0),
+                    COALESCE(MAX(int_r800), 0.0),
                     COALESCE(AVG(choice_norm), 0.0),
                     COALESCE(MAX(choice_norm), 0.0)
                 FROM road_syntax_v2
@@ -2760,9 +3180,14 @@ class SpatialEngineV2:
                 "mean_int_rn": round(float(agg[1]), 4) if agg else 0.0,
                 "max_int_rn": round(float(agg[2]), 4) if agg else 0.0,
                 "mean_int_r400": round(float(agg[3]), 4) if agg else 0.0,
-                "mean_int_r800": round(float(agg[4]), 4) if agg else 0.0,
-                "mean_choice": round(float(agg[5]), 6) if agg else 0.0,
-                "max_choice": round(float(agg[6]), 6) if agg else 0.0,
+                "max_int_r400": round(float(agg[4]), 4) if agg else 0.0,
+                "mean_int_r800": round(float(agg[5]), 4) if agg else 0.0,
+                "max_int_r800": round(float(agg[6]), 4) if agg else 0.0,
+                "mean_choice": round(float(agg[7]), 6) if agg else 0.0,
+                "max_choice": round(float(agg[8]), 6) if agg else 0.0,
+                "mean_choice_norm": round(float(agg[7]), 6) if agg else 0.0,
+                "max_choice_norm": round(float(agg[8]), 6) if agg else 0.0,
+                "project_version": self.get_project_version(proj_id),
                 "top_roads": [
                     {
                         "road_id": int(r[0]),
@@ -2800,15 +3225,23 @@ class SpatialEngineV2:
         x: int,
         y: int,
         project_id: str | None = None,
+        include_osm_context: bool = True,
     ) -> bytes:
-        """Generate dynamic Mapbox Vector Tile (.pbf) via DuckDB ST_TileEnvelope + ST_AsMVTGeom + ST_AsMVT."""
+        """Generate dynamic Mapbox Vector Tile (.pbf) via DuckDB ST_TileEnvelope + ST_AsMVTGeom + ST_AsMVT.
+
+        When B2+ OSM context is mounted and `include_osm_context=True`, reads directly from
+        pre-materialized `fused_mvt_{layer}` tables (zero per-tile ST_Difference overhead).
+        """
+        from src.core.osm_context_fusion import FUSABLE_LAYERS
+
         clean_layer = (layer or "").strip().lower()
         if clean_layer not in SUPPORTED_MVT_LAYERS:
             raise ValueError(f"Unsupported MVT layer: {layer}")
 
         proj_id = self._resolve_project_id(project_id)
         version = self._project_versions.get(proj_id, 1)
-        cache_key = (proj_id, version, clean_layer, int(z), int(x), int(y))
+        inc_ctx = bool(include_osm_context)
+        cache_key = (proj_id, version, clean_layer, inc_ctx, int(z), int(x), int(y))
 
         with self._lock:
             if cache_key in self._mvt_cache:
@@ -2823,45 +3256,65 @@ class SpatialEngineV2:
             if clean_layer == "road_syntax_v2" and not self._table_exists(conn, "road_syntax_v2"):
                 self.get_spatial_syntax_summary(proj_id)
 
+            fused_tbl = f"fused_mvt_{clean_layer}"
+            use_fused = bool(inc_ctx and clean_layer in FUSABLE_LAYERS and self._table_exists(conn, fused_tbl))
+            source_table = fused_tbl if use_fused else clean_layer
+            if not self._table_exists(conn, source_table):
+                return b""
+
             min_lon, min_lat, max_lon, max_lat = _tile_to_wgs84_bbox(z, x, y)
-            # Pad WGS84 bbox slightly to account for MVT tile buffer (256/4096)
             dlon = (max_lon - min_lon) * 0.08
             dlat = (max_lat - min_lat) * 0.08
             q_min_lon, q_max_lon = min_lon - dlon, max_lon + dlon
             q_min_lat, q_max_lat = min_lat - dlat, max_lat + dlat
 
+            ds_expr = "data_source" if use_fused else "'user'"
+            dy_expr = "data_year" if use_fused else "'user'"
+            he_expr = "height_estimated" if use_fused else "FALSE"
+
             layer_props_sql: dict[str, str] = {
-                "buildings": """
+                "buildings": f"""
                     'bldg_id': bldg_id,
                     'floor': floor,
                     'height_m': height_m,
                     'is_historical': is_historical,
                     'prop_style': prop_style,
-                    'hist_name': hist_name
+                    'hist_name': hist_name,
+                    'data_source': {ds_expr},
+                    'data_year': {dy_expr},
+                    'height_estimated': {he_expr}
                 """,
-                "landuse": """
+                "landuse": f"""
                     'lu_id': lu_id,
                     'class_code': class_code,
                     'lu_type': lu_type,
                     'gb_code': gb_code,
-                    'color': color
+                    'color': color,
+                    'data_source': {ds_expr},
+                    'data_year': {dy_expr}
                 """,
-                "roads": """
+                "roads": f"""
                     'road_id': road_id,
                     'name': name,
                     'fclass': fclass,
                     'level': level,
-                    'road_type': road_type
+                    'road_type': road_type,
+                    'data_source': {ds_expr},
+                    'data_year': {dy_expr}
                 """,
-                "rails": """
+                "rails": f"""
                     'rail_id': rail_id,
                     'name': name,
-                    'fclass': fclass
+                    'fclass': fclass,
+                    'data_source': {ds_expr},
+                    'data_year': {dy_expr}
                 """,
-                "water": """
+                "water": f"""
                     'water_id': water_id,
                     'name': name,
-                    'fclass': fclass
+                    'fclass': fclass,
+                    'data_source': {ds_expr},
+                    'data_year': {dy_expr}
                 """,
                 "road_syntax_v2": """
                     'road_id': road_id,
@@ -2888,7 +3341,7 @@ class SpatialEngineV2:
             cnt_row = conn.execute(
                 f"""
                 SELECT COUNT(*)
-                FROM "{clean_layer}"
+                FROM "{source_table}"
                 WHERE max_lon >= ? AND min_lon <= ?
                   AND max_lat >= ? AND min_lat <= ?
                 """,
@@ -2911,7 +3364,7 @@ class SpatialEngineV2:
                             true
                         ) AS mvt_geom,
                         *
-                    FROM "{clean_layer}"
+                    FROM "{source_table}"
                     WHERE max_lon >= ? AND min_lon <= ?
                       AND max_lat >= ? AND min_lat <= ?
                       AND ST_Intersects(geom, ST_MakeEnvelope(?, ?, ?, ?))
@@ -3129,8 +3582,26 @@ class SpatialEngineV2:
                     conn.execute("ROLLBACK")
                     raise
 
+                # Re-materialize B2+ spatial cookie-cutter masks whenever user layers change
+                from src.core.osm_context_fusion import load_osm_context_meta, rebuild_materialized_fusion_tables
+
+                ctx_meta = load_osm_context_meta(conn)
+                if ctx_meta and ctx_meta.get("mounted"):
+                    try:
+                        fused_counts = rebuild_materialized_fusion_tables(conn, pq_dir, meta=ctx_meta)
+                        ctx_meta["fused_counts"] = fused_counts
+                        conn.execute(
+                            "INSERT OR REPLACE INTO stage_bus VALUES ('00', 'osm_context_meta', ?, ?)",
+                            [json.dumps(ctx_meta, ensure_ascii=False), time.time()],
+                        )
+                    except Exception as exc:
+                        logger.warning("重建物化融合层失败：%s", exc)
+
                 self._bump_version(proj_id)
                 self._mvt_cache.clear()
+                ver = self.get_project_version(proj_id)
+                for layer_res in results.values():
+                    layer_res["project_version"] = ver
                 for layer in sources:
                     cache = pq_dir / f"{layer}.parquet"
                     staged = Path(staging) / cache.name

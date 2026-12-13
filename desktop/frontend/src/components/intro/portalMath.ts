@@ -69,21 +69,15 @@ export function planPageTransition(
 
   if (step === 1) {
     const clipIndex = (direction === 1 ? fromPage + 1 : toPage + 1) as IntroClipIndex;
-    // Clip 4->Plate 5 and Plate 5->Clip 5 bridge the waterfront riverbank horizon with a gentler dissolve.
-    const touchesPlate5FromClip4 = (fromPage === 3 && toPage === 4) || (fromPage === 4 && toPage === 3);
-    const touchesPlate5FromClip5 = (fromPage === 4 && toPage === 5) || (fromPage === 5 && toPage === 4);
-    const enterFadeMs =
-      (fromPage === 4 && (touchesPlate5FromClip4 || touchesPlate5FromClip5)) ? 320 : 180;
-    const exitFadeMs =
-      (toPage === 4 && (touchesPlate5FromClip4 || touchesPlate5FromClip5)) ? 420 : 300;
     return {
       kind: "video",
       fromPage,
       toPage,
       clipIndex,
       direction,
-      enterFadeMs,
-      exitFadeMs,
+      // The video reaches its matching last frame before the 2K still is revealed.
+      enterFadeMs: 32,
+      exitFadeMs: 64,
     };
   }
 
@@ -127,4 +121,15 @@ export function isTrackpadInertiaTail(
   elapsedSinceLastWheelMs: number,
 ): boolean {
   return elapsedSinceLastWheelMs < 90 && absDeltaY <= prevAbsDeltaY * 0.92;
+}
+
+export function resolveWheelAction(
+  absDeltaY: number,
+  prevAbsDeltaY: number,
+  elapsedMs: number,
+  inFlight: boolean,
+): "ignore" | "step" | "queue" {
+  if (absDeltaY < 10 || isTrackpadInertiaTail(absDeltaY, prevAbsDeltaY, elapsedMs)) return "ignore";
+  if (!inFlight) return "step";
+  return elapsedMs >= 150 ? "queue" : "ignore";
 }

@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { DesertRingIntro } from "./components/intro/DesertRingIntro";
 import { WorkbenchShell } from "./components/shell/WorkbenchShell";
 import { ensureRuntimeInitialized, openDatavPopout } from "./services/apiClient";
@@ -16,7 +16,18 @@ export function App() {
   const [inPopout, setInPopout] = useState(() => resolveStudioHash(window.location.hash)?.studio === "datav-popout");
   const studio = useStudioStore((state) => state.activeStudio);
   const introVisible = useStudioStore((state) => state.introVisible);
+  const [backendReady, setBackendReady] = useState(() => !window.udDesktop?.whenBackendReady);
+  const [workbenchMounted, setWorkbenchMounted] = useState(
+    () => !useStudioStore.getState().introVisible || resolveStudioHash(window.location.hash)?.studio === "datav-popout",
+  );
   const previous = useRef<StudioDestination>({ studio: "overview" });
+  const prepareWorkbench = useCallback(() => setWorkbenchMounted(true), []);
+
+  useEffect(() => {
+    if (!introVisible || inPopout) {
+      setWorkbenchMounted(true);
+    }
+  }, [introVisible, inPopout]);
 
   useEffect(() => {
     const store = useStudioStore.getState();
@@ -31,6 +42,9 @@ export function App() {
     window.addEventListener("hashchange", applyHash);
     const unsubscribeMenu = window.udDesktop?.onMenuCommand?.((event) => {
       const state = useStudioStore.getState();
+      if (state.introVisible && (event.command === "navigate" || event.command === "open-settings")) {
+        state.dismissIntro();
+      }
       if (event.command === "navigate" && event.route) {
         const found = resolveStudioHash("#/" + event.route + (event.subTab ? "/" + event.subTab : ""));
         if (found) state.navigateToStudio(found.studio, found.tab);
@@ -46,8 +60,34 @@ export function App() {
         state.setSettingsOpen(true);
       }
     });
+    return () => {
+      window.removeEventListener("hashchange", applyHash);
+      unsubscribeMenu?.();
+    };
+  }, []);
+
+  // The intro runs entirely from local files while the desktop backend starts.
+  useEffect(() => {
+    let cancelled = false;
+    const initialize = async () => {
+      const desktop = window.udDesktop;
+      if (desktop?.whenBackendReady && !(await desktop.whenBackendReady())) return;
+      if (cancelled) return;
+      setBackendReady(true);
+      await ensureRuntimeInitialized();
+      if (!cancelled) void desktop?.confirmHotBundleBoot?.();
+    };
+    void initialize();
+    return () => { cancelled = true; };
+  }, []);
+
+  // Defer heavy spatial telemetry & background job polling until the intro portal closes so intro video & 2K compositing get uncontested GPU/CPU.
+  useEffect(() => {
+    if (!backendReady || (introVisible && !inPopout)) return;
+    const store = useStudioStore.getState();
+    let cancelled = false;
     void ensureRuntimeInitialized().then(() => {
-      void window.udDesktop?.confirmHotBundleBoot?.();
+      if (cancelled) return;
       return Promise.allSettled([
         store.refreshSystemHud(),
         store.refreshFusedPlots(),
@@ -56,11 +96,10 @@ export function App() {
     });
     const poll = window.setInterval(() => void store.refreshJobs(), 3500);
     return () => {
+      cancelled = true;
       window.clearInterval(poll);
-      window.removeEventListener("hashchange", applyHash);
-      unsubscribeMenu?.();
     };
-  }, []);
+  }, [backendReady, introVisible, inPopout]);
 
   useEffect(() => {
     const state = useStudioStore.getState();
@@ -95,6 +134,7 @@ export function App() {
       if (event.shiftKey && key === "d") void openDatavPopout(state.activeProjectId);
       else if (event.shiftKey) return;
       else if (/^[0-6]$/.test(key)) state.navigateToStudio(key === "0" ? "overview" : STUDIOS[Number(key) - 1].id);
+      else if (key === "7") state.navigateToStudio("nano-banana");
       else if (key === "k") toggleCommand();
       else if (key === "\\") state.setSidebarCollapsed(!state.sidebarCollapsed);
       else if (key === "i") state.setInspectorOpen(!state.inspectorOpen);
@@ -112,12 +152,23 @@ export function App() {
     };
   }, [inPopout]);
 
+  if (!backendReady && (inPopout || !introVisible)) {
+    return (
+      <div role="status" className="flex h-screen items-center justify-center gap-3 bg-[#f5f5f7] text-sm text-[#48484a]">
+        <span aria-hidden="true" className="size-4 rounded-full border-2 border-black/10 border-t-[#0071e3] motion-safe:animate-spin" />
+        正在打开工作台…
+      </div>
+    );
+  }
+
   if (inPopout) return <Suspense fallback={<div className="h-screen bg-[#0b1120]" />}><DatavPopoutView /></Suspense>;
 
   return <>
-    {introVisible && <DesertRingIntro />}
-    <WorkbenchShell commandOpen={commandOpen} onToggleCommand={() => setCommandOpen(!commandOpen)}
-      onCloseCommand={() => setCommandOpen(false)} />
+    {introVisible && <DesertRingIntro onExitStart={prepareWorkbench} />}
+    {backendReady && (workbenchMounted || !introVisible) && (
+      <WorkbenchShell commandOpen={commandOpen} onToggleCommand={() => setCommandOpen(!commandOpen)}
+        onCloseCommand={() => setCommandOpen(false)} />
+    )}
   </>;
 }
 

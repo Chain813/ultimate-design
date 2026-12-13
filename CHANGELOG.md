@@ -2,15 +2,34 @@
 
 本项目核心版本变更记录于此。v6.5.0 及更早历史日志已归档至 [docs/history/CHANGELOG_ARCHIVE.md](./docs/history/CHANGELOG_ARCHIVE.md)。
 
-## [v7.2.1] - 2026-12-10
-### 导言原片无损画质回归、轻量热更新引擎、WebGL 渲染稳定性修复与云端流水线加固
-* **导言原片画质回归与第 3 幕重构 (`DesertRingIntro`)**：
-  * 全部 5 段正向转场视频改回原始 `-c:v copy` 无重编码 1080p 码流、倒放视频采用原生 24fps 帧步输出，替换全新 `2720×1530` 水景拱门第 3 帧静画与穿门过渡视频（`fwd-3.mp4` / `rev-3.mp4`），并优化 Electron `app://` `app.asar.unpacked` 物理直读与 Blob 内存预缓存。
-* **轻量级热更新加载器 (`hotUpdater.cjs` & `tools/build_hot_bundle.py`)**：
-  * 新增零依赖安全热更新模块，支持优先从 `%APPDATA%/hot-bundles` 叠加加载前端静态包与 Python 后端 `PYTHONPATH` 增量补丁（约 2 MB，无需重复下载 500+ MB 安装包），支持 SHA-256 校验、`zip-slip` 防护、连续启动失败自动回退及离线 `.zip` 本地导入。
+## [7.3.0] - 2026-12-13
+### 全国 34 省 GIS 底图中心、遥感 3D 建筑提取与 Rust 内核、独立 Nano Banana 画室
+* **全国 34 省 GIS 数据中心、B2+ 三域 3D OSM 遮罩融合与 C2 O(N) 空间句法 (`china_gis_catalog.py` / `osm_context_fusion.py` / `syntax_solver.py` / `gis_catalog.py`)**：
+  * 新增全国 34 省级行政区 OSM 底图与行政区划边界目录及断点续传下载中心（对接 `Chain813/ultimate-design-gis-data`），支持省域批量下载、本地压缩包导入与 Shapefile 质检。
+  * 实现 B2+ 三域 DuckDB Spatial 3D OSM 遮罩融合架构：严格隔离用户权威业务表（Domain 1）与省域派生 OSM 环境层（Domain 2），一次性物化渲染/拓扑融合表（Domain 3），支持红线外 1–8 km 缓冲裁剪、过渡带外扩与平移微调，且不污染基地定量指标核算。
+  * 升级 C2 O(N)-RAM 精确多半径空间句法求解器（`R400m` / `R800m` / 全局 `Rn` 与 `Choice`），支持自定义计算范围与缓冲区，并新增跨源路网互最优拓扑拼接。
+* **遥感 3D 建筑基底与高度提取套件及纯 std Rust 原生内核 (`gba_buildings.py` / `city62_buildings.py` / `rs_imagery_extractor.py` / `native/rs_building_kernel/`)**：
+  * 构建三引擎建筑提取流水线（`building_extract.py`）：支持 **GlobalBuildingAtlas 2025** 云原生 HTTP Range GeoParquet 按需抽取、**本地 62 城实测楼层压缩库**惰性转 Parquet 裁切导入，以及单景遥感/无人机正射影像提取（SegFormer-B0 / MBI 形态学建筑指数 + 阴影长度摄影测量 + 可选 GBA 2025 先验标定）。
+  * 新增零外部依赖的纯标准库 Rust C-ABI 原生加速内核（`rs_building_kernel.dll`），加速 MBI、Moore 邻域轮廓追踪与阴影高程解算（较纯 Python/NumPy 实现提速 10–18×），并支持热更新补丁目录优先叠加加载。
+* **独立 Nano Banana 画室 (`nano_banana.py` / `gemini_image_engine.py` / `gemini_video_engine.py` / `prompt_translator.py` / `features/nanoBanana/`)**：
+  * 在左侧导航栏底部增设独立 **Nano Banana 画室**入口（快捷键 `Ctrl+7`），与 `05 地段生形` 解耦运行，支持多会话持久化、参考图/遮罩上传、GIS 白模视角截取及一键送入 Stage 10 卷帘对比。
+  * 全面支持 **Nano Banana 3**（1K–8K 分辨率、硬遮罩局部重绘 Inpaint、RGBA 透明抠图、2K–8K 超分、分层 SVG 矢量生成、图层拆解与搜索增强）与 **Gemini Omni 1.2 Flash** 视频工作台（360p–4K、3–15s）。
+  * 新增零预设模板的实时中译英提示词翻译引擎（优先复用已配置文本 LLM / Ollama，云端采用 `gemini-4-hydrogen` `LOW` 思考模式并自动回退 `gemini-3.5-flash-lite`，异常时不阻塞生成）。
+
+## [v7.2.1] - 2026-12-12
+### 120 fps 1.5s 片头流畅度重构、工作台延迟挂载、全平台文档重构与轻量化热更新
+* **120 fps · 1.50s 光流插帧与片头零卡顿架构重构 (`DesertRingIntro` & `App.tsx` & `MapStageHost.tsx`)**：
+  * 使用 OpenCV `DISOpticalFlow` 双向密集光流与高码率 H.264（Level 5.1，`-crf 16 -preset slow -g 24 -bf 2`）将全部 10 段 1080p 过渡视频重制为 **120 fps · 1.50s（180 帧）**，总体积反由 67.4 MB 压缩至 48.9 MB；实机 165 Hz 屏幕中位帧间隔由 `42.4 ms` 降至 `6.1 ms`，单页转场稳定约 `1.51s`。
+  * 修复开场片头期间后台同步挂载 `WorkbenchShell` / `SpatialMap3D`（触发 `vendor-maplibre` `418.9 ms` 同步 Shader 编译阻塞与 `cartocdn` 6 秒字体请求）及 67 MB 全量 Blob 预取争抢的问题；改为片头退场后再挂载工作台，并按需懒加载三维地图。
+  * 重构 2K 底图邻页预驻留叠放与静态磨砂胶囊，消除转场中途换图重新解码与 `backdrop-filter` 合成层抖动。
+* **全平台说明文档与多角色教程体系重构 (`README.md`、`docs/`、`SKILLS.md`、`GuideHubSheet.tsx`)**：
+  * 全面对齐 `v7.2.1+` 6 大工作室、对话式 AI 生图工坊与自动轻量热更新现状，统一对外主仓口径为 `Chain813/urban-planning-system`；新增全平台导航中心 `docs/README.md`、实事求是标注功能边界的 `docs/ROADMAP_AND_STATUS.md`、对话式生图专篇 `docs/handover/AIGC_STUDIO_GUIDE.md` 以及面向城镇规划从业人员的 `docs/practitioner/` 3 篇实务教程。
+  * 重构 `SKILLS.md`（保留 Stage 16 `Part 0`–`Part 11` 解析结构），清理误放模板与废弃草稿，归档历史文档至 `docs/history/`，升级 `scripts/check_docs_links.py` 覆盖全仓活跃文档。
+* **轻量级热更新引擎 (`hotUpdater.cjs` & `tools/build_hot_bundle.py`)**：
+  * 新增零依赖安全热更新模块，支持启动自动后台检测与拉取、SHA-256 + CRC-32 校验、`zip-slip` 防护、连续 2 次启动失败自动回退及离线 `.zip` 本地导入；优先从 `%APPDATA%/UltimateDESIGN/hot-bundles` 叠加加载前端静态包与 Python 后端 `PYTHONPATH` 增量补丁（约 2–6 MB，无需重复下载完整安装包）。
 * **三维画布与云端打包修复**：
   * 修复 Windows ANGLE D3D11 下 `SpatialMap3D` GVI `ColumnLayer` 与 `_shadow` 引起的 `CONTEXT_LOST_WEBGL` 上下文丢失及高度单位比例问题。
-  * 修复 `.github/workflows/release.yml` PowerShell tag 预检报错、GeoParquet 预热方法名与 `pnpm` 环境初始化，新增 `hot-update`（约 45 秒）增量发布任务与打包端 Python/DuckDB 离线自检。
+  * 修复 `.github/workflows/release.yml` PowerShell tag 预检报错、GeoParquet 预热方法名与 `pnpm 11` / Node 24 环境初始化，新增 `hot-*` / `*-hot`（约 45 秒）增量发布快速通道与打包端 Python/DuckDB 离线自检。
 
 ## [v7.2.0] - 2026-12-08
 ### 空间之门六页 2K 启动片头、全应用 Apple HIG 重构与对话式 AI 效果图工坊

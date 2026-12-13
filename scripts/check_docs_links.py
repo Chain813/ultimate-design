@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Verify relative Markdown links and reject personal local paths in handover docs."""
+"""Verify relative Markdown links and reject personal local paths across all active docs."""
 
 from __future__ import annotations
 
@@ -11,22 +11,61 @@ from urllib.parse import unquote
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-TARGET_DOCS = [
-    REPO_ROOT / "README.md",
-    REPO_ROOT / "README_EN.md",
-    REPO_ROOT / "CONTRIBUTING.md",
-    REPO_ROOT / "CHANGELOG.md",
-]
+ROOT_DOC_NAMES = (
+    "README.md",
+    "README_EN.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "SKILLS.md",
+)
+
+EXTRA_DOC_RELPATHS = (
+    "tools/README.md",
+    "scripts/README_数据获取.md",
+    ".gemini/skills/urban_platform_exclusive_skills.md",
+)
+
+# Directories under docs/ intentionally excluded from public link verification
+EXCLUDED_DOC_DIRS = {"academic", "superpowers", "planning_materials", "regulations", "essays"}
 
 LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
-FORBIDDEN_RE = re.compile(r"(?i)file:///[A-Za-z]:/|[A-Za-z]:[\\/]+Users[\\/]+23902")
+INLINE_CODE_RE = re.compile(r"`[^`]*`")
+FENCE_RE = re.compile(r"^\s*(```+|~~~+)")
+FORBIDDEN_RE = re.compile(
+    r"(?i)file:///[A-Za-z]:/|[A-Za-z]:[\\/]+Users[\\/]+23902|[A-Za-z]:[\\/]+AI-based-project"
+)
 
 
 def collect_doc_files(root: Path = REPO_ROOT) -> list[Path]:
-    files = [p for p in TARGET_DOCS if p.exists()]
-    handover_dir = root / "docs" / "handover"
-    if handover_dir.exists():
-        files.extend(sorted(handover_dir.glob("*.md")))
+    seen: set[Path] = set()
+    files: list[Path] = []
+
+    def add_if_exists(path: Path) -> None:
+        resolved = path.resolve()
+        if resolved.exists() and resolved.is_file() and resolved not in seen:
+            seen.add(resolved)
+            files.append(path)
+
+    for name in ROOT_DOC_NAMES:
+        add_if_exists(root / name)
+
+    docs_dir = root / "docs"
+    if docs_dir.exists():
+        for md in sorted(docs_dir.rglob("*.md")):
+            rel_parts = md.relative_to(docs_dir).parts
+            if rel_parts and rel_parts[0] in EXCLUDED_DOC_DIRS:
+                continue
+            add_if_exists(md)
+
+    github_dir = root / ".github"
+    if github_dir.exists():
+        for md in sorted(github_dir.rglob("*.md")):
+            add_if_exists(md)
+
+    for rel in EXTRA_DOC_RELPATHS:
+        add_if_exists(root / rel)
+
     return files
 
 
@@ -35,12 +74,21 @@ def check_docs(root: Path = REPO_ROOT) -> list[str]:
     for doc in collect_doc_files(root):
         rel_doc = doc.relative_to(root).as_posix()
         text = doc.read_text(encoding="utf-8")
+        in_fence = False
 
         for lineno, line in enumerate(text.splitlines(), start=1):
             if FORBIDDEN_RE.search(line):
                 errors.append(f"{rel_doc}:{lineno}: forbidden local absolute path")
 
-            for match in LINK_RE.finditer(line):
+            if FENCE_RE.match(line):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+
+            # Ignore inline code spans so shell/query examples don't trigger link false positives
+            scannable = INLINE_CODE_RE.sub("", line)
+            for match in LINK_RE.finditer(scannable):
                 raw_target = match.group(1).strip()
                 if not raw_target or raw_target.startswith(("http://", "https://", "mailto:", "#")):
                     continue
@@ -62,7 +110,7 @@ def main() -> int:
             print(f" - {err}")
         return 1
     checked = len(collect_doc_files())
-    print(f"[OK] All {checked} handover & root docs passed link and path checks.")
+    print(f"[OK] All {checked} active documentation files passed link and path checks.")
     return 0
 
 

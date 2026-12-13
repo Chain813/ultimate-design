@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { computeStudioCompletion, legacyRouteToStudio, resolveStudioHash, STAGE_STUDIOS, STUDIOS } from "../src/store/studioRegistry.ts";
+import { computeStudioCompletion, legacyRouteToStudio, resolveStudioHash, STAGE_STUDIOS, STUDIOS, studioToHash } from "../src/store/studioRegistry.ts";
 
 test("registers six studios in production order", () => {
   assert.deepEqual(STUDIOS.map(({ id }) => id), ["site", "diagnosis", "strategy", "masterplan", "studio", "delivery"]);
@@ -19,6 +19,20 @@ test("normalizes old links and preserves named controls", () => {
   assert.deepEqual(legacyRouteToStudio("home"), { studio: "overview" });
   assert.deepEqual(resolveStudioHash("#/wb2/aigc?openSettings=1"), { studio: "studio", tab: "aigc" });
   assert.deepEqual(resolveStudioHash("#/masterplan/systems"), { studio: "masterplan", tab: "systems" });
+  assert.deepEqual(resolveStudioHash("#/nano-banana"), { studio: "nano-banana", tab: "image" });
+  assert.deepEqual(resolveStudioHash("#/nano-banana/video"), { studio: "nano-banana", tab: "video" });
+});
+
+test("serializes studio destinations to canonical hash URLs", () => {
+  assert.equal(studioToHash("overview"), "#/overview");
+  assert.equal(studioToHash("nano-banana"), "#/nano-banana");
+  assert.equal(studioToHash("nano-banana", "image"), "#/nano-banana");
+  assert.equal(studioToHash("nano-banana", "video"), "#/nano-banana/video");
+  assert.equal(studioToHash("studio", "detail"), "#/studio/detail");
+  assert.equal(studioToHash("studio"), "#/studio/aigc");
+  assert.equal(studioToHash("datav-popout"), null);
+  assert.deepEqual(resolveStudioHash(studioToHash("nano-banana", "video")!), { studio: "nano-banana", tab: "video" });
+  assert.deepEqual(resolveStudioHash(studioToHash("studio", "detail")!), { studio: "studio", tab: "detail" });
 });
 
 test("reads the persisted stage bus for progress and status", () => {

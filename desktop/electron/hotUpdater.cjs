@@ -6,7 +6,7 @@ const path = require("path");
 const zlib = require("zlib");
 
 const DEFAULT_HOT_UPDATE_FEED_URL =
-  "https://github.com/Chain813/ultimate-design/releases/latest/download/hot-update-manifest.json";
+  "https://github.com/Chain813/urban-planning-system/releases/latest/download/hot-update-manifest.json";
 const MAX_BOOT_FAILURES_BEFORE_ROLLBACK = 2;
 
 const CRC32_TABLE = (() => {

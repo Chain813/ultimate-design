@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-UltimateDESIGN v7.0 Desktop Studio Portable Launcher (`run_desktop.py`)
+UltimateDESIGN v7.3 Desktop Studio Portable Launcher (`run_desktop.py`)
 Supports:
   - Native Electron Desktop mode (default when Electron binary is installed)
   - Direct FastAPI + Uvicorn Server mode (`--server-only` or `--web` or fallback)
@@ -119,7 +119,7 @@ def run_server_only(host: str, port: int) -> int:
 
     url = f"http://{host}:{port}/"
     print("=" * 68)
-    print("  UltimateDESIGN v7.0 Desktop Studio (FastAPI + DuckDB Spatial Engine)")
+    print("  UltimateDESIGN v7.3 Desktop Studio (FastAPI + DuckDB Spatial Engine)")
     print(f"  本地工作站地址: {url}")
     print(f"  API 健康检查:   {url}api/v1/system/health")
     print("=" * 68)
@@ -139,7 +139,7 @@ def run_server_only(host: str, port: int) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="UltimateDESIGN v7.0 Desktop Studio Launcher"
+        description="UltimateDESIGN v7.3 Desktop Studio Launcher"
     )
     parser.add_argument(
         "--server-only",

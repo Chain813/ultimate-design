@@ -184,6 +184,7 @@ let autoUpdateState = {
 let autoUpdatePromise = null;
 let sidecarProc = null;
 let sidecarPort = 0;
+let sidecarHealth = Promise.resolve(true);
 let sidecarMode = "winpython";
 const sessionToken = crypto.randomBytes(32).toString("hex");
 let mainWindow = null;
@@ -440,7 +441,7 @@ function buildLoadingSplashDataUrl(message) {
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
-<title>UltimateDESIGN v7.2 Studio</title>
+<title>UltimateDESIGN v7.3 Studio</title>
 <style>
   body {
     margin: 0; height: 100vh; display: flex; flex-direction: column;
@@ -471,7 +472,7 @@ function buildLoadingSplashDataUrl(message) {
 </head>
 <body>
   <div class="card">
-    <div class="badge">UltimateDESIGN v7.2 Native Desktop Workstation</div>
+    <div class="badge">UltimateDESIGN v7.3 Native Desktop Workstation</div>
     <h1>正在启动空间算力与 3D 数字孪生工作站</h1>
     <p>${message}</p>
     <div class="spinner"></div>
@@ -608,8 +609,8 @@ async function openHardwareDiagnosticsDialog() {
     "Hardware Accelerated WebGL2 / ANGLE";
   await dialog.showMessageBox(mainWindow, {
     type: "info",
-    title: "UltimateDESIGN v7.2 · 硬件与空间算力诊断",
-    message: "UltimateDESIGN v7.2 原生桌面工作站运行状态",
+    title: "UltimateDESIGN v7.3 · 硬件与空间算力诊断",
+    message: "UltimateDESIGN v7.3 原生桌面工作站运行状态",
     detail: [
       `应用打包模式: ${cfg.isPackaged ? "独立编译可执行程序 (app.asar)" : "开发运行模式"}`,
       `空间后端内核: ${cfg.sidecarMode} (127.0.0.1:${sidecarPort})`,
@@ -657,7 +658,7 @@ async function openDatavPopout(projectId = "changchun_default") {
     minWidth: 1024,
     minHeight: 680,
     icon: resolveAppIcon(),
-    title: "UltimateDESIGN v7.2 · sc-datav 全域空间态势副屏指挥舱",
+    title: "UltimateDESIGN v7.3 · sc-datav 全域空间态势副屏指挥舱",
     backgroundColor: "#0b1120",
     autoHideMenuBar: true,
     fullscreenable: true,
@@ -720,6 +721,8 @@ function buildNativeApplicationMenu() {
         { label: "05 地段生形", accelerator: "CmdOrCtrl+5", click: () => sendMenuCommand("navigate", { route: "studio" }) },
         { label: "06 导则与交付", accelerator: "CmdOrCtrl+6", click: () => sendMenuCommand("navigate", { route: "delivery" }) },
         { type: "separator" },
+        { label: "Nano Banana 画室", accelerator: "CmdOrCtrl+7", click: () => sendMenuCommand("navigate", { route: "nano-banana" }) },
+        { type: "separator" },
         { label: "命令面板", accelerator: "CmdOrCtrl+K", click: () => sendMenuCommand("toggle-command") },
         { label: "折叠侧栏", accelerator: "CmdOrCtrl+\\", click: () => sendMenuCommand("toggle-sidebar") },
         { label: "折叠检查器", accelerator: "CmdOrCtrl+I", click: () => sendMenuCommand("toggle-inspector") },
@@ -780,7 +783,7 @@ function buildNativeApplicationMenu() {
         },
         { type: "separator" },
         {
-          label: "关于 UltimateDESIGN v7.2 Desktop Studio",
+          label: "关于 UltimateDESIGN v7.3 Desktop Studio",
           click: () => openHardwareDiagnosticsDialog(),
         },
       ],
@@ -861,6 +864,7 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle("ud:getRuntimeConfig", async () => getRuntimeConfigObject());
+  ipcMain.handle("ud:whenBackendReady", () => sidecarHealth.catch(() => false));
 
   ipcMain.handle("ud:getDesktopPreferences", async () => desktopPrefs);
 
@@ -1087,9 +1091,9 @@ async function createMainWindow(hasCustomProtocol) {
     minWidth: 1200,
     minHeight: 720,
     icon: resolveAppIcon(),
-    title: "UltimateDESIGN v7.2 Studio — 城市设计与微更新原生桌面工作站",
+    title: "UltimateDESIGN v7.3 Studio — 城市设计与微更新原生桌面工作站",
     backgroundColor: "#f5f5f7",
-    show: true,
+    show: false,
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
@@ -1098,6 +1102,12 @@ async function createMainWindow(hasCustomProtocol) {
     },
   });
 
+  mainWindow.once("ready-to-show", () => {
+    mainWindow?.show();
+  });
+  mainWindow.on("closed", () => {
+    mainWindow = null;
+  });
   mainWindow.on("close", () => {
     try {
       if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isMinimized()) {
@@ -1111,35 +1121,31 @@ async function createMainWindow(hasCustomProtocol) {
     }
   });
 
-  await mainWindow.loadURL(
-    buildLoadingSplashDataUrl(
-      "正在挂载 DuckDB Spatial (C++ SIMD) 与 rustworkx 空间句法内核，请稍候…"
-    )
-  );
-
   try {
-    await waitForSidecarHealth(sidecarPort, 45000);
-    if (hasCustomProtocol) {
-      await mainWindow.loadURL("app://ultimatedesign/index.html");
-    } else {
-      await mainWindow.loadURL(
-        `http://127.0.0.1:${sidecarPort}/?token=${encodeURIComponent(sessionToken)}`
-      );
-    }
+    // Only the bundled UI can display the intro independently of the backend.
+    // Older hot bundles and the HTTP fallback still need a healthy sidecar on load.
+    const openEarly = hasCustomProtocol && !activeHotBundle?.frontendDir;
+    const pageUrl = hasCustomProtocol
+      ? "app://ultimatedesign/index.html"
+      : `http://127.0.0.1:${sidecarPort}/?token=${encodeURIComponent(sessionToken)}`;
+    sidecarHealth = waitForSidecarHealth(sidecarPort, 45000);
+    await Promise.all([
+      sidecarHealth,
+      mainWindow.loadURL(openEarly ? pageUrl : buildLoadingSplashDataUrl("正在准备工作台…")),
+    ]);
+    if (!mainWindow || mainWindow.isDestroyed() || isQuitting) return;
+    if (!openEarly) await mainWindow.loadURL(pageUrl);
     if (desktopPrefs.autoUpdateEnabled) {
       setTimeout(() => {
         void runBackgroundAutoUpdate(false);
-      }, 3500).unref();
+      }, 9000).unref();
     }
   } catch (err) {
+    if (!mainWindow || mainWindow.isDestroyed() || isQuitting) return;
     await mainWindow.loadURL(
       buildLoadingSplashDataUrl(`空间算力内核启动超时或异常：${err.message || String(err)}`)
     );
   }
-
-  mainWindow.on("closed", () => {
-    mainWindow = null;
-  });
 }
 
 app.on("second-instance", () => {

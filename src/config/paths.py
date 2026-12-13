@@ -31,6 +31,14 @@ def get_writable_data_root() -> Path | None:
     return None
 
 
+def get_writable_user_data_dir() -> Path:
+    """Return always-valid writable user data directory (`UD_USER_DATA_DIR` if packaged, else `DATA_DIR`)."""
+    user_root = get_writable_data_root()
+    out = user_root if user_root else DATA_DIR
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
 def get_writable_output_dir() -> Path:
     """Return writable output directory (isolated in %APPDATA% when packaged, or repo/output in dev mode)."""
     user_root = get_writable_data_root()
@@ -53,6 +61,14 @@ def get_writable_streetview_dir() -> Path:
     sv = (user_root / "streetview") if user_root else STREETVIEW_DIR
     sv.mkdir(parents=True, exist_ok=True)
     return sv
+
+
+def get_writable_gis_downloads_dir() -> Path:
+    """Return writable directory for downloaded China OSM & administrative boundary packs."""
+    user_root = get_writable_data_root()
+    dl = (user_root / "gis_downloads") if user_root else (DATA_DIR / "gis_downloads")
+    dl.mkdir(parents=True, exist_ok=True)
+    return dl
 
 # Backward-compatible aliases
 SHP_DIR = GIS_DIR

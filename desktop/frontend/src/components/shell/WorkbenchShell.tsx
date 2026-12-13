@@ -18,6 +18,7 @@ const Masterplan = lazy(() => import("../../features/masterplan/MasterplanStudio
 const Systems = lazy(() => import("../../features/masterplan/FourSystemsPanel").then(({ FourSystemsPanel }) => ({ default: FourSystemsPanel })));
 const Visual = lazy(() => import("../../features/studio/VisualStudio").then(({ VisualStudio }) => ({ default: VisualStudio })));
 const Delivery = lazy(() => import("../../features/delivery/DeliveryStudio"));
+const NanoBanana = lazy(() => import("../../features/nanoBanana/NanoBananaStudio"));
 
 export function WorkbenchShell({ commandOpen, onToggleCommand, onCloseCommand }:
   { commandOpen: boolean; onToggleCommand: () => void; onCloseCommand: () => void }) {
@@ -35,7 +36,7 @@ export function WorkbenchShell({ commandOpen, onToggleCommand, onCloseCommand }:
     "--inspector-space": inspectorOpen ? "min(380px, 40vw)" : "10px",
   } as CSSProperties;
   return <div data-studio={activeStudio} className="relative isolate h-full overflow-hidden bg-[var(--surface-canvas)]" style={style} inert={introVisible}>
-    <MapStageHost studio={activeStudio} sidebarRef={sidebar} inspectorRef={inspector} inspectorControlsRef={mapControls}
+    <MapStageHost studio={activeStudio} paused={introVisible} sidebarRef={sidebar} inspectorRef={inspector} inspectorControlsRef={mapControls}
       onOpenInspector={() => { setInspectorOpen(true); setInspectorPaneMode("inspector"); }} />
     <UnifiedToolbar onCommand={onToggleCommand} />
     <FloatingSidebar sidebarRef={sidebar} />
@@ -55,6 +56,7 @@ export function WorkbenchShell({ commandOpen, onToggleCommand, onCloseCommand }:
         {activeStudio === "masterplan" && tab === "systems" && <Systems {...targets} />}
         {activeStudio === "studio" && <Visual {...targets} />}
         {activeStudio === "delivery" && <Delivery {...targets} />}
+        {activeStudio === "nano-banana" && <NanoBanana {...targets} />}
       </Suspense>
     </main>
     <CommandPalette open={commandOpen} onClose={onCloseCommand} />

@@ -245,6 +245,12 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
     lockedTargetPlot,
     spatialSyntaxSummary,
     loading: storeLoading,
+    osmContextMeta,
+    mapDrawMode,
+    syntaxScopePolygon,
+    bumpMvtRevision,
+    setMapDrawMode,
+    setSyntaxScopePolygon,
     setSelectedPlotId,
     setMpiResult,
     setSpatialSyntaxSummary,
@@ -256,9 +262,30 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
   // Inner tab state for Diagnosis right panel
   const [diagInnerTab, setDiagInnerTab] = useState<DiagnosisInnerTab>("mpi");
 
-  // Stage 04: Space Syntax computation state
+  // Stage 04: Space Syntax computation state & custom scope options
   const [runningSyntax, setRunningSyntax] = useState<boolean>(false);
   const [syntaxToast, setSyntaxToast] = useState<string>("");
+  const [syntaxError, setSyntaxError] = useState<string>("");
+  const [syntaxScopeMode, setSyntaxScopeMode] = useState<"full" | "boundary" | "custom_polygon">("full");
+  const [syntaxBufferM, setSyntaxBufferM] = useState<number>(0);
+  const [syntaxIncludeOsm, setSyntaxIncludeOsm] = useState<boolean>(false);
+  const [syntaxIncludeFootpaths, setSyntaxIncludeFootpaths] = useState<boolean>(true);
+
+  // Sync OSM road-fusion checkbox whenever OSM context mounts/unmounts or active project switches
+  useEffect(() => {
+    setSyntaxIncludeOsm(Boolean(osmContextMeta?.mounted));
+  }, [osmContextMeta?.mounted, activeProjectId]);
+
+  useEffect(() => {
+    setSyntaxToast("");
+    setSyntaxError("");
+    setSyntaxScopeMode("full");
+    setSyntaxBufferM(0);
+    setAiReportText("");
+    setResourceTexts({ culture: "", industry: "", population: "" });
+    setPlotOverrides({});
+    setIngestStatusMsg("");
+  }, [activeProjectId]);
 
   // Stage 05: AHP 5 weight sliders
   const [ahpWeights, setAhpWeights] = useState({
@@ -405,29 +432,60 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
     [lockTargetPlot, setActiveRoute]
   );
 
-  // Stage 04: Run Full-Network rustworkx Space Syntax
+  // Stage 04: Run Exact O(N)-RAM Multi-Radius Space Syntax with Optional Scope & OSM Fusion
   const handleRunSpatialSyntax = useCallback(async () => {
-    setRunningSyntax(true);
+    setSyntaxError("");
     setSyntaxToast("");
+    if (syntaxScopeMode === "custom_polygon" && !syntaxScopePolygon) {
+      setSyntaxError("请先点击「在地图上手绘范围」，在 3D 地图上绘制并确认闭合多边形。");
+      return;
+    }
+    setRunningSyntax(true);
     try {
       const res = await apiPost<any>("/api/v1/diagnosis/spatial-syntax/run", {
         project_id: activeProjectId,
-        radii: [400, 800, null],
+        scope_mode: syntaxScopeMode,
+        scope_polygon: syntaxScopeMode === "custom_polygon" ? syntaxScopePolygon : undefined,
+        buffer_m: syntaxScopeMode === "full" ? 0 : syntaxBufferM,
+        include_osm_context: Boolean(syntaxIncludeOsm && osmContextMeta?.mounted),
+        include_footpaths: syntaxIncludeFootpaths,
       });
       const summary: SpatialSyntaxSummary = res?.summary || res;
       if (summary && typeof summary === "object") {
         setSpatialSyntaxSummary(summary);
       }
+      bumpMvtRevision(Number(res?.project_version || summary?.project_version || 0) || undefined);
       await refreshFusedPlots();
+      const modeLabel =
+        syntaxScopeMode === "boundary"
+          ? `研究红线${syntaxBufferM > 0 ? ` (+${syntaxBufferM}m 缓冲)` : ""}`
+          : syntaxScopeMode === "custom_polygon"
+          ? `地图手绘范围${syntaxBufferM > 0 ? ` (+${syntaxBufferM}m 缓冲)` : ""}`
+          : "项目全路网";
+      const stitchTxt =
+        Number(summary?.stitched_crossings || 0) > 0
+          ? `，跨源桥接 ${summary.stitched_crossings} 处路口`
+          : "";
       setSyntaxToast(
-        `已完成 ${Number(summary?.total_segments || 1057).toLocaleString()} 条道路的空间句法计算。`
+        `已完成「${modeLabel}」${Number(summary?.total_segments || 0).toLocaleString()} 段路网空间句法解算${stitchTxt}。`
       );
-    } catch (_err: any) {
-      setSyntaxToast("已同步当前项目的空间句法数据。");
+    } catch (err: any) {
+      setSyntaxError(err instanceof Error ? err.message : "空间句法计算失败，请检查所选范围与路网数据。");
     } finally {
       setRunningSyntax(false);
     }
-  }, [activeProjectId, setSpatialSyntaxSummary, refreshFusedPlots]);
+  }, [
+    activeProjectId,
+    syntaxScopeMode,
+    syntaxScopePolygon,
+    syntaxBufferM,
+    syntaxIncludeOsm,
+    syntaxIncludeFootpaths,
+    osmContextMeta,
+    setSpatialSyntaxSummary,
+    bumpMvtRevision,
+    refreshFusedPlots,
+  ]);
 
   // Stage 05: Compute AHP-MPI in real time
   const triggerMpiCompute = useCallback(
@@ -661,6 +719,9 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
         weights: ahpWeights,
       },
       (data) => {
+        if (data && typeof data === "object" && data.type === "done") {
+          return;
+        }
         const chunk =
           data?.chunk ??
           data?.delta ??
@@ -674,8 +735,14 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
       () => {
         setAiReportStreaming(false);
       },
-      (_err) => {
+      (err) => {
         setAiReportStreaming(false);
+        const errMsg = err instanceof Error ? err.message : String(err || "");
+        if (errMsg.includes("缺少诊断图层") || errMsg.includes("422")) {
+          setAiReportNeedsKeyHint(false);
+          setAiReportText(`### 无法生成诊断报告\n\n> ${errMsg}`);
+          return;
+        }
         setAiReportNeedsKeyHint(true);
         setAiReportText(
           (prev) =>
@@ -713,6 +780,9 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
           target_plot_id: activePlot?.plot_id,
         },
         (data) => {
+          if (data && typeof data === "object" && data.type === "done") {
+            return;
+          }
           const chunk =
             data?.chunk ??
             data?.delta ??
@@ -836,6 +906,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
             res?.feature_count ?? "全部"
           } 项要素）。`
       );
+      bumpMvtRevision(Number(res?.project_version || 0) || undefined);
       await Promise.all([
         refreshFusedPlots(),
         refreshSystemHud(),
@@ -891,6 +962,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
             layer_type: ingestLayerType,
             source_crs: sourceCrs.trim() || undefined,
           });
+          bumpMvtRevision(Number(res?.project_version || 0) || undefined);
           setIngestStatusMsg(
             res?.message || `已成功直读导入 ${file.name} 至 [${ingestLayerType}]`
           );
@@ -902,6 +974,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
           formData.append("project_id", activeProjectId);
           if (sourceCrs.trim()) formData.append("source_crs", sourceCrs.trim());
           const res = await apiUpload<any>("/api/v1/assets/ingest/upload", formData);
+          bumpMvtRevision(Number(res?.project_version || 0) || undefined);
           setIngestStatusMsg(
             res?.message || `已成功上传并入库 ${file.name} 至 [${ingestLayerType}]`
           );
@@ -938,6 +1011,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
         place_name: osmQuery,
         query: osmQuery,
       });
+      bumpMvtRevision(Number(res?.project_version || 0) || undefined);
       setIngestStatusMsg(
         res?.message || "已完成 OSM 路网与要素抓取并同步至当前项目。"
       );
@@ -947,7 +1021,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
     } finally {
       setIngesting(false);
     }
-  }, [activeProjectId, osmQuery, refreshFusedPlots, refreshSystemHud]);
+  }, [activeProjectId, osmQuery, bumpMvtRevision, refreshFusedPlots, refreshSystemHud]);
 
   // Stage 00: Restore Default Changchun Project
   const handleRestoreDefault = useCallback(async () => {
@@ -957,6 +1031,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
       const res = await apiPost<any>("/api/v1/assets/ingest/restore-default", {
         project_id: activeProjectId,
       });
+      bumpMvtRevision(Number(res?.project_version || 0) || undefined);
       setIngestStatusMsg(
         res?.message ||
           "已恢复默认示范项目（110,289 栋建筑、1,057 条道路、12 个重点地块）。"
@@ -966,13 +1041,14 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
         refreshSystemHud(),
         loadAssetsCatalogAndStreetview(),
       ]);
-    } catch (_err: any) {
-      setIngestStatusMsg("已恢复默认空间示范底座。");
+    } catch (err: any) {
+      setIngestStatusMsg(err instanceof Error ? `恢复默认底座失败：${err.message}` : "恢复默认底座失败，请检查本地服务状态。");
     } finally {
       setIngesting(false);
     }
   }, [
     activeProjectId,
+    bumpMvtRevision,
     refreshFusedPlots,
     refreshSystemHud,
     loadAssetsCatalogAndStreetview,
@@ -1190,7 +1266,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
     }
   }, [loadAssetsCatalogAndStreetview]);
 
-  return { sourceCrs, setSourceCrs, mpiNotice, setActiveSubTab, handleFilesSelected, setDragActive, setDiagInnerTab, activePlot, ingestLayerType, setIngestLayerType, ingestStatusMsg, ingesting, dragActive, osmQuery, setOsmQuery, fileInputRef, handlePickNativeLocalFile, handleOsmIngest, handleRestoreDefault, assetCatalog, loadingCatalog, qualityReports, qualitySummary, runningQuality, loadAssetsCatalogAndStreetview, handleRunQualityCheck, readyCategoryCount, setSettingsOpen, markitdownInputText, setMarkitdownInputText, markitdownResult, runningMarkitdown, streetviewPoints, selectedSvPointId, setSelectedSvPointId, baiduAkInput, setBaiduAkInput, svHasBaiduAk, svDirPath, svFetchLon, setSvFetchLon, svFetchLat, setSvFetchLat, svFetching, setSvFetching, svFeedback, setSvFeedback, svErrorNeedsKey, setSvErrorNeedsKey, handleRunMarkitdown, effectiveSvPoints, activeSvPoint, streetviewDirections, handleMountLocalStreetviewFolder, fusedPlots, lockedTargetPlot, storeLoading, setSelectedPlotId, lockTargetPlot, ahpWeights, setAhpWeights, setPlotOverrides, computingMpi, radarContainerRef, activeOverride, rankedPlots, handleLockAndGoWb2, spatialSyntaxSummary, diagInnerTab, runningSyntax, syntaxToast, aiReportText, aiReportStreaming, setAiReportStreaming, aiReportNeedsKeyHint, copiedReport, setCopiedReport, aiReportAbortRef, activeResourceType, resourceTexts, resourceStreaming, handleRunSpatialSyntax, handleStreamAiReport, handleStreamResourceAnalysis };
+  return { sourceCrs, setSourceCrs, mpiNotice, setActiveSubTab, handleFilesSelected, setDragActive, setDiagInnerTab, activePlot, ingestLayerType, setIngestLayerType, ingestStatusMsg, ingesting, dragActive, osmQuery, setOsmQuery, fileInputRef, handlePickNativeLocalFile, handleOsmIngest, handleRestoreDefault, assetCatalog, loadingCatalog, qualityReports, qualitySummary, runningQuality, loadAssetsCatalogAndStreetview, handleRunQualityCheck, readyCategoryCount, setSettingsOpen, markitdownInputText, setMarkitdownInputText, markitdownResult, runningMarkitdown, streetviewPoints, selectedSvPointId, setSelectedSvPointId, baiduAkInput, setBaiduAkInput, svHasBaiduAk, svDirPath, svFetchLon, setSvFetchLon, svFetchLat, setSvFetchLat, svFetching, setSvFetching, svFeedback, setSvFeedback, svErrorNeedsKey, setSvErrorNeedsKey, handleRunMarkitdown, effectiveSvPoints, activeSvPoint, streetviewDirections, handleMountLocalStreetviewFolder, fusedPlots, lockedTargetPlot, storeLoading, setSelectedPlotId, lockTargetPlot, ahpWeights, setAhpWeights, setPlotOverrides, computingMpi, radarContainerRef, activeOverride, rankedPlots, handleLockAndGoWb2, spatialSyntaxSummary, diagInnerTab, runningSyntax, syntaxToast, syntaxError, syntaxScopeMode, setSyntaxScopeMode, syntaxBufferM, setSyntaxBufferM, syntaxIncludeOsm, setSyntaxIncludeOsm, syntaxIncludeFootpaths, setSyntaxIncludeFootpaths, osmContextMeta, mapDrawMode, setMapDrawMode, syntaxScopePolygon, setSyntaxScopePolygon, aiReportText, aiReportStreaming, setAiReportStreaming, aiReportNeedsKeyHint, copiedReport, setCopiedReport, aiReportAbortRef, activeResourceType, resourceTexts, resourceStreaming, handleRunSpatialSyntax, handleStreamAiReport, handleStreamResourceAnalysis };
 }
 
 export type SurveyWorkspaceModel = ReturnType<typeof useSurveyWorkspace>;

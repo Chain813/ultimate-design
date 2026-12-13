@@ -8,6 +8,7 @@ import {
   INTRO_PAGE_COUNT,
   isTrackpadInertiaTail,
   planPageTransition,
+  resolveWheelAction,
   stepPageIndex,
 } from "../src/components/intro/portalMath.ts";
 
@@ -43,6 +44,26 @@ test("adjacent page hops select the exact forward or reverse 1080p clip", () => 
     assert.equal(rev.clipIndex, i + 1);
     assert.equal(rev.direction, -1);
   }
+});
+
+test("a moving camera spends at most a few frames blended with a still", () => {
+  for (const from of [0, 1, 2, 3, 4, 5] as const) {
+    for (const direction of [-1, 1] as const) {
+      const plan = planPageTransition(from, stepPageIndex(from, direction));
+      if (plan.kind !== "video") continue;
+      assert.ok(plan.enterFadeMs <= 40);
+      assert.ok(plan.exitFadeMs <= 80);
+    }
+  }
+});
+
+test("only a separate wheel gesture can request another step in flight", () => {
+  assert.equal(resolveWheelAction(80, 0, 200, false), "step");
+  assert.equal(resolveWheelAction(3, 0, 300, false), "ignore");
+  assert.equal(resolveWheelAction(40, 80, 30, false), "ignore");
+  assert.equal(resolveWheelAction(80, 80, 35, true), "ignore");
+  assert.equal(resolveWheelAction(100, 80, 110, true), "ignore");
+  assert.equal(resolveWheelAction(80, 80, 240, true), "queue");
 });
 
 test("multi-page jumps and reduced-motion mode use crisp photographic crossfade", () => {

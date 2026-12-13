@@ -26,6 +26,7 @@ contextBridge.exposeInMainWorld("udDesktop", {
    * Async accessor returning the latest runtime config
    */
   getRuntimeConfig: () => ipcRenderer.invoke("ud:getRuntimeConfig"),
+  whenBackendReady: () => ipcRenderer.invoke("ud:whenBackendReady"),
 
   /**
    * Read & update persistent desktop preferences (e.g., unlockFps high-refresh-rate mode)

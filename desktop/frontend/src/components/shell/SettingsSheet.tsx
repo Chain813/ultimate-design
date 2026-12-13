@@ -547,7 +547,7 @@ export function SettingsSheet() {
                     <span className="rounded-full bg-[var(--accent-tint)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)] ud-tabular">
                       {hotStatus?.hotUpdateActive
                         ? `热更 ${hotStatus.effectiveVersion}（壳 ${hotStatus.shellVersion}）`
-                        : `当前 v${hotStatus?.effectiveVersion || window.udDesktop?.runtimeConfig?.version || "7.2.0"}`}
+                        : `当前 v${hotStatus?.effectiveVersion || window.udDesktop?.runtimeConfig?.version || "7.3.0"}`}
                     </span>
                   </div>
 
@@ -662,7 +662,7 @@ export function SettingsSheet() {
                       type="url"
                       value={hotFeedUrl}
                       onChange={(e) => setHotFeedUrl(e.target.value)}
-                      placeholder="https://github.com/Chain813/ultimate-design/releases/latest/download/hot-update-manifest.json"
+                      placeholder="https://github.com/Chain813/urban-planning-system/releases/latest/download/hot-update-manifest.json"
                       className="apple-field mt-1.5 w-full font-mono text-[11px]"
                     />
                   </details>
@@ -1025,11 +1025,17 @@ export function SettingsSheet() {
                       }
                       className="apple-field w-full"
                     >
+                      <option value="gemini-nano-banana-3">
+                        Nano Banana 3（旗舰：1K–8K / 蒙版 / 透明 / SVG / 拆层）
+                      </option>
                       <option value="gemini-nano-banana-2.1">
-                        Nano Banana 2.1（推荐，速度快且宽幅稳定）
+                        Nano Banana 2.1（均衡主力：1K–4K）
                       </option>
                       <option value="gemini-3-pro-image">
-                        Nano Banana Pro（立面细节与中文字体更清晰）
+                        Nano Banana Pro（推理精绘：1K–4K）
+                      </option>
+                      <option value="gemini-3.1-flash-lite-image">
+                        Nano Banana 2 Lite（极速 1K）
                       </option>
                     </select>
                   </div>

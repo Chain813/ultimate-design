@@ -6,7 +6,7 @@ Produces a compact (~4-6 MB by default, excluding static 80 MB `intro/` media)
 hot-patch archive containing:
   - `hot-bundle-meta.json` (version, minShellVersion, build metadata)
   - `frontend-dist/` (Vite React SPA bundle)
-  - `workspace-patch/` (`desktop/backend`, `src`, `config` non-secret templates, `tools/drawings`)
+  - `workspace-patch/` (`desktop/backend`, `src`, `config` non-secret templates, `tools/drawings`, `native/rs_building_kernel/bin`)
 
 Pass `--include-intro` only when intro plates/videos themselves were updated.
 """
@@ -31,9 +31,10 @@ from src.__version__ import __version__ as APP_VERSION  # noqa: E402
 
 FRONTEND_DIST = REPO_ROOT / "desktop" / "frontend" / "dist"
 RELEASE_DIR = REPO_ROOT / "release"
-EXCLUDED_CONFIG_FILES = {"student_info.json", "author.json", "project.yaml", "custom_site.json", ".env"}
+EXCLUDED_CONFIG_FILES = {"student_info.json", "author.json", "project.yaml", "custom_site.json", ".env", ".env.local"}
 EXCLUDED_DIR_NAMES = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
-EXCLUDED_SUFFIXES = {".pyc", ".pyo"}
+EXCLUDED_FILE_NAMES = {".env", ".env.local"}
+EXCLUDED_SUFFIXES = {".pyc", ".pyo", ".pdb", ".exp", ".lib"}
 
 
 def _sha256_file(path: Path) -> str:
@@ -77,6 +78,8 @@ def _add_directory(
             dirs[:] = []
             continue
         for name in sorted(files):
+            if name in EXCLUDED_FILE_NAMES:
+                continue
             file_path = root_path / name
             if file_path.suffix.lower() in EXCLUDED_SUFFIXES:
                 continue
@@ -132,13 +135,19 @@ def build_hot_bundle(
         exclude_intro = () if include_intro else ("intro",)
         total_files += _add_directory(zf, FRONTEND_DIST, "frontend-dist", exclude_subpaths=exclude_intro)
 
-        # Workspace Python overlay: backend routers, core engines, drawing tools, default config templates
+        # Workspace Python overlay: backend routers, core engines, drawing tools, prebuilt Rust DLL, config templates
         if (REPO_ROOT / "desktop" / "__init__.py").exists():
             zf.write(REPO_ROOT / "desktop" / "__init__.py", "workspace-patch/desktop/__init__.py")
             total_files += 1
         total_files += _add_directory(zf, REPO_ROOT / "desktop" / "backend", "workspace-patch/desktop/backend")
         total_files += _add_directory(zf, REPO_ROOT / "src", "workspace-patch/src")
         total_files += _add_directory(zf, REPO_ROOT / "tools" / "drawings", "workspace-patch/tools/drawings")
+        total_files += _add_directory(
+            zf,
+            REPO_ROOT / "native" / "rs_building_kernel" / "bin",
+            "workspace-patch/native/rs_building_kernel/bin",
+            exclude_subpaths=("target",),
+        )
 
         cfg_dir = REPO_ROOT / "config"
         if cfg_dir.exists():
@@ -184,10 +193,16 @@ def main() -> int:
             except Exception:
                 pass
     parser = argparse.ArgumentParser(description="Build UltimateDESIGN lightweight hot-update zip + manifest")
-    parser.add_argument("--bundle-version", default=APP_VERSION, help="Version label advertised in hot-update-manifest.json")
+    parser.add_argument(
+        "--bundle-version",
+        "--version",
+        dest="bundle_version",
+        default=APP_VERSION,
+        help="Version label advertised in hot-update-manifest.json",
+    )
     parser.add_argument("--min-shell-version", default="7.0.0", help="Minimum Electron shell version compatible with this bundle")
     parser.add_argument("--release-tag", default="", help="GitHub Release tag for download URLs")
-    parser.add_argument("--repo", default="Chain813/ultimate-design", help="GitHub owner/repo slug")
+    parser.add_argument("--repo", default="Chain813/urban-planning-system", help="GitHub owner/repo slug")
     parser.add_argument("--include-intro", action="store_true", help="Include desktop/frontend/dist/intro media in the hot-update zip")
     parser.add_argument("--notes", default="", help="Human-readable release notes for the hot update")
     parser.add_argument("--out-dir", default=str(RELEASE_DIR), help="Output directory")

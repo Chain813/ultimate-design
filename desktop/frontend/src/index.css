@@ -318,6 +318,22 @@ textarea:focus-visible,
 }
 
 /* Editorial Display Typography for Light-First Portal Intro */
+.ud-intro-section[aria-hidden="true"] {
+  visibility: hidden;
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ud-intro-section {
+    transition: opacity 220ms ease-out, transform 280ms ease-out;
+  }
+
+  .ud-intro-section[aria-hidden="true"] {
+    transform: translateY(8px);
+    transition: opacity 110ms ease-out, transform 110ms ease-out, visibility 0s 110ms;
+  }
+}
+
 .ud-intro-display {
   font-family: "SF Pro Display", "PingFang SC", "Segoe UI Variable Display",
     "Microsoft YaHei UI", "Hiragino Sans GB", sans-serif;

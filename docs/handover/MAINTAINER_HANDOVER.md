@@ -1,88 +1,139 @@
-# 维护与发版交接手册 (Maintainer Handover SOP)
+# 维护者交接手册与双轨发版 SOP（`v7.3.0+`）
 
-> 本文面向接手 `urban-planning-system` 后续维护、升级与发版的学弟/学妹或课题组管理员。
-
----
-
-## 1. 双仓库模型说明
-
-| 仓库 | 定位 | 历史状态 |
-|---|---|---|
-| `urban-platform`（原作者私有/开发仓） | 保留完整历史（含实验分支归档标签 `archive/codex-dynamic-key-plots-gis` 与 `v7.0-baseline`）与全部本地大数据 | 完整开发历史 |
-| **`urban-planning-system`（面向学弟学妹的公开/教学仓）** | 干净单提交起点、体量 ~140 MB、单文件 ≤ 33 MB、零个人隐私与版权 PDF | 干净发布历史 |
-
-日常对外发放源码、收集 Issue、挂载安装包 Release，均以 **`urban-planning-system`** 为唯一入口。
+> 本手册供项目后续维护者、助教与核心贡献者使用，完整记录开发机环境搭建、版本单一真理源、**全链路测试门禁**、**45 秒 `hot-*` 增量热更新与 `v*` 完整 NSIS 双轨发版流程**以及面向学弟学妹的脱敏仓库分发 SOP。  
+> 官方统一仓库：`https://github.com/Chain813/urban-planning-system`
 
 ---
 
-## 2. 版本号同步清单（每次发版必做）
+## 一、研发环境基线要求
 
-本项目设有自动化测试 `tests/unit/test_version_consistency.py` 强制校验版本一致。升级版本号（例如 `7.1.0` → `7.2.0`）时，需同步修改以下 **4 处**：
+| 组件 | 推荐版本 | 说明 |
+| :--- | :--- | :--- |
+| **操作系统** | Windows 10 / 11（64 位） | 桌面端编译、NSIS 打包与 DXVA 动画核验均以 Windows 为主目标平台 |
+| **Python** | **3.13**（推荐仓库便携 `WinPython\python\python.exe` 或 `.venv`） | 含 `fastapi`、`uvicorn`、`duckdb`、`geopandas`、`rustworkx`、`pytest`、`pytest-xdist` |
+| **Node.js & 包管理** | **Node 24** + **pnpm 11** | 用于 `desktop/frontend`（React 19 + Vite 6）与 `desktop/electron`（Electron 35） |
+| **Git & GitHub CLI** | Git 2.40+ & `gh` | 用于发版打标与验证 Releases 资产 |
 
-1. `src/__version__.py`（`__version__ = "7.2.0"` — 后端 FastAPI、`/health`、`build_desktop_release.py` 自动从此处读取）
-2. `pyproject.toml`（`version = "7.2.0"`）
-3. `desktop/electron/package.json`（`"version": "7.2.0"` — Electron `app.getVersion()` 自动读取）
-4. `desktop/frontend/package.json`（`"version": "7.2.0"`）
+一键初始化或检查研发环境：
 
-同步后运行校验：
 ```powershell
-.venv\Scripts\python.exe -m pytest tests/unit/test_version_consistency.py -v -n 0
+powershell -ExecutionPolicy Bypass -File scripts/setup_dev.ps1
 ```
 
 ---
 
-## 3. 完整发版 SOP（从代码定稿到 Release 上线）
+## 二、版本单一真理源（升版必同步的 4 个文件）
 
-### 步骤 1：本地全量质量闸门
-```powershell
-.venv\Scripts\python.exe -m ruff check .
-.venv\Scripts\python.exe tools/secret_scan.py --strict-handover
-.venv\Scripts\python.exe scripts/check_docs_links.py
-.venv\Scripts\python.exe -m pytest tests -q
-Push-Location desktop\frontend; npx --no-install tsc -b; npx --no-install vite build; Pop-Location
-```
+每次发布新的正式基座版本（`vX.Y.Z`）时，必须同步更新以下 4 处版本号，避免前端显示、打包文件名与热更新 `minShellVersion` 校验漂移：
 
-### 步骤 2：导出干净学生仓库快照（如从开发仓同步）
-```powershell
-.venv\Scripts\python.exe scripts/package_skeleton.py --student --out-dir ..\urban-planning-system
-```
-脚本会自动执行：白名单拷贝 → 严格密钥与隐私路径扫描（`--strict-handover`）→ 体量门禁校验（总大小 ≤ 200 MB、单文件 ≤ 50 MB）。
+1. `src/__version__.py`（`__version__`）
+2. `pyproject.toml`（`[project].version`）
+3. `desktop/electron/package.json`（`"version"`）
+4. `desktop/frontend/package.json`（`"version"`）
 
-### 步骤 3：编译全离线 Windows NSIS 安装包
-```powershell
-WinPython\python\python.exe tools/build_desktop_release.py --target all
-```
-（若本地便携 Python 3.13 运行时未变动，可加 `--skip-runtime-sync` 提速。）
-预期产物位于 `release/`：
-- `UltimateDESIGN-Setup-<version>-x64.exe`（≤ 500 MB）
-- `UltimateDESIGN-Setup-<version>-x64.exe.blockmap`
-- `SHA256SUMS.txt`
-
-### 步骤 4：断网 Windows Sandbox 实测（严禁跳过）
-在未装 Python/Node 且断开网络的 Windows Sandbox 中验证：
-1. 安装至默认 `C:\Program Files\UltimateDESIGN` 无报错；
-2. 断网首次启动进入长春示范工程，顶部显示「离线演示模式」横幅；
-3. 浏览 3 个工作台、导出 1 份 DXF 与 1 份 Word 报告；
-4. 新建一个非长春城市（如南京老门东），确认零长春数据串库。
-
-### 步骤 5：推送 Tag 与 GitHub Release
-- `.github/workflows/ci.yml` 在每次 Push / PR 上运行 Python 3.13 的 `lint` + `secret_scan` + `test` + `smoke`。
-- `.github/workflows/release.yml` 仅在推送 `v*` 标签或手动 `workflow_dispatch` 时触发，日常推送绝不自动发版。
-- 发布 Release 时建议附带 3 件资产：`UltimateDESIGN-Setup-<version>-x64.exe`、`SHA256SUMS.txt`、可选规划资料包 `UltimateDESIGN-Materials-<version>.zip`（含 `planning_materials` + `regulations` + `REFERENCES.md`）。
+同时在根目录 [`CHANGELOG.md`](../../CHANGELOG.md) 顶部追加该版本的真实改动摘要。
 
 ---
 
-## 4. 已知技术债与后续演进方向
+## 三、发版前必须全绿的 6 道自动化质量门禁
 
-| 优先级 | 事项 | 现状说明 | 建议做法 |
-|---|---|---|---|
-| **已完成 (P6)** | **桌面后端解耦 Streamlit 运行时** | `GUIDELINE_SECTIONS`、`stage16_skills/logic.py`、`src/engines/gis_raster.py` 已下沉为纯 Python 模块；`desktop/backend/main.py` 已移除 Streamlit 日志补丁并注入 `UD_DESKTOP_MODE=1`；由 `tests/desktop/test_backend_no_streamlit.py` 强制守护桌面后端零加载 `streamlit` | 旧版 Streamlit 入口（`app.py`、`pages/`、`scripts/legacy/start_streamlit.bat`）已按 D2 冻结为 Legacy 维护模式，未来若确认不再需要可直接裁剪并从 `pyproject.toml` 移除 `streamlit` 进一步瘦身安装包 |
-| **中** | **核心大文件拆分** | `src/core/spatial_engine_v2.py`（~3200 行）、`src/data/data_categories.py`（~1480 行）、`desktop/backend/routers/{delivery_skills,strategy_plan,detail_aigc}.py`（~1000 行）体量偏大 | 未来新增功能时优先拆分为职责单一的子模块，避免继续往大文件堆叠 |
-| **低** | **旧版 A3 多版式引擎参考** | 原开发仓保留了归档标签 `archive/codex-dynamic-key-plots-gis`（含 `src/engines/drawing_layout_engine.py`） | 如未来希望在 Stage 13 增加 A3 多版式自动拼版，可直接从该归档标签提取参考 |
+在执行任意 `git push`、打 `hot-*` 热更新标签或打 `v*` 正式标签之前，必须在本地依次运行并确认全绿：
+
+```powershell
+# 1. 文档全仓零断链与个人路径检查
+python scripts/check_docs_links.py
+
+# 2. 严格隐私与密钥防泄露扫描（0 findings）
+python tools/secret_scan.py --strict-handover
+
+# 3. SKILLS.md Stage 16 解析器契约检查（确保 12 个 Part 0–11 完整解析）
+python -c "from desktop.backend.routers.delivery_skills import _parse_skills_md; p = _parse_skills_md(); assert len(p) == 12, len(p); print('SKILLS OK:', len(p))"
+
+# 4. 前端 TypeScript 严格类型检查与 24+ 项单测
+pnpm --dir desktop/frontend exec tsc -b
+node --experimental-strip-types --test desktop/frontend/tests/*.test.ts
+node --test desktop/frontend/tests/*.test.mjs desktop/frontend/src/features/delivery/*.test.mjs
+
+# 5. 后端关键集成测试与学生分发包测试
+python -m pytest tests/unit/test_student_package.py tests/unit/test_secret_scan.py tests/test_workbench_routing_and_stages.py tests/test_audit_v65_enhancements.py -q
+# 全量回归（发大版本前必跑）：
+# python -m pytest tests/ -n auto -q
+
+# 6. 启动路径与导入自检
+python tools/startup_smoke.py
+```
 
 ---
 
-## 5. 依赖更新说明
+## 四、双轨发版 SOP：45 秒轻量化热更新 vs 完整 Windows NSIS 安装器
 
-- 修改 `pyproject.toml` 后，在全量测试通过的 Python 3.13 环境中重新生成 `requirements.lock.txt`（参考 `git log -p -n 1 b593ee8` 中的依赖树解析脚本）。
-- 若升级 `duckdb` 主版本，须重新下载对应版本的 `spatial.duckdb_extension` 再编译离线安装包。
+`.github/workflows/release.yml` 已原生支持双轨云端发版，**请按改动性质选择最轻量的通道**：
+
+### 轨道 A：日常代码补丁 → 轻量化热更新（约 45 秒，Ubuntu 云端构建）
+
+**适用范围**：修改了前端页面/文案/样式/逻辑（`desktop/frontend/src/`）或 Python 后端路由/算法/制图脚本（`desktop/backend/`、`src/`、`tools/drawings/`），**未改动** Electron 主进程依赖、Python 第三方库与片头大视频。
+
+1. 确保所有门禁通过并推送到主分支；
+2. 打形如 `v7.3.0-hot.1` 或 `hot-7.3.0.1` 的 Git 标签并推送：
+   ```powershell
+   git tag -a v7.3.0-hot.1 -m "hotfix: update docs and workbench UX"
+   git push origin main --tags
+   ```
+3. GitHub Actions 会自动命中轻量快速通道，在 Ubuntu Runner 上编译前端并调用 `tools/build_hot_bundle.py`，约 **45 秒**即自动上传 `UltimateDESIGN-hot-*.zip` 与 `hot-update-manifest.json` 至 GitHub Releases；
+4. 所有已安装 `v7.2.0+` 的用户下次打开软件 9 秒后会自动收到升级提示，几秒拉取生效。
+
+> **本地手动构建热更新包（用于内网离线群发测试）**：
+> ```powershell
+> pnpm --dir desktop/frontend build
+> python tools/build_hot_bundle.py --bundle-version 7.3.0+hot.1 --min-shell-version 7.2.0 --repo Chain813/urban-planning-system
+> # 如本次热更新也包含开场 2K/120fps 视频改动，请追加 --include-intro
+> ```
+
+---
+
+### 轨道 B：基座大版本 → 完整 Windows NSIS 离线安装器
+
+**适用范围**：升级了 Electron 35 / `hotUpdater.cjs` / `main.cjs`、新增 Python 依赖、更新 DuckDB 空间扩展、替换了 2K/120fps 开场视频或升级主次版本号。
+
+1. 同步前述 4 处版本号与 `CHANGELOG.md`；
+2. 推送形如 `v7.2.2` 或 `v7.3.0` 的正式标签（不含 `hot` 后缀）：
+   ```powershell
+   git tag -a v7.2.2 -m "Release v7.2.2"
+   git push origin main --tags
+   ```
+3. GitHub Actions 会同时产出：
+   - `UltimateDESIGN-Setup-7.2.2-x64.exe`（完整 Windows NSIS 离线安装包）；
+   - 配套的 `UltimateDESIGN-hot-7.2.2.zip` + `hot-update-manifest.json`；
+   - 脱敏学生源码骨架压缩包（`scripts/package_skeleton.py --student`）。
+
+> **本地手动打包验证（调试安装器或本地运行 `win-unpacked`）**：
+> ```powershell
+> # 仅构建免安装解包目录 release/win-unpacked/UltimateDESIGN.exe（便于快速实机测试）
+> python tools/build_desktop_release.py --target dir
+> # 构建完整 NSIS 安装包
+> python tools/build_desktop_release.py --target nsis
+> ```
+
+---
+
+## 五、脱敏学生版仓库导出与核验
+
+若需要将最新代码同步给高校课程教学环境或导出干净的学生骨架包：
+
+```powershell
+python scripts/package_skeleton.py --student --out-dir release/student_skeleton
+```
+
+导出机制会自动：
+- 保留 `docs/handover/GETTING_STARTED.md` 等完整教程、核心长春示范库与只读 `data/rag_knowledge.json`；
+- 剔除 `.env`、真实个人 `config/student_info.json`、`docs/academic/`、`docs/superpowers/`、`WinPython/`、`release/`、`node_modules/` 与受版权限制的原始资料；
+- 可再对该导出目录运行 `python tools/secret_scan.py --strict-handover` 做二次复核。
+
+---
+
+## 六、关键维护契约（切勿破坏）
+
+1. **`SKILLS.md` 章节标题格式**：`desktop/backend/routers/delivery_skills.py` 中的 `_parse_skills_md()` 按 `\n(?=##\s+)` 与 `Part\s+(\d+)\s*:\s*(.+)` 解析，必须保持 `## Part 0:` 至 `## Part 11:` 的标题前缀格式。
+2. **`docs/handover/` 路径兼容性**：`start.bat`、`scripts/generate_thesis_scaffold.py`、`tools/build_desktop_release.py` 与 `tests/unit/test_student_package.py` 均显式引用 `docs/handover/*.md`，切勿随意移动或重命名。
+3. **`data/rag_knowledge.json` 全局只读**：任何新建项目、重置总线或导入数据逻辑严禁覆盖该文件（由 `tests/desktop/test_backend_api.py` 持续断言守护）。
+4. **文档同步义务**：新增功能、快捷键或设置项后，须同步更新 `docs/ROADMAP_AND_STATUS.md`、对应教程以及前端内置的 `GuideHubSheet.tsx` / `tourSteps.ts`。

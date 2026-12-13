@@ -1,13 +1,12 @@
 """Google Gemini Native Image Generation Engine (Interactions REST API).
 
-Supports:
-- `gemini-nano-banana-2.1` (default balanced workhorse)
-- `gemini-3-pro-image` (high-precision architectural detailing & text rendering)
+Supports all official December 2026 Nano Banana models:
+- `gemini-nano-banana-3` (Flagship: 1K-8K, hard mask inpaint, upscale, transparent RGBA, layered SVG, layer decomposition, search grounding)
+- `gemini-nano-banana-2.1` (Balanced workhorse: 1K-4K, multi-turn & search grounding)
+- `gemini-3-pro-image` (Nano Banana Pro: 1K-4K, high-precision architectural detailing & text rendering)
+- `gemini-3.1-flash-lite-image` (Nano Banana 2 Lite: fast 1K draft)
 
-Modes:
-- `gis_guided`: Locks road redlines, block footprints, and massing hierarchy using a GIS white-model/depth/canny diagram.
-- `photo_guided`: Renovates an uploaded streetview or site photograph while preserving perspective.
-- `text_only`: Pure text-to-image urban design concept generation (bilingual Chinese/English).
+Backward-compatible with existing Stage 15 callers (`gis_guided`, `photo_guided`, `text_only`).
 """
 
 from __future__ import annotations
@@ -16,6 +15,7 @@ import base64
 from dataclasses import dataclass, field
 from io import BytesIO
 import logging
+import math
 import os
 from pathlib import Path
 import time
@@ -31,29 +31,110 @@ logger = logging.getLogger("ultimateDESIGN.engines.gemini_image")
 
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
 DEFAULT_GEMINI_IMAGE_MODEL = "gemini-nano-banana-2.1"
+STUDIO_DEFAULT_IMAGE_MODEL = "gemini-nano-banana-3"
 API_REVISION_HEADER = "2026-05-20"
+USD_TO_CNY_REF = 7.25
 
-GEMINI_IMAGE_MODELS: tuple[dict[str, str], ...] = (
+GEMINI_IMAGE_MODELS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "gemini-nano-banana-3",
+        "label": "Nano Banana 3 · 旗舰全能（1K–8K / 蒙版重绘 / 透明通道 / 超分 / SVG / 拆层）",
+        "short_label": "Nano Banana 3",
+        "tier": "flagship",
+        "resolutions": ("1K", "2K", "4K", "8K"),
+        "max_refs": 14,
+        "thinking_levels": ("minimal", "medium", "high"),
+        "default_thinking": "medium",
+        "capabilities": (
+            "generate",
+            "inpaint",
+            "transparent",
+            "segment",
+            "upscale",
+            "svg_layering",
+            "layer_decompose",
+            "search_grounding",
+        ),
+        "pricing_usd": {"1K": 0.0336, "2K": 0.0504, "4K": 0.1130, "8K": 0.3402},
+        "tokens": {"1K": 1120, "2K": 1680, "4K": 3780, "8K": 11340},
+        "supports_search_grounding": True,
+    },
     {
         "id": "gemini-nano-banana-2.1",
-        "label": "标准主力 · Gemini Nano Banana 2.1（推荐，速度快且宽幅无拼缝）",
-        "short_label": "Gemini Nano Banana 2.1",
+        "label": "Nano Banana 2.1 · 标准主力（1K–4K / 多轮对话 / 稳定高速）",
+        "short_label": "Nano Banana 2.1",
         "tier": "balanced",
+        "resolutions": ("1K", "2K", "4K"),
+        "max_refs": 14,
+        "thinking_levels": ("minimal", "medium", "high"),
+        "default_thinking": "medium",
+        "capabilities": ("generate", "search_grounding"),
+        "pricing_usd": {"1K": 0.0336, "2K": 0.0504, "4K": 0.1130},
+        "tokens": {"1K": 1120, "2K": 1680, "4K": 3780},
+        "supports_search_grounding": True,
     },
     {
         "id": "gemini-3-pro-image",
-        "label": "终期精绘 · Gemini 3 Pro Image（复杂立面细节与中文字牌最强，1K/2K 同价）",
-        "short_label": "Gemini 3 Pro Image",
+        "label": "Nano Banana Pro · 推理精绘（1K–4K / 复杂立面与文字排版）",
+        "short_label": "Nano Banana Pro",
         "tier": "pro",
+        "resolutions": ("1K", "2K", "4K"),
+        "max_refs": 14,
+        "thinking_levels": (),
+        "default_thinking": "",
+        "capabilities": ("generate", "search_grounding"),
+        "pricing_usd": {"1K": 0.1340, "2K": 0.1340, "4K": 0.2400},
+        "tokens": {"1K": 1120, "2K": 1120, "4K": 2000},
+        "supports_search_grounding": True,
+    },
+    {
+        "id": "gemini-3.1-flash-lite-image",
+        "label": "Nano Banana 2 Lite · 极速 1K（低延迟快速草图）",
+        "short_label": "Nano Banana 2 Lite",
+        "tier": "lite",
+        "resolutions": ("1K",),
+        "max_refs": 14,
+        "thinking_levels": ("minimal", "high"),
+        "default_thinking": "minimal",
+        "capabilities": ("generate",),
+        "pricing_usd": {"1K": 0.0336},
+        "tokens": {"1K": 1120},
+        "supports_search_grounding": False,
     },
 )
 
-SUPPORTED_ASPECT_RATIOS = {"16:9", "4:3", "1:1", "3:4", "9:16"}
-SUPPORTED_IMAGE_SIZES = {"1K", "2K"}
+SUPPORTED_ASPECT_RATIOS_ORDERED: tuple[str, ...] = (
+    "16:9",
+    "4:3",
+    "3:2",
+    "5:4",
+    "1:1",
+    "4:5",
+    "2:3",
+    "3:4",
+    "9:16",
+    "21:9",
+    "4:1",
+    "1:4",
+    "8:1",
+    "1:8",
+)
+SUPPORTED_ASPECT_RATIOS = set(SUPPORTED_ASPECT_RATIOS_ORDERED)
+SUPPORTED_IMAGE_SIZES = {"1K", "2K", "4K", "8K"}
+SUPPORTED_STUDIO_MODES = {
+    "generate",
+    "inpaint",
+    "transparent",
+    "segment",
+    "upscale",
+    "svg_layering",
+    "layer_decompose",
+}
+SUPPORTED_BACKGROUNDS = {"auto", "opaque", "transparent"}
+SUPPORTED_THINKING_LEVELS = {"minimal", "medium", "high"}
 
 _DEPRECATED_MODEL_PREFIXES = (
-    "gemini-3.1-flash-lite-image",
-    "gemini-3.1-flash-image",
+    "gemini-3.1-flash-image-",
     "gemini-2.5-",
     "gemini-2.0-",
     "gemini-1.5-",
@@ -82,6 +163,11 @@ class GeminiImageResult:
     latency_ms: int = 0
     notes: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+    extra_images: list[Image.Image] = field(default_factory=list)
+    svg_content: str = ""
+    has_alpha: bool = False
+    search_suggestions_html: str = ""
+    citations: list[dict[str, str]] = field(default_factory=list)
 
 
 def resolve_gemini_image_model(model: str | None) -> str:
@@ -95,13 +181,70 @@ def resolve_gemini_image_model(model: str | None) -> str:
     return raw
 
 
+def get_gemini_model_spec(model: str | None) -> dict[str, Any]:
+    """Return the structured registry entry for `model`, falling back to Nano Banana 2.1."""
+    resolved = resolve_gemini_image_model(model)
+    for item in GEMINI_IMAGE_MODELS:
+        if item["id"] == resolved:
+            return item
+    return GEMINI_IMAGE_MODELS[1]
+
+
 def get_gemini_model_short_label(model: str | None) -> str:
     """Return concise UI display label for a Gemini image model."""
     resolved = resolve_gemini_image_model(model)
     for item in GEMINI_IMAGE_MODELS:
         if item["id"] == resolved:
-            return item["short_label"]
+            return str(item["short_label"])
     return resolved
+
+
+def estimate_gemini_image_cost(
+    model: str | None,
+    image_size: str = "1K",
+    *,
+    mode: str = "generate",
+    expected_layers: int = 1,
+    search_grounding: bool = False,
+) -> dict[str, Any]:
+    """Return official December 2026 standard USD & reference CNY pricing estimate."""
+    spec = get_gemini_model_spec(model)
+    resolutions = tuple(spec.get("resolutions") or ("1K",))
+    norm_size = (image_size or "1K").upper()
+    if norm_size not in resolutions:
+        norm_size = resolutions[-1] if norm_size in SUPPORTED_IMAGE_SIZES else resolutions[0]
+
+    pricing_map: dict[str, float] = spec.get("pricing_usd") or {"1K": 0.0336}
+    tokens_map: dict[str, int] = spec.get("tokens") or {"1K": 1120}
+
+    unit_usd = float(pricing_map.get(norm_size, pricing_map.get("1K", 0.0336)))
+    unit_tokens = int(tokens_map.get(norm_size, tokens_map.get("1K", 1120)))
+    multiplier = max(1, min(6, int(expected_layers))) if mode == "layer_decompose" else 1
+    total_usd = round(unit_usd * multiplier, 4)
+    total_cny = round(total_usd * USD_TO_CNY_REF, 2)
+    batch_usd = round(total_usd * 0.5, 4)
+    batch_cny = round(batch_usd * USD_TO_CNY_REF, 2)
+
+    notes: list[str] = []
+    if mode == "layer_decompose":
+        notes.append(f"约 {multiplier} 层，按实际返回图层数计费")
+    elif mode == "svg_layering":
+        notes.append("含 SVG 代码与预览图")
+    if search_grounding and spec.get("supports_search_grounding"):
+        notes.append("搜索接地月免 5000 次，超出 $14/千次")
+
+    return {
+        "model": spec["id"],
+        "image_size": norm_size,
+        "mode": mode,
+        "tokens": unit_tokens * multiplier,
+        "usd": total_usd,
+        "cny_ref": total_cny,
+        "batch_usd": batch_usd,
+        "batch_cny_ref": batch_cny,
+        "unit_label": f"{norm_size} · 约 ${total_usd:.4f} (¥{total_cny:.2f})",
+        "note": "；".join(notes),
+    }
 
 
 def normalize_gemini_root_url(base_url: str | None) -> str:
@@ -144,25 +287,31 @@ def is_gemini_image_configured() -> bool:
     return bool(get_configured_gemini_api_key())
 
 
-def _encode_reference_image(
+def _load_pil_image(source: Path | str | Image.Image | bytes) -> Image.Image:
+    if isinstance(source, Image.Image):
+        return source.copy()
+    if isinstance(source, (bytes, bytearray)):
+        with Image.open(BytesIO(source)) as opened:
+            return opened.copy()
+    p = Path(source)
+    if not p.exists():
+        raise GeminiImageError(f"参考底图文件不存在：{p}", code="missing_reference")
+    with Image.open(p) as opened:
+        return opened.copy()
+
+
+def _encode_reference_image_with_size(
     source: Path | str | Image.Image | bytes,
     *,
     max_dim_limit: int = 2048,
     max_bytes_soft: int = 2_400_000,
-) -> tuple[str, str]:
-    """Load, validate, cap max dimension, and return `(base64_str, mime_type)`."""
-    if isinstance(source, Image.Image):
-        img = source.copy()
-    elif isinstance(source, (bytes, bytearray)):
-        img = Image.open(BytesIO(source))
-    else:
-        p = Path(source)
-        if not p.exists():
-            raise GeminiImageError(f"参考底图文件不存在：{p}", code="missing_reference")
-        with Image.open(p) as opened:
-            img = opened.copy()
+    preserve_alpha: bool = False,
+) -> tuple[str, str, int, int]:
+    """Load, validate, optionally resize, and return `(base64_str, mime_type, width, height)`."""
+    img = _load_pil_image(source)
+    has_alpha = preserve_alpha and (img.mode in ("RGBA", "LA") or "transparency" in img.info)
+    img = img.convert("RGBA" if has_alpha else "RGB")
 
-    img = img.convert("RGB")
     max_dim = max(img.size)
     if max_dim > max_dim_limit:
         scale = float(max_dim_limit) / float(max_dim)
@@ -173,12 +322,54 @@ def _encode_reference_image(
     img.save(buf, format="PNG")
     raw_bytes = buf.getvalue()
     mime_type = "image/png"
-    if len(raw_bytes) > max_bytes_soft:
+    if not has_alpha and len(raw_bytes) > max_bytes_soft:
         jpg_buf = BytesIO()
-        img.save(jpg_buf, format="JPEG", quality=90, optimize=True)
+        img.convert("RGB").save(jpg_buf, format="JPEG", quality=90, optimize=True)
         raw_bytes = jpg_buf.getvalue()
         mime_type = "image/jpeg"
-    return base64.b64encode(raw_bytes).decode("ascii"), mime_type
+    return base64.b64encode(raw_bytes).decode("ascii"), mime_type, img.width, img.height
+
+
+def _encode_reference_image(
+    source: Path | str | Image.Image | bytes,
+    *,
+    max_dim_limit: int = 2048,
+    max_bytes_soft: int = 2_400_000,
+) -> tuple[str, str]:
+    """Load, validate, cap max dimension, and return `(base64_str, mime_type)`."""
+    b64_data, mime_type, _, _ = _encode_reference_image_with_size(
+        source,
+        max_dim_limit=max_dim_limit,
+        max_bytes_soft=max_bytes_soft,
+        preserve_alpha=False,
+    )
+    return b64_data, mime_type
+
+
+def _encode_binary_mask(
+    source: Path | str | Image.Image | bytes,
+    target_size: tuple[int, int],
+) -> tuple[str, str]:
+    """Align mask image to `target_size` and binarize to crisp white(255=edit)/black(0=keep) PNG."""
+    mask_img = _load_pil_image(source)
+    if mask_img.size != target_size:
+        mask_img = mask_img.resize(target_size, Image.Resampling.NEAREST)
+    if mask_img.mode in ("RGBA", "LA"):
+        alpha = mask_img.getchannel("A")
+        luma = mask_img.convert("L")
+        # Support either white-on-black opaque masks or painted strokes on transparent canvas
+        alpha_extrema = alpha.getextrema()
+        if alpha_extrema[0] < 250:
+            gray = alpha
+        else:
+            gray = luma
+    else:
+        gray = mask_img.convert("L")
+
+    binary = gray.point(lambda px: 255 if px >= 128 else 0, mode="L").convert("RGB")
+    buf = BytesIO()
+    binary.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii"), "image/png"
 
 
 def _build_urban_planning_prompt(
@@ -223,41 +414,120 @@ def _build_urban_planning_prompt(
     )
 
 
-def _extract_image_and_notes(resp_json: dict[str, Any]) -> tuple[bytes | None, str]:
-    """Extract base64-decoded image bytes and optional model notes from Interactions API JSON."""
+def _strip_data_url(raw_b64: str) -> str:
+    if "," in raw_b64 and raw_b64.lstrip().startswith("data:"):
+        return raw_b64.split(",", 1)[1]
+    return raw_b64
+
+
+def _looks_like_svg_text(txt: str) -> bool:
+    head = txt[:256].lower()
+    return "<svg" in head and "</svg>" in txt.lower()
+
+
+def _looks_like_svg_bytes(raw: bytes) -> bool:
+    head = raw.lstrip()[:256].lower()
+    return b"<svg" in head and b"</svg>" in raw.lower()
+
+
+def _extract_outputs_from_response(
+    resp_json: dict[str, Any],
+) -> tuple[list[bytes], str, str, str, list[dict[str, str]]]:
+    """Extract all raster images, optional SVG markup, text notes, and Google Search grounding metadata."""
     notes: list[str] = []
-    image_b64: str | None = None
+    images: list[bytes] = []
+    svg_content = ""
+    search_suggestions_html = ""
+    citations: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+
+    def _collect_search_meta(obj: Any) -> None:
+        nonlocal search_suggestions_html
+        if not isinstance(obj, dict):
+            return
+        for key in ("rendered_content", "renderedContent", "search_suggestions", "searchSuggestions"):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip() and not search_suggestions_html:
+                search_suggestions_html = val.strip()
+            elif isinstance(val, dict):
+                _collect_search_meta(val)
+        entry = obj.get("search_entry_point") or obj.get("searchEntryPoint")
+        if isinstance(entry, dict):
+            _collect_search_meta(entry)
+        for list_key in ("results", "grounding_chunks", "groundingChunks", "sources"):
+            items = obj.get(list_key)
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    web = item.get("web") if isinstance(item.get("web"), dict) else item
+                    url = str(web.get("url") or web.get("uri") or "").strip()
+                    title = str(web.get("title") or web.get("domain") or url).strip()
+                    if url and url.lower().startswith(("http://", "https://")) and url not in seen_urls:
+                        seen_urls.add(url)
+                        citations.append({"title": title, "url": url})
 
     steps = resp_json.get("steps")
     if isinstance(steps, list):
         for step in steps:
-            if not isinstance(step, dict) or step.get("type") != "model_output":
+            if not isinstance(step, dict):
                 continue
+            step_type = step.get("type")
             content = step.get("content")
-            if not isinstance(content, list):
+            if step_type in ("google_search_result", "tool_result"):
+                _collect_search_meta(step)
+                if isinstance(content, list):
+                    for block in content:
+                        _collect_search_meta(block)
+                continue
+            if step_type != "model_output" or not isinstance(content, list):
                 continue
             for block in content:
                 if not isinstance(block, dict):
                     continue
-                b_type = block.get("type")
+                b_type = str(block.get("type") or "")
+                mime = str(block.get("mime_type") or "").lower()
                 if b_type == "text" and block.get("text"):
-                    notes.append(str(block["text"]).strip())
+                    txt = str(block["text"]).strip()
+                    if _looks_like_svg_text(txt) and not svg_content:
+                        svg_content = txt
+                    else:
+                        notes.append(txt)
+                elif b_type == "google_search_result":
+                    _collect_search_meta(block)
                 elif b_type == "image" and block.get("data"):
-                    image_b64 = str(block["data"])
+                    raw_b64 = _strip_data_url(str(block["data"]))
+                    decoded = base64.b64decode(raw_b64)
+                    if mime == "image/svg+xml" or _looks_like_svg_bytes(decoded):
+                        if not svg_content:
+                            svg_content = decoded.decode("utf-8", errors="replace")
+                    else:
+                        images.append(decoded)
+                elif mime == "image/svg+xml" and block.get("data") and not svg_content:
+                    decoded = base64.b64decode(_strip_data_url(str(block["data"])))
+                    svg_content = decoded.decode("utf-8", errors="replace")
 
-    if not image_b64:
+    if not images:
         out_img = resp_json.get("output_image")
         if isinstance(out_img, dict) and out_img.get("data"):
-            image_b64 = str(out_img["data"])
+            raw_b64 = _strip_data_url(str(out_img["data"]))
+            decoded = base64.b64decode(raw_b64)
+            mime = str(out_img.get("mime_type") or "").lower()
+            if mime == "image/svg+xml" or _looks_like_svg_bytes(decoded):
+                if not svg_content:
+                    svg_content = decoded.decode("utf-8", errors="replace")
+            else:
+                images.append(decoded)
 
-    if not image_b64:
-        return None, "\n".join(notes).strip()
+    _collect_search_meta(resp_json.get("grounding_metadata") or resp_json.get("groundingMetadata"))
 
-    # Strip optional data URL prefix if returned by custom gateways
-    if "," in image_b64 and image_b64.lstrip().startswith("data:image"):
-        image_b64 = image_b64.split(",", 1)[1]
+    return images, svg_content, "\n".join(notes).strip(), search_suggestions_html, citations
 
-    return base64.b64decode(image_b64), "\n".join(notes).strip()
+
+def _extract_image_and_notes(resp_json: dict[str, Any]) -> tuple[bytes | None, str]:
+    """Backward-compatible single-image extractor."""
+    images, _, notes, _, _ = _extract_outputs_from_response(resp_json)
+    return (images[-1] if images else None), notes
 
 
 def _extract_api_error_detail(resp: requests.Response) -> str:
@@ -274,6 +544,16 @@ def _extract_api_error_detail(resp: requests.Response) -> str:
     return (resp.text or "").strip()[:240]
 
 
+def _decode_pil_output(img_bytes: bytes, *, preserve_alpha: bool) -> tuple[Image.Image, bool]:
+    with Image.open(BytesIO(img_bytes)) as decoded:
+        has_alpha = decoded.mode in ("RGBA", "LA") or "transparency" in decoded.info
+        if preserve_alpha and has_alpha:
+            return decoded.convert("RGBA").copy(), True
+        if has_alpha:
+            return decoded.convert("RGBA").copy(), True
+        return decoded.convert("RGB").copy(), False
+
+
 class GeminiImageEngine:
     """Client for Google Gemini native image generation via Interactions REST API."""
 
@@ -282,7 +562,7 @@ class GeminiImageEngine:
         api_key: str | None = None,
         base_url: str | None = None,
         model: str | None = None,
-        timeout: float = 95.0,
+        timeout: float = 180.0,
     ) -> None:
         self.api_key = (api_key if api_key is not None else get_configured_gemini_api_key()).strip()
         raw_base = (
@@ -312,16 +592,49 @@ class GeminiImageEngine:
         verbatim_prompt: bool = False,
         strict_reference: bool = True,
         refine_mode: bool = False,
+        studio_mode: str = "generate",
+        mask_image: Path | str | Image.Image | bytes | None = None,
+        background: str | None = None,
+        thinking_level: str | None = None,
+        enable_search_grounding: bool = False,
+        layer_count: int | None = None,
+        preserve_alpha: bool = False,
     ) -> GeminiImageResult:
-        """Generate or edit an image via Gemini Interactions API (supports up to 4 reference images)."""
+        """Generate, edit, inpaint, upscale, segment, decompose, or synthesize SVG via Interactions API."""
         if not self.api_key:
             raise GeminiImageError(
                 "尚未配置 Google Gemini API Key，请在右上角「系统设置」中填入密钥后重试。",
                 code="missing_api_key",
             )
 
+        spec = get_gemini_model_spec(self.model)
+        capabilities = set(spec.get("capabilities") or ("generate",))
+        supported_res = tuple(spec.get("resolutions") or ("1K", "2K"))
+        supported_thinking = set(spec.get("thinking_levels") or ())
+        max_refs = int(spec.get("max_refs") or 14)
+
+        norm_studio_mode = studio_mode if studio_mode in SUPPORTED_STUDIO_MODES else "generate"
+        if norm_studio_mode != "generate" and norm_studio_mode not in capabilities:
+            raise GeminiImageError(
+                f"当前模型 {spec['short_label']} 不支持「{norm_studio_mode}」模式，请切换至 Nano Banana 3。",
+                status_code=422,
+                code="unsupported_capability",
+            )
+
         safe_aspect = aspect_ratio if aspect_ratio in SUPPORTED_ASPECT_RATIOS else "16:9"
-        safe_size = image_size.upper() if image_size and image_size.upper() in SUPPORTED_IMAGE_SIZES else "1K"
+        requested_size = (image_size or "1K").upper()
+        if requested_size not in SUPPORTED_IMAGE_SIZES:
+            requested_size = "1K"
+        if requested_size not in supported_res:
+            if norm_studio_mode == "upscale":
+                raise GeminiImageError(
+                    f"模型 {spec['short_label']} 不支持 {requested_size} 分辨率。",
+                    status_code=422,
+                    code="unsupported_resolution",
+                )
+            safe_size = supported_res[-1]
+        else:
+            safe_size = requested_size
 
         all_refs: list[Path | str | Image.Image | bytes] = []
         seen_paths: set[str] = set()
@@ -334,50 +647,192 @@ class GeminiImageEngine:
                     continue
                 seen_paths.add(norm)
             all_refs.append(item)
-            if len(all_refs) >= 4:
+            if len(all_refs) >= max_refs:
                 break
 
-        has_ref = bool(all_refs) and (generation_mode != "text_only" or refine_mode)
-
-        final_text = _build_urban_planning_prompt(
-            prompt,
-            generation_mode,
-            has_ref,
-            verbatim_prompt=verbatim_prompt,
-            strict_reference=strict_reference,
-            refine_mode=refine_mode,
-        )
-        input_blocks: list[dict[str, Any]] = [{"type": "text", "text": final_text}]
-
-        if has_ref:
-            per_dim = 2048 if len(all_refs) == 1 else (1536 if len(all_refs) == 2 else 1280)
-            per_bytes = 2_400_000 if len(all_refs) == 1 else max(900_000, 4_200_000 // len(all_refs))
-            for ref_item in all_refs:
-                b64_data, mime_type = _encode_reference_image(
-                    ref_item,
-                    max_dim_limit=per_dim,
-                    max_bytes_soft=per_bytes,
-                )
-                input_blocks.append(
-                    {
-                        "type": "image",
-                        "mime_type": mime_type,
-                        "data": b64_data,
-                    }
-                )
-
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "input": input_blocks,
-            "response_format": {
-                "type": "image",
-                "mime_type": "image/png",
-                "aspect_ratio": safe_aspect,
-                "image_size": safe_size,
-            },
+        input_blocks: list[dict[str, Any]] = []
+        response_format: dict[str, Any] = {
+            "type": "image",
+            "mime_type": "image/png",
         }
-        if previous_interaction_id:
-            payload["previous_interaction_id"] = previous_interaction_id
+        generation_config: dict[str, Any] = {}
+        payload: dict[str, Any] = {"model": self.model}
+        req_timeout = self.timeout
+        want_alpha = preserve_alpha
+
+        if norm_studio_mode == "upscale":
+            if not all_refs:
+                raise GeminiImageError("无损超分必须提供一张待放大的原图。", status_code=422, code="missing_reference")
+            if safe_size == "1K":
+                safe_size = "2K"
+            src_img = _load_pil_image(all_refs[0])
+            if safe_size == "8K":
+                patches = math.ceil(src_img.width / 32) * math.ceil(src_img.height / 32)
+                if patches < 1900:
+                    raise GeminiImageError(
+                        f"8K 超分要求原图达到 2K 及以上分辨率（当前 {src_img.width}×{src_img.height}），请先超分至 2K 再升 8K。",
+                        status_code=422,
+                        code="upscale_input_too_small",
+                    )
+            b64_data, mime_type, _, _ = _encode_reference_image_with_size(
+                src_img,
+                max_dim_limit=4096,
+                max_bytes_soft=8_000_000,
+                preserve_alpha=True,
+            )
+            # Official rule: image-only input (no text), omit aspect_ratio
+            input_blocks = [{"type": "image", "mime_type": mime_type, "data": b64_data}]
+            response_format["image_size"] = safe_size
+            generation_config["image_config"] = {"task": "upscale"}
+            req_timeout = max(req_timeout, 300.0)
+            want_alpha = True
+
+        elif norm_studio_mode == "inpaint":
+            if not all_refs:
+                raise GeminiImageError("局部蒙版重绘必须提供原图。", status_code=422, code="missing_reference")
+            if mask_image is None:
+                raise GeminiImageError("局部蒙版重绘必须提供涂抹蒙版。", status_code=422, code="missing_mask")
+            base_b64, base_mime, base_w, base_h = _encode_reference_image_with_size(
+                all_refs[0],
+                max_dim_limit=2048,
+                max_bytes_soft=3_200_000,
+                preserve_alpha=False,
+            )
+            mask_b64, mask_mime = _encode_binary_mask(mask_image, (base_w, base_h))
+            input_blocks.append(
+                {
+                    "type": "image",
+                    "mime_type": base_mime,
+                    "data": base_b64,
+                    "annotations": [{"type": "image_metadata", "reference_type": "base_image"}],
+                }
+            )
+            input_blocks.append(
+                {
+                    "type": "image",
+                    "mime_type": mask_mime,
+                    "data": mask_b64,
+                    "annotations": [{"type": "image_metadata", "reference_type": "mask"}],
+                }
+            )
+            for extra_ref in all_refs[1:]:
+                r_b64, r_mime, _, _ = _encode_reference_image_with_size(
+                    extra_ref,
+                    max_dim_limit=1280,
+                    max_bytes_soft=1_200_000,
+                )
+                input_blocks.append({"type": "image", "mime_type": r_mime, "data": r_b64})
+            clean_text = (prompt or "").strip() or "Edit only the masked region cleanly."
+            input_blocks.append({"type": "text", "text": clean_text})
+            payload["response_modalities"] = ["text", "image"]
+            response_format["aspect_ratio"] = safe_aspect
+            response_format["image_size"] = safe_size
+            if previous_interaction_id:
+                payload["previous_interaction_id"] = previous_interaction_id
+            req_timeout = max(req_timeout, 300.0)
+
+        elif norm_studio_mode == "svg_layering":
+            clean_text = (prompt or "").strip()
+            if not clean_text:
+                raise GeminiImageError("矢量 SVG 生成需要输入画面描述。", status_code=422, code="missing_prompt")
+            input_blocks.append({"type": "text", "text": clean_text})
+            for ref_item in all_refs[:4]:
+                r_b64, r_mime, _, _ = _encode_reference_image_with_size(ref_item, max_dim_limit=1536, max_bytes_soft=1_500_000)
+                input_blocks.append({"type": "image", "mime_type": r_mime, "data": r_b64})
+            # Official rule: single-turn only (no previous_interaction_id) and no tools
+            payload["response_modalities"] = ["text", "image"]
+            response_format["aspect_ratio"] = safe_aspect
+            response_format["image_size"] = safe_size if safe_size in ("1K", "2K") else "1K"
+            generation_config["image_config"] = {"task": "svg_layering"}
+            req_timeout = max(req_timeout, 300.0)
+
+        elif norm_studio_mode == "layer_decompose":
+            clean_text = (prompt or "").strip()
+            count = max(3, min(6, int(layer_count or 4)))
+            if all_refs and not clean_text:
+                clean_text = f"Decompose this image into {count} distinct registered RGBA layers (background layer first, then foreground elements)."
+            elif not clean_text:
+                raise GeminiImageError("拆层生成需要输入画面描述或参考图。", status_code=422, code="missing_prompt")
+            elif str(count) not in clean_text and "layer" not in clean_text.lower() and "层" not in clean_text:
+                clean_text = f"{clean_text}\nDecompose output into {count} registered layers (opaque background first, transparent RGBA foreground layers on top)."
+            input_blocks.append({"type": "text", "text": clean_text})
+            for ref_item in all_refs[:6]:
+                r_b64, r_mime, _, _ = _encode_reference_image_with_size(ref_item, max_dim_limit=1536, max_bytes_soft=1_600_000)
+                input_blocks.append({"type": "image", "mime_type": r_mime, "data": r_b64})
+            # Official rule: background MUST be auto/omitted (never transparent) & thinking_level=high
+            response_format["aspect_ratio"] = safe_aspect
+            response_format["image_size"] = safe_size
+            response_format["background"] = "auto"
+            generation_config["thinking_level"] = "high"
+            if previous_interaction_id:
+                payload["previous_interaction_id"] = previous_interaction_id
+            req_timeout = max(req_timeout, 300.0)
+            want_alpha = True
+
+        else:
+            has_ref = bool(all_refs) and (generation_mode != "text_only" or refine_mode or norm_studio_mode in ("transparent", "segment"))
+            final_text = _build_urban_planning_prompt(
+                prompt,
+                generation_mode,
+                has_ref,
+                verbatim_prompt=verbatim_prompt or norm_studio_mode in ("transparent", "segment"),
+                strict_reference=strict_reference,
+                refine_mode=refine_mode,
+            )
+            input_blocks.append({"type": "text", "text": final_text})
+
+            if has_ref:
+                n_refs = len(all_refs)
+                per_dim = 2048 if n_refs == 1 else (1536 if n_refs <= 2 else (1280 if n_refs <= 5 else 1024))
+                per_bytes = 2_400_000 if n_refs == 1 else max(500_000, 5_600_000 // n_refs)
+                for ref_item in all_refs:
+                    b64_data, mime_type = _encode_reference_image(
+                        ref_item,
+                        max_dim_limit=per_dim,
+                        max_bytes_soft=per_bytes,
+                    )
+                    input_blocks.append({"type": "image", "mime_type": mime_type, "data": b64_data})
+
+            response_format["aspect_ratio"] = safe_aspect
+            response_format["image_size"] = safe_size
+
+            eff_bg = background if background in SUPPORTED_BACKGROUNDS else None
+            if norm_studio_mode in ("transparent", "segment"):
+                eff_bg = "transparent"
+            if eff_bg and "transparent" in capabilities:
+                response_format["background"] = eff_bg
+                if eff_bg == "transparent":
+                    response_format["mime_type"] = "image/png"
+                    want_alpha = True
+            if norm_studio_mode in ("transparent", "segment") or eff_bg == "transparent":
+                req_timeout = max(req_timeout, 240.0)
+            if previous_interaction_id:
+                payload["previous_interaction_id"] = previous_interaction_id
+
+        # Thinking level (when supported and not already locked by layer_decompose)
+        if (
+            thinking_level in SUPPORTED_THINKING_LEVELS
+            and thinking_level in supported_thinking
+            and "thinking_level" not in generation_config
+            and norm_studio_mode != "upscale"
+        ):
+            generation_config["thinking_level"] = thinking_level
+
+        # Google Search Grounding (never with svg_layering or upscale)
+        if (
+            enable_search_grounding
+            and spec.get("supports_search_grounding")
+            and norm_studio_mode not in ("svg_layering", "upscale")
+        ):
+            payload["tools"] = [{"type": "google_search", "search_types": ["web_search", "image_search"]}]
+
+        payload["input"] = input_blocks
+        payload["response_format"] = response_format
+        if generation_config:
+            payload["generation_config"] = generation_config
+
+        if safe_size in ("2K", "4K", "8K"):
+            req_timeout = max(req_timeout, 240.0)
 
         endpoint = normalize_gemini_interactions_url(self.base_url)
         headers = {
@@ -389,7 +844,7 @@ class GeminiImageEngine:
 
         t0 = time.perf_counter()
         try:
-            resp = requests.post(endpoint, headers=headers, json=payload, timeout=self.timeout)
+            resp = requests.post(endpoint, headers=headers, json=payload, timeout=req_timeout)
         except requests.Timeout as exc:
             raise GeminiImageError(
                 "连接 Gemini 生图服务超时，请检查网络代理或自定义网关地址是否可达。",
@@ -420,7 +875,7 @@ class GeminiImageEngine:
         if resp.status_code == 429:
             detail = _extract_api_error_detail(resp)
             raise GeminiImageError(
-                f"Gemini 生图请求过于频繁或免费配额已达上限（HTTP 429）：{detail or '请稍后再试'}",
+                f"Gemini 生图请求过于频繁或配额已达上限（HTTP 429）：{detail or '请稍后再试'}",
                 status_code=429,
                 code="rate_limit",
             )
@@ -437,48 +892,86 @@ class GeminiImageEngine:
         except Exception as exc:
             raise GeminiImageError("Gemini 接口返回了非 JSON 响应，请检查自定义 Base URL 是否正确。", code="bad_json") from exc
 
-        img_bytes, notes = _extract_image_and_notes(resp_json)
-        if not img_bytes:
-            hint = f"（模型说明：{notes[:120]}）" if notes else ""
-            raise GeminiImageError(
-                f"Gemini 本次响应未包含图像数据，请尝试换用更具体的规划场景描述{hint}。",
-                code="empty_image",
-            )
+        raw_images, svg_content, notes, search_html, citations = _extract_outputs_from_response(resp_json)
 
-        try:
-            with Image.open(BytesIO(img_bytes)) as decoded:
-                pil_img = decoded.convert("RGB").copy()
-        except Exception as exc:
-            raise GeminiImageError(f"解析 Gemini 生成图像失败：{exc}", code="decode_error") from exc
+        decoded_images: list[Image.Image] = []
+        any_alpha = False
+        for raw_bytes in raw_images:
+            try:
+                pil_im, im_alpha = _decode_pil_output(raw_bytes, preserve_alpha=want_alpha)
+                decoded_images.append(pil_im)
+                any_alpha = any_alpha or im_alpha
+            except Exception as exc:
+                raise GeminiImageError(f"解析 Gemini 生成图像失败：{exc}", code="decode_error") from exc
+
+        if not decoded_images:
+            if svg_content:
+                # Edge case: SVG returned without raster preview
+                decoded_images.append(Image.new("RGBA", (1024, 576), (245, 245, 247, 255)))
+            else:
+                hint = f"（模型说明：{notes[:120]}）" if notes else ""
+                raise GeminiImageError(
+                    f"Gemini 本次响应未包含图像数据，请尝试补充更具体的画面描述{hint}。",
+                    code="empty_image",
+                )
+
+        if norm_studio_mode == "layer_decompose":
+            primary_img = decoded_images[0]
+            extra_imgs = decoded_images[1:]
+        else:
+            primary_img = decoded_images[-1]
+            extra_imgs = decoded_images[:-1]
 
         interaction_id = str(resp_json.get("id", "") or "")
         resp_headers = getattr(resp, "headers", None) or {}
         charged_yuan = str(resp_headers.get("X-UD-Charged-Yuan", "") or "").strip()
         balance_yuan = str(resp_headers.get("X-UD-Balance-Yuan", "") or "").strip()
+
+        eff_gen_mode = norm_studio_mode if norm_studio_mode != "generate" else (
+            generation_mode if (bool(all_refs) and (generation_mode != "text_only" or refine_mode)) else "text_only"
+        )
+        cost_est = estimate_gemini_image_cost(
+            self.model,
+            safe_size,
+            mode=norm_studio_mode,
+            expected_layers=len(decoded_images),
+            search_grounding=enable_search_grounding,
+        )
         meta_dict: dict[str, Any] = {
             "provider": "gemini",
             "model": self.model,
             "model_label": get_gemini_model_short_label(self.model),
             "interaction_id": interaction_id,
-            "generation_mode": generation_mode if has_ref else "text_only",
+            "generation_mode": eff_gen_mode,
+            "studio_mode": norm_studio_mode,
             "aspect_ratio": safe_aspect,
             "image_size": safe_size,
             "latency_ms": latency_ms,
+            "has_alpha": any_alpha,
+            "layer_count": len(decoded_images),
+            "has_svg": bool(svg_content),
+            "cost_estimate": cost_est,
         }
         if charged_yuan:
             meta_dict["charged_yuan"] = charged_yuan
         if balance_yuan:
             meta_dict["balance_yuan"] = balance_yuan
+
         return GeminiImageResult(
-            image=pil_img,
+            image=primary_img,
             model=self.model,
             interaction_id=interaction_id,
-            generation_mode=generation_mode if has_ref else "text_only",
+            generation_mode=eff_gen_mode,
             aspect_ratio=safe_aspect,
             image_size=safe_size,
             latency_ms=latency_ms,
             notes=notes,
             metadata=meta_dict,
+            extra_images=extra_imgs,
+            svg_content=svg_content,
+            has_alpha=any_alpha,
+            search_suggestions_html=search_html,
+            citations=citations,
         )
 
 
@@ -554,7 +1047,6 @@ def probe_gemini_image_connection(
                 "message": f"API Key 无效或未开通权限（HTTP {resp.status_code}）：{detail or '请检查密钥'}",
             }
         if resp.status_code == 404:
-            # Model ID might not have metadata route exposed on custom reverse proxies while /v1beta/interactions works
             return {
                 "status": "ok",
                 "ok": True,

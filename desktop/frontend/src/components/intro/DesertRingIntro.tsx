@@ -13,139 +13,61 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
+import { STUDIOS } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
 import type { StudioId, StudioRoute } from "../../types/api";
 import { PortalAudioEngine } from "./portalAudio";
 import {
   computeJourneyProgress,
   getAdjacentClips,
-  INTRO_PAGE_COUNT,
-  isTrackpadInertiaTail,
   planPageTransition,
+  resolveWheelAction,
   stepPageIndex,
+  type IntroDirection,
   type IntroPageIndex,
 } from "./portalMath";
 import { resolveIntroAssets } from "./portalMedia";
 
-interface StudioLinkItem {
-  id: StudioId;
-  icon: typeof MapPin;
-  name: string;
-  caption: string;
-}
-
-const INTRO_VALUE_FACETS = [
-  {
-    id: "sense",
-    icon: Compass,
-    title: "读透现状底板",
-    summary: "三维白模、空间句法与优先靶点，在同一画布上一目了然。",
-  },
-  {
-    id: "simulate",
-    icon: Sparkles,
-    title: "多方推演与 AI 生图",
-    summary: "联动协商策略、用地平衡与对话式效果图工坊，改方案立刻见效。",
-  },
-  {
-    id: "deliver",
-    icon: BookOpen,
-    title: "直出法定成果",
-    summary: "分期时序、九章设计导则、A3 图册与 CAD 图纸本地离线导出。",
-  },
-] as const;
-
-const ALL_STUDIOS: readonly StudioLinkItem[] = [
-  { id: "site", icon: MapPin, name: "基地建库", caption: "矢量路网与三维现状" },
-  { id: "diagnosis", icon: Compass, name: "空间诊断", caption: "空间句法与更新靶点" },
-  { id: "strategy", icon: Users, name: "博弈共识", caption: "多方协商与策略矩阵" },
-  { id: "masterplan", icon: Layers, name: "空间规划", caption: "总图联动与用地平衡" },
-  { id: "studio", icon: Sparkles, name: "地段生形", caption: "白模锁定与 AI 生图" },
-  { id: "delivery", icon: BookOpen, name: "导则交付", caption: "图册、CAD 与法定导则" },
-];
-
-const CHAPTER_NAV: ReadonlyArray<{ page: IntroPageIndex; label: string }> = [
-  { page: 0, label: "序幕" },
-  { page: 1, label: "诊断" },
-  { page: 2, label: "规划" },
-  { page: 3, label: "生图" },
-  { page: 4, label: "交付" },
-  { page: 5, label: "启程" },
-];
-
-interface SecondaryPageSpec {
-  page: 1 | 2 | 3 | 4;
-  eyebrow: string;
-  titleLine1: string;
-  titleLine2: string;
-  summary: string;
-  nextLabel: string;
-  /** True uses floating Apple Liquid Glass card (keeps framed arch/courtyard 100% veil-free). */
-  floatingCard: boolean;
-  studios: readonly StudioLinkItem[];
-}
-
-const SECONDARY_PAGES: Record<1 | 2 | 3 | 4, SecondaryPageSpec> = {
-  1: {
-    page: 1,
-    eyebrow: "01 · 读透场地",
-    titleLine1: "先看清现状，",
-    titleLine2: "再谈更新。",
-    summary:
-      "导入矢量路网、建筑白模与街景资料，借助空间句法与多维评分定位每一处优先更新靶点。",
-    nextLabel: "继续向下 · 穿过门廊",
-    floatingCard: true,
-    studios: [ALL_STUDIOS[0], ALL_STUDIOS[1]],
-  },
-  2: {
-    page: 2,
-    eyebrow: "02 · 达成共识",
-    titleLine1: "多方诉求同屏，",
-    titleLine2: "规划自然立得住。",
-    summary:
-      "围绕目标地块模拟居民、开发与管理方博弈，联动调校空间结构、用地平衡与四大城市系统。",
-    nextLabel: "继续向下 · 飞越中庭",
-    floatingCard: true,
-    studios: [ALL_STUDIOS[2], ALL_STUDIOS[3]],
-  },
-  3: {
-    page: 3,
-    eyebrow: "03 · 地段生形",
-    titleLine1: "锁定真实基底，",
-    titleLine2: "对话生出效果图。",
-    summary:
-      "直接读取三维白模视角，像网页聊天一样描述改造想法，即时生成高清效果图并卷帘对比前后变化。",
-    nextLabel: "继续向下 · 俯瞰滨水片区",
-    floatingCard: false,
-    studios: [ALL_STUDIOS[4]],
-  },
-  4: {
-    page: 4,
-    eyebrow: "04 · 导则与交付",
-    titleLine1: "从分期到图纸，",
-    titleLine2: "一键落成法定成果。",
-    summary:
-      "自动串联分期甘特图、九章法定设计导则与公众听证记录，本地离线导出 A3 汇报图册、CAD 与 Word 文本。",
-    nextLabel: "继续向下 · 俯瞰全景启程",
-    floatingCard: false,
-    studios: [ALL_STUDIOS[5]],
-  },
+const STUDIO_ICONS = {
+  site: MapPin,
+  diagnosis: Compass,
+  strategy: Users,
+  masterplan: Layers,
+  studio: Sparkles,
+  delivery: BookOpen,
 };
+
+const SECONDARY_PAGES = {
+  1: { title: "哪里最需要更新？", studios: [STUDIOS[0], STUDIOS[1]] },
+  2: { title: "如何兼顾各方诉求？", studios: [STUDIOS[2], STUDIOS[3]] },
+  3: { title: "改造后是什么样？", studios: [STUDIOS[4]] },
+  4: { title: "方案如何落地？", studios: [STUDIOS[5]] },
+} as const;
+
+const CHAPTER_NAV = [
+  { page: 0, label: "开场" },
+  { page: 1, label: "场地诊断" },
+  { page: 2, label: "协商与规划" },
+  { page: 3, label: "改造效果" },
+  { page: 4, label: "导则与交付" },
+  { page: 5, label: "选择工作室" },
+] as const;
 
 const PAGE_VEIL_STYLE: Record<IntroPageIndex, string> = {
   0: "linear-gradient(90deg, rgba(246,248,251,0.74) 0%, rgba(246,248,251,0.44) 36%, rgba(246,248,251,0) 58%)",
-  1: "none",
-  2: "none",
+  1: "linear-gradient(90deg, rgba(246,248,251,0.88) 0%, rgba(246,248,251,0.64) 23%, rgba(246,248,251,0) 40%)",
+  2: "linear-gradient(90deg, rgba(246,248,251,0.88) 0%, rgba(246,248,251,0.68) 23%, rgba(246,248,251,0) 42%)",
   3: "linear-gradient(105deg, rgba(249,250,252,0.70) 0%, rgba(249,250,252,0.34) 34%, rgba(249,250,252,0) 54%)",
   4: "linear-gradient(90deg, rgba(246,248,251,0.72) 0%, rgba(246,248,251,0.38) 34%, rgba(246,248,251,0) 52%)",
   5: "linear-gradient(90deg, rgba(246,248,251,0.80) 0%, rgba(246,248,251,0.48) 38%, rgba(246,248,251,0) 58%)",
 };
 
 export interface DesertRingIntroProps {
+  onExitStart?: () => void;
   onComplete?: (route?: StudioRoute) => void;
 }
 
-export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
+export function DesertRingIntro({ onExitStart, onComplete }: DesertRingIntroProps) {
   const skipPreference = useStudioStore((s) => s.introSkipPreference);
   const setSkipPreference = useStudioStore((s) => s.setIntroSkipPreference);
   const dismissIntro = useStudioStore((s) => s.dismissIntro);
@@ -156,8 +78,8 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
   const stageRef = useRef<HTMLDivElement>(null);
   const fwdVideoRef = useRef<HTMLVideoElement>(null);
   const revVideoRef = useRef<HTMLVideoElement>(null);
-  const progressBarRef = useRef<HTMLDivElement>(null);
-  const videoBlobCacheRef = useRef<Map<string, string>>(new Map());
+  const preloadedImgsRef = useRef<HTMLImageElement[]>([]);
+  const soundEnabledRef = useRef(false);
   const audioRef = useRef<PortalAudioEngine>(null);
 
   const exitTimerRef = useRef<number | undefined>(undefined);
@@ -183,109 +105,112 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
   const [crossfadeFromPage, setCrossfadeFromPage] = useState<IntroPageIndex | null>(null);
   const [crossfadeFadingOut, setCrossfadeFadingOut] = useState(false);
   const [isFlying, setIsFlying] = useState(false);
+  const [queuedStep, setQueuedStep] = useState<IntroDirection | null>(null);
   const [activeSlot, setActiveSlot] = useState<"fwd" | "rev" | null>(null);
   const [videoVisible, setVideoVisible] = useState(false);
-  const [videoFadeMs, setVideoFadeMs] = useState(180);
+  const [videoFadeMs, setVideoFadeMs] = useState(0);
   const [preloadPage, setPreloadPage] = useState<IntroPageIndex>(0);
   const [reducedMotion, setReducedMotion] = useState(
     () => window.matchMedia("(prefers-reduced-motion: reduce)").matches,
   );
+  const [platesWarmed, setPlatesWarmed] = useState(false);
+  const [warmingDxva, setWarmingDxva] = useState(false);
+  const dxvaWarmedRef = useRef(false);
 
-  // Resolve in-RAM Blob ObjectURL when cached so playback starts in <2ms with zero disk seek or IPC stall
-  const resolvePlayableSrc = useCallback((url: string | undefined) => {
-    if (!url) return undefined;
-    return videoBlobCacheRef.current.get(url) ?? url;
-  }, []);
-
-  // Priority-warm all 10 60fps MP4 clips into RAM Blob ObjectURLs + sequentially decode plates 2..6 in idle time
+  // Warm adjacent & remaining 2K plates gently AFTER first paint settles, keeping strong refs so VRAM cache stays hot.
   useEffect(() => {
-    const controller = new AbortController();
-    const cache = videoBlobCacheRef.current;
     let disposed = false;
-
-    const prefetchVideos = async () => {
-      // Wait briefly so Page 1 first paint stays instant
-      await new Promise((r) => window.setTimeout(r, 80));
-      const queue = [
-        ...assets.forwardVideoUrls,
-        ...assets.reverseVideoUrls,
-      ];
-      for (const url of queue) {
-        if (disposed || cache.has(url)) continue;
-        try {
-          const resp = await fetch(url, { signal: controller.signal, cache: "force-cache" });
-          if (!resp.ok || disposed) continue;
-          const blob = await resp.blob();
-          if (disposed) continue;
-          const objectUrl = URL.createObjectURL(blob);
-          cache.set(url, objectUrl);
-          // Upgrade whichever standby <video> element holds this raw URL
-          const fwd = fwdVideoRef.current;
-          if (fwd && fwd.getAttribute("data-raw-src") === url && !isTransitioningRef.current) {
-            fwd.setAttribute("data-src", objectUrl);
-            fwd.src = objectUrl;
-            fwd.load();
-          }
-          const rev = revVideoRef.current;
-          if (rev && rev.getAttribute("data-raw-src") === url && !isTransitioningRef.current) {
-            rev.setAttribute("data-src", objectUrl);
-            rev.src = objectUrl;
-            rev.load();
-          }
-        } catch {
-          // Aborted or unavailable; falls back seamlessly to direct app:// URL
-        }
-      }
-    };
-
-    const decodePlatesSequentially = async () => {
-      await new Promise((r) => window.setTimeout(r, 220));
+    const warmTimer = window.setTimeout(async () => {
+      if (disposed) return;
+      setPlatesWarmed(true);
+      const refs: HTMLImageElement[] = [];
       for (let i = 1; i < assets.plateUrls.length; i++) {
         if (disposed) break;
         const img = new Image();
         img.decoding = "async";
         img.src = assets.plateUrls[i];
+        refs.push(img);
         await img.decode?.().catch(() => undefined);
       }
-    };
-
-    void prefetchVideos();
-    void decodePlatesSequentially();
+      if (!disposed) {
+        preloadedImgsRef.current = refs;
+      }
+    }, 520);
 
     return () => {
       disposed = true;
-      controller.abort();
-      for (const objectUrl of cache.values()) {
-        URL.revokeObjectURL(objectUrl);
-      }
-      cache.clear();
+      window.clearTimeout(warmTimer);
+      preloadedImgsRef.current = [];
     };
   }, [assets]);
 
-  // Preload adjacent forward & reverse 60fps MP4 clips whenever resting on a page
+  // Preload adjacent forward & reverse 120fps MP4 clips straight from unpacked local SSD via app:// 206 streams.
   const adjacentClips = useMemo(() => getAdjacentClips(preloadPage), [preloadPage]);
-  const fwdRawSrc = adjacentClips.nextClip ? assets.getVideoUrl(adjacentClips.nextClip, 1) : undefined;
-  const revRawSrc = adjacentClips.prevClip ? assets.getVideoUrl(adjacentClips.prevClip, -1) : undefined;
+  const fwdSrc = adjacentClips.nextClip ? assets.getVideoUrl(adjacentClips.nextClip, 1) : undefined;
+  const revSrc = adjacentClips.prevClip ? assets.getVideoUrl(adjacentClips.prevClip, -1) : undefined;
 
   useEffect(() => {
     if (isTransitioningRef.current) return;
     const fwd = fwdVideoRef.current;
-    const fwdResolved = resolvePlayableSrc(fwdRawSrc);
-    if (fwd && fwdRawSrc && fwdResolved && fwd.getAttribute("data-src") !== fwdResolved) {
-      fwd.setAttribute("data-raw-src", fwdRawSrc);
-      fwd.setAttribute("data-src", fwdResolved);
-      fwd.src = fwdResolved;
+    if (fwd && fwdSrc && fwd.getAttribute("data-src") !== fwdSrc) {
+      fwd.setAttribute("data-src", fwdSrc);
+      fwd.src = fwdSrc;
       fwd.load();
     }
     const rev = revVideoRef.current;
-    const revResolved = resolvePlayableSrc(revRawSrc);
-    if (rev && revRawSrc && revResolved && rev.getAttribute("data-src") !== revResolved) {
-      rev.setAttribute("data-raw-src", revRawSrc);
-      rev.setAttribute("data-src", revResolved);
-      rev.src = revResolved;
+    if (rev && revSrc && rev.getAttribute("data-src") !== revSrc) {
+      rev.setAttribute("data-src", revSrc);
+      rev.src = revSrc;
       rev.load();
     }
-  }, [fwdRawSrc, revRawSrc, resolvePlayableSrc]);
+  }, [fwdSrc, revSrc]);
+
+  // One-time silent DXVA/GPU swapchain pre-warm at boot idle so Page 0 -> Page 1 plays cleanly without a first-frame driver stall.
+  useEffect(() => {
+    if (dxvaWarmedRef.current || reducedMotion || !fwdSrc) return;
+    const fwd = fwdVideoRef.current;
+    if (!fwd) return;
+    let cancelled = false;
+
+    const timer = window.setTimeout(() => {
+      if (cancelled || dxvaWarmedRef.current || isTransitioningRef.current || exitingRef.current) return;
+      dxvaWarmedRef.current = true;
+      setWarmingDxva(true);
+      const finishWarm = () => {
+        if (cancelled || isTransitioningRef.current) return;
+        fwd.pause();
+        try {
+          fwd.currentTime = 0;
+        } catch {
+          // ignore
+        }
+        setWarmingDxva(false);
+      };
+      const p = fwd.play();
+      if (p && typeof p.then === "function") {
+        p.then(() => {
+          if (cancelled || isTransitioningRef.current) return;
+          const vfc = (
+            fwd as HTMLVideoElement & { requestVideoFrameCallback?: (cb: () => void) => number }
+          ).requestVideoFrameCallback;
+          if (typeof vfc === "function") {
+            vfc.call(fwd, finishWarm);
+          } else {
+            window.setTimeout(finishWarm, 40);
+          }
+        }).catch(() => {
+          if (!cancelled) setWarmingDxva(false);
+        });
+      } else {
+        setWarmingDxva(false);
+      }
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [fwdSrc, reducedMotion]);
 
   const clearFlightTimers = useCallback(() => {
     cancelAnimationFrame(flightRafRef.current);
@@ -302,6 +227,7 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
       clearFlightTimers();
       fwdVideoRef.current?.pause();
       revVideoRef.current?.pause();
+      onExitStart?.();
       setFading(true);
       void audioRef.current?.setEnabled(false);
       exitTimerRef.current = window.setTimeout(
@@ -319,7 +245,7 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
         reducedMotionRef.current ? 0 : 240,
       );
     },
-    [clearFlightTimers, dismissIntro, navigateToStudio, onComplete, startTour],
+    [clearFlightTimers, dismissIntro, navigateToStudio, onComplete, onExitStart, startTour],
   );
 
   /** Direct photographic crossfade between any two full-2K plates (used for multi-page jumps & reduced motion). */
@@ -339,9 +265,6 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
         setCrossfadeFadingOut(false);
         setIsFlying(false);
         setPreloadPage(toPage);
-        if (progressBarRef.current) {
-          progressBarRef.current.style.transform = `scaleX(${computeJourneyProgress(toPage, toPage, 0).toFixed(4)})`;
-        }
         return;
       }
 
@@ -350,9 +273,6 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
       setBasePlatePage(toPage);
       currentPageRef.current = toPage;
       setCurrentPage(toPage);
-      if (progressBarRef.current) {
-        progressBarRef.current.style.transform = `scaleX(${computeJourneyProgress(toPage, toPage, 0).toFixed(4)})`;
-      }
 
       requestAnimationFrame(() => {
         if (transitionRunIdRef.current !== runId) return;
@@ -366,7 +286,7 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
         setIsFlying(false);
         isTransitioningRef.current = false;
         setPreloadPage(toPage);
-        wheelLockUntilRef.current = performance.now() + 220;
+        wheelLockUntilRef.current = performance.now() + 150;
       }, durationMs + 30);
     },
     [],
@@ -380,17 +300,25 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
       if (targetPage === fromPage && !isTransitioningRef.current) return;
       if (isTransitioningRef.current && !allowInterrupt) return;
 
+      // A focused section button is about to become inert. Keep keyboard input in the dialog.
+      if (document.activeElement?.closest("section") && stageRef.current?.contains(document.activeElement)) {
+        stageRef.current.focus({ preventScroll: true });
+      }
+      setQueuedStep(null);
       const runId = ++transitionRunIdRef.current;
       clearFlightTimers();
 
-      // Pause any currently active video before starting a new transition
-      fwdVideoRef.current?.pause();
-      revVideoRef.current?.pause();
+      for (const video of [fwdVideoRef.current, revVideoRef.current]) {
+        if (!video) continue;
+        video.onended = null;
+        video.onerror = null;
+        video.pause();
+      }
 
       const plan = planPageTransition(fromPage, targetPage, reducedMotionRef.current);
-      if (plan.kind === "none") {
-        isTransitioningRef.current = false;
-        setIsFlying(false);
+      if (isTransitioningRef.current || plan.kind === "none") {
+        // A chapter click during playback must also remove the paused video and restore its plate.
+        runCrossfade(fromPage, targetPage, 0, runId);
         return;
       }
 
@@ -399,41 +327,38 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
         return;
       }
 
-      // Adjacent hop: play the full native 1080p 60fps hardware-decoded forward or reverse MP4 clip (preferring RAM Blob URL)
+      // Adjacent hop: play the crisp 1.5s 120fps hardware-decoded forward or reverse MP4 clip
       const slot: "fwd" | "rev" = plan.direction === 1 ? "fwd" : "rev";
       const videoEl = slot === "fwd" ? fwdVideoRef.current : revVideoRef.current;
-      const rawExpectedSrc = assets.getVideoUrl(plan.clipIndex, plan.direction);
-      const expectedSrc = resolvePlayableSrc(rawExpectedSrc) ?? rawExpectedSrc;
+      const expectedSrc = assets.getVideoUrl(plan.clipIndex, plan.direction);
 
       if (!videoEl) {
-        runCrossfade(fromPage, targetPage, 420, runId);
+        runCrossfade(fromPage, targetPage, 320, runId);
         return;
       }
 
+      dxvaWarmedRef.current = true;
+      setWarmingDxva(false);
       isTransitioningRef.current = true;
       setIsFlying(true);
       setCrossfadeFromPage(null);
       setCrossfadeFadingOut(false);
+      // Load the destination under the current still even if the user moves before idle preloading.
+      setPlatesWarmed(true);
       setActiveSlot(slot);
       setVideoFadeMs(plan.enterFadeMs);
-      setVideoVisible(false);
 
       if (videoEl.getAttribute("data-src") !== expectedSrc) {
-        videoEl.setAttribute("data-raw-src", rawExpectedSrc);
         videoEl.setAttribute("data-src", expectedSrc);
         videoEl.src = expectedSrc;
         videoEl.load();
       }
-      try {
-        videoEl.currentTime = 0;
-      } catch {
-        // Ignore seek error before metadata loads
-      }
+      if (videoEl.currentTime > 0) videoEl.currentTime = 0;
+      const atFirstFrame = !videoEl.seeking && videoEl.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
+      setVideoVisible(atFirstFrame);
       videoEl.playbackRate = 1.0;
 
       let settled = false;
-      let exitFadeStarted = false;
-      let plateSwapped = false;
 
       const finishLanding = () => {
         if (settled || transitionRunIdRef.current !== runId) return;
@@ -446,83 +371,50 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
         currentPageRef.current = targetPage;
         setCurrentPage(targetPage);
         setBasePlatePage(targetPage);
+        setVideoFadeMs(plan.exitFadeMs);
         setVideoVisible(false);
-        if (progressBarRef.current) {
-          progressBarRef.current.style.transform = `scaleX(${computeJourneyProgress(targetPage, targetPage, 0).toFixed(4)})`;
+        if (soundEnabledRef.current) {
+          audioRef.current?.update(computeJourneyProgress(targetPage, targetPage, 0), 0);
         }
-        audioRef.current?.update(computeJourneyProgress(targetPage, targetPage, 0), 0);
 
-        // Reveal UI cleanly; ensure standby neighbor clip preloads before next wheel gesture
-        setIsFlying(false);
-        isTransitioningRef.current = false;
-        const settleMs = Math.max(120, plan.exitFadeMs);
-        wheelLockUntilRef.current = performance.now() + Math.max(260, settleMs + 20);
-
+        // Keep the last decoded frame on screen during the handoff. Changing src early flashes black.
         swapPlateTimerRef.current = window.setTimeout(() => {
           if (transitionRunIdRef.current !== runId) return;
           setActiveSlot(null);
           setPreloadPage(targetPage);
-        }, settleMs);
+          isTransitioningRef.current = false;
+          setIsFlying(false);
+          wheelLockUntilRef.current = performance.now() + 150;
+        }, plan.exitFadeMs + 16);
       };
 
-      const startExitDissolve = () => {
-        if (exitFadeStarted || transitionRunIdRef.current !== runId) return;
-        exitFadeStarted = true;
-        if (!plateSwapped) {
-          plateSwapped = true;
-          setBasePlatePage(targetPage);
-        }
-        setVideoFadeMs(plan.exitFadeMs);
-        setVideoVisible(false);
-      };
-
-      const revealVideoWhenPainted = () => {
+      const onPlaybackStarted = () => {
         if (transitionRunIdRef.current !== runId || settled) return;
-        setVideoFadeMs(plan.enterFadeMs);
         setVideoVisible(true);
-        // Once the video is fully opaque over the start plate, silently swap the resting plate underneath
-        swapPlateTimerRef.current = window.setTimeout(() => {
-          if (transitionRunIdRef.current !== runId || settled) return;
-          plateSwapped = true;
-          setBasePlatePage(targetPage);
-        }, plan.enterFadeMs + 50);
+        flightRafRef.current = requestAnimationFrame(watchPlayback);
       };
 
-      videoEl.onended = () => {
-        startExitDissolve();
-        finishLanding();
-      };
+      videoEl.onended = finishLanding;
       videoEl.onerror = () => {
         if (transitionRunIdRef.current !== runId || settled) return;
         settled = true;
         clearFlightTimers();
-        runCrossfade(fromPage, targetPage, 420, runId);
+        runCrossfade(fromPage, targetPage, 320, runId);
       };
 
       // Safety timeout in case a headless environment stalls video playback
-      flightTimeoutRef.current = window.setTimeout(() => {
-        if (!settled && transitionRunIdRef.current === runId) {
-          startExitDissolve();
-          finishLanding();
-        }
-      }, 6500);
+      flightTimeoutRef.current = window.setTimeout(finishLanding, 3200);
 
       const watchPlayback = () => {
         if (settled || transitionRunIdRef.current !== runId) return;
-        const duration = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : 3.92;
-        const current = videoEl.currentTime || 0;
-        const frac = Math.max(0, Math.min(1, current / duration));
-        const journey = computeJourneyProgress(fromPage, targetPage, frac);
-        if (progressBarRef.current) {
-          progressBarRef.current.style.transform = `scaleX(${journey.toFixed(4)})`;
+        if (soundEnabledRef.current) {
+          const duration = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : 1.5;
+          const frac = Math.max(0, Math.min(1, videoEl.currentTime / duration));
+          const journey = computeJourneyProgress(fromPage, targetPage, frac);
+          audioRef.current?.update(journey, plan.direction * 0.25);
         }
-        audioRef.current?.update(journey, plan.direction * 0.25);
 
-        const remainingMs = (duration - current) * 1000;
-        if (remainingMs <= plan.exitFadeMs) {
-          startExitDissolve();
-        }
-        if (videoEl.ended || remainingMs <= 24) {
+        if (videoEl.ended) {
           finishLanding();
           return;
         }
@@ -532,33 +424,26 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
       const playPromise = videoEl.play();
       if (playPromise && typeof playPromise.then === "function") {
         playPromise
-          .then(() => {
-            if (transitionRunIdRef.current !== runId || settled) return;
-            const vfc = (
-              videoEl as HTMLVideoElement & {
-                requestVideoFrameCallback?: (cb: () => void) => number;
-              }
-            ).requestVideoFrameCallback;
-            if (typeof vfc === "function") {
-              vfc.call(videoEl, () => revealVideoWhenPainted());
-            } else {
-              requestAnimationFrame(() => revealVideoWhenPainted());
-            }
-            flightRafRef.current = requestAnimationFrame(watchPlayback);
-          })
+          .then(onPlaybackStarted)
           .catch(() => {
             if (transitionRunIdRef.current !== runId || settled) return;
             settled = true;
             clearFlightTimers();
-            runCrossfade(fromPage, targetPage, 420, runId);
+            runCrossfade(fromPage, targetPage, 320, runId);
           });
       } else {
-        revealVideoWhenPainted();
-        flightRafRef.current = requestAnimationFrame(watchPlayback);
+        onPlaybackStarted();
       }
     },
-    [assets, clearFlightTimers, resolvePlayableSrc, runCrossfade],
+    [assets, clearFlightTimers, runCrossfade],
   );
+
+  // A second deliberate gesture may request one more chapter. Do not flash its controls in between.
+  useEffect(() => {
+    if (isFlying || queuedStep === null || exitingRef.current) return;
+    setQueuedStep(null);
+    goToPage(stepPageIndex(currentPageRef.current, queuedStep));
+  }, [goToPage, isFlying, queuedStep]);
 
   // Input listeners: discrete full-page wheel snap, touch swipe, keyboard & reduced motion
   useEffect(() => {
@@ -579,19 +464,16 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
       const now = performance.now();
       const absY = Math.abs(event.deltaY);
       const dtWheel = now - lastWheelTsRef.current;
-      const inertia = isTrackpadInertiaTail(absY, lastWheelAbsRef.current, dtWheel);
+      const action = resolveWheelAction(absY, lastWheelAbsRef.current, dtWheel, isTransitioningRef.current);
       lastWheelTsRef.current = now;
       lastWheelAbsRef.current = absY;
 
-      if (absY < 10) return;
-      if (isTransitioningRef.current || now < wheelLockUntilRef.current || inertia) {
-        return;
-      }
-
+      if (action === "ignore" || (now < wheelLockUntilRef.current && dtWheel < 150)) return;
       const direction: 1 | -1 = event.deltaY > 0 ? 1 : -1;
-      const nextPage = stepPageIndex(currentPageRef.current, direction);
-      if (nextPage !== currentPageRef.current) {
-        goToPage(nextPage);
+      if (action === "queue") {
+        setQueuedStep(direction);
+      } else {
+        goToPage(stepPageIndex(currentPageRef.current, direction));
       }
     };
     stage.addEventListener("wheel", onWheel, { passive: false });
@@ -613,11 +495,12 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        event.preventDefault();
         complete();
         return;
       }
       if (event.key === "ArrowDown" || event.key === "PageDown" || event.key === " ") {
-        if (event.target instanceof HTMLElement && event.target.tagName === "BUTTON" && event.key === " ") {
+        if (event.key === " " && event.target instanceof HTMLElement && event.target.matches("button, input")) {
           return;
         }
         event.preventDefault();
@@ -677,6 +560,7 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
     const audio = (audioRef.current ??= new PortalAudioEngine());
     const enabled = await audio.setEnabled(!sound);
     if (audio !== audioRef.current) return;
+    soundEnabledRef.current = enabled;
     setSound(enabled);
     if (enabled) audio.update(computeJourneyProgress(currentPageRef.current, currentPageRef.current, 0), 0);
   };
@@ -684,10 +568,19 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
   const iconButton =
     "grid size-9 place-items-center rounded-full text-[#1D1D1F] transition-colors hover:bg-black/[0.06] focus-visible:outline-2 focus-visible:outline-[#0071E3]";
 
-  const showUi = !isFlying;
+  const showUi = !isFlying && queuedStep === null;
   const currentVeil = PAGE_VEIL_STYLE[currentPage];
-  const secondarySpec =
-    currentPage >= 1 && currentPage <= 4 ? SECONDARY_PAGES[currentPage as 1 | 2 | 3 | 4] : null;
+  const secondarySpec = currentPage === 0 || currentPage === 5 ? null : SECONDARY_PAGES[currentPage];
+
+  const neighborPages = useMemo(() => {
+    const pages = new Set<IntroPageIndex>([basePlatePage]);
+    if (platesWarmed) {
+      if (basePlatePage > 0) pages.add((basePlatePage - 1) as IntroPageIndex);
+      if (basePlatePage < 5) pages.add((basePlatePage + 1) as IntroPageIndex);
+    }
+    if (crossfadeFromPage !== null) pages.add(crossfadeFromPage);
+    return Array.from(pages).sort((a, b) => a - b);
+  }, [basePlatePage, crossfadeFromPage, platesWarmed]);
 
   return (
     <div
@@ -699,40 +592,42 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
       data-testid="desert-ring-intro"
       data-page={currentPage}
       data-flying={isFlying ? "true" : "false"}
-      className="fixed inset-0 z-50 isolate overflow-hidden overscroll-none bg-[#EEF1F4] text-[#1D1D1F] outline-none select-none"
+      className="fixed inset-0 z-50 isolate overflow-clip overscroll-none bg-[#EEF1F4] text-[#1D1D1F] outline-none select-none"
       style={{
         opacity: fading ? 0 : 1,
         transition: reducedMotion ? undefined : "opacity 240ms cubic-bezier(0.22, 1, 0.36, 1)",
       }}
     >
-      {/* Layer 1: Native Full-2K (2752x1536) Resting Plate — zero canvas resampling, crisp native Retina decoding */}
-      <img
-        src={assets.getPlateUrl(basePlatePage)}
-        alt=""
-        aria-hidden="true"
-        decoding="async"
-        fetchPriority="high"
-        draggable={false}
-        data-testid="intro-plate-image"
-        className="pointer-events-none absolute inset-0 size-full object-cover object-center"
-      />
+      {/* Layer 1: Keyed GPU-resident 2K plates (active on top + neighbor plates occluded beneath for 0ms handoff) */}
+      {neighborPages.map((platePage) => {
+        const isActive = platePage === basePlatePage;
+        const isCrossfadingOut = platePage === crossfadeFromPage && crossfadeFromPage !== basePlatePage;
+        const zIndex = isCrossfadingOut ? 2 : isActive ? 1 : 0;
+        const opacity = isCrossfadingOut ? (crossfadeFadingOut ? 0 : 1) : 1;
+        return (
+          <img
+            key={platePage}
+            src={assets.getPlateUrl(platePage)}
+            alt=""
+            aria-hidden="true"
+            decoding="async"
+            fetchPriority={isActive ? "high" : "low"}
+            draggable={false}
+            data-testid={isActive ? "intro-plate-image" : undefined}
+            className="pointer-events-none absolute inset-0 size-full object-cover object-center"
+            style={{
+              zIndex,
+              opacity,
+              transition:
+                isCrossfadingOut && !reducedMotion
+                  ? "opacity 320ms cubic-bezier(0.22, 1, 0.36, 1)"
+                  : undefined,
+            }}
+          />
+        );
+      })}
 
-      {/* Layer 1b: Photographic crossfade overlay only for non-adjacent chapter jumps */}
-      {crossfadeFromPage !== null && (
-        <img
-          src={assets.getPlateUrl(crossfadeFromPage)}
-          alt=""
-          aria-hidden="true"
-          draggable={false}
-          className="pointer-events-none absolute inset-0 size-full object-cover object-center"
-          style={{
-            opacity: crossfadeFadingOut ? 0 : 1,
-            transition: reducedMotion ? undefined : "opacity 420ms cubic-bezier(0.22, 1, 0.36, 1)",
-          }}
-        />
-      )}
-
-      {/* Layer 2: Preloaded Hardware-Decoded 1080p 60fps Forward Transition Video */}
+      {/* Layer 2: Preloaded Hardware-Decoded 1080p 120fps Forward Transition Video */}
       <video
         ref={fwdVideoRef}
         muted
@@ -743,14 +638,15 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
         data-testid="intro-video-fwd"
         className="pointer-events-none absolute inset-0 size-full object-cover object-center will-change-[opacity,transform]"
         style={{
-          opacity: activeSlot === "fwd" && videoVisible ? 1 : 0,
-          visibility: activeSlot === "fwd" ? "visible" : "hidden",
+          zIndex: activeSlot === "fwd" ? 3 : warmingDxva ? -1 : 3,
+          opacity: activeSlot === "fwd" && videoVisible ? 1 : warmingDxva ? 0.01 : 0,
+          visibility: activeSlot === "fwd" || warmingDxva ? "visible" : "hidden",
           transform: "translate3d(0, 0, 0)",
           transition: reducedMotion ? undefined : `opacity ${videoFadeMs}ms ease-out`,
         }}
       />
 
-      {/* Layer 3: Preloaded Hardware-Decoded 1080p 60fps Reverse Transition Video */}
+      {/* Layer 3: Preloaded Hardware-Decoded 1080p 120fps Reverse Transition Video */}
       <video
         ref={revVideoRef}
         muted
@@ -759,7 +655,7 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
         disablePictureInPicture
         aria-hidden="true"
         data-testid="intro-video-rev"
-        className="pointer-events-none absolute inset-0 size-full object-cover object-center will-change-[opacity,transform]"
+        className="pointer-events-none absolute inset-0 z-[3] size-full object-cover object-center will-change-[opacity,transform]"
         style={{
           opacity: activeSlot === "rev" && videoVisible ? 1 : 0,
           visibility: activeSlot === "rev" ? "visible" : "hidden",
@@ -768,13 +664,13 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
         }}
       />
 
-      {/* Subtle per-page Light-First readability feather (hidden during flights & on veil-free framed arch pages) */}
+      {/* Keep the text legible on stills and leave the full frame clear during transitions. */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 transition-opacity duration-300"
+        className="pointer-events-none absolute inset-0 z-[4] transition-opacity duration-200"
         style={{
-          background: currentVeil === "none" ? undefined : currentVeil,
-          opacity: showUi && currentVeil !== "none" ? 1 : 0,
+          background: currentVeil,
+          opacity: showUi ? 1 : 0,
         }}
       />
 
@@ -801,19 +697,10 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
           <span className="font-semibold tracking-[-0.02em] text-[#1D1D1F]">Ultimate</span>
           <span className="font-light tracking-[0.08em] text-[#48484A]">DESIGN</span>
         </div>
-        <span className="ml-1 rounded-full bg-black/[0.055] px-2 py-0.5 text-[10.5px] font-medium text-[#6E6E73]">
-          7.2
-        </span>
       </div>
 
-      {/* Top-right Floating Liquid Glass controls (disables GPU blur filter mid-flight for DirectComposition 60fps overlay) */}
-      <div
-        className={`${
-          isFlying
-            ? "border border-black/[0.08] bg-[#F6F8FB]/92 shadow-sm"
-            : "apple-glass-regular"
-        } absolute right-5 top-5 z-20 flex items-center gap-1 rounded-full p-1 pr-2`}
-      >
+      {/* Top-right Floating Light Capsule controls (static surface avoids GPU backdrop-filter shader thrash over video overlay) */}
+      <div className="border border-black/[0.08] bg-white/88 shadow-[0_6px_22px_rgba(15,23,42,0.08)] absolute right-5 top-5 z-20 flex items-center gap-1 rounded-full p-1 pr-2">
         <button
           type="button"
           data-testid="intro-sound-toggle"
@@ -839,156 +726,62 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
         data-testid="intro-page-0"
         inert={!(showUi && currentPage === 0)}
         aria-hidden={!(showUi && currentPage === 0)}
-        className="pointer-events-none absolute inset-0 flex flex-col justify-center px-[5vw]"
-        style={{
-          opacity: showUi && currentPage === 0 ? 1 : 0,
-          transform:
-            reducedMotion || (showUi && currentPage === 0)
-              ? "translate3d(0, 0, 0)"
-              : "translate3d(0, -14px, 0)",
-          visibility: showUi && currentPage === 0 ? "visible" : "hidden",
-          transition: reducedMotion
-            ? undefined
-            : "opacity 320ms cubic-bezier(0.22, 1, 0.36, 1), transform 360ms cubic-bezier(0.22, 1, 0.36, 1)",
-        }}
+        className="ud-intro-section pointer-events-none absolute inset-0 z-10 flex flex-col justify-center px-[5vw]"
       >
         <div className="-mt-[3vh] w-[40vw] min-w-[300px] max-w-[440px]">
-          <p className="text-[13px] font-medium tracking-[0.04em] text-[#0071E3]">
-            城市更新与空间设计工作台
-          </p>
-
-          <h1 className="mt-3 text-[clamp(2.25rem,4.05vw,3.7rem)] text-[#1D1D1F]">
+          <h1 className="text-[clamp(2.25rem,4.05vw,3.7rem)] text-[#1D1D1F]">
             <span className="ud-intro-display block font-semibold">先读懂城市，</span>
             <span className="ud-intro-display-light mt-0.5 block text-[#3A3A3C]">
               再落第一笔。
             </span>
           </h1>
 
-          <p className="mt-4 text-[14px] leading-[1.75] text-[#48484A]">
-            从现状底板到多方推演、AI 生图与法定交付，放进同一张三维画布。
-          </p>
-
-          <ul className="mt-7 space-y-4">
-            {INTRO_VALUE_FACETS.map((item) => {
-              const Icon = item.icon;
-              return (
-                <li key={item.id} className="flex items-start gap-3">
-                  <span className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-full bg-white/88 text-[#0071E3] ring-1 ring-black/[0.06]">
-                    <Icon size={14} strokeWidth={1.8} />
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-[13.5px] font-semibold tracking-[-0.01em] text-[#1D1D1F]">
-                      {item.title}
-                    </div>
-                    <p className="mt-0.5 text-[12.5px] leading-[1.55] text-[#5C5C60]">
-                      {item.summary}
-                    </p>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        </div>
-
-        <div className="pointer-events-auto absolute bottom-7 left-[5vw] flex items-center gap-3.5">
-          <button
-            type="button"
-            data-testid="intro-next-btn"
-            onClick={() => goToPage(1)}
-            className="apple-glass-regular inline-flex min-h-10 items-center gap-2 rounded-full px-4 py-2 text-[13px] font-medium text-[#1D1D1F] transition-transform hover:scale-[1.015] active:scale-[0.985] focus-visible:outline-2 focus-visible:outline-[#0071E3]"
-          >
-            <span>向下滚动 · 步入空间</span>
-            <ChevronDown size={15} className="text-[#0071E3]" />
-          </button>
-          <span className="hidden text-[12px] text-[#6E6E73] sm:inline">
-            1 / {INTRO_PAGE_COUNT} · 或按 Esc 直接进入
-          </span>
-        </div>
-      </section>
-
-      {/* Pages 2–5: Dedicated Editorial Secondary Showcase Pages over Native 2K Plates 2, 3, 4, 5 */}
-      {secondarySpec && (
-        <section
-          key={secondarySpec.page}
-          data-testid={`intro-page-${secondarySpec.page}`}
-          inert={!showUi}
-          aria-hidden={!showUi}
-          className="pointer-events-none absolute inset-0 flex flex-col justify-center px-[5vw]"
-          style={{
-            opacity: showUi ? 1 : 0,
-            transform: reducedMotion || showUi ? "translate3d(0, 0, 0)" : "translate3d(0, 14px, 0)",
-            visibility: showUi ? "visible" : "hidden",
-            transition: reducedMotion
-              ? undefined
-              : "opacity 320ms cubic-bezier(0.22, 1, 0.36, 1), transform 360ms cubic-bezier(0.22, 1, 0.36, 1)",
-          }}
-        >
-          <div
-            className={
-              secondarySpec.floatingCard
-                ? "apple-glass-regular pointer-events-auto -mt-[2vh] w-[32vw] min-w-[300px] max-w-[392px] rounded-[24px] p-6 shadow-[0_14px_40px_rgba(15,23,42,0.10)]"
-                : "-mt-[3vh] w-[40vw] min-w-[300px] max-w-[448px]"
-            }
-          >
-            <p className="text-[12.5px] font-medium tracking-[0.04em] text-[#0071E3]">
-              {secondarySpec.eyebrow}
-            </p>
-
-            <h2 className="mt-2.5 text-[clamp(1.75rem,3.05vw,2.7rem)] text-[#1D1D1F]">
-              <span className="ud-intro-display block font-semibold">{secondarySpec.titleLine1}</span>
-              <span className="ud-intro-display-light mt-0.5 block text-[#3A3A3C]">
-                {secondarySpec.titleLine2}
-              </span>
-            </h2>
-
-            <p className="mt-3.5 text-[13.5px] leading-[1.7] text-[#48484A]">
-              {secondarySpec.summary}
-            </p>
-
-            <div className="pointer-events-auto mt-5 flex flex-col gap-2.5">
-              {secondarySpec.studios.map((studio) => {
-                const Icon = studio.icon;
-                return (
-                  <button
-                    key={studio.id}
-                    type="button"
-                    onClick={() => complete(studio.id)}
-                    className="group flex items-center gap-3 rounded-[15px] border border-black/[0.07] bg-white/90 px-4 py-3 text-left shadow-[0_2px_10px_rgba(15,23,42,0.05)] transition-all duration-150 hover:-translate-y-0.5 hover:bg-white hover:shadow-[0_8px_20px_rgba(15,23,42,0.09)] focus-visible:outline-2 focus-visible:outline-[#0071E3]"
-                  >
-                    <span className="grid size-8 shrink-0 place-items-center rounded-full bg-black/[0.045] text-[#48484A] transition-colors group-hover:bg-[#0071E3]/10 group-hover:text-[#0071E3]">
-                      <Icon size={15} strokeWidth={1.8} />
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[13.5px] font-semibold tracking-[-0.01em] text-[#1D1D1F]">
-                        {studio.name}
-                      </div>
-                      <div className="mt-0.5 truncate text-[12px] text-[#5C5C60]">
-                        {studio.caption}
-                      </div>
-                    </div>
-                    <ArrowUpRight
-                      size={15}
-                      className="shrink-0 text-[#86868B] opacity-60 transition-all group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-[#0071E3] group-hover:opacity-100"
-                    />
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="pointer-events-auto absolute bottom-7 left-[5vw] flex items-center gap-3">
+          <div className="pointer-events-auto mt-7 flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              data-testid="intro-start-design"
+              onClick={() => complete()}
+              className="inline-flex min-h-11 items-center gap-2 rounded-full bg-[#0071E3] px-6 text-[14px] font-medium text-white shadow-[0_6px_18px_rgba(0,113,227,0.20)] transition-colors hover:bg-[#0077ED] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0071E3]"
+            >
+              开始设计
+              <ArrowRight size={16} />
+            </button>
             <button
               type="button"
               data-testid="intro-next-btn"
-              onClick={() => goToPage((secondarySpec.page + 1) as IntroPageIndex)}
-              className="apple-glass-regular inline-flex min-h-10 items-center gap-2 rounded-full px-4 py-2 text-[13px] font-medium text-[#1D1D1F] transition-transform hover:scale-[1.015] active:scale-[0.985] focus-visible:outline-2 focus-visible:outline-[#0071E3]"
+              onClick={() => goToPage(1)}
+              className="apple-glass-regular inline-flex min-h-11 items-center gap-2 rounded-full px-5 text-[14px] font-medium text-[#1D1D1F] transition-transform hover:scale-[1.015] active:scale-[0.985] focus-visible:outline-2 focus-visible:outline-[#0071E3]"
             >
-              <span>{secondarySpec.nextLabel}</span>
+              探索空间
               <ChevronDown size={15} className="text-[#0071E3]" />
             </button>
-            <span className="apple-glass-regular hidden rounded-full px-3 py-1.5 text-[11.5px] font-medium text-[#48484A] sm:inline">
-              {secondarySpec.page + 1} / {INTRO_PAGE_COUNT}
-            </span>
+          </div>
+        </div>
+      </section>
+
+      {secondarySpec && (
+        <section
+          key={currentPage}
+          data-testid={`intro-page-${currentPage}`}
+          inert={!showUi}
+          aria-hidden={!showUi}
+          className="ud-intro-section pointer-events-none absolute inset-0 z-10 flex flex-col items-start justify-center px-[5vw]"
+        >
+          <h2 className="ud-intro-display -mt-[3vh] text-[clamp(1.75rem,3.05vw,2.7rem)] font-semibold">
+            {secondarySpec.title}
+          </h2>
+          <div className="pointer-events-auto mt-6 flex flex-wrap gap-3">
+            {secondarySpec.studios.map((studio) => (
+              <button
+                key={studio.id}
+                type="button"
+                onClick={() => complete(studio.id)}
+                className="group inline-flex min-h-11 items-center gap-2 rounded-full border border-black/[0.07] bg-white/90 px-5 text-[14px] font-medium shadow-[0_3px_12px_rgba(15,23,42,0.06)] transition-colors hover:bg-white focus-visible:outline-2 focus-visible:outline-[#0071E3]"
+              >
+                {studio.id === "studio" ? "AI 生图" : studio.title}
+                <ArrowUpRight size={15} className="text-[#0071E3] motion-safe:transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+              </button>
+            ))}
           </div>
         </section>
       )}
@@ -998,63 +791,26 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
         data-testid="intro-page-5"
         inert={!(showUi && currentPage === 5)}
         aria-hidden={!(showUi && currentPage === 5)}
-        className="pointer-events-none absolute inset-0 flex flex-col justify-center px-[5vw]"
-        style={{
-          opacity: showUi && currentPage === 5 ? 1 : 0,
-          transform:
-            reducedMotion || (showUi && currentPage === 5)
-              ? "translate3d(0, 0, 0)"
-              : "translate3d(0, 14px, 0)",
-          visibility: showUi && currentPage === 5 ? "visible" : "hidden",
-          transition: reducedMotion
-            ? undefined
-            : "opacity 320ms cubic-bezier(0.22, 1, 0.36, 1), transform 360ms cubic-bezier(0.22, 1, 0.36, 1)",
-        }}
+        className="ud-intro-section pointer-events-none absolute inset-0 z-10 flex flex-col justify-center px-[5vw]"
       >
-        <div className="-mt-[2vh] w-[44vw] min-w-[320px] max-w-[492px]">
-          <div className="inline-flex items-center gap-2 text-[12.5px] font-medium text-[#0071E3]">
-            <span className="size-1.5 rounded-full bg-[#0071E3]" />
-            <span>本地离线运行 · 多城市独立项目库</span>
-          </div>
-
-          <h2 className="mt-2.5 text-[clamp(2rem,3.6vw,3.3rem)] text-[#1D1D1F]">
-            <span className="ud-intro-display block font-semibold">从一块场地，</span>
-            <span className="ud-intro-display-light mt-0.5 block text-[#3A3A3C]">
-              到一座生长的城。
-            </span>
+        <div className="-mt-[2vh] w-[36vw] min-w-[320px] max-w-[392px]">
+          <h2 className="ud-intro-display text-[clamp(1.75rem,3.05vw,2.7rem)] font-semibold">
+            选择工作室
           </h2>
 
-          <p className="mt-3 text-[13.5px] leading-[1.68] text-[#48484A]">
-            点击任意工作室直接切入，或先通过 1 分钟实机教程熟悉完整流程。
-          </p>
-
-          <div className="pointer-events-auto mt-5 grid grid-cols-2 gap-2">
-            {ALL_STUDIOS.map((studio) => {
-              const Icon = studio.icon;
+          <div className="pointer-events-auto mt-6 grid grid-cols-2 gap-2">
+            {STUDIOS.map((studio) => {
+              const Icon = STUDIO_ICONS[studio.id];
               return (
                 <button
                   key={studio.id}
                   type="button"
                   onClick={() => complete(studio.id)}
-                  className="group flex items-start gap-2.5 rounded-[14px] border border-black/[0.07] bg-white/92 px-3 py-2.5 text-left shadow-[0_2px_10px_rgba(15,23,42,0.05)] transition-all duration-150 hover:-translate-y-0.5 hover:bg-white hover:shadow-[0_8px_20px_rgba(15,23,42,0.09)] focus-visible:outline-2 focus-visible:outline-[#0071E3]"
+                  className="group flex min-h-12 items-center gap-2.5 rounded-[14px] border border-black/[0.07] bg-white/90 px-4 text-[14px] font-medium shadow-[0_2px_10px_rgba(15,23,42,0.05)] transition-colors hover:bg-white focus-visible:outline-2 focus-visible:outline-[#0071E3]"
                 >
-                  <span className="mt-0.5 grid size-6 shrink-0 place-items-center rounded-full bg-black/[0.045] text-[#48484A] transition-colors group-hover:bg-[#0071E3]/10 group-hover:text-[#0071E3]">
-                    <Icon size={13} strokeWidth={1.8} />
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="text-[12.5px] font-semibold tracking-[-0.01em] text-[#1D1D1F]">
-                        {studio.name}
-                      </span>
-                      <ArrowUpRight
-                        size={12}
-                        className="shrink-0 text-[#86868B] opacity-55 transition-all group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-[#0071E3] group-hover:opacity-100"
-                      />
-                    </div>
-                    <div className="mt-0.5 truncate text-[11px] text-[#5C5C60]">
-                      {studio.caption}
-                    </div>
-                  </div>
+                  <Icon size={16} className="text-[#48484A] group-hover:text-[#0071E3]" />
+                  {studio.title}
+                  <ArrowUpRight size={14} className="ml-auto text-[#86868B] group-hover:text-[#0071E3]" />
                 </button>
               );
             })}
@@ -1077,7 +833,7 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
               className="apple-glass-regular inline-flex min-h-11 items-center gap-1.5 rounded-full px-4 text-[13px] font-medium text-[#1D1D1F] transition-transform hover:scale-[1.015] active:scale-[0.985] focus-visible:outline-2 focus-visible:outline-[#0071E3]"
             >
               <Compass size={15} className="text-[#0071E3]" />
-              <span>实机分步教程</span>
+              <span>新手教程</span>
             </button>
             <button
               type="button"
@@ -1098,49 +854,38 @@ export function DesertRingIntro({ onComplete }: DesertRingIntroProps) {
               onChange={(event) => setSkipPreference(event.target.checked)}
               className="size-3.5 accent-[#0071E3]"
             />
-            <span>下次直接进入工作台</span>
+            <span>下次跳过开场</span>
           </label>
         </div>
       </section>
 
-      {/* Bottom-right 6-Page Chapter Navigator (Floating Liquid Glass) */}
       <nav
         aria-label="开场章节导航"
         data-testid="intro-chapter-nav"
-        className={`${
-          isFlying
-            ? "border border-black/[0.08] bg-[#F6F8FB]/92 shadow-sm"
-            : "apple-glass-regular"
-        } absolute bottom-6 right-5 z-20 flex items-center gap-0.5 rounded-full p-1`}
+        className="absolute bottom-6 right-5 z-20 flex items-center rounded-full border border-black/[0.07] bg-white/80 px-2 shadow-[0_3px_14px_rgba(15,23,42,0.06)]"
       >
-        {CHAPTER_NAV.map((item) => {
-          const active = currentPage === item.page;
+        {CHAPTER_NAV.map(({ page, label }) => {
+          const active = currentPage === page;
           return (
             <button
-              key={item.page}
+              key={page}
               type="button"
-              data-testid={`intro-nav-${item.page}`}
+              data-testid={`intro-nav-${page}`}
+              aria-label={label}
               aria-current={active ? "step" : undefined}
-              onClick={() => goToPage(item.page, true)}
-              className={`whitespace-nowrap rounded-full px-2.5 py-1.5 text-[11.5px] font-medium transition-colors ${
-                active
-                  ? "bg-[#0071E3] text-white"
-                  : "text-[#48484A] hover:bg-black/[0.06] hover:text-[#1D1D1F]"
-              }`}
+              onClick={() => goToPage(page, true)}
+              className="group grid h-9 w-7 place-items-center rounded-full focus-visible:outline-2 focus-visible:outline-[#0071E3]"
             >
-              {item.label}
+              <span
+                aria-hidden="true"
+                className={`h-2 rounded-full motion-safe:transition-[width,background-color] ${
+                  active ? "w-5 bg-[#0071E3]" : "w-2 bg-[#86868B] group-hover:bg-[#48484A]"
+                }`}
+              />
             </button>
           );
         })}
       </nav>
-
-      {/* Hairline Apple System Blue progress indicator */}
-      <div
-        ref={progressBarRef}
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] origin-left bg-[#0071E3]/80 will-change-transform"
-        style={{ transform: "scaleX(0)" }}
-      />
     </div>
   );
 }
