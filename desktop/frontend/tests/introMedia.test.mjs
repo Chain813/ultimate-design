@@ -24,11 +24,12 @@ test("the desktop intro uses the current versions of the replaced stills and cli
   }
 });
 
-// Compare composition at the same centered cover crop as the intro, ignoring fine texture.
+// Crop before shrinking. Rounding the 2752 × 1536 stills to 161 × 90 first
+// shifts their center relative to the 16:9 videos by half a thumbnail pixel.
 function frames(path, still = false) {
   return execFileSync("ffmpeg", [
     "-v", "error", "-i", fileURLToPath(new URL(path, assets)),
-    "-vf", "scale=160:90:force_original_aspect_ratio=increase:flags=area,crop=160:90,format=gray",
+    "-vf", "crop='min(iw,ih*16/9)':'min(ih,iw*9/16)':exact=1,scale=160:90:flags=area,format=gray",
     ...(still ? ["-frames:v", "1"] : []), "-f", "rawvideo", "-",
   ], { maxBuffer: 8 * 1024 * 1024 });
 }
@@ -41,7 +42,7 @@ function meanError(frame, plate) {
   return error / pixels;
 }
 
-test("each intro clip starts and ends on its adjoining stills in both directions", {
+test("intro clips meet their stills and the final pullbacks change smoothly in both directions", {
   skip: !ffmpegAvailable && "Install FFmpeg for the optional media check",
 }, () => {
   const plates = manifest.plates.map(path => frames(path, true));
@@ -55,6 +56,17 @@ test("each intro clip starts and ends on its adjoining stills in both directions
     for (const [path, from, to] of [[forward, index, index + 1], [reverse, index + 1, index]]) {
       const video = frames(path);
       assert.equal(video.length, framesPerClip * pixels, path);
+      // On these two continuous pullbacks, a sudden zoom produced a spike
+      // in frame-to-frame luma differences, even when both endpoints matched.
+      if (index >= 3) {
+        const changes = [];
+        for (let offset = pixels; offset < video.length; offset += pixels) {
+          changes.push(meanError(video.subarray(offset - pixels, offset), video.subarray(offset, offset + pixels)));
+        }
+        const mean = changes.reduce((sum, value) => sum + value, 0) / changes.length;
+        const peak = Math.max(...changes);
+        if (peak > 2 * mean) mismatches.push(`${path} peak frame change was ${(peak / mean).toFixed(2)}x average`);
+      }
       for (const [plate, frame] of [[from, video.subarray(0, pixels)], [to, video.subarray(-pixels)]]) {
         const error = meanError(frame, plates[plate]);
         // Clips 3–5 match the stills on their boundary frames, including in reverse.
