@@ -165,50 +165,51 @@ export function DesertRingIntro({ onExitStart, onComplete }: DesertRingIntroProp
     }
   }, [fwdSrc, revSrc]);
 
-  // One-time silent DXVA/GPU swapchain pre-warm at boot idle so Page 0 -> Page 1 plays cleanly without a first-frame driver stall.
+  // One-time DirectComposition hardware video overlay pre-warm on Page 0 idle.
+  // Windows GPU drivers incur a ~275-320ms synchronous stall in DCLayerTree::CommitAndClearPendingOverlays
+  // the first time an opaque, unoccluded <video> is promoted to a DComp swapchain.
+  // Making fwd-1.mp4 visible (zIndex: 3, opacity: 1) wakes Chromium's decoder without calling play(),
+  // and holding frame 0 (matching plate-01) for 350ms after loadeddata lets Viz finish that one-time
+  // DComp overlay promotion silently at boot so the user's first scroll has 0ms hitch.
   useEffect(() => {
     if (dxvaWarmedRef.current || reducedMotion || !fwdSrc) return;
     const fwd = fwdVideoRef.current;
     if (!fwd) return;
     let cancelled = false;
+    let dwellTimer = 0;
+    let safetyTimer = 0;
 
-    const timer = window.setTimeout(() => {
+    const finishWarm = () => {
+      if (cancelled) return;
+      setWarmingDxva(false);
+    };
+
+    const scheduleRelease = () => {
+      if (cancelled || isTransitioningRef.current) return;
+      window.clearTimeout(dwellTimer);
+      dwellTimer = window.setTimeout(finishWarm, 350);
+    };
+
+    const startTimer = window.setTimeout(() => {
       if (cancelled || dxvaWarmedRef.current || isTransitioningRef.current || exitingRef.current) return;
       dxvaWarmedRef.current = true;
       setWarmingDxva(true);
-      const finishWarm = () => {
-        if (cancelled || isTransitioningRef.current) return;
-        fwd.pause();
-        try {
-          fwd.currentTime = 0;
-        } catch {
-          // ignore
-        }
-        setWarmingDxva(false);
-      };
-      const p = fwd.play();
-      if (p && typeof p.then === "function") {
-        p.then(() => {
-          if (cancelled || isTransitioningRef.current) return;
-          const vfc = (
-            fwd as HTMLVideoElement & { requestVideoFrameCallback?: (cb: () => void) => number }
-          ).requestVideoFrameCallback;
-          if (typeof vfc === "function") {
-            vfc.call(fwd, finishWarm);
-          } else {
-            window.setTimeout(finishWarm, 40);
-          }
-        }).catch(() => {
-          if (!cancelled) setWarmingDxva(false);
-        });
+      if (fwd.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+        scheduleRelease();
       } else {
-        setWarmingDxva(false);
+        fwd.addEventListener("loadeddata", scheduleRelease, { once: true });
+        fwd.addEventListener("canplay", scheduleRelease, { once: true });
       }
-    }, 180);
+      safetyTimer = window.setTimeout(finishWarm, 1800);
+    }, 80);
 
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      window.clearTimeout(startTimer);
+      window.clearTimeout(dwellTimer);
+      window.clearTimeout(safetyTimer);
+      fwd.removeEventListener("loadeddata", scheduleRelease);
+      fwd.removeEventListener("canplay", scheduleRelease);
     };
   }, [fwdSrc, reducedMotion]);
 
@@ -638,11 +639,11 @@ export function DesertRingIntro({ onExitStart, onComplete }: DesertRingIntroProp
         data-testid="intro-video-fwd"
         className="pointer-events-none absolute inset-0 size-full object-cover object-center will-change-[opacity,transform]"
         style={{
-          zIndex: activeSlot === "fwd" ? 3 : warmingDxva ? -1 : 3,
-          opacity: activeSlot === "fwd" && videoVisible ? 1 : warmingDxva ? 0.01 : 0,
+          zIndex: 3,
+          opacity: (activeSlot === "fwd" && videoVisible) || warmingDxva ? 1 : 0,
           visibility: activeSlot === "fwd" || warmingDxva ? "visible" : "hidden",
           transform: "translate3d(0, 0, 0)",
-          transition: reducedMotion ? undefined : `opacity ${videoFadeMs}ms ease-out`,
+          transition: reducedMotion || warmingDxva ? "none" : `opacity ${videoFadeMs}ms ease-out`,
         }}
       />
 
