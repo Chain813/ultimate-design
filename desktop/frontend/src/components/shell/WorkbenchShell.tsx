@@ -5,6 +5,7 @@ import { InlineSkeleton } from "../ui/EmptyState";
 import { GuideHubSheet } from "../guide/GuideHubSheet";
 import { InteractiveTourOverlay } from "../guide/InteractiveTourOverlay";
 import { CommandPalette } from "./CommandPalette";
+import { CopilotPane } from "./CopilotPane";
 import { FloatingSidebar } from "./FloatingSidebar";
 import { InspectorDrawer } from "./InspectorDrawer";
 import { MapStageHost } from "./MapStageHost";
@@ -28,7 +29,7 @@ export function WorkbenchShell({ commandOpen, onToggleCommand, onCloseCommand }:
   const sidebar = useRef<HTMLElement>(null);
   const inspector = useRef<HTMLElement>(null);
   const mapControls = useRef<HTMLDivElement>(null);
-  const { activeStudio, activeInspectorTab, sidebarCollapsed, inspectorOpen, introVisible, setInspectorOpen, setInspectorPaneMode } = useStudioStore();
+  const { activeProjectId, activeStudio, activeInspectorTab, sidebarCollapsed, inspectorOpen, introVisible, setInspectorOpen, setInspectorPaneMode } = useStudioStore();
   const tab = activeInspectorTab;
   const mapStudio = isMapStudio(activeStudio);
   const targets = { stageTarget, inspectorTarget, tab };
@@ -61,6 +62,8 @@ export function WorkbenchShell({ commandOpen, onToggleCommand, onCloseCommand }:
         {activeStudio === "nano-banana" && <NanoBanana {...targets} />}
       </Suspense>
     </main>
+    {/* Keep the conversation mounted while folded; never carry it between projects. */}
+    <CopilotPane key={activeProjectId} />
     <CommandPalette open={commandOpen} onClose={onCloseCommand} />
     <SettingsSheet />
     <UrbanDrawRechargeModal />

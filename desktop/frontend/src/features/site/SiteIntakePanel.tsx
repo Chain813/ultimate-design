@@ -22,6 +22,7 @@ export function SiteIntakePanel({ model }: { model: SurveyWorkspaceModel }) {
     setOsmQuery,
     fileInputRef,
     handlePickNativeLocalFile,
+    handlePickerFiles,
     handleFilesSelected,
     handleOsmIngest,
     handleRestoreDefault,
@@ -104,7 +105,7 @@ export function SiteIntakePanel({ model }: { model: SurveyWorkspaceModel }) {
             <div className="mt-3 flex justify-center">
               <AppleButton
                 variant="prominent"
-                onClick={handlePickNativeLocalFile}
+                onClick={() => void handlePickNativeLocalFile()}
                 disabled={ingesting}
               >
                 <Upload size={13} />
@@ -116,7 +117,7 @@ export function SiteIntakePanel({ model }: { model: SurveyWorkspaceModel }) {
               type="file"
               accept=".geojson,.json,.shp,.zip,.dxf,.csv,.gpkg"
               className="hidden"
-              onChange={(e) => handleFilesSelected(e.target.files)}
+              onChange={(e) => void handlePickerFiles(e.target.files)}
             />
           </div>
 

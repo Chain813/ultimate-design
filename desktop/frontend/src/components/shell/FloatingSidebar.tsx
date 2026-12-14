@@ -1,9 +1,8 @@
 import { Compass, FileOutput, House, Layers, Map, Settings, Sparkles } from "lucide-react";
 import type { RefObject } from "react";
-import { computeStudioCompletion, NANO_TOOL, SHELL_STUDIOS, shellStudio, TASK_GROUPS } from "../../store/studioRegistry";
+import { NANO_TOOL, SHELL_STUDIOS, shellStudio, TASK_GROUPS } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
 import type { InspectorTabId, StudioId } from "../../types/api";
-import { StatusDot } from "../ui/MetricRow";
 
 const icons = { overview: House, data: Map, analysis: Compass, design: Layers, delivery: FileOutput };
 
@@ -36,8 +35,8 @@ type Section = (typeof SHELL_STUDIOS)[number];
 const shortcut = (item: Section) => "Ctrl+" + SHELL_STUDIOS.indexOf(item);
 
 export function FloatingSidebar({ sidebarRef }: { sidebarRef: RefObject<HTMLElement | null> }) {
-  const { activeStudio, activeInspectorTab, sidebarCollapsed: compact, navigateToStudio, stageBus,
-    inspectorOpen, inspectorPaneMode, setInspectorOpen, setInspectorPaneMode, setSettingsOpen,
+  const { activeStudio, activeInspectorTab, sidebarCollapsed: compact, navigateToStudio,
+    inspectorOpen, setInspectorOpen, setSettingsOpen,
     fusedPlots, fusedPlotsGeojson, lockedTargetPlot, loading } = useStudioStore();
   const current = shellStudio(activeStudio);
   const group = TASK_GROUPS.find((item) => item.studios.some(({ id }) => id === activeStudio));
@@ -47,14 +46,14 @@ export function FloatingSidebar({ sidebarRef }: { sidebarRef: RefObject<HTMLElem
   const context = `${input} → ${tab.title} → ${output}`;
   const needsPlots = ["targeting", "massing", "landuse", "detail", "aigc"].includes(tab.id);
   // A null collection can mean the project is still loading. Never report that as missing data.
-  const noPlots = !loading && needsPlots && !fusedPlots.length && fusedPlotsGeojson?.features.length === 0;
+  const noPlots = !loading && needsPlots && !fusedPlots.length && fusedPlotsGeojson?.features?.length === 0;
   const pickPlot = !loading && tab.id === "detail" && fusedPlots.length > 0 && !lockedTargetPlot;
 
-  // Some tasks (notably import) live entirely inside the inspector. Reveal it only on an explicit click.
+  // Preserve a folded inspector on self-contained canvases.
   function open(studio: StudioId, task: InspectorTabId) {
     navigateToStudio(studio, task);
-    if (inspectorPaneMode !== "inspector") setInspectorPaneMode("inspector");
-    if (!inspectorOpen) setInspectorOpen(true);
+    const onCanvas = (studio === "site" && task === "intake") || studio === "studio" || studio === "nano-banana";
+    if (!onCanvas && !inspectorOpen) setInspectorOpen(true);
   }
 
   const button = "flex h-9 w-full items-center gap-2 rounded-lg px-2.5 text-sm font-medium hover:bg-black/5 aria-[current=page]:bg-[var(--accent-tint)] aria-[current=page]:text-[var(--accent)]";
@@ -66,14 +65,10 @@ export function FloatingSidebar({ sidebarRef }: { sidebarRef: RefObject<HTMLElem
         const Icon = icons[id];
         const first = studios[0];
         const hint = studios.map((s) => `${s.title} (${shortcut(s)})`).join(" / ");
-        const states = studios.map((s) => computeStudioCompletion(s.id, stageBus).status);
-        const status = states.every((s) => s === "ok") ? "ok" : states.some((s) => s !== "idle") ? "active" : "idle";
         return <button type="button" key={id} title={title + " · " + hint} aria-label={title} className={button}
           aria-current={group?.id === id ? "page" : undefined} onClick={() => open(first.id, first.tabs[0].id)}>
           <Icon size={16} className="shrink-0" />
-          {!compact && <><span className="flex-1 truncate text-left">{title}</span>
-            {id !== "overview" && <StatusDot status={status} label={status === "ok" ? "已完成" : status === "active" ? "进行中" : "尚未开始"} />}
-          </>}
+          {!compact && <span className="flex-1 truncate text-left">{title}</span>}
         </button>;
       })}
       <div role="group" aria-label="当前任务" className="mt-2 border-t border-[var(--sep-hairline)] pt-1">

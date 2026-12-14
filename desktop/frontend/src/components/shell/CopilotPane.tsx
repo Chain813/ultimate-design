@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { BookOpen, Loader2, Send, Sparkles, Trash2, X } from "lucide-react";
 import { AppleButton } from "../ui";
 import { apiDelete, apiGet, streamSSE } from "../../services/apiClient";
@@ -12,83 +12,72 @@ const QUICK_COPILOT_PROMPTS = [
   "核查历史风貌街区的限高与退界要求",
 ];
 export function CopilotPane() {
-  const { activeStageCode, activeProjectId, projects, fusedPlots, copilotOpen, setCopilotOpen, lockedTargetPlot } = useStudioStore();
-  const [messages, setMessages] = useState<CopilotMessage[]>([
-    {
-      id: "welcome-0",
-      role: "assistant",
-      content:
-        "已连接当前项目数据与国家规划规范库。可以直接提问法规条文、地块指标或更新策略。",
-      timestamp: "刚刚",
-      stage_label: "规范库已就绪",
-      citations: [
-        {
-          source: "《城市居住区规划设计标准》GB 50180-2018",
-          clause: "第 4.0.2 条 · 用地与建筑控制",
-        },
-        {
-          source: "《历史文化名城保护规划标准》GB/T 50357-2018",
-          clause: "第 3.2.1 条 · 历史文化街区核心保护范围",
-        },
-      ],
-    },
-  ]);
+  const { activeStageCode, activeStudio, activeProjectId, projects, fusedPlots, copilotOpen, setCopilotOpen, lockedTargetPlot } = useStudioStore();
+  const [messages, setMessages] = useState<CopilotMessage[]>([]);
   const [copilotInput, setCopilotInput] = useState("");
   const [copilotStreaming, setCopilotStreaming] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [clearing, setClearing] = useState(false);
   const copilotAbortRef = useRef<AbortController | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const panelRef = useRef<HTMLElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const hydrated = useRef(false);
+  const sending = useRef(false);
   useEffect(() => () => copilotAbortRef.current?.abort(), []);
-  useEffect(() => {
+
+  // A non-modal overlay must not pan the map or steal focus back from a canvas the user just clicked.
+  useLayoutEffect(() => {
     if (!copilotOpen) return;
-    apiGet<any>("/api/v1/copilot/history")
-      .then((res) => {
-        const list = Array.isArray(res)
-          ? res
-          : Array.isArray(res?.history)
-          ? res.history
-          : Array.isArray(res?.messages)
-          ? res.messages
-          : [];
-        if (list.length > 0) {
-          setMessages(
-            list.map((m: any, idx: number) => ({
-              id: m.id || `hist-${idx}`,
-              role: m.role === "user" ? "user" : "assistant",
-              content: m.content || m.text || "",
-              timestamp: m.timestamp || "历史对话",
-              stage_label: m.stage_label || "规划法规与阶段上下文",
-              citations: Array.isArray(m.citations) ? m.citations : undefined,
-            }))
-          );
-        }
-      })
-      .catch(() => {
-        // Keep welcome message if history endpoint not yet populated
-      });
+    const before = document.activeElement;
+    const panel = panelRef.current;
+    inputRef.current?.focus({ preventScroll: true });
+    return () => {
+      if (document.activeElement !== document.body && !panel?.contains(document.activeElement)) return;
+      if (before instanceof HTMLElement && before.isConnected && !before.closest("[hidden],[inert]"))
+        before.focus({ preventScroll: true });
+      else document.querySelector<HTMLElement>("[data-testid=toolbar-copilot]")?.focus({ preventScroll: true });
+    };
   }, [copilotOpen]);
+
+  // WorkbenchShell keys this pane by project. Fold/unfold keeps the draft and any active stream.
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, copilotStreaming]);
-  const currentStageMeta = useMemo(() => {
-    return (
-      STAGE_MATRIX.find((s) => s.code === activeStageCode) || STAGE_MATRIX[5]
-    );
-  }, [activeStageCode]);
-  const activeProject = useMemo(() => {
-    return (
-      projects.find((p) => (p.id || p.project_id) === activeProjectId) || {
-        id: activeProjectId,
-        name:
-          activeProjectId === "changchun_default"
-            ? "长春历史街区与中心片区示范工程"
-            : activeProjectId,
-        city: "长春市",
-      }
-    );
-  }, [projects, activeProjectId]);
-  const handleSendCopilot = (promptText?: string) => {
-    const query = (promptText ?? copilotInput).trim();
-    if (!query || copilotStreaming) return;
+    if (!copilotOpen || hydrated.current) return;
+    let stopped = false;
+    apiGet<any>("/api/v1/copilot/history").then((res) => {
+      if (stopped || hydrated.current) return;
+      const list = res?.history ?? res?.messages;
+      if (res?.active_project_id !== activeProjectId || !Array.isArray(list)) throw new Error("工程不匹配");
+      hydrated.current = true;
+      setNotice("");
+      setMessages(list.map((m: any, idx: number) => ({
+        id: m.id || `hist-${idx}`,
+        role: m.role === "user" ? "user" : "assistant",
+        content: m.content || m.text || "",
+        timestamp: m.timestamp || "历史对话",
+        stage_label: m.stage_label || "规划法规与阶段上下文",
+        citations: Array.isArray(m.citations) ? m.citations : undefined,
+      })));
+    }).catch(() => {
+      if (!stopped && !hydrated.current) setNotice("未能读取当前工程的历史对话。");
+    });
+    return () => { stopped = true; };
+  }, [copilotOpen, activeProjectId]);
+
+  useEffect(() => {
+    if (copilotOpen) chatEndRef.current?.scrollIntoView({ block: "nearest" });
+  }, [messages, copilotOpen, copilotStreaming]);
+  const currentStageMeta = activeStudio === "overview" || activeStudio === "nano-banana"
+    ? { code: "", name: activeStudio === "overview" ? "项目概览" : "Nano Banana 画室" }
+    : STAGE_MATRIX.find((s) => s.code === activeStageCode) ?? { code: "", name: "当前工作室" };
+  const projectName = projects.find((p) => (p.id || p.project_id) === activeProjectId)?.name || activeProjectId;
+  const handleSendCopilot = () => {
+    const query = copilotInput.trim();
+    if (!query || sending.current || clearing || !copilotOpen
+      || activeProjectId !== useStudioStore.getState().activeProjectId) return;
+    sending.current = true;
+    hydrated.current = true;
+    setNotice("");
 
     const userMsg: CopilotMessage = {
       id: `user-${Date.now()}`,
@@ -115,9 +104,7 @@ export function CopilotPane() {
     };
 
     setMessages((prev) => [...prev, userMsg, assistantMsg]);
-    if (!promptText) {
-      setCopilotInput("");
-    }
+    setCopilotInput("");
     setCopilotStreaming(true);
 
     copilotAbortRef.current?.abort();
@@ -126,6 +113,7 @@ export function CopilotPane() {
       {
         message: query,
         query,
+        active_stage: currentStageMeta.code || undefined,
         stage_code: currentStageMeta.code,
         stage_name: currentStageMeta.name,
         project_id: activeProjectId,
@@ -150,7 +138,8 @@ export function CopilotPane() {
             if (m.id !== assistantId) return m;
             return {
               ...m,
-              content: textChunk ? m.content + String(textChunk) : m.content,
+              content: ev?.type === "done" ? String(ev.answer || textChunk || m.content)
+                : textChunk ? m.content + String(textChunk) : m.content,
               citations:
                 citations && citations.length > 0 ? citations : m.citations,
             };
@@ -158,6 +147,7 @@ export function CopilotPane() {
         );
       },
       () => {
+        sending.current = false;
         setCopilotStreaming(false);
         setMessages((prev) =>
           prev.map((m) =>
@@ -170,13 +160,14 @@ export function CopilotPane() {
                     minute: "2-digit",
                   }),
                   content:
-                    m.content || "已结合当前地块数据与规范库完成分析。",
+                    m.content || "本次未收到有效回复。",
                 }
               : m
           )
         );
       },
       (err) => {
+        sending.current = false;
         setCopilotStreaming(false);
         setMessages((prev) =>
           prev.map((m) =>
@@ -197,26 +188,32 @@ export function CopilotPane() {
   };
 
   const handleClearCopilot = async () => {
+    if (clearing || sending.current || activeProjectId !== useStudioStore.getState().activeProjectId) return;
+    setClearing(true);
     try {
-      await apiDelete("/api/v1/copilot/history");
-    } catch (_e) {
-      // ignore
+      const result = await apiDelete<{ active_project_id?: string }>("/api/v1/copilot/history");
+      if (result?.active_project_id !== activeProjectId) throw new Error("工程不匹配");
+      hydrated.current = true;
+      setNotice("");
+      setMessages([]);
+    } catch {
+      setNotice("清空失败，已保留当前对话。");
+    } finally {
+      setClearing(false);
     }
-    setMessages([
-      {
-        id: `reset-${Date.now()}`,
-        role: "assistant",
-        content: "对话已清空。可以直接输入新的规划或法规问题。",
-        timestamp: "刚刚",
-        stage_label: currentStageMeta.name,
-      },
-    ]);
   };
   if (!copilotOpen) return null;
   return (
     <aside
-      data-testid="copilot-drawer"
-      className="flex h-full min-h-0 flex-col bg-[var(--surface-paper)]"
+      ref={panelRef} role="dialog" aria-label="AI 规划助手" data-testid="copilot-drawer"
+      className="absolute right-2.5 top-[68px] z-[35] flex h-[min(38rem,calc(100%-78px))] w-[min(24rem,calc(100%-20px))] min-h-0 flex-col overflow-hidden rounded-[var(--radius-chrome)] border border-[var(--sep-hairline)] bg-[var(--surface-paper)] shadow-xl xl:right-[var(--inspector-space)]"
+      onKeyDown={(event) => {
+        if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key === "/") {
+          event.preventDefault();
+          event.stopPropagation();
+          setCopilotOpen(false);
+        }
+      }}
     >
       {/* Drawer Header */}
       <header className="flex items-center justify-between border-b border-[var(--separator)] bg-[var(--surface-paper)] px-3.5 py-2.5">
@@ -236,7 +233,7 @@ export function CopilotPane() {
         <div className="flex items-center gap-1">
           <button
             type="button"
-            onClick={handleClearCopilot}
+            onClick={handleClearCopilot} disabled={copilotStreaming || clearing || !messages.length}
             className="rounded-lg p-1.5 text-[var(--label-secondary)] hover:bg-[var(--surface-secondary)] hover:text-[var(--label-primary)]"
             title="清空对话"
           >
@@ -244,7 +241,7 @@ export function CopilotPane() {
           </button>
           <button
             type="button"
-            onClick={() => setCopilotOpen(false)}
+            aria-label="收起助手" onClick={() => setCopilotOpen(false)}
             className="rounded-lg p-1.5 text-[var(--label-secondary)] hover:bg-[var(--surface-secondary)] hover:text-[var(--label-primary)]"
             title="收起助手 (Esc / Ctrl+/)"
           >
@@ -256,12 +253,11 @@ export function CopilotPane() {
       {/* Active Context Banner */}
       <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--separator)] bg-[var(--surface-canvas)] px-3.5 py-2 text-[11px]">
         <span className="apple-badge-neutral">
-          {activeProject.name.slice(0, 14)}
+          {projectName.slice(0, 14)}
         </span>
         {lockedTargetPlot ? (
           <span className="apple-badge-accent ud-tabular">
-            {lockedTargetPlot.name} · FAR{" "}
-            {Number(lockedTargetPlot.far ?? 0).toFixed(2)}
+            {lockedTargetPlot.name}{Number.isFinite(lockedTargetPlot.far) ? ` · FAR ${Number(lockedTargetPlot.far).toFixed(2)}` : ""}
           </span>
         ) : (
           <span className="apple-badge-neutral ud-tabular">
@@ -271,7 +267,9 @@ export function CopilotPane() {
       </div>
 
       {/* Messages Stream */}
-      <div className="flex-1 space-y-3 overflow-y-auto p-3.5">
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3.5">
+        {notice && <p role="alert" className="text-xs text-[#983914]">{notice}</p>}
+        {!messages.length && <p className="text-sm text-[var(--label-secondary)]">可以从当前项目、地块指标或规划规范问起。</p>}
         {messages.map((msg) => (
           <div
             key={msg.id}
@@ -331,7 +329,7 @@ export function CopilotPane() {
             <button
               key={idx}
               type="button"
-              onClick={() => handleSendCopilot(qp)}
+              onClick={() => { setCopilotInput(qp); inputRef.current?.focus({ preventScroll: true }); }}
               disabled={copilotStreaming}
               className="shrink-0 rounded-full border border-[var(--separator-opaque)] bg-white px-2.5 py-1 text-[11px] text-[var(--label-primary)] transition-colors hover:bg-[var(--surface-secondary)] disabled:opacity-50"
             >
@@ -348,7 +346,7 @@ export function CopilotPane() {
           className="flex items-center gap-2"
         >
           <input
-            type="text"
+            ref={inputRef} aria-label="向 AI 规划助手提问" type="text"
             value={copilotInput}
             onChange={(e) => setCopilotInput(e.target.value)}
             placeholder="提问规范条文、指标或策略…"
@@ -358,7 +356,7 @@ export function CopilotPane() {
             type="submit"
             variant="prominent"
             aria-label="发送问题"
-            disabled={copilotStreaming || !copilotInput.trim()}
+            disabled={clearing || copilotStreaming || !copilotInput.trim()}
           >
             {copilotStreaming ? (
               <Loader2 className="h-4 w-4 animate-spin" />

@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { AudioLines,CircleHelp,Download,MonitorUp,PanelLeftClose,PanelRight,RefreshCw,Search,Settings,Sparkles,Wallet } from "lucide-react";
+import { AudioLines,Bot,CircleHelp,Download,MonitorUp,PanelLeftClose,PanelRight,RefreshCw,Search,Settings,Sparkles,Wallet } from "lucide-react";
 import { openDatavPopout } from "../../services/apiClient";
 import { STUDIOS } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
@@ -9,7 +9,7 @@ import { ProjectSwitcherMenu } from "./ProjectSwitcherMenu";
 
 export function UnifiedToolbar({ onCommand }: { onCommand: () => void }) {
   const { activeProjectId, activeStudio, introVisible, sidebarCollapsed, setSidebarCollapsed,
-    inspectorOpen, setInspectorOpen, setSettingsOpen, guideOpen, setGuideOpen, navigateToStudio, openIntro,
+    inspectorOpen, setInspectorOpen, copilotOpen, setCopilotOpen, setSettingsOpen, guideOpen, setGuideOpen, navigateToStudio, openIntro,
     enginesHud, urbanDrawSession, urbanDrawWallet, refreshUrbanDrawState, openUrbanDrawRecharge } = useStudioStore();
   const { notice: autoUpdate } = useUpdateState();
 
@@ -147,6 +147,10 @@ export function UnifiedToolbar({ onCommand }: { onCommand: () => void }) {
       </button>
       <AppleButton variant="plain" aria-label="命令面板" title="命令面板 (Ctrl+K)" onClick={onCommand}><Search size={16} /></AppleButton>
       <AppleButton variant="plain" aria-label="演示大屏" title="演示大屏 (Ctrl+Shift+D)" onClick={() => void openDatavPopout(activeProjectId)}><MonitorUp size={17} /></AppleButton>
+      <AppleButton variant="plain" data-testid="toolbar-copilot" aria-label="AI 规划助手" title="AI 规划助手 (Ctrl+/)"
+        aria-haspopup="dialog" aria-expanded={copilotOpen} aria-pressed={copilotOpen} onClick={() => setCopilotOpen(!copilotOpen)}>
+        <Bot size={17} /><span className="hidden xl:inline">AI 助手</span>
+      </AppleButton>
       <AppleButton variant="plain" aria-label="检查器" aria-pressed={inspectorOpen} title="检查器 (Ctrl+I)" onClick={() => setInspectorOpen(!inspectorOpen)}><PanelRight size={17} /></AppleButton>
       <AppleButton variant="plain" aria-label="使用说明与分步教程" aria-pressed={guideOpen} title="使用说明与分步教程 (F1)" data-testid="open-guide-btn" onClick={() => setGuideOpen(!guideOpen)}><CircleHelp size={17} /></AppleButton>
       <AppleButton variant="plain" aria-label="设置" title="设置 (Ctrl+,)" onClick={() => setSettingsOpen(true)}><Settings size={17} /></AppleButton>

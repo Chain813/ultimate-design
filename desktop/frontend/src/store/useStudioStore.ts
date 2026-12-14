@@ -529,9 +529,10 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
     }
   },
 
-  setInspectorOpen: (value) => set({ inspectorOpen: value, copilotOpen: value && get().inspectorPaneMode === "copilot" }),
+  setInspectorOpen: (value) => set({ inspectorOpen: value }),
 
-  setInspectorPaneMode: (mode) => set({ inspectorPaneMode: mode, copilotOpen: mode === "copilot" && get().inspectorOpen }),
+  // Legacy callers can still request the assistant, but neither pane resizes or closes the other.
+  setInspectorPaneMode: (mode) => set({ inspectorPaneMode: "inspector", ...(mode === "copilot" ? { copilotOpen: true } : {}) }),
 
   setActiveRoute: (route, subTab) => {
     const destination = legacyRouteToStudio(route, subTab ?? LEGACY_DEFAULT_TABS[route]);
@@ -591,9 +592,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
     set({ spatialSyntaxSummary: summary });
   },
 
-  setCopilotOpen: (open) => {
-    set({ copilotOpen: open, inspectorPaneMode: open ? "copilot" : "inspector", ...(open ? { inspectorOpen: true } : {}) });
-  },
+  setCopilotOpen: (open) => set({ copilotOpen: open }),
 
   setSettingsOpen: (open) => {
     set({ settingsOpen: open, ...(open ? { guideOpen: false } : {}) });
@@ -611,6 +610,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
       sidebarCollapsed: false,
       inspectorOpen: true,
       inspectorPaneMode: "inspector",
+      copilotOpen: false,
       tourActive: true,
       tourStepIndex: Math.max(0, stepIndex),
     });

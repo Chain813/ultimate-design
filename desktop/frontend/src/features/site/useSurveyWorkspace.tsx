@@ -23,6 +23,7 @@ import { ingestReceipt, readCatalog, readQuality, type AuditSummary } from "./as
 import type { FusedPlot,SpatialSyntaxSummary } from "../../types/api";
 type DiagnosisInnerTab = "mpi" | "ai-report" | "special-analysis";
 type ResourceAnalysisType = "culture" | "industry" | "population";
+const VECTOR_FILE_EXTENSIONS = ["geojson", "json", "shp", "zip", "dxf", "csv", "gpkg"];
 export type LayerIngestType = "plots" | "buildings" | "landuse" | "roads" | "boundary" | "poi" | "traffic" | "gvi";
 
 export const UD_FONT_FAMILY =
@@ -817,59 +818,99 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
     }
   }, [currentTab, activeProjectId, loadAssetsCatalogAndStreetview]);
 
-  // Stage 00: Handle Local Native Path Ingest
-  const handlePickNativeLocalFile = useCallback(async () => {
-    const paths = await pickLocalFile({
-      title: "选择本地规划矢量 / SHP / GeoJSON / DXF / CSV 文件",
-      filters: [
-        {
-          name: "空间矢量与规划数据",
-          extensions: ["geojson", "json", "shp", "zip", "dxf", "csv", "gpkg"],
-        },
-      ],
-    });
+  // Share the picker, ingest and refresh path between the canvas shortcut and the inspector.
+  // A picker owns its original project, layer and CRS, never the next React render's selection.
+  const picker = useRef<symbol | null>(null);
+  const upload = useRef<symbol | null>(null);
+  const fileTarget = useRef<{ project: string; layer: LayerIngestType; crs: string } | null>(null);
+  useEffect(() => {
+    setIngesting(false);
+    return () => { picker.current = null; upload.current = null; fileTarget.current = null; };
+  }, [activeProjectId]);
 
-    if (!paths || paths.length === 0) {
-      fileInputRef.current?.click();
+  const ingestVector = useCallback(async (file: File | string, layer: LayerIngestType, crs: string) => {
+    if (upload.current || !activeProjectId || activeProjectId !== useStudioStore.getState().activeProjectId) return;
+    const token = Symbol();
+    upload.current = token;
+    const current = () => upload.current === token && activeProjectId === useStudioStore.getState().activeProjectId;
+    setIngesting(true);
+    setIngestStatusMsg(layer === "boundary" ? "正在校验研究红线…" : "正在校验并导入图层…");
+    try {
+      let res;
+      if (typeof file === "string") {
+        res = await apiPost<any>("/api/v1/assets/ingest/local", {
+          project_id: activeProjectId, file_path: file, layer_type: layer, source_crs: crs.trim() || undefined,
+        });
+      } else {
+        const form = new FormData();
+        form.append("file", file);
+        form.append("layer_type", layer);
+        form.append("project_id", activeProjectId);
+        if (crs.trim()) form.append("source_crs", crs.trim());
+        res = await apiUpload<any>("/api/v1/assets/ingest/upload", form);
+      }
+      if (!current()) return;
+      if (res?.status !== "ok" || res.project_id !== activeProjectId || res.layer_type !== layer)
+        throw new Error("回执中的工程或图层不匹配，请核对后再操作。");
+      setIngestStatusMsg(ingestReceipt(res, layer));
+      bumpMvtRevision(Number(res.project_version || 0) || undefined);
+      await Promise.all([refreshFusedPlots(true), refreshSystemHud(), loadAssetsCatalogAndStreetview()]);
+    } catch (error) {
+      if (current()) setIngestStatusMsg(error instanceof Error ? error.message : "矢量文件导入失败。");
+    } finally {
+      if (current()) {
+        upload.current = null;
+        setIngesting(false);
+      }
+    }
+  }, [activeProjectId, bumpMvtRevision, refreshFusedPlots, refreshSystemHud, loadAssetsCatalogAndStreetview]);
+
+  const handlePickNativeLocalFile = useCallback(async (layer: LayerIngestType = ingestLayerType) => {
+    if (ingesting || picker.current || upload.current || activeProjectId !== useStudioStore.getState().activeProjectId) return;
+    if (!window.udDesktop?.pickFile) {
+      const input = fileInputRef.current;
+      if (!input) return;
+      fileTarget.current = { project: activeProjectId, layer, crs: sourceCrs };
+      input.value = "";
+      input.click();
       return;
     }
-
-    setIngesting(true);
-    setIngestStatusMsg(`正在导入本地文件：${paths[0]}…`);
+    const token = Symbol();
+    picker.current = token;
     try {
-      const res = await apiPost<any>("/api/v1/assets/ingest/local", {
-        project_id: activeProjectId,
-        file_path: paths[0],
-        layer_type: ingestLayerType,
-        source_crs: sourceCrs.trim() || undefined,
+      const paths = await pickLocalFile({
+        title: layer === "boundary" ? "选择研究红线 · 校验通过后替换当前工程红线" : "选择本地规划矢量 / SHP / GeoJSON / DXF / CSV 文件",
+        filters: [{ name: "空间矢量与规划数据", extensions: VECTOR_FILE_EXTENSIONS }],
       });
-      if (activeProjectId !== useStudioStore.getState().activeProjectId) return;
-      setIngestStatusMsg(ingestReceipt(res, ingestLayerType));
-      bumpMvtRevision(Number(res?.project_version || 0) || undefined);
-      await Promise.all([
-        refreshFusedPlots(true),
-        refreshSystemHud(),
-        loadAssetsCatalogAndStreetview(),
-      ]);
-    } catch (error) {
-      setIngestStatusMsg(error instanceof Error ? error.message : "矢量文件导入失败。");
+      if (picker.current === token && paths?.[0]) await ingestVector(paths[0], layer, sourceCrs);
+    } catch {
+      if (picker.current === token) setIngestStatusMsg("无法打开本地文件选择器。");
     } finally {
-      setIngesting(false);
+      if (picker.current === token) picker.current = null;
     }
-  }, [
-    activeProjectId,
-    ingestLayerType,
-    sourceCrs,
-    refreshFusedPlots,
-    refreshSystemHud,
-    loadAssetsCatalogAndStreetview,
-  ]);
+  }, [activeProjectId, ingestLayerType, sourceCrs, ingesting, ingestVector]);
+
+  const handlePickerFiles = useCallback((files: FileList | null) => {
+    const target = fileTarget.current;
+    fileTarget.current = null;
+    const file = files?.[0];
+    if (!file || target?.project !== activeProjectId) return;
+    return ingestVector(resolveDroppedFilePath(file) || file, target.layer, target.crs);
+  }, [activeProjectId, ingestVector]);
 
   // Stage 00: Handle Drag & Drop or File Input Upload
   const handleFilesSelected = useCallback(
-    async (files: FileList | null) => {
+    async (files: FileList | null, target?: "boundary") => {
       if (!files || files.length === 0) return;
       const file = files[0];
+      if (target === "boundary") {
+        if (ingesting || picker.current || upload.current || activeProjectId !== useStudioStore.getState().activeProjectId) return;
+        if (files.length !== 1) return setIngestStatusMsg("一次只能拖入一个研究红线文件。");
+        const extension = file.name.slice(file.name.lastIndexOf(".") + 1).toLowerCase();
+        if (!file.name.includes(".") || !VECTOR_FILE_EXTENSIONS.includes(extension))
+          return setIngestStatusMsg("不支持该红线格式，请使用 " + VECTOR_FILE_EXTENSIONS.join(" / ") + " 面数据。");
+        if (!file.size) return setIngestStatusMsg("不能导入空文件，请选择包含研究红线的面数据。");
+      }
       const nativePath = resolveDroppedFilePath(file);
       if (/\.(pdf|docx?|md|txt)$/i.test(file.name)) {
         navigateToStudio("site", "documents");
@@ -891,51 +932,9 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
         return;
       }
 
-      setIngesting(true);
-      try {
-        if (nativePath) {
-          setIngestStatusMsg(`正在通过桌面原生路径直读: ${nativePath} ...`);
-          const res = await apiPost<any>("/api/v1/assets/ingest/local", {
-            project_id: activeProjectId,
-            file_path: nativePath,
-            layer_type: ingestLayerType,
-            source_crs: sourceCrs.trim() || undefined,
-          });
-          if (activeProjectId !== useStudioStore.getState().activeProjectId) return;
-          bumpMvtRevision(Number(res?.project_version || 0) || undefined);
-          setIngestStatusMsg(ingestReceipt(res, ingestLayerType));
-        } else {
-          setIngestStatusMsg(`正在上传并解析空间文件: ${file.name} ...`);
-          const formData = new FormData();
-          formData.append("file", file);
-          formData.append("layer_type", ingestLayerType);
-          formData.append("project_id", activeProjectId);
-          if (sourceCrs.trim()) formData.append("source_crs", sourceCrs.trim());
-          const res = await apiUpload<any>("/api/v1/assets/ingest/upload", formData);
-          if (activeProjectId !== useStudioStore.getState().activeProjectId) return;
-          bumpMvtRevision(Number(res?.project_version || 0) || undefined);
-          setIngestStatusMsg(ingestReceipt(res, ingestLayerType));
-        }
-        await Promise.all([
-          refreshFusedPlots(true),
-          refreshSystemHud(),
-          loadAssetsCatalogAndStreetview(),
-        ]);
-      } catch (error) {
-        setIngestStatusMsg(error instanceof Error ? error.message : `文件「${file.name}」导入失败。`);
-      } finally {
-        setIngesting(false);
-      }
+      await ingestVector(nativePath || file, target ?? ingestLayerType, sourceCrs);
     },
-    [
-      activeProjectId,
-      sourceCrs,
-      navigateToStudio,
-      ingestLayerType,
-      refreshFusedPlots,
-      refreshSystemHud,
-      loadAssetsCatalogAndStreetview,
-    ]
+    [activeProjectId, sourceCrs, navigateToStudio, ingestLayerType, refreshSystemHud, ingestVector, ingesting]
   );
 
   // Stage 00: Online OSM Fetch
@@ -1131,7 +1130,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
     }
   }, [loadAssetsCatalogAndStreetview]);
 
-  return { sourceCrs, setSourceCrs, mpiNotice, setActiveSubTab, handleFilesSelected, setDragActive, setDiagInnerTab, activePlot, ingestLayerType, setIngestLayerType, ingestStatusMsg, ingesting, dragActive, osmQuery, setOsmQuery, fileInputRef, handlePickNativeLocalFile, handleOsmIngest, handleRestoreDefault, assetCatalog, additionalLayers, catalogError, loadingCatalog, qualityReports, qualitySummary, runningQuality, loadAssetsCatalogAndStreetview, handleRunQualityCheck, readyCategoryCount, setSettingsOpen, markitdownInputText, setMarkitdownInputText, markitdownResult, runningMarkitdown, streetviewPoints, selectedSvPointId, setSelectedSvPointId, baiduAkInput, setBaiduAkInput, svHasBaiduAk, svDirPath, svFetchLon, setSvFetchLon, svFetchLat, setSvFetchLat, svFetching, setSvFetching, svFeedback, setSvFeedback, svErrorNeedsKey, setSvErrorNeedsKey, handleRunMarkitdown, effectiveSvPoints, activeSvPoint, streetviewDirections, handleMountLocalStreetviewFolder, fusedPlots, lockedTargetPlot, storeLoading, setSelectedPlotId, lockTargetPlot, ahpWeights, setAhpWeights, setPlotOverrides, computingMpi, radarContainerRef, activeOverride, rankedPlots, handleLockAndGoWb2, spatialSyntaxSummary, diagInnerTab, runningSyntax, syntaxToast, syntaxError, syntaxScopeMode, setSyntaxScopeMode, syntaxBufferM, setSyntaxBufferM, syntaxIncludeOsm, setSyntaxIncludeOsm, syntaxIncludeFootpaths, setSyntaxIncludeFootpaths, osmContextMeta, mapDrawMode, setMapDrawMode, syntaxScopePolygon, setSyntaxScopePolygon, aiReportText, aiReportStreaming, setAiReportStreaming, aiReportNeedsKeyHint, copiedReport, setCopiedReport, aiReportAbortRef, activeResourceType, resourceTexts, resourceStreaming, handleRunSpatialSyntax, handleStreamAiReport, handleStreamResourceAnalysis };
+  return { sourceCrs, setSourceCrs, mpiNotice, setActiveSubTab, handleFilesSelected, setDragActive, setDiagInnerTab, activePlot, ingestLayerType, setIngestLayerType, ingestStatusMsg, ingesting, dragActive, osmQuery, setOsmQuery, fileInputRef, handlePickNativeLocalFile, handlePickerFiles, handleOsmIngest, handleRestoreDefault, assetCatalog, additionalLayers, catalogError, loadingCatalog, qualityReports, qualitySummary, runningQuality, loadAssetsCatalogAndStreetview, handleRunQualityCheck, readyCategoryCount, setSettingsOpen, markitdownInputText, setMarkitdownInputText, markitdownResult, runningMarkitdown, streetviewPoints, selectedSvPointId, setSelectedSvPointId, baiduAkInput, setBaiduAkInput, svHasBaiduAk, svDirPath, svFetchLon, setSvFetchLon, svFetchLat, setSvFetchLat, svFetching, setSvFetching, svFeedback, setSvFeedback, svErrorNeedsKey, setSvErrorNeedsKey, handleRunMarkitdown, effectiveSvPoints, activeSvPoint, streetviewDirections, handleMountLocalStreetviewFolder, fusedPlots, lockedTargetPlot, storeLoading, setSelectedPlotId, lockTargetPlot, ahpWeights, setAhpWeights, setPlotOverrides, computingMpi, radarContainerRef, activeOverride, rankedPlots, handleLockAndGoWb2, spatialSyntaxSummary, diagInnerTab, runningSyntax, syntaxToast, syntaxError, syntaxScopeMode, setSyntaxScopeMode, syntaxBufferM, setSyntaxBufferM, syntaxIncludeOsm, setSyntaxIncludeOsm, syntaxIncludeFootpaths, setSyntaxIncludeFootpaths, osmContextMeta, mapDrawMode, setMapDrawMode, syntaxScopePolygon, setSyntaxScopePolygon, aiReportText, aiReportStreaming, setAiReportStreaming, aiReportNeedsKeyHint, copiedReport, setCopiedReport, aiReportAbortRef, activeResourceType, resourceTexts, resourceStreaming, handleRunSpatialSyntax, handleStreamAiReport, handleStreamResourceAnalysis };
 }
 
 export type SurveyWorkspaceModel = ReturnType<typeof useSurveyWorkspace>;

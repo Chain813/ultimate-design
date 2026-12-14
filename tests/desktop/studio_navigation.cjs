@@ -15,10 +15,10 @@ function load(file, modules = {}, win = {}) {
   } });
   const imports = { "react/jsx-runtime": dep("react/jsx-runtime"), ...modules };
   const exports = {};
-  new Function("require", "exports", "window", "HTMLElement", outputText)((id) => {
+  new Function("require", "exports", "window", "HTMLElement", "document", outputText)((id) => {
     assert.ok(Object.hasOwn(imports, id), "Unexpected dependency: " + id);
     return imports[id];
-  }, exports, win, class {});
+  }, exports, win, class {}, {querySelector:()=>null});
   return exports;
 }
 
@@ -59,6 +59,10 @@ test("all existing tabs, stage destinations and legacy hashes retain their meani
 test("real App keydown keeps Ctrl+0–7, Ctrl+O and hashchange destinations", () => {
   const effects = [], listeners = {}, visits = [];
   const state = { activeStudio:"overview", introVisible:true, navigateToStudio:(...args) => visits.push(args) };
+  state.copilotOpen = false;
+  state.inspectorOpen = false;
+  state.setCopilotOpen = value => {state.copilotOpen=value;};
+  state.setInspectorOpen = value => {state.inspectorOpen=value;};
   const useStudioStore = Object.assign((selector) => selector(state), {getState:() => state});
   const win = {
     location:{hash:""}, udDesktop:{whenBackendReady:async () => false},
@@ -83,6 +87,14 @@ test("real App keydown keeps Ctrl+0–7, Ctrl+O and hashchange destinations", ()
   });
   listeners.keydown({ctrlKey:true,key:"o",preventDefault(){}});
   assert.deepEqual(visits.pop(), ["site","intake"]);
+  listeners.keydown({ctrlKey:true,key:"/",preventDefault(){}});
+  assert.equal(state.copilotOpen,true);
+  assert.equal(state.inspectorOpen,false);
+  listeners.keydown({ctrlKey:true,key:"i",preventDefault(){}});
+  assert.equal(state.inspectorOpen,true);
+  listeners.keydown({key:"Escape",preventDefault(){}});
+  assert.equal(state.copilotOpen,false);
+  assert.equal(state.inspectorOpen,true);
   win.location.hash = "#/wb2/detail";
   listeners.hashchange();
   assert.deepEqual(visits.pop(), ["studio","detail"]);
@@ -98,18 +110,17 @@ function buttons(node) {
 function fixture() {
   const state = {
     activeStudio:"overview", activeInspectorTab:"projects", sidebarCollapsed:false,
-    inspectorOpen:false, inspectorPaneMode:"copilot", stageBus:{}, fusedPlots:[], fusedPlotsGeojson:null,
+    inspectorOpen:false, copilotOpen:false, stageBus:{}, fusedPlots:[], fusedPlotsGeojson:null,
     navigateToStudio:(id, tab) => {state.activeStudio = id; state.activeInspectorTab = tab;},
     setSettingsOpen:(value) => {state.settingsOpen = value;},
     setInspectorOpen:(value) => {state.inspectorOpen = value;},
-    setInspectorPaneMode:(mode) => {state.inspectorPaneMode = mode;},
   };
   const deps = {"../../store/studioRegistry":registry, "../../store/useStudioStore":{useStudioStore:() => state}};
   const {FloatingSidebar} = load("components/shell/FloatingSidebar.tsx", {
-    ...deps, "lucide-react":dep("lucide-react"), "../ui/MetricRow":{StatusDot:"span"},
+    ...deps, "lucide-react":dep("lucide-react"),
   });
   const {InspectorDrawer} = load("components/shell/InspectorDrawer.tsx", {
-    ...deps, "../ui/SegmentedControl":{SegmentedControl:"segment"}, "./CopilotPane":{CopilotPane:"copilot"},
+    ...deps, "../ui/SegmentedControl":{SegmentedControl:"segment"},
   });
   const tree = () => FloatingSidebar({sidebarRef:null});
   const sidebar = () => buttons(tree());
@@ -126,13 +137,13 @@ test("five task categories route directly, plus an independent fixed Nano Banana
   assert.deepEqual(sidebar().filter((b) => b["aria-label"] in targets).map((b) => b["aria-label"]), Object.keys(targets));
   for (const [name, destination] of Object.entries(targets)) {
     state.inspectorOpen = false;
-    state.inspectorPaneMode = "copilot";
+    state.copilotOpen = true;
     const link = find(name);
     assert.equal(state.inspectorOpen, false, "render must not reopen the inspector");
     link.onClick();
     assert.deepEqual([state.activeStudio,state.activeInspectorTab], destination);
-    assert.equal(state.inspectorOpen, true);
-    assert.equal(state.inspectorPaneMode, "inspector");
+    assert.equal(state.inspectorOpen,!["site","studio","nano-banana"].includes(destination[0]));
+    assert.equal(state.copilotOpen,true);
     assert.equal(find(name)["aria-current"], "page");
   }
   assert.equal(find("Nano Banana 画室")["data-testid"], "sidebar-nano-banana");
@@ -157,9 +168,46 @@ test("all task actions work with the inspector hidden and either sidebar width",
         assert.deepEqual([state.activeStudio,state.activeInspectorTab], [id,task.id]);
         assert.equal(find(task.title)["aria-current"], "step");
         assert.ok(find(task.title).title.includes(" → " + task.title + " → "));
-        assert.equal(drawer().props.hidden,false);
+        assert.equal(drawer().props.hidden,["studio","nano-banana"].includes(id) || task.id === "intake");
       }
     }
+  }
+});
+
+test("real store, toolbar and inspector are independent and never substitute AI for the task panel", () => {
+  const {useStudioStore} = load("store/useStudioStore.ts", {
+    zustand:dep("zustand"), "../services/apiClient":{}, "./studioRegistry":registry,
+  },{location:{hash:""}});
+  const get = useStudioStore.getState;
+  const deps = {
+    "../../store/studioRegistry":registry,"../../store/useStudioStore":{useStudioStore:get},
+    "lucide-react":dep("lucide-react"),
+  };
+  const {UnifiedToolbar} = load("components/shell/UnifiedToolbar.tsx",{
+    ...deps, react:{useEffect(){}}, "../../services/apiClient":{},
+    "../../store/updateState":{useUpdateState:()=>({})},
+    "../ui/AppleButton":{AppleButton:"button"},"./ProjectSwitcherMenu":{},
+  });
+  const {InspectorDrawer} = load("components/shell/InspectorDrawer.tsx",{
+    ...deps,"../ui/SegmentedControl":{SegmentedControl:"segment"},
+  });
+  const toggle=()=>buttons(UnifiedToolbar({})).find(b=>b["data-testid"]==="toolbar-copilot");
+  for(const folded of [true,false]) {
+    get().setInspectorOpen(!folded);
+    assert.equal(toggle()["aria-expanded"],false);
+    toggle().onClick();
+    assert.equal(get().copilotOpen,true);
+    assert.equal(InspectorDrawer({}).props.hidden,folded);
+    assert.ok(!JSON.stringify(InspectorDrawer({})).includes("AI 助手"));
+    get().setInspectorOpen(folded);
+    assert.equal(get().copilotOpen,true);
+    toggle().onClick();
+    assert.equal(get().copilotOpen,false);
+    assert.equal(get().inspectorOpen,folded);
+    get().setInspectorPaneMode("copilot");
+    assert.equal(get().copilotOpen,true);
+    assert.equal(get().inspectorOpen,folded);
+    get().setCopilotOpen(false);
   }
 });
 
