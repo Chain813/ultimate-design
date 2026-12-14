@@ -38,7 +38,6 @@ import type {
 } from "../../types/api";
 import type {
   UdHotUpdateCheckResult,
-  UdUrbanDrawAccount,
 } from "../../vite-env";
 import { requestUpdateRestart, updateMonitor, useUpdateState } from "../../store/updateState";
 const OFFICIAL_GOOGLE_GEMINI_URL = "https://generativelanguage.googleapis.com";
@@ -134,6 +133,7 @@ export function SettingsSheet() {
     urbanDrawSession,
     urbanDrawWallet,
     urbanDrawWalletLoading,
+    invalidateUrbanDrawState,
     refreshUrbanDrawState,
     openUrbanDrawRecharge,
   } = useStudioStore();
@@ -349,10 +349,8 @@ export function SettingsSheet() {
     ok: boolean;
     message: string;
     latencyMs?: number;
-    balanceYuan?: string;
     model?: string;
   } | null>(null);
-  const [urbanDrawAccount, setUrbanDrawAccount] = useState<UdUrbanDrawAccount | null>(null);
   const [urbanDrawLoggingIn, setUrbanDrawLoggingIn] = useState(false);
   const [urbanDrawDisconnecting, setUrbanDrawDisconnecting] = useState(false);
   const [urbanDrawFeedback, setUrbanDrawFeedback] = useState<{
@@ -377,6 +375,9 @@ export function SettingsSheet() {
       settingsOpenerRef.current = null;
     }
   }, [settingsOpen]);
+  useLayoutEffect(() => {
+    if (settingsOpen) void refreshUrbanDrawState();
+  }, [settingsOpen, refreshUrbanDrawState]);
   useEffect(() => {
     setBaseline(null);
     applyForm(EMPTY_FORM);
@@ -387,12 +388,6 @@ export function SettingsSheet() {
     setSettingsFeedback(null);
     setImageTestFeedback(null);
     setUrbanDrawFeedback(null);
-    void refreshUrbanDrawState();
-    void window.udDesktop?.getUrbanDrawAccount?.()
-      .then((acct) => {
-        if (current && acct) setUrbanDrawAccount(acct);
-      })
-      .catch(() => {});
     apiGet<SystemSettingsPayload>("/api/v1/system/settings")
       .then((res) => {
         if (!current) return;
@@ -445,18 +440,10 @@ export function SettingsSheet() {
     normalizedGeminiUrl === "https://draw.jiyan.ink";
   const isGoogleDefaultActive =
     normalizedGeminiUrl === normalizeUrlCompare(OFFICIAL_GOOGLE_GEMINI_URL);
-  const effectiveUrbanDrawConnected = Boolean(
-    urbanDrawAccount?.connected || urbanDrawSession?.connected
-  );
-  const connectedEmailDisplay =
-    urbanDrawWallet?.email_masked ||
-    urbanDrawAccount?.email_masked ||
-    urbanDrawSession?.email_masked ||
-    urbanDrawAccount?.username ||
-    urbanDrawSession?.username ||
-    "已授权账号";
-  const connectedDeviceDisplay =
-    urbanDrawAccount?.device_name || urbanDrawSession?.device_name || "";
+  const effectiveUrbanDrawConnected = !urbanDrawWalletLoading && !urbanDrawDisconnecting &&
+    !urbanDrawLoggingIn && urbanDrawSession?.connected === true;
+  const connectedEmailDisplay = urbanDrawSession?.email_masked || urbanDrawSession?.username || "已授权账号";
+  const connectedDeviceDisplay = urbanDrawSession?.device_name || "";
   const currentGeminiOrigin = extractUrlOrigin(
     settingsForm.gemini_base_url || OFFICIAL_GOOGLE_GEMINI_URL
   );
@@ -481,6 +468,9 @@ export function SettingsSheet() {
     }
 
     setUrbanDrawLoggingIn(true);
+    revision.current++;
+    setImageTestFeedback(null);
+    invalidateUrbanDrawState();
     setUrbanDrawFeedback({
       tone: "info",
       text: "已在系统浏览器打开 UrbanDraw 授权页，请在浏览器中确认登录…",
@@ -489,7 +479,7 @@ export function SettingsSheet() {
     try {
       const res = await window.udDesktop.startUrbanDrawLogin();
       if (res?.ok && res.account) {
-        setUrbanDrawAccount(res.account);
+        invalidateUrbanDrawState();
         setImageTestFeedback(null);
 
         const savedIsUrbanDraw =
@@ -602,21 +592,16 @@ export function SettingsSheet() {
   const handleDisconnectUrbanDraw = async () => {
     if (urbanDrawDisconnecting) return;
     setUrbanDrawDisconnecting(true);
+    revision.current++;
+    setImageTestFeedback(null);
+    invalidateUrbanDrawState();
     setUrbanDrawFeedback(null);
     try {
       const res = window.udDesktop?.disconnectUrbanDraw
         ? await window.udDesktop.disconnectUrbanDraw()
         : (await deleteUrbanDrawSession(), { ok: true, remoteRevoked: true as boolean, warning: undefined as string | undefined });
-      setUrbanDrawAccount({
-        connected: false,
-        device_id: "",
-        device_name: "",
-        email_masked: "",
-        username: "",
-        expires_at: "",
-        api_base_url: URBANDRAW_CLOUD_URL,
-        web_base_url: "https://draw.jiyan.ink",
-      });
+      if (!res?.ok) throw new Error("未能确认断开状态。");
+      invalidateUrbanDrawState();
       await Promise.all([refreshSystemHud(), refreshUrbanDrawState()]);
       if (res?.warning) {
         setUrbanDrawFeedback({ tone: "warn", text: res.warning });
@@ -660,12 +645,6 @@ export function SettingsSheet() {
         sd_url: settingsForm.sd_api_url || "http://127.0.0.1:7860",
       });
       if (check !== revision.current) return;
-      const rawBalance =
-        res?.balance_yuan !== undefined &&
-        res?.balance_yuan !== null &&
-        String(res.balance_yuan).trim() !== ""
-          ? String(res.balance_yuan).trim()
-          : undefined;
       const rawLatency =
         typeof res?.latency_ms === "number" && res.latency_ms > 0
           ? Math.round(res.latency_ms)
@@ -675,7 +654,6 @@ export function SettingsSheet() {
         ok: res?.ok === true,
         message: res?.ok === true ? "生图接口连接正常" : "未能连通生图服务，请检查配置。",
         latencyMs: rawLatency,
-        balanceYuan: rawBalance,
         model: res?.model ? String(res.model) : undefined,
       });
     } catch {
@@ -1039,6 +1017,7 @@ export function SettingsSheet() {
                       <AppleButton
                         variant="tinted"
                         size="sm"
+                        disabled={!urbanDrawWallet?.available || urbanDrawWallet.auth_mode !== "device"}
                         onClick={() => openUrbanDrawRecharge()}
                       >
                         <Wallet className="h-3.5 w-3.5" />
@@ -1074,7 +1053,7 @@ export function SettingsSheet() {
                       variant="prominent"
                       size="sm"
                       data-testid="urbandraw-one-click-login-btn"
-                      disabled={!baseline || settingsSaving}
+                      disabled={!baseline || settingsSaving || urbanDrawWalletLoading || urbanDrawDisconnecting}
                       onClick={() => void handleUrbanDrawOneClickLogin()}
                     >
                       <LogIn className="h-3.5 w-3.5" />
@@ -1132,11 +1111,15 @@ export function SettingsSheet() {
                   {urbanDrawFeedback.text}
                 </div>
               )}
-              {!urbanDrawWalletLoading && !settingsSaving && !urbanDrawLoggingIn && !urbanDrawDisconnecting &&
-                urbanDrawWallet?.connected &&
-                (urbanDrawWallet.auth_mode === "device" ? effectiveUrbanDrawConnected : !effectiveUrbanDrawConnected) && (
-                  <UrbanDrawLedger wallet={urbanDrawWallet} />
-                )}
+              {!settingsSaving && !urbanDrawLoggingIn && !urbanDrawDisconnecting && (
+                urbanDrawWalletLoading ? <p role="status">正在核对账户与钱包…</p> :
+                urbanDrawWallet?.connected && urbanDrawWallet.available && urbanDrawSession &&
+                (urbanDrawWallet.auth_mode === "device" ? urbanDrawSession.connected :
+                  urbanDrawWallet.auth_mode === "manual_key" && !urbanDrawSession.connected)
+                  ? <UrbanDrawLedger wallet={urbanDrawWallet} />
+                  : (!urbanDrawSession || urbanDrawSession.connected) &&
+                    <p role="status">钱包暂不可用，请稍后重新打开设置。</p>
+              )}
               </details>
             </section>
 
@@ -1737,15 +1720,8 @@ export function SettingsSheet() {
                     </span>
                   </div>
 
-                  {(typeof imageTestFeedback.latencyMs === "number" ||
-                    Boolean(imageTestFeedback.balanceYuan)) && (
+                  {typeof imageTestFeedback.latencyMs === "number" && (
                     <div className="flex shrink-0 items-center gap-1.5">
-                      {imageTestFeedback.balanceYuan && (
-                        <span className="apple-badge-neutral ud-tabular bg-white text-[var(--label-primary)]">
-                          <Wallet className="h-3 w-3" />
-                          <span>余额 ¥{imageTestFeedback.balanceYuan}</span>
-                        </span>
-                      )}
                       {typeof imageTestFeedback.latencyMs === "number" &&
                         imageTestFeedback.latencyMs > 0 && (
                           <span className="apple-badge-neutral ud-tabular bg-white text-[var(--label-primary)]">

@@ -52,6 +52,7 @@ class Extraction:
     character_count: int = 0
     truncated: bool = False
     blocks: list[Block] = field(default_factory=list)
+    raster_folio: bool = False
 
     def add(self, text: str, image=False, *, heading=False, failed=False):
         self.processed_units += 1
@@ -76,7 +77,8 @@ class Extraction:
     @property
     def status(self) -> ParseStatus:
         if self.blocks:
-            return "partial" if self.truncated or self.failed_units or self.image_units else "parsed"
+            incomplete = self.truncated or self.failed_units or self.image_units or self.raster_folio
+            return "partial" if incomplete else "parsed"
         if self.failed_units:
             return "failed"
         return "needs_ocr" if self.image_units else "no_text"
@@ -104,6 +106,32 @@ def file_kind(name: str, raw: bytes) -> Kind:
     return kind
 
 
+def _raster_folio(page, text: str, page_no: int) -> bool:
+    """Only signal limited text extraction; never discard the folio or assert that a drawing is a scan."""
+    label = text.strip()
+    if not re.fullmatch(r"[0-9]{1,4}", label) or int(label) != page_no or page.rotation:
+        return False
+    try:
+        w, h = page.rect.width, page.rect.height
+        words = page.get_text("words")
+        if (
+            not w
+            or not h
+            or len(words) != 1
+            or words[0][1] < 0.9 * h
+            or not 0 < words[0][3] - words[0][1] <= min(24, 0.03 * h)
+        ):
+            return False
+        for image in page.get_image_info():
+            x0, y0, x1, y1 = image["bbox"]
+            dx, dy = min(w, x1) - max(0, x0), min(h, y1) - max(0, y0)
+            if dx >= 0.75 * w and dy >= 0.60 * h and dx * dy >= 0.55 * w * h:
+                return True
+    except (IndexError, KeyError, RuntimeError, TypeError, ValueError):
+        return False  # Do not turn readable text into an extraction failure on optional image inspection.
+    return False
+
+
 def _pdf(raw: bytes) -> Extraction:
     import pymupdf
 
@@ -118,6 +146,8 @@ def _pdf(raw: bytes) -> Extraction:
                 page = doc.load_page(index)
                 text = page.get_text("text", sort=True)
                 image = not text.strip() and bool(page.get_image_info())
+                if not result.raster_folio and _raster_folio(page, text, index + 1):
+                    result.raster_folio = True
             except (ValueError, RuntimeError, IndexError):
                 result.add("", failed=True)
             else:
@@ -155,6 +185,24 @@ def _relationships(archive: ZipFile, name: str, kind: str) -> dict[str, str]:
             raise InvalidDocument
         result[key] = node.attrib["Target"]
     return result
+
+
+def _paragraph_text(paragraph, ns: str) -> str:
+    # Adjacent styled runs form a word. Real tabs and line breaks must not join numeric values.
+    # Do not read tab-stop settings as text or double-count nested text-box paragraphs.
+    chunks = []
+    stack = list(reversed(paragraph))
+    while stack:
+        node = stack.pop()
+        if node.tag == ns + "t":
+            chunks.append(node.text or "")
+        elif node.tag in (ns + "tab", ns + "ptab"):
+            chunks.append("\t")
+        elif node.tag in (ns + "br", ns + "cr"):
+            chunks.append("\n")
+        elif node.tag not in (ns + "p", ns + "pPr", ns + "rPr"):
+            stack.extend(reversed(node))
+    return "".join(chunks)
 
 
 def _office(raw: bytes, kind: Kind) -> Extraction:
@@ -208,7 +256,7 @@ def _office(raw: bytes, kind: Kind) -> Extraction:
                     break
                 style = paragraph.find(_W + "pPr/" + _W + "pStyle")
                 label = style.get(_W + "val", "") if style is not None else ""
-                text = "".join(node.text or "" for node in paragraph.iter(_W + "t"))
+                text = _paragraph_text(paragraph, _W)
                 image = any(node.tag in (_W + "drawing", _W + "pict") for node in paragraph.iter())
                 result.add(text, image, heading=label.lower().startswith(("heading", "title", "标题")))
             return result
@@ -233,7 +281,7 @@ def _office(raw: bytes, kind: Kind) -> Extraction:
             slide = _xml(archive, path)
             if slide.tag != _P + "sld":
                 raise InvalidDocument
-            text = "\n".join("".join(t.text or "" for t in p.iter(_A + "t")) for p in slide.iter(_A + "p"))
+            text = "\n".join(_paragraph_text(p, _A) for p in slide.iter(_A + "p"))
             result.add(text, next(slide.iter(_P + "pic"), None) is not None)
         return result
 

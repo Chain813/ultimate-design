@@ -282,8 +282,12 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
   }, []);
 
   // Stage 00-03 Assets sub-view states
-  const [ingestLayerType, setIngestLayerType] = useState<LayerIngestType>("plots");
+  const [ingestLayerType, selectLayer] = useState<LayerIngestType>("plots");
   const [sourceCrs, setSourceCrs] = useState("");
+  const setIngestLayerType = useCallback((layer: LayerIngestType) => {
+    selectLayer(layer);
+    setSourceCrs("");
+  }, []);
   const [mpiNotice, setMpiNotice] = useState("");
   const [ingestStatusMsg, setIngestStatusMsg] = useState<string>("");
   const [ingesting, setIngesting] = useState<boolean>(false);
@@ -823,12 +827,17 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
     }
   }, [activeProjectId, bumpMvtRevision, refreshFusedPlots, refreshSystemHud, loadAssetsCatalogAndStreetview]);
 
-  const handlePickNativeLocalFile = useCallback(async (layer: LayerIngestType = ingestLayerType) => {
+  const handlePickNativeLocalFile = useCallback(async (target?: "boundary") => {
     if (ingesting || picker.current || upload.current || activeProjectId !== useStudioStore.getState().activeProjectId) return;
+    // The map shortcut never inherits a hidden panel hint. A picker owns its
+    // captured hint even in the browser fallback; cancelling cannot leave it armed.
+    const layer = target ?? ingestLayerType;
+    const crs = target ? "" : sourceCrs;
+    setSourceCrs("");
     if (!window.udDesktop?.pickFile) {
       const input = fileInputRef.current;
       if (!input) return;
-      fileTarget.current = { project: activeProjectId, layer, crs: sourceCrs };
+      fileTarget.current = { project: activeProjectId, layer, crs };
       input.value = "";
       input.click();
       return;
@@ -840,7 +849,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
         title: layer === "boundary" ? "选择研究红线 · 校验通过后替换当前工程红线" : "选择本地规划矢量 / SHP / GeoJSON / DXF / CSV 文件",
         filters: [{ name: "空间矢量与规划数据", extensions: VECTOR_FILE_EXTENSIONS }],
       });
-      if (picker.current === token && paths?.[0]) await ingestVector(paths[0], layer, sourceCrs);
+      if (picker.current === token && paths?.[0]) await ingestVector(paths[0], layer, crs);
     } catch {
       if (picker.current === token) setIngestStatusMsg("无法打开本地文件选择器。");
     } finally {
@@ -925,11 +934,14 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
 
   // Stage 00: Handle Drag & Drop or File Input Upload
   const handleFilesSelected = useCallback(
-    async (files: FileList | null, target?: "boundary") => {
-      if (!files || files.length === 0) return;
+    async (files: FileList | null, target?: "boundary" | "intake") => {
+      if (!files || files.length === 0 || ingesting || picker.current || upload.current ||
+          activeProjectId !== useStudioStore.getState().activeProjectId) return;
       const file = files[0];
+      const crs = target === "intake" ? sourceCrs : "";
+      setSourceCrs("");
+      if (crs.trim() && files.length !== 1) return setIngestStatusMsg("手动源坐标系仅适用于单个文件，请重新选择。");
       if (target === "boundary") {
-        if (ingesting || picker.current || upload.current || activeProjectId !== useStudioStore.getState().activeProjectId) return;
         if (files.length !== 1) return setIngestStatusMsg("一次只能拖入一个研究红线文件。");
         const extension = file.name.slice(file.name.lastIndexOf(".") + 1).toLowerCase();
         if (!file.name.includes(".") || !VECTOR_FILE_EXTENSIONS.includes(extension))
@@ -942,7 +954,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
         return extractDocument(file);
       }
 
-      await ingestVector(resolveDroppedFilePath(file) || file, target ?? ingestLayerType, sourceCrs);
+      await ingestVector(resolveDroppedFilePath(file) || file, target === "boundary" ? target : ingestLayerType, crs);
     },
     [activeProjectId, sourceCrs, navigateToStudio, ingestLayerType, extractDocument, ingestVector, ingesting]
   );

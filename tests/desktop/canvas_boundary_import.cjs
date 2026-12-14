@@ -79,7 +79,9 @@ async function survey(t) {
     ctx.button=all(tree).find(e=>e.props["data-testid"]==="canvas-import-boundary")?.props;
     ctx.download=all(tree).find(e=>e.type==="boundary-download")?.props;
     ctx.materials=all(tree).find(e=>e.type==="materials")?.props;
-    ctx.input=all(SiteIntakePanel({model:ctx.model})).find(e=>e.type==="input" && e.props.type==="file")?.props;
+    const intake=all(SiteIntakePanel({model:ctx.model}));
+    ctx.input=intake.find(e=>e.type==="input" && e.props.type==="file")?.props;
+    ctx.drop=intake.find(e=>e.props["data-testid"]==="layer-drop-target")?.props;
     return null;
   });
   await ctx.render();
@@ -97,7 +99,8 @@ test("canvas imports a boundary through the existing picker even while both pane
   await act(()=>{ h.button.onClick();h.button.onClick(); });
   assert.equal(h.picks,1);
   assert.deepEqual(h.requests,[{path:"/api/v1/assets/ingest/local",
-    data:{file_path:"fixture.geojson",layer_type:"boundary",project_id:"north",source_crs:"EPSG:32650"}}]);
+    data:{file_path:"fixture.geojson",layer_type:"boundary",project_id:"north",source_crs:undefined}}]);
+  assert.equal(h.model.sourceCrs,"");
   assert.deepEqual(h.bumps,[31]);
   assert.equal(h.refresh.at(-1),true);
   assert.match(h.model.ingestStatusMsg,/boundary.+2/);
@@ -174,7 +177,8 @@ test("boundary card consumes the drop exactly once and never sends documents or 
   assert.equal(stopped,10);
   assert.equal(h.requests.length,1);
   assert.equal(h.requests[0].data.layer_type,"boundary");
-  assert.equal(h.requests[0].data.source_crs,"EPSG:32650");
+  assert.equal(h.requests[0].data.source_crs,undefined);
+  assert.equal(h.model.sourceCrs,"");
   assert.equal(h.requests[0].data.file.name,"redline.GEOJSON");
   assert.equal(h.model.ingestLayerType,"plots");
   assert.equal(h.refresh.at(-1),true);
@@ -185,6 +189,65 @@ test("boundary card consumes the drop exactly once and never sends documents or 
   await h.render();
   await act(()=>late({dataTransfer:{files:[vector]},preventDefault(){},stopPropagation(){}}));
   assert.equal(h.requests.length,2,"old project callback cannot write into a new project");
+});
+
+test("panel CRS is consumed once by the selected file, even across cancellation and an invalid reply",async t=>{
+  const h=await survey(t);
+  await act(()=>h.model.setIngestLayerType("boundary"));
+  await act(()=>h.model.setSourceCrs(" EPSG:3857 "));
+  h.pick=async()=>["plain.shp"];
+  await act(()=>h.model.handlePickNativeLocalFile());
+  assert.equal(h.requests[0].data.source_crs,"EPSG:3857");
+  assert.equal(h.model.sourceCrs,"");
+  h.pick=async()=>["tagged.geojson"];
+  await act(()=>h.button.onClick());
+  assert.equal(h.requests[1].data.source_crs,undefined);
+  await act(()=>h.model.setSourceCrs("EPSG:4326"));
+  h.pick=async()=>[];
+  await act(()=>h.model.handlePickNativeLocalFile());
+  assert.equal(h.model.sourceCrs,"");
+  await act(()=>h.model.setSourceCrs("EPSG:3857"));
+  h.pick=async()=>["wrong.shp"];
+  h.reply=()=>{throw Error("冲突");};
+  await act(()=>h.model.handlePickNativeLocalFile());
+  assert.match(h.model.ingestStatusMsg,/冲突/);
+  assert.equal(h.model.sourceCrs,"");
+  assert.equal(h.bumps.length,2);
+  await act(()=>h.model.setSourceCrs("EPSG:3857"));
+  await act(()=>h.model.setIngestLayerType("roads"));
+  assert.equal(h.model.sourceCrs,"");
+});
+
+test("manual CRS is scoped to panel drop or its own browser picker, not the canvas or another project",async t=>{
+  const h=await survey(t);
+  window.udDesktop=undefined;
+  const files=[new File(["shape"],"plain.zip")];
+  const drop=list=>act(()=>h.drop.onDrop({preventDefault(){},stopPropagation(){},dataTransfer:{files:list}}));
+  await act(()=>h.model.setSourceCrs("EPSG:3857"));
+  await drop([...files,...files]);
+  assert.equal(h.requests.length,0);
+  assert.equal(h.model.sourceCrs,"");
+  await act(()=>h.model.setSourceCrs(" EPSG:3857 "));
+  await drop(files);
+  assert.equal(h.requests[0].data.source_crs,"EPSG:3857");
+  assert.equal(h.model.sourceCrs,"");
+  await act(()=>h.model.setSourceCrs("EPSG:4326"));
+  await act(()=>h.model.handleFilesSelected(files));
+  assert.equal(h.requests[1].data.source_crs,undefined);
+  await act(()=>h.model.setSourceCrs("EPSG:3857"));
+  await act(()=>h.model.handlePickNativeLocalFile());
+  assert.equal(h.model.sourceCrs,"");
+  await act(()=>h.input.onChange({target:{files}}));
+  assert.equal(h.requests[2].data.source_crs,"EPSG:3857");
+  await act(()=>h.model.setSourceCrs("EPSG:3857"));
+  await act(()=>h.button.onClick());
+  await act(()=>h.input.onChange({target:{files}}));
+  assert.equal(h.requests[3].data.source_crs,undefined);
+  await act(()=>h.model.setSourceCrs("EPSG:3857"));
+  await act(()=>h.model.handlePickNativeLocalFile());
+  h.store.activeProjectId="south";await h.render();
+  await act(()=>h.input.onChange({target:{files}}));
+  assert.equal(h.requests.length,4);
 });
 
 test("saved-boundary download uses authenticated bytes; project changes and in-progress edits cannot leak a file",async t=>{

@@ -3406,6 +3406,8 @@ class SpatialEngineV2:
             "poi": self._ingest_poi, "traffic": self._ingest_traffic,
             "gvi": self._ingest_gvi, "nlp": self._ingest_nlp,
         }
+        if source_crs and len(sources) != 1:
+            raise ValueError("手动源坐标系只适用于单个未标注文件，请逐个导入。")
         for layer, source in sources.items():
             if layer not in vector_readers and layer not in csv_readers:
                 raise ValueError(f"不支持的图层类型：{layer}")
@@ -3503,11 +3505,21 @@ class SpatialEngineV2:
         import geopandas as gpd
 
         try:
+            from pyproj import CRS
+
             data = gpd.read_file(source)
+            # A one-file hint may supply a missing CRS, never redefine a tagged dataset.
+            # Compare definitions, not labels: CRS84 and EPSG:4326 use different axis metadata.
             if source_crs:
-                data = data.set_crs(source_crs, allow_override=True)
+                if not isinstance(source_crs, str):
+                    raise ValueError("请填写有效的源坐标系，例如 EPSG:3857。")
+                hint = CRS.from_user_input(source_crs.strip())
+                if data.crs is None:
+                    data = data.set_crs(hint)
+                elif not CRS.from_user_input(data.crs).equals(hint, ignore_axis_order=True):
+                    raise ValueError("文件自带坐标系与手填值冲突，未替换图层。请清空手填值后重新导入。")
             if data.crs is None:
-                raise ValueError("文件缺少坐标系，请指定源坐标系。")
+                raise ValueError("文件缺少坐标系。请在图层导入面板选择对应图层，填写本次源坐标系后重新选取文件。")
             data = data.to_crs("EPSG:4326")
             if data.empty or not (data.geometry.is_valid & ~data.geometry.is_empty & data.geometry.notna()).all():
                 raise ValueError("图层为空或含无效几何，请检查自相交、空几何等问题。")

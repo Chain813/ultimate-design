@@ -25,7 +25,8 @@ MASK = dict(boundary=True, buildings=True, roads=True, water=True)
 
 
 @pytest.fixture()
-def qa(tmp_path, monkeypatch):
+def qa(tmp_path, monkeypatch, request):
+    handoff = request.node.name.startswith("test_handoff_")
     monkeypatch.setenv("UD_USER_DATA_DIR", str(tmp_path))
     session = token_hex(16)
     monkeypatch.setenv("UD_SESSION_TOKEN", session)
@@ -37,7 +38,8 @@ def qa(tmp_path, monkeypatch):
         reg["projects"][key] = {"project_id": key}
     reg["active_project_id"] = "north"
     engine._write_registry(reg)
-    db = duckdb.connect(":memory:", config={"autoinstall_known_extensions": "false", "threads": "1"})
+    storage = str(engine.projects_root / "north/workspace.duckdb") if handoff else ":memory:"
+    db = duckdb.connect(storage, config={"autoinstall_known_extensions": "false", "threads": "1"})
     db.execute("LOAD spatial")
     engine._ensure_empty_schema(db, tmp_path)
     db.execute("""
@@ -68,7 +70,10 @@ def qa(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "get_effective_setting", lambda key, default=None: default)
     monkeypatch.setattr(api, "resolve_project_plot", lambda *args: ({"name": "QA"}, []))
     monkeypatch.setattr(api, "_resolve_target_plot_and_candidates", lambda: ({"name": "QA"}, []))
-    monkeypatch.setattr(api, "_scan_aigc_gallery_and_basemaps", lambda: ([], []))
+    if handoff:
+        monkeypatch.setattr(api, "uses_demo_site", lambda: False)
+    else:
+        monkeypatch.setattr(api, "_scan_aigc_gallery_and_basemaps", lambda: ([], []))
     monkeypatch.setattr(api, "save_stage_output", Mock())
     monkeypatch.setattr(api, "get_job_manager", lambda: state.jobs)
     monkeypatch.setattr(api, "GeminiImageEngine", state.provider)
@@ -218,7 +223,7 @@ def test_exact_png_and_extra_upload_single_use_after_concurrent_submit(qa, tmp_p
     image = BytesIO()
     Image.new("RGB", (20, 20), "red").save(image, "PNG")
     upload = qa.client.post(URL + "upload-reference", json={
-        "filename": "extra.png", "data_base64": b64encode(image.getvalue()).decode(),
+        "project_id": "north", "filename": "extra.png", "data_base64": b64encode(image.getvalue()).decode(),
     }).json()
     extra = Path(upload["file_path"])
     original_extra = extra.read_bytes()
@@ -292,7 +297,7 @@ def test_photo_and_text_paths_without_scene_remain_independent(qa):
     image = BytesIO()
     Image.new("RGB", (16, 16), "blue").save(image, "PNG")
     upload = qa.client.post(URL + "upload-reference", json={
-        "filename": "reference.png", "data_base64": b64encode(image.getvalue()).decode(),
+        "project_id": "north", "filename": "reference.png", "data_base64": b64encode(image.getvalue()).decode(),
     }).json()
     for mode in ("photo_guided", "text_only"):
         payload = {"project_id": "north", "provider": "gemini", "generation_mode": mode, "prompt": "QA"}
@@ -302,3 +307,141 @@ def test_photo_and_text_paths_without_scene_remain_independent(qa):
         qa.jobs.submit_job.call_args.kwargs["fn"](Mock())
         ref = qa.provider.return_value.generate.call_args.kwargs["reference_image"]
         assert ref == (Path(upload["file_path"]) if mode == "photo_guided" else None)
+
+
+# The comparison router checks the actual backing database, not a stand-in object.
+# Preserve the existing in-memory fixture for every non-handoff test.
+def _lock_parcel(qa, parcel="1", title="QA", updated_at=1.0):
+    import json
+    db = qa.db
+    db.execute("CREATE TABLE IF NOT EXISTS stage_bus(stage_code VARCHAR, key VARCHAR, "
+               "payload_json VARCHAR, updated_at DOUBLE, PRIMARY KEY(stage_code,key))")
+    db.execute("INSERT OR REPLACE INTO stage_bus VALUES ('04','target_plot',?,?)",
+               [json.dumps({"plot_id": parcel, "name": title}), updated_at])
+
+
+def _local_reference(qa, project="north", name="QA.png", color="blue"):
+    data = BytesIO()
+    Image.new("RGB", (40, 36), color).save(data, "PNG")
+    return qa.client.post(URL + "upload-reference", json={
+        "project_id": project, "filename": name, "data_base64": b64encode(data.getvalue()).decode(),
+    })
+
+
+def _send_photo(qa, item):
+    return submit(qa, {"project_id": "north", "generation_mode": "photo_guided",
+                       "base_scope": "plot", "base_plot_id": "1", "target_plot_name": "QA",
+                       "comparison_plot_id": "1", "provider": "gemini", "prompt": "QA fixture",
+                       "reference_image_paths": [item["file_path"]], "base_image_path": item["file_path"]})
+
+
+def _run_and_reopen(qa):
+    import json
+    outcome = qa.jobs.submit_job.call_args.kwargs["fn"](Mock())
+    path = Path(outcome["output_path"])
+    assert path.is_file()
+    with Image.open(path) as generated:
+        generated.verify()
+    page = qa.client.get(URL + "config").json()
+    assert page["project_id"] == "north"
+    item = next(e for e in page["gallery"] if e["image_url"] == outcome["image_url"])
+    origin = item["comparison_origin"]
+    assert origin == outcome["comparison_origin"]
+    assert origin["project_id"] == "north" and origin["plot_id"] == origin["base_plot_id"] == "1"
+    sidecar = json.loads(path.with_suffix(".json").read_text(encoding="utf8"))["comparison_origin"]
+    assert all(x not in str(sidecar) for x in ("prompt", "token", "file_path", "output_path", str(path.parent)))
+    assert sidecar["after_sha256"] == sha256(path.read_bytes()).hexdigest()
+    return item
+
+
+def _send_pair(qa, item, original=None, **fields):
+    body = {"project_id": "north", "plot_id": "1", "plot_name": "QA",
+            "stage15_item_id": item["filename"], "after_url": item["image_url"]}
+    if original:
+        body["before_url"] = original["image_url"]
+    return qa.client.post("/api/v1/aigc/stage10/before-after", json={**body, **fields})
+
+
+def test_handoff_photo_history_and_late_reference(qa):
+    _lock_parcel(qa)
+    ref = _local_reference(qa).json()
+    assert ref["project_id"] == "north" and Path(ref["file_path"]).is_file()
+    sent = _send_photo(qa, ref)
+    assert sent.status_code == 200, sent.text
+    item = _run_and_reopen(qa)
+    assert item["comparison_origin"]["before_id"] == "uploads/" + ref["filename"]
+    original = Path(ref["file_path"])
+    used = qa.provider.return_value.generate.call_args.kwargs["reference_image"]
+    assert (used if isinstance(used, bytes) else Path(used).read_bytes()) == original.read_bytes()
+    ok = _send_pair(qa, item, ref)
+    assert ok.status_code == 200 and ok.json()["before_image_url"] == ref["image_url"]
+    different = _local_reference(qa, color="green").json()
+    assert _send_pair(qa, item, different).status_code == 409
+    assert _send_pair(qa, item).status_code == 409
+    original.write_bytes(Path(different["file_path"]).read_bytes())
+    assert _send_pair(qa, item, ref).status_code == 409
+    _lock_parcel(qa, "2", "Second")
+    assert _send_pair(qa, item, ref).status_code == 409
+    qa.db.execute("DELETE FROM stage_bus WHERE stage_code='04'")
+    assert _send_pair(qa, item, ref).status_code == 409
+    assert qa.provider.return_value.generate.call_count == 1
+
+
+def test_handoff_verified_white_png_and_legacy_history(qa):
+    _lock_parcel(qa)
+    p = preview(qa, scene=options(water=False))
+    sent = submit(qa, {**request_for(p), "comparison_plot_id": "1"})
+    assert sent.status_code == 200, sent.text
+    item = _run_and_reopen(qa)
+    assert item["comparison_origin"]["before_id"] is None
+    assert qa.provider.return_value.generate.call_args.kwargs["reference_image"] == Path(p["file_path"]).read_bytes()
+    ok = _send_pair(qa, item)
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["before_image_url"] is None and ok.json()["after_image_url"] == item["image_url"]
+    path = Path(item["output_path"])
+    original = path.read_bytes()
+    path.write_bytes(b"invalidated")
+    assert _send_pair(qa, item).status_code == 409
+    path.write_bytes(original)
+    path.with_suffix(".json").write_text("{}")
+    gallery = qa.client.get(URL + "config").json()["gallery"]
+    assert gallery[0]["image_url"] == item["image_url"] and gallery[0]["comparison_origin"] is None
+    assert _send_pair(qa, item).status_code == 409
+    assert _send_pair(qa, item, stage15_item_id=None).status_code == 200
+
+
+def test_handoff_reject_wrong_project_and_race_before_provider(qa, tmp_path):
+    _lock_parcel(qa)
+    assert _local_reference(qa, project="south").status_code == 409
+    assert qa.client.post(URL + "upload-reference", json={"filename": "old.png", "data_base64": "AA"}).status_code == 422
+    ref = _local_reference(qa).json()
+    assert _send_photo(qa, ref).status_code == 200
+    _lock_parcel(qa, "2", "Second")
+    with pytest.raises(Exception, match="锁定|变化"):
+        qa.jobs.submit_job.call_args.kwargs["fn"](Mock())
+    qa.provider.assert_not_called()
+    reg = qa.engine._ensure_registry()
+    reg["active_project_id"] = "south"
+    qa.engine._write_registry(reg)
+    assert _local_reference(qa).status_code == 409
+    assert len(list((tmp_path / "output/aigc/north/uploads").glob("*.png"))) == 1
+    assert not (tmp_path / "output/aigc/south").exists()
+
+def test_handoff_preserves_existing_pair_without_matching_before(qa):
+    _lock_parcel(qa)
+    first = _local_reference(qa, color="coral").json()
+    assert _send_photo(qa, first).status_code == 200
+    pair = _send_pair(qa, _run_and_reopen(qa), first)
+    assert pair.status_code == 200
+    assert submit(qa, {**request_for(preview(qa)), "comparison_plot_id": "1"}).status_code == 200
+    white = _run_and_reopen(qa)
+    assert white["comparison_origin"]["before_id"] is None
+    blocked = _send_pair(qa, white)
+    assert blocked.status_code == 409 and "已保留原对比" in blocked.json()["detail"]
+    active = qa.client.get("/api/v1/aigc/stage10/before-after",
+                           params={"project_id": "north", "plot_id": "1", "plot_name": "QA"})
+    assert active.json() == pair.json()
+    manual = _send_pair(qa, white, stage15_item_id=None)
+    assert manual.status_code == 200
+    assert manual.json()["before_url"] == first["image_url"]
+    assert manual.json()["after_url"] == white["image_url"]

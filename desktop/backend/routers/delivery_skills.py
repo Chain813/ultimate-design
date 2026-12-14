@@ -940,8 +940,9 @@ DRAWING_CATALOG: list[dict[str, str]] = [
 
 
 @router.get("/stage13/artifacts")
-def get_stage13_artifacts(project_id: str) -> dict[str, Any]:
-    return DeliveryScope(get_writable_output_dir(), project_id).history()
+def get_stage13_artifacts(project_id: str, target_plot_id: str | None = None) -> dict[str, Any]:
+    scope = DeliveryScope(get_writable_output_dir(), project_id, target_plot_id or None)
+    return scope.history(target_plot_id)
 
 
 @router.get("/stage13/drawings")

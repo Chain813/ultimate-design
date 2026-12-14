@@ -63,19 +63,44 @@ async function fixture(t, options={}) {
   const requests = [], renders = [];
   const store = {activeProjectId:"alpha", urbanDrawLastPaidAt:0, mvtRevision:1,showOsmContext:false};
   const target = options.target ?? {plot_id:"A", name:"Alpha"};
+  Object.assign(store, {
+    lockedTargetPlot:{...target}, fusedPlots:[{plot_id:"A",name:"Alpha"},{plot_id:"B",name:"Beta"}],
+    refreshJobs:async()=>{}, refreshUrbanDrawState:()=>{},
+  });
   const useStudioStore = selector => selector ? selector(store) : store;
   useStudioStore.getState = () => store;
   const controls = {hold:false, wrong:false, revision:7, hidden:["roads"], planRevision:3,sceneVersion:1,...options};
   const api = {
     appendCacheBust:s=>s, buildApiUrl:s=>s,
-    apiGet:async (url,args) => url.endsWith("/stage15/config") ? {scene_spec_version:controls.sceneVersion} : url.endsWith("/project-layers") ?
+    apiGet:async (url,args) => url.endsWith("/stage15/config") ? {
+      scene_spec_version:controls.sceneVersion, project_id:controls.galleryProject??store.activeProjectId,
+      gallery:controls.gallery??[],
+    } : url.endsWith("/project-layers") ?
       layerConfig(args.project_id,controls.revision,controls.hidden) : url.includes("/plan-context") ? {
       include_osm_context:args?.include_osm_context,data_revision:controls.planRevision,
       project_id:store.activeProjectId, plan_image_url:"plan.png", plan_bbox:[10,20,30,40],
       plots:[{plot_id:"B",name:"Beta",polygon_norm:[[0,0],[1,0],[1,1],[0,1]]}],
     } : {},
+    streamSSE:(url,_,cb)=>{controls.event=cb;return new AbortController();},
     apiPost:async (url, body) => {
-      if (url.endsWith("/render")) { renders.push(body); return {image_url:"new.png"}; }
+      if (url.endsWith("/upload-reference")) {
+        (controls.uploads??=[]).push({currentProject:store.activeProjectId,filename:body.filename,sentProject:body.project_id});
+        return {status:"ok",project_id:store.activeProjectId,file_path:"/uploads/ref_1_"+body.filename,
+          image_url:"/output/aigc/"+store.activeProjectId+"/uploads/ref_1_"+body.filename};
+      }
+      if (url.endsWith("/stage10/before-after")) {
+        (controls.pairs??=[]).push(body);
+        return {...body,status:"ok",origin:"project",before_image_url:body.before_url,after_image_url:body.after_url};
+      }
+      if (url.endsWith("/render")) {
+        renders.push(body);
+        controls.origin=body.comparison_plot_id ? {
+          project_id:body.project_id,plot_id:body.comparison_plot_id,base_plot_id:body.base_plot_id,
+          before_id:body.reference_image_paths?.length?"uploads/"+body.reference_image_paths[0].split("/").pop():null,
+        }:null;
+        return controls.asyncResponse ? {job_id:"qa-job"} : {comparison_origin:controls.origin,
+          image_url:"/output/aigc/alpha/aigc_1_"+(body.base_plot_id??"custom")+".png",output_path:"dummy.png"};
+      }
       assert.ok(url.endsWith("/depth-preview"));
       requests.push(body);
       const file = "scene-" + requests.length + ".png";
@@ -90,8 +115,10 @@ async function fixture(t, options={}) {
   const deps = {"../../services/apiClient":api,
     "../../components/projectLayers/useProjectLayers":load("../../components/projectLayers/useProjectLayers.ts",{"../../services/apiClient":api}),
     "./whiteLayerScene":load("whiteLayerScene.ts"), "../../store/useStudioStore":{useStudioStore},
-    "../studioFeature":{useTargetPlot:()=>target, useActiveStreams:()=>({})}, "../../utils/metrics":{}};
-  const {useVisualStudio} = load("useVisualStudio.ts", deps);
+    "../studioFeature":{useTargetPlot:()=>target, useActiveStreams:()=>({trackStream:s=>s,releaseStream:()=>{}})}, "../../utils/metrics":{}};
+  const hook=load("useVisualStudio.ts",deps);
+  const {useVisualStudio}=hook;
+  const {AigcCanvas}=load("AigcCanvas.tsx",{...deps,"./useVisualStudio":hook});
   const {AigcStudio} = load("AigcStudio.tsx", {...deps, "./useVisualStudio":{useVisualStudio},
     "../TargetPlotContext":{}, "./DetailInspectorPanel":{}, "./BeforeAfterSwipe":{},
     "./AigcInspectorPanel":{AigcInspectorPanel}, "./AigcCanvas":{AigcCanvas:"canvas"},
@@ -102,6 +129,7 @@ async function fixture(t, options={}) {
     const slots = AigcStudio({tab:"aigc",inspectorTarget:{}}).props;
     ctx.state = slots.inspector.props;
     ctx.inspector = AigcInspectorPanel(ctx.state);
+    ctx.canvas = AigcCanvas(ctx.state);
     ctx.picker = find(slots.stage, el => el.type === WhiteModelPickerModal);
     ctx.dialog = WhiteModelPickerModal(ctx.picker);
     return null;
@@ -467,4 +495,99 @@ test("Numeric zero and unnamed parcels keep exactly the preview ID and optional 
   assert.equal(render.base_plot_id,"B");
   assert.equal(preview.target_plot_name,undefined);
   assert.equal(render.target_plot_name,undefined);
+});
+
+const ref=(id)=>({url:"/output/aigc/alpha/uploads/ref_1_"+id+".png",path:"uploads/ref_1_"+id+".png",name:id});
+const ask=(c,p)=>act(()=>find(c.canvas,el=>el.props["data-testid"]==="aigc-custom-prompt").onChange({target:{value:p}}));
+const pressCompare=c=>act(()=>find(c.canvas,el=>el.type==="button"&&find(el.props.children,e=>e.type==="span"&&e.props.children==="设为对比")).onClick());
+const setLock=async(c,id)=>{c.target.plot_id=id;c.target.name=id==="A"?"Alpha":"Beta";c.store.lockedTargetPlot={...c.target};await c.render()};
+const fulfill=c=>c.controls.event({status:"succeeded",result:{comparison_origin:c.controls.origin,image_url:"/output/aigc/alpha/aigc_1_A.png",output_path:"A.png",engine_label:"mock"}});
+
+test("baseline: real AigcCanvas click sends expected same-reference and same-plot pair",async t=>{
+ const c=await fixture(t);await ask(c,"A");await act(()=>c.state.setUploadedRefs([ref("source_A")]));
+ await act(()=>c.state.handleDispatchControlNetRender());await pressCompare(c);
+assert.equal(c.controls.pairs[0].before_url,ref("source_A").url);assert.equal(c.state.aigcFeedbackTone,"success");
+});
+test("same lock: later draft reference must not replace an earlier render's source",async t=>{
+ const c=await fixture(t);await ask(c,"A");await act(()=>c.state.setUploadedRefs([ref("source_A")]));
+ await act(()=>c.state.handleDispatchControlNetRender());await act(()=>c.state.setUploadedRefs([ref("next_draft")]));await pressCompare(c);
+assert.equal(c.controls.pairs?.[0]?.before_url,ref("source_A").url);
+});
+test("lock A with base B: cannot silently bind B render to A",async t=>{
+ const c=await fixture(t);await ask(c,"B");await c.open();await act(()=>c.picker.onSelectPlotScope("B","Beta"));await c.apply();
+ await act(()=>c.state.handleDispatchControlNetRender());await pressCompare(c);
+assert.ok(!c.controls.pairs?.length);
+});
+test("A submitted, B locks before success event: A cannot be silently assigned to B",async t=>{
+ const c=await fixture(t,{asyncResponse:true});await ask(c,"A");await act(()=>c.state.setUploadedRefs([ref("source_A")]));
+ let submit;await act(()=>{submit=c.state.handleDispatchControlNetRender();});
+ await setLock(c,"B");await ask(c,"B draft");await act(async()=>{fulfill(c);await submit});
+ if(c.state.renderGallery.length)await pressCompare(c);
+assert.ok(!c.controls.pairs?.length);
+});
+test("same lock, new text typed during active render is preserved",async t=>{
+ const c=await fixture(t,{asyncResponse:true});await ask(c,"A");let submit;await act(()=>{submit=c.state.handleDispatchControlNetRender();});
+ await ask(c,"B draft after request");assert.equal(c.state.aigcPrompt,"B draft after request");await act(async()=>{fulfill(c);await submit;});
+assert.equal(c.state.aigcPrompt,"B draft after request");
+});
+const readDelays=[];
+global.FileReader=class{
+ readAsDataURL(file){this.result='data:image/png;base64,synthetic';if(file.defer)readDelays.push(()=>this.onload());else this.onload();}
+};
+const userUpload=(c,name,defer=false)=>c.state.handleUploadReferencePhoto({target:{files:[{type:"image/png",name:name+".png",defer}]}});
+test("picker selects synthetic user file; photo goes to upload then render and gallery before-after",async t=>{
+ const c=await fixture(t,{asyncResponse:true});await act(()=>c.state.setGenerationMode("photo_guided"));
+ await act(()=>userUpload(c,"photoA"));await ask(c,"first photo");
+ let pending;await act(()=>{pending=c.state.handleDispatchControlNetRender()});await act(async()=>{fulfill(c);await pending});
+ await pressCompare(c);assert.equal(c.controls.uploads[0].sentProject,"alpha");
+ assert.equal(c.renders[0].base_image_path,c.renders[0].reference_image_paths[0]);assert.ok(c.controls.pairs?.length);
+});
+test("pending picker read must not send user's file in the next project's session",async t=>{
+ const c=await fixture(t);let pending;await act(()=>{pending=userUpload(c,"photoA",true)});
+ c.store.activeProjectId="beta";await c.render();await act(async()=>{readDelays.shift()();await pending;});
+assert.equal(c.controls.uploads?.length||0,0);
+});
+test("white selection with optional photo verifies fresh first; canceled mask and late preview have no submit",async t=>{
+ const c=await fixture(t,{asyncResponse:true});await act(()=>userUpload(c,"photoA"));await c.open();const start=c.state.depthPreviewPath;
+ c.controls.hold=true;await act(()=>c.picker.onSelectCustomBbox([12,24,18,34]));c.controls.hold=false;await act(()=>c.picker.onClose());await act(()=>c.controls.release());
+ assert.equal(c.state.depthPreviewPath,start);assert.equal(c.renders.length,0);await c.open();await act(()=>c.picker.layers.onChange("buildings",false));await c.apply();assert.equal(c.state.planPickerOpen,true);
+ await act(()=>c.picker.layers.onChange("buildings",true));await c.apply();await ask(c,"approved");
+ let pending;await act(()=>{pending=c.state.handleDispatchControlNetRender()});const b=c.renders[0];await act(async()=>{fulfill(c);await pending});
+assert.equal(c.renders.length,1);assert.equal(b.preview_token,"mock-"+c.requests.length);assert.ok(b.reference_image_paths.length);
+});
+
+
+const recalled=(origin,id="aigc_7_0123456789abcdef.png",project="alpha")=>({
+  id,project_id:project,comparison_origin:origin, image_url:"/output/aigc/"+project+"/"+id,output_path:"ignored/"+id,
+});
+const savedOrigin={project_id:"alpha",plot_id:"A",base_plot_id:"A",before_id:"uploads/ref_1_original.png"};
+test("reload keeps original source instead of the current draft",async t=>{
+ const c=await fixture(t,{gallery:[recalled(savedOrigin)]});assert.equal(c.state.renderGallery.length,1);
+ await act(()=>c.state.setUploadedRefs([ref("next_draft")]));await pressCompare(c);
+ assert.equal(c.controls.pairs[0].before_url,ref("original").url);
+ assert.equal(c.controls.pairs[0].stage15_item_id,"aigc_7_0123456789abcdef.png");
+});
+test("legacy history stays visible but cannot infer metadata",async t=>{
+ const c=await fixture(t,{gallery:[recalled(null,"legacy 01.png")]});assert.equal(c.state.renderGallery.length,1);
+ await pressCompare(c);assert.equal(c.controls.pairs?.length||0,0);assert.equal(c.state.aigcFeedbackTone,"error");
+});
+test("foreign project gallery never appears",async t=>{
+ const c=await fixture(t,{gallery:[recalled(savedOrigin)],galleryProject:"beta"});assert.equal(c.state.renderGallery.length,0);
+});
+test("missing current formal lock cannot use an old approved result",async t=>{
+ const c=await fixture(t,{gallery:[recalled(savedOrigin)]});
+ c.store.lockedTargetPlot=null;await c.render();assert.equal(c.state.renderGallery.length,1);
+ await pressCompare(c);assert.equal(c.controls.pairs?.length||0,0);assert.equal(c.state.aigcFeedbackTone,"error");
+});
+for(const status of ["cancelled","failed","succeeded"]) test("empty "+status+" must preserve draft and avoid pairing",async t=>{
+ const c=await fixture(t,{asyncResponse:true});await ask(c,"not lost");let pending;
+ await act(()=>{pending=c.state.handleDispatchControlNetRender()});
+ await act(async()=>{c.controls.event({status,error:"QA"});fulfill(c);await pending});
+ assert.equal(c.state.aigcPrompt,"not lost");assert.equal(c.state.renderGallery.length,0);
+ assert.equal(c.controls.pairs?.length||0,0);assert.equal(c.state.aigcFeedbackTone,"error");
+});
+test("A to B to A is not the original request session",async t=>{
+ const c=await fixture(t,{asyncResponse:true});await ask(c,"first A");let pending;
+ await act(()=>{pending=c.state.handleDispatchControlNetRender()});await setLock(c,"B");await setLock(c,"A");await ask(c,"next A");
+ await act(async()=>{fulfill(c);await pending});assert.equal(c.state.aigcPrompt,"next A");assert.equal(c.state.renderGallery.length,0);
 });

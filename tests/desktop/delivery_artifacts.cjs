@@ -57,7 +57,7 @@ const documentModel = load("guidelineDocument.ts");
 async function view(t, initial={}) {
   const ctx = {calls:[], initial, history:[], files:[], ...initial};
   ctx.target = {name:ctx.unlocked?"首条地块":"QA", project_id:"one", plot_id:"0", area_m2:500, far:0};
-  ctx.opened=[];
+  ctx.opened=[];ctx.reads=0;
   ctx.state = {activeProjectId:"one",lockedTargetPlot:ctx.unlocked?null:ctx.target,fusedPlots:[ctx.target],jobs:[],
     inspectorOpen:false, projectViewport:{project_id:"one"},
     boundaryGeojson:{type:"FeatureCollection",features:[{geometry:{type:"Polygon"}}]},
@@ -67,9 +67,10 @@ async function view(t, initial={}) {
   const api = {
     buildApiUrl:p => p, pickLocalFile:async()=>ctx.pick?ctx.pick():["C:/QA/owned.png"],
     apiGet:async url => {
+      if (url.includes("/artifacts?")) {ctx.reads++;ctx.lastQuery=url;if(ctx.delay)await ctx.delay();}
       if (url.includes("/artifacts?")) return {project_id:ctx.state.activeProjectId,status:"ok",invalid_count:0,artifacts:ctx.history};
       if (url.includes("/stage12/state")) return {project_id:ctx.state.activeProjectId,status:"ok",design_guideline:ctx.full||"",
-        chapters:[{id:"1",num:"第一章",title:"总则",content:"SOURCE_ONE"}]};
+        chapters:[{id:"1",num:"第一章",title:"总则",content:ctx.start??"SOURCE_ONE"}]};
       if (url.includes("drawings")) return {project_id:ctx.state.activeProjectId,status:"ok",catalog:[]};
       return {};
     },
@@ -97,10 +98,11 @@ async function view(t, initial={}) {
     const props={active:true,...shared.useDeliveryTargetPlot(),inspectorTarget:ctx.inspectorTarget,
       guidelineArtifact:draft,handleOpenDeliverableDir:async path=>ctx.opened.push(path)};
     ctx.draft=draft;
-    ctx.guide=GuidelineEditorView(props);
-    ctx.atlas=AtlasExportView(props);
+    ctx.guide=GuidelineEditorView({...props,active:ctx.page==="guide"||!ctx.page});
+    ctx.atlas=AtlasExportView({...props,active:ctx.page==="atlas"||!ctx.page});
     return null;
   }
+  ctx.show=async page=>{ctx.page=page; await ctx.render();};
   ctx.render=()=>act(()=>root.render(React.createElement(Probe)));
   ctx.click=(label,page="atlas")=>act(()=>button(ctx[page],label).onClick());
   ctx.switch=async id=>{ctx.state.activeProjectId=id;ctx.target.project_id=id;ctx.state.projectViewport={project_id:id};await ctx.render();};
@@ -346,4 +348,75 @@ test("overview reopens receipt after remount even without jobs; rechecks deleted
   await render(2);
   assert.equal(entry(),undefined);
   assert.match(text(tree),/暂时无法核对交付记录/);
+});
+
+test("Word active draft and atlas receipts are distinct; recheck history before locating",async t=>{
+  const x=await view(t,{page:"atlas",start:"",unlocked:true});
+  assert.equal(x.calls.length,0);
+  assert.ok(button(x.atlas,"批量导出").disabled);
+  await x.click("DR_051");
+  await x.click("选择工程底图");
+  await x.show("guide");
+  const input=()=>find(x.guide,n=>n.type==="textarea" && !n.props["aria-label"]);
+  assert.ok(button(x.guide,"导出 Word").disabled);
+  await act(()=>input().onChange({target:{value:"QA project notes"}}));
+  x.respond=()=>{throw Error("synthetic unavailable")};
+  await x.click("导出 Word","guide");
+  assert.equal(input().value,"QA project notes");
+  assert.match(text(x.guide),/导出失败/);
+  const saved=receipt("guideline","one",null);
+  x.respond=()=>{x.history=[saved];return saved;};
+  await x.click("导出 Word","guide");
+  assert.match(text(x.guide),/已导出并核验/);
+  assert.ok(x.lastQuery.endsWith("&target_plot_id="));
+  await x.show("atlas");
+  assert.match(text(x.atlas),/guide\.docx/);
+  assert.match(text(x.atlas),/owned\.png/);
+  await x.show("guide");
+  const before=x.reads;
+  await x.click("打开目录","guide");
+  assert.equal(x.reads,before+1);assert.deepEqual(x.opened,[saved.output_path]);
+  await act(()=>input().onChange({target:{value:"Changed text"}}));
+  assert.doesNotMatch(text(x.guide),/已导出并核验/);
+  assert.ok(button(x.guide,"打开目录").disabled);
+  assert.equal(input().value,"Changed text");
+});
+test("Same-name locks, project changes, late verification, deleted/changed/unowned files",async t=>{
+  const x=await view(t,{page:"guide"});
+  const saved=receipt("guideline");
+  x.respond=()=>{x.history=[saved];return saved;};
+  for (const changed of [[],[{...saved,target_plot_id:"7"}],[{...saved,target_plot_id:undefined}],
+                         [{...saved,target_plot_id:null}],[{...saved,sha256:"f".repeat(64)}]]) {
+    await x.click("导出 Word","guide");
+    assert.match(text(x.guide),/已导出并核验/);
+    x.history=changed;
+    await x.click("打开目录","guide");
+    assert.equal(x.opened.length,0);
+    assert.ok(button(x.guide,"打开目录").disabled);
+    assert.doesNotMatch(text(x.guide),/已导出并核验/);
+  }
+  await x.click("导出 Word","guide");
+  assert.ok(x.lastQuery.endsWith("&target_plot_id=0"));
+  let release,promise;
+  x.delay=()=>new Promise(done=>{release=done});
+  await act(()=>{promise=button(x.guide,"打开目录").onClick()});
+  x.delay=null;
+  const other={...x.target,plot_id:7};
+  x.state.lockedTargetPlot=other;x.state.fusedPlots=[x.target,other];x.history=[];
+  await x.render();
+  await act(async()=>{release();await promise;});
+  assert.equal(x.opened.length,0);
+  assert.ok(x.lastQuery.endsWith("&target_plot_id=7"));
+  assert.ok(button(x.guide,"打开目录").disabled);
+  assert.doesNotMatch(text(x.guide),/已导出并核验/);
+  await x.switch("two");
+  assert.equal(x.opened.length,0);
+  assert.ok(button(x.guide,"打开目录").disabled);
+});
+test("Existing historical Word receipt cannot certify an unrelated draft on remount",async t=>{
+  const x=await view(t,{page:"guide",history:[receipt("guideline")]});
+  assert.ok(button(x.guide,"打开目录").disabled);
+  assert.doesNotMatch(text(x.guide),/已导出并核验/);
+  await x.show("atlas");
+  assert.match(text(x.atlas),/guide\.docx/);
 });

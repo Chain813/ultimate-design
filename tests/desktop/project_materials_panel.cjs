@@ -297,3 +297,26 @@ test("identical display names resolve by immutable ID, digest and Unicode offset
   assert.deepEqual(h.reads.at(-1),[url+"/"+item.id,{project_id:"north"}]);
   assert.equal(h.control("material-source").children,"水系");
 });
+
+test("a changed keyword clears old highlighting without another request; same-name previews are distinguishable",async t=>{
+  const second={...base,id:"c".repeat(32),sha256:"d".repeat(64)};
+  const h=await panel(t,{items:[base,second],search:()=>found()});
+  assert.equal(h.control("预览 "+base.name+" · "+base.sha256.slice(0,12))["aria-expanded"],false);
+  assert.equal(h.control("预览 "+second.name+" · "+second.sha256.slice(0,12))["aria-expanded"],false);
+  await h.type("水系");await act(h.submit);
+  h.read=()=>({project_id:"north",item:base,blocks:[{number:1,text:"前言",heading:false},{number:3,text:"水系",heading:false}]});
+  await h.click("source-"+base.id+"-3-0");
+  assert.equal(h.control("material-source").children,"水系");
+  await h.type("新词");
+  assert.ok(!all(h.tree).some(el=>el.props["data-testid"]==="material-source"));
+  assert.equal(h.searches.length,1);
+  assert.equal(h.writes.length,0);
+});
+
+test("image with extracted folio is partial, not a failed document or an OCR claim",async t=>{
+  const item={...base,parse_status:"partial",text_units:1,processed_units:1,total_units:1,character_count:1};
+  const h=await panel(t,{items:[item]});
+  assert.match(h.text(),/有大图页只提取到页码/);
+  assert.match(h.text(),/部分解析/);
+  assert.equal(h.control(phrase).disabled,false);
+});

@@ -139,6 +139,7 @@ def test_stage15_upload_reference_and_gemini_render_pipeline(tmp_path: Path, mon
         up_res = client.post(
             "/api/v1/aigc/stage15/upload-reference",
             json={
+                "project_id": "changchun_default",
                 "filename": "street_before.png",
                 "data_base64": _png_data_url((100, 110, 120), (240, 160)),
             },

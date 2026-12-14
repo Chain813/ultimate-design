@@ -52,7 +52,7 @@ export function SiteIntakePanel({ model }: { model: SurveyWorkspaceModel }) {
 
           <label className="block space-y-1">
             <span className="text-[11.5px] font-medium text-[var(--label-secondary)]">
-              源坐标系 · 文件未标注时填写
+              源坐标系 · 仅用于下次在此选择或拖入的单个未标注文件
             </span>
             <input
               value={sourceCrs}
@@ -74,7 +74,7 @@ export function SiteIntakePanel({ model }: { model: SurveyWorkspaceModel }) {
               e.preventDefault();
               e.stopPropagation();
               setDragActive(false);
-              if (!ingesting) void handleFilesSelected(e.dataTransfer.files);
+              if (!ingesting) void handleFilesSelected(e.dataTransfer.files, "intake");
             }}
             data-testid="layer-drop-target"
             className={`rounded-[12px] border border-dashed p-3 text-center transition-colors ${

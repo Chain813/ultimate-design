@@ -40,8 +40,28 @@ let _inFlightPlotsPromise: Promise<void> | null = null;
 let _plotsReqSeq = 0;
 let _inFlightJobsPromise: Promise<void> | null = null;
 let _jobsReqSeq = 0;
-let _inFlightUrbanDrawPromise: Promise<void> | null = null;
 let _urbanDrawReqSeq = 0;
+
+// Labels can veto mismatches, never establish ownership. The sidecar verifies
+// the wallet's credential and session epoch around its own upstream request.
+function differentLabel(a: UrbanDrawSessionInfo, b: Pick<UrbanDrawSessionInfo, "email_masked" | "username">) {
+  return (["email_masked", "username"] as const).some(k => a[k] && b[k] && a[k] !== b[k]);
+}
+
+function sameUrbanDrawSession(a: UrbanDrawSessionInfo, b: UrbanDrawSessionInfo) {
+  return a.connected === b.connected && (!a.connected ||
+    (Boolean(a.device_id?.trim()) && a.device_id === b.device_id && !differentLabel(a, b)));
+}
+
+async function readUrbanDrawSession(): Promise<UrbanDrawSessionInfo> {
+  const session = await getUrbanDrawSession();
+  if (typeof session?.connected !== "boolean") throw new Error("Session unavailable");
+  if (window.udDesktop?.getUrbanDrawAccount) {
+    const shell = await window.udDesktop.getUrbanDrawAccount();
+    if (!shell || !sameUrbanDrawSession(session, shell)) throw new Error("Session not synchronized");
+  }
+  return session;
+}
 
 // Keep transient form values out of the shared store. Only the mounted sheet can
 // defer an in-app close; run the entire navigation action after confirmation.
@@ -322,6 +342,7 @@ export interface StudioStoreState {
   urbanDrawLastPaidAt: number;
 
   navigateToStudio: (studio: StudioId, tab?: InspectorTabId, stageCode?: string) => void;
+  invalidateUrbanDrawState: () => void;
   refreshUrbanDrawState: () => Promise<void>;
   openUrbanDrawRecharge: (suggestedYuan?: number | null) => void;
   closeUrbanDrawRecharge: () => void;
@@ -427,38 +448,35 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   urbanDrawRechargeSuggestedYuan: null,
   urbanDrawLastPaidAt: 0,
 
+  invalidateUrbanDrawState: () => {
+    ++_urbanDrawReqSeq;
+    set({ urbanDrawSession: null, urbanDrawWallet: null, urbanDrawWalletLoading: false });
+  },
+
   refreshUrbanDrawState: async () => {
-    if (_inFlightUrbanDrawPromise) return _inFlightUrbanDrawPromise;
-    const reqSeq = ++_urbanDrawReqSeq;
-    set({ urbanDrawWalletLoading: true });
-    let task!: Promise<void>;
-    task = (async () => {
-      try {
-        const [sessRes, walletRes] = await Promise.allSettled([
-          getUrbanDrawSession(),
-          getUrbanDrawWallet(),
-        ]);
-        if (reqSeq !== _urbanDrawReqSeq) return;
-        const updates: Partial<StudioStoreState> = { urbanDrawWalletLoading: false };
-        if (sessRes.status === "fulfilled" && sessRes.value) {
-          updates.urbanDrawSession = sessRes.value;
-        }
-        if (walletRes.status === "fulfilled" && walletRes.value) {
-          updates.urbanDrawWallet = walletRes.value;
-        }
-        set(updates);
-      } catch {
-        if (reqSeq === _urbanDrawReqSeq) {
-          set({ urbanDrawWalletLoading: false });
-        }
-      } finally {
-        if (_inFlightUrbanDrawPromise === task) {
-          _inFlightUrbanDrawPromise = null;
-        }
+    const seq = ++_urbanDrawReqSeq;
+    // Do not clear an already-bound order during an ordinary same-session poll.
+    // Settings hides the account until both sides of this refresh are confirmed.
+    set(get().urbanDrawRechargeOpen ? { urbanDrawWalletLoading: true } :
+      { urbanDrawWalletLoading: true, urbanDrawSession: null, urbanDrawWallet: null });
+    try {
+      const start = await readUrbanDrawSession();
+      if (seq !== _urbanDrawReqSeq) return;
+      const wallet = await getUrbanDrawWallet().catch(() => null);
+      if (seq !== _urbanDrawReqSeq) return;
+      const end = await readUrbanDrawSession();
+      if (seq !== _urbanDrawReqSeq) return;
+      if (!sameUrbanDrawSession(start, end)) throw new Error("Account changed");
+      const valid = wallet?.connected === true && wallet.available === true && !wallet.auth_expired &&
+        (end.connected
+          ? wallet.auth_mode === "device" && !differentLabel(end, wallet)
+          : wallet.auth_mode === "manual_key");
+      set({ urbanDrawSession: end, urbanDrawWallet: valid ? wallet : null, urbanDrawWalletLoading: false });
+    } catch {
+      if (seq === _urbanDrawReqSeq) {
+        set({ urbanDrawSession: null, urbanDrawWallet: null, urbanDrawWalletLoading: false });
       }
-    })();
-    _inFlightUrbanDrawPromise = task;
-    return task;
+    }
   },
 
   openUrbanDrawRecharge: (suggestedYuan = null) => {

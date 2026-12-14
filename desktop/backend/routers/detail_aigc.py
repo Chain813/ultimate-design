@@ -11,6 +11,7 @@ import base64
 from contextlib import contextmanager, nullcontext
 import uuid
 from io import BytesIO
+from hashlib import file_digest, sha256
 import json
 import logging
 import math
@@ -224,6 +225,7 @@ class Stage10StreamRequest(BaseModel):
 
 
 class BeforeAfterUpdateRequest(BaseModel):
+    stage15_item_id: str | None = None  # Optional: only the automatic gallery handoff.
     project_id: str
     plot_id: str | StrictInt
     plot_name: str | None = None
@@ -277,11 +279,13 @@ class Stage15PolishPromptRequest(BaseModel):
 
 
 class Stage15UploadReferenceRequest(BaseModel):
+    project_id: str = Field(min_length=1, max_length=128)
     filename: str = "reference.png"
     data_base64: str
 
 
 class Stage15RenderRequest(BaseModel):
+    comparison_plot_id: str | None = None
     scene: snapshots.SceneSpec | None = None
     preview_token: str | None = None
     draw_selection_outline: bool = False
@@ -570,10 +574,91 @@ def get_stage10_before_after(plot_name: str | None = None, project_id: str | Non
         return _comparison_view(owner, _comparison_record(conn, owner))
 
 
+_ORIGIN_ERROR = "此成果的工程、设计地块或原参考图已变化或无法核验，未更新对比。"
+
+
+def _lock_digest(lock: dict) -> str:
+    return sha256(json.dumps(lock, sort_keys=True, ensure_ascii=False,
+                             separators=(",", ":")).encode()).hexdigest()
+
+
+def _image_digest(path: Path) -> str:
+    try:
+        with _checked_file(path).open("rb") as stream:
+            return file_digest(stream, "sha256").hexdigest()
+    except (ValueError, OSError):
+        raise HTTPException(409, _ORIGIN_ERROR) from None
+
+
+def _capture_comparison(req: Stage15RenderRequest, pid: str, uploads: list[bytes]) -> dict | None:
+    """Only a real, locked, single-parcel render can become a comparison source."""
+    plot_id = req.comparison_plot_id
+    if plot_id is None:
+        return None
+    if (not plot_id or str(req.base_plot_id) != plot_id or req.project_id != pid
+            or req.base_scope != "plot" or req.refine_source_path or not req.target_plot_name
+            or req.generation_mode not in {"gis_guided", "photo_guided"}):
+        raise HTTPException(409, _ORIGIN_ERROR)
+    with _comparison_workspace(pid, plot_id, req.target_plot_name) as (conn, owner):
+        lock_hash = _lock_digest(_comparison_lock(conn, owner))
+    origin = {"project_id": pid, "plot_id": plot_id, "base_plot_id": plot_id,
+              "lock_sha256": lock_hash, "before_id": None, "before_sha256": None}
+    if req.generation_mode == "photo_guided" and (
+            not req.reference_image_paths or req.reference_image_paths[0] != req.base_image_path):
+        raise HTTPException(409, _ORIGIN_ERROR)
+    if req.reference_image_paths:
+        source = Path(req.reference_image_paths[0])
+        base, _ = _aigc_folder()
+        key = "uploads/" + source.name
+        if source.parent != base / "uploads" or not _comparison_file(key):
+            raise HTTPException(409, _ORIGIN_ERROR)
+        origin.update(before_id=key, before_sha256=sha256(uploads[0]).hexdigest()
+                      if uploads else _image_digest(base / key))
+    return origin
+
+
+def _public_origin(origin: Any) -> dict | None:
+    keys = ("project_id", "plot_id", "base_plot_id", "before_id")
+    if (not isinstance(origin, dict) or origin.get("project_id") != get_active_project_id()
+            or not all(isinstance(origin.get(k), str) and origin[k] for k in keys[:3])
+            or origin["plot_id"] != origin["base_plot_id"]
+            or (origin.get("before_id") is not None and not _comparison_file(origin["before_id"]))):
+        return None
+    return {k: origin.get(k) for k in keys}
+
+
+def _check_gallery_origin(conn, owner: dict, req: BeforeAfterUpdateRequest) -> None:
+    # Do not infer legacy records by title, or resolve client-provided filesystem paths.
+    item = req.stage15_item_id
+    if (not item or not re.fullmatch(r"aigc_\d+_[a-f0-9]{16}\.png", item)
+            or not req.after_url or req.after_image_url or req.before_image_url
+            or _comparison_media_id(req.after_url) != item):
+        raise HTTPException(409, _ORIGIN_ERROR)
+    base, _ = _aigc_folder()
+    image = base / item
+    try:
+        data = json.loads(_checked_file(image.with_suffix(".json")).read_text(encoding="utf-8"))
+        origin = data["comparison_origin"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise HTTPException(409, _ORIGIN_ERROR) from None
+    before = _comparison_media_id(req.before_url) if req.before_url else None
+    if (not _public_origin(origin) or origin["project_id"] != owner["project_id"]
+            or origin["plot_id"] != owner["plot_id"]
+            or origin.get("lock_sha256") != _lock_digest(_comparison_lock(conn, owner))
+            or origin.get("after_id") != item or origin.get("after_sha256") != _image_digest(image)
+            or origin.get("before_id") != before
+            or (before and origin.get("before_sha256") != _image_digest(base / before))):
+        raise HTTPException(409, _ORIGIN_ERROR)
+
+
 def _save_comparison(conn, owner: dict[str, str], req: BeforeAfterUpdateRequest,
                      source: str = "project") -> dict[str, Any]:
     _comparison_lock(conn, owner)
+    if req.stage15_item_id is not None:
+        _check_gallery_origin(conn, owner, req)
     saved = _comparison_record(conn, owner)
+    if req.stage15_item_id is not None and not req.before_url and saved.get("before_id"):
+        raise HTTPException(409, "此成果未绑定原参考图，已保留原对比。需要调整时请手动选择两张对比图。")
     record = {"version": 2, **owner}
     for kind in ("before", "after"):
         urls = (getattr(req, f"{kind}_url"), getattr(req, f"{kind}_image_url"))
@@ -701,6 +786,7 @@ def _scan_aigc_gallery_and_basemaps() -> tuple[list[dict[str, Any]], list[dict[s
                     "generation_mode": sidecar.get("generation_mode") or "gis_guided",
                     "control_mode": sidecar.get("control_mode") or "GIS 三维白模约束",
                     "filename": p.name,
+                    "comparison_origin": _public_origin(sidecar.get("comparison_origin")),
                     "file_path": str(p),
                     "output_path": str(p),
                     "url": rel_url,
@@ -759,7 +845,9 @@ def _resolve_image_provider_status(sd_status: dict[str, Any] | None = None) -> d
 @router.get("/stage15/controlnet-layers")
 def get_stage15_config() -> dict[str, Any]:
     """Return the 6 urban renewal strategy styles, ControlNet base maps, provider status, and render gallery."""
-    base_maps, gallery = _scan_aigc_gallery_and_basemaps()
+    gallery_pid = get_active_project_id()
+    with bind_project(gallery_pid):
+        base_maps, gallery = _scan_aigc_gallery_and_basemaps()
     sd_status = _check_sd_webui_status()
     provider_status = _resolve_image_provider_status(sd_status)
     tp, _ = _resolve_target_plot_and_candidates()
@@ -790,6 +878,7 @@ def get_stage15_config() -> dict[str, Any]:
         "status": "ok",
         "target_plot": tp,
         "scene_spec_version": snapshots.SCENE_VERSION,
+        "project_id": gallery_pid,
         "styles": RENEWAL_STRATEGY_STYLES,
         "strategy_styles": [s["name"] for s in RENEWAL_STRATEGY_STYLES],
         "controlnet_layers": gis_layers,
@@ -807,6 +896,8 @@ def get_stage15_config() -> dict[str, Any]:
 @router.post("/stage15/upload-reference")
 def post_stage15_upload_reference(req: Stage15UploadReferenceRequest) -> dict[str, Any]:
     """Save a user-uploaded streetview or site reference image to `output/aigc/uploads/`."""
+    if req.project_id != get_active_project_id():
+        raise HTTPException(409, "工程已切换，请重新选择参考图。")
     raw_b64 = (req.data_base64 or "").strip()
     if not raw_b64:
         raise HTTPException(status_code=400, detail="上传图片内容为空")
@@ -827,17 +918,31 @@ def post_stage15_upload_reference(req: Stage15UploadReferenceRequest) -> dict[st
         scale = 2048.0 / float(max_dim)
         img = img.resize((max(64, int(img.width * scale)), max(64, int(img.height * scale))), Image.Resampling.LANCZOS)
 
-    aigc_dir, url_prefix = _aigc_folder()
-    uploads_dir = aigc_dir / "uploads"
-    uploads_dir.mkdir(parents=True, exist_ok=True)
     stem = re.sub(r"[^a-zA-Z0-9_\u4e00-\u9fa5-]", "_", Path(req.filename or "site").stem)[:40] or "site"
-    out_name = f"ref_{int(time.time() * 1000)}_{stem}.png"
-    out_path = uploads_dir / out_name
-    img.save(out_path, "PNG")
+    out_name = f"ref_{time.time_ns()}_{stem}.png"
+    engine = snapshots.spatial_engine_v2.get_spatial_engine_v2()
+    try:
+        data = BytesIO()
+        img.save(data, "PNG")
+        with engine._lock:
+            _active_dir(engine, req.project_id)
+            aigc_dir, url_prefix = _aigc_folder()
+            uploads_dir = aigc_dir / "uploads"
+            out_path = uploads_dir / out_name
+            _checked_file(out_path)
+            uploads_dir.mkdir(parents=True, exist_ok=True)
+            with _checked_file(out_path).open("xb") as handle:
+                handle.write(data.getbuffer())
+            _active_dir(engine, req.project_id)
+    except LayerConflict:
+        raise HTTPException(409, "工程已切换，请重新选择参考图。") from None
+    except (ValueError, KeyError, OSError, TypeError):
+        raise HTTPException(503, "无法核实当前工程或保存参考图。") from None
     rel_url = f"{url_prefix}/uploads/{out_name}"
     return {
         "status": "ok",
         "filename": out_name,
+        "project_id": req.project_id,
         "file_path": str(out_path),
         "image_url": rel_url,
         "width": img.width,
@@ -1166,6 +1271,7 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
         approved = snapshots.consume(key, req.preview_token)
     if is_gis:
         uploads = snapshots.extra_uploads(_aigc_folder()[0] / "uploads", req.reference_image_paths)
+    captured = _capture_comparison(req, submitted_pid, uploads)
     tp, _ = resolve_project_plot(req.target_plot_name, req.base_plot_id)
 
     explicit_provider = (req.provider or "auto").strip().lower()
@@ -1242,7 +1348,7 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
     save_stage_output("15", SK.AIGC_PROMPT, req.prompt)
     save_stage_output("15", SK.AIGC_SEED, seed_val)
 
-    def _write_sidecar_meta(engine_code: str, engine_label: str, extra: dict[str, Any] | None = None) -> None:
+    def _write_sidecar_meta(engine_code: str, engine_label: str, extra: dict[str, Any] | None = None) -> dict | None:
         meta_payload = {
             "id": output_path.stem,
             "title": f"{tp.get('name', '重点地块')} · {eff_style}",
@@ -1261,12 +1367,15 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
             **(extra or {}),
         }
         try:
-            output_path.with_suffix(".json").write_text(
-                json.dumps(meta_payload, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            if captured:
+                meta_payload["comparison_origin"] = {
+                    **captured, "after_id": output_path.name, "after_sha256": _image_digest(output_path),
+                }
+            meta_path = _checked_file(output_path.with_suffix(".json"))
+            meta_path.write_text(json.dumps(meta_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            return _public_origin(captured)
         except Exception:
-            pass
+            return None  # Preserve a successful image, never infer an unverified pairing.
 
     def _aigc_worker(ctx: JobContext) -> dict[str, Any]:
         with bind_project(submitted_pid):
@@ -1276,6 +1385,8 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
         ctx.update(progress=15, message="正在准备地块空间底图与规划控制约束...", log="加载靶向地块边界与建筑白模")
         if approved:
             snapshots.verify(approved)
+        if captured and _capture_comparison(req, submitted_pid, uploads) != captured:
+            raise HTTPException(409, _ORIGIN_ERROR)
         # The approved provider and local endpoint were resolved before enqueue.
         sd_status = sd_status_preflight if approved else _check_sd_webui_status()
         prompt_text = req.prompt or f"{tp.get('name')} {eff_style} 城市更新建筑效果图，温暖光影，写实摄影"
@@ -1385,7 +1496,7 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
                 sidecar_extra["charged_yuan"] = charged_yuan
             if balance_yuan:
                 sidecar_extra["balance_yuan"] = balance_yuan
-            _write_sidecar_meta(
+            comparison_origin = _write_sidecar_meta(
                 "gemini",
                 model_short,
                 sidecar_extra,
@@ -1405,6 +1516,7 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
                 "output_path": str(output_path),
                 "image_url": image_url,
                 "seed": seed_val,
+                "comparison_origin": comparison_origin,
                 "engine": "gemini",
                 "engine_label": model_short,
                 "model": gem_res.model,
@@ -1453,7 +1565,7 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
             sd_res.images[0].save(output_path, "PNG")
             save_stage_output("15", SK.AIGC_IMAGE, str(output_path))
             save_stage_output("15", "sd_result_path", str(output_path))
-            _write_sidecar_meta("sd_webui_live", "本地 SD WebUI")
+            comparison_origin = _write_sidecar_meta("sd_webui_live", "本地 SD WebUI")
             ctx.update(
                 progress=100,
                 message="本地 SD WebUI 空间渲染完成",
@@ -1464,6 +1576,7 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
                 "output_path": str(output_path),
                 "image_url": image_url,
                 "seed": sd_res.seed,
+                "comparison_origin": comparison_origin,
                 "engine": "sd_webui_live",
                 "engine_label": "本地 SD WebUI",
             }

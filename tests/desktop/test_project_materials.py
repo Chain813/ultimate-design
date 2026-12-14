@@ -420,3 +420,57 @@ def test_search_changed_project_and_timeout_never_return_hits(qa, monkeypatch):
     monkeypatch.setattr(storage, "_blocks", switched)
     response = search(qa, "搜索标记")
     assert response.status_code == 409 and "搜索标记" not in response.text
+
+
+@pytest.mark.parametrize("kind", ["docx", "pptx"])
+def test_office_separators_keep_actual_source_positions(qa, kind):
+    buf = io.BytesIO()
+    if kind == "docx":
+        doc = Document()
+        doc.add_paragraph("")
+        p = doc.add_paragraph()
+        p.add_run("控").bold = True
+        p.add_run("规18\t24\n36米")
+        expected, incorrect = "控规18\t24\n36米", "182436米"
+    else:
+        doc = Presentation()
+        doc.slides.add_slide(doc.slide_layouts[6])
+        slide = doc.slides.add_slide(doc.slide_layouts[6])
+        slide.shapes.add_textbox(0, 0, Inches(3), Inches(1)).text = "控规15\v36米"
+        expected, incorrect = "控规15\n36米", "1536米"
+    doc.save(buf)
+    item = upload(qa, f"各项指标.{kind}", buf.getvalue()).json()["item"]
+    assert search(qa, incorrect).json()["hits"] == []
+    [hit] = search(qa, "36米").json()["hits"]
+    [block] = read(qa, item=item["id"]).json()["blocks"]
+    assert hit["number"] == block["number"] == 2
+    assert hit["sha256"] == item["sha256"] and hit["material_id"] == item["id"]
+    assert block["text"] == expected and expected[hit["start"]:hit["end"]] == hit["text"]
+
+
+@pytest.mark.parametrize(
+    "layout,text,y,size,status",
+    [
+        ("large", "1", 815, 11, "partial"),
+        ("large", "1", 415, 11, "parsed"),
+        ("large", "1", 815, 28, "parsed"),
+        ("large", "2026", 815, 11, "parsed"),
+        ("large", "Site plan 1", 815, 11, "parsed"),
+        ("logo", "1", 815, 11, "parsed"),
+        ("vector", "1", 815, 11, "parsed"),
+    ],
+)
+def test_large_image_with_only_a_page_number_does_not_hide_real_text(qa, layout, text, y, size, status):
+    with fitz.open() as doc:
+        page = doc.new_page()
+        if layout == "vector":
+            page.draw_rect(fitz.Rect(20, 20, 565, 790))
+        else:
+            rect = fitz.Rect(20, 20, 565, 790) if layout == "large" else fitz.Rect(10, 10, 55, 55)
+            page.insert_image(rect, stream=picture())
+        page.insert_text((50, y), text, fontsize=size)
+        raw = doc.tobytes()
+    item = upload(qa, "图纸与页码.pdf", raw).json()["item"]
+    assert item["parse_status"] == status and item["image_units"] == 0 and item["text_units"] == 1
+    assert read(qa, item=item["id"]).json()["blocks"][0]["text"] == text
+    assert search(qa, text).json()["hits"][0]["number"] == 1

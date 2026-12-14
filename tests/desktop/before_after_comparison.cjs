@@ -266,7 +266,7 @@ test("Canceled pointers are inert; split never changes either picture's pan",asy
   assert.equal(c.img(c.before).style.transform,"translate(0px, 0px) scale(1)");
 });
 
-const item={id:"route-one",imageUrl:"/output/aigc/one/aigc_42_old.png",rawImageUrl:"/output/aigc/one/aigc_42_old.png",outputPath:"dummy"};
+const item={origin:{project_id:"one",plot_id:"A",base_plot_id:"A",before_id:null},id:"route-one",imageUrl:"/output/aigc/one/aigc_42_old.png",rawImageUrl:"/output/aigc/one/aigc_42_old.png",outputPath:"dummy"};
 test("A delayed parcel A write never paints B or reports success in another project", async t=>{
   const c=await fixture(t);
   await act(()=>c.state.setUploadedRefs([{url:"/output/aigc/one/uploads/ref_1_first.png?qa=local-preview",path:"ref.png"}]));
@@ -314,15 +314,16 @@ test("ID zero survives GET and POST; strip preview tokens and trust only the rea
   assert.deepEqual(c.query,owner);
   const before="/output/aigc/one/uploads/ref_1_现状.png";
   await act(()=>c.state.setUploadedRefs([{url:before+"?token=temporary",path:"ref.png"}]));
-  await act(()=>c.state.handleApplyToBeforeAfter({...item,rawImageUrl:item.rawImageUrl+"?cache=5"}));
-  assert.deepEqual(c.sent,{...owner,before_url:before,after_url:item.rawImageUrl});
+  const zero={...item,origin:{project_id:"one",plot_id:"0",base_plot_id:"0",before_id:"uploads/ref_1_现状.png"}};
+  await act(()=>c.state.handleApplyToBeforeAfter({...zero,rawImageUrl:item.rawImageUrl+"?cache=5"}));
+  assert.deepEqual(c.sent,{...owner,stage15_item_id:"aigc_42_old.png",before_url:before,after_url:item.rawImageUrl});
   assert.equal(c.state.aigcFeedbackTone,"success");
   assert.equal(c.state.beforeImageUrl,before);
   assert.equal(c.state.afterImageUrl,item.rawImageUrl);
   assert.deepEqual(c.state.beforeAfterDeltas,[]);
   await act(()=>c.state.setUploadedRefs([]));
   c.reply={before_image_url:"/output/aigc/one/other.png"};
-  await act(()=>c.state.handleApplyToBeforeAfter(item));
+  await act(()=>c.state.handleApplyToBeforeAfter({...zero,origin:{...zero.origin,before_id:null}}));
   assert.equal(c.state.beforeImageUrl,c.reply.before_image_url);
   c.store.lockedTargetPlot=null;
   await c.render();

@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { BookOpen, Building2, CheckCircle2, FileText, FolderOpen, Loader2, Sparkles } from "lucide-react";
 import { AppleButton } from "../../components/ui";
 import { apiGet, apiPost, streamSSE } from "../../services/apiClient";
 import { bcrToPercent,percentPointValue } from "../../utils/metrics";
 import { useStudioStore } from "../../store/useStudioStore";
 import type { FusedPlot } from "../../types/api";
-import { checkedArtifact, formatBytesTabular, guidelineBody, useDeliveryOwner, type useGuidelineArtifact } from "./deliveryShared";
+import { checkedArtifact, readArtifacts, type Artifact, formatBytesTabular, guidelineBody, useDeliveryOwner, type useGuidelineArtifact } from "./deliveryShared";
 import { useActiveStreams } from "../studioFeature";
 import { DeliveryInspector } from "./DeliveryInspector";
 
@@ -23,8 +23,7 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
   const { trackStream, releaseStream } = useActiveStreams();
   const {
     chapters, setChapters, fullManuscript, setFullManuscript,
-    guidelineDocxPath, setGuidelineDocxPath, guidelineDownloadUrl,
-    setGuidelineDownloadUrl, guidelineSizeBytes, setGuidelineSizeBytes,
+    setGuidelineRevision,
   } = guidelineArtifact;
 
   const [activeChapterIdx, setActiveChapterIdx] = useState<number>(0);
@@ -34,18 +33,41 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
   );
   const [generatingWholeBook, setGeneratingWholeBook] = useState(false);
   const [exportingGuidelineDocx, setExportingGuidelineDocx] = useState(false);
-  const [guidelineExportDone, setGuidelineExportDone] = useState(false);
 
   const owner = useDeliveryOwner(activeProjectId, targetPlot.plot_id);
+  // Only a direct export of this editor's current draft can enable its Open action.
+  const [receipt, setReceipt] = useState<{ owner: typeof owner; file: Artifact } | null>(null);
+  const file = receipt?.owner === owner ? receipt.file : null;
+  const openTicket = useRef(0);
+  const clearReceipt = () => {
+    ++openTicket.current;
+    setReceipt(null);
+  };
+  const openGuideline = async () => {
+    if (!file || !owner.current()) return;
+    const ticket = ++openTicket.current;
+    const current = () => owner.current() && ticket === openTicket.current;
+    try {
+      const { items } = await readArtifacts(activeProjectId, owner.scope.target_plot_id ?? "");
+      if (!current()) return;
+      const match = items.find(item => item.kind === "guideline" && item.filename === file.filename &&
+        item.sha256 === file.sha256 && item.size_bytes === file.size_bytes && item.created_at === file.created_at);
+      if (match) {
+        await handleOpenDeliverableDir(match.output_path, match.download_url);
+        return;
+      }
+    } catch { /* No fallback to the old path when the current receipt cannot be checked. */ }
+    if (!current()) return;
+    clearReceipt();
+    setGuidelineStepLabel("文件已变化或无法核验，请在交付清单中核对或重新导出。");
+  };
   const { draftChoice, setDraftChoice, draftReady, setDraftReady, setDraftBusy } = guidelineArtifact;
   const hasFull = Boolean(fullManuscript.trim());
   const count = chapters.filter(ch => ch.content.trim()).length;
   const needsChoice = hasFull && count > 0;
   const invalidateExport = () => {
-    setGuidelineExportDone(false);
-    setGuidelineDocxPath("");
-    setGuidelineDownloadUrl(undefined);
-    setGuidelineSizeBytes(undefined);
+    clearReceipt();
+    setGuidelineStepLabel("草稿已更改，当前版本尚未导出。");
     setDraftChoice(null);
   };
 
@@ -53,7 +75,7 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
     let current = true;
     setActiveChapterIdx(0);
     setDraftReady(false);
-    setGuidelineExportDone(false);
+    clearReceipt();
     setGuidelineStreaming(false);
     setExportingGuidelineDocx(false);
     setGuidelineStepLabel("正在读取当前工程导则…");
@@ -87,7 +109,7 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
     setDraftBusy(false);
     setGuidelineStreaming(false);
     setExportingGuidelineDocx(false);
-    setGuidelineExportDone(false);
+    clearReceipt();
   }, [owner, setDraftBusy]);
 
   const handleStreamStage12Guideline = (wholeBook: boolean) => {
@@ -131,7 +153,7 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
   const handleExportGuidelineDocx = async () => {
     if (!owner.current() || exportingGuidelineDocx || guidelineStreaming) return;
     setExportingGuidelineDocx(true);
-    setGuidelineExportDone(false);
+    clearReceipt();
     try {
       const content = guidelineBody(guidelineArtifact);
       const res = await apiPost<any>("/api/v1/delivery/stage12/export-docx", { ...owner.scope, content });
@@ -139,11 +161,9 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
       const file = checkedArtifact(res, activeProjectId, "guideline", owner.scope.target_plot_id ?? "");
       await refreshJobs().catch(() => undefined);
       owner.check();
-      setGuidelineDocxPath(file.output_path);
-      setGuidelineDownloadUrl(file.download_url);
-      setGuidelineSizeBytes(file.size_bytes);
-      setGuidelineExportDone(true);
-      setGuidelineStepLabel("导则 Word 已导出并核验。");
+      setReceipt({ owner, file });
+      setGuidelineRevision(value => value + 1);
+      setGuidelineStepLabel("此处修改仅用于导出。全文和章节独立保留，不会自动合并。");
     } catch (err: any) {
       if (owner.current()) setGuidelineStepLabel("导出失败：" + err.message);
     } finally {
@@ -262,10 +282,8 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
       <AppleButton
         variant="secondary"
         size="sm"
-          disabled={!guidelineDocxPath}
-        onClick={() =>
-          handleOpenDeliverableDir(guidelineDocxPath, guidelineDownloadUrl)
-        }
+        disabled={!file}
+        onClick={openGuideline}
       >
         <FolderOpen className="h-3.5 w-3.5" />
         <span>打开目录</span>
@@ -323,7 +341,7 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
               城市设计导则草稿（待复核）
             </h2>
             <p className="mt-0.5 text-[12px] text-[var(--label-secondary)]">
-              {guidelineStepLabel}
+              {file ? "导则 Word 已导出并核验。" : guidelineStepLabel}
             </p>
           </div>
           {!inspectorTarget && guidelineActions}
@@ -352,7 +370,7 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
           </div>
         )}
 
-        {guidelineExportDone && (
+        {file && (
           <div
             className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border px-3.5 py-2 text-[12px]"
             style={{
@@ -363,19 +381,17 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
           >
             <div className="flex min-w-0 items-center gap-2 font-medium">
               <CheckCircle2 className="h-4 w-4 shrink-0" />
-              <span className="truncate">已导出：{guidelineDocxPath.split(/[\\/]/).pop()}</span>
-              {guidelineSizeBytes && (
+              <span className="truncate">已导出：{file.filename}</span>
+              {file.size_bytes && (
                 <span className="apple-badge-neutral shrink-0 ud-tabular">
-                  {formatBytesTabular(guidelineSizeBytes)}
+                  {formatBytesTabular(file.size_bytes)}
                 </span>
               )}
             </div>
             <AppleButton
               variant="secondary"
               size="sm"
-              onClick={() =>
-                handleOpenDeliverableDir(guidelineDocxPath, guidelineDownloadUrl)
-              }
+              onClick={openGuideline}
             >
               <FolderOpen className="h-3.5 w-3.5" />
               <span>打开目录</span>

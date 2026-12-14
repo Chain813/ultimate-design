@@ -107,6 +107,13 @@ function parseBalanceYuan(text?: string | null): string | undefined {
   return m ? m[1] : undefined;
 }
 
+function stillReceipt(turn: NanoBananaTurn) {
+  const value: unknown = turn.charged_yuan;
+  const raw = typeof value === "string" || typeof value === "number" ? String(value).trim() : "";
+  if (/^(?:0|[1-9]\d{0,10})(?:\.\d{1,4})?$/.test(raw)) return "实扣 ¥" + raw;
+  return turn.status === "pending" ? "费用待确认" : "未收到扣费回执，请核对账单";
+}
+
 export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFeatureProps) {
   const {
     navigateToStudio,
@@ -597,7 +604,11 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
               });
             } else {
               showNotice(
-                job.status === "cancelled" ? "已取消生成" : errText,
+                job.category === "nano_banana"
+                  ? job.status === "cancelled"
+                    ? "已停止等待。已发出的请求可能计费，请核对账单。"
+                    : errText + " 重试前请先核对账单。"
+                  : job.status === "cancelled" ? "已取消生成" : errText,
                 job.status === "cancelled" ? "info" : "error",
               );
             }
@@ -748,7 +759,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
             openedAtPaidSeq: useStudioStore.getState().urbanDrawLastPaidAt,
           });
         } else {
-          showNotice(msg, "error");
+          showNotice(msg + " 如已发出请求，重试前请先核对账单。", "error");
         }
       }
       return;
@@ -980,11 +991,8 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
       const usd = rate * effectiveVideoDuration;
       return `约 $${usd.toFixed(2)} · ¥${(usd * fx).toFixed(2)}`;
     }
-    const unit = activeModelObj?.pricing?.[imageSize]?.usd ?? 0.0336;
-    const mult = imageMode === "layer_decompose" ? layerCount : 1;
-    const usd = unit * mult;
-    return `约 $${usd.toFixed(4)} · ¥${(usd * fx).toFixed(2)}`;
-  }, [catalog, engineTab, effectiveVideoDuration, videoResolution, activeModelObj, imageSize, imageMode, layerCount]);
+    return catalog?.configured === false ? "尚未连接生图服务" : "暂无可靠总价 · 以实际账单为准";
+  }, [catalog, engineTab, effectiveVideoDuration, videoResolution]);
 
   const turns = activeSession?.turns ?? [];
   const autoTranslate = engineTab === "video" ? autoTranslateVideo : autoTranslateImage;
@@ -1177,7 +1185,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
           {(() => {
             const headerStatus =
               engineTab === "image"
-                ? `${activeModelObj?.short_label ?? selectedModel} · ${IMAGE_MODE_LABELS[imageMode] ?? imageMode} · ${imageSize}`
+                ? `${activeModelObj?.id === selectedModel ? activeModelObj.short_label : selectedModel} · ${IMAGE_MODE_LABELS[imageMode] ?? imageMode} · ${imageSize}`
                 : `Omni 1.2 Flash · ${VIDEO_MODE_LABELS[videoMode] ?? videoMode} · ${videoResolution} ${effectiveVideoDuration}s`;
             return (
               <span
@@ -1361,7 +1369,11 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
                       {turn.has_alpha && (
                         <span className="rounded bg-black/[0.06] px-1.5 py-0.5">RGBA</span>
                       )}
-                      {turn.charged_yuan ? (
+                      {turn.kind === "image" ? (
+                        <span className="ml-auto text-[var(--label-primary)] ud-tabular">
+                          {stillReceipt(turn)}
+                        </span>
+                      ) : turn.charged_yuan ? (
                         <span className="ml-auto font-medium text-[var(--label-primary)] ud-tabular">
                           实扣 ¥{turn.charged_yuan}
                           {turn.balance_yuan ? ` · 余额 ¥${turn.balance_yuan}` : ""}

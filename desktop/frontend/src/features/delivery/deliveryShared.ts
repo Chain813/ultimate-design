@@ -69,13 +69,7 @@ export function useGuidelineArtifact() {
   const [draftChoice, setDraftChoice] = useState<"full" | "chapters" | null>(null);
   const [draftReady, setDraftReady] = useState(false);
   const [draftBusy, setDraftBusy] = useState(false);
-  const [guidelineDocxPath, setGuidelineDocxPath] = useState("");
-  const [guidelineDownloadUrl, setGuidelineDownloadUrl] = useState<
-    string | undefined
-  >(undefined);
-  const [guidelineSizeBytes, setGuidelineSizeBytes] = useState<
-    number | undefined
-  >(undefined);
+  const [guidelineRevision, setGuidelineRevision] = useState(0);
 
   useEffect(() => {
     setChapters(empty());
@@ -83,9 +77,7 @@ export function useGuidelineArtifact() {
     setDraftBusy(false);
     setDraftChoice(null);
     setFullManuscript("");
-    setGuidelineDocxPath("");
-    setGuidelineDownloadUrl(undefined);
-    setGuidelineSizeBytes(undefined);
+    setGuidelineRevision(0);
   }, [activeProjectId]);
 
   return {
@@ -94,12 +86,7 @@ export function useGuidelineArtifact() {
     setChapters,
     fullManuscript,
     setFullManuscript,
-    guidelineDocxPath,
-    setGuidelineDocxPath,
-    guidelineDownloadUrl,
-    setGuidelineDownloadUrl,
-    guidelineSizeBytes,
-    setGuidelineSizeBytes,
+    guidelineRevision, setGuidelineRevision,
   };
 }
 
@@ -131,6 +118,7 @@ export function checkedArtifact(data: any, project: string, kind: ArtifactKind, 
   const invalid = () => new Error("未收到当前工程有效的文件回执，请先核对交付记录。");
   if (!Object.prototype.hasOwnProperty.call(deliveryLabels, kind) ||
       data?.status !== "ok" || data.project_id !== project || data.kind !== kind ||
+      (data.target_plot_id !== null && (typeof data.target_plot_id !== "string" || !data.target_plot_id.trim())) ||
       (plot !== undefined && data.target_plot_id !== (plot || null)) ||
       !name.toLowerCase().endsWith(suffix) || /[\\/:]|^\./.test(name) ||
       !path.endsWith("/" + relative) || path.split("/").some(part => part === "..") ||
@@ -151,12 +139,13 @@ export function checkedArtifact(data: any, project: string, kind: ArtifactKind, 
   return data as Artifact;
 }
 
-export async function readArtifacts(project: string): Promise<{items: Artifact[]; invalid: number}> {
-  const response = await apiGet<any>("/api/v1/delivery/stage13/artifacts?project_id=" + encodeURIComponent(project));
+export async function readArtifacts(project: string, plot?: string): Promise<{items: Artifact[]; invalid: number}> {
+  const scope = plot === undefined ? "" : "&target_plot_id=" + encodeURIComponent(plot);
+  const response = await apiGet<any>("/api/v1/delivery/stage13/artifacts?project_id=" + encodeURIComponent(project) + scope);
   if (!project || response?.status !== "ok" || response.project_id !== project ||
       !Array.isArray(response.artifacts) || !Number.isSafeInteger(response.invalid_count) || response.invalid_count < 0)
     throw new Error("暂时无法核对交付记录。");
-  const items = response.artifacts.map((item: Artifact) => checkedArtifact(item, project, item.kind));
+  const items = response.artifacts.map((item: Artifact) => checkedArtifact(item, project, item.kind, plot));
   return { items, invalid: response.invalid_count };
 }
 

@@ -252,7 +252,9 @@ class DeliveryScope:
             temp.unlink(missing_ok=True)
             pending.unlink(missing_ok=True)
 
-    def history(self) -> dict:
+    def history(self, target_plot_id: str | None = None) -> dict:
+        if target_plot_id and getattr(self, "_initial_lock", None) != target_plot_id:
+            raise HTTPException(409, "地块锁定状态已变化，请重新核对交付记录。")
         # Do not scan for arbitrary exports, infer success from jobs, or trust a stored absolute path.
         files, seen = [], set()
         invalid = 0
@@ -266,6 +268,12 @@ class DeliveryScope:
                 record = json.loads(marker.read_text(encoding="utf-8"))
                 if not isinstance(record, dict) or record["project_id"] != self.project:
                     raise ValueError
+                # Missing scope is the overview. An explicit empty scope means no locked plot.
+                plot = record["target_plot_id"]
+                if plot is not None and (not isinstance(plot, str) or not plot.strip()):
+                    raise ValueError
+                if target_plot_id is not None and plot != (target_plot_id or None):
+                    continue
                 kind = record["kind"]
                 if kind in seen:
                     continue

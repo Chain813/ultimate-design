@@ -94,7 +94,7 @@ export function AtlasExportView({ active, openTask, inspectorTarget: drawer, tar
   const [a3SourcePath, setA3SourcePath] = useState("");
   const navigateToStage = useStudioStore((store) => store.navigateToStage);
   const { trackStream, releaseStream } = useActiveStreams();
-  const { setGuidelineDocxPath, setGuidelineDownloadUrl, setGuidelineSizeBytes } = guidelineArtifact;
+  const { guidelineRevision } = guidelineArtifact;
 
   const [studentTitleBlock, setStudentTitleBlock] =
     useState<StudentTitleBlockInfo>({
@@ -185,16 +185,10 @@ export function AtlasExportView({ active, openTask, inspectorTarget: drawer, tar
     } else if (file.kind === "report") {
       setReportDocxPath(file.output_path);
       setReportSizeBytes(file.size_bytes);
-    } else if (file.kind === "guideline") {
-      setGuidelineDocxPath(file.output_path);
-      setGuidelineDownloadUrl(file.download_url);
-      setGuidelineSizeBytes(file.size_bytes);
     }
-  }, [setGuidelineDocxPath, setGuidelineDownloadUrl, setGuidelineSizeBytes]);
+  }, []);
 
   useEffect(() => {
-    let current = true;
-    const at = ++revision.current;
     runRef.current = null;
     ++selection.current;
     setRecent([]);
@@ -215,11 +209,17 @@ export function AtlasExportView({ active, openTask, inspectorTarget: drawer, tar
     setExportingDxf(false);
     setPackageStepProgress(null);
     setCompletionNotice(null);
+  }, [owner, initialLog]);
+
+  // Refresh verified history on a direct Word export without resetting the A3 form.
+  useEffect(() => {
+    let current = true;
+    const at = ++revision.current;
     setHistoryHint("正在核对本工程交付记录…");
     const owned = () => current && owner.current() && revision.current === at;
     void Promise.allSettled([
       apiGet<any>("/api/v1/delivery/stage13/drawings?project_id=" + encodeURIComponent(activeProjectId)),
-      readArtifacts(activeProjectId),
+      readArtifacts(activeProjectId, owner.scope.target_plot_id ?? ""),
     ]).then(([catalog, history]) => {
       if (!owned()) return;
       const rows = new Map(DEFAULT_DRAWINGS.map(row => [row.code, row]));
@@ -231,6 +231,7 @@ export function AtlasExportView({ active, openTask, inspectorTarget: drawer, tar
             scale: rows.get(row.code)?.scale ?? "示意图" });
         }
       }
+      setRecent([]);
       if (history.status === "fulfilled") {
         const {items, invalid} = history.value;
         const visible = items.filter(item => item.target_plot_id === (owner.scope.target_plot_id ?? null));
@@ -247,7 +248,7 @@ export function AtlasExportView({ active, openTask, inspectorTarget: drawer, tar
       setDrawings([...rows.values()]);
     });
     return () => { current = false; };
-  }, [activeProjectId, owner, initialLog, showFile]);
+  }, [activeProjectId, owner, guidelineRevision, showFile]);
 
   const awaitBackgroundJob = useCallback(
     async (
@@ -355,7 +356,7 @@ export function AtlasExportView({ active, openTask, inspectorTarget: drawer, tar
     const at = revision.current;
     const valid = () => owner.current() && at === revision.current;
     try {
-      const {items} = await readArtifacts(activeProjectId);
+      const {items} = await readArtifacts(activeProjectId, owner.scope.target_plot_id ?? "");
       if (!valid()) return;
       const match = items.find(item => item.target_plot_id === (owner.scope.target_plot_id ?? null)
         && item.kind === file.kind && item.filename === file.filename && item.sha256 === file.sha256

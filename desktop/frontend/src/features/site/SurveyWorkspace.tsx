@@ -62,7 +62,7 @@ export function SurveyWorkspace({ studio, tab, inspectorTarget }:
             className="rounded-lg bg-[#0064c8] px-3 py-2 text-xs font-semibold text-white hover:bg-[#004e9c] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0064c8] disabled:opacity-50"
             onClick={() => void model.handlePickNativeLocalFile("boundary")}>导入研究红线</button>
           <BoundaryDownload ingesting={model.ingesting} />
-          <span className="text-[11px] text-[var(--label-secondary)]">可拖入单个文件，校验后替换当前工程红线</span>
+          <span className="text-[11px] text-[var(--label-secondary)]">自动识别坐标系，校验后替换红线。无坐标系请从图层面板导入。</span>
         </div>
         {model.ingestStatusMsg && <p role="status" className="max-w-xs break-words text-xs">{model.ingestStatusMsg}</p>}
       </div>

@@ -244,7 +244,7 @@ function Materials({ projectId, misplaced, onDismiss, onTool }: { projectId: str
           <input type="search" aria-label="本地检索关键词" placeholder="检索当前工程已提取的文字"
             className="min-w-0 flex-1 rounded-lg border border-[var(--separator)] bg-[var(--surface-canvas)] px-2.5 py-2"
             autoComplete="off" spellCheck={false} maxLength={128} disabled={busy || !canSearch}
-            value={query} onChange={event => { setQuery(event.currentTarget.value); setMatches(null); }} />
+            value={query} onChange={event => { setQuery(event.currentTarget.value); setMatches(null); setCitation(null); }} />
           <button type="submit" className={button} disabled={busy || !canSearch || !term || invalidTerm}>本地检索</button>
         </div>
         <p className="text-[var(--label-secondary)]">
@@ -278,7 +278,8 @@ function Materials({ projectId, misplaced, onDismiss, onTool }: { projectId: str
       {items.map(item => <article key={item.id} className="space-y-1.5 border-t border-[var(--sep-hairline)] pt-3">
         <div className="flex items-center gap-2">
           <h3 className="min-w-0 flex-1 break-all text-sm font-semibold">{item.name}</h3>
-          {item.text_units > 0 && <button type="button" className={button} disabled={busy} aria-label={"预览 " + item.name}
+          {item.text_units > 0 && <button type="button" className={button} disabled={busy} aria-label={"预览 " + item.name
+            + (items.some(row => row.id !== item.id && row.name === item.name) ? " · " + item.sha256.slice(0, 12) : "")}
             aria-expanded={preview?.item.id === item.id} onClick={() => open(item)}>{preview?.item.id === item.id ? "关闭预览" : "查看文字"}</button>}
         </div>
         <div className="flex flex-wrap gap-2 font-medium">
@@ -289,6 +290,8 @@ function Materials({ projectId, misplaced, onDismiss, onTool }: { projectId: str
           {item.image_units > 0 && " · " + item.image_units + " 处仅有图片，待 OCR"}
           {item.failed_units > 0 && " · " + item.failed_units + " 处提取失败"}
           {item.truncated && " · 已达提取上限"}
+          {item.kind === "pdf" && item.parse_status === "partial" && !item.image_units && !item.failed_units
+            && !item.truncated && " · 有大图页只提取到页码，图中内容未做 OCR，请对照原件"}
         </p>
         <p className="text-[11px] text-[var(--label-secondary)]" title={"SHA-256: " + item.sha256}>
           {Math.ceil(item.size_bytes / 1024).toLocaleString()} KiB · SHA-256 {item.sha256.slice(0, 12)}

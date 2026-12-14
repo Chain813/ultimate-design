@@ -69,8 +69,9 @@ function formatPriceLine(model: NanoBananaImageModel): string {
   return model.resolutions
     .map((res) => {
       const p = model.pricing?.[res];
-      if (!p) return res;
-      return `${res} ¥${p.cny_ref.toFixed(2)}`;
+      if (!p || !Number.isFinite(p.usd) || p.usd <= 0 ||
+          !Number.isFinite(p.cny_ref) || p.cny_ref < 0.0001) return res + " 暂无基价";
+      return res + " ¥" + p.cny_ref.toFixed(p.cny_ref < 0.01 ? 4 : 2);
     })
     .join(" · ");
 }
@@ -262,18 +263,16 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
   }
 
   // Image mode inspector
-  const currentResPrice = activeModel?.pricing?.[imageSize];
-  const layerMultiplier = imageMode === "layer_decompose" ? layerCount : 1;
-  const estImgUsd = (currentResPrice?.usd ?? 0.0336) * layerMultiplier;
-  const estImgCny = estImgUsd * fx;
-
   return (
     <div className="space-y-4 px-3 pb-4 text-xs">
       <section>
-        <div className="mb-1.5 font-medium text-[var(--label-secondary)]">模型与官方参考价</div>
+        <div className="mb-1 font-medium text-[var(--label-secondary)]">模型与基础出图参考价</div>
+        <p className="mb-1.5 text-[11px] leading-relaxed text-[var(--label-secondary)]">
+          仅指图像输出，不含输入、思考、联网或服务费，不是总价或扣费上限。
+        </p>
         <div className="space-y-1.5">
           {catalog.image_models.map((m) => {
-            const active = m.id === activeModel?.id;
+            const active = m.id === selectedModel;
             return (
               <button
                 key={m.id}
@@ -337,7 +336,7 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
         <div className="mb-1.5 flex items-center justify-between">
           <span className="font-medium text-[var(--label-secondary)]">分辨率</span>
           <span className="text-[11px] font-medium text-[var(--label-primary)] ud-tabular">
-            约 ${estImgUsd.toFixed(4)} · ¥{estImgCny.toFixed(2)}
+            暂无可靠总价
           </span>
         </div>
         <div className="grid grid-cols-4 gap-1.5">
@@ -436,7 +435,7 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
             className="w-full accent-[var(--accent)]"
           />
           <div className="mt-0.5 text-[10.5px] text-[var(--label-tertiary)]">
-            按实际输出图层数计费
+            图层数量会影响输出用量
           </div>
         </section>
       )}

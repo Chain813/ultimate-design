@@ -14,7 +14,16 @@ interface BeforeAfterMetric {
   positive?: boolean;
 }
 
+type GalleryOrigin = {project_id: string; plot_id: string; base_plot_id: string; before_id: string | null};
+const validOrigin = (v: any, project: string): GalleryOrigin | null => {
+  if (!v || v.project_id !== project || typeof v.plot_id !== "string" || !v.plot_id.trim() ||
+      v.plot_id !== v.base_plot_id || !(v.before_id === null ||
+        (typeof v.before_id === "string" && /^uploads\/ref_[0-9]+_[\p{L}\p{N}_-]+\.png$/u.test(v.before_id)))) return null;
+  return {project_id:project, plot_id:v.plot_id, base_plot_id:v.base_plot_id, before_id:v.before_id};
+};
+
 interface RenderGalleryItem {
+  origin?: GalleryOrigin | null;
   id: string;
   title: string;
   prompt: string;
@@ -226,6 +235,12 @@ function parseBalanceFromText(text?: string | null): string | undefined {
   return m ? m[1] : undefined;
 }
 
+function stillChargeLabel(value: unknown) {
+  const raw = typeof value === "string" || typeof value === "number" ? String(value).trim() : "";
+  if (/^(?:0|[1-9]\d{0,10})(?:\.\d{1,4})?$/.test(raw)) return "实扣 ¥" + raw;
+  return null;
+}
+
 export function useVisualStudio(whiteEnabled = true) {
   const {
     activeProjectId, mvtRevision, showOsmContext, lockedTargetPlot,
@@ -331,6 +346,19 @@ export function useVisualStudio(whiteEnabled = true) {
     },
     draft: null,
   }), [activeProjectId, targetPlot.plot_id, targetPlot.name]);
+  // A→B→A is still a different editing session; never attach a delayed upload or job to it.
+  const handoffEpoch = useMemo(() => ({}), [initialEditor, comparisonKey]);
+  const activeHandoff = useRef<object | null>(handoffEpoch);
+  useLayoutEffect(() => {
+    activeHandoff.current = handoffEpoch;
+    return () => { activeHandoff.current = null; };
+  }, [handoffEpoch]);
+  const stillHere = useCallback(() => {
+    const live = useStudioStore.getState();
+    return activeHandoff.current === handoffEpoch && live.activeProjectId === activeProjectId &&
+      JSON.stringify(comparisonTarget(live.activeProjectId, live.lockedTargetPlot)) ===
+      JSON.stringify(comparisonTarget(activeProjectId, lockedTargetPlot));
+  }, [handoffEpoch, activeProjectId, lockedTargetPlot]);
   const [editor, setEditor] = useState(initialEditor);
   const current = editor.owner === initialEditor.owner ? editor : initialEditor;
   const {applied, draft} = current;
@@ -477,12 +505,18 @@ export function useVisualStudio(whiteEnabled = true) {
           });
           setSelectedGeminiModel(activeModel);
         }
-        if (Array.isArray(res.gallery)) {
+        if (res.project_id === activeProjectId && Array.isArray(res.gallery)) {
           setRenderGallery(
-            res.gallery.map((g: any, idx: number) => {
+            res.gallery.filter((g: any) => {
+              const url = g?.image_url || g?.url;
+              const prefix = "/output/aigc/" + (activeProjectId === "changchun_default" ? "" : activeProjectId + "/");
+              return typeof url === "string" && url.startsWith(prefix) &&
+                /^[^/\\?#]+\.png$/i.test(url.slice(prefix.length));
+            }).map((g: any, idx: number) => {
               const rawUrl = g.image_url || g.url || "";
               return {
                 id: g.id || `gal-${idx}`,
+                origin: validOrigin(g.comparison_origin, activeProjectId),
                 title: g.title || `方案图 #${idx + 1}`,
                 prompt: g.prompt || "",
                 rawImageUrl: rawUrl,
@@ -600,21 +634,13 @@ export function useVisualStudio(whiteEnabled = true) {
 
   const estimatedUnitCostLabel = useMemo(() => {
     if (providerStatus.effectiveProvider === "sd_webui") {
-      return "本地算力 · ¥0.00";
+      return "SD WebUI · 费用以所连服务为准";
     }
     if (providerStatus.effectiveProvider !== "gemini" || !providerStatus.geminiConfigured) {
       return "尚未连接云端生图服务";
     }
-    if (selectedGeminiModel === "gemini-3.1-flash-lite-image") {
-      return "按 Token 实结 · 约 ¥0.29/张";
-    }
-    return imageSize === "2K" ? "按 Token 实结 · 约 ¥0.45/张" : "按 Token 实结 · 约 ¥0.30/张";
-  }, [
-    providerStatus.effectiveProvider,
-    providerStatus.geminiConfigured,
-    selectedGeminiModel,
-    imageSize,
-  ]);
+    return "暂无可靠总价 · 以实际账单为准";
+  }, [providerStatus.effectiveProvider, providerStatus.geminiConfigured]);
 
   const navigableGallery = useMemo(
     () => renderGallery.filter((item) => Boolean(item.imageUrl)),
@@ -703,7 +729,7 @@ export function useVisualStudio(whiteEnabled = true) {
       depthReqSeqRef.current++;
       planCtxSeqRef.current++;
     };
-  }, [activeProjectId]);
+  }, [activeProjectId, handoffEpoch]);
 
   useEffect(() => {
     setEditor(initialEditor);
@@ -1013,6 +1039,7 @@ export function useVisualStudio(whiteEnabled = true) {
         const added: UploadedRefItem[] = [];
         const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, "");
         for (let i = 0; i < picked.length; i += 1) {
+          if (!stillHere()) return;
           const file = picked[i];
           const ext =
             file.type === "image/jpeg" ? "jpg" : file.type === "image/webp" ? "webp" : "png";
@@ -1026,19 +1053,24 @@ export function useVisualStudio(whiteEnabled = true) {
             reader.onerror = () => reject(new Error(`读取图片「${safeName}」失败`));
             reader.readAsDataURL(file);
           });
+          if (!stillHere()) return;
           const res = await apiPost<any>("/api/v1/aigc/stage15/upload-reference", {
+            project_id: activeProjectId,
             filename: safeName,
             data_base64: dataUrl,
           });
-          if (res?.file_path && res?.image_url) {
-            added.push({
-              path: String(res.file_path),
-              url: buildApiUrl(String(res.image_url), true),
-              name: safeName,
-            });
+          if (!stillHere()) return;
+          if (res?.status !== "ok" || res.project_id !== activeProjectId || !res.file_path || !res.image_url) {
+            throw new Error("参考图与当前工程不符，未添加。");
           }
+          comparisonMedia(res.image_url, activeProjectId);
+          added.push({
+            path: String(res.file_path),
+            url: buildApiUrl(String(res.image_url), true),
+            name: safeName,
+          });
         }
-        if (added.length > 0 && useStudioStore.getState().activeProjectId === activeProjectId) {
+        if (added.length > 0 && stillHere()) {
           if (generationMode === "text_only") {
             setGenerationMode("photo_guided");
             setStrictReference(false);
@@ -1053,6 +1085,7 @@ export function useVisualStudio(whiteEnabled = true) {
           );
         }
       } catch (err: any) {
+        if (!stillHere()) return;
         setAigcFeedbackTone("error");
         setAigcFeedback(`上传参考图失败：${err?.message || String(err)}`);
       } finally {
@@ -1065,7 +1098,7 @@ export function useVisualStudio(whiteEnabled = true) {
         }
       }
     },
-    [activeProjectId, generationMode, refineSource, uploadedRefs.length]
+    [activeProjectId, generationMode, refineSource, uploadedRefs.length, stillHere]
   );
 
   const handleUploadReferencePhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1144,10 +1177,17 @@ export function useVisualStudio(whiteEnabled = true) {
     const seq = ++comparisonSeq.current;
     const current = () => seq === comparisonSeq.current && isCurrentComparison();
     try {
-      const before = visibleUploadedRefs[0]?.url;
+      const source = validOrigin(item.origin, activeProjectId);
+      if (!source || source.plot_id !== comparison.plot_id) {
+        throw new Error("此图未绑定当前设计地块。请切回生成时的地块，旧图仍可浏览和下载。");
+      }
+      const prefix = "/output/aigc/" + (activeProjectId === "changchun_default" ? "" : activeProjectId + "/");
+      const before = source.before_id ? prefix + source.before_id : null;
+      const after = comparisonMedia(targetUrl, activeProjectId);
       const payload = {
         ...comparison,
-        after_url: comparisonMedia(targetUrl, activeProjectId),
+        stage15_item_id: after.slice(prefix.length),
+        after_url: after,
         ...(before ? {before_url:comparisonMedia(before, activeProjectId)} : {}),
       };
       const res = await apiPost("/api/v1/aigc/stage10/before-after", payload);
@@ -1179,11 +1219,12 @@ export function useVisualStudio(whiteEnabled = true) {
           style_preset: stylePreset || undefined,
         }
       );
-      if (revision === promptRevision.current && result.polished_prompt) {
+      if (stillHere() && revision === promptRevision.current && result.polished_prompt) {
         setAigcPrompt(result.polished_prompt);
         if (result.negative_prompt) setAigcNegativePrompt(result.negative_prompt);
       }
     } catch (err: unknown) {
+      if (!stillHere()) return;
       setAigcFeedbackTone("error");
       setAigcFeedback(err instanceof Error ? err.message : "提示词润色失败，请重试。");
     } finally {
@@ -1200,6 +1241,8 @@ export function useVisualStudio(whiteEnabled = true) {
       setAigcFeedback("参考图正在上传中，请稍候上传完成后再发起生成。");
       return;
     }
+    if (!stillHere()) return;
+    const sentRevision = promptRevision.current;
     const cleanPrompt = aigcPrompt.trim();
     if (!cleanPrompt) {
       setAigcFeedbackTone("info");
@@ -1223,6 +1266,20 @@ export function useVisualStudio(whiteEnabled = true) {
 
     const needsWhite = !isRefine && generationMode === "gis_guided";
     const expected = appliedProps.receipt;
+    const comparisonId = comparison && isCurrentComparison() && !isRefine &&
+      (needsWhite || generationMode === "photo_guided") && baseScopeMode === "plot" &&
+      selectedBasePlotId === comparison.plot_id && selectedBasePlotName.trim() === comparison.plot_name
+      ? comparison.plot_id : undefined;
+    const beforeAtSubmit = visibleUploadedRefs[0]?.url;
+    const checkedOrigin = (value: unknown): GalleryOrigin | null => {
+      const origin = validOrigin(value, activeProjectId);
+      if (!origin || origin.plot_id !== comparisonId) return null;
+      if (!beforeAtSubmit) return origin.before_id === null ? origin : null;
+      try {
+        const media = comparisonMedia(beforeAtSubmit, activeProjectId);
+        return origin.before_id && media.endsWith("/" + origin.before_id) ? origin : null;
+      } catch { return null; }
+    };
     if (needsWhite && (!canGenerateWhite || latestScene.current !== scene || !expected)) {
       setAigcFeedbackTone("error");
       setAigcFeedback("请先确认工程图层和可见建筑，再使用白模生成。");
@@ -1239,7 +1296,7 @@ export function useVisualStudio(whiteEnabled = true) {
     if (needsWhite && expected) {
       setRenderProgressMsg("正在核对生图底图...");
       const fresh = await handleGenerateDepthPreview({silent:true, expected});
-      if (!fresh || !fresh.receipt.token || latestScene.current !== scene ||
+      if (!fresh || !fresh.receipt.token || !stillHere() || latestScene.current !== scene ||
           useStudioStore.getState().activeProjectId !== activeProjectId ||
           latestEditor.current.applied.selection !== applied.selection || latestEditor.current.draft) {
         setAigcFeedbackTone("error");
@@ -1268,9 +1325,17 @@ export function useVisualStudio(whiteEnabled = true) {
             ? `${activeControlModeLabel} (${activeBaseScopeLabel}) + ${refPaths.length} 参考图`
             : `${activeControlModeLabel} (${activeBaseScopeLabel})`;
 
+    const cloudImage = providerStatus.effectiveProvider === "gemini";
+    const retryWarning = cloudImage ? " 如已发出请求，重试前请先核对账单。" : "";
+    const receiptNote = (value: unknown) => {
+      const charge = stillChargeLabel(value);
+      if (charge) return "｜" + charge;
+      return cloudImage ? "｜未收到扣费回执，请核对账单" : "";
+    };
     try {
       const res = await apiPost<any>("/api/v1/aigc/stage15/render", {
         project_id: activeProjectId,
+        comparison_plot_id: comparisonId,
         base_plot_id: baseScopeMode === "plot" ? selectedBasePlotId || undefined : undefined,
         target_plot_name: baseScopeMode === "plot" ? selectedBasePlotName || undefined : undefined,
         style_preset: isRefine ? "微调方案" : stylePreset || "自定义方案",
@@ -1305,7 +1370,7 @@ export function useVisualStudio(whiteEnabled = true) {
         seed: renderSeed,
       });
 
-      if (useStudioStore.getState().activeProjectId !== activeProjectId) return;
+      if (!stillHere()) return;
       const rawImgUrl = String(res?.image_url || "");
 
       if (res?.job_id) {
@@ -1318,9 +1383,9 @@ export function useVisualStudio(whiteEnabled = true) {
             if (settled) return;
             settled = true;
             if (streamCtrl) releaseStream(streamCtrl);
-            if (useStudioStore.getState().activeProjectId !== activeProjectId) return resolve();
+            if (!stillHere()) return resolve();
             const jobRes = ev?.result || {};
-            const finalRawUrl = String(jobRes.image_url || rawImgUrl);
+            const finalRawUrl = String(jobRes.image_url || "");
             const cacheBusted = finalRawUrl
               ? appendCacheBust(buildApiUrl(finalRawUrl, true))
               : undefined;
@@ -1341,8 +1406,15 @@ export function useVisualStudio(whiteEnabled = true) {
               fallbackReason.toUpperCase().includes("INSUFFICIENT_BALANCE");
             const outPath = String(jobRes.output_path || res?.output_path || "");
 
-            if (!isInsufficientBalance) {
+            if (!isInsufficientBalance && !fallbackReason && (!finalRawUrl || !jobRes.output_path ||
+                (rawImgUrl && rawImgUrl !== finalRawUrl))) {
+              setAigcFeedbackTone("error");
+              setAigcFeedback("任务已结束，但未核实成果文件。请检查工程图库，不要重复提交。" + retryWarning);
+              return resolve();
+            }
+            if (!isInsufficientBalance && !fallbackReason) {
               const newItem: RenderGalleryItem = {
+                origin: checkedOrigin(jobRes.comparison_origin),
                 id: `${jobId}-${Date.now()}`,
                 title: shortSnippet,
                 prompt: cleanPrompt,
@@ -1359,7 +1431,9 @@ export function useVisualStudio(whiteEnabled = true) {
                 imageSize,
               };
               setRenderGallery((prev) => [newItem, ...prev]);
-              setAigcPrompt("");
+              if (promptRevision.current === sentRevision) {
+                setAigcPrompt(text => text === aigcPrompt ? "" : text);
+              }
               if (isRefine && outPath && cacheBusted && !fallbackReason) {
                 setRefineSource(previous => previous === refineSource ? {
                   title: shortSnippet,
@@ -1368,10 +1442,7 @@ export function useVisualStudio(whiteEnabled = true) {
                 } : previous);
               }
             }
-            const billingNote =
-              jobRes.charged_yuan && jobRes.balance_yuan
-                ? `｜实扣 ¥${jobRes.charged_yuan} · 余额 ¥${jobRes.balance_yuan}`
-                : "";
+            const billingNote = receiptNote(jobRes.charged_yuan);
             if (isInsufficientBalance) {
               // Preserve prompt, reference images, and all studio settings intact on 402
               const requiredYuan =
@@ -1397,7 +1468,7 @@ export function useVisualStudio(whiteEnabled = true) {
                   `生图密钥无效或未授权：${fallbackReason}。请打开「生图 API 设置」核对密钥与地址。`
                 );
               } else {
-                setAigcFeedback(`生图失败：${fallbackReason}`);
+                setAigcFeedback(`生图失败：${fallbackReason}` + retryWarning);
               }
             } else {
               setAigcFeedbackTone("success");
@@ -1413,6 +1484,7 @@ export function useVisualStudio(whiteEnabled = true) {
             if (settled) return;
             settled = true;
             if (streamCtrl) releaseStream(streamCtrl);
+            if (!stillHere()) return resolve();
             const is402 =
               errMeta?.status === 402 ||
               String(errMeta?.code || "").toLowerCase() === "insufficient_balance" ||
@@ -1438,7 +1510,7 @@ export function useVisualStudio(whiteEnabled = true) {
             } else {
               setAigcFeedbackTone("error");
               setAigcFeedback(
-                `${isRefine ? "微调" : "生图"}失败：${errMessage || "后台任务异常终止，请查看作业队列日志或重试。"}`
+                `${isRefine ? "微调" : "生图"}失败：${errMessage || "后台任务异常终止。"}` + retryWarning
               );
             }
             resolve();
@@ -1449,7 +1521,7 @@ export function useVisualStudio(whiteEnabled = true) {
               `/api/v1/system/jobs/${encodeURIComponent(jobId)}/stream`,
               null,
               (ev) => {
-                if (ev?.message) {
+                if (stillHere() && ev?.message) {
                   setRenderProgressMsg(String(ev.message));
                 }
                 if (ev?.status === "succeeded") {
@@ -1499,6 +1571,7 @@ export function useVisualStudio(whiteEnabled = true) {
       } else if (rawImgUrl) {
         const newItem: RenderGalleryItem = {
           id: `render-${Date.now()}`,
+          origin: checkedOrigin(res?.comparison_origin),
           title: shortSnippet,
           prompt: cleanPrompt,
           rawImageUrl: rawImgUrl,
@@ -1515,12 +1588,13 @@ export function useVisualStudio(whiteEnabled = true) {
         };
         setRenderGallery((prev) => [newItem, ...prev]);
         setAigcFeedbackTone("success");
-        setAigcFeedback("效果图已生成。");
+        setAigcFeedback("效果图已生成" + receiptNote(res?.charged_yuan) + "。");
       } else {
         setAigcFeedbackTone("error");
-        setAigcFeedback("接口未返回图像地址，请检查 API 设置后重试。");
+        setAigcFeedback("接口未返回图像地址，请检查 API 设置。" + retryWarning);
       }
     } catch (err: any) {
+      if (!stillHere()) return;
       const errMsg = String(err?.message || String(err));
       if (errMsg.includes("余额不足") || errMsg.toUpperCase().includes("INSUFFICIENT_BALANCE") || /\b402\b/.test(errMsg)) {
         setInsufficientBalanceAlert({
@@ -1532,7 +1606,7 @@ export function useVisualStudio(whiteEnabled = true) {
         });
       } else {
         setAigcFeedbackTone("error");
-        setAigcFeedback(`${isRefine ? "微调" : "生图"}请求失败：${errMsg}`);
+        setAigcFeedback(`${isRefine ? "微调" : "生图"}请求失败：${errMsg}` + retryWarning);
       }
     } finally {
       renderLock.current = false;

@@ -273,3 +273,58 @@ def test_docx_cold_export_rejects_stale_or_redirected_workspaces(app, monkeypatc
     assert not project.exists()
     assert not list(tmp_path.rglob("*.docx"))
     assert not list(tmp_path.rglob("delivery-receipts"))
+
+
+def test_receipts_filter_on_plot_before_deduplicating_kinds(app, monkeypatch):
+    client, switch, tmp_path, data = app
+    monkeypatch.setattr("src.engines.site_diagnostic_engine.get_plot_diagnostics", lambda: [
+        {"name": "Same", "plot_id": 0}, {"name": "Same", "plot_id": 7},
+    ])
+
+    def history(target):
+        reply = client.get(BASE + "stage13/artifacts", params={"project_id": "qa-A", "target_plot_id": target})
+        assert reply.status_code == 200
+        return reply.json()
+
+    def export(target, filename):
+        data["_lock"] = None if target is None else {"name": "Same", "plot_id": target, "project_id": "qa-A"}
+        response = post(client, "stage12/export-docx", filename=filename, target_plot_id=target,
+                        content="## Chapter\nCurrent draft " + filename)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        outfile = Path(result["output_path"])
+        assert outfile.is_relative_to(tmp_path) and result["sha256"] == hashlib.sha256(outfile.read_bytes()).hexdigest()
+        assert filename in "\n".join(p.text for p in Document(outfile).paragraphs)
+        return result
+
+    project = export(None, "whole.docx")
+    assert history("")["artifacts"][0]["sha256"] == project["sha256"]
+    zero = export(0, "zero.docx")
+    assert history("0")["artifacts"][0]["sha256"] == zero["sha256"]
+    seven = export(7, "seven.docx")
+    assert records(client)["artifacts"][0]["sha256"] == seven["sha256"]  # Unscoped overview.
+    assert history("7")["artifacts"][0]["sha256"] == seven["sha256"]
+    data["_lock"] = {"project_id": "qa-A", "name": "Same", "plot_id": 0}
+    assert [r["sha256"] for r in history("0")["artifacts"]] == [zero["sha256"]]
+    assert client.get(BASE + "stage13/artifacts?project_id=qa-A&target_plot_id=7").status_code == 409
+    assert client.get(BASE + "stage13/artifacts?project_id=qa-A&target_plot_id=missing").status_code == 409
+    assert post(client, "stage12/export-docx", target_plot_id="7", content="stale").status_code == 409
+    data["_lock"] = None
+    assert client.get(BASE + "stage13/artifacts?project_id=qa-A&target_plot_id=0").status_code == 409
+    assert [r["sha256"] for r in history("")["artifacts"]] == [project["sha256"]]
+    Path(seven["output_path"]).write_bytes(b"obsolete test data")
+    data["_lock"] = {"project_id": "qa-A", "name": "Same", "plot_id": 7}
+    assert history("7")["artifacts"] == [] and history("7")["invalid_count"] == 1
+    assert len(list((tmp_path / "projects" / "qa-A" / "delivery-receipts").glob("*.json"))) == 3
+    # Legacy receipts without explicit ownership cannot certify a whole-project export.
+    import json
+    ledger = tmp_path / "projects" / "qa-A" / "delivery-receipts"
+    marker = next(f for f in ledger.glob("*.json") if json.loads(f.read_text(encoding="utf8"))["filename"] == "whole.docx")
+    entry = json.loads(marker.read_text(encoding="utf8"))
+    del entry["target_plot_id"]
+    marker.write_text(json.dumps(entry), encoding="utf8")
+    data["_lock"] = None
+    assert history("")["artifacts"] == [] and history("")["invalid_count"] == 1
+    assert Path(project["output_path"]).is_file()
+    switch("qa-B")
+    assert client.get(BASE + "stage13/artifacts?project_id=qa-A&target_plot_id=0").status_code == 409
