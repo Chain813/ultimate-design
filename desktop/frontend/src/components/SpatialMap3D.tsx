@@ -26,7 +26,11 @@ import {
   Undo2,
   X,
 } from "lucide-react";
-import { fetchBinaryLayer, getMvtTileUrl } from "../services/apiClient";
+import { apiUpload, fetchBinaryLayer, getMvtTileUrl } from "../services/apiClient";
+import { ProjectLayerPanel } from "./projectLayers/ProjectLayerPanel";
+import { useProjectLayers } from "./projectLayers/useProjectLayers";
+import { applyMvtStyles, firstDeckGroup, heatRamp, mapLayerPlan, orderedDeckLayers } from "./projectLayers/mapLayerStyle";
+import { boundaryUpload, locate, projectFrame, remember } from "../utils/projectCamera";
 import { useStudioStore } from "../store/useStudioStore";
 import { bcrToPercent, bcrToUnitRatio, percentPointValue } from "../utils/metrics";
 import type {
@@ -72,7 +76,7 @@ export interface SpatialMap3DProps {
   onOpenInspector?: () => void;
 }
 
-const DEFAULT_CENTER: [number, number] = [125.3245, 43.8868]; // Changchun urban core
+const DEFAULT_CENTER: [number, number] = [0, 0];
 
 const STAGE_TOOL = "flex min-h-8 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-semibold text-[#1d1d1f] hover:bg-black/5 focus-visible:outline-2 focus-visible:outline-[#0071e3] aria-pressed:bg-[#0071e3]/12 aria-expanded:bg-black/5";
 
@@ -147,7 +151,7 @@ function getSolarSpacingCoeff(latDeg: number): number {
 function computeSolarLighting(
   hour: number,
   season: SolarSeasonKey,
-  latitudeDeg: number = 43.8868
+  latitudeDeg: number
 ) {
   const latRad = (Math.max(-85, Math.min(85, latitudeDeg)) * Math.PI) / 180;
   const seasonMeta = SEASON_DECLINATION[season] || SEASON_DECLINATION.great_cold;
@@ -249,6 +253,25 @@ function getFeatureCentroid(feat?: GeoJsonFeature | null): [number, number] | nu
   return count > 0 ? [sumLon / count, sumLat / count] : null;
 }
 
+// Never put late optional-layer results from an old project into the current view.
+function useOptionalLayer(layer: "gvi" | "poi" | "traffic", key: string, enabled: boolean) {
+  const [entry, setEntry] = useState<{ key: string; payload?: BinaryLayerPayload }>();
+  const data = entry?.key === key ? entry.payload : undefined;
+  useEffect(() => {
+    if (!enabled || data) return;
+    let stale = false;
+    fetchBinaryLayer(layer).then(payload => {
+      if (!stale) setEntry(payload.header.layer === layer ? { key, payload } : { key });
+    }).catch(() => {
+      if (!stale) setEntry({ key });
+    });
+    return () => { stale = true; };
+  }, [enabled, data, key, layer]);
+  const status = data ? (data.header.count > 0 ? "ready" : "empty")
+    : !enabled ? "idle" : entry?.key === key ? "failed" : "loading";
+  return { data, status };
+}
+
 /**
  * Build DepthMapX Blue -> Cyan -> Emerald -> Amber -> Crimson color expression for MapLibre
  */
@@ -287,7 +310,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   height = "100%",
   className = "",
   initialCenter = DEFAULT_CENTER,
-  initialZoom = 13.7,
+  initialZoom = 1,
   initialPitch = 52,
   defaultLayers,
   syntaxMetric: propSyntaxMetric,
@@ -374,8 +397,9 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     return () => cancelAnimationFrame(rafId);
   }, [paused]);
 
-  // Layer toggles
-  const [visibleLayers, setVisibleLayers] = useState<Record<LayerKey, boolean>>({
+  const projectLayers = useProjectLayers(activeProjectId, mvtRevision, !paused, activeLayerPreset ?? defaultLayers);
+  // Keep local toggles available with an older / unavailable backend.
+  const defaults = useMemo<Record<LayerKey, boolean>>(() => ({
     boundary: true,
     plots: true,
     buildings: true,
@@ -389,14 +413,12 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     traffic: false,
     ...defaultLayers,
     ...activeLayerPreset,
-  });
-  const lastLayerPreset = useRef(activeLayerPreset);
-  useEffect(() => {
-    if (activeLayerPreset && activeLayerPreset !== lastLayerPreset.current) {
-      setVisibleLayers((prev) => ({ ...prev, ...activeLayerPreset }));
-      lastLayerPreset.current = activeLayerPreset;
-    }
-  }, [activeLayerPreset]);
+  }), [activeLayerPreset, defaultLayers]);
+  const [local, setLocal] = useState<{ id: string; preset: typeof defaults; values: typeof defaults }>();
+  const fallback = local?.id === activeProjectId && local.preset === defaults ? local.values : defaults;
+  const { styles, visible: visibleLayers } = useMemo(
+    () => mapLayerPlan(projectLayers.layers, fallback), [projectLayers.layers, fallback]
+  );
 
   // Solar, Space Syntax, Regulatory Envelope & Interactive Height / Drawing states
   const [solarHour, setSolarHour] = useState<number>(14.5);
@@ -434,17 +456,20 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   // Unified mutually exclusive interactive polygon drawing mode ("plot" vs "syntax-scope")
   const drawingMode = mapDrawMode !== "none";
   const isSyntaxScopeDrawing = mapDrawMode === "syntax-scope";
+  const drawingBoundary = mapDrawMode === "boundary";
+  const [boundaryError,setBoundaryError] = useState("");
   const [drawCoords, setDrawCoords] = useState<Array<[number, number]>>([]);
   const [newPlotName, setNewPlotName] = useState<string>("课程设计新建地块");
   const [newPlotLanduse, setNewPlotLanduse] = useState<string>("MIX");
   const [newPlotHeight, setNewPlotHeight] = useState<number>(24);
   const [drawingBusy, setDrawingBusy] = useState<boolean>(false);
   const drawingModeRef = useRef<boolean>(false);
-  drawingModeRef.current = drawingMode;
+  drawingModeRef.current = drawingMode && !drawingBusy;
 
   // Reset in-progress vertices & clear hover tooltip whenever draw mode or active project changes
   useEffect(() => {
     setDrawCoords([]);
+    setBoundaryError("");
     if (mapDrawMode !== "none") {
       setHoverPlot(null);
     }
@@ -457,17 +482,14 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     plot: FusedPlot;
   } | null>(null);
 
-  // Binary typed-array layers cache & graceful status tracking
-  const [binaryCache, setBinaryCache] = useState<
-    Partial<Record<"gvi" | "poi" | "traffic", BinaryLayerPayload>>
-  >({});
-  const [binaryStatus, setBinaryStatus] = useState<
-    Record<"gvi" | "poi" | "traffic", "idle" | "loading" | "ready" | "empty">
-  >({
-    gvi: "idle",
-    poi: "idle",
-    traffic: "idle",
-  });
+  const layerKey = JSON.stringify([activeProjectId, mvtRevision]);
+  const gvi = useOptionalLayer("gvi", layerKey, !paused && visibleLayers.gvi);
+  const poi = useOptionalLayer("poi", layerKey, !paused && visibleLayers.poi);
+  const traffic = useOptionalLayer("traffic", layerKey, !paused && visibleLayers.traffic);
+  const binaryCache = useMemo(() => ({ gvi: gvi.data, poi: poi.data, traffic: traffic.data }),
+    [gvi.data, poi.data, traffic.data]);
+  const binaryStatus = useMemo(() => ({ gvi: gvi.status, poi: poi.status, traffic: traffic.status }),
+    [gvi.status, poi.status, traffic.status]);
 
   useEffect(() => {
     if (propSyntaxMetric) {
@@ -475,21 +497,15 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     }
   }, [propSyntaxMetric]);
 
-  // Reset binary cache when switching projects so optional GIS status stays accurate
-  useEffect(() => {
-    setBinaryCache({});
-    setBinaryStatus({ gvi: "idle", poi: "idle", traffic: "idle" });
-  }, [activeProjectId]);
-
-  const mvtSettingsRef = useRef({ syntaxMetric, visibleLayers, mvtRevision, showOsmContext });
+  const mvtSettingsRef = useRef({ syntaxMetric, visibleLayers, styles, mvtRevision, showOsmContext });
   useLayoutEffect(() => {
-    mvtSettingsRef.current = { syntaxMetric, visibleLayers, mvtRevision, showOsmContext };
-  }, [syntaxMetric, visibleLayers, mvtRevision, showOsmContext]);
+    mvtSettingsRef.current = { syntaxMetric, visibleLayers, styles, mvtRevision, showOsmContext };
+  }, [syntaxMetric, visibleLayers, styles, mvtRevision, showOsmContext]);
 
   // Mount MVT sources once per project/revision. Layer changes only update the existing style.
   const attachLocalMvtLayers = useCallback(
-    (map: maplibregl.Map) => {
-      const { syntaxMetric, visibleLayers, mvtRevision: rev, showOsmContext: incOsm } = mvtSettingsRef.current;
+    (map: maplibregl.Map, styleOnly = false) => {
+      const { syntaxMetric, visibleLayers, styles, mvtRevision: rev, showOsmContext: incOsm } = mvtSettingsRef.current;
       const mvtConfigs: Array<{
         sourceId: string;
         layerName: string;
@@ -686,10 +702,11 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         },
       ];
 
-      // Preserve z-order: insert MVT layers beneath any already-mounted interleaved Deck.GL layers (`ud-deck-*`)
-      const styleLayers = map.getStyle()?.layers || [];
-      const firstDeckLayerId = styleLayers.find((l) => String(l.id || "").startsWith("ud-deck-"))?.id;
-
+      if (styleOnly) {
+        applyMvtStyles(map, mvtConfigs, styles, visibleLayers);
+        return;
+      }
+      const firstDeckLayerId = firstDeckGroup(map);
       for (const cfg of mvtConfigs) {
         if (!map.getSource(cfg.sourceId)) {
           map.addSource(cfg.sourceId, {
@@ -711,6 +728,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           );
         }
       }
+      applyMvtStyles(map, mvtConfigs, styles, visibleLayers);
     },
     []
   );
@@ -880,90 +898,34 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     attachLocalMvtLayers(map);
   }, [activeProjectId, mvtRevision, showOsmContext, mapLoaded, attachLocalMvtLayers]);
 
-  // Smoothly fly camera to active project bbox whenever activeProjectId or viewport changes
-  const lastCenteredProjectRef = useRef<string>("");
-  useEffect(() => {
-    const map = mapRef.current;
-    if (paused || !map || !mapLoaded || !projectViewport?.bbox || projectViewport.bbox.length !== 4) {
-      return;
-    }
-    const sig = `${activeProjectId}:${projectViewport.bbox.join(",")}`;
-    if (lastCenteredProjectRef.current === sig) return;
-    lastCenteredProjectRef.current = sig;
-    const [w, s, e, n] = projectViewport.bbox;
-    if ([w, s, e, n].every(Number.isFinite)) {
-      map.fitBounds(
-        [
-          [w, s],
-          [e, n],
-        ],
-        {
-          padding: 48,
-          pitch: is3DPitch ? 52 : 0,
-          bearing: -14,
-          duration: 900,
-          maxZoom: 16,
-        }
-      );
-    }
-  }, [activeProjectId, projectViewport, mapLoaded, is3DPitch, paused]);
-
-  // Sync MVT layer visibility & Space Syntax metric color ramp
+  const frame = useMemo(() => projectFrame(activeProjectId,projectViewport), [activeProjectId,projectViewport]);
+  const lastFrame = useRef("");
   useEffect(() => {
     const map = mapRef.current;
     if (paused || !map || !mapLoaded) return;
-
-    const pairs: Array<[string, LayerKey]> = [
-      ["ud-layer-water", "water"],
-      ["ud-layer-landuse", "landuse"],
-      ["ud-layer-roads", "roads"],
-      ["ud-layer-rails", "rails"],
-      ["ud-layer-syntax", "syntax"],
-      ["ud-layer-buildings-osm", "buildings"],
-      ["ud-layer-buildings", "buildings"],
-    ];
-
-    for (const [layerId, key] of pairs) {
-      if (map.getLayer(layerId)) {
-        map.setLayoutProperty(
-          layerId,
-          "visibility",
-          visibleLayers[key] ? "visible" : "none"
-        );
-      }
+    const signature = JSON.stringify([activeProjectId,frame?.token]);
+    if (lastFrame.current !== signature) {
+      if (frame) locate(map,frame,stageHud,initialPitch);
+      else map.jumpTo({center:[0,0],zoom:1,pitch:0,bearing:0});
+      setIs3DPitch(map.getPitch()>10);
+      lastFrame.current = signature;
     }
+    if (!frame) return;
+    const onMoveEnd = () => {
+      const state = useStudioStore.getState();
+      if (pausedRef.current || state.activeProjectId !== frame.id || state.projectViewport !== projectViewport) return;
+      setIs3DPitch(map.getPitch()>10);
+      if (stageHud) remember(map,frame);
+    };
+    map.on("moveend",onMoveEnd);
+    return () => { map.off("moveend",onMoveEnd); };
+  }, [activeProjectId,frame,projectViewport,mapLoaded,initialPitch,stageHud,paused]);
 
-    if (map.getLayer("ud-layer-syntax")) {
-      map.setPaintProperty(
-        "ud-layer-syntax",
-        "line-color",
-        buildDepthMapXColorExpression(syntaxMetric)
-      );
-    }
-  }, [visibleLayers, syntaxMetric, mapLoaded, paused]);
-
-  // Lazy load zero-copy binary TypedArray layers (gvi, poi, traffic) when toggled on
+  // Adjust paint, visibility and in-stack order without replacing MVT sources.
   useEffect(() => {
-    if (paused) return;
-    const binaryKeys: Array<"gvi" | "poi" | "traffic"> = ["gvi", "poi", "traffic"];
-    binaryKeys.forEach((bKey) => {
-      if (visibleLayers[bKey] && !binaryCache[bKey] && binaryStatus[bKey] === "idle") {
-        setBinaryStatus((prev) => ({ ...prev, [bKey]: "loading" }));
-        fetchBinaryLayer(bKey)
-          .then((payload) => {
-            const hasPoints = Boolean(payload?.header?.count && payload.header.count > 0);
-            setBinaryCache((prev) => ({ ...prev, [bKey]: payload }));
-            setBinaryStatus((prev) => ({
-              ...prev,
-              [bKey]: hasPoints ? "ready" : "empty",
-            }));
-          })
-          .catch(() => {
-            setBinaryStatus((prev) => ({ ...prev, [bKey]: "empty" }));
-          });
-      }
-    });
-  }, [visibleLayers, binaryCache, binaryStatus, activeProjectId, paused]);
+    const map = mapRef.current;
+    if (!paused && map && mapLoaded) attachLocalMvtLayers(map, true);
+  }, [styles, visibleLayers, syntaxMetric, mapLoaded, paused, attachLocalMvtLayers]);
 
   // Smooth camera flyTo + inspector feedback pulse when selectedPlotId changes
   const canFocusSelection = !paused && (!stageHud || mapLoaded);
@@ -974,7 +936,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     }
     if (!canFocusSelection) return;
     const selectionKey = `${activeProjectId}:${effectiveSelectedPlotId}`;
-    if (stageHud && selectionKey === lastSelectionFocusRef.current) return;
+    if (selectionKey === lastSelectionFocusRef.current) return;
     setSelectionPulse("select");
     const pulseTimer = window.setTimeout(() => {
       setSelectionPulse((cur) => (cur === "select" ? null : cur));
@@ -1048,7 +1010,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     return pts;
   }, []);
 
-  const activeLatitude = projectViewport?.latitude ?? 43.8868;
+  const activeLatitude = projectViewport?.latitude ?? 0;
   const solarState = useMemo(
     () => computeSolarLighting(solarHour, solarSeason, activeLatitude),
     [solarHour, solarSeason, activeLatitude]
@@ -1063,6 +1025,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
 
   const deckLayerInputs = [
     visibleLayers,
+    styles,
     boundaryGeojson,
     fusedPlotsGeojson,
     massingGeojson,
@@ -1095,7 +1058,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     ) return;
 
     const layers: any[] = [];
-
+    const plotRgb = styles.plots?.rgb;
     // 1. Study Scope Red Boundary Layer
     if (visibleLayers.boundary && boundaryGeojson?.features?.length) {
       layers.push(
@@ -1105,7 +1068,8 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           filled: false,
           stroked: true,
           lineWidthMinPixels: 2.4,
-          getLineColor: [225, 29, 72, 225],
+          getLineColor: [...(styles.boundary?.rgb ?? [225, 29, 72]), 225],
+          opacity: styles.boundary?.opacity ?? 1,
           pickable: false,
         })
       );
@@ -1116,6 +1080,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       layers.push(
         new GeoJsonLayer({
           id: "ud-deck-fused-plots",
+          opacity: styles.plots?.opacity ?? 1,
           data: fusedPlotsGeojson as any,
           pickable: !drawingMode,
           stroked: true,
@@ -1159,6 +1124,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             const isLocked = pid === String(lockedTargetPlot?.plot_id || "");
             const isSelected = pid === String(effectiveSelectedPlotId || "");
             if (exceeded) return [225, 29, 72, 180]; // Height limit warning Crimson
+            if (plotRgb && !isLocked && !isSelected) return [...plotRgb, colorByLanduse ? 140 : 84];
             if (colorByLanduse) {
               const foundLu = GB_LANDUSE_OPTIONS.find((o) => o.code === luCode);
               const rgb = foundLu ? foundLu.color : [0, 113, 227];
@@ -1179,16 +1145,18 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             const isSelected = pid === String(effectiveSelectedPlotId || "");
             if (isLocked) return [5, 150, 105, 255];
             if (isSelected) return [0, 113, 227, 255];
-            return [30, 64, 175, 165];
+            return [...(plotRgb ?? [30, 64, 175]), 165];
           },
           updateTriggers: {
             getFillColor: [
+              styles.plots?.color,
               effectiveSelectedPlotId,
               lockedTargetPlot?.plot_id,
               colorByLanduse,
               liveHeightSignature,
             ],
             getLineColor: [
+              styles.plots?.color,
               effectiveSelectedPlotId,
               lockedTargetPlot?.plot_id,
               liveHeightSignature,
@@ -1257,6 +1225,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         layers.push(
           new GeoJsonLayer({
             id: "ud-deck-parametric-towers",
+            opacity: styles.plots?.opacity ?? 1,
             data: { type: "FeatureCollection", features: towerFeatures } as any,
             pickable: false,
             filled: true,
@@ -1275,6 +1244,8 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
               const effH = live ? live.effective_height_m : Number(ft?.properties?.height_m || 24);
               const limH = live ? live.height_limit_m : Number(ft?.properties?.height_limit_m || 30);
               if (effH > limH + 0.05) return [225, 29, 72, 215];
+              if (plotRgb && pid !== effectiveSelectedPlotId && pid !== lockedTargetPlot?.plot_id)
+                return [...plotRgb, colorByLanduse ? 205 : 190];
               if (colorByLanduse) {
                 const luCode = live?.landuse_code || ft?.properties?.landuse_code || "MIX";
                 const foundLu = GB_LANDUSE_OPTIONS.find((o) => o.code === luCode);
@@ -1288,7 +1259,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             getLineColor: [255, 255, 255, 165],
             updateTriggers: {
               getElevation: [liveHeightSignature],
-              getFillColor: [effectiveSelectedPlotId, colorByLanduse, liveHeightSignature],
+              getFillColor: [effectiveSelectedPlotId, lockedTargetPlot?.plot_id, colorByLanduse, liveHeightSignature, styles.plots?.color],
             },
           })
         );
@@ -1302,6 +1273,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           layers.push(
             new GeoJsonLayer({
               id: "ud-deck-height-envelope",
+              opacity: styles.plots?.opacity ?? 1,
               data: { type: "FeatureCollection", features: envFeatures } as any,
               pickable: false,
               filled: false,
@@ -1335,7 +1307,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     }
 
     // 2C. Interactive Polygon Drawing Preview Layer (Blue = Custom Plot, Amber = Syntax Scope)
-    const drawRgb: [number, number, number] = isSyntaxScopeDrawing ? [217, 119, 6] : [0, 113, 227];
+    const drawRgb: [number, number, number] = drawingBoundary ? [225,29,72] : isSyntaxScopeDrawing ? [217,119,6] : [0,113,227];
     if (drawCoords.length > 0) {
       layers.push(
         new ScatterplotLayer({
@@ -1424,6 +1396,8 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         layers.push(
           new GeoJsonLayer({
             id: "ud-deck-gvi-columns",
+            opacity: styles.gvi?.opacity ?? 1,
+            updateTriggers: { getFillColor: [styles.gvi?.color] },
             data: { type: "FeatureCollection", features: prismFeatures } as any,
             filled: true,
             stroked: false,
@@ -1431,9 +1405,10 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             pickable: false,
             getElevation: (ft: any) => Number(ft?.properties?.height_m || 45),
             getFillColor: (ft: any) =>
-              Number(ft?.properties?.gviNorm || 0) >= 0.25
-                ? [16, 185, 129, 210]
-                : [245, 158, 11, 210],
+              styles.gvi?.rgb ? [...styles.gvi.rgb, 210] :
+                Number(ft?.properties?.gviNorm || 0) >= 0.25
+                  ? [16, 185, 129, 210]
+                  : [245, 158, 11, 210],
           })
         );
       }
@@ -1446,6 +1421,8 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         layers.push(
           new HeatmapLayer({
             id: "ud-deck-poi-heatmap",
+            opacity: styles.poi?.opacity ?? 1,
+            ...(styles.poi?.rgb ? { colorRange: heatRamp(styles.poi.rgb) } : {}),
             data: poiPts,
             getPosition: (d: any) => d.position,
             getWeight: (d: any) => Math.max(1, Number(d.value || 1)),
@@ -1464,11 +1441,14 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         layers.push(
           new ScatterplotLayer({
             id: "ud-deck-traffic-nodes",
+            opacity: styles.traffic?.opacity ?? 1,
+            updateTriggers: { getFillColor: [styles.traffic?.color] },
             data: trafficPts,
             getPosition: (d: any) => d.position,
             getRadius: (d: any) => Math.max(25, Number(d.value || 1) * 35),
             getFillColor: (d: any) =>
-              d.value > 0.7 ? [225, 29, 72, 205] : [99, 102, 241, 190],
+              styles.traffic?.rgb ? [...styles.traffic.rgb, d.value > 0.7 ? 205 : 190] :
+                d.value > 0.7 ? [225, 29, 72, 205] : [99, 102, 241, 190],
             pickable: false,
           })
         );
@@ -1491,14 +1471,14 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     });
 
     overlay.setProps({
-      layers,
+      layers: orderedDeckLayers(layers, styles),
       effects: [lightingEffect],
     });
     appliedDeckLayers.current = { overlay, inputs: deckLayerInputs };
   }, [...deckLayerInputs, paused]);
 
   const toggleLayer = (key: LayerKey) => {
-    setVisibleLayers((prev) => ({ ...prev, [key]: !prev[key] }));
+    setLocal({ id: activeProjectId, preset: defaults, values: { ...fallback, [key]: !fallback[key] } });
   };
 
   const handleTogglePitch = () => {
@@ -1516,25 +1496,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
 
   const handleResetCamera = () => {
     const map = mapRef.current;
-    if (!map) return;
-    if (projectViewport?.bbox && projectViewport.bbox.length === 4) {
-      const [w, s, e, n] = projectViewport.bbox;
-      map.fitBounds(
-        [
-          [w, s],
-          [e, n],
-        ],
-        { padding: 48, pitch: is3DPitch ? 52 : 0, bearing: -14, duration: 820, maxZoom: 16 }
-      );
-      return;
-    }
-    map.flyTo({
-      center: initialCenter,
-      zoom: initialZoom,
-      pitch: is3DPitch ? 52 : 0,
-      bearing: -14,
-      duration: 820,
-    });
+    if (map && frame?.bounds) locate(map, frame, false, is3DPitch ? 52 : 0);
   };
 
   const handleToggleDrawing = () => {
@@ -1542,6 +1504,28 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     setMapDrawMode(nextMode);
     setDrawCoords([]);
     if (nextMode !== "none") onOpenInspector?.();
+  };
+
+  const saveBoundary = async () => {
+    const store = useStudioStore.getState();
+    if (!drawingBoundary || drawingBusy || store.activeProjectId !== activeProjectId) return;
+    try {
+      const upload = boundaryUpload(activeProjectId, drawCoords);
+      if (!window.confirm("将以手绘范围替换当前工程的研究红线。不会修改已有地块或道路。确认保存？")) return;
+      setDrawingBusy(true);
+      const res = await apiUpload("/api/v1/assets/ingest/upload", upload);
+      if (useStudioStore.getState().activeProjectId !== activeProjectId) return;
+      if (res?.project_id !== activeProjectId || res?.status !== "ok" || res?.layer_type !== "boundary")
+        throw Error("无法确认保存结果，请刷新工程核实。");
+      setMapDrawMode("none");
+      store.bumpMvtRevision(res.project_version);
+      await Promise.all([store.refreshFusedPlots(true),store.refreshSystemHud()]);
+    } catch (e) {
+      if (useStudioStore.getState().activeProjectId === activeProjectId)
+        setBoundaryError(e instanceof Error ? e.message : "未能保存研究范围。");
+    } finally {
+      setDrawingBusy(false);
+    }
   };
 
   const handleConfirmSyntaxScope = () => {
@@ -1790,8 +1774,8 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   const layerControls = (
     <div
       className={`rounded-2xl p-3 space-y-2.5 ${stageHud
-        ? "apple-glass-regular w-[min(26rem,calc(100vw-24px))]"
-        : "ud-glass-panel ud-panel-enter"}`}
+        ? "apple-glass-regular w-[min(26rem,calc(100vw-24px))] overflow-y-auto max-h-[min(68vh,calc(100vh-156px))]"
+        : "ud-glass-panel ud-panel-enter max-h-[min(66vh,24rem)] overflow-y-auto"}`}
       style={stageHud ? undefined : FROSTED_HUD_STYLE}
     >
       <div className="flex items-center justify-between gap-2">
@@ -1804,13 +1788,15 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           </span>
         ) : (
           <span className="text-[10.5px] font-medium text-[#6e6e73] ud-tabular">
-            {Object.values(visibleLayers).filter(Boolean).length}/11 已开启
+             {projectLayers.layers.length ? projectLayers.layers.filter(row => row.visible).length
+               : Object.values(visibleLayers).filter(Boolean).length}/11 已开启
           </span>
         )}
       </div>
 
+      <ProjectLayerPanel model={projectLayers} labels={LAYER_LABELS} />
       <div className="flex flex-wrap gap-1.5">
-        {LAYER_LABELS.map((ly) => {
+        {!projectLayers.layers.length && LAYER_LABELS.map((ly) => {
           const active = visibleLayers[ly.key];
           const isBinKey = ly.key === "gvi" || ly.key === "poi" || ly.key === "traffic";
           const binLoading =
@@ -1861,6 +1847,9 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         )}
       </div>
 
+      {Object.values(binaryStatus).includes("failed") && (
+        <div role="alert" className="text-xs text-amber-800">可选图层加载失败，请重新开启该图层。</div>
+      )}
       {missingOptionalLayers.length > 0 && (
         <div className="apple-inset-group px-2.5 py-1.5 flex items-center justify-between gap-2 text-[10.5px] text-[var(--label-secondary)]">
           <span className="truncate">
@@ -1892,7 +1881,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             className="flex items-center gap-1 rounded-md border border-slate-900/10 px-2 py-1 aria-pressed:bg-[#0071e3]/10">
             <Box className="size-3.5" /> 限高盒
           </button>
-          {visibleLayers.syntax && (
+          {visibleLayers.syntax && !styles.syntax?.color && (
             <span className="flex items-center gap-1.5 text-[#515154]">
               句法色阶 <span className="h-2 w-16 rounded-full bg-gradient-to-r from-[#2563eb] via-[#10b981] to-[#e11d48]" /> 低至高
             </span>
@@ -1901,7 +1890,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         </div>
       )}
 
-      {visibleLayers.syntax && (
+      {visibleLayers.syntax && !styles.syntax?.color && (
         <div className="pt-2 border-t border-slate-900/[0.08] flex flex-wrap items-center justify-between gap-1.5">
           <span className="text-[11px] font-semibold text-[#515154]">
             空间句法色阶:
@@ -1930,7 +1919,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
 
   const inspectorControls = (
     <>
-      {drawingMode && !isSyntaxScopeDrawing && (
+      {drawingMode && !isSyntaxScopeDrawing && !drawingBoundary && (
         <div
           className={stageHud
             ? "space-y-2 border-b border-slate-900/[0.08] p-3"
@@ -2464,6 +2453,12 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     >
       {/* MapLibre GL + Deck.GL Interleaved WebGL2 Canvas */}
       <div ref={containerRef} className="w-full h-full" />
+      {!paused && !drawingMode && frame && !frame.bounds && (
+        <p className="pointer-events-none absolute top-20 z-10 rounded-lg bg-white/90 p-2 text-xs"
+          style={{left:(viewportPadding?.left || 0)+12}}>
+          工程暂无定位数据，请导入图层或在地图上绘制研究范围。
+        </p>
+      )}
 
       {/* Non-blocking shimmer loading indicator positioned cleanly above bottom legend (never overlapping top HUD) */}
       {!stageHud && (!mapLoaded || (storeLoading && fusedPlots.length === 0)) && (
@@ -2509,19 +2504,21 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
               onClick={() => { setLayerDrawerOpen(!layerDrawerOpen); setSolarPopoverOpen(false); }}>
               <Layers className="size-4" /> 图层
             </button>
-            <button type="button" className={STAGE_TOOL} aria-expanded={solarPopoverOpen}
+            <button type="button" className={STAGE_TOOL} aria-expanded={solarPopoverOpen} disabled={!frame?.bounds}
               onClick={() => { setSolarPopoverOpen(!solarPopoverOpen); setLayerDrawerOpen(false); }}>
               <Sun className="size-4" /> 日照
             </button>
             <button type="button" className={STAGE_TOOL} onClick={handleTogglePitch} aria-pressed={is3DPitch}>
               {is3DPitch ? "3D 轴测" : "2D 平面"}
             </button>
-            <button type="button" className={STAGE_TOOL} onClick={handleToggleDrawing} aria-pressed={drawingMode}
-              aria-label={isSyntaxScopeDrawing ? "退出句法手绘范围" : drawingMode ? "取消绘地" : "手绘规划地块"}>
+            <button type="button" className={STAGE_TOOL} disabled={drawingMode || !frame}
+              onClick={() => setMapDrawMode("boundary")}>绘制研究范围</button>
+            <button type="button" className={STAGE_TOOL} onClick={handleToggleDrawing} disabled={drawingBoundary} aria-pressed={drawingMode && !drawingBoundary}
+              aria-label={drawingBoundary ? "手绘规划地块" : isSyntaxScopeDrawing ? "退出句法手绘范围" : drawingMode ? "取消绘地" : "手绘规划地块"}>
               <PenTool className="size-4" />{" "}
               {isSyntaxScopeDrawing
                 ? `取消句法手绘 (${drawCoords.length})`
-                : drawingMode
+                : drawingMode && !drawingBoundary
                 ? `绘地 (${drawCoords.length})`
                 : "绘地"}
             </button>
@@ -2534,8 +2531,8 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
               <Plus className="size-4" />
             </button>
             <button type="button" className={STAGE_TOOL} onClick={handleResetCamera}
-              aria-label="复位视角" title="复位视角">
-              <RotateCcw className="size-4" />
+              aria-label="定位研究范围" title="定位研究范围（无红线时显示全部项目图层）" disabled={!frame?.bounds}>
+              <RotateCcw className="size-4" /> 定位研究范围
             </button>
             {!mapLoaded && <span role="status" className="sr-only">正在载入地图</span>}
             {onOpenInspector && (
@@ -2598,7 +2595,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
               type="button"
               onClick={handleResetCamera}
               className="ud-btn-press p-1.5 rounded-lg bg-white/90 hover:bg-white border border-slate-900/[0.08] text-[#515154]"
-              title="复位全域视角"
+              title="定位研究范围" disabled={!frame?.bounds}
             >
               <RotateCcw className="w-3.5 h-3.5" />
             </button>
@@ -2621,8 +2618,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         </div>
       )}
 
-      {/* Always-visible floating overlay for custom Space Syntax polygon drawing (works in both stageHud & standalone) */}
-      {!paused && isSyntaxScopeDrawing && (
+      {!paused && (isSyntaxScopeDrawing || drawingBoundary) && (
         <div
           className="ud-glass-panel ud-panel-enter absolute bottom-14 left-1/2 -translate-x-1/2 z-30 rounded-2xl p-3 w-[440px] max-w-[calc(100%-24px)] space-y-2 shadow-lg"
           style={{
@@ -2633,7 +2629,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           <div className="flex items-center justify-between gap-2">
             <span className="text-[12px] font-bold flex items-center gap-1.5 text-[#92400e] ud-tabular">
               <PenTool className="w-3.5 h-3.5 text-[#d97706] shrink-0" />
-              <span>手绘空间句法计算范围（已点 {drawCoords.length} 个顶点 · 左键点击地图落点）</span>
+              <span>{drawingBoundary ? "手绘研究范围" : "手绘空间句法计算范围"}（已点 {drawCoords.length} 个顶点 · 左键落点）</span>
             </span>
             <button
               type="button"
@@ -2641,17 +2637,18 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
                 setMapDrawMode("none");
                 setDrawCoords([]);
               }}
-              aria-label="退出手绘句法范围"
+              disabled={drawingBusy} aria-label={drawingBoundary ? "退出绘制研究范围" : "退出手绘句法范围"}
               className="ud-btn-press p-1 rounded-lg hover:bg-black/5 text-[#515154]"
             >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
+          {boundaryError && <p role="alert" className="text-red-700 text-xs">{boundaryError}</p>}
           <div className="flex items-center justify-between gap-2">
             <button
               type="button"
               onClick={() => setDrawCoords((prev) => prev.slice(0, -1))}
-              disabled={drawCoords.length === 0}
+              disabled={drawingBusy || drawCoords.length === 0}
               className="ud-btn-press px-2.5 py-1 rounded-lg bg-white border border-slate-900/[0.1] text-[11px] font-semibold text-[#1d1d1f] disabled:opacity-40 flex items-center gap-1"
             >
               <Undo2 className="w-3 h-3" />
@@ -2659,12 +2656,12 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             </button>
             <button
               type="button"
-              disabled={drawCoords.length < 3}
-              onClick={handleConfirmSyntaxScope}
+              disabled={drawCoords.length < 3 || drawingBusy}
+              onClick={drawingBoundary ? saveBoundary : handleConfirmSyntaxScope}
               className="ud-btn-press px-3 py-1 rounded-lg bg-[#d97706] hover:bg-[#b45309] disabled:opacity-40 text-white text-[11px] font-bold flex items-center gap-1"
             >
               <Check className="w-3.5 h-3.5" />
-              <span>确认句法计算范围（至少 3 点）</span>
+                <span>{drawingBoundary ? "确认保存研究范围" : "确认句法计算范围（至少 3 点）"}</span>
             </button>
           </div>
         </div>

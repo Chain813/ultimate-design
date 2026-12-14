@@ -75,7 +75,7 @@ export function ChinaGisDownloadPanel() {
       }
       await Promise.all([
         refreshOsmContextStatus(),
-        refreshFusedPlots(),
+        refreshFusedPlots(true),
         refreshSystemHud(),
       ]);
     },
@@ -429,16 +429,17 @@ export function ChinaGisDownloadPanel() {
     const code = customAdcode.trim() || selectedAdcode;
     try {
       const res = await apiPost<any>("/api/v1/gis-catalog/download/boundary", {
-        adcode: code,
+        project_id: activeProjectId, adcode: code,
         include_children: true,
         crs_mode: adminCrs,
         export_format: adminFormat,
         set_as_project_boundary: importAsBoundary && adminCrs === "wgs84",
         download_root: downloadRoot || undefined,
       });
-      if (res?.project_version) {
+      if (activeProjectId !== useStudioStore.getState().activeProjectId) return;
+      if (res?.imported_as_boundary && res.project_id === activeProjectId) {
         bumpMvtRevision(Number(res.project_version));
-        await Promise.all([refreshFusedPlots(), refreshSystemHud()]);
+        await Promise.all([refreshFusedPlots(true), refreshSystemHud()]);
       }
       setStatusMsg(
         `已下载 ${res?.metadata?.region || code} 行政区划（2021 年版 · ${adminCrs.toUpperCase()}）${

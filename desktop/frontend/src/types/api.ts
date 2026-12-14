@@ -138,7 +138,7 @@ export interface MpiResult {
   [key: string]: any;
 }
 
-export type MapDrawMode = "none" | "plot" | "syntax-scope";
+export type MapDrawMode = "none" | "plot" | "syntax-scope" | "boundary";
 
 export interface OsmContextMeta {
   mounted: boolean;
@@ -305,13 +305,16 @@ export interface SystemSettingsPayload {
 }
 
 export interface ProjectViewport {
+  fit_source?: "boundary" | "layers" | "empty";
+  fit_revision?: string | null;
+  fit_bbox?: [number, number, number, number] | null;
   project_id?: string;
-  bbox?: [number, number, number, number];
-  center?: [number, number];
-  longitude?: number;
-  latitude?: number;
+  bbox?: [number, number, number, number] | null;
+  center?: [number, number] | null;
+  longitude?: number | null;
+  latitude?: number | null;
   zoom?: number;
-  solar_coeff?: number;
+  solar_coeff?: number | null;
 }
 
 export interface StudioCityPreset {

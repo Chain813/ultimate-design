@@ -187,6 +187,9 @@ def download_boundary_endpoint(payload: dict[str, Any] = Body(default_factory=di
     export_format = str(payload.get("export_format") or "both").strip().lower()
     set_as_boundary = bool(payload.get("set_as_project_boundary", False))
     root = _resolve_root(payload.get("download_root"))
+    proj_id = get_active_project_id()
+    if set_as_boundary and payload.get("project_id", proj_id) != proj_id:
+        raise HTTPException(409, "工程已切换，未导入研究范围。")
 
     if set_as_boundary and crs_mode != "wgs84":
         raise HTTPException(status_code=422, detail="仅 WGS-84 纠偏后的行政区划可导入为项目红线，避免与底图产生 300–700m 偏移。")
@@ -210,7 +213,9 @@ def download_boundary_endpoint(payload: dict[str, Any] = Body(default_factory=di
         from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
         engine = get_spatial_engine_v2()
-        proj_id = get_active_project_id()
+        if proj_id != get_active_project_id():
+            raise HTTPException(409, "工程已切换，未导入研究范围。")
+        res["project_id"] = proj_id
         engine.ingest_local_file("boundary", boundary_src, project_id=proj_id)
         clear_all_caches()
         project_version = engine.get_project_version(proj_id)

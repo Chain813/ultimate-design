@@ -847,7 +847,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
       setIngestStatusMsg(ingestReceipt(res, ingestLayerType));
       bumpMvtRevision(Number(res?.project_version || 0) || undefined);
       await Promise.all([
-        refreshFusedPlots(),
+        refreshFusedPlots(true),
         refreshSystemHud(),
         loadAssetsCatalogAndStreetview(),
       ]);
@@ -917,7 +917,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
           setIngestStatusMsg(ingestReceipt(res, ingestLayerType));
         }
         await Promise.all([
-          refreshFusedPlots(),
+          refreshFusedPlots(true),
           refreshSystemHud(),
           loadAssetsCatalogAndStreetview(),
         ]);
@@ -952,7 +952,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
       setIngestStatusMsg(
         res?.message || "已完成 OSM 路网与要素抓取并同步至当前项目。"
       );
-      await Promise.all([refreshFusedPlots(), refreshSystemHud()]);
+      await Promise.all([refreshFusedPlots(true), refreshSystemHud()]);
     } catch (_err: any) {
       setIngestStatusMsg("当前网络无法连接 OSM 服务，已保留现有本地底图。");
     } finally {
@@ -974,7 +974,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
           "已切换至示范项目，请刷新查看当前图层。"
       );
       await Promise.all([
-        refreshFusedPlots(),
+        refreshFusedPlots(true),
         refreshSystemHud(),
         loadAssetsCatalogAndStreetview(),
       ]);

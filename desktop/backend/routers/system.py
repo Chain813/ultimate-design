@@ -871,7 +871,7 @@ def _sync_custom_site_context(engine: Any, project_meta: dict[str, Any]) -> dict
 @router.post("/projects", dependencies=[Depends(verify_session_token)])
 def create_project(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     """Create a new isolated planning project workspace (supports 16-city studio presets & clean blank bases)."""
-    from desktop.backend.routers.site_assets import UNIVERSITY_STUDIO_CITY_PRESETS, resolve_place_bbox
+    from desktop.backend.routers.site_assets import UNIVERSITY_STUDIO_CITY_PRESETS
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
     preset_id = str(payload.get("preset_id") or "").strip()
@@ -904,9 +904,6 @@ def create_project(payload: dict[str, Any] = Body(default_factory=dict)) -> dict
     bbox = payload.get("bbox")
     if not bbox and preset_entry:
         bbox = list(preset_entry["bbox"])
-    elif not bbox and not clone_default:
-        resolved_bb, _ = resolve_place_bbox(f"{city} {name}")
-        bbox = resolved_bb
 
     if bbox is not None and not geographic_extent(bbox):
         raise HTTPException(422, "请提供完整有效的工程经纬度范围。")

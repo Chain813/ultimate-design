@@ -444,42 +444,39 @@ class SpatialEngineV2:
         with plock:
             self.ensure_project_initialized(proj_id)
             conn = self._get_connection(proj_id)
-            bbox: list[float] | None = None
-            for tbl in ("boundary", "plots", "buildings", "roads"):
-                if self._table_exists(conn, tbl) and self._table_count(conn, tbl) > 0:
-                    row = self._fetch_one(
-                        conn,
-                        f'SELECT MIN(min_lon), MIN(min_lat), MAX(max_lon), MAX(max_lat) FROM "{tbl}"',
-                    )
-                    bbox = geographic_extent(row)
-                    if bbox:
-                        break
+            # Never fit derived MVT/OSM context or infer a site from the project name.
+            valid = """
+                geom IS NOT NULL AND NOT ST_IsEmpty(geom) AND ST_IsValid(geom)
+                AND ST_XMin(geom) >= -180 AND ST_XMax(geom) <= 180
+                AND ST_YMin(geom) >= -90 AND ST_YMax(geom) <= 90
+            """
+            extent = "MIN(ST_XMin(geom)), MIN(ST_YMin(geom)), MAX(ST_XMax(geom)), MAX(ST_YMax(geom))"
+            # Geometry, not the changing tile version, governs saved-camera validity.
+            row = self._fetch_one(conn, f"""
+                SELECT {extent}, md5(string_agg(sig, '' ORDER BY sig))
+                FROM (SELECT geom, md5(ST_AsWKB(geom)) AS sig FROM boundary
+                      WHERE {valid} AND ST_Dimension(geom)=2) AS shapes
+            """)
+            source, revision = "boundary", row[4]
+            if row[0] is None:
+                # Aggregate each table separately to tolerate differing geometry CRS tags.
+                layers = ("plots", "buildings", "roads", "rails", "water", "landuse", "poi", "gvi", "traffic", "nlp")
+                parts = [f'SELECT {extent} FROM "{layer}" WHERE {valid}'
+                         for layer in layers if self._table_exists(conn, layer)]
+                row = self._fetch_one(conn, """
+                    SELECT MIN(w), MIN(s), MAX(e), MAX(n) FROM (
+                """ + " UNION ALL ".join(parts) + ") AS shapes(w,s,e,n)") if parts else (None,) * 4
+                source, revision = ("layers" if row[0] is not None else "empty"), None
 
-            if not bbox:
-                meta = self._ensure_registry().get("projects", {}).get(proj_id, {})
-                bbox = geographic_extent(meta.get("bbox"))
-                if not bbox:
-                    center = geographic_center(meta.get("center"))
-                    return {
-                        "project_id": proj_id, "bbox": None, "center": center,
-                        "longitude": center[0] if center else None, "latitude": center[1] if center else None,
-                        "zoom": 14.0 if center else 1.0,
-                        "solar_coeff": _solar_spacing_coeff_for_lat(center[1]) if center else None,
-                        "project_version": int(self._project_versions.get(proj_id, 1)),
-                    }
-
-            center_lon = round((bbox[0] + bbox[2]) * 0.5, 6)
-            center_lat = round((bbox[1] + bbox[3]) * 0.5, 6)
-            span_deg = max(abs(bbox[2] - bbox[0]), abs(bbox[3] - bbox[1]), 0.005)
-            zoom = round(max(11.5, min(16.2, 13.7 - math.log2(span_deg / 0.032))), 2)
+            bounds = list(row[:4]) if row[0] is not None else None
+            center = [(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2] if bounds else None
+            span = max(bounds[2]-bounds[0], bounds[3]-bounds[1], 0.005) if bounds else None
             return {
-                "project_id": proj_id,
-                "bbox": bbox,
-                "center": [center_lon, center_lat],
-                "longitude": center_lon,
-                "latitude": center_lat,
-                "zoom": zoom,
-                "solar_coeff": _solar_spacing_coeff_for_lat(center_lat),
+                "project_id": proj_id, "fit_source": source, "fit_revision": revision,
+                "fit_bbox": bounds, "bbox": geographic_extent(bounds), "center": center,
+                "longitude": center[0] if center else None, "latitude": center[1] if center else None,
+                "zoom": round(max(1.0, min(16.2, 13.7 - math.log2(span / 0.032))), 2) if span else 1.0,
+                "solar_coeff": _solar_spacing_coeff_for_lat(center[1]) if center else None,
                 "project_version": int(self._project_versions.get(proj_id, 1)),
             }
 
@@ -3612,7 +3609,7 @@ class SpatialEngineV2:
                         (pq_dir / "road_syntax_v2.parquet").unlink(missing_ok=True)
                     except OSError as exc:
                         logger.warning("旧路网句法缓存暂时无法删除：%s", exc)
-            if proj_id == get_active_project_id() and sources.keys() & {"boundary", "plots", "roads", "buildings"}:
+            if proj_id == get_active_project_id():
                 self.sync_site_context(self.get_active_project())
             return results
 

@@ -34,6 +34,7 @@ import type {
 // In-flight deduplication and monotonic sequence guards to eliminate burst duplicates & stale overwrites
 let _inFlightHudPromise: Promise<void> | null = null;
 let _hudReqSeq = 0;
+let _projectReqSeq = 0;
 let _inFlightPlotsPromise: Promise<void> | null = null;
 let _plotsReqSeq = 0;
 let _inFlightJobsPromise: Promise<void> | null = null;
@@ -336,7 +337,7 @@ export interface StudioStoreState {
   dismissIntro: (targetRoute?: StudioRoute) => void;
   setIntroSkipPreference: (skip: boolean) => void;
   refreshSystemHud: () => Promise<void>;
-  refreshFusedPlots: () => Promise<void>;
+  refreshFusedPlots: (fresh?: boolean) => Promise<void>;
   switchProject: (projectId: string) => Promise<void>;
   createProject: (payload: {
     id?: string;
@@ -704,8 +705,8 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
     return task;
   },
 
-  refreshFusedPlots: async () => {
-    if (_inFlightPlotsPromise) return _inFlightPlotsPromise;
+  refreshFusedPlots: async (fresh = false) => {
+    if (_inFlightPlotsPromise && !fresh) return _inFlightPlotsPromise;
     const reqSeq = ++_plotsReqSeq;
     set({ loading: true });
     let task!: Promise<void>;
@@ -723,6 +724,14 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
 
         if (plotsRes.status === "fulfilled" && plotsRes.value) {
           const payload = plotsRes.value;
+          // On boot the active project and the map load concurrently.
+          if (_inFlightHudPromise) await _inFlightHudPromise;
+          if (reqSeq !== _plotsReqSeq) return;
+          if (payload.active_project_id !== get().activeProjectId ||
+              payload.viewport?.project_id !== payload.active_project_id) {
+            set({loading: false});
+            return;
+          }
           const plots: FusedPlot[] = Array.isArray(payload.plots)
             ? payload.plots
             : Array.isArray(payload.items)
@@ -760,12 +769,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
             if (found) updates.lockedTargetPlot = found;
           }
 
-          const currentSelected = get().selectedPlotId;
-          if (!currentSelected && plots.length > 0) {
-            updates.selectedPlotId =
-              updates.lockedTargetPlot?.plot_id || plots[0].plot_id;
-          }
-
+          // Only an explicit plot selection should fly the camera.
           if (payload.stage_bus && typeof payload.stage_bus === "object") {
             updates.stageBus = { ...get().stageBus, ...payload.stage_bus };
           }
@@ -796,6 +800,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
 
   switchProject: async (projectId) => {
     if (!projectId) return;
+    const switchSeq = ++_projectReqSeq;
     _hudReqSeq += 1;
     _plotsReqSeq += 1;
     _inFlightHudPromise = null;
@@ -805,6 +810,8 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
       const res = await apiPost<any>(`/api/v1/system/projects/${encodeURIComponent(projectId)}/switch`, {
         project_id: projectId,
       });
+      if (switchSeq !== _projectReqSeq) return;
+      if (res?.active_project_id !== projectId) throw Error("工程已切换，请刷新。");
       set({
         activeProjectId: projectId,
         selectedPlotId: null,
@@ -820,7 +827,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
         syntaxScopePolygon: null,
         osmContextMeta: null,
         mvtRevision: get().mvtRevision + 1,
-        ...(res?.viewport ? { projectViewport: res.viewport } : { projectViewport: null }),
+        projectViewport: res?.viewport?.project_id === projectId ? res.viewport : null,
       });
       await Promise.all([
         get().refreshSystemHud(),
@@ -832,6 +839,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   },
 
   createProject: async (payload) => {
+    const switchSeq = ++_projectReqSeq;
     _hudReqSeq += 1;
     _plotsReqSeq += 1;
     _inFlightHudPromise = null;
@@ -842,6 +850,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
         action: "create",
         ...payload,
       });
+      if (switchSeq !== _projectReqSeq) return;
       const newId =
         res?.active_project_id || res?.project?.id || res?.project_id || payload.id;
       if (newId) {
@@ -860,7 +869,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
           syntaxScopePolygon: null,
           osmContextMeta: null,
           mvtRevision: get().mvtRevision + 1,
-          ...(res?.viewport ? { projectViewport: res.viewport } : { projectViewport: null }),
+          projectViewport: res?.viewport?.project_id === newId ? res.viewport : null,
         });
       }
       await Promise.all([get().refreshSystemHud(), get().refreshFusedPlots()]);
@@ -871,6 +880,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
 
   deleteProject: async (projectId) => {
     if (!projectId || projectId === "changchun_default") return;
+    const switchSeq = ++_projectReqSeq;
     _hudReqSeq += 1;
     _plotsReqSeq += 1;
     _inFlightHudPromise = null;
@@ -878,6 +888,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
     set({ loading: true });
     try {
       const res = await apiDelete<any>(`/api/v1/system/projects/${encodeURIComponent(projectId)}`);
+      if (switchSeq !== _projectReqSeq) return;
       const nextId = res?.active_project_id || "changchun_default";
       set({
         activeProjectId: nextId,
