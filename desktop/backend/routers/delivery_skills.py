@@ -27,11 +27,12 @@ from src.config import GIS_FILES, ROOT_DIR, resolve_path
 from src.config.paths import get_writable_output_dir
 from src.core.runtime_adapter import bind_project, get_active_project_id
 from src.config.site import (
+    get_default_plot_name,
     get_author_info,
     get_institution_info,
     get_landmarks,
     get_site_city,
-    get_site_config,
+    uses_demo_site,
     get_site_district,
     get_site_name,
 )
@@ -166,65 +167,9 @@ def _resolve_target_plot(
     target_plot_id: str | None = None,
     target_plot_name: str | None = None,
 ) -> dict[str, Any]:
-    site_cfg = get_site_config() or {}
-    city = get_site_city() or site_cfg.get("city", "长春市") or "长春市"
-    site_name = get_site_name() or site_cfg.get("name", "伪满皇宫周边街区") or "伪满皇宫周边街区"
-    reg = site_cfg.get("regulatory_limits", {}) or {}
-    tp = (
-        load_stage_output("04", "target_plot")
-        or load_stage_output("05", "target_plot")
-        or load_stage_output("07", "target_plot")
-    )
-    if not isinstance(tp, dict) or not tp.get("name"):
-        is_cc = ("伪满" in site_name) or ("长春" in city)
-        tp = {
-            "name": "长春水产大市场" if is_cc else f"{site_name}重点更新地块",
-            "mpi": 88.5,
-            "priority": "P1 优先更新",
-            "area_ha": 3.2,
-            "land_use": "商业/文创/公园绿地混合用地",
-            "far_max": float(reg.get("far_max", 1.4)),
-            "height_max": float(reg.get("general_zone_height_limit_m", 18.0)),
-            "core_height_max": float(reg.get("core_zone_height_limit_m", 9.0)),
-            "density_max": float(reg.get("building_density_max_pct", 35.0)),
-            "green_min": float(reg.get("green_ratio_min_pct", 25.0)),
-        }
-    else:
-        tp = dict(tp)
-        tp.setdefault("far_max", float(reg.get("far_max", 1.4)))
-        tp.setdefault("height_max", float(reg.get("general_zone_height_limit_m", 18.0)))
-        tp.setdefault("core_height_max", float(reg.get("core_zone_height_limit_m", 9.0)))
-        tp.setdefault("density_max", float(reg.get("building_density_max_pct", 35.0)))
-        tp.setdefault("green_min", float(reg.get("green_ratio_min_pct", 25.0)))
+    from src.engines.site_diagnostic_engine import resolve_project_plot
 
-    req_pid = str(target_plot_id or "").strip()
-    req_name = str(target_plot_name or "").strip()
-    if req_pid or req_name:
-        try:
-            from src.core.spatial_engine_v2 import get_spatial_engine_v2
-
-            fused = get_spatial_engine_v2().get_fused_plots() or []
-            matched = next(
-                (
-                    p
-                    for p in fused
-                    if isinstance(p, dict)
-                    and (
-                        (req_pid and str(p.get("plot_id", "")).strip() == req_pid)
-                        or (req_name and str(p.get("name", "")).strip() == req_name)
-                    )
-                ),
-                None,
-            )
-            if matched:
-                tp = {**tp, **matched}
-        except Exception:
-            pass
-        if req_pid:
-            tp["plot_id"] = req_pid
-        if req_name:
-            tp["name"] = req_name
-    return tp
+    return resolve_project_plot(target_plot_name, target_plot_id or None)[0]
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -393,7 +338,7 @@ def _build_stage11_phasing_payload(overrides: dict[str, Any] | None = None) -> d
         saved = {}
     src = {**saved, **(overrides or {})}
 
-    if get_active_project_id() != DEFAULT_PROJECT_ID:
+    if not uses_demo_site():
         from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
         plots = src.get("plots")
@@ -419,14 +364,14 @@ def _build_stage11_phasing_payload(overrides: dict[str, Any] | None = None) -> d
     if diags:
         modes = ["改 (存量桁架活化+局部拆违)", "留 (工业遗产保护修缮)", "改 (街巷风貌微更新)", "留/改 (社区公服织补)", "拆/改 (TOD门户复合改造)"]
         phases_map = ["近期 (1–2年)", "中期 (3–5年)", "近期 (1–2年)", "中期 (3–5年)", "远期 (5–10年)"]
-        for idx, d in enumerate(sorted(diags, key=lambda x: float(x.get("mpi_score", 0)), reverse=True)):
-            area_ha = float(d.get("area_ha", 2.8) or 2.8)
+        for idx, d in enumerate(sorted(diags, key=lambda x: x.get("mpi_score") or 0, reverse=True)):
+            area_ha = d["area_ha"]
             inv_yi = round(area_ha * 0.72, 2)
             default_plots.append(
                 {
                     "plot_id": f"plot_{idx + 1:02d}",
                     "name": d.get("name", f"重点地块-{idx + 1}"),
-                    "mpi_score": float(d.get("mpi_score", 82.0)),
+                    "mpi_score": d["mpi_score"],
                     "area_ha": area_ha,
                     "renewal_mode": modes[idx % len(modes)],
                     "retain_pct": 55 if idx == 0 else (75 if idx == 1 else 60),
@@ -438,26 +383,9 @@ def _build_stage11_phasing_payload(overrides: dict[str, Any] | None = None) -> d
                     "macro_role": "一级触媒引爆节点，反哺滨水绿道与社区公服" if idx == 0 else "次级联动节点，织补片区慢行与产业生态",
                 }
             )
-    else:
-        default_plots.append(
-            {
-                "plot_id": "plot_01",
-                "name": tp.get("name", "长春水产大市场"),
-                "mpi_score": float(tp.get("mpi", 88.5)),
-                "area_ha": float(tp.get("area_ha", 3.2)),
-                "renewal_mode": "改 (存量桁架活化+局部拆违)",
-                "retain_pct": 55,
-                "renovate_pct": 30,
-                "demolish_pct": 15,
-                "phase": "近期 (1–2年)",
-                "investment_yi_cny": 2.45,
-                "funding_source": "专项债 40% + 社会文旅资本 45% + 市级更新基金 15%",
-                "macro_role": "一级触媒引爆节点，反哺滨水绿道与社区公服",
-            }
-        )
 
     plots_table = src.get("plots") if isinstance(src.get("plots"), list) and src.get("plots") else default_plots
-    tp_name = plots_table[0]["name"] if plots_table else tp.get("name", "长春水产大市场")
+    tp_name = plots_table[0]["name"] if plots_table else tp.get("name", get_default_plot_name())
 
     phases_schedule = src.get("phases") or [
         {
@@ -692,8 +620,8 @@ def post_stage12_generate_stream(req: Stage12StreamRequest | None = None):
 def post_stage12_export_docx(req: Stage12ExportDocxRequest | None = None) -> dict[str, Any]:
     """Export the 9-chapter statutory urban design guideline to a formatted `.docx` file under `output/deliverables/`."""
     body = req or Stage12ExportDocxRequest()
-    city = get_site_city() or "长春市"
-    site_name = get_site_name() or "伪满皇宫周边街区"
+    city = get_site_city() or ""
+    site_name = get_site_name() or "当前基地"
 
     deliverables_dir, url_prefix = _delivery_folder()
     out_path = _safe_deliverable_path(deliverables_dir, body.filename, ".docx", "statutory_guideline")
@@ -881,8 +809,8 @@ def post_stage13_compose_a3(req: Stage13ComposeA3Request) -> dict[str, Any]:
     eff_title = req.title or (cat_item["title"] if cat_item else "现状区位与规划范围图")
     eff_chapter = req.chapter or (cat_item["chapter"] if cat_item else "01 项目认知篇")
 
-    city = get_site_city() or "长春市"
-    site_name = get_site_name() or "伪满皇宫周边街区"
+    city = get_site_city() or ""
+    site_name = get_site_name() or "当前基地"
     tp = _resolve_target_plot()
 
     base_path = Path(req.image_path) if req.image_path else None
@@ -1234,8 +1162,8 @@ def _parse_skills_md() -> list[dict[str, Any]]:
 @router.get("/stage16/skills")
 def get_stage16_skills() -> dict[str, Any]:
     """Parse `SKILLS.md` into structured parts (Parts 0–11) + return site-adaptive hearing conflict scenarios."""
-    site_name = get_site_name() or "伪满皇宫周边街区"
-    city_name = get_site_city() or "长春市"
+    site_name = get_site_name() or "当前基地"
+    city_name = get_site_city() or ""
     parts = _parse_skills_md()
     scenarios_dict = get_skill_conflict_scenarios(site_name=site_name, city_name=city_name)
 
@@ -1274,8 +1202,8 @@ def post_stage16_hearing_stream(req: Stage16HearingRequest | None = None):
     if not is_llm_configured():
         raise HTTPException(status_code=400, detail=LLM_UNCONFIGURED_MESSAGE)
     body = req or Stage16HearingRequest()
-    site_name = get_site_name() or "伪满皇宫周边街区"
-    city_name = get_site_city() or "长春市"
+    site_name = get_site_name() or "当前基地"
+    city_name = get_site_city() or ""
     tp = _resolve_target_plot()
     scenarios = get_skill_conflict_scenarios(site_name=site_name, city_name=city_name)
 

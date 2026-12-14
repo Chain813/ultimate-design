@@ -54,6 +54,7 @@
 | `F1` / `Esc` | 打开帮助 / 退出当前引导或收起浮层 |
 | `Ctrl+0` / `Ctrl+1` 至 `Ctrl+6` | 项目概览 / 按左侧顺序进入工作室 |
 | `Ctrl+7` / `Ctrl+Shift+D` | Nano Banana 画室 / 演示大屏 |
+| `Ctrl+Enter`（画室输入框） / `Esc`（原图预览） | 提交当前创作请求 / 关闭原图预览 |
 | `Ctrl+O` / `Ctrl+K` | 跳到基地导入 / 命令面板 |
 | `Ctrl+\` / `Ctrl+I` | 切换侧栏 / 检查器 |
 | `Ctrl+/` / `Ctrl+,` | 切换 AI 助手 / 设置 |

@@ -15,11 +15,13 @@ Usage:
 from __future__ import annotations
 
 import logging
+import math
 from pathlib import Path
 
 import yaml
 
 from src.config.loader import load_global_config
+from src.core.runtime_adapter import DEFAULT_PROJECT_ID, get_active_project_id, get_state
 
 logger = logging.getLogger("ultimateDESIGN")
 
@@ -55,14 +57,13 @@ _KEY_MAP = {
 
 def _load_custom_site_json() -> dict:
     """加载当前激活的自定义场地配置（runtime_state/session_state > config/custom_site.json）。"""
-    try:
-        from src.core.runtime_adapter import get_state
-
-        cs = get_state("custom_site_context")
-        if cs and isinstance(cs, dict):
-            return cs
-    except Exception:
-        pass
+    pid = get_active_project_id()
+    cs = get_state("custom_site_context")
+    if isinstance(cs, dict) and cs and cs.get("project_id", pid) == pid:
+        return cs
+    if pid != DEFAULT_PROJECT_ID:
+        # A new desktop workspace is intentionally empty until its own data is loaded.
+        return {"project_id": pid}
     custom_path = PROJECT_ROOT / "config" / "custom_site.json"
     if custom_path.exists():
         try:
@@ -78,12 +79,13 @@ def _load_custom_site_json() -> dict:
 
 def _get_merged(key: str, default=None):
     """custom_site.json/session 优先，其次 project.yaml，最后回退到 config.yaml"""
-    # 0. 尝试从动态接入场地 custom_site 获取
     cs = _load_custom_site_json()
     if cs:
-        cs_val = _nested_get(cs, key)
-        if cs_val is not None:
-            return cs_val
+        # Never merge a partial custom site with a different project's template.
+        value = _nested_get(cs, key)
+        if value is None and (alias := _KEY_MAP.get(key)):
+            value = _nested_get(cs, alias)
+        return value if value is not None else default
 
     py = _load_project_yaml()
     if key in ("project", "institution", "author"):
@@ -150,22 +152,63 @@ def get_author_info() -> dict:
 
 def get_site_config() -> dict:
     """返回合并后的 site 配置"""
+    cs = _load_custom_site_json()
+    if cs:
+        return dict(cs)
     site_cfg = load_global_config().get("site", {})
     py = _load_project_yaml().get("site", {})
-    cs = _load_custom_site_json()
     merged = dict(site_cfg)
     # project.yaml 的值覆盖 config.yaml
     for k, v in py.items():
-        if v not in (None, "", [], {}):
-            merged[k] = v
-    # custom_site 的值覆盖 project.yaml
-    for k, v in cs.items():
         if v not in (None, "", [], {}):
             merged[k] = v
     return merged
 
 def get_site_name() -> str:
     return _get_merged("name") or ""
+
+def uses_demo_site() -> bool:
+    """Only the explicit demo workspace can read bundled teaching data."""
+    return get_active_project_id() == DEFAULT_PROJECT_ID and not _load_custom_site_json()
+
+
+def geographic_extent(value) -> list[float] | None:
+    """Validate WGS84 [west, south, east, north] without moving or swapping coordinates."""
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        return None
+    try:
+        w, s, e, n = (float(v) for v in value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return [w, s, e, n] if -180 <= w < e <= 180 and -90 <= s < n <= 90 else None
+
+
+def geographic_center(value) -> list[float] | None:
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return None
+    try:
+        x, y = (float(v) for v in value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return [x, y] if -180 <= x <= 180 and -90 <= y <= 90 else None
+
+
+def get_site_fallback_bbox(half_span_deg: float = 0.01) -> list[float]:
+    """A viewport is not a survey boundary. Never synthesize one for an unlocated project."""
+    vp = get_map_viewport()
+    if vp.get("bbox"):
+        return list(vp["bbox"])
+    if not vp["has_location"] or not math.isfinite(half_span_deg) or half_span_deg <= 0:
+        return []
+    lon, lat = vp["center"]
+    return [max(-180, lon - half_span_deg), max(-90, lat - half_span_deg),
+            min(180, lon + half_span_deg), min(90, lat + half_span_deg)]
+
+
+def get_default_plot_name(suffix: str = "重点更新地块") -> str:
+    """Neutral fallback target-plot label derived from the active site (never a hard-coded real place)."""
+    nm = get_site_name()
+    return f"{nm}{suffix}" if nm else suffix
 
 def get_site_city() -> str:
     return _get_merged("city") or ""
@@ -174,44 +217,59 @@ def get_site_district() -> str:
     return _get_merged("district") or ""
 
 def get_site_center() -> list[float]:
-    c = _get_merged("center")
-    if c and len(c) == 2:
-        return [float(c[0]), float(c[1])]
-    # fallback to config.yaml map.center
-    map_cfg = load_global_config().get("site", {}).get("map", {})
-    return map_cfg.get("center", [0.0, 0.0])
+    return get_map_viewport()["center"]
+
 
 def get_map_viewport() -> dict:
-    """返回地图视口参数"""
-    vp = _get_merged("viewport") or {}
-    map_cfg = load_global_config().get("site", {}).get("map", {})
-    center = vp.get("center") or map_cfg.get("center", [0.0, 0.0])
+    """Use one project's extent and camera, preserving zero pitch/bearing and valid (0, 0)."""
+    cfg = get_site_config()
+    viewport = cfg.get("viewport") or {}
+    map_cfg = cfg.get("map") or {}
+    vp = {**(map_cfg if isinstance(map_cfg, dict) else {}),
+          **(viewport if isinstance(viewport, dict) else {})}
+    bbox = geographic_extent(cfg.get("bbox")) or geographic_extent(vp.get("bbox"))
+    center = geographic_center(cfg.get("center")) or geographic_center(vp.get("center"))
+    if not center and bbox:
+        center = [(bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2]
+
+    def number(key, default):
+        try:
+            value = float(vp.get(key, default))
+            return value if math.isfinite(value) else default
+        except (TypeError, ValueError, OverflowError):
+            return default
+
     return {
-        "center": center,
-        "zoom": vp.get("zoom") or map_cfg.get("zoom", 14.0),
-        "pitch": vp.get("pitch") or map_cfg.get("pitch", 65.0),
-        "bearing": vp.get("bearing") or map_cfg.get("bearing", 30.0),
-        "min_zoom": map_cfg.get("min_zoom", 10.0),
-        "max_zoom": map_cfg.get("max_zoom", 18.0),
+        "bbox": bbox, "has_location": center is not None,
+        "center": center or [0.0, 0.0],
+        "zoom": number("zoom", 14.0 if center else 1.0),
+        "pitch": number("pitch", 65.0), "bearing": number("bearing", 30.0),
+        "min_zoom": number("min_zoom", 10.0 if center else 0.0), "max_zoom": number("max_zoom", 18.0),
     }
 
+
 def get_local_crs() -> str:
-    return load_global_config().get("site", {}).get("local_crs", "EPSG:32650")
+    if value := _get_merged("local_crs"):
+        return str(value)
+    vp = get_map_viewport()
+    lon, lat = vp["center"]
+    if not vp["has_location"] or not -80 <= lat <= 84:
+        return "EPSG:4326"
+    zone = max(1, min(60, int((lon + 180) // 6) + 1))
+    return f"EPSG:{(32600 if lat >= 0 else 32700) + zone}"
+
 
 def get_landmarks() -> list[dict]:
-    lm = _get_merged("landmarks")
-    if lm:
-        return lm
-    return load_global_config().get("site", {}).get("landmarks", [])
+    return _get_merged("landmarks") or []
+
 
 def get_site_desc() -> str:
     return _get_merged("description") or ""
 
+
 def get_site_adjacent() -> str:
-    return _get_merged("adjacent_features") or load_global_config().get("site", {}).get("adjacent_features", "")
+    return _get_merged("adjacent_features") or ""
+
 
 def get_site_policies() -> list[str]:
-    p = _get_merged("policies")
-    if p:
-        return p
-    return load_global_config().get("site", {}).get("policies", [])
+    return _get_merged("policies") or []

@@ -12,6 +12,7 @@ from desktop.backend.deps import sse_response, verify_session_token
 from src.config.site import get_map_viewport, get_site_city, get_site_name
 from src.core.runtime_adapter import get_active_project_id
 from src.engines.context_adaptive_engine import infer_plot_diagnostics
+from src.engines.site_diagnostic_engine import metric
 from src.engines.llm_engine import (
     LLM_UNCONFIGURED_MESSAGE,
     call_llm_engine_stream,
@@ -33,14 +34,13 @@ router = APIRouter(
 def _build_radar_for_plot(plot: dict[str, Any]) -> dict[str, Any]:
     """Compute normalized 5-axis radar chart data for a single fused plot."""
     p_name = str(plot.get("name") or plot.get("地块名称") or "重点更新地块")
-    area_ha = float(plot.get("area_ha") or (float(plot.get("area_m2", 25000.0) or 25000.0) / 10000.0) or 2.5)
-    poi_val = float(plot.get("poi_count") or plot.get("poi") or 12)
-    gvi_val = float(plot.get("gvi_mean") or plot.get("gvi") or 15.0)
-    svf_val = float(plot.get("svf_mean") or plot.get("svf") or 0.48)
+    area_ha, poi_val, gvi_val, svf_val, syntax_val, far_val = (
+        metric(plot.get(k)) for k in ("area_ha", "poi_count", "gvi_mean", "svf_mean", "syntax_int_mean", "far")
+    )
+    if None in (area_ha, poi_val, gvi_val, svf_val, syntax_val, far_val):
+        return {}
     if svf_val > 1.0:
         svf_val = svf_val / 100.0
-    syntax_val = float(plot.get("syntax_int_mean") or 0.65)
-    far_val = float(plot.get("far") or 1.4)
 
     categories = ["空间更新潜力", "POI 活力密度", "绿视率品质", "天空开敞度", "路网可达性"]
     values = [
@@ -119,6 +119,16 @@ def get_fused_plots() -> dict[str, Any]:
     engine = get_spatial_engine_v2()
     plots = engine.build_fused_plots_table()
     geojson = engine.get_fused_plots_geojson()
+    measured = {p["plot_id"]: p for p in engine.get_plot_observations()}
+    for row in plots + [f["properties"] for f in geojson["features"]]:
+        obs = measured.get(row["plot_id"])
+        if not obs:
+            continue
+        row.update(obs)
+        if obs["missing_layers"]:
+            row.update(mpi_score=None, priority="待评估", rank=None)
+        if "buildings" in obs["missing_layers"]:
+            row.update(bldg_count=None, bcr=None, far=None, avg_floor=None)
     viewport = engine.get_project_viewport()
     try:
         boundary_geojson = engine.get_layer_geojson("boundary")
@@ -279,10 +289,8 @@ def compute_ahp_mpi(payload: dict[str, Any] = Body(default_factory=dict)) -> dic
     if isinstance(raw_res, dict):
         ranking = raw_res.get("ranking") or raw_res.get("mpi_ranking") or raw_res.get("plots") or []
         top_plot = str(raw_res.get("top_plot") or (ranking[0].get("name") or ranking[0].get("地块名称") if ranking else "暂无"))
-        top_score = float(
-            raw_res.get("top_score")
-            or (ranking[0].get("mpi_score") or ranking[0].get("MPI 得分") or ranking[0].get("mpi") or 88.5 if ranking else 0.0)
-        )
+        first = ranking[0] if ranking else {}
+        top_score = metric(raw_res.get("top_score"), first.get("mpi_score"), first.get("MPI 得分"), first.get("mpi"))
         radar_data = raw_res.get("radar_data") or (_build_radar_for_plot(ranking[0]) if ranking else {})
     elif isinstance(raw_res, list):
         ranking = raw_res
@@ -351,17 +359,12 @@ def lock_target_plot(payload: dict[str, Any] = Body(default_factory=dict)) -> di
         if not isinstance(p, dict):
             continue
         p_name = str(p.get("name") or p.get("地块名称") or "").strip()
-        p_id = p.get("plot_id") or p.get("id")
-        if (requested_name and p_name == requested_name) or (
-            requested_id is not None and str(p_id) == str(requested_id)
-        ):
+        p_id = p.get("plot_id", p.get("id"))
+        if (not requested_name or requested_name == p_name) and (requested_id is None or str(p_id) == str(requested_id)):
             matched_plot = dict(p)
             break
-
-    if not matched_plot and project_id != DEFAULT_PROJECT_ID:
+    if not matched_plot:
         raise HTTPException(422, "所选地块不在当前工程。")
-    if not matched_plot and not requested_name and fused_plots:
-        matched_plot = dict(fused_plots[0])
 
     plot_name = (
         requested_name
@@ -371,26 +374,16 @@ def lock_target_plot(payload: dict[str, Any] = Body(default_factory=dict)) -> di
         payload.get("land_use")
         or matched_plot.get("dominant_landuse")
         or matched_plot.get("land_use")
-        or "混合更新用地"
+        or "用地待核实"
     )
-    area_m2 = float(matched_plot.get("area_m2") or 0.0)
-    area_ha = float(
-        payload.get("area_ha")
-        or matched_plot.get("area_ha")
-        or (area_m2 / 10000.0 if area_m2 > 0 else 3.5)
-    )
-    mpi_val = round(
-        float(
-            payload.get("mpi_score")
-            or payload.get("mpi")
-            or matched_plot.get("mpi_score")
-            or matched_plot.get("MPI 得分")
-            or 88.5
-        ),
-        1,
-    )
-
-    if mpi_val >= 80.0:
+    area_m2 = matched_plot["area_m2"]
+    area_ha = area_m2 / 10000
+    current = next((d for d in engine.get_plot_observations(project_id)
+                    if str(d["plot_id"]) == str(matched_plot["plot_id"])), {})
+    mpi_val = metric(payload.get("mpi_score"), payload.get("mpi"), matched_plot.get("mpi_score"))
+    if mpi_val is None:
+        priority = "待评估"
+    elif mpi_val >= 80:
         priority = "P1 优先更新"
     elif mpi_val >= 60.0:
         priority = "P2 协同更新"
@@ -398,12 +391,11 @@ def lock_target_plot(payload: dict[str, Any] = Body(default_factory=dict)) -> di
         priority = "P3 储备更新"
 
     in_metrics = payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {}
-    gvi_val = round(float(in_metrics.get("gvi") or matched_plot.get("gvi_mean") or matched_plot.get("gvi") or 14.5), 1)
-    poi_val = int(in_metrics.get("poi") or matched_plot.get("poi_count") or matched_plot.get("poi") or 16)
-    svf_val = round(float(in_metrics.get("svf") or matched_plot.get("svf_mean") or matched_plot.get("svf") or 0.48), 2)
-    far_val = round(float(in_metrics.get("far") or matched_plot.get("far") or 1.35), 2)
-    bcr_val = round(float(in_metrics.get("bcr") or matched_plot.get("bcr") or 0.32), 2)
-    bldg_count = int(in_metrics.get("bldg_count") or matched_plot.get("bldg_count") or 18)
+    def read(k, source=None):
+        return metric(in_metrics.get(k), current.get(source) if source else matched_plot.get(k))
+
+    gvi_val, poi_val, svf_val = read("gvi", "gvi_mean"), read("poi", "poi_count"), read("svf", "svf_mean")
+    far_val, bcr_val, bldg_count = read("far"), read("bcr"), read("bldg_count")
 
     custom_issues = payload.get("issues")
     if isinstance(custom_issues, list) and custom_issues:
@@ -420,14 +412,10 @@ def lock_target_plot(payload: dict[str, Any] = Body(default_factory=dict)) -> di
                 "mpi_score": mpi_val,
             })
         except Exception:
-            issues = [
-                f"{land_use}存量空间利用效率偏低，亟待功能置换与活力导入",
-                "周边慢行交通微循环不畅，缺乏高品质绿色开敞空间",
-                "建筑天际线与历史风貌视廊存在局部割裂",
-            ]
+            issues = []
 
     target_data: dict[str, Any] = {
-        "plot_id": matched_plot.get("plot_id") or requested_id or "plot_1",
+        "plot_id": matched_plot["plot_id"],
         "name": plot_name,
         "land_use": land_use,
         "dominant_landuse": land_use,
@@ -444,7 +432,7 @@ def lock_target_plot(payload: dict[str, Any] = Body(default_factory=dict)) -> di
             "far": far_val,
             "bcr": bcr_val,
             "bldg_count": bldg_count,
-            "clutter": 30.0,
+            "clutter": read("clutter", "clutter_mean"),
         },
     }
 
@@ -455,8 +443,8 @@ def lock_target_plot(payload: dict[str, Any] = Body(default_factory=dict)) -> di
         missing = [layer for layer in (*required, "traffic") if not tables.get(layer)]
         target_data["missing_layers"] = missing
         for layer in missing:
-            for metric in required.get(layer, ()):
-                target_data["metrics"][metric] = None
+            for key in required.get(layer, ()):
+                target_data["metrics"][key] = None
         if missing:
             target_data["mpi"] = target_data["mpi_score"] = None
             target_data["priority"] = "待补充数据"
@@ -564,8 +552,8 @@ def stream_ai_diagnosis_report(payload: dict[str, Any] = Body(default_factory=di
         if missing:
             raise HTTPException(422, "缺少诊断图层：" + "、".join(missing))
     plots = engine.build_fused_plots_table() or []
-    city_name = get_site_city() or "长春"
-    site_name = get_site_name() or "历史文化街区更新单元"
+    city_name = get_site_city() or ""
+    site_name = get_site_name() or "当前基地"
 
     requested_name = str(payload.get("plot_name") or payload.get("target_plot") or "").strip()
     requested_pid = str(payload.get("target_plot_id") or payload.get("plot_id") or "").strip()
@@ -593,22 +581,14 @@ def stream_ai_diagnosis_report(payload: dict[str, Any] = Body(default_factory=di
     try:
         issues = infer_plot_diagnostics(plot_item)
     except Exception:
-        issues = [
-            "存量建筑与场地利用效率偏低，业态亟待升级",
-            "街道绿视率与公共开放空间不足，慢行连续性受阻",
-            "历史风貌界面与视线通廊需精细化织补",
-        ]
+        issues = []
 
     issues_str = "\n".join(f"- {iss}" for iss in issues)
     prompt = (
         f"你是{city_name}{site_name}片区的资深城市更新规划顾问。\n"
         f"基于以下来自当前工程的融合指标，结合数据来源区分实测与估算：\n"
         f"- 靶向地块：{plot_name}\n"
-        f"- 主导用地：{plot_item.get('dominant_landuse') or plot_item.get('land_use', '混合用地')}\n"
-        f"- 用地规模：{plot_item.get('area_m2', 32000)} 平方米\n"
-        f"- 建筑栋数与容积率：{plot_item.get('bldg_count', 18)} 栋，FAR={plot_item.get('far', 1.35)}，BCR={plot_item.get('bcr', 0.32)}\n"
-        f"- POI 活力设施：{plot_item.get('poi_count', plot_item.get('poi', 16))} 处\n"
-        f"- 街景绿视率 GVI：{plot_item.get('gvi_mean', plot_item.get('gvi', 14.5))}%，天空开敞度 SVF：{plot_item.get('svf_mean', plot_item.get('svf', 0.48))}\n"
+        f"- 本地地块观测值（空值须标注待补充）：{plot_item}\n"
         f"初筛空间病灶：\n{issues_str}\n\n"
         f"请生成一份专业深度的【前期空间量化诊断与问题研判报告】（含具体数据支撑、规范依据与微更新切入方向）。"
     )
@@ -682,7 +662,7 @@ def stream_resource_analysis(payload: dict[str, Any] = Body(default_factory=dict
 
     engine = get_spatial_engine_v2()
     plots = engine.build_fused_plots_table() or []
-    city_name = get_site_city() or "长春"
+    city_name = get_site_city() or ""
     site_name = get_site_name() or "历史文化街区更新单元"
 
     prompt = (
@@ -732,114 +712,7 @@ def stream_resource_analysis(payload: dict[str, Any] = Body(default_factory=dict
 
 
 def _fast_datav_stats_from_engine(engine: Any, fused_plots: list[dict[str, Any]]) -> dict[str, Any]:
-    """Compute sc-datav payload metrics in <50ms using DuckDB Spatial tables or fused_plots summary."""
-    if hasattr(engine, "get_datav_payload"):
-        try:
-            res = engine.get_datav_payload()
-            if isinstance(res, dict) and res:
-                return res
-        except Exception:
-            pass
-
-    # Try fast DuckDB SQL queries if engine exposes _get_conn / _conn / conn
-    conn = None
-    for attr in ("_get_conn", "get_connection", "_conn", "conn"):
-        cand = getattr(engine, attr, None)
-        if cand is not None:
-            try:
-                conn = cand() if callable(cand) else cand
-                break
-            except Exception:
-                conn = None
-
-    if conn is not None and hasattr(conn, "execute"):
-        try:
-            b_row = conn.execute(
-                "SELECT COUNT(*), COALESCE(MAX(height_m), 0), COALESCE(AVG(height_m), 0), "
-                "COALESCE(SUM(CASE WHEN height_m >= 24 THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0), 0) "
-                "FROM buildings"
-            ).fetchone()
-            bldg_count = int(b_row[0]) if b_row else 0
-            max_h = round(float(b_row[1]), 1) if b_row else 54.0
-            avg_h = round(float(b_row[2]), 1) if b_row else 12.6
-            hr_ratio = round(float(b_row[3]), 1) if b_row else 8.4
-
-            bnd_row = conn.execute("SELECT COALESCE(SUM(area_m2), 1600000) / 10000.0 FROM boundary").fetchone()
-            boundary_ha = round(float(bnd_row[0]), 1) if bnd_row and bnd_row[0] else 156.4
-
-            poi_cnt_row = conn.execute("SELECT COUNT(*) FROM poi").fetchone()
-            poi_count = int(poi_cnt_row[0]) if poi_cnt_row else 342
-
-            gvi_cnt_row = conn.execute("SELECT COUNT(*) FROM gvi").fetchone()
-            gvi_count = int(gvi_cnt_row[0]) if gvi_cnt_row else 447
-
-            poi_rows = conn.execute("SELECT name, lon, lat FROM poi LIMIT 80").fetchall()
-            poi_list = [{"Name": str(r[0]), "Lng": float(r[1]), "Lat": float(r[2])} for r in poi_rows]
-
-            lu_rows = conn.execute(
-                "SELECT COALESCE(lu_type, '综合用地') AS t, COUNT(*) AS c FROM landuse GROUP BY t ORDER BY c DESC LIMIT 8"
-            ).fetchall()
-            landuse_chart = [{"name": str(r[0]), "value": int(r[1])} for r in lu_rows]
-
-            h_rows = conn.execute(
-                "SELECT "
-                "SUM(CASE WHEN height_m <= 7 THEN 1 ELSE 0 END), "
-                "SUM(CASE WHEN height_m > 7 AND height_m <= 14 THEN 1 ELSE 0 END), "
-                "SUM(CASE WHEN height_m > 14 AND height_m <= 24 THEN 1 ELSE 0 END), "
-                "SUM(CASE WHEN height_m > 24 AND height_m <= 50 THEN 1 ELSE 0 END), "
-                "SUM(CASE WHEN height_m > 50 THEN 1 ELSE 0 END) "
-                "FROM buildings"
-            ).fetchone()
-            labels = ["≤2F", "3-4F", "5-7F", "8-14F", "15F+"]
-            height_chart = [
-                {"name": labels[i], "value": int(h_rows[i] or 0) if h_rows else 0}
-                for i in range(5)
-            ]
-            return {
-                "boundary_ha": boundary_ha,
-                "building_count": bldg_count,
-                "poi_count": poi_count,
-                "gvi_count": gvi_count,
-                "max_height": max_h,
-                "avg_height": avg_h,
-                "high_rise_ratio": hr_ratio,
-                "poi_list": poi_list,
-                "landuse_chart": landuse_chart,
-                "height_chart": height_chart,
-            }
-        except Exception as exc:
-            logger.debug("DuckDB fast datav query fallback: %s", exc)
-
-    # Instantaneous aggregation from fused_plots
-    total_bldg = sum(int(p.get("bldg_count", 0) or 0) for p in fused_plots) or 110289
-    total_poi = sum(int(p.get("poi_count", p.get("poi", 0)) or 0) for p in fused_plots) or 342
-    total_area_ha = round(
-        sum(float(p.get("area_m2", 0.0) or 0.0) for p in fused_plots) / 10000.0,
-        1,
-    ) or 156.4
-    lu_counts: dict[str, int] = {}
-    for p in fused_plots:
-        lu = str(p.get("dominant_landuse") or p.get("land_use") or "混合更新用地")
-        lu_counts[lu] = lu_counts.get(lu, 0) + 1
-
-    return {
-        "boundary_ha": total_area_ha,
-        "building_count": total_bldg,
-        "poi_count": total_poi,
-        "gvi_count": 447,
-        "max_height": 54.0,
-        "avg_height": 12.6,
-        "high_rise_ratio": 8.4,
-        "poi_list": [],
-        "landuse_chart": [{"name": k, "value": v} for k, v in lu_counts.items()],
-        "height_chart": [
-            {"name": "≤2F", "value": int(total_bldg * 0.25)},
-            {"name": "3-4F", "value": int(total_bldg * 0.35)},
-            {"name": "5-7F", "value": int(total_bldg * 0.28)},
-            {"name": "8-14F", "value": int(total_bldg * 0.09)},
-            {"name": "15F+", "value": int(total_bldg * 0.03)},
-        ],
-    }
+    return engine.get_datav_payload()
 
 
 @router.get("/datav/payload")
@@ -870,8 +743,8 @@ def get_datav_dashboard_payload() -> dict[str, Any]:
     return {
         "status": "ok",
         "active_project_id": get_active_project_id(),
-        "site_name": get_site_name() or "长春伪满皇宫周边街区",
-        "city_name": get_site_city() or "长春",
+        "site_name": get_site_name() or "当前基地",
+        "city_name": get_site_city() or "",
         "viewport": get_map_viewport(),
         **base_payload,
         "fused_plots": fused_plots,

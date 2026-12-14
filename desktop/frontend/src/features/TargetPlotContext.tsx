@@ -10,12 +10,13 @@ export function TargetPlotContext() {
   const navigateToStage = useStudioStore((state) => state.navigateToStage);
   const lockTargetPlot = useStudioStore((state) => state.lockTargetPlot);
 
+  const fmt = (n?: number) => Number.isFinite(n) ? n!.toFixed(2) : "—";
   const metrics = [
-    { label: "现状 FAR", value: (targetPlot.far ?? 1.92).toFixed(2), accent: false },
-    { label: "密度 BCR", value: `${bcrToPercent(targetPlot.bcr, 0).toFixed(1)}%`, accent: false },
-    { label: "绿视率", value: `${percentPointValue(targetPlot.gvi_mean, 0).toFixed(1)}%`, accent: false },
-    { label: "路网整合", value: (targetPlot.syntax_int_mean ?? 1.48).toFixed(2), accent: false },
-    { label: "MPI 指数", value: (targetPlot.mpi_score ?? 86.5).toFixed(1), accent: true },
+    { label: "现状 FAR", value: fmt(targetPlot.far) },
+    { label: "密度 BCR %", value: targetPlot.bcr == null ? "—" : fmt(bcrToPercent(targetPlot.bcr, NaN)) },
+    { label: "绿视率 %", value: targetPlot.gvi_mean == null ? "—" : fmt(percentPointValue(targetPlot.gvi_mean, NaN)) },
+    { label: "路网整合", value: fmt(targetPlot.syntax_int_mean) },
+    { label: "MPI 指数", value: fmt(targetPlot.mpi_score), accent: true },
   ];
 
   return (
@@ -33,11 +34,11 @@ export function TargetPlotContext() {
               {targetPlot.name}
             </h2>
             <span className="apple-badge-neutral ud-tabular font-mono text-[10.5px]">
-              {targetPlot.plot_id || "CC-CORE-01"}
+              {targetPlot.plot_id || "待选择"}
             </span>
           </div>
           <p className="mt-0.5 truncate text-[12px] text-[var(--label-secondary)]">
-            {targetPlot.dominant_landuse || "历史风貌与商住混合更新单元"}
+            {targetPlot.dominant_landuse || "用地待核实"}
           </p>
         </div>
       </div>
@@ -68,7 +69,7 @@ export function TargetPlotContext() {
           >
             {fusedPlots.map((p) => (
               <option key={p.plot_id} value={p.plot_id}>
-                {p.name} (FAR {Number(p.far || 0).toFixed(2)})
+                {p.name} (FAR {fmt(p.far)})
               </option>
             ))}
           </select>

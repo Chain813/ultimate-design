@@ -18,8 +18,9 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from src.config.site import get_landmarks, get_site_city, get_site_config, get_site_name
-from src.engines.context_adaptive_engine import generate_adaptive_personas, infer_plot_diagnostics
+from src.config.site import get_default_plot_name, get_landmarks, get_site_city, get_site_config, get_site_name
+from src.engines.context_adaptive_engine import generate_adaptive_personas
+from src.engines.site_diagnostic_engine import resolve_project_plot
 from src.engines.llm_engine import (
     LLM_UNCONFIGURED_MESSAGE,
     call_llm_engine,
@@ -27,7 +28,6 @@ from src.engines.llm_engine import (
     is_llm_configured,
     is_llm_error_text,
 )
-from src.workflow.approval_state import ApprovalStatus, save_approval_record
 from src.workflow.design_context import build_design_context, synthesize_design_brief
 from src.workflow.stage_data_bus import load_stage_output, save_stage_output
 from src.workflow.stage_keys import SK
@@ -49,58 +49,7 @@ def _sse_event(event_type: str, payload: dict[str, Any]) -> str:
 
 
 def _resolve_target_plot() -> dict[str, Any]:
-    """Load the locked target plot from Stage 04/05/07 bus or build a site-adaptive default."""
-    site_cfg = get_site_config() or {}
-    site_city = get_site_city() or site_cfg.get("city", "长春市") or "长春市"
-    site_name = get_site_name() or site_cfg.get("name", "伪满皇宫周边示范街区") or "伪满皇宫周边示范街区"
-    reg = site_cfg.get("regulatory_limits", {}) or {}
-
-    tp = (
-        load_stage_output("04", "target_plot")
-        or load_stage_output("05", "target_plot")
-        or load_stage_output("07", "target_plot")
-    )
-    if not isinstance(tp, dict) or not tp.get("name"):
-        is_cc = ("伪满" in site_name) or ("长春" in site_city)
-        default_name = "长春水产大市场" if is_cc else f"{site_name}重点更新单元"
-        tp = {
-            "plot_id": "plot_01",
-            "name": default_name,
-            "land_use": "商业/文创/公园绿地混合用地" if is_cc else "综合更新混合用地",
-            "mpi": 88.5,
-            "priority": "P1 优先更新",
-            "area_ha": 3.2,
-            "far_max": float(reg.get("far_max", 1.4 if is_cc else 2.0)),
-            "height_max": float(reg.get("general_zone_height_limit_m", 18.0 if is_cc else 24.0)),
-            "core_height_max": float(reg.get("core_zone_height_limit_m", 9.0 if is_cc else 12.0)),
-            "density_max": float(reg.get("building_density_max_pct", 35.0)),
-            "green_min": float(reg.get("green_ratio_min_pct", 25.0)),
-            "issues": [
-                "冷链物流外迁导致大跨度交易厅与存量空间低效闲置",
-                "周边天际线杂乱，破旧附建割裂历史视廊文脉",
-                "缺乏连续滨水/街角公共开放空间与适老慢行配套",
-            ]
-            if is_cc
-            else [
-                "存量建筑空间低效利用与功能业态老化",
-                "街道界面碎片化，缺乏视线通廊与风貌协调管控",
-                "社区公共绿地与15分钟生活圈便民设施存在缺口",
-            ],
-        }
-    else:
-        tp = dict(tp)
-        tp.setdefault("land_use", tp.get("type", "综合更新混合用地"))
-        tp.setdefault("mpi", float(tp.get("mpi_score", 88.5) or 88.5))
-        tp.setdefault("priority", "P1 优先更新")
-        tp.setdefault("area_ha", float(tp.get("area", 3.2) or 3.2))
-        tp.setdefault("far_max", float(reg.get("far_max", 1.4)))
-        tp.setdefault("height_max", float(reg.get("general_zone_height_limit_m", 18.0)))
-        tp.setdefault("core_height_max", float(reg.get("core_zone_height_limit_m", 9.0)))
-        tp.setdefault("density_max", float(reg.get("building_density_max_pct", 35.0)))
-        tp.setdefault("green_min", float(reg.get("green_ratio_min_pct", 25.0)))
-        if not tp.get("issues"):
-            tp["issues"] = infer_plot_diagnostics(tp, site_cfg)
-    return tp
+    return resolve_project_plot()[0]
 
 
 def _parse_markdown_matrix(md_text: str) -> list[dict[str, str]]:
@@ -137,8 +86,8 @@ def _rows_to_markdown_matrix(rows: list[dict[str, Any]]) -> str:
         m = r.get("具体举措") or r.get("measure") or r.get("strategy") or "微更新改造与业态导入"
         p = r.get("政策依据") or r.get("policy") or r.get("goal") or "《城市更新行动指导意见》"
         loc = r.get("空间落位") or r.get("location") or "靶向重点地块及周边街区"
-        f = r.get("资金逻辑") or r.get("funding") or "专项债+社会资本合作运营"
-        syn = r.get("协同度") or r.get("synergy") or "92%"
+        f = r.get("资金逻辑") or r.get("funding") or "待核实"
+        syn = r.get("协同度") or r.get("synergy") or "待评估"
         out.append(f"| {d} | {m} | {p} | {loc} | {f} | {syn} |")
     return "\n".join(out)
 
@@ -332,30 +281,17 @@ def get_stage07_state() -> dict[str, Any]:
     personas = generate_adaptive_personas(
         site_context=site_cfg,
         target_plot=target_plot,
-        regulatory_limits={
-            "far_max": target_plot.get("far_max", 1.4),
-            "height_max": target_plot.get("height_max", 18.0),
-            "density_max": target_plot.get("density_max", 35.0),
-            "green_min": target_plot.get("green_min", 25.0),
-        },
-    )
+        regulatory_limits={**target_plot, "height_limit": target_plot.get("height_max"),
+                           "building_density_max": target_plot.get("density_max"),
+                           "greenery_ratio_min": target_plot.get("green_min")},
+    ) if all(k in target_plot for k in ("far_max", "height_max", "density_max", "green_min")) else []
     matrix_md = str(load_stage_output("07", SK.STRATEGY_MATRIX, "") or "")
     matrix_rows = load_stage_output("07", "strategy_matrix_rows", None)
     if not isinstance(matrix_rows, list) or not matrix_rows:
         matrix_rows = _parse_markdown_matrix(matrix_md)
 
     voting_scores = load_stage_output("07", SK.VOTING_SCORES, {}) or {}
-    consensus_radar = load_stage_output(
-        "07",
-        "consensus_radar",
-        {
-            "空间品质": 88.0,
-            "经济可行": 84.0,
-            "民生保障": 89.0,
-            "历史风貌": 92.0,
-            "法规合规": 95.0,
-        },
-    )
+    consensus_radar = load_stage_output("07", "consensus_radar", {})
     return {
         "status": "ok",
         "target_plot": target_plot,
@@ -419,21 +355,16 @@ def post_stage07_negotiate_stream(req: Stage07NegotiateRequest):
     if not is_llm_configured():
         raise HTTPException(status_code=400, detail=LLM_UNCONFIGURED_MESSAGE)
     target_plot = _resolve_target_plot()
-    site_cfg = get_site_config() or {}
-    site_city = get_site_city() or site_cfg.get("city", "长春市") or "长春市"
-    site_name = get_site_name() or site_cfg.get("name", "伪满皇宫周边街区") or "伪满皇宫周边街区"
+    site_city = get_site_city() or ""
+    site_name = get_site_name() or "当前基地"
 
-    tp_name = target_plot.get("name", "长春水产大市场")
-    far_max = target_plot.get("far_max", 1.4)
-    height_max = target_plot.get("height_max", 18.0)
-    green_min = target_plot.get("green_min", 25.0)
-    density_max = target_plot.get("density_max", 35.0)
+    tp_name = target_plot.get("name", get_default_plot_name())
+    limits = {k: target_plot[k] for k in ("far_max", "height_max", "green_min", "density_max") if k in target_plot}
 
     topic = (req.topic or req.proposal or "").strip()
     if not topic:
         topic = (
-            f"围绕靶向更新地块【{tp_name}】（{site_city}{site_name}，MPI={target_plot.get('mpi', 88.5)}），"
-            f"在严守法定控规红线（FAR≤{far_max}、限高≤{height_max}m、绿地率≥{green_min}%）前提下，"
+            f"围绕靶向更新地块【{tp_name}】（{site_city}{site_name}），已知规划条件：{limits}；缺失项不得编造。"
             f"协调历史风貌视廊保护、原住居民15分钟便民适老配套与文商旅更新开发投资平衡。"
         )
 
@@ -532,7 +463,7 @@ def post_stage07_negotiate_stream(req: Stage07NegotiateRequest):
                         f"【当前轮次】{r_label}\n【协商议题】{topic}\n"
                         f"【你扮演的角色】{role_cfg['display_name']}\n"
                         f"【必须引用的RAG法定条文】\n{cite_context}\n"
-                        f"请用【思考过程】和【正式回复】两段格式输出本轮发言（180-260字），必须明确引用上述法规名称与【{tp_name}】控规数值。"
+                        f"请分【分析依据】和【正式回复】发言。仅使用核实过的条文和指标，缺少的内容标注待核验。"
                     )
                     raw_resp = call_llm_engine(
                         prompt=llm_prompt,
@@ -568,17 +499,6 @@ def post_stage07_negotiate_stream(req: Stage07NegotiateRequest):
                 else:
                     speech_text = raw_resp.strip()
 
-                # Progressive satisfaction by round and role
-                base_sat_prog = {
-                    "gov": [78.0, 86.0, 93.0, 94.0, 95.0],
-                    "resident": [68.0, 79.0, 89.0, 91.0, 92.0],
-                    "dev": [64.0, 76.0, 86.0, 88.0, 89.0],
-                }
-                role_sat = round(
-                    min(98.0, base_sat_prog[r_key][min(r_idx, 4)] + (role_cfg["weight"] - 0.33) * 12.0),
-                    1,
-                )
-                latest_role_scores[role_cfg["role"]] = role_sat
 
                 speech_item = {
                     "round": r_num,
@@ -591,88 +511,30 @@ def post_stage07_negotiate_stream(req: Stage07NegotiateRequest):
                     "formal": speech_text,
                     "content": speech_text,
                     "name": role_cfg["display_name"],
-                    "satisfaction": role_sat,
+                    "satisfaction": None,
                     "weight": role_cfg["weight"],
                     "rag_citations": citations,
                 }
                 dialogues_record.append(speech_item)
                 md_log_lines.append(
-                    f"### {role_cfg['display_name']}（满意度：{role_sat}%）\n"
+                    f"### {role_cfg['display_name']}\n"
                     f"- **💭 思考过程**：{thinking_text}\n"
                     f"- **📜 引用法规**：{'；'.join(c['source'] for c in citations)}\n"
                     f"- **💬 正式发言**：{speech_text}\n"
                 )
                 yield _sse_event("agent_speech", speech_item)
 
-            # Compute 5D consensus radar after round r_num
-            progress_ratio = (r_num) / max(1, rounds)
-            latest_radar = {
-                "空间品质": round(74.0 + 16.0 * progress_ratio + norm_weights["gov"] * 4.0, 1),
-                "经济可行": round(68.0 + 17.0 * progress_ratio + norm_weights["dev"] * 6.0, 1),
-                "民生保障": round(71.0 + 19.0 * progress_ratio + norm_weights["resident"] * 6.0, 1),
-                "历史风貌": round(80.0 + 13.0 * progress_ratio + norm_weights["gov"] * 5.0, 1),
-                "法规合规": round(84.0 + 12.0 * progress_ratio + norm_weights["gov"] * 4.0, 1),
-            }
-            overall_consensus = round(
-                sum(latest_radar.values()) / len(latest_radar),
-                1,
-            )
-            yield _sse_event(
-                "round_consensus",
-                {
-                    "round": r_num,
-                    "round_label": r_label,
-                    "dimensions": ["空间品质", "经济可行", "民生保障", "历史风貌", "法规合规"],
-                    "scores": latest_radar,
-                    "radar_scores": latest_radar,
-                    "role_scores": dict(latest_role_scores),
-                    "overall_consensus": overall_consensus,
-                },
-            )
+            yield _sse_event("round_consensus", {"round": r_num, "scores": {}, "overall_consensus": None})
 
-        # Build site-adaptive strategy matrix & design brief
-        matrix_rows = [
-            {
-                "策略方向": "文脉保护与视廊风貌织补",
-                "具体举措": f"严控【{tp_name}】核心区限高≤{target_plot.get('core_height_max', 9.0)}m、一般区≤{height_max}m，保留大跨度工业桁架与红灰砖立面肌理",
-                "政策依据": f"《{site_city}历史文化名城保护条例》《城乡建设历史文化保护传承意见》",
-                "空间落位": f"【{tp_name}】历史风貌界面及核心视线通廊区",
-                "资金逻辑": "历史文保专项补助 + 容积率转移激励",
-                "协同度": "95%",
-            },
-            {
-                "策略方向": "存量空间活化与文商旅造血",
-                "具体举措": f"在 FAR≤{far_max} 约束下置换低效仓储为新中式文旅客厅、非遗策展工坊与青年双创空间，开发地下智慧停车库",
-                "政策依据": "《关于持续推进城市更新行动的意见》《城市用地分类与规划建设用地标准》",
-                "空间落位": f"【{tp_name}】主交易厅及西侧复合商业活力带",
-                "资金逻辑": "社会文旅资本 BOT 运营 + 地下空间复合收益",
-                "协同度": "91%",
-            },
-            {
-                "策略方向": "生态绿廊贯通与民生公服反哺",
-                "具体举措": f"拆除封闭围墙保证绿地率≥{max(28.5, green_min)}%，首层固定配建1500㎡平价净菜市集、社区食堂与适老口袋公园",
-                "政策依据": "《城市居住区规划设计标准 GB50180-2018》《完整居住社区建设标准》",
-                "空间落位": f"【{tp_name}】东翼便民生活核及沿街/滨水慢行绿轴",
-                "资金逻辑": "商业运营净收益 8% 反哺社区公共维护基金",
-                "协同度": "93%",
-            },
-            {
-                "策略方向": "小街区密路网与人车分流微循环",
-                "具体举措": "打通内部3.5-6m慢行街巷，车辆由外围直接进入地下车库，构建全季无障碍步行漫游环线",
-                "政策依据": "《城市步行和自行车交通系统规划标准》",
-                "空间落位": f"【{tp_name}】内部十字慢行街巷及周边接驳口",
-                "资金逻辑": "市政基础设施专项债 + 停车运营收益平衡",
-                "协同度": "90%",
-            },
-        ]
+        matrix_rows = [{
+            "策略方向": d["role"], "具体举措": d["speech"].replace("\n", " ").replace("|", "／"),
+            "政策依据": "；".join(c["source"] for c in d["rag_citations"]) or "待核实",
+            "空间落位": tp_name,
+        } for d in dialogues_record if d["round"] == rounds]
         matrix_md = _rows_to_markdown_matrix(matrix_rows)
         full_log_md = "\n".join(md_log_lines)
 
-        voting_scores = {
-            "政府规资部门": latest_role_scores.get("政府规资部门", 93.0),
-            "原住居民代表": latest_role_scores.get("原住居民代表", 89.0),
-            "城市更新开发商": latest_role_scores.get("城市更新开发商", 86.0),
-        }
+        voting_scores = latest_role_scores
 
         # Persist all Stage 07 outputs to data bus
         save_stage_output("07", SK.NEGOTIATION_RESULT, full_log_md)
@@ -692,28 +554,8 @@ def post_stage07_negotiate_stream(req: Stage07NegotiateRequest):
         except Exception:
             brief_content = ""
 
-        if not brief_content:
-            brief_content = (
-                f"## 靶向地块定位与法定红线指引\n"
-                f"- **靶向地块**：{tp_name}（MPI: {target_plot.get('mpi', 88.5)}，{target_plot.get('priority', 'P1 优先更新')}）\n"
-                f"- **法定控规红线**：容积率 FAR ≤ {far_max}，建筑密度 ≤ {density_max}%，绿地率 ≥ {green_min}%，建筑限高 {target_plot.get('core_height_max', 9.0)}–{height_max}m\n\n"
-                f"## 三主体多轮博弈核心契约\n"
-                f"- **政府规资部门**：坚守历史视廊与限高底线，通过地下空间不计容激励换取地面开敞绿地与公服移交；\n"
-                f"- **原住居民代表**：获得1500㎡平价净菜市集、适老活动驿站及 ≥{max(28.5, green_min)}% 开放口袋公园；\n"
-                f"- **城市更新开发商**：保留工业桁架植入文商旅复合业态，提取 8% 运营收益反哺社区长效运维。"
-            )
+        brief_content = brief_content or matrix_md
         save_stage_output("07", SK.DESIGN_BRIEF, brief_content)
-
-        try:
-            save_approval_record(
-                stage_code="07",
-                key=SK.STRATEGY_MATRIX,
-                status=ApprovalStatus.APPROVED,
-                reviewer="城市更新三主体协同听证委员会",
-                comment="三轮多主体博弈达成高度共识，准予放行下游总体城市设计",
-            )
-        except Exception:
-            pass
 
         yield _sse_event(
             "final_summary",
@@ -794,8 +636,8 @@ def put_stage07_matrix(req: Stage07MatrixUpdateRequest) -> dict[str, Any]:
 def _compute_landuse_sandbox_payload(params: dict[str, Any] | None = None) -> dict[str, Any]:
     """Compute real-time GFA balance, statutory compliance, and ECharts datasets for Stage 08 land-use sandbox."""
     site_cfg = get_site_config() or {}
-    site_city = get_site_city() or site_cfg.get("city", "长春市") or "长春市"
-    site_name = get_site_name() or site_cfg.get("name", "伪满皇宫周边街区") or "伪满皇宫周边街区"
+    site_city = get_site_city() or ""
+    site_name = get_site_name() or "当前基地"
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
     boundary_area_m2 = get_spatial_engine_v2().get_boundary_area_m2()
@@ -840,10 +682,9 @@ def _compute_landuse_sandbox_payload(params: dict[str, Any] | None = None) -> di
     road_municipal = round(max(0.0, 100.0 - allocated_sum), 1)
 
     # Statutory redlines
-    statutory_far_max = float(target_plot.get("far_max", 1.4))
-    statutory_green_min = float(target_plot.get("green_min", 15.0))
-    # For whole district vs plot, district green open space statutory threshold is min(statutory_green_min, 15.0)
-    district_green_redline = 15.0
+    statutory_far_max = target_plot.get("far_max")
+    statutory_green_min = target_plot.get("green_min")
+    district_green_redline = (site_cfg.get("regulatory_limits") or {}).get("district_green_min_pct")
     plot_green_equivalent = round(min(45.0, green_open * 1.55), 1)
 
     total_area_m2 = total_area_ha * 10000.0
@@ -863,26 +704,12 @@ def _compute_landuse_sandbox_payload(params: dict[str, Any] | None = None) -> di
         for k, v in gfa_weights.items()
     }
 
-    baseline_sliders = {
-        "residential": 51.1,
-        "commercial": 11.4,
-        "public_facility": 13.3,
-        "green_open": 2.9,
-        "cultural_heritage": 5.8,
-        "road_municipal": 15.5,
-    }
-
-    far_compliant = target_far <= statutory_far_max
-    green_compliant = green_open >= district_green_redline
-
+    baseline = site_cfg.get("baseline_sliders") or {}
+    far_compliant = target_far <= statutory_far_max if statutory_far_max is not None else None
+    green_compliant = green_open >= district_green_redline if district_green_redline is not None else None
     evaluation = (
-        f"【{site_city}{site_name}用地沙盘实时核算】"
-        + (f"规划总用地 {total_area_ha:.1f} ha，" if boundary_area_m2 else "工程缺少研究范围红线，无法计算用地规模。")
-        + f"目标综合容积率 {target_far:.2f}（试算上限 ≤{statutory_far_max:.2f}，{'范围内' if far_compliant else '超限'}），"
-        f"总计容建筑面积约 {total_gfa_m2/10000.0:.2f} 万㎡。"
-        f"绿地与开敞空间占比由现状 2.9% 提升至 {green_open:.1f}%（折算重点地块绿地率约 {plot_green_equivalent:.1f}%，"
-        f"{'✅ 满足法定绿地底线' if green_compliant else '⚠️ 建议继续提高绿地占比至15%以上'}）；"
-        f"商业文创与历史遗产活化合计占比 {commercial + cultural_heritage:.1f}%，显著增强片区文旅造血与就业承载力。"
+        f"【{site_city}{site_name}用地沙盘试算】目标容积率 {target_far:.2f}，绿地与开敞空间占比 {green_open:.1f}%。"
+        + (f"按红线面积试算总计容面积约 {total_gfa_m2:.0f} ㎡。" if boundary_area_m2 else "缺少研究红线，无法估算面积。")
     )
 
     echarts_pie = [
@@ -896,14 +723,9 @@ def _compute_landuse_sandbox_payload(params: dict[str, Any] | None = None) -> di
 
     echarts_bar = {
         "categories": ["居住生活", "商业服务", "绿地开敞", "公共设施", "文化遗存", "道路市政"],
-        "baseline": [
-            baseline_sliders["residential"],
-            baseline_sliders["commercial"],
-            baseline_sliders["green_open"],
-            baseline_sliders["public_facility"],
-            baseline_sliders["cultural_heritage"],
-            baseline_sliders["road_municipal"],
-        ],
+        "baseline": [baseline.get(k) for k in (
+            "residential", "commercial", "green_open", "public_facility", "cultural_heritage", "road_municipal",
+        )],
         "planned": [
             round(residential, 1),
             round(commercial, 1),
@@ -987,11 +809,11 @@ def post_stage08_structure_stream(req: Stage08StructureRequest | None = None):
         raise HTTPException(status_code=400, detail=LLM_UNCONFIGURED_MESSAGE)
     body = req or Stage08StructureRequest()
     site_cfg = get_site_config() or {}
-    city = get_site_city() or site_cfg.get("city", "长春市") or "长春市"
-    site_name = get_site_name() or site_cfg.get("name", "伪满皇宫周边街区") or "伪满皇宫周边街区"
-    area_ha = site_cfg.get("area_ha", 160)
+    city = get_site_city() or ""
+    site_name = get_site_name() or "当前基地"
+    area_ha = site_cfg.get("area_ha", "待核实")
     target_plot = _resolve_target_plot()
-    tp_name = target_plot.get("name", "长春水产大市场")
+    tp_name = target_plot.get("name", get_default_plot_name())
     strategy_md = str(load_stage_output("07", SK.STRATEGY_MATRIX, "") or "")
 
     prompt = (

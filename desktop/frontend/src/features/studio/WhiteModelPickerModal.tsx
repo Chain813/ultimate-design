@@ -25,6 +25,28 @@ const VIEW_PRESET_OPTIONS: ReadonlyArray<{ id: WhiteModelViewPreset; label: stri
   { id: "overview_south", label: "正南" },
 ];
 
+const PRESET_ANGLES: Record<string, [number, number]> = {
+  birdseye_sw: [-35, 38],
+  birdseye_se: [35, 38],
+  birdseye_nw: [-145, 38],
+  overview_south: [0, 38],
+};
+
+function parseViewAngles(preset: string): { az: number; pitch: number } {
+  const m = /^custom_az(-?\d+)_p(\d+)$/.exec(preset);
+  if (m) return { az: Number(m[1]), pitch: Number(m[2]) };
+  const [az, pitch] = PRESET_ANGLES[preset] ?? [-35, 38];
+  return { az, pitch };
+}
+
+function buildCustomPreset(az: number, pitch: number): WhiteModelViewPreset {
+  let a = Math.round(az);
+  while (a > 180) a -= 360;
+  while (a < -180) a += 360;
+  const p = Math.max(15, Math.min(85, Math.round(pitch)));
+  return `custom_az${a}_p${p}`;
+}
+
 const CONTROL_MODE_OPTIONS: ReadonlyArray<{ id: WhiteModelControlMode; label: string }> = [
   { id: "white_model", label: "三维白模" },
   { id: "plan_white", label: "平面白模" },
@@ -86,7 +108,23 @@ export function WhiteModelPickerModal({
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [hoveredPlotId, setHoveredPlotId] = useState<string | null>(null);
   const [dragStart, setDragStart] = useState<{ nx: number; ny: number } | null>(null);
+  const [liveView, setLiveView] = useState<{ az: number; pitch: number } | null>(null);
+  const orbitRef = useRef<{ x: number; y: number; az: number; pitch: number } | null>(null);
+  const shownView = liveView ?? parseViewAngles(viewPreset);
+
+  const commitView = (v: { az: number; pitch: number }) => {
+    const next = buildCustomPreset(v.az, v.pitch);
+    setLiveView(null);
+    if (next !== viewPreset) onChangeViewPreset(next);
+  };
   const [dragCurrent, setDragCurrent] = useState<{ nx: number; ny: number } | null>(null);
+
+  useEffect(() => {
+    orbitRef.current = null;
+    setLiveView(null);
+    setDragStart(null);
+    setDragCurrent(null);
+  }, [open, planContext?.projectId, controlMode]);
 
   useEffect(() => {
     if (!open) return;
@@ -157,7 +195,8 @@ export function WhiteModelPickerModal({
   };
 
   const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (!dragStart || !dragCurrent || !planContext?.planBbox) {
+    const end = getNormalizedPoint(e.clientX, e.clientY);
+    if (!dragStart || !end || !planContext?.planBbox) {
       setDragStart(null);
       setDragCurrent(null);
       return;
@@ -165,14 +204,14 @@ export function WhiteModelPickerModal({
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
-    const dx = Math.abs(dragCurrent.nx - dragStart.nx);
-    const dy = Math.abs(dragCurrent.ny - dragStart.ny);
+    const dx = Math.abs(end.nx - dragStart.nx);
+    const dy = Math.abs(end.ny - dragStart.ny);
     if (dx >= 0.025 && dy >= 0.025) {
       const [lon0, lat0, lon1, lat1] = planContext.planBbox;
-      const nxMin = Math.min(dragStart.nx, dragCurrent.nx);
-      const nxMax = Math.max(dragStart.nx, dragCurrent.nx);
-      const nyMin = Math.min(dragStart.ny, dragCurrent.ny);
-      const nyMax = Math.max(dragStart.ny, dragCurrent.ny);
+      const nxMin = Math.min(dragStart.nx, end.nx);
+      const nxMax = Math.max(dragStart.nx, end.nx);
+      const nyMin = Math.min(dragStart.ny, end.ny);
+      const nyMax = Math.max(dragStart.ny, end.ny);
       const minLon = lon0 + nxMin * (lon1 - lon0);
       const maxLon = lon0 + nxMax * (lon1 - lon0);
       const maxLat = lat1 - nyMin * (lat1 - lat0);
@@ -294,8 +333,7 @@ export function WhiteModelPickerModal({
                         .join(" ");
                       const isSelected =
                         baseScopeMode === "plot" &&
-                        (selectedBasePlotId === plot.plotId ||
-                          selectedBasePlotName === plot.name);
+                        (selectedBasePlotId ? selectedBasePlotId === plot.plotId : selectedBasePlotName === plot.name);
                       const isHovered = hoveredPlotId === plot.plotId;
                       const [bx0, by0, bx1, by1] = plot.bboxNorm;
                       const cx = ((bx0 + bx1) / 2) * SVG_W;
@@ -316,6 +354,7 @@ export function WhiteModelPickerModal({
                             strokeWidth={isSelected ? 3 : 1.8}
                             strokeDasharray={isSelected ? undefined : "7 5"}
                             className="cursor-pointer transition-colors"
+                            onPointerDown={(ev) => ev.stopPropagation()}
                             onPointerEnter={() => setHoveredPlotId(plot.plotId)}
                             onPointerLeave={() =>
                               setHoveredPlotId((prev) => (prev === plot.plotId ? null : prev))
@@ -400,7 +439,7 @@ export function WhiteModelPickerModal({
                 {planContext.plots.map((plot) => {
                   const active =
                     baseScopeMode === "plot" &&
-                    (selectedBasePlotId === plot.plotId || selectedBasePlotName === plot.name);
+                    (selectedBasePlotId ? selectedBasePlotId === plot.plotId : selectedBasePlotName === plot.name);
                   return (
                     <button
                       key={plot.plotId}
@@ -447,7 +486,33 @@ export function WhiteModelPickerModal({
                   <img
                     src={depthPreviewUrl}
                     alt="选中区域建筑白模预览"
-                    className="size-full object-contain"
+                    draggable={false}
+                    title={controlMode === "plan_white" ? undefined : "按住拖动可自由旋转视角"}
+                    onPointerDown={(e) => {
+                      if (e.button !== 0 || controlMode === "plan_white") return;
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                      const cur = parseViewAngles(viewPreset);
+                      orbitRef.current = { x: e.clientX, y: e.clientY, az: cur.az, pitch: cur.pitch };
+                    }}
+                    onPointerMove={(e) => {
+                      const o = orbitRef.current;
+                      if (!o) return;
+                      setLiveView({
+                        az: o.az + (e.clientX - o.x) * 0.6,
+                        pitch: Math.max(15, Math.min(85, o.pitch + (e.clientY - o.y) * 0.3)),
+                      });
+                    }}
+                    onPointerUp={(e) => {
+                      const o = orbitRef.current;
+                      orbitRef.current = null;
+                      if (o) commitView({ az: o.az + (e.clientX - o.x) * 0.6, pitch: o.pitch + (e.clientY - o.y) * 0.3 });
+                    }}
+                    onPointerCancel={() => {
+                      orbitRef.current = null;
+                      setLiveView(null);
+                    }}
+                    style={{ touchAction: "none" }}
+                    className={`size-full object-contain ${controlMode === "plan_white" ? "" : "cursor-grab active:cursor-grabbing"} ${liveView ? "opacity-80" : ""}`}
                   />
                 ) : (
                   <div className="flex size-full items-center justify-center px-4 text-center text-[12px] text-[var(--label-secondary)]">
@@ -489,6 +554,35 @@ export function WhiteModelPickerModal({
                     onChange={onChangeViewPreset}
                     options={VIEW_PRESET_OPTIONS}
                   />
+                  <div className="grid grid-cols-[52px_1fr_36px] items-center gap-x-2 gap-y-1.5 pt-1 text-[11.5px] text-[var(--label-secondary)]">
+                    <span>水平旋转</span>
+                    <input
+                      type="range"
+                      min={-180}
+                      max={180}
+                      step={1}
+                      value={Math.round(shownView.az)}
+                      onChange={(e) => setLiveView({ az: Number(e.target.value), pitch: shownView.pitch })}
+                      onPointerUp={() => liveView && commitView(liveView)}
+                      onKeyUp={() => liveView && commitView(liveView)}
+                      aria-label="水平旋转角度"
+                    />
+                    <span className="ud-tabular text-right">{Math.round(shownView.az)}°</span>
+                    <span>俯仰角</span>
+                    <input
+                      type="range"
+                      min={15}
+                      max={85}
+                      step={1}
+                      value={Math.round(shownView.pitch)}
+                      onChange={(e) => setLiveView({ az: shownView.az, pitch: Number(e.target.value) })}
+                      onPointerUp={() => liveView && commitView(liveView)}
+                      onKeyUp={() => liveView && commitView(liveView)}
+                      aria-label="俯仰角度"
+                    />
+                    <span className="ud-tabular text-right">{Math.round(shownView.pitch)}°</span>
+                  </div>
+                  <div className="text-[10.5px] text-[var(--label-tertiary)]">也可在上方预览图上按住鼠标拖动，自由旋转视角</div>
                 </div>
               )}
 
@@ -516,7 +610,7 @@ export function WhiteModelPickerModal({
                 variant="prominent"
                 size="sm"
                 data-testid="apply-white-model-btn"
-                disabled={!depthPreviewUrl || depthPreviewLoading}
+                disabled={!planContext || planContextLoading || !depthPreviewUrl || depthPreviewLoading || !!depthPreviewError || !!liveView}
                 onClick={onApplyToGeneration}
               >
                 <Check size={14} />

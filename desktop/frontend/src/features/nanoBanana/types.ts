@@ -84,6 +84,11 @@ export interface NanoBananaCatalog {
 }
 
 export interface UploadedMediaItem {
+  /** Only set on project-scoped GIS captures, not ordinary uploads. */
+  project_id?: string;
+  view_preset?: string;
+  control_mode?: string;
+  scope?: string;
   kind: "image" | "video";
   filename: string;
   path: string;
@@ -102,6 +107,12 @@ export interface StudioCitation {
 export interface NanoBananaTurn {
   id: string;
   kind: "image" | "video";
+  /** Journaled before the upstream call; absent on completed turns. */
+  status?: "pending" | "interrupted" | "failed";
+  job_id?: string;
+  request_id?: string;
+  original_url?: string;
+  layer_original_urls?: string[];
   mode: string;
   model: string;
   model_label?: string;

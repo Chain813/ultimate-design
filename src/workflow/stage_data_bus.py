@@ -34,57 +34,8 @@ import time
 
 _last_written_time: float = 0.0
 
-# ═══════════════════════════════════════════════════════════════════
-# 长春伪满皇宫空间基础统计默认值（仅限非 AI GIS 空间基底，不含预置 AI 文本）
-# ═══════════════════════════════════════════════════════════════════
-BASELINE_STAGE_DATA = {
-    # ── Stage 04 & 05: 空间 GIS 基底默认值 ──
-    "04_target_plot": {
-        "name": "长春水产大市场",
-        "mpi": 88.5,
-        "priority": "P1 优先更新",
-        "issues": [
-            "冷链外迁导致低效闲置",
-            "周边天际线杂乱与文脉割裂",
-            "缺乏滨水公共开放空间"
-        ]
-    },
-    "05_target_plot": {
-        "name": "长春水产大市场",
-        "mpi": 88.5,
-        "priority": "P1 优先更新",
-        "issues": [
-            "冷链外迁导致低效闲置",
-            "周边天际线杂乱与文脉割裂",
-            "缺乏滨水公共开放空间"
-        ]
-    },
-    "04_poi_count": 342,
-    "04_building_count": 719,
-    "04_avg_height": 11.2,
-    "05_top_plot": "长春水产大市场",
-    "05_top_score": 88.5,
-    "05_mpi_ranking": [
-        {"地块名称": "长春水产大市场", "MPI 得分": 88.5, "空间潜力原分": 0.92, "社会需求原分": 0.95, "环境现状评分": 0.28},
-        {"地块名称": "中车老厂区", "MPI 得分": 84.2, "空间潜力原分": 0.89, "社会需求原分": 0.90, "环境现状评分": 0.35},
-        {"地块名称": "光复路历史街区", "MPI 得分": 81.6, "空间潜力原分": 0.85, "社会需求原分": 0.88, "环境现状评分": 0.42},
-    ],
-    "07_target_plot": {
-        "name": "长春水产大市场",
-        "mpi": 88.5,
-        "priority": "P1 优先更新",
-        "issues": [
-            "冷链外迁导致低效闲置",
-            "周边天际线杂乱与文脉割裂",
-            "缺乏滨水公共开放空间"
-        ]
-    },
-    "08_landuse_sandbox": {
-        "scenario": "居住 45%, 商业 20%, 办公 8%, 绿地 15%, 公共设施 7%, 其他 5%",
-        "res_pct": 45, "com_pct": 20, "off_pct": 8, "green_pct": 15, "public_pct": 7, "remain": 5,
-        "evaluation": "该方案大幅补足了绿地率缺口（由 2.9% 提升至 15% 以上），提升了商业服务业占比，契合文旅客厅发展定位。"
-    },
-}
+# Kept as an import-compatible symbol. The bus does not contain imaginary diagnostics.
+BASELINE_STAGE_DATA: dict = {}
 
 
 def _save_cache_to_disk(bus_dict: dict):
@@ -196,7 +147,7 @@ def _load_cache_from_disk() -> dict:
 def _bus() -> dict:
     st_mod = sys.modules.get("streamlit")
     st_state = getattr(st_mod, "session_state", None) if st_mod is not None else None
-    if isinstance(st_state, dict) and "stage_bus" not in st_state:
+    if not get_bound_project_id() and isinstance(st_state, dict) and "stage_bus" not in st_state:
         delete_state("stage_bus")
     if "stage_bus" not in runtime_state or not isinstance(get_state("stage_bus"), dict):
         set_state("stage_bus", _load_cache_from_disk())
@@ -239,75 +190,28 @@ def _is_meaningful(val) -> bool:
 
 
 def _get_adaptive_baseline_value(full_key: str):
-    """根据当前激活的场地上下文动态生成/修饰基准兜底数据，杜绝全平台写死长春/水产/老王。"""
-    try:
-        from src.config.site import get_site_config, get_site_city, get_site_name, get_landmarks
-        s_cfg = get_site_config()
-        s_city = get_site_city() or s_cfg.get("city", "当地") or "当地"
-        s_name = get_site_name() or s_cfg.get("name", "更新规划单元") or "更新规划单元"
-        s_area = s_cfg.get("area_ha", 160)
-        landmarks = get_landmarks()
-        primary_lm = landmarks[0].get("name") if (landmarks and isinstance(landmarks[0], dict) and landmarks[0].get("name")) else f"{s_name}核心风貌节点"
+    """Legacy demo pages can display an actual GIS ranking, never a renamed sample."""
+    if full_key not in {"04_target_plot", "05_target_plot", "07_target_plot",
+                        "05_top_plot", "05_top_score", "05_mpi_ranking"}:
+        return None
+    from src.config.site import uses_demo_site
 
-        raw_val = BASELINE_STAGE_DATA.get(full_key)
-        if raw_val is None:
-            return None
+    if not uses_demo_site():
+        return None
+    from src.engines.site_diagnostic_engine import get_plot_diagnostics
 
-        # 检查是否为默认的长春基准配置
-        is_changchun_default = "伪满" in s_name or "长春" in s_city
-        if is_changchun_default:
-            return raw_val
-
-        target_name = f"{s_name}重点更新单元"
-
-        # 对非长春自定义场地，进行动态上下文自适应适配
-        if isinstance(raw_val, dict):
-            if full_key.endswith("target_plot"):
-                return {
-                    "name": target_name,
-                    "mpi": 88.5,
-                    "priority": "P1 优先更新",
-                    "issues": [
-                        "存量功能低效利用与空间衰退",
-                        "周边天际线杂乱与文脉界面割裂",
-                        "缺乏高品质绿色公共开放空间"
-                    ]
-                }
-            if "07_voting_scores" in full_key:
-                return {
-                    "👥 居民与使用群体代表": 85.0,
-                    "💰 投资与运营开发主体": 82.0,
-                    "📐 规划设计与法定义务人": 90.0,
-                    "👥 居民代表（老王）": 85.0,
-                    "💰 文旅运营商（赵总）": 82.0,
-                    "📐 规划师（李工）": 90.0
-                }
-            if "05_mpi_ranking" in full_key:
-                return [
-                    {"地块名称": target_name, "MPI 得分": 88.5, "空间潜力原分": 0.92, "社会需求原分": 0.95, "环境现状评分": 0.28},
-                    {"地块名称": f"{s_name}存量厂区", "MPI 得分": 84.2, "空间潜力原分": 0.89, "社会需求原分": 0.90, "环境现状评分": 0.35},
-                    {"地块名称": f"{s_name}历史街巷", "MPI 得分": 81.6, "空间潜力原分": 0.85, "社会需求原分": 0.88, "环境现状评分": 0.42},
-                ]
-            return raw_val
-
-        if isinstance(raw_val, str):
-            adapted = (
-                raw_val.replace("长春水产大市场", target_name)
-                .replace("水产大市场", target_name)
-                .replace("长春铁北片区", f"{s_city}{s_name}")
-                .replace("伪满皇宫", primary_lm)
-                .replace("长春伪满皇宫周边街区", f"{s_city}{s_name}")
-                .replace("长春市宽城区伪满皇宫周边约160公顷街区", f"{s_city}{s_name}约{s_area}公顷街区")
-                .replace("长春站", "交通枢纽")
-                .replace("伊通河", "滨水绿道")
-                .replace("老王", "原住居民代表")
-                .replace("赵总", "投资运营主体")
-                .replace("李工", "规划设计专家")
-            )
-            return adapted
-        return raw_val
-    except Exception:
-        return BASELINE_STAGE_DATA.get(full_key)
+    plots = sorted((d for d in get_plot_diagnostics() if d.get("mpi_score") is not None),
+                   key=lambda d: d["mpi_score"], reverse=True)
+    if not plots:
+        return None
+    top = plots[0]
+    if full_key.endswith("_target_plot"):
+        return {**top, "mpi": top["mpi_score"]}
+    if full_key == "05_top_plot":
+        return top["name"]
+    if full_key == "05_top_score":
+        return top["mpi_score"]
+    return [{"地块名称": p["name"], "MPI 得分": p["mpi_score"]} for p in plots]
 
 
 def load_demo_outputs() -> dict:
@@ -318,7 +222,7 @@ def load_demo_outputs() -> dict:
 def load_stage_output(stage_code: str, key: str, default=None):
     """从总线读取上游阶段的产出。
 
-    仅对纯 GIS 空间基础指标（如 target_plot / landuse_sandbox）提供自适应默认值，
+    仅在示范工程中对缺失的地块排名使用实际 GIS 诊断，
     绝不注入预置离线 AI 演示文本。
     """
     full_key = f"{stage_code}_{key}"

@@ -2,7 +2,7 @@ import React,{ useCallback,useEffect,useMemo,useRef,useState } from "react";
 import { apiGet,apiPost,appendCacheBust,buildApiUrl,streamSSE } from "../../services/apiClient";
 import { applySseTextEvent,useActiveStreams,useTargetPlot } from "../studioFeature";
 import { useStudioStore } from "../../store/useStudioStore";
-import { percentPointValue,trapFocusOnKeyDown } from "../../utils/metrics";
+import { trapFocusOnKeyDown } from "../../utils/metrics";
 
 interface BeforeAfterMetric {
   label: string;
@@ -31,7 +31,8 @@ export type WhiteModelViewPreset =
   | "birdseye_sw"
   | "birdseye_se"
   | "birdseye_nw"
-  | "overview_south";
+  | "overview_south"
+  | `custom_az${number}_p${number}`;
 export type BaseScopeMode = "plot" | "all" | "bbox";
 
 export interface PlanPlotOption {
@@ -105,42 +106,17 @@ function buildBeforeAfterDeltasFromPayload(res: any): BeforeAfterMetric[] | null
   if (res.deltas && typeof res.deltas === "object") {
     const bm = res.before_metrics || {};
     const am = res.after_metrics || {};
-    const d = res.deltas;
-    const fmtSigned = (v: unknown, suffix = "") => {
-      const n = Number(v);
-      if (!Number.isFinite(n)) return "—";
-      return `${n >= 0 ? "+" : ""}${n.toFixed(1)}${suffix}`;
-    };
-    return [
-      {
-        label: "绿视率 GVI 提升",
-        before: `${percentPointValue(bm.gvi_pct, 0).toFixed(1)}%`,
-        after: `${percentPointValue(am.gvi_pct, 0).toFixed(1)}%`,
-        delta: fmtSigned(d.gvi_delta, "%"),
-        positive: Number(d.gvi_delta ?? 0) >= 0,
-      },
-      {
-        label: "慢行空间有效宽度",
-        before: `${Number(bm.pedestrian_width_m ?? 0).toFixed(1)} m`,
-        after: `${Number(am.pedestrian_width_m ?? 0).toFixed(1)} m`,
-        delta: fmtSigned(d.pedestrian_width_delta, " m"),
-        positive: Number(d.pedestrian_width_delta ?? 0) >= 0,
-      },
-      {
-        label: "规划容积率 FAR",
-        before: `${Number(bm.far ?? 0).toFixed(2)}`,
-        after: `${Number(am.far ?? 0).toFixed(2)}`,
-        delta: `${Number(d.far_delta ?? 0) >= 0 ? "+" : ""}${Number(d.far_delta ?? 0).toFixed(2)}`,
-        positive: true,
-      },
-      {
-        label: "街区综合活力指数",
-        before: `${Number(bm.vitality_score ?? 0).toFixed(1)}`,
-        after: `${Number(am.vitality_score ?? 0).toFixed(1)}`,
-        delta: fmtSigned(d.vitality_delta, ""),
-        positive: Number(d.vitality_delta ?? 0) >= 0,
-      },
-    ];
+    const rows: BeforeAfterMetric[] = [];
+    for (const [key, label, unit, digits] of [
+      ["gvi_pct", "绿视率 GVI", "%", 1], ["pedestrian_width_m", "慢行空间有效宽度", " m", 1],
+      ["far", "容积率 FAR", "", 2], ["vitality_score", "街区综合活力指数", "", 1],
+    ] as const) {
+      const b = bm[key], a = am[key];
+      if (!Number.isFinite(b) || !Number.isFinite(a)) continue;
+      rows.push({ label, before: b.toFixed(digits) + unit, after: a.toFixed(digits) + unit,
+        delta: (a >= b ? "+" : "") + (a - b).toFixed(digits) + (key === "gvi_pct" ? " 个百分点" : unit), positive: a >= b });
+    }
+    return rows;
   }
   return null;
 }
@@ -180,60 +156,21 @@ export function useVisualStudio() {
   const targetPlot = useTargetPlot();
   const { trackStream, releaseStream } = useActiveStreams();
 
-  const [stage10Redlines, setStage10Redlines] = useState({
-    height_limit_m: 24,
-    far_cap: 2.2,
-    green_ratio_min_pct: 25,
-    setback_main_street_m: 6,
-    heritage_purple_line: "核心风貌街巷 D/H 控制在 1.0–1.2，一类保护建筑外立面 100% 原真修缮",
-  });
+  const [stage10Redlines, setStage10Redlines] = useState<{
+    height_limit_m?: number; far_limit?: number; green_ratio_min_pct?: number;
+    setback_main_street_m?: number; heritage_purple_line?: string;
+  }>({});
   const [activeStage10NodeTopic, setActiveStage10NodeTopic] = useState<
     "重点节点空间设计" | "全龄人群活动画像" | "寒地微气候/特色专项研究"
   >("重点节点空间设计");
   const [stage10Streaming, setStage10Streaming] = useState(false);
-  const [stage10Outputs, setStage10Outputs] = useState<Record<string, string>>({
-    重点节点空间设计:
-      "【节点一：历史街口风貌门户广场】拆除现状零星违建围墙，后退建筑红线 6m 辟建下沉式雨水花园与非遗文化展墙；\n【节点二：百年红砖合院共生微更新】保留外围历史砖墙肌理，院落内部植入轻钢玻璃暖廊书吧与社区共享客厅；\n【节点三：全龄友好社区漫步街巷】取消机动车单侧占道停车，铺装防滑透水花岗岩，每 80m 设置一处带加热坐垫的寒地街头休读亭。",
-    全龄人群活动画像:
-      "• 【银发长者群体 (06:30–11:30 / 14:00–16:30)】高频汇聚于南向向阳口袋公园与社区医养驿站，要求全路径零高差无障碍坡道；\n• 【青年创客与白领 (08:30–22:00)】活跃于历史工坊文创区、精品咖啡外摆区与轨道站点接驳连廊；\n• 【亲子家庭与学童 (15:30–19:30 & 周末)】集中于安全步行街、科普雨水花园与非遗手作体验馆。",
-    "寒地微气候/特色专项研究":
-      "针对北纬 43.8° 冬季主导西北寒风，采用街口防风常绿松柏林带与建筑首层内退骑楼暖廊设计，使步行区冬季平均风速降低 38%；南向建筑实行阶梯式退台，确保冬至日街道中心线连续日照时长 ≥ 3.5 小时。",
-  });
+  const [stage10Outputs, setStage10Outputs] = useState<Record<string, string>>({});
 
   // Before / After Swipe Comparator state
   const [swipePercent, setSwipePercent] = useState(52);
   const [beforeImageUrl, setBeforeImageUrl] = useState<string>("");
   const [afterImageUrl, setAfterImageUrl] = useState<string>("");
-  const [beforeAfterDeltas, setBeforeAfterDeltas] = useState<BeforeAfterMetric[]>([
-    {
-      label: "绿视率 GVI 提升",
-      before: `${percentPointValue(targetPlot.gvi_mean, 0).toFixed(1)}%`,
-      after: "31.4%",
-      delta: "+10.4%",
-      positive: true,
-    },
-    {
-      label: "慢行空间有效宽度",
-      before: "2.1 m (人车混行)",
-      after: "5.2 m (林荫连续步道)",
-      delta: "+147%",
-      positive: true,
-    },
-    {
-      label: "公共开敞空间占比",
-      before: "11.5%",
-      after: "24.8%",
-      delta: "+13.3%",
-      positive: true,
-    },
-    {
-      label: "首层商业界面通透率",
-      before: "34.0%",
-      after: "72.5%",
-      delta: "+38.5%",
-      positive: true,
-    },
-  ]);
+  const [beforeAfterDeltas, setBeforeAfterDeltas] = useState<BeforeAfterMetric[]>([]);
   const swipeContainerRef = useRef<HTMLDivElement | null>(null);
   const isDraggingSwipeRef = useRef(false);
   const [isDraggingSwipe, setIsDraggingSwipe] = useState(false);
@@ -301,6 +238,13 @@ export function useVisualStudio() {
   const [planContextLoading, setPlanContextLoading] = useState(false);
   const depthReqSeqRef = useRef<number>(0);
   const planCtxSeqRef = useRef<number>(0);
+  const renderLock = useRef(false);
+  const baseDims = useMemo(() => {
+    const [w, h] = aspectRatio.split(":").map(Number);
+    const edge = imageSize === "2K" && providerStatus.effectiveProvider !== "sd_webui" ? 2048 : 1024;
+    const unit = edge / Math.max(w, h);
+    return { width: Math.round(w * unit), height: Math.round(h * unit) };
+  }, [aspectRatio, imageSize, providerStatus.effectiveProvider]);
 
   const [aigcPrompt, setAigcPrompt] = useState<string>("");
   const [stylePresets, setStylePresets] = useState<Array<{ id: string; name: string }>>([]);
@@ -343,29 +287,34 @@ export function useVisualStudio() {
   }, [uploadedRefs, maxExtraRefs]);
 
   useEffect(() => {
-    // Stage 10 profile & before-after
-    apiGet<any>("/api/v1/aigc/stage10/profile")
+    let current = true;
+    setStage10Redlines({});
+    setBeforeAfterDeltas([]);
+    setBeforeImageUrl("");
+    setAfterImageUrl("");
+    setStage10Outputs({});
+    const plot = targetPlot.plot_id ? "?plot_name=" + encodeURIComponent(targetPlot.name) : "";
+    apiGet<any>("/api/v1/aigc/stage10/profile" + plot)
       .then((res) => {
-        if (res?.redlines && typeof res.redlines === "object") {
-          setStage10Redlines((prev) => ({ ...prev, ...res.redlines }));
-        }
-      })
-      .catch(() => {});
-
-    apiGet<any>("/api/v1/aigc/stage10/before-after")
-      .then((res) => {
-        if (!res) return;
-        setBeforeImageUrl(res.before_image_url ? buildApiUrl(res.before_image_url, true) : "");
-        setAfterImageUrl(res.after_image_url ? buildApiUrl(res.after_image_url, true) : "");
-        const parsedDeltas = buildBeforeAfterDeltasFromPayload(res);
-        setBeforeAfterDeltas(parsedDeltas ?? []);
+        if (!current || !res) return;
+        setStage10Redlines(res.statutory_redlines || {});
+        setStage10Outputs({
+          重点节点空间设计: res.plot_design || "",
+          全龄人群活动画像: res.plot_personas || "",
+          "寒地微气候/特色专项研究": res.specialized_study || "",
+        });
+        const cmp = res.before_after;
+        if (!cmp) return;
+        setBeforeImageUrl(cmp.before_image_url ? buildApiUrl(cmp.before_image_url, true) : "");
+        setAfterImageUrl(cmp.after_image_url ? buildApiUrl(cmp.after_image_url, true) : "");
+        setBeforeAfterDeltas(buildBeforeAfterDeltasFromPayload(cmp) ?? []);
       })
       .catch(() => {});
 
     // Stage 15 config & active provider status
     apiGet<any>("/api/v1/aigc/stage15/config")
       .then((res) => {
-        if (!res) return;
+        if (!current || !res) return;
         if (Array.isArray(res.styles)) {
           setStylePresets(
             res.styles.filter(
@@ -384,9 +333,6 @@ export function useVisualStudio() {
             geminiModelLabel: ps.gemini_model_label || "Nano Banana 3",
           });
           setSelectedGeminiModel(activeModel);
-        }
-        if (res.depth_preview_url) {
-          setDepthPreviewUrl(appendCacheBust(buildApiUrl(res.depth_preview_url, true)));
         }
         if (Array.isArray(res.gallery)) {
           setRenderGallery(
@@ -410,6 +356,7 @@ export function useVisualStudio() {
         }
       })
       .catch(() => {});
+    return () => { current = false; };
   }, [activeProjectId, targetPlot.name, targetPlot.far, settingsOpen]);
 
   const handleStreamStage10Node = (
@@ -424,9 +371,7 @@ export function useVisualStudio() {
         "/api/v1/aigc/stage10/generate/stream",
         {
           section: STAGE10_SECTION_MAP[topicKey] || "plot_design",
-          topic: topicKey,
-          target_plot_id: targetPlot.plot_id,
-          target_plot_name: targetPlot.name,
+          plot_name: targetPlot.plot_id ? targetPlot.name : undefined,
         },
         (ev, eventType) => {
           const { next, changed } = applySseTextEvent(acc, ev, eventType);
@@ -603,6 +548,21 @@ export function useVisualStudio() {
     }
   }, []);
 
+  useEffect(() => {
+    setAvailableBasePlots([]);
+    setDepthPreviewPath("");
+    setDepthPreviewUrl("");
+    setDepthPreviewBldgCount(null);
+    setUploadedRefs([]);
+    setRefineSource(null);
+    setLightboxItem(null);
+    setRenderGallery([]);
+    return () => {
+      depthReqSeqRef.current++;
+      planCtxSeqRef.current++;
+    };
+  }, [activeProjectId]);
+
   // Keep default base plot synced when active project or locked target plot changes
   useEffect(() => {
     setSelectedBasePlotId(String(targetPlot.plot_id || ""));
@@ -629,7 +589,8 @@ export function useVisualStudio() {
     setPlanContextLoading(true);
     try {
       const res = await apiGet<any>("/api/v1/aigc/stage15/plan-context?width=1200&height=900");
-      if (seq !== planCtxSeqRef.current || !res) return;
+      if (seq !== planCtxSeqRef.current || !res || res.project_id !== activeProjectId ||
+          useStudioStore.getState().activeProjectId !== activeProjectId) return;
       const plots: PlanPlotOption[] = Array.isArray(res.plots)
         ? res.plots.map((p: any) => ({
             plotId: String(p.plot_id ?? ""),
@@ -715,6 +676,7 @@ export function useVisualStudio() {
       silent?: boolean;
     }) => {
       const seq = ++depthReqSeqRef.current;
+      let freshPath = "";
       const effMode = overrides?.mode ?? controlMode;
       const effPreset = overrides?.preset ?? viewPreset;
       const effScope = overrides?.scope ?? baseScopeMode;
@@ -723,38 +685,50 @@ export function useVisualStudio() {
       const effBbox = overrides?.bbox !== undefined ? overrides.bbox : customBbox;
 
       setDepthPreviewLoading(true);
+      setDepthPreviewPath("");
       setDepthPreviewError(null);
       if (!overrides?.silent) {
         setAigcFeedback(null);
       }
       try {
         const payload: Record<string, any> = {
+          project_id: activeProjectId,
           control_mode: effMode,
           mode: effMode,
           view_preset: effPreset,
           scope: effScope,
-          width: 1024,
-          height: 768,
+          ...baseDims,
         };
         if (effScope === "plot") {
           if (effPlotId) payload.plot_id = effPlotId;
           if (effPlotName) payload.target_plot_name = effPlotName;
-        } else if (effScope === "bbox" && effBbox) {
+        } else if (effScope === "bbox") {
+          if (!effBbox) throw new Error("请重新框选白模范围。");
           payload.bbox = effBbox;
         }
 
         const res = await apiPost<any>("/api/v1/aigc/stage15/depth-preview", payload);
-        if (seq !== depthReqSeqRef.current) return;
+        if (seq !== depthReqSeqRef.current) return "";
 
-        if (res?.preview_url || res?.image_url) {
-          setDepthPreviewUrl(appendCacheBust(buildApiUrl(res.preview_url || res.image_url, true)));
+        const matchingBbox = effScope !== "bbox" || (
+          effBbox && Array.isArray(res?.focus_bbox) && res.focus_bbox.length === 4 &&
+          effBbox.every((n, i) => Math.abs(n - Number(res.focus_bbox[i])) < 1e-7)
+        );
+        const matchingPlot = effScope !== "plot" || (
+          (!effPlotId || String(res?.plot_id ?? "") === effPlotId) &&
+          (!effPlotName || String(res?.plot_name ?? "") === effPlotName)
+        );
+        if (useStudioStore.getState().activeProjectId !== activeProjectId ||
+            res?.project_id !== activeProjectId || res?.scope !== effScope ||
+            res?.control_mode !== effMode || res?.view_preset !== effPreset || !matchingBbox || !matchingPlot) {
+          throw new Error("返回的白模与当前工程、地块或视角不匹配，请重新选择。");
         }
-        if (res?.file_path || res?.output_path) {
-          setDepthPreviewPath(String(res.file_path || res.output_path));
-        }
-        if (typeof res?.bldg_count === "number") {
-          setDepthPreviewBldgCount(res.bldg_count);
-        }
+        freshPath = String(res.file_path || res.output_path || "").trim();
+        const previewUrl = String(res.preview_url || res.image_url || "").trim();
+        if (!freshPath || !previewUrl) throw new Error("白模文件不完整，请重新渲染。");
+        setDepthPreviewUrl(appendCacheBust(buildApiUrl(previewUrl, true)));
+        setDepthPreviewPath(freshPath);
+        setDepthPreviewBldgCount(typeof res.bldg_count === "number" ? res.bldg_count : null);
         if (Array.isArray(res?.available_plots) && res.available_plots.length > 0) {
           setAvailableBasePlots(
             res.available_plots.map((p: any) => ({
@@ -775,14 +749,19 @@ export function useVisualStudio() {
             typeof res?.bldg_count === "number" ? `（含 ${res.bldg_count} 栋建筑）` : "";
           setAigcFeedback(`已刷新${label}底图${cntSuffix}`);
         }
+        return freshPath;
       } catch (err: any) {
-        if (seq !== depthReqSeqRef.current) return;
+        if (seq !== depthReqSeqRef.current) return "";
         const msg = err?.message || "白模底图渲染失败，请确认当前工程已导入建筑数据。";
+        setDepthPreviewUrl("");
+        setDepthPreviewPath("");
+        setDepthPreviewBldgCount(null);
         setDepthPreviewError(msg);
         if (!overrides?.silent) {
           setAigcFeedbackTone("error");
           setAigcFeedback(msg);
         }
+        return "";
       } finally {
         if (seq === depthReqSeqRef.current) {
           setDepthPreviewLoading(false);
@@ -790,6 +769,8 @@ export function useVisualStudio() {
       }
     },
     [
+      activeProjectId,
+      baseDims,
       controlMode,
       viewPreset,
       baseScopeMode,
@@ -900,7 +881,7 @@ export function useVisualStudio() {
             });
           }
         }
-        if (added.length > 0) {
+        if (added.length > 0 && useStudioStore.getState().activeProjectId === activeProjectId) {
           if (generationMode === "text_only") {
             setGenerationMode("photo_guided");
             setStrictReference(false);
@@ -927,7 +908,7 @@ export function useVisualStudio() {
         }
       }
     },
-    [generationMode, refineSource, uploadedRefs.length]
+    [activeProjectId, generationMode, refineSource, uploadedRefs.length]
   );
 
   const handleUploadReferencePhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1046,7 +1027,7 @@ export function useVisualStudio() {
   };
 
   const handleDispatchControlNetRender = async () => {
-    if (renderingAigc) return;
+    if (renderingAigc || renderLock.current) return;
     if (uploadingRef) {
       setAigcFeedbackTone("info");
       setAigcFeedback("参考图正在上传中，请稍候上传完成后再发起生成。");
@@ -1073,21 +1054,28 @@ export function useVisualStudio() {
       return;
     }
 
+    renderLock.current = true;
     setRenderingAigc(true);
     setRenderProgressMsg(isRefine ? "正在基于当前图微调..." : "正在提交生图任务...");
     setAigcFeedback(null);
     setInsufficientBalanceAlert(null);
+    // Always attach a verified, up-to-date white-model base (never rely on a stale / still-rendering preview).
+    let baseModelPath = "";
+    if (!isRefine && generationMode === "gis_guided") {
+      setRenderProgressMsg("正在渲染白模底图...");
+      baseModelPath = await handleGenerateDepthPreview({ silent: true });
+      if (!baseModelPath || useStudioStore.getState().activeProjectId !== activeProjectId) {
+        setAigcFeedbackTone("error");
+        setAigcFeedback("白模刷新失败或选区已变化，本次未提交生图。请核对底图后再生成。");
+        setRenderProgressMsg("");
+        setRenderingAigc(false);
+        renderLock.current = false;
+        return;
+      }
+      setRenderProgressMsg("正在提交生图任务...");
+    }
     const shortSnippet = cleanPrompt.length > 20 ? `${cleanPrompt.slice(0, 20)}…` : cleanPrompt;
-    const dims =
-      aspectRatio === "16:9"
-        ? { width: 1024, height: 576 }
-        : aspectRatio === "4:3"
-          ? { width: 1024, height: 768 }
-          : aspectRatio === "3:4"
-            ? { width: 768, height: 1024 }
-            : aspectRatio === "9:16"
-              ? { width: 576, height: 1024 }
-              : { width: 896, height: 896 };
+    const dims = baseDims;
 
     const modeText = isRefine
       ? refPaths.length > 0
@@ -1103,8 +1091,9 @@ export function useVisualStudio() {
 
     try {
       const res = await apiPost<any>("/api/v1/aigc/stage15/render", {
-        target_plot_id: baseScopeMode === "plot" ? (selectedBasePlotId || targetPlot.plot_id) : targetPlot.plot_id,
-        target_plot_name: baseScopeMode === "plot" ? (selectedBasePlotName || targetPlot.name) : targetPlot.name,
+        project_id: activeProjectId,
+        base_plot_id: baseScopeMode === "plot" ? (selectedBasePlotId || targetPlot.plot_id) : undefined,
+        target_plot_name: baseScopeMode === "plot" ? (selectedBasePlotName || targetPlot.name) : undefined,
         style_preset: isRefine ? "微调方案" : stylePreset || "自定义方案",
         provider: "auto",
         generation_mode: generationMode,
@@ -1117,7 +1106,7 @@ export function useVisualStudio() {
           ? generationMode === "photo_guided"
             ? refPaths[0] || undefined
             : generationMode === "gis_guided"
-              ? depthPreviewPath || undefined
+              ? baseModelPath || undefined
               : undefined
           : undefined,
         reference_image_paths: refPaths,
@@ -1136,6 +1125,7 @@ export function useVisualStudio() {
         seed: renderSeed,
       });
 
+      if (useStudioStore.getState().activeProjectId !== activeProjectId) return;
       const rawImgUrl = String(res?.image_url || "");
 
       if (res?.job_id) {
@@ -1148,6 +1138,7 @@ export function useVisualStudio() {
             if (settled) return;
             settled = true;
             if (streamCtrl) releaseStream(streamCtrl);
+            if (useStudioStore.getState().activeProjectId !== activeProjectId) return resolve();
             const jobRes = ev?.result || {};
             const finalRawUrl = String(jobRes.image_url || rawImgUrl);
             const cacheBusted = finalRawUrl
@@ -1364,6 +1355,7 @@ export function useVisualStudio() {
         setAigcFeedback(`${isRefine ? "微调" : "生图"}请求失败：${errMsg}`);
       }
     } finally {
+      renderLock.current = false;
       setRenderingAigc(false);
       setRenderProgressMsg("");
     }

@@ -48,7 +48,7 @@ export function DetailInspectorPanel({
           <div className="apple-stat-tile">
             <div className="text-[11px] text-[var(--label-secondary)]">建筑限高</div>
             <div className="mt-0.5 text-[15px] font-semibold text-[var(--label-primary)]">
-              ≤ {stage10Redlines.height_limit_m} m
+              {stage10Redlines.height_limit_m == null ? "待核实" : "≤ " + stage10Redlines.height_limit_m + " m"}
             </div>
             <div className="mt-0.5 text-[10.5px] text-[var(--label-tertiary)]">
               沿主街一线严控 ≤ 18m
@@ -58,7 +58,7 @@ export function DetailInspectorPanel({
           <div className="apple-stat-tile">
             <div className="text-[11px] text-[var(--label-secondary)]">容积率上限</div>
             <div className="mt-0.5 text-[15px] font-semibold text-[var(--accent)]">
-              FAR ≤ {stage10Redlines.far_cap.toFixed(2)}
+              {stage10Redlines.far_limit == null ? "待核实" : "FAR ≤ " + stage10Redlines.far_limit.toFixed(2)}
             </div>
             <div className="mt-0.5 text-[10.5px] text-[var(--label-tertiary)]">
               含公益配建转移奖励
@@ -68,7 +68,7 @@ export function DetailInspectorPanel({
           <div className="apple-stat-tile">
             <div className="text-[11px] text-[var(--label-secondary)]">绿地率下限</div>
             <div className="mt-0.5 text-[15px] font-semibold text-[var(--label-primary)]">
-              ≥ {stage10Redlines.green_ratio_min_pct}%
+              {stage10Redlines.green_ratio_min_pct == null ? "待核实" : "≥ " + stage10Redlines.green_ratio_min_pct + "%"}
             </div>
             <div className="mt-0.5 text-[10.5px] text-[var(--label-tertiary)]">
               含立体绿化与雨水花园
@@ -78,7 +78,7 @@ export function DetailInspectorPanel({
           <div className="apple-stat-tile">
             <div className="text-[11px] text-[var(--label-secondary)]">主街退界</div>
             <div className="mt-0.5 text-[15px] font-semibold text-[var(--label-primary)]">
-              ≥ {stage10Redlines.setback_main_street_m} m
+              {stage10Redlines.setback_main_street_m == null ? "待核实" : "≥ " + stage10Redlines.setback_main_street_m + " m"}
             </div>
             <div className="mt-0.5 text-[10.5px] text-[var(--label-tertiary)]">
               首层贴线率 ≥ 75%
@@ -91,7 +91,7 @@ export function DetailInspectorPanel({
             历史风貌紫线要求
           </div>
           <p className="mt-1 text-[12px] leading-[1.55] text-[var(--label-primary)]">
-            {stage10Redlines.heritage_purple_line}
+            {stage10Redlines.heritage_purple_line ?? "待补充保护要求"}
           </p>
         </div>
       </InspectorSection>

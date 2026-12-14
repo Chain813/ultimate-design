@@ -8,7 +8,7 @@ Covers:
 from __future__ import annotations
 
 import base64
-import hashlib
+import uuid
 from io import BytesIO
 import json
 import logging
@@ -23,10 +23,11 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from desktop.backend.job_manager import JobContext, get_job_manager
-from src.config import GIS_FILES, ROOT_DIR, resolve_path
+from src.engines.site_diagnostic_engine import metric, resolve_project_plot
+from src.config import ROOT_DIR
 from src.config.paths import get_writable_output_dir
-from src.core.runtime_adapter import get_active_project_id
-from src.config.site import get_site_city, get_site_config, get_site_name
+from src.core.runtime_adapter import bind_project, get_active_project_id
+from src.config.site import get_default_plot_name, get_site_city, get_site_name, uses_demo_site
 from src.config.user_settings import DEFAULT_SETTINGS, get_effective_setting
 from src.engines.drawing_prompt_engine import NEGATIVE_COMMON, get_drawing_profile
 from src.engines.gemini_image_engine import (
@@ -197,69 +198,7 @@ def _sse_event(event_type: str, payload: dict[str, Any]) -> str:
 
 
 def _resolve_target_plot_and_candidates() -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Load target plot and all candidate key plots with diagnostic metrics."""
-    site_cfg = get_site_config() or {}
-    city = get_site_city() or site_cfg.get("city", "长春市") or "长春市"
-    site_name = get_site_name() or site_cfg.get("name", "伪满皇宫周边街区") or "伪满皇宫周边街区"
-    reg = site_cfg.get("regulatory_limits", {}) or {}
-
-    from src.engines.site_diagnostic_engine import get_plot_diagnostics
-
-    diags = get_plot_diagnostics() or []
-    tp = (
-        load_stage_output("04", "target_plot")
-        or load_stage_output("05", "target_plot")
-        or load_stage_output("07", "target_plot")
-    )
-    if not isinstance(tp, dict) or not tp.get("name"):
-        if diags:
-            top_d = sorted(diags, key=lambda x: float(x.get("mpi_score", 0)), reverse=True)[0]
-            tp = {
-                "plot_id": "plot_01",
-                "name": top_d.get("name", "长春水产大市场"),
-                "land_use": top_d.get("land_use", "商业/文创/公园绿地混合用地"),
-                "mpi": float(top_d.get("mpi_score", 88.5)),
-                "area_ha": float(top_d.get("area_ha", 3.2)),
-                "gvi_mean": float(top_d.get("gvi_mean", 13.8)),
-                "svf_mean": float(top_d.get("svf_mean", 0.46)),
-                "enclosure_mean": float(top_d.get("enclosure_mean", 0.54)),
-                "poi_count": int(top_d.get("poi_count", 18)),
-                "sentiment_mean": float(top_d.get("sentiment_mean", 0.65)),
-                "priority": "P1 优先更新",
-            }
-        else:
-            tp = {
-                "plot_id": "plot_01",
-                "name": "长春水产大市场" if ("伪满" in site_name or "长春" in city) else f"{site_name}重点更新地块",
-                "land_use": "商业/文创/公园绿地混合用地",
-                "mpi": 88.5,
-                "area_ha": 3.2,
-                "gvi_mean": 13.8,
-                "svf_mean": 0.46,
-                "enclosure_mean": 0.54,
-                "poi_count": 18,
-                "sentiment_mean": 0.65,
-                "priority": "P1 优先更新",
-            }
-    else:
-        tp = dict(tp)
-        matched = next((d for d in diags if d.get("name") == tp.get("name")), None)
-        tp.setdefault("mpi", float(tp.get("mpi_score", matched.get("mpi_score", 88.5) if matched else 88.5)))
-        tp.setdefault("area_ha", float(tp.get("area", matched.get("area_ha", 3.2) if matched else 3.2)))
-        tp.setdefault("gvi_mean", float(matched.get("gvi_mean", 13.8) if matched else 13.8))
-        tp.setdefault("svf_mean", float(matched.get("svf_mean", 0.46) if matched else 0.46))
-        tp.setdefault("enclosure_mean", float(matched.get("enclosure_mean", 0.54) if matched else 0.54))
-        tp.setdefault("poi_count", int(matched.get("poi_count", 18) if matched else 18))
-        tp.setdefault("sentiment_mean", float(matched.get("sentiment_mean", 0.65) if matched else 0.65))
-        tp.setdefault("land_use", "商业/文创/公园绿地混合用地")
-
-    tp.setdefault("far_max", float(reg.get("far_max", 1.4)))
-    tp.setdefault("height_max", float(reg.get("general_zone_height_limit_m", 18.0)))
-    tp.setdefault("core_height_max", float(reg.get("core_zone_height_limit_m", 9.0)))
-    tp.setdefault("density_max", float(reg.get("building_density_max_pct", 35.0)))
-    tp.setdefault("green_min", float(reg.get("green_ratio_min_pct", 25.0)))
-
-    return tp, diags
+    return resolve_project_plot()
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -294,6 +233,7 @@ class BeforeAfterUpdateRequest(BaseModel):
 
 
 class Stage15DepthPreviewRequest(BaseModel):
+    project_id: str | None = None
     mode: str = Field(
         default="white_model",
         description="white_model | plan_white | depth | plan | canny | landuse",
@@ -332,6 +272,8 @@ class Stage15UploadReferenceRequest(BaseModel):
 
 
 class Stage15RenderRequest(BaseModel):
+    project_id: str | None = None
+    base_plot_id: str | int | None = None
     prompt: str = ""
     negative_prompt: str = ""
     strategy_style: str = "自定义方案"
@@ -367,56 +309,26 @@ class Stage15RenderRequest(BaseModel):
 # ═══════════════════════════════════════════════════════════════════
 
 def _build_stage10_profile_payload(plot_name: str | None = None) -> dict[str, Any]:
-    tp, candidates = _resolve_target_plot_and_candidates()
-    if plot_name:
-        matched = next((c for c in candidates if c.get("name") == plot_name), None)
-        if matched:
-            tp = {**tp, **matched, "mpi": float(matched.get("mpi_score", tp.get("mpi", 88.5)))}
-
-    p_name = tp.get("name", "长春水产大市场")
-    mpi_val = float(tp.get("mpi", 88.5))
-    gvi_val = float(tp.get("gvi_mean", 13.8))
-    svf_val = float(tp.get("svf_mean", 0.46))
-    enc_val = float(tp.get("enclosure_mean", 0.54))
-    poi_val = int(tp.get("poi_count", 18))
-
-    radar_metrics = [
-        {"dimension": "MPI 更新潜力", "value": round(min(100.0, mpi_val), 1), "benchmark": 80.0},
-        {"dimension": "绿视率 (GVI)", "value": round(min(100.0, gvi_val * 2.5), 1), "raw": gvi_val, "benchmark": 62.5},
-        {"dimension": "天空开敞度 (SVF)", "value": round(min(100.0, svf_val * 100.0 if svf_val <= 1.0 else svf_val), 1), "raw": svf_val, "benchmark": 55.0},
-        {"dimension": "界面围合度", "value": round(min(100.0, enc_val * 100.0 if enc_val <= 1.0 else enc_val), 1), "raw": enc_val, "benchmark": 65.0},
-        {"dimension": "POI 活力密度", "value": round(min(100.0, poi_val * 4.5), 1), "raw": poi_val, "benchmark": 70.0},
-        {"dimension": "历史风貌敏感度", "value": 89.0, "benchmark": 85.0},
-    ]
-
+    tp, candidates = resolve_project_plot(plot_name)
+    p_name = tp["name"]
+    radar_metrics = []
+    for label, key, scale in (
+        ("MPI 更新潜力", "mpi", 1), ("绿视率 (GVI)", "gvi_mean", 2.5), ("天空开敞度 (SVF)", "svf_mean", 1),
+        ("界面围合度", "enclosure_mean", 1), ("POI 活力密度", "poi_count", 4.5),
+    ):
+        raw = metric(tp.get(key))
+        if raw is not None:
+            if key in ("svf_mean", "enclosure_mean") and raw <= 1:
+                scale = 100
+            radar_metrics.append({"dimension": label, "value": round(min(100, raw * scale), 1), "raw": raw})
     statutory_redlines = {
-        "height_limit_m": float(tp.get("height_max", 18.0)),
-        "core_height_limit_m": float(tp.get("core_height_max", 9.0)),
-        "far_limit": float(tp.get("far_max", 1.4)),
-        "building_density_max_pct": float(tp.get("density_max", 35.0)),
-        "green_ratio_min_pct": float(tp.get("green_min", 25.0)),
-        "heritage_purple_line": f"核心保护风貌区紫线退让 ≥ 15m，视线通廊限高 ≤ {tp.get('core_height_max', 9.0)}m，严禁新建大体量反光幕墙",
+        "height_limit_m": tp.get("height_max"), "core_height_limit_m": tp.get("core_height_max"),
+        "far_limit": tp.get("far_max"), "building_density_max_pct": tp.get("density_max"),
+        "green_ratio_min_pct": tp.get("green_min"), "heritage_purple_line": tp.get("heritage_purple_line"),
     }
-
-    plot_design = (
-        load_stage_output("10", f"{SK.PLOT_DESIGN}_{p_name}", "")
-        or load_stage_output("10", SK.PLOT_DESIGN, "")
-        or ""
-    )
-    plot_metrics = (
-        load_stage_output("10", f"{SK.PLOT_METRICS}_{p_name}", "")
-        or load_stage_output("10", SK.PLOT_METRICS, "")
-        or ""
-    )
-    plot_personas = (
-        load_stage_output("10", f"{SK.PLOT_PERSONAS}_{p_name}", "")
-        or load_stage_output("10", SK.PLOT_PERSONAS, "")
-        or ""
-    )
-    specialized_study = (
-        load_stage_output("10", f"{SK.SPECIALIZED_STUDY}_{p_name}", "")
-        or load_stage_output("10", SK.SPECIALIZED_STUDY, "")
-        or ""
+    plot_design, plot_metrics, plot_personas, specialized_study = (
+        load_stage_output("10", f"{key}_{p_name}", "")
+        for key in (SK.PLOT_DESIGN, SK.PLOT_METRICS, SK.PLOT_PERSONAS, SK.SPECIALIZED_STUDY)
     )
     before_after = _build_before_after_payload(p_name, tp)
 
@@ -445,15 +357,8 @@ def get_stage10_profile(plot_name: str | None = None) -> dict[str, Any]:
 @router.post("/stage10/design/stream")
 def post_stage10_generate_stream(req: Stage10StreamRequest):
     """Stream SSE generation for Stage 10 (`plot_design`, `plot_personas`, `specialized_study`, `plot_metrics`)."""
-    tp, candidates = _resolve_target_plot_and_candidates()
-    if req.plot_name:
-        matched = next((c for c in candidates if c.get("name") == req.plot_name), None)
-        if matched:
-            tp = {**tp, **matched}
-        else:
-            tp["name"] = req.plot_name
-
-    p_name = tp.get("name", "长春水产大市场")
+    tp, _ = resolve_project_plot(req.plot_name)
+    p_name = tp.get("name", get_default_plot_name())
     raw_section = (req.topic or req.section or "plot_design").strip().lower()
     topic_alias_map = {
         "plot_design": "plot_design",
@@ -477,11 +382,8 @@ def post_stage10_generate_stream(req: Stage10StreamRequest):
     if not is_llm_configured():
         raise HTTPException(status_code=400, detail=LLM_UNCONFIGURED_MESSAGE)
 
-    prompt = (
-        f"请为重点更新地块【{p_name}】（面积 {tp.get('area_ha', 3.2)} ha，MPI={tp.get('mpi', 88.5)}，"
-        f"法定红线 FAR≤{tp.get('far_max', 1.4)}，限高≤{tp.get('height_max', 18.0)}m，绿地率≥{tp.get('green_min', 25.0)}%）"
-        f"生成【{section}】深化内容。"
-    )
+    values = {k: tp[k] for k in ("area_ha", "mpi", "far_max", "height_max", "green_min") if tp.get(k) is not None}
+    prompt = f"为重点地块【{p_name}】生成【{section}】深化内容。已知指标：{values}。未提供的数据请标注待核实，禁止编造。"
     if req.custom_prompt:
         prompt += f"\n补充要求：{req.custom_prompt}"
 
@@ -531,110 +433,39 @@ def _build_before_after_payload(
     overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if tp is None:
-        tp, _ = _resolve_target_plot_and_candidates()
-    p_name = plot_name or tp.get("name", "长春水产大市场")
-
-    saved = load_stage_output("10", SK.BEFORE_AFTER, {})
-    if not isinstance(saved, dict):
+        tp, _ = resolve_project_plot(plot_name)
+    name = tp["name"]
+    saved = load_stage_output("10", f"{SK.BEFORE_AFTER}_{name}", None)
+    if not saved:
+        saved = load_stage_output("10", SK.BEFORE_AFTER, {})
+    if not isinstance(saved, dict) or saved.get("plot_name") != name or saved.get("origin") != "project":
         saved = {}
-    src = {**saved, **(overrides or {})}
-    if get_active_project_id() != DEFAULT_PROJECT_ID:
-        def resolve_image(kind: str) -> str | None:
-            if image := (overrides or {}).get(f"{kind}_url") or (overrides or {}).get(f"{kind}_image_url"):
-                return str(image)
-            image = saved.get(f"{kind}_url") or saved.get(f"{kind}_image_url")
-            return image if saved.get("origin") == "project" else None
-
-        before, after = resolve_image("before"), resolve_image("after")
-        return {
-            "status": "ok", "plot_name": p_name, "origin": "project",
-            "before_url": before, "before_image_url": before,
-            "after_url": after, "after_image_url": after,
-            "before_label": "工程现状图" if before else "待提供现状图",
-            "after_label": "工程方案图" if after else "待提供方案图",
-            "before_metrics": {}, "after_metrics": {}, "deltas": {},
-        }
-
-    # Resolve Before image URL (streetview / white-model / diagnostic snapshot)
-    before_url = src.get("before_url") or src.get("before_image_url")
-    if not before_url:
-        sv_candidates = [
-            ROOT_DIR / "static" / "research_scope_2d.png",
-            ROOT_DIR / "assets" / "03_spatial_diagnosis.png",
-        ]
-        before_url = (
-            "/static/research_scope_2d.png"
-            if sv_candidates[0].exists()
-            else "/legacy-assets/03_spatial_diagnosis.png"
-        )
-
-    # Resolve After image URL (latest real AIGC render only; never inject offline/demo placeholders)
-    after_url = src.get("after_url") or src.get("after_image_url")
-    if not after_url:
-        aigc_dir = get_writable_output_dir() / "aigc"
-        latest_aigc = None
-        if aigc_dir.exists():
-            for p in sorted(aigc_dir.glob("*.png"), key=lambda x: x.stat().st_mtime, reverse=True):
-                meta_file = p.with_suffix(".json")
-                if meta_file.exists():
-                    try:
-                        sidecar = json.loads(meta_file.read_text(encoding="utf-8"))
-                        if isinstance(sidecar, dict) and (
-                            sidecar.get("engine") == "deterministic_concept_synthesis"
-                            or "离线" in str(sidecar.get("engine_label") or "")
-                        ):
-                            continue
-                    except Exception:
-                        pass
-                latest_aigc = f"/output/aigc/{p.name}"
-                break
-        after_url = latest_aigc
-
-    gvi_before = float(src.get("gvi_before") or tp.get("gvi_mean", 13.8))
-    gvi_after = float(src.get("gvi_after") or 28.6)
-    ped_before = float(src.get("pedestrian_width_before_m") or 1.8)
-    ped_after = float(src.get("pedestrian_width_after_m") or 4.5)
-    far_before = float(src.get("far_before") or 1.12)
-    far_after = float(src.get("far_after") or min(1.35, float(tp.get("far_max", 1.4))))
-    vit_before = float(src.get("vitality_before") or 46.0)
-    vit_after = float(src.get("vitality_after") or 87.5)
-
-    return {
-        "status": "ok",
-        "plot_name": p_name,
-        "before_url": before_url,
-        "before_image_url": before_url,
-        "after_url": after_url,
-        "after_image_url": after_url,
-        "before_label": f"改造前现状基底（GVI {gvi_before:.1f}% · 人行道 {ped_before:.1f}m）",
-        "after_label": f"改造后微更新方案（GVI {gvi_after:.1f}% · 慢行绿廊 {ped_after:.1f}m）",
-        "before_metrics": {
-            "gvi_pct": round(gvi_before, 1),
-            "pedestrian_width_m": round(ped_before, 1),
-            "far": round(far_before, 2),
-            "vitality_score": round(vit_before, 1),
-        },
-        "after_metrics": {
-            "gvi_pct": round(gvi_after, 1),
-            "pedestrian_width_m": round(ped_after, 1),
-            "far": round(far_after, 2),
-            "vitality_score": round(vit_after, 1),
-        },
-        "deltas": {
-            "gvi_delta": round(gvi_after - gvi_before, 1),
-            "pedestrian_width_delta": round(ped_after - ped_before, 2),
-            "far_delta": round(far_after - far_before, 2),
-            "vitality_delta": round(vit_after - vit_before, 1),
-        },
-    }
+    src = overrides or {}
+    result = {"status": "ok", "plot_name": name, "origin": "project", "deltas": {}}
+    for kind, label in (("before", "现状图"), ("after", "方案图")):
+        url = src.get(f"{kind}_url") or src.get(f"{kind}_image_url") or saved.get(f"{kind}_url")
+        result[f"{kind}_url"] = result[f"{kind}_image_url"] = url
+        result[f"{kind}_label"] = ("工程" if url else "待提供") + label
+        result[f"{kind}_metrics"] = {}
+    for key, prefix in (("gvi_pct", "gvi"), ("far", "far"), ("vitality_score", "vitality"),
+                        ("pedestrian_width_m", "pedestrian_width")):
+        for kind in ("before", "after"):
+            field = f"{kind}_metrics"
+            param = f"{prefix}_{kind}" + ("_m" if key.endswith("_m") else "")
+            n = metric(src.get(param), (saved.get(field) or {}).get(key))
+            if n is None and key == "gvi_pct" and kind == "before":
+                n = tp.get("gvi_mean")
+            if n is not None:
+                result[field][key] = n
+        if key in result["before_metrics"] and key in result["after_metrics"]:
+            result["deltas"][prefix + "_delta"] = round(result["after_metrics"][key] - result["before_metrics"][key], 2)
+    return result
 
 
 @router.get("/stage10/before-after")
 def get_stage10_before_after(plot_name: str | None = None) -> dict[str, Any]:
     """Return Stage 10 Before/After comparison image URLs and quantitative delta metrics."""
-    payload = _build_before_after_payload(plot_name=plot_name)
-    save_stage_output("10", SK.BEFORE_AFTER, payload)
-    return payload
+    return _build_before_after_payload(plot_name)
 
 
 @router.post("/stage10/before-after")
@@ -642,6 +473,7 @@ def post_stage10_before_after(req: BeforeAfterUpdateRequest) -> dict[str, Any]:
     """Update Stage 10 Before/After comparison configuration and recompute delta metrics."""
     raw = {k: v for k, v in req.model_dump().items() if v is not None}
     payload = _build_before_after_payload(plot_name=req.plot_name, overrides=raw)
+    save_stage_output("10", f"{SK.BEFORE_AFTER}_{payload['plot_name']}", payload)
     save_stage_output("10", SK.BEFORE_AFTER, payload)
     return payload
 
@@ -687,7 +519,7 @@ def _scan_aigc_gallery_and_basemaps() -> tuple[list[dict[str, Any]], list[dict[s
         ("总体语义底稿图 (300DPI)", get_writable_output_dir() / "high_precision" / "总体语义底稿图_Masterplan_Semantic.png", "/output/high_precision/总体语义底稿图_Masterplan_Semantic.png"),
         ("重点地段空间诊断底图", ROOT_DIR / "assets" / "03_spatial_diagnosis.png", "/legacy-assets/03_spatial_diagnosis.png"),
     ]
-    if get_active_project_id() == DEFAULT_PROJECT_ID:
+    if uses_demo_site():
         for label, path, url in candidates:
             if path.exists():
                 base_maps.append({"name": label, "file_path": str(path), "url": url})
@@ -797,6 +629,9 @@ def get_stage15_config() -> dict[str, Any]:
     provider_status = _resolve_image_provider_status(sd_status)
     tp, _ = _resolve_target_plot_and_candidates()
 
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+    layers = get_spatial_engine_v2().ensure_project_initialized(get_active_project_id())["tables"]
     gis_layers = []
     for k, label, weight in [
         ("boundary", "研究范围红线 (Boundary)", 1.0),
@@ -805,13 +640,12 @@ def get_stage15_config() -> dict[str, Any]:
         ("plots", "重点更新地块 (Key Plots)", 1.0),
         ("landuse", "用地性质语义 (Landuse)", 0.65),
     ]:
-        p = resolve_path(str(GIS_FILES.get(k, "")))
         gis_layers.append(
             {
                 "id": k,
                 "label": label,
                 "default_weight": weight,
-                "available": p.exists(),
+                "available": bool(layers.get(k)),
             }
         )
 
@@ -891,76 +725,38 @@ def _synthesize_conditioning_image(
     out_dir = _aigc_folder()[0] / "previews"
     out_dir.mkdir(parents=True, exist_ok=True)
     raw_mode = (mode or "white_model").strip().lower()
-    safe_mode = re.sub(r"[^a-zA-Z0-9_-]", "_", raw_mode)
-    safe_view = re.sub(r"[^a-zA-Z0-9_-]", "_", view_preset or "birdseye_sw")
+    from src.engines.white_model_renderer import render_project_white_model
 
-    eff_scope = (scope or "").strip().lower()
-    if not eff_scope:
-        if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
-            eff_scope = "bbox"
-        elif plot_id is not None or (plot_name and str(plot_name).strip()):
-            eff_scope = "plot"
-        else:
-            eff_scope = "all"
-
-    sig_src = json.dumps(
-        {
-            "p": get_active_project_id(),
-            "s": eff_scope,
-            "pid": str(plot_id or ""),
-            "pn": str(plot_name or ""),
-            "bb": [round(float(x), 6) for x in bbox] if isinstance(bbox, (list, tuple)) and len(bbox) == 4 else None,
-            "ol": bool(draw_selection_outline),
-        },
-        sort_keys=True,
-        ensure_ascii=False,
-    )
-    scope_hash = hashlib.sha1(sig_src.encode("utf-8")).hexdigest()[:8]
-    out_path = out_dir / f"cn_{safe_mode}_{safe_view}_{scope_hash}_{width}x{height}.png"
-
+    project_id = get_active_project_id()
+    # A preview is immutable. Two requests at the same resolution can represent different scene revisions.
+    out_path = out_dir / f"cn_{uuid.uuid4().hex}.png"
     if raw_mode == "landuse":
-        from src.engines.gis_raster import _get_boundary_range, render_landuse_overlay
+        from src.core.spatial_engine_v2 import get_spatial_engine_v2
+        from src.engines.gis_raster import render_landuse_features
 
-        lng_r, lat_r = _get_boundary_range()
-        lu_p = str(resolve_path(str(GIS_FILES["landuse"])))
-        img = render_landuse_overlay(lu_p, width=width, height=height, lng_range=lng_r, lat_range=lat_r)
+        engine = get_spatial_engine_v2()
+        eff_scope = scope or ("bbox" if bbox is not None else "plot" if plot_id is not None or plot_name else "all")
+        scene = engine.get_white_model_scene(project_id=project_id, scope=eff_scope, plot_id=plot_id,
+                                             plot_name=plot_name, bbox=bbox, max_buildings=0)
+        west, south, east, north = scene["focus_bbox"]
+        features = engine.get_layer_geojson("landuse", project_id=project_id).get("features", [])
+        img = render_landuse_features(features, width, height, (west, east), (south, north))
+        if not img.getbbox():
+            raise ValueError("当前选区没有有效用地数据。")
         img.save(out_path, "PNG")
-        return out_path, {
-            "mode": "landuse",
-            "view_preset": safe_view,
-            "width": width,
-            "height": height,
-            "engine": "GIS_Semantic_Segmentation_Overlay",
+        selected = scene.get("selected_plot") or {}
+        meta = {
+            "project_id": project_id, "mode": "landuse", "view_preset": view_preset, "width": width,
+            "height": height, "scope": scene["scope"], "focus_bbox": scene["focus_bbox"],
+            "plot_id": selected.get("plot_id"), "plot_name": selected.get("name"),
+            "selected_plot_name": selected.get("name"), "engine": "GIS_Semantic_Segmentation_Overlay",
         }
-
-    from src.core.spatial_engine_v2 import get_spatial_engine_v2
-    from src.engines.white_model_renderer import render_scene_white_model
-
-    engine = get_spatial_engine_v2()
-    scene = engine.get_white_model_scene(
-        scope=eff_scope,
-        plot_id=plot_id,
-        plot_name=plot_name,
-        bbox=bbox,
-    )
-    meta = render_scene_white_model(
-        scene,
-        out_path,
-        mode=raw_mode,
-        view_preset=safe_view,
-        width=width,
-        height=height,
-        draw_selection_outline=draw_selection_outline,
-    )
-    meta["available_plots"] = [
-        {
-            "plot_id": p["plot_id"],
-            "name": p["name"],
-            "bbox": p["bbox"],
-            "bldg_count": p["bldg_count"],
-        }
-        for p in (scene.get("plots") or [])
-    ]
+    else:
+        meta = render_project_white_model(
+            out_path, project_id=project_id, scope=scope, plot_id=plot_id, plot_name=plot_name, bbox=bbox,
+            mode=raw_mode, view_preset=view_preset, width=width, height=height,
+            draw_selection_outline=draw_selection_outline,
+        )
     return out_path, meta
 
 
@@ -988,12 +784,15 @@ def get_stage15_plan_context(width: int = 1200, height: int = 900) -> dict[str, 
     from src.engines.white_model_renderer import render_scene_white_model
 
     engine = get_spatial_engine_v2()
-    scene = engine.get_white_model_scene(scope="all")
+    project_id = get_active_project_id()
+    try:
+        scene = engine.get_white_model_scene(project_id=project_id, scope="all")
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
     out_dir = _aigc_folder()[0] / "previews"
     out_dir.mkdir(parents=True, exist_ok=True)
-    proj_safe = re.sub(r"[^a-zA-Z0-9_-]", "_", get_active_project_id() or DEFAULT_PROJECT_ID)
-    out_path = out_dir / f"plan_overview_{proj_safe}_{w}x{h}.png"
+    out_path = out_dir / f"plan_overview_{uuid.uuid4().hex}.png"
     meta = render_scene_white_model(
         scene,
         out_path,
@@ -1003,6 +802,8 @@ def get_stage15_plan_context(width: int = 1200, height: int = 900) -> dict[str, 
         height=h,
         draw_selection_outline=False,
     )
+    if project_id != get_active_project_id():
+        raise HTTPException(409, "工程已切换，请重新加载底图。")
     plan_bbox = meta["render_bbox"]
     lon0, lat0, lon1, lat1 = (float(plan_bbox[0]), float(plan_bbox[1]), float(plan_bbox[2]), float(plan_bbox[3]))
     lon_span = max(lon1 - lon0, 1e-6)
@@ -1051,6 +852,9 @@ def get_stage15_plan_context(width: int = 1200, height: int = 900) -> dict[str, 
 @router.post("/stage15/depth-preview")
 def post_stage15_depth_preview(req: Stage15DepthPreviewRequest) -> dict[str, Any]:
     """Generate DuckDB architectural 3D white-model / 2D plan white-model / lineart preview image."""
+    pid = get_active_project_id()
+    if req.project_id is not None and req.project_id != pid:
+        raise HTTPException(409, "工程已切换，请重新选择白模。")
     eff_mode = (req.control_mode or req.mode or "white_model").strip().lower()
     if eff_mode == "normal":
         eff_mode = "white_model"
@@ -1068,13 +872,20 @@ def post_stage15_depth_preview(req: Stage15DepthPreviewRequest) -> dict[str, Any
             bbox=req.bbox,
             draw_selection_outline=req.draw_selection_outline,
         )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     except Exception as exc:
         logger.warning("Stage 15 white-model preview failed: %s", exc)
         raise HTTPException(status_code=500, detail=f"白模底图渲染失败：{exc}") from exc
 
+    if get_active_project_id() != pid or meta["project_id"] != pid:
+        raise HTTPException(409, "工程已切换，请重新选择白模。")
     rel_url = f"{_aigc_folder()[1]}/previews/{out_path.name}"
     return {
         "status": "ok",
+        "project_id": pid,
+        "plot_id": meta["plot_id"], "plot_name": meta["plot_name"],
+        "control_mode": meta["mode"], "view_preset": meta["view_preset"],
         "image_url": rel_url,
         "preview_url": rel_url,
         "file_path": str(out_path),
@@ -1096,16 +907,13 @@ def post_stage15_depth_preview(req: Stage15DepthPreviewRequest) -> dict[str, Any
 def post_stage15_polish_prompt(req: Stage15PolishPromptRequest) -> dict[str, Any]:
     """Polish user planning description into bilingual architectural prompt + negative prompt."""
     tp, _ = _resolve_target_plot_and_candidates()
-    tp_name = req.target_plot_name or tp.get("name", "长春水产大市场")
-    site_city = get_site_city() or "长春市"
-    site_name = get_site_name() or "伪满皇宫周边街区"
+    tp_name = req.target_plot_name or tp.get("name", get_default_plot_name())
+    site_city = get_site_city() or ""
+    site_name = get_site_name() or "当前基地"
 
     raw_desc = (req.description or req.scene_description or req.raw_prompt or "").strip()
     if not raw_desc:
-        raw_desc = (
-            f"{site_city}{site_name}靶向地块【{tp_name}】城市微更新，保留大跨度工业桁架与红砖立面肌理，"
-            f"植入新中式文旅客厅、首层活力便民市集与滨水海绵生态慢行绿道。"
-        )
+        raw_desc = f"{site_city}{site_name}【{tp_name}】城市更新，保持原有红线边界、道路走向和真实空间尺度。"
 
     requested_styles = [req.style_preset] if req.style_preset else list(req.strategy_styles or [])
     matched_styles = [
@@ -1181,9 +989,10 @@ def post_stage15_polish_prompt(req: Stage15PolishPromptRequest) -> dict[str, Any
 @router.post("/stage15/render")
 def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
     """Submit an async job via JobManager calling cloud Gemini/UrbanDraw or local SD WebUI (no offline fallback)."""
-    tp, _ = _resolve_target_plot_and_candidates()
-    if req.target_plot_name:
-        tp = {**tp, "name": req.target_plot_name}
+    submitted_pid = get_active_project_id()
+    if req.project_id is not None and req.project_id != submitted_pid:
+        raise HTTPException(409, "工程已切换，请重新选择白模。")
+    tp, _ = resolve_project_plot(req.target_plot_name, req.base_plot_id)
 
     explicit_provider = (req.provider or "auto").strip().lower()
     if explicit_provider == "offline":
@@ -1239,7 +1048,7 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
     aigc_dir, url_prefix = _aigc_folder()
     aigc_dir.mkdir(parents=True, exist_ok=True)
     seed_val = req.seed if req.seed >= 0 else int(time.time() * 1000) % 1000000
-    filename = f"aigc_{seed_val}_{int(time.time())}.png"
+    filename = f"aigc_{seed_val}_{uuid.uuid4().hex[:16]}.png"
     output_path = aigc_dir / filename
     image_url = f"{url_prefix}/{filename}"
 
@@ -1273,6 +1082,10 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
             pass
 
     def _aigc_worker(ctx: JobContext) -> dict[str, Any]:
+        with bind_project(submitted_pid):
+            return _render_in_project(ctx)
+
+    def _render_in_project(ctx: JobContext) -> dict[str, Any]:
         ctx.update(progress=15, message="正在准备地块空间底图与规划控制约束...", log="加载靶向地块边界与建筑白模")
         sd_status = _check_sd_webui_status()
         prompt_text = req.prompt or f"{tp.get('name')} {eff_style} 城市更新建筑效果图，温暖光影，写实摄影"
@@ -1286,6 +1099,20 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
             requested_provider == "sd_webui"
             or (requested_provider == "auto" and not use_gemini and sd_status["online"])
         )
+
+        # GIS always regenerates from this submission. A stale preview or extra reference
+        # is never an acceptable substitute, including when ControlNet preprocessing fails.
+        gis_ref = None
+        if not req.refine_source_path and req.generation_mode not in ("photo_guided", "text_only"):
+            scope = req.base_scope or ("bbox" if req.base_bbox is not None else "plot"
+                                       if req.base_plot_id is not None or req.target_plot_name else "all")
+            gis_ref, selection = _synthesize_conditioning_image(
+                eff_cn, req.view_preset, req.target_plot_name if scope == "plot" else None, req.width,
+                req.height, scope=scope, plot_id=req.base_plot_id if scope == "plot" else None,
+                bbox=req.base_bbox if scope == "bbox" else None,
+            )
+            if selection.get("project_id") != submitted_pid or not gis_ref.is_file():
+                raise ValueError("白模生成失败或工程已切换，已停止生图。")
 
         if use_gemini:
             eff_gemini_model = resolve_gemini_image_model(
@@ -1320,22 +1147,11 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
                 for extra_p in req.reference_image_paths:
                     _push_ref(extra_p)
                 if not ref_img_paths:
-                    gen_mode = "text_only"
+                    raise ValueError("参考图已失效，已停止生图。")
             elif gen_mode != "text_only":
-                if req.base_image_path and Path(req.base_image_path).exists():
-                    _push_ref(req.base_image_path)
-                else:
-                    cn_mode = "white_model" if eff_cn == "normal" else eff_cn
-                    gis_ref, _ = _synthesize_conditioning_image(
-                        cn_mode,
-                        req.view_preset or "birdseye_sw",
-                        tp.get("name"),
-                        req.width,
-                        req.height,
-                        scope=req.base_scope,
-                        bbox=req.base_bbox,
-                    )
-                    _push_ref(gis_ref)
+                _push_ref(gis_ref)
+                if not ref_img_paths:
+                    raise ValueError("当前白模不可用，已停止生图。")
                 for extra_p in req.reference_image_paths:
                     _push_ref(extra_p)
 
@@ -1427,28 +1243,17 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
                         cn_mod = "canny" if eff_cn == "canny" else "depth"
                         pipe.add_controlnet(cond_img.convert("RGB"), module=cn_mod, model=f"control_v11p_sd15_{cn_mod}", weight=req.controlnet_weight)
                 elif req.generation_mode != "text_only":
-                    cn_mode = "white_model" if eff_cn == "normal" else eff_cn
-                    first_ref = next((Path(p) for p in req.reference_image_paths if p and Path(p).exists()), None)
-                    cond_path = (
-                        Path(req.base_image_path)
-                        if req.base_image_path and Path(req.base_image_path).exists()
-                        else first_ref
-                        if first_ref is not None
-                        else _synthesize_conditioning_image(
-                            cn_mode,
-                            req.view_preset or "birdseye_sw",
-                            tp.get("name"),
-                            req.width,
-                            req.height,
-                            scope=req.base_scope,
-                            bbox=req.base_bbox,
-                        )[0]
-                    )
+                    cond_path = gis_ref
+                    if req.generation_mode == "photo_guided":
+                        cond_path = next((Path(path) for path in [req.base_image_path, *req.reference_image_paths]
+                                          if path and Path(path).is_file()), None)
+                    if not cond_path:
+                        raise ValueError("当前底图不可用，已停止生图。")
                     with Image.open(cond_path) as cond_img:
                         cn_mod = "canny" if eff_cn == "canny" else "depth"
                         pipe.add_controlnet(cond_img.convert("RGB"), module=cn_mod, model=f"control_v11p_sd15_{cn_mod}", weight=req.controlnet_weight)
             except Exception as cn_exc:
-                ctx.log(f"ControlNet 预处理跳过，继续基础生图: {cn_exc}")
+                raise ValueError(f"ControlNet 底图预处理失败，已停止生图：{cn_exc}") from cn_exc
             sd_res = pipe.run()
             if not sd_res.images:
                 raise RuntimeError("本地 SD WebUI 未返回有效图像。")

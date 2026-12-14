@@ -706,6 +706,8 @@ class GeminiImageEngine:
         enable_search_grounding: bool = False,
         layer_count: int | None = None,
         preserve_alpha: bool = False,
+        idempotency_key: str | None = None,
+        on_received: Callable[[str, list[bytes], str], None] | None = None,
     ) -> GeminiImageResult:
         """Generate, edit, inpaint, upscale, segment, decompose, or synthesize SVG via Interactions API."""
         if not self.api_key:
@@ -946,7 +948,7 @@ class GeminiImageEngine:
             "x-goog-api-key": self.api_key,
             "Content-Type": "application/json",
             "Api-Revision": API_REVISION_HEADER,
-            "Idempotency-Key": f"desk_{uuid.uuid4().hex}",
+            "Idempotency-Key": idempotency_key or f"desk_{uuid.uuid4().hex}",
         }
 
         t0 = time.perf_counter()
@@ -1001,6 +1003,12 @@ class GeminiImageEngine:
             raise GeminiImageError("Gemini 接口返回了非 JSON 响应，请检查自定义 Base URL 是否正确。", code="bad_json") from exc
 
         raw_images, svg_content, notes, search_html, citations = _extract_outputs_from_response(resp_json)
+
+        # Checkpoint the actual provider bytes before expensive 4K/8K decoding.
+        # Match the primary/layers ordering returned below; never repeat the POST.
+        if on_received is not None and raw_images:
+            ordered = raw_images if norm_studio_mode == "layer_decompose" else raw_images[-1:] + raw_images[:-1]
+            on_received(str(resp_json.get("id") or ""), ordered, svg_content)
 
         decoded_images: list[Image.Image] = []
         any_alpha = False

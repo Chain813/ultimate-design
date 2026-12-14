@@ -14,7 +14,10 @@ Provides:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timezone
+import hashlib
+from io import BytesIO
 import json
 import logging
 import math
@@ -163,7 +166,10 @@ def _load_sessions_unlocked() -> list[dict[str, Any]]:
 def _save_sessions_unlocked(sessions: list[dict[str, Any]]) -> None:
     sf = _sessions_file()
     sf.parent.mkdir(parents=True, exist_ok=True)
+    # Never evict a running request from the journal when creating another canvas.
     bounded = sessions[:_MAX_PERSISTED_SESSIONS]
+    bounded.extend(s for s in sessions[_MAX_PERSISTED_SESSIONS:]
+                   if any(isinstance(t, dict) and t.get("status") == "pending" for t in s.get("turns", [])))
     tmp = sf.with_suffix(f".json.{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_text(json.dumps(bounded, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, sf)
@@ -212,6 +218,219 @@ def _ensure_session_and_append_turn(
         return target
 
 
+def _record_turn(session_id: str, turn: dict[str, Any]) -> None:
+    """Update the original journal entry without ever resurrecting a deleted session."""
+    with _SESSIONS_LOCK:
+        sessions = _load_sessions_unlocked()
+        for sess in sessions:
+            if sess.get("id") == session_id:
+                for idx, old in enumerate(sess["turns"]):
+                    if isinstance(old, dict) and old.get("id") == turn["id"]:
+                        sess["turns"][idx] = turn
+                        sess["updated_at"] = _utc_now_iso()
+                        _save_sessions_unlocked(sessions)
+                        return
+        raise RuntimeError("任务记录已不存在，已停止处理。")
+
+
+def _save_bytes(path: Path, data: bytes) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _save_image_outputs(primary: Path, originals: list[bytes], svg: str) -> None:
+    """Publish the primary last. Retain unmodified provider bytes for original downloads."""
+    from PIL import Image
+
+    if svg:
+        _save_bytes(primary.with_suffix(".svg"), svg.encode("utf-8"))
+    for i in reversed(range(len(originals))):
+        dest = primary if i == 0 else primary.with_name(f"{primary.stem}_layer{i}.png")
+        data = originals[i]
+        with Image.open(BytesIO(data)) as im:
+            if im.format == "PNG":
+                im.verify()
+                _save_bytes(dest, data)
+            else:
+                # Keep PNG working files for stage handoffs; never relabel JPEG as PNG.
+                ext = {"JPEG": ".jpg", "WEBP": ".webp"}.get(im.format or "")
+                if ext:
+                    _save_bytes(dest.with_suffix(ext), data)
+                buf = BytesIO()
+                im.save(buf, format="PNG")
+                _save_bytes(dest, buf.getvalue())
+
+
+def _original_url(path: Path) -> str:
+    for ext in (".jpg", ".webp"):
+        other = path.with_suffix(ext)
+        if other.is_file() and not other.is_symlink():
+            return _to_output_url(other)
+    return _to_output_url(path)
+
+
+def _image_fields(primary: Path, count: int) -> dict[str, Any]:
+    layers = [primary, *(primary.with_name(f"{primary.stem}_layer{i}.png") for i in range(1, count))]
+    if len(layers) == 1:
+        layers = []
+    svg = primary.with_suffix(".svg")
+    return {
+        "image_url": _to_output_url(primary),
+        "image_path": str(primary),
+        "original_url": _original_url(primary),
+        "layer_urls": [_to_output_url(p) for p in layers],
+        "layer_original_urls": [_original_url(p) for p in layers],
+        "layer_paths": [str(p) for p in layers],
+        "svg_url": _to_output_url(svg) if svg.is_file() else "",
+        "svg_path": str(svg) if svg.is_file() else "",
+    }
+
+
+def _recover_local_output(turn: dict[str, Any]) -> bool:
+    """Only trust complete local artifacts in this run's output directory."""
+    from PIL import Image
+
+    run_id = str(turn.get("id") or "")
+    if not _SESSION_ID_RE.fullmatch(run_id):
+        return False
+    root = _studio_root() / "outputs"
+    try:
+        if turn.get("kind") == "video":
+            path = root / f"{run_id}.mp4"
+            if not path.is_file() or path.is_symlink():
+                return False
+            with path.open("rb") as fh:
+                if fh.read(12)[4:8] != b"ftyp":
+                    return False
+            turn.update(video_url=_to_output_url(path), video_path=str(path), file_size_bytes=path.stat().st_size)
+        else:
+            primary = root / f"{run_id}.png"
+            if not primary.is_file() or primary.is_symlink():
+                return False
+            count = int(turn.get("output_count") or 1)
+            if not 1 <= count <= 64:
+                return False
+            fields = _image_fields(primary, count)
+            if turn.get("has_svg") and not fields["svg_path"]:
+                return False
+            for idx, path in enumerate(fields["layer_paths"] or [str(primary)]):
+                if Path(path).is_symlink():
+                    return False
+                with Image.open(path) as im:
+                    if im.format != "PNG":
+                        return False
+                    if idx == 0:
+                        fields.update(width=im.width, height=im.height,
+                                      has_alpha=im.mode in ("RGBA", "LA") or "transparency" in im.info)
+                    im.verify()
+            turn.update(fields)
+    except (OSError, ValueError, SyntaxError, TypeError, Image.DecompressionBombError):
+        return False
+    turn.pop("status", None)
+    turn["notes"] = "已恢复本地保存的原始结果，未重新生成。"
+    return True
+
+
+def _interrupt(turn: dict[str, Any]) -> None:
+    if _recover_local_output(turn):
+        return
+    turn["status"] = "interrupted"
+    if turn.get("kind") == "video" and turn.get("video_uri"):
+        turn["notes"] = "视频下载中断。可继续获取原文件，不会重新生成。"
+    else:
+        turn["notes"] = "未收到可恢复的完整结果，未自动重发。原请求可能已计费，请先核对明细。"
+
+
+def _mark_interrupted_turns(sessions: list[dict[str, Any]]) -> bool:
+    """A renderer reload can rejoin a live sidecar job; a restarted sidecar cannot."""
+    changed = False
+    for sess in sessions:
+        for turn in sess.get("turns") or []:
+            if not isinstance(turn, dict) or turn.get("status") != "pending":
+                continue
+            job = get_job_manager().get_job(turn.get("job_id", ""))
+            if job and job["status"] in ("queued", "running"):
+                continue
+            _interrupt(turn)
+            changed = True
+    return changed
+
+
+def _queue_turn(
+    session_id: str | None,
+    turn: dict[str, Any],
+    output: Path,
+    name: str,
+    generate: Callable[..., dict[str, Any]],
+    *,
+    translate: bool = False,
+    resume: bool = False,
+) -> dict[str, Any]:
+    """Publish the job ID and request ID before allowing any billable network call."""
+    sid = session_id or f"nb_{uuid.uuid4().hex[:10]}"
+    registered = False
+
+    def checkpoint(**fields: Any) -> None:
+        turn.update(fields)
+        _record_turn(sid, turn)
+
+    def worker(ctx: JobContext) -> dict[str, Any]:
+        # submit_job starts a worker immediately. Wait for the durable journal write.
+        with _SESSIONS_LOCK:
+            if not registered:
+                raise RuntimeError("无法写入任务记录，未发起生成。")
+        try:
+            ctx.check_cancelled()
+            prompt = turn["prompt"]
+            if translate and prompt:
+                ctx.update(progress=12, message="正在翻译提示词…")
+                tr = translate_prompt_to_english(prompt, media_type=turn["kind"])
+                prompt = tr["english"]
+                checkpoint(was_translated=bool(tr["translated"]), translated_prompt=prompt if tr["translated"] else "")
+            ctx.check_cancelled()
+            result = generate(ctx, prompt, checkpoint)
+            ctx.begin_commit()
+            turn.pop("status", None)
+            checkpoint(**result)
+            ctx.update(progress=100, message="已恢复原文件" if resume else "生成完成", output_path=str(output))
+            return {"status": "ok", "session_id": sid, "turn": turn}
+        except Exception as exc:
+            if not resume and getattr(exc, "status_code", None) in (400, 401, 402, 403, 422, 429):
+                turn.update(status="failed", notes="生成请求未通过，未自动重发。")
+            else:
+                _interrupt(turn)
+            _record_turn(sid, turn)
+            raise
+
+    with _SESSIONS_LOCK:
+        if not resume:
+            for sess in _load_sessions_unlocked():
+                if any(isinstance(t, dict) and t.get("request_id") == turn["request_id"] for t in sess.get("turns", [])):
+                    raise HTTPException(status_code=409, detail="该请求已提交，请查看画室记录，未重复生成。")
+        job = get_job_manager().submit_job(
+            name=name, category="nano_banana_video" if turn["kind"] == "video" else "nano_banana", fn=worker
+        )
+        turn.update(status="pending", job_id=job["job_id"])
+        if resume:
+            _record_turn(sid, turn)
+        else:
+            _ensure_session_and_append_turn(sid, turn, default_title=turn["prompt"] or name)
+        registered = True
+    return {
+        "status": "accepted", "job_id": job["job_id"], "session_id": sid,
+        "cost_estimate": turn.get("cost_estimate"), "output_path": str(output),
+    }
+
+
+def _provider_id(base_url: str) -> str:
+    # A configured root can contain a private path. Never persist it or a credential.
+    return hashlib.sha256(normalize_gemini_root_url(base_url).encode("utf-8")).hexdigest()
+
+
 # ═══════════════════════════════════════════════════════════════════
 # Request Schemas
 # ═══════════════════════════════════════════════════════════════════
@@ -231,6 +450,8 @@ class RenameSessionRequest(BaseModel):
 
 
 class CaptureSiteBaseRequest(BaseModel):
+    project_id: str | None = None
+    plot_id: str | int | None = None
     view_preset: str = Field(default="birdseye_sw")
     control_mode: str = Field(default="white_model")
     scope: str | None = Field(default=None)
@@ -241,6 +462,7 @@ class CaptureSiteBaseRequest(BaseModel):
 
 
 class GenerateImageRequest(BaseModel):
+    request_id: str = Field(default_factory=lambda: uuid.uuid4().hex, pattern=r"^[a-f0-9]{32}$")
     session_id: str | None = None
     prompt: str = Field(default="", max_length=8000)
     model: str = Field(default=STUDIO_DEFAULT_IMAGE_MODEL)
@@ -258,6 +480,7 @@ class GenerateImageRequest(BaseModel):
 
 
 class GenerateVideoRequest(BaseModel):
+    request_id: str = Field(default_factory=lambda: uuid.uuid4().hex, pattern=r"^[a-f0-9]{32}$")
     session_id: str | None = None
     prompt: str = Field(..., min_length=1, max_length=8000)
     mode: str = Field(default="text_to_video")
@@ -371,6 +594,8 @@ def post_translate_prompt(req: TranslatePromptRequest) -> dict[str, Any]:
 def get_sessions() -> dict[str, Any]:
     with _SESSIONS_LOCK:
         sessions = _load_sessions_unlocked()
+        if _mark_interrupted_turns(sessions):
+            _save_sessions_unlocked(sessions)
     return {"status": "ok", "sessions": sessions}
 
 
@@ -411,6 +636,10 @@ def delete_session(session_id: str) -> dict[str, Any]:
     sid = _validate_session_id(session_id)
     with _SESSIONS_LOCK:
         sessions = _load_sessions_unlocked()
+        _mark_interrupted_turns(sessions)
+        if any(isinstance(t, dict) and t.get("status") == "pending"
+               for s in sessions if s["id"] == sid for t in s.get("turns", [])):
+            raise HTTPException(status_code=409, detail="当前画布仍有任务运行，请等待完成后再删除。")
         kept = [s for s in sessions if s.get("id") != sid]
         if len(kept) == len(sessions):
             raise HTTPException(status_code=404, detail="会话不存在")
@@ -489,54 +718,35 @@ def upload_studio_media(file: UploadFile = File(...)) -> dict[str, Any]:
 @router.post("/capture-site-base")
 def capture_site_base(req: CaptureSiteBaseRequest) -> dict[str, Any]:
     """Render active project's DuckDB GIS 3D white-model / 2D plan / lineart into Nano Banana uploads."""
-    from PIL import Image
-    from src.core.spatial_engine_v2 import get_spatial_engine_v2
-    from src.engines.white_model_renderer import PRESET_VIEWS, render_scene_white_model
+    from src.core.runtime_adapter import get_active_project_id
+    from src.engines.white_model_renderer import render_project_white_model
 
-    preset = req.view_preset if req.view_preset in PRESET_VIEWS else "birdseye_sw"
-    raw_mode = (req.control_mode or "white_model").strip().lower()
-    if raw_mode == "canny":
-        ctrl_mode = "canny"
-    elif raw_mode in ("plan", "plan_white", "2d"):
-        ctrl_mode = "plan_white"
-    else:
-        ctrl_mode = "white_model"
-    dest_dir = _studio_root() / "uploads"
-    dest_path = dest_dir / f"site_{preset}_{ctrl_mode}_{int(time.time())}.png"
-
+    project_id = get_active_project_id()
+    if req.project_id is not None and req.project_id != project_id:
+        raise HTTPException(409, "工程已切换，请重新选择白模。")
+    dest_path = _studio_root() / "uploads" / f"site_{uuid.uuid4().hex}.png"
     try:
-        engine = get_spatial_engine_v2()
-        scene = engine.get_white_model_scene(
-            scope=req.scope or ("bbox" if req.bbox else ("plot" if req.plot_name else "all")),
-            plot_name=req.plot_name,
-            bbox=req.bbox,
+        meta = render_project_white_model(
+            dest_path, project_id=project_id, scope=req.scope, plot_id=req.plot_id,
+            plot_name=req.plot_name, bbox=req.bbox, mode=req.control_mode.strip().lower(),
+            view_preset=req.view_preset, width=req.width, height=req.height,
         )
-        render_scene_white_model(
-            scene,
-            dest_path,
-            mode=ctrl_mode,
-            view_preset=preset,
-            width=req.width,
-            height=req.height,
-            draw_selection_outline=False,
-        )
-        with Image.open(dest_path) as rendered:
-            out_w, out_h = rendered.size
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     except Exception as exc:
         logger.warning("GIS white-model snapshot failed: %s", exc)
         raise HTTPException(status_code=500, detail=f"基地三维白模渲染失败：{exc}") from exc
-
+    if get_active_project_id() != project_id:
+        raise HTTPException(409, "工程已切换，请重新选择白模。")
     return {
-        "status": "ok",
-        "kind": "image",
-        "filename": dest_path.name,
-        "path": str(dest_path),
-        "url": _to_output_url(dest_path),
-        "width": out_w,
-        "height": out_h,
-        "has_alpha": False,
-        "view_preset": preset,
-        "control_mode": ctrl_mode,
+        "status": "ok", "kind": "image", "filename": dest_path.name,
+        "path": str(dest_path), "url": _to_output_url(dest_path),
+        "width": req.width, "height": req.height, "has_alpha": False,
+        "project_id": project_id, "scope": meta["scope"],
+        "plot_id": meta["plot_id"], "plot_name": meta["plot_name"],
+        "focus_bbox": meta["focus_bbox"], "bbox": meta["render_bbox"],
+        "view_preset": meta["view_preset"], "control_mode": meta["mode"],
+        "bldg_count": meta["buildings_count"], "focused_bldg_count": meta["focused_buildings_count"],
     }
 
 
@@ -621,20 +831,19 @@ def post_generate_image(req: GenerateImageRequest) -> dict[str, Any]:
     run_id = f"nb_{int(time.time())}_{uuid.uuid4().hex[:8]}"
     primary_out = out_dir / f"{run_id}.png"
 
-    def _worker(ctx: JobContext) -> dict[str, Any]:
-        ctx.check_cancelled()
-        ctx.update(progress=10, message=f"准备调用 {spec['short_label']}…")
+    turn = {
+        "id": run_id, "request_id": req.request_id, "kind": "image", "mode": mode,
+        "model": model_id, "model_label": spec["short_label"], "prompt": req.prompt.strip(),
+        "reference_urls": [_to_output_url(p) for p in ref_files], "reference_paths": [str(p) for p in ref_files],
+        "image_size": img_size, "aspect_ratio": req.aspect_ratio,
+        "cost_estimate": cost_est, "created_at": _utc_now_iso(),
+    }
 
-        raw_prompt = req.prompt.strip()
-        sent_prompt = raw_prompt
-        was_translated = False
-        if req.auto_translate_en and raw_prompt and mode != "upscale":
-            ctx.update(progress=18, message="正在实时翻译提示词为英文…")
-            tr = translate_prompt_to_english(raw_prompt, media_type="image")
-            sent_prompt = tr["english"]
-            was_translated = bool(tr["translated"])
+    def generate(ctx: JobContext, sent_prompt: str, checkpoint: Callable[..., None]) -> dict[str, Any]:
+        def on_received(interaction_id: str, originals: list[bytes], svg: str) -> None:
+            checkpoint(interaction_id=interaction_id, output_count=len(originals), has_svg=bool(svg))
+            _save_image_outputs(primary_out, originals, svg)
 
-        ctx.check_cancelled()
         ctx.update(progress=32, message=f"正在生成 {img_size} 图像…")
         engine = GeminiImageEngine(api_key=api_key, base_url=base_url, model=model_id)
         res = engine.generate(
@@ -653,83 +862,32 @@ def post_generate_image(req: GenerateImageRequest) -> dict[str, Any]:
             enable_search_grounding=req.enable_search_grounding,
             layer_count=req.layer_count,
             preserve_alpha=(
-                mode in ("transparent", "segment", "layer_decompose")
-                or req.background == "transparent"
+                mode in ("transparent", "segment", "layer_decompose") or req.background == "transparent"
             ),
+            idempotency_key=f"desk_{req.request_id}",
+            on_received=on_received,
         )
-
-        ctx.check_cancelled()
-        ctx.begin_commit()
-        ctx.update(progress=88, message="正在保存画室成果…")
-
-        res.image.save(primary_out, format="PNG")
-        layer_paths: list[str] = []
-        layer_urls: list[str] = []
-        if res.extra_images:
-            layer_paths.append(str(primary_out))
-            layer_urls.append(_to_output_url(primary_out))
-            for idx, layer_im in enumerate(res.extra_images, start=1):
-                lp = out_dir / f"{run_id}_layer{idx}.png"
-                layer_im.save(lp, format="PNG")
-                layer_paths.append(str(lp))
-                layer_urls.append(_to_output_url(lp))
-
-        svg_path_str = ""
-        svg_url_str = ""
-        if res.svg_content:
-            svg_p = out_dir / f"{run_id}.svg"
-            svg_p.write_text(res.svg_content, encoding="utf-8")
-            svg_path_str = str(svg_p)
-            svg_url_str = _to_output_url(svg_p)
-
-        turn = {
-            "id": run_id,
-            "kind": "image",
-            "mode": mode,
-            "model": res.model,
-            "model_label": spec["short_label"],
-            "prompt": raw_prompt,
-            "translated_prompt": sent_prompt if was_translated else "",
-            "was_translated": was_translated,
-            "reference_urls": [_to_output_url(p) for p in ref_files],
-            "reference_paths": [str(p) for p in ref_files],
-            "image_url": _to_output_url(primary_out),
-            "image_path": str(primary_out),
-            "width": res.image.width,
-            "height": res.image.height,
-            "has_alpha": res.has_alpha,
-            "aspect_ratio": res.aspect_ratio,
-            "image_size": res.image_size,
-            "svg_url": svg_url_str,
-            "svg_path": svg_path_str,
-            "layer_urls": layer_urls,
-            "layer_paths": layer_paths,
-            "interaction_id": res.interaction_id,
-            "latency_ms": res.latency_ms,
-            "notes": res.notes,
-            "cost_estimate": res.metadata.get("cost_estimate") or cost_est,
-            "charged_yuan": res.metadata.get("charged_yuan", ""),
-            "balance_yuan": res.metadata.get("balance_yuan", ""),
-            "search_suggestions_html": res.search_suggestions_html,
-            "citations": res.citations,
-            "created_at": _utc_now_iso(),
+        # SVG-only results may have a synthesized preview rather than encoded raster bytes.
+        if not primary_out.exists():
+            fallback = []
+            for im in [res.image, *res.extra_images]:
+                buf = BytesIO()
+                im.save(buf, format="PNG")
+                fallback.append(buf.getvalue())
+            _save_image_outputs(primary_out, fallback, res.svg_content)
+        return {
+            **_image_fields(primary_out, 1 + len(res.extra_images)),
+            "model": res.model, "width": res.image.width, "height": res.image.height, "has_alpha": res.has_alpha,
+            "aspect_ratio": res.aspect_ratio, "image_size": res.image_size, "interaction_id": res.interaction_id,
+            "latency_ms": res.latency_ms, "notes": res.notes, "cost_estimate": res.metadata.get("cost_estimate") or cost_est,
+            "charged_yuan": res.metadata.get("charged_yuan", ""), "balance_yuan": res.metadata.get("balance_yuan", ""),
+            "search_suggestions_html": res.search_suggestions_html, "citations": res.citations,
         }
-        title_seed = raw_prompt or (f"{mode} {img_size}")
-        session = _ensure_session_and_append_turn(req.session_id, turn, default_title=title_seed)
-        ctx.update(progress=100, message="生成完成", output_path=str(primary_out))
-        return {"status": "ok", "session_id": session["id"], "turn": turn}
 
-    job = get_job_manager().submit_job(
-        name=f"Nano Banana · {mode} ({img_size})",
-        category="nano_banana",
-        fn=_worker,
+    return _queue_turn(
+        req.session_id, turn, primary_out, f"Nano Banana · {mode} ({img_size})", generate,
+        translate=req.auto_translate_en and mode != "upscale",
     )
-    return {
-        "status": "accepted",
-        "job_id": job.get("job_id") or job.get("id"),
-        "cost_estimate": cost_est,
-        "output_path": str(primary_out),
-    }
 
 
 @router.post("/generate-video")
@@ -773,18 +931,15 @@ def post_generate_video(req: GenerateVideoRequest) -> dict[str, Any]:
     run_id = f"omni_{int(time.time())}_{uuid.uuid4().hex[:8]}"
     video_out = out_dir / f"{run_id}.mp4"
 
-    def _worker(ctx: JobContext) -> dict[str, Any]:
-        ctx.check_cancelled()
-        raw_prompt = req.prompt.strip()
-        sent_prompt = raw_prompt
-        was_translated = False
-        if req.auto_translate_en and raw_prompt:
-            ctx.update(progress=12, message="正在实时翻译提示词为英文…")
-            tr = translate_prompt_to_english(raw_prompt, media_type="video")
-            sent_prompt = tr["english"]
-            was_translated = bool(tr["translated"])
+    turn = {
+        "id": run_id, "request_id": req.request_id, "kind": "video", "mode": mode,
+        "model": OMNI_VIDEO_MODEL, "model_label": "Omni 1.2 Flash", "prompt": req.prompt.strip(),
+        "reference_urls": [_to_output_url(p) for p in ref_files], "reference_paths": [str(p) for p in ref_files],
+        "resolution": res, "duration_sec": req.duration_sec, "aspect_ratio": aspect,
+        "cost_estimate": cost_est, "created_at": _utc_now_iso(), "provider_id": _provider_id(base_url),
+    }
 
-        ctx.check_cancelled()
+    def generate(ctx: JobContext, sent_prompt: str, checkpoint: Callable[..., None]) -> dict[str, Any]:
         engine = GeminiVideoEngine(api_key=api_key, base_url=base_url, model=OMNI_VIDEO_MODEL)
         result = engine.generate(
             sent_prompt,
@@ -799,51 +954,61 @@ def post_generate_video(req: GenerateVideoRequest) -> dict[str, Any]:
             previous_interaction_id=req.previous_interaction_id if mode in ("edit", "extend") else None,
             on_progress=lambda p, msg: ctx.update(progress=p, message=msg),
             check_cancelled=ctx.check_cancelled,
+            idempotency_key=f"omni_{req.request_id}",
+            on_file_ready=lambda iid, uri: checkpoint(interaction_id=iid, video_uri=uri),
         )
-
-        ctx.check_cancelled()
-        ctx.begin_commit()
-        turn = {
-            "id": run_id,
-            "kind": "video",
-            "mode": mode,
-            "model": result.model,
-            "model_label": "Omni 1.2 Flash",
-            "prompt": raw_prompt,
-            "translated_prompt": sent_prompt if was_translated else "",
-            "was_translated": was_translated,
-            "reference_urls": [_to_output_url(p) for p in ref_files],
-            "reference_paths": [str(p) for p in ref_files],
-            "video_url": _to_output_url(video_out),
-            "video_path": str(video_out),
-            "video_uri": result.video_uri,
-            "resolution": result.resolution,
-            "aspect_ratio": result.aspect_ratio,
-            "duration_sec": result.duration_sec,
-            "file_size_bytes": result.file_size_bytes,
-            "interaction_id": result.interaction_id,
-            "latency_ms": result.latency_ms,
-            "notes": result.notes,
+        return {
+            "model": result.model, "video_url": _to_output_url(video_out), "video_path": str(video_out),
+            "video_uri": turn.get("video_uri", ""), "resolution": result.resolution,
+            "aspect_ratio": result.aspect_ratio, "duration_sec": result.duration_sec,
+            "file_size_bytes": result.file_size_bytes, "interaction_id": result.interaction_id,
+            "latency_ms": result.latency_ms, "notes": result.notes,
             "cost_estimate": result.metadata.get("cost_estimate") or cost_est,
-            "charged_yuan": result.metadata.get("charged_yuan", ""),
-            "balance_yuan": result.metadata.get("balance_yuan", ""),
-            "created_at": _utc_now_iso(),
+            "charged_yuan": result.metadata.get("charged_yuan", ""), "balance_yuan": result.metadata.get("balance_yuan", ""),
         }
-        session = _ensure_session_and_append_turn(req.session_id, turn, default_title=raw_prompt)
-        ctx.update(progress=100, message="视频生成完成", output_path=str(video_out))
-        return {"status": "ok", "session_id": session["id"], "turn": turn}
 
-    job = get_job_manager().submit_job(
-        name=f"Omni 视频 · {res} {req.duration_sec}s",
-        category="nano_banana_video",
-        fn=_worker,
+    return _queue_turn(
+        req.session_id, turn, video_out, f"Omni 视频 · {res} {req.duration_sec}s", generate,
+        translate=req.auto_translate_en,
     )
-    return {
-        "status": "accepted",
-        "job_id": job.get("job_id") or job.get("id"),
-        "cost_estimate": cost_est,
-        "output_path": str(video_out),
-    }
+
+
+@router.post("/sessions/{session_id}/turns/{turn_id}/recover")
+def recover_video(session_id: str, turn_id: str) -> dict[str, Any]:
+    """Reattach a known file by GET only. No prompt replay, translation, or generation."""
+    sid, tid = _validate_session_id(session_id), _validate_session_id(turn_id)
+    with _SESSIONS_LOCK:
+        turn = next(
+            (t for s in _load_sessions_unlocked() if s["id"] == sid
+             for t in s.get("turns", []) if isinstance(t, dict) and t.get("id") == tid),
+            None,
+        )
+        if turn is None:
+            raise HTTPException(status_code=404, detail="未找到任务记录。")
+        uri = str(turn.get("video_uri") or "")
+        if (
+            turn.get("status") != "interrupted" or turn.get("kind") != "video"
+            or not tid.startswith("omni_") or not uri.startswith("files/")
+            or not _SAFE_VIDEO_URI_RE.fullmatch(uri) or ".." in uri
+        ):
+            raise HTTPException(status_code=409, detail="没有可继续下载的原文件，未重新提交。")
+        base_url, api_key = _resolve_studio_gemini_credentials()
+        if not api_key or _provider_id(base_url) != turn.get("provider_id"):
+            raise HTTPException(status_code=409, detail="请恢复生成时的服务配置后再获取原文件。")
+        output = _studio_root() / "outputs" / f"{tid}.mp4"
+
+        def download(ctx: JobContext, _prompt: str, _checkpoint: Callable[..., None]) -> dict[str, Any]:
+            engine = GeminiVideoEngine(api_key=api_key, base_url=base_url, model=OMNI_VIDEO_MODEL)
+            size = engine.download_uri(
+                uri, output, on_progress=lambda p, msg: ctx.update(progress=p, message=msg),
+                check_cancelled=ctx.check_cancelled,
+            )
+            return {
+                "video_url": _to_output_url(output), "video_path": str(output), "file_size_bytes": size,
+                "notes": "已继续下载原视频，未重新生成。",
+            }
+
+        return _queue_turn(sid, turn, output, "获取原视频", download, resume=True)
 
 
 @router.post("/send-to-stage10")

@@ -14,7 +14,7 @@ import streamlit as st
 from PIL import Image as PILImage
 from PIL import ImageDraw
 
-from src.config.site import get_site_city, get_site_name
+from src.config.site import get_default_plot_name, get_site_city, get_site_name
 from src.ui.app_shell import render_top_nav
 from src.ui.design_system import render_page_banner, render_section_intro
 from src.ui.streamlit_compat import stretch_width
@@ -24,9 +24,9 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def _is_changchun_default_site() -> bool:
-    s_name = get_site_name()
-    s_city = get_site_city()
-    return ("伪满" in s_name) or ("长春" in s_city and "水产" in s_name) or (s_city == "长春市" and "伪满皇宫" in s_name)
+    from src.config.site import get_site_config, uses_demo_site
+
+    return uses_demo_site() and get_site_name() == get_site_config().get("name")
 
 
 # ══════════════════════════════════════════
@@ -266,19 +266,14 @@ def _build_design_context_prompt():
         from src.workflow.design_context import build_design_context
         ctx = build_design_context()
         is_cc = _is_changchun_default_site()
-        default_plot_name = "长春水产大市场" if is_cc else f"{get_site_name()}核心更新地块"
+        default_plot_name = get_default_plot_name("核心更新地块")
         parts = []
         if ctx.target_plot:
             raw_tp_name = ctx.target_plot.get("name", default_plot_name)
             tp_name = default_plot_name if _is_stale_changchun_text(raw_tp_name, is_cc) else raw_tp_name
-            tp_mpi = ctx.target_plot.get("mpi", 88.5)
-            parts.append(f"靶向更新地块：{tp_name}（MPI更新潜力指数：{tp_mpi}）")
-        consensus_keywords = (
-            "新中式滨水文旅客厅、保留大跨度工业桁架、红砖与暖灰基调、人车分流生态绿廊"
-            if is_cc
-            else f"{get_site_city()}{get_site_name()}有机更新、微空间活化、慢行友好街道、生态绿色基底"
-        )
-        parts.append(f"博弈共识关键词：{consensus_keywords}")
+            tp_mpi = ctx.target_plot.get("mpi")
+            label = f"（MPI：{tp_mpi}）" if tp_mpi is not None else ""
+            parts.append(f"靶向更新地块：{tp_name}{label}")
         if ctx.design_brief and not _is_stale_changchun_text(ctx.design_brief, is_cc):
             parts.append(f"设计纲要：{ctx.design_brief[:800]}")
         elif ctx.spatial_structure and not _is_stale_changchun_text(ctx.spatial_structure, is_cc):
@@ -305,7 +300,7 @@ def _build_auto_scene_description():
         ctx = build_design_context()
         is_cc = _is_changchun_default_site()
         parts = ["城市更新后的街区场景："]
-        default_plot_name = "长春水产大市场" if is_cc else f"{get_site_name()}核心更新地块"
+        default_plot_name = get_default_plot_name("核心更新地块")
         target_name = default_plot_name
         if ctx.target_plot and isinstance(ctx.target_plot, dict):
             raw_tp_name = ctx.target_plot.get("name", default_plot_name)

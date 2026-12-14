@@ -17,6 +17,8 @@ from fastapi.responses import FileResponse
 
 from desktop.backend.deps import verify_session_token
 from desktop.backend.job_manager import JobContext, get_job_manager
+from src.config.site import geographic_center, geographic_extent
+from src.config.site_templates import UNIVERSITY_STUDIO_CITY_PRESETS
 from src.config.paths import CSV_DIR, DATA_FILES, ROOT_DIR, STREETVIEW_DIR
 from src.core.runtime_adapter import clear_all_caches, get_active_project_id
 from src.data import DATA_CATEGORIES, check_data_exists, get_data_readiness, get_data_size
@@ -31,27 +33,6 @@ router = APIRouter(
     tags=["assets"],
     dependencies=[Depends(verify_session_token)],
 )
-
-# Built-in 16 Chinese Urban Planning Studio Teaching Site Presets (Zero-Internet Nominatim Fallback)
-UNIVERSITY_STUDIO_CITY_PRESETS: list[dict[str, Any]] = [
-    {"id": "changchun_default", "city": "长春市", "name": "伪满皇宫周边示范街区（全要素示范库）", "center": [125.335, 43.896], "bbox": [125.316, 43.878, 125.352, 43.912], "clone_default": True},
-    {"id": "beijing_baitasi", "city": "北京市", "name": "西城区白塔寺历史文化街区", "center": [116.364, 39.924], "bbox": [116.353, 39.916, 116.375, 39.932], "clone_default": False},
-    {"id": "shanghai_yangpu", "city": "上海市", "name": "杨浦滨江工业遗产更新示范段", "center": [121.538, 31.264], "bbox": [121.524, 31.254, 121.552, 31.274], "clone_default": False},
-    {"id": "guangzhou_yongqing", "city": "广州市", "name": "荔湾区永庆坊·恩宁路微改造街区", "center": [113.237, 23.115], "bbox": [113.226, 23.107, 113.248, 23.123], "clone_default": False},
-    {"id": "nanjing_laomendong", "city": "南京市", "name": "秦淮区老门东·小西湖历史地段", "center": [118.786, 32.015], "bbox": [118.774, 32.006, 118.798, 32.024], "clone_default": False},
-    {"id": "wuhan_tanhualin", "city": "武汉市", "name": "武昌区昙华林历史风貌街区", "center": [114.309, 30.551], "bbox": [114.297, 30.543, 114.321, 30.559], "clone_default": False},
-    {"id": "tianjin_wudadao", "city": "天津市", "name": "和平区五大道历史文化街区", "center": [117.206, 39.112], "bbox": [117.194, 39.104, 117.218, 39.120], "clone_default": False},
-    {"id": "xian_shuncheng", "city": "西安市", "name": "碑林区顺城巷·书院门更新片区", "center": [108.948, 34.253], "bbox": [108.936, 34.245, 108.960, 34.261], "clone_default": False},
-    {"id": "chengdu_mengzhuiwan", "city": "成都市", "name": "成华区猛追湾滨水工业文创片区", "center": [104.092, 30.672], "bbox": [104.080, 30.664, 104.104, 30.680], "clone_default": False},
-    {"id": "chongqing_shancheng", "city": "重庆市", "name": "渝中区山城巷·十八梯山地更新段", "center": [106.571, 29.552], "bbox": [106.560, 29.544, 106.582, 29.560], "clone_default": False},
-    {"id": "hangzhou_xiaohe", "city": "杭州市", "name": "拱墅区小河直街大运河更新段", "center": [120.135, 30.312], "bbox": [120.123, 30.304, 120.147, 30.320], "clone_default": False},
-    {"id": "suzhou_pingjiang", "city": "苏州市", "name": "姑苏区平江路历史水巷街区", "center": [120.631, 31.318], "bbox": [120.620, 31.310, 120.642, 31.326], "clone_default": False},
-    {"id": "harbin_baroque", "city": "哈尔滨市", "name": "道外区中华巴洛克寒地风貌区", "center": [126.643, 45.789], "bbox": [126.631, 45.781, 126.655, 45.797], "clone_default": False},
-    {"id": "changsha_taiping", "city": "长沙市", "name": "天心区太平老街·坡子街片区", "center": [112.971, 28.191], "bbox": [112.960, 28.183, 112.982, 28.199], "clone_default": False},
-    {"id": "xiamen_shapowei", "city": "厦门市", "name": "思明区沙坡尾避风坞海洋文创区", "center": [118.086, 24.447], "bbox": [118.075, 24.439, 118.097, 24.455], "clone_default": False},
-    {"id": "qingdao_dabaodao", "city": "青岛市", "name": "市北区大鲍岛历史里院片区", "center": [120.316, 36.074], "bbox": [120.304, 36.066, 120.328, 36.082], "clone_default": False},
-]
-
 
 def resolve_place_bbox(place_name: str | None) -> tuple[list[float] | None, dict[str, Any] | None]:
     """Resolve [min_lon, min_lat, max_lon, max_lat] from built-in 16-city presets or live Nominatim."""
@@ -326,32 +307,27 @@ def ingest_osm_async(payload: dict[str, Any] = Body(default_factory=dict)) -> di
     bbox = payload.get("bbox")
     resolved_preset: dict[str, Any] | None = None
 
-    if bbox and isinstance(bbox, (list, tuple)) and len(bbox) == 4:
-        # Check whether [min_lon, min_lat, max_lon, max_lat] or [min_lat, min_lon, max_lat, max_lon]
-        v0, v1, v2, v3 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
-        if abs(v0) > 90 or abs(v2) > 90:
-            min_lon, min_lat, max_lon, max_lat = v0, v1, v2, v3
-        else:
-            min_lat, min_lon, max_lat, max_lon = v0, v1, v2, v3
-    elif any(k in payload for k in ("min_lat", "min_lon", "max_lat", "max_lon")):
-        min_lat = float(payload.get("min_lat", 43.890))
-        min_lon = float(payload.get("min_lon", 125.330))
-        max_lat = float(payload.get("max_lat", 43.912))
-        max_lon = float(payload.get("max_lon", 125.355))
-    else:
-        resolved_bbox, resolved_preset = resolve_place_bbox(place_name)
-        if resolved_bbox:
-            min_lon, min_lat, max_lon, max_lat = resolved_bbox
-        else:
-            vp = get_spatial_engine_v2().get_project_viewport()
-            vp_bbox = vp.get("bbox") or [125.330, 43.890, 125.355, 43.912]
-            min_lon, min_lat, max_lon, max_lat = [float(x) for x in vp_bbox]
-
-    place_name = place_name or (resolved_preset["name"] if resolved_preset else "OSM在线抓取区域")
     target_project_id = str(payload.get("project_id") or get_active_project_id())
     engine = get_spatial_engine_v2()
     if not any(item["project_id"] == target_project_id for item in engine.list_projects()):
         raise HTTPException(404, "工程不存在。")
+    keys = ("min_lon", "min_lat", "max_lon", "max_lat")
+    if bbox is not None:
+        # Canonical order is lon/lat. Legacy lat/lon is accepted only if unambiguous.
+        ext = geographic_extent(bbox)
+        if ext is None and isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+            ext = geographic_extent([bbox[1], bbox[0], bbox[3], bbox[2]])
+    elif any(k in payload for k in keys):
+        ext = geographic_extent([payload.get(k) for k in keys])
+    elif place_name:
+        resolved_bbox, resolved_preset = resolve_place_bbox(place_name)
+        ext = geographic_extent(resolved_bbox)
+    else:
+        ext = geographic_extent(engine.get_project_viewport(target_project_id).get("bbox"))
+    if not ext:
+        raise HTTPException(422, "请提供有效的完整抓取范围，或先为当前工程导入研究边界。")
+    min_lon, min_lat, max_lon, max_lat = ext
+    place_name = place_name or (resolved_preset["name"] if resolved_preset else "OSM在线抓取区域")
 
     def _osm_worker(ctx: JobContext) -> dict[str, Any]:
         from src.engines.osm_fetcher import OSMDataFetcher
@@ -962,11 +938,10 @@ def fetch_baidu_streetview(payload: dict[str, Any] = Body(default_factory=dict))
             detail="尚未配置百度地图开放平台街景 AK。请前往 https://lbsyun.baidu.com/apiconsole/key#/home 申请免费服务端 AK 后填入此处。",
         )
 
-    try:
-        lon = float(payload.get("lon", payload.get("lng", 125.3245)))
-        lat = float(payload.get("lat", 43.8868))
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail="经纬度格式无效") from exc
+    point = geographic_center([payload.get("lon", payload.get("lng")), payload.get("lat")])
+    if not point:
+        raise HTTPException(422, "请在当前工程中选择有效的街景采样点。")
+    lon, lat = point
 
     sv_root = (
         get_writable_streetview_dir().resolve()

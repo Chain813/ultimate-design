@@ -794,3 +794,155 @@ def test_urbandraw_relay_guards_apply_to_draw_jiyan_ink_and_ud_live_keys(tmp_pat
         assert cat.status_code == 200
         assert cat.json()["gateway_label"] == "https://draw.jiyan.ink.evil.com"
         assert cat.json()["translation_available"] is True
+
+
+def _offline_studio(tmp_path: Path, monkeypatch) -> TestClient:
+    """Never use local account configuration or contact a live provider."""
+    _setup_isolated_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "desktop.backend.routers.nano_banana._resolve_studio_gemini_credentials",
+        lambda: ("https://example.invalid", "mock-key"),
+    )
+
+    def _reject(*args, **kwargs):
+        raise AssertionError("Unexpected network request")
+
+    monkeypatch.setattr("requests.sessions.Session.request", _reject)
+    return TestClient(create_app())
+
+
+def test_studio_recover_local_png_no_resubmit(tmp_path: Path, monkeypatch) -> None:
+    import threading
+
+    from desktop.backend.routers import nano_banana as nb
+
+    journal = tmp_path / "nano_banana" / "sessions.json"
+    raw = BytesIO()
+    Image.new("RGBA", (2048, 1152), (30, 160, 220, 127)).save(raw, format="PNG", compress_level=1)
+    png = raw.getvalue()
+    calls = []
+    ready = threading.Event()
+    release = threading.Event()
+
+    def provider(url, headers, json, timeout):
+        calls.append(headers["Idempotency-Key"])
+        ready.set()
+        assert release.wait(timeout=6)
+        return _FakeResp(json_data={
+            "id": "inter_1",
+            "steps": [{"type": "model_output", "content": [
+                {"type": "image", "mime_type": "image/png", "data": _b64(png)}
+            ]}],
+        })
+
+    endpoint = "/api/v1/nano-banana/generate-image"
+    payload = {"prompt": "test", "request_id": "11223344556677889900aabbccddeeff"}
+    with _offline_studio(tmp_path, monkeypatch) as client:
+        monkeypatch.setattr("requests.post", provider)
+        first = client.post(endpoint, json=payload).json()
+        try:
+            assert ready.wait(timeout=5)
+            saved = json.loads(journal.read_text(encoding="utf-8"))
+            pending = saved[0]["turns"][0]
+            assert pending["job_id"] == first["job_id"] and pending["status"] == "pending"
+            assert pending["request_id"] == payload["request_id"]
+            assert calls == ["desk_" + payload["request_id"]]
+            assert client.post(endpoint, json=payload).status_code == 409
+            assert client.delete("/api/v1/nano-banana/sessions/" + saved[0]["id"]).status_code == 409
+        finally:
+            release.set()
+        job = _wait_job(client, first["job_id"])
+        assert job["status"] == "succeeded", job
+        turn = job["result"]["turn"]
+        assert Path(turn["image_path"]).read_bytes() == png
+        # The final file was atomically renamed, but the app died before updating sessions.json.
+        journal.write_text(json.dumps(saved), encoding="utf-8")
+        monkeypatch.setattr(nb.get_job_manager(), "get_job", lambda _: None)
+        recovered = client.get("/api/v1/nano-banana/sessions").json()["sessions"][0]["turns"][0]
+        assert recovered["image_url"] == turn["image_url"]
+        assert (recovered["width"], recovered["height"]) == (2048, 1152)
+        assert recovered["has_alpha"] and not recovered.get("status")
+        assert client.post(endpoint, json=payload).status_code == 409
+        assert len(calls) == 1
+        assert "mock-key" not in journal.read_text(encoding="utf-8")
+
+
+def test_studio_recover_timeout_and_partial_are_not_retried(tmp_path: Path, monkeypatch) -> None:
+    import requests
+
+    calls = []
+
+    def timeout(*args, **kwargs):
+        calls.append("submit")
+        raise requests.Timeout()
+
+    with _offline_studio(tmp_path, monkeypatch) as client:
+        monkeypatch.setattr("requests.post", timeout)
+        endpoint = "/api/v1/nano-banana/generate-image"
+        data = {"prompt": "test", "request_id": "aa223344556677889900aabbccddeeff"}
+        first = client.post(endpoint, json=data).json()
+        assert _wait_job(client, first["job_id"])["status"] == "failed"
+        session = client.get("/api/v1/nano-banana/sessions").json()["sessions"][0]
+        turn = session["turns"][0]
+        assert turn["status"] == "interrupted" and not turn.get("image_url")
+        assert not turn.get("video_uri")
+        assert client.post(endpoint, json=data).status_code == 409
+        retry = f"/api/v1/nano-banana/sessions/{session['id']}/turns/{turn['id']}/recover"
+        assert client.post(retry).status_code == 409
+        # A legacy process might have left a non-atomic, truncated file on disk.
+        Path(first["output_path"]).write_bytes(_png_bytes()[:35])
+        turn.update(status="pending", created_at="2026-01-01T00:00:00+00:00")
+        (tmp_path / "nano_banana" / "sessions.json").write_text(json.dumps([session]), encoding="utf-8")
+        partial = client.get("/api/v1/nano-banana/sessions").json()["sessions"][0]["turns"][0]
+        assert partial["status"] == "interrupted" and not partial.get("image_url")
+        assert calls == ["submit"]
+
+
+def test_studio_recover_video_is_get_only(tmp_path: Path, monkeypatch) -> None:
+    import requests
+
+    posts, gets = [], []
+    mp4 = b"\x00\x00\x00\x18ftypmp42offline-video"
+
+    def generate(url, headers, json, timeout):
+        posts.append(url)
+        return _FakeResp(json_data={
+            "id": "inter_clip",
+            "steps": [{"type": "model_output", "content": [
+                {"type": "video", "mime_type": "video/mp4", "uri": "files/safe-id"}
+            ]}],
+        })
+
+    def read_only(url, **kwargs):
+        gets.append(url)
+        if len(gets) == 1:
+            raise requests.Timeout("file retrieval interrupted")
+        if ":download" in url:
+            return _FakeResp(content=mp4)
+        return _FakeResp(json_data={"state": "ACTIVE"})
+
+    with _offline_studio(tmp_path, monkeypatch) as client:
+        monkeypatch.setattr("requests.post", generate)
+        monkeypatch.setattr("requests.get", read_only)
+        job = client.post("/api/v1/nano-banana/generate-video", json={
+            "prompt": "video", "resolution": "1080p", "auto_translate_en": False
+        }).json()
+        assert _wait_job(client, job["job_id"])["status"] == "failed"
+        session = client.get("/api/v1/nano-banana/sessions").json()["sessions"][0]
+        turn = session["turns"][0]
+        assert turn["status"] == "interrupted" and turn["video_uri"] == "files/safe-id"
+        assert turn["interaction_id"] == "inter_clip"
+        retry = f"/api/v1/nano-banana/sessions/{session['id']}/turns/{turn['id']}/recover"
+        with monkeypatch.context() as different:
+            different.setattr("desktop.backend.routers.nano_banana._resolve_studio_gemini_credentials",
+                              lambda: ("https://other.invalid", "mock-key"))
+            assert client.post(retry).status_code == 409
+        resume = client.post(retry)
+        assert resume.status_code == 200, resume.text
+        done = _wait_job(client, resume.json()["job_id"])
+        assert done["status"] == "succeeded", done
+        assert Path(done["result"]["turn"]["video_path"]).read_bytes() == mp4
+        assert client.post(retry).status_code == 409
+        assert len(posts) == 1
+        assert len(gets) == 3 and all("/v1beta/files/safe-id" in u for u in gets)
+        assert len(client.get("/api/v1/nano-banana/sessions").json()["sessions"][0]["turns"]) == 1

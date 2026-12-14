@@ -41,6 +41,8 @@ Use the left sidebar to switch studios and the right inspector to select a tab. 
 
 The separate Nano Banana studio (`Ctrl+7`) manages image and video sessions. Use `Ctrl+Shift+D` for the dashboard. The [workflow table](docs/WORKFLOW.md) maps the interface to stage IDs `00–16`.
 
+In GIS-guided mode, the design studio renders a fresh reference for the current project, selection and view. If that fails, generation stops. In Nano Banana, `1:1` and download use the saved image without increasing its resolution. After an interruption, check [the session and saved files](docs/handover/AIGC_STUDIO_GUIDE.md) before resubmitting.
+
 ## Before starting a new site
 
 - The repository includes a [Changchun dataset](data/projects/changchun_default/). The 16 location presets include Changchun. The other presets supply names and extents. Leave the sample-copy option unchecked and import your own layers or download suitable data.

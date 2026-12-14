@@ -1,4 +1,4 @@
-﻿"""GIS白模渲染器 —— 从建筑轮廓+层数生成统一3D白模，保证AIGC出图建筑一致性
+"""GIS白模渲染器 —— 从建筑轮廓+层数生成统一3D白模，保证AIGC出图建筑一致性
 
 核心管线:
   Building_Footprints.geojson (2D polygon + Floor字段)
@@ -19,10 +19,14 @@ from __future__ import annotations
 import json
 import logging
 import math
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+
+from src.config.site import geographic_extent, get_site_fallback_bbox
+from src.config.white_model import WM_FILL_FRAC, WM_PLAN_PAD
 from PIL import Image, ImageDraw, ImageFilter
 
 logger = logging.getLogger("ultimateDESIGN")
@@ -62,44 +66,23 @@ class CameraView:
     height: int = 768
 
 
-# 预定义视角 (默认对齐长春研究范围真实中心 125.3416, 43.9001)
-PRESET_VIEWS: dict[str, CameraView] = {
-    "birdseye_sw": CameraView(
-        name="鸟瞰_西南",
-        eye_lng=125.331, eye_lat=43.890, eye_alt=800,
-        target_lng=125.3416, target_lat=43.9001,
-        fov=35.0, width=1280, height=960,
-    ),
-    "birdseye_se": CameraView(
-        name="鸟瞰_东南",
-        eye_lng=125.352, eye_lat=43.890, eye_alt=800,
-        target_lng=125.3416, target_lat=43.9001,
-        fov=35.0, width=1280, height=960,
-    ),
-    "birdseye_nw": CameraView(
-        name="鸟瞰_西北",
-        eye_lng=125.331, eye_lat=43.910, eye_alt=600,
-        target_lng=125.3416, target_lat=43.9001,
-        fov=40.0, width=1280, height=960,
-    ),
-    "overview_south": CameraView(
-        name="鸟瞰_正南",
-        eye_lng=125.3416, eye_lat=43.888, eye_alt=800,
-        target_lng=125.3416, target_lat=43.9001,
-        fov=35.0, width=1280, height=960,
-    ),
-    "overview_southeast": CameraView(
-        name="鸟瞰_东南概览",
-        eye_lng=125.352, eye_lat=43.890, eye_alt=800,
-        target_lng=125.3416, target_lat=43.9001,
-        fov=35.0, width=1280, height=960,
-    ),
-    "overview_aerial": CameraView(
-        name="鸟瞰_高空正射",
-        eye_lng=125.3416, eye_lat=43.897, eye_alt=1200,
-        target_lng=125.3416, target_lat=43.9001,
-        fov=40.0, width=1280, height=960,
-    ),
+@dataclass(frozen=True)
+class CameraPreset:
+    """A relative pose; no project's coordinates are baked into a shared preset."""
+    name: str
+    azimuth: float
+    pitch: float
+    altitude: float = 800
+    fov: float = 35.0
+
+
+PRESET_VIEWS = {
+    "birdseye_sw": CameraPreset("鸟瞰_西南", -35, 38),
+    "birdseye_se": CameraPreset("鸟瞰_东南", 35, 38),
+    "birdseye_nw": CameraPreset("鸟瞰_西北", -145, 38, 600, 40),
+    "overview_south": CameraPreset("鸟瞰_正南", 0, 38),
+    "overview_southeast": CameraPreset("鸟瞰_东南概览", 35, 38),
+    "overview_aerial": CameraPreset("鸟瞰_高空正射", -20, 62, 1200, 40),
 }
 
 
@@ -154,6 +137,9 @@ class WhiteModelRenderer:
     def __init__(self, data_dir: Path | None = None):
         from src.config import DATA_DIR
         self.data_dir = data_dir or DATA_DIR
+        self._explicit_data_dir = data_dir is not None
+        self._scene_boundary: list[tuple[float, float]] = []
+        self._scene_project: str | None = None
         self.buildings: list[Building3D] = []
         self.plots: list[PlotBoundary] = []
         self.bounds: tuple[float, float, float, float] = (0, 0, 0, 0)
@@ -170,6 +156,16 @@ class WhiteModelRenderer:
         Args:
             max_buildings: 最大加载建筑数 (110k全量会慢, 采样保证性能)
         """
+        from src.core.runtime_adapter import DEFAULT_PROJECT_ID, get_active_project_id
+
+        pid = get_active_project_id()
+        if not self._explicit_data_dir and self._scene_project != pid and self.buildings_gdf is None:
+            self._loaded = False
+            self.buildings.clear()
+            self.plots.clear()
+            self._scene_boundary = []
+            self.bounds = (0, 0, 0, 0)
+            self._scene_project = pid
         if self._loaded:
             if self.bounds == (0, 0, 0, 0):
                 self._refresh_bounds()
@@ -196,6 +192,22 @@ class WhiteModelRenderer:
                     ))
             except Exception as e:
                 logger.debug(f"Failed to parse injected buildings_gdf: {e}")
+
+        if not self._explicit_data_dir and (self.buildings_gdf is not None or self.boundary_gdf is not None):
+            self._loaded = True
+            self._refresh_bounds()
+            return
+        if not self._explicit_data_dir and pid != DEFAULT_PROJECT_ID:
+            from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+            scene = get_spatial_engine_v2().get_white_model_scene(project_id=pid, max_buildings=max_buildings)
+            self.buildings = [Building3D(**item) for item in scene["buildings"]]
+            self.plots = [PlotBoundary(item["name"], ring, self._centroid(ring))
+                          for item in scene["plots"] for ring in item["rings"] if ring]
+            self.bounds = tuple(scene["boundary_bbox"])
+            self._scene_boundary = next(iter(scene["boundary_rings"]), [])
+            self._loaded = True
+            return
 
         # 加载建筑
         building_path = self.data_dir / "gis" / "Building_Footprints.geojson"
@@ -260,32 +272,51 @@ class WhiteModelRenderer:
 
     def _refresh_bounds(self):
         """从注入的 GeoDataFrame、建筑列表或边界文件刷新 bounds"""
-        if self.buildings_gdf is not None and not getattr(self.buildings_gdf, "empty", True):
-            tb = self.buildings_gdf.total_bounds
-            self.bounds = (float(tb[0]), float(tb[1]), float(tb[2]), float(tb[3]))
+        if self._scene_boundary:
             return
-        if self.boundary_gdf is not None and not getattr(self.boundary_gdf, "empty", True):
-            tb = self.boundary_gdf.total_bounds
-            self.bounds = (float(tb[0]), float(tb[1]), float(tb[2]), float(tb[3]))
-            return
+        for gdf in (self.boundary_gdf, self.buildings_gdf):
+            if gdf is not None and not getattr(gdf, "empty", True):
+                self.bounds = tuple(float(v) for v in gdf.total_bounds)
+                return
+        if self._scene_project and not self._explicit_data_dir:
+            from src.core.runtime_adapter import DEFAULT_PROJECT_ID
+            if self._scene_project != DEFAULT_PROJECT_ID:
+                return
+        if self.buildings:
+            polygons = self._read_boundary()
+            if polygons:
+                points = [pt for ring in polygons for pt in ring]
+                self.bounds = (min(p[0] for p in points), min(p[1] for p in points),
+                               max(p[0] for p in points), max(p[1] for p in points))
+                return
         if self.buildings:
             all_lngs = [c[0] for b in self.buildings for c in b.footprint]
             all_lats = [c[1] for b in self.buildings for c in b.footprint]
             self.bounds = (min(all_lngs), min(all_lats), max(all_lngs), max(all_lats))
             return
-        boundary_path = self.data_dir / "gis" / "Boundary_Scope.geojson"
-        if boundary_path.exists():
-            try:
-                with open(boundary_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if data.get("features"):
-                    coords = self._extract_polygon(data["features"][0]["geometry"])
-                    if coords:
-                        lngs = [c[0] for c in coords]
-                        lats = [c[1] for c in coords]
-                        self.bounds = (min(lngs), min(lats), max(lngs), max(lats))
-            except Exception:
-                pass
+        polygons = self._read_boundary()
+        if polygons:
+            points = [pt for ring in polygons for pt in ring]
+            self.bounds = (min(p[0] for p in points), min(p[1] for p in points),
+                           max(p[0] for p in points), max(p[1] for p in points))
+
+    def _read_boundary(self) -> list[list[tuple[float, float]]]:
+        if self._scene_boundary:
+            return [self._scene_boundary]
+        if self.boundary_gdf is not None and not getattr(self.boundary_gdf, "empty", True):
+            data = json.loads(self.boundary_gdf.to_json())
+        else:
+            from src.core.runtime_adapter import DEFAULT_PROJECT_ID
+
+            if not self._explicit_data_dir and (self.buildings_gdf is not None
+                                                 or self._scene_project not in (None, DEFAULT_PROJECT_ID)):
+                return []
+            path = self.data_dir / "gis" / "Boundary_Scope.geojson"
+            if not path.is_file():
+                return []
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return [ring for feature in data.get("features", [])
+                if (ring := self._extract_polygon(feature.get("geometry") or {}))]
 
     @staticmethod
     def _extract_polygon(geom: dict) -> list[tuple[float, float]]:
@@ -574,95 +605,35 @@ class WhiteModelRenderer:
 
     def _get_boundary_polygon(self) -> list[tuple[float, float]]:
         """获取研究范围边界多边形"""
-        boundary_path = self.data_dir / "gis" / "Boundary_Scope.geojson"
-        if boundary_path.exists():
-            with open(boundary_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if data["features"]:
-                return self._extract_polygon(data["features"][0]["geometry"])
-
-        # 回退: 用建筑的外包络
-        if self.bounds != (0, 0, 0, 0):
-            min_lng, min_lat, max_lng, max_lat = self.bounds
-            pad = 0.002
-            return [
-                (min_lng - pad, min_lat - pad),
-                (max_lng + pad, min_lat - pad),
-                (max_lng + pad, max_lat + pad),
-                (min_lng - pad, max_lat + pad),
-            ]
-        return []
+        # Never invent a red line by inflating a footprint extent.
+        return next(iter(self._read_boundary()), [])
 
     # ═══════════════════════════════════════════════
     # 快捷渲染方法
     # ═══════════════════════════════════════════════
 
     def _resolve_camera_view(self, direction: str = "sw") -> CameraView:
-        """根据当前加载的场地边界动态计算或选择相机视角。
-
-        若边界中心位于长春范围 (125.0..126.0, 43.5..44.5) 之外，则基于实际
-        bounding box 的中心与跨度动态计算 eye_lng, eye_lat, target_lng, target_lat。
-        """
+        """Center every camera, including same-city projects, on the loaded GIS extent."""
         self.load_data()
         self._refresh_bounds()
-
-        if direction in PRESET_VIEWS:
-            view_key = direction
-        elif direction in ("south", "southeast", "aerial"):
-            view_key = f"overview_{direction}"
-        else:
-            view_key = f"birdseye_{direction}"
-
-        default_view = PRESET_VIEWS.get(view_key, PRESET_VIEWS["birdseye_sw"])
-
-        if self.bounds != (0, 0, 0, 0):
-            min_lng, min_lat, max_lng, max_lat = self.bounds
-            center_lng = (min_lng + max_lng) / 2.0
-            center_lat = (min_lat + max_lat) / 2.0
-
-            if not (125.0 <= center_lng <= 126.0 and 43.5 <= center_lat <= 44.5):
-                span_lng = max(max_lng - min_lng, 0.004)
-                span_lat = max(max_lat - min_lat, 0.004)
-
-                if view_key in ("overview_south", "birdseye_south"):
-                    eye_lng = center_lng
-                    eye_lat = center_lat - span_lat * 0.7
-                    eye_alt = 800.0
-                    fov = 35.0
-                elif view_key in ("overview_southeast", "birdseye_se"):
-                    eye_lng = center_lng + span_lng * 0.6
-                    eye_lat = center_lat - span_lat * 0.6
-                    eye_alt = 800.0
-                    fov = 35.0
-                elif view_key in ("overview_aerial", "birdseye_aerial"):
-                    eye_lng = center_lng
-                    eye_lat = center_lat - span_lat * 0.2
-                    eye_alt = 1200.0
-                    fov = 40.0
-                elif view_key == "birdseye_nw":
-                    eye_lng = center_lng - span_lng * 0.6
-                    eye_lat = center_lat + span_lat * 0.6
-                    eye_alt = 600.0
-                    fov = 40.0
-                else:  # birdseye_sw or fallback
-                    eye_lng = center_lng - span_lng * 0.6
-                    eye_lat = center_lat - span_lat * 0.6
-                    eye_alt = 800.0
-                    fov = 35.0
-
-                return CameraView(
-                    name=default_view.name,
-                    eye_lng=round(eye_lng, 6),
-                    eye_lat=round(eye_lat, 6),
-                    eye_alt=eye_alt,
-                    target_lng=round(center_lng, 6),
-                    target_lat=round(center_lat, 6),
-                    fov=fov,
-                    width=default_view.width,
-                    height=default_view.height,
-                )
-
-        return default_view
+        extent = geographic_extent(self.bounds) or get_site_fallback_bbox()
+        if not extent:
+            raise ValueError("当前工程尚未定位，无法设置白模相机。")
+        x0, y0, x1, y1 = extent
+        lon, lat = (x0 + x1) / 2, (y0 + y1) / 2
+        key = direction
+        if not is_valid_view_preset(key):
+            key = f"overview_{key}" if key in ("south", "southeast", "aerial") else f"birdseye_{key}"
+        preset = PRESET_VIEWS.get(key, PRESET_VIEWS["birdseye_sw"])
+        azimuth, pitch = resolve_camera_angles(key)
+        radius = 0.2 if key == "overview_aerial" else 0.75
+        return CameraView(
+            name=preset.name if key in PRESET_VIEWS else key,
+            eye_lng=lon + (x1 - x0) * radius * math.sin(math.radians(azimuth)),
+            eye_lat=lat - (y1 - y0) * radius * math.cos(math.radians(azimuth)),
+            eye_alt=preset.altitude if key in PRESET_VIEWS else max(1, (y1 - y0) * 111132.95 * radius * math.tan(math.radians(pitch))),
+            target_lng=lon, target_lat=lat, fov=preset.fov, width=1280, height=960,
+        )
 
     def render_birdseye(self, output_path: str, direction: str = "sw") -> str:
         """渲染鸟瞰白模"""
@@ -765,100 +736,50 @@ class WhiteModelRenderer:
 # ══════════════════════════════════════════════════════════
 
 def build_consistent_aigc_prompt(style: str = "historic_renewal") -> tuple[str, str]:
-    """构建统一的 AIGC 提示词 (保证所有出图风格一致)
-
-    当当前激活场地为长春/伪满皇宫默认项目时，使用红砖坡屋顶与东侧伊通河、北侧铁路廊道提示词；
-    当激活其他城市或自定义场地时，联动 context_adaptive_engine 生成自适应气候与城市风貌提示词。
-
-    Returns:
-        (positive_prompt, negative_prompt)
-    """
+    """Build a consistent prompt from the current project's context, never city-name heuristics."""
     from src.config.site import get_site_center, get_site_city, get_site_config, get_site_name
 
     s_cfg = get_site_config() or {}
     s_city = get_site_city() or s_cfg.get("city", "")
     s_name = get_site_name() or s_cfg.get("name", "")
-    s_center = get_site_center() or s_cfg.get("center") or [125.34064, 43.90095]
+    s_center = get_site_center() or s_cfg.get("center")
 
-    is_changchun = ("伪满" in s_name) or ("长春" in s_city)
-    if not s_city and not s_name and isinstance(s_center, (list, tuple)) and len(s_center) >= 2:
-        is_changchun = (125.0 <= float(s_center[0]) <= 126.0 and 43.5 <= float(s_center[1]) <= 44.5)
+    from src.engines.context_adaptive_engine import generate_adaptive_aigc_prompt
 
-    if not is_changchun:
-        from src.engines.context_adaptive_engine import generate_adaptive_aigc_prompt
+    site_ctx = {
+        "city": s_city,
+        "name": s_name,
+        "center": s_center,
+    }
+    adaptive = generate_adaptive_aigc_prompt(site_context=site_ctx)
+    base_pos = adaptive.get("prompt", "architectural visualization, high quality urban design renewal")
+    base_neg = adaptive.get("negative_prompt", CONSISTENT_NEGATIVE_PROMPT)
 
-        site_ctx = {
-            "city": s_city,
-            "name": s_name,
-            "center": s_center,
-        }
-        adaptive = generate_adaptive_aigc_prompt(site_context=site_ctx)
-        base_pos = adaptive.get("prompt", "architectural visualization, high quality urban design renewal")
-        base_neg = adaptive.get("negative_prompt", CONSISTENT_NEGATIVE_PROMPT)
-
-        generic_additions = {
-            "historic_renewal": (
-                "context-sensitive urban renewal, mixed-use neighborhood, "
-                "ground floor active retail with residential or office above, "
-                "pedestrian-friendly streetscape, green infrastructure, pocket parks, "
-                "building heights strictly as modeled, architectural coherence enforced",
-                ""
-            ),
-            "birdseye": (
-                "aerial bird's eye view, isometric perspective, urban masterplan, "
-                "city block scale, roof gardens visible, street network clearly defined, "
-                "unified architectural language across all blocks",
-                "distorted perspective, floating buildings, inconsistent building heights"
-            ),
-            "street_view": (
-                "street level perspective, eye level view, human scale, "
-                "active street frontage, outdoor seating, street trees, "
-                "consistent facade rhythm, uniform window proportions, "
-                "cohesive material palette across all visible buildings",
-                "empty streets, different building styles on same block, suburban character"
-            ),
-        }
-        add_pos, add_neg = generic_additions.get(style, generic_additions["historic_renewal"])
-        pos = f"{base_pos}, {add_pos}" if add_pos else base_pos
-        neg = f"{base_neg}, {add_neg}" if add_neg else base_neg
-        return pos, neg
-
-    # 基于一致的风格基础 (长春默认历史街区), 根据场景微调
-    style_additions = {
+    generic_additions = {
         "historic_renewal": (
-            "historic district urban renewal, adaptive reuse of industrial heritage, "
-            "mixed-use neighborhood, ground floor retail with residential above, "
+            "context-sensitive urban renewal, mixed-use neighborhood, "
+            "ground floor active retail with residential or office above, "
             "pedestrian-friendly streetscape, green infrastructure, pocket parks, "
-            "early 20th century warehouse conversion to creative offices, "
-            "warm brick and limestone material palette, dark slate roofing, "
-            "consistent across all views, architectural coherence enforced",
+            "building heights strictly as modeled, architectural coherence enforced",
             ""
         ),
         "birdseye": (
             "aerial bird's eye view, isometric perspective, urban masterplan, "
             "city block scale, roof gardens visible, street network clearly defined, "
-            "riverfront on east side, railway corridor on north, "
             "unified architectural language across all blocks",
-            "distorted perspective, floating buildings, inconsistent building heights, "
-            "missing river, extra roads"
+            "distorted perspective, floating buildings, inconsistent building heights"
         ),
         "street_view": (
             "street level perspective, eye level view, human scale, "
             "active street frontage, outdoor seating, street trees, "
             "consistent facade rhythm, uniform window proportions, "
             "cohesive material palette across all visible buildings",
-            "empty streets, different building styles on same block, "
-            "modern glass towers, suburban character"
+            "empty streets, different building styles on same block, suburban character"
         ),
     }
-
-    pos = CONSISTENT_STYLE_PROMPT
-    neg = CONSISTENT_NEGATIVE_PROMPT
-
-    add = style_additions.get(style, style_additions["historic_renewal"])
-    pos = pos + ", " + add[0] if add[0] else pos
-    neg = neg + ", " + add[1] if add[1] else neg
-
+    add_pos, add_neg = generic_additions.get(style, generic_additions["historic_renewal"])
+    pos = f"{base_pos}, {add_pos}" if add_pos else base_pos
+    neg = f"{base_neg}, {add_neg}" if add_neg else base_neg
     return pos, neg
 
 
@@ -906,14 +827,26 @@ def create_controlnet_payload(
 # DuckDB 驱动的高精度建筑白模 (3D 轴测 / 2D 平面白模 / 建筑线稿)
 # ══════════════════════════════════════════════════════════
 
-_VIEW_CAMERA_ANGLES: dict[str, tuple[float, float]] = {
-    "birdseye_sw": (-35.0, 38.0),
-    "birdseye_se": (35.0, 38.0),
-    "overview_southeast": (35.0, 38.0),
-    "birdseye_nw": (-145.0, 38.0),
-    "overview_south": (0.0, 38.0),
-    "overview_aerial": (-20.0, 62.0),
-}
+_VIEW_CAMERA_ANGLES = {key: (preset.azimuth, preset.pitch) for key, preset in PRESET_VIEWS.items()}
+
+_CUSTOM_VIEW_RE = re.compile(r"^custom_az(-?\d{1,3})_p(\d{1,2})$")
+
+
+def is_valid_view_preset(view_preset: str | None) -> bool:
+    key = str(view_preset or "")
+    match = _CUSTOM_VIEW_RE.fullmatch(key)
+    return key in PRESET_VIEWS or bool(match and -180 <= int(match[1]) <= 180 and 15 <= int(match[2]) <= 85)
+
+
+def resolve_camera_angles(view_preset: str | None) -> tuple[float, float]:
+    """Resolve (azimuth_deg, pitch_deg); supports free orbit presets ``custom_az-35_p38``."""
+    key = str(view_preset or "birdseye_sw")
+    m = _CUSTOM_VIEW_RE.fullmatch(key)
+    if m:
+        az = max(-180.0, min(180.0, float(m.group(1))))
+        pitch = max(15.0, min(85.0, float(m.group(2))))
+        return az, pitch
+    return _VIEW_CAMERA_ANGLES.get(key, _VIEW_CAMERA_ANGLES["birdseye_sw"])
 
 
 def _lerp_rgb(c0: tuple[int, int, int], c1: tuple[int, int, int], t: float) -> tuple[int, int, int]:
@@ -1036,10 +969,13 @@ def render_scene_white_model(
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    focus_raw = scene.get("focus_bbox") or scene.get("boundary_bbox") or [125.332143, 43.891999, 125.351067, 43.908269]
-    focus_bbox = (float(focus_raw[0]), float(focus_raw[1]), float(focus_raw[2]), float(focus_raw[3]))
-    boundary_raw = scene.get("boundary_bbox") or focus_raw
-    boundary_bbox = (float(boundary_raw[0]), float(boundary_raw[1]), float(boundary_raw[2]), float(boundary_raw[3]))
+    if not is_valid_view_preset(view_preset):
+        raise ValueError("请选择有效相机角度，水平角 -180° 至 180°、俯仰角 15° 至 85°。")
+    focus_raw = geographic_extent(scene.get("focus_bbox") or scene.get("boundary_bbox"))
+    if not focus_raw:
+        raise ValueError("当前白模缺少有效的工程或选区范围。")
+    focus_bbox = tuple(focus_raw)
+    boundary_bbox = tuple(geographic_extent(scene.get("boundary_bbox")) or focus_raw)
     scope = str(scene.get("scope") or "all")
     is_subregion = scope in ("plot", "bbox")
 
@@ -1062,7 +998,7 @@ def render_scene_white_model(
     render_bbox = focus_bbox
 
     if eff_mode == "plan_white":
-        pad = 0.055 if scope == "all" else (0.20 if scope == "plot" else 0.055)
+        pad = WM_PLAN_PAD.get(scope, WM_PLAN_PAD["all"])
         plan_bbox = compute_plan_fit_bbox(focus_bbox, width, height, pad_ratio=pad)
         render_bbox = plan_bbox
         lon0, lat0, lon1, lat1 = plan_bbox
@@ -1195,7 +1131,7 @@ def render_scene_white_model(
         final_img.save(out_path, "PNG")
     else:
         # 2.5D Axonometric Architectural White Model (`white_model`) OR Architectural Lineart (`canny`)
-        az_deg, pitch_deg = _VIEW_CAMERA_ANGLES.get(view_preset, _VIEW_CAMERA_ANGLES["birdseye_sw"])
+        az_deg, pitch_deg = resolve_camera_angles(view_preset)
         az = math.radians(az_deg)
         cos_az, sin_az = math.cos(az), math.sin(az)
         pitch = math.radians(pitch_deg)
@@ -1222,7 +1158,8 @@ def render_scene_white_model(
         u_span = max(u_max - u_min, 60.0)
         v_screen_span = max((v_max - v_min) * sin_p + 28.0 * cos_p * z_exag, 50.0)
 
-        fill_frac = 0.80 if scope == "all" else (0.72 if scope == "plot" else 0.84)
+        # Sub-regions keep the selection at ~55% of the frame so surrounding blocks stay visible edge-to-edge.
+        fill_frac = WM_FILL_FRAC.get(scope, WM_FILL_FRAC["all"])
         scale = min((rw * fill_frac) / u_span, (rh * fill_frac) / v_screen_span)
         z_px_per_m = scale * cos_p * z_exag
         ox = rw * 0.5
@@ -1407,8 +1344,43 @@ def render_scene_white_model(
         "focus_bbox": [round(v, 7) for v in focus_bbox],
         "boundary_bbox": [round(v, 7) for v in boundary_bbox],
         "scope": scope,
+        "project_id": scene.get("project_id"),
+        "plot_id": (selected_plot or {}).get("plot_id"),
+        "plot_name": (selected_plot or {}).get("name"),
         "selected_plot_name": (selected_plot or {}).get("name"),
         "engine": "DuckDB_WhiteModelRenderer_v2",
     }
 
 
+def render_project_white_model(
+    output_path: Path, *, project_id: str, scope: str | None, plot_id: str | int | None,
+    plot_name: str | None, bbox: list[float] | None, mode: str, view_preset: str, width: int,
+    height: int, draw_selection_outline: bool = False,
+) -> dict:
+    """Render and verify one immutable selection before an image may leave the local machine."""
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+    engine = get_spatial_engine_v2()
+    if project_id != engine.get_active_project_id():
+        raise ValueError("工程已切换，请重新选择白模。")
+    if mode not in {"white_model", "white", "normal", "3d", "depth", "plan", "2d", "plan_white", "orthographic", "canny"}:
+        raise ValueError("不支持的白模模式。")
+    if not is_valid_view_preset(view_preset):
+        raise ValueError("请重新选择相机角度。")
+    scope = scope or ("bbox" if bbox is not None else "plot" if plot_id is not None or plot_name else "all")
+    scene = engine.get_white_model_scene(
+        project_id=project_id, scope=scope, plot_id=plot_id, plot_name=plot_name, bbox=bbox,
+    )
+    if scene.get("project_id") != project_id or not scene.get("buildings"):
+        raise ValueError("当前选区没有可用建筑数据，请导入建筑图层或重新选择范围。")
+    meta = render_scene_white_model(scene, output_path, mode=mode, view_preset=view_preset,
+                                    width=width, height=height, draw_selection_outline=draw_selection_outline)
+    if not meta.get("buildings_count"):
+        raise ValueError("当前视角未渲染出建筑，请调整范围或视角。")
+    with Image.open(output_path) as rendered:
+        if rendered.format != "PNG" or rendered.size != (width, height):
+            raise ValueError("白模图像校验失败。")
+        rendered.verify()
+    meta["available_plots"] = [{key: p[key] for key in ("plot_id", "name", "bbox", "bldg_count")}
+                               for p in scene["plots"]]
+    return meta

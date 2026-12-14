@@ -501,8 +501,8 @@ def generate_adaptive_aigc_prompt(
     plot = target_plot or {}
 
     # Extract coordinates
-    lat = site.get("lat") or site.get("latitude")
-    lon = site.get("lon") or site.get("lng") or site.get("longitude")
+    lat = site.get("lat", site.get("latitude"))
+    lon = site.get("lon", site.get("lng", site.get("longitude")))
     center = site.get("center") or plot.get("center")
     if isinstance(center, (list, tuple)) and len(center) >= 2:
         if lon is None:
@@ -510,33 +510,20 @@ def generate_adaptive_aigc_prompt(
         if lat is None:
             lat = center[1]
 
-    city_name = str(site.get("city") or "")
+    from src.config.site import geographic_center
 
-    # Fallback to city coordinates if missing
-    if lat is None or lon is None:
-        if any(c in city_name for c in ["哈尔滨", "长春", "沈阳", "北京", "呼和浩特", "大连"]):
-            lat, lon = 43.85, 125.32
-        elif any(c in city_name for c in ["广州", "深圳", "海口", "三亚", "厦门", "南宁"]):
-            lat, lon = 23.13, 113.26
-        elif any(c in city_name for c in ["成都", "重庆", "贵阳", "昆明"]):
-            lat, lon = 30.65, 104.06
-        elif any(c in city_name for c in ["苏州", "杭州", "南京", "上海", "无锡", "绍兴"]):
-            lat, lon = 31.30, 120.62
-        elif any(c in city_name for c in ["兰州", "乌鲁木齐", "银川", "西宁"]):
-            lat, lon = 36.06, 103.83
-        else:
-            lat, lon = 39.90, 116.40  # Default temperate
-
-    try:
-        lat_f = float(lat)
-        lon_f = float(lon)
-    except (ValueError, TypeError):
-        lat_f, lon_f = 39.90, 116.40
+    location = geographic_center([lon, lat])
+    if location:
+        lon_f, lat_f = location
 
     raw_land_use = str(plot.get("land_use") or plot.get("landuse") or plot.get("type") or "").lower()
 
     # Climate Classification
-    if lat_f >= 36.0 and lon_f >= 105.0:
+    if not location:
+        climate_zone = "气候资料待补充"
+        climate_features = "依据项目实测气候与场地资料确定设计措施。"
+        climate_en_tokens = "site-responsive design, preserve the existing context and road layout"
+    elif lat_f >= 36.0 and lon_f >= 105.0:
         climate_zone = "北方防寒向阳防雪微气候区"
         climate_features = "北方防寒向阳防雪微气候适应性：建筑朝向南偏东以最大化冬季向阳采暖与日照增热，注重外墙防寒保温，设计局部坡屋顶以利积雪滑落与防雪防冻，实体保温外墙结合暖色系陶土板与石材，外围配置针阔混交防风林削弱冬季凛冽西北季风，配置温室阳光中庭营造宜人微气候。"
         climate_en_tokens = (

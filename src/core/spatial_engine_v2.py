@@ -28,6 +28,9 @@ import numpy as np
 import pandas as pd
 from scipy.spatial import cKDTree
 
+from src.config.site import geographic_center, geographic_extent
+from src.config.site_templates import DEMO_PROJECT
+from src.config.white_model import CONTEXT_PAD_RATIO as _CONTEXT_PAD_RATIO
 from src.config.paths import (
     CSV_DIR,
     DATA_DIR,
@@ -39,6 +42,7 @@ from src.config.paths import (
     get_writable_projects_dir,
 )
 from src.core.runtime_adapter import (
+    DEFAULT_PROJECT_ID,
     clear_all_caches,
     get_active_project_id,
     get_bound_project_id,
@@ -51,7 +55,6 @@ logger = logging.getLogger("ultimateDESIGN")
 
 PROJECTS_ROOT = DATA_DIR / "projects"
 REGISTRY_PATH = PROJECTS_ROOT / "registry.json"
-DEFAULT_PROJECT_ID = "changchun_default"
 
 SUPPORTED_MVT_LAYERS = {
     "buildings",
@@ -74,10 +77,9 @@ DEFAULT_AHP_WEIGHTS: dict[str, float] = {
     "traffic_access": 0.15,
 }
 
-# Approximate metric conversion factors (dynamic helper + Changchun default)
+# Longitude conversion is always derived from the actual geometry latitude.
 _LAT_M_PER_DEG = 111132.95
-_LON_M_PER_DEG_439 = 111319.49 * math.cos(math.radians(43.896))
-_DEG2_TO_M2_439 = _LAT_M_PER_DEG * _LON_M_PER_DEG_439
+
 
 GB_LANDUSE_CATALOG: dict[str, dict[str, Any]] = {
     "R2": {"label": "二类居住用地 (R2)", "color": [250, 204, 21], "default_height": 24.0, "default_far": 2.1, "default_bcr": 0.28},
@@ -225,11 +227,9 @@ class SpatialEngineV2:
         now = _utc_now_iso()
         return {
             "project_id": DEFAULT_PROJECT_ID,
-            "name": "长春伪满皇宫周边街区更新示范工程",
-            "city": "长春",
+            **DEMO_PROJECT,
             "created_at": now,
             "updated_at": now,
-            "description": "默认示范工程（自动非破坏性挂载既有 data/gis 与 data/csv）",
         }
 
     def _ensure_registry(self) -> dict[str, Any]:
@@ -421,7 +421,7 @@ class SpatialEngineV2:
         """Return metadata for the currently active project."""
         reg = self._ensure_registry()
         active_id = get_bound_project_id() or reg["active_project_id"]
-        meta = dict(reg["projects"].get(active_id) or self._default_project_entry())
+        meta = dict(reg["projects"].get(active_id) or {})
         meta["project_id"] = active_id
         meta["is_active"] = True
         return meta
@@ -435,7 +435,7 @@ class SpatialEngineV2:
         meta = reg.get("projects", {}).get(project_id, {})
         if "clone_default" in meta:
             return bool(meta["clone_default"])
-        return True
+        return project_id == DEFAULT_PROJECT_ID
 
     def get_project_viewport(self, project_id: str | None = None) -> dict[str, Any]:
         """Compute active project bbox, center [lon, lat], and GB50180 daylight coefficient."""
@@ -445,24 +445,28 @@ class SpatialEngineV2:
             self.ensure_project_initialized(proj_id)
             conn = self._get_connection(proj_id)
             bbox: list[float] | None = None
-            for tbl in ("plots", "boundary", "buildings", "roads"):
+            for tbl in ("boundary", "plots", "buildings", "roads"):
                 if self._table_exists(conn, tbl) and self._table_count(conn, tbl) > 0:
                     row = self._fetch_one(
                         conn,
                         f'SELECT MIN(min_lon), MIN(min_lat), MAX(max_lon), MAX(max_lat) FROM "{tbl}"',
                     )
-                    if row and all(v is not None and math.isfinite(float(v)) for v in row):
-                        bbox = [round(float(row[0]), 6), round(float(row[1]), 6), round(float(row[2]), 6), round(float(row[3]), 6)]
+                    bbox = geographic_extent(row)
+                    if bbox:
                         break
 
             if not bbox:
                 meta = self._ensure_registry().get("projects", {}).get(proj_id, {})
-                meta_bbox = meta.get("bbox")
-                if isinstance(meta_bbox, (list, tuple)) and len(meta_bbox) == 4:
-                    bbox = [float(x) for x in meta_bbox]
-
-            if not bbox:
-                bbox = [125.316, 43.876, 125.348, 43.912]
+                bbox = geographic_extent(meta.get("bbox"))
+                if not bbox:
+                    center = geographic_center(meta.get("center"))
+                    return {
+                        "project_id": proj_id, "bbox": None, "center": center,
+                        "longitude": center[0] if center else None, "latitude": center[1] if center else None,
+                        "zoom": 14.0 if center else 1.0,
+                        "solar_coeff": _solar_spacing_coeff_for_lat(center[1]) if center else None,
+                        "project_version": int(self._project_versions.get(proj_id, 1)),
+                    }
 
             center_lon = round((bbox[0] + bbox[2]) * 0.5, 6)
             center_lat = round((bbox[1] + bbox[3]) * 0.5, 6)
@@ -478,6 +482,23 @@ class SpatialEngineV2:
                 "solar_coeff": _solar_spacing_coeff_for_lat(center_lat),
                 "project_version": int(self._project_versions.get(proj_id, 1)),
             }
+
+    def sync_site_context(self, meta: dict[str, Any]) -> dict[str, Any]:
+        """Keep direct engine switches, HTTP switches and boundary imports in sync."""
+        pid = meta["project_id"]
+        viewport = self.get_project_viewport(pid)
+        if pid != get_active_project_id():
+            return viewport
+        if pid == DEFAULT_PROJECT_ID:
+            runtime_state.pop("custom_site_context", None)
+        else:
+            context = {**meta, "viewport": viewport, "center": viewport.get("center"),
+                       "bbox": viewport.get("bbox"), "project": {"name": meta.get("name", pid)}}
+            area = self.get_boundary_area_m2(pid)
+            if area is not None:
+                context["area_ha"] = area / 10000.0
+            runtime_state["custom_site_context"] = context
+        return viewport
 
     def get_project_version(self, project_id: str | None = None) -> int:
         """Return monotonic revision counter for MVT cache busting."""
@@ -683,7 +704,7 @@ class SpatialEngineV2:
         project_id: str,
         name: str,
         city: str = "自定义基地",
-        clone_default: bool = True,
+        clone_default: bool = False,
         description: str = "",
         bbox: list[float] | None = None,
     ) -> dict[str, Any]:
@@ -692,12 +713,9 @@ class SpatialEngineV2:
         if not clean_id:
             raise ValueError("Invalid project_id: must contain alphanumeric characters.")
 
-        parsed_bbox: list[float] | None = None
-        if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
-            try:
-                parsed_bbox = [float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])]
-            except (TypeError, ValueError):
-                parsed_bbox = None
+        parsed_bbox = geographic_extent(bbox)
+        if bbox is not None and not parsed_bbox:
+            raise ValueError("工程范围须为有效的 [西经度, 南纬度, 东经度, 北纬度]。")
 
         with self._lock:
             reg = self._ensure_registry()
@@ -856,8 +874,9 @@ class SpatialEngineV2:
         # Restore persisted stage_bus from the project's DuckDB into runtime_state
         persisted_bus = self.load_stage_bus_flat(clean_id)
         set_state("stage_bus", persisted_bus)
-
-        return self.get_active_project()
+        active = self.get_active_project()
+        self.sync_site_context(active)
+        return active
 
     def delete_project(self, project_id: str) -> bool:
         """Delete a non-default project workspace and remove it from registry.
@@ -1385,7 +1404,7 @@ class SpatialEngineV2:
         col_map = {str(c).lower(): c for c in df_gvi.columns}
         has_coords = ("lng" in col_map or "lon" in col_map) and ("lat" in col_map or "latitude" in col_map)
 
-        if not has_coords and pts_path.exists() and "ID" in df_gvi.columns:
+        if custom_csv is None and not has_coords and pts_path.exists() and "ID" in df_gvi.columns:
             try:
                 df_pts = pd.read_excel(pts_path)
                 df = pd.merge(df_pts, df_gvi, on="ID", how="inner")
@@ -1412,19 +1431,17 @@ class SpatialEngineV2:
             lons = pd.to_numeric(df[lon_col], errors="coerce")
             lats = pd.to_numeric(df[lat_col], errors="coerce")
         else:
-            idx_arr = np.arange(n, dtype=np.float64)
-            lons = pd.Series(125.333 + (idx_arr % 25) * 0.0007)
-            lats = pd.Series(43.895 + ((idx_arr // 25) % 20) * 0.0007)
+            raise ValueError("缺少绿视率采样点经纬度，无法将数据定位到当前工程。")
 
         clean = pd.DataFrame({
             "point_id": pd.to_numeric(df[id_col], errors="coerce").fillna(pd.Series(range(1, n + 1))).astype(int)
             if id_col
             else np.arange(1, n + 1, dtype=np.int32),
-            "gvi": pd.to_numeric(df[gvi_col], errors="coerce").fillna(15.0) if gvi_col else 15.0,
-            "svf": pd.to_numeric(df[svf_col], errors="coerce").fillna(35.0) if svf_col else 35.0,
-            "enclosure": pd.to_numeric(df[enc_col], errors="coerce").fillna(45.0) if enc_col else 45.0,
-            "clutter": pd.to_numeric(df[clu_col], errors="coerce").fillna(2.5) if clu_col else 2.5,
-            "bvi": pd.to_numeric(df[bvi_col], errors="coerce").fillna(40.0) if bvi_col else 40.0,
+            "gvi": pd.to_numeric(df[gvi_col], errors="coerce") if gvi_col else np.nan,
+            "svf": pd.to_numeric(df[svf_col], errors="coerce") if svf_col else np.nan,
+            "enclosure": pd.to_numeric(df[enc_col], errors="coerce") if enc_col else np.nan,
+            "clutter": pd.to_numeric(df[clu_col], errors="coerce") if clu_col else np.nan,
+            "bvi": pd.to_numeric(df[bvi_col], errors="coerce") if bvi_col else np.nan,
             "lon": lons,
             "lat": lats,
         }).dropna(subset=["lon", "lat"])
@@ -1476,26 +1493,9 @@ class SpatialEngineV2:
         else:
             sentiments = [_score_text_sentiment(t) for t in texts]
 
-        # Plot anchor centroids for deterministic spatial distribution when NLP CSV lacks coordinates
-        anchors = [
-            (125.3335, 43.9074),  # 农贸水产市场
-            (125.3416, 43.9065),  # 食品调料大市场
-            (125.3335, 43.9042),  # 市一中北侧
-            (125.3470, 43.9001),  # 清禾集贸市场
-            (125.3366, 43.8981),  # 中国石油
-        ]
-        if lon_col and lat_col:
-            lons = pd.to_numeric(df[lon_col], errors="coerce").tolist()
-            lats = pd.to_numeric(df[lat_col], errors="coerce").tolist()
-        else:
-            lons = []
-            lats = []
-            for i in range(n):
-                ax, ay = anchors[i % len(anchors)]
-                dx = ((i * 37) % 19 - 9) * 0.00012
-                dy = ((i * 53) % 19 - 9) * 0.00010
-                lons.append(round(ax + dx, 6))
-                lats.append(round(ay + dy, 6))
+        # Unlocated documents can inform aggregate sentiment but must never create fake points.
+        lons = pd.to_numeric(df[lon_col], errors="coerce") if lon_col else np.nan
+        lats = pd.to_numeric(df[lat_col], errors="coerce") if lat_col else np.nan
 
         clean = pd.DataFrame({
             "doc_id": np.arange(1, n + 1, dtype=np.int32),
@@ -1505,7 +1505,7 @@ class SpatialEngineV2:
             "text": texts,
             "lon": lons,
             "lat": lats,
-        }).dropna(subset=["lon", "lat"])
+        })
 
         conn.register("_tmp_nlp_df", clean)
         sql = """
@@ -1696,6 +1696,39 @@ class SpatialEngineV2:
     # 3. Vectorized Multi-Source Spatial Fusion
     # ═══════════════════════════════════════════════════════════════════
 
+    def get_plot_observations(self, project_id=None):
+        """Aggregate measured points separately so POIs never multiply GVI samples."""
+        pid = self._resolve_project_id(project_id)
+        with self._get_project_lock(pid):
+            tables = self.ensure_project_initialized(pid)["tables"]
+            conn = self._get_connection(pid)
+            sql = """
+                SELECT p.plot_id, p.name, ST_Area_Spheroid(ST_FlipCoordinates(p.geom)) / 10000,
+                       g.gvi, g.svf, g.enc, g.clutter, a.n, t.score
+                FROM plots p
+                LEFT JOIN LATERAL (
+                    SELECT AVG(gvi) gvi, AVG(svf) svf, AVG(enclosure) enc, AVG(clutter) clutter
+                    FROM gvi WHERE ST_Intersects(p.geom, gvi.geom)
+                ) g ON true
+                LEFT JOIN LATERAL (
+                    SELECT COUNT(*) n FROM poi WHERE ST_Intersects(p.geom, poi.geom)
+                ) a ON true
+                LEFT JOIN LATERAL (
+                    SELECT AVG(sentiment) score FROM nlp WHERE ST_Intersects(p.geom, nlp.geom)
+                ) t ON true
+                WHERE p.geom IS NOT NULL ORDER BY p.plot_id
+            """
+            missing = [k for k in ("buildings", "poi", "gvi", "traffic") if not tables.get(k)]
+            keys = ("plot_id", "name", "area_ha", "gvi_mean", "svf_mean", "enclosure_mean",
+                    "clutter_mean", "poi_count", "sentiment_mean")
+            result = []
+            for row in conn.execute(sql).fetchall():
+                obs = dict(zip(keys, row, strict=True))
+                if "poi" in missing:
+                    obs["poi_count"] = None
+                result.append({**obs, "missing_layers": missing})
+            return result
+
     def build_fused_plots_table(
         self,
         project_id: str | None = None,
@@ -1725,12 +1758,11 @@ class SpatialEngineV2:
                 SELECT
                     plot_id,
                     name,
-                    GREATEST(1000.0, COALESCE(shape_area, ST_Area(geom) * ?)) AS area_m2,
+                    COALESCE(NULLIF(shape_area, 0), ST_Area_Spheroid(ST_FlipCoordinates(geom))) AS area_m2,
                     min_lon, min_lat, max_lon, max_lat
                 FROM plots
                 ORDER BY plot_id
                 """,
-                [_DEG2_TO_M2_439],
             ).fetchall()
 
             if not plot_rows:
@@ -1763,7 +1795,7 @@ class SpatialEngineV2:
                 _, _, local_deg2_m2 = _metric_factors_for_lat(center_lat)
                 area_m2 = float(area_m2)
 
-                # 1. Buildings join (direct intersection first; buffered catchment fallback if 0)
+                # Only intersecting buildings contribute to parcel statistics.
                 b_row = conn.execute(
                     """
                     SELECT
@@ -1788,44 +1820,9 @@ class SpatialEngineV2:
                 avg_floor = float(b_row[3]) if b_row else 0.0
                 hist_cnt = int(b_row[4]) if b_row else 0
 
-                if bldg_count == 0:
-                    # Buffer fallback (~250m)
-                    buf = 0.0025
-                    b_fb = conn.execute(
-                        """
-                        SELECT
-                            COUNT(b.bldg_id),
-                            COALESCE(SUM(b.footprint_m2), 0.0),
-                            COALESCE(SUM(b.footprint_m2 * b.floor), 0.0),
-                            COALESCE(AVG(b.floor), 2.5),
-                            COALESCE(SUM(CASE WHEN b.is_historical THEN 1 ELSE 0 END), 0)
-                        FROM plots p
-                        JOIN buildings b
-                          ON b.max_lon >= p.min_lon - ? AND b.min_lon <= p.max_lon + ?
-                         AND b.max_lat >= p.min_lat - ? AND b.min_lat <= p.max_lat + ?
-                         AND ST_DWithin(p.geom, b.geom, ?)
-                        WHERE p.plot_id = ?
-                        """,
-                        [buf, buf, buf, buf, buf, pid],
-                    ).fetchall()[0]
-                    if b_fb and int(b_fb[0]) > 0:
-                        bldg_count = int(b_fb[0])
-                        fp_sum = min(area_m2 * 0.42, float(b_fb[1]) * 0.35)
-                        avg_floor = float(b_fb[3])
-                        gfa_sum = fp_sum * avg_floor
-                        hist_cnt = int(b_fb[4])
-                    elif proj_id == DEFAULT_PROJECT_ID:
-                        bldg_count = max(5, int(area_m2 / 2500.0))
-                        fp_sum = area_m2 * 0.32
-                        avg_floor = 2.5
-                        gfa_sum = fp_sum * avg_floor
-
-                bcr = round(min(0.88, fp_sum / max(1.0, area_m2)), 4)
+                bcr = round(fp_sum / max(1.0, area_m2), 4)
                 far = round(gfa_sum / max(1.0, area_m2), 4)
-                if proj_id == DEFAULT_PROJECT_ID:
-                    bcr = max(0.05, bcr)
-                    far = max(0.10, far)
-                avg_floor = round(max(1.0, avg_floor), 2)
+                avg_floor = round(avg_floor, 2)
 
                 # 2. Dominant landuse join (safe when landuse table is empty in clean student projects)
                 lu_rows = conn.execute(
@@ -1863,8 +1860,6 @@ class SpatialEngineV2:
                     poi_cnt = int(p_row[0]) if p_row else 0
                     if poi_cnt > 0:
                         break
-                if poi_cnt == 0 and proj_id == DEFAULT_PROJECT_ID:
-                    poi_cnt = max(4, int(round(area_m2 / 5000.0)))
 
                 area_ha = max(0.1, area_m2 / 10000.0)
                 poi_density = round(poi_cnt / area_ha, 2)
@@ -2014,16 +2009,14 @@ class SpatialEngineV2:
             item["existing_height_m"] = round(existing_h, 1)
 
             # Determine default center lat for solar spacing if lon/lat not stored on cached table
-            lat_val = float(item.get("lat") or 43.896)
-            if "lon" not in item or "lat" not in item or not item.get("lat"):
+            if not geographic_center([item.get("lon"), item.get("lat")]):
                 pbox = self._fetch_one(conn, "SELECT min_lon, min_lat, max_lon, max_lat FROM plots WHERE plot_id = ?", [pid])
                 if pbox and pbox[0] is not None:
                     item["lon"] = round((float(pbox[0]) + float(pbox[2])) * 0.5, 6)
                     item["lat"] = round((float(pbox[1]) + float(pbox[3])) * 0.5, 6)
-                    lat_val = float(item["lat"])
                 else:
-                    item.setdefault("lon", 125.335)
-                    item.setdefault("lat", 43.896)
+                    raise ValueError(f"地块 {pid} 缺少有效空间坐标。")
+            lat_val = float(item["lat"])
 
             sch = schemes.get(pid)
             if sch and sch.get("height_m") is not None:
@@ -2103,12 +2096,12 @@ class SpatialEngineV2:
                 SELECT
                     p.plot_id,
                     p.name,
-                    GREATEST(1000.0, COALESCE(p.shape_area, ST_Area(p.geom) * ?)) AS area_m2,
-                    ST_AsGeoJSON(p.geom) AS geom_json
+                    COALESCE(NULLIF(p.shape_area, 0), ST_Area_Spheroid(ST_FlipCoordinates(p.geom))) AS area_m2,
+                    ST_AsGeoJSON(p.geom) AS geom_json,
+                    (p.min_lon + p.max_lon) / 2, (p.min_lat + p.max_lat) / 2
                 FROM plots p
                 ORDER BY p.plot_id
                 """,
-                [_DEG2_TO_M2_439],
             ).fetchall()
 
             features: list[dict[str, Any]] = []
@@ -2124,8 +2117,8 @@ class SpatialEngineV2:
                     "area_m2": area_m2,
                     "Shape_Area": area_m2,
                     "area_ha": round(area_m2 / 10000.0, 2),
-                    "lon": float(f.get("lon", 125.335)),
-                    "lat": float(f.get("lat", 43.896)),
+                    "lon": float(f.get("lon", r[4])),
+                    "lat": float(f.get("lat", r[5])),
                     "bldg_count": int(f.get("bldg_count", 0)),
                     "footprint_sum_m2": float(f.get("footprint_sum_m2", 0.0)),
                     "gfa_sum_m2": float(f.get("gfa_sum_m2", 0.0)),
@@ -2200,7 +2193,7 @@ class SpatialEngineV2:
 
             pid = int(target["plot_id"])
             area_m2 = max(500.0, float(target.get("area_m2", 10000.0)))
-            lat_val = float(target.get("lat") or 43.896)
+            lat_val = float(target["lat"])
 
             solve_mode = str(params.get("solve_mode") or "height_driven").strip().lower()
             lu_code = str(params.get("landuse_code") or target.get("landuse_code") or "MIX").strip()
@@ -2389,7 +2382,7 @@ class SpatialEngineV2:
                 continue
 
             pid = int(props.get("plot_id", 0))
-            lat_val = float(props.get("lat") or geom.centroid.y or 43.896)
+            lat_val = float(props["lat"] if props.get("lat") is not None else geom.centroid.y)
             lon_m, lat_m, _ = _metric_factors_for_lat(lat_val)
             meters_per_deg = max(1.0, (lon_m + lat_m) * 0.5)
 
@@ -2872,8 +2865,10 @@ class SpatialEngineV2:
             # Dynamic local metric center from actual road network (no hardcoded Changchun coordinates!)
             lons_mid = [0.5 * (float(r[5]) + float(r[7])) for r in road_rows if r[5] is not None and r[7] is not None]
             lats_mid = [0.5 * (float(r[6]) + float(r[8])) for r in road_rows if r[6] is not None and r[8] is not None]
-            ref_lon = float(np.mean(lons_mid)) if lons_mid else 125.335
-            ref_lat = float(np.mean(lats_mid)) if lats_mid else 43.896
+            if not lons_mid or not lats_mid:
+                raise ValueError("路网缺少有效经纬度，无法计算空间句法。")
+            ref_lon = float(np.mean(lons_mid))
+            ref_lat = float(np.mean(lats_mid))
             lon_scale, lat_scale, _ = _metric_factors_for_lat(ref_lat)
 
             segment_xy_lists: list[list[tuple[float, float]]] = []
@@ -3431,7 +3426,7 @@ class SpatialEngineV2:
                 df = conn.execute("SELECT lon, lat, volume, congestion FROM traffic ORDER BY node_id").df()
             else:  # nlp
                 fields = ["lon", "lat", "sentiment"]
-                df = conn.execute("SELECT lon, lat, sentiment FROM nlp ORDER BY doc_id").df()
+                df = conn.execute("SELECT lon, lat, sentiment FROM nlp WHERE lon IS NOT NULL AND lat IS NOT NULL ORDER BY doc_id").df()
 
         arr = np.ascontiguousarray(df[fields].to_numpy(dtype=np.float32, na_value=0.0))
         header_dict = {
@@ -3617,6 +3612,8 @@ class SpatialEngineV2:
                         (pq_dir / "road_syntax_v2.parquet").unlink(missing_ok=True)
                     except OSError as exc:
                         logger.warning("旧路网句法缓存暂时无法删除：%s", exc)
+            if proj_id == get_active_project_id() and sources.keys() & {"boundary", "plots", "roads", "buildings"}:
+                self.sync_site_context(self.get_active_project())
             return results
 
     @staticmethod
@@ -3757,16 +3754,16 @@ class SpatialEngineV2:
                 "hud": {
                     "boundary_ha": boundary_ha,
                     "building_count": int(b_row[0]) if b_row else 0,
-                    "poi_count": int(poi_cnt_row[0]) if poi_cnt_row else 342,
-                    "gvi_count": int(gvi_cnt_row[0]) if gvi_cnt_row else 447,
+                    "poi_count": int(poi_cnt_row[0]) if poi_cnt_row else 0,
+                    "gvi_count": int(gvi_cnt_row[0]) if gvi_cnt_row else 0,
                 },
                 "boundary_ha": boundary_ha,
                 "building_count": int(b_row[0]) if b_row else 0,
-                "poi_count": int(poi_cnt_row[0]) if poi_cnt_row else 342,
-                "gvi_count": int(gvi_cnt_row[0]) if gvi_cnt_row else 447,
-                "max_height": round(float(b_row[1]), 1) if b_row else 54.0,
-                "avg_height": round(float(b_row[2]), 1) if b_row else 12.6,
-                "high_rise_ratio": round(float(b_row[3]), 1) if b_row else 8.4,
+                "poi_count": int(poi_cnt_row[0]) if poi_cnt_row else 0,
+                "gvi_count": int(gvi_cnt_row[0]) if gvi_cnt_row else 0,
+                "max_height": round(float(b_row[1]), 1) if b_row and b_row[0] else None,
+                "avg_height": round(float(b_row[2]), 1) if b_row and b_row[0] else None,
+                "high_rise_ratio": round(float(b_row[3]), 1) if b_row and b_row[0] else None,
                 "poi_list": [{"Name": str(r[0]), "Lng": float(r[1]), "Lat": float(r[2])} for r in poi_rows],
                 "landuse_chart": [{"name": str(r[0]), "value": int(r[1])} for r in lu_rows],
                 "height_chart": [
@@ -3852,6 +3849,17 @@ class SpatialEngineV2:
         with plock:
             conn = self._get_connection(proj_id)
 
+            # The same pre-masked render tables as the map, never joined back into diagnostics.
+            def display_layer(layer: str) -> str:
+                fused = "fused_mvt_" + layer
+                if self._table_exists(conn, fused) and self._table_count(conn, fused):
+                    return fused
+                return layer
+
+            b_table = display_layer("buildings")
+            r_table = display_layer("roads")
+            w_table = display_layer("water")
+
             # 1. Study boundary & overall extent
             boundary_rings: list[list[tuple[float, float]]] = []
             boundary_bbox: tuple[float, float, float, float] | None = None
@@ -3871,7 +3879,7 @@ class SpatialEngineV2:
 
             # 2. Key plots with exact building counts inside each plot bbox
             plots_list: list[dict[str, Any]] = []
-            has_buildings = self._table_exists(conn, "buildings")
+            has_buildings = self._table_exists(conn, b_table)
             if self._table_exists(conn, "plots"):
                 p_rows = conn.execute(
                     "SELECT plot_id, name, min_lon, min_lat, max_lon, max_lat, ST_AsGeoJSON(geom) "
@@ -3885,7 +3893,7 @@ class SpatialEngineV2:
                     b_cnt = 0
                     if has_buildings:
                         cnt_row = conn.execute(
-                            "SELECT COUNT(*) FROM buildings "
+                            f"SELECT COUNT(*) FROM {b_table} "
                             "WHERE max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ?",
                             [p_bbox[0], p_bbox[2], p_bbox[1], p_bbox[3]],
                         ).fetchone()
@@ -3910,94 +3918,51 @@ class SpatialEngineV2:
                 )
             if boundary_bbox is None and has_buildings:
                 ext = conn.execute(
-                    "SELECT MIN(min_lon), MIN(min_lat), MAX(max_lon), MAX(max_lat) FROM buildings"
+                    f"SELECT MIN(min_lon), MIN(min_lat), MAX(max_lon), MAX(max_lat) FROM {b_table}"
                 ).fetchone()
                 if ext and ext[0] is not None and ext[2] is not None:
                     boundary_bbox = (float(ext[0]), float(ext[1]), float(ext[2]), float(ext[3]))
-            if boundary_bbox is None:
-                boundary_bbox = (125.332143, 43.891999, 125.351067, 43.908269)
+            bounds = geographic_extent(boundary_bbox) or geographic_extent(self.get_project_viewport(proj_id).get("bbox"))
+            if not bounds:
+                raise ValueError("当前工程没有有效空间范围，请先导入研究边界或地块。")
+            boundary_bbox = tuple(bounds)
 
-            # 3. Resolve scope -> focus_bbox + selected_plot
+            # Never turn an invalid/stale selection into another plot or the full study area.
             eff_scope = (scope or "all").strip().lower()
-            selected_plot: dict[str, Any] | None = None
+            if eff_scope in ("custom", "rect"):
+                eff_scope = "bbox"
+            selected_plot = None
             focus_bbox = boundary_bbox
-
-            valid_bbox: tuple[float, float, float, float] | None = None
-            if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
-                try:
-                    x0, y0, x1, y1 = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
-                    if all(math.isfinite(v) for v in (x0, y0, x1, y1)):
-                        lo_x, hi_x = min(x0, x1), max(x0, x1)
-                        lo_y, hi_y = min(y0, y1), max(y0, y1)
-                        if (hi_x - lo_x) >= 1e-5 and (hi_y - lo_y) >= 1e-5:
-                            valid_bbox = (lo_x, lo_y, hi_x, hi_y)
-                except Exception:
-                    valid_bbox = None
-
-            if valid_bbox is not None and eff_scope in ("bbox", "custom", "rect"):
-                eff_scope = "bbox"
-                focus_bbox = valid_bbox
-            elif valid_bbox is not None and eff_scope == "all" and not plot_id and not plot_name:
-                eff_scope = "bbox"
-                focus_bbox = valid_bbox
-            elif eff_scope == "plot" or (eff_scope != "all" and (plot_id is not None or plot_name)):
-                matched: dict[str, Any] | None = None
-                if plot_id is not None and str(plot_id).strip():
-                    raw_id = str(plot_id).strip()
-                    num_match = re.search(r"(\d+)", raw_id)
-                    norm_num = str(int(num_match.group(1))) if num_match else raw_id
-                    for p in plots_list:
-                        if p["plot_id"] == raw_id or p["plot_id"] == norm_num:
-                            matched = p
-                            break
-                if matched is None and plot_name and str(plot_name).strip():
-                    target_n = str(plot_name).strip()
-                    for p in plots_list:
-                        if p["name"] == target_n:
-                            matched = p
-                            break
-                    if matched is None:
-                        for p in plots_list:
-                            if p["name"] in target_n or target_n in p["name"]:
-                                matched = p
-                                break
-                    if matched is None:
-                        # Fuzzy overlap on 2-char CJK substrings (e.g. "长春水产大市场" -> "农贸水产市场")
-                        best_score = 0
-                        for p in plots_list:
-                            pname = p["name"]
-                            score = sum(
-                                1
-                                for i in range(max(0, len(pname) - 1))
-                                if pname[i : i + 2] in target_n
-                            )
-                            if score > best_score:
-                                best_score = score
-                                matched = p
-                        if best_score == 0:
-                            matched = None
-                if matched is not None:
-                    eff_scope = "plot"
-                    selected_plot = matched
-                    focus_bbox = (
-                        matched["bbox"][0],
-                        matched["bbox"][1],
-                        matched["bbox"][2],
-                        matched["bbox"][3],
-                    )
-                else:
-                    eff_scope = "all"
-                    focus_bbox = boundary_bbox
-            else:
-                eff_scope = "all"
-                focus_bbox = boundary_bbox
+            if eff_scope == "bbox":
+                selection = geographic_extent(bbox)
+                if not selection or min(selection[2] - selection[0], selection[3] - selection[1]) < 1e-5:
+                    raise ValueError("框选范围无效或过小，请重新框选。")
+                if (selection[2] <= bounds[0] or selection[0] >= bounds[2]
+                        or selection[3] <= bounds[1] or selection[1] >= bounds[3]):
+                    raise ValueError("框选范围不在当前工程内，请重新框选。")
+                focus_bbox = tuple(selection)
+            elif eff_scope == "plot":
+                key = str(plot_id).strip() if plot_id is not None else ""
+                if match := re.fullmatch(r"(?:plot_)?([0-9]+)", key):
+                    key = str(int(match.group(1)))
+                name = str(plot_name or "").strip()
+                matches = [p for p in plots_list if (key or name) and (not key or p["plot_id"] == key)
+                           and (not name or p["name"].strip() == name)]
+                if len(matches) != 1 or not geographic_extent(matches[0]["bbox"]):
+                    raise ValueError("当前工程无法唯一匹配所选地块，请刷新后重选。")
+                selected_plot = matches[0]
+                focus_bbox = tuple(selected_plot["bbox"])
+            elif eff_scope != "all":
+                raise ValueError("不支持的白模范围，请重新选择。")
 
             # 4. Expand query bbox generously so rotated 3D & wide 4:3 frames have seamless urban context edge-to-edge
             pad_ratio = (
                 float(context_pad_ratio)
                 if context_pad_ratio is not None
-                else (0.55 if eff_scope == "plot" else 0.35 if eff_scope == "bbox" else 0.38)
+                else _CONTEXT_PAD_RATIO.get(eff_scope, _CONTEXT_PAD_RATIO["all"])
             )
+            if not math.isfinite(pad_ratio) or not 0 <= pad_ratio <= 8:
+                raise ValueError("白模周边扩展比例无效。")
             span_x = max(focus_bbox[2] - focus_bbox[0], 0.0008)
             span_y = max(focus_bbox[3] - focus_bbox[1], 0.0008)
             q_bbox = (
@@ -4014,12 +3979,13 @@ class SpatialEngineV2:
                     "SELECT bldg_id, COALESCE(floor, 3), COALESCE(height_m, 10.5), "
                     "COALESCE(is_historical, FALSE), COALESCE(prop_style, 'normal'), "
                     "ST_AsGeoJSON(geom) "
-                    "FROM buildings "
+                    f"FROM {b_table} "
                     "WHERE geom IS NOT NULL "
                     "  AND max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ? "
-                    "ORDER BY COALESCE(footprint_m2, 0) DESC "
-                    "LIMIT ?",
-                    [q_bbox[0], q_bbox[2], q_bbox[1], q_bbox[3], int(max_buildings)],
+                    "ORDER BY (max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ?) DESC, "
+                    "COALESCE(footprint_m2, 0) DESC, bldg_id LIMIT ?",
+                    [q_bbox[0], q_bbox[2], q_bbox[1], q_bbox[3],
+                     focus_bbox[0], focus_bbox[2], focus_bbox[1], focus_bbox[3], int(max_buildings)],
                 ).fetchall()
                 for row in bldg_rows:
                     rings = self._extract_geojson_rings(row[5])
@@ -4048,10 +4014,10 @@ class SpatialEngineV2:
 
             # 6. Query roads overlapping query_bbox
             roads: list[dict[str, Any]] = []
-            if self._table_exists(conn, "roads"):
+            if self._table_exists(conn, r_table):
                 r_rows = conn.execute(
                     "SELECT COALESCE(fclass, ''), COALESCE(level, 3), ST_AsGeoJSON(geom) "
-                    "FROM roads "
+                    f"FROM {r_table} "
                     "WHERE geom IS NOT NULL "
                     "  AND max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ? "
                     "LIMIT 4000",
@@ -4070,10 +4036,10 @@ class SpatialEngineV2:
 
             # 7. Query water bodies overlapping query_bbox
             water: list[dict[str, Any]] = []
-            if self._table_exists(conn, "water"):
+            if self._table_exists(conn, w_table):
                 w_rows = conn.execute(
                     "SELECT COALESCE(fclass, ''), ST_AsGeoJSON(geom) "
-                    "FROM water "
+                    f"FROM {w_table} "
                     "WHERE geom IS NOT NULL "
                     "  AND max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ? "
                     "LIMIT 1000",

@@ -22,9 +22,10 @@ from typing import Any, TypeVar
 F = TypeVar("F", bound=Callable[..., Any])
 
 _LOCK = threading.RLock()
-_ACTIVE_PROJECT_ID: str = "changchun_default"
+DEFAULT_PROJECT_ID = "changchun_default"
+_ACTIVE_PROJECT_ID: str = DEFAULT_PROJECT_ID
 _BOUND_PROJECT_ID: ContextVar[str | None] = ContextVar("bound_project_id", default=None)
-_PROJECT_STATES: dict[str, dict[str, Any]] = {"changchun_default": {}}
+_PROJECT_STATES: dict[str, dict[str, Any]] = {DEFAULT_PROJECT_ID: {}}
 _DATA_CACHES: list[_MemoryCache] = []
 _RESOURCE_CACHES: list[_MemoryCache] = []
 
@@ -43,6 +44,9 @@ def is_streamlit_runtime() -> bool:
 
 def _get_st_session_state() -> Any | None:
     """Safely return st.session_state if streamlit is imported and accessible."""
+    # A worker bound to a submitted project must not read or write the foreground session.
+    if _BOUND_PROJECT_ID.get() is not None:
+        return None
     st_mod = sys.modules.get("streamlit")
     if st_mod is None:
         return None
@@ -77,7 +81,7 @@ def bind_project(project_id: str):
 def set_active_project_id(project_id: str, clear_cache: bool = True) -> str:
     """Switch active project workspace ID and optionally flush in-memory caches."""
     global _ACTIVE_PROJECT_ID
-    clean_id = (project_id or "changchun_default").strip() or "changchun_default"
+    clean_id = (project_id or DEFAULT_PROJECT_ID).strip() or DEFAULT_PROJECT_ID
     with _LOCK:
         _ACTIVE_PROJECT_ID = clean_id
         _PROJECT_STATES.setdefault(clean_id, {})

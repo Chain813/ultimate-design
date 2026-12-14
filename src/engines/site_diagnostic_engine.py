@@ -6,6 +6,7 @@ Usage:
 
 import json
 import logging
+import math
 from typing import Any
 
 import numpy as np
@@ -15,29 +16,30 @@ from shapely.geometry import shape
 
 from src.config import DATA_FILES, SHP_FILES
 from src.config.runtime import resolve_path
-from src.core.runtime_adapter import cache_data, get_state
+from src.config.site import get_default_plot_name, get_site_config, uses_demo_site
+from src.core.runtime_adapter import DEFAULT_PROJECT_ID, cache_data, get_active_project_id
 
 logger = logging.getLogger("ultimateDESIGN")
 
 
-def _load_custom_site_fallback() -> dict[str, Any]:
-    """Load custom_site.json or runtime_state/session_state['custom_site_context'] if active."""
-    try:
-        cs = get_state("custom_site_context")
-        if cs and isinstance(cs, dict):
-            return cs
-    except Exception:
-        pass
-    try:
-        p = resolve_path("config/custom_site.json")
-        if p.exists():
-            with p.open("r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    return data
-    except Exception:
-        pass
-    return {}
+def metric(*values):
+    """First finite value, preserving zero."""
+    for value in values:
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            n = float(value)
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if math.isfinite(n):
+            return n
+    return None
+
+
+def _measured_mpi(area_ha, poi_count, gvi):
+    if None in (area_ha, poi_count, gvi) or area_ha <= 0:
+        return None
+    return round(40 * min(1, area_ha / 15) + 30 * min(1, poi_count / 20) + 30 * (1 - gvi / 100), 1)
 
 
 def _compute_geodesic_area_m2(geom_dict: dict[str, Any]) -> float:
@@ -82,91 +84,98 @@ def _load_nlp_data() -> pd.DataFrame:
         return pd.DataFrame()
 
 
-def _diagnostics_from_candidate_plots(candidate_plots: list[dict[str, Any]], global_sentiment: float) -> list[dict[str, Any]]:
-    """Build plot diagnostics list from custom_site candidate_plots/plots when Key_Plots_District.json is not updated."""
-    results = []
-    for idx, p in enumerate(candidate_plots):
-        if not isinstance(p, dict):
-            continue
-        name = str(p.get("name") or p.get("Name") or f"地块_{idx + 1}")
-        area_sqm = float(p.get("Shape_Area") or p.get("area_m2") or (float(p.get("area_ha", 0.0)) * 10000.0))
-        if area_sqm <= 0 and p.get("geometry"):
-            area_sqm = _compute_geodesic_area_m2(p["geometry"])
-        if area_sqm <= 0:
-            area_sqm = 35000.0
+_OBS = {"gvi_mean": "gvi", "svf_mean": "svf", "poi_count": "poi", "clutter_mean": "clutter",
+        "enclosure_mean": "enclosure", "sentiment_mean": "sentiment"}
 
-        poi_count = int(p.get("poi") or p.get("poi_count") or 18)
-        gvi_mean = round(float(p.get("gvi") or p.get("gvi_mean") or 16.0), 2)
-        svf_mean = round(float(p.get("svf") or p.get("svf_mean") or 0.55), 2)
-        enc_mean = round(float(p.get("enclosure_mean") or 0.42), 2)
-        clu_mean = round(float(p.get("clutter_mean") or 0.25), 2)
 
-        s_i = min(1.0, area_sqm / 150000.0)
-        d_i = min(1.0, poi_count / 20.0) if poi_count > 0 else 0.3
-        e_i = gvi_mean / 100.0 if gvi_mean > 0 else 0.3
-        mpi = (0.4 * s_i + 0.3 * d_i + 0.3 * (1.0 - e_i)) * 100.0
+def _candidate(p, i):
+    d = {**p, **(p.get("properties") or {})}
+    area = metric(d.get("area_ha"))
+    if area is None:
+        sqm = metric(d.get("Shape_Area"), d.get("area_m2"))
+        if not sqm and d.get("geometry"):
+            sqm = _compute_geodesic_area_m2(d["geometry"])
+        area = sqm / 10000 if sqm else None
+    obs = {k: metric(d.get(k), d.get(v)) for k, v in _OBS.items()}
+    mpi = _measured_mpi(area, obs["poi_count"], obs["gvi_mean"])
+    return {**obs, "area_ha": area, "plot_id": d.get("plot_id", d.get("OBJECTID", i)),
+            "name": d.get("name") or d.get("Name") or f"地块_{i}",
+            "mpi_score": metric(d.get("mpi_score"), d.get("mpi"), mpi)}
 
-        results.append({
-            "name": name,
-            "area_ha": round(area_sqm / 10000.0, 2),
-            "gvi_mean": gvi_mean,
-            "svf_mean": svf_mean,
-            "enclosure_mean": enc_mean,
-            "clutter_mean": clu_mean,
-            "poi_count": poi_count,
-            "sentiment_mean": global_sentiment,
-            "mpi_score": round(mpi, 1),
-        })
-    return results
+
+def get_plot_diagnostics() -> list[dict]:
+    if uses_demo_site():
+        return _demo_plot_diagnostics()
+    cfg = get_site_config()
+    plots = cfg.get("candidate_plots") or cfg.get("plots")
+    if plots:
+        return [_candidate(p, i) for i, p in enumerate(plots, 1) if isinstance(p, dict)]
+    pid = get_active_project_id()
+    if pid == DEFAULT_PROJECT_ID:
+        return []
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+    engine = get_spatial_engine_v2()
+    if pid not in {p["project_id"] for p in engine.list_projects()}:
+        return []
+    return engine.get_plot_observations(pid)
+
+
+def resolve_project_plot(plot_name=None, plot_id=None):
+    """Resolve measured data and locked inputs from the same workspace and parcel."""
+    from src.workflow.stage_data_bus import get_stage_bus
+
+    bus = get_stage_bus()
+    candidates = [dict(d) for d in get_plot_diagnostics()]
+    ranking = bus.get("05_mpi_ranking")
+    for r in ranking if isinstance(ranking, list) else []:
+        if isinstance(r, dict):
+            for d in candidates:
+                if r.get("name", r.get("地块名称")) == d["name"] and not d.get("missing_layers"):
+                    d["mpi_score"] = metric(r.get("mpi_score"), r.get("MPI 得分"), d.get("mpi_score"))
+
+    def match(d):
+        return (plot_id is None or str(d.get("plot_id")) == str(plot_id)) and (not plot_name or d["name"] == plot_name)
+
+    locked = next((v for v in (bus.get(f"{i}_target_plot") for i in ("04", "05", "07"))
+                   if isinstance(v, dict) and v.get("name") and match(v)), {})
+    plot_name = plot_name or locked.get("name")
+    plot_id = plot_id if plot_id is not None else locked.get("plot_id")
+    found = max(filter(match, candidates), key=lambda d: metric(d.get("mpi_score"), -1), default={})
+    tp = {**found, **locked}
+    tp["name"] = tp.get("name") or plot_name or get_default_plot_name()
+    tp.setdefault("plot_id", plot_id)
+    tp["area_ha"] = metric(tp.get("area_ha"), tp.get("area"))
+    missing = found.get("missing_layers", tp.get("missing_layers"))
+    tp["mpi"] = tp["mpi_score"] = None if missing else metric(tp.get("mpi"), tp.get("mpi_score"))
+    nested = locked.get("metrics") or {}
+    for k, alias in _OBS.items():
+        tp[k] = metric(locked.get(k), nested.get(alias), found.get(k))
+    limits = get_site_config().get("regulatory_limits") or {}
+    for k, field in (("far_max", "far_max"), ("height_max", "general_zone_height_limit_m"),
+                     ("core_height_max", "core_zone_height_limit_m"), ("density_max", "building_density_max_pct"),
+                     ("green_min", "green_ratio_min_pct")):
+        value = metric(tp.get(k), limits.get(field))
+        if value is not None:
+            tp[k] = value
+    return tp, candidates
 
 
 @cache_data(ttl=600)
-def get_plot_diagnostics() -> list:
-    """Multi-dimensional diagnosis for each key plot.
-
-    Returns list[dict] with fields: name, area_ha, gvi_mean, svf_mean,
-    enclosure_mean, clutter_mean, poi_count, sentiment_mean, mpi_score.
-    """
+def _demo_plot_diagnostics() -> list:
+    """Only the explicitly selected demonstration project uses the bundled tables."""
     plots_path = resolve_path(str(SHP_FILES["plots"]))
-    custom_site = _load_custom_site_fallback()
-    candidate_plots = custom_site.get("candidate_plots") or custom_site.get("plots") or []
-
-    df_nlp = _load_nlp_data()
-    global_sentiment = 0.0
-    if not df_nlp.empty and "Score" in df_nlp.columns:
-        global_sentiment = round(float(df_nlp["Score"].mean()), 3)
-
-    if not plots_path.exists():
-        if candidate_plots:
-            return _diagnostics_from_candidate_plots(candidate_plots, global_sentiment)
+    if not plots_path.is_file():
         return []
-
     try:
-        with plots_path.open("r", encoding="utf-8") as f:
-            geo = json.load(f)
-    except Exception:
-        if candidate_plots:
-            return _diagnostics_from_candidate_plots(candidate_plots, global_sentiment)
+        geo = json.loads(plots_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
         return []
-
     features = geo.get("features", [])
-    if not features and candidate_plots:
-        return _diagnostics_from_candidate_plots(candidate_plots, global_sentiment)
-
-    # Check if custom_site has candidate_plots for a non-Changchun site while Key_Plots_District.json wasn't updated yet
-    if candidate_plots and features:
-        first_feat_name = str(features[0].get("properties", {}).get("name") or features[0].get("properties", {}).get("Name") or "")
-        cs_city = str(custom_site.get("city", ""))
-        cs_name = str(custom_site.get("name", ""))
-        cand_names = {str(p.get("name") or p.get("Name") or "") for p in candidate_plots if isinstance(p, dict)}
-        if (
-            first_feat_name == "农贸水产市场"
-            and "农贸水产市场" not in cand_names
-            and "长春" not in cs_city
-            and "伪满" not in cs_name
-        ):
-            return _diagnostics_from_candidate_plots(candidate_plots, global_sentiment)
-
+    df_nlp = _load_nlp_data()
+    global_sentiment = None
+    if not df_nlp.empty and "Score" in df_nlp.columns:
+        global_sentiment = metric(df_nlp["Score"].mean())
     try:
         from src.engines.spatial_engine import get_merged_poi_data
         df_poi = get_merged_poi_data()
@@ -220,29 +229,14 @@ def get_plot_diagnostics() -> list:
         poi_count = _count_in_bbox_vec(poi_coords, bbox)
         gvi_mean, svf_mean, enc_mean, clu_mean = _spatial_means_in_bbox_vec(sp_coords, sp_cols, bbox)
 
-        # Fallback to feature-level properties if no Changchun CSV points fall inside this plot's bbox
-        if poi_count == 0 and (props.get("poi") or props.get("poi_count")):
-            try:
-                poi_count = int(props.get("poi") or props.get("poi_count"))
-            except (ValueError, TypeError):
-                pass
-        if gvi_mean == 0.0 and (props.get("gvi") or props.get("gvi_mean")):
-            try:
-                gvi_mean = round(float(props.get("gvi") or props.get("gvi_mean")), 2)
-            except (ValueError, TypeError):
-                pass
-        if svf_mean == 0.0 and (props.get("svf") or props.get("svf_mean")):
-            try:
-                svf_mean = round(float(props.get("svf") or props.get("svf_mean")), 2)
-            except (ValueError, TypeError):
-                pass
-
-        s_i = min(1.0, area_sqm / 150000.0)
-        d_i = min(1.0, poi_count / 20.0) if poi_count > 0 else 0.3
-        e_i = gvi_mean / 100.0 if gvi_mean > 0 else 0.3
-        mpi = (0.4 * s_i + 0.3 * d_i + 0.3 * (1.0 - e_i)) * 100.0
+        if poi_coords is None or poi_count == 0:
+            poi_count = metric(props.get("poi"), props.get("poi_count"), poi_count if poi_coords else None)
+        gvi_mean = metric(gvi_mean, props.get("gvi"), props.get("gvi_mean"))
+        svf_mean = metric(svf_mean, props.get("svf"), props.get("svf_mean"))
+        mpi = _measured_mpi(area_sqm / 10000, poi_count, gvi_mean)
 
         results.append({
+            "plot_id": props.get("OBJECTID", idx + 1),
             "name": str(name),
             "area_ha": round(area_sqm / 10000.0, 2),
             "gvi_mean": gvi_mean,
@@ -251,10 +245,13 @@ def get_plot_diagnostics() -> list:
             "clutter_mean": clu_mean,
             "poi_count": poi_count,
             "sentiment_mean": global_sentiment,
-            "mpi_score": round(mpi, 1),
+            "mpi_score": mpi,
         })
 
     return results
+
+
+get_plot_diagnostics.clear = _demo_plot_diagnostics.clear
 
 
 def _count_in_bbox_vec(coords_tuple, bbox):
@@ -269,16 +266,13 @@ def _count_in_bbox_vec(coords_tuple, bbox):
 def _spatial_means_in_bbox_vec(coords_tuple, col_arrays, bbox):
     """Vectorized spatial metric means using pre-extracted numpy arrays."""
     if coords_tuple is None:
-        return 0.0, 0.0, 0.0, 0.0
+        return (None,) * 4
     lngs, lats = coords_tuple
     mask = (lngs >= bbox[0]) & (lngs <= bbox[1]) & (lats >= bbox[2]) & (lats <= bbox[3])
     if not np.any(mask):
-        return 0.0, 0.0, 0.0, 0.0
-    gvi = round(float(col_arrays["GVI"][mask].mean()), 2) if "GVI" in col_arrays else 0.0
-    svf = round(float(col_arrays["SVF"][mask].mean()), 2) if "SVF" in col_arrays else 0.0
-    enc = round(float(col_arrays["Enclosure"][mask].mean()), 2) if "Enclosure" in col_arrays else 0.0
-    clu = round(float(col_arrays["Clutter"][mask].mean()), 2) if "Clutter" in col_arrays else 0.0
-    return gvi, svf, enc, clu
+        return (None,) * 4
+    return tuple(metric(col_arrays[k][mask].mean()) if k in col_arrays else None
+                 for k in ("GVI", "SVF", "Enclosure", "Clutter"))
 
 
 # ═══════════════════════════════════════════

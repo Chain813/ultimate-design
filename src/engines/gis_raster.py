@@ -100,6 +100,11 @@ def _get_boundary_range():
     """从当前激活边界或 Boundary_Scope.geojson 计算统一坐标范围。"""
     from src.config import GIS_FILES
 
+    from src.config.site import get_site_fallback_bbox, uses_demo_site
+
+    if not uses_demo_site():
+        bounds = get_site_fallback_bbox()
+        return ((bounds[0], bounds[2]), (bounds[1], bounds[3])) if bounds else (None, None)
     boundary_path = GIS_FILES.get("boundary", ROOT / "data/gis/Boundary_Scope.geojson")
     if boundary_path.exists():
         with open(boundary_path, "r", encoding="utf-8") as f:
@@ -257,9 +262,11 @@ def render_landuse_overlay(
         return PILImage.new("RGB", (width, height), (0, 0, 0))
     with open(landuse_path, "r", encoding="utf-8") as f:
         data = json.load(f)
-    features = data.get("features", [])
-    if not features:
-        return PILImage.new("RGB", (width, height), (0, 0, 0))
+    return render_landuse_features(data.get("features", []), width, height, lng_range, lat_range)
+
+
+def render_landuse_features(features, width, height, lng_range=None, lat_range=None):
+    """Render an already-resolved project layer without re-reading a global demo file."""
     all_lngs, all_lats = [], []
     for feat in features:
         _collect_coords(feat["geometry"], all_lngs, all_lats)
@@ -292,7 +299,7 @@ def render_landuse_overlay(
     }
     for feat in features:
         props = feat.get("properties", {})
-        land_type = props.get("land_type", props.get("LandUse", ""))
-        color = landuse_colors.get(land_type, (60, 60, 60))
+        land_type = str(props.get("lu_type") or props.get("land_type") or props.get("LandUse") or "")
+        color = next((value for name, value in landuse_colors.items() if name in land_type), (60, 60, 60))
         _draw_geometry_filled(draw, feat["geometry"], to_pixel, color)
     return img

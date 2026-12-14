@@ -213,7 +213,7 @@ class GeminiVideoEngine:
         self.model = (model or OMNI_VIDEO_MODEL).strip()
         self.timeout = timeout
 
-    def _poll_and_download_uri(
+    def download_uri(
         self,
         file_uri: str,
         output_path: Path,
@@ -299,6 +299,8 @@ class GeminiVideoEngine:
         use_uri_delivery: bool | None = None,
         on_progress: Callable[[int, str], None] | None = None,
         check_cancelled: Callable[[], None] | None = None,
+        idempotency_key: str | None = None,
+        on_file_ready: Callable[[str, str], None] | None = None,
     ) -> GeminiVideoResult:
         """Generate, interpolate, edit, or extend video via `gemini-omni-1.2-flash`."""
         if not self.api_key:
@@ -418,7 +420,7 @@ class GeminiVideoEngine:
         headers = {
             "x-goog-api-key": self.api_key,
             "Content-Type": "application/json",
-            "Idempotency-Key": f"omni_{uuid.uuid4().hex}",
+            "Idempotency-Key": idempotency_key or f"omni_{uuid.uuid4().hex}",
         }
 
         if check_cancelled:
@@ -465,7 +467,10 @@ class GeminiVideoEngine:
             tmp_path.replace(output_path)
             file_size = len(raw_bytes)
         elif video_uri:
-            file_size = self._poll_and_download_uri(
+            # Persist a provider file handle, not a signed URL, before the first GET.
+            if on_file_ready is not None:
+                on_file_ready(str(resp_json.get("id") or ""), f"files/{_extract_file_id(video_uri)}")
+            file_size = self.download_uri(
                 video_uri,
                 output_path,
                 on_progress=on_progress,

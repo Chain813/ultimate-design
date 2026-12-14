@@ -20,7 +20,7 @@ from desktop.backend.job_manager import get_job_manager
 from desktop.backend.routers.urban_draw import get_active_urban_draw_device_token
 from src.config.loader import load_global_config, load_rag_knowledge
 from src.config.paths import DATA_DIR, DATA_FILES, ROOT_DIR
-from src.config.site import get_site_city, get_site_name
+from src.config.site import geographic_extent, get_site_city, get_site_name
 from src.config.user_settings import (
     DEFAULT_SETTINGS,
     get_effective_setting,
@@ -242,8 +242,8 @@ def get_engines_hud() -> dict[str, Any]:
         "status": "ok",
         "version": __version__,
         "active_project_id": get_active_project_id(),
-        "site_name": get_site_name() or "长春伪满皇宫周边历史街区",
-        "city_name": get_site_city() or "长春",
+        "site_name": get_site_name() or "未命名基地",
+        "city_name": get_site_city() or "",
         "total_buildings": total_buildings,
         "total_plots": total_plots,
         "total_roads": total_roads,
@@ -853,6 +853,8 @@ def list_projects() -> dict[str, Any]:
 def _sync_custom_site_context(engine: Any, project_meta: dict[str, Any]) -> dict[str, Any]:
     """Synchronize active custom_site_context and return project viewport."""
     pid = str(project_meta.get("project_id") or "changchun_default")
+    if hasattr(engine, "sync_site_context"):
+        return engine.sync_site_context(project_meta)
     viewport = engine.get_project_viewport(pid) if hasattr(engine, "get_project_viewport") else {}
     if pid == "changchun_default":
         runtime_state.pop("custom_site_context", None)
@@ -860,7 +862,8 @@ def _sync_custom_site_context(engine: Any, project_meta: dict[str, Any]) -> dict
         runtime_state["custom_site_context"] = {
             "name": str(project_meta.get("name") or pid),
             "city": str(project_meta.get("city") or "自定义城市"),
-            "center": viewport.get("center") or [125.335, 43.896],
+            "project_id": pid, "center": viewport.get("center"),
+            "bbox": viewport.get("bbox"), "viewport": viewport,
         }
     return viewport
 
@@ -905,6 +908,8 @@ def create_project(payload: dict[str, Any] = Body(default_factory=dict)) -> dict
         resolved_bb, _ = resolve_place_bbox(f"{city} {name}")
         bbox = resolved_bb
 
+    if bbox is not None and not geographic_extent(bbox):
+        raise HTTPException(422, "请提供完整有效的工程经纬度范围。")
     switch = bool(payload.get("switch", True))
     engine = get_spatial_engine_v2()
 

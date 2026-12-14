@@ -10,20 +10,9 @@ export interface StudioFeatureProps {
 }
 
 const DEFAULT_FALLBACK_PLOT: FusedPlot = {
-  plot_id: "CC-CORE-01",
-  name: "人民大街历史风貌核心更新单元",
-  area_m2: 148500,
-  bldg_count: 42,
-  bcr: 0.34,
-  far: 1.92,
-  avg_floor: 5.6,
-  dominant_landuse: "商住混合与历史风貌特色街区",
-  poi_density: 68.4,
-  gvi_mean: 21.0,
-  svf_mean: 44.0,
-  syntax_int_mean: 1.48,
-  mpi_score: 86.5,
-  priority_tier: "近期示范更新 (Tier 1)",
+  plot_id: "", name: "待选择地块", dominant_landuse: "待核实", priority_tier: "待评估",
+  area_m2: NaN, bldg_count: NaN, bcr: NaN, far: NaN, avg_floor: NaN, poi_density: NaN,
+  gvi_mean: NaN, svf_mean: NaN, syntax_int_mean: NaN, mpi_score: NaN,
 };
 
 export function useTargetPlot() {

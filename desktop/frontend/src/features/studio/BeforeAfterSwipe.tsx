@@ -134,37 +134,7 @@ export function BeforeAfterSwipe({
               className="pointer-events-none absolute inset-0 h-full w-full select-none object-cover"
             />
           ) : (
-            <svg
-              viewBox="0 0 600 310"
-              className="pointer-events-none absolute inset-0 h-full w-full select-none"
-              preserveAspectRatio="none"
-            >
-              <rect width="600" height="310" fill="#F2F6F3" />
-              <rect x="0" y="135" width="600" height="58" fill="#B7E4C7" opacity="0.6" />
-              <circle cx="170" cy="164" r="36" fill="#74C69D" opacity="0.5" />
-              <circle cx="420" cy="164" r="42" fill="#74C69D" opacity="0.5" />
-              <path
-                d="M 0 164 L 600 164"
-                stroke="#248A3D"
-                strokeWidth="8"
-                strokeDasharray="10 6"
-              />
-              <rect x="45" y="38" width="110" height="78" rx="8" fill="#0071E3" opacity="0.82" />
-              <rect x="185" y="42" width="135" height="74" rx="8" fill="#3B82F6" opacity="0.78" />
-              <rect x="350" y="34" width="190" height="82" rx="8" fill="#248A3D" opacity="0.82" />
-              <rect x="60" y="210" width="150" height="72" rx="8" fill="#0071E3" opacity="0.76" />
-              <rect x="240" y="206" width="145" height="76" rx="8" fill="#475569" opacity="0.82" />
-              <rect x="415" y="208" width="135" height="74" rx="8" fill="#B25000" opacity="0.78" />
-              <text x="58" y="82" fill="#ffffff" fontSize="12" fontWeight="600">
-                红砖合院活化与暖廊书吧
-              </text>
-              <text x="366" y="80" fill="#ffffff" fontSize="12" fontWeight="600">
-                下沉雨水花园与林荫商业界面
-              </text>
-              <text x="252" y="248" fill="#ffffff" fontSize="11.5" fontWeight="600">
-                社区养老驿站与全龄活动核
-              </text>
-            </svg>
+            <span className="m-auto">待提供方案图</span>
           )}
           <div className="relative z-10 flex justify-end">
             <span className="rounded-full bg-black/68 px-2.5 py-1 text-[11px] font-medium text-white backdrop-blur-sm">
@@ -189,32 +159,7 @@ export function BeforeAfterSwipe({
               className="pointer-events-none absolute inset-0 h-full w-full select-none object-cover"
             />
           ) : (
-            <svg
-              viewBox="0 0 600 310"
-              className="pointer-events-none absolute inset-0 h-full w-full select-none"
-              preserveAspectRatio="none"
-            >
-              <rect width="600" height="310" fill="#E5E7EB" />
-              <rect x="0" y="142" width="600" height="44" fill="#9CA3AF" />
-              <path
-                d="M 0 164 L 600 164"
-                stroke="#4B5563"
-                strokeWidth="4"
-                strokeDasharray="14 10"
-              />
-              <rect x="40" y="32" width="120" height="95" fill="#6B7280" />
-              <rect x="175" y="35" width="150" height="92" fill="#64748B" />
-              <rect x="345" y="30" width="200" height="96" fill="#475569" />
-              <rect x="55" y="200" width="160" height="86" fill="#64748B" />
-              <rect x="235" y="198" width="155" height="88" fill="#6B7280" />
-              <rect x="410" y="202" width="140" height="82" fill="#475569" />
-              <text x="55" y="84" fill="#ffffff" fontSize="12" fontWeight="600">
-                现状围墙阻隔 · 院落采光局促
-              </text>
-              <text x="70" y="246" fill="#ffffff" fontSize="11.5" fontWeight="600">
-                路侧占道停车 · 绿视率偏低
-              </text>
-            </svg>
+            <span className="m-auto">待提供现状图</span>
           )}
           <div className="relative z-10 flex justify-start">
             <span className="rounded-full bg-black/68 px-2.5 py-1 text-[11px] font-medium text-white backdrop-blur-sm">

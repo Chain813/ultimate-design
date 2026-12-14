@@ -37,6 +37,8 @@ import { StudioFeatureSlots, type StudioFeatureProps } from "../studioFeature";
 import { MaskInpaintModal } from "./MaskInpaintModal";
 import { NanoBananaInspector } from "./NanoBananaInspector";
 import { SvgPreviewModal } from "./SvgPreviewModal";
+import { ImageLightbox } from "./ImageLightbox";
+import { downloadMedia } from "./mediaActions";
 import type {
   ImageStudioMode,
   NanoBananaCatalog,
@@ -108,6 +110,7 @@ function parseBalanceYuan(text?: string | null): string | undefined {
 export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFeatureProps) {
   const {
     navigateToStudio,
+    activeProjectId,
     settingsOpen,
     setSettingsOpen,
     openUrbanDrawRecharge,
@@ -165,6 +168,9 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
   const [svgModalUrl, setSvgModalUrl] = useState<string | null>(null);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const submitLock = useRef(false);
+  const observedJob = useRef<string | null>(null);
   const [jobProgress, setJobProgress] = useState(0);
   const [jobMessage, setJobMessage] = useState("");
   const [uploading, setUploading] = useState(false);
@@ -200,6 +206,18 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
       }, 3600);
     }
   }, []);
+
+  const handleDownload = useCallback(
+    async (url: string) => {
+      try {
+        await downloadMedia(url);
+        showNotice("已开始下载");
+      } catch (err) {
+        showNotice(err instanceof Error ? err.message : "下载失败", "error");
+      }
+    },
+    [showNotice]
+  );
 
   const clearComposerContext = useCallback(() => {
     setChainState(null);
@@ -277,19 +295,10 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
     });
   }, [urbanDrawLastPaidAt]);
 
-  // Escape dismissal for lightbox modal
   useEffect(() => {
-    if (!lightboxUrl) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        setLightboxUrl(null);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [lightboxUrl]);
+    setAttachments((items) => items.filter((item) => !item.project_id || item.project_id === activeProjectId));
+    setMaskMedia(null);
+  }, [activeProjectId]);
 
   const handleSelectModel = (modelId: string) => {
     setSelectedModel(modelId);
@@ -402,13 +411,25 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
   const handleCaptureSiteBase = async () => {
     setCapturingSite(true);
     try {
+      const controlMode = siteControlMode === "depth" ? "white_model" : "canny";
       const item = await apiPost<UploadedMediaItem>("/api/v1/nano-banana/capture-site-base", {
+        project_id: activeProjectId,
+        scope: "all",
         view_preset: siteViewPreset,
-        control_mode: siteControlMode,
+        control_mode: controlMode,
+        width: 2048,
+        height: 1152,
       });
       if (!mountedRef.current) return;
+      if (!item.path || !item.url || item.project_id !== activeProjectId ||
+          useStudioStore.getState().activeProjectId !== activeProjectId ||
+          item.view_preset !== siteViewPreset || item.control_mode !== controlMode || item.scope !== "all") {
+        throw new Error("工程或白模参数已变化，未添加旧底图，请重新截取。");
+      }
       setMaskMedia(null);
-      setAttachments((prev) => [item, ...prev].slice(0, 14));
+      setAttachments((prev) => [item, ...prev.filter((p) =>
+        p.project_id !== item.project_id || p.view_preset !== item.view_preset || p.control_mode !== item.control_mode
+      )].slice(0, 14));
       showNotice("已引入当前项目 GIS 白模");
     } catch (err: any) {
       showNotice(err?.message || "白模截取失败", "error");
@@ -446,6 +467,18 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
     }
   };
 
+  const refreshSessions = useCallback(async () => {
+    try {
+      const data = await apiGet<{ sessions: NanoBananaSession[] }>("/api/v1/nano-banana/sessions");
+      if (!mountedRef.current) return;
+      const list = data.sessions || [];
+      setSessions(list);
+      setActiveSessionId((id) => id && list.some(s => s.id === id) ? id : list[0]?.id ?? null);
+    } catch {
+      if (mountedRef.current) showNotice("画室记录暂时无法刷新，请先检查任务状态，避免重复提交。", "error");
+    }
+  }, [showNotice]);
+
   const stopPolling = useCallback(() => {
     pollTokenRef.current += 1;
     if (pollTimerRef.current !== null) {
@@ -464,6 +497,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
       const token = ++pollTokenRef.current;
       let consecutiveFailures = 0;
 
+      observedJob.current = jobId;
       setActiveJobId(jobId);
       setJobProgress(8);
       setJobMessage("任务已提交…");
@@ -481,12 +515,8 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
           if (job?.status === "succeeded") {
             stopPolling();
             const resultSessionId = job.result?.session_id;
-            const sessRes = await apiGet<{ sessions: NanoBananaSession[] }>(
-              "/api/v1/nano-banana/sessions",
-            );
+            await refreshSessions();
             if (!mountedRef.current) return;
-            const list = Array.isArray(sessRes.sessions) ? sessRes.sessions : [];
-            setSessions(list);
             if (resultSessionId) setActiveSessionId(resultSessionId);
             setMaskMedia(null);
             setInsufficientBalance(null);
@@ -496,6 +526,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
           }
           if (job?.status === "failed" || job?.status === "cancelled") {
             stopPolling();
+            void refreshSessions();
             const errText = String(job.error || job.message || "生成失败");
             const errStatus = Number(job.error_status || 0);
             const errCode = String(job.error_code || "").toLowerCase();
@@ -540,7 +571,8 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
           const fatal = /\b(401|403|404)\b/.test(msg) || consecutiveFailures >= 5;
           if (fatal) {
             stopPolling();
-            showNotice(msg || "任务状态轮询中断，请重试", "error");
+            void refreshSessions();
+            showNotice("任务状态查询中断，未重新提交。请先检查原任务进度。", "error");
             return;
           }
         }
@@ -551,8 +583,51 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
 
       void pollOnce();
     },
-    [showNotice, stopPolling, refreshUrbanDrawState],
+    [showNotice, stopPolling, refreshUrbanDrawState, refreshSessions],
   );
+
+  const pendingJob = activeSession?.turns.find((turn) => turn.status === "pending" && turn.job_id)?.job_id;
+  const busy = Boolean(activeJobId || pendingJob || submitting || capturingSite || uploading);
+
+  useEffect(() => {
+    // A renderer can reload without restarting the Python sidecar. Rejoin by GET only.
+    if (pendingJob && !activeJobId && !submitting && observedJob.current !== pendingJob) {
+      startPollingJob(pendingJob);
+    }
+  }, [pendingJob, activeJobId, submitting, startPollingJob]);
+
+  const submitOnce = async (path: string, payload?: Record<string, unknown>) => {
+    if (submitLock.current || busy) return;
+    submitLock.current = true;
+    setSubmitting(true);
+    try {
+      const body = payload ? {
+        ...payload,
+        request_id: crypto.randomUUID().replaceAll("-", ""),
+      } : {};
+      const result = await apiPost<{ job_id: string }>(path, body);
+      if (!mountedRef.current) return;
+      setUndoOriginalPrompt(null);
+      startPollingJob(result.job_id);
+    } catch (err) {
+      void refreshSessions();
+      throw err;
+    } finally {
+      submitLock.current = false;
+      if (mountedRef.current) setSubmitting(false);
+    }
+  };
+
+  const recoverVideo = async (turn: NanoBananaTurn) => {
+    if (!activeSessionId || busy) return;
+    try {
+      await submitOnce(
+        `/api/v1/nano-banana/sessions/${encodeURIComponent(activeSessionId)}/turns/${encodeURIComponent(turn.id)}/recover`,
+      );
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "未能继续下载原视频", "error");
+    }
+  };
 
   const handleCancelJob = async () => {
     if (!activeJobId) return;
@@ -561,12 +636,17 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
       await apiPost(`/api/v1/system/jobs/${jid}/cancel`, {});
     } catch {
       stopPolling();
-      showNotice("已中止任务等待");
+      void refreshSessions();
+      showNotice("无法确认任务已取消，请先检查原任务状态。", "error");
     }
   };
 
   const handleSubmit = async () => {
-    if (activeJobId) return;
+    if (busy || submitLock.current) return;
+    if (attachments.some((a) => a.project_id && a.project_id !== useStudioStore.getState().activeProjectId)) {
+      showNotice("工程已切换，请重新截取当前工程白模。", "error");
+      return;
+    }
     setNotice(null);
     setInsufficientBalance(null);
 
@@ -594,7 +674,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
           imageMode !== "upscale",
       );
       try {
-        const res = await apiPost<{ job_id: string }>("/api/v1/nano-banana/generate-image", {
+        await submitOnce("/api/v1/nano-banana/generate-image", {
           session_id: activeSessionId,
           prompt: prompt.trim(),
           model: selectedModel,
@@ -613,8 +693,6 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
               : undefined,
           auto_translate_en: autoTranslateImage,
         });
-        setUndoOriginalPrompt(null);
-        startPollingJob(res.job_id);
       } catch (err: any) {
         const msg = String(err?.message || "提交生图任务失败");
         if (msg.includes("余额不足") || msg.toUpperCase().includes("INSUFFICIENT_BALANCE") || /\b402\b/.test(msg)) {
@@ -665,7 +743,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
       (videoMode === "edit" || videoMode === "extend") ? activeChain?.interactionId : undefined;
 
     try {
-      const res = await apiPost<{ job_id: string }>("/api/v1/nano-banana/generate-video", {
+      await submitOnce("/api/v1/nano-banana/generate-video", {
         session_id: activeSessionId,
         prompt: prompt.trim(),
         mode: videoMode,
@@ -684,8 +762,6 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
         previous_interaction_id: usePrevId,
         auto_translate_en: autoTranslateVideo,
       });
-      setUndoOriginalPrompt(null);
-      startPollingJob(res.job_id);
     } catch (err: any) {
       const msg = String(err?.message || "提交视频任务失败");
       if (msg.includes("余额不足") || msg.toUpperCase().includes("INSUFFICIENT_BALANCE") || /\b402\b/.test(msg)) {
@@ -1112,7 +1188,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
                   variant="prominent"
                   size="sm"
                   data-testid="nb-manual-retry-after-recharge-btn"
-                  disabled={Boolean(activeJobId)}
+                  disabled={busy}
                   onClick={() => {
                     setInsufficientBalance(null);
                     void handleSubmit();
@@ -1206,7 +1282,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
                       <span>{turn.model_label || turn.model}</span>
                       {turn.kind === "image" ? (
                         <span className="ud-tabular">
-                          {turn.image_size} · {turn.width}×{turn.height}
+                          {turn.image_size}{turn.width && turn.height ? ` · ${turn.width}×${turn.height}` : ""}
                         </span>
                       ) : (
                         <span className="ud-tabular">
@@ -1246,6 +1322,49 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
                       </details>
                     )}
 
+                    {turn.reference_urls?.some(Boolean) && (
+                      <div className="mb-2 flex flex-wrap items-center gap-1.5 text-xs text-[var(--label-secondary)]">
+                        参考图
+                        {turn.reference_urls.map((url, i) => url && (
+                          <button type="button" key={i} title="预览参考原图" onClick={() => setLightboxUrl(url)}>
+                            <img loading="lazy" className="size-10 cursor-zoom-in rounded object-cover"
+                              src={buildApiUrl(url)} alt={`参考图 ${i + 1}`} />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {turn.status === "pending" && (
+                      <div className="mb-2 rounded-lg bg-[var(--accent-tint)] px-3 py-2 text-xs text-[var(--accent)]">
+                        任务进行中，请勿关闭程序。
+                        {turn.job_id && !activeJobId && (
+                          <button type="button" className="ml-2 underline" onClick={() => startPollingJob(turn.job_id!)}>
+                            检查进度
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {(turn.status === "interrupted" || turn.status === "failed") && (
+                      <div className="mb-2 rounded-lg bg-[#FF9500]/12 px-3 py-2 text-xs leading-relaxed text-[#9a5b00] dark:text-amber-300">
+                        {turn.status === "failed" ? "请求未通过，未自动重发。"
+                          : turn.kind === "video" && turn.video_uri
+                            ? "下载中断。可继续获取原文件，不会重新生成。"
+                            : "没有可恢复的完整结果，未自动重发。原请求可能已计费，请先核对明细。"}
+                        {turn.status === "interrupted" && turn.kind === "video" && turn.video_uri && (
+                          <button type="button" disabled={busy} className="ml-2 underline" onClick={() => void recoverVideo(turn)}>
+                            继续下载原视频
+                          </button>
+                        )}
+                        {turn.prompt && (
+                          <button type="button" className="ml-2 underline" onClick={() => {
+                            setPrompt(turn.prompt);
+                            showNotice("仅回填了提示词，未发起生成。再次生成将作为新请求计费。");
+                          }}>
+                            仅回填提示词
+                          </button>
+                        )}
+                      </div>
+                    )}
+
                     {/* Image output */}
                     {turn.kind === "image" && turn.image_url && (
                       <div>
@@ -1259,7 +1378,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
                           <img
                             src={buildApiUrl(turn.image_url)}
                             alt={turn.prompt || turn.id}
-                            onClick={() => setLightboxUrl(turn.image_url || null)}
+                            onClick={() => setLightboxUrl(turn.original_url || turn.image_url || null)}
                             className="max-h-[460px] w-full cursor-zoom-in object-contain"
                           />
                         </div>
@@ -1270,11 +1389,11 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
                               <Layers size={12} /> {turn.layer_urls.length} 层
                             </span>
                             {turn.layer_urls.map((lu, idx) => (
-                              <a
+                              <button
+                                type="button"
                                 key={lu}
-                                href={buildApiUrl(lu)}
-                                download
-                                title={`下载图层 ${idx}`}
+                                onClick={() => setLightboxUrl(turn.layer_original_urls?.[idx] || lu)}
+                                title={`预览图层 ${idx}`}
                                 className="group relative shrink-0 overflow-hidden rounded-lg border border-[var(--sep-hairline)] bg-[conic-gradient(#e5e5ea_90deg,#fff_90deg_180deg,#e5e5ea_180deg_270deg,#fff_270deg)] [background-size:10px_10px]"
                               >
                                 <img
@@ -1285,7 +1404,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
                                 <span className="absolute bottom-0 inset-x-0 bg-black/55 px-1 text-center text-[9.5px] text-white">
                                   {idx === 0 ? "背景" : `前景 ${idx}`}
                                 </span>
-                              </a>
+                              </button>
                             ))}
                           </div>
                         )}
@@ -1367,13 +1486,13 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
                               查看 SVG
                             </button>
                           )}
-                          <a
-                            href={buildApiUrl(turn.image_url)}
-                            download
+                          <button
+                            type="button"
+                            onClick={() => void handleDownload(turn.original_url || turn.image_url || "")}
                             className="ml-auto inline-flex items-center gap-1 rounded-lg border border-[var(--sep-hairline)] px-2 py-1 hover:bg-black/[0.04]"
                           >
                             <Download size={12} /> 下载
-                          </a>
+                          </button>
                         </div>
                       </div>
                     )}
@@ -1403,13 +1522,13 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
                           >
                             <Film size={12} /> 续写视频
                           </button>
-                          <a
-                            href={buildApiUrl(turn.video_url)}
-                            download
+                          <button
+                            type="button"
+                            onClick={() => void handleDownload(turn.video_url || "")}
                             className="ml-auto inline-flex items-center gap-1 rounded-lg border border-[var(--sep-hairline)] px-2 py-1 hover:bg-black/[0.04]"
                           >
                             <Download size={12} /> 下载 MP4
-                          </a>
+                          </button>
                         </div>
                       </div>
                     )}
@@ -1467,7 +1586,9 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
                 <>
                   {firstFrameSlot && (
                     <div className="flex items-center gap-1.5 rounded-lg border border-[var(--sep-hairline)] bg-black/[0.02] p-1 pr-2">
-                      <img src={buildApiUrl(firstFrameSlot.url)} alt="首帧" className="size-9 rounded object-cover" />
+                      <button type="button" title="预览首帧" onClick={() => setLightboxUrl(firstFrameSlot.url)}>
+                        <img src={buildApiUrl(firstFrameSlot.url)} alt="首帧" className="size-9 cursor-zoom-in rounded object-cover" />
+                      </button>
                       <span className="text-[10.5px] font-medium">首帧</span>
                       <button type="button" onClick={() => setFirstFrameSlot(null)} className="rounded p-0.5 hover:bg-black/10">
                         <X size={11} />
@@ -1476,7 +1597,9 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
                   )}
                   {lastFrameSlot && (
                     <div className="flex items-center gap-1.5 rounded-lg border border-[var(--sep-hairline)] bg-black/[0.02] p-1 pr-2">
-                      <img src={buildApiUrl(lastFrameSlot.url)} alt="尾帧" className="size-9 rounded object-cover" />
+                      <button type="button" title="预览尾帧" onClick={() => setLightboxUrl(lastFrameSlot.url)}>
+                        <img src={buildApiUrl(lastFrameSlot.url)} alt="尾帧" className="size-9 cursor-zoom-in rounded object-cover" />
+                      </button>
                       <span className="text-[10.5px] font-medium">尾帧</span>
                       <button type="button" onClick={() => setLastFrameSlot(null)} className="rounded p-0.5 hover:bg-black/10">
                         <X size={11} />
@@ -1491,11 +1614,9 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
                     key={`${att.path}-${idx}`}
                     className="group relative flex items-center gap-1.5 rounded-lg border border-[var(--sep-hairline)] bg-black/[0.02] p-1 pr-2"
                   >
-                    <img
-                      src={buildApiUrl(att.url)}
-                      alt={att.filename}
-                      className="size-9 rounded object-cover"
-                    />
+                    <button type="button" title="点击预览原图" onClick={() => setLightboxUrl(att.url)}>
+                      <img src={buildApiUrl(att.url)} alt={att.filename} className="size-9 cursor-zoom-in rounded object-cover" />
+                    </button>
                     <div className="max-w-[96px] text-[10.5px]">
                       <div className="truncate font-medium">{att.filename}</div>
                       {att.width ? (
@@ -1640,10 +1761,10 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
                   variant="prominent"
                   size="sm"
                   data-testid="nb-generate-btn"
-                  disabled={Boolean(activeJobId)}
+                  disabled={busy}
                   onClick={() => void handleSubmit()}
                 >
-                  {activeJobId ? <Loader2 size={13} className="animate-spin" /> : <Send size={13} />}
+                  {activeJobId || submitting ? <Loader2 size={13} className="animate-spin" /> : <Send size={13} />}
                   <span>{engineTab === "video" ? "生成视频" : "生成图像"}</span>
                 </AppleButton>
               </div>
@@ -1668,17 +1789,12 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
         onClose={() => setSvgModalUrl(null)}
       />
       {lightboxUrl && (
-        <div
-          data-ud-view-modal="true"
-          onClick={() => setLightboxUrl(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-6 backdrop-blur-sm"
-        >
-          <img
-            src={buildApiUrl(lightboxUrl)}
-            alt="预览大图"
-            className="max-h-[90vh] max-w-[92vw] rounded-xl object-contain shadow-2xl"
-          />
-        </div>
+        <ImageLightbox
+          key={lightboxUrl}
+          url={lightboxUrl}
+          onClose={() => setLightboxUrl(null)}
+          onError={(m) => showNotice(m, "error")}
+        />
       )}
     </div>
   );
