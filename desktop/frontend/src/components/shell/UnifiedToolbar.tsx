@@ -1,9 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { AudioLines,CircleHelp,Download,MonitorUp,PanelLeftClose,PanelRight,RefreshCw,Search,Settings,Sparkles,Wallet } from "lucide-react";
 import { openDatavPopout } from "../../services/apiClient";
 import { STUDIOS } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
-import type { UdAutoUpdateState } from "../../vite-env";
+import { requestUpdateRestart, useUpdateState } from "../../store/updateState";
 import { AppleButton } from "../ui/AppleButton";
 import { ProjectSwitcherMenu } from "./ProjectSwitcherMenu";
 
@@ -11,23 +11,11 @@ export function UnifiedToolbar({ onCommand }: { onCommand: () => void }) {
   const { activeProjectId, activeStudio, introVisible, sidebarCollapsed, setSidebarCollapsed,
     inspectorOpen, setInspectorOpen, setSettingsOpen, guideOpen, setGuideOpen, navigateToStudio, openIntro,
     enginesHud, urbanDrawSession, urbanDrawWallet, refreshUrbanDrawState, openUrbanDrawRecharge } = useStudioStore();
-  const [autoUpdate, setAutoUpdate] = useState<UdAutoUpdateState | null>(null);
+  const { notice: autoUpdate } = useUpdateState();
 
   useEffect(() => {
     void refreshUrbanDrawState();
   }, [refreshUrbanDrawState, enginesHud?.image?.gemini_base_url, enginesHud?.image?.urban_draw_connected]);
-
-  useEffect(() => {
-    void window.udDesktop?.getAutoUpdateState?.().then((state) => {
-      if (state) setAutoUpdate(state);
-    }).catch(() => {});
-    const off = window.udDesktop?.onAutoUpdateState?.((state) => {
-      setAutoUpdate(state);
-    });
-    return () => {
-      off?.();
-    };
-  }, []);
 
   const current = STUDIOS.find((studio) => studio.id === activeStudio);
   const currentTitle = activeStudio === "nano-banana" ? "Nano Banana 画室" : (current?.title ?? "项目概览");
@@ -75,12 +63,12 @@ export function UnifiedToolbar({ onCommand }: { onCommand: () => void }) {
         <button
           type="button"
           data-testid="toolbar-update-ready-btn"
-          title={autoUpdate.notes || `已后台拉取 ${autoUpdate.latestVersion}，点击立即重启应用`}
-          onClick={() => void window.udDesktop?.relaunchApp?.()}
+          title={`v${autoUpdate.latestVersion} 已暂存。请先保存工作，等待任务结束后重启。`}
+          onClick={() => window.udDesktop?.relaunchApp ? void requestUpdateRestart() : setSettingsOpen(true)}
           className="mr-1 inline-flex h-7 items-center gap-1 rounded-full bg-[#34C759]/15 px-2.5 text-[11.5px] font-semibold text-[#1e8e3e] transition-colors hover:bg-[#34C759]/25 focus-visible:outline-2 focus-visible:outline-[#0071E3]"
         >
           <Download size={12} />
-          <span className="hidden sm:inline">已更新 {autoUpdate.latestVersion} · 重启</span>
+          <span className="hidden sm:inline">v{autoUpdate.latestVersion} · 待重启</span>
         </button>
       )}
       {autoUpdate?.phase === "installer-required" && (

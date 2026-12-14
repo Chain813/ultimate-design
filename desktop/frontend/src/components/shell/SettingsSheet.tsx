@@ -36,9 +36,9 @@ import type {
 } from "../../types/api";
 import type {
   UdHotUpdateCheckResult,
-  UdHotUpdateStatus,
   UdUrbanDrawAccount,
 } from "../../vite-env";
+import { requestUpdateRestart, updateMonitor, useUpdateState } from "../../store/updateState";
 const OFFICIAL_GOOGLE_GEMINI_URL = "https://generativelanguage.googleapis.com";
 const URBANDRAW_CLOUD_URL = "https://draw.239020.xyz";
 const URBANDRAW_WEB_URL = "https://draw.jiyan.ink";
@@ -132,14 +132,15 @@ export function SettingsSheet() {
   const [testingLlm, setTestingLlm] = useState(false);
   const [unlockFps, setUnlockFps] = useState(false);
   const [deviceFeedback, setDeviceFeedback] = useState("");
-  const [hotStatus, setHotStatus] = useState<UdHotUpdateStatus | null>(null);
+  const update = useUpdateState();
   const [hotFeedUrl, setHotFeedUrl] = useState("");
   const [hotChecking, setHotChecking] = useState(false);
   const [hotInstalling, setHotInstalling] = useState(false);
-  const [hotProgress, setHotProgress] = useState<number | null>(null);
+  const [manualProgress, setHotProgress] = useState<number | null>(null);
+  const downloading = update.notice?.phase === "downloading";
+  const hotProgress = hotInstalling ? manualProgress : downloading ? update.notice?.percent ?? 0 : null;
   const [hotCheckResult, setHotCheckResult] = useState<UdHotUpdateCheckResult | null>(null);
   const [hotFeedback, setHotFeedback] = useState<string>("");
-  const [hotReadyToRelaunch, setHotReadyToRelaunch] = useState(false);
   const [autoUpdateEnabled, setAutoUpdateEnabled] = useState(true);
   useEffect(() => {
     if (!settingsOpen) return;
@@ -148,35 +149,12 @@ export function SettingsSheet() {
       setAutoUpdateEnabled(prefs.autoUpdateEnabled !== false);
       if (prefs.hotUpdateFeedUrl) setHotFeedUrl(prefs.hotUpdateFeedUrl);
     }).catch(() => {});
-    void window.udDesktop?.getHotUpdateStatus?.().then((status) => {
-      setHotStatus(status);
-      if (status?.feedUrl) setHotFeedUrl((prev) => prev || status.feedUrl);
-    }).catch(() => {});
-    void window.udDesktop?.getAutoUpdateState?.().then((st) => {
-      if (st?.phase === "ready") {
-        setHotReadyToRelaunch(true);
-        setHotFeedback(`后台已自动拉取并校验 ${st.latestVersion}，重启后立即生效。`);
-      } else if (st?.phase === "downloading") {
-        setHotProgress(st.percent ?? 0);
-        setHotFeedback(`正在后台拉取 ${st.latestVersion}…`);
-      }
-    }).catch(() => {});
-    const offProgress = window.udDesktop?.onHotUpdateProgress?.((p) => {
-      setHotProgress(p.percent);
+    setHotFeedback("");
+    setHotCheckResult(null);
+    void updateMonitor.refresh().then(({ feedUrl }) => {
+      if (feedUrl) setHotFeedUrl(prev => prev || feedUrl);
     });
-    const offAuto = window.udDesktop?.onAutoUpdateState?.((st) => {
-      if (st.phase === "ready") {
-        setHotProgress(null);
-        setHotReadyToRelaunch(true);
-        setHotFeedback(`已自动下载并校验 ${st.latestVersion}，重启后立即生效。`);
-      } else if (st.phase === "downloading") {
-        setHotProgress(st.percent ?? 0);
-      }
-    });
-    return () => {
-      offProgress?.();
-      offAuto?.();
-    };
+    return window.udDesktop?.onHotUpdateProgress?.(p => setHotProgress(p.percent));
   }, [settingsOpen]);
 
   const toggleAutoUpdate = async (enabled: boolean) => {
@@ -188,13 +166,14 @@ export function SettingsSheet() {
     if (!window.udDesktop?.checkHotUpdate) return;
     setHotChecking(true);
     setHotFeedback("");
+    setHotCheckResult(null);
     try {
       const res = await window.udDesktop.checkHotUpdate({
         feedUrl: hotFeedUrl.trim() || undefined,
       });
       setHotCheckResult(res);
       if (res.status === "up-to-date") {
-        setHotFeedback(`当前已是最新版本 (${res.currentVersion})`);
+        setHotFeedback("更新源暂未提供更高版本。");
       } else if (res.status === "installer-required") {
         setHotFeedback(`发现新版本 ${res.latestVersion}，内核需升级，请下载完整安装包`);
       } else {
@@ -220,10 +199,9 @@ export function SettingsSheet() {
         latestVersion: hotCheckResult.latestVersion,
         notes: hotCheckResult.notes,
       });
-      const nextStatus = await window.udDesktop.getHotUpdateStatus?.();
-      if (nextStatus) setHotStatus(nextStatus);
-      setHotReadyToRelaunch(true);
-      setHotFeedback(`热更新 ${hotCheckResult.latestVersion} 已就绪，重启后立即生效。`);
+      setHotCheckResult(null);
+      setHotFeedback("");
+      await updateMonitor.refresh();
     } catch (cause) {
       setHotFeedback(`安装失败：${cause instanceof Error ? cause.message : String(cause)}`);
     } finally {
@@ -235,26 +213,34 @@ export function SettingsSheet() {
   const handleInstallLocalHotBundle = async () => {
     if (!window.udDesktop?.installLocalHotBundle) return;
     setHotFeedback("");
+    setHotInstalling(true);
     try {
       const res = await window.udDesktop.installLocalHotBundle();
       if (res.canceled) return;
-      const nextStatus = await window.udDesktop.getHotUpdateStatus?.();
-      if (nextStatus) setHotStatus(nextStatus);
-      setHotReadyToRelaunch(true);
-      setHotFeedback("本地热更新包已校验并装载，重启后立即生效。");
+      setHotCheckResult(null);
+      await updateMonitor.refresh();
     } catch (cause) {
       setHotFeedback(`导入失败：${cause instanceof Error ? cause.message : String(cause)}`);
+    } finally {
+      setHotInstalling(false);
+      setHotProgress(null);
     }
   };
 
   const handleRollbackHotBundle = async () => {
     if (!window.udDesktop?.rollbackHotBundle) return;
-    const res = await window.udDesktop.rollbackHotBundle();
-    if (res.rolledBack) {
-      const nextStatus = await window.udDesktop.getHotUpdateStatus?.();
-      if (nextStatus) setHotStatus(nextStatus);
-      setHotReadyToRelaunch(true);
-      setHotFeedback("已回退至程序内置版本，重启后生效。");
+    if (!window.confirm("停用更新包后，下次启动将使用内置版，不会立即切换。确认停用吗？")) return;
+    setHotInstalling(true);
+    setHotFeedback("");
+    try {
+      const result = await window.udDesktop.rollbackHotBundle();
+      setHotCheckResult(null);
+      if (!result.rolledBack) setHotFeedback("没有可停用的更新包。");
+      await updateMonitor.refresh();
+    } catch (cause) {
+      setHotFeedback(`停用失败：${cause instanceof Error ? cause.message : String(cause)}`);
+    } finally {
+      setHotInstalling(false);
     }
   };
 
@@ -795,7 +781,7 @@ export function SettingsSheet() {
                 )}
               </div>
 
-              {window.udDesktop?.checkHotUpdate && (
+              {window.udDesktop && (
                 <div
                   data-testid="hot-update-section"
                   className="apple-inset-group space-y-2.5 p-3.5"
@@ -803,20 +789,34 @@ export function SettingsSheet() {
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[var(--label-primary)]">
                       <RefreshCw className="h-3.5 w-3.5 text-[var(--accent)]" />
-                      <span>轻量热更新（免重装全量包）</span>
+                      <span>版本与更新</span>
                     </div>
-                    <span className="rounded-full bg-[var(--accent-tint)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)] ud-tabular">
-                      {hotStatus?.hotUpdateActive
-                        ? `热更 ${hotStatus.effectiveVersion}（壳 ${hotStatus.shellVersion}）`
-                        : `当前 v${hotStatus?.effectiveVersion || window.udDesktop?.runtimeConfig?.version || "7.3.0"}`}
+                    <span data-testid="update-status" data-state={update.kind} role="status"
+                      className="rounded-full bg-[var(--accent-tint)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]">
+                      {update.title}
                     </span>
                   </div>
 
-                  <p className="text-[11.5px] leading-relaxed text-[var(--label-secondary)]">
-                    仅拉取前端界面与空间引擎增量脚本（约 2 MB），通过 SHA-256 校验与启动自检防崩溃回退机制热替换，无需重新下载完整安装包。
-                  </p>
+                  <dl data-testid="version-panel" className="grid grid-cols-2 gap-2 text-[11.5px]">
+                    {[
+                      ["当前运行", update.running ? "v" + update.running : "未知"],
+                      ["内置程序（壳）", update.shell ? "v" + update.shell : "未知"],
+                      ["运行中的热更新", update.overlay === null ? "未加载" : update.overlay ? "v" + update.overlay : "未知"],
+                      ["构建提交", update.commit || "未提供"],
+                    ].map(([label, value]) => (
+                      <div key={label} className="min-w-0 rounded-lg bg-[var(--surface-secondary)] px-2.5 py-2">
+                        <dt className="text-[var(--label-secondary)]">{label}</dt>
+                        <dd className="mt-0.5 break-all font-mono text-[var(--label-primary)]">{value}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                  <div className="flex items-start justify-between gap-2 text-[11.5px] leading-relaxed">
+                    <p className="text-[var(--label-secondary)]">{update.detail}</p>
+                    <button type="button" className="shrink-0 text-[var(--accent)]"
+                      onClick={() => void updateMonitor.refresh()}>刷新状态</button>
+                  </div>
 
-                  <label className="flex cursor-pointer select-none items-center gap-1.5 text-[11.5px] text-[var(--label-primary)]">
+                  {window.udDesktop.setDesktopPreferences && <label className="flex cursor-pointer select-none items-center gap-1.5 text-[11.5px] text-[var(--label-primary)]">
                     <input
                       type="checkbox"
                       checked={autoUpdateEnabled}
@@ -824,7 +824,7 @@ export function SettingsSheet() {
                       className="accent-[var(--accent)]"
                     />
                     <span>每次启动自动检查更新并后台拉取轻量增量包</span>
-                  </label>
+                  </label>}
 
                   <div className="flex flex-wrap items-center gap-2">
                     <AppleButton
@@ -832,7 +832,7 @@ export function SettingsSheet() {
                       size="sm"
                       data-testid="check-hot-update-btn"
                       onClick={() => void handleCheckHotUpdate()}
-                      disabled={hotChecking || hotInstalling}
+                      disabled={!window.udDesktop.checkHotUpdate || hotChecking || hotInstalling || downloading}
                     >
                       {hotChecking ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
                       <span>{hotChecking ? "正在检查…" : "检查热更新"}</span>
@@ -843,19 +843,19 @@ export function SettingsSheet() {
                       size="sm"
                       data-testid="import-hot-bundle-btn"
                       onClick={() => void handleInstallLocalHotBundle()}
-                      disabled={hotInstalling}
+                      disabled={!window.udDesktop.installLocalHotBundle || hotChecking || hotInstalling || downloading}
                     >
                       <FolderUp className="h-3.5 w-3.5" />
                       <span>导入本地 .zip 更新包</span>
                     </AppleButton>
 
-                    {hotCheckResult?.status === "hot-update-available" && (
+                    {hotCheckResult?.status === "hot-update-available" && !update.restartTarget && !downloading && (
                       <AppleButton
                         variant="prominent"
                         size="sm"
                         data-testid="install-hot-update-btn"
                         onClick={() => void handleInstallHotUpdate()}
-                        disabled={hotInstalling}
+                        disabled={!window.udDesktop.installHotUpdate || hotChecking || hotInstalling}
                       >
                         <Download className="h-3.5 w-3.5" />
                         <span>
@@ -877,29 +877,34 @@ export function SettingsSheet() {
                       </AppleButton>
                     )}
 
-                    {hotStatus?.hotUpdateActive && (
+                    {update.canDisable && window.udDesktop.rollbackHotBundle && (
                       <AppleButton
                         variant="bordered"
                         size="sm"
+                        disabled={hotChecking || hotInstalling || downloading}
                         onClick={() => void handleRollbackHotBundle()}
                       >
                         <RotateCcw className="h-3.5 w-3.5" />
-                        <span>回退内置版本</span>
+                        <span>停用热更新包</span>
                       </AppleButton>
                     )}
 
-                    {hotReadyToRelaunch && (
+                    {update.restartTarget && window.udDesktop.relaunchApp && (
                       <AppleButton
                         variant="prominent"
                         size="sm"
                         data-testid="relaunch-hot-update-btn"
-                        onClick={() => void window.udDesktop?.relaunchApp?.()}
+                        disabled={hotChecking || hotInstalling || downloading}
+                        onClick={() => void requestUpdateRestart()}
                       >
-                        <span>立即重启生效</span>
+                        <span>重启应用</span>
                       </AppleButton>
                     )}
                   </div>
 
+                  {downloading && <p role="status" className="text-[11.5px] text-[var(--label-secondary)]">
+                    正在下载 v{update.notice?.latestVersion} · {hotProgress}%
+                  </p>}
                   {hotProgress !== null && (
                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-secondary)]">
                       <div

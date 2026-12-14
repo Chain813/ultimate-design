@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { DesertRingIntro } from "./components/intro/DesertRingIntro";
 import { AutoUpdateBanner } from "./components/shell/AutoUpdateBanner";
+import { updateMonitor } from "./store/updateState";
 import { WorkbenchShell } from "./components/shell/WorkbenchShell";
 import { ensureRuntimeInitialized, openDatavPopout } from "./services/apiClient";
 import { resolveStudioHash, STUDIOS } from "./store/studioRegistry";
@@ -72,11 +73,14 @@ export function App() {
     let cancelled = false;
     const initialize = async () => {
       const desktop = window.udDesktop;
-      if (desktop?.whenBackendReady && !(await desktop.whenBackendReady())) return;
+      if (desktop?.whenBackendReady && !(await desktop.whenBackendReady().catch(() => false))) {
+        if (!cancelled && !inPopout) void updateMonitor.confirmBoot(false);
+        return;
+      }
       if (cancelled) return;
       setBackendReady(true);
       await ensureRuntimeInitialized();
-      if (!cancelled) void desktop?.confirmHotBundleBoot?.();
+      if (!cancelled && !inPopout) void updateMonitor.confirmBoot();
     };
     void initialize();
     return () => { cancelled = true; };

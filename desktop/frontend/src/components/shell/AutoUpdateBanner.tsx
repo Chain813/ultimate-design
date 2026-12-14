@@ -1,34 +1,13 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Download, RefreshCw, Sparkles, X } from "lucide-react";
-import type { UdAutoUpdateState } from "../../vite-env";
+import { requestUpdateRestart, useUpdateState } from "../../store/updateState";
 
-/**
- * Floating non-blocking auto-update banner visible across both intro and workbench:
- * surfaces newly discovered releases, live background download progress, and a
- * one-click "立即重启更新" button as soon as the hot bundle is staged.
- */
+/** Only the shared runtime/disk comparison can offer a restart. */
 export function AutoUpdateBanner() {
-  const [state, setState] = useState<UdAutoUpdateState | null>(null);
+  const { notice: state } = useUpdateState();
   const [dismissedKey, setDismissedKey] = useState<string>("");
 
-  useEffect(() => {
-    void window.udDesktop?.getAutoUpdateState?.().then((initial) => {
-      if (initial) setState(initial);
-    }).catch(() => {});
-    const off = window.udDesktop?.onAutoUpdateState?.((next) => {
-      setState(next);
-    });
-    return () => {
-      off?.();
-    };
-  }, []);
-
   if (!state) return null;
-  const activePhase =
-    state.phase === "downloading" ||
-    state.phase === "ready" ||
-    state.phase === "installer-required";
-  if (!activePhase) return null;
 
   const key = `${state.phase}:${state.latestVersion}`;
   if (dismissedKey === key) return null;
@@ -68,7 +47,7 @@ export function AutoUpdateBanner() {
           <div className="flex items-center justify-between gap-2">
             <div className="truncate text-[12.5px] font-semibold leading-tight">
               {state.phase === "downloading" && `发现新版本 ${versionLabel}，正在自动下载`}
-              {state.phase === "ready" && `新版本 ${versionLabel} 已下载就绪`}
+              {state.phase === "ready" && `${versionLabel} 已暂存，待下次启动验证`}
               {state.phase === "installer-required" && `发现新版本 ${versionLabel}（需完整安装包）`}
             </div>
             <button
@@ -98,15 +77,15 @@ export function AutoUpdateBanner() {
 
           {state.phase === "ready" && (
             <div className="mt-2 flex items-center gap-2">
-              <button
+              {window.udDesktop?.relaunchApp && <button
                 type="button"
                 data-testid="banner-restart-update-btn"
-                onClick={() => void window.udDesktop?.relaunchApp?.()}
+                onClick={() => void requestUpdateRestart()}
                 className="inline-flex h-7 items-center gap-1 rounded-full bg-[#0071E3] px-3 text-[11.5px] font-semibold text-white transition-colors hover:bg-[#0077ed]"
               >
                 <Download size={12} />
-                <span>立即重启更新</span>
-              </button>
+                <span>重启应用</span>
+              </button>}
               <button
                 type="button"
                 onClick={() => setDismissedKey(key)}
@@ -117,7 +96,7 @@ export function AutoUpdateBanner() {
             </div>
           )}
 
-          {state.phase === "installer-required" && (
+          {state.phase === "installer-required" && state.installerUrl && (
             <div className="mt-2 flex items-center gap-2">
               <button
                 type="button"
