@@ -1,5 +1,7 @@
 # A1 政经良性循环展板设计
 
+> [历史设计与实施记录](../../history/README.md) · 展板脚本与当前桌面导出路径请分别查看[制图工具](../../../tools/README.md)和[成果验收](../../practitioner/DELIVERABLES_STANDARDS.md)。
+
 日期：2026-06-20
 
 ## 背景

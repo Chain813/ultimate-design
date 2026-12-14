@@ -1,36 +1,35 @@
 name: Bug report
-description: Report a reproducible problem in the Streamlit app
-title: "[Bug]: "
+description: Report a reproducible desktop, browser, data or export problem
+title: "[Bug] "
 labels: ["bug"]
 body:
-  - type: textarea
-    id: summary
+  - type: markdown
     attributes:
-      label: Summary
-      description: Describe what went wrong.
+      value: Use private reporting for security issues. Remove secrets, tokens, account details, personal paths and restricted site data.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the OS, launch mode, shell and update versions or source commit, project type, studio and tab.
     validations:
       required: true
   - type: textarea
     id: steps
     attributes:
       label: Steps to reproduce
-      description: List the page, input data and actions needed to reproduce the issue.
-      placeholder: |
-        1. Open page ...
-        2. Click ...
-        3. See ...
+      description: Include a minimal input, selected options and the last action before the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Actual result
+      description: Include a redacted error or background job status if available.
     validations:
       required: true
   - type: textarea
     id: expected
     attributes:
-      label: Expected behavior
+      label: Expected result
     validations:
       required: true
-  - type: textarea
-    id: environment
-    attributes:
-      label: Environment
-      description: OS, Python version, Streamlit version and whether SD/Ollama are running.
-    validations:
-      required: false

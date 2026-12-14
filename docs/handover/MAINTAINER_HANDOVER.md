@@ -1,139 +1,57 @@
-# 维护者交接手册与双轨发版 SOP（`v7.3.0+`）
+# 维护与发版
 
-> 本手册供项目后续维护者、助教与核心贡献者使用，完整记录开发机环境搭建、版本单一真理源、**全链路测试门禁**、**45 秒 `hot-*` 增量热更新与 `v*` 完整 NSIS 双轨发版流程**以及面向学弟学妹的脱敏仓库分发 SOP。  
-> 官方统一仓库：`https://github.com/Chain813/ultimate-design`
+[文档中心](../README.md) · [架构](ARCHITECTURE.md) · [贡献指南](../../CONTRIBUTING.md) · [版本记录](../../CHANGELOG.md)
 
----
+## 选择交付方式
 
-## 一、研发环境基线要求
+| 改动 | 适合的产物 | 检查重点 |
+| --- | --- | --- |
+| 只更新说明或示例 | 仓库文档；如需随安装器分发则另查打包清单 | 相对链接、截图、阶段 16 解析、安装包是否含目标文件 |
+| 兼容现有外壳和 Python 依赖的前端或后端修复 | 热更新 ZIP 与清单 | 基础外壳接口、依赖兼容、升级和回退 |
+| Electron 主进程、预加载桥、登录协议、运行时或新依赖 | 完整 Windows x64 安装器 | 安装启动、资源路径、服务、登录与升级 |
+| 分发可读源码 | 源码骨架或学生目录 | 文件清单、媒体、数据量、隐私和可运行性 |
 
-| 组件 | 推荐版本 | 说明 |
-| :--- | :--- | :--- |
-| **操作系统** | Windows 10 / 11（64 位） | 桌面端编译、NSIS 打包与 DXVA 动画核验均以 Windows 为主目标平台 |
-| **Python** | **3.13**（推荐仓库便携 `WinPython\python\python.exe` 或 `.venv`） | 含 `fastapi`、`uvicorn`、`duckdb`、`geopandas`、`rustworkx`、`pytest`、`pytest-xdist` |
-| **Node.js & 包管理** | **Node 24** + **pnpm 11** | 用于 `desktop/frontend`（React 19 + Vite 6）与 `desktop/electron`（Electron 35） |
-| **Git & GitHub CLI** | Git 2.40+ & `gh` | 用于发版打标与验证 Releases 资产 |
+### 版本核对
 
-一键初始化或检查研发环境：
+比对 [Python 版本](../../src/__version__.py)、[项目元数据](../../pyproject.toml)、[前端包](../../desktop/frontend/package.json)和 [Electron 包](../../desktop/electron/package.json)。检查相应锁文件。区分应用版本、外壳版本、补丁版本和发布标签。发布成功后再向用户说明可下载的附件。
 
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/setup_dev.ps1
-```
+### 本地构建
 
----
-
-## 二、版本单一真理源（升版必同步的 4 个文件）
-
-每次发布新的正式基座版本（`vX.Y.Z`）时，必须同步更新以下 4 处版本号，避免前端显示、打包文件名与热更新 `minShellVersion` 校验漂移：
-
-1. `src/__version__.py`（`__version__`）
-2. `pyproject.toml`（`[project].version`）
-3. `desktop/electron/package.json`（`"version"`）
-4. `desktop/frontend/package.json`（`"version"`）
-
-同时在根目录 [`CHANGELOG.md`](../../CHANGELOG.md) 顶部追加该版本的真实改动摘要。
-
----
-
-## 三、发版前必须全绿的 6 道自动化质量门禁
-
-在执行任意 `git push`、打 `hot-*` 热更新标签或打 `v*` 正式标签之前，必须在本地依次运行并确认全绿：
+先完成[环境初始化](GETTING_STARTED.md)和[贡献检查](../../CONTRIBUTING.md)。下方命令从仓库根目录执行，按需要选用。在独立构建目录中操作，脚本会更新打包暂存内容和 `release/` 下的输出。
 
 ```powershell
-# 1. 文档全仓零断链与个人路径检查
-python scripts/check_docs_links.py
-
-# 2. 严格隐私与密钥防泄露扫描（0 findings）
-python tools/secret_scan.py --strict-handover
-
-# 3. SKILLS.md Stage 16 解析器契约检查（确保 12 个 Part 0–11 完整解析）
-python -c "from desktop.backend.routers.delivery_skills import _parse_skills_md; p = _parse_skills_md(); assert len(p) == 12, len(p); print('SKILLS OK:', len(p))"
-
-# 4. 前端 TypeScript 严格类型检查与 24+ 项单测
-pnpm --dir desktop/frontend exec tsc -b
-node --experimental-strip-types --test desktop/frontend/tests/*.test.ts
-node --test desktop/frontend/tests/*.test.mjs desktop/frontend/src/features/delivery/*.test.mjs
-
-# 5. 后端关键集成测试与学生分发包测试
-python -m pytest tests/unit/test_student_package.py tests/unit/test_secret_scan.py tests/test_workbench_routing_and_stages.py tests/test_audit_v65_enhancements.py -q
-# 全量回归（发大版本前必跑）：
-# python -m pytest tests/ -n auto -q
-
-# 6. 启动路径与导入自检
-python tools/startup_smoke.py
+pnpm --dir desktop/frontend build
+npm --prefix desktop/electron ci
+.\.venv\Scripts\python.exe tools/build_desktop_release.py --target dir
 ```
 
----
+[完整打包脚本](../../tools/build_desktop_release.py)接受 `dir`、`nsis` 和 `all`。先检查 `release/win-unpacked/`，再按需要构建安装器。确认嵌入 Python、空间扩展、Rust 内核、示范缓存、前端及片头资源均可读取。当前文档复制范围包含根目录 `LICENSE`、`SKILLS.md`、文档索引、现状页、`handover/` 和 `practitioner/`。仓库链接与附加手册可能只在源码中存在。
 
-## 四、双轨发版 SOP：45 秒轻量化热更新 vs 完整 Windows NSIS 安装器
-
-`.github/workflows/release.yml` 已原生支持双轨云端发版，**请按改动性质选择最轻量的通道**：
-
-### 轨道 A：日常代码补丁 → 轻量化热更新（约 45 秒，Ubuntu 云端构建）
-
-**适用范围**：修改了前端页面/文案/样式/逻辑（`desktop/frontend/src/`）或 Python 后端路由/算法/制图脚本（`desktop/backend/`、`src/`、`tools/drawings/`），**未改动** Electron 主进程依赖、Python 第三方库与片头大视频。
-
-1. 确保所有门禁通过并推送到主分支；
-2. 打形如 `v7.3.0-hot.1` 或 `hot-7.3.0.1` 的 Git 标签并推送：
-   ```powershell
-   git tag -a v7.3.0-hot.1 -m "hotfix: update docs and workbench UX"
-   git push origin main --tags
-   ```
-3. GitHub Actions 会自动命中轻量快速通道，在 Ubuntu Runner 上编译前端并调用 `tools/build_hot_bundle.py`，约 **45 秒**即自动上传 `UltimateDESIGN-hot-*.zip` 与 `hot-update-manifest.json` 至 GitHub Releases；
-4. 所有已安装 `v7.2.0+` 的用户下次打开软件 9 秒后会自动收到升级提示，几秒拉取生效。
-
-> **本地手动构建热更新包（用于内网离线群发测试）**：
-> ```powershell
-> pnpm --dir desktop/frontend build
-> python tools/build_hot_bundle.py --bundle-version 7.3.0+hot.1 --min-shell-version 7.2.0 --repo Chain813/ultimate-design
-> # 如本次热更新也包含开场 2K/120fps 视频改动，请追加 --include-intro
-> ```
-
----
-
-### 轨道 B：基座大版本 → 完整 Windows NSIS 离线安装器
-
-**适用范围**：升级了 Electron 35 / `hotUpdater.cjs` / `main.cjs`、新增 Python 依赖、更新 DuckDB 空间扩展、替换了 2K/120fps 开场视频或升级主次版本号。
-
-1. 同步前述 4 处版本号与 `CHANGELOG.md`；
-2. 推送形如 `v7.2.2` 或 `v7.3.0` 的正式标签（不含 `hot` 后缀）：
-   ```powershell
-   git tag -a v7.2.2 -m "Release v7.2.2"
-   git push origin main --tags
-   ```
-3. GitHub Actions 会同时产出：
-   - `UltimateDESIGN-Setup-7.2.2-x64.exe`（完整 Windows NSIS 离线安装包）；
-   - 配套的 `UltimateDESIGN-hot-7.2.2.zip` + `hot-update-manifest.json`；
-   - 脱敏学生源码骨架压缩包（`scripts/package_skeleton.py --student`）。
-
-> **本地手动打包验证（调试安装器或本地运行 `win-unpacked`）**：
-> ```powershell
-> # 仅构建免安装解包目录 release/win-unpacked/UltimateDESIGN.exe（便于快速实机测试）
-> python tools/build_desktop_release.py --target dir
-> # 构建完整 NSIS 安装包
-> python tools/build_desktop_release.py --target nsis
-> ```
-
----
-
-## 五、脱敏学生版仓库导出与核验
-
-若需要将最新代码同步给高校课程教学环境或导出干净的学生骨架包：
+[增量打包脚本](../../tools/build_hot_bundle.py)读取已有前端构建，以下是本地试包参数示例，版本号仅示意。
 
 ```powershell
-python scripts/package_skeleton.py --student --out-dir release/student_skeleton
+.\.venv\Scripts\python.exe tools/build_hot_bundle.py --bundle-version 7.3.0-hot.1 --min-shell-version 7.3.0 --out-dir output/hot-check
 ```
 
-导出机制会自动：
-- 保留 `docs/handover/GETTING_STARTED.md` 等完整教程、核心长春示范库与只读 `data/rag_knowledge.json`；
-- 剔除 `.env`、真实个人 `config/student_info.json`、`docs/academic/`、`docs/superpowers/`、`WinPython/`、`release/`、`node_modules/` 与受版权限制的原始资料；
-- 可再对该导出目录运行 `python tools/secret_scan.py --strict-handover` 做二次复核。
+检查 `UltimateDESIGN-HotUpdate-*.zip`、`hot-update-manifest.json`、包内元数据、下载地址与 SHA-256。默认排除片头媒体，确需更新时加 `--include-intro`。补丁包含前端资源和部分工作区文件，不能更换 Electron 主进程或嵌入 Python 环境。最低外壳版本应按实际依赖确定。工作流调用构建脚本时未显式设置此参数，发布前检查生成值。
 
----
+## GitHub Actions 触发关系
 
-## 六、关键维护契约（切勿破坏）
+[CI](../../.github/workflows/ci.yml)对主分支推送及拉取请求运行代码检查、测试和基础诊断。[Release](../../.github/workflows/release.yml)使用标签或手动触发。普通主分支提交不生成安装器。
 
-1. **`SKILLS.md` 章节标题格式**：`desktop/backend/routers/delivery_skills.py` 中的 `_parse_skills_md()` 按 `\n(?=##\s+)` 与 `Part\s+(\d+)\s*:\s*(.+)` 解析，必须保持 `## Part 0:` 至 `## Part 11:` 的标题前缀格式。
-2. **`docs/handover/` 路径兼容性**：`start.bat`、`scripts/generate_thesis_scaffold.py`、`tools/build_desktop_release.py` 与 `tests/unit/test_student_package.py` 均显式引用 `docs/handover/*.md`，切勿随意移动或重命名。
-3. **`data/rag_knowledge.json` 全局只读**：任何新建项目、重置总线或导入数据逻辑严禁覆盖该文件（由 `tests/desktop/test_backend_api.py` 持续断言守护）。
-4. **文档同步义务**：新增功能、快捷键或设置项后，须同步更新 `docs/ROADMAP_AND_STATUS.md`、对应教程以及前端内置的 `GuideHubSheet.tsx` / `tourSteps.ts`。
+| 触发 | 源码骨架 | 热更新 | Windows 安装器 |
+| --- | --- | --- | --- |
+| 常规 `v*` 标签 | 是 | 是 | 是 |
+| `hot-*` 或含 `-hot` 的 `v*` 标签 | 否 | 是 | 否 |
+| 手动 `all` | 是 | 是 | 是 |
+| 手动 `hot-only` | 否 | 是 | 否 |
+| 手动 `full-only` | 否 | 否 | 是 |
+
+手动构建可将 `tag` 留空，先检查构建结果。指定标签或推送匹配标签可能上传发布附件。已有同名安装器时工作流可跳过重建，检查 `force_rebuild` 的实际设置。手动设置 `bundle_version` 可避免将标签文本误用为补丁版本。
+
+## 发布前后核对
+
+1. 用干净环境运行安装器，确认开场、长春工程、地图、导出和重启后项目状态。另用空白工程验证红线和缺层提示。
+2. 检查 [hotUpdater.cjs](../../desktop/electron/hotUpdater.cjs) 的默认源、最低壳版本、摘要和版本比较。测试兼容补丁、旧版本拒绝、启动确认和回退。保留上一个可用安装器。
+3. 核对发布附件、下载清单和更新源实际指向。记录已验证的系统、版本、失败项和未覆盖的服务，避免将本地构建视为已发布。
+4. 仅分发已检查的文件。`scripts/package_skeleton.py` 的默认 ZIP 和 `--student` 白名单不同，大文件可能被替代或排除。交付目标需单独执行[隐私检查](../../SECURITY.md)。

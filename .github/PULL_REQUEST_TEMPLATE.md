@@ -1,21 +1,17 @@
-## 变更摘要 (Summary)
+## 变更目的与范围
 
-- 
+描述解决的问题、影响的工作室或模块、关联 Issue，以及对已有工程和配置的影响。
 
-## 关联 Issue / 里程碑
+## 验证结果
 
-- Closes #
+按[贡献指南](../CONTRIBUTING.md)填写实际运行的命令、结果和未验证项。无关项目可标为不适用。
 
-## 验证清单 (Validation)
+- [ ] Python 测试与数据检查
+- [ ] 前端构建、TypeScript 和 Node 测试
+- [ ] 受影响的界面或接口已在相应启动模式下验证
+- [ ] 涉及项目切换时已检查工程隔离与共享资料完整性
+- [ ] 文档链接、截图、个人路径和凭据检查
 
-- [ ] 前端类型检查：`pnpm --dir desktop/frontend exec tsc -b`
-- [ ] 前端单测：`node --experimental-strip-types --test desktop/frontend/tests/*.test.ts` 与 `node --test desktop/frontend/tests/*.test.mjs desktop/frontend/src/features/delivery/*.test.mjs`
-- [ ] 后端测试：`python -m pytest tests/ -q`
-- [ ] 启动自检：`python tools/startup_smoke.py`
-- [ ] 文档断链检查：`python scripts/check_docs_links.py`
-- [ ] 隐私与密钥扫描：`python tools/secret_scan.py --strict-handover`
-- [ ] 如涉及用户可见交互、快捷键或成熟度边界，已同步更新 `docs/` 与 `CHANGELOG.md`
+## 使用与发布影响
 
-## 补充说明 (Notes)
-
-- 
+说明需要同步的操作指南、配置、原生外壳、运行依赖和迁移步骤。界面变更附已脱敏截图，注明工程类型。

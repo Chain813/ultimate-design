@@ -1,5 +1,7 @@
 # A1 Policy Board Implementation Plan
 
+> [历史设计与实施记录](../../history/README.md) · 展板脚本与当前桌面导出路径请分别查看[制图工具](../../../tools/README.md)和[成果验收](../../practitioner/DELIVERABLES_STANDARDS.md)。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Add a fifth A1 exhibition board for policy and economic strategy, using Codex-side generated A3 policy bitmaps stored under `static/atlas/`, enhanced with Real-ESRGAN x4plus, and integrated into the existing A1 preview pipeline.

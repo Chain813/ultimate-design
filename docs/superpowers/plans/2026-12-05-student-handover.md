@@ -1,14 +1,16 @@
 # UltimateDESIGN → `urban-planning-system` 学生交接版 · 总体实施计划
 
+> [历史设计与实施记录](../../history/README.md) · 当时的交接假设仅供追溯。当前环境与分发规则见[安装说明](../../handover/GETTING_STARTED.md)和[许可文件](../../../LICENSE)。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 将 UltimateDESIGN 整理并发布为面向学弟学妹的干净仓库 **`urban-planning-system`** 与离线桌面安装包，使任何一台全新 Windows 10/11 电脑在 15 分钟内完成安装，**不配置任何 API Key 也能完整体验示范工程（长春）并测试新建地块**，配置个人 DeepSeek Key 后即可投入课程设计与毕业设计全流程。
 
-**Architecture:** 以 Electron + React 19 + FastAPI + DuckDB Spatial 桌面端为唯一主线，Streamlit 冻结维护（P6 再解耦）。按「**P0 基线保护 → P1 清理瘦身 → P2 统一环境与入口 → P3 离线演示模式 → P4 文档与许可 → P5 打包、建新仓 `urban-planning-system` 与沙箱/真人验收 → P6 解耦 Streamlit（交接后） → P7 毕设增强（按需）**」推进；每个阶段在独立分支完成、测试全绿后合并并打 tag。
+**Architecture:** 以 Electron + React 19 + FastAPI + DuckDB Spatial 桌面端为唯一主线，Streamlit 冻结维护（P6 再解耦）。按「**P0 基线保护 → P1 清理瘦身 → P2 统一环境与入口 → P3 示例结果回退 → P4 文档与许可 → P5 打包、建新仓 `urban-planning-system` 与沙箱/真人验收 → P6 解耦 Streamlit（交接后） → P7 毕设增强（按需）**」推进；每个阶段在独立分支完成、测试全绿后合并并打 tag。
 
 **Tech Stack:** Python 3.13（WinPython 3.13.12 / 内置 runtime）· FastAPI · DuckDB Spatial 2.0.1 · rustworkx · React 19 + TypeScript + Vite + MapLibre/Deck.GL · Electron + electron-builder（NSIS）· pytest · ruff
 
-**关联文档：** [AUDIT.md](../../../AUDIT.md)（现状审计）
+**关联文档：** [交接审计](../../history/AUDIT_2026-12-05.md)
 
 ---
 
@@ -21,7 +23,7 @@
 - [ ] **有 Key 更强**：在设置页填入个人 DeepSeek Key 后，实时 LLM 推演生效；百度街景支持自带 AK 或挂载本地街景目录。
 - [ ] **能换地块**：按教程从 16 城教学基地任选一城新建工程，导出至少 1 张规划图纸和 1 份 Word 报告。
 - [ ] **源码能跑**：从新仓库 `urban-planning-system` clone 后，运行 `scripts\setup_dev.ps1`，双击 `start.bat` 即可启动；`pytest` 全绿、GitHub Actions CI（Python 3.13）全绿。
-- [ ] **零泄露**：仓库与安装包内无 `.env`、个人学籍/配置、个人论文与开题材料、知网 PDF、本机绝对路径（`C:\Users\23902` / `e:/AI-based-project`）；加强版 `tools/secret_scan.py` 通过。
+- [ ] **零泄露**：仓库与安装包内无 `.env`、个人学籍/配置、个人论文与开题材料、知网 PDF、本机绝对路径（`%USERPROFILE%` / `<工作目录>`）；加强版 `tools/secret_scan.py` 通过。
 - [ ] **文档齐备**：使用者只看 `README.md` + `docs/handover/GETTING_STARTED.md` 即可上手；下一任维护者只看 `MAINTAINER_HANDOVER.md` 即可接手；`LICENSE`（CC BY-NC 4.0）与 `DATA_SOURCES.md` 明确署名与数据条款。
 - [ ] **真人验证**：至少 1 位没接触过代码的学弟/学妹仅凭文档独立走通上述前四项，反馈卡点已修复。
 
@@ -34,7 +36,7 @@
 | D1 | 交接定位 | 以**使用**为主（装好做课程设计 / 毕设，少碰代码），同时保留干净源码供二次开发 | ✅ 已锁定 |
 | D2 | 技术主线 | **Electron 桌面端**为主线；Streamlit 冻结维护，P6 解耦后再决定去留 | ✅ 已锁定 |
 | D3 | 示范数据（长春） | 可以分发给学弟学妹（建筑、用地、路网、POI、CSV、预烘焙 GeoParquet 缓存）；百度街景仅走 BYOK | ✅ 已锁定 |
-| D4 | API Key 策略 | 学生**各自申请** DeepSeek Key / 百度 AK；无 Key 时提供离线演示模式 | ✅ 已锁定 |
+| D4 | API Key 策略 | 学生**各自申请** DeepSeek Key / 百度 AK；无 Key 时提供示例结果回退 | ✅ 已锁定 |
 | D5 | `docs/essays/`（20 篇知网 PDF，238 MB） | **不分发**，提取生成 `docs/handover/REFERENCES.md` 参考文献清单 | ✅ 已锁定 |
 | D6 | `docs/planning_materials/`（长春总规等政府文件，116 MB） | 不进源码仓库，打入**可选资料包**挂在 Release / 网盘 | ✅ 已锁定 |
 | D7 | `docs/regulations/`（法规规范 PDF，18 MB） | 打入**可选资料包**；RAG 使用的 `data/rag_knowledge.json` 随仓库与安装包分发 | ✅ 已锁定 |
@@ -57,7 +59,7 @@
 | 当前跟踪体量 | 511 个文件，**193.4 MB**；`.git` 历史 **846.5 MB**；磁盘总占用 ~19 GB |
 | 可立即减重的跟踪大文件 | `static/buildings.geojson`（32.9 MB，经 SHA256 验证与 `data/gis/Building_Footprints.geojson` **逐字节相同**）+ `static/building_shadows.geojson`（37.9 MB，v7.0 已由 Deck.GL 实时光照替代）→ 清理后跟踪体量降至 ~122 MB，纳入 18.6 MB `cache_geoparquet/*.parquet` 后约 **140 MB** |
 | 桌面端现有离线回退基础 | 5 个路由（`diagnosis`、`strategy_plan`、`detail_aigc`、`delivery_skills`、`copilot`）**已内置站点自适应回退文本**，通过匹配 `"错误：未配置 DEEPSEEK_API_KEY"` 或捕获异常触发；但 `document_composer.py`、`deai_processor.py` 等非 SSE 调用方未做防护，可能把错误字符串静默写入 Word 报告 → **P3 统一收口** |
-| 个人配置与隐私实查 | `config/author.json` 在代码中**零引用**（仅在 `.gitignore` 与打包黑名单里出现）；实际被代码读取的个人配置是 `config/project.yaml`（`src/config/site.py`）和 `config/student_info.json`（`src/engines/document_composer.py:708`）。另有 `data/meta/project_inventory.csv` 含 `C:\Users\23902\...`、`update_readme.py` 含 `e:/AI-based-project/...`、`CHANGELOG.md` 含 `file:///e:/...` |
+| 个人配置与隐私实查 | `config/author.json` 在代码中**零引用**（仅在 `.gitignore` 与打包黑名单里出现）；实际被代码读取的个人配置是 `config/project.yaml`（`src/config/site.py`）和 `config/student_info.json`（`src/engines/document_composer.py:708`）。另有 `data/meta/project_inventory.csv` 含 `%USERPROFILE%\...`、`update_readme.py` 含 `<工作目录>/...`、`CHANGELOG.md` 含 `file:///e:/...` |
 | `tools/secret_scan.py` 盲区 | 当前只扫 `.py/.md/.txt/.yaml/.yml/.toml`，漏掉了 `.json/.ts/.tsx/.cjs/.ps1/.bat` 且不扫个人绝对路径 → **P3 补齐** |
 | `scripts/package_skeleton.py` 盲区 | `FORCE_IGNORE_PATTERNS` 忽略了 `.github`，会导致新仓库丢掉 CI 工作流 → **P5 白名单模式显式保留 `.github/`** |
 
@@ -119,7 +121,7 @@ urban-planning-system/
 │  ├─ rag_knowledge.json  policy_board_content.json
 │  └─ projects/changchun_default/
 │     ├─ cache_geoparquet/*.parquet    # 18.6 MB 预烘焙缓存，冷启动 <1s
-│     └─ demo_outputs.json             # 无 Key 演示模式高质量预置 AI 输出
+│     └─ demo_outputs.json             # 示范工程的预置输出
 ├─ static/                             # water.geojson + 必需预览图（不含重复建筑与旧阴影）
 ├─ scripts/
 │  ├─ setup_dev.ps1                    # 一键搭建开发环境 + 预装 DuckDB spatial 扩展
@@ -142,7 +144,7 @@ urban-planning-system/
 
 ```mermaid
 flowchart LR
-    P0["P0 基线与安全网<br/>0.5 天"] --> P1["P1 清理瘦身<br/>1 天"] --> P2["P2 环境与入口<br/>1.5 天"] --> P3["P3 离线演示模式<br/>1.5 天"] --> P4["P4 文档与许可<br/>2 天"] --> P5["P5 打包·新仓·实测<br/>1.5 天"] --> P6["P6 解耦 Streamlit<br/>1.5 天（交接后）"] --> P7["P7 毕设增强<br/>按需"]
+    P0["P0 基线与安全网<br/>0.5 天"] --> P1["P1 清理瘦身<br/>1 天"] --> P2["P2 环境与入口<br/>1.5 天"] --> P3["P3 示例结果回退<br/>1.5 天"] --> P4["P4 文档与许可<br/>2 天"] --> P5["P5 打包·新仓·实测<br/>1.5 天"] --> P6["P6 解耦 Streamlit<br/>1.5 天（交接后）"] --> P7["P7 毕设增强<br/>按需"]
 ```
 
 | 阶段 | 分支 | Tag | 风险 | 能否跳过 |
@@ -150,7 +152,7 @@ flowchart LR
 | P0 基线与安全网 | `main` | `v7.0-baseline` | 低 | ❌ 必做 |
 | P1 清理瘦身 | `handover/p1-cleanup` | — | 中（涉及删除） | ❌ |
 | P2 环境、模板与入口 | `handover/p2-env-entry` | — | 中 | ❌ |
-| P3 无 Key 离线演示模式 | `handover/p3-offline-demo` | — | 中 | ❌ |
+| P3 无 Key 示例结果回退 | `handover/p3-offline-demo` | — | 中 | ❌ |
 | P4 文档体系与许可 | `handover/p4-docs-license` | `v7.1.0-rc1` | 低 | ❌ |
 | P5 打包、建新仓与验收 | `handover/p5-release` | `v7.1.0` | 低 | ❌ |
 | P6 解耦后端与 Streamlit | `handover/p6-decouple-st` | — | 高 | ✅ 交接后做 |
@@ -333,13 +335,13 @@ flowchart LR
 
 ---
 
-## P3 · 无 Key 离线演示模式与安全门禁（✅ 已完成）
+## P3 · 无 Key 示例结果回退与安全门禁（✅ 已完成）
 
 > **分支：** `handover/p3-offline-demo`（已合并回 `main`）
 
 - [x] **Task 3.1**：`src/engines/llm_engine.py` 新增 `LLMNotConfiguredError` 与 `is_llm_configured()`（在 RAG 之前快速校验，离线回退零开销）；收口 `deai_processor.py`、`copilot_engine.py`、`document_composer.py`（7 处调用全部优雅降级，严禁写入报错文案）；新增 `tests/unit/test_llm_not_configured.py`（`58506ed`）。
-- [x] **Task 3.2**：新增 `scripts/export_demo_outputs.py` 导出脱敏后的 `data/projects/changchun_default/demo_outputs.json`（33 项，69.9 KB，零隐私路径）；在 `src/workflow/stage_data_bus.py` 接入离线演示回退且严防串库至异地新工程；新增 `tests/unit/test_demo_outputs_fallback.py`（`74d81e4`）。
-- [x] **Task 3.3**：`desktop/backend/routers/system.py` 的 `/health` 与 `/engines` 返回 `llm_configured` 与 `mode: "online" | "demo"`；`AppShell.tsx` 新增 Apple HIG 浅色「离线演示模式」顶栏横幅与 DeepSeek Key / 百度 AK 申请外链指引；前端 `tsc -b` + `vite build` 0 报错通过（`08cd479`）。
+- [x] **Task 3.2**：新增 `scripts/export_demo_outputs.py` 导出脱敏后的 `data/projects/changchun_default/demo_outputs.json`（33 项，69.9 KB，零隐私路径）；在 `src/workflow/stage_data_bus.py` 接入示例结果回退且严防串库至异地新工程；新增 `tests/unit/test_demo_outputs_fallback.py`（`74d81e4`）。
+- [x] **Task 3.3**：`desktop/backend/routers/system.py` 的 `/health` 与 `/engines` 返回 `llm_configured` 与 `mode: "online" | "demo"`；`AppShell.tsx` 新增 Apple HIG 浅色「示例结果回退」顶栏横幅与 DeepSeek Key / 百度 AK 申请外链指引；前端 `tsc -b` + `vite build` 0 报错通过（`08cd479`）。
 - [x] **Task 3.4**：同步更新 `tools/build_desktop_release.py`（打入 `demo_outputs.json`、`LICENSE`、`docs/handover/` 并动态读取 `src/__version__`）；加固 `tools/secret_scan.py`（扩扫 `.json/.ts/.tsx/.cjs/.ps1/.bat` + `--strict-handover` 隐私路径扫描 + `--target` 支持）；补齐 `tests/unit/test_secret_scan.py`（`08cd479`）。
 
 **P3 验收：** 全量测试 **403 passed**（73.78s），`ruff` / `secret_scan` / `tsc -b` / `vite build` 全部 0 报错通过。
@@ -365,7 +367,7 @@ flowchart LR
 
 - [x] **Task 5.1**：核对四层数据边界（核心示范矢量 + 18.6 MB GeoParquet + 70 KB `demo_outputs.json` 随仓；便携 Python 3.13 + DuckDB 扩展随安装包；`planning_materials` + `regulations` + `REFERENCES.md` 进可选资料包；隐私/论文/7 GB 原始大数据零泄露）。
 - [x] **Task 5.2**：扩展 `scripts/package_skeleton.py` 新增 `--student --out-dir` 严格白名单模式（自动跑 `secret_scan --strict-handover` + 总大小 ≤200 MB + 单文件 ≤50 MB 门禁），补齐 `tests/unit/test_student_package.py` 并扫清最后 5 处残余本机路径（`bde0f2b`、`7da3fb6`）。
-- [x] **Task 5.3（本地建仓 & 远端发布）**：已导出并初始化干净单提交仓库 `E:\AI-based-project\urban-planning-system`（548 文件，140.78 MB，`.git` 约 76 MB，安全门禁 0 告警）；已创建公开模板仓库 `https://github.com/Chain813/urban-planning-system`（Template 已开启），推送 `main` 并验证 GitHub Actions CI（`lint` / `test` / `smoke` 3/3 全绿），正式发布 `v7.1.0` Release（全部 5 件资产上线且 Release Workflow 通过）。
+- [x] **Task 5.3（本地建仓 & 远端发布）**：已导出并初始化干净单提交仓库 `<工作目录>\urban-planning-system`（548 文件，140.78 MB，`.git` 约 76 MB，安全门禁 0 告警）；已创建公开模板仓库 `https://github.com/Chain813/urban-planning-system`（Template 已开启），推送 `main` 并验证 GitHub Actions CI（`lint` / `test` / `smoke` 3/3 全绿），正式发布 `v7.1.0` Release（全部 5 件资产上线且 Release Workflow 通过）。
 - [x] **Task 5.4**：已编译对齐版 `release/UltimateDESIGN-Setup-7.1.0-x64.exe`（450.4 MB）、`release/win-unpacked/UltimateDESIGN.exe`（191.9 MB）、`release/UltimateDESIGN-Materials-7.1.0.zip`（122.4 MB）并生成 `release/SHA256SUMS.txt` 上传至 GitHub Release `v7.1.0`。
 - [ ] **Task 5.5（待你按需实测）**：在断网 Windows Sandbox 中安装 `UltimateDESIGN-Setup-7.1.0-x64.exe` 做最终干净机核验。
 - [ ] **Task 5.6（待你组织）**：邀请至少 1 位学弟/学妹仅凭文档独立走通，收集反馈微调并完成交接会与协作者权限移交。

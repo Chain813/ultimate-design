@@ -1,47 +1,44 @@
-﻿# 辅助脚本与数据预处理目录说明（`scripts/README_数据获取.md`）
+# scripts 使用说明
 
-> 本目录提供 **UltimateDESIGN (`v7.3.0+`)** 的开发环境一键初始化、毕业设计目录骨架生成、文档断链校验、跨城市 GIS 坐标纠偏与裁切、脱敏学生版分发打包等命令行脚本。  
-> 提示：绝大多数日常城市建库（16 城预设、OSM 拉取、自有 GeoJSON/SHP 导入、政策 PDF 解析、本地街景挂载）均已直接内置在软件界面 **「01 基地建库」** 中，无需手写命令；本目录脚本主要供**自定义大范围 GIS 预处理**、**毕业设计脚手架生成**与**开源维护**使用。
+[文档中心](../docs/README.md) · [新建工程](../docs/handover/NEW_SITE_TUTORIAL.md) · [维护工具](../tools/README.md)
 
----
+日常建库从「基地建库 → 导入」开始。这里的脚本还包含为长春案例编写的批处理工具，其中一部分会直接改写文件，路径也未必跟随桌面工作台当前工程。以下命令均从仓库根目录执行。
 
-## 一、常用研发、教学与维护脚本
+## 环境、文档和教学
 
-| 脚本 | 用途说明 | 推荐命令 |
-| :--- | :--- | :--- |
-| `scripts/setup_dev.ps1` | Windows 开发环境体检与一键准备（检测 Python 3.13 / Node 24 / pnpm 11 与依赖） | `powershell -ExecutionPolicy Bypass -File scripts/setup_dev.ps1` |
-| `scripts/generate_thesis_scaffold.py` | 一键生成标准 5 级毕业设计成果目录、A3 图册清单与 6 章节 Word 说明书骨架 | `python scripts/generate_thesis_scaffold.py --city 南京市 --site 老门东历史地段 --out-dir output/my_thesis` |
-| `scripts/check_docs_links.py` | 全仓 Markdown 相对路径断链扫描与个人绝对路径防泄露检测 | `python scripts/check_docs_links.py` |
-| `scripts/package_skeleton.py` | 构建脱敏教学/学生源码分发包（自动剔除 `.env`、个人隐私与超大原始数据） | `python scripts/package_skeleton.py --student --out-dir release/student_skeleton` |
-| `scripts/export_demo_outputs.py` | 导出脱敏后的离线演示快照 `demo_outputs.json` | `python scripts/export_demo_outputs.py` |
-| `scripts/run_portable.bat` | 便携式本地环境启动辅助批处理 | `scripts\run_portable.bat` |
-| `scripts/legacy/start_streamlit.bat` | **冻结态历史入口**：早期 Streamlit 原型留档（日常请使用根目录 `start.bat` 启动 v7.3 桌面端） | — |
+| 脚本 | 实际作用 | 注意事项 |
+| --- | --- | --- |
+| [setup_dev.ps1](setup_dev.ps1) | 准备 Python 3.13、依赖、空间扩展和配置模板，需要时构建前端 | Electron 依赖另装。参数见[启动指南](../docs/handover/GETTING_STARTED.md) |
+| [check_docs_links.py](check_docs_links.py) | 检查指定 Markdown 文档的相对路径和个人目录 | 只检查本地目标是否存在，忽略代码块与外部 URL |
+| [generate_thesis_scaffold.py](generate_thesis_scaffold.py) | 创建五个分类目录、图册目录、DOCX 骨架和整理说明 | 可能覆盖同名文件。参阅[字段说明](../docs/handover/THESIS_GUIDE.md) |
+| [export_demo_outputs.py](export_demo_outputs.py) | 从已有结果筛选长春工程预置内容 | 默认写入仓库样例，用 `--out` 指定检查副本，先核对来源和隐私 |
 
----
+```powershell
+.\.venv\Scripts\python.exe scripts/check_docs_links.py
+.\.venv\Scripts\python.exe scripts/generate_thesis_scaffold.py --city 南京市 --site 老门东 --out-dir output/thesis_trial
+```
 
-## 二、跨城市 GIS 坐标转换与裁切脚本
+## 数据处理与采集
 
-在把外部地图或全市级大数据导入 **「01 基地建库」** 之前，可使用以下脚本完成清洗（详细规范见 [实务数据准备与坐标标准化流程](../docs/practitioner/DATA_PREPARATION_WORKFLOW.md)）：
+- [convert_gcj02_to_wgs84.py](convert_gcj02_to_wgs84.py) 的主程序会备份并**原地转换** `Key_Plots_District.json` 和 `Boundary_Scope.geojson`，之后读取 POI 表辅助核对。输入已经是 WGS-84 时不要再转换。它没有通用的 CSV 批量转换命令。
+- [clip_city_data.py](clip_city_data.py)、[verify_clipped.py](verify_clipped.py) 和 [export_high_precision_gis.py](export_high_precision_gis.py) 用于专题裁切、检查与导出。先核对源目录、研究范围和目标文件，尤其注意脚本内的固定路径。
+- [optimize_data.py](optimize_data.py) 处理表格转 Parquet、面积和统计预计算。桌面工程的图层缓存由[空间引擎](../src/core/spatial_engine_v2.py)管理。
+- [fetch_expanded_poi.py](fetch_expanded_poi.py)、[fetch_supplementary_data.py](fetch_supplementary_data.py)、[fetch_real_estate_data.py](fetch_real_estate_data.py) 与 [fetch_social_sentiment.py](fetch_social_sentiment.py) 是专题采集脚本。使用前核对数据提供方授权、凭据、请求范围、浏览器依赖和输出位置。区分采集值、样例与估算值。
 
-| 脚本 | 用途说明 |
-| :--- | :--- |
-| `scripts/convert_gcj02_to_wgs84.py` | 将高德/腾讯 **GCJ-02（火星坐标）** GeoJSON / CSV 批量纠偏转换为标准 **WGS-84 (`EPSG:4326`)** |
-| `scripts/clip_city_data.py` | 将全市级或省级大体积矢量（如 EULUC-China、全市建筑/路网）按研究区红线 `Boundary_Scope.geojson` 裁切至合理体积 |
-| `scripts/verify_clipped.py` | 校验裁切后各图层的坐标系、要素数量与边界一致性 |
-| `scripts/optimize_data.py` | 优化并预生成 GeoParquet 缓存以加速冷启动 |
-| `scripts/export_high_precision_gis.py` | 导出高精度配准矢量图层供外部 GIS/CAD 复核 |
+实际导入字段、坐标和街景目录结构见[数据准备](../docs/practitioner/DATA_PREPARATION_WORKFLOW.md)。敏感工程请先阅读[网络与存储说明](../docs/handover/DATA_SOURCES.md)。
 
----
+## 图纸、报告和汇报素材
 
-## 三、多源调研数据补充与离线批处理脚本
+| 用途 | 入口 |
+| --- | --- |
+| 白模与专题图 | [render_white_model.py](render_white_model.py)、[run_drawing_export.py](run_drawing_export.py)、[rename_atlas_sheets.py](rename_atlas_sheets.py) |
+| 协商与汇报 | [run_real_negotiation.py](run_real_negotiation.py)、[generate_negotiation_infographic.py](generate_negotiation_infographic.py)、[generate_negotiation_replay.py](generate_negotiation_replay.py)、[generate_video_data.py](generate_video_data.py) |
+| 报告与批处理 | [generate_report.py](generate_report.py)、[enhance_report.py](enhance_report.py)、[rebuild_all.py](rebuild_all.py) |
 
-> **合规提醒**：涉及第三方在线接口（POI、房产/评论等）时，请务必遵守平台服务条款与《数据安全法》，使用个人合规密钥（BYOK），且**严禁将原始抓取的第三方受限数据提交至公开 Git 仓库**（详见 [DATA_SOURCES.md](../docs/handover/DATA_SOURCES.md)）。
+部分脚本会调用模型、读取工作区现有素材或重写图件。先用副本检查小样，授权和费用由实际调用的服务决定。
 
-| 脚本 | 用途说明 |
-| :--- | :--- |
-| `scripts/fetch_expanded_poi.py` / `fetch_supplementary_data.py` | 按研究区范围补充 POI 与配套基础设施样本（需配置自有密钥或使用 OSM 公开接口） |
-| `scripts/fetch_real_estate_data.py` / `fetch_social_sentiment.py` | 调研阶段采集脱敏地价参考与公众情感评价样本（仅供学术研究参考） |
-| `scripts/render_white_model.py` | 命令行离线渲染目标地块三维白模底图 |
-| `scripts/run_drawing_export.py` / `rename_atlas_sheets.py` | 命令行触发专题图批量导出与图幅重命名 |
-| `scripts/run_real_negotiation.py` / `generate_negotiation_infographic.py` / `generate_negotiation_replay.py` | 命令行批跑多主体博弈与生成协商信息图/回放素材 |
-| `scripts/generate_report.py` / `enhance_report.py` / `rebuild_all.py` | 命令行离线生成/润色评估报告与全管线重算 |
+## 源码包与历史入口
+
+[package_skeleton.py](package_skeleton.py) 默认生成 `ultimate_design_skeleton.zip`，大文件可能以占位信息代替。`--student` 模式使用单独的白名单和大小限制。**目标必须在仓库之外，脚本会清空已有目录中除 `.git` 之外的内容。** 请使用专门的新目录，避免指向现有项目。检查交付副本的依赖、原生内核、数据、媒体和说明文件。
+
+[legacy/start_streamlit.bat](legacy/start_streamlit.bat) 保留早期网页入口。[run_portable.bat](run_portable.bat) 依赖名为 `gis_ai` 的 Conda 环境及旧文件布局。当前桌面启动使用根目录 [start.bat](../start.bat)。

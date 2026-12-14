@@ -1,79 +1,54 @@
-# 贡献指南 (Contributing Guide)
+# 贡献指南
 
-欢迎高校师生、城乡规划从业者及开源开发者参与 **UltimateDESIGN** (`urban-planning-system`) 的改进与共建。
+[项目首页](README.md) · [工作台架构](docs/handover/ARCHITECTURE.md) · [工程规范](SKILLS.md) · [安全报告](SECURITY.md)
 
----
+## 先确定改动位置
 
-## 1. 开发环境搭建
+| 需求 | 先看哪里 |
+| --- | --- |
+| 工作室、页签或快捷键 | [导航注册表](desktop/frontend/src/store/studioRegistry.ts)、[App.tsx](desktop/frontend/src/App.tsx)、[引导组件](desktop/frontend/src/components/guide/) |
+| 地图、图层与项目切换 | [空间引擎](src/core/spatial_engine_v2.py)、[后端路由](desktop/backend/routers/)、[地图组件](desktop/frontend/src/components/SpatialMap3D.tsx) |
+| 模型、图像或文档生成 | [领域引擎](src/engines/)、[工作室组件](desktop/frontend/src/features/)和对应后端路由 |
+| 原生窗口、账号授权或更新 | [Electron 主进程与预加载桥](desktop/electron/) |
+| 教程、截图或参考卡片 | [文档中心](docs/README.md)、[阶段 16 说明](SKILLS.md) |
 
-### 系统要求
-- **操作系统**：Windows 10 / 11（64-bit）
-- **Python**：`3.13`（以 [pyproject.toml](./pyproject.toml) 为唯一依赖真理源，锁版本见 [requirements.lock.txt](./requirements.lock.txt)）
-- **Node.js / 包管理器**：Node.js `24+` 与 `pnpm 11`（修改前端或 Electron 桌面壳时需要）
+按[启动指南](docs/handover/GETTING_STARTED.md)准备环境。用新工程或副本复现问题。请保持改动集中，提交前检查 `git status --short` 和 `git diff`，避免带入其他人的改动、本机配置与生成文件。
 
-### 一键初始化
+## 开发与验证
 
-```powershell
-git clone https://github.com/Chain813/ultimate-design.git
-cd ultimate-design
-.\scripts\setup_dev.ps1
-.\start.bat
-```
+在仓库根目录执行。调试 React 时，一个终端运行 `.\start.bat --server-only`，另一个终端执行 `pnpm --dir desktop/frontend dev`，访问 [Vite 工作台](http://127.0.0.1:5173/)。后端使用其他端口时，在启动 Vite 前设置 `UD_API_TARGET`。
 
-启动参数说明（通过 `.\start.bat` 透传给 `run_desktop.py`）：
-- 默认启动原生 Electron 桌面工作站（若存在较新的 `release/win-unpacked/UltimateDESIGN.exe` 会优先启动，否则调用本地 Electron 二进制）。
-- `.\start.bat --web` 或 `--server-only`：仅启动 FastAPI 空间后端（默认 `http://127.0.0.1:8765`）并在浏览器打开。
-- `.\start.bat --rebuild-frontend`：强制重编 `desktop/frontend/dist` 后再启动。
-
----
-
-## 2. 开发规范与架构红线
-
-提交 PR 前请先阅读 [项目研发与校验规范 (`SKILLS.md`)](./SKILLS.md) 与 [系统架构说明 (`docs/handover/ARCHITECTURE.md`)](./docs/handover/ARCHITECTURE.md)，尤其注意以下底线：
-
-1. **禁止硬编码个人路径与密钥**：绝不向仓库提交 `.env`、`config/author.json`、`config/student_info.json`、`config/project.yaml` 或任何形如 `C:\Users\<username>\...` 的绝对路径；统一使用 `src.config.paths` 与 `os.path.expanduser("~")`。
-2. **禁止破坏法规知识库**：任何项目新建、切换、重置或导入流程**严禁修改或清空** `data/rag_knowledge.json`（参见 `SKILLS.md` Part 9）。
-3. **桌面后端零耦合 Streamlit**：`desktop/backend/`、`src/core/` 与核心引擎严禁在顶层引入 `streamlit`（由 `tests/desktop/test_backend_no_streamlit.py` 守护）。
-4. **独立制图模块**：每张自动规划图纸独立维护在 `tools/drawings/dr_*.py`，不得在主框架中硬编码特定图纸逻辑。
-5. **文档与代码同步**：涉及新功能、工作室交互、设置字段或发版流程的改动，需同步更新 `CHANGELOG.md` 及对应 `docs/` 文档。
-
----
-
-## 3. 提交前必须通过的验证门禁
+按改动选择相关检查，在提交说明中列出实际执行结果。Python 示例使用 Windows 虚拟环境。
 
 ```powershell
-# 1. Python 代码规范与启动冒烟
-.venv\Scripts\python.exe -m ruff check .
-.venv\Scripts\python.exe tools/startup_smoke.py
-
-# 2. 后端与核心引擎自动化测试
-.venv\Scripts\python.exe -m pytest tests -q
-
-# 3. 前端 TypeScript 类型检查与 Node 单元测试（涉及前端/Electron 时必跑）
-pnpm --dir desktop/frontend exec tsc -b
-node --experimental-strip-types --test desktop/frontend/tests/*.test.ts
-node --test desktop/frontend/tests/*.test.mjs desktop/frontend/src/features/delivery/*.test.mjs
-
-# 4. 文档断链与严格隐私/密钥扫描
-.venv\Scripts\python.exe scripts/check_docs_links.py
-.venv\Scripts\python.exe tools/secret_scan.py --strict-handover
+.\.venv\Scripts\python.exe -m ruff check .
+.\.venv\Scripts\python.exe -m pytest tests -q
+.\.venv\Scripts\python.exe tools/check_env.py
+.\.venv\Scripts\python.exe tools/startup_smoke.py
+.\.venv\Scripts\python.exe tools/data_quality_check.py
 ```
 
----
+`pyproject.toml` 默认启用 pytest-xdist。定位失败时可用 `-n 0` 串行复现。在 Linux 上测试 Rust 内核前，参考 [CI](.github/workflows/ci.yml) 编译并复制共享库。数据检查会生成本地报告。`startup_smoke.py` 只检查指定 Python 文件能否编译，桌面启动另行验证。
 
-## 4. 分支与 Pull Request 约定
+```powershell
+Push-Location desktop/frontend
+pnpm build
+node --experimental-strip-types --test tests/*.test.ts
+node --test tests/*.test.mjs src/features/delivery/*.test.mjs
+Pop-Location
+```
 
-- **分支命名**：`feat/<简述>`、`fix/<简述>`、`docs/<简述>`、`refactor/<简述>`。
-- **提交信息**：推荐 Conventional Commits 风格，例如：
-  - `feat(studio): add reference image drag-and-drop preview`
-  - `fix(map): prevent ANGLE D3D11 WebGL context loss on GVI layer`
-  - `docs(practitioner): add CGCS2000 to WGS-84 workflow guide`
-- **拉取请求**：填写 [PR 模板](./.github/PULL_REQUEST_TEMPLATE.md)，附上测试输出摘要；若涉及 UI 视觉变更，建议附前后对比截图。
+```powershell
+.\.venv\Scripts\python.exe scripts/check_docs_links.py
+.\.venv\Scripts\python.exe tools/secret_scan.py --strict-handover
+git diff --check
+```
 
----
+文档检查器覆盖指定入口与公开说明，无法验证外部 URL 和所有锚点。严格扫描会遍历磁盘文件，包含部分 Git 忽略项。发布前应对实际分发目录再次扫描。
 
-## 5. 问题反馈与建议
+## 提交内容
 
-- 使用疑问与课程配置问题：请先查阅 [快速上手指南](./docs/handover/GETTING_STARTED.md) 与 [FAQ](./docs/handover/FAQ.md)，未解决再提交 [使用咨询 Issue](https://github.com/Chain813/ultimate-design/issues/new?template=01_usage_question.md)。
-- 程序缺陷反馈：请使用 [Bug 报告模板](https://github.com/Chain813/ultimate-design/issues/new?template=02_bug_report.md) 并附上版本号（含热更新版本号）与日志。
-- 新需求与行业实务建议：请使用 [功能建议模板](https://github.com/Chain813/ultimate-design/issues/new?template=03_feature_request.md)。
+- 提供问题、复现步骤、修改范围、验证结果与已知限制。界面修改附当前构建截图，注明工程类型和操作路径，遮去账号与个人路径。
+- 涉及工程生命周期时，检查默认工程、自建工程和切回后的数据一致性，确认共享 `data/rag_knowledge.json` 未被改写。
+- 功能、路径或快捷键变更时，同步中英文入口、相关教程和[变更记录](CHANGELOG.md)。保持阶段号、手册文件名和引用有效。
+- 发布工作流独立于普通贡献。涉及新运行依赖、原生桥和版本标签时先查看[维护手册](docs/handover/MAINTAINER_HANDOVER.md)。

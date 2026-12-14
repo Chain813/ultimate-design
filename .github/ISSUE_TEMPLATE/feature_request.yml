@@ -1,26 +1,24 @@
 name: Feature request
-description: Suggest a product, data or planning workflow improvement
-title: "[Feature]: "
+description: Suggest an improvement to site analysis, design, delivery or the desktop workspace
+title: "[Feature] "
 labels: ["enhancement"]
 body:
   - type: textarea
     id: problem
     attributes:
-      label: Problem
-      description: What planning workflow or user need should this improve?
+      label: Current workflow
+      description: Which task, studio or export is affected? What is difficult today?
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
-      label: Proposal
-      description: Describe the change you want.
+      label: Proposed change
+      description: Describe the input, action, expected output and any service dependencies.
     validations:
       required: true
   - type: textarea
     id: scope
     attributes:
-      label: Scope
-      description: Mention affected pages, data files or engines if known.
-    validations:
-      required: false
+      label: How to verify it
+      description: Give a small public example and a result that would meet your needs. Omit credentials and restricted data.

@@ -1,5 +1,7 @@
 # Deployment Assets Lazy Loading Implementation Plan
 
+> [历史设计与实施记录](../../history/README.md) · 现有资源加载与打包规则见[架构](../../handover/ARCHITECTURE.md)和[维护手册](../../handover/MAINTAINER_HANDOVER.md)。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Deploy only homepage and 3D-map runtime assets while keeping first-page entry smooth through browser idle prefetching and lightweight server preloading.

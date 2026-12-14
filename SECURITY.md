@@ -1,44 +1,29 @@
-# 安全与隐私政策 (Security & Privacy Policy)
+# 安全、隐私与问题报告
 
-## 1. 安全架构与本地隐私设计
+[项目首页](README.md) · [数据与存储位置](docs/handover/DATA_SOURCES.md) · [贡献指南](CONTRIBUTING.md)
 
-**UltimateDESIGN** 面向高校教学与城乡规划涉密/内部项目设计，默认采用 **「本地优先、凭据隔离、零遥测」** 原则：
+## 发现泄露或漏洞时
 
-1. **凭据与密钥本地隔离（BYOK）**
-   - 所有第三方 API 密钥（`DEEPSEEK_API_KEY`、`GEMINI_API_KEY`、`BAIDU_MAP_AK`、自定义 LLM / 生图网关密钥）及课程图签（姓名/学号/院校）仅保存在用户本机目录 `~/.ultimatedesign/config.json` 或未纳入 Git 的本地 `.env` 文件中。
-   - 前端设置界面通过后端掩码接口读取密钥状态，不将明文密钥写入工程目录、导出图册或 DuckDB 项目库。
-   - 在 `05 地段生形` / 设置面板中**切换生图服务网关域名**时（例如从 Google 官方切换至 UrbanDraw 中转），系统会自动清空原网关已存密钥，防止密钥跨域名误发。
-2. **本地 Sidecar 回环鉴权**
-   - Electron 主进程启动本地 FastAPI 空间算力内核时，自动生成 256-bit 随机 `UD_SESSION_TOKEN` 并绑定 `127.0.0.1` 随机空闲端口，所有 API 与 SSE 流式请求均经由 `X-UD-Token` / `Authorization: Bearer` 校验，阻止局域网或本机其他网页跨站调用。
-3. **增量热更新完整性与防穿越校验 (`hotUpdater.cjs`)**
-   - 热更新包（`.zip`）下载后强制执行 **整包 SHA-256 校验**、**逐条目 CRC-32 校验**、**`zip-slip` 路径越界拦截** 与 **`minShellVersion` 内核兼容性核验**。
-   - 若热更新包导致连续 **2 次**未能触发前端正常启动确认（`confirmHotBundleBoot`），启动器自动回退至程序内置稳定版本。
-4. **纯内网与数据合规边界**
-   - 核心 GIS 空间计算、空间句法、用地平衡、9 章节导则与 DXF/A3/Word 导出均可在**完全断网环境**下运行；配合本地 [Ollama](./docs/handover/OLLAMA_GUIDE.md) 可实现 AI 推演零数据出境。
-   - 仅当用户主动配置并触发云端大模型或云端 AI 生图时，对应文本提示词或用户选定的参考底图才会发送至用户自行配置的 API 网关。
+请勿在公开 Issue、截图或拉取请求中附上密钥、授权链接、令牌、完整配置或受限工程。优先通过仓库的[私密漏洞报告入口](https://github.com/Chain813/ultimate-design/security/advisories/new)联系维护者。若入口不可用，先通过项目维护者的私密渠道联系，公开讨论仅保留非敏感摘要。
 
----
+报告包含版本与启动方式、受影响模块、最小复现条件、已脱敏的错误信息和可能影响。凭据已经公开时，应先在对应服务撤销或轮换，再检查相关历史和分发副本。
 
-## 2. 仓库提交与发版安全门禁
+## 不同数据如何保存
 
-任何向公开仓库提交代码、文档或打包分发的操作，必须先通过仓库内置安全扫描：
+| 内容 | 存放或处理方式 | 分享前的处理 |
+| --- | --- | --- |
+| 手动输入的模型、图片及地图密钥 | [用户设置](src/config/user_settings.py)可将它们以明文写到 `~/.ultimatedesign/config.json`。源码环境也可能读取 `.env` | 不分享整份文件。界面掩码只影响显示 |
+| UrbanDraw 设备授权 | [桌面授权模块](desktop/electron/urbanDrawAuth.cjs)使用系统浏览器和 PKCE，持久保存依赖 Electron safeStorage | 不导出设备凭据或授权回调。共享设备上结束使用后退出账号 |
+| 本机服务 | [桌面主进程](desktop/electron/main.cjs)创建会话令牌。[独立服务](desktop/backend/deps.py)未配置令牌时不要求会话鉴权 | 保持回环绑定，不对外转发端口。避免分享含令牌的完整 URL |
+| 项目、报告、图库和日志 | 文件可能包含真实地址、用户目录、姓名、坐标、提示词或原始图片。后端会挂载输出目录 | 只选取经过检查的文件，检查图签、元数据与图片背景 |
+| 共享检索库 | `data/rag_knowledge.json` 跨工程共用 | 不把私有项目材料写入共享分发库 |
 
-```powershell
-python tools/secret_scan.py --strict-handover
-python scripts/check_docs_links.py
-```
+## 使用网络服务前
 
-扫描范围涵盖常见服务商 Key 前缀（`sk-`、`AIzaSy`、`ud_live_`、`Baidu_Map_AK`）、明文 `api_key`/`token` 赋值以及本地个人绝对路径硬编码。
+本机运行空间计算时，其他功能仍可发送网络请求。地图样式与瓦片、地名查询、GIS 下载、模型调用、街景、账号服务和自动更新分别有自己的请求路径。设备或数据受限制时，先确认环境允许哪些连接，按单位要求控制网络和材料范围。选择本地文本模型只影响对应服务。
 
----
+确认更新来源、最低外壳版本和发布文件摘要。仅从可信发布记录取得安装器与补丁。未知来源的 ZIP 不应作为更新导入。
 
-## 3. 安全漏洞报告方式
+## 分发检查
 
-如果你发现以下问题：
-- 密钥/个人信息意外泄露或落入版本历史；
-- 本地 Sidecar 鉴权绕过、热更新 ZIP 解压越界或任意文件读写风险；
-- 第三方依赖存在高危已知漏洞（CVE）；
-
-**请勿直接发布公开 Issue。** 请通过以下私密渠道联系维护者：
-- 优先使用 GitHub 仓库的 [**Private Vulnerability Reporting (Security Advisories)**](https://github.com/Chain813/ultimate-design/security/advisories/new) 提交加密报告；
-- 请在报告中写明复现步骤、涉及版本（外壳版本与热更新版本）、受影响模块及可能的修复建议。我们将在确认后尽快发布轻量热更新或安全修复版本。
+在准备交付的目录执行 `python tools/secret_scan.py --strict-handover --target <目录>`（替换目录占位符）。扫描器有文件类型、大小与排除目录限制。另行检查二进制文件、压缩包、截图、示范资料、镜像地址和提交历史。使用[示例配置](.env.example)传递配置项名称，避免复制真实值。

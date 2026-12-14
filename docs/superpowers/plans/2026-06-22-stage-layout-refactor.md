@@ -1,5 +1,7 @@
 # Stage Layout Refactor Implementation Plan
 
+> [历史设计与实施记录](../../history/README.md) · 当前导航使用工作室和检查器。新旧阶段的入口见[阶段表](../../WORKFLOW.md)。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Refactor Streamlit stage pages into thin route wrappers plus structured stage modules while preserving existing links, stage data keys, approval gates, and artifact outputs.

@@ -1,5 +1,7 @@
 # Stage Layout Refactor Design
 
+> [历史设计与实施记录](../../history/README.md) · 当前导航使用工作室和检查器。新旧阶段的入口见[阶段表](../../WORKFLOW.md)。
+
 ## Context
 
 The Streamlit app currently keeps most stage pages as large single files under `pages/`. Most pages follow the same pattern: global navigation, page banner, `SUB_OPTIONS`, `resolve_subpage_value()`, then a long `if selected_sub == ...` branch for each subpage. This keeps the online route stable, but the internal structure is hard to maintain and the user experience is uneven across secondary pages.

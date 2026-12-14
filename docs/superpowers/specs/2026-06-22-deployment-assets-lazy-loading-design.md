@@ -1,5 +1,7 @@
 # 部署资产与懒加载优化设计
 
+> [历史设计与实施记录](../../history/README.md) · 现有资源加载与打包规则见[架构](../../handover/ARCHITECTURE.md)和[维护手册](../../handover/MAINTAINER_HANDOVER.md)。
+
 日期：2026-06-22
 
 ## 背景

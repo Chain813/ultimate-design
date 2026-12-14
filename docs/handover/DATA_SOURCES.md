@@ -1,63 +1,55 @@
-# 数据来源、坐标系与合规说明（Data Sources & Licensing）
+# 数据从哪里来，保存在哪里
 
-> 本平台遵循 **「代码与数据解耦、隐私与版权隔离、凭据本地 BYOK」** 原则。下表梳理了 **UltimateDESIGN (`v7.3.0+`)** 涉及的所有数据层级、坐标系规范、分发边界与云端 API 隐私须知，供高校同学撰写毕业设计「数据来源」章节、规划从业人员进行合规审核与开源二次分发时参照。
+[文档中心](../README.md) · [导入字段](../practitioner/DATA_PREPARATION_WORKFLOW.md) · [安全说明](../../SECURITY.md)
 
----
+## 长春案例的统计口径
 
-## 一、四层数据分发边界
+[工程模板](../../config/project.example.yaml)将研究范围标为长春市宽城区伪满皇宫周边历史街区，面积字段为 [170.2 公顷](../../data/meta/boundary_area.json)。不要把工程范围、选中地块面积、整份建筑底图覆盖范围混用。
 
-| 分发层级 | 路径 | 体积 | 坐标系 | 来源与说明 | 是否随仓 / 随包 |
-| :--- | :--- | :---: | :--- | :--- | :--- |
-| **① 核心示范矢量** | `data/gis/Boundary_Scope.geojson`<br/>`data/gis/Building_Footprints.geojson`<br/>`data/gis/Key_Plots_District.json`<br/>`data/gis/landuse_clipped.geojson`<br/>`data/gis/road_clipped.geojson`<br/>`data/gis/rail_clipped.geojson`<br/>`static/water.geojson` | ~52 MB | **WGS-84 (`EPSG:4326`)** | 长春伪满皇宫周边 170.2 ha 示范街区裁剪后核心矢量（110,289 栋建筑、1,062 条道路、1,026 个用地斑块） | ✅ 随仓库 & 安装包 |
-| **① 预烘焙空间缓存与演示输出** | `data/projects/changchun_default/cache_geoparquet/*.parquet`<br/>`data/projects/changchun_default/demo_outputs.json` | ~18.7 MB | WGS-84 | 由核心矢量预转换的 GeoParquet 列式缓存（实现快速冷启动）及脱敏离线演示输出 | ✅ 随仓库 & 安装包 |
-| **① 业务指标与法定法规库** | `data/csv/*.csv`（19 份）<br/>`data/rag_knowledge.json`<br/>`data/policy_board_content.json` | ~1.5 MB | WGS-84 | 长春示范区统计指标样本（POI、交通、GVI、日照、房价/地价等）与国家/行业公开法规摘要库 | ✅ 随仓库 & 安装包 |
-| **② 桌面运行时与开场媒体** | 便携 Python 3.13 + `spatial.duckdb_extension` + Electron 35 + 6 张 2K 画面与 10 段 120fps 转场视频（`app.asar.unpacked`） | ~550 MB（安装包总计） | — | Python / WinPython 3.13、DuckDB 官方 `spatial` 扩展（MIT）与平台原生 2K/1080p 演示媒体 | 媒体随仓；运行时仅打入 Windows NSIS 安装包 |
-| **③ 公开规划与法规原始 PDF** | `docs/planning_materials/`<br/>`docs/regulations/` | ~134 MB | — | 政府公开总规、历史街区保护规划、国家标准原文 PDF | ❌ 不进源码仓；可另作可选资料包或自行官网获取 |
-| **④ 绝不分发的大数据与受限内容** | `data/raw/EULUC_China_20.gpkg`（3.0 GB）<br/>`data/gis/raw/road_network.json`（3.9 GB）<br/>`data/streetview/`（135 MB）<br/>`docs/essays/`（238 MB）<br/>`docs/academic/` | ~7.4 GB | 见下文 | 原始全国级公开数据、百度街景图片、知网学术论文 PDF、个人开题材料 | ❌ 均不分发（详见下方合规与获取说明） |
+| 数据层 | 仓库文件 | 本次检查的记录数 |
+| --- | --- | --- |
+| 建筑原件 | [Building_Footprints.geojson](../../data/gis/Building_Footprints.geojson) | 110,289 个 GeoJSON 要素 |
+| 建筑缓存 | [buildings.parquet](../../data/projects/changchun_default/cache_geoparquet/buildings.parquet) | 109,905 行 |
+| 研究范围与重点地块 | [GIS 原件](../../data/gis/) | 1 个范围、5 个地块 |
+| 道路与句法 | [项目缓存](../../data/projects/changchun_default/cache_geoparquet/) | 道路 1,062 行、句法 1,062 行 |
+| 兴趣点 | [POI 表](../../data/csv/Changchun_POI_Real.csv)与缓存 | 表格 384 行、缓存 382 行 |
 
----
+这些数字用来核对仓库快照。[数据检查工具](../../tools/data_quality_check.py)还会报告样例要素缺少稳定标识等问题，使用前请检查生成的质检报告。原件、缓存、画面中可见的对象和按红线裁切后的统计可各不相同。研究区内建筑数需要指定数据版本、相交或中心点判定、去重方法后重新计算。初始工程还有[示例结果](../../data/projects/changchun_default/demo_outputs.json)，引用前要辨明是预置内容还是本次运行得到的结果。
 
-## 二、第三方数据来源与合规边界
+## 分省 Shapefile 从哪里下载
 
-### 2.1 OpenStreetMap (OSM) 路网、建筑与水系（全国 34 省按需下载 + 3D 周边语境融合）
-- **获取方式**：
-  1. 软件内 **`01 基地建库 → 导入 → 全国地理底图下载中心`** 内置全国 **34 个省级行政区（含港澳台）** OSM Shapefile 双源下载器：默认优先直连 [Geofabrik](https://download.geofabrik.de/asia/china.html) 获取每日最新快照，断连时自动回退至独立纯数据仓库 [`Chain813/ultimate-design-gis-data`](https://github.com/Chain813/ultimate-design-gis-data) 的固定归档镜像（同时支持机房/网盘拷贝 `.shp.zip` 离线导入）。所有下载包均保留原始不可变目录并自动写入精确快照日期与年份元数据（`dataset_metadata.json`）。
-  2. 支持将已下载的省级 OSM 裁切挂载为 **3D 地图周边语境底图（1 / 2 / 5 km）**：采用三域隔离与物化空间掩膜融合（红线内严格以用户精测数据为准且不污染基地容积率/密度指标，红线外由 OSM 补全城市肌理）。
-- **许可条款**：Open Database License (**ODbL 1.0**)。在界面、数据仓库、图面与论文中如使用 OSM 底图，请规范标注 `© OpenStreetMap contributors`。
+在「基地建库 → 全国地理底图下载中心 → 34 省 OSM」选择地区和下载源。[自动模式](../../src/engines/china_gis_catalog.py)先从 [Geofabrik](https://download.geofabrik.de/) 下载最新的 `.shp.zip`，失败后再尝试 [UltimateDESIGN 独立数据仓库的归档](https://github.com/Chain813/ultimate-design-gis-data/releases)。也可以指定其中一个来源，或导入已有的本地压缩包。
 
-### 2.1.1 全国省 / 市 / 县三级行政区划（教学研究直拉与官方底图指引）
-- **教学快速拉取**：软件内支持直接从阿里云 DataV.GeoAtlas 源站拉取 **2021 年版（审图号 GS(2020)4619，高德基线）** 省市县面状边界并自动按大陆加密区边界安全纠偏为 **WGS-84 (`EPSG:4326`)**（支持同时导出 GeoJSON 与 Shapefile），**本平台不公开打包再分发 DataV 数据**。
-- **公开发表合规要求**：DataV 数据仅供高校教学与学习交流，且修改或坐标转换后的衍生图不自动继承原审图号。如需公开发表、出版或获取 **2024+ 最新 CGCS2000 官方行政区划**，请前往 [天地图行政区域可视化](https://cloudcenter.tianditu.gov.cn/administrativeDivision) 或 [自然资源部标准地图服务系统](https://bzdt.ch.mnr.gov.cn/) 下载并按规定履行送审程序。
+需要复现实验时，记录地区、发布标签、包内 `README` 的快照日期和文件哈希。用同一版 Release 的 `SHA256SUMS.txt` 核对归档包。实时源可能已经更新。下载中心的行政区划和 3D 建筑另有来源，使用前分别核对许可。
 
-### 2.1.2 3D 建筑基底与真实层高遥感提取（A1 + A2 + C 三引擎与 Rust 原生加速内核）
-- **引擎 A1 — GlobalBuildingAtlas (Zhu et al., 2025, *ESSD*)**：
-  - **来源与许可**：慕尼黑工业大学（TUM）朱晓香团队发表于 *Earth System Science Data (ESSD)* 的全球 LoD1 3D 建筑开源数据集（`CC BY-NC 4.0`），通过 [Source Cooperative](https://source.coop/tge-labs/globalbuildingatlas-lod1) GeoParquet 瓦片提供 HTTP Range 按需裁剪拉取。覆盖全国 34 省至所有地级市、县城与乡镇，包含独立建筑基底、卫星反演真实高度（RMSE 约 3 m）与不确定性方差。
-  - **学术引用**：Zhu, X. X. et al. (2025). *GlobalBuildingAtlas: An Open Global and Complete Dataset of Building Polygons, Heights and LoD1 3D Models*. Earth System Science Data (ESSD).
-- **引擎 A2 — 本地 62 城真实楼层建筑白模（严格离线使用）**：
-  - **合规边界**：用户自备的 62 城建筑矢量压缩包（含真实整数 `Floor` 字段，约 2018–2020 基线）**仅限本机/院系内部教学研究离线按需解压转换至本地 GeoParquet 缓存，绝不上传至任何公开 GitHub Release 或对外再分发**。
-- **引擎 C — 单张遥感/无人机正射影像 AI 提取与阴影层高反演**：
-  - **基底分割**：支持预训练遥感 `SegFormer-B0`（Xie et al., *NeurIPS* 2021，`mipedro1/segformer-buildings-segmentation`，按需下载至用户目录并支持国内 `hf-mirror.com` 自动镜像）与纯离线形态学建筑指数 **MBI**（Huang & Zhang, 2011, *IEEE JSTARS*）。
-  - **层高反演**：基于 NOAA 天文太阳高度角/方位角的阴影几何摄影测量（$H = L_{\text{shadow}} \cdot \tan\alpha$），并可选叠加 GlobalBuildingAtlas 2025 高度先验校准遮挡/无阴影建筑。
-  - **可选 Rust 原生加速内核（`native/rs_building_kernel`）**：纯 `std` 零外部依赖编译为 `168 KB` C-ABI 动态库（`rs_building_kernel.dll`），多线程加速 MBI、Moore 边界矢量化与批量阴影射线扫描；缺失 DLL 时自动无缝回退至纯 Python/SciPy 实现，完全兼容轻量热更新。
+分省 OSM 数据由 [© OpenStreetMap contributors](https://www.openstreetmap.org/copyright) 提供，按 [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) 分发。再分发时保留原始声明，在数据包和配套文档中附上署名及许可全文或链接。公开使用衍生数据库时，按许可履行相同方式共享和提供数据的义务。主项目的非商业使用限制不适用于这些 OSM 数据。详见[数据仓库许可](https://github.com/Chain813/ultimate-design-gis-data/blob/main/LICENSE)。
 
-### 2.2 EULUC-China 土地利用数据（未随仓分发）
-- **来源**：清华大学宫鹏团队公开发布的中国基本城市土地利用制图数据集（*Essential Urban Land Use Categories in China*, Gong et al., *Science Bulletin*, 2020）。
-- **获取方式**：学术用户可通过清华大学 STAR 平台公开渠道申请下载，再使用本仓库 `scripts/clip_city_data.py` 裁剪至你的研究范围。
+## 在哪里找文件
 
-### 2.3 百度地图 POI 与全景街景（BYOK 机制）
-- **合规边界**：百度地图开放平台服务条款**禁止批量打包再分发原始街景图像与商业密钥**。因此本软件与安装包严格不内置任何街景照片和作者个人 AK。
-- **合规用法**：
-  1. 在 `Ctrl + ,` 填入个人向 [百度地图开放平台](https://lbsyun.baidu.com/) 申请的服务端 AK，仅面向个人研究范围按需采集；
-  2. 或在实地踏勘时自行拍摄街景，在 **`01 基地建库 → 文档与街景`** 挂载本地照片目录直接接入分析与 AI 生图。
-- **坐标统一规范**：国内地图服务（百度 BD-09 / 高德 GCJ-02）与国际 WGS-84 存在加密偏移，规划院测绘底图常为 CGCS2000 投影坐标。仓库提供 `scripts/convert_gcj02_to_wgs84.py` 与 `src/utils/geo_transform.py`，所有入库矢量一律统一至 **WGS-84 (`EPSG:4326`)**，面积核算与 CAD 导出按研究区所在 UTM 分带自动投影（米制）。详见 [**实务数据准备与坐标标准化流程**](../practitioner/DATA_PREPARATION_WORKFLOW.md)。
+| 内容 | 源码默认目录 | 设置 `UD_USER_DATA_DIR` 后 |
+| --- | --- | --- |
+| 工程数据库、原件与缓存 | `data/projects/<项目ID>/` | `<用户数据根>/projects/<项目ID>/` |
+| 下载的 GIS 资料 | `data/gis_downloads/` | `<用户数据根>/gis_downloads/` |
+| 自采街景默认目录 | `data/streetview/` | `<用户数据根>/streetview/` |
+| 图纸、报告和图像 | `output/` | `<用户数据根>/output/` |
 
-### 2.4 国家与行业政策法规知识库（`data/rag_knowledge.json`）
-- **来源**：住房和城乡建设部与自然资源部公开发布的国家标准（GB 50137-2011、GB/T 50357-2018、GB 50180-2018、CJJ 83-2016、JGJ 37-2016 及 2023 年《国土空间调查、规划、用途管制用地用海分类指南》等）与地方公开保护条例摘要。
-- **只读保护**：`data/rag_knowledge.json` 在任何建库、切换与重置项目中均为**跨项目永久只读共享资产**；用户在「01 基地建库 → 文档与街景」上传的地方上位规划文本仅以项目级增量方式索引。
+打包版通常使用 Electron 用户数据目录下的 `workspace`，具体以[桌面启动逻辑](../../desktop/electron/main.cjs)和[路径函数](../../src/config/paths.py)为准。外部挂载的目录和用户另选的下载位置要单独保存。
 
-### 2.5 学术参考文献（未随仓分发 PDF）
-- **19 篇**相关学位/期刊论文原文受知网/期刊版权保护，不随仓库分发，完整题录清单与国家标准列表见 [**REFERENCES.md**](REFERENCES.md)。
+- 工程中可有 `workspace.duckdb`、`cache_geoparquet/` 和 `raw/`。退出程序后备份整个工程目录及对应输出，另存外部输入、数据清单和版本号。只备份图片无法还原阶段记录。
+- `output/deliverables/` 及其工程子目录保存交付物。地段生形使用 `output/aigc/`。独立画室使用 `output/nano_banana/` 下的 `sessions.json`、`uploads/`、`outputs/`，不要把切换工程当成清除画室历史。
+- [共享检索资料](../../data/rag_knowledge.json)用于查找候选依据。项目切换、删除和进度重置应保留它。提取的规划文本、法规检索结果和规范原文分别归档。
+- `~/.ultimatedesign/config.json` 是本机用户配置，可含明文密钥与图签信息。`.env`、个人配置和设备授权文件不要随工程分发。
 
-### 2.6 云端对话模型与 AI 生图通道的数据隐私边界
-- 当你在 `Ctrl + ,` 中启用了 **DeepSeek / 通义千问 / Google AI Studio / UrbanDraw** 等公网 API 时，发送给模型的提示词、指标摘要以及你在「05 地段生形」中主动上传或勾选的白模/参考图片会通过 HTTPS 传输至对应服务商用于本次推理；
-- **涉密与未公开规划项目合规红线**：若处理涉密测绘底图、未公开征拆数据或涉密政府文件，**请务必关闭公网 API，全程使用本地/内网 Ollama 与本地 Stable Diffusion WebUI / 离线模式**（详见 [从业人员实务指南](../practitioner/PRACTITIONER_GUIDE.md) 与 [SECURITY.md](../../SECURITY.md)）。
+## 哪些操作可能联网
+
+| 操作 | 可能发送或取得的内容 |
+| --- | --- |
+| 地名定位与在线地图 | 自定义建库未匹配预设时可能向 Nominatim 查询地名。地图瓦片服务可收到所请求的区域 |
+| OSM、行政区划和建筑数据 | 地区、范围、资源包与下载请求。数据目录、镜像和本地已有文件决定实际可用性 |
+| 百度街景 | 请求坐标、方向和服务凭据。已有照片可选择挂载本地目录 |
+| 云端文字、图像与视频 | 可能包含提示词、项目上下文、参考图、白模或媒体。按所选服务处理 |
+| UrbanDraw 与桌面更新 | 浏览器授权、会话、余额和订单请求，或向更新源查询清单和下载包 |
+
+导出地图和截图后，检查图面或图注是否保留了[适用的署名和许可信息](https://osmfoundation.org/wiki/Licence/Attribution_Guidelines)。公开发布前，核对地图内容和适用的审核要求。对第三方数据、照片、地图、文献和模型输出，逐项记录提供方、获取日期、适用范围及可否再分发。项目[许可](../../LICENSE)中的免费版条款和付费服务条款分别适用。
+
+每次提交前，抽查截图中的账号、路径、标注和坐标，检查 DOCX 作者属性与图片元数据，并确认外发范围。

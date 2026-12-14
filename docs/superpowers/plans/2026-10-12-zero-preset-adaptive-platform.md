@@ -1,5 +1,7 @@
 # 零预置模板·纯数据驱动因地制宜城市更新平台 Implementation Plan
 
+> [历史设计与实施记录](../../history/README.md) · 多工程的数据来源、通用功能与案例依赖见[建库教程](../../handover/NEW_SITE_TUTORIAL.md)和[功能边界](../../ROADMAP_AND_STATUS.md)。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 构建彻底剔除预置死模板的通用城市更新空间推演底盘，支持双轨制地块接入（文件上传与地图圈选）、空间数据算力动态推断痛点、利益相关方自生式博弈、气候与文脉自适应 AIGC 生形及全球自适应 UTM 投影工程 CAD 交付。
