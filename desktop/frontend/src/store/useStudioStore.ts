@@ -748,7 +748,10 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
             ? payload
             : [];
 
-          updates.fusedPlots = plots;
+          const stamp = payload.project_id === payload.active_project_id &&
+            payload.project_version === payload.viewport.project_version &&
+            typeof payload.diagnosis_stamp === "string" ? payload.diagnosis_stamp : null;
+          updates.fusedPlots = plots.map(plot => ({ ...plot, observation_stamp: stamp }));
 
           if (payload.geojson && payload.geojson.type === "FeatureCollection") {
             updates.fusedPlotsGeojson = payload.geojson;
@@ -1022,7 +1025,8 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
         selectedPlotId: state.selectedPlotId === selectedPlotId ? plotId : state.selectedPlotId,
         stageBus: {
           ...state.stageBus,
-          "05": { ...state.stageBus["05"], completed:true, target_plot_id:plotId, target_plot_name:locked.name },
+          "05": { ...state.stageBus["05"], completed: state.stageBus["05"]?.completed === true,
+            target_plot_id: plotId, target_plot_name: locked.name },
           target_plot: locked,
         },
       });

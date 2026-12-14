@@ -116,7 +116,7 @@ test("A verified design lock needs a real parcel; 0 is valid, and no stale recei
   assert.deepEqual(calls,[{project_id:"one",plot_id:"0",plot_name:"Parcel A"}]);
   const prev=get().lockedTargetPlot;
   assert.equal(prev.name,A.name);
-  assert.equal(get().stageBus["05"].completed,true);
+  assert.equal(get().stageBus["05"].completed,false);
   for(reply of [()=>({}),()=>Promise.reject(Error("offline")),p=>({...receipt(p),status:"error"}),
       p=>({...receipt(p),project_id:"other"}),p=>receipt({...p,plot_id:"0"}),p=>receipt(p,"wrong"),
       p=>({...receipt(p),target_plot:{...receipt(p).target_plot,project_id:"other"}})]){

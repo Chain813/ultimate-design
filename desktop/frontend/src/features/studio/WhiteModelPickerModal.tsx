@@ -94,6 +94,9 @@ interface Props {
 
 const SVG_W = 1000;
 const SVG_H = 750;
+// Fit the 4:3 frame between the header and actions at high zoom. Keep at least a
+// 288 × 216 drag surface when the height budget (viewport minus 201 px) is small.
+const FRAME_SIZE = "mx-auto aspect-[4/3] w-full max-w-[max(288px,calc(133.333dvh-268px))]";
 
 export function WhiteModelPickerModal({
   open,
@@ -120,6 +123,7 @@ export function WhiteModelPickerModal({
   layers,
   onApplyToGeneration,
 }: Props) {
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [hoveredPlotId, setHoveredPlotId] = useState<string | null>(null);
   const [dragStart, setDragStart] = useState<{
@@ -144,12 +148,31 @@ export function WhiteModelPickerModal({
   }, [open, planContext?.projectId, controlMode]);
 
   useEffect(() => {
+    const panel = panelRef.current;
+    if (!open || !panel) return;
+    const opener = document.activeElement;
+    panel.querySelector<HTMLButtonElement>("header button")?.focus({ preventScroll: true });
+    return () => {
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
+    };
+  }, [open]);
+
+  useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
         onClose();
+      } else if (event.key === "Tab" && !event.altKey && !event.ctrlKey && !event.metaKey && panelRef.current) {
+        const panel = panelRef.current;
+        const controls = Array.from(panel.querySelectorAll<HTMLElement>("button:enabled, input:enabled, [tabindex='0']"))
+          .filter(el => el.tabIndex >= 0);
+        const first = controls[0], last = controls[controls.length - 1];
+        if (first && (!panel.contains(document.activeElement) || document.activeElement === (event.shiftKey ? first : last))) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus({ preventScroll: true });
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
@@ -259,14 +282,14 @@ export function WhiteModelPickerModal({
       aria-modal="true"
       aria-label="建筑白模平面展示与选区"
       data-testid="white-model-picker-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-xs sm:p-6"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-xs sm:px-6"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="flex max-h-[92vh] w-full max-w-[1140px] flex-col overflow-hidden rounded-[20px] border border-[var(--sep-hairline)] bg-[var(--surface-paper)] shadow-[0_24px_64px_rgba(15,23,42,0.22)]">
+      <div ref={panelRef} className="flex max-h-[min(100%,max(480px,92dvh))] w-full max-w-[1140px] flex-col overflow-hidden rounded-[20px] border border-[var(--sep-hairline)] bg-[var(--surface-paper)] shadow-[0_24px_64px_rgba(15,23,42,0.22)]">
         {/* Header */}
-        <header className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--sep-hairline)] px-5 py-3.5">
+        <header className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--sep-hairline)] px-5 py-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <MapIcon size={16} className="shrink-0 text-[var(--accent)]" />
@@ -294,7 +317,8 @@ export function WhiteModelPickerModal({
         </header>
 
         {/* Body */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto p-4 lg:grid-cols-[minmax(0,1.45fr)_minmax(310px,1fr)] lg:p-5">
+        <div role="region" aria-label="白模画布与选区设置" tabIndex={0}
+          className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto overscroll-contain p-4 lg:grid-cols-[minmax(0,1.45fr)_minmax(310px,1fr)] lg:p-5">
           {/* Left: Interactive 2D Architectural White-Model Plan */}
           <div className="flex min-w-0 flex-col gap-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -327,7 +351,7 @@ export function WhiteModelPickerModal({
               </div>
             </div>
 
-            <div className="relative aspect-[4/3] w-full overflow-hidden rounded-[14px] border border-[var(--sep-hairline)] bg-[#ECEFF4]">
+            <div className={`${FRAME_SIZE} relative shrink-0 overflow-hidden rounded-[14px] border border-[var(--sep-hairline)] bg-[#ECEFF4]`}>
               {planContext?.planImageUrl ? (
                 <>
                   <img
@@ -484,7 +508,7 @@ export function WhiteModelPickerModal({
           </div>
 
           {/* Right: Live Selected Region White-Model Preview & Controls */}
-          <div className="flex min-w-0 flex-col justify-between gap-3.5 rounded-[14px] border border-[var(--sep-hairline)] bg-[var(--surface-canvas)] p-3.5">
+          <div className="flex min-w-0 flex-col rounded-[14px] border border-[var(--sep-hairline)] bg-[var(--surface-canvas)] p-3.5">
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--label-primary)]">
@@ -499,7 +523,7 @@ export function WhiteModelPickerModal({
               </div>
 
               <div
-                className={`relative aspect-[4/3] w-full overflow-hidden rounded-[12px] border border-[var(--sep-hairline)] ${
+                className={`${FRAME_SIZE} relative overflow-hidden rounded-[12px] border border-[var(--sep-hairline)] ${
                   controlMode === "canny" ? "bg-[#141820]" : "bg-[#ECEFF4]"
                 }`}
               >
@@ -654,24 +678,24 @@ export function WhiteModelPickerModal({
                 </div>
               </div>
             </div>
-
-            <div className="flex items-center justify-end gap-2 border-t border-[var(--sep-hairline)] pt-3">
-              <AppleButton variant="secondary" size="sm" onClick={onClose}>
-                取消
-              </AppleButton>
-              <AppleButton
-                variant="prominent"
-                size="sm"
-                data-testid="apply-white-model-btn"
-                disabled={!layers.canApply || !planContext || planContextLoading || !depthPreviewUrl || depthPreviewLoading || !!depthPreviewError || !!liveView}
-                onClick={onApplyToGeneration}
-              >
-                <Check size={14} />
-                <span>应用为生图底图</span>
-              </AppleButton>
-            </div>
           </div>
         </div>
+
+        <footer className="flex shrink-0 items-center justify-end gap-2 border-t border-[var(--sep-hairline)] px-4 py-2.5 lg:px-5">
+          <AppleButton variant="secondary" size="sm" onClick={onClose}>
+            取消
+          </AppleButton>
+          <AppleButton
+            variant="prominent"
+            size="sm"
+            data-testid="apply-white-model-btn"
+            disabled={!layers.canApply || !planContext || planContextLoading || !depthPreviewUrl || depthPreviewLoading || !!depthPreviewError || !!liveView}
+            onClick={onApplyToGeneration}
+          >
+            <Check size={14} />
+            <span>应用为生图底图</span>
+          </AppleButton>
+        </footer>
       </div>
     </div>,
     document.body

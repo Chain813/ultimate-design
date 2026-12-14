@@ -32,6 +32,7 @@ export function MpiTargetingPanel({ model }: { model: SurveyWorkspaceModel }) {
     setPlotOverrides,
     computingMpi,
     radarContainerRef,
+    radarEvidence,
     activePlot,
     activeOverride,
     rankedPlots,
@@ -176,12 +177,29 @@ export function MpiTargetingPanel({ model }: { model: SurveyWorkspaceModel }) {
           <p>当前设计地块：{lockedTargetPlot ? `${lockedTargetPlot.name} #${lockedTargetPlot.plot_id}` : "未指定"}</p>
         </div>
         <div className="space-y-2.5">
-          <div className="apple-inset-group relative h-52 w-full p-2">
-            {storeLoading && fusedPlots.length === 0 && (
-              <div className="ud-shimmer absolute inset-2 z-10 rounded-lg bg-[var(--surface-secondary)]" />
-            )}
-            <div ref={radarContainerRef} className="size-full" />
-          </div>
+          {radarEvidence?.ready ? (
+            <div className="apple-inset-group relative h-52 w-full p-2">
+              <div ref={radarContainerRef} className="size-full" />
+            </div>
+          ) : activePlot && (
+            <p role="status" className="text-xs text-[var(--label-secondary)]">
+              {computingMpi ? "正在核验评分…" : radarEvidence?.simulated
+                ? "仿真分项，不代表正式评估。"
+                : radarEvidence?.comparable ? "分项不全，暂不绘制雷达。"
+                  : "暂无可比的正式 MPI，仅列出已核验的分项。"}
+            </p>
+          )}
+          {activePlot && radarEvidence && (
+            <dl className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs" aria-label="地块诊断分项得分">
+              {radarEvidence.axes.map(({name, value}) => (
+                <div key={name} className="flex flex-wrap justify-between gap-x-1">
+                  <dt>{name}</dt>
+                  <dd className="ud-tabular">{value === null ? "未计算" : value.toFixed(1)}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          <p className="text-xs text-[var(--label-secondary)]">片区基准：未计算</p>
 
           {activePlot ? (
             <AppleButton

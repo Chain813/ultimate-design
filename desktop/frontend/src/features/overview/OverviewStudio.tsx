@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArrowRight, BookOpen, Compass, FolderOpen, RefreshCw } from "lucide-react";
 import { ProjectCreateForm } from "../../components/shell/ProjectCreateForm";
@@ -6,11 +6,14 @@ import { AppleButton } from "../../components/ui/AppleButton";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { InspectorSection } from "../../components/ui/InspectorSection";
 import { MetricRow, StatusDot } from "../../components/ui/MetricRow";
-import { apiPost, openInExplorer, streamSSE } from "../../services/apiClient";
+import { apiGet, apiPost, openInExplorer, streamSSE } from "../../services/apiClient";
 import { computeStudioCompletion, STUDIOS } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
 import { deliveryLabels, formatBytesTabular, readArtifacts, type Artifact } from "../delivery/deliveryShared";
 import { LlmUsageSummary } from "./LlmUsageSummary";
+
+type DiagnosisStep = { completed: boolean; reason: string };
+type DiagnosisProgress = Record<"04" | "05", DiagnosisStep>;
 
 export default function OverviewStudio({
   tab,
@@ -23,6 +26,8 @@ export default function OverviewStudio({
 }) {
   const {
     activeProjectId,
+    projectViewport,
+    mvtRevision,
     projects,
     stageBus,
     fusedPlots,
@@ -61,10 +66,36 @@ export default function OverviewStudio({
     return () => abort.abort();
   }, [logId, refreshJobs]);
 
+  // An explicit design target is not a completed analysis. Only consume the
+  // small server-verified summary for this exact viewport owner and revision.
+  const version = projectViewport?.project_id === activeProjectId ? projectViewport?.project_version : undefined;
+  const [refresh, setRefresh] = useState(0);
+  const key = useMemo(() => ({}), [activeProjectId, version, mvtRevision, refresh]);
+  const [receipt, setReceipt] = useState<{ key: object; steps: DiagnosisProgress }>();
+  useEffect(() => {
+    if (!activeProjectId || !Number.isInteger(version)) return;
+    let current = true;
+    const query = new URLSearchParams({ diagnosis_only: "true", project_id: activeProjectId,
+      project_version: String(version) });
+    apiGet<{ stages: DiagnosisProgress }>("/api/v1/system/stage-bus?" + query).then(({ stages }) => {
+      if (!current || useStudioStore.getState().activeProjectId !== activeProjectId) return;
+      if ([stages?.["04"], stages?.["05"]].every(step =>
+        typeof step?.completed === "boolean" && typeof step.reason === "string" && step.reason.trim())) {
+        setReceipt({ key, steps: stages });
+      }
+    }).catch(() => { /* Never substitute an older project or the unverified local bus. */ });
+    return () => { current = false; };
+  }, [key, activeProjectId, version]);
+  const steps = receipt?.key === key ? receipt.steps : null;
+  const progressBus = {
+    ...stageBus,
+    "04": { completed: steps?.["04"].completed === true },
+    "05": { completed: steps?.["05"].completed === true },
+  };
   const project = projects.find((p) => p.id === activeProjectId);
   const studios = STUDIOS.map((studio) => ({
     ...studio,
-    ...computeStudioCompletion(studio.id, stageBus),
+    ...computeStudioCompletion(studio.id, progressBus),
   }));
   const next = studios.find((studio) => studio.progress < 1)?.id ?? "delivery";
   const overall =
@@ -78,6 +109,7 @@ export default function OverviewStudio({
         "/api/v1/system/projects/" + encodeURIComponent(activeProjectId) + "/reset-bus",
         {},
       );
+      setRefresh(value => value + 1);
       await refreshSystemHud();
     } catch (cause) {
       setError(String(cause));
@@ -213,7 +245,10 @@ export default function OverviewStudio({
                   </span>
                 </div>
                 <div className="mt-0.5 text-[11px] text-[var(--label-secondary)] ud-tabular">
-                  {Math.round(studio.progress * 100)}%
+                  {studio.id === "diagnosis" && !steps ? "进度待核验" : Math.round(studio.progress * 100) + "%"}
+                  {studio.id === "diagnosis" && steps && (
+                    <span className="mt-1 block">{steps["04"].reason} · {steps["05"].reason}</span>
+                  )}
                 </div>
               </div>
               <StatusDot

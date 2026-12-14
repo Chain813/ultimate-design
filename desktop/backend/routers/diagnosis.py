@@ -31,6 +31,22 @@ router = APIRouter(
 )
 
 
+# Name the missing source before its derived measurements. Do not leak schema
+# names or invent a data type when newer sources send additional fields.
+_EVIDENCE_LABELS = {
+    "buildings": "建筑轮廓和层数", "poi": "兴趣点", "gvi": "街景采样（绿视率和天空开敞度）",
+    "traffic": "交通流量", "area_m2": "地块面积", "far": "容积率", "bcr": "建筑密度",
+    "avg_floor": "建筑层数", "poi_count": "兴趣点", "poi_density": "兴趣点",
+    "gvi_mean": "绿视率采样", "svf_mean": "天空开敞度采样",
+    "syntax_int_mean": "路网句法结果", "traffic_load_mean": "交通流量",
+    "nlp_sentiment_mean": "舆情数据", "hist_bldg_count": "历史建筑标记",
+}
+
+
+def _missing_evidence_text(fields):
+    return "、".join(dict.fromkeys(_EVIDENCE_LABELS.get(key, "其他必要数据") for key in sorted(set(fields))))
+
+
 def _build_radar_for_plot(plot: dict[str, Any]) -> dict[str, Any]:
     """Display actual calculated components only; no fallback axis or minimum bar."""
     radar = plot.get("radar")
@@ -367,10 +383,9 @@ def compute_ahp_mpi(payload: dict[str, Any] = Body(default_factory=dict)) -> dic
         "comparable": bool(ranking) and not result["simulated"],
     }
     if not ranking:
-        fields = result["missing_layers"] + result["missing_metrics"]
-        reason = "缺少有效数据：" + "、".join(fields) if fields else "当前工程暂无可评分地块。"
-        return {**evidence, "status": "missing_data", "top_score": None,
-                "message": reason + " 不发布整项目排名。"}
+        missing = _missing_evidence_text(result["missing_layers"] or result["missing_metrics"])
+        reason = f"请先补充：{missing}。暂不发布全项目排名。" if missing else "当前工程暂无可评分地块。"
+        return {**evidence, "status": "missing_data", "top_score": None, "message": reason}
     top_plot = ranking[0]["name"]
     top_score = ranking[0]["mpi_score"]
     radar_data = _build_radar_for_plot(ranking[0])

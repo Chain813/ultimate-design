@@ -311,6 +311,7 @@ export interface ProjectViewport {
   fit_revision?: string | null;
   fit_bbox?: [number, number, number, number] | null;
   project_id?: string;
+  project_version?: number;
   bbox?: [number, number, number, number] | null;
   center?: [number, number] | null;
   longitude?: number | null;

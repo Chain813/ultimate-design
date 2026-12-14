@@ -13,12 +13,6 @@ resolveDroppedFilePath,
 streamSSE
 } from "../../services/apiClient";
 import { useStudioStore } from "../../store/useStudioStore";
-import {
-bcrToPercent,
-bcrToUnitRatio,
-percentPointToUnitRatio,
-percentPointValue,
-} from "../../utils/metrics";
 import { ingestReceipt, readCatalog, readQuality, type AuditSummary } from "./assetAudit";
 import type { FusedPlot,SpatialSyntaxSummary } from "../../types/api";
 type DiagnosisInnerTab = "mpi" | "ai-report" | "special-analysis";
@@ -63,51 +57,47 @@ export const LAYER_INGEST_OPTIONS: Array<{ value: LayerIngestType; label: string
   { value: "gvi", label: "街景指标 CSV" },
 ];
 
-function computePlotRadarVector(
-  plot?: FusedPlot | null,
-  override?: { far?: number; bcr?: number; gvi?: number }
-): number[] {
-  if (!plot) return [68, 72, 65, 58, 74, 70];
-  const farVal = override?.far !== undefined ? override.far : Number(plot.far || 1.6);
-  const bcrVal =
-    override?.bcr !== undefined
-      ? bcrToUnitRatio(override.bcr, 0.32)
-      : bcrToUnitRatio(plot.bcr, 0.32);
-  const gviVal =
-    override?.gvi !== undefined
-      ? Math.max(0, Math.min(1, override.gvi > 1 ? override.gvi / 100 : override.gvi))
-      : percentPointToUnitRatio(plot.gvi_mean, 0);
+// The scoring service returns partial component scores even when it cannot rank the project.
+// Only that receipt can provide axes: no scoring from proxy fields or client-side defaults.
+const RADAR_AXES = [
+  ["土地开发潜力", "buildings", "area_m2", "far"],
+  ["建筑更新迫切度", "buildings", "bcr", "avg_floor"],
+  ["商业业态活力", "poi", "poi_count", "poi_density"],
+  ["绿视与微气候", "gvi", "gvi_mean", "svf_mean"],
+  ["交通可达性", "traffic", "syntax_int_mean", "traffic_load_mean"],
+  ["公众舆情期望", "buildings", "nlp_sentiment_mean", "hist_bldg_count"],
+] as const;
 
-  const devPotential = Math.min(
-    100,
-    Math.max(20, Math.round((3.8 - Math.min(3.6, farVal)) * 28))
-  );
-  const renewalUrgency = Math.min(
-    100,
-    Math.max(25, Math.round(bcrVal * 115 + Number(plot.hist_bldg_count || 2) * 4))
-  );
-  const commercialVitality = Math.min(
-    100,
-    Math.max(25, Math.round(Math.min(100, Number(plot.poi_density || 48) * 1.15)))
-  );
-  const greenMicroclimate = Math.min(100, Math.max(20, Math.round(gviVal * 260)));
-  const syntaxAccessibility = Math.min(
-    100,
-    Math.max(25, Math.round(Number(plot.syntax_int_mean || 1.28) * 48))
-  );
-  const publicSentiment = Math.min(
-    100,
-    Math.max(30, Math.round(Number(plot.nlp_sentiment_mean ?? 0.74) * 100))
-  );
-
-  return [
-    devPotential,
-    renewalUrgency,
-    commercialVitality,
-    greenMicroclimate,
-    syntaxAccessibility,
-    publicSentiment,
-  ];
+function readRadarEvidence(plot: FusedPlot | null, project: string, result: any) {
+  const matches = plot && project && plot.project_id === project &&
+    result?.project_id === project && result.active_project_id === project &&
+    Number.isInteger(plot.project_version) && result.project_version === plot.project_version &&
+    !!plot.observation_stamp && result.diagnosis_stamp === plot.observation_stamp &&
+    !!plot.observation_id && plot.plot_id != null;
+  const groups = matches ? [result.ranking, result.eligible_scores, result.incomplete] : [];
+  const sameId = groups.flatMap(rows => Array.isArray(rows) ? rows : [])
+    .filter(p => p?.plot_id != null && String(p.plot_id) === String(plot?.plot_id));
+  const candidate = sameId.length === 1 ? sameId[0] : null;
+  const row = candidate && candidate.name === plot?.name && candidate.project_id === project &&
+    candidate.project_version === plot?.project_version && candidate.observation_id === plot?.observation_id &&
+    (candidate.diagnosis_stamp == null || candidate.diagnosis_stamp === plot?.observation_stamp) &&
+    Array.isArray(candidate.missing_layers) && Array.isArray(candidate.missing_observations)
+      ? candidate : null;
+  const valid = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 100;
+  const axes = RADAR_AXES.map(([name, layer, ...fields]) => {
+    const score = row?.radar?.[name];
+    const observed = row && !row.missing_layers.includes(layer) && fields.every(key =>
+      !row.missing_observations.includes(key) && Number.isFinite(plot?.[key]));
+    return { name, value: observed && valid(score) ? score : null };
+  });
+  const simulated = !!row && (result.simulated === true || row.simulated === true);
+  const comparable = !!row && result.status === "ok" && result.comparable === true &&
+    result.simulated === false && result.ranking.includes(row) && row.comparable === true &&
+    row.simulated === false && row.diagnosis_stamp === result.diagnosis_stamp &&
+    row.missing_layers.length === 0 && Array.isArray(row.missing_metrics) && !row.missing_metrics.length &&
+    valid(row.mpi_score);
+  const values = axes.flatMap(axis => axis.value === null ? [] : [axis.value]);
+  return { axes, simulated, comparable, values, ready: comparable && values.length === RADAR_AXES.length };
 }
 
 export function formatFriendlyStreetviewError(rawMessage: string): string {
@@ -475,6 +465,16 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
   // An effect owns one debounced request. Retiring it also retires late completions,
   // including switching away from a project and back to the same ID.
   const canScore = currentTab === "diagnosis" && fusedPlots.length > 0;
+  // setMpiResult only changes presentation scores, not the identity of these observations.
+  const observationKey = useMemo(() => JSON.stringify(fusedPlots.map(p => [
+    p.plot_id, p.observation_id, p.observation_stamp,
+  ])), [fusedPlots]);
+  const requestKey = useMemo(() => ({}), [
+    activeProjectId, mvtRevision, canScore, ahpWeights, plotOverrides, observationKey,
+  ]);
+  const [receipt, setReceipt] = useState<{ key: object; data: unknown } | null>(null);
+  const radarEvidence = useMemo(() => readRadarEvidence(activePlot, activeProjectId,
+    receipt?.key === requestKey ? receipt.data : null), [activePlot, activeProjectId, receipt, requestKey]);
   useEffect(() => {
     setComputingMpi(false);
     if (!canScore || !activeProjectId) return;
@@ -491,6 +491,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
         if (!current()) return;
         if (res?.project_id !== activeProjectId || !["ok", "missing_data"].includes(res.status) ||
             !Array.isArray(res.ranking)) throw Error("Invalid MPI receipt");
+        setReceipt({ key: requestKey, data: res });
         setMpiNotice(res.message || "");
         setMpiResult({ ...res, top_plot: res.ranking[0] ?? null });
       } catch {
@@ -503,11 +504,11 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
       retired = true;
       window.clearTimeout(timer);
     };
-  }, [activeProjectId, mvtRevision, canScore, ahpWeights, plotOverrides, setMpiResult]);
+  }, [activeProjectId, mvtRevision, canScore, ahpWeights, plotOverrides, setMpiResult, requestKey]);
 
   // ECharts 5 Lifecycle + ResizeObserver cleanup (mount once per tab view, zero memory leaks)
   useEffect(() => {
-    if (currentTab !== "diagnosis" || diagInnerTab !== "mpi") return;
+    if (!radarEvidence.ready || currentTab !== "diagnosis" || diagInnerTab !== "mpi") return;
     const el = radarContainerRef.current;
     if (!el) return;
 
@@ -540,7 +541,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
       radarChartRef.current = null;
       chart.dispose();
     };
-  }, [currentTab, diagInnerTab]);
+  }, [currentTab, diagInnerTab, radarEvidence.ready]);
 
   // ECharts 5 Smooth Option Updates: 6-Dimension Diagnostic Radar Chart
   useEffect(() => {
@@ -548,12 +549,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
     const chart = radarChartRef.current;
     if (!chart || chart.isDisposed()) return;
 
-    if (!activePlot) {
-      chart.clear();
-      return;
-    }
-    const activeVec = computePlotRadarVector(activePlot, activeOverride);
-    const districtAvg = [64, 66, 62, 58, 65, 68];
+    if (!radarEvidence.ready) return;
     const plotLabel = activePlot?.name || "当前选中地块";
 
     chart.setOption({
@@ -589,20 +585,13 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
           fontSize: 11,
           fontFamily: UD_FONT_FAMILY,
         },
-        data: [plotLabel, "片区基准均值"],
+        data: [plotLabel],
       },
       radar: {
         radius: "60%",
         center: ["50%", "44%"],
         nameGap: 9,
-        indicator: [
-          { name: "土地开发潜力", max: 100 },
-          { name: "建筑更新迫切度", max: 100 },
-          { name: "商业业态活力", max: 100 },
-          { name: "绿视与微气候", max: 100 },
-          { name: "交通可达性", max: 100 },
-          { name: "公众舆情期望", max: 100 },
-        ],
+        indicator: radarEvidence.axes.map(({ name }) => ({ name, max: 100 })),
         axisName: {
           color: "#1d1d1f",
           fontSize: 11,
@@ -623,24 +612,17 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
           symbolSize: 5,
           data: [
             {
-              value: activeVec,
+              value: radarEvidence.values,
               name: plotLabel,
               areaStyle: { color: "rgba(0, 113, 227, 0.18)" },
               lineStyle: { color: "#0071e3", width: 2.2 },
               itemStyle: { color: "#0071e3" },
             },
-            {
-              value: districtAvg,
-              name: "片区基准均值",
-              areaStyle: { color: "rgba(100, 116, 139, 0.09)" },
-              lineStyle: { color: "#64748b", width: 1.5, type: "dashed" },
-              itemStyle: { color: "#64748b" },
-            },
           ],
         },
       ],
-    });
-  }, [currentTab, diagInnerTab, activePlot, activeOverride]);
+    }, true);
+  }, [currentTab, diagInnerTab, activePlot, radarEvidence]);
 
   // Stage 04/05 SSE: Stream AI Spatial Diagnosis Report
   const handleStreamAiReport = useCallback(() => {
@@ -1078,7 +1060,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
       setMarkitdownInputText(value);
       setMarkitdownError("");
       setMarkitdownResult(null);
-    }, markitdownResult, runningMarkitdown, streetviewPoints, selectedSvPointId, setSelectedSvPointId, baiduAkInput, setBaiduAkInput, svHasBaiduAk, svDirPath, svFetchLon, setSvFetchLon, svFetchLat, setSvFetchLat, svFetching, setSvFetching, svFeedback, setSvFeedback, svErrorNeedsKey, setSvErrorNeedsKey, handleRunMarkitdown, effectiveSvPoints, activeSvPoint, streetviewDirections, handleMountLocalStreetviewFolder, fusedPlots, lockedTargetPlot, storeLoading, setSelectedPlotId, lockTargetPlot, ahpWeights, setAhpWeights, setPlotOverrides, computingMpi, radarContainerRef, activeOverride, rankedPlots, handleDesignPlot, settingDesign, designError, spatialSyntaxSummary, diagInnerTab, runningSyntax, syntaxToast, syntaxError, syntaxScopeMode, setSyntaxScopeMode, syntaxBufferM, setSyntaxBufferM, syntaxIncludeOsm, setSyntaxIncludeOsm, syntaxIncludeFootpaths, setSyntaxIncludeFootpaths, osmContextMeta, mapDrawMode, setMapDrawMode, syntaxScopePolygon, setSyntaxScopePolygon, aiReportText, aiReportStreaming, setAiReportStreaming, aiReportNeedsKeyHint, copiedReport, setCopiedReport, aiReportAbortRef, activeResourceType, resourceTexts, resourceStreaming, handleRunSpatialSyntax, handleStreamAiReport, handleStreamResourceAnalysis };
+    }, markitdownResult, runningMarkitdown, streetviewPoints, selectedSvPointId, setSelectedSvPointId, baiduAkInput, setBaiduAkInput, svHasBaiduAk, svDirPath, svFetchLon, setSvFetchLon, svFetchLat, setSvFetchLat, svFetching, setSvFetching, svFeedback, setSvFeedback, svErrorNeedsKey, setSvErrorNeedsKey, handleRunMarkitdown, effectiveSvPoints, activeSvPoint, streetviewDirections, handleMountLocalStreetviewFolder, fusedPlots, lockedTargetPlot, storeLoading, setSelectedPlotId, lockTargetPlot, ahpWeights, setAhpWeights, setPlotOverrides, computingMpi, radarEvidence, radarContainerRef, activeOverride, rankedPlots, handleDesignPlot, settingDesign, designError, spatialSyntaxSummary, diagInnerTab, runningSyntax, syntaxToast, syntaxError, syntaxScopeMode, setSyntaxScopeMode, syntaxBufferM, setSyntaxBufferM, syntaxIncludeOsm, setSyntaxIncludeOsm, syntaxIncludeFootpaths, setSyntaxIncludeFootpaths, osmContextMeta, mapDrawMode, setMapDrawMode, syntaxScopePolygon, setSyntaxScopePolygon, aiReportText, aiReportStreaming, setAiReportStreaming, aiReportNeedsKeyHint, copiedReport, setCopiedReport, aiReportAbortRef, activeResourceType, resourceTexts, resourceStreaming, handleRunSpatialSyntax, handleStreamAiReport, handleStreamResourceAnalysis };
 }
 
 export type SurveyWorkspaceModel = ReturnType<typeof useSurveyWorkspace>;

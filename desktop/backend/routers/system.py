@@ -109,9 +109,70 @@ def _get_stage_bus_dict() -> dict[str, Any]:
     return dict(raw) if isinstance(raw, dict) else {}
 
 
+def _diagnosis_progress(bus: dict[str, Any], expected_pid=None, expected_version=None):
+    """Read evidence only. A saved target or report does not certify either analysis."""
+    from desktop.backend.routers.diagnosis import _diagnosis_stamp, _missing_evidence_text, _scope
+    from src.core.plot_observations import observations
+    from src.core.spatial_engine_v2 import _metric_factors_for_lat, get_spatial_engine_v2
+    from src.engines.site_diagnostic_engine import _verified_scores
+    from src.workflow.stage_keys import SK
+
+    result = {
+        "04": {"completed": False, "reason": "句法待计算"},
+        "05": {"completed": False, "reason": "MPI 待评估"},
+    }
+    pid = get_active_project_id()
+    syntax = bus.get(f"04_{SK.SPATIAL_SYNTAX}")
+    ranked = bus.get(f"05_{SK.MPI_RANKING}")
+    locked = bus.get("04_target_plot")
+    if expected_pid is None and not any(isinstance(x, dict) for x in (syntax, locked)) and not isinstance(ranked, list):
+        return result
+    if expected_pid is not None and expected_pid != pid:
+        raise HTTPException(409, "工程已切换，请刷新。")
+    engine = get_spatial_engine_v2()
+    with engine._get_project_lock(pid):
+        stamp = _diagnosis_stamp(engine, pid)
+        if expected_version is not None and expected_version != stamp[1]:
+            raise HTTPException(409, "数据版本已变化，请刷新。")
+        scope = _scope(engine, pid, stamp)
+
+        def current(row):
+            return isinstance(row, dict) and all(row.get(k) == v for k, v in scope.items())
+
+        # A status read must never initialize a project, rebuild a layer or trigger syntax.
+        conn = engine._connections.get(pid)
+        if conn is not None:
+            if (current(syntax) and type(syntax.get("total_segments")) is int and syntax["total_segments"] > 0
+                    and engine._table_exists(conn, "road_syntax_v2")):
+                total, valid = conn.execute(
+                    "SELECT COUNT(*), COUNT(*) FILTER (WHERE isfinite(int_rn)) FROM road_syntax_v2"
+                ).fetchone()
+                if total == valid == syntax["total_segments"]:
+                    result["04"] = {"completed": True, "reason": "句法已计算"}
+            has_ranking = isinstance(ranked, list) and bool(ranked) and all(current(r) for r in ranked)
+            if (has_ranking or current(locked) or expected_pid is not None) and engine._table_count(conn, "plots"):
+                counts = {k: engine._table_count(conn, k) for k in ("buildings", "poi", "gvi", "traffic")}
+                missing = [key for key, count in counts.items() if not count]
+                if not missing:
+                    plots = observations(conn, counts, _metric_factors_for_lat)
+                    if has_ranking and _verified_scores(pid, plots, ranked):
+                        result["05"] = {"completed": True, "reason": "MPI 已评估"}
+                    else:
+                        missing = [key for plot in plots for key in plot["missing_observations"]]
+                if missing:
+                    result["05"]["reason"] = "MPI 待补数据：" + _missing_evidence_text(missing)
+        _scope(engine, pid, stamp)
+    return result
+
+
 def _build_17_stage_map(bus_dict: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Build a 17-stage completion status map from current stage_bus keys."""
     completed_set = set(list_completed_stages())
+    try:
+        diagnosis = _diagnosis_progress(bus_dict)
+    except Exception:
+        # The general HUD can load before project data is available.
+        diagnosis = {key: {"completed": False, "reason": "待核验"} for key in ("04", "05")}
     keys_by_stage: dict[str, list[str]] = {code: [] for code in ALL_17_STAGES}
     for full_key in bus_dict:
         prefix = str(full_key).split("_", 1)[0]
@@ -133,6 +194,8 @@ def _build_17_stage_map(bus_dict: dict[str, Any]) -> dict[str, dict[str, Any]]:
             "completed": bool(has_keys),
             "keys": sorted(keys_by_stage.get(code, [])),
         }
+        if code in diagnosis:
+            result[code].update(diagnosis[code])
     return result
 
 
@@ -1094,8 +1157,18 @@ def delete_project(project_id: str) -> dict[str, Any]:
 
 
 @router.get("/stage-bus", dependencies=[Depends(verify_session_token)])
-def read_stage_bus() -> dict[str, Any]:
-    """Return the full 17-stage data bus and stage completion map."""
+def read_stage_bus(diagnosis_only: bool = False, project_id: str | None = None,
+                   project_version: int | None = None) -> dict[str, Any]:
+    """The overview needs only the two checked outcomes, not project records."""
+    if diagnosis_only:
+        if not project_id or project_version is None:
+            raise HTTPException(422, "缺少工程或数据版本。")
+        try:
+            return {"stages": _diagnosis_progress(_get_stage_bus_dict(), project_id, project_version)}
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(503, "当前无法核验诊断进度。") from None
     bus_dict = _get_stage_bus_dict()
     stage_map = _build_17_stage_map(bus_dict)
     completed = [code for code, info in stage_map.items() if info["completed"]]
