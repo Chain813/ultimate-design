@@ -59,6 +59,18 @@ jobs:
           mkdir -p native/ud_fast_gateway/bin
           cp native/ud_fast_gateway/target/release/ud-gateway native/ud_fast_gateway/bin/
 
+      - name: Prepare DuckDB spatial before parallel tests
+        run: |
+          python - <<'PY'
+          import duckdb
+
+          with duckdb.connect(":memory:", config={"autoinstall_known_extensions": "false"}) as db:
+              try:
+                  db.execute("LOAD spatial")
+              except duckdb.IOException:
+                  db.execute("INSTALL spatial; LOAD spatial")
+          PY
+
       - name: Unit tests
         run: pytest -q
 
