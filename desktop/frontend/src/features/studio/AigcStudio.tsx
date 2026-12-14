@@ -15,6 +15,11 @@ export function AigcStudio({ tab, stageTarget, inspectorTarget }: StudioFeatureP
   const { navigateToStage } = state;
   const navigateToStudio = useStudioStore((s) => s.navigateToStudio);
   const isDetail = tab === "detail";
+  const projectId = useStudioStore(s => s.activeProjectId);
+  const projectName = useStudioStore(s =>
+    s.projects?.find(p => (p.project_id || p.id) === projectId)?.name || projectId
+  );
+  const plotLocked = useStudioStore(s => !!s.lockedTargetPlot);
 
   const stage = isDetail ? (
     <div className="min-h-full space-y-4 p-4 text-[var(--label-primary)] md:p-5">
@@ -39,7 +44,12 @@ export function AigcStudio({ tab, stageTarget, inspectorTarget }: StudioFeatureP
           </AppleButton>
         </div>
       </div>
-      <BeforeAfterSwipe {...state} />
+      <BeforeAfterSwipe
+        {...state}
+        key={JSON.stringify([projectId, state.targetPlot.plot_id, state.targetPlot.name, state.beforeImageUrl, state.afterImageUrl])}
+        comparisonProject={projectName}
+        plotLocked={plotLocked}
+      />
       {!inspectorTarget && <DetailInspectorPanel {...state} />}
     </div>
   ) : (
