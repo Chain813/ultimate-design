@@ -15,6 +15,7 @@ import zipfile
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 
+from desktop.backend.boundary_export import download_study_boundary
 from desktop.backend.deps import verify_session_token
 from desktop.backend.job_manager import JobContext, get_job_manager
 from src.config.site import geographic_center, geographic_extent
@@ -33,6 +34,9 @@ router = APIRouter(
     tags=["assets"],
     dependencies=[Depends(verify_session_token)],
 )
+
+router.add_api_route("/boundary/export", download_study_boundary, methods=["GET"])
+
 
 def resolve_place_bbox(place_name: str | None) -> tuple[list[float] | None, dict[str, Any] | None]:
     """Resolve [min_lon, min_lat, max_lon, max_lat] from built-in 16-city presets or live Nominatim."""

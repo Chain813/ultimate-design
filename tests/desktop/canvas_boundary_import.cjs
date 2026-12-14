@@ -67,12 +67,14 @@ async function survey(t) {
   });
   const {SurveyWorkspace}=load("features/site/SurveyWorkspace.tsx",{
     "./useSurveyWorkspace":survey,"react-dom":{createPortal:node=>{ctx.model=node.props.model;return null;}},
+    "./BoundaryDownload":{BoundaryDownload:"boundary-download"},
     "./SiteStudio":{SiteStudio:"site"},"../diagnosis/DiagnosisStudio":{},
   });
   ctx.render=mount(t,()=>{
     const tree=SurveyWorkspace({studio:"site",tab:ctx.tab,inspectorTarget:{hidden:true}});
     ctx.card=all(tree).find(e=>e.props["data-testid"]==="boundary-drop-target")?.props;
     ctx.button=all(tree).find(e=>e.props["data-testid"]==="canvas-import-boundary")?.props;
+    ctx.download=all(tree).find(e=>e.type==="boundary-download")?.props;
     ctx.input=all(SiteIntakePanel({model:ctx.model})).find(e=>e.type==="input" && e.props.type==="file")?.props;
     return null;
   });
@@ -86,6 +88,7 @@ test("canvas imports a boundary through the existing picker even while both pane
   assert.equal(h.requests.length,0);
   assert.equal(h.model.ingestLayerType,"plots");
   assert.ok(h.button,"boundary shortcut must be on the canvas, not in the hidden portal");
+  assert.equal(h.download?.ingesting,false);
   await act(()=>h.model.setSourceCrs(" EPSG:32650 "));
   await act(()=>{ h.button.onClick();h.button.onClick(); });
   assert.equal(h.picks,1);
@@ -178,4 +181,73 @@ test("boundary card consumes the drop exactly once and never sends documents or 
   await h.render();
   await act(()=>late({dataTransfer:{files:[vector]},preventDefault(){},stopPropagation(){}}));
   assert.equal(h.requests.length,2,"old project callback cannot write into a new project");
+});
+
+test("saved-boundary download uses authenticated bytes; project changes and in-progress edits cannot leak a file",async t=>{
+  const revision="0".repeat(32);
+  const canvas={activeProjectId:"a",mapDrawMode:"none",
+    projectViewport:{project_id:"a",fit_source:"boundary",fit_revision:revision}};
+  const useStudioStore=Object.assign(select=>select(canvas),{getState:()=>canvas});
+  const {BoundaryDownload}=load("features/site/BoundaryDownload.tsx",{
+    "../../store/useStudioStore":{useStudioStore},
+    "../../services/apiClient":{ensureRuntimeInitialized:async()=>{},getSessionToken:()=>"test",buildApiUrl:p=>p},
+  });
+  const clicks=[],requests=[],revoke=[],removed=[];
+  doc.createElement=tag=>{
+    assert.equal(tag,"a");
+    return {click(){clicks.push([this.download,require("node:buffer").resolveObjectURL(this.href)])},
+      remove(){removed.push(this.href)}};
+  };
+  doc.body={appendChild:a=>assert.match(a.href,/^blob:/)};
+  window.setTimeout=fn=>revoke.push(fn);
+  const file=kind=>"study_boundary_a_"+revision+"."+(kind==="geojson"?"geojson":"zip");
+  const reply=(kind="geojson",name=file(kind),data="test bytes")=>new Response(data,{headers:{
+    "Content-Type":kind==="geojson"?"application/geo+json":"application/zip",
+    "Content-Disposition":'attachment; filename="'+name+'"',
+  }});
+  let res=reply(),ingesting=false,tree;
+  t.mock.method(global,"fetch",async(path,opts)=>{requests.push([path,opts]);return res});
+  const render=mount(t,()=>{tree=all(BoundaryDownload({ingesting}));return null});
+  const controls=()=>tree.filter(e=>e.type==="button").map(e=>e.props);
+  const click=i=>act(()=>{controls()[i].onClick()});
+  await render();
+  assert.deepEqual(controls().map(b=>b.children),["下载 GeoJSON","下载 Shapefile ZIP"]);
+  await click(0);
+  res=reply("shp",file("shp"),new Uint8Array([80,75,3,4,0,255]));
+  await click(1);
+  assert.equal(clicks.length,2);
+  assert.equal(clicks[0][0],file("geojson")); assert.equal(await clicks[0][1].text(),"test bytes");
+  assert.equal(clicks[1][0],file("shp"));
+  assert.deepEqual([...new Uint8Array(await clicks[1][1].arrayBuffer())],[80,75,3,4,0,255]);
+  assert.equal(removed.length,2);
+  for(const release of revoke) release();
+  assert.ok(removed.every(url=>!require("node:buffer").resolveObjectURL(url)));
+  for(const [i,[path,opts]] of requests.entries()){
+    assert.equal(path,"/api/v1/assets/boundary/export?project_id=a&revision="+revision+"&format="+(i?"shp":"geojson"));
+    assert.equal(opts.headers["X-UD-Token"],"test");assert.equal(opts.cache,"no-store");
+  }
+  for(const invalid of [reply("shp"),reply("geojson","wrong.geojson"),reply("geojson",file("geojson"),""),
+    Response.json({detail:"请刷新红线"},{status:409})]){
+    res=invalid;await click(0);assert.ok(tree.find(e=>e.props.role==="alert"));
+  }
+  const count=requests.length;
+  const saved=canvas.projectViewport;
+  for(const view of [null,{...saved,project_id:"b"},{...saved,fit_source:"layers"},{...saved,fit_revision:null}]){
+    canvas.projectViewport=view;await render();
+    assert.ok(controls().every(b=>b.disabled));await click(0);
+  }
+  canvas.projectViewport=saved;ingesting=true;await render();await click(1);
+  ingesting=false;canvas.mapDrawMode="boundary";await render();await click(1);
+  assert.equal(requests.length,count);
+  canvas.mapDrawMode="none";
+  for(const change of [{activeProjectId:"b"},{projectViewport:{...saved,fit_revision:"1".repeat(32)}}]){
+    const wait=deferred();res=wait.promise;
+    await act(()=>{ controls()[0].onClick();controls()[1].onClick(); });
+    assert.ok(controls().every(b=>b.disabled));
+    Object.assign(canvas,change);await render();
+    assert.ok(requests.at(-1)[1].signal.aborted);
+    await act(()=>wait.resolve(reply()));
+    Object.assign(canvas,{activeProjectId:"a",projectViewport:saved});await render();
+  }
+  assert.equal(requests.length,count+2);assert.equal(clicks.length,2);
 });
