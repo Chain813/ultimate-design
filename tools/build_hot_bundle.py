@@ -139,6 +139,9 @@ def build_hot_bundle(
         if (REPO_ROOT / "desktop" / "__init__.py").exists():
             zf.write(REPO_ROOT / "desktop" / "__init__.py", "workspace-patch/desktop/__init__.py")
             total_files += 1
+        # Old shells put the installed workspace before the overlay when running uvicorn.
+        zf.write(Path(__file__).with_name("hot_bundle_runtime.py"), "workspace-patch/sitecustomize.py")
+        total_files += 1
         total_files += _add_directory(zf, REPO_ROOT / "desktop" / "backend", "workspace-patch/desktop/backend")
         total_files += _add_directory(zf, REPO_ROOT / "src", "workspace-patch/src")
         total_files += _add_directory(zf, REPO_ROOT / "tools" / "drawings", "workspace-patch/tools/drawings")
