@@ -34,9 +34,9 @@ export const INTERACTIVE_TOUR_STEPS: readonly TourStepSpec[] = [
   {
     id: "sidebar",
     badge: "设计顺序",
-    title: "左侧六个工作室，按设计流程排列",
-    body: "从「基地建库」逐步推进到「导则与交付」。每个工作室右侧圆点标示完成状态，底部进度条显示整体进展。",
-    tip: "按 Ctrl + 1~6 切换工作室，按 Ctrl + 0 返回概览。",
+    title: "左侧按五类任务组织工作室",
+    body: "从「项目概览」到「成果交付」，选中一类即可在下方切换具体任务。收起侧栏后仍可点选简写，Nano Banana 画室固定在底部。",
+    tip: "Ctrl + 0 返回概览，Ctrl + 1~6 切换原工作室，Ctrl + 7 打开画室。",
     targetSelector: "[data-tour='sidebar-nav']",
     preferredSide: "right",
     studio: "overview",

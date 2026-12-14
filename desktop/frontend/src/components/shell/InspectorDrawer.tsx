@@ -1,19 +1,15 @@
 import type { ReactNode,RefObject } from "react";
-import { STUDIOS } from "../../store/studioRegistry";
+import { shellStudio } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { CopilotPane } from "./CopilotPane";
 
-const overviewTabs = [{ id: "projects", title: "项目" }, { id: "jobs", title: "任务" }] as const;
-const nanoBananaTabs = [{ id: "image", title: "静帧" }, { id: "video", title: "视频" }] as const;
 const modes = [{ id: "inspector", label: "检查器" }, { id: "copilot", label: "AI 助手" }] as const;
 
 export function InspectorDrawer({ inspectorRef, setFeatureTarget, mapSlot }:
   { inspectorRef: RefObject<HTMLElement | null>; setFeatureTarget: (node: HTMLElement | null) => void; mapSlot: ReactNode }) {
   const { activeStudio, activeInspectorTab, inspectorOpen, inspectorPaneMode, navigateToStudio, setInspectorPaneMode } = useStudioStore();
-  const tabs = activeStudio === "nano-banana"
-    ? nanoBananaTabs
-    : (STUDIOS.find((entry) => entry.id === activeStudio)?.tabs ?? overviewTabs);
+  const tabs = shellStudio(activeStudio).tabs;
   return <aside ref={inspectorRef} aria-label="检查器" data-inspector data-tour="inspector-panel"
     hidden={!inspectorOpen} className="absolute bottom-2.5 right-2.5 top-[68px] z-20 w-[var(--inspector-width,min(352px,calc(100vw-76px)))] overflow-hidden rounded-[var(--radius-chrome)] border border-[var(--sep-hairline)] bg-[var(--surface-paper)]">
     <div className="flex h-full min-h-0 flex-col">

@@ -1,40 +1,118 @@
-import { Building2,Compass,FileOutput,House,Map,ScanLine,Sparkles,UsersRound } from "lucide-react";
+import { Compass, FileOutput, House, Layers, Map, Settings, Sparkles } from "lucide-react";
 import type { RefObject } from "react";
-import { computeStudioCompletion,STUDIOS } from "../../store/studioRegistry";
+import { computeStudioCompletion, NANO_TOOL, SHELL_STUDIOS, shellStudio, TASK_GROUPS } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
+import type { InspectorTabId, StudioId } from "../../types/api";
 import { StatusDot } from "../ui/MetricRow";
 
-const icons = [Building2, Compass, UsersRound, Map, ScanLine, FileOutput];
+const icons = { overview: House, data: Map, analysis: Compass, design: Layers, delivery: FileOutput };
+
+// Compact labels keep every action reachable even with both side panels folded.
+const steps: Record<InspectorTabId, [short: string, input: string, output: string]> = {
+  projects: ["项目", "项目资料", "项目库"],
+  jobs: ["任务", "后台作业", "运行日志"],
+  intake: ["导入", "原始资料", "项目图层"],
+  audit: ["质检", "项目图层", "质量报告"],
+  documents: ["文档", "资料与影像", "场地档案"],
+  syntax: ["句法", "道路网络", "路网指标"],
+  targeting: ["评分", "地块数据", "目标地块"],
+  massing: ["体块", "目标地块", "三维体块"],
+  vision: ["愿景", "场地诊断", "发展愿景"],
+  negotiation: ["协商", "发展愿景", "协商记录"],
+  matrix: ["矩阵", "协商记录", "更新策略"],
+  aigc: ["生图", "底图或描述", "效果图"],
+  detail: ["对比", "前后图像", "对比视图"],
+  landuse: ["总图", "用地数据", "用地平衡表"],
+  systems: ["专项", "规划总图", "专项方案"],
+  phasing: ["分期", "更新方案", "实施时序"],
+  guideline: ["导则", "设计方案", "导则文档"],
+  atlas: ["图册", "方案图件", "交付图册"],
+  hearing: ["听证", "方案与规范", "审查意见"],
+  image: ["静帧", "描述或图片", "图像作品"],
+  video: ["视频", "描述或素材", "视频作品"],
+};
+
+type Section = (typeof SHELL_STUDIOS)[number];
+const shortcut = (item: Section) => "Ctrl+" + SHELL_STUDIOS.indexOf(item);
 
 export function FloatingSidebar({ sidebarRef }: { sidebarRef: RefObject<HTMLElement | null> }) {
-  const { activeStudio, sidebarCollapsed, navigateToStudio, stageBus } = useStudioStore();
+  const { activeStudio, activeInspectorTab, sidebarCollapsed: compact, navigateToStudio, stageBus,
+    inspectorOpen, inspectorPaneMode, setInspectorOpen, setInspectorPaneMode, setSettingsOpen,
+    fusedPlots, fusedPlotsGeojson, lockedTargetPlot, loading } = useStudioStore();
+  const current = shellStudio(activeStudio);
+  const group = TASK_GROUPS.find((item) => item.studios.some(({ id }) => id === activeStudio));
+  const sections = group?.studios ?? [NANO_TOOL];
+  const tab = current.tabs.find(({ id }) => id === activeInspectorTab) ?? current.tabs[0];
+  const [, input, output] = steps[tab.id];
+  const context = `${input} → ${tab.title} → ${output}`;
+  const needsPlots = ["targeting", "massing", "landuse", "detail", "aigc"].includes(tab.id);
+  // A null collection can mean the project is still loading. Never report that as missing data.
+  const noPlots = !loading && needsPlots && !fusedPlots.length && fusedPlotsGeojson?.features.length === 0;
+  const pickPlot = !loading && tab.id === "detail" && fusedPlots.length > 0 && !lockedTargetPlot;
+
+  // Some tasks (notably import) live entirely inside the inspector. Reveal it only on an explicit click.
+  function open(studio: StudioId, task: InspectorTabId) {
+    navigateToStudio(studio, task);
+    if (inspectorPaneMode !== "inspector") setInspectorPaneMode("inspector");
+    if (!inspectorOpen) setInspectorOpen(true);
+  }
+
   const button = "flex h-9 w-full items-center gap-2 rounded-lg px-2.5 text-sm font-medium hover:bg-black/5 aria-[current=page]:bg-[var(--accent-tint)] aria-[current=page]:text-[var(--accent)]";
-  const done = STUDIOS.reduce((total, { id }) => total + computeStudioCompletion(id, stageBus).progress, 0) / STUDIOS.length;
   return <nav ref={sidebarRef} aria-label="工作室导航" data-sidebar data-tour="sidebar-nav"
     className="apple-glass-regular absolute bottom-2.5 left-2.5 top-[68px] z-20 flex flex-col overflow-hidden rounded-[var(--radius-chrome)] p-1.5"
-    style={{ width: sidebarCollapsed ? 56 : 224 }}>
-    <button type="button" title="项目概览" aria-label="项目概览" className={button}
-      aria-current={activeStudio === "overview" ? "page" : undefined} onClick={() => navigateToStudio("overview")}>
-      <House size={16} className="shrink-0" />{!sidebarCollapsed && <span>项目概览</span>}
-    </button>
-    <div className="my-2 border-t border-[var(--sep-hairline)]" />
-    {STUDIOS.map(({ id, title }, index) => {
-      const Icon = icons[index];
-      const { status } = computeStudioCompletion(id, stageBus);
-      return <button type="button" key={id} title={title} aria-label={title} className={button}
-        aria-current={activeStudio === id ? "page" : undefined} onClick={() => navigateToStudio(id)}>
-        <Icon size={16} className="shrink-0" />
-        {!sidebarCollapsed && <><span className="flex-1 truncate text-left">{title}</span><StatusDot status={status} label={status === "ok" ? "已完成" : status === "active" ? "进行中" : "尚未开始"} /></>}
-      </button>;
-    })}
-    <div className="mt-auto pt-2">
-      <div className="mb-2 border-t border-[var(--sep-hairline)]" />
-      <button type="button" data-testid="sidebar-nano-banana" title="Nano Banana 画室 (Ctrl+7)" aria-label="Nano Banana 画室" className={button}
-        aria-current={activeStudio === "nano-banana" ? "page" : undefined} onClick={() => navigateToStudio("nano-banana")}>
-        <Sparkles size={16} className="shrink-0 text-[var(--accent)]" />
-        {!sidebarCollapsed && <span className="flex-1 truncate text-left">Nano Banana 画室</span>}
+    style={{ width: compact ? 56 : 224 }}>
+    <div className="min-h-0 flex-1 overflow-y-auto [scrollbar-width:thin]">
+      {TASK_GROUPS.map(({ id, title, studios }) => {
+        const Icon = icons[id];
+        const first = studios[0];
+        const hint = studios.map((s) => `${s.title} (${shortcut(s)})`).join(" / ");
+        const states = studios.map((s) => computeStudioCompletion(s.id, stageBus).status);
+        const status = states.every((s) => s === "ok") ? "ok" : states.some((s) => s !== "idle") ? "active" : "idle";
+        return <button type="button" key={id} title={title + " · " + hint} aria-label={title} className={button}
+          aria-current={group?.id === id ? "page" : undefined} onClick={() => open(first.id, first.tabs[0].id)}>
+          <Icon size={16} className="shrink-0" />
+          {!compact && <><span className="flex-1 truncate text-left">{title}</span>
+            {id !== "overview" && <StatusDot status={status} label={status === "ok" ? "已完成" : status === "active" ? "进行中" : "尚未开始"} />}
+          </>}
+        </button>;
+      })}
+      <div role="group" aria-label="当前任务" className="mt-2 border-t border-[var(--sep-hairline)] pt-1">
+        {sections.map((section) => <div key={section.id} className="mt-1">
+          {!compact && <div className="flex items-center justify-between px-2.5 py-1 text-xs text-[var(--label-secondary)]">
+            <span>{section.title}</span><kbd className="text-[11px]">{shortcut(section)}</kbd>
+          </div>}
+          {section.tabs.map((task) => {
+            const active = activeStudio === section.id && tab.id === task.id;
+            return <button key={task.id} type="button" aria-label={task.title} aria-current={active ? "step" : undefined}
+              title={active ? context : section.title + " · " + task.title} onClick={() => open(section.id, task.id)}
+              className={`block h-7 w-full rounded-md hover:bg-black/5 aria-[current=step]:bg-[var(--accent-tint)] aria-[current=step]:font-semibold aria-[current=step]:text-[var(--accent)] ${compact ? "text-center text-xs" : "pl-5 text-left text-[13px]"}`}>
+              {compact ? steps[task.id][0] : task.title}
+            </button>;
+          })}
+        </div>)}
+      </div>
+      {!compact && <div aria-label="输入、操作与输出" className="mx-1 mt-3 rounded-lg bg-black/[0.035] px-1.5 py-2 text-center text-[11px] text-[var(--label-secondary)]">
+        {context}
+      </div>}
+      {(noPlots || pickPlot) && <button type="button" title={noPlots ? "导入地块数据" : "选择对比地块"}
+        onClick={() => noPlots ? open("site", "intake") : open("diagnosis", "targeting")}
+        className="mt-1 w-full rounded-md py-1.5 text-xs text-[var(--accent)] hover:bg-black/5">
+        {noPlots ? (compact ? "导入" : "去导入地块数据 →") : (compact ? "选地" : "去选择对比地块 →")}
+      </button>}
+    </div>
+    <div className="mt-2 shrink-0 border-t border-[var(--sep-hairline)] pt-2">
+      <button type="button" data-testid="sidebar-nano-banana" title="Nano Banana 画室 (Ctrl+7)" aria-label={NANO_TOOL.title}
+        aria-current={activeStudio === NANO_TOOL.id ? "page" : undefined} onClick={() => open(NANO_TOOL.id, "image")}
+        className={`mx-auto flex h-9 items-center gap-2 rounded-full border border-[#e9ac4c] bg-gradient-to-r from-[#fff2bc] to-[#ffd99a] text-sm font-semibold text-[#672f07] hover:brightness-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#85400b] aria-[current=page]:border-[#b45309] aria-[current=page]:from-[#fcd34d] aria-[current=page]:to-[#fb923c] aria-[current=page]:text-[#451a03] ${compact ? "w-9 justify-center" : "w-full px-3"}`}>
+        <Sparkles size={17} aria-hidden="true" className="shrink-0" />
+        {!compact && <span className="truncate">{NANO_TOOL.title}</span>}
       </button>
-      <progress aria-label="工作室整体进度" value={done} max={1} className="mx-2 mt-2 mb-1.5 block w-[calc(100%-1rem)] h-1 accent-[var(--accent)]" />
+      <button type="button" data-testid="sidebar-settings" aria-label="设置" title="设置 (Ctrl+,)" aria-haspopup="dialog"
+        className={button + " mt-1.5 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"}
+        onClick={() => setSettingsOpen(true)}>
+        <Settings size={16} aria-hidden="true" className="shrink-0" />
+        {!compact && <><span className="flex-1 text-left">设置</span><kbd className="text-[11px] text-[var(--label-secondary)]">Ctrl+,</kbd></>}
+      </button>
     </div>
   </nav>;
 }

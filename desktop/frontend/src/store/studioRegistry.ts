@@ -12,6 +12,23 @@ export const STUDIOS = [
   { id: "delivery", title: "导则与交付", tabs: [{ id: "phasing", title: "分期时序" }, { id: "guideline", title: "设计导则" }, { id: "atlas", title: "图册导出" }, { id: "hearing", title: "规范听证" }] },
 ] as const;
 
+// Navigation is a presentation layer. STUDIOS above remains the Ctrl+1…6 and routing contract.
+const overview = { id: "overview", title: "项目概览", tabs: [{ id: "projects", title: "项目" }, { id: "jobs", title: "任务" }] } as const;
+export const NANO_TOOL = { id: "nano-banana", title: "Nano Banana 画室", tabs: [{ id: "image", title: "静帧" }, { id: "video", title: "视频" }] } as const;
+export const SHELL_STUDIOS = [overview, ...STUDIOS, NANO_TOOL] as const;
+
+export function shellStudio(id: StudioId) {
+  return SHELL_STUDIOS.find((entry) => entry.id === id) ?? overview;
+}
+
+export const TASK_GROUPS = [
+  { id: "overview", title: overview.title, studios: [overview] },
+  { id: "data", title: "数据与底图", studios: [shellStudio("site")] },
+  { id: "analysis", title: "分析与策略", studios: [shellStudio("diagnosis"), shellStudio("strategy")] },
+  { id: "design", title: "设计与对比", studios: [shellStudio("studio"), shellStudio("masterplan")] },
+  { id: "delivery", title: "成果交付", studios: [shellStudio("delivery")] },
+] as const;
+
 export const STAGE_STUDIOS: Readonly<Record<string, StudioDestination>> = {
   "00": { studio: "site", tab: "intake" },
   "01": { studio: "site", tab: "audit" },
