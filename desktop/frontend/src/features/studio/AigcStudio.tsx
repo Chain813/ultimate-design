@@ -8,6 +8,7 @@ import { DetailInspectorPanel } from "./DetailInspectorPanel";
 import { BeforeAfterSwipe } from "./BeforeAfterSwipe";
 import { AigcInspectorPanel } from "./AigcInspectorPanel";
 import { AigcCanvas } from "./AigcCanvas";
+import { WhiteModelPickerModal } from "./WhiteModelPickerModal";
 
 export function AigcStudio({ tab, stageTarget, inspectorTarget }: StudioFeatureProps) {
   const state = useVisualStudio();
@@ -44,6 +45,30 @@ export function AigcStudio({ tab, stageTarget, inspectorTarget }: StudioFeatureP
   ) : (
     <div className="flex h-full flex-col overflow-hidden text-[var(--label-primary)]">
       <AigcCanvas {...state} />
+      <WhiteModelPickerModal
+        open={state.planPickerOpen}
+        onClose={() => state.setPlanPickerOpen(false)}
+        planContext={state.planContext}
+        planContextLoading={state.planContextLoading}
+        onReloadPlanContext={() => void state.fetchPlanContext()}
+        controlMode={state.controlMode}
+        onChangeControlMode={state.setControlMode}
+        viewPreset={state.viewPreset}
+        onChangeViewPreset={state.setViewPreset}
+        baseScopeMode={state.baseScopeMode}
+        selectedBasePlotId={state.selectedBasePlotId}
+        selectedBasePlotName={state.selectedBasePlotName}
+        customBbox={state.customBbox}
+        onSelectAllScope={state.handleSelectAllScope}
+        onSelectPlotScope={state.handleSelectPlotScope}
+        onSelectCustomBbox={state.handleSelectCustomBbox}
+        depthPreviewUrl={state.depthPreviewUrl}
+        depthPreviewLoading={state.depthPreviewLoading}
+        depthPreviewBldgCount={state.depthPreviewBldgCount}
+        depthPreviewError={state.depthPreviewError}
+        activeBaseScopeLabel={state.activeBaseScopeLabel}
+        onApplyToGeneration={state.handleApplyWhiteModelSelection}
+      />
     </div>
   );
 

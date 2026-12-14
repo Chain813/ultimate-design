@@ -232,7 +232,10 @@ class RenameSessionRequest(BaseModel):
 
 class CaptureSiteBaseRequest(BaseModel):
     view_preset: str = Field(default="birdseye_sw")
-    control_mode: str = Field(default="depth")
+    control_mode: str = Field(default="white_model")
+    scope: str | None = Field(default=None)
+    plot_name: str | None = Field(default=None)
+    bbox: list[float] | None = Field(default=None)
     width: int = Field(default=1280, ge=512, le=2048)
     height: int = Field(default=720, ge=512, le=2048)
 
@@ -485,33 +488,38 @@ def upload_studio_media(file: UploadFile = File(...)) -> dict[str, Any]:
 
 @router.post("/capture-site-base")
 def capture_site_base(req: CaptureSiteBaseRequest) -> dict[str, Any]:
-    """Render active project's GIS 3D white-model (depth or canny) into Nano Banana uploads."""
+    """Render active project's DuckDB GIS 3D white-model / 2D plan / lineart into Nano Banana uploads."""
     from PIL import Image
-    from src.engines.white_model_renderer import PRESET_VIEWS, WhiteModelRenderer
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+    from src.engines.white_model_renderer import PRESET_VIEWS, render_scene_white_model
 
     preset = req.view_preset if req.view_preset in PRESET_VIEWS else "birdseye_sw"
-    ctrl_mode = "canny" if req.control_mode == "canny" else "depth"
+    raw_mode = (req.control_mode or "white_model").strip().lower()
+    if raw_mode == "canny":
+        ctrl_mode = "canny"
+    elif raw_mode in ("plan", "plan_white", "2d"):
+        ctrl_mode = "plan_white"
+    else:
+        ctrl_mode = "white_model"
     dest_dir = _studio_root() / "uploads"
     dest_path = dest_dir / f"site_{preset}_{ctrl_mode}_{int(time.time())}.png"
 
     try:
-        renderer = WhiteModelRenderer()
-        base_view = PRESET_VIEWS[preset]
-        view = type(base_view)(
-            name=base_view.name,
-            eye_lng=base_view.eye_lng,
-            eye_lat=base_view.eye_lat,
-            eye_alt=base_view.eye_alt,
-            target_lng=base_view.target_lng,
-            target_lat=base_view.target_lat,
-            fov=base_view.fov,
+        engine = get_spatial_engine_v2()
+        scene = engine.get_white_model_scene(
+            scope=req.scope or ("bbox" if req.bbox else ("plot" if req.plot_name else "all")),
+            plot_name=req.plot_name,
+            bbox=req.bbox,
+        )
+        render_scene_white_model(
+            scene,
+            dest_path,
+            mode=ctrl_mode,
+            view_preset=preset,
             width=req.width,
             height=req.height,
+            draw_selection_outline=False,
         )
-        if ctrl_mode == "canny":
-            renderer.render_edge_map(view, str(dest_path))
-        else:
-            renderer.render_depth_map(view, str(dest_path))
         with Image.open(dest_path) as rendered:
             out_w, out_h = rendered.size
     except Exception as exc:

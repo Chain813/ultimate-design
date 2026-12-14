@@ -42,7 +42,7 @@ export function DetailInspectorPanel({
   targetPlot,
 }: Props) {
   return (
-    <div>
+    <div className="px-3.5 pb-4">
       <InspectorSection title="地块管控底线">
         <div className="grid grid-cols-2 gap-2 ud-tabular tabular-nums">
           <div className="apple-stat-tile">

@@ -3775,6 +3775,329 @@ class SpatialEngineV2:
                 ],
             }
 
+    @staticmethod
+    def _extract_geojson_rings(geom_json: str | None) -> list[list[tuple[float, float]]]:
+        """Extract outer polygon rings as [(lon, lat), ...] from GeoJSON string."""
+        if not geom_json:
+            return []
+        try:
+            geom = json.loads(geom_json) if isinstance(geom_json, str) else geom_json
+        except Exception:
+            return []
+        if not isinstance(geom, dict):
+            return []
+        gtype = geom.get("type")
+        coords = geom.get("coordinates")
+        rings: list[list[tuple[float, float]]] = []
+        if gtype == "Polygon" and isinstance(coords, list) and coords:
+            ring = [(float(p[0]), float(p[1])) for p in coords[0] if isinstance(p, (list, tuple)) and len(p) >= 2]
+            if len(ring) >= 3:
+                rings.append(ring)
+        elif gtype == "MultiPolygon" and isinstance(coords, list):
+            for poly in coords:
+                if isinstance(poly, list) and poly and isinstance(poly[0], list):
+                    ring = [(float(p[0]), float(p[1])) for p in poly[0] if isinstance(p, (list, tuple)) and len(p) >= 2]
+                    if len(ring) >= 3:
+                        rings.append(ring)
+        return rings
+
+    @staticmethod
+    def _extract_geojson_lines(geom_json: str | None) -> list[list[tuple[float, float]]]:
+        """Extract line strings as [[(lon, lat), ...], ...] from GeoJSON string."""
+        if not geom_json:
+            return []
+        try:
+            geom = json.loads(geom_json) if isinstance(geom_json, str) else geom_json
+        except Exception:
+            return []
+        if not isinstance(geom, dict):
+            return []
+        gtype = geom.get("type")
+        coords = geom.get("coordinates")
+        lines: list[list[tuple[float, float]]] = []
+        if gtype == "LineString" and isinstance(coords, list):
+            pts = [(float(p[0]), float(p[1])) for p in coords if isinstance(p, (list, tuple)) and len(p) >= 2]
+            if len(pts) >= 2:
+                lines.append(pts)
+        elif gtype == "MultiLineString" and isinstance(coords, list):
+            for seg in coords:
+                if isinstance(seg, list):
+                    pts = [(float(p[0]), float(p[1])) for p in seg if isinstance(p, (list, tuple)) and len(p) >= 2]
+                    if len(pts) >= 2:
+                        lines.append(pts)
+        return lines
+
+    def get_white_model_scene(
+        self,
+        *,
+        project_id: str | None = None,
+        scope: str = "all",
+        plot_id: str | int | None = None,
+        plot_name: str | None = None,
+        bbox: list[float] | tuple[float, float, float, float] | None = None,
+        context_pad_ratio: float | None = None,
+        max_buildings: int = 8000,
+    ) -> dict[str, Any]:
+        """Query DuckDB spatial tables to assemble a white-model & 2D plan scene.
+
+        Supports:
+          - scope='all': full study boundary
+          - scope='plot': zoom to a matched plot with surrounding urban context
+          - scope='bbox': zoom to a user-selected [min_lon, min_lat, max_lon, max_lat] rectangle
+        """
+        proj_id = self._resolve_project_id(project_id)
+        self.ensure_project_initialized(proj_id)
+        plock = self._get_project_lock(proj_id)
+
+        with plock:
+            conn = self._get_connection(proj_id)
+
+            # 1. Study boundary & overall extent
+            boundary_rings: list[list[tuple[float, float]]] = []
+            boundary_bbox: tuple[float, float, float, float] | None = None
+            if self._table_exists(conn, "boundary"):
+                b_rows = conn.execute(
+                    "SELECT min_lon, min_lat, max_lon, max_lat, ST_AsGeoJSON(geom) FROM boundary WHERE geom IS NOT NULL"
+                ).fetchall()
+                b_lons: list[float] = []
+                b_lats: list[float] = []
+                for row in b_rows:
+                    if row[0] is not None and row[2] is not None:
+                        b_lons.extend([float(row[0]), float(row[2])])
+                        b_lats.extend([float(row[1]), float(row[3])])
+                    boundary_rings.extend(self._extract_geojson_rings(row[4]))
+                if b_lons and b_lats:
+                    boundary_bbox = (min(b_lons), min(b_lats), max(b_lons), max(b_lats))
+
+            # 2. Key plots with exact building counts inside each plot bbox
+            plots_list: list[dict[str, Any]] = []
+            has_buildings = self._table_exists(conn, "buildings")
+            if self._table_exists(conn, "plots"):
+                p_rows = conn.execute(
+                    "SELECT plot_id, name, min_lon, min_lat, max_lon, max_lat, ST_AsGeoJSON(geom) "
+                    "FROM plots WHERE geom IS NOT NULL ORDER BY plot_id"
+                ).fetchall()
+                for row in p_rows:
+                    pid_val = str(row[0])
+                    pname = str(row[1] or f"地块 {pid_val}")
+                    p_bbox = [float(row[2]), float(row[3]), float(row[4]), float(row[5])]
+                    rings = self._extract_geojson_rings(row[6])
+                    b_cnt = 0
+                    if has_buildings:
+                        cnt_row = conn.execute(
+                            "SELECT COUNT(*) FROM buildings "
+                            "WHERE max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ?",
+                            [p_bbox[0], p_bbox[2], p_bbox[1], p_bbox[3]],
+                        ).fetchone()
+                        b_cnt = int(cnt_row[0]) if cnt_row else 0
+                    plots_list.append(
+                        {
+                            "plot_id": pid_val,
+                            "name": pname,
+                            "bbox": p_bbox,
+                            "rings": rings,
+                            "bldg_count": b_cnt,
+                        }
+                    )
+
+            # Fallback boundary bbox if boundary table was empty
+            if boundary_bbox is None and plots_list:
+                boundary_bbox = (
+                    min(p["bbox"][0] for p in plots_list),
+                    min(p["bbox"][1] for p in plots_list),
+                    max(p["bbox"][2] for p in plots_list),
+                    max(p["bbox"][3] for p in plots_list),
+                )
+            if boundary_bbox is None and has_buildings:
+                ext = conn.execute(
+                    "SELECT MIN(min_lon), MIN(min_lat), MAX(max_lon), MAX(max_lat) FROM buildings"
+                ).fetchone()
+                if ext and ext[0] is not None and ext[2] is not None:
+                    boundary_bbox = (float(ext[0]), float(ext[1]), float(ext[2]), float(ext[3]))
+            if boundary_bbox is None:
+                boundary_bbox = (125.332143, 43.891999, 125.351067, 43.908269)
+
+            # 3. Resolve scope -> focus_bbox + selected_plot
+            eff_scope = (scope or "all").strip().lower()
+            selected_plot: dict[str, Any] | None = None
+            focus_bbox = boundary_bbox
+
+            valid_bbox: tuple[float, float, float, float] | None = None
+            if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+                try:
+                    x0, y0, x1, y1 = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+                    if all(math.isfinite(v) for v in (x0, y0, x1, y1)):
+                        lo_x, hi_x = min(x0, x1), max(x0, x1)
+                        lo_y, hi_y = min(y0, y1), max(y0, y1)
+                        if (hi_x - lo_x) >= 1e-5 and (hi_y - lo_y) >= 1e-5:
+                            valid_bbox = (lo_x, lo_y, hi_x, hi_y)
+                except Exception:
+                    valid_bbox = None
+
+            if valid_bbox is not None and eff_scope in ("bbox", "custom", "rect"):
+                eff_scope = "bbox"
+                focus_bbox = valid_bbox
+            elif valid_bbox is not None and eff_scope == "all" and not plot_id and not plot_name:
+                eff_scope = "bbox"
+                focus_bbox = valid_bbox
+            elif eff_scope == "plot" or (eff_scope != "all" and (plot_id is not None or plot_name)):
+                matched: dict[str, Any] | None = None
+                if plot_id is not None and str(plot_id).strip():
+                    raw_id = str(plot_id).strip()
+                    num_match = re.search(r"(\d+)", raw_id)
+                    norm_num = str(int(num_match.group(1))) if num_match else raw_id
+                    for p in plots_list:
+                        if p["plot_id"] == raw_id or p["plot_id"] == norm_num:
+                            matched = p
+                            break
+                if matched is None and plot_name and str(plot_name).strip():
+                    target_n = str(plot_name).strip()
+                    for p in plots_list:
+                        if p["name"] == target_n:
+                            matched = p
+                            break
+                    if matched is None:
+                        for p in plots_list:
+                            if p["name"] in target_n or target_n in p["name"]:
+                                matched = p
+                                break
+                    if matched is None:
+                        # Fuzzy overlap on 2-char CJK substrings (e.g. "长春水产大市场" -> "农贸水产市场")
+                        best_score = 0
+                        for p in plots_list:
+                            pname = p["name"]
+                            score = sum(
+                                1
+                                for i in range(max(0, len(pname) - 1))
+                                if pname[i : i + 2] in target_n
+                            )
+                            if score > best_score:
+                                best_score = score
+                                matched = p
+                        if best_score == 0:
+                            matched = None
+                if matched is not None:
+                    eff_scope = "plot"
+                    selected_plot = matched
+                    focus_bbox = (
+                        matched["bbox"][0],
+                        matched["bbox"][1],
+                        matched["bbox"][2],
+                        matched["bbox"][3],
+                    )
+                else:
+                    eff_scope = "all"
+                    focus_bbox = boundary_bbox
+            else:
+                eff_scope = "all"
+                focus_bbox = boundary_bbox
+
+            # 4. Expand query bbox generously so rotated 3D & wide 4:3 frames have seamless urban context edge-to-edge
+            pad_ratio = (
+                float(context_pad_ratio)
+                if context_pad_ratio is not None
+                else (0.55 if eff_scope == "plot" else 0.35 if eff_scope == "bbox" else 0.38)
+            )
+            span_x = max(focus_bbox[2] - focus_bbox[0], 0.0008)
+            span_y = max(focus_bbox[3] - focus_bbox[1], 0.0008)
+            q_bbox = (
+                focus_bbox[0] - span_x * pad_ratio,
+                focus_bbox[1] - span_y * pad_ratio,
+                focus_bbox[2] + span_x * pad_ratio,
+                focus_bbox[3] + span_y * pad_ratio,
+            )
+
+            # 5. Query buildings overlapping query_bbox (ordered by footprint area so landmarks never drop)
+            buildings: list[dict[str, Any]] = []
+            if has_buildings:
+                bldg_rows = conn.execute(
+                    "SELECT bldg_id, COALESCE(floor, 3), COALESCE(height_m, 10.5), "
+                    "COALESCE(is_historical, FALSE), COALESCE(prop_style, 'normal'), "
+                    "ST_AsGeoJSON(geom) "
+                    "FROM buildings "
+                    "WHERE geom IS NOT NULL "
+                    "  AND max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ? "
+                    "ORDER BY COALESCE(footprint_m2, 0) DESC "
+                    "LIMIT ?",
+                    [q_bbox[0], q_bbox[2], q_bbox[1], q_bbox[3], int(max_buildings)],
+                ).fetchall()
+                for row in bldg_rows:
+                    rings = self._extract_geojson_rings(row[5])
+                    if not rings:
+                        continue
+                    floors = max(1, int(round(float(row[1] or 3))))
+                    height_m = float(row[2] or (floors * 3.5))
+                    if height_m <= 0.5:
+                        height_m = floors * 3.5
+                    is_hist = bool(row[3])
+                    prop_style = str(row[4] or "normal")
+                    for ring in rings:
+                        cx = sum(pt[0] for pt in ring) / len(ring)
+                        cy = sum(pt[1] for pt in ring) / len(ring)
+                        buildings.append(
+                            {
+                                "building_id": str(row[0]),
+                                "footprint": ring,
+                                "floors": floors,
+                                "height_m": height_m,
+                                "is_historical": is_hist,
+                                "prop_style": prop_style,
+                                "centroid": (cx, cy),
+                            }
+                        )
+
+            # 6. Query roads overlapping query_bbox
+            roads: list[dict[str, Any]] = []
+            if self._table_exists(conn, "roads"):
+                r_rows = conn.execute(
+                    "SELECT COALESCE(fclass, ''), COALESCE(level, 3), ST_AsGeoJSON(geom) "
+                    "FROM roads "
+                    "WHERE geom IS NOT NULL "
+                    "  AND max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ? "
+                    "LIMIT 4000",
+                    [q_bbox[0], q_bbox[2], q_bbox[1], q_bbox[3]],
+                ).fetchall()
+                for row in r_rows:
+                    lines = self._extract_geojson_lines(row[2])
+                    if lines:
+                        roads.append(
+                            {
+                                "fclass": str(row[0] or ""),
+                                "level": int(row[1] or 3),
+                                "lines": lines,
+                            }
+                        )
+
+            # 7. Query water bodies overlapping query_bbox
+            water: list[dict[str, Any]] = []
+            if self._table_exists(conn, "water"):
+                w_rows = conn.execute(
+                    "SELECT COALESCE(fclass, ''), ST_AsGeoJSON(geom) "
+                    "FROM water "
+                    "WHERE geom IS NOT NULL "
+                    "  AND max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ? "
+                    "LIMIT 1000",
+                    [q_bbox[0], q_bbox[2], q_bbox[1], q_bbox[3]],
+                ).fetchall()
+                for row in w_rows:
+                    rings = self._extract_geojson_rings(row[1])
+                    if rings:
+                        water.append({"fclass": str(row[0] or ""), "rings": rings})
+
+            return {
+                "project_id": proj_id,
+                "scope": eff_scope,
+                "boundary_bbox": list(boundary_bbox),
+                "focus_bbox": list(focus_bbox),
+                "query_bbox": list(q_bbox),
+                "boundary_rings": boundary_rings,
+                "selected_plot": selected_plot,
+                "plots": plots_list,
+                "buildings": buildings,
+                "roads": roads,
+                "water": water,
+            }
+
 
 _ENGINE_SINGLETON: SpatialEngineV2 | None = None
 _SINGLETON_LOCK = threading.RLock()

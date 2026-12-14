@@ -8,6 +8,7 @@ Covers:
 from __future__ import annotations
 
 import base64
+import hashlib
 from io import BytesIO
 import json
 import logging
@@ -293,11 +294,22 @@ class BeforeAfterUpdateRequest(BaseModel):
 
 
 class Stage15DepthPreviewRequest(BaseModel):
-    mode: str = Field(default="white_model", description="white_model | depth | canny | landuse")
+    mode: str = Field(
+        default="white_model",
+        description="white_model | plan_white | depth | plan | canny | landuse",
+    )
     control_mode: str | None = None
-    view_preset: str = "birdseye_sw"
+    scope: str | None = Field(default=None, description="all | plot | bbox")
+    plot_id: str | int | None = None
+    target_plot_id: str | int | None = None
     plot_name: str | None = None
     target_plot_name: str | None = None
+    bbox: list[float] | None = Field(
+        default=None,
+        description="Optional custom [min_lon, min_lat, max_lon, max_lat] selection rectangle",
+    )
+    view_preset: str = "birdseye_sw"
+    draw_selection_outline: bool = False
     width: int = Field(default=1024, ge=256, le=2048)
     height: int = Field(default=768, ge=256, le=2048)
 
@@ -338,6 +350,9 @@ class Stage15RenderRequest(BaseModel):
     controlnet_type: str = "depth"
     control_mode: str | None = None
     target_plot_name: str | None = None
+    view_preset: str = "birdseye_sw"
+    base_scope: str | None = None
+    base_bbox: list[float] | None = None
     controlnet_weight: float = 0.9
     denoising_strength: float = 0.52
     steps: int = 20
@@ -860,99 +875,203 @@ def post_stage15_upload_reference(req: Stage15UploadReferenceRequest) -> dict[st
     }
 
 
-def _synthesize_conditioning_image(mode: str, view_preset: str, plot_name: str | None, width: int, height: int) -> tuple[Path, dict[str, Any]]:
-    """Generate GIS white-model / depth / canny conditioning preview image and save to `output/aigc/previews/`."""
+def _synthesize_conditioning_image(
+    mode: str,
+    view_preset: str,
+    plot_name: str | None,
+    width: int,
+    height: int,
+    *,
+    scope: str | None = None,
+    plot_id: str | int | None = None,
+    bbox: list[float] | None = None,
+    draw_selection_outline: bool = False,
+) -> tuple[Path, dict[str, Any]]:
+    """Generate DuckDB-powered 3D white-model / 2D plan white-model / lineart preview in `output/aigc/previews/`."""
     out_dir = _aigc_folder()[0] / "previews"
     out_dir.mkdir(parents=True, exist_ok=True)
-    safe_mode = re.sub(r"[^a-zA-Z0-9_-]", "_", mode or "white_model")
-    out_path = out_dir / f"cn_{safe_mode}_{view_preset}_{width}x{height}.png"
+    raw_mode = (mode or "white_model").strip().lower()
+    safe_mode = re.sub(r"[^a-zA-Z0-9_-]", "_", raw_mode)
+    safe_view = re.sub(r"[^a-zA-Z0-9_-]", "_", view_preset or "birdseye_sw")
 
-    meta: dict[str, Any] = {
-        "mode": mode,
-        "view_preset": view_preset,
-        "width": width,
-        "height": height,
-        "engine": "WhiteModelRenderer",
-    }
+    eff_scope = (scope or "").strip().lower()
+    if not eff_scope:
+        if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+            eff_scope = "bbox"
+        elif plot_id is not None or (plot_name and str(plot_name).strip()):
+            eff_scope = "plot"
+        else:
+            eff_scope = "all"
 
-    try:
-        if mode in ("depth", "canny", "landuse"):
-            from src.engines.gis_raster import (
-                _get_boundary_range,
-                render_depth_map,
-                render_geojson_to_image,
-                render_landuse_overlay,
-            )
+    sig_src = json.dumps(
+        {
+            "p": get_active_project_id(),
+            "s": eff_scope,
+            "pid": str(plot_id or ""),
+            "pn": str(plot_name or ""),
+            "bb": [round(float(x), 6) for x in bbox] if isinstance(bbox, (list, tuple)) and len(bbox) == 4 else None,
+            "ol": bool(draw_selection_outline),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    scope_hash = hashlib.sha1(sig_src.encode("utf-8")).hexdigest()[:8]
+    out_path = out_dir / f"cn_{safe_mode}_{safe_view}_{scope_hash}_{width}x{height}.png"
 
-            lng_r, lat_r = _get_boundary_range()
-            road_p = str(resolve_path(str(GIS_FILES["roads"])))
-            bldg_p = str(resolve_path(str(GIS_FILES["buildings"])))
-            lu_p = str(resolve_path(str(GIS_FILES["landuse"])))
+    if raw_mode == "landuse":
+        from src.engines.gis_raster import _get_boundary_range, render_landuse_overlay
 
-            if mode == "depth":
-                img = render_depth_map(road_p, bldg_p, width=width, height=height, lng_range=lng_r, lat_range=lat_r, mode="perspective")
-                img = img.convert("RGB")
-                meta["engine"] = "GIS_DepthMap_Synthesizer"
-            elif mode == "landuse":
-                img = render_landuse_overlay(lu_p, width=width, height=height, lng_range=lng_r, lat_range=lat_r)
-                meta["engine"] = "GIS_Semantic_Segmentation_Overlay"
-            else:
-                img = render_geojson_to_image(bldg_p, width=width, height=height, lng_range=lng_r, lat_range=lat_r)
-                meta["engine"] = "GIS_Canny_Lineart_Synthesizer"
-            img.save(out_path, "PNG")
-            return out_path, meta
-
-        # Default: 2.5D isometric GIS white model via WhiteModelRenderer
-        from src.engines.white_model_renderer import PRESET_VIEWS, WhiteModelRenderer
-
-        renderer = WhiteModelRenderer()
-        view = PRESET_VIEWS.get(view_preset, PRESET_VIEWS["birdseye_sw"])
-        view = type(view)(
-            name=view.name,
-            eye_lng=view.eye_lng,
-            eye_lat=view.eye_lat,
-            eye_alt=view.eye_alt,
-            target_lng=view.target_lng,
-            target_lat=view.target_lat,
-            fov=view.fov,
-            width=width,
-            height=height,
-        )
-        hl_plots = [plot_name] if plot_name else None
-        renderer.render_view(view, str(out_path), highlight_plots=hl_plots, outline_only=False)
-        meta["buildings_count"] = len(renderer.buildings)
-        meta["plots_count"] = len(renderer.plots)
-        return out_path, meta
-    except Exception as exc:
-        from PIL import Image, ImageDraw
-
-        logger.warning("WhiteModelRenderer fallback canvas used: %s", exc)
-        img = Image.new("RGB", (width, height), (28, 38, 56))
-        draw = ImageDraw.Draw(img)
-        for gx in range(0, width, 48):
-            draw.line([(gx, 0), (gx, height)], fill=(45, 62, 88), width=1)
-        for gy in range(0, height, 48):
-            draw.line([(0, gy), (width, gy)], fill=(45, 62, 88), width=1)
-        draw.rectangle([width // 6, height // 5, width * 5 // 6, height * 4 // 5], outline=(96, 165, 250), width=3)
+        lng_r, lat_r = _get_boundary_range()
+        lu_p = str(resolve_path(str(GIS_FILES["landuse"])))
+        img = render_landuse_overlay(lu_p, width=width, height=height, lng_range=lng_r, lat_range=lat_r)
         img.save(out_path, "PNG")
-        meta["engine"] = "Fallback_Vector_Grid"
-        return out_path, meta
+        return out_path, {
+            "mode": "landuse",
+            "view_preset": safe_view,
+            "width": width,
+            "height": height,
+            "engine": "GIS_Semantic_Segmentation_Overlay",
+        }
+
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+    from src.engines.white_model_renderer import render_scene_white_model
+
+    engine = get_spatial_engine_v2()
+    scene = engine.get_white_model_scene(
+        scope=eff_scope,
+        plot_id=plot_id,
+        plot_name=plot_name,
+        bbox=bbox,
+    )
+    meta = render_scene_white_model(
+        scene,
+        out_path,
+        mode=raw_mode,
+        view_preset=safe_view,
+        width=width,
+        height=height,
+        draw_selection_outline=draw_selection_outline,
+    )
+    meta["available_plots"] = [
+        {
+            "plot_id": p["plot_id"],
+            "name": p["name"],
+            "bbox": p["bbox"],
+            "bldg_count": p["bldg_count"],
+        }
+        for p in (scene.get("plots") or [])
+    ]
+    return out_path, meta
+
+
+def _normalize_ring_to_plan(
+    ring: list[tuple[float, float]],
+    plan_bbox: list[float],
+) -> list[list[float]]:
+    lon0, lat0, lon1, lat1 = (float(plan_bbox[0]), float(plan_bbox[1]), float(plan_bbox[2]), float(plan_bbox[3]))
+    lon_span = max(lon1 - lon0, 1e-6)
+    lat_span = max(lat1 - lat0, 1e-6)
+    out: list[list[float]] = []
+    for lon, lat in ring:
+        nx = round((float(lon) - lon0) / lon_span, 5)
+        ny = round((lat1 - float(lat)) / lat_span, 5)
+        out.append([nx, ny])
+    return out
+
+
+@router.get("/stage15/plan-context")
+def get_stage15_plan_context(width: int = 1200, height: int = 900) -> dict[str, Any]:
+    """Return full-site 2D orthographic architectural white-model plan + normalized interactive plot polygons."""
+    w = max(512, min(1600, int(width)))
+    h = max(384, min(1200, int(height)))
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+    from src.engines.white_model_renderer import render_scene_white_model
+
+    engine = get_spatial_engine_v2()
+    scene = engine.get_white_model_scene(scope="all")
+
+    out_dir = _aigc_folder()[0] / "previews"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    proj_safe = re.sub(r"[^a-zA-Z0-9_-]", "_", get_active_project_id() or DEFAULT_PROJECT_ID)
+    out_path = out_dir / f"plan_overview_{proj_safe}_{w}x{h}.png"
+    meta = render_scene_white_model(
+        scene,
+        out_path,
+        mode="plan_white",
+        view_preset="overview_aerial",
+        width=w,
+        height=h,
+        draw_selection_outline=False,
+    )
+    plan_bbox = meta["render_bbox"]
+    lon0, lat0, lon1, lat1 = (float(plan_bbox[0]), float(plan_bbox[1]), float(plan_bbox[2]), float(plan_bbox[3]))
+    lon_span = max(lon1 - lon0, 1e-6)
+    lat_span = max(lat1 - lat0, 1e-6)
+
+    plots_payload = []
+    for p in scene.get("plots") or []:
+        pb = p["bbox"]
+        bbox_norm = [
+            round((float(pb[0]) - lon0) / lon_span, 5),
+            round((lat1 - float(pb[3])) / lat_span, 5),
+            round((float(pb[2]) - lon0) / lon_span, 5),
+            round((lat1 - float(pb[1])) / lat_span, 5),
+        ]
+        rings = p.get("rings") or []
+        poly_norm = _normalize_ring_to_plan(rings[0], plan_bbox) if rings else []
+        plots_payload.append(
+            {
+                "plot_id": p["plot_id"],
+                "name": p["name"],
+                "bbox": pb,
+                "bbox_norm": bbox_norm,
+                "polygon_norm": poly_norm,
+                "bldg_count": int(p.get("bldg_count") or 0),
+            }
+        )
+
+    boundary_rings = scene.get("boundary_rings") or []
+    boundary_norm = _normalize_ring_to_plan(boundary_rings[0], plan_bbox) if boundary_rings else []
+    rel_url = f"{_aigc_folder()[1]}/previews/{out_path.name}"
+    return {
+        "status": "ok",
+        "project_id": scene.get("project_id"),
+        "plan_image_url": rel_url,
+        "file_path": str(out_path),
+        "width": w,
+        "height": h,
+        "plan_bbox": plan_bbox,
+        "boundary_bbox": meta["boundary_bbox"],
+        "boundary_norm": boundary_norm,
+        "total_buildings": int(meta.get("buildings_count") or 0),
+        "plots": plots_payload,
+    }
 
 
 @router.post("/stage15/depth-preview")
 def post_stage15_depth_preview(req: Stage15DepthPreviewRequest) -> dict[str, Any]:
-    """Generate GIS white-model / depth / canny conditioning preview image and return URL + metadata."""
-    eff_mode = req.control_mode or req.mode or "white_model"
+    """Generate DuckDB architectural 3D white-model / 2D plan white-model / lineart preview image."""
+    eff_mode = (req.control_mode or req.mode or "white_model").strip().lower()
     if eff_mode == "normal":
         eff_mode = "white_model"
-    eff_plot = req.plot_name or req.target_plot_name
-    out_path, meta = _synthesize_conditioning_image(
-        mode=eff_mode,
-        view_preset=req.view_preset,
-        plot_name=eff_plot,
-        width=req.width,
-        height=req.height,
-    )
+    eff_plot_id = req.plot_id if req.plot_id is not None else req.target_plot_id
+    eff_plot_name = req.plot_name or req.target_plot_name
+    try:
+        out_path, meta = _synthesize_conditioning_image(
+            mode=eff_mode,
+            view_preset=req.view_preset,
+            plot_name=eff_plot_name,
+            width=req.width,
+            height=req.height,
+            scope=req.scope,
+            plot_id=eff_plot_id,
+            bbox=req.bbox,
+            draw_selection_outline=req.draw_selection_outline,
+        )
+    except Exception as exc:
+        logger.warning("Stage 15 white-model preview failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"白模底图渲染失败：{exc}") from exc
+
     rel_url = f"{_aigc_folder()[1]}/previews/{out_path.name}"
     return {
         "status": "ok",
@@ -960,7 +1079,15 @@ def post_stage15_depth_preview(req: Stage15DepthPreviewRequest) -> dict[str, Any
         "preview_url": rel_url,
         "file_path": str(out_path),
         "output_path": str(out_path),
+        "mode": meta.get("mode", eff_mode),
+        "scope": meta.get("scope", "all"),
+        "selected_plot_name": meta.get("selected_plot_name"),
         "bldg_count": meta.get("buildings_count"),
+        "focused_bldg_count": meta.get("focused_buildings_count"),
+        "bbox": meta.get("render_bbox"),
+        "focus_bbox": meta.get("focus_bbox"),
+        "boundary_bbox": meta.get("boundary_bbox"),
+        "available_plots": meta.get("available_plots", []),
         "metadata": meta,
     }
 
@@ -1200,7 +1327,13 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
                 else:
                     cn_mode = "white_model" if eff_cn == "normal" else eff_cn
                     gis_ref, _ = _synthesize_conditioning_image(
-                        cn_mode, "birdseye_sw", tp.get("name"), req.width, req.height
+                        cn_mode,
+                        req.view_preset or "birdseye_sw",
+                        tp.get("name"),
+                        req.width,
+                        req.height,
+                        scope=req.base_scope,
+                        bbox=req.base_bbox,
                     )
                     _push_ref(gis_ref)
                 for extra_p in req.reference_image_paths:
@@ -1301,7 +1434,15 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
                         if req.base_image_path and Path(req.base_image_path).exists()
                         else first_ref
                         if first_ref is not None
-                        else _synthesize_conditioning_image(cn_mode, "birdseye_sw", tp.get("name"), req.width, req.height)[0]
+                        else _synthesize_conditioning_image(
+                            cn_mode,
+                            req.view_preset or "birdseye_sw",
+                            tp.get("name"),
+                            req.width,
+                            req.height,
+                            scope=req.base_scope,
+                            bbox=req.base_bbox,
+                        )[0]
                     )
                     with Image.open(cond_path) as cond_img:
                         cn_mod = "canny" if eff_cn == "canny" else "depth"

@@ -1,4 +1,4 @@
-"""GIS白模渲染器 —— 从建筑轮廓+层数生成统一3D白模，保证AIGC出图建筑一致性
+﻿"""GIS白模渲染器 —— 从建筑轮廓+层数生成统一3D白模，保证AIGC出图建筑一致性
 
 核心管线:
   Building_Footprints.geojson (2D polygon + Floor字段)
@@ -62,42 +62,42 @@ class CameraView:
     height: int = 768
 
 
-# 预定义视角
+# 预定义视角 (默认对齐长春研究范围真实中心 125.3416, 43.9001)
 PRESET_VIEWS: dict[str, CameraView] = {
     "birdseye_sw": CameraView(
         name="鸟瞰_西南",
-        eye_lng=125.340, eye_lat=43.900, eye_alt=800,
-        target_lng=125.352, target_lat=43.912,
+        eye_lng=125.331, eye_lat=43.890, eye_alt=800,
+        target_lng=125.3416, target_lat=43.9001,
         fov=35.0, width=1280, height=960,
     ),
     "birdseye_se": CameraView(
         name="鸟瞰_东南",
-        eye_lng=125.364, eye_lat=43.900, eye_alt=800,
-        target_lng=125.352, target_lat=43.912,
+        eye_lng=125.352, eye_lat=43.890, eye_alt=800,
+        target_lng=125.3416, target_lat=43.9001,
         fov=35.0, width=1280, height=960,
     ),
     "birdseye_nw": CameraView(
         name="鸟瞰_西北",
-        eye_lng=125.340, eye_lat=43.924, eye_alt=600,
-        target_lng=125.352, target_lat=43.912,
+        eye_lng=125.331, eye_lat=43.910, eye_alt=600,
+        target_lng=125.3416, target_lat=43.9001,
         fov=40.0, width=1280, height=960,
     ),
     "overview_south": CameraView(
         name="鸟瞰_正南",
-        eye_lng=125.352, eye_lat=43.898, eye_alt=800,
-        target_lng=125.352, target_lat=43.912,
+        eye_lng=125.3416, eye_lat=43.888, eye_alt=800,
+        target_lng=125.3416, target_lat=43.9001,
         fov=35.0, width=1280, height=960,
     ),
     "overview_southeast": CameraView(
         name="鸟瞰_东南概览",
-        eye_lng=125.364, eye_lat=43.900, eye_alt=800,
-        target_lng=125.352, target_lat=43.912,
+        eye_lng=125.352, eye_lat=43.890, eye_alt=800,
+        target_lng=125.3416, target_lat=43.9001,
         fov=35.0, width=1280, height=960,
     ),
     "overview_aerial": CameraView(
         name="鸟瞰_高空正射",
-        eye_lng=125.352, eye_lat=43.908, eye_alt=1200,
-        target_lng=125.352, target_lat=43.912,
+        eye_lng=125.3416, eye_lat=43.897, eye_alt=1200,
+        target_lng=125.3416, target_lat=43.9001,
         fov=40.0, width=1280, height=960,
     ),
 }
@@ -474,33 +474,38 @@ class WhiteModelRenderer:
                 draw.line([bpt, rpt], fill=(90, 90, 100), width=1)
             return
 
-        # ── 体块渲染 ──
-        # 1. 底面 (阴影)
+        # ── 体块渲染 (精确逐边挤出) ──
+        # 1. 底面阴影
         shadow_offset = [(x + 3, y + 3) for x, y in base]
-        draw.polygon(shadow_offset, fill=(160, 158, 155))
+        draw.polygon(shadow_offset, fill=(168, 172, 178))
 
-        # 2. 暗面 (左下侧) — 取底面最左下的点到对应顶面点
-        if len(base) >= 4:
-            sorted_by_x = sorted(base, key=lambda p: p[0])
-            left_pts = sorted_by_x[:len(sorted_by_x)//2]
-            # 暗面: base左半 + roof左半 (反转顺序)
-            left_base = sorted(left_pts, key=lambda p: p[1])
-            left_roof = sorted(roof[:len(roof)//2], key=lambda p: p[1], reverse=True)
-            wall = left_base + left_roof
-            if len(wall) >= 3:
-                draw.polygon(wall, fill=dark_color, outline=dark_color)
+        # 2. 逐边绘制侧面墙体 (确保多边形闭合且无自交扭曲)
+        pts_b = base[:-1] if len(base) > 3 and base[0] == base[-1] else base
+        pts_r = roof[:-1] if len(roof) > 3 and roof[0] == roof[-1] else roof
+        n = min(len(pts_b), len(pts_r))
+        if n >= 3:
+            area2 = sum(
+                pts_b[i][0] * pts_b[(i + 1) % n][1] - pts_b[(i + 1) % n][0] * pts_b[i][1]
+                for i in range(n)
+            )
+            if area2 < 0:
+                pts_b = list(reversed(pts_b[:n]))
+                pts_r = list(reversed(pts_r[:n]))
+            wall_quads = []
+            for i in range(n):
+                j = (i + 1) % n
+                dx = pts_b[j][0] - pts_b[i][0]
+                dy = pts_b[j][1] - pts_b[i][1]
+                if dx < -1e-4:
+                    mid_y = 0.5 * (pts_b[i][1] + pts_b[j][1])
+                    face_color = light_color if dy <= 0 else dark_color
+                    wall_quads.append((mid_y, [pts_b[i], pts_b[j], pts_r[j], pts_r[i]], face_color))
+            wall_quads.sort(key=lambda item: item[0])
+            for _my, quad, col in wall_quads:
+                draw.polygon(quad, fill=col, outline=(156, 162, 172))
 
-        # 3. 亮面 (右上侧)
-        sorted_by_x_r = sorted(base, key=lambda p: -p[0])
-        right_pts = sorted_by_x_r[:len(sorted_by_x_r)//2]
-        right_base = sorted(right_pts, key=lambda p: p[1])
-        right_roof = sorted(roof[-len(roof)//2:], key=lambda p: p[1], reverse=True)
-        wall_r = right_base + right_roof
-        if len(wall_r) >= 3:
-            draw.polygon(wall_r, fill=light_color, outline=light_color)
-
-        # 4. 顶面
-        draw.polygon(roof, fill=roof_color, outline=(170, 168, 165))
+        # 3. 顶面
+        draw.polygon(roof, fill=roof_color, outline=(136, 142, 152))
 
     # ── 深度图渲染 ──
 
@@ -895,3 +900,515 @@ def create_controlnet_payload(
             },
         ],
     }
+
+
+# ══════════════════════════════════════════════════════════
+# DuckDB 驱动的高精度建筑白模 (3D 轴测 / 2D 平面白模 / 建筑线稿)
+# ══════════════════════════════════════════════════════════
+
+_VIEW_CAMERA_ANGLES: dict[str, tuple[float, float]] = {
+    "birdseye_sw": (-35.0, 38.0),
+    "birdseye_se": (35.0, 38.0),
+    "overview_southeast": (35.0, 38.0),
+    "birdseye_nw": (-145.0, 38.0),
+    "overview_south": (0.0, 38.0),
+    "overview_aerial": (-20.0, 62.0),
+}
+
+
+def _lerp_rgb(c0: tuple[int, int, int], c1: tuple[int, int, int], t: float) -> tuple[int, int, int]:
+    t_clamped = max(0.0, min(1.0, float(t)))
+    return (
+        int(round(c0[0] + (c1[0] - c0[0]) * t_clamped)),
+        int(round(c0[1] + (c1[1] - c0[1]) * t_clamped)),
+        int(round(c0[2] + (c1[2] - c0[2]) * t_clamped)),
+    )
+
+
+def _draw_dashed_polyline(
+    draw: ImageDraw.ImageDraw,
+    pts: list[tuple[float, float]],
+    fill: tuple[int, ...],
+    width: int = 2,
+    dash_px: float = 12.0,
+    gap_px: float = 8.0,
+) -> None:
+    if len(pts) < 2:
+        return
+    for idx in range(len(pts) - 1):
+        x0, y0 = pts[idx]
+        x1, y1 = pts[idx + 1]
+        dx = x1 - x0
+        dy = y1 - y0
+        seg_len = math.hypot(dx, dy)
+        if seg_len < 1e-3:
+            continue
+        ux = dx / seg_len
+        uy = dy / seg_len
+        pos = 0.0
+        while pos < seg_len:
+            end = min(pos + dash_px, seg_len)
+            draw.line(
+                [(x0 + ux * pos, y0 + uy * pos), (x0 + ux * end, y0 + uy * end)],
+                fill=fill,
+                width=width,
+            )
+            pos += dash_px + gap_px
+
+
+def _point_in_bbox(lon: float, lat: float, bbox: tuple[float, float, float, float]) -> bool:
+    return bbox[0] <= lon <= bbox[2] and bbox[1] <= lat <= bbox[3]
+
+
+def _normalize_ccw_uv(
+    uv_pts: list[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    pts = list(uv_pts)
+    if len(pts) > 3 and abs(pts[0][0] - pts[-1][0]) < 1e-9 and abs(pts[0][1] - pts[-1][1]) < 1e-9:
+        pts = pts[:-1]
+    n = len(pts)
+    if n < 3:
+        return []
+    area2 = 0.0
+    for i in range(n):
+        j = (i + 1) % n
+        area2 += pts[i][0] * pts[j][1] - pts[j][0] * pts[i][1]
+    if abs(area2) < 1e-6:
+        return []
+    if area2 < 0:
+        pts.reverse()
+    return pts
+
+
+def compute_plan_fit_bbox(
+    focus_bbox: tuple[float, float, float, float],
+    width: int,
+    height: int,
+    pad_ratio: float = 0.06,
+) -> tuple[float, float, float, float]:
+    """Expand focus_bbox with metric-preserving aspect fit so pixel corners map linearly to lon/lat."""
+    min_lon, min_lat, max_lon, max_lat = focus_bbox
+    cx = 0.5 * (min_lon + max_lon)
+    cy = 0.5 * (min_lat + max_lat)
+    m_per_lon = 111319.49 * max(0.05, math.cos(math.radians(cy)))
+    m_per_lat = 111132.95
+
+    span_x_m = max((max_lon - min_lon) * m_per_lon, 80.0) * (1.0 + 2.0 * pad_ratio)
+    span_y_m = max((max_lat - min_lat) * m_per_lat, 80.0) * (1.0 + 2.0 * pad_ratio)
+
+    target_aspect = float(max(1, width)) / float(max(1, height))
+    cur_aspect = span_x_m / span_y_m
+    if cur_aspect < target_aspect:
+        span_x_m = span_y_m * target_aspect
+    else:
+        span_y_m = span_x_m / target_aspect
+
+    half_lon = 0.5 * span_x_m / m_per_lon
+    half_lat = 0.5 * span_y_m / m_per_lat
+    return (cx - half_lon, cy - half_lat, cx + half_lon, cy + half_lat)
+
+
+def render_scene_white_model(
+    scene: dict,
+    output_path: str | Path,
+    *,
+    mode: str = "white_model",
+    view_preset: str = "birdseye_sw",
+    width: int = 1024,
+    height: int = 768,
+    draw_selection_outline: bool = False,
+) -> dict:
+    """Render studio-grade anti-aliased architectural white model from a DuckDB spatial scene.
+
+    Supported modes:
+      - ``white_model`` (aliases ``depth``, ``normal``): 2.5D axonometric extruded clay white-model
+      - ``plan_white`` (alias ``plan``): 2D orthographic architectural figure-ground plan with height shadows
+      - ``canny``: crisp high-contrast architectural 2.5D building + road lineart
+    """
+    eff_mode = (mode or "white_model").strip().lower()
+    if eff_mode in ("depth", "normal", "3d", "white"):
+        eff_mode = "white_model"
+    elif eff_mode in ("plan", "2d", "plan_white", "orthographic"):
+        eff_mode = "plan_white"
+    elif eff_mode != "canny":
+        eff_mode = "white_model"
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    focus_raw = scene.get("focus_bbox") or scene.get("boundary_bbox") or [125.332143, 43.891999, 125.351067, 43.908269]
+    focus_bbox = (float(focus_raw[0]), float(focus_raw[1]), float(focus_raw[2]), float(focus_raw[3]))
+    boundary_raw = scene.get("boundary_bbox") or focus_raw
+    boundary_bbox = (float(boundary_raw[0]), float(boundary_raw[1]), float(boundary_raw[2]), float(boundary_raw[3]))
+    scope = str(scene.get("scope") or "all")
+    is_subregion = scope in ("plot", "bbox")
+
+    buildings = scene.get("buildings") or []
+    roads = scene.get("roads") or []
+    water = scene.get("water") or []
+    boundary_rings = scene.get("boundary_rings") or []
+    selected_plot = scene.get("selected_plot")
+
+    ss = 2 if max(width, height) <= 1200 else 1
+    rw, rh = width * ss, height * ss
+
+    cx_lon = 0.5 * (focus_bbox[0] + focus_bbox[2])
+    cy_lat = 0.5 * (focus_bbox[1] + focus_bbox[3])
+    m_per_lon = 111319.49 * max(0.05, math.cos(math.radians(cy_lat)))
+    m_per_lat = 111132.95
+
+    rendered_count = 0
+    focused_count = 0
+    render_bbox = focus_bbox
+
+    if eff_mode == "plan_white":
+        pad = 0.055 if scope == "all" else (0.20 if scope == "plot" else 0.055)
+        plan_bbox = compute_plan_fit_bbox(focus_bbox, width, height, pad_ratio=pad)
+        render_bbox = plan_bbox
+        lon0, lat0, lon1, lat1 = plan_bbox
+        lon_span = max(lon1 - lon0, 1e-6)
+        lat_span = max(lat1 - lat0, 1e-6)
+        px_per_m = rw / max(lon_span * m_per_lon, 1.0)
+
+        def to_px_plan(lon: float, lat: float) -> tuple[float, float]:
+            return (
+                (lon - lon0) / lon_span * rw,
+                (lat1 - lat) / lat_span * rh,
+            )
+
+        canvas = Image.new("RGBA", (rw, rh), (238, 240, 244, 255))
+        draw = ImageDraw.Draw(canvas, "RGBA")
+
+        # 1. Water bodies
+        for w_item in water:
+            for ring in w_item.get("rings") or []:
+                pts = [to_px_plan(lon, lat) for lon, lat in ring]
+                if len(pts) >= 3:
+                    draw.polygon(pts, fill=(208, 226, 242, 255), outline=(182, 206, 228, 255))
+
+        # 2. Road network (casing + inner fill)
+        for r_item in roads:
+            lvl = int(r_item.get("level") or 3)
+            fcls = str(r_item.get("fclass") or "").lower()
+            is_major = lvl <= 2 or any(k in fcls for k in ("primary", "trunk", "secondary", "motorway"))
+            base_w = max(2, int(round((10.5 if is_major else 5.2) * px_per_m)))
+            base_w = max(2 * ss, min(18 * ss, base_w))
+            for line in r_item.get("lines") or []:
+                pts = [to_px_plan(lon, lat) for lon, lat in line]
+                if len(pts) >= 2:
+                    draw.line(pts, fill=(210, 215, 224, 255), width=base_w + 2 * ss, joint="curve")
+        for r_item in roads:
+            lvl = int(r_item.get("level") or 3)
+            fcls = str(r_item.get("fclass") or "").lower()
+            is_major = lvl <= 2 or any(k in fcls for k in ("primary", "trunk", "secondary", "motorway"))
+            base_w = max(2, int(round((10.5 if is_major else 5.2) * px_per_m)))
+            base_w = max(2 * ss, min(18 * ss, base_w))
+            fill_col = (248, 249, 252, 255) if is_major else (243, 245, 248, 255)
+            for line in r_item.get("lines") or []:
+                pts = [to_px_plan(lon, lat) for lon, lat in line]
+                if len(pts) >= 2:
+                    draw.line(pts, fill=fill_col, width=base_w, joint="curve")
+
+        # 3. Study boundary dashed outline
+        for ring in boundary_rings:
+            pts = [to_px_plan(lon, lat) for lon, lat in ring]
+            if len(pts) >= 3:
+                _draw_dashed_polyline(draw, pts + [pts[0]], fill=(120, 132, 148, 210), width=max(1, int(1.5 * ss)), dash_px=10 * ss, gap_px=6 * ss)
+
+        # 4. Building drop shadows on a unified transparent layer (height-proportional SE shadow)
+        shadow_mask = Image.new("L", (rw, rh), 0)
+        sdraw = ImageDraw.Draw(shadow_mask)
+        prepared_plan: list[tuple[list[tuple[float, float]], bool, dict]] = []
+        for bld in buildings:
+            fp = bld.get("footprint") or []
+            if len(fp) < 3:
+                continue
+            pts = [to_px_plan(lon, lat) for lon, lat in fp]
+            if not any(-40 * ss <= x <= rw + 40 * ss and -40 * ss <= y <= rh + 40 * ss for x, y in pts):
+                continue
+            c_lon, c_lat = bld.get("centroid") or fp[0]
+            in_focus = (not is_subregion) or _point_in_bbox(c_lon, c_lat, focus_bbox)
+            h_m = float(bld.get("height_m") or 10.5)
+            sh_px = max(1.0 * ss, min(7.0 * ss, h_m * px_per_m * 0.25))
+            # Sweep the footprint along the light vector so the shadow stays attached to the base
+            steps = max(2, int(sh_px // max(1, ss)) + 1)
+            for k in range(steps + 1):
+                t = sh_px * k / steps
+                sdraw.polygon(
+                    [(x + t * 0.78, y + t * 0.72) for x, y in pts],
+                    fill=255 if in_focus else 150,
+                )
+            prepared_plan.append((pts, in_focus, bld))
+
+        shadow_layer = Image.new("RGBA", (rw, rh), (116, 128, 146, 0))
+        shadow_layer.putalpha(shadow_mask.point(lambda v: v * 70 // 255))
+        canvas = Image.alpha_composite(canvas, shadow_layer)
+        draw = ImageDraw.Draw(canvas, "RGBA")
+
+        # 5. Building architectural white-model roofs (sorted by height so tall towers draw crisply)
+        prepared_plan.sort(key=lambda item: float(item[2].get("height_m") or 10.5))
+        for pts, in_focus, bld in prepared_plan:
+            rendered_count += 1
+            if in_focus:
+                focused_count += 1
+            floors = int(bld.get("floors") or 3)
+            is_hist = bool(bld.get("is_historical"))
+            if not in_focus:
+                fill_c = (232, 235, 240, 255)
+                out_c = (176, 183, 194, 255)
+            elif is_hist:
+                fill_c = (252, 244, 232, 255)
+                out_c = (158, 128, 94, 255)
+            elif floors >= 10:
+                fill_c = (234, 240, 249, 255)
+                out_c = (86, 98, 118, 255)
+            elif floors >= 5:
+                fill_c = (244, 247, 252, 255)
+                out_c = (100, 112, 130, 255)
+            else:
+                fill_c = (254, 254, 255, 255)
+                out_c = (112, 122, 138, 255)
+            draw.polygon(pts, fill=fill_c, outline=out_c)
+
+        # 6. Optional subtle selection boundary outline
+        if draw_selection_outline and is_subregion:
+            if selected_plot and selected_plot.get("rings"):
+                for ring in selected_plot["rings"]:
+                    pts = [to_px_plan(lon, lat) for lon, lat in ring]
+                    if len(pts) >= 3:
+                        _draw_dashed_polyline(draw, pts + [pts[0]], fill=(0, 113, 227, 220), width=max(2, int(2.0 * ss)), dash_px=10 * ss, gap_px=6 * ss)
+            else:
+                bx0, by0 = to_px_plan(focus_bbox[0], focus_bbox[3])
+                bx1, by1 = to_px_plan(focus_bbox[2], focus_bbox[1])
+                _draw_dashed_polyline(
+                    draw,
+                    [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1), (bx0, by0)],
+                    fill=(0, 113, 227, 220),
+                    width=max(2, int(2.0 * ss)),
+                    dash_px=10 * ss,
+                    gap_px=6 * ss,
+                )
+
+        final_img = canvas.convert("RGB")
+        if ss > 1:
+            final_img = final_img.resize((width, height), Image.Resampling.LANCZOS)
+        final_img.save(out_path, "PNG")
+    else:
+        # 2.5D Axonometric Architectural White Model (`white_model`) OR Architectural Lineart (`canny`)
+        az_deg, pitch_deg = _VIEW_CAMERA_ANGLES.get(view_preset, _VIEW_CAMERA_ANGLES["birdseye_sw"])
+        az = math.radians(az_deg)
+        cos_az, sin_az = math.cos(az), math.sin(az)
+        pitch = math.radians(pitch_deg)
+        sin_p, cos_p = math.sin(pitch), math.cos(pitch)
+        z_exag = 1.25 if is_subregion else 1.15
+
+        def to_uv(lon: float, lat: float) -> tuple[float, float]:
+            wx = (lon - cx_lon) * m_per_lon
+            wy = (lat - cy_lat) * m_per_lat
+            return (wx * cos_az + wy * sin_az, -wx * sin_az + wy * cos_az)
+
+        f_corners = [
+            to_uv(focus_bbox[0], focus_bbox[1]),
+            to_uv(focus_bbox[2], focus_bbox[1]),
+            to_uv(focus_bbox[2], focus_bbox[3]),
+            to_uv(focus_bbox[0], focus_bbox[3]),
+        ]
+        u_vals = [p[0] for p in f_corners]
+        v_vals = [p[1] for p in f_corners]
+        u_min, u_max = min(u_vals), max(u_vals)
+        v_min, v_max = min(v_vals), max(v_vals)
+        u_mid = 0.5 * (u_min + u_max)
+        v_mid = 0.5 * (v_min + v_max)
+        u_span = max(u_max - u_min, 60.0)
+        v_screen_span = max((v_max - v_min) * sin_p + 28.0 * cos_p * z_exag, 50.0)
+
+        fill_frac = 0.80 if scope == "all" else (0.72 if scope == "plot" else 0.84)
+        scale = min((rw * fill_frac) / u_span, (rh * fill_frac) / v_screen_span)
+        z_px_per_m = scale * cos_p * z_exag
+        ox = rw * 0.5
+        oy = rh * 0.54
+
+        def project_screen(u: float, v: float, z_m: float = 0.0) -> tuple[float, float]:
+            return (
+                ox + (u - u_mid) * scale,
+                oy - (v - v_mid) * scale * sin_p - z_m * z_px_per_m,
+            )
+
+        is_canny = eff_mode == "canny"
+        bg_rgba = (18, 22, 30, 255) if is_canny else (235, 238, 243, 255)
+        canvas = Image.new("RGBA", (rw, rh), bg_rgba)
+        draw = ImageDraw.Draw(canvas, "RGBA")
+
+        if not is_canny:
+            for w_item in water:
+                for ring in w_item.get("rings") or []:
+                    pts = [project_screen(*to_uv(lon, lat)) for lon, lat in ring]
+                    if len(pts) >= 3:
+                        draw.polygon(pts, fill=(208, 225, 240, 255), outline=(186, 208, 228, 255))
+
+        for r_item in roads:
+            lvl = int(r_item.get("level") or 3)
+            fcls = str(r_item.get("fclass") or "").lower()
+            is_major = lvl <= 2 or any(k in fcls for k in ("primary", "trunk", "secondary", "motorway"))
+            rw_px = max(2 * ss, min(14 * ss, int(round((8.5 if is_major else 4.2) * scale))))
+            for line in r_item.get("lines") or []:
+                pts = [project_screen(*to_uv(lon, lat)) for lon, lat in line]
+                if len(pts) >= 2:
+                    if is_canny:
+                        draw.line(pts, fill=(92, 108, 130, 220) if is_major else (58, 70, 86, 190), width=max(1, ss))
+                    else:
+                        draw.line(pts, fill=(214, 219, 227, 255), width=rw_px + ss, joint="curve")
+                        draw.line(pts, fill=(246, 248, 251, 255) if is_major else (240, 242, 246, 255), width=max(1, rw_px - ss), joint="curve")
+
+        for ring in boundary_rings:
+            pts = [project_screen(*to_uv(lon, lat)) for lon, lat in ring]
+            if len(pts) >= 3:
+                b_col = (115, 130, 152, 210) if not is_canny else (120, 145, 178, 220)
+                _draw_dashed_polyline(draw, pts + [pts[0]], fill=b_col, width=max(1, int(1.5 * ss)), dash_px=10 * ss, gap_px=6 * ss)
+
+        sun_u, sun_v = -0.68, -0.52
+        sun_len = math.hypot(sun_u, sun_v)
+        sun_u /= sun_len
+        sun_v /= sun_len
+
+        prepared_3d: list[tuple[float, list[tuple[float, float]], list[tuple[float, float]], list[tuple[float, float]], bool, dict]] = []
+        margin = 120 * ss
+        for bld in buildings:
+            fp = bld.get("footprint") or []
+            if len(fp) < 3:
+                continue
+            uv_raw = [to_uv(lon, lat) for lon, lat in fp]
+            uv_ccw = _normalize_ccw_uv(uv_raw)
+            if len(uv_ccw) < 3:
+                continue
+            h_m = max(3.0, float(bld.get("height_m") or 10.5))
+            base_scr = [project_screen(u, v, 0.0) for u, v in uv_ccw]
+            roof_scr = [project_screen(u, v, h_m) for u, v in uv_ccw]
+            if not any(-margin <= x <= rw + margin and -margin <= y <= rh + margin for x, y in base_scr + roof_scr):
+                continue
+            c_lon, c_lat = bld.get("centroid") or fp[0]
+            in_focus = (not is_subregion) or _point_in_bbox(c_lon, c_lat, focus_bbox)
+            v_cent = sum(pt[1] for pt in uv_ccw) / len(uv_ccw)
+            v_max_b = max(pt[1] for pt in uv_ccw)
+            sort_depth = v_cent * 0.65 + v_max_b * 0.35
+            prepared_3d.append((sort_depth, uv_ccw, base_scr, roof_scr, in_focus, bld))
+
+        prepared_3d.sort(key=lambda item: -item[0])
+
+        if not is_canny and prepared_3d:
+            shadow_mask = Image.new("L", (rw, rh), 0)
+            sdraw = ImageDraw.Draw(shadow_mask)
+            for _depth, uv_ccw, _base_scr, _roof_scr, in_focus, bld in prepared_3d:
+                h_m = max(3.0, float(bld.get("height_m") or 10.5))
+                sh_du = -sun_u * h_m * 0.62
+                sh_dv = -sun_v * h_m * 0.62
+                # Swept (continuous) ground shadow anchored to the building base
+                for k in range(0, 7):
+                    f = k / 6.0
+                    sh_pts = [project_screen(u + sh_du * f, v + sh_dv * f, 0.0) for u, v in uv_ccw]
+                    sdraw.polygon(sh_pts, fill=255 if in_focus else 150)
+            shadow_layer = Image.new("RGBA", (rw, rh), (116, 128, 146, 0))
+            shadow_layer.putalpha(shadow_mask.point(lambda v: v * 70 // 255))
+            canvas = Image.alpha_composite(canvas, shadow_layer)
+            draw = ImageDraw.Draw(canvas, "RGBA")
+
+        edge_w = max(1, ss)
+        for _depth, uv_ccw, base_scr, roof_scr, in_focus, bld in prepared_3d:
+            rendered_count += 1
+            if in_focus:
+                focused_count += 1
+            n = len(uv_ccw)
+            is_hist = bool(bld.get("is_historical"))
+
+            visible_walls: list[tuple[float, list[tuple[float, float]], float]] = []
+            for i in range(n):
+                j = (i + 1) % n
+                du = uv_ccw[j][0] - uv_ccw[i][0]
+                dv = uv_ccw[j][1] - uv_ccw[i][1]
+                if du <= 1e-5:
+                    continue
+                elen = math.hypot(du, dv)
+                if elen < 1e-5:
+                    continue
+                nu = dv / elen
+                nv = -du / elen
+                ndotl = nu * sun_u + nv * sun_v
+                shade = 0.5 + 0.5 * ndotl
+                mid_v = 0.5 * (uv_ccw[i][1] + uv_ccw[j][1])
+                quad = [base_scr[i], base_scr[j], roof_scr[j], roof_scr[i]]
+                visible_walls.append((mid_v, quad, shade))
+
+            visible_walls.sort(key=lambda item: -item[0])
+
+            if is_canny:
+                wall_fill = (24, 30, 42, 255)
+                wall_edge = (224, 234, 248, 255) if in_focus else (130, 144, 164, 220)
+                roof_edge = (252, 254, 255, 255) if in_focus else (156, 170, 188, 220)
+                for _mv, quad, _sh in visible_walls:
+                    draw.polygon(quad, fill=wall_fill, outline=wall_edge)
+                draw.polygon(roof_scr, fill=(30, 38, 52, 255), outline=roof_edge)
+                if edge_w > 1 and in_focus:
+                    draw.line(roof_scr + [roof_scr[0]], fill=roof_edge, width=edge_w)
+            else:
+                if not in_focus:
+                    col_dark = (188, 195, 206)
+                    col_light = (224, 228, 236)
+                    col_roof = (237, 240, 245)
+                    col_edge = (158, 166, 178)
+                elif is_hist:
+                    col_dark = (206, 194, 178)
+                    col_light = (246, 238, 224)
+                    col_roof = (254, 249, 240)
+                    col_edge = (138, 122, 102)
+                else:
+                    col_dark = (186, 194, 208)
+                    col_light = (242, 245, 250)
+                    col_roof = (254, 255, 255)
+                    col_edge = (118, 128, 144)
+
+                for _mv, quad, shade in visible_walls:
+                    wcol = _lerp_rgb(col_dark, col_light, shade)
+                    draw.polygon(quad, fill=(*wcol, 255), outline=(*col_edge, 235))
+                draw.polygon(roof_scr, fill=(*col_roof, 255), outline=(*col_edge, 255))
+                if edge_w > 1:
+                    draw.line(roof_scr + [roof_scr[0]], fill=(*col_edge, 210), width=edge_w)
+
+        if draw_selection_outline and is_subregion:
+            sel_col = (0, 113, 227, 220) if not is_canny else (96, 165, 250, 230)
+            if selected_plot and selected_plot.get("rings"):
+                for ring in selected_plot["rings"]:
+                    pts = [project_screen(*to_uv(lon, lat)) for lon, lat in ring]
+                    if len(pts) >= 3:
+                        _draw_dashed_polyline(draw, pts + [pts[0]], fill=sel_col, width=max(2, int(2.0 * ss)), dash_px=10 * ss, gap_px=6 * ss)
+            else:
+                pts = [
+                    project_screen(*to_uv(focus_bbox[0], focus_bbox[1])),
+                    project_screen(*to_uv(focus_bbox[2], focus_bbox[1])),
+                    project_screen(*to_uv(focus_bbox[2], focus_bbox[3])),
+                    project_screen(*to_uv(focus_bbox[0], focus_bbox[3])),
+                ]
+                _draw_dashed_polyline(draw, pts + [pts[0]], fill=sel_col, width=max(2, int(2.0 * ss)), dash_px=10 * ss, gap_px=6 * ss)
+
+        final_img = canvas.convert("RGB")
+        if ss > 1:
+            final_img = final_img.resize((width, height), Image.Resampling.LANCZOS)
+        final_img.save(out_path, "PNG")
+
+    return {
+        "output_path": str(out_path),
+        "mode": eff_mode,
+        "view_preset": view_preset,
+        "width": width,
+        "height": height,
+        "buildings_count": rendered_count,
+        "focused_buildings_count": focused_count,
+        "plots_count": len(scene.get("plots") or []),
+        "render_bbox": [round(v, 7) for v in render_bbox],
+        "focus_bbox": [round(v, 7) for v in focus_bbox],
+        "boundary_bbox": [round(v, 7) for v in boundary_bbox],
+        "scope": scope,
+        "selected_plot_name": (selected_plot or {}).get("name"),
+        "engine": "DuckDB_WhiteModelRenderer_v2",
+    }
+
+

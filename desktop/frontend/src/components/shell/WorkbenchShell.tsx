@@ -34,7 +34,8 @@ export function WorkbenchShell({ commandOpen, onToggleCommand, onCloseCommand }:
   const targets = { stageTarget, inspectorTarget, tab };
   const style = {
     "--sidebar-space": sidebarCollapsed ? "76px" : "244px",
-    "--inspector-space": inspectorOpen ? "min(380px, 40vw)" : "10px",
+    "--inspector-width": "min(352px, max(280px, calc(34vw - 20px)))",
+    "--inspector-space": inspectorOpen ? "calc(var(--inspector-width) + 20px)" : "10px",
   } as CSSProperties;
   return <div data-studio={activeStudio} className="relative isolate h-full overflow-hidden bg-[var(--surface-canvas)]" style={style} inert={introVisible}>
     <MapStageHost studio={activeStudio} paused={introVisible} sidebarRef={sidebar} inspectorRef={inspector} inspectorControlsRef={mapControls}

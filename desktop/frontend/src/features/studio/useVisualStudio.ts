@@ -26,6 +26,33 @@ interface RenderGalleryItem {
   imageSize?: string;
 }
 
+export type WhiteModelControlMode = "white_model" | "plan_white" | "canny";
+export type WhiteModelViewPreset =
+  | "birdseye_sw"
+  | "birdseye_se"
+  | "birdseye_nw"
+  | "overview_south";
+export type BaseScopeMode = "plot" | "all" | "bbox";
+
+export interface PlanPlotOption {
+  plotId: string;
+  name: string;
+  bbox: [number, number, number, number];
+  bboxNorm: [number, number, number, number];
+  polygonNorm: Array<[number, number]>;
+  bldgCount: number;
+}
+
+export interface PlanContextData {
+  projectId: string;
+  planImageUrl: string;
+  planBbox: [number, number, number, number];
+  boundaryBbox: [number, number, number, number];
+  boundaryNorm: Array<[number, number]>;
+  totalBuildings: number;
+  plots: PlanPlotOption[];
+}
+
 interface UploadedRefItem {
   path: string;
   url: string;
@@ -141,6 +168,7 @@ function parseBalanceFromText(text?: string | null): string | undefined {
 export function useVisualStudio() {
   const {
     activeProjectId,
+    fusedPlots,
     settingsOpen,
     navigateToStage,
     refreshJobs,
@@ -254,9 +282,25 @@ export function useVisualStudio() {
   });
   const [renderProgressMsg, setRenderProgressMsg] = useState<string>("");
 
-  const [controlMode, setControlMode] = useState<"depth" | "canny" | "normal">("depth");
+  const [controlMode, setControlMode] = useState<WhiteModelControlMode>("white_model");
+  const [viewPreset, setViewPreset] = useState<WhiteModelViewPreset>("birdseye_sw");
+  const [baseScopeMode, setBaseScopeMode] = useState<BaseScopeMode>("plot");
+  const [selectedBasePlotId, setSelectedBasePlotId] = useState<string>("");
+  const [selectedBasePlotName, setSelectedBasePlotName] = useState<string>("");
+  const [customBbox, setCustomBbox] = useState<[number, number, number, number] | null>(null);
   const [depthPreviewUrl, setDepthPreviewUrl] = useState<string>("");
+  const [depthPreviewPath, setDepthPreviewPath] = useState<string>("");
+  const [depthPreviewBldgCount, setDepthPreviewBldgCount] = useState<number | null>(null);
+  const [depthPreviewError, setDepthPreviewError] = useState<string | null>(null);
   const [depthPreviewLoading, setDepthPreviewLoading] = useState(false);
+  const [availableBasePlots, setAvailableBasePlots] = useState<
+    Array<{ plotId: string; name: string; bbox: [number, number, number, number]; bldgCount: number }>
+  >([]);
+  const [planPickerOpen, setPlanPickerOpen] = useState(false);
+  const [planContext, setPlanContext] = useState<PlanContextData | null>(null);
+  const [planContextLoading, setPlanContextLoading] = useState(false);
+  const depthReqSeqRef = useRef<number>(0);
+  const planCtxSeqRef = useRef<number>(0);
 
   const [aigcPrompt, setAigcPrompt] = useState<string>("");
   const [stylePresets, setStylePresets] = useState<Array<{ id: string; name: string }>>([]);
@@ -342,7 +386,7 @@ export function useVisualStudio() {
           setSelectedGeminiModel(activeModel);
         }
         if (res.depth_preview_url) {
-          setDepthPreviewUrl(buildApiUrl(res.depth_preview_url, true));
+          setDepthPreviewUrl(appendCacheBust(buildApiUrl(res.depth_preview_url, true)));
         }
         if (Array.isArray(res.gallery)) {
           setRenderGallery(
@@ -559,25 +603,244 @@ export function useVisualStudio() {
     }
   }, []);
 
-  // Stage 15 handlers
-  const handleGenerateDepthPreview = async () => {
-    setDepthPreviewLoading(true);
-    setAigcFeedback(null);
+  // Keep default base plot synced when active project or locked target plot changes
+  useEffect(() => {
+    setSelectedBasePlotId(String(targetPlot.plot_id || ""));
+    setSelectedBasePlotName(String(targetPlot.name || ""));
+    setCustomBbox(null);
+    setBaseScopeMode("plot");
+    setPlanContext(null);
+  }, [activeProjectId, targetPlot.plot_id, targetPlot.name]);
+
+  const activeBaseScopeLabel = useMemo(() => {
+    if (baseScopeMode === "bbox" && customBbox) return "自定义框选范围";
+    if (baseScopeMode === "all") return "全部研究范围";
+    return selectedBasePlotName || targetPlot.name || "当前地块";
+  }, [baseScopeMode, customBbox, selectedBasePlotName, targetPlot.name]);
+
+  const activeControlModeLabel = useMemo(() => {
+    if (controlMode === "plan_white") return "平面白模";
+    if (controlMode === "canny") return "边界线稿";
+    return "三维白模";
+  }, [controlMode]);
+
+  const fetchPlanContext = useCallback(async () => {
+    const seq = ++planCtxSeqRef.current;
+    setPlanContextLoading(true);
     try {
-      const res = await apiPost<any>("/api/v1/aigc/stage15/depth-preview", {
-        target_plot_id: targetPlot.plot_id,
-        control_mode: controlMode,
+      const res = await apiGet<any>("/api/v1/aigc/stage15/plan-context?width=1200&height=900");
+      if (seq !== planCtxSeqRef.current || !res) return;
+      const plots: PlanPlotOption[] = Array.isArray(res.plots)
+        ? res.plots.map((p: any) => ({
+            plotId: String(p.plot_id ?? ""),
+            name: String(p.name ?? ""),
+            bbox: (Array.isArray(p.bbox) && p.bbox.length === 4
+              ? [Number(p.bbox[0]), Number(p.bbox[1]), Number(p.bbox[2]), Number(p.bbox[3])]
+              : [0, 0, 0, 0]) as [number, number, number, number],
+            bboxNorm: (Array.isArray(p.bbox_norm) && p.bbox_norm.length === 4
+              ? [
+                  Number(p.bbox_norm[0]),
+                  Number(p.bbox_norm[1]),
+                  Number(p.bbox_norm[2]),
+                  Number(p.bbox_norm[3]),
+                ]
+              : [0, 0, 1, 1]) as [number, number, number, number],
+            polygonNorm: Array.isArray(p.polygon_norm)
+              ? p.polygon_norm.map((pt: any) => [Number(pt[0]), Number(pt[1])] as [number, number])
+              : [],
+            bldgCount: Number(p.bldg_count ?? 0),
+          }))
+        : [];
+      setPlanContext({
+        projectId: String(res.project_id || activeProjectId || ""),
+        planImageUrl: res.plan_image_url
+          ? appendCacheBust(buildApiUrl(String(res.plan_image_url), true))
+          : "",
+        planBbox: (Array.isArray(res.plan_bbox) && res.plan_bbox.length === 4
+          ? [
+              Number(res.plan_bbox[0]),
+              Number(res.plan_bbox[1]),
+              Number(res.plan_bbox[2]),
+              Number(res.plan_bbox[3]),
+            ]
+          : [0, 0, 1, 1]) as [number, number, number, number],
+        boundaryBbox: (Array.isArray(res.boundary_bbox) && res.boundary_bbox.length === 4
+          ? [
+              Number(res.boundary_bbox[0]),
+              Number(res.boundary_bbox[1]),
+              Number(res.boundary_bbox[2]),
+              Number(res.boundary_bbox[3]),
+            ]
+          : [0, 0, 1, 1]) as [number, number, number, number],
+        boundaryNorm: Array.isArray(res.boundary_norm)
+          ? res.boundary_norm.map((pt: any) => [Number(pt[0]), Number(pt[1])] as [number, number])
+          : [],
+        totalBuildings: Number(res.total_buildings ?? 0),
+        plots,
       });
-      if (res?.preview_url || res?.image_url) {
-        setDepthPreviewUrl(buildApiUrl(res.preview_url || res.image_url, true));
+      if (plots.length > 0) {
+        setAvailableBasePlots(
+          plots.map((p) => ({
+            plotId: p.plotId,
+            name: p.name,
+            bbox: p.bbox,
+            bldgCount: p.bldgCount,
+          }))
+        );
       }
-      setAigcFeedback("已刷新当前地块三维白模底图");
     } catch (_err) {
-      setAigcFeedback("已在本地刷新当前地块底图预览");
+      // Keep prior context on transient error
     } finally {
-      setDepthPreviewLoading(false);
+      if (seq === planCtxSeqRef.current) {
+        setPlanContextLoading(false);
+      }
     }
-  };
+  }, [activeProjectId]);
+
+  useEffect(() => {
+    if (planPickerOpen && (!planContext || planContext.projectId !== activeProjectId)) {
+      void fetchPlanContext();
+    }
+  }, [planPickerOpen, planContext, activeProjectId, fetchPlanContext]);
+
+  // Stage 15 handlers
+  const handleGenerateDepthPreview = useCallback(
+    async (overrides?: {
+      mode?: WhiteModelControlMode;
+      preset?: WhiteModelViewPreset;
+      scope?: BaseScopeMode;
+      plotId?: string;
+      plotName?: string;
+      bbox?: [number, number, number, number] | null;
+      silent?: boolean;
+    }) => {
+      const seq = ++depthReqSeqRef.current;
+      const effMode = overrides?.mode ?? controlMode;
+      const effPreset = overrides?.preset ?? viewPreset;
+      const effScope = overrides?.scope ?? baseScopeMode;
+      const effPlotId = overrides?.plotId ?? (selectedBasePlotId || String(targetPlot.plot_id || ""));
+      const effPlotName = overrides?.plotName ?? (selectedBasePlotName || targetPlot.name);
+      const effBbox = overrides?.bbox !== undefined ? overrides.bbox : customBbox;
+
+      setDepthPreviewLoading(true);
+      setDepthPreviewError(null);
+      if (!overrides?.silent) {
+        setAigcFeedback(null);
+      }
+      try {
+        const payload: Record<string, any> = {
+          control_mode: effMode,
+          mode: effMode,
+          view_preset: effPreset,
+          scope: effScope,
+          width: 1024,
+          height: 768,
+        };
+        if (effScope === "plot") {
+          if (effPlotId) payload.plot_id = effPlotId;
+          if (effPlotName) payload.target_plot_name = effPlotName;
+        } else if (effScope === "bbox" && effBbox) {
+          payload.bbox = effBbox;
+        }
+
+        const res = await apiPost<any>("/api/v1/aigc/stage15/depth-preview", payload);
+        if (seq !== depthReqSeqRef.current) return;
+
+        if (res?.preview_url || res?.image_url) {
+          setDepthPreviewUrl(appendCacheBust(buildApiUrl(res.preview_url || res.image_url, true)));
+        }
+        if (res?.file_path || res?.output_path) {
+          setDepthPreviewPath(String(res.file_path || res.output_path));
+        }
+        if (typeof res?.bldg_count === "number") {
+          setDepthPreviewBldgCount(res.bldg_count);
+        }
+        if (Array.isArray(res?.available_plots) && res.available_plots.length > 0) {
+          setAvailableBasePlots(
+            res.available_plots.map((p: any) => ({
+              plotId: String(p.plot_id ?? ""),
+              name: String(p.name ?? ""),
+              bbox: (Array.isArray(p.bbox) && p.bbox.length === 4
+                ? [Number(p.bbox[0]), Number(p.bbox[1]), Number(p.bbox[2]), Number(p.bbox[3])]
+                : [0, 0, 0, 0]) as [number, number, number, number],
+              bldgCount: Number(p.bldg_count ?? 0),
+            }))
+          );
+        }
+        if (!overrides?.silent) {
+          setAigcFeedbackTone("success");
+          const label =
+            effMode === "plan_white" ? "平面白模" : effMode === "canny" ? "边界线稿" : "三维白模";
+          const cntSuffix =
+            typeof res?.bldg_count === "number" ? `（含 ${res.bldg_count} 栋建筑）` : "";
+          setAigcFeedback(`已刷新${label}底图${cntSuffix}`);
+        }
+      } catch (err: any) {
+        if (seq !== depthReqSeqRef.current) return;
+        const msg = err?.message || "白模底图渲染失败，请确认当前工程已导入建筑数据。";
+        setDepthPreviewError(msg);
+        if (!overrides?.silent) {
+          setAigcFeedbackTone("error");
+          setAigcFeedback(msg);
+        }
+      } finally {
+        if (seq === depthReqSeqRef.current) {
+          setDepthPreviewLoading(false);
+        }
+      }
+    },
+    [
+      controlMode,
+      viewPreset,
+      baseScopeMode,
+      selectedBasePlotId,
+      selectedBasePlotName,
+      targetPlot.plot_id,
+      targetPlot.name,
+      customBbox,
+    ]
+  );
+
+  // Auto-render DuckDB architectural white model whenever mode, view, scope, or project changes
+  useEffect(() => {
+    void handleGenerateDepthPreview({ silent: true });
+  }, [
+    activeProjectId,
+    controlMode,
+    viewPreset,
+    baseScopeMode,
+    selectedBasePlotId,
+    selectedBasePlotName,
+    customBbox,
+    handleGenerateDepthPreview,
+  ]);
+
+  const handleSelectAllScope = useCallback(() => {
+    setBaseScopeMode("all");
+    setCustomBbox(null);
+  }, []);
+
+  const handleSelectPlotScope = useCallback((plotId: string, plotName: string) => {
+    setSelectedBasePlotId(plotId);
+    setSelectedBasePlotName(plotName);
+    setCustomBbox(null);
+    setBaseScopeMode("plot");
+  }, []);
+
+  const handleSelectCustomBbox = useCallback((bbox: [number, number, number, number]) => {
+    setCustomBbox(bbox);
+    setBaseScopeMode("bbox");
+  }, []);
+
+  const handleApplyWhiteModelSelection = useCallback(() => {
+    if (generationMode === "text_only") {
+      setGenerationMode("gis_guided");
+      setStrictReference(true);
+    }
+    setPlanPickerOpen(false);
+    setAigcFeedbackTone("success");
+    setAigcFeedback(`已应用「${activeControlModeLabel} · ${activeBaseScopeLabel}」作为生图底图。`);
+  }, [generationMode, activeControlModeLabel, activeBaseScopeLabel]);
 
   const uploadReferenceFiles = useCallback(
     async (rawFiles: File[], source: "picker" | "drop" | "paste" = "picker") => {
@@ -835,13 +1098,13 @@ export function useVisualStudio() {
         : generationMode === "text_only"
           ? "纯文字"
           : refPaths.length > 0
-            ? `地块白模 + ${refPaths.length} 张参考图`
-            : "地块三维白模";
+            ? `${activeControlModeLabel} (${activeBaseScopeLabel}) + ${refPaths.length} 参考图`
+            : `${activeControlModeLabel} (${activeBaseScopeLabel})`;
 
     try {
       const res = await apiPost<any>("/api/v1/aigc/stage15/render", {
-        target_plot_id: targetPlot.plot_id,
-        target_plot_name: targetPlot.name,
+        target_plot_id: baseScopeMode === "plot" ? (selectedBasePlotId || targetPlot.plot_id) : targetPlot.plot_id,
+        target_plot_name: baseScopeMode === "plot" ? (selectedBasePlotName || targetPlot.name) : targetPlot.name,
         style_preset: isRefine ? "微调方案" : stylePreset || "自定义方案",
         provider: "auto",
         generation_mode: generationMode,
@@ -850,11 +1113,19 @@ export function useVisualStudio() {
         gemini_model: selectedGeminiModel,
         aspect_ratio: aspectRatio,
         image_size: imageSize,
-        base_image_path:
-          !isRefine && generationMode === "photo_guided" && refPaths[0] ? refPaths[0] : undefined,
+        base_image_path: !isRefine
+          ? generationMode === "photo_guided"
+            ? refPaths[0] || undefined
+            : generationMode === "gis_guided"
+              ? depthPreviewPath || undefined
+              : undefined
+          : undefined,
         reference_image_paths: refPaths,
         refine_source_path: refineSource?.outputPath || undefined,
         control_mode: controlMode,
+        view_preset: viewPreset,
+        base_scope: baseScopeMode,
+        base_bbox: baseScopeMode === "bbox" && customBbox ? customBbox : undefined,
         prompt: cleanPrompt,
         negative_prompt: providerStatus.effectiveProvider === "sd_webui" ? aigcNegativePrompt : "",
         denoising_strength: denoisingStrength,
@@ -1099,6 +1370,8 @@ export function useVisualStudio() {
   };
 
   return {
+    activeBaseScopeLabel,
+    activeControlModeLabel,
     activeStage10NodeTopic,
     afterImageUrl,
     aigcFeedback,
@@ -1106,25 +1379,37 @@ export function useVisualStudio() {
     aigcNegativePrompt,
     aigcPrompt,
     aspectRatio,
+    availableBasePlots,
+    baseScopeMode,
     beforeAfterDeltas,
     beforeImageUrl,
     controlMode,
     controlNetWeight,
     copiedLightboxPrompt,
     currentLightboxIndex,
+    customBbox,
     denoisingStrength,
+    depthPreviewBldgCount,
+    depthPreviewError,
     depthPreviewLoading,
+    depthPreviewPath,
     depthPreviewUrl,
     dragDepthRef,
     estimatedUnitCostLabel,
+    fetchPlanContext,
     focusStage15Prompt,
+    fusedPlots,
     generationMode,
     handleApplyToBeforeAfter,
+    handleApplyWhiteModelSelection,
     handleCopyPromptText,
     handleDispatchControlNetRender,
     handleGenerateDepthPreview,
     handlePolishPrompt,
     handleRemoveRefAt,
+    handleSelectAllScope,
+    handleSelectCustomBbox,
+    handleSelectPlotScope,
     handleStage15Paste,
     handleStartRefine,
     handleStreamStage10Node,
@@ -1142,6 +1427,9 @@ export function useVisualStudio() {
     navigateToStage,
     openUrbanDrawRecharge,
     photoInputRef,
+    planContext,
+    planContextLoading,
+    planPickerOpen,
     polishingPrompt,
     promptRevision,
     promptTextareaRef,
@@ -1152,6 +1440,8 @@ export function useVisualStudio() {
     renderSeed,
     renderingAigc,
     sampleSteps,
+    selectedBasePlotId,
+    selectedBasePlotName,
     selectedGeminiModel,
     setActiveStage10NodeTopic,
     setAfterImageUrl,
@@ -1160,9 +1450,11 @@ export function useVisualStudio() {
     setAigcNegativePrompt,
     setAigcPrompt,
     setAspectRatio,
+    setBaseScopeMode,
     setBeforeImageUrl,
     setControlMode,
     setControlNetWeight,
+    setCustomBbox,
     setDenoisingStrength,
     setDepthPreviewUrl,
     setGenerationMode,
@@ -1171,6 +1463,7 @@ export function useVisualStudio() {
     setIsDragOverRef,
     setIsDraggingSwipe,
     setLightboxItem,
+    setPlanPickerOpen,
     setRefineSource,
     setRenderSeed,
     setSampleSteps,
@@ -1181,6 +1474,7 @@ export function useVisualStudio() {
     setStylePreset,
     setSwipePercent,
     setUploadedRefs,
+    setViewPreset,
     stage10Outputs,
     stage10Redlines,
     stage10Streaming,
@@ -1194,6 +1488,7 @@ export function useVisualStudio() {
     uploadReferenceFiles,
     uploadedRefs,
     uploadingRef,
+    viewPreset,
     visibleUploadedRefs,
   };
 }

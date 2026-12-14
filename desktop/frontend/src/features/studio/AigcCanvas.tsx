@@ -68,6 +68,9 @@ export function AigcCanvas({
   aspectRatio,
   copiedLightboxPrompt,
   currentLightboxIndex,
+  activeBaseScopeLabel,
+  activeControlModeLabel,
+  setPlanPickerOpen,
   depthPreviewLoading,
   depthPreviewUrl,
   dragDepthRef,
@@ -645,7 +648,14 @@ export function AigcCanvas({
                   ) : (
                     <MapIcon size={13} className="text-[#0071E3]" />
                   )}
-                  <span>附带地块白模 ({targetPlot.name})</span>
+                  <button
+                    type="button"
+                    title="查看平面并重新选区"
+                    onClick={() => setPlanPickerOpen(true)}
+                    className="hover:text-[#0071E3]"
+                  >
+                    附带{activeControlModeLabel} ({activeBaseScopeLabel})
+                  </button>
                   <button
                     type="button"
                     title="刷新白模底图"

@@ -1,4 +1,4 @@
-import { KeyRound, Loader2, RefreshCw } from "lucide-react";
+import { Crop, KeyRound, Loader2, RefreshCw } from "lucide-react";
 import {
   AppleButton,
   InspectorSection,
@@ -10,6 +10,18 @@ import type { useVisualStudio } from "./useVisualStudio";
 type Props = ReturnType<typeof useVisualStudio>;
 
 export function AigcInspectorPanel({
+  activeBaseScopeLabel,
+  availableBasePlots,
+  baseScopeMode,
+  customBbox,
+  depthPreviewBldgCount,
+  depthPreviewError,
+  handleSelectAllScope,
+  handleSelectPlotScope,
+  selectedBasePlotId,
+  setPlanPickerOpen,
+  setViewPreset,
+  viewPreset,
   aigcNegativePrompt,
   controlMode,
   controlNetWeight,
@@ -44,8 +56,11 @@ export function AigcInspectorPanel({
     providerStatus.effectiveProvider === "gemini" ||
     providerStatus.effectiveProvider === "sd_webui";
 
+  const scopeValue =
+    baseScopeMode === "all" ? "__all__" : baseScopeMode === "bbox" && customBbox ? "__bbox__" : selectedBasePlotId;
+
   return (
-    <div>
+    <div className="px-3.5 pb-4">
       {/* 1. API Connection Status */}
       <InspectorSection
         title="生图接口"
@@ -68,13 +83,14 @@ export function AigcInspectorPanel({
           </div>
         )}
 
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-[11px] text-[var(--label-tertiary)] ud-tabular">
+        <div className="flex min-w-0 items-center justify-between gap-2">
+          <span className="min-w-0 truncate text-[11px] text-[var(--label-tertiary)] ud-tabular">
             {estimatedUnitCostLabel}
           </span>
           <AppleButton
             variant="tinted"
             size="sm"
+            className="shrink-0"
             onClick={() => setSettingsOpen(true)}
           >
             <KeyRound className="h-3.5 w-3.5" />
@@ -90,7 +106,7 @@ export function AigcInspectorPanel({
           <AppleButton
             variant="plain"
             size="sm"
-            onClick={handleGenerateDepthPreview}
+            onClick={() => void handleGenerateDepthPreview()}
             disabled={depthPreviewLoading}
           >
             {depthPreviewLoading ? (
@@ -102,31 +118,93 @@ export function AigcInspectorPanel({
           </AppleButton>
         }
       >
-        <div className="relative flex h-[148px] items-center justify-center overflow-hidden rounded-[10px] border border-[var(--separator-opaque)] bg-[#1D1D1F]">
+        <button
+          type="button"
+          aria-label="放大查看并选择白模范围"
+          onClick={() => setPlanPickerOpen(true)}
+          className={`group relative flex aspect-[4/3] w-full cursor-zoom-in items-center justify-center overflow-hidden rounded-[10px] border border-[var(--sep-hairline)] ${
+            controlMode === "canny" ? "bg-[#141820]" : "bg-[#ECEFF4]"
+          }`}
+        >
           {depthPreviewUrl ? (
             <img
               src={depthPreviewUrl}
-              alt="地块三维白模底图"
+              alt="地块白模底图"
               onError={() => setDepthPreviewUrl("")}
               className="size-full object-cover"
             />
           ) : (
-            <div className="px-4 text-center text-[11.5px] leading-[1.55] text-white/75">
-              点击「刷新」生成「{targetPlot.name}」的体块白模
+            <div className="px-4 text-center text-[11.5px] leading-[1.55] text-[var(--label-secondary)]">
+              {depthPreviewLoading ? "正在生成建筑白模…" : depthPreviewError || `暂无「${activeBaseScopeLabel}」白模`}
             </div>
           )}
-        </div>
+          {depthPreviewBldgCount !== null && (
+            <span className="absolute left-2 top-2 rounded-full bg-white/90 px-2 py-0.5 text-[10.5px] font-medium text-[var(--label-primary)] ud-tabular shadow-xs">
+              {depthPreviewBldgCount} 栋建筑
+            </span>
+          )}
+          <span className="absolute bottom-2 right-2 rounded-full bg-black/60 px-2 py-0.5 text-[10.5px] font-medium text-white opacity-0 transition-opacity group-hover:opacity-100">
+            点击放大 / 选区
+          </span>
+        </button>
 
         <SegmentedControl
+          fullWidth
           size="sm"
           ariaLabel="白模类型"
-          value={controlMode === "canny" ? "canny" : "depth"}
-          onChange={(val) => setControlMode(val as "depth" | "canny")}
+          value={controlMode}
+          onChange={setControlMode}
           options={[
-            { value: "depth", label: "三维白模" },
+            { value: "white_model", label: "三维白模" },
+            { value: "plan_white", label: "平面白模" },
             { value: "canny", label: "边界线稿" },
           ]}
         />
+
+        {controlMode !== "plan_white" && (
+          <SegmentedControl
+            fullWidth
+            size="sm"
+            ariaLabel="鸟瞰方位"
+            value={viewPreset}
+            onChange={setViewPreset}
+            options={[
+              { value: "birdseye_sw", label: "西南" },
+              { value: "birdseye_se", label: "东南" },
+              { value: "birdseye_nw", label: "西北" },
+              { value: "overview_south", label: "正南" },
+            ]}
+          />
+        )}
+
+        <div className="flex min-w-0 items-center gap-2">
+          <select
+            aria-label="白模范围"
+            className="apple-field h-8 min-w-0 flex-1 py-0 text-[12px]"
+            value={scopeValue}
+            onChange={(e) => {
+              const v = e.target.value;
+              if (v === "__all__") handleSelectAllScope();
+              else if (v === "__bbox__") setPlanPickerOpen(true);
+              else {
+                const p = availableBasePlots.find((x) => x.plotId === v);
+                if (p) handleSelectPlotScope(p.plotId, p.name);
+              }
+            }}
+          >
+            <option value="__all__">全部研究范围</option>
+            {availableBasePlots.map((p) => (
+              <option key={p.plotId} value={p.plotId}>
+                {p.name}（{p.bldgCount} 栋）
+              </option>
+            ))}
+            {baseScopeMode === "bbox" && customBbox && <option value="__bbox__">自定义框选范围</option>}
+          </select>
+          <AppleButton variant="tinted" size="sm" className="shrink-0" onClick={() => setPlanPickerOpen(true)}>
+            <Crop className="h-3.5 w-3.5" />
+            <span>平面选区</span>
+          </AppleButton>
+        </div>
 
         {generationMode !== "text_only" && (
           <label className="flex cursor-pointer select-none items-center gap-2 text-[12px] text-[var(--label-primary)]">

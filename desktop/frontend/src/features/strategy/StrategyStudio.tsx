@@ -21,30 +21,32 @@ export function StrategyStudio({ tab, stageTarget, inspectorTarget }: StudioFeat
   };
   const inspectedTurn = state.debateTurns.find((turn) => turn.id === inspectedTurnId);
   const inspector = inspectedTurn ? (
-    <InspectorSection title="引用规范条文">
-      <div className="space-y-3" aria-label="引用法条">
-        <button
-          type="button"
-          className="text-[12px] font-medium text-[var(--accent)] hover:underline"
-          onClick={() => setInspectedTurnId(null)}
-        >
-          ← 返回议题配置
-        </button>
-        <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--label-primary)]">
-          <BookOpen size={15} className="text-[var(--accent)]" aria-hidden="true" />
-          <span>{inspectedTurn.speakerTitle} · {inspectedTurn.roleLabel}</span>
+    <div className="px-3.5 pb-4">
+      <InspectorSection title="引用规范条文">
+        <div className="space-y-3" aria-label="引用法条">
+          <button
+            type="button"
+            className="text-[12px] font-medium text-[var(--accent)] hover:underline"
+            onClick={() => setInspectedTurnId(null)}
+          >
+            ← 返回议题配置
+          </button>
+          <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--label-primary)]">
+            <BookOpen size={15} className="text-[var(--accent)]" aria-hidden="true" />
+            <span>{inspectedTurn.speakerTitle} · {inspectedTurn.roleLabel}</span>
+          </div>
+          <div className="space-y-2">
+            {inspectedTurn.citations.map((citation, index) => (
+              <article className="apple-inset-group space-y-1 p-2.5 text-[12px]" key={index}>
+                <h3 className="font-medium text-[var(--label-primary)]">{citation.source}</h3>
+                <p className="text-[11px] text-[var(--label-secondary)]">{citation.clause}</p>
+                <p className="leading-[1.55] text-[var(--label-secondary)]">{citation.snippet}</p>
+              </article>
+            ))}
+          </div>
         </div>
-        <div className="space-y-2">
-          {inspectedTurn.citations.map((citation, index) => (
-            <article className="apple-inset-group space-y-1 p-2.5 text-[12px]" key={index}>
-              <h3 className="font-medium text-[var(--label-primary)]">{citation.source}</h3>
-              <p className="text-[11px] text-[var(--label-secondary)]">{citation.clause}</p>
-              <p className="leading-[1.55] text-[var(--label-secondary)]">{citation.snippet}</p>
-            </article>
-          ))}
-        </div>
-      </div>
-    </InspectorSection>
+      </InspectorSection>
+    </div>
   ) : (
     <StrategyInspector {...state} />
   );
@@ -69,7 +71,7 @@ export function StrategyStudio({ tab, stageTarget, inspectorTarget }: StudioFeat
     </div>
   );
   const tabGuideInspector = (
-    <div aria-label="流程导览">
+    <div aria-label="流程导览" className="px-3.5 pb-4">
       <InspectorSection title={tab === "vision" ? "愿景与对标" : "策略矩阵"}>
         <p className="text-[12px] leading-[1.6] text-[var(--label-secondary)]">
           {tab === "vision"

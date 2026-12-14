@@ -8,6 +8,7 @@ export function SegmentedControl<T extends string>({
   label,
   ariaLabel,
   size = "md",
+  fullWidth = false,
   options,
   value,
   onChange,
@@ -15,6 +16,7 @@ export function SegmentedControl<T extends string>({
   label?: string;
   ariaLabel?: string;
   size?: "sm" | "md";
+  fullWidth?: boolean;
   options: readonly Segment<T>[];
   value: T;
   onChange: (value: T) => void;
@@ -29,7 +31,7 @@ export function SegmentedControl<T extends string>({
     <div
       role="group"
       aria-label={label ?? ariaLabel}
-      className="inline-flex min-w-0 gap-px rounded-lg bg-[var(--surface-secondary)] p-0.5"
+      className={`${fullWidth ? "flex w-full" : "inline-flex"} min-w-0 gap-px rounded-lg bg-[var(--surface-secondary)] p-0.5`}
     >
       {normalized.map((option, index) => (
         <button
@@ -50,7 +52,7 @@ export function SegmentedControl<T extends string>({
             onChange(normalized[next].key);
             buttons.current[next]?.focus();
           }}
-          className={`whitespace-nowrap rounded-md font-medium transition-colors ${
+          className={`${fullWidth ? "flex-1 justify-center" : ""} inline-flex items-center whitespace-nowrap rounded-md font-medium transition-colors ${
             size === "sm"
               ? "min-h-[24px] px-2 text-[11.5px]"
               : "min-h-[26px] px-2.5 text-xs"

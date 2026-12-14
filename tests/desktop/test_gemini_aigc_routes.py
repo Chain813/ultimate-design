@@ -466,3 +466,42 @@ def test_stage07_08_10_12_schema_contracts() -> None:
 
     s12 = Stage12StreamRequest(chapter_id="2", target_plot_id="1", target_plot_name="农贸水产市场")
     assert s12.target_plot_id == "1" and s12.target_plot_name == "农贸水产市场"
+
+
+def test_stage15_depth_preview_duckdb_white_model_plan_and_bbox(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("UD_SESSION_TOKEN", raising=False)
+    monkeypatch.setattr("src.config.paths.get_writable_output_dir", lambda: tmp_path)
+    monkeypatch.setattr("desktop.backend.main.get_writable_output_dir", lambda: tmp_path)
+    monkeypatch.setattr("desktop.backend.routers.detail_aigc.get_writable_output_dir", lambda: tmp_path)
+
+    app = create_app()
+    with TestClient(app) as client:
+        ctx = client.get("/api/v1/aigc/stage15/plan-context").json()
+        assert ctx["total_buildings"] > 0 and ctx["plots"]
+        assert Path(ctx["file_path"]).exists()
+
+        counts = {}
+        for mode in ("white_model", "plan_white", "canny"):
+            r = client.post("/api/v1/aigc/stage15/depth-preview", json={"mode": mode, "scope": "all"})
+            assert r.status_code == 200, r.text
+            body = r.json()
+            assert body["bldg_count"] > 100
+            with Image.open(body["file_path"]) as im:
+                assert len(set(im.convert("L").resize((64, 48)).getdata())) > 5
+            counts[mode] = body["bldg_count"]
+
+        plot = ctx["plots"][0]
+        rp = client.post(
+            "/api/v1/aigc/stage15/depth-preview",
+            json={"mode": "white_model", "scope": "plot", "plot_name": plot["name"]},
+        )
+        assert rp.json()["selected_plot_name"] == plot["name"]
+        assert 0 < rp.json()["bldg_count"] < counts["white_model"]
+
+        bb = plot["bbox"]
+        rb = client.post(
+            "/api/v1/aigc/stage15/depth-preview",
+            json={"mode": "plan_white", "scope": "bbox", "bbox": bb},
+        )
+        assert rb.status_code == 200 and rb.json()["scope"] == "bbox"
+        assert rb.json()["focused_bldg_count"] > 0

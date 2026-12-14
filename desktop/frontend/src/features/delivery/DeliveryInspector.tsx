@@ -13,7 +13,7 @@ export function DeliveryInspector({
 }) {
   if (!target) return null;
   return createPortal(
-    <div aria-label={title}>
+    <div aria-label={title} className="px-3.5 pb-4">
       <InspectorSection title={title}>{children}</InspectorSection>
     </div>,
     target
