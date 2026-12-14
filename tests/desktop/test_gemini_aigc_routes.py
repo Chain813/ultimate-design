@@ -100,6 +100,10 @@ def test_system_settings_mask_and_test_image_endpoint(tmp_path: Path, monkeypatc
 
 def test_stage15_upload_reference_and_gemini_render_pipeline(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("UD_SESSION_TOKEN", raising=False)
+    from tests.desktop.test_before_after_ownership import comparison_workspace
+    from src.workflow.stage_data_bus import save_stage_output
+
+    comparison_workspace(tmp_path, monkeypatch)
     _isolate_gemini_env(monkeypatch)
     cfg_dir = tmp_path / ".ultimatedesign"
     monkeypatch.setattr(user_settings, "SETTINGS_DIR", cfg_dir)
@@ -202,10 +206,12 @@ def test_stage15_upload_reference_and_gemini_render_pipeline(tmp_path: Path, mon
         assert top_gal["image_url"].startswith("/output/aigc/")
         assert top_gal["engine_label"] == "Nano Banana 3"
 
-        # 4. Verify Stage 10 Before/After accepts the new image URL and returns both alias keys
+        # 4. Only an explicitly locked parcel can receive the generated and uploaded photos.
+        save_stage_output("04", "target_plot", {"plot_id": "P1", "name": "North"})
         ba_res = client.post(
             "/api/v1/aigc/stage10/before-after",
-            json={"before_url": up_json["image_url"], "after_url": rd_json["image_url"]},
+            json={"project_id": "changchun_default", "plot_id": "P1", "plot_name": "North",
+                  "before_url": up_json["image_url"], "after_url": rd_json["image_url"]},
         )
         assert ba_res.status_code == 200
         ba_json = ba_res.json()

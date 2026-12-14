@@ -8,6 +8,7 @@ Covers:
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager, nullcontext
 import uuid
 from io import BytesIO
 import json
@@ -18,12 +19,16 @@ from pathlib import Path
 import re
 import time
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
+
+import duckdb
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 from desktop.backend import stage15_scene as snapshots
+from desktop.backend.project_layer_settings import LayerConflict, _active_dir, _checked_file
 from desktop.backend.job_manager import JobContext, get_job_manager
 from src.engines.site_diagnostic_engine import metric, resolve_project_plot
 from src.config import ROOT_DIR
@@ -48,7 +53,7 @@ from src.engines.llm_engine import (
     is_llm_error_text,
 )
 from src.workflow.design_context import build_design_context
-from src.workflow.stage_data_bus import load_stage_output, save_stage_output
+from src.workflow.stage_data_bus import get_stage_bus, load_stage_output, save_stage_output
 from src.workflow.stage_keys import SK
 
 if TYPE_CHECKING:
@@ -219,6 +224,8 @@ class Stage10StreamRequest(BaseModel):
 
 
 class BeforeAfterUpdateRequest(BaseModel):
+    project_id: str
+    plot_id: str | StrictInt
     plot_name: str | None = None
     before_url: str | None = None
     after_url: str | None = None
@@ -314,8 +321,10 @@ class Stage15RenderRequest(BaseModel):
 # Stage 10: 重点地段深化与改造前后对比
 # ═══════════════════════════════════════════════════════════════════
 
-def _build_stage10_profile_payload(plot_name: str | None = None) -> dict[str, Any]:
-    tp, candidates = resolve_project_plot(plot_name)
+def _build_stage10_profile_payload(plot_name: str | None = None, project_id: str | None = None,
+                                   plot_id: str | None = None) -> dict[str, Any]:
+    before_after = get_stage10_before_after(plot_name, project_id, plot_id)
+    tp, candidates = resolve_project_plot(plot_name, plot_id)
     p_name = tp["name"]
     radar_metrics = []
     for label, key, scale in (
@@ -336,10 +345,10 @@ def _build_stage10_profile_payload(plot_name: str | None = None) -> dict[str, An
         load_stage_output("10", f"{key}_{p_name}", "")
         for key in (SK.PLOT_DESIGN, SK.PLOT_METRICS, SK.PLOT_PERSONAS, SK.SPECIALIZED_STUDY)
     )
-    before_after = _build_before_after_payload(p_name, tp)
 
     return {
         "status": "ok",
+        "project_id": get_active_project_id(),
         "target_plot": tp,
         "candidate_plots": candidates,
         "radar_metrics": radar_metrics,
@@ -354,9 +363,10 @@ def _build_stage10_profile_payload(plot_name: str | None = None) -> dict[str, An
 
 @router.get("/stage10/profile")
 @router.get("/stage10/plot-profile")
-def get_stage10_profile(plot_name: str | None = None) -> dict[str, Any]:
+def get_stage10_profile(plot_name: str | None = None, project_id: str | None = None,
+                        plot_id: str | None = None) -> dict[str, Any]:
     """Return locked target plot radar metrics, statutory redlines, and Stage 10 detailed design outputs."""
-    return _build_stage10_profile_payload(plot_name=plot_name)
+    return _build_stage10_profile_payload(plot_name, project_id, plot_id)
 
 
 @router.post("/stage10/generate/stream")
@@ -433,35 +443,117 @@ def post_stage10_generate_stream(req: Stage10StreamRequest):
     return StreamingResponse(_event_gen(), media_type="text/event-stream")
 
 
-def _build_before_after_payload(
-    plot_name: str | None = None,
-    tp: dict[str, Any] | None = None,
-    overrides: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    if tp is None:
-        tp, _ = resolve_project_plot(plot_name)
-    name = tp["name"]
-    saved = load_stage_output("10", f"{SK.BEFORE_AFTER}_{name}", None)
-    if not saved:
-        saved = load_stage_output("10", SK.BEFORE_AFTER, {})
-    if not isinstance(saved, dict) or saved.get("plot_name") != name or saved.get("origin") != "project":
-        saved = {}
-    src = overrides or {}
-    result = {"status": "ok", "plot_name": name, "origin": "project", "deltas": {}}
+@contextmanager
+def _comparison_workspace(project_id: str, plot_id: str | int, plot_name: str | None):
+    """Validate the live registry, then use only the existing workspace and parcel.
+
+    Never run a fused-table rebuild or fallback to an in-memory project on a comparison write.
+    """
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+    parcel = str(plot_id).strip() if plot_id is not None else ""
+    if not parcel or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", project_id):
+        raise HTTPException(409, "请先在当前工程锁定目标地块。")
+    engine = get_spatial_engine_v2()
+    try:
+        with engine._lock:
+            _active_dir(engine, project_id)
+            lock = engine._get_project_lock(project_id)
+        with lock, engine._lock:
+            folder = _active_dir(engine, project_id)
+            db = _checked_file(folder / "workspace.duckdb")
+            _checked_file(folder / "workspace.duckdb.wal")
+            if not db.is_file():
+                raise HTTPException(409, "当前工程尚未初始化，请重新载入。")
+            live = engine._connections.get(project_id)
+            with (nullcontext(live) if live is not None else duckdb.connect(str(db))) as conn:
+                backing = conn.execute(
+                    "SELECT path FROM duckdb_databases() WHERE database_name=current_database()"
+                ).fetchone()
+                if not backing or not backing[0] or Path(backing[0]).resolve() != db:
+                    raise HTTPException(409, "无法确认当前工程的持久存储。")
+                matches = conn.execute(
+                    "SELECT name FROM plots WHERE CAST(plot_id AS VARCHAR)=?", [parcel]
+                ).fetchall()
+                name = str(matches[0][0] or "").strip() if len(matches) == 1 else ""
+                if not name or (plot_name is not None and plot_name.strip() != name):
+                    raise HTTPException(409, "目标地块已变化，请重新锁定。")
+                if conn.execute("SELECT COUNT(*) FROM plots WHERE trim(name)=?", [name]).fetchone()[0] != 1:
+                    raise HTTPException(409, "当前工程有同名地块，请核对名称并重新锁定。")
+                yield conn, {"project_id": project_id, "plot_id": parcel, "plot_name": name}
+    except LayerConflict:
+        raise HTTPException(409, "工程已切换，请重新确认目标地块。") from None
+    except (OSError, ValueError, TypeError, KeyError, duckdb.Error):
+        raise HTTPException(503, "无法核对当前工程的对比图，请重新载入。") from None
+
+
+def _comparison_lock(conn, owner: dict[str, str]) -> dict:
+    if owner["project_id"] == DEFAULT_PROJECT_ID:
+        # load_stage_output can infer a top candidate in the demo; never use that as a lock.
+        lock = get_stage_bus().get("04_target_plot")
+    else:
+        row = conn.execute("SELECT payload_json FROM stage_bus WHERE stage_code='04' AND key='target_plot'").fetchone()
+        lock = json.loads(row[0]) if row else None
+    if (not isinstance(lock, dict) or lock.get("plot_id") is None
+            or str(lock["plot_id"]).strip() != owner["plot_id"] or lock.get("name") != owner["plot_name"]):
+        raise HTTPException(409, "目标地块未锁定或锁定已变化，请重新确认后再送至卷帘。")
+    return lock
+
+
+def _comparison_file(media_id: str) -> bool:
+    if not isinstance(media_id, str) or not re.fullmatch(
+        r"(?:uploads/ref_[0-9]+_)?[\w-]+\.(?:png|jpe?g|webp)", media_id, re.IGNORECASE
+    ):
+        return False
+    root, _ = _aigc_folder()
+    try:
+        return _checked_file(root / media_id).is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _comparison_media_id(url: str) -> str:
+    _, prefix = _aigc_folder()
+    # Only this project's mounted gallery and uploads, never raw/absolute user paths.
+    raw = url.split("?", 1)[0].split("#", 1)[0]
+    if raw.startswith(prefix + "/") and not re.search(r"%(?:2f|5c)", raw, re.IGNORECASE):
+        media_id = unquote(raw[len(prefix) + 1:])
+        if _comparison_file(media_id):
+            return media_id
+    raise HTTPException(422, "图片不存在或不属于当前工程，请从当前工程图库或参考图中选择。")
+
+
+def _comparison_record(conn, owner: dict[str, str]) -> dict[str, Any]:
+    # The legacy name-only and generic records are intentionally left untouched and unbound.
+    row = conn.execute(
+        "SELECT payload_json FROM stage_bus WHERE stage_code='10' AND key=?",
+        ["comparison_v2:" + owner["plot_id"]],
+    ).fetchone()
+    if not row:
+        return {}
+    data = json.loads(row[0])
+    if not isinstance(data, dict) or data.get("version") != 2 or any(data.get(k) != v for k, v in owner.items()):
+        return {}
+    return data
+
+
+def _comparison_view(owner: dict, record: dict) -> dict[str, Any]:
+    result = {"status": "ok", **owner, "origin": "project" if record else "unbound", "deltas": {}}
+    _, prefix = _aigc_folder()
     for kind, label in (("before", "现状图"), ("after", "方案图")):
-        url = src.get(f"{kind}_url") or src.get(f"{kind}_image_url") or saved.get(f"{kind}_url")
+        media_id = record.get(f"{kind}_id")
+        url = f"{prefix}/{media_id}" if _comparison_file(media_id) else None
         result[f"{kind}_url"] = result[f"{kind}_image_url"] = url
         result[f"{kind}_label"] = ("工程" if url else "待提供") + label
+        result[f"{kind}_source"] = record.get(f"{kind}_source", "project") if url else None
         result[f"{kind}_metrics"] = {}
     for key, prefix in (("gvi_pct", "gvi"), ("far", "far"), ("vitality_score", "vitality"),
                         ("pedestrian_width_m", "pedestrian_width")):
         for kind in ("before", "after"):
             field = f"{kind}_metrics"
             param = f"{prefix}_{kind}" + ("_m" if key.endswith("_m") else "")
-            n = metric(src.get(param), (saved.get(field) or {}).get(key))
-            if n is None and key == "gvi_pct" and kind == "before":
-                n = tp.get("gvi_mean")
-            if n is not None:
+            n = metric(record.get(param))
+            if result[f"{kind}_url"] and n is not None:
                 result[field][key] = n
         if key in result["before_metrics"] and key in result["after_metrics"]:
             result["deltas"][prefix + "_delta"] = round(result["after_metrics"][key] - result["before_metrics"][key], 2)
@@ -469,19 +561,56 @@ def _build_before_after_payload(
 
 
 @router.get("/stage10/before-after")
-def get_stage10_before_after(plot_name: str | None = None) -> dict[str, Any]:
-    """Return Stage 10 Before/After comparison image URLs and quantitative delta metrics."""
-    return _build_before_after_payload(plot_name)
+def get_stage10_before_after(plot_name: str | None = None, project_id: str | None = None,
+                             plot_id: str | None = None) -> dict[str, Any]:
+    """Legacy lookups by name alone cannot prove which comparison they belong to."""
+    if not project_id or plot_id is None or not str(plot_id).strip():
+        return _comparison_view({"project_id": None, "plot_id": None, "plot_name": plot_name}, {})
+    with _comparison_workspace(project_id, plot_id, plot_name) as (conn, owner):
+        return _comparison_view(owner, _comparison_record(conn, owner))
+
+
+def _save_comparison(conn, owner: dict[str, str], req: BeforeAfterUpdateRequest,
+                     source: str = "project") -> dict[str, Any]:
+    _comparison_lock(conn, owner)
+    saved = _comparison_record(conn, owner)
+    record = {"version": 2, **owner}
+    for kind in ("before", "after"):
+        urls = (getattr(req, f"{kind}_url"), getattr(req, f"{kind}_image_url"))
+        ids = {_comparison_media_id(url) for url in urls if url is not None}
+        if len(ids) > 1:
+            raise HTTPException(422, "同一对比位置不能指定两张图片。")
+        previous = saved.get(f"{kind}_id")
+        if ids:
+            record[f"{kind}_id"] = ids.pop()
+            record[f"{kind}_source"] = source
+        elif _comparison_file(previous):
+            record[f"{kind}_id"] = previous
+        if previous and previous == record.get(f"{kind}_id"):
+            record[f"{kind}_source"] = saved.get(f"{kind}_source", "project")
+    for key in ("gvi_before", "gvi_after", "pedestrian_width_before_m", "pedestrian_width_after_m",
+                "far_before", "far_after", "vitality_before", "vitality_after"):
+        # Metrics describe a specific image, not every later proposal at this plot.
+        slot = "before_id" if "_before" in key else "after_id"
+        same_image = record.get(slot) and record[slot] == saved.get(slot)
+        value = metric(getattr(req, key), saved.get(key) if same_image else None)
+        if value is not None:
+            record[key] = value
+    _comparison_lock(conn, owner)
+    conn.execute(
+        "INSERT OR REPLACE INTO stage_bus (stage_code, key, payload_json, updated_at) VALUES ('10', ?, ?, ?)",
+        ["comparison_v2:" + owner["plot_id"], json.dumps(record, ensure_ascii=False, allow_nan=False), time.time()],
+    )
+    confirmed = _comparison_record(conn, owner)
+    if confirmed != record:
+        raise HTTPException(409, "工程或对比图已变化，请重新载入。")
+    return _comparison_view(owner, confirmed)
 
 
 @router.post("/stage10/before-after")
 def post_stage10_before_after(req: BeforeAfterUpdateRequest) -> dict[str, Any]:
-    """Update Stage 10 Before/After comparison configuration and recompute delta metrics."""
-    raw = {k: v for k, v in req.model_dump().items() if v is not None}
-    payload = _build_before_after_payload(plot_name=req.plot_name, overrides=raw)
-    save_stage_output("10", f"{SK.BEFORE_AFTER}_{payload['plot_name']}", payload)
-    save_stage_output("10", SK.BEFORE_AFTER, payload)
-    return payload
+    with _comparison_workspace(req.project_id, req.plot_id, req.plot_name) as (conn, owner):
+        return _save_comparison(conn, owner, req)
 
 
 # ═══════════════════════════════════════════════════════════════════

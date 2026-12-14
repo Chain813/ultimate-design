@@ -46,7 +46,7 @@ const find = (el, predicate) => {
 const {BeforeAfterSwipe} = load("BeforeAfterSwipe.tsx");
 
 async function fixture(t) {
-  const ctx = {calls:[], target:{plot_id:"A", name:"Parcel A"}, before:"/a.png", after:"/b.png"};
+  const ctx = {calls:[], target:{plot_id:"A", name:"Parcel A"}, before:"/output/aigc/one/a.png", after:"/output/aigc/one/b.png"};
   ctx.store = {activeProjectId:"one",projects:[{id:"one",name:"First project"},{id:"two",name:"Next project"}],
     lockedTargetPlot:ctx.target, fusedPlots:[ctx.target]};
   const useStudioStore = selector => selector ? selector(ctx.store) : ctx.store;
@@ -60,15 +60,24 @@ async function fixture(t) {
     "../../services/apiClient": {
       buildApiUrl:s=>s, appendCacheBust:s=>s,
       apiPost:async (url,b) => {
+        if(url.endsWith("/stage10/before-after")) {
+          ctx.sent=b; ctx.saves=(ctx.saves || 0)+1;
+          const receipt={status:"ok",origin:"project",project_id:ctx.store.activeProjectId,plot_id:ctx.target.plot_id,
+            plot_name:ctx.target.name,before_image_url:b.before_url,after_image_url:b.after_url, ...ctx.reply};
+          if(ctx.wait) await new Promise(r=>{ctx.finish=r;});
+          return receipt;
+        }
         ctx.calls.push(url);
         assert.ok(url.endsWith("/depth-preview"));
         return {...b, plot_name:b.target_plot_name, file_path:"mock.png",preview_url:"mock.png"};
       },
-      apiGet:async url => {
+      apiGet:async (url,params) => {
         if (!url.includes("/stage10/profile")) return {};
-        const payload = {target_plot:{...ctx.target},before_after:{
+        ctx.query=params;
+        const payload = {project_id:ctx.store.activeProjectId,target_plot:{...ctx.target},before_after:{
+          status:"ok",project_id:ctx.store.activeProjectId,plot_id:ctx.target.plot_id,
           plot_name:ctx.target.name,origin:"project",before_image_url:ctx.before, after_image_url:ctx.after,
-          before_metrics:{gvi_pct:10},after_metrics:{gvi_pct:14},deltas:{gvi_delta:4},
+          before_metrics:{gvi_pct:10},after_metrics:{gvi_pct:14},deltas:{gvi_delta:4}, ...ctx.profileReply,
         }};
         if(ctx.hold) await new Promise(done=>{ctx.release=done;});
         return payload;
@@ -178,7 +187,7 @@ test("Replacing one image or switching owner clears manual confirmation and reje
   await c.ready();
   await c.click("compare-confirm");
   await c.click("compare-plus");
-  c.after="/new.png"; c.store.settingsOpen=true;
+  c.after="/output/aigc/one/new.png"; c.store.settingsOpen=true;
   await c.render();
   assert.ok(c.img(c.after));
   assert.equal(c.el("compare-divider"),undefined);
@@ -188,11 +197,11 @@ test("Replacing one image or switching owner clears manual confirmation and reje
   await c.render();
   assert.ok(!c.img(c.before));
   assert.equal(c.el("compare-divider"),undefined);
-  c.hold=false; c.store.activeProjectId="two"; c.before="/different.png"; c.after="";
+  c.hold=false; c.store.activeProjectId="two"; c.before="/output/aigc/two/different.png"; c.after="";
   await c.render();
   await act(()=>c.release());
-  assert.ok(c.img("/different.png"));
-  assert.ok(!c.img("/new.png"));
+  assert.ok(c.img("/output/aigc/two/different.png"));
+  assert.ok(!c.img("/output/aigc/one/new.png"));
   assert.match(c.text(),/Next project/);
   assert.match(c.text(),/待提供方案图/);
 });
@@ -255,4 +264,157 @@ test("Canceled pointers are inert; split never changes either picture's pan",asy
   assert.notEqual(c.img(c.before).style.transform,"translate(0px, 0px) scale(1.5)");
   await c.key("compare-viewport","0");
   assert.equal(c.img(c.before).style.transform,"translate(0px, 0px) scale(1)");
+});
+
+const item={id:"route-one",imageUrl:"/output/aigc/one/aigc_42_old.png",rawImageUrl:"/output/aigc/one/aigc_42_old.png",outputPath:"dummy"};
+test("A delayed parcel A write never paints B or reports success in another project", async t=>{
+  const c=await fixture(t);
+  await act(()=>c.state.setUploadedRefs([{url:"/output/aigc/one/uploads/ref_1_first.png?qa=local-preview",path:"ref.png"}]));
+  c.wait=true;
+  let save;
+  await act(()=>{save=c.state.handleApplyToBeforeAfter(item);});
+  c.store.activeProjectId="two"; c.target={plot_id:"B",name:"Parcel B"};
+  c.store.lockedTargetPlot=c.target;c.store.fusedPlots=[c.target];
+  c.before="/output/aigc/two/before.png";c.after="/output/aigc/two/new.png";
+  await c.render();
+  await act(async()=>{c.finish();await save;});
+  assert.equal(c.state.beforeImageUrl,c.before);
+  assert.equal(c.state.afterImageUrl,c.after);
+  assert.notEqual(c.state.aigcFeedbackTone,"success");
+});
+test("Same-name ID replacement clears old pair immediately and refetches by ID",async t=>{
+  const c=await fixture(t);
+  const old=c.before;
+  c.target={plot_id:"C",name:c.target.name};
+  c.store.lockedTargetPlot=c.target; c.store.fusedPlots=[c.target];
+  c.before="/output/aigc/one/c.png"; c.after="";
+  await c.render();
+  assert.ok(!c.img(old));
+  assert.equal(c.state.beforeImageUrl,c.before);
+});
+
+test("No inferred first parcel or stale project media can be saved",async t=>{
+  const c=await fixture(t);
+  c.store.lockedTargetPlot=null;
+  await c.render();
+  assert.equal(c.state.beforeImageUrl,"");
+  await act(()=>c.state.handleApplyToBeforeAfter(item));
+  assert.equal(c.state.aigcFeedbackTone,"error");
+  c.store.lockedTargetPlot=c.target;
+  await c.render();
+  await act(()=>c.state.handleApplyToBeforeAfter({...item,rawImageUrl:"/output/aigc/two/other.png"}));
+  assert.equal(c.saves,undefined);
+});
+
+test("ID zero survives GET and POST; strip preview tokens and trust only the readback pair",async t=>{
+  const c=await fixture(t);
+  c.target={plot_id:0,name:"Parcel Zero"};c.store.lockedTargetPlot=c.target;c.store.fusedPlots=[c.target];
+  await c.render();
+  const owner={project_id:"one",plot_id:"0",plot_name:"Parcel Zero"};
+  assert.deepEqual(c.query,owner);
+  const before="/output/aigc/one/uploads/ref_1_现状.png";
+  await act(()=>c.state.setUploadedRefs([{url:before+"?token=temporary",path:"ref.png"}]));
+  await act(()=>c.state.handleApplyToBeforeAfter({...item,rawImageUrl:item.rawImageUrl+"?cache=5"}));
+  assert.deepEqual(c.sent,{...owner,before_url:before,after_url:item.rawImageUrl});
+  assert.equal(c.state.aigcFeedbackTone,"success");
+  assert.equal(c.state.beforeImageUrl,before);
+  assert.equal(c.state.afterImageUrl,item.rawImageUrl);
+  assert.deepEqual(c.state.beforeAfterDeltas,[]);
+  await act(()=>c.state.setUploadedRefs([]));
+  c.reply={before_image_url:"/output/aigc/one/other.png"};
+  await act(()=>c.state.handleApplyToBeforeAfter(item));
+  assert.equal(c.state.beforeImageUrl,c.reply.before_image_url);
+  c.store.lockedTargetPlot=null;
+  await c.render();
+  assert.notEqual(c.state.aigcFeedbackTone,"success");
+});
+
+test("Reject wrong-owner and unbound readbacks, including an older same-owner profile",async t=>{
+  const c=await fixture(t);
+  c.hold=true; c.store.settingsOpen=true;
+  await c.render();
+  await act(()=>c.state.handleApplyToBeforeAfter(item));
+  await act(()=>c.release());
+  assert.equal(c.state.afterImageUrl,item.rawImageUrl);
+  c.hold=false;
+  for(const bad of [{project_id:"two"},{plot_id:"B"},{origin:"unbound"},{plot_id:null},
+      {after_image_url:"/output/aigc/two/x.png"},{before_image_url:"https://example.invalid/x.png"}]){
+    c.profileReply=bad;
+    c.store.settingsOpen=!c.store.settingsOpen;
+    await c.render();
+    assert.equal(c.state.afterImageUrl,"");
+    assert.deepEqual(c.state.beforeAfterDeltas,[]);
+    c.reply=bad;
+    await act(()=>c.state.handleApplyToBeforeAfter(item));
+    assert.equal(c.state.aigcFeedbackTone,"error");
+    assert.equal(c.state.afterImageUrl,"");
+  }
+});
+
+test("A missing source never displays an earlier pair's metrics or delta", async t=>{
+  const c=await fixture(t);
+  assert.match(c.text(),/4\.0 个百分点/);
+  c.before=""; c.store.settingsOpen=true;
+  await c.render();
+  assert.deepEqual(c.state.beforeAfterDeltas,[]);
+  assert.doesNotMatch(c.text(),/4\.0 个百分点/);
+  c.before="/output/aigc/one/a.png";c.after="";c.store.settingsOpen=false;
+  await c.render();
+  assert.deepEqual(c.state.beforeAfterDeltas,[]);
+});
+
+test("Real Nano handoff: ignore late project/parcel receipts; show only verified same-owner success",async t=>{
+  const store={activeProjectId:"one",lockedTargetPlot:{plot_id:"A",name:"North"}};
+  const useStudioStore=()=>store;
+  useStudioStore.getState=()=>store;
+  const turn={id:"old1",kind:"image",model:"mock",mode:"generate",prompt:"existing",
+    image_url:"/output/nano_banana/outputs/old1.png",image_path:"old1.png"};
+  let tree,finish,sent;
+  const {NanoBananaStudio}=load("../nanoBanana/NanoBananaStudio.tsx",{
+    "../../store/useStudioStore":{useStudioStore},"../studioFeature":{},"./MaskInpaintModal":{},
+    "./NanoBananaInspector":{},"./SvgPreviewModal":{},"./ImageLightbox":{},"./mediaActions":{},
+    "../../services/apiClient":{
+      buildApiUrl:v=>v,apiGet:async url=>url.endsWith("/sessions")
+        ? {sessions:[{id:"session1",title:"offline",turns:[turn]}]} : {image_models:[]},
+      apiPost:async(url,b)=>{
+        assert.ok(url.endsWith("/send-to-stage10"));
+        const pair={...b,status:"ok",origin:"project",after_image_url:"/output/aigc/"+b.project_id+"/result.png"};
+        sent=b;
+        return await new Promise(resolve=>{finish=(change={})=>resolve({
+          status:"ok",slot:"after",image_url:pair.after_image_url,before_after:{...pair,...change},
+        });});
+      },
+    },
+  });
+  const root=createRoot({nodeType:1,tagName:"DIV",nodeName:"DIV",ownerDocument:doc,addEventListener(){}});
+  window.setTimeout=()=>1;
+  function Probe(){tree=NanoBananaStudio({tab:"image",inspectorTarget:{}}).props.stage;return null;}
+  const render=()=>act(()=>root.render(React.createElement(Probe)));
+  const button=()=>find(tree,n=>n.type==="button" && n.props.title?.startsWith("送至卷帘"));
+  const text=n=>Array.isArray(n)?n.map(text).join(""):n?.props?text(n.props.children):String(n??"");
+  t.after(async()=>{await act(()=>root.unmount());delete window.setTimeout;});
+  await render();
+  await act(()=>button().onClick());
+  store.activeProjectId="two";store.lockedTargetPlot={plot_id:"B",name:"South"};
+  await render();
+  await act(()=>finish());
+  assert.doesNotMatch(text(tree),/已送入/);
+  await act(()=>button().onClick());
+  store.lockedTargetPlot={plot_id:0,name:"South"};
+  await render();
+  await act(()=>finish());
+  assert.doesNotMatch(text(tree),/已送入/);
+  assert.match(text(tree),/历史图未绑定工程/);
+  await act(()=>button().onClick());
+  assert.equal(sent.plot_id,"0");
+  assert.equal(sent.turn_id,turn.id);
+  assert.equal(sent.allow_legacy_import,true);
+  await act(()=>finish({project_id:"one"}));
+  assert.doesNotMatch(text(tree),/已送入/);
+  await act(()=>button().onClick());
+  await act(()=>finish());
+  assert.match(text(tree),/已送入「South」卷帘对比/);
+  store.lockedTargetPlot={plot_id:"C",name:"South"};
+  await render();
+  assert.doesNotMatch(text(tree),/已送入/);
 });

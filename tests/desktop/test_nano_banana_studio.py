@@ -642,8 +642,10 @@ def test_nano_banana_router_end_to_end_sessions_image_video_handoff_and_guards(t
         assert len(cur_sess["turns"]) == 2
 
         # 10. Handoff to the explicitly locked Stage 10 plot, never the top candidate.
+        from tests.desktop.test_before_after_ownership import comparison_workspace
         from src.workflow.stage_data_bus import save_stage_output
 
+        comparison_workspace(tmp_path, monkeypatch)
         save_stage_output("04", "target_plot", {"plot_id": "P1", "name": "North"})
         handoff = client.post(
             "/api/v1/nano-banana/send-to-stage10",
@@ -653,6 +655,8 @@ def test_nano_banana_router_end_to_end_sessions_image_video_handoff_and_guards(t
         )
         assert handoff.status_code == 200
         assert handoff.json()["before_after"]["after_url"].startswith("/output/aigc/nb_handoff_")
+        assert img_turn["project_id"] == "changchun_default"
+        assert handoff.json()["before_after"]["after_source"] == "studio"
 
         # 11. Delete session cleanly
         assert client.delete(f"/api/v1/nano-banana/sessions/{sid}", headers=auth).status_code == 200
@@ -841,56 +845,100 @@ def _offline_studio(tmp_path: Path, monkeypatch) -> TestClient:
 
 
 def test_studio_handoff_replaces_scoped_image_and_rejects_stale_locks(tmp_path: Path, monkeypatch) -> None:
-    from src.core.runtime_adapter import set_active_project_id, set_state
-    from src.core import spatial_engine_v2
+    from src.core.runtime_adapter import set_state
     from src.workflow.stage_data_bus import save_stage_output
+    from tests.desktop.test_before_after_ownership import comparison_workspace
 
     compare = "/api/v1/aigc/stage10/before-after"
     send = "/api/v1/nano-banana/send-to-stage10"
     plot = {"plot_id": "P1", "name": "North"}
     with _offline_studio(tmp_path, monkeypatch) as client:
-        engine = spatial_engine_v2.get_spatial_engine_v2()
-        assert isinstance(engine, SimpleNamespace)
+        engine = comparison_workspace(tmp_path, monkeypatch)
         for project in ("qa_east", "qa_west"):
-            set_active_project_id(project, clear_cache=False)
+            engine.switch(project)
             save_stage_output("04", "target_plot", plot)
+            gallery = tmp_path / "aigc" / project
+            (gallery / "uploads").mkdir(parents=True)
+            (gallery / "uploads" / "ref_1_before.png").write_bytes(_png_bytes())
+            (gallery / "A.png").write_bytes(_png_bytes())
+            owner = {"project_id": project, "plot_id": "P1", "plot_name": "North"}
             # This is the same route used by Stage 15's comparison handoff.
             assert client.post(compare, json={
-                "plot_name": "North", "before_url": "/output/before.png",
-                "after_url": f"/output/{project}/A.png", "far_before": 1.2,
+                **owner, "before_url": f"/output/aigc/{project}/uploads/ref_1_before.png",
+                "after_url": f"/output/aigc/{project}/A.png", "far_before": 1.2,
             }).status_code == 200
-            saved = client.get(compare, params={"plot_name": "North"}).json()
-            assert saved["after_url"] == f"/output/{project}/A.png"
-        src = tmp_path / "nano_banana" / "outputs" / "B.png"
-        src.write_bytes(_png_bytes())
-        args = dict(project_id="qa_west", plot_id="P1", plot_name="North", image_path=str(src), slot="after")
+            saved = client.get(compare, params=owner).json()
+            assert saved["after_url"] == f"/output/aigc/{project}/A.png"
+        from desktop.backend.routers.nano_banana import _ensure_session_and_append_turn
+
+        def journal(name, **fields):
+            file = tmp_path / "nano_banana" / "outputs" / (name + ".png")
+            file.write_bytes(_png_bytes())
+            _ensure_session_and_append_turn("test_session", {
+                "id": name, "kind": "image", "image_path": str(file), **fields,
+            }, default_title="offline")
+            return file
+
+        src = journal("legacy")
+        args = dict(project_id="qa_west", plot_id="P1", plot_name="North", image_path=str(src), slot="after",
+                    turn_id="legacy", allow_legacy_import=True)
+        foreign = journal("foreign", project_id="qa_east")
+        pending = journal("pending", project_id="qa_west", status="pending")
+        unknown = src.with_name("unknown.png")
+        unknown.write_bytes(_png_bytes())
+        # Reject before copying anything, including a valid file from a different gallery.
+        for bad in ({"image_path": str(foreign), "turn_id": "foreign"},
+                    {"image_path": str(pending), "turn_id": "pending"},
+                    {"image_path": str(unknown), "turn_id": "unknown"},
+                    {"image_path": str(tmp_path / "aigc" / "qa_east" / "A.png")},
+                    {"turn_id": "different"}, {"turn_id": None}, {"allow_legacy_import": False}):
+            assert client.post(send, json={**args, **bad}).status_code in (409, 422)
+        assert not list((tmp_path / "aigc").rglob("nb_handoff_*"))
         handoff = client.post(send, json=args)
         assert handoff.status_code == 200, handoff.text
         url = handoff.json()["image_url"]
         # Rehydrate from the project store, not the response or an in-memory copy.
         set_state("stage_bus", engine.load_stage_bus_flat("qa_west"))
-        updated = client.get(compare, params={"plot_name": "North"}).json()
+        updated = client.get(compare, params=owner).json()
         assert updated["after_url"] == url, "stale scoped image after Nano handoff"
-        assert updated["before_url"] == "/output/before.png" and updated["before_metrics"]["far"] == 1.2
+        assert updated["before_url"] == "/output/aigc/qa_west/uploads/ref_1_before.png"
+        assert updated["before_metrics"]["far"] == 1.2
         assert url.startswith("/output/aigc/qa_west/nb_handoff_") and "?" not in url
         assert client.get(url).content == src.read_bytes()
-        assert client.get(compare, params={"plot_name": "South"}).json()["after_url"] is None
+        assert updated["after_source"] == "studio_legacy"
+        modern = journal("modern", project_id="qa_west")
+        journal_path = tmp_path / "nano_banana" / "sessions.json"
+        original_journal = journal_path.read_bytes()
+        before = client.post(send, json={
+            **args, "turn_id": "modern", "image_path": str(modern), "slot": "before", "allow_legacy_import": False,
+        })
+        assert before.status_code == 200, before.text
+        updated = before.json()["before_after"]
+        assert updated["before_source"] == "studio" and updated["after_source"] == "studio_legacy"
+        assert updated["before_metrics"] == {} and updated["after_url"] == url
+        assert client.get(updated["before_url"]).content == modern.read_bytes()
+        assert journal_path.read_bytes() == original_journal
+        south = {**owner, "plot_id": "P2", "plot_name": "South"}
+        assert client.get(compare, params=south).json()["after_url"] is None
         files = set((tmp_path / "aigc").rglob("*.png"))
         for invalid in ({"project_id": "qa_east"}, {"plot_id": "P2"}, {"plot_name": "South"}, {"plot_id": ""}):
             assert client.post(send, json={**args, **invalid}).status_code == 409
         assert client.post(send, json={"image_path": str(src)}).status_code == 409
         plots = engine.build_fused_plots_table("qa_west")
         plots.append({"plot_id": "P3", "name": "North"})
+        engine.sync("qa_west")
         assert client.post(send, json=args).status_code == 409
         plots.pop()
+        engine.sync("qa_west")
         for lock in ({"plot_id": "P2", "name": "South"}, None):
             save_stage_output("04", "target_plot", lock)
             assert client.post(send, json=args).status_code == 409
         assert set((tmp_path / "aigc").rglob("*.png")) == files
-        assert client.get(compare, params={"plot_name": "North"}).json() == updated
-        set_active_project_id("qa_east", clear_cache=False)
+        assert client.get(compare, params=owner).json() == updated
+        engine.switch("qa_east")
         set_state("stage_bus", engine.load_stage_bus_flat("qa_east"))
-        assert client.get(compare, params={"plot_name": "North"}).json()["after_url"] == "/output/qa_east/A.png"
+        east = {**owner, "project_id": "qa_east"}
+        assert client.get(compare, params=east).json()["after_url"] == "/output/aigc/qa_east/A.png"
 
 
 def test_studio_requires_images_before_queueing(tmp_path: Path, monkeypatch) -> None:

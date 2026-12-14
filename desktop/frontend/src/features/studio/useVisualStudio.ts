@@ -173,6 +173,39 @@ function buildBeforeAfterDeltasFromPayload(res: any): BeforeAfterMetric[] | null
   return null;
 }
 
+const comparisonSuccess = "已同步至改造前后卷帘对比。";
+
+// Only the explicit lock can own a saved pair. useTargetPlot may return a candidate.
+function comparisonTarget(project: string, plot?: {plot_id?: string | number | null; name?: string} | null) {
+  const plot_id = String(plot?.plot_id ?? "").trim();
+  const plot_name = plot?.name?.trim();
+  return project && plot_id && plot_name ? {project_id:project, plot_id, plot_name} : null;
+}
+
+function comparisonMedia(raw: string, projectId: string) {
+  // buildApiUrl adds a short-lived token to local preview URLs. Never persist it.
+  const base = buildApiUrl("/");
+  const path = (raw.startsWith(base) ? "/" + raw.slice(base.length) : raw).split(/[?#]/, 1)[0];
+  const prefix = "/output/aigc/" + (projectId === "changchun_default" ? "" : projectId + "/");
+  if (!path.startsWith(prefix)) throw new Error("图片不属于当前工程。");
+  const id = decodeURIComponent(path.slice(prefix.length));
+  if (!/^(?:uploads\/ref_[0-9]+_)?[\p{L}\p{N}_-]+\.(?:png|jpe?g|webp)$/iu.test(id))
+    throw new Error("请使用当前工程的有效图片。");
+  return prefix + id;
+}
+
+function readComparison(res: any, owner: NonNullable<ReturnType<typeof comparisonTarget>>) {
+  if (res?.status !== "ok" || res.origin !== "project" || res.project_id !== owner.project_id ||
+      String(res.plot_id ?? "") !== owner.plot_id || res.plot_name !== owner.plot_name) return null;
+  const url = (raw?: string) => raw ? buildApiUrl(comparisonMedia(raw, owner.project_id), true) : "";
+  return {
+    owner: JSON.stringify(owner),
+    beforeImageUrl: url(res.before_image_url),
+    afterImageUrl: url(res.after_image_url),
+    beforeAfterDeltas: res.before_image_url && res.after_image_url ? buildBeforeAfterDeltasFromPayload(res) ?? [] : [],
+  };
+}
+
 export interface InsufficientBalanceAlert {
   message: string;
   requiredYuan?: string;
@@ -195,7 +228,7 @@ function parseBalanceFromText(text?: string | null): string | undefined {
 
 export function useVisualStudio(whiteEnabled = true) {
   const {
-    activeProjectId, mvtRevision, showOsmContext,
+    activeProjectId, mvtRevision, showOsmContext, lockedTargetPlot,
     fusedPlots,
     settingsOpen,
     navigateToStage,
@@ -220,9 +253,23 @@ export function useVisualStudio(whiteEnabled = true) {
 
   // Before / After Swipe Comparator state
   const [swipePercent, setSwipePercent] = useState(52);
-  const [beforeImageUrl, setBeforeImageUrl] = useState<string>("");
-  const [afterImageUrl, setAfterImageUrl] = useState<string>("");
-  const [beforeAfterDeltas, setBeforeAfterDeltas] = useState<BeforeAfterMetric[]>([]);
+  const comparison = useMemo(() => {
+    const lock = comparisonTarget(activeProjectId, lockedTargetPlot);
+    if (!lock || JSON.stringify(lock) !== JSON.stringify(comparisonTarget(activeProjectId, targetPlot)) ||
+        fusedPlots.some(p => p.name === lock.plot_name && String(p.plot_id) !== lock.plot_id)) return null;
+    return lock;
+  }, [activeProjectId, lockedTargetPlot?.plot_id, lockedTargetPlot?.name, targetPlot.plot_id, targetPlot.name, fusedPlots]);
+  const comparisonKey = JSON.stringify(comparison);
+  const comparisonSeq = useRef(0);
+  const [comparisonPair, setComparisonPair] = useState<ReturnType<typeof readComparison>>(null);
+  const pair = comparisonPair?.owner === comparisonKey ? comparisonPair : null;
+  const beforeImageUrl = pair?.beforeImageUrl ?? "";
+  const afterImageUrl = pair?.afterImageUrl ?? "";
+  const beforeAfterDeltas = pair?.beforeAfterDeltas ?? [];
+  const isCurrentComparison = () => {
+    const state = useStudioStore.getState();
+    return comparison && comparisonKey === JSON.stringify(comparisonTarget(state.activeProjectId, state.lockedTargetPlot));
+  };
   const swipeContainerRef = useRef<HTMLDivElement | null>(null);
   const isDraggingSwipeRef = useRef(false);
   const [isDraggingSwipe, setIsDraggingSwipe] = useState(false);
@@ -374,15 +421,23 @@ export function useVisualStudio(whiteEnabled = true) {
     return uploadedRefs.slice(0, maxExtraRefs);
   }, [uploadedRefs, maxExtraRefs]);
 
+  useLayoutEffect(() => {
+    setComparisonPair(null);
+    if (aigcFeedback === comparisonSuccess) {
+      setAigcFeedback(null);
+      setAigcFeedbackTone("info");
+    }
+    return () => { comparisonSeq.current++; };
+  }, [activeProjectId, comparisonKey]);
+
   useEffect(() => {
     let current = true;
+    const seq = ++comparisonSeq.current;
     setStage10Redlines({});
-    setBeforeAfterDeltas([]);
-    setBeforeImageUrl("");
-    setAfterImageUrl("");
+    setComparisonPair(null);
     setStage10Outputs({});
-    const plot = targetPlot.plot_id ? "?plot_name=" + encodeURIComponent(targetPlot.name) : "";
-    apiGet<any>("/api/v1/aigc/stage10/profile" + plot)
+    const plot = comparison ?? (String(targetPlot.plot_id ?? "").trim() ? {plot_name:targetPlot.name} : {});
+    apiGet<any>("/api/v1/aigc/stage10/profile", plot)
       .then((res) => {
         if (!current || !res) return;
         setStage10Redlines(res.statutory_redlines || {});
@@ -391,11 +446,10 @@ export function useVisualStudio(whiteEnabled = true) {
           全龄人群活动画像: res.plot_personas || "",
           "寒地微气候/特色专项研究": res.specialized_study || "",
         });
-        const cmp = res.before_after;
-        if (!cmp) return;
-        setBeforeImageUrl(cmp.before_image_url ? buildApiUrl(cmp.before_image_url, true) : "");
-        setAfterImageUrl(cmp.after_image_url ? buildApiUrl(cmp.after_image_url, true) : "");
-        setBeforeAfterDeltas(buildBeforeAfterDeltasFromPayload(cmp) ?? []);
+        if (comparison && seq === comparisonSeq.current && isCurrentComparison() &&
+            res.project_id === comparison.project_id && String(res.target_plot?.plot_id ?? "") === comparison.plot_id) {
+          setComparisonPair(readComparison(res.before_after, comparison));
+        }
       })
       .catch(() => {});
 
@@ -448,7 +502,7 @@ export function useVisualStudio(whiteEnabled = true) {
         if (current) setService({id:activeProjectId, supported:false});
       });
     return () => { current = false; };
-  }, [activeProjectId, targetPlot.name, targetPlot.far, settingsOpen, reloadId]);
+  }, [activeProjectId, targetPlot.plot_id, targetPlot.name, targetPlot.far, comparisonKey, settingsOpen, reloadId]);
 
   const handleStreamStage10Node = (
     topicKey: "重点节点空间设计" | "全龄人群活动画像" | "寒地微气候/特色专项研究"
@@ -1082,23 +1136,31 @@ export function useVisualStudio(whiteEnabled = true) {
   const handleApplyToBeforeAfter = async (item: RenderGalleryItem) => {
     const targetUrl = item.rawImageUrl || item.imageUrl;
     if (!targetUrl) return;
-    const primaryBeforeUrl = visibleUploadedRefs[0]?.url || "";
+    if (!comparison || !isCurrentComparison()) {
+      setAigcFeedbackTone("error");
+      setAigcFeedback("请先在当前工程锁定唯一的目标地块，再同步对比图。");
+      return;
+    }
+    const seq = ++comparisonSeq.current;
+    const current = () => seq === comparisonSeq.current && isCurrentComparison();
     try {
-      const payload: Record<string, any> = {
-        plot_name: targetPlot.name,
-        after_url: item.rawImageUrl || targetUrl,
+      const before = visibleUploadedRefs[0]?.url;
+      const payload = {
+        ...comparison,
+        after_url: comparisonMedia(targetUrl, activeProjectId),
+        ...(before ? {before_url:comparisonMedia(before, activeProjectId)} : {}),
       };
-      if (primaryBeforeUrl) {
-        payload.before_url = primaryBeforeUrl;
-      }
-      await apiPost("/api/v1/aigc/stage10/before-after", payload);
-      setAfterImageUrl(item.imageUrl || buildApiUrl(targetUrl, true));
-      if (primaryBeforeUrl) {
-        setBeforeImageUrl(primaryBeforeUrl);
-      }
+      const res = await apiPost("/api/v1/aigc/stage10/before-after", payload);
+      if (!current()) return;
+      const pair = readComparison(res, comparison);
+      if (!pair?.afterImageUrl || res.after_image_url !== payload.after_url ||
+          (before && res.before_image_url !== payload.before_url))
+        throw new Error("未能核对工程、地块或图片，请刷新后重试。");
+      setComparisonPair(pair);
       setAigcFeedbackTone("success");
-      setAigcFeedback("已同步至改造前后卷帘对比。");
+      setAigcFeedback(comparisonSuccess);
     } catch (err: any) {
+      if (!current()) return;
       setAigcFeedbackTone("error");
       setAigcFeedback(`无法同步至卷帘对比：${err?.message || String(err)}`);
     }
@@ -1544,13 +1606,11 @@ export function useVisualStudio(whiteEnabled = true) {
     sampleSteps,
     selectedGeminiModel,
     setActiveStage10NodeTopic,
-    setAfterImageUrl,
     setAigcFeedback,
     setAigcFeedbackTone,
     setAigcNegativePrompt,
     setAigcPrompt,
     setAspectRatio,
-    setBeforeImageUrl,
     setControlMode,
     setControlNetWeight,
     setDenoisingStrength,

@@ -183,6 +183,11 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
   const pollTimerRef = useRef<number | null>(null);
   const pollTokenRef = useRef(0);
   const mountedRef = useRef(true);
+  const handoffSeq = useRef(0);
+  useLayoutEffect(() => {
+    handoffSeq.current++;
+    setNotice(old => old?.text.startsWith("已送入「") ? null : old);
+  }, [activeProjectId, lockedTargetPlot?.plot_id, lockedTargetPlot?.name]);
   const prevSettingsOpenRef = useRef(settingsOpen);
 
   const activeSession = useMemo(
@@ -909,17 +914,32 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
       showNotice("请先在当前工程锁定目标地块，再送至卷帘。", "error");
       return;
     }
+    const seq = ++handoffSeq.current;
+    const current = () => {
+      const live = useStudioStore.getState();
+      return mountedRef.current && handoffSeq.current === seq && live.activeProjectId === activeProjectId &&
+        String(live.lockedTargetPlot?.plot_id ?? "").trim() === plotId && live.lockedTargetPlot?.name?.trim() === plotName;
+    };
+    if (!current()) return;
     try {
-      await apiPost("/api/v1/nano-banana/send-to-stage10", {
+      const receipt = await apiPost("/api/v1/nano-banana/send-to-stage10", {
         image_path: turn.image_path,
+        turn_id: turn.id,
+        allow_legacy_import: !turn.project_id,
         project_id: activeProjectId,
         plot_id: plotId,
         plot_name: plotName,
         slot: "after",
       });
+      if (!current()) return;
+      const pair = receipt?.before_after;
+      if (receipt?.status !== "ok" || receipt.slot !== "after" || !receipt.image_url ||
+          pair?.status !== "ok" || pair.origin !== "project" || pair.project_id !== activeProjectId ||
+          String(pair.plot_id ?? "") !== plotId || pair.plot_name !== plotName || pair.after_image_url !== receipt.image_url)
+        throw new Error("未能核对工程、地块或图片，请刷新后重试。");
       showNotice("已送入「" + plotName + "」卷帘对比");
     } catch (err: any) {
-      showNotice(err?.message || "发送失败", "error");
+      if (current()) showNotice(err?.message || "发送失败", "error");
     }
   };
 
@@ -1519,9 +1539,16 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
                           >
                             设为尾帧
                           </button>
+                          {!turn.project_id && (
+                            <span className="text-[11px] text-[var(--label-secondary)]">
+                              历史图未绑定工程 · 目标 {activeProjectId} / {lockedTargetPlot?.name || "待锁定"}
+                            </span>
+                          )}
                           <button
                             type="button"
-                            title={lockedTargetPlot?.name ? "送至卷帘：" + lockedTargetPlot.name : "请先锁定目标地块"}
+                            disabled={!!turn.project_id && turn.project_id !== activeProjectId}
+                            title={turn.project_id && turn.project_id !== activeProjectId ? "请切回原工程再送至卷帘" :
+                              lockedTargetPlot?.name ? "送至卷帘：" + lockedTargetPlot.name : "请先锁定目标地块"}
                             onClick={() => void handleSendToStage10(turn)}
                             className="inline-flex items-center gap-1 rounded-lg border border-[var(--sep-hairline)] px-2 py-1 hover:bg-black/[0.04]"
                           >

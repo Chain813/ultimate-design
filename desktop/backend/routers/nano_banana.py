@@ -31,16 +31,20 @@ from typing import Any
 import uuid
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 from desktop.backend.job_manager import JobContext, get_job_manager
+from desktop.backend.project_layer_settings import _checked_file
 from desktop.backend.routers.detail_aigc import (
     BeforeAfterUpdateRequest,
     _aigc_folder,
-    post_stage10_before_after,
+    _comparison_lock,
+    _comparison_workspace,
+    _save_comparison,
 )
 from desktop.backend.routers.urban_draw import get_active_urban_draw_device_token
 from src.config import ROOT_DIR
+from src.core.runtime_adapter import get_active_project_id
 from src.config.paths import get_writable_output_dir
 from src.config.user_settings import DEFAULT_SETTINGS, get_effective_setting
 from src.engines.gemini_image_engine import (
@@ -73,7 +77,6 @@ from src.engines.gemini_video_engine import (
     estimate_omni_video_cost,
 )
 from src.engines.prompt_translator import translate_prompt_to_english
-from src.workflow.stage_data_bus import get_stage_bus
 
 logger = logging.getLogger("ultimateDESIGN.backend.nano_banana")
 
@@ -510,8 +513,10 @@ class GenerateVideoRequest(BaseModel):
 
 class SendToStage10Request(BaseModel):
     image_path: str = Field(..., min_length=1)
+    turn_id: str | None = None
+    allow_legacy_import: bool = Field(default=False, strict=True)
     project_id: str | None = None
-    plot_id: str | int | None = None
+    plot_id: str | StrictInt | None = None
     slot: str = Field(default="after")  # "after" | "before"
     plot_name: str | None = None
 
@@ -734,7 +739,6 @@ def upload_studio_media(file: UploadFile = File(...)) -> dict[str, Any]:
 @router.post("/capture-site-base")
 def capture_site_base(req: CaptureSiteBaseRequest) -> dict[str, Any]:
     """Render active project's DuckDB GIS 3D white-model / 2D plan / lineart into Nano Banana uploads."""
-    from src.core.runtime_adapter import get_active_project_id
     from src.engines.white_model_renderer import render_project_white_model
 
     project_id = get_active_project_id()
@@ -851,6 +855,7 @@ def post_generate_image(req: GenerateImageRequest) -> dict[str, Any]:
 
     turn = {
         "id": run_id, "request_id": req.request_id, "kind": "image", "mode": mode,
+        "project_id": get_active_project_id(),
         "model": model_id, "model_label": spec["short_label"], "prompt": req.prompt.strip(),
         "reference_urls": [_to_output_url(p) for p in ref_files], "reference_paths": [str(p) for p in ref_files],
         "image_size": img_size, "aspect_ratio": req.aspect_ratio,
@@ -1027,56 +1032,58 @@ def recover_video(session_id: str, turn_id: str) -> dict[str, Any]:
         return _queue_turn(sid, turn, output, "获取原视频", download, resume=True)
 
 
+def _handoff_source(req: SendToStage10Request) -> tuple[Path, str]:
+    """Only a finalized Studio journal item, never a caller-supplied arbitrary file."""
+    from PIL import Image
+
+    raw = Path(req.image_path)
+    source = _studio_root() / "outputs" / raw.name
+    if (raw != source or not _SESSION_ID_RE.fullmatch(source.stem)
+            or source.suffix.lower() not in _ALLOWED_IMAGE_EXTS):
+        raise HTTPException(422, "请从画室中选择已完成的原图。")
+    with _SESSIONS_LOCK:
+        turns = [t for s in _load_sessions_unlocked() for t in s.get("turns", [])
+                 if isinstance(t, dict) and t.get("id") == source.stem]
+    if len(turns) != 1 or (req.turn_id is not None and req.turn_id != source.stem):
+        raise HTTPException(409, "找不到对应的画室记录，请刷新。")
+    turn = turns[0]
+    if (turn.get("kind") != "image" or turn.get("status")
+            or not isinstance(turn.get("image_path"), str) or Path(turn["image_path"]) != source):
+        raise HTTPException(409, "此画室图像尚未完成或原图不符。")
+    legacy = "project_id" not in turn
+    if legacy:
+        if not req.allow_legacy_import or not req.turn_id:
+            raise HTTPException(409, "这张历史图未绑定工程，请在画室核对目标后手动送入。")
+    elif turn.get("project_id") != req.project_id:
+        raise HTTPException(409, "画室图像属于其他工程，请切回原工程。")
+    try:
+        with Image.open(_checked_file(source)) as image:
+            image.verify()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        raise HTTPException(422, "无法核验画室原图，请重新选择。") from None
+    return source, "studio_legacy" if legacy else "studio"
+
+
 @router.post("/send-to-stage10")
 def post_send_to_stage10(req: SendToStage10Request) -> dict[str, Any]:
     """Push a Nano Banana render into Stage 10 Before/After swipe comparison & Stage 15 gallery."""
-    from src.core.runtime_adapter import DEFAULT_PROJECT_ID, bind_project, get_active_project_id
-    from src.core.spatial_engine_v2 import get_spatial_engine_v2
-
-    project = get_active_project_id()
-    name = (req.plot_name or "").strip()
-    plot_id = str(req.plot_id).strip() if req.plot_id is not None else ""
-    if not (req.project_id and plot_id and name):
+    if not req.project_id or req.plot_id is None or not (req.plot_name or "").strip():
         raise HTTPException(409, "请先在当前工程锁定目标地块，再送至卷帘。")
-    if req.project_id != project:
-        raise HTTPException(409, "工程已切换，请重新确认目标地块。")
-    engine = get_spatial_engine_v2()
-
-    def require_lock() -> None:
-        # Never use an inferred first plot or the demo's highest-ranked fallback as a lock.
-        bus = get_stage_bus() if project == DEFAULT_PROJECT_ID else engine.load_stage_bus_flat(project)
-        locked = bus.get("04_target_plot")
-        if (not isinstance(locked, dict) or locked.get("plot_id") is None
-                or str(locked["plot_id"]) != plot_id
-                or locked.get("name") != name):
-            raise HTTPException(409, "目标地块未锁定或锁定已变化，请重新确认后再送至卷帘。")
-
-    with bind_project(project):
-        require_lock()
-        # Stage 10 keys by plot name. It cannot safely represent two plots with the same name.
-        matches = [
-            p for p in engine.build_fused_plots_table(project)
-            if str(p.get("name") or p.get("地块名称") or "").strip() == name
-        ]
-        if len(matches) != 1 or matches[0].get("plot_id") is None or str(matches[0]["plot_id"]) != plot_id:
-            raise HTTPException(409, "当前工程地块已变化或有同名地块，请核对名称并重新锁定。")
-        src_path = _resolve_allowed_media_path(req.image_path, label="画室图像")
-        if src_path.suffix.lower() not in _ALLOWED_IMAGE_EXTS:
-            raise HTTPException(422, "卷帘只接受本地图像。")
-
-    if get_active_project_id() != project:
-        raise HTTPException(409, "工程已切换，未送至卷帘。")
-    with bind_project(project):
-        require_lock()
+    with _comparison_workspace(req.project_id, req.plot_id, req.plot_name) as (conn, owner):
+        _comparison_lock(conn, owner)
+        src_path, provenance = _handoff_source(req)
         aigc_dir, prefix = _aigc_folder()
+        if aigc_dir.resolve() != aigc_dir:
+            raise HTTPException(409, "当前工程图库路径异常，请重新载入。")
         aigc_dir.mkdir(parents=True, exist_ok=True)
         dst_name = f"nb_handoff_{uuid.uuid4().hex}{src_path.suffix.lower()}"
-        shutil.copyfile(src_path, aigc_dir / dst_name)
+        with src_path.open("rb") as source, (aigc_dir / dst_name).open("xb") as target:
+            shutil.copyfileobj(source, target)
         public_url = f"{prefix}/{dst_name}"
         slot = "before" if req.slot == "before" else "after"
-        payload = post_stage10_before_after(BeforeAfterUpdateRequest(
-            plot_name=name, **{f"{slot}_url": public_url},
-        ))
+        payload = _save_comparison(conn, owner, BeforeAfterUpdateRequest(
+            **owner, **{f"{slot}_url": public_url},
+        ), source=provenance)
     return {
         "status": "ok",
         "slot": slot,

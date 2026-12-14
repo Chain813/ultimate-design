@@ -106,6 +106,7 @@ export interface StudioCitation {
 
 export interface NanoBananaTurn {
   id: string;
+  project_id?: string;
   kind: "image" | "video";
   /** Journaled before the upstream call; absent on completed turns. */
   status?: "pending" | "interrupted" | "failed";
