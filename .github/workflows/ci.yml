@@ -46,6 +46,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
+      - name: Build Rust C-ABI building extraction kernel (Linux)
+        run: |
+          cargo build --release --manifest-path native/rs_building_kernel/Cargo.toml
+          mkdir -p native/rs_building_kernel/bin
+          cp native/rs_building_kernel/target/release/librs_building_kernel.so native/rs_building_kernel/bin/
+
       - name: Unit tests
         run: pytest -q
 

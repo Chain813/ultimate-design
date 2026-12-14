@@ -173,7 +173,7 @@ def test_nb3_wire_rules_inpaint_upscale_svg_decompose_transparent(tmp_path: Path
 
     monkeypatch.setattr("src.engines.gemini_image_engine.requests.post", _fake_post)
 
-    engine = GeminiImageEngine(api_key="live_nb3_key", model="gemini-nano-banana-3")
+    engine = GeminiImageEngine(api_key="sk-test-nb3", model="gemini-nano-banana-3")
 
     # 1. Hard Mask Inpaint: annotations + matching mask dimensions
     base_img = Image.new("RGB", (200, 120), (50, 60, 70))
@@ -276,7 +276,7 @@ def test_omni_video_engine_uri_download_and_interpolation_guards(tmp_path: Path,
     img1.write_bytes(_png_bytes((120, 68)))
     img2.write_bytes(_png_bytes((120, 68)))
 
-    engine = GeminiVideoEngine(api_key="live_omni_key")
+    engine = GeminiVideoEngine(api_key="sk-test-omni")
     out_mp4 = tmp_path / "clip.mp4"
     res = engine.generate(
         "Smooth aerial sunrise to twilight transition",
@@ -395,7 +395,7 @@ def test_nb3_timeout_bumps_and_xml_prolog_svg_parser(monkeypatch) -> None:
 
     monkeypatch.setattr("src.engines.gemini_image_engine.requests.post", _fake_post)
 
-    engine = GeminiImageEngine(api_key="live_nb3_key", model="gemini-nano-banana-3")
+    engine = GeminiImageEngine(api_key="sk-test-nb3", model="gemini-nano-banana-3")
     assert engine.timeout >= 180.0
 
     engine.generate("Isolated tree", studio_mode="transparent", image_size="1K")
@@ -442,9 +442,9 @@ def test_nb3_timeout_bumps_and_xml_prolog_svg_parser(monkeypatch) -> None:
 
 def test_nano_banana_router_end_to_end_sessions_image_video_handoff_and_guards(tmp_path: Path, monkeypatch) -> None:
     _setup_isolated_env(tmp_path, monkeypatch)
-    monkeypatch.setenv("UD_SESSION_TOKEN", "secret-nb-tok")
-    monkeypatch.setenv("GEMINI_API_KEY", "live_nb_key")
-    auth = {"X-UD-Token": "secret-nb-tok"}
+    monkeypatch.setenv("UD_SESSION_TOKEN", "placeholder-nb-tok")
+    monkeypatch.setenv("GEMINI_API_KEY", "sk-test-nb-key")
+    auth = {"X-UD-Token": "placeholder-nb-tok"}
 
     rgba_png = _png_bytes((160, 90), mode="RGBA", color=(30, 160, 220, 200))
     mp4_bytes = b"\x00\x00\x00\x18ftypmp42TESTVIDEO"
@@ -631,10 +631,10 @@ def test_nano_banana_router_end_to_end_sessions_image_video_handoff_and_guards(t
 
 def test_urbandraw_relay_guards_skip_translate_force_uri_and_cap_video_size(tmp_path: Path, monkeypatch) -> None:
     _setup_isolated_env(tmp_path, monkeypatch)
-    monkeypatch.setenv("UD_SESSION_TOKEN", "secret-relay-tok")
-    monkeypatch.setenv("GEMINI_API_KEY", "ud_live_relay_test_key")
+    monkeypatch.setenv("UD_SESSION_TOKEN", "placeholder-relay-tok")
+    monkeypatch.setenv("GEMINI_API_KEY", "ud_live_example_relay_key")
     monkeypatch.setenv("GEMINI_API_BASE_URL", "https://draw.239020.xyz")
-    auth = {"X-UD-Token": "secret-relay-tok"}
+    auth = {"X-UD-Token": "placeholder-relay-tok"}
 
     # 1. Prompt translator skips 4x 404 Gemini generateContent calls when targeting draw.239020.xyz
     http_calls: list[str] = []
@@ -686,7 +686,7 @@ def test_urbandraw_relay_guards_skip_translate_force_uri_and_cap_video_size(tmp_
         if ":download" in url
         else _FakeResp(json_data={"state": "ACTIVE"}),
     )
-    v_eng = GeminiVideoEngine(api_key="ud_live_relay_test_key", base_url="https://draw.239020.xyz")
+    v_eng = GeminiVideoEngine(api_key="ud_live_example_relay_key", base_url="https://draw.239020.xyz")
     out_mp4 = tmp_path / "relay_360.mp4"
     v_eng.generate("Aerial street walk", out_mp4, mode="text_to_video", resolution="360p", duration_sec=5)
     assert posts[-1]["response_format"]["delivery"] == "uri"

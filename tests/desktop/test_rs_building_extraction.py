@@ -439,7 +439,7 @@ def test_osm_context_building_enrichment_preserves_domain1(tmp_path: Path, monke
 
 
 def test_building_extract_fastapi_routes_and_upload_flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    token = "test-p2-token-999"
+    token = "placeholder-p2-tok"
     monkeypatch.setenv("UD_SESSION_TOKEN", token)
     app = create_app()
     client = TestClient(app)
@@ -585,7 +585,7 @@ def test_audit_regressions_utm_precision_tz_jacob_city62_and_router_422(
     assert list(norm["height_estimated"]) == [True, True, False]
 
     # 5. Router strict 422 guards: NaN float, meter bbox, corrupt image upload (zero orphan leak!)
-    token = "test-p2-audit-token"
+    token = "placeholder-p2-audit"
     monkeypatch.setenv("UD_SESSION_TOKEN", token)
     client = TestClient(create_app())
     headers = {"X-UD-Token": token}
