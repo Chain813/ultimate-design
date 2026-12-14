@@ -1,13 +1,22 @@
-import { ArrowRight, Lock, RotateCcw, Target } from "lucide-react";
+import { ArrowRight, RotateCcw, Target } from "lucide-react";
 import { AppleButton } from "../../components/ui/AppleButton";
 import { InspectorSection } from "../../components/ui/InspectorSection";
 import {
   bcrToPercent,
   bcrToUnitRatio,
+  parseFiniteMetric,
   percentPointToUnitRatio,
 } from "../../utils/metrics";
 import type { StudioSubTab } from "../../types/api";
 import type { SurveyWorkspaceModel } from "../site/useSurveyWorkspace";
+
+// An empty measurement is not zero. Apply unit conversions only to verified numbers.
+function formatMeasurement(raw: unknown, convert = (value: number) => value, digits = 2) {
+  const value = typeof raw === "number" || (typeof raw === "string" && raw.trim() !== "")
+    ? parseFiniteMetric(raw)
+    : null;
+  return value === null || value < 0 ? "" : convert(value).toFixed(digits);
+}
 
 export function MpiTargetingPanel({ model }: { model: SurveyWorkspaceModel }) {
   const {
@@ -16,7 +25,8 @@ export function MpiTargetingPanel({ model }: { model: SurveyWorkspaceModel }) {
     lockedTargetPlot,
     storeLoading,
     setSelectedPlotId,
-    lockTargetPlot,
+    settingDesign,
+    designError,
     ahpWeights,
     setAhpWeights,
     setPlotOverrides,
@@ -26,13 +36,28 @@ export function MpiTargetingPanel({ model }: { model: SurveyWorkspaceModel }) {
     activeOverride,
     rankedPlots,
     mpiNotice,
-    handleLockAndGoWb2,
+    handleDesignPlot,
     handleRestoreDefault,
   } = model;
 
   const isActiveLocked =
     Boolean(activePlot) &&
     String(lockedTargetPlot?.plot_id) === String(activePlot?.plot_id);
+
+  const changeOverride = (key: "far" | "bcr" | "gvi", raw: string) => {
+    const id = activePlot?.plot_id;
+    if (id == null) return;
+    const value = parseFiniteMetric(raw.trim());
+    setPlotOverrides((previous) => {
+      const next = { ...previous };
+      const patch = { ...previous[id] };
+      if (value === null) delete patch[key];
+      else patch[key] = value;
+      if (Object.keys(patch).length) next[id] = patch;
+      else delete next[id];
+      return next;
+    });
+  };
 
   return (
     <div className="px-3.5 pb-4">
@@ -111,17 +136,9 @@ export function MpiTargetingPanel({ model }: { model: SurveyWorkspaceModel }) {
                   <input
                     type="number"
                     step="0.1"
-                    value={activeOverride.far ?? Number(activePlot.far || 1.8).toFixed(2)}
-                    onChange={(e) => {
-                      const num = Number(e.target.value);
-                      setPlotOverrides((prev) => ({
-                        ...prev,
-                        [activePlot.plot_id]: {
-                          ...(prev[activePlot.plot_id] || {}),
-                          far: Number.isFinite(num) ? num : undefined,
-                        },
-                      }));
-                    }}
+                    placeholder="未测"
+                    value={activeOverride.far ?? formatMeasurement(activePlot.far)}
+                    onChange={(e) => changeOverride("far", e.target.value)}
                     className="apple-field mt-0.5 h-7 w-full px-2 text-[12px]"
                   />
                 </label>
@@ -130,20 +147,9 @@ export function MpiTargetingPanel({ model }: { model: SurveyWorkspaceModel }) {
                   <input
                     type="number"
                     step="0.02"
-                    value={
-                      activeOverride.bcr ??
-                      bcrToUnitRatio(activePlot.bcr, 0).toFixed(2)
-                    }
-                    onChange={(e) => {
-                      const num = Number(e.target.value);
-                      setPlotOverrides((prev) => ({
-                        ...prev,
-                        [activePlot.plot_id]: {
-                          ...(prev[activePlot.plot_id] || {}),
-                          bcr: Number.isFinite(num) ? num : undefined,
-                        },
-                      }));
-                    }}
+                    placeholder="未测"
+                    value={activeOverride.bcr ?? formatMeasurement(activePlot.bcr, bcrToUnitRatio)}
+                    onChange={(e) => changeOverride("bcr", e.target.value)}
                     className="apple-field mt-0.5 h-7 w-full px-2 text-[12px]"
                   />
                 </label>
@@ -152,20 +158,9 @@ export function MpiTargetingPanel({ model }: { model: SurveyWorkspaceModel }) {
                   <input
                     type="number"
                     step="0.02"
-                    value={
-                      activeOverride.gvi ??
-                      percentPointToUnitRatio(activePlot.gvi_mean, 0).toFixed(2)
-                    }
-                    onChange={(e) => {
-                      const num = Number(e.target.value);
-                      setPlotOverrides((prev) => ({
-                        ...prev,
-                        [activePlot.plot_id]: {
-                          ...(prev[activePlot.plot_id] || {}),
-                          gvi: Number.isFinite(num) ? num : undefined,
-                        },
-                      }));
-                    }}
+                    placeholder="未测"
+                    value={activeOverride.gvi ?? formatMeasurement(activePlot.gvi_mean, percentPointToUnitRatio)}
+                    onChange={(e) => changeOverride("gvi", e.target.value)}
                     className="apple-field mt-0.5 h-7 w-full px-2 text-[12px]"
                   />
                 </label>
@@ -175,21 +170,11 @@ export function MpiTargetingPanel({ model }: { model: SurveyWorkspaceModel }) {
         </div>
       </InspectorSection>
 
-      <InspectorSection
-        title="六维诊断雷达"
-        action={
-          activePlot && (
-            <AppleButton
-              size="sm"
-              variant={isActiveLocked ? "tinted" : "bordered"}
-              onClick={() => lockTargetPlot(activePlot)}
-            >
-              <Lock size={11} />
-              <span>{isActiveLocked ? "已锁定" : "锁定靶点"}</span>
-            </AppleButton>
-          )
-        }
-      >
+      <InspectorSection title="六维诊断雷达">
+        <div className="mb-2 space-y-1 text-xs" aria-live="polite">
+          <p>正在查看：{activePlot ? `${activePlot.name} #${activePlot.plot_id}` : "未选择"}</p>
+          <p>当前设计地块：{lockedTargetPlot ? `${lockedTargetPlot.name} #${lockedTargetPlot.plot_id}` : "未指定"}</p>
+        </div>
         <div className="space-y-2.5">
           <div className="apple-inset-group relative h-52 w-full p-2">
             {storeLoading && fusedPlots.length === 0 && (
@@ -198,16 +183,22 @@ export function MpiTargetingPanel({ model }: { model: SurveyWorkspaceModel }) {
             <div ref={radarContainerRef} className="size-full" />
           </div>
 
-          {activePlot && (
+          {activePlot ? (
             <AppleButton
               variant="prominent"
               className="w-full"
-              onClick={() => handleLockAndGoWb2(activePlot)}
+              disabled={settingDesign}
+              onClick={() => handleDesignPlot(activePlot)}
             >
               <Target size={13} />
-              <span>锁定靶点并进入下一步</span>
-              <ArrowRight size={13} />
+              <span>{isActiveLocked ? "进入博弈共识" : settingDesign ? "正在设置…" : "设为设计地块"}</span>
+              {isActiveLocked && <ArrowRight size={13} />}
             </AppleButton>
+          ) : (
+            <p className="text-xs text-[var(--label-secondary)]">请在地图或下方列表中选择地块。</p>
+          )}
+          {designError && !isActiveLocked && (
+            <p role="alert" className="text-xs text-rose-700">未能设置设计地块，请检查工程后重试。</p>
           )}
         </div>
       </InspectorSection>
@@ -252,7 +243,8 @@ export function MpiTargetingPanel({ model }: { model: SurveyWorkspaceModel }) {
             {rankedPlots.map((plot, idx) => {
               const isSel = String(plot.plot_id) === String(activePlot?.plot_id);
               const isLocked = String(plot.plot_id) === String(lockedTargetPlot?.plot_id);
-              const scoreNum = Number(plot.mpi_score ?? 80);
+              const hasScore = Number.isFinite(plot.mpi_score);
+              const density = formatMeasurement(plot.bcr, bcrToPercent, 0);
               return (
                 <li
                   key={plot.plot_id}
@@ -264,27 +256,27 @@ export function MpiTargetingPanel({ model }: { model: SurveyWorkspaceModel }) {
                   <div className="flex min-w-0 items-center gap-2">
                     <span
                       className={`grid size-5 shrink-0 place-items-center rounded-full text-[10.5px] font-semibold ${
-                        idx < 3
+                        hasScore && idx < 3
                           ? "bg-[var(--accent)] text-white"
                           : "bg-[var(--surface-secondary)] text-[var(--label-secondary)]"
                       }`}
                     >
-                      {plot.rank ?? idx + 1}
+                      {hasScore ? plot.rank ?? idx + 1 : "–"}
                     </span>
                     <div className="min-w-0">
                       <div className="truncate text-[12px] font-medium text-[var(--label-primary)]">
                         {plot.name}
                       </div>
                       <div className="text-[10.5px] text-[var(--label-secondary)]">
-                        FAR {Number(plot.far || 0).toFixed(2)} · 密度{" "}
-                        {bcrToPercent(plot.bcr, 0).toFixed(0)}%
+                        FAR {formatMeasurement(plot.far) || "未测"} · 密度{" "}
+                        {density ? `${density}%` : "未测"}
                       </div>
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
                     <div className="text-right">
                       <div className="text-[12px] font-semibold text-[var(--accent)]">
-                        {scoreNum.toFixed(1)}
+                        {hasScore ? Number(plot.mpi_score).toFixed(1) : "暂无"}
                       </div>
                       <div className="text-[9.5px] text-[var(--label-tertiary)]">MPI</div>
                     </div>
@@ -293,10 +285,10 @@ export function MpiTargetingPanel({ model }: { model: SurveyWorkspaceModel }) {
                       variant={isLocked ? "tinted" : "bordered"}
                       onClick={(e) => {
                         e.stopPropagation();
-                        lockTargetPlot(plot);
+                        setSelectedPlotId(plot.plot_id);
                       }}
                     >
-                      {isLocked ? "已锁" : "锁定"}
+                      {isLocked ? "设计地块" : isSel ? "查看中" : "查看"}
                     </AppleButton>
                   </div>
                 </li>

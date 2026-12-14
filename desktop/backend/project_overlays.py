@@ -124,9 +124,14 @@ def prepare(name: str, raw: bytes) -> tuple[Layer, str]:
     if len(raw) > MAX_BYTES:
         raise TooLarge
     _check(isinstance(name, str) and 1 <= len(name) <= 160 and name == name.strip())
-    _check(name.lower().endswith((".geojson", ".json")) and not name.startswith("."))
+    _check(name.lower().endswith((".geojson", ".json", ".zip")) and not name.startswith("."))
     _check(not any(c in "/\\:" or unicodedata.category(c).startswith("C") for c in name))
-    doc = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_pairs, parse_constant=lambda _: _check(False))
+    if name.lower().endswith(".zip"):
+        from desktop.backend.overlay_shapefile import decode
+
+        doc = decode(raw)
+    else:
+        doc = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_pairs, parse_constant=lambda _: _check(False))
     _crs(doc)
     items = doc.get("features") if doc.get("type") == "FeatureCollection" else [doc]
     _check(isinstance(items, list) and items)

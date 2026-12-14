@@ -10,7 +10,7 @@ import { FloatingSidebar } from "./FloatingSidebar";
 import { InspectorDrawer } from "./InspectorDrawer";
 import { MapStageHost } from "./MapStageHost";
 import { SettingsSheet } from "./SettingsSheet";
-import { UnifiedToolbar } from "./UnifiedToolbar";
+import { ContextTools, UnifiedToolbar } from "./UnifiedToolbar";
 import { UrbanDrawRechargeModal } from "./UrbanDrawRechargeModal";
 
 const Overview = lazy(() => import("../../features/overview/OverviewStudio"));
@@ -36,14 +36,15 @@ export function WorkbenchShell({ commandOpen, onToggleCommand, onCloseCommand }:
   const style = {
     "--sidebar-space": sidebarCollapsed ? "76px" : "244px",
     "--inspector-width": "min(352px, max(280px, calc(34vw - 20px)))",
-    "--inspector-space": inspectorOpen ? "calc(var(--inspector-width) + 20px)" : "10px",
+    "--inspector-space": inspectorOpen ? "calc(var(--inspector-width) + 20px)" : "64px",
   } as CSSProperties;
   return <div data-studio={activeStudio} className="relative isolate h-full overflow-hidden bg-[var(--surface-canvas)]" style={style} inert={introVisible}>
     <MapStageHost studio={activeStudio} paused={introVisible} sidebarRef={sidebar} inspectorRef={inspector} inspectorControlsRef={mapControls}
       onOpenInspector={() => { setInspectorOpen(true); setInspectorPaneMode("inspector"); }} />
-    <UnifiedToolbar onCommand={onToggleCommand} />
-    <FloatingSidebar sidebarRef={sidebar} />
-    <InspectorDrawer inspectorRef={inspector} setFeatureTarget={setInspectorTarget}
+    <UnifiedToolbar />
+    <FloatingSidebar sidebarRef={sidebar} onCommand={onToggleCommand} />
+    <ContextTools toolsRef={inspector} />
+    <InspectorDrawer setFeatureTarget={setInspectorTarget}
       mapSlot={<div ref={mapControls} hidden={!mapStudio || (activeStudio === "diagnosis" && tab !== "massing")} />} />
     <main aria-label="工作室画布" data-tour="studio-stage"
       className={`absolute bottom-2.5 top-[68px] left-[var(--sidebar-space)] right-[var(--inspector-space)] ${mapStudio ? "pointer-events-none" : "border border-[var(--sep-hairline)] bg-[var(--surface-paper)]"} rounded-[var(--radius-chrome)]`}>

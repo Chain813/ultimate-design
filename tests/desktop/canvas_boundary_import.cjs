@@ -64,6 +64,8 @@ async function survey(t) {
   const {SiteIntakePanel}=load("features/site/SiteIntakePanel.tsx",{
     "../site/useSurveyWorkspace":survey,"../../components/ui/AppleButton":{AppleButton:"button"},
     "../../components/ui/InspectorSection":{InspectorSection:"section"},"./ChinaGisDownloadPanel":{},
+    "./OsmReferencePanel":{OsmReferencePanel:()=>null},
+    "./RegionalClipPanel":{RegionalClipPanel:()=>null},
   });
   const {SurveyWorkspace}=load("features/site/SurveyWorkspace.tsx",{
     "./useSurveyWorkspace":survey,"react-dom":{createPortal:node=>{ctx.model=node.props.model;return null;}},

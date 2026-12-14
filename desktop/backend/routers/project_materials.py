@@ -37,6 +37,8 @@ def _access(pid, **kwargs):
         return data.access(get_spatial_engine_v2(), pid, **kwargs)
     except LayerConflict as exc:
         raise HTTPException(409, "当前工程已切换或未就绪，请刷新项目资料。") from exc
+    except data.SearchTimeout as exc:
+        raise HTTPException(504, "本地检索超时，请稍后重试。") from exc
     except data.NotFound as exc:
         raise HTTPException(404, "此工程中找不到该资料。") from exc
     except parser.InvalidDocument as exc:
@@ -50,6 +52,23 @@ def _access(pid, **kwargs):
 @router.get("")
 def list_materials(project_id: Project) -> data.Catalog:
     return _access(project_id)
+
+
+@router.post("/search")
+async def search_materials(request: Request) -> data.SearchResult:
+    # Do not put private search terms in URLs or reflect invalid document/query content in errors.
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        raise HTTPException(415, "请提交本地检索关键词。")
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > 2048:
+            raise HTTPException(413, "检索请求过长。")
+        raw.extend(chunk)
+    try:
+        body = data.SearchRequest.model_validate_json(raw)
+    except ValueError as exc:
+        raise HTTPException(422, "请选择工程并输入 1–64 个可见字符。") from exc
+    return await run_in_threadpool(_access, body.project_id, query=body.query)
 
 
 @router.get("/{material_id}")

@@ -46,7 +46,7 @@ export function SurveyWorkspace({ studio, tab, inspectorTarget }:
 
   if (!inspectorTarget) return null;
   return <>
-    {documents && <ProjectMaterialsPanel misplaced={misplaced} onDismiss={() => setMisplaced(false)} />}
+    {documents && <ProjectMaterialsPanel onTool={model.setDocumentTool} misplaced={misplaced} onDismiss={() => setMisplaced(false)} />}
     {studio === "site" && tab === "intake" && model.mapDrawMode === "none" && (
       <div data-testid="boundary-drop-target"
         onDragOver={event => { event.preventDefault(); event.stopPropagation(); }}

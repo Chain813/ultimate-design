@@ -815,6 +815,8 @@ def test_image_connectivity(payload: dict[str, Any] = Body(default_factory=dict)
 @router.get("/llm-metrics", dependencies=[Depends(verify_session_token)])
 def read_llm_metrics() -> dict[str, Any]:
     """Return LLM token and latency metrics from src.utils.llm_monitor."""
+    from src.utils.llm_monitor import summarize_usage
+
     records = get_llm_metrics() or []
     total_calls = len(records)
     total_tokens = sum(int(r.get("total_tokens", 0) or 0) for r in records)
@@ -828,6 +830,11 @@ def read_llm_metrics() -> dict[str, Any]:
     return {
         "status": "ok",
         "total_calls": total_calls,
+        "token_basis": "estimated",
+        "estimated_calls": sum(r.get("token_basis") == "estimated" for r in records),
+        "usage_summary": summarize_usage(records),
+        **({"avg_latency_ms": round(sum(r["latency_sec"] for r in records) * 1000 / total_calls, 1)}
+           if total_calls else {}),
         "total_tokens": total_tokens,
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,

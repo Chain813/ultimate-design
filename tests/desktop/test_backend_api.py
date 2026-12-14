@@ -168,13 +168,22 @@ def test_03_diagnosis_fused_plots_mpi_syntax_mvt_binary_and_datav(client: TestCl
     # 2. /api/v1/diagnosis/mpi/compute
     r_mpi = client.post(
         "/api/v1/diagnosis/mpi/compute",
-        json={"weights": {"w_poi": 45.0, "w_soc": 30.0, "w_env": 25.0}},
+        json={"project_id": fp_data["active_project_id"], "weights": {"w_poi": 45.0, "w_soc": 30.0, "w_env": 25.0}},
     )
     assert r_mpi.status_code == 200
     mpi_data = r_mpi.json()
-    assert mpi_data["status"] == "ok"
-    assert len(mpi_data["ranking"]) >= 1
-    assert mpi_data["top_score"] > 0
+    # The bundled footprints have incomplete floor evidence; display heights cannot fill in scores.
+    # The fully observed positive case lives in test_scores_bound_to_observations_and_project.
+    assert mpi_data["status"] == "missing_data" and mpi_data["missing_layers"] == []
+    assert mpi_data["missing_metrics"] == ["avg_floor"] and not mpi_data["simulated"]
+    assert mpi_data["ranking"] == mpi_data["mpi_ranking"] == mpi_data["eligible_scores"] == []
+    assert mpi_data["top_score"] is None and mpi_data["comparable"] is False
+    assert len(mpi_data["incomplete"]) == fp_data["count"] > 0
+    assert {p["plot_id"] for p in mpi_data["incomplete"]} == {p["plot_id"] for p in fp_data["plots"]}
+    for plot in mpi_data["incomplete"]:
+        assert plot["missing_metrics"] == ["avg_floor"] and plot["avg_floor"] is None
+        assert plot["floor_samples"] < plot["bldg_count"]
+        assert plot["rank"] is None and plot["mpi_score"] is None
 
     # 3. /api/v1/diagnosis/spatial-syntax/run
     r_syn = client.post("/api/v1/diagnosis/spatial-syntax/run")
@@ -336,7 +345,25 @@ def test_05_aigc_stage10_and_stage15(client: TestClient, monkeypatch) -> None:
     assert r_p10.status_code == 200
     p10_data = r_p10.json()
     assert p10_data["status"] == "ok"
-    assert len(p10_data["radar_metrics"]) >= 5
+    # No verified cohort score on the demo. Keep the four measured axes, not a fabricated MPI.
+    tp = p10_data["target_plot"]
+    assert tp["mpi"] is tp["mpi_score"] is None
+    axes = {
+        "绿视率 (GVI)": "gvi_mean", "天空开敞度 (SVF)": "svf_mean",
+        "界面围合度": "enclosure_mean", "POI 活力密度": "poi_count",
+    }
+    metrics = p10_data["radar_metrics"]
+    assert len(metrics) == len(axes)
+    assert {axis["dimension"] for axis in metrics} == set(axes)
+    for axis in metrics:
+        assert axis["raw"] is not None and axis["raw"] == tp[axes[axis["dimension"]]]
+        assert 0 <= axis["value"] <= 100
+    # A verified zero must still produce a fifth axis. Scope verification is covered separately.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(detail_aigc, "resolve_project_plot", lambda *_: ({**tp, "mpi": 0, "mpi_score": 0}, []))
+        profile = client.get("/api/v1/aigc/stage10/profile")
+        assert profile.status_code == 200
+        assert profile.json()["radar_metrics"] == [{"dimension": "MPI 更新潜力", "value": 0, "raw": 0}, *metrics]
     assert "statutory_redlines" in p10_data
     assert "before_after" in p10_data
 

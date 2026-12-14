@@ -58,7 +58,7 @@ async function fixture(t) {
     h.control.ref.current=h.input;
     return null;
   });
-  h.add=()=>all(h.tree).find(el=>el.props.children?.includes?.("添加 GeoJSON") && el.type==="button").props;
+  h.add=()=>all(h.tree).find(el=>el.props.children?.includes?.("添加叠加文件") && el.type==="button").props;
   h.find=name=>all(h.tree).find(el=>el.props["aria-label"]===name || el.props.children===name)?.props;
   h.choose=()=>act(()=>h.add().onClick());
   h.select=(...files)=>act(()=>h.control.onChange({currentTarget:{files}}));
@@ -69,7 +69,7 @@ async function fixture(t) {
 
 test("only the deliberately selected GeoJSON File is sent, once; no path, analysis or auto-locate",async t=>{
   const h=await fixture(t);
-  assert.equal(h.control.accept,".geojson,.json");
+  assert.equal(h.control.accept,".geojson,.json,.zip");
   assert.ok(!h.control.multiple);
   const file=new File(['{"type":"Point","coordinates":[102,31]}'],"test.GEOJSON");
   await h.select(file);
@@ -83,6 +83,11 @@ test("only the deliberately selected GeoJSON File is sent, once; no path, analys
   assert.deepEqual(h.events,[]);
   await h.choose(); await h.select(new File(["{}"],"x.json"));
   assert.equal(h.files.length,2);
+  const zip=new File(["selected"],"方案.ZIP");
+  await h.choose(); await h.select(zip); await h.select(zip);
+  assert.equal(h.files.length,3);
+  assert.equal(h.files[2],zip);
+  assert.deepEqual(h.events,[]);
 });
 
 test("unsupported, empty, oversized, multiple and dropped files cannot enter the survey flow",async t=>{

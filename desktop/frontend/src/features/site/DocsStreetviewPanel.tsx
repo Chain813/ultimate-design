@@ -1,18 +1,24 @@
 import { Camera, FileText, FolderOpen, KeyRound, Settings, Sparkles } from "lucide-react";
 import { AppleButton } from "../../components/ui/AppleButton";
 import { InspectorSection } from "../../components/ui/InspectorSection";
-import { StatusDot } from "../../components/ui/MetricRow";
 import { apiPost } from "../../services/apiClient";
-import { percentPointValue } from "../../utils/metrics";
 import {
   StreetviewDirectionCard,
   formatFriendlyStreetviewError,
   type SurveyWorkspaceModel,
 } from "../site/useSurveyWorkspace";
 
+function measured(value: number | null | undefined) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100
+    ? value.toFixed(1) + "%" : "未测";
+}
+
 export function DocsStreetviewPanel({ model }: { model: SurveyWorkspaceModel }) {
   const {
     setSettingsOpen,
+    documentTool,
+    setDocumentTool,
+    markitdownError,
     loadingCatalog,
     markitdownInputText,
     setMarkitdownInputText,
@@ -45,8 +51,16 @@ export function DocsStreetviewPanel({ model }: { model: SurveyWorkspaceModel }) 
 
   return (
     <div className="px-3.5 pb-4">
-      <InspectorSection
-        title="规划文本快速萃取"
+      <div role="group" aria-label="资料工具" className="mb-3 flex flex-wrap gap-2">
+        {(["text", "street"] as const).map(tool => (
+          <AppleButton key={tool} type="button" aria-pressed={documentTool === tool}
+            variant={documentTool === tool ? "tinted" : "plain"} onClick={() => setDocumentTool(tool)}>
+            {tool === "text" ? "提取文本" : "街景与照片"}
+          </AppleButton>
+        ))}
+      </div>
+      {documentTool === "text" ? <InspectorSection
+        title="提取原文与关键词"
         action={
           <AppleButton
             variant="plain"
@@ -62,10 +76,11 @@ export function DocsStreetviewPanel({ model }: { model: SurveyWorkspaceModel }) 
         <div className="space-y-2.5">
           <label className="block space-y-1">
             <span className="text-[11.5px] font-medium text-[var(--label-secondary)]">
-              用于阶段分析，不加入项目资料列表。可粘贴文字或导入 PDF / DOCX / MD。
+              粘贴文字或选择文档。结果写入当前工程的分析阶段，不加入项目资料列表。
             </span>
             <textarea
               rows={4}
+              disabled={runningMarkitdown}
               value={markitdownInputText}
               onChange={(e) => setMarkitdownInputText(e.target.value)}
               className="apple-field w-full p-2.5 text-[12px] leading-relaxed"
@@ -77,17 +92,21 @@ export function DocsStreetviewPanel({ model }: { model: SurveyWorkspaceModel }) 
             className="w-full"
             onClick={() => handleRunMarkitdown(false)}
             loading={runningMarkitdown}
+            disabled={!markitdownInputText.trim()}
           >
             <Sparkles size={13} />
-            <span>{runningMarkitdown ? "正在萃取关键指标…" : "萃取管控要点与指标"}</span>
+            <span>{runningMarkitdown ? "正在提取…" : "提取粘贴的文本"}</span>
           </AppleButton>
 
           {runningMarkitdown && !markitdownResult && (
             <div className="ud-shimmer h-20 rounded-[10px] bg-[var(--surface-secondary)]" />
           )}
 
+          {markitdownError && <p role="alert" className="text-xs text-[var(--status-err)]">{markitdownError}</p>}
           {markitdownResult && (
             <div className="apple-inset-group space-y-2 p-3">
+              {markitdownResult.partial && <p role="status" className="text-xs">仅提取了部分文字，请核对原文。</p>}
+              {!markitdownResult.keywords.length && <p className="text-xs">未匹配到规划关键词。</p>}
               <div className="flex flex-wrap items-center gap-1.5">
                 {markitdownResult.keywords.map((kw, i) => (
                   <span key={i} className="apple-badge-accent">
@@ -101,13 +120,10 @@ export function DocsStreetviewPanel({ model }: { model: SurveyWorkspaceModel }) 
             </div>
           )}
         </div>
-      </InspectorSection>
-
-      <InspectorSection
-        title="四向街景检视与绿视率"
+      </InspectorSection> : <InspectorSection
+        title="四向照片与街景指标"
         action={
           <span className="inline-flex items-center gap-1.5 text-[11px] text-[var(--label-secondary)]">
-            <StatusDot status={svHasBaiduAk ? "ok" : "idle"} />
             <span>{svHasBaiduAk ? "AK 已配置" : "离线/本地"}</span>
           </span>
         }
@@ -140,19 +156,19 @@ export function DocsStreetviewPanel({ model }: { model: SurveyWorkspaceModel }) 
             <div className="apple-stat-tile">
               <dt className="text-[10.5px] text-[var(--label-secondary)]">绿视率 GVI</dt>
               <dd className="mt-0.5 text-[15px] font-semibold text-[var(--label-primary)]">
-                {percentPointValue(activeSvPoint?.gvi, 0).toFixed(1)}%
+                {measured(activeSvPoint?.gvi)}
               </dd>
             </div>
             <div className="apple-stat-tile">
               <dt className="text-[10.5px] text-[var(--label-secondary)]">天空开阔</dt>
               <dd className="mt-0.5 text-[15px] font-semibold text-[var(--label-primary)]">
-                {percentPointValue(activeSvPoint?.svf, 0).toFixed(1)}%
+                {measured(activeSvPoint?.svf)}
               </dd>
             </div>
             <div className="apple-stat-tile">
               <dt className="text-[10.5px] text-[var(--label-secondary)]">界面占比</dt>
               <dd className="mt-0.5 text-[15px] font-semibold text-[var(--label-primary)]">
-                {percentPointValue(activeSvPoint?.bvi, 0).toFixed(1)}%
+                {measured(activeSvPoint?.bvi)}
               </dd>
             </div>
           </dl>
@@ -311,7 +327,7 @@ export function DocsStreetviewPanel({ model }: { model: SurveyWorkspaceModel }) 
             </div>
           )}
         </div>
-      </InspectorSection>
+      </InspectorSection>}
     </div>
   );
 }

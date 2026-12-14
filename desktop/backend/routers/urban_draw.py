@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 import uuid
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -381,13 +381,148 @@ def delete_urban_draw_session() -> dict[str, Any]:
 # ═══════════════════════════════════════════════════════════════════
 
 
+# Canonical UrbanDraw wallet contract: one yuan = 10,000 native units, not 10**6.
+# Never use this scale for an arbitrary Gemini gateway, or reconstruct a price from a wallet delta.
+_UD_SCALE = 10_000
+_ACTIVITY_LIMIT = 20
+
+
+def _wallet_source_ok(mode: str) -> bool:
+    if mode == "device":
+        # Web operations always use the fixed no-redirect origin in _upstream_request.
+        return True
+    base = str(get_effective_setting("GEMINI_API_BASE_URL", "") or "").strip()
+    return mode == "manual_key" and _official_origin(base)
+
+
+def _official_origin(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        url = urlsplit(value)
+        return (url.scheme == "https" and url.hostname in ("draw.239020.xyz", "draw.jiyan.ink")
+                and url.port in (None, 443) and url.username is None and url.password is None
+                and not url.query and not url.fragment)
+    except ValueError:
+        return False
+
+
+def _known_wallet_contract(data: dict[str, Any]) -> bool:
+    return (data.get("micro_per_yuan", _UD_SCALE) == _UD_SCALE
+            and data.get("credit_unit", "CNY") in ("CNY", "人民币余额（元）")
+            and data.get("site_name", "UrbanDraw") == "UrbanDraw"
+            and all(key not in data or _official_origin(data[key]) for key in ("web_base_url", "api_base_url")))
+
+
+def _native_int(value: Any) -> int | None:
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,16}", value):
+        value = int(value)
+    return value if type(value) is int and abs(value) <= 2**53 - 1 else None
+
+
+def _wallet_amount(data: dict[str, Any]) -> tuple[int | None, str | None]:
+    micro = _native_int(data.get("balance_micro"))
+    for key in ("balance_yuan_exact", "balance_yuan"):
+        amount = str(data.get(key, "")).strip()
+        if re.fullmatch(r"-?[0-9]{1,16}(?:\.[0-9]{1,4})?", amount):
+            return micro, amount
+    if micro is None or not _known_wallet_contract(data):
+        return None, None
+    yuan, rest = divmod(abs(micro), _UD_SCALE)
+    return micro, f"{'-' if micro < 0 else ''}{yuan}.{rest:04d}"
+
+
+def _activity_rows(raw: list) -> tuple[list[dict[str, Any]], bool]:
+    """Project only native amounts and a ledger ID/time. No account, key, reason or billing metadata."""
+    from datetime import datetime
+
+    rows, seen = [], set()
+    for item in raw[:_ACTIVITY_LIMIT]:
+        if not isinstance(item, dict):
+            continue
+        row_id = _native_int(item.get("id"))
+        delta = _native_int(item.get("delta_micro"))
+        after = _native_int(item.get("balance_after_micro"))
+        if not row_id or row_id < 0 or row_id in seen or delta is None:
+            continue
+        if after is None and item.get("balance_after_micro") is not None:
+            continue
+        stamp = item.get("created_at")
+        if not isinstance(stamp, str) or len(stamp) != 20:
+            continue
+        try:
+            datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            continue
+        kind = item.get("kind")
+        if kind not in ("prehold", "refund", "adjustment", "movement"):
+            continue
+        status = item.get("settlement") if kind == "prehold" and delta < 0 else None
+        amount = _native_int(item.get("settled_micro"))
+        if status in ("preheld", "reconcile_needed"):
+            amount = None
+        elif not ((status == "settled" and amount is not None and amount >= 0)
+                  or (status == "refunded" and amount == 0)):
+            amount = status = None
+        seen.add(row_id)
+        rows.append({"id": row_id, "created_at": stamp, "kind": kind, "delta_micro": delta,
+                     "balance_after_micro": after, "settlement": status, "settled_micro": amount})
+    return rows, len(raw) != len(rows)
+
+
+@router.get("/wallet/activity")
+def get_urban_draw_activity(request: Request) -> JSONResponse:
+    """Read only one page of the current account's wallet; no fallback to privileged /me."""
+    import httpx
+
+    def result(status: str, **fields: Any) -> JSONResponse:
+        return JSONResponse({"status": status, **fields}, headers={"Cache-Control": "no-store"})
+
+    params = request.query_params
+    before = _native_int(params.get("before"))
+    if params and (len(params.multi_items()) != 1 or before is None or before <= 0):
+        raise HTTPException(400, "流水分页参数无效")
+    token, mode, owner, epoch, _ = _resolve_active_auth()
+    if not token:
+        return result("disconnected")
+    if (not _wallet_source_ok(mode) or not owner or
+            not token.startswith("ud_dev_" if mode == "device" else "ud_live_")):
+        return result("unavailable")
+    path = "/api/wallet/transactions" + (f"?before={before}" if before else "")
+    try:
+        resp = _upstream_request("GET", path, headers={"Authorization": f"Bearer {token}"})
+    except httpx.HTTPError:
+        return result("unavailable")
+    if _resolve_active_auth()[1:4] != (mode, owner, epoch) or not _wallet_source_ok(mode):
+        return result("changed")
+    if resp.status_code in (401, 403, 404, 429):
+        return result({401: "restricted", 403: "restricted", 404: "unsupported", 429: "limited"}[resp.status_code])
+    if resp.status_code != 200:
+        return result("unavailable")
+    payload = _parse_json_dict(resp)
+    logs = payload.get("rows")
+    if (payload.get("status") != "ok" or payload.get("micro_per_yuan") != _UD_SCALE
+            or payload.get("limit") != _ACTIVITY_LIMIT or not isinstance(logs, list)
+            or not _known_wallet_contract(payload) or "next_before" not in payload):
+        return result("unavailable")
+    rows, partial = _activity_rows(logs)
+    ids = [r["id"] for r in rows]
+    if ids != sorted(ids, reverse=True) or (before and ids and ids[0] >= before):
+        return result("unavailable")
+    cursor = _native_int(payload["next_before"])
+    if payload["next_before"] is not None and (
+            len(rows) != _ACTIVITY_LIMIT or cursor != rows[-1]["id"] or partial):
+        return result("unavailable")
+    return result("ok", rows=rows, partial=partial, limit=_ACTIVITY_LIMIT, micro_per_yuan=_UD_SCALE, next_before=cursor)
+
+
 @router.get("/wallet")
 def get_urban_draw_wallet() -> dict[str, Any]:
     """Fetch UrbanDraw wallet summary using active device session or relay `ud_live_` key."""
-    token, auth_mode, _, _, session_meta = _resolve_active_auth()
+    token, auth_mode, owner, epoch, session_meta = _resolve_active_auth()
     relay_active = _is_relay_active_in_settings()
 
-    if not token:
+    if not token or not _wallet_source_ok(auth_mode):
         return {
             "connected": False,
             "available": False,
@@ -428,6 +563,11 @@ def get_urban_draw_wallet() -> dict[str, Any]:
             "merchant_name": DEFAULT_MERCHANT_NAME,
         }
 
+    if _resolve_active_auth()[1:4] != (auth_mode, owner, epoch) or not _wallet_source_ok(auth_mode):
+        return {"connected": False, "available": False, "auth_mode": "", "email_masked": "", "username": "",
+                "balance_micro": None, "balance_yuan": None, "alipay_ready": False,
+                "site_name": "UrbanDraw", "credit_unit": "CNY", "merchant_name": DEFAULT_MERCHANT_NAME}
+
     if resp.status_code in (401, 403):
         return {
             "connected": False,
@@ -462,7 +602,7 @@ def get_urban_draw_wallet() -> dict[str, Any]:
         }
 
     raw_data = _strip_secret_fields(_parse_json_dict(resp))
-    if not raw_data:
+    if not raw_data or raw_data.get("status", "ok") != "ok":
         return {
             "connected": True,
             "available": False,
@@ -478,20 +618,7 @@ def get_urban_draw_wallet() -> dict[str, Any]:
             "merchant_name": DEFAULT_MERCHANT_NAME,
         }
 
-    raw_micro = raw_data.get("balance_micro")
-    balance_micro: int | None = None
-    if raw_micro is not None:
-        try:
-            balance_micro = int(raw_micro)
-        except (TypeError, ValueError):
-            balance_micro = None
-
-    raw_yuan = raw_data.get("balance_yuan")
-    balance_yuan: str | None = None
-    if raw_yuan is not None and str(raw_yuan).strip() != "":
-        balance_yuan = str(raw_yuan).strip()
-    elif balance_micro is not None:
-        balance_yuan = f"{balance_micro / 1_000_000:.2f}"
+    balance_micro, balance_yuan = _wallet_amount(raw_data)
 
     if balance_micro is None and balance_yuan is None:
         return {

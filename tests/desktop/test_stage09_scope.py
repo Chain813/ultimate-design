@@ -111,6 +111,18 @@ def no_saved(qa):
         assert not db.execute("SELECT 1 FROM stage_bus WHERE stage_code='09'").fetchall()
 
 
+def test_memory_fallback_from_locked_workspace_cannot_publish_or_read(qa, monkeypatch):
+    assert qa.client.get(BASE + "/state", headers=AUTH).status_code == 200
+    # Reproduce the engine's fallback when the persistent project is held by another process.
+    with duckdb.connect(":memory:") as fallback, monkeypatch.context() as scoped:
+        scoped.setitem(qa.engine._connections, "north", fallback)
+        assert qa.client.get(BASE + "/state", headers=AUTH).status_code == 409
+        assert generate(qa).status_code == 409
+        assert not qa.calls and not qa.targets and not qa.writes
+    assert qa.client.get(BASE + "/state", headers=AUTH).status_code == 200
+    no_saved(qa)
+
+
 def test_wrong_project_before_dispatch_rejected_without_model_or_writes(qa):
     change(qa, "south")
     assert generate(qa).status_code == 409

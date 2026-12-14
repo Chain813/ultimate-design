@@ -47,8 +47,8 @@ export function ProjectOverlayPanel({ model, onLocate }: Props) {
       setWarning("工程或图层版本已变化，请重新选择。");
       return;
     }
-    if (input.files?.length !== 1 || !/^[^.].*\.(geojson|json)$/i.test(file.name)) {
-      setWarning("每次请选择一个 .geojson 或 .json 文件。");
+    if (input.files?.length !== 1 || !/^[^.].*\.(geojson|json|zip)$/i.test(file.name)) {
+      setWarning("每次请选择一个 GeoJSON 文件或单图层 Shapefile ZIP。");
       return;
     }
     if (!file.size || file.size > 4 * 1024 * 1024) {
@@ -66,23 +66,28 @@ export function ProjectOverlayPanel({ model, onLocate }: Props) {
     }
   }
 
-  return <section aria-label="独立 GeoJSON 叠加" className="space-y-2 text-[11px] text-[#1d1d1f]"
+  return <section aria-label="独立文件叠加" className="space-y-2 text-[11px] text-[#1d1d1f]"
     onDragOver={(e) => { e.preventDefault(); e.stopPropagation(); }}
     onDrop={(e) => {
       e.preventDefault(); e.stopPropagation();
-      setWarning("请点「添加 GeoJSON」选择文件，此处不会导入业务图层。");
+      setWarning("请点「添加叠加文件」选择文件，此处不会导入业务图层。");
     }}>
     <div className="flex flex-wrap items-center gap-1.5">
       <span className="min-w-0 flex-1 truncate font-semibold" title={projectId}>工程 · {projectId}</span>
       {revision !== null && <span className="tabular-nums text-[#515154]">{layers.length}/16 层 · 版本 {revision}</span>}
       <button type="button" onClick={choose} disabled={!mayUpload}
         className={action + " inline-flex items-center gap-1 bg-[#0064c8] text-white hover:bg-[#004e9c]"}>
-        <Plus size={13} aria-hidden="true"/>添加 GeoJSON
+        <Plus size={13} aria-hidden="true"/>添加叠加文件
       </button>
-      <input ref={picker} type="file" hidden aria-label="选择叠加图层文件" accept=".geojson,.json"
+      <input ref={picker} type="file" hidden aria-label="选择叠加图层文件" accept=".geojson,.json,.zip"
         onChange={(e) => void selected(e.currentTarget)}/>
     </div>
-    <p className="leading-4 text-[#515154]">仅作地图展示，添加即保存，不替换研究红线或参与分析。仅支持二维 WGS84 经纬度的 .geojson / .json，每个文件最多 4 MiB、5,000 个要素、10 万个坐标点。</p>
+    <p className="leading-4 text-[#515154]">仅作展示，添加即保存，不替换研究红线或参与分析。支持二维 GeoJSON（WGS84）或单图层 Shapefile ZIP。每个文件最多 4 MiB、5,000 个要素、10 万个点。</p>
+    <details className="text-[#515154]">
+      <summary className="cursor-pointer">Shapefile ZIP 要求</summary>
+      ZIP 根目录仅放同名 SHP、SHX、DBF、PRJ；非 ASCII 属性另附 CPG（UTF-8 或 GBK / GB18030）。
+      仅识别标准 WGS84（4326）和 Web Mercator（3857），后者转为经纬度。每条线或面不超过 256 个部分。
+    </details>
     <p role="status" className="font-medium text-[#275887]">
       {phase === "loading" ? "读取中…" : phase === "saving" ? "写入中…" : phase === "error" ? "请重载后核对图层"
         : dirty ? "样式预览未保存，请先保存或重载再添加。" : full ? "已达 16 层上限。" : layers.length ? "已保存 · 上方图层优先显示" : "本工程尚无独立叠加图层。"}

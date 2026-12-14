@@ -29,7 +29,7 @@ const routes = {
   strategy: ["vision", "negotiation", "matrix"],
   masterplan: ["landuse", "systems"],
   studio: ["aigc", "detail"],
-  delivery: ["phasing", "guideline", "atlas", "hearing"],
+  delivery: ["atlas", "guideline", "phasing", "hearing"],
 };
 const shortcutOrder = ["overview", ...Object.keys(routes), "nano-banana"];
 
@@ -51,6 +51,9 @@ test("all existing tabs, stage destinations and legacy hashes retain their meani
   };
   for (const [route, stage] of Object.entries(legacy)) assert.deepEqual(parse("#/" + route), STAGE_STUDIOS[stage]);
   assert.deepEqual(parse("#/home"), {studio:"overview"});
+  assert.deepEqual(parse("#/delivery"),STAGE_STUDIOS["13"]);
+  assert.deepEqual(parse("#/wb3"),STAGE_STUDIOS["13"]);
+  assert.equal(hash("delivery"),"#/delivery/atlas");
   assert.deepEqual(parse("#/nano-banana"), {studio:"nano-banana", tab:"image"});
   assert.deepEqual(parse("#/nano-banana/video"), {studio:"nano-banana", tab:"video"});
   assert.equal(hash("datav-popout"), null);
@@ -132,7 +135,7 @@ test("five task categories route directly, plus an independent fixed Nano Banana
   const {state, sidebar, find} = fixture();
   const targets = {
     "项目概览":["overview","projects"], "数据与底图":["site","intake"], "分析与策略":["diagnosis","syntax"],
-    "设计与对比":["studio","aigc"], "成果交付":["delivery","phasing"], "Nano Banana 画室":["nano-banana","image"],
+    "设计与对比":["studio","aigc"], "成果交付":["delivery","atlas"], "Nano Banana 画室":["nano-banana","image"],
   };
   assert.deepEqual(sidebar().filter((b) => b["aria-label"] in targets).map((b) => b["aria-label"]), Object.keys(targets));
   for (const [name, destination] of Object.entries(targets)) {
@@ -174,7 +177,7 @@ test("all task actions work with the inspector hidden and either sidebar width",
   }
 });
 
-test("real store, toolbar and inspector are independent and never substitute AI for the task panel", () => {
+test("real store, context controls and inspector are independent and never substitute AI for the task panel", () => {
   const {useStudioStore} = load("store/useStudioStore.ts", {
     zustand:dep("zustand"), "../services/apiClient":{}, "./studioRegistry":registry,
   },{location:{hash:""}});
@@ -183,7 +186,7 @@ test("real store, toolbar and inspector are independent and never substitute AI 
     "../../store/studioRegistry":registry,"../../store/useStudioStore":{useStudioStore:get},
     "lucide-react":dep("lucide-react"),
   };
-  const {UnifiedToolbar} = load("components/shell/UnifiedToolbar.tsx",{
+  const {ContextTools} = load("components/shell/UnifiedToolbar.tsx",{
     ...deps, react:{useEffect(){}}, "../../services/apiClient":{},
     "../../store/updateState":{useUpdateState:()=>({})},
     "../ui/AppleButton":{AppleButton:"button"},"./ProjectSwitcherMenu":{},
@@ -191,7 +194,7 @@ test("real store, toolbar and inspector are independent and never substitute AI 
   const {InspectorDrawer} = load("components/shell/InspectorDrawer.tsx",{
     ...deps,"../ui/SegmentedControl":{SegmentedControl:"segment"},
   });
-  const toggle=()=>buttons(UnifiedToolbar({})).find(b=>b["data-testid"]==="toolbar-copilot");
+  const toggle=()=>buttons(ContextTools({})).find(b=>b["data-testid"]==="toolbar-copilot");
   for(const folded of [true,false]) {
     get().setInspectorOpen(!folded);
     assert.equal(toggle()["aria-expanded"],false);

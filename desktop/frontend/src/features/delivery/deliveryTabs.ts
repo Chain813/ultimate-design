@@ -1,8 +1,8 @@
 export const deliveryTabs = [
-  { id: "phasing", label: "分期甘特图" },
-  { id: "guideline", label: "九章法定导则" },
-  { id: "atlas", label: "A3 图册与工程导出" },
-  { id: "hearing", label: "规范与听证会" },
+  { id: "atlas", label: "出图与交付" },
+  { id: "guideline", label: "导则草稿与依据" },
+  { id: "phasing", label: "分期计划" },
+  { id: "hearing", label: "模拟听证" },
 ] as const;
 
 export type DeliveryTab = (typeof deliveryTabs)[number]["id"];
@@ -12,6 +12,8 @@ export function resolveDeliveryTab(tab?: string): DeliveryTab {
     case "12":
     case "guideline":
       return "guideline";
+    case undefined:
+    case "":
     case "13":
     case "delivery":
     case "atlas":

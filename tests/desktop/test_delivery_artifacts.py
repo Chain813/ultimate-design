@@ -219,3 +219,57 @@ def test_locked_plot_switch_before_and_during_export_does_not_publish(app, monke
     assert not list(tmp_path.rglob("*.dxf"))
     assert not list(tmp_path.rglob("*.docx"))
     assert records(client)["artifacts"] == []
+
+
+def test_docx_first_export_only_creates_the_active_ledger(app):
+    client, _, tmp_path, _ = app
+    project = tmp_path / "projects" / "qa-A"
+    ledger = project / "delivery-receipts"
+    project.rmdir()  # The private fixture pre-creates empty directories; real cold start does not.
+    assert records(client)["artifacts"] == []
+    assert not project.exists()
+    assert post(client, "stage12/export-docx", project_id="qa-B", target_plot_id=None, content="wrong").status_code == 409
+    assert post(client, "stage12/export-docx", target_plot_id=None, content="").status_code == 422
+    assert not project.exists()
+    result = post(client, "stage12/export-docx", target_plot_id=None, content="COLD_START")
+    assert result.status_code == 200, result.text
+    item = result.json()
+    path = Path(item["output_path"])
+    assert "COLD_START" in "\n".join(p.text for p in Document(path).paragraphs)
+    assert item["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert records(client)["artifacts"] == [{k: v for k, v in item.items() if k not in {"title", "docx_path"}}]
+    assert list(project.iterdir()) == [ledger]
+    assert len(list(ledger.iterdir())) == 1
+    assert not (project.parent / "qa-B" / "delivery-receipts").exists()
+
+
+@pytest.mark.parametrize("change", ["switch", "return", "project_link", "ledger_link"])
+def test_docx_cold_export_rejects_stale_or_redirected_workspaces(app, monkeypatch, change):
+    import os
+
+    client, switch, tmp_path, _ = app
+    project = tmp_path / "projects" / "qa-A"
+    project.rmdir()
+    original = routes.generate_official_word_doc
+
+    def changed(**kwargs):
+        doc = original(**kwargs)
+        if change in ("switch", "return"):
+            switch("qa-B")
+            if change == "return":
+                switch("qa-A")
+                registry = project.parent / "registry.json"
+                stamp = registry.stat().st_mtime_ns + 1_000_000_000
+                os.utime(registry, ns=(stamp, stamp))
+        else:
+            # Model a Windows junction without creating links or requiring elevated privileges.
+            link = project if change == "project_link" else project / "delivery-receipts"
+            real = Path.is_junction
+            monkeypatch.setattr(Path, "is_junction", lambda path: path == link or real(path))
+        return doc
+
+    monkeypatch.setattr(routes, "generate_official_word_doc", changed)
+    assert post(client, "stage12/export-docx", target_plot_id=None, content="stale").status_code == 409
+    assert not project.exists()
+    assert not list(tmp_path.rglob("*.docx"))
+    assert not list(tmp_path.rglob("delivery-receipts"))

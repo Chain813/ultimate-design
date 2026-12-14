@@ -53,14 +53,19 @@ function visible(tree) {
 }
 
 async function panel(t, options={}) {
-  const h={project:"north",reads:[],writes:[],items:[],...options};
+  const h={project:"north",reads:[],writes:[],searches:[],items:[],...options};
   const state=()=>({activeProjectId:h.project,inspectorOpen:h.inspectorOpen,setInspectorOpen:value=>{h.inspectorOpen=value}});
   const useStudioStore=Object.assign(select=>select(state()),{getState:state});
   const api={
     apiGet:async (path,query)=>{
-      assert.ok(path===url || path===url+"/"+base.id);
+      assert.ok(path===url || path===url+"/"+base.id || h.items.some(item=>path===url+"/"+item.id));
       h.reads.push([path,query]);
       return h.read ? h.read(path,query) : {project_id:query.project_id,items:h.items};
+    },
+    apiPost:async (path,body)=>{
+      assert.equal(path,url+"/search");assert.deepEqual(Object.keys(body).sort(),["project_id","query"]);
+      h.searches.push(body);
+      return h.search();
     },
     apiUpload:async (path,form)=>{
       assert.equal(path,url+"/upload");
@@ -73,7 +78,7 @@ async function panel(t, options={}) {
     "../../store/useStudioStore":{useStudioStore},"../../services/apiClient":api,
   });
   const draw=mount(t,()=>{
-    const host=ProjectMaterialsPanel({misplaced:h.misplaced,onDismiss:()=>{h.misplaced=false;}});
+    const host=ProjectMaterialsPanel({misplaced:h.misplaced,onTool:tool=>{h.tool=tool;},onDismiss:()=>{h.misplaced=false;}});
     assert.equal(host.key,h.project);
     h.tree=host.type(host.props);
     return null;
@@ -85,6 +90,8 @@ async function panel(t, options={}) {
     assert.ok(node,"Missing control: "+name);
     return node.props;
   };
+  h.type=value=>act(()=>{h.control(phrase).onChange({currentTarget:{value}});});
+  h.submit=()=>{h.control("检索项目资料").onSubmit({preventDefault(){}});};
   h.click=name=>act(()=>{h.control(name).onClick();});
   h.select=files=>act(()=>{h.control("material-file").onChange({currentTarget:{files,value:""}});});
   await h.render();
@@ -177,8 +184,116 @@ test("image-only, failed, partial and empty are distinct from a fully parsed fil
 test("the original inspector is accessible without reparsing or uploading files",async t=>{
   const h=await panel(t,{misplaced:true});
   assert.match(h.text(),/请把文件拖到/);
-  await h.click("打开快速萃取与街景");
+  await h.click("打开街景与照片");
+  assert.equal(h.tool,"street");assert.equal(h.inspectorOpen,true);
+  h.inspectorOpen=false;await h.render();
+  await h.click("打开文本提取");
+  assert.equal(h.tool,"text");
   assert.equal(h.inspectorOpen,true);
   assert.equal(h.reads.length,1);
   assert.equal(h.writes.length,0);
+});
+
+
+const phrase="本地检索关键词";
+function bodyHit(text="水系", overrides={}) {
+  return {material_id:base.id,sha256:base.sha256,number:3,start:0,end:[...text].length,text,...overrides};
+}
+
+function found(hits=[bodyHit()], extra={}) {
+  return {project_id:"north",hits,more:false,...extra};
+}
+
+test("only explicit local search returns a source; a verified click opens its real page, not preview position",async t=>{
+  const item={...base,character_count:6};
+  const h=await panel(t,{items:[item],search:()=>found([bodyHit("😀水系图")])});
+  assert.match(h.text(),/可本地检索/);
+  assert.match(h.text(),/AI 未接入/);
+  await h.type("  水系  ");
+  assert.deepEqual(h.searches,[]);
+  await act(()=>{h.submit();h.submit();});
+  assert.deepEqual(h.searches,[{project_id:"north",query:"水系"}]);
+  assert.equal(h.writes.length,0);
+  assert.equal(h.reads.length,1);
+  assert.match(h.text(),/第 3 页/);
+  assert.match(h.text(),/😀水系图/);
+  h.read=()=>({project_id:"north",item,blocks:[{number:1,text:"总则",heading:false},{number:3,text:"😀水系图",heading:false}]});
+  await h.click("source-"+base.id+"-3-0");
+  assert.equal(h.control("预览 "+base.name)["aria-expanded"],true);
+  assert.equal(h.control("下一段文字").disabled,true);
+  assert.equal(h.control("material-source").children,"😀水系图");
+  assert.equal(h.reads.length,2);
+  await h.type("未命中");
+  h.search=()=>found([]);
+  await act(h.submit);
+  assert.match(h.text(),/没有匹配/);
+  assert.doesNotMatch(h.text(),/😀水系图/);
+  assert.equal(h.writes.length,0);
+});
+
+test("empty, overlong, OCR and stale targets do not issue searches; only a new project can show its own result",async t=>{
+  const wait=deferred();
+  const item={...base,parse_status:"partial",image_units:1};
+  const h=await panel(t,{items:[item],search:()=>wait.promise});
+  assert.match(h.text(),/仅已提取部分可检索/);
+  for(const term of [""," ","字".repeat(65),"x\u0000y"]){
+    await h.type(term);await act(h.submit);
+  }
+  assert.equal(h.searches.length,0);
+  await h.type("水系");await act(h.submit);
+  assert.equal(h.searches.length,1);
+  h.project="south";h.items=[];await h.render();
+  await act(()=>wait.resolve(found()));
+  assert.doesNotMatch(h.text(),/水系|总图\.pdf/);
+  assert.equal(h.control(phrase).value,"");
+  const empty=await panel(t,{items:[{...base,parse_status:"needs_ocr",image_units:3,text_units:0,character_count:0}]});
+  assert.match(empty.text(),/无可检索文字/);
+  await empty.type("水");await act(empty.submit);
+  assert.equal(empty.searches.length,0);
+});
+
+test("timeout, wrong scope, hash, text or unit and overflow are never interpreted as zero matches",async t=>{
+  const h=await panel(t,{items:[base]});
+  for(const result of [
+    ()=>{throw new Error("本地检索超时");},
+    ()=>found([bodyHit()],{project_id:"south"}),
+    ()=>found([bodyHit("水系",{sha256:"f".repeat(64)})]),
+    ()=>found([bodyHit("水系",{number:99})]),
+    ()=>found([bodyHit("水系",{start:1})]),
+    ()=>found([bodyHit("错字")]),()=>found([bodyHit(),bodyHit()]),
+    ()=>found(Array(21).fill(bodyHit())),
+  ]){
+    h.search=result;
+    await h.type("水系");await act(h.submit);
+    assert.match(h.text(),/刷新/);
+    if(h.searches.length===1)assert.match(h.text(),/超时/);
+    assert.doesNotMatch(h.text(),/没有匹配|错字|第 3 页/);
+    await h.click("刷新项目资料");
+  }
+  assert.equal(h.searches.length,8);
+  assert.equal(h.writes.length,0);
+});
+
+test("a search citation cannot be rebound to unrelated preview text even with the same file hash",async t=>{
+  const h=await panel(t,{items:[base],search:()=>found()});
+  await h.type("水系");await act(h.submit);
+  h.read=()=>({project_id:"north",item:base,blocks:[{number:1,text:"前言",heading:false},{number:3,text:"不同",heading:false}]});
+  await h.click("source-"+base.id+"-3-0");
+  assert.match(h.text(),/无法核对|不匹配/);
+  assert.doesNotMatch(h.text(),/不同/);
+  assert.equal(h.writes.length,0);
+});
+
+test("identical display names resolve by immutable ID, digest and Unicode offset",async t=>{
+  const text="😀"+"街".repeat(191)+"水系";
+  const item={...base,id:"c".repeat(32),sha256:"d".repeat(64),text_units:1,character_count:194};
+  const hit=bodyHit("水系",{material_id:item.id,sha256:item.sha256,start:192,end:194});
+  const h=await panel(t,{items:[base,item],search:()=>found([hit])});
+  await h.type("水系");await act(h.submit);
+  const key="source-"+item.id+"-3-192";
+  assert.match(visible(h.control(key).children),/dddddddddddd/);
+  h.read=()=>({project_id:"north",item,blocks:[{number:3,text,heading:false}]});
+  await h.click(key);
+  assert.deepEqual(h.reads.at(-1),[url+"/"+item.id,{project_id:"north"}]);
+  assert.equal(h.control("material-source").children,"水系");
 });

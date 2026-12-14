@@ -1,4 +1,4 @@
-import { Compass, FileOutput, House, Layers, Map, Settings, Sparkles } from "lucide-react";
+import { Compass, FileOutput, House, Layers, Map, PanelLeftClose, PanelLeftOpen, Search, Settings, Sparkles } from "lucide-react";
 import type { RefObject } from "react";
 import { NANO_TOOL, SHELL_STUDIOS, shellStudio, TASK_GROUPS } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
@@ -34,8 +34,8 @@ const steps: Record<InspectorTabId, [short: string, input: string, output: strin
 type Section = (typeof SHELL_STUDIOS)[number];
 const shortcut = (item: Section) => "Ctrl+" + SHELL_STUDIOS.indexOf(item);
 
-export function FloatingSidebar({ sidebarRef }: { sidebarRef: RefObject<HTMLElement | null> }) {
-  const { activeStudio, activeInspectorTab, sidebarCollapsed: compact, navigateToStudio,
+export function FloatingSidebar({ sidebarRef, onCommand }: { sidebarRef: RefObject<HTMLElement | null>; onCommand: () => void }) {
+  const { activeStudio, activeInspectorTab, sidebarCollapsed: compact, setSidebarCollapsed, navigateToStudio,
     inspectorOpen, setInspectorOpen, setSettingsOpen,
     fusedPlots, fusedPlotsGeojson, lockedTargetPlot, loading } = useStudioStore();
   const current = shellStudio(activeStudio);
@@ -60,6 +60,17 @@ export function FloatingSidebar({ sidebarRef }: { sidebarRef: RefObject<HTMLElem
   return <nav ref={sidebarRef} aria-label="工作室导航" data-sidebar data-tour="sidebar-nav"
     className="apple-glass-regular absolute bottom-2.5 left-2.5 top-[68px] z-20 flex flex-col overflow-hidden rounded-[var(--radius-chrome)] p-1.5"
     style={{ width: compact ? 56 : 224 }}>
+    <div className={"mb-1.5 flex shrink-0 items-center gap-1 border-b border-[var(--sep-hairline)] pb-1.5 " + (compact ? "flex-col" : "")}>
+      <button type="button" aria-label="命令面板" title="搜索工作室、地块或命令 (Ctrl+K)" aria-haspopup="dialog"
+        className={button + " focus-visible:outline-2 focus-visible:outline-[var(--accent)]" + (compact ? "" : " min-w-0 flex-1")} onClick={onCommand}>
+        <Search size={16} className="shrink-0" />
+        {!compact && <><span className="flex-1 text-left">搜索</span><kbd className="text-[11px] text-[var(--label-secondary)]">Ctrl+K</kbd></>}
+      </button>
+      <button type="button" className="grid size-9 shrink-0 place-items-center rounded-lg hover:bg-black/5 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+        aria-label={compact ? "展开侧栏" : "折叠侧栏"} title={"侧栏 (Ctrl+\\)"} aria-expanded={!compact} onClick={() => setSidebarCollapsed(!compact)}>
+        {compact ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+      </button>
+    </div>
     <div className="min-h-0 flex-1 overflow-y-auto [scrollbar-width:thin]">
       {TASK_GROUPS.map(({ id, title, studios }) => {
         const Icon = icons[id];

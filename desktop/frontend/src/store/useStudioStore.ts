@@ -35,12 +35,26 @@ import type {
 let _inFlightHudPromise: Promise<void> | null = null;
 let _hudReqSeq = 0;
 let _projectReqSeq = 0;
+let _lockReqSeq = 0;
 let _inFlightPlotsPromise: Promise<void> | null = null;
 let _plotsReqSeq = 0;
 let _inFlightJobsPromise: Promise<void> | null = null;
 let _jobsReqSeq = 0;
 let _inFlightUrbanDrawPromise: Promise<void> | null = null;
 let _urbanDrawReqSeq = 0;
+
+// Keep transient form values out of the shared store. Only the mounted sheet can
+// defer an in-app close; run the entire navigation action after confirmation.
+type SettingsGuard = (proceed: () => void) => void;
+let settingsGuard: SettingsGuard | undefined;
+export function registerSettingsCloseGuard(guard: SettingsGuard) {
+  settingsGuard = guard;
+  return () => { if (settingsGuard === guard) settingsGuard = undefined; };
+}
+function onSettingsExit(closing: boolean, proceed: () => void) {
+  if (closing && settingsGuard) settingsGuard(proceed);
+  else proceed();
+}
 
 function extractStageBusFromHud(hud: EngineStatusHud | null | undefined): Record<string, any> {
   const nextBus: Record<string, any> = {};
@@ -358,7 +372,7 @@ export interface StudioStoreState {
     properties?: Record<string, any>;
   }) => Promise<any>;
   deleteCustomPlot: (plotId: string | number) => Promise<any>;
-  lockTargetPlot: (plotOrId: FusedPlot | string) => Promise<void>;
+  lockTargetPlot: (plotOrId: FusedPlot | string | number) => Promise<boolean>;
   refreshJobs: () => Promise<void>;
 }
 
@@ -552,39 +566,31 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   },
 
   setSelectedPlotId: (plotId) => {
-    set({ selectedPlotId: plotId });
+    set({ selectedPlotId: plotId == null ? null : String(plotId) });
   },
 
   setMpiResult: (result) => {
     set((state) => {
-      if (!result || !Array.isArray(result.ranking)) {
-        return { mpiResult: result };
+      if (result && (result.project_id !== state.activeProjectId ||
+          !["ok","missing_data"].includes(result.status) || !Array.isArray(result.ranking))) return state;
+      const rows = result?.status === "ok" ? result.ranking : [];
+      const scores = new Map<string, FusedPlot>();
+      const active = new Map(state.fusedPlots.map(p => [String(p.plot_id), p]));
+      for (const [index, item] of rows.entries()) {
+        const id = String(item?.plot_id ?? "").trim();
+        const plot = active.get(id);
+        if (!id || !plot || scores.has(id) || !Number.isFinite(item.mpi_score) ||
+            (item.project_id != null && item.project_id !== state.activeProjectId) ||
+            (item.name && item.name !== plot.name)) return state;
+        scores.set(id, {...item,rank:item.rank ?? index+1});
       }
-      const scoreById = new Map<string, { score?: number; tier?: string; rank?: number }>();
-      result.ranking.forEach((item, idx) => {
-        if (item?.plot_id) {
-          scoreById.set(String(item.plot_id), {
-            score: item.mpi_score,
-            tier: item.priority_tier,
-            rank: item.rank ?? idx + 1,
-          });
-        }
-      });
-
-      const updatedPlots = state.fusedPlots.map((p) => {
-        const hit = scoreById.get(String(p.plot_id));
-        if (!hit) return p;
-        return {
-          ...p,
-          mpi_score: hit.score ?? p.mpi_score,
-          priority_tier: hit.tier ?? p.priority_tier,
-          rank: hit.rank ?? p.rank,
-        };
-      });
-
       return {
-        mpiResult: result,
-        fusedPlots: updatedPlots,
+        mpiResult: rows.length ? result : null,
+        fusedPlots: state.fusedPlots.map(p => {
+          const item = scores.get(String(p.plot_id));
+          return {...p, mpi_score:item?.mpi_score, rank:item?.rank,
+            priority_tier:item?.priority_tier ?? item?.priority, priority:item?.priority};
+        }),
       };
     });
   },
@@ -595,15 +601,15 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
 
   setCopilotOpen: (open) => set({ copilotOpen: open }),
 
-  setSettingsOpen: (open) => {
+  setSettingsOpen: (open) => onSettingsExit(!open && get().settingsOpen, () => {
     set({ settingsOpen: open, ...(open ? { guideOpen: false } : {}) });
-  },
+  }),
 
-  setGuideOpen: (open) => {
+  setGuideOpen: (open) => onSettingsExit(open && get().settingsOpen, () => {
     set({ guideOpen: open, ...(open ? { settingsOpen: false } : {}) });
-  },
+  }),
 
-  startTour: (stepIndex = 0) => {
+  startTour: (stepIndex = 0) => onSettingsExit(get().settingsOpen, () => {
     set({
       introVisible: false,
       guideOpen: false,
@@ -615,7 +621,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
       tourActive: true,
       tourStepIndex: Math.max(0, stepIndex),
     });
-  },
+  }),
 
   setTourStepIndex: (index) => {
     set({ tourStepIndex: Math.max(0, index) });
@@ -632,9 +638,9 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
     });
   },
 
-  openIntro: () => {
-    set({ introVisible: true, guideOpen: false, tourActive: false });
-  },
+  openIntro: () => onSettingsExit(get().settingsOpen, () => {
+    set({ introVisible: true, guideOpen: false, tourActive: false, settingsOpen: false });
+  }),
 
   dismissIntro: (targetRoute) => {
     if (targetRoute) {
@@ -709,6 +715,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   refreshFusedPlots: async (fresh = false) => {
     if (_inFlightPlotsPromise && !fresh) return _inFlightPlotsPromise;
     const reqSeq = ++_plotsReqSeq;
+    const lockedAtStart = get().lockedTargetPlot;
     set({ loading: true });
     let task!: Promise<void>;
     task = (async () => {
@@ -761,14 +768,11 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
             updates.projectViewport = payload.viewport;
           }
 
-          if (payload.target_plot && typeof payload.target_plot === "object") {
-            updates.lockedTargetPlot = payload.target_plot;
-          } else if (payload.locked_plot_id) {
-            const found = plots.find(
-              (p) => String(p.plot_id) === String(payload.locked_plot_id)
-            );
-            if (found) updates.lockedTargetPlot = found;
-          }
+          const locked = get().lockedTargetPlot === lockedAtStart ? payload.target_plot : get().lockedTargetPlot;
+          const lockedId = String(locked?.plot_id ?? "").trim();
+          const matches = plots.filter(p => String(p.plot_id) === lockedId);
+          updates.lockedTargetPlot = lockedId && matches.length === 1 &&
+            matches[0].name === locked?.name && locked.project_id === payload.active_project_id ? locked : null;
 
           // Only an explicit plot selection should fly the camera.
           if (payload.stage_bus && typeof payload.stage_bus === "object") {
@@ -993,50 +997,38 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   },
 
   lockTargetPlot: async (plotOrId) => {
-    const state = get();
-    const plotObj: FusedPlot | undefined =
-      typeof plotOrId === "string"
-        ? state.fusedPlots.find((p) => String(p.plot_id) === String(plotOrId))
-        : plotOrId;
-
-    const plotId =
-      typeof plotOrId === "string" ? plotOrId : plotOrId?.plot_id || "";
-    if (!plotId) return;
-
+    const obj = typeof plotOrId === "object" ? plotOrId : null;
+    const plotId = String((obj ? obj.plot_id : plotOrId) ?? "").trim();
+    const {activeProjectId: project, fusedPlots, mvtRevision, selectedPlotId} = get();
+    const matches = fusedPlots.filter(p => String(p.plot_id) === plotId);
+    const plot = matches[0];
+    if (!project || !plotId || matches.length !== 1 || !plot.name?.trim() ||
+        (obj?.name && obj.name !== plot.name) || (obj?.project_id && obj.project_id !== project)) return false;
+    const epoch = _projectReqSeq;
+    const seq = ++_lockReqSeq;
     try {
       const res = await apiPost<any>("/api/v1/diagnosis/target-plot", {
-        plot_id: plotId,
-        plot: plotObj || { plot_id: plotId },
+        project_id:project, plot_id:plotId, plot_name:plot.name,
       });
-      const locked = res?.target_plot || plotObj || {
-        plot_id: plotId,
-        name: plotId,
-        area_m2: 0,
-        bldg_count: 0,
-        bcr: 0,
-        far: 0,
-        avg_floor: 0,
-        poi_density: 0,
-        gvi_mean: 0,
-        svf_mean: 0,
-        syntax_int_mean: 0,
-      };
+      const state = get();
+      const locked = res?.target_plot;
+      if (epoch !== _projectReqSeq || seq !== _lockReqSeq || state.activeProjectId !== project ||
+          state.mvtRevision !== mvtRevision || res?.status !== "ok" || res.project_id !== project ||
+          locked?.project_id !== project || String(locked.plot_id ?? "").trim() !== plotId ||
+          locked.name !== plot.name ||
+          !state.fusedPlots.some(p => String(p.plot_id) === plotId && p.name === plot.name)) return false;
       set({
         lockedTargetPlot: locked,
-        selectedPlotId: plotId,
+        selectedPlotId: state.selectedPlotId === selectedPlotId ? plotId : state.selectedPlotId,
         stageBus: {
           ...state.stageBus,
-          "05": { completed: true, target_plot_id: plotId, target_plot_name: locked.name },
+          "05": { ...state.stageBus["05"], completed:true, target_plot_id:plotId, target_plot_name:locked.name },
           target_plot: locked,
         },
       });
-    } catch (_err) {
-      if (plotObj) {
-        set({
-          lockedTargetPlot: plotObj,
-          selectedPlotId: plotId,
-        });
-      }
+      return true;
+    } catch {
+      return false;
     }
   },
 

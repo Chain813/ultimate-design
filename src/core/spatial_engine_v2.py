@@ -1136,6 +1136,10 @@ class SpatialEngineV2:
         else:
             floor_expr = "2.0"
             height_expr = "6.4"
+        # Keep render estimates, but do not substitute them for supplied evidence.
+        source_floor = _pos_finite_sql(floor_col) if floor_col else "NULL::DOUBLE"
+        source_height = _pos_finite_sql(height_col) if height_col else "NULL::DOUBLE"
+        source_hist = 'TRY_CAST("is_historical" AS BOOLEAN)' if "is_historical" in cols else "NULL::BOOLEAN"
         hist_expr = f'COALESCE(TRY_CAST("{cols["is_historical"]}" AS BOOLEAN), FALSE)' if "is_historical" in cols else "FALSE"
         style_expr = f'COALESCE(CAST("{cols["prop_style"]}" AS VARCHAR), \'normal\')' if "prop_style" in cols else "'normal'"
         hname_expr = f'COALESCE(CAST("{cols["hist_name"]}" AS VARCHAR), \'\')' if "hist_name" in cols else "''"
@@ -1148,6 +1152,7 @@ class SpatialEngineV2:
             floor_v AS floor,
             height_v AS height_m,
             hist_v AS is_historical,
+            source_floor, source_height, source_hist,
             style_v AS prop_style,
             hname_v AS hist_name,
             hbatch_v AS hist_batch,
@@ -1162,6 +1167,9 @@ class SpatialEngineV2:
                 {floor_expr} AS floor_v,
                 {height_expr} AS height_v,
                 {hist_expr} AS hist_v,
+                {source_floor} AS source_floor,
+                {source_height} AS source_height,
+                {source_hist} AS source_hist,
                 {style_expr} AS style_v,
                 {hname_expr} AS hname_v,
                 {hbatch_expr} AS hbatch_v,
@@ -1376,13 +1384,14 @@ class SpatialEngineV2:
             return 0
 
         n = len(df)
-        idx_arr = np.arange(n, dtype=np.float64)
+        volume = pd.to_numeric(df[vol_col], errors="coerce") if vol_col else pd.Series(np.nan, index=df.index)
+        congestion = pd.to_numeric(df[cong_col], errors="coerce") if cong_col else pd.Series(np.nan, index=df.index)
         clean = pd.DataFrame({
             "node_id": np.arange(1, n + 1, dtype=np.int32),
             "name": df[name_col].fillna("交通节点").astype(str) if name_col else "交通节点",
             "node_type": df[type_col].fillna("交通设施").astype(str) if type_col else "交通设施",
-            "volume": pd.to_numeric(df[vol_col], errors="coerce").fillna(520.0) if vol_col else (480.0 + (idx_arr % 15) * 62.0),
-            "congestion": pd.to_numeric(df[cong_col], errors="coerce").fillna(0.55) if cong_col else np.round(0.38 + (idx_arr % 9) * 0.055, 3),
+            "volume": volume.where(np.isfinite(volume) & (volume >= 0)),
+            "congestion": congestion.where(congestion.between(0, 1)),
             "lon": pd.to_numeric(df[lon_col], errors="coerce"),
             "lat": pd.to_numeric(df[lat_col], errors="coerce"),
         }).dropna(subset=["lon", "lat"])
@@ -1396,6 +1405,7 @@ class SpatialEngineV2:
             CAST(node_type AS VARCHAR) AS node_type,
             CAST(volume AS DOUBLE) AS volume,
             CAST(congestion AS DOUBLE) AS congestion,
+            (volume IS NOT NULL AND congestion IS NOT NULL) AS source_pair,
             CAST(lon AS DOUBLE) AS lon,
             CAST(lat AS DOUBLE) AS lat,
             ST_Point(CAST(lon AS DOUBLE), CAST(lat AS DOUBLE)) AS geom
@@ -1499,18 +1509,19 @@ class SpatialEngineV2:
             return 0
 
         col_map = {str(c).lower(): c for c in df.columns}
-        text_col = col_map.get("text") or col_map.get("评论") or col_map.get("内容") or df.columns[0]
+        text_col = col_map.get("text") or col_map.get("评论") or col_map.get("内容")
         kw_col = col_map.get("keyword") or col_map.get("topic")
         src_col = col_map.get("source")
         score_col = col_map.get("score") or col_map.get("sentiment")
         lon_col = col_map.get("lng") or col_map.get("lon")
         lat_col = col_map.get("lat") or col_map.get("latitude")
 
-        texts = df[text_col].fillna("").astype(str).tolist()
+        texts = df[text_col].fillna("").astype(str).tolist() if text_col else [""] * n
         if score_col:
-            sentiments = pd.to_numeric(df[score_col], errors="coerce").fillna(0.62).tolist()
+            values = pd.to_numeric(df[score_col], errors="coerce")
+            sentiments = values.where(values.between(0, 1)).tolist()
         else:
-            sentiments = [_score_text_sentiment(t) for t in texts]
+            sentiments = [_score_text_sentiment(t) if t.strip() else np.nan for t in texts]
 
         # Unlocated documents can inform aggregate sentiment but must never create fake points.
         lons = pd.to_numeric(df[lon_col], errors="coerce") if lon_col else np.nan
@@ -1519,6 +1530,7 @@ class SpatialEngineV2:
         clean = pd.DataFrame({
             "doc_id": np.arange(1, n + 1, dtype=np.int32),
             "sentiment": sentiments,
+            "score_origin": ["field" if score_col else "text_estimate" for _ in texts],
             "topic": df[kw_col].fillna("街区更新").astype(str) if kw_col else "街区更新",
             "source": df[src_col].fillna("公众舆情").astype(str) if src_col else "公众舆情",
             "text": texts,
@@ -1532,6 +1544,7 @@ class SpatialEngineV2:
         SELECT
             CAST(doc_id AS INTEGER) AS doc_id,
             CAST(sentiment AS DOUBLE) AS sentiment,
+            CASE WHEN sentiment IS NOT NULL THEN score_origin ELSE 'missing' END AS score_origin,
             CAST(topic AS VARCHAR) AS topic,
             CAST(source AS VARCHAR) AS source,
             CAST(text AS VARCHAR) AS text,
@@ -1721,31 +1734,24 @@ class SpatialEngineV2:
         with self._get_project_lock(pid):
             tables = self.ensure_project_initialized(pid)["tables"]
             conn = self._get_connection(pid)
-            sql = """
-                SELECT p.plot_id, p.name, ST_Area_Spheroid(ST_FlipCoordinates(p.geom)) / 10000,
-                       g.gvi, g.svf, g.enc, g.clutter, a.n, t.score
-                FROM plots p
-                LEFT JOIN LATERAL (
-                    SELECT AVG(gvi) gvi, AVG(svf) svf, AVG(enclosure) enc, AVG(clutter) clutter
-                    FROM gvi WHERE ST_Intersects(p.geom, gvi.geom)
-                ) g ON true
-                LEFT JOIN LATERAL (
-                    SELECT COUNT(*) n FROM poi WHERE ST_Intersects(p.geom, poi.geom)
-                ) a ON true
-                LEFT JOIN LATERAL (
-                    SELECT AVG(sentiment) score FROM nlp WHERE ST_Intersects(p.geom, nlp.geom)
-                ) t ON true
-                WHERE p.geom IS NOT NULL ORDER BY p.plot_id
-            """
-            missing = [k for k in ("buildings", "poi", "gvi", "traffic") if not tables.get(k)]
-            keys = ("plot_id", "name", "area_ha", "gvi_mean", "svf_mean", "enclosure_mean",
-                    "clutter_mean", "poi_count", "sentiment_mean")
+            from src.core.plot_observations import observations
+
+            return observations(conn, tables, _metric_factors_for_lat)
+
+    def get_diagnostic_plots(self, project_id=None):
+        """Use the fused cache for presentation only. Never publish its proxy measurements."""
+        pid = self._resolve_project_id(project_id)
+        with self._get_project_lock(pid):
+            display = {p["plot_id"]: p for p in self.build_fused_plots_table(pid)}
+            version = self.get_project_version(pid)
             result = []
-            for row in conn.execute(sql).fetchall():
-                obs = dict(zip(keys, row, strict=True))
-                if "poi" in missing:
-                    obs["poi_count"] = None
-                result.append({**obs, "missing_layers": missing})
+            for obs in self.get_plot_observations(pid):
+                row = display.get(obs["plot_id"], {})
+                result.append({
+                    **(row if row.get("name") == obs["name"] else {}), **obs,
+                    "project_id": pid, "project_version": version,
+                    "rank": None, "mpi_score": None, "priority": "待评估", "comparable": False,
+                })
             return result
 
     def build_fused_plots_table(
@@ -2094,21 +2100,16 @@ class SpatialEngineV2:
             enriched.append(item)
         return enriched
 
-    def get_fused_plots_geojson(self, project_id: str | None = None) -> dict[str, Any]:
-        """Return a GeoJSON FeatureCollection of key plots enriched with all fused_plots metrics, custom heights, and MPI."""
+    def get_fused_plots_geojson(self, project_id: str | None = None, *, _snapshot=None) -> dict[str, Any]:
+        """Geometry and current measurements; reading a layer never runs or invents MPI."""
         proj_id = self._resolve_project_id(project_id)
         plock = self._get_project_lock(proj_id)
 
         with plock:
             self.ensure_project_initialized(proj_id)
             conn = self._get_connection(proj_id)
-            if not self._table_exists(conn, "fused_plots") or self._table_count(conn, "fused_plots") == 0:
-                self.build_fused_plots_table(proj_id)
-
-            mpi_res = self.compute_ahp_mpi(project_id=proj_id)
-            ranked = mpi_res.get("ranking", [])
-            mpi_by_id = {int(item["plot_id"]): item for item in ranked}
-            fused_by_id = {int(f["plot_id"]): f for f in self._enrich_fused_with_massing(conn, ranked)}
+            view = self.get_diagnostic_plots(proj_id) if _snapshot is None else _snapshot
+            fused_by_id = {int(p["plot_id"]): p for p in view if p["project_id"] == proj_id}
 
             rows = conn.execute(
                 """
@@ -2126,9 +2127,10 @@ class SpatialEngineV2:
             features: list[dict[str, Any]] = []
             for r in rows:
                 pid = int(r[0])
-                mpi_info = mpi_by_id.get(pid, {})
-                f = fused_by_id.get(pid, {})
-                area_m2 = float(f.get("area_m2") or r[2] or 10000.0)
+                f = fused_by_id.get(pid)
+                if not f or f["name"] != r[1]:
+                    continue
+                area_m2 = float(f["area_m2"])
                 props = {
                     "plot_id": pid,
                     "OBJECTID": pid,
@@ -2138,13 +2140,7 @@ class SpatialEngineV2:
                     "area_ha": round(area_m2 / 10000.0, 2),
                     "lon": float(f.get("lon", r[4])),
                     "lat": float(f.get("lat", r[5])),
-                    "bldg_count": int(f.get("bldg_count", 0)),
-                    "footprint_sum_m2": float(f.get("footprint_sum_m2", 0.0)),
-                    "gfa_sum_m2": float(f.get("gfa_sum_m2", 0.0)),
-                    "bcr": float(f.get("bcr", 0.3)),
-                    "far": float(f.get("far", 1.4)),
-                    "avg_floor": float(f.get("avg_floor", 3.0)),
-                    "existing_height_m": float(f.get("existing_height_m", 9.6)),
+                    **f,
                     "custom_height_m": f.get("custom_height_m"),
                     "effective_height_m": float(f.get("effective_height_m", 9.6)),
                     "height_limit_m": float(f.get("height_limit_m", 24.0)),
@@ -2152,8 +2148,8 @@ class SpatialEngineV2:
                     "tower_coverage_ratio": float(f.get("tower_coverage_ratio", 0.65)),
                     "setback_m": float(f.get("setback_m", 4.0)),
                     "floor_height_m": float(f.get("floor_height_m", 3.6)),
-                    "planned_far": float(f.get("planned_far", f.get("far", 1.4))),
-                    "planned_bcr": float(f.get("planned_bcr", f.get("bcr", 0.3))),
+                    "planned_far": f.get("planned_far"),
+                    "planned_bcr": f.get("planned_bcr"),
                     "planned_green_ratio": float(f.get("planned_green_ratio", 0.28)),
                     "planned_gfa_m2": float(f.get("planned_gfa_m2", area_m2 * 1.4)),
                     "estimated_floors": int(f.get("estimated_floors", 3)),
@@ -2163,18 +2159,6 @@ class SpatialEngineV2:
                     "renewal_mode": str(f.get("renewal_mode", "现状保留评估")),
                     "height_exceeded": bool(f.get("height_exceeded", False)),
                     "solar_spacing_m": float(f.get("solar_spacing_m", 16.0)),
-                    "hist_bldg_count": int(f.get("hist_bldg_count", 0)),
-                    "dominant_landuse": f.get("dominant_landuse", "混合用地"),
-                    "poi_count": int(f.get("poi_count", 0)),
-                    "poi_density": float(f.get("poi_density", 0.0)),
-                    "gvi_mean": float(f.get("gvi_mean", 15.0)),
-                    "svf_mean": float(f.get("svf_mean", 35.0)),
-                    "nlp_sentiment_mean": float(f.get("nlp_sentiment_mean", 0.65)),
-                    "syntax_int_mean": float(f.get("syntax_int_mean", 1.2)),
-                    "traffic_load_mean": float(f.get("traffic_load_mean", 500.0)),
-                    "mpi_score": float(mpi_info.get("mpi_score", 78.0)),
-                    "rank": int(mpi_info.get("rank", pid)),
-                    "priority": mpi_info.get("priority", "P2 重点更新"),
                 }
                 features.append({
                     "type": "Feature",
@@ -2379,13 +2363,13 @@ class SpatialEngineV2:
             "massing": self.generate_parametric_massing_geojson(proj_id),
         }
 
-    def generate_parametric_massing_geojson(self, project_id: str | None = None) -> dict[str, Any]:
+    def generate_parametric_massing_geojson(self, project_id: str | None = None, *, _snapshot=None) -> dict[str, Any]:
         """Generate Shapely-inset setback podium + stepped tower + height envelope GeoJSON FeatureCollection."""
         from shapely import affinity
         from shapely.geometry import mapping, shape
 
         proj_id = self._resolve_project_id(project_id)
-        fc = self.get_fused_plots_geojson(project_id=proj_id)
+        fc = self.get_fused_plots_geojson(project_id=proj_id, _snapshot=_snapshot)
         features: list[dict[str, Any]] = []
 
         for feat in fc.get("features", []):
@@ -2579,130 +2563,9 @@ class SpatialEngineV2:
         project_id: str | None = None,
     ) -> dict[str, Any]:
         """Compute AHP-weighted Multi-source Perception Index (MPI) and 6D radar scores per plot."""
-        proj_id = self._resolve_project_id(project_id)
-        plock = self._get_project_lock(proj_id)
+        from src.core.plot_observations import score
 
-        with plock:
-            self.ensure_project_initialized(proj_id)
-            conn = self._get_connection(proj_id)
-            if not self._table_exists(conn, "fused_plots") or self._table_count(conn, "fused_plots") == 0:
-                plots_list = self.build_fused_plots_table(proj_id)
-            else:
-                df_f = conn.execute("SELECT * FROM fused_plots ORDER BY plot_id").df()
-                plots_list = df_f.to_dict("records")
-
-        raw_w = dict(DEFAULT_AHP_WEIGHTS)
-        if weights and isinstance(weights, dict):
-            alias_map = {
-                "far_gap": "far_gap",
-                "land_potential": "far_gap",
-                "spatial_potential": "far_gap",
-                "bldg_density": "bldg_density",
-                "building_urgency": "bldg_density",
-                "w_soc": "bldg_density",
-                "poi_vitality": "poi_vitality",
-                "social_demand": "poi_vitality",
-                "w_poi": "poi_vitality",
-                "green_quality": "green_quality",
-                "env_quality": "green_quality",
-                "w_env": "green_quality",
-                "traffic_access": "traffic_access",
-                "syntax": "traffic_access",
-            }
-            mapped: dict[str, float] = {}
-            for k, v in weights.items():
-                target_k = alias_map.get(str(k), str(k))
-                if target_k in raw_w:
-                    try:
-                        mapped[target_k] = max(0.0, float(v))
-                    except (TypeError, ValueError):
-                        pass
-            if mapped:
-                raw_w.update(mapped)
-
-        total_w = sum(raw_w.values())
-        if total_w <= 1e-9:
-            norm_w = dict(DEFAULT_AHP_WEIGHTS)
-        else:
-            norm_w = {k: round(v / total_w, 4) for k, v in raw_w.items()}
-
-        overrides = overrides or {}
-        ranking: list[dict[str, Any]] = []
-        radar_by_plot: dict[str, dict[str, float]] = {}
-
-        for row in plots_list:
-            p = dict(row)
-            pid_str = str(p.get("plot_id", ""))
-            pname = str(p.get("name", ""))
-            ov = overrides.get(pname) or overrides.get(pid_str) or {}
-            if isinstance(ov, dict):
-                for ok, ov_val in ov.items():
-                    if ok in p:
-                        try:
-                            p[ok] = float(ov_val) if isinstance(p[ok], (int, float)) else ov_val
-                        except (TypeError, ValueError):
-                            pass
-
-            area_m2 = float(p.get("area_m2", 35000.0))
-            far = float(p.get("far", 0.8))
-            bcr = float(p.get("bcr", 0.3))
-            avg_floor = float(p.get("avg_floor", 2.0))
-            poi_cnt = float(p.get("poi_count", 15))
-            poi_den = float(p.get("poi_density", 5.0))
-            gvi_mean = float(p.get("gvi_mean", 14.0))
-            svf_mean = float(p.get("svf_mean", 35.0))
-            syntax_mean = float(p.get("syntax_int_mean", 1.25))
-            traffic_mean = float(p.get("traffic_load_mean", 650.0))
-            nlp_mean = float(p.get("nlp_sentiment_mean", 0.65))
-            hist_cnt = float(p.get("hist_bldg_count", 0))
-
-            # 6 Normalized 0-100 sub-scores
-            s_far_gap = min(98.0, max(40.0, (max(0.2, 2.6 - min(2.4, far)) / 2.6 * 55.0) + min(1.0, area_m2 / 140000.0) * 43.0))
-            s_bldg = min(98.0, max(42.0, min(1.0, bcr / 0.55) * 45.0 + (max(0.2, 6.0 - min(5.5, avg_floor)) / 6.0) * 50.0))
-            s_poi = min(98.0, max(45.0, min(1.0, poi_cnt / 45.0) * 52.0 + min(1.0, poi_den / 18.0) * 44.0))
-            s_green = min(98.0, max(40.0, (1.0 - min(0.85, gvi_mean / 32.0)) * 62.0 + (1.0 - min(0.85, svf_mean / 75.0)) * 34.0))
-            s_traffic = min(98.0, max(45.0, min(1.0, syntax_mean / 1.8) * 54.0 + min(1.0, traffic_mean / 1100.0) * 42.0))
-            s_sentiment = min(98.0, max(48.0, min(1.0, max(0.1, nlp_mean)) * 68.0 + min(1.0, (hist_cnt + 2.0) / 15.0) * 28.0))
-
-            radar = {
-                "土地开发潜力": round(s_far_gap, 1),
-                "建筑更新迫切度": round(s_bldg, 1),
-                "商业业态活力": round(s_poi, 1),
-                "绿视与微气候": round(s_green, 1),
-                "交通可达性": round(s_traffic, 1),
-                "公众舆情期望": round(s_sentiment, 1),
-            }
-
-            mpi_score = (
-                norm_w.get("far_gap", 0.25) * s_far_gap
-                + norm_w.get("bldg_density", 0.20) * s_bldg
-                + norm_w.get("poi_vitality", 0.20) * s_poi
-                + norm_w.get("green_quality", 0.20) * s_green
-                + norm_w.get("traffic_access", 0.15) * (0.65 * s_traffic + 0.35 * s_sentiment)
-            )
-            p["mpi_score"] = round(float(mpi_score), 1)
-            p["area_ha"] = round(area_m2 / 10000.0, 2)
-            p["radar"] = radar
-            radar_by_plot[pname] = radar
-            ranking.append(p)
-
-        ranking.sort(key=lambda x: x["mpi_score"], reverse=True)
-        for idx, item in enumerate(ranking):
-            item["rank"] = idx + 1
-            if idx == 0 or item["mpi_score"] >= 80.0:
-                item["priority"] = "P1 优先更新"
-            elif item["mpi_score"] >= 70.0:
-                item["priority"] = "P2 重点更新"
-            else:
-                item["priority"] = "P3 渐进更新"
-
-        return {
-            "ranking": ranking,
-            "top_plot": ranking[0] if ranking else {},
-            "top_score": float(ranking[0]["mpi_score"]) if ranking else 0.0,
-            "weights": norm_w,
-            "radar_by_plot": radar_by_plot,
-        }
+        return score(self.get_diagnostic_plots(project_id), DEFAULT_AHP_WEIGHTS, weights, overrides)
 
     # ═══════════════════════════════════════════════════════════════════
     # 5. Full-Network rustworkx Space Syntax (No 300-Segment Cap)
@@ -3745,13 +3608,15 @@ class SpatialEngineV2:
             self.ensure_project_initialized(proj_id)
             conn = self._get_connection(proj_id)
 
-            b_row = self._fetch_one(
-                conn,
-                "SELECT COUNT(*), COALESCE(MAX(height_m), 0), COALESCE(AVG(height_m), 0), "
-                "COALESCE(SUM(CASE WHEN height_m >= 24 THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0), 0) "
-                "FROM buildings",
-            )
-            boundary_ha = round((self.get_boundary_area_m2(proj_id) or 0.0) / 10000.0, 1)
+            from src.core.plot_observations import columns
+
+            h = "source_height" if "source_height" in columns(conn, "buildings") else "NULL::DOUBLE"
+            b_row = self._fetch_one(conn, f"""
+                SELECT COUNT(*), MAX({h}), AVG({h}), 100.0 * AVG(CAST({h} >= 24 AS INT)), COUNT({h})
+                FROM buildings
+            """)
+            boundary = self.get_boundary_area_m2(proj_id)
+            boundary_ha = round(boundary / 10000.0, 1) if boundary is not None else None
             poi_cnt_row = self._fetch_one(conn, "SELECT COUNT(*) FROM poi")
             gvi_cnt_row = self._fetch_one(conn, "SELECT COUNT(*) FROM gvi")
             poi_rows = conn.execute("SELECT name, lon, lat FROM poi LIMIT 80").fetchall()
@@ -3766,9 +3631,9 @@ class SpatialEngineV2:
                 "SUM(CASE WHEN height_m > 14 AND height_m <= 24 THEN 1 ELSE 0 END), "
                 "SUM(CASE WHEN height_m > 24 AND height_m <= 50 THEN 1 ELSE 0 END), "
                 "SUM(CASE WHEN height_m > 50 THEN 1 ELSE 0 END) "
-                "FROM buildings",
+                f"FROM (SELECT {h} height_m FROM buildings WHERE {h} IS NOT NULL) heights",
             )
-            labels = ["≤2F", "3-4F", "5-7F", "8-14F", "15F+"]
+            labels = ["≤7m", "7–14m", "14–24m", "24–50m", ">50m"]
             return {
                 "hud": {
                     "boundary_ha": boundary_ha,
@@ -3780,15 +3645,16 @@ class SpatialEngineV2:
                 "building_count": int(b_row[0]) if b_row else 0,
                 "poi_count": int(poi_cnt_row[0]) if poi_cnt_row else 0,
                 "gvi_count": int(gvi_cnt_row[0]) if gvi_cnt_row else 0,
-                "max_height": round(float(b_row[1]), 1) if b_row and b_row[0] else None,
-                "avg_height": round(float(b_row[2]), 1) if b_row and b_row[0] else None,
-                "high_rise_ratio": round(float(b_row[3]), 1) if b_row and b_row[0] else None,
+                "height_samples": int(b_row[4]),
+                "max_height": round(float(b_row[1]), 1) if b_row[4] else None,
+                "avg_height": round(float(b_row[2]), 1) if b_row[4] else None,
+                "high_rise_ratio": round(float(b_row[3]), 1) if b_row[4] else None,
                 "poi_list": [{"Name": str(r[0]), "Lng": float(r[1]), "Lat": float(r[2])} for r in poi_rows],
                 "landuse_chart": [{"name": str(r[0]), "value": int(r[1])} for r in lu_rows],
                 "height_chart": [
                     {"name": labels[i], "value": int(h_rows[i] or 0) if h_rows else 0}
                     for i in range(5)
-                ],
+                ] if b_row[4] else [],
             }
 
     @staticmethod

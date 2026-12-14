@@ -16,7 +16,7 @@ import pytest
 
 from desktop.backend.main import create_app
 from src.config.paths import DATA_FILES
-from src.core.runtime_adapter import runtime_state
+from src.core.runtime_adapter import get_active_project_id, runtime_state, set_active_project_id
 from src.core.spatial_engine_v2 import SpatialEngineV2
 from src.workflow.stage_data_bus import clear_stage_bus
 
@@ -77,6 +77,9 @@ def test_two_city_studio_wizard_end_to_end(
     isolated_output = tmp_path / "output"
     isolated_output.mkdir(parents=True, exist_ok=True)
 
+    previous_project = get_active_project_id()
+    absent = object()
+    previous = {key: runtime_state.get(key, absent) for key in ("stage_bus", "custom_site_context")}
     isolated_engine = SpatialEngineV2(projects_root=isolated_projects)
 
     monkeypatch.delenv("UD_SESSION_TOKEN", raising=False)
@@ -88,7 +91,6 @@ def test_two_city_studio_wizard_end_to_end(
     monkeypatch.setattr("desktop.backend.routers.delivery_skills.get_writable_output_dir", lambda: isolated_output)
     monkeypatch.setattr("src.workflow.stage_data_bus.get_writable_output_dir", lambda: isolated_output)
 
-    prev_ctx = runtime_state.get("custom_site_context")
     clear_stage_bus()
     try:
         app = create_app()
@@ -147,7 +149,7 @@ def test_two_city_studio_wizard_end_to_end(
             # 4. Compute AHP-MPI over fused plots
             mpi_resp = client.post(
                 "/api/v1/diagnosis/mpi/compute",
-                json={"w_poi": 40.0, "w_soc": 35.0, "w_env": 25.0},
+                json={"project_id": pid, "w_poi": 40.0, "w_soc": 35.0, "w_env": 25.0},
             )
             assert mpi_resp.status_code == 200, mpi_resp.text
 
@@ -186,7 +188,11 @@ def test_two_city_studio_wizard_end_to_end(
         assert _sha256_file(rag_path) == rag_hash_before
     finally:
         clear_stage_bus()
-        if prev_ctx is None:
-            runtime_state.pop("custom_site_context", None)
-        else:
-            runtime_state["custom_site_context"] = prev_ctx
+        set_active_project_id(previous_project)
+        for key, value in previous.items():
+            if value is absent:
+                runtime_state.pop(key, None)
+            else:
+                runtime_state[key] = value
+        assert get_active_project_id() == previous_project
+        assert all(runtime_state.get(k, absent) is v for k, v in previous.items())

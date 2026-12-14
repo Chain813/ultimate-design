@@ -34,6 +34,7 @@ from desktop.backend.routers import (
     project_layers,
     project_materials,
     project_overlays,
+    regional_clip,
     site_assets,
     strategy_plan,
     system,
@@ -177,6 +178,7 @@ def create_app() -> FastAPI:
     application.include_router(project_layers.router)
     application.include_router(project_materials.router)
     application.include_router(project_overlays.router)
+    application.include_router(regional_clip.router)
     application.include_router(
         site_assets.router,
         dependencies=[Depends(verify_session_token)],

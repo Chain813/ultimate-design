@@ -7,227 +7,149 @@ import type { FusedPlot } from "../../types/api";
 import { DeliveryInspector } from "./DeliveryInspector";
 import * as echarts from "echarts";
 
-interface PhasingLedgerRow {
-  plot_id: string;
-  plot_name: string;
-  category: "留 (保护修缮)" | "改 (功能活化)" | "拆 (织补腾退)";
-  phase: "近期示范 (1-2年)" | "中期推广 (3-5年)" | "远期巩固 (5-10年)";
-  startYear: number;
-  durationYears: number;
-  investmentWan: number;
-  fundingSource: string;
-  keyAction: string;
+type Row = {
+  plot_id: string; name: string; renewal_mode: string; phase: string;
+  start_year: number | null; duration_years: number | null; investment_wan: number | null;
+  funding_source: string; macro_role: string;
+};
+const phaseOptions = ["近期", "中期", "远期"];
+const categories = ["留 (保护修缮)", "改 (功能活化)", "拆 (织补腾退)"];
+const field = (r: Row) => r.name + " (" + r.plot_id + ")";
+const numberOrNull = (value: string) => value.trim() === "" ? null : Number(value);
+const money = (value: number) => value.toLocaleString("zh-CN", {maximumFractionDigits: 12});
+const options = (list: string[], current: string) => ["", ...list, ...(current && !list.includes(current) ? [current] : [])]
+  .map(text => <option key={text} value={text}>{text || "未指定"}</option>);
+function valid(r: Row) {
+  const {start_year: start, duration_years: span, investment_wan: cost} = r;
+  return (cost === null || (Number.isFinite(cost) && cost >= 0)) &&
+    (start === null || (Number.isInteger(start) && start >= 1000 && start <= 9999)) &&
+    (span === null || (Number.isInteger(span) && span >= 1 && span <= 9000)) &&
+    (!start || !span || start + span <= 10000);
+}
+function checked(data: any, project: string, plot: string | null, name: string): Row[] {
+  const reject = () => new Error("分期数据与当前工程或地块不符，请重新读取。");
+  if (data?.status !== "ok" || data.project_id !== project || data.target_plot_id !== plot ||
+      data.example || data.read_only || typeof data.revision !== "string" || !/^[0-9a-f]{64}$/.test(data.revision) ||
+      !Array.isArray(data.plots)) throw reject();
+  const lock = data.target_plot;
+  if (plot === null ? lock !== null :
+    lock?.project_id !== project || String(lock.plot_id) !== plot || lock.name !== name) throw reject();
+  const ids = new Set<string>();
+  const rows = data.plots.map((p: any) => {
+    const id = String(p?.plot_id ?? "").trim();
+    if (!id || ids.has(id) || (typeof p.plot_id !== "string" && !Number.isSafeInteger(p.plot_id)) ||
+        typeof p.name !== "string" || !p.name.trim() || (id === plot && p.name !== name) ||
+        [p.phase,p.renewal_mode,p.funding_source,p.macro_role].some(v => v != null && typeof v !== "string") ||
+        !valid(p)) throw reject();
+    ids.add(id);
+    return {plot_id:id, name:p.name, renewal_mode:p.renewal_mode ?? "", phase:p.phase ?? "",
+      start_year:p.start_year, duration_years:p.duration_years, investment_wan:p.investment_wan,
+      funding_source:p.funding_source ?? "", macro_role:p.macro_role ?? ""};
+  });
+  if (plot !== null && !ids.has(plot)) throw reject();
+  return rows;
+}
+function scheduled(r: Row): r is Row & {start_year:number;duration_years:number} {
+  return valid(r) && r.start_year !== null && r.duration_years !== null;
 }
 
 const CUPERTINO_FONT_FAMILY =
   '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
-function normalizeCategory(raw: string): PhasingLedgerRow["category"] {
-  if (raw.includes("留")) return "留 (保护修缮)";
-  if (raw.includes("拆")) return "拆 (织补腾退)";
-  return "改 (功能活化)";
-}
-
-function normalizePhase(raw: string): PhasingLedgerRow["phase"] {
-  if (raw.includes("近期")) return "近期示范 (1-2年)";
-  if (raw.includes("远期")) return "远期巩固 (5-10年)";
-  return "中期推广 (3-5年)";
-}
-
 
 export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
   active: boolean;
   inspectorTarget?: HTMLElement | null;
   targetPlot: FusedPlot;
 }) {
-  const activeProjectId = useStudioStore((store) => store.activeProjectId);
-  const [phasingLedger, setPhasingLedger] = useState<PhasingLedgerRow[]>([
-    {
-      plot_id: targetPlot.plot_id || "CC-CORE-01",
-      plot_name: targetPlot.name || "人民大街历史风貌核心更新单元",
-      category: "留 (保护修缮)",
-      phase: "近期示范 (1-2年)",
-      startYear: 2026,
-      durationYears: 2,
-      investmentWan: 18500,
-      fundingSource: "中央城市更新专项补助 + 市级文保基金 + 社会资本",
-      keyAction: "一类历史红砖建筑立面原真修缮、架空管网100%入地与首开区口袋公园建设",
-    },
-    {
-      plot_id: "CC-CORE-02",
-      plot_name: "历史街区北翼文创合院共生单元",
-      category: "改 (功能活化)",
-      phase: "近期示范 (1-2年)",
-      startYear: 2026,
-      durationYears: 2,
-      investmentWan: 14200,
-      fundingSource: "政策性开发金融工具 + 实施主体自筹",
-      keyAction: "既有工业与老旧公房内部结构加固，植入寒地暖廊书吧、非遗工坊与嵌入式养老驿站",
-    },
-    {
-      plot_id: "CC-CORE-03",
-      plot_name: "次干道轨交接驳混合TOD更新单元",
-      category: "拆 (织补腾退)",
-      phase: "中期推广 (3-5年)",
-      startYear: 2027,
-      durationYears: 3,
-      investmentWan: 32600,
-      fundingSource: "容积率转移奖励商业收益 + 专项债配套",
-      keyAction: "拆除零星危旧违建与低效仓储，承接 0.23 容积率转移增量并配建 680 泊位地下智慧车库",
-    },
-    {
-      plot_id: "CC-CORE-04",
-      plot_name: "全龄友好完整居住社区提升单元",
-      category: "改 (功能活化)",
-      phase: "中期推广 (3-5年)",
-      startYear: 2028,
-      durationYears: 2,
-      investmentWan: 11800,
-      fundingSource: "老旧小区改造专项资金 + 居民共筹",
-      keyAction: "既有住宅加装无障碍适老电梯、外墙保温节能改造与南向向阳社区活动中心配建",
-    },
-    {
-      plot_id: "CC-CORE-05",
-      plot_name: "蓝绿海绵慢行环线与远期弹性留白区",
-      category: "留 (保护修缮)",
-      phase: "远期巩固 (5-10年)",
-      startYear: 2030,
-      durationYears: 4,
-      investmentWan: 16400,
-      fundingSource: "片区商业运营长效修缮基金反哺",
-      keyAction: "全区 6.8km 慢行林荫道闭环贯通、智慧街区数字孪生运维与长效社区共治运营",
-    },
-  ]);
+  const project = useStudioStore(store => store.activeProjectId);
+  const plot = String(targetPlot.plot_id ?? "").trim() || null;
+  const owner = useMemo(() => ({project, plot, name:targetPlot.name}), [project, plot, targetPlot.name]);
+  const ownerRef = useRef<typeof owner | null>(null);
+  const current = () => {
+    const state = useStudioStore.getState();
+    const lock = state.lockedTargetPlot;
+    return ownerRef.current === owner && state.activeProjectId === project &&
+      (!lock ? !plot : lock.project_id === project && String(lock.plot_id) === plot && lock.name === owner.name);
+  };
+  const [ledger, setLedger] = useState<{owner:typeof owner; revision:string; original:Row[]; rows:Row[]} | null>(null);
   const [inspectedPlotId, setInspectedPlotId] = useState<string>();
-  const inspectedPlot = phasingLedger.find((row) => row.plot_id === inspectedPlotId) ?? phasingLedger[0];
   const [savingPhasing, setSavingPhasing] = useState(false);
-  const [phasingFeedback, setPhasingFeedback] = useState<string | null>(null);
-  const [phasingFeedbackTone, setPhasingFeedbackTone] = useState<"success" | "error">("success");
+  const saving = useRef(false);
+  const [feedback, note] = useState<{owner:typeof owner; message:string; ok?:boolean; sample?:string[]} | null>(null);
+  const phasingFeedback = feedback?.owner === owner ? feedback.message : null;
+  const sample = feedback?.owner === owner ? feedback.sample : null;
+  const phasingFeedbackTone = feedback?.ok ? "success" : "error";
   const ganttChartRef = useRef<HTMLDivElement | null>(null);
   const costDonutChartRef = useRef<HTMLDivElement | null>(null);
+  const ready = ledger?.owner === owner ? ledger : null;
+  const phasingLedger = useMemo(() => ready?.rows ?? [], [ready]);
+  const inspectedPlot = phasingLedger.find(row => row.plot_id === (inspectedPlotId ?? plot));
 
   useEffect(() => {
-    const demo = activeProjectId === "changchun_default";
-    let current = true;
-    setPhasingLedger([]);
+    let live = true;
+    ownerRef.current = owner;
+    setLedger(null);
     setInspectedPlotId(undefined);
-    setPhasingFeedback(null);
-    apiGet<any>("/api/v1/delivery/stage11/phasing")
-      .then((res) => {
-        if (!current) return;
-        const list = Array.isArray(res?.ledger)
-          ? res.ledger
-          : Array.isArray(res?.items)
-          ? res.items
-          : Array.isArray(res?.plots)
-          ? res.plots
-          : [];
-        if (list.length > 0) {
-          setPhasingLedger(
-            list.map((r: any, idx: number) => {
-              const phaseNorm = normalizePhase(
-                String(r.phase || "近期示范 (1-2年)")
-              );
-              const defaultStart = phaseNorm.includes("近期")
-                ? 2026
-                : phaseNorm.includes("中期")
-                ? 2028
-                : 2030;
-              const defaultDuration = phaseNorm.includes("近期")
-                ? 2
-                : phaseNorm.includes("中期")
-                ? 3
-                : 4;
-              const invWan =
-                r.investment_wan ??
-                r.investmentWan ??
-                (r.investment_yi_cny
-                  ? Math.round(Number(r.investment_yi_cny) * 10000)
-                  : (demo ? 15000 : 0));
-              return {
-                plot_id: String(r.plot_id || `CC-CORE-0${idx + 1}`),
-                plot_name: String(
-                  r.plot_name || r.name || `更新单元 #${idx + 1}`
-                ),
-                category: normalizeCategory(
-                  String(r.category || r.renewal_mode || "改 (功能活化)")
-                ),
-                phase: phaseNorm,
-                startYear: Number(r.start_year || r.startYear || defaultStart),
-                durationYears: Number(
-                  r.duration_years || r.durationYears || defaultDuration
-                ),
-                investmentWan: Number.isFinite(Number(invWan)) ? Number(invWan) : 0,
-                fundingSource: String(
-                  r.funding_source ||
-                    r.fundingSource ||
-                    (demo ? "专项债 40% + 社会资本 45% + 更新基金 15%" : "")
-                ),
-                keyAction: String(
-                  r.key_action ||
-                    r.keyAction ||
-                    r.macro_role ||
-                    (demo ? "空间微更新与公服配建" : "")
-                ),
-              };
-            })
-          );
-        }
-      })
-      .catch(() => {});
-    return () => { current = false; };
-  }, [activeProjectId]);
-
-  const totalInvestmentWan = useMemo(() => {
-    return phasingLedger.reduce(
-      (sum, r) => sum + (Number(r.investmentWan) || 0),
-      0
-    );
-  }, [phasingLedger]);
-
-  const nearTermInvestmentPct = useMemo(() => {
-    if (totalInvestmentWan <= 0) return 35.0;
-    const nearSum = phasingLedger
-      .filter((r) => r.phase.includes("近期"))
-      .reduce((sum, r) => sum + (Number(r.investmentWan) || 0), 0);
-    return (nearSum / totalInvestmentWan) * 100;
-  }, [phasingLedger, totalInvestmentWan]);
-
-  const categoryBreakdown = useMemo(() => {
-    const map = {
-      retain: 0,
-      renovate: 0,
-      demolish: 0,
-    };
-    phasingLedger.forEach((r) => {
-      const val = Number(r.investmentWan) || 0;
-      if (r.category.startsWith("留")) map.retain += val;
-      else if (r.category.startsWith("拆")) map.demolish += val;
-      else map.renovate += val;
+    saving.current = false;
+    setSavingPhasing(false);
+    note(null);
+    if (!project || !current()) {
+      note({owner, message:"设计地块与当前工程不符，请刷新工程后重试。"});
+      return () => { live = false; ownerRef.current = null; };
+    }
+    apiGet<any>("/api/v1/delivery/stage11/phasing?project_id=" + encodeURIComponent(project)).then(data => {
+      if (!live || !current()) return;
+      if (data?.project_id === project && data?.example && data?.read_only) {
+        const sample = Array.isArray(data.plots) ? data.plots
+          .filter((p:any) => typeof p?.name === "string" && typeof p.phase === "string")
+          .map((p:any) => p.name + " · " + p.phase) : [];
+        note({owner, sample, message:"只读示例，不计入实际投资。请切换到自己的工程填写台账。"});
+        return;
+      }
+      const rows = checked(data, project, plot, owner.name);
+      setLedger({owner, revision:data.revision, rows, original:rows});
+    }).catch(() => {
+      if (live && current()) note({owner, message:"无法核对分期数据。请刷新工程并检查设计地块，原台账未改动。"});
     });
+    return () => { live = false; ownerRef.current = null; };
+  }, [owner]);
+
+  const planned = useMemo(() => phasingLedger.filter(scheduled), [phasingLedger]);
+  const invalid = phasingLedger.some(row => !valid(row));
+  const priced = phasingLedger.filter(r => r.investment_wan !== null && valid(r));
+  const totalInvestmentWan = priced.length && priced.length === phasingLedger.length
+    ? priced.reduce((sum,row) => sum + row.investment_wan!,0) : null;
+  const nearTermInvestmentPct = totalInvestmentWan && priced.every(r => !r.investment_wan ||
+    phaseOptions.some(key => r.phase.startsWith(key)))
+    ? priced.filter(row => row.phase.startsWith("近期")).reduce((sum,row) => sum + row.investment_wan!,0)
+      / totalInvestmentWan * 100 : null;
+  const categoryBreakdown = useMemo(() => {
+    if (!totalInvestmentWan) return null;
+    const map = {retain:0, renovate:0, demolish:0};
+    for (const r of phasingLedger) {
+      if (!r.investment_wan) continue;
+      const mode = r.renewal_mode.replace(/\s+/g,"");
+      if (/^留(?:$|[（(])/.test(mode)) map.retain += r.investment_wan;
+      else if (/^拆(?:$|[（(])/.test(mode)) map.demolish += r.investment_wan;
+      else if (/^改(?:$|[（(])/.test(mode)) map.renovate += r.investment_wan;
+      else return null;
+    }
     return map;
-  }, [phasingLedger]);
+  }, [phasingLedger, totalInvestmentWan]);
 
   // ============================================================================
   // ECharts 5 #1: Stage 11 Phasing Gantt Chart (Cupertino Palette + ResizeObserver)
   // ============================================================================
   useEffect(() => {
-    if (!active || !ganttChartRef.current) return;
+    if (!active || !planned.length || !ganttChartRef.current) return;
     const el = ganttChartRef.current;
     const chart = echarts.getInstanceByDom(el) || echarts.init(el);
 
-    const yCategories = phasingLedger.map((r) => {
-      const shortName =
-        r.plot_name.length > 13
-          ? `${r.plot_name.slice(0, 12)}…`
-          : r.plot_name;
-      return `${shortName} · ${r.category.slice(0, 1)}`;
-    });
-    const startOffsets = phasingLedger.map((r) =>
-      Math.max(0, Math.min(9, (r.startYear || 2026) - 2026))
-    );
-    const durations = phasingLedger.map((r) =>
-      Math.max(1, Math.min(10, r.durationYears || 2))
-    );
+    const start = planned.reduce((min, row) => Math.min(min, row.start_year), Infinity);
+    const span = planned.reduce((max, row) => Math.max(max, row.start_year + row.duration_years), 0) - start;
+    const yCategories = planned.map(r => field(r));
+    const startOffsets = planned.map(r => r.start_year - start);
+    const durations = planned.map(r => r.duration_years);
 
     const option: echarts.EChartsOption = {
       animationDuration: 420,
@@ -251,26 +173,13 @@ export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
           fontSize: 12,
           fontFamily: CUPERTINO_FONT_FAMILY,
         },
-        extraCssText:
-          "backdrop-filter: saturate(180%) blur(16px); -webkit-backdrop-filter: saturate(180%) blur(16px); box-shadow: 0 12px 32px rgba(15, 23, 42, 0.10), 0 2px 6px rgba(15, 23, 42, 0.04);",
+        renderMode: "richText",
         formatter: (params: any) => {
-          const idx = params?.[0]?.dataIndex ?? 0;
-          const row = phasingLedger[idx];
+          const row = planned[params?.[0]?.dataIndex];
           if (!row) return "";
-          return `
-            <div style="font-weight:700;color:#1d1d1f;margin-bottom:6px;font-size:12.5px;">${row.plot_name}</div>
-            <div style="display:flex;justify-content:space-between;gap:16px;color:#515154;margin-bottom:2px;">
-              <span>施策分类</span><b style="color:#0071e3;">${row.category}</b>
-            </div>
-            <div style="display:flex;justify-content:space-between;gap:16px;color:#515154;margin-bottom:2px;font-variant-numeric:tabular-nums;">
-              <span>建设周期</span><b style="color:#1d1d1f;">${row.startYear}–${
-            row.startYear + row.durationYears
-          }年 (${row.durationYears}年)</b>
-            </div>
-            <div style="display:flex;justify-content:space-between;gap:16px;color:#515154;font-variant-numeric:tabular-nums;">
-              <span>投资估算</span><b style="color:#10b981;">${row.investmentWan.toLocaleString()} 万元</b>
-            </div>
-          `;
+          const investment = row.investment_wan === null ? "待填" : money(row.investment_wan) + " 万元";
+          return field(row) + "\n分类：" + (row.renewal_mode || "待填") + "\n" +
+            row.start_year + " 年开始，工期 " + row.duration_years + " 年\n投资：" + investment;
         },
       },
       grid: {
@@ -283,15 +192,15 @@ export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
       xAxis: {
         type: "value",
         min: 0,
-        max: 10,
-        interval: 1,
+        max: span,
+        interval: Math.max(1, Math.ceil(span / 12)),
         axisLine: { show: false },
         axisTick: { show: false },
         axisLabel: {
           color: "#6e6e73",
           fontSize: 11,
           fontFamily: CUPERTINO_FONT_FAMILY,
-          formatter: (val: number) => `${2026 + val}`,
+          formatter: (val: number) => `${start + val}`,
         },
         splitLine: {
           lineStyle: { color: "rgba(15, 23, 42, 0.06)", type: "dashed" },
@@ -336,21 +245,19 @@ export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
           itemStyle: {
             borderRadius: 7,
             color: (params: any) => {
-              const row = phasingLedger[params.dataIndex];
+              const row = planned[params.dataIndex];
               if (!row) return "#0071E3";
               if (row.phase.includes("近期")) return "#0071E3";
               if (row.phase.includes("中期")) return "#248A3D";
-              return "#6E6E73";
+              return row.phase.startsWith("远期") ? "#6E6E73" : "#aaa";
             },
           },
           label: {
             show: true,
             position: "inside",
             formatter: (params: any) => {
-              const row = phasingLedger[params.dataIndex];
-              return row
-                ? `${row.investmentWan.toLocaleString()} 万`
-                : "";
+              const row = planned[params.dataIndex];
+              return row?.investment_wan == null ? "" : money(row.investment_wan) + " 万";
             },
             color: "#ffffff",
             fontSize: 10.5,
@@ -383,13 +290,13 @@ export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
         chart.dispose();
       }
     };
-  }, [active, phasingLedger]);
+  }, [active, planned]);
 
   // ============================================================================
   // ECharts 5 #2: Stage 11 Renewal Cost Structure Donut (ResizeObserver + Cleanup)
   // ============================================================================
   useEffect(() => {
-    if (!active || !costDonutChartRef.current) return;
+    if (!active || !categoryBreakdown || !costDonutChartRef.current) return;
     const el = costDonutChartRef.current;
     const chart = echarts.getInstanceByDom(el) || echarts.init(el);
 
@@ -398,7 +305,7 @@ export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
       categoryBreakdown.renovate +
       categoryBreakdown.demolish;
     const pctText = (val: number) =>
-      totalCat > 0 ? `${((val / totalCat) * 100).toFixed(1)}%` : "0.0%";
+      totalCat > 0 ? `${((val / totalCat) * 100).toFixed(1)}%` : "待核实";
 
     const dataItems = [
       {
@@ -495,53 +402,43 @@ export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
       }
     };
   }, [active, categoryBreakdown]);
+  const edits = phasingLedger.flatMap((row,i) => {
+    const changed = Object.entries(row).filter(([key,v]) => v !== ready?.original[i]?.[key as keyof Row]);
+    return changed.length ? [{plot_id:row.plot_id, name:row.name, ...Object.fromEntries(changed)}] : [];
+  });
   const handleSaveStage11Phasing = async () => {
+    if (!ready || !current() || invalid || !edits.length || saving.current) return;
+    saving.current = true;
     setSavingPhasing(true);
-    setPhasingFeedback(null);
+    note(null);
     try {
-      await apiPut("/api/v1/delivery/stage11/phasing", {
-        project_id: activeProjectId,
-        target_plot_id: targetPlot.plot_id,
-        ledger: phasingLedger,
-        plots: phasingLedger.map((r) => ({
-          plot_id: r.plot_id,
-          name: r.plot_name,
-          renewal_mode: r.category,
-          phase: r.phase,
-          start_year: r.startYear,
-          duration_years: r.durationYears,
-          investment_wan: r.investmentWan,
-          investment_yi_cny: Number((r.investmentWan / 10000).toFixed(2)),
-          funding_source: r.fundingSource,
-          macro_role: r.keyAction,
-        })),
+      const response = await apiPut<any>("/api/v1/delivery/stage11/phasing", {
+        project_id:project, target_plot_id:plot, plots:edits, revision:ready.revision,
       });
-      setPhasingFeedbackTone("success");
-      setPhasingFeedback("分期与投资台账已保存。");
-    } catch (err: any) {
-      setPhasingFeedbackTone("error");
-      setPhasingFeedback(`保存失败：${err?.message || String(err)}`);
+      if (!current()) return;
+      const rows = checked(response,project,plot,owner.name);
+      if (response.revision === ready.revision || JSON.stringify(rows) !== JSON.stringify(phasingLedger))
+        throw new Error("保存回执与当前修改不一致。");
+      setLedger({owner, revision:response.revision, rows, original:rows});
+      note({owner, message:"分期与投资台账已保存。", ok:true});
+    } catch {
+      if (current()) note({owner, message:"未能核实保存结果，已保留当前编辑。请核对工程、版本和权限。"});
     } finally {
-      setSavingPhasing(false);
+      if (current()) { saving.current = false; setSavingPhasing(false); }
     }
   };
-  const updateRow = (plotId: string, updates: Partial<PhasingLedgerRow>) => {
-    setPhasingLedger((rows) => rows.map((row) => row.plot_id === plotId ? { ...row, ...updates } : row));
+  const updateRow = (id: string, patch: Partial<Row>) => {
+    if (saving.current || !current()) return;
+    note(null);
+    setLedger(prev => prev?.owner === owner ? {...prev,
+      rows:prev.rows.map(row => row.plot_id === id ? {...row,...patch} : row)} : prev);
   };
-  const changePhase = (plotId: string, phase: PhasingLedgerRow["phase"]) => {
-    const startYear = phase.includes("近期") ? 2026 : phase.includes("中期") ? 2028 : 2030;
-    const durationYears = phase.includes("近期") ? 2 : phase.includes("中期") ? 3 : 4;
-    updateRow(plotId, { phase, startYear, durationYears });
-  };
-  const phaseOptions = [
-    "近期示范 (1-2年)", "中期推广 (3-5年)", "远期巩固 (5-10年)",
-  ] as const;
 
   const phasingActions = (
     <AppleButton
       variant="prominent"
       onClick={handleSaveStage11Phasing}
-      disabled={savingPhasing}
+      disabled={savingPhasing || invalid || !edits.length}
       className={inspectorTarget ? "w-full" : undefined}
     >
       {savingPhasing ? (
@@ -556,34 +453,30 @@ export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
 
   const phasingInspector = (
     <div className="space-y-3">
-      {inspectedPlot && (
-        <>
-          <label className="block space-y-1 text-[11.5px] font-medium text-[var(--label-secondary)]">
-            <span>更新单元</span>
+      {phasingLedger.length > 0 && <label className="block space-y-1 text-xs">
+             <span>查看更新单元</span>
             <select
-              value={inspectedPlot.plot_id}
+              value={inspectedPlot?.plot_id ?? ""}
               onChange={(event) => setInspectedPlotId(event.target.value)}
               className="apple-field w-full"
             >
+              <option value="">选择地块，不改变设计锁定</option>
               {phasingLedger.map((row) => (
                 <option key={row.plot_id} value={row.plot_id}>
-                  {row.plot_name}
+                  {field(row)}
                 </option>
               ))}
             </select>
-          </label>
+          </label>}
+      {inspectedPlot && <fieldset disabled={savingPhasing} className="space-y-3">
           <label className="block space-y-1 text-[11.5px] font-medium text-[var(--label-secondary)]">
             <span>建设分期</span>
             <select
               value={inspectedPlot.phase}
-              onChange={(event) =>
-                changePhase(inspectedPlot.plot_id, normalizePhase(event.target.value))
-              }
+              onChange={event => updateRow(inspectedPlot.plot_id, {phase:event.target.value})}
               className="apple-field w-full"
             >
-              {phaseOptions.map((phase) => (
-                <option key={phase}>{phase}</option>
-              ))}
+              {options(phaseOptions, inspectedPlot.phase)}
             </select>
           </label>
           <label className="block space-y-1 text-[11.5px] font-medium text-[var(--label-secondary)]">
@@ -591,12 +484,8 @@ export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
             <input
               type="number"
               min={0}
-              value={inspectedPlot.investmentWan}
-              onChange={(event) =>
-                updateRow(inspectedPlot.plot_id, {
-                  investmentWan: Math.max(0, Number(event.target.value) || 0),
-                })
-              }
+              step="any" value={inspectedPlot.investment_wan ?? ""}
+              onChange={event => updateRow(inspectedPlot.plot_id, {investment_wan:numberOrNull(event.target.value)})}
               className="apple-field w-full ud-tabular tabular-nums"
             />
           </label>
@@ -604,15 +493,14 @@ export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
             <span>资金来源</span>
             <input
               type="text"
-              value={inspectedPlot.fundingSource}
+              value={inspectedPlot.funding_source}
               onChange={(event) =>
-                updateRow(inspectedPlot.plot_id, { fundingSource: event.target.value })
+                updateRow(inspectedPlot.plot_id, { funding_source: event.target.value })
               }
               className="apple-field w-full"
             />
           </label>
-        </>
-      )}
+      </fieldset>}
       {phasingActions}
     </div>
   );
@@ -630,43 +518,43 @@ export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
               全周期总投资
             </div>
             <div className="mt-1 text-[18px] font-semibold text-[var(--accent)]">
-              {(totalInvestmentWan / 10000).toFixed(2)} 亿元
+              {totalInvestmentWan === null ? "待补" : money(totalInvestmentWan) + " 万元"}
             </div>
             <div className="mt-0.5 text-[11px] text-[var(--label-tertiary)]">
-              合计 {totalInvestmentWan.toLocaleString()} 万元
+              {phasingLedger.length ? `已填有效投资额 ${priced.length}/${phasingLedger.length} 个单元` : "暂无单元"}
             </div>
           </div>
           <div className="apple-stat-tile">
             <div className="text-[11px] font-medium text-[var(--label-secondary)]">
-              近期示范期占比
+              近期投资占比
             </div>
             <div className="mt-1 text-[18px] font-semibold text-[var(--label-primary)]">
-              {nearTermInvestmentPct.toFixed(1)}%
+              {nearTermInvestmentPct === null ? "暂无" : nearTermInvestmentPct.toFixed(1) + "%"}
             </div>
             <div className="mt-0.5 text-[11px] text-[var(--label-tertiary)]">
-              优先启动历史主街与养老公服
+              近期投资额 / 全周期总投资
             </div>
           </div>
           <div className="apple-stat-tile">
             <div className="text-[11px] font-medium text-[var(--label-secondary)]">
-              资金筹措结构
+              资金来源
             </div>
             <div className="mt-1 text-[14px] font-semibold text-[var(--label-primary)]">
-              财政 25% · 专项债 35% · 社会 40%
+              {phasingLedger.length ? `已填写 ${phasingLedger.filter(r => r.funding_source.trim()).length}/${phasingLedger.length} 个单元` : "暂无"}
             </div>
             <div className="mt-0.5 text-[11px] text-[var(--label-tertiary)]">
-              商业现金流覆盖专项债本息
+              未核算各资金渠道占比
             </div>
           </div>
           <div className="apple-stat-tile">
             <div className="text-[11px] font-medium text-[var(--label-secondary)]">
-              财务平衡周期
+              已排工期
             </div>
             <div className="mt-1 text-[18px] font-semibold text-[var(--label-primary)]">
-              8.4 年
+              {phasingLedger.length ? `${planned.length}/${phasingLedger.length} 个单元` : "暂无"}
             </div>
             <div className="mt-0.5 text-[11px] text-[var(--label-tertiary)]">
-              预估 IRR ≈ 7.85%
+              只绘制有完整起始年份和工期的记录
             </div>
           </div>
         </div>
@@ -679,13 +567,18 @@ export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
                 分期实施与投资台账
               </h2>
               <p className="mt-0.5 text-[12px] text-[var(--label-secondary)]">
-                按「留、改、拆」分类安排十年建设时序与资金来源，调整数值后图表实时联动。
+                {plot === null ? (ready ? "全项目" : "待核实范围") : "当前设计地块：" + targetPlot.name + " (" + plot + ")"} · 按地块保存修改。选择分期不代填年份、工期或投资额。
               </p>
             </div>
             {!inspectorTarget && phasingActions}
           </header>
-
-          {phasingFeedback && (
+          {ready && !phasingLedger.length && <p role="status">暂无地块，请先导入地块。</p>}
+          {invalid && <p role="alert">请核对年份（1000–9999）、正整数工期和非负投资额。</p>}
+          {sample && <aside className="apple-inset-group p-3 text-xs">
+            <p>{phasingFeedback}</p>
+            <ul>{sample.map((line,i) => <li key={i}>{line}</li>)}</ul>
+          </aside>}
+          {phasingFeedback && !sample && (
             <div
               role={phasingFeedbackTone === "error" ? "alert" : "status"}
               className="flex items-center gap-2 rounded-[10px] border px-3.5 py-2 text-[12px] font-medium"
@@ -718,24 +611,12 @@ export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
               <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
                 <span className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--label-primary)]">
                   <Calendar className="h-4 w-4 text-[var(--accent)]" />
-                  <span>2026–2036 建设时序甘特图</span>
+                  <span>建设时序甘特图</span>
                 </span>
-                <div className="flex items-center gap-3 text-[11px] font-medium text-[var(--label-secondary)]">
-                  <span className="flex items-center gap-1.5">
-                    <span className="h-2.5 w-2.5 rounded-xs bg-[#0071E3]" />
-                    近期 (1–2年)
-                  </span>
-                  <span className="flex items-center gap-1.5">
-                    <span className="h-2.5 w-2.5 rounded-xs bg-[#248A3D]" />
-                    中期 (3–5年)
-                  </span>
-                  <span className="flex items-center gap-1.5">
-                    <span className="h-2.5 w-2.5 rounded-xs bg-[#6E6E73]" />
-                    远期 (5–10年)
-                  </span>
-                </div>
+                <span className="text-xs text-[var(--label-secondary)]">近期 · 中期 · 远期</span>
               </div>
-              <div ref={ganttChartRef} className="h-[228px] w-full" />
+              {planned.length ? <div ref={ganttChartRef} className="h-[228px] w-full" />
+                : <p className="py-6 text-center text-xs">暂无完整建设时序。</p>}
             </div>
 
             <div className="apple-inset-group flex flex-col justify-between p-3.5 lg:col-span-4">
@@ -745,10 +626,11 @@ export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
                   <span>留 / 改 / 拆 投资结构</span>
                 </span>
                 <span className="font-mono text-[11px] font-semibold text-[var(--label-secondary)] ud-tabular">
-                  {(totalInvestmentWan / 10000).toFixed(2)} 亿元
+                  {totalInvestmentWan === null ? "待补" : money(totalInvestmentWan) + " 万元"}
                 </span>
               </div>
-              <div ref={costDonutChartRef} className="h-[228px] w-full" />
+              {categoryBreakdown ? <div ref={costDonutChartRef} className="h-[228px] w-full" />
+                : <p className="py-6 text-center text-xs">请补齐分类和投资额。总额为零时不计算占比。</p>}
             </div>
           </div>
 
@@ -766,10 +648,8 @@ export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
               </thead>
               <tbody className="divide-y divide-[var(--separator)]">
                 {phasingLedger.map((row) => {
-                  const sharePct =
-                    totalInvestmentWan > 0
-                      ? (row.investmentWan / totalInvestmentWan) * 100
-                      : 0;
+                  const sharePct = totalInvestmentWan && row.investment_wan !== null
+                    ? row.investment_wan / totalInvestmentWan * 100 : null;
                   return (
                     <tr
                       key={row.plot_id}
@@ -777,85 +657,65 @@ export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
                       className="transition-colors hover:bg-[var(--surface-secondary)]/60"
                     >
                       <td className="p-2.5 font-medium text-[var(--label-primary)]">
-                        <div>{row.plot_name}</div>
+                        <div>{row.name}</div>
                         <div className="font-mono text-[10.5px] text-[var(--label-tertiary)]">
                           {row.plot_id}
                         </div>
                       </td>
                       <td className="whitespace-nowrap p-2">
                         <select
-                          value={row.category}
-                          aria-label={`${row.plot_name} 更新分类`}
-                          onChange={(event) =>
-                            updateRow(row.plot_id, {
-                              category: normalizeCategory(event.target.value),
-                            })
-                          }
-                          className="apple-field min-w-[132px] py-1.5 text-[12px] font-medium"
-                        >
-                          <option value="留 (保护修缮)">留 (保护修缮)</option>
-                          <option value="改 (功能活化)">改 (功能活化)</option>
-                          <option value="拆 (织补腾退)">拆 (织补腾退)</option>
+                          disabled={savingPhasing} value={row.renewal_mode}
+                          aria-label={field(row) + " 更新分类"}
+                          onChange={event => updateRow(row.plot_id, {renewal_mode:event.target.value})}
+                          className="apple-field min-w-[132px] py-1.5 text-[12px]">
+                          {options(categories, row.renewal_mode)}
                         </select>
                       </td>
                       <td className="whitespace-nowrap p-2">
                         <div className="flex flex-col gap-1">
                           <select
-                            value={row.phase}
-                            aria-label={`${row.plot_name} 建设分期`}
-                            onChange={(event) =>
-                              changePhase(
-                                row.plot_id,
-                                normalizePhase(event.target.value)
-                              )
-                            }
-                            className="apple-field min-w-[144px] py-1.5 text-[12px]"
-                          >
-                            {phaseOptions.map((phase) => (
-                              <option key={phase}>{phase}</option>
-                            ))}
+                            disabled={savingPhasing} value={row.phase} aria-label={field(row) + " 建设分期"}
+                            onChange={event => updateRow(row.plot_id, {phase:event.target.value})}
+                            className="apple-field min-w-[144px] py-1.5 text-[12px]">
+                            {options(phaseOptions, row.phase)}
                           </select>
-                          <span className="px-1 font-mono text-[10.5px] text-[var(--label-tertiary)]">
-                            {row.startYear}–{row.startYear + row.durationYears}年 (
-                            {row.durationYears}年期)
-                          </span>
+                          <div className="flex gap-1 text-xs">
+                            <input type="number" min={1000} max={9999} placeholder="起始年"
+                              disabled={savingPhasing} aria-label={field(row) + " 开始年份"}
+                              value={row.start_year ?? ""} className="apple-field w-[88px]"
+                              onChange={event => updateRow(row.plot_id,{start_year:numberOrNull(event.target.value)})} />
+                            <input type="number" min={1} placeholder="年数"
+                              disabled={savingPhasing} aria-label={field(row) + " 工期（年）"}
+                              value={row.duration_years ?? ""} className="apple-field w-[72px]"
+                              onChange={event => updateRow(row.plot_id,{duration_years:numberOrNull(event.target.value)})} />
+                          </div>
                         </div>
                       </td>
                       <td className="p-2">
                         <div className="flex items-center gap-2">
                           <input
                             type="number"
-                            value={row.investmentWan}
-                            min={0}
-                            aria-label={`${row.plot_name} 投资额（万元）`}
-                            onChange={(event) =>
-                              updateRow(row.plot_id, {
-                                investmentWan: Math.max(
-                                  0,
-                                  Number(event.target.value) || 0
-                                ),
-                              })
-                            }
+                            disabled={savingPhasing} value={row.investment_wan ?? ""} min={0} step="any"
+                            aria-label={field(row) + " 投资额（万元）"}
+                            onChange={event => updateRow(row.plot_id,{investment_wan:numberOrNull(event.target.value)})}
                             className="apple-field w-[96px] py-1.5 text-right font-mono font-semibold"
                           />
                           <span className="min-w-[44px] font-mono text-[11px] text-[var(--label-secondary)]">
-                            {sharePct.toFixed(1)}%
+                            {sharePct === null ? "—" : sharePct.toFixed(1) + "%"}
                           </span>
                         </div>
                       </td>
                       <td className="min-w-[260px] p-2">
                         <input
                           type="text"
-                          value={row.keyAction}
-                          aria-label={`${row.plot_name} 核心实施工程内容`}
-                          onChange={(event) =>
-                            updateRow(row.plot_id, { keyAction: event.target.value })
-                          }
+                          disabled={savingPhasing} value={row.macro_role} placeholder="实施内容"
+                          aria-label={field(row) + " 核心实施工程内容"}
+                          onChange={event => updateRow(row.plot_id,{macro_role:event.target.value})}
                           className="apple-field w-full py-1.5"
                         />
-                        <div className="mt-0.5 truncate px-1 text-[10.5px] text-[var(--label-tertiary)]">
-                          资金渠道：{row.fundingSource}
-                        </div>
+                        <input type="text" disabled={savingPhasing} value={row.funding_source}
+                          placeholder="资金来源" aria-label={field(row) + " 资金来源"} className="apple-field mt-1 w-full"
+                          onChange={event => updateRow(row.plot_id,{funding_source:event.target.value})} />
                       </td>
                     </tr>
                   );

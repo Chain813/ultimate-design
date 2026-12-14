@@ -16,6 +16,8 @@ import requests
 from dotenv import load_dotenv
 
 from src.config.loader import load_global_config
+from src.utils.llm_monitor import metrics_scope, record_call
+from src.utils.provider_usage import parse_provider_usage
 from src.engines.gemini_image_engine import (
     get_configured_gemini_api_key,
     is_urban_draw_relay,
@@ -214,18 +216,33 @@ def _extract_relay_error_message(response: requests.Response) -> str:
     return (response.text or "").strip()[:240]
 
 
+def _usage_context(url: str, messages: list) -> tuple[str, int | None]:
+    if is_urban_draw_relay(url):
+        provider = "urbandraw"
+    elif is_local_ollama_endpoint(url):
+        provider = "ollama"
+    else:
+        provider = {"api.deepseek.com": "deepseek", "api.openai.com": "openai",
+                    "generativelanguage.googleapis.com": "gemini"}.get(urlparse(url).hostname, "compatible")
+    # No character estimate for non-text input. Do not send content or endpoint URLs to diagnostics.
+    if any(not isinstance(m, dict) or not isinstance(m.get("content"), str) for m in messages):
+        return provider, None
+    return provider, sum(len(m["content"]) for m in messages)
+
+
 def call_llm_engine(prompt: str, system_prompt: str = "你是一位专业的城市规划专家。",
                     model: str = "deepseek-v4-pro", history: list | None = None) -> str:
     """Call configured LLM endpoint (non-streaming). Raises LLMNotConfiguredError when unconfigured."""
     if not is_llm_configured():
         raise LLMNotConfiguredError(LLM_UNCONFIGURED_MESSAGE)
 
+    scope = metrics_scope()
     t0 = time.time()
     # RAG augmentation -- graceful degradation on failure
     try:
         system_prompt = _augment_with_rag(prompt, system_prompt)
     except Exception:
-        logger.warning("RAG augmentation failed, proceeding without policy context", exc_info=True)
+        logger.warning("RAG augmentation failed, proceeding without policy context")
     config = load_global_config()
 
     from src.config.user_settings import get_effective_setting
@@ -246,6 +263,7 @@ def call_llm_engine(prompt: str, system_prompt: str = "你是一位专业的城�
         messages.extend(history)
     messages.append({"role": "user", "content": prompt})
 
+    provider, input_chars = _usage_context(url, messages)
     resolved_model = _resolve_api_model(url, model)
     payload = {
         "model": resolved_model,
@@ -253,6 +271,8 @@ def call_llm_engine(prompt: str, system_prompt: str = "你是一位专业的城�
         "stream": False,
     }
 
+    observed = None
+    outcome = "error"
     max_attempts = 3
     res_text = ""
     for attempt in range(max_attempts):
@@ -268,6 +288,9 @@ def call_llm_engine(prompt: str, system_prompt: str = "你是一位专业的城�
                     if "choices" in body
                     else body.get("message", {}).get("content", "")
                 )
+                if not body.get("error") and isinstance(res_text, str) and res_text.strip():
+                    observed = parse_provider_usage(body, native="message" in body and "choices" not in body)
+                    outcome = "completed"
                 break
             if relay_mode and response.status_code == 402:
                 msg = _extract_relay_error_message(response)
@@ -295,7 +318,7 @@ def call_llm_engine(prompt: str, system_prompt: str = "你是一位专业的城�
             res_text = f"DeepSeek API \u8bf7\u6c42\u8d85\u65f6\uff08{timeout_val}s\uff09\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5\u6216\u589e\u5927 config.yaml \u4e2d\u7684 timeout\u3002"
             break
         except Exception as e:
-            logger.warning("DeepSeek call failed", exc_info=True)
+            logger.warning("DeepSeek call failed")
             res_text = f"\u65e0\u6cd5\u8fde\u63a5\u5230 DeepSeek API: {e}"
             break
 
@@ -303,9 +326,8 @@ def call_llm_engine(prompt: str, system_prompt: str = "你是一位专业的城�
         res_text = "\u65e0\u6cd5\u8fde\u63a5\u5230 DeepSeek API\uff0c\u8bf7\u68c0\u67e5\u7f51\u7edc\u6216\u4ee3\u7406\u8bbe\u7f6e\u3002"
 
     latency = time.time() - t0
-    logger.info("LLM call completed: model=%s latency=%.1fs response_len=%d", model, latency, len(res_text))
-    from src.utils.llm_monitor import log_llm_call
-    log_llm_call(model, system_prompt, prompt, res_text, latency)
+    record_call(scope=scope, model=resolved_model, provider=provider, streamed=False, latency=latency,
+                input_chars=input_chars, output_chars=len(res_text), outcome=outcome, usage=observed)
     return res_text
 
 
@@ -315,12 +337,13 @@ def call_llm_engine_stream(prompt: str, system_prompt: str = "你是一位专业
     if not is_llm_configured():
         raise LLMNotConfiguredError(LLM_UNCONFIGURED_MESSAGE)
 
+    scope = metrics_scope()
     t0 = time.time()
     # RAG augmentation -- graceful degradation on failure
     try:
         system_prompt = _augment_with_rag(prompt, system_prompt)
     except Exception:
-        logger.warning("RAG augmentation failed in stream mode, proceeding without policy context", exc_info=True)
+        logger.warning("RAG augmentation failed in stream mode, proceeding without policy context")
     config = load_global_config()
 
     from src.config.user_settings import get_effective_setting
@@ -343,6 +366,7 @@ def call_llm_engine_stream(prompt: str, system_prompt: str = "你是一位专业
         messages.extend(history)
     messages.append({"role": "user", "content": prompt})
 
+    provider, input_chars = _usage_context(url, messages)
     resolved_model = _resolve_api_model(url, model)
     payload = {
         "model": resolved_model,
@@ -351,65 +375,89 @@ def call_llm_engine_stream(prompt: str, system_prompt: str = "你是一位专业
     }
 
     def _stream_gen():
-        accumulated = ""
+        observed = ttft_ms = None
+        output_chars = 0
+        outcome = "error"
+        invalid = False
+        started = time.monotonic()
         try:
             response = requests.post(url, headers=headers, json=payload, timeout=(10, timeout_val), stream=True)
             if response.status_code == 200:
+                outcome = "incomplete"
                 for line in response.iter_lines():
                     if line:
                         decoded_line = line.decode('utf-8')
                         if decoded_line.startswith("data: "):
                             data_str = decoded_line[6:]
-                            if data_str == "[DONE]":
+                            if data_str.strip() == "[DONE]":
+                                if ttft_ms is not None and not invalid:
+                                    outcome = "completed"
                                 break
                             try:
                                 chunk = _json.loads(data_str)
+                                # Final usage-only frames often have choices=[]; never sum repeated snapshots.
+                                counters = parse_provider_usage(chunk)
                                 choices = chunk.get("choices") or []
-                                token = choices[0].get("delta", {}).get("content", "") if choices else ""
+                                delta = choices[0].get("delta", {}) if choices else {}
+                                token = delta.get("content", "")
+                                if counters is not None or token or delta.get("reasoning_content"):
+                                    observed = counters
+                                if chunk.get("error"):
+                                    invalid = True
                                 if token:
-                                    accumulated += token
+                                    if ttft_ms is None and token.strip():
+                                        ttft_ms = round((time.monotonic() - started) * 1000)
+                                    output_chars += len(token)
                                     yield token
                             except _json.JSONDecodeError:
+                                invalid = True
                                 continue
                         elif decoded_line.startswith("{"):
                             # Ollama native /api/chat NDJSON stream fallback
                             try:
                                 chunk = _json.loads(decoded_line)
+                                counters = parse_provider_usage(chunk, native=True)
                                 token = chunk.get("message", {}).get("content", "")
+                                if counters is not None or token:
+                                    observed = counters
+                                if chunk.get("error"):
+                                    invalid = True
                                 if token:
-                                    accumulated += token
+                                    if ttft_ms is None and token.strip():
+                                        ttft_ms = round((time.monotonic() - started) * 1000)
+                                    output_chars += len(token)
                                     yield token
                                 if chunk.get("done"):
+                                    if chunk["done"] is True and ttft_ms is not None and not invalid:
+                                        outcome = "completed"
                                     break
                             except _json.JSONDecodeError:
+                                invalid = True
                                 continue
             elif relay_mode and response.status_code == 402:
                 msg = _extract_relay_error_message(response)
                 err = f"【UrbanDraw 余额不足】{msg or '请先前往充值后再试。'}"
-                accumulated = err
                 yield err
             elif relay_mode:
                 msg = _extract_relay_error_message(response)
                 err = f"LLM 引擎异常: UrbanDraw HTTP {response.status_code} - {msg}"
-                accumulated = err
                 yield err
             else:
                 err = f"DeepSeek 报错: {response.status_code} - {response.text}"
-                accumulated = err
                 yield err
         except requests.exceptions.ConnectionError:
             err = "无法连接到 DeepSeek API，请检查网络或代理设置。"
-            accumulated = err
+            outcome = "error"
             yield err
         except Exception as e:
-            logger.warning("DeepSeek stream call failed", exc_info=True)
+            logger.warning("DeepSeek stream call failed")
             err = f"LLM 引擎异常: {e!s}"
-            accumulated = err
+            outcome = "error"
             yield err
-
-        latency = time.time() - t0
-        from src.utils.llm_monitor import log_llm_call
-        log_llm_call(model, system_prompt, prompt, accumulated, latency)
+        finally:
+            record_call(scope=scope, model=resolved_model, provider=provider, streamed=True,
+                        input_chars=input_chars, output_chars=output_chars, outcome=outcome,
+                        latency=time.time() - t0, usage=observed, ttft_ms=ttft_ms)
 
     return _stream_gen()
 

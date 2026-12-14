@@ -29,8 +29,16 @@ function ProjectDelivery({
   stageTarget?: HTMLElement | null;
   inspectorTarget?: HTMLElement | null;
 }) {
-  const [localTab, setLocalTab] = useState<DeliveryTab>("phasing");
+  const [localTab, setLocalTab] = useState<DeliveryTab>("atlas");
   const activeTab = tab ? resolveDeliveryTab(tab) : localTab;
+  const inspect = useStudioStore(store => store.inspectorOpen) ? inspectorTarget : null;
+  const navigate = useStudioStore(store => store.navigateToStudio);
+  // Optional work stays dormant until requested. Keep edits when switching back.
+  const [visited, setVisited] = useState<Partial<Record<DeliveryTab, boolean>>>({});
+  useEffect(() => {
+    if (activeTab === "phasing" || activeTab === "hearing")
+      setVisited(prev => prev[activeTab] ? prev : { ...prev, [activeTab]: true });
+  }, [activeTab]);
   const { targetPlot, targetPlotDisplayLabel, lockedTargetPlot } =
     useDeliveryTargetPlot();
   const guidelineArtifact = useGuidelineArtifact();
@@ -111,19 +119,21 @@ function ProjectDelivery({
         </div>
       )}
 
-      <PhasingGanttView
+      {(visited.phasing || activeTab === "phasing") && <PhasingGanttView
         active={activeTab === "phasing"}
         targetPlot={targetPlot}
-        inspectorTarget={inspectorTarget}
-      />
+        inspectorTarget={inspect}
+      />}
       <GuidelineEditorView
         active={activeTab === "guideline"}
         targetPlot={targetPlot}
         guidelineArtifact={guidelineArtifact}
-        inspectorTarget={inspectorTarget}
+        inspectorTarget={inspect}
         handleOpenDeliverableDir={handleOpenDeliverableDir}
       />
       <AtlasExportView
+        key={JSON.stringify([targetPlot.plot_id, targetPlot.name])}
+        openTask={next => tab ? navigate("delivery", next) : setLocalTab(next)}
         active={activeTab === "atlas"}
         targetPlot={targetPlot}
         targetPlotDisplayLabel={targetPlotDisplayLabel}
@@ -132,11 +142,11 @@ function ProjectDelivery({
         inspectorTarget={inspectorTarget}
         handleOpenDeliverableDir={handleOpenDeliverableDir}
       />
-      <NormsHearingView
+      {(visited.hearing || activeTab === "hearing") && <NormsHearingView
         active={activeTab === "hearing"}
         targetPlot={targetPlot}
-        inspectorTarget={inspectorTarget}
-      />
+        inspectorTarget={inspect}
+      />}
     </div>
   );
 

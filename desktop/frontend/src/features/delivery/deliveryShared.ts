@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { apiGet } from "../../services/apiClient";
 import { useStudioStore } from "../../store/useStudioStore";
 import type { FusedPlot } from "../../types/api";
-import { useTargetPlot } from "../studioFeature";
+
 import { GUIDELINE_CHAPTERS } from "./guidelineDocument";
 
 export function formatBytesTabular(bytes?: number): string {
@@ -28,14 +28,26 @@ export function getParentDirectoryPath(filePath: string): string {
   return normalized;
 }
 
+function deliveryLock(project: string, lock: FusedPlot | null, plots: FusedPlot[]) {
+  const id = String(lock?.plot_id ?? "").trim();
+  if (!project || !id || lock?.project_id !== project || !lock.name?.trim()) return null;
+  const matches = plots.filter(p => String(p.plot_id) === id);
+  return matches.length === 1 && matches[0].name === lock.name &&
+    (matches[0].project_id == null || matches[0].project_id === project) ? lock : null;
+}
+
 export function useDeliveryTargetPlot() {
-  const lockedTargetPlot = useStudioStore((store) => store.lockedTargetPlot);
-  const raw = useTargetPlot();
-  const targetPlot: FusedPlot = useMemo(() => ({
-    ...raw,
-    plot_id: String(raw.plot_id ?? "").trim(),
-    name: String(raw.name ?? "").trim() || "待选择地块",
-  }), [raw]);
+  const lock = useStudioStore(store => store.lockedTargetPlot);
+  const project = useStudioStore(store => store.activeProjectId);
+  const plots = useStudioStore(store => store.fusedPlots);
+  const lockedTargetPlot = useMemo(() => deliveryLock(project, lock, plots), [project, lock, plots]);
+  // No target means project scope, never the first row in an unsorted list.
+  const targetPlot = useMemo<FusedPlot>(() => lockedTargetPlot
+    ? { ...lockedTargetPlot, plot_id: String(lockedTargetPlot.plot_id).trim() }
+    : { plot_id: "", name: lock ? "请重新指定设计地块" : "全项目 · 未指定设计地块",
+        area_m2: NaN, bldg_count: NaN, bcr: NaN, far: NaN, avg_floor: NaN, poi_density: NaN,
+        gvi_mean: NaN, svf_mean: NaN, syntax_int_mean: NaN },
+    [lockedTargetPlot, lock]);
 
   const targetPlotDisplayLabel = useMemo(() => {
     const pid = String(targetPlot.plot_id || "").trim();
@@ -151,22 +163,24 @@ export async function readArtifacts(project: string): Promise<{items: Artifact[]
 // The object, not just its key, expires on A → B → A and on unmount.
 export function useDeliveryOwner(project: string, plotId?: string | number | null) {
   const plot = String(plotId ?? "").trim();
+  const name = useStudioStore(store => store.lockedTargetPlot?.name);
   const owner = useMemo(() => {
     const token = {
       active: true,
       scope: { project_id: project, target_plot_id: plot || undefined },
       current() {
         const state = useStudioStore.getState();
-        const live = state.lockedTargetPlot ?? state.fusedPlots?.[0];
-        return token.active && Boolean(project) && state.activeProjectId === project &&
-          (!live || String(live.plot_id ?? "").trim() === plot);
+        if (!token.active || !project || state.activeProjectId !== project) return false;
+        if (!state.lockedTargetPlot) return !plot;
+        const live = deliveryLock(project, state.lockedTargetPlot, state.fusedPlots);
+        return !!live && String(live.plot_id).trim() === plot && live.name === name;
       },
       check() {
         if (!token.current()) throw new Error("已切换工程或目标地块，停止后续导出。");
       },
     };
     return token;
-  }, [project, plot]);
+  }, [project, plot, name]);
   useLayoutEffect(() => {
     owner.active = true;
     return () => { owner.active = false; };
@@ -180,7 +194,7 @@ export function guidelineBody(draft: ReturnType<typeof useGuidelineArtifact>, re
   if (!draft.draftReady || draft.draftBusy)
     throw new Error("导则数据加载或生成中，暂不能导出。");
   if (full && sections.length && !draft.draftChoice)
-    throw new Error("全文与章节是不同稿件，请先到「设计导则」选择导出版本。");
+    throw new Error("全文与章节是不同稿件，请先到「导则草稿」选择导出版本。");
   if (full && (!sections.length || draft.draftChoice === "full")) return full;
   if (sections.length) return sections.map(c => {
     const body = c.content.trim();

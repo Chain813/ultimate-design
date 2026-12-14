@@ -195,11 +195,24 @@ class Stage09Receipt(BaseModel, strict=True):
     length: int
 
 
-class Stage11PhasingUpdateRequest(BaseModel):
-    project_id: str | None = None
-    plots: list[dict[str, Any]] | None = None
-    phases: list[dict[str, Any]] | None = None
-    region_phasing: str | None = None
+class Stage11PlotEdit(BaseModel, strict=True, extra="forbid"):
+    """Sparse edits only: an omitted measurement is distinct from explicitly clearing it."""
+    plot_id: str | int
+    name: str
+    renewal_mode: str = ""
+    phase: str = ""
+    start_year: int | None = Field(default=None, ge=1000, le=9999)
+    duration_years: int | None = Field(default=None, ge=1, le=9000)
+    investment_wan: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    funding_source: str = ""
+    macro_role: str = ""
+
+
+class Stage11PhasingUpdateRequest(BaseModel, strict=True, extra="forbid"):
+    project_id: str = Field(min_length=1)
+    target_plot_id: str | int | None  # An explicit null is the project-wide scope.
+    revision: str = Field(pattern="^[a-f0-9]{64}$")
+    plots: list[Stage11PlotEdit] = Field(min_length=1)
 
 
 class DeliveryRequest(BaseModel):
@@ -433,31 +446,11 @@ def post_stage09_generate_stream(req: Stage09StreamRequest):
 # Stage 11: 实施路径与分期甘特图
 # ═══════════════════════════════════════════════════════════════════
 
-def _build_stage11_phasing_payload(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
-    tp = _resolve_target_plot()
+def _stage11_example() -> dict[str, Any]:
+    """Legacy teaching worksheet only. Never use it as an editable live ledger."""
+    tp = {}
     saved = load_stage_output("11", "phasing_payload", {})
-    if not isinstance(saved, dict):
-        saved = {}
-    src = {**saved, **(overrides or {})}
-
-    if not uses_demo_site():
-        from src.core.spatial_engine_v2 import get_spatial_engine_v2
-
-        plots = src.get("plots")
-        if not isinstance(plots, list):
-            plots = [
-                {"plot_id": p["plot_id"], "name": p["name"], "area_ha": p["area_ha"]}
-                for p in get_spatial_engine_v2().build_fused_plots_table()
-            ]
-        phases = src.get("phases") or []
-        return {
-            "status": "ok", "target_plot": tp, "plots": plots, "classification_table": plots,
-            "phases": phases, "echarts_gantt": [],
-            "region_phasing": src.get("region_phasing") or "",
-            "investment_estimate": {
-                "total_investment_yi_cny": round(sum(float(p.get("investment_yi_cny") or 0) for p in plots), 2),
-            },
-        }
+    src = saved if isinstance(saved, dict) else {}
 
     from src.engines.site_diagnostic_engine import get_plot_diagnostics
 
@@ -556,40 +549,194 @@ def _build_stage11_phasing_payload(overrides: dict[str, Any] | None = None) -> d
         )
 
     return {
-        "status": "ok",
-        "target_plot": tp,
+        "status": "ok", "project_id": DEFAULT_PROJECT_ID, "target_plot_id": None,
+        "target_plot": None, "read_only": True, "example": True,
         "plots": plots_table,
         "classification_table": plots_table,
         "phases": phases_schedule,
-        "investment_estimate": {
-            "total_investment_yi_cny": total_inv,
-            "fiscal_bond_pct": 38.0,
-            "social_capital_pct": 47.0,
-            "community_fund_pct": 15.0,
-            "payback_period_years": 8.5,
-        },
+        "investment_estimate": {"total_investment_yi_cny": total_inv},
         "echarts_gantt": echarts_gantt,
         "region_phasing": region_phasing_text,
     }
 
 
+_PHASING_STALE = "工程、设计地块或分期台账已变更，请重新读取。"
+_PHASING_ALIASES = {
+    "start_year": "startYear", "duration_years": "durationYears", "investment_wan": "investmentWan",
+    "renewal_mode": "category", "funding_source": "fundingSource", "macro_role": "keyAction",
+}
+
+
+def _phasing_row(pid: str, name: str, raw: dict[str, Any]) -> dict[str, Any]:
+    from decimal import Decimal
+
+    fields = {k: raw.get(k, raw.get(alias)) for k, alias in _PHASING_ALIASES.items()}
+    if "investment_wan" not in raw and "investmentWan" not in raw and raw.get("investment_yi_cny") is not None:
+        fields["investment_wan"] = float(Decimal(str(raw["investment_yi_cny"])) * 10000)
+    for key in ("renewal_mode", "funding_source", "macro_role"):
+        if fields[key] is None:
+            fields[key] = ""
+    row = Stage11PlotEdit(plot_id=pid, name=name, phase=raw.get("phase") or "", **fields)
+    if row.start_year and row.duration_years and row.start_year + row.duration_years > 10000:
+        raise HTTPException(422, "建设工期超出年份范围。")
+    return row.model_dump()
+
+
+def _phasing_total(rows):
+    from decimal import Decimal
+
+    known = [Decimal(str(row["investment_wan"])) for row in rows if row["investment_wan"] is not None]
+    total = sum(known) if rows and len(rows) == len(known) else None
+    return {"total_investment_yi_cny": float(total / 10000) if total is not None else None,
+            "total_investment_wan": float(total) if total is not None else None, "reported": len(known)}
+
+
+def _stage11_ledger(pid: str, update: Stage11PhasingUpdateRequest | None = None) -> dict[str, Any]:
+    """Read the source rows, not demo diagnostics; keep independent authored prose untouched."""
+    import hashlib
+    from decimal import InvalidOperation
+
+    import duckdb
+    from desktop.backend.project_layer_settings import LayerConflict, _active_dir, _checked_file
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+    from src.workflow.stage_data_bus import get_stage_bus
+
+    if not pid.strip() or pid != get_active_project_id():
+        raise HTTPException(409, _PHASING_STALE)
+    if pid == DEFAULT_PROJECT_ID:
+        if update:
+            raise HTTPException(403, "示范工程的分期示例仅供查看。")
+        if not uses_demo_site():
+            raise HTTPException(409, "当前工程不使用示例分期，请核对工程来源。")
+        return _stage11_example()
+    engine = get_spatial_engine_v2()
+    try:
+        with engine._get_project_lock(pid), engine._lock:
+            folder = _active_dir(engine, pid)
+            path = _checked_file(folder / "workspace.duckdb")
+            _checked_file(folder / "workspace.duckdb.wal")
+            if not path.is_file():
+                raise HTTPException(409, "分期数据未就绪，请先导入地块。")
+            db = engine._get_connection(pid)
+            backing = db.execute("SELECT path FROM duckdb_databases() WHERE database_name=current_database()").fetchone()
+            if not backing or not backing[0] or Path(backing[0]).resolve() != path:
+                raise HTTPException(409, _PHASING_STALE)
+
+            def read(stage, key):
+                pair = db.execute(
+                    "SELECT payload_json,updated_at FROM stage_bus WHERE stage_code=? AND key=?", [stage, key]
+                ).fetchone()
+                return (json.loads(pair[0]), pair[1]) if pair else (None, None)
+
+            def stamp():
+                if _active_dir(engine, pid) != folder:
+                    raise HTTPException(409, _PHASING_STALE)
+                return (pid, engine.registry_path.stat().st_mtime_ns, engine.get_project_version(pid),
+                        read("04", "target_plot"), db.execute(
+                            "SELECT CAST(plot_id AS VARCHAR),name FROM plots ORDER BY plot_id"
+                        ).fetchall())
+
+            snapshot = stamp()
+            lock, source = snapshot[-2][0], snapshot[-1]
+            parcels = {key: name for key, name in source if key and key.strip() and name and name.strip()}
+            if len(parcels) != len(source):
+                raise HTTPException(409, "地块编号缺失、重复或未命名，请先核对工程。")
+            target = None
+            if lock is not None:
+                if not isinstance(lock, dict) or lock.get("project_id") != pid or lock.get("plot_id") is None:
+                    raise HTTPException(409, _PHASING_STALE)
+                target = str(lock["plot_id"])
+                if target not in parcels or parcels[target] != lock.get("name"):
+                    raise HTTPException(409, _PHASING_STALE)
+            metadata = read("11", "phasing_payload")
+            region_text = read("11", "region_phasing")[0]
+            saved = {} if metadata[0] is None else metadata[0]
+            if not isinstance(saved, dict) or saved.get("project_id", pid) != pid:
+                raise HTTPException(409, _PHASING_STALE)
+            originals = saved.get("plots", [])
+            if not isinstance(originals, list):
+                raise HTTPException(409, "既有分期数据格式不明，未覆盖原稿。")
+            raw: dict[str, dict] = {}
+            for entry in originals:
+                if not isinstance(entry, dict) or entry.get("plot_id") is None:
+                    raise HTTPException(409, _PHASING_STALE)
+                key = str(entry["plot_id"])
+                if key not in parcels or key in raw or parcels[key] != entry.get("name", entry.get("plot_name")):
+                    raise HTTPException(409, "原台账与当前地块不一致，未覆盖原稿。")
+                raw[key] = dict(entry)
+            values = {key: _phasing_row(key, name, raw.get(key, {})) for key, name in source}
+
+            def revision(data):
+                packed = json.dumps([snapshot, data], ensure_ascii=False, sort_keys=True, allow_nan=False)
+                return hashlib.sha256(packed.encode()).hexdigest()
+
+            if update:
+                expected = None if update.target_plot_id is None else str(update.target_plot_id)
+                if expected != target or update.revision != revision(metadata):
+                    raise HTTPException(409, _PHASING_STALE)
+                seen = set()
+                for edit in update.plots:
+                    key = str(edit.plot_id)
+                    if key in seen or parcels.get(key) != edit.name:
+                        raise HTTPException(409, _PHASING_STALE)
+                    seen.add(key)
+                    patch = edit.model_dump(exclude_unset=True, exclude={"plot_id", "name"})
+                    if not patch or all(values[key][k] == v for k, v in patch.items()):
+                        raise HTTPException(422, "没有可保存的分期修改。")
+                    original = raw.setdefault(key, {"plot_id": key, "name": edit.name})
+                    original.update(patch)
+                    for field, alias in _PHASING_ALIASES.items():
+                        if field in patch and alias in original:
+                            original[alias] = patch[field]
+                    if "investment_wan" in patch:
+                        amount = patch["investment_wan"]
+                        original["investment_yi_cny"] = amount / 10000 if amount is not None else None
+                    values[key] = _phasing_row(key, edit.name, original)
+                rows = [raw.get(key, {"plot_id": key, "name": name}) for key, name in source]
+                record = {**saved, "project_id": pid, "target_plot": lock, "plots": rows,
+                          "classification_table": rows, "investment_estimate": _phasing_total(values.values())}
+                revision((record, None))  # Reject non-serializable or non-finite drafts before a write.
+                previous = get_stage_bus().get("11_phasing_payload")
+                had_previous = "11_phasing_payload" in get_stage_bus()
+                db.execute("BEGIN TRANSACTION")
+                try:
+                    if stamp() != snapshot or read("11", "phasing_payload") != metadata:
+                        raise HTTPException(409, _PHASING_STALE)
+                    save_stage_output("11", "phasing_payload", record)
+                    metadata = read("11", "phasing_payload")
+                    if metadata[0] != record:
+                        raise HTTPException(503, "未能核实分期保存结果。")
+                    if stamp() != snapshot:
+                        raise HTTPException(409, _PHASING_STALE)
+                    db.execute("COMMIT")
+                except Exception:
+                    db.execute("ROLLBACK")
+                    if had_previous:
+                        get_stage_bus()["11_phasing_payload"] = previous
+                    else:
+                        get_stage_bus().pop("11_phasing_payload", None)
+                    raise
+            rows = list(values.values())
+            return {"status": "ok", "project_id": pid, "target_plot_id": target, "target_plot": lock,
+                    "revision": revision(metadata), "read_only": False, "example": False,
+                    "plots": rows, "classification_table": rows, "investment_estimate": _phasing_total(rows),
+                    "phases": saved.get("phases", []), "echarts_gantt": [],
+                    "region_phasing": saved.get("region_phasing", "") if region_text is None else region_text}
+    except LayerConflict as exc:
+        raise HTTPException(409, _PHASING_STALE) from exc
+    except (OSError, ValueError, TypeError, KeyError, InvalidOperation, duckdb.Error) as exc:
+        raise HTTPException(503, "无法核实分期台账，请重新读取。") from exc
+
+
 @router.get("/stage11/phasing")
-def get_stage11_phasing() -> dict[str, Any]:
-    """Return Stage 11 dual-layer '拆/改/留' classification table, 3-phase schedule, investment estimate, and Gantt dataset."""
-    payload = _build_stage11_phasing_payload()
-    return payload
+def get_stage11_phasing(project_id: str | None = None) -> dict[str, Any]:
+    # The old read-only sample route had no query parameter.
+    return _stage11_ledger(get_active_project_id() if project_id is None else project_id)
 
 
 @router.put("/stage11/phasing")
 def put_stage11_phasing(req: Stage11PhasingUpdateRequest) -> dict[str, Any]:
-    """Update Stage 11 '拆/改/留' classification table and 3-phase implementation schedule."""
-    if req.project_id and req.project_id != get_active_project_id():
-        raise HTTPException(409, "工程已切换，请重新打开分期台账。")
-    raw = req.model_dump(exclude={"project_id"}, exclude_none=True)
-    payload = _build_stage11_phasing_payload(overrides=raw)
-    save_stage_output("11", "phasing_payload", payload)
-    save_stage_output("11", "region_phasing", payload["region_phasing"])
-    return payload
+    return _stage11_ledger(req.project_id, req)
 
 
 # ═══════════════════════════════════════════════════════════════════

@@ -1,160 +1,167 @@
-import { useEffect } from "react";
-import { AudioLines,Bot,CircleHelp,Download,MonitorUp,PanelLeftClose,PanelRight,RefreshCw,Search,Settings,Sparkles,Wallet } from "lucide-react";
+import { useEffect, useId, useRef, useState, type RefObject } from "react";
+import { AudioLines, Bot, CircleHelp, CircleUserRound, Info, MonitorUp, PanelRightClose, PanelRightOpen } from "lucide-react";
 import { openDatavPopout } from "../../services/apiClient";
-import { STUDIOS } from "../../store/studioRegistry";
+import { shellStudio } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
 import { requestUpdateRestart, useUpdateState } from "../../store/updateState";
-import { AppleButton } from "../ui/AppleButton";
 import { ProjectSwitcherMenu } from "./ProjectSwitcherMenu";
 
-export function UnifiedToolbar({ onCommand }: { onCommand: () => void }) {
-  const { activeProjectId, activeStudio, introVisible, sidebarCollapsed, setSidebarCollapsed,
-    inspectorOpen, setInspectorOpen, copilotOpen, setCopilotOpen, setSettingsOpen, guideOpen, setGuideOpen, navigateToStudio, openIntro,
-    enginesHud, urbanDrawSession, urbanDrawWallet, refreshUrbanDrawState, openUrbanDrawRecharge } = useStudioStore();
-  const { notice: autoUpdate } = useUpdateState();
+const action = "inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-medium hover:bg-[var(--surface-secondary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]";
+const row = action + " w-full justify-start text-left";
+type Popover = "help" | "version";
+type Target = "ud-account-section" | "ud-version-section";
+
+export function UnifiedToolbar() {
+  const { activeProjectId, activeStudio, activeInspectorTab, settingsOpen, setSettingsOpen, introVisible, openIntro,
+    setGuideOpen, guideOpen, enginesHud, refreshUrbanDrawState } = useStudioStore();
+  const update = useUpdateState();
+  const notice = update.notice;
+  const [popover, setPopover] = useState<Popover | null>(null);
+  const controls = useRef<HTMLDivElement>(null);
+  const opener = useRef<HTMLButtonElement | null>(null);
+  const scrollTo = useRef<Target | null>(null);
+  const popoverId = useId();
 
   useEffect(() => {
     void refreshUrbanDrawState();
   }, [refreshUrbanDrawState, enginesHud?.image?.gemini_base_url, enginesHud?.image?.urban_draw_connected]);
 
-  const current = STUDIOS.find((studio) => studio.id === activeStudio);
-  const currentTitle = activeStudio === "nano-banana" ? "Nano Banana 画室" : (current?.title ?? "项目概览");
-  const inAigc = activeStudio === "nano-banana";
-  const isConfiguredUrbanDrawHost = (() => {
-    const raw = String(enginesHud?.image?.gemini_base_url || "").trim();
-    if (!raw) return false;
-    try {
-      const host = new URL(raw).hostname.toLowerCase();
-      return host === "draw.239020.xyz" || host === "draw.jiyan.ink";
-    } catch {
-      return false;
-    }
-  })();
-  const isUrbanDrawActive =
-    typeof urbanDrawWallet?.relay_active === "boolean"
-      ? urbanDrawWallet.relay_active
-      : isConfiguredUrbanDrawHost;
-  const isUrbanDrawConnected = Boolean(
-    urbanDrawWallet?.connected || urbanDrawSession?.connected || urbanDrawWallet?.auth_expired
-  );
-  const showUrbanDrawPill = isUrbanDrawActive && isUrbanDrawConnected;
-  const formattedBalance =
-    urbanDrawWallet?.available && urbanDrawWallet.balance_yuan != null
-      ? Number(urbanDrawWallet.balance_yuan).toFixed(2)
-      : null;
-  return <header className="apple-glass-regular absolute inset-x-2.5 top-2.5 z-30 flex h-12 items-center gap-2.5 rounded-[var(--radius-chrome)] px-2.5">
+  useEffect(() => { setPopover(null); }, [activeProjectId, activeStudio, activeInspectorTab, settingsOpen, guideOpen, introVisible]);
+
+  useEffect(() => {
+    if (!popover) return;
+    const outside = (event: Event) => {
+      if (!controls.current?.contains(event.target as Node)) setPopover(null);
+    };
+    const key = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setPopover(null);
+        opener.current?.focus({ preventScroll: true });
+      } else if (event.key === "F1" || event.ctrlKey || event.metaKey) {
+        setPopover(null);
+      }
+    };
+    window.addEventListener("pointerdown", outside, true);
+    window.addEventListener("focusin", outside, true);
+    window.addEventListener("keydown", key, true);
+    controls.current?.querySelector<HTMLElement>("[role=dialog]")?.focus({ preventScroll: true });
+    return () => {
+      window.removeEventListener("pointerdown", outside, true);
+      window.removeEventListener("focusin", outside, true);
+      window.removeEventListener("keydown", key, true);
+    };
+  }, [popover]);
+
+  useEffect(() => {
+    if (!settingsOpen) { scrollTo.current = null; return; }
+    const id = scrollTo.current;
+    if (!id) return;
+    // The sheet focuses its dialog on the first frame. Move only to the requested, non-actionable section.
+    let frame = window.requestAnimationFrame(() => {
+      frame = window.requestAnimationFrame(() => {
+        const section = document.getElementById(id);
+        if (!section?.isConnected || scrollTo.current !== id) return;
+        scrollTo.current = null;
+        section.focus({ preventScroll: true });
+        section.scrollIntoView({ block: "start" });
+      });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [settingsOpen]);
+
+  function toggle(next: Popover, button: HTMLButtonElement) {
+    opener.current = button;
+    setPopover(current => current === next ? null : next);
+  }
+  function run(work: () => void) {
+    if (popover) opener.current?.focus({ preventScroll: true });
+    setPopover(null);
+    work();
+  }
+  function section(id: Target) {
+    scrollTo.current = id;
+    setSettingsOpen(true);
+  }
+
+  const studio = shellStudio(activeStudio);
+  const tab = studio.tabs.find(item => item.id === activeInspectorTab);
+  const location = studio.title + (tab ? " / " + tab.title : "");
+  const version = update.running ? "v" + update.running : "版本概况";
+  const badge = notice?.phase === "ready" ? "待重启" : notice?.phase === "installer-required" ? "有更新"
+    : notice?.phase === "downloading" ? "下载 " + notice.percent + "%" : "";
+  return <header className="apple-glass-regular absolute inset-x-2.5 top-2.5 z-40 flex h-12 items-center gap-2 rounded-[var(--radius-chrome)] px-2.5 text-[var(--label-primary)]">
     <div data-tour="toolbar-project" className="flex min-w-0 flex-1 items-center gap-2">
-      <AppleButton variant="plain" aria-label={sidebarCollapsed ? "展开侧栏" : "折叠侧栏"}
-        title="侧栏 (Ctrl+\\)" onClick={() => setSidebarCollapsed(!sidebarCollapsed)}><PanelLeftClose size={17} /></AppleButton>
       <ProjectSwitcherMenu />
-      <span className="hidden min-w-0 flex-1 truncate text-xs text-[var(--label-secondary)] sm:inline">/ {currentTitle}</span>
+      <span aria-label="当前位置" title={location} className="min-w-0 flex-1 truncate text-xs text-[var(--label-secondary)]">/ {location}</span>
     </div>
-    <div data-tour="toolbar-utilities" className="ml-auto flex shrink-0 items-center gap-0.5">
-      {autoUpdate?.phase === "downloading" && (
-        <span
-          data-testid="toolbar-update-downloading"
-          className="mr-1 inline-flex h-7 items-center gap-1 rounded-full bg-black/[0.05] px-2.5 text-[11px] font-medium text-[var(--label-secondary)] ud-tabular"
-        >
-          <RefreshCw size={12} className="animate-spin text-[var(--accent)]" />
-          <span className="hidden md:inline">自动拉取更新 {autoUpdate.percent}%</span>
-        </span>
-      )}
-      {autoUpdate?.phase === "ready" && (
-        <button
-          type="button"
-          data-testid="toolbar-update-ready-btn"
-          title={`v${autoUpdate.latestVersion} 已暂存。请先保存工作，等待任务结束后重启。`}
-          onClick={() => window.udDesktop?.relaunchApp ? void requestUpdateRestart() : setSettingsOpen(true)}
-          className="mr-1 inline-flex h-7 items-center gap-1 rounded-full bg-[#34C759]/15 px-2.5 text-[11.5px] font-semibold text-[#1e8e3e] transition-colors hover:bg-[#34C759]/25 focus-visible:outline-2 focus-visible:outline-[#0071E3]"
-        >
-          <Download size={12} />
-          <span className="hidden sm:inline">v{autoUpdate.latestVersion} · 待重启</span>
-        </button>
-      )}
-      {autoUpdate?.phase === "installer-required" && (
-        <button
-          type="button"
-          data-testid="toolbar-installer-update-btn"
-          title={`新版本 ${autoUpdate.latestVersion} 需要完整安装包`}
-          onClick={() =>
-            autoUpdate.installerUrl
-              ? void window.udDesktop?.openExternalUrl?.(autoUpdate.installerUrl)
-              : setSettingsOpen(true)
-          }
-          className="mr-1 inline-flex h-7 items-center gap-1 rounded-full bg-[#FF9500]/15 px-2.5 text-[11.5px] font-medium text-[#b25000] transition-colors hover:bg-[#FF9500]/25"
-        >
-          <Download size={12} />
-          <span className="hidden sm:inline">新版本 {autoUpdate.latestVersion}</span>
-        </button>
-      )}
-      {showUrbanDrawPill && (
-        <div
-          data-testid="toolbar-urbandraw-balance-pill"
-          className="mr-1 inline-flex h-7 items-center overflow-hidden rounded-full border border-black/[0.08] bg-white/85 text-[11.5px] shadow-2xs"
-        >
-          {urbanDrawWallet?.auth_expired ? (
-            <button
-              type="button"
-              onClick={() => setSettingsOpen(true)}
-              title="UrbanDraw 授权已过期，点击前往设置重新登录"
-              className="inline-flex h-full items-center gap-1 bg-[#FF9500]/15 px-2.5 font-medium text-[#b25000] transition-colors hover:bg-[#FF9500]/25"
-            >
-              <Wallet size={12} />
-              <span>授权已过期</span>
-            </button>
-          ) : (
-            <>
-              <button
-                type="button"
-                onClick={() => void refreshUrbanDrawState()}
-                title={
-                  formattedBalance !== null
-                    ? `UrbanDraw 账户余额（${urbanDrawWallet?.email_masked || "已连接"}），点击刷新`
-                    : "UrbanDraw 余额暂不可用，点击重试"
-                }
-                className="inline-flex h-full items-center gap-1 px-2.5 font-medium text-[var(--label-primary)] ud-tabular transition-colors hover:bg-black/[0.04]"
-              >
-                <Wallet size={12} className="text-[var(--accent)]" />
-                <span>
-                  {formattedBalance !== null ? `余额 ¥${formattedBalance}` : "余额暂不可用"}
-                </span>
-              </button>
-              <button
-                type="button"
-                data-testid="toolbar-urbandraw-recharge-btn"
-                onClick={() => openUrbanDrawRecharge()}
-                className="inline-flex h-full items-center border-l border-black/[0.08] bg-[#0071E3]/[0.09] px-2.5 font-semibold text-[#0071E3] transition-colors hover:bg-[#0071E3]/[0.18]"
-              >
-                充值
-              </button>
-            </>
-          )}
-        </div>
-      )}
-      <button
-        type="button"
-        data-testid="toolbar-aigc-btn"
-        title="打开 Nano Banana 画室 (Ctrl+7)"
-        onClick={() => navigateToStudio("nano-banana")}
-        className={`mr-1 inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[#0071E3] ${
-          inAigc
-            ? "bg-[#0071E3] text-white shadow-[0_2px_8px_rgba(0,113,227,0.28)]"
-            : "bg-[#0071E3]/[0.09] text-[#0071E3] hover:bg-[#0071E3]/[0.16]"
-        }`}
-      >
-        <Sparkles size={13} />
-        <span className="hidden sm:inline">Nano Banana</span>
+    <div data-tour="toolbar-utilities" ref={controls} className="relative ml-auto flex shrink-0 items-center gap-0.5">
+      <button type="button" className={action} aria-haspopup="dialog" aria-label="个人账户" title="账户、余额与充值"
+        onClick={() => { setPopover(null); section("ud-account-section"); }}>
+        <CircleUserRound size={16} aria-hidden="true" /><span className="hidden sm:inline">账户</span>
       </button>
-      <AppleButton variant="plain" aria-label="命令面板" title="命令面板 (Ctrl+K)" onClick={onCommand}><Search size={16} /></AppleButton>
-      <AppleButton variant="plain" aria-label="演示大屏" title="演示大屏 (Ctrl+Shift+D)" onClick={() => void openDatavPopout(activeProjectId)}><MonitorUp size={17} /></AppleButton>
-      <AppleButton variant="plain" data-testid="toolbar-copilot" aria-label="AI 规划助手" title="AI 规划助手 (Ctrl+/)"
-        aria-haspopup="dialog" aria-expanded={copilotOpen} aria-pressed={copilotOpen} onClick={() => setCopilotOpen(!copilotOpen)}>
-        <Bot size={17} /><span className="hidden xl:inline">AI 助手</span>
-      </AppleButton>
-      <AppleButton variant="plain" aria-label="检查器" aria-pressed={inspectorOpen} title="检查器 (Ctrl+I)" onClick={() => setInspectorOpen(!inspectorOpen)}><PanelRight size={17} /></AppleButton>
-      <AppleButton variant="plain" aria-label="使用说明与分步教程" aria-pressed={guideOpen} title="使用说明与分步教程 (F1)" data-testid="open-guide-btn" onClick={() => setGuideOpen(!guideOpen)}><CircleHelp size={17} /></AppleButton>
-      <AppleButton variant="plain" aria-label="设置" title="设置 (Ctrl+,)" onClick={() => setSettingsOpen(true)}><Settings size={17} /></AppleButton>
-      <AppleButton variant="plain" aria-label="重播开场引导" title="重播开场" data-testid="replay-intro-btn" onClick={openIntro} disabled={introVisible}><AudioLines size={17} /></AppleButton>
+      <button type="button" className={action} aria-haspopup="dialog" aria-label="帮助" title="帮助、快捷键与演示"
+        aria-expanded={popover === "help"} aria-controls={popover === "help" ? popoverId : undefined}
+        onClick={event => toggle("help", event.currentTarget)}>
+        <CircleHelp size={16} aria-hidden="true" /><span className="hidden sm:inline">帮助</span>
+      </button>
+      <button type="button" className={action} aria-haspopup="dialog" aria-label="版本概况" title={version + (badge ? " · " + badge : "")}
+        aria-expanded={popover === "version"} aria-controls={popover === "version" ? popoverId : undefined}
+        onClick={event => toggle("version", event.currentTarget)}>
+        <Info size={16} aria-hidden="true" /><span className="hidden sm:inline">{version}</span>
+        {badge && <span className="hidden text-[var(--accent)] md:inline">{badge}</span>}
+      </button>
+      {popover && <div role="dialog" id={popoverId} tabIndex={-1} aria-label={popover === "help" ? "帮助与演示" : "运行版本"}
+        className="absolute right-0 top-full mt-3 max-h-[calc(100vh-84px)] w-[min(300px,calc(100vw-40px))] space-y-1 overflow-y-auto rounded-xl border border-[var(--sep-hairline)] bg-[var(--surface-paper)] p-2 text-xs shadow-xl focus-visible:outline-2 focus-visible:outline-[var(--accent)]">
+        {popover === "help" ? <>
+          <button type="button" data-testid="open-guide-btn" className={row} aria-haspopup="dialog"
+            onClick={() => run(() => setGuideOpen(true))}><CircleHelp size={15} />使用说明与快捷键<kbd className="ml-auto">F1</kbd></button>
+          <button type="button" aria-label="演示大屏" className={row} onClick={() => run(() => void openDatavPopout(activeProjectId))}>
+            <MonitorUp size={15} />演示大屏<kbd className="ml-auto">Ctrl+Shift+D</kbd></button>
+          <button type="button" data-testid="replay-intro-btn" className={row} disabled={introVisible}
+            onClick={() => run(openIntro)}><AudioLines size={15} />重播开场引导</button>
+        </> : <>
+          <div className="space-y-1 px-2 py-1.5 leading-relaxed">
+            <strong>当前运行 {update.running ? version : "未知"} · {update.title}</strong>
+            <p className="text-[var(--label-secondary)]">{update.detail}</p>
+          </div>
+          {notice?.phase === "downloading" && <p role="status" data-testid="toolbar-update-downloading" className="px-2">下载更新 {notice.percent}%</p>}
+          {notice?.phase === "ready" && <button type="button" className={row} data-testid="toolbar-update-ready-btn"
+            onClick={() => run(() => window.udDesktop?.relaunchApp ? void requestUpdateRestart() : section("ud-version-section"))}>
+            重启验证 v{notice.latestVersion}
+          </button>}
+          {notice?.phase === "installer-required" && <button type="button" className={row} data-testid="toolbar-installer-update-btn"
+            onClick={() => run(() => notice.installerUrl && window.udDesktop?.openExternalUrl
+              ? void window.udDesktop.openExternalUrl(notice.installerUrl) : section("ud-version-section"))}>
+            下载完整安装包 v{notice.latestVersion}
+          </button>}
+          <button type="button" className={row} aria-label="版本与更新" aria-haspopup="dialog"
+            onClick={() => run(() => section("ud-version-section"))}>版本与更新</button>
+        </>}
+      </div>}
     </div>
   </header>;
+}
+
+// This measured rail remains visible when both drawers are folded; the assistant is not an inspector tab.
+export function ContextTools({ toolsRef }: { toolsRef: RefObject<HTMLElement | null> }) {
+  const { inspectorOpen, setInspectorOpen, copilotOpen, setCopilotOpen } = useStudioStore();
+  const label = inspectorOpen ? "收起检查器" : "展开检查器";
+  const style = inspectorOpen ? action : "flex h-11 w-10 flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] hover:bg-[var(--surface-secondary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]";
+  return <nav ref={toolsRef} aria-label="工作区工具"
+    className={"absolute right-2.5 top-[68px] z-[21] flex items-center " + (inspectorOpen
+      ? "h-11 w-[var(--inspector-width)] justify-between px-2"
+      : "w-11 flex-col gap-1 rounded-xl border border-[var(--sep-hairline)] bg-[var(--surface-paper)] py-1 shadow-sm")}>
+    <button type="button" aria-label={label} title={label + " (Ctrl+I)"} className={style} aria-controls="workbench-inspector"
+      aria-expanded={inspectorOpen} onClick={() => setInspectorOpen(!inspectorOpen)}>
+      {inspectorOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}
+      <span>{inspectorOpen ? label : "检查器"}</span>
+    </button>
+    <button type="button" data-testid="toolbar-copilot" aria-label="AI 规划助手" title="AI 规划助手 (Ctrl+/)"
+      aria-haspopup="dialog" aria-expanded={copilotOpen} aria-pressed={copilotOpen} onClick={() => setCopilotOpen(!copilotOpen)}
+      className={style + " bg-[var(--accent-tint)] text-[var(--accent)]"}>
+      <Bot size={16} /><span>{inspectorOpen ? "AI 助手" : "AI"}</span>
+    </button>
+  </nav>;
 }

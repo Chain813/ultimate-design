@@ -302,3 +302,121 @@ def test_untrusted_storage_and_hardlinks_never_read(qa):
     assert path.read_bytes() == b"not a catalog"
     os.link(path, qa.root / "b" / storage.DB)
     assert read(qa).status_code == 503
+
+
+def search(qa, query, *, pid="a", auth=AUTH, **extra):
+    return qa.client.post(URL + "/search", headers=auth, json={"project_id": pid, "query": query, **extra})
+
+
+def test_search_is_explicit_scoped_bounded_and_read_only(qa, monkeypatch):
+    assert search(qa, "规划", auth={}).status_code == 401
+    assert search(qa, "规划", pid="b").status_code == 409
+    assert search(qa, "规划", pid="../a").status_code == 422
+    assert search(qa, "规划", use_model=True).status_code == 422
+    for query in ("", "  ", "水\x00系", "水\n系", "内" * 65, 42, [], None):
+        assert search(qa, query).status_code == 422
+    assert search(qa, "字" * 2048).status_code == 413
+    assert qa.client.post(URL + "/search", headers=AUTH, content=b"abc").status_code == 415
+    assert search(qa, "规划").json() == {"project_id": "a", "hits": [], "more": False}
+    assert not (qa.root / "a" / storage.DB).exists()
+    monkeypatch.delenv("UD_SESSION_TOKEN")
+    assert search(qa, "规划").status_code == 503
+
+
+@pytest.mark.parametrize(
+    ("name", "raw", "query", "unit", "value"),
+    [
+        ("规划.pdf", lambda: pdf([None, "水系图"]), "水系", 2, "水系图"),
+        ("指标.docx", docx, "CAFé", 3, "保留中文与 café。"),
+        ("汇报.pptx", pptx, "幻灯乙", 1, "幻灯乙"),
+    ],
+)
+def test_search_immutable_source_units_utf8_and_restart(qa, name, raw, query, unit, value, monkeypatch):
+    item = upload(qa, name, raw()).json()["item"]
+    path = qa.root / "a" / storage.DB
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+    monkeypatch.setattr(parser, "parse", lambda *a: pytest.fail("no reparsing originals"))
+    receipt = search(qa, query)
+    assert receipt.headers["cache-control"] == "no-store"
+    result = receipt.json()
+    assert result == {
+        "project_id": "a",
+        "hits": [
+            {
+                "material_id": item["id"],
+                "sha256": item["sha256"],
+                "number": unit,
+                "start": 0,
+                "end": len(value),
+                "text": value,
+            }
+        ],
+        "more": False,
+    }
+    qa.engine = spatial.SpatialEngineV2(qa.root)
+    assert search(qa, query).json() == result
+    assert not search(qa, ".*").json()["hits"]
+    assert not search(qa, "幻灯乙幻灯甲").json()["hits"]
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+
+
+def test_search_overlapping_slices_deduplicate_and_cap_without_splitting_unicode(qa):
+    needle = "交" + "通" * 62 + "路"
+    title = "😀" + "山" * 213 + needle + "田" * 6000
+    item = upload(qa, "图则.docx", docx(title)).json()["item"]
+    hits = search(qa, needle).json()["hits"]
+    assert len(hits) == 1
+    hit = hits[0]
+    assert hit["material_id"] == item["id"] and hit["start"] == 192
+    assert hit["text"] == title[hit["start"] : hit["end"]] and needle in hit["text"]
+    # A single occurrence in the overlap must have only one citation.
+    assert len(search(qa, "交通").json()["hits"]) == 1
+    result = search(qa, "田").json()
+    assert result["more"] and len(result["hits"]) == 20
+    for part in result["hits"]:
+        assert 0 < len(part["text"]) <= 256
+        assert part["text"] == title[part["start"] : part["end"]]
+
+
+def test_search_honors_project_boundary_and_ocr_even_with_identical_names(qa):
+    first = upload(qa, "项目资料.docx", docx("北边的街区")).json()["item"]
+    assert upload(qa, "别名.docx", docx(image=True)).json()["item"]["parse_status"] == "needs_ocr"
+    assert search(qa, "北边").json()["hits"][0]["material_id"] == first["id"]
+    switch(qa, "b")
+    second = upload(qa, "项目资料.docx", docx("南边的街区"), pid="b").json()["item"]
+    assert search(qa, "北边").status_code == 409
+    assert not search(qa, "北边", pid="b").json()["hits"]
+    assert search(qa, "街区", pid="b").json()["hits"][0]["material_id"] == second["id"]
+    switch(qa, "a")
+    assert not search(qa, "南边").json()["hits"]
+    assert not search(qa, "别名").json()["hits"]
+
+
+def test_search_corruption_or_wrong_owner_is_not_an_empty_result(qa, monkeypatch):
+    upload(qa, "图则.docx", docx())
+    path = str(qa.root / "a" / storage.DB)
+    with duckdb.connect(path) as db:
+        db.execute("UPDATE materials SET owner='b'")
+    with monkeypatch.context() as m:
+        m.setattr(storage, "_blocks", lambda *a: pytest.fail("ownership must precede extraction"))
+        assert search(qa, "章").status_code == 503
+    with duckdb.connect(path) as db:
+        db.execute("UPDATE materials SET owner='a',blocks='[]'")
+    assert search(qa, "章").status_code == 503
+
+
+def test_search_changed_project_and_timeout_never_return_hits(qa, monkeypatch):
+    upload(qa, "范围.docx", docx("搜索标记"))
+    with monkeypatch.context() as m:
+        m.setattr(storage, "SEARCH_SECONDS", 0)
+        assert search(qa, "搜索标记").status_code == 504
+    original = storage._blocks
+
+    def switched(*args):
+        blocks = original(*args)
+        switch(qa, "b")
+        return blocks
+
+    monkeypatch.setattr(storage, "_blocks", switched)
+    response = search(qa, "搜索标记")
+    assert response.status_code == 409 and "搜索标记" not in response.text

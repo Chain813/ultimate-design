@@ -1,14 +1,14 @@
-import type { ReactNode,RefObject } from "react";
+import type { ReactNode } from "react";
 import { shellStudio } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
 import { SegmentedControl } from "../ui/SegmentedControl";
 
-export function InspectorDrawer({ inspectorRef, setFeatureTarget, mapSlot }:
-  { inspectorRef: RefObject<HTMLElement | null>; setFeatureTarget: (node: HTMLElement | null) => void; mapSlot: ReactNode }) {
+export function InspectorDrawer({ setFeatureTarget, mapSlot }:
+  { setFeatureTarget: (node: HTMLElement | null) => void; mapSlot: ReactNode }) {
   const { activeStudio, activeInspectorTab, inspectorOpen, navigateToStudio } = useStudioStore();
   const tabs = shellStudio(activeStudio).tabs;
-  return <aside ref={inspectorRef} aria-label="检查器" data-inspector data-tour="inspector-panel"
-    hidden={!inspectorOpen} className="absolute bottom-2.5 right-2.5 top-[68px] z-20 w-[var(--inspector-width,min(352px,calc(100vw-76px)))] overflow-hidden rounded-[var(--radius-chrome)] border border-[var(--sep-hairline)] bg-[var(--surface-paper)]">
+  return <aside id="workbench-inspector" aria-label="检查器" data-inspector data-tour="inspector-panel"
+    hidden={!inspectorOpen} className="absolute bottom-2.5 right-2.5 top-[68px] z-20 pt-11 w-[var(--inspector-width,min(352px,calc(100vw-76px)))] overflow-hidden rounded-[var(--radius-chrome)] border border-[var(--sep-hairline)] bg-[var(--surface-paper)]">
     <div className="flex h-full min-h-0 flex-col">
       <div className="space-y-2 border-b border-[var(--sep-hairline)] px-3.5 py-2.5">
         <div className="overflow-x-auto">

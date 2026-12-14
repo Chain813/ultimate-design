@@ -178,7 +178,7 @@ export function CopilotPane() {
                   timestamp: "调用失败",
                   content:
                     m.content ||
-                    `AI 规划助手请求失败：${err.message}\n\n请点击右上角「设置」一键登录 UrbanDraw 云端账号，或配置个人 API Key / 本地 Ollama 后重试。`,
+                    `AI 规划助手请求失败：${err.message}\n\n请点击左下角「设置」（Ctrl+,）一键登录 UrbanDraw 云端账号，或配置个人 API Key / 本地 Ollama 后重试。`,
                 }
               : m
           )

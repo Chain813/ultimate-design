@@ -1,23 +1,20 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as echarts from "echarts";
 import {
   Activity,
-  ArrowRight,
   Building2,
-  CheckCircle2,
+  MapPin,
   Clock,
   Compass,
   Cpu,
   Database,
   ExternalLink,
   Layers,
-  Lock,
   Maximize2,
   Minimize2,
   Network,
   RefreshCw,
   Settings,
-  ShieldCheck,
   Sparkles,
   Target,
   TrendingUp,
@@ -25,13 +22,7 @@ import {
 import { SpatialMap3D } from "../components/SpatialMap3D";
 import { apiGet, openDatavPopout } from "../services/apiClient";
 import { useStudioStore } from "../store/useStudioStore";
-import {
-  bcrToPercent,
-  bcrToUnitRatio,
-  parseFiniteMetric,
-  percentPointToUnitRatio,
-  percentPointValue,
-} from "../utils/metrics";
+import { bcrToPercent, parseFiniteMetric } from "../utils/metrics";
 import type { FusedPlot } from "../types/api";
 
 export interface DatavPopoutViewProps {
@@ -66,6 +57,10 @@ const DATAV_TOOLTIP_BASE = {
 
 interface DatavPayload {
   project_id?: string;
+  active_project_id?: string;
+  project_version?: number;
+  diagnosis_stamp?: string;
+  mpi_ranking?: FusedPlot[];
   project_name?: string;
   site_name?: string;
   city?: string;
@@ -114,36 +109,33 @@ const DEFAULT_LANDUSE_COLORS: Record<string, string> = {
   历史文化保护区: "#eab308",
 };
 
-function normalizeRadarMetrics(plot?: FusedPlot | null): number[] {
-  if (!plot) return [68, 72, 65, 58, 74, 70];
-  const farGapScore = Math.min(
-    100,
-    Math.max(25, Math.round((3.8 - Math.min(3.5, plot.far || 1.6)) * 28))
-  );
-  const urgencyScore = Math.min(
-    100,
-    Math.max(
-      30,
-      Math.round(bcrToUnitRatio(plot.bcr, 0.32) * 115 + (plot.hist_bldg_count || 2) * 4)
-    )
-  );
-  const poiScore = Math.min(
-    100,
-    Math.max(28, Math.round(Math.min(100, (plot.poi_density || 45) * 1.15)))
-  );
-  const greenScore = Math.min(
-    100,
-    Math.max(25, Math.round(percentPointToUnitRatio(plot.gvi_mean, 0) * 260))
-  );
-  const syntaxScore = Math.min(
-    100,
-    Math.max(30, Math.round((plot.syntax_int_mean || 1.25) * 48))
-  );
-  const sentimentScore = Math.min(
-    100,
-    Math.max(35, Math.round((plot.nlp_sentiment_mean ?? 0.72) * 100))
-  );
-  return [farGapScore, urgencyScore, poiScore, greenScore, syntaxScore, sentimentScore];
+// A zero is an observation, not a fallback. Unknown inputs never become a percentage.
+function measured(value: unknown, max = Infinity): number | null {
+  if (typeof value !== "number" && !(typeof value === "string" && value.trim())) return null;
+  const n = parseFiniteMetric(value);
+  return n !== null && n >= 0 && n <= max ? n : null;
+}
+
+function count(value: unknown) {
+  const n = measured(value);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+function display(n: number | null, digits = 1, unit = "") {
+  return n === null ? "暂无" : Number(n.toPrecision(14)).toLocaleString("zh-CN", {
+    useGrouping: false, minimumFractionDigits: digits, maximumFractionDigits: digits,
+  }) + unit;
+}
+
+function mean(values: (number | null)[]) {
+  const present = values.filter((n): n is number => n !== null);
+  return present.length ? present.reduce((a, b) => a + b, 0) / present.length : null;
+}
+
+const RADAR_AXES = ["土地开发潜力", "建筑更新迫切度", "商业业态活力", "绿视与微气候", "交通可达性", "公众舆情期望"];
+function verifiedRadar(score?: FusedPlot) {
+  const values = RADAR_AXES.map(key => measured(score?.radar?.[key], 100));
+  return values.every((v): v is number => v !== null) ? values : null;
 }
 
 function bindChartWithResizeObserver(
@@ -196,19 +188,23 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
     enginesHud,
     fusedPlots,
     selectedPlotId,
-    lockedTargetPlot,
-    spatialSyntaxSummary,
+    lockedTargetPlot: locked,
+    projectViewport,
+    mpiResult,
     loading: storeLoading,
     setActiveRoute,
     setSettingsOpen,
     setSelectedPlotId,
-    lockTargetPlot,
+    mvtRevision,
     refreshFusedPlots,
-    refreshSystemHud,
   } = useStudioStore();
 
-  const [datavPayload, setDatavPayload] = useState<DatavPayload | null>(null);
-  const [loading, setLoading] = useState<boolean>(false);
+  const [snapshot, setSnapshot] = useState<{revision:number; data:DatavPayload} | null>(null);
+  const datavPayload = snapshot?.data.active_project_id === activeProjectId && snapshot?.revision === mvtRevision
+    ? snapshot.data : null;
+  const dashboardSeq = useRef(0);
+  const [loading, setLoading] = useState(true);
+  const [loadIssue, setLoadIssue] = useState(false);
   const [clockText, setClockText] = useState<string>(() =>
     new Date().toLocaleString("zh-CN", { hour12: false })
   );
@@ -235,28 +231,37 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
     return () => window.clearInterval(timer);
   }, []);
 
-  // Load fused Datav payload from backend
+  // Check both the requested owner and the actual receipt before displaying data.
   const loadDatavPayload = useCallback(async () => {
+    const seq = ++dashboardSeq.current;
+    const current = () => seq === dashboardSeq.current &&
+      useStudioStore.getState().activeProjectId === activeProjectId &&
+      useStudioStore.getState().mvtRevision === mvtRevision;
     setLoading(true);
+    setLoadIssue(false);
+    setSnapshot(null);
     try {
-      const res = await apiGet<DatavPayload>("/api/v1/diagnosis/datav/payload");
-      if (res && typeof res === "object") {
-        setDatavPayload(res);
+      const data = await apiGet<DatavPayload>("/api/v1/diagnosis/datav/payload");
+      if (!current()) return;
+      if (!activeProjectId || data?.status !== "ok" || data.active_project_id !== activeProjectId ||
+          (data.project_id != null && data.project_id !== activeProjectId) ||
+          (data.viewport?.project_id != null && data.viewport.project_id !== activeProjectId)) {
+        setLoadIssue(true);
+        return;
       }
-    } catch (_err) {
-      // Fallback to store metrics gracefully
+      setSnapshot({revision:mvtRevision, data});
+    } catch {
+      if (current()) setLoadIssue(true);
     } finally {
-      setLoading(false);
+      if (current()) setLoading(false);
     }
-  }, []);
-
-  const lastLoadedProjectRef = useRef<string | null>(null);
+  }, [activeProjectId, mvtRevision]);
 
   useEffect(() => {
-    if (lastLoadedProjectRef.current === activeProjectId) return;
-    lastLoadedProjectRef.current = activeProjectId;
-    loadDatavPayload();
-  }, [activeProjectId, loadDatavPayload]);
+    setSnapshot(null);
+    void loadDatavPayload();
+    return () => { ++dashboardSeq.current; };
+  }, [loadDatavPayload]);
 
   const activeProject = useMemo(
     () =>
@@ -265,172 +270,124 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
         name:
           datavPayload?.site_name ||
           datavPayload?.project_name ||
-          enginesHud?.active_project_name ||
-          "长春市历史文化街区与中心片区城市更新示范工程",
-        city: datavPayload?.city_name || datavPayload?.city || "长春市",
+          (enginesHud?.active_project_id === activeProjectId && enginesHud.active_project_name) ||
+          activeProjectId,
+        city: datavPayload?.city_name || datavPayload?.city || "未设置城市",
       },
     [projects, activeProjectId, datavPayload, enginesHud]
   );
 
-  const effectivePlots: FusedPlot[] = useMemo(() => {
-    if (fusedPlots.length > 0) return fusedPlots;
-    if (Array.isArray(datavPayload?.fused_plots) && datavPayload!.fused_plots.length > 0) {
-      return datavPayload!.fused_plots;
-    }
-    if (Array.isArray(datavPayload?.plots) && datavPayload!.plots.length > 0) {
-      return datavPayload!.plots;
-    }
-    return [];
-  }, [fusedPlots, datavPayload]);
-
-  const sortedPlots = useMemo(() => {
-    return [...effectivePlots].sort(
-      (a, b) => Number(b.mpi_score ?? 0) - Number(a.mpi_score ?? 0)
-    );
-  }, [effectivePlots]);
-
-  const activePlot: FusedPlot | null = useMemo(() => {
-    if (selectedPlotId) {
-      const found = effectivePlots.find((p) => String(p.plot_id) === String(selectedPlotId));
-      if (found) return found;
-    }
-    if (lockedTargetPlot) return lockedTargetPlot;
-    return sortedPlots[0] || null;
-  }, [selectedPlotId, effectivePlots, lockedTargetPlot, sortedPlots]);
-
-  // Compute aggregated KPI ribbon values directly from backend payload & DuckDB fused plots (preserving valid 0s)
-  const kpiSummary = useMemo(() => {
-    const k = datavPayload?.kpis || {};
-    const farVals = effectivePlots
-      .map((p) => parseFiniteMetric(p.far))
-      .filter((v): v is number => v !== null);
-    const bcrVals = effectivePlots
-      .map((p) => parseFiniteMetric(p.bcr))
-      .filter((v): v is number => v !== null)
-      .map((v) => bcrToPercent(v));
-    const gviVals = effectivePlots
-      .map((p) => parseFiniteMetric(p.gvi_mean))
-      .filter((v): v is number => v !== null)
-      .map((v) => percentPointValue(v));
-    const svfVals = effectivePlots
-      .map((p) => parseFiniteMetric(p.svf_mean))
-      .filter((v): v is number => v !== null)
-      .map((v) => percentPointValue(v));
-    const syntaxVals = effectivePlots
-      .map((p) => parseFiniteMetric(p.syntax_int_mean))
-      .filter((v): v is number => v !== null);
-    const sumHist = effectivePlots.reduce(
-      (acc, p) => acc + Number(p.hist_bldg_count || 0),
-      0
-    );
-
-    const mean = (arr: number[]): number | null =>
-      arr.length > 0 ? arr.reduce((a, b) => a + b, 0) / arr.length : null;
-
-    const totalBuildings =
-      parseFiniteMetric(datavPayload?.building_count) ??
-      parseFiniteMetric(k.total_buildings) ??
-      parseFiniteMetric(enginesHud?.total_buildings) ??
-      0;
-
-    const totalRoads =
-      (parseFiniteMetric(spatialSyntaxSummary?.total_segments) || 0) ||
-      (parseFiniteMetric(datavPayload?.spatial_syntax?.total_segments) || 0) ||
-      (parseFiniteMetric(k.total_roads) || 0) ||
-      (parseFiniteMetric(enginesHud?.total_roads) || 0);
-
-    const totalPlots =
-      effectivePlots.length ||
-      parseFiniteMetric(k.total_plots) ||
-      parseFiniteMetric(enginesHud?.total_plots) ||
-      0;
-
-    const ragRulesCount =
-      parseFiniteMetric(k.rag_rules_count) ??
-      parseFiniteMetric(enginesHud?.rag_rules_count) ??
-      parseFiniteMetric(enginesHud?.rag_chunks) ??
-      0;
-
-    const avgFarVal = parseFiniteMetric(k.avg_far) ?? mean(farVals) ?? 0;
-    const avgBcrVal =
-      parseFiniteMetric(k.avg_bcr) !== null
-        ? bcrToPercent(k.avg_bcr, 0)
-        : mean(bcrVals) ?? 0;
-    const avgGviVal =
-      parseFiniteMetric(k.avg_gvi) !== null
-        ? percentPointValue(k.avg_gvi, 0)
-        : mean(gviVals) ?? 0;
-    const avgSvfVal =
-      parseFiniteMetric(k.avg_svf) !== null
-        ? percentPointValue(k.avg_svf, 0)
-        : mean(svfVals) ?? 0;
-    const meanIntRnVal =
-      parseFiniteMetric(spatialSyntaxSummary?.mean_int_rn) ??
-      parseFiniteMetric(datavPayload?.spatial_syntax?.mean_int_rn) ??
-      parseFiniteMetric(k.mean_int_rn) ??
-      mean(syntaxVals) ??
-      0;
-
-    return {
-      totalBuildings,
-      totalRoads,
-      totalPlots,
-      ragRulesCount,
-      avgFar: avgFarVal.toFixed(2),
-      avgBcr: avgBcrVal.toFixed(1),
-      avgGvi: avgGviVal.toFixed(1),
-      avgSvf: avgSvfVal.toFixed(1),
-      meanIntRn: meanIntRnVal.toFixed(3),
-      histBldgCount: parseFiniteMetric(k.hist_bldg_count) ?? sumHist,
-    };
-  }, [datavPayload, effectivePlots, enginesHud, spatialSyntaxSummary]);
-
-  // Compute landuse breakdown data from real backend landuse_chart first
-  const landuseSeriesData = useMemo(() => {
-    const palette = ["#0a84ff", "#fb7185", "#10b981", "#818cf8", "#f59e0b", "#38bdf8", "#eab308", "#94a3b8"];
-    const backendLanduse =
-      Array.isArray(datavPayload?.landuse_chart) && datavPayload!.landuse_chart.length > 0
-        ? datavPayload!.landuse_chart
-        : Array.isArray(datavPayload?.landuse_breakdown) &&
-          datavPayload!.landuse_breakdown.length > 0
-        ? datavPayload!.landuse_breakdown
-        : null;
-
-    if (backendLanduse) {
-      return backendLanduse.map((item, idx) => ({
-        name: item.name,
-        value: Number(item.value || 0),
-        itemStyle: {
-          color: item.color || DEFAULT_LANDUSE_COLORS[item.name] || palette[idx % palette.length],
-        },
-      }));
-    }
-
-    const grouped = new Map<string, number>();
-    effectivePlots.forEach((p) => {
-      const lu = p.dominant_landuse || "混合更新用地";
-      grouped.set(lu, (grouped.get(lu) || 0) + Number(p.area_m2 || 25000));
+  // Old DataV rows include global defaults. Only trust measured /fused-plots fields
+  // (missing_layers metadata) or positive, per-field sample counts.
+  const effectivePlots = useMemo(() => {
+    const fromStore = !!activeProjectId && projectViewport?.project_id === activeProjectId;
+    const reported = datavPayload?.fused_plots ?? datavPayload?.plots;
+    const version = count(datavPayload?.project_version);
+    const stamp = datavPayload?.diagnosis_stamp;
+    const verified = typeof stamp === "string" && version !== null &&
+      /^\d+:\d+$/.test(stamp) && stamp.endsWith(":" + version) &&
+      datavPayload?.project_id === activeProjectId;
+    const local = new Map((fromStore ? fusedPlots : [])
+      .filter(p => p.project_id == null || p.project_id === activeProjectId)
+      .map(p => [String(p.plot_id), p]));
+    const source: FusedPlot[] = Array.isArray(reported) ? reported : [...local.values()];
+    const rows = source.filter(p => p && String(p.plot_id ?? "").trim() &&
+      (p.project_id == null || p.project_id === activeProjectId)).map(p => {
+      const observed = local.get(String(p.plot_id));
+      return !verified && observed?.name === p.name && Array.isArray(observed?.missing_layers)
+        ? observed : p;
     });
-    if (grouped.size > 0) {
-      return Array.from(grouped.entries()).map(([name, val], idx) => ({
-        name,
-        value: Math.round(val / 100) / 100,
-        itemStyle: {
-          color: DEFAULT_LANDUSE_COLORS[name] || palette[idx % palette.length],
-        },
-      }));
+    const rankings = [datavPayload?.mpi_ranking,
+      mpiResult?.status === "ok" && mpiResult.project_id === activeProjectId ? mpiResult.ranking : null];
+    const scores = new Map<string, FusedPlot>();
+    if (verified) {
+      for (const ranking of rankings) {
+        if (!Array.isArray(ranking)) continue;
+        for (const score of ranking) {
+          if (score?.project_id === activeProjectId && score.diagnosis_stamp === stamp &&
+              measured(score.mpi_score, 100) !== null) scores.set(String(score.plot_id), score);
+        }
+        if (scores.size) break;
+      }
     }
-    return [];
-  }, [datavPayload, effectivePlots]);
+    return rows.map(p => {
+      const missing = Array.isArray(p.missing_layers) ? p.missing_layers : null;
+      const buildings = !missing?.includes("buildings") &&
+        count(datavPayload?.building_count) !== 0 && (!!missing || !!count(datavPayload?.building_count));
+      const bcr = buildings ? measured(p.bcr, 100) : null;
+      const area = measured(p.area_m2);
+      const sample = (key: "gvi" | "svf") => {
+        if (missing?.includes("gvi") || count(datavPayload?.gvi_count) === 0) return null;
+        const field = key + "_samples";
+        if (field in p ? !count(p[field]) : !missing) return null;
+        return measured(p[key + "_mean"], 100);
+      };
+      const score = scores.get(String(p.plot_id));
+      const match = p.name && score?.name === p.name && missing?.length === 0 &&
+        !p.missing_metrics?.length && !score?.missing_metrics?.length && score?.comparable !== false
+        ? score : undefined;
+      return {
+        ...p,
+        area: area === null ? null : area / 10000,
+        farValue: buildings ? measured(p.far) : null,
+        density: bcr === null ? null : bcrToPercent(bcr),
+        history: buildings ? count(p.hist_bldg_count) : null,
+        gvi: sample("gvi"), svf: sample("svf"),
+        syntax: count(p.syntax_samples) ? measured(p.syntax_int_mean) : null,
+        mpi_score: measured(match?.mpi_score, 100),
+        axes: verifiedRadar(match),
+      };
+    });
+  }, [activeProjectId, projectViewport, datavPayload, fusedPlots, mpiResult, mvtRevision]);
+
+  const selectedId = String(selectedPlotId ?? "").trim();
+  const activePlot = effectivePlots.find(p => String(p.plot_id) === selectedId);
+  const target = locked ?? datavPayload?.target_plot;
+  const lockedTargetPlot = target?.project_id === activeProjectId
+    ? effectivePlots.find(p => String(p.plot_id) === String(target.plot_id) && p.name === target.name)
+    : undefined;
+  const sortedPlots = useMemo(() => effectivePlots.filter(p => p.mpi_score !== null)
+    .sort((a, b) => Number(b.mpi_score) - Number(a.mpi_score)), [effectivePlots]);
+  const samples = useMemo(() => effectivePlots.filter(p => p.gvi !== null || p.svf !== null)
+    .slice(0, 7), [effectivePlots]);
+  const kpiSummary = useMemo(() => {
+    const syntax = datavPayload?.spatial_syntax;
+    const segments = (syntax?.status == null || syntax.status === "ok") &&
+        (syntax?.project_id == null || syntax.project_id === activeProjectId)
+      ? count(syntax?.total_segments) : null;
+    const history = effectivePlots.map(p => p.history);
+    return {
+      totalBuildings: count(datavPayload?.building_count),
+      totalRoads: segments,
+      samples: count(datavPayload?.gvi_count),
+      avgFar: mean(effectivePlots.map(p => p.farValue)),
+      avgBcr: mean(effectivePlots.map(p => p.density)),
+      avgGvi: mean(effectivePlots.map(p => p.gvi)),
+      avgSvf: mean(effectivePlots.map(p => p.svf)),
+      meanIntRn: segments ? measured(syntax?.mean_int_rn) : null,
+      histBldgCount: history.length && history.every((h): h is number => h !== null)
+        ? history.reduce((sum, n) => sum + n, 0) : null,
+    };
+  }, [activeProjectId, datavPayload, effectivePlots]);
+
+  // The backend reports counts among the top land-use classes, not area ratios.
+  const landuseSeriesData = useMemo(() => {
+    const items = datavPayload?.landuse_chart;
+    if (!Array.isArray(items)) return [];
+    return items.filter(item => item?.name && count(item.value)).map(item => ({
+      name: item.name, value: Number(item.value),
+      itemStyle: {color: item.color || DEFAULT_LANDUSE_COLORS[item.name]},
+    }));
+  }, [datavPayload]);
 
   // Mount all 4 ECharts instances once + ResizeObserver cleanup
-  useEffect(() => {
+  useLayoutEffect(() => {
     const lu = bindChartWithResizeObserver(landuseChartRef.current);
     landuseInstanceRef.current = lu.chart;
 
     const mpi = bindChartWithResizeObserver(mpiBarChartRef.current, (params: any) => {
       const pid = params?.data?.plotId;
-      if (pid) {
+      if (pid != null && String(pid).trim()) {
         setSelectedPlotId(String(pid));
       }
     });
@@ -452,12 +409,16 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
       rad.cleanup();
       sv.cleanup();
     };
-  }, [setSelectedPlotId]);
+  }, [setSelectedPlotId, activeProjectId, mvtRevision]);
 
   // 1. ECharts 5 Option Update: Landuse Composition Ring Chart
-  useEffect(() => {
+  useLayoutEffect(() => {
     const chart = landuseInstanceRef.current;
     if (!chart || chart.isDisposed()) return;
+    if (!landuseSeriesData.length) {
+      chart.clear();
+      return;
+    }
     chart.setOption({
       backgroundColor: "transparent",
       animation: true,
@@ -506,18 +467,22 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
           data: landuseSeriesData,
         },
       ],
-    });
+    }, {notMerge: true});
   }, [landuseSeriesData]);
 
   // 2. ECharts 5 Option Update: AHP-MPI Plot Ranking Horizontal Bar Chart
-  useEffect(() => {
+  useLayoutEffect(() => {
     const chart = mpiBarInstanceRef.current;
     if (!chart || chart.isDisposed()) return;
 
+    if (!sortedPlots.length) {
+      chart.clear();
+      return;
+    }
     const topPlots = sortedPlots.slice(0, 8).reverse();
     const yLabels = topPlots.map((p) => p.name || p.plot_id);
     const scores = topPlots.map((p) => ({
-      value: Number(Number(p.mpi_score ?? 75).toFixed(1)),
+      value: Number(Number(p.mpi_score).toFixed(1)),
       plotId: p.plot_id,
       itemStyle: {
         color:
@@ -581,17 +546,23 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
           },
         },
       ],
-    });
+    }, {notMerge: true});
   }, [sortedPlots, activePlot?.plot_id, lockedTargetPlot?.plot_id]);
 
   // 3. ECharts 5 Option Update: 6-Dimension Diagnostic Radar Chart
-  useEffect(() => {
+  useLayoutEffect(() => {
     const chart = radarInstanceRef.current;
     if (!chart || chart.isDisposed()) return;
 
-    const activeVector = normalizeRadarMetrics(activePlot);
-    const districtMean = [64, 66, 62, 58, 65, 68];
-    const plotTitle = activePlot?.name || "当前聚焦地块";
+    if (!activePlot?.axes) {
+      chart.clear();
+      return;
+    }
+    const activeVector = activePlot.axes;
+    const verified = sortedPlots.map(row => row.axes).filter((v): v is number[] => v !== null);
+    const districtMean = verified.length > 1
+      ? RADAR_AXES.map((_, i) => mean(verified.map(values => values[i]))) : null;
+    const plotTitle = activePlot.name;
 
     chart.setOption({
       backgroundColor: "transparent",
@@ -605,20 +576,13 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
       legend: {
         bottom: 0,
         textStyle: { color: "#cbd5e1", fontSize: 11, fontFamily: UD_FONT_FAMILY },
-        data: [plotTitle, "片区基准均值"],
+        data: districtMean ? [plotTitle, "已评分地块均值"] : [plotTitle],
       },
       radar: {
         radius: "60%",
         center: ["50%", "44%"],
         nameGap: 8,
-        indicator: [
-          { name: "土地开发潜力", max: 100 },
-          { name: "建筑更新迫切度", max: 100 },
-          { name: "商业业态活力", max: 100 },
-          { name: "绿视与微气候", max: 100 },
-          { name: "交通可达性", max: 100 },
-          { name: "公众舆情期望", max: 100 },
-        ],
+        indicator: RADAR_AXES.map(name => ({name, max: 100})),
         axisName: {
           color: "#e2e8f0",
           fontSize: 11,
@@ -644,37 +608,31 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
               lineStyle: { color: "#38bdf8", width: 2 },
               itemStyle: { color: "#38bdf8" },
             },
-            {
+            ...(districtMean ? [{
               value: districtMean,
-              name: "片区基准均值",
+              name: "已评分地块均值",
               areaStyle: { color: "rgba(148, 163, 184, 0.14)" },
-              lineStyle: { color: "#94a3b8", width: 1.5, type: "dashed" },
+              lineStyle: { color: "#94a3b8", width: 1.5, type: "dashed" as const },
               itemStyle: { color: "#94a3b8" },
-            },
+            }] : []),
           ],
         },
       ],
-    });
-  }, [activePlot]);
+    }, {notMerge: true});
+  }, [activePlot, sortedPlots]);
 
   // 4. ECharts 5 Option Update: Streetview GVI / SVF Distribution Chart
-  useEffect(() => {
+  useLayoutEffect(() => {
     const chart = streetviewInstanceRef.current;
     if (!chart || chart.isDisposed()) return;
 
-    const samplePlots = sortedPlots.slice(0, 7);
-    const xNames =
-      samplePlots.length > 0
-        ? samplePlots.map((p) => (p.name || p.plot_id).slice(0, 5))
-        : ["地块01", "地块02", "地块03", "地块04", "地块05", "地块06"];
-    const gviValues =
-      samplePlots.length > 0
-        ? samplePlots.map((p) => Number(percentPointValue(p.gvi_mean, 0).toFixed(1)))
-        : [28.4, 22.1, 31.5, 19.8, 25.6, 27.2];
-    const svfValues =
-      samplePlots.length > 0
-        ? samplePlots.map((p) => Number(percentPointValue(p.svf_mean, 0).toFixed(1)))
-        : [44.2, 38.6, 46.0, 35.4, 41.8, 43.5];
+    if (!samples.length) {
+      chart.clear();
+      return;
+    }
+    const xNames = samples.map(p => String(p.name || p.plot_id).slice(0, 5));
+    const gviValues = samples.map(p => p.gvi);
+    const svfValues = samples.map(p => p.svf);
 
     chart.setOption({
       backgroundColor: "transparent",
@@ -720,15 +678,15 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
         {
           name: "天空开阔度 SVF (%)",
           type: "line",
-          smooth: true,
+          smooth: false,
           symbolSize: 6,
           itemStyle: { color: "#38bdf8" },
           lineStyle: { color: "#38bdf8", width: 2 },
           data: svfValues,
         },
       ],
-    });
-  }, [sortedPlots]);
+    }, {notMerge: true});
+  }, [samples]);
 
   const toggleFullscreen = useCallback(() => {
     if (typeof document === "undefined") return;
@@ -745,42 +703,18 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
     }
   }, []);
 
-  const evidenceChainItems = useMemo(() => {
-    if (
-      Array.isArray(datavPayload?.evidence_chain) &&
-      datavPayload!.evidence_chain.length > 0
-    ) {
-      return datavPayload!.evidence_chain;
-    }
-    return [
-      {
-        stage: "Stage 00-02",
-        title: "DuckDB Spatial 全量基底建库与拓扑质检",
-        status: "已就绪",
-        metric: `${kpiSummary.totalBuildings.toLocaleString()} 栋建筑 · WGS-84`,
-      },
-      {
-        stage: "Stage 04",
-        title: "rustworkx 全路网无截断多半径空间句法",
-        status: "已就绪",
-        metric: `${kpiSummary.totalRoads.toLocaleString()} 轴线段 · Rn=${kpiSummary.meanIntRn}`,
-      },
-      {
-        stage: "Stage 05",
-        title: "AHP-MPI 多源融合靶向地块锁定",
-        status: lockedTargetPlot ? "已锁定" : "待锁定",
-        metric: lockedTargetPlot
-          ? `${lockedTargetPlot.name} (${Number(lockedTargetPlot.mpi_score ?? 86).toFixed(1)}分)`
-          : `${kpiSummary.totalPlots} 个重点更新单元`,
-      },
-      {
-        stage: "Stage 07-12",
-        title: "混合 RAG 法定条文知识库永久保护",
-        status: "运行中",
-        metric: `${kpiSummary.ragRulesCount} 条法定控规与技术标准`,
-      },
-    ];
-  }, [datavPayload, kpiSummary, lockedTargetPlot]);
+  const evidenceChainItems = [
+    { stage:"01", title:"地块资料质检", status:effectivePlots.length ? "待核验" : "暂无",
+      metric:effectivePlots.length ? `${effectivePlots.length} 个地块 · 未提供质检结果` : "暂无地块资料" },
+    { stage:"04", title:"空间句法", status:kpiSummary.meanIntRn === null ? "待核验" : "有结果",
+      metric:kpiSummary.meanIntRn === null ? "暂无可核验的整合度" : `Rn ${display(kpiSummary.meanIntRn, 3)}` },
+    { stage:"05", title:"地块评分", status:sortedPlots.length ? "有结果" : "待核验",
+      metric:sortedPlots.length ? `${sortedPlots.length} 个地块有本版评分` : "暂无本工程当前版本评分" },
+    { stage:"05", title:"设计地块", status:lockedTargetPlot ? "已指定" : "未指定",
+      metric:lockedTargetPlot?.name },
+    ...(enginesHud?.active_project_id === activeProjectId && count(enginesHud.rag_rules_count)
+      ? [{ stage:"RAG", title:"知识库片段", status:"已加载", metric:`${enginesHud.rag_rules_count} 个片段` }] : []),
+  ];
 
   const isHydrating = (loading || storeLoading) && effectivePlots.length === 0;
 
@@ -811,7 +745,7 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
                 sc-datav · Stage 14
               </span>
               <span className="text-xs font-medium text-slate-300">
-                {activeProject.city || "长春市"} · 城市更新全域空间态势指挥大屏
+                {activeProject.city || "未设置城市"} · 城市更新全域空间态势指挥大屏
               </span>
             </div>
             <h1 className="text-base md:text-lg font-bold tracking-tight text-white mt-0.5">
@@ -825,10 +759,9 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
           <div className="px-3 py-1.5 rounded-xl bg-white/[0.04] border border-white/[0.08] flex items-center gap-2">
             <Building2 className="w-4 h-4 text-sky-400" />
             <div>
-              <div className="text-[10px] text-slate-400">全量三维建筑白模</div>
+              <div className="text-[10px] text-slate-400">建筑记录</div>
               <div className="text-xs font-bold text-white">
-                {kpiSummary.totalBuildings.toLocaleString()}{" "}
-                <span className="text-sky-400">栋</span>
+                {kpiSummary.totalBuildings === null ? "暂无" : `${kpiSummary.totalBuildings.toLocaleString()} 栋`}
               </div>
             </div>
           </div>
@@ -836,21 +769,19 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
           <div className="px-3 py-1.5 rounded-xl bg-white/[0.04] border border-white/[0.08] flex items-center gap-2">
             <Network className="w-4 h-4 text-amber-400" />
             <div>
-              <div className="text-[10px] text-slate-400">rustworkx 全路网句法</div>
+              <div className="text-[10px] text-slate-400">句法路段</div>
               <div className="text-xs font-bold text-white">
-                {kpiSummary.totalRoads.toLocaleString()}{" "}
-                <span className="text-amber-400">段 (零截断)</span>
+                {kpiSummary.totalRoads === null ? "暂无" : `${kpiSummary.totalRoads.toLocaleString()} 段`}
               </div>
             </div>
           </div>
 
           <div className="px-3 py-1.5 rounded-xl bg-white/[0.04] border border-white/[0.08] flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-emerald-400" />
+            <MapPin className="w-4 h-4 text-emerald-400" />
             <div>
-              <div className="text-[10px] text-slate-400">混合 RAG 规范锚定</div>
+              <div className="text-[10px] text-slate-400">街景采样点</div>
               <div className="text-xs font-bold text-white">
-                {kpiSummary.ragRulesCount}{" "}
-                <span className="text-emerald-400">条法定国标</span>
+                {kpiSummary.samples === null ? "暂无" : `${kpiSummary.samples.toLocaleString()} 个`}
               </div>
             </div>
           </div>
@@ -907,7 +838,7 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
         </div>
       </header>
 
-      {/* Main 3-Wing Command Grid */}
+      {loadIssue && <p role="status" className="px-5 pt-2 text-xs text-amber-200">大屏数据未能核验，请同步当前工程。</p>}
       <div className="flex-1 p-4 grid grid-cols-12 gap-4">
         {/* LEFT WING (3 cols) */}
         <div className="col-span-12 lg:col-span-3 flex flex-col gap-4">
@@ -917,10 +848,10 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
               <div className="flex items-center gap-2">
                 <Layers className="w-4 h-4 text-sky-400" />
                 <h2 className="text-xs font-bold tracking-wide text-white uppercase">
-                  用地现状构成结构
+                  用地图斑数量
                 </h2>
               </div>
-              <span className="text-[11px] text-sky-300 ud-tabular">100% 矢量融合</span>
+              <span className="text-[11px] text-sky-300 ud-tabular">最多 8 类</span>
             </div>
             <div className="relative w-full h-44">
               {isHydrating && (
@@ -929,6 +860,9 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
                 </div>
               )}
               <div ref={landuseChartRef} className="w-full h-full" />
+              {!isHydrating && !landuseSeriesData.length && (
+                <p className="absolute inset-0 grid place-items-center text-xs text-slate-400">暂无用地图斑</p>
+              )}
             </div>
           </div>
 
@@ -941,7 +875,7 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
                   AHP-MPI 重点地块潜力排行
                 </h2>
               </div>
-              <span className="text-[10px] text-slate-300">点击柱体联动 3D</span>
+              <span className="text-[10px] text-slate-300">{sortedPlots.length ? "点击柱体联动 3D" : "待核验"}</span>
             </div>
             <div className="relative w-full h-52">
               {isHydrating && (
@@ -950,6 +884,9 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
                 </div>
               )}
               <div ref={mpiBarChartRef} className="w-full h-full" />
+              {!isHydrating && !sortedPlots.length && (
+                <p className="absolute inset-0 grid place-items-center text-xs text-slate-400">暂无可核验的地块评分</p>
+              )}
             </div>
           </div>
 
@@ -963,19 +900,12 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
                 <div className="flex items-center gap-2">
                   <Target className="w-4 h-4 text-emerald-400" />
                   <h2 className="text-xs font-bold tracking-wide text-white uppercase">
-                    当前靶向单元全维画像
+                    地块详情
                   </h2>
                 </div>
-                {lockedTargetPlot &&
-                String(lockedTargetPlot.plot_id) === String(activePlot?.plot_id) ? (
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-400/30">
-                    已锁定全局靶点
-                  </span>
-                ) : (
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-sky-500/15 text-sky-300 border border-sky-400/25">
-                    实时检视中
-                  </span>
-                )}
+                <span className="truncate text-[11px] font-medium text-emerald-300" aria-live="polite">
+                  当前设计地块：{lockedTargetPlot ? `${lockedTargetPlot.name} #${lockedTargetPlot.plot_id}` : "未指定"}
+                </span>
               </div>
 
               {isHydrating ? (
@@ -991,15 +921,15 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
                 <div className="space-y-2.5 ud-tabular">
                   <div className="flex items-baseline justify-between border-b border-white/[0.08] pb-2">
                     <div className="min-w-0">
-                      <div className="text-sm font-bold text-white truncate">{activePlot.name}</div>
+                      <div className="text-sm font-bold text-white truncate">正在查看：{activePlot.name}</div>
                       <div className="text-[11px] text-slate-400 truncate">
-                        单元编号: {activePlot.plot_id} · {activePlot.dominant_landuse || "综合更新区"}
+                        单元编号: {activePlot.plot_id}
                       </div>
                     </div>
                     <div className="text-right shrink-0 ml-2">
                       <div className="text-[10px] text-sky-300">MPI 综合指数</div>
                       <div className="text-lg font-extrabold text-sky-400">
-                        {Number(activePlot.mpi_score ?? 84.5).toFixed(1)}
+                        {display(activePlot.mpi_score)}
                       </div>
                     </div>
                   </div>
@@ -1008,45 +938,50 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
                     <div className="p-2 rounded-xl bg-white/[0.04] border border-white/[0.06]">
                       <div className="text-[10px] text-slate-400">用地面积</div>
                       <div className="text-xs font-bold text-white mt-0.5">
-                        {(Number(activePlot.area_m2 || 0) / 10000).toFixed(2)} ha
+                        {display(activePlot.area, 2, " ha")}
                       </div>
                     </div>
                     <div className="p-2 rounded-xl bg-white/[0.04] border border-white/[0.06]">
                       <div className="text-[10px] text-slate-400">现状容积率 FAR</div>
                       <div className="text-xs font-bold text-sky-300 mt-0.5">
-                        {Number(activePlot.far || 0).toFixed(2)}
+                        {display(activePlot.farValue, 2)}
                       </div>
                     </div>
                     <div className="p-2 rounded-xl bg-white/[0.04] border border-white/[0.06]">
                       <div className="text-[10px] text-slate-400">建筑密度 BCR</div>
                       <div className="text-xs font-bold text-amber-300 mt-0.5">
-                        {bcrToPercent(activePlot.bcr, 0).toFixed(1)}%
+                        {display(activePlot.density, 1, "%")}
                       </div>
                     </div>
                     <div className="p-2 rounded-xl bg-white/[0.04] border border-white/[0.06]">
                       <div className="text-[10px] text-slate-400">街景绿视率 GVI</div>
                       <div className="text-xs font-bold text-emerald-300 mt-0.5">
-                        {percentPointValue(activePlot.gvi_mean, 0).toFixed(1)}%
+                        {display(activePlot.gvi, 1, "%")}
                       </div>
                     </div>
                     <div className="p-2 rounded-xl bg-white/[0.04] border border-white/[0.06]">
                       <div className="text-[10px] text-slate-400">天空开阔度 SVF</div>
                       <div className="text-xs font-bold text-sky-300 mt-0.5">
-                        {percentPointValue(activePlot.svf_mean, 0).toFixed(1)}%
+                        {display(activePlot.svf, 1, "%")}
                       </div>
                     </div>
                     <div className="p-2 rounded-xl bg-white/[0.04] border border-white/[0.06]">
                       <div className="text-[10px] text-slate-400">句法整合度</div>
                       <div className="text-xs font-bold text-indigo-300 mt-0.5">
-                        {Number(activePlot.syntax_int_mean || 0).toFixed(2)}
+                        {display(activePlot.syntax, 2)}
                       </div>
                     </div>
                   </div>
                 </div>
+              ) : effectivePlots.length ? (
+                <div className="space-y-2 py-5 text-center text-xs text-slate-300">
+                  <p>正在查看：未选择</p>
+                  <p>点击地图上的地块或评分图表查看详情。</p>
+                </div>
               ) : (
                 <div className="py-5 text-center space-y-2">
                   <div className="text-xs text-slate-300 font-semibold">
-                    当前工程尚未导入重点更新地块
+                    {loadIssue ? "地块资料待核验" : "暂无重点地块资料"}
                   </div>
                   <div className="flex items-center justify-center gap-2">
                     {embedded && (
@@ -1077,33 +1012,7 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
               )}
             </div>
 
-            {activePlot && (
-              <div className="mt-3 flex flex-col gap-1.5">
-                {embedded ? (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await lockTargetPlot(activePlot);
-                      setActiveRoute("wb2", "strategy");
-                    }}
-                    className="ud-btn-press w-full py-2 px-3 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-xs font-bold text-white flex items-center justify-center gap-1.5 shadow transition-all"
-                  >
-                    <Lock className="w-3.5 h-3.5" />
-                    <span className="truncate">锁定为靶向更新地块并前往工作台 02</span>
-                    <ArrowRight className="w-3.5 h-3.5 shrink-0" />
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => lockTargetPlot(activePlot)}
-                    className="ud-btn-press w-full py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white flex items-center justify-center gap-1.5 shadow transition-all"
-                  >
-                    <Lock className="w-3.5 h-3.5" />
-                    <span>锁定 {activePlot.name} 为全局靶向地块</span>
-                  </button>
-                )}
-              </div>
-            )}
+            {/* The map owns the only design-target action and the verified next step. */}
           </div>
         </div>
 
@@ -1114,8 +1023,6 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
               height={embedded ? 560 : "calc(100vh - 235px)"}
               compactHud
               selectedPlotId={selectedPlotId}
-              onSelectPlot={(id) => setSelectedPlotId(id)}
-              onLockPlot={(p) => lockTargetPlot(p)}
             />
           </div>
 
@@ -1124,7 +1031,7 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
             <div className="rounded-2xl p-3" style={DATAV_GLASS_CARD_STYLE}>
               <div className="text-[11px] text-slate-400">片区平均容积率</div>
               <div className="text-lg font-extrabold text-sky-300 mt-0.5">
-                {kpiSummary.avgFar}
+                {display(kpiSummary.avgFar, 2)}
               </div>
               <div className="text-[10px] text-slate-400">FAR · 空间强度</div>
             </div>
@@ -1132,7 +1039,7 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
             <div className="rounded-2xl p-3" style={DATAV_GLASS_CARD_STYLE}>
               <div className="text-[11px] text-slate-400">平均建筑密度</div>
               <div className="text-lg font-extrabold text-amber-300 mt-0.5">
-                {kpiSummary.avgBcr}%
+                {display(kpiSummary.avgBcr, 1, "%")}
               </div>
               <div className="text-[10px] text-slate-400">BCR · 基底覆盖</div>
             </div>
@@ -1140,7 +1047,7 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
             <div className="rounded-2xl p-3" style={DATAV_GLASS_CARD_STYLE}>
               <div className="text-[11px] text-slate-400">街景平均绿视率</div>
               <div className="text-lg font-extrabold text-emerald-300 mt-0.5">
-                {kpiSummary.avgGvi}%
+                {display(kpiSummary.avgGvi, 1, "%")}
               </div>
               <div className="text-[10px] text-slate-400">GVI · 视觉生态</div>
             </div>
@@ -1148,7 +1055,7 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
             <div className="rounded-2xl p-3" style={DATAV_GLASS_CARD_STYLE}>
               <div className="text-[11px] text-slate-400">天空平均开阔度</div>
               <div className="text-lg font-extrabold text-sky-300 mt-0.5">
-                {kpiSummary.avgSvf}%
+                {display(kpiSummary.avgSvf, 1, "%")}
               </div>
               <div className="text-[10px] text-slate-400">SVF · 微气候通风</div>
             </div>
@@ -1156,17 +1063,17 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
             <div className="rounded-2xl p-3" style={DATAV_GLASS_CARD_STYLE}>
               <div className="text-[11px] text-slate-400">路网全局整合度</div>
               <div className="text-lg font-extrabold text-indigo-300 mt-0.5">
-                {kpiSummary.meanIntRn}
+                {display(kpiSummary.meanIntRn, 3)}
               </div>
               <div className="text-[10px] text-slate-400">Rn · rustworkx</div>
             </div>
 
             <div className="rounded-2xl p-3" style={DATAV_GLASS_CARD_STYLE}>
-              <div className="text-[11px] text-slate-400">历史风貌保护建筑</div>
+              <div className="text-[11px] text-slate-400">地块历史建筑合计</div>
               <div className="text-lg font-extrabold text-rose-300 mt-0.5">
-                {kpiSummary.histBldgCount} <span className="text-xs font-normal">处</span>
+                {display(kpiSummary.histBldgCount, 0, " 处")}
               </div>
-              <div className="text-[10px] text-slate-400">紫线刚性保护</div>
+              <div className="text-[10px] text-slate-400">按地块统计</div>
             </div>
           </div>
         </div>
@@ -1183,7 +1090,7 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
                 </h2>
               </div>
               <span className="text-[11px] text-sky-300 ud-tabular">
-                {activePlot?.plot_id || "PLOT-01"}
+                {activePlot?.plot_id ?? "未选择"}
               </span>
             </div>
             <div className="relative w-full h-52">
@@ -1193,6 +1100,9 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
                 </div>
               )}
               <div ref={radarChartRef} className="w-full h-full" />
+              {!isHydrating && !activePlot?.axes && (
+                <p className="absolute inset-0 grid place-items-center text-xs text-slate-400">{activePlot ? "暂无可核验的六维评分" : "请选择地块"}</p>
+              )}
             </div>
           </div>
 
@@ -1205,7 +1115,7 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
                   重点单元 GVI 绿视率 / SVF 分布
                 </h2>
               </div>
-              <span className="text-[10px] text-emerald-300">街景语义分割</span>
+              <span className="text-[10px] text-emerald-300">{samples.length ? "前 7 个有样本地块" : "暂无"}</span>
             </div>
             <div className="relative w-full h-44">
               {isHydrating && (
@@ -1214,6 +1124,9 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
                 </div>
               )}
               <div ref={streetviewChartRef} className="w-full h-full" />
+              {!isHydrating && !samples.length && (
+                <p className="absolute inset-0 grid place-items-center text-xs text-slate-400">暂无可核验的街景观测</p>
+              )}
             </div>
           </div>
 
@@ -1227,11 +1140,11 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
                 <div className="flex items-center gap-2">
                   <Cpu className="w-4 h-4 text-sky-400" />
                   <h2 className="text-xs font-bold tracking-wide text-white uppercase">
-                    全周期空间证据链态势
+                    工程数据来源
                   </h2>
                 </div>
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-sky-500/15 text-sky-300 border border-sky-400/20">
-                  实时闭环
+                  当前工程
                 </span>
               </div>
 
@@ -1242,7 +1155,7 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
                     className="p-2.5 rounded-xl bg-white/[0.04] border border-white/[0.06] flex items-start justify-between gap-2"
                   >
                     <div className="flex items-start gap-2">
-                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                      <Database className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
                       <div>
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 font-semibold">
@@ -1259,7 +1172,7 @@ export const DatavPopoutView: React.FC<DatavPopoutViewProps> = ({ embedded = fal
                         )}
                       </div>
                     </div>
-                    <span className="text-[10px] font-bold text-emerald-300 shrink-0">
+                    <span className="text-[10px] font-bold text-slate-300 shrink-0">
                       {item.status}
                     </span>
                   </div>

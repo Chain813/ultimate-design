@@ -11,6 +11,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 
 from desktop.backend import project_overlays as data
 from desktop.backend.deps import verify_session_token
+from desktop.backend.overlay_shapefile import BadShape
 from desktop.backend.project_layer_settings import LayerConflict, ProjectId
 
 router = APIRouter(
@@ -66,7 +67,7 @@ async def _bounded(request: Request):
 async def upload_overlay(request: Request) -> data.Snapshot:
     # Authenticate BEFORE multipart parsing and bound the stream even without Content-Length.
     if request.headers.get("content-type", "").split(";")[0].strip().lower() != "multipart/form-data":
-        raise HTTPException(415, "仅支持上传本地 GeoJSON 文件。")
+        raise HTTPException(415, "仅支持上传本地 GeoJSON 或单图层 Shapefile ZIP。")
     try:
         parser = MultiPartParser(request.headers, _bounded(request), max_files=1, max_fields=2, max_part_size=512)
         form = await parser.parse()
@@ -82,11 +83,15 @@ async def upload_overlay(request: Request) -> data.Snapshot:
             await form.close()
         if rev > data.SAFE_INT:
             raise ValueError
+        if name and name.lower().endswith(".zip"):
+            await run_in_threadpool(_access, pid, rev)  # also rechecked under the lock on commit
         prepared = await run_in_threadpool(data.prepare, name, raw)
+    except BadShape as exc:
+        raise HTTPException(422, f"Shapefile：{exc}") from exc
     except ImportError as exc:
         raise HTTPException(503, "当前环境缺少几何校验组件。") from exc
     except data.TooLarge as exc:
-        raise HTTPException(413, "单个文件上限 4 MiB、5000 个要素、10 万个坐标点。") from exc
+        raise HTTPException(413, "超过文件、ZIP 展开或图形上限（上传 4 MiB、5000 个要素、10 万个点）。") from exc
     except (MultiPartException, ValueError, TypeError, OverflowError, RecursionError) as exc:
-        raise HTTPException(422, "请检查文件名、工程参数及 GeoJSON。仅支持有效二维 WGS84 经纬度和简单属性。") from exc
+        raise HTTPException(422, "请检查文件名、工程参数、GeoJSON 或 Shapefile 的二维几何及简单属性。") from exc
     return await run_in_threadpool(_access, pid, rev, upload=prepared)

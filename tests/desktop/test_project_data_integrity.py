@@ -110,7 +110,7 @@ def test_boundary_import_transforms_and_preserves_existing_data(project, tmp_pat
 
 def test_target_plot_persists_and_missing_data_is_reported(project):
     engine, client = project
-    locked = client.post("/api/v1/diagnosis/target-plot", json={"plot_id": 1})
+    locked = client.post("/api/v1/diagnosis/target-plot", json={"project_id": "nanjing", "plot_id": 1})
     assert locked.status_code == 200
     target = locked.json()["target_plot"]
     assert "buildings" in target["missing_layers"]

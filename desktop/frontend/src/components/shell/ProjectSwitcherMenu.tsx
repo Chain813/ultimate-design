@@ -17,8 +17,9 @@ export function ProjectSwitcherMenu() {
   const [error, setError] = useState("");
   const rootRef = useRef<HTMLDivElement>(null);
 
-  const activeProject =
-    projects.find((item) => item.id === activeProjectId) ?? projects[0];
+  const trigger = useRef<HTMLButtonElement>(null);
+  const activeProject = projects.find((item) => (item.id || item.project_id) === activeProjectId);
+  const currentName = activeProject?.name || activeProjectId || "选择项目库";
 
   // Close on click-outside or Escape
   useEffect(() => {
@@ -30,14 +31,17 @@ export function ProjectSwitcherMenu() {
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
         setOpen(false);
+        trigger.current?.focus({ preventScroll: true });
       }
     };
     window.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
     return () => {
       window.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open]);
 
@@ -69,40 +73,30 @@ export function ProjectSwitcherMenu() {
   };
 
   return (
-    <div ref={rootRef} className="relative flex min-w-0 items-center gap-1">
+    <div ref={rootRef} className="relative flex min-w-0 items-center gap-1"
+      onBlur={event => {
+        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget as Node)) setOpen(false);
+      }}>
       <button
         type="button"
+        ref={trigger}
         data-testid="project-switcher-btn"
+        aria-label={"切换或新建项目库：" + currentName}
         aria-haspopup="dialog"
         aria-expanded={open}
-        title="切换或新建项目库"
+        title={currentName + " · 切换或新建项目库"}
         onClick={() => {
           setOpen((v) => !v);
           setError("");
         }}
-        className="inline-flex h-8 max-w-[min(34vw,300px)] items-center gap-1.5 rounded-lg px-2 text-xs font-semibold text-[#1D1D1F] transition-colors hover:bg-black/[0.06] focus-visible:outline-2 focus-visible:outline-[#0071E3]"
+        className="inline-flex h-8 min-w-0 max-w-[min(34vw,300px)] items-center gap-1.5 rounded-lg px-2 text-xs font-semibold text-[#1D1D1F] transition-colors hover:bg-black/[0.06] focus-visible:outline-2 focus-visible:outline-[#0071E3]"
       >
         <Database size={14} className="shrink-0 text-[#0071E3]" />
-        <span className="truncate">{activeProject?.name ?? "默认项目库"}</span>
+        <span className="truncate">{currentName}</span>
         <ChevronDown
           size={13}
           className={`shrink-0 text-[#6E6E73] transition-transform ${open ? "rotate-180" : ""}`}
         />
-      </button>
-
-      <button
-        type="button"
-        data-testid="toolbar-new-project-btn"
-        title="新建独立工程库"
-        onClick={() => {
-          setOpen(true);
-          setCreating(true);
-          setError("");
-        }}
-        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-[#0071E3]/[0.09] px-2.5 text-[11.5px] font-medium text-[#0071E3] transition-colors hover:bg-[#0071E3]/[0.16] focus-visible:outline-2 focus-visible:outline-[#0071E3]"
-      >
-        <FolderPlus size={13} />
-        <span className="hidden md:inline">新建库</span>
       </button>
 
       {open && (
@@ -124,6 +118,8 @@ export function ProjectSwitcherMenu() {
             <button
               type="button"
               data-testid="new-project-toggle-btn"
+              aria-expanded={creating}
+              aria-label={creating ? "收起新建项目库" : "新建库"}
               onClick={() => {
                 setCreating((v) => !v);
                 setError("");
@@ -131,7 +127,7 @@ export function ProjectSwitcherMenu() {
               className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#0071E3] px-3 py-1.5 text-[11.5px] font-medium text-white transition-colors hover:bg-[#0077ED]"
             >
               <FolderPlus size={13} />
-              <span>{creating ? "收起" : "新建项目"}</span>
+              <span>{creating ? "收起" : "新建库"}</span>
             </button>
           </div>
 
@@ -168,6 +164,7 @@ export function ProjectSwitcherMenu() {
                   <button
                     type="button"
                     onClick={() => {
+                      trigger.current?.focus({ preventScroll: true });
                       void switchProject(pid);
                       setOpen(false);
                     }}

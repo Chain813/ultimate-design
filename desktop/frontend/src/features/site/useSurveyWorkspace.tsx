@@ -44,22 +44,23 @@ interface StreetviewPointItem {
   name?: string;
   lon?: number;
   lat?: number;
-  gvi?: number;
-  svf?: number;
-  bvi?: number;
+  gvi?: number | null;
+  svf?: number | null;
+  bvi?: number | null;
+  image_urls?: Record<string, string>;
   directions?: Record<string, string>;
-  images?: Record<string, string>;
+  images?: Record<string, string> | string[];
 }
 
 export const LAYER_INGEST_OPTIONS: Array<{ value: LayerIngestType; label: string }> = [
-  { value: "plots", label: "重点地块图层 (plots)" },
-  { value: "buildings", label: "三维建筑轮廓 (buildings)" },
-  { value: "landuse", label: "用地现状分类 (landuse)" },
-  { value: "roads", label: "城市道路路网 (roads)" },
-  { value: "boundary", label: "研究范围红线 (boundary)" },
+  { value: "plots", label: "重点地块" },
+  { value: "buildings", label: "建筑轮廓" },
+  { value: "landuse", label: "现状用地" },
+  { value: "roads", label: "道路网络" },
+  { value: "boundary", label: "研究红线" },
   { value: "poi", label: "兴趣点 CSV（Name / Lng / Lat）" },
-  { value: "traffic", label: "交通观测数据 (traffic CSV)" },
-  { value: "gvi", label: "街景指标 (gvi CSV)" },
+  { value: "traffic", label: "交通观测 CSV" },
+  { value: "gvi", label: "街景指标 CSV" },
 ];
 
 function computePlotRadarVector(
@@ -156,12 +157,12 @@ export const StreetviewDirectionCard: React.FC<StreetviewDirectionCardProps> = (
         </span>
       </div>
       <div className="relative flex h-40 items-center justify-center overflow-hidden bg-[var(--surface-secondary)]">
-        {imgStatus === "loading" && (
+        {url && imgStatus === "loading" && (
           <div className="absolute inset-0 z-10">
             <div className="ud-shimmer h-full w-full" />
           </div>
         )}
-        {imgStatus !== "error" ? (
+        {url && imgStatus !== "error" ? (
           <img
             src={url}
             alt={`${pointId}-${code}`}
@@ -195,6 +196,7 @@ export const StreetviewDirectionCard: React.FC<StreetviewDirectionCardProps> = (
 export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
   const {
     activeProjectId,
+    mvtRevision,
     navigateToStudio,
     setActiveSubTab,
     setActiveRoute,
@@ -296,7 +298,6 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
   const [ingestStatusMsg, setIngestStatusMsg] = useState<string>("");
   const [ingesting, setIngesting] = useState<boolean>(false);
   const [dragActive, setDragActive] = useState<boolean>(false);
-  const [osmQuery, setOsmQuery] = useState<string>("Nanjing Laomendong");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Stage 01: 16 Categories Catalog
@@ -311,13 +312,14 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
   const qualitySeq = useRef(0);
 
   // Stage 03: MarkItDown & 4-Direction Streetview Inspector
-  const [markitdownInputText, setMarkitdownInputText] = useState<string>(
-    "《长春市历史文化街区保护与城市更新专项规划》：核心更新单元容积率控制在 2.2-2.8 之间，建筑密度不大于 35%，历史建筑严格执行紫线原址修缮，主要慢性商业街区绿视率应提升至 25% 以上。"
-  );
+  const [documentTool, setDocumentTool] = useState<"text" | "street">("text");
+  const [markitdownInputText, setMarkitdownInputText] = useState("");
+  const [markitdownError, setMarkitdownError] = useState("");
+  const extraction = useRef<symbol | null>(null);
   const [markitdownResult, setMarkitdownResult] = useState<{
     markdown: string;
     keywords: string[];
-    source?: string;
+    partial: boolean;
   } | null>(null);
   const [runningMarkitdown, setRunningMarkitdown] = useState<boolean>(false);
 
@@ -326,8 +328,8 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
   const [baiduAkInput, setBaiduAkInput] = useState<string>("");
   const [svHasBaiduAk, setSvHasBaiduAk] = useState<boolean>(false);
   const [svDirPath, setSvDirPath] = useState<string>("");
-  const [svFetchLon, setSvFetchLon] = useState<string>("125.3245");
-  const [svFetchLat, setSvFetchLat] = useState<string>("43.8868");
+  const [svFetchLon, setSvFetchLon] = useState<string>("");
+  const [svFetchLat, setSvFetchLat] = useState<string>("");
   const [svFetching, setSvFetching] = useState<boolean>(false);
   const [svFeedback, setSvFeedback] = useState<string>("");
   const [svErrorNeedsKey, setSvErrorNeedsKey] = useState<boolean>(false);
@@ -352,10 +354,18 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
     setStreetviewPoints([]);
     setMarkitdownResult(null);
     setMarkitdownInputText("");
+    setMarkitdownError("");
+    setRunningMarkitdown(false);
+    setDocumentTool("text");
+    setBaiduAkInput("");
+    setSvFeedback("");
+    setSvHasBaiduAk(false);
+    setSvErrorNeedsKey(false);
     setSvFetchLon("");
     setSvFetchLat("");
     setSourceCrs("");
     setMpiNotice("");
+    return () => { extraction.current = null; };
   }, [activeProjectId]);
 
   // Initial load of plots if empty
@@ -366,13 +376,9 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
   }, [fusedPlots.length, refreshFusedPlots]);
 
   const activePlot: FusedPlot | null = useMemo(() => {
-    if (selectedPlotId) {
-      const hit = fusedPlots.find((p) => String(p.plot_id) === String(selectedPlotId));
-      if (hit) return hit;
-    }
-    if (lockedTargetPlot) return lockedTargetPlot;
-    return fusedPlots[0] || null;
-  }, [selectedPlotId, fusedPlots, lockedTargetPlot]);
+    const id = String(selectedPlotId ?? "").trim();
+    return id ? fusedPlots.find(p => String(p.plot_id) === id) ?? null : null;
+  }, [selectedPlotId, fusedPlots]);
 
   const activeOverride = useMemo(() => {
     if (!activePlot) return {};
@@ -386,13 +392,30 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
     );
   }, [fusedPlots]);
 
-  const handleLockAndGoWb2 = useCallback(
-    async (plot: FusedPlot) => {
-      await lockTargetPlot(plot);
+  const [settingDesign, setSettingDesign] = useState(false);
+  const [designError, setDesignError] = useState(false);
+  useEffect(() => setDesignError(false), [activeProjectId, selectedPlotId, mvtRevision]);
+  const handleDesignPlot = async (plot: FusedPlot) => {
+    if (settingDesign) return;
+    const live = useStudioStore.getState();
+    if (live.activeProjectId !== activeProjectId || live.mvtRevision !== mvtRevision ||
+        String(live.selectedPlotId) !== String(plot.plot_id)) return;
+    if (live.lockedTargetPlot?.project_id === activeProjectId &&
+        String(live.lockedTargetPlot?.plot_id) === String(plot.plot_id)) {
       setActiveRoute("wb2", "strategy");
-    },
-    [lockTargetPlot, setActiveRoute]
-  );
+      return;
+    }
+    setSettingDesign(true);
+    setDesignError(false);
+    try {
+      const applied = await lockTargetPlot(plot);
+      const current = useStudioStore.getState();
+      if (!applied && current.activeProjectId === activeProjectId && current.mvtRevision === mvtRevision &&
+          String(current.selectedPlotId) === String(plot.plot_id)) setDesignError(true);
+    } finally {
+      setSettingDesign(false);
+    }
+  };
 
   // Stage 04: Run Exact O(N)-RAM Multi-Radius Space Syntax with Optional Scope & OSM Fusion
   const handleRunSpatialSyntax = useCallback(async () => {
@@ -449,89 +472,38 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
     refreshFusedPlots,
   ]);
 
-  // Stage 05: Compute AHP-MPI in real time
-  const triggerMpiCompute = useCallback(
-    async (
-      weightsPayload = ahpWeights,
-      overridesPayload = plotOverrides
-    ) => {
+  // An effect owns one debounced request. Retiring it also retires late completions,
+  // including switching away from a project and back to the same ID.
+  const canScore = currentTab === "diagnosis" && fusedPlots.length > 0;
+  useEffect(() => {
+    setComputingMpi(false);
+    if (!canScore || !activeProjectId) return;
+    let retired = false;
+    const current = () => !retired && useStudioStore.getState().activeProjectId === activeProjectId &&
+      useStudioStore.getState().mvtRevision === mvtRevision;
+    const timer = window.setTimeout(async () => {
+      if (!current()) return;
       setComputingMpi(true);
       try {
         const res = await apiPost<any>("/api/v1/diagnosis/mpi/compute", {
-          project_id: activeProjectId,
-          weights: weightsPayload,
-          overrides: overridesPayload,
+          project_id: activeProjectId, weights: ahpWeights, overrides: plotOverrides,
         });
-        if (res) {
-          setMpiNotice(res.message || "");
-          setMpiResult({
-            ranking: Array.isArray(res.ranking)
-              ? res.ranking
-              : Array.isArray(res.plots)
-              ? res.plots
-              : [],
-            weights: res.weights || weightsPayload,
-            summary: res.summary,
-            top_plot: res.top_plot || null,
-          });
-        }
-      } catch (_err) {
-        if (activeProjectId !== "changchun_default") {
-          setMpiNotice("地块评分请求失败，请检查数据和本地服务。");
-          return;
-        }
-        // Local responsive MPI fallback calculation so sliders always feel instantaneous
-        const totalW =
-          weightsPayload.far_gap +
-          weightsPayload.urgency +
-          weightsPayload.poi_vitality +
-          weightsPayload.green_svf +
-          weightsPayload.syntax_access || 1;
-
-        const localRanked = fusedPlots
-          .map((p) => {
-            const ov = overridesPayload[p.plot_id] || {};
-            const vec = computePlotRadarVector(p, ov);
-            const score =
-              (vec[0] * weightsPayload.far_gap +
-                vec[1] * weightsPayload.urgency +
-                vec[2] * weightsPayload.poi_vitality +
-                vec[3] * weightsPayload.green_svf +
-                vec[4] * weightsPayload.syntax_access) /
-              totalW;
-            return {
-              ...p,
-              far: ov.far ?? p.far,
-              bcr: ov.bcr ?? p.bcr,
-              gvi_mean: ov.gvi ?? p.gvi_mean,
-              mpi_score: Number(score.toFixed(1)),
-              priority_tier:
-                score >= 76 ? "近期急需更新" : score >= 64 ? "中期潜力提升" : "远期织补留存",
-            };
-          })
-          .sort((a, b) => Number(b.mpi_score || 0) - Number(a.mpi_score || 0))
-          .map((p, idx) => ({ ...p, rank: idx + 1 }));
-
-        setMpiResult({
-          ranking: localRanked,
-          weights: weightsPayload,
-          top_plot: localRanked[0] || null,
-        });
+        if (!current()) return;
+        if (res?.project_id !== activeProjectId || !["ok", "missing_data"].includes(res.status) ||
+            !Array.isArray(res.ranking)) throw Error("Invalid MPI receipt");
+        setMpiNotice(res.message || "");
+        setMpiResult({ ...res, top_plot: res.ranking[0] ?? null });
+      } catch {
+        if (current()) setMpiNotice("地块评分未更新，请检查工程数据和本地服务。");
       } finally {
-        setComputingMpi(false);
+        if (current()) setComputingMpi(false);
       }
-    },
-    [activeProjectId, ahpWeights, plotOverrides, fusedPlots, setMpiResult]
-  );
-
-  // Debounced AHP-MPI recomputation on weight/override change
-  useEffect(() => {
-    if (fusedPlots.length === 0) return;
-    const timer = window.setTimeout(() => {
-      triggerMpiCompute(ahpWeights, plotOverrides);
     }, 220);
-    return () => window.clearTimeout(timer);
-  }, [ahpWeights, plotOverrides]);
+    return () => {
+      retired = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeProjectId, mvtRevision, canScore, ahpWeights, plotOverrides, setMpiResult]);
 
   // ECharts 5 Lifecycle + ResizeObserver cleanup (mount once per tab view, zero memory leaks)
   useEffect(() => {
@@ -576,6 +548,10 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
     const chart = radarChartRef.current;
     if (!chart || chart.isDisposed()) return;
 
+    if (!activePlot) {
+      chart.clear();
+      return;
+    }
     const activeVec = computePlotRadarVector(activePlot, activeOverride);
     const districtAvg = [64, 66, 62, 58, 65, 68];
     const plotLabel = activePlot?.name || "当前选中地块";
@@ -759,7 +735,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
             ...prev,
             [analysisType]:
               prev[analysisType] ||
-              `### 无法生成专项分析\n\n> ${errMsg}\n\n请先在右上角「设置」中一键登录 UrbanDraw 云端账号，或配置个人 API Key / 本地 Ollama 后重试。`,
+              `### 无法生成专项分析\n\n> ${errMsg}\n\n请先在左下角「设置」（Ctrl+,）中一键登录 UrbanDraw 云端账号，或配置个人 API Key / 本地 Ollama 后重试。`,
           }));
         }
       );
@@ -898,6 +874,73 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
     return ingestVector(resolveDroppedFilePath(file) || file, target.layer, target.crs);
   }, [activeProjectId, ingestVector]);
 
+  // File picker, pasted text and a deliberate legacy drop share one scoped
+  // request. Neither cancel nor malformed responses may generate analysis.
+  const extractDocument = useCallback(async (source: "picker" | "text" | File) => {
+    if (extraction.current || !activeProjectId || activeProjectId !== useStudioStore.getState().activeProjectId) return;
+    const token = Symbol();
+    extraction.current = token;
+    const current = () => extraction.current === token && activeProjectId === useStudioStore.getState().activeProjectId;
+    try {
+      let path: string | undefined;
+      if (source === "picker") {
+        const selected = await pickLocalFile({
+          title: "选择规划文本或调研纪要",
+          filters: [{ name: "规划文档", extensions: ["pdf", "docx", "doc", "md", "txt", "csv"] }],
+        });
+        if (!current() || !selected?.[0]) return;
+        path = selected[0];
+      } else if (source !== "text") {
+        path = resolveDroppedFilePath(source) || undefined;
+      }
+      if (!current()) return;
+      setMarkitdownResult(null);
+      setMarkitdownError("");
+      if (source === "text" && !markitdownInputText.trim()) {
+        setMarkitdownError("请先粘贴规划文本，或选择文档。");
+        return;
+      }
+      setRunningMarkitdown(true);
+      const endpoint = "/api/v1/assets/markitdown";
+      let result: Record<string, unknown>;
+      if (typeof source !== "string" && !path) {
+        const form = new FormData();
+        form.append("file", source);
+        form.append("project_id", activeProjectId);
+        result = await apiUpload(endpoint, form);
+      } else {
+        result = await apiPost(endpoint, {
+          project_id: activeProjectId, ...(path ? { file_path: path } : { text: markitdownInputText }),
+        });
+      }
+      if (!current()) return;
+      const { markdown, keywords, parse_status: status } = result;
+      const text = typeof markdown === "string" ? markdown.toLowerCase() : "";
+      if (result.status !== "ok" || result.project_id !== activeProjectId ||
+          (status !== "parsed" && status !== "partial") || typeof markdown !== "string" || !markdown.trim() ||
+          !Array.isArray(keywords) || !keywords.every(word => typeof word === "string" && word.trim() &&
+            text.includes(word.toLowerCase()))) {
+        throw new Error("Invalid extraction receipt");
+      }
+      setMarkitdownResult({ markdown, keywords, partial: status === "partial" });
+      void Promise.resolve().then(() => refreshSystemHud()).catch(() => {});
+    } catch {
+      if (!current()) return;
+      setMarkitdownResult(null);
+      setMarkitdownError("未取得有效的提取结果，请核对当前工程和文档后重试。扫描件请先做 OCR。");
+    } finally {
+      if (current()) {
+        extraction.current = null;
+        setRunningMarkitdown(false);
+      }
+    }
+  }, [activeProjectId, markitdownInputText, refreshSystemHud]);
+
+  const handleRunMarkitdown = useCallback(
+    (useFilePicker = false) => extractDocument(useFilePicker ? "picker" : "text"),
+    [extractDocument]
+  );
+
   // Stage 00: Handle Drag & Drop or File Input Upload
   const handleFilesSelected = useCallback(
     async (files: FileList | null, target?: "boundary") => {
@@ -911,53 +954,16 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
           return setIngestStatusMsg("不支持该红线格式，请使用 " + VECTOR_FILE_EXTENSIONS.join(" / ") + " 面数据。");
         if (!file.size) return setIngestStatusMsg("不能导入空文件，请选择包含研究红线的面数据。");
       }
-      const nativePath = resolveDroppedFilePath(file);
       if (/\.(pdf|docx?|md|txt)$/i.test(file.name)) {
+        setDocumentTool("text");
         navigateToStudio("site", "documents");
-        setRunningMarkitdown(true);
-        try {
-          const form = new FormData();
-          form.append("file", file);
-          form.append("project_id", activeProjectId);
-          const response = nativePath
-            ? await apiPost<{ markdown: string; keywords: string[] }>("/api/v1/assets/markitdown", { project_id: activeProjectId, file_path: nativePath })
-            : await apiUpload<{ markdown: string; keywords: string[] }>("/api/v1/assets/markitdown", form);
-          setMarkitdownResult({ markdown: response.markdown, keywords: response.keywords, source: file.name });
-          await refreshSystemHud();
-        } catch (cause) {
-          setMarkitdownResult({ markdown: "文档导入失败：" + String(cause), keywords: [], source: file.name });
-        } finally {
-          setRunningMarkitdown(false);
-        }
-        return;
+        return extractDocument(file);
       }
 
-      await ingestVector(nativePath || file, target ?? ingestLayerType, sourceCrs);
+      await ingestVector(resolveDroppedFilePath(file) || file, target ?? ingestLayerType, sourceCrs);
     },
-    [activeProjectId, sourceCrs, navigateToStudio, ingestLayerType, refreshSystemHud, ingestVector, ingesting]
+    [activeProjectId, sourceCrs, navigateToStudio, ingestLayerType, extractDocument, ingestVector, ingesting]
   );
-
-  // Stage 00: Online OSM Fetch
-  const handleOsmIngest = useCallback(async () => {
-    setIngesting(true);
-    setIngestStatusMsg(`正在从 OpenStreetMap 在线抓取 [${osmQuery}] 空间要素...`);
-    try {
-      const res = await apiPost<any>("/api/v1/assets/ingest/osm", {
-        project_id: activeProjectId,
-        place_name: osmQuery,
-        query: osmQuery,
-      });
-      bumpMvtRevision(Number(res?.project_version || 0) || undefined);
-      setIngestStatusMsg(
-        res?.message || "已完成 OSM 路网与要素抓取并同步至当前项目。"
-      );
-      await Promise.all([refreshFusedPlots(true), refreshSystemHud()]);
-    } catch (_err: any) {
-      setIngestStatusMsg("当前网络无法连接 OSM 服务，已保留现有本地底图。");
-    } finally {
-      setIngesting(false);
-    }
-  }, [activeProjectId, osmQuery, bumpMvtRevision, refreshFusedPlots, refreshSystemHud]);
 
   // Stage 00: Restore Default Changchun Project
   const handleRestoreDefault = useCallback(async () => {
@@ -1010,70 +1016,6 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
     }
   }, [activeProjectId]);
 
-  // Stage 03: Run MarkItDown Semantic Extraction
-  const handleRunMarkitdown = useCallback(
-    async (useFilePicker = false) => {
-      let pickedPath = "";
-      if (useFilePicker) {
-        const paths = await pickLocalFile({
-          title: "选择规划文本 / 调研纪要 (PDF / DOCX / MD / TXT)",
-          filters: [
-            {
-              name: "规划文档",
-              extensions: ["pdf", "docx", "doc", "md", "txt", "csv"],
-            },
-          ],
-        });
-        if (paths && paths.length > 0) {
-          pickedPath = paths[0];
-        }
-      }
-
-      setRunningMarkitdown(true);
-      try {
-        const res = await apiPost<any>("/api/v1/assets/markitdown", {
-          project_id: activeProjectId,
-          file_path: pickedPath || undefined,
-          text: pickedPath ? undefined : markitdownInputText,
-        });
-        setMarkitdownResult({
-          markdown:
-            res?.markdown ||
-            res?.extracted_markdown ||
-            `### MarkItDown 结构化规划语义萃取结果\n\n${markitdownInputText}`,
-          keywords: Array.isArray(res?.keywords)
-            ? res.keywords
-            : ["容积率 FAR ≤ 2.8", "建筑密度 ≤ 35%", "紫线历史修缮", "绿视率 GVI ≥ 25%"],
-          source: pickedPath || "规划文本输入",
-        });
-      } catch (_err) {
-        setMarkitdownResult({
-          markdown:
-            `### 结构化语义萃取摘要\n\n` +
-            `- **刚性管控指标**：核心更新单元容积率 ` +
-            "`2.2 - 2.8`" +
-            `，建筑密度 ` +
-            "`≤ 35%`" +
-            `，绿视率 ` +
-            "`≥ 25%`" +
-            `\n- **风貌保护要求**：历史建筑严格执行紫线原址修缮与活化利用。\n\n` +
-            `> 原文段落：${markitdownInputText}`,
-          keywords: [
-            "容积率 2.2-2.8",
-            "建筑密度 ≤ 35%",
-            "历史建筑紫线保护",
-            "慢行街区绿视率 ≥ 25%",
-          ],
-          source: pickedPath || "本地语义引擎",
-        });
-      } finally {
-        setRunningMarkitdown(false);
-      }
-    },
-    [activeProjectId, markitdownInputText]
-  );
-
-  // Streetview Sampling Points list (with fallback Point_1..Point_10)
   const effectiveSvPoints: StreetviewPointItem[] = useMemo(() => {
     if (streetviewPoints.length > 0) return streetviewPoints;
     return [];
@@ -1088,7 +1030,8 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
   }, [effectiveSvPoints, selectedSvPointId]);
 
   const streetviewDirections = useMemo(() => {
-    const pid = activeSvPoint?.id || activeSvPoint?.point_id || "Point_1";
+    const pid = String(activeSvPoint?.point_id ?? activeSvPoint?.id ?? "");
+    if (!pid || /[\\/]/.test(pid) || pid.includes("..")) return [];
     const dirs: Array<{ code: "N" | "E" | "S" | "W"; label: string }> = [
       { code: "N", label: "北向街景 (North · 0°)" },
       { code: "E", label: "东向街景 (East · 90°)" },
@@ -1096,18 +1039,18 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
       { code: "W", label: "西向街景 (West · 270°)" },
     ];
     return dirs.map((d) => {
-      const customPath =
-        activeSvPoint?.directions?.[d.code] || activeSvPoint?.images?.[d.code];
-      const url = customPath
-        ? buildApiUrl(customPath, true)
-        : buildApiUrl(
-            `/api/v1/assets/streetview/image/${encodeURIComponent(pid)}/${d.code}`,
-            true
-          );
-      return {
-        ...d,
-        url,
-      };
+      // Only build the authenticated local route for this point. Current
+      // directions contain filenames; legacy responses may expose aliases.
+      const images = activeSvPoint?.images;
+      const raw = activeSvPoint?.image_urls?.[d.code] ?? activeSvPoint?.directions?.[d.code] ??
+        (!Array.isArray(images) ? images?.[d.code] : undefined) ?? d.code;
+      const base = "/api/v1/assets/streetview/image/";
+      const prefix = base + pid + "/";
+      const name = typeof raw === "string" ? (raw.startsWith(prefix) ? raw.slice(prefix.length) : raw) : "";
+      const local = name && !/[\\/:?#]/.test(name) && !name.includes("..") &&
+        (name === d.code || /\.(jpe?g|png)$/i.test(name));
+      const url = local ? buildApiUrl(base + encodeURIComponent(pid) + "/" + encodeURIComponent(name), true) : "";
+      return { ...d, url };
     });
   }, [activeSvPoint]);
 
@@ -1130,7 +1073,12 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
     }
   }, [loadAssetsCatalogAndStreetview]);
 
-  return { sourceCrs, setSourceCrs, mpiNotice, setActiveSubTab, handleFilesSelected, setDragActive, setDiagInnerTab, activePlot, ingestLayerType, setIngestLayerType, ingestStatusMsg, ingesting, dragActive, osmQuery, setOsmQuery, fileInputRef, handlePickNativeLocalFile, handlePickerFiles, handleOsmIngest, handleRestoreDefault, assetCatalog, additionalLayers, catalogError, loadingCatalog, qualityReports, qualitySummary, runningQuality, loadAssetsCatalogAndStreetview, handleRunQualityCheck, readyCategoryCount, setSettingsOpen, markitdownInputText, setMarkitdownInputText, markitdownResult, runningMarkitdown, streetviewPoints, selectedSvPointId, setSelectedSvPointId, baiduAkInput, setBaiduAkInput, svHasBaiduAk, svDirPath, svFetchLon, setSvFetchLon, svFetchLat, setSvFetchLat, svFetching, setSvFetching, svFeedback, setSvFeedback, svErrorNeedsKey, setSvErrorNeedsKey, handleRunMarkitdown, effectiveSvPoints, activeSvPoint, streetviewDirections, handleMountLocalStreetviewFolder, fusedPlots, lockedTargetPlot, storeLoading, setSelectedPlotId, lockTargetPlot, ahpWeights, setAhpWeights, setPlotOverrides, computingMpi, radarContainerRef, activeOverride, rankedPlots, handleLockAndGoWb2, spatialSyntaxSummary, diagInnerTab, runningSyntax, syntaxToast, syntaxError, syntaxScopeMode, setSyntaxScopeMode, syntaxBufferM, setSyntaxBufferM, syntaxIncludeOsm, setSyntaxIncludeOsm, syntaxIncludeFootpaths, setSyntaxIncludeFootpaths, osmContextMeta, mapDrawMode, setMapDrawMode, syntaxScopePolygon, setSyntaxScopePolygon, aiReportText, aiReportStreaming, setAiReportStreaming, aiReportNeedsKeyHint, copiedReport, setCopiedReport, aiReportAbortRef, activeResourceType, resourceTexts, resourceStreaming, handleRunSpatialSyntax, handleStreamAiReport, handleStreamResourceAnalysis };
+  return { sourceCrs, setSourceCrs, mpiNotice, setActiveSubTab, handleFilesSelected, setDragActive, setDiagInnerTab, activePlot, ingestLayerType, setIngestLayerType, ingestStatusMsg, ingesting, dragActive, fileInputRef, handlePickNativeLocalFile, handlePickerFiles, handleRestoreDefault, assetCatalog, additionalLayers, catalogError, loadingCatalog, qualityReports, qualitySummary, runningQuality, loadAssetsCatalogAndStreetview, handleRunQualityCheck, readyCategoryCount, setSettingsOpen, documentTool, setDocumentTool, markitdownError,
+    markitdownInputText, setMarkitdownInputText: (value: string) => {
+      setMarkitdownInputText(value);
+      setMarkitdownError("");
+      setMarkitdownResult(null);
+    }, markitdownResult, runningMarkitdown, streetviewPoints, selectedSvPointId, setSelectedSvPointId, baiduAkInput, setBaiduAkInput, svHasBaiduAk, svDirPath, svFetchLon, setSvFetchLon, svFetchLat, setSvFetchLat, svFetching, setSvFetching, svFeedback, setSvFeedback, svErrorNeedsKey, setSvErrorNeedsKey, handleRunMarkitdown, effectiveSvPoints, activeSvPoint, streetviewDirections, handleMountLocalStreetviewFolder, fusedPlots, lockedTargetPlot, storeLoading, setSelectedPlotId, lockTargetPlot, ahpWeights, setAhpWeights, setPlotOverrides, computingMpi, radarContainerRef, activeOverride, rankedPlots, handleDesignPlot, settingDesign, designError, spatialSyntaxSummary, diagInnerTab, runningSyntax, syntaxToast, syntaxError, syntaxScopeMode, setSyntaxScopeMode, syntaxBufferM, setSyntaxBufferM, syntaxIncludeOsm, setSyntaxIncludeOsm, syntaxIncludeFootpaths, setSyntaxIncludeFootpaths, osmContextMeta, mapDrawMode, setMapDrawMode, syntaxScopePolygon, setSyntaxScopePolygon, aiReportText, aiReportStreaming, setAiReportStreaming, aiReportNeedsKeyHint, copiedReport, setCopiedReport, aiReportAbortRef, activeResourceType, resourceTexts, resourceStreaming, handleRunSpatialSyntax, handleStreamAiReport, handleStreamResourceAnalysis };
 }
 
 export type SurveyWorkspaceModel = ReturnType<typeof useSurveyWorkspace>;

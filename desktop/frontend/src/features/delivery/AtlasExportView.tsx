@@ -52,6 +52,10 @@ const DEFAULT_DRAWINGS: DrawingCatalogItem[] = [
   { code: "dr_051", name: "道路交通系统规划图（专项）", category: "整体概念设计", scale: "1 : 1,500" },
 ];
 
+function receiptCode(file: Artifact) {
+  return file.filename.match(/^(?:A3_)?(DR[-_]\d+)_/i)?.[1]?.replace("-", "_").toLowerCase();
+}
+
 function attachDrawing(row: DrawingCatalogItem, file: Artifact): DrawingCatalogItem {
   const url = buildApiUrl(file.download_url, true);
   return { ...row, imageUrl: file.kind === "drawing" ? url : undefined,
@@ -68,8 +72,9 @@ function layerSummary(file: Artifact): DxfLayerSummary[] {
 }
 
 
-export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTargetPlot, guidelineArtifact, handleOpenDeliverableDir }: {
+export function AtlasExportView({ active, openTask, inspectorTarget: drawer, targetPlot, lockedTargetPlot, guidelineArtifact, handleOpenDeliverableDir }: {
   active: boolean;
+  openTask?: (tab: "guideline" | "phasing" | "hearing") => void;
   inspectorTarget?: HTMLElement | null;
   targetPlot: FusedPlot;
   lockedTargetPlot: FusedPlot | null;
@@ -81,6 +86,11 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
   const refreshJobs = useStudioStore((store) => store.refreshJobs);
   const settingsOpen = useStudioStore((store) => store.settingsOpen);
   const activeProjectId = useStudioStore((store) => store.activeProjectId);
+  const inspectorTarget = useStudioStore(store => store.inspectorOpen) ? drawer : null;
+  const boundary = useStudioStore(store => store.boundaryGeojson);
+  const viewport = useStudioStore(store => store.projectViewport);
+  const loading = useStudioStore(store => store.loading);
+  const demo = activeProjectId === "changchun_default";
   const [a3SourcePath, setA3SourcePath] = useState("");
   const navigateToStage = useStudioStore((store) => store.navigateToStage);
   const { trackStream, releaseStream } = useActiveStreams();
@@ -96,9 +106,10 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
     });
 
   useEffect(() => {
+    let current = true;
     apiGet<SystemSettingsPayload>("/api/v1/system/settings")
       .then((res) => {
-        if (res && typeof res === "object") {
+        if (current && res && typeof res === "object") {
           setStudentTitleBlock({
             studentName: String(res.student_name || "").trim(),
             studentId: String(res.student_id || "").trim(),
@@ -111,6 +122,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
         }
       })
       .catch(() => {});
+    return () => { current = false; };
   }, [activeProjectId, settingsOpen]);
 
   const isTitleBlockPersonalized = useMemo(() => {
@@ -125,7 +137,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
   const [drawings, setDrawings] =
     useState<DrawingCatalogItem[]>(DEFAULT_DRAWINGS);
   const [selectedDrawingCode, setSelectedDrawingCode] =
-    useState<string>("dr_051");
+    useState<string>("dr_005");
   const [renderingSingleDrawing, setRenderingSingleDrawing] = useState(false);
   const [composingA3, setComposingA3] = useState(false);
   const [a3ZoomPct, setA3ZoomPct] = useState<number>(100);
@@ -138,7 +150,6 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
     useState<DeliverableCompletionNotice | null>(null);
   const [exportingDxf, setExportingDxf] = useState(false);
   const [dxfOutputPath, setDxfOutputPath] = useState("");
-  const [dxfDownloadUrl, setDxfDownloadUrl] = useState<string>();
   const [dxfSizeBytes, setDxfSizeBytes] = useState(0);
   const [dxfLayers, setDxfLayers] = useState<DxfLayerSummary[]>([]);
 
@@ -153,7 +164,6 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
     null
   );
   const [reportDocxPath, setReportDocxPath] = useState("");
-  const [reportDownloadUrl, setReportDownloadUrl] = useState<string>();
   const [reportSizeBytes, setReportSizeBytes] = useState(0);
   const initialLog = activeProjectId === "changchun_default"
     ? "示范工程：单独编译说明书会请求在线模型，可能产生费用。批量导出不含该项。"
@@ -163,15 +173,17 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
   const owner = useDeliveryOwner(activeProjectId, targetPlot.plot_id);
   const runRef = useRef<symbol | null>(null);
   const revision = useRef(0);
+  const selection = useRef(0);
+  const [recent, setRecent] = useState<Artifact[]>([]);
   const showFile = useCallback((file: Artifact) => {
+    setRecent(prev => [file, ...prev.filter(item => item.kind !== file.kind)]
+      .sort((a,b) => b.created_at - a.created_at));
     if (file.kind === "dxf") {
       setDxfOutputPath(file.output_path);
-      setDxfDownloadUrl(file.download_url);
       setDxfSizeBytes(file.size_bytes);
       setDxfLayers(layerSummary(file));
     } else if (file.kind === "report") {
       setReportDocxPath(file.output_path);
-      setReportDownloadUrl(file.download_url);
       setReportSizeBytes(file.size_bytes);
     } else if (file.kind === "guideline") {
       setGuidelineDocxPath(file.output_path);
@@ -184,15 +196,15 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
     let current = true;
     const at = ++revision.current;
     runRef.current = null;
+    ++selection.current;
+    setRecent([]);
     setDrawings(DEFAULT_DRAWINGS);
-    setSelectedDrawingCode("dr_051");
+    setSelectedDrawingCode("dr_005");
     setA3SourcePath("");
     setDxfOutputPath("");
     setDxfSizeBytes(0);
-    setDxfDownloadUrl(undefined);
     setDxfLayers([]);
     setReportDocxPath("");
-    setReportDownloadUrl(undefined);
     setReportSizeBytes(0);
     setReportLogs([initialLog]);
     setActiveReportJobId(null);
@@ -225,7 +237,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
         for (const file of visible) {
           showFile(file);
           if (file.kind !== "drawing" && file.kind !== "a3") continue;
-          const key = file.filename.match(/^(?:A3_)?(DR[-_]\d+)_/i)?.[1]?.replace("-", "_").toLowerCase();
+          const key = receiptCode(file);
           const row = key && rows.get(key);
           if (row && !row.outputPath) rows.set(row.code, attachDrawing(row, file));
         }
@@ -317,13 +329,63 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
     );
   }, [drawings, selectedDrawingCode]);
 
+  const ready = owner.current() && !loading;
+  const baseMap = ["dr_004", "dr_005"].includes(currentDrawing.code);
+  const noBoundary = !demo && viewport?.project_id === activeProjectId &&
+    boundary?.type === "FeatureCollection" && boundary.features?.length === 0;
+  const renderable = demo || (baseMap && !noBoundary && !a3SourcePath);
+  const canCompose = !!a3SourcePath || (demo ? currentDrawing.code === "dr_005" : baseMap && !noBoundary);
+  const source = a3SourcePath ? "已选底图：" + a3SourcePath.split(/[\\/]/).pop()
+    : demo ? canCompose ? "示范工程研究范围图" : "请先渲染所选示范单图"
+    : !baseMap ? "需选择本机成图，红线不能代替专题内容"
+    : noBoundary ? "请先导入红线，或选择已有底图" : "工程红线示意，生成时校验";
+  const scaleLabel = !a3SourcePath ? "示意图" : currentDrawing.scale;
+  let draft: string | undefined;
+  let issue = "";
+  try { draft = guidelineBody(guidelineArtifact, false); }
+  catch (err: any) { issue = err.message; }
+  const draftLabel = issue || (!draft ? "暂无导则，批量导出需要草稿" :
+    guidelineArtifact.draftChoice === "full" || !guidelineArtifact.chapters.some(c => c.content.trim())
+      ? "全文原稿" : "已填写章节");
+
+  // Re-check the file itself. The ledger is not proof that the latest edits were exported.
+  const locate = async (path?: string) => {
+    const file = recent.find(item => item.output_path === path);
+    if (!file || !owner.current() || runRef.current) return;
+    const at = revision.current;
+    const valid = () => owner.current() && at === revision.current;
+    try {
+      const {items} = await readArtifacts(activeProjectId);
+      if (!valid()) return;
+      const match = items.find(item => item.target_plot_id === (owner.scope.target_plot_id ?? null)
+        && item.kind === file.kind && item.filename === file.filename && item.sha256 === file.sha256
+        && item.size_bytes === file.size_bytes);
+      if (match) {
+        await handleOpenDeliverableDir(match.output_path, match.download_url);
+        return;
+      }
+    } catch { /* No stale open when history could not be verified. */ }
+    if (!valid()) return;
+    setRecent(prev => prev.filter(item => item.output_path !== path));
+    setCompletionNotice(null);
+    setHistoryHint("未能核实文件，请到项目概览重新核对。");
+    if (file.kind === "dxf") { setDxfOutputPath(""); setDxfSizeBytes(0); setDxfLayers([]); }
+    if (file.kind === "report") { setReportDocxPath(""); setReportSizeBytes(0); setReportLogs([initialLog]); }
+    if (file.kind === "drawing" || file.kind === "a3") {
+      setA3SourcePath(prev => prev === path ? "" : prev);
+      setDrawings(prev => prev.map(row => row.outputPath === path
+        ? { ...row, imageUrl: undefined, a3Url: undefined, outputPath: undefined, sizeBytes: undefined } : row));
+    }
+  };
+
   // Only an explicitly submitted job can control this project's delivery UI.
   const activeReportJob = jobs.find(j => (j.id || j.job_id) === activeReportJobId &&
     (j.status === "running" || j.status === "queued"));
 
   const submit = async (action: ArtifactKind | "batch") => {
-    if (runRef.current || !owner.current()) return;
-    const demo = activeProjectId === "changchun_default";
+    if (runRef.current || !owner.current() || !ready ||
+        (action === "drawing" && !renderable) || ((action === "a3" || action === "batch") && !canCompose)) return;
+    ++selection.current;
     if (action === "report" && demo && !window.confirm(
       "示范工程编译会调用在线模型，可能产生费用，且不包含本页未保存的导则修改。继续吗？"
     )) return;
@@ -347,7 +409,8 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
         : action === "report" && !demo ? guidelineBody(guidelineArtifact, false) : undefined;
       const drawing = { ...scope, drawing_type: currentDrawing.code, code: currentDrawing.code, title: currentDrawing.name };
       const a3 = { ...drawing, image_path: a3SourcePath || undefined, chapter: currentDrawing.category,
-        scale_text: currentDrawing.scale.replace(/\s+/g, ""), author: studentTitleBlock.studentName || undefined,
+        summary: demo ? "示范工程图纸，仅供教学演示，请复核图件来源、指标与比例。" : undefined,
+        scale_text: scaleLabel.replace(/\s+/g, ""), author: studentTitleBlock.studentName || undefined,
         author_id: studentTitleBlock.studentId || undefined, organization: studentTitleBlock.studentSchool || undefined };
       const report = { ...scope, mode: reportMode === "full_161" ? "full" : "light",
         guideline_draft: draft, author_name: a3.author, author_id: a3.author_id, organization: a3.organization };
@@ -376,6 +439,9 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
           response = outcome.result;
         }
         const file = checkedArtifact(response, activeProjectId, kind, scope.target_plot_id ?? "");
+        if ((kind === "a3" || kind === "drawing") && receiptCode(file) !== drawing.code)
+          throw new Error("回执图号与所选图纸不符。");
+        if (demo && kind === "drawing") setA3SourcePath(file.output_path);
         completed.push(file);
         showFile(file);
         if (kind === "a3" || kind === "drawing") {
@@ -464,31 +530,26 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
     compilingPackage ||
     Boolean(activeReportJob);
 
-  const reportProgressPct = useMemo(() => {
-    if (packageStepProgress) return packageStepProgress.pct;
-    if (activeReportJob && typeof activeReportJob.progress === "number") {
-      return Math.max(8, Math.min(100, activeReportJob.progress));
-    }
-    if (compilingReport) return 38;
-    return 100;
-  }, [packageStepProgress, activeReportJob, compilingReport]);
+  const reportProgressPct = packageStepProgress?.pct ??
+    (typeof activeReportJob?.progress === "number" && Number.isFinite(activeReportJob.progress)
+      ? Math.max(0, Math.min(100, activeReportJob.progress)) : null);
   const packageActions = (
     <div className="flex flex-wrap items-center gap-2">
       <AppleButton
         variant="secondary"
         size="sm"
           disabled={!completionNotice?.targetPath && !reportDocxPath && !dxfOutputPath && !currentDrawing.outputPath}
-          onClick={() => handleOpenDeliverableDir(completionNotice?.targetPath || reportDocxPath || dxfOutputPath || currentDrawing.outputPath || "")}
+          onClick={() => locate(completionNotice?.targetPath || reportDocxPath || dxfOutputPath || currentDrawing.outputPath || "")}
       >
         <FolderOpen className="h-3.5 w-3.5" />
         <span>打开目录</span>
       </AppleButton>
 
       <AppleButton
-        variant="prominent"
+        variant="secondary"
         size="sm"
         onClick={handleCompileFullPackage}
-        disabled={isAnyDeliverableBusy}
+        disabled={isAnyDeliverableBusy || !ready || !canCompose || !draft}
       >
         {compilingPackage ? (
           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -506,7 +567,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
         variant="secondary"
         size="sm"
         onClick={handleRenderSingleDrawing}
-          disabled={isAnyDeliverableBusy}
+          disabled={isAnyDeliverableBusy || !ready || !renderable}
       >
         {renderingSingleDrawing ? (
           <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
@@ -517,10 +578,10 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
       </AppleButton>
 
       <AppleButton
-        variant="tinted"
+        variant="prominent"
         size="sm"
         onClick={handleComposeA3Sheet}
-          disabled={isAnyDeliverableBusy}
+          disabled={isAnyDeliverableBusy || !ready || !canCompose}
       >
         {composingA3 ? (
           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -532,8 +593,10 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
 
       {activeProjectId !== "changchun_default" && (
           <AppleButton variant="secondary" size="sm" disabled={isAnyDeliverableBusy} onClick={async () => {
+            const ticket = ++selection.current;
             const [file] = await pickLocalFile({ filters: [{ name: "图纸", extensions: ["png", "jpg", "jpeg"] }] });
-            if (file && owner.current()) {
+            if (file && ticket === selection.current && owner.current() && !runRef.current) {
+              setCompletionNotice(null);
               setA3SourcePath(file);
               setDrawings(prev => prev.map(d => d.code === currentDrawing.code ? { ...d, a3Url: undefined, imageUrl: undefined, outputPath: undefined, sizeBytes: undefined } : d));
             }
@@ -552,7 +615,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
         variant="secondary"
         size="sm"
           disabled={!currentDrawing.outputPath}
-          onClick={() => handleOpenDeliverableDir(currentDrawing.outputPath || "")}
+          onClick={() => locate(currentDrawing.outputPath || "")}
       >
         <FolderOpen className="h-3.5 w-3.5" />
         <span>打开目录</span>
@@ -565,7 +628,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
       variant="tinted"
       size="sm"
       onClick={handleExportDxf}
-          disabled={isAnyDeliverableBusy}
+          disabled={isAnyDeliverableBusy || !ready}
     >
       {exportingDxf ? (
         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -581,7 +644,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
       variant="tinted"
       size="sm"
       onClick={handleCompileWordReport}
-          disabled={isAnyDeliverableBusy}
+          disabled={isAnyDeliverableBusy || !ready || (!demo && !!issue)}
     >
       {compilingReport ? (
         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -596,14 +659,11 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
   return (
     <>
       <DeliveryInspector target={inspectorTarget} title="成果导出">
-        {packageActions}
-        <div className="h-px bg-[var(--separator)]" />
         {drawingActions}
         <div className="h-px bg-[var(--separator)]" />
-        <div className="flex flex-wrap gap-2">
-          {dxfAction}
-          {reportAction}
-        </div>
+        <div className="flex flex-wrap gap-2">{dxfAction}{reportAction}</div>
+        <div className="h-px bg-[var(--separator)]" />
+        {packageActions}
       </DeliveryInspector>
 
       <div className="grid grid-cols-1 items-center gap-3 lg:grid-cols-12">
@@ -616,7 +676,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
                 <span className="shrink-0 whitespace-nowrap text-[11px] text-[var(--label-secondary)]">
-                  目标地块
+                  回执范围
                 </span>
                 <span className="truncate text-[12.5px] font-semibold text-[var(--label-primary)]">
                   {targetPlot.name}
@@ -631,11 +691,12 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                     <span>·</span>
                   </>
                 )}
-                <span>
+                {lockedTargetPlot ? <><span>
                   {Number.isFinite(targetPlot.area_m2) ? (targetPlot.area_m2 / 10000).toFixed(2) + " ha" : "面积待核实"}
                 </span>
                 <span>·</span>
                 <span>FAR {Number.isFinite(targetPlot.far) ? targetPlot.far.toFixed(2) : "待核实"}</span>
+                </> : <span>当前工程：{activeProjectId}</span>}
               </div>
             </div>
           </div>
@@ -657,7 +718,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
               size="sm"
               onClick={() => navigateToStage("05")}
             >
-              <span>切换地块</span>
+              <span>指定地块</span>
             </AppleButton>
           )}
         </div>
@@ -689,7 +750,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
               {isTitleBlockPersonalized ? (
                 <>
                   <div className="truncate text-[12.5px] font-semibold text-[var(--label-primary)]">
-                    图签署名：{studentTitleBlock.studentName || "规划学子"}
+                    图签署名：{studentTitleBlock.studentName || "未填写姓名"}
                     {studentTitleBlock.studentId
                       ? ` (${studentTitleBlock.studentId})`
                       : ""}
@@ -698,7 +759,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                       : ""}
                   </div>
                   <div className="truncate text-[11px] text-[var(--label-secondary)]">
-                    将自动印制到 A3 图框与说明书封面。
+                    生成前请核对署名，缺项使用默认图签。
                   </div>
                 </>
               ) : (
@@ -707,7 +768,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                     图签尚未署名（当前默认「规划设计组」）
                   </div>
                   <div className="truncate text-[11px] text-[var(--label-secondary)]">
-                    可补充姓名、学号与院校，导出时自动写入封面和图框。
+                    可在设置中补充姓名、学号与院校。
                   </div>
                 </>
               )}
@@ -730,25 +791,43 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
         <section className="apple-surface-group space-y-3 p-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-3">
-              <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--label-primary)]">
-                本地文件交付
-              </h2>
-              <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--label-secondary)] ud-tabular">
-                <span className="apple-badge-neutral">
-              当前图纸 {formatBytesTabular(currentDrawing.sizeBytes)}
-                </span>
-                <span className="apple-badge-neutral">
-                  DXF {formatBytesTabular(dxfSizeBytes)}
-                </span>
-                <span className="apple-badge-neutral">
-                  说明书 {formatBytesTabular(reportSizeBytes)}
-                </span>
-              </div>
+              <h2 className="text-[15px] font-semibold">出图与交付</h2>
+              <span className="text-xs text-[var(--label-secondary)]">本地导出 · 不自动调用模型</span>
             </div>
-            {!inspectorTarget && packageActions}
-          <p className="text-xs text-[var(--label-secondary)]" role="status">
-            {historyHint} 批量导出当前 A3、DXF、导则{activeProjectId === "changchun_default" ? "，示范工程不含联网报告" : "和说明书"}，分别保存，不生成压缩包。
+            {!inspectorTarget && drawingActions}
+          </div>
+          <div aria-label="交付检查清单" className="grid gap-3 text-xs leading-5 lg:grid-cols-2">
+            <div className="apple-inset-group p-3">
+              <strong>汇报作业 · 单张 A3</strong>
+              <p>{currentDrawing.code.toUpperCase()} · {currentDrawing.name} · {source}</p>
+              <p>预览 PNG · 2240 × 1584，约 135 ppi，非 300 ppi 印刷稿。打印前复核比例。</p>
+            </div>
+            <div className="apple-inset-group p-3">
+              <button type="button" className="font-semibold text-[var(--accent)]"
+                onClick={() => document.getElementById("delivery-technical")?.focus()}>工程交付 · DXF + DOCX ↓</button>
+              <p>DXF：{dxfLayers.length ? "已回读图层，请复核坐标" : "导出时核对矢量图层"}</p>
+              <p>导则：{draftLabel}。{demo ? "单独编译说明书可能计费。" : "说明书在汇编时核对阶段文本。"}</p>
+            </div>
+          </div>
+          {!ready && <p role="alert" className="text-xs">工程或设计地块待核验，请检查后再导出。</p>}
+          {openTask && <div className="flex flex-wrap gap-3 text-xs text-[var(--accent)]">
+            <button type="button" onClick={() => openTask?.("guideline")}>导则 · 可编辑草稿与依据</button>
+            <span className="text-[var(--label-secondary)]">可选工具</span>
+            <button type="button" onClick={() => openTask?.("phasing")}>分期计划</button>
+            <button type="button" onClick={() => openTask?.("hearing")}>模拟听证</button>
+          </div>}
+          <p role="status" className="text-xs text-[var(--label-secondary)]">
+            {historyHint} 批量分别保存 A3、DXF、导则{demo ? "，不含联网报告" : "和说明书"}，不生成压缩包。
           </p>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {!inspectorTarget && packageActions}
+            {recent.length > 0 && <span>最近回执 · 复核并定位</span>}
+            {recent.slice(0,3).map(file => (
+              <button key={file.kind} type="button" className="apple-badge-neutral max-w-full truncate"
+                disabled={isAnyDeliverableBusy || !ready} onClick={() => locate(file.output_path)}>
+                {deliveryLabels[file.kind]} · {file.filename} · {formatBytesTabular(file.size_bytes)}
+              </button>
+            ))}
           </div>
 
           {/* Progress Bar During Compilation */}
@@ -775,24 +854,14 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                   </span>
                 </div>
                 <span className="font-mono font-semibold text-[var(--accent)] ud-tabular">
-                  {packageStepProgress
-                    ? `${packageStepProgress.pct}%`
-                    : activeReportJob
-                      ? `${reportProgressPct}%`
-                      : "处理中"}
+                  {reportProgressPct === null ? "处理中" : `${reportProgressPct}%`}
                 </span>
               </div>
               <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--accent-tint)]">
                 <div
                   className="ud-shimmer h-full rounded-full !bg-[var(--accent)] transition-all duration-300"
                   style={{
-                    width: `${
-                      packageStepProgress
-                        ? packageStepProgress.pct
-                        : activeReportJob
-                          ? reportProgressPct
-                          : 68
-                    }%`,
+                    width: reportProgressPct === null ? "100%" : `${reportProgressPct}%`,
                   }}
                 />
               </div>
@@ -878,12 +947,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                     <AppleButton
                       variant="secondary"
                       size="sm"
-                      onClick={() =>
-                        handleOpenDeliverableDir(
-                          completionNotice.targetPath!,
-                          completionNotice.downloadUrl
-                        )
-                      }
+                      onClick={() => locate(completionNotice.targetPath)}
                     >
                       <FolderOpen className="h-3.5 w-3.5" />
                       <span>打开目录</span>
@@ -910,10 +974,9 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                 A3 工程图册与单图渲染
               </h2>
               <p className="mt-0.5 text-[12px] text-[var(--label-secondary)]">
-                  A3 预览 PNG 为 2240 × 1584 像素，约 135 ppi。图签比例为标注文字，打印前请核对底图、署名和实际比例。
+                  图签比例仅为标注文字，不代表已校准。更换底图后请重新拼装。
               </p>
             </div>
-            {!inspectorTarget && drawingActions}
           </header>
 
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
@@ -929,7 +992,11 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                       disabled={isAnyDeliverableBusy}
                     onClick={() => {
                       setSelectedDrawingCode(item.code);
-                        if (item.code !== selectedDrawingCode) setA3SourcePath("");
+                      if (item.code !== selectedDrawingCode) {
+                        ++selection.current;
+                        setA3SourcePath("");
+                        setCompletionNotice(null);
+                      }
                       setA3Pan({ x: 0, y: 0 });
                     }}
                     className={`w-full p-3 text-left transition-colors ${
@@ -951,12 +1018,12 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                               color: "var(--status-ok)",
                             }}
                           >
-                            已出图
+                            历史文件
                           </span>
                         )}
                       </div>
                       <span className="text-[10.5px] text-[var(--label-tertiary)] ud-tabular">
-                        {item.scale} ·{" "}
+                        {item.code === selectedDrawingCode ? scaleLabel : "图签待核对"} ·{" "}
                         {formatBytesTabular(item.sizeBytes)}
                       </span>
                     </div>
@@ -980,7 +1047,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                     {currentDrawing.code.toUpperCase()} · {currentDrawing.name}
                   </span>
                   <span className="apple-badge-neutral shrink-0 font-mono ud-tabular">
-                  图签标注 · {currentDrawing.scale}
+                  图签标注 · {scaleLabel}
                   </span>
                 </div>
 
@@ -1083,7 +1150,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
           </section>
 
         {/* PANEL B & PANEL C Side-by-Side */}
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        <div id="delivery-technical" tabIndex={-1} aria-label="工程文件与核对" className="grid grid-cols-1 gap-4 lg:grid-cols-12">
           {/* PANEL B (6 cols): AutoCAD 2000 Metric DXF Export */}
           <section className="apple-surface-group flex flex-col justify-between space-y-3.5 p-4 lg:col-span-6">
             <div className="space-y-3">
@@ -1165,7 +1232,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                 size="sm"
                   disabled={!dxfOutputPath}
                 onClick={() =>
-                  handleOpenDeliverableDir(dxfOutputPath, dxfDownloadUrl)
+                  locate(dxfOutputPath)
                 }
               >
                 <FolderOpen className="h-3.5 w-3.5" />
@@ -1279,7 +1346,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                 size="sm"
                   disabled={!reportDocxPath}
                 onClick={() =>
-                  handleOpenDeliverableDir(reportDocxPath, reportDownloadUrl)
+                  locate(reportDocxPath)
                 }
               >
                 <FolderOpen className="h-3.5 w-3.5" />

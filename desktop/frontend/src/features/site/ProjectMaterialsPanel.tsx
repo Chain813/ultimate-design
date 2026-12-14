@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { apiGet, apiUpload } from "../../services/apiClient";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { apiGet, apiPost, apiUpload } from "../../services/apiClient";
 import { useStudioStore } from "../../store/useStudioStore";
 
 const URL = "/api/v1/project-materials";
@@ -17,7 +17,36 @@ type Material = {
 };
 type Block = { number: number; text: string; heading: boolean };
 type Preview = { project_id: string; item: Material; blocks: Block[] };
-type Phase = "loading" | "ready" | "uploading" | "previewing" | "error";
+type Phase = "loading" | "ready" | "uploading" | "previewing" | "searching" | "error";
+
+type Hit = { material_id: string; sha256: string; number: number; start: number; end: number; text: string };
+type Matches = { project_id: string; more: boolean; hits: Hit[] };
+const fold = (value: string) => value.replace(/[A-Z]/g, c => c.toLowerCase());
+const hitKey = (hit: Hit) => "source-" + hit.material_id + "-" + hit.number + "-" + hit.start;
+
+function validHit(hit: Hit, item: Material | undefined, query: string) {
+  return !!item && item.text_units > 0 && item.sha256 === hit.sha256
+    && Number.isSafeInteger(hit.number) && hit.number > 0 && hit.number <= item.processed_units
+    && Number.isSafeInteger(hit.start) && hit.start >= 0 && hit.start % 192 === 0
+    && Number.isSafeInteger(hit.end) && hit.end > hit.start && hit.end <= item.character_count
+    && typeof hit.text === "string" && hit.text.length <= 512 && hit.end - hit.start <= 256
+    && Array.from(hit.text).length === hit.end - hit.start && fold(hit.text).includes(fold(query));
+}
+
+async function localSearch(projectId: string, query: string) {
+  // Keep the term out of URLs. A late result cannot run any callback after the deadline.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      apiPost<Matches>(URL + "/search", { project_id: projectId, query }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("本地检索超时。")), 10_000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function valid(item: Material) {
   return item && /^[0-9a-f]{32}$/.test(item.id) && /^[0-9a-f]{64}$/.test(item.sha256)
@@ -32,14 +61,14 @@ function valid(item: Material) {
     && (item.text_units > 0) === (item.parse_status === "parsed" || item.parse_status === "partial");
 }
 
-type DropNotice = { misplaced?: boolean; onDismiss?: () => void };
+type DropNotice = { misplaced?: boolean; onDismiss?: () => void; onTool?: (tool: "text" | "street") => void };
 
 export function ProjectMaterialsPanel(props: DropNotice = {}) {
   const projectId = useStudioStore(state => state.activeProjectId);
   return <Materials key={projectId} projectId={projectId} {...props} />;
 }
 
-function Materials({ projectId, misplaced, onDismiss }: { projectId: string } & DropNotice) {
+function Materials({ projectId, misplaced, onDismiss, onTool }: { projectId: string } & DropNotice) {
   const inspectorOpen = useStudioStore(state => state.inspectorOpen);
   const [items, setItems] = useState<Material[]>([]);
   const [phase, setPhase] = useState<Phase>("loading");
@@ -47,16 +76,28 @@ function Materials({ projectId, misplaced, onDismiss }: { projectId: string } & 
   const [collapsed, setCollapsed] = useState(false);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [position, setPosition] = useState(0);
+  const [query, setQuery] = useState("");
+  const [matches, setMatches] = useState<Matches | null>(null);
+  const [citation, setCitation] = useState<Hit | null>(null);
+  const marker = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (citation) {
+      marker.current?.focus({ preventScroll: true });
+      marker.current?.scrollIntoView({ block: "nearest" });
+    }
+  }, [citation]);
   const pending = useRef<symbol | null>(null);
   const picker = useRef<HTMLInputElement>(null);
 
   // Do not auto-retry a POST: even a lost receipt may represent a durable local save.
-  const request = useCallback(async (action: "loading" | "uploading" | "previewing", work: () => Promise<() => void>) => {
+  const request = useCallback(async (action: Exclude<Phase, "ready" | "error">, work: () => Promise<() => void>) => {
     if (!projectId || pending.current || projectId !== useStudioStore.getState().activeProjectId) return;
     const token = Symbol();
     pending.current = token;
     const current = () => pending.current === token && projectId === useStudioStore.getState().activeProjectId;
     setPhase(action);
+    if (action !== "previewing") setMatches(null);
+    setCitation(null);
     setPreview(null);
     setNotice("");
     try {
@@ -69,7 +110,9 @@ function Materials({ projectId, misplaced, onDismiss }: { projectId: string } & 
       if (current()) {
         setPhase("error");
         const reason = error instanceof Error ? error.message.slice(0, 140) : "资料服务不可用。";
-        setNotice(reason + " 请刷新列表核对后再操作。");
+        setMatches(null);
+        const message = action !== "searching" ? reason : reason.includes("超时") ? "本地检索超时。" : "无法核对本地检索结果。";
+        setNotice(message + " 请刷新列表核对后再操作。");
       }
     } finally {
       if (pending.current === token) pending.current = null;
@@ -113,8 +156,24 @@ function Materials({ projectId, misplaced, onDismiss }: { projectId: string } & 
     });
   }
 
-  function open(item: Material) {
-    if (preview?.item.id === item.id) return setPreview(null);
+  const canSearch = items.some(item => item.text_units > 0);
+  const term = query.trim();
+  const invalidTerm = Array.from(query).length > 64 || /\p{C}/u.test(query);
+  function search() {
+    if (phase !== "ready" || !canSearch || !term || invalidTerm) return;
+    void request("searching", async () => {
+      const data = await localSearch(projectId, term);
+      if (data?.project_id !== projectId || !Array.isArray(data.hits) || data.hits.length > 20
+          || typeof data.more !== "boolean" || (data.more && data.hits.length !== 20)
+          || !data.hits.every(hit => hit && validHit(hit, items.find(row => row.id === hit.material_id), term))
+          || new Set(data.hits.map(hitKey)).size !== data.hits.length)
+        throw new Error("本地检索结果与当前资料不匹配。");
+      return () => setMatches(data);
+    });
+  }
+
+  function open(item: Material, hit?: Hit) {
+    if (!hit && preview?.item.id === item.id) return setPreview(null);
     void request("previewing", async () => {
       const data = await apiGet<Preview>(URL + "/" + item.id, { project_id: projectId });
       if (data?.project_id !== projectId || !valid(data.item) || data.item.id !== item.id
@@ -122,12 +181,17 @@ function Materials({ projectId, misplaced, onDismiss }: { projectId: string } & 
           || !data.blocks.every((b, i) => typeof b.text === "string" && b.text.length && typeof b.heading === "boolean"
             && Number.isSafeInteger(b.number) && b.number > (data.blocks[i - 1]?.number ?? 0) && b.number <= item.processed_units))
         throw new Error("本地文本与当前资料不匹配。");
-      return () => { setPosition(0); setPreview(data); };
+      const index = hit ? data.blocks.findIndex(b => b.number === hit.number) : 0;
+      if (hit && (hit.material_id !== data.item.id || hit.sha256 !== data.item.sha256 || index < 0
+          || Array.from(data.blocks[index].text).slice(hit.start, hit.end).join("") !== hit.text))
+        throw new Error("无法核对片段的原始位置。");
+      return () => { setPosition(index); setPreview(data); setCitation(hit ?? null); };
     });
   }
 
   const busy = !projectId || phase !== "ready";
   const block = preview?.blocks[position];
+  const source = useMemo(() => block && citation ? Array.from(block.text) : null, [block, citation]);
   const button = "rounded-lg px-2 py-1.5 text-xs font-medium text-[var(--accent)] hover:bg-[var(--accent-tint)] focus-visible:outline-2 disabled:opacity-50";
   return <section data-testid="project-materials" aria-label="项目资料"
     className="pointer-events-auto absolute left-0 top-0 max-h-[calc(100%-4.5rem)] w-full max-w-lg overflow-y-auto rounded-2xl border border-[var(--sep-hairline)] bg-[var(--surface-paper)] p-4 text-xs text-[var(--label-primary)] shadow-lg"
@@ -140,8 +204,13 @@ function Materials({ projectId, misplaced, onDismiss }: { projectId: string } & 
     }}>
     <header className="flex flex-wrap items-center gap-2">
       <h2 className="mr-auto text-base font-semibold">项目资料</h2>
-      {!inspectorOpen && <button type="button" className={button} aria-label="打开快速萃取与街景"
-        onClick={() => useStudioStore.getState().setInspectorOpen(true)}>萃取与街景</button>}
+      {!inspectorOpen && (["text", "street"] as const).map(tool => (
+        <button key={tool} type="button" className={button}
+          aria-label={tool === "text" ? "打开文本提取" : "打开街景与照片"}
+          onClick={() => { onTool?.(tool); useStudioStore.getState().setInspectorOpen(true); }}>
+          {tool === "text" ? "提取文本" : "街景与照片"}
+        </button>
+      ))}
       <button type="button" className={button} disabled={!projectId || (busy && phase !== "error")}
         aria-label="刷新项目资料" onClick={() => void reload()}>刷新</button>
       <button type="button" className={button} aria-expanded={!collapsed}
@@ -170,9 +239,40 @@ function Materials({ projectId, misplaced, onDismiss }: { projectId: string } & 
           <p className="mt-1 leading-relaxed">每个工程最多 32 份、原件共 128 MiB。按内容去重，不覆盖原件。仅提取前 200 页 PDF、前 200 张幻灯片或前 2,000 个 Word 正文段落，每份最多 20 万字。不识别图片文字，不读取备注。右侧快速萃取与本资料列表分开。</p>
         </details>
       </div>
+      <form role="search" aria-label="检索项目资料" className="space-y-1.5" onSubmit={event => { event.preventDefault(); search(); }}>
+        <div className="flex flex-wrap items-center gap-2">
+          <input type="search" aria-label="本地检索关键词" placeholder="检索当前工程已提取的文字"
+            className="min-w-0 flex-1 rounded-lg border border-[var(--separator)] bg-[var(--surface-canvas)] px-2.5 py-2"
+            autoComplete="off" spellCheck={false} maxLength={128} disabled={busy || !canSearch}
+            value={query} onChange={event => { setQuery(event.currentTarget.value); setMatches(null); }} />
+          <button type="submit" className={button} disabled={busy || !canSearch || !term || invalidTerm}>本地检索</button>
+        </div>
+        <p className="text-[var(--label-secondary)]">
+          {invalidTerm ? "请输入 1–64 个可见字符。" : "按连续原文匹配，英文字母不分大小写。仅查本机，不发送给模型。"}
+        </p>
+      </form>
+      {matches && <div className="space-y-2">
+        <p role="status">{matches.more ? "仅显示前 20 个片段，请缩小检索范围。" : matches.hits.length
+          ? "找到 " + matches.hits.length + " 个片段，点击定位原文。" : "当前工程已提取的文字中没有匹配。"}</p>
+        <div className="max-h-56 space-y-1 overflow-y-auto">
+          {matches.hits.map(hit => {
+            const item = items.find(row => row.id === hit.material_id);
+            if (!item) return null;
+            const at = fold(hit.text).indexOf(fold(term));
+            return <button type="button" key={hitKey(hit)} data-testid={hitKey(hit)} disabled={busy}
+              onClick={() => open(item, hit)}
+              className="block w-full space-y-1 rounded-lg bg-[var(--surface-canvas)] p-2 text-left hover:bg-[var(--accent-tint)] focus-visible:outline-2">
+              <strong className="block break-all text-[var(--accent)]">
+                {item.name} · 第 {hit.number} {UNITS[item.kind]} · 第 {hit.start + 1}–{hit.end} 字 · {item.sha256.slice(0, 12)}
+              </strong>
+              <span className="block whitespace-pre-wrap break-words leading-relaxed">{hit.text.slice(0, at)}<mark>{hit.text.slice(at, at + term.length)}</mark>{hit.text.slice(at + term.length)}</span>
+            </button>;
+          })}
+        </div>
+      </div>}
       <p role={phase === "error" ? "alert" : "status"} className="break-words leading-relaxed empty:hidden">
         {!projectId ? "请先选择工程。" : phase === "loading" ? "正在读取项目资料…" : phase === "uploading" ? "正在提交原件并在本机解析，等待保存回执…"
-          : phase === "previewing" ? "正在读取本地文字…" : notice}
+          : phase === "previewing" ? "正在读取本地文字…" : phase === "searching" ? "正在本地检索…" : notice}
       </p>
       {!items.length && phase === "ready" && <p className="text-[var(--label-secondary)]">当前工程还没有保存资料。</p>}
       {items.map(item => <article key={item.id} className="space-y-1.5 border-t border-[var(--sep-hairline)] pt-3">
@@ -182,7 +282,7 @@ function Materials({ projectId, misplaced, onDismiss }: { projectId: string } & 
             aria-expanded={preview?.item.id === item.id} onClick={() => open(item)}>{preview?.item.id === item.id ? "关闭预览" : "查看文字"}</button>}
         </div>
         <div className="flex flex-wrap gap-2 font-medium">
-          <span>原件已保存</span><span>解析：{LABELS[item.parse_status]}</span><span>AI 未接入</span>
+          <span>原件已保存</span><span>解析：{LABELS[item.parse_status]}</span><span>{item.parse_status === "partial" ? "仅已提取部分可检索" : item.text_units > 0 ? "可本地检索" : "无可检索文字"}</span><span>AI 未接入</span>
         </div>
         <p className="leading-relaxed text-[var(--label-secondary)]">
           已检查 {item.processed_units}/{item.total_units} {UNITS[item.kind]} · {item.character_count.toLocaleString()} 字
@@ -197,11 +297,14 @@ function Materials({ projectId, misplaced, onDismiss }: { projectId: string } & 
           <div className="flex flex-wrap items-center gap-1">
             <strong className="mr-auto">第 {block.number} {UNITS[item.kind]}{block.heading && " · 标题"}</strong>
             <button type="button" className={button} aria-label="上一段文字" disabled={!position}
-              onClick={() => setPosition(position - 1)}>上一条</button>
+              onClick={() => { setCitation(null); setPosition(position - 1); }}>上一条</button>
             <button type="button" className={button} aria-label="下一段文字" disabled={position >= preview.blocks.length - 1}
-              onClick={() => setPosition(position + 1)}>下一条</button>
+              onClick={() => { setCitation(null); setPosition(position + 1); }}>下一条</button>
           </div>
-          <p key={block.number} className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words p-1 text-[13px] leading-relaxed">{block.text}</p>
+          <p key={block.number} className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words p-1 text-[13px] leading-relaxed">
+            {citation && source ? <>{source.slice(0, citation.start).join("")}<mark ref={marker} tabIndex={-1}
+              data-testid="material-source">{citation.text}</mark>{source.slice(citation.end).join("")}</> : block.text}
+          </p>
         </div>}
       </article>)}
     </div>

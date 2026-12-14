@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import inspect
 import logging
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Response
 
 from desktop.backend.deps import sse_response, verify_session_token
-from src.config.site import get_map_viewport, get_site_city, get_site_name
+from desktop.backend.project_layer_settings import LayerConflict, _active_dir
+from src.config.site import get_site_city, get_site_name
 from src.core.runtime_adapter import get_active_project_id
 from src.engines.context_adaptive_engine import infer_plot_diagnostics
 from src.engines.site_diagnostic_engine import metric
@@ -19,7 +19,7 @@ from src.engines.llm_engine import (
     is_llm_configured,
     is_llm_error_text,
 )
-from src.workflow.stage_data_bus import load_stage_output, save_stage_output
+from src.workflow.stage_data_bus import get_stage_bus, load_stage_output, save_stage_output
 from src.workflow.stage_keys import SK
 
 logger = logging.getLogger("ultimateDESIGN.backend.diagnosis")
@@ -32,29 +32,71 @@ router = APIRouter(
 
 
 def _build_radar_for_plot(plot: dict[str, Any]) -> dict[str, Any]:
-    """Compute normalized 5-axis radar chart data for a single fused plot."""
-    p_name = str(plot.get("name") or plot.get("地块名称") or "重点更新地块")
-    area_ha, poi_val, gvi_val, svf_val, syntax_val, far_val = (
-        metric(plot.get(k)) for k in ("area_ha", "poi_count", "gvi_mean", "svf_mean", "syntax_int_mean", "far")
-    )
-    if None in (area_ha, poi_val, gvi_val, svf_val, syntax_val, far_val):
+    """Display actual calculated components only; no fallback axis or minimum bar."""
+    radar = plot.get("radar")
+    if not isinstance(radar, dict) or not radar or not all(
+        isinstance(v, (int, float)) and metric(v) is not None and 0 <= v <= 100 for v in radar.values()
+    ):
         return {}
-    if svf_val > 1.0:
-        svf_val = svf_val / 100.0
+    return {"plot": plot.get("name"), "plot_id": plot["plot_id"], "categories": list(radar),
+            "values": [round(v / 100, 4) for v in radar.values()]}
 
-    categories = ["空间更新潜力", "POI 活力密度", "绿视率品质", "天空开敞度", "路网可达性"]
-    values = [
-        round(min(1.0, max(0.25, area_ha / 10.0 * 0.6 + min(1.0, far_val / 2.5) * 0.4)), 3),
-        round(min(1.0, max(0.20, poi_val / 35.0)), 3),
-        round(min(1.0, max(0.15, gvi_val / 35.0)), 3),
-        round(min(1.0, max(0.20, svf_val)), 3),
-        round(min(1.0, max(0.25, syntax_val if syntax_val <= 1.0 else syntax_val / 2.0)), 3),
-    ]
-    return {
-        "plot": p_name,
-        "categories": categories,
-        "values": values,
-    }
+
+def _scope(engine, project_id, stamp):
+    if _diagnosis_stamp(engine, project_id) != stamp:
+        raise HTTPException(409, "工程或数据已变化，请刷新。")
+    return {"project_id": project_id, "active_project_id": project_id,
+            "project_version": stamp[1], "diagnosis_stamp": f"{stamp[0]}:{stamp[1]}"}
+
+
+def _snapshot(engine, pid, stamp):
+    """Accept a saved ranking as one complete cohort, never mix by name or rescore on read."""
+    from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID
+
+    scope = _scope(engine, pid, stamp)
+    with engine._get_project_lock(pid):
+        plots = engine.get_diagnostic_plots(pid)
+        bus = get_stage_bus() if pid == DEFAULT_PROJECT_ID else engine.load_stage_bus_flat(pid)
+    by_id = {str(p["plot_id"]): p for p in plots}
+    saved = bus.get(f"05_{SK.MPI_RANKING}")
+    if not isinstance(saved, list) or len(saved) != len(plots):
+        saved = []
+    seen = set()
+    for i, score in enumerate(saved, 1):
+        key = str(score.get("plot_id")) if isinstance(score, dict) else ""
+        plot = by_id.get(key)
+        if (not plot or key in seen or any(score.get(k) != scope[k] for k in scope)
+                or score.get("name") != plot["name"] or score.get("rank") != i
+                or score.get("observation_id") != plot["observation_id"] or score.get("simulated") is not False
+                or score.get("comparable") is not True or score.get("missing_metrics") != []
+                or not isinstance(score.get("mpi_score"), (int, float)) or metric(score.get("mpi_score")) is None
+                or not 0 <= score["mpi_score"] <= 100
+                or not _build_radar_for_plot(score)):
+            saved = []
+            break
+        seen.add(key)
+    ranking = []
+    for score in saved:
+        plot = by_id[str(score["plot_id"])]
+        plot.update({k: score.get(k) for k in (
+            "mpi_score", "rank", "priority", "radar", "component_scores", "missing_metrics",
+            "comparable", "simulated", "diagnosis_stamp")})
+        ranking.append({**plot, **scope})
+    target = bus.get("04_target_plot")
+    locked = by_id.get(str(target.get("plot_id"))) if isinstance(target, dict) else None
+    if not locked or target.get("project_id", pid) != pid or target.get("name") != locked["name"]:
+        target = None
+    else:
+        target = {**target, "project_id": pid}
+        if target.get("observation_id") != locked["observation_id"]:
+            target.update(metrics={}, issues=[], mpi=None, mpi_score=None, priority="待评估")
+        if locked["comparable"] or target.get("mpi_score") is not None or target.get("mpi") is not None:
+            target.update(mpi=locked["mpi_score"], mpi_score=locked["mpi_score"], priority=locked["priority"])
+    syntax = bus.get(f"04_{SK.SPATIAL_SYNTAX}")
+    if (not isinstance(syntax, dict) or syntax.get("project_id") != pid
+            or syntax.get("project_version") != stamp[1] or syntax.get("diagnosis_stamp") != scope["diagnosis_stamp"]):
+        syntax = {}
+    return plots, ranking, target, syntax
 
 
 @router.get("/tiles/{layer}/{z}/{x}/{y}.pbf")
@@ -117,32 +159,23 @@ def get_fused_plots() -> dict[str, Any]:
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
     engine = get_spatial_engine_v2()
-    plots = engine.build_fused_plots_table()
-    geojson = engine.get_fused_plots_geojson()
-    measured = {p["plot_id"]: p for p in engine.get_plot_observations()}
-    for row in plots + [f["properties"] for f in geojson["features"]]:
-        obs = measured.get(row["plot_id"])
-        if not obs:
-            continue
-        row.update(obs)
-        if obs["missing_layers"]:
-            row.update(mpi_score=None, priority="待评估", rank=None)
-        if "buildings" in obs["missing_layers"]:
-            row.update(bldg_count=None, bcr=None, far=None, avg_floor=None)
-    viewport = engine.get_project_viewport()
+    pid = get_active_project_id()
+    stamp = _diagnosis_stamp(engine, pid)
+    plots, _, target_plot, _ = _snapshot(engine, pid, stamp)
+    geojson = engine.get_fused_plots_geojson(pid, _snapshot=plots)
+    viewport = engine.get_project_viewport(pid)
     try:
-        boundary_geojson = engine.get_layer_geojson("boundary")
+        boundary_geojson = engine.get_layer_geojson("boundary", project_id=pid)
     except Exception:
         boundary_geojson = {"type": "FeatureCollection", "features": []}
     try:
-        massing_geojson = engine.generate_parametric_massing_geojson()
+        massing_geojson = engine.generate_parametric_massing_geojson(pid, _snapshot=plots)
     except Exception:
         massing_geojson = {"type": "FeatureCollection", "features": []}
-    target_plot = get_target_plot()["target_plot"]
 
     return {
         "status": "ok",
-        "active_project_id": get_active_project_id(),
+        **_scope(engine, pid, stamp),
         "count": len(plots) if isinstance(plots, list) else 0,
         "plots": plots,
         "geojson": geojson,
@@ -251,72 +284,108 @@ def delete_drawn_plot(plot_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _diagnosis_stamp(engine, project_id: str):
+    if not isinstance(project_id, str) or not project_id.strip():
+        raise HTTPException(422, "请明确指定当前工程。")
+    if project_id != get_active_project_id():
+        raise HTTPException(409, "工程已切换，请重新选择。")
+    try:
+        with engine._lock:
+            _active_dir(engine, project_id)
+            return engine.registry_path.stat().st_mtime_ns, engine.get_project_version(project_id)
+    except LayerConflict:
+        raise HTTPException(409, "工程已切换，请重新选择。") from None
+    except (OSError, ValueError, KeyError, TypeError):
+        raise HTTPException(503, "无法核对当前工程。") from None
+
+
+def _save_diagnosis(engine, project_id: str, expected, entries):
+    """Commit one verified stage update, restoring the prior in-memory keys on error."""
+    from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID
+
+    # The request's project binding can outlive the active registry selection.
+    with engine._get_project_lock(project_id), engine._lock:
+        if _diagnosis_stamp(engine, project_id) != expected:
+            raise HTTPException(409, "工程或数据已变化，请重新计算。")
+        previous = dict(get_stage_bus())
+        # Custom projects share one DuckDB connection; the demo uses the legacy JSON bus.
+        conn = None if project_id == DEFAULT_PROJECT_ID else engine._get_connection(project_id)
+        if conn is not None:
+            conn.execute("BEGIN TRANSACTION")
+        try:
+            for stage, key, value in entries:
+                save_stage_output(stage, key, value)
+            if _diagnosis_stamp(engine, project_id) != expected:
+                raise HTTPException(409, "工程或数据已变化，请重新计算。")
+            if conn is not None:
+                conn.execute("COMMIT")
+        except Exception:
+            bus = get_stage_bus()
+            for stage, key, _ in entries:
+                full_key = f"{stage}_{key}"
+                if full_key in previous:
+                    bus[full_key] = previous[full_key]
+                else:
+                    bus.pop(full_key, None)
+            if conn is not None:
+                conn.execute("ROLLBACK")
+            raise
+
+
 @router.post("/mpi/compute")
 def compute_ahp_mpi(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     """Compute AHP-MPI ranking over fused plots and persist results to Stage 05 bus."""
-    from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID, get_spatial_engine_v2
-
-    raw_weights = payload.get("weights")
-    if not isinstance(raw_weights, dict):
-        raw_weights = {
-            "w_poi": float(payload.get("w_poi", 40.0)),
-            "w_soc": float(payload.get("w_soc", 30.0)),
-            "w_env": float(payload.get("w_env", 30.0)),
-        }
-    overrides = payload.get("overrides") if isinstance(payload.get("overrides"), dict) else None
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
     engine = get_spatial_engine_v2()
-    if get_active_project_id() != DEFAULT_PROJECT_ID:
-        tables = engine.ensure_project_initialized()["tables"]
-        missing = [key for key in ("buildings", "poi", "gvi", "traffic") if not tables.get(key)]
-        if missing:
-            return {"status": "missing_data", "ranking": [], "mpi_ranking": [], "top_score": 0,
-                    "missing_layers": missing, "message": "当前工程缺少地块评分所需图层。"}
-    fn = engine.compute_ahp_mpi
-    sig = inspect.signature(fn)
-    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-    kwargs: dict[str, Any] = {}
-    if has_varkw or "weights" in sig.parameters:
-        kwargs["weights"] = raw_weights
-    if has_varkw or "overrides" in sig.parameters:
-        kwargs["overrides"] = overrides
+    project_id = payload.get("project_id")
+    stamp = _diagnosis_stamp(engine, project_id)
+    raw_weights = payload.get("weights")
+    if raw_weights is None and any(k in payload for k in ("w_poi", "w_soc", "w_env")):
+        raw_weights = {k: payload.get(k, default) for k, default in (("w_poi", 40.0), ("w_soc", 30.0), ("w_env", 30.0))}
+    if not isinstance(raw_weights, dict) or not raw_weights or any(
+        isinstance(v, bool) or metric(v) is None or float(v) < 0 for v in raw_weights.values()
+    ) or not any(float(v) > 0 for v in raw_weights.values()):
+        raise HTTPException(422, "请选择有效的评分权重。")
+    overrides = payload.get("overrides")
+    if overrides is not None and (not isinstance(overrides, dict) or any(
+        not isinstance(v, dict) or any(k in v for k in ("plot_id", "id", "name", "project_id")) for v in overrides.values()
+    )):
+        raise HTTPException(422, "地块仿真参数无效。")
 
-    if kwargs:
-        raw_res = fn(**kwargs)
-    else:
-        raw_res = fn(raw_weights, overrides)
-
-    if isinstance(raw_res, dict):
-        ranking = raw_res.get("ranking") or raw_res.get("mpi_ranking") or raw_res.get("plots") or []
-        top_plot = str(raw_res.get("top_plot") or (ranking[0].get("name") or ranking[0].get("地块名称") if ranking else "暂无"))
-        first = ranking[0] if ranking else {}
-        top_score = metric(raw_res.get("top_score"), first.get("mpi_score"), first.get("MPI 得分"), first.get("mpi"))
-        radar_data = raw_res.get("radar_data") or (_build_radar_for_plot(ranking[0]) if ranking else {})
-    elif isinstance(raw_res, list):
-        ranking = raw_res
-        first = ranking[0] if ranking else {}
-        top_plot = str(first.get("name") or first.get("地块名称") or "暂无")
-        top_score = float(first.get("mpi_score") or first.get("MPI 得分") or first.get("mpi") or 0.0)
-        radar_data = _build_radar_for_plot(first) if first else {}
-    else:
-        ranking = []
-        top_plot = "暂无"
-        top_score = 0.0
-        radar_data = {}
-
-    # Persist to Stage 05 and Stage 04 bus
-    save_stage_output("05", SK.MPI_RANKING, ranking)
-    save_stage_output("05", SK.TOP_PLOT, top_plot)
-    save_stage_output("05", SK.TOP_SCORE, top_score)
-    save_stage_output("05", SK.RADAR_DATA, radar_data)
-    save_stage_output("04", SK.TOP_PLOT, top_plot)
-    save_stage_output("04", SK.TOP_SCORE, top_score)
+    try:
+        result = engine.compute_ahp_mpi(weights=raw_weights, overrides=overrides, project_id=project_id)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise HTTPException(422, "请检查权重、仿真数据和地块编号。") from exc
+    scope = _scope(engine, project_id, stamp)
+    ranking = [{**row, **scope} for row in result["ranking"]]
+    evidence = {
+        **scope, "weights": raw_weights, "normalized_weights": result["weights"],
+        "ranking": ranking, "mpi_ranking": ranking, "eligible_scores": result["eligible_scores"],
+        "incomplete": result["incomplete"], "missing_metrics": result["missing_metrics"],
+        "missing_layers": result["missing_layers"], "simulated": result["simulated"],
+        "comparable": bool(ranking) and not result["simulated"],
+    }
+    if not ranking:
+        fields = result["missing_layers"] + result["missing_metrics"]
+        reason = "缺少有效数据：" + "、".join(fields) if fields else "当前工程暂无可评分地块。"
+        return {**evidence, "status": "missing_data", "top_score": None,
+                "message": reason + " 不发布整项目排名。"}
+    top_plot = ranking[0]["name"]
+    top_score = ranking[0]["mpi_score"]
+    radar_data = _build_radar_for_plot(ranking[0])
+    if result["simulated"]:
+        return {**evidence, "status": "ok", "top_score": top_score, "top_plot": top_plot,
+                "radar_data": radar_data, "message": "假设仿真，未替换正式评分。"}
+    _save_diagnosis(engine, project_id, stamp, [
+        ("05", SK.MPI_RANKING, ranking), ("05", SK.TOP_PLOT, top_plot),
+        ("05", SK.TOP_SCORE, top_score), ("05", SK.RADAR_DATA, radar_data),
+        ("04", SK.TOP_PLOT, top_plot), ("04", SK.TOP_SCORE, top_score),
+    ])
 
     return {
         "status": "ok",
-        "weights": raw_weights,
-        "ranking": ranking,
-        "mpi_ranking": ranking,
+        **evidence,
         "top_plot": top_plot,
         "top_score": top_score,
         "radar_data": radar_data,
@@ -326,17 +395,17 @@ def compute_ahp_mpi(payload: dict[str, Any] = Body(default_factory=dict)) -> dic
 @router.get("/target-plot")
 def get_target_plot() -> dict[str, Any]:
     """Return the currently locked target plot from Stage 04/05 bus."""
-    from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID, get_spatial_engine_v2
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
-    if get_active_project_id() == DEFAULT_PROJECT_ID:
-        target = load_stage_output("04", "target_plot", None)
-        radar = load_stage_output("05", SK.RADAR_DATA, None)
-    else:
-        persisted = get_spatial_engine_v2().load_stage_bus_flat()
-        target = persisted.get("04_target_plot")
-        radar = persisted.get(f"05_{SK.RADAR_DATA}")
+    engine = get_spatial_engine_v2()
+    project_id = get_active_project_id()
+    stamp = _diagnosis_stamp(engine, project_id)
+    _, ranking, target, _ = _snapshot(engine, project_id, stamp)
+    selected = next((p for p in ranking if target and p["plot_id"] == target["plot_id"]), None)
+    radar = _build_radar_for_plot(selected) if selected else {}
     return {
         "status": "ok",
+        **_scope(engine, project_id, stamp),
         "target_plot": target,
         "radar_data": radar,
     }
@@ -348,28 +417,25 @@ def lock_target_plot(payload: dict[str, Any] = Body(default_factory=dict)) -> di
     from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID, get_spatial_engine_v2
 
     engine = get_spatial_engine_v2()
-    project_id = get_active_project_id()
-    fused_plots = engine.build_fused_plots_table() or []
-
-    requested_name = str(payload.get("plot_name") or payload.get("name") or "").strip()
-    requested_id = payload.get("plot_id")
-
-    matched_plot: dict[str, Any] = {}
-    for p in fused_plots:
-        if not isinstance(p, dict):
-            continue
-        p_name = str(p.get("name") or p.get("地块名称") or "").strip()
-        p_id = p.get("plot_id", p.get("id"))
-        if (not requested_name or requested_name == p_name) and (requested_id is None or str(p_id) == str(requested_id)):
-            matched_plot = dict(p)
-            break
-    if not matched_plot:
-        raise HTTPException(422, "所选地块不在当前工程。")
-
-    plot_name = (
-        requested_name
-        or str(matched_plot.get("name") or matched_plot.get("地块名称") or "首选更新单元").strip()
-    )
+    project_id = payload.get("project_id")
+    stamp = _diagnosis_stamp(engine, project_id)
+    requested = payload.get("plot_id")
+    if not isinstance(requested, (str, int)) or isinstance(requested, bool) or not str(requested).strip():
+        raise HTTPException(422, "请明确选择有效的地块编号。")
+    requested_id = str(requested).strip()
+    plots, _, _, _ = _snapshot(engine, project_id, stamp)
+    matches = [p for p in plots if str(p["plot_id"]) == requested_id]
+    if len(matches) != 1:
+        raise HTTPException(422, "所选地块不在当前工程或编号不唯一。")
+    matched_plot = matches[0]
+    plot_name = str(matched_plot.get("name") or matched_plot.get("地块名称") or "").strip()
+    nested = payload.get("plot", {})
+    if (not plot_name or not isinstance(nested, dict) or nested.get("project_id", project_id) != project_id
+            or str(nested.get("plot_id", requested_id)) != requested_id
+            or any(str(label).strip() != plot_name for label in (
+                payload.get("plot_name", plot_name), payload.get("name", plot_name), nested.get("name", plot_name)
+            ))):
+        raise HTTPException(422, "地块信息已变化，请重新选择。")
     land_use = str(
         payload.get("land_use")
         or matched_plot.get("dominant_landuse")
@@ -378,21 +444,11 @@ def lock_target_plot(payload: dict[str, Any] = Body(default_factory=dict)) -> di
     )
     area_m2 = matched_plot["area_m2"]
     area_ha = area_m2 / 10000
-    current = next((d for d in engine.get_plot_observations(project_id)
-                    if str(d["plot_id"]) == str(matched_plot["plot_id"])), {})
-    mpi_val = metric(payload.get("mpi_score"), payload.get("mpi"), matched_plot.get("mpi_score"))
-    if mpi_val is None:
-        priority = "待评估"
-    elif mpi_val >= 80:
-        priority = "P1 优先更新"
-    elif mpi_val >= 60.0:
-        priority = "P2 协同更新"
-    else:
-        priority = "P3 储备更新"
+    mpi_val = matched_plot["mpi_score"]
+    priority = matched_plot["priority"]
 
-    in_metrics = payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {}
     def read(k, source=None):
-        return metric(in_metrics.get(k), current.get(source) if source else matched_plot.get(k))
+        return metric(matched_plot.get(source or k))
 
     gvi_val, poi_val, svf_val = read("gvi", "gvi_mean"), read("poi", "poi_count"), read("svf", "svf_mean")
     far_val, bcr_val, bldg_count = read("far"), read("bcr"), read("bldg_count")
@@ -415,6 +471,8 @@ def lock_target_plot(payload: dict[str, Any] = Body(default_factory=dict)) -> di
             issues = []
 
     target_data: dict[str, Any] = {
+        **_scope(engine, project_id, stamp),
+        "observation_id": matched_plot["observation_id"],
         "plot_id": matched_plot["plot_id"],
         "name": plot_name,
         "land_use": land_use,
@@ -436,7 +494,7 @@ def lock_target_plot(payload: dict[str, Any] = Body(default_factory=dict)) -> di
         },
     }
 
-    radar_data = _build_radar_for_plot({**matched_plot, **target_data, "poi_count": poi_val, "gvi_mean": gvi_val, "svf_mean": svf_val})
+    radar_data = _build_radar_for_plot(matched_plot)
     if project_id != DEFAULT_PROJECT_ID:
         tables = engine.ensure_project_initialized(project_id)["tables"]
         required = {"buildings": ("bldg_count", "far", "bcr"), "poi": ("poi",), "gvi": ("gvi", "svf", "clutter")}
@@ -451,18 +509,16 @@ def lock_target_plot(payload: dict[str, Any] = Body(default_factory=dict)) -> di
             target_data["issues"] = ["现状资料不足，无法判定更新优先级。"]
             radar_data = {}
 
-    # Lock into Stage 04, 05, and 07 bus
-    save_stage_output("04", "target_plot", target_data)
-    save_stage_output("05", "target_plot", target_data)
-    save_stage_output("07", "target_plot", target_data)
-    save_stage_output("04", SK.TOP_PLOT, plot_name)
-    save_stage_output("04", SK.TOP_SCORE, target_data["mpi"])
-    save_stage_output("05", SK.TOP_PLOT, plot_name)
-    save_stage_output("05", SK.TOP_SCORE, target_data["mpi"])
-    save_stage_output("05", SK.RADAR_DATA, radar_data)
+    _save_diagnosis(engine, project_id, stamp, [
+        ("04", "target_plot", target_data), ("05", "target_plot", target_data), ("07", "target_plot", target_data),
+        ("04", SK.TOP_PLOT, plot_name), ("04", SK.TOP_SCORE, target_data["mpi"]),
+        ("05", SK.TOP_PLOT, plot_name), ("05", SK.TOP_SCORE, target_data["mpi"]),
+        ("05", SK.RADAR_DATA, radar_data),
+    ])
 
     return {
         "status": "ok",
+        "project_id": project_id,
         "target_plot": target_data,
         "radar_data": radar_data,
     }
@@ -483,6 +539,8 @@ def run_spatial_syntax(payload: dict[str, Any] | None = Body(default=None)) -> d
 
     body = payload if isinstance(payload, dict) else {}
     engine = get_spatial_engine_v2()
+    pid = get_active_project_id()
+    owner = _diagnosis_stamp(engine, pid)
     try:
         raw_snap = body.get("snap_tolerance_m", 2.5)
         raw_buf = body.get("buffer_m", 0.0)
@@ -493,6 +551,7 @@ def run_spatial_syntax(payload: dict[str, Any] | None = Body(default=None)) -> d
         bridge_tol = float(body["bridge_tolerance_m"]) if body.get("bridge_tolerance_m") is not None else None
 
         result = engine.analyze_full_network_syntax(
+            project_id=pid,
             snap_tolerance_m=snap_tol,
             scope_mode=str(body.get("scope_mode") or "full"),
             scope_polygon=body.get("scope_polygon") if isinstance(body.get("scope_polygon"), dict) else None,
@@ -506,16 +565,21 @@ def run_spatial_syntax(payload: dict[str, Any] | None = Body(default=None)) -> d
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     summary_inner = result.get("summary") if isinstance(result, dict) and isinstance(result.get("summary"), dict) else result
-    # Persist lightweight summary (NOT multi-MB GeoJSON) to stage_bus so /summary & /datav/payload stay fast
-    save_stage_output("04", SK.SPATIAL_SYNTAX, summary_inner)
+    # The analysis increments its own data version; only publish its exact result.
+    stamp = _diagnosis_stamp(engine, pid)
+    if (stamp[0] != owner[0] or not isinstance(summary_inner, dict)
+            or summary_inner.get("project_version") != stamp[1]):
+        raise HTTPException(409, "工程或句法结果已变化，请刷新。")
+    summary_inner = {**summary_inner, **_scope(engine, pid, stamp)}
+    _save_diagnosis(engine, pid, stamp, [("04", SK.SPATIAL_SYNTAX, summary_inner)])
 
     out: dict[str, Any] = {
         "status": "ok",
         "summary": summary_inner,
-        "project_version": engine.get_project_version(),
+        "project_version": stamp[1],
     }
     if isinstance(result, dict):
-        out.update(result)
+        out.update(result, summary=summary_inner)
     return out
 
 
@@ -711,42 +775,24 @@ def stream_resource_analysis(payload: dict[str, Any] = Body(default_factory=dict
     return sse_response(_gen())
 
 
-def _fast_datav_stats_from_engine(engine: Any, fused_plots: list[dict[str, Any]]) -> dict[str, Any]:
-    return engine.get_datav_payload()
-
-
 @router.get("/datav/payload")
 def get_datav_dashboard_payload() -> dict[str, Any]:
     """Return full sc-datav big-screen payload enriched with DuckDB fused_plots and spatial_syntax."""
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
     engine = get_spatial_engine_v2()
-    fused_plots = engine.build_fused_plots_table() or []
-    base_payload = _fast_datav_stats_from_engine(engine, fused_plots)
-
-    syntax_summary = load_stage_output("04", SK.SPATIAL_SYNTAX, None)
-    if not isinstance(syntax_summary, dict) or not syntax_summary:
-        try:
-            if hasattr(engine, "get_spatial_syntax_summary"):
-                syntax_summary = engine.get_spatial_syntax_summary()
-            else:
-                syntax_summary = engine.analyze_full_network_syntax()
-        except Exception:
-            syntax_summary = {}
-
-    target_plot = load_stage_output("04", "target_plot", None)
-    mpi_ranking = load_stage_output("05", SK.MPI_RANKING, fused_plots)
-    radar_data = load_stage_output("05", SK.RADAR_DATA, None)
-    if not radar_data and fused_plots:
-        radar_data = _build_radar_for_plot(fused_plots[0])
+    pid = get_active_project_id()
+    stamp = _diagnosis_stamp(engine, pid)
+    fused_plots, mpi_ranking, target_plot, syntax_summary = _snapshot(engine, pid, stamp)
+    base_payload = engine.get_datav_payload(pid)
+    radar_data = _build_radar_for_plot(mpi_ranking[0]) if mpi_ranking else {}
 
     return {
         "status": "ok",
-        "active_project_id": get_active_project_id(),
         "site_name": get_site_name() or "当前基地",
         "city_name": get_site_city() or "",
-        "viewport": get_map_viewport(),
-        **base_payload,
+        "viewport": engine.get_project_viewport(pid),
+        **base_payload, **_scope(engine, pid, stamp),
         "fused_plots": fused_plots,
         "spatial_syntax": syntax_summary,
         "target_plot": target_plot,

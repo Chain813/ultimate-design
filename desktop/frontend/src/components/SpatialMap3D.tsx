@@ -21,13 +21,12 @@ import {
   Settings,
   Sliders,
   Sun,
-  Target,
   Trash2,
   Undo2,
   X,
 } from "lucide-react";
 import { apiUpload, fetchBinaryLayer, getMvtTileUrl } from "../services/apiClient";
-import { addVertex, canClose, DrawPreview } from "./DrawPreview";
+import { addVertex, bindBoundaryUndo, canClose, DrawPreview, undoVertex } from "./DrawPreview";
 import { FloatingLayerPanel } from "./projectLayers/FloatingLayerPanel";
 import { ProjectOverlayPanel } from "./projectLayers/ProjectOverlayPanel";
 import { overlayDeckLayers, useProjectOverlays } from "./projectLayers/useProjectOverlays";
@@ -355,8 +354,9 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     deleteCustomPlot,
   } = useStudioStore();
 
-  const effectiveSelectedPlotId =
-    propSelectedPlotId !== undefined ? propSelectedPlotId : storeSelectedPlotId;
+  const effectiveSelectedPlotId = String(
+    (propSelectedPlotId !== undefined ? propSelectedPlotId : storeSelectedPlotId) ?? ""
+  ).trim() || null;
 
   const numericHeight = typeof height === "number" ? height : 640;
   const isCompactViewport = compactHud || numericHeight <= 540;
@@ -379,7 +379,9 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
 
   // Subtle selection / lock pulse ring feedback on the floating Plot-Inspector Card
   const [selectionPulse, setSelectionPulse] = useState<"select" | "lock" | null>(null);
-  const [handoffBusy, setHandoffBusy] = useState<boolean>(false);
+  const [handoffBusy, setHandoffBusy] = useState(false);
+  const [lockFailed, setLockFailed] = useState(false);
+  useEffect(() => setLockFailed(false), [activeProjectId, mvtRevision, effectiveSelectedPlotId]);
 
   // Measure real native refresh cadence (60 / 120 / 144 / 240+ FPS)
   useEffect(() => {
@@ -483,6 +485,38 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       setHoverPlot(null);
     }
   }, [mapDrawMode, activeProjectId]);
+
+  // Boundary draft controls never write GIS data, submit or change the active plot.
+  const draftPose = useRef<{ projectId: string; pitch: number; bearing: number } | null>(null);
+  useLayoutEffect(() => { draftPose.current = null; }, [activeProjectId, mapDrawMode]);
+  const boundaryActive = useCallback(() => {
+    const state = useStudioStore.getState();
+    return drawingBoundary && !drawingBusy && !pausedRef.current && drawingModeRef.current &&
+      state.activeProjectId === activeProjectId && state.mapDrawMode === "boundary";
+  }, [activeProjectId, drawingBoundary, drawingBusy]);
+  const undoBoundary = useCallback(() => {
+    if (!boundaryActive()) return;
+    setBoundaryError("");
+    setDrawCoords(undoVertex);
+  }, [boundaryActive]);
+  useLayoutEffect(() => {
+    const map = mapRef.current;
+    if (paused || !mapLoaded || !map || !drawingBoundary || drawingBusy || !activeProjectId ||
+        layerDrawerOpen || solarPopoverOpen) return;
+    return bindBoundaryUndo(map, boundaryActive, undoBoundary);
+  }, [activeProjectId, boundaryActive, undoBoundary, drawingBoundary, drawingBusy,
+    paused, mapLoaded, layerDrawerOpen, solarPopoverOpen]);
+  const setBoundaryView = (threeD: boolean) => {
+    const map = mapRef.current;
+    if (!map || !mapLoaded || !boundaryActive()) return;
+    if (!threeD && map.getPitch() > 10) {
+      draftPose.current = { projectId: activeProjectId, pitch: map.getPitch(), bearing: map.getBearing() };
+    }
+    const pose = draftPose.current?.projectId === activeProjectId ? draftPose.current : null;
+    // Preserve the current map center, zoom, and every geographic anchor in the draft.
+    map.jumpTo({ pitch: threeD ? (pose?.pitch ?? 54) : 0, bearing: threeD ? (pose?.bearing ?? -16) : 0 });
+    setIs3DPitch(map.getPitch() > 10);
+  };
 
   // Hover tooltip state
   const [hoverPlot, setHoverPlot] = useState<{
@@ -810,6 +844,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
 
     map.on("click", (e: maplibregl.MapMouseEvent) => {
       if (pausedRef.current || !drawingModeRef.current) return;
+      if (e.originalEvent && e.originalEvent.button !== 0 && useStudioStore.getState().mapDrawMode === "boundary") return;
       const { lng, lat } = e.lngLat;
       setDrawCoords(prev => addVertex(prev, lng, lat));
     });
@@ -962,7 +997,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       } else if (fusedPlotsGeojson?.features) {
         const feat = fusedPlotsGeojson.features.find(
           (f) =>
-            String(f.properties?.plot_id || f.properties?.id || f.id) ===
+            String(f.properties?.plot_id ?? f.properties?.id ?? f.id) ===
             String(effectiveSelectedPlotId)
         );
         targetCoord = getFeatureCentroid(feat);
@@ -988,7 +1023,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   const plotByIdMap = useMemo(() => {
     const m = new Map<string, FusedPlot>();
     fusedPlots.forEach((p) => {
-      if (p.plot_id) m.set(String(p.plot_id), p);
+      if (p.plot_id != null && String(p.plot_id).trim()) m.set(String(p.plot_id), p);
     });
     return m;
   }, [fusedPlots]);
@@ -1113,7 +1148,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           },
           getElevation: (f: any) => {
             const props = f?.properties || {};
-            const pid = String(props.plot_id || props.id || f?.id || "");
+            const pid = String(props.plot_id ?? props.id ?? f?.id ?? "");
             const live = liveHeightMap[pid];
             if (live) {
               return Math.max(3, live.podium_height_m || live.effective_height_m || 12);
@@ -1129,18 +1164,18 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
               return Math.max(3, Math.min(effH, podH));
             }
             const isSelected = pid === String(effectiveSelectedPlotId || "");
-            const isLocked = pid === String(lockedTargetPlot?.plot_id || "");
+            const isLocked = !!pid && pid === String(lockedTargetPlot?.plot_id ?? "");
             return isLocked ? 22 : isSelected ? 17 : 9;
           },
           getFillColor: (f: any) => {
             const props = f?.properties || {};
-            const pid = String(props.plot_id || props.id || f?.id || "");
+            const pid = String(props.plot_id ?? props.id ?? f?.id ?? "");
             const live = liveHeightMap[pid];
             const luCode = live?.landuse_code || props.landuse_code || "MIX";
             const effH = live?.effective_height_m ?? Number(props.effective_height_m || 12);
             const limH = live?.height_limit_m ?? Number(props.height_limit_m || 24);
             const exceeded = effH > limH + 0.05;
-            const isLocked = pid === String(lockedTargetPlot?.plot_id || "");
+            const isLocked = !!pid && pid === String(lockedTargetPlot?.plot_id ?? "");
             const isSelected = pid === String(effectiveSelectedPlotId || "");
             if (exceeded) return [225, 29, 72, 180]; // Height limit warning Crimson
             if (plotRgb && !isLocked && !isSelected) return [...plotRgb, colorByLanduse ? 140 : 84];
@@ -1155,12 +1190,12 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           },
           getLineColor: (f: any) => {
             const props = f?.properties || {};
-            const pid = String(props.plot_id || props.id || f?.id || "");
+            const pid = String(props.plot_id ?? props.id ?? f?.id ?? "");
             const live = liveHeightMap[pid];
             const effH = live?.effective_height_m ?? Number(props.effective_height_m || 12);
             const limH = live?.height_limit_m ?? Number(props.height_limit_m || 24);
             if (effH > limH + 0.05) return [190, 18, 60, 255];
-            const isLocked = pid === String(lockedTargetPlot?.plot_id || "");
+            const isLocked = !!pid && pid === String(lockedTargetPlot?.plot_id ?? "");
             const isSelected = pid === String(effectiveSelectedPlotId || "");
             if (isLocked) return [5, 150, 105, 255];
             if (isSelected) return [0, 113, 227, 255];
@@ -1193,7 +1228,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
               return;
             }
             const props = info.object.properties || {};
-            const pid = String(props.plot_id || props.id || info.object.id || "");
+            const pid = String(props.plot_id ?? props.id ?? info.object.id ?? "");
             const mergedPlot: FusedPlot = {
               plot_id: pid,
               name: props.name || pid,
@@ -1206,7 +1241,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
               gvi_mean: Number(props.gvi_mean || 0),
               svf_mean: Number(props.svf_mean || 0),
               syntax_int_mean: Number(props.syntax_int_mean || 0),
-              mpi_score: Number(props.mpi_score || 0),
+              mpi_score: Number.isFinite(props.mpi_score) ? props.mpi_score : undefined,
               effective_height_m: Number(props.effective_height_m || 12),
               height_limit_m: Number(props.height_limit_m || 24),
               ...(plotByIdMap.get(pid) || {}),
@@ -1220,7 +1255,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           onClick: (info: any) => {
             if (pausedRef.current || drawingMode || !info?.object) return;
             const props = info.object.properties || {};
-            const pid = String(props.plot_id || props.id || info.object.id || "");
+            const pid = String(props.plot_id ?? props.id ?? info.object.id ?? "");
             if (!pid) return;
             const plotObj = plotByIdMap.get(pid) || (props as FusedPlot);
             setSelectedPlotId(pid);
@@ -1233,7 +1268,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     // 2B. Stepped Tower Massing Layer (above podium) + Regulatory Height Limit Envelope Box
     if (visibleLayers.plots && massingGeojson?.features?.length) {
       const towerFeatures = massingGeojson.features.filter((ft: any) => {
-        const pid = String(ft?.properties?.plot_id || "");
+        const pid = String(ft?.properties?.plot_id ?? "");
         const live = liveHeightMap[pid];
         if (ft?.properties?.tier !== "tower") return false;
         const effH = live ? live.effective_height_m : Number(ft?.properties?.height_m || 0);
@@ -1253,17 +1288,17 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             wireframe: true,
             lineWidthMinPixels: 1.5,
             getElevation: (ft: any) => {
-              const pid = String(ft?.properties?.plot_id || "");
+              const pid = String(ft?.properties?.plot_id ?? "");
               const live = liveHeightMap[pid];
               return live ? live.effective_height_m : Number(ft?.properties?.height_m || 24);
             },
             getFillColor: (ft: any) => {
-              const pid = String(ft?.properties?.plot_id || "");
+              const pid = String(ft?.properties?.plot_id ?? "");
               const live = liveHeightMap[pid];
               const effH = live ? live.effective_height_m : Number(ft?.properties?.height_m || 24);
               const limH = live ? live.height_limit_m : Number(ft?.properties?.height_limit_m || 30);
               if (effH > limH + 0.05) return [225, 29, 72, 215];
-              if (plotRgb && pid !== effectiveSelectedPlotId && pid !== lockedTargetPlot?.plot_id)
+              if (plotRgb && pid !== effectiveSelectedPlotId && pid !== String(lockedTargetPlot?.plot_id ?? ""))
                 return [...plotRgb, colorByLanduse ? 205 : 190];
               if (colorByLanduse) {
                 const luCode = live?.landuse_code || ft?.properties?.landuse_code || "MIX";
@@ -1301,12 +1336,12 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
               wireframe: true,
               lineWidthMinPixels: 1.4,
               getElevation: (ft: any) => {
-                const pid = String(ft?.properties?.plot_id || "");
+                const pid = String(ft?.properties?.plot_id ?? "");
                 const live = liveHeightMap[pid];
                 return live ? live.height_limit_m : Number(ft?.properties?.height_limit_m || 24);
               },
               getLineColor: (ft: any) => {
-                const pid = String(ft?.properties?.plot_id || "");
+                const pid = String(ft?.properties?.plot_id ?? "");
                 const live = liveHeightMap[pid];
                 const effH = live ? live.effective_height_m : Number(ft?.properties?.effective_height_m || 12);
                 const limH = live ? live.height_limit_m : Number(ft?.properties?.height_limit_m || 24);
@@ -1457,6 +1492,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   };
 
   const handleTogglePitch = () => {
+    if (drawingBoundary) return setBoundaryView(!is3DPitch);
     const map = mapRef.current;
     const next3D = !is3DPitch;
     setIs3DPitch(next3D);
@@ -1521,47 +1557,35 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}`;
   };
 
-  const currentlySelectedPlot = useMemo(() => {
-    if (effectiveSelectedPlotId) {
-      const found = plotByIdMap.get(String(effectiveSelectedPlotId));
-      if (found) return found;
-    }
-    if (lockedTargetPlot) return lockedTargetPlot;
-    return fusedPlots[0] || null;
-  }, [effectiveSelectedPlotId, plotByIdMap, lockedTargetPlot, fusedPlots]);
+  // Inspecting a parcel is independent of choosing the design target.
+  const currentlySelectedPlot = effectiveSelectedPlotId
+    ? plotByIdMap.get(effectiveSelectedPlotId) ?? null : null;
+  const designPlot = lockedTargetPlot?.project_id === activeProjectId &&
+    plotByIdMap.get(String(lockedTargetPlot?.plot_id))?.name === lockedTargetPlot?.name
+    ? lockedTargetPlot : null;
+  const isCurrentlyLocked = !!designPlot && String(designPlot.plot_id) === effectiveSelectedPlotId;
+  const designLabel = designPlot ? `${designPlot.name} #${designPlot.plot_id}` : "未指定";
 
-  const isCurrentlyLocked = Boolean(
-    currentlySelectedPlot &&
-      lockedTargetPlot &&
-      String(lockedTargetPlot.plot_id) === String(currentlySelectedPlot.plot_id)
-  );
-
-  const handleLockPlotOnly = useCallback(
-    async (plot: FusedPlot) => {
-      setSelectionPulse("lock");
-      await lockTargetPlot(plot);
-      onLockPlot?.(plot);
-      window.setTimeout(() => {
-        setSelectionPulse((cur) => (cur === "lock" ? null : cur));
-      }, 800);
-    },
-    [lockTargetPlot, onLockPlot]
-  );
-
-  const handleLockAndNavigateWb2 = useCallback(
-    async (plot: FusedPlot) => {
-      setHandoffBusy(true);
-      setSelectionPulse("lock");
-      try {
-        await lockTargetPlot(plot);
-        onLockPlot?.(plot);
-        setActiveRoute("wb2", "strategy");
-      } finally {
-        setHandoffBusy(false);
+  const handleSetDesignPlot = async (plot: FusedPlot) => {
+    if (handoffBusy || isCurrentlyLocked) return;
+    setHandoffBusy(true);
+    setLockFailed(false);
+    try {
+      const applied = await lockTargetPlot(plot);
+      const live = useStudioStore.getState();
+      if (live.activeProjectId !== activeProjectId || live.mvtRevision !== mvtRevision ||
+          String(live.selectedPlotId) !== String(plot.plot_id)) return;
+      if (!applied) {
+        setLockFailed(true);
+        return;
       }
-    },
-    [lockTargetPlot, onLockPlot, setActiveRoute]
-  );
+      setSelectionPulse("lock");
+      onLockPlot?.(plot);
+      window.setTimeout(() => setSelectionPulse(cur => cur === "lock" ? null : cur), 800);
+    } finally {
+      setHandoffBusy(false);
+    }
+  };
 
   const activeDraft = useMemo(() => {
     if (!currentlySelectedPlot) return null;
@@ -1758,7 +1782,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         <button type="button" aria-pressed={!overlayPage} onClick={() => setOverlayPage(false)}
           className="rounded-lg py-1.5 aria-pressed:bg-white aria-pressed:shadow-sm">工程图层</button>
         <button type="button" aria-pressed={overlayPage} onClick={() => setOverlayPage(true)}
-          className="rounded-lg py-1.5 aria-pressed:bg-white aria-pressed:shadow-sm">GeoJSON 叠加</button>
+          className="rounded-lg py-1.5 aria-pressed:bg-white aria-pressed:shadow-sm">文件叠加</button>
       </div>
       {overlayPage ? (
         <ProjectOverlayPanel key={activeProjectId} model={projectOverlays} onLocate={bounds => {
@@ -2029,55 +2053,26 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           }`}
           style={stageHud ? undefined : FROSTED_HUD_STYLE}
         >
-          {/* Header: Plot Identity + MPI Badge + Quick Lock */}
           <div className="flex items-start justify-between gap-2">
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <span
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                    isCurrentlyLocked
-                      ? "bg-emerald-500/15 text-emerald-800 border border-emerald-500/25"
-                      : "bg-[#0071e3]/10 text-[#0071e3]"
-                  }`}
-                >
-                  <Target className="w-2.5 h-2.5" />
-                  <span>{isCurrentlyLocked ? "已锁定靶向地块" : "靶向检视单元"}</span>
-                </span>
-                <span className="text-[10px] font-semibold text-[#6e6e73] ud-tabular">
-                  #{currentlySelectedPlot.plot_id}
-                </span>
-                {isDraftExceeded && (
-                  <span className="px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-700 text-[10px] font-bold flex items-center gap-0.5">
-                    <AlertTriangle className="w-2.5 h-2.5" />
-                    超限高
-                  </span>
-                )}
+            <div className="min-w-0 space-y-1" aria-live="polite">
+              <div className="truncate text-[13px] font-bold text-[#1d1d1f]" title={currentlySelectedPlot.name}>
+                正在查看：{currentlySelectedPlot.name} #{currentlySelectedPlot.plot_id}
               </div>
-              <div className="text-[13.5px] font-bold text-[#1d1d1f] truncate mt-1">
-                {currentlySelectedPlot.name}
+              <div className="truncate text-[11px] font-semibold text-emerald-800" title={designLabel}>
+                当前设计地块：{designLabel}
               </div>
+              {isDraftExceeded && (
+                <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-rose-700">
+                  <AlertTriangle className="w-3 h-3" />超限高
+                </span>
+              )}
             </div>
-
-            <div className="flex items-center gap-1 shrink-0">
-              <div className="px-2 py-0.5 rounded-lg bg-slate-900/[0.04] border border-slate-900/[0.06] text-right ud-tabular">
-                <div className="text-[9.5px] font-semibold text-[#6e6e73] leading-tight">MPI</div>
-                <div className="text-[12px] font-extrabold text-[#0071e3] leading-tight">
-                  {Number(currentlySelectedPlot.mpi_score ?? 82.5).toFixed(1)}
-                </div>
+            <div className="shrink-0 rounded-lg bg-slate-900/[0.04] px-2 py-1 text-right ud-tabular">
+              <div className="text-[10px] font-semibold text-[#6e6e73]">MPI</div>
+              <div className="text-[12px] font-bold text-[#0071e3]">
+                {Number.isFinite(currentlySelectedPlot.mpi_score)
+                  ? Number(currentlySelectedPlot.mpi_score).toFixed(1) : "暂无"}
               </div>
-              <button
-                type="button"
-                onClick={() => handleLockPlotOnly(currentlySelectedPlot)}
-                className={`ud-btn-press flex items-center gap-1 px-2 py-1.5 rounded-lg text-[10.5px] font-bold transition-colors ${
-                  isCurrentlyLocked
-                    ? "bg-[#10b981] text-white"
-                    : "bg-white hover:bg-slate-50 text-[#1d1d1f] border border-slate-900/[0.1]"
-                }`}
-                title="仅锁定该地块为全局靶向单元"
-              >
-                <Lock className="w-3 h-3" />
-                <span>{isCurrentlyLocked ? "已锁" : "锁定"}</span>
-              </button>
             </div>
           </div>
 
@@ -2086,8 +2081,8 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             <div className="p-1.5 rounded-xl bg-white/85 border border-slate-900/[0.06]">
               <div className="text-[9.5px] text-[#6e6e73]">用地面积</div>
               <div className="font-bold text-[#1d1d1f] mt-0.5">
-                {(Math.max(100, Number(currentlySelectedPlot.area_m2 || 18000)) / 10000).toFixed(2)}
-                <span className="text-[9.5px] font-normal text-[#6e6e73] ml-0.5">ha</span>
+                {Number.isFinite(currentlySelectedPlot.area_m2)
+                  ? `${(currentlySelectedPlot.area_m2 / 10000).toFixed(2)} ha` : "暂无"}
               </div>
             </div>
             <div className="p-1.5 rounded-xl bg-white/85 border border-slate-900/[0.06]">
@@ -2110,19 +2105,28 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             </div>
           </div>
 
-          {/* Primary 1-Click Handoff CTA to Workbench 02 + Collapsible 3D Massing Toggle */}
           <div className="flex flex-col gap-1.5">
-            {activeRoute !== "wb2" && activeRoute !== "datav-popout" && (
+            {!isCurrentlyLocked ? (
               <button
                 type="button"
                 disabled={handoffBusy}
-                onClick={() => handleLockAndNavigateWb2(currentlySelectedPlot)}
-                className="ud-btn-press w-full py-2 px-3 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] disabled:opacity-60 text-white text-[11.5px] font-bold flex items-center justify-center gap-1.5 shadow-sm transition-all"
+                onClick={() => handleSetDesignPlot(currentlySelectedPlot)}
+                className="ud-btn-press flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#0071e3] px-3 py-2 text-[11.5px] font-bold text-white shadow-sm hover:bg-[#0077ed] disabled:opacity-60"
               >
-                <Target className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">锁定此地块并进入博弈共识</span>
-                <ArrowRight className="w-3.5 h-3.5 shrink-0" />
+                <Lock className="h-3.5 w-3.5" />
+                {handoffBusy ? "正在设置…" : "设为设计地块"}
               </button>
+            ) : activeRoute !== "wb2" && activeRoute !== "datav-popout" && (
+              <button
+                type="button"
+                onClick={() => setActiveRoute("wb2", "strategy")}
+                className="ud-btn-press flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#0071e3] px-3 py-2 text-[11.5px] font-bold text-white"
+              >
+                进入博弈共识 <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            )}
+            {lockFailed && !isCurrentlyLocked && (
+              <p role="alert" className="text-xs text-rose-700">未能设置设计地块，请检查工程后重试。</p>
             )}
 
             <button
@@ -2405,6 +2409,13 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             </div>
           )}
         </div>
+      ) : fusedPlots.length ? (
+        <div className={stageHud ? "space-y-1 p-3 text-xs" : "ud-glass-panel absolute right-3 top-3 z-20 w-[280px] space-y-1 rounded-2xl p-3 text-xs"}
+          style={stageHud ? undefined : FROSTED_HUD_STYLE} aria-live="polite">
+          <div className="font-bold">正在查看：未选择</div>
+          <div className="truncate text-emerald-800" title={designLabel}>当前设计地块：{designLabel}</div>
+          <p className="text-[11px] text-[#515154]">点击地图上的地块查看详情，不会改变设计地块。</p>
+        </div>
       ) : (
         !storeLoading && (
           <div
@@ -2452,7 +2463,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       {!paused && !drawingMode && frame && !frame.bounds && !projectOverlays.layers.length && (
         <p className="pointer-events-none absolute top-20 z-10 rounded-lg bg-white/90 p-2 text-xs"
           style={{left:(viewportPadding?.left || 0)+12}}>
-          工程暂无定位数据，请导入图层或在地图上绘制研究范围。
+          工程暂无空间要素，请导入图层或在地图上绘制研究范围。
         </p>
       )}
 
@@ -2619,6 +2630,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
 
       {!paused && (isSyntaxScopeDrawing || drawingBoundary) && (
         <div
+          data-research-draft={drawingBoundary ? "" : undefined}
           className="ud-glass-panel ud-panel-enter absolute bottom-14 left-1/2 -translate-x-1/2 z-30 rounded-2xl p-3 w-[440px] max-w-[calc(100%-24px)] space-y-2 shadow-lg"
           style={{
             ...FROSTED_HUD_STYLE,
@@ -2642,17 +2654,27 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
+          {drawingBoundary && (
+            <div role="group" aria-label="研究范围绘制视角" className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <button type="button" disabled={drawingBusy} aria-label="绘制视角切到二维正俯视" onClick={() => setBoundaryView(false)}
+                className="rounded-lg border bg-white px-2 py-1 text-[#1d1d1f] disabled:opacity-40">2D 正俯视</button>
+              <button type="button" disabled={drawingBusy} aria-label="绘制视角切到三维轴测" onClick={() => setBoundaryView(true)}
+                className="rounded-lg border bg-white px-2 py-1 text-[#1d1d1f] disabled:opacity-40">3D 轴测</button>
+              <span className="text-[#92400e]">切换保留顶点</span>
+            </div>
+          )}
           {boundaryError && <p role="alert" className="text-red-700 text-xs">{boundaryError}</p>}
           {drawCoords.length >= 3 && !ringReady && <p role="alert" className="text-xs text-red-700">范围重叠或没有面积，请撤销顶点后重试。</p>}
           <div className="flex items-center justify-between gap-2">
             <button
               type="button"
-              onClick={() => setDrawCoords((prev) => prev.slice(0, -1))}
+              onClick={drawingBoundary ? undoBoundary : () => setDrawCoords(undoVertex)}
+              aria-keyshortcuts={drawingBoundary ? "Control+Z" : undefined}
               disabled={drawingBusy || drawCoords.length === 0}
               className="ud-btn-press px-2.5 py-1 rounded-lg bg-white border border-slate-900/[0.1] text-[11px] font-semibold text-[#1d1d1f] disabled:opacity-40 flex items-center gap-1"
             >
               <Undo2 className="w-3 h-3" />
-              <span>撤销顶点</span>
+              <span>{drawingBoundary ? "撤销顶点 · Ctrl+Z" : "撤销顶点"}</span>
             </button>
             <button
               type="button"
@@ -2717,7 +2739,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             </span>
           </div>
           <div className="text-[10px] text-[#0071e3] font-semibold pt-0.5 border-t border-slate-900/[0.06]">
-            点击地块联动多维诊断雷达与靶向锁定
+            点击可查看地块详情，不会改变设计地块
           </div>
         </div>
       ))}

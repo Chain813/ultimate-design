@@ -8,6 +8,9 @@ import struct
 import numpy as np
 import pytest
 
+from test_diagnosis_ownership import PID, scene  # noqa: F401
+from test_plot_observations import complete
+
 from src.config.paths import DATA_FILES
 from src.core.runtime_adapter import get_active_project_id, runtime_state
 from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID, SpatialEngineV2, get_spatial_engine_v2
@@ -82,8 +85,29 @@ def test_build_fused_plots_table_and_geojson(engine: SpatialEngineV2):
     assert geojson["features"][0]["geometry"]["type"] in ("Polygon", "MultiPolygon")
 
 
-def test_compute_ahp_mpi_ranking_and_overrides(engine: SpatialEngineV2):
-    res = engine.compute_ahp_mpi(project_id=DEFAULT_PROJECT_ID)
+def test_demo_rejects_unverified_floor_ranking(engine: SpatialEngineV2):
+    demo = engine.compute_ahp_mpi(project_id=DEFAULT_PROJECT_ID)
+    assert not demo["ranking"] and demo["top_score"] is None
+    assert len(demo["incomplete"]) == 5
+    assert all(row["mpi_score"] is None and "avg_floor" in row["missing_metrics"] for row in demo["incomplete"])
+
+
+def test_compute_ahp_mpi_ranking_and_overrides(scene):
+    # Exercise real spatial joins using a complete five-parcel, in-memory survey.
+    engine, db, _ = scene
+    db.execute("""
+        INSERT INTO plots SELECT i, concat('QA', i), 11000.0, x, 30.0, x+.001, 30.001,
+          ST_MakeEnvelope(x, 30, x+.001, 30.001) FROM (VALUES (2,104.2),(3,104.3),(4,104.4)) t(i,x);
+        INSERT INTO buildings SELECT plot_id, 3, 9.0, false, min_lon, max_lon, min_lat, max_lat,
+          ST_MakeEnvelope(min_lon,min_lat,min_lon+.0005,min_lat+.0005), 3 FROM plots WHERE plot_id >= 2;
+        INSERT INTO poi SELECT name, min_lon+.0005, min_lat+.0005, ST_Centroid(geom) FROM plots WHERE plot_id >= 2;
+        INSERT INTO traffic SELECT 0, 0, geom FROM poi WHERE lon > 104.15;
+        INSERT INTO gvi SELECT 12, 25, 0, 0, lon, lat, geom FROM poi WHERE lon > 104.15;
+    """)
+    complete(db)
+    res = engine.compute_ahp_mpi(project_id=PID)
+    assert len(res["radar_by_plot"]) == len(res["radar_by_plot_id"]) == 5
+    assert not res["simulated"] and not res["incomplete"]
     ranking = res["ranking"]
     assert len(ranking) == 5
     scores = [item["mpi_score"] for item in ranking]
@@ -103,16 +127,30 @@ def test_compute_ahp_mpi_ranking_and_overrides(engine: SpatialEngineV2):
         assert set(radar.keys()) == expected_dims
         assert all(0.0 <= val <= 100.0 for val in radar.values())
 
-    # Test custom weights and metric overrides
-    target_name = ranking[-1]["name"]
-    res_ov = engine.compute_ahp_mpi(
-        weights={"poi_vitality": 0.70, "green_quality": 0.10, "far_gap": 0.10, "bldg_density": 0.05, "traffic_access": 0.05},
-        overrides={target_name: {"poi_count": 200, "poi_density": 80.0}},
-        project_id=DEFAULT_PROJECT_ID,
-    )
-    ov_entry = next(item for item in res_ov["ranking"] if item["name"] == target_name)
-    orig_entry = next(item for item in ranking if item["name"] == target_name)
+    # Compare with identical weights, change the target only, and never rewrite measurements.
+    target_id = str(ranking[-1]["plot_id"])
+    weights = {"poi_vitality": 0.70, "green_quality": 0.10, "far_gap": 0.10, "bldg_density": 0.05, "traffic_access": 0.05}
+    baseline = engine.compute_ahp_mpi(weights=weights, project_id=PID)
+    assert baseline["weights"] == pytest.approx(weights)
+    scores = {str(r["plot_id"]): r for r in baseline["ranking"]}
+    orig_entry = scores[target_id]
+    with pytest.raises(ValueError):
+        engine.compute_ahp_mpi(overrides={orig_entry["name"]: {"gvi": 0}}, project_id=PID)
+    res_ov = engine.compute_ahp_mpi(weights=weights, overrides={target_id: {"gvi": 0}}, project_id=PID)
+    assert res_ov["simulated"] and all(not p["comparable"] for p in res_ov["ranking"])
+    by_id = {str(r["plot_id"]): r for r in res_ov["ranking"]}
+    assert set(by_id) == set(scores)
+    assert all(by_id[i]["mpi_score"] == r["mpi_score"] for i, r in scores.items() if i != target_id)
+    ov_entry = by_id[target_id]
+    assert ov_entry["gvi_mean"] == orig_entry["gvi_mean"] > 0
     assert ov_entry["mpi_score"] > orig_entry["mpi_score"]
+
+    # POI input is a field observation, not a name-based override. Test it through the data source.
+    db.execute("INSERT INTO poi SELECT p.* FROM poi p, range(199) WHERE p.name=?", [orig_entry["name"]])
+    updated = engine.compute_ahp_mpi(weights=weights, project_id=PID)
+    measured = next(r for r in updated["ranking"] if str(r["plot_id"]) == target_id)
+    assert measured["poi_count"] == 200 and measured["poi_density"] > orig_entry["poi_density"]
+    assert measured["mpi_score"] > orig_entry["mpi_score"] and not updated["simulated"]
 
 
 def test_analyze_full_network_syntax_no_truncation_no_outliers(engine: SpatialEngineV2):

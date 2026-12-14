@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   Bot,
@@ -20,6 +20,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { UrbanDrawLedger } from "./UrbanDrawLedger";
 import { AppleButton } from "../ui";
 import {
   apiGet,
@@ -27,7 +28,8 @@ import {
   apiPut,
   deleteUrbanDrawSession,
 } from "../../services/apiClient";
-import { useStudioStore } from "../../store/useStudioStore";
+import { registerSettingsCloseGuard, useStudioStore } from "../../store/useStudioStore";
+import { hasDraft, modelRows, settingsSnapshot, type SettingsSnapshot } from "./settingsDraft";
 import {
 extractUrlOrigin,trapFocusOnKeyDown
 } from "../../utils/metrics";
@@ -95,6 +97,34 @@ function normalizeUrlCompare(url?: string | null): string {
     .replace(/\/+$/, "")
     .toLowerCase();
 }
+const EMPTY_FORM: SystemSettingsPayload = {
+  llm_provider: "deepseek",
+  llm_model: "deepseek-chat",
+  llm_base_url: "https://api.deepseek.com/chat/completions",
+  llm_api_key: "",
+  llm_api_key_masked: "",
+  image_provider: "auto",
+  gemini_api_key: "",
+  gemini_api_key_masked: "",
+  has_gemini_key: false,
+  gemini_base_url: OFFICIAL_GOOGLE_GEMINI_URL,
+  gemini_image_model: "gemini-nano-banana-3",
+  sd_api_url: "http://127.0.0.1:7860",
+  student_name: "",
+  student_id: "",
+  student_school: "",
+  student_major: "城乡规划",
+  course_name: "城市更新与城市设计课程作业",
+};
+
+// Toolbar deep links focus the outer anchor; opening Settings itself never
+// reveals the account. Ordinary focus within a disclosure leaves it alone.
+function revealSection(e: React.FocusEvent<HTMLElement>) {
+  if (e.target !== e.currentTarget) return;
+  const details = e.currentTarget.querySelector("details");
+  if (details) details.open = true;
+}
+
 export function SettingsSheet() {
   const {
     settingsOpen,
@@ -103,31 +133,67 @@ export function SettingsSheet() {
     refreshSystemHud,
     urbanDrawSession,
     urbanDrawWallet,
+    urbanDrawWalletLoading,
     refreshUrbanDrawState,
     openUrbanDrawRecharge,
   } = useStudioStore();
   const settingsDialogRef = useRef<HTMLDivElement | null>(null);
   const settingsOpenerRef = useRef<HTMLElement | null>(null);
   const prevSettingsOpenRef = useRef(false);
-  const [settingsForm, setSettingsForm] = useState<SystemSettingsPayload>({
-    llm_provider: "deepseek",
-    llm_model: "deepseek-chat",
-    llm_base_url: "https://api.deepseek.com/chat/completions",
-    llm_api_key: "",
-    llm_api_key_masked: "",
-    image_provider: "auto",
-    gemini_api_key: "",
-    gemini_api_key_masked: "",
-    has_gemini_key: false,
-    gemini_base_url: OFFICIAL_GOOGLE_GEMINI_URL,
-    gemini_image_model: "gemini-nano-banana-3",
-    sd_api_url: "http://127.0.0.1:7860",
-    student_name: "",
-    student_id: "",
-    student_school: "",
-    student_major: "城乡规划",
-    course_name: "城市更新与城市设计课程作业",
+  const [settingsForm, applyForm] = useState(EMPTY_FORM);
+  const [baseline, setBaseline] = useState<SettingsSnapshot | null>(null);
+  const [editor, setEditor] = useState<"text" | "image" | "video" | null>(null);
+  const [textCheck, setTextCheck] = useState<boolean | null>(null);
+  const [asking, setAsking] = useState(false);
+  const confirmRef = useRef<HTMLDivElement | null>(null);
+  const returnFocus = useRef<HTMLElement | null>(null);
+  const pendingClose = useRef<(() => void) | null>(null);
+  const saving = useRef(false);
+  const revision = useRef(0);
+  const dirty = hasDraft(settingsForm, baseline);
+  const setSettingsForm = (change: React.SetStateAction<SystemSettingsPayload>) => {
+    if (saving.current || !baseline) return;
+    revision.current++;
+    setTextCheck(null);
+    setImageTestFeedback(null);
+    setSettingsFeedback(null);
+    applyForm(change);
+  };
+
+  const continueEditing = () => {
+    if (saving.current) return;
+    pendingClose.current = null;
+    setAsking(false);
+  };
+  const finishClose = () => {
+    const proceed = pendingClose.current;
+    pendingClose.current = null;
+    returnFocus.current = null;
+    setAsking(false);
+    proceed?.();
+  };
+  useLayoutEffect(() => {
+    if (!settingsOpen) return;
+    return registerSettingsCloseGuard((proceed) => {
+      if (saving.current) {
+        pendingClose.current ??= proceed;
+      } else if (asking) {
+        continueEditing();
+      } else if (dirty) {
+        returnFocus.current = document.activeElement as HTMLElement | null;
+        pendingClose.current = proceed;
+        setAsking(true);
+      } else proceed();
+    });
   });
+  useLayoutEffect(() => {
+    if (!asking && settingsOpen && returnFocus.current) {
+      const target = returnFocus.current;
+      returnFocus.current = null;
+      if (target.isConnected) target.focus();
+      else settingsDialogRef.current?.focus();
+    }
+  }, [asking, settingsOpen]);
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [testingLlm, setTestingLlm] = useState(false);
   const [unlockFps, setUnlockFps] = useState(false);
@@ -245,14 +311,20 @@ export function SettingsSheet() {
   };
 
   const testLlm = async () => {
+    if (!baseline || saving.current || testingLlm) return;
+    const check = revision.current;
     setTestingLlm(true);
     try {
-      const response = await apiPost<{ message: string }>("/api/v1/system/settings/test-llm", {
+      const response = await apiPost<{ ok: boolean }>("/api/v1/system/settings/test-llm", {
         model: settingsForm.llm_model, base_url: settingsForm.llm_base_url, api_key: settingsForm.llm_api_key,
       });
-      setSettingsFeedback(response.message);
-    } catch (cause) {
-      setSettingsFeedback("连接测试失败：" + String(cause));
+      if (check !== revision.current) return;
+      setTextCheck(response.ok === true);
+      setSettingsFeedback(response.ok === true ? "文本连接测试通过。" : "连接测试失败，请检查文本服务配置。");
+    } catch {
+      if (check !== revision.current) return;
+      setTextCheck(false);
+      setSettingsFeedback("连接测试失败，请检查文本服务配置。");
     } finally {
       setTestingLlm(false);
     }
@@ -306,19 +378,25 @@ export function SettingsSheet() {
     }
   }, [settingsOpen]);
   useEffect(() => {
+    setBaseline(null);
+    applyForm(EMPTY_FORM);
+    setTextCheck(null);
+    setEditor(null);
     if (!settingsOpen) return;
+    let current = true;
     setSettingsFeedback(null);
     setImageTestFeedback(null);
     setUrbanDrawFeedback(null);
     void refreshUrbanDrawState();
     void window.udDesktop?.getUrbanDrawAccount?.()
       .then((acct) => {
-        if (acct) setUrbanDrawAccount(acct);
+        if (current && acct) setUrbanDrawAccount(acct);
       })
       .catch(() => {});
     apiGet<SystemSettingsPayload>("/api/v1/system/settings")
       .then((res) => {
-        if (res && typeof res === "object") {
+        if (!current) return;
+        if (res?.status === "ok") {
           const loadedBaseUrl =
             res.gemini_base_url || OFFICIAL_GOOGLE_GEMINI_URL;
           const loadedLlmUrl =
@@ -332,31 +410,34 @@ export function SettingsSheet() {
             res.llm_model ||
             (loadedLlmProvider === "urbandraw" ? "deepseek-flash" : "deepseek-chat");
           setSavedGeminiOrigin(extractUrlOrigin(loadedBaseUrl));
-          setSettingsForm((prev) => ({
-            ...prev,
-            ...res,
+          const loaded: SystemSettingsPayload = {
+            ...EMPTY_FORM,
+            ...settingsSnapshot(res),
             llm_provider: loadedLlmProvider,
             llm_model: loadedLlmModel,
             llm_base_url: loadedLlmUrl,
             llm_api_key: "",
             llm_api_key_masked:
               res.api_key_masked ?? res.llm_api_key_masked ?? "",
-            image_provider: res.image_provider || prev.image_provider || "auto",
+            image_provider: res.image_provider || "auto",
             gemini_api_key: "",
             gemini_api_key_masked: res.gemini_api_key_masked ?? "",
             has_gemini_key: Boolean(res.has_gemini_key),
             gemini_base_url: loadedBaseUrl,
             gemini_image_model:
-              res.gemini_image_model || prev.gemini_image_model || "gemini-nano-banana-3",
-            sd_api_url: res.sd_url || res.sd_api_url || prev.sd_api_url,
+              res.gemini_image_model || EMPTY_FORM.gemini_image_model,
+            sd_api_url: res.sd_url || res.sd_api_url || EMPTY_FORM.sd_api_url,
             baidu_ak: "",
             baidu_ak_masked: res.baidu_ak_masked ?? "",
-          }));
-        }
+          };
+          applyForm(loaded);
+          setBaseline(settingsSnapshot(loaded));
+        } else setSettingsFeedback("读取设置失败，请关闭后重试。");
       })
       .catch(() => {
-        // Keep defaults
+        if (current) setSettingsFeedback("读取设置失败，请关闭后重试。");
       });
+    return () => { current = false; revision.current++; };
   }, [settingsOpen]);
   const normalizedGeminiUrl = normalizeUrlCompare(settingsForm.gemini_base_url);
   const isUrbanDrawPresetActive =
@@ -390,11 +471,11 @@ export function SettingsSheet() {
     !(isUrbanDrawPresetActive && effectiveUrbanDrawConnected);
 
   const handleUrbanDrawOneClickLogin = async () => {
-    if (urbanDrawLoggingIn) return;
+    if (urbanDrawLoggingIn || saving.current || !baseline) return;
     if (!window.udDesktop?.startUrbanDrawLogin) {
       setUrbanDrawFeedback({
         tone: "info",
-        text: "一键浏览器授权仅在桌面端客户端可用；浏览器开发模式请在下方手动粘贴 ud_live_ 密钥。",
+        text: "一键浏览器授权仅在桌面端客户端可用；浏览器开发模式请在「图片 → 修改」中配置连接。",
       });
       return;
     }
@@ -447,7 +528,7 @@ export function SettingsSheet() {
         }));
 
         if (!hasSavedCustomThirdPartyKey) {
-          await apiPut("/api/v1/system/settings", {
+          const receipt = await apiPut<SystemSettingsPayload>("/api/v1/system/settings", {
             image_provider: nextProvider,
             gemini_base_url: URBANDRAW_CLOUD_URL,
             gemini_image_model:
@@ -462,6 +543,15 @@ export function SettingsSheet() {
                 }
               : {}),
           });
+          if (receipt?.status !== "ok") throw new Error("连接配置未保存。");
+          // This action only commits the connection fields. Keep unrelated edits dirty.
+          setBaseline((prev) => prev && settingsSnapshot({
+            ...prev, image_provider: receipt.image_provider || nextProvider,
+            gemini_base_url: receipt.gemini_base_url || URBANDRAW_CLOUD_URL,
+            gemini_image_model: receipt.gemini_image_model || settingsForm.gemini_image_model,
+            ...(shouldAutoSwitchLlm ? { llm_provider: "urbandraw", llm_base_url: URBANDRAW_LLM_CHAT_URL,
+              llm_model: receipt.model || nextLlmModel } : {}),
+          }));
           setSavedGeminiOrigin(extractUrlOrigin(URBANDRAW_CLOUD_URL));
           await Promise.all([refreshSystemHud(), refreshUrbanDrawState()]);
           setUrbanDrawFeedback({
@@ -543,6 +633,8 @@ export function SettingsSheet() {
     }
   };
   const handleTestImageConnection = async () => {
+    if (!baseline || saving.current || imageTesting) return;
+    const check = revision.current;
     const providerMode = settingsForm.image_provider || "auto";
     if (
       (providerMode === "auto" || providerMode === "gemini") &&
@@ -567,6 +659,7 @@ export function SettingsSheet() {
           settingsForm.gemini_image_model || "gemini-nano-banana-3",
         sd_url: settingsForm.sd_api_url || "http://127.0.0.1:7860",
       });
+      if (check !== revision.current) return;
       const rawBalance =
         res?.balance_yuan !== undefined &&
         res?.balance_yuan !== null &&
@@ -579,26 +672,28 @@ export function SettingsSheet() {
           : undefined;
 
       setImageTestFeedback({
-        ok: Boolean(res?.ok),
-        message: String(
-          res?.message || (res?.ok ? "生图接口连接正常" : "未能连通生图服务")
-        ),
+        ok: res?.ok === true,
+        message: res?.ok === true ? "生图接口连接正常" : "未能连通生图服务，请检查配置。",
         latencyMs: rawLatency,
         balanceYuan: rawBalance,
         model: res?.model ? String(res.model) : undefined,
       });
-    } catch (err: any) {
+    } catch {
+      if (check !== revision.current) return;
       setImageTestFeedback({
         ok: false,
-        message: `测试失败：${err?.message || String(err)}`,
+        message: "测试失败，请检查图片服务配置。",
       });
     } finally {
       setImageTesting(false);
     }
   };
 
-  const handleSaveSettings = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSaveSettings = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (saving.current || !dirty || urbanDrawLoggingIn || (asking && e)) return;
+    saving.current = true;
+    revision.current++;
     setSettingsSaving(true);
     setSettingsFeedback(null);
     try {
@@ -633,7 +728,7 @@ export function SettingsSheet() {
       payload.course_name =
         settingsForm.course_name || "城市更新与城市设计课程作业";
       const saved = await apiPut<any>("/api/v1/system/settings", payload);
-      await Promise.all([refreshSystemHud(), refreshUrbanDrawState()]);
+      if (saved?.status !== "ok") throw new Error("missing save acknowledgement");
       const persistedGeminiUrl =
         saved?.gemini_base_url ||
         settingsForm.gemini_base_url?.trim() ||
@@ -644,77 +739,44 @@ export function SettingsSheet() {
           ? "已保存新接口地址并清除旧站点密钥。请填入新密钥以启用云端生图。"
           : "设置已保存并立即生效。"
       );
-      setSettingsForm((prev) => ({
-        ...prev,
-        llm_api_key: "",
-        gemini_api_key: "",
-        baidu_ak: "",
-        llm_api_key_masked:
-          saved?.api_key_masked ?? prev.llm_api_key_masked ?? "",
-        gemini_api_key_masked: saved?.gemini_api_key_masked ?? "",
+      const persisted: SystemSettingsPayload = {
+        ...settingsSnapshot({ ...settingsForm, ...saved }),
+        llm_model: saved.model ?? settingsForm.llm_model,
+        llm_base_url: saved.base_url ?? settingsForm.llm_base_url,
+        sd_api_url: saved.sd_url ?? settingsForm.sd_api_url,
         gemini_base_url: persistedGeminiUrl,
-        has_gemini_key: Boolean(saved?.has_gemini_key),
-        baidu_ak_masked: saved?.baidu_ak_masked ?? prev.baidu_ak_masked ?? "",
-      }));
-    } catch (err: any) {
-      setSettingsFeedback(`保存失败：${err.message || String(err)}`);
+        llm_api_key: "", gemini_api_key: "", baidu_ak: "",
+        llm_api_key_masked: saved.api_key_masked ?? settingsForm.llm_api_key_masked ?? "",
+        gemini_api_key_masked: saved.gemini_api_key_masked ?? "",
+        has_gemini_key: Boolean(saved.has_gemini_key),
+        baidu_ak_masked: saved.baidu_ak_masked ?? settingsForm.baidu_ak_masked ?? "",
+      };
+      applyForm(persisted);
+      setBaseline(settingsSnapshot(persisted));
+      setTextCheck(null);
+      setImageTestFeedback(null);
+      if (pendingClose.current) finishClose();
+      // A failed HUD refresh must never offer to save a successful PUT again.
+      void Promise.allSettled([Promise.resolve().then(() => refreshSystemHud()), Promise.resolve().then(() => refreshUrbanDrawState())]);
+    } catch {
+      pendingClose.current = null;
+      setAsking(false);
+      setSettingsFeedback("保存失败，已保留修改，请重试。");
     } finally {
+      saving.current = false;
       setSettingsSaving(false);
     }
   };
   if (!settingsOpen) return null;
-  return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="模型与生图设置"
-      onClick={() => setSettingsOpen(false)}
-      onKeyDown={(e) => trapFocusOnKeyDown(e, settingsDialogRef.current)}
-      className="ud-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4"
-    >
-      <div
-        ref={settingsDialogRef}
-        tabIndex={-1}
-        onClick={(e) => e.stopPropagation()}
-        className="ud-modal-panel flex max-h-[88vh] w-full max-w-[624px] flex-col overflow-hidden rounded-[var(--radius-sheet)] border border-[var(--separator)] bg-[var(--surface-paper)] outline-none"
-      >
-        {/* Sticky Modal Header */}
-        <header className="flex shrink-0 items-center justify-between border-b border-[var(--separator)] bg-[var(--surface-paper)] px-6 pb-3.5 pt-5">
-          <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-[10px] bg-[var(--accent-tint)] text-[var(--accent)]">
-              <Cpu className="h-5 w-5" />
-            </div>
-            <div>
-              <h2 className="text-[16px] font-semibold tracking-[-0.015em] text-[var(--label-primary)]">
-                模型与生图设置
-              </h2>
-              <p className="text-[12px] text-[var(--label-secondary)]">
-                一键登录 UrbanDraw 免配密钥直连云端生图与 4 档文本推演；空间计算与图纸导出可本地运行。
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <kbd className="hidden rounded-md border border-[var(--separator)] bg-[var(--surface-secondary)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--label-secondary)] sm:inline-block">
-              Esc
-            </kbd>
-            <button
-              type="button"
-              aria-label="关闭设置"
-              onClick={() => setSettingsOpen(false)}
-              className="rounded-lg p-1.5 text-[var(--label-secondary)] hover:bg-[var(--surface-secondary)] hover:text-[var(--label-primary)]"
-            >
-              <X className="h-5 w-5" />
-            </button>
-          </div>
-        </header>
-
-        <form
-          onSubmit={handleSaveSettings}
-          className="flex min-h-0 flex-1 flex-col overflow-hidden"
-        >
-          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-4">
+  const models = modelRows(settingsForm,
+    isUrbanDrawPresetActive ? "UrbanDraw" : isGoogleDefaultActive ? "Google" : "自定义云端",
+    effectiveUrbanDrawConnected, geminiNeedsNewKeyForHost, textCheck, imageTestFeedback?.ok ?? null);
+  const summary = "cursor-pointer select-none text-[13px] font-semibold text-[var(--label-primary)]";
+  const utilities = (
+    <>
             {/* Local Engines & Desktop Diagnostics */}
-            <section className="space-y-2.5">
+            <details className="apple-inset-group space-y-2.5 p-3.5">
+              <summary className={summary}>本地引擎与设备</summary>
               <div className="grid grid-cols-3 gap-2.5">
                 <div className="apple-stat-tile">
                   <div className="text-[11px] text-[var(--label-secondary)]">空间数据库</div>
@@ -746,14 +808,6 @@ export function SettingsSheet() {
               </div>
 
               <div className="flex flex-wrap items-center gap-2 text-[12px]">
-                <AppleButton
-                  variant="bordered"
-                  size="sm"
-                  onClick={() => void testLlm()}
-                  disabled={testingLlm}
-                >
-                  {testingLlm ? "正在测试…" : "测试对话模型"}
-                </AppleButton>
                 {window.udDesktop?.openHardwareDiagnostics && (
                   <AppleButton
                     variant="bordered"
@@ -780,12 +834,17 @@ export function SettingsSheet() {
                   </span>
                 )}
               </div>
-
+            </details>
               {window.udDesktop && (
                 <div
+                  id="ud-version-section"
+                  tabIndex={-1}
+                  onFocus={revealSection}
                   data-testid="hot-update-section"
                   className="apple-inset-group space-y-2.5 p-3.5"
                 >
+                  <details className="space-y-2.5">
+                    <summary className={summary}>版本与更新 · {update.title}</summary>
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[var(--label-primary)]">
                       <RefreshCw className="h-3.5 w-3.5 text-[var(--accent)]" />
@@ -922,7 +981,7 @@ export function SettingsSheet() {
 
                   <details className="text-[11px] text-[var(--label-secondary)]">
                     <summary className="cursor-pointer select-none hover:text-[var(--label-primary)]">
-                      更新源地址（默认 GitHub Releases，可替换为校内网/镜像源）
+                      更新源地址（仅用于检查更新，不随模型配置保存）
                     </summary>
                     <input
                       type="url"
@@ -932,15 +991,20 @@ export function SettingsSheet() {
                       className="apple-field mt-1.5 w-full font-mono text-[11px]"
                     />
                   </details>
+                  </details>
                 </div>
               )}
-            </section>
 
             {/* Unified UrbanDraw Cloud Account Card (Keyless Image + Video + 4-Tier Text) */}
             <section
+              id="ud-account-section"
+              tabIndex={-1}
+              onFocus={revealSection}
               data-testid="urbandraw-device-auth-card"
               className="apple-inset-group space-y-2.5 p-4"
             >
+              <details className="space-y-2.5">
+                <summary className={summary}>账户与余额 · UrbanDraw</summary>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--label-primary)]">
@@ -959,11 +1023,6 @@ export function SettingsSheet() {
                       {connectedDeviceDisplay && (
                         <span className="text-[11px] text-[var(--label-tertiary)]">
                           · 设备 {connectedDeviceDisplay}
-                        </span>
-                      )}
-                      {urbanDrawWallet?.available && urbanDrawWallet.balance_yuan != null && (
-                        <span className="rounded-full bg-[var(--surface-secondary)] px-2 py-0.5 text-[11px] font-medium text-[var(--label-primary)] ud-tabular">
-                          余额 ¥{Number(urbanDrawWallet.balance_yuan).toFixed(2)}
                         </span>
                       )}
                     </div>
@@ -1015,6 +1074,7 @@ export function SettingsSheet() {
                       variant="prominent"
                       size="sm"
                       data-testid="urbandraw-one-click-login-btn"
+                      disabled={!baseline || settingsSaving}
                       onClick={() => void handleUrbanDrawOneClickLogin()}
                     >
                       <LogIn className="h-3.5 w-3.5" />
@@ -1026,7 +1086,7 @@ export function SettingsSheet() {
 
               {effectiveUrbanDrawConnected && !urbanDrawFeedback && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-[9px] bg-[var(--surface-secondary)]/65 px-3 py-1.5 text-[11.5px] text-[var(--label-secondary)]">
-                  <span>已免密钥接通云端接口，下方选择模型即可直接使用，无需填写任何密钥。</span>
+                  <span>已免密钥接通云端接口，在模型设置中选择 UrbanDraw 即可使用。</span>
                   <a
                     href={URBANDRAW_WEB_URL}
                     target="_blank"
@@ -1072,16 +1132,97 @@ export function SettingsSheet() {
                   {urbanDrawFeedback.text}
                 </div>
               )}
+              {!urbanDrawWalletLoading && !settingsSaving && !urbanDrawLoggingIn && !urbanDrawDisconnecting &&
+                urbanDrawWallet?.connected &&
+                (urbanDrawWallet.auth_mode === "device" ? effectiveUrbanDrawConnected : !effectiveUrbanDrawConnected) && (
+                  <UrbanDrawLedger wallet={urbanDrawWallet} />
+                )}
+              </details>
             </section>
 
+    </>
+  );
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="设置"
+      onClick={() => setSettingsOpen(false)}
+      onKeyDown={(e) => trapFocusOnKeyDown(e, asking ? confirmRef.current : settingsDialogRef.current)}
+      className="ud-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4"
+    >
+      <div
+        ref={settingsDialogRef}
+        inert={asking}
+        tabIndex={-1}
+        onClick={(e) => e.stopPropagation()}
+        className="ud-modal-panel flex max-h-[88vh] w-full max-w-[624px] flex-col overflow-hidden rounded-[var(--radius-sheet)] border border-[var(--separator)] bg-[var(--surface-paper)] outline-none"
+      >
+        {/* Sticky Modal Header */}
+        <header className="flex shrink-0 items-center justify-between border-b border-[var(--separator)] bg-[var(--surface-paper)] px-6 pb-3.5 pt-5">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-[10px] bg-[var(--accent-tint)] text-[var(--accent)]">
+              <Cpu className="h-5 w-5" />
+            </div>
+            <div>
+              <h2 className="text-[16px] font-semibold tracking-[-0.015em] text-[var(--label-primary)]">
+                设置
+              </h2>
+              <p className="text-[12px] text-[var(--label-secondary)]">
+                管理默认连接。画幅、质量与首尾帧在生成时设置。
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <kbd className="hidden rounded-md border border-[var(--separator)] bg-[var(--surface-secondary)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--label-secondary)] sm:inline-block">
+              Esc
+            </kbd>
+            <button
+              type="button"
+              aria-label="关闭设置"
+              onClick={() => setSettingsOpen(false)}
+              className="rounded-lg p-1.5 text-[var(--label-secondary)] hover:bg-[var(--surface-secondary)] hover:text-[var(--label-primary)]"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
+        </header>
+
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-4">
+            <form id="ud-model-settings" onSubmit={handleSaveSettings}>
+              <fieldset disabled={!baseline || settingsSaving || urbanDrawLoggingIn} className="min-w-0 space-y-3">
+                {baseline ? (
+                  <section data-testid="settings-models" aria-label="默认模型与连接"
+                    className="apple-inset-group divide-y divide-[var(--separator)] px-3.5">
+                    {models.map(row => (
+                      <div key={row.key} className="flex items-center gap-3 py-3">
+                        <span className="shrink-0 text-[13px] font-semibold">{row.title}</span>
+                        <div className="min-w-0 flex-1">
+                          <p className="break-words text-[12.5px] text-[var(--label-primary)]">{row.service} · {row.model}</p>
+                          <p className="text-[11.5px] text-[var(--label-secondary)]">{row.status}</p>
+                        </div>
+                        <AppleButton type="button" size="sm" data-testid={"settings-change-" + row.key}
+                          aria-expanded={editor === row.key}
+                          aria-controls={row.key === "text" ? "settings-text-editor" : "settings-video-connection"}
+                          aria-label={(editor === row.key ? "收起" : "修改") + row.title + "连接"}
+                          onClick={() => setEditor(editor === row.key ? null : row.key)}>
+                          {editor === row.key ? "收起" : row.key === "video" ? "修改共享连接" : "修改"}
+                        </AppleButton>
+                      </div>
+                    ))}
+                  </section>
+                ) : <p role="status">{settingsFeedback || "正在读取设置…"}</p>}
+
             {/* Group 1: LLM Reasoning Engine */}
-            <section className="apple-inset-group space-y-3 p-4">
+            <section id="settings-text-editor" hidden={editor !== "text"} className="apple-inset-group space-y-3 p-4">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--label-primary)]">
                   <Bot className="h-4 w-4 text-[var(--accent)]" />
                   <span>对话与文本推演模型</span>
                 </div>
                 <AppleButton
+                  data-testid="settings-test-text"
                   variant="tinted"
                   size="sm"
                   onClick={() => void testLlm()}
@@ -1246,7 +1387,7 @@ export function SettingsSheet() {
                         </span>
                       </>
                     ) : (
-                      <span>请先在上方点击「一键登录 UrbanDraw」完成免密钥授权，即可直接调用 4 档文本模型。</span>
+                      <span>请先在「账户与余额」中点击「一键登录 UrbanDraw」完成免密钥授权，即可直接调用 4 档文本模型。</span>
                     )}
                   </div>
                 </div>
@@ -1280,7 +1421,7 @@ export function SettingsSheet() {
                               className="ml-1.5 font-normal"
                               style={{ color: "var(--status-ok)" }}
                             >
-                              已保存 {settingsForm.llm_api_key_masked}
+                              已保存
                             </span>
                           )}
                         </label>
@@ -1313,13 +1454,13 @@ export function SettingsSheet() {
             </section>
 
             {/* Group 2: AI Image Generation Engine */}
-            <section className="apple-inset-group space-y-3 p-4">
+            <section id="settings-video-connection" hidden={editor !== "image" && editor !== "video"} className="apple-inset-group space-y-3 p-4">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--label-primary)]">
                   <Sparkles className="h-4 w-4 text-[var(--accent)]" />
-                  <span>AI 效果图生图与视频接口</span>
+                  <span>{editor === "video" ? "视频与云端生图共用连接" : "图片生成服务"}</span>
                 </div>
-                <AppleButton
+                {editor !== "video" && <AppleButton
                   variant="tinted"
                   size="sm"
                   data-testid="test-image-conn-btn"
@@ -1332,10 +1473,14 @@ export function SettingsSheet() {
                     <Zap className="h-3.5 w-3.5" />
                   )}
                   <span>测试连接</span>
-                </AppleButton>
+                </AppleButton>}
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              {editor === "video" ? (
+                <p className="text-[12px] text-[var(--label-secondary)]">
+                  视频使用 Omni 1.2 Flash。修改此处也会影响云端生图；图片连接测试不能验证视频权限。
+                </p>
+              ) : <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="mb-1 block text-[11.5px] font-medium text-[var(--label-secondary)]">
                     生图引擎
@@ -1392,13 +1537,13 @@ export function SettingsSheet() {
                     </select>
                   </div>
                 )}
-              </div>
+              </div>}
 
-              {(settingsForm.image_provider === "auto" ||
+              {(editor === "video" || settingsForm.image_provider === "auto" ||
                 settingsForm.image_provider === "gemini" ||
                 !settingsForm.image_provider) && (
                 <>
-                  {effectiveUrbanDrawConnected && isUrbanDrawPresetActive && (
+                  {editor !== "video" && effectiveUrbanDrawConnected && isUrbanDrawPresetActive && (
                     <div
                       data-testid="urbandraw-image-ready-pill"
                       className="flex items-center gap-1.5 rounded-[10px] border px-3 py-2 text-[11.5px] font-medium"
@@ -1441,7 +1586,7 @@ export function SettingsSheet() {
                                 className="ml-1.5 font-normal"
                                 style={{ color: "var(--status-ok)" }}
                               >
-                                已保存 {settingsForm.gemini_api_key_masked}
+                                已保存
                               </span>
                             )}
                           </label>
@@ -1563,7 +1708,7 @@ export function SettingsSheet() {
               )}
 
               {/* Connection Test Feedback */}
-              {imageTestFeedback && (
+              {editor !== "video" && imageTestFeedback && (
                 <div
                   data-testid="image-test-feedback"
                   className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border px-3 py-2 text-[12px]"
@@ -1613,7 +1758,7 @@ export function SettingsSheet() {
                 </div>
               )}
 
-              <details className="pt-0.5 text-[11.5px] text-[var(--label-secondary)]">
+              <details hidden={editor === "video"} className="pt-0.5 text-[11.5px] text-[var(--label-secondary)]">
                 <summary className="cursor-pointer select-none font-medium text-[var(--label-primary)]">
                   本地 Stable Diffusion WebUI 端口（可选）
                 </summary>
@@ -1636,7 +1781,8 @@ export function SettingsSheet() {
             </section>
 
             {/* Group 3: Streetview AK & Titleblock */}
-            <section className="apple-inset-group space-y-3 p-4">
+            <details className="apple-inset-group space-y-3 p-3.5">
+              <summary className={summary}>街景服务与图签署名</summary>
               <div>
                 <div className="mb-1 flex items-center justify-between gap-2">
                   <label className="block text-[11.5px] font-medium text-[var(--label-secondary)]">
@@ -1646,7 +1792,7 @@ export function SettingsSheet() {
                         className="ml-1.5 font-normal"
                         style={{ color: "var(--status-ok)" }}
                       >
-                        已保存 {settingsForm.baidu_ak_masked}
+                        已保存
                       </span>
                     )}
                   </label>
@@ -1730,7 +1876,10 @@ export function SettingsSheet() {
                   />
                 </div>
               </div>
-            </section>
+            </details>
+              </fieldset>
+            </form>
+            {utilities}
           </div>
 
           {/* Sticky Footer */}
@@ -1738,6 +1887,7 @@ export function SettingsSheet() {
             <div className="min-w-0 flex-1">
               {settingsFeedback ? (
                 <div
+                  role={settingsFeedback.startsWith("保存失败") ? "alert" : "status"}
                   title={settingsFeedback}
                   className="line-clamp-2 rounded-[8px] border px-2.5 py-1.5 text-[11.5px] font-medium"
                   style={
@@ -1759,7 +1909,7 @@ export function SettingsSheet() {
                 </div>
               ) : (
                 <div className="truncate text-[11.5px] text-[var(--label-secondary)]">
-                  配置保存在 ~/.ultimatedesign/config.json
+                  {dirty ? "有未保存的修改" : "模型与图签配置保存在本机"}
                 </div>
               )}
             </div>
@@ -1773,17 +1923,48 @@ export function SettingsSheet() {
               </AppleButton>
               <AppleButton
                 type="submit"
+                form="ud-model-settings"
                 variant="prominent"
                 data-testid="settings-save-btn"
-                disabled={settingsSaving}
+                disabled={settingsSaving || urbanDrawLoggingIn || !dirty}
               >
                 {settingsSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 <span>保存配置</span>
               </AppleButton>
             </div>
           </footer>
-        </form>
+        </div>
       </div>
+      {asking && (
+        <div className="absolute inset-0 flex items-center justify-center bg-black/25 p-4">
+          <div onKeyDown={event => {
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                continueEditing();
+              }
+            }}
+            role="alertdialog" aria-modal="true" aria-labelledby="settings-question"
+            ref={confirmRef} onClick={event => event.stopPropagation()}
+            className="w-full max-w-[410px] space-y-4 rounded-[16px] bg-[var(--surface-paper)] p-5 shadow-xl">
+            <div className="flex items-center justify-between gap-3">
+              <h3 id="settings-question" className="text-[15px] font-semibold">设置有未保存的修改，要保存吗？</h3>
+              <button type="button" aria-label="关闭确认，继续编辑" disabled={settingsSaving} onClick={continueEditing}>
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex flex-wrap justify-end gap-2">
+              <AppleButton data-testid="settings-continue" autoFocus disabled={settingsSaving} onClick={continueEditing}>
+                继续编辑
+              </AppleButton>
+              <AppleButton data-testid="settings-discard" variant="destructive" disabled={settingsSaving}
+                onClick={() => { if (!saving.current) finishClose(); }}>放弃并关闭</AppleButton>
+              <AppleButton data-testid="settings-save-close" variant="prominent" disabled={settingsSaving || urbanDrawLoggingIn}
+                onClick={() => void handleSaveSettings()}>{settingsSaving ? "保存中…" : "保存并关闭"}</AppleButton>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

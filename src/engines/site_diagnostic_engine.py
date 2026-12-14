@@ -121,34 +121,130 @@ def get_plot_diagnostics() -> list[dict]:
     return engine.get_plot_observations(pid)
 
 
+def _score_key(row):
+    value = row.get("plot_id")
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None
+    return str(value).strip() or None
+
+
+def _score_scope(engine, pid):
+    """A bound request can outlive the selected project. Do not repair the registry here."""
+    with engine._lock:
+        path = engine.registry_path
+        stamp = path.stat().st_mtime_ns
+        registry = json.loads(path.read_text(encoding="utf-8"))
+        if (get_active_project_id() != pid or registry.get("active_project_id") != pid
+                or registry["projects"][pid].get("project_id") != pid):
+            return None
+        version = engine.get_project_version(pid)
+        return {"project_id": pid, "active_project_id": pid, "project_version": version,
+                "diagnosis_stamp": f"{stamp}:{version}"}
+
+
+def _published_ranking(engine, pid):
+    # Only the Stage 05 receipt is needed, not other projects or unrelated stage payloads.
+    value = engine._get_connection(pid).execute(
+        "SELECT payload_json FROM stage_bus WHERE stage_code=? AND key=?", ["05", "mpi_ranking"],
+    ).fetchone()
+    return json.loads(value[0]) if value else None
+
+
+def _verified_scores(pid, candidates, ranking):
+    """Only Stage 05's complete, current cohort can supply a formal score."""
+    from duckdb import Error as DatabaseError
+
+    from src.core.plot_observations import SCHEMA
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+    if not isinstance(ranking, list) or not ranking or len(ranking) != len(candidates):
+        return {}
+    by_id = {_score_key(row): row for row in candidates}
+    if (None in by_id or len(by_id) != len(candidates)
+            or any(row.get("observation_schema") != SCHEMA or not row.get("observation_id")
+                   or row.get("project_id", pid) != pid or row.get("missing_layers") != [] for row in candidates)
+            or any(not isinstance(r, dict) or r.get("project_id") != pid for r in ranking)):
+        return {}
+    try:
+        engine = get_spatial_engine_v2()
+        with engine._get_project_lock(pid):
+            scope = _score_scope(engine, pid)
+            if not scope:
+                return {}
+            if pid != DEFAULT_PROJECT_ID:
+                saved = _published_ranking(engine, pid)
+                if not isinstance(saved, list) or len(saved) != len(ranking):
+                    return {}
+                # A newer run can change weights without changing the geometry revision.
+                fields = (*scope, "plot_id", "name", "observation_id", "rank", "mpi_score",
+                          "comparable", "simulated", "missing_metrics", "radar")
+                if any(not isinstance(p, dict) or any(p.get(k) != r.get(k) for k in fields)
+                       for p, r in zip(saved, ranking)):
+                    return {}
+            result = {}
+            for rank, r in enumerate(ranking, 1):
+                key = _score_key(r)
+                plot = by_id.get(key)
+                score = r.get("mpi_score")
+                radar = r.get("radar")
+                if (not plot or key in result or any(r.get(k) != v for k, v in scope.items())
+                        or type(r.get("project_version")) is not int or r.get("observation_schema") != SCHEMA
+                        or r.get("observation_id") != plot["observation_id"] or r.get("name") != plot["name"]
+                        or type(r.get("rank")) is not int or r["rank"] != rank
+                        or r.get("comparable") is not True or r.get("simulated") is not False
+                        or r.get("missing_metrics") != [] or r.get("missing_layers") != []
+                        or not isinstance(score, (int, float)) or metric(score) is None or not 0 <= score <= 100
+                        or not isinstance(radar, dict) or not radar
+                        or not all(isinstance(v, (int, float)) and metric(v) is not None and 0 <= v <= 100
+                                   for v in radar.values())):
+                    return {}
+                result[key] = r
+            return result if _score_scope(engine, pid) == scope else {}
+    except (AttributeError, DatabaseError, KeyError, OSError, TypeError, ValueError, RuntimeError):
+        return {}
+
+
+def _without_score(row):
+    fields = {"mpi", "mpi_score", "MPI 得分", "rank", "radar", "priority", "comparable"}
+    clean = {k: v for k, v in row.items() if k not in fields}
+    if isinstance(clean.get("metrics"), dict):
+        clean["metrics"] = {k: v for k, v in clean["metrics"].items() if k not in fields}
+    return clean
+
+
 def resolve_project_plot(plot_name=None, plot_id=None):
     """Resolve measured data and locked inputs from the same workspace and parcel."""
     from src.workflow.stage_data_bus import get_stage_bus
 
+    pid = get_active_project_id()
     bus = get_stage_bus()
-    candidates = [dict(d) for d in get_plot_diagnostics()]
-    ranking = bus.get("05_mpi_ranking")
-    for r in ranking if isinstance(ranking, list) else []:
-        if isinstance(r, dict):
-            for d in candidates:
-                if r.get("name", r.get("地块名称")) == d["name"] and not d.get("missing_layers"):
-                    d["mpi_score"] = metric(r.get("mpi_score"), r.get("MPI 得分"), d.get("mpi_score"))
+    candidates = [_without_score(d) for d in get_plot_diagnostics()]
+    verified = _verified_scores(pid, candidates, bus.get("05_mpi_ranking"))
+    for row in candidates:
+        row["mpi_score"] = verified.get(_score_key(row), {}).get("mpi_score")
+    explicit_id = _score_key({"plot_id": plot_id})
 
     def match(d):
         return (plot_id is None or str(d.get("plot_id")) == str(plot_id)) and (not plot_name or d["name"] == plot_name)
 
     locked = next((v for v in (bus.get(f"{i}_target_plot") for i in ("04", "05", "07"))
-                   if isinstance(v, dict) and v.get("name") and match(v)), {})
+                   if isinstance(v, dict) and v.get("name") and v.get("project_id", pid) == pid and match(v)), {})
     plot_name = plot_name or locked.get("name")
     plot_id = plot_id if plot_id is not None else locked.get("plot_id")
-    found = max(filter(match, candidates), key=lambda d: metric(d.get("mpi_score"), -1), default={})
-    tp = {**found, **locked}
+    # A name can still locate a display label, never a score or the highest-ranked candidate.
+    found = next(filter(match, candidates), {})
+    tp = {**found, **_without_score(locked)}
     tp["name"] = tp.get("name") or plot_name or get_default_plot_name()
     tp.setdefault("plot_id", plot_id)
     tp["area_ha"] = metric(tp.get("area_ha"), tp.get("area"))
-    missing = found.get("missing_layers", tp.get("missing_layers"))
-    tp["mpi"] = tp["mpi_score"] = None if missing else metric(tp.get("mpi"), tp.get("mpi_score"))
-    nested = locked.get("metrics") or {}
+    key = _score_key(found)
+    evidence = verified.get(key, {})
+    current_lock = (_score_key(locked) == key and locked.get("project_id") == pid
+                    and locked.get("diagnosis_stamp") == evidence.get("diagnosis_stamp")
+                    and locked.get("observation_id") == evidence.get("observation_id"))
+    authorized = key is not None and (key == explicit_id or current_lock)
+    tp["mpi"] = tp["mpi_score"] = evidence.get("mpi_score") if authorized else None
+    nested = tp.get("metrics") or {}
     for k, alias in _OBS.items():
         tp[k] = metric(locked.get(k), nested.get(alias), found.get(k))
     limits = get_site_config().get("regulatory_limits") or {}

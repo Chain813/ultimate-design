@@ -15,10 +15,10 @@ import zipfile
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 
+from desktop.backend import osm_reference
 from desktop.backend.boundary_export import download_study_boundary
 from desktop.backend.deps import verify_session_token
-from desktop.backend.job_manager import JobContext, get_job_manager
-from src.config.site import geographic_center, geographic_extent
+from src.config.site import geographic_center
 from src.config.site_templates import UNIVERSITY_STUDIO_CITY_PRESETS
 from src.config.paths import CSV_DIR, DATA_FILES, ROOT_DIR, STREETVIEW_DIR
 from src.core.runtime_adapter import bind_project, clear_all_caches, get_active_project_id
@@ -122,50 +122,34 @@ def _extract_planning_keywords(text: str) -> list[str]:
     return found
 
 
-def _convert_file_to_markdown(file_path: Path) -> str:
-    """Convert PDF/DOCX/PPTX/MD/TXT to structured Markdown using MarkItDown with graceful fallback."""
-    suffix = file_path.suffix.lower()
-    if suffix in (".md", ".txt", ".csv", ".json", ".yaml", ".yml"):
-        try:
-            return file_path.read_text(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
+def _convert_file_to_markdown(filename: str, raw: bytes) -> tuple[str, str]:
+    """Quick extraction only. Do not register a material or decode binary failures as plain text."""
+    from desktop.backend import materials_parser as parser
 
+    suffix = Path(filename).suffix.lower()
     try:
-        from markitdown import MarkItDown
+        if len(raw) > parser.MAX_BYTES:
+            raise parser.TooLarge
+        if suffix in {".pdf", ".docx", ".pptx"}:
+            parsed = parser.parse(parser.file_kind(filename, raw), raw)
+            if not parsed.blocks:
+                raise parser.InvalidDocument
+            return "\n\n".join(block.text for block in parsed.blocks), parsed.status
+        if suffix == ".doc" and raw.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+            # Retain the legacy optional converter, never treat a failed .doc as text.
+            from io import BytesIO
 
-        md_engine = MarkItDown()
-        converted = md_engine.convert(str(file_path))
-        text_content = getattr(converted, "text_content", "") or ""
-        if text_content.strip():
-            return text_content
-    except Exception as exc:
-        logger.warning("MarkItDown convert fallback for %s: %s", file_path.name, exc)
+            from markitdown import MarkItDown
 
-    if suffix == ".docx":
-        try:
-            import docx
-
-            doc = docx.Document(str(file_path))
-            paras = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
-            return "\n\n".join(paras)
-        except Exception:
-            pass
-
-    if suffix == ".pdf":
-        try:
-            import pypdf
-
-            reader = pypdf.PdfReader(str(file_path))
-            pages = [page.extract_text() or "" for page in reader.pages]
-            return "\n\n".join(p.strip() for p in pages if p.strip())
-        except Exception:
-            pass
-
-    try:
-        return file_path.read_text(encoding="utf-8", errors="replace")
-    except Exception as exc:
-        return f"文档解析降级摘要 ({file_path.name}): {exc}"
+            result = MarkItDown(enable_plugins=False).convert_stream(BytesIO(raw), file_extension=".doc")
+            return result.text_content, "parsed"
+        if suffix in {".md", ".txt", ".csv", ".json", ".yaml", ".yml"}:
+            return raw.decode("utf-8-sig"), "parsed"
+        raise parser.InvalidDocument
+    except parser.TooLarge:
+        raise HTTPException(413, "文件超过本地提取限制。") from None
+    except Exception:
+        raise HTTPException(422, "未提取到可读文字。请检查文件格式，扫描件请先做 OCR。") from None
 
 
 def _invoke_ingest_local(
@@ -302,91 +286,9 @@ async def ingest_uploaded_file(
     }
 
 
-@router.post("/ingest/osm")
-def ingest_osm_async(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-    """Submit an async job via JobManager to fetch OSM vector layers for a bounding box or resolved city."""
-    from src.core.spatial_engine_v2 import get_spatial_engine_v2
-
-    place_name = str(payload.get("place_name") or payload.get("name") or payload.get("city") or payload.get("query") or "").strip()
-    bbox = payload.get("bbox")
-    resolved_preset: dict[str, Any] | None = None
-
-    target_project_id = str(payload.get("project_id") or get_active_project_id())
-    engine = get_spatial_engine_v2()
-    if not any(item["project_id"] == target_project_id for item in engine.list_projects()):
-        raise HTTPException(404, "工程不存在。")
-    keys = ("min_lon", "min_lat", "max_lon", "max_lat")
-    if bbox is not None:
-        # Canonical order is lon/lat. Legacy lat/lon is accepted only if unambiguous.
-        ext = geographic_extent(bbox)
-        if ext is None and isinstance(bbox, (list, tuple)) and len(bbox) == 4:
-            ext = geographic_extent([bbox[1], bbox[0], bbox[3], bbox[2]])
-    elif any(k in payload for k in keys):
-        ext = geographic_extent([payload.get(k) for k in keys])
-    elif place_name:
-        resolved_bbox, resolved_preset = resolve_place_bbox(place_name)
-        ext = geographic_extent(resolved_bbox)
-    else:
-        ext = geographic_extent(engine.get_project_viewport(target_project_id).get("bbox"))
-    if not ext:
-        raise HTTPException(422, "请提供有效的完整抓取范围，或先为当前工程导入研究边界。")
-    min_lon, min_lat, max_lon, max_lat = ext
-    place_name = place_name or (resolved_preset["name"] if resolved_preset else "OSM在线抓取区域")
-
-    def _osm_worker(ctx: JobContext) -> dict[str, Any]:
-        from src.engines.osm_fetcher import OSMDataFetcher
-
-        ctx.update(progress=10, message=f"正在初始化 OSM 抓取引擎 ({place_name})...", log=f"BBox: {min_lon},{min_lat} -> {max_lon},{max_lat}")
-        raw_dir = Path(tempfile.mkdtemp(prefix="osm-", dir=engine._project_dir(target_project_id) / "raw"))
-
-        fetcher = OSMDataFetcher(timeout=18)
-        ctx.check_cancelled()
-        ctx.update(progress=30, message="正在请求 Overpass API 并构建 UTM 投影矢量...", log="调用 OSMDataFetcher.fetch_by_bbox")
-        gdfs = fetcher.fetch_by_bbox(
-            min_lat=min_lat,
-            min_lon=min_lon,
-            max_lat=max_lat,
-            max_lon=max_lon,
-            output_dir=str(raw_dir),
-        )
-
-        ctx.check_cancelled()
-        ctx.update(progress=70, message="正在将 OSM 图层导入 DuckDB Spatial 工程库...", log="开始 DuckDB 入库")
-        file_map = {
-            "boundary": raw_dir / "Boundary_Scope.geojson",
-            "buildings": raw_dir / "Building_Footprints.geojson",
-            "roads": raw_dir / "road_clipped.geojson",
-            "landuse": raw_dir / "landuse_clipped.geojson",
-            "plots": raw_dir / "Key_Plots_District.json",
-        }
-        sources = {layer: path for layer, path in file_map.items() if layer in gdfs and not gdfs[layer].empty}
-        imported = engine.ingest_local_layers(
-            sources, target_project_id, check_cancelled=ctx.check_cancelled, before_commit=ctx.begin_commit
-        )
-        ingested_counts = {layer: imported.get(layer, {}).get("feature_count", 0) for layer in file_map}
-
-        clear_all_caches()
-        ctx.update(
-            progress=100,
-            message=f"OSM 空间数据抓取与入库完成（建筑 {ingested_counts.get('buildings', 0)} 栋，路网 {ingested_counts.get('roads', 0)} 条）",
-            log=f"入库统计: {ingested_counts}",
-            output_path=str(raw_dir),
-        )
-        return {
-            "project_id": target_project_id,
-            "place_name": place_name,
-            "bbox": [min_lon, min_lat, max_lon, max_lat],
-            "counts": ingested_counts,
-            "output_path": str(raw_dir),
-        }
-
-    mgr = get_job_manager()
-    job = mgr.submit_job(f"OSM 矢量抓取: {place_name}", "osm_ingest", _osm_worker)
-    return {
-        "status": "ok",
-        "job_id": job["job_id"],
-        "job": job,
-    }
+router.add_api_route("/osm/preflight", osm_reference.preflight, methods=["POST"])
+router.add_api_route("/ingest/osm", osm_reference.submit, methods=["POST"])
+router.add_api_route("/osm/reference/{job_id}/{layer}", osm_reference.download, methods=["GET"])
 
 
 @router.post("/ingest/restore-default")
@@ -654,111 +556,113 @@ def check_assets_quality(payload: dict[str, Any] | None = None) -> dict[str, Any
 
 @router.post("/markitdown")
 async def extract_document_markitdown(request: Request) -> dict[str, Any]:
-    """Extract clean Markdown and planning keywords from a local file path or uploaded document."""
-    content_type = request.headers.get("content-type", "").lower()
-    temp_path: Path | None = None
-    filename = "document.md"
-    ingest_to_rag = False
+    """Extract only a specific project's selected source; fail closed on a foreground switch."""
+    from desktop.backend import materials_parser as parser
+    from desktop.backend.project_layer_settings import LayerConflict, _active_dir, _checked_file
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
-    try:
-        if "multipart/form-data" in content_type:
-            form = await request.form()
-            upload = form.get("file")
-            ingest_to_rag = str(form.get("ingest_to_rag", "false")).lower() in ("true", "1", "yes")
-            raw_path_field = form.get("file_path")
+    multipart = "multipart/form-data" in request.headers.get("content-type", "").lower()
+    if multipart:
+        fields = await request.form()
+    else:
+        try:
+            fields = await request.json()
+        except ValueError:
+            raise HTTPException(422, "请提交有效文本或文件。") from None
+        if not isinstance(fields, dict):
+            raise HTTPException(422, "请提交有效文本或文件。")
+    pid = fields.get("project_id")
+    if not isinstance(pid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", pid):
+        raise HTTPException(422, "请明确选择工程。")
+    if pid != get_active_project_id():
+        raise HTTPException(409, "工程已切换，请重新选择资料。")
+    engine = get_spatial_engine_v2()
 
-            if upload is not None and hasattr(upload, "read"):
-                filename = getattr(upload, "filename", None) or "uploaded_doc.txt"
-                suffix = Path(filename).suffix or ".txt"
-                raw_bytes = await upload.read()
-                with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                    tmp.write(raw_bytes)
-                    temp_path = Path(tmp.name)
-                target_path = temp_path
-            elif raw_path_field:
-                target_path = Path(str(raw_path_field))
-                if not target_path.is_absolute():
-                    target_path = (ROOT_DIR / target_path).resolve()
-                filename = target_path.name
-            else:
-                raise HTTPException(status_code=400, detail="请上传文件或提供 file_path")
+    def current_folder() -> Path:
+        try:
+            folder = _active_dir(engine, pid)
+            if not folder.is_dir():
+                raise LayerConflict
+            return folder
+        except (LayerConflict, ValueError, OSError, KeyError, TypeError):
+            raise HTTPException(409, "当前工程不可用或已切换，请重新选择资料。") from None
+
+    with engine._lock:
+        owner = current_folder()
+        lock = engine._get_project_lock(pid)
+
+    upload = fields.get("file") if multipart else None
+    inline = fields.get("text") if not multipart else None
+    raw_path = fields.get("file_path") or fields.get("path")
+    if sum(value is not None for value in (inline, upload, raw_path)) != 1:
+        raise HTTPException(422, "请仅选择一个文本来源。")
+
+    if inline is not None:
+        filename = Path(str(fields.get("filename") or "inline_taskbook.md")).name
+        md_text, parse_status = inline, "parsed"
+    else:
+        if upload is not None and hasattr(upload, "read"):
+            filename = Path(upload.filename or "document.txt").name
+            raw = await upload.read(parser.MAX_BYTES + 1)
         else:
+            if not isinstance(raw_path, str) or not raw_path.strip() or raw_path.startswith(("\\\\", "//")):
+                raise HTTPException(422, "请选择本地规划文档。")
+            source = Path(raw_path)
+            filename = source.name
+            if not source.is_absolute() or source.suffix.lower() not in {
+                ".pdf", ".docx", ".pptx", ".doc", ".md", ".txt", ".csv", ".json", ".yaml", ".yml"
+            }:
+                raise HTTPException(422, "请选择支持的本地规划文档。")
             try:
-                payload = await request.json()
-            except Exception:
-                payload = {}
-            ingest_to_rag = bool(payload.get("ingest_to_rag", False))
-            raw_path = str(payload.get("file_path") or payload.get("path") or "").strip()
-            inline_text = payload.get("text")
+                if not source.is_file() or source.is_symlink():
+                    raise OSError
+                with source.open("rb") as f:
+                    raw = f.read(parser.MAX_BYTES + 1)
+            except (OSError, ValueError):
+                raise HTTPException(422, "无法读取文件，请重新选择。") from None
+        md_text, parse_status = _convert_file_to_markdown(filename, raw)
 
-            if inline_text is not None:
-                filename = str(payload.get("filename") or "inline_taskbook.md")
-                md_text = str(inline_text)
-                keywords = _extract_planning_keywords(md_text)
-                added_chunks = 0
-                if ingest_to_rag:
-                    from src.engines.rag_engine import add_custom_document
+    if not isinstance(md_text, str) or not md_text.strip() or re.search(r"[\x00-\x08\x0b\x0e-\x1f\ufffd]", md_text):
+        raise HTTPException(422, "没有可读文字，请检查文档或输入非空文本。")
+    if len(md_text) > parser.MAX_CHARS + 2 * parser.MAX_PARAGRAPHS:
+        raise HTTPException(413, "文本过长，请分段提取。")
+    keywords = _extract_planning_keywords(md_text)
+    flag = fields.get("ingest_to_rag")
+    explicit_ingest = str(flag).lower() in {"true", "1", "yes"} if multipart else flag is True
+    added_chunks = 0
+    with lock, engine._lock:
+        if current_folder() != owner:
+            raise HTTPException(409, "工程已切换，请重新选择资料。")
+        with bind_project(pid):
+            existing = load_stage_output("02", "extraction_res", [])
+            entries = list(existing) if isinstance(existing, list) else []
+            if inline is None:
+                entries = [e for e in entries if not isinstance(e, dict) or e.get("file") != filename]
+            entries.append({"file": filename, "text": md_text, "keywords": keywords})
+            if current_folder() != owner:
+                raise HTTPException(409, "工程已切换，请重新选择资料。")
+            if explicit_ingest:
+                from src.engines.rag_engine import _custom_rag_path, add_custom_document
 
-                    added_chunks = add_custom_document(filename, md_text)
-                existing = load_stage_output("02", "extraction_res", [])
-                if not isinstance(existing, list):
-                    existing = []
-                entry = {"file": filename, "text": md_text, "keywords": keywords}
-                existing.append(entry)
-                save_stage_output("02", "extraction_res", existing)
-                save_stage_output("02", "extracted_docs", len(existing))
-                return {
-                    "status": "ok",
-                    "filename": filename,
-                    "markdown": md_text,
-                    "text": md_text,
-                    "keywords": keywords,
-                    "char_count": len(md_text),
-                    "rag_chunks_added": added_chunks,
-                }
-
-            if not raw_path:
-                raise HTTPException(status_code=400, detail="必须提供 file_path 或上传文件")
-
-            target_path = Path(raw_path)
-            if not target_path.is_absolute():
-                target_path = (ROOT_DIR / target_path).resolve()
-            if not target_path.exists():
-                raise HTTPException(status_code=404, detail=f"文档不存在: {raw_path}")
-            filename = target_path.name
-
-        md_text = _convert_file_to_markdown(target_path)
-        keywords = _extract_planning_keywords(md_text)
-        added_chunks = 0
-        if ingest_to_rag:
-            from src.engines.rag_engine import add_custom_document
-
-            added_chunks = add_custom_document(filename, md_text)
-
-        existing = load_stage_output("02", "extraction_res", [])
-        if not isinstance(existing, list):
-            existing = []
-        entry = {"file": filename, "text": md_text, "keywords": keywords}
-        existing = [e for e in existing if isinstance(e, dict) and e.get("file") != filename]
-        existing.append(entry)
-        save_stage_output("02", "extraction_res", existing)
-        save_stage_output("02", "extracted_docs", len(existing))
-
-        return {
-            "status": "ok",
-            "filename": filename,
-            "markdown": md_text,
-            "text": md_text,
-            "keywords": keywords,
-            "char_count": len(md_text),
-            "rag_chunks_added": added_chunks,
-        }
-    finally:
-        if temp_path and temp_path.exists():
-            try:
-                temp_path.unlink()
-            except Exception:
-                pass
+                try:
+                    if _checked_file(owner / "custom_rag_knowledge.json") != _custom_rag_path().absolute():
+                        raise ValueError
+                except (ValueError, OSError):
+                    raise HTTPException(409, "无法确认本工程的知识库位置。") from None
+                added_chunks = add_custom_document(filename, md_text)
+            save_stage_output("02", "extraction_res", entries)
+            save_stage_output("02", "extracted_docs", len(entries))
+    return {
+        "status": "ok",
+        "project_id": pid,
+        "parse_status": parse_status,
+        "filename": filename,
+        "markdown": md_text,
+        "text": md_text,
+        "keywords": keywords,
+        "char_count": len(md_text),
+        "rag_chunks_added": added_chunks,
+    }
 
 
 def _resolve_streetview_root() -> Path:

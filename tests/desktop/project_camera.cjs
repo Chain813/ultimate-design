@@ -31,8 +31,20 @@ test("Project refresh never auto-selects a plot or accepts a stale viewport",asy
   assert.equal(s.getState().selectedPlotId,null);
   assert.equal(s.getState().lockedTargetPlot,null);
   assert.equal(s.getState().projectViewport.fit_revision,"rev1");
-  const locked = {plot_id:"kept", name:"Existing lock"};
-  result={...packet,target_plot:locked};
+  const plot = {plot_id:"kept", name:"Existing lock"};
+  const locked = {...plot, project_id:"a"};
+  for(const invalid of [
+    {...packet,plots:[plot],target_plot:plot},
+    {...packet,plots:[plot],target_plot:{...locked,project_id:"b"}},
+    {...packet,target_plot:locked},
+    {...packet,plots:[plot],locked_plot_id:"kept"},
+  ]){
+    result=invalid;
+    await s.getState().refreshFusedPlots();
+    assert.equal(s.getState().lockedTargetPlot,null);
+    assert.equal(s.getState().selectedPlotId,null);
+  }
+  result={...packet,plots:[...packet.plots,plot],target_plot:locked};
   await s.getState().refreshFusedPlots();
   assert.deepEqual(s.getState().lockedTargetPlot,locked);
   assert.equal(s.getState().selectedPlotId,null);

@@ -539,7 +539,7 @@ export function useVisualStudio(whiteEnabled = true) {
             setStage10Outputs((prev) => ({
               ...prev,
               [topicKey]: `### 深化生成失败\n\n> ${
-                err?.message || "未连接 AI 大模型服务，请在右上角「设置」中一键登录 UrbanDraw 或配置模型密钥。"
+                err?.message || "未连接 AI 大模型服务，请在左下角「设置」（Ctrl+,）中一键登录 UrbanDraw 或配置模型密钥。"
               }`,
             }));
           }

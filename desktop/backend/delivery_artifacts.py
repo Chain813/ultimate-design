@@ -123,12 +123,21 @@ class DeliveryScope:
         self.report_folder = _folder(self.root / self.project)
         self.check()
 
-    def check(self) -> str:
+    def _current_dir(self) -> Path:
+        # Registry membership does not imply an initialized GIS workspace.
         try:
             with self.engine._lock:
-                current = _active_dir(self.engine, self.project)
+                current = _folder(_active_dir(self.engine, self.project))
+                stamp = (current.parent / "registry.json").stat().st_mtime_ns
+                if getattr(self, "_registry_stamp", stamp) != stamp:
+                    raise LayerConflict("Project registry changed during export")
+                self._registry_stamp = stamp
+                return current
         except (LayerConflict, ValueError, OSError, KeyError, TypeError) as exc:
             raise HTTPException(409, "当前工程已变化，请刷新后导出。") from exc
+
+    def check(self) -> str:
+        current = self._current_dir()
         ledger = _folder(current / "delivery-receipts")
         if getattr(self, "ledger", ledger) != ledger:
             raise HTTPException(409, "工程目录已切换。")
@@ -194,6 +203,7 @@ class DeliveryScope:
                 after: Callable | None = None) -> dict:
         if self._path(path.name, kind) != path:
             raise HTTPException(409, "成果输出路径与当前工程不匹配。")
+        self._current_dir()
         path.parent.mkdir(parents=True, exist_ok=True)
         key = uuid4().hex
         temp = path.with_name(f".{key}.tmp{path.suffix}")
@@ -210,14 +220,20 @@ class DeliveryScope:
             item = {"project_id": self.project, "kind": kind, "filename": path.name, "target_plot_id": self.plot,
                     "size_bytes": temp.stat().st_size, "sha256": _digest(temp), "created_at": time.time()}
             self.check()
-            self.ledger.mkdir(exist_ok=True)
-            pending.write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
             # Match the project-bus write order and verify again inside the commit boundary.
             with self.engine._get_project_lock(self.project), self.engine._lock:
-                _active_dir(self.engine, self.project)
+                current = self._current_dir()
                 self._check_lock()
                 if self._path(path.name, kind) != path or os.path.lexists(path):
                     raise HTTPException(409, "成果文件已存在或目标已变化，请换一个文件名。")
+                # Only create these two fixed levels under the checked registry root on publication.
+                if current != self.ledger.parent:
+                    raise HTTPException(409, "工程目录已切换。")
+                current.mkdir(exist_ok=True)
+                _folder(current)
+                _folder(self.ledger).mkdir(exist_ok=True)
+                _folder(self.ledger)
+                pending.write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
                 if begin:
                     begin()
                 temp.replace(path)

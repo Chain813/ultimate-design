@@ -195,7 +195,7 @@ test("Map drawer consumes one active project model and suppresses a misleading s
   assert.ok(!find(tree,n=>typeof n==="string"&&n.includes("空间句法色阶")));
   model.layers=rows.map(r=>({...r,color:null}));
   assert.ok(find(render(),n=>typeof n==="string"&&n.includes("空间句法色阶")));
-  const overlay=find(tree,n=>n.type==="button"&&n.props.children==="GeoJSON 叠加");
+  const overlay=find(tree,n=>n.type==="button"&&n.props.children==="文件叠加");
   overlay.props.onClick();
   const open=render();
   assert.equal(find(open,n=>n.type==="test-overlay").props.model.projectId,"demo");

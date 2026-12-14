@@ -13,6 +13,27 @@ export function addVertex(points: Point[], lng: number, lat: number): Point[] {
   return [...points, [x, y]];
 }
 
+export const undoVertex = (points: Point[]) => points.length ? points.slice(0, -1) : points;
+
+// Scope Ctrl+Z to this map and its own draft controls. No pointer or context-menu hooks.
+export function bindBoundaryUndo(map: Map, active: () => boolean, undo: () => void) {
+  const canvas = map.getCanvas(), doc = canvas.ownerDocument;
+  const handler = (e: KeyboardEvent) => {
+    if (!e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.key.toLowerCase() !== "z" ||
+        e.isComposing || e.defaultPrevented || !active()) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.isContentEditable || doc.body.isContentEditable ||
+        doc.querySelector('[aria-modal="true"], dialog[open]') ||
+        (target !== canvas && target !== doc.body && e.target !== doc &&
+          !target?.closest?.("[data-research-draft] button"))) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!e.repeat) undo();
+  };
+  doc.addEventListener("keydown", handler, true);
+  return () => doc.removeEventListener("keydown", handler, true);
+}
+
 function turn(a: Point, b: Point, c: Point) {
   return Math.sign((b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0]));
 }

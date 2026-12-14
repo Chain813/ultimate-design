@@ -6,12 +6,11 @@ import { AppleButton } from "../../components/ui/AppleButton";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { InspectorSection } from "../../components/ui/InspectorSection";
 import { MetricRow, StatusDot } from "../../components/ui/MetricRow";
-import { apiGet, apiPost, openInExplorer, streamSSE } from "../../services/apiClient";
+import { apiPost, openInExplorer, streamSSE } from "../../services/apiClient";
 import { computeStudioCompletion, STUDIOS } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
 import { deliveryLabels, formatBytesTabular, readArtifacts, type Artifact } from "../delivery/deliveryShared";
-
-type LlmMetricsPayload = Record<string, unknown>;
+import { LlmUsageSummary } from "./LlmUsageSummary";
 
 export default function OverviewStudio({
   tab,
@@ -40,18 +39,8 @@ export default function OverviewStudio({
     setGuideOpen,
   } = useStudioStore();
   const [error, setError] = useState("");
-  const [metrics, setMetrics] = useState<LlmMetricsPayload>();
   const [logId, setLogId] = useState<string>();
   const [logs, setLogs] = useState<string[]>([]);
-
-  const loadMetrics = () =>
-    apiGet<LlmMetricsPayload>("/api/v1/system/llm-metrics")
-      .then(setMetrics)
-      .catch(() => {});
-
-  useEffect(() => {
-    void loadMetrics();
-  }, [activeProjectId]);
 
   useEffect(() => {
     if (!logId) return;
@@ -311,39 +300,10 @@ export default function OverviewStudio({
             ))}
           </InspectorSection>
 
-        <InspectorSection
-          title="模型用量统计"
-          collapsible
-          defaultOpen={false}
-          action={
-            <AppleButton size="sm" variant="plain" onClick={() => void loadMetrics()}>
-              <RefreshCw size={12} />
-              <span>刷新</span>
-            </AppleButton>
-          }
-        >
-          {metrics ? (
-            <dl>
-              <MetricRow label="当前模型" value={String(metrics.model ?? "—")} />
-              <MetricRow label="调用次数" value={String(metrics.total_calls ?? 0)} />
-              <MetricRow
-                label="累计 Token"
-                value={Number(metrics.total_tokens ?? 0).toLocaleString()}
-              />
-              <MetricRow
-                label="平均延迟"
-                value={
-                  metrics.avg_latency_ms === undefined
-                    ? "—"
-                    : `${String(metrics.avg_latency_ms)} ms`
-                }
-              />
-              <MetricRow label="每秒 Token" value={String(metrics.tokens_per_sec ?? "—")} />
-            </dl>
-          ) : (
-            <p className="text-[12.5px] text-[var(--label-secondary)]">暂无调用记录</p>
-          )}
-        </InspectorSection>
+        <LlmUsageSummary key={activeProjectId}
+          projectId={enginesHud?.active_project_id && enginesHud.active_project_id !== activeProjectId
+            ? "" : activeProjectId}
+        />
       </div>
     </article>
   );

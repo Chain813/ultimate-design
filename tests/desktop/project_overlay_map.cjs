@@ -147,3 +147,26 @@ test("Order is top-first, pending updates cannot bleed across a switch",async t=
   assert.equal(h.model.revision,0);
   assert.deepEqual(paint(h),[]);
 });
+
+test("Explicit ZIP upload forwards just the selected bytes and paints only normalized results",async t=>{
+  const zip=new File(["PK-test"],"basemap.zip");
+  let failed=true;
+  const h=await mount(t,{
+    apiGet:async(p,q)=>p===url?list():{...q,id:row.id,geojson:shape},
+    apiUpload:async(p,body)=>{
+      assert.equal(p,url+"/upload");
+      assert.deepEqual([...body.keys()],["project_id","revision","file"]);
+      assert.equal(body.get("file"),zip);
+      if(failed) throw Error("Shapefile：无法识别 PRJ。");
+      return list("a",[{...row,name:zip.name}],1);
+    },
+  });
+  await act(()=>h.model.upload(zip));
+  assert.match(h.model.error,/PRJ/);
+  assert.equal(h.model.revision,0);
+  assert.ok(h.model.canUpload);
+  failed=false;
+  await act(()=>h.model.upload(zip));
+  assert.equal(h.model.revision,1);
+  assert.deepEqual(paint(h)[0].props.data,shape);
+});

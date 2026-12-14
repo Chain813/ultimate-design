@@ -80,9 +80,9 @@ class Overlays {
     if (op !== "open" && view.phase !== "ready" && !(op === "reload" && view.phase === "error")) return;
     if (op === "upload" && (dirty(view) || view.layers.length >= 16)) return;
     if (op === "save" && !dirty(view)) return;
-    if (op === "upload" && (!(file instanceof File) || !/\.(geojson|json)$/i.test(file.name)
+    if (op === "upload" && (!(file instanceof File) || !/\.(geojson|json|zip)$/i.test(file.name)
         || file.size <= 0 || file.size > 4 * 1024 * 1024)) {
-      this.publish({...view,error:"请选择一个不超过 4 MiB 的非空 GeoJSON 文件。"});
+      this.publish({...view,error:"请选择不超过 4 MiB 的非空 GeoJSON 或 Shapefile ZIP。"});
       return;
     }
 
@@ -130,8 +130,12 @@ class Overlays {
         shapes.set(row.id,detail.geojson);
       }
       this.publish({saved,layers,shapes,phase:"ready",error:""});
-    } catch {
+    } catch (cause) {
       if (ticket !== this.epoch) return;
+      if (op === "upload" && !loaded && cause instanceof Error && cause.message.startsWith("Shapefile：")) {
+        this.publish({...view,error:cause.message});
+        return;
+      }
       const error = writing
         ? loaded ? "已保存，但载入图形失败，请重载核对。" : "保存未确认，请先重载核对工程、版本和文件格式。"
         : "图层或工程版本不匹配，未显示叠加数据。请重载核对。";
