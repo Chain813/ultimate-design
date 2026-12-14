@@ -27,6 +27,7 @@ import {
   X,
 } from "lucide-react";
 import { apiUpload, fetchBinaryLayer, getMvtTileUrl } from "../services/apiClient";
+import { addVertex, canClose, DrawPreview } from "./DrawPreview";
 import { ProjectOverlayPanel } from "./projectLayers/ProjectOverlayPanel";
 import { overlayDeckLayers, useProjectOverlays } from "./projectLayers/useProjectOverlays";
 import { ProjectLayerPanel } from "./projectLayers/ProjectLayerPanel";
@@ -463,6 +464,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   const drawingBoundary = mapDrawMode === "boundary";
   const [boundaryError,setBoundaryError] = useState("");
   const [drawCoords, setDrawCoords] = useState<Array<[number, number]>>([]);
+  const ringReady = useMemo(() => canClose(drawCoords), [drawCoords]);
   const [newPlotName, setNewPlotName] = useState<string>("课程设计新建地块");
   const [newPlotLanduse, setNewPlotLanduse] = useState<string>("MIX");
   const [newPlotHeight, setNewPlotHeight] = useState<number>(24);
@@ -806,9 +808,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     map.on("click", (e: maplibregl.MapMouseEvent) => {
       if (pausedRef.current || !drawingModeRef.current) return;
       const { lng, lat } = e.lngLat;
-      if (Number.isFinite(lng) && Number.isFinite(lat)) {
-        setDrawCoords((prev) => [...prev, [Number(lng.toFixed(6)), Number(lat.toFixed(6))]]);
-      }
+      setDrawCoords(prev => addVertex(prev, lng, lat));
     });
 
     let rafResize = 0;
@@ -1047,7 +1047,6 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     liveHeightSignature,
     drawingMode,
     mapDrawMode,
-    drawCoords,
     syntaxScopePolygon,
     plotByIdMap,
     buildBinaryPoints,
@@ -1323,51 +1322,6 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       }
     }
 
-    // 2C. Interactive Polygon Drawing Preview Layer (Blue = Custom Plot, Amber = Syntax Scope)
-    const drawRgb: [number, number, number] = drawingBoundary ? [225,29,72] : isSyntaxScopeDrawing ? [217,119,6] : [0,113,227];
-    if (drawCoords.length > 0) {
-      layers.push(
-        new ScatterplotLayer({
-          id: "ud-deck-draw-vertices",
-          data: drawCoords.map((pt, idx) => ({ position: pt, idx })),
-          getPosition: (d: any) => d.position,
-          getRadius: 7,
-          radiusUnits: "pixels",
-          getFillColor: [...drawRgb, 255] as [number, number, number, number],
-          getLineColor: [255, 255, 255, 255],
-          stroked: true,
-          lineWidthMinPixels: 2,
-        })
-      );
-      if (drawCoords.length >= 2) {
-        const previewRing =
-          drawCoords.length >= 3 ? [...drawCoords, drawCoords[0]] : drawCoords;
-        layers.push(
-          new GeoJsonLayer({
-            id: "ud-deck-draw-polygon",
-            data: {
-              type: "FeatureCollection",
-              features: [
-                {
-                  type: "Feature",
-                  properties: {},
-                  geometry:
-                    drawCoords.length >= 3
-                      ? { type: "Polygon", coordinates: [previewRing] }
-                      : { type: "LineString", coordinates: previewRing },
-                },
-              ],
-            } as any,
-            filled: drawCoords.length >= 3,
-            stroked: true,
-            lineWidthMinPixels: 3,
-            getFillColor: [...drawRgb, 60] as [number, number, number, number],
-            getLineColor: [...drawRgb, 255] as [number, number, number, number],
-          })
-        );
-      }
-    }
-
     // 2D. Persisted Custom Space Syntax Scope Polygon Highlight
     if (syntaxScopePolygon && !isSyntaxScopeDrawing) {
       layers.push(
@@ -1526,7 +1480,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
 
   const saveBoundary = async () => {
     const store = useStudioStore.getState();
-    if (!drawingBoundary || drawingBusy || store.activeProjectId !== activeProjectId) return;
+    if (!drawingBoundary || !ringReady || drawingBusy || store.activeProjectId !== activeProjectId) return;
     try {
       const upload = boundaryUpload(activeProjectId, drawCoords);
       if (!window.confirm("将以手绘范围替换当前工程的研究红线。不会修改已有地块或道路。确认保存？")) return;
@@ -1547,7 +1501,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   };
 
   const handleConfirmSyntaxScope = () => {
-    if (drawCoords.length < 3) return;
+    if (!ringReady) return;
     const ring = [...drawCoords, drawCoords[0]];
     setSyntaxScopePolygon({
       type: "Feature",
@@ -1714,7 +1668,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   };
 
   const handleFinishDrawPlot = async () => {
-    if (drawCoords.length < 3) return;
+    if (!ringReady) return;
     setDrawingBusy(true);
     try {
       await createCustomPlot({
@@ -2025,6 +1979,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             </div>
           )}
 
+          {drawCoords.length >= 3 && !ringReady && <p role="alert" className="text-xs text-red-700">范围重叠或没有面积，请撤销顶点后重试。</p>}
           <div className="flex items-center justify-between gap-2">
             <button
               type="button"
@@ -2039,7 +1994,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             {isSyntaxScopeDrawing ? (
               <button
                 type="button"
-                disabled={drawCoords.length < 3}
+                disabled={!ringReady}
                 onClick={handleConfirmSyntaxScope}
                 className="ud-btn-press px-3 py-1 rounded-lg bg-[#d97706] hover:bg-[#b45309] disabled:opacity-40 text-white text-[11px] font-bold flex items-center gap-1"
               >
@@ -2049,7 +2004,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             ) : (
               <button
                 type="button"
-                disabled={drawCoords.length < 3 || drawingBusy}
+                disabled={!ringReady || drawingBusy}
                 onClick={handleFinishDrawPlot}
                 className="ud-btn-press px-3 py-1 rounded-lg bg-[#10b981] hover:bg-[#059669] disabled:opacity-40 text-white text-[11px] font-bold flex items-center gap-1"
               >
@@ -2491,6 +2446,9 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     >
       {/* MapLibre GL + Deck.GL Interleaved WebGL2 Canvas */}
       <div ref={containerRef} className="w-full h-full" />
+      {!paused && drawingMode && mapRef.current && drawCoords.length > 0 && (
+        <DrawPreview map={mapRef.current} mode={mapDrawMode} vertices={drawCoords} closed={ringReady} />
+      )}
       {!paused && !drawingMode && frame && !frame.bounds && !projectOverlays.layers.length && (
         <p className="pointer-events-none absolute top-20 z-10 rounded-lg bg-white/90 p-2 text-xs"
           style={{left:(viewportPadding?.left || 0)+12}}>
@@ -2682,6 +2640,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             </button>
           </div>
           {boundaryError && <p role="alert" className="text-red-700 text-xs">{boundaryError}</p>}
+          {drawCoords.length >= 3 && !ringReady && <p role="alert" className="text-xs text-red-700">范围重叠或没有面积，请撤销顶点后重试。</p>}
           <div className="flex items-center justify-between gap-2">
             <button
               type="button"
@@ -2694,7 +2653,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             </button>
             <button
               type="button"
-              disabled={drawCoords.length < 3 || drawingBusy}
+              disabled={!ringReady || drawingBusy}
               onClick={drawingBoundary ? saveBoundary : handleConfirmSyntaxScope}
               className="ud-btn-press px-3 py-1 rounded-lg bg-[#d97706] hover:bg-[#b45309] disabled:opacity-40 text-white text-[11px] font-bold flex items-center gap-1"
             >

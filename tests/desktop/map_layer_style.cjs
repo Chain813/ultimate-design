@@ -104,7 +104,7 @@ test("Real Deck constructors: color/alpha, feedback, controls, per-stack order a
   const props=(id,list=drawn)=>list.find(l=>l.id==="ud-deck-"+id).props;
   assert.deepEqual(drawn.map(l=>l.id.slice(8)),[
     "traffic-nodes","poi-heatmap","gvi-columns","fused-plots","parametric-towers","boundary",
-    "draw-vertices","draw-polygon","syntax-scope"
+    "syntax-scope"
   ]);
   for(const l of drawn.slice(0,6)) assert.equal(l.props.opacity,0.25);
   const fill=props("fused-plots").getFillColor;
@@ -117,7 +117,7 @@ test("Real Deck constructors: color/alpha, feedback, controls, per-stack order a
   assert.deepEqual(props("gvi-columns").getFillColor(plot),[5,136,254,210]);
   assert.deepEqual(props("traffic-nodes").getFillColor(points[0]),[5,136,254,205]);
   assert.deepEqual(props("poi-heatmap").colorRange.at(-1),[5,136,254,255]);
-  assert.deepEqual(props("draw-vertices").getFillColor,[225,29,72,255]);
+  assert.ok(!drawn.some(l=>l.id.startsWith("ud-deck-draw-")));
   const reset=render(style.mapLayerPlan([],presets.diagnosis));
   assert.deepEqual(props("boundary",reset).getLineColor,[225,29,72,225]);
   assert.equal(reset.some(l=>l.id.includes("traffic")),false);
@@ -161,6 +161,7 @@ test("Map drawer consumes one active project model and suppresses a misleading s
   const model={layers:rows};
   const panel=()=>null;
   const deps={
+    "./DrawPreview":{canClose:()=>false,addVertex:assert.fail,DrawPreview:()=>null},
     react,"react/jsx-runtime":dep("react/jsx-runtime"),"react-dom":{},"lucide-react":{},
     "maplibre-gl":{},"@deck.gl/mapbox":{},"@deck.gl/core":{},"@deck.gl/layers":{},"@deck.gl/aggregation-layers":{},
     "../utils/projectCamera":{projectFrame:()=>null},"../services/apiClient":{},"../utils/metrics":{},
