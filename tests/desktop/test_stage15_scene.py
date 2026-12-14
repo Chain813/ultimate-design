@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+from secrets import token_hex
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -20,14 +21,14 @@ from src.core.runtime_adapter import bind_project
 
 URL = "/api/v1/aigc/stage15/"
 LAYERS = "/api/v1/project-layers"
-AUTH = {"X-UD-Token": "test-stage15-session"}
 MASK = dict(boundary=True, buildings=True, roads=True, water=True)
 
 
 @pytest.fixture()
 def qa(tmp_path, monkeypatch):
     monkeypatch.setenv("UD_USER_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("UD_SESSION_TOKEN", AUTH["X-UD-Token"])
+    session = token_hex(16)
+    monkeypatch.setenv("UD_SESSION_TOKEN", session)
     engine = spatial.SpatialEngineV2(tmp_path / "projects")
     monkeypatch.setattr(spatial, "get_spatial_engine_v2", lambda: engine)
     reg = engine._ensure_registry()
@@ -83,7 +84,7 @@ def qa(tmp_path, monkeypatch):
     app.include_router(api.router, dependencies=[Depends(verify_session_token)])
     app.include_router(project_layers.router)
     try:
-        with TestClient(app, headers=AUTH) as client:
+        with TestClient(app, headers={"X-UD-Token": session}) as client:
             state.client = client
             yield state
     finally:
@@ -198,8 +199,9 @@ def test_stale_server_snapshot_rejected(qa, change, monkeypatch):
     elif change == "version":
         monkeypatch.setattr(service, "APP_VERSION", "different-build")
     elif change == "session":
-        monkeypatch.setenv("UD_SESSION_TOKEN", "different-session")
-        qa.client.headers.update({"X-UD-Token": "different-session"})
+        rotated = token_hex(16)
+        monkeypatch.setenv("UD_SESSION_TOKEN", rotated)
+        qa.client.headers.update({"X-UD-Token": rotated})
     elif change == "timeout":
         monkeypatch.setattr(service, "monotonic", lambda: float("inf"))
     else:
@@ -233,7 +235,7 @@ def test_exact_png_and_extra_upload_single_use_after_concurrent_submit(qa, tmp_p
     assert call["reference_image"] == expected and call["reference_images"] == [original_extra]
     assert Path(outcome["output_path"]).is_file()
     sidecar = Path(outcome["output_path"]).with_suffix(".json").read_text(encoding="utf-8")
-    assert p["scene"]["token"] not in sidecar and AUTH["X-UD-Token"] not in sidecar
+    assert p["scene"]["token"] not in sidecar and qa.client.headers["X-UD-Token"] not in sidecar
     assert submit(qa, data).status_code == 409
 
 

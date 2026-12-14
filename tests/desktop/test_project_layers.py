@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
+from secrets import token_hex
 from types import SimpleNamespace
 
 import duckdb
@@ -15,13 +16,13 @@ from src.core import spatial_engine_v2 as spatial
 from src.core.runtime_adapter import bind_project
 
 URL = "/api/v1/project-layers"
-AUTH = {"X-UD-Token": "test-session"}
 
 
 @pytest.fixture()
 def qa(tmp_path, monkeypatch):
     monkeypatch.setenv("UD_USER_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("UD_SESSION_TOKEN", "test-session")
+    session = token_hex(16)
+    monkeypatch.setenv("UD_SESSION_TOKEN", session)
     root = tmp_path / "projects"
     engine = spatial.SpatialEngineV2(root)
     reg = engine._ensure_registry()
@@ -53,17 +54,18 @@ def qa(tmp_path, monkeypatch):
     app.include_router(api.router)
     with TestClient(app) as client:
         state.client = client
+        state.auth = {"X-UD-Token": session}
         yield state
     for conn in state.engine._connections.values():
         conn.close()
 
 
 def get(qa, pid="north"):
-    return qa.client.get(URL, params={"project_id": pid}, headers=AUTH)
+    return qa.client.get(URL, params={"project_id": pid}, headers=qa.auth)
 
 
 def put(qa, payload):
-    return qa.client.post(URL, json=payload, headers=AUTH)
+    return qa.client.post(URL, json=payload, headers=qa.auth)
 
 
 def changes(qa, pid="north"):
@@ -162,7 +164,7 @@ def test_reject_invalid_style_without_initializing(qa, key, value):
 
 
 def test_missing_stale_and_invalid_projects(qa):
-    assert qa.client.get(URL, headers=AUTH).status_code == 422
+    assert qa.client.get(URL, headers=qa.auth).status_code == 422
     for bad in ("../south", "D:\\bad", "north/other", " north", ""):
         assert get(qa, bad).status_code == 422
         assert put(qa, dict(changes(qa), project_id=bad)).status_code == 422
