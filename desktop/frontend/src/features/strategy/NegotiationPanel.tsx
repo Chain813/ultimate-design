@@ -1,4 +1,4 @@
-import { BookOpen, CheckCircle2, ChevronDown, ChevronUp, Scale, Users } from "lucide-react";
+import { BookOpen, Info, ChevronDown, ChevronUp, Scale, Users } from "lucide-react";
 import { AppleButton } from "../../components/ui/AppleButton";
 import { StatusDot } from "../../components/ui/MetricRow";
 import type { useStrategyStudio } from "./useStrategyStudio";
@@ -9,6 +9,7 @@ type Props = Pick<
   | "consensusScores"
   | "debateStreamLog"
   | "debateTurns"
+  | "briefEdited"
   | "designBrief"
   | "expandedCitations"
   | "negotiating"
@@ -22,6 +23,7 @@ export function NegotiationPanel({
   consensusScores,
   debateStreamLog,
   debateTurns,
+  briefEdited,
   designBrief,
   expandedCitations,
   negotiating,
@@ -30,10 +32,9 @@ export function NegotiationPanel({
   setDesignBrief,
   setExpandedCitations,
 }: Props) {
-  const avgScore = Math.round(
-    consensusScores.final.reduce((a, b) => a + b, 0) /
-      Math.max(1, consensusScores.final.length),
-  );
+  const avgScore = consensusScores.final.length
+    ? Math.round(consensusScores.final.reduce((a, b) => a + b, 0) / consensusScores.final.length)
+    : null;
 
   return (
     <div className="space-y-4">
@@ -45,7 +46,7 @@ export function NegotiationPanel({
           {negotiating ? (
             <StatusDot status="active" />
           ) : (
-            <CheckCircle2 size={14} className="shrink-0 text-[var(--status-ok)]" />
+            <Info size={14} className="shrink-0 text-[var(--label-secondary)]" />
           )}
           <span className="truncate">{debateStreamLog}</span>
         </div>
@@ -58,7 +59,7 @@ export function NegotiationPanel({
             <div className="flex items-center gap-2">
               <Users size={15} className="text-[var(--accent)]" />
               <h3 className="text-[14px] font-semibold text-[var(--label-primary)]">
-                三方协商实录与法规依据
+                模拟发言与检索参考
               </h3>
               <span className="apple-badge-neutral ud-tabular">
                 {debateTurns.length} 条发言
@@ -79,7 +80,7 @@ export function NegotiationPanel({
                 }
               }}
             >
-              {allCitationsExpanded ? "收起全部法条" : "展开全部法条"}
+              {allCitationsExpanded ? "收起全部参考" : "展开全部参考"}
             </AppleButton>
           </div>
 
@@ -151,7 +152,7 @@ export function NegotiationPanel({
                         }}
                       >
                         <BookOpen size={12} className="text-[var(--accent)]" />
-                        <span className="ud-tabular">法条依据 ({turn.citations.length})</span>
+                        <span className="ud-tabular">检索参考 ({turn.citations.length})</span>
                         {isCitationOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
                       </AppleButton>
                     )}
@@ -193,9 +194,9 @@ export function NegotiationPanel({
               <h3 className="text-[13.5px] font-semibold text-[var(--label-primary)]">
                 五维共识演进雷达
               </h3>
-              <span className="apple-badge-accent ud-tabular">综合共识 {avgScore}%</span>
+              <span className="apple-badge-accent ud-tabular">{avgScore === null ? "暂无评分" : "综合评分 " + avgScore + "%"}</span>
             </div>
-            <div ref={radarChartRef} className="h-[240px] w-full" />
+            {avgScore !== null && <div ref={radarChartRef} className="h-[240px] w-full" />}
           </section>
 
           <section className="apple-surface-group space-y-2.5 p-4">
@@ -204,7 +205,7 @@ export function NegotiationPanel({
                 设计共识纲要
               </h3>
               <span className="text-[11px] text-[var(--label-secondary)]">
-                同步至空间规划与导则
+                {briefEdited ? "未保存的手动修改" : "可在策略矩阵中保存修改"}
               </span>
             </div>
             <textarea

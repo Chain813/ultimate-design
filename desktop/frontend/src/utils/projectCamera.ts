@@ -7,7 +7,16 @@ type Bounds = [number, number, number, number];
 export function projectFrame(id: string, view: ProjectViewport | null) {
   if (!id || view?.project_id !== id) return null;
   const {fit_source: source, fit_revision: revision, fit_bbox: bounds} = view;
-  if (source === "empty" && bounds == null) return {id, token: "empty", bounds: null};
+  if (source === "empty" && bounds == null) {
+    const {nav_center: center, nav_zoom: zoom} = view;
+    if (Array.isArray(center) && center.length === 2 && center.every(Number.isFinite) &&
+        Math.abs(center[0]) <= 180 && Math.abs(center[1]) <= 85.052 &&
+        typeof zoom === "number" && zoom >= 1 && zoom <= 12) {
+      // Navigation is not geometry: it cannot enable study tools, shading, or an analysis.
+      return {id, token: JSON.stringify(["nav", center, zoom]), bounds: null, nav: {center, zoom}};
+    }
+    return {id, token: "empty", bounds: null};
+  }
   if (source !== "layers" && !(source === "boundary" && revision)) return null;
   if (!Array.isArray(bounds) || bounds.length !== 4 || !bounds.every(Number.isFinite)) return null;
   const [w,s,e,n] = bounds;
@@ -30,7 +39,9 @@ export function remember(map: Map, frame: Frame) {
 
 export function locate(map:Map, frame:Frame, resume:boolean, pitch:number) {
   map.stop();
-  if (!frame.bounds) return map.jumpTo({center:[0,0],zoom:1,pitch:0,bearing:0});
+  if (!frame.bounds) return map.jumpTo({
+    center: frame.nav?.center ?? [0,0], zoom: frame.nav?.zoom ?? 1, pitch: 0, bearing: 0,
+  });
   if (resume) {
     try {
       const {token,center,zoom,pitch,bearing} = JSON.parse(localStorage.getItem(key(frame)) || "{}");

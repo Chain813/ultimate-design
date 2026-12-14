@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { FolderOpen, X } from "lucide-react";
 import { SegmentedControl } from "../../components/ui";
 import { buildApiUrl, openInExplorer } from "../../services/apiClient";
+import { useStudioStore } from "../../store/useStudioStore";
 import { AtlasExportView } from "./AtlasExportView";
 import { GuidelineEditorView } from "./GuidelineEditorView";
 import { NormsHearingView } from "./NormsHearingView";
@@ -14,7 +15,12 @@ import {
 } from "./deliveryShared";
 import { deliveryTabs, resolveDeliveryTab, type DeliveryTab } from "./deliveryTabs";
 
-export default function DeliveryStudio({
+export default function DeliveryStudio(props: Parameters<typeof ProjectDelivery>[0]) {
+  const projectId = useStudioStore(store => store.activeProjectId);
+  return <ProjectDelivery key={projectId} {...props} />;
+}
+
+function ProjectDelivery({
   tab,
   stageTarget,
   inspectorTarget,
@@ -35,8 +41,11 @@ export default function DeliveryStudio({
 
   const handleOpenDeliverableDir = useCallback(
     async (targetPath: string, fallbackDownloadUrl?: string) => {
+      if (!targetPath) return;
+      const project = useStudioStore.getState().activeProjectId;
       const resolvedPath = getParentDirectoryPath(targetPath);
       const opened = await openInExplorer(resolvedPath);
+      if (useStudioStore.getState().activeProjectId !== project) return;
       let hint = `已在文件夹中打开：${resolvedPath}`;
       if (!opened) {
         let copied = false;
@@ -48,7 +57,7 @@ export default function DeliveryStudio({
         } catch {
           // Path remains visible when clipboard access is unavailable.
         }
-        if (fallbackDownloadUrl) {
+        if (fallbackDownloadUrl && useStudioStore.getState().activeProjectId === project) {
           window.open(
             buildApiUrl(fallbackDownloadUrl, true),
             "_blank",

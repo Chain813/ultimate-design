@@ -1,52 +1,24 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, ChevronDown, Database, FolderPlus, Loader2, Trash2 } from "lucide-react";
-import { apiGet } from "../../services/apiClient";
+import { ProjectCreateForm } from "./ProjectCreateForm";
 import { useStudioStore } from "../../store/useStudioStore";
-
-export interface StudioCityPreset {
-  id: string;
-  name: string;
-  city: string;
-  bbox?: [number, number, number, number];
-  clone_default?: boolean;
-}
 
 export function ProjectSwitcherMenu() {
   const {
     activeProjectId,
     projects,
     switchProject,
-    createProject,
     deleteProject,
-    navigateToStudio,
   } = useStudioStore();
 
   const [open, setOpen] = useState(false);
   const [creating, setCreating] = useState(false);
-  const [presets, setPresets] = useState<StudioCityPreset[]>([]);
-  const [presetId, setPresetId] = useState<string>("custom_blank");
-  const [name, setName] = useState("");
-  const [city, setCity] = useState("");
-  const [cloneDefault, setCloneDefault] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [error, setError] = useState("");
   const rootRef = useRef<HTMLDivElement>(null);
 
   const activeProject =
     projects.find((item) => item.id === activeProjectId) ?? projects[0];
-
-  // Fetch 16-city presets when menu opens
-  useEffect(() => {
-    if (!open || presets.length > 0) return;
-    void apiGet<{ presets?: StudioCityPreset[] }>("/api/v1/assets/studio-presets")
-      .then((res) => {
-        if (Array.isArray(res?.presets) && res.presets.length > 0) {
-          setPresets(res.presets);
-        }
-      })
-      .catch(() => {});
-  }, [open, presets.length]);
 
   // Close on click-outside or Escape
   useEffect(() => {
@@ -79,58 +51,6 @@ export function ProjectSwitcherMenu() {
     window.addEventListener("ud:open-new-project", onOpenWizard);
     return () => window.removeEventListener("ud:open-new-project", onOpenWizard);
   }, []);
-
-  const handlePresetChange = (nextId: string) => {
-    setPresetId(nextId);
-    const chosen = presets.find((p) => p.id === nextId);
-    if (chosen) {
-      setName(chosen.name);
-      setCity(chosen.city);
-      setCloneDefault(Boolean(chosen.clone_default));
-    } else {
-      setCloneDefault(false);
-    }
-  };
-
-  const handleCreate = async (event: FormEvent) => {
-    event.preventDefault();
-    if (submitting) return;
-    const chosen = presets.find((p) => p.id === presetId);
-    const finalName = name.trim() || chosen?.name || "";
-    const finalCity = city.trim() || chosen?.city || "";
-    if (!finalName) {
-      setError("请输入项目名称，或先选择一个城市预设。");
-      return;
-    }
-    setSubmitting(true);
-    setError("");
-    try {
-      await createProject({
-        name: finalName,
-        city: finalCity || "自定义城市",
-        preset_id: chosen ? chosen.id : undefined,
-        bbox: chosen?.bbox,
-        clone_default: cloneDefault,
-      });
-      setName("");
-      setCity("");
-      setPresetId("custom_blank");
-      setCloneDefault(false);
-      setCreating(false);
-      setOpen(false);
-      if (!cloneDefault) {
-        navigateToStudio("site", "intake");
-      }
-    } catch (cause) {
-      setError(
-        cause instanceof Error
-          ? cause.message
-          : "无法创建项目库，请确认本地服务已启动。",
-      );
-    } finally {
-      setSubmitting(false);
-    }
-  };
 
   const handleDelete = async (pid: string, label: string) => {
     if (pid === "changchun_default" || deletingId) return;
@@ -190,7 +110,7 @@ export function ProjectSwitcherMenu() {
           role="dialog"
           aria-label="多工程工作库管理"
           data-testid="project-switcher-popover"
-          className="fixed left-3 top-[60px] z-50 w-[min(392px,calc(100vw-24px))] rounded-2xl border border-black/[0.08] bg-white/96 p-3.5 text-[#1D1D1F] shadow-[0_20px_50px_rgba(15,23,42,0.18)] backdrop-blur-xl"
+          className="fixed left-3 top-[60px] z-50 max-h-[calc(100vh-84px)] w-[min(392px,calc(100vw-24px))] overflow-y-auto rounded-2xl border border-black/[0.08] bg-white/96 p-3.5 text-[#1D1D1F] shadow-[0_20px_50px_rgba(15,23,42,0.18)] backdrop-blur-xl"
         >
           <div className="flex items-center justify-between gap-2 border-b border-black/[0.07] pb-2.5">
             <div className="min-w-0">
@@ -216,74 +136,10 @@ export function ProjectSwitcherMenu() {
           </div>
 
           {creating && (
-            <form
-              onSubmit={handleCreate}
-              data-testid="new-project-form"
-              className="mt-3 space-y-2.5 rounded-xl border border-black/[0.07] bg-[#F5F7FA] p-3"
-            >
-              <div className="text-[11.5px] font-semibold text-[var(--label-primary)]">
-                新建独立项目
-              </div>
-
-              <div>
-                <label className="mb-1 block text-[11px] font-medium text-[#515154]">
-                  城市预设或空白项目
-                </label>
-                <select
-                  data-testid="new-project-preset"
-                  value={presetId}
-                  onChange={(event) => handlePresetChange(event.target.value)}
-                  className="h-8 w-full rounded-lg border border-black/[0.12] bg-white px-2.5 text-[12px] text-[#1D1D1F]"
-                >
-                  <option value="custom_blank">自定义空白基地</option>
-                  {presets.map((preset) => (
-                    <option key={preset.id} value={preset.id}>
-                      {preset.city} · {preset.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <input
-                type="text"
-                data-testid="new-project-name"
-                value={name}
-                onChange={(event) => setName(event.target.value)}
-                placeholder="项目名称，例如：南京老门东更新设计"
-                className="h-8 w-full rounded-lg border border-black/[0.12] bg-white px-2.5 text-[12px] text-[#1D1D1F]"
-                required
-              />
-
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  data-testid="new-project-city"
-                  value={city}
-                  onChange={(event) => setCity(event.target.value)}
-                  placeholder="所在城市，例如：南京市"
-                  className="h-8 flex-1 rounded-lg border border-black/[0.12] bg-white px-2.5 text-[12px] text-[#1D1D1F]"
-                />
-                <button
-                  type="submit"
-                  data-testid="new-project-submit"
-                  disabled={submitting}
-                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[#0071E3] px-3.5 text-[12px] font-medium text-white transition-colors hover:bg-[#0077ED] disabled:opacity-55"
-                >
-                  {submitting && <Loader2 size={13} className="animate-spin" />}
-                  <span>创建并切换</span>
-                </button>
-              </div>
-
-              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[#515154] select-none">
-                <input
-                  type="checkbox"
-                  checked={cloneDefault}
-                  onChange={(event) => setCloneDefault(event.target.checked)}
-                  className="accent-[#0071E3]"
-                />
-                <span>复制示范项目底图（新建其他城市请取消勾选）</span>
-              </label>
-            </form>
+            <ProjectCreateForm key={activeProjectId} onCreated={() => {
+              setCreating(false);
+              setOpen(false);
+            }} />
           )}
 
           {error && (

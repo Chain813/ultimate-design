@@ -12,6 +12,7 @@ import shutil
 import time
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 
@@ -868,6 +869,14 @@ def _sync_custom_site_context(engine: Any, project_meta: dict[str, Any]) -> dict
     return viewport
 
 
+@router.get("/project-locations", dependencies=[Depends(verify_session_token)])
+def list_project_locations() -> dict[str, Any]:
+    """Small local navigation index; not a GIS download or geocoding request."""
+    from src.config.project_locations import navigation_catalog
+
+    return navigation_catalog()
+
+
 @router.post("/projects", dependencies=[Depends(verify_session_token)])
 def create_project(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     """Create a new isolated planning project workspace (supports 16-city studio presets & clean blank bases)."""
@@ -876,6 +885,13 @@ def create_project(payload: dict[str, Any] = Body(default_factory=dict)) -> dict
 
     preset_id = str(payload.get("preset_id") or "").strip()
     preset_entry = next((p for p in UNIVERSITY_STUDIO_CITY_PRESETS if p["id"] == preset_id), None)
+    if preset_id and not preset_entry:
+        raise HTTPException(422, "未找到指定的教学示范。")
+    if "clone_default" in payload and not isinstance(payload["clone_default"], bool):
+        raise HTTPException(422, "示范复制必须为明确的布尔值。")
+    location = payload.get("location")
+    if location is not None and (preset_entry or payload.get("clone_default") or payload.get("bbox") is not None):
+        raise HTTPException(422, "导航位置不可与示范工程或研究范围混用。")
 
     name = str(
         payload.get("name")
@@ -894,7 +910,7 @@ def create_project(payload: dict[str, Any] = Body(default_factory=dict)) -> dict
     else:
         slug_src = preset_id or name.lower()
         slug = re.sub(r"[^a-zA-Z0-9_\-]", "", slug_src)[:18] or "studio"
-        project_id = f"{slug}_{int(time.time() * 1000) % 1000000}"
+        project_id = f"{slug}_{uuid4().hex[:12]}"
 
     clone_default = (
         bool(payload["clone_default"])
@@ -902,7 +918,8 @@ def create_project(payload: dict[str, Any] = Body(default_factory=dict)) -> dict
         else bool(preset_entry and preset_entry.get("clone_default"))
     )
     bbox = payload.get("bbox")
-    if not bbox and preset_entry:
+    # Only an explicitly selected teaching template supplies a starter rectangle.
+    if bbox is None and preset_entry:
         bbox = list(preset_entry["bbox"])
 
     if bbox is not None and not geographic_extent(bbox):
@@ -925,13 +942,20 @@ def create_project(payload: dict[str, Any] = Body(default_factory=dict)) -> dict
         kwargs["clone_default"] = clone_default
     if (has_varkw or "bbox" in sig.parameters) and bbox:
         kwargs["bbox"] = bbox
+    if location is not None:
+        if not has_varkw and "location" not in sig.parameters:
+            raise HTTPException(409, "当前引擎不支持导航位置。")
+        kwargs["location"] = location
+        kwargs["city"] = str(payload.get("city") or payload.get("city_name") or "").strip()
     if has_varkw or "switch" in sig.parameters:
         kwargs["switch"] = switch
 
-    if kwargs:
-        created = engine.create_project(**kwargs)
-    else:
-        created = engine.create_project(project_id, name, city)
+    try:
+        created = engine.create_project(**kwargs) if kwargs else engine.create_project(project_id, name, city)
+    except FileExistsError as exc:
+        raise HTTPException(409, "工程编号已存在，请更换编号。") from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
     created_id = (
         created.get("project_id") or created.get("id") or project_id

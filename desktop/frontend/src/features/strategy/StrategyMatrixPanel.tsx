@@ -5,6 +5,8 @@ import type { useStrategyStudio } from "./useStrategyStudio";
 type Props = Pick<
   ReturnType<typeof useStrategyStudio>,
   | "handleSaveStrategyMatrix"
+  | "briefEdited"
+  | "matrixEdited"
   | "matrixFeedback"
   | "matrixSaving"
   | "setStrategyMatrix"
@@ -13,6 +15,8 @@ type Props = Pick<
 
 export function StrategyMatrixPanel({
   handleSaveStrategyMatrix,
+  briefEdited,
+  matrixEdited,
   matrixFeedback,
   matrixSaving,
   setStrategyMatrix,
@@ -26,7 +30,7 @@ export function StrategyMatrixPanel({
             问题与策略对应矩阵
           </h3>
           <p className="mt-0.5 text-[12.5px] text-[var(--label-secondary)]">
-            直接编辑各项内容或补充新条目，保存后将作为后续空间规划与导则编制的依据。
+            保存时一并提交手动修改的设计纲要，不调用模型。
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -38,11 +42,11 @@ export function StrategyMatrixPanel({
                 ...prev,
                 {
                   id: `sm-${Date.now()}`,
-                  problem: "补充现状空间问题",
-                  goal: "对应更新目标",
-                  strategy: "空间干预与运营策略",
-                  indicator: "量化管控指标",
-                  stakeholder: "多方协同",
+                  problem: "",
+                  goal: "",
+                  strategy: "",
+                  indicator: "",
+                  stakeholder: "",
                 },
               ])
             }
@@ -57,15 +61,18 @@ export function StrategyMatrixPanel({
             onClick={handleSaveStrategyMatrix}
           >
             <Save size={13} />
-            <span>保存矩阵</span>
+            <span>{briefEdited ? "保存矩阵及纲要" : "保存矩阵"}</span>
           </AppleButton>
         </div>
       </div>
 
+      {(matrixEdited || briefEdited) && (
+        <p className="text-[12px] text-[var(--label-secondary)]">当前有未保存的修改。</p>
+      )}
       {matrixFeedback && (
         <div
           role="status"
-          className="rounded-[10px] bg-[var(--status-ok-tint)] px-3 py-2 text-[12px] font-medium text-[var(--status-ok)]"
+          className="rounded-[10px] bg-[var(--surface-canvas)] px-3 py-2 text-[12px] font-medium text-[var(--label-secondary)]"
         >
           {matrixFeedback}
         </div>
@@ -89,7 +96,7 @@ export function StrategyMatrixPanel({
                   <input
                     type="text"
                     aria-label="现状空间问题"
-                    value={row.problem}
+                    placeholder="补充现状空间问题" value={row.problem}
                     onChange={(e) => {
                       const val = e.target.value;
                       setStrategyMatrix((prev) =>
@@ -103,7 +110,7 @@ export function StrategyMatrixPanel({
                   <input
                     type="text"
                     aria-label="更新目标"
-                    value={row.goal}
+                    placeholder="对应更新目标" value={row.goal}
                     onChange={(e) => {
                       const val = e.target.value;
                       setStrategyMatrix((prev) =>
@@ -117,7 +124,7 @@ export function StrategyMatrixPanel({
                   <input
                     type="text"
                     aria-label="空间与运营策略"
-                    value={row.strategy}
+                    placeholder="空间干预与运营策略" value={row.strategy}
                     onChange={(e) => {
                       const val = e.target.value;
                       setStrategyMatrix((prev) =>
@@ -131,7 +138,7 @@ export function StrategyMatrixPanel({
                   <input
                     type="text"
                     aria-label="量化管控指标"
-                    value={row.indicator}
+                    placeholder="量化管控指标" value={row.indicator}
                     onChange={(e) => {
                       const val = e.target.value;
                       setStrategyMatrix((prev) =>
@@ -146,7 +153,7 @@ export function StrategyMatrixPanel({
                     <input
                       type="text"
                       aria-label="实施主体"
-                      value={row.stakeholder}
+                      placeholder="多方协同" value={row.stakeholder}
                       onChange={(e) => {
                         const val = e.target.value;
                         setStrategyMatrix((prev) =>

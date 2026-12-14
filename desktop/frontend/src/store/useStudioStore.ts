@@ -347,7 +347,8 @@ export interface StudioStoreState {
     clone_default?: boolean;
     preset_id?: string;
     bbox?: [number, number, number, number];
-  }) => Promise<void>;
+    location?: { province_code: string; city_id?: string };
+  }) => Promise<boolean>;
   deleteProject: (projectId: string) => Promise<void>;
   updatePlotMassing: (plotId: string | number, params: Record<string, any>) => Promise<any>;
   applyMassingPreset: (preset: string) => Promise<any>;
@@ -850,31 +851,36 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
         action: "create",
         ...payload,
       });
-      if (switchSeq !== _projectReqSeq) return;
-      const newId =
-        res?.active_project_id || res?.project?.id || res?.project_id || payload.id;
-      if (newId) {
-        set({
-          activeProjectId: newId,
-          selectedPlotId: null,
-          lockedTargetPlot: null,
-          fusedPlots: [],
-          spatialSyntaxSummary: null,
-          mpiResult: null,
-          stageBus: {},
-          fusedPlotsGeojson: null,
-          massingGeojson: null,
-          boundaryGeojson: null,
-          mapDrawMode: "none",
-          syntaxScopePolygon: null,
-          osmContextMeta: null,
-          mvtRevision: get().mvtRevision + 1,
-          projectViewport: res?.viewport?.project_id === newId ? res.viewport : null,
-        });
+      if (switchSeq !== _projectReqSeq) return false;
+      const newId = res?.project_id;
+      if (res?.status !== "ok" || !newId || res.active_project_id !== newId ||
+          res.viewport?.project_id !== newId || (res.project?.project_id && res.project.project_id !== newId)) {
+        throw Error("新建工程回执不一致，请刷新工程列表。");
       }
+      set({
+        activeProjectId: newId,
+        selectedPlotId: null,
+        lockedTargetPlot: null,
+        fusedPlots: [],
+        spatialSyntaxSummary: null,
+        mpiResult: null,
+        stageBus: {},
+        fusedPlotsGeojson: null,
+        massingGeojson: null,
+        boundaryGeojson: null,
+        mapDrawMode: "none",
+        syntaxScopePolygon: null,
+        osmContextMeta: null,
+        mvtRevision: get().mvtRevision + 1,
+        projectViewport: res.viewport,
+      });
       await Promise.all([get().refreshSystemHud(), get().refreshFusedPlots()]);
+      return switchSeq === _projectReqSeq && get().activeProjectId === newId;
+    } catch (cause) {
+      if (switchSeq !== _projectReqSeq) return false;
+      throw cause;
     } finally {
-      set({ loading: false });
+      if (switchSeq === _projectReqSeq) set({ loading: false });
     }
   },
 

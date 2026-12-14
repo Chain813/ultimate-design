@@ -8,6 +8,8 @@ Covers:
 
 from __future__ import annotations
 
+from contextvars import Context
+from hashlib import sha256
 import json
 import logging
 import re
@@ -28,7 +30,7 @@ from src.engines.llm_engine import (
     is_llm_configured,
     is_llm_error_text,
 )
-from src.workflow.design_context import build_design_context, synthesize_design_brief
+from src.core.runtime_adapter import bind_project, get_active_project_id
 from src.workflow.stage_data_bus import load_stage_output, save_stage_output
 from src.workflow.stage_keys import SK
 
@@ -80,15 +82,22 @@ def _rows_to_markdown_matrix(rows: list[dict[str, Any]]) -> str:
     """Serialize structured strategy matrix rows back to standard 6-column Markdown table."""
     header = "| 策略方向 | 具体举措 | 政策依据 | 空间落位 | 资金逻辑 | 协同度 |"
     sep = "| :--- | :--- | :--- | :--- | :--- | :--- |"
+    extra = [("goal", "更新目标"), ("indicator", "管控指标"), ("stakeholder", "实施主体")]
+    extra = [(key, title) for key, title in extra if any(key in r for r in rows)]
+    header += "".join(f" {title} |" for _, title in extra)
+    sep += " :--- |" * len(extra)
     out = [header, sep]
     for r in rows:
-        d = r.get("策略方向") or r.get("direction") or r.get("problem") or "空间织补更新"
-        m = r.get("具体举措") or r.get("measure") or r.get("strategy") or "微更新改造与业态导入"
-        p = r.get("政策依据") or r.get("policy") or r.get("goal") or "《城市更新行动指导意见》"
-        loc = r.get("空间落位") or r.get("location") or "靶向重点地块及周边街区"
+        d = r.get("策略方向") or r.get("direction") or r.get("problem") or "待核实"
+        m = r.get("具体举措") or r.get("measure") or r.get("strategy") or "待核实"
+        p = r.get("政策依据") or r.get("policy")
+        if not isinstance(p, str) or not p.strip():
+            p = "待核实"
+        loc = r.get("空间落位") or r.get("location") or "待核实"
         f = r.get("资金逻辑") or r.get("funding") or "待核实"
         syn = r.get("协同度") or r.get("synergy") or "待评估"
-        out.append(f"| {d} | {m} | {p} | {loc} | {f} | {syn} |")
+        cells = [r.get("problem", d), r.get("strategy", m), p, loc, f, syn, *(r.get(k, "") for k, _ in extra)]
+        out.append("| " + " | ".join(str(v).replace("|", "／").replace("\n", " ") for v in cells) + " |")
     return "\n".join(out)
 
 
@@ -96,7 +105,13 @@ def _rows_to_markdown_matrix(rows: list[dict[str, Any]]) -> str:
 # Request Models
 # ═══════════════════════════════════════════════════════════════════
 
-class Stage06StreamRequest(BaseModel):
+class _StrategyRequest(BaseModel):
+    project_id: str | None = None
+    target_plot_id: str | int | None = None
+    target_plot_name: str | None = None
+
+
+class Stage06StreamRequest(_StrategyRequest):
     section: str = Field(
         default="design_concept",
         description="case_benchmark | design_concept | design_basis | design_principles | design_positioning",
@@ -120,7 +135,7 @@ class NegotiationWeights(BaseModel):
         return (max(0.05, float(g)), max(0.05, float(r)), max(0.05, float(d)))
 
 
-class Stage07NegotiateRequest(BaseModel):
+class Stage07NegotiateRequest(_StrategyRequest):
     topic: str | None = None
     proposal: str | None = None
     rounds: int = Field(default=3, ge=1, le=5)
@@ -128,7 +143,8 @@ class Stage07NegotiateRequest(BaseModel):
     model: str = "deepseek-v4-flash"
 
 
-class Stage07MatrixUpdateRequest(BaseModel):
+class Stage07MatrixUpdateRequest(_StrategyRequest):
+    design_brief: str | None = None
     strategy_matrix: str | list[dict[str, Any]] | None = None
     rows: list[dict[str, Any]] | None = None
 
@@ -162,19 +178,121 @@ class LanduseSandboxRequest(BaseModel):
 # Stage 06: 目标定位与案例对标
 # ═══════════════════════════════════════════════════════════════════
 
+_SECTIONS = {
+    "case_benchmark": ("06", SK.CASE_BENCHMARK),
+    "design_concept": ("06", SK.DESIGN_CONCEPT),
+    "design_basis": ("07", SK.DESIGN_BASIS),
+    "design_principles": ("07", SK.DESIGN_PRINCIPLES),
+    "design_positioning": ("07", SK.DESIGN_POSITIONING),
+}
+
+
+def _parcel(row):
+    if not isinstance(row, dict) or row.get("plot_id") is None:
+        return None
+    return str(row["plot_id"]).strip(), str(row.get("name") or "").strip()
+
+
+class _StrategyScope:
+    """One live selection, never inferred from the mutable Stage 07 target label."""
+
+    def __init__(self, req: _StrategyRequest):
+        from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+        self.pid = get_active_project_id()
+        self.stale = "工程或地块已变化，请刷新后再试。"
+        if req.project_id is not None and req.project_id != self.pid:
+            raise HTTPException(409, self.stale)
+        self.engine = get_spatial_engine_v2()
+        self.lock = self._locked()
+        selection = (str(req.target_plot_id).strip(), (req.target_plot_name or "").strip())
+        if req.target_plot_id is None:
+            # Legacy callers may omit the entire scope, but never supply a partial one.
+            selection = self.lock if req.project_id is None and req.target_plot_name is None else None
+        if not selection or not all(selection):
+            raise HTTPException(422, "请先在当前工程中选择地块。")
+        if (self.lock and selection != self.lock) or (not req.project_id and not self.lock):
+            raise HTTPException(409, self.stale)
+        self.selection = selection
+        self.check()
+        plot_id, name = selection
+        self.meta = {"project_id": self.pid, "target_plot_id": plot_id, "target_plot_name": name}
+        self.key = "strategy_evidence_" + sha256(json.dumps(self.meta, sort_keys=True).encode()).hexdigest()
+        self.target = resolve_project_plot(name, plot_id)[0]
+        if _parcel(self.target) != selection:
+            raise HTTPException(409, self.stale)
+
+    def _value(self, stage, key):
+        if self.pid == "changchun_default":
+            return load_stage_output(stage, key, None)
+        return self.engine.load_stage_bus_flat(self.pid).get(f"{stage}_{key}")
+
+    def _locked(self):
+        return _parcel(self._value("04", "target_plot"))
+
+    def check(self):
+        # Middleware pins the request. Compare only the foreground ID outside that pin.
+        if (self.pid != get_active_project_id() or self.pid != Context().run(get_active_project_id)
+                or self.lock != self._locked()
+                or not any(_parcel(p) == self.selection for p in self.engine.build_fused_plots_table(self.pid))):
+            raise HTTPException(409, self.stale)
+
+    def read(self, stage):
+        record = self._value(stage, self.key)
+        if isinstance(record, dict) and record.get("owner") == self.meta and isinstance(record.get("data"), dict):
+            return record["data"]
+        return {}
+
+    def status(self, stage, data):
+        if data:
+            return "owned"
+        # The legacy keys are project-wide, and locking a plot rewrites 07_target_plot.
+        # Keep legacy content in place but do not silently assign it to another parcel.
+        keys = (list(_SECTIONS.values()) if stage == "06" else
+                [("07", key) for key in (SK.STRATEGY_MATRIX, "strategy_matrix_rows", "negotiation_dialogues",
+                                        SK.NEGOTIATION_RESULT, "consensus_radar", SK.DESIGN_BRIEF)])
+        if self.pid == "changchun_default":
+            legacy = any(self._value(sc, key) for sc, key in keys)
+        else:
+            values = self.engine.load_stage_bus_flat(self.pid)
+            legacy = any(values.get(f"{sc}_{key}") for sc, key in keys)
+        return "unbound" if legacy else "empty"
+
+    def save(self, stage, data, outputs):
+        self.check()
+        with bind_project(self.pid):
+            save_stage_output(stage, self.key, {"owner": self.meta, "data": data})
+            if self.read(stage) != data:
+                raise HTTPException(503, "未能回读本地保存结果，请保留草稿并重试。")
+            # Keep existing downstream contracts only for this explicitly submitted action.
+            for sc, key, value in outputs:
+                save_stage_output(sc, key, value)
+        self.check()
+
+    def event(self, kind, payload):
+        return _sse_event(kind, {**payload, **self.meta})
+
+    def stream(self, generate):
+        def guarded():
+            try:
+                yield from generate()
+            except HTTPException as exc:
+                yield self.event("error", {"message": exc.detail})
+
+        return StreamingResponse(guarded(), media_type="text/event-stream")
+
+
 @router.get("/stage06/state")
-def get_stage06_state() -> dict[str, Any]:
-    """Return Stage 06 state including benchmark, concept, design creed, and locked target plot."""
-    target_plot = _resolve_target_plot()
+def get_stage06_state(project_id: str | None = None, target_plot_id: str | None = None,
+                      target_plot_name: str | None = None) -> dict[str, Any]:
+    scope = _StrategyScope(_StrategyRequest(project_id=project_id, target_plot_id=target_plot_id,
+                                            target_plot_name=target_plot_name))
+    data = scope.read("06")
     return {
-        "status": "ok",
-        "target_plot": target_plot,
-        "case_benchmark": load_stage_output("06", SK.CASE_BENCHMARK, "") or "",
-        "design_concept": load_stage_output("06", SK.DESIGN_CONCEPT, "") or "",
-        "design_basis": load_stage_output("07", SK.DESIGN_BASIS, "") or load_stage_output("06", SK.DESIGN_BASIS, "") or "",
-        "design_principles": load_stage_output("07", SK.DESIGN_PRINCIPLES, "") or load_stage_output("06", SK.DESIGN_PRINCIPLES, "") or "",
-        "design_positioning": load_stage_output("07", SK.DESIGN_POSITIONING, "") or load_stage_output("06", SK.DESIGN_POSITIONING, "") or "",
-        "diagnosis_report": load_stage_output("05", SK.DIAGNOSIS_REPORT, "") or load_stage_output("04", SK.DIAGNOSIS_REPORT, "") or "",
+        "status": "ok", **scope.meta, "target_plot": scope.target,
+        "evidence_status": scope.status("06", data),
+        **{key: data.get(key, "") for key in _SECTIONS},
+        "diagnosis_report": "",  # No per-parcel owner on the legacy report.
     }
 
 
@@ -182,32 +300,24 @@ def _stream_stage06_section(req: Stage06StreamRequest):
     if not is_llm_configured():
         raise HTTPException(status_code=400, detail=LLM_UNCONFIGURED_MESSAGE)
     section = (req.section or "design_concept").strip().lower()
-    target_plot = _resolve_target_plot()
-    diag_report = str(load_stage_output("05", SK.DIAGNOSIS_REPORT, "") or load_stage_output("04", SK.DIAGNOSIS_REPORT, "") or "")
-    from src.engines.spatial_data_injector import get_full_spatial_context
-
-    spatial_ctx = get_full_spatial_context()[:3000]
-
-    section_key_map = {
-        "case_benchmark": ("06", SK.CASE_BENCHMARK),
-        "design_concept": ("06", SK.DESIGN_CONCEPT),
-        "design_basis": ("07", SK.DESIGN_BASIS),
-        "design_principles": ("07", SK.DESIGN_PRINCIPLES),
-        "design_positioning": ("07", SK.DESIGN_POSITIONING),
-    }
-    stage_code, sk_key = section_key_map.get(section, ("06", SK.DESIGN_CONCEPT))
-
+    if section not in _SECTIONS:
+        raise HTTPException(422, "请选择有效的生成章节。")
+    scope = _StrategyScope(req)
+    stage_code, sk_key = _SECTIONS[section]
+    target_plot = scope.target
+    measured = {k: target_plot[k] for k in ("area_ha", "mpi", "gvi_mean", "poi_count", "far_max", "height_max")
+                if target_plot.get(k) is not None}
     prompt = (
-        f"靶向地块：{target_plot.get('name')} (MPI={target_plot.get('mpi')}, FAR≤{target_plot.get('far_max')}, 限高≤{target_plot.get('height_max')}m)\n"
-        f"前期诊断：{diag_report[:1200]}\n"
-        f"空间上下文：{spatial_ctx[:1500]}\n"
-        f"请生成章节【{section}】的专业规划内容。"
+        f"城市与片区：{get_site_city() or ''}{get_site_name() or ''}\n"
+        f"目标地块：{target_plot['name']}；可用指标：{measured}\n"
+        f"请生成章节【{section}】。未给出的指标、法规依据请注明待核验，不得补造。"
     )
     if req.custom_prompt:
         prompt += f"\n补充要求：{req.custom_prompt}"
 
     def _event_gen():
-        yield _sse_event("start", {"section": section, "target_plot": target_plot.get("name")})
+        yield scope.event("start", {"section": section, "target_plot": target_plot.get("name")})
+        scope.check()
         accumulated = ""
         error_msg = ""
         try:
@@ -224,13 +334,13 @@ def _stream_stage06_section(req: Stage06StreamRequest):
                 if is_llm_error_text(accumulated):
                     error_msg = accumulated.strip()
                     break
-                yield _sse_event("chunk", {"section": section, "delta": piece, "content": accumulated})
+                yield scope.event("chunk", {"section": section, "delta": piece, "content": accumulated})
         except Exception as exc:
             logger.warning("Stage 06 stream error: %s", exc)
             error_msg = str(exc) or "目标定位大模型推演失败，请检查网络连接或账号配置。"
 
-        if error_msg or is_llm_error_text(accumulated):
-            yield _sse_event(
+        if error_msg or not accumulated.strip() or is_llm_error_text(accumulated):
+            yield scope.event(
                 "error",
                 {
                     "section": section,
@@ -239,12 +349,13 @@ def _stream_stage06_section(req: Stage06StreamRequest):
             )
             return
 
-        save_stage_output(stage_code, sk_key, accumulated)
+        outputs = [(stage_code, sk_key, accumulated)]
         if stage_code == "07":
-            save_stage_output("06", sk_key, accumulated)
-        yield _sse_event("done", {"section": section, "content": accumulated, "length": len(accumulated)})
+            outputs.append(("06", sk_key, accumulated))
+        scope.save("06", {**scope.read("06"), section: accumulated}, outputs)
+        yield scope.event("done", {"section": section, "content": accumulated, "length": len(accumulated)})
 
-    return StreamingResponse(_event_gen(), media_type="text/event-stream")
+    return scope.stream(_event_gen)
 
 
 @router.post("/stage06/generate/stream")
@@ -274,9 +385,11 @@ def post_stage06_concept_stream(req: Stage06StreamRequest | None = None):
 # ═══════════════════════════════════════════════════════════════════
 
 @router.get("/stage07/state")
-def get_stage07_state() -> dict[str, Any]:
-    """Return Stage 07 negotiation result, voting scores, strategy matrix, and design brief."""
-    target_plot = _resolve_target_plot()
+def get_stage07_state(project_id: str | None = None, target_plot_id: str | None = None,
+                      target_plot_name: str | None = None) -> dict[str, Any]:
+    scope = _StrategyScope(_StrategyRequest(project_id=project_id, target_plot_id=target_plot_id,
+                                            target_plot_name=target_plot_name))
+    target_plot = scope.target
     site_cfg = get_site_config() or {}
     personas = generate_adaptive_personas(
         site_context=site_cfg,
@@ -285,68 +398,52 @@ def get_stage07_state() -> dict[str, Any]:
                            "building_density_max": target_plot.get("density_max"),
                            "greenery_ratio_min": target_plot.get("green_min")},
     ) if all(k in target_plot for k in ("far_max", "height_max", "density_max", "green_min")) else []
-    matrix_md = str(load_stage_output("07", SK.STRATEGY_MATRIX, "") or "")
-    matrix_rows = load_stage_output("07", "strategy_matrix_rows", None)
-    if not isinstance(matrix_rows, list) or not matrix_rows:
-        matrix_rows = _parse_markdown_matrix(matrix_md)
-
-    voting_scores = load_stage_output("07", SK.VOTING_SCORES, {}) or {}
-    consensus_radar = load_stage_output("07", "consensus_radar", {})
+    data = scope.read("07")
     return {
-        "status": "ok",
-        "target_plot": target_plot,
-        "personas": personas,
-        "negotiation_result": load_stage_output("07", SK.NEGOTIATION_RESULT, "") or "",
-        "dialogues": load_stage_output("07", "negotiation_dialogues", []) or [],
-        "voting_scores": voting_scores,
-        "consensus_radar": consensus_radar,
-        "strategy_matrix": matrix_md,
-        "matrix_rows": matrix_rows,
-        "design_brief": load_stage_output("07", SK.DESIGN_BRIEF, "") or "",
+        "status": "ok", **scope.meta, "target_plot": target_plot, "personas": personas,
+        "evidence_status": scope.status("07", data),
+        "negotiation_result": data.get("negotiation_result", ""),
+        "dialogues": data.get("dialogues", []), "voting_scores": data.get("voting_scores", {}),
+        "consensus_radar": data.get("consensus_radar", {}),
+        "strategy_matrix": data.get("strategy_matrix", ""), "matrix_rows": data.get("matrix_rows", []),
+        "design_brief": data.get("design_brief", ""), "brief_status": data.get("brief_status", "empty"),
     }
 
 
+def _format_retrieved_citations(chunks: list) -> list[dict[str, Any]]:
+    """Only retrieved excerpts with a source are references, not legal determinations."""
+    from math import isfinite
+
+    citations = []
+    for idx, item in enumerate(chunks):
+        if isinstance(item, (list, tuple)) and len(item) >= 3:
+            score, content, source = item[:3]
+        elif isinstance(item, dict):
+            score, content, source = item.get("score"), item.get("content"), item.get("source")
+        else:
+            continue
+        if not all(isinstance(value, str) and value.strip() for value in (content, source)):
+            continue
+        snippet = content.strip().replace("\n", " ")
+        if isinstance(score, bool) or not isinstance(score, (int, float)) or not isfinite(score):
+            score = None
+        citations.append({
+            "id": f"rag_{idx + 1}",
+            "source": source.strip(),
+            "clause": snippet[:140] + ("..." if len(snippet) > 140 else ""),
+            "score": score,
+        })
+    return citations
+
+
 def _retrieve_role_rag_citations(query: str, top_k: int = 2) -> list[dict[str, Any]]:
-    """Query hybrid RAG engine and format hit clauses as structured citation badges."""
-    citations: list[dict[str, Any]] = []
     try:
         from src.engines.rag_engine import retrieve_rag_context
 
-        chunks = retrieve_rag_context(query, top_k=top_k) or []
-        for idx, item in enumerate(chunks):
-            # retrieve_rag_context returns tuples of (score, content, source)
-            if isinstance(item, (list, tuple)) and len(item) >= 3:
-                score, content, source = item[0], item[1], item[2]
-            elif isinstance(item, dict):
-                score = item.get("score", 0.85)
-                content = item.get("content", "")
-                source = item.get("source", "规划法规条文")
-            else:
-                continue
-            snippet = str(content).strip().replace("\n", " ")
-            if len(snippet) > 140:
-                snippet = snippet[:140] + "..."
-            citations.append(
-                {
-                    "id": f"rag_{idx + 1}",
-                    "source": str(source),
-                    "clause": snippet,
-                    "score": round(float(score) if isinstance(score, (int, float)) else 0.88, 3),
-                }
-            )
+        return _format_retrieved_citations(retrieve_rag_context(query, top_k=top_k) or [])
     except Exception as exc:
-        logger.debug("RAG citation lookup fallback: %s", exc)
-
-    if not citations:
-        citations.append(
-            {
-                "id": "rag_fallback_1",
-                "source": "《城市居住区规划设计标准 GB50180-2018》",
-                "clause": "旧区改建绿地率不应低于25%，人均公共绿地面积应满足15分钟生活圈与适老无障碍活动场地要求。",
-                "score": 0.88,
-            }
-        )
-    return citations
+        logger.debug("RAG references unavailable: %s", exc)
+        return []
 
 
 @router.post("/stage07/negotiate/stream")
@@ -354,7 +451,8 @@ def post_stage07_negotiate_stream(req: Stage07NegotiateRequest):
     """Stream 3-party multi-round urban renewal negotiation with live Hybrid RAG citations & 5D consensus radar."""
     if not is_llm_configured():
         raise HTTPException(status_code=400, detail=LLM_UNCONFIGURED_MESSAGE)
-    target_plot = _resolve_target_plot()
+    scope = _StrategyScope(req)
+    target_plot = scope.target
     site_city = get_site_city() or ""
     site_name = get_site_name() or "当前基地"
 
@@ -436,7 +534,7 @@ def post_stage07_negotiate_stream(req: Stage07NegotiateRequest):
         for r_idx in range(rounds):
             r_num = r_idx + 1
             r_label = round_labels[min(r_idx, len(round_labels) - 1)]
-            yield _sse_event(
+            yield scope.event(
                 "round_start",
                 {
                     "round": r_num,
@@ -449,20 +547,23 @@ def post_stage07_negotiate_stream(req: Stage07NegotiateRequest):
             md_log_lines.append(f"\n## {r_label}\n")
 
             for role_cfg in roles_spec:
+                scope.check()
                 r_key = role_cfg["role_key"]
                 q_str = role_cfg["rag_queries"][min(r_idx, len(role_cfg["rag_queries"]) - 1)]
                 citations = _retrieve_role_rag_citations(q_str, top_k=2)
                 all_citations_count += len(citations)
 
+                scope.check()
                 # Live LLM call (no offline scripted fallback)
                 thinking_text = ""
                 speech_text = ""
                 try:
                     cite_context = "\n".join(f"- {c['source']}: {c['clause']}" for c in citations)
                     llm_prompt = (
+                        f"【当前地块】{tp_name} · 已知条件：{limits}\n"
                         f"【当前轮次】{r_label}\n【协商议题】{topic}\n"
                         f"【你扮演的角色】{role_cfg['display_name']}\n"
-                        f"【必须引用的RAG法定条文】\n{cite_context}\n"
+                        f"【检索参考，适用性待核验】\n{cite_context or '无可核验材料，不得补造法规、条款或数值。'}\n"
                         f"请分【分析依据】和【正式回复】发言。仅使用核实过的条文和指标，缺少的内容标注待核验。"
                     )
                     raw_resp = call_llm_engine(
@@ -471,7 +572,7 @@ def post_stage07_negotiate_stream(req: Stage07NegotiateRequest):
                         model=req.model,
                     )
                 except Exception as exc:
-                    yield _sse_event(
+                    yield scope.event(
                         "error",
                         {
                             "round": r_num,
@@ -481,8 +582,9 @@ def post_stage07_negotiate_stream(req: Stage07NegotiateRequest):
                     )
                     return
 
+                scope.check()
                 if is_llm_error_text(raw_resp):
-                    yield _sse_event(
+                    yield scope.event(
                         "error",
                         {
                             "round": r_num,
@@ -500,6 +602,9 @@ def post_stage07_negotiate_stream(req: Stage07NegotiateRequest):
                     speech_text = raw_resp.strip()
 
 
+                if not speech_text or is_llm_error_text(speech_text):
+                    yield scope.event("error", {"message": "未收到完整发言，本轮结果未保存。"})
+                    return
                 speech_item = {
                     "round": r_num,
                     "round_label": r_label,
@@ -519,12 +624,12 @@ def post_stage07_negotiate_stream(req: Stage07NegotiateRequest):
                 md_log_lines.append(
                     f"### {role_cfg['display_name']}\n"
                     f"- **💭 思考过程**：{thinking_text}\n"
-                    f"- **📜 引用法规**：{'；'.join(c['source'] for c in citations)}\n"
+                    f"- **检索参考（待核实）**：{'；'.join(c['source'] for c in citations) or '暂无可核验材料'}\n"
                     f"- **💬 正式发言**：{speech_text}\n"
                 )
-                yield _sse_event("agent_speech", speech_item)
+                yield scope.event("agent_speech", speech_item)
 
-            yield _sse_event("round_consensus", {"round": r_num, "scores": {}, "overall_consensus": None})
+            yield scope.event("round_consensus", {"round": r_num, "scores": {}, "overall_consensus": None})
 
         matrix_rows = [{
             "策略方向": d["role"], "具体举措": d["speech"].replace("\n", " ").replace("|", "／"),
@@ -536,97 +641,81 @@ def post_stage07_negotiate_stream(req: Stage07NegotiateRequest):
 
         voting_scores = latest_role_scores
 
-        # Persist all Stage 07 outputs to data bus
-        save_stage_output("07", SK.NEGOTIATION_RESULT, full_log_md)
-        save_stage_output("07", "negotiation_dialogues", dialogues_record)
-        save_stage_output("07", SK.VOTING_SCORES, voting_scores)
-        save_stage_output("07", "consensus_radar", latest_radar)
-        save_stage_output("07", SK.STRATEGY_MATRIX, matrix_md)
-        save_stage_output("07", "strategy_matrix_rows", matrix_rows)
-        save_stage_output("07", "target_plot", target_plot)
-
-        # Synthesize structured Design Brief
+        # Synthesis belongs to the explicit negotiation, never to a matrix PUT.
+        # Unscoped design-context fallbacks may contain unrelated example limits.
+        scope.check()
+        brief = ""
         try:
-            b_ctx = build_design_context()
-            b_ctx.strategy_matrix = matrix_md
-            b_ctx.negotiation_result = full_log_md
-            brief_content = synthesize_design_brief(b_ctx)
+            result = call_llm_engine(
+                prompt=(f"地块：{tp_name}；已知条件：{limits}\n本轮协商记录：{full_log_md}\n"
+                        "仅根据本次模拟整理设计纲要，区分争议和共识，不得编造法规或数值。"
+                        '仅输出 JSON 对象 {"design_brief":"纲要正文"}。'),
+                system_prompt="你是城市设计协商记录员。模拟意见不是正式裁定。",
+                model="deepseek-v4-pro",
+            )
+            parsed = json.loads(result)
+            candidate = parsed.get("design_brief") if isinstance(parsed, dict) else None
+            if isinstance(candidate, str) and candidate.strip() and not is_llm_error_text(candidate):
+                brief = candidate.strip()
         except Exception:
-            brief_content = ""
+            logger.info("No complete scoped brief returned by Stage 07")
 
-        brief_content = brief_content or matrix_md
-        save_stage_output("07", SK.DESIGN_BRIEF, brief_content)
+        data = {
+            "negotiation_result": full_log_md, "dialogues": dialogues_record,
+            "voting_scores": voting_scores, "consensus_radar": latest_radar,
+            "strategy_matrix": matrix_md, "matrix_rows": matrix_rows,
+            "design_brief": brief, "brief_status": "generated" if brief else "unavailable",
+        }
+        outputs = [
+            ("07", SK.NEGOTIATION_RESULT, full_log_md), ("07", "negotiation_dialogues", dialogues_record),
+            ("07", SK.VOTING_SCORES, voting_scores), ("07", "consensus_radar", latest_radar),
+            ("07", SK.STRATEGY_MATRIX, matrix_md), ("07", "strategy_matrix_rows", matrix_rows),
+            ("07", "target_plot", target_plot),
+        ]
+        if brief:
+            outputs.append(("07", SK.DESIGN_BRIEF, brief))
+        scope.save("07", data, outputs)
+        yield scope.event("final_summary", {
+            **data, "target_plot": target_plot, "rag_clauses_count": all_citations_count,
+        })
 
-        yield _sse_event(
-            "final_summary",
-            {
-                "target_plot": target_plot,
-                "negotiation_result": full_log_md,
-                "voting_scores": voting_scores,
-                "consensus_radar": latest_radar,
-                "strategy_matrix": matrix_md,
-                "matrix_rows": matrix_rows,
-                "design_brief": brief_content,
-                "rag_clauses_count": all_citations_count,
-            },
-        )
-
-    return StreamingResponse(_event_gen(), media_type="text/event-stream")
+    return scope.stream(_event_gen)
 
 
 @router.get("/stage07/matrix")
-def get_stage07_matrix() -> dict[str, Any]:
-    """Read the Problem-Goal-Strategy matrix (`SK.STRATEGY_MATRIX`)."""
-    matrix_md = str(load_stage_output("07", SK.STRATEGY_MATRIX, "") or "")
-    rows = load_stage_output("07", "strategy_matrix_rows", None)
-    if not isinstance(rows, list) or not rows:
-        rows = _parse_markdown_matrix(matrix_md)
+def get_stage07_matrix(project_id: str | None = None, target_plot_id: str | None = None,
+                       target_plot_name: str | None = None) -> dict[str, Any]:
+    scope = _StrategyScope(_StrategyRequest(project_id=project_id, target_plot_id=target_plot_id,
+                                            target_plot_name=target_plot_name))
+    data = scope.read("07")
     return {
-        "status": "ok",
-        "strategy_matrix": matrix_md,
-        "rows": rows,
-        "target_plot": _resolve_target_plot(),
+        "status": "ok", **scope.meta, "target_plot": scope.target,
+        "evidence_status": scope.status("07", data), "rows": data.get("matrix_rows", []),
+        "strategy_matrix": data.get("strategy_matrix", ""), "design_brief": data.get("design_brief", ""),
     }
 
 
 @router.put("/stage07/matrix")
 def put_stage07_matrix(req: Stage07MatrixUpdateRequest) -> dict[str, Any]:
-    """Update the Problem-Goal-Strategy matrix (`SK.STRATEGY_MATRIX`) and re-sync design brief."""
-    if req.rows and isinstance(req.rows, list):
-        rows = req.rows
-        matrix_md = (
-            req.strategy_matrix.strip()
-            if (isinstance(req.strategy_matrix, str) and req.strategy_matrix.strip())
-            else _rows_to_markdown_matrix(rows)
-        )
-    elif isinstance(req.strategy_matrix, list):
-        rows = req.strategy_matrix
-        matrix_md = _rows_to_markdown_matrix(rows)
-    elif isinstance(req.strategy_matrix, str):
-        matrix_md = req.strategy_matrix.strip()
-        rows = _parse_markdown_matrix(matrix_md)
-    else:
-        matrix_md = str(load_stage_output("07", SK.STRATEGY_MATRIX, "") or "")
-        rows = _parse_markdown_matrix(matrix_md)
-
-    save_stage_output("07", SK.STRATEGY_MATRIX, matrix_md)
-    save_stage_output("07", "strategy_matrix_rows", rows)
-
-    try:
-        b_ctx = build_design_context()
-        b_ctx.strategy_matrix = matrix_md
-        brief = synthesize_design_brief(b_ctx)
-        if brief:
-            save_stage_output("07", SK.DESIGN_BRIEF, brief)
-    except Exception:
-        pass
-
-    return {
-        "status": "ok",
-        "strategy_matrix": matrix_md,
-        "rows": rows,
-        "design_brief": load_stage_output("07", SK.DESIGN_BRIEF, "") or "",
-    }
+    """Explicit local edits only. Never generate a brief on a save."""
+    scope = _StrategyScope(req)
+    rows = req.rows if req.rows is not None else req.strategy_matrix
+    if isinstance(rows, str):
+        rows = _parse_markdown_matrix(rows)
+    content_fields = {"problem", "goal", "strategy", "indicator", "stakeholder", "direction", "measure",
+                      "policy", "location", "funding", "synergy", "策略方向", "具体举措", "政策依据", "空间落位"}
+    if not rows or not all(any(isinstance(row.get(k), str) and row[k].strip() for k in content_fields)
+                           for row in rows):
+        raise HTTPException(422, "请填写策略内容或移除空白行后再保存。")
+    matrix_md = _rows_to_markdown_matrix(rows)
+    data = {**scope.read("07"), "matrix_rows": rows, "strategy_matrix": matrix_md}
+    outputs = [("07", SK.STRATEGY_MATRIX, matrix_md), ("07", "strategy_matrix_rows", rows)]
+    if req.design_brief is not None:
+        data.update(design_brief=req.design_brief, brief_status="edited")
+        outputs.append(("07", SK.DESIGN_BRIEF, req.design_brief))
+    scope.save("07", data, outputs)
+    return {"status": "ok", "saved": True, **scope.meta, "rows": rows,
+            "strategy_matrix": matrix_md, "design_brief": data.get("design_brief", "")}
 
 
 # ═══════════════════════════════════════════════════════════════════

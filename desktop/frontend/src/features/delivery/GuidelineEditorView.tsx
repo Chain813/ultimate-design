@@ -5,7 +5,7 @@ import { apiGet, apiPost, streamSSE } from "../../services/apiClient";
 import { bcrToPercent,percentPointValue } from "../../utils/metrics";
 import { useStudioStore } from "../../store/useStudioStore";
 import type { FusedPlot } from "../../types/api";
-import { formatBytesTabular,type useGuidelineArtifact } from "./deliveryShared";
+import { checkedArtifact, formatBytesTabular, guidelineBody, useDeliveryOwner, type useGuidelineArtifact } from "./deliveryShared";
 import { useActiveStreams } from "../studioFeature";
 import { DeliveryInspector } from "./DeliveryInspector";
 
@@ -36,157 +36,118 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
   const [exportingGuidelineDocx, setExportingGuidelineDocx] = useState(false);
   const [guidelineExportDone, setGuidelineExportDone] = useState(false);
 
+  const owner = useDeliveryOwner(activeProjectId, targetPlot.plot_id);
+  const { draftChoice, setDraftChoice, draftReady, setDraftReady, setDraftBusy } = guidelineArtifact;
+  const hasFull = Boolean(fullManuscript.trim());
+  const count = chapters.filter(ch => ch.content.trim()).length;
+  const needsChoice = hasFull && count > 0;
+  const invalidateExport = () => {
+    setGuidelineExportDone(false);
+    setGuidelineDocxPath("");
+    setGuidelineDownloadUrl(undefined);
+    setGuidelineSizeBytes(undefined);
+    setDraftChoice(null);
+  };
+
   useEffect(() => {
     let current = true;
-    apiGet<any>("/api/v1/delivery/stage12/state")
+    setActiveChapterIdx(0);
+    setDraftReady(false);
+    setGuidelineExportDone(false);
+    setGuidelineStreaming(false);
+    setExportingGuidelineDocx(false);
+    setGuidelineStepLabel("正在读取当前工程导则…");
+    apiGet<any>("/api/v1/delivery/stage12/state?project_id=" + encodeURIComponent(activeProjectId))
       .then((res) => {
         if (!current) return;
-        if (Array.isArray(res?.chapters) && res.chapters.length > 0) {
-          const draftChapters = res.chapters.map((c: any, idx: number) => {
-              const fallback = GUIDELINE_CHAPTERS[idx];
-              const cleanTitle = String(
-                c.title || fallback?.title || "法定导则章节"
-              ).replace(/^第[0-9一二三四五六七八九十]+章\s*/, "");
-              return {
-                id: String(c.id || fallback?.id || idx + 1),
-                num: c.num || fallback?.num || `第${idx + 1}章`,
-                title: cleanTitle,
-                mandatoryTag:
-                  c.mandatory_tag ||
-                  fallback?.mandatoryTag ||
-                  "法定管控条文",
-                content: c.content || (activeProjectId === "changchun_default" ? fallback?.content : "") || "",
-              };
-            });
-          setChapters(typeof res.design_guideline === "string"
-            ? applyGuidelineManuscript(draftChapters, res.design_guideline)
-            : draftChapters);
-        }
-        if (res?.docx_path) {
-          setGuidelineDocxPath(res.docx_path);
-        }
+        if (res?.status !== "ok" || res.project_id !== activeProjectId || !Array.isArray(res.chapters))
+          throw new Error("未能验证导则所属工程");
+        const source = typeof res.design_guideline === "string" ? res.design_guideline : "";
+        const saved = res.chapters.length ? res.chapters : GUIDELINE_CHAPTERS.map(row => ({ ...row, content: "" }));
+        const rows = saved.map((c: any, index: number) => ({
+          id: String(c.id ?? index + 1), num: c.num || "第" + (index + 1) + "章",
+          title: String(c.title || "导则草稿").replace(/^第[0-9一二三四五六七八九十]+章\s*/, ""),
+          mandatoryTag: "待复核", content: typeof c.content === "string" ? c.content : "",
+        }));
+        // Never discard the source preamble or unparsed text when deriving editable chapters.
+        setFullManuscript(source);
+        setChapters(source && !rows.some((row: any) => row.content.trim())
+          ? applyGuidelineManuscript(rows, source) : rows);
+        setDraftChoice(null);
+        setGuidelineStepLabel("此处修改仅用于导出。全文和章节独立保留，不会自动合并。");
       })
-      .catch(() => {});
+      .catch(() => {
+        if (current) setGuidelineStepLabel("未能读取本工程旧稿，可手动填写后导出；不会自动使用旧稿。");
+      }).finally(() => { if (current) setDraftReady(true); });
     return () => { current = false; };
   }, [activeProjectId]);
 
-  const handleStreamStage12Guideline = (wholeBook: boolean) => {
-    if (guidelineStreaming) return;
-    setGuidelineStreaming(true);
-    setGeneratingWholeBook(wholeBook);
-    setFullManuscript("");
+  // Changing a locked plot invalidates in-flight UI updates, not committed project text.
+  useEffect(() => {
+    setDraftBusy(false);
+    setGuidelineStreaming(false);
+    setExportingGuidelineDocx(false);
     setGuidelineExportDone(false);
-    setGuidelineStepLabel(
-      "正在检索国家规范条文，并结合当前地块生成导则…"
-    );
+  }, [owner, setDraftBusy]);
 
+  const handleStreamStage12Guideline = (wholeBook: boolean) => {
+    if (!owner.current() || !draftReady || guidelineStreaming || exportingGuidelineDocx) return;
+    setGuidelineStreaming(true);
+    setDraftBusy(true);
+    setGeneratingWholeBook(wholeBook);
+    setGuidelineStepLabel("正在生成草稿，收到完整回执后再替换正文…");
     const selectedChapter = chapters[activeChapterIdx] || chapters[0];
-    let streamedText = "";
-    const ctrl = trackStream(
-      streamSSE(
-        "/api/v1/delivery/stage12/generate/stream",
-        {
-          target_plot_id: targetPlot.plot_id,
-          target_plot_name: targetPlot.name,
-          chapter_index: wholeBook ? undefined : activeChapterIdx,
-          chapter_id: wholeBook ? "all" : selectedChapter?.id || String(activeChapterIdx + 1),
-        },
-        (ev, eventType) => {
-          if (ev?.step_label) {
-            setGuidelineStepLabel(String(ev.step_label));
-          }
-          if (Array.isArray(ev?.chapters) && ev.chapters.length > 0) {
-            setChapters(
-              ev.chapters.map((c: any, idx: number) => ({
-                id: String(c.id || idx + 1),
-                num: c.num || GUIDELINE_CHAPTERS[idx]?.num || `第${idx + 1}章`,
-                title:
-                  String(c.title || GUIDELINE_CHAPTERS[idx]?.title || "").replace(
-                    /^第[0-9一二三四五六七八九十]+章\s*/,
-                    ""
-                  ),
-                mandatoryTag:
-                  c.mandatory_tag ||
-                  GUIDELINE_CHAPTERS[idx]?.mandatoryTag ||
-                  "法定管控条文",
-                content: c.content || "",
-              }))
-            );
-            return;
-          }
-          const evKind = String(ev?.type || ev?.event || eventType || "");
-          if (evKind === "start") return;
-          if (evKind === "done") {
-            if (typeof ev?.content === "string" && ev.content.trim()) {
-              streamedText = ev.content;
-            }
-          } else {
-            const delta = typeof ev === "string" ? ev : ev?.delta ?? ev?.chunk ?? ev?.text ?? "";
-            if (!delta) return;
-            streamedText += String(delta);
-          }
-
-          const content = streamedText;
-          if (wholeBook) {
-            setFullManuscript(content);
-            if (evKind === "done") {
-              const updated = applyGuidelineManuscript(chapters, content);
-              setChapters(updated);
-              if (updated.every((chapter, index) => chapter !== chapters[index])) {
-                setFullManuscript("");
-              }
-            }
-          } else {
-            setChapters((prev) =>
-              prev.map((chapter) => chapter.id === selectedChapter?.id ? { ...chapter, content } : chapter)
-            );
-          }
-        },
-        () => {
-          releaseStream(ctrl);
-          setGuidelineStreaming(false);
-          setGuidelineStepLabel(
-            wholeBook ? "九章法定导则已生成" : `${selectedChapter?.num ?? "本章"}已生成`
-          );
-        },
-        (err) => {
-          releaseStream(ctrl);
-          setGuidelineStreaming(false);
-          setGuidelineStepLabel(
-            `导则生成流中断：${err?.message || "连接异常"}`
-          );
+    let complete = false;
+    let failure = "";
+    const finish = (problem?: string) => {
+      releaseStream(ctrl);
+      if (!owner.current()) return;
+      setGuidelineStreaming(false);
+      setDraftBusy(false);
+      setGuidelineStepLabel(problem || failure || (complete ? "草稿已生成，请核对后再导出。" : "生成未完成，旧稿保留。"));
+    };
+    const ctrl = trackStream(streamSSE(
+      "/api/v1/delivery/stage12/generate/stream",
+      { ...owner.scope, target_plot_name: owner.scope.target_plot_id ? targetPlot.name : undefined,
+        chapter_id: wholeBook ? "all" : selectedChapter.id },
+      (ev, eventType) => {
+        if (!owner.current() || failure || complete) return;
+        const type = ev?.type || ev?.event || eventType;
+        if (type === "error") failure = String(ev.message || "草稿生成失败。");
+        if (type !== "done" || typeof ev.content !== "string" || !ev.content.trim()) return;
+        complete = true;
+        invalidateExport();
+        if (wholeBook) {
+          setFullManuscript(ev.content);
+          // A complete manuscript is not permission to overwrite local chapter edits.
+          if (!count) setChapters(applyGuidelineManuscript(chapters, ev.content));
+        } else {
+          setChapters(prev => prev.map(c => c.id === selectedChapter.id ? { ...c, content: ev.content } : c));
         }
-      )
-    );
+      }, () => finish(), err => finish("草稿生成中断：" + err.message)
+    ));
   };
 
   const handleExportGuidelineDocx = async () => {
+    if (!owner.current() || exportingGuidelineDocx || guidelineStreaming) return;
     setExportingGuidelineDocx(true);
+    setGuidelineExportDone(false);
     try {
-      const res = await apiPost<any>("/api/v1/delivery/stage12/export-docx", {
-        target_plot_id: targetPlot.plot_id,
-        chapters,
-        content: fullManuscript || undefined,
-      });
-      const outPath =
-        res?.output_path || res?.docx_path || guidelineDocxPath;
-      setGuidelineDocxPath(outPath);
-      if (res?.download_url) {
-        setGuidelineDownloadUrl(res.download_url);
-      }
-      if (res?.size_bytes) {
-        setGuidelineSizeBytes(Number(res.size_bytes));
-      }
+      const content = guidelineBody(guidelineArtifact);
+      const res = await apiPost<any>("/api/v1/delivery/stage12/export-docx", { ...owner.scope, content });
+      owner.check();
+      const file = checkedArtifact(res, activeProjectId, "guideline", owner.scope.target_plot_id ?? "");
+      await refreshJobs().catch(() => undefined);
+      owner.check();
+      setGuidelineDocxPath(file.output_path);
+      setGuidelineDownloadUrl(file.download_url);
+      setGuidelineSizeBytes(file.size_bytes);
       setGuidelineExportDone(true);
-      await refreshJobs();
-      setGuidelineStepLabel("导则 Word 文档 (.docx) 已生成。");
+      setGuidelineStepLabel("导则 Word 已导出并核验。");
     } catch (err: any) {
-      setGuidelineExportDone(false);
-      setGuidelineStepLabel(
-        `导出失败：${err?.message || String(err)}`
-      );
+      if (owner.current()) setGuidelineStepLabel("导出失败：" + err.message);
     } finally {
-      setExportingGuidelineDocx(false);
+      if (owner.current()) setExportingGuidelineDocx(false);
     }
   };
   const statutoryControlRows = useMemo(() => {
@@ -260,7 +221,7 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
         variant="prominent"
         size="sm"
         onClick={() => handleStreamStage12Guideline(false)}
-        disabled={guidelineStreaming}
+          disabled={!draftReady || exportingGuidelineDocx || guidelineStreaming}
       >
         {guidelineStreaming && !generatingWholeBook ? (
           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -274,7 +235,7 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
         variant="tinted"
         size="sm"
         onClick={() => handleStreamStage12Guideline(true)}
-        disabled={guidelineStreaming}
+          disabled={!draftReady || exportingGuidelineDocx || guidelineStreaming}
       >
         {guidelineStreaming && generatingWholeBook ? (
           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -288,7 +249,7 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
         variant="secondary"
         size="sm"
         onClick={handleExportGuidelineDocx}
-        disabled={exportingGuidelineDocx || guidelineStreaming}
+          disabled={!draftReady || exportingGuidelineDocx || guidelineStreaming || (needsChoice && !draftChoice) || (!hasFull && !count)}
       >
         {exportingGuidelineDocx ? (
           <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
@@ -301,6 +262,7 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
       <AppleButton
         variant="secondary"
         size="sm"
+          disabled={!guidelineDocxPath}
         onClick={() =>
           handleOpenDeliverableDir(guidelineDocxPath, guidelineDownloadUrl)
         }
@@ -358,7 +320,7 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
         <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--separator)] pb-3">
           <div>
             <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--label-primary)]">
-              法定城市设计导则（九章）
+              城市设计导则草稿（待复核）
             </h2>
             <p className="mt-0.5 text-[12px] text-[var(--label-secondary)]">
               {guidelineStepLabel}
@@ -366,6 +328,23 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
           </div>
           {!inspectorTarget && guidelineActions}
         </header>
+        <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--label-secondary)]">
+          <span>本地导出不调用模型。生成草稿需联网，可能计费。</span>
+          {needsChoice ? (
+            <label>导出版本
+              <select aria-label="导则导出版本" className="apple-field ml-2" value={draftChoice ?? ""}
+                disabled={guidelineStreaming || exportingGuidelineDocx}
+                onChange={event => {
+                  invalidateExport();
+                  setDraftChoice(event.target.value === "full" ? "full" : event.target.value === "chapters" ? "chapters" : null);
+                }}>
+                <option value="">请选择，两个版本不会合并</option>
+                <option value="chapters">仅章节稿（{count}/{chapters.length} 章）</option>
+                <option value="full">仅全文原稿（不含章节改动）</option>
+              </select>
+            </label>
+          ) : <span>{hasFull ? "导出全文原稿" : "导出已填写章节：" + count + "/" + chapters.length}</span>}
+        </div>
 
         {(guidelineStreaming || exportingGuidelineDocx) && (
           <div className="h-1 w-full overflow-hidden rounded-full bg-[var(--accent-tint)]">
@@ -384,7 +363,7 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
           >
             <div className="flex min-w-0 items-center gap-2 font-medium">
               <CheckCircle2 className="h-4 w-4 shrink-0" />
-              <span className="truncate">已导出：{guidelineDocxPath}</span>
+              <span className="truncate">已导出：{guidelineDocxPath.split(/[\\/]/).pop()}</span>
               {guidelineSizeBytes && (
                 <span className="apple-badge-neutral shrink-0 ud-tabular">
                   {formatBytesTabular(guidelineSizeBytes)}
@@ -417,8 +396,8 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
               className="apple-field mt-3 w-full leading-[1.65]"
               rows={12}
               value={fullManuscript}
-              readOnly={guidelineStreaming}
-              onChange={(event) => setFullManuscript(event.target.value)}
+              readOnly={!draftReady || guidelineStreaming || exportingGuidelineDocx}
+              onChange={(event) => { invalidateExport(); setFullManuscript(event.target.value); }}
             />
           </details>
         )}
@@ -453,9 +432,11 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
               </div>
 
               <textarea
+                  readOnly={!draftReady || guidelineStreaming || exportingGuidelineDocx}
                 value={chapters[activeChapterIdx]?.content || ""}
                 onChange={(e) => {
                   const val = e.target.value;
+                    invalidateExport();
                   setChapters((prev) =>
                     prev.map((c, idx) =>
                       idx === activeChapterIdx ? { ...c, content: val } : c
@@ -473,12 +454,11 @@ export function GuidelineEditorView({ active, inspectorTarget, targetPlot, guide
                 <span className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--label-primary)]">
                   <Building2 className="h-3.5 w-3.5 text-[var(--accent)]" />
                   <span>
-                    地块刚性控制指标（
-                    {targetPlot.plot_id || targetPlot.name || "CC-CORE-01"}）
+                      指标示例（含模板假设，非审批依据，不写入 Word）
                   </span>
                 </span>
                 <span className="text-[11px] text-[var(--label-secondary)] ud-tabular">
-                  用地 {((targetPlot.area_m2 || 148500) / 10000).toFixed(2)} ha
+                    {Number.isFinite(targetPlot.area_m2) ? "用地 " + (targetPlot.area_m2 / 10000).toFixed(2) + " ha" : "用地面积待核实"}
                 </span>
               </div>
               <div className="overflow-x-auto">

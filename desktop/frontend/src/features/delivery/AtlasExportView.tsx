@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, CheckCircle2, Compass, Download, FileArchive, FileCheck2, FileCode2, FileText, FolderOpen, GraduationCap, Layers, Loader2, MapPin, Printer, RefreshCw, RotateCcw, Settings, UserCheck, X, ZoomIn, ZoomOut } from "lucide-react";
+import { AlertCircle, CheckCircle2, Download, FileArchive, FileCheck2, FileCode2, FileText, FolderOpen, GraduationCap, Layers, Loader2, MapPin, Printer, RefreshCw, RotateCcw, Settings, UserCheck, X, ZoomIn, ZoomOut } from "lucide-react";
 import { AppleButton } from "../../components/ui";
 import { apiGet, apiPost, buildApiUrl, pickLocalFile, streamSSE } from "../../services/apiClient";
 import { useStudioStore } from "../../store/useStudioStore";
 import type { FusedPlot,SystemSettingsPayload } from "../../types/api";
-import { formatBytesTabular,type useGuidelineArtifact } from "./deliveryShared";
+import { checkedArtifact, deliveryLabels, dxfLabels, formatBytesTabular, guidelineBody, readArtifacts,
+  useDeliveryOwner, type Artifact, type ArtifactKind, type useGuidelineArtifact } from "./deliveryShared";
 import { useActiveStreams } from "../studioFeature";
 import { DeliveryInspector } from "./DeliveryInspector";
 
@@ -17,8 +18,6 @@ interface DrawingCatalogItem {
   a3Url?: string;
   outputPath?: string;
   sizeBytes?: number;
-  legendItems: string[];
-  descriptionLines: string[];
 }
 
 interface DxfLayerSummary {
@@ -27,7 +26,6 @@ interface DxfLayerSummary {
   colorName: string;
   colorHex: string;
   entityCount: number;
-  geometryType: string;
 }
 
 interface StudentTitleBlockInfo {
@@ -49,171 +47,28 @@ interface DeliverableCompletionNotice {
 }
 
 const DEFAULT_DRAWINGS: DrawingCatalogItem[] = [
-  {
-    code: "dr_004",
-    name: "区域位置与规划研究范围红线图",
-    category: "第一篇 · 现状底图系",
-    scale: "1 : 2,000",
-    sizeBytes: 1420 * 1024,
-    legendItems: ["规划研究范围红线", "核心历史风貌区边界", "城市主干路网", "既有建筑基底"],
-    descriptionLines: [
-      "1. 严格界定城市更新规划研究范围与 WGS-84 / CGCS2000 空间坐标基准；",
-      "2. 识别周边轨道交通站点、历史文化街区紫线及上位控规衔接边界；",
-      "3. 作为全周期 17 阶段空间数据库与工程 CAD 图纸的统一空间底板。",
-    ],
-  },
-  {
-    code: "dr_014",
-    name: "现状建筑风貌、高度与权属综合评价图",
-    category: "第二篇 · 全息诊断系",
-    scale: "1 : 1,500",
-    sizeBytes: 1680 * 1024,
-    legendItems: ["历史保护建筑 (一类)", "风貌协调建筑 (二类)", "一般现代建筑", "待整治零星违建"],
-    descriptionLines: [
-      "1. 基于现状空间数据库统计全区建筑层数、建造年代与结构质量；",
-      "2. 标注需原真修缮的历史红砖建筑与可实施功能织补的院落；",
-      "3. 为留、改、拆分类实施台账提供逐栋建筑矢量依据。",
-    ],
-  },
-  {
-    code: "dr_022",
-    name: "全路网空间句法可达性诊断图",
-    category: "第二篇 · 全息诊断系",
-    scale: "1 : 2,000",
-    sizeBytes: 1540 * 1024,
-    legendItems: ["R400m 高整合度活力核", "R800m 街区穿行主廊", "低可达性尽端街巷", "慢行打通建议节点"],
-    descriptionLines: [
-      "1. 完成全路网拓扑打断与多半径空间句法整合度计算；",
-      "2. 揭示步行 5 分钟圈高可达性商业界面与内部微循环梗阻节点；",
-      "3. 支撑慢行林荫道选线与街口公共开敞空间布局。",
-    ],
-  },
-  {
-    code: "dr_051",
-    name: "总体城市设计空间结构与交通专项规划图",
-    category: "第三篇 · 方案生形系",
-    scale: "1 : 1,500",
-    sizeBytes: 1890 * 1024,
-    legendItems: ["历史文脉与现代活力主轴", "蓝绿海绵漫步带", "四大复合功能核心", "三级天际线通廊"],
-    descriptionLines: [
-      "1. 落实“一轴两带、四核多节点”的寒地历史街区有机更新空间结构；",
-      "2. 统筹商业文创、全龄居住社区、嵌入式公服与口袋公园绿地空间布局；",
-      "3. 明确视线通廊与街巷高宽比（D/H 1.0–1.2）刚性形态控制要求。",
-    ],
-  },
-  {
-    code: "dr_060",
-    name: "重点靶向地块法定图则与分期实施规划图",
-    category: "第四篇 · 法定图则系",
-    scale: "1 : 1,000",
-    sizeBytes: 1760 * 1024,
-    legendItems: ["建筑控制红线与贴线率", "控规限高包络 (≤18m/24m)", "公共通道与骑楼暖廊", "独立占地口袋绿地"],
-    descriptionLines: [
-      "1. 针对锁定靶向地块输出法定图则级 FAR、BCR、限高、退界与绿地率硬指标；",
-      "2. 标注首层商业连续贴线界面、寒地防风骑楼及地下停车出入口禁止开口段；",
-      "3. 直接纳入九章法定城市设计导则附表与审批管理依据。",
-    ],
-  },
-  {
-    code: "dr_045",
-    name: "公共开敞空间与十五分钟生活圈系统规划图",
-    category: "第三篇 · 专项系统系",
-    scale: "1 : 1,500",
-    sizeBytes: 1620 * 1024,
-    legendItems: ["城市级文化门户广场", "向阳社区口袋公园", "全季风雨暖廊连桥", "嵌入式医养托育驿站"],
-    descriptionLines: [
-      "1. 构建“300米见绿、500米见园”的三级公共开放空间与海绵雨水花园网络；",
-      "2. 精准落位首层嵌入式养老托育、便民净菜市集与无障碍慢行步道；",
-      "3. 全面衔接公共空间专项与设计导则生态绿地强制红线。",
-    ],
-  },
+  { code: "dr_004", name: "现状区位图", category: "项目认知", scale: "1 : 2,000" },
+  { code: "dr_005", name: "研究范围图", category: "项目认知", scale: "1 : 2,000" },
+  { code: "dr_051", name: "道路交通系统规划图（专项）", category: "整体概念设计", scale: "1 : 1,500" },
 ];
 
-const STANDARD_DXF_LAYER_META: Record<string, DxfLayerSummary> = {
-  "01_BOUNDARY": {
-    layer: "01_BOUNDARY",
-    label: "规划研究红线与法定街坊边界",
-    colorName: "ACI 1 (Red)",
-    colorHex: "#ef4444",
-    entityCount: 12,
-    geometryType: "LWPOLYLINE (闭合米制多段线)",
-  },
-  BOUNDARY: {
-    layer: "01_BOUNDARY",
-    label: "规划研究红线与法定街坊边界",
-    colorName: "ACI 1 (Red)",
-    colorHex: "#ef4444",
-    entityCount: 12,
-    geometryType: "LWPOLYLINE (闭合米制多段线)",
-  },
-  "02_EXISTING_BLDG": {
-    layer: "02_EXISTING_BLDG",
-    label: "现状保留建筑基底轮廓与层数属性",
-    colorName: "ACI 8 (Gray)",
-    colorHex: "#64748b",
-    entityCount: 386,
-    geometryType: "LWPOLYLINE (Group 39 厚度)",
-  },
-  BUILDINGS: {
-    layer: "02_EXISTING_BLDG",
-    label: "现状保留建筑基底轮廓与层数属性",
-    colorName: "ACI 8 (Gray)",
-    colorHex: "#64748b",
-    entityCount: 386,
-    geometryType: "LWPOLYLINE (Group 39 厚度)",
-  },
-  "03_PROPOSED_BLDG": {
-    layer: "03_PROPOSED_BLDG",
-    label: "靶向地块规划退台裙房与塔楼体块",
-    colorName: "ACI 5 (Blue)",
-    colorHex: "#0071e3",
-    entityCount: 48,
-    geometryType: "LWPOLYLINE + 2.5D 控高拉伸",
-  },
-  KEY_PLOTS: {
-    layer: "03_PROPOSED_BLDG",
-    label: "靶向地块规划退台裙房与塔楼体块",
-    colorName: "ACI 5 (Blue)",
-    colorHex: "#0071e3",
-    entityCount: 48,
-    geometryType: "LWPOLYLINE + 2.5D 控高拉伸",
-  },
-  "04_ROAD_CENTER": {
-    layer: "04_ROAD_CENTER",
-    label: "城市各级道路中心线与慢行街巷轴网",
-    colorName: "ACI 30 (Orange)",
-    colorHex: "#f59e0b",
-    entityCount: 164,
-    geometryType: "LWPOLYLINE (UTM 米制投影)",
-  },
-  ROADS: {
-    layer: "04_ROAD_CENTER",
-    label: "城市各级道路中心线与慢行街巷轴网",
-    colorName: "ACI 30 (Orange)",
-    colorHex: "#f59e0b",
-    entityCount: 164,
-    geometryType: "LWPOLYLINE (UTM 米制投影)",
-  },
-  "05_GREEN_SPACE": {
-    layer: "05_GREEN_SPACE",
-    label: "公园绿地、口袋花园与中文注记 (ANSI_936)",
-    colorName: "ACI 3 (Green)",
-    colorHex: "#10b981",
-    entityCount: 95,
-    geometryType: "LWPOLYLINE / TEXT (GBK 零乱码)",
-  },
-  ANNOTATIONS: {
-    layer: "05_GREEN_SPACE",
-    label: "公园绿地、口袋花园与中文注记 (ANSI_936)",
-    colorName: "ACI 3 (Green)",
-    colorHex: "#10b981",
-    entityCount: 95,
-    geometryType: "LWPOLYLINE / TEXT (GBK 零乱码)",
-  },
-};
+function attachDrawing(row: DrawingCatalogItem, file: Artifact): DrawingCatalogItem {
+  const url = buildApiUrl(file.download_url, true);
+  return { ...row, imageUrl: file.kind === "drawing" ? url : undefined,
+    a3Url: file.kind === "a3" ? url : undefined, outputPath: file.output_path, sizeBytes: file.size_bytes };
+}
+
+function layerSummary(file: Artifact): DxfLayerSummary[] {
+  const colors: Record<number, string> = { 1: "#ef4444", 8: "#64748b", 2: "#eab308", 5: "#0071e3", 3: "#10b981" };
+  return Object.entries(dxfLabels).map(([layer, label]) => {
+    const aci = file.layer_aci![layer];
+    return { layer, label, colorName: "ACI " + aci, colorHex: colors[aci] || "#64748b",
+      entityCount: file.entity_counts![layer] };
+  });
+}
 
 
-export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTargetPlot, targetPlotDisplayLabel, guidelineArtifact, handleOpenDeliverableDir }: {
+export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTargetPlot, guidelineArtifact, handleOpenDeliverableDir }: {
   active: boolean;
   inspectorTarget?: HTMLElement | null;
   targetPlot: FusedPlot;
@@ -229,7 +84,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
   const [a3SourcePath, setA3SourcePath] = useState("");
   const navigateToStage = useStudioStore((store) => store.navigateToStage);
   const { trackStream, releaseStream } = useActiveStreams();
-  const { chapters, fullManuscript, setGuidelineDocxPath, setGuidelineDownloadUrl, setGuidelineSizeBytes } = guidelineArtifact;
+  const { setGuidelineDocxPath, setGuidelineDownloadUrl, setGuidelineSizeBytes } = guidelineArtifact;
 
   const [studentTitleBlock, setStudentTitleBlock] =
     useState<StudentTitleBlockInfo>({
@@ -282,25 +137,12 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
   const [completionNotice, setCompletionNotice] =
     useState<DeliverableCompletionNotice | null>(null);
   const [exportingDxf, setExportingDxf] = useState(false);
-  const [dxfOutputPath, setDxfOutputPath] = useState<string>(
-    "output/deliverables/ultimatedesign_masterplan_AC1015.dxf"
-  );
-  const [dxfDownloadUrl, setDxfDownloadUrl] = useState<string | undefined>(
-    undefined
-  );
-  const [dxfSizeBytes, setDxfSizeBytes] = useState<number>(152400);
-  const [dxfLayers, setDxfLayers] = useState<DxfLayerSummary[]>([
-    STANDARD_DXF_LAYER_META["01_BOUNDARY"],
-    STANDARD_DXF_LAYER_META["02_EXISTING_BLDG"],
-    STANDARD_DXF_LAYER_META["03_PROPOSED_BLDG"],
-    STANDARD_DXF_LAYER_META["04_ROAD_CENTER"],
-    STANDARD_DXF_LAYER_META["05_GREEN_SPACE"],
-  ]);
+  const [dxfOutputPath, setDxfOutputPath] = useState("");
+  const [dxfDownloadUrl, setDxfDownloadUrl] = useState<string>();
+  const [dxfSizeBytes, setDxfSizeBytes] = useState(0);
+  const [dxfLayers, setDxfLayers] = useState<DxfLayerSummary[]>([]);
 
-  // Panel C: Word / PDF / ZIP Package Compilation Pipeline
-  const [reportMode, setReportMode] = useState<"lightweight" | "full_161">(
-    "full_161"
-  );
+  const [reportMode, setReportMode] = useState<"lightweight" | "full_161">("lightweight");
   const [compilingReport, setCompilingReport] = useState(false);
   const [compilingPackage, setCompilingPackage] = useState(false);
   const [packageStepProgress, setPackageStepProgress] = useState<{
@@ -310,121 +152,90 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
   const [activeReportJobId, setActiveReportJobId] = useState<string | null>(
     null
   );
-  const [reportDocxPath, setReportDocxPath] = useState<string>(
-    "output/deliverables/UltimateDESIGN_城市更新全本规划说明书.docx"
-  );
-  const [reportDownloadUrl, setReportDownloadUrl] = useState<
-    string | undefined
-  >(undefined);
-  const [reportSizeBytes, setReportSizeBytes] = useState<number>(
-    3480 * 1024
-  );
-  const [reportLogs, setReportLogs] = useState<string[]>([
-    "成果编译引擎已就绪，已关联当前项目数据与规划规范库。",
-    "支持导出精简核心报告（约 28 页）、完整说明书、A3 图册与全套压缩包。",
-  ]);
+  const [reportDocxPath, setReportDocxPath] = useState("");
+  const [reportDownloadUrl, setReportDownloadUrl] = useState<string>();
+  const [reportSizeBytes, setReportSizeBytes] = useState(0);
+  const initialLog = activeProjectId === "changchun_default"
+    ? "示范工程：单独编译说明书会请求在线模型，可能产生费用。批量导出不含该项。"
+    : "本地汇编已保存的工程文本。精简模式标出缺项，完整模式需五类阶段文本。";
+  const [reportLogs, setReportLogs] = useState<string[]>([initialLog]);
+  const [historyHint, setHistoryHint] = useState("");
+  const owner = useDeliveryOwner(activeProjectId, targetPlot.plot_id);
+  const runRef = useRef<symbol | null>(null);
+  const revision = useRef(0);
+  const showFile = useCallback((file: Artifact) => {
+    if (file.kind === "dxf") {
+      setDxfOutputPath(file.output_path);
+      setDxfDownloadUrl(file.download_url);
+      setDxfSizeBytes(file.size_bytes);
+      setDxfLayers(layerSummary(file));
+    } else if (file.kind === "report") {
+      setReportDocxPath(file.output_path);
+      setReportDownloadUrl(file.download_url);
+      setReportSizeBytes(file.size_bytes);
+    } else if (file.kind === "guideline") {
+      setGuidelineDocxPath(file.output_path);
+      setGuidelineDownloadUrl(file.download_url);
+      setGuidelineSizeBytes(file.size_bytes);
+    }
+  }, [setGuidelineDocxPath, setGuidelineDownloadUrl, setGuidelineSizeBytes]);
 
   useEffect(() => {
     let current = true;
+    const at = ++revision.current;
+    runRef.current = null;
     setDrawings(DEFAULT_DRAWINGS);
+    setSelectedDrawingCode("dr_051");
     setA3SourcePath("");
+    setDxfOutputPath("");
+    setDxfSizeBytes(0);
     setDxfDownloadUrl(undefined);
+    setDxfLayers([]);
+    setReportDocxPath("");
     setReportDownloadUrl(undefined);
-    setGuidelineDownloadUrl(undefined);
+    setReportSizeBytes(0);
+    setReportLogs([initialLog]);
+    setActiveReportJobId(null);
+    setRenderingSingleDrawing(false);
+    setComposingA3(false);
+    setCompilingPackage(false);
+    setCompilingReport(false);
+    setExportingDxf(false);
+    setPackageStepProgress(null);
     setCompletionNotice(null);
-    apiGet<any>("/api/v1/delivery/stage13/drawings")
-      .then((res) => {
-        if (!current) return;
-        const renderedList: Array<any> = Array.isArray(res?.rendered_drawings)
-          ? res.rendered_drawings
-          : [];
-        const list = Array.isArray(res)
-          ? res
-          : Array.isArray(res?.drawings)
-          ? res.drawings
-          : Array.isArray(res?.catalog)
-          ? res.catalog
-          : [];
-
-        if (list.length > 0) {
-          const defaultMap = new Map(
-            DEFAULT_DRAWINGS.map((d) => [d.code.toLowerCase(), d])
-          );
-          const merged: DrawingCatalogItem[] = [];
-          const seen = new Set<string>();
-
-          // Keep curated 6 flagship sheets enriched with live backend status + any additional catalog items
-          const combinedRaw = [
-            ...DEFAULT_DRAWINGS.map((def) => {
-              const hit = list.find(
-                (x: any) =>
-                  String(x.code || x.drawing_type || "").toLowerCase() ===
-                  def.code.toLowerCase()
-              );
-              return hit ? { ...def, ...hit, name: def.name } : def;
-            }),
-            ...list,
-          ];
-
-          combinedRaw.forEach((d: any, idx: number) => {
-            const code = String(
-              d.code || d.drawing_type || `dr_0${idx + 1}`
-            ).toLowerCase();
-            if (seen.has(code) || merged.length >= 12) return;
-            seen.add(code);
-
-            const preset =
-              defaultMap.get(code) ||
-              DEFAULT_DRAWINGS[idx % DEFAULT_DRAWINGS.length];
-            const renderedHit = renderedList.find((rp: any) =>
-              String(rp.filename || "")
-                .toLowerCase()
-                .includes(code.replace("_", "-")) ||
-              String(rp.filename || "").toLowerCase().includes(code)
-            );
-
-            merged.push({
-              code,
-              name: d.name || d.title || preset.name,
-              category: d.category || d.chapter || preset.category,
-              scale: d.scale || preset.scale || "1 : 1,500",
-              imageUrl: d.image_url
-                ? buildApiUrl(d.image_url, true)
-                : renderedHit?.image_url
-                ? buildApiUrl(renderedHit.image_url, true)
-                : undefined,
-              a3Url: d.a3_url
-                ? buildApiUrl(d.a3_url, true)
-                : renderedHit &&
-                  String(renderedHit.filename || "").startsWith("A3_")
-                ? buildApiUrl(renderedHit.image_url, true)
-                : undefined,
-              outputPath:
-                d.output_path || d.file_path || renderedHit?.file_path || "",
-              sizeBytes: d.size_bytes
-                ? Number(d.size_bytes)
-                : renderedHit?.size_kb
-                ? Math.round(Number(renderedHit.size_kb) * 1024)
-                : preset.sizeBytes,
-              legendItems: Array.isArray(d.legend_items)
-                ? d.legend_items.map((li: any) =>
-                    Array.isArray(li) ? String(li[0]) : String(li)
-                  )
-                : preset.legendItems,
-              descriptionLines: Array.isArray(d.description_lines)
-                ? d.description_lines.map(String)
-                : preset.descriptionLines,
-            });
-          });
-
-          if (merged.length > 0) {
-            setDrawings(merged);
-          }
+    setHistoryHint("正在核对本工程交付记录…");
+    const owned = () => current && owner.current() && revision.current === at;
+    void Promise.allSettled([
+      apiGet<any>("/api/v1/delivery/stage13/drawings?project_id=" + encodeURIComponent(activeProjectId)),
+      readArtifacts(activeProjectId),
+    ]).then(([catalog, history]) => {
+      if (!owned()) return;
+      const rows = new Map(DEFAULT_DRAWINGS.map(row => [row.code, row]));
+      if (catalog.status === "fulfilled" && catalog.value?.project_id === activeProjectId &&
+          Array.isArray(catalog.value?.catalog)) {
+        for (const row of catalog.value.catalog) {
+          if (!/^dr_\d+$/.test(row?.code) || !row.title) continue;
+          rows.set(row.code, { code: row.code, name: row.title, category: row.chapter || "工程图纸",
+            scale: rows.get(row.code)?.scale ?? "示意图" });
         }
-      })
-      .catch(() => {});
+      }
+      if (history.status === "fulfilled") {
+        const {items, invalid} = history.value;
+        const visible = items.filter(item => item.target_plot_id === (owner.scope.target_plot_id ?? null));
+        for (const file of visible) {
+          showFile(file);
+          if (file.kind !== "drawing" && file.kind !== "a3") continue;
+          const key = file.filename.match(/^(?:A3_)?(DR[-_]\d+)_/i)?.[1]?.replace("-", "_").toLowerCase();
+          const row = key && rows.get(key);
+          if (row && !row.outputPath) rows.set(row.code, attachDrawing(row, file));
+        }
+        setHistoryHint(invalid ? "有文件已丢失或变更，已忽略。"
+          : visible.length ? "显示最近核验的本工程文件；源数据修改后请重新导出。" : "当前范围暂无已核验文件。");
+      } else setHistoryHint("未能读取本工程交付记录，请返回概览刷新。");
+      setDrawings([...rows.values()]);
+    });
     return () => { current = false; };
-  }, [activeProjectId]);
+  }, [activeProjectId, owner, initialLog, showFile]);
 
   const awaitBackgroundJob = useCallback(
     async (
@@ -445,6 +256,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
             `/api/v1/system/jobs/${encodeURIComponent(jobId)}/stream`,
             null,
             (ev) => {
+            if ((ev?.job_id && ev.job_id !== jobId) || !owner.current()) return;
               if (ev?.message && onProgress) {
                 onProgress(String(ev.message));
               }
@@ -465,6 +277,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                   `/api/v1/system/jobs/${encodeURIComponent(jobId)}`
                 );
                 const jobObj = polled?.job || polled;
+              if (jobObj?.job_id && jobObj.job_id !== jobId) throw new Error("报告任务不匹配");
                 if (jobObj?.status === "succeeded") {
                   done({ ok: true, result: jobObj?.result || {} });
                 } else {
@@ -493,9 +306,10 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
             }
           )
         );
+        ctrl.signal.addEventListener("abort", () => done({ ok: false, result: {}, error: "任务跟踪已中止" }), { once: true });
       });
     },
-    [trackStream, releaseStream]
+    [trackStream, releaseStream, owner]
   );
   const currentDrawing = useMemo(() => {
     return (
@@ -503,154 +317,106 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
     );
   }, [drawings, selectedDrawingCode]);
 
-  // Live background job tracking for Word report compilation
-  const activeReportJob = useMemo(() => {
-    if (activeReportJobId) {
-      const exact = jobs.find(
-        (j) => (j.id || j.job_id) === activeReportJobId
-      );
-      if (exact) return exact;
-    }
-    return jobs.find(
-      (j) =>
-        (j.category === "report_compile" ||
-          String(j.name || j.title || "").includes("报告编译")) &&
-        (j.status === "running" || j.status === "queued")
-    );
-  }, [jobs, activeReportJobId]);
-  const handleRenderSingleDrawing = async () => {
-    setRenderingSingleDrawing(true);
+  // Only an explicitly submitted job can control this project's delivery UI.
+  const activeReportJob = jobs.find(j => (j.id || j.job_id) === activeReportJobId &&
+    (j.status === "running" || j.status === "queued"));
+
+  const submit = async (action: ArtifactKind | "batch") => {
+    if (runRef.current || !owner.current()) return;
+    const demo = activeProjectId === "changchun_default";
+    if (action === "report" && demo && !window.confirm(
+      "示范工程编译会调用在线模型，可能产生费用，且不包含本页未保存的导则修改。继续吗？"
+    )) return;
+    const run = Symbol();
+    runRef.current = run;
+    ++revision.current;
+    const current = () => owner.current() && runRef.current === run;
+    const verify = () => { if (!current()) throw new Error("导出范围已变化。"); };
+    const steps: ArtifactKind[] = action !== "batch" ? [action]
+      : demo ? ["a3", "dxf", "guideline"] : ["a3", "dxf", "guideline", "report"];
+    const completed: Artifact[] = [];
+    const setBusy = action === "batch" ? setCompilingPackage : action === "drawing" ? setRenderingSingleDrawing
+      : action === "dxf" ? setExportingDxf : action === "a3" ? setComposingA3 : setCompilingReport;
+    setBusy(true);
+    setCompletionNotice(null);
+    setHistoryHint("");
     try {
-      const res = await apiPost<any>(
-        "/api/v1/delivery/stage13/render-drawing",
-        {
-          drawing_type: selectedDrawingCode,
-          code: selectedDrawingCode,
-          title: currentDrawing.name,
-          target_plot_id: targetPlot.plot_id,
+      // Snapshot once. The batch and single commands use exactly the same A3 form.
+      const scope = owner.scope;
+      const draft = action === "batch" ? guidelineBody(guidelineArtifact)
+        : action === "report" && !demo ? guidelineBody(guidelineArtifact, false) : undefined;
+      const drawing = { ...scope, drawing_type: currentDrawing.code, code: currentDrawing.code, title: currentDrawing.name };
+      const a3 = { ...drawing, image_path: a3SourcePath || undefined, chapter: currentDrawing.category,
+        scale_text: currentDrawing.scale.replace(/\s+/g, ""), author: studentTitleBlock.studentName || undefined,
+        author_id: studentTitleBlock.studentId || undefined, organization: studentTitleBlock.studentSchool || undefined };
+      const report = { ...scope, mode: reportMode === "full_161" ? "full" : "light",
+        guideline_draft: draft, author_name: a3.author, author_id: a3.author_id, organization: a3.organization };
+      const requests = {
+        drawing: ["stage13/render-drawing", drawing], a3: ["stage13/compose-a3", a3],
+        dxf: ["stage13/export-dxf", scope], guideline: ["stage12/export-docx", { ...scope, content: draft }],
+        report: ["stage13/compile-report", report],
+      } as const;
+      for (const kind of steps) {
+        verify();
+        if (action === "batch") setPackageStepProgress({ pct: Math.round(completed.length / steps.length * 100),
+          label: "正在导出 " + deliveryLabels[kind] + "（" + (completed.length + 1) + "/" + steps.length + "）" });
+        const [path, body] = requests[kind];
+        let response = await apiPost<any>("/api/v1/delivery/" + path, body);
+        verify();
+        if (kind === "report") {
+          const id = response?.job_id;
+          if (response?.status !== "ok" || response.project_id !== activeProjectId ||
+              typeof id !== "string" || !id.trim()) throw new Error("未收到当前工程的编译任务编号。");
+          setActiveReportJobId(id);
+          const outcome = await awaitBackgroundJob(id, msg => {
+            if (current()) setReportLogs(prev => [...prev.slice(-6), msg]);
+          });
+          verify();
+          if (!outcome.ok) throw new Error(outcome.error || "报告任务未确认完成，先核对文件再决定是否重试。");
+          response = outcome.result;
         }
-      );
-      const outPath =
-        res?.output_path ||
-        res?.file_path ||
-        `output/deliverables/${selectedDrawingCode}.png`;
-      if (res?.image_url || res?.output_path) {
-        setDrawings((prev) =>
-          prev.map((d) =>
-            d.code === selectedDrawingCode
-              ? {
-                  ...d,
-                  imageUrl: res.image_url
-                    ? buildApiUrl(res.image_url, true)
-                    : d.imageUrl,
-                  outputPath: outPath,
-                  sizeBytes: Number(res.size_bytes) || d.sizeBytes || 1680 * 1024,
-                }
-              : d
-          )
-        );
+        const file = checkedArtifact(response, activeProjectId, kind, scope.target_plot_id ?? "");
+        completed.push(file);
+        showFile(file);
+        if (kind === "a3" || kind === "drawing") {
+          setDrawings(prev => prev.map(row => row.code === drawing.code ? attachDrawing(row, file) : row));
+        }
+        if (kind === "report") setReportLogs(prev => [...prev.slice(-6), "说明书已核验：" + file.filename]);
       }
-      await refreshJobs();
+      await refreshJobs().catch(() => undefined);
+      verify();
+      const last = completed[completed.length - 1];
       setCompletionNotice({
-        tone: "success",
-        title: `单图高清渲染完成 · ${selectedDrawingCode.toUpperCase()}`,
-        detail: `${currentDrawing.name} 已由独立图纸引擎输出至本地成果库`,
-        targetPath: outPath,
-        downloadUrl: res?.image_url,
-        sizeBytes: Number(res?.size_bytes) || undefined,
-        timestamp: new Date().toLocaleTimeString("zh-CN", {
-          hour: "2-digit",
-          minute: "2-digit",
-          second: "2-digit",
-        }),
+        title: action === "batch" ? "已分别导出 " + completed.length + " 个文件（非压缩包）"
+          : deliveryLabels[last.kind] + " 文件已核验",
+        detail: completed.map(file => file.filename).join(" · "), timestamp: new Date().toLocaleTimeString(),
+        targetPath: last.output_path, downloadUrl: action === "batch" ? undefined : last.download_url,
+        sizeBytes: completed.reduce((sum, f) => sum + f.size_bytes, 0), tone: "success",
       });
-    } catch (err: any) {
+    } catch (error: any) {
+      if (!current()) return;
+      const message = error?.message || "文件未能核验";
+      setReportLogs(prev => [...prev.slice(-6), message]);
       setCompletionNotice({
-        tone: "error",
-        title: `单图渲染失败 · ${selectedDrawingCode.toUpperCase()}`,
-        detail: `${currentDrawing.name} 渲染失败：${err?.message || String(err)}`,
-        timestamp: new Date().toLocaleTimeString("zh-CN", {
-          hour: "2-digit",
-          minute: "2-digit",
-          second: "2-digit",
-        }),
+        title: completed.length ? "批量导出未完成，已保存 " + completed.length + " 个文件" : "导出未完成",
+        detail: [...completed.map(f => f.filename), message].join(" · "),
+        timestamp: new Date().toLocaleTimeString(), tone: completed.length ? "warning" : "error",
+        targetPath: completed.at(-1)?.output_path,
       });
     } finally {
-      setRenderingSingleDrawing(false);
-    }
-  };
-
-  const handleComposeA3Sheet = async () => {
-    setComposingA3(true);
-    try {
-      const res = await apiPost<any>("/api/v1/delivery/stage13/compose-a3", {
-        drawing_type: selectedDrawingCode,
-        code: selectedDrawingCode,
-        title: currentDrawing.name,
-        image_path: a3SourcePath || undefined,
-        chapter: currentDrawing.category,
-        scale_text: currentDrawing.scale.replace(/\s+/g, ""),
-        description_lines: currentDrawing.descriptionLines,
-        author: studentTitleBlock.studentName || undefined,
-        author_id: studentTitleBlock.studentId || undefined,
-        organization: studentTitleBlock.studentSchool || undefined,
-        target_plot_id: targetPlot.plot_id,
-      });
-      const outPath =
-        res?.output_path ||
-        res?.file_path ||
-        `output/deliverables/A3_${selectedDrawingCode.toUpperCase()}.png`;
-      const sheetUrl = res?.a3_url || res?.image_url;
-      if (sheetUrl || res?.output_path) {
-        setDrawings((prev) =>
-          prev.map((d) =>
-            d.code === selectedDrawingCode
-              ? {
-                  ...d,
-                  a3Url: sheetUrl ? buildApiUrl(sheetUrl, true) : d.a3Url,
-                  outputPath: outPath,
-                  sizeBytes: Number(res?.size_bytes) || d.sizeBytes,
-                }
-              : d
-          )
-        );
+      if (current()) {
+        runRef.current = null;
+        setBusy(false);
+        setActiveReportJobId(null);
+        setPackageStepProgress(null);
       }
-      await refreshJobs();
-      setCompletionNotice({
-        tone: "success",
-        title: `A3 标准工程图册拼装完成 · ${
-          res?.drawing_number || selectedDrawingCode.toUpperCase()
-        }`,
-        detail: `已注入指北针、比例尺、图例栏与${
-          isTitleBlockPersonalized
-            ? `图签署名 (${studentTitleBlock.studentName || studentTitleBlock.studentSchool})`
-            : "标准工程签章栏"
-        }`,
-        targetPath: outPath,
-        downloadUrl: sheetUrl,
-        sizeBytes: Number(res?.size_bytes) || undefined,
-        timestamp: new Date().toLocaleTimeString("zh-CN", {
-          hour: "2-digit",
-          minute: "2-digit",
-          second: "2-digit",
-        }),
-      });
-    } catch (err: any) {
-      setCompletionNotice({
-        tone: "error",
-        title: `A3 图册拼装失败 · ${currentDrawing.code.toUpperCase()}`,
-        detail: `后端拼装请求返回错误：${err?.message || String(err)}`,
-        timestamp: new Date().toLocaleTimeString("zh-CN", {
-          hour: "2-digit",
-          minute: "2-digit",
-          second: "2-digit",
-        }),
-      });
-    } finally {
-      setComposingA3(false);
     }
   };
-
+  const handleRenderSingleDrawing = () => submit("drawing");
+  const handleComposeA3Sheet = () => submit("a3");
+  const handleExportDxf = () => submit("dxf");
+  const handleCompileWordReport = () => submit("report");
+  const handleCompileFullPackage = () => submit("batch");
   useEffect(() => {
     const canvas = a3CanvasRef.current;
     if (!active || !canvas) return;
@@ -664,14 +430,12 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
   }, [active]);
 
   const handlePrintA3Pdf = useCallback(() => {
-    const imageSource = currentDrawing.a3Url || currentDrawing.imageUrl;
-    if (!imageSource) {
-      window.print();
-      return;
-    }
+    const imageSource = currentDrawing.a3Url;
+    if (!imageSource || !owner.current()) return;
     const printWindow = window.open("", "_blank", "width=1280,height=900");
     if (!printWindow) {
-      window.print();
+      setCompletionNotice({ title: "未打开打印预览", detail: "请从已导出的 A3 图片打印。",
+        timestamp: new Date().toLocaleTimeString(), tone: "warning" });
       return;
     }
 
@@ -687,430 +451,11 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
 
     const image = printDocument.createElement("img");
     image.alt = currentDrawing.name;
-    image.addEventListener("load", () => printWindow.setTimeout(() => printWindow.print(), 180), { once: true });
+    image.addEventListener("load", () => { if (owner.current()) printWindow.print(); }, { once: true });
     image.src = imageSource;
     printDocument.body.append(image);
-  }, [currentDrawing]);
+  }, [currentDrawing, owner]);
 
-  const handleExportDxf = async () => {
-    setExportingDxf(true);
-    try {
-      const res = await apiPost<any>("/api/v1/delivery/stage13/export-dxf", {
-        target_plot_id: targetPlot.plot_id,
-        version: "R2000",
-        codepage: "ANSI_936",
-      });
-      const outPath = res?.output_path || res?.dxf_path || dxfOutputPath;
-      setDxfOutputPath(outPath);
-      if (res?.download_url) {
-        setDxfDownloadUrl(res.download_url);
-      }
-      if (res?.size_bytes) {
-        setDxfSizeBytes(Number(res.size_bytes));
-      }
-      if (Array.isArray(res?.layers) && res.layers.length > 0) {
-        const activeSet = new Set<string>(
-          Array.isArray(res?.active_layers_exported)
-            ? res.active_layers_exported.map(String)
-            : []
-        );
-        setDxfLayers(
-          res.layers.map((l: any, idx: number) => {
-            if (typeof l === "string") {
-              const preset = STANDARD_DXF_LAYER_META[l];
-              if (preset) {
-                return {
-                  ...preset,
-                  layer: l,
-                  entityCount:
-                    activeSet.size > 0 && !activeSet.has(l)
-                      ? 0
-                      : preset.entityCount,
-                };
-              }
-              return {
-                layer: l,
-                label: `国标规划矢量图层 #${idx + 1}`,
-                colorName: "ACI 7 (Standard)",
-                colorHex: "#0071e3",
-                entityCount: 64,
-                geometryType: "LWPOLYLINE (米制)",
-              };
-            }
-            const layerKey = String(l.layer || l.name || `LAYER_0${idx + 1}`);
-            const preset = STANDARD_DXF_LAYER_META[layerKey];
-            return {
-              layer: layerKey,
-              label:
-                l.label ||
-                l.description ||
-                preset?.label ||
-                "CAD 规划矢量图层",
-              colorName: l.color || preset?.colorName || "ACI 标准色",
-              colorHex: preset?.colorHex || "#0071e3",
-              entityCount: Number(
-                l.count ?? l.entity_count ?? preset?.entityCount ?? 48
-              ),
-              geometryType:
-                l.geometry_type || preset?.geometryType || "LWPOLYLINE",
-            };
-          })
-        );
-      }
-      await refreshJobs();
-      setCompletionNotice({
-        tone: "success",
-        title: "AutoCAD 2000 (AC1015) 米制工程 DXF 已生成",
-        detail: res?.missing_layers?.length
-          ? `已导出当前工程图层。缺少 ${res.missing_layers.join("、")}。`
-          : "当前工程图层已按 1:1 米制坐标写入。",
-        targetPath: outPath,
-        downloadUrl: res?.download_url,
-        sizeBytes: Number(res?.size_bytes) || undefined,
-        timestamp: new Date().toLocaleTimeString("zh-CN", {
-          hour: "2-digit",
-          minute: "2-digit",
-          second: "2-digit",
-        }),
-      });
-    } catch (err: any) {
-      setCompletionNotice({
-        tone: "error",
-        title: "AutoCAD DXF 导出失败",
-        detail: `DXF 导出请求失败：${err?.message || String(err)}`,
-        timestamp: new Date().toLocaleTimeString("zh-CN", {
-          hour: "2-digit",
-          minute: "2-digit",
-          second: "2-digit",
-        }),
-      });
-    } finally {
-      setExportingDxf(false);
-    }
-  };
-
-  const handleCompileWordReport = async () => {
-    setCompilingReport(true);
-    const ts = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-    const modeTitle = activeProjectId === "changchun_default"
-      ? (reportMode === "full_161" ? "全本答辩说明书" : "精简核心成果报告")
-      : (reportMode === "full_161" ? "完整工程阶段成果汇编" : "已完成阶段成果汇编");
-    setReportLogs((prev) => [
-      ...prev.slice(-8),
-      `[${ts}] 正在启动 ${modeTitle} 编译流水线 (靶向单元：${targetPlot.name})…`,
-    ]);
-    try {
-      const res = await apiPost<any>(
-        "/api/v1/delivery/stage13/compile-report",
-        {
-          mode: reportMode === "full_161" ? "full" : "light",
-          target_plot_id: targetPlot.plot_id,
-          author_name: studentTitleBlock.studentName || undefined,
-          author_id: studentTitleBlock.studentId || undefined,
-          organization: studentTitleBlock.studentSchool || undefined,
-        }
-      );
-
-      let finalOutPath = res?.output_path || res?.docx_path || "";
-      let finalDownloadUrl = res?.download_url || undefined;
-      let finalSizeBytes = Number(res?.size_bytes) || 0;
-
-      if (res?.job_id) {
-        const jobId = String(res.job_id);
-        setActiveReportJobId(jobId);
-        setCompletionNotice({
-          tone: "info",
-          title: `${modeTitle} 正在后台编译中…`,
-          detail: `后台任务 ${jobId} 已提交，正在等待 Word 文档实际落盘完成`,
-          timestamp: ts,
-        });
-        const jobOutcome = await awaitBackgroundJob(jobId, (msg) => {
-          setReportLogs((prev) => [...prev.slice(-8), `[${ts}] ${msg}`]);
-        });
-        await refreshJobs();
-        if (!jobOutcome.ok) {
-          throw new Error(jobOutcome.error || "后台 Word 编译任务执行失败");
-        }
-        finalOutPath =
-          jobOutcome.result.output_path ||
-          jobOutcome.result.docx_path ||
-          jobOutcome.result.file_path ||
-          finalOutPath;
-        finalDownloadUrl = jobOutcome.result.download_url || finalDownloadUrl;
-        finalSizeBytes = Number(jobOutcome.result.size_bytes) || finalSizeBytes;
-      }
-
-      const resolvedOutPath = finalOutPath || reportDocxPath;
-      if (finalOutPath) {
-        setReportDocxPath(finalOutPath);
-      }
-      if (finalDownloadUrl) {
-        setReportDownloadUrl(finalDownloadUrl);
-      }
-      if (finalSizeBytes > 0) {
-        setReportSizeBytes(finalSizeBytes);
-      }
-
-      if (Array.isArray(res?.logs) && res.logs.length > 0) {
-        setReportLogs((prev) => [...prev.slice(-6), ...res.logs]);
-      } else {
-        setReportLogs((prev) => [
-          ...prev.slice(-6),
-          `[${ts}] 已汇总 Stage 00–16 空间诊断指标表、三方博弈实录与九章法定导则`,
-          `[${ts}] Word 说明书已输出至：${resolvedOutPath}`,
-        ]);
-      }
-      await refreshJobs();
-      setCompletionNotice({
-        tone: "success",
-        title: `${modeTitle} 编译已交付`,
-        detail: `已关联靶向地块 ${targetPlotDisplayLabel} 指标表与图签署名信息`,
-        targetPath: resolvedOutPath,
-        downloadUrl: finalDownloadUrl,
-        sizeBytes: finalSizeBytes > 0 ? finalSizeBytes : undefined,
-        timestamp: ts,
-      });
-    } catch (err: any) {
-      const errMsg = err?.message || String(err);
-      setReportLogs((prev) => [
-        ...prev.slice(-6),
-        `[${ts}] 编译失败：${errMsg}`,
-      ]);
-      setCompletionNotice({
-        tone: "error",
-        title: `${modeTitle} 编译失败`,
-        detail: `后端报告编译异常：${errMsg}`,
-        timestamp: ts,
-      });
-    } finally {
-      setCompilingReport(false);
-    }
-  };
-
-  // One-click Full Deliverable Package Compilation (A3 Sheet + AC1015 DXF + Word Report + Statutory Docx)
-  const handleCompileFullPackage = async () => {
-    if (compilingPackage) return;
-    setCompilingPackage(true);
-    let totalBytes = 0;
-    let latestDirPath = "";
-    let latestDownloadUrl: string | undefined;
-    const succeededItems: string[] = [];
-    const failedItems: string[] = [];
-    const ts = () =>
-      new Date().toLocaleTimeString("zh-CN", { hour12: false });
-
-    try {
-      setPackageStepProgress({
-        pct: 18,
-        label: "正在拼装 300DPI A3 标准工程图框与图签… (1/3)",
-      });
-      try {
-        const a3Res = await apiPost<any>("/api/v1/delivery/stage13/compose-a3", {
-          drawing_type: selectedDrawingCode,
-          code: selectedDrawingCode,
-          title: currentDrawing.name,
-          author: studentTitleBlock.studentName || undefined,
-          author_id: studentTitleBlock.studentId || undefined,
-          organization: studentTitleBlock.studentSchool || undefined,
-          target_plot_id: targetPlot.plot_id,
-        });
-        if (a3Res?.output_path) {
-          latestDirPath = a3Res.output_path;
-          const sheetUrl = a3Res.a3_url || a3Res.image_url;
-          setDrawings((prev) =>
-            prev.map((d) =>
-              d.code === selectedDrawingCode
-                ? {
-                    ...d,
-                    a3Url: sheetUrl ? buildApiUrl(sheetUrl, true) : d.a3Url,
-                    outputPath: a3Res.output_path,
-                  }
-                : d
-            )
-          );
-        }
-        if (Number(a3Res?.size_bytes) > 0) {
-          totalBytes += Number(a3Res.size_bytes);
-        }
-        succeededItems.push("A3 图册");
-      } catch (err: any) {
-        failedItems.push(`A3 图册(${err?.message || "失败"})`);
-      }
-
-      setPackageStepProgress({
-        pct: 52,
-        label: "正在导出 AutoCAD 2000 (AC1015 / ANSI_936) 5图层米制 DXF… (2/3)",
-      });
-      try {
-        const dxfRes = await apiPost<any>("/api/v1/delivery/stage13/export-dxf", {
-          target_plot_id: targetPlot.plot_id,
-          version: "R2000",
-          codepage: "ANSI_936",
-        });
-        if (dxfRes?.output_path || dxfRes?.dxf_path) {
-          const p = dxfRes.output_path || dxfRes.dxf_path;
-          setDxfOutputPath(p);
-          latestDirPath = p;
-        }
-        if (dxfRes?.download_url) {
-          setDxfDownloadUrl(dxfRes.download_url);
-          latestDownloadUrl = dxfRes.download_url;
-        }
-        if (Number(dxfRes?.size_bytes) > 0) {
-          setDxfSizeBytes(Number(dxfRes.size_bytes));
-          totalBytes += Number(dxfRes.size_bytes);
-        }
-        succeededItems.push("AC1015 DXF");
-      } catch (err: any) {
-        failedItems.push(`AC1015 DXF(${err?.message || "失败"})`);
-      }
-
-      setPackageStepProgress({
-        pct: 84,
-        label: "正在编译 Word 规划说明书与法定九章城市设计导则… (3/3)",
-      });
-      const [repSettled, guideSettled] = await Promise.allSettled([
-        apiPost<any>("/api/v1/delivery/stage13/compile-report", {
-          mode: reportMode === "full_161" ? "full" : "light",
-          target_plot_id: targetPlot.plot_id,
-          author_name: studentTitleBlock.studentName || undefined,
-          author_id: studentTitleBlock.studentId || undefined,
-          organization: studentTitleBlock.studentSchool || undefined,
-        }),
-        apiPost<any>("/api/v1/delivery/stage12/export-docx", {
-          target_plot_id: targetPlot.plot_id,
-          chapters,
-          content: fullManuscript || undefined,
-        }),
-      ]);
-
-      if (repSettled.status === "fulfilled" && repSettled.value) {
-        const repRes = repSettled.value;
-        let repOk = true;
-        let repOut = repRes?.output_path || repRes?.docx_path || "";
-        let repDl = repRes?.download_url;
-        let repBytes = Number(repRes?.size_bytes) || 0;
-        if (repRes?.job_id) {
-          const jid = String(repRes.job_id);
-          setActiveReportJobId(jid);
-          const outcome = await awaitBackgroundJob(jid);
-          repOk = outcome.ok;
-          if (outcome.ok) {
-            repOut = outcome.result.output_path || outcome.result.docx_path || repOut;
-            repDl = outcome.result.download_url || repDl;
-            repBytes = Number(outcome.result.size_bytes) || repBytes;
-          } else {
-            failedItems.push(`Word 说明书(${outcome.error || "后台编译失败"})`);
-          }
-        }
-        if (repOk) {
-          if (repOut) {
-            setReportDocxPath(repOut);
-            latestDirPath = repOut;
-          }
-          if (repDl) {
-            setReportDownloadUrl(repDl);
-            latestDownloadUrl = repDl;
-          }
-          if (repBytes > 0) {
-            setReportSizeBytes(repBytes);
-            totalBytes += repBytes;
-          }
-          succeededItems.push("Word 说明书");
-        }
-      } else {
-        const reason =
-          repSettled.status === "rejected"
-            ? repSettled.reason?.message || String(repSettled.reason)
-            : "未知错误";
-        failedItems.push(`Word 说明书(${reason})`);
-      }
-
-      if (guideSettled.status === "fulfilled" && guideSettled.value) {
-        const guideRes = guideSettled.value;
-        if (guideRes?.output_path || guideRes?.docx_path) {
-          const gp = guideRes.output_path || guideRes.docx_path;
-          setGuidelineDocxPath(gp);
-          if (!latestDirPath) latestDirPath = gp;
-        }
-        if (guideRes?.download_url) {
-          setGuidelineDownloadUrl(guideRes.download_url);
-          if (!latestDownloadUrl) latestDownloadUrl = guideRes.download_url;
-        }
-        if (Number(guideRes?.size_bytes) > 0) {
-          setGuidelineSizeBytes(Number(guideRes.size_bytes));
-          totalBytes += Number(guideRes.size_bytes);
-        }
-        succeededItems.push("九章法定导则");
-      } else {
-        const reason =
-          guideSettled.status === "rejected"
-            ? guideSettled.reason?.message || String(guideSettled.reason)
-            : "未知错误";
-        failedItems.push(`九章法定导则(${reason})`);
-      }
-
-      await refreshJobs();
-
-      if (succeededItems.length === 0) {
-        setPackageStepProgress({
-          pct: 100,
-          label: "全套成果归档导出失败（0/4 成功）",
-        });
-        setReportLogs((prev) => [
-          ...prev.slice(-5),
-          `[${ts()}] 全套成果导出失败：${failedItems.join("；")}`,
-        ]);
-        setCompletionNotice({
-          tone: "error",
-          title: "全套规划成果导出失败 (0/4 项成功)",
-          detail: `全部 4 项交付物导出均返回错误：${failedItems.join("；")}`,
-          timestamp: ts(),
-        });
-      } else if (failedItems.length > 0) {
-        setPackageStepProgress({
-          pct: 100,
-          label: `部分交付物编译完成（${succeededItems.length}/4 成功，${failedItems.length} 项失败）`,
-        });
-        setReportLogs((prev) => [
-          ...prev.slice(-5),
-          `[${ts()}] 部分成果导出完成（成功：${succeededItems.join("、")}；失败：${failedItems.join("；")}）`,
-        ]);
-        setCompletionNotice({
-          tone: "warning",
-          title: `部分规划成果导出完成 (${succeededItems.length}/4 成功，${failedItems.length} 项失败)`,
-          detail: `成功：${succeededItems.join("、")} ｜ 失败：${failedItems.join("；")}`,
-          targetPath: latestDirPath || undefined,
-          downloadUrl: latestDownloadUrl,
-          sizeBytes: totalBytes > 0 ? totalBytes : undefined,
-          timestamp: ts(),
-        });
-      } else {
-        setPackageStepProgress({
-          pct: 100,
-          label: "全套交付归档包 (A3图册 + CAD DXF + 说明书 + 法定导则) 已全部写入成果目录",
-        });
-        setReportLogs((prev) => [
-          ...prev.slice(-5),
-          `[${ts()}] 全套成果归档包编译完成：A3图册 + AC1015 DXF + Word说明书 + 九章法定导则`,
-        ]);
-        setCompletionNotice({
-          tone: "success",
-          title: "全套规划成果归档包编译完成 (4 项核心交付物)",
-          detail: "含 A3 300DPI 工程图册、AutoCAD 2000 DXF、规划说明书与九章法定导则 (.docx)",
-          targetPath: latestDirPath || "output/deliverables",
-          downloadUrl: latestDownloadUrl,
-          sizeBytes: totalBytes > 0 ? totalBytes : undefined,
-          timestamp: ts(),
-        });
-      }
-    } finally {
-      window.setTimeout(() => {
-        setCompilingPackage(false);
-        setPackageStepProgress(null);
-      }, 650);
-    }
-  };
   const isAnyDeliverableBusy =
     renderingSingleDrawing ||
     composingA3 ||
@@ -1132,13 +477,8 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
       <AppleButton
         variant="secondary"
         size="sm"
-        onClick={() =>
-          handleOpenDeliverableDir(
-            completionNotice?.targetPath ||
-              reportDocxPath ||
-              "output/deliverables"
-          )
-        }
+          disabled={!completionNotice?.targetPath && !reportDocxPath && !dxfOutputPath && !currentDrawing.outputPath}
+          onClick={() => handleOpenDeliverableDir(completionNotice?.targetPath || reportDocxPath || dxfOutputPath || currentDrawing.outputPath || "")}
       >
         <FolderOpen className="h-3.5 w-3.5" />
         <span>打开目录</span>
@@ -1155,7 +495,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
         ) : (
           <FileArchive className="h-3.5 w-3.5" />
         )}
-        <span>一键打包全套成果</span>
+          <span>批量导出 {activeProjectId === "changchun_default" ? "3" : "4"} 个文件</span>
       </AppleButton>
     </div>
   );
@@ -1166,7 +506,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
         variant="secondary"
         size="sm"
         onClick={handleRenderSingleDrawing}
-        disabled={renderingSingleDrawing}
+          disabled={isAnyDeliverableBusy}
       >
         {renderingSingleDrawing ? (
           <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
@@ -1180,7 +520,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
         variant="tinted"
         size="sm"
         onClick={handleComposeA3Sheet}
-        disabled={composingA3}
+          disabled={isAnyDeliverableBusy}
       >
         {composingA3 ? (
           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1191,29 +531,28 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
       </AppleButton>
 
       {activeProjectId !== "changchun_default" && (
-        <AppleButton variant="secondary" size="sm" onClick={async () => {
-          const [file] = await pickLocalFile({ filters: [{ name: "图纸", extensions: ["png", "jpg", "jpeg"] }] });
-          if (file) setA3SourcePath(file);
-        }}>
+          <AppleButton variant="secondary" size="sm" disabled={isAnyDeliverableBusy} onClick={async () => {
+            const [file] = await pickLocalFile({ filters: [{ name: "图纸", extensions: ["png", "jpg", "jpeg"] }] });
+            if (file && owner.current()) {
+              setA3SourcePath(file);
+              setDrawings(prev => prev.map(d => d.code === currentDrawing.code ? { ...d, a3Url: undefined, imageUrl: undefined, outputPath: undefined, sizeBytes: undefined } : d));
+            }
+          }}>
           <FolderOpen className="h-3.5 w-3.5" />
-          <span>{a3SourcePath ? "已选工程底图" : "选择工程底图"}</span>
+            <span>{a3SourcePath ? "已选：" + a3SourcePath.split(/[\\/]/).pop() : "选择工程底图"}</span>
         </AppleButton>
       )}
 
-      <AppleButton variant="secondary" size="sm" onClick={handlePrintA3Pdf} disabled={!currentDrawing.a3Url && !currentDrawing.imageUrl}>
+      <AppleButton variant="secondary" size="sm" onClick={handlePrintA3Pdf} disabled={!currentDrawing.a3Url || isAnyDeliverableBusy}>
         <Printer className="h-3.5 w-3.5" />
-        <span>导出 A3 PDF</span>
+        <span>打印 / 另存 PDF</span>
       </AppleButton>
 
       <AppleButton
         variant="secondary"
         size="sm"
-        onClick={() =>
-          handleOpenDeliverableDir(
-            currentDrawing.outputPath || "output/deliverables",
-            currentDrawing.a3Url || currentDrawing.imageUrl
-          )
-        }
+          disabled={!currentDrawing.outputPath}
+          onClick={() => handleOpenDeliverableDir(currentDrawing.outputPath || "")}
       >
         <FolderOpen className="h-3.5 w-3.5" />
         <span>打开目录</span>
@@ -1226,14 +565,14 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
       variant="tinted"
       size="sm"
       onClick={handleExportDxf}
-      disabled={exportingDxf}
+          disabled={isAnyDeliverableBusy}
     >
       {exportingDxf ? (
         <Loader2 className="h-3.5 w-3.5 animate-spin" />
       ) : (
         <FileCode2 className="h-3.5 w-3.5" />
       )}
-      <span>导出米制 DXF</span>
+      <span>导出 DXF</span>
     </AppleButton>
   );
 
@@ -1242,14 +581,14 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
       variant="tinted"
       size="sm"
       onClick={handleCompileWordReport}
-      disabled={compilingReport}
+          disabled={isAnyDeliverableBusy}
     >
       {compilingReport ? (
         <Loader2 className="h-3.5 w-3.5 animate-spin" />
       ) : (
         <FileText className="h-3.5 w-3.5" />
       )}
-      <span>编译说明书</span>
+        <span>{activeProjectId === "changchun_default" ? "联网编译说明书" : "编译说明书"}</span>
     </AppleButton>
   );
   if (!active) return null;
@@ -1293,10 +632,10 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                   </>
                 )}
                 <span>
-                  {((targetPlot.area_m2 || 148500) / 10000).toFixed(2)} ha
+                  {Number.isFinite(targetPlot.area_m2) ? (targetPlot.area_m2 / 10000).toFixed(2) + " ha" : "面积待核实"}
                 </span>
                 <span>·</span>
-                <span>FAR {(targetPlot.far || 1.92).toFixed(2)}</span>
+                <span>FAR {Number.isFinite(targetPlot.far) ? targetPlot.far.toFixed(2) : "待核实"}</span>
               </div>
             </div>
           </div>
@@ -1392,11 +731,11 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-3">
               <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--label-primary)]">
-                全套成果交付
+                本地文件交付
               </h2>
               <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--label-secondary)] ud-tabular">
                 <span className="apple-badge-neutral">
-                  A3 图册 {formatBytesTabular(currentDrawing.sizeBytes || 1890 * 1024)}
+              当前图纸 {formatBytesTabular(currentDrawing.sizeBytes)}
                 </span>
                 <span className="apple-badge-neutral">
                   DXF {formatBytesTabular(dxfSizeBytes)}
@@ -1407,6 +746,9 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
               </div>
             </div>
             {!inspectorTarget && packageActions}
+          <p className="text-xs text-[var(--label-secondary)]" role="status">
+            {historyHint} 批量导出当前 A3、DXF、导则{activeProjectId === "changchun_default" ? "，示范工程不含联网报告" : "和说明书"}，分别保存，不生成压缩包。
+          </p>
           </div>
 
           {/* Progress Bar During Compilation */}
@@ -1568,7 +910,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                 A3 工程图册与单图渲染
               </h2>
               <p className="mt-0.5 text-[12px] text-[var(--label-secondary)]">
-                选择图纸后按需渲染，并自动拼装指北针、比例尺、图例与署名图签。
+                  A3 预览 PNG 为 2240 × 1584 像素，约 135 ppi。图签比例为标注文字，打印前请核对底图、署名和实际比例。
               </p>
             </div>
             {!inspectorTarget && drawingActions}
@@ -1584,8 +926,10 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                   <button
                     key={item.code}
                     type="button"
+                      disabled={isAnyDeliverableBusy}
                     onClick={() => {
                       setSelectedDrawingCode(item.code);
+                        if (item.code !== selectedDrawingCode) setA3SourcePath("");
                       setA3Pan({ x: 0, y: 0 });
                     }}
                     className={`w-full p-3 text-left transition-colors ${
@@ -1613,7 +957,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                       </div>
                       <span className="text-[10.5px] text-[var(--label-tertiary)] ud-tabular">
                         {item.scale} ·{" "}
-                        {formatBytesTabular(item.sizeBytes || 1620 * 1024)}
+                        {formatBytesTabular(item.sizeBytes)}
                       </span>
                     </div>
                     <div className="mt-1 text-[12.5px] font-medium text-[var(--label-primary)]">
@@ -1636,7 +980,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                     {currentDrawing.code.toUpperCase()} · {currentDrawing.name}
                   </span>
                   <span className="apple-badge-neutral shrink-0 font-mono ud-tabular">
-                    A3 · {currentDrawing.scale}
+                  图签标注 · {currentDrawing.scale}
                   </span>
                 </div>
 
@@ -1728,196 +1072,9 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                         className="w-full h-full object-contain"
                       />
                     ) : (
-                      /* Standard A3 Engineering Sheet Vector Representation */
-                      <div className="w-full h-full border border-[#1d1d1f] flex flex-col justify-between p-2.5">
-                        {/* Top Header Bar */}
-                        <div className="flex items-center justify-between border-b border-black/20 pb-1.5">
-                          <div className="text-[9.5px] font-bold text-[#515154]">
-                            ULTIMATEDESIGN · 历史文化街区与城市更新标准工程图册
-                          </div>
-                          <div className="flex items-center gap-3 text-[9.5px] font-mono ud-tabular">
-                            <span>
-                              图号：{currentDrawing.code.toUpperCase()}
-                            </span>
-                            <span>比例：{currentDrawing.scale}</span>
-                            <span>坐标系：CGCS2000</span>
-                          </div>
-                        </div>
-
-                        {/* Main Map Area + Right Legend Column */}
-                        <div className="flex-1 grid grid-cols-12 gap-2 my-1.5 min-h-0">
-                          <div className="col-span-9 rounded border border-black/20 bg-[#f8fafc] relative overflow-hidden p-2">
-                            <svg
-                              viewBox="0 0 420 200"
-                              className="w-full h-full"
-                            >
-                              <g stroke="#e2e8f0" strokeWidth="1">
-                                <line x1="0" y1="50" x2="420" y2="50" />
-                                <line x1="0" y1="100" x2="420" y2="100" />
-                                <line x1="0" y1="150" x2="420" y2="150" />
-                                <line x1="105" y1="0" x2="105" y2="200" />
-                                <line x1="210" y1="0" x2="210" y2="200" />
-                                <line x1="315" y1="0" x2="315" y2="200" />
-                              </g>
-                              <polygon
-                                points="45,35 365,28 380,168 55,175"
-                                fill="rgba(0,113,227,0.05)"
-                                stroke="#ef4444"
-                                strokeWidth="2.2"
-                                strokeDasharray="8 4"
-                              />
-                              <line
-                                x1="25"
-                                y1="102"
-                                x2="395"
-                                y2="96"
-                                stroke="#f59e0b"
-                                strokeWidth="4.5"
-                              />
-                              <line
-                                x1="210"
-                                y1="15"
-                                x2="205"
-                                y2="188"
-                                stroke="#10b981"
-                                strokeWidth="3.5"
-                              />
-                              <rect
-                                x="82"
-                                y="48"
-                                width="102"
-                                height="42"
-                                rx="5"
-                                fill="#0071e3"
-                                opacity="0.86"
-                              />
-                              <rect
-                                x="228"
-                                y="46"
-                                width="112"
-                                height="42"
-                                rx="5"
-                                fill="#10b981"
-                                opacity="0.82"
-                              />
-                              <rect
-                                x="88"
-                                y="116"
-                                width="102"
-                                height="42"
-                                rx="5"
-                                fill="#8b5cf6"
-                                opacity="0.82"
-                              />
-                              <rect
-                                x="228"
-                                y="114"
-                                width="116"
-                                height="44"
-                                rx="5"
-                                fill="#0284c7"
-                                opacity="0.82"
-                              />
-                              <text
-                                x="92"
-                                y="73"
-                                fill="#ffffff"
-                                fontSize="9.5"
-                                fontWeight="bold"
-                              >
-                                {targetPlot.name.slice(0, 10)}
-                              </text>
-                              <text
-                                x="240"
-                                y="71"
-                                fill="#ffffff"
-                                fontSize="9.5"
-                                fontWeight="bold"
-                              >
-                                向阳口袋绿地与暖廊核
-                              </text>
-                            </svg>
-
-                            <div className="absolute top-2 right-2 bg-white/92 px-2 py-0.5 rounded border border-black/15 text-[8.5px] font-bold flex items-center gap-1 ud-tabular">
-                              <Compass className="w-3 h-3 text-[#1d1d1f]" />
-                              <span>N ↑ · 0___50___100m</span>
-                            </div>
-                          </div>
-
-                          {/* Right Column: Legend & Description */}
-                          <div className="col-span-3 flex flex-col justify-between border border-black/20 p-2 bg-[#f6f7f9]/80 text-[9px]">
-                            <div>
-                              <div className="font-bold text-[#1d1d1f] border-b border-black/15 pb-1 mb-1">
-                                图例 (LEGEND)
-                              </div>
-                              <div className="space-y-1">
-                                {currentDrawing.legendItems.map((li, idx) => (
-                                  <div
-                                    key={idx}
-                                    className="flex items-center gap-1.5"
-                                  >
-                                    <span
-                                      className="w-2.5 h-2.5 rounded-xs shrink-0"
-                                      style={{
-                                        backgroundColor:
-                                          idx === 0
-                                            ? "#ef4444"
-                                            : idx === 1
-                                            ? "#0071e3"
-                                            : idx === 2
-                                            ? "#10b981"
-                                            : "#f59e0b",
-                                      }}
-                                    />
-                                    <span className="truncate">{li}</span>
-                                  </div>
-                                ))}
-                              </div>
-                            </div>
-
-                            <div className="pt-1 border-t border-black/15">
-                              <div className="font-bold text-[#1d1d1f] mb-0.5">
-                                设计导读说明
-                              </div>
-                              <div className="space-y-0.5 text-[8px] text-[#515154] leading-tight">
-                                {currentDrawing.descriptionLines.map(
-                                  (ln, idx) => (
-                                    <div key={idx} className="line-clamp-2">
-                                      {ln}
-                                    </div>
-                                  )
-                                )}
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Bottom Engineering Title Block (Live Student/University Signature) */}
-                        <div className="border-t border-[#1d1d1f] pt-1 flex items-center justify-between gap-2 text-[9px]">
-                          <div className="truncate">
-                            <span className="font-bold">工程：</span>
-                            <span>{targetPlot.name}更新图则</span>
-                          </div>
-                          <div className="truncate">
-                            <span className="font-bold">图名：</span>
-                            <span className="text-[#0071e3] font-bold">
-                              {currentDrawing.name}
-                            </span>
-                          </div>
-                          <div className="truncate font-semibold text-[#1d1d1f]">
-                            <span>图签：</span>
-                            <span>
-                              {isTitleBlockPersonalized
-                                ? `${studentTitleBlock.studentName || "已署名"}${
-                                    studentTitleBlock.studentSchool
-                                      ? ` · ${studentTitleBlock.studentSchool}`
-                                      : ""
-                                  }`
-                                : "规划设计组 · A3 300DPI"}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
+                    <div className="flex h-full items-center justify-center px-8 text-center text-sm text-slate-500">
+                      {a3SourcePath ? "已选择底图，请拼装后查看实际预览。" : "暂无已核验图纸。可用当前工程红线生成区位或范围示意图，其他图种请先选择底图。"}
+                    </div>
                     )}
                   </div>
                 </div>
@@ -1936,7 +1093,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                     CAD 工程矢量导出 (DXF)
                   </h3>
                   <p className="mt-0.5 text-[11.5px] text-[var(--label-secondary)]">
-                    AutoCAD 2000 格式，1:1 米制坐标与 ANSI_936 中文图层。
+                    统计文件里的图元（含文字和内环），不是建筑栋数。建筑、道路和用地分别最多读取 800、600、400 条；坐标及中文请在 CAD 中复核。
                   </p>
                 </div>
                 {!inspectorTarget && dxfAction}
@@ -1960,6 +1117,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--separator)]">
+                    {!dxfLayers.length && <tr><td colSpan={4} className="p-3 text-center">暂无已核验的 DXF 文件。</td></tr>}
                     {dxfLayers.map((ly) => (
                       <tr
                         key={ly.layer}
@@ -1999,12 +1157,13 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                   </span>
                 </div>
                 <div className="mt-0.5 truncate font-mono font-medium text-[var(--label-primary)]">
-                  {dxfOutputPath}
+                    {dxfOutputPath.split(/[\\/]/).pop() || "尚未生成"}
                 </div>
               </div>
               <AppleButton
                 variant="secondary"
                 size="sm"
+                  disabled={!dxfOutputPath}
                 onClick={() =>
                   handleOpenDeliverableDir(dxfOutputPath, dxfDownloadUrl)
                 }
@@ -2024,7 +1183,7 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                     规划说明书编译 (Word)
                   </h3>
                   <p className="mt-0.5 text-[11.5px] text-[var(--label-secondary)]">
-                    自动汇总数据图表、博弈结论、九章导则与投资台账。
+                    {initialLog}
                   </p>
                 </div>
                 {!inspectorTarget && reportAction}
@@ -2036,7 +1195,6 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                   type="button"
                   onClick={() => {
                     setReportMode("lightweight");
-                    setReportSizeBytes(1420 * 1024);
                   }}
                   className={`rounded-[10px] border p-3 text-left transition-colors ${
                     reportMode === "lightweight"
@@ -2049,11 +1207,11 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                       精简核心报告
                     </span>
                     <span className="font-mono text-[10.5px] font-semibold text-[var(--accent)] ud-tabular">
-                      ~28 页
+                      允许缺项
                     </span>
                   </div>
                   <div className="mt-1 text-[11px] leading-[1.45] text-[var(--label-secondary)]">
-                    聚焦地块诊断、博弈结论与控制指标，适合快速汇报。
+                      汇编已有阶段成果，列明缺项。
                   </div>
                 </button>
 
@@ -2061,7 +1219,6 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                   type="button"
                   onClick={() => {
                     setReportMode("full_161");
-                    setReportSizeBytes(4860 * 1024);
                   }}
                   className={`rounded-[10px] border p-3 text-left transition-colors ${
                     reportMode === "full_161"
@@ -2071,14 +1228,14 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                 >
                   <div className="flex items-center justify-between gap-1">
                     <span className="text-[12.5px] font-semibold text-[var(--label-primary)]">
-                      完整答辩说明书
+                      完整阶段汇编
                     </span>
                     <span className="font-mono text-[10.5px] font-semibold text-[var(--accent)] ud-tabular">
-                      ~161 页
+                      严格检查
                     </span>
                   </div>
                   <div className="mt-1 text-[11px] leading-[1.45] text-[var(--label-secondary)]">
-                    汇总全部图纸、句法分析、九章导则与分期投资台账。
+                      非示范项目需有诊断、构思、协商、空间结构和导则。
                   </div>
                 </button>
               </div>
@@ -2114,12 +1271,13 @@ export function AtlasExportView({ active, inspectorTarget, targetPlot, lockedTar
                   </span>
                 </div>
                 <div className="mt-0.5 truncate font-mono font-medium text-[var(--label-primary)]">
-                  {reportDocxPath}
+                    {reportDocxPath.split(/[\\/]/).pop() || "尚未生成"}
                 </div>
               </div>
               <AppleButton
                 variant="secondary"
                 size="sm"
+                  disabled={!reportDocxPath}
                 onClick={() =>
                   handleOpenDeliverableDir(reportDocxPath, reportDownloadUrl)
                 }

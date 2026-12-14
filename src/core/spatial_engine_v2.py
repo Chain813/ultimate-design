@@ -471,6 +471,13 @@ class SpatialEngineV2:
             bounds = list(row[:4]) if row[0] is not None else None
             center = [(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2] if bounds else None
             span = max(bounds[2]-bounds[0], bounds[3]-bounds[1], 0.005) if bounds else None
+            # Never substitute a navigation point for study bounds, actual center or solar latitude.
+            nav = {}
+            if source == "empty":
+                meta = self._ensure_registry()["projects"].get(proj_id, {})
+                location = meta.get("location")
+                if isinstance(location, dict):
+                    nav = {"nav_center": location.get("nav_center"), "nav_zoom": location.get("nav_zoom")}
             return {
                 "project_id": proj_id, "fit_source": source, "fit_revision": revision,
                 "fit_bbox": bounds, "bbox": geographic_extent(bounds), "center": center,
@@ -478,6 +485,7 @@ class SpatialEngineV2:
                 "zoom": round(max(1.0, min(16.2, 13.7 - math.log2(span / 0.032))), 2) if span else 1.0,
                 "solar_coeff": _solar_spacing_coeff_for_lat(center[1]) if center else None,
                 "project_version": int(self._project_versions.get(proj_id, 1)),
+                **nav,
             }
 
     def sync_site_context(self, meta: dict[str, Any]) -> dict[str, Any]:
@@ -704,28 +712,42 @@ class SpatialEngineV2:
         clone_default: bool = False,
         description: str = "",
         bbox: list[float] | None = None,
+        location: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Create a new isolated project workspace under data/projects/<project_id>/."""
         clean_id = re.sub(r"[^a-zA-Z0-9_\-]", "_", (project_id or "").strip()).strip("_")
         if not clean_id:
             raise ValueError("Invalid project_id: must contain alphanumeric characters.")
 
+        navigation = None
+        if location is not None:
+            from src.config.project_locations import project_location
+
+            if clone_default or bbox is not None:
+                raise ValueError("导航位置仅用于无研究范围的空白工程。")
+            navigation = project_location(location)
+            label = (city or "").strip()
+            city = navigation.get("city") or (label if label != "自定义基地" else "") or navigation["province"]
         parsed_bbox = geographic_extent(bbox)
         if bbox is not None and not parsed_bbox:
             raise ValueError("工程范围须为有效的 [西经度, 南纬度, 东经度, 北纬度]。")
 
         with self._lock:
             reg = self._ensure_registry()
+            if any(pid.casefold() == clean_id.casefold() for pid in reg["projects"]) or (self.projects_root / clean_id).exists():
+                raise FileExistsError("工程编号已存在。")
             now = _utc_now_iso()
             entry: dict[str, Any] = {
                 "project_id": clean_id,
                 "name": (name or clean_id).strip(),
                 "city": (city or "自定义基地").strip(),
-                "created_at": reg["projects"].get(clean_id, {}).get("created_at", now),
+                "created_at": now,
                 "updated_at": now,
                 "description": description or f"{city}独立规划工作区",
                 "clone_default": bool(clone_default),
             }
+            if navigation:
+                entry["location"] = navigation
             if parsed_bbox:
                 entry["bbox"] = parsed_bbox
             reg["projects"][clean_id] = entry

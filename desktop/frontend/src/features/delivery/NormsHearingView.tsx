@@ -1,8 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
-import { AlertCircle, CheckCircle2, ExternalLink, Gavel, Loader2, Search, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, CheckCircle2, Gavel, Loader2, Search, X } from "lucide-react";
 import { AppleButton } from "../../components/ui";
 import { apiGet, streamSSE } from "../../services/apiClient";
-import { percentPointValue } from "../../utils/metrics";
 import { useStudioStore } from "../../store/useStudioStore";
 import type { FusedPlot } from "../../types/api";
 import { useActiveStreams } from "../studioFeature";
@@ -142,34 +141,80 @@ const SKILLS_12_PARTS: SkillPartItem[] = [
 const HEARING_SCENARIOS = [
   {
     id: "far_heritage_conflict",
-    backendKey: "历史风貌限高 vs 容积率开发收益平衡",
-    title: "历史风貌限高 (18m) 与开发商容积率财务平衡冲突听证",
-    summary:
-      "开发商诉求突破 24m 限高以增加 1.8 万㎡商业面积平衡修缮成本，原住民担忧大寒日采光受损，规资部门依据 GB/T 50357 与公益贡献奖励条款主持裁定。",
+    title: "历史风貌保护与开发强度",
+    summary: "如何平衡建筑高度、居民采光与修缮资金需求？",
   },
   {
     id: "parking_pedestrian_conflict",
-    backendKey: "慢行步行化改造 vs 沿街商户停车便利诉求",
-    title: "沿街商户保留路侧停车诉求与慢行林荫步行街改造冲突听证",
-    summary:
-      "沿街商户担忧取消路侧停车影响客流，居民与慢行规划方要求拓宽 4.5m 无障碍林荫步道并清退违停，通过异地地下智慧车库接驳与外摆空间补偿达成共识。",
+    title: "沿街停车与步行环境",
+    summary: "怎样兼顾商户装卸、居民停车与无障碍通行？",
   },
   {
     id: "elderly_facility_siting",
-    backendKey: "社区嵌入式医养公服 vs 高溢价商业业态空间争夺",
-    title: "老旧院落腾退空间优先配建社区医养驿站 vs 高端精品民宿冲突听证",
-    summary:
-      "针对腾退出的 1,500㎡ 历史合院，原住民强烈要求按《完整居住社区建设标准》补齐医养托育，运营方倾向全部改为高端民宿，最终确立“首层社区嵌入式医养+二层文创体验”复合方案。",
+    title: "社区医养与商业空间",
+    summary: "更新空间应如何分配给公共服务和商业经营？",
   },
 ];
 
-
-export function NormsHearingView({ active, inspectorTarget, targetPlot }: {
+interface HearingProps {
   active: boolean;
   inspectorTarget?: HTMLElement | null;
   targetPlot: FusedPlot;
-}) {
-  const activeProjectId = useStudioStore((store) => store.activeProjectId);
+}
+
+interface HearingRecord {
+  text: string;
+  roles: string[];
+  outcome: { score: number; passed: boolean } | null;
+  edited?: boolean;
+}
+
+const nonempty = (v: unknown): v is string => typeof v === "string" && !!v.trim();
+const percent = (v: unknown): v is number => typeof v === "number" && v >= 0 && v <= 100;
+
+// Only the final frame contains the complete dialogue and its retrieved references.
+// A simulated agreement is not a legal opinion or evidence of document export.
+function hearingRecord(ev: any): HearingRecord | null {
+  if (!Array.isArray(ev.dialogue) || !ev.dialogue.length) return null;
+  const roles = new Set<string>();
+  const lines: string[] = [];
+  let scored = true;
+  for (const item of ev.dialogue) {
+    if (!nonempty(item?.role) || !nonempty(item?.text)) return null;
+    roles.add(item.role.trim());
+    const score = percent(item.satisfaction) ? "（模拟满意度 " + item.satisfaction + "%）" : "";
+    if (!score) scored = false;
+    lines.push(item.role + score + "：" + item.text);
+  }
+  const references: string[] = [];
+  if (Array.isArray(ev.rag_citations)) {
+    for (const c of ev.rag_citations) {
+      if (nonempty(c?.source) && nonempty(c?.clause)) references.push(c.source + "：" + c.clause);
+    }
+  }
+  const outcome = roles.size >= 3 && scored && references.length > 0 && nonempty(ev.reasoning)
+    && percent(ev.consensus_index) && typeof ev.passed === "boolean"
+    ? { score: ev.consensus_index, passed: ev.passed } : null;
+  if (outcome) lines.push("模拟意见：" + ev.reasoning);
+  else lines.push("听证资料不完整，未核验共识。");
+  lines.push(references.length ? "检索参考（适用性待核验）\n" + references.join("\n") : "未取得可核验的参考材料。");
+  return { text: lines.join("\n\n"), roles: [...roles], outcome };
+}
+
+export function NormsHearingView(props: HearingProps) {
+  const activeProjectId = useStudioStore((state) => state.activeProjectId);
+  const { targetPlot } = props;
+  const plotId = String(targetPlot.plot_id ?? "").trim();
+  const matches = (p: FusedPlot) => String(p.plot_id) === plotId && p.name === targetPlot.name;
+  const canHear = useStudioStore((state) => Boolean(activeProjectId && plotId && targetPlot.name &&
+    (!state.lockedTargetPlot || matches(state.lockedTargetPlot)) && state.fusedPlots.some(matches)));
+  // Reset before paint, including on A → B → A and same-name parcels. Unmount aborts the old stream.
+  return <HearingSession key={JSON.stringify([activeProjectId, plotId, targetPlot.name, canHear])}
+    {...props} activeProjectId={activeProjectId} canHear={canHear} />;
+}
+
+function HearingSession({ active, inspectorTarget, targetPlot, activeProjectId, canHear }:
+  HearingProps & { activeProjectId: string; canHear: boolean }) {
   const { trackStream, releaseStream } = useActiveStreams();
   const [skillsList, setSkillsList] =
     useState<SkillPartItem[]>(SKILLS_12_PARTS);
@@ -179,24 +224,13 @@ export function NormsHearingView({ active, inspectorTarget, targetPlot }: {
     HEARING_SCENARIOS[0].id
   );
   const [customConflict, setCustomConflict] = useState("");
-  const [participantRoles, setParticipantRoles] = useState<string[]>([]);
   const [hearingError, setHearingError] = useState("");
   const [hearingStreaming, setHearingStreaming] = useState(false);
-  const [hearingConsensusScore, setHearingConsensusScore] =
-    useState<number>(84.5);
-  const [hearingPassed, setHearingPassed] = useState<boolean>(true);
-  const [hearingTranscript, setHearingTranscript] = useState<string>(
-    `【基地自适应多主体听证会纪要 · 锚定单元：${targetPlot.name}】\n\n` +
-      `1. 【听证主席（市规资局风貌处）】宣布听证开始：本次听证围绕靶向地块（现状 FAR ${(
-        targetPlot.far || 1.92
-      ).toFixed(2)}，绿视率 ${percentPointValue(
-        targetPlot.gvi_mean,
-        0
-      ).toFixed(1)}%）在更新改造中的“历史风貌限高保护 vs 商业容积率平衡 vs 原住民日照与公服配建”展开质证。\n\n` +
-      `2. 【原住居民听证代表（满意度 82%）】质证意见：我们支持街区改造，但新建商业体绝不能遮挡北侧既有住宅大寒日日照，且必须在一期工程内兑现无障碍电梯与社区医养结合驿站。\n\n` +
-      `3. 【实施主体代表（满意度 85%）】陈述诉求：历史红砖立面修缮与管网下地成本较高，申请在非历史主街北翼节点适度放宽容积率至 2.15，用于建设寒地全天候文创商业综合体。\n\n` +
-      `4. 【规划规范裁定结论（共识指数 84.5% · 裁定通过）】依据《城市居住区规划设计标准》(GB 50180-2018) 第4.0.9条与《历史文化名城保护规划标准》(GB/T 50357-2018)，裁定沿主街一线严控限高 ≤ 18m，增量面积通过北侧退台式节点消化，且必须提取 12% 商业面积无偿移交社区公服。`
-  );
+  const [record, setRecord] = useState<HearingRecord | null>(null);
+  const activeStream = useRef<AbortController | null>(null);
+  const outcome = record?.outcome;
+  const status = hearingStreaming ? "模拟中" : hearingError ? "未完成" : record?.edited ? "已编辑"
+    : outcome ? "模拟共识 " + outcome.score.toFixed(1) + "%" : record ? "未核验" : "尚未模拟";
 
   useEffect(() => {
     apiGet<any>("/api/v1/delivery/stage16/skills")
@@ -228,93 +262,61 @@ export function NormsHearingView({ active, inspectorTarget, targetPlot }: {
       .catch(() => {});
   }, [activeProjectId]);
 
-  const handleStreamStage16Hearing = () => {
-    if (hearingStreaming) return;
-    setHearingStreaming(true);
-    setParticipantRoles([]);
+  function clearRecord() {
     setHearingError("");
-    const scenario =
-      HEARING_SCENARIOS.find((s) => s.id === selectedScenarioId) ||
-      HEARING_SCENARIOS[0];
+    setRecord(null);
+  }
 
-    const lines: string[] = [];
-    let rawFallback = "";
-
-    const ctrl = trackStream(
-      streamSSE(
-        "/api/v1/delivery/stage16/hearing/stream",
-        {
-          scenario_key: scenario.backendKey,
-          custom_conflict: customConflict.trim() || undefined,
-          scenario_id: scenario.id,
-          scenario_title: scenario.title,
-          target_plot_id: targetPlot.plot_id,
-          target_plot_name: targetPlot.name,
-        },
-        (ev, eventType) => {
-          const evKind = String(ev?.type || ev?.event || eventType || "");
-          if (evKind === "hearing_start") {
-            lines.push(
-              `【基地自适应公众听证会纪要 · 靶向单元：${
-                ev.target_plot || targetPlot.name
-              }】\n议题：${ev.scenario_key || scenario.title}`
-            );
-            setHearingTranscript(lines.join("\n\n"));
-            return;
-          }
-          if (evKind === "speaker_statement") {
-            if (typeof ev.role === "string" && ev.role) {
-              setParticipantRoles((roles) => roles.includes(ev.role) ? roles : [...roles, ev.role]);
-            }
-            const cite = ev.rag_citation?.source
-              ? `\n   ↳ 法条锚定：${ev.rag_citation.source}`
-              : "";
-            lines.push(
-              `${ev.order || lines.length}. 【${ev.role || "听证代表"}（满意度 ${
-                ev.satisfaction ?? 82
-              }%）】\n   ${ev.text || ""}${cite}`
-            );
-            setHearingTranscript(lines.join("\n\n"));
-            return;
-          }
-          if (evKind === "hearing_verdict") {
-            if (typeof ev.consensus_index === "number") {
-              setHearingConsensusScore(ev.consensus_index);
-            }
-            if (typeof ev.passed === "boolean") {
-              setHearingPassed(ev.passed);
-            }
-            lines.push(
-              `【规划规范裁定结论 · 共识指数 ${
-                ev.consensus_index ?? 84.5
-              }% (${ev.passed === false ? "需二次调解" : "裁定通过"})】\n${
-                ev.reasoning || ""
-              }`
-            );
-            setHearingTranscript(lines.join("\n\n"));
-            return;
-          }
-
-          const chunk =
-            typeof ev === "string"
-              ? ev
-              : ev?.delta ?? ev?.chunk ?? ev?.text ?? ev?.content ?? "";
-          if (chunk) {
-            rawFallback += String(chunk);
-            setHearingTranscript(rawFallback);
-          }
-        },
-        () => {
-          releaseStream(ctrl);
-          setHearingStreaming(false);
-        },
-        (error) => {
-          releaseStream(ctrl);
-          setHearingStreaming(false);
-          setHearingError(`听证推演中断：${error.message}`);
+  const handleStreamStage16Hearing = () => {
+    if (!canHear || activeStream.current) return;
+    const scenario = HEARING_SCENARIOS.find((s) => s.id === selectedScenarioId);
+    if (!scenario) return;
+    clearRecord();
+    setHearingStreaming(true);
+    const plotId = String(targetPlot.plot_id);
+    let started = false;
+    let pending: HearingRecord | null = null;
+    function finish(error?: Error) {
+      if (activeStream.current !== ctrl || ctrl.signal.aborted) return;
+      activeStream.current = null;
+      releaseStream(ctrl);
+      setHearingStreaming(false);
+      if (error || !pending) {
+        ctrl.abort();
+        setHearingError(error?.message || "模拟听证未完成，未收到完整记录。");
+        return;
+      }
+      setRecord(pending);
+    }
+    const ctrl = trackStream(streamSSE(
+      "/api/v1/delivery/stage16/hearing/stream",
+      {
+        project_id: activeProjectId,
+        target_plot_id: plotId,
+        target_plot_name: targetPlot.name,
+        scenario_key: scenario.title,
+        custom_conflict: [scenario.summary, customConflict.trim()].filter(Boolean).join("\n"),
+      },
+      (ev, eventType) => {
+        if (activeStream.current !== ctrl || ctrl.signal.aborted) return;
+        const kind = ev?.type || ev?.event || eventType;
+        if (kind === "error") return finish(new Error(ev?.message || "听证推演中断。"));
+        if (ev?.project_id !== activeProjectId || String(ev.target_plot_id) !== plotId ||
+            ev.target_plot !== targetPlot.name || ev.scenario_key !== scenario.title) {
+          return finish(new Error("工程、地块或议题不匹配，请重新模拟。"));
         }
-      )
-    );
+        if (kind === "hearing_start" && !started) started = true;
+        else if (started && !pending && kind === "hearing_verdict") {
+          pending = hearingRecord(ev);
+          if (!pending) finish(new Error("模拟记录不完整，请重试。"));
+        } else if (!started || pending || kind !== "speaker_statement") {
+          finish(new Error("模拟记录顺序异常，请重试。"));
+        }
+      },
+      () => finish(),
+      (error) => finish(new Error("听证推演中断：" + error.message))
+    ));
+    activeStream.current = ctrl;
   };
 
   const filteredSkills = useMemo(() => {
@@ -331,7 +333,7 @@ export function NormsHearingView({ active, inspectorTarget, targetPlot }: {
     <AppleButton
       variant="prominent"
       onClick={handleStreamStage16Hearing}
-      disabled={hearingStreaming}
+      disabled={!canHear || hearingStreaming}
       className={inspectorTarget ? "w-full" : undefined}
     >
       {hearingStreaming ? (
@@ -350,14 +352,10 @@ export function NormsHearingView({ active, inspectorTarget, targetPlot }: {
           争议议题（{targetPlot.name}）
         </span>
         <span
-          className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium ud-tabular"
-          style={
-            hearingPassed
-              ? { background: "var(--status-ok-tint)", color: "var(--status-ok)" }
-              : { background: "var(--status-warn-tint)", color: "var(--status-warn)" }
-          }
+          role="status"
+          className="apple-badge-neutral shrink-0 ud-tabular"
         >
-          共识 {hearingConsensusScore.toFixed(1)}%
+          {status}
         </span>
       </div>
 
@@ -370,7 +368,7 @@ export function NormsHearingView({ active, inspectorTarget, targetPlot }: {
               type="button"
               aria-pressed={isSelected}
               disabled={hearingStreaming}
-              onClick={() => setSelectedScenarioId(sc.id)}
+              onClick={() => { if (!isSelected) { clearRecord(); setSelectedScenarioId(sc.id); } }}
               className={`w-full px-3 py-2.5 text-left transition-colors ${
                 isSelected
                   ? "bg-[var(--accent-tint)]"
@@ -396,7 +394,7 @@ export function NormsHearingView({ active, inspectorTarget, targetPlot }: {
         <span>补充争议背景（可选）</span>
         <textarea
           value={customConflict}
-          onChange={(event) => setCustomConflict(event.target.value)}
+          onChange={(event) => { clearRecord(); setCustomConflict(event.target.value); }}
           disabled={hearingStreaming}
           rows={3}
           placeholder="例如：北侧住宅担心新建体块影响冬至日照。"
@@ -404,9 +402,9 @@ export function NormsHearingView({ active, inspectorTarget, targetPlot }: {
         />
       </label>
 
-      {participantRoles.length > 0 && (
+      {record && !record.edited && (
         <p className="text-[11.5px] leading-[1.5] text-[var(--label-secondary)]">
-          参会代表：{participantRoles.join("、")}
+          模拟角色：{record.roles.join("、")}
         </p>
       )}
     </div>
@@ -554,10 +552,10 @@ export function NormsHearingView({ active, inspectorTarget, targetPlot }: {
             <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--separator)] pb-3">
               <div>
                 <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--label-primary)]">
-                  公众听证模拟与裁定
+                  公众听证模拟
                 </h2>
                 <p className="mt-0.5 text-[12px] text-[var(--label-secondary)]">
-                  围绕限高、停车或公服争议模拟质证，并输出带国标依据的决议。
+                  {canHear ? "以下为假设议题，模拟发言不代表真实公众意见。" : "请先在当前工程中选择有效地块。"}
                 </p>
               </div>
               {!inspectorTarget && hearingAction}
@@ -587,34 +585,27 @@ export function NormsHearingView({ active, inspectorTarget, targetPlot }: {
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[12px] font-medium text-[var(--label-primary)]">
-                  听证纪要与裁定决议
+                  模拟听证记录
                 </span>
-                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)]">
-                  <ExternalLink className="h-3 w-3" />
-                  <span>GB 50180 / GB/T 50357</span>
-                </span>
+                {outcome && <span className="text-[11px] text-[var(--label-secondary)]">
+                  {outcome.passed ? "模拟达成共识" : "需再协商"}
+                </span>}
               </div>
               <textarea
-                aria-label="公众听证会实录"
-                value={hearingTranscript}
-                onChange={(e) => setHearingTranscript(e.target.value)}
+                aria-label="模拟听证记录"
+                value={record?.text || ""}
+                placeholder={hearingStreaming ? "正在模拟，请稍候…" : "完成模拟后在这里查看记录。"}
+                readOnly={!record}
+                onChange={(e) => record && setRecord({ ...record, text: e.target.value, outcome: null, edited: true })}
                 rows={12}
                 className="apple-field w-full leading-[1.65]"
               />
             </div>
           </div>
 
-          <div
-            className="flex items-center justify-between gap-2 rounded-[10px] border px-3 py-2 text-[11.5px]"
-            style={{
-              background: "var(--status-ok-tint)",
-              borderColor: "rgba(36, 138, 61, 0.22)",
-              color: "var(--status-ok)",
-            }}
-          >
-            <span>裁定决议将同步写入法定导则与全本说明书。</span>
-            <span className="shrink-0 font-semibold">已同步</span>
-          </div>
+          <p className="text-[11.5px] text-[var(--label-secondary)]">
+            {record?.edited && "当前为手动编辑的草稿。"}仅供推演，不构成正式裁定，未自动写入导则或说明书。
+          </p>
         </section>
       </div>
     </>

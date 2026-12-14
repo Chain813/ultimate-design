@@ -22,6 +22,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from desktop.backend.delivery_artifacts import DeliveryScope
 from desktop.backend.job_manager import JobContext, get_job_manager
 from src.config import GIS_FILES, ROOT_DIR, resolve_path
 from src.config.paths import get_writable_output_dir
@@ -153,11 +154,11 @@ def _safe_deliverable_path(
             )
         fname = candidate
     else:
-        fname = f"{default_stem}_{int(time.time())}{required_ext}"
+        fname = f"{default_stem}_{int(time.time())}_{uuid4().hex[:10]}{required_ext}"
 
     if not fname.lower().endswith(required_ext.lower()):
         fname += required_ext
-    out_path = (base_dir / fname).resolve()
+    out_path = base_dir / fname
     if not out_path.is_relative_to(base_dir):
         raise HTTPException(status_code=400, detail="导出目标路径越界：文件必须位于成果目录内。")
     return out_path
@@ -176,13 +177,22 @@ def _resolve_target_plot(
 # Request Models
 # ═══════════════════════════════════════════════════════════════════
 
-class Stage09StreamRequest(BaseModel):
-    section: str = Field(
-        default="traffic_system",
-        description="traffic_system | public_space | building_form | landscape_style | industry_planning",
-    )
+class Stage09StreamRequest(BaseModel, strict=True):
+    project_id: str | None = None
+    target_plot_id: str | int | None = None
+    target_plot_name: str | None = None
+    section: str = Field(description="traffic_system | public_space | building_form | landscape_style | industry_planning")
     custom_prompt: str | None = None
     model: str = "deepseek-v4-pro"
+
+
+class Stage09Receipt(BaseModel, strict=True):
+    project_id: str
+    target_plot_id: str
+    target_plot_name: str
+    section: str
+    content: str
+    length: int
 
 
 class Stage11PhasingUpdateRequest(BaseModel):
@@ -192,7 +202,17 @@ class Stage11PhasingUpdateRequest(BaseModel):
     region_phasing: str | None = None
 
 
+class DeliveryRequest(BaseModel):
+    # Older desktop clients omit project_id: pin those calls to the middleware's request context.
+    project_id: str | None = None
+    target_plot_id: str | int | None = None
+
+    def scope(self) -> DeliveryScope:
+        return DeliveryScope(get_writable_output_dir(), self.project_id, self.target_plot_id)
+
+
 class Stage12StreamRequest(BaseModel):
+    project_id: str | None = None
     chapter_id: str | None = Field(default=None, description="1..9 for single chapter, or None/all for full 9-chapter guideline")
     target_plot_id: str | None = None
     target_plot_name: str | None = None
@@ -200,20 +220,20 @@ class Stage12StreamRequest(BaseModel):
     model: str = "deepseek-v4-pro"
 
 
-class Stage12ExportDocxRequest(BaseModel):
+class Stage12ExportDocxRequest(DeliveryRequest):
     title: str | None = None
     content: str | None = None
     chapters: list[dict[str, Any]] | dict[str, Any] | None = None
     filename: str | None = None
 
 
-class Stage13RenderDrawingRequest(BaseModel):
+class Stage13RenderDrawingRequest(DeliveryRequest):
     drawing_type: str = Field(default="dr_004", description="e.g. dr_004, dr_014, dr_051 or Chinese title like 现状区位图")
     code: str | None = None
     title: str | None = None
 
 
-class Stage13ComposeA3Request(BaseModel):
+class Stage13ComposeA3Request(DeliveryRequest):
     drawing_type: str = "现状区位图"
     code: str | None = None
     drawing_number: str = ""
@@ -228,13 +248,14 @@ class Stage13ComposeA3Request(BaseModel):
     image_path: str | None = None
 
 
-class Stage13ExportDxfRequest(BaseModel):
+class Stage13ExportDxfRequest(DeliveryRequest):
     filename: str | None = None
     target_crs: str | None = None
     max_buildings: int = Field(default=800, ge=50, le=120000)
 
 
-class Stage13CompileReportRequest(BaseModel):
+class Stage13CompileReportRequest(DeliveryRequest):
+    guideline_draft: str | None = None
     mode: str = Field(default="light", description="light | full")
     author_name: str = ""
     author_id: str = ""
@@ -242,6 +263,9 @@ class Stage13CompileReportRequest(BaseModel):
 
 
 class Stage16HearingRequest(BaseModel):
+    project_id: str | None = None
+    target_plot_id: str | int | None = None
+    target_plot_name: str | None = None
     scenario_key: str | None = None
     custom_conflict: str | None = None
     model: str = "deepseek-v4-flash"
@@ -251,78 +275,156 @@ class Stage16HearingRequest(BaseModel):
 # Stage 09: 专项系统设计
 # ═══════════════════════════════════════════════════════════════════
 
+_STAGE09_KEYS = {
+    "traffic_system": SK.TRAFFIC_SYSTEM,
+    "public_space": SK.PUBLIC_SPACE,
+    "building_form": SK.BUILDING_FORM,
+    "landscape_style": SK.LANDSCAPE_STYLE,
+    "industry_planning": SK.INDUSTRY_PLANNING,
+}
+_STAGE09_STALE = "工程或锁定地块已变化，请重新核对专项生成目标。"
+
+
+def _stage09_active(pid: str) -> bool:
+    from contextvars import Context
+
+    # Compare both the request's pinned workspace and the current foreground selection.
+    return pid == get_active_project_id() == Context().run(get_active_project_id)
+
+
+def _stage09_target(pid: str, expected: tuple[str, str] | None = None, *, commit: tuple[str, str] | None = None):
+    """Only an explicit 04 lock on a unique live parcel is a generation target. Never infer by ranking."""
+    import duckdb
+    from desktop.backend.project_layer_settings import LayerConflict, _active_dir, _checked_file
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+    from src.workflow.stage_data_bus import get_stage_bus
+
+    if not _stage09_active(pid):
+        raise HTTPException(409, _STAGE09_STALE)
+    engine = get_spatial_engine_v2()
+    try:
+        with engine._get_project_lock(pid), engine._lock:
+            folder = _active_dir(engine, pid)
+            path = _checked_file(folder / "workspace.duckdb")
+            _checked_file(folder / "workspace.duckdb.wal")
+            if not path.is_file():
+                if expected is None:
+                    return None
+                raise HTTPException(409, _STAGE09_STALE)
+            db = engine._get_connection(pid)
+            backing = db.execute("SELECT path FROM duckdb_databases() WHERE database_name=current_database()").fetchone()
+            if not backing or not backing[0] or Path(backing[0]).resolve() != path:
+                raise HTTPException(409, "无法确认专项所属工程的持久存储。")
+
+            def read(stage, key):
+                if pid == DEFAULT_PROJECT_ID:
+                    return get_stage_bus().get(f"{stage}_{key}")
+                row = db.execute(
+                    "SELECT payload_json FROM stage_bus WHERE stage_code=? AND key=?", [stage, key]
+                ).fetchone()
+                return json.loads(row[0]) if row else None
+
+            lock = read("04", "target_plot")
+            if not isinstance(lock, dict) or lock.get("plot_id") is None or not lock.get("name"):
+                if expected is None:
+                    return None
+                raise HTTPException(409, _STAGE09_STALE)
+            parcel = str(lock["plot_id"]).strip(), str(lock["name"]).strip()
+            names = db.execute(
+                "SELECT name FROM plots WHERE CAST(plot_id AS VARCHAR)=? LIMIT 2", [parcel[0]]
+            ).fetchall()
+            if not all(parcel) or len(names) != 1 or str(names[0][0] or "").strip() != parcel[1]:
+                if expected is None:
+                    return None
+                raise HTTPException(409, _STAGE09_STALE)
+            if (expected is not None and expected != parcel) or not _stage09_active(pid):
+                raise HTTPException(409, _STAGE09_STALE)
+            if commit is not None:
+                key, text = commit
+                save_stage_output("09", key, text)
+                if read("09", key) != text:
+                    raise HTTPException(503, "未能确认专项正文已写入当前工程。")
+            return lock
+    except LayerConflict as exc:
+        raise HTTPException(409, _STAGE09_STALE) from exc
+    except (OSError, ValueError, TypeError, KeyError, duckdb.Error) as exc:
+        raise HTTPException(503, "当前工程专项数据不可用，请重新读取。") from exc
+
+
 @router.get("/stage09/state")
-def get_stage09_state() -> dict[str, Any]:
-    """Return Stage 09 4 specialized systems and industry planning state."""
+def get_stage09_state(project_id: str | None = None) -> dict[str, Any]:
+    """Existing text belongs to the project; the current lock is not its historical provenance."""
+    pid = get_active_project_id() if project_id is None else project_id
     return {
         "status": "ok",
-        "target_plot": _resolve_target_plot(),
-        "traffic_system": load_stage_output("09", SK.TRAFFIC_SYSTEM, "") or "",
-        "public_space": load_stage_output("09", SK.PUBLIC_SPACE, "") or "",
-        "building_form": load_stage_output("09", SK.BUILDING_FORM, "") or "",
-        "landscape_style": load_stage_output("09", SK.LANDSCAPE_STYLE, "") or "",
-        "industry_planning": load_stage_output("09", SK.INDUSTRY_PLANNING, "") or "",
+        "project_id": pid,
+        "target_plot": _stage09_target(pid),
+        **{section: load_stage_output("09", key, "") or "" for section, key in _STAGE09_KEYS.items()},
     }
 
 
 @router.post("/stage09/generate/stream")
 @router.post("/stage09/systems/stream")
 def post_stage09_generate_stream(req: Stage09StreamRequest):
-    """Stream SSE generation for Stage 09 specialized systems or industry planning."""
+    """Generate only for the confirmed workspace/parcel; edits in the panel are never sent."""
+    if req.project_id is not None and not _stage09_active(req.project_id):
+        raise HTTPException(409, _STAGE09_STALE)
+    pid = req.project_id
+    parcel = str(req.target_plot_id).strip() if req.target_plot_id is not None else ""
+    name = (req.target_plot_name or "").strip()
+    section = req.section.strip().lower()
+    if not pid or not parcel or not name:
+        if pid is None and not parcel and not name and not is_llm_configured():
+            raise HTTPException(400, LLM_UNCONFIGURED_MESSAGE)
+        raise HTTPException(409, _STAGE09_STALE)
+    if section not in _STAGE09_KEYS:
+        raise HTTPException(422, "请选择有效专项。")
+    expected = parcel, name
+    _stage09_target(pid, expected)
     if not is_llm_configured():
-        raise HTTPException(status_code=400, detail=LLM_UNCONFIGURED_MESSAGE)
-    section = (req.section or "traffic_system").strip().lower()
-    tp = _resolve_target_plot()
-    key_map = {
-        "traffic_system": SK.TRAFFIC_SYSTEM,
-        "public_space": SK.PUBLIC_SPACE,
-        "building_form": SK.BUILDING_FORM,
-        "landscape_style": SK.LANDSCAPE_STYLE,
-        "industry_planning": SK.INDUSTRY_PLANNING,
-    }
-    sk_key = key_map.get(section, SK.TRAFFIC_SYSTEM)
-
+        raise HTTPException(400, LLM_UNCONFIGURED_MESSAGE)
+    tp = _resolve_target_plot(parcel, name)
+    if str(tp.get("plot_id")) != parcel or tp.get("name") != name:
+        raise HTTPException(409, _STAGE09_STALE)
+    scope = {"project_id": pid, "target_plot_id": parcel, "target_plot_name": name, "section": section}
     prompt = (
-        f"请为靶向地块【{tp.get('name')}】及所在规划研究范围生成 Stage 09 专项系统【{section}】详细方案，"
+        f"请为靶向地块【{name}】及所在规划研究范围生成 Stage 09 专项系统【{section}】详细方案，"
         f"严格遵守 FAR≤{tp.get('far_max')}、限高≤{tp.get('height_max')}m、绿地率≥{tp.get('green_min')}%。"
     )
     if req.custom_prompt:
         prompt += f"\n补充要求：{req.custom_prompt}"
 
     def _event_gen():
-        yield _sse_event("start", {"section": section})
         accumulated = ""
-        error_msg = ""
         try:
+            yield _sse_event("start", scope)
+            # The consumer can change projects while any yielded frame is in flight.
+            _stage09_target(pid, expected)
             for chunk in call_llm_engine_stream(
                 prompt=prompt,
                 system_prompt="你是资深城乡规划专项系统总师，所有建议须落到具体空间节点与量化指标。",
                 model=req.model,
             ):
+                if not _stage09_active(pid):
+                    raise HTTPException(409, _STAGE09_STALE)
                 piece = str(chunk or "")
-                if not accumulated and is_llm_error_text(piece):
-                    error_msg = piece.strip()
-                    break
+                if not piece:
+                    continue
                 accumulated += piece
                 if is_llm_error_text(accumulated):
-                    error_msg = accumulated.strip()
-                    break
-                yield _sse_event("chunk", {"section": section, "delta": piece, "content": accumulated})
-        except Exception as exc:
-            error_msg = str(exc) or "专项系统规划推演失败，请检查网络连接或账号配置。"
-
-        if error_msg or is_llm_error_text(accumulated):
-            yield _sse_event(
-                "error",
-                {
-                    "section": section,
-                    "message": error_msg or "大模型未返回有效专项规划内容，请检查模型配置或余额后重试。",
-                },
-            )
+                    raise HTTPException(502, "生成失败，请检查模型配置或余额。")
+                yield _sse_event("chunk", {**scope, "delta": piece, "content": accumulated})
+            if not accumulated.strip() or is_llm_error_text(accumulated):
+                raise HTTPException(502, "大模型未返回有效专项规划内容。")
+            _stage09_target(pid, expected, commit=(_STAGE09_KEYS[section], accumulated))
+        except HTTPException as exc:
+            yield _sse_event("error", {**scope, "message": exc.detail})
             return
-
-        save_stage_output("09", sk_key, accumulated)
-        yield _sse_event("done", {"section": section, "content": accumulated, "length": len(accumulated)})
+        except Exception:
+            yield _sse_event("error", {**scope, "message": "专项生成或保存未完成，请重新读取后核对。"})
+            return
+        receipt = Stage09Receipt(**scope, content=accumulated, length=len(accumulated))
+        yield _sse_event("done", receipt.model_dump())
 
     return StreamingResponse(_event_gen(), media_type="text/event-stream")
 
@@ -495,8 +597,9 @@ def put_stage11_phasing(req: Stage11PhasingUpdateRequest) -> dict[str, Any]:
 # ═══════════════════════════════════════════════════════════════════
 
 @router.get("/stage12/state")
-def get_stage12_state() -> dict[str, Any]:
+def get_stage12_state(project_id: str | None = None) -> dict[str, Any]:
     """Return 9-chapter statutory guideline structure and current generated text (no pre-baked offline text)."""
+    scope = DeliveryScope(get_writable_output_dir(), project_id)
     tp = _resolve_target_plot()
     saved_full = load_stage_output("12", SK.DESIGN_GUIDELINE, "")
     full_text = saved_full if isinstance(saved_full, str) else ""
@@ -518,6 +621,7 @@ def get_stage12_state() -> dict[str, Any]:
         "status": "ok",
         "target_plot": tp,
         "chapters": chapters_list,
+        "project_id": scope.check(),
         "design_guideline": full_text,
         "total_chars": len(full_text),
     }
@@ -530,6 +634,7 @@ def post_stage12_generate_stream(req: Stage12StreamRequest | None = None):
     if not is_llm_configured():
         raise HTTPException(status_code=400, detail=LLM_UNCONFIGURED_MESSAGE)
     body = req or Stage12StreamRequest()
+    scope = DeliveryScope(get_writable_output_dir(), body.project_id, body.target_plot_id)
     tp = _resolve_target_plot(
         target_plot_id=body.target_plot_id,
         target_plot_name=body.target_plot_name,
@@ -601,6 +706,11 @@ def post_stage12_generate_stream(req: Stage12StreamRequest | None = None):
             )
             return
 
+        try:
+            scope.check()
+        except HTTPException:
+            yield _sse_event("error", {"message": "项目或地块已切换，导则未保存。"})
+            return
         if cid:
             save_stage_output("12", f"guideline_section_{cid}", accumulated)
             updated_full = "\n\n".join(
@@ -620,6 +730,7 @@ def post_stage12_generate_stream(req: Stage12StreamRequest | None = None):
 def post_stage12_export_docx(req: Stage12ExportDocxRequest | None = None) -> dict[str, Any]:
     """Export the 9-chapter statutory urban design guideline to a formatted `.docx` file under `output/deliverables/`."""
     body = req or Stage12ExportDocxRequest()
+    scope = body.scope()
     city = get_site_city() or ""
     site_name = get_site_name() or "当前基地"
 
@@ -640,29 +751,19 @@ def post_stage12_export_docx(req: Stage12ExportDocxRequest | None = None) -> dic
     elif isinstance(body.chapters, dict) and body.chapters:
         assembled_chapters = "\n\n".join(str(v).strip() for v in body.chapters.values() if str(v).strip())
 
-    text_content = (
-        (body.content or "").strip()
-        or assembled_chapters
-        or (saved_full.strip() if isinstance(saved_full, str) else "")
-    )
+    if body.content is not None and body.chapters is not None:
+        raise HTTPException(422, "请明确选择全文稿或章节稿，不能同时提交。")
+    text_content = assembled_chapters if body.chapters is not None else (body.content or "").strip()
+    if body.content is None and body.chapters is None and body.project_id is None and isinstance(saved_full, str):
+        text_content = saved_full.strip()
     if not text_content:
         raise HTTPException(422, "请先生成或填写当前工程的导则内容后再导出 Word。")
     default_title = "法定城市设计导则" if get_active_project_id() == DEFAULT_PROJECT_ID else "城市设计导则草稿（待复核）"
     doc_title = body.title or f"{city}{site_name}更新规划设计·{default_title}"
 
     buf = generate_official_word_doc(title=doc_title, text_content=text_content)
-    out_path.write_bytes(buf.getvalue())
-
-    resolved_p = str(out_path.resolve())
-    return {
-        "status": "ok",
-        "title": doc_title,
-        "file_path": resolved_p,
-        "output_path": resolved_p,
-        "docx_path": resolved_p,
-        "download_url": f"{url_prefix}/{out_path.name}",
-        "size_bytes": out_path.stat().st_size,
-    }
+    receipt = scope.publish(out_path, "guideline", lambda path: path.write_bytes(buf.getvalue()))
+    return {**receipt, "title": doc_title, "docx_path": receipt["output_path"]}
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -691,9 +792,15 @@ DRAWING_CATALOG: list[dict[str, str]] = [
 ]
 
 
+@router.get("/stage13/artifacts")
+def get_stage13_artifacts(project_id: str) -> dict[str, Any]:
+    return DeliveryScope(get_writable_output_dir(), project_id).history()
+
+
 @router.get("/stage13/drawings")
-def get_stage13_drawings() -> dict[str, Any]:
+def get_stage13_drawings(project_id: str | None = None) -> dict[str, Any]:
     """List available drawing modules in `tools/drawings/dr_*.py` and existing rendered PNGs."""
+    scope = DeliveryScope(get_writable_output_dir(), project_id)
     drawings_dir = ROOT_DIR / "tools" / "drawings"
     module_files = sorted(p.stem for p in drawings_dir.glob("dr_*.py")) if drawings_dir.exists() else []
 
@@ -708,6 +815,8 @@ def get_stage13_drawings() -> dict[str, Any]:
     for folder, url_prefix in folders:
         if folder.exists():
             for p in sorted(folder.glob("*.png"), key=lambda x: x.stat().st_mtime, reverse=True)[:15]:
+                if not scope.safe_file(p):
+                    continue
                 rendered_pngs.append(
                     {
                         "filename": p.name,
@@ -720,6 +829,7 @@ def get_stage13_drawings() -> dict[str, Any]:
     return {
         "status": "ok",
         "catalog": DRAWING_CATALOG,
+        "project_id": scope.check(),
         "modules": module_files,
         "rendered_drawings": rendered_pngs,
     }
@@ -728,8 +838,8 @@ def get_stage13_drawings() -> dict[str, Any]:
 @router.post("/stage13/render-drawing")
 def post_stage13_render_drawing(req: Stage13RenderDrawingRequest) -> dict[str, Any]:
     """Render a selected drawing (`dr_004`, `dr_014`, `dr_051`, etc.) and return image URL & file path."""
-    deliverables_dir, url_prefix = _delivery_folder()
-    deliverables_dir.mkdir(parents=True, exist_ok=True)
+    scope = req.scope()
+    deliverables_dir, _ = _delivery_folder()
 
     cat_item = next(
         (c for c in DRAWING_CATALOG if c["code"] == req.drawing_type.lower() or c["number"] == req.drawing_type.upper() or c["title"] == req.drawing_type),
@@ -737,52 +847,28 @@ def post_stage13_render_drawing(req: Stage13RenderDrawingRequest) -> dict[str, A
     )
     title = req.title or cat_item["title"]
     safe_code = re.sub(r"[^a-zA-Z0-9_-]", "_", cat_item["code"])
-    out_path = deliverables_dir / f"{safe_code}_{int(time.time())}.png"
-
+    out_path = _safe_deliverable_path(deliverables_dir, None, ".png", safe_code)
     if get_active_project_id() != DEFAULT_PROJECT_ID:
-        _project_base_map(safe_code).save(out_path, "PNG")
-        return {
-            "status": "ok", "drawing_type": safe_code, "title": title,
-            "file_path": str(out_path), "output_path": str(out_path),
-            "image_url": f"{url_prefix}/{out_path.name}", "scale_text": "示意图",
-        }
+        base_img = _project_base_map(safe_code)
+    else:
+        from PIL import Image
 
-    # Fast high-res engineering sheet rendering
-    from PIL import Image, ImageDraw
-
-    try:
-        src_candidates = [
-            ROOT_DIR / "static" / "atlas" / f"{cat_item['number']}_{title}.png",
-            ROOT_DIR / "static" / "research_scope_2d.png",
-            ROOT_DIR / "assets" / "03_spatial_diagnosis.png",
-        ]
-        base_img = None
-        for cand in src_candidates:
-            if cand.exists():
-                with Image.open(cand) as im:
-                    base_img = im.convert("RGB").copy()
-                break
-        if base_img is None:
-            base_img = Image.new("RGB", (1600, 1130), (248, 250, 252))
-            draw = ImageDraw.Draw(base_img)
-            draw.rectangle([40, 40, 1560, 1090], outline=(15, 23, 42), width=3)
-            draw.text((80, 80), f"{cat_item['number']} - {title}", fill=(15, 23, 42))
-
-        base_img.save(out_path, "PNG")
-    except Exception as exc:
-        logger.warning("Drawing render fallback: %s", exc)
-        img = Image.new("RGB", (1280, 900), (248, 250, 252))
-        img.save(out_path, "PNG")
-
-    resolved_p = str(out_path.resolve())
-    return {
-        "status": "ok",
-        "drawing_type": req.code or req.drawing_type,
-        "title": title,
-        "file_path": resolved_p,
-        "output_path": resolved_p,
-        "image_url": f"{url_prefix}/{out_path.name}",
-    }
+        # Only catalog-controlled file names; never use a request title as a path.
+        item = next((row for row in DRAWING_CATALOG if row["code"] == safe_code), None)
+        if not item:
+            raise HTTPException(422, "未找到目录中的图纸。")
+        candidate = ROOT_DIR / "static" / "atlas" / f"{item['number']}_{item['title']}.png"
+        if not scope.safe_file(candidate):
+            if safe_code not in {"dr_004", "dr_005"}:
+                raise HTTPException(422, "此图种暂无对应成图，请选择已有的图纸。")
+            candidate = ROOT_DIR / "static" / "research_scope_2d.png"
+        if not scope.safe_file(candidate):
+            raise HTTPException(422, "示范底图不可用。")
+        with Image.open(candidate) as im:
+            base_img = im.convert("RGB").copy()
+    receipt = scope.publish(out_path, "drawing", lambda path: base_img.save(path, "PNG"))
+    return {**receipt, "drawing_type": safe_code, "title": title,
+            "image_url": receipt["download_url"], "scale_text": "示意图"}
 
 
 @router.post("/stage13/compose-a3")
@@ -791,8 +877,8 @@ def post_stage13_compose_a3(req: Stage13ComposeA3Request) -> dict[str, Any]:
     from PIL import Image
     from src.engines.frame_generator import compose_framed_sheet
 
-    deliverables_dir, url_prefix = _delivery_folder()
-    deliverables_dir.mkdir(parents=True, exist_ok=True)
+    scope = req.scope()
+    deliverables_dir, _ = _delivery_folder()
 
     lookup_key = (req.code or req.drawing_type or "dr_004").strip()
     cat_item = next(
@@ -814,8 +900,8 @@ def post_stage13_compose_a3(req: Stage13ComposeA3Request) -> dict[str, Any]:
     tp = _resolve_target_plot()
 
     base_path = Path(req.image_path) if req.image_path else None
-    if base_path is not None and not base_path.is_file():
-        raise HTTPException(422, "未找到所选底图。")
+    if base_path is not None:
+        scope.check_image(base_path)
     demo = get_active_project_id() == DEFAULT_PROJECT_ID
     if base_path is None and not demo:
         main_img = _project_base_map(lookup_key.lower().replace("-", "_"))
@@ -823,7 +909,7 @@ def post_stage13_compose_a3(req: Stage13ComposeA3Request) -> dict[str, Any]:
         with Image.open(base_path) as im:
             main_img = im.convert("RGB").copy()
     else:
-        main_img = Image.new("RGB", (1600, 1200), (24, 34, 52))
+        raise HTTPException(422, "缺少可用底图，未生成空白图纸。")
 
     summary_text = req.summary or "；".join(req.description_lines) or (
         f"本图展示{city}{site_name}及靶向地块【{tp.get('name')}】的空间格局与法定控规红线（FAR≤{tp.get('far_max')}，限高≤{tp.get('height_max')}m，绿地率≥{tp.get('green_min')}%）。"
@@ -864,21 +950,11 @@ def post_stage13_compose_a3(req: Stage13ComposeA3Request) -> dict[str, Any]:
     # Resize to crisp 2240x1584 A3 preview for fast disk write & web preview
     preview_sheet = framed.resize((2240, 1584), Image.Resampling.LANCZOS)
     safe_num = re.sub(r"[^a-zA-Z0-9_-]", "_", eff_number or "DR_004")
-    out_path = deliverables_dir / f"A3_{safe_num}_{int(time.time())}.png"
-    preview_sheet.save(out_path, "PNG")
-
-    resolved_p = str(out_path.resolve())
-    rel_url = f"{url_prefix}/{out_path.name}"
-    return {
-        "status": "ok",
-        "title": eff_title,
-        "drawing_number": eff_number,
-        "file_path": resolved_p,
-        "output_path": resolved_p,
-        "image_url": rel_url,
-        "a3_url": rel_url,
-        "resolution": "2240x1584 (A3 Landscape)",
-    }
+    out_path = _safe_deliverable_path(deliverables_dir, None, ".png", f"A3_{safe_num}")
+    receipt = scope.publish(out_path, "a3", lambda path: preview_sheet.save(path, "PNG"))
+    return {**receipt, "title": eff_title, "drawing_number": eff_number,
+            "image_url": receipt["download_url"], "a3_url": receipt["download_url"],
+            "resolution": "2240x1584 (A3 Landscape)"}
 
 
 @router.post("/stage13/export-dxf")
@@ -886,9 +962,10 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
     """Export AutoCAD 2000 (AC1015 / ANSI_936) 1:1 metric UTM projection DXF with Group 39 3D plot heights."""
     import geopandas as gpd
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
-    from src.utils.vector_exporter import STANDARD_GB_LAYERS, export_multi_layer_dxf
+    from src.utils.vector_exporter import export_multi_layer_dxf
 
     body = req or Stage13ExportDxfRequest()
+    scope = body.scope()
     deliverables_dir, url_prefix = _delivery_folder()
     out_path = _safe_deliverable_path(deliverables_dir, body.filename, ".dxf", "statutory_masterplan_AC1015")
 
@@ -990,29 +1067,13 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
     if not layers_dict:
         raise HTTPException(422, "当前工程缺少可导出的矢量图层，请先导入红线或地块。")
 
-    export_multi_layer_dxf(
-        gdfs=layers_dict,
-        output_dxf_path=str(out_path),
-        to_metric=True,
-        target_crs=body.target_crs,
+    receipt = scope.publish(
+        out_path, "dxf",
+        lambda path: export_multi_layer_dxf(
+            gdfs=layers_dict, output_dxf_path=str(path), to_metric=True, target_crs=body.target_crs,
+        ),
     )
-
-    resolved_p = str(out_path.resolve())
-    return {
-        "status": "ok",
-        "acad_version": "AC1015",
-        "codepage": "ANSI_936",
-        "metric_projection": True,
-        "extrusion_thickness_39": True,
-        "layers": list(STANDARD_GB_LAYERS.keys()),
-        "active_layers_exported": list(layers_dict.keys()),
-        "missing_layers": [layer for layer in STANDARD_GB_LAYERS if layer not in layers_dict],
-        "file_path": resolved_p,
-        "output_path": resolved_p,
-        "dxf_path": resolved_p,
-        "download_url": f"{url_prefix}/{out_path.name}",
-        "size_bytes": out_path.stat().st_size,
-    }
+    return {**receipt, "dxf_path": receipt["output_path"]}
 
 
 @router.post("/stage13/compile-report")
@@ -1021,6 +1082,7 @@ def post_stage13_compile_report(req: Stage13CompileReportRequest | None = None) 
     from src.config.user_settings import load_user_settings
 
     body = req or Stage13CompileReportRequest()
+    scope = body.scope()
     deliverables_dir = get_writable_output_dir() / "deliverables"
     deliverables_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1034,7 +1096,8 @@ def post_stage13_compile_report(req: Stage13CompileReportRequest | None = None) 
     mode = "full" if (body.mode or "").lower() == "full" else "light"
     project_id = get_active_project_id()
     out_path = deliverables_dir / project_id / f"urban_design_report_{mode}_{uuid4().hex[:12]}.docx"
-    download_url = f"/output/deliverables/{project_id}/{out_path.name}"
+    if body.guideline_draft is not None and (not body.guideline_draft.strip() or project_id == DEFAULT_PROJECT_ID):
+        raise HTTPException(422, "空稿或示范文档流水线不支持替换导则。")
 
     def _compile_worker(ctx: JobContext) -> dict[str, Any]:
         from src.engines.document_composer import AuthorInfo
@@ -1055,6 +1118,7 @@ def post_stage13_compile_report(req: Stage13CompileReportRequest | None = None) 
             ctx.log(msg)
 
         with bind_project(project_id):
+            scope.check()
             if project_id == DEFAULT_PROJECT_ID:
                 pipeline = run_full_pipeline if mode == "full" else run_light_pipeline
                 chapters, docx_buf = pipeline(student=student, progress_callback=_on_prog, log_callback=_on_log)
@@ -1062,7 +1126,9 @@ def post_stage13_compile_report(req: Stage13CompileReportRequest | None = None) 
                 from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
                 engine = get_spatial_engine_v2()
-                stored = engine.load_stage_bus_flat(project_id)
+                stored = dict(engine.load_stage_bus_flat(project_id))
+                if body.guideline_draft is not None:
+                    stored[f"12_{SK.DESIGN_GUIDELINE}"] = body.guideline_draft
                 selected = (
                     ("空间诊断", f"04_{SK.DIAGNOSIS_REPORT}"),
                     ("总体构思", f"06_{SK.DESIGN_CONCEPT}"),
@@ -1087,28 +1153,19 @@ def post_stage13_compile_report(req: Stage13CompileReportRequest | None = None) 
             if any(text.startswith("[生成失败]") for text in chapters.values()):
                 raise RuntimeError("部分章节生成失败。请检查模型配置或任务日志。")
             ctx.check_cancelled()
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = out_path.with_suffix(".tmp")
-            try:
-                tmp_path.write_bytes(docx_buf.getvalue())
-                ctx.begin_commit()
-                tmp_path.replace(out_path)
-                save_stage_output("13", SK.FINAL_REPORT, str(out_path.resolve()))
-            except Exception:
-                out_path.unlink(missing_ok=True)
-                raise
-            finally:
-                tmp_path.unlink(missing_ok=True)
+            receipt = scope.publish(
+                out_path, "report", lambda path: path.write_bytes(docx_buf.getvalue()),
+                begin=ctx.begin_commit,
+                after=lambda: save_stage_output("13", SK.FINAL_REPORT, str(out_path.resolve())),
+            )
         ctx.update(
             progress=100,
             message="项目设计报告 Word 编译完成",
             log=f"已输出至 {out_path.resolve()} (共 {len(chapters)} 节)",
         )
         return {
-            "output_path": str(out_path.resolve()),
-            "download_url": download_url,
+            **receipt,
             "sections_count": len(chapters),
-            "size_bytes": out_path.stat().st_size,
             "mode": mode,
         }
 
@@ -1121,6 +1178,7 @@ def post_stage13_compile_report(req: Stage13CompileReportRequest | None = None) 
     return {
         "status": "ok",
         "mode": mode,
+        "project_id": project_id,
         "job_id": job_snap["job_id"],
         "job": job_snap,
     }
@@ -1201,35 +1259,71 @@ def post_stage16_hearing_stream(req: Stage16HearingRequest | None = None):
     """Run live LLM multi-party hearing simulation SSE stream grounded in RAG regulations (no offline fallback)."""
     if not is_llm_configured():
         raise HTTPException(status_code=400, detail=LLM_UNCONFIGURED_MESSAGE)
+    from contextvars import Context
+
+    from desktop.backend.routers.strategy_plan import _format_retrieved_citations
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
     body = req or Stage16HearingRequest()
+    pid = get_active_project_id()
+
+    # The request middleware pins its own workspace. Only compare the foreground
+    # ID outside that pin; all data access below remains in the request workspace.
+    def current_project() -> bool:
+        return pid == get_active_project_id() == Context().run(get_active_project_id)
+
+    stale = "工程或目标地块已变更，请刷新后重新模拟。"
+    if not current_project() or (body.project_id is not None and body.project_id != pid):
+        raise HTTPException(409, stale)
+    engine = get_spatial_engine_v2()
+
+    def identity(plot):
+        if not isinstance(plot, dict) or plot.get("plot_id") is None:
+            return None
+        return str(plot["plot_id"]).strip(), str(plot.get("name") or "").strip()
+
+    def current_lock():
+        if pid == DEFAULT_PROJECT_ID:
+            return identity(load_stage_output("04", "target_plot", None))
+        return identity(engine.load_stage_bus_flat(pid).get("04_target_plot"))
+
+    locked = current_lock()
+    plot = identity({"plot_id": body.target_plot_id, "name": body.target_plot_name})
+    # Older clients posted {}. Only resolve it to an existing, verifiable target.
+    if body.project_id is None and body.target_plot_id is None and body.target_plot_name is None:
+        plot = locked
+    if not plot or not all(plot) or (body.project_id is None and not locked):
+        raise HTTPException(422, "请先在当前工程中选择有效地块。")
+    if (locked and locked != plot) or not any(identity(p) == plot for p in engine.build_fused_plots_table(pid)):
+        raise HTTPException(409, stale)
+
     site_name = get_site_name() or "当前基地"
     city_name = get_site_city() or ""
-    tp = _resolve_target_plot()
     scenarios = get_skill_conflict_scenarios(site_name=site_name, city_name=city_name)
+    custom = (body.custom_conflict or "").strip()
+    scen_key = (body.scenario_key or "").strip() or ("自定义议题" if custom else next(iter(scenarios), ""))
+    scen_desc = custom or scenarios.get(scen_key)
+    if not scen_desc:
+        raise HTTPException(422, "请确认当前工程的模拟议题。")
+    scope = {"project_id": pid, "target_plot_id": plot[0], "target_plot": plot[1], "scenario_key": scen_key}
 
-    scen_key = body.scenario_key if (body.scenario_key and body.scenario_key in scenarios) else next(iter(scenarios.keys()))
-    scen_desc = body.custom_conflict or scenarios[scen_key]
+    try:
+        from src.engines.rag_engine import retrieve_rag_context
 
-    from src.engines.rag_engine import retrieve_rag_context
-
-    rag_chunks = retrieve_rag_context(f"{city_name} {site_name} {scen_key} {scen_desc}", top_k=3) or []
-    rag_citations = [
-        {
-            "source": str(c[2]),
-            "clause": str(c[1])[:140],
-            "score": round(float(c[0]) if isinstance(c[0], (int, float)) else 0.88, 3),
-        }
-        for c in rag_chunks
-        if isinstance(c, (list, tuple)) and len(c) >= 3
-    ]
-    rag_text = "\n".join(f"- {c['source']}: {c['clause']}" for c in rag_citations) or "适用国家及属地城市更新规划技术规范。"
+        chunks = retrieve_rag_context(f"{city_name} {site_name} {scen_key} {scen_desc}", top_k=3)
+        rag_citations = _format_retrieved_citations(chunks or [])
+    except Exception as exc:
+        raise HTTPException(503, "参考材料检索失败，未调用听证模型。") from exc
+    rag_text = "\n".join(f"- {c['source']}: {c['clause']}" for c in rag_citations) or "无可核验材料。"
 
     hearing_prompt = (
-        f"请就以下城市更新听证会冲突议题，生成三方（居民代表、开发运营商、注册规划师）的真实发言与综合裁决，严格只输出合法 JSON 对象：\n"
-        f"城市与片区：{city_name}{site_name}（靶向地块：{tp.get('name')}）\n"
+        "请模拟居民代表、开发运营商、注册规划师三方的发言和意见，非真实公众意见或正式裁定。"
+        "模拟议题不代表实测现状。不得补造法规、条款或规划指标，缺失依据应标待核验。\n"
+        f"城市与片区：{city_name}{site_name}（靶向地块：{plot[1]}）\n"
         f"冲突议题：{scen_key}\n详情：{scen_desc}\n"
-        f"参考法规条文：\n{rag_text}\n\n"
-        f'JSON 结构要求：{{"dialogue":[{{"role":"居民代表","text":"...","satisfaction":72}},{{"role":"开发运营商","text":"...","satisfaction":78}},{{"role":"注册规划师","text":"...","satisfaction":85}}],"reasoning":"..."}}'
+        f"检索参考（适用性待核验）：\n{rag_text}\n\n"
+        "只输出 JSON 对象，含 dialogue 数组和 reasoning 字符串。每方一条记录：role 角色、text 发言、"
+        "satisfaction 模拟满意度（0 至 100 的数字，无法评估填 null）。"
     )
 
     def _parse_hearing_json(raw: str) -> dict[str, Any] | None:
@@ -1251,33 +1345,37 @@ def post_stage16_hearing_stream(req: Stage16HearingRequest | None = None):
         norm_dialogue = []
         for item in dialogue:
             if not isinstance(item, dict):
-                continue
-            role = str(item.get("role") or "").strip()
-            text = str(item.get("text") or "").strip()
-            if not role or not text:
-                continue
+                return None
+            role, text = item.get("role"), item.get("text")
+            if not all(isinstance(s, str) and s.strip() for s in (role, text)):
+                return None
+            raw_score = item.get("satisfaction")
             try:
-                sat = max(0.0, min(100.0, float(item.get("satisfaction", 75))))
-            except Exception:
-                sat = 75.0
-            norm_dialogue.append({"role": role, "text": text, "satisfaction": sat})
-        if not norm_dialogue:
-            return None
-        return {
-            "dialogue": norm_dialogue,
-            "reasoning": str(parsed.get("reasoning") or "三方已在法定控规底线与公共利益平衡框架下完成听证论证。").strip(),
-        }
+                sat = None if isinstance(raw_score, bool) else float(raw_score)
+            except (TypeError, ValueError, OverflowError):
+                sat = None
+            if sat is not None and not 0 <= sat <= 100:
+                sat = None
+            norm_dialogue.append({"role": role.strip(), "text": text.strip(), "satisfaction": sat})
+        reasoning = parsed.get("reasoning")
+        return {"dialogue": norm_dialogue, "reasoning": reasoning.strip() if isinstance(reasoning, str) else ""}
+
+    def current_target() -> bool:
+        # A lock or parcel can change while the client consumes any yielded frame.
+        return current_project() and locked == current_lock() and any(
+            identity(p) == plot for p in engine.build_fused_plots_table(pid)
+        )
 
     def _event_gen():
-        yield _sse_event(
-            "hearing_start",
-            {
-                "scenario_key": scen_key,
-                "scenario_description": scen_desc,
-                "target_plot": tp.get("name"),
-                "rag_citations": rag_citations,
-            },
-        )
+        if not current_target():
+            yield _sse_event("error", {**scope, "message": stale})
+            return
+        yield _sse_event("hearing_start", {
+            **scope, "scenario_description": scen_desc, "rag_citations": rag_citations,
+        })
+        if not current_target():
+            yield _sse_event("error", {**scope, "message": stale})
+            return
         try:
             raw_resp = call_llm_engine(
                 prompt=hearing_prompt,
@@ -1309,29 +1407,30 @@ def post_stage16_hearing_stream(req: Stage16HearingRequest | None = None):
             )
             return
 
-        for idx, item in enumerate(sim_data["dialogue"]):
-            yield _sse_event(
-                "speaker_statement",
-                {
-                    "order": idx + 1,
-                    "role": item["role"],
-                    "text": item["text"],
-                    "satisfaction": item["satisfaction"],
-                    "rag_citation": rag_citations[idx % len(rag_citations)] if rag_citations else None,
-                },
-            )
-        avg_sat = round(sum(float(x["satisfaction"]) for x in sim_data["dialogue"]) / max(1, len(sim_data["dialogue"])), 1)
-        min_sat = min(float(x["satisfaction"]) for x in sim_data["dialogue"])
-        yield _sse_event(
-            "hearing_verdict",
-            {
-                "scenario_key": scen_key,
-                "consensus_index": avg_sat,
-                "passed": min_sat >= 45.0,
-                "reasoning": sim_data["reasoning"],
-                "dialogue": sim_data["dialogue"],
-                "rag_citations": rag_citations,
-            },
+        if not current_target():
+            yield _sse_event("error", {**scope, "message": stale})
+            return
+
+        dialogue = sim_data["dialogue"]
+        for idx, item in enumerate(dialogue):
+            # Retrieval was for the topic; do not attribute arbitrary hits to individual speakers.
+            yield _sse_event("speaker_statement", {**scope, "order": idx + 1, **item, "rag_citation": None})
+
+        if not current_target():
+            yield _sse_event("error", {**scope, "message": stale})
+            return
+        scores = [item["satisfaction"] for item in dialogue]
+        complete = bool(
+            rag_citations and sim_data["reasoning"] and None not in scores
+            and len({item["role"] for item in dialogue}) >= 3
         )
+        yield _sse_event("hearing_verdict", {
+            **scope,
+            "consensus_index": round(sum(scores) / len(scores), 1) if complete else None,
+            "passed": min(scores) >= 45.0 if complete else None,
+            "reasoning": sim_data["reasoning"],
+            "dialogue": dialogue,
+            "rag_citations": rag_citations,
+        })
 
     return StreamingResponse(_event_gen(), media_type="text/event-stream")

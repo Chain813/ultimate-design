@@ -11,6 +11,7 @@ type Props = Pick<
   | "setStage06Sections"
   | "stage06Collapsed"
   | "stage06Sections"
+  | "stage06Feedback"
   | "stage06Streaming"
   | "targetPlot"
 >;
@@ -23,6 +24,7 @@ export function VisionPanel({
   setStage06Sections,
   stage06Collapsed,
   stage06Sections,
+  stage06Feedback,
   stage06Streaming,
   targetPlot,
 }: Props) {
@@ -112,6 +114,9 @@ export function VisionPanel({
               </AppleButton>
             </div>
 
+            {stage06Feedback && (
+              <p role="status" className="text-[12px] text-[var(--label-secondary)]">{stage06Feedback}</p>
+            )}
             <textarea
               aria-label={activeMeta.title}
               value={currentText}

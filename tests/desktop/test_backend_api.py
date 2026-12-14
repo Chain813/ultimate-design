@@ -420,7 +420,7 @@ def test_06_delivery_stage11_stage12_stage13_and_stage16(client: TestClient, mon
         "/api/v1/delivery/stage09/generate/stream",
         json={"section": "traffic_system"},
     )
-    assert r_s09_stream.status_code == 200
+    assert r_s09_stream.status_code == 409  # No explicit project and locked parcel: never infer a target.
 
     # 1. /api/v1/delivery/stage11/phasing
     r_ph = client.get("/api/v1/delivery/stage11/phasing")

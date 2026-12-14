@@ -306,6 +306,8 @@ export interface SystemSettingsPayload {
 
 export interface ProjectViewport {
   fit_source?: "boundary" | "layers" | "empty";
+  nav_center?: [number, number] | null;
+  nav_zoom?: number | null;
   fit_revision?: string | null;
   fit_bbox?: [number, number, number, number] | null;
   project_id?: string;

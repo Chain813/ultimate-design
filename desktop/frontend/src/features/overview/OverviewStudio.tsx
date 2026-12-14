@@ -1,6 +1,7 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArrowRight, BookOpen, Compass, FolderOpen, RefreshCw } from "lucide-react";
+import { ProjectCreateForm } from "../../components/shell/ProjectCreateForm";
 import { AppleButton } from "../../components/ui/AppleButton";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { InspectorSection } from "../../components/ui/InspectorSection";
@@ -8,16 +9,9 @@ import { MetricRow, StatusDot } from "../../components/ui/MetricRow";
 import { apiGet, apiPost, openInExplorer, streamSSE } from "../../services/apiClient";
 import { computeStudioCompletion, STUDIOS } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
+import { deliveryLabels, formatBytesTabular, readArtifacts, type Artifact } from "../delivery/deliveryShared";
 
 type LlmMetricsPayload = Record<string, unknown>;
-
-interface ProjectPreset {
-  id: string;
-  name: string;
-  city: string;
-  bbox?: [number, number, number, number];
-  clone_default?: boolean;
-}
 
 export default function OverviewStudio({
   tab,
@@ -38,7 +32,6 @@ export default function OverviewStudio({
     jobs,
     lockedTargetPlot,
     switchProject,
-    createProject,
     refreshSystemHud,
     refreshJobs,
     navigateToStudio,
@@ -46,13 +39,7 @@ export default function OverviewStudio({
     startTour,
     setGuideOpen,
   } = useStudioStore();
-  const [presets, setPresets] = useState<ProjectPreset[]>([]);
-  const [name, setName] = useState("");
-  const [city, setCity] = useState("");
-  const [cloneDefault, setCloneDefault] = useState(false);
-  const [presetId, setPresetId] = useState("");
   const [error, setError] = useState("");
-  const [pending, setPending] = useState(false);
   const [metrics, setMetrics] = useState<LlmMetricsPayload>();
   const [logId, setLogId] = useState<string>();
   const [logs, setLogs] = useState<string[]>([]);
@@ -65,12 +52,6 @@ export default function OverviewStudio({
   useEffect(() => {
     void loadMetrics();
   }, [activeProjectId]);
-
-  useEffect(() => {
-    void apiGet<{ presets: ProjectPreset[] }>("/api/v1/assets/studio-presets")
-      .then((response) => setPresets(response.presets ?? []))
-      .catch(() => {});
-  }, []);
 
   useEffect(() => {
     if (!logId) return;
@@ -101,36 +82,6 @@ export default function OverviewStudio({
     studios.reduce((total, studio) => total + studio.progress, 0) / studios.length;
   const overallPct = Math.round(overall * 100);
 
-  const updateProject = async (event: FormEvent) => {
-    event.preventDefault();
-    if (pending) return;
-    const preset = presets.find((item) => item.id === presetId);
-    const finalName = name.trim() || preset?.name || "";
-    if (!finalName) return;
-    setPending(true);
-    setError("");
-    try {
-      await createProject({
-        name: finalName,
-        city: city.trim() || preset?.city || "自定义城市",
-        preset_id: preset?.id,
-        bbox: preset?.bbox,
-        clone_default: cloneDefault,
-      });
-      setName("");
-      setCity("");
-      setPresetId("");
-      setCloneDefault(false);
-      if (!cloneDefault) {
-        navigateToStudio("site", "intake");
-      }
-    } catch (cause) {
-      setError(String(cause));
-    } finally {
-      setPending(false);
-    }
-  };
-
   const reset = async () => {
     if (!window.confirm("重置当前项目的阶段进度？")) return;
     try {
@@ -144,9 +95,39 @@ export default function OverviewStudio({
     }
   };
 
-  const deliverables = jobs
-    .filter((job) => job.output_path || job.artifact_path)
-    .slice(0, 5);
+  const [deliveryVersion, setDeliveryVersion] = useState(0);
+  const [history, setHistory] = useState<{
+    project: string; items: Artifact[]; invalid: number; failed?: boolean;
+  }>();
+  const reportRevision = jobs.filter(job => job.category === "report_compile" && job.status === "succeeded")
+    .map(job => job.job_id || job.id).join(":");
+  useEffect(() => {
+    let current = true;
+    setHistory(undefined);
+    readArtifacts(activeProjectId).then(result => {
+      if (current) setHistory({ project: activeProjectId, ...result });
+    }).catch(() => {
+      if (current) setHistory({ project: activeProjectId, items: [], invalid: 0, failed: true });
+    });
+    return () => { current = false; };
+  }, [activeProjectId, deliveryVersion, reportRevision]);
+  const verified = history?.project === activeProjectId ? history : undefined;
+  const deliverables = verified?.items ?? [];
+  const openVerified = async (file: Artifact) => {
+    try {
+      const result = await readArtifacts(activeProjectId);
+      if (useStudioStore.getState().activeProjectId !== activeProjectId) return;
+      const found = result.items.find(item => item.filename === file.filename && item.sha256 === file.sha256);
+      if (!found) {
+        setDeliveryVersion(v => v + 1);
+        setError("文件已变化，已刷新交付记录。");
+        return;
+      }
+      if (!await openInExplorer(found.output_path)) setError("无法打开文件位置，请从图册导出页查看。");
+    } catch {
+      if (useStudioStore.getState().activeProjectId === activeProjectId) setError("文件核验失败，请刷新交付记录。");
+    }
+  };
 
   const overview = (
     <article className="mx-auto w-full max-w-[820px] space-y-7 px-6 py-8 sm:px-8">
@@ -307,32 +288,28 @@ export default function OverviewStudio({
 
       {/* Recent Deliverables & Model Usage */}
       <div className="space-y-1">
-        <InspectorSection title="近期交付物">
-          {deliverables.length === 0 ? (
-            <p className="py-2 text-[12.5px] text-[var(--label-secondary)]">
-              尚未导出文件。完成设计后可在「导则与交付」一键生成 A3 图册、CAD 图纸或 Word 导则。
+          <InspectorSection title="近期交付物" action={
+            <AppleButton size="sm" variant="plain" onClick={() => setDeliveryVersion(v => v + 1)}>
+              <RefreshCw size={12} />刷新
+            </AppleButton>
+          }>
+            <p className="py-2 text-[12.5px] text-[var(--label-secondary)]" role="status">
+              {!verified ? "正在核对当前工程文件…" : verified.failed ? "暂时无法核对交付记录，请刷新。"
+                : deliverables.length ? "每类显示最近核验的文件，不代表整套成果完成。"
+                : "本工程暂无已核验的交付记录。旧版文件不会自动计入。"}
+              {Boolean(verified?.invalid) && " 部分文件已移动、变更或不可读。"}
             </p>
-          ) : (
-            deliverables.map((job) => (
-              <MetricRow
-                key={job.id}
-                label={job.title || job.name || job.type || "交付物"}
+            {deliverables.map(file => (
+              <MetricRow key={file.kind} label={deliveryLabels[file.kind] + " · " + formatBytesTabular(file.size_bytes)}
                 value={
-                  <AppleButton
-                    size="sm"
-                    variant="plain"
-                    onClick={() =>
-                      void openInExplorer(job.output_path || job.artifact_path || "")
-                    }
-                  >
+                  <AppleButton size="sm" variant="plain" onClick={() => void openVerified(file)}>
                     <FolderOpen size={13} className="text-[var(--accent)]" />
-                    <span>打开位置</span>
+                    <span>{new Date(file.created_at * 1000).toLocaleString()} · 打开位置</span>
                   </AppleButton>
                 }
               />
-            ))
-          )}
-        </InspectorSection>
+            ))}
+          </InspectorSection>
 
         <InspectorSection
           title="模型用量统计"
@@ -378,7 +355,9 @@ export default function OverviewStudio({
           {jobs.length === 0 && <EmptyState message="当前没有运行中的后台任务" />}
           {jobs.map((job) => {
             const id = job.job_id || job.id;
-            const artifact = job.output_path || job.artifact_path;
+                const output = job.output_path || job.artifact_path;
+                const report = deliverables.find(file => file.kind === "report" && file.output_path === output);
+                const artifact = job.category === "report_compile" ? report?.output_path : output;
             const progress =
               job.progress <= 1
                 ? Math.round(job.progress * 100)
@@ -413,7 +392,7 @@ export default function OverviewStudio({
                     <AppleButton
                       size="sm"
                       variant="bordered"
-                      onClick={() => void openInExplorer(artifact)}
+                          onClick={() => void (report ? openVerified(report) : openInExplorer(artifact))}
                     >
                       打开位置
                     </AppleButton>
@@ -471,59 +450,7 @@ export default function OverviewStudio({
           </InspectorSection>
 
           <InspectorSection title="快速新建工程库">
-            <form onSubmit={updateProject} className="grid gap-2.5">
-              <select
-                aria-label="示范预设"
-                value={presetId}
-                onChange={(event) => {
-                  const nextId = event.target.value;
-                  setPresetId(nextId);
-                  const found = presets.find((item) => item.id === nextId);
-                  if (found) {
-                    setName(found.name);
-                    setCity(found.city);
-                    setCloneDefault(Boolean(found.clone_default));
-                  } else {
-                    setCloneDefault(false);
-                  }
-                }}
-                className="apple-field h-8 px-2.5"
-              >
-                <option value="">自定义城市 / 空白项目</option>
-                {presets.map((preset) => (
-                  <option key={preset.id} value={preset.id}>
-                    {preset.city} · {preset.name}
-                  </option>
-                ))}
-              </select>
-              <input
-                aria-label="项目名称"
-                value={name}
-                onChange={(event) => setName(event.target.value)}
-                placeholder="工程名称"
-                className="apple-field h-8 px-2.5"
-                required
-              />
-              <input
-                aria-label="城市"
-                value={city}
-                onChange={(event) => setCity(event.target.value)}
-                placeholder="所属城市"
-                className="apple-field h-8 px-2.5"
-              />
-              <label className="flex cursor-pointer items-center gap-2 text-[12px] text-[var(--label-secondary)] select-none">
-                <input
-                  type="checkbox"
-                  checked={cloneDefault}
-                  onChange={(event) => setCloneDefault(event.target.checked)}
-                  className="size-3.5 accent-[var(--accent)]"
-                />
-                <span>复制默认示范工程资料</span>
-              </label>
-              <AppleButton type="submit" variant="tinted" loading={pending}>
-                创建并切换工程库
-              </AppleButton>
-            </form>
+            <ProjectCreateForm key={activeProjectId} />
           </InspectorSection>
         </>
       )}
