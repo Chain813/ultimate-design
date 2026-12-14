@@ -162,6 +162,7 @@ test("Map drawer consumes one active project model and suppresses a misleading s
   const panel=()=>null;
   const deps={
     "./DrawPreview":{canClose:()=>false,addVertex:assert.fail,DrawPreview:()=>null},
+    "./projectLayers/FloatingLayerPanel":{FloatingLayerPanel:"test-float"},
     react,"react/jsx-runtime":dep("react/jsx-runtime"),"react-dom":{},"lucide-react":{},
     "maplibre-gl":{},"@deck.gl/mapbox":{},"@deck.gl/core":{},"@deck.gl/layers":{},"@deck.gl/aggregation-layers":{},
     "../utils/projectCamera":{projectFrame:()=>null},"../services/apiClient":{},"../utils/metrics":{},
@@ -183,9 +184,13 @@ test("Map drawer consumes one active project model and suppresses a misleading s
     return out.SpatialMap3D({stageHud:true,paused,defaultLayers:presets.site,activeLayerPreset:presets.diagnosis});
   };
   const toggle=find(render(),n=>n.type==="button"&&Array.isArray(n.props.children)&&n.props.children.some(c=>typeof c==="string"&&c.trim()==="图层"));
+  assert.equal(toggle.props["aria-expanded"],false);
   toggle.props.onClick();
   const tree=render();
   assert.deepEqual(calls[0],["demo",9,true,presets.diagnosis]);
+  const floating=find(tree,n=>n.type==="test-float");
+  assert.equal(floating.props.pane,"stage");
+  assert.equal(find(floating,n=>n.type===panel).props.model,model);
   assert.equal(find(tree,n=>n.type===panel).props.model,model);
   assert.ok(!find(tree,n=>typeof n==="string"&&n.includes("空间句法色阶")));
   model.layers=rows.map(r=>({...r,color:null}));
@@ -198,7 +203,7 @@ test("Map drawer consumes one active project model and suppresses a misleading s
   let events=0;
   find(open,n=>n.props?.onDrop).props.onDrop({preventDefault(){events++},stopPropagation(){events++}});
   assert.equal(events,2);
-  render(true);
+  assert.ok(!find(render(true),n=>n.type==="test-float"));
   assert.deepEqual(calls.at(-1),["demo",9,false,presets.diagnosis]);
   assert.equal(calls.length,5);
 });

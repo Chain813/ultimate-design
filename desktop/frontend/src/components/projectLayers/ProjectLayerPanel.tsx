@@ -21,6 +21,7 @@ export function ProjectLayerPanel({ model, labels }: Props) {
   const { projectId, revision, layers, sources, phase, editable, dirty, patch } = model;
   // Partial hex input is a form value, not a paint instruction. Never persist an incomplete color.
   const [partial, setPartial] = useState<Record<string, string>>({});
+  const [advanced, setAdvanced] = useState("");
   const prefix = projectId + ":" + revision + ":";
   const invalid = Object.keys(partial).some((key) => key.startsWith(prefix));
   const busy = phase === "loading" || phase === "saving";
@@ -49,7 +50,7 @@ export function ProjectLayerPanel({ model, labels }: Props) {
     {model.error && <p role="alert" className="text-[#983914]">{model.error}</p>}
     {invalid && <p role="alert" className="text-[#983914]">请输入 #RRGGBB，或清空颜色以跟随主题。</p>}
     {layers.length > 0 && <>
-      <div className="max-h-[min(34vh,18rem)] overflow-y-auto overscroll-contain rounded-lg border border-black/10 bg-white/65 [scrollbar-width:thin]">
+      <div className="rounded-lg border border-black/10 bg-white/65">
         {[true, false].map((overlay) => {
           const group = layers.filter((row) => isOverlay(row.id) === overlay);
           return <fieldset key={String(overlay)} disabled={!editable} className="min-w-0">
@@ -61,20 +62,28 @@ export function ProjectLayerPanel({ model, labels }: Props) {
               const info = labels.find((item) => item.key === id);
               const name = info?.label ?? id;
               const pending = partial[prefix + id];
+              const key = projectId + ":" + id;
+              const open = advanced === key;
               return <div key={id} className="space-y-0.5 border-t border-black/[0.07] px-2 py-1">
-                <div className="flex items-center gap-1">
-                  <label className="flex min-w-0 flex-1 items-center gap-1.5 font-semibold">
+                <div className="flex flex-wrap items-center gap-1">
+                  <label className="flex min-w-[4rem] flex-1 items-center gap-1.5 font-semibold">
                     <input type="checkbox" aria-label={name + "可见"} checked={row.visible}
                       onChange={(e) => patch(id, { visible: e.currentTarget.checked })}/>
                     <span className="truncate">{name}</span>
                   </label>
                   <span className="text-[#515154]" title={sources?.[id]?.source_key}>{sourceText(sources?.[id])}</span>
+                  <button type="button" className={icon + " inline-flex items-center gap-1"} aria-expanded={open}
+                    aria-label={name + "样式"} title="颜色和不透明度"
+                    onClick={() => setAdvanced(open ? "" : key)}>
+                    <span className="size-2.5 rounded-full border border-black/15" style={{backgroundColor:row.color ?? info?.color}}/>
+                    {pending !== undefined ? "修正色值" : open ? "收起" : "样式"}
+                  </button>
                   <button type="button" className={icon} disabled={index === 0} aria-label={"上移" + name}
                     onClick={() => model.move(id, -1)}><ChevronUp size={14}/></button>
                   <button type="button" className={icon} disabled={index === group.length - 1} aria-label={"下移" + name}
                     onClick={() => model.move(id, 1)}><ChevronDown size={14}/></button>
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div hidden={!open} className={open ? "flex flex-wrap items-center gap-1.5" : "hidden"}>
                   <input type="color" className="h-5 w-6 shrink-0 cursor-pointer" aria-label={name + "选色"}
                     title={row.color ?? "当前跟随主题；点击自定义颜色"} value={row.color ?? info?.color}
                     onChange={(e) => colorInput(id, e.currentTarget.value)}/>
@@ -82,7 +91,7 @@ export function ProjectLayerPanel({ model, labels }: Props) {
                     aria-label={name + "色值"} placeholder="跟随主题" aria-invalid={pending !== undefined}
                     value={pending ?? row.color ?? ""} maxLength={7} spellCheck={false}
                     onChange={(e) => colorInput(id, e.currentTarget.value)}/>
-                  <input type="range" className="min-w-0 flex-1" min={0} max={100} step={1}
+                  <input type="range" className="min-w-12 flex-1" min={0} max={100} step={1}
                     aria-label={name + "不透明度"} value={Math.round(row.opacity * 100)}
                     onChange={(e) => patch(id, { opacity: Number(e.currentTarget.value) / 100 })}/>
                   <span className="w-8 text-right tabular-nums">{Math.round(row.opacity * 100)}%</span>
@@ -96,7 +105,7 @@ export function ProjectLayerPanel({ model, labels }: Props) {
       </div>
       <p className="leading-4 text-[#515154]">仅地图显示，同组内排序。交互叠加层在地图底层上方，保留选中与限高提示。条数仅统计工程主表。</p>
     </>}
-    <div className="flex flex-wrap items-center justify-end gap-1">
+    <div data-layer-actions className="sticky bottom-0 flex flex-wrap items-center justify-end gap-1 rounded-md bg-white/95 py-1">
       <button type="button" className={button} disabled={!editable}
         title="预览默认顺序、显隐、主题色与不透明度；保存后生效" onClick={() => { clear(); model.reset(); }}>恢复默认</button>
       <button type="button" className={button} disabled={busy}

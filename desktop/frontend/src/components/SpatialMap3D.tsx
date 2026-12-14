@@ -28,6 +28,7 @@ import {
 } from "lucide-react";
 import { apiUpload, fetchBinaryLayer, getMvtTileUrl } from "../services/apiClient";
 import { addVertex, canClose, DrawPreview } from "./DrawPreview";
+import { FloatingLayerPanel } from "./projectLayers/FloatingLayerPanel";
 import { ProjectOverlayPanel } from "./projectLayers/ProjectOverlayPanel";
 import { overlayDeckLayers, useProjectOverlays } from "./projectLayers/useProjectOverlays";
 import { ProjectLayerPanel } from "./projectLayers/ProjectLayerPanel";
@@ -432,7 +433,9 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   const [syntaxMetric, setSyntaxMetric] = useState<SyntaxMetricKey>(
     propSyntaxMetric || "int_r800"
   );
-  const [layerDrawerOpen, setLayerDrawerOpen] = useState<boolean>(!stageHud && !isCompactViewport);
+  const [layerDrawerOpen, setLayerDrawerOpen] = useState(false);
+  const layerOpener = useRef<HTMLButtonElement>(null);
+  const layerPane = stageHud ? "stage" : isCompactViewport ? "compact" : "map";
   const [solarPopoverOpen, setSolarPopoverOpen] = useState(false);
   const [showEnvelope, setShowEnvelope] = useState<boolean>(true);
   const [colorByLanduse, setColorByLanduse] = useState<boolean>(false);
@@ -1748,10 +1751,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   };
   const layerControls = (
     <div
-      className={`rounded-2xl p-3 space-y-2.5 ${stageHud
-        ? "apple-glass-regular w-[min(26rem,calc(100vw-24px))] overflow-y-auto max-h-[min(68vh,calc(100vh-156px))]"
-        : "ud-glass-panel ud-panel-enter max-h-[min(66vh,24rem)] overflow-y-auto"}`}
-      style={stageHud ? undefined : FROSTED_HUD_STYLE}
+      className="space-y-2 p-2"
       onDragOver={swallowOverlayDrop} onDrop={swallowOverlayDrop}
     >
       <div role="group" aria-label="图层类型" className="grid grid-cols-2 gap-1 rounded-xl bg-black/5 p-1 text-xs font-semibold">
@@ -1771,7 +1771,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       ) : <>
       <div className="flex items-center justify-between gap-2">
         <span className="text-[11px] font-bold text-[#1d1d1f]">
-          {stageHud ? "地图图层" : "多源空间矢量与动态 MVT 图层控制"}
+          可见图层
         </span>
         {offlineFallbackActive ? (
           <span className="ud-pill-badge bg-emerald-500/12 text-emerald-800 border border-emerald-500/20 !text-[10px] !py-0.5 !px-2">
@@ -2482,9 +2482,6 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             }
           }}
         >
-          {layerDrawerOpen && (
-            <div className="pointer-events-auto">{layerControls}</div>
-          )}
           {solarPopoverOpen && (
             <div className="apple-glass-regular pointer-events-auto rounded-2xl px-3 py-2">
               <div className="flex flex-wrap items-center gap-2">{solarControls}</div>
@@ -2496,7 +2493,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             aria-label="地图工具"
             className="apple-glass-clear pointer-events-auto flex max-w-[calc(100vw-24px)] items-center gap-0.5 overflow-x-auto rounded-full p-1"
           >
-            <button type="button" className={STAGE_TOOL} aria-expanded={layerDrawerOpen}
+            <button type="button" ref={layerOpener} className={STAGE_TOOL} aria-expanded={layerDrawerOpen}
               onClick={() => { setLayerDrawerOpen(!layerDrawerOpen); setSolarPopoverOpen(false); }}>
               <Layers className="size-4" /> 图层
             </button>
@@ -2597,7 +2594,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             </button>
 
             <button
-              type="button"
+              type="button" ref={layerOpener} aria-expanded={layerDrawerOpen}
               onClick={() => setLayerDrawerOpen((v) => !v)}
               className={`ud-btn-press flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-all ${
                 layerDrawerOpen
@@ -2610,8 +2607,14 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             </button>
           </div>
 
-          {layerDrawerOpen && layerControls}
         </div>
+      )}
+
+      {!paused && layerDrawerOpen && (
+        <FloatingLayerPanel key={layerPane} pane={layerPane} padding={viewportPadding}
+          opener={layerOpener} onClose={() => setLayerDrawerOpen(false)}>
+          {layerControls}
+        </FloatingLayerPanel>
       )}
 
       {!paused && (isSyntaxScopeDrawing || drawingBoundary) && (
