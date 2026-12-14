@@ -41,6 +41,8 @@ Use the left sidebar to switch studios and the right inspector to select a tab. 
 
 The separate Nano Banana studio (`Ctrl+7`) manages image and video sessions. Use `Ctrl+Shift+D` for the dashboard. The [workflow table](docs/WORKFLOW.md) maps the interface to stage IDs `00–16`.
 
+Site checks use the current project's records. An unverified layer is not a pass. Lock the target plot before sending an image from Nano Banana to the comparison slider.
+
 In GIS-guided mode, the design studio renders a fresh reference for the current project, selection and view. If that fails, generation stops. In Nano Banana, `1:1` and download use the saved image without increasing its resolution. After an interruption, check [the session and saved files](docs/handover/AIGC_STUDIO_GUIDE.md) before resubmitting.
 
 ## Before starting a new site

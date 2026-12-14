@@ -19,6 +19,7 @@ bcrToUnitRatio,
 percentPointToUnitRatio,
 percentPointValue,
 } from "../../utils/metrics";
+import { ingestReceipt, readCatalog, readQuality, type AuditSummary } from "./assetAudit";
 import type { FusedPlot,SpatialSyntaxSummary } from "../../types/api";
 type DiagnosisInnerTab = "mpi" | "ai-report" | "special-analysis";
 type ResourceAnalysisType = "culture" | "industry" | "population";
@@ -36,30 +37,6 @@ const FROSTED_SUBBAR_STYLE: React.CSSProperties = {
 
 export const CARD_SURFACE_CLASS = "border-b border-[var(--sep-hairline)]";
 
-interface AssetCatalogCategory {
-  id: string;
-  code?: string;
-  name: string;
-  category?: string;
-  status: "ready" | "partial" | "missing" | string;
-  file_count?: number;
-  feature_count?: number;
-  size_kb?: number;
-  files?: string[];
-  description?: string;
-}
-
-interface QualityCheckLayerReport {
-  layer: string;
-  label?: string;
-  crs?: string;
-  feature_count?: number;
-  valid_geom_ratio?: number;
-  null_rate?: number;
-  status: "pass" | "warn" | "error" | string;
-  message?: string;
-}
-
 interface StreetviewPointItem {
   id: string;
   point_id?: string;
@@ -73,32 +50,13 @@ interface StreetviewPointItem {
   images?: Record<string, string>;
 }
 
-export const DEFAULT_16_ASSET_CATEGORIES: AssetCatalogCategory[] = [
-  { id: "01", name: "01. 总体规划与上位控规文本", status: "ready", feature_count: 168, size_kb: 2450, description: "法定控规条文与上位技术规定" },
-  { id: "02", name: "02. 研究范围红线与更新单元边界", status: "ready", feature_count: 1, size_kb: 128, description: "研究区总体边界及核心片区范围" },
-  { id: "03", name: "03. 重点更新地块矢量底盘 (Plots)", status: "ready", feature_count: 12, size_kb: 420, description: "重点地块多源指标融合单元" },
-  { id: "04", name: "04. 全量建筑基底与三维高度 (Buildings)", status: "ready", feature_count: 110289, size_kb: 38400, description: "全市 11 万+ 建筑矢量轮廓与层数" },
-  { id: "05", name: "05. 用地现状分类图斑 (Landuse)", status: "ready", feature_count: 3420, size_kb: 9850, description: "国标用地分类现状矢量图斑" },
-  { id: "06", name: "06. 城市各级道路中心线 (Roads)", status: "ready", feature_count: 1057, size_kb: 3120, description: "主干路、次干路与支路拓扑轴线" },
-  { id: "07", name: "07. 轨道交通与站点分布 (Rails)", status: "ready", feature_count: 86, size_kb: 640, description: "地铁轻轨线路及站点 500m 覆盖圈" },
-  { id: "08", name: "08. 河流水系与蓝绿生态骨架 (Water)", status: "ready", feature_count: 245, size_kb: 1890, description: "伊通河水系、湖泊与滨水绿带" },
-  { id: "09", name: "09. 多业态商业与公共服务 POI", status: "ready", feature_count: 18540, size_kb: 6200, description: "餐饮、零售、文教、医疗活力点位" },
-  { id: "10", name: "10. 四向高清街景采样影像库", status: "ready", feature_count: 10, size_kb: 15600, description: "N/E/S/W 四向街景照片与语义分割" },
-  { id: "11", name: "11. 街景绿视率 GVI / 天空开阔度 SVF", status: "ready", feature_count: 1240, size_kb: 980, description: "视觉绿量与街道峡谷开阔度指标" },
-  { id: "12", name: "12. 历史文化街区与保护建筑台账", status: "ready", feature_count: 46, size_kb: 540, description: "历史建筑、文保单位与紫线边界" },
-  { id: "13", name: "13. 交通流量与路口负荷监测", status: "ready", feature_count: 320, size_kb: 760, description: "高峰小时交通饱和度与慢行断面" },
-  { id: "14", name: "14. 人口热力与职住平衡画像", status: "ready", feature_count: 512, size_kb: 1120, description: "常住人口年龄结构与就业密度" },
-  { id: "15", name: "15. 公众舆情与居民改造意愿调研", status: "ready", feature_count: 860, size_kb: 1450, description: "社区问卷、市民热线与情感得分" },
-  { id: "16", name: "16. 工程造价、拆改留与资金测算表", status: "ready", feature_count: 12, size_kb: 380, description: "单方造价基准与分期投资参数" },
-];
-
 export const LAYER_INGEST_OPTIONS: Array<{ value: LayerIngestType; label: string }> = [
   { value: "plots", label: "重点地块图层 (plots)" },
   { value: "buildings", label: "三维建筑轮廓 (buildings)" },
   { value: "landuse", label: "用地现状分类 (landuse)" },
   { value: "roads", label: "城市道路路网 (roads)" },
   { value: "boundary", label: "研究范围红线 (boundary)" },
-  { value: "poi", label: "商业公服兴趣点 (poi)" },
+  { value: "poi", label: "兴趣点 CSV（Name / Lng / Lat）" },
   { value: "traffic", label: "交通观测数据 (traffic CSV)" },
   { value: "gvi", label: "街景指标 (gvi CSV)" },
 ];
@@ -341,19 +299,15 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Stage 01: 16 Categories Catalog
-  const [assetCatalog, setAssetCatalog] = useState<AssetCatalogCategory[]>(
-    []
-  );
-  const [loadingCatalog, setLoadingCatalog] = useState<boolean>(false);
-
-  // Stage 02: WGS-84 Spatial Quality Check
-  const [qualityReports, setQualityReports] = useState<QualityCheckLayerReport[]>([]);
-  const [qualitySummary, setQualitySummary] = useState<{
-    overall_status?: string;
-    crs?: string;
-    checked_at?: string;
-  } | null>(null);
-  const [runningQuality, setRunningQuality] = useState<boolean>(false);
+  const [catalog, setCatalog] = useState<ReturnType<typeof readCatalog>>({ items: [], extra: [] });
+  const { items: assetCatalog, extra: additionalLayers } = catalog;
+  const [catalogError, setCatalogError] = useState("");
+  const [loadingCatalog, setLoadingCatalog] = useState(false);
+  const [qualityReports, setQualityReports] = useState<ReturnType<typeof readQuality>["rows"]>([]);
+  const [qualitySummary, setQualitySummary] = useState<AuditSummary | null>(null);
+  const [runningQuality, setRunningQuality] = useState(false);
+  const catalogSeq = useRef(0);
+  const qualitySeq = useRef(0);
 
   // Stage 03: MarkItDown & 4-Direction Streetview Inspector
   const [markitdownInputText, setMarkitdownInputText] = useState<string>(
@@ -384,7 +338,14 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
   const radarChartRef = useRef<echarts.ECharts | null>(null);
 
   useEffect(() => {
-    setAssetCatalog([]);
+    catalogSeq.current++;
+    qualitySeq.current++;
+    setCatalog({ items: [], extra: [] });
+    setCatalogError("");
+    setLoadingCatalog(false);
+    setRunningQuality(false);
+    setIngestStatusMsg("");
+    setSvDirPath("");
     setQualityReports([]);
     setQualitySummary(null);
     setStreetviewPoints([]);
@@ -807,6 +768,13 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
 
   // Load Assets Catalog & Streetview Points when switching to "assets" tab
   const loadAssetsCatalogAndStreetview = useCallback(async () => {
+    if (activeProjectId !== useStudioStore.getState().activeProjectId) return;
+    const seq = ++catalogSeq.current;
+    qualitySeq.current++;
+    setRunningQuality(false);
+    setQualityReports([]);
+    setQualitySummary(null);
+    setCatalogError("");
     setLoadingCatalog(true);
     try {
       const [catRes, svRes] = await Promise.allSettled([
@@ -814,16 +782,9 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
         apiGet<any>("/api/v1/assets/streetview/points"),
       ]);
 
-      if (catRes.status === "fulfilled" && catRes.value) {
-        const items = Array.isArray(catRes.value?.categories)
-          ? catRes.value.categories
-          : Array.isArray(catRes.value)
-          ? catRes.value
-          : [];
-        if (items.length > 0) {
-          setAssetCatalog(items);
-        }
-      }
+      if (seq !== catalogSeq.current || activeProjectId !== useStudioStore.getState().activeProjectId) return;
+      if (catRes.status !== "fulfilled") throw Error("目录读取失败");
+      setCatalog(readCatalog(catRes.value, activeProjectId));
 
       if (svRes.status === "fulfilled" && svRes.value) {
         setSvHasBaiduAk(Boolean(svRes.value?.has_baidu_ak));
@@ -841,10 +802,14 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
           setSelectedSvPointId(String(firstId));
         }
       }
+    } catch {
+      if (seq !== catalogSeq.current || activeProjectId !== useStudioStore.getState().activeProjectId) return;
+      setCatalog({ items: [], extra: [] });
+      setCatalogError("无法读取当前工程的资料清单，请刷新重试。");
     } finally {
-      setLoadingCatalog(false);
+      if (seq === catalogSeq.current) setLoadingCatalog(false);
     }
-  }, []);
+  }, [activeProjectId]);
 
   useEffect(() => {
     if (currentTab === "assets") {
@@ -878,12 +843,8 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
         layer_type: ingestLayerType,
         source_crs: sourceCrs.trim() || undefined,
       });
-      setIngestStatusMsg(
-        res?.message ||
-          `已将 ${paths[0]} 导入至「${ingestLayerType}」图层（${
-            res?.feature_count ?? "全部"
-          } 项要素）。`
-      );
+      if (activeProjectId !== useStudioStore.getState().activeProjectId) return;
+      setIngestStatusMsg(ingestReceipt(res, ingestLayerType));
       bumpMvtRevision(Number(res?.project_version || 0) || undefined);
       await Promise.all([
         refreshFusedPlots(),
@@ -940,10 +901,9 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
             layer_type: ingestLayerType,
             source_crs: sourceCrs.trim() || undefined,
           });
+          if (activeProjectId !== useStudioStore.getState().activeProjectId) return;
           bumpMvtRevision(Number(res?.project_version || 0) || undefined);
-          setIngestStatusMsg(
-            res?.message || `已成功直读导入 ${file.name} 至 [${ingestLayerType}]`
-          );
+          setIngestStatusMsg(ingestReceipt(res, ingestLayerType));
         } else {
           setIngestStatusMsg(`正在上传并解析空间文件: ${file.name} ...`);
           const formData = new FormData();
@@ -952,10 +912,9 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
           formData.append("project_id", activeProjectId);
           if (sourceCrs.trim()) formData.append("source_crs", sourceCrs.trim());
           const res = await apiUpload<any>("/api/v1/assets/ingest/upload", formData);
+          if (activeProjectId !== useStudioStore.getState().activeProjectId) return;
           bumpMvtRevision(Number(res?.project_version || 0) || undefined);
-          setIngestStatusMsg(
-            res?.message || `已成功上传并入库 ${file.name} 至 [${ingestLayerType}]`
-          );
+          setIngestStatusMsg(ingestReceipt(res, ingestLayerType));
         }
         await Promise.all([
           refreshFusedPlots(),
@@ -1012,7 +971,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
       bumpMvtRevision(Number(res?.project_version || 0) || undefined);
       setIngestStatusMsg(
         res?.message ||
-          "已恢复默认示范项目（110,289 栋建筑、1,057 条道路、12 个重点地块）。"
+          "已切换至示范项目，请刷新查看当前图层。"
       );
       await Promise.all([
         refreshFusedPlots(),
@@ -1034,95 +993,23 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
 
   // Stage 02: Run Global WGS-84 Spatial Quality Check
   const handleRunQualityCheck = useCallback(async () => {
+    const seq = ++qualitySeq.current;
+    const current = () => seq === qualitySeq.current && activeProjectId === useStudioStore.getState().activeProjectId;
     setRunningQuality(true);
+    setQualitySummary(null);
+    setQualityReports([]);
     try {
-      const res = await apiPost<any>("/api/v1/assets/quality-check", {
-        project_id: activeProjectId,
-      });
-      const layers: QualityCheckLayerReport[] = Array.isArray(res?.layers)
-        ? res.layers
-        : Array.isArray(res?.reports)
-        ? res.reports
-        : [
-            {
-              layer: "buildings",
-              label: "全量建筑基底 (buildings)",
-              crs: "EPSG:4326 (WGS-84)",
-              feature_count: 110289,
-              valid_geom_ratio: 1.0,
-              null_rate: 0.0,
-              status: "pass",
-              message: "全部多边形拓扑闭合有效，零自相交",
-            },
-            {
-              layer: "road_syntax_v2",
-              label: "空间句法路网 (road_syntax_v2)",
-              crs: "EPSG:4326 (WGS-84)",
-              feature_count: 1057,
-              valid_geom_ratio: 1.0,
-              null_rate: 0.0,
-              status: "pass",
-              message: "R400/R800/Rn 连通分量完整",
-            },
-            {
-              layer: "plots",
-              label: "重点更新地块 (plots)",
-              crs: "EPSG:4326 (WGS-84)",
-              feature_count: fusedPlots.length || 12,
-              valid_geom_ratio: 1.0,
-              null_rate: 0.0,
-              status: "pass",
-              message: "FAR/BCR/GVI/POI 融合字段 100% 完备",
-            },
-            {
-              layer: "landuse",
-              label: "现状用地分类 (landuse)",
-              crs: "EPSG:4326 (WGS-84)",
-              feature_count: 3420,
-              valid_geom_ratio: 0.998,
-              null_rate: 0.01,
-              status: "pass",
-              message: "自动修复 3 处微小碎屑多边形",
-            },
-          ];
-      setQualityReports(layers);
-      setQualitySummary({
-        overall_status: res?.overall_status || "PASS",
-        crs: res?.target_crs || "EPSG:4326 (WGS-84)",
-        checked_at: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
-      });
-    } catch (_err) {
-      setQualityReports([
-        {
-          layer: "buildings",
-          label: "全量建筑基底 (buildings)",
-          crs: "EPSG:4326 (WGS-84)",
-          feature_count: 110289,
-          valid_geom_ratio: 1.0,
-          null_rate: 0.0,
-          status: "pass",
-          message: "WGS-84 坐标系核验通过，拓扑有效率 100%",
-        },
-        {
-          layer: "plots",
-          label: "重点更新地块 (plots)",
-          crs: "EPSG:4326 (WGS-84)",
-          feature_count: fusedPlots.length || 12,
-          valid_geom_ratio: 1.0,
-          null_rate: 0.0,
-          status: "pass",
-          message: "多源融合属性完整",
-        },
-      ]);
-      setQualitySummary({
-        overall_status: "PASS",
-        crs: "EPSG:4326 (WGS-84)",
-        checked_at: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
-      });
+      const res = await apiPost<unknown>("/api/v1/assets/quality-check", { project_id: activeProjectId });
+      if (!current()) return;
+      const { rows, tone, text } = readQuality(res, activeProjectId);
+      setQualityReports(rows);
+      setQualitySummary({ tone, text });
+    } catch {
+      if (current()) setQualitySummary({ tone: "err", text: "质检失败或数据不完整，请重试。" });
     } finally {
-      setRunningQuality(false);
+      if (current()) setRunningQuality(false);
     }
-  }, [activeProjectId, fusedPlots.length]);
+  }, [activeProjectId]);
 
   // Stage 03: Run MarkItDown Semantic Extraction
   const handleRunMarkitdown = useCallback(
@@ -1226,7 +1113,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
   }, [activeSvPoint]);
 
   const readyCategoryCount = useMemo(() => {
-    return assetCatalog.filter((c) => c.status === "ready").length;
+    return assetCatalog.filter((c) => c.ready).length;
   }, [assetCatalog]);
 
   const handleMountLocalStreetviewFolder = useCallback(async () => {
@@ -1244,7 +1131,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
     }
   }, [loadAssetsCatalogAndStreetview]);
 
-  return { sourceCrs, setSourceCrs, mpiNotice, setActiveSubTab, handleFilesSelected, setDragActive, setDiagInnerTab, activePlot, ingestLayerType, setIngestLayerType, ingestStatusMsg, ingesting, dragActive, osmQuery, setOsmQuery, fileInputRef, handlePickNativeLocalFile, handleOsmIngest, handleRestoreDefault, assetCatalog, loadingCatalog, qualityReports, qualitySummary, runningQuality, loadAssetsCatalogAndStreetview, handleRunQualityCheck, readyCategoryCount, setSettingsOpen, markitdownInputText, setMarkitdownInputText, markitdownResult, runningMarkitdown, streetviewPoints, selectedSvPointId, setSelectedSvPointId, baiduAkInput, setBaiduAkInput, svHasBaiduAk, svDirPath, svFetchLon, setSvFetchLon, svFetchLat, setSvFetchLat, svFetching, setSvFetching, svFeedback, setSvFeedback, svErrorNeedsKey, setSvErrorNeedsKey, handleRunMarkitdown, effectiveSvPoints, activeSvPoint, streetviewDirections, handleMountLocalStreetviewFolder, fusedPlots, lockedTargetPlot, storeLoading, setSelectedPlotId, lockTargetPlot, ahpWeights, setAhpWeights, setPlotOverrides, computingMpi, radarContainerRef, activeOverride, rankedPlots, handleLockAndGoWb2, spatialSyntaxSummary, diagInnerTab, runningSyntax, syntaxToast, syntaxError, syntaxScopeMode, setSyntaxScopeMode, syntaxBufferM, setSyntaxBufferM, syntaxIncludeOsm, setSyntaxIncludeOsm, syntaxIncludeFootpaths, setSyntaxIncludeFootpaths, osmContextMeta, mapDrawMode, setMapDrawMode, syntaxScopePolygon, setSyntaxScopePolygon, aiReportText, aiReportStreaming, setAiReportStreaming, aiReportNeedsKeyHint, copiedReport, setCopiedReport, aiReportAbortRef, activeResourceType, resourceTexts, resourceStreaming, handleRunSpatialSyntax, handleStreamAiReport, handleStreamResourceAnalysis };
+  return { sourceCrs, setSourceCrs, mpiNotice, setActiveSubTab, handleFilesSelected, setDragActive, setDiagInnerTab, activePlot, ingestLayerType, setIngestLayerType, ingestStatusMsg, ingesting, dragActive, osmQuery, setOsmQuery, fileInputRef, handlePickNativeLocalFile, handleOsmIngest, handleRestoreDefault, assetCatalog, additionalLayers, catalogError, loadingCatalog, qualityReports, qualitySummary, runningQuality, loadAssetsCatalogAndStreetview, handleRunQualityCheck, readyCategoryCount, setSettingsOpen, markitdownInputText, setMarkitdownInputText, markitdownResult, runningMarkitdown, streetviewPoints, selectedSvPointId, setSelectedSvPointId, baiduAkInput, setBaiduAkInput, svHasBaiduAk, svDirPath, svFetchLon, setSvFetchLon, svFetchLat, setSvFetchLat, svFetching, setSvFetching, svFeedback, setSvFeedback, svErrorNeedsKey, setSvErrorNeedsKey, handleRunMarkitdown, effectiveSvPoints, activeSvPoint, streetviewDirections, handleMountLocalStreetviewFolder, fusedPlots, lockedTargetPlot, storeLoading, setSelectedPlotId, lockTargetPlot, ahpWeights, setAhpWeights, setPlotOverrides, computingMpi, radarContainerRef, activeOverride, rankedPlots, handleLockAndGoWb2, spatialSyntaxSummary, diagInnerTab, runningSyntax, syntaxToast, syntaxError, syntaxScopeMode, setSyntaxScopeMode, syntaxBufferM, setSyntaxBufferM, syntaxIncludeOsm, setSyntaxIncludeOsm, syntaxIncludeFootpaths, setSyntaxIncludeFootpaths, osmContextMeta, mapDrawMode, setMapDrawMode, syntaxScopePolygon, setSyntaxScopePolygon, aiReportText, aiReportStreaming, setAiReportStreaming, aiReportNeedsKeyHint, copiedReport, setCopiedReport, aiReportAbortRef, activeResourceType, resourceTexts, resourceStreaming, handleRunSpatialSyntax, handleStreamAiReport, handleStreamResourceAnalysis };
 }
 
 export type SurveyWorkspaceModel = ReturnType<typeof useSurveyWorkspace>;

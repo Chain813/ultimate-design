@@ -1,4 +1,4 @@
-import React,{ useCallback,useEffect,useMemo,useRef,useState } from "react";
+import React,{ useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState } from "react";
 import { apiGet,apiPost,appendCacheBust,buildApiUrl,streamSSE } from "../../services/apiClient";
 import { applySseTextEvent,useActiveStreams,useTargetPlot } from "../studioFeature";
 import { useStudioStore } from "../../store/useStudioStore";
@@ -34,6 +34,46 @@ export type WhiteModelViewPreset =
   | "overview_south"
   | `custom_az${number}_p${number}`;
 export type BaseScopeMode = "plot" | "all" | "bbox";
+
+interface WhiteSelection {
+  controlMode: WhiteModelControlMode;
+  viewPreset: WhiteModelViewPreset;
+  baseScopeMode: BaseScopeMode;
+  selectedBasePlotId: string;
+  selectedBasePlotName: string;
+  customBbox: [number, number, number, number] | null;
+}
+
+const pendingPreview = {
+  depthPreviewUrl: "", depthPreviewPath: "",
+  depthPreviewBldgCount: null as number | null,
+  depthPreviewError: null as string | null,
+  depthPreviewLoading: true,
+};
+
+interface WhiteModel {
+  selection: WhiteSelection;
+  preview: typeof pendingPreview;
+  size?: string;
+}
+
+interface WhiteEditor {
+  owner: string;
+  applied: WhiteModel;
+  draft: WhiteModel | null;
+}
+
+function whiteModelProps(model: WhiteModel, size: string) {
+  const {controlMode, baseScopeMode, selectedBasePlotName} = model.selection;
+  return {
+    ...model.selection,
+    ...(model.size === size ? model.preview : pendingPreview),
+    activeBaseScopeLabel: baseScopeMode === "bbox" ? "自定义框选范围"
+      : baseScopeMode === "all" ? "全部研究范围" : selectedBasePlotName || "当前地块",
+    activeControlModeLabel: controlMode === "plan_white" ? "平面白模"
+      : controlMode === "canny" ? "边界线稿" : "三维白模",
+  };
+}
 
 export interface PlanPlotOption {
   plotId: string;
@@ -219,21 +259,31 @@ export function useVisualStudio() {
   });
   const [renderProgressMsg, setRenderProgressMsg] = useState<string>("");
 
-  const [controlMode, setControlMode] = useState<WhiteModelControlMode>("white_model");
-  const [viewPreset, setViewPreset] = useState<WhiteModelViewPreset>("birdseye_sw");
-  const [baseScopeMode, setBaseScopeMode] = useState<BaseScopeMode>("plot");
-  const [selectedBasePlotId, setSelectedBasePlotId] = useState<string>("");
-  const [selectedBasePlotName, setSelectedBasePlotName] = useState<string>("");
-  const [customBbox, setCustomBbox] = useState<[number, number, number, number] | null>(null);
-  const [depthPreviewUrl, setDepthPreviewUrl] = useState<string>("");
-  const [depthPreviewPath, setDepthPreviewPath] = useState<string>("");
-  const [depthPreviewBldgCount, setDepthPreviewBldgCount] = useState<number | null>(null);
-  const [depthPreviewError, setDepthPreviewError] = useState<string | null>(null);
-  const [depthPreviewLoading, setDepthPreviewLoading] = useState(false);
+  // The picker edits an immutable draft. A different project/locked plot never
+  // inherits even a single render of the old selection, including its camera.
+  const initialEditor = useMemo<WhiteEditor>(() => ({
+    owner: JSON.stringify([activeProjectId, targetPlot.plot_id, targetPlot.name]),
+    applied: {
+      selection: {
+        controlMode: "white_model", viewPreset: "birdseye_sw", baseScopeMode: "plot",
+        selectedBasePlotId: String(targetPlot.plot_id || ""),
+        selectedBasePlotName: String(targetPlot.name || ""), customBbox: null,
+      },
+      preview: pendingPreview,
+    },
+    draft: null,
+  }), [activeProjectId, targetPlot.plot_id, targetPlot.name]);
+  const [editor, setEditor] = useState(initialEditor);
+  const current = editor.owner === initialEditor.owner ? editor : initialEditor;
+  const {applied, draft} = current;
+  const planPickerOpen = !!draft;
+  const model = draft ?? applied;
+  const {selection} = model;
+  const latestEditor = useRef(current);
+  useLayoutEffect(() => { latestEditor.current = current; }, [current]);
   const [availableBasePlots, setAvailableBasePlots] = useState<
     Array<{ plotId: string; name: string; bbox: [number, number, number, number]; bldgCount: number }>
   >([]);
-  const [planPickerOpen, setPlanPickerOpen] = useState(false);
   const [planContext, setPlanContext] = useState<PlanContextData | null>(null);
   const [planContextLoading, setPlanContextLoading] = useState(false);
   const depthReqSeqRef = useRef<number>(0);
@@ -245,6 +295,11 @@ export function useVisualStudio() {
     const unit = edge / Math.max(w, h);
     return { width: Math.round(w * unit), height: Math.round(h * unit) };
   }, [aspectRatio, imageSize, providerStatus.effectiveProvider]);
+  const size = baseDims.width + "x" + baseDims.height;
+  const picker = whiteModelProps(model, size);
+  const appliedProps = whiteModelProps(applied, size);
+  const {controlMode, viewPreset, baseScopeMode, selectedBasePlotId, selectedBasePlotName,
+    customBbox, activeControlModeLabel, activeBaseScopeLabel} = appliedProps;
 
   const [aigcPrompt, setAigcPrompt] = useState<string>("");
   const [stylePresets, setStylePresets] = useState<Array<{ id: string; name: string }>>([]);
@@ -550,9 +605,6 @@ export function useVisualStudio() {
 
   useEffect(() => {
     setAvailableBasePlots([]);
-    setDepthPreviewPath("");
-    setDepthPreviewUrl("");
-    setDepthPreviewBldgCount(null);
     setUploadedRefs([]);
     setRefineSource(null);
     setLightboxItem(null);
@@ -563,26 +615,31 @@ export function useVisualStudio() {
     };
   }, [activeProjectId]);
 
-  // Keep default base plot synced when active project or locked target plot changes
   useEffect(() => {
-    setSelectedBasePlotId(String(targetPlot.plot_id || ""));
-    setSelectedBasePlotName(String(targetPlot.name || ""));
-    setCustomBbox(null);
-    setBaseScopeMode("plot");
+    setEditor(initialEditor);
     setPlanContext(null);
-  }, [activeProjectId, targetPlot.plot_id, targetPlot.name]);
+    setPlanContextLoading(false);
+    return () => { planCtxSeqRef.current++; };
+  }, [initialEditor]);
 
-  const activeBaseScopeLabel = useMemo(() => {
-    if (baseScopeMode === "bbox" && customBbox) return "自定义框选范围";
-    if (baseScopeMode === "all") return "全部研究范围";
-    return selectedBasePlotName || targetPlot.name || "当前地块";
-  }, [baseScopeMode, customBbox, selectedBasePlotName, targetPlot.name]);
+  // Only update the selection that requested this preview. Opening the picker
+  // mid-request shares the response until the first edit detaches the draft.
+  const updatePreview = useCallback((preview: typeof pendingPreview) => {
+    setEditor(prev => {
+      const active = prev.draft ?? prev.applied;
+      if (active.selection !== selection) return prev;
+      const updated = {selection, preview, size};
+      return {
+        ...prev,
+        applied: active === prev.applied ? updated : prev.applied,
+        draft: prev.draft ? updated : null,
+      };
+    });
+  }, [selection, size]);
 
-  const activeControlModeLabel = useMemo(() => {
-    if (controlMode === "plan_white") return "平面白模";
-    if (controlMode === "canny") return "边界线稿";
-    return "三维白模";
-  }, [controlMode]);
+  const setDepthPreviewUrl = (url: string) => {
+    if (!draft) updatePreview({...applied.preview, depthPreviewUrl: url});
+  };
 
   const fetchPlanContext = useCallback(async () => {
     const seq = ++planCtxSeqRef.current;
@@ -666,27 +723,11 @@ export function useVisualStudio() {
 
   // Stage 15 handlers
   const handleGenerateDepthPreview = useCallback(
-    async (overrides?: {
-      mode?: WhiteModelControlMode;
-      preset?: WhiteModelViewPreset;
-      scope?: BaseScopeMode;
-      plotId?: string;
-      plotName?: string;
-      bbox?: [number, number, number, number] | null;
-      silent?: boolean;
-    }) => {
+    async (overrides?: {silent?: boolean}) => {
       const seq = ++depthReqSeqRef.current;
-      let freshPath = "";
-      const effMode = overrides?.mode ?? controlMode;
-      const effPreset = overrides?.preset ?? viewPreset;
-      const effScope = overrides?.scope ?? baseScopeMode;
-      const effPlotId = overrides?.plotId ?? (selectedBasePlotId || String(targetPlot.plot_id || ""));
-      const effPlotName = overrides?.plotName ?? (selectedBasePlotName || targetPlot.name);
-      const effBbox = overrides?.bbox !== undefined ? overrides.bbox : customBbox;
-
-      setDepthPreviewLoading(true);
-      setDepthPreviewPath("");
-      setDepthPreviewError(null);
+      const {controlMode: effMode, viewPreset: effPreset, baseScopeMode: effScope,
+        selectedBasePlotId: effPlotId, selectedBasePlotName: effPlotName, customBbox: effBbox} = selection;
+      updatePreview(pendingPreview);
       if (!overrides?.silent) {
         setAigcFeedback(null);
       }
@@ -723,12 +764,15 @@ export function useVisualStudio() {
             res?.control_mode !== effMode || res?.view_preset !== effPreset || !matchingBbox || !matchingPlot) {
           throw new Error("返回的白模与当前工程、地块或视角不匹配，请重新选择。");
         }
-        freshPath = String(res.file_path || res.output_path || "").trim();
+        const freshPath = String(res.file_path || res.output_path || "").trim();
         const previewUrl = String(res.preview_url || res.image_url || "").trim();
         if (!freshPath || !previewUrl) throw new Error("白模文件不完整，请重新渲染。");
-        setDepthPreviewUrl(appendCacheBust(buildApiUrl(previewUrl, true)));
-        setDepthPreviewPath(freshPath);
-        setDepthPreviewBldgCount(typeof res.bldg_count === "number" ? res.bldg_count : null);
+        updatePreview({
+          depthPreviewUrl: appendCacheBust(buildApiUrl(previewUrl, true)),
+          depthPreviewPath: freshPath,
+          depthPreviewBldgCount: typeof res.bldg_count === "number" ? res.bldg_count : null,
+          depthPreviewLoading: false, depthPreviewError: null,
+        });
         if (Array.isArray(res?.available_plots) && res.available_plots.length > 0) {
           setAvailableBasePlots(
             res.available_plots.map((p: any) => ({
@@ -753,75 +797,63 @@ export function useVisualStudio() {
       } catch (err: any) {
         if (seq !== depthReqSeqRef.current) return "";
         const msg = err?.message || "白模底图渲染失败，请确认当前工程已导入建筑数据。";
-        setDepthPreviewUrl("");
-        setDepthPreviewPath("");
-        setDepthPreviewBldgCount(null);
-        setDepthPreviewError(msg);
+        updatePreview({...pendingPreview, depthPreviewLoading: false, depthPreviewError: msg});
         if (!overrides?.silent) {
           setAigcFeedbackTone("error");
           setAigcFeedback(msg);
         }
         return "";
-      } finally {
-        if (seq === depthReqSeqRef.current) {
-          setDepthPreviewLoading(false);
-        }
       }
     },
-    [
-      activeProjectId,
-      baseDims,
-      controlMode,
-      viewPreset,
-      baseScopeMode,
-      selectedBasePlotId,
-      selectedBasePlotName,
-      targetPlot.plot_id,
-      targetPlot.name,
-      customBbox,
-    ]
+    [activeProjectId, baseDims, selection, updatePreview]
   );
 
-  // Auto-render DuckDB architectural white model whenever mode, view, scope, or project changes
   useEffect(() => {
-    void handleGenerateDepthPreview({ silent: true });
-  }, [
-    activeProjectId,
-    controlMode,
-    viewPreset,
-    baseScopeMode,
-    selectedBasePlotId,
-    selectedBasePlotName,
-    customBbox,
-    handleGenerateDepthPreview,
-  ]);
-
-  const handleSelectAllScope = useCallback(() => {
-    setBaseScopeMode("all");
-    setCustomBbox(null);
-  }, []);
-
-  const handleSelectPlotScope = useCallback((plotId: string, plotName: string) => {
-    setSelectedBasePlotId(plotId);
-    setSelectedBasePlotName(plotName);
-    setCustomBbox(null);
-    setBaseScopeMode("plot");
-  }, []);
-
-  const handleSelectCustomBbox = useCallback((bbox: [number, number, number, number]) => {
-    setCustomBbox(bbox);
-    setBaseScopeMode("bbox");
-  }, []);
-
-  const handleApplyWhiteModelSelection = useCallback(() => {
-    if (generationMode === "text_only") {
-      setGenerationMode("gis_guided");
-      setStrictReference(true);
+    // A restored selection already has its verified preview. Never reuse a
+    // pending draft response when cancelling or changing project/resolution.
+    if (model.size !== size || model.preview.depthPreviewLoading) {
+      void handleGenerateDepthPreview({silent: true});
     }
-    setPlanPickerOpen(false);
+    return () => { depthReqSeqRef.current++; };
+  }, [handleGenerateDepthPreview]);
+
+  const setPlanPickerOpen = (open: boolean) => {
+    setEditor(prev => {
+      if (prev.owner !== current.owner || !!prev.draft === open) return prev;
+      return {...prev, draft: open ? prev.applied : null};
+    });
+  };
+
+  const changeSelection = (patch: Partial<WhiteSelection>) => {
+    setEditor(prev => {
+      if (prev.owner !== current.owner || !!prev.draft !== planPickerOpen) return prev;
+      const before = prev.draft ?? prev.applied;
+      const keys = Object.keys(patch) as (keyof WhiteSelection)[];
+      if (keys.every(key => before.selection[key] === patch[key])) return prev;
+      const next = {selection: {...before.selection, ...patch}, preview: pendingPreview};
+      return prev.draft ? {...prev, draft: next} : {...prev, applied: next};
+    });
+  };
+  const setControlMode = (controlMode: WhiteModelControlMode) => changeSelection({controlMode});
+  const setViewPreset = (viewPreset: WhiteModelViewPreset) => changeSelection({viewPreset});
+  const handleSelectAllScope = () => changeSelection({baseScopeMode: "all", customBbox: null});
+  const handleSelectPlotScope = (selectedBasePlotId: string, selectedBasePlotName: string) =>
+    changeSelection({baseScopeMode: "plot", selectedBasePlotId, selectedBasePlotName, customBbox: null});
+  const handleSelectCustomBbox = (customBbox: NonNullable<WhiteSelection["customBbox"]>) =>
+    changeSelection({baseScopeMode: "bbox", customBbox});
+
+  const handleApplyWhiteModelSelection = () => {
+    if (!draft || latestEditor.current.draft !== draft || planContextLoading ||
+        planContext?.projectId !== activeProjectId || useStudioStore.getState().activeProjectId !== activeProjectId ||
+        picker.depthPreviewLoading || picker.depthPreviewError || !picker.depthPreviewPath || !picker.depthPreviewUrl) return;
+    setEditor({...current, applied: draft, draft: null});
+    setGenerationMode("gis_guided");
+    setRefineSource(null);
+    setStrictReference(true);
     setAigcFeedbackTone("success");
-    setAigcFeedback(`已应用「${activeControlModeLabel} · ${activeBaseScopeLabel}」作为生图底图。`);
-  }, [generationMode, activeControlModeLabel, activeBaseScopeLabel]);
+    const note = uploadedRefs.length > 3 ? "仅附带前 3 张参考图。" : "";
+    setAigcFeedback(`已应用「${picker.activeControlModeLabel} · ${picker.activeBaseScopeLabel}」作为生图底图。${note}`);
+  };
 
   const uploadReferenceFiles = useCallback(
     async (rawFiles: File[], source: "picker" | "drop" | "paste" = "picker") => {
@@ -1027,7 +1059,9 @@ export function useVisualStudio() {
   };
 
   const handleDispatchControlNetRender = async () => {
-    if (renderingAigc || renderLock.current) return;
+    if (renderingAigc || renderLock.current || planPickerOpen || latestEditor.current.draft ||
+        latestEditor.current.applied.selection !== applied.selection ||
+        useStudioStore.getState().activeProjectId !== activeProjectId) return;
     if (uploadingRef) {
       setAigcFeedbackTone("info");
       setAigcFeedback("参考图正在上传中，请稍候上传完成后再发起生成。");
@@ -1064,7 +1098,8 @@ export function useVisualStudio() {
     if (!isRefine && generationMode === "gis_guided") {
       setRenderProgressMsg("正在渲染白模底图...");
       baseModelPath = await handleGenerateDepthPreview({ silent: true });
-      if (!baseModelPath || useStudioStore.getState().activeProjectId !== activeProjectId) {
+      if (!baseModelPath || useStudioStore.getState().activeProjectId !== activeProjectId ||
+          latestEditor.current.applied.selection !== applied.selection || latestEditor.current.draft) {
         setAigcFeedbackTone("error");
         setAigcFeedback("白模刷新失败或选区已变化，本次未提交生图。请核对底图后再生成。");
         setRenderProgressMsg("");
@@ -1181,11 +1216,11 @@ export function useVisualStudio() {
               setRenderGallery((prev) => [newItem, ...prev]);
               setAigcPrompt("");
               if (isRefine && outPath && cacheBusted && !fallbackReason) {
-                setRefineSource({
+                setRefineSource(previous => previous === refineSource ? {
                   title: shortSnippet,
                   imageUrl: cacheBusted,
                   outputPath: outPath,
-                });
+                } : previous);
               }
             }
             const billingNote =
@@ -1362,8 +1397,8 @@ export function useVisualStudio() {
   };
 
   return {
-    activeBaseScopeLabel,
-    activeControlModeLabel,
+    ...appliedProps,
+    picker,
     activeStage10NodeTopic,
     afterImageUrl,
     aigcFeedback,
@@ -1372,20 +1407,12 @@ export function useVisualStudio() {
     aigcPrompt,
     aspectRatio,
     availableBasePlots,
-    baseScopeMode,
     beforeAfterDeltas,
     beforeImageUrl,
-    controlMode,
     controlNetWeight,
     copiedLightboxPrompt,
     currentLightboxIndex,
-    customBbox,
     denoisingStrength,
-    depthPreviewBldgCount,
-    depthPreviewError,
-    depthPreviewLoading,
-    depthPreviewPath,
-    depthPreviewUrl,
     dragDepthRef,
     estimatedUnitCostLabel,
     fetchPlanContext,
@@ -1432,8 +1459,6 @@ export function useVisualStudio() {
     renderSeed,
     renderingAigc,
     sampleSteps,
-    selectedBasePlotId,
-    selectedBasePlotName,
     selectedGeminiModel,
     setActiveStage10NodeTopic,
     setAfterImageUrl,
@@ -1442,11 +1467,9 @@ export function useVisualStudio() {
     setAigcNegativePrompt,
     setAigcPrompt,
     setAspectRatio,
-    setBaseScopeMode,
     setBeforeImageUrl,
     setControlMode,
     setControlNetWeight,
-    setCustomBbox,
     setDenoisingStrength,
     setDepthPreviewUrl,
     setGenerationMode,
@@ -1480,7 +1503,6 @@ export function useVisualStudio() {
     uploadReferenceFiles,
     uploadedRefs,
     uploadingRef,
-    viewPreset,
     visibleUploadedRefs,
   };
 }

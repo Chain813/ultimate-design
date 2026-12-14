@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -941,6 +942,74 @@ def compute_plan_fit_bbox(
     return (cx - half_lon, cy - half_lat, cx + half_lon, cy + half_lat)
 
 
+def _context_expansion(
+    buildings: list[dict], to_uv: Callable[[float, float], tuple[float, float]],
+    width: float, height: float, *, center_y: float = 0.5, depth: float = 1.0, elevation: float = 0.0,
+) -> float:
+    """Fit nearby bases and roofs around the original target, not the entire SQL search radius.
+
+    U points right and V points up. Fit only features that need at most 1.75x
+    the original span, so a distant outlier cannot dominate the selection.
+    """
+    margin = 0.025
+    side = width * (0.5 - margin)
+    top = height * (center_y - margin)
+    bottom = height * (1.0 - center_y - margin)
+    expansion = 1.0
+    for bld in buildings:
+        footprint = bld.get("footprint") or []
+        if len(footprint) < 3:
+            continue
+        roof = max(3.0, float(bld.get("height_m") or 10.5)) * elevation
+        required = 1.0
+        for lon, lat in footprint:
+            u, v = to_uv(lon, lat)
+            required = max(required, abs(u) / side, (v * depth + roof) / top, -v * depth / bottom)
+        if required <= 1.75:
+            expansion = max(expansion, required)
+    return expansion
+
+
+def _offscreen(points: list[tuple[float, float]], width: int, height: int) -> bool:
+    # A wall can cross the canvas even when all its vertices are outside.
+    return (all(x < 0 for x, _ in points) or all(x >= width for x, _ in points)
+            or all(y < 0 for _, y in points) or all(y >= height for _, y in points))
+
+
+class _BuildingCoverage:
+    """One ID buffer in painter order. Shadows and fully occluded parts are not buildings."""
+
+    def __init__(self, buildings: list[dict], size: tuple[int, int]):
+        self.labels = {}
+        for bld in buildings:
+            self.labels.setdefault(self._key(bld), len(self.labels) + 1)
+        self.focused = set()
+        self.mask = Image.new("L" if len(self.labels) <= 255 else "I", size, 0)
+        self.draw = ImageDraw.Draw(self.mask)
+
+    @staticmethod
+    def _key(bld):
+        key = bld.get("building_id")
+        return key if key is not None else id(bld)
+
+    def paint(self, bld, in_focus, roof, walls=()):
+        label = self.labels[self._key(bld)]
+        if in_focus:
+            self.focused.add(label)
+        for _, quad, _ in walls:
+            self.draw.polygon(quad, fill=label)
+        self.draw.polygon(roof, fill=label)
+
+    def counts(self) -> dict[str, int]:
+        colors = self.mask.getcolors(maxcolors=len(self.labels) + 1)
+        visible = {label for _, label in colors if label}
+        return {
+            "buildings_count": len(visible),
+            "focused_buildings_count": len(visible & self.focused),
+            "queried_buildings_count": len(self.labels),
+        }
+
+
 def render_scene_white_model(
     scene: dict,
     output_path: str | Path,
@@ -993,15 +1062,20 @@ def render_scene_white_model(
     m_per_lon = 111319.49 * max(0.05, math.cos(math.radians(cy_lat)))
     m_per_lat = 111132.95
 
-    rendered_count = 0
-    focused_count = 0
     render_bbox = focus_bbox
 
     if eff_mode == "plan_white":
         pad = WM_PLAN_PAD.get(scope, WM_PLAN_PAD["all"])
         plan_bbox = compute_plan_fit_bbox(focus_bbox, width, height, pad_ratio=pad)
-        render_bbox = plan_bbox
         lon0, lat0, lon1, lat1 = plan_bbox
+        expansion = _context_expansion(
+            buildings, lambda lon, lat: (lon - cx_lon, lat - cy_lat), lon1 - lon0, lat1 - lat0,
+        )
+        if expansion > 1.0:
+            dx, dy = (lon1 - lon0) * expansion / 2, (lat1 - lat0) * expansion / 2
+            lon0, lat0, lon1, lat1 = cx_lon - dx, cy_lat - dy, cx_lon + dx, cy_lat + dy
+        # The plan picker normalizes its plot polygons and drag box using this same extent.
+        render_bbox = (lon0, lat0, lon1, lat1)
         lon_span = max(lon1 - lon0, 1e-6)
         lat_span = max(lat1 - lat0, 1e-6)
         px_per_m = rw / max(lon_span * m_per_lon, 1.0)
@@ -1060,7 +1134,7 @@ def render_scene_white_model(
             if len(fp) < 3:
                 continue
             pts = [to_px_plan(lon, lat) for lon, lat in fp]
-            if not any(-40 * ss <= x <= rw + 40 * ss and -40 * ss <= y <= rh + 40 * ss for x, y in pts):
+            if _offscreen(pts, rw, rh):
                 continue
             c_lon, c_lat = bld.get("centroid") or fp[0]
             in_focus = (not is_subregion) or _point_in_bbox(c_lon, c_lat, focus_bbox)
@@ -1083,10 +1157,10 @@ def render_scene_white_model(
 
         # 5. Building architectural white-model roofs (sorted by height so tall towers draw crisply)
         prepared_plan.sort(key=lambda item: float(item[2].get("height_m") or 10.5))
+        del sdraw, shadow_mask, shadow_layer
+        coverage = _BuildingCoverage(buildings, (rw, rh))
         for pts, in_focus, bld in prepared_plan:
-            rendered_count += 1
-            if in_focus:
-                focused_count += 1
+            coverage.paint(bld, in_focus, pts)
             floors = int(bld.get("floors") or 3)
             is_hist = bool(bld.get("is_historical"))
             if not in_focus:
@@ -1158,9 +1232,13 @@ def render_scene_white_model(
         u_span = max(u_max - u_min, 60.0)
         v_screen_span = max((v_max - v_min) * sin_p + 28.0 * cos_p * z_exag, 50.0)
 
-        # Sub-regions keep the selection at ~55% of the frame so surrounding blocks stay visible edge-to-edge.
+        # Start at the configured focus scale; only back off for nearby projected geometry.
         fill_frac = WM_FILL_FRAC.get(scope, WM_FILL_FRAC["all"])
         scale = min((rw * fill_frac) / u_span, (rh * fill_frac) / v_screen_span)
+        expansion = _context_expansion(
+            buildings, to_uv, rw / scale, rh / scale, center_y=0.54, depth=sin_p, elevation=cos_p * z_exag,
+        )
+        scale /= expansion
         z_px_per_m = scale * cos_p * z_exag
         ox = rw * 0.5
         oy = rh * 0.54
@@ -1209,7 +1287,6 @@ def render_scene_white_model(
         sun_v /= sun_len
 
         prepared_3d: list[tuple[float, list[tuple[float, float]], list[tuple[float, float]], list[tuple[float, float]], bool, dict]] = []
-        margin = 120 * ss
         for bld in buildings:
             fp = bld.get("footprint") or []
             if len(fp) < 3:
@@ -1221,7 +1298,7 @@ def render_scene_white_model(
             h_m = max(3.0, float(bld.get("height_m") or 10.5))
             base_scr = [project_screen(u, v, 0.0) for u, v in uv_ccw]
             roof_scr = [project_screen(u, v, h_m) for u, v in uv_ccw]
-            if not any(-margin <= x <= rw + margin and -margin <= y <= rh + margin for x, y in base_scr + roof_scr):
+            if _offscreen(base_scr + roof_scr, rw, rh):
                 continue
             c_lon, c_lat = bld.get("centroid") or fp[0]
             in_focus = (not is_subregion) or _point_in_bbox(c_lon, c_lat, focus_bbox)
@@ -1249,11 +1326,11 @@ def render_scene_white_model(
             canvas = Image.alpha_composite(canvas, shadow_layer)
             draw = ImageDraw.Draw(canvas, "RGBA")
 
+            del sdraw, shadow_mask, shadow_layer
+
+        coverage = _BuildingCoverage(buildings, (rw, rh))
         edge_w = max(1, ss)
         for _depth, uv_ccw, base_scr, roof_scr, in_focus, bld in prepared_3d:
-            rendered_count += 1
-            if in_focus:
-                focused_count += 1
             n = len(uv_ccw)
             is_hist = bool(bld.get("is_historical"))
 
@@ -1276,6 +1353,7 @@ def render_scene_white_model(
                 visible_walls.append((mid_v, quad, shade))
 
             visible_walls.sort(key=lambda item: -item[0])
+            coverage.paint(bld, in_focus, roof_scr, visible_walls)
 
             if is_canny:
                 wall_fill = (24, 30, 42, 255)
@@ -1337,8 +1415,8 @@ def render_scene_white_model(
         "view_preset": view_preset,
         "width": width,
         "height": height,
-        "buildings_count": rendered_count,
-        "focused_buildings_count": focused_count,
+        **coverage.counts(),
+        "frame_expansion": round(expansion, 5),
         "plots_count": len(scene.get("plots") or []),
         "render_bbox": [round(v, 7) for v in render_bbox],
         "focus_bbox": [round(v, 7) for v in focus_bbox],

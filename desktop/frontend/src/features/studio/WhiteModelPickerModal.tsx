@@ -107,7 +107,9 @@ export function WhiteModelPickerModal({
 }: Props) {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [hoveredPlotId, setHoveredPlotId] = useState<string | null>(null);
-  const [dragStart, setDragStart] = useState<{ nx: number; ny: number } | null>(null);
+  const [dragStart, setDragStart] = useState<{
+    nx: number; ny: number; pointerId: number; plotId?: string;
+  } | null>(null);
   const [liveView, setLiveView] = useState<{ az: number; pitch: number } | null>(null);
   const orbitRef = useRef<{ x: number; y: number; az: number; pitch: number } | null>(null);
   const shownView = liveView ?? parseViewAngles(viewPreset);
@@ -180,21 +182,25 @@ export function WhiteModelPickerModal({
   };
 
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (e.button !== 0 || !planContext?.planBbox) return;
+    if (e.button !== 0 || dragStart || !planContext?.planBbox) return;
     const pt = getNormalizedPoint(e.clientX, e.clientY);
     if (!pt) return;
     e.currentTarget.setPointerCapture(e.pointerId);
-    setDragStart(pt);
+    // Capture on the SVG, remembering which polygon the pointer started on.
+    // Decide click versus drag only once, on release (capture retargets click).
+    const plotId = (e.target as SVGElement).dataset.plotId;
+    setDragStart({...pt, pointerId: e.pointerId, plotId});
     setDragCurrent(pt);
   };
 
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (!dragStart) return;
+    if (dragStart?.pointerId !== e.pointerId) return;
     const pt = getNormalizedPoint(e.clientX, e.clientY);
     if (pt) setDragCurrent(pt);
   };
 
   const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (dragStart?.pointerId !== e.pointerId) return;
     const end = getNormalizedPoint(e.clientX, e.clientY);
     if (!dragStart || !end || !planContext?.planBbox) {
       setDragStart(null);
@@ -222,6 +228,9 @@ export function WhiteModelPickerModal({
         Number(maxLon.toFixed(6)),
         Number(maxLat.toFixed(6)),
       ]);
+    } else if (dx < 0.025 && dy < 0.025 && dragStart.plotId !== undefined) {
+      const plot = planContext.plots.find(p => p.plotId === dragStart.plotId);
+      if (plot) onSelectPlotScope(plot.plotId, plot.name);
     }
     setDragStart(null);
     setDragCurrent(null);
@@ -319,7 +328,8 @@ export function WhiteModelPickerModal({
                     onPointerDown={handlePointerDown}
                     onPointerMove={handlePointerMove}
                     onPointerUp={handlePointerUp}
-                    onPointerCancel={() => {
+                    onPointerCancel={(e) => {
+                      if (dragStart?.pointerId !== e.pointerId) return;
                       setDragStart(null);
                       setDragCurrent(null);
                     }}
@@ -354,15 +364,11 @@ export function WhiteModelPickerModal({
                             strokeWidth={isSelected ? 3 : 1.8}
                             strokeDasharray={isSelected ? undefined : "7 5"}
                             className="cursor-pointer transition-colors"
-                            onPointerDown={(ev) => ev.stopPropagation()}
+                            data-plot-id={plot.plotId}
                             onPointerEnter={() => setHoveredPlotId(plot.plotId)}
                             onPointerLeave={() =>
                               setHoveredPlotId((prev) => (prev === plot.plotId ? null : prev))
                             }
-                            onClick={(ev) => {
-                              ev.stopPropagation();
-                              onSelectPlotScope(plot.plotId, plot.name);
-                            }}
                           />
                           {(isSelected || isHovered) && (
                             <g className="pointer-events-none">

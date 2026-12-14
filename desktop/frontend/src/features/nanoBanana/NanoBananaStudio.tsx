@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRightLeft,
   Download,
@@ -111,6 +111,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
   const {
     navigateToStudio,
     activeProjectId,
+    lockedTargetPlot,
     settingsOpen,
     setSettingsOpen,
     openUrbanDrawRecharge,
@@ -219,13 +220,41 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
     [showNotice]
   );
 
-  const clearComposerContext = useCallback(() => {
+  // Canvas changes invalidate both visible drafts and callbacks still waiting on the sidecar.
+  const selectedCanvas = useRef<string | null>(null);
+  const draftRevision = useRef(0);
+  const captureRevision = useRef(0);
+  useLayoutEffect(() => {
+    captureRevision.current += 1;
+  }, [activeProjectId, siteViewPreset, siteControlMode, imageMode, engineTab]);
+
+  const selectCanvas = useCallback((id: string | null, adoptFirst = false) => {
+    const previous = selectedCanvas.current;
+    if (previous === id) return;
+    selectedCanvas.current = id;
+    setActiveSessionId(id);
+    // A first submission may create the initial canvas, including after an HTTP 402.
+    if (adoptFirst && previous === null) return;
+    draftRevision.current += 1;
+    setPrompt("");
+    setAttachments([]);
+    setUndoOriginalPrompt(null);
+    setInsufficientBalance(null);
+    setNotice(null);
+    setMaskModalUrl(null);
     setChainState(null);
     setMaskMedia(null);
     setSourceVideo(null);
     setFirstFrameSlot(null);
     setLastFrameSlot(null);
   }, []);
+
+  const reconcileSessions = useCallback((list: NanoBananaSession[]) => {
+    setSessions(list);
+    if (!list.some(s => s.id === selectedCanvas.current)) {
+      selectCanvas(list[0]?.id ?? null, true);
+    }
+  }, [selectCanvas]);
 
   const refreshCatalog = useCallback(async () => {
     try {
@@ -252,16 +281,13 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
         setSelectedModel((prev) => prev || catRes.studio_default_model);
       }
       const list = Array.isArray(sessRes.sessions) ? sessRes.sessions : [];
-      setSessions(list);
-      setActiveSessionId((prev) =>
-        prev && list.some((s) => s.id === prev) ? prev : (list[0]?.id ?? null),
-      );
+      reconcileSessions(list);
     } catch (err: any) {
       if (mountedRef.current) {
         showNotice(err?.message || "加载画室配置失败", "error");
       }
     }
-  }, [showNotice]);
+  }, [showNotice, reconcileSessions]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -340,8 +366,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
         title: "新建画布",
       });
       setSessions((prev) => [res.session, ...prev]);
-      setActiveSessionId(res.session.id);
-      clearComposerContext();
+      selectCanvas(res.session.id);
     } catch (err: any) {
       showNotice(err?.message || "创建会话失败", "error");
     }
@@ -367,10 +392,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
       await apiDelete(`/api/v1/nano-banana/sessions/${sid}`);
       const nextList = sessions.filter((s) => s.id !== sid);
       setSessions(nextList);
-      if (activeSessionId === sid) {
-        setActiveSessionId(nextList[0]?.id ?? null);
-        clearComposerContext();
-      }
+      if (selectedCanvas.current === sid) selectCanvas(nextList[0]?.id ?? null);
     } catch (err: any) {
       showNotice(err?.message || "删除会话失败", "error");
     }
@@ -379,36 +401,45 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
   const uploadFiles = useCallback(
     async (files: FileList | File[]) => {
       const arr = Array.from(files);
-      if (arr.length === 0) return;
+      if (arr.length === 0 || uploading) return;
+      const draft = draftRevision.current;
+      // React state cannot reflect the previous file inside the same selection/drop/paste.
+      let hasFirst = Boolean(firstFrameSlot) && arr.length === 1;
       setUploading(true);
       try {
         for (const f of arr) {
           const fd = new FormData();
           fd.append("file", f);
           const item = await apiUpload<UploadedMediaItem>("/api/v1/nano-banana/upload", fd);
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || draft !== draftRevision.current) return;
           if (item.kind === "video") {
             setChainState(null);
             setSourceVideo({ path: item.path, url: item.url, label: item.filename });
             if (engineTab !== "video") navigateToStudio("nano-banana", "video");
             setVideoMode((prev) => (prev === "extend" ? "extend" : "edit"));
           } else if (engineTab === "video" && videoMode === "first_last_frame") {
-            if (!firstFrameSlot) setFirstFrameSlot(item);
-            else setLastFrameSlot(item);
+            if (!hasFirst) {
+              setFirstFrameSlot(item);
+              hasFirst = true;
+            } else {
+              setLastFrameSlot(item);
+            }
           } else {
             setAttachments((prev) => [...prev, item].slice(0, engineTab === "video" ? 6 : 14));
           }
         }
       } catch (err: any) {
-        showNotice(err?.message || "上传失败", "error");
+        if (draft === draftRevision.current) showNotice(err?.message || "上传失败", "error");
       } finally {
         if (mountedRef.current) setUploading(false);
       }
     },
-    [engineTab, videoMode, firstFrameSlot, navigateToStudio, showNotice],
+    [engineTab, videoMode, firstFrameSlot, uploading, navigateToStudio, showNotice],
   );
 
   const handleCaptureSiteBase = async () => {
+    const draft = draftRevision.current;
+    const capture = captureRevision.current;
     setCapturingSite(true);
     try {
       const controlMode = siteControlMode === "depth" ? "white_model" : "canny";
@@ -420,8 +451,9 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
         width: 2048,
         height: 1152,
       });
-      if (!mountedRef.current) return;
-      if (!item.path || !item.url || item.project_id !== activeProjectId ||
+      if (!mountedRef.current || draft !== draftRevision.current) return;
+      if (capture !== captureRevision.current ||
+          !item.path || !item.url || item.project_id !== activeProjectId ||
           useStudioStore.getState().activeProjectId !== activeProjectId ||
           item.view_preset !== siteViewPreset || item.control_mode !== controlMode || item.scope !== "all") {
         throw new Error("工程或白模参数已变化，未添加旧底图，请重新截取。");
@@ -432,7 +464,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
       )].slice(0, 14));
       showNotice("已引入当前项目 GIS 白模");
     } catch (err: any) {
-      showNotice(err?.message || "白模截取失败", "error");
+      if (draft === draftRevision.current) showNotice(err?.message || "白模截取失败", "error");
     } finally {
       if (mountedRef.current) setCapturingSite(false);
     }
@@ -441,6 +473,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
   const handleTranslateNow = async () => {
     const clean = prompt.trim();
     if (!clean) return;
+    const draft = draftRevision.current;
     setTranslating(true);
     try {
       const res = await apiPost<{
@@ -452,7 +485,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
         prompt: clean,
         media_type: engineTab,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || draft !== draftRevision.current) return;
       if (res.translated && res.english) {
         setUndoOriginalPrompt(res.original);
         setPrompt(res.english);
@@ -461,7 +494,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
         showNotice(res.warning || "当前无需翻译或未配置文本模型");
       }
     } catch (err: any) {
-      showNotice(err?.message || "翻译失败", "error");
+      if (draft === draftRevision.current) showNotice(err?.message || "翻译失败", "error");
     } finally {
       if (mountedRef.current) setTranslating(false);
     }
@@ -472,12 +505,11 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
       const data = await apiGet<{ sessions: NanoBananaSession[] }>("/api/v1/nano-banana/sessions");
       if (!mountedRef.current) return;
       const list = data.sessions || [];
-      setSessions(list);
-      setActiveSessionId((id) => id && list.some(s => s.id === id) ? id : list[0]?.id ?? null);
+      reconcileSessions(list);
     } catch {
       if (mountedRef.current) showNotice("画室记录暂时无法刷新，请先检查任务状态，避免重复提交。", "error");
     }
-  }, [showNotice]);
+  }, [showNotice, reconcileSessions]);
 
   const stopPolling = useCallback(() => {
     pollTokenRef.current += 1;
@@ -489,7 +521,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
   }, []);
 
   const startPollingJob = useCallback(
-    (jobId: string) => {
+    (jobId: string, draft = draftRevision.current) => {
       if (pollTimerRef.current !== null) {
         window.clearTimeout(pollTimerRef.current);
         pollTimerRef.current = null;
@@ -517,16 +549,18 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
             const resultSessionId = job.result?.session_id;
             await refreshSessions();
             if (!mountedRef.current) return;
-            if (resultSessionId) setActiveSessionId(resultSessionId);
+            void refreshUrbanDrawState();
+            if (draft !== draftRevision.current) return;
+            if (resultSessionId) selectCanvas(resultSessionId, true);
             setMaskMedia(null);
             setInsufficientBalance(null);
-            void refreshUrbanDrawState();
             window.setTimeout(() => feedEndRef.current?.scrollIntoView({ behavior: "smooth" }), 80);
             return;
           }
           if (job?.status === "failed" || job?.status === "cancelled") {
             stopPolling();
             void refreshSessions();
+            if (draft !== draftRevision.current) return;
             const errText = String(job.error || job.message || "生成失败");
             const errStatus = Number(job.error_status || 0);
             const errCode = String(job.error_code || "").toLowerCase();
@@ -583,7 +617,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
 
       void pollOnce();
     },
-    [showNotice, stopPolling, refreshUrbanDrawState, refreshSessions],
+    [showNotice, stopPolling, refreshUrbanDrawState, refreshSessions, selectCanvas],
   );
 
   const pendingJob = activeSession?.turns.find((turn) => turn.status === "pending" && turn.job_id)?.job_id;
@@ -598,6 +632,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
 
   const submitOnce = async (path: string, payload?: Record<string, unknown>) => {
     if (submitLock.current || busy) return;
+    const draft = draftRevision.current;
     submitLock.current = true;
     setSubmitting(true);
     try {
@@ -607,11 +642,11 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
       } : {};
       const result = await apiPost<{ job_id: string }>(path, body);
       if (!mountedRef.current) return;
-      setUndoOriginalPrompt(null);
-      startPollingJob(result.job_id);
+      if (draft === draftRevision.current) setUndoOriginalPrompt(null);
+      startPollingJob(result.job_id, draft);
     } catch (err) {
       void refreshSessions();
-      throw err;
+      if (draft === draftRevision.current) throw err;
     } finally {
       submitLock.current = false;
       if (mountedRef.current) setSubmitting(false);
@@ -651,6 +686,10 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
     setInsufficientBalance(null);
 
     if (engineTab === "image") {
+      if (imageMode === "segment" && !attachments.length) {
+        showNotice("主体抠图需先附上一张原图", "error");
+        return;
+      }
       if (imageMode === "upscale" && attachments.length === 0) {
         showNotice("无损超分需先附上一张原图", "error");
         return;
@@ -730,6 +769,10 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
       }
       videoRefPaths = [attachments[0].path];
     } else if (videoMode === "reference_to_video") {
+      if (!attachments.length) {
+        showNotice("多图参考需先附上至少一张参考图", "error");
+        return;
+      }
       videoRefPaths = attachments.slice(0, 6).map((a) => a.path);
     } else if (videoMode === "edit" || videoMode === "extend") {
       if (!activeChain?.interactionId && !sourceVideo) {
@@ -860,12 +903,21 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
 
   const handleSendToStage10 = async (turn: NanoBananaTurn) => {
     if (!turn.image_path) return;
+    const plotId = String(lockedTargetPlot?.plot_id ?? "").trim();
+    const plotName = lockedTargetPlot?.name?.trim();
+    if (!activeProjectId || !plotId || !plotName) {
+      showNotice("请先在当前工程锁定目标地块，再送至卷帘。", "error");
+      return;
+    }
     try {
       await apiPost("/api/v1/nano-banana/send-to-stage10", {
         image_path: turn.image_path,
+        project_id: activeProjectId,
+        plot_id: plotId,
+        plot_name: plotName,
         slot: "after",
       });
-      showNotice("已送入「地段生形」卷帘对比");
+      showNotice("已送入「" + plotName + "」卷帘对比");
     } catch (err: any) {
       showNotice(err?.message || "发送失败", "error");
     }
@@ -1025,10 +1077,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
                       <>
                         <button
                           type="button"
-                          onClick={() => {
-                            setActiveSessionId(s.id);
-                            clearComposerContext();
-                          }}
+                          onClick={() => selectCanvas(s.id)}
                           className="min-w-0 flex-1 truncate text-left"
                         >
                           {s.title}
@@ -1472,6 +1521,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
                           </button>
                           <button
                             type="button"
+                            title={lockedTargetPlot?.name ? "送至卷帘：" + lockedTargetPlot.name : "请先锁定目标地块"}
                             onClick={() => void handleSendToStage10(turn)}
                             className="inline-flex items-center gap-1 rounded-lg border border-[var(--sep-hairline)] px-2 py-1 hover:bg-black/[0.04]"
                           >

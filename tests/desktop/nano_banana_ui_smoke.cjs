@@ -30,14 +30,14 @@ async function runUI() {
   const project = "offline-project";
   const reference = mediaOrigin + "/site.png?version=1";
   const completed = {id: "old1", kind: "image", model: "mock", mode: "generate", prompt: "existing",
-    image_url: reference, width: 2048, height: 1152, image_size: "2K"};
+    image_url: reference, image_path:"site.png", width: 2048, height: 1152, image_size: "2K"};
   const interrupted = {id: "old2", kind: "image", model: "mock", mode: "generate",
     prompt: "manual only", status: "interrupted"};
   const session = {id: "session1", title: "Offline", turns: [completed, interrupted]};
   const model = {id:"gemini-nano-banana-3", short_label:"mock", resolutions:["1K","2K"],
     capabilities:["generate"], thinking_levels:[], pricing:{}, max_refs:14};
   let fixture = "ok", polls = 0;
-  const renders = [], jobs = [], captures = [];
+  const renders = [], jobs = [], captures = [], handoffs = [];
   const response = data => Response.json(data);
   window.fetch = async (url, init = {}) => {
     const pathname = new URL(url, location.href).pathname;
@@ -50,6 +50,10 @@ async function runUI() {
       captures.push(body);
       return response({...body, project_id:project, url:reference, filename:"site.png", path:"site.png",
         kind:"image", width:2048, height:1152});
+    }
+    if (pathname.endsWith("/send-to-stage10")) {
+      handoffs.push(body);
+      return response({status:"ok"});
     }
     if (pathname.endsWith("/generate-image")) {
       jobs.push(body);
@@ -76,7 +80,7 @@ async function runUI() {
   };
   useStudioStore.setState({activeProjectId:project, refreshUrbanDrawState:async () => {}});
   const root = createRoot(document.getElementById("root"));
-  const mount = key => root.render(React.createElement(NanoBananaStudio, {tab:"image",key,
+  const mount = (key, tab="image") => root.render(React.createElement(NanoBananaStudio, {tab,key,
     inspectorTarget:document.getElementById("inspector")}));
   mount(1);
   (await until(() => button("截取为参考图"), "capture button")).click();
@@ -108,6 +112,18 @@ async function runUI() {
   await until(() => !dialog(), "dismiss backdrop");
   check(captures[0].project_id === project && captures[0].width === 2048, "stale or low-resolution capture");
   check(jobs.length === 0, "reload submitted a generation");
+  useStudioStore.setState({lockedTargetPlot:null, fusedPlots:[{plot_id:"fallback",name:"Other"}]});
+  await pause();
+  button("送至卷帘").click();
+  await pause();
+  check(!handoffs.length && document.body.textContent.includes("锁定"), "unlocked handoff");
+  useStudioStore.setState({lockedTargetPlot:{plot_id:"P1",name:"North"}});
+  await pause();
+  button("送至卷帘").click();
+  await until(() => handoffs.length,"locked handoff");
+  check(handoffs[0].project_id === project && handoffs[0].plot_id === "P1" &&
+    handoffs[0].plot_name === "North" && handoffs[0].slot === "after", "wrong target plot");
+  useStudioStore.setState({lockedTargetPlot:null, fusedPlots:[]});
   (await until(() => button("仅回填提示词"), "safe interrupted action")).click();
   await until(() => prompt().value === "manual only", "manual draft");
   check(jobs.length === 0, "draft triggered a charge");
@@ -122,6 +138,100 @@ async function runUI() {
   mount(2);
   await until(() => polls > before, "reattach pending job after renderer reload");
   check(jobs.length === 1, "renderer remount repeated submission");
+
+  // Validate the real composer with a local, fail-closed transport, including late replies.
+  session.turns.pop();
+  const baseFetch = window.fetch, attempts = [], failures = [];
+  const other = {id:"canvas2",title:"Other",turns:[]};
+  let releaseCapture, releaseUpload, created = false;
+  window.fetch = async (url, init = {}) => {
+    const path = new URL(url, location.href).pathname;
+    if (path.endsWith("/catalog")) return response({configured:true,
+      image_models:[{...model,capabilities:["generate","segment"]}],
+      site_views:[{id:"birdseye_sw",label:"SW"},{id:"birdseye_se",label:"SE"}],
+      video_model:{resolutions:["360p"],aspect_ratios:["16:9","9:16"],pricing_usd_per_sec:{"360p":0.02}},aspect_ratios:["16:9"]});
+    if (path.endsWith("/sessions")) {
+      if (init.method === "POST") { created = true; return response({session:other}); }
+      return response({sessions:created ? [session,other] : [session]});
+    }
+    if (path.endsWith("/upload")) {
+      const name = init.body.get("file").name;
+      if (name === "late.png") await new Promise(done => { releaseUpload = done; });
+      return response({kind:"image",filename:name,url:reference+"&file="+name,path:name});
+    }
+    if (path.endsWith("/capture-site-base")) await new Promise(done => { releaseCapture = done; });
+    if (path.endsWith("/generate-image") || path.endsWith("/generate-video")) {
+      attempts.push(JSON.parse(init.body));
+      return Response.json({detail:"mock, no network"},{status:422});
+    }
+    return baseFetch(url,init);
+  };
+  const selectFiles = (...names) => {
+    const input = document.querySelector('input[type="file"]'), batch = new DataTransfer();
+    names.forEach(n => batch.items.add(new File(["mock"], n, {type:"image/png"})));
+    input.files = batch.files;
+    input.dispatchEvent(new Event("change",{bubbles:true}));
+  };
+  const remove = () => document.querySelector('button[aria-label="移除附件"]');
+  mount(3);
+  await until(() => button("主体抠图") && !button("主体抠图").disabled, "segment inspector");
+  button("仅回填提示词").click();
+  button("主体抠图").click();
+  await pause();
+  submit();
+  await pause();
+  if (attempts.length || !document.body.textContent.includes("主体抠图需")) failures.push("empty cutout");
+  button("标准生图").click();
+  await pause();
+  for (const [idx,value] of [[0,"birdseye_se"],[1,"canny"]]) {
+    releaseCapture = null;
+    button("截取为参考图").click();
+    await until(() => releaseCapture,"capture in flight");
+    const select = document.querySelectorAll("#inspector select")[idx];
+    select.value = value;
+    select.dispatchEvent(new Event("change",{bubbles:true}));
+    await pause();
+    releaseCapture();
+    await until(() => button("截取为参考图"),"capture returned");
+    if (remove()) { failures.push("stale GIS "+idx); remove().click(); await pause(); }
+  }
+  selectFiles("draft.png");
+  await until(remove,"draft image");
+  button("新建").click();
+  await until(() => button("Other"),"new canvas");
+  if (prompt().value || remove()) failures.push("new canvas leak");
+  selectFiles("other.png");
+  await until(() => document.querySelector('img[alt="other.png"]'),"second draft");
+  selectFiles("late.png");
+  await until(() => releaseUpload,"upload in flight");
+  button("Offline").click();
+  await pause();
+  releaseUpload();
+  await until(() => button("上传参考图") && !button("上传参考图").disabled, "upload returned");
+  if (prompt().value || remove()) failures.push("canvas switch leak");
+  for (let n=0; n<4 && remove(); n++) { remove().click(); await pause(); }
+  button("仅回填提示词").click();
+  mount(3,"video");
+  await until(() => button("多图参考"),"video modes");
+  button("多图参考").click();
+  await pause();
+  const count = attempts.length;
+  submit();
+  await pause();
+  if (attempts.length !== count || !document.body.textContent.includes("多图参考需")) failures.push("empty video refs");
+  button("首尾帧过渡").click();
+  await pause();
+  selectFiles("first.png","last.png");
+  await until(() => document.querySelector('img[alt="首帧"]'),"frame slots");
+  await until(() => !button("上传图/MP4").disabled,"both frame uploads");
+  submit();
+  await pause();
+  const sent = attempts.at(-1);
+  if (sent?.mode !== "first_last_frame" || sent.reference_paths.join(",") !== "first.png,last.png")
+    failures.push("batch frame order");
+  window.fetch = baseFetch;
+  check(!failures.length, "composer regressions: "+failures.join(", "));
+
   let state;
   function Harness() { state = useVisualStudio(); return null; }
   root.render(React.createElement(Harness));
@@ -201,7 +311,7 @@ async function main() {
     const state = await view.executeJavaScript("window.__smokeResult || ''");
     if (state) {
       assert.equal(state,"STUDIO_PASS");
-      console.log("PASS: original bytes, sizing, dismissal, single submission, reload, fresh GIS only");
+      console.log("PASS: original bytes, sizing, dismissal, single submission, reload, fresh GIS only, draft isolation, source guards, paired frames, explicit handoff");
       return app.exit(0);
     }
     if (i === 15) console.log(await view.executeJavaScript("document.body.innerText.slice(0,200)"));

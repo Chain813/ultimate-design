@@ -7,7 +7,10 @@ from io import BytesIO
 import json
 from pathlib import Path
 import time
+from types import SimpleNamespace
 from typing import Any
+
+import pytest
 
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -91,6 +94,28 @@ def _setup_isolated_env(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr("desktop.backend.main.get_writable_output_dir", lambda: tmp_path)
     monkeypatch.setattr("desktop.backend.routers.nano_banana.get_writable_output_dir", lambda: tmp_path)
     monkeypatch.setattr("desktop.backend.routers.detail_aigc.get_writable_output_dir", lambda: tmp_path)
+
+    # Keep the app lifespan and the stage bus away from the user's workspace, including on reload.
+    monkeypatch.setenv("UD_USER_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr("src.core.spatial_engine_v2.get_writable_projects_dir", lambda: tmp_path / "projects")
+    monkeypatch.setattr("src.workflow.stage_data_bus.get_writable_output_dir", lambda: tmp_path)
+    monkeypatch.setattr("src.core.runtime_adapter._PROJECT_STATES", {})
+    monkeypatch.setattr("src.core.runtime_adapter._ACTIVE_PROJECT_ID", "changchun_default")
+    plots = [{"plot_id": "P1", "name": "North"}, {"plot_id": "P2", "name": "South"}]
+    stored = {}
+
+    def save(stage, key, payload, project):
+        stored.setdefault(project, {})[f"{stage}_{key}"] = payload
+
+    engine = SimpleNamespace(
+        get_active_project=lambda: {"project_id": "changchun_default"},
+        build_fused_plots_table=lambda project_id: plots,
+        save_stage_bus_item=save,
+        load_stage_bus_flat=lambda project_id: dict(stored.get(project_id, {})),
+    )
+    monkeypatch.setattr("src.core.spatial_engine_v2.get_spatial_engine_v2", lambda: engine)
+    monkeypatch.setattr("src.engines.site_diagnostic_engine.get_plot_diagnostics", lambda: plots)
+    monkeypatch.setattr("src.engines.site_diagnostic_engine.get_site_config", lambda: {})
 
 
 def test_pricing_estimators_match_official_dec_2026_rates() -> None:
@@ -616,10 +641,14 @@ def test_nano_banana_router_end_to_end_sessions_image_video_handoff_and_guards(t
         cur_sess = next(s for s in sess_list if s["id"] == sid)
         assert len(cur_sess["turns"]) == 2
 
-        # 10. Handoff to Stage 10 Before/After swipe
+        # 10. Handoff to the explicitly locked Stage 10 plot, never the top candidate.
+        from src.workflow.stage_data_bus import save_stage_output
+
+        save_stage_output("04", "target_plot", {"plot_id": "P1", "name": "North"})
         handoff = client.post(
             "/api/v1/nano-banana/send-to-stage10",
-            json={"image_path": img_turn["image_path"], "slot": "after"},
+            json={"image_path": img_turn["image_path"], "slot": "after",
+                  "project_id": "changchun_default", "plot_id": "P1", "plot_name": "North"},
             headers=auth,
         )
         assert handoff.status_code == 200
@@ -811,6 +840,95 @@ def _offline_studio(tmp_path: Path, monkeypatch) -> TestClient:
     return TestClient(create_app())
 
 
+def test_studio_handoff_replaces_scoped_image_and_rejects_stale_locks(tmp_path: Path, monkeypatch) -> None:
+    from src.core.runtime_adapter import set_active_project_id, set_state
+    from src.core import spatial_engine_v2
+    from src.workflow.stage_data_bus import save_stage_output
+
+    compare = "/api/v1/aigc/stage10/before-after"
+    send = "/api/v1/nano-banana/send-to-stage10"
+    plot = {"plot_id": "P1", "name": "North"}
+    with _offline_studio(tmp_path, monkeypatch) as client:
+        engine = spatial_engine_v2.get_spatial_engine_v2()
+        assert isinstance(engine, SimpleNamespace)
+        for project in ("qa_east", "qa_west"):
+            set_active_project_id(project, clear_cache=False)
+            save_stage_output("04", "target_plot", plot)
+            # This is the same route used by Stage 15's comparison handoff.
+            assert client.post(compare, json={
+                "plot_name": "North", "before_url": "/output/before.png",
+                "after_url": f"/output/{project}/A.png", "far_before": 1.2,
+            }).status_code == 200
+            saved = client.get(compare, params={"plot_name": "North"}).json()
+            assert saved["after_url"] == f"/output/{project}/A.png"
+        src = tmp_path / "nano_banana" / "outputs" / "B.png"
+        src.write_bytes(_png_bytes())
+        args = dict(project_id="qa_west", plot_id="P1", plot_name="North", image_path=str(src), slot="after")
+        handoff = client.post(send, json=args)
+        assert handoff.status_code == 200, handoff.text
+        url = handoff.json()["image_url"]
+        # Rehydrate from the project store, not the response or an in-memory copy.
+        set_state("stage_bus", engine.load_stage_bus_flat("qa_west"))
+        updated = client.get(compare, params={"plot_name": "North"}).json()
+        assert updated["after_url"] == url, "stale scoped image after Nano handoff"
+        assert updated["before_url"] == "/output/before.png" and updated["before_metrics"]["far"] == 1.2
+        assert url.startswith("/output/aigc/qa_west/nb_handoff_") and "?" not in url
+        assert client.get(url).content == src.read_bytes()
+        assert client.get(compare, params={"plot_name": "South"}).json()["after_url"] is None
+        files = set((tmp_path / "aigc").rglob("*.png"))
+        for invalid in ({"project_id": "qa_east"}, {"plot_id": "P2"}, {"plot_name": "South"}, {"plot_id": ""}):
+            assert client.post(send, json={**args, **invalid}).status_code == 409
+        assert client.post(send, json={"image_path": str(src)}).status_code == 409
+        plots = engine.build_fused_plots_table("qa_west")
+        plots.append({"plot_id": "P3", "name": "North"})
+        assert client.post(send, json=args).status_code == 409
+        plots.pop()
+        for lock in ({"plot_id": "P2", "name": "South"}, None):
+            save_stage_output("04", "target_plot", lock)
+            assert client.post(send, json=args).status_code == 409
+        assert set((tmp_path / "aigc").rglob("*.png")) == files
+        assert client.get(compare, params={"plot_name": "North"}).json() == updated
+        set_active_project_id("qa_east", clear_cache=False)
+        set_state("stage_bus", engine.load_stage_bus_flat("qa_east"))
+        assert client.get(compare, params={"plot_name": "North"}).json()["after_url"] == "/output/qa_east/A.png"
+
+
+def test_studio_requires_images_before_queueing(tmp_path: Path, monkeypatch) -> None:
+    """A missing source must not start a job, including paid prompt translation."""
+    from desktop.backend.routers import nano_banana as nb
+
+    queued = []
+
+    def record(session, turn, *args, **kwargs):
+        queued.append(turn["mode"])
+        return {"status": "accepted"}
+
+    with _offline_studio(tmp_path, monkeypatch) as client:
+        monkeypatch.setattr(nb, "_queue_turn", record)
+        image = "/api/v1/nano-banana/generate-image"
+        video = "/api/v1/nano-banana/generate-video"
+        required = [
+            (image, {"studio_mode": "segment"}),
+            (video, {"mode": "reference_to_video"}),
+            (video, {"mode": "image_to_video"}),
+            (video, {"mode": "first_last_frame"}),
+        ]
+        responses = [
+            client.post(url, json={**mode, "prompt": "试镜", "auto_translate_en": True})
+            for url, mode in required
+        ]
+        assert not queued, "missing reference queued: " + repr(queued)
+        assert all(r.status_code == 422 for r in responses)
+        upload = client.post("/api/v1/nano-banana/upload", files={"file": ("a.png", _png_bytes(), "image/png")})
+        assert upload.status_code == 200
+        ref = upload.json()["path"]
+        for url, mode in required[:2]:
+            response = client.post(url, json={**mode, "prompt": "test", "reference_paths": [ref]})
+            assert response.status_code == 200
+        assert client.post(image, json={"studio_mode": "transparent", "prompt": "icon"}).status_code == 200
+        assert queued == ["segment", "reference_to_video", "transparent"]
+
+
 def test_studio_recover_local_png_no_resubmit(tmp_path: Path, monkeypatch) -> None:
     import threading
 
@@ -898,7 +1016,25 @@ def test_studio_recover_timeout_and_partial_are_not_retried(tmp_path: Path, monk
         assert calls == ["submit"]
 
 
-def test_studio_recover_video_is_get_only(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("status", [401, 403, 429])
+def test_studio_rejected_video_has_no_recoverable_file(tmp_path: Path, monkeypatch, status) -> None:
+    with _offline_studio(tmp_path, monkeypatch) as client:
+        monkeypatch.setattr("requests.post", lambda *a, **kw: _FakeResp(status_code=status, json_data={}))
+        job = client.post("/api/v1/nano-banana/generate-video", json={
+            "prompt": "clip", "auto_translate_en": False
+        }).json()
+        assert _wait_job(client, job["job_id"])["status"] == "failed"
+        session = client.get("/api/v1/nano-banana/sessions").json()["sessions"][0]
+        turn = session["turns"][0]
+        assert turn["status"] == "failed" and not turn.get("video_uri")
+        retry = f"/api/v1/nano-banana/sessions/{session['id']}/turns/{turn['id']}/recover"
+        assert client.post(retry).status_code == 409
+
+
+@pytest.mark.parametrize("failed_get,status", [
+    (1, None), (1, 401), (1, 403), (1, 429), (2, 401), (2, 403), (2, 429),
+])
+def test_studio_recover_video_is_get_only(tmp_path: Path, monkeypatch, failed_get, status) -> None:
     import requests
 
     posts, gets = [], []
@@ -915,7 +1051,9 @@ def test_studio_recover_video_is_get_only(tmp_path: Path, monkeypatch) -> None:
 
     def read_only(url, **kwargs):
         gets.append(url)
-        if len(gets) == 1:
+        if len(gets) == failed_get:
+            if status:
+                return _FakeResp(status_code=status, json_data={"error": {"message": "mock GET failed"}})
             raise requests.Timeout("file retrieval interrupted")
         if ":download" in url:
             return _FakeResp(content=mp4)
@@ -932,6 +1070,7 @@ def test_studio_recover_video_is_get_only(tmp_path: Path, monkeypatch) -> None:
         turn = session["turns"][0]
         assert turn["status"] == "interrupted" and turn["video_uri"] == "files/safe-id"
         assert turn["interaction_id"] == "inter_clip"
+        assert len(posts) == 1 and len(gets) == failed_get  # No automatic replay.
         retry = f"/api/v1/nano-banana/sessions/{session['id']}/turns/{turn['id']}/recover"
         with monkeypatch.context() as different:
             different.setattr("desktop.backend.routers.nano_banana._resolve_studio_gemini_credentials",
@@ -944,5 +1083,5 @@ def test_studio_recover_video_is_get_only(tmp_path: Path, monkeypatch) -> None:
         assert Path(done["result"]["turn"]["video_path"]).read_bytes() == mp4
         assert client.post(retry).status_code == 409
         assert len(posts) == 1
-        assert len(gets) == 3 and all("/v1beta/files/safe-id" in u for u in gets)
+        assert len(gets) == failed_get + 2 and all("/v1beta/files/safe-id" in u for u in gets)
         assert len(client.get("/api/v1/nano-banana/sessions").json()["sessions"][0]["turns"]) == 1

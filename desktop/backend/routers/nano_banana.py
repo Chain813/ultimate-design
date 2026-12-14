@@ -34,7 +34,11 @@ from fastapi import APIRouter, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
 from desktop.backend.job_manager import JobContext, get_job_manager
-from desktop.backend.routers.detail_aigc import _build_before_after_payload
+from desktop.backend.routers.detail_aigc import (
+    BeforeAfterUpdateRequest,
+    _aigc_folder,
+    post_stage10_before_after,
+)
 from desktop.backend.routers.urban_draw import get_active_urban_draw_device_token
 from src.config import ROOT_DIR
 from src.config.paths import get_writable_output_dir
@@ -69,8 +73,7 @@ from src.engines.gemini_video_engine import (
     estimate_omni_video_cost,
 )
 from src.engines.prompt_translator import translate_prompt_to_english
-from src.workflow.stage_data_bus import save_stage_output
-from src.workflow.stage_keys import SK
+from src.workflow.stage_data_bus import get_stage_bus
 
 logger = logging.getLogger("ultimateDESIGN.backend.nano_banana")
 
@@ -335,11 +338,19 @@ def _recover_local_output(turn: dict[str, Any]) -> bool:
     return True
 
 
+def _has_video_handle(turn: dict[str, Any]) -> bool:
+    uri = str(turn.get("video_uri") or "")
+    return (
+        turn.get("kind") == "video" and str(turn.get("id") or "").startswith("omni_")
+        and uri.startswith("files/") and ".." not in uri and _SAFE_VIDEO_URI_RE.fullmatch(uri) is not None
+    )
+
+
 def _interrupt(turn: dict[str, Any]) -> None:
     if _recover_local_output(turn):
         return
     turn["status"] = "interrupted"
-    if turn.get("kind") == "video" and turn.get("video_uri"):
+    if _has_video_handle(turn):
         turn["notes"] = "视频下载中断。可继续获取原文件，不会重新生成。"
     else:
         turn["notes"] = "未收到可恢复的完整结果，未自动重发。原请求可能已计费，请先核对明细。"
@@ -399,7 +410,10 @@ def _queue_turn(
             ctx.update(progress=100, message="已恢复原文件" if resume else "生成完成", output_path=str(output))
             return {"status": "ok", "session_id": sid, "turn": turn}
         except Exception as exc:
-            if not resume and getattr(exc, "status_code", None) in (400, 401, 402, 403, 422, 429):
+            # A saved file handle means generation was accepted. A later GET failure
+            # must not be mistaken for a rejected POST or invite a second charge.
+            rejected = getattr(exc, "status_code", None) in (400, 401, 402, 403, 422, 429)
+            if rejected and not resume and not _has_video_handle(turn):
                 turn.update(status="failed", notes="生成请求未通过，未自动重发。")
             else:
                 _interrupt(turn)
@@ -496,6 +510,8 @@ class GenerateVideoRequest(BaseModel):
 
 class SendToStage10Request(BaseModel):
     image_path: str = Field(..., min_length=1)
+    project_id: str | None = None
+    plot_id: str | int | None = None
     slot: str = Field(default="after")  # "after" | "before"
     plot_name: str | None = None
 
@@ -784,6 +800,8 @@ def post_generate_image(req: GenerateImageRequest) -> dict[str, Any]:
     ref_files = [_resolve_allowed_media_path(p, label="参考图") for p in req.reference_paths[:14]]
     mask_file = _resolve_allowed_media_path(req.mask_path, label="蒙版图") if req.mask_path else None
 
+    if mode == "segment" and not ref_files:
+        raise HTTPException(status_code=422, detail="主体抠图需先附上一张原图")
     if mode == "upscale":
         if not ref_files:
             raise HTTPException(status_code=422, detail="无损超分需先选择一张原图")
@@ -916,6 +934,8 @@ def post_generate_video(req: GenerateVideoRequest) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail="非法的云端视频 URI")
         safe_vid_uri = raw_uri
 
+    if mode == "reference_to_video" and not ref_files:
+        raise HTTPException(status_code=422, detail="多图参考需先附上至少一张参考图")
     if mode == "image_to_video" and len(ref_files) < 1:
         raise HTTPException(status_code=422, detail="图生视频需要至少 1 张参考图")
     if mode == "first_last_frame" and len(ref_files) < 2:
@@ -986,11 +1006,7 @@ def recover_video(session_id: str, turn_id: str) -> dict[str, Any]:
         if turn is None:
             raise HTTPException(status_code=404, detail="未找到任务记录。")
         uri = str(turn.get("video_uri") or "")
-        if (
-            turn.get("status") != "interrupted" or turn.get("kind") != "video"
-            or not tid.startswith("omni_") or not uri.startswith("files/")
-            or not _SAFE_VIDEO_URI_RE.fullmatch(uri) or ".." in uri
-        ):
+        if turn.get("status") != "interrupted" or not _has_video_handle(turn):
             raise HTTPException(status_code=409, detail="没有可继续下载的原文件，未重新提交。")
         base_url, api_key = _resolve_studio_gemini_credentials()
         if not api_key or _provider_id(base_url) != turn.get("provider_id"):
@@ -1014,23 +1030,53 @@ def recover_video(session_id: str, turn_id: str) -> dict[str, Any]:
 @router.post("/send-to-stage10")
 def post_send_to_stage10(req: SendToStage10Request) -> dict[str, Any]:
     """Push a Nano Banana render into Stage 10 Before/After swipe comparison & Stage 15 gallery."""
-    src_path = _resolve_allowed_media_path(req.image_path, label="画室图像")
-    aigc_dir = get_writable_output_dir() / "aigc"
-    aigc_dir.mkdir(parents=True, exist_ok=True)
+    from src.core.runtime_adapter import DEFAULT_PROJECT_ID, bind_project, get_active_project_id
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
-    dst_name = f"nb_handoff_{int(time.time())}_{src_path.name}"
-    dst_path = aigc_dir / dst_name
-    shutil.copy2(src_path, dst_path)
-    public_url = f"/output/aigc/{dst_name}"
+    project = get_active_project_id()
+    name = (req.plot_name or "").strip()
+    plot_id = str(req.plot_id).strip() if req.plot_id is not None else ""
+    if not (req.project_id and plot_id and name):
+        raise HTTPException(409, "请先在当前工程锁定目标地块，再送至卷帘。")
+    if req.project_id != project:
+        raise HTTPException(409, "工程已切换，请重新确认目标地块。")
+    engine = get_spatial_engine_v2()
 
-    slot = "before" if req.slot == "before" else "after"
-    overrides = (
-        {"before_url": public_url, "before_image_url": public_url}
-        if slot == "before"
-        else {"after_url": public_url, "after_image_url": public_url}
-    )
-    payload = _build_before_after_payload(plot_name=req.plot_name, overrides=overrides)
-    save_stage_output("10", SK.BEFORE_AFTER, payload)
+    def require_lock() -> None:
+        # Never use an inferred first plot or the demo's highest-ranked fallback as a lock.
+        bus = get_stage_bus() if project == DEFAULT_PROJECT_ID else engine.load_stage_bus_flat(project)
+        locked = bus.get("04_target_plot")
+        if (not isinstance(locked, dict) or locked.get("plot_id") is None
+                or str(locked["plot_id"]) != plot_id
+                or locked.get("name") != name):
+            raise HTTPException(409, "目标地块未锁定或锁定已变化，请重新确认后再送至卷帘。")
+
+    with bind_project(project):
+        require_lock()
+        # Stage 10 keys by plot name. It cannot safely represent two plots with the same name.
+        matches = [
+            p for p in engine.build_fused_plots_table(project)
+            if str(p.get("name") or p.get("地块名称") or "").strip() == name
+        ]
+        if len(matches) != 1 or matches[0].get("plot_id") is None or str(matches[0]["plot_id"]) != plot_id:
+            raise HTTPException(409, "当前工程地块已变化或有同名地块，请核对名称并重新锁定。")
+        src_path = _resolve_allowed_media_path(req.image_path, label="画室图像")
+        if src_path.suffix.lower() not in _ALLOWED_IMAGE_EXTS:
+            raise HTTPException(422, "卷帘只接受本地图像。")
+
+    if get_active_project_id() != project:
+        raise HTTPException(409, "工程已切换，未送至卷帘。")
+    with bind_project(project):
+        require_lock()
+        aigc_dir, prefix = _aigc_folder()
+        aigc_dir.mkdir(parents=True, exist_ok=True)
+        dst_name = f"nb_handoff_{uuid.uuid4().hex}{src_path.suffix.lower()}"
+        shutil.copyfile(src_path, aigc_dir / dst_name)
+        public_url = f"{prefix}/{dst_name}"
+        slot = "before" if req.slot == "before" else "after"
+        payload = post_stage10_before_after(BeforeAfterUpdateRequest(
+            plot_name=name, **{f"{slot}_url": public_url},
+        ))
     return {
         "status": "ok",
         "slot": slot,

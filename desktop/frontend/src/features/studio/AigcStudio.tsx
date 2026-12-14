@@ -51,22 +51,22 @@ export function AigcStudio({ tab, stageTarget, inspectorTarget }: StudioFeatureP
         planContext={state.planContext}
         planContextLoading={state.planContextLoading}
         onReloadPlanContext={() => void state.fetchPlanContext()}
-        controlMode={state.controlMode}
+        controlMode={state.picker.controlMode}
         onChangeControlMode={state.setControlMode}
-        viewPreset={state.viewPreset}
+        viewPreset={state.picker.viewPreset}
         onChangeViewPreset={state.setViewPreset}
-        baseScopeMode={state.baseScopeMode}
-        selectedBasePlotId={state.selectedBasePlotId}
-        selectedBasePlotName={state.selectedBasePlotName}
-        customBbox={state.customBbox}
+        baseScopeMode={state.picker.baseScopeMode}
+        selectedBasePlotId={state.picker.selectedBasePlotId}
+        selectedBasePlotName={state.picker.selectedBasePlotName}
+        customBbox={state.picker.customBbox}
         onSelectAllScope={state.handleSelectAllScope}
         onSelectPlotScope={state.handleSelectPlotScope}
         onSelectCustomBbox={state.handleSelectCustomBbox}
-        depthPreviewUrl={state.depthPreviewUrl}
-        depthPreviewLoading={state.depthPreviewLoading}
-        depthPreviewBldgCount={state.depthPreviewBldgCount}
-        depthPreviewError={state.depthPreviewError}
-        activeBaseScopeLabel={state.activeBaseScopeLabel}
+        depthPreviewUrl={state.picker.depthPreviewUrl}
+        depthPreviewLoading={state.picker.depthPreviewLoading}
+        depthPreviewBldgCount={state.picker.depthPreviewBldgCount}
+        depthPreviewError={state.picker.depthPreviewError}
+        activeBaseScopeLabel={state.picker.activeBaseScopeLabel}
         onApplyToGeneration={state.handleApplyWhiteModelSelection}
       />
     </div>

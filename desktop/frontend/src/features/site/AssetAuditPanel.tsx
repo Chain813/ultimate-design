@@ -1,4 +1,4 @@
-import { CheckCircle2, RefreshCw, ShieldCheck } from "lucide-react";
+import { RefreshCw, ShieldCheck } from "lucide-react";
 import { AppleButton } from "../../components/ui/AppleButton";
 import { InspectorSection } from "../../components/ui/InspectorSection";
 import { StatusDot } from "../../components/ui/MetricRow";
@@ -7,6 +7,8 @@ import type { SurveyWorkspaceModel } from "../site/useSurveyWorkspace";
 export function AssetAuditPanel({ model }: { model: SurveyWorkspaceModel }) {
   const {
     assetCatalog,
+    additionalLayers,
+    catalogError,
     loadingCatalog,
     qualityReports,
     qualitySummary,
@@ -43,7 +45,9 @@ export function AssetAuditPanel({ model }: { model: SurveyWorkspaceModel }) {
             <div className="flex items-baseline justify-between text-[12px]">
               <span className="text-[var(--label-secondary)]">资料完备度</span>
               <span className="ud-tabular font-semibold text-[var(--label-primary)]">
-                {readyCategoryCount} / {assetCatalog.length} 类已就绪（{pct}%）
+                {loadingCatalog ? "读取中…" : catalogError || (assetCatalog.length
+                  ? [readyCategoryCount, " / ", assetCatalog.length, " 类已挂载（", pct, "%）"].join("")
+                  : "暂无清单")}
               </span>
             </div>
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-secondary)]">
@@ -54,9 +58,17 @@ export function AssetAuditPanel({ model }: { model: SurveyWorkspaceModel }) {
             </div>
           </div>
 
+          {additionalLayers.length > 0 && (
+            <div className="apple-inset-group p-3 text-[12px]">
+              <p className="font-medium">其他 GIS 图层（不计入资料分类）</p>
+              <div className="mt-1 grid grid-cols-2 gap-1">
+                {additionalLayers.map(x => <span key={x.id}>{x.name} · {x.amount || x.label}</span>)}
+              </div>
+            </div>
+          )}
           <ul className="divide-y divide-[var(--sep-hairline)] rounded-[10px] border border-[var(--sep-hairline)] bg-[var(--surface-paper)]">
             {assetCatalog.map((cat, idx) => {
-              const isReady = cat.status === "ready";
+              const isReady = cat.ready;
               return (
                 <li
                   key={cat.id || idx}
@@ -68,21 +80,19 @@ export function AssetAuditPanel({ model }: { model: SurveyWorkspaceModel }) {
                     <div className="flex items-center gap-2">
                       <StatusDot
                         status={isReady ? "ok" : "idle"}
-                        label={isReady ? "已就绪" : "待补充"}
+                        label={cat.label}
                       />
                       <span className="truncate text-[12.5px] font-medium text-[var(--label-primary)]">
                         {cat.name}
                       </span>
                     </div>
                     <p className="mt-0.5 line-clamp-1 pl-3.5 text-[11px] text-[var(--label-secondary)]">
-                      {cat.description || "空间底板与专项调研图层"}
+                      {cat.description}
                     </p>
                   </div>
                   <div className="ud-tabular shrink-0 text-right text-[11px] text-[var(--label-secondary)]">
-                    <div>{Number(cat.feature_count ?? 0).toLocaleString()} 项</div>
-                    <div className="text-[10px] text-[var(--label-tertiary)]">
-                      {Number(cat.size_kb ?? 0).toLocaleString()} KB
-                    </div>
+                    <div>{cat.amount}</div>
+                    <div className="text-[10px] text-[var(--label-tertiary)]">{cat.label}</div>
                   </div>
                 </li>
               );
@@ -94,7 +104,7 @@ export function AssetAuditPanel({ model }: { model: SurveyWorkspaceModel }) {
       <InspectorSection title="空间拓扑与坐标质检">
         <div className="space-y-3">
           <p className="text-[12px] leading-relaxed text-[var(--label-secondary)]">
-            自动核验 WGS-84 坐标系一致性、几何闭合度与核心字段完整率。
+            检查已挂载矢量图层的几何有效性与 WGS84 坐标范围。未评定不代表通过。
           </p>
 
           <AppleButton
@@ -108,16 +118,9 @@ export function AssetAuditPanel({ model }: { model: SurveyWorkspaceModel }) {
           </AppleButton>
 
           {qualitySummary && (
-            <div className="flex items-start gap-2 rounded-[10px] bg-[var(--status-ok-tint)] px-3 py-2 text-[12px] text-[var(--status-ok)]">
-              <CheckCircle2 size={14} className="mt-0.5 shrink-0" />
-              <div className="min-w-0">
-                <div className="font-semibold">
-                  质检结论：{qualitySummary.overall_status} · {qualitySummary.crs}
-                </div>
-                <div className="mt-0.5 text-[11px] opacity-80 ud-tabular">
-                  核验时间：{qualitySummary.checked_at}
-                </div>
-              </div>
+            <div role="status" className="apple-inset-group flex items-center gap-2 p-3 text-[12px]">
+              <StatusDot status={qualitySummary.tone} />
+              <span>质检结论：{qualitySummary.text}</span>
             </div>
           )}
 
@@ -130,28 +133,24 @@ export function AssetAuditPanel({ model }: { model: SurveyWorkspaceModel }) {
           ) : qualityReports.length > 0 ? (
             <ul className="space-y-2 ud-tabular">
               {qualityReports.map((rep, idx) => {
-                const statusKey =
-                  rep.status === "pass" ? "ok" : rep.status === "warn" ? "warn" : "err";
                 return (
                   <li
-                    key={rep.layer || idx}
+                    key={rep.id || idx}
                     className="apple-inset-group space-y-1.5 p-3 text-[12px]"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-semibold text-[var(--label-primary)]">
-                        {rep.label || rep.layer}
+                        {rep.name}
                       </span>
                       <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--label-secondary)]">
-                        <StatusDot status={statusKey} />
-                        <span>{rep.status === "pass" ? "通过" : rep.status}</span>
+                        <StatusDot status={rep.tone} />
+                        <span>{rep.label}</span>
                       </span>
                     </div>
                     <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-[var(--label-secondary)]">
-                      <span>{rep.crs || "EPSG:4326"}</span>
-                      <span>要素 {Number(rep.feature_count ?? 0).toLocaleString()}</span>
-                      <span>
-                        有效率 {((Number(rep.valid_geom_ratio ?? 1) || 1) * 100).toFixed(1)}%
-                      </span>
+                      {rep.crs && <span>{rep.crs}</span>}
+                      {rep.count != null && <span>记录 {rep.count.toLocaleString()}</span>}
+                      {rep.ratio != null && <span>有效率 {(rep.ratio * 100).toFixed(1)}%</span>}
                     </div>
                     {rep.message && (
                       <p className="border-t border-[var(--sep-hairline)] pt-1.5 text-[11px] text-[var(--label-secondary)]">
@@ -162,7 +161,7 @@ export function AssetAuditPanel({ model }: { model: SurveyWorkspaceModel }) {
                 );
               })}
             </ul>
-          ) : (
+          ) : qualitySummary ? null : (
             <p className="rounded-[10px] bg-[var(--surface-canvas)] px-3 py-4 text-center text-[12px] text-[var(--label-secondary)]">
               点击上方按钮对当前工程库执行几何与属性质检。
             </p>

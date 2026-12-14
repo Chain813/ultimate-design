@@ -20,8 +20,8 @@ from desktop.backend.job_manager import JobContext, get_job_manager
 from src.config.site import geographic_center, geographic_extent
 from src.config.site_templates import UNIVERSITY_STUDIO_CITY_PRESETS
 from src.config.paths import CSV_DIR, DATA_FILES, ROOT_DIR, STREETVIEW_DIR
-from src.core.runtime_adapter import clear_all_caches, get_active_project_id
-from src.data import DATA_CATEGORIES, check_data_exists, get_data_readiness, get_data_size
+from src.core.runtime_adapter import bind_project, clear_all_caches, get_active_project_id
+from src.data import DATA_CATEGORIES, check_data_exists, get_data_size
 from src.workflow.stage_data_bus import load_stage_output, save_stage_output
 
 DEFAULT_PROJECT_ID = "changchun_default"
@@ -403,20 +403,31 @@ def restore_default_project() -> dict[str, Any]:
     }
 
 
+# These project tables are not among the 16 teaching material categories.
+_EXTRA_GIS = {"roads": "城市道路", "landuse": "现状用地", "rails": "轨道交通", "water": "水系"}
+_GEOMETRY = {"boundary", "key_plots", "buildings", *_EXTRA_GIS}
+
+
+def _extra_layers(counts: dict[str, int]) -> list[dict[str, Any]]:
+    return [{"id": key, "title": title, "record_count": counts.get(key),
+             "exists": bool(counts.get(key)), "required": False} for key, title in _EXTRA_GIS.items()]
+
+
 @router.get("/catalog")
 def get_asset_catalog() -> dict[str, Any]:
     """Return the 16-category urban planning data asset tree, file existence, sizes, and readiness."""
     project_id = get_active_project_id()
     demo = project_id == DEFAULT_PROJECT_ID
-    project_counts = {} if demo else _project_asset_counts(project_id)
-    readiness = get_data_readiness() if demo else {}
+    with bind_project(project_id):
+        project_counts = _project_asset_counts(project_id)
     categories_out: list[dict[str, Any]] = []
 
     for cat in DATA_CATEGORIES:
         cid = cat["id"]
         target = Path(cat["target_path"])
-        exists = check_data_exists(cid) if demo else bool(project_counts.get(cid))
-        size_str = get_data_size(cid) if demo else f"{project_counts.get(cid, 0)} 条"
+        count = project_counts.get(cid)
+        exists = bool(count) if count is not None else demo and check_data_exists(cid)
+        size_str = get_data_size(cid) if demo and count is None else ""
         try:
             rel_path = str(target.relative_to(ROOT_DIR)).replace("\\", "/")
         except Exception:
@@ -426,25 +437,27 @@ def get_asset_catalog() -> dict[str, Any]:
             "id": cid,
             "title": cat.get("title") or cat.get("name", ""),
             "icon": cat.get("icon", "📄"),
-            "description": cat.get("description", ""),
+            "description": "本工程重点地块边界" if cid == "key_plots" else cat.get("description", ""),
             "target_path": rel_path if demo else "",
             "accept": list(cat.get("accept", [])),
             "format_desc": cat.get("format_desc", ""),
             "required": bool(cat.get("required", False)),
             "exists": bool(exists),
             "size": size_str,
+            "record_count": count,
             "status_label": "已挂载" if exists else ("必备缺失" if cat.get("required") else "可选未传"),
         })
 
-    if not demo:
-        required = [item for item in categories_out if item["required"]]
-        readiness = {
-            "total": len(categories_out),
-            "loaded": sum(item["exists"] for item in categories_out),
-            "required_count": len(required),
-            "required_loaded": sum(item["exists"] for item in required),
-            "is_ready": all(item["exists"] for item in required),
-        }
+    if project_id != get_active_project_id():
+        raise HTTPException(409, "工程已切换，请刷新资料清单。")
+    required = [item for item in categories_out if item["required"]]
+    readiness = {
+        "total": len(categories_out),
+        "loaded": sum(item["exists"] for item in categories_out),
+        "required_count": len(required),
+        "required_loaded": sum(item["exists"] for item in required),
+        "is_ready": all(item["exists"] for item in required),
+    }
     total = max(1, int(readiness.get("total", len(categories_out))))
     loaded = int(readiness.get("loaded", 0))
     req_total = max(1, int(readiness.get("required_count", 1)))
@@ -452,13 +465,14 @@ def get_asset_catalog() -> dict[str, Any]:
 
     return {
         "status": "ok",
-        "active_project_id": get_active_project_id(),
+        "active_project_id": project_id,
         "readiness": {
             **readiness,
             "readiness_pct": round(loaded / total * 100.0, 1),
             "required_pct": round(req_loaded / req_total * 100.0, 1),
         },
         "categories": categories_out,
+        "additional_layers": _extra_layers(project_counts),
     }
 
 
@@ -469,43 +483,49 @@ def _project_asset_counts(project_id: str) -> dict[str, int]:
     counts = dict(engine.ensure_project_initialized(project_id)["tables"])
     counts["key_plots"] = counts.get("plots", 0)
     counts["nlp_text"] = counts.get("nlp", 0)
-    counts["rag_knowledge"] = int(DATA_FILES["rag"].is_file())
+    if project_id != DEFAULT_PROJECT_ID:
+        # A bundled shared knowledge file is not a local project upload.
+        from src.engines.rag_engine import load_custom_rag_knowledge
+
+        counts["rag_knowledge"] = len(load_custom_rag_knowledge())
     root = _resolve_streetview_root()
     counts["streetview"] = sum(p.is_dir() for p in root.glob("Point_*"))
     return counts
 
 
-def run_assets_quality_check() -> list[dict[str, Any]]:
+def run_assets_quality_check(*, include_layers: bool = False) -> list[dict[str, Any]]:
     """Run global WGS-84 spatial & CSV quality validation across all 16 DATA_CATEGORIES."""
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
     results: list[dict[str, Any]] = []
     project_id = get_active_project_id()
-    counts = _project_asset_counts(project_id) if project_id != DEFAULT_PROJECT_ID else None
-    engine = get_spatial_engine_v2() if counts is not None else None
-    for cat in DATA_CATEGORIES:
+    counts = _project_asset_counts(project_id)
+    engine = get_spatial_engine_v2()
+    categories = list(DATA_CATEGORIES)
+    if include_layers:
+        categories.extend(_extra_layers(counts))
+    for cat in categories:
         cid = cat["id"]
         title = f"{cat.get('icon', '📄')} {cat.get('title') or cat.get('name', '')}"
-        target = Path(cat["target_path"])
         status = "未上传"
         issues: list[str] = []
-        record_count = 0
-
-        has_data = (
-            target.is_dir() and any(target.iterdir())
-            if target.exists() and target.is_dir()
-            else target.exists()
-        )
-        if counts is not None:
-            record_count = counts.get(cid, 0)
+        record_count = counts.get(cid)
+        valid_ratio = None
+        checked = False
+        if cid in _GEOMETRY or (cid in counts and (project_id != DEFAULT_PROJECT_ID or not check_data_exists(cid))):
             if record_count:
                 status = "已上传"
-                layer = "plots" if cid == "key_plots" else cid
-                if layer in ("boundary", "plots", "buildings"):
+                if cid in _GEOMETRY:
+                    layer = "plots" if cid == "key_plots" else cid
                     invalid = engine.count_invalid_geometries(layer, project_id)
+                    if not 0 <= invalid <= record_count:
+                        raise HTTPException(409, "图层正在变更，请重新质检。")
+                    valid_ratio = (record_count - invalid) / record_count
+                    checked = True
                     if invalid:
                         issues.append(f"{invalid} 条几何无效或超出 WGS84 坐标范围")
-        elif has_data:
+        elif project_id == DEFAULT_PROJECT_ID and check_data_exists(cid):
+            target = _resolve_streetview_root() if cid == "streetview" else Path(cat["target_path"])
             status = "已上传"
             suffix = target.suffix.lower()
             if suffix == ".csv":
@@ -527,8 +547,8 @@ def run_assets_quality_check() -> list[dict[str, Any]]:
                     if "Lat" in df.columns and "Lng" in df.columns:
                         lats = pd.to_numeric(df["Lat"], errors="coerce")
                         lngs = pd.to_numeric(df["Lng"], errors="coerce")
-                        out_lat = int(((lats < -90.0) | (lats > 90.0)).sum())
-                        out_lng = int(((lngs < -180.0) | (lngs > 180.0)).sum())
+                        out_lat = int((lats.isna() | (lats < -90.0) | (lats > 90.0)).sum())
+                        out_lng = int((lngs.isna() | (lngs < -180.0) | (lngs > 180.0)).sum())
                         if out_lat > 0:
                             issues.append(f"{out_lat} 条记录纬度超出 WGS-84 合法范围 [-90, 90]")
                         if out_lng > 0:
@@ -544,8 +564,8 @@ def run_assets_quality_check() -> list[dict[str, Any]]:
                             head_chunk = f.read(4096)
                         if '"FeatureCollection"' not in head_chunk:
                             issues.append("GeoJSON 头部未检测到 FeatureCollection")
-                        # Approximate feature count or read from DuckDB
-                        record_count = 110289 if "Building" in target.name else 1000
+                        # A header check alone cannot establish a feature count.
+                        record_count = None
                     else:
                         data = json.loads(target.read_text(encoding="utf-8"))
                         if isinstance(data, dict) and "features" in data:
@@ -566,11 +586,13 @@ def run_assets_quality_check() -> list[dict[str, Any]]:
                         issues.append(f"{pd_dir.name} 仅有 {jpg_count} 张照片 (应为 4 张)")
 
         if status == "未上传":
-            quality_score = "待上传"
+            check_status, quality_score, detail_str = "missing", "待上传", "尚未挂载"
+        elif issues:
+            check_status, quality_score, detail_str = "error", "有问题", "; ".join(issues)
+        elif checked:
+            check_status, quality_score, detail_str = "pass", "A", "几何有效，坐标在 WGS84 范围内"
         else:
-            quality_score = "A" if not issues else ("B" if len(issues) <= 2 else "C")
-
-        detail_str = "; ".join(issues) if issues else ("尚未上传" if status == "未上传" else "无问题")
+            check_status, quality_score, detail_str = "unchecked", "未评定", "已挂载，未进行完整几何校验"
         results.append({
             "id": cid,
             "title": cat.get("title") or cat.get("name", ""),
@@ -579,6 +601,8 @@ def run_assets_quality_check() -> list[dict[str, Any]]:
             "record_count": record_count,
             "issue_count": len(issues),
             "grade": quality_score,
+            "check_status": check_status,
+            "valid_geom_ratio": valid_ratio,
             "issues": issues,
             "details": detail_str,
             # Backward-compatible Chinese table columns
@@ -595,31 +619,33 @@ def run_assets_quality_check() -> list[dict[str, Any]]:
 
 @router.post("/quality-check")
 @router.get("/quality-check")
-def check_assets_quality() -> dict[str, Any]:
-    """Run global WGS-84 spatial & CSV quality checks and persist summary to Stage 00 bus."""
-    items = run_assets_quality_check()
+def check_assets_quality(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Keep the legacy 16 rows separate from supplemental GIS layers."""
+    project_id = get_active_project_id()
+    if payload and payload.get("project_id") not in (None, project_id):
+        raise HTTPException(409, "工程已切换，请重新质检。")
+    with bind_project(project_id):
+        rows = run_assets_quality_check(include_layers=True)
+    if project_id != get_active_project_id():
+        raise HTTPException(409, "工程已切换，请重新质检。")
+    items = [r for r in rows if r["id"] not in _EXTRA_GIS]
+    extra = [r for r in rows if r["id"] in _EXTRA_GIS]
     uploaded_count = sum(1 for r in items if r["status"] == "已上传")
-    issue_count = sum(1 for r in items if r["issue_count"] > 0)
+    issue_count = sum(1 for r in rows if r["issue_count"] > 0)
+    incomplete = any(r["required"] and r["check_status"] == "missing" for r in rows)
+    unchecked = any(r["check_status"] == "unchecked" for r in rows)
+    passed = any(r["check_status"] == "pass" for r in rows)
+    overall = "FAIL" if issue_count else "INCOMPLETE" if incomplete else "UNKNOWN" if unchecked or not passed else "PASS"
     readiness_pct = round(uploaded_count / max(1, len(items)) * 100.0, 1)
 
     summary = {
-        "total": len(items),
-        "uploaded": uploaded_count,
-        "issues": issue_count,
-        "readiness_pct": readiness_pct,
-        "details": items,
+        "project_id": project_id, "overall_status": overall,
+        "total": len(items), "uploaded": uploaded_count, "issues": issue_count,
+        "readiness_pct": readiness_pct, "details": items, "additional_layers": extra,
     }
-    save_stage_output("00", "data_quality_check", summary)
-
-    return {
-        "status": "ok",
-        "total": len(items),
-        "uploaded": uploaded_count,
-        "issues": issue_count,
-        "readiness_pct": readiness_pct,
-        "items": items,
-        "details": items,
-    }
+    with bind_project(project_id):
+        save_stage_output("00", "data_quality_check", summary)
+    return {"status": "ok", "items": items, **summary}
 
 
 @router.post("/markitdown")

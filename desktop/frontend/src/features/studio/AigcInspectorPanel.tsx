@@ -131,7 +131,7 @@ export function AigcInspectorPanel({
               src={depthPreviewUrl}
               alt="地块白模底图"
               onError={() => setDepthPreviewUrl("")}
-              className="size-full object-cover"
+              className="size-full object-contain"
             />
           ) : (
             <div className="px-4 text-center text-[11.5px] leading-[1.55] text-[var(--label-secondary)]">

@@ -643,7 +643,7 @@ export function AigcCanvas({
                     <img
                       src={depthPreviewUrl}
                       alt="地块白模"
-                      className="size-5 rounded object-cover"
+                      className="size-5 rounded object-contain"
                     />
                   ) : (
                     <MapIcon size={13} className="text-[#0071E3]" />
