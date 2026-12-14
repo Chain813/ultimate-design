@@ -27,6 +27,8 @@ import {
   X,
 } from "lucide-react";
 import { apiUpload, fetchBinaryLayer, getMvtTileUrl } from "../services/apiClient";
+import { ProjectOverlayPanel } from "./projectLayers/ProjectOverlayPanel";
+import { overlayDeckLayers, useProjectOverlays } from "./projectLayers/useProjectOverlays";
 import { ProjectLayerPanel } from "./projectLayers/ProjectLayerPanel";
 import { useProjectLayers } from "./projectLayers/useProjectLayers";
 import { applyMvtStyles, firstDeckGroup, heatRamp, mapLayerPlan, orderedDeckLayers } from "./projectLayers/mapLayerStyle";
@@ -398,6 +400,8 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   }, [paused]);
 
   const projectLayers = useProjectLayers(activeProjectId, mvtRevision, !paused, activeLayerPreset ?? defaultLayers);
+  const projectOverlays = useProjectOverlays(activeProjectId, !paused);
+  const [overlayPage, setOverlayPage] = useState(false);
   // Keep local toggles available with an older / unavailable backend.
   const defaults = useMemo<Record<LayerKey, boolean>>(() => ({
     boundary: true,
@@ -1024,6 +1028,10 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   }, [onSelectPlot]);
 
   const deckLayerInputs = [
+    projectOverlays.projectId,
+    projectOverlays.revision,
+    projectOverlays.layers,
+    projectOverlays.shapes,
     visibleLayers,
     styles,
     boundaryGeojson,
@@ -1046,6 +1054,15 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     setSelectedPlotId,
   ] as const;
   const appliedDeckLayers = useRef<{ overlay: MapboxOverlay; inputs: typeof deckLayerInputs } | null>(null);
+  const deckOwner = useRef(activeProjectId);
+  useLayoutEffect(() => {
+    if (deckOwner.current !== activeProjectId) {
+      // A hidden map can outlive a workspace: retire old render objects before the next paint.
+      deckOverlayRef.current?.setProps({ layers: [] });
+      appliedDeckLayers.current = null;
+      deckOwner.current = activeProjectId;
+    }
+  }, [activeProjectId]);
 
   // Build Deck.GL interleaved layers + GPU LightingEffect only when inputs changed.
   useEffect(() => {
@@ -1471,7 +1488,8 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     });
 
     overlay.setProps({
-      layers: orderedDeckLayers(layers, styles),
+      // Files are visual underlays, below the study boundary, plot feedback and drawing tools.
+      layers: [...overlayDeckLayers(projectOverlays), ...orderedDeckLayers(layers, styles)],
       effects: [lightingEffect],
     });
     appliedDeckLayers.current = { overlay, inputs: deckLayerInputs };
@@ -1771,13 +1789,32 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     </>
   );
 
+  const swallowOverlayDrop = (e: React.DragEvent) => {
+    if (overlayPage) { e.preventDefault(); e.stopPropagation(); }
+  };
   const layerControls = (
     <div
       className={`rounded-2xl p-3 space-y-2.5 ${stageHud
         ? "apple-glass-regular w-[min(26rem,calc(100vw-24px))] overflow-y-auto max-h-[min(68vh,calc(100vh-156px))]"
         : "ud-glass-panel ud-panel-enter max-h-[min(66vh,24rem)] overflow-y-auto"}`}
       style={stageHud ? undefined : FROSTED_HUD_STYLE}
+      onDragOver={swallowOverlayDrop} onDrop={swallowOverlayDrop}
     >
+      <div role="group" aria-label="图层类型" className="grid grid-cols-2 gap-1 rounded-xl bg-black/5 p-1 text-xs font-semibold">
+        <button type="button" aria-pressed={!overlayPage} onClick={() => setOverlayPage(false)}
+          className="rounded-lg py-1.5 aria-pressed:bg-white aria-pressed:shadow-sm">工程图层</button>
+        <button type="button" aria-pressed={overlayPage} onClick={() => setOverlayPage(true)}
+          className="rounded-lg py-1.5 aria-pressed:bg-white aria-pressed:shadow-sm">GeoJSON 叠加</button>
+      </div>
+      {overlayPage ? (
+        <ProjectOverlayPanel key={activeProjectId} model={projectOverlays} onLocate={bounds => {
+          const map = mapRef.current;
+          if (!map || !mapLoaded || pausedRef.current || useStudioStore.getState().activeProjectId !== activeProjectId ||
+              !projectOverlays.layers.some(row => row.bbox === bounds)) return;
+          locate(map,{id:activeProjectId, token:"overlay", bounds},false,0);
+          setLayerDrawerOpen(false);
+        }} />
+      ) : <>
       <div className="flex items-center justify-between gap-2">
         <span className="text-[11px] font-bold text-[#1d1d1f]">
           {stageHud ? "地图图层" : "多源空间矢量与动态 MVT 图层控制"}
@@ -1914,6 +1951,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           </div>
         </div>
       )}
+      </>}
     </div>
   );
 
@@ -2453,7 +2491,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     >
       {/* MapLibre GL + Deck.GL Interleaved WebGL2 Canvas */}
       <div ref={containerRef} className="w-full h-full" />
-      {!paused && !drawingMode && frame && !frame.bounds && (
+      {!paused && !drawingMode && frame && !frame.bounds && !projectOverlays.layers.length && (
         <p className="pointer-events-none absolute top-20 z-10 rounded-lg bg-white/90 p-2 text-xs"
           style={{left:(viewportPadding?.left || 0)+12}}>
           工程暂无定位数据，请导入图层或在地图上绘制研究范围。

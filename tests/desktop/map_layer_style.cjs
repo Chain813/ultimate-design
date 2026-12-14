@@ -166,6 +166,8 @@ test("Map drawer consumes one active project model and suppresses a misleading s
     "../utils/projectCamera":{projectFrame:()=>null},"../services/apiClient":{},"../utils/metrics":{},
     "../store/useStudioStore":{useStudioStore:()=>({activeProjectId:"demo",mvtRevision:9,fusedPlots:[]})},
     "./projectLayers/ProjectLayerPanel":{ProjectLayerPanel:panel},"./projectLayers/mapLayerStyle":style,
+    "./projectLayers/ProjectOverlayPanel":{ProjectOverlayPanel:"test-overlay"},
+    "./projectLayers/useProjectOverlays":{useProjectOverlays:id=>({projectId:id,layers:[],shapes:new Map()})},
     "./projectLayers/useProjectLayers":{useProjectLayers:(...args)=>{calls.push(args);return model}}
   };
   const {outputText}=ts.transpileModule(map,{fileName:"SpatialMap3D.tsx",compilerOptions:{
@@ -187,7 +189,15 @@ test("Map drawer consumes one active project model and suppresses a misleading s
   assert.ok(!find(tree,n=>typeof n==="string"&&n.includes("空间句法色阶")));
   model.layers=rows.map(r=>({...r,color:null}));
   assert.ok(find(render(),n=>typeof n==="string"&&n.includes("空间句法色阶")));
+  const overlay=find(tree,n=>n.type==="button"&&n.props.children==="GeoJSON 叠加");
+  overlay.props.onClick();
+  const open=render();
+  assert.equal(find(open,n=>n.type==="test-overlay").props.model.projectId,"demo");
+  assert.ok(!find(open,n=>n.type===panel));
+  let events=0;
+  find(open,n=>n.props?.onDrop).props.onDrop({preventDefault(){events++},stopPropagation(){events++}});
+  assert.equal(events,2);
   render(true);
   assert.deepEqual(calls.at(-1),["demo",9,false,presets.diagnosis]);
-  assert.equal(calls.length,4);
+  assert.equal(calls.length,5);
 });
