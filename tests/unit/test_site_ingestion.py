@@ -249,17 +249,25 @@ def test_render_site_ingestion_panel_smoke():
     ],
 )
 def test_site_center_defaults_and_invalid_fetch(monkeypatch, site, expected):
-    import streamlit as st
+    from unittest.mock import MagicMock
 
+    from src.ui import site_ingestion_panel
+
+    # Per-case widgets: do not patch dynamic attributes of the shared Streamlit mock.
+    st = MagicMock()
+    st.session_state = {"custom_site_context": site}
+    st.columns.side_effect = lambda spec: [MagicMock() for _ in range(spec if isinstance(spec, int) else len(spec))]
+    st.tabs.side_effect = lambda labels: [MagicMock() for _ in labels]
+    st.file_uploader.return_value = None
+    monkeypatch.setattr(site_ingestion_panel, "st", st)
     values, calls = [], []
 
     def number_input(label, **kwargs):
         values.append(kwargs.get("value"))
         return kwargs.get("value")
 
-    monkeypatch.setattr(st, "session_state", {"custom_site_context": site})
-    monkeypatch.setattr(st, "number_input", number_input)
-    monkeypatch.setattr(st, "button", lambda label, **kw: "OSM Fetch" in label)
+    st.number_input.side_effect = number_input
+    st.button.side_effect = lambda label, **kw: "OSM Fetch" in label
     monkeypatch.setattr("src.ui.site_ingestion_panel.ingest_from_osm_bbox", lambda **kw: calls.append(kw) or {})
     render_site_ingestion_panel()
     assert values[:2] == expected

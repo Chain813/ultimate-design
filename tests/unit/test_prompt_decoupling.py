@@ -33,8 +33,14 @@ def mock_spatial_data(monkeypatch):
 
 
 @pytest.fixture
-def mock_config(monkeypatch):
+def mock_config(monkeypatch, tmp_path):
     import copy
+    from src.config import site
+
+    # This fixture exercises the base config, not a live or cached custom site.
+    monkeypatch.setattr(site, "get_active_project_id", lambda: site.DEFAULT_PROJECT_ID)
+    monkeypatch.setattr(site, "get_state", lambda key: None)
+    monkeypatch.setattr(site, "PROJECT_ROOT", tmp_path)
     orig_data = copy.deepcopy(load_global_config())
     mock_data = copy.deepcopy(orig_data)
     mock_data["site"] = {
