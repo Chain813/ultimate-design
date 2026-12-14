@@ -31,6 +31,7 @@ from desktop.backend.routers import (
     diagnosis,
     gis_catalog,
     nano_banana,
+    project_layers,
     site_assets,
     strategy_plan,
     system,
@@ -171,6 +172,7 @@ def create_app() -> FastAPI:
     # Note: `system.router` keeps `/api/v1/system/health` public for startup health polling
     # and enforces `verify_session_token` on its other endpoints.
     application.include_router(system.router)
+    application.include_router(project_layers.router)
     application.include_router(
         site_assets.router,
         dependencies=[Depends(verify_session_token)],
