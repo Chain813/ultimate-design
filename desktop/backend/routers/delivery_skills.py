@@ -36,12 +36,15 @@ from src.config.site import (
     get_site_name,
 )
 from src.engines.guideline_prompt import build_guideline_prompt
-from src.engines.llm_engine import call_llm_engine, call_llm_engine_stream
-from src.stages.stage12_guideline.sections import GUIDELINE_SECTIONS
-from src.stages.stage16_skills.logic import (
-    _build_fallback_simulation_data,
-    get_skill_conflict_scenarios,
+from src.engines.llm_engine import (
+    LLM_UNCONFIGURED_MESSAGE,
+    call_llm_engine,
+    call_llm_engine_stream,
+    is_llm_configured,
+    is_llm_error_text,
 )
+from src.stages.stage12_guideline.sections import GUIDELINE_SECTIONS
+from src.stages.stage16_skills.logic import get_skill_conflict_scenarios
 from src.workflow.stage_data_bus import load_stage_output, save_stage_output
 from src.workflow.stage_keys import SK
 
@@ -122,24 +125,6 @@ def _project_base_map(code: str) -> Image.Image:
 def _sse_event(event_type: str, payload: dict[str, Any]) -> str:
     body = {"type": event_type, "event": event_type, **payload}
     return f"event: {event_type}\ndata: {json.dumps(body, ensure_ascii=False)}\n\n"
-
-
-def _is_llm_error_or_generic_demo(text: str) -> bool:
-    if not text or not isinstance(text, str):
-        return True
-    s = text.strip()
-    for marker in (
-        "错误：未配置 DEEPSEEK_API_KEY",
-        "DeepSeek 报错:",
-        "无法连接到 DeepSeek API",
-        "LLM 引擎异常:",
-        "DeepSeek API 请求超时",
-    ):
-        if s.startswith(marker) or marker in s[:160]:
-            return True
-    if "建议采取渐进式更新策略，优先改善基础设施和公共空间" in s and len(s) < 220:
-        return True
-    return False
 
 
 def _safe_deliverable_path(
@@ -321,67 +306,6 @@ class Stage16HearingRequest(BaseModel):
 # Stage 09: 专项系统设计
 # ═══════════════════════════════════════════════════════════════════
 
-def _build_stage09_fallback(section: str, tp: dict[str, Any]) -> str:
-    city = get_site_city() or "长春市"
-    site_name = get_site_name() or "伪满皇宫周边街区"
-    tp_name = tp.get("name", "长春水产大市场")
-    core_h = tp.get("core_height_max", 9.0)
-    gen_h = tp.get("height_max", 18.0)
-    far_max = tp.get("far_max", 1.4)
-    green_min = tp.get("green_min", 25.0)
-
-    if section == "traffic_system":
-        return (
-            f"# {city}{site_name}·道路交通与TOD慢行专项规划\n\n"
-            f"## 一、 路网等级优化与断面重构\n"
-            f"- 构建“外围干路疏解 + 内部小街区密路网（3.5–6m 慢行优先街巷）”四级体系，支路网密度提升至 8.5 km/km²；\n"
-            f"- 【{tp_name}】周边主次干路实施林荫慢行断面改造（人行道拓宽至 4.5m + 1.8m 独立非机动车道）。\n\n"
-            f"## 二、 轨道站点 TOD 辐射与跨铁/滨水缝合\n"
-            f"- 以轨道站点 500m/800m 步行圈组织风雨连廊与共享单车接驳微枢纽；增设2处跨线慢行景观连桥。\n\n"
-            f"## 三、 智慧地下共享停车系统\n"
-            f"- 利用【{tp_name}】地下空间配建 220 泊智慧共享车库，实现核心历史街巷地面 100% 人车分流。"
-        )
-    if section == "public_space":
-        return (
-            f"# {city}{site_name}·公共空间与15分钟社区生活圈专项规划\n\n"
-            f"## 一、 绿视率（GVI）盲区治理与三级公园体系\n"
-            f"- 针对现状 GVI < 15% 的老旧街巷，规划“1条滨水生态绿带 + 3处社区公园 + 6处街角口袋公园”，片区绿地率提升至 ≥{green_min}%，重点街道 GVI ≥ 25%。\n\n"
-            f"## 二、 15分钟社区生活圈公服设施补短板清单\n"
-            f"- **5分钟邻里圈**：在【{tp_name}】东翼配建 1500㎡ 智慧便民净菜市集、长者食堂与日间照料驿站；\n"
-            f"- **10-15分钟街区圈**：完善社区卫生服务中心、普惠托育点与全季室内文体活动馆，步行5分钟公园绿地覆盖率达 88%。"
-        )
-    if section == "building_form":
-        return (
-            f"# {city}{site_name}·建筑形态、天际线与立面风貌专项控制\n\n"
-            f"## 一、 三级高度分区与历史视廊管控\n"
-            f"| 控制分区 | 限高红线 | 容积率上限 | 建筑密度 | 空间形态与退台要求 |\n"
-            f"| :--- | :--- | :--- | :--- | :--- |\n"
-            f"| 核心风貌保护区 | **≤ {core_h}m** | ≤ 0.8 | ≤ 28% | 严禁加建高层，保持坡屋顶与历史院落肌理 |\n"
-            f"| 协调过渡更新区（含【{tp_name}】） | **≤ {gen_h}m** | ≤ {far_max} | ≤ 35% | 保留大跨度工业桁架，沿街阶梯式退台 |\n"
-            f"| 外围一般发展区 | **≤ {max(24.0, gen_h * 1.35):.0f}m** | ≤ 2.2 | ≤ 35% | 严守25m宽历史视线通廊不遮挡 |\n\n"
-            f"## 二、 立面三段式与材质虚实比导引\n"
-            f"- 延续近代红砖、暖灰石材与深灰金属桁架语汇；商业街面首层通透率 ≥ 60%，贴线率 ≥ 75%，严禁高反射玻璃幕墙。"
-        )
-    if section == "landscape_style":
-        return (
-            f"# {city}{site_name}·风貌景观、色彩材质与历史文保专项设计\n\n"
-            f"## 一、 在地色彩谱系与材质库\n"
-            f"- **主色调**：红砖赭石色（#9A3412）、暖灰青砖色（#64748B）、雅致米白（#F8FAFC）；\n"
-            f"- **铺装体系**：人行道采用透水花岗岩与青砖拼花，滨水绿道采用生态木栈道与透水砾石。\n\n"
-            f"## 二、 历史界面织补与寒地乡土植物配置\n"
-            f"- 保留【{tp_name}】工业遗产山墙与历史水塔地标；优先选用银杏、樟子松、白桦、丁香等全季景观树种。"
-        )
-    return (
-        f"# {city}{site_name}·存量更新产业业态策划与商业运营规划\n\n"
-        f"## 一、 产业总体定位：“文博IP引领 + 工业遗存文创 + 民生烟火市集”\n"
-        f"- 依托历史文化片区客流溢出，在【{tp_name}】构建全天候文商旅创复合生态圈。\n\n"
-        f"## 二、 业态空间配比与准入负面清单\n"
-        f"- **鼓励业态（占比 70%）**：非遗文创策展（25%）、新中式特色餐饮与茶咖（25%）、青年数字创客工坊（20%）；\n"
-        f"- **民生保障业态（刚性占比 30%）**：智慧平价净菜超市、社区长者食堂、便民药房与亲子工坊；\n"
-        f"- **禁止业态**：粗放露天冷链物流、高噪声重污染加工及大面积封闭式仓储。"
-    )
-
-
 @router.get("/stage09/state")
 def get_stage09_state() -> dict[str, Any]:
     """Return Stage 09 4 specialized systems and industry planning state."""
@@ -400,6 +324,8 @@ def get_stage09_state() -> dict[str, Any]:
 @router.post("/stage09/systems/stream")
 def post_stage09_generate_stream(req: Stage09StreamRequest):
     """Stream SSE generation for Stage 09 specialized systems or industry planning."""
+    if not is_llm_configured():
+        raise HTTPException(status_code=400, detail=LLM_UNCONFIGURED_MESSAGE)
     section = (req.section or "traffic_system").strip().lower()
     tp = _resolve_target_plot()
     key_map = {
@@ -410,7 +336,6 @@ def post_stage09_generate_stream(req: Stage09StreamRequest):
         "industry_planning": SK.INDUSTRY_PLANNING,
     }
     sk_key = key_map.get(section, SK.TRAFFIC_SYSTEM)
-    fallback_text = _build_stage09_fallback(section, tp)
 
     prompt = (
         f"请为靶向地块【{tp.get('name')}】及所在规划研究范围生成 Stage 09 专项系统【{section}】详细方案，"
@@ -422,26 +347,34 @@ def post_stage09_generate_stream(req: Stage09StreamRequest):
     def _event_gen():
         yield _sse_event("start", {"section": section})
         accumulated = ""
+        error_msg = ""
         try:
             for chunk in call_llm_engine_stream(
                 prompt=prompt,
                 system_prompt="你是资深城乡规划专项系统总师，所有建议须落到具体空间节点与量化指标。",
                 model=req.model,
             ):
-                accumulated += chunk
-                if not _is_llm_error_or_generic_demo(accumulated):
-                    yield _sse_event("chunk", {"section": section, "delta": chunk, "content": accumulated})
-        except Exception:
-            pass
+                piece = str(chunk or "")
+                if not accumulated and is_llm_error_text(piece):
+                    error_msg = piece.strip()
+                    break
+                accumulated += piece
+                if is_llm_error_text(accumulated):
+                    error_msg = accumulated.strip()
+                    break
+                yield _sse_event("chunk", {"section": section, "delta": piece, "content": accumulated})
+        except Exception as exc:
+            error_msg = str(exc) or "专项系统规划推演失败，请检查网络连接或账号配置。"
 
-        if _is_llm_error_or_generic_demo(accumulated):
-            accumulated = fallback_text
-            step = 120
-            built = ""
-            for i in range(0, len(accumulated), step):
-                piece = accumulated[i : i + step]
-                built += piece
-                yield _sse_event("chunk", {"section": section, "delta": piece, "content": built, "fallback": True})
+        if error_msg or is_llm_error_text(accumulated):
+            yield _sse_event(
+                "error",
+                {
+                    "section": section,
+                    "message": error_msg or "大模型未返回有效专项规划内容，请检查模型配置或余额后重试。",
+                },
+            )
+            return
 
         save_stage_output("09", sk_key, accumulated)
         yield _sse_event("done", {"section": section, "content": accumulated, "length": len(accumulated)})
@@ -633,77 +566,12 @@ def put_stage11_phasing(req: Stage11PhasingUpdateRequest) -> dict[str, Any]:
 # Stage 12: 9 章节法定城市设计导则与 Word 导出
 # ═══════════════════════════════════════════════════════════════════
 
-def _build_default_9_chapters(tp: dict[str, Any]) -> tuple[dict[str, str], str]:
-    """Synthesize complete 9-chapter statutory urban design guideline grounded in target plot & RAG rules."""
-    city = get_site_city() or "长春市"
-    site_name = get_site_name() or "伪满皇宫周边街区"
-    tp_name = tp.get("name", "长春水产大市场")
-    far_max = tp.get("far_max", 1.4)
-    core_h = tp.get("core_height_max", 9.0)
-    gen_h = tp.get("height_max", 18.0)
-    density_max = tp.get("density_max", 35.0)
-    green_min = tp.get("green_min", 25.0)
-
-    chapters_map: dict[str, str] = {
-        "1": (
-            f"1.1 **编制目的**：为规范{city}{site_name}及靶向地块【{tp_name}】城市更新建设，传承历史文脉，改善人居环境，制定本法定导则。\n"
-            f"1.2 **适用范围**：覆盖研究范围全域及重点更新单元【{tp_name}】（面积 {tp.get('area_ha', 3.2)} ha）。\n"
-            f"1.3 **刚性原则**：【应】坚持“保护优先、留改拆并举、民生反哺、刚性控高”，所有新建与改造工程必须服从本导则图则指标。"
-        ),
-        "2": (
-            f"2.1 **空间结构**：【应】落实“一核两轴四片多节点”总体城市设计骨架，强化【{tp_name}】文旅客厅触媒极核作用。\n"
-            f"2.2 **用地混合与开发强度**：【应】将【{tp_name}】容积率严格控制在 **FAR ≤ {far_max}**，建筑密度 **≤ {density_max}%**；【宜】鼓励首层与二层植入不少于 30% 的文创商业与社区公服混合功能。"
-        ),
-        "3": (
-            f"3.1 **分级高度控制**：【应】执行三级高度红线——历史风貌核心保护区建筑檐口限高 **≤ {core_h}m**，【{tp_name}】及协调过渡区限高 **≤ {gen_h}m**，严禁突破历史视线通廊。\n"
-            f"3.2 **建筑立面与风貌**：【应】保留【{tp_name}】大跨度工业桁架与近代红灰砖主色调，沿街首层通透率 **≥ 60%**，街墙贴线率 **≥ 75%**；【严禁】采用大面积高反射玻璃幕墙。"
-        ),
-        "4": (
-            f"4.1 **小街区密路网**：【应】加密街区内部 3.5–6.0m 步行漫游巷道，不得封闭历史街巷。\n"
-            f"4.2 **人车分流与停车**：【应】在【{tp_name}】地下配建不少于 220 泊共享车库，机动车由外围干道直接入库，核心慢行街区实行全天候人车分流（人行道净宽 ≥ 3.0m）。"
-        ),
-        "5": (
-            f"5.1 **绿地率与绿视率底线**：【应】确保更新单元绿地率 **≥ {green_min}%**（【{tp_name}】规划绿地率达 28.5%），重点漫游街道绿视率（GVI） **≥ 25%**。\n"
-            f"5.2 **口袋公园与海绵设施**：【应】按“300米见绿”标准配建不少于 6 处社区口袋公园，透水铺装率 **≥ 70%**，年径流总量控制率 **≥ 85%**。"
-        ),
-        "6": (
-            f"6.1 **保护紫线与遗产活化**：【应】严格保护历史文化建筑与工业遗产本体，执行“原真性修缮、最小干预”；\n"
-            f"6.2 **视廊管控**：【应】保留通往核心历史地标的 25m 宽视线通廊，通廊内禁止设置遮挡视线的广告牌与构筑物。"
-        ),
-        "7": (
-            f"7.1 **业态正面与负面清单**：【宜】重点引入非遗策展、新中式文创零售、青年创客沙龙与轻餐饮；【应】刚性保障首层 **≥ 30%（不少于 1500㎡）** 平价便民净菜市集与适老服务空间；\n"
-            f"7.2 **长效反哺机制**：【应】提取商业运营净收益的 **8%** 注入社区公共空间长效维护基金。"
-        ),
-        "8": (
-            f"8.1 **市政管网与消防**：【应】全面实施雨污分流改造与电力通信管线100%入地，保留 ≥4.0m 环形隐形消防车道；\n"
-            f"8.2 **全龄无障碍**：【应】实现公共空间、天桥连廊与公服入口 100% 无障碍坡道及适老扶手覆盖。"
-        ),
-        "9": (
-            f"9.1 **分期实施路径**：【应】按“近期（1–2年）启动【{tp_name}】触媒与滨水绿道、中期（3–5年）推进厂区文创与街巷织补、远期（5–10年）全域智慧治理”分期推进；\n"
-            f"9.2 **公众参与与听证监督**：【应】将三主体（规资部门/原住居民/开发主体）博弈共识协议作为土地出让与规划许可的法定附带条件。"
-        ),
-    }
-
-    compiled_parts = [f"# 《{city}{site_name}城市更新规划设计·法定城市设计导则》\n"]
-    for sec in GUIDELINE_SECTIONS:
-        cid = sec["id"]
-        saved_ch = load_stage_output("12", f"guideline_section_{cid}", "")
-        body = saved_ch if saved_ch else chapters_map.get(cid, "")
-        chapters_map[cid] = body
-        compiled_parts.append(f"## 第{cid}章 {sec['title']}\n\n{body}\n")
-
-    full_text = "\n".join(compiled_parts)
-    return chapters_map, full_text
-
-
 @router.get("/stage12/state")
 def get_stage12_state() -> dict[str, Any]:
-    """Return 9-chapter statutory guideline structure and current generated text."""
+    """Return 9-chapter statutory guideline structure and current generated text (no pre-baked offline text)."""
     tp = _resolve_target_plot()
-    demo = get_active_project_id() == DEFAULT_PROJECT_ID
-    chapters_map, default_full = _build_default_9_chapters(tp) if demo else ({}, "")
     saved_full = load_stage_output("12", SK.DESIGN_GUIDELINE, "")
-    full_text = saved_full if (isinstance(saved_full, str) and saved_full.strip()) else default_full
+    full_text = saved_full if isinstance(saved_full, str) else ""
 
     chapters_list = []
     for sec in GUIDELINE_SECTIONS:
@@ -714,7 +582,7 @@ def get_stage12_state() -> dict[str, Any]:
                 "title": f"第{cid}章 {sec['title']}",
                 "description": sec["description"],
                 "data_hint": sec["data_hint"],
-                "content": chapters_map.get(cid, "") if demo else load_stage_output("12", f"guideline_section_{cid}", ""),
+                "content": load_stage_output("12", f"guideline_section_{cid}", "") or "",
             }
         )
 
@@ -731,22 +599,14 @@ def get_stage12_state() -> dict[str, Any]:
 @router.post("/stage12/guideline/stream")
 def post_stage12_generate_stream(req: Stage12StreamRequest | None = None):
     """Stream SSE generation for full 9-chapter statutory guideline or specific chapter refinement."""
+    if not is_llm_configured():
+        raise HTTPException(status_code=400, detail=LLM_UNCONFIGURED_MESSAGE)
     body = req or Stage12StreamRequest()
     tp = _resolve_target_plot(
         target_plot_id=body.target_plot_id,
         target_plot_name=body.target_plot_name,
     )
-    demo = get_active_project_id() == DEFAULT_PROJECT_ID
-    if demo:
-        chapters_map, fallback_full = _build_default_9_chapters(tp)
-    else:
-        chapters_map = {
-            section["id"]: "待编制。请依据本工程资料核对适用的属地规定，并填写经确认的指标。"
-            for section in GUIDELINE_SECTIONS
-        }
-        fallback_full = "\n\n".join(
-            f"## 第{s['id']}章 {s['title']}\n\n{chapters_map[s['id']]}" for s in GUIDELINE_SECTIONS
-        )
+    valid_cids = {s["id"] for s in GUIDELINE_SECTIONS}
 
     from src.engines.rag_engine import retrieve_rag_context
 
@@ -755,10 +615,9 @@ def post_stage12_generate_stream(req: Stage12StreamRequest | None = None):
         f"- [{c[2]}]: {c[1]}" for c in rag_chunks if isinstance(c, (list, tuple)) and len(c) >= 3
     )
 
-    if body.chapter_id and body.chapter_id in chapters_map:
+    if body.chapter_id and body.chapter_id in valid_cids:
         cid = body.chapter_id
         sec_meta = next((s for s in GUIDELINE_SECTIONS if s["id"] == cid), GUIDELINE_SECTIONS[0])
-        fallback_target = f"## 第{cid}章 {sec_meta['title']}\n\n{chapters_map[cid]}"
         prompt = (
             f"请撰写《城市设计导则》第{cid}章【{sec_meta['title']}】，严格采用“应/宜/可”三级法定条文格式。\n"
             f"靶向地块：{tp.get('name')} (FAR≤{tp.get('far_max')}, 限高≤{tp.get('height_max')}m, 绿地率≥{tp.get('green_min')}%)\n"
@@ -768,7 +627,6 @@ def post_stage12_generate_stream(req: Stage12StreamRequest | None = None):
         from src.engines.spatial_data_injector import get_full_spatial_context
 
         cid = None
-        fallback_target = fallback_full
         prompt = build_guideline_prompt(
             diagnosis=str(load_stage_output("05", SK.DIAGNOSIS_REPORT, "") or ""),
             case_benchmark=str(load_stage_output("06", SK.CASE_BENCHMARK, "") or ""),
@@ -780,42 +638,47 @@ def post_stage12_generate_stream(req: Stage12StreamRequest | None = None):
 
     if body.custom_prompt:
         prompt += f"\n补充要求：{body.custom_prompt}"
-    if not demo:
+    if get_active_project_id() != DEFAULT_PROJECT_ID:
         prompt += "\n形成待复核的编制草稿。未核实的数值请写待核对，案例和异地资料只用于参考。"
 
     def _event_gen():
         yield _sse_event("start", {"chapter_id": cid or "all", "target_plot": tp.get("name")})
         accumulated = ""
+        error_msg = ""
         try:
             for chunk in call_llm_engine_stream(
                 prompt=prompt,
                 system_prompt="你是自然资源和规划局总规划师，正在编制严谨、规范的9章节法定城市设计导则。",
                 model=body.model,
             ):
-                accumulated += chunk
-                if not _is_llm_error_or_generic_demo(accumulated):
-                    yield _sse_event("chunk", {"chapter_id": cid or "all", "delta": chunk, "content": accumulated})
-        except Exception:
-            pass
+                piece = str(chunk or "")
+                if not accumulated and is_llm_error_text(piece):
+                    error_msg = piece.strip()
+                    break
+                accumulated += piece
+                if is_llm_error_text(accumulated):
+                    error_msg = accumulated.strip()
+                    break
+                yield _sse_event("chunk", {"chapter_id": cid or "all", "delta": piece, "content": accumulated})
+        except Exception as exc:
+            error_msg = str(exc) or "导则生成调用失败，请检查网络连接或账号配置。"
 
-        if _is_llm_error_or_generic_demo(accumulated):
-            accumulated = fallback_target
-            step = 140
-            built = ""
-            for i in range(0, len(accumulated), step):
-                piece = accumulated[i : i + step]
-                built += piece
-                yield _sse_event("chunk", {"chapter_id": cid or "all", "delta": piece, "content": built, "fallback": True})
+        if error_msg or is_llm_error_text(accumulated):
+            yield _sse_event(
+                "error",
+                {
+                    "chapter_id": cid or "all",
+                    "message": error_msg or "大模型未返回有效导则内容，请检查模型配置或余额后重试。",
+                },
+            )
+            return
 
         if cid:
             save_stage_output("12", f"guideline_section_{cid}", accumulated)
-            if demo:
-                _, updated_full = _build_default_9_chapters(tp)
-            else:
-                updated_full = "\n\n".join(
-                    text for s in GUIDELINE_SECTIONS
-                    if isinstance(text := load_stage_output("12", f"guideline_section_{s['id']}", ""), str) and text.strip()
-                )
+            updated_full = "\n\n".join(
+                text for s in GUIDELINE_SECTIONS
+                if isinstance(text := load_stage_output("12", f"guideline_section_{s['id']}", ""), str) and text.strip()
+            )
             save_stage_output("12", SK.DESIGN_GUIDELINE, updated_full)
         else:
             save_stage_output("12", SK.DESIGN_GUIDELINE, accumulated)
@@ -829,12 +692,12 @@ def post_stage12_generate_stream(req: Stage12StreamRequest | None = None):
 def post_stage12_export_docx(req: Stage12ExportDocxRequest | None = None) -> dict[str, Any]:
     """Export the 9-chapter statutory urban design guideline to a formatted `.docx` file under `output/deliverables/`."""
     body = req or Stage12ExportDocxRequest()
-    tp = _resolve_target_plot()
     city = get_site_city() or "长春市"
     site_name = get_site_name() or "伪满皇宫周边街区"
 
-    demo = get_active_project_id() == DEFAULT_PROJECT_ID
-    default_full = _build_default_9_chapters(tp)[1] if demo else ""
+    deliverables_dir, url_prefix = _delivery_folder()
+    out_path = _safe_deliverable_path(deliverables_dir, body.filename, ".docx", "statutory_guideline")
+
     saved_full = load_stage_output("12", SK.DESIGN_GUIDELINE, "")
     assembled_chapters = ""
     if isinstance(body.chapters, list) and body.chapters:
@@ -853,15 +716,11 @@ def post_stage12_export_docx(req: Stage12ExportDocxRequest | None = None) -> dic
         (body.content or "").strip()
         or assembled_chapters
         or (saved_full.strip() if isinstance(saved_full, str) else "")
-        or default_full
     )
     if not text_content:
-        raise HTTPException(422, "请先编制或填写当前工程的导则内容。")
-    default_title = "法定城市设计导则" if demo else "城市设计导则草稿（待复核）"
+        raise HTTPException(422, "请先生成或填写当前工程的导则内容后再导出 Word。")
+    default_title = "法定城市设计导则" if get_active_project_id() == DEFAULT_PROJECT_ID else "城市设计导则草稿（待复核）"
     doc_title = body.title or f"{city}{site_name}更新规划设计·{default_title}"
-
-    deliverables_dir, url_prefix = _delivery_folder()
-    out_path = _safe_deliverable_path(deliverables_dir, body.filename, ".docx", "statutory_guideline")
 
     buf = generate_official_word_doc(title=doc_title, text_content=text_content)
     out_path.write_bytes(buf.getvalue())
@@ -1411,7 +1270,9 @@ def get_stage16_skills() -> dict[str, Any]:
 
 @router.post("/stage16/hearing/stream")
 def post_stage16_hearing_stream(req: Stage16HearingRequest | None = None):
-    """Run site-adaptive multi-party hearing simulation SSE stream grounded in RAG regulations and target plot metrics."""
+    """Run live LLM multi-party hearing simulation SSE stream grounded in RAG regulations (no offline fallback)."""
+    if not is_llm_configured():
+        raise HTTPException(status_code=400, detail=LLM_UNCONFIGURED_MESSAGE)
     body = req or Stage16HearingRequest()
     site_name = get_site_name() or "伪满皇宫周边街区"
     city_name = get_site_city() or "长春市"
@@ -1433,8 +1294,51 @@ def post_stage16_hearing_stream(req: Stage16HearingRequest | None = None):
         for c in rag_chunks
         if isinstance(c, (list, tuple)) and len(c) >= 3
     ]
+    rag_text = "\n".join(f"- {c['source']}: {c['clause']}" for c in rag_citations) or "适用国家及属地城市更新规划技术规范。"
 
-    sim_data = _build_fallback_simulation_data(scen_key, site_name, city_name)
+    hearing_prompt = (
+        f"请就以下城市更新听证会冲突议题，生成三方（居民代表、开发运营商、注册规划师）的真实发言与综合裁决，严格只输出合法 JSON 对象：\n"
+        f"城市与片区：{city_name}{site_name}（靶向地块：{tp.get('name')}）\n"
+        f"冲突议题：{scen_key}\n详情：{scen_desc}\n"
+        f"参考法规条文：\n{rag_text}\n\n"
+        f'JSON 结构要求：{{"dialogue":[{{"role":"居民代表","text":"...","satisfaction":72}},{{"role":"开发运营商","text":"...","satisfaction":78}},{{"role":"注册规划师","text":"...","satisfaction":85}}],"reasoning":"..."}}'
+    )
+
+    def _parse_hearing_json(raw: str) -> dict[str, Any] | None:
+        cleaned = (raw or "").strip()
+        if cleaned.startswith("```"):
+            cleaned = re.sub(r"^```[a-zA-Z]*\s*", "", cleaned)
+            cleaned = re.sub(r"\s*```$", "", cleaned)
+        match = re.search(r"\{[\s\S]*\}", cleaned)
+        candidate = match.group(0) if match else cleaned
+        try:
+            parsed = json.loads(candidate)
+        except Exception:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        dialogue = parsed.get("dialogue")
+        if not isinstance(dialogue, list) or not dialogue:
+            return None
+        norm_dialogue = []
+        for item in dialogue:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "").strip()
+            text = str(item.get("text") or "").strip()
+            if not role or not text:
+                continue
+            try:
+                sat = max(0.0, min(100.0, float(item.get("satisfaction", 75))))
+            except Exception:
+                sat = 75.0
+            norm_dialogue.append({"role": role, "text": text, "satisfaction": sat})
+        if not norm_dialogue:
+            return None
+        return {
+            "dialogue": norm_dialogue,
+            "reasoning": str(parsed.get("reasoning") or "三方已在法定控规底线与公共利益平衡框架下完成听证论证。").strip(),
+        }
 
     def _event_gen():
         yield _sse_event(
@@ -1446,6 +1350,37 @@ def post_stage16_hearing_stream(req: Stage16HearingRequest | None = None):
                 "rag_citations": rag_citations,
             },
         )
+        try:
+            raw_resp = call_llm_engine(
+                prompt=hearing_prompt,
+                system_prompt="你是城市更新公众听证会主持人兼多主体推演专家。必须严格输出合法 JSON。",
+                model=body.model,
+            )
+        except Exception as exc:
+            yield _sse_event("error", {"scenario_key": scen_key, "message": f"听证会大模型推演失败：{exc}"})
+            return
+
+        if is_llm_error_text(raw_resp):
+            yield _sse_event(
+                "error",
+                {
+                    "scenario_key": scen_key,
+                    "message": str(raw_resp or "").strip() or "大模型未返回有效听证内容，请检查模型配置或余额。",
+                },
+            )
+            return
+
+        sim_data = _parse_hearing_json(raw_resp)
+        if not sim_data:
+            yield _sse_event(
+                "error",
+                {
+                    "scenario_key": scen_key,
+                    "message": "大模型返回的听证 JSON 格式无法解析，请重试或切换更高档位文本模型。",
+                },
+            )
+            return
+
         for idx, item in enumerate(sim_data["dialogue"]):
             yield _sse_event(
                 "speaker_statement",

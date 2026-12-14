@@ -224,14 +224,11 @@ def _is_student_file_allowed(rel_posix: str) -> bool:
         return False
 
     if rel_posix.startswith("data/projects/"):
-        allowed_demo = (
-            rel_posix == "data/projects/changchun_default/demo_outputs.json"
-            or (
-                rel_posix.startswith("data/projects/changchun_default/cache_geoparquet/")
-                and rel_posix.endswith(".parquet")
-            )
+        allowed_cache = (
+            rel_posix.startswith("data/projects/changchun_default/cache_geoparquet/")
+            and rel_posix.endswith(".parquet")
         )
-        if not allowed_demo:
+        if not allowed_cache:
             return False
 
     lower = rel_posix.lower()

@@ -594,7 +594,6 @@ def test_urban_draw_keyless_4_tier_text_engine_and_host_isolation(
             assert llm_engine._resolve_api_model("https://draw.239020.xyz/v1/chat/completions", tier_id) == tier_id
 
         # 4. Non-streaming + streaming calls send Bearer ud_dev_ + Idempotency-Key and surface 402 clearly
-        monkeypatch.setattr(llm_engine, "_should_use_demo_shortcut", lambda: False)
         monkeypatch.setattr(llm_engine, "_augment_with_rag", lambda prompt, sys_p: sys_p)
 
         captured_reqs: list[dict[str, Any]] = []

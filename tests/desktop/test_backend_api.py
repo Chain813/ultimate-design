@@ -88,7 +88,7 @@ def test_01_system_health_engines_and_projects(client: TestClient, rag_baseline_
 
     assert h_data["version"] == __version__
     assert isinstance(h_data.get("llm_configured"), bool)
-    assert h_data.get("mode") in ("online", "demo")
+    assert h_data.get("mode") in ("online", "unconfigured")
     assert h_data["rag_protected"] is True
 
     # 2. /api/v1/system/engines
@@ -203,7 +203,27 @@ def test_03_diagnosis_fused_plots_mpi_syntax_mvt_binary_and_datav(client: TestCl
     assert "hud" in dv_data or "status" in dv_data
 
 
-def test_04_strategy_stage06_stage07_negotiate_sse_and_stage08_sandbox(client: TestClient) -> None:
+def test_04_strategy_stage06_stage07_negotiate_sse_and_stage08_sandbox(client: TestClient, monkeypatch) -> None:
+    from desktop.backend.routers import strategy_plan
+
+    # 0. When LLM is unconfigured, SSE endpoints honestly return 400 (zero offline fallback)
+    monkeypatch.setattr(strategy_plan, "is_llm_configured", lambda: False)
+    assert client.post("/api/v1/strategy/stage06/generate/stream", json={"section": "design_concept"}).status_code == 400
+    assert client.post("/api/v1/strategy/stage07/negotiate/stream", json={"rounds": 1}).status_code == 400
+
+    # Mock live LLM for happy-path API contract verification
+    monkeypatch.setattr(strategy_plan, "is_llm_configured", lambda: True)
+    monkeypatch.setattr(
+        strategy_plan,
+        "call_llm_engine_stream",
+        lambda **kwargs: iter(["# 总体规划定位\n", "聚焦长春水产大市场微更新，严控 FAR≤1.4 与历史视廊限高。"]),
+    )
+    monkeypatch.setattr(
+        strategy_plan,
+        "call_llm_engine",
+        lambda **kwargs: "【思考过程】核查控规红线与民生诉求。\n【正式回复】长春水产大市场应严守 FAR≤1.4、限高≤18m 与 25% 绿地率底线。",
+    )
+
     # 1. Stage 06 state & SSE generate stream
     r_s06 = client.get("/api/v1/strategy/stage06/state")
     assert r_s06.status_code == 200
@@ -270,7 +290,12 @@ def test_04_strategy_stage06_stage07_negotiate_sse_and_stage08_sandbox(client: T
     assert len(sb_data["echarts_pie"]) == 6
 
 
-def test_05_aigc_stage10_and_stage15(client: TestClient) -> None:
+def test_05_aigc_stage10_and_stage15(client: TestClient, monkeypatch) -> None:
+    import time
+    from PIL import Image
+    from desktop.backend.routers import detail_aigc
+    from src.engines.gemini_image_engine import GeminiImageResult
+
     # 1. /api/v1/aigc/stage10/profile
     r_p10 = client.get("/api/v1/aigc/stage10/profile")
     assert r_p10.status_code == 200
@@ -310,7 +335,6 @@ def test_05_aigc_stage10_and_stage15(client: TestClient) -> None:
     assert "masterpiece" in pol_data["prompt_en"].lower()
     assert len(pol_data["negative_prompt"]) > 20
 
-
     # 4. /api/v1/aigc/stage15/depth-preview & /render
     r_dp = client.post(
         "/api/v1/aigc/stage15/depth-preview",
@@ -319,16 +343,76 @@ def test_05_aigc_stage10_and_stage15(client: TestClient) -> None:
     assert r_dp.status_code == 200
     assert Path(r_dp.json()["file_path"]).exists()
 
+    # Unconfigured provider rejects honestly with HTTP 400 (no fake offline fallback)
+    monkeypatch.setattr(detail_aigc, "is_gemini_image_configured", lambda: False)
+    monkeypatch.setattr(detail_aigc, "_check_sd_webui_status", lambda: {"online": False, "url": "http://127.0.0.1:7860", "models": [], "mode": "offline"})
+    r_unconf = client.post(
+        "/api/v1/aigc/stage15/render",
+        json={"prompt": pol_data["prompt_en"], "strategy_style": "工业遗产文创园", "width": 512, "height": 384},
+    )
+    assert r_unconf.status_code == 400
+
+    # Mock live Gemini image engine for happy-path render verification
+    monkeypatch.setattr(detail_aigc, "is_gemini_image_configured", lambda: True)
+    monkeypatch.setattr(
+        "src.engines.gemini_image_engine.GeminiImageEngine.generate",
+        lambda self, prompt, **kwargs: GeminiImageResult(
+            image=Image.new("RGB", (128, 96), (100, 130, 160)),
+            model=self.model,
+            interaction_id="inter_api_smoke_1",
+            generation_mode=kwargs.get("generation_mode", "gis_guided"),
+            aspect_ratio=kwargs.get("aspect_ratio", "16:9"),
+            image_size=kwargs.get("image_size", "1K"),
+        ),
+    )
+
     r_ren = client.post(
         "/api/v1/aigc/stage15/render",
         json={"prompt": pol_data["prompt_en"], "strategy_style": "工业遗产文创园", "width": 512, "height": 384},
     )
     assert r_ren.status_code == 200
     assert "job_id" in r_ren.json()
+    job_id = r_ren.json()["job_id"]
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        j = detail_aigc.get_job_manager().get_job(job_id)
+        if j and j.get("status") in ("succeeded", "failed"):
+            break
+        time.sleep(0.05)
     assert Path(r_ren.json()["output_path"]).exists()
 
 
 def test_06_delivery_stage11_stage12_stage13_and_stage16(client: TestClient, monkeypatch) -> None:
+    from desktop.backend.routers import delivery_skills
+
+    # Unconfigured Stage 09 & Stage 16 streams reject honestly with HTTP 400
+    monkeypatch.setattr(delivery_skills, "is_llm_configured", lambda: False)
+    assert client.post("/api/v1/delivery/stage09/generate/stream", json={"section": "traffic_system"}).status_code == 400
+    assert client.post("/api/v1/delivery/stage16/hearing/stream", json={}).status_code == 400
+
+    # Mock live LLM for happy-path Stage 09 & Stage 16 verification
+    monkeypatch.setattr(delivery_skills, "is_llm_configured", lambda: True)
+    monkeypatch.setattr(
+        delivery_skills,
+        "call_llm_engine_stream",
+        lambda **kwargs: iter(["# 道路交通专项规划\n", "优化慢行微循环，人行道净宽不小于 3.5m。"]),
+    )
+    monkeypatch.setattr(
+        delivery_skills,
+        "call_llm_engine",
+        lambda **kwargs: json.dumps(
+            {
+                "dialogue": [
+                    {"role": "居民代表", "text": "应严守历史视廊限高与社区日照要求。", "satisfaction": 72},
+                    {"role": "开发运营商", "text": "同意退台并利用地下空间平衡资金。", "satisfaction": 78},
+                    {"role": "注册规划师", "text": "锁定阶梯限高与公共绿地配建红线。", "satisfaction": 86},
+                ],
+                "reasoning": "三方在法定控规与民生保障框架下达成共识。",
+            },
+            ensure_ascii=False,
+        ),
+    )
+
     # 0. Stage 09 state & SSE stream
     r_s09 = client.get("/api/v1/delivery/stage09/state")
     assert r_s09.status_code == 200
@@ -354,7 +438,10 @@ def test_06_delivery_stage11_stage12_stage13_and_stage16(client: TestClient, mon
 
     r_docx = client.post(
         "/api/v1/delivery/stage12/export-docx",
-        json={"filename": "pytest_statutory_guideline.docx"},
+        json={
+            "filename": "pytest_statutory_guideline.docx",
+            "content": "## 第一章 总则\n本导则控制容积率不超过 1.4，建筑限高 9-18m，绿地率不少于 25%。",
+        },
     )
     assert r_docx.status_code == 200
     docx_data = r_docx.json()
@@ -428,8 +515,27 @@ def test_06_delivery_stage11_stage12_stage13_and_stage16(client: TestClient, mon
     assert any((e.get("type") or e.get("event")) == "hearing_verdict" for e in hear_events)
 
 
-def test_07_copilot_chat_stream_and_rag_integrity(client: TestClient, rag_baseline_state: dict) -> None:
-    # 1. /api/v1/copilot/chat/stream (SSE)
+def test_07_copilot_chat_stream_and_rag_integrity(client: TestClient, rag_baseline_state: dict, monkeypatch) -> None:
+    from desktop.backend.routers import copilot
+
+    # 0. Unconfigured Copilot rejects honestly with HTTP 400 (no fake offline reply)
+    monkeypatch.setattr(copilot, "is_llm_configured", lambda: False)
+    r_unconf = client.post(
+        "/api/v1/copilot/chat/stream",
+        json={"message": "测试未配置模型"},
+    )
+    assert r_unconf.status_code == 400
+
+    # 1. /api/v1/copilot/chat/stream (SSE with mocked live LLM)
+    monkeypatch.setattr(copilot, "is_llm_configured", lambda: True)
+    monkeypatch.setattr(
+        copilot,
+        "call_llm_engine_stream",
+        lambda **kwargs: iter([
+            "结合当前项目与混合 RAG 法规检索结果：",
+            "长春水产大市场更新地块控制容积率 FAR≤1.4，建筑限高 9-18m，绿地率≥25%。",
+        ]),
+    )
     r_chat = client.post(
         "/api/v1/copilot/chat/stream",
         json={

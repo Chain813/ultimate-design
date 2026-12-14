@@ -14,13 +14,19 @@ import re
 import time
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from src.config.site import get_landmarks, get_site_city, get_site_config, get_site_name
 from src.engines.context_adaptive_engine import generate_adaptive_personas, infer_plot_diagnostics
-from src.engines.llm_engine import call_llm_engine, call_llm_engine_stream
+from src.engines.llm_engine import (
+    LLM_UNCONFIGURED_MESSAGE,
+    call_llm_engine,
+    call_llm_engine_stream,
+    is_llm_configured,
+    is_llm_error_text,
+)
 from src.workflow.approval_state import ApprovalStatus, save_approval_record
 from src.workflow.design_context import build_design_context, synthesize_design_brief
 from src.workflow.stage_data_bus import load_stage_output, save_stage_output
@@ -97,25 +103,6 @@ def _resolve_target_plot() -> dict[str, Any]:
     return tp
 
 
-def _is_llm_error_or_generic_demo(text: str) -> bool:
-    """Detect if LLM output is an offline error message or generic 2-line demo stub."""
-    if not text or not isinstance(text, str):
-        return True
-    s = text.strip()
-    error_markers = (
-        "错误：未配置 DEEPSEEK_API_KEY",
-        "DeepSeek 报错:",
-        "无法连接到 DeepSeek API",
-        "LLM 引擎异常:",
-        "DeepSeek API 请求超时",
-    )
-    if any(s.startswith(m) or m in s[:160] for m in error_markers):
-        return True
-    if "建议采取渐进式更新策略，优先改善基础设施和公共空间" in s and len(s) < 220:
-        return True
-    return False
-
-
 def _parse_markdown_matrix(md_text: str) -> list[dict[str, str]]:
     """Parse a Markdown table into structured strategy matrix rows."""
     if not md_text or not isinstance(md_text, str):
@@ -154,71 +141,6 @@ def _rows_to_markdown_matrix(rows: list[dict[str, Any]]) -> str:
         syn = r.get("协同度") or r.get("synergy") or "92%"
         out.append(f"| {d} | {m} | {p} | {loc} | {f} | {syn} |")
     return "\n".join(out)
-
-
-def _build_stage06_fallback(section: str, target_plot: dict[str, Any], diag_report: str) -> str:
-    """Rich site-adaptive fallback for Stage 06 sections when LLM is offline/401."""
-    site_cfg = get_site_config() or {}
-    city = get_site_city() or site_cfg.get("city", "长春市") or "长春市"
-    site_name = get_site_name() or site_cfg.get("name", "伪满皇宫周边街区") or "伪满皇宫周边街区"
-    area_ha = site_cfg.get("area_ha", 160)
-    tp_name = target_plot.get("name", "重点更新单元")
-    tp_mpi = target_plot.get("mpi", 88.5)
-    far_max = target_plot.get("far_max", 1.4)
-    height_max = target_plot.get("height_max", 18.0)
-    green_min = target_plot.get("green_min", 25.0)
-    issues_str = "、".join(target_plot.get("issues", ["存量空间低效", "慢行割裂", "绿地不足"]))
-
-    if section == "case_benchmark":
-        return (
-            f"# {city}{site_name}更新规划·国内外标杆案例对标分析\n\n"
-            f"## 一、 对标案例一：广州永庆坊历史街区微改造（“绣花功夫”渐进式更新）\n"
-            f"- **核心经验**：摒弃大拆大建，采用“政府主导、企业承办、居民参与”的 BOT 共同缔造模式，在保留骑楼街巷肌理前提下植入非遗工坊与青年文创。\n"
-            f"- **对标场地痛点**：回应【{tp_name}】（MPI={tp_mpi}）面临的“{issues_str}”难题。\n"
-            f"- **本地化迁移建议**：在严守限高≤{height_max}m、容积率≤{far_max}法定红线基础上，对现状保留建筑实施分类修缮与首层商业界面活化。\n\n"
-            f"## 二、 对标案例二：北京白塔寺历史风貌区“共生院”与视廊织补\n"
-            f"- **核心经验**：严格管控核心文保地标周边的第五立面与视线通廊，利用腾退院落嵌入社区客厅、适老服务驿站与口袋绿地。\n"
-            f"- **对标场地痛点**：针对片区天际线杂乱、历史风貌界面割裂及老龄社区公共空间短缺。\n"
-            f"- **本地化迁移建议**：打通【{tp_name}】至核心风貌地标的景观视廊，保证绿地率提升至 ≥{green_min}%，实现300米见绿。\n\n"
-            f"## 三、 对标案例三：上海杨浦滨江工业遗存转型（大跨度厂房空间再生）\n"
-            f"- **核心经验**：保留工业桁架与历史红砖肌理，将封闭生产岸线转化为全天候市民漫步生态绿廊与复合文旅客厅。\n"
-            f"- **本地化迁移建议**：保留【{tp_name}】大跨度空间骨架，置换为新中式文旅客厅、社区便民市集与数字创客中心。\n\n"
-            f"## 四、 核心设计原则提炼\n"
-            f"1. **保护优先、视廊严控**：核心区限高≤{target_plot.get('core_height_max', 9.0)}m，一般区≤{height_max}m；\n"
-            f"2. **针灸触媒、功能复合**：以【{tp_name}】为先导触媒，带动全域 {area_ha} 公顷街区有机更新；\n"
-            f"3. **生态韧性、民生反哺**：以商业运营溢价反哺社区养老、口袋公园与慢行微循环。"
-        )
-    if section == "design_concept":
-        return (
-            f"# 数字孪生·古今共振——AI赋能下的{city}{site_name}全域设计目标策划\n\n"
-            f"## 一、 总体设计愿景\n"
-            f"以历史文脉保护与现代城市活力共振为核心，聚焦靶向更新地块【{tp_name}】（MPI={tp_mpi}），"
-            f"通过“织补风貌肌理、活化存量工业/商业空间、贯通蓝绿慢行廊道、健全15分钟全龄社区”，打造兼具文化张力与民生温度的城市更新示范标杆。\n\n"
-            f"## 二、 分层量化目标体系\n"
-            f"1. **空间形态与风貌缝合目标**：回应“{issues_str}”，严守容积率≤{far_max}、建筑密度≤{target_plot.get('density_max', 35.0)}%、建筑限高≤{height_max}m，街墙连续率≥75%。\n"
-            f"2. **生态绿网与微气候提质目标**：将片区绿地率提升至 ≥{green_min}%，重点街道绿视率（GVI）由现状短板提升至 25% 以上，新增6处社区口袋公园。\n"
-            f"3. **慢行网络与TOD缝合目标**：构建“小街区、密路网”人车分流漫游体系，打通断头支路与跨铁/滨水慢行阻隔，步行5分钟公园覆盖率≥85%。\n"
-            f"4. **产业造血与民生共享目标**：在【{tp_name}】导入“文旅商业+非遗展陈+便民生鲜+青年创客”复合业态，混合用地比例≥30%。"
-        )
-    if section == "design_basis":
-        return (
-            f"本研究设计依据涵盖三个法定与学术层级：\n"
-            f"1. **上位规划依据**：依据《{city}国土空间总体规划（2021-2035年）》《{city}城市更新专项规划》及属地控制性详细规划，落实片区功能结构与刚性控规红线（FAR≤{far_max}，限高≤{height_max}m）。\n"
-            f"2. **政策法规依据**：严格遵循《中华人民共和国城乡规划法》《关于在城乡建设中加强历史文化保护传承的意见》《城市居住区规划设计标准（GB50180-2018）》及《完整居住社区建设标准》。\n"
-            f"3. **实证诊断与案例依据**：基于前期多源空间数据融合诊断（锁定【{tp_name}】MPI={tp_mpi}）及广州永庆坊、北京白塔寺、上海杨浦滨江等存量更新标杆经验。"
-        )
-    if section == "design_principles":
-        return (
-            f"1. **底线管控与文脉保护优先原则**：严格遵守历史风貌保护紫线与分级高度控制（核心区≤{target_plot.get('core_height_max', 9.0)}m、一般区≤{height_max}m），守护历史视廊与工业遗产肌理。\n"
-            f"2. **针灸微更新与渐进式织补原则**：避免大拆大建，以靶向地块【{tp_name}】为空间触媒，采用“留、改、拆”分类施策激活存量资产。\n"
-            f"3. **多主体共治与政经良性循环原则**：统筹政府规资部门、原住居民与更新开发商三方诉求，以商业与文创运营收益反哺公共空间与适老配套。\n"
-            f"4. **绿色低碳与全季宜居原则**：结合海绵城市与微气候设计，大幅提升街道绿视率（GVI≥25%）与慢行舒适度。"
-        )
-    return (
-        f"1. **总体功能定位**：集历史人文体验、工业遗注文创孵化、滨水生态休闲与全龄友好生活于一体的“复合型城市文旅客厅与有机更新示范区”。\n"
-        f"2. **空间形象定位**：“古今共振·蓝绿交织·烟火新章”——保留在地历史建筑与大跨度工业肌理，塑造疏密有致、视廊通透的现代街区风貌。\n"
-        f"3. **靶向节点定位**：将【{tp_name}】定位为片区一级更新触媒核心，承担门户集散、文商旅融合造血与社区公共服务枢纽功能。"
-    )
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -308,13 +230,14 @@ def get_stage06_state() -> dict[str, Any]:
 
 
 def _stream_stage06_section(req: Stage06StreamRequest):
+    if not is_llm_configured():
+        raise HTTPException(status_code=400, detail=LLM_UNCONFIGURED_MESSAGE)
     section = (req.section or "design_concept").strip().lower()
     target_plot = _resolve_target_plot()
     diag_report = str(load_stage_output("05", SK.DIAGNOSIS_REPORT, "") or load_stage_output("04", SK.DIAGNOSIS_REPORT, "") or "")
     from src.engines.spatial_data_injector import get_full_spatial_context
 
     spatial_ctx = get_full_spatial_context()[:3000]
-    fallback_text = _build_stage06_fallback(section, target_plot, diag_report)
 
     section_key_map = {
         "case_benchmark": ("06", SK.CASE_BENCHMARK),
@@ -337,27 +260,35 @@ def _stream_stage06_section(req: Stage06StreamRequest):
     def _event_gen():
         yield _sse_event("start", {"section": section, "target_plot": target_plot.get("name")})
         accumulated = ""
+        error_msg = ""
         try:
             for chunk in call_llm_engine_stream(
                 prompt=prompt,
                 system_prompt="你是资深城市更新总规划师，输出详实、有数据支撑的规划分析文本。",
                 model=req.model,
             ):
-                accumulated += chunk
-                if not _is_llm_error_or_generic_demo(accumulated):
-                    yield _sse_event("chunk", {"section": section, "delta": chunk, "content": accumulated})
+                piece = str(chunk or "")
+                if not accumulated and is_llm_error_text(piece):
+                    error_msg = piece.strip()
+                    break
+                accumulated += piece
+                if is_llm_error_text(accumulated):
+                    error_msg = accumulated.strip()
+                    break
+                yield _sse_event("chunk", {"section": section, "delta": piece, "content": accumulated})
         except Exception as exc:
-            logger.warning("Stage 06 stream fallback triggered: %s", exc)
+            logger.warning("Stage 06 stream error: %s", exc)
+            error_msg = str(exc) or "目标定位大模型推演失败，请检查网络连接或账号配置。"
 
-        if _is_llm_error_or_generic_demo(accumulated):
-            accumulated = fallback_text
-            # Stream fallback in smooth chunks
-            step = 120
-            built = ""
-            for i in range(0, len(accumulated), step):
-                piece = accumulated[i : i + step]
-                built += piece
-                yield _sse_event("chunk", {"section": section, "delta": piece, "content": built, "fallback": True})
+        if error_msg or is_llm_error_text(accumulated):
+            yield _sse_event(
+                "error",
+                {
+                    "section": section,
+                    "message": error_msg or "大模型未返回有效规划内容，请检查模型配置或账户余额后重试。",
+                },
+            )
+            return
 
         save_stage_output(stage_code, sk_key, accumulated)
         if stage_code == "07":
@@ -482,96 +413,11 @@ def _retrieve_role_rag_citations(query: str, top_k: int = 2) -> list[dict[str, A
     return citations
 
 
-def _build_role_round_fallback(
-    role_key: str,
-    round_idx: int,
-    target_plot: dict[str, Any],
-    citations: list[dict[str, Any]],
-) -> tuple[str, str]:
-    """Generate authentic, progressive (Thinking, Formal Speech) grounded in target plot & live RAG citations."""
-    tp_name = target_plot.get("name", "长春水产大市场")
-    far_max = target_plot.get("far_max", 1.4)
-    height_max = target_plot.get("height_max", 18.0)
-    core_h = target_plot.get("core_height_max", 9.0)
-    green_min = target_plot.get("green_min", 25.0)
-    density_max = target_plot.get("density_max", 35.0)
-    area_ha = target_plot.get("area_ha", 3.2)
-    cite_source = citations[0]["source"] if citations else "《城市更新行动指导意见》"
-    cite_clause = citations[0]["clause"][:75] if citations else "严格保护历史风貌并补齐社区公共服务短板"
-
-    if role_key == "gov":
-        if round_idx == 0:
-            return (
-                f"核查【{tp_name}】（{area_ha}ha）法定控规红线与{cite_source}要求，明确底线不可突破。",
-                f"依据**{cite_source}**（“{cite_clause}”），【{tp_name}】更新必须严守三条刚性红线："
-                f"① 综合容积率严格控制在 **FAR ≤ {far_max}**，建筑密度 **≤ {density_max}%**；"
-                f"② 邻近历史风貌核心区一线限高 **≤ {core_h}m**，一般更新区限高 **≤ {height_max}m**，保留大跨度工业桁架与历史视廊；"
-                f"③ 绿地率必须由现状短板提升至 **≥ {green_min}%**，兑现滨水及街角公共开放空间。",
-            )
-        if round_idx == 1:
-            return (
-                "针对开发商提出的容积率上浮诉求与居民的零干扰诉求，运用规划激励与空间转移政策进行裁决。",
-                f"针对开发商反映的存量加固成本压力，规资部门明确：**历史视廊限高 {core_h}–{height_max}m 与紫线红线绝不放宽**；"
-                f"但可依据**{cite_source}**启动“公益配建奖励与地下空间复合利用”机制——允许开发商开发地下一层智慧车库与下沉商业（不计入地上FAR），"
-                f"前提是必须无偿移交不少于 **25% 的开敞绿地**与 **1500㎡ 社区适老及生鲜便民中心**。",
-            )
-        return (
-            "锁定三方利益折中契约，形成可纳入 Stage 12 法定导则的刚性管控指标。",
-            f"规资部门最终裁定并形成法定共识方案：【{tp_name}】规划容积率锁定为 **{max(1.0, round(far_max - 0.05, 2))}（≤{far_max}）**，"
-            f"建筑密度 **{min(32.0, density_max)}%**，绿地率 **{max(28.5, green_min)}%**；"
-            f"采取“留改拆并举（保留工业桁架+局部织补坡顶文创盒）”，以政策专项债支持管网与慢行绿道先行落地。",
-        )
-
-    if role_key == "resident":
-        if round_idx == 0:
-            return (
-                f"从原住居民日常买菜、日照采光、老年人无障碍活动角度审视【{tp_name}】改造方案。",
-                f"我们老街坊支持【{tp_name}】改造，但坚决反对大拆大建搞成高消费封闭商业区！"
-                f"结合**{cite_source}**关于完整社区与民生保障的规定，我们提出三点核心诉求："
-                f"① 绝不能建高楼挡住北侧住宅采光，限高必须压在 **{height_max}m** 以内；"
-                f"② 保留并升级原有的**平价便民净菜市集**与社区食堂；"
-                f"③ 拆除封闭围墙，把绿地率提高到 **{green_min}%** 以上，配建适老健身口袋公园和日照充足的长椅休憩区。",
-            )
-        if round_idx == 1:
-            return (
-                "反驳开发商首层全商业化提案，要求锁定平价便民服务面积比例与施工期扰民控制。",
-                f"开发商如果把首层全部改成高溢价网红餐饮，不仅油烟噪音扰民，老百姓买菜看病去哪？"
-                f"我们要求在规划协议中写明：**首层至少保留 30% 面积用于平价生鲜市集、社区卫生站与老年日间照料中心**，"
-                f"且夜间商业外摆必须在 22:00 前面向居住区一侧实施静音管控，实现人车分流！",
-            )
-        return (
-            "对政府提出的地下停车下沉、地面返还口袋公园与保留净菜市集的折中方案表示认可。",
-            f"同意第三轮折中方案！只要把车辆引入地下车库、地面留出 **{max(28.5, green_min)}% 连续慢行绿廊和口袋公园**，"
-            f"并在【{tp_name}】一层东翼固定配建 **1500㎡ 智慧便民净菜超市与适老活动驿站**，我们居民代表全力支持项目动工！",
-        )
-
-    # role_key == "dev"
-    if round_idx == 0:
-        return (
-            f"测算【{tp_name}】存量结构加固、违建腾退与公服配建的资金现金流平衡模型。",
-            f"从城市更新开发运营主体角度，【{tp_name}】（{area_ha}ha）保留大跨度工业桁架加固与管网改造前期投入超 2.4 亿元。"
-            f"若地上容积率受限于 **{far_max}**、限高 **{height_max}m**，纯靠传统租金静态回收期将超过 14 年。"
-            f"依据**{cite_source}**市场化更新激励条款，我方诉求：赋予 **35% 商业/文创混合用地（B1/B4）比例**，"
-            f"允许植入新中式文旅客厅、主理人策展工坊与全季夜经济消费场景以提升坪效。",
-        )
-    if round_idx == 1:
-        return (
-            "回应居民民生诉求与规资部门红线约束，提出“地下空间换地上绿地、商业溢价反哺公服”的交易条件。",
-            f"我方尊重规资部门 **FAR ≤ {far_max}** 与限高 **{height_max}m** 的法定红线，也愿意兑现居民急需的 **1500㎡ 净菜市集与口袋公园**；"
-            f"作为利益平衡交换，申请政府批准：① 开发利用地下一层约 8,000㎡ 建设共享智慧停车场与冷链配套（不计入地上容积率）；"
-            f"② 给予市政绿道基础设施专项债配套，并减免城市基础设施配套费，将投资回收期压缩至 **8.5 年**。",
-        )
-    return (
-        "达成“政策赋能+地下扩容+文商旅复合+公服反哺”的三方共赢财务与空间闭环。",
-        f"开发商确认达成共识！按地上 **FAR {max(1.0, round(far_max - 0.05, 2))}**、建筑密度 **{min(32.0, density_max)}%** 执行，"
-        f"保留大跨度工业桁架打造“首层文创市集+便民净菜、二层青年创客工坊、外部 28.5% 滨水漫步绿轴”，"
-        f"每年提取运营净收益的 **8%** 注入社区公共空间长效维护基金，实现政-企-民良性循环！",
-    )
-
-
 @router.post("/stage07/negotiate/stream")
 def post_stage07_negotiate_stream(req: Stage07NegotiateRequest):
     """Stream 3-party multi-round urban renewal negotiation with live Hybrid RAG citations & 5D consensus radar."""
+    if not is_llm_configured():
+        raise HTTPException(status_code=400, detail=LLM_UNCONFIGURED_MESSAGE)
     target_plot = _resolve_target_plot()
     site_cfg = get_site_config() or {}
     site_city = get_site_city() or site_cfg.get("city", "长春市") or "长春市"
@@ -677,11 +523,9 @@ def post_stage07_negotiate_stream(req: Stage07NegotiateRequest):
                 citations = _retrieve_role_rag_citations(q_str, top_k=2)
                 all_citations_count += len(citations)
 
-                # Try LLM or intelligent site+RAG-grounded fallback
-                fb_thinking, fb_speech = _build_role_round_fallback(r_key, r_idx, target_plot, citations)
-                thinking_text = fb_thinking
-                speech_text = fb_speech
-
+                # Live LLM call (no offline scripted fallback)
+                thinking_text = ""
+                speech_text = ""
                 try:
                     cite_context = "\n".join(f"- {c['source']}: {c['clause']}" for c in citations)
                     llm_prompt = (
@@ -695,15 +539,34 @@ def post_stage07_negotiate_stream(req: Stage07NegotiateRequest):
                         system_prompt=f"你是{role_cfg['display_name']}，正在参加城市更新多主体博弈听证会。",
                         model=req.model,
                     )
-                    if not _is_llm_error_or_generic_demo(raw_resp) and tp_name in raw_resp:
-                        if "【正式回复】" in raw_resp:
-                            parts = raw_resp.split("【正式回复】", 1)
-                            thinking_text = parts[0].replace("【思考过程】", "").strip() or fb_thinking
-                            speech_text = parts[1].strip() or fb_speech
-                        else:
-                            speech_text = raw_resp.strip()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    yield _sse_event(
+                        "error",
+                        {
+                            "round": r_num,
+                            "role": role_cfg["role"],
+                            "message": f"多主体博弈调用失败：{exc}",
+                        },
+                    )
+                    return
+
+                if is_llm_error_text(raw_resp):
+                    yield _sse_event(
+                        "error",
+                        {
+                            "round": r_num,
+                            "role": role_cfg["role"],
+                            "message": str(raw_resp or "").strip() or "大模型未返回有效博弈发言，请检查配置或余额。",
+                        },
+                    )
+                    return
+
+                if "【正式回复】" in raw_resp:
+                    parts = raw_resp.split("【正式回复】", 1)
+                    thinking_text = parts[0].replace("【思考过程】", "").strip()
+                    speech_text = parts[1].strip()
+                else:
+                    speech_text = raw_resp.strip()
 
                 # Progressive satisfaction by round and role
                 base_sat_prog = {
@@ -1120,6 +983,8 @@ def get_stage08_state() -> dict[str, Any]:
 @router.post("/stage08/structure/stream")
 def post_stage08_structure_stream(req: Stage08StructureRequest | None = None):
     """Stream SSE generation for Stage 08 spatial structure & master plan narrative."""
+    if not is_llm_configured():
+        raise HTTPException(status_code=400, detail=LLM_UNCONFIGURED_MESSAGE)
     body = req or Stage08StructureRequest()
     site_cfg = get_site_config() or {}
     city = get_site_city() or site_cfg.get("city", "长春市") or "长春市"
@@ -1128,25 +993,6 @@ def post_stage08_structure_stream(req: Stage08StructureRequest | None = None):
     target_plot = _resolve_target_plot()
     tp_name = target_plot.get("name", "长春水产大市场")
     strategy_md = str(load_stage_output("07", SK.STRATEGY_MATRIX, "") or "")
-
-    fallback_structure = (
-        f"# {city}{site_name}总体城市设计空间结构推演报告\n\n"
-        f"## 一、 总体空间结构概念：“一核两轴四片多节点”\n"
-        f"- **一核（历史文化与更新触媒共振核）**：以核心历史文化地标与【{tp_name}】（MPI={target_plot.get('mpi', 88.5)}）构成的复合文旅客厅为核心极核。\n"
-        f"- **两轴（站城TOD联动轴 + 滨水生态漫游轴）**：东西向串联交通门户至历史风貌核的站城文商旅联动主轴；南北向贯通滨水生态绿带与社区公园的蓝绿慢行主轴。\n"
-        f"- **四片（四大差异化风貌与功能更新片区）**：\n"
-        f"  1. **历史风貌核心保护片区**：严控建筑限高≤{target_plot.get('core_height_max', 9.0)}m，保护传统街巷与视廊；\n"
-        f"  2. **存量工业与商贸活化示范片区（含【{tp_name}】）**：控制容积率≤{target_plot.get('far_max', 1.4)}、限高≤{target_plot.get('height_max', 18.0)}m，保留大跨度桁架植入文创市集与便民生活核；\n"
-        f"  3. **老旧居住微更新与15分钟社区片区**：见缝插绿增设口袋公园与适老设施，绿地率≥{target_plot.get('green_min', 25.0)}%；\n"
-        f"  4. **门户TOD复合服务片区**：强化慢行换乘接驳与立体城市活力。\n\n"
-        f"## 二、 开发强度分区管控图则\n"
-        f"| 分区名称 | 主导功能 | 容积率 (FAR) | 建筑密度 | 绿地率 | 建筑限高 |\n"
-        f"| :--- | :--- | :--- | :--- | :--- | :--- |\n"
-        f"| 历史风貌保护核 | 文博展示、文化体验 | ≤ 0.8 | ≤ 28% | ≥ 30% | ≤ {target_plot.get('core_height_max', 9.0)}m |\n"
-        f"| 【{tp_name}】触媒片区 | 文商旅复合、便民市集 | ≤ {target_plot.get('far_max', 1.4)} | ≤ {target_plot.get('density_max', 35.0)}% | ≥ {target_plot.get('green_min', 25.0)}% | ≤ {target_plot.get('height_max', 18.0)}m |\n"
-        f"| 宜居社区微更新片区 | 居住生活、全龄公服 | ≤ 1.6 | ≤ 30% | ≥ 28% | ≤ 18.0m |\n"
-        f"| 交通门户TOD协调片区 | 商务办公、青年创客 | ≤ 2.2 | ≤ 35% | ≥ 25% | ≤ 24.0m |\n"
-    )
 
     prompt = (
         f"请为{city}{site_name}（约{area_ha}公顷）推演总体城市设计空间结构与总图布局。\n"
@@ -1158,26 +1004,34 @@ def post_stage08_structure_stream(req: Stage08StructureRequest | None = None):
     def _event_gen():
         yield _sse_event("start", {"stage": "08", "target_plot": tp_name})
         accumulated = ""
+        error_msg = ""
         try:
             for chunk in call_llm_engine_stream(
                 prompt=prompt,
                 system_prompt="你是资深城市设计总师，基于空间量化数据推演总体空间结构。",
                 model=body.model,
             ):
-                accumulated += chunk
-                if not _is_llm_error_or_generic_demo(accumulated):
-                    yield _sse_event("chunk", {"delta": chunk, "content": accumulated})
-        except Exception:
-            pass
+                piece = str(chunk or "")
+                if not accumulated and is_llm_error_text(piece):
+                    error_msg = piece.strip()
+                    break
+                accumulated += piece
+                if is_llm_error_text(accumulated):
+                    error_msg = accumulated.strip()
+                    break
+                yield _sse_event("chunk", {"delta": piece, "content": accumulated})
+        except Exception as exc:
+            error_msg = str(exc) or "总体空间结构推演调用失败，请检查网络连接或账号配置。"
 
-        if _is_llm_error_or_generic_demo(accumulated):
-            accumulated = fallback_structure
-            step = 120
-            built = ""
-            for i in range(0, len(accumulated), step):
-                piece = accumulated[i : i + step]
-                built += piece
-                yield _sse_event("chunk", {"delta": piece, "content": built, "fallback": True})
+        if error_msg or is_llm_error_text(accumulated):
+            yield _sse_event(
+                "error",
+                {
+                    "stage": "08",
+                    "message": error_msg or "大模型未返回有效空间结构内容，请检查模型配置或余额后重试。",
+                },
+            )
+            return
 
         save_stage_output("08", SK.SPATIAL_STRUCTURE, accumulated)
         save_stage_output("08", SK.MASTER_PLAN, accumulated)

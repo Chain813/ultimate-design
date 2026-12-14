@@ -12,7 +12,12 @@ from desktop.backend.deps import sse_response, verify_session_token
 from src.config.site import get_map_viewport, get_site_city, get_site_name
 from src.core.runtime_adapter import get_active_project_id
 from src.engines.context_adaptive_engine import infer_plot_diagnostics
-from src.engines.llm_engine import call_llm_engine_stream
+from src.engines.llm_engine import (
+    LLM_UNCONFIGURED_MESSAGE,
+    call_llm_engine_stream,
+    is_llm_configured,
+    is_llm_error_text,
+)
 from src.workflow.stage_data_bus import load_stage_output, save_stage_output
 from src.workflow.stage_keys import SK
 
@@ -50,79 +55,6 @@ def _build_radar_for_plot(plot: dict[str, Any]) -> dict[str, Any]:
         "categories": categories,
         "values": values,
     }
-
-
-def _fallback_diagnosis_report(
-    city_name: str,
-    site_name: str,
-    plot_item: dict[str, Any],
-    issues: list[str],
-) -> str:
-    """Deterministic data-driven diagnosis report when LLM API is offline or unconfigured."""
-    p_name = str(plot_item.get("name") or plot_item.get("地块名称") or "核心更新地块")
-    land_use = str(plot_item.get("dominant_landuse") or plot_item.get("land_use") or "混合更新用地")
-    area_ha = round(
-        float(plot_item.get("area_ha") or (float(plot_item.get("area_m2", 32000.0) or 32000.0) / 10000.0)),
-        2,
-    )
-    bldg_cnt = int(plot_item.get("bldg_count") or 18)
-    far_val = round(float(plot_item.get("far") or 1.35), 2)
-    bcr_val = round(float(plot_item.get("bcr") or 0.32) * (100.0 if float(plot_item.get("bcr") or 0.32) <= 1.0 else 1.0), 1)
-    poi_cnt = int(plot_item.get("poi_count") or plot_item.get("poi") or 16)
-    gvi_val = round(float(plot_item.get("gvi_mean") or plot_item.get("gvi") or 14.2), 1)
-    svf_val = round(float(plot_item.get("svf_mean") or plot_item.get("svf") or 0.46), 2)
-    mpi_val = round(float(plot_item.get("mpi_score") or plot_item.get("MPI 得分") or plot_item.get("mpi") or 88.5), 1)
-
-    issue_lines = "\n".join(f"{i + 1}. **{iss}**" for i, iss in enumerate(issues[:5]))
-    return (
-        f"### 【{city_name}·{site_name}】前期空间量化诊断与问题研判报告\n\n"
-        f"#### 一、 靶向地块空间底座核查\n"
-        f"- **锁定靶向单元**：`{p_name}`（AHP-MPI 综合更新潜力得分：**{mpi_val} 分**，更新紧迫度：**P1 优先更新**）\n"
-        f"- **用地与容量实测**：主导用地性质为 **{land_use}**，用地规模 **{area_ha} ha**，现状建筑 **{bldg_cnt} 栋**，综合容积率 (FAR) **{far_val}**，建筑密度 (BCR) **{bcr_val}%**。\n"
-        f"- **人本感知与活力指标**：地块周边 POI 活力设施 **{poi_cnt} 处**，街景平均绿视率 (GVI) **{gvi_val}%**（低于《城市居住区规划设计标准》GB50180-2018 推荐的 30% 基准线），天空开敞度 (SVF) **{svf_val}**。\n\n"
-        f"#### 二、 核心空间与产业病灶诊断\n"
-        f"{issue_lines}\n\n"
-        f"#### 三、 规划规范依据与近期微更新切入建议\n"
-        f"1. **风貌与天际线管控**：依据历史文化街区与城市设计管控导则，严格控制核心视廊建筑高度，清理违规临建，织补连续街道界面。\n"
-        f"2. **生态绿廊与口袋公园织补**：针对现状 GVI ({gvi_val}%) 偏低痛点，结合存量退界空间植入透水口袋公园与立体绿化，实现“300米见绿”。\n"
-        f"3. **存量功能活化与慢行缝合**：打通断头支路与慢行阻隔，在保留特色建筑肌理前提下植入文商旅复合业态与社区便民配套。"
-    )
-
-
-def _fallback_resource_analysis(analysis_type: str, city_name: str, site_name: str, plots: list[dict[str, Any]]) -> str:
-    """Deterministic specialized resource analysis when LLM API is offline or unconfigured."""
-    total_bldg = sum(int(p.get("bldg_count", 0) or 0) for p in plots) or 719
-    total_hist = sum(int(p.get("hist_bldg_count", 0) or 0) for p in plots) or 26
-    total_poi = sum(int(p.get("poi_count", p.get("poi", 0)) or 0) for p in plots) or 342
-    avg_gvi = (
-        round(sum(float(p.get("gvi_mean", p.get("gvi", 14.5)) or 14.5) for p in plots) / max(1, len(plots)), 1)
-        if plots
-        else 14.5
-    )
-
-    if analysis_type == "cultural":
-        return (
-            f"【{city_name}{site_name}文化资源专项研判】\n"
-            f"研究范围内共识别存量建筑 {total_bldg} 栋，其中具有历史风貌与工业遗产价值的重点保护建筑及传统风貌建筑 {total_hist} 处。"
-            f"片区呈现“核心文博地标引领 + 近代历史街巷肌理 + 工业大跨度遗存”的三重文脉格局。"
-            f"现状主要痛点在于历史地标与外围传统街区之间缺乏连续的文化慢行叙事廊道，部分历史建筑周边环境杂乱、视线通廊受阻。"
-            f"规划建议构建“文博核心—历史街巷—工业记忆节点”三级文化展示网络，严格落实分级限高与立面色彩管控。"
-        )
-    if analysis_type == "industry":
-        return (
-            f"【{city_name}{site_name}产业业态专项研判】\n"
-            f"基于多源空间融合统计，重点更新单元周边集聚 POI 商业与公共服务设施 {total_poi} 处。"
-            f"现状业态以传统批发集贸、老旧仓储及零散社区底商为主，夜间经济与体验式文创消费占比不足 18%，存在明显的“高区位价值、低空间坪效”错配。"
-            f"随着传统冷链与粗放仓储功能外迁，片区亟需依托存量工业厂房与特色街巷，导入新中式文旅客厅、主理人文创工坊、特色轻餐饮及社区商业综合体，"
-            f"推动单一商贸向“文商旅居”多元复合产业生态转型。"
-        )
-    return (
-        f"【{city_name}{site_name}人群需求专项研判】\n"
-        f"结合街景空间品质（平均绿视率 GVI {avg_gvi}%）与社区设施分布测度，片区常住人口呈现“老城原住民老龄化率高（约 28%~32%）、"
-        f"周边文旅访客停留时间短、青年创客缺乏共享空间”的三元结构特征。"
-        f"原住老年群体迫切需要无障碍适老慢行道、日照充足的社区口袋公园及生鲜便民医疗配套；"
-        f"青年与游客群体则高度关注街道视觉整洁度、亲水漫步界面与沉浸式文化消费场景。规划需统筹民生反哺与青年友好型微空间营造。"
-    )
 
 
 @router.get("/tiles/{layer}/{z}/{x}/{y}.pbf")
@@ -682,35 +614,36 @@ def stream_ai_diagnosis_report(payload: dict[str, Any] = Body(default_factory=di
     )
     sys_prompt = f"你是扎根{city_name}的资深城市规划诊断师。输出必须引用具体量化数据和政策规范条文。"
     model = str(payload.get("model") or "deepseek-v4-pro")
+    if not is_llm_configured():
+        raise HTTPException(status_code=400, detail=LLM_UNCONFIGURED_MESSAGE)
 
     def _gen():
         yield {"type": "meta", "target_plot": plot_name, "issues": issues}
         accumulated = ""
-        use_fallback = False
+        error_msg = ""
 
         try:
             for chunk in call_llm_engine_stream(prompt=prompt, system_prompt=sys_prompt, model=model):
                 text_piece = str(chunk or "")
-                if any(
-                    err_kw in text_piece
-                    for err_kw in ("错误：未配置 DEEPSEEK_API_KEY", "DeepSeek 报错:", "无法连接到 DeepSeek API", "LLM 引擎异常:")
-                ):
-                    use_fallback = True
+                if not accumulated and is_llm_error_text(text_piece):
+                    error_msg = text_piece.strip()
                     break
                 accumulated += text_piece
+                if is_llm_error_text(accumulated):
+                    error_msg = accumulated.strip()
+                    break
                 yield {"type": "token", "content": text_piece, "token": text_piece}
         except Exception as exc:
-            logger.warning("AI diagnosis stream fallback triggered: %s", exc)
-            use_fallback = True
+            logger.warning("AI diagnosis stream error: %s", exc)
+            error_msg = str(exc) or "大模型诊断推演调用失败，请检查网络连接或账号配置。"
 
-        if use_fallback or len(accumulated.strip()) < 40:
-            fallback_text = _fallback_diagnosis_report(city_name, site_name, plot_item, issues)
-            accumulated = fallback_text
-            # Stream in chunks of 48 chars for smooth desktop UI rendering
-            step = 48
-            for i in range(0, len(fallback_text), step):
-                piece = fallback_text[i : i + step]
-                yield {"type": "token", "content": piece, "token": piece}
+        if error_msg or is_llm_error_text(accumulated):
+            yield {
+                "type": "error",
+                "target_plot": plot_name,
+                "message": error_msg or "大模型未返回有效诊断报告，请检查模型配置或余额后重试。",
+            }
+            return
 
         save_stage_output("05", SK.DIAGNOSIS_REPORT, accumulated)
         save_stage_output("04", SK.DIAGNOSIS_REPORT, accumulated)
@@ -757,32 +690,35 @@ def stream_resource_analysis(payload: dict[str, Any] = Body(default_factory=dict
         f"撰写约 300 字的【{label_map[analysis_type]}】专业规划研判正文。"
     )
     sys_prompt = f"你是城乡规划专业的{label_map[analysis_type]}专家。"
+    if not is_llm_configured():
+        raise HTTPException(status_code=400, detail=LLM_UNCONFIGURED_MESSAGE)
 
     def _gen():
         yield {"type": "meta", "analysis_type": analysis_type, "title": label_map[analysis_type]}
         accumulated = ""
-        use_fallback = False
+        error_msg = ""
 
         try:
             for chunk in call_llm_engine_stream(prompt=prompt, system_prompt=sys_prompt, model="deepseek-v4-flash"):
                 piece = str(chunk or "")
-                if any(
-                    err_kw in piece
-                    for err_kw in ("错误：未配置 DEEPSEEK_API_KEY", "DeepSeek 报错:", "无法连接到 DeepSeek API", "LLM 引擎异常:")
-                ):
-                    use_fallback = True
+                if not accumulated and is_llm_error_text(piece):
+                    error_msg = piece.strip()
                     break
                 accumulated += piece
+                if is_llm_error_text(accumulated):
+                    error_msg = accumulated.strip()
+                    break
                 yield {"type": "token", "content": piece, "token": piece}
-        except Exception:
-            use_fallback = True
+        except Exception as exc:
+            error_msg = str(exc) or "专项资源分析调用失败，请检查网络连接或账号配置。"
 
-        if use_fallback or len(accumulated.strip()) < 30:
-            fallback_text = _fallback_resource_analysis(analysis_type, city_name, site_name, plots)
-            accumulated = fallback_text
-            for i in range(0, len(fallback_text), 48):
-                piece = fallback_text[i : i + 48]
-                yield {"type": "token", "content": piece, "token": piece}
+        if error_msg or is_llm_error_text(accumulated):
+            yield {
+                "type": "error",
+                "analysis_type": analysis_type,
+                "message": error_msg or "大模型未返回有效分析内容，请检查模型配置或余额后重试。",
+            }
+            return
 
         save_stage_output("04", target_sk, accumulated)
         yield {

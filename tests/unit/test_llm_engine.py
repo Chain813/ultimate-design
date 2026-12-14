@@ -1,65 +1,35 @@
-import sys
+"""Unit tests for LLM engine strict online-only behavior (no built-in offline demos)."""
 
-sys.modules.setdefault("streamlit", type(sys)("streamlit_mock"))
+import pytest
 
-from src.engines.llm_engine import _DEFAULT_DEMO, _DEMO_RESPONSES, _select_demo_response
-
-
-def test_select_demo_response_matches_key():
-    resp = _select_demo_response("你现在是老王，请发表意见")
-    assert "老王" in _DEMO_RESPONSES
-    assert resp == _DEMO_RESPONSES["老王"]
+from src.engines import llm_engine
+from src.utils.runtime_flags import is_demo_mode
 
 
-def test_select_demo_response_matches_factory():
-    resp = _select_demo_response("你现在是赵总，请发表意见")
-    assert resp == _DEMO_RESPONSES["赵总"]
+def test_offline_demo_mode_permanently_removed():
+    assert is_demo_mode() is False
+    assert not hasattr(llm_engine, "_DEMO_RESPONSES")
+    assert not hasattr(llm_engine, "_DEFAULT_DEMO")
+    assert not hasattr(llm_engine, "_select_demo_response")
+    assert not hasattr(llm_engine, "_should_use_demo_shortcut")
 
 
-def test_select_demo_response_matches_planner():
-    resp = _select_demo_response("你现在是李工，请发表意见")
-    assert resp == _DEMO_RESPONSES["李工"]
+def test_call_llm_engine_raises_without_key(monkeypatch):
+    monkeypatch.setattr("src.config.user_settings.get_effective_setting", lambda k, default="": "")
+    with pytest.raises(llm_engine.LLMNotConfiguredError):
+        llm_engine.call_llm_engine("测试提示词", system_prompt="你是一位专业的城市规划专家。")
 
 
-def test_select_demo_response_default():
-    resp = _select_demo_response("请分析这个地块的更新潜力")
-    assert resp == _DEFAULT_DEMO
+def test_call_llm_engine_stream_raises_without_key(monkeypatch):
+    monkeypatch.setattr("src.config.user_settings.get_effective_setting", lambda k, default="": "")
+    with pytest.raises(llm_engine.LLMNotConfiguredError):
+        list(llm_engine.call_llm_engine_stream("测试提示词", system_prompt="你是一位专业的城市规划专家。"))
 
 
-def test_demo_responses_have_expected_keys():
-    assert "老王" in _DEMO_RESPONSES
-    assert "赵总" in _DEMO_RESPONSES
-    assert "李工" in _DEMO_RESPONSES
-
-
-def test_demo_responses_contain_required_markers():
-    """All demo responses should contain thought process and reply markers."""
-    for resp in _DEMO_RESPONSES.values():
-        assert True  # some may not have explicit marker
-        assert len(resp) > 50  # responses should be substantial
-
-
-def test_call_llm_engine_demo_mode(monkeypatch):
-    from src.engines.llm_engine import call_llm_engine
-
-    monkeypatch.setattr(
-        "src.engines.llm_engine.is_demo_mode",
-        lambda: True,
-    )
-    result = call_llm_engine("测试提示词", system_prompt="你是一位专业的城市规划专家。")
-    assert isinstance(result, str)
-    assert len(result) > 20
-
-
-def test_call_llm_engine_stream_demo_mode(monkeypatch):
-    from src.engines.llm_engine import call_llm_engine_stream
-
-    monkeypatch.setattr(
-        "src.engines.llm_engine.is_demo_mode",
-        lambda: True,
-    )
-    gen = call_llm_engine_stream("测试提示词", system_prompt="你是一位专业的城市规划专家。")
-    chars = list(gen)
-    assert len(chars) > 0
-    # Each chunk should be a single character in demo mode
-    assert all(isinstance(c, str) and len(c) == 1 for c in chars)
+def test_is_llm_error_text_detects_empty_and_upstream_errors():
+    assert llm_engine.is_llm_error_text("") is True
+    assert llm_engine.is_llm_error_text("   ") is True
+    assert llm_engine.is_llm_error_text("【UrbanDraw 余额不足】请先充值") is True
+    assert llm_engine.is_llm_error_text("LLM 引擎异常: HTTP 502") is True
+    assert llm_engine.is_llm_error_text("DeepSeek 报错: 401 - invalid key") is True
+    assert llm_engine.is_llm_error_text("正常规划分析正文：控制容积率不超过 1.4。") is False

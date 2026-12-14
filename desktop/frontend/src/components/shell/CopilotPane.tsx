@@ -184,14 +184,10 @@ export function CopilotPane() {
               ? {
                   ...m,
                   streaming: false,
-                  timestamp: "本地离线回答",
+                  timestamp: "调用失败",
                   content:
                     m.content ||
-                    `当前处于本地离线模式（${
-                      err.message
-                    }）。建议重点核查「${
-                      lockedTargetPlot?.name || "核心更新单元"
-                    }」的建筑密度、绿视率及 GB 50180 日照间距要求。`,
+                    `AI 规划助手请求失败：${err.message}\n\n请点击右上角「设置」一键登录 UrbanDraw 云端账号，或配置个人 API Key / 本地 Ollama 后重试。`,
                 }
               : m
           )

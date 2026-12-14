@@ -35,10 +35,10 @@ import time
 _last_written_time: float = 0.0
 
 # ═══════════════════════════════════════════════════════════════════
-# 长春伪满皇宫基准预置数据（防崩溃与防御性降级底座）
+# 长春伪满皇宫空间基础统计默认值（仅限非 AI GIS 空间基底，不含预置 AI 文本）
 # ═══════════════════════════════════════════════════════════════════
 BASELINE_STAGE_DATA = {
-    # ── Stage 04 & 05: 现状分析与问题诊断 ──
+    # ── Stage 04 & 05: 空间 GIS 基底默认值 ──
     "04_target_plot": {
         "name": "长春水产大市场",
         "mpi": 88.5,
@@ -69,27 +69,6 @@ BASELINE_STAGE_DATA = {
         {"地块名称": "中车老厂区", "MPI 得分": 84.2, "空间潜力原分": 0.89, "社会需求原分": 0.90, "环境现状评分": 0.35},
         {"地块名称": "光复路历史街区", "MPI 得分": 81.6, "空间潜力原分": 0.85, "社会需求原分": 0.88, "环境现状评分": 0.42},
     ],
-    "05_diagnosis_report": (
-        "【长春铁北片区微更新前期量化诊断】\n"
-        "1. 靶向地块锁定：长春水产大市场地块（MPI: 88.5，紧迫度 P1 优先更新）。\n"
-        "2. 核心问题诊断：\n"
-        "   - 冷链物流外迁导致大跨度交易厅与仓储设施低效闲置，存在用地混杂与环境衰退；\n"
-        "   - 周边天际线杂乱，破旧自建房与临时搭建物突兀，严重割裂与伪满皇宫的视廊文脉；\n"
-        "   - 沿伊通河缺乏滨水公共开放空间，封闭围墙阻隔导致社区慢行无法渗透；\n"
-        "   - 社区老龄化率达30%，缺少适老健身公园、日照充足的休憩场地及便民医疗配套。"
-    ),
-    "04_diagnosis_report": (
-        "【长春铁北片区微更新前期量化诊断】\n"
-        "1. 靶向地块锁定：长春水产大市场地块（MPI: 88.5，紧迫度 P1 优先更新）。\n"
-        "2. 核心问题诊断：冷链外迁低效闲置、周边天际线杂乱与文脉割裂、缺乏滨水开放空间。"
-    ),
-    # ── Stage 06: 目标定位 ──
-    "06_design_concept": (
-        "数字孪生·古今共振——AI赋能下的长春伪满皇宫周边街区更新规划设计。\n"
-        "以伪满皇宫国家5A级文博IP为引领，聚焦长春水产大市场与中车老厂区两大触媒节点，"
-        "通过'织补肌理、活化业态、贯通慢行、缝合城铁'，打造兼具历史底蕴与创新活力的城市文旅客厅。"
-    ),
-    # ── Stage 07: 设计策略 ──
     "07_target_plot": {
         "name": "长春水产大市场",
         "mpi": 88.5,
@@ -100,92 +79,11 @@ BASELINE_STAGE_DATA = {
             "缺乏滨水公共开放空间"
         ]
     },
-    "07_strategy_matrix": (
-        "| 策略方向 | 具体举措 | 政策依据 | 空间落位 | 资金逻辑 | 协同度 |\n"
-        "| :--- | :--- | :--- | :--- | :--- | :--- |\n"
-        "| 文脉保护与风貌织补 | 严格控制限高≤9-18m，延续近代红灰砖基调，保留大跨度工业桁架 | 《长春市历史文化名城保护条例》 | 伪满皇宫风貌区及水产大市场 | 文保专项资金引导 | 95% |\n"
-        "| 滨水客厅与业态活化 | 置换低效仓储为新中式滨水文旅客厅、文创街区与特色餐饮 | 《城市更新行动指导意见》 | 长春水产大市场地块 | 社会文旅资本导入 | 92% |\n"
-        "| 生态绿廊与民生反哺 | 贯通伊通河滨水步道，配置口袋公园，配建适老医疗与生鲜便民服务 | 《完整居住社区建设标准》 | 沿伊通河及周边老旧社区 | 商业溢价反哺公共设施 | 90% |"
-    ),
-    "07_design_brief": (
-        "## 靶向地块定位与更新指引\n"
-        "- 靶向地块：长春水产大市场（MPI: 88.5，P1 优先更新）\n"
-        "- 更新定位：新中式滨水文旅客厅与工业遗存活化\n"
-        "- 容积率控制：核心区≤1.4，建筑密度≤35%，绿地率≥25%\n"
-        "- 建筑风貌控制：限高9-18m，红砖与暖灰基调，保留大跨度工业桁架，人车分流生态绿廊\n\n"
-        "## 核心问题与博弈共识\n"
-        "- 居民诉求：解决冷链闲置异味与设施老化，争取滨水漫步绿廊与便民菜市场配套\n"
-        "- 运营商诉求：导入文旅商业与沉浸式体验空间，保障投资回报率\n"
-        "- 规划师底线：严守伪满皇宫视廊保护与限高刚性红线，容积率严格控制在1.4以内\n\n"
-        "## 空间策略与 AIGC 控制关键词\n"
-        "- 核心控制词：新中式滨水文旅客厅、保留大跨度工业桁架、红砖与暖灰基调、人车分流生态绿廊\n"
-        "- 空间结构：一核两轴多片多节点，站城联动与山水连城"
-    ),
-    "07_voting_scores": {
-        "👥 居民与使用群体代表": 85.0,
-        "💰 投资与运营开发主体": 82.0,
-        "📐 规划设计与法定义务人": 90.0,
-        "👥 居民代表（老王）": 85.0,
-        "💰 文旅运营商（赵总）": 82.0,
-        "📐 规划师（李工）": 90.0
-    },
-    # ── Stage 08: 总体城市设计 ──
-    "08_spatial_structure": (
-        "【总体空间结构规划：一核两轴多片多节点】\n"
-        "1. 一核：伪满皇宫历史文化共振核心。\n"
-        "2. 两轴：长春站-伪满皇宫站城联动轴、伊通河滨水生态活力轴。\n"
-        "3. 多片：历史保护核心片区、滨水文创示范片区（水产大市场地块）、老旧居住更新片区、TOD现代商务片区。\n"
-        "4. 多节点：水产大市场文旅客厅、中车工业记忆广场、光复路文创门户节点。"
-    ),
     "08_landuse_sandbox": {
         "scenario": "居住 45%, 商业 20%, 办公 8%, 绿地 15%, 公共设施 7%, 其他 5%",
         "res_pct": 45, "com_pct": 20, "off_pct": 8, "green_pct": 15, "public_pct": 7, "remain": 5,
         "evaluation": "该方案大幅补足了绿地率缺口（由 2.9% 提升至 15% 以上），提升了商业服务业占比，契合文旅客厅发展定位。"
     },
-    # ── Stage 09: 专项系统 ──
-    "09_traffic_system": "小街区密路网，长春站至伪满皇宫人车分流漫游大环线，打通京哈铁路慢行割裂点。",
-    "09_public_space": "滨水生态绿道贯通，沿伊通河配置连续景观慢行道与6处社区口袋公园，实现300米见绿。",
-    "09_building_form": "延续近代长春红灰砖立面与折衷主义风貌，保留大跨度工业厂房桁架，核心区限高9m，一般区限高18m。",
-    "09_landscape_style": "新中式与近代风貌有机融合，暖色调铺装与原生树种绿化配置。",
-    # ── Stage 10: 重点地块深化 ──
-    "10_plot_metrics_长春水产大市场": (
-        "【长春水产大市场控规详细指标建议】\n"
-        "- 用地性质：商业/文创/公园绿地混合用地 (B1/B4/G1)\n"
-        "- 容积率 (FAR)：1.35 (≤ 1.4)\n"
-        "- 建筑密度：32.0% (≤ 35.0%)\n"
-        "- 绿地率：28.5% (≥ 25.0%)\n"
-        "- 建筑限高：核心区9.0m，局部一般区18.0m\n"
-        "- 保留要素：原大跨度工业桁架结构与红砖山墙"
-    ),
-    "10_plot_personas_长春水产大市场": (
-        "【长春水产大市场目标人群画像】\n"
-        "1. 老城原住民老张（68岁，退休居民）：渴望干净卫生的生鲜菜市与滨水晨练绿道；\n"
-        "2. 文创创客小林（28岁，设计师）：期待大跨度厂房改造的共享工作室与咖啡沙龙；\n"
-        "3. 文化游客小周（24岁，研学青年）：期盼沉浸式伪满文脉与滨水打卡空间。"
-    ),
-    "10_plot_design_长春水产大市场": (
-        "【长春水产大市场地块深化设计方案】\n"
-        "一、定位：新中式滨水文旅客厅与工业遗存活化示范地块。\n"
-        "二、空间布局：拆除破旧临时建筑，保留原交易大厅大跨度钢木桁架；植入新中式坡顶玻璃盒子；\n"
-        "三、滨水界面：打开伊通河滨水慢行步道，设置连续挑台与亲水阶梯；\n"
-        "四、业态策划：一层为新中式生鲜便民市集与文创零售，二层为青年创客工坊与特色茶咖；\n"
-        "五、风貌控制：红砖与暖灰基调，人车分流生态绿廊。"
-    ),
-    # ── Stage 11: 实施路径 ──
-    "11_region_phasing": (
-        "【实施分期计划】\n"
-        "1. 近期（1-2年）：率先启动长春水产大市场地块微更新与伊通河滨水绿道贯通工程；\n"
-        "2. 中期（3-5年）：推进中车老厂区工业遗存活化与光复路街区风貌整治；\n"
-        "3. 远期（5-8年）：全面完成铁北片区微循环缝合与全域智慧社区治理。"
-    ),
-    # ── Stage 12: 设计导则 ──
-    "12_design_guideline": (
-        "# 伪满皇宫周边街区更新规划设计·城市设计法定导则\n\n"
-        "## 第一章 总则\n"
-        "本导则适用于长春市宽城区伪满皇宫周边约160公顷街区更新。坚持保护优先、文脉共振、生态修复。\n\n"
-        "## 第二章 靶向地块管控\n"
-        "靶向地块【长春水产大市场】容积率严格控制在1.4以内，建筑密度≤35%，建筑限高9-18m，保留工业桁架，打造新中式滨水文旅客厅。"
-    )
 }
 
 
@@ -351,28 +249,16 @@ def _get_adaptive_baseline_value(full_key: str):
         landmarks = get_landmarks()
         primary_lm = landmarks[0].get("name") if (landmarks and isinstance(landmarks[0], dict) and landmarks[0].get("name")) else f"{s_name}核心风貌节点"
 
-        custom_plot = None
         raw_val = BASELINE_STAGE_DATA.get(full_key)
         if raw_val is None:
-            # Check prefix matching for Stage 10 plot dynamic keys
-            if full_key.startswith("10_plot_metrics_"):
-                raw_val = BASELINE_STAGE_DATA.get("10_plot_metrics_长春水产大市场")
-                custom_plot = full_key[len("10_plot_metrics_"):]
-            elif full_key.startswith("10_plot_personas_"):
-                raw_val = BASELINE_STAGE_DATA.get("10_plot_personas_长春水产大市场")
-                custom_plot = full_key[len("10_plot_personas_"):]
-            elif full_key.startswith("10_plot_design_"):
-                raw_val = BASELINE_STAGE_DATA.get("10_plot_design_长春水产大市场")
-                custom_plot = full_key[len("10_plot_design_"):]
-            else:
-                return None
+            return None
 
         # 检查是否为默认的长春基准配置
         is_changchun_default = "伪满" in s_name or "长春" in s_city
-        if is_changchun_default and not custom_plot:
+        if is_changchun_default:
             return raw_val
 
-        target_name = custom_plot if custom_plot else f"{s_name}重点更新单元"
+        target_name = f"{s_name}重点更新单元"
 
         # 对非长春自定义场地，进行动态上下文自适应适配
         if isinstance(raw_val, dict):
@@ -424,54 +310,16 @@ def _get_adaptive_baseline_value(full_key: str):
         return BASELINE_STAGE_DATA.get(full_key)
 
 
-_DEMO_OUTPUTS_CACHE: dict | None = None
-
-
 def load_demo_outputs() -> dict:
-    """Load pre-baked Changchun offline demo stage outputs (cached)."""
-    global _DEMO_OUTPUTS_CACHE
-    if _DEMO_OUTPUTS_CACHE is not None:
-        return _DEMO_OUTPUTS_CACHE
-    try:
-        from src.config.runtime import resolve_path
-
-        demo_path = resolve_path("data/projects/changchun_default/demo_outputs.json")
-        if demo_path.exists():
-            parsed = json.loads(demo_path.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                _DEMO_OUTPUTS_CACHE = parsed
-                return _DEMO_OUTPUTS_CACHE
-    except Exception:
-        logger.debug("Failed to load Changchun demo_outputs.json", exc_info=True)
-    _DEMO_OUTPUTS_CACHE = {}
-    return _DEMO_OUTPUTS_CACHE
-
-
-def _is_changchun_default_active() -> bool:
-    """Return True only when the active project is the Changchun default demo site."""
-    try:
-        from src.config.site import get_site_city, get_site_name
-
-        city = str(get_site_city() or "")
-        site = str(get_site_name() or "")
-        if city and "长春" not in city and "伪满" not in site:
-            return False
-    except Exception:
-        pass
-    try:
-        from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID, get_spatial_engine_v2
-
-        return get_spatial_engine_v2().get_active_project_id() == DEFAULT_PROJECT_ID
-    except Exception:
-        return True
+    """Offline pre-baked demo outputs have been permanently removed; always returns {}."""
+    return {}
 
 
 def load_stage_output(stage_code: str, key: str, default=None):
     """从总线读取上游阶段的产出。
-    
-    具有防御性降级机制：如果请求的数据不存在或为空，
-    在离线演示模式下优先加载示范工程预置结果，否则回退至因地制宜自适应基准数据，
-    确保跨阶段管线 100% 顺畅，杜绝 KeyError / AttributeError。
+
+    仅对纯 GIS 空间基础指标（如 target_plot / landuse_sandbox）提供自适应默认值，
+    绝不注入预置离线 AI 演示文本。
     """
     full_key = f"{stage_code}_{key}"
     bus_dict = _bus()
@@ -505,22 +353,7 @@ def load_stage_output(stage_code: str, key: str, default=None):
     if get_bound_project_id() and get_bound_project_id() != "changchun_default":
         return default
 
-    # 3.5 离线演示模式（未配置 API Key 且处于长春示范工程）：读取脱敏预置 demo_outputs.json
-    try:
-        from src.engines.llm_engine import is_llm_configured
-
-        if not is_llm_configured() and _is_changchun_default_active():
-            demo_data = load_demo_outputs()
-            if full_key in demo_data and _is_meaningful(demo_data[full_key]):
-                return demo_data[full_key]
-            for ac in alias_codes:
-                alt_key = f"{ac}_{key}"
-                if alt_key in demo_data and _is_meaningful(demo_data[alt_key]):
-                    return demo_data[alt_key]
-    except Exception:
-        pass
-
-    # 4. 防御性降级到因地制宜自适应基准数据
+    # 4. 仅对非 AI 的空间基底指标提供自适应默认结构
     baseline_val = _get_adaptive_baseline_value(full_key)
     if baseline_val is None:
         for ac in alias_codes:
@@ -529,7 +362,6 @@ def load_stage_output(stage_code: str, key: str, default=None):
                 break
 
     if baseline_val is not None:
-        logger.info(f"[StageDataBus] 数据项 {full_key} 缺失，自动防御性降级为因地制宜基准数据。")
         return baseline_val
 
     return default

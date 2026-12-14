@@ -493,9 +493,17 @@ export function useStrategyStudio({ tab, stageTarget, inspectorTarget }: StudioF
           releaseStream(ctrl);
           setStage06Streaming(false);
         },
-        () => {
+        (err) => {
           releaseStream(ctrl);
           setStage06Streaming(false);
+          if (!accumulated) {
+            setStage06Sections((prev) => ({
+              ...prev,
+              [sectionKey]: `### 推演失败\n\n> ${
+                err?.message || "未连接 AI 大模型服务，请先在右上角「设置」中一键登录 UrbanDraw 或配置模型密钥。"
+              }`,
+            }));
+          }
         }
       )
     );

@@ -138,7 +138,7 @@ def scan_directory(
             logging.debug("无法读取文件: %s", path, exc_info=True)
             continue
 
-        is_scanner_self = rel in {"tools/secret_scan.py", "scripts/export_demo_outputs.py", "tests/unit/test_secret_scan.py", "tests/unit/test_demo_outputs_fallback.py"}
+        is_scanner_self = rel in {"tools/secret_scan.py", "tests/unit/test_secret_scan.py", "tests/unit/test_demo_outputs_fallback.py"}
         for line_number, line in enumerate(text.splitlines(), start=1):
             if any(pattern.search(line) for pattern in PATTERNS):
                 if any(safe.search(line) for safe in KNOWN_SAFE_PATTERNS):

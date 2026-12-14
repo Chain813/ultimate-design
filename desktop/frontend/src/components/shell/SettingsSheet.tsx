@@ -703,7 +703,7 @@ export function SettingsSheet() {
                 模型与生图设置
               </h2>
               <p className="text-[12px] text-[var(--label-secondary)]">
-                一键登录 UrbanDraw 免配密钥直连云端生图与 4 档文本推演；离线也可运行核心功能。
+                一键登录 UrbanDraw 免配密钥直连云端生图与 4 档文本推演；空间计算与图纸导出可本地运行。
               </p>
             </div>
           </div>
@@ -1337,7 +1337,12 @@ export function SettingsSheet() {
                   </label>
                   <select
                     data-testid="settings-image-provider"
-                    value={settingsForm.image_provider || "auto"}
+                    value={
+                      !settingsForm.image_provider ||
+                      settingsForm.image_provider === "offline"
+                        ? "auto"
+                        : settingsForm.image_provider
+                    }
                     onChange={(e) =>
                       setSettingsForm((s) => ({
                         ...s,
@@ -1349,7 +1354,6 @@ export function SettingsSheet() {
                     <option value="auto">自动选择（优先云端生图）</option>
                     <option value="gemini">云端生图（UrbanDraw / Google）</option>
                     <option value="sd_webui">本地 Stable Diffusion WebUI</option>
-                    <option value="offline">仅离线预览（无网络演示）</option>
                   </select>
                 </div>
 

@@ -1113,7 +1113,7 @@ def probe_gemini_image_connection(
             "provider": "gemini",
             "model": eff_model,
             "latency_ms": 0,
-            "message": "尚未填写 Gemini API Key（未配置时系统会自动使用离线概念合成或本地 SD）",
+            "message": "尚未配置云端生图服务（请在「设置」中一键登录 UrbanDraw 账号或填写个人 API Key）",
         }
 
     probe_url = f"{root_url}/v1beta/models/{eff_model}"

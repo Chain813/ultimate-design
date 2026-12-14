@@ -22,7 +22,6 @@ from src.engines.gemini_image_engine import (
 )
 
 load_dotenv()
-from src.utils.runtime_flags import is_demo_mode
 
 logger = logging.getLogger("ultimateDESIGN")
 
@@ -43,54 +42,31 @@ def register_urban_draw_llm_token_provider(provider: Callable[[str], str] | None
     global _LLM_DEVICE_TOKEN_PROVIDER
     _LLM_DEVICE_TOKEN_PROVIDER = provider
 
-# ═══════════════════════════════════════════
-# Demo-mode canned responses
-# ═══════════════════════════════════════════
 
-_DEMO_RESPONSES = {
-    "老王": (
-        "【思考过程】作为在片区居住了几十年的老居民代表，我首先关心的是更新改造是否会影响我们日常买菜、接送孩子、邻里交往与生活便利。"
-        "其次我担心施工期间的噪声、粉尘与封闭施工，毕竟社区老少群体较多。最后我关心民生基础设施是否真正落地，不能让居民切身利益受损。\n\n"
-        "【正式回复】我觉得改造是好事，但必须先把老百姓的生活日常安置妥当。片区原有的生态大树和邻里情感记忆一定要保留。"
-        "另外，不能只顾着搞高大上的商业消费，我们最迫切需要的是便民菜市、适老无障碍健身步道、社区口袋公园这些实实在在的配套。"
-        "施工方案应当分期分段推进，绝不能搞一刀切全封闭，保障老百姓的正常出行与日照采光。"
-    ),
-    "赵总": (
-        "【思考过程】从商业与产业投资运营的角度分析，该地段具备良好的场景营造与人流集聚潜力。"
-        "核心是算清经济账：平衡容积率与资本回报周期、首层商业坪效、业态客群黏性以及长期资产运营的可持续性。"
-        "关键是要找到文化赋能、场景创新与商业变现的最佳契合点。\n\n"
-        "【正式回复】这个项目的核心价值在于业态重塑与文商旅居多元融合。建议首层优先打造沿街活力商业、特色主理人文创与轻餐饮，"
-        "提升综合坪效；二层及以上结合存量空间打造创客工坊、主理人工作室或特色体验空间。"
-        "同时需要适度的规划指标弹性与开发强度支撑，缩短投资回收期，通过市场化可持续运营激发片区自生造血能力。"
-    ),
-    "李工": (
-        "【思考过程】根据国土空间规划、城市设计导则及法定控规要求，本区域必须严格统筹历史文脉保护、限高红线与公共利益底线。"
-        "需要在保护传承与活力复兴之间寻求科学平衡，确保天际线舒缓、视线走廊通透，同时满足改善民生与公共空间均等化的刚性要求。\n\n"
-        "【正式回复】从城乡规划与城市设计专业角度，我建议采取'微介入、精细针灸、存量提质'的更新策略。"
-        "第一，严格执行分级建筑限高与关键视线走廊保护，守护城市特色天际线与文脉骨架。"
-        "第二，坚持分类施策，对具有风貌与历史价值的建筑原真性修缮活化，对普通建筑实施渐进式立面整治与节能改造。"
-        "第三，织补口袋公园与慢行微循环，提升公共空间生态韧性，商业功能开发必须严格服从法定规划控制红线。"
-    ),
-}
+LLM_UNCONFIGURED_MESSAGE = (
+    "未连接 AI 大模型服务，请先在右上角「设置」中一键登录 UrbanDraw 云端账号，或配置个人 API Key / 本地 Ollama。"
+)
 
-_DEFAULT_DEMO = (
-    "【思考过程】综合分析各方诉求，需要在历史保护、商业可行性和民生改善之间寻找平衡。\n\n"
-    "【正式回复】建议采取渐进式更新策略，优先改善基础设施和公共空间，"
-    "在保护历史风貌的前提下适度引入商业功能，确保居民利益不受损害。"
+_LLM_ERROR_PREFIXES = (
+    "错误：未配置 DEEPSEEK_API_KEY",
+    "未配置 DEEPSEEK_API_KEY",
+    "未连接 AI 大模型服务",
+    "【UrbanDraw 余额不足】",
+    "DeepSeek 报错:",
+    "无法连接到 DeepSeek API",
+    "LLM 引擎异常:",
+    "DeepSeek API 请求超时",
 )
 
 
-def _select_demo_response(system_prompt: str) -> str:
-    for key, resp in _DEMO_RESPONSES.items():
-        if key in system_prompt:
-            return resp
-    if any(k in system_prompt for k in ("居民代表", "原住居民", "使用者代表")):
-        return _DEMO_RESPONSES["老王"]
-    if any(k in system_prompt for k in ("投资开发", "文旅运营", "运营商代表", "商业投资")):
-        return _DEMO_RESPONSES["赵总"]
-    if any(k in system_prompt for k in ("规划师代表", "法定规划监督", "法定义务人", "规划协调方")):
-        return _DEMO_RESPONSES["李工"]
-    return _DEFAULT_DEMO
+def is_llm_error_text(text: str | None) -> bool:
+    """Return True when `text` is empty or matches an upstream LLM error marker."""
+    if not text or not isinstance(text, str):
+        return True
+    s = text.strip()
+    if not s:
+        return True
+    return any(s.startswith(marker) or marker in s[:180] for marker in _LLM_ERROR_PREFIXES)
 
 
 def is_local_ollama_endpoint(api_url: str) -> bool:
@@ -146,6 +122,8 @@ def _resolve_api_model(api_url: str, model: str) -> str:
         return DEFAULT_URBANDRAW_TEXT_MODEL
 
     legacy_defaults = ("deepseek-v4-pro", "deepseek-v4-flash")
+    if env_model in URBANDRAW_TEXT_MODELS:
+        env_model = ""
     if env_model and model in legacy_defaults:
         if "api.deepseek.com" in str(api_url or "").lower() and env_model in legacy_defaults:
             return "deepseek-chat"
@@ -236,20 +214,11 @@ def _extract_relay_error_message(response: requests.Response) -> str:
     return (response.text or "").strip()[:240]
 
 
-def _should_use_demo_shortcut() -> bool:
-    import sys
-
-    return is_demo_mode() or "pytest" in sys.modules
-
-
 def call_llm_engine(prompt: str, system_prompt: str = "你是一位专业的城市规划专家。",
                     model: str = "deepseek-v4-pro", history: list | None = None) -> str:
-    """Call DeepSeek API (non-streaming). Raises LLMNotConfiguredError when no key is configured."""
-    if _should_use_demo_shortcut():
-        return _select_demo_response(system_prompt)
-
+    """Call configured LLM endpoint (non-streaming). Raises LLMNotConfiguredError when unconfigured."""
     if not is_llm_configured():
-        raise LLMNotConfiguredError("未配置 DEEPSEEK_API_KEY，请在“系统设置”或 .env 中配置个人 API Key。")
+        raise LLMNotConfiguredError(LLM_UNCONFIGURED_MESSAGE)
 
     t0 = time.time()
     # RAG augmentation -- graceful degradation on failure
@@ -342,23 +311,9 @@ def call_llm_engine(prompt: str, system_prompt: str = "你是一位专业的城�
 
 def call_llm_engine_stream(prompt: str, system_prompt: str = "你是一位专业的城市规划专家。",
                            model: str = "deepseek-v4-pro", history: list | None = None):
-    """Call DeepSeek API (streaming generator). Raises LLMNotConfiguredError when no key is configured."""
-    if _should_use_demo_shortcut():
-        text = _select_demo_response(system_prompt)
-
-        def _demo_gen():
-            accumulated = ""
-            for char in text:
-                accumulated += char
-                yield char
-                time.sleep(0.003)
-            from src.utils.llm_monitor import log_llm_call
-            log_llm_call(model, system_prompt, prompt, accumulated, len(text) * 0.02)
-
-        return _demo_gen()
-
+    """Call configured LLM endpoint (streaming generator). Raises LLMNotConfiguredError when unconfigured."""
     if not is_llm_configured():
-        raise LLMNotConfiguredError("未配置 DEEPSEEK_API_KEY，请在“系统设置”或 .env 中配置个人 API Key。")
+        raise LLMNotConfiguredError(LLM_UNCONFIGURED_MESSAGE)
 
     t0 = time.time()
     # RAG augmentation -- graceful degradation on failure

@@ -52,7 +52,7 @@ export function AigcInspectorPanel({
         action={
           <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--label-secondary)]">
             <StatusDot tone={isCloudLive ? "ok" : "busy"} />
-            <span>{isCloudLive ? "已连接" : "离线预览"}</span>
+            <span>{isCloudLive ? "已连接" : "未连接"}</span>
           </span>
         }
       >
@@ -63,8 +63,8 @@ export function AigcInspectorPanel({
         {!isCloudLive && (
           <div className="apple-inset-group space-y-1 p-2.5 text-[11.5px] leading-[1.55] text-[var(--label-secondary)]">
             <div className="font-medium text-[var(--label-primary)]">首次接入步骤</div>
-            <div>1. 打开设置并选择 draw.239020.xyz 或 Gemini。</div>
-            <div>2. 粘贴密钥并测试连接，保存后即可出图。</div>
+            <div>1. 点击下方打开「生图 API 设置」。</div>
+            <div>2. 一键登录 UrbanDraw 云端账号，或配置个人 Gemini 密钥 / 本地 SD WebUI。</div>
           </div>
         )}
 

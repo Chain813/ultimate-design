@@ -148,7 +148,7 @@ def get_health() -> dict[str, Any]:
         "active_project_id": get_active_project_id(),
         "rag_protected": bool(DATA_FILES["rag"].exists()),
         "llm_configured": configured,
-        "mode": "online" if configured else "demo",
+        "mode": "online" if configured else "unconfigured",
     }
 
 
@@ -253,7 +253,7 @@ def get_engines_hud() -> dict[str, Any]:
         "rag_protected": rag_exists,
         "llm_ready": llm_ready,
         "llm_configured": llm_ready,
-        "mode": "online" if llm_ready else "demo",
+        "mode": "online" if llm_ready else "unconfigured",
         "rag_ready": rag_exists and rag_chunk_count > 0,
         "rag_chunks": rag_chunk_count,
         "sd_online": bool(svc_status.sd),
@@ -336,6 +336,8 @@ def get_settings() -> dict[str, Any]:
         get_effective_setting("IMAGE_PROVIDER", DEFAULT_SETTINGS["IMAGE_PROVIDER"])
         or DEFAULT_SETTINGS["IMAGE_PROVIDER"]
     )
+    if str(image_provider).strip().lower() == "offline":
+        image_provider = "auto"
     gemini_base_url = (
         get_effective_setting("GEMINI_API_BASE_URL", DEFAULT_SETTINGS["GEMINI_API_BASE_URL"])
         or DEFAULT_SETTINGS["GEMINI_API_BASE_URL"]
@@ -388,7 +390,7 @@ def get_settings() -> dict[str, Any]:
         "model": model,
         "sd_url": sd_url,
         "ollama_url": ollama_url,
-        "demo_mode": bool(runtime_state.get("demo_mode", False)),
+        "demo_mode": False,
     }
 
 
@@ -457,7 +459,7 @@ def update_settings(payload: dict[str, Any] = Body(default_factory=dict)) -> dic
         return str(current.get(upper_k, default_val) or default_val).strip()
 
     image_provider = _pick_str("image_provider", "IMAGE_PROVIDER", DEFAULT_SETTINGS["IMAGE_PROVIDER"])
-    if image_provider not in {"auto", "gemini", "sd_webui", "offline"}:
+    if image_provider not in {"auto", "gemini", "sd_webui"}:
         image_provider = "auto"
     prev_gemini_base = str(
         current.get("GEMINI_API_BASE_URL")
@@ -535,8 +537,7 @@ def update_settings(payload: dict[str, Any] = Body(default_factory=dict)) -> dic
     os.environ["UD_LLM_MODEL"] = str(model).strip()
     runtime_state["llm_model"] = str(model).strip()
 
-    if "demo_mode" in payload:
-        runtime_state["demo_mode"] = bool(payload["demo_mode"])
+    runtime_state["demo_mode"] = False
 
     masked = _mask_api_key(final_key)
     baidu_masked = _mask_api_key(final_baidu)
@@ -566,7 +567,7 @@ def update_settings(payload: dict[str, Any] = Body(default_factory=dict)) -> dic
         "model": str(model).strip(),
         "sd_url": to_save["SD_WEBUI_URL"],
         "ollama_url": to_save["OLLAMA_URL"],
-        "demo_mode": bool(runtime_state.get("demo_mode", False)),
+        "demo_mode": False,
     }
 
 
@@ -606,27 +607,17 @@ def test_llm_connectivity(payload: dict[str, Any] = Body(default_factory=dict)) 
         raw_key = resolve_llm_api_key_for_url(endpoint_url)
     model = _resolve_api_model(endpoint_url, str(model))
 
-    if "pytest" in sys.modules or runtime_state.get("demo_mode"):
-        return {
-            "status": "ok",
-            "ok": True,
-            "reachable": True,
-            "model": model,
-            "latency_ms": 12,
-            "message": "演示/测试模式：大模型离线兜底引擎已就绪",
-        }
-
     if not raw_key and not is_ollama_local:
         return {
-            "status": "offline",
+            "status": "unconfigured",
             "ok": False,
             "reachable": False,
             "model": model,
             "latency_ms": 0,
             "message": (
-                "请先在下方一键登录 UrbanDraw 云端账号（免粘贴密钥）"
+                "请先一键登录 UrbanDraw 云端账号（免粘贴密钥）"
                 if is_ud_relay
-                else "未配置 API Key，系统将自动启用因地制宜规则与混合 RAG 离线推演模式"
+                else "尚未配置 API Key，请填写个人密钥、登录 UrbanDraw 云端账号或切换至本地 Ollama"
             ),
         }
 
@@ -702,7 +693,7 @@ def test_llm_connectivity(payload: dict[str, Any] = Body(default_factory=dict)) 
             "http_status": resp.status_code,
             "model": model,
             "latency_ms": latency_ms,
-            "message": f"接口返回 HTTP {resp.status_code}，已启用离线规则兜底保护",
+            "message": f"接口返回 HTTP {resp.status_code}，请检查 API Key、余额或接口地址",
         }
     except Exception as exc:
         latency_ms = int((time.perf_counter() - t0) * 1000)
@@ -712,7 +703,7 @@ def test_llm_connectivity(payload: dict[str, Any] = Body(default_factory=dict)) 
             "reachable": False,
             "model": model,
             "latency_ms": latency_ms,
-            "message": f"无法连接远端大模型 ({exc})，已自动启用离线规则兜底模式",
+            "message": f"无法连接远端大模型 ({exc})，请检查网络连接或接口地址",
         }
 
 
@@ -730,13 +721,13 @@ def test_image_connectivity(payload: dict[str, Any] = Body(default_factory=dict)
 
     if provider == "offline":
         return {
-            "status": "ok",
-            "ok": True,
-            "reachable": True,
+            "status": "error",
+            "ok": False,
+            "reachable": False,
             "provider": "offline",
-            "model": "deterministic_concept_synthesis",
-            "latency_ms": 1,
-            "message": "已切换为内置离线概念合成引擎（无需网络或显卡，零报错出图）",
+            "model": "",
+            "latency_ms": 0,
+            "message": "已永久移除离线概念合成模式，请使用云端生图（UrbanDraw / Google）或本地 SD WebUI",
         }
 
     if provider == "sd_webui":

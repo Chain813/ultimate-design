@@ -404,14 +404,14 @@ export function AigcCanvas({
                 </p>
               </div>
 
-              {!providerStatus.geminiConfigured && providerStatus.effectiveProvider === "offline" && (
+              {!providerStatus.geminiConfigured && providerStatus.effectiveProvider !== "sd_webui" && (
                 <div className="apple-surface-group flex flex-wrap items-center justify-between gap-3 p-3.5">
                   <div className="min-w-[200px] flex-1 text-[12.5px] leading-[1.55] text-[var(--label-secondary)]">
-                    当前使用免费离线预览。配置{" "}
+                    尚未连接生图服务。一键登录{" "}
                     <span className="font-medium text-[var(--label-primary)]">
                       UrbanDraw (draw.239020.xyz)
                     </span>{" "}
-                    或 Gemini 密钥后，可直接生成写实建筑效果图。
+                    或配置个人 Gemini 密钥 / 本地 SD WebUI 后，即可开始生成写实建筑效果图。
                   </div>
                   <AppleButton
                     variant="tinted"
@@ -419,7 +419,7 @@ export function AigcCanvas({
                     onClick={() => setSettingsOpen(true)}
                   >
                     <KeyRound size={13} />
-                    <span>配置密钥</span>
+                    <span>前往设置</span>
                   </AppleButton>
                 </div>
               )}

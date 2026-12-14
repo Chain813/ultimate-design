@@ -367,34 +367,22 @@ def test_poll_progress_handles_failure(mock_get):
     assert data == {"progress": 0, "eta_relative": 0, "textinfo": ""}
 
 
-@patch("src.engines.stable_diffusion_engine.is_demo_mode", return_value=True)
-def test_run_returns_demo_placeholder(mock_demo):
+def test_sd_pipeline_has_no_demo_placeholder():
+    from src.engines import stable_diffusion_engine
     from src.engines.stable_diffusion_engine import SDPipeline
-    pipe = SDPipeline()
-    result = pipe.txt2img(prompt="t", negative_prompt="b", width=64, height=64).run()
-    assert len(result.images) == 1
-    assert result.images[0].size == (512, 512)
-    assert result.seed == -1
+
+    assert not hasattr(SDPipeline, "run_demo")
+    assert not hasattr(stable_diffusion_engine, "_demo_placeholder")
 
 
-@patch("src.engines.stable_diffusion_engine.is_demo_mode", return_value=False)
 @patch("src.engines.stable_diffusion_engine.requests.post")
-def test_run_realtime_sd_delegates_to_pipeline(mock_post, mock_demo):
+def test_run_realtime_sd_delegates_to_pipeline(mock_post):
     from src.engines.stable_diffusion_engine import run_realtime_sd
     mock_post.return_value = _make_mock_response()
     img = Image.new("RGB", (64, 64))
     result = run_realtime_sd(img, prompt="test", negative_prompt="bad")
     assert isinstance(result, Image.Image)
     mock_post.assert_called_once()
-
-
-@patch("src.engines.stable_diffusion_engine.is_demo_mode", return_value=True)
-def test_run_realtime_sd_demo_returns_placeholder(mock_demo):
-    from src.engines.stable_diffusion_engine import run_realtime_sd
-    img = Image.new("RGB", (256, 256))
-    result = run_realtime_sd(img, prompt="test", negative_prompt="bad")
-    assert isinstance(result, Image.Image)
-    assert result.size == (256, 256)
 
 
 def test_engine_registry_exports_run_realtime_sd():

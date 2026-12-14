@@ -98,16 +98,12 @@ def get_copilot_response(user_msg: str) -> str:
             history=recent_history,
             model="deepseek-v4-pro"  # Use Pro model for higher quality chat guidance
         )
-    except LLMNotConfiguredError:
-        logger.info("Copilot offline demo mode: DEEPSEEK_API_KEY not configured")
-        response = (
-            "当前处于【离线演示模式】（未配置 DEEPSEEK_API_KEY）。\n\n"
-            "您可以继续浏览示范工程的所有空间诊断、3D 沙盘、预置策略与图纸导出功能；"
-            "如需实时 AI 规划问答，请点击顶部“系统设置”填写个人 DeepSeek API Key。"
-        )
+    except LLMNotConfiguredError as exc:
+        logger.warning("Copilot unavailable: LLM not configured (%s)", exc)
+        return f"⚠️ {exc}"
     except Exception as e:
         logger.error(f"Copilot LLM call failed: {e}")
-        response = f"⚠️ 对不起，AI 助理连接超时（{e}）。请检查您的网络设置或 DeepSeek API 密钥。"
+        return f"⚠️ AI 助理连接失败（{e}）。请检查网络设置、UrbanDraw 登录状态或个人 API 密钥。"
 
     # 4. Commit to history (cap at 50 messages = 25 turns)
     cur_hist = list(get_state("copilot_history") or [])

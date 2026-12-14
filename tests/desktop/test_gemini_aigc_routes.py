@@ -214,7 +214,7 @@ def test_stage15_upload_reference_and_gemini_render_pipeline(tmp_path: Path, mon
         assert ba_json["before_image_url"] == up_json["image_url"]
 
 
-def test_stage15_render_propagates_insufficient_balance_fallback_code(tmp_path: Path, monkeypatch) -> None:
+def test_stage15_render_fails_honestly_on_402_without_offline_fallback(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("UD_SESSION_TOKEN", raising=False)
     _isolate_gemini_env(monkeypatch)
     cfg_dir = tmp_path / ".ultimatedesign"
@@ -231,12 +231,20 @@ def test_stage15_render_propagates_insufficient_balance_fallback_code(tmp_path: 
             "账户余额不足（当前 ¥0.12，本次预冻结需 ¥0.45）",
             status_code=402,
             code="insufficient_balance",
+            details={"required_prehold_yuan": "0.45", "balance_yuan": "0.12"},
         )
 
     monkeypatch.setattr("src.engines.gemini_image_engine.GeminiImageEngine.generate", _raise_402)
 
     app = create_app()
     with TestClient(app) as client:
+        # Offline provider is permanently rejected with HTTP 400
+        off_res = client.post(
+            "/api/v1/aigc/stage15/render",
+            json={"provider": "offline", "prompt": "禁止离线概念合成"},
+        )
+        assert off_res.status_code == 400
+
         rd_res = client.post(
             "/api/v1/aigc/stage15/render",
             json={
@@ -262,15 +270,12 @@ def test_stage15_render_propagates_insufficient_balance_fallback_code(tmp_path: 
                 break
             time.sleep(0.05)
 
-        assert job_data.get("status") == "succeeded", job_data
-        result_data = job_data.get("result", {})
-        assert result_data.get("engine") == "deterministic_concept_synthesis"
-        assert result_data.get("fallback_code") == "insufficient_balance"
-        assert "余额不足" in str(result_data.get("fallback_reason", ""))
-
-        sidecar_meta = json.loads(out_path.with_suffix(".json").read_text(encoding="utf-8"))
-        assert sidecar_meta["fallback_code"] == "insufficient_balance"
-        assert "余额不足" in sidecar_meta["fallback_reason"]
+        assert job_data.get("status") == "failed", job_data
+        assert job_data.get("error_status") == 402
+        assert job_data.get("error_code") == "insufficient_balance"
+        assert "余额不足" in str(job_data.get("error", ""))
+        assert not out_path.exists(), "Must NEVER generate a fake offline PNG on 402!"
+        assert not out_path.with_suffix(".json").exists()
 
 
 def test_stage15_render_forwards_verbatim_and_flexible_reference_options(tmp_path: Path, monkeypatch) -> None:
@@ -389,6 +394,8 @@ def test_cross_origin_gemini_host_change_does_not_leak_old_key(tmp_path: Path, m
 
 def test_deliverable_filename_path_traversal_and_stage15_missing_refs_rejected(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("UD_SESSION_TOKEN", raising=False)
+    _isolate_gemini_env(monkeypatch)
+    monkeypatch.setenv("GEMINI_API_KEY", "test_live_gemini_key_refs")
     monkeypatch.setattr("src.config.paths.get_writable_output_dir", lambda: tmp_path)
     monkeypatch.setattr("desktop.backend.main.get_writable_output_dir", lambda: tmp_path)
     monkeypatch.setattr("desktop.backend.routers.delivery_skills.get_writable_output_dir", lambda: tmp_path)

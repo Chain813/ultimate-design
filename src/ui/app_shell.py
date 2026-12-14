@@ -482,18 +482,11 @@ def render_engine_status_alert():
         if not status.sd: alerts.append('<div style="display:flex;align-items:center;gap:18px"><span style="font-size:26px">🎨</span><div><strong style="color:#ff3b30;font-size:15px;display:block;font-weight:700">视觉渲染引擎 (Stable Diffusion) 未启动</strong><p style="color:#48484a;font-size:13px;margin:4px 0 0 0">请启动 SD WebUI 并开启 --api 模式 (端口 7860)</p></div></div>')
         if not status.gemma: alerts.append('<div style="display:flex;align-items:center;gap:18px"><span style="font-size:26px">🧠</span><div><strong style="color:#ff3b30;font-size:15px;display:block;font-weight:700">决策博弈引擎 未就绪</strong><p style="color:#48484a;font-size:13px;margin:4px 0 0 0">请在终端运行: <code>ollama run deepseek-v4-pro</code></p></div></div>')
         st.markdown(f'<div style="background:rgba(255,59,48,0.05);border:1px solid rgba(255,59,48,0.15);border-radius:16px;padding:22px 28px;margin:30px 0;display:flex;flex-direction:column;gap:20px;box-shadow:0 8px 30px rgba(0,0,0,0.04);backdrop-filter:blur(25px)">{"".join(alerts)}</div>', unsafe_allow_html=True)
-        col_demo, _ = st.columns([1, 3])
-        with col_demo:
-            if st.button("🎭 切换演示模式", key="demo_toggle_alert"):
-                st.session_state["demo_mode"] = not st.session_state.get("demo_mode", False); st.rerun()
-    if st.session_state.get("demo_mode", False):
-        st.markdown('<div style="background:rgba(74,222,128,0.1);border:1px solid rgba(74,222,128,0.3);border-radius:10px;padding:10px 18px;margin-top:8px"><span style="color:#4ADE80;font-weight:700">🎭 演示模式已激活</span></div>', unsafe_allow_html=True)
 
 
 def render_presentation_toggle():
     with st.sidebar, st.expander("🎬 演示控制", expanded=False):
         st.session_state["presentation_mode"] = st.toggle("演示模式", value=st.session_state.get("presentation_mode", False), key="pres_toggle")
-        st.session_state["demo_mode"] = st.toggle("离线演示", value=st.session_state.get("demo_mode", False), key="demo_toggle_sidebar")
 
 
 def render_settings_panel():

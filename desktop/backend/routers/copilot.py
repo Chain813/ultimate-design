@@ -10,8 +10,13 @@ from fastapi import APIRouter, Body, Depends, HTTPException
 from desktop.backend.deps import sse_response, verify_session_token
 from src.config.site import get_site_city, get_site_desc, get_site_district, get_site_name
 from src.core.runtime_adapter import get_active_project_id, runtime_state
-from src.engines.llm_engine import call_llm_engine_stream
-from src.workflow.stage_data_bus import STAGE_MAP, load_stage_output
+from src.engines.llm_engine import (
+    LLM_UNCONFIGURED_MESSAGE,
+    call_llm_engine_stream,
+    is_llm_configured,
+    is_llm_error_text,
+)
+from src.workflow.stage_data_bus import load_stage_output
 
 logger = logging.getLogger("ultimateDESIGN.backend.copilot")
 
@@ -46,7 +51,7 @@ def _build_stage_bus_summary() -> str:
             bus = {}
 
     if not bus:
-        return "当前工程暂未产生自定义阶段数据，使用基准示范数据。"
+        return "当前工程暂未产生阶段推演记录。"
 
     lines: list[str] = []
     for k, v in sorted(bus.items()):
@@ -55,64 +60,6 @@ def _build_stage_bus_summary() -> str:
             val_str = val_str[:220] + "..."
         lines.append(f"- {k}: {val_str}")
     return "\n".join(lines[:30])
-
-
-def _build_offline_copilot_fallback(
-    user_msg: str,
-    active_stage: str | None,
-    city_name: str,
-    site_name: str,
-    target_plot: dict[str, Any] | None,
-    citations: list[dict[str, Any]],
-) -> str:
-    """Build an intelligent RAG + Stage Bus grounded answer when LLM API is offline or returns 401."""
-    stage_code = (active_stage or "04").strip()
-    if stage_code.isdigit() and len(stage_code) == 1:
-        stage_code = f"0{stage_code}"
-    stage_title = STAGE_MAP.get(stage_code, f"阶段 {stage_code}")
-
-    plot_name = (
-        target_plot.get("name", "长春水产大市场")
-        if isinstance(target_plot, dict)
-        else "核心优先更新单元"
-    )
-    plot_mpi = (
-        target_plot.get("mpi", 88.5)
-        if isinstance(target_plot, dict)
-        else 88.5
-    )
-    plot_issues = (
-        target_plot.get("issues", ["存量空间低效利用", "慢行与绿地开敞空间不足"])
-        if isinstance(target_plot, dict)
-        else ["存量空间低效利用", "慢行与绿地开敞空间不足"]
-    )
-
-    cite_lines: list[str] = []
-    for idx, c in enumerate(citations[:3]):
-        src = c.get("source", "国家与地方规划规范")
-        snippet = str(c.get("content", "")).strip()
-        if len(snippet) > 160:
-            snippet = snippet[:160] + "..."
-        cite_lines.append(f"{idx + 1}. **《{src}》**：{snippet}")
-
-    cite_block = (
-        "\n".join(cite_lines)
-        if cite_lines
-        else "1. **《中共中央办公厅 国务院办公厅关于持续推进城市更新行动的意见》**：坚持保护优先、留改拆并举，以存量提质改造和渐进式微更新为主线。"
-    )
-
-    return (
-        f"针对您关于「**{user_msg}**」的规划咨询，结合当前【**{city_name}·{site_name}**】项目上下文与混合 RAG 法规库检索结果，给出如下专业建议：\n\n"
-        f"#### 1. 当前工程阶段与靶向地块状态\n"
-        f"- **所在阶段**：`Stage {stage_code} · {stage_title}`\n"
-        f"- **锁定靶向地块**：**{plot_name}**（AHP-MPI 综合评分：**{plot_mpi}**）\n"
-        f"- **关键空间痛点**：{'；'.join(str(x) for x in plot_issues[:3])}\n\n"
-        f"#### 2. 混合 RAG 法规与标准条文依据\n"
-        f"{cite_block}\n\n"
-        f"#### 3. 规划师操作与设计控制建议\n"
-        f"- **刚性底线管控**：严格落实核心保护范围与风貌协调区分级限高（9m–18m），控制核心地块容积率 FAR ≤ 1.4、建筑密度 ≤ 35%、绿地率 ≥ 25%。\n"
-        f"- **跨阶段协同流转**：建议在锁定靶向地块后，将上述法规约束带入多主体博弈剧场（Stage 07）与法定城市设计导则（Stage 12），确保“空间诊断—博弈共识—图则交付”证据链闭环。"
-    )
 
 
 @router.get("/history")
@@ -148,6 +95,8 @@ def stream_copilot_chat(payload: dict[str, Any] = Body(default_factory=dict)):
     ).strip()
     if not user_msg:
         raise HTTPException(status_code=400, detail="消息内容 message 不能为空")
+    if not is_llm_configured():
+        raise HTTPException(status_code=400, detail=LLM_UNCONFIGURED_MESSAGE)
 
     active_stage = payload.get("active_stage") or payload.get("stage")
     active_stage_str = str(active_stage).strip() if active_stage is not None else None
@@ -212,7 +161,7 @@ def stream_copilot_chat(payload: dict[str, Any] = Body(default_factory=dict)):
         }
 
         accumulated = ""
-        use_fallback = False
+        error_msg = ""
 
         try:
             for chunk in call_llm_engine_stream(
@@ -222,31 +171,25 @@ def stream_copilot_chat(payload: dict[str, Any] = Body(default_factory=dict)):
                 history=recent_openai_history,
             ):
                 piece = str(chunk or "")
-                if any(
-                    err_kw in piece
-                    for err_kw in ("错误：未配置 DEEPSEEK_API_KEY", "DeepSeek 报错:", "无法连接到 DeepSeek API", "LLM 引擎异常:")
-                ):
-                    use_fallback = True
+                if not accumulated and is_llm_error_text(piece):
+                    error_msg = piece.strip()
                     break
                 accumulated += piece
+                if is_llm_error_text(accumulated):
+                    error_msg = accumulated.strip()
+                    break
                 yield {"type": "token", "content": piece, "token": piece}
         except Exception as exc:
-            logger.warning("Copilot stream fallback triggered: %s", exc)
-            use_fallback = True
+            logger.warning("Copilot stream error: %s", exc)
+            error_msg = str(exc) or "AI 规划助手调用失败，请检查网络连接或大模型配置。"
 
-        if use_fallback or len(accumulated.strip()) < 20:
-            fallback_text = _build_offline_copilot_fallback(
-                user_msg=user_msg,
-                active_stage=active_stage_str,
-                city_name=city_name,
-                site_name=site_name,
-                target_plot=target_plot if isinstance(target_plot, dict) else None,
-                citations=citations,
-            )
-            accumulated = fallback_text
-            for i in range(0, len(fallback_text), 48):
-                piece = fallback_text[i : i + 48]
-                yield {"type": "token", "content": piece, "token": piece}
+        if error_msg or is_llm_error_text(accumulated):
+            yield {
+                "type": "error",
+                "active_stage": active_stage_str,
+                "message": error_msg or "大模型未返回有效回答，请检查模型配置或账户余额后重试。",
+            }
+            return
 
         cur_history = _get_history_list()
         cur_history.append({

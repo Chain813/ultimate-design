@@ -89,12 +89,17 @@ def test_stage08_and_stage10_read_upstream_consensus():
 
 
 def test_stage12_guideline_and_metrics_consistency():
-    """验证 Stage 12 导则与管控指标体系严格遵循控规红线。"""
-    # 读取基准或已生成的导则
+    """验证 Stage 12 导则写入 StageDataBus 后保持控规红线一致性（无预置离线假文本）。"""
+    sample_guideline = (
+        "# 伪满皇宫周边街区更新规划设计·法定城市设计导则\n\n"
+        "## 第二章 靶向地块管控\n"
+        "靶向地块【长春水产大市场】容积率严格控制在1.4以内，建筑密度≤35%，建筑限高9-18m。"
+    )
+    save_stage_output("12", SK.DESIGN_GUIDELINE, sample_guideline)
     guideline = load_stage_output("12", SK.DESIGN_GUIDELINE)
     assert guideline is not None
     assert "伪满皇宫" in guideline
-    assert "长春水产大市场" in guideline or "靶向" in guideline or "1.4" in guideline
+    assert "长春水产大市场" in guideline and "1.4" in guideline
 
 
 def test_stage13_autocad_dxf_vector_generation(tmp_path):

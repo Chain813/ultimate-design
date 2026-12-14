@@ -747,18 +747,9 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
         setAiReportText(
           (prev) =>
             prev ||
-            `### 全息空间问题诊断报告 (${activePlot?.name || "核心片区"})\n\n` +
-              `- **空间开发与形态诊断**：当前靶向单元现状容积率 FAR=${Number(
-                activePlot?.far ?? 1.82
-              ).toFixed(2)}，建筑密度 BCR=${bcrToPercent(activePlot?.bcr, 0).toFixed(
-                1
-              )}%，存在核心街坊内部肌理破碎与公服配套缺口。\n` +
-              `- **全路网句法瓶颈**：局部支路与主干路衔接断头，步行整合度 R400m 与全局 Rn 存在梯度差，建议打通慢行微循环。\n` +
-              `- **微气候与绿视感知**：街景平均绿视率 GVI=${percentPointValue(
-                activePlot?.gvi_mean,
-                0
-              ).toFixed(1)}%，街道峡谷建议植入口袋公园与立体绿化通廊。\n\n` +
-              `> 当前展示基于本地 DuckDB 空间指标引擎生成的结构化基线诊断；如需启用云端大模型深度推演，可点击下方「打开设置配置密钥」。`
+            `### 无法生成 AI 诊断报告\n\n> ${
+              errMsg || "未连接 AI 大模型服务"
+            }\n\n请点击下方「打开设置配置密钥」，一键登录 UrbanDraw 云端账号或填写个人 API Key / 本地 Ollama 后重试。`
         );
       }
     );
@@ -799,27 +790,14 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
         () => {
           setResourceStreaming(false);
         },
-        (_err) => {
+        (err) => {
           setResourceStreaming(false);
-          const fallbackTitle =
-            analysisType === "culture"
-              ? "历史文化风貌与紫线保护专项评估"
-              : analysisType === "industry"
-              ? "产业业态活力与商业 POI 结构评估"
-              : "人口年龄结构与职住平衡专项分析";
+          const errMsg = err instanceof Error ? err.message : String(err || "未连接 AI 大模型服务");
           setResourceTexts((prev) => ({
             ...prev,
             [analysisType]:
               prev[analysisType] ||
-              `#### ${fallbackTitle}\n\n` +
-                `- **评估单元**：${activePlot?.name || "核心更新片区"} (${
-                  activePlot?.plot_id || "PLOT-01"
-                })\n` +
-                `- **核心结论**：基于 DuckDB 矢量空间融合结果，该片区历史建筑留存 ${Number(
-                  activePlot?.hist_bldg_count ?? 4
-                )} 处，POI 密度达 ${Number(activePlot?.poi_density ?? 62).toFixed(
-                  1
-                )} 个/km²，建议结合混合 RAG 控规条文实施渐进式有机织补。`,
+              `### 无法生成专项分析\n\n> ${errMsg}\n\n请先在右上角「设置」中一键登录 UrbanDraw 云端账号，或配置个人 API Key / 本地 Ollama 后重试。`,
           }));
         }
       );

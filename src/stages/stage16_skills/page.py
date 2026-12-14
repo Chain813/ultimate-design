@@ -18,7 +18,6 @@ from src.ui.design_system import render_page_banner
 from src.ui.streamlit_compat import stretch_width
 
 from src.stages.stage16_skills.logic import (
-    _build_fallback_simulation_data,
     _is_changchun_default_site,
     get_skill_conflict_scenarios,
 )
@@ -203,8 +202,9 @@ def render_page() -> None:
                     elif "```" in res_text:
                         res_text = res_text.split("```")[1].split("```")[0]
                     data = json.loads(res_text.strip())
-                except Exception:
-                    data = _build_fallback_simulation_data(selected_scen, site_name, city_name)
+                except Exception as exc:
+                    st.error(f"听证会大模型推演失败：{exc}。请先在系统设置中登录 UrbanDraw 或配置个人 API Key。")
+                    return
 
             for item in data["dialogue"]:
                 role = item["role"]

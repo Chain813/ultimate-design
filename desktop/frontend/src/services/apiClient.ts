@@ -295,8 +295,26 @@ export function streamSSE(
             }
             try {
               const parsed = JSON.parse(rawData);
+              if (
+                currentEvent === "error" ||
+                (parsed &&
+                  typeof parsed === "object" &&
+                  (parsed.type === "error" || parsed.event === "error"))
+              ) {
+                const errMsg =
+                  (parsed &&
+                    typeof parsed === "object" &&
+                    (parsed.message || parsed.detail || parsed.error)) ||
+                  "AI 服务调用失败，请检查账号登录、余额或模型设置。";
+                onError?.(new Error(String(errMsg)));
+                return;
+              }
               onEvent(parsed, currentEvent);
             } catch (_parseErr) {
+              if (currentEvent === "error") {
+                onError?.(new Error(rawData || "AI 服务调用失败"));
+                return;
+              }
               onEvent({ text: rawData, chunk: rawData }, currentEvent);
             }
           }

@@ -246,8 +246,8 @@ export function useVisualStudio() {
     geminiModel: string;
     geminiModelLabel: string;
   }>({
-    effectiveProvider: "offline",
-    effectiveLabel: "内置离线预览（配置云端密钥后可生成写实效果图）",
+    effectiveProvider: "unconfigured",
+    effectiveLabel: "未连接生图服务（请登录 UrbanDraw 或配置密钥）",
     geminiConfigured: false,
     geminiModel: "gemini-nano-banana-3",
     geminiModelLabel: "Nano Banana 3",
@@ -333,8 +333,8 @@ export function useVisualStudio() {
           const ps = res.image_provider_status;
           const activeModel = ps.gemini_model || "gemini-nano-banana-3";
           setProviderStatus({
-            effectiveProvider: ps.effective_provider || "offline",
-            effectiveLabel: ps.effective_label || "内置离线概念合成",
+            effectiveProvider: ps.effective_provider || "unconfigured",
+            effectiveLabel: ps.effective_label || "未连接生图服务",
             geminiConfigured: Boolean(ps.gemini_configured),
             geminiModel: activeModel,
             geminiModelLabel: ps.gemini_model_label || "Nano Banana 3",
@@ -357,7 +357,7 @@ export function useVisualStudio() {
                 outputPath: g.output_path || g.file_path || "",
                 createdAt: g.created_at || "刚生成",
                 controlMode: g.control_mode || "地块三维白模",
-                engineLabel: g.engine_label || "内置离线概念合成",
+                engineLabel: g.engine_label || "云端生图",
                 aspectRatio: g.aspect_ratio || "",
                 imageSize: g.image_size || "",
               };
@@ -398,9 +398,17 @@ export function useVisualStudio() {
           releaseStream(ctrl);
           setStage10Streaming(false);
         },
-        () => {
+        (err) => {
           releaseStream(ctrl);
           setStage10Streaming(false);
+          if (!acc) {
+            setStage10Outputs((prev) => ({
+              ...prev,
+              [topicKey]: `### 深化生成失败\n\n> ${
+                err?.message || "未连接 AI 大模型服务，请在右上角「设置」中一键登录 UrbanDraw 或配置模型密钥。"
+              }`,
+            }));
+          }
         }
       )
     );
@@ -460,8 +468,8 @@ export function useVisualStudio() {
     if (providerStatus.effectiveProvider === "sd_webui") {
       return "本地算力 · ¥0.00";
     }
-    if (providerStatus.effectiveProvider === "offline" || !providerStatus.geminiConfigured) {
-      return "离线概念合成 · 免费";
+    if (providerStatus.effectiveProvider !== "gemini" || !providerStatus.geminiConfigured) {
+      return "尚未连接云端生图服务";
     }
     if (selectedGeminiModel === "gemini-3.1-flash-lite-image") {
       return "按 Token 实结 · 约 ¥0.29/张";
@@ -941,15 +949,13 @@ export function useVisualStudio() {
               });
               setAigcFeedback(null);
             } else if (fallbackReason) {
-              setAigcFeedbackTone("info");
+              setAigcFeedbackTone("error");
               if (fallbackCode === "auth_error") {
                 setAigcFeedback(
                   `生图密钥无效或未授权：${fallbackReason}。请打开「生图 API 设置」核对密钥与地址。`
                 );
               } else {
-                setAigcFeedback(
-                  `云端接口暂未连通（${fallbackReason}），已切换为离线预览。`
-                );
+                setAigcFeedback(`生图失败：${fallbackReason}`);
               }
             } else {
               setAigcFeedbackTone("success");

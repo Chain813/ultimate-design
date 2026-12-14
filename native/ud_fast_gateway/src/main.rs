@@ -1424,7 +1424,7 @@ fn handle_health(stream: &mut TcpStream, req: &HttpRequest, state: &GatewayState
         .join("rag_knowledge.json")
         .exists();
     let llm_configured = check_llm_configured(state);
-    let mode = if llm_configured { "online" } else { "demo" };
+    let mode = if llm_configured { "online" } else { "unconfigured" };
     let backend_ready = state.is_backend_ready();
 
     let payload = JsonValue::Object(vec![

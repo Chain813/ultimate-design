@@ -9,24 +9,8 @@ import sys
 
 
 def is_demo_mode() -> bool:
-    """Return True when running in explicit demo mode or bare CLI outside Desktop/Streamlit."""
-    if os.getenv("UD_DEMO_MODE") == "1":
-        return True
-    if os.getenv("FORCE_REAL_LLM") == "1":
-        return False
-    if os.getenv("UD_DESKTOP_MODE") == "1":
-        return False
-    st_mod = sys.modules.get("streamlit")
-    if st_mod is None:
-        return True
-    try:
-        from streamlit.runtime.scriptrunner import get_script_run_ctx
-
-        if get_script_run_ctx() is None:
-            return True
-    except Exception:
-        return True
-    return bool(st_mod.session_state.get("demo_mode", False))
+    """Offline demo mode has been permanently removed; always returns False."""
+    return False
 
 
 def is_mobile_client() -> bool:

@@ -274,29 +274,36 @@ def synthesize_design_brief(ctx: DesignContext) -> str:
 ## 图纸绘制与工程交付要点
 （包含 CAD/DXF 矢量图层划分、控规指标法定审查、施工图与视廊退界管控）"""
 
-    result = call_llm_engine(
-        prompt=prompt,
-        system_prompt="你是城市设计总负责人，擅长将各阶段分析结论与多主体博弈共识转化为可执行的设计指令。输出必须因地制宜、结构清晰、数据具体、严禁套用虚假地名或固定模板。",
-        model="deepseek-v4-pro",
-    )
+    from src.engines.llm_engine import LLMNotConfiguredError, is_llm_configured
+
+    result = ""
+    if is_llm_configured():
+        try:
+            result = call_llm_engine(
+                prompt=prompt,
+                system_prompt="你是城市设计总负责人，擅长将各阶段分析结论与多主体博弈共识转化为可执行的设计指令。输出必须因地制宜、结构清晰、数据具体、严禁套用虚假地名或固定模板。",
+                model="deepseek-v4-pro",
+            )
+        except LLMNotConfiguredError:
+            result = ""
 
     if not result or len(result) < 150 or "## 靶向地块定位与更新指引" not in result:
+        consensus_body = (
+            (ctx.negotiation_result or ctx.strategy_matrix or ctx.diagnosis_report or "").strip()[:1000]
+            or f"- 围绕【{target_name}】现状问题（{target_issues}）按法定控规指标（FAR≤{far_max}，限高≤{height_max}m，绿地率≥{green_min}%）推进协商与更新。"
+        )
         result = (
             f"## 靶向地块定位与更新指引\n"
             f"- 靶向地块：{target_name}（MPI: {target_mpi}，{target_priority}）\n"
-            f"- 更新模式与功能定位：基于{land_use}属性的因地制宜高品质更新示范地块\n"
-            f"- 规划控制指标：容积率≤{far_max}，建筑密度≤{density_max}%，绿地率≥{green_min}%，建筑高度≤{height_max}m\n"
-            f"- 风貌与微气候控制要点：延续属地风貌基调，结合微气候被动式设计，营造开敞舒适微环境\n\n"
+            f"- 用地属性：{land_use}\n"
+            f"- 规划控制指标：容积率≤{far_max}，建筑密度≤{density_max}%，绿地率≥{green_min}%，建筑高度≤{height_max}m\n\n"
             f"## 核心问题与博弈共识\n"
-            f"- 居民与使用者诉求：彻底解决{target_issues}，配建连续慢行系统、便民活动场所与适老无障碍环境；\n"
-            f"- 投资运营商诉求：通过高附加值业态与复合功能导入保障投资回报，合理核定有效运营面积；\n"
-            f"- 规划师监督底线：严守容积率≤{far_max}与限高≤{height_max}m刚性底线，落实法定绿地率与视廊管控。\n\n"
+            f"{consensus_body}\n\n"
             f"## 空间策略与 AIGC 控制关键词\n"
-            f"- 核心控制关键词：{target_name}空间织补、复合活力界面、立体生态绿道、适老友好社区、微气候通廊\n"
-            f"- 空间形态策略：针灸式微更新改造，打通毛细路网微循环，保留重要空间肌理并织补公共界面。\n\n"
+            f"- 核心控制关键词：{target_name}、{land_use}、FAR≤{far_max}、限高≤{height_max}m、绿地率≥{green_min}%\n\n"
             f"## 图纸绘制与工程交付要点\n"
-            f"- 矢量工程图纸严格套用 GB/T 城乡规划 AutoCAD 2000 DXF 标准图层与 1:1 米制世界坐标系；\n"
-            f"- 重点对账【{target_name}】的容积率、建筑密度、绿地率与退线要求，确保法定图则指标闭环。"
+            f"- 矢量工程图纸采用 GB/T 城乡规划 AutoCAD 2000 DXF 标准图层与 1:1 米制坐标系；\n"
+            f"- 对账【{target_name}】的容积率、建筑密度、绿地率与退线要求。"
         )
 
     return result

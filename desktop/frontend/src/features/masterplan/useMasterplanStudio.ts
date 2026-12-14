@@ -301,9 +301,16 @@ export function useMasterplanStudio({ tab, inspectorTarget, stageTarget }: Studi
           releaseStream(ctrl);
           setStructureStreaming(false);
         },
-        () => {
+        (err) => {
           releaseStream(ctrl);
           setStructureStreaming(false);
+          if (!acc) {
+            setSpatialStructureNarrative(
+              `### 空间结构推演失败\n\n> ${
+                err?.message || "未连接 AI 大模型服务，请先在右上角「设置」中一键登录 UrbanDraw 或配置模型密钥。"
+              }`
+            );
+          }
         }
       )
     );

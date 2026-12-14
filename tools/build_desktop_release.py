@@ -237,18 +237,13 @@ def stage_standalone_workspace() -> None:
     if rag_src.exists():
         shutil.copy2(rag_src, BUNDLED_WORKSPACE / "data" / "rag_knowledge.json")
 
-    # 6. Pre-baked GeoParquet cache & sanitized Offline Demo Mode outputs
+    # 6. Pre-baked GeoParquet cache (no pre-baked offline AI demo outputs)
     pq_src = REPO_ROOT / "data" / "projects" / "changchun_default" / "cache_geoparquet"
     if pq_src.exists():
         pq_dst = BUNDLED_WORKSPACE / "data" / "projects" / "changchun_default" / "cache_geoparquet"
         pq_dst.mkdir(parents=True, exist_ok=True)
         for pf in pq_src.glob("*.parquet"):
             shutil.copy2(pf, pq_dst / pf.name)
-    demo_src = REPO_ROOT / "data" / "projects" / "changchun_default" / "demo_outputs.json"
-    if demo_src.exists():
-        demo_dst = BUNDLED_WORKSPACE / "data" / "projects" / "changchun_default" / "demo_outputs.json"
-        demo_dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(demo_src, demo_dst)
 
     # 7. Essential static files (water.geojson + flowcharts/previews; skips 3.8 GB atlas/exhibition boards & retired shadow GeoJSON)
     static_dst = BUNDLED_WORKSPACE / "static"

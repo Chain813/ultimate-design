@@ -11,7 +11,6 @@
 | [setup_dev.ps1](setup_dev.ps1) | 准备 Python 3.13、依赖、空间扩展和配置模板，需要时构建前端 | Electron 依赖另装。参数见[启动指南](../docs/handover/GETTING_STARTED.md) |
 | [check_docs_links.py](check_docs_links.py) | 检查指定 Markdown 文档的相对路径和个人目录 | 只检查本地目标是否存在，忽略代码块与外部 URL |
 | [generate_thesis_scaffold.py](generate_thesis_scaffold.py) | 创建五个分类目录、图册目录、DOCX 骨架和整理说明 | 可能覆盖同名文件。参阅[字段说明](../docs/handover/THESIS_GUIDE.md) |
-| [export_demo_outputs.py](export_demo_outputs.py) | 从已有结果筛选长春工程预置内容 | 默认写入仓库样例，用 `--out` 指定检查副本，先核对来源和隐私 |
 
 ```powershell
 .\.venv\Scripts\python.exe scripts/check_docs_links.py

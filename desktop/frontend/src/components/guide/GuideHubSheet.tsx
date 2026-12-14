@@ -234,7 +234,7 @@ export function GuideHubSheet() {
                     无需联网即可运行核心空间计算
                   </div>
                   <p className="mt-1 text-[12.5px] leading-[1.6] text-[var(--label-secondary)]">
-                    三维底图、路网句法、地块评分、体块联动及 2.5D DXF / 图册导出均在本地离线完成；未配密钥时，三方协商、导则成文与 AI 生图会自动回退为离线示范模板或概念预览。
+                    三维底图、路网句法、地块评分、体块联动及 2.5D DXF / 图册导出均在本地完成；三方协商、导则成文与 AI 效果图生成需在「设置」中一键登录 UrbanDraw 云端账号，或配置个人 API Key / 本地 Ollama 与 SD WebUI。
                   </p>
                 </div>
               </div>

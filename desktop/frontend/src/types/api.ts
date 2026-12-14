@@ -53,10 +53,10 @@ export interface EngineStatusHud {
   llm_provider?: string;
   llm_model?: string;
   llm_configured?: boolean;
-  mode?: "online" | "demo";
+  mode?: "online" | "unconfigured";
   sd_configured?: boolean;
   sd_url?: string;
-  image_provider?: "auto" | "gemini" | "sd_webui" | "offline" | string;
+  image_provider?: "auto" | "gemini" | "sd_webui" | string;
   gemini_image_configured?: boolean;
   rag_rules_count?: number;
   total_buildings?: number;

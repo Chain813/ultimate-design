@@ -3,19 +3,34 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 
 from docx import Document
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from desktop.backend.main import create_app
+from src.engines.gemini_image_engine import GeminiImageResult
 
 
 def test_stage15_and_stage12_stage13_frontend_contracts(tmp_path: Path, monkeypatch):
     monkeypatch.delenv("UD_SESSION_TOKEN", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "test_contract_gemini_key")
     monkeypatch.setattr("src.config.paths.get_writable_output_dir", lambda: tmp_path)
     monkeypatch.setattr("desktop.backend.main.get_writable_output_dir", lambda: tmp_path)
     monkeypatch.setattr("desktop.backend.routers.detail_aigc.get_writable_output_dir", lambda: tmp_path)
     monkeypatch.setattr("desktop.backend.routers.delivery_skills.get_writable_output_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        "src.engines.gemini_image_engine.GeminiImageEngine.generate",
+        lambda self, prompt, **kwargs: GeminiImageResult(
+            image=Image.new("RGB", (128, 96), (90, 120, 150)),
+            model=self.model,
+            interaction_id="inter_contract_1",
+            generation_mode=kwargs.get("generation_mode", "gis_guided"),
+            aspect_ratio=kwargs.get("aspect_ratio", "16:9"),
+            image_size=kwargs.get("image_size", "1K"),
+        ),
+    )
 
     app = create_app()
     with TestClient(app) as client:
@@ -55,6 +70,7 @@ def test_stage15_and_stage12_stage13_frontend_contracts(tmp_path: Path, monkeypa
                 "target_plot_name": "测试文化节点",
                 "style_preset": "工业遗产文创园",
                 "control_mode": "depth",
+                "base_image_path": dp_json["output_path"],
                 "prompt": pp_json["polished_prompt"],
                 "negative_prompt": pp_json["negative_prompt"],
                 "width": 512,
@@ -64,6 +80,19 @@ def test_stage15_and_stage12_stage13_frontend_contracts(tmp_path: Path, monkeypa
         )
         assert rd.status_code == 200, rd.text
         rd_json = rd.json()
+        job_id = rd_json["job_id"]
+        deadline = time.time() + 15.0
+        job_status = ""
+        last_job = None
+        while time.time() < deadline:
+            jobs = client.get("/api/v1/system/jobs").json().get("jobs", [])
+            matched = next((j for j in jobs if j.get("job_id") == job_id or j.get("id") == job_id), None)
+            last_job = matched
+            if matched and matched.get("status") in ("succeeded", "failed"):
+                job_status = matched["status"]
+                break
+            time.sleep(0.05)
+        assert job_status == "succeeded", last_job
         assert Path(rd_json["output_path"]).exists()
         assert "工业遗产文创园" in rd_json["job"]["name"]
 

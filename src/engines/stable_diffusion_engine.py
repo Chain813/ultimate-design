@@ -16,7 +16,7 @@ from io import BytesIO
 from typing import Any
 
 import requests
-from PIL import Image, ImageDraw
+from PIL import Image
 
 from src.config.loader import load_global_config
 from src.engines.sd_exceptions import (
@@ -24,7 +24,6 @@ from src.engines.sd_exceptions import (
     SDConnectionError,
     SDTimeoutError,
 )
-from src.utils.runtime_flags import is_demo_mode
 
 logger = logging.getLogger("ultimateDESIGN")
 
@@ -237,9 +236,6 @@ class SDPipeline:
         self._validate_steps()
 
         try:
-            if is_demo_mode() and not self._explicit_base_url:
-                return self.run_demo()
-
             start_time = time.time()
             current_image = None
             last_seed = -1
@@ -278,14 +274,6 @@ class SDPipeline:
                 if step.params.get("image") is None and not has_image:
                     raise ValueError("No image to upscale -- provide image or chain after a generation step")
                 has_image = True
-
-    def run_demo(self) -> SDResult:
-        """Return a placeholder result in demo mode."""
-        img = Image.new("RGB", (512, 512), "#1e293b")
-        draw = ImageDraw.Draw(img)
-        draw.text((128, 240), "AIGC Demo Placeholder", fill="#818cf8")
-        draw.text((128, 270), "SD WebUI not connected", fill="#64748b")
-        return SDResult(images=[img], seed=-1, info={}, elapsed_seconds=0.0)
 
     # ---- Internal execution methods ----
 
@@ -430,9 +418,6 @@ def run_realtime_sd(pil_image, prompt, negative_prompt, steps=20, cfg_scale=7.0,
 
     Preserved for backward compatibility with existing page code.
     """
-    if is_demo_mode():
-        return _demo_placeholder(pil_image)
-
     pipe = SDPipeline()
     pipe.img2img(
         init_image=pil_image,
@@ -451,12 +436,3 @@ def run_realtime_sd(pil_image, prompt, negative_prompt, steps=20, cfg_scale=7.0,
 
     result = pipe.run()
     return result.images[0] if result.images else None
-
-
-def _demo_placeholder(pil_image):
-    w, h = pil_image.size
-    img = Image.new("RGB", (min(w, 1024), min(h, 1024)), "#1e293b")
-    draw = ImageDraw.Draw(img)
-    draw.text((img.width // 6, img.height // 2 - 20), "AIGC Demo Placeholder", fill="#818cf8")
-    draw.text((img.width // 6, img.height // 2 + 10), "请替换 assets/demo_aigc_result.png", fill="#64748b")
-    return img

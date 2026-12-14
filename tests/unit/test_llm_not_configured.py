@@ -17,14 +17,12 @@ def test_is_llm_configured_true_for_real_key(monkeypatch):
 
 
 def test_call_llm_engine_raises_when_not_configured(monkeypatch):
-    monkeypatch.setattr(llm_engine, "_should_use_demo_shortcut", lambda: False)
     monkeypatch.setattr("src.config.user_settings.get_effective_setting", lambda k, default="": "")
     with pytest.raises(llm_engine.LLMNotConfiguredError):
         llm_engine.call_llm_engine("hi")
 
 
 def test_call_llm_engine_stream_raises_when_not_configured(monkeypatch):
-    monkeypatch.setattr(llm_engine, "_should_use_demo_shortcut", lambda: False)
     monkeypatch.setattr("src.config.user_settings.get_effective_setting", lambda k, default="": "")
     with pytest.raises(llm_engine.LLMNotConfiguredError):
         list(llm_engine.call_llm_engine_stream("hi"))
@@ -40,9 +38,9 @@ def test_deai_processor_keeps_original_text_when_llm_unconfigured(monkeypatch):
     assert deai_processor.deai_llm_rewrite(original) == original
 
 
-def test_document_composer_returns_clean_draft_when_llm_unconfigured(monkeypatch):
+def test_document_composer_raises_when_llm_unconfigured(monkeypatch):
     def _raise(*args, **kwargs):
-        raise llm_engine.LLMNotConfiguredError("未配置 DEEPSEEK_API_KEY")
+        raise llm_engine.LLMNotConfiguredError("未连接 AI 大模型服务")
 
     monkeypatch.setattr(llm_engine, "call_llm_engine", _raise)
     sec = document_composer.ReportSection(
@@ -52,9 +50,8 @@ def test_document_composer_returns_clean_draft_when_llm_unconfigured(monkeypatch
         chapter=1,
         strategy="generate",
     )
-    draft = document_composer.generate_single_section(sec, ctx={})
-    assert "离线演示草稿" in draft
-    assert "错误：未配置" not in draft
+    with pytest.raises(llm_engine.LLMNotConfiguredError):
+        document_composer.generate_single_section(sec, ctx={})
 
 
 def test_is_llm_configured_true_for_local_ollama_without_api_key(monkeypatch):
@@ -92,7 +89,6 @@ def test_call_llm_engine_local_ollama_omits_empty_auth_and_parses_native_chat(mo
         return ""
 
     monkeypatch.setenv("UD_LLM_MODEL", "qwen2.5:7b")
-    monkeypatch.setattr(llm_engine, "_should_use_demo_shortcut", lambda: False)
     monkeypatch.setattr(llm_engine, "_augment_with_rag", lambda p, s: s)
     monkeypatch.setattr("src.config.user_settings.get_effective_setting", _fake_setting)
     monkeypatch.setattr(llm_engine.requests, "post", _fake_post)
