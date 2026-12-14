@@ -12,7 +12,7 @@ const steps: Record<InspectorTabId, [short: string, input: string, output: strin
   jobs: ["任务", "后台作业", "运行日志"],
   intake: ["导入", "原始资料", "项目图层"],
   audit: ["质检", "项目图层", "质量报告"],
-  documents: ["文档", "资料与影像", "场地档案"],
+  documents: ["资料", "文档与影像", "场地档案"],
   syntax: ["句法", "道路网络", "路网指标"],
   targeting: ["评分", "地块数据", "目标地块"],
   massing: ["体块", "目标地块", "三维体块"],
@@ -52,7 +52,7 @@ export function FloatingSidebar({ sidebarRef }: { sidebarRef: RefObject<HTMLElem
   // Preserve a folded inspector on self-contained canvases.
   function open(studio: StudioId, task: InspectorTabId) {
     navigateToStudio(studio, task);
-    const onCanvas = (studio === "site" && task === "intake") || studio === "studio" || studio === "nano-banana";
+    const onCanvas = (studio === "site" && (task === "intake" || task === "documents")) || studio === "studio" || studio === "nano-banana";
     if (!onCanvas && !inspectorOpen) setInspectorOpen(true);
   }
 

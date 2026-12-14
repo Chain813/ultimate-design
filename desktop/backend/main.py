@@ -32,6 +32,7 @@ from desktop.backend.routers import (
     gis_catalog,
     nano_banana,
     project_layers,
+    project_materials,
     project_overlays,
     site_assets,
     strategy_plan,
@@ -174,6 +175,7 @@ def create_app() -> FastAPI:
     # and enforces `verify_session_token` on its other endpoints.
     application.include_router(system.router)
     application.include_router(project_layers.router)
+    application.include_router(project_materials.router)
     application.include_router(project_overlays.router)
     application.include_router(
         site_assets.router,

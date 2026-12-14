@@ -1,4 +1,5 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
+import { ProjectMaterialsPanel } from "./ProjectMaterialsPanel";
 import { createPortal } from "react-dom";
 import { DiagnosisStudio } from "../diagnosis/DiagnosisStudio";
 import { SiteStudio } from "./SiteStudio";
@@ -9,6 +10,9 @@ export function SurveyWorkspace({ studio, tab, inspectorTarget }:
   { studio: "site" | "diagnosis"; tab: string; inspectorTarget: HTMLElement | null }) {
   const model = useSurveyWorkspace(studio === "site" ? "assets" : "diagnosis");
   const { setDiagInnerTab, handleFilesSelected, setDragActive } = model;
+  const [misplaced, setMisplaced] = useState(false);
+  const documents = studio === "site" && tab === "documents";
+  useEffect(() => { setMisplaced(false); }, [documents]);
 
   useEffect(() => {
     if (tab === "syntax") setDiagInnerTab("ai-report");
@@ -26,6 +30,10 @@ export function SurveyWorkspace({ studio, tab, inspectorTarget }:
       if (!isFileDrop(event) || !event.dataTransfer?.files.length) return;
       event.preventDefault();
       setDragActive(false);
+      if (documents && Array.from(event.dataTransfer.files).some(file => /\.(pdf|docx|pptx)$/i.test(file.name))) {
+        setMisplaced(true);
+        return;
+      }
       void handleFilesSelected(event.dataTransfer.files);
     };
     document.addEventListener("dragover", drag);
@@ -34,10 +42,11 @@ export function SurveyWorkspace({ studio, tab, inspectorTarget }:
       document.removeEventListener("dragover", drag);
       document.removeEventListener("drop", drop);
     };
-  }, [studio, handleFilesSelected, setDragActive]);
+  }, [studio, documents, handleFilesSelected, setDragActive]);
 
   if (!inspectorTarget) return null;
   return <>
+    {documents && <ProjectMaterialsPanel misplaced={misplaced} onDismiss={() => setMisplaced(false)} />}
     {studio === "site" && tab === "intake" && model.mapDrawMode === "none" && (
       <div data-testid="boundary-drop-target"
         onDragOver={event => { event.preventDefault(); event.stopPropagation(); }}

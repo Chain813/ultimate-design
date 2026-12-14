@@ -68,6 +68,7 @@ async function survey(t) {
   const {SurveyWorkspace}=load("features/site/SurveyWorkspace.tsx",{
     "./useSurveyWorkspace":survey,"react-dom":{createPortal:node=>{ctx.model=node.props.model;return null;}},
     "./BoundaryDownload":{BoundaryDownload:"boundary-download"},
+    "./ProjectMaterialsPanel":{ProjectMaterialsPanel:"materials"},
     "./SiteStudio":{SiteStudio:"site"},"../diagnosis/DiagnosisStudio":{},
   });
   ctx.render=mount(t,()=>{
@@ -75,6 +76,7 @@ async function survey(t) {
     ctx.card=all(tree).find(e=>e.props["data-testid"]==="boundary-drop-target")?.props;
     ctx.button=all(tree).find(e=>e.props["data-testid"]==="canvas-import-boundary")?.props;
     ctx.download=all(tree).find(e=>e.type==="boundary-download")?.props;
+    ctx.materials=all(tree).find(e=>e.type==="materials")?.props;
     ctx.input=all(SiteIntakePanel({model:ctx.model})).find(e=>e.type==="input" && e.props.type==="file")?.props;
     return null;
   });
@@ -250,4 +252,28 @@ test("saved-boundary download uses authenticated bytes; project changes and in-p
     Object.assign(canvas,{activeProjectId:"a",projectViewport:saved});await render();
   }
   assert.equal(requests.length,count+2);assert.equal(clicks.length,2);
+});
+
+test("the documents canvas owns project materials; drops outside do not invoke GIS or automatic extraction",async t=>{
+  let drop;
+  t.mock.method(doc,"addEventListener",(type,handler)=>{if(type==="drop") drop=handler;});
+  const h=await survey(t);
+  assert.equal(h.materials,undefined);
+  h.tab="documents";
+  await h.render();
+  assert.ok(h.materials && !h.materials.misplaced);
+  for(const name of ["方案.PDF","说明.docx","成果.pptx"]){
+    let prevented=false;
+    await act(()=>drop({dataTransfer:{types:["Files"],files:[new File(["synthetic"],name)]},
+      preventDefault(){prevented=true;}}));
+    assert.ok(prevented && h.materials.misplaced);
+    assert.equal(h.requests.length,0);
+    await act(()=>h.materials.onDismiss());
+    assert.equal(h.materials.misplaced,false);
+  }
+  assert.equal(h.clicks+h.picks,0);
+  h.tab="intake";await h.render();
+  assert.equal(h.materials,undefined);
+  await act(()=>drop({dataTransfer:{types:["Files"],files:[new File(["{}"],"地块.geojson")]},preventDefault(){}}));
+  assert.equal(h.requests[0].data.layer_type,"plots");
 });

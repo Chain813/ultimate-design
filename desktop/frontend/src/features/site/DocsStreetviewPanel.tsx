@@ -46,7 +46,7 @@ export function DocsStreetviewPanel({ model }: { model: SurveyWorkspaceModel }) 
   return (
     <div className="px-3.5 pb-4">
       <InspectorSection
-        title="规划文档语义萃取"
+        title="规划文本快速萃取"
         action={
           <AppleButton
             variant="plain"
@@ -55,14 +55,14 @@ export function DocsStreetviewPanel({ model }: { model: SurveyWorkspaceModel }) 
             onClick={() => handleRunMarkitdown(true)}
           >
             <FileText size={12} className="text-[var(--accent)]" />
-            <span>导入文件</span>
+            <span>选取文档</span>
           </AppleButton>
         }
       >
         <div className="space-y-2.5">
           <label className="block space-y-1">
             <span className="text-[11.5px] font-medium text-[var(--label-secondary)]">
-              上位规划文本或调研纪要（支持直接导入 PDF / DOCX / MD）
+              用于阶段分析，不加入项目资料列表。可粘贴文字或导入 PDF / DOCX / MD。
             </span>
             <textarea
               rows={4}

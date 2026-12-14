@@ -4,7 +4,7 @@ import type { InspectorTabId, StudioId, StudioRoute, StudioSubTab } from "../typ
 export type StudioDestination = { studio: StudioId; tab?: InspectorTabId };
 
 export const STUDIOS = [
-  { id: "site", title: "基地建库", tabs: [{ id: "intake", title: "导入" }, { id: "audit", title: "盘点与质检" }, { id: "documents", title: "文档与街景" }] },
+  { id: "site", title: "基地建库", tabs: [{ id: "intake", title: "导入" }, { id: "audit", title: "盘点与质检" }, { id: "documents", title: "项目资料与街景" }] },
   { id: "diagnosis", title: "空间诊断", tabs: [{ id: "syntax", title: "空间句法" }, { id: "targeting", title: "地块评分" }, { id: "massing", title: "体块参数" }] },
   { id: "strategy", title: "博弈共识", tabs: [{ id: "vision", title: "愿景与对标" }, { id: "negotiation", title: "三方协商" }, { id: "matrix", title: "策略矩阵" }] },
   { id: "masterplan", title: "空间规划", tabs: [{ id: "landuse", title: "总图与平衡" }, { id: "systems", title: "四大专项" }] },

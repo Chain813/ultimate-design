@@ -168,7 +168,7 @@ test("all task actions work with the inspector hidden and either sidebar width",
         assert.deepEqual([state.activeStudio,state.activeInspectorTab], [id,task.id]);
         assert.equal(find(task.title)["aria-current"], "step");
         assert.ok(find(task.title).title.includes(" → " + task.title + " → "));
-        assert.equal(drawer().props.hidden,["studio","nano-banana"].includes(id) || task.id === "intake");
+        assert.equal(drawer().props.hidden,["studio","nano-banana"].includes(id) || ["intake","documents"].includes(task.id));
       }
     }
   }
