@@ -993,6 +993,19 @@ def ingest_custom_rag_document(filename: str, file_bytes: bytes) -> str:
 # Streamlit Dual-Track Panel UI
 # ═══════════════════════════════════════════════════════════════
 
+def _site_center(raw: Any) -> Optional[List[float]]:
+    """Accept a valid coordinate pair without inventing a fallback location."""
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2 or any(isinstance(v, bool) for v in raw):
+        return None
+    try:
+        lon, lat = map(float, raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not (-180 <= lon <= 180 and -90 < lat < 90):
+        return None
+    return [lon, lat]
+
+
 def render_site_ingestion_panel(title: Optional[str] = None):
     """Renders the comprehensive dual-track site ingestion panel in Streamlit."""
     header_title = title or "🌐 双轨制地块接入与底模构建平台"
@@ -1002,8 +1015,10 @@ def render_site_ingestion_panel(title: Optional[str] = None):
         saved_site = load_custom_site()
         st.session_state["custom_site_context"] = saved_site if saved_site else {}
 
-    current_site = st.session_state.get("custom_site_context", {})
-    has_custom_active = bool(current_site and current_site.get("center"))
+    current_site = st.session_state.get("custom_site_context") or {}
+    default_center = _site_center(current_site.get("center"))
+    current_site = {**current_site, "center": default_center}
+    has_custom_active = default_center is not None
     has_pending_temp = bool(st.session_state.get("_last_ingested_temp") and not has_custom_active)
     custom_files_count = len(list(DEFAULT_DATA_DIR.glob("*.geojson"))) + len(list(DEFAULT_DATA_DIR.glob("*.json"))) if DEFAULT_DATA_DIR.exists() else 0
 
@@ -1156,21 +1171,20 @@ def render_site_ingestion_panel(title: Optional[str] = None):
 
         with col_b2:
             col_b_lon, col_b_lat, col_b_rad = st.columns(3)
-            default_center = current_site.get("center", [125.34064, 43.90095])
             with col_b_lon:
-                lon_val = st.number_input("中心经度 (Lon)", value=float(default_center[0]), format="%.5f")
+                lon_val = st.number_input("中心经度 (Lon)", value=default_center[0] if default_center is not None else None, format="%.5f")
             with col_b_lat:
-                lat_val = st.number_input("中心纬度 (Lat)", value=float(default_center[1]), format="%.5f")
+                lat_val = st.number_input("中心纬度 (Lat)", value=default_center[1] if default_center is not None else None, format="%.5f")
             with col_b_rad:
                 radius_m = st.number_input("抓取半径范围 (米)", min_value=300, max_value=3000, value=800, step=100)
 
         if st.button("🚀 自动抓取路网与建筑底模 (OSM Fetch)", type="primary", use_container_width=True):
-            try:
-                f_lon = float(lon_val)
-                f_lat = float(lat_val)
-                f_rad = float(radius_m)
-            except (ValueError, TypeError):
-                f_lon, f_lat, f_rad = 125.34064, 43.90095, 800.0
+            center = _site_center([lon_val, lat_val])
+            if center is None or not isinstance(radius_m, (int, float)) or not 300 <= radius_m <= 3000:
+                st.warning("请先填写有效的中心经纬度和抓取半径。")
+                return
+            f_lon, f_lat = center
+            f_rad = float(radius_m)
 
             d_lat = f_rad / 111320.0
             d_lon = f_rad / (111320.0 * math.cos(math.radians(f_lat)))

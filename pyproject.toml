@@ -55,6 +55,7 @@ dev = [
     "pytest>=9.0",
     "pytest-xdist>=3.8",
     "ruff>=0.15",
+    "python-pptx>=1.0",
     "pre-commit>=3.8",
 ]
 gis = [

@@ -235,3 +235,35 @@ def test_render_site_ingestion_panel_smoke():
         render_site_ingestion_panel()
     except Exception as e:
         pytest.fail(f"render_site_ingestion_panel raised an unexpected exception: {e}")
+
+
+@pytest.mark.parametrize(
+    "site, expected",
+    [
+        ({}, [None, None]),
+        ({"center": None}, [None, None]),
+        ({"center": [10]}, [None, None]),
+        ({"center": [float("nan"), 30]}, [None, None]),
+        ({"center": [120, 91]}, [None, None]),
+        ({"center": [0, 0]}, [0.0, 0.0]),
+    ],
+)
+def test_site_center_defaults_and_invalid_fetch(monkeypatch, site, expected):
+    import streamlit as st
+
+    values, calls = [], []
+
+    def number_input(label, **kwargs):
+        values.append(kwargs.get("value"))
+        return kwargs.get("value")
+
+    monkeypatch.setattr(st, "session_state", {"custom_site_context": site})
+    monkeypatch.setattr(st, "number_input", number_input)
+    monkeypatch.setattr(st, "button", lambda label, **kw: "OSM Fetch" in label)
+    monkeypatch.setattr("src.ui.site_ingestion_panel.ingest_from_osm_bbox", lambda **kw: calls.append(kw) or {})
+    render_site_ingestion_panel()
+    assert values[:2] == expected
+    assert len(calls) == (0 if expected[0] is None else 1)
+    if calls:
+        assert calls[0]["min_lon"] < 0 < calls[0]["max_lon"]
+        assert calls[0]["min_lat"] < 0 < calls[0]["max_lat"]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import time
 
 from docx import Document
@@ -14,6 +15,8 @@ from src.engines.gemini_image_engine import GeminiImageResult
 
 
 def test_stage15_and_stage12_stage13_frontend_contracts(tmp_path: Path, monkeypatch):
+    from src.workflow import stage_data_bus
+
     monkeypatch.delenv("UD_SESSION_TOKEN", raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", "test_contract_gemini_key")
     monkeypatch.setattr("src.config.paths.get_writable_output_dir", lambda: tmp_path)
@@ -41,16 +44,30 @@ def test_stage15_and_stage12_stage13_frontend_contracts(tmp_path: Path, monkeypa
         )
         assert dp.status_code == 200, dp.text
         dp_json = dp.json()
+        assert dp_json["project_id"] == "changchun_default"
+        assert str(dp_json["plot_id"]) == "1" and dp_json["plot_name"]
+        # Pin an in-memory demo lock to the actual preview without updating the saved lock.
+        parcel = {"plot_id": dp_json["plot_id"], "name": dp_json["plot_name"]}
+        bus = {"04_target_plot": parcel}
+        monkeypatch.setattr(stage_data_bus, "_bus", lambda: bus)
+        monkeypatch.setattr(stage_data_bus, "set_state", lambda key, value: value)
+        monkeypatch.setattr(stage_data_bus, "_save_cache_to_disk", lambda *args: None)
+        owner = {"project_id": dp_json["project_id"], "target_plot_id": str(dp_json["plot_id"])}
         assert dp_json["preview_url"].endswith(".png")
-        assert "canny" in dp_json["preview_url"]
-        assert Path(dp_json["output_path"]).exists()
+        assert dp_json["control_mode"] == dp_json["mode"] == "canny"
+        assert re.fullmatch(r"/output/aigc/previews/cn_[0-9a-f]{32}\.png", dp_json["preview_url"])
+        preview = Path(dp_json["output_path"])
+        assert preview.is_file() and preview.name == dp_json["preview_url"].rsplit("/", 1)[-1]
+        with Image.open(preview) as image:
+            assert image.format == "PNG" and image.size == (512, 384)
+            image.verify()
 
         # 2. Stage 15 polish-prompt using frontend's exact payload (`style_preset`, `raw_prompt`)
         pp = client.post(
             "/api/v1/aigc/stage15/polish-prompt",
             json={
-                "target_plot_id": "1",
-                "target_plot_name": "测试文化节点",
+                **owner,
+                "target_plot_name": dp_json["plot_name"],
                 "style_preset": "生态海绵绿轴",
                 "raw_prompt": "打造滨水生态雨水花园与慢行步道",
                 "far": 1.2,
@@ -66,9 +83,10 @@ def test_stage15_and_stage12_stage13_frontend_contracts(tmp_path: Path, monkeypa
         rd = client.post(
             "/api/v1/aigc/stage15/render",
             json={
-                "target_plot_id": "1",
-                "target_plot_name": "测试文化节点",
+                **owner,
+                "target_plot_name": dp_json["plot_name"],
                 "style_preset": "工业遗产文创园",
+                "base_plot_id": owner["target_plot_id"],
                 "control_mode": "depth",
                 "base_image_path": dp_json["output_path"],
                 "prompt": pp_json["polished_prompt"],
@@ -100,7 +118,7 @@ def test_stage15_and_stage12_stage13_frontend_contracts(tmp_path: Path, monkeypa
         dx = client.post(
             "/api/v1/delivery/stage12/export-docx",
             json={
-                "target_plot_id": "1",
+                **owner,
                 "chapters": [
                     {"title": "第一章 自定义总则", "content": "本章节用于校验前端编辑后的导则内容透传导出。"}
                 ],
@@ -116,7 +134,7 @@ def test_stage15_and_stage12_stage13_frontend_contracts(tmp_path: Path, monkeypa
         # 5. Stage 13 compose-a3 with `code: "dr_051"` -> must resolve DR-051 instead of DR-004
         a3 = client.post(
             "/api/v1/delivery/stage13/compose-a3",
-            json={"drawing_type": "dr_051", "code": "dr_051", "target_plot_id": "1"},
+            json={"drawing_type": "dr_051", "code": "dr_051", **owner},
         )
         assert a3.status_code == 200, a3.text
         a3_json = a3.json()
@@ -127,7 +145,7 @@ def test_stage15_and_stage12_stage13_frontend_contracts(tmp_path: Path, monkeypa
         # 6. Stage 13 export-dxf -> verify `output_path` & `dxf_path` returned for UI "Open in Explorer"
         dxf = client.post(
             "/api/v1/delivery/stage13/export-dxf",
-            json={"target_plot_id": "1", "max_buildings": 60},
+            json={**owner, "max_buildings": 60},
         )
         assert dxf.status_code == 200, dxf.text
         dxf_json = dxf.json()
