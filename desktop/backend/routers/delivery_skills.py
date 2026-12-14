@@ -15,19 +15,17 @@ import logging
 from pathlib import Path
 import re
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
-from PIL import Image, ImageDraw
 from pydantic import BaseModel, Field
 
 from desktop.backend.job_manager import JobContext, get_job_manager
 from src.config import GIS_FILES, ROOT_DIR, resolve_path
 from src.config.paths import get_writable_output_dir
 from src.core.runtime_adapter import bind_project, get_active_project_id
-from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID
 from src.config.site import (
     get_author_info,
     get_institution_info,
@@ -37,32 +35,45 @@ from src.config.site import (
     get_site_district,
     get_site_name,
 )
-from src.engines.document_composer import (
-    REPORT_CHAPTERS,
-    AuthorInfo,
-    assemble_report_docx,
-    build_document_context,
-)
-from src.engines.document_pipeline import run_full_pipeline, run_light_pipeline
-from src.engines.frame_generator import apply_custom_a3_overlay, compose_framed_sheet
 from src.engines.guideline_prompt import build_guideline_prompt
 from src.engines.llm_engine import call_llm_engine, call_llm_engine_stream
-from src.engines.rag_engine import retrieve_rag_context
-from src.engines.site_diagnostic_engine import get_plot_diagnostics
-from src.engines.spatial_data_injector import get_full_spatial_context
 from src.stages.stage12_guideline.sections import GUIDELINE_SECTIONS
 from src.stages.stage16_skills.logic import (
     _build_fallback_simulation_data,
     get_skill_conflict_scenarios,
 )
-from src.utils.document_generator import generate_official_word_doc
-from src.utils.vector_exporter import STANDARD_GB_LAYERS, export_multi_layer_dxf
 from src.workflow.stage_data_bus import load_stage_output, save_stage_output
 from src.workflow.stage_keys import SK
+
+if TYPE_CHECKING:
+    from PIL import Image
+
+DEFAULT_PROJECT_ID = "changchun_default"
 
 logger = logging.getLogger("ultimateDESIGN.backend.delivery_skills")
 
 router = APIRouter(prefix="/api/v1/delivery", tags=["delivery"])
+
+
+def run_full_pipeline(*args: Any, **kwargs: Any) -> Any:
+    """Lazy wrapper around `document_pipeline.run_full_pipeline` (preserves test monkeypatches)."""
+    from src.engines.document_pipeline import run_full_pipeline as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def run_light_pipeline(*args: Any, **kwargs: Any) -> Any:
+    """Lazy wrapper around `document_pipeline.run_light_pipeline` (preserves test monkeypatches)."""
+    from src.engines.document_pipeline import run_light_pipeline as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def generate_official_word_doc(*args: Any, **kwargs: Any) -> Any:
+    """Lazy wrapper around `document_generator.generate_official_word_doc`."""
+    from src.utils.document_generator import generate_official_word_doc as _impl
+
+    return _impl(*args, **kwargs)
 
 
 def _delivery_folder() -> tuple[Path, str]:
@@ -76,6 +87,7 @@ def _delivery_folder() -> tuple[Path, str]:
 
 def _project_base_map(code: str) -> Image.Image:
     import geopandas as gpd
+    from PIL import Image, ImageDraw
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
     engine = get_spatial_engine_v2()
@@ -467,6 +479,8 @@ def _build_stage11_phasing_payload(overrides: dict[str, Any] | None = None) -> d
             },
         }
 
+    from src.engines.site_diagnostic_engine import get_plot_diagnostics
+
     diags = get_plot_diagnostics() or []
     default_plots = []
     if diags:
@@ -734,6 +748,8 @@ def post_stage12_generate_stream(req: Stage12StreamRequest | None = None):
             f"## 第{s['id']}章 {s['title']}\n\n{chapters_map[s['id']]}" for s in GUIDELINE_SECTIONS
         )
 
+    from src.engines.rag_engine import retrieve_rag_context
+
     rag_chunks = retrieve_rag_context(f"{tp.get('name')} 城市设计导则 容积率 限高 绿地率 历史保护", top_k=3) or []
     rag_policy_str = "\n".join(
         f"- [{c[2]}]: {c[1]}" for c in rag_chunks if isinstance(c, (list, tuple)) and len(c) >= 3
@@ -749,6 +765,8 @@ def post_stage12_generate_stream(req: Stage12StreamRequest | None = None):
             f"RAG 法规依据：\n{rag_policy_str}"
         )
     else:
+        from src.engines.spatial_data_injector import get_full_spatial_context
+
         cid = None
         fallback_target = fallback_full
         prompt = build_guideline_prompt(
@@ -943,6 +961,8 @@ def post_stage13_render_drawing(req: Stage13RenderDrawingRequest) -> dict[str, A
         }
 
     # Fast high-res engineering sheet rendering
+    from PIL import Image, ImageDraw
+
     try:
         src_candidates = [
             ROOT_DIR / "static" / "atlas" / f"{cat_item['number']}_{title}.png",
@@ -981,6 +1001,9 @@ def post_stage13_render_drawing(req: Stage13RenderDrawingRequest) -> dict[str, A
 @router.post("/stage13/compose-a3")
 def post_stage13_compose_a3(req: Stage13ComposeA3Request) -> dict[str, Any]:
     """Compose a standard A3 framed engineering drawing sheet via `frame_generator` and save to `output/deliverables/`."""
+    from PIL import Image
+    from src.engines.frame_generator import compose_framed_sheet
+
     deliverables_dir, url_prefix = _delivery_folder()
     deliverables_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1076,6 +1099,7 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
     """Export AutoCAD 2000 (AC1015 / ANSI_936) 1:1 metric UTM projection DXF with Group 39 3D plot heights."""
     import geopandas as gpd
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
+    from src.utils.vector_exporter import STANDARD_GB_LAYERS, export_multi_layer_dxf
 
     body = req or Stage13ExportDxfRequest()
     deliverables_dir, url_prefix = _delivery_folder()
@@ -1226,6 +1250,8 @@ def post_stage13_compile_report(req: Stage13CompileReportRequest | None = None) 
     download_url = f"/output/deliverables/{project_id}/{out_path.name}"
 
     def _compile_worker(ctx: JobContext) -> dict[str, Any]:
+        from src.engines.document_composer import AuthorInfo
+
         ctx.update(progress=10, message=f"启动 {mode} 报告编译流水线...", log=f"作者: {author_name} ({author_id})")
         student = AuthorInfo(
             name=author_name,
@@ -1394,6 +1420,8 @@ def post_stage16_hearing_stream(req: Stage16HearingRequest | None = None):
 
     scen_key = body.scenario_key if (body.scenario_key and body.scenario_key in scenarios) else next(iter(scenarios.keys()))
     scen_desc = body.custom_conflict or scenarios[scen_key]
+
+    from src.engines.rag_engine import retrieve_rag_context
 
     rag_chunks = retrieve_rag_context(f"{city_name} {site_name} {scen_key} {scen_desc}", top_k=3) or []
     rag_citations = [

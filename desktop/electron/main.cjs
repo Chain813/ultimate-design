@@ -188,9 +188,13 @@ let autoUpdateState = {
   error: "",
 };
 let autoUpdatePromise = null;
+let gatewayProc = null;
+let gatewayReady = false;
 let sidecarProc = null;
 let sidecarPort = 0;
+let pythonBackendPort = 0;
 let sidecarHealth = Promise.resolve(true);
+let pythonSidecarHealth = Promise.resolve(true);
 let sidecarMode = "winpython";
 const sessionToken = crypto.randomBytes(32).toString("hex");
 let mainWindow = null;
@@ -254,6 +258,37 @@ function resolveAppIcon() {
     }
   }
   return undefined;
+}
+
+/**
+ * Discover prebuilt Rust Fast-Boot Local Gateway (`ud-gateway.exe` / `ud-gateway`).
+ * Priority: active hot-update workspace -> packaged resources/workspace -> dev repoRoot.
+ */
+function discoverRustGatewayBinary() {
+  const exeName = process.platform === "win32" ? "ud-gateway.exe" : "ud-gateway";
+  const candidates = [];
+  if (activeHotBundle && activeHotBundle.workspaceDir) {
+    candidates.push(
+      path.join(activeHotBundle.workspaceDir, "native", "ud_fast_gateway", "bin", exeName)
+    );
+  }
+  if (process.resourcesPath) {
+    candidates.push(
+      path.join(process.resourcesPath, "workspace", "native", "ud_fast_gateway", "bin", exeName)
+    );
+  }
+  candidates.push(path.join(repoRoot, "native", "ud_fast_gateway", "bin", exeName));
+
+  for (const binPath of candidates) {
+    try {
+      if (binPath && fs.existsSync(binPath) && fs.statSync(binPath).isFile()) {
+        return binPath;
+      }
+    } catch (_err) {
+      // ignore stat/permission errors
+    }
+  }
+  return null;
 }
 
 /**
@@ -335,15 +370,48 @@ function allocateFreeLoopbackPort() {
   });
 }
 
-function waitForSidecarHealth(port, timeoutMs = 45000) {
+async function allocateDistinctLoopbackPorts(count = 2) {
+  const servers = [];
+  const ports = [];
+  try {
+    for (let i = 0; i < count; i += 1) {
+      const srv = await new Promise((resolve, reject) => {
+        const s = net.createServer();
+        s.unref();
+        s.on("error", reject);
+        s.listen(0, "127.0.0.1", () => resolve(s));
+      });
+      servers.push(srv);
+      const addr = srv.address();
+      ports.push(typeof addr === "object" && addr ? addr.port : 8765 + i);
+    }
+  } finally {
+    await Promise.all(
+      servers.map(
+        (s) =>
+          new Promise((resolve) => {
+            try {
+              s.close(() => resolve());
+            } catch (_err) {
+              resolve();
+            }
+          })
+      )
+    );
+  }
+  return ports;
+}
+
+function waitForSidecarHealth(portOrGetter, timeoutMs = 45000) {
   const startTime = Date.now();
-  const healthUrl = `http://127.0.0.1:${port}/api/v1/system/health`;
 
   return new Promise((resolve, reject) => {
     const check = () => {
       if (isQuitting) {
         return reject(new Error("Application is quitting"));
       }
+      const targetPort = typeof portOrGetter === "function" ? portOrGetter() : portOrGetter;
+      const healthUrl = `http://127.0.0.1:${targetPort}/api/v1/system/health`;
       const req = http.get(healthUrl, { timeout: 1000 }, (res) => {
         res.resume();
         if (res.statusCode === 200) {
@@ -351,7 +419,7 @@ function waitForSidecarHealth(port, timeoutMs = 45000) {
         } else if (Date.now() - startTime >= timeoutMs) {
           reject(new Error(`Sidecar health returned HTTP ${res.statusCode}`));
         } else {
-          setTimeout(check, 180);
+          setTimeout(check, 40);
         }
       });
 
@@ -359,7 +427,7 @@ function waitForSidecarHealth(port, timeoutMs = 45000) {
         if (Date.now() - startTime >= timeoutMs) {
           reject(new Error("等待本地空间计算内核就绪超时 (45s)"));
         } else {
-          setTimeout(check, 180);
+          setTimeout(check, 40);
         }
       });
 
@@ -370,8 +438,11 @@ function waitForSidecarHealth(port, timeoutMs = 45000) {
   });
 }
 
-function spawnSidecar(port) {
-  const { command, args } = discoverSidecarCommand(port);
+function spawnSidecar(port, options = {}) {
+  const gatewayBin = options.gatewayBin || null;
+  const backendPort = Number(options.backendPort || 0) || port;
+  const pythonPort = gatewayBin ? backendPort : port;
+  const { command, args } = discoverSidecarCommand(pythonPort);
   const writableUserDir = resolveWritableUserDataDir();
   const bundledDuckdbExt = path.join(process.resourcesPath || "", "runtime", "duckdb_extensions");
   const pythonPathEntries = [];
@@ -379,6 +450,67 @@ function spawnSidecar(port) {
     pythonPathEntries.push(activeHotBundle.workspaceDir);
   }
   pythonPathEntries.push(repoRoot);
+
+  if (gatewayBin) {
+    sidecarMode = `rust-gateway+${sidecarMode}`;
+    const gatewayEnv = {
+      ...process.env,
+      UD_HOST: "127.0.0.1",
+      UD_PORT: String(port),
+      UD_BACKEND_PORT: String(backendPort),
+      UD_SESSION_TOKEN: sessionToken,
+      UD_PARENT_PID: String(process.pid),
+      UD_WORKSPACE_ROOT: repoRoot,
+      ...(activeHotBundle?.workspaceDir ? { UD_HOT_WORKSPACE_DIR: activeHotBundle.workspaceDir } : {}),
+      ...(writableUserDir ? { UD_USER_DATA_DIR: writableUserDir } : {}),
+    };
+    gatewayProc = spawn(
+      gatewayBin,
+      ["--host", "127.0.0.1", "--port", String(port), "--backend-port", String(backendPort)],
+      {
+        cwd: repoRoot,
+        env: gatewayEnv,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      }
+    );
+    if (gatewayProc.stdout) {
+      gatewayProc.stdout.on("data", (chunk) => {
+        if (!app.isPackaged) {
+          process.stdout.write(`[UD-Gateway] ${chunk.toString()}`);
+        }
+      });
+    }
+    if (gatewayProc.stderr) {
+      gatewayProc.stderr.on("data", (chunk) => {
+        if (!app.isPackaged) {
+          process.stderr.write(`[UD-Gateway] ${chunk.toString()}`);
+        }
+      });
+    }
+    gatewayReady = false;
+    const fallbackToDirectPython = () => {
+      if (!gatewayReady && !isQuitting && pythonBackendPort > 0 && sidecarPort !== pythonBackendPort) {
+        sidecarPort = pythonBackendPort;
+        sidecarMode = sidecarMode.replace(/^rust-gateway\+/, "");
+      }
+    };
+    gatewayProc.on("error", (err) => {
+      gatewayProc = null;
+      fallbackToDirectPython();
+      if (!isQuitting && !app.isPackaged) {
+        console.error(`[UD-Gateway] spawn error: ${err.message || String(err)}`);
+      }
+    });
+    gatewayProc.on("exit", (code, signal) => {
+      gatewayProc = null;
+      fallbackToDirectPython();
+      if (!isQuitting && !app.isPackaged) {
+        console.log(`[UD-Gateway] exited (code=${code}, signal=${signal})`);
+      }
+    });
+  }
+
   const env = {
     ...process.env,
     PYTHONNOUSERSITE: "1",
@@ -386,7 +518,7 @@ function spawnSidecar(port) {
     PYTHONPATH: pythonPathEntries.join(path.delimiter),
     UD_SESSION_TOKEN: sessionToken,
     UD_PARENT_PID: String(process.pid),
-    UD_PORT: String(port),
+    UD_PORT: String(pythonPort),
     UD_WORKSPACE_ROOT: repoRoot,
     ...(writableUserDir ? { UD_USER_DATA_DIR: writableUserDir } : {}),
     ...(fs.existsSync(bundledDuckdbExt) ? { UD_DUCKDB_EXT_DIR: bundledDuckdbExt } : {}),
@@ -421,12 +553,11 @@ function spawnSidecar(port) {
   });
 }
 
-function stopSidecar() {
-  if (!sidecarProc || !sidecarProc.pid) {
+function killChildProcess(proc) {
+  if (!proc || !proc.pid) {
     return;
   }
-  const pid = sidecarProc.pid;
-  sidecarProc = null;
+  const pid = proc.pid;
   try {
     if (process.platform === "win32") {
       execSync(`taskkill /PID ${pid} /T /F`, { stdio: "ignore", windowsHide: true });
@@ -436,6 +567,15 @@ function stopSidecar() {
   } catch (_err) {
     // Already exited
   }
+}
+
+function stopSidecar() {
+  const gw = gatewayProc;
+  gatewayProc = null;
+  const py = sidecarProc;
+  sidecarProc = null;
+  killChildProcess(gw);
+  killChildProcess(py);
 }
 
 function getRuntimeConfigObject() {
@@ -1082,9 +1222,13 @@ function registerIpcHandlers() {
     return res;
   });
 
-  ipcMain.handle("ud:confirmHotBundleBoot", async () =>
-    hotUpdater.confirmHotBundleBoot(app.getPath("userData"))
-  );
+  ipcMain.handle("ud:confirmHotBundleBoot", async () => {
+    const backendOk = await pythonSidecarHealth.catch(() => false);
+    if (!backendOk || isQuitting) {
+      return false;
+    }
+    return hotUpdater.confirmHotBundleBoot(app.getPath("userData"));
+  });
 
   ipcMain.handle("ud:openExternalUrl", async (_event, targetUrl) => {
     if (typeof targetUrl === "string" && /^https?:\/\//i.test(targetUrl.trim())) {
@@ -1155,18 +1299,29 @@ async function createMainWindow(hasCustomProtocol) {
   });
 
   try {
-    // Only the bundled UI can display the intro independently of the backend.
+    // Bundled UI and v7.3.0+ hot bundles can display the intro independently of the backend.
     // Older hot bundles and the HTTP fallback still need a healthy sidecar on load.
-    const openEarly = hasCustomProtocol && !activeHotBundle?.frontendDir;
+    const hotBundleSupportsEarlyOpen =
+      Boolean(activeHotBundle?.bundleVersion) &&
+      hotUpdater.compareVersions(activeHotBundle.bundleVersion, "7.3.0") >= 0;
+    const openEarly =
+      hasCustomProtocol && (!activeHotBundle?.frontendDir || hotBundleSupportsEarlyOpen);
     const pageUrl = hasCustomProtocol
       ? "app://ultimatedesign/index.html"
       : `http://127.0.0.1:${sidecarPort}/?token=${encodeURIComponent(sessionToken)}`;
-    sidecarHealth = waitForSidecarHealth(sidecarPort, 45000).then(async (ok) => {
+    sidecarHealth = waitForSidecarHealth(() => sidecarPort, 45000).then(async (ok) => {
+      if (ok && gatewayProc) {
+        gatewayReady = true;
+      }
       if (ok && !isQuitting) {
         await urbanDrawAuthManager.syncPersistedSessionToSidecar().catch(() => {});
       }
       return ok;
     });
+    pythonSidecarHealth =
+      pythonBackendPort > 0
+        ? waitForSidecarHealth(pythonBackendPort, 45000).catch(() => false)
+        : sidecarHealth;
     await Promise.all([
       sidecarHealth,
       mainWindow.loadURL(openEarly ? pageUrl : buildLoadingSplashDataUrl("正在准备工作台…")),
@@ -1202,8 +1357,17 @@ if (gotSingleInstanceLock) {
     const hasCustomProtocol = registerDesktopAppProtocol();
     registerIpcHandlers();
     buildNativeApplicationMenu();
-    sidecarPort = await allocateFreeLoopbackPort();
-    spawnSidecar(sidecarPort);
+    const gatewayBin = discoverRustGatewayBinary();
+    if (gatewayBin) {
+      const [gwPort, pyPort] = await allocateDistinctLoopbackPorts(2);
+      sidecarPort = gwPort;
+      pythonBackendPort = pyPort;
+      spawnSidecar(sidecarPort, { gatewayBin, backendPort: pythonBackendPort });
+    } else {
+      sidecarPort = await allocateFreeLoopbackPort();
+      pythonBackendPort = 0;
+      spawnSidecar(sidecarPort);
+    }
     await createMainWindow(hasCustomProtocol);
   });
 }

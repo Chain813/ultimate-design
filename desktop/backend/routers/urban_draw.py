@@ -24,14 +24,16 @@ import hashlib
 import logging
 import re
 import threading
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 import uuid
 
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import JSONResponse
-import httpx
 from pydantic import BaseModel, ConfigDict, Field
+
+if TYPE_CHECKING:
+    import httpx
 
 from src.config.user_settings import DEFAULT_SETTINGS, get_effective_setting
 from src.engines.gemini_image_engine import (
@@ -248,6 +250,8 @@ def _upstream_request(
     timeout: float = UPSTREAM_TIMEOUT_SEC,
 ) -> httpx.Response:
     """Send a strict no-redirect request to the trusted UrbanDraw web origin."""
+    import httpx
+
     clean_path = path if path.startswith("/") else f"/{path}"
     url = f"{TRUSTED_WEB_ORIGIN}{clean_path}"
     req_headers = {"Accept": "application/json"}
@@ -399,6 +403,8 @@ def get_urban_draw_wallet() -> dict[str, Any]:
             "merchant_name": DEFAULT_MERCHANT_NAME,
         }
 
+    import httpx
+
     try:
         resp = _upstream_request(
             "GET",
@@ -524,6 +530,8 @@ def get_urban_draw_products() -> dict[str, Any]:
     """Proxy recharge product catalog from UrbanDraw without following redirects."""
     token, _, _, _, _ = _resolve_active_auth()
     headers = {"Authorization": f"Bearer {token}"} if token else {}
+    import httpx
+
     try:
         resp = _upstream_request("GET", "/api/payment/products", headers=headers, timeout=UPSTREAM_TIMEOUT_SEC)
     except httpx.HTTPError as exc:
@@ -558,6 +566,8 @@ def post_urban_draw_order(
     body_payload = req.model_dump(exclude_none=True, exclude={"idempotency_key"})
     if not body_payload:
         raise HTTPException(status_code=422, detail="请指定充值档位或充值金额")
+
+    import httpx
 
     try:
         resp = _upstream_request(
@@ -638,6 +648,8 @@ def get_urban_draw_order_status(order_no: str):
             is_leader = True
 
     if is_leader:
+        import httpx
+
         try:
             resp = _upstream_request(
                 "GET",

@@ -14,17 +14,15 @@ import zipfile
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
-import pandas as pd
 
 from desktop.backend.deps import verify_session_token
 from desktop.backend.job_manager import JobContext, get_job_manager
 from src.config.paths import CSV_DIR, DATA_FILES, ROOT_DIR, STREETVIEW_DIR
 from src.core.runtime_adapter import clear_all_caches, get_active_project_id
-from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID
 from src.data import DATA_CATEGORIES, check_data_exists, get_data_readiness, get_data_size
-from src.engines.osm_fetcher import OSMDataFetcher
-from src.engines.rag_engine import add_custom_document
 from src.workflow.stage_data_bus import load_stage_output, save_stage_output
+
+DEFAULT_PROJECT_ID = "changchun_default"
 
 logger = logging.getLogger("ultimateDESIGN.backend.site_assets")
 
@@ -356,6 +354,8 @@ def ingest_osm_async(payload: dict[str, Any] = Body(default_factory=dict)) -> di
         raise HTTPException(404, "工程不存在。")
 
     def _osm_worker(ctx: JobContext) -> dict[str, Any]:
+        from src.engines.osm_fetcher import OSMDataFetcher
+
         ctx.update(progress=10, message=f"正在初始化 OSM 抓取引擎 ({place_name})...", log=f"BBox: {min_lon},{min_lat} -> {max_lon},{max_lat}")
         raw_dir = Path(tempfile.mkdtemp(prefix="osm-", dir=engine._project_dir(target_project_id) / "raw"))
 
@@ -534,6 +534,8 @@ def run_assets_quality_check() -> list[dict[str, Any]]:
             suffix = target.suffix.lower()
             if suffix == ".csv":
                 try:
+                    import pandas as pd
+
                     df = pd.read_csv(target, encoding="utf-8-sig")
                     record_count = len(df)
                     field_map = {
@@ -687,7 +689,11 @@ async def extract_document_markitdown(request: Request) -> dict[str, Any]:
                 filename = str(payload.get("filename") or "inline_taskbook.md")
                 md_text = str(inline_text)
                 keywords = _extract_planning_keywords(md_text)
-                added_chunks = add_custom_document(filename, md_text) if ingest_to_rag else 0
+                added_chunks = 0
+                if ingest_to_rag:
+                    from src.engines.rag_engine import add_custom_document
+
+                    added_chunks = add_custom_document(filename, md_text)
                 existing = load_stage_output("02", "extraction_res", [])
                 if not isinstance(existing, list):
                     existing = []
@@ -717,7 +723,11 @@ async def extract_document_markitdown(request: Request) -> dict[str, Any]:
 
         md_text = _convert_file_to_markdown(target_path)
         keywords = _extract_planning_keywords(md_text)
-        added_chunks = add_custom_document(filename, md_text) if ingest_to_rag else 0
+        added_chunks = 0
+        if ingest_to_rag:
+            from src.engines.rag_engine import add_custom_document
+
+            added_chunks = add_custom_document(filename, md_text)
 
         existing = load_stage_output("02", "extraction_res", [])
         if not isinstance(existing, list):
@@ -794,11 +804,15 @@ def list_streetview_points() -> dict[str, Any]:
     xlsx_coords_path = DATA_FILES.get("points")
     try:
         if demo and csv_coords_path.exists():
+            import pandas as pd
+
             df_c = pd.read_csv(csv_coords_path, encoding="utf-8-sig")
             for _, row in df_c.iterrows():
                 pid = int(row["ID"])
                 coords_by_id[pid] = (float(row["Lat"]), float(row["Lng"]))
         elif demo and xlsx_coords_path and Path(xlsx_coords_path).exists():
+            import pandas as pd
+
             df_c = pd.read_excel(xlsx_coords_path)
             for _, row in df_c.iterrows():
                 pid = int(row["ID"])
@@ -811,6 +825,8 @@ def list_streetview_points() -> dict[str, Any]:
     gvi_path = DATA_FILES.get("gvi", CSV_DIR / "GVI_Results_Analysis.csv")
     if demo and gvi_path and Path(gvi_path).exists():
         try:
+            import pandas as pd
+
             df_g = pd.read_csv(gvi_path, encoding="utf-8-sig")
             if "Folder" in df_g.columns and "ID" not in df_g.columns:
                 df_g["ID"] = df_g["Folder"].astype(str).str.replace("Point_", "").astype(int)

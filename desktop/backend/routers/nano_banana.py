@@ -28,7 +28,6 @@ from typing import Any
 import uuid
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
-from PIL import Image
 from pydantic import BaseModel, Field
 
 from desktop.backend.job_manager import JobContext, get_job_manager
@@ -67,7 +66,6 @@ from src.engines.gemini_video_engine import (
     estimate_omni_video_cost,
 )
 from src.engines.prompt_translator import translate_prompt_to_english
-from src.engines.white_model_renderer import PRESET_VIEWS, WhiteModelRenderer
 from src.workflow.stage_data_bus import save_stage_output
 from src.workflow.stage_keys import SK
 
@@ -332,6 +330,8 @@ def get_nano_banana_catalog() -> dict[str, Any]:
         res: estimate_omni_video_cost(res, 5)
         for res in SUPPORTED_VIDEO_RESOLUTIONS
     }
+    from src.engines.white_model_renderer import PRESET_VIEWS
+
     return {
         "status": "ok",
         "configured": configured,
@@ -456,6 +456,8 @@ def upload_studio_media(file: UploadFile = File(...)) -> dict[str, Any]:
                 raise HTTPException(status_code=400, detail="无效的 MP4 视频文件")
         else:
             try:
+                from PIL import Image
+
                 with Image.open(dest_path) as im:
                     im.verify()
                 with Image.open(dest_path) as im2:
@@ -484,6 +486,9 @@ def upload_studio_media(file: UploadFile = File(...)) -> dict[str, Any]:
 @router.post("/capture-site-base")
 def capture_site_base(req: CaptureSiteBaseRequest) -> dict[str, Any]:
     """Render active project's GIS 3D white-model (depth or canny) into Nano Banana uploads."""
+    from PIL import Image
+    from src.engines.white_model_renderer import PRESET_VIEWS, WhiteModelRenderer
+
     preset = req.view_preset if req.view_preset in PRESET_VIEWS else "birdseye_sw"
     ctrl_mode = "canny" if req.control_mode == "canny" else "depth"
     dest_dir = _studio_root() / "uploads"
@@ -567,6 +572,8 @@ def post_generate_image(req: GenerateImageRequest) -> dict[str, Any]:
         if img_size == "1K":
             raise HTTPException(status_code=422, detail="超分目标分辨率需为 2K、4K 或 8K")
         if img_size == "8K":
+            from PIL import Image
+
             with Image.open(ref_files[0]) as im:
                 patches = math.ceil(im.width / 32) * math.ceil(im.height / 32)
                 if patches < 1900:

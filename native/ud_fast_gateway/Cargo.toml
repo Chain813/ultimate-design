@@ -1,0 +1,17 @@
+[package]
+name = "ud_fast_gateway"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-std, zero-dependency Rust fast-boot local HTTP/1.1 gateway and transparent streaming reverse proxy for UltimateDESIGN Desktop."
+license = "CC-BY-NC-4.0"
+
+[[bin]]
+name = "ud-gateway"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = true

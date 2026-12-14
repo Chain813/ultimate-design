@@ -14,6 +14,7 @@ from dataclasses import dataclass
 SD_PORT = 7860
 OLLAMA_PORT = 11434
 DEFAULT_TIMEOUT = 0.2
+LOOPBACK_PROBE_TIMEOUT = 0.08
 
 # Module-level cache for engine status (10-second TTL)
 _status_cache = None
@@ -44,16 +45,22 @@ def is_port_alive(port: int, host: str = "127.0.0.1", timeout: float = DEFAULT_T
 
 
 def check_engine_status() -> EngineStatus:
-    """Check both SD and Ollama engine availability (cached for 10s, thread-safe)."""
+    """Check both SD and Ollama engine availability in parallel (cached for 10s, thread-safe)."""
     global _status_cache, _status_cache_ts
     
     with _status_lock:
         now = time.time()
         if _status_cache is not None and (now - _status_cache_ts) < _STATUS_CACHE_TTL:
             return _status_cache
-            
-        sd_alive = is_port_alive(SD_PORT)
-        ollama_alive = is_port_alive(OLLAMA_PORT)
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            sd_future = pool.submit(is_port_alive, SD_PORT, "127.0.0.1", LOOPBACK_PROBE_TIMEOUT)
+            ollama_future = pool.submit(is_port_alive, OLLAMA_PORT, "127.0.0.1", LOOPBACK_PROBE_TIMEOUT)
+            sd_alive = sd_future.result()
+            ollama_alive = ollama_future.result()
+
         result = EngineStatus(
             sd=sd_alive,
             gemma=ollama_alive,

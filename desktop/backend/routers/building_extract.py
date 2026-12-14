@@ -23,25 +23,6 @@ from desktop.backend.deps import verify_session_token
 from desktop.backend.job_manager import JobContext, get_job_manager
 from src.config.paths import get_writable_gis_downloads_dir
 from src.core.runtime_adapter import clear_all_caches, get_active_project_id
-from src.engines.city62_buildings import (
-    convert_city62_to_parquet,
-    detect_default_city62_dir,
-    extract_city62_for_bbox,
-    find_rar_extractor,
-    scan_city62_catalog,
-)
-from src.engines.gba_buildings import (
-    GBA_CITATION,
-    GBA_DATA_YEAR,
-    GBA_LICENSE,
-    query_gba_buildings_for_bbox,
-    save_gba_extraction,
-)
-from src.engines.rs_imagery_extractor import (
-    extract_buildings_from_imagery,
-    get_rs_kernel_status,
-    inspect_rs_imagery,
-)
 
 logger = logging.getLogger("ultimateDESIGN.backend.building_extract")
 
@@ -232,6 +213,9 @@ def _apply_extracted_buildings_to_project(
 def get_building_extract_status() -> dict[str, Any]:
     """Report Rust kernel availability, active project bbox/city, 62-city archive auto-detection, and GBA metadata."""
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
+    from src.engines.city62_buildings import detect_default_city62_dir, find_rar_extractor
+    from src.engines.gba_buildings import GBA_CITATION, GBA_DATA_YEAR, GBA_LICENSE
+    from src.engines.rs_imagery_extractor import get_rs_kernel_status
 
     proj_id = get_active_project_id()
     project_bbox: list[float] | None = None
@@ -314,6 +298,13 @@ def extract_gba_buildings_async(payload: dict[str, Any] = Body(default_factory=d
         )
 
     def _worker(ctx: JobContext) -> dict[str, Any]:
+        from src.engines.gba_buildings import (
+            GBA_CITATION,
+            GBA_DATA_YEAR,
+            query_gba_buildings_for_bbox,
+            save_gba_extraction,
+        )
+
         ctx.update(progress=2, message=f"正在按外扩 {int(buffer_m)} m 请求 GlobalBuildingAtlas (2025, ESSD) 3D 建筑…")
         res = query_gba_buildings_for_bbox(
             query_bbox,
@@ -377,6 +368,8 @@ def get_city62_catalog(
         active_hint = f"{info.get('city', '')} {info.get('name', '')}".strip()
     except Exception:
         pass
+    from src.engines.city62_buildings import scan_city62_catalog
+
     return scan_city62_catalog(
         source_dir=source_dir,
         download_root=root,
@@ -394,6 +387,8 @@ def convert_city62_batch_async(payload: dict[str, Any] = Body(default_factory=di
     root = _resolve_root(payload.get("download_root"))
 
     def _worker(ctx: JobContext) -> dict[str, Any]:
+        from src.engines.city62_buildings import convert_city62_to_parquet
+
         results: list[dict[str, Any]] = []
         failed: list[dict[str, str]] = []
         total = len(cities)
@@ -464,6 +459,8 @@ def import_city62_buildings_async(payload: dict[str, Any] = Body(default_factory
         clip_bbox = _expand_bbox_meters(base_bbox, buffer_m)
 
     def _worker(ctx: JobContext) -> dict[str, Any]:
+        from src.engines.city62_buildings import extract_city62_for_bbox
+
         ctx.update(progress=2, message=f"正在按需加载并裁切本地城市建筑（{'、'.join(cities[:3])}）…")
         res = extract_city62_for_bbox(
             cities,
@@ -542,6 +539,8 @@ def inspect_imagery_endpoint(payload: dict[str, Any] = Body(default_factory=dict
     except Exception:
         pass
 
+    from src.engines.rs_imagery_extractor import get_rs_kernel_status, inspect_rs_imagery
+
     try:
         info = inspect_rs_imagery(p, fallback_bbox=fallback_bbox)
     except Exception as exc:
@@ -599,6 +598,8 @@ def upload_imagery_endpoint(
         except Exception:
             pass
 
+        from src.engines.rs_imagery_extractor import get_rs_kernel_status, inspect_rs_imagery
+
         try:
             info = inspect_rs_imagery(dest, fallback_bbox=fallback_bbox)
         except Exception as exc:
@@ -649,6 +650,8 @@ def extract_imagery_buildings_async(payload: dict[str, Any] = Body(default_facto
             fallback_bbox = None
 
     # Fail fast with HTTP 422 if file is unreadable or lacks both GeoTIFF tags and fallback bbox
+    from src.engines.rs_imagery_extractor import inspect_rs_imagery
+
     try:
         preflight = inspect_rs_imagery(p, fallback_bbox=fallback_bbox)
     except Exception as exc:
@@ -660,6 +663,8 @@ def extract_imagery_buildings_async(payload: dict[str, Any] = Body(default_facto
         )
 
     def _worker(ctx: JobContext) -> dict[str, Any]:
+        from src.engines.rs_imagery_extractor import extract_buildings_from_imagery
+
         ctx.update(progress=3, message=f"准备解析影像 {p.name} 并提取建筑基底与阴影层高…")
         res = extract_buildings_from_imagery(
             p,

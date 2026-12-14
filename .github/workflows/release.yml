@@ -261,6 +261,15 @@ jobs:
         shell: pwsh
         run: npm install --no-audit --no-fund
 
+      - name: Build & test Rust Fast-Boot Local Gateway (Windows)
+        if: steps.check.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          cargo test --manifest-path native/ud_fast_gateway/Cargo.toml
+          cargo build --release --manifest-path native/ud_fast_gateway/Cargo.toml
+          New-Item -ItemType Directory -Force -Path native/ud_fast_gateway/bin | Out-Null
+          Copy-Item -Force native/ud_fast_gateway/target/release/ud-gateway.exe native/ud_fast_gateway/bin/ud-gateway.exe
+
       - name: Compile Zero-Omission Offline Windows NSIS Installer
         if: steps.check.outputs.skip != 'true'
         shell: pwsh
@@ -281,6 +290,9 @@ jobs:
           & $py -c "import os, duckdb, fastapi, geopandas, desktop.backend.main; c=duckdb.connect(':memory:'); c.execute('SET extension_directory=' + repr(os.environ['UD_DUCKDB_EXT_DIR'])); c.execute('LOAD spatial'); c.close(); print('Packaged sidecar and offline DuckDB spatial verified')"
           if (-not (Test-Path (Join-Path $unpacked "resources/app.asar.unpacked/frontend-dist/intro/plates/plate-01.webp"))) {
             throw "Missing unpacked intro assets in release/win-unpacked"
+          }
+          if (-not (Test-Path (Join-Path $unpacked "resources/workspace/native/ud_fast_gateway/bin/ud-gateway.exe"))) {
+            throw "Missing Rust Fast-Boot Local Gateway binary (ud-gateway.exe) in release/win-unpacked"
           }
 
       - name: Generate SHA256SUMS.txt

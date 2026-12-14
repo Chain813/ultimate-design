@@ -18,11 +18,18 @@
 
 ## 分省 Shapefile 从哪里下载
 
-在「基地建库 → 全国地理底图下载中心 → 34 省 OSM」选择地区和下载源。[自动模式](../../src/engines/china_gis_catalog.py)先从 [Geofabrik](https://download.geofabrik.de/) 下载最新的 `.shp.zip`，失败后再尝试 [UltimateDESIGN 独立数据仓库的归档](https://github.com/Chain813/ultimate-design-gis-data/releases)。也可以指定其中一个来源，或导入已有的本地压缩包。
+在「基地建库 → 全国地理底图下载中心 → 34 省 OSM」选择地区和下载源。[自动模式](../../src/engines/china_gis_catalog.py)先从 [Geofabrik](https://download.geofabrik.de/) 下载最新的 `.shp.zip`，失败后再尝试 [UltimateDESIGN 独立数据仓库的归档](https://github.com/Chain813/ultimate-design-gis-data/releases)。也可以指定其中一个来源，或导入已有的本地压缩包。独立数据仓库的 GitHub Releases 仅作为校园网波动时的低频教学回退与可复现研究归档，不应用于商业 CDN 热链或高频批量抓取。
 
 需要复现实验时，记录地区、发布标签、包内 `README` 的快照日期和文件哈希。用同一版 Release 的 `SHA256SUMS.txt` 核对归档包。实时源可能已经更新。下载中心的行政区划和 3D 建筑另有来源，使用前分别核对许可。
 
-分省 OSM 数据由 [© OpenStreetMap contributors](https://www.openstreetmap.org/copyright) 提供，按 [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) 分发。再分发时保留原始声明，在数据包和配套文档中附上署名及许可全文或链接。公开使用衍生数据库时，按许可履行相同方式共享和提供数据的义务。主项目的非商业使用限制不适用于这些 OSM 数据。详见[数据仓库许可](https://github.com/Chain813/ultimate-design-gis-data/blob/main/LICENSE)。
+分省 OSM 数据由 [© OpenStreetMap contributors](https://www.openstreetmap.org/copyright) 提供，按 [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) 与 [DbCL 1.0](https://opendatacommons.org/licenses/dbcl/1-0/) 独立分发。再分发时保留原始声明，在数据包和配套文档中附上署名及许可全文或链接。公开使用衍生数据库时，按许可履行相同方式共享和提供数据的义务。主项目的 `CC BY-NC 4.0` 非商业使用限制不适用于这些 OSM 数据（遵循 ODbL 第 4.7 条）。详见[数据仓库许可](https://github.com/Chain813/ultimate-design-gis-data/blob/main/LICENSE)。
+
+### 中国《测绘法》与《地图管理条例》制图合规边界
+
+OpenStreetMap 分省矢量数据（坐标系 `EPSG:4326 / WGS-84`）仅面向高校课程设计、空间句法、局部城市肌理分析与教学建模，**不构成经国家主管部门审定的中国标准行政区划地图**。凡用于公开发表论文、正式出版物、公开竞赛展板、公网地图发布或正式汇报，且图面呈现中国国界线、省界、港澳台地区或南海诸岛等标准地理要素的，**必须替换为经审定并带审图号的标准底图**，并按《中华人民共和国测绘法》与《地图管理条例》规定履行送审手续：
+
+- [自然资源部标准地图服务系统](https://bzdt.ch.mnr.gov.cn/)
+- [国家地理信息公共服务平台（天地图）行政区划下载](https://cloudcenter.tianditu.gov.cn/administrativeDivision)（2024+ CGCS2000 带审图号）
 
 ## 在哪里找文件
 

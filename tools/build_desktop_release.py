@@ -5,7 +5,7 @@
 Stages and compiles a 100% self-contained Windows desktop application & NSIS setup installer
 that runs completely standalone and offline on a brand-new blank Windows PC:
   1. React 19 + TypeScript + MapLibre/Deck.GL + ECharts 5 (`resources/app.asar`, 0ms `app://` boot).
-  2. Complete Backend & Domain Engines (`resources/workspace/{desktop/backend,src,native/rs_building_kernel/bin,config,tools/drawings,SKILLS.md}`).
+  2. Complete Backend & Domain Engines (`resources/workspace/{desktop/backend,src,native/rs_building_kernel/bin,native/ud_fast_gateway/bin,config,tools/drawings,SKILLS.md}`).
   3. Clean Core Spatial Data + Statutory RAG Knowledge Base + Pre-baked GeoParquet Cache
      (excludes 7.9 GB raw archives, excludes personal configs & `.env`, excludes `data/streetview/`
      since streetview uses BYOK user-supplied Baidu Map AK).
@@ -174,6 +174,14 @@ def stage_standalone_workspace() -> None:
         _robocopy(
             rs_kernel_bin_src,
             BUNDLED_WORKSPACE / "native" / "rs_building_kernel" / "bin",
+            exclude_dirs=["target", "__pycache__"],
+            exclude_files=["*.pdb", "*.exp", "*.lib"],
+        )
+    rs_gateway_bin_src = REPO_ROOT / "native" / "ud_fast_gateway" / "bin"
+    if rs_gateway_bin_src.exists():
+        _robocopy(
+            rs_gateway_bin_src,
+            BUNDLED_WORKSPACE / "native" / "ud_fast_gateway" / "bin",
             exclude_dirs=["target", "__pycache__"],
             exclude_files=["*.pdb", "*.exp", "*.lib"],
         )

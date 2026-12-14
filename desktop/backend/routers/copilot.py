@@ -11,7 +11,6 @@ from desktop.backend.deps import sse_response, verify_session_token
 from src.config.site import get_site_city, get_site_desc, get_site_district, get_site_name
 from src.core.runtime_adapter import get_active_project_id, runtime_state
 from src.engines.llm_engine import call_llm_engine_stream
-from src.engines.rag_engine import retrieve_rag_context
 from src.workflow.stage_data_bus import STAGE_MAP, load_stage_output
 
 logger = logging.getLogger("ultimateDESIGN.backend.copilot")
@@ -155,6 +154,8 @@ def stream_copilot_chat(payload: dict[str, Any] = Body(default_factory=dict)):
 
     # 1. Hybrid RAG legal retrieval
     try:
+        from src.engines.rag_engine import retrieve_rag_context
+
         rag_hits = retrieve_rag_context(user_msg, top_k=4) or []
     except Exception as exc:
         logger.warning("Copilot RAG retrieval warning: %s", exc)

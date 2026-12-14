@@ -15,18 +15,16 @@ import math
 from pathlib import Path
 import re
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 from pydantic import BaseModel, Field
 
 from desktop.backend.job_manager import JobContext, get_job_manager
 from src.config import GIS_FILES, ROOT_DIR, resolve_path
 from src.config.paths import get_writable_output_dir
 from src.core.runtime_adapter import get_active_project_id
-from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID
 from src.config.site import get_site_city, get_site_config, get_site_name
 from src.config.user_settings import DEFAULT_SETTINGS, get_effective_setting
 from src.engines.drawing_prompt_engine import NEGATIVE_COMMON, get_drawing_profile
@@ -39,12 +37,14 @@ from src.engines.gemini_image_engine import (
     resolve_gemini_image_model,
 )
 from src.engines.llm_engine import call_llm_engine, call_llm_engine_stream
-from src.engines.site_diagnostic_engine import get_plot_diagnostics
-from src.engines.stable_diffusion_engine import SDPipeline
-from src.engines.white_model_renderer import PRESET_VIEWS, WhiteModelRenderer
 from src.workflow.design_context import build_design_context
 from src.workflow.stage_data_bus import load_stage_output, save_stage_output
 from src.workflow.stage_keys import SK
+
+if TYPE_CHECKING:
+    from PIL import Image
+
+DEFAULT_PROJECT_ID = "changchun_default"
 
 logger = logging.getLogger("ultimateDESIGN.backend.detail_aigc")
 
@@ -213,6 +213,8 @@ def _resolve_target_plot_and_candidates() -> tuple[dict[str, Any], list[dict[str
     city = get_site_city() or site_cfg.get("city", "长春市") or "长春市"
     site_name = get_site_name() or site_cfg.get("name", "伪满皇宫周边街区") or "伪满皇宫周边街区"
     reg = site_cfg.get("regulatory_limits", {}) or {}
+
+    from src.engines.site_diagnostic_engine import get_plot_diagnostics
 
     diags = get_plot_diagnostics() or []
     tp = (
@@ -856,6 +858,8 @@ def get_stage15_config() -> dict[str, Any]:
             }
         )
 
+    from src.engines.white_model_renderer import PRESET_VIEWS
+
     return {
         "status": "ok",
         "target_plot": tp,
@@ -881,6 +885,8 @@ def post_stage15_upload_reference(req: Stage15UploadReferenceRequest) -> dict[st
         raise HTTPException(status_code=400, detail="上传图片内容为空")
     if "," in raw_b64 and raw_b64.startswith("data:"):
         raw_b64 = raw_b64.split(",", 1)[1]
+
+    from PIL import Image
 
     try:
         img_bytes = base64.b64decode(raw_b64)
@@ -955,6 +961,8 @@ def _synthesize_conditioning_image(mode: str, view_preset: str, plot_name: str |
             return out_path, meta
 
         # Default: 2.5D isometric GIS white model via WhiteModelRenderer
+        from src.engines.white_model_renderer import PRESET_VIEWS, WhiteModelRenderer
+
         renderer = WhiteModelRenderer()
         view = PRESET_VIEWS.get(view_preset, PRESET_VIEWS["birdseye_sw"])
         view = type(view)(
@@ -974,6 +982,8 @@ def _synthesize_conditioning_image(mode: str, view_preset: str, plot_name: str |
         meta["plots_count"] = len(renderer.plots)
         return out_path, meta
     except Exception as exc:
+        from PIL import Image, ImageDraw
+
         logger.warning("WhiteModelRenderer fallback canvas used: %s", exc)
         img = Image.new("RGB", (width, height), (28, 38, 56))
         draw = ImageDraw.Draw(img)
@@ -1104,6 +1114,8 @@ def _render_architectural_concept_fallback(
     output_path: Path,
 ) -> Path:
     """Deterministic high-res architectural concept synthesis when local SD WebUI (:7860) is offline."""
+    from PIL import Image, ImageDraw, ImageEnhance
+
     w, h = max(512, req.width), max(384, req.height)
     eff_style = (req.style_preset or "").strip() or (req.strategy_style or "").strip() or "自定义方案"
     eff_cn = req.control_mode or req.controlnet_type or "depth"
@@ -1392,6 +1404,9 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
 
         if use_sd and sd_status["online"]:
             try:
+                from PIL import Image
+                from src.engines.stable_diffusion_engine import SDPipeline
+
                 ctx.update(progress=40, message=f"已连接本地 SD WebUI ({sd_status['url']})，正在执行 ControlNet 渲染...", log="调用 SDPipeline 执行生图")
                 pipe = SDPipeline(base_url=sd_status["url"])
                 pipe.txt2img(

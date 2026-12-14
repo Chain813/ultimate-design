@@ -893,6 +893,45 @@ export function ChinaGisDownloadPanel() {
                 </div>
               )}
             </div>
+
+            {/* ODbL 1.0 attribution & China surveying/mapping compliance boundary */}
+            <div className="rounded-[10px] border border-[var(--sep-hairline)] bg-[var(--surface-canvas)] px-2.5 py-2 text-[10.5px] leading-relaxed text-[var(--label-secondary)]">
+              <div className="font-medium text-[var(--label-primary)]">
+                数据许可与制图合规提示
+              </div>
+              <p className="mt-0.5 text-[var(--label-tertiary)]">
+                分省 OSM（WGS-84）由 © OpenStreetMap contributors 按 ODbL 1.0 独立授权（不受主程序 CC BY-NC 限制），默认优先 Geofabrik 官方源，GitHub 归档仅作教学低频回退。仅用于课程分析与局部肌理建模；公开发表、论文出图或展板若涉及国界、省界、港澳台及南海诸岛，请改用审定标准底图：
+              </p>
+              <div className="mt-1 flex flex-wrap gap-2.5">
+                <a
+                  href="https://bzdt.ch.mnr.gov.cn/"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-0.5 font-medium text-[var(--accent)] hover:underline"
+                >
+                  <span>自然资源部标准地图</span>
+                  <ExternalLink size={10} />
+                </a>
+                <a
+                  href="https://cloudcenter.tianditu.gov.cn/administrativeDivision"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-0.5 font-medium text-[var(--accent)] hover:underline"
+                >
+                  <span>天地图行政区划</span>
+                  <ExternalLink size={10} />
+                </a>
+                <a
+                  href="https://opendatacommons.org/licenses/odbl/1-0/"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-0.5 font-medium text-[var(--label-secondary)] hover:underline"
+                >
+                  <span>ODbL 1.0</span>
+                  <ExternalLink size={10} />
+                </a>
+              </div>
+            </div>
           </div>
         ) : (
           /* Admin Boundary (DataV 2021 + official Tianditu/MNR links) */

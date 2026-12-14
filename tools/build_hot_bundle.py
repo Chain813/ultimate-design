@@ -6,7 +6,7 @@ Produces a compact (~4-6 MB by default, excluding static 80 MB `intro/` media)
 hot-patch archive containing:
   - `hot-bundle-meta.json` (version, minShellVersion, build metadata)
   - `frontend-dist/` (Vite React SPA bundle)
-  - `workspace-patch/` (`desktop/backend`, `src`, `config` non-secret templates, `tools/drawings`, `native/rs_building_kernel/bin`)
+  - `workspace-patch/` (`desktop/backend`, `src`, `config` non-secret templates, `tools/drawings`, `native/rs_building_kernel/bin`, `native/ud_fast_gateway/bin`)
 
 Pass `--include-intro` only when intro plates/videos themselves were updated.
 """
@@ -146,6 +146,12 @@ def build_hot_bundle(
             zf,
             REPO_ROOT / "native" / "rs_building_kernel" / "bin",
             "workspace-patch/native/rs_building_kernel/bin",
+            exclude_subpaths=("target",),
+        )
+        total_files += _add_directory(
+            zf,
+            REPO_ROOT / "native" / "ud_fast_gateway" / "bin",
+            "workspace-patch/native/ud_fast_gateway/bin",
             exclude_subpaths=("target",),
         )
 

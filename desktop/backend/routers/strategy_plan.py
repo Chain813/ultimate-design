@@ -21,8 +21,6 @@ from pydantic import BaseModel, Field
 from src.config.site import get_landmarks, get_site_city, get_site_config, get_site_name
 from src.engines.context_adaptive_engine import generate_adaptive_personas, infer_plot_diagnostics
 from src.engines.llm_engine import call_llm_engine, call_llm_engine_stream
-from src.engines.rag_engine import retrieve_rag_context
-from src.engines.spatial_data_injector import get_full_spatial_context, get_landuse_summary
 from src.workflow.approval_state import ApprovalStatus, save_approval_record
 from src.workflow.design_context import build_design_context, synthesize_design_brief
 from src.workflow.stage_data_bus import load_stage_output, save_stage_output
@@ -313,6 +311,8 @@ def _stream_stage06_section(req: Stage06StreamRequest):
     section = (req.section or "design_concept").strip().lower()
     target_plot = _resolve_target_plot()
     diag_report = str(load_stage_output("05", SK.DIAGNOSIS_REPORT, "") or load_stage_output("04", SK.DIAGNOSIS_REPORT, "") or "")
+    from src.engines.spatial_data_injector import get_full_spatial_context
+
     spatial_ctx = get_full_spatial_context()[:3000]
     fallback_text = _build_stage06_fallback(section, target_plot, diag_report)
 
@@ -443,6 +443,8 @@ def _retrieve_role_rag_citations(query: str, top_k: int = 2) -> list[dict[str, A
     """Query hybrid RAG engine and format hit clauses as structured citation badges."""
     citations: list[dict[str, Any]] = []
     try:
+        from src.engines.rag_engine import retrieve_rag_context
+
         chunks = retrieve_rag_context(query, top_k=top_k) or []
         for idx, item in enumerate(chunks):
             # retrieve_rag_context returns tuples of (score, content, source)

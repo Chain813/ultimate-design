@@ -52,6 +52,13 @@ jobs:
           mkdir -p native/rs_building_kernel/bin
           cp native/rs_building_kernel/target/release/librs_building_kernel.so native/rs_building_kernel/bin/
 
+      - name: Build & test Rust Fast-Boot Local Gateway (Linux)
+        run: |
+          cargo test --manifest-path native/ud_fast_gateway/Cargo.toml
+          cargo build --release --manifest-path native/ud_fast_gateway/Cargo.toml
+          mkdir -p native/ud_fast_gateway/bin
+          cp native/ud_fast_gateway/target/release/ud-gateway native/ud_fast_gateway/bin/
+
       - name: Unit tests
         run: pytest -q
 

@@ -19,14 +19,16 @@ import os
 from pathlib import Path
 import re
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 import uuid
 
-from PIL import Image
 import requests
 
 from src.config.user_settings import DEFAULT_SETTINGS, get_effective_setting
+
+if TYPE_CHECKING:
+    from PIL import Image
 
 logger = logging.getLogger("ultimateDESIGN.engines.gemini_image")
 
@@ -332,6 +334,8 @@ def is_gemini_image_configured(base_url: str | None = None) -> bool:
 
 
 def _load_pil_image(source: Path | str | Image.Image | bytes) -> Image.Image:
+    from PIL import Image
+
     if isinstance(source, Image.Image):
         return source.copy()
     if isinstance(source, (bytes, bytearray)):
@@ -352,6 +356,8 @@ def _encode_reference_image_with_size(
     preserve_alpha: bool = False,
 ) -> tuple[str, str, int, int]:
     """Load, validate, optionally resize, and return `(base64_str, mime_type, width, height)`."""
+    from PIL import Image
+
     img = _load_pil_image(source)
     has_alpha = preserve_alpha and (img.mode in ("RGBA", "LA") or "transparency" in img.info)
     img = img.convert("RGBA" if has_alpha else "RGB")
@@ -395,6 +401,8 @@ def _encode_binary_mask(
     target_size: tuple[int, int],
 ) -> tuple[str, str]:
     """Align mask image to `target_size` and binarize to crisp white(255=edit)/black(0=keep) PNG."""
+    from PIL import Image
+
     mask_img = _load_pil_image(source)
     if mask_img.size != target_size:
         mask_img = mask_img.resize(target_size, Image.Resampling.NEAREST)
@@ -640,6 +648,8 @@ def _extract_402_details(resp: requests.Response, detail_text: str = "") -> dict
 
 
 def _decode_pil_output(img_bytes: bytes, *, preserve_alpha: bool) -> tuple[Image.Image, bool]:
+    from PIL import Image
+
     with Image.open(BytesIO(img_bytes)) as decoded:
         has_alpha = decoded.mode in ("RGBA", "LA") or "transparency" in decoded.info
         if preserve_alpha and has_alpha:
@@ -1005,6 +1015,8 @@ class GeminiImageEngine:
         if not decoded_images:
             if svg_content:
                 # Edge case: SVG returned without raster preview
+                from PIL import Image
+
                 decoded_images.append(Image.new("RGBA", (1024, 576), (245, 245, 247, 255)))
             else:
                 hint = f"（模型说明：{notes[:120]}）" if notes else ""
