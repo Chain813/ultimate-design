@@ -203,6 +203,28 @@ def test_03_diagnosis_fused_plots_mpi_syntax_mvt_binary_and_datav(client: TestCl
     assert "hud" in dv_data or "status" in dv_data
 
 
+def _stream_fixture_target(client, monkeypatch, router):
+    """Pin a lock to a real parcel in the bundled test project without persisting it."""
+    from src.engines import rag_engine
+
+    features = client.get("/api/v1/diagnosis/fused-plots")
+    assert features.status_code == 200
+    data = features.json()
+    assert data["active_project_id"] == "changchun_default"
+    parcel = next(p for p in data["plots"] if p.get("plot_id") is not None and p.get("name"))
+    read = router.load_stage_output
+
+    def with_lock(stage, key, default=None):
+        if (stage, key) == ("04", "target_plot"):
+            return parcel
+        return read(stage, key, default)
+
+    monkeypatch.setattr(router, "load_stage_output", with_lock)
+    monkeypatch.setattr(rag_engine, "retrieve_rag_context", lambda *a, **kw: [(0.75, "Fixture clause", "Fixture source")])
+    return {"project_id": data["active_project_id"], "target_plot_id": str(parcel["plot_id"]),
+            "target_plot_name": parcel["name"]}
+
+
 def test_04_strategy_stage06_stage07_negotiate_sse_and_stage08_sandbox(client: TestClient, monkeypatch) -> None:
     from desktop.backend.routers import strategy_plan
 
@@ -225,13 +247,14 @@ def test_04_strategy_stage06_stage07_negotiate_sse_and_stage08_sandbox(client: T
     )
 
     # 1. Stage 06 state & SSE generate stream
-    r_s06 = client.get("/api/v1/strategy/stage06/state")
+    scope = _stream_fixture_target(client, monkeypatch, strategy_plan)
+    r_s06 = client.get("/api/v1/strategy/stage06/state", params=scope)
     assert r_s06.status_code == 200
     assert r_s06.json()["status"] == "ok"
 
     r_s06_stream = client.post(
         "/api/v1/strategy/stage06/generate/stream",
-        json={"section": "design_concept"},
+        json={**scope, "section": "design_concept"},
     )
     assert r_s06_stream.status_code == 200
     s06_events = _parse_sse_events(r_s06_stream.text)
@@ -241,6 +264,7 @@ def test_04_strategy_stage06_stage07_negotiate_sse_and_stage08_sandbox(client: T
     r_neg = client.post(
         "/api/v1/strategy/stage07/negotiate/stream",
         json={
+            **scope,
             "topic": "长春水产大市场历史视廊控高、15分钟社区净菜配套与文商旅活化协商",
             "rounds": 3,
             "weights": {"gov": 0.4, "resident": 0.3, "dev": 0.3},
@@ -255,18 +279,29 @@ def test_04_strategy_stage06_stage07_negotiate_sse_and_stage08_sandbox(client: T
     assert "round_consensus" in event_types
     assert "final_summary" in event_types
 
-    # Verify 5D radar dimensions & RAG citations in negotiation events
+    # This fixture contains prose only. No numeric consensus or radar may be fabricated.
     consensus_ev = next(e for e in events if (e.get("type") or e.get("event")) == "round_consensus")
-    assert set(consensus_ev["dimensions"]) == {"空间品质", "经济可行", "民生保障", "历史风貌", "法规合规"}
+    assert "dimensions" not in consensus_ev
+    assert consensus_ev["scores"] == {} and consensus_ev["overall_consensus"] is None
+    final = next(e for e in events if e["type"] == "final_summary")
+    assert not final["consensus_radar"] and not final["voting_scores"]
+    assert all(final[k] == value for k, value in scope.items())
     speech_ev = next(e for e in events if (e.get("type") or e.get("event")) == "agent_speech")
     assert len(speech_ev.get("rag_citations", [])) >= 1
 
     # 3. /api/v1/strategy/stage07/matrix
-    r_mat = client.get("/api/v1/strategy/stage07/matrix")
+    r_mat = client.get("/api/v1/strategy/stage07/matrix", params=scope)
     assert r_mat.status_code == 200
     assert len(r_mat.json()["rows"]) >= 3
 
     # 4. /api/v1/strategy/stage08/landuse-sandbox (GET & PUT)
+    # Exercise a known-compliant scenario against explicit, synthetic limits.
+    target = strategy_plan._resolve_target_plot()
+    site_config = strategy_plan.get_site_config() or {}
+    monkeypatch.setattr(strategy_plan, "_resolve_target_plot", lambda: {**target, "far_max": 1.4})
+    monkeypatch.setattr(strategy_plan, "get_site_config", lambda: {
+        **site_config, "regulatory_limits": {"district_green_min_pct": 15.0},
+    })
     r_sb_get = client.get("/api/v1/strategy/stage08/landuse-sandbox")
     assert r_sb_get.status_code == 200
     assert "gfa_balance" in r_sb_get.json()
@@ -509,10 +544,14 @@ def test_06_delivery_stage11_stage12_stage13_and_stage16(client: TestClient, mon
     assert sk_data["parts_count"] >= 12  # Parts 0 through 11
     assert len(sk_data["scenarios"]) >= 3
 
-    r_hear = client.post("/api/v1/delivery/stage16/hearing/stream", json={})
+    scope = _stream_fixture_target(client, monkeypatch, delivery_skills)
+    r_hear = client.post("/api/v1/delivery/stage16/hearing/stream", json=scope)
     assert r_hear.status_code == 200
     hear_events = _parse_sse_events(r_hear.text)
     assert any((e.get("type") or e.get("event")) == "hearing_verdict" for e in hear_events)
+    verdict = hear_events[-1]
+    assert verdict["project_id"] == scope["project_id"] and verdict["target_plot_id"] == scope["target_plot_id"]
+    assert verdict["consensus_index"] == 78.7 and verdict["passed"] is True
 
 
 def test_07_copilot_chat_stream_and_rag_integrity(client: TestClient, rag_baseline_state: dict, monkeypatch) -> None:
