@@ -8,17 +8,40 @@ import json as _json
 import logging
 import os
 import time
+from typing import Callable
 from urllib.parse import urlparse
+import uuid
 
 import requests
 from dotenv import load_dotenv
 
 from src.config.loader import load_global_config
+from src.engines.gemini_image_engine import (
+    get_configured_gemini_api_key,
+    is_urban_draw_relay,
+)
 
 load_dotenv()
 from src.utils.runtime_flags import is_demo_mode
 
 logger = logging.getLogger("ultimateDESIGN")
+
+URBANDRAW_LLM_ENDPOINT = "https://draw.239020.xyz/v1/chat/completions"
+URBANDRAW_TEXT_MODELS: tuple[str, ...] = (
+    "deepseek-flash",
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "gemini-4-carbon",
+)
+DEFAULT_URBANDRAW_TEXT_MODEL = "deepseek-flash"
+
+_LLM_DEVICE_TOKEN_PROVIDER: Callable[[str], str] | None = None
+
+
+def register_urban_draw_llm_token_provider(provider: Callable[[str], str] | None) -> None:
+    """Register an in-memory host-scoped UrbanDraw device token provider for keyless LLM calls."""
+    global _LLM_DEVICE_TOKEN_PROVIDER
+    _LLM_DEVICE_TOKEN_PROVIDER = provider
 
 # ═══════════════════════════════════════════
 # Demo-mode canned responses
@@ -87,12 +110,16 @@ def is_local_ollama_endpoint(api_url: str) -> bool:
 
 
 def _normalize_chat_endpoint(api_url: str) -> str:
-    """Normalize OpenAI-compatible base URLs (e.g. .../v1) or bare Ollama root to chat completions endpoint."""
+    """Normalize OpenAI-compatible base URLs (e.g. .../v1), UrbanDraw origins, or bare Ollama roots."""
     raw = str(api_url or "").strip().rstrip("/")
     if not raw:
         return "https://api.deepseek.com/chat/completions"
-    if raw.endswith("/v1"):
+    if raw.endswith("/v1") or raw.endswith("/v1beta"):
         return f"{raw}/chat/completions"
+    if is_urban_draw_relay(raw):
+        parsed = urlparse(raw)
+        if not parsed.path or parsed.path == "/":
+            return f"{raw}/v1/chat/completions"
     if is_local_ollama_endpoint(raw):
         parsed = urlparse(raw)
         if not parsed.path or parsed.path == "/":
@@ -101,20 +128,35 @@ def _normalize_chat_endpoint(api_url: str) -> str:
 
 
 def _resolve_api_model(api_url: str, model: str) -> str:
-    """Map logical internal model names to effective endpoint model IDs (DeepSeek / explicit UD_LLM_MODEL override)."""
-    logical_defaults = ("deepseek-v4-pro", "deepseek-v4-flash")
-    env_model = os.environ.get("UD_LLM_MODEL", "").strip()
-    if env_model and model in logical_defaults:
-        if "api.deepseek.com" in str(api_url or "").lower() and env_model in logical_defaults:
+    """Map logical internal model names to effective endpoint model IDs (UrbanDraw / DeepSeek / UD_LLM_MODEL)."""
+    from src.config.user_settings import get_effective_setting
+
+    logical_defaults = ("deepseek-v4-pro", "deepseek-v4-flash", "deepseek-chat", "deepseek-reasoner")
+    env_model = (
+        os.environ.get("UD_LLM_MODEL", "").strip()
+        or str(get_effective_setting("LLM_MODEL", "") or "").strip()
+    )
+
+    if is_urban_draw_relay(api_url):
+        clean_req = str(model or "").strip()
+        if clean_req in URBANDRAW_TEXT_MODELS:
+            return clean_req
+        if env_model in URBANDRAW_TEXT_MODELS:
+            return env_model
+        return DEFAULT_URBANDRAW_TEXT_MODEL
+
+    legacy_defaults = ("deepseek-v4-pro", "deepseek-v4-flash")
+    if env_model and model in legacy_defaults:
+        if "api.deepseek.com" in str(api_url or "").lower() and env_model in legacy_defaults:
             return "deepseek-chat"
         return env_model
-    if "api.deepseek.com" in str(api_url or "").lower() and model in logical_defaults:
+    if "api.deepseek.com" in str(api_url or "").lower() and model in legacy_defaults:
         return "deepseek-chat"
     return model
 
 
 # ═══════════════════════════════════════════
-# Ollama / DeepSeek API callers
+# Ollama / UrbanDraw / DeepSeek API callers
 # ═══════════════════════════════════════════
 
 _PLACEHOLDER_API_KEYS = {
@@ -126,21 +168,72 @@ _PLACEHOLDER_API_KEYS = {
 
 
 class LLMNotConfiguredError(RuntimeError):
-    """Raised when an online LLM call is requested without a valid DEEPSEEK_API_KEY or local Ollama endpoint."""
+    """Raised when an online LLM call is requested without a valid API key, UrbanDraw session, or local Ollama."""
+
+
+def _is_valid_manual_llm_key(raw_key: str) -> bool:
+    key = str(raw_key or "").strip()
+    if not key or key in _PLACEHOLDER_API_KEYS or key.upper().startswith("YOUR_") or "****" in key:
+        return False
+    return True
+
+
+def resolve_llm_api_key_for_url(api_url: str | None = None) -> str:
+    """Resolve effective credential for `api_url` without ever leaking UrbanDraw tokens to non-relay hosts."""
+    from src.config.user_settings import DEFAULT_SETTINGS, get_effective_setting
+
+    target_url = str(
+        api_url
+        if api_url is not None
+        else get_effective_setting("LLM_API_URL", DEFAULT_SETTINGS["LLM_API_URL"])
+    ).strip()
+
+    if is_urban_draw_relay(target_url):
+        provider = _LLM_DEVICE_TOKEN_PROVIDER
+        if provider is not None:
+            try:
+                dev_token = str(provider(target_url) or "").strip()
+                if dev_token:
+                    return dev_token
+            except Exception:
+                pass
+        manual_llm = str(get_effective_setting("DEEPSEEK_API_KEY", "") or "").strip()
+        if _is_valid_manual_llm_key(manual_llm) and manual_llm.startswith(("ud_live_", "ud_dev_")):
+            return manual_llm
+        manual_gem = get_configured_gemini_api_key()
+        if manual_gem and manual_gem.startswith(("ud_live_", "ud_dev_")):
+            return manual_gem
+        return ""
+
+    manual_llm = str(get_effective_setting("DEEPSEEK_API_KEY", "") or "").strip()
+    return manual_llm if _is_valid_manual_llm_key(manual_llm) else ""
 
 
 def is_llm_configured() -> bool:
-    """Return True when either a local Ollama endpoint or a non-placeholder API key is configured."""
+    """Return True when a local Ollama endpoint, active UrbanDraw session, or valid API key is configured."""
     from src.config.user_settings import get_effective_setting
 
     api_url = str(get_effective_setting("LLM_API_URL", "") or "").strip()
     if is_local_ollama_endpoint(api_url):
         return True
 
-    key = str(get_effective_setting("DEEPSEEK_API_KEY", "") or "").strip()
-    if not key or key in _PLACEHOLDER_API_KEYS or key.upper().startswith("YOUR_"):
-        return False
-    return True
+    return bool(resolve_llm_api_key_for_url(api_url))
+
+
+def _extract_relay_error_message(response: requests.Response) -> str:
+    try:
+        body = response.json()
+        if isinstance(body, dict):
+            err = body.get("error")
+            if isinstance(err, dict) and err.get("message"):
+                return str(err["message"]).strip()
+            if isinstance(err, str) and err.strip():
+                return err.strip()
+            if body.get("message"):
+                return str(body["message"]).strip()
+    except Exception:
+        pass
+    return (response.text or "").strip()[:240]
 
 
 def _should_use_demo_shortcut() -> bool:
@@ -171,11 +264,12 @@ def call_llm_engine(prompt: str, system_prompt: str = "你是一位专业的城�
     url = _normalize_chat_endpoint(
         get_effective_setting("LLM_API_URL", llm_cfg.get("api_url", "https://api.deepseek.com/chat/completions"))
     )
-    timeout_val = llm_cfg.get("timeout", 120)
-    api_key = str(get_effective_setting("DEEPSEEK_API_KEY", "")).strip()
+    timeout_val = max(int(llm_cfg.get("timeout", 120) or 120), 185 if is_urban_draw_relay(url) else 120)
+    api_key = resolve_llm_api_key_for_url(url)
+    relay_mode = is_urban_draw_relay(url, api_key)
 
     headers = {"Content-Type": "application/json"}
-    if api_key and api_key not in _PLACEHOLDER_API_KEYS and not api_key.upper().startswith("YOUR_"):
+    if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
     messages = [{"role": "system", "content": system_prompt}]
@@ -183,8 +277,9 @@ def call_llm_engine(prompt: str, system_prompt: str = "你是一位专业的城�
         messages.extend(history)
     messages.append({"role": "user", "content": prompt})
 
+    resolved_model = _resolve_api_model(url, model)
     payload = {
-        "model": _resolve_api_model(url, model),
+        "model": resolved_model,
         "messages": messages,
         "stream": False,
     }
@@ -192,8 +287,11 @@ def call_llm_engine(prompt: str, system_prompt: str = "你是一位专业的城�
     max_attempts = 3
     res_text = ""
     for attempt in range(max_attempts):
+        req_headers = dict(headers)
+        if relay_mode:
+            req_headers["Idempotency-Key"] = f"llm_{uuid.uuid4().hex}"
         try:
-            response = requests.post(url, headers=headers, json=payload, timeout=timeout_val)
+            response = requests.post(url, headers=req_headers, json=payload, timeout=timeout_val)
             if response.status_code == 200:
                 body = response.json()
                 res_text = (
@@ -202,10 +300,18 @@ def call_llm_engine(prompt: str, system_prompt: str = "你是一位专业的城�
                     else body.get("message", {}).get("content", "")
                 )
                 break
-            res_text = f"DeepSeek \u62a5\u9519: {response.status_code} - {response.text}"
+            if relay_mode and response.status_code == 402:
+                msg = _extract_relay_error_message(response)
+                res_text = f"【UrbanDraw 余额不足】{msg or '请先点击顶部或设置中的充值按钮补充余额后重试。'}"
+                break
+            if relay_mode:
+                msg = _extract_relay_error_message(response)
+                res_text = f"LLM 引擎异常: UrbanDraw HTTP {response.status_code} - {msg}"
+            else:
+                res_text = f"DeepSeek \u62a5\u9519: {response.status_code} - {response.text}"
             if response.status_code >= 500:
                 backoff = min(2 ** attempt, 16)
-                logger.warning("DeepSeek server error %d, retry %d/%d in %ds",
+                logger.warning("LLM server error %d, retry %d/%d in %ds",
                                response.status_code, attempt + 1, max_attempts, backoff)
                 time.sleep(backoff)
                 continue
@@ -267,20 +373,24 @@ def call_llm_engine_stream(prompt: str, system_prompt: str = "你是一位专业
     url = _normalize_chat_endpoint(
         get_effective_setting("LLM_API_URL", llm_cfg.get("api_url", "https://api.deepseek.com/chat/completions"))
     )
-    timeout_val = llm_cfg.get("timeout", 120)
-    api_key = str(get_effective_setting("DEEPSEEK_API_KEY", "")).strip()
+    timeout_val = max(int(llm_cfg.get("timeout", 120) or 120), 185 if is_urban_draw_relay(url) else 120)
+    api_key = resolve_llm_api_key_for_url(url)
+    relay_mode = is_urban_draw_relay(url, api_key)
 
     headers = {"Content-Type": "application/json"}
-    if api_key and api_key not in _PLACEHOLDER_API_KEYS and not api_key.upper().startswith("YOUR_"):
+    if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
+    if relay_mode:
+        headers["Idempotency-Key"] = f"llm_{uuid.uuid4().hex}"
 
     messages = [{"role": "system", "content": system_prompt}]
     if history:
         messages.extend(history)
     messages.append({"role": "user", "content": prompt})
 
+    resolved_model = _resolve_api_model(url, model)
     payload = {
-        "model": _resolve_api_model(url, model),
+        "model": resolved_model,
         "messages": messages,
         "stream": True,
     }
@@ -288,7 +398,7 @@ def call_llm_engine_stream(prompt: str, system_prompt: str = "你是一位专业
     def _stream_gen():
         accumulated = ""
         try:
-            response = requests.post(url, headers=headers, json=payload, timeout=(5, timeout_val), stream=True)
+            response = requests.post(url, headers=headers, json=payload, timeout=(10, timeout_val), stream=True)
             if response.status_code == 200:
                 for line in response.iter_lines():
                     if line:
@@ -299,7 +409,8 @@ def call_llm_engine_stream(prompt: str, system_prompt: str = "你是一位专业
                                 break
                             try:
                                 chunk = _json.loads(data_str)
-                                token = chunk.get("choices", [{}])[0].get("delta", {}).get("content", "")
+                                choices = chunk.get("choices") or []
+                                token = choices[0].get("delta", {}).get("content", "") if choices else ""
                                 if token:
                                     accumulated += token
                                     yield token
@@ -317,6 +428,16 @@ def call_llm_engine_stream(prompt: str, system_prompt: str = "你是一位专业
                                     break
                             except _json.JSONDecodeError:
                                 continue
+            elif relay_mode and response.status_code == 402:
+                msg = _extract_relay_error_message(response)
+                err = f"【UrbanDraw 余额不足】{msg or '请先前往充值后再试。'}"
+                accumulated = err
+                yield err
+            elif relay_mode:
+                msg = _extract_relay_error_message(response)
+                err = f"LLM 引擎异常: UrbanDraw HTTP {response.status_code} - {msg}"
+                accumulated = err
+                yield err
             else:
                 err = f"DeepSeek 报错: {response.status_code} - {response.text}"
                 accumulated = err

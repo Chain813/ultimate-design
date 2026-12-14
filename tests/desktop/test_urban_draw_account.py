@@ -532,3 +532,123 @@ def test_nano_banana_uses_device_token_on_relay_and_propagates_402_prehold(
         assert job_402["error_code"] == "insufficient_balance"
         assert job_402["error_details"]["required_prehold_yuan"] == "0.45"
         assert job_402["error_details"]["balance_yuan"] == "0.10"
+
+
+def test_urban_draw_keyless_4_tier_text_engine_and_host_isolation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _setup_isolated_env(tmp_path, monkeypatch)
+    monkeypatch.delenv("LLM_API_URL", raising=False)
+    monkeypatch.delenv("UD_LLM_MODEL", raising=False)
+
+    from src.engines import llm_engine
+
+    dev_tok = _make_demo_token("ud_dev", "text_tier_token_99")
+    app = create_app()
+    with TestClient(app) as client:
+        # 1. Connect UrbanDraw device session (in-memory only)
+        sess_res = client.post(
+            "/api/urban-draw/session",
+            json={
+                "device_token": dev_tok,
+                "device_id": "dev_text_01",
+                "device_name": "PLANNER-PC",
+                "email_masked": "pl***r@edu.cn",
+                "username": "planner",
+            },
+        )
+        assert sess_res.status_code == 200
+
+        # 2. Host-scoped credential isolation: NEVER leak ud_dev_ to api.deepseek.com or custom hosts!
+        assert llm_engine.resolve_llm_api_key_for_url("https://api.deepseek.com/chat/completions") == ""
+        assert llm_engine.resolve_llm_api_key_for_url("https://custom-llm.example.org/v1/chat/completions") == ""
+        assert llm_engine.resolve_llm_api_key_for_url("https://draw.239020.xyz/v1/chat/completions") == dev_tok
+        assert llm_engine.resolve_llm_api_key_for_url("https://draw.jiyan.ink") == dev_tok
+
+        # 3. Save UrbanDraw text provider & select gemini-4-neon via PUT /api/v1/system/settings
+        put_res = client.put(
+            "/api/v1/system/settings",
+            json={
+                "llm_provider": "urbandraw",
+                "base_url": "https://draw.239020.xyz/v1/chat/completions",
+                "model": "gemini-4-neon",
+            },
+        )
+        assert put_res.status_code == 200, put_res.text
+
+        # GET /api/v1/system/settings infers llm_provider='urbandraw' and never leaks device_token
+        get_res = client.get("/api/v1/system/settings")
+        assert get_res.status_code == 200
+        get_body = get_res.json()
+        assert get_body["llm_provider"] == "urbandraw"
+        assert get_body["model"] == "gemini-4-neon"
+        assert dev_tok not in get_res.text
+
+        # is_llm_configured() is True with ZERO manual DEEPSEEK_API_KEY
+        assert llm_engine.is_llm_configured() is True
+        # Legacy hardcoded stage model ('deepseek-v4-pro' / 'deepseek-v4-flash') maps cleanly to user's selected UrbanDraw tier!
+        assert llm_engine._resolve_api_model("https://draw.239020.xyz/v1/chat/completions", "deepseek-v4-pro") == "gemini-4-neon"
+        assert llm_engine._resolve_api_model("https://draw.239020.xyz/v1/chat/completions", "deepseek-v4-flash") == "gemini-4-neon"
+        # Explicit 4-tier model IDs are preserved as-is
+        for tier_id in ("deepseek-flash", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"):
+            assert llm_engine._resolve_api_model("https://draw.239020.xyz/v1/chat/completions", tier_id) == tier_id
+
+        # 4. Non-streaming + streaming calls send Bearer ud_dev_ + Idempotency-Key and surface 402 clearly
+        monkeypatch.setattr(llm_engine, "_should_use_demo_shortcut", lambda: False)
+        monkeypatch.setattr(llm_engine, "_augment_with_rag", lambda prompt, sys_p: sys_p)
+
+        captured_reqs: list[dict[str, Any]] = []
+
+        class _FakeTextResp:
+            def __init__(self, status_code: int, payload: dict[str, Any] | None = None, lines: list[bytes] | None = None):
+                self.status_code = status_code
+                self._payload = payload or {}
+                self._lines = lines or []
+                self.text = json.dumps(self._payload, ensure_ascii=False)
+                self.headers = {}
+
+            def json(self):
+                return self._payload
+
+            def iter_lines(self):
+                return iter(self._lines)
+
+        def _fake_llm_post(url: str, headers: dict[str, str], json: dict[str, Any], timeout: Any, stream: bool = False):
+            captured_reqs.append({"url": url, "headers": dict(headers), "json": dict(json), "stream": stream})
+            if json.get("messages", [{}])[-1].get("content") == "trigger-402":
+                return _FakeTextResp(402, {"error": {"message": "账户余额不足，请先充值"}})
+            if stream:
+                return _FakeTextResp(
+                    200,
+                    lines=[
+                        b'data: {"choices":[{"delta":{"content":"\xe8\xa7\x84\xe5\x88\x92"}}]}',
+                        b'data: {"choices":[{"delta":{"content":"\xe5\xbb\xba\xe8\xae\xae"}}]}',
+                        b"data: [DONE]",
+                    ],
+                )
+            return _FakeTextResp(
+                200,
+                {"choices": [{"message": {"content": "非流式规划推演回复"}}]},
+            )
+
+        monkeypatch.setattr("src.engines.llm_engine.requests.post", _fake_llm_post)
+
+        out = llm_engine.call_llm_engine("请分析地块", model="deepseek-v4-pro")
+        assert out == "非流式规划推演回复"
+        assert captured_reqs[-1]["url"] == "https://draw.239020.xyz/v1/chat/completions"
+        assert captured_reqs[-1]["headers"]["Authorization"] == f"Bearer {dev_tok}"
+        assert captured_reqs[-1]["headers"]["Idempotency-Key"].startswith("llm_")
+        assert captured_reqs[-1]["json"]["model"] == "gemini-4-neon"
+
+        streamed = "".join(llm_engine.call_llm_engine_stream("流式分析", model="deepseek-v4-flash"))
+        assert streamed == "规划建议"
+        assert captured_reqs[-1]["stream"] is True
+        assert captured_reqs[-1]["headers"]["Authorization"] == f"Bearer {dev_tok}"
+
+        bal_err = llm_engine.call_llm_engine("trigger-402")
+        assert "UrbanDraw 余额不足" in bal_err
+        assert "账户余额不足，请先充值" in bal_err
+
+        # Disconnecting UrbanDraw immediately deconfigures keyless LLM
+        client.delete("/api/urban-draw/session")
+        assert llm_engine.is_llm_configured() is False

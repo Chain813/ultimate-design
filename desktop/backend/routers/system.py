@@ -267,6 +267,8 @@ def get_engines_hud() -> dict[str, Any]:
             "api_key_masked": _mask_api_key(effective_key),
             "api_url": api_url,
             "model": model_name,
+            "is_urban_draw": is_urban_draw_relay(api_url),
+            "urban_draw_connected": bool(get_active_urban_draw_device_token("https://draw.239020.xyz")),
             "ollama_online": bool(svc_status.ollama),
             "ollama_url": ollama_url,
         },
@@ -347,11 +349,22 @@ def get_settings() -> dict[str, Any]:
         os.environ.get("UD_LLM_MODEL")
         or runtime_state.get("llm_model")
         or settings.get("LLM_MODEL")
-        or "deepseek-chat"
+        or ("deepseek-flash" if is_urban_draw_relay(base_url) else "deepseek-chat")
     )
+    if is_urban_draw_relay(base_url):
+        inferred_llm_provider = "urbandraw"
+    elif "11434" in str(base_url):
+        inferred_llm_provider = "ollama"
+    elif "dashscope" in str(base_url).lower():
+        inferred_llm_provider = "qwen"
+    elif "api.deepseek.com" in str(base_url).lower():
+        inferred_llm_provider = "deepseek"
+    else:
+        inferred_llm_provider = "openai"
 
     return {
         "status": "ok",
+        "llm_provider": inferred_llm_provider,
         "api_key": masked,
         "api_key_masked": masked,
         "has_api_key": bool(raw_key and raw_key.strip()),
@@ -579,10 +592,20 @@ def test_llm_connectivity(payload: dict[str, Any] = Body(default_factory=dict)) 
     if "api.deepseek.com" in str(api_url).lower() and model in ("deepseek-v4-pro", "deepseek-v4-flash"):
         model = "deepseek-chat"
 
-    from src.engines.llm_engine import _normalize_chat_endpoint, is_local_ollama_endpoint
+    from src.engines.llm_engine import (
+        _normalize_chat_endpoint,
+        _resolve_api_model,
+        is_local_ollama_endpoint,
+        resolve_llm_api_key_for_url,
+    )
 
     endpoint_url = _normalize_chat_endpoint(str(api_url))
     is_ollama_local = is_local_ollama_endpoint(endpoint_url)
+    is_ud_relay = is_urban_draw_relay(endpoint_url)
+    if is_ud_relay and not raw_key:
+        raw_key = resolve_llm_api_key_for_url(endpoint_url)
+    model = _resolve_api_model(endpoint_url, str(model))
+
     if "pytest" in sys.modules or runtime_state.get("demo_mode"):
         return {
             "status": "ok",
@@ -600,7 +623,11 @@ def test_llm_connectivity(payload: dict[str, Any] = Body(default_factory=dict)) 
             "reachable": False,
             "model": model,
             "latency_ms": 0,
-            "message": "未配置 API Key，系统将自动启用因地制宜规则与混合 RAG 离线推演模式",
+            "message": (
+                "请先在下方一键登录 UrbanDraw 云端账号（免粘贴密钥）"
+                if is_ud_relay
+                else "未配置 API Key，系统将自动启用因地制宜规则与混合 RAG 离线推演模式"
+            ),
         }
 
     req_headers: dict[str, str] = {"Content-Type": "application/json"}
@@ -609,6 +636,44 @@ def test_llm_connectivity(payload: dict[str, Any] = Body(default_factory=dict)) 
 
     t0 = time.perf_counter()
     try:
+        if is_ud_relay:
+            # Zero-cost connectivity & balance probe via GET /v1/models
+            parsed_ud = urlsplit(endpoint_url)
+            probe_url = f"{parsed_ud.scheme}://{parsed_ud.netloc}/v1/models"
+            resp = requests.get(probe_url, headers=req_headers, timeout=10)
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            if resp.status_code == 200:
+                bal = resp.headers.get("X-UD-Balance-Yuan") or ""
+                try:
+                    data = resp.json()
+                    if not bal and isinstance(data, dict) and data.get("balance_yuan") is not None:
+                        bal = str(data["balance_yuan"])
+                except Exception:
+                    pass
+                bal_hint = f" · 余额 ¥{bal}" if bal else ""
+                return {
+                    "status": "ok",
+                    "ok": True,
+                    "reachable": True,
+                    "model": model,
+                    "balance_yuan": bal or None,
+                    "latency_ms": latency_ms,
+                    "message": f"UrbanDraw 云端文本推演就绪（{model}{bal_hint} · {latency_ms} ms）",
+                }
+            return {
+                "status": "error",
+                "ok": False,
+                "reachable": True,
+                "http_status": resp.status_code,
+                "model": model,
+                "latency_ms": latency_ms,
+                "message": (
+                    "UrbanDraw 设备授权已失效，请重新一键登录"
+                    if resp.status_code in (401, 403)
+                    else f"UrbanDraw 接口返回 HTTP {resp.status_code}"
+                ),
+            }
+
         resp = requests.post(
             endpoint_url,
             headers=req_headers,

@@ -39,6 +39,7 @@ from src.engines.gemini_image_engine import (
     is_urban_draw_relay,
     register_urban_draw_device_token_provider,
 )
+from src.engines.llm_engine import register_urban_draw_llm_token_provider
 
 logger = logging.getLogger("ultimateDESIGN.backend.urban_draw")
 
@@ -233,8 +234,9 @@ def clear_urban_draw_session(*, reset_orders: bool = False) -> None:
             _ORDER_OWNERS.clear()
 
 
-# Register our host-scoped device token provider with the Gemini image/video engines
+# Register our host-scoped device token provider with Gemini image/video AND UrbanDraw text engines
 register_urban_draw_device_token_provider(get_active_urban_draw_device_token)
+register_urban_draw_llm_token_provider(get_active_urban_draw_device_token)
 
 
 def _upstream_request(
@@ -289,8 +291,12 @@ def _is_relay_active_in_settings() -> bool:
         get_effective_setting("GEMINI_API_BASE_URL", DEFAULT_SETTINGS["GEMINI_API_BASE_URL"])
         or DEFAULT_SETTINGS["GEMINI_API_BASE_URL"]
     ).strip()
+    llm_url = str(
+        get_effective_setting("LLM_API_URL", DEFAULT_SETTINGS["LLM_API_URL"])
+        or DEFAULT_SETTINGS["LLM_API_URL"]
+    ).strip()
     manual_key = get_configured_gemini_api_key()
-    return is_urban_draw_relay(base_url, manual_key)
+    return is_urban_draw_relay(base_url, manual_key) or is_urban_draw_relay(llm_url)
 
 
 # ═══════════════════════════════════════════════════════════════════

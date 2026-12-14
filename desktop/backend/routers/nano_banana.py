@@ -303,9 +303,9 @@ def get_nano_banana_catalog() -> dict[str, Any]:
     configured_model = resolve_gemini_image_model(
         get_effective_setting("GEMINI_IMAGE_MODEL", DEFAULT_SETTINGS["GEMINI_IMAGE_MODEL"])
     )
-    has_llm = bool(
-        str(os.environ.get("DEEPSEEK_API_KEY", "") or get_effective_setting("DEEPSEEK_API_KEY", "") or "").strip()
-    )
+    from src.engines.llm_engine import is_llm_configured
+
+    has_llm = is_llm_configured()
     configured = bool(effective_key)
 
     image_models_payload = []

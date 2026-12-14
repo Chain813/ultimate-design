@@ -41,6 +41,54 @@ import type {
 } from "../../vite-env";
 const OFFICIAL_GOOGLE_GEMINI_URL = "https://generativelanguage.googleapis.com";
 const URBANDRAW_CLOUD_URL = "https://draw.239020.xyz";
+const URBANDRAW_WEB_URL = "https://draw.jiyan.ink";
+const URBANDRAW_LLM_CHAT_URL = "https://draw.239020.xyz/v1/chat/completions";
+
+const URBANDRAW_TEXT_MODEL_OPTIONS: ReadonlyArray<{
+  id: string;
+  label: string;
+  priceHint: string;
+}> = [
+  {
+    id: "deepseek-flash",
+    label: "DeepSeek Flash · 推荐主力（约 ¥0.03/次）",
+    priceHint: "¥2.40 / ¥9.60 每百万 Token（缓存命中 ¥0.048）",
+  },
+  {
+    id: "gemini-4-hydrogen",
+    label: "Gemini 4 Hydrogen · 轻量高速推理（约 ¥0.17/次）",
+    priceHint: "¥13.05 / ¥65.25 每百万 Token（含思考）",
+  },
+  {
+    id: "gemini-4-neon",
+    label: "Gemini 4 Neon · 均衡深度推演（约 ¥0.34/次）",
+    priceHint: "¥26.10 / ¥130.50 每百万 Token（含思考）",
+  },
+  {
+    id: "gemini-4-carbon",
+    label: "Gemini 4 Carbon · 顶级旗舰推演（约 ¥0.45/次）",
+    priceHint: "¥34.80 / ¥174.00 每百万 Token（含思考）",
+  },
+];
+
+function isUrbanDrawUrl(url?: string | null): boolean {
+  const norm = normalizeUrlCompare(url);
+  return (
+    norm.startsWith("https://draw.239020.xyz") ||
+    norm.startsWith("https://draw.jiyan.ink")
+  );
+}
+
+function inferLlmProviderFromUrl(url?: string | null, explicit?: string): string {
+  if (explicit) return explicit;
+  const norm = normalizeUrlCompare(url);
+  if (isUrbanDrawUrl(norm)) return "urbandraw";
+  if (norm.includes("11434")) return "ollama";
+  if (norm.includes("dashscope")) return "qwen";
+  if (norm.includes("api.deepseek.com")) return "deepseek";
+  return "openai";
+}
+
 function normalizeUrlCompare(url?: string | null): string {
   return String(url || "")
     .trim()
@@ -287,12 +335,23 @@ export function SettingsSheet() {
         if (res && typeof res === "object") {
           const loadedBaseUrl =
             res.gemini_base_url || OFFICIAL_GOOGLE_GEMINI_URL;
+          const loadedLlmUrl =
+            res.base_url || res.llm_base_url || "https://api.deepseek.com/chat/completions";
+          const loadedLlmProvider = inferLlmProviderFromUrl(
+            loadedLlmUrl,
+            res.llm_provider
+          );
+          const loadedLlmModel =
+            res.model ||
+            res.llm_model ||
+            (loadedLlmProvider === "urbandraw" ? "deepseek-flash" : "deepseek-chat");
           setSavedGeminiOrigin(extractUrlOrigin(loadedBaseUrl));
           setSettingsForm((prev) => ({
             ...prev,
             ...res,
-            llm_model: res.model || res.llm_model || prev.llm_model,
-            llm_base_url: res.base_url || res.llm_base_url || prev.llm_base_url,
+            llm_provider: loadedLlmProvider,
+            llm_model: loadedLlmModel,
+            llm_base_url: loadedLlmUrl,
             llm_api_key: "",
             llm_api_key_masked:
               res.api_key_masked ?? res.llm_api_key_masked ?? "",
@@ -377,11 +436,28 @@ export function SettingsSheet() {
           settingsForm.image_provider === "offline"
             ? "auto"
             : settingsForm.image_provider || "auto";
+        const hasManualLlmKey = Boolean(
+          settingsForm.llm_api_key_masked || settingsForm.llm_api_key?.trim()
+        );
+        const shouldAutoSwitchLlm =
+          !hasManualLlmKey && settingsForm.llm_provider !== "ollama";
+        const nextLlmModel = URBANDRAW_TEXT_MODEL_OPTIONS.some(
+          (o) => o.id === settingsForm.llm_model
+        )
+          ? settingsForm.llm_model
+          : "deepseek-flash";
 
         setSettingsForm((s) => ({
           ...s,
           image_provider: nextProvider,
           gemini_base_url: URBANDRAW_CLOUD_URL,
+          ...(shouldAutoSwitchLlm
+            ? {
+                llm_provider: "urbandraw",
+                llm_base_url: URBANDRAW_LLM_CHAT_URL,
+                llm_model: nextLlmModel,
+              }
+            : {}),
         }));
 
         if (!hasSavedCustomThirdPartyKey) {
@@ -390,12 +466,23 @@ export function SettingsSheet() {
             gemini_base_url: URBANDRAW_CLOUD_URL,
             gemini_image_model:
               settingsForm.gemini_image_model || "gemini-nano-banana-3",
+            ...(shouldAutoSwitchLlm
+              ? {
+                  llm_provider: "urbandraw",
+                  base_url: URBANDRAW_LLM_CHAT_URL,
+                  llm_base_url: URBANDRAW_LLM_CHAT_URL,
+                  model: nextLlmModel,
+                  llm_model: nextLlmModel,
+                }
+              : {}),
           });
           setSavedGeminiOrigin(extractUrlOrigin(URBANDRAW_CLOUD_URL));
           await Promise.all([refreshSystemHud(), refreshUrbanDrawState()]);
           setUrbanDrawFeedback({
             tone: "ok",
-            text: "UrbanDraw 桌面端授权成功，已自动启用 draw.239020.xyz 云端生图接口。",
+            text: shouldAutoSwitchLlm
+              ? "UrbanDraw 桌面端授权成功，已自动免密钥接通云端生图与文本规划推演（共用人民币余额）。"
+              : "UrbanDraw 桌面端授权成功，已自动启用 draw.239020.xyz 云端生图接口。",
           });
         } else {
           await Promise.all([refreshSystemHud(), refreshUrbanDrawState()]);
@@ -616,7 +703,7 @@ export function SettingsSheet() {
                 模型与生图设置
               </h2>
               <p className="text-[12px] text-[var(--label-secondary)]">
-                密钥仅保存在本机。不填密钥也可离线运行核心功能。
+                一键登录 UrbanDraw 免配密钥直连云端生图与 4 档文本推演；离线也可运行核心功能。
               </p>
             </div>
           </div>
@@ -844,11 +931,164 @@ export function SettingsSheet() {
               )}
             </section>
 
+            {/* Unified UrbanDraw Cloud Account Card (Keyless Image + Video + 4-Tier Text) */}
+            <section
+              data-testid="urbandraw-device-auth-card"
+              className="apple-inset-group space-y-2.5 p-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--label-primary)]">
+                    <Sparkles className="h-4 w-4 text-[var(--accent)]" />
+                    <span>UrbanDraw 云端账号（免粘贴密钥 · 生图与文本推演共用余额）</span>
+                  </div>
+                  {effectiveUrbanDrawConnected ? (
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--label-secondary)]">
+                      <span
+                        className="inline-flex items-center gap-1 font-medium"
+                        style={{ color: "var(--status-ok)" }}
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        <span>{connectedEmailDisplay}</span>
+                      </span>
+                      {connectedDeviceDisplay && (
+                        <span className="text-[11px] text-[var(--label-tertiary)]">
+                          · 设备 {connectedDeviceDisplay}
+                        </span>
+                      )}
+                      {urbanDrawWallet?.available && urbanDrawWallet.balance_yuan != null && (
+                        <span className="rounded-full bg-[var(--surface-secondary)] px-2 py-0.5 text-[11px] font-medium text-[var(--label-primary)] ud-tabular">
+                          余额 ¥{Number(urbanDrawWallet.balance_yuan).toFixed(2)}
+                        </span>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="mt-0.5 text-[11.5px] text-[var(--label-secondary)]">
+                      一键浏览器授权即可免配 Key 使用云端生图、视频漫游与 4 档文本规划推演，纯人民币按真实 Token 结算。
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {effectiveUrbanDrawConnected ? (
+                    <>
+                      <AppleButton
+                        variant="tinted"
+                        size="sm"
+                        onClick={() => openUrbanDrawRecharge()}
+                      >
+                        <Wallet className="h-3.5 w-3.5" />
+                        <span>充值</span>
+                      </AppleButton>
+                      <AppleButton
+                        variant="bordered"
+                        size="sm"
+                        data-testid="urbandraw-disconnect-btn"
+                        disabled={urbanDrawDisconnecting}
+                        onClick={() => void handleDisconnectUrbanDraw()}
+                      >
+                        {urbanDrawDisconnecting ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <LogOut className="h-3.5 w-3.5" />
+                        )}
+                        <span>断开连接</span>
+                      </AppleButton>
+                    </>
+                  ) : urbanDrawLoggingIn ? (
+                    <AppleButton
+                      variant="bordered"
+                      size="sm"
+                      data-testid="urbandraw-cancel-login-btn"
+                      onClick={() => void handleCancelUrbanDrawLogin()}
+                    >
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>取消授权等待</span>
+                    </AppleButton>
+                  ) : (
+                    <AppleButton
+                      variant="prominent"
+                      size="sm"
+                      data-testid="urbandraw-one-click-login-btn"
+                      onClick={() => void handleUrbanDrawOneClickLogin()}
+                    >
+                      <LogIn className="h-3.5 w-3.5" />
+                      <span>一键登录 UrbanDraw</span>
+                    </AppleButton>
+                  )}
+                </div>
+              </div>
+
+              {effectiveUrbanDrawConnected && !urbanDrawFeedback && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-[9px] bg-[var(--surface-secondary)]/65 px-3 py-1.5 text-[11.5px] text-[var(--label-secondary)]">
+                  <span>已免密钥接通云端接口，下方选择模型即可直接使用，无需填写任何密钥。</span>
+                  <a
+                    href={URBANDRAW_WEB_URL}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex shrink-0 items-center gap-1 font-medium text-[var(--accent)] hover:underline"
+                  >
+                    <span>查看官网计费标准</span>
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                </div>
+              )}
+
+              {urbanDrawFeedback && (
+                <div
+                  data-testid="urbandraw-auth-feedback"
+                  className="rounded-[8px] border px-2.5 py-1.5 text-[11.5px] leading-[1.5]"
+                  style={
+                    urbanDrawFeedback.tone === "ok"
+                      ? {
+                          background: "var(--status-ok-tint)",
+                          borderColor: "rgba(36, 138, 61, 0.22)",
+                          color: "var(--status-ok)",
+                        }
+                      : urbanDrawFeedback.tone === "warn"
+                        ? {
+                            background: "var(--status-warn-tint)",
+                            borderColor: "rgba(178, 80, 0, 0.22)",
+                            color: "var(--status-warn)",
+                          }
+                        : urbanDrawFeedback.tone === "err"
+                          ? {
+                              background: "var(--status-err-tint)",
+                              borderColor: "rgba(215, 0, 21, 0.22)",
+                              color: "var(--status-err)",
+                            }
+                          : {
+                              background: "var(--accent-tint)",
+                              borderColor: "rgba(0, 113, 227, 0.2)",
+                              color: "var(--accent)",
+                            }
+                  }
+                >
+                  {urbanDrawFeedback.text}
+                </div>
+              )}
+            </section>
+
             {/* Group 1: LLM Reasoning Engine */}
             <section className="apple-inset-group space-y-3 p-4">
-              <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--label-primary)]">
-                <Bot className="h-4 w-4 text-[var(--accent)]" />
-                <span>对话与文本推演模型</span>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--label-primary)]">
+                  <Bot className="h-4 w-4 text-[var(--accent)]" />
+                  <span>对话与文本推演模型</span>
+                </div>
+                <AppleButton
+                  variant="tinted"
+                  size="sm"
+                  onClick={() => void testLlm()}
+                  disabled={testingLlm}
+                >
+                  {testingLlm ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Zap className="h-3.5 w-3.5" />
+                  )}
+                  <span>测试连接</span>
+                </AppleButton>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -862,6 +1102,17 @@ export function SettingsSheet() {
                     onChange={(e) => {
                       const nextProvider = e.target.value;
                       setSettingsForm((s) => {
+                        if (nextProvider === "urbandraw") {
+                          const keepTier = URBANDRAW_TEXT_MODEL_OPTIONS.some(
+                            (o) => o.id === s.llm_model
+                          );
+                          return {
+                            ...s,
+                            llm_provider: "urbandraw",
+                            llm_base_url: URBANDRAW_LLM_CHAT_URL,
+                            llm_model: keepTier ? s.llm_model : "deepseek-flash",
+                          };
+                        }
                         if (nextProvider === "ollama") {
                           return {
                             ...s,
@@ -869,7 +1120,9 @@ export function SettingsSheet() {
                             llm_base_url:
                               "http://127.0.0.1:11434/v1/chat/completions",
                             llm_model:
-                              !s.llm_model || s.llm_model.startsWith("deepseek")
+                              !s.llm_model ||
+                              s.llm_model.startsWith("deepseek") ||
+                              s.llm_model.startsWith("gemini-4")
                                 ? "qwen2.5:7b"
                                 : s.llm_model,
                           };
@@ -881,7 +1134,9 @@ export function SettingsSheet() {
                             llm_base_url:
                               "https://api.deepseek.com/chat/completions",
                             llm_model:
-                              !s.llm_model || s.llm_model.includes(":")
+                              !s.llm_model ||
+                              s.llm_model.includes(":") ||
+                              s.llm_model.startsWith("gemini-4")
                                 ? "deepseek-chat"
                                 : s.llm_model,
                           };
@@ -900,101 +1155,164 @@ export function SettingsSheet() {
                     }}
                     className="apple-field w-full"
                   >
-                    <option value="deepseek">DeepSeek</option>
-                    <option value="openai">OpenAI 或兼容接口</option>
-                    <option value="qwen">通义千问 DashScope</option>
+                    <option value="urbandraw">UrbanDraw 云端（免配 Key · 4 档可选）</option>
+                    <option value="deepseek">DeepSeek 官方（自有 Key）</option>
+                    <option value="openai">OpenAI 或兼容接口（自有 Key）</option>
+                    <option value="qwen">通义千问 DashScope（自有 Key）</option>
                     <option value="ollama">本地 Ollama（离线）</option>
                   </select>
                 </div>
                 <div>
                   <label className="mb-1 block text-[11.5px] font-medium text-[var(--label-secondary)]">
-                    模型名称
+                    {settingsForm.llm_provider === "urbandraw" ? "推演模型档位" : "模型名称"}
                   </label>
-                  <input
-                    type="text"
-                    value={settingsForm.llm_model || ""}
-                    onChange={(e) =>
-                      setSettingsForm((s) => ({
-                        ...s,
-                        llm_model: e.target.value,
-                      }))
-                    }
-                    placeholder="deepseek-chat"
-                    className="apple-field w-full"
-                  />
+                  {settingsForm.llm_provider === "urbandraw" ? (
+                    <select
+                      data-testid="settings-llm-model"
+                      value={
+                        URBANDRAW_TEXT_MODEL_OPTIONS.some(
+                          (o) => o.id === settingsForm.llm_model
+                        )
+                          ? settingsForm.llm_model
+                          : "deepseek-flash"
+                      }
+                      onChange={(e) =>
+                        setSettingsForm((s) => ({
+                          ...s,
+                          llm_model: e.target.value,
+                        }))
+                      }
+                      className="apple-field w-full"
+                    >
+                      {URBANDRAW_TEXT_MODEL_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      data-testid="settings-llm-model"
+                      value={settingsForm.llm_model || ""}
+                      onChange={(e) =>
+                        setSettingsForm((s) => ({
+                          ...s,
+                          llm_model: e.target.value,
+                        }))
+                      }
+                      placeholder="deepseek-chat"
+                      className="apple-field w-full"
+                    />
+                  )}
                 </div>
               </div>
 
-              <div>
-                <label className="mb-1 block text-[11.5px] font-medium text-[var(--label-secondary)]">
-                  接口地址
-                </label>
-                <input
-                  type="text"
-                  value={settingsForm.llm_base_url || ""}
-                  onChange={(e) =>
-                    setSettingsForm((s) => ({
-                      ...s,
-                      llm_base_url: e.target.value,
-                    }))
+              {settingsForm.llm_provider === "urbandraw" ? (
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border px-3 py-2 text-[11.5px]"
+                  style={
+                    effectiveUrbanDrawConnected
+                      ? {
+                          background: "var(--status-ok-tint)",
+                          borderColor: "rgba(36, 138, 61, 0.22)",
+                          color: "var(--status-ok)",
+                        }
+                      : {
+                          background: "var(--surface-secondary)",
+                          borderColor: "var(--separator)",
+                          color: "var(--label-secondary)",
+                        }
                   }
-                  placeholder="https://api.deepseek.com/chat/completions"
-                  className="apple-field w-full font-mono text-[12px]"
-                />
-              </div>
-
-              <div>
-                <div className="mb-1 flex items-center justify-between gap-2">
-                  <label className="block text-[11.5px] font-medium text-[var(--label-secondary)]">
-                    API 密钥
-                    {settingsForm.llm_api_key_masked && (
-                      <span
-                        className="ml-1.5 font-normal"
-                        style={{ color: "var(--status-ok)" }}
-                      >
-                        已保存 {settingsForm.llm_api_key_masked}
-                      </span>
+                >
+                  <div className="flex items-center gap-1.5">
+                    {effectiveUrbanDrawConnected ? (
+                      <>
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        <span>
+                          已免密钥接通 UrbanDraw 文本推演 ·{" "}
+                          {
+                            (
+                              URBANDRAW_TEXT_MODEL_OPTIONS.find(
+                                (o) => o.id === settingsForm.llm_model
+                              ) || URBANDRAW_TEXT_MODEL_OPTIONS[0]
+                            ).priceHint
+                          }
+                        </span>
+                      </>
+                    ) : (
+                      <span>请先在上方点击「一键登录 UrbanDraw」完成免密钥授权，即可直接调用 4 档文本模型。</span>
                     )}
-                  </label>
-                  <a
-                    href={
-                      settingsForm.llm_provider === "ollama"
-                        ? "https://ollama.com/download"
-                        : "https://platform.deepseek.com/api_keys"
-                    }
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] hover:underline"
-                  >
-                    <span>
-                      {settingsForm.llm_provider === "ollama"
-                        ? "下载 Ollama"
-                        : "获取密钥"}
-                    </span>
-                    <ExternalLink className="h-3 w-3" />
-                  </a>
+                  </div>
                 </div>
-                <input
-                  type="password"
-                  value={settingsForm.llm_api_key || ""}
-                  onChange={(e) =>
-                    setSettingsForm((s) => ({
-                      ...s,
-                      llm_api_key: e.target.value,
-                    }))
-                  }
-                  placeholder="输入新密钥以更新，留空保持当前配置"
-                  className="apple-field w-full"
-                />
-              </div>
+              ) : (
+                <>
+                  <div>
+                    <label className="mb-1 block text-[11.5px] font-medium text-[var(--label-secondary)]">
+                      接口地址
+                    </label>
+                    <input
+                      type="text"
+                      value={settingsForm.llm_base_url || ""}
+                      onChange={(e) =>
+                        setSettingsForm((s) => ({
+                          ...s,
+                          llm_base_url: e.target.value,
+                        }))
+                      }
+                      placeholder="https://api.deepseek.com/chat/completions"
+                      className="apple-field w-full font-mono text-[12px]"
+                    />
+                  </div>
+
+                  {settingsForm.llm_provider !== "ollama" && (
+                    <div>
+                      <div className="mb-1 flex items-center justify-between gap-2">
+                        <label className="block text-[11.5px] font-medium text-[var(--label-secondary)]">
+                          自有 API 密钥
+                          {settingsForm.llm_api_key_masked && (
+                            <span
+                              className="ml-1.5 font-normal"
+                              style={{ color: "var(--status-ok)" }}
+                            >
+                              已保存 {settingsForm.llm_api_key_masked}
+                            </span>
+                          )}
+                        </label>
+                        <a
+                          href="https://platform.deepseek.com/api_keys"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] hover:underline"
+                        >
+                          <span>获取密钥</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      </div>
+                      <input
+                        type="password"
+                        value={settingsForm.llm_api_key || ""}
+                        onChange={(e) =>
+                          setSettingsForm((s) => ({
+                            ...s,
+                            llm_api_key: e.target.value,
+                          }))
+                        }
+                        placeholder="输入自有密钥以更新，留空保持当前配置"
+                        className="apple-field w-full"
+                      />
+                    </div>
+                  )}
+                </>
+              )}
             </section>
 
-            {/* Group 2: AI Image Generation Engine with 1-Click UrbanDraw Preset */}
+            {/* Group 2: AI Image Generation Engine */}
             <section className="apple-inset-group space-y-3 p-4">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--label-primary)]">
                   <Sparkles className="h-4 w-4 text-[var(--accent)]" />
-                  <span>AI 效果图生图接口</span>
+                  <span>AI 效果图生图与视频接口</span>
                 </div>
                 <AppleButton
                   variant="tinted"
@@ -1012,298 +1330,32 @@ export function SettingsSheet() {
                 </AppleButton>
               </div>
 
-              <div>
-                <label className="mb-1 block text-[11.5px] font-medium text-[var(--label-secondary)]">
-                  生图引擎
-                </label>
-                <select
-                  data-testid="settings-image-provider"
-                  value={settingsForm.image_provider || "auto"}
-                  onChange={(e) =>
-                    setSettingsForm((s) => ({
-                      ...s,
-                      image_provider: e.target.value,
-                    }))
-                  }
-                  className="apple-field w-full"
-                >
-                  <option value="auto">
-                    自动选择（优先云端生图，未配置时使用本地或离线预览）
-                  </option>
-                  <option value="gemini">
-                    云端生图（UrbanDraw / Gemini，无需独显）
-                  </option>
-                  <option value="sd_webui">
-                    本地 Stable Diffusion WebUI（需运行于 7860 端口）
-                  </option>
-                  <option value="offline">仅离线预览（无网络演示）</option>
-                </select>
-              </div>
-
-              {(settingsForm.image_provider === "auto" ||
-                settingsForm.image_provider === "gemini" ||
-                !settingsForm.image_provider) && (
-                <>
-                  {/* UrbanDraw One-Click Browser PKCE Auth Card */}
-                  <div
-                    data-testid="urbandraw-device-auth-card"
-                    className="rounded-[12px] border border-[var(--separator)] bg-[var(--surface-secondary)]/55 p-3 space-y-2"
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1 block text-[11.5px] font-medium text-[var(--label-secondary)]">
+                    生图引擎
+                  </label>
+                  <select
+                    data-testid="settings-image-provider"
+                    value={settingsForm.image_provider || "auto"}
+                    onChange={(e) =>
+                      setSettingsForm((s) => ({
+                        ...s,
+                        image_provider: e.target.value,
+                      }))
+                    }
+                    className="apple-field w-full"
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--label-primary)]">
-                          <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
-                          <span>UrbanDraw 云端账号（免粘贴密钥）</span>
-                        </div>
-                        {effectiveUrbanDrawConnected ? (
-                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--label-secondary)]">
-                            <span
-                              className="inline-flex items-center gap-1 font-medium"
-                              style={{ color: "var(--status-ok)" }}
-                            >
-                              <CheckCircle2 className="h-3.5 w-3.5" />
-                              <span>{connectedEmailDisplay}</span>
-                            </span>
-                            {connectedDeviceDisplay && (
-                              <span className="text-[11px] text-[var(--label-tertiary)]">
-                                · 设备 {connectedDeviceDisplay}
-                              </span>
-                            )}
-                            {urbanDrawWallet?.available && urbanDrawWallet.balance_yuan != null && (
-                              <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-medium text-[var(--label-primary)] ud-tabular">
-                                余额 ¥{Number(urbanDrawWallet.balance_yuan).toFixed(2)}
-                              </span>
-                            )}
-                          </div>
-                        ) : (
-                          <p className="mt-0.5 text-[11px] text-[var(--label-secondary)]">
-                            通过浏览器安全授权设备令牌（系统级加密存储，随时可断开撤销）。
-                          </p>
-                        )}
-                      </div>
+                    <option value="auto">自动选择（优先云端生图）</option>
+                    <option value="gemini">云端生图（UrbanDraw / Google）</option>
+                    <option value="sd_webui">本地 Stable Diffusion WebUI</option>
+                    <option value="offline">仅离线预览（无网络演示）</option>
+                  </select>
+                </div>
 
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        {effectiveUrbanDrawConnected ? (
-                          <>
-                            <AppleButton
-                              variant="tinted"
-                              size="sm"
-                              onClick={() => openUrbanDrawRecharge()}
-                            >
-                              <Wallet className="h-3.5 w-3.5" />
-                              <span>充值</span>
-                            </AppleButton>
-                            <AppleButton
-                              variant="bordered"
-                              size="sm"
-                              data-testid="urbandraw-disconnect-btn"
-                              disabled={urbanDrawDisconnecting}
-                              onClick={() => void handleDisconnectUrbanDraw()}
-                            >
-                              {urbanDrawDisconnecting ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              ) : (
-                                <LogOut className="h-3.5 w-3.5" />
-                              )}
-                              <span>断开连接</span>
-                            </AppleButton>
-                          </>
-                        ) : urbanDrawLoggingIn ? (
-                          <AppleButton
-                            variant="bordered"
-                            size="sm"
-                            data-testid="urbandraw-cancel-login-btn"
-                            onClick={() => void handleCancelUrbanDrawLogin()}
-                          >
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            <span>取消授权等待</span>
-                          </AppleButton>
-                        ) : (
-                          <AppleButton
-                            variant="prominent"
-                            size="sm"
-                            data-testid="urbandraw-one-click-login-btn"
-                            onClick={() => void handleUrbanDrawOneClickLogin()}
-                          >
-                            <LogIn className="h-3.5 w-3.5" />
-                            <span>一键登录 UrbanDraw（浏览器授权）</span>
-                          </AppleButton>
-                        )}
-                      </div>
-                    </div>
-
-                    {urbanDrawFeedback && (
-                      <div
-                        data-testid="urbandraw-auth-feedback"
-                        className="rounded-[8px] border px-2.5 py-1.5 text-[11.5px] leading-[1.5]"
-                        style={
-                          urbanDrawFeedback.tone === "ok"
-                            ? {
-                                background: "var(--status-ok-tint)",
-                                borderColor: "rgba(36, 138, 61, 0.22)",
-                                color: "var(--status-ok)",
-                              }
-                            : urbanDrawFeedback.tone === "warn"
-                              ? {
-                                  background: "var(--status-warn-tint)",
-                                  borderColor: "rgba(178, 80, 0, 0.22)",
-                                  color: "var(--status-warn)",
-                                }
-                              : urbanDrawFeedback.tone === "err"
-                                ? {
-                                    background: "var(--status-err-tint)",
-                                    borderColor: "rgba(215, 0, 21, 0.22)",
-                                    color: "var(--status-err)",
-                                  }
-                                : {
-                                    background: "var(--accent-tint)",
-                                    borderColor: "rgba(0, 113, 227, 0.2)",
-                                    color: "var(--accent)",
-                                  }
-                        }
-                      >
-                        {urbanDrawFeedback.text}
-                      </div>
-                    )}
-                  </div>
-
-                  <div>
-                    <div className="mb-1 flex flex-wrap items-center justify-between gap-1">
-                      <label className="block text-[11.5px] font-medium text-[var(--label-secondary)]">
-                        生图 API 密钥（手动配置 / 兼容模式）
-                        {settingsForm.gemini_api_key_masked && (
-                          <span
-                            className="ml-1.5 font-normal"
-                            style={{ color: "var(--status-ok)" }}
-                          >
-                            已保存 {settingsForm.gemini_api_key_masked}
-                          </span>
-                        )}
-                      </label>
-                      <div className="flex items-center gap-2.5">
-                        <a
-                          href={URBANDRAW_CLOUD_URL}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] hover:underline"
-                        >
-                          <span>获取 UrbanDraw 密钥</span>
-                          <ExternalLink className="h-3 w-3" />
-                        </a>
-                        <a
-                          href="https://aistudio.google.com/apikey"
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 text-[11px] text-[var(--label-secondary)] hover:text-[var(--accent)] hover:underline"
-                        >
-                          <span>Google AI Studio</span>
-                          <ExternalLink className="h-3 w-3" />
-                        </a>
-                      </div>
-                    </div>
-                    <input
-                      type="password"
-                      data-testid="settings-gemini-key"
-                      value={settingsForm.gemini_api_key || ""}
-                      onChange={(e) =>
-                        setSettingsForm((s) => ({
-                          ...s,
-                          gemini_api_key: e.target.value,
-                        }))
-                      }
-                      placeholder="粘贴 ud_live_... 或 AIzaSy...，留空保持当前配置"
-                      className="apple-field w-full"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <label className="block text-[11.5px] font-medium text-[var(--label-secondary)]">
-                        接口地址
-                      </label>
-
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          data-testid="preset-urbandraw-url-btn"
-                          onClick={() => {
-                            setSettingsForm((s) => ({
-                              ...s,
-                              image_provider:
-                                s.image_provider === "offline"
-                                  ? "auto"
-                                  : s.image_provider,
-                              gemini_base_url: URBANDRAW_CLOUD_URL,
-                            }));
-                            setImageTestFeedback(null);
-                          }}
-                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
-                            isUrbanDrawPresetActive
-                              ? "border-[var(--accent)] bg-[var(--accent-tint)] text-[var(--accent)]"
-                              : "border-[var(--separator-opaque)] bg-white text-[var(--label-primary)] hover:bg-[var(--surface-secondary)]"
-                          }`}
-                          title="填入 https://draw.239020.xyz"
-                        >
-                          {isUrbanDrawPresetActive ? (
-                            <Check className="h-3 w-3" />
-                          ) : (
-                            <Sparkles className="h-3 w-3 text-[var(--accent)]" />
-                          )}
-                          <span>填入 draw.239020.xyz</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          data-testid="preset-google-url-btn"
-                          onClick={() => {
-                            setSettingsForm((s) => ({
-                              ...s,
-                              gemini_base_url: OFFICIAL_GOOGLE_GEMINI_URL,
-                            }));
-                            setImageTestFeedback(null);
-                          }}
-                          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                            isGoogleDefaultActive
-                              ? "border-[var(--label-primary)] bg-[var(--label-primary)] text-white"
-                              : "border-[var(--separator-opaque)] bg-white text-[var(--label-secondary)] hover:bg-[var(--surface-secondary)]"
-                          }`}
-                          title="恢复 Google 官方地址"
-                        >
-                          <RotateCcw className="h-2.5 w-2.5" />
-                          <span>Google 默认</span>
-                        </button>
-                      </div>
-                    </div>
-
-                    <input
-                      type="text"
-                      data-testid="settings-gemini-base-url"
-                      value={settingsForm.gemini_base_url ?? ""}
-                      onChange={(e) => {
-                        setSettingsForm((s) => ({
-                          ...s,
-                          gemini_base_url: e.target.value,
-                        }));
-                        setImageTestFeedback(null);
-                      }}
-                      placeholder={OFFICIAL_GOOGLE_GEMINI_URL}
-                      className="apple-field w-full font-mono text-[12px]"
-                    />
-                    {geminiNeedsNewKeyForHost && (
-                      <div
-                        data-testid="gemini-host-change-warning"
-                        className="rounded-[8px] border px-2.5 py-2 text-[11.5px] leading-[1.5]"
-                        style={{
-                          background: "var(--status-warn-tint)",
-                          borderColor: "rgba(178, 80, 0, 0.22)",
-                          color: "var(--status-warn)",
-                        }}
-                      >
-                        接口地址已更换。请输入新站点的密钥后再测试；若留空保存，将清除原站点密钥。
-                      </div>
-                    )}
-                  </div>
-
+                {(settingsForm.image_provider === "auto" ||
+                  settingsForm.image_provider === "gemini" ||
+                  !settingsForm.image_provider) && (
                   <div>
                     <label className="mb-1 block text-[11.5px] font-medium text-[var(--label-secondary)]">
                       默认画质模型
@@ -1323,13 +1375,181 @@ export function SettingsSheet() {
                       className="apple-field w-full"
                     >
                       <option value="gemini-nano-banana-3">
-                        Nano Banana 3（默认旗舰：1K–8K / 蒙版 / 透明 / SVG / 拆层）
+                        Nano Banana 3（1K–8K / 蒙版 / 拆层）
                       </option>
                       <option value="gemini-3.1-flash-lite-image">
                         Nano Banana 2 Lite（极速 1K 草图）
                       </option>
                     </select>
                   </div>
+                )}
+              </div>
+
+              {(settingsForm.image_provider === "auto" ||
+                settingsForm.image_provider === "gemini" ||
+                !settingsForm.image_provider) && (
+                <>
+                  {effectiveUrbanDrawConnected && isUrbanDrawPresetActive && (
+                    <div
+                      data-testid="urbandraw-image-ready-pill"
+                      className="flex items-center gap-1.5 rounded-[10px] border px-3 py-2 text-[11.5px] font-medium"
+                      style={{
+                        background: "var(--status-ok-tint)",
+                        borderColor: "rgba(36, 138, 61, 0.22)",
+                        color: "var(--status-ok)",
+                      }}
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        已由 UrbanDraw 云端账号免密钥接通（draw.239020.xyz），无需填写或粘贴任何生图密钥。
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Collapse manual Google BYOK / custom URL cleanly whenever UrbanDraw is connected */}
+                  <details
+                    open={
+                      !effectiveUrbanDrawConnected ||
+                      !isUrbanDrawPresetActive ||
+                      Boolean(settingsForm.gemini_api_key) ||
+                      geminiNeedsNewKeyForHost
+                    }
+                    className="rounded-[10px] border border-[var(--separator)] bg-[var(--surface-secondary)]/35 px-3 py-2.5 text-[11.5px]"
+                  >
+                    <summary className="cursor-pointer select-none font-medium text-[var(--label-primary)]">
+                      {effectiveUrbanDrawConnected && isUrbanDrawPresetActive
+                        ? "改用自有 Google AI Studio 密钥（高级覆盖 · 默认无需填写）"
+                        : "使用自有 Google AI Studio 密钥或自定义接口"}
+                    </summary>
+
+                    <div className="mt-3 space-y-3">
+                      <div>
+                        <div className="mb-1 flex flex-wrap items-center justify-between gap-1">
+                          <label className="block text-[11.5px] font-medium text-[var(--label-secondary)]">
+                            自有 Google AI Studio 密钥（直连 Google 时填写）
+                            {settingsForm.gemini_api_key_masked && (
+                              <span
+                                className="ml-1.5 font-normal"
+                                style={{ color: "var(--status-ok)" }}
+                              >
+                                已保存 {settingsForm.gemini_api_key_masked}
+                              </span>
+                            )}
+                          </label>
+                          <a
+                            href="https://aistudio.google.com/apikey"
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] hover:underline"
+                          >
+                            <span>Google AI Studio</span>
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        </div>
+                        <input
+                          type="password"
+                          data-testid="settings-gemini-key"
+                          value={settingsForm.gemini_api_key || ""}
+                          onChange={(e) =>
+                            setSettingsForm((s) => ({
+                              ...s,
+                              gemini_api_key: e.target.value,
+                            }))
+                          }
+                          placeholder="粘贴自有 AIzaSy... 密钥（使用 UrbanDraw 免密钥账号时留空即可）"
+                          className="apple-field w-full"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <label className="block text-[11.5px] font-medium text-[var(--label-secondary)]">
+                            生图接口地址
+                          </label>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              data-testid="preset-urbandraw-url-btn"
+                              onClick={() => {
+                                setSettingsForm((s) => ({
+                                  ...s,
+                                  image_provider:
+                                    s.image_provider === "offline"
+                                      ? "auto"
+                                      : s.image_provider,
+                                  gemini_base_url: URBANDRAW_CLOUD_URL,
+                                }));
+                                setImageTestFeedback(null);
+                              }}
+                              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                                isUrbanDrawPresetActive
+                                  ? "border-[var(--accent)] bg-[var(--accent-tint)] text-[var(--accent)]"
+                                  : "border-[var(--separator-opaque)] bg-white text-[var(--label-primary)] hover:bg-[var(--surface-secondary)]"
+                              }`}
+                              title="切换回 UrbanDraw 免密钥云端地址"
+                            >
+                              {isUrbanDrawPresetActive ? (
+                                <Check className="h-3 w-3" />
+                              ) : (
+                                <Sparkles className="h-3 w-3 text-[var(--accent)]" />
+                              )}
+                              <span>UrbanDraw 云端</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              data-testid="preset-google-url-btn"
+                              onClick={() => {
+                                setSettingsForm((s) => ({
+                                  ...s,
+                                  gemini_base_url: OFFICIAL_GOOGLE_GEMINI_URL,
+                                }));
+                                setImageTestFeedback(null);
+                              }}
+                              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                                isGoogleDefaultActive
+                                  ? "border-[var(--label-primary)] bg-[var(--label-primary)] text-white"
+                                  : "border-[var(--separator-opaque)] bg-white text-[var(--label-secondary)] hover:bg-[var(--surface-secondary)]"
+                              }`}
+                              title="直连 Google 官方 API（需填自有 AIzaSy 密钥）"
+                            >
+                              <RotateCcw className="h-2.5 w-2.5" />
+                              <span>Google 官方直连</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        <input
+                          type="text"
+                          data-testid="settings-gemini-base-url"
+                          value={settingsForm.gemini_base_url ?? ""}
+                          onChange={(e) => {
+                            setSettingsForm((s) => ({
+                              ...s,
+                              gemini_base_url: e.target.value,
+                            }));
+                            setImageTestFeedback(null);
+                          }}
+                          placeholder={OFFICIAL_GOOGLE_GEMINI_URL}
+                          className="apple-field w-full font-mono text-[12px]"
+                        />
+                        {geminiNeedsNewKeyForHost && (
+                          <div
+                            data-testid="gemini-host-change-warning"
+                            className="rounded-[8px] border px-2.5 py-2 text-[11.5px] leading-[1.5]"
+                            style={{
+                              background: "var(--status-warn-tint)",
+                              borderColor: "rgba(178, 80, 0, 0.22)",
+                              color: "var(--status-warn)",
+                            }}
+                          >
+                            接口地址已更换。请输入新站点的密钥后再测试；若留空保存，将清除原站点密钥。
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </details>
                 </>
               )}
 
