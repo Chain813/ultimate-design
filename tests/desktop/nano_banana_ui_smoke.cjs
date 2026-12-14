@@ -27,6 +27,20 @@ async function runUI() {
   const button = text => [...document.querySelectorAll("button")].find(b => b.textContent.trim() === text);
   const dialog = () => document.querySelector('[role="dialog"]');
   const prompt = () => document.querySelector('[data-testid="nb-prompt-input"]');
+function layerConfig(project_id, revision=7, hidden=[]) {
+  const ids = ["boundary","plots","buildings","syntax","landuse","roads","rails","water","gvi","poi","traffic"];
+  return {project_id,revision,
+    layers:ids.map((id,order)=>({id,order,visible:!hidden.includes(id),color:null,opacity:1})),
+    sources:Object.fromEntries(ids.map(id=>[id,{source_key:id,status:"loaded",record_count:1}]))};
+}
+function replyScene(body, n) {
+  const supported = {boundary:true,buildings:true,roads:true,water:body.control_mode!=="canny"};
+  const available = {...supported,water:true};
+  const effective = {...body.scene?.overrides,water:!!(supported.water && body.scene?.overrides.water)};
+  return {...body.scene,supported,available,effective,source:{boundary:"boundary",buildings:"buildings",roads:"roads",water:"water"},
+    data_revision:3,geometry_sha256:"b".repeat(64),
+    sha256:"a".repeat(64),token:effective.buildings?"mock-"+n:null};
+}
   const project = "offline-project";
   const reference = mediaOrigin + "/site.png?version=1";
   const completed = {id: "old1", kind: "image", model: "mock", mode: "generate", prompt: "existing",
@@ -64,9 +78,11 @@ async function runUI() {
       polls++;
       return response({status:"running", progress:45});
     }
+    if (pathname.endsWith("/stage15/config")) return response({scene_spec_version:1});
+    if (pathname.endsWith("/project-layers")) return response(layerConfig(project));
     if (pathname.endsWith("/depth-preview")) {
       if (fixture === "fail") return Response.json({detail:"mock failure"}, {status:500});
-      return response({...body, file_path:fixture + ".png", preview_url:"/mock.png", bldg_count:10,
+      return response({...body, scene:replyScene(body,1),file_path:fixture + ".png", preview_url:"/mock.png", bldg_count:10,
         project_id:fixture === "other" ? "wrong" : project, plot_name:body.target_plot_name,
         focus_bbox:fixture === "bbox" ? [2,3,4,5] : body.bbox,
         view_preset:fixture === "view" ? "stale" : body.view_preset});
@@ -232,6 +248,8 @@ async function runUI() {
   window.fetch = baseFetch;
   check(!failures.length, "composer regressions: "+failures.join(", "));
 
+  // Stage 15 requires an explicit parcel; zero is a valid ID, not "no selection".
+  useStudioStore.setState({lockedTargetPlot:{plot_id:0,name:"Zero"}});
   let state;
   function Harness() { state = useVisualStudio(); return null; }
   root.render(React.createElement(Harness));

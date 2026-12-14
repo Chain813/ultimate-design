@@ -71,6 +71,7 @@ export function AigcCanvas({
   activeBaseScopeLabel,
   activeControlModeLabel,
   setPlanPickerOpen,
+  canGenerateWhite,
   depthPreviewLoading,
   depthPreviewUrl,
   dragDepthRef,
@@ -139,8 +140,9 @@ export function AigcCanvas({
     providerStatus.effectiveProvider === "gemini" ||
     providerStatus.effectiveProvider === "sd_webui";
 
+  const missingWhite = !refineSource && generationMode === "gis_guided" && !canGenerateWhite;
   const canSend =
-    Boolean(aigcPrompt.trim()) && !renderingAigc && !uploadingRef;
+    Boolean(aigcPrompt.trim()) && !renderingAigc && !uploadingRef && !missingWhite;
 
   const handleModeSwitch = (nextMode: "gis_guided" | "photo_guided" | "text_only") => {
     setGenerationMode(nextMode);
@@ -302,7 +304,7 @@ export function AigcCanvas({
                   variant="prominent"
                   size="sm"
                   data-testid="aigc-manual-retry-after-recharge-btn"
-                  disabled={renderingAigc}
+                  disabled={renderingAigc || missingWhite}
                   onClick={() => {
                     setInsufficientBalanceAlert(null);
                     void handleDispatchControlNetRender();
@@ -848,7 +850,7 @@ export function AigcCanvas({
                 data-primary-action="true"
                 disabled={!canSend}
                 onClick={() => void handleDispatchControlNetRender()}
-                title={refineSource ? "发送修改指令 (Enter)" : "发送并生成效果图 (Enter)"}
+                title={missingWhite ? "请先确认含可见建筑的白模底图" : refineSource ? "发送修改指令 (Enter)" : "发送并生成效果图 (Enter)"}
                 className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[#0071E3] px-4 text-[12.5px] font-semibold text-white shadow-[0_4px_14px_rgba(0,113,227,0.28)] transition-all hover:bg-[#0077ED] active:scale-[0.98] disabled:bg-black/[0.12] disabled:text-black/35 disabled:shadow-none"
               >
                 {renderingAigc ? (

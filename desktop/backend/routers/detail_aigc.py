@@ -13,6 +13,7 @@ from io import BytesIO
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import re
 import time
@@ -22,6 +23,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from desktop.backend import stage15_scene as snapshots
 from desktop.backend.job_manager import JobContext, get_job_manager
 from src.engines.site_diagnostic_engine import metric, resolve_project_plot
 from src.config import ROOT_DIR
@@ -233,6 +235,7 @@ class BeforeAfterUpdateRequest(BaseModel):
 
 
 class Stage15DepthPreviewRequest(BaseModel):
+    scene: snapshots.SceneSpec | None = None
     project_id: str | None = None
     mode: str = Field(
         default="white_model",
@@ -272,6 +275,9 @@ class Stage15UploadReferenceRequest(BaseModel):
 
 
 class Stage15RenderRequest(BaseModel):
+    scene: snapshots.SceneSpec | None = None
+    preview_token: str | None = None
+    draw_selection_outline: bool = False
     project_id: str | None = None
     base_plot_id: str | int | None = None
     prompt: str = ""
@@ -654,6 +660,7 @@ def get_stage15_config() -> dict[str, Any]:
     return {
         "status": "ok",
         "target_plot": tp,
+        "scene_spec_version": snapshots.SCENE_VERSION,
         "styles": RENEWAL_STRATEGY_STYLES,
         "strategy_styles": [s["name"] for s in RENEWAL_STRATEGY_STYLES],
         "controlnet_layers": gis_layers,
@@ -720,6 +727,7 @@ def _synthesize_conditioning_image(
     plot_id: str | int | None = None,
     bbox: list[float] | None = None,
     draw_selection_outline: bool = False,
+    scene_spec: snapshots.SceneSpec | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     """Generate DuckDB-powered 3D white-model / 2D plan white-model / lineart preview in `output/aigc/previews/`."""
     out_dir = _aigc_folder()[0] / "previews"
@@ -756,6 +764,9 @@ def _synthesize_conditioning_image(
             out_path, project_id=project_id, scope=scope, plot_id=plot_id, plot_name=plot_name, bbox=bbox,
             mode=raw_mode, view_preset=view_preset, width=width, height=height,
             draw_selection_outline=draw_selection_outline,
+            layer_overrides=scene_spec.overrides.model_dump() if scene_spec else None,
+            include_osm_context=scene_spec.include_osm_context if scene_spec else True,
+            preview_only=scene_spec is not None,
         )
     return out_path, meta
 
@@ -776,7 +787,8 @@ def _normalize_ring_to_plan(
 
 
 @router.get("/stage15/plan-context")
-def get_stage15_plan_context(width: int = 1200, height: int = 900) -> dict[str, Any]:
+def get_stage15_plan_context(width: int = 1200, height: int = 900, project_id: str | None = None,
+                             include_osm_context: bool = True) -> dict[str, Any]:
     """Return full-site 2D orthographic architectural white-model plan + normalized interactive plot polygons."""
     w = max(512, min(1600, int(width)))
     h = max(384, min(1200, int(height)))
@@ -784,9 +796,10 @@ def get_stage15_plan_context(width: int = 1200, height: int = 900) -> dict[str, 
     from src.engines.white_model_renderer import render_scene_white_model
 
     engine = get_spatial_engine_v2()
-    project_id = get_active_project_id()
+    project_id = get_active_project_id() if project_id is None else project_id
+    before = snapshots.stamp(project_id)
     try:
-        scene = engine.get_white_model_scene(project_id=project_id, scope="all")
+        scene = engine.get_white_model_scene(project_id=project_id, scope="all", include_osm_context=include_osm_context)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -802,7 +815,7 @@ def get_stage15_plan_context(width: int = 1200, height: int = 900) -> dict[str, 
         height=h,
         draw_selection_outline=False,
     )
-    if project_id != get_active_project_id():
+    if before != snapshots.stamp(project_id) or scene.get("project_id") != project_id:
         raise HTTPException(409, "工程已切换，请重新加载底图。")
     plan_bbox = meta["render_bbox"]
     lon0, lat0, lon1, lat1 = (float(plan_bbox[0]), float(plan_bbox[1]), float(plan_bbox[2]), float(plan_bbox[3]))
@@ -837,6 +850,8 @@ def get_stage15_plan_context(width: int = 1200, height: int = 900) -> dict[str, 
     return {
         "status": "ok",
         "project_id": scene.get("project_id"),
+        "include_osm_context": include_osm_context,
+        "data_revision": before.data_revision,
         "plan_image_url": rel_url,
         "file_path": str(out_path),
         "width": w,
@@ -860,6 +875,16 @@ def post_stage15_depth_preview(req: Stage15DepthPreviewRequest) -> dict[str, Any
         eff_mode = "white_model"
     eff_plot_id = req.plot_id if req.plot_id is not None else req.target_plot_id
     eff_plot_name = req.plot_name or req.target_plot_name
+    if req.scene is not None:
+        if (("mode" in req.model_fields_set and req.control_mode and req.mode != req.control_mode)
+                or (req.plot_id is not None and req.target_plot_id is not None
+                    and str(req.plot_id) != str(req.target_plot_id))
+                or (req.plot_name is not None and req.target_plot_name is not None
+                    and req.plot_name != req.target_plot_name)):
+            raise HTTPException(422, "地块或白模模式不一致，请重新选择。")
+        key = snapshots.selection(req.project_id, req.scene, req.scope, eff_plot_id, eff_plot_name, req.bbox,
+                                  eff_mode, req.view_preset, req.width, req.height, req.draw_selection_outline)
+        before = snapshots.stamp(key.project_id, key.spec.revision)
     try:
         out_path, meta = _synthesize_conditioning_image(
             mode=eff_mode,
@@ -870,13 +895,13 @@ def post_stage15_depth_preview(req: Stage15DepthPreviewRequest) -> dict[str, Any
             scope=req.scope,
             plot_id=eff_plot_id,
             bbox=req.bbox,
-            draw_selection_outline=req.draw_selection_outline,
+            draw_selection_outline=req.draw_selection_outline, scene_spec=req.scene,
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     except Exception as exc:
-        logger.warning("Stage 15 white-model preview failed: %s", exc)
-        raise HTTPException(status_code=500, detail=f"白模底图渲染失败：{exc}") from exc
+        logger.warning("Stage 15 white-model preview failed: %s", type(exc).__name__)
+        raise HTTPException(500, "白模底图渲染失败，请检查当前工程。") from None
 
     if get_active_project_id() != pid or meta["project_id"] != pid:
         raise HTTPException(409, "工程已切换，请重新选择白模。")
@@ -884,6 +909,8 @@ def post_stage15_depth_preview(req: Stage15DepthPreviewRequest) -> dict[str, Any
     return {
         "status": "ok",
         "project_id": pid,
+        **({"scene": snapshots.issue(key, before, out_path, meta)} if req.scene is not None else {}),
+        "width": req.width, "height": req.height, "draw_selection_outline": req.draw_selection_outline,
         "plot_id": meta["plot_id"], "plot_name": meta["plot_name"],
         "control_mode": meta["mode"], "view_preset": meta["view_preset"],
         "image_url": rel_url,
@@ -992,6 +1019,24 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
     submitted_pid = get_active_project_id()
     if req.project_id is not None and req.project_id != submitted_pid:
         raise HTTPException(409, "工程已切换，请重新选择白模。")
+    # The desktop always sets UD_SESSION_TOKEN. No missing/partial receipt may downgrade
+    # to a paid legacy GIS render. Only old, sessionless API callers keep the old redraw.
+    approved = None
+    uploads: list[bytes] = []
+    has_receipt = bool({"scene", "preview_token"} & req.model_fields_set)
+    is_gis = not req.refine_source_path and req.generation_mode not in ("photo_guided", "text_only")
+    if has_receipt and not is_gis:
+        raise HTTPException(422, "白模预览只能用于 GIS 模式。")
+    desktop_session = os.getenv("UD_SESSION_TOKEN") or os.getenv("UD_PARENT_PID")
+    if is_gis and (has_receipt or "generation_mode" in req.model_fields_set or desktop_session):
+        if not req.scene or not req.preview_token or req.generation_mode != "gis_guided":
+            raise HTTPException(409, "请重新预览并确认白模后再生成。")
+        key = snapshots.selection(req.project_id, req.scene, req.base_scope, req.base_plot_id, req.target_plot_name,
+                                  req.base_bbox, req.control_mode, req.view_preset, req.width, req.height,
+                                  req.draw_selection_outline)
+        approved = snapshots.consume(key, req.preview_token)
+    if is_gis:
+        uploads = snapshots.extra_uploads(_aigc_folder()[0] / "uploads", req.reference_image_paths)
     tp, _ = resolve_project_plot(req.target_plot_name, req.base_plot_id)
 
     explicit_provider = (req.provider or "auto").strip().lower()
@@ -1025,6 +1070,19 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
             status_code=400,
             detail="尚未连接任何生图服务。请先在右上角「设置」中一键登录 UrbanDraw 云端账号、填写个人 API Key，或启动本地 SD WebUI。",
         )
+
+    if approved:
+        # Never change a queued local job into a cloud job if the account changes.
+        if requested_provider == "auto":
+            requested_provider = "gemini" if gemini_ready else "sd_webui"
+        if requested_provider not in ("sd_webui", "gemini"):
+            raise HTTPException(422, "不支持的白模生成服务。")
+        if requested_provider == "gemini" and not req.gemini_model:
+            req = req.model_copy(update={"gemini_model": resolve_gemini_image_model(
+                get_effective_setting("GEMINI_IMAGE_MODEL", DEFAULT_SETTINGS["GEMINI_IMAGE_MODEL"])
+            )})
+        if approved.stamp != snapshots.stamp(submitted_pid, approved.selection.spec.revision):
+            raise HTTPException(409, "工程或图层已变化，请重新预览。")
 
     # Validate explicit refine source / photo_guided reference files BEFORE creating job or charging
     if req.refine_source_path is not None and str(req.refine_source_path).strip():
@@ -1087,7 +1145,10 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
 
     def _render_in_project(ctx: JobContext) -> dict[str, Any]:
         ctx.update(progress=15, message="正在准备地块空间底图与规划控制约束...", log="加载靶向地块边界与建筑白模")
-        sd_status = _check_sd_webui_status()
+        if approved:
+            snapshots.verify(approved)
+        # The approved provider and local endpoint were resolved before enqueue.
+        sd_status = sd_status_preflight if approved else _check_sd_webui_status()
         prompt_text = req.prompt or f"{tp.get('name')} {eff_style} 城市更新建筑效果图，温暖光影，写实摄影"
         neg_text = req.negative_prompt or "low quality, blurry, watermark, distorted"
 
@@ -1100,10 +1161,10 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
             or (requested_provider == "auto" and not use_gemini and sd_status["online"])
         )
 
-        # GIS always regenerates from this submission. A stale preview or extra reference
-        # is never an acceptable substitute, including when ControlNet preprocessing fails.
-        gis_ref = None
-        if not req.refine_source_path and req.generation_mode not in ("photo_guided", "text_only"):
+        # The compatibility base_image_path is never read for GIS. Only a verified PNG
+        # (or a fresh redraw on the old sessionless API) may reach a provider.
+        gis_ref: Path | bytes | None = approved.png if approved else None
+        if is_gis and not approved:
             scope = req.base_scope or ("bbox" if req.base_bbox is not None else "plot"
                                        if req.base_plot_id is not None or req.target_plot_name else "all")
             gis_ref, selection = _synthesize_conditioning_image(
@@ -1120,7 +1181,7 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
                 or get_effective_setting("GEMINI_IMAGE_MODEL", DEFAULT_SETTINGS["GEMINI_IMAGE_MODEL"])
             )
             model_short = get_gemini_model_short_label(eff_gemini_model)
-            ref_img_paths: list[Path] = []
+            ref_img_paths: list[Path | bytes] = []
             seen_ref_keys: set[str] = set()
 
             def _push_ref(candidate: str | Path | None) -> None:
@@ -1149,11 +1210,13 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
                 if not ref_img_paths:
                     raise ValueError("参考图已失效，已停止生图。")
             elif gen_mode != "text_only":
-                _push_ref(gis_ref)
-                if not ref_img_paths:
-                    raise ValueError("当前白模不可用，已停止生图。")
-                for extra_p in req.reference_image_paths:
-                    _push_ref(extra_p)
+                if approved:
+                    ref_img_paths.extend([approved.png, *uploads])
+                else:
+                    _push_ref(gis_ref)
+                    if not ref_img_paths:
+                        raise ValueError("当前白模不可用，已停止生图。")
+                    ref_img_paths.extend(uploads)
 
             ctx.update(
                 progress=45,
@@ -1249,7 +1312,8 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
                                           if path and Path(path).is_file()), None)
                     if not cond_path:
                         raise ValueError("当前底图不可用，已停止生图。")
-                    with Image.open(cond_path) as cond_img:
+                    source = BytesIO(cond_path) if isinstance(cond_path, bytes) else cond_path
+                    with Image.open(source) as cond_img:
                         cn_mod = "canny" if eff_cn == "canny" else "depth"
                         pipe.add_controlnet(cond_img.convert("RGB"), module=cn_mod, model=f"control_v11p_sd15_{cn_mod}", weight=req.controlnet_weight)
             except Exception as cn_exc:

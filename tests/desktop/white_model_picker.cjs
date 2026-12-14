@@ -44,16 +44,33 @@ const find = (el, predicate) => {
   return predicate(el) ? el.props : find(el.props.children, predicate);
 };
 
-async function fixture(t) {
+function layerConfig(project_id, revision=7, hidden=[]) {
+  const ids = ["boundary","plots","buildings","syntax","landuse","roads","rails","water","gvi","poi","traffic"];
+  return {project_id,revision,
+    layers:ids.map((id,order)=>({id,order,visible:!hidden.includes(id),color:null,opacity:1})),
+    sources:Object.fromEntries(ids.map(id=>[id,{source_key:id,status:"loaded",record_count:1}]))};
+}
+function replyScene(body, n) {
+  const supported = {boundary:true,buildings:true,roads:true,water:body.control_mode!=="canny"};
+  const available = {...supported,water:true};
+  const effective = {...body.scene?.overrides,water:!!(supported.water && body.scene?.overrides.water)};
+  return {...body.scene,supported,available,effective,source:{boundary:"boundary",buildings:"buildings",roads:"roads",water:"water"},
+    data_revision:3,geometry_sha256:"b".repeat(64),
+    sha256:"a".repeat(64),token:effective.buildings?"mock-"+n:null};
+}
+
+async function fixture(t, options={}) {
   const requests = [], renders = [];
-  const store = {activeProjectId:"alpha", urbanDrawLastPaidAt:0};
-  const target = {plot_id:"A", name:"Alpha"};
+  const store = {activeProjectId:"alpha", urbanDrawLastPaidAt:0, mvtRevision:1,showOsmContext:false};
+  const target = options.target ?? {plot_id:"A", name:"Alpha"};
   const useStudioStore = selector => selector ? selector(store) : store;
   useStudioStore.getState = () => store;
-  const controls = {hold:false, wrong:false};
+  const controls = {hold:false, wrong:false, revision:7, hidden:["roads"], planRevision:3,sceneVersion:1,...options};
   const api = {
     appendCacheBust:s=>s, buildApiUrl:s=>s,
-    apiGet:async url => url.includes("/plan-context") ? {
+    apiGet:async (url,args) => url.endsWith("/stage15/config") ? {scene_spec_version:controls.sceneVersion} : url.endsWith("/project-layers") ?
+      layerConfig(args.project_id,controls.revision,controls.hidden) : url.includes("/plan-context") ? {
+      include_osm_context:args?.include_osm_context,data_revision:controls.planRevision,
       project_id:store.activeProjectId, plan_image_url:"plan.png", plan_bbox:[10,20,30,40],
       plots:[{plot_id:"B",name:"Beta",polygon_norm:[[0,0],[1,0],[1,1],[0,1]]}],
     } : {},
@@ -63,11 +80,16 @@ async function fixture(t) {
       requests.push(body);
       const file = "scene-" + requests.length + ".png";
       if (controls.hold) await new Promise(done => {controls.release = done;});
-      return {...body, plot_name:body.target_plot_name, focus_bbox:body.bbox,
+      const scene = replyScene(body, requests.length);
+      controls.mutate?.(scene);
+      return {...body, scene:controls.legacy?undefined:scene,bldg_count:scene.effective.buildings?3:0,
+        plot_name:body.target_plot_name, focus_bbox:body.bbox,
         view_preset:controls.wrong ? "stale" : body.view_preset, file_path:file, preview_url:file};
     },
   };
-  const deps = {"../../services/apiClient":api, "../../store/useStudioStore":{useStudioStore},
+  const deps = {"../../services/apiClient":api,
+    "../../components/projectLayers/useProjectLayers":load("../../components/projectLayers/useProjectLayers.ts",{"../../services/apiClient":api}),
+    "./whiteLayerScene":load("whiteLayerScene.ts"), "../../store/useStudioStore":{useStudioStore},
     "../studioFeature":{useTargetPlot:()=>target, useActiveStreams:()=>({})}, "../../utils/metrics":{}};
   const {useVisualStudio} = load("useVisualStudio.ts", deps);
   const {AigcStudio} = load("AigcStudio.tsx", {...deps, "./useVisualStudio":{useVisualStudio},
@@ -89,7 +111,9 @@ async function fixture(t) {
   ctx.apply = () => act(() => ctx.picker.onApplyToGeneration());
   t.after(async () => {await act(() => root.unmount());});
   await ctx.render();
-  assert.equal(ctx.state.depthPreviewPath, "scene-" + requests.length + ".png");
+  if (controls.sceneVersion === 1 && String(target.plot_id ?? "").trim()) {
+    assert.equal(ctx.state.depthPreviewPath, "scene-" + requests.length + ".png");
+  }
   return ctx;
 }
 
@@ -276,4 +300,171 @@ test("Changing selection while checking the base cannot submit the previous scen
   await act(() => c.state.handleDispatchControlNetRender());
   assert.equal(c.renders.length,1);
   assert.equal(c.renders[0].base_plot_id,"B");
+});
+
+const checkbox = (c,id) => find(c.dialog, e=>e.type==="input" && e.props["data-layer"]===id);
+const toggle = (c,id,on) => act(()=>checkbox(c,id).onChange({currentTarget:{checked:on}, target:{checked:on}}));
+
+test("Inherit, temporarily override, restore on Escape; send only the exact signed scene", async t => {
+  const c=await fixture(t);
+  await c.open();
+  const initial = {revision:7,include_osm_context:false,
+    overrides:{buildings:true,boundary:true,roads:false,water:true}};
+  assert.deepEqual(c.requests.at(-1).scene,initial);
+  assert.equal(checkbox(c,"roads").checked,false);
+  assert.equal(checkbox(c,"landuse"),undefined);
+  await toggle(c,"roads",true);
+  assert.equal(c.requests.at(-1).scene.overrides.roads,true);
+  await act(()=>window.dispatchEvent(Object.assign(new Event("keydown"),{key:"Escape"})));
+  await c.open();
+  assert.equal(checkbox(c,"roads").checked,false);
+  await toggle(c,"roads",true);
+  await toggle(c,"boundary",false);
+  const changed=c.requests.at(-1).scene;
+  assert.deepEqual(changed.overrides,{buildings:true,boundary:false,roads:true,water:true});
+  await c.apply();
+  assert.equal(c.renders.length,0);
+  await act(()=>c.state.setAigcPrompt("site"));
+  await act(()=>c.state.handleDispatchControlNetRender());
+  assert.equal(c.renders.length,1);
+  assert.deepEqual(c.renders[0].scene,changed);
+  assert.equal(c.renders[0].preview_token,"mock-"+c.requests.length);
+  assert.equal(c.renders[0].draw_selection_outline,false);
+});
+
+test("Line-art water disabled; hiding buildings previews only and cannot apply", async t=>{
+  const c=await fixture(t);
+  await c.open();
+  await act(()=>c.picker.onChangeControlMode("canny"));
+  assert.equal(checkbox(c,"water").disabled,true);
+  assert.equal(checkbox(c,"water").checked,false);
+  await act(()=>c.picker.onChangeControlMode("plan_white"));
+  assert.equal(checkbox(c,"water").checked,true);
+  await toggle(c,"buildings",false);
+  assert.ok(c.picker.depthPreviewUrl);
+  assert.equal(c.picker.depthPreviewBldgCount,0);
+  await c.apply();
+  assert.ok(c.state.planPickerOpen);
+  assert.equal(c.renders.length,0);
+  await toggle(c,"buildings",true);
+  await c.apply();
+  assert.equal(c.state.planPickerOpen,false);
+});
+
+test("Ignore stale masks and reload changed project revisions, no silent billing", async t=>{
+  const c=await fixture(t);
+  await c.open();
+  c.controls.hold=true;
+  await toggle(c,"roads",true);
+  c.controls.hold=false;
+  await toggle(c,"water",false);
+  const latest=c.picker.depthPreviewUrl;
+  await act(()=>c.controls.release());
+  assert.equal(c.picker.depthPreviewUrl,latest);
+  assert.equal(checkbox(c,"roads").checked,true);
+  assert.equal(checkbox(c,"water").checked,false);
+  const prior=c.picker;
+  c.controls.revision++; c.store.mvtRevision++; c.store.showOsmContext=true;
+  await c.render();
+  await act(()=>prior.onApplyToGeneration());
+  assert.equal(c.requests.at(-1).scene.revision,8);
+  assert.equal(c.requests.at(-1).scene.include_osm_context,true);
+  assert.equal(c.requests.at(-1).scene.overrides.roads,false);
+  assert.equal(c.renders.length,0);
+});
+
+test("Reject old backend, missing token, wrong project revision, different pixels and data before generation",async t=>{
+  const c=await fixture(t);
+  await act(()=>c.state.setAigcPrompt("site"));
+  for(const mutate of [s=>{s.token=null;},s=>{s.revision++;},s=>{s.data_revision++;},
+    s=>{s.sha256="f".repeat(64);},s=>{s.geometry_sha256="e".repeat(64);},s=>{s.effective.roads=true;},s=>{s.include_osm_context=true;}]) {
+    c.controls.mutate=mutate;
+    await act(()=>c.state.handleDispatchControlNetRender());
+    assert.equal(c.renders.length,0);
+  }
+  c.controls.mutate=undefined;c.controls.legacy=true;
+  await act(()=>c.state.handleDispatchControlNetRender());
+  assert.equal(c.renders.length,0);
+  assert.equal(c.state.depthPreviewPath,"");
+});
+
+test("Older service gets no GIS call; text-only still works without any GIS fields",async t=>{
+  const c=await fixture(t,{sceneVersion:0});
+  await c.open();
+  assert.equal(checkbox(c,"roads"),undefined);
+  await act(()=>c.picker.onClose());
+  await act(()=>c.state.setAigcPrompt("plain"));
+  await act(()=>c.state.handleDispatchControlNetRender());
+  assert.equal(c.requests.length,0);
+  assert.equal(c.renders.length,0);
+  await act(()=>c.state.setGenerationMode("text_only"));
+  await act(()=>c.state.handleDispatchControlNetRender());
+  assert.equal(c.renders.length,1);
+  assert.equal(c.renders[0].scene,undefined);
+  assert.equal(c.renders[0].preview_token,undefined);
+});
+
+test("Saved hidden buildings cannot dispatch until enabled; resetting the draft never saves layers",async t=>{
+  const c=await fixture(t,{hidden:["buildings"]});
+  assert.equal(c.state.canGenerateWhite,false);
+  await act(()=>c.state.setAigcPrompt("scene"));
+  await act(()=>c.state.handleDispatchControlNetRender());
+  assert.equal(c.renders.length,0);
+  await c.open();
+  await toggle(c,"buildings",true);
+  assert.equal(c.picker.layers.canApply,true);
+  await act(()=>c.picker.layers.reset());
+  assert.equal(checkbox(c,"buildings").checked,false);
+  await toggle(c,"buildings",true);
+  await c.apply();
+  assert.equal(c.state.canGenerateWhite,true);
+  assert.equal(c.renders.length,0);
+});
+
+test("A mismatched selection plan or failed image load blocks Apply",async t=>{
+  const c=await fixture(t,{planRevision:4});
+  await c.open();
+  assert.equal(c.picker.layers.stale,true);
+  await c.apply();
+  assert.ok(c.state.planPickerOpen);
+  c.controls.planRevision=3;
+  await act(()=>c.picker.onReloadPlanContext());
+  assert.equal(c.picker.layers.canApply,true);
+  await act(()=>c.picker.layers.rejectImage());
+  await c.apply();
+  assert.ok(c.state.planPickerOpen);
+  assert.equal(c.renders.length,0);
+});
+
+test("A missing or blank parcel ID is not a by-name or full-site selection", async t=>{
+  for (const id of [undefined, null, "", "   "]) {
+    const c=await fixture(t,{target:{plot_id:id,name:"Alpha"}});
+    assert.equal(c.requests.length,0);
+    assert.match(c.state.depthPreviewError,/选择地块/);
+    await act(()=>c.state.setAigcPrompt("site"));
+    await act(()=>c.state.handleDispatchControlNetRender());
+    assert.equal(c.renders.length,0);
+    await c.open();
+    await act(()=>c.picker.onSelectPlotScope("B","Beta"));
+    await c.apply();
+    assert.equal(c.state.selectedBasePlotId,"B");
+    assert.equal(c.requests.length,1);
+  }
+});
+
+test("Numeric zero and unnamed parcels keep exactly the preview ID and optional name on render", async t=>{
+  const c=await fixture(t,{target:{plot_id:0,name:"Alpha"}});
+  await act(()=>c.state.setAigcPrompt("site"));
+  assert.equal(c.requests[0].plot_id,"0");
+  await act(()=>c.state.handleDispatchControlNetRender());
+  assert.equal(c.renders[0].base_plot_id,"0");
+  await c.open();
+  await act(()=>c.picker.onSelectPlotScope("B",""));
+  await c.apply();
+  await act(()=>c.state.handleDispatchControlNetRender());
+  const preview=c.requests.at(-1), render=c.renders.at(-1);
+  assert.equal(preview.plot_id,"B");
+  assert.equal(render.base_plot_id,"B");
+  assert.equal(preview.target_plot_name,undefined);
+  assert.equal(render.target_plot_name,undefined);
 });

@@ -52,6 +52,11 @@ async function fixture(t) {
   const useStudioStore = selector => selector ? selector(ctx.store) : ctx.store;
   useStudioStore.getState = () => ctx.store;
   const deps = {
+    "../../components/projectLayers/useProjectLayers":{useProjectLayers:(_id,_rev,enabled)=>{
+      assert.equal(enabled,false);
+      return {phase:"loading",revision:null,layers:[]};
+    }},
+    "./whiteLayerScene":load("whiteLayerScene.ts"),
     "../../services/apiClient": {
       buildApiUrl:s=>s, appendCacheBust:s=>s,
       apiPost:async (url,b) => {

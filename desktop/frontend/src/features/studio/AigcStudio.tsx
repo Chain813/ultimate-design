@@ -11,7 +11,7 @@ import { AigcCanvas } from "./AigcCanvas";
 import { WhiteModelPickerModal } from "./WhiteModelPickerModal";
 
 export function AigcStudio({ tab, stageTarget, inspectorTarget }: StudioFeatureProps) {
-  const state = useVisualStudio();
+  const state = useVisualStudio(tab !== "detail");
   const { navigateToStage } = state;
   const navigateToStudio = useStudioStore((s) => s.navigateToStudio);
   const isDetail = tab === "detail";
@@ -77,6 +77,7 @@ export function AigcStudio({ tab, stageTarget, inspectorTarget }: StudioFeatureP
         depthPreviewBldgCount={state.picker.depthPreviewBldgCount}
         depthPreviewError={state.picker.depthPreviewError}
         activeBaseScopeLabel={state.picker.activeBaseScopeLabel}
+        layers={state.pickerLayers}
         onApplyToGeneration={state.handleApplyWhiteModelSelection}
       />
     </div>

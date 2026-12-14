@@ -3831,6 +3831,7 @@ class SpatialEngineV2:
         bbox: list[float] | tuple[float, float, float, float] | None = None,
         context_pad_ratio: float | None = None,
         max_buildings: int = 8000,
+        include_osm_context: bool = True,
     ) -> dict[str, Any]:
         """Query DuckDB spatial tables to assemble a white-model & 2D plan scene.
 
@@ -3849,7 +3850,9 @@ class SpatialEngineV2:
             # The same pre-masked render tables as the map, never joined back into diagnostics.
             def display_layer(layer: str) -> str:
                 fused = "fused_mvt_" + layer
-                if self._table_exists(conn, fused) and self._table_count(conn, fused):
+                if include_osm_context and self._table_exists(conn, fused) and conn.execute(
+                    f"SELECT 1 FROM {fused} WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom) LIMIT 1"
+                ).fetchone():
                     return fused
                 return layer
 
@@ -3862,7 +3865,8 @@ class SpatialEngineV2:
             boundary_bbox: tuple[float, float, float, float] | None = None
             if self._table_exists(conn, "boundary"):
                 b_rows = conn.execute(
-                    "SELECT min_lon, min_lat, max_lon, max_lat, ST_AsGeoJSON(geom) FROM boundary WHERE geom IS NOT NULL"
+                    "SELECT min_lon, min_lat, max_lon, max_lat, ST_AsGeoJSON(geom) FROM boundary "
+                    "WHERE geom IS NOT NULL ORDER BY min_lon, min_lat, max_lon, max_lat, ST_AsWKB(geom)"
                 ).fetchall()
                 b_lons: list[float] = []
                 b_lats: list[float] = []
@@ -3880,7 +3884,7 @@ class SpatialEngineV2:
             if self._table_exists(conn, "plots"):
                 p_rows = conn.execute(
                     "SELECT plot_id, name, min_lon, min_lat, max_lon, max_lat, ST_AsGeoJSON(geom) "
-                    "FROM plots WHERE geom IS NOT NULL ORDER BY plot_id"
+                    "FROM plots WHERE geom IS NOT NULL ORDER BY plot_id, name, min_lon, min_lat, max_lon, max_lat, ST_AsWKB(geom)"
                 ).fetchall()
                 for row in p_rows:
                     pid_val = str(row[0])
@@ -3980,7 +3984,8 @@ class SpatialEngineV2:
                     "WHERE geom IS NOT NULL "
                     "  AND max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ? "
                     "ORDER BY (max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ?) DESC, "
-                    "COALESCE(footprint_m2, 0) DESC, bldg_id LIMIT ?",
+                    "COALESCE(footprint_m2, 0) DESC, bldg_id, ST_AsWKB(geom), "
+                    "floor, height_m, is_historical, prop_style LIMIT ?",
                     [q_bbox[0], q_bbox[2], q_bbox[1], q_bbox[3],
                      focus_bbox[0], focus_bbox[2], focus_bbox[1], focus_bbox[3], int(max_buildings)],
                 ).fetchall()
@@ -4017,7 +4022,7 @@ class SpatialEngineV2:
                     f"FROM {r_table} "
                     "WHERE geom IS NOT NULL "
                     "  AND max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ? "
-                    "LIMIT 4000",
+                    "ORDER BY ST_AsWKB(geom), fclass, level LIMIT 4000",
                     [q_bbox[0], q_bbox[2], q_bbox[1], q_bbox[3]],
                 ).fetchall()
                 for row in r_rows:
@@ -4039,7 +4044,7 @@ class SpatialEngineV2:
                     f"FROM {w_table} "
                     "WHERE geom IS NOT NULL "
                     "  AND max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ? "
-                    "LIMIT 1000",
+                    "ORDER BY ST_AsWKB(geom), fclass LIMIT 1000",
                     [q_bbox[0], q_bbox[2], q_bbox[1], q_bbox[3]],
                 ).fetchall()
                 for row in w_rows:
@@ -4050,6 +4055,13 @@ class SpatialEngineV2:
             return {
                 "project_id": proj_id,
                 "scope": eff_scope,
+                "include_osm_context": include_osm_context,
+                "source": {
+                    "buildings": b_table if buildings else None,
+                    "roads": r_table if roads else None,
+                    "water": w_table if water else None,
+                    "boundary": "boundary" if boundary_rings else None,
+                },
                 "boundary_bbox": list(boundary_bbox),
                 "focus_bbox": list(focus_bbox),
                 "query_bbox": list(q_bbox),

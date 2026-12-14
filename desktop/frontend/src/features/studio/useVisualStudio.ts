@@ -3,6 +3,8 @@ import { apiGet,apiPost,appendCacheBust,buildApiUrl,streamSSE } from "../../serv
 import { applySseTextEvent,useActiveStreams,useTargetPlot } from "../studioFeature";
 import { useStudioStore } from "../../store/useStudioStore";
 import { trapFocusOnKeyDown } from "../../utils/metrics";
+import { useProjectLayers } from "../../components/projectLayers/useProjectLayers";
+import { projectMask, validRevision, verifiedScene, type WhiteMask, type WhiteReceipt, type WhiteRole, type WhiteScene } from "./whiteLayerScene";
 
 interface BeforeAfterMetric {
   label: string;
@@ -36,6 +38,7 @@ export type WhiteModelViewPreset =
 export type BaseScopeMode = "plot" | "all" | "bbox";
 
 interface WhiteSelection {
+  layers?: { key: string; visible: WhiteMask };
   controlMode: WhiteModelControlMode;
   viewPreset: WhiteModelViewPreset;
   baseScopeMode: BaseScopeMode;
@@ -44,7 +47,15 @@ interface WhiteSelection {
   customBbox: [number, number, number, number] | null;
 }
 
+function whiteParcel(id: string | number | null | undefined, name?: string | null) {
+  return {
+    selectedBasePlotId: String(id ?? "").trim(),
+    selectedBasePlotName: name?.trim() ? name : "",
+  };
+}
+
 const pendingPreview = {
+  receipt: null as WhiteReceipt | null,
   depthPreviewUrl: "", depthPreviewPath: "",
   depthPreviewBldgCount: null as number | null,
   depthPreviewError: null as string | null,
@@ -85,6 +96,7 @@ export interface PlanPlotOption {
 }
 
 export interface PlanContextData {
+  dataRevision: number;
   projectId: string;
   planImageUrl: string;
   planBbox: [number, number, number, number];
@@ -181,9 +193,9 @@ function parseBalanceFromText(text?: string | null): string | undefined {
   return m ? m[1] : undefined;
 }
 
-export function useVisualStudio() {
+export function useVisualStudio(whiteEnabled = true) {
   const {
-    activeProjectId,
+    activeProjectId, mvtRevision, showOsmContext,
     fusedPlots,
     settingsOpen,
     navigateToStage,
@@ -266,8 +278,7 @@ export function useVisualStudio() {
     applied: {
       selection: {
         controlMode: "white_model", viewPreset: "birdseye_sw", baseScopeMode: "plot",
-        selectedBasePlotId: String(targetPlot.plot_id || ""),
-        selectedBasePlotName: String(targetPlot.name || ""), customBbox: null,
+        ...whiteParcel(targetPlot.plot_id, targetPlot.name), customBbox: null,
       },
       preview: pendingPreview,
     },
@@ -295,9 +306,31 @@ export function useVisualStudio() {
     const unit = edge / Math.max(w, h);
     return { width: Math.round(w * unit), height: Math.round(h * unit) };
   }, [aspectRatio, imageSize, providerStatus.effectiveProvider]);
-  const size = baseDims.width + "x" + baseDims.height;
+  // A separate read-only instance inherits saved settings, never the map editor's unsaved draft.
+  const config = useProjectLayers(activeProjectId, mvtRevision, whiteEnabled);
+  const revision = config.revision;
+  const [service, setService] = useState<{id: string; supported: boolean} | null>(null);
+  const [reloadId, setReloadId] = useState(0);
+  const supported = service?.id === activeProjectId ? service.supported : null;
+  const ready = whiteEnabled && supported && config.phase === "ready" && config.projectId === activeProjectId;
+  const layerKey = JSON.stringify([activeProjectId, mvtRevision, revision, showOsmContext]);
+  const inherited = useMemo(() => projectMask(config.layers), [config.layers]);
+  const visible = selection.layers?.key === layerKey ? selection.layers.visible : inherited;
+  const scene = useMemo<WhiteScene | null>(() => ready && revision != null ? {
+    revision, include_osm_context: showOsmContext,
+    overrides: selection.controlMode === "canny" ? {...visible, water: false} : visible,
+  } : null, [ready, revision, showOsmContext, visible, selection.controlMode]);
+  const latestScene = useRef(scene);
+  useLayoutEffect(() => { latestScene.current = scene; }, [scene]);
+  const size = baseDims.width + "x" + baseDims.height + ":" + layerKey + ":" + reloadId;
   const picker = whiteModelProps(model, size);
-  const appliedProps = whiteModelProps(applied, size);
+  if (config.phase === "error" || supported === false) {
+    picker.depthPreviewLoading = false;
+    picker.depthPreviewUrl = "";
+    picker.receipt = null;
+    picker.depthPreviewError = supported === false ? "本地服务暂不支持图层预览，请更新或重载服务。" : config.error ?? "工程图层读取失败，请重载。";
+  }
+  const appliedProps = draft ? whiteModelProps(applied, size) : picker;
   const {controlMode, viewPreset, baseScopeMode, selectedBasePlotId, selectedBasePlotName,
     customBbox, activeControlModeLabel, activeBaseScopeLabel} = appliedProps;
 
@@ -370,6 +403,7 @@ export function useVisualStudio() {
     apiGet<any>("/api/v1/aigc/stage15/config")
       .then((res) => {
         if (!current || !res) return;
+        setService({id:activeProjectId, supported:res.scene_spec_version === 1});
         if (Array.isArray(res.styles)) {
           setStylePresets(
             res.styles.filter(
@@ -410,9 +444,11 @@ export function useVisualStudio() {
           );
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (current) setService({id:activeProjectId, supported:false});
+      });
     return () => { current = false; };
-  }, [activeProjectId, targetPlot.name, targetPlot.far, settingsOpen]);
+  }, [activeProjectId, targetPlot.name, targetPlot.far, settingsOpen, reloadId]);
 
   const handleStreamStage10Node = (
     topicKey: "重点节点空间设计" | "全龄人群活动画像" | "寒地微气候/特色专项研究"
@@ -638,15 +674,19 @@ export function useVisualStudio() {
   }, [selection, size]);
 
   const setDepthPreviewUrl = (url: string) => {
-    if (!draft) updatePreview({...applied.preview, depthPreviewUrl: url});
+    if (!draft) updatePreview({...applied.preview, depthPreviewUrl: url, receipt: null});
   };
 
   const fetchPlanContext = useCallback(async () => {
     const seq = ++planCtxSeqRef.current;
     setPlanContextLoading(true);
+    setPlanContext(null);
     try {
-      const res = await apiGet<any>("/api/v1/aigc/stage15/plan-context?width=1200&height=900");
+      const res = await apiGet<any>("/api/v1/aigc/stage15/plan-context", {
+        project_id:activeProjectId, include_osm_context:showOsmContext, width:1200, height:900,
+      });
       if (seq !== planCtxSeqRef.current || !res || res.project_id !== activeProjectId ||
+          res.include_osm_context !== showOsmContext || !validRevision(res.data_revision) || !res.plan_image_url ||
           useStudioStore.getState().activeProjectId !== activeProjectId) return;
       const plots: PlanPlotOption[] = Array.isArray(res.plots)
         ? res.plots.map((p: any) => ({
@@ -670,6 +710,7 @@ export function useVisualStudio() {
           }))
         : [];
       setPlanContext({
+        dataRevision: res.data_revision,
         projectId: String(res.project_id || activeProjectId || ""),
         planImageUrl: res.plan_image_url
           ? appendCacheBust(buildApiUrl(String(res.plan_image_url), true))
@@ -707,23 +748,23 @@ export function useVisualStudio() {
         );
       }
     } catch (_err) {
-      // Keep prior context on transient error
+      // Do not keep a stale selection surface on a failed reload.
     } finally {
       if (seq === planCtxSeqRef.current) {
         setPlanContextLoading(false);
       }
     }
-  }, [activeProjectId]);
+  }, [activeProjectId, showOsmContext, mvtRevision, reloadId]);
 
   useEffect(() => {
-    if (planPickerOpen && (!planContext || planContext.projectId !== activeProjectId)) {
-      void fetchPlanContext();
-    }
-  }, [planPickerOpen, planContext, activeProjectId, fetchPlanContext]);
+    if (planPickerOpen) void fetchPlanContext();
+    return () => { planCtxSeqRef.current++; };
+  }, [planPickerOpen, fetchPlanContext]);
 
   // Stage 15 handlers
   const handleGenerateDepthPreview = useCallback(
-    async (overrides?: {silent?: boolean}) => {
+    async (overrides?: {silent?: boolean; expected?: WhiteReceipt}) => {
+      if (!scene || latestScene.current !== scene) return null;
       const seq = ++depthReqSeqRef.current;
       const {controlMode: effMode, viewPreset: effPreset, baseScopeMode: effScope,
         selectedBasePlotId: effPlotId, selectedBasePlotName: effPlotName, customBbox: effBbox} = selection;
@@ -737,11 +778,14 @@ export function useVisualStudio() {
           control_mode: effMode,
           mode: effMode,
           view_preset: effPreset,
+          scene,
+          draw_selection_outline: false,
           scope: effScope,
           ...baseDims,
         };
         if (effScope === "plot") {
-          if (effPlotId) payload.plot_id = effPlotId;
+          if (!effPlotId) throw new Error("请先选择地块，或在总平面上框选范围。");
+          payload.plot_id = effPlotId;
           if (effPlotName) payload.target_plot_name = effPlotName;
         } else if (effScope === "bbox") {
           if (!effBbox) throw new Error("请重新框选白模范围。");
@@ -764,12 +808,13 @@ export function useVisualStudio() {
             res?.control_mode !== effMode || res?.view_preset !== effPreset || !matchingBbox || !matchingPlot) {
           throw new Error("返回的白模与当前工程、地块或视角不匹配，请重新选择。");
         }
+        const receipt = verifiedScene(res, scene, effMode === "canny", baseDims.width, baseDims.height, overrides?.expected);
         const freshPath = String(res.file_path || res.output_path || "").trim();
         const previewUrl = String(res.preview_url || res.image_url || "").trim();
         if (!freshPath || !previewUrl) throw new Error("白模文件不完整，请重新渲染。");
         updatePreview({
           depthPreviewUrl: appendCacheBust(buildApiUrl(previewUrl, true)),
-          depthPreviewPath: freshPath,
+          depthPreviewPath: freshPath, receipt,
           depthPreviewBldgCount: typeof res.bldg_count === "number" ? res.bldg_count : null,
           depthPreviewLoading: false, depthPreviewError: null,
         });
@@ -793,11 +838,11 @@ export function useVisualStudio() {
             typeof res?.bldg_count === "number" ? `（含 ${res.bldg_count} 栋建筑）` : "";
           setAigcFeedback(`已刷新${label}底图${cntSuffix}`);
         }
-        return freshPath;
+        return {path: freshPath, receipt};
       } catch (err: any) {
         if (seq !== depthReqSeqRef.current) return "";
         const msg = err?.message || "白模底图渲染失败，请确认当前工程已导入建筑数据。";
-        updatePreview({...pendingPreview, depthPreviewLoading: false, depthPreviewError: msg});
+        updatePreview({...pendingPreview, receipt: overrides?.expected ?? null, depthPreviewLoading: false, depthPreviewError: msg});
         if (!overrides?.silent) {
           setAigcFeedbackTone("error");
           setAigcFeedback(msg);
@@ -805,13 +850,13 @@ export function useVisualStudio() {
         return "";
       }
     },
-    [activeProjectId, baseDims, selection, updatePreview]
+    [activeProjectId, baseDims, selection, scene, updatePreview]
   );
 
   useEffect(() => {
     // A restored selection already has its verified preview. Never reuse a
     // pending draft response when cancelling or changing project/resolution.
-    if (model.size !== size || model.preview.depthPreviewLoading) {
+    if (scene && (model.size !== size || model.preview.depthPreviewLoading)) {
       void handleGenerateDepthPreview({silent: true});
     }
     return () => { depthReqSeqRef.current++; };
@@ -838,12 +883,38 @@ export function useVisualStudio() {
   const setViewPreset = (viewPreset: WhiteModelViewPreset) => changeSelection({viewPreset});
   const handleSelectAllScope = () => changeSelection({baseScopeMode: "all", customBbox: null});
   const handleSelectPlotScope = (selectedBasePlotId: string, selectedBasePlotName: string) =>
-    changeSelection({baseScopeMode: "plot", selectedBasePlotId, selectedBasePlotName, customBbox: null});
+    changeSelection({baseScopeMode: "plot", ...whiteParcel(selectedBasePlotId, selectedBasePlotName), customBbox: null});
   const handleSelectCustomBbox = (customBbox: NonNullable<WhiteSelection["customBbox"]>) =>
     changeSelection({baseScopeMode: "bbox", customBbox});
 
+  const capabilities = picker.receipt ?? appliedProps.receipt;
+  const canApply = !!scene && !!picker.receipt?.token && !!picker.receipt.effective.buildings &&
+    (picker.depthPreviewBldgCount ?? 0) > 0 && planContext?.dataRevision === picker.receipt.data_revision;
+  const canGenerateWhite = !!scene && !draft && !!appliedProps.receipt?.token &&
+    !!appliedProps.receipt.effective.buildings && !appliedProps.depthPreviewLoading && appliedProps.depthPreviewBldgCount !== 0;
+  const pickerLayers = {
+    visible,
+    available: capabilities?.available,
+    ready: !!scene && !!capabilities && !picker.depthPreviewError,
+    stale: !!planContext && !!picker.receipt && planContext.dataRevision !== picker.receipt.data_revision,
+    canApply,
+    onChange: (id: WhiteRole, on: boolean) => {
+      if (!draft || !scene || !capabilities?.available[id] || (id === "water" && selection.controlMode === "canny")) return;
+      changeSelection({layers: {key: layerKey, visible: {...visible, [id]: on}}});
+    },
+    reset: () => { if (draft) changeSelection({layers: undefined}); },
+    reload: () => {
+      void config.reload();
+      setReloadId(n => n + 1);
+    },
+    rejectImage: () => {
+      if (draft && latestEditor.current.draft === draft) {
+        updatePreview({...pendingPreview, depthPreviewLoading:false, depthPreviewError:"预览图片加载失败，请重载图层。"});
+      }
+    },
+  };
   const handleApplyWhiteModelSelection = () => {
-    if (!draft || latestEditor.current.draft !== draft || planContextLoading ||
+    if (!canApply || latestScene.current !== scene || !draft || latestEditor.current.draft !== draft || planContextLoading ||
         planContext?.projectId !== activeProjectId || useStudioStore.getState().activeProjectId !== activeProjectId ||
         picker.depthPreviewLoading || picker.depthPreviewError || !picker.depthPreviewPath || !picker.depthPreviewUrl) return;
     setEditor({...current, applied: draft, draft: null});
@@ -1088,6 +1159,13 @@ export function useVisualStudio() {
       return;
     }
 
+    const needsWhite = !isRefine && generationMode === "gis_guided";
+    const expected = appliedProps.receipt;
+    if (needsWhite && (!canGenerateWhite || latestScene.current !== scene || !expected)) {
+      setAigcFeedbackTone("error");
+      setAigcFeedback("请先确认工程图层和可见建筑，再使用白模生成。");
+      return;
+    }
     renderLock.current = true;
     setRenderingAigc(true);
     setRenderProgressMsg(isRefine ? "正在基于当前图微调..." : "正在提交生图任务...");
@@ -1095,10 +1173,12 @@ export function useVisualStudio() {
     setInsufficientBalanceAlert(null);
     // Always attach a verified, up-to-date white-model base (never rely on a stale / still-rendering preview).
     let baseModelPath = "";
-    if (!isRefine && generationMode === "gis_guided") {
-      setRenderProgressMsg("正在渲染白模底图...");
-      baseModelPath = await handleGenerateDepthPreview({ silent: true });
-      if (!baseModelPath || useStudioStore.getState().activeProjectId !== activeProjectId ||
+    let previewToken: string | undefined;
+    if (needsWhite && expected) {
+      setRenderProgressMsg("正在核对生图底图...");
+      const fresh = await handleGenerateDepthPreview({silent:true, expected});
+      if (!fresh || !fresh.receipt.token || latestScene.current !== scene ||
+          useStudioStore.getState().activeProjectId !== activeProjectId ||
           latestEditor.current.applied.selection !== applied.selection || latestEditor.current.draft) {
         setAigcFeedbackTone("error");
         setAigcFeedback("白模刷新失败或选区已变化，本次未提交生图。请核对底图后再生成。");
@@ -1107,6 +1187,8 @@ export function useVisualStudio() {
         renderLock.current = false;
         return;
       }
+      previewToken = fresh.receipt.token;
+      baseModelPath = fresh.path;
       setRenderProgressMsg("正在提交生图任务...");
     }
     const shortSnippet = cleanPrompt.length > 20 ? `${cleanPrompt.slice(0, 20)}…` : cleanPrompt;
@@ -1127,11 +1209,12 @@ export function useVisualStudio() {
     try {
       const res = await apiPost<any>("/api/v1/aigc/stage15/render", {
         project_id: activeProjectId,
-        base_plot_id: baseScopeMode === "plot" ? (selectedBasePlotId || targetPlot.plot_id) : undefined,
-        target_plot_name: baseScopeMode === "plot" ? (selectedBasePlotName || targetPlot.name) : undefined,
+        base_plot_id: baseScopeMode === "plot" ? selectedBasePlotId || undefined : undefined,
+        target_plot_name: baseScopeMode === "plot" ? selectedBasePlotName || undefined : undefined,
         style_preset: isRefine ? "微调方案" : stylePreset || "自定义方案",
         provider: "auto",
         generation_mode: generationMode,
+        ...(needsWhite ? {scene, preview_token: previewToken, draw_selection_outline: false} : {}),
         verbatim_prompt: true,
         strict_reference: strictReference,
         gemini_model: selectedGeminiModel,
@@ -1398,7 +1481,7 @@ export function useVisualStudio() {
 
   return {
     ...appliedProps,
-    picker,
+    picker, pickerLayers, canGenerateWhite: canGenerateWhite && !!appliedProps.depthPreviewUrl,
     activeStage10NodeTopic,
     afterImageUrl,
     aigcFeedback,

@@ -53,7 +53,21 @@ const CONTROL_MODE_OPTIONS: ReadonlyArray<{ id: WhiteModelControlMode; label: st
   { id: "canny", label: "边界线稿" },
 ];
 
+type LayerId = "boundary" | "buildings" | "roads" | "water";
+const layerLabels = [["boundary", "研究边界"], ["buildings", "建筑"], ["roads", "道路"], ["water", "水体"]] as const;
+
 interface Props {
+  layers: {
+    visible: Record<LayerId, boolean>;
+    available?: Record<LayerId, boolean>;
+    ready: boolean;
+    stale: boolean;
+    rejectImage: () => void;
+    canApply: boolean;
+    onChange: (id: LayerId, visible: boolean) => void;
+    reset: () => void;
+    reload: () => void;
+  };
   open: boolean;
   onClose: () => void;
   planContext: PlanContextData | null;
@@ -103,6 +117,7 @@ export function WhiteModelPickerModal({
   depthPreviewBldgCount,
   depthPreviewError,
   activeBaseScopeLabel,
+  layers,
   onApplyToGeneration,
 }: Props) {
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -265,7 +280,7 @@ export function WhiteModelPickerModal({
               )}
             </div>
             <p className="mt-0.5 truncate text-[12px] text-[var(--label-secondary)]">
-              在左侧平面白模上直接点击地块，或按住鼠标左键拖拽框选任意建筑群范围，右侧实时同步三维/平面生图底图。
+              左侧全域图用于点选或框选，不随图层开关变化。右侧预览是实际生图底图。
             </p>
           </div>
           <button
@@ -492,6 +507,7 @@ export function WhiteModelPickerModal({
                   <img
                     src={depthPreviewUrl}
                     alt="选中区域建筑白模预览"
+                    onError={layers.rejectImage}
                     draggable={false}
                     title={controlMode === "plan_white" ? undefined : "按住拖动可自由旋转视角"}
                     onPointerDown={(e) => {
@@ -546,6 +562,37 @@ export function WhiteModelPickerModal({
                   options={CONTROL_MODE_OPTIONS}
                 />
               </div>
+
+              <fieldset className="min-w-0 space-y-1.5 text-[11.5px] text-[var(--label-secondary)]">
+                <legend className="sr-only">生图底图图层</legend>
+                <div className="flex flex-wrap items-center justify-between gap-1">
+                  <span className="font-medium text-[var(--label-primary)]">底图图层 · 仅本次</span>
+                  <button type="button" className="text-[var(--accent)]"
+                    onClick={layers.ready && !layers.stale && !depthPreviewError ? layers.reset : layers.reload}>
+                    {layers.ready && !layers.stale && !depthPreviewError ? "恢复工程设置" : "重载工程图层"}
+                  </button>
+                </div>
+                {layers.ready && (
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {layerLabels.map(([id, label]) => {
+                      const unsupported = controlMode === "canny" && id === "water";
+                      const absent = layers.available?.[id] === false;
+                      const disabled = unsupported || absent;
+                      return (
+                        <label key={id} className="inline-flex items-center gap-1.5 rounded-md bg-[var(--surface-secondary)] px-2 py-1">
+                          <input type="checkbox" className="accent-[var(--accent)]" data-layer={id}
+                            disabled={disabled} checked={!disabled && layers.visible[id]}
+                            onChange={e => layers.onChange(id, e.currentTarget.checked)} />
+                          {label}{unsupported ? "（线稿不绘制）" : absent ? "（暂无数据）" : ""}
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+                <p role="status">{layers.stale ? "选区与预览版本不一致，请重载工程图层。" : !depthPreviewLoading && depthPreviewBldgCount === 0
+                  ? "当前未显示建筑，仅可预览。请勾选建筑或调整选区。"
+                  : "只继承工程显隐，不改变地图样式。勾选仅刷新本地预览。"}</p>
+              </fieldset>
 
               {controlMode !== "plan_white" && (
                 <div className="space-y-2">
@@ -616,7 +663,7 @@ export function WhiteModelPickerModal({
                 variant="prominent"
                 size="sm"
                 data-testid="apply-white-model-btn"
-                disabled={!planContext || planContextLoading || !depthPreviewUrl || depthPreviewLoading || !!depthPreviewError || !!liveView}
+                disabled={!layers.canApply || !planContext || planContextLoading || !depthPreviewUrl || depthPreviewLoading || !!depthPreviewError || !!liveView}
                 onClick={onApplyToGeneration}
               >
                 <Check size={14} />

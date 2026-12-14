@@ -16,6 +16,7 @@ Usage:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -1010,6 +1011,43 @@ class _BuildingCoverage:
         }
 
 
+_WHITE_MODEL_LAYERS = ("boundary", "buildings", "roads", "water")
+
+
+def scene_geometry_sha256(scene: dict) -> str:
+    """Identify the exact, unfiltered engine snapshot, before display rounding or visibility changes."""
+    # Sort object fields but preserve SQL painter order and every vertex of each ring.
+    payload = json.dumps(scene, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _validate_layer_overrides(overrides: dict[str, bool] | None) -> None:
+    if overrides is not None and (
+        not isinstance(overrides, dict) or set(overrides) != set(_WHITE_MODEL_LAYERS)
+        or not all(isinstance(value, bool) for value in overrides.values())
+    ):
+        raise ValueError("白模图层需要研究边界、建筑、道路和水面四个布尔开关。")
+
+
+def _layer_metadata(scene: dict, mode: str, overrides: dict[str, bool]) -> dict:
+    # Availability is about the query result, not projected pixel visibility.
+    supported = {key: key != "water" or mode != "canny" for key in _WHITE_MODEL_LAYERS}
+    available = {
+        "boundary": any(len(ring) >= 3 for ring in scene.get("boundary_rings") or []),
+        "buildings": any(len(b.get("footprint") or []) >= 3 for b in scene.get("buildings") or []),
+        "roads": any(len(line) >= 2 for road in scene.get("roads") or [] for line in road.get("lines") or []),
+        "water": any(len(ring) >= 3 for lake in scene.get("water") or [] for ring in lake.get("rings") or []),
+    }
+    source = scene.get("source") or {}
+    return {
+        "supported": supported,
+        "available": available,
+        "effective": {k: supported[k] and available[k] and overrides[k] for k in _WHITE_MODEL_LAYERS},
+        "source": {k: source.get(k) if available[k] else None for k in _WHITE_MODEL_LAYERS},
+        "geometry_sha256": scene_geometry_sha256(scene),
+    }
+
+
 def render_scene_white_model(
     scene: dict,
     output_path: str | Path,
@@ -1019,6 +1057,7 @@ def render_scene_white_model(
     width: int = 1024,
     height: int = 768,
     draw_selection_outline: bool = False,
+    layer_overrides: dict[str, bool] | None = None,
 ) -> dict:
     """Render studio-grade anti-aliased architectural white model from a DuckDB spatial scene.
 
@@ -1027,6 +1066,7 @@ def render_scene_white_model(
       - ``plan_white`` (alias ``plan``): 2D orthographic architectural figure-ground plan with height shadows
       - ``canny``: crisp high-contrast architectural 2.5D building + road lineart
     """
+    _validate_layer_overrides(layer_overrides)
     eff_mode = (mode or "white_model").strip().lower()
     if eff_mode in ("depth", "normal", "3d", "white"):
         eff_mode = "white_model"
@@ -1048,10 +1088,14 @@ def render_scene_white_model(
     scope = str(scene.get("scope") or "all")
     is_subregion = scope in ("plot", "bbox")
 
-    buildings = scene.get("buildings") or []
-    roads = scene.get("roads") or []
-    water = scene.get("water") or []
-    boundary_rings = scene.get("boundary_rings") or []
+    # Visibility is a paint decision. Never alter the engine snapshot, camera fit or red-line mask.
+    layer_meta = _layer_metadata(scene, eff_mode, layer_overrides) if layer_overrides is not None else {}
+    visible = layer_meta.get("effective", {})
+    all_buildings = scene.get("buildings") or []
+    buildings = all_buildings if visible.get("buildings", True) else []
+    roads = (scene.get("roads") or []) if visible.get("roads", True) else []
+    water = (scene.get("water") or []) if visible.get("water", True) else []
+    boundary_rings = (scene.get("boundary_rings") or []) if visible.get("boundary", True) else []
     selected_plot = scene.get("selected_plot")
 
     ss = 2 if max(width, height) <= 1200 else 1
@@ -1069,7 +1113,7 @@ def render_scene_white_model(
         plan_bbox = compute_plan_fit_bbox(focus_bbox, width, height, pad_ratio=pad)
         lon0, lat0, lon1, lat1 = plan_bbox
         expansion = _context_expansion(
-            buildings, lambda lon, lat: (lon - cx_lon, lat - cy_lat), lon1 - lon0, lat1 - lat0,
+            all_buildings, lambda lon, lat: (lon - cx_lon, lat - cy_lat), lon1 - lon0, lat1 - lat0,
         )
         if expansion > 1.0:
             dx, dy = (lon1 - lon0) * expansion / 2, (lat1 - lat0) * expansion / 2
@@ -1158,7 +1202,7 @@ def render_scene_white_model(
         # 5. Building architectural white-model roofs (sorted by height so tall towers draw crisply)
         prepared_plan.sort(key=lambda item: float(item[2].get("height_m") or 10.5))
         del sdraw, shadow_mask, shadow_layer
-        coverage = _BuildingCoverage(buildings, (rw, rh))
+        coverage = _BuildingCoverage(all_buildings, (rw, rh) if buildings else (1, 1))
         for pts, in_focus, bld in prepared_plan:
             coverage.paint(bld, in_focus, pts)
             floors = int(bld.get("floors") or 3)
@@ -1236,7 +1280,7 @@ def render_scene_white_model(
         fill_frac = WM_FILL_FRAC.get(scope, WM_FILL_FRAC["all"])
         scale = min((rw * fill_frac) / u_span, (rh * fill_frac) / v_screen_span)
         expansion = _context_expansion(
-            buildings, to_uv, rw / scale, rh / scale, center_y=0.54, depth=sin_p, elevation=cos_p * z_exag,
+            all_buildings, to_uv, rw / scale, rh / scale, center_y=0.54, depth=sin_p, elevation=cos_p * z_exag,
         )
         scale /= expansion
         z_px_per_m = scale * cos_p * z_exag
@@ -1328,7 +1372,7 @@ def render_scene_white_model(
 
             del sdraw, shadow_mask, shadow_layer
 
-        coverage = _BuildingCoverage(buildings, (rw, rh))
+        coverage = _BuildingCoverage(all_buildings, (rw, rh) if buildings else (1, 1))
         edge_w = max(1, ss)
         for _depth, uv_ccw, base_scr, roof_scr, in_focus, bld in prepared_3d:
             n = len(uv_ccw)
@@ -1416,6 +1460,7 @@ def render_scene_white_model(
         "width": width,
         "height": height,
         **coverage.counts(),
+        **layer_meta,
         "frame_expansion": round(expansion, 5),
         "plots_count": len(scene.get("plots") or []),
         "render_bbox": [round(v, 7) for v in render_bbox],
@@ -1434,6 +1479,7 @@ def render_project_white_model(
     output_path: Path, *, project_id: str, scope: str | None, plot_id: str | int | None,
     plot_name: str | None, bbox: list[float] | None, mode: str, view_preset: str, width: int,
     height: int, draw_selection_outline: bool = False,
+    layer_overrides: dict[str, bool] | None = None, include_osm_context: bool = True, preview_only: bool = False,
 ) -> dict:
     """Render and verify one immutable selection before an image may leave the local machine."""
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
@@ -1445,15 +1491,25 @@ def render_project_white_model(
         raise ValueError("不支持的白模模式。")
     if not is_valid_view_preset(view_preset):
         raise ValueError("请重新选择相机角度。")
+    _validate_layer_overrides(layer_overrides)
+    if not isinstance(preview_only, bool) or not isinstance(include_osm_context, bool):
+        raise ValueError("白模预览与周边数据开关必须为布尔值。")
+    hide_buildings = layer_overrides is not None and not layer_overrides["buildings"]
+    if hide_buildings and not preview_only:
+        raise ValueError("隐藏建筑时仅可预览。请开启建筑图层后再应用或生成。")
     scope = scope or ("bbox" if bbox is not None else "plot" if plot_id is not None or plot_name else "all")
     scene = engine.get_white_model_scene(
         project_id=project_id, scope=scope, plot_id=plot_id, plot_name=plot_name, bbox=bbox,
+        include_osm_context=include_osm_context,
     )
-    if scene.get("project_id") != project_id or not scene.get("buildings"):
+    if scene.get("project_id") != project_id:
+        raise ValueError("工程已切换，请重新选择白模。")
+    if not hide_buildings and not scene.get("buildings"):
         raise ValueError("当前选区没有可用建筑数据，请导入建筑图层或重新选择范围。")
     meta = render_scene_white_model(scene, output_path, mode=mode, view_preset=view_preset,
-                                    width=width, height=height, draw_selection_outline=draw_selection_outline)
-    if not meta.get("buildings_count"):
+                                    width=width, height=height, draw_selection_outline=draw_selection_outline,
+                                    layer_overrides=layer_overrides)
+    if not hide_buildings and not meta.get("buildings_count"):
         raise ValueError("当前视角未渲染出建筑，请调整范围或视角。")
     with Image.open(output_path) as rendered:
         if rendered.format != "PNG" or rendered.size != (width, height):
