@@ -28,7 +28,7 @@
 ## Quick Start by Role
 
 ### 🎓 Planning Students & Thesis Authors (Zero Coding, 10-Minute Setup)
-1. Download the standalone Windows offline installer `UltimateDESIGN-Setup-7.3.0-x64.exe` from [**Releases**](https://github.com/Chain813/urban-planning-system/releases) (bundles Python 3.13 + offline DuckDB Spatial extension).
+1. Download the standalone Windows offline installer `UltimateDESIGN-Setup-7.3.0-x64.exe` from [**Releases**](https://github.com/Chain813/ultimate-design/releases) (bundles Python 3.13 + offline DuckDB Spatial extension).
 2. Install and launch — browse the 6-page intro, run the 1-minute live tour (`F1`), and explore the Changchun demonstration project immediately in **Offline Demo Mode**.
 3. Press `Ctrl + ,` to open **Settings** and configure your own LLM key (DeepSeek / Qwen / OpenAI-compatible / local Ollama) and optional image gateway (UrbanDraw / Google Gemini / local SD WebUI).
 4. Start reading: [Getting Started](./docs/handover/GETTING_STARTED.md) · [AI Visual Studio Guide](./docs/handover/AIGC_STUDIO_GUIDE.md) · [Thesis Workflow Guide](./docs/handover/THESIS_GUIDE.md).
@@ -42,8 +42,8 @@
 Requires Windows 10/11, Python 3.13 (64-bit), and Node.js 24+ with `pnpm 11` (for frontend builds):
 
 ```powershell
-git clone https://github.com/Chain813/urban-planning-system.git
-cd urban-planning-system
+git clone https://github.com/Chain813/ultimate-design.git
+cd ultimate-design
 .\scripts\setup_dev.ps1
 .\start.bat
 ```

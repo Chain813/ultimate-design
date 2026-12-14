@@ -10,7 +10,7 @@
 | 脚本 | 核心用途 | 常用运行命令 |
 | :--- | :--- | :--- |
 | `tools/build_desktop_release.py` | Windows 桌面端零遗漏编译与 NSIS 安装器打包器（聚合前端、文档平台、核心示范库与嵌入式运行环境） | `python tools/build_desktop_release.py --target dir`（或 `--target nsis`） |
-| `tools/build_hot_bundle.py` | 轻量化热更新构建器：打包数 MB `UltimateDESIGN-hot-*.zip` 并生成带 SHA-256 的 `hot-update-manifest.json`（可选 `--include-intro`） | `python tools/build_hot_bundle.py --bundle-version 7.2.1+hot.2 --repo Chain813/urban-planning-system` |
+| `tools/build_hot_bundle.py` | 轻量化热更新构建器：打包数 MB `UltimateDESIGN-hot-*.zip` 并生成带 SHA-256 的 `hot-update-manifest.json`（可选 `--include-intro`） | `python tools/build_hot_bundle.py --bundle-version 7.2.1+hot.2 --repo Chain813/ultimate-design` |
 | `tools/secret_scan.py` | 隐私与凭据安全扫描门禁：检测 API Key、个人绝对路径、敏感残留文件 | `python tools/secret_scan.py --strict-handover` |
 | `tools/startup_smoke.py` | 启动与核心后端模块导入冒烟测试 | `python tools/startup_smoke.py` |
 | `tools/check_env.py` | 检查 Python 版本、DuckDB Spatial、GeoPandas、`rustworkx` 等核心依赖就绪度 | `python tools/check_env.py` |

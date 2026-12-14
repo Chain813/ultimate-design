@@ -2,7 +2,7 @@
 
 > 遇到软件启动、片头动画、热更新、AI 生图、三维地图或跨城市数据导入问题，请先在此按分类快速排查。  
 > 若仍未解决，欢迎前往 GitHub Issues 提交报错（提交日志前请务必删除个人 API Key 与本机用户名）：  
-> `https://github.com/Chain813/urban-planning-system/issues`
+> `https://github.com/Chain813/ultimate-design/issues`
 
 ---
 

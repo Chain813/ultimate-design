@@ -14,8 +14,8 @@
 ### 一键初始化
 
 ```powershell
-git clone https://github.com/Chain813/urban-planning-system.git
-cd urban-planning-system
+git clone https://github.com/Chain813/ultimate-design.git
+cd ultimate-design
 .\scripts\setup_dev.ps1
 .\start.bat
 ```
@@ -74,6 +74,6 @@ node --test desktop/frontend/tests/*.test.mjs desktop/frontend/src/features/deli
 
 ## 5. 问题反馈与建议
 
-- 使用疑问与课程配置问题：请先查阅 [快速上手指南](./docs/handover/GETTING_STARTED.md) 与 [FAQ](./docs/handover/FAQ.md)，未解决再提交 [使用咨询 Issue](https://github.com/Chain813/urban-planning-system/issues/new?template=01_usage_question.md)。
-- 程序缺陷反馈：请使用 [Bug 报告模板](https://github.com/Chain813/urban-planning-system/issues/new?template=02_bug_report.md) 并附上版本号（含热更新版本号）与日志。
-- 新需求与行业实务建议：请使用 [功能建议模板](https://github.com/Chain813/urban-planning-system/issues/new?template=03_feature_request.md)。
+- 使用疑问与课程配置问题：请先查阅 [快速上手指南](./docs/handover/GETTING_STARTED.md) 与 [FAQ](./docs/handover/FAQ.md)，未解决再提交 [使用咨询 Issue](https://github.com/Chain813/ultimate-design/issues/new?template=01_usage_question.md)。
+- 程序缺陷反馈：请使用 [Bug 报告模板](https://github.com/Chain813/ultimate-design/issues/new?template=02_bug_report.md) 并附上版本号（含热更新版本号）与日志。
+- 新需求与行业实务建议：请使用 [功能建议模板](https://github.com/Chain813/ultimate-design/issues/new?template=03_feature_request.md)。

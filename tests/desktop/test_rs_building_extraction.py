@@ -673,7 +673,7 @@ def test_build_hot_bundle_packages_rust_dll_and_excludes_target_and_env(
         bundle_version="7.3.0-test",
         min_shell_version="7.2.0",
         release_tag="v7.3.0",
-        repo_slug="Chain813/urban-planning-system",
+        repo_slug="Chain813/ultimate-design",
         include_intro=False,
         notes="packaging unit test",
         out_dir=out_dir,

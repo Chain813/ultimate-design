@@ -64,4 +64,4 @@
 
 ---
 
-> 如果你在使用中发现了具体短板，或愿意认领上方路线图中的某一项（尤其适合作为课程实践或硕士课题切入点），欢迎阅读 [贡献指南](../CONTRIBUTING.md) 或提交 [功能建议](https://github.com/Chain813/urban-planning-system/issues/new?template=03_feature_request.md)。
+> 如果你在使用中发现了具体短板，或愿意认领上方路线图中的某一项（尤其适合作为课程实践或硕士课题切入点），欢迎阅读 [贡献指南](../CONTRIBUTING.md) 或提交 [功能建议](https://github.com/Chain813/ultimate-design/issues/new?template=03_feature_request.md)。

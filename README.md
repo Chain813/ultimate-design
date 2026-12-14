@@ -29,7 +29,7 @@
 ### 🎓 我是学弟学妹（城乡规划 / 建筑 / 风景园林课程设计与毕业设计）
 > **零编程基础，10 分钟跑通示范工程，3 天完成自己地块的毕设最小闭环。**
 
-1. 前往仓库 [**Releases 页面**](https://github.com/Chain813/urban-planning-system/releases) 下载全离线 Windows 安装包 `UltimateDESIGN-Setup-7.3.0-x64.exe`（内置 Python 3.13 运行时与 DuckDB 离线空间扩展，无需安装任何编程环境）。
+1. 前往仓库 [**Releases 页面**](https://github.com/Chain813/ultimate-design/releases) 下载全离线 Windows 安装包 `UltimateDESIGN-Setup-7.3.0-x64.exe`（内置 Python 3.13 运行时与 DuckDB 离线空间扩展，无需安装任何编程环境）。
 2. 双击安装后启动软件：先浏览 **6 页 2K / 120 fps 空间之门导览**，进入工作台后点击顶部 **「实机分步教程」**（或随时按 `F1` 打开帮助手册），无需填写任何密钥即可在离线演示模式下完整体验 6 大工作室。
 3. 如需做自己的城市地块与对话式 AI 效果图：点击顶栏 **`新建库`** 选用 16 城预设或导入自己的 GeoJSON/SHP/OSM，按 `Ctrl + ,` 打开设置填入 DeepSeek / 通义千问 / Ollama 与 Gemini / UrbanDraw 生图密钥。
 4. 推荐阅读路径：
@@ -53,8 +53,8 @@
 > **环境要求**：Windows 10/11、Python 3.13（64-bit）、Node.js 24+ 与 `pnpm 11`（仅构建前端时需要）。
 
 ```powershell
-git clone https://github.com/Chain813/urban-planning-system.git
-cd urban-planning-system
+git clone https://github.com/Chain813/ultimate-design.git
+cd ultimate-design
 .\scripts\setup_dev.ps1
 .\start.bat
 ```
@@ -116,6 +116,6 @@ UltimateDESIGN 采用 Apple HIG 浅色高对比桌面设计，左侧固定导航
 
 - 本项目采用 **[CC BY-NC 4.0](./LICENSE)** 许可协议（允许高校课程设计、毕业设计、教学科研及非商业学术演示使用，须保留署名，禁止未经授权的商业闭源分发）。第三方地图/街景与学术文献仍受各自上游条款约束，详见 [数据来源与合规说明](./docs/handover/DATA_SOURCES.md)。
 - **GB/T 7714-2015 建议引用格式**：
-  > Chain813. UltimateDESIGN (`urban-planning-system`): 基于多源空间计算与大模型的城市微更新设计决策支持工作站 [CP/OL]. (2026). https://github.com/Chain813/urban-planning-system.
+  > Chain813. UltimateDESIGN (`urban-planning-system`): 基于多源空间计算与大模型的城市微更新设计决策支持工作站 [CP/OL]. (2026). https://github.com/Chain813/ultimate-design.
 
 > **旧版 Streamlit 入口说明**：原 Streamlit 网页模式已进入冻结维护状态并归档于 `scripts/legacy/start_streamlit.bat`，日常教学、行业实务与二次开发请统一使用 Electron 桌面工作站主线。

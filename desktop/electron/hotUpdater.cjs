@@ -5,9 +5,20 @@ const fs = require("fs");
 const path = require("path");
 const zlib = require("zlib");
 
+const LEGACY_HOT_UPDATE_FEED_URLS = new Set([
+  "https://github.com/Chain813/urban-planning-system/releases/latest/download/hot-update-manifest.json",
+]);
 const DEFAULT_HOT_UPDATE_FEED_URL =
-  "https://github.com/Chain813/urban-planning-system/releases/latest/download/hot-update-manifest.json";
+  "https://github.com/Chain813/ultimate-design/releases/latest/download/hot-update-manifest.json";
 const MAX_BOOT_FAILURES_BEFORE_ROLLBACK = 2;
+
+function normalizeHotUpdateFeedUrl(rawUrl) {
+  const cleaned = String(rawUrl || "").trim();
+  if (!cleaned || LEGACY_HOT_UPDATE_FEED_URLS.has(cleaned)) {
+    return DEFAULT_HOT_UPDATE_FEED_URL;
+  }
+  return cleaned;
+}
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -395,7 +406,7 @@ function getHotUpdateStatusSnapshot(userDataDir, bundledShellVersion, feedUrl) {
     installedAt: active?.installedAt || "",
     notes: active?.notes || "",
     lastDisabledReason: !active ? record?.disabledReason || "" : "",
-    feedUrl: feedUrl || DEFAULT_HOT_UPDATE_FEED_URL,
+    feedUrl: normalizeHotUpdateFeedUrl(feedUrl),
   };
 }
 
@@ -408,7 +419,7 @@ async function checkForHotUpdate({
   if (typeof fetchImpl !== "function") {
     throw new Error("当前运行时缺少 HTTP fetch 能力");
   }
-  const targetUrl = String(feedUrl || DEFAULT_HOT_UPDATE_FEED_URL).trim();
+  const targetUrl = normalizeHotUpdateFeedUrl(feedUrl);
   const res = await fetchImpl(targetUrl, {
     headers: { Accept: "application/json", "Cache-Control": "no-cache" },
   });
@@ -789,6 +800,7 @@ async function autoCheckAndDownloadHotUpdate({
 module.exports = {
   DEFAULT_HOT_UPDATE_FEED_URL,
   MAX_BOOT_FAILURES_BEFORE_ROLLBACK,
+  normalizeHotUpdateFeedUrl,
   parseVersion,
   compareVersions,
   shellSatisfiesMin,

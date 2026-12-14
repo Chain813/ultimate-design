@@ -78,6 +78,23 @@ function writeTestZip(zipPath, filesMap) {
   fs.writeFileSync(zipPath, Buffer.concat([...localParts, cdBuf, eocd]));
 }
 
+test("DEFAULT_HOT_UPDATE_FEED_URL targets ultimate-design and migrates retired urban-planning-system URL", () => {
+  assert.equal(
+    hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL,
+    "https://github.com/Chain813/ultimate-design/releases/latest/download/hot-update-manifest.json"
+  );
+  assert.equal(
+    hotUpdater.normalizeHotUpdateFeedUrl(
+      "https://github.com/Chain813/urban-planning-system/releases/latest/download/hot-update-manifest.json"
+    ),
+    hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL
+  );
+  assert.equal(
+    hotUpdater.normalizeHotUpdateFeedUrl("https://mirror.example.edu.cn/hot-update-manifest.json"),
+    "https://mirror.example.edu.cn/hot-update-manifest.json"
+  );
+});
+
 test("compareVersions handles semver and +hot ordinals", () => {
   assert.equal(hotUpdater.compareVersions("7.2.0+hot.1", "7.2.0"), 1);
   assert.equal(hotUpdater.compareVersions("7.2.1", "7.2.0+hot.9"), 1);

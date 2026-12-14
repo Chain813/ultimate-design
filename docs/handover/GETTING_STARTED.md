@@ -13,7 +13,7 @@
 适合课程设计、毕业设计与日常规划业务使用，**无需安装 Python、Node.js 或 Git**：
 
 1. 前往官方 Releases 页面下载最新安装包：  
-   `https://github.com/Chain813/urban-planning-system/releases`  
+   `https://github.com/Chain813/ultimate-design/releases`  
    查找文件名形如 **`UltimateDESIGN-Setup-7.3.0-x64.exe`** 的文件。
 2. 双击运行安装向导（支持自定义安装路径，推荐安装到非中文路径如 `D:\UltimateDESIGN`，即使装在只读 `Program Files` 也可正常运行——所有工程数据会自动写入本机用户目录）。
 3. 若 Windows SmartScreen 弹出“未知发布者”提示，点击 **「更多信息」→「仍要运行」**（本软件为学术开源项目，未购买商业代码签名证书）。
@@ -33,8 +33,8 @@
 
 ```powershell
 # 1. 克隆仓库
-git clone https://github.com/Chain813/urban-planning-system.git
-cd urban-planning-system
+git clone https://github.com/Chain813/ultimate-design.git
+cd ultimate-design
 
 # 2. 推荐：执行一键环境检查脚本（会检查 Python 3.13 / Node 24 / pnpm 11）
 powershell -ExecutionPolicy Bypass -File scripts/setup_dev.ps1
@@ -114,7 +114,7 @@ python run_desktop.py --server-only
 
 从 `v7.2.0` 起，桌面端内置了 **轻量化增量热更新机制**：
 
-1. **开机自动检查**：打开软件约 9 秒后，后台会自动请求 `https://github.com/Chain813/urban-planning-system/releases/latest/download/hot-update-manifest.json` 检查是否有新补丁（仅几 KB 元数据，不影响启动流畅度）。
+1. **开机自动检查**：打开软件约 2.5 秒后，后台会自动请求 `https://github.com/Chain813/ultimate-design/releases/latest/download/hot-update-manifest.json` 检查是否有新补丁（仅几 KB 元数据，不影响启动流畅度）。
 2. **几秒增量升级**：日常前端界面或 Python 后端算法修复仅需下载 **数 MB** 的 `hot-update.zip`（SHA-256 与逐文件 CRC-32 双校验），点击重启即生效，无需重新下载完整 `.exe` 安装器。
 3. **离线导入与镜像源**：在 `Ctrl + ,` → **「软件更新与热补丁」** 中可：
    - 点击 **「立即检查更新」** 或关闭自动检查；

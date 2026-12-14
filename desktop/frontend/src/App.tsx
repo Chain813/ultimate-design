@@ -1,5 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { DesertRingIntro } from "./components/intro/DesertRingIntro";
+import { AutoUpdateBanner } from "./components/shell/AutoUpdateBanner";
 import { WorkbenchShell } from "./components/shell/WorkbenchShell";
 import { ensureRuntimeInitialized, openDatavPopout } from "./services/apiClient";
 import { resolveStudioHash, STUDIOS } from "./store/studioRegistry";
@@ -171,6 +172,7 @@ export function App() {
       <WorkbenchShell commandOpen={commandOpen} onToggleCommand={() => setCommandOpen(!commandOpen)}
         onCloseCommand={() => setCommandOpen(false)} />
     )}
+    <AutoUpdateBanner />
   </>;
 }
 

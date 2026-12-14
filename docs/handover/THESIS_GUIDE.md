@@ -55,7 +55,7 @@
 2. **如实声明生成式 AI 辅助边界**：
    - 说明大语言模型（DeepSeek / 通义千问 / Ollama）与图像生成模型（Gemini / SD ControlNet）仅用于上位规划条文检索、多方诉求预演、导则提纲启发与方案意向可视化辅助；所有最终空间布局、经济技术指标与设计结论均由作者独立审定。
 3. **规范引用本开源平台**：
-   - 中文 GB/T 7714：`Chain813. UltimateDESIGN (urban-planning-system): 基于多源空间计算与大模型的城市更新设计决策支持平台 [CP/OL]. (2026). https://github.com/Chain813/urban-planning-system.`
+   - 中文 GB/T 7714：`Chain813. UltimateDESIGN (urban-planning-system): 基于多源空间计算与大模型的城市更新设计决策支持平台 [CP/OL]. (2026). https://github.com/Chain813/ultimate-design.`
    - 配套文献综述起点请查阅 👉 [19 篇学术文献与 5 项国家/行业标准（REFERENCES.md）](REFERENCES.md)。
 
 ---

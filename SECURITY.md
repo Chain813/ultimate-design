@@ -40,5 +40,5 @@ python scripts/check_docs_links.py
 - 第三方依赖存在高危已知漏洞（CVE）；
 
 **请勿直接发布公开 Issue。** 请通过以下私密渠道联系维护者：
-- 优先使用 GitHub 仓库的 [**Private Vulnerability Reporting (Security Advisories)**](https://github.com/Chain813/urban-planning-system/security/advisories/new) 提交加密报告；
+- 优先使用 GitHub 仓库的 [**Private Vulnerability Reporting (Security Advisories)**](https://github.com/Chain813/ultimate-design/security/advisories/new) 提交加密报告；
 - 请在报告中写明复现步骤、涉及版本（外壳版本与热更新版本）、受影响模块及可能的修复建议。我们将在确认后尽快发布轻量热更新或安全修复版本。

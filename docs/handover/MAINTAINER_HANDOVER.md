@@ -1,7 +1,7 @@
 # 维护者交接手册与双轨发版 SOP（`v7.3.0+`）
 
 > 本手册供项目后续维护者、助教与核心贡献者使用，完整记录开发机环境搭建、版本单一真理源、**全链路测试门禁**、**45 秒 `hot-*` 增量热更新与 `v*` 完整 NSIS 双轨发版流程**以及面向学弟学妹的脱敏仓库分发 SOP。  
-> 官方统一仓库：`https://github.com/Chain813/urban-planning-system`
+> 官方统一仓库：`https://github.com/Chain813/ultimate-design`
 
 ---
 
@@ -85,7 +85,7 @@ python tools/startup_smoke.py
 > **本地手动构建热更新包（用于内网离线群发测试）**：
 > ```powershell
 > pnpm --dir desktop/frontend build
-> python tools/build_hot_bundle.py --bundle-version 7.3.0+hot.1 --min-shell-version 7.2.0 --repo Chain813/urban-planning-system
+> python tools/build_hot_bundle.py --bundle-version 7.3.0+hot.1 --min-shell-version 7.2.0 --repo Chain813/ultimate-design
 > # 如本次热更新也包含开场 2K/120fps 视频改动，请追加 --include-intro
 > ```
 

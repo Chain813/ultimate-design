@@ -202,7 +202,7 @@ def main() -> int:
     )
     parser.add_argument("--min-shell-version", default="7.0.0", help="Minimum Electron shell version compatible with this bundle")
     parser.add_argument("--release-tag", default="", help="GitHub Release tag for download URLs")
-    parser.add_argument("--repo", default="Chain813/urban-planning-system", help="GitHub owner/repo slug")
+    parser.add_argument("--repo", default="Chain813/ultimate-design", help="GitHub owner/repo slug")
     parser.add_argument("--include-intro", action="store_true", help="Include desktop/frontend/dist/intro media in the hot-update zip")
     parser.add_argument("--notes", default="", help="Human-readable release notes for the hot update")
     parser.add_argument("--out-dir", default=str(RELEASE_DIR), help="Output directory")

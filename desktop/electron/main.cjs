@@ -126,7 +126,11 @@ function loadDesktopPreferences() {
     const prefPath = resolvePreferencesPath();
     if (fs.existsSync(prefPath)) {
       const parsed = JSON.parse(fs.readFileSync(prefPath, "utf-8"));
-      return { ...defaults, ...parsed };
+      return {
+        ...defaults,
+        ...parsed,
+        hotUpdateFeedUrl: hotUpdater.normalizeHotUpdateFeedUrl(parsed.hotUpdateFeedUrl),
+      };
     }
   } catch (_err) {
     // ignore corrupt prefs
@@ -1172,7 +1176,7 @@ async function createMainWindow(hasCustomProtocol) {
     if (desktopPrefs.autoUpdateEnabled) {
       setTimeout(() => {
         void runBackgroundAutoUpdate(false);
-      }, 9000).unref();
+      }, 2500).unref();
     }
   } catch (err) {
     if (!mainWindow || mainWindow.isDestroyed() || isQuitting) return;

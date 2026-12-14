@@ -1,7 +1,7 @@
 # UltimateDESIGN 文档中心（`v7.3.0+`）
 
 > 面向 **高校城乡规划 / 建筑 / 风景园林专业学弟学妹**、**规划院 / 设计院 / 城市更新从业人员** 与 **平台二次开发者** 的一站式说明文档中心。  
-> 官方开源仓库：`https://github.com/Chain813/urban-planning-system`
+> 官方开源仓库：`https://github.com/Chain813/ultimate-design`
 
 ---
 

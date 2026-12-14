@@ -836,7 +836,7 @@ export function SettingsSheet() {
                       type="url"
                       value={hotFeedUrl}
                       onChange={(e) => setHotFeedUrl(e.target.value)}
-                      placeholder="https://github.com/Chain813/urban-planning-system/releases/latest/download/hot-update-manifest.json"
+                      placeholder="https://github.com/Chain813/ultimate-design/releases/latest/download/hot-update-manifest.json"
                       className="apple-field mt-1.5 w-full font-mono text-[11px]"
                     />
                   </details>
