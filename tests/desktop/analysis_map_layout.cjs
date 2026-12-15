@@ -20,7 +20,8 @@ app.commandLine.appendSwitch("use-angle","swiftshader");
 function fixture(){
  Object.defineProperty(navigator,"onLine",{value:false});
  Object.defineProperty(navigator,"deviceMemory",{value:8});
- window.udDesktop={runtimeConfig:{apiBaseUrl:"https://project.invalid"}};
+ window.udDesktop={runtimeConfig:{apiBaseUrl:"https://project.invalid"},
+   openExternalUrl:async url=>{window.qa.opened=url;return true;}};
  const line={type:"LineString",coordinates:[[104,30.005],[104.01,30.005]]};
  const boundary={type:"Polygon",coordinates:[[[104,30],[104.01,30],[104.01,30.01],[104,30.01],[104,30]]]};
  const packet={project_id:"qa",project_version:7,diagnosis_stamp:"10:7",
@@ -103,6 +104,14 @@ async function inspect(){
    picker.files=dt.files;picker.dispatchEvent(new Event("change",{bubbles:true}));
  };
  if(!canvas()||!canvas().width)throw Error("No preview");
+ const sample=Array.from(document.querySelectorAll("summary")).find(el=>el.textContent.includes("长春教学高程"));
+ if(!sample||window.qa.opened)throw Error("sample must be available but never automatic");
+ sample.click();await sleep(80);
+ const link=sample.parentElement.querySelector("a");
+ if(!link.textContent.includes("370 KiB")||!sample.parentElement.textContent.includes("45948080b75c129fcc5a082cd09fed92f491ca3c8c2d88646bcea751ce0c1b2f"))throw Error("unverified sample");
+ link.click();await sleep(50);
+ if(window.qa.opened!=="https://github.com/Chain813/ultimate-design-gis-data/releases/download/edu-dem-changchun-v1/UltimateDESIGN-Changchun-Teaching-Elevation-v1.zip")throw Error("wrong download");
+ sample.click();await sleep(50);
  const visible=el=>{const b=el.getBoundingClientRect();return b.width>30&&b.height>20&&b.top>=0&&b.bottom<=innerHeight+1&&b.left>=0&&b.right<=innerWidth+1};
  if(!visible(canvas())||!visible(exportButton()))throw Error("clipped preview or export");
  if(control("锁定宽高比").checked)control("锁定宽高比").click();

@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Map as MapLibre } from "maplibre-gl";
 import { apiGet } from "../../services/apiClient";
 import { useRelief } from "./useRelief";
+import { TeachingElevation } from "./TeachingElevation";
 import { useMapContext } from "./useMapContext";
 import { useStudioStore } from "../../store/useStudioStore";
 import {
@@ -181,6 +182,7 @@ export function AnalysisMap({map, project, version, revision, hasBoundary, initi
           onClick={()=>picker.current?.click()}>
           {file?"更换高程":scene?.bounds?"高程晕渲":"俯视晕渲"}
         </button>
+        <TeachingElevation />
         {file&&<button type="button" className={field} disabled={busy}
           onClick={()=>selectFile(undefined)}>移除晕渲</button>}
         <button type="button" className="ml-auto h-9 rounded-xl bg-[#0066cc] px-4 font-semibold text-white disabled:opacity-45"

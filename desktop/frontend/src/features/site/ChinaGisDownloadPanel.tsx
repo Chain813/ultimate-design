@@ -16,6 +16,7 @@ import {
 import { AppleButton } from "../../components/ui/AppleButton";
 import { InspectorSection } from "../../components/ui/InspectorSection";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
+import { TeachingElevation } from "../analysis/TeachingElevation";
 import { BuildingExtractionTab } from "./BuildingExtractionTab";
 import {
   apiDelete,
@@ -471,6 +472,7 @@ export function ChinaGisDownloadPanel() {
       }
     >
       <div className="space-y-3">
+        <TeachingElevation />
         {/* Storage location + free disk indicator */}
         <div className="flex items-center justify-between gap-2 rounded-[10px] border border-[var(--sep-hairline)] bg-[var(--surface-canvas)] px-2.5 py-1.5 text-[11px]">
           <div className="min-w-0 flex-1">
