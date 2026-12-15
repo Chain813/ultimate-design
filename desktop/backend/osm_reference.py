@@ -48,7 +48,8 @@ class Confirm(Selection):
 
 def _area(pid, revision):
     """Actual saved polygons, not a map viewport, translated place, demo or generated envelope."""
-    from shapely import force_2d, get_num_coordinates, union_all
+    from shapely import force_2d, from_geojson, get_num_coordinates, union_all
+    from src.config.paths import GIS_DIR
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
     engine = get_spatial_engine_v2()
@@ -62,11 +63,15 @@ def _area(pid, revision):
                 source = db.execute(
                     "SELECT payload_json FROM main.stage_bus WHERE stage_code='00' AND key='layer_source_boundary'"
                 ).fetchone()
-            info = json.loads(source[0]) if source else {}
+            try:
+                info = json.loads(source[0]) if source else {}
+            except (TypeError, ValueError):
+                info = {}
             filename = info.get("file") if isinstance(info, dict) else None
-            if (not isinstance(filename, str) or not filename.strip() or info.get("count") != len(rows)
-                    or filename.casefold() == "boundary_scope.geojson"):
-                raise HTTPException(409, "需要已导入或绘制保存的红线，不能使用示范或自动生成的范围。")
+            if (not isinstance(filename, str) or not filename.strip() or type(info.get("count")) is not int
+                    or info["count"] != len(rows) or info.get("origin") != "explicit_import"
+                    or info.get("revision") != revision):
+                raise HTTPException(409, "无法确认当前红线来源。请重新导入研究红线，或手绘并保存后重试。")
         if len(rows) > MAX_FEATURES or sum(len(wkb) for _, _, wkb in rows) > MAX_BYTES:
             raise HTTPException(413, "研究红线过于复杂，请使用本地数据。")
         shapes = _decode(rows)
@@ -75,6 +80,13 @@ def _area(pid, revision):
         mask = union_all([force_2d(g) for g in shapes])
         if not mask.is_valid or mask.is_empty or mask.area <= 0:
             raise HTTPException(422, "研究范围无效。")
+        # Compare the actual bundled geometry, not the name of the user's file.
+        # A renamed file or reversed ring still represents the same demo.
+        demo = force_2d(from_geojson((GIS_DIR / "Boundary_Scope.geojson").read_bytes()))
+        if demo.is_empty or not demo.is_valid or demo.area <= 0:
+            raise HTTPException(503, "无法核验示范红线，请检查安装包中的示范数据。")
+        if mask.equals(demo):
+            raise HTTPException(409, "无法用示范红线获取 OSM 参考。请导入或手绘自己的研究范围。")
     except HTTPException:
         raise
     except LayerConflict as exc:

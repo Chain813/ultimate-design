@@ -61,12 +61,12 @@ def qa(tmp_path, monkeypatch):
 
     try:
         with TestClient(app, headers={"X-UD-Token": "synthetic"}) as client:
-            def upload(geom, crs=None):
+            def upload(geom, crs=None, filename="area.geojson"):
                 fields = {"project_id": PID, "layer_type": "boundary"}
                 if crs:
                     fields["source_crs"] = crs
                 return client.post(URL + "/ingest/upload", data=fields,
-                                   files={"file": ("area.geojson", json.dumps(mapping(geom)))})
+                                   files={"file": (filename, json.dumps(mapping(geom)))})
 
             def local(path, crs=None):
                 return client.post(URL + "/ingest/local", json={
@@ -83,8 +83,13 @@ def qa(tmp_path, monkeypatch):
                 assert restored.geometry[0].hausdorff_distance(REGION) < 1e-9
                 assert shape(geo.json()["features"][0]["geometry"]).hausdorff_distance(REGION) < 1e-9
 
+            def preflight():
+                return client.post(URL + "/osm/preflight", json={
+                    "project_id": PID, "revision": snapshot()[1]["fit_revision"], "layers": ["buildings"],
+                })
+
             yield SimpleNamespace(engine=engine, tagged=tagged, projected=projected, plain=plain,
-                                  upload=upload, local=local, snapshot=snapshot, readback=readback)
+                                  upload=upload, local=local, snapshot=snapshot, readback=readback, preflight=preflight)
     finally:
         for connection in engine._connections.values():
             connection.close()
@@ -124,3 +129,24 @@ def test_tagged_degrees_and_meters_allow_equivalent_definitions(qa):
         qa.readback()
     assert qa.upload(REGION, "4326").status_code == 200
     qa.readback()
+
+
+def test_osm_accepts_user_boundary_independently_of_its_filename(qa):
+    for name in ("Boundary_Scope.geojson", "boundary_scope.geojson", "study-area.geojson"):
+        assert qa.upload(REGION, filename=name).status_code == 200
+        qa.readback()
+        assert qa.preflight().status_code == 200
+    before = qa.snapshot()
+    assert qa.local(qa.tagged, "EPSG:3857").status_code == 422
+    assert qa.snapshot() == before
+    assert qa.preflight().status_code == 200
+
+
+def test_osm_declines_actual_demo_even_after_rename_and_reorientation(qa):
+    sample = spatial.GIS_DIR / "Boundary_Scope.geojson"
+    demo = pyogrio.read_dataframe(sample).geometry.iloc[0]
+    assert qa.local(sample).status_code == 200
+    assert qa.preflight().status_code == 409
+    for geometry in (demo, demo.reverse()):
+        assert qa.upload(geometry, filename="user-study.geojson").status_code == 200
+        assert qa.preflight().status_code == 409

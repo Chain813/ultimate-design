@@ -3443,9 +3443,18 @@ class SpatialEngineV2:
                             cnt = csv_readers[layer](conn, staged_parquet, custom_csv=source)
                         if cnt == 0:
                             raise ValueError(f"{layer} 图层没有可入库的有效记录。")
+                        info = {"file": sources[layer].name, "count": cnt}
+                        if layer == "boundary":
+                            # Same geometry revision as boundary_export._snapshot. Only explicit
+                            # imports (including saved sketches), never demo/seed initialization.
+                            revision = conn.execute("""
+                                SELECT md5(string_agg(sig, '' ORDER BY sig))
+                                FROM (SELECT md5(ST_AsWKB(geom)) AS sig FROM main.boundary)
+                            """).fetchone()[0]
+                            info.update(origin="explicit_import", revision=revision)
                         conn.execute(
                             "INSERT OR REPLACE INTO stage_bus VALUES ('00', ?, ?, ?)",
-                            [f"layer_source_{layer}", json.dumps({"file": sources[layer].name, "count": cnt}), time.time()],
+                            [f"layer_source_{layer}", json.dumps(info), time.time()],
                         )
                         results[layer] = {
                             "status": "ok", "project_id": proj_id, "layer": layer,
@@ -3507,7 +3516,19 @@ class SpatialEngineV2:
         try:
             from pyproj import CRS
 
-            data = gpd.read_file(source)
+            if source.suffix.lower() == ".gpkg":
+                import pyogrio
+
+                # GDAL otherwise reads the first layer and only logs a warning.
+                # Do not guess which geometry should replace a saved project layer.
+                layers = [name for name, geom in pyogrio.list_layers(source) if geom is not None]
+                if not layers:
+                    raise ValueError("此 GPKG 不含空间图层。请选择带几何数据的文件。")
+                if len(layers) != 1:
+                    raise ValueError(f"此 GPKG 有 {len(layers)} 个空间图层。请将目标图层单独导出后再导入。")
+                data = gpd.read_file(source, layer=layers[0])
+            else:
+                data = gpd.read_file(source)
             # A one-file hint may supply a missing CRS, never redefine a tagged dataset.
             # Compare definitions, not labels: CRS84 and EPSG:4326 use different axis metadata.
             if source_crs:

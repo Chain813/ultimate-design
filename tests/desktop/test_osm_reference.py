@@ -52,9 +52,9 @@ def qa(tmp_path, monkeypatch):
     db.execute("INSERT INTO boundary(id,name,geom) VALUES (1, 'private', ST_GeomFromText(?))", [SITE.wkt])
     engine._normalize_geom_crs(db, "boundary")
     db.execute("INSERT INTO plots(plot_id,geom) VALUES (7, ST_MakeEnvelope(0,0,1,1))")
-    db.execute("INSERT INTO stage_bus VALUES ('00','layer_source_boundary',?,0)",
-               [json.dumps({"file": "private.geojson", "count": 1})])
     rev = engine.get_project_viewport("qa")["fit_revision"]
+    db.execute("INSERT INTO stage_bus VALUES ('00','layer_source_boundary',?,0)",
+               [json.dumps({"file": "private.geojson", "count": 1, "origin": "explicit_import", "revision": rev})])
     manager = JobManager(1)
     monkeypatch.setattr(spatial, "get_spatial_engine_v2", lambda: engine)
     monkeypatch.setattr(ref, "get_job_manager", lambda: manager)
@@ -248,3 +248,17 @@ def test_recheck_before_queued_job_transmits(qa):
         qa.release.set()
     assert previous.result(3)
     assert qa.wait(jid)["status"] == "failed" and not qa.calls and not ref._files
+
+
+def test_legacy_unknown_or_outdated_sources_never_authorize_osm(qa):
+    basic = {"file": "private.geojson", "count": 1}
+    for payload in (
+        basic, {**basic, "origin": "explicit_import"},
+        {**basic, "origin": "unknown", "revision": qa.selection["revision"]},
+        {**basic, "origin": "explicit_import", "revision": "1" * 32},
+    ):
+        qa.db.execute("UPDATE stage_bus SET payload_json=? WHERE stage_code='00' AND key='layer_source_boundary'",
+                      [json.dumps(payload)])
+        result = qa.post(qa.selection, "/osm/preflight")
+        assert result.status_code == 409 and "重新导入" in result.json()["detail"]
+    assert not qa.calls
