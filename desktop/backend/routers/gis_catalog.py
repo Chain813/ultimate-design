@@ -7,9 +7,11 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
 
-from desktop.backend.deps import verify_session_token
+from desktop.backend.deps import format_sse_data, verify_session_token
 from desktop.backend.job_manager import JobContext, get_job_manager
+from desktop.backend.teaching_elevation import download_events
 from src.core.runtime_adapter import clear_all_caches, get_active_project_id
 from src.engines.china_gis_catalog import (
     download_admin_boundary,
@@ -64,6 +66,16 @@ def get_local_downloads(download_root: str | None = Query(default=None)) -> dict
     root = _resolve_root(download_root)
     items = list_local_downloads(download_root=root)
     return {"status": "ok", "count": len(items), "downloads": items}
+
+
+@router.post("/download/teaching-elevation")
+def download_teaching_elevation() -> StreamingResponse:
+    """Stream progress on a worker thread, then one verified archive."""
+    return StreamingResponse(
+        (format_sse_data(event) for event in download_events()),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.post("/download/osm")

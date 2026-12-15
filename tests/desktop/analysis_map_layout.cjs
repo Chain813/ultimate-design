@@ -107,6 +107,12 @@ async function inspect(){
  const sample=Array.from(document.querySelectorAll("summary")).find(el=>el.textContent.includes("长春教学高程"));
  if(!sample||window.qa.opened)throw Error("sample must be available but never automatic");
  sample.click();await sleep(80);
+ const teaching=sample.parentElement;
+ if(!teaching.innerText.includes("仅覆盖长春示范区") ||
+    !teaching.innerText.includes("城市、大致研究范围和需要哪类高程数据") ||
+    !teaching.innerText.includes("已有高程 GeoTIFF，可直接导入"))throw Error("missing local or on-demand guidance");
+ const contact=[...teaching.querySelectorAll("p")].find(el=>el.innerText==="其他地区？按研究范围联系作者");
+ if(!contact || contact.closest("a,button") || contact.parentElement.querySelector("a,button,form"))throw Error("unexpected contact channel");
  const link=sample.parentElement.querySelector("a");
  if(!link.textContent.includes("370 KiB")||!sample.parentElement.textContent.includes("45948080b75c129fcc5a082cd09fed92f491ca3c8c2d88646bcea751ce0c1b2f"))throw Error("unverified sample");
  link.click();await sleep(50);
