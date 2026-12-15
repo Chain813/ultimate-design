@@ -4,7 +4,7 @@ import { streamSSE } from "../../services/apiClient";
 // Only verified assets belong here. This is a regional sample, not national coverage.
 export const teachingDem = {
   label: "长春教学高程",
-  product: "Copernicus GLO-30 地表模型",
+  product: "Copernicus GLO-30 地表高程 DSM（325×289，93,925 像元）",
   bytes: 378897,
   sha256: "45948080b75c129fcc5a082cd09fed92f491ca3c8c2d88646bcea751ce0c1b2f",
   url: "https://github.com/Chain813/ultimate-design-gis-data/releases/download/edu-dem-changchun-v1/UltimateDESIGN-Changchun-Teaching-Elevation-v1.zip",
@@ -84,7 +84,7 @@ export function TeachingElevation() {
     <details className="min-w-0 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-700">
       <summary className="cursor-pointer font-medium text-[#0066cc]">{teachingDem.label}样例</summary>
       <div className="mt-1 max-w-xs space-y-1 leading-5">
-        <p>{teachingDem.product} · 仅覆盖长春示范区。解压后在分析图中选择「高程晕渲」，打开 .tif 文件。</p>
+        <p>{teachingDem.product} · 仅覆盖长春示范区，用于地形/山体阴影教学（非原始卫星 RGB 影像或真实建筑高度）。解压后在分析图中选择「高程晕渲」，打开 .tif 文件。</p>
         <button type="button" onClick={download} disabled={busy}
           className="rounded-lg bg-[#0066cc] px-3 py-1.5 font-semibold text-white disabled:opacity-60">
           {busy ? "正在下载…" : "下载并校验 ZIP"}

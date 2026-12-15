@@ -108,7 +108,9 @@ async function inspect(){
  if(!sample||window.qa.opened)throw Error("sample must be available but never automatic");
  sample.click();await sleep(80);
  const teaching=sample.parentElement;
- if(!teaching.innerText.includes("仅覆盖长春示范区") ||
+ if(!teaching.innerText.includes("Copernicus GLO-30 地表高程 DSM（325×289，93,925 像元）") ||
+    !teaching.innerText.includes("仅覆盖长春示范区") ||
+    !teaching.innerText.includes("非原始卫星 RGB 影像或真实建筑高度") ||
     !teaching.innerText.includes("城市、大致研究范围和需要哪类高程数据") ||
     !teaching.innerText.includes("已有高程 GeoTIFF，可直接导入"))throw Error("missing local or on-demand guidance");
  const contact=[...teaching.querySelectorAll("p")].find(el=>el.innerText==="其他地区？按研究范围联系作者");

@@ -833,8 +833,8 @@ def test_udes05_compliant_206_exact_byte_accounting() -> None:
             self.send_header("Content-Range", f"bytes {s}-{e}/{len(payload)}")
             self.send_header("Content-Length", str(len(chunk)))
             self.end_headers()
-            self.wfile.write(chunk)
             sent_bytes["total"] += len(chunk)
+            self.wfile.write(chunk)
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _CompliantHandler)
     url = f"http://127.0.0.1:{srv.server_address[1]}/tile.parquet"
