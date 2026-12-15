@@ -87,6 +87,14 @@ interface Props {
   depthPreviewUrl: string;
   depthPreviewLoading: boolean;
   depthPreviewBldgCount: number | null;
+  depthPreviewVisibleCount?: number | null;
+  depthPreviewIntersectingCount?: number | null;
+  depthPreviewCentroidInsideCount?: number | null;
+  depthPreviewSelectionOutlineNorm?: Array<Array<[number, number]>>;
+  depthPreviewWidth?: number | null;
+  depthPreviewHeight?: number | null;
+  showRedlineOverlay?: boolean;
+  onToggleRedlineOverlay?: (show: boolean) => void;
   depthPreviewError: string | null;
   activeBaseScopeLabel: string;
   onApplyToGeneration: () => void;
@@ -118,11 +126,42 @@ export function WhiteModelPickerModal({
   depthPreviewUrl,
   depthPreviewLoading,
   depthPreviewBldgCount,
+  depthPreviewVisibleCount,
+  depthPreviewIntersectingCount,
+  depthPreviewCentroidInsideCount,
+  depthPreviewSelectionOutlineNorm,
+  depthPreviewWidth,
+  depthPreviewHeight,
+  showRedlineOverlay = true,
+  onToggleRedlineOverlay,
   depthPreviewError,
   activeBaseScopeLabel,
   layers,
   onApplyToGeneration,
 }: Props) {
+  const [localRedlineOverlay, setLocalRedlineOverlay] = useState(true);
+  const redlineVisible = onToggleRedlineOverlay ? showRedlineOverlay : localRedlineOverlay;
+  const setRedlineVisible = (next: boolean) => {
+    if (onToggleRedlineOverlay) onToggleRedlineOverlay(next);
+    else setLocalRedlineOverlay(next);
+  };
+  const effectiveVisibleCount = depthPreviewVisibleCount ?? depthPreviewBldgCount;
+  const selectedPlotOption = useMemo(() => {
+    if (baseScopeMode !== "plot" || !planContext?.plots?.length) return null;
+    return (
+      planContext.plots.find((p) =>
+        selectedBasePlotId ? p.plotId === selectedBasePlotId : p.name === selectedBasePlotName
+      ) ?? null
+    );
+  }, [baseScopeMode, planContext?.plots, selectedBasePlotId, selectedBasePlotName]);
+  const parcelCentroidCount =
+    depthPreviewCentroidInsideCount ?? selectedPlotOption?.centroidInsideCount ?? selectedPlotOption?.bldgCount ?? null;
+  const parcelIntersectingCount =
+    depthPreviewIntersectingCount ?? selectedPlotOption?.intersectingCount ?? selectedPlotOption?.bldgCount ?? null;
+  const previewAspectRatio =
+    depthPreviewWidth && depthPreviewHeight && depthPreviewWidth > 0 && depthPreviewHeight > 0
+      ? `${depthPreviewWidth} / ${depthPreviewHeight}`
+      : undefined;
   const panelRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [hoveredPlotId, setHoveredPlotId] = useState<string | null>(null);
@@ -429,7 +468,9 @@ export function WhiteModelPickerModal({
                                 fontWeight={600}
                                 fill={isSelected ? "#0071E3" : "#1D1D1F"}
                               >
-                                {plot.name} ({plot.bldgCount}栋)
+                                {plot.name} ({plot.intersectingCount != null && plot.intersectingCount !== plot.bldgCount
+                                  ? `质心${plot.bldgCount}/相交${plot.intersectingCount}栋`
+                                  : `${plot.bldgCount}栋`})
                               </text>
                             </g>
                           )}
@@ -473,6 +514,14 @@ export function WhiteModelPickerModal({
                 <span className="inline-block size-2 rounded-full bg-[#0071E3]" />
                 <span>当前选区：{activeBaseScopeLabel}</span>
               </div>
+              {activeDragNormRect && activeDragNormRect.w > 0.008 && activeDragNormRect.h > 0.008 && (
+                <div
+                  data-testid="plan-drag-hint"
+                  className="pointer-events-none absolute right-2.5 top-2.5 rounded-full bg-[#0071E3]/92 px-2.5 py-1 text-[11px] font-medium text-white shadow-xs backdrop-blur-xs"
+                >
+                  框选范围中 · 松手后更新预览
+                </div>
+              )}
             </div>
 
             {/* Quick Plot Chips */}
@@ -498,7 +547,9 @@ export function WhiteModelPickerModal({
                     >
                       <span>{plot.name}</span>
                       <span className="text-[10.5px] opacity-70 ud-tabular">
-                        {plot.bldgCount}栋
+                        {plot.intersectingCount != null && plot.intersectingCount !== plot.bldgCount
+                          ? `${plot.bldgCount}/${plot.intersectingCount}栋`
+                          : `${plot.bldgCount}栋`}
                       </span>
                     </button>
                   );
@@ -510,59 +561,127 @@ export function WhiteModelPickerModal({
           {/* Right: Live Selected Region White-Model Preview & Controls */}
           <div className="flex min-w-0 flex-col rounded-[14px] border border-[var(--sep-hairline)] bg-[var(--surface-canvas)] p-3.5">
             <div className="space-y-3">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
                 <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--label-primary)]">
                   <Box size={14} className="text-[var(--accent)]" />
                   <span>实时生图底图预览</span>
                 </div>
-                {depthPreviewBldgCount !== null && (
-                  <span className="apple-badge-neutral ud-tabular">
-                    含 {depthPreviewBldgCount} 栋建筑
-                  </span>
-                )}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {parcelCentroidCount !== null && parcelIntersectingCount !== null && (
+                    <span
+                      data-testid="parcel-bldg-count"
+                      className="apple-badge-neutral ud-tabular"
+                      title="按真实选区多边形统计：质心在内（归属）/ 与边界相交（不随视角变化）"
+                    >
+                      选区 质心 {parcelCentroidCount} / 相交 {parcelIntersectingCount} 栋
+                    </span>
+                  )}
+                  {effectiveVisibleCount !== null && (
+                    <span
+                      data-testid="viewport-visible-count"
+                      className="apple-badge-neutral ud-tabular"
+                      title="当前相机取景框内可见建筑栋数（含周边语境）"
+                    >
+                      视口可见 {effectiveVisibleCount} 栋
+                    </span>
+                  )}
+                </div>
               </div>
 
               <div
-                className={`${FRAME_SIZE} relative overflow-hidden rounded-[12px] border border-[var(--sep-hairline)] ${
+                className={`${FRAME_SIZE} relative flex items-center justify-center overflow-hidden rounded-[12px] border border-[var(--sep-hairline)] ${
                   controlMode === "canny" ? "bg-[#141820]" : "bg-[#ECEFF4]"
                 }`}
               >
                 {depthPreviewUrl ? (
-                  <img
-                    src={depthPreviewUrl}
-                    alt="选中区域建筑白模预览"
-                    onError={layers.rejectImage}
-                    draggable={false}
-                    title={controlMode === "plan_white" ? undefined : "按住拖动可自由旋转视角"}
-                    onPointerDown={(e) => {
-                      if (e.button !== 0 || controlMode === "plan_white") return;
-                      e.currentTarget.setPointerCapture(e.pointerId);
-                      const cur = parseViewAngles(viewPreset);
-                      orbitRef.current = { x: e.clientX, y: e.clientY, az: cur.az, pitch: cur.pitch };
-                    }}
-                    onPointerMove={(e) => {
-                      const o = orbitRef.current;
-                      if (!o) return;
-                      setLiveView({
-                        az: o.az + (e.clientX - o.x) * 0.6,
-                        pitch: Math.max(15, Math.min(85, o.pitch + (e.clientY - o.y) * 0.3)),
-                      });
-                    }}
-                    onPointerUp={(e) => {
-                      const o = orbitRef.current;
-                      orbitRef.current = null;
-                      if (o) commitView({ az: o.az + (e.clientX - o.x) * 0.6, pitch: o.pitch + (e.clientY - o.y) * 0.3 });
-                    }}
-                    onPointerCancel={() => {
-                      orbitRef.current = null;
-                      setLiveView(null);
-                    }}
-                    style={{ touchAction: "none" }}
-                    className={`size-full object-contain ${controlMode === "plan_white" ? "" : "cursor-grab active:cursor-grabbing"} ${liveView ? "opacity-80" : ""}`}
-                  />
+                  <div
+                    className="relative flex max-h-full max-w-full items-center justify-center"
+                    style={previewAspectRatio ? { aspectRatio: previewAspectRatio, width: "100%", height: "100%" } : { width: "100%", height: "100%" }}
+                  >
+                    <img
+                      src={depthPreviewUrl}
+                      alt="选中区域建筑白模预览"
+                      onError={layers.rejectImage}
+                      draggable={false}
+                      title={controlMode === "plan_white" ? undefined : "按住拖动调整视角（松手后更新）"}
+                      onPointerDown={(e) => {
+                        if (e.button !== 0 || controlMode === "plan_white") return;
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                        const cur = parseViewAngles(viewPreset);
+                        orbitRef.current = { x: e.clientX, y: e.clientY, az: cur.az, pitch: cur.pitch };
+                      }}
+                      onPointerMove={(e) => {
+                        const o = orbitRef.current;
+                        if (!o) return;
+                        setLiveView({
+                          az: o.az + (e.clientX - o.x) * 0.6,
+                          pitch: Math.max(15, Math.min(85, o.pitch + (e.clientY - o.y) * 0.3)),
+                        });
+                      }}
+                      onPointerUp={(e) => {
+                        const o = orbitRef.current;
+                        orbitRef.current = null;
+                        if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                          e.currentTarget.releasePointerCapture(e.pointerId);
+                        }
+                        if (o) commitView({ az: o.az + (e.clientX - o.x) * 0.6, pitch: o.pitch + (e.clientY - o.y) * 0.3 });
+                      }}
+                      onPointerCancel={(e) => {
+                        orbitRef.current = null;
+                        if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                          e.currentTarget.releasePointerCapture(e.pointerId);
+                        }
+                        setLiveView(null);
+                      }}
+                      style={{ touchAction: "none" }}
+                      className={`size-full object-contain ${controlMode === "plan_white" ? "" : "cursor-grab active:cursor-grabbing"} ${liveView ? "opacity-80" : ""}`}
+                    />
+                    {redlineVisible &&
+                      Array.isArray(depthPreviewSelectionOutlineNorm) &&
+                      depthPreviewSelectionOutlineNorm.length > 0 && (
+                        <svg
+                          data-testid="preview-redline-overlay"
+                          viewBox={`0 0 ${SVG_W} ${SVG_H}`}
+                          preserveAspectRatio="none"
+                          className="pointer-events-none absolute inset-0 size-full"
+                        >
+                          {depthPreviewSelectionOutlineNorm.map((ring, idx) => {
+                            const pts = ring
+                              .map(([nx, ny]) => `${(nx * SVG_W).toFixed(1)},${(ny * SVG_H).toFixed(1)}`)
+                              .join(" ");
+                            return (
+                              <g key={idx}>
+                                <polygon
+                                  points={pts}
+                                  fill="none"
+                                  stroke={controlMode === "canny" ? "rgba(18,22,30,0.8)" : "rgba(255,255,255,0.85)"}
+                                  strokeWidth={4.5}
+                                  strokeDasharray="10 6"
+                                />
+                                <polygon
+                                  points={pts}
+                                  fill="none"
+                                  stroke={controlMode === "canny" ? "#F87171" : "#DC2626"}
+                                  strokeWidth={2.5}
+                                  strokeDasharray="10 6"
+                                />
+                              </g>
+                            );
+                          })}
+                        </svg>
+                      )}
+                  </div>
                 ) : (
                   <div className="flex size-full items-center justify-center px-4 text-center text-[12px] text-[var(--label-secondary)]">
                     {depthPreviewError || "正在生成所选区域的建筑白模…"}
+                  </div>
+                )}
+                {liveView && (
+                  <div
+                    data-testid="orbit-drag-hint"
+                    className="pointer-events-none absolute bottom-2.5 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full bg-black/75 px-3 py-1 text-[11px] font-medium text-white shadow-xs backdrop-blur-xs ud-tabular"
+                  >
+                    方位 {Math.round(shownView.az)}° · 俯仰 {Math.round(shownView.pitch)}° · 松手后更新
                   </div>
                 )}
                 {depthPreviewLoading && (
@@ -611,6 +730,16 @@ export function WhiteModelPickerModal({
                         </label>
                       );
                     })}
+                    <label className="col-span-2 inline-flex items-center gap-1.5 rounded-md bg-[var(--surface-secondary)] px-2 py-1">
+                      <input
+                        type="checkbox"
+                        className="accent-[#DC2626]"
+                        data-layer="selection_outline"
+                        checked={redlineVisible}
+                        onChange={(e) => setRedlineVisible(e.currentTarget.checked)}
+                      />
+                      选区红线（预览叠加，不裁切周边建筑）
+                    </label>
                   </div>
                 )}
                 <p role="status">{layers.stale ? "选区与预览版本不一致，请重载工程图层。" : !depthPreviewLoading && depthPreviewBldgCount === 0
@@ -659,7 +788,7 @@ export function WhiteModelPickerModal({
                     />
                     <span className="ud-tabular text-right">{Math.round(shownView.pitch)}°</span>
                   </div>
-                  <div className="text-[10.5px] text-[var(--label-tertiary)]">也可在上方预览图上按住鼠标拖动，自由旋转视角</div>
+                  <div className="text-[10.5px] text-[var(--label-tertiary)]">拖动预览图或滑块调整视角（松手后更新预览）</div>
                 </div>
               )}
 

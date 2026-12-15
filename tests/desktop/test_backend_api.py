@@ -525,17 +525,19 @@ def test_06_delivery_stage11_stage12_stage13_and_stage16(client: TestClient, mon
 
     r_dxf = client.post(
         "/api/v1/delivery/stage13/export-dxf",
-        json={"filename": "pytest_statutory_plan_AC1015.dxf", "max_buildings": 250},
+        json={"filename": "pytest_statutory_plan_AC1021.dxf", "max_buildings": 250},
     )
     assert r_dxf.status_code == 200
     dxf_data = r_dxf.json()
     assert dxf_data["status"] == "ok"
-    assert dxf_data["acad_version"] == "AC1015"
-    assert dxf_data["codepage"] == "ANSI_936"
+    assert dxf_data["acad_version"] == "AC1021"
+    assert dxf_data["codepage"] == "UTF-8"
+    assert dxf_data["encoding"] == "utf-8"
     dxf_path = Path(dxf_data["file_path"])
     assert dxf_path.exists()
-    dxf_head = dxf_path.read_text(encoding="utf-8", errors="ignore")[:1000]
-    assert "AC1015" in dxf_head and "ANSI_936" in dxf_head
+    from src.utils.vector_exporter import read_dxf_with_declared_encoding
+    ver, cp, _codec, dxf_text = read_dxf_with_declared_encoding(dxf_path)
+    assert ver == "AC1021" and cp == "UTF-8" and "$ACADVER" in dxf_text[:1000]
 
     from time import monotonic, sleep
     from docx import Document

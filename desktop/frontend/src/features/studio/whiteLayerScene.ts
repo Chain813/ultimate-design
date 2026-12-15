@@ -32,14 +32,14 @@ const digest = (value: unknown) => typeof value === "string" && /^[0-9a-f]{64}$/
 // enabling any switches, and check the exact preview again just before generation.
 export function verifiedScene(
   res: any, requested: WhiteScene, lineArt: boolean, width: number, height: number,
-  expected?: WhiteReceipt,
+  expected?: WhiteReceipt, expectedOutline = false,
 ): WhiteReceipt {
   const scene: WhiteReceipt = res?.scene;
   if (!scene || scene.revision !== requested.revision ||
       scene.include_osm_context !== requested.include_osm_context ||
       !validRevision(scene.data_revision) || !digest(scene.sha256) || !digest(scene.geometry_sha256) ||
       (res.width ?? res.metadata?.width) !== width || (res.height ?? res.metadata?.height) !== height ||
-      (res.draw_selection_outline ?? res.metadata?.draw_selection_outline) !== false ||
+      (res.draw_selection_outline ?? res.metadata?.draw_selection_outline) !== expectedOutline ||
       !Number.isSafeInteger(res.bldg_count) || res.bldg_count < 0 ||
       roles.some(id =>
         scene.overrides?.[id] !== requested.overrides[id] ||

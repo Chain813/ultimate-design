@@ -74,30 +74,32 @@ def test_flatten_geometries_multipolygon_and_multilinestring():
     assert all(t == "line" for t, _ in flat_mls)
 
 
-def test_vector_exporter_ac1015_header_and_tables():
+def test_vector_exporter_ac1021_header_and_tables():
+    from src.utils.vector_exporter import read_dxf_with_declared_encoding
+
     exporter = VectorExporter()
     p = Polygon([(0, 0), (10, 0), (10, 10), (0, 10)])
     l = LineString([(0, 0), (20, 20)])
     pt = Point(5, 5)
 
     gdfs = {
-        "boundary": gpd.GeoDataFrame([{"geometry": p, "name": "规划研究红线"}], crs="EPSG:4326"),
+        "boundary": gpd.GeoDataFrame([{"geometry": p, "name": "规划研究红线·镕基广场·𠀀"}], crs="EPSG:4326"),
         "roads": gpd.GeoDataFrame([{"geometry": l, "name": "人民大街\n主干道\r\n4车道"}], crs="EPSG:4326"),
         "poi": gpd.GeoDataFrame([{"geometry": pt, "name": "地铁站节点"}], crs="EPSG:4326")
     }
 
     with tempfile.TemporaryDirectory() as tmp_dir:
-        dxf_path = os.path.join(tmp_dir, "test_ac1015.dxf")
+        dxf_path = os.path.join(tmp_dir, "test_ac1021.dxf")
         res = exporter.export_to_dxf(gdfs, dxf_path)
         assert os.path.exists(res)
 
-        with open(res, "r", encoding="utf-8") as f:
-            content = f.read()
+        ver, cp, codec, content = read_dxf_with_declared_encoding(res)
 
-        # 1. 验证 AC1015 (AutoCAD 2000) 声明与中文字符集 ANSI_936
-        assert "AC1015" in content
-        assert "$DWGCODEPAGE" in content
-        assert "ANSI_936" in content
+        # 1. 验证默认 AC1021 (AutoCAD 2007+) 声明与 UTF-8 编码一致且完整保留生僻汉字
+        assert ver == "AC1021"
+        assert cp == "UTF-8"
+        assert codec == "utf-8"
+        assert "规划研究红线·镕基广场·𠀀" in content
 
         # 2. 验证国标 5 大图层声明与颜色
         for layer_name in STANDARD_GB_LAYERS.keys():

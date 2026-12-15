@@ -181,8 +181,9 @@ def test_two_city_studio_wizard_end_to_end(
             assert dxf_resp.status_code == 200, dxf_resp.text
             dxf_path = Path(dxf_resp.json()["file_path"])
             assert dxf_path.exists()
-            dxf_text = dxf_path.read_text(encoding="utf-8", errors="ignore")
-            assert "AC1015" in dxf_text
+            from src.utils.vector_exporter import read_dxf_with_declared_encoding
+            ver, cp, _codec, dxf_text = read_dxf_with_declared_encoding(dxf_path)
+            assert ver == "AC1021" and cp == "UTF-8"
             assert f"\n39\n{custom_height}" in dxf_text or "\n39\n" in dxf_text
 
         assert _sha256_file(rag_path) == rag_hash_before

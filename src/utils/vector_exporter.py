@@ -1,7 +1,11 @@
 """
-Vector Exporter for UltimateDESIGN (Inspired by ezdxf & AutoCAD 2000 AC1015 standard).
+Vector Exporter for UltimateDESIGN (AutoCAD R2007+ AC1021 UTF-8 default, optional legacy AC1015 / ANSI_936 GBK).
 Exports GeoDataFrames to AutoCAD DXF format (.dxf) with:
-- Standard AutoCAD 2000 (AC1015) header with ANSI_936 code page (anti-mojibake)
+- Unified DXF version, $DWGCODEPAGE, and byte encoding:
+    * AC1021 (AutoCAD 2007+, default): $DWGCODEPAGE=UTF-8, strictly UTF-8 encoded (full CJK/Unicode support)
+    * AC1015 (AutoCAD 2000, optional legacy): $DWGCODEPAGE=ANSI_936, strictly GBK encoded with explicit warnings
+      and controlled replacement for any unencodable characters
+- Metric $INSUNITS=6 when exported in 1:1 projected meters
 - National standard GB/T urban planning CAD layer conventions:
     01_BOUNDARY       (规划红线, Red, RGB 255,0,0, ACI 1)
     02_EXISTING_BLDG   (保留建筑, Light Gray, RGB 200,200,200, ACI 8)
@@ -15,8 +19,10 @@ Exports GeoDataFrames to AutoCAD DXF format (.dxf) with:
 
 import logging
 import os
+import re
 import zipfile
-from typing import Any, Dict, List, Optional, Tuple, Union
+from pathlib import Path
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 import geopandas as gpd
 from shapely.geometry import (
@@ -30,6 +36,316 @@ from shapely.geometry import (
 )
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_DXF_VERSION = "AC1021"
+DXF_VERSION_PROFILES: Dict[str, Dict[str, str]] = {
+    "AC1021": {"acad_version": "AC1021", "codepage": "UTF-8", "encoding": "utf-8"},
+    "AC1015": {"acad_version": "AC1015", "codepage": "ANSI_936", "encoding": "gbk"},
+}
+_R2007_PLUS_VERSIONS = {"AC1021", "AC1024", "AC1027", "AC1032"}
+_PRE_R2007_VERSIONS = {"AC1009", "AC1012", "AC1014", "AC1015", "AC1018"}
+_CODEPAGE_TO_PYTHON_CODEC = {
+    "UTF-8": "utf-8",
+    "UTF8": "utf-8",
+    "ANSI_936": "gbk",
+    "GBK": "gbk",
+    "GB2312": "gbk",
+    "ANSI_950": "big5",
+    "ANSI_1252": "cp1252",
+}
+
+
+def resolve_dxf_encoding(acad_version: str, codepage: str) -> str:
+    """Resolve strict Python byte codec from declared ($ACADVER, $DWGCODEPAGE), rejecting mismatches."""
+    ver = (acad_version or "").strip().upper()
+    cp = (codepage or "").strip().upper()
+    if ver in _R2007_PLUS_VERSIONS:
+        if cp in ("UTF-8", "UTF8", ""):
+            return "utf-8"
+        raise ValueError(f"Mismatched R2007+ DXF codepage: version={ver}, codepage={cp}")
+    if ver in _PRE_R2007_VERSIONS:
+        if cp in ("UTF-8", "UTF8"):
+            raise ValueError(f"Pre-R2007 DXF version {ver} cannot declare UTF-8 codepage")
+        codec = _CODEPAGE_TO_PYTHON_CODEC.get(cp)
+        if not codec:
+            raise ValueError(f"Unsupported DXF codepage for {ver}: {cp!r}")
+        return codec
+    raise ValueError(f"Unsupported DXF version: {ver!r}")
+
+
+def read_dxf_with_declared_encoding(path: Union[str, Path]) -> Tuple[str, str, str, str]:
+    """Read a DXF file strictly according to its own declared $ACADVER and $DWGCODEPAGE."""
+    raw_bytes = Path(path).read_bytes()
+    # Parse only the ASCII HEADER section to discover declared version & codepage.
+    header_end = raw_bytes.find(b"\nENDSEC")
+    if header_end < 0:
+        header_end = raw_bytes.find(b"\r\nENDSEC")
+    header_slice = raw_bytes[: header_end + 16] if header_end >= 0 else raw_bytes[:4096]
+    header_lines = header_slice.decode("ascii", errors="ignore").splitlines()
+    version = ""
+    codepage = ""
+    in_header = False
+    cur_var = ""
+    i = 0
+    while i + 1 < len(header_lines):
+        code_str = header_lines[i].strip()
+        val = header_lines[i + 1].strip()
+        i += 2
+        if code_str == "0" and val == "SECTION":
+            continue
+        if code_str == "2" and val == "HEADER":
+            in_header = True
+            continue
+        if in_header and code_str == "0" and val == "ENDSEC":
+            break
+        if in_header:
+            if code_str == "9":
+                cur_var = val
+            elif cur_var == "$ACADVER" and code_str == "1":
+                version = val
+            elif cur_var == "$DWGCODEPAGE" and code_str == "3":
+                codepage = val
+    codec = resolve_dxf_encoding(version, codepage)
+    decoded = raw_bytes.decode(codec, errors="strict")
+    return version, codepage, codec, decoded
+
+
+def encode_dxf_text_for_codec(text: str, codec: str) -> Tuple[str, int, List[str]]:
+    """Ensure text is strictly encodable under target DXF codec, recording explicit warnings if replaced."""
+    if not text or codec.lower() in ("utf-8", "utf8"):
+        return text, 0, []
+    try:
+        text.encode(codec, errors="strict")
+        return text, 0, []
+    except UnicodeEncodeError:
+        out_chars: List[str] = []
+        replaced_chars: List[str] = []
+        for ch in text:
+            try:
+                ch.encode(codec, errors="strict")
+                out_chars.append(ch)
+            except UnicodeEncodeError:
+                replaced_chars.append(ch)
+                cp_val = ord(ch)
+                if cp_val <= 0xFFFF:
+                    out_chars.append(f"\\U+{cp_val:04X}")
+                else:
+                    out_chars.append("?")
+        sample = "".join(dict.fromkeys(replaced_chars))[:12]
+        warning = (
+            f"DXF 编码 {codec.upper()} 无法直接表示 {len(replaced_chars)} 个字符（如「{sample}」），"
+            "已按受控规则替换为 AutoCAD 转义或 '?'；如需完整保留生僻汉字请使用默认 AC1021 (UTF-8)。"
+        )
+        return "".join(out_chars), len(replaced_chars), [warning]
+
+
+# Planning land-use classification for 05_GREEN_SPACE (GB 50137 / 国土空间规划用地分类)
+_GREEN_CODE_RE = re.compile(r"^(?:G|G[123]\d?|EG|14|140[123])$")
+_NON_GREEN_CODE_RE = re.compile(
+    r"^(?:[RBCMWSUAH]\d?[A-Z0-9]*|R\d+/B\d+|B\d+/R\d+|C\d+/R\d+|0[1-9]\d*|1[0-3]\d*|1[5-9]\d*|2[0-9]\d*)$"
+)
+_GREEN_ZH_EXACT_OR_TERMS = (
+    "公园绿地",
+    "防护绿地",
+    "附属绿地",
+    "区域绿地",
+    "公共绿地",
+    "街头绿地",
+    "带状绿地",
+    "滨水绿地",
+    "生态绿地",
+    "广场用地",
+    "绿地与广场用地",
+    "城市公园",
+    "社区公园",
+    "口袋公园",
+    "湿地公园",
+    "森林公园",
+    "滨河公园",
+    "郊野公园",
+    "绿地",
+    "绿道",
+    "绿廊",
+    "绿带",
+    "林地",
+    "草地",
+    "公园",
+)
+_NON_GREEN_ZH_TERMS = (
+    "产业园",
+    "工业园",
+    "物流园",
+    "科技园",
+    "文创园",
+    "软件园",
+    "创业园",
+    "校园",
+    "幼儿园",
+    "陵园",
+    "墓园",
+    "停车场",
+    "停车楼",
+    "汽车公园",
+    "主题乐园",
+    "游乐园",
+    "居住",
+    "住宅",
+    "商业",
+    "商务",
+    "办公",
+    "商住",
+    "工业",
+    "仓储",
+    "物流",
+    "交通",
+    "道路",
+    "停车",
+    "医疗",
+    "教育",
+    "学校",
+    "行政",
+    "市政",
+    "公用设施",
+    "建筑",
+)
+_NON_GREEN_EN_TOKENS = {
+    "building", "buildings", "bldg", "parking", "carpark", "car_park", "garage",
+    "shopping", "mall", "retail", "commercial", "office", "business",
+    "housing", "residential", "apartment", "apartments", "house", "houses",
+    "industrial", "factory", "warehouse", "logistics", "mixed", "mixed_use",
+    "road", "roads", "street", "highway", "railway", "transit", "utility",
+    "school", "campus", "kindergarten", "hospital", "civic", "institutional",
+    "industrial_park", "science_park", "tech_park", "business_park", "logistics_park",
+    "office_park", "theme_park", "amusement_park", "trailer_park", "rv_park", "car_park",
+}
+_GREEN_EN_PHRASES = {
+    "park", "parks", "green", "greens", "green_space", "greenspace", "greenbelt",
+    "green_belt", "greenway", "public_green", "pocket_park", "urban_park",
+    "city_park", "community_park", "wetland_park", "forest_park",
+    "forest", "wood", "woods", "woodland", "grass", "grassland", "meadow",
+    "lawn", "garden", "botanical_garden", "plaza", "public_plaza", "square",
+    "open_space", "recreation_ground", "wetland", "nature_reserve", "orchard",
+}
+_LANDUSE_TYPE_CANDIDATE_COLUMNS = (
+    "lu_type", "landuse_code", "landuse", "type", "fclass", "code", "class", "use_type", "用地性质", "用地代码",
+)
+
+
+def classify_landuse_green_space(raw_value: Any) -> Literal["green", "non_green", "unknown"]:
+    """Classify a land-use attribute into 'green', 'non_green', or 'unknown' without unconstrained substrings."""
+    if raw_value is None:
+        return "unknown"
+    text = str(raw_value).strip()
+    if not text or text.lower() in ("nan", "none", "null", "n/a", "-", "unknown", "未知"):
+        return "unknown"
+
+    # Normalize separators for exact phrase / token matching
+    lower_phrase = re.sub(r"[\s\-]+", "_", text.lower()).strip("_")
+    upper_compact = re.sub(r"\s+", "", text.upper())
+
+    # 1. Explicit non-green Chinese compound exclusions first (e.g. 产业园/工业园/停车场/商住)
+    if any(term in text for term in _NON_GREEN_ZH_TERMS):
+        return "non_green"
+
+    # 2. Explicit non-green English exact phrases/words (e.g. building, parking, shopping, housing, industrial_park)
+    if lower_phrase in _NON_GREEN_EN_TOKENS:
+        return "non_green"
+
+    # 3. Exact green English phrases
+    if lower_phrase in _GREEN_EN_PHRASES:
+        return "green"
+
+    # 4. Exact planning codes (split on common compound delimiters)
+    code_tokens = [tok for tok in re.split(r"[\s,;/|+()（）【】]+", upper_compact) if tok]
+    if code_tokens:
+        if all(_GREEN_CODE_RE.fullmatch(tok) for tok in code_tokens):
+            return "green"
+        if any(_NON_GREEN_CODE_RE.fullmatch(tok) for tok in code_tokens):
+            return "non_green"
+
+    # 5. Explicit Chinese planning green-space terms
+    if any(term in text for term in _GREEN_ZH_EXACT_OR_TERMS):
+        return "green"
+
+    # 6. Whole-word English token check (never raw substring like 'g' in 'building' or 'park' in 'parking')
+    words = re.findall(r"[a-z]+", text.lower())
+    if words:
+        if any(w in _NON_GREEN_EN_TOKENS for w in words):
+            return "non_green"
+        if lower_phrase in _GREEN_EN_PHRASES or (len(words) == 1 and words[0] in _GREEN_EN_PHRASES):
+            return "green"
+        # Multi-word English descriptions where every non-stop word is a green term (e.g. "public park", "urban green space")
+        if any(w in {"park", "green", "greenspace", "forest", "garden", "meadow", "grass", "wetland", "plaza"} for w in words):
+            if not any(w in {"industrial", "science", "tech", "business", "logistics", "office", "theme", "amusement", "car", "trailer", "rv"} for w in words):
+                return "green"
+
+    return "unknown"
+
+
+def filter_green_space_gdf(
+    lu_gdf: Optional[gpd.GeoDataFrame],
+) -> Tuple[Optional[gpd.GeoDataFrame], Dict[str, Any]]:
+    """Filter landuse GeoDataFrame to planning green space and return transparent classification stats."""
+    if lu_gdf is None or lu_gdf.empty:
+        return None, {
+            "total_landuse_count": 0,
+            "green_matched_count": 0,
+            "non_green_count": 0,
+            "unknown_count": 0,
+            "unknown_values": [],
+            "type_column": None,
+        }
+
+    col_lookup = {str(col).lower(): col for col in lu_gdf.columns}
+    col_t = None
+    for cand in _LANDUSE_TYPE_CANDIDATE_COLUMNS:
+        if cand in col_lookup:
+            col_t = col_lookup[cand]
+            break
+
+    total_n = int(len(lu_gdf))
+    if col_t is None:
+        return None, {
+            "total_landuse_count": total_n,
+            "green_matched_count": 0,
+            "non_green_count": 0,
+            "unknown_count": total_n,
+            "unknown_values": ["<missing_landuse_type_column>"],
+            "type_column": None,
+        }
+
+    green_mask: List[bool] = []
+    non_green_count = 0
+    unknown_count = 0
+    unknown_values: List[str] = []
+    seen_unknown: set = set()
+
+    for raw_val in lu_gdf[col_t].tolist():
+        cls = classify_landuse_green_space(raw_val)
+        if cls == "green":
+            green_mask.append(True)
+        else:
+            green_mask.append(False)
+            if cls == "non_green":
+                non_green_count += 1
+            else:
+                unknown_count += 1
+                label = "" if raw_val is None else str(raw_val).strip()
+                norm_label = label or "<empty>"
+                if norm_label not in seen_unknown and len(unknown_values) < 50:
+                    seen_unknown.add(norm_label)
+                    unknown_values.append(norm_label)
+
+    gdf_green = lu_gdf.loc[green_mask]
+    matched_n = int(len(gdf_green))
+    return (gdf_green if matched_n > 0 else None), {
+        "total_landuse_count": total_n,
+        "green_matched_count": matched_n,
+        "non_green_count": non_green_count,
+        "unknown_count": unknown_count,
+        "unknown_values": unknown_values,
+        "type_column": str(col_t),
+    }
 
 # Standard National Urban Planning CAD Layers (GB/T 城乡规划制图标准规范图层)
 STANDARD_GB_LAYERS: Dict[str, Dict[str, Any]] = {
@@ -194,20 +510,35 @@ def project_gdf_to_metric(gdf: gpd.GeoDataFrame, target_crs: Optional[str] = Non
 
 
 class VectorExporter:
-    """Utility class to convert spatial GeoDataFrames into AutoCAD 2000 (AC1015) DXF files and Shapefile bundles."""
+    """Utility class to convert spatial GeoDataFrames into compliant AutoCAD DXF files and Shapefile bundles."""
+
+    def __init__(self) -> None:
+        self.last_export_report: Dict[str, Any] = {}
 
     def export_to_dxf(
         self,
         gdfs: Dict[str, gpd.GeoDataFrame],
         output_dxf_path: str,
         to_metric: bool = False,
-        target_crs: Optional[str] = None
+        target_crs: Optional[str] = None,
+        dxf_version: str = DEFAULT_DXF_VERSION,
     ) -> str:
         """
-        Exports GeoDataFrames to a standard AutoCAD 2000 (AC1015) ASCII DXF file
-        with TABLES section, 24-bit TrueColor 420 codes, sanitized TEXT labels,
-        modern LWPOLYLINE entities, and recursive MultiPolygon/MultiLineString geometry decomposition.
+        Exports GeoDataFrames to a compliant ASCII DXF file with unified version, $DWGCODEPAGE,
+        and byte encoding (AC1021 / UTF-8 by default, or legacy AC1015 / ANSI_936 strictly GBK-encoded),
+        TABLES section, 24-bit TrueColor 420 codes, sanitized TEXT labels, modern LWPOLYLINE entities,
+        and recursive MultiPolygon/MultiLineString geometry decomposition.
         """
+        ver_key = (dxf_version or DEFAULT_DXF_VERSION).strip().upper()
+        if ver_key not in DXF_VERSION_PROFILES:
+            raise ValueError(
+                f"Unsupported dxf_version={dxf_version!r}; choose one of {sorted(DXF_VERSION_PROFILES)}"
+            )
+        profile = DXF_VERSION_PROFILES[ver_key]
+        acad_version = profile["acad_version"]
+        codepage = profile["codepage"]
+        file_encoding = profile["encoding"]
+
         os.makedirs(os.path.dirname(os.path.abspath(output_dxf_path)), exist_ok=True)
 
         if to_metric:
@@ -218,26 +549,47 @@ class VectorExporter:
         else:
             processed_gdfs = gdfs
 
-        # Determine appropriate text height
-        is_metric_scale = False
-        for gdf in processed_gdfs.values():
-            if gdf is not None and not gdf.empty:
-                b = gdf.total_bounds
-                if len(b) == 4 and (b[2] - b[0] > 10.0 or b[3] - b[1] > 10.0):
-                    is_metric_scale = True
-                    break
+        # Determine appropriate text height & metric flag
+        is_metric_scale = bool(to_metric)
+        if not is_metric_scale:
+            for gdf in processed_gdfs.values():
+                if gdf is not None and not gdf.empty:
+                    b = gdf.total_bounds
+                    if len(b) == 4 and (b[2] - b[0] > 10.0 or b[3] - b[1] > 10.0):
+                        is_metric_scale = True
+                        break
         default_text_height = 3.0 if is_metric_scale else 0.0005
 
+        encoding_warnings: List[str] = []
+        seen_warnings: set = set()
+        replaced_char_count = 0
+        exported_feature_counts: Dict[str, int] = {}
+
+        def _prepare_text(raw_text: str) -> str:
+            nonlocal replaced_char_count
+            cleaned = clean_dxf_string(raw_text)
+            if not cleaned:
+                return ""
+            safe_text, rep_cnt, warns = encode_dxf_text_for_codec(cleaned, file_encoding)
+            if rep_cnt:
+                replaced_char_count += rep_cnt
+                for w in warns:
+                    if w not in seen_warnings:
+                        seen_warnings.add(w)
+                        encoding_warnings.append(w)
+            return safe_text
+
         dxf_lines: List[str] = []
-        dxf_lines.extend(self._dxf_header())
+        dxf_lines.extend(self._dxf_header(acad_version=acad_version, codepage=codepage, is_metric=is_metric_scale))
         dxf_lines.extend(self._dxf_tables(processed_gdfs))
         dxf_lines.extend(self._dxf_entities_start())
 
         for layer_key, gdf in processed_gdfs.items():
-            if gdf.empty:
+            if gdf is None or gdf.empty:
                 continue
 
             cad_layer = normalize_layer_name(layer_key)
+            layer_feat_cnt = 0
 
             for _idx, row in gdf.iterrows():
                 geom = row.geometry
@@ -265,6 +617,8 @@ class VectorExporter:
 
                 # Recursively flatten all geometries (MultiPolygon, MultiLineString, etc.)
                 atomic_geoms = flatten_geometries(geom)
+                if atomic_geoms:
+                    layer_feat_cnt += 1
 
                 for gtype, gpart in atomic_geoms:
                     if gtype == "polygon":
@@ -279,37 +633,68 @@ class VectorExporter:
 
                         # TEXT label
                         centroid = gpart.centroid
-                        label = str(row.get("name") or row.get("Floor") or "")
-                        if label and label != "nan":
-                            if "Floor" in row and not str(row["Floor"]).endswith("F"):
+                        raw_name = row.get("name")
+                        raw_floor = row.get("Floor") if "Floor" in row else row.get("floor")
+                        label = ""
+                        if raw_name is not None and str(raw_name).strip() and str(raw_name).strip().lower() != "nan":
+                            label = str(raw_name).strip()
+                        elif raw_floor is not None and str(raw_floor).strip() and str(raw_floor).strip().lower() != "nan":
+                            label = str(raw_floor).strip()
+                        if label:
+                            if "Floor" in row and row["Floor"] is not None and str(row["Floor"]).strip().lower() != "nan" and not str(row["Floor"]).endswith("F"):
                                 label += f" ({row['Floor']}F)"
                             elif extrude_h is not None and row.get("planned_far") is not None:
                                 label += f" H={extrude_h:.1f}m FAR={float(row['planned_far']):.2f}"
-                            dxf_lines.extend(self._text_to_dxf(centroid.x, centroid.y, label, cad_layer, default_text_height))
+                            safe_label = _prepare_text(label)
+                            if safe_label:
+                                dxf_lines.extend(self._text_to_dxf(centroid.x, centroid.y, safe_label, cad_layer, default_text_height))
 
                     elif gtype == "line":
                         coords = list(gpart.coords)
                         dxf_lines.extend(self._line_to_dxf_polyline(coords, cad_layer, tc))
 
-                        label = str(row.get("name") or "")
-                        if label and label != "nan":
-                            mid_idx = len(coords) // 2
-                            mx, my = coords[mid_idx]
-                            dxf_lines.extend(self._text_to_dxf(mx, my, label, cad_layer, default_text_height))
+                        raw_name = row.get("name")
+                        if raw_name is not None and str(raw_name).strip() and str(raw_name).strip().lower() != "nan":
+                            safe_label = _prepare_text(str(raw_name))
+                            if safe_label:
+                                mid_idx = len(coords) // 2
+                                mx, my = coords[mid_idx]
+                                dxf_lines.extend(self._text_to_dxf(mx, my, safe_label, cad_layer, default_text_height))
 
                     elif gtype == "point":
                         dxf_lines.extend(self._point_to_dxf(gpart.x, gpart.y, cad_layer, tc))
-                        label = str(row.get("name") or "")
-                        if label and label != "nan":
-                            delta = 1.0 if is_metric_scale else 0.0001
-                            dxf_lines.extend(self._text_to_dxf(gpart.x + delta, gpart.y + delta, label, cad_layer, default_text_height))
+                        raw_name = row.get("name")
+                        if raw_name is not None and str(raw_name).strip() and str(raw_name).strip().lower() != "nan":
+                            safe_label = _prepare_text(str(raw_name))
+                            if safe_label:
+                                delta = 1.0 if is_metric_scale else 0.0001
+                                dxf_lines.extend(self._text_to_dxf(gpart.x + delta, gpart.y + delta, safe_label, cad_layer, default_text_height))
+
+            exported_feature_counts[cad_layer] = exported_feature_counts.get(cad_layer, 0) + layer_feat_cnt
 
         dxf_lines.extend(self._dxf_entities_end())
 
-        with open(output_dxf_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(dxf_lines))
+        # Encode strictly with the codec matching the declared $ACADVER / $DWGCODEPAGE (never mismatch!)
+        payload_bytes = ("\n".join(dxf_lines) + "\n").encode(file_encoding, errors="strict")
+        with open(output_dxf_path, "wb") as f:
+            f.write(payload_bytes)
 
-        logger.info(f"Successfully generated AC1015 DXF file: {output_dxf_path}")
+        self.last_export_report = {
+            "acad_version": acad_version,
+            "codepage": codepage,
+            "encoding": file_encoding,
+            "is_metric_scale": is_metric_scale,
+            "replaced_char_count": replaced_char_count,
+            "encoding_warnings": encoding_warnings,
+            "exported_feature_counts": exported_feature_counts,
+        }
+        if encoding_warnings:
+            for warn in encoding_warnings:
+                logger.warning(warn)
+        logger.info(
+            "Successfully generated %s (%s / %s) DXF file: %s",
+            acad_version, codepage, file_encoding, output_dxf_path,
+        )
         return output_dxf_path
 
     def export_bundle(
@@ -337,15 +722,22 @@ class VectorExporter:
 
         return output_zip_path
 
-    def _dxf_header(self) -> List[str]:
-        """AutoCAD 2000 (AC1015) header with ANSI_936 codepage to guarantee Chinese characters rendering without mojibake."""
+    def _dxf_header(
+        self,
+        acad_version: str = DEFAULT_DXF_VERSION,
+        codepage: str = "UTF-8",
+        is_metric: bool = True,
+    ) -> List[str]:
+        """DXF HEADER declaring consistent $ACADVER, $DWGCODEPAGE, and $INSUNITS (6 = Meters)."""
         return [
             "0", "SECTION",
             "2", "HEADER",
             "9", "$ACADVER",
-            "1", "AC1015",
+            "1", acad_version,
             "9", "$DWGCODEPAGE",
-            "3", "ANSI_936",
+            "3", codepage,
+            "9", "$INSUNITS",
+            "70", "6" if is_metric else "0",
             "0", "ENDSEC",
         ]
 
@@ -484,9 +876,10 @@ def export_dxf_from_gdf(
     layer_name: str = "01_BOUNDARY",
     to_metric: bool = True,
     target_crs: Optional[str] = None,
+    dxf_version: str = DEFAULT_DXF_VERSION,
 ) -> str:
     """
-    Exports a single GeoDataFrame to AutoCAD 2000 AC1015 DXF.
+    Exports a single GeoDataFrame to AutoCAD DXF (AC1021 UTF-8 by default; AC1015 GBK optional).
     Auto-projects to metric coordinate system (UTM or CGCS2000) by default to prevent micro-scale distortion in CAD.
     """
     exporter = VectorExporter()
@@ -496,6 +889,7 @@ def export_dxf_from_gdf(
         output_dxf_path,
         to_metric=to_metric,
         target_crs=target_crs,
+        dxf_version=dxf_version,
     )
 
 
@@ -504,26 +898,34 @@ def export_multi_layer_dxf(
     output_dxf_path: str,
     to_metric: bool = True,
     target_crs: Optional[str] = None,
+    dxf_version: str = DEFAULT_DXF_VERSION,
+    report_out: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
-    Exports multiple GeoDataFrames to a layered AutoCAD 2000 AC1015 DXF.
+    Exports multiple GeoDataFrames to a layered AutoCAD DXF (AC1021 UTF-8 by default; AC1015 GBK optional).
     Auto-projects to metric coordinate system (UTM or CGCS2000) by default.
     """
     exporter = VectorExporter()
-    return exporter.export_to_dxf(
+    out_path = exporter.export_to_dxf(
         gdfs,
         output_dxf_path,
         to_metric=to_metric,
         target_crs=target_crs,
+        dxf_version=dxf_version,
     )
+    if report_out is not None:
+        report_out.clear()
+        report_out.update(exporter.last_export_report)
+    return out_path
 
 
 def export_universal_dxf(
     gdf_or_gdfs: Union[gpd.GeoDataFrame, Dict[str, gpd.GeoDataFrame]],
     output_path: str,
     target_crs: Optional[str] = None,
+    dxf_version: str = DEFAULT_DXF_VERSION,
 ) -> str:
-    """通用自适应 DXF 导出接口：自动识别坐标并映射至自适应 UTM 投影带，生成标准 AC1015 DXF。"""
+    """通用自适应 DXF 导出接口：自动识别坐标并映射至自适应 UTM 投影带，默认生成 AC1021 (UTF-8) DXF。"""
     exporter = VectorExporter()
     if isinstance(gdf_or_gdfs, gpd.GeoDataFrame):
         gdfs = {"01_BOUNDARY": gdf_or_gdfs}
@@ -534,6 +936,7 @@ def export_universal_dxf(
         output_path,
         to_metric=True,
         target_crs=target_crs,
+        dxf_version=dxf_version,
     )
 
 

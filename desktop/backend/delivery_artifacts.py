@@ -22,57 +22,61 @@ _EXT = {"dxf": ".dxf", "drawing": ".png", "a3": ".png", "report": ".docx", "guid
 
 
 def _dxf_metadata(path: Path) -> dict[str, Any]:
-    """Read the exported group-code stream, not input feature counts (labels/holes/multipart)."""
-    from src.utils.vector_exporter import STANDARD_GB_LAYERS
+    """Read the exported group-code stream strictly under its declared $ACADVER/$DWGCODEPAGE encoding."""
+    from src.utils.vector_exporter import STANDARD_GB_LAYERS, read_dxf_with_declared_encoding
 
+    declared_ver, declared_cp, codec, decoded_text = read_dxf_with_declared_encoding(path)
     counts = dict.fromkeys(STANDARD_GB_LAYERS, 0)
     colors: dict[str, int] = {}
     section = record = layer = header = version = encoding = ""
     finished = thickness = False
-    with path.open(encoding="utf-8") as stream:
-        for raw in stream:
-            code = int(raw)
-            line = stream.readline()
-            if not line or record == "EOF":
-                raise ValueError("Truncated or trailing DXF content")
-            value = line.strip()
-            if code == 0:
-                if section == "ENTITIES" and record != "SECTION" and not layer:
-                    raise ValueError("Entity without a layer")
-                record, layer = value, ""
-                if record == "ENDSEC":
-                    finished |= section == "ENTITIES"
-                    section = ""
-                elif section == "ENTITIES" and record not in {"POINT", "TEXT", "LWPOLYLINE"}:
-                    raise ValueError("Unexpected DXF entity")
-            elif record == "SECTION" and not section and code == 2:
-                section = value
-            elif section == "HEADER":
-                if code == 9:
-                    header = value
-                elif header == "$ACADVER" and code == 1:
-                    version = value
-                elif header == "$DWGCODEPAGE" and code == 3:
-                    encoding = value
-            elif section == "TABLES" and record == "LAYER":
-                if code == 2:
-                    layer = value
-                elif code == 62 and layer in counts:
-                    colors[layer] = int(value)
-            elif section == "ENTITIES":
-                if code == 8:
-                    if layer or value not in counts:
-                        raise ValueError("Unrecognized DXF layer")
-                    layer = value
-                    counts[layer] += 1
-                elif code == 39:
-                    thickness |= float(value) > 0
+    lines = decoded_text.splitlines()
+    if len(lines) % 2 != 0:
+        raise ValueError("Truncated or trailing DXF content")
+    for idx in range(0, len(lines), 2):
+        code = int(lines[idx])
+        value = lines[idx + 1].strip()
+        if record == "EOF":
+            raise ValueError("Truncated or trailing DXF content")
+        if code == 0:
+            if section == "ENTITIES" and record != "SECTION" and not layer:
+                raise ValueError("Entity without a layer")
+            record, layer = value, ""
+            if record == "ENDSEC":
+                finished |= section == "ENTITIES"
+                section = ""
+            elif section == "ENTITIES" and record not in {"POINT", "TEXT", "LWPOLYLINE"}:
+                raise ValueError("Unexpected DXF entity")
+        elif record == "SECTION" and not section and code == 2:
+            section = value
+        elif section == "HEADER":
+            if code == 9:
+                header = value
+            elif header == "$ACADVER" and code == 1:
+                version = value
+            elif header == "$DWGCODEPAGE" and code == 3:
+                encoding = value
+        elif section == "TABLES" and record == "LAYER":
+            if code == 2:
+                layer = value
+            elif code == 62 and layer in counts:
+                colors[layer] = int(value)
+        elif section == "ENTITIES":
+            if code == 8:
+                if layer or value not in counts:
+                    raise ValueError("Unrecognized DXF layer")
+                layer = value
+                counts[layer] += 1
+            elif code == 39:
+                thickness |= float(value) > 0
     if not (finished and record == "EOF" and version and encoding and colors.keys() == counts.keys()):
         raise ValueError("Incomplete DXF")
+    if version != declared_ver or encoding != declared_cp:
+        raise ValueError("Inconsistent DXF header encoding metadata")
     if not any(counts.values()):
         raise HTTPException(422, "输出文件中没有可用图元，未记录 DXF。")
     return {
-        "layers": list(counts), "acad_version": version, "codepage": encoding,
+        "layers": list(counts), "acad_version": version, "codepage": encoding, "encoding": codec,
         "entity_counts": counts, "layer_aci": colors, "extrusion_thickness_39": thickness,
         "active_layers_exported": [key for key in counts if counts[key]],
         "missing_layers": [key for key in counts if not counts[key]],

@@ -143,7 +143,8 @@ async function handleResponse<T>(res: Response): Promise<T> {
 
 export async function apiGet<T = any>(
   path: string,
-  params?: Record<string, string | number | boolean | undefined | null>
+  params?: Record<string, string | number | boolean | undefined | null>,
+  options?: { signal?: AbortSignal }
 ): Promise<T> {
   await ensureRuntimeInitialized();
   let url = buildApiUrl(path);
@@ -162,17 +163,23 @@ export async function apiGet<T = any>(
   const res = await fetch(url, {
     method: "GET",
     headers: buildHeaders(undefined, false),
+    signal: options?.signal,
   });
   return handleResponse<T>(res);
 }
 
-export async function apiPost<T = any>(path: string, body?: any): Promise<T> {
+export async function apiPost<T = any>(
+  path: string,
+  body?: any,
+  options?: { signal?: AbortSignal }
+): Promise<T> {
   await ensureRuntimeInitialized();
   const url = buildApiUrl(path);
   const res = await fetch(url, {
     method: "POST",
     headers: buildHeaders(undefined, true),
     body: body !== undefined ? JSON.stringify(body) : JSON.stringify({}),
+    signal: options?.signal,
   });
   return handleResponse<T>(res);
 }

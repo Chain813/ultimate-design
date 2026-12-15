@@ -183,8 +183,9 @@ def test_city_preset_resolution_and_api_endpoints(tmp_path: Path, monkeypatch):
         assert dxf_res.status_code == 200
         exported_path = Path(dxf_res.json()["file_path"])
         assert exported_path.exists()
-        dxf_text = exported_path.read_text(encoding="utf-8", errors="ignore")
-        assert "AC1015" in dxf_text
+        from src.utils.vector_exporter import read_dxf_with_declared_encoding
+        ver, cp, _codec, dxf_text = read_dxf_with_declared_encoding(exported_path)
+        assert ver == "AC1021" and cp == "UTF-8"
         assert "\n39\n33.5\n" in dxf_text or "\n39\n33.5\r\n" in dxf_text or "\n39\n" in dxf_text
 
         # Restore plot #1 massing state on workspace changchun_default so local dev workspace stays pristine
