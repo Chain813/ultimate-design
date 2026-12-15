@@ -1,4 +1,4 @@
-"""Synthetic spatial inputs only. Never use the live project or external services."""
+"""Synthetic and bundled inputs only. Never use the live workspace or external services."""
 import json
 import math
 import struct
@@ -114,3 +114,39 @@ def test_reject_project_switch_during_snapshot(scene, monkeypatch):
     monkeypatch.setattr(engine, "load_stage_bus_flat", delayed)
     with client_for(scene, monkeypatch) as c:
         assert c.get("analysis-map", params={"project_id": PID}).status_code == 409
+
+
+def test_bundled_demo_recompute_and_export_snapshot(scene, monkeypatch, tmp_path):
+    """Recompute the bundled project in a temporary, in-memory test DB. No cached scores."""
+    from pathlib import Path
+
+    pq = pytest.importorskip("pyarrow.parquet")
+    data = Path(__file__).resolve().parents[2] / "data/projects/changchun_default/cache_geoparquet"
+    engine, db, _ = scene
+    engine._project_versions = {PID: 1}
+    engine.get_project_version = lambda pid: engine._project_versions[pid]
+    engine._mvt_cache = {}
+    engine._parquet_dir = lambda _: tmp_path
+    for layer in ("roads", "boundary", "gvi"):
+        table = pq.read_table(data / (layer + ".parquet"))
+        db.register("sample_rows", table)
+        db.execute(f"CREATE OR REPLACE TABLE {layer} AS SELECT * EXCLUDE (geom), "
+                   "ST_SetCRS(ST_GeomFromWKB(geom), 'OGC:CRS84') AS geom FROM sample_rows")
+        db.unregister("sample_rows")
+
+    with client_for(scene, monkeypatch) as c:
+        result = c.post("spatial-syntax/run", json={"project_id": PID, "scope_mode": "full"})
+        assert result.status_code == 200, result.text[:300]
+        params = {"project_id": PID}
+        payload = c.get("analysis-map", params=params).json()
+        assert len(payload["points"]) == 447 and sum(p["gvi"] >= 25 for p in payload["points"]) == 42
+        assert len(payload["boundary"]) == 1 and len(payload["roads"]) == len(payload["segments"]) == 1062
+        assert payload["syntax"]["scope_mode"] == "full" and payload["project_version"] == 2
+        params["diagnosis_stamp"] = payload["diagnosis_stamp"]
+        confirmation = c.get("analysis-map/check", params=params)
+        assert confirmation.status_code == 200
+        bounds = db.execute("SELECT ST_XMin(geom), ST_YMin(geom), ST_XMax(geom), ST_YMax(geom) FROM boundary").fetchone()
+        export_fixture = tmp_path / "bundled-map.json"
+        export_fixture.write_text(json.dumps({"snapshot": payload, "bounds": bounds, "check": confirmation.json()},
+                                             allow_nan=False), encoding="utf8")
+        print("Analysis fixture:", export_fixture)

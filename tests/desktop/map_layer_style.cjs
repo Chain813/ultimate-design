@@ -162,6 +162,7 @@ test("Map drawer consumes one active project model and suppresses a misleading s
   const panel=()=>null;
   const deps={
     "./DrawPreview":{canClose:()=>false,addVertex:assert.fail,DrawPreview:()=>null},
+    "../features/analysis/AnalysisMap":{},
     "./projectLayers/FloatingLayerPanel":{FloatingLayerPanel:"test-float"},
     react,"react/jsx-runtime":dep("react/jsx-runtime"),"react-dom":{},"lucide-react":{},
     "maplibre-gl":{},"@deck.gl/mapbox":{},"@deck.gl/core":{},"@deck.gl/layers":{},"@deck.gl/aggregation-layers":{},

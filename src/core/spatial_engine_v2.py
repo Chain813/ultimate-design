@@ -3142,7 +3142,12 @@ class SpatialEngineV2:
             conn = self._get_connection(proj_id)
 
             if clean_layer == "road_syntax_v2" and not self._table_exists(conn, "road_syntax_v2"):
-                return b""  # A tile request must not start a new full-network calculation.
+                # Existing demo MVTs can use the bundled cache. A missing tile must
+                # never start a new full-network calculation or use another project's data.
+                if proj_id != DEFAULT_PROJECT_ID or not self._try_load_cached_table(
+                    conn, clean_layer, self._parquet_dir(proj_id) / "road_syntax_v2.parquet"
+                ):
+                    return b""
 
             fused_tbl = f"fused_mvt_{clean_layer}"
             use_fused = bool(inc_ctx and clean_layer in FUSABLE_LAYERS and self._table_exists(conn, fused_tbl))

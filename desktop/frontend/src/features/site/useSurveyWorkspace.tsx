@@ -230,6 +230,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
   useEffect(() => {
     setSyntaxToast("");
     setSyntaxError("");
+    setRunningSyntax(false);
     setSyntaxScopeMode("full");
     setSyntaxBufferM(0);
     setAiReportText("");
@@ -419,6 +420,11 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
       setSyntaxError("请先点击「在地图上手绘范围」，在 3D 地图上绘制并确认闭合多边形。");
       return;
     }
+    let revision = mvtRevision;
+    const current = () => {
+      const state = useStudioStore.getState();
+      return state.activeProjectId === activeProjectId && state.mvtRevision === revision;
+    };
     setRunningSyntax(true);
     try {
       const res = await apiPost<any>("/api/v1/diagnosis/spatial-syntax/run", {
@@ -429,12 +435,15 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
         include_osm_context: Boolean(syntaxIncludeOsm && osmContextMeta?.mounted),
         include_footpaths: syntaxIncludeFootpaths,
       });
-      const summary: SpatialSyntaxSummary = res?.summary || res;
-      if (summary && typeof summary === "object") {
-        setSpatialSyntaxSummary(summary);
-      }
-      bumpMvtRevision(Number(res?.project_version || summary?.project_version || 0) || undefined);
-      await refreshFusedPlots();
+      if (!current()) return;
+      const summary: SpatialSyntaxSummary = res?.summary;
+      if (summary?.project_id !== activeProjectId || summary.project_version !== res?.project_version ||
+          !summary.diagnosis_stamp) throw Error("工程数据已变化，请刷新后重新计算。");
+      setSpatialSyntaxSummary(summary);
+      bumpMvtRevision(summary.project_version);
+      revision = useStudioStore.getState().mvtRevision;
+      await refreshFusedPlots(true);
+      if (!current()) return;
       const modeLabel =
         syntaxScopeMode === "boundary"
           ? `研究红线${syntaxBufferM > 0 ? ` (+${syntaxBufferM}m 缓冲)` : ""}`
@@ -449,12 +458,13 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
         `已完成「${modeLabel}」${Number(summary?.total_segments || 0).toLocaleString()} 段路网空间句法解算${stitchTxt}。`
       );
     } catch (err: any) {
-      setSyntaxError(err instanceof Error ? err.message : "空间句法计算失败，请检查所选范围与路网数据。");
+      if (current()) setSyntaxError(err instanceof Error ? err.message : "空间句法计算失败，请检查所选范围与路网数据。");
     } finally {
-      setRunningSyntax(false);
+      if (useStudioStore.getState().activeProjectId === activeProjectId) setRunningSyntax(false);
     }
   }, [
     activeProjectId,
+    mvtRevision,
     syntaxScopeMode,
     syntaxScopePolygon,
     syntaxBufferM,

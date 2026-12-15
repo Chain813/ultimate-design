@@ -801,9 +801,11 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
           }
         }
 
-        if (syntaxRes.status === "fulfilled" && syntaxRes.value) {
-          updates.spatialSyntaxSummary = syntaxRes.value;
-        }
+        const syntax = syntaxRes.status === "fulfilled" ? syntaxRes.value?.summary : null;
+        const scope = plotsRes.status === "fulfilled" ? plotsRes.value : null;
+        updates.spatialSyntaxSummary = syntax?.project_id === get().activeProjectId &&
+          syntax.project_version === scope?.project_version && syntax.diagnosis_stamp &&
+          syntax.diagnosis_stamp === scope?.diagnosis_stamp ? syntax : null;
 
         if (osmCtxRes.status === "fulfilled" && osmCtxRes.value) {
           updates.osmContextMeta = osmCtxRes.value.mounted ? osmCtxRes.value : null;

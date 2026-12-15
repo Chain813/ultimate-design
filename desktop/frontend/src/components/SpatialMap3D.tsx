@@ -31,6 +31,7 @@ import { FloatingLayerPanel } from "./projectLayers/FloatingLayerPanel";
 import { ProjectOverlayPanel } from "./projectLayers/ProjectOverlayPanel";
 import { overlayDeckLayers, useProjectOverlays } from "./projectLayers/useProjectOverlays";
 import { ProjectLayerPanel } from "./projectLayers/ProjectLayerPanel";
+import { AnalysisMap } from "../features/analysis/AnalysisMap";
 import { useProjectLayers } from "./projectLayers/useProjectLayers";
 import { applyMvtStyles, firstDeckGroup, heatRamp, mapLayerPlan, orderedDeckLayers } from "./projectLayers/mapLayerStyle";
 import { boundaryUpload, locate, projectFrame, remember } from "../utils/projectCamera";
@@ -435,6 +436,9 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   const [syntaxMetric, setSyntaxMetric] = useState<SyntaxMetricKey>(
     propSyntaxMetric || "int_r800"
   );
+  const [analysisOwner, openAnalysis] = useState("");
+  const analysisKey = JSON.stringify([activeProjectId,mvtRevision,activeRoute]);
+  const analysisOpen = !paused && analysisOwner === analysisKey && mapDrawMode === "none";
   const [layerDrawerOpen, setLayerDrawerOpen] = useState(false);
   const layerOpener = useRef<HTMLButtonElement>(null);
   const layerPane = stageHud ? "stage" : isCompactViewport ? "compact" : "map";
@@ -1380,12 +1384,14 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
 
     // 3. Zero-Copy Binary GVI / SVF 3D Extruded Prisms (GeoJsonLayer avoids ANGLE D3D11 ColumnLayer UBO context loss)
     if (visibleLayers.gvi && binaryCache.gvi) {
-      const gviPts = buildBinaryPoints(binaryCache.gvi);
+      // DuckDB stores GVI in percentage points, including values between 0 and 1.
+      const gviPts = buildBinaryPoints(binaryCache.gvi).filter(
+        point => Number.isFinite(point.value) && point.value >= 0 && point.value <= 100
+      );
       if (gviPts.length > 0) {
         const prismFeatures = gviPts.map((pt, idx) => {
           const [lon, lat] = pt.position;
-          const rawVal = Number(pt.value || 0.25);
-          const gviNorm = Math.max(0.08, rawVal > 1 ? rawVal / 100 : rawVal);
+          const gviNorm = pt.value / 100;
           const rMeters = 18;
           const dLat = rMeters / 111132;
           const dLon = rMeters / (111319 * Math.max(0.2, Math.cos((lat * Math.PI) / 180)));
@@ -1412,7 +1418,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             stroked: false,
             extruded: true,
             pickable: false,
-            getElevation: (ft: any) => Number(ft?.properties?.height_m || 45),
+            getElevation: (ft: any) => ft.properties.height_m,
             getFillColor: (ft: any) =>
               styles.gvi?.rgb ? [...styles.gvi.rgb, 210] :
                 Number(ft?.properties?.gviNorm || 0) >= 0.25
@@ -2478,8 +2484,17 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         </div>
       )}
 
+      {analysisOpen && mapRef.current && projectViewport?.project_id === activeProjectId &&
+        typeof projectViewport.project_version === "number" && (
+        <AnalysisMap key={analysisKey} map={mapRef.current} project={activeProjectId}
+          version={projectViewport.project_version} revision={mvtRevision}
+          hasBoundary={projectViewport.fit_source==="boundary" && !!projectViewport.fit_revision}
+          initialMetric={visibleLayers.syntax && !visibleLayers.gvi ? syntaxMetric : "gvi"}
+          close={()=>openAnalysis("")}/>
+      )}
       {stageHud ? (
         <div
+          inert={analysisOpen}
           className="pointer-events-none absolute bottom-4 z-20 flex flex-col items-center gap-2"
           style={{
             left: viewportPadding?.left ?? 0,
@@ -2507,6 +2522,11 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             <button type="button" ref={layerOpener} className={STAGE_TOOL} aria-expanded={layerDrawerOpen}
               onClick={() => { setLayerDrawerOpen(!layerDrawerOpen); setSolarPopoverOpen(false); }}>
               <Layers className="size-4" /> 图层
+            </button>
+            <button type="button" className={STAGE_TOOL} aria-expanded={analysisOpen}
+              disabled={!mapLoaded || drawingMode || !frame?.bounds || typeof projectViewport?.project_version !== "number"}
+              onClick={() => {setLayerDrawerOpen(false); setSolarPopoverOpen(false); openAnalysis(analysisKey);}}>
+              分析图
             </button>
             <button type="button" className={STAGE_TOOL} aria-expanded={solarPopoverOpen} disabled={!frame?.bounds}
               onClick={() => { setSolarPopoverOpen(!solarPopoverOpen); setLayerDrawerOpen(false); }}>
