@@ -332,9 +332,18 @@ def extract_gba_buildings_async(payload: dict[str, Any] = Body(default_factory=d
             buffer_m=buffer_m,
         )
         summary = res["summary"]
+        valid_h = int(summary.get("valid_height_count") or 0)
+        est_h = int(summary.get("estimated_height_count") or 0)
+        if valid_h > 0 and summary.get("mean_height_m") is not None:
+            h_msg = f"源高 {valid_h:,} 栋（均高 {summary['mean_height_m']} m，推算均值 {summary.get('mean_floor', '-')} 层）"
+            if est_h > 0:
+                h_msg += f"，缺值默认估计 {est_h:,} 栋"
+        else:
+            def_f = summary.get("default_fallback_floor", 4)
+            h_msg = f"无源高，{est_h:,} 栋按默认估计 12 m / {def_f} 层"
         ctx.update(
             progress=100,
-            message=f"GlobalBuildingAtlas 2025 完成：{summary['building_count']:,} 栋，均高 {summary['mean_height_m']} m（{summary['mb_fetched']} MB）",
+            message=f"GlobalBuildingAtlas 2025 完成：{summary['building_count']:,} 栋（{h_msg}；{summary['mb_fetched']} MB）",
             output_path=str(out_path),
         )
         return {
@@ -489,9 +498,19 @@ def import_city62_buildings_async(payload: dict[str, Any] = Body(default_factory
             buffer_m=buffer_m,
         )
         summary = res["summary"]
+        valid_f = int(summary.get("valid_floor_count") or 0)
+        est_h = int(summary.get("estimated_height_count") or 0)
+        if valid_f > 0 and summary.get("mean_floor") is not None:
+            f_msg = f"有效楼层 {valid_f:,} 栋（均值 {summary['mean_floor']} 层，推算 {summary.get('mean_height_m', '-')} m）"
+            if est_h > 0:
+                f_msg += f"，缺值估计 {est_h:,} 栋"
+        elif summary.get("mean_height_m") is not None:
+            f_msg = f"源高均值 {summary['mean_height_m']} m（缺值估计 {est_h:,} 栋）"
+        else:
+            f_msg = f"无有效楼层/高度，{est_h:,} 栋按默认估计"
         ctx.update(
             progress=100,
-            message=f"62 城建筑提取完成：{summary['building_count']:,} 栋，均值 {summary['mean_floor']} 层（{summary['mean_height_m']} m）",
+            message=f"62 城建筑提取完成：{summary['building_count']:,} 栋（{f_msg}）",
             output_path=out_path,
         )
         return {
@@ -701,11 +720,19 @@ def extract_imagery_buildings_async(payload: dict[str, Any] = Body(default_facto
                 region_name=p.stem,
                 attribution=summary.get("citation", ""),
             )
+        valid_h = int(summary.get("valid_height_count") or 0)
+        est_h = int(summary.get("estimated_height_count") or 0)
+        if valid_h > 0 and summary.get("mean_height_m") is not None:
+            rs_msg = f"反演/先验 {valid_h:,} 栋（均高 {summary['mean_height_m']} m，推算均值 {summary.get('mean_floor', '-')} 层）"
+            if est_h > 0:
+                rs_msg += f"，启发式估计 {est_h:,} 栋"
+        else:
+            rs_msg = f"无阴影/先验源高（{est_h:,} 栋为启发式估计）"
         ctx.update(
             progress=100,
             message=(
                 f"遥感提取完成（{summary['seg_backend'].upper()} / {summary['acceleration']}）："
-                f"{summary['building_count']} 栋，均高 {summary['mean_height_m']} m（均值 {summary['mean_floor']} 层）"
+                f"{summary['building_count']} 栋（{rs_msg}）"
             ),
             output_path=out_path,
         )

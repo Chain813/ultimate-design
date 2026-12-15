@@ -1318,14 +1318,14 @@ def extract_buildings_from_imagery(
             "properties": {
                 "bldg_id": len(features) + 1,
                 "height_m": h_final,
-                "Height": h_final,
                 "floor": flr_final,
-                "Floor": flr_final,
                 "footprint_m2": round(float(area_m2), 1),
                 "shadow_length_m": round(float(shadow_m), 2) if shadow_px >= 2.0 else 0.0,
                 "height_estimated": h_method == "estimated",
+                "floor_estimated": True,
                 "height_method": h_method,
                 "height_confidence": h_conf,
+                "height_source": f"rs_imagery_{used_backend}",
                 "seg_confidence": seg_score,
                 "seg_backend": used_backend,
                 "data_source": f"rs_imagery_{used_backend}",
@@ -1335,14 +1335,20 @@ def extract_buildings_from_imagery(
             "geometry": shapely_mapping(poly),
         })
 
-    heights = [float(f["properties"]["height_m"]) for f in features]
-    floors = [int(f["properties"]["floor"]) for f in features]
+    observed_features = [f for f in features if not f["properties"]["height_estimated"]]
+    observed_heights = [float(f["properties"]["height_m"]) for f in observed_features]
+    observed_floors = [int(f["properties"]["floor"]) for f in observed_features]
+    valid_h_cnt = len(observed_features)
+    est_h_cnt = len(features) - valid_h_cnt
     summary = {
         "building_count": len(features),
-        "mean_height_m": round(sum(heights) / len(heights), 2) if heights else 0.0,
-        "max_height_m": round(max(heights), 2) if heights else 0.0,
-        "mean_floor": round(sum(floors) / len(floors), 2) if floors else 0.0,
-        "max_floor": max(floors) if floors else 0,
+        "valid_height_count": valid_h_cnt,
+        "estimated_height_count": est_h_cnt,
+        "derived_floor_count": valid_h_cnt,
+        "mean_height_m": round(sum(observed_heights) / len(observed_heights), 2) if observed_heights else None,
+        "max_height_m": round(max(observed_heights), 2) if observed_heights else None,
+        "mean_floor": round(sum(observed_floors) / len(observed_floors), 2) if observed_floors else None,
+        "max_floor": max(observed_floors) if observed_floors else None,
         "floor_height_m": fh,
         "seg_backend": used_backend,
         "seg_model": used_model_name,
@@ -1371,9 +1377,13 @@ def extract_buildings_from_imagery(
     out_path.write_text(json.dumps(geojson_obj, ensure_ascii=False), encoding="utf-8")
 
     if progress_cb:
+        if valid_h_cnt > 0:
+            h_desc = f"反演/先验均高 {summary['mean_height_m']} m（推算均值 {summary['mean_floor']} 层，另默认估计 {est_h_cnt} 栋）"
+        else:
+            h_desc = f"无阴影/先验源高（全部 {est_h_cnt} 栋为面积启发式估计）"
         progress_cb(
             100,
-            f"遥感影像提取完成（{used_backend.upper()}）：识别 {len(features)} 栋建筑，均高 {summary['mean_height_m']} m（均值 {summary['mean_floor']} 层）",
+            f"遥感影像提取完成（{used_backend.upper()}）：识别 {len(features)} 栋建筑，{h_desc}",
         )
     return {
         "status": "ok",

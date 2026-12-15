@@ -1106,6 +1106,8 @@ class SpatialEngineV2:
         return self._load_or_create_table_from_parquet(conn, "plots", pq_path, sql, [posix_src])
 
     def _ingest_buildings(self, conn: duckdb.DuckDBPyConnection, src_path: Path, pq_path: Path) -> int:
+        from src.core.building_schema import ESTIMATED_HEIGHT_METHODS, FLOOR_DERIVED_HEIGHT_METHODS
+
         cached = self._try_load_cached_table(conn, "buildings", pq_path)
         if cached > 0:
             return cached
@@ -1115,31 +1117,91 @@ class SpatialEngineV2:
         geom_col = cols.get("geom") or cols.get("geometry") or "geom"
         floor_col = cols.get("floor") or cols.get("levels") or cols.get("building:levels")
         height_col = cols.get("height_m") or cols.get("height")
+        est_col = cols.get("height_estimated")
+        flr_est_col = cols.get("floor_estimated")
+        method_col = cols.get("height_method")
+        conf_col = cols.get("height_confidence")
+        hsrc_col = cols.get("height_source") or cols.get("data_source")
+        year_col = cols.get("data_year")
 
         def _pos_finite_sql(col_name: str) -> str:
             c = f'TRY_CAST("{col_name}" AS DOUBLE)'
             return f"(CASE WHEN {c} IS NOT NULL AND NOT isnan({c}) AND NOT isinf({c}) AND {c} > 0.0 THEN {c} ELSE NULL END)"
 
+        f_clean = _pos_finite_sql(floor_col) if floor_col else "NULL::DOUBLE"
+        h_clean = _pos_finite_sql(height_col) if height_col else "NULL::DOUBLE"
+
         if floor_col and height_col:
-            f_clean = _pos_finite_sql(floor_col)
-            h_clean = _pos_finite_sql(height_col)
             floor_expr = f"GREATEST(1.0, LEAST(180.0, COALESCE({f_clean}, ROUND(COALESCE({h_clean}, 6.4) / 3.2))))"
             height_expr = f"GREATEST(2.5, LEAST(650.0, COALESCE({h_clean}, ({floor_expr}) * 3.2)))"
         elif height_col:
-            h_clean = _pos_finite_sql(height_col)
             height_expr = f"GREATEST(2.5, LEAST(650.0, COALESCE({h_clean}, 6.4)))"
             floor_expr = f"GREATEST(1.0, LEAST(180.0, ROUND(({height_expr}) / 3.2)))"
         elif floor_col:
-            f_clean = _pos_finite_sql(floor_col)
             floor_expr = f"GREATEST(1.0, LEAST(180.0, COALESCE({f_clean}, 2.0)))"
             height_expr = f"({floor_expr}) * 3.2"
         else:
             floor_expr = "2.0"
             height_expr = "6.4"
-        # Keep render estimates, but do not substitute them for supplied evidence.
-        source_floor = _pos_finite_sql(floor_col) if floor_col else "NULL::DOUBLE"
-        source_height = _pos_finite_sql(height_col) if height_col else "NULL::DOUBLE"
-        source_hist = 'TRY_CAST("is_historical" AS BOOLEAN)' if "is_historical" in cols else "NULL::BOOLEAN"
+
+        est_methods_sql = ", ".join(f"'{m}'" for m in sorted(ESTIMATED_HEIGHT_METHODS))
+        flr_derived_sql = ", ".join(f"'{m}'" for m in sorted(FLOOR_DERIVED_HEIGHT_METHODS))
+        method_raw = f'LOWER(TRIM(COALESCE(CAST("{method_col}" AS VARCHAR), \'\')))' if method_col else "''"
+        raw_est_expr = f'TRY_CAST("{est_col}" AS BOOLEAN)' if est_col else "NULL::BOOLEAN"
+        height_estimated_expr = (
+            f"(COALESCE({raw_est_expr}, ({h_clean} IS NULL AND {f_clean} IS NULL)) "
+            f"OR ({method_raw} IN ({est_methods_sql})) "
+            f"OR ({h_clean} IS NULL AND {f_clean} IS NULL))"
+        )
+        raw_flr_est_expr = f'TRY_CAST("{flr_est_col}" AS BOOLEAN)' if flr_est_col else "NULL::BOOLEAN"
+        floor_estimated_expr = (
+            f"(COALESCE({raw_flr_est_expr}, ({f_clean} IS NULL)) "
+            f"OR {height_estimated_expr} "
+            f"OR ({f_clean} IS NULL))"
+        )
+        inferred_method_expr = (
+            f"CASE WHEN {height_estimated_expr} THEN 'default_fallback' "
+            f"WHEN {h_clean} IS NOT NULL AND {f_clean} IS NOT NULL THEN 'measured' "
+            f"WHEN {h_clean} IS NOT NULL THEN 'user_height' "
+            f"WHEN {f_clean} IS NOT NULL THEN 'user_floor' "
+            f"ELSE 'default_fallback' END"
+        )
+        method_expr = (
+            f'COALESCE(NULLIF(TRIM(CAST("{method_col}" AS VARCHAR)), \'\'), {inferred_method_expr})'
+            if method_col
+            else inferred_method_expr
+        )
+        conf_expr = (
+            f'CASE WHEN TRY_CAST("{conf_col}" AS DOUBLE) IS NOT NULL AND NOT isnan(TRY_CAST("{conf_col}" AS DOUBLE)) '
+            f'THEN GREATEST(0.0, LEAST(1.0, TRY_CAST("{conf_col}" AS DOUBLE))) ELSE NULL::DOUBLE END'
+            if conf_col
+            else "NULL::DOUBLE"
+        )
+        hsrc_expr = (
+            f'COALESCE(NULLIF(TRIM(CAST("{hsrc_col}" AS VARCHAR)), \'\'), \'user\')'
+            if hsrc_col
+            else "'user'"
+        )
+        year_expr = (
+            f'COALESCE(NULLIF(TRIM(CAST("{year_col}" AS VARCHAR)), \'\'), \'user\')'
+            if year_col
+            else "'user'"
+        )
+
+        # Keep render estimates separate from observed/measured evidence:
+        # Never put fallback defaults or floor-multiplied heights into `source_height`,
+        # and never put height-derived or fallback floors into `source_floor`.
+        source_floor = (
+            f"(CASE WHEN NOT ({height_estimated_expr}) AND NOT ({floor_estimated_expr}) THEN {f_clean} ELSE NULL::DOUBLE END)"
+            if floor_col
+            else "NULL::DOUBLE"
+        )
+        source_height = (
+            f"(CASE WHEN NOT ({height_estimated_expr}) AND ({method_raw} NOT IN ({flr_derived_sql})) THEN {h_clean} ELSE NULL::DOUBLE END)"
+            if height_col
+            else "NULL::DOUBLE"
+        )
+        source_hist = f'TRY_CAST("{cols["is_historical"]}" AS BOOLEAN)' if "is_historical" in cols else "NULL::BOOLEAN"
         hist_expr = f'COALESCE(TRY_CAST("{cols["is_historical"]}" AS BOOLEAN), FALSE)' if "is_historical" in cols else "FALSE"
         style_expr = f'COALESCE(CAST("{cols["prop_style"]}" AS VARCHAR), \'normal\')' if "prop_style" in cols else "'normal'"
         hname_expr = f'COALESCE(CAST("{cols["hist_name"]}" AS VARCHAR), \'\')' if "hist_name" in cols else "''"
@@ -1149,10 +1211,18 @@ class SpatialEngineV2:
         CREATE TABLE buildings AS
         SELECT
             CAST(row_number() OVER () AS INTEGER) AS bldg_id,
-            floor_v AS floor,
-            height_v AS height_m,
-            hist_v AS is_historical,
-            source_floor, source_height, source_hist,
+            CAST(floor_v AS DOUBLE) AS floor,
+            CAST(height_v AS DOUBLE) AS height_m,
+            CAST(hist_v AS BOOLEAN) AS is_historical,
+            CAST(source_floor AS DOUBLE) AS source_floor,
+            CAST(source_height AS DOUBLE) AS source_height,
+            CAST(source_hist AS BOOLEAN) AS source_hist,
+            CAST(height_est_v AS BOOLEAN) AS height_estimated,
+            CAST(floor_est_v AS BOOLEAN) AS floor_estimated,
+            CAST(method_v AS VARCHAR) AS height_method,
+            CAST(conf_v AS DOUBLE) AS height_confidence,
+            CAST(hsrc_v AS VARCHAR) AS height_source,
+            CAST(year_v AS VARCHAR) AS data_year,
             style_v AS prop_style,
             hname_v AS hist_name,
             hbatch_v AS hist_batch,
@@ -1170,6 +1240,12 @@ class SpatialEngineV2:
                 {source_floor} AS source_floor,
                 {source_height} AS source_height,
                 {source_hist} AS source_hist,
+                {height_estimated_expr} AS height_est_v,
+                {floor_estimated_expr} AS floor_est_v,
+                {method_expr} AS method_v,
+                {conf_expr} AS conf_v,
+                {hsrc_expr} AS hsrc_v,
+                {year_expr} AS year_v,
                 {style_expr} AS style_v,
                 {hname_expr} AS hname_v,
                 {hbatch_expr} AS hbatch_v,
@@ -3161,21 +3237,40 @@ class SpatialEngineV2:
             q_min_lon, q_max_lon = min_lon - dlon, max_lon + dlon
             q_min_lat, q_max_lat = min_lat - dlat, max_lat + dlat
 
-            ds_expr = "data_source" if use_fused else "'user'"
-            dy_expr = "data_year" if use_fused else "'user'"
-            he_expr = "height_estimated" if use_fused else "FALSE"
+            src_cols = {
+                str(r[0]).lower()
+                for r in conn.execute(
+                    "SELECT column_name FROM information_schema.columns WHERE table_schema = 'main' AND table_name = ?",
+                    [source_table],
+                ).fetchall()
+            }
+            ds_expr = "CAST(data_source AS VARCHAR)" if "data_source" in src_cols else "'user'"
+            dy_expr = "COALESCE(NULLIF(CAST(data_year AS VARCHAR), ''), 'user')" if "data_year" in src_cols else "'user'"
+            he_expr = "COALESCE(CAST(height_estimated AS BOOLEAN), FALSE)" if "height_estimated" in src_cols else "FALSE"
+            fe_expr = "COALESCE(CAST(floor_estimated AS BOOLEAN), FALSE)" if "floor_estimated" in src_cols else "FALSE"
+            hm_expr = "COALESCE(CAST(height_method AS VARCHAR), '')" if "height_method" in src_cols else "''"
+            hs_expr = (
+                "COALESCE(NULLIF(CAST(height_source AS VARCHAR), ''), 'user')"
+                if "height_source" in src_cols
+                else ds_expr
+            )
+            hc_expr = "TRY_CAST(height_confidence AS DOUBLE)" if "height_confidence" in src_cols else "NULL::DOUBLE"
 
             layer_props_sql: dict[str, str] = {
                 "buildings": f"""
                     'bldg_id': bldg_id,
-                    'floor': floor,
-                    'height_m': height_m,
-                    'is_historical': is_historical,
-                    'prop_style': prop_style,
-                    'hist_name': hist_name,
+                    'floor': CAST(floor AS DOUBLE),
+                    'height_m': CAST(height_m AS DOUBLE),
+                    'is_historical': COALESCE(CAST(is_historical AS BOOLEAN), FALSE),
+                    'prop_style': COALESCE(CAST(prop_style AS VARCHAR), ''),
+                    'hist_name': COALESCE(CAST(hist_name AS VARCHAR), ''),
                     'data_source': {ds_expr},
                     'data_year': {dy_expr},
-                    'height_estimated': {he_expr}
+                    'height_estimated': {he_expr},
+                    'floor_estimated': {fe_expr},
+                    'height_method': {hm_expr},
+                    'height_source': {hs_expr},
+                    'height_confidence': {hc_expr}
                 """,
                 "landuse": f"""
                     'lu_id': lu_id,
@@ -3570,6 +3665,17 @@ class SpatialEngineV2:
                 raise ValueError("该图层需要面或多面几何。")
             if layer in {"roads", "rails"} and not data.geom_type.isin(["LineString", "MultiLineString"]).all():
                 raise ValueError("该图层需要线或多线几何。")
+            from src.core.building_schema import (
+                deduplicate_dataframe_columns_case_insensitive,
+                normalize_building_dataframe,
+            )
+
+            if layer == "buildings":
+                data, _norm_report = normalize_building_dataframe(data)
+            else:
+                data, _norm_report = deduplicate_dataframe_columns_case_insensitive(
+                    data, fold_building_aliases=False
+                )
             normalized = staging / f"{layer}.geojson"
             data.to_file(normalized, driver="GeoJSON", index=False)
         except Exception as exc:
@@ -3662,9 +3768,21 @@ class SpatialEngineV2:
 
             from src.core.plot_observations import columns
 
-            h = "source_height" if "source_height" in columns(conn, "buildings") else "NULL::DOUBLE"
+            b_cols = columns(conn, "buildings")
+            h = "source_height" if "source_height" in b_cols else "NULL::DOUBLE"
+            f = "source_floor" if "source_floor" in b_cols else "NULL::DOUBLE"
+            he_col = "COALESCE(CAST(height_estimated AS BOOLEAN), FALSE)" if "height_estimated" in b_cols else "FALSE"
+            fe_col = "COALESCE(CAST(floor_estimated AS BOOLEAN), FALSE)" if "floor_estimated" in b_cols else "FALSE"
             b_row = self._fetch_one(conn, f"""
-                SELECT COUNT(*), MAX({h}), AVG({h}), 100.0 * AVG(CAST({h} >= 24 AS INT)), COUNT({h})
+                SELECT
+                    COUNT(*),
+                    MAX({h}),
+                    AVG({h}),
+                    100.0 * AVG(CAST({h} >= 24 AS INT)),
+                    COUNT({h}),
+                    COUNT({f}),
+                    SUM(CASE WHEN {he_col} THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN ({fe_col}) AND NOT ({he_col}) THEN 1 ELSE 0 END)
                 FROM buildings
             """)
             boundary = self.get_boundary_area_m2(proj_id)
@@ -3697,10 +3815,14 @@ class SpatialEngineV2:
                 "building_count": int(b_row[0]) if b_row else 0,
                 "poi_count": int(poi_cnt_row[0]) if poi_cnt_row else 0,
                 "gvi_count": int(gvi_cnt_row[0]) if gvi_cnt_row else 0,
-                "height_samples": int(b_row[4]),
-                "max_height": round(float(b_row[1]), 1) if b_row[4] else None,
-                "avg_height": round(float(b_row[2]), 1) if b_row[4] else None,
-                "high_rise_ratio": round(float(b_row[3]), 1) if b_row[4] else None,
+                "height_samples": int(b_row[4]) if b_row else 0,
+                "floor_samples": int(b_row[5]) if b_row and b_row[5] is not None else 0,
+                "estimated_height_count": int(b_row[6] or 0) if b_row else 0,
+                "derived_floor_count": int(b_row[7] or 0) if b_row else 0,
+                "missing_height_count": max(0, (int(b_row[0]) if b_row else 0) - (int(b_row[4]) if b_row else 0)),
+                "max_height": round(float(b_row[1]), 1) if b_row and b_row[4] else None,
+                "avg_height": round(float(b_row[2]), 1) if b_row and b_row[4] else None,
+                "high_rise_ratio": round(float(b_row[3]), 1) if b_row and b_row[4] else None,
                 "poi_list": [{"Name": str(r[0]), "Lng": float(r[1]), "Lat": float(r[2])} for r in poi_rows],
                 "landuse_chart": [{"name": str(r[0]), "value": int(r[1])} for r in lu_rows],
                 "height_chart": [

@@ -1,9 +1,10 @@
 """Engine A1: GlobalBuildingAtlas (Zhu et al., 2025, ESSD) cloud-native 3D building extraction.
 
-Queries individual LoD1 building footprints + 3m-accuracy satellite heights (`height`) + uncertainty
-variance (`var`) over any bounding box in China (all 34 provinces, cities, counties & towns) via
-HTTP Range requests against Source Cooperative GeoParquet tiles using already-bundled `pyarrow`
-and `requests` — zero GPU, zero new packages, ~2-6 MB transferred per site.
+Queries individual LoD1 building footprints + satellite heights (`height`, 3 m height-raster
+pixel spacing; paper LoD1 RMSE 5.5 m global / 5.9 m Asia) + uncertainty variance (`var`) over
+any bounding box in China (all 34 provinces, cities, counties & towns) via strict HTTP Range
+(206 Partial Content) streaming requests against Source Cooperative GeoParquet tiles using
+already-bundled `pyarrow` and `requests` — zero GPU, zero new packages, ~2-6 MB transferred per site.
 
 Citation:
   Zhu, X. X. et al. (2025). GlobalBuildingAtlas: An Open Global and Complete Dataset of Building
@@ -19,6 +20,7 @@ import json
 import logging
 import math
 from pathlib import Path
+import re
 import time
 from typing import Any
 
@@ -81,8 +83,72 @@ def gba_tile_names_for_bbox(
     return names
 
 
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+_DEFAULT_MAX_RANGE_BYTES = 32 * 1024 * 1024  # 32 MiB safety cap per single HTTP Range read
+_STREAM_CHUNK_BYTES = 64 * 1024  # 64 KiB streaming read chunk
+
+
+class RangeNotSupportedError(OSError):
+    """Raised when an upstream server ignores HTTP Range (e.g. returns 200 instead of 206)."""
+
+
+class InvalidRangeResponseError(OSError):
+    """Raised when a 206 Partial Content response has invalid/mismatched headers or excess length."""
+
+
+class TruncatedRangeResponseError(OSError):
+    """Raised when a 206 Partial Content stream ends before delivering the promised byte range."""
+
+
+def _parse_content_range(header: str | None) -> tuple[int, int, int | None] | None:
+    """Strictly parse an HTTP `Content-Range: bytes start-end/total` header."""
+    m = _CONTENT_RANGE_RE.match(str(header or "").strip())
+    if not m:
+        return None
+    start = int(m.group(1))
+    end = int(m.group(2))
+    total_raw = m.group(3)
+    total = None if total_raw == "*" else int(total_raw)
+    if start > end:
+        return None
+    if total is not None and (total <= 0 or end >= total):
+        return None
+    return start, end, total
+
+
+def _validate_identity_encoding(resp: requests.Response) -> None:
+    enc = str(resp.headers.get("Content-Encoding") or "").strip().lower()
+    if enc and enc != "identity":
+        raise InvalidRangeResponseError(
+            f"远端服务器对 Range 响应返回了非 identity 压缩编码 ({enc})，无法安全按字节偏移切片。"
+        )
+
+
+def _validate_content_length(resp: requests.Response, expected_len: int) -> None:
+    raw_cl = resp.headers.get("Content-Length")
+    if raw_cl is None or not str(raw_cl).strip():
+        return
+    s = str(raw_cl).strip()
+    if not s.isdigit():
+        raise InvalidRangeResponseError(f"远端 Range 响应 Content-Length 非法：{s}")
+    cl = int(s)
+    if cl != expected_len:
+        raise InvalidRangeResponseError(
+            f"远端 Range 响应 Content-Length ({cl} B) 与请求字节数 ({expected_len} B) 不一致。"
+        )
+
+
 class _HttpRangeFile(io.RawIOBase):
-    """Seekable HTTP Range stream enabling PyArrow Parquet footer + row-group pruning without full download."""
+    """Seekable HTTP Range stream enabling PyArrow Parquet footer + row-group pruning without full download.
+
+    Safety guarantees:
+      - Always uses `stream=True` and strictly requires HTTP 206 Partial Content on Range GETs.
+      - Rejects rogue HTTP 200 responses immediately without buffering or draining the tile body.
+      - Strictly validates `Content-Range`, `Content-Length`, and `Content-Encoding`.
+      - Streams bounded chunks with per-chunk cancellation checks and exact actual-wire byte accounting.
+      - Uses finite retries for transient errors (network/5xx/truncated streams) and fails fast on
+        non-retryable protocol/auth/range errors.
+    """
 
     def __init__(
         self,
@@ -91,12 +157,14 @@ class _HttpRangeFile(io.RawIOBase):
         session: requests.Session,
         timeout_sec: int = 30,
         max_retries: int = 3,
+        max_range_bytes: int = _DEFAULT_MAX_RANGE_BYTES,
         check_cancelled: Callable[[], None] | None = None,
     ) -> None:
         self.url = url
         self.session = session
         self.timeout_sec = timeout_sec
-        self.max_retries = max_retries
+        self.max_retries = max(1, int(max_retries))
+        self.max_range_bytes = max(1024, int(max_range_bytes))
         self.check_cancelled = check_cancelled
         self.pos = 0
         self.bytes_fetched = 0
@@ -113,45 +181,100 @@ class _HttpRangeFile(io.RawIOBase):
                 self.check_cancelled()
             time.sleep(min(0.1, max(0.01, end_t - time.monotonic())))
 
+    def _read_bounded_stream(self, resp: requests.Response, expected_len: int) -> bytes:
+        """Read exactly `expected_len` wire bytes in bounded chunks while tracking exact bytes received."""
+        buf = bytearray()
+        while True:
+            if self.check_cancelled:
+                self.check_cancelled()
+            remaining = expected_len - len(buf)
+            # Read at most one byte past expected_len to detect over-length responses without buffering.
+            to_read = min(_STREAM_CHUNK_BYTES, remaining + 1)
+            chunk = resp.raw.read(to_read, decode_content=False)
+            if not chunk:
+                break
+            self.bytes_fetched += len(chunk)
+            if len(buf) + len(chunk) > expected_len:
+                raise InvalidRangeResponseError(
+                    f"远端 Range 响应体实际长度超过请求长度（期望 {expected_len} B，已超额读取 {len(buf) + len(chunk)} B）。"
+                )
+            buf.extend(chunk)
+            if self.check_cancelled:
+                self.check_cancelled()
+        if len(buf) < expected_len:
+            raise TruncatedRangeResponseError(
+                f"远端 Range 响应提前断流（期望 {expected_len} B，实际仅收到 {len(buf)} B）。"
+            )
+        return bytes(buf)
+
     def _probe_size(self) -> int:
         last_err: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             if self.check_cancelled:
                 self.check_cancelled()
             try:
-                resp = self.session.head(
+                self.request_count += 1
+                with self.session.head(
                     self.url,
                     headers={"Accept-Encoding": "identity"},
                     timeout=(12, self.timeout_sec),
                     allow_redirects=True,
-                )
-                if resp.status_code == 404:
-                    raise FileNotFoundError(f"GBA tile not found (404): {self.url}")
-                if resp.status_code in (400, 401, 403):
-                    resp.raise_for_status()
-                if resp.status_code == 200:
-                    clen = resp.headers.get("Content-Length")
-                    if clen and clen.isdigit():
-                        return int(clen)
-                # Fallback to 1-byte Range GET when HEAD returns 405 or omits Content-Length
-                rget = self.session.get(
+                ) as resp:
+                    if resp.status_code == 404:
+                        raise FileNotFoundError(f"GBA tile not found (404): {self.url}")
+                    if resp.status_code in (400, 401, 403):
+                        resp.raise_for_status()
+                    if resp.status_code == 200:
+                        accept_ranges = str(resp.headers.get("Accept-Ranges") or "").strip().lower()
+                        if accept_ranges == "none":
+                            raise RangeNotSupportedError(
+                                f"远端服务器声明 Accept-Ranges: none，不支持 HTTP Range 分片读取：{self.url}"
+                            )
+                        clen = str(resp.headers.get("Content-Length") or "").strip()
+                        if clen.isdigit() and int(clen) > 0:
+                            return int(clen)
+
+                # Fallback to bounded 1-byte Range GET when HEAD returns 405 or omits Content-Length
+                if self.check_cancelled:
+                    self.check_cancelled()
+                self.request_count += 1
+                with self.session.get(
                     self.url,
                     headers={"Range": "bytes=0-0", "Accept-Encoding": "identity"},
                     timeout=(12, self.timeout_sec),
                     allow_redirects=True,
-                )
-                if rget.status_code == 404:
-                    raise FileNotFoundError(f"GBA tile not found (404): {self.url}")
-                if rget.status_code in (400, 401, 403, 416):
-                    rget.raise_for_status()
-                cr = rget.headers.get("Content-Range", "")
-                if "/" in cr and cr.rsplit("/", 1)[-1].isdigit():
-                    return int(cr.rsplit("/", 1)[-1])
-                clen2 = rget.headers.get("Content-Length")
-                if rget.status_code == 200 and clen2 and clen2.isdigit():
-                    return int(clen2)
-                raise RuntimeError(f"GBA 远端瓦片未返回有效 Content-Length/Content-Range：{self.url}")
-            except FileNotFoundError:
+                    stream=True,
+                ) as rget:
+                    if rget.status_code == 404:
+                        raise FileNotFoundError(f"GBA tile not found (404): {self.url}")
+                    if rget.status_code in (400, 401, 403, 416):
+                        rget.raise_for_status()
+                    if rget.status_code == 200:
+                        raise RangeNotSupportedError(
+                            f"探测瓦片大小时服务器忽略 Range 并返回 HTTP 200（拒绝整瓦片下载）：{self.url}"
+                        )
+                    if rget.status_code in (429, 500, 502, 503, 504):
+                        rget.raise_for_status()
+                    if rget.status_code != 206:
+                        raise RangeNotSupportedError(
+                            f"探测瓦片大小时未返回 HTTP 206 Partial Content，实际状态码 {rget.status_code}：{self.url}"
+                        )
+                    _validate_identity_encoding(rget)
+                    parsed_cr = _parse_content_range(rget.headers.get("Content-Range"))
+                    if parsed_cr is None:
+                        raise InvalidRangeResponseError(
+                            f"探测瓦片大小时缺少或无效的 Content-Range 头 ({rget.headers.get('Content-Range')!r})：{self.url}"
+                        )
+                    cr_start, cr_end, cr_total = parsed_cr
+                    if cr_start != 0 or cr_end != 0 or cr_total is None or cr_total <= 0:
+                        raise InvalidRangeResponseError(
+                            f"探测瓦片大小时 Content-Range 与 bytes=0-0 不匹配 ({rget.headers.get('Content-Range')!r})：{self.url}"
+                        )
+                    _validate_content_length(rget, 1)
+                    # Read exactly the 1 promised byte (checks truncation & accounts wire byte)
+                    self._read_bounded_stream(rget, 1)
+                    return cr_total
+            except (FileNotFoundError, RangeNotSupportedError, InvalidRangeResponseError):
                 raise
             except requests.HTTPError as exc:
                 code = exc.response.status_code if exc.response is not None else 0
@@ -164,7 +287,7 @@ class _HttpRangeFile(io.RawIOBase):
                 last_err = exc
             if attempt < self.max_retries:
                 self._sleep_cancelable(min(3.0, 0.8 * attempt))
-        raise RuntimeError(f"探测 GlobalBuildingAtlas 瓦片大小失败：{last_err}")
+        raise RuntimeError(f"探测 GlobalBuildingAtlas 瓦片大小失败（已重试 {self.max_retries} 次）：{last_err}")
 
     def readable(self) -> bool:
         return True
@@ -190,39 +313,65 @@ class _HttpRangeFile(io.RawIOBase):
     def readinto(self, b: bytearray | memoryview) -> int:
         if self.pos >= self.size:
             return 0
-        n_req = len(b)
+        n_req = min(len(b), self.max_range_bytes)
         if n_req <= 0:
             return 0
         end = min(self.size - 1, self.pos + n_req - 1)
+        expected_len = end - self.pos + 1
         last_err: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             if self.check_cancelled:
                 self.check_cancelled()
             try:
-                resp = self.session.get(
+                self.request_count += 1
+                with self.session.get(
                     self.url,
                     headers={"Range": f"bytes={self.pos}-{end}", "Accept-Encoding": "identity"},
                     timeout=(12, self.timeout_sec),
-                )
-                if resp.status_code in (400, 401, 403, 404, 416):
-                    resp.raise_for_status()
-                resp.raise_for_status()
-                if resp.status_code == 206:
-                    data = resp.content
-                elif resp.status_code == 200 and self.pos == 0:
-                    data = resp.content[:n_req]
-                else:
-                    raise OSError(f"远端服务器未遵循 HTTP Range (206)，返回状态码 {resp.status_code}")
-                if len(data) > n_req:
-                    data = data[:n_req]
-                got = len(data)
-                if got == 0:
-                    return 0
-                b[:got] = data
-                self.pos += got
-                self.bytes_fetched += got
-                self.request_count += 1
-                return got
+                    allow_redirects=True,
+                    stream=True,
+                ) as resp:
+                    if self.check_cancelled:
+                        self.check_cancelled()
+                    if resp.status_code == 404:
+                        raise FileNotFoundError(f"GBA tile not found (404): {self.url}")
+                    if resp.status_code in (400, 401, 403, 416):
+                        resp.raise_for_status()
+                    if resp.status_code == 200:
+                        raise RangeNotSupportedError(
+                            f"远端服务器忽略了 HTTP Range 请求并返回 200（拒绝整瓦片读入内存）：{self.url}"
+                        )
+                    if resp.status_code in (429, 500, 502, 503, 504):
+                        resp.raise_for_status()
+                    if resp.status_code != 206:
+                        raise RangeNotSupportedError(
+                            f"远端服务器未遵循 HTTP Range (206)，返回状态码 {resp.status_code}：{self.url}"
+                        )
+
+                    _validate_identity_encoding(resp)
+                    parsed_cr = _parse_content_range(resp.headers.get("Content-Range"))
+                    if parsed_cr is None:
+                        raise InvalidRangeResponseError(
+                            f"远端 206 响应缺少或包含无效 Content-Range ({resp.headers.get('Content-Range')!r})：{self.url}"
+                        )
+                    cr_start, cr_end, cr_total = parsed_cr
+                    if cr_start != self.pos or cr_end != end:
+                        raise InvalidRangeResponseError(
+                            f"远端 206 响应 Content-Range ({cr_start}-{cr_end}) 与请求区间 ({self.pos}-{end}) 不匹配。"
+                        )
+                    if cr_total is not None and cr_total != self.size:
+                        raise InvalidRangeResponseError(
+                            f"远端 206 响应总长度 ({cr_total}) 与探测瓦片长度 ({self.size}) 不一致。"
+                        )
+                    _validate_content_length(resp, expected_len)
+
+                    data = self._read_bounded_stream(resp, expected_len)
+                    got = len(data)
+                    b[:got] = data
+                    self.pos += got
+                    return got
+            except (FileNotFoundError, RangeNotSupportedError, InvalidRangeResponseError):
+                raise
             except requests.HTTPError as exc:
                 code = exc.response.status_code if exc.response is not None else 0
                 if code in (400, 401, 403, 404, 416):
@@ -236,7 +385,7 @@ class _HttpRangeFile(io.RawIOBase):
                 last_err = exc
                 if attempt < self.max_retries:
                     self._sleep_cancelable(min(4.0, 1.0 * attempt))
-        raise RuntimeError(f"HTTP Range 读取 GlobalBuildingAtlas 失败：{last_err}")
+        raise RuntimeError(f"HTTP Range 读取 GlobalBuildingAtlas 失败（已重试 {self.max_retries} 次）：{last_err}")
 
 
 def _confidence_from_variance(var_val: Any) -> float:
@@ -421,12 +570,12 @@ def query_gba_buildings_for_bbox(
                             "bldg_id": len(features) + 1,
                             "gba_id": str(raw_id or ""),
                             "height_m": h_val,
-                            "Height": h_val,
                             "floor": floor_est,
-                            "Floor": floor_est,
                             "height_estimated": not h_valid,
+                            "floor_estimated": True,
                             "height_method": "gba_2025_lod1" if h_valid else "default_fallback",
                             "height_confidence": conf,
+                            "height_source": "gba_2025",
                             "height_var": var_clean,
                             "gba_footprint_source": str(raw_s or ""),
                             "data_source": "gba_2025",
@@ -441,19 +590,27 @@ def query_gba_buildings_for_bbox(
             total_bytes_fetched += hf.bytes_fetched
             total_reqs += hf.request_count
 
-    heights = [float(f["properties"]["height_m"]) for f in features]
-    valid_h_cnt = sum(1 for f in features if not f["properties"]["height_estimated"])
-    floors = [int(f["properties"]["floor"]) for f in features]
+    observed_features = [f for f in features if not f["properties"]["height_estimated"]]
+    observed_heights = [float(f["properties"]["height_m"]) for f in observed_features]
+    observed_floors = [int(f["properties"]["floor"]) for f in observed_features]
+    valid_h_cnt = len(observed_features)
+    est_h_cnt = len(features) - valid_h_cnt
+    default_floor_val = max(1, int(round(12.0 / fh)))
     elapsed = time.monotonic() - t0
 
     summary = {
         "building_count": len(features),
         "valid_height_count": valid_h_cnt,
+        "estimated_height_count": est_h_cnt,
+        "missing_height_count": est_h_cnt,
+        "derived_floor_count": valid_h_cnt,
         "valid_height_ratio": round(valid_h_cnt / max(1, len(features)), 4),
-        "mean_height_m": round(sum(heights) / len(heights), 2) if heights else 0.0,
-        "max_height_m": round(max(heights), 2) if heights else 0.0,
-        "mean_floor": round(sum(floors) / len(floors), 2) if floors else 0.0,
-        "max_floor": max(floors) if floors else 0,
+        "mean_height_m": round(sum(observed_heights) / len(observed_heights), 2) if observed_heights else None,
+        "max_height_m": round(max(observed_heights), 2) if observed_heights else None,
+        "mean_floor": round(sum(observed_floors) / len(observed_floors), 2) if observed_floors else None,
+        "max_floor": max(observed_floors) if observed_floors else None,
+        "default_fallback_height_m": 12.0,
+        "default_fallback_floor": default_floor_val,
         "floor_height_m": fh,
         "bbox": [round(min_lon, 6), round(min_lat, 6), round(max_lon, 6), round(max_lat, 6)],
         "tiles_queried": tiles_hit or tile_names,
@@ -469,9 +626,13 @@ def query_gba_buildings_for_bbox(
     }
 
     if progress_cb:
+        if valid_h_cnt > 0:
+            h_desc = f"含源高 {valid_h_cnt:,} 栋（源均高 {summary['mean_height_m']} m），默认估计 {est_h_cnt:,} 栋"
+        else:
+            h_desc = f"无源高，全部 {est_h_cnt:,} 栋按默认估计 12 m / {default_floor_val} 层"
         progress_cb(
             96,
-            f"GlobalBuildingAtlas 2025 提取完成：{len(features):,} 栋（均高 {summary['mean_height_m']} m，流量 {summary['mb_fetched']} MB）",
+            f"GlobalBuildingAtlas 2025 提取完成：{len(features):,} 栋（{h_desc}，流量 {summary['mb_fetched']} MB）",
         )
 
     return {
