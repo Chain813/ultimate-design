@@ -72,8 +72,8 @@ def _make_dxf_client(tmp_path: Path, monkeypatch):
 def test_dxf_ac1021_utf8_preserves_common_and_rare_chinese_and_metric_scale(tmp_path):
     # ~100m x 100m polygon near Changchun (EPSG:32651)
     poly = Polygon([(125.3300, 43.8900), (125.33124, 43.8900), (125.33124, 43.89090), (125.3300, 43.89090)])
-    rare_label = "长春红旗街历史文化街区·镕基广场·喆园·𠀀·100㎡"
-    gdf = gpd.GeoDataFrame([{"geometry": poly, "name": rare_label}], crs="EPSG:4326")
+    bmp_rare_label = "长春红旗街历史文化街区·镕基广场·喆园·100㎡"
+    gdf = gpd.GeoDataFrame([{"geometry": poly, "name": bmp_rare_label}], crs="EPSG:4326")
     out_path = tmp_path / "ac1021_rare.dxf"
 
     exporter = VectorExporter()
@@ -84,14 +84,30 @@ def test_dxf_ac1021_utf8_preserves_common_and_rare_chinese_and_metric_scale(tmp_
     assert cp == "UTF-8"
     assert codec == "utf-8"
     assert "$INSUNITS\n70\n6\n" in decoded
-    assert rare_label in decoded
+    assert bmp_rare_label in decoded
     assert exporter.last_export_report["replaced_char_count"] == 0
     assert exporter.last_export_report["encoding_warnings"] == []
 
-    # Verify 1:1 metric scale (~100m span, not ~0.001 degree)
+    # Supplementary plane > U+FFFF (e.g. 𠀀) must be AutoCAD-escaped so real AutoCAD 2024 never aborts on import
+    ext_path = tmp_path / "ac1021_nonbmp.dxf"
+    exporter.export_to_dxf(
+        {"01_BOUNDARY": gpd.GeoDataFrame([{"geometry": poly, "name": "镕喆·𠀀"}], crs="EPSG:4326")},
+        str(ext_path),
+        to_metric=True,
+        target_crs="EPSG:32651",
+    )
+    _, _, _, decoded_ext = read_dxf_with_declared_encoding(ext_path)
+    assert r"镕喆·\U+D840\U+DC00" in decoded_ext
+    assert exporter.last_export_report["replaced_char_count"] == 1
+    assert len(exporter.last_export_report["encoding_warnings"]) == 1
+
+    # Verify 1:1 metric scale (~100m span inside ENTITIES, not VPORT/BLOCKS origin 0.0)
     lines = decoded.splitlines()
-    xs = [float(lines[i + 1]) for i in range(0, len(lines) - 1, 2) if lines[i] == "10"]
-    ys = [float(lines[i + 1]) for i in range(0, len(lines) - 1, 2) if lines[i] == "20"]
+    ent_start = lines.index("ENTITIES") + 1
+    ent_end = lines.index("ENDSEC", ent_start)
+    ent_lines = lines[ent_start:ent_end]
+    xs = [float(ent_lines[i + 1]) for i in range(0, len(ent_lines) - 1, 2) if ent_lines[i] == "10"]
+    ys = [float(ent_lines[i + 1]) for i in range(0, len(ent_lines) - 1, 2) if ent_lines[i] == "20"]
     assert 90.0 < (max(xs) - min(xs)) < 110.0
     assert 90.0 < (max(ys) - min(ys)) < 110.0
 

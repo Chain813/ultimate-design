@@ -35,6 +35,8 @@ from shapely.geometry import (
     Polygon,
 )
 
+from src.utils._dxf_scaffold import DXF_SCAFFOLDS
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_DXF_VERSION = "AC1021"
@@ -111,15 +113,38 @@ def read_dxf_with_declared_encoding(path: Union[str, Path]) -> Tuple[str, str, s
 
 
 def encode_dxf_text_for_codec(text: str, codec: str) -> Tuple[str, int, List[str]]:
-    """Ensure text is strictly encodable under target DXF codec, recording explicit warnings if replaced."""
-    if not text or codec.lower() in ("utf-8", "utf8"):
+    """Ensure text is strictly encodable under target DXF codec and valid for AutoCAD DXF parsers."""
+    if not text:
         return text, 0, []
+    if codec.lower() in ("utf-8", "utf8"):
+        # AutoCAD R2007+ AC1021 accepts BMP UTF-8 (<= U+FFFF, e.g. 镕/喆/㎡) directly,
+        # but rejects raw 4-byte UTF-8 supplementary codepoints (> U+FFFF) with Error 53.
+        if all(ord(ch) <= 0xFFFF for ch in text):
+            return text, 0, []
+        out_chars: List[str] = []
+        replaced_chars: List[str] = []
+        for ch in text:
+            cp = ord(ch)
+            if cp <= 0xFFFF:
+                out_chars.append(ch)
+            else:
+                replaced_chars.append(ch)
+                adj = cp - 0x10000
+                hi = 0xD800 + (adj >> 10)
+                lo = 0xDC00 + (adj & 0x3FF)
+                out_chars.append(f"\\U+{hi:04X}\\U+{lo:04X}")
+        sample = "".join(dict.fromkeys(replaced_chars))[:8]
+        warning = (
+            f"DXF AC1021 已将 {len(replaced_chars)} 个超基本多文种平面字符（如「{sample}」）"
+            "转义为 AutoCAD 兼容的 \\U+ UTF-16 代理转义。"
+        )
+        return "".join(out_chars), len(replaced_chars), [warning]
     try:
         text.encode(codec, errors="strict")
         return text, 0, []
     except UnicodeEncodeError:
-        out_chars: List[str] = []
-        replaced_chars: List[str] = []
+        out_chars = []
+        replaced_chars = []
         for ch in text:
             try:
                 ch.encode(codec, errors="strict")
@@ -579,10 +604,17 @@ class VectorExporter:
                         encoding_warnings.append(w)
             return safe_text
 
-        dxf_lines: List[str] = []
-        dxf_lines.extend(self._dxf_header(acad_version=acad_version, codepage=codepage, is_metric=is_metric_scale))
-        dxf_lines.extend(self._dxf_tables(processed_gdfs))
-        dxf_lines.extend(self._dxf_entities_start())
+        entity_handle = 0x1000
+
+        def _alloc_handle() -> str:
+            nonlocal entity_handle
+            h_hex = format(entity_handle, "X")
+            entity_handle += 1
+            return h_hex
+
+        body_lines: List[str] = []
+        body_lines.extend(self._dxf_tables(processed_gdfs, acad_version=acad_version))
+        body_lines.extend(self._dxf_entities_start())
 
         for layer_key, gdf in processed_gdfs.items():
             if gdf is None or gdf.empty:
@@ -624,12 +656,16 @@ class VectorExporter:
                     if gtype == "polygon":
                         # Exterior boundary
                         coords = list(gpart.exterior.coords)
-                        dxf_lines.extend(self._polygon_to_dxf_polyline(coords, cad_layer, tc, thickness=extrude_h))
+                        body_lines.extend(
+                            self._polygon_to_dxf_polyline(coords, cad_layer, tc, thickness=extrude_h, handle=_alloc_handle())
+                        )
 
                         # Interior rings (holes/courtyards)
                         for interior in gpart.interiors:
                             int_coords = list(interior.coords)
-                            dxf_lines.extend(self._polygon_to_dxf_polyline(int_coords, cad_layer, tc, thickness=extrude_h))
+                            body_lines.extend(
+                                self._polygon_to_dxf_polyline(int_coords, cad_layer, tc, thickness=extrude_h, handle=_alloc_handle())
+                            )
 
                         # TEXT label
                         centroid = gpart.centroid
@@ -647,11 +683,13 @@ class VectorExporter:
                                 label += f" H={extrude_h:.1f}m FAR={float(row['planned_far']):.2f}"
                             safe_label = _prepare_text(label)
                             if safe_label:
-                                dxf_lines.extend(self._text_to_dxf(centroid.x, centroid.y, safe_label, cad_layer, default_text_height))
+                                body_lines.extend(
+                                    self._text_to_dxf(centroid.x, centroid.y, safe_label, cad_layer, default_text_height, handle=_alloc_handle())
+                                )
 
                     elif gtype == "line":
                         coords = list(gpart.coords)
-                        dxf_lines.extend(self._line_to_dxf_polyline(coords, cad_layer, tc))
+                        body_lines.extend(self._line_to_dxf_polyline(coords, cad_layer, tc, handle=_alloc_handle()))
 
                         raw_name = row.get("name")
                         if raw_name is not None and str(raw_name).strip() and str(raw_name).strip().lower() != "nan":
@@ -659,20 +697,31 @@ class VectorExporter:
                             if safe_label:
                                 mid_idx = len(coords) // 2
                                 mx, my = coords[mid_idx]
-                                dxf_lines.extend(self._text_to_dxf(mx, my, safe_label, cad_layer, default_text_height))
+                                body_lines.extend(
+                                    self._text_to_dxf(mx, my, safe_label, cad_layer, default_text_height, handle=_alloc_handle())
+                                )
 
                     elif gtype == "point":
-                        dxf_lines.extend(self._point_to_dxf(gpart.x, gpart.y, cad_layer, tc))
+                        body_lines.extend(self._point_to_dxf(gpart.x, gpart.y, cad_layer, tc, handle=_alloc_handle()))
                         raw_name = row.get("name")
                         if raw_name is not None and str(raw_name).strip() and str(raw_name).strip().lower() != "nan":
                             safe_label = _prepare_text(str(raw_name))
                             if safe_label:
                                 delta = 1.0 if is_metric_scale else 0.0001
-                                dxf_lines.extend(self._text_to_dxf(gpart.x + delta, gpart.y + delta, safe_label, cad_layer, default_text_height))
+                                body_lines.extend(
+                                    self._text_to_dxf(gpart.x + delta, gpart.y + delta, safe_label, cad_layer, default_text_height, handle=_alloc_handle())
+                                )
 
             exported_feature_counts[cad_layer] = exported_feature_counts.get(cad_layer, 0) + layer_feat_cnt
 
-        dxf_lines.extend(self._dxf_entities_end())
+        body_lines.extend(self._dxf_entities_end(acad_version=acad_version))
+        dxf_lines = self._dxf_header(
+            acad_version=acad_version,
+            codepage=codepage,
+            is_metric=is_metric_scale,
+            handseed_hex=format(entity_handle, "X"),
+        )
+        dxf_lines.extend(body_lines)
 
         # Encode strictly with the codec matching the declared $ACADVER / $DWGCODEPAGE (never mismatch!)
         payload_bytes = ("\n".join(dxf_lines) + "\n").encode(file_encoding, errors="strict")
@@ -727,8 +776,9 @@ class VectorExporter:
         acad_version: str = DEFAULT_DXF_VERSION,
         codepage: str = "UTF-8",
         is_metric: bool = True,
+        handseed_hex: str = "10000",
     ) -> List[str]:
-        """DXF HEADER declaring consistent $ACADVER, $DWGCODEPAGE, and $INSUNITS (6 = Meters)."""
+        """DXF HEADER declaring consistent $ACADVER, $DWGCODEPAGE, $INSUNITS (6 = Meters), and $HANDSEED."""
         return [
             "0", "SECTION",
             "2", "HEADER",
@@ -738,27 +788,31 @@ class VectorExporter:
             "3", codepage,
             "9", "$INSUNITS",
             "70", "6" if is_metric else "0",
+            "9", "$HANDSEED",
+            "5", handseed_hex,
             "0", "ENDSEC",
         ]
 
-    def _dxf_tables(self, gdfs: Dict[str, gpd.GeoDataFrame]) -> List[str]:
-        """Generates DXF TABLES section with standard GB LAYER definitions, handles, and subclass markers."""
+    def _dxf_tables(
+        self,
+        gdfs: Dict[str, gpd.GeoDataFrame],
+        acad_version: str = DEFAULT_DXF_VERSION,
+    ) -> List[str]:
+        """Generates AutoCAD-compliant TABLES and BLOCKS sections with full symbol tables and layer records."""
         active_layers = set(STANDARD_GB_LAYERS.keys())
         for k in gdfs.keys():
             norm_k = normalize_layer_name(k)
-            active_layers.add(norm_k)
+            if norm_k not in {"0", "Defpoints", "DEFPOINTS"}:
+                active_layers.add(norm_k)
 
+        scaffold = DXF_SCAFFOLDS[acad_version]
         lines = [
-            "0", "SECTION",
-            "2", "TABLES",
-            "0", "TABLE",
-            "2", "LAYER",
-            "5", "2",
-            "100", "AcDbSymbolTable",
-            "70", str(len(active_layers)),
+            scaffold["pre_layer_count"],
+            str(2 + len(active_layers)),
+            scaffold["base_layer_records"],
         ]
 
-        h = 0x20
+        h = 0x400
         for lname in sorted(active_layers):
             if lname in STANDARD_GB_LAYERS:
                 info = STANDARD_GB_LAYERS[lname]
@@ -771,25 +825,30 @@ class VectorExporter:
             tc = rgb_to_truecolor(*rgb)
             lines.extend([
                 "0", "LAYER",
-                "5", hex(h)[2:].upper(),
+                "5", format(h, "X"),
+                "330", "1",
                 "100", "AcDbSymbolTableRecord",
                 "100", "AcDbLayerTableRecord",
                 "2", lname,
                 "70", "0",
                 "62", str(aci),
                 "420", str(tc),
-                "6", "CONTINUOUS",
+                "6", "Continuous",
+                "370", "-3",
+                "390", "13",
             ])
+            if acad_version == "AC1021":
+                lines.extend(["347", "21"])
             h += 1
 
-        lines.extend(["0", "ENDTAB", "0", "ENDSEC"])
+        lines.append(scaffold["after_layers_through_blocks"])
         return lines
 
     def _dxf_entities_start(self) -> List[str]:
         return ["0", "SECTION", "2", "ENTITIES"]
 
-    def _dxf_entities_end(self) -> List[str]:
-        return ["0", "ENDSEC", "0", "EOF"]
+    def _dxf_entities_end(self, acad_version: str = DEFAULT_DXF_VERSION) -> List[str]:
+        return ["0", "ENDSEC", DXF_SCAFFOLDS[acad_version]["objects_through_eof"]]
 
     def _polygon_to_dxf_polyline(
         self,
@@ -797,8 +856,9 @@ class VectorExporter:
         layer: str,
         truecolor: int,
         thickness: Optional[float] = None,
+        handle: str = "1000",
     ) -> List[str]:
-        """Exports polygon boundary as modern AutoCAD 2000 LWPOLYLINE entity (with optional Group 39 3D height)."""
+        """Exports polygon boundary as AutoCAD LWPOLYLINE entity (with handle, owner, and optional Group 39 3D height)."""
         pts = list(coords)
         if len(pts) > 1 and pts[0] == pts[-1]:
             pts = pts[:-1]
@@ -807,8 +867,10 @@ class VectorExporter:
         lines = [
             "0", "LWPOLYLINE",
             "8", layer,
-            "420", str(truecolor),
+            "5", handle,
+            "330", "17",
             "100", "AcDbEntity",
+            "420", str(truecolor),
             "100", "AcDbPolyline",
             "90", str(len(pts)),
             "70", "1",  # 1 = Closed polyline
@@ -823,16 +885,18 @@ class VectorExporter:
             ])
         return lines
 
-    def _line_to_dxf_polyline(self, coords: List[tuple], layer: str, truecolor: int) -> List[str]:
-        """Exports linestring as modern AutoCAD 2000 LWPOLYLINE entity."""
+    def _line_to_dxf_polyline(self, coords: List[tuple], layer: str, truecolor: int, handle: str = "1000") -> List[str]:
+        """Exports linestring as AutoCAD LWPOLYLINE entity."""
         pts = list(coords)
         if not pts:
             return []
         lines = [
             "0", "LWPOLYLINE",
             "8", layer,
-            "420", str(truecolor),
+            "5", handle,
+            "330", "17",
             "100", "AcDbEntity",
+            "420", str(truecolor),
             "100", "AcDbPolyline",
             "90", str(len(pts)),
             "70", "0",  # 0 = Open polyline
@@ -845,28 +909,37 @@ class VectorExporter:
             ])
         return lines
 
-    def _point_to_dxf(self, x: float, y: float, layer: str, truecolor: int) -> List[str]:
+    def _point_to_dxf(self, x: float, y: float, layer: str, truecolor: int, handle: str = "1000") -> List[str]:
         return [
             "0", "POINT",
             "8", layer,
+            "5", handle,
+            "330", "17",
+            "100", "AcDbEntity",
             "420", str(truecolor),
+            "100", "AcDbPoint",
             "10", str(round(float(x), 6)),
             "20", str(round(float(y), 6)),
             "30", "0.0",
         ]
 
-    def _text_to_dxf(self, x: float, y: float, text_str: str, layer: str, text_height: float = 3.0) -> List[str]:
+    def _text_to_dxf(self, x: float, y: float, text_str: str, layer: str, text_height: float = 3.0, handle: str = "1000") -> List[str]:
         clean_text = clean_dxf_string(text_str)
         if not clean_text:
             return []
         return [
             "0", "TEXT",
             "8", layer,
+            "5", handle,
+            "330", "17",
+            "100", "AcDbEntity",
+            "100", "AcDbText",
             "10", str(round(float(x), 6)),
             "20", str(round(float(y), 6)),
             "30", "0.0",
             "40", str(round(float(text_height), 4)),
             "1", clean_text,
+            "100", "AcDbText",
         ]
 
 

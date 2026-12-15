@@ -95,11 +95,11 @@ def test_vector_exporter_ac1021_header_and_tables():
 
         ver, cp, codec, content = read_dxf_with_declared_encoding(res)
 
-        # 1. 验证默认 AC1021 (AutoCAD 2007+) 声明与 UTF-8 编码一致且完整保留生僻汉字
+        # 1. 验证默认 AC1021 (AutoCAD 2007+) 声明与 UTF-8 编码一致且完整保留 BMP 罕见汉字，非 BMP 转义保证真 CAD 兼容
         assert ver == "AC1021"
         assert cp == "UTF-8"
         assert codec == "utf-8"
-        assert "规划研究红线·镕基广场·𠀀" in content
+        assert r"规划研究红线·镕基广场·\U+D840\U+DC00" in content
 
         # 2. 验证国标 5 大图层声明与颜色
         for layer_name in STANDARD_GB_LAYERS.keys():
