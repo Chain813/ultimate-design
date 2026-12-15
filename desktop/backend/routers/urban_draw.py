@@ -459,14 +459,24 @@ def _activity_rows(raw: list) -> tuple[list[dict[str, Any]], bool]:
             continue
         status = item.get("settlement") if kind == "prehold" and delta < 0 else None
         amount = _native_int(item.get("settled_micro"))
-        if status in ("preheld", "reconcile_needed"):
+        shortfall = _native_int(item.get("shortfall_micro"))
+        if status in ("preheld", "reserved", "dispatched", "reconcile_needed", "pending_reconcile"):
             amount = None
-        elif not ((status == "settled" and amount is not None and amount >= 0)
-                  or (status == "refunded" and amount == 0)):
-            amount = status = None
+            shortfall = None
+        elif status in ("shortfall_open", "partially_settled") and amount is not None and amount >= 0:
+            shortfall = shortfall if shortfall is not None and shortfall > 0 else None
+        elif status in ("refunded", "zero_cost_released") and amount == 0:
+            shortfall = None
+        elif status == "settled" and amount is not None and amount >= 0:
+            shortfall = None
+        else:
+            amount = status = shortfall = None
         seen.add(row_id)
-        rows.append({"id": row_id, "created_at": stamp, "kind": kind, "delta_micro": delta,
-                     "balance_after_micro": after, "settlement": status, "settled_micro": amount})
+        row_obj = {"id": row_id, "created_at": stamp, "kind": kind, "delta_micro": delta,
+                   "balance_after_micro": after, "settlement": status, "settled_micro": amount}
+        if shortfall is not None:
+            row_obj["shortfall_micro"] = shortfall
+        rows.append(row_obj)
     return rows, len(raw) != len(rows)
 
 

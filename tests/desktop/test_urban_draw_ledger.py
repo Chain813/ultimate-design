@@ -107,6 +107,27 @@ def test_pending_reversed_missing_and_inconsistent_receipts_are_not_success():
             ("preheld", None), ("reconcile_needed", None), ("refunded", 0), (None, None), (None, None)]
 
 
+def test_hardened_ledger_statuses_shortfall_pending_dispatched_and_zero_cost_are_preserved():
+    with account() as c:
+        c.payload = logs([
+            {**entry(16, -4500), "kind": "prehold", "settlement": "shortfall_open", "settled_micro": 5000, "shortfall_micro": 4905},
+            {**entry(15, -4500), "kind": "prehold", "settlement": "partially_settled", "settled_micro": 3000},
+            {**entry(14, -4500), "kind": "prehold", "settlement": "pending_reconcile", "settled_micro": 0, "shortfall_micro": 999},
+            {**entry(13, -4500), "kind": "prehold", "settlement": "reserved", "settled_micro": 0},
+            {**entry(12, -4500), "kind": "prehold", "settlement": "dispatched", "settled_micro": 0},
+            {**entry(11, -4500), "kind": "prehold", "settlement": "zero_cost_released", "settled_micro": 0},
+        ])
+        rows = c.ledger().json()["rows"]
+        assert [(r["settlement"], r["settled_micro"], r.get("shortfall_micro")) for r in rows] == [
+            ("shortfall_open", 5000, 4905),
+            ("partially_settled", 3000, None),
+            ("pending_reconcile", None, None),
+            ("reserved", None, None),
+            ("dispatched", None, None),
+            ("zero_cost_released", 0, None),
+        ]
+
+
 def test_empty_malformed_duplicate_and_cursor_distinguished():
     with account() as c:
         c.payload = logs([])

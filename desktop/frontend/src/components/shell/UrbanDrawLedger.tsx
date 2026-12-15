@@ -7,8 +7,20 @@ type Move = {
   kind: "prehold" | "adjustment" | "refund" | "movement";
   delta_micro: number;
   balance_after_micro: number | null;
-  settlement: "settled" | "refunded" | "preheld" | "reconcile_needed" | null;
+  settlement:
+    | "settled"
+    | "shortfall_open"
+    | "partially_settled"
+    | "refunded"
+    | "zero_cost_released"
+    | "preheld"
+    | "reserved"
+    | "dispatched"
+    | "reconcile_needed"
+    | "pending_reconcile"
+    | null;
   settled_micro: number | null;
+  shortfall_micro?: number | null;
 };
 type Page = { rows: Move[]; partial: boolean; next_before: number | null };
 type State = { wallet: UrbanDrawWalletSummary; busy?: boolean; error?: string; page?: Page };
@@ -34,9 +46,19 @@ function receipt(row: Move) {
   if (row.kind !== "prehold") return "";
   if (row.settlement === "settled" && Number.isSafeInteger(row.settled_micro) &&
       row.settled_micro !== null && row.settled_micro >= 0) return "实扣 " + amount(row.settled_micro);
-  if (row.settlement === "refunded" && row.settled_micro === 0) return "已退回，实扣 ¥0.0000";
-  if (row.settlement === "preheld") return "待结算";
-  if (row.settlement === "reconcile_needed") return "待对账";
+  if ((row.settlement === "shortfall_open" || row.settlement === "partially_settled") &&
+      Number.isSafeInteger(row.settled_micro) && row.settled_micro !== null && row.settled_micro >= 0) {
+    if (Number.isSafeInteger(row.shortfall_micro) && row.shortfall_micro !== undefined &&
+        row.shortfall_micro !== null && row.shortfall_micro > 0) {
+      return "部分实扣 " + amount(row.settled_micro) + "（待补 " + amount(row.shortfall_micro) + "）";
+    }
+    return "部分实扣 " + amount(row.settled_micro) + "（余额不足待补）";
+  }
+  if ((row.settlement === "refunded" || row.settlement === "zero_cost_released") &&
+      row.settled_micro === 0) return "已退回，实扣 ¥0.0000";
+  if (row.settlement === "preheld" || row.settlement === "reserved") return "待结算";
+  if (row.settlement === "dispatched") return "已派发待结算";
+  if (row.settlement === "reconcile_needed" || row.settlement === "pending_reconcile") return "待对账";
   return "暂无结算回执";
 }
 

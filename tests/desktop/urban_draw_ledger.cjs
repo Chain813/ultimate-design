@@ -69,3 +69,27 @@ test("legacy or failed is not empty, no stale receipts and no raw errors",async 
     assert.doesNotMatch(ui.view(),/暂无钱包流水|实扣|private/);
   }
 });
+test("hardened statuses shortfall_open, pending_reconcile, reserved, dispatched, zero_cost_released render accurately",async t=>{
+  const ui=await mount(t);
+  const req=await ui.click("查看钱包流水");
+  await act(()=>req.resolve(page([
+    {...row(15,-4500,"shortfall_open",5000),shortfall_micro:4905},
+    row(14,-4500,"partially_settled",3000),
+    row(13,-4500,"pending_reconcile"),
+    row(12,-4500,"reserved"),
+    row(11,-4500,"dispatched"),
+    row(10,-4500,"zero_cost_released",0),
+  ])));
+  const out=ui.view();
+  for(const expected of [
+    "部分实扣 ¥0.5000（待补 ¥0.4905）",
+    "部分实扣 ¥0.3000（余额不足待补）",
+    "待对账",
+    "待结算",
+    "已派发待结算",
+    "已退回，实扣 ¥0.0000",
+  ]) {
+    assert.ok(out.includes(expected), "missing: " + expected + " in " + out);
+  }
+  assert.doesNotMatch(out,/暂无结算回执/);
+});
