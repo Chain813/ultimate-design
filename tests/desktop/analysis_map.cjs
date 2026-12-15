@@ -126,6 +126,49 @@ test("the same redraw distinguishes study outlines from hot roads and labels rel
  texts.length=0;renderer.drawMap(canvas,frame("gvi","boundary"),false);
  assert.deepEqual(texts,[]);
 });
+test("plan frame has a truthful north-up scale; tilted or rotated views do not",()=>{
+ const study=frame("gvi","boundary",1000,500);
+ assert.ok(study.bounds && study.bounds[0]<0 && study.bounds[1]<0 && study.bounds[2]>10 && study.bounds[3]>10);
+ const site={...data,boundary:[{type:"Polygon",coordinates:[[[125.332143,43.891999],[125.351067,43.891999],
+ [125.351067,43.908269],[125.332143,43.908269],[125.332143,43.891999]]]}]};
+ const scene=a.makeScene(site,"gvi","boundary",camera,{width:3840,height:2160});
+ const known=[125.31930377547667,43.89109498074895,125.36390622452333,43.90917275852568];
+ scene.bounds.forEach((x,i)=>assert.ok(Math.abs(x-known[i])<1e-10));
+ for (const [pitch,bearing] of [[0,0],[45,0],[0,12]]) {
+   const lens=a.currentLens({getContainer:()=>({clientWidth:200,clientHeight:100}),getPadding:()=>({}),
+     getPitch:()=>pitch,getBearing:()=>bearing,project:([x,y])=>({x:x*20,y:100-y*10}),
+     unproject:([x,y])=>({lng:x/20,lat:(100-y)/10})});
+   const s=a.makeScene(data,"gvi","view",lens,{width:500,height:500});
+   if(!pitch&&!bearing)assert.deepEqual(s.bounds,[2.5,0,7.5,10]);else assert.equal(s.bounds,undefined);
+ }
+});
+test("elevation uses an aligned source before roads, with mandatory credits even without the legend",()=>{
+ const renderer=compile(source("features/analysis/drawMap.ts"),{require:()=>a});
+ const scene=frame("int_r800","boundary",1000,500);
+ const ops=[];
+ const ctx=new Proxy({stroke(){ops.push("street")},drawImage(){ops.push("raster")},fillText(label){ops.push(label)}},
+ {get:(target,name)=>target[name]??(()=>{})});
+ const canvas={width:1000,height:500,getContext:()=>ctx};
+ const layer={image:{width:120,height:100},grid:[120,100],bounds:scene.bounds,coverage:1,resolution_m:[22.3,30.9],source:"glo30"};
+ renderer.drawMap(canvas,scene,true,layer);
+ assert.equal(ops[0],"raster");assert.ok(ops.includes("street"));
+ assert.ok(ops.some(t=>t.includes("地表模型")));
+ assert.ok(ops.some(t=>t.includes("Copernicus WorldDEM-30")));
+ ops.length=0;renderer.drawMap(canvas,scene,false,layer);
+ assert.ok(ops.some(t=>t.includes("Copernicus WorldDEM-30")));
+ assert.throws(()=>renderer.drawMap(canvas,scene,true,{...layer,bounds:[0,0,1,1]}),/范围/);
+});
+test("the study map expands across the sheet without clipping the original redline",()=>{
+ const renderer=compile(source("features/analysis/drawMap.ts"),{require:()=>a});
+ const size={width:3840,height:2160};
+ const first=frame("gvi","boundary",size.width,size.height);
+ const ratio=renderer.drawingArea(size,true,true).zoom;
+ const extended=a.makeScene(data,"gvi","boundary",camera,size,ratio);
+ assert.ok(extended.bounds[0]<first.bounds[0] && extended.bounds[2]>first.bounds[2]);
+ assert.ok(Math.abs(extended.bounds[3]-first.bounds[3])<1e-9);
+ const {zoom,x}=renderer.mapLayout(extended,true,{source:"local"});
+ assert.ok(Math.abs(x)<1e-9 && Math.abs(zoom*extended.fieldWidth-size.width)<1e-9);
+});
 test("current lens accounts for all map padding and uses the real project function",()=>{
  const lens=a.currentLens({getContainer:()=>({clientWidth:1600,clientHeight:900}),
   getPadding:()=>({left:320,right:180,top:60,bottom:40}),project:([x,y])=>({x:x*2+320,y:y*3+60})});

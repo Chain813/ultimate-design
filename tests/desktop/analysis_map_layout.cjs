@@ -30,9 +30,20 @@ function fixture(){
    segments:[{id:1,geometry:line,int_r400:1,int_r800:.7,int_rn:2,choice_norm:0,connectivity:2}]};
  const data=window.bundled?.snapshot??packet;
  window.qa={packet:data,checks:0,mode:"ok",switch:()=>useStudioStore.setState({activeProjectId:"other",mvtRevision:2})};
- window.fetch=async input=>{
+ window.fetch=async (input,opts)=>{
    const url=new URL(String(input),"https://project.invalid");
    const reply=body=>Response.json(body);
+   if(url.pathname.endsWith("/analysis-map/relief")){
+     const body=opts.body;
+     if(body.get("project_id")!==data.project_id||body.get("diagnosis_stamp")!==data.diagnosis_stamp)
+       throw Error("relief not bound to the project");
+     if(!window.bundled?.dem) return Response.json({detail:"需要单波段高程"},{status:422});
+     const dem=window.bundled.dem;
+     if(!body.get("file") || JSON.parse(body.get("bounds")).some((n,i)=>Math.abs(n-dem.bounds[i])>1e-9))
+       throw Error("wrong terrain footprint");
+     window.qa.shades=(window.qa.shades??0)+1;
+     return reply({...dem,...window.bundled.check});
+   }
    if(url.pathname.endsWith("/analysis-map/check")){
      window.qa.checks++;
      if(url.searchParams.get("diagnosis_stamp")!==data.diagnosis_stamp)throw Error("stamp not supplied");
@@ -72,7 +83,14 @@ async function inspect(){
  const canvas=()=>document.querySelector('canvas[aria-label="分析图预览"]');
  const check=msg=>{if(!document.body.innerText.includes(msg))throw Error("missing "+msg+" / "+document.body.innerText)};
  const send=async()=>{const before=window.qa.checks;exportButton().click();await wait(()=>window.qa.checks===before+1,"no ownership check");await sleep(200)};
- check("绿视率");if(!window.bundled)check("缺测 1");
+ check("绿视率");check("未加载高程");if(!window.bundled)check("缺测 1");
+ const attachFile=()=>{
+   const picker=control("本地高程 GeoTIFF");
+   if(!picker || picker.disabled)throw Error("no terrain control");
+   // The API fixture contains the actual derivative; do not ship or duplicate the source GeoTIFF.
+   const dt=new DataTransfer();dt.items.add(new File(["replay"],"relief.tif",{type:"image/tiff"}));
+   picker.files=dt.files;picker.dispatchEvent(new Event("change",{bubbles:true}));
+ };
  if(!canvas()||!canvas().width)throw Error("No preview");
  const visible=el=>{const b=el.getBoundingClientRect();return b.width>30&&b.height>20&&b.top>=0&&b.bottom<=innerHeight+1&&b.left>=0&&b.right<=innerWidth+1};
  if(!visible(canvas())||!visible(exportButton()))throw Error("clipped preview or export");
@@ -80,10 +98,20 @@ async function inspect(){
  if(window.bundled) {
    set("取景范围","boundary");await sleep(100);
    button("4K").click();await sleep(150);
+   if(window.bundled.dem) {
+     attachFile();await sleep(55);
+     if(!exportButton().disabled)throw Error("export allowed before terrain decode");
+     await wait(()=>exportButton()&&!exportButton().disabled,"relief blocked");
+     check("地表模型");check("187 × 65");check("100%");
+   }
    check("图内有效 447");await send();
    set("分析指标","int_r800");await sleep(200);
-   // Independent Web Mercator/Shapely intersection with this 16:9 frame: 313 of 1062 streets.
-   check("局部整合度");check("图内有效 311");check("缺测 2");await send();
+   // Independent Web Mercator/Shapely: 381 streets in the full-width terrain frame; 366 without it.
+   check("局部整合度");check(window.bundled.dem?"图内有效 379":"图内有效 364");check("缺测 2");await send();
+   if(window.bundled.dem){
+     if(window.qa.shades!==1)throw Error("same image fetched again for the same frame");
+     button("移除晕渲").click();await sleep(80);check("未加载高程");
+   }
    document.querySelector('section[aria-label="专题分析图"] input[type="checkbox"]').click();
    await sleep(60);set("宽度（像素）",4097);await sleep(60);set("高度（像素）",2161);await sleep(150);
    check("纯图输出");await send();
@@ -93,6 +121,9 @@ async function inspect(){
  await send();
  set("取景范围","boundary");await sleep(50);set("分析指标","choice_norm");await sleep(100);
  check("穿行度");check("200");
+ attachFile();await wait(()=>document.body.innerText.includes("单波段高程"),"invalid terrain not reported");
+ if(!exportButton().disabled)throw Error("export silently ignored invalid terrain");
+ button("移除晕渲").click();await sleep(100);
  set("宽度（像素）",7680);await sleep(50);set("高度（像素）",4320);await sleep(140);
  await send();
  set("宽度（像素）",60000);await sleep(80);
@@ -133,6 +164,7 @@ async function main(){
  await view.insertCSS(output.find(o=>o.fileName.endsWith(".css")).source);
  if(example) {
    const bundle=JSON.parse(fs.readFileSync(example,"utf8"));
+   if(process.env.UD_RELIEF_SAMPLE)bundle.dem=JSON.parse(fs.readFileSync(process.env.UD_RELIEF_SAMPLE,"utf8"));
    await view.executeJavaScript("window.bundled="+JSON.stringify(bundle)+";void 0");
  }
  await view.executeJavaScript(output.find(o=>o.type==="chunk").code+"\n;void 0");
@@ -151,8 +183,8 @@ async function main(){
  if(!example){
    // Center of the 25% point and the zero-valued Choice segment, in BGRA.
    const pixel=(f,x,y)=>[...nativeImage.createFromPath(f).crop({x,y,width:1,height:1}).toBitmap()];
-   assert.deepEqual(pixel(files[0],480,234),[96,158,62,255]);
-   assert.deepEqual(pixel(files[1],3840,1872),[139,166,25,255]);
+   assert.deepEqual(pixel(files[0],480,240),[110,149,75,255]);
+   assert.deepEqual(pixel(files[1],3840,1922),[139,157,67,255]);
  }
  console.log("OFFLINE PASS",JSON.stringify({result,sizes,files}));
  win.destroy();

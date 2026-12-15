@@ -13,7 +13,12 @@ export const metrics = {
 export type Metric = keyof typeof metrics;
 export type Extent = "view" | "boundary";
 export type Size = {width: number; height: number};
-export type Lens = Size & {project: (p: XY) => XY};
+export type Bounds = [number,number,number,number];
+export type Lens = Size & {project: (p: XY) => XY; northUp?: (p: XY) => XY};
+export type Relief = {
+  image: HTMLImageElement; bounds: Bounds; resolution_m: XY; grid: XY;
+  source: "local" | "glo30"; coverage: number; crs: string;
+};
 export type Owner = {project_id: string; project_version: number; diagnosis_stamp: string};
 export type Snapshot = Owner & {
   points: {id:number; position:XY; gvi:number|null; svf:number|null}[];
@@ -62,9 +67,17 @@ export function currentLens(map: {
   getContainer(): {clientWidth:number;clientHeight:number};
   getPadding(): {top?:number;bottom?:number;left?:number;right?:number};
   project(p:XY): {x:number;y:number};
+  getPitch(): number;
+  getBearing(): number;
+  unproject(p:XY): {lng:number;lat:number};
 }):Lens {
   const {clientWidth,clientHeight}=map.getContainer(), {top=0,bottom=0,left=0,right=0}=map.getPadding();
-  return {width:clientWidth-left-right, height:clientHeight-top-bottom, project(point) {
+  const northUp = map.getPitch?.() === 0 && map.getBearing?.() === 0
+    ? ([x,y]:XY):XY => {
+      const p = map.unproject([left + x, top + y]);
+      return [p.lng,p.lat];
+    } : undefined;
+  return {width:clientWidth-left-right, height:clientHeight-top-bottom, northUp, project(point) {
     const {x,y}=map.project(point);
     return [x-left,y-top];
   }};
@@ -75,10 +88,16 @@ function projection(extent:Extent, rings:XY[][], lens:Lens, size:Size) {
   if (extent==="view") {
     if (lens.width<=0 || lens.height<=0) throw Error("地图可用区域过小，请收起侧栏。");
     const scale=Math.max(w/lens.width,h/lens.height);
-    return (p:XY):XY=>{
+    let bounds: Bounds | undefined;
+    if (lens.northUp) {
+      const [west,north] = lens.northUp([(lens.width-w/scale)/2,(lens.height-h/scale)/2]);
+      const [east,south] = lens.northUp([(lens.width+w/scale)/2,(lens.height+h/scale)/2]);
+      if (west < east && south < north) bounds=[west,south,east,north];
+    }
+    return {bounds, project(p:XY):XY {
       const [x,y]=lens.project(p);
       return [(x-lens.width/2)*scale+w/2,(y-lens.height/2)*scale+h/2];
-    };
+    }};
   }
   // Spherical Web Mercator in angular units. Fit the complete redline, never stretch it.
   const rad=Math.PI/180;
@@ -89,10 +108,15 @@ function projection(extent:Extent, rings:XY[][], lens:Lens, size:Size) {
   }
   if (!(r>l && b>t)) throw Error("请先导入或绘制有效研究红线。");
   const scale=.90*Math.min(w/(r-l),h/(b-t));
-  return (p:XY):XY=>{
+  const unmerc=(y:number)=>Math.atan(Math.sinh(-y))/rad;
+  const bounds:Bounds=[
+    (l+r-w/scale)/2/rad, unmerc((t+b+h/scale)/2),
+    (l+r+w/scale)/2/rad, unmerc((t+b-h/scale)/2)
+  ];
+  return {bounds, project(p:XY):XY {
     const [x,y]=merc(p);
     return [(x-(l+r)/2)*scale+w/2,(y-(t+b)/2)*scale+h/2];
-  };
+  }};
 }
 
 const inside=([x,y]:XY,s:Size)=>x>=0&&x<=s.width&&y>=0&&y<=s.height;
@@ -111,15 +135,19 @@ const visible=(parts:XY[][],size:Size)=>parts.some(part=>part.some((p,i)=>
   inside(p,size)||(i>0 && crosses(part[i-1],p,size))
 ));
 
-export function makeScene(source:Snapshot, metric:Metric, extent:Extent, lens:Lens, size:Size){
+export function makeScene(source:Snapshot, metric:Metric, extent:Extent, lens:Lens, size:Size, fit=1){
+  // Widen the actual geographic study frame when a footer reserves part of the page.
+  // Current-camera mode must keep its exact crop instead of extending beyond the lens.
+  const fieldWidth=extent==="boundary"?size.width/fit:size.width;
+  const field={width:fieldWidth,height:size.height};
   const rings=source.boundary.flatMap(paths);
-  const project=projection(extent,rings,lens,size);
+  const {project,bounds}=projection(extent,rings,lens,field);
   const projectPaths=(g:Geometry)=>paths(g).map(part=>part.map(project));
   const marks:Mark[]=[], values:number[]=[];
   function append(id:number,raw:number|null,parts:XY[][]) {
     const value=valueFor(metric,raw);
     if(value!==null)values.push(value);
-    if(visible(parts,size)) marks.push({id,paths:parts,value,color:noData});
+    if(visible(parts,field)) marks.push({id,paths:parts,value,color:noData});
   }
   if(isPoint(metric)) {
     for(const p of source.points)append(p.id,p[metric],[[project(p.position)]]);
@@ -130,9 +158,9 @@ export function makeScene(source:Snapshot, metric:Metric, extent:Extent, lens:Le
   values.sort((a,b)=>a-b);
   const classes=Math.min(values.length,5);
   const maxima=[...new Set(Array.from({length:classes},(_,i)=>values[Math.ceil((i+1)*values.length/classes)-1]))];
-  const palette=metric==="gvi" ? ["#b86129","#c89538","#a4b846","#3e9e60","#00674e"] :
+  const palette=metric==="gvi" ? ["#b96c49","#d1a350","#a4b66a","#4b956e","#146755"] :
     metric==="svf" ? ["#60637b","#617ca1","#4b9abd","#1683ad","#005080"] :
-    ["#275cb6","#0788ad","#19a68b","#e69925","#d13c42"];
+    ["#436fa4","#438aa7","#439d8b","#d69943","#bb4940"];
   const legend=maxima.map((max,i)=>({max,count:0,color:palette[maxima.length===1?2:Math.round(i*4/(maxima.length-1))]}));
   let valid=0;
   for(const m of marks){
@@ -140,10 +168,10 @@ export function makeScene(source:Snapshot, metric:Metric, extent:Extent, lens:Le
     const bucket=legend.find(b=>m.value!<=b.max)!;
     m.color=bucket.color;bucket.count++;valid++;
   }
-  return {metric,size,marks,legend,valid,missing:marks.length-valid,minimum:values[0],
+  return {metric,size,bounds,fieldWidth,marks,legend,valid,missing:marks.length-valid,minimum:values[0],
     unlocated:isPoint(metric)?source.unlocated_points:source.unlocated_segments,
     boundary:rings.map(r=>r.map(project)),
-    roads:source.roads.flatMap(projectPaths).filter(part=>visible([part],size))};
+    roads:source.roads.flatMap(projectPaths).filter(part=>visible([part],field))};
 }
 
 export function nearest(scene:Scene, [x,y]:XY, radius:number){

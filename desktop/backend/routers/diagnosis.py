@@ -7,7 +7,7 @@ import logging
 import math
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Response
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Response, UploadFile
 
 from desktop.backend.deps import sse_response, verify_session_token
 from desktop.backend.project_layer_settings import LayerConflict, _active_dir
@@ -638,6 +638,24 @@ def check_analysis_map(project_id: str, diagnosis_stamp: str) -> dict[str, Any]:
     if scope["diagnosis_stamp"] != diagnosis_stamp:
         raise HTTPException(409, "工程数据已变化，请重新打开分析图。")
     return scope
+
+
+@router.post("/analysis-map/relief")
+def create_analysis_relief(
+    project_id: str = Form(...), diagnosis_stamp: str = Form(...),
+    bounds: str = Form(...), file: UploadFile = File(...),
+) -> dict[str, Any]:
+    """Only render the supplied raster, never open a client-provided path."""
+    from src.engines.map_relief import make_relief
+
+    check_analysis_map(project_id, diagnosis_stamp)
+    if file.size is not None and file.size > 64 * 1024**2:
+        raise HTTPException(413, "请先将高程裁至研究区及周边，文件限 64 MiB。")
+    try:
+        layer = make_relief(file.file, file.filename or "", json.loads(bounds))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return {**check_analysis_map(project_id, diagnosis_stamp), **layer}
 
 
 @router.get("/analysis-map")

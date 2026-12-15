@@ -1,12 +1,13 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Map as MapLibre } from "maplibre-gl";
 import { apiGet } from "../../services/apiClient";
+import { useRelief } from "./useRelief";
 import { useStudioStore } from "../../store/useStudioStore";
 import {
   currentLens, editSize, isPoint, makeScene, metrics, nearest, sameOwner, sizeProblem,
   type Extent, type Metric, type Owner, type Size, type Snapshot
 } from "./analysisScene";
-import { drawMap, labelValue, mapLayout, memoryGiB, renderPng } from "./drawMap";
+import { drawMap, drawingArea, labelValue, mapLayout, memoryGiB, renderPng } from "./drawMap";
 
 const endpoint = "/api/v1/diagnosis/analysis-map";
 const field = "h-8 rounded-lg border border-slate-200 bg-white px-2 text-xs font-medium disabled:opacity-50";
@@ -25,6 +26,7 @@ export function AnalysisMap({map, project, version, revision, hasBoundary, initi
   }));
   const [ratio,setRatio] = useState<number|null>(()=>lens.width/lens.height);
   const [legend, setLegend] = useState(true);
+  const [file,selectFile] = useState<File>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [info, setInfo] = useState("");
@@ -61,10 +63,15 @@ export function AnalysisMap({map, project, version, revision, hasBoundary, initi
   const sizeError = sizeProblem(size, memoryGiB());
   const composition = useMemo(() => {
     if (!data || sizeError) return {};
-    try { return {scene:makeScene(data,metric,extent,lens,size)}; }
+    const area=drawingArea(size,legend,!!file);
+    try { return {scene:makeScene(data,metric,extent,lens,size,area.zoom)}; }
     catch(e) { return {problem:(e as Error).message}; }
-  }, [data,metric,extent,lens,size,sizeError]);
+  }, [data,metric,extent,lens,size,sizeError,legend,file]);
   const {scene} = composition;
+  const picker = useRef<HTMLInputElement>(null);
+  const terrain = useRelief(file,data,scene?.bounds);
+  const relief = terrain.layer;
+  const canFit = hasBoundary && !!data?.boundary.length;
   const rendered = useRef<typeof scene>(undefined);
   useLayoutEffect(() => {
     setInfo(""); setNotice("");
@@ -76,14 +83,14 @@ export function AnalysisMap({map, project, version, revision, hasBoundary, initi
     target.width = Math.round(size.width*scale);
     target.height = Math.round(size.height*scale);
     try {
-      drawMap(target,scene,legend);
+      drawMap(target,scene,legend,relief);
       rendered.current=scene;
     } catch(e) {setError((e as Error).message);}
     return () => {rendered.current=undefined;};
-  }, [scene,legend,data,size]);
+  }, [scene,legend,data,size,relief,terrain.blocked]);
 
   async function save() {
-    if (!data || !scene?.valid || busy || rendered.current!==scene) return;
+    if (!data || !scene?.valid || busy || terrain.blocked || rendered.current!==scene) return;
     const current = () => {
       const s = useStudioStore.getState();
       return rendered.current===scene && s.activeProjectId===project && s.mvtRevision===revision &&
@@ -92,7 +99,7 @@ export function AnalysisMap({map, project, version, revision, hasBoundary, initi
     if (!current()) return;
     setBusy(true);setError("");setNotice("");
     try {
-      const blob = await renderPng(scene,legend);
+      const blob = await renderPng(scene,legend,relief);
       if (!current()) return;
       const check = await apiGet<Owner>(endpoint+"/check", {project_id:project, diagnosis_stamp:data.diagnosis_stamp});
       if (!current()) return;
@@ -114,7 +121,7 @@ export function AnalysisMap({map, project, version, revision, hasBoundary, initi
   function pick(event:React.PointerEvent<HTMLCanvasElement>) {
     if(!scene) return;
     const rect=event.currentTarget.getBoundingClientRect();
-    const {x,zoom}=mapLayout(scene,legend);
+    const {x,zoom}=mapLayout(scene,legend,relief);
     const px=(event.clientX-rect.left)*size.width/rect.width;
     const py=(event.clientY-rect.top)*size.height/rect.height;
     const hit=nearest(scene,[(px-x)/zoom,py/zoom],10*size.width/rect.width/zoom);
@@ -123,7 +130,7 @@ export function AnalysisMap({map, project, version, revision, hasBoundary, initi
 
   const syntax = data?.syntax;
   const scope = syntax?.scope_mode==="boundary" ? "红线" : syntax?.scope_mode==="custom_polygon" ? "手绘范围" : "全路网";
-  const issue = error || sizeError || composition.problem || (!data?"":!isPoint(metric) && !data.segments.length
+  const issue = error || sizeError || terrain.issue || composition.problem || (!data?"":!isPoint(metric) && !data.segments.length
     ? "没有当前工程的有效句法结果，请在「空间句法」计算后再查看。"
     : isPoint(metric)&&!data.points.length ? "请导入带经纬度的街景指标表。GVI 为百分数，GVI_ratio 为 0–1 比例。"
     : !scene?.valid ? "此范围没有有效观测值，请调整取景或切换指标。" : "");
@@ -149,8 +156,24 @@ export function AnalysisMap({map, project, version, revision, hasBoundary, initi
         <label className="flex items-center gap-1.5">
           <input type="checkbox" checked={legend} disabled={busy} onChange={e=>setLegend(e.target.checked)}/>带图例
         </label>
+        <input ref={picker} type="file" hidden accept=".tif,.tiff" aria-label="本地高程 GeoTIFF"
+          disabled={busy || (!scene?.bounds && !canFit)}
+          onChange={e=>{
+            const selected=e.currentTarget.files?.[0];
+            if(!selected)return;
+            if(!scene?.bounds)setExtent("boundary");
+            selectFile(selected);
+            e.currentTarget.value="";
+          }}/>
+        <button type="button" className={field} disabled={busy || (!scene?.bounds && !canFit)}
+          title="选择带坐标系的单波段高程 GeoTIFF，垂直单位为米。倾斜视角将改用红线俯视。"
+          onClick={()=>picker.current?.click()}>
+          {file?"更换高程":scene?.bounds?"高程晕渲":"俯视晕渲"}
+        </button>
+        {file&&<button type="button" className={field} disabled={busy}
+          onClick={()=>selectFile(undefined)}>移除晕渲</button>}
         <button type="button" className="ml-auto h-9 rounded-xl bg-[#0066cc] px-4 font-semibold text-white disabled:opacity-45"
-          onClick={save} disabled={busy || !scene?.valid || !!sizeError}>{busy?"正在绘图…":"导出 PNG"}</button>
+          onClick={save} disabled={busy || !scene?.valid || !!sizeError || terrain.blocked}>{busy?"正在绘图…":"导出 PNG"}</button>
       </header>
 
       <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -173,10 +196,10 @@ export function AnalysisMap({map, project, version, revision, hasBoundary, initi
       </div>
 
       <div className="relative flex min-h-[180px] flex-1 items-center justify-center overflow-hidden rounded-xl border border-slate-200 bg-[#e0e7ee]">
-        {scene ? <canvas aria-label="分析图预览" ref={preview} onPointerMove={pick} onPointerDown={pick}
+        {scene && !terrain.blocked ? <canvas aria-label="分析图预览" ref={preview} onPointerMove={pick} onPointerDown={pick}
           onPointerLeave={()=>setInfo("")}
           className="max-h-full max-w-full cursor-crosshair shadow-sm" style={{aspectRatio:size.width+"/"+size.height}}/>
-          : <span>{issue?"等待调整":"正在读取本工程的测量数据…"}</span>}
+          : <span>{issue?"等待调整":terrain.blocked?"正在计算晕渲…":"正在读取本工程的测量数据…"}</span>}
         {info && <output className="absolute left-2 top-2 rounded-lg bg-white px-3 py-2 shadow-sm">{info}</output>}
       </div>
       {issue && <div role="alert" className="rounded-lg bg-amber-50 p-2 font-medium text-amber-900">{issue}</div>}
@@ -188,8 +211,9 @@ export function AnalysisMap({map, project, version, revision, hasBoundary, initi
           {syntax.include_footpaths?" · 含步道":""}
           {metric==="int_r400"||metric==="int_r800"?" · 路网距离为估算值":""}
         </span> : null}
+        <span role="status">{terrain.label}</span>
         <span>{data.roads.length?"工程道路":"无工程道路"} · {data.boundary.length?"红线":"无研究红线"}</span>
-        <span>{extent==="view"?"按当前相机居中取景，改比例会裁切":"红线完整入图，不裁剪数据"} · {legend?"按全部有效值相对分级":"纯图输出"}</span>
+        <span>{extent==="view"?"按当前相机居中取景，改比例会裁切":"红线完整入图，不裁剪数据"} · {legend?"按全部有效值相对分级":relief?"无图例 · 保留高程来源":"纯图输出"}</span>
         <span role="status" className="text-blue-800">{notice}</span>
       </div>}
     </section>

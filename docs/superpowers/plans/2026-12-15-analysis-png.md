@@ -31,3 +31,10 @@
 - PASS: `UD_TEST_ELECTRON=<electron executable> node tests/desktop/analysis_map_layout.cjs` in a temporary profile with isolated network and synthetic API, PNG download and decode at 960×540 and 7680×4320. Rejected oversized/no-value outputs, stale confirmation and project switch.
 - PASS: run `python -m pytest -o addopts='' -s -q tests/desktop/test_analysis_map.py::test_bundled_demo_recompute_and_export_snapshot`; give the printed temporary fixture path as `UD_ANALYSIS_SAMPLE` to the Electron test. The real FastAPI recomputation was replayed at the renderer boundary. Downloaded and decoded 3840×2160 GVI (447 valid), 3840×2160 R800 m (311 valid + 2 unavailable in frame) and 4097×2161 legend-free output. Spot-checked the original downloads without a screenshot or resize.
 - Not a test of the live installed build, external tile services, or all machines' memory capacities.
+
+### 4. Optional elevation layer
+- [x] Add a local-only GeoTIFF endpoint and project-stamp checks. Test known terrain orientation, NoData transparency, GeoTIFF pixel offsets, projected equivalents, empty and mismatching inputs.
+- [x] Add the local file control, footprint matching and underlay in the existing vector renderer. Keep effective sampling and data attribution separate from requested PNG pixels. Offer a scale and north only on an aligned map.
+- [x] Verify computed GLO-30 over the bundled Changchun project, inspect revised exports and rerun the no-elevation checks. No source raster committed.
+
+Local result: 54 Python and 29 Node tests passed, TypeScript + Vite build passed. Run the local-only optional integration case with `UD_TEST_GLO30` and comma-separated WGS84 `UD_TEST_VIEW`; supply the resulting `relief.json` as `UD_RELIEF_SAMPLE` to the Electron test above. Full-width north-up frame with both legend and attribution: [125.31567334358,43.89109498075,125.36753665642,43.90917275853]. Its wider context contains 381 road segments (379 valid, two missing), confirmed independently with Shapely. A 187 × 65 source-resolution derivative underlays both 3840 × 2160 maps. The original study polygon and GVI point count did not change.
