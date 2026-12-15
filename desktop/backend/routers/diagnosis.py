@@ -658,6 +658,63 @@ def create_analysis_relief(
     return {**check_analysis_map(project_id, diagnosis_stamp), **layer}
 
 
+_CONTEXT_LIMIT = 20_000
+
+
+@router.get("/analysis-map/context")
+def get_analysis_context(project_id: str, diagnosis_stamp: str, bounds: str) -> dict[str, Any]:
+    """Screen intersecting features only. Preserve geometry, including holes beyond the redline."""
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+    check_analysis_map(project_id, diagnosis_stamp)
+    try:
+        frame = json.loads(bounds)
+        if not isinstance(frame, list):
+            raise ValueError()
+        west, south, east, north = map(float, frame)
+        if not (-180 <= west < east <= 180 and -85.051129 <= south < north <= 85.051129):
+            raise ValueError()
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise HTTPException(422, "请重新选择有效画框。") from exc
+    engine = get_spatial_engine_v2()
+    extent = [west, south, east, north]
+    omitted = []
+    layers = {}
+    with engine._get_project_lock(project_id):
+        db = engine._get_connection(project_id)
+        for table, geom_type in (("buildings", "POLYGON"), ("water", "POLYGON"), ("rails", "LINESTRING")):
+            layers[table] = []
+            if not engine._table_exists(db, table):
+                continue
+            rows = db.execute(f"""
+                WITH area AS (SELECT ST_MakeEnvelope(?, ?, ?, ?) AS box),
+                hits AS MATERIALIZED (
+                    SELECT geom FROM {table}, area
+                    WHERE geom && box AND ST_GeometryType(geom) IN ('{geom_type}', 'MULTI{geom_type}')
+                      AND ST_IsValid(geom) AND ST_Intersects(geom, box)
+                      AND ST_XMin(geom) >= -180 AND ST_XMax(geom) <= 180
+                      AND ST_YMin(geom) >= -85.051129 AND ST_YMax(geom) <= 85.051129
+                    LIMIT {_CONTEXT_LIMIT + 1}
+                )
+                SELECT CASE WHEN count(*) OVER () <= {_CONTEXT_LIMIT}
+                             AND sum(ST_NPoints(geom)) OVER () <= 300000
+                       THEN ST_AsGeoJSON(geom) END
+                FROM hits
+            """, extent).fetchall()
+            if rows and rows[0][0] is None:
+                omitted.append(table)
+            else:
+                layers[table] = [json.loads(g) for (g,) in rows]
+    return {**check_analysis_map(project_id, diagnosis_stamp), **layers, "bounds": extent, "omitted": omitted}
+
+
+def _road_fields(db, table: str) -> tuple[str, str]:
+    # Imported unnamed roads can carry this same fallback name. It is not proof of planned status.
+    fields = {col[0] for col in db.execute(f"DESCRIBE {table}").fetchall()}
+    planning = "COALESCE(trim(name) = '规划道路', FALSE)" if "name" in fields else "FALSE"
+    return ("level" if "level" in fields else "NULL"), planning
+
+
 @router.get("/analysis-map")
 def get_analysis_map(project_id: str) -> dict[str, Any]:
     """Unclipped, local vector geometry. Only public measurement fields leave DuckDB."""
@@ -676,15 +733,21 @@ def get_analysis_map(project_id: str) -> dict[str, Any]:
             AND ST_XMin(geom) >= -180 AND ST_XMax(geom) <= 180
             AND ST_YMin(geom) >= -85.05112878 AND ST_YMax(geom) <= 85.05112878
         """
-        def shapes(table, dim):
-            if not engine._table_exists(db, table):
-                return []
-            return [json.loads(r[0]) for r in db.execute(
-                f"SELECT ST_AsGeoJSON(geom) FROM {table} WHERE {valid} AND ST_Dimension(geom)={dim}"
+        boundary = []
+        if engine._table_exists(db, "boundary"):
+            boundary = [json.loads(r[0]) for r in db.execute(
+                f"SELECT ST_AsGeoJSON(geom) FROM boundary WHERE {valid} AND ST_Dimension(geom)=2"
             ).fetchall()]
-
-        boundary = shapes("boundary", 2)
-        roads = shapes("roads", 1)
+        roads = []
+        if engine._table_exists(db, "roads"):
+            level, planning = _road_fields(db, "roads")
+            roads = [
+                {**json.loads(geom), "level": rank, "planning_label": label}
+                for geom, rank, label in db.execute(
+                    f"SELECT ST_AsGeoJSON(geom), {level}, {planning} FROM roads "
+                    f"WHERE {valid} AND ST_Dimension(geom)=1"
+                ).fetchall()
+            ]
         points = [
             {"id": pid, "position": [x, y], "gvi": gvi, "svf": svf}
             for pid, x, y, gvi, svf in db.execute("""
@@ -696,14 +759,15 @@ def get_analysis_map(project_id: str) -> dict[str, Any]:
         ]
         segments = []
         if syntax:
+            _, planning = _road_fields(db, "road_syntax_v2")
             rows = db.execute(f"""
-                SELECT road_id, ST_AsGeoJSON(geom), int_r400, int_r800, int_rn, choice_norm, connectivity
+                SELECT road_id, ST_AsGeoJSON(geom), {planning}, int_r400, int_r800, int_rn, choice_norm, connectivity
                 FROM road_syntax_v2 WHERE {valid} AND ST_Dimension(geom)=1 ORDER BY road_id
             """).fetchall()
             metrics = ("int_r400", "int_r800", "int_rn", "choice_norm", "connectivity")
-            for rid, geometry, *values in rows:
+            for rid, geometry, label, *values in rows:
                 segments.append({
-                    "id": rid, "geometry": json.loads(geometry),
+                    "id": rid, "geometry": json.loads(geometry), "planning_label": label,
                     **{key: float(value) if value is not None and math.isfinite(value) else None
                        for key, value in zip(metrics, values, strict=True)},
                 })

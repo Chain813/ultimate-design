@@ -5,6 +5,7 @@ No downloads, inferred location, storage of DEMs or use of the building-shadow m
 from __future__ import annotations
 
 import base64
+import hashlib
 from io import BytesIO
 import math
 import re
@@ -20,6 +21,8 @@ from src.engines.rs_imagery_extractor import _parse_geokey_info
 
 _GEOD = Geod(ellps="WGS84")
 _MAX_GRID = 1024
+# Exact, unresampled v1 teaching crop; its filename can change after download.
+_TEACHING_DSM = "3e2127332dce345de10bcd0b7efce04bf34256deeb1a529b5d02536fdaab8820"
 
 
 def _read(stream: BinaryIO):
@@ -108,7 +111,11 @@ def make_relief(stream: BinaryIO, name: str, bounds: list[float]):
     rgba, coverage = _illuminate(sample, span_x / width, span_y / height)
     encoded = BytesIO()
     Image.fromarray(rgba).save(encoded, format="PNG")
-    copernicus = (crs.to_epsg() == 4326 and elevations.shape[0] == 3600
+    is_crop = False
+    if elevations.shape == (289, 325):
+        stream.seek(0)
+        is_crop = hashlib.file_digest(stream, "sha256").hexdigest() == _TEACHING_DSM
+    copernicus = is_crop or (crs.to_epsg() == 4326 and elevations.shape[0] == 3600
                   and math.isclose(dy, 1 / 3600)
                   and re.fullmatch(r"Copernicus_DSM_COG_10_[NS]\d{2}_00_[EW]\d{3}_00_DEM\.tiff?", name, re.I))
     return {

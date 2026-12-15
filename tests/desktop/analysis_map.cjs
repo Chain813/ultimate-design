@@ -169,6 +169,63 @@ test("the study map expands across the sheet without clipping the original redli
  const {zoom,x}=renderer.mapLayout(extended,true,{source:"local"});
  assert.ok(Math.abs(x)<1e-9 && Math.abs(zoom*extended.fieldWidth-size.width)<1e-9);
 });
+test("light basemap uses whole footprints, hides unknown names without editing solver input",()=>{
+ const known={...line,level:1},fallback={...line,level:3,planning_label:true};
+ const example={...data,roads:[known,fallback],segments:[{...data.segments[0],planning_label:true}]};
+ const base=a.makeScene(example,"int_r800","view",camera,{width:1000,height:500});
+ assert.equal(base.roads.length,1);assert.equal(base.roadTiers[0].length,1);
+ assert.equal(base.valid,1);assert.equal(base.hasUnverified,true);
+ const detail={buildings:[{type:"Polygon",coordinates:[border.coordinates[0],[[1,1],[2,1],[2,2],[1,1]]]}],
+   water:[border],rails:[line]};
+ const all={roads:true,boundary:true,buildings:true,water:true,rails:true};
+ const shown=a.selectLayers(a.projectContext(base,detail),all,true);
+ assert.equal(shown.buildings[0].length,2);assert.deepEqual(shown.rails[0][0],[-100,250]);
+ assert.equal(shown.water.length,1);assert.deepEqual(shown.marks,base.marks);
+ const off=a.selectLayers(a.projectContext(base,detail),{...all,buildings:false,boundary:false,roads:false},true);
+ assert.equal(off.buildings.length,0);assert.equal(off.roads.length,0);assert.equal(off.boundary.length,0);
+ assert.equal(shown.boundary.length,1);assert.deepEqual(off.marks,shown.marks);
+ const renderer=compile(source("features/analysis/drawMap.ts"),{require:()=>a});
+ const labels=[],fills=[];
+ const ctx=new Proxy({fill(rule){fills.push(rule)},fillText(label){labels.push(label)}},
+  {get:(target,name)=>target[name]??(()=>{})});
+ renderer.drawMap({width:1000,height:500,getContext:()=>ctx},shown,true);
+ assert.ok(fills.includes("evenodd"));assert.ok(labels.some(s=>s.includes("含现状未核实路段")));
+});
+test("base-only export has no measured colors, hit targets or misleading legend; decoration cannot fill an empty page",()=>{
+ const base=frame("gvi","view",1000,500);
+ const off={roads:false,boundary:false,buildings:false,water:false,rails:false};
+ const plain=a.selectLayers(base,{...off,roads:true},false);
+ assert.ok(a.hasContent(plain));assert.equal(plain.marks.length,0);
+ assert.equal(plain.legend.length,0);assert.equal(plain.valid,0);assert.equal(plain.missing,0);
+ assert.equal(a.nearest(plain,[100,250],20),null);
+ assert.equal(a.hasContent(a.selectLayers(base,off,false)),false);
+ assert.equal(a.hasContent(a.selectLayers(base,off,false),{coverage:0}),false);
+ assert.equal(a.hasContent(a.selectLayers(base,off,false),{coverage:1}),true);
+ assert.equal(a.hasContent(a.selectLayers(base,off,true)),true);
+ assert.equal(a.hasContent(a.selectLayers(frame("svf","view",1000,500),{...off,roads:true},true)),false);
+ const renderer=compile(source("features/analysis/drawMap.ts"),{require:()=>a});
+ const labels=[];
+ const ctx=new Proxy({fillText(label){labels.push(label)}},{get:(target,name)=>target[name]??(()=>{})});
+ renderer.drawMap({width:1000,height:500,getContext:()=>ctx},plain,true);
+ assert.ok(labels.includes("项目底图"));assert.ok(labels.includes("道路"));
+ assert.ok(!labels.some(s=>/分位|灰度|GVI|缺测|绿视率|有效|研究红线/.test(s)));
+ assert.equal(base.marks.length,9);assert.equal(base.legend.length,5);
+});
+test("only actually visible context can enable export, including filled surroundings but not a courtyard or enclosing outline",()=>{
+ const box=(s,e)=>[[s,s],[e,s],[e,e],[s,e],[s,s]];
+ const border={type:"Polygon",coordinates:[box(-1,11)]};
+ const surrounding={type:"Polygon",coordinates:[box(-3,13)]};
+ const courtyard={type:"Polygon",coordinates:[box(-3,13),box(-2,12)]};
+ const elsewhere={type:"Polygon",coordinates:[box(17,27)]};
+ const base=a.makeScene({...data,boundary:[border],roads:[]},"gvi","view",camera,{width:1000,height:500});
+ const flags={roads:true,boundary:true,buildings:true,water:true,rails:true};
+ const context={buildings:[courtyard,elsewhere],rails:[{type:"LineString",coordinates:[[20,20],[30,30]]}],water:[]};
+ const empty=a.selectLayers(a.projectContext(base,context),flags,false);
+ assert.equal(empty.boundary.length,0);assert.equal(empty.buildings.length,0);assert.equal(empty.rails.length,0);
+ assert.equal(a.hasContent(empty),false);
+ const filled=a.selectLayers(a.projectContext(base,{...context,water:[surrounding]}),flags,false);
+ assert.equal(filled.water.length,1);assert.equal(a.hasContent(filled),true);
+});
 test("current lens accounts for all map padding and uses the real project function",()=>{
  const lens=a.currentLens({getContainer:()=>({clientWidth:1600,clientHeight:900}),
   getPadding:()=>({left:320,right:180,top:60,bottom:40}),project:([x,y])=>({x:x*2+320,y:y*3+60})});

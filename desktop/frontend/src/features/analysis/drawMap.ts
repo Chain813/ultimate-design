@@ -1,4 +1,4 @@
-import { isPoint, metrics, noData, sizeProblem, type Scene, type XY, type Relief } from "./analysisScene";
+import { baseLabels, hasContent, isPoint, metrics, noData, sizeProblem, type Scene, type XY, type Relief } from "./analysisScene";
 
 function trace(ctx: CanvasRenderingContext2D, parts: XY[][]) {
   ctx.beginPath();
@@ -69,7 +69,8 @@ function legend(ctx: CanvasRenderingContext2D, scene: Scene, top: number, unit: 
     ctx.fillText("研究红线",x+37*unit,baseline);
   }
   ctx.fillStyle="#46586b";
-  const note=scene.metric==="gvi"?"全样本分位 · 不代表达标":"全样本分位 · 相对高低";
+  const note=scene.metric==="gvi"?"全样本分位 · 不代表达标"
+    :scene.hasUnverified?"全样本分位 · 含现状未核实路段":"全样本分位 · 相对高低";
   ctx.fillText(note,width*.355,baseline,width*.19);
   scaleBar(ctx,scene,baseline,unit,zoom);
   ctx.textAlign="right";
@@ -117,8 +118,76 @@ export function mapLayout(scene:Scene, showLegend:boolean, relief?:Relief) {
   return {unit,zoom,x:(scene.size.width-scene.fieldWidth*zoom)/2};
 }
 
+function polygons(ctx:CanvasRenderingContext2D, features:XY[][][], fill:string, edge:string, pen:number) {
+  ctx.fillStyle=fill;
+  ctx.strokeStyle=edge;
+  ctx.lineWidth=pen;
+  for(const rings of features) {
+    ctx.beginPath();
+    for(const ring of rings){
+      if(!ring.length)continue;
+      ctx.moveTo(...ring[0]);
+      for(let i=1;i<ring.length;i++)ctx.lineTo(...ring[i]);
+      ctx.closePath();
+    }
+    // Even-odd is per feature: courtyards are holes; separate neighboring polygons don't cancel.
+    ctx.fill("evenodd");
+    ctx.stroke();
+  }
+}
+
+function contextLayers(ctx:CanvasRenderingContext2D, scene:Pick<Scene,"water"|"buildings"|"rails"|"roadTiers">, unit:number) {
+  ctx.save();
+  polygons(ctx,scene.water,"rgba(150,198,214,.76)","#a1becd",.42*unit);
+  polygons(ctx,scene.buildings,"rgba(144,155,164,.54)","rgba(112,131,146,.52)",.23*unit);
+  if(scene.rails.length){
+    ctx.strokeStyle="rgba(111,115,127,.56)";
+    ctx.lineWidth=.68*unit;
+    trace(ctx,scene.rails);
+    ctx.strokeStyle="#f3f2f0";
+    ctx.lineWidth=.33*unit;
+    ctx.setLineDash([2*unit,2*unit]);
+    trace(ctx,scene.rails);
+    ctx.setLineDash([]);
+  }
+  // Road hierarchy is read from the project's own level field, independent of syntax scores.
+  for(const pass of [0,1]){
+    ctx.strokeStyle=pass===0?"#abb9c1":"#fcfcf9";
+    for(let i=scene.roadTiers.length-1;i>=0;i--){
+      if (!scene.roadTiers[i].length) continue;
+      ctx.lineWidth=([3.0,2.0,1.28,.92][i]+(pass===0?.68:0))*unit;
+      trace(ctx,scene.roadTiers[i]);
+    }
+  }
+  ctx.restore();
+}
+
+function baseLegend(ctx:CanvasRenderingContext2D, scene:Scene, top:number, unit:number, zoom:number, shaded:boolean) {
+  const baseline=top+22*unit;
+  ctx.fillStyle="#172b40";
+  ctx.font="600 "+16*unit+"px 'Microsoft YaHei',sans-serif";
+  ctx.fillText("项目底图",16*unit,baseline);
+  ctx.font="500 "+13*unit+"px 'Microsoft YaHei',sans-serif";
+  if(shaded)ctx.fillText("高程晕渲",116*unit,baseline);
+  scaleBar(ctx,scene,baseline,unit,zoom);
+  let x=16*unit;
+  const y=top+46*unit;
+  for(const key of Object.keys(baseLabels) as (keyof typeof baseLabels)[]) {
+    if(!scene[key].length)continue;
+    const line:XY[][]=[[[x,y],[x+30*unit,y]]];
+    const rectangle:XY[][][]=[[[[x,y-5*unit],[x+30*unit,y-5*unit],[x+30*unit,y+5*unit],[x,y+5*unit]]]];
+    if(key==="boundary")studyOutline(ctx,line,unit);
+    else contextLayers(ctx,{buildings:key==="buildings"?rectangle:[],water:key==="water"?rectangle:[],
+      rails:key==="rails"?line:[],roadTiers:key==="roads"?[line]:[]},unit);
+    ctx.fillStyle="#30465b";
+    ctx.fillText(baseLabels[key],x+38*unit,y+4*unit);
+    x+=130*unit;
+  }
+}
+
 export function drawMap(canvas: HTMLCanvasElement, scene: Scene, showLegend: boolean, relief?:Relief) {
-  const ctx = canvas.getContext("2d", {alpha: false});
+  // Frequent preview readback and PNG serialization must not switch rasterizers mid-session.
+  const ctx = canvas.getContext("2d", {alpha:false,willReadFrequently:true});
   if (!ctx) throw Error("本机无法创建画布，请减小尺寸。");
   const {width,height} = scene.size;
   const {unit,zoom,x} = mapLayout(scene,showLegend,relief);
@@ -139,9 +208,7 @@ export function drawMap(canvas: HTMLCanvasElement, scene: Scene, showLegend: boo
     ctx.imageSmoothingQuality="high";
     ctx.drawImage(relief.image,0,0,scene.fieldWidth,height);
   }
-  ctx.lineWidth = unit * 1.08;
-  ctx.strokeStyle = relief ? "#b6c2c6" : "#c8d3dc";
-  trace(ctx,scene.roads);
+  contextLayers(ctx,scene,unit);
   const points = isPoint(scene.metric);
   const weights=new Map(scene.legend.map((bin,i)=>[bin.color,1.24+1.05*i/Math.max(1,scene.legend.length-1)]));
   for (const mark of scene.marks) {
@@ -164,7 +231,8 @@ export function drawMap(canvas: HTMLCanvasElement, scene: Scene, showLegend: boo
   const top=height*zoom;
   ctx.fillStyle="#ffffff";
   ctx.fillRect(0,top,width,height-top);
-  if (showLegend) legend(ctx,scene,top,unit,zoom);
+  if (showLegend && scene.theme) legend(ctx,scene,top,unit,zoom);
+  if (showLegend && !scene.theme) baseLegend(ctx,scene,top,unit,zoom,!!relief);
   if (relief) credits(ctx,scene,relief,unit);
 }
 
@@ -173,12 +241,12 @@ export const memoryGiB = () => (navigator as Navigator & {deviceMemory?:number})
 export async function renderPng(scene:Scene, showLegend:boolean, relief?:Relief): Promise<Blob> {
   const {width,height} = scene.size;
   const issue = sizeProblem(scene.size, memoryGiB());
-  if (issue || !scene.valid) throw Error(issue || "当前范围没有有效测量值。");
+  if (issue || !hasContent(scene,relief)) throw Error(issue || "请至少选择一个在画面内有数据的图层。");
   const target = document.createElement("canvas");
   try {
     target.width = width;
     target.height = height;
-    const ctx = target.getContext("2d", {alpha:false});
+    const ctx = target.getContext("2d", {alpha:false,willReadFrequently:true});
     if (!ctx || target.width!==width || target.height!==height) throw Error();
     // Verify an actual backing store, not only the reflected HTML attributes.
     ctx.fillStyle = "#296498";

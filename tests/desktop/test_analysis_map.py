@@ -116,6 +116,47 @@ def test_reject_project_switch_during_snapshot(scene, monkeypatch):
         assert c.get("analysis-map", params={"project_id": PID}).status_code == 409
 
 
+def test_basemap_returns_whole_features_and_keeps_unknown_roads_out_of_the_base(scene, monkeypatch):
+    engine, db, registry = scene
+    prepare(db)
+    db.execute("""
+        CREATE OR REPLACE TABLE buildings AS SELECT 'not exported' AS hist_name, ST_GeomFromText(wkt) AS geom
+            FROM (VALUES
+                ('POLYGON ((104 30,104.1 30,104.1 30.1,104 30.1,104 30),(104.03 30.03,104.05 30.03,104.05 30.05,104.03 30.05,104.03 30.03))'),
+                ('POLYGON ((106 33,106.1 33,106.1 33.1,106 33.1,106 33))')
+            ) t(wkt);
+        CREATE TABLE rails AS SELECT ST_GeomFromText('LINESTRING(103 30.03,105 30.03)') geom;
+        ALTER TABLE roads ADD COLUMN name VARCHAR DEFAULT '规划道路';
+        ALTER TABLE roads ADD COLUMN level INTEGER DEFAULT 2;
+        ALTER TABLE road_syntax_v2 ADD COLUMN name VARCHAR DEFAULT '规划道路'
+    """)
+    saved = {"project_id": PID, "project_version": 1, "diagnosis_stamp": "1:1", "total_segments": 2}
+    monkeypatch.setattr(engine, "load_stage_bus_flat", lambda *_: {f"04_{api.SK.SPATIAL_SYNTAX}":saved})
+    with client_for(scene,monkeypatch) as c:
+        params = {"project_id":PID, "diagnosis_stamp":"1:1", "bounds":"[104.02,30.02,104.06,30.06]"}
+        packet=c.get("analysis-map",params={"project_id":PID}).json()
+        assert len(packet["segments"])==2 and packet["segments"][0]["planning_label"]
+        assert packet["roads"][0]["planning_label"] and packet["roads"][0]["level"]==2
+        def context(**options):
+            return c.get("analysis-map/context",params={**params,**options})
+        out=context()
+        assert out.status_code==200, out.text[:240]
+        ctx=out.json()
+        assert len(ctx["buildings"])==len(ctx["rails"])==1 and ctx["water"]==[]
+        polygon=ctx["buildings"][0]
+        assert len(polygon["coordinates"])==2 and polygon["coordinates"][0][0]==[104,30]
+        assert ctx["rails"][0]["coordinates"][0]==[103,30.03]
+        assert "hist_name" not in out.text and "not exported" not in out.text
+        assert context(project_id="other").status_code==409
+        assert context(bounds="[1,2,1,3]").status_code==422
+        monkeypatch.setattr(api,"_CONTEXT_LIMIT",0)
+        limited=context().json()
+        assert limited["buildings"]==limited["rails"]==[]
+        assert set(limited["omitted"])=={"buildings","rails"}
+        registry.stamp+=1
+        assert context().status_code==409
+
+
 def test_bundled_demo_recompute_and_export_snapshot(scene, monkeypatch, tmp_path):
     """Recompute the bundled project in a temporary, in-memory test DB. No cached scores."""
     from pathlib import Path
@@ -127,7 +168,7 @@ def test_bundled_demo_recompute_and_export_snapshot(scene, monkeypatch, tmp_path
     engine.get_project_version = lambda pid: engine._project_versions[pid]
     engine._mvt_cache = {}
     engine._parquet_dir = lambda _: tmp_path
-    for layer in ("roads", "boundary", "gvi"):
+    for layer in ("roads", "boundary", "gvi", "buildings", "water", "rails"):
         table = pq.read_table(data / (layer + ".parquet"))
         db.register("sample_rows", table)
         db.execute(f"CREATE OR REPLACE TABLE {layer} AS SELECT * EXCLUDE (geom), "
@@ -146,7 +187,29 @@ def test_bundled_demo_recompute_and_export_snapshot(scene, monkeypatch, tmp_path
         confirmation = c.get("analysis-map/check", params=params)
         assert confirmation.status_code == 200
         bounds = db.execute("SELECT ST_XMin(geom), ST_YMin(geom), ST_XMax(geom), ST_YMax(geom) FROM boundary").fetchone()
+        frame = [125.31567334358, 43.89109498075, 125.36753665642, 43.90917275853]
+        context = c.get("analysis-map/context",params={**params, "bounds":json.dumps(frame)})
+        assert context.status_code == 200, context.text[:220]
+        ctx = context.json()
+        assert (len(ctx["buildings"]),len(ctx["water"]),len(ctx["rails"])) == (3080, 5, 78)
+        assert ctx["bounds"] == frame and ctx["omitted"] == []
+        assert any(g["type"]=="MultiPolygon" for g in ctx["buildings"])
+        assert "hist_name" not in context.text
+        # Replay the actual solver response and independent receipt in the offscreen main-map test.
+        solved = result.json()
+        view = {"project_id": PID, "project_version": 2, "fit_source": "boundary",
+                "fit_revision": "fixture", "fit_bbox": bounds}
+        monkeypatch.setattr(engine, "get_project_viewport", lambda *_: view)
+        layers = c.get("fused-plots")
+        assert layers.status_code == 200, layers.text[:220]
+        receipt = c.get("spatial-syntax/summary").json()
+        assert solved["summary"]["diagnosis_stamp"] == layers.json()["diagnosis_stamp"] == receipt["diagnosis_stamp"]
+        assert len(solved["geojson"]["features"]) == 1062
+        syntax_file = tmp_path / "syntax-main.json"
+        syntax_file.write_text(json.dumps({"solved": solved, "layers": layers.json(), "receipt": receipt},
+                                          allow_nan=False), encoding="utf8")
+        print("Main map fixture:", syntax_file)
         export_fixture = tmp_path / "bundled-map.json"
-        export_fixture.write_text(json.dumps({"snapshot": payload, "bounds": bounds, "check": confirmation.json()},
+        export_fixture.write_text(json.dumps({"snapshot": payload, "bounds": bounds, "check": confirmation.json(), "context": ctx},
                                              allow_nan=False), encoding="utf8")
         print("Analysis fixture:", export_fixture)

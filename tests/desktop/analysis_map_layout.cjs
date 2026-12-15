@@ -33,6 +33,17 @@ function fixture(){
  window.fetch=async (input,opts)=>{
    const url=new URL(String(input),"https://project.invalid");
    const reply=body=>Response.json(body);
+   if(url.pathname.endsWith("/analysis-map/context")){
+     const bounds=JSON.parse(url.searchParams.get("bounds"));
+     const context=window.bundled?.context;
+     const match=context?.bounds.every((x,i)=>Math.abs(x-bounds[i])<1e-8);
+     if(url.searchParams.get("project_id")!==data.project_id||url.searchParams.get("diagnosis_stamp")!==data.diagnosis_stamp)
+       throw Error("unbound context");
+     if(window.qa.mode==="late-context")return reply({...context,project_id:"other",bounds});
+     if(match)window.qa.contexts=(window.qa.contexts??0)+1;
+     return reply(match?context:{bounds,project_id:data.project_id,diagnosis_stamp:data.diagnosis_stamp,
+        project_version:data.project_version,buildings:[],water:[],rails:[],omitted:[]});
+   }
    if(url.pathname.endsWith("/analysis-map/relief")){
      const body=opts.body;
      if(body.get("project_id")!==data.project_id||body.get("diagnosis_stamp")!==data.diagnosis_stamp)
@@ -82,7 +93,7 @@ async function inspect(){
  await wait(()=>exportButton()&&!exportButton().disabled,"No renderable analysis");
  const canvas=()=>document.querySelector('canvas[aria-label="分析图预览"]');
  const check=msg=>{if(!document.body.innerText.includes(msg))throw Error("missing "+msg+" / "+document.body.innerText)};
- const send=async()=>{const before=window.qa.checks;exportButton().click();await wait(()=>window.qa.checks===before+1,"no ownership check");await sleep(200)};
+ const send=async()=>{await wait(()=>exportButton()&&!exportButton().disabled,"export not ready");const before=window.qa.checks;exportButton().click();await wait(()=>window.qa.checks===before+1,"no ownership check");await sleep(200)};
  check("绿视率");check("未加载高程");if(!window.bundled)check("缺测 1");
  const attachFile=()=>{
    const picker=control("本地高程 GeoTIFF");
@@ -103,23 +114,73 @@ async function inspect(){
      if(!exportButton().disabled)throw Error("export allowed before terrain decode");
      await wait(()=>exportButton()&&!exportButton().disabled,"relief blocked");
      check("地表模型");check("187 × 65");check("100%");
+     button("导出图层").click();await sleep(80);
+     check("建筑 3080");check("水系 5");check("轨道 78");check("道路 199");
+     const pixels=()=>canvas().getContext("2d").getImageData(0,0,canvas().width,canvas().height).data;
+     const difference=(a,b)=>{
+       let altered=0,significant=0,max=0,sum=0;
+       for(let i=0;i<a.length;i++){
+          const delta=Math.abs(a[i]-b[i]);
+          if(delta>0)altered++;
+          if(delta>4)significant++;
+          sum+=delta;
+          if(delta>max)max=delta;
+       }
+       return {altered,significant,max,mean:sum/a.length};
+     };
+     const a=pixels();control("显示建筑").click();await sleep(180);
+     const b=pixels(),off=difference(a,b);
+     control("显示建筑").click();await sleep(180);
+     const c=pixels(),on=difference(a,c);
+     const state={off,on,checked:control("显示建筑").checked,contexts:window.qa.contexts,shades:window.qa.shades};
+     console.warn("footprint readback "+JSON.stringify(state));
+     if(off.significant<5000 || on.max>0)throw Error("footprint change "+JSON.stringify(state));
+     for(const layer of ["道路","水系","轨道","研究红线","专题数据"]){
+       control("显示"+layer).click();await sleep(150);
+       const change=difference(a,pixels());
+       console.warn(layer+" pixels "+change.significant);
+       if(change.significant<200)throw Error(layer+" toggle changed too few pixels");
+       if(layer==="专题数据"){
+         check("项目底图");
+         if(document.body.innerText.includes("图内有效"))throw Error("hidden theme still counted");
+         await send();
+       }
+       control("显示"+layer).click();await sleep(150);
+       if(difference(a,pixels()).max)throw Error(layer+" did not restore");
+     }
+     button("导出图层").click();await sleep(80);
    }
    check("图内有效 447");await send();
    set("分析指标","int_r800");await sleep(200);
    // Independent Web Mercator/Shapely: 381 streets in the full-width terrain frame; 366 without it.
    check("局部整合度");check(window.bundled.dem?"图内有效 379":"图内有效 364");check("缺测 2");await send();
    if(window.bundled.dem){
-     if(window.qa.shades!==1)throw Error("same image fetched again for the same frame");
+     if(window.qa.shades!==1||window.qa.contexts!==1)throw Error("current frame was fetched more than once");
+     check("含现状未核实路段");
+     button("导出图层").click();await sleep(80);
+     control("显示晕渲").click();await sleep(100);check("晕渲已隐藏");
+     control("显示晕渲").click();await wait(()=>!exportButton().disabled,"terrain did not recover");check("地表模型");
      button("移除晕渲").click();await sleep(80);check("未加载高程");
    }
-   document.querySelector('section[aria-label="专题分析图"] input[type="checkbox"]').click();
+   if(!control("显示图例")){ button("导出图层").click();await sleep(50); }
+   control("显示图例").click();
    await sleep(60);set("宽度（像素）",4097);await sleep(60);set("高度（像素）",2161);await sleep(150);
-   check("纯图输出");await send();
+   check("纯图输出");await wait(()=>exportButton()&&!exportButton().disabled,"context pending");await send();
    return {checks:window.qa.checks};
  }
  await sleep(60);set("宽度（像素）",960);await sleep(60);set("高度（像素）",540);await sleep(120);
  await send();
- set("取景范围","boundary");await sleep(50);set("分析指标","choice_norm");await sleep(100);
+ button("导出图层").click();await sleep(50);
+ const toggle=async k=>{control("显示"+k).click();await sleep(55)};
+ for(const k of ["专题数据","建筑","水系","轨道","研究红线","道路"])await toggle(k);
+ if(!exportButton().disabled)throw Error("legend-only export");
+ await toggle("道路");await send();
+ await toggle("专题数据");await toggle("研究红线");
+ window.qa.mode="late-context";set("取景范围","boundary");await toggle("建筑");
+ await wait(()=>document.body.innerText.includes("工程或底图范围已变化"),"accepted foreign context");
+ if(!exportButton().disabled)throw Error("exporting late context");
+ window.qa.mode="ok";await toggle("建筑");button("导出图层").click();await sleep(50);
+ set("取景范围","view");await sleep(60);set("取景范围","boundary");await sleep(50);set("分析指标","choice_norm");await sleep(100);
  check("穿行度");check("200");
  attachFile();await wait(()=>document.body.innerText.includes("单波段高程"),"invalid terrain not reported");
  if(!exportButton().disabled)throw Error("export silently ignored invalid terrain");
@@ -170,21 +231,23 @@ async function main(){
  await view.executeJavaScript(output.find(o=>o.type==="chunk").code+"\n;void 0");
  console.log("analysis QA:",scratch);
  const result=await view.executeJavaScript("("+inspect.toString()+")()",true);
- assert.equal(result.checks,example?3:4);
+ const withDem=example&&!!process.env.UD_RELIEF_SAMPLE;
+ assert.equal(result.checks,example?(withDem?4:3):5);
  assert.deepEqual(requests,[]);
- assert.equal(downloads.length,example?3:2);
+ assert.equal(downloads.length,example?(withDem?4:3):3);
  const files=await Promise.all(downloads);
  const sizes=files.map(file=>{
     const image=nativeImage.createFromPath(file);
     assert.ok(!image.isEmpty());return image.getSize();
  });
- assert.deepEqual(sizes,example?[{width:3840,height:2160},{width:3840,height:2160},{width:4097,height:2161}]:
-   [{width:960,height:540},{width:7680,height:4320}]);
+ assert.deepEqual(sizes,example?[...Array(withDem?3:2).fill({width:3840,height:2160}),{width:4097,height:2161}]:
+   [{width:960,height:540},{width:960,height:540},{width:7680,height:4320}]);
  if(!example){
    // Center of the 25% point and the zero-valued Choice segment, in BGRA.
    const pixel=(f,x,y)=>[...nativeImage.createFromPath(f).crop({x,y,width:1,height:1}).toBitmap()];
    assert.deepEqual(pixel(files[0],480,240),[110,149,75,255]);
-   assert.deepEqual(pixel(files[1],3840,1922),[139,157,67,255]);
+   assert.notDeepEqual(pixel(files[1],480,240),pixel(files[0],480,240));
+   assert.deepEqual(pixel(files[2],3840,1922),[139,157,67,255]);
  }
  console.log("OFFLINE PASS",JSON.stringify({result,sizes,files}));
  win.destroy();

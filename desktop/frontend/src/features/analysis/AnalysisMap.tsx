@@ -2,8 +2,10 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Map as MapLibre } from "maplibre-gl";
 import { apiGet } from "../../services/apiClient";
 import { useRelief } from "./useRelief";
+import { useMapContext } from "./useMapContext";
 import { useStudioStore } from "../../store/useStudioStore";
 import {
+  baseLabels, hasContent, projectContext, selectLayers, type BaseFlags,
   currentLens, editSize, isPoint, makeScene, metrics, nearest, sameOwner, sizeProblem,
   type Extent, type Metric, type Owner, type Size, type Snapshot
 } from "./analysisScene";
@@ -27,6 +29,9 @@ export function AnalysisMap({map, project, version, revision, hasBoundary, initi
   const [ratio,setRatio] = useState<number|null>(()=>lens.width/lens.height);
   const [legend, setLegend] = useState(true);
   const [file,selectFile] = useState<File>();
+  const [theme,setTheme] = useState(true);
+  const [shade,setShade] = useState(true);
+  const terrainFile=shade ? file : undefined;
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [info, setInfo] = useState("");
@@ -63,14 +68,20 @@ export function AnalysisMap({map, project, version, revision, hasBoundary, initi
   const sizeError = sizeProblem(size, memoryGiB());
   const composition = useMemo(() => {
     if (!data || sizeError) return {};
-    const area=drawingArea(size,legend,!!file);
+    const area=drawingArea(size,legend,!!terrainFile);
     try { return {scene:makeScene(data,metric,extent,lens,size,area.zoom)}; }
     catch(e) { return {problem:(e as Error).message}; }
-  }, [data,metric,extent,lens,size,sizeError,legend,file]);
-  const {scene} = composition;
+  }, [data,metric,extent,lens,size,sizeError,legend,terrainFile]);
+  const [show,setShow]=useState<BaseFlags>({buildings:true,roads:true,rails:true,water:true,boundary:true});
+  const [details,setDetails]=useState(false);
+  const core=composition.scene;
+  const context=useMapContext(show,data,core?.queryBounds);
+  const projected=useMemo(()=>core && projectContext(core,context.data),[core,context.data]);
+  const scene=useMemo(()=>projected && selectLayers(projected,show,theme),[projected,show,theme]);
   const picker = useRef<HTMLInputElement>(null);
-  const terrain = useRelief(file,data,scene?.bounds);
+  const terrain = useRelief(terrainFile,data,scene?.bounds);
   const relief = terrain.layer;
+  const ready = scene && hasContent(scene,relief) && !terrain.blocked && !context.blocked;
   const canFit = hasBoundary && !!data?.boundary.length;
   const rendered = useRef<typeof scene>(undefined);
   useLayoutEffect(() => {
@@ -90,7 +101,7 @@ export function AnalysisMap({map, project, version, revision, hasBoundary, initi
   }, [scene,legend,data,size,relief,terrain.blocked]);
 
   async function save() {
-    if (!data || !scene?.valid || busy || terrain.blocked || rendered.current!==scene) return;
+    if (!data || !scene || !ready || busy || rendered.current!==scene) return;
     const current = () => {
       const s = useStudioStore.getState();
       return rendered.current===scene && s.activeProjectId===project && s.mvtRevision===revision &&
@@ -106,7 +117,7 @@ export function AnalysisMap({map, project, version, revision, hasBoundary, initi
       if (!sameOwner(data,check)) throw Error("工程已变化，请重新打开分析图。");
       const url=URL.createObjectURL(blob);
       const link=document.createElement("a");
-      link.download=metrics[metric][0]+"_"+(extent==="boundary"?"研究红线":"当前视野")+"_"+size.width+"x"+size.height+".png";
+      link.download=(theme?metrics[metric][0]:"项目底图")+"_"+(extent==="boundary"?"研究红线":"当前视野")+"_"+size.width+"x"+size.height+".png";
       link.href=url;
       document.body.appendChild(link);
       link.click();
@@ -130,7 +141,9 @@ export function AnalysisMap({map, project, version, revision, hasBoundary, initi
 
   const syntax = data?.syntax;
   const scope = syntax?.scope_mode==="boundary" ? "红线" : syntax?.scope_mode==="custom_polygon" ? "手绘范围" : "全路网";
-  const issue = error || sizeError || terrain.issue || composition.problem || (!data?"":!isPoint(metric) && !data.segments.length
+  const issue = error || sizeError || terrain.issue || context.issue || composition.problem || (!data||context.blocked?"":!theme
+    ? ready?"":"请至少选择一个在画面内有数据的图层。"
+    : !isPoint(metric) && !data.segments.length
     ? "没有当前工程的有效句法结果，请在「空间句法」计算后再查看。"
     : isPoint(metric)&&!data.points.length ? "请导入带经纬度的街景指标表。GVI 为百分数，GVI_ratio 为 0–1 比例。"
     : !scene?.valid ? "此范围没有有效观测值，请调整取景或切换指标。" : "");
@@ -144,7 +157,7 @@ export function AnalysisMap({map, project, version, revision, hasBoundary, initi
       <header className="flex shrink-0 flex-wrap items-center gap-2">
         <button ref={closeButton} type="button" className={field} onClick={close}>返回地图</button>
         <strong className="text-sm">分析图</strong>
-        <select aria-label="分析指标" className={field} disabled={busy}
+        <select aria-label="分析指标" className={field} disabled={busy || !theme}
           value={metric} onChange={e=>setMetric(e.target.value as Metric)}>
           {(Object.keys(metrics) as Metric[]).map(k=><option key={k} value={k}>{metrics[k][0]}</option>)}
         </select>
@@ -153,16 +166,14 @@ export function AnalysisMap({map, project, version, revision, hasBoundary, initi
           <option value="view">当前视野</option>
           <option value="boundary" disabled={!hasBoundary || !data?.boundary.length}>研究红线 · 俯视</option>
         </select>
-        <label className="flex items-center gap-1.5">
-          <input type="checkbox" checked={legend} disabled={busy} onChange={e=>setLegend(e.target.checked)}/>带图例
-        </label>
+        <button type="button" aria-expanded={details} className={field} onClick={()=>setDetails(!details)}>导出图层</button>
         <input ref={picker} type="file" hidden accept=".tif,.tiff" aria-label="本地高程 GeoTIFF"
           disabled={busy || (!scene?.bounds && !canFit)}
           onChange={e=>{
             const selected=e.currentTarget.files?.[0];
             if(!selected)return;
             if(!scene?.bounds)setExtent("boundary");
-            selectFile(selected);
+            setShade(true);selectFile(selected);
             e.currentTarget.value="";
           }}/>
         <button type="button" className={field} disabled={busy || (!scene?.bounds && !canFit)}
@@ -173,7 +184,7 @@ export function AnalysisMap({map, project, version, revision, hasBoundary, initi
         {file&&<button type="button" className={field} disabled={busy}
           onClick={()=>selectFile(undefined)}>移除晕渲</button>}
         <button type="button" className="ml-auto h-9 rounded-xl bg-[#0066cc] px-4 font-semibold text-white disabled:opacity-45"
-          onClick={save} disabled={busy || !scene?.valid || !!sizeError || terrain.blocked}>{busy?"正在绘图…":"导出 PNG"}</button>
+          onClick={save} disabled={busy || !ready}>{busy?"正在绘图…":"导出 PNG"}</button>
       </header>
 
       <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -195,6 +206,27 @@ export function AnalysisMap({map, project, version, revision, hasBoundary, initi
         <span className="text-slate-500">绘图内存约 {Math.ceil(size.width*size.height*16/1024**2)} MiB</span>
       </div>
 
+      {details && <fieldset className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1" disabled={busy}>
+        <label className="flex items-center gap-1">
+          <input type="checkbox" aria-label="显示专题数据" checked={theme} onChange={e=>setTheme(e.target.checked)}/>
+          专题数据
+        </label>
+        {(Object.keys(baseLabels) as (keyof BaseFlags)[]).map(key=>
+          <label key={key} className="flex items-center gap-1">
+            <input type="checkbox" checked={show[key]} aria-label={"显示"+baseLabels[key]}
+              onChange={e=>setShow({...show,[key]:e.target.checked})}/>
+            {baseLabels[key]} {projected?.[key].length||"无"}
+          </label>)}
+        <label className="flex items-center gap-1">
+          <input type="checkbox" aria-label="显示晕渲" checked={!!terrainFile} disabled={!file} onChange={e=>setShade(e.target.checked)}/>
+          晕渲{file?"":"（需高程）"}
+        </label>
+        <label className="flex items-center gap-1">
+          <input type="checkbox" aria-label="显示图例" checked={legend} onChange={e=>setLegend(e.target.checked)}/>图例
+        </label>
+        {data?.roads.some(g=>g.planning_label) &&
+          <span className="text-slate-500">底图略去标作「规划道路」的路段，该名称可能是占位值。</span>}
+      </fieldset>}
       <div className="relative flex min-h-[180px] flex-1 items-center justify-center overflow-hidden rounded-xl border border-slate-200 bg-[#e0e7ee]">
         {scene && !terrain.blocked ? <canvas aria-label="分析图预览" ref={preview} onPointerMove={pick} onPointerDown={pick}
           onPointerLeave={()=>setInfo("")}
@@ -204,16 +236,19 @@ export function AnalysisMap({map, project, version, revision, hasBoundary, initi
       </div>
       {issue && <div role="alert" className="rounded-lg bg-amber-50 p-2 font-medium text-amber-900">{issue}</div>}
       {data && <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 leading-5">
-        <strong>{metrics[metric][0]} · {metrics[metric][1]}</strong>
-        {scene && <span>图内有效 {scene.valid} · 缺测 {scene.missing}{scene.unlocated?" · 无坐标 "+scene.unlocated:""}</span>}
-        {!isPoint(metric) && syntax?.total_segments ? <span>
+        <strong>{theme?metrics[metric].join(" · "):"项目底图"}</strong>
+        {theme && scene && <span>图内有效 {scene.valid} · 缺测 {scene.missing}{scene.unlocated?" · 无坐标 "+scene.unlocated:""}</span>}
+        {theme && !isPoint(metric) && syntax?.total_segments ? <span>
           {scope} · 缓冲 {syntax.buffer_m??0} m{syntax.include_osm_context?" · 含 OSM":""}
           {syntax.include_footpaths?" · 含步道":""}
           {metric==="int_r400"||metric==="int_r800"?" · 路网距离为估算值":""}
         </span> : null}
-        <span role="status">{terrain.label}</span>
-        <span>{data.roads.length?"工程道路":"无工程道路"} · {data.boundary.length?"红线":"无研究红线"}</span>
-        <span>{extent==="view"?"按当前相机居中取景，改比例会裁切":"红线完整入图，不裁剪数据"} · {legend?"按全部有效值相对分级":relief?"无图例 · 保留高程来源":"纯图输出"}</span>
+        <span role="status">{file&&!shade?"晕渲已隐藏":terrain.label}</span>
+        <span>{context.blocked&&!context.issue?"正在读取工程底图…":
+          (Object.keys(baseLabels) as (keyof BaseFlags)[]).filter(k=>show[k]).map(k=>
+            (scene?.[k].length?"":"无")+baseLabels[k]).join(" · ")||"底图已关闭"}</span>
+        {scene?.hasUnverified && <span>含现状未核实路段</span>}
+        <span>{extent==="view"?"按当前相机居中取景，改比例会裁切":"红线完整入图，不裁剪数据"} · {legend?theme?"按全部有效值相对分级":"含底图图例":relief?"无图例 · 保留高程来源":"纯图输出"}</span>
         <span role="status" className="text-blue-800">{notice}</span>
       </div>}
     </section>

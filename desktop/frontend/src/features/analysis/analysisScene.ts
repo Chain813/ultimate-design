@@ -14,16 +14,22 @@ export type Metric = keyof typeof metrics;
 export type Extent = "view" | "boundary";
 export type Size = {width: number; height: number};
 export type Bounds = [number,number,number,number];
-export type Lens = Size & {project: (p: XY) => XY; northUp?: (p: XY) => XY};
+export type Lens = Size & {project: (p: XY) => XY; northUp?: (p: XY) => XY; unproject?: (p:XY)=>XY};
 export type Relief = {
   image: HTMLImageElement; bounds: Bounds; resolution_m: XY; grid: XY;
   source: "local" | "glo30"; coverage: number; crs: string;
 };
 export type Owner = {project_id: string; project_version: number; diagnosis_stamp: string};
+export type ContextData = Owner & {
+  bounds:Bounds; buildings:Geometry[]; water:Geometry[]; rails:Geometry[];
+  omitted: ("buildings"|"water"|"rails")[];
+};
+export const baseLabels={buildings:"建筑",roads:"道路",water:"水系",rails:"轨道",boundary:"研究红线"};
+export type BaseFlags=Record<keyof typeof baseLabels,boolean>;
 export type Snapshot = Owner & {
   points: {id:number; position:XY; gvi:number|null; svf:number|null}[];
-  roads: Geometry[]; boundary: Geometry[];
-  segments: ({id:number; geometry:Geometry} & Record<Exclude<Metric, "gvi" | "svf">, number|null>)[];
+  roads: (Geometry & {level?:number;planning_label?:boolean})[]; boundary: Geometry[];
+  segments: ({id:number; geometry:Geometry; planning_label?:boolean} & Record<Exclude<Metric, "gvi" | "svf">, number|null>)[];
   syntax: {scope_mode?:string; buffer_m?:number; include_osm_context?:boolean; include_footpaths?:boolean; total_segments?:number};
   unlocated_points: number; unlocated_segments: number;
 };
@@ -72,12 +78,12 @@ export function currentLens(map: {
   unproject(p:XY): {lng:number;lat:number};
 }):Lens {
   const {clientWidth,clientHeight}=map.getContainer(), {top=0,bottom=0,left=0,right=0}=map.getPadding();
-  const northUp = map.getPitch?.() === 0 && map.getBearing?.() === 0
-    ? ([x,y]:XY):XY => {
-      const p = map.unproject([left + x, top + y]);
-      return [p.lng,p.lat];
-    } : undefined;
-  return {width:clientWidth-left-right, height:clientHeight-top-bottom, northUp, project(point) {
+  const unproject = ([x,y]:XY):XY => {
+    const p=map.unproject([left+x,top+y]);
+    return [p.lng,p.lat];
+  };
+  const northUp=map.getPitch?.()===0 && map.getBearing?.()===0 ? unproject : undefined;
+  return {width:clientWidth-left-right, height:clientHeight-top-bottom, northUp, unproject, project(point) {
     const {x,y}=map.project(point);
     return [x-left,y-top];
   }};
@@ -94,7 +100,18 @@ function projection(extent:Extent, rings:XY[][], lens:Lens, size:Size) {
       const [east,south] = lens.northUp([(lens.width+w/scale)/2,(lens.height+h/scale)/2]);
       if (west < east && south < north) bounds=[west,south,east,north];
     }
-    return {bounds, project(p:XY):XY {
+    // For an oblique lens the corner envelope filters the query only. Each vertex
+    // is still projected through the real camera, not through that envelope.
+    let queryBounds=bounds;
+    if (!bounds && lens.unproject) {
+      const x=(lens.width-w/scale)/2, y=(lens.height-h/scale)/2;
+      const corners:XY[]=[[x,y],[lens.width-x,y],[x,lens.height-y],[lens.width-x,lens.height-y]];
+      const points=corners.map(lens.unproject);
+      const xs=points.map(p=>p[0]), ys=points.map(p=>p[1]);
+      queryBounds=[Math.max(-180,Math.min(...xs)), Math.max(-85.051129,Math.min(...ys)),
+        Math.min(180,Math.max(...xs)), Math.min(85.051129,Math.max(...ys))];
+    }
+    return {bounds, queryBounds, project(p:XY):XY {
       const [x,y]=lens.project(p);
       return [(x-lens.width/2)*scale+w/2,(y-lens.height/2)*scale+h/2];
     }};
@@ -113,7 +130,7 @@ function projection(extent:Extent, rings:XY[][], lens:Lens, size:Size) {
     (l+r-w/scale)/2/rad, unmerc((t+b+h/scale)/2),
     (l+r+w/scale)/2/rad, unmerc((t+b-h/scale)/2)
   ];
-  return {bounds, project(p:XY):XY {
+  return {bounds, queryBounds:bounds, project(p:XY):XY {
     const [x,y]=merc(p);
     return [(x-(l+r)/2)*scale+w/2,(y-(t+b)/2)*scale+h/2];
   }};
@@ -141,7 +158,7 @@ export function makeScene(source:Snapshot, metric:Metric, extent:Extent, lens:Le
   const fieldWidth=extent==="boundary"?size.width/fit:size.width;
   const field={width:fieldWidth,height:size.height};
   const rings=source.boundary.flatMap(paths);
-  const {project,bounds}=projection(extent,rings,lens,field);
+  const {project,bounds,queryBounds}=projection(extent,rings,lens,field);
   const projectPaths=(g:Geometry)=>paths(g).map(part=>part.map(project));
   const marks:Mark[]=[], values:number[]=[];
   function append(id:number,raw:number|null,parts:XY[][]) {
@@ -168,10 +185,54 @@ export function makeScene(source:Snapshot, metric:Metric, extent:Extent, lens:Le
     const bucket=legend.find(b=>m.value!<=b.max)!;
     m.color=bucket.color;bucket.count++;valid++;
   }
-  return {metric,size,bounds,fieldWidth,marks,legend,valid,missing:marks.length-valid,minimum:values[0],
+  const roadTiers:XY[][][]=[[],[],[],[]];
+  for (const road of source.roads) {
+    if (road.planning_label) continue;
+    const tier=road.level===1?0:road.level===2?1:road.level===4?3:2;
+    for(const part of projectPaths(road))if(visible([part],field))roadTiers[tier].push(part);
+  }
+  return {theme:true,metric,size,bounds,fieldWidth,marks,legend,valid,missing:marks.length-valid,minimum:values[0],
+    hasUnverified:!isPoint(metric)&&source.segments.some(s=>s.planning_label), queryBounds,projectPaths,
+    roadTiers, roads:roadTiers.flat(),buildings:[] as XY[][][],water:[] as XY[][][],rails:[] as XY[][],
     unlocated:isPoint(metric)?source.unlocated_points:source.unlocated_segments,
-    boundary:rings.map(r=>r.map(project)),
-    roads:source.roads.flatMap(projectPaths).filter(part=>visible([part],field))};
+    boundary:rings.map(r=>r.map(project)).filter(line=>visible([line],field))};
+}
+
+// A polygon can contain the entire frame without any edge crossing it. Test the
+// origin against the rings with the same even-odd rule as the renderer.
+function areaVisible(rings:XY[][], size:Size) {
+  if(visible(rings,size))return true;
+  let filled=false;
+  for(const ring of rings)for(let i=1;i<ring.length;i++){
+    const [x,y]=ring[i-1],[u,v]=ring[i];
+    if((y>0)!==(v>0) && x-y*(u-x)/(v-y)>0)filled=!filled;
+  }
+  return filled;
+}
+
+export function projectContext(scene:Scene, data?:ContextData):Scene {
+  if(!data)return scene;
+  const field={width:scene.fieldWidth,height:scene.size.height};
+  const areas=(items:Geometry[])=>items.map(scene.projectPaths).filter(parts=>areaVisible(parts,field));
+  return {...scene,buildings:areas(data.buildings),water:areas(data.water),
+    rails:data.rails.flatMap(scene.projectPaths).filter(line=>visible([line],field))};
+}
+
+export function selectLayers(scene:Scene, show:BaseFlags, theme:boolean):Scene {
+  return {...scene,theme,
+    ...(!theme && {marks:[],legend:[],valid:0,missing:0,unlocated:0,hasUnverified:false}),
+    buildings:show.buildings?scene.buildings:[],
+    water:show.water?scene.water:[],
+    rails:show.rails?scene.rails:[],
+    roadTiers:show.roads?scene.roadTiers:[],
+    roads:show.roads?scene.roads:[],
+    boundary:show.boundary?scene.boundary:[]};
+}
+
+export function hasContent(scene:Scene, relief?:Relief) {
+  if(scene.theme)return scene.valid>0;
+  return (relief?.coverage??0)>0 || !!(scene.roads.length || scene.boundary.length ||
+    scene.rails.length || scene.buildings.length || scene.water.length);
 }
 
 export function nearest(scene:Scene, [x,y]:XY, radius:number){
