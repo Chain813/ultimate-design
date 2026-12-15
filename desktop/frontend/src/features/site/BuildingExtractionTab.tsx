@@ -709,8 +709,16 @@ export function BuildingExtractionTab({
           {lastResult?.summary && (
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-emerald-200/70 pt-1.5 text-[10.5px] text-emerald-800">
               <span>
-                共 {Number(lastResult.summary.building_count || 0).toLocaleString()} 栋 · 均高{" "}
-                {lastResult.summary.mean_height_m ?? "-"} m（均值 {lastResult.summary.mean_floor ?? "-"} 层）
+                共 {Number(lastResult.summary.building_count || 0).toLocaleString()} 栋
+                {lastResult.summary.mean_height_m != null
+                  ? ` · 源/反演均高 ${lastResult.summary.mean_height_m} m`
+                  : " · 无有效源高"}
+                {lastResult.summary.mean_floor != null
+                  ? `（${Number(lastResult.summary.derived_floor_count || 0) > 0 && Number(lastResult.summary.valid_floor_count || 0) === 0 ? "推算" : ""}均值 ${lastResult.summary.mean_floor} 层）`
+                  : ""}
+                {Number(lastResult.summary.estimated_height_count || 0) > 0
+                  ? ` · 默认估计/缺值 ${Number(lastResult.summary.estimated_height_count).toLocaleString()} 栋（不计入实测统计）`
+                  : ""}
                 {lastResult.summary.acceleration === "rust_cdylib" ? " · Rust 加速" : ""}
               </span>
               {lastResult.output_path && (
@@ -760,7 +768,7 @@ export function BuildingExtractionTab({
               <span>GlobalBuildingAtlas (Zhu et al., 2025, ESSD · CC BY-NC 4.0)</span>
             </div>
             <p className="mt-1 text-[10.5px] text-sky-800/90">
-              慕尼黑工业大学 2025 顶刊开源 LoD1 3D 建筑库：覆盖全国 34 省至所有县城与乡镇，含每栋独立建筑基底 + 3m 精度真实高度。
+              慕尼黑工业大学 2025 顶刊开源 LoD1 3D 建筑库：覆盖全国 34 省至所有县城与乡镇，含独立建筑基底与 3 m 像元间距 LoD1 高度（原论文全球 RMSE 5.5 m、亚洲 5.9 m；缺高要素标记默认估计且不混入实测统计）。
               程序通过云端 HTTP Range 精准切片直取，每次仅需 2–6 MB 流量、无需 GPU。
             </p>
             {statusInfo?.project_bbox ? (

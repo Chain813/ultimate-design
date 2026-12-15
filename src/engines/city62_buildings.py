@@ -33,6 +33,10 @@ import pyogrio
 from shapely import make_valid
 
 from src.config.paths import get_writable_gis_downloads_dir
+from src.core.building_schema import (
+    deduplicate_dataframe_columns_case_insensitive,
+    normalize_building_dataframe,
+)
 
 logger = logging.getLogger("ultimateDESIGN.city62_buildings")
 
@@ -403,6 +407,8 @@ def _normalize_city_buildings_gdf(
     else:
         raise ValueError(f"{city_name} 缺少 .prj 坐标系定义且坐标非 WGS-84 经纬度（bounds={b.tolist()}），无法安全入库。")
 
+    gdf, _norm_report = deduplicate_dataframe_columns_case_insensitive(gdf, fold_building_aliases=True)
+
     col_lower = {c.lower(): c for c in gdf.columns if c != "geometry"}
     floor_col = next((col_lower[k] for k in FLOOR_COLUMN_CANDIDATES if k in col_lower), None)
     height_col = next((col_lower[k] for k in HEIGHT_COLUMN_CANDIDATES if k in col_lower), None)
@@ -412,15 +418,20 @@ def _normalize_city_buildings_gdf(
         raw_flr = pd.to_numeric(gdf[floor_col], errors="coerce")
         valid_flr_mask = raw_flr.notna() & (raw_flr > 0.0) & (raw_flr <= 180.0)
         floors = raw_flr.where(valid_flr_mask, 3.0).round().clip(lower=1.0, upper=180.0).astype(int)
+        floor_est_flags = ~valid_flr_mask
         if height_col is not None:
             raw_h = pd.to_numeric(gdf[height_col], errors="coerce")
             valid_h_mask = raw_h.notna() & (raw_h >= 2.5) & (raw_h <= 650.0)
             heights = raw_h.where(valid_h_mask, floors * fh).round(2)
             est_flags = (~valid_flr_mask) & (~valid_h_mask)
+            methods = [
+                "city62_height" if vh else ("city62_floor" if vf else "city62_default")
+                for vh, vf in zip(valid_h_mask.tolist(), valid_flr_mask.tolist())
+            ]
         else:
             heights = (floors * fh).round(2)
             est_flags = ~valid_flr_mask
-        method = "city62_floor"
+            methods = ["city62_floor" if vf else "city62_default" for vf in valid_flr_mask.tolist()]
         conf_vals = est_flags.map(lambda is_est: 0.35 if is_est else 0.90).values
     elif height_col is not None:
         raw_h = pd.to_numeric(gdf[height_col], errors="coerce")
@@ -428,25 +439,27 @@ def _normalize_city_buildings_gdf(
         heights = raw_h.where(valid_h_mask, 12.0).round(2)
         floors = (heights / fh).round().clip(lower=1.0, upper=180.0).astype(int)
         est_flags = ~valid_h_mask
-        method = "city62_height"
+        floor_est_flags = pd.Series([True] * len(gdf), index=gdf.index, dtype=bool)
+        methods = ["city62_height" if vh else "city62_default" for vh in valid_h_mask.tolist()]
         conf_vals = est_flags.map(lambda is_est: 0.35 if is_est else 0.85).values
     else:
         floors = pd.Series([3] * len(gdf), index=gdf.index, dtype=int)
         heights = pd.Series([round(3 * fh, 2)] * len(gdf), index=gdf.index, dtype=float)
         est_flags = pd.Series([True] * len(gdf), index=gdf.index, dtype=bool)
-        method = "city62_default"
+        floor_est_flags = pd.Series([True] * len(gdf), index=gdf.index, dtype=bool)
+        methods = ["city62_default"] * len(gdf)
         conf_vals = [0.35] * len(gdf)
 
     out = gpd.GeoDataFrame(
         {
             "bldg_id": range(1, len(gdf) + 1),
             "floor": floors.values,
-            "Floor": floors.values,
             "height_m": heights.values,
-            "Height": heights.values,
             "height_estimated": est_flags.values,
-            "height_method": method,
+            "floor_estimated": floor_est_flags.values,
+            "height_method": methods,
             "height_confidence": conf_vals,
+            "height_source": "city62_local",
             "city": city_name,
             "data_source": "city62_local",
             "data_year": "2018-2020",
@@ -557,15 +570,23 @@ def convert_city62_to_parquet(
 
     b = norm_gdf.total_bounds
     bbox_clean = [round(float(v), 6) if math.isfinite(float(v)) else 0.0 for v in b]
+    non_est = norm_gdf[~norm_gdf["height_estimated"].astype(bool)]
+    valid_flr = norm_gdf[~norm_gdf["floor_estimated"].astype(bool)]
+    mean_floor_val = round(float(valid_flr["floor"].mean()), 2) if len(valid_flr) > 0 else None
+    max_floor_val = int(valid_flr["floor"].max()) if len(valid_flr) > 0 else None
+    mean_height_val = round(float(non_est["height_m"].mean()), 2) if len(non_est) > 0 else None
     meta = {
         "city": city_name,
         "source_path": str(src_path),
         "parquet_path": str(pq_path),
         "parquet_size_bytes": pq_path.stat().st_size,
         "feature_count": int(len(norm_gdf)),
-        "mean_floor": round(float(norm_gdf["floor"].mean()), 2),
-        "max_floor": int(norm_gdf["floor"].max()),
-        "mean_height_m": round(float(norm_gdf["height_m"].mean()), 2),
+        "valid_floor_count": int(len(valid_flr)),
+        "valid_height_count": int(len(non_est)),
+        "estimated_height_count": int(len(norm_gdf) - len(non_est)),
+        "mean_floor": mean_floor_val,
+        "max_floor": max_floor_val,
+        "mean_height_m": mean_height_val,
         "bbox": bbox_clean,
         "crs": "EPSG:4326",
         "data_year": "2018-2020",
@@ -604,6 +625,8 @@ def extract_city62_for_bbox(
 
     frames: list[gpd.GeoDataFrame] = []
     city_metas: list[dict[str, Any]] = []
+    norm_warnings: list[str] = []
+    norm_conflict_count = 0
     total = len(clean_cities)
 
     for idx, cname in enumerate(clean_cities, start=1):
@@ -635,6 +658,16 @@ def extract_city62_for_bbox(
         else:
             sub_gdf = gpd.read_parquet(pq_path)
         if len(sub_gdf) > 0:
+            # Normalize legacy caches (which may contain both `floor`/`Floor` or `height_m`/`Height`).
+            sub_gdf, rep = normalize_building_dataframe(
+                sub_gdf,
+                floor_height_m=floor_height_m,
+                default_source="city62_local",
+                default_year="2018-2020",
+            )
+            if rep["warnings"]:
+                norm_warnings.extend(rep["warnings"])
+                norm_conflict_count += int(rep["conflict_count"])
             frames.append(sub_gdf)
 
     if not frames:
@@ -661,17 +694,32 @@ def extract_city62_for_bbox(
         progress_cb(90, f"正在导出 {len(merged):,} 栋建筑 GeoJSON…")
     merged.to_file(out_geojson, driver="GeoJSON")
 
+    est_series = merged["height_estimated"].astype(bool) if "height_estimated" in merged.columns else pd.Series([False] * len(merged))
+    fest_series = merged["floor_estimated"].astype(bool) if "floor_estimated" in merged.columns else est_series
+    obs_h = merged.loc[~est_series, "height_m"].dropna() if "height_m" in merged.columns else pd.Series(dtype=float)
+    obs_f = merged.loc[~fest_series, "floor"].dropna() if "floor" in merged.columns else pd.Series(dtype=float)
+    valid_h_cnt = int(len(obs_h))
+    valid_f_cnt = int(len(obs_f))
+    est_cnt = int(est_series.sum())
+
     summary = {
         "cities": clean_cities,
         "building_count": int(len(merged)),
-        "mean_floor": round(float(merged["floor"].mean()), 2),
-        "max_floor": int(merged["floor"].max()),
-        "mean_height_m": round(float(merged["height_m"].mean()), 2),
-        "max_height_m": round(float(merged["height_m"].max()), 2),
+        "valid_floor_count": valid_f_cnt,
+        "valid_height_count": valid_h_cnt,
+        "estimated_height_count": est_cnt,
+        "derived_floor_count": int((fest_series & (~est_series)).sum()),
+        "mean_floor": round(float(obs_f.mean()), 2) if valid_f_cnt > 0 else None,
+        "max_floor": int(round(float(obs_f.max()))) if valid_f_cnt > 0 else None,
+        "mean_height_m": round(float(obs_h.mean()), 2) if valid_h_cnt > 0 else None,
+        "max_height_m": round(float(obs_h.max()), 2) if valid_h_cnt > 0 else None,
+        "floor_height_m": max(2.4, min(5.0, float(floor_height_m or 3.2))),
         "bbox": [round(float(v), 6) for v in bbox] if bbox else [round(float(v), 6) for v in merged.total_bounds],
         "output_path": str(out_geojson),
         "data_year": "2018-2020",
         "city_metas": city_metas,
+        "normalization_conflict_count": norm_conflict_count,
+        "normalization_warnings": norm_warnings,
     }
     res: dict[str, Any] = {
         "status": "ok",

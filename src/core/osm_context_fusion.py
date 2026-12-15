@@ -109,6 +109,16 @@ def _table_count(conn: duckdb.DuckDBPyConnection, name: str) -> int:
     return int(row[0]) if row else 0
 
 
+def _table_columns(conn: duckdb.DuckDBPyConnection, name: str) -> set[str]:
+    if not _table_exists(conn, name):
+        return set()
+    rows = conn.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema = 'main' AND table_name = ?",
+        [name],
+    ).fetchall()
+    return {str(r[0]).lower() for r in rows}
+
+
 def _meters_to_deg(meters: float, lat_deg: float) -> tuple[float, float]:
     clamped = max(-85.0, min(85.0, float(lat_deg)))
     dlat = float(meters) / 111132.95
@@ -407,6 +417,10 @@ def mount_osm_context_layers(
                     ROUND((CASE {when_clauses} ELSE 12.0 END) / 3.2, 1) AS floor,
                     CAST(CASE {when_clauses} ELSE 12.0 END AS DOUBLE) AS height_m,
                     TRUE AS height_estimated,
+                    TRUE AS floor_estimated,
+                    'osm_type_estimate' AS height_method,
+                    CAST(0.35 AS DOUBLE) AS height_confidence,
+                    'osm_context' AS height_source,
                     FALSE AS is_historical,
                     'osm_context' AS prop_style,
                     COALESCE(CAST(name AS VARCHAR), '') AS hist_name,
@@ -651,19 +665,51 @@ def rebuild_materialized_fusion_tables(
         osm_sql = ""
 
         if lyr == "buildings":
+            u_cols = _table_columns(conn, "buildings") if user_cnt > 0 else set()
+            c_cols = _table_columns(conn, ctx_tbl) if ctx_cnt > 0 else set()
             if user_cnt > 0:
-                user_sql = """
+                he_u = "COALESCE(CAST(height_estimated AS BOOLEAN), FALSE)" if "height_estimated" in u_cols else "FALSE"
+                fe_u = "COALESCE(CAST(floor_estimated AS BOOLEAN), FALSE)" if "floor_estimated" in u_cols else "FALSE"
+                hm_u = "COALESCE(CAST(height_method AS VARCHAR), '')" if "height_method" in u_cols else "''"
+                hc_u = "TRY_CAST(height_confidence AS DOUBLE)" if "height_confidence" in u_cols else "NULL::DOUBLE"
+                hs_u = (
+                    "COALESCE(NULLIF(CAST(height_source AS VARCHAR), ''), 'user')"
+                    if "height_source" in u_cols
+                    else "'user'"
+                )
+                dy_u = (
+                    "COALESCE(NULLIF(CAST(data_year AS VARCHAR), ''), 'user')"
+                    if "data_year" in u_cols
+                    else "'user'"
+                )
+                user_sql = f"""
                 SELECT
-                    bldg_id, floor, height_m, is_historical, prop_style,
+                    bldg_id,
+                    CAST(floor AS DOUBLE) AS floor,
+                    CAST(height_m AS DOUBLE) AS height_m,
+                    is_historical, prop_style,
                     hist_name, hist_batch, footprint_m2,
                     min_lon, min_lat, max_lon, max_lat,
                     'user' AS data_source,
-                    'user' AS data_year,
-                    FALSE AS height_estimated,
+                    {dy_u} AS data_year,
+                    {he_u} AS height_estimated,
+                    {fe_u} AS floor_estimated,
+                    {hm_u} AS height_method,
+                    {hc_u} AS height_confidence,
+                    {hs_u} AS height_source,
                     geom
                 FROM buildings
                 """
             if ctx_cnt > 0:
+                he_c = "COALESCE(CAST(c.height_estimated AS BOOLEAN), TRUE)" if "height_estimated" in c_cols else "TRUE"
+                fe_c = "COALESCE(CAST(c.floor_estimated AS BOOLEAN), TRUE)" if "floor_estimated" in c_cols else "TRUE"
+                hm_c = "COALESCE(CAST(c.height_method AS VARCHAR), '')" if "height_method" in c_cols else "''"
+                hc_c = "TRY_CAST(c.height_confidence AS DOUBLE)" if "height_confidence" in c_cols else "NULL::DOUBLE"
+                hs_c = (
+                    "COALESCE(NULLIF(CAST(c.height_source AS VARCHAR), ''), NULLIF(CAST(c.prop_style AS VARCHAR), ''), 'osm_context')"
+                    if "height_source" in c_cols
+                    else "COALESCE(NULLIF(CAST(c.prop_style AS VARCHAR), ''), 'osm_context')"
+                )
                 user_dedup_clause = (
                     """
                       AND NOT EXISTS (
@@ -679,12 +725,19 @@ def rebuild_materialized_fusion_tables(
                 if has_mask:
                     osm_sql = f"""
                     SELECT
-                        c.bldg_id, c.floor, c.height_m, c.is_historical, c.prop_style,
+                        c.bldg_id,
+                        CAST(c.floor AS DOUBLE) AS floor,
+                        CAST(c.height_m AS DOUBLE) AS height_m,
+                        c.is_historical, c.prop_style,
                         c.hist_name, c.hist_batch, c.footprint_m2,
                         c.min_lon, c.min_lat, c.max_lon, c.max_lat,
                         'osm_context' AS data_source,
                         COALESCE(c.data_year, '{snap_date}') AS data_year,
-                        COALESCE(c.height_estimated, TRUE) AS height_estimated,
+                        {he_c} AS height_estimated,
+                        {fe_c} AS floor_estimated,
+                        {hm_c} AS height_method,
+                        {hc_c} AS height_confidence,
+                        {hs_c} AS height_source,
                         c.geom
                     FROM "{ctx_tbl}" c, _fusion_mask m
                     WHERE NOT ST_Intersects(c.geom, m.geom)
@@ -695,12 +748,19 @@ def rebuild_materialized_fusion_tables(
                     where_clause = f"WHERE 1=1 {user_dedup_clause}" if user_dedup_clause else ""
                     osm_sql = f"""
                     SELECT
-                        c.bldg_id, c.floor, c.height_m, c.is_historical, c.prop_style,
+                        c.bldg_id,
+                        CAST(c.floor AS DOUBLE) AS floor,
+                        CAST(c.height_m AS DOUBLE) AS height_m,
+                        c.is_historical, c.prop_style,
                         c.hist_name, c.hist_batch, c.footprint_m2,
                         c.min_lon, c.min_lat, c.max_lon, c.max_lat,
                         'osm_context' AS data_source,
                         COALESCE(c.data_year, '{snap_date}') AS data_year,
-                        COALESCE(c.height_estimated, TRUE) AS height_estimated,
+                        {he_c} AS height_estimated,
+                        {fe_c} AS floor_estimated,
+                        {hm_c} AS height_method,
+                        {hc_c} AS height_confidence,
+                        {hs_c} AS height_source,
                         c.geom
                     FROM "{ctx_tbl}" c
                     {where_clause}
@@ -986,6 +1046,10 @@ def mount_building_context_from_geojson(
     Domain 1 authoritative `buildings`. Re-materializes `fused_mvt_*` immediately so surrounding
     3D buildings upgrade from OSM flat estimates to real heights while Domain 1 stays 100% dominant.
     """
+    from tempfile import TemporaryDirectory
+
+    from src.core.building_schema import ESTIMATED_HEIGHT_METHODS, normalize_vector_file_for_duckdb
+
     src = Path(geojson_path)
     if not src.is_file():
         raise FileNotFoundError(f"建筑 GeoJSON 文件不存在：{src}")
@@ -995,76 +1059,114 @@ def mount_building_context_from_geojson(
     except Exception:
         pass
 
-    posix = str(src.resolve()).replace("\\", "/")
-    desc_rows = conn.execute("DESCRIBE SELECT * FROM ST_Read(?)", [posix]).fetchall()
-    cols = {str(r[0]).lower(): str(r[0]) for r in desc_rows}
-    geom_col = cols.get("geom") or cols.get("geometry") or "geom"
-    floor_col = cols.get("floor") or cols.get("levels")
-    height_col = cols.get("height_m") or cols.get("height")
-    est_col = cols.get("height_estimated")
-    year_col = cols.get("data_year")
+    with TemporaryDirectory(prefix="ctx-bldg-norm-") as norm_tmp:
+        clean_src = Path(norm_tmp) / "buildings_clean.geojson"
+        norm_report = normalize_vector_file_for_duckdb(src, clean_src, layer="buildings")
+        posix = str(clean_src.resolve()).replace("\\", "/")
+        desc_rows = conn.execute("DESCRIBE SELECT * FROM ST_Read(?)", [posix]).fetchall()
+        cols = {str(r[0]).lower(): str(r[0]) for r in desc_rows}
+        geom_col = cols.get("geom") or cols.get("geometry") or "geom"
+        floor_col = cols.get("floor") or cols.get("levels")
+        height_col = cols.get("height_m") or cols.get("height")
+        est_col = cols.get("height_estimated")
+        flr_est_col = cols.get("floor_estimated")
+        method_col = cols.get("height_method")
+        conf_col = cols.get("height_confidence")
+        src_col = cols.get("height_source")
+        year_col = cols.get("data_year")
 
-    def _pos_finite_sql(col_name: str) -> str:
-        c = f'TRY_CAST("{col_name}" AS DOUBLE)'
-        return f"(CASE WHEN {c} IS NOT NULL AND NOT isnan({c}) AND NOT isinf({c}) AND {c} > 0.0 THEN {c} ELSE NULL END)"
+        def _pos_finite_sql(col_name: str) -> str:
+            c = f'TRY_CAST("{col_name}" AS DOUBLE)'
+            return f"(CASE WHEN {c} IS NOT NULL AND NOT isnan({c}) AND NOT isinf({c}) AND {c} > 0.0 THEN {c} ELSE NULL END)"
 
-    if height_col and floor_col:
-        h_clean = _pos_finite_sql(height_col)
-        f_clean = _pos_finite_sql(floor_col)
-        h_expr = f"GREATEST(2.5, LEAST(650.0, COALESCE({h_clean}, GREATEST(1.0, LEAST(180.0, COALESCE({f_clean}, 3.0))) * 3.2)))"
-        f_expr = f"GREATEST(1.0, LEAST(180.0, COALESCE({f_clean}, ROUND(({h_expr}) / 3.2))))"
-    elif height_col:
-        h_clean = _pos_finite_sql(height_col)
-        h_expr = f"GREATEST(2.5, LEAST(650.0, COALESCE({h_clean}, 9.6)))"
-        f_expr = f"GREATEST(1.0, LEAST(180.0, ROUND(({h_expr}) / 3.2)))"
-    elif floor_col:
-        f_clean = _pos_finite_sql(floor_col)
-        f_expr = f"GREATEST(1.0, LEAST(180.0, COALESCE({f_clean}, 3.0)))"
-        h_expr = f"({f_expr}) * 3.2"
-    else:
-        f_expr = "3.0"
-        h_expr = "9.6"
+        h_clean = _pos_finite_sql(height_col) if height_col else "NULL::DOUBLE"
+        f_clean = _pos_finite_sql(floor_col) if floor_col else "NULL::DOUBLE"
+        if height_col and floor_col:
+            h_expr = f"GREATEST(2.5, LEAST(650.0, COALESCE({h_clean}, GREATEST(1.0, LEAST(180.0, COALESCE({f_clean}, 3.0))) * 3.2)))"
+            f_expr = f"GREATEST(1.0, LEAST(180.0, COALESCE({f_clean}, ROUND(({h_expr}) / 3.2))))"
+        elif height_col:
+            h_expr = f"GREATEST(2.5, LEAST(650.0, COALESCE({h_clean}, 9.6)))"
+            f_expr = f"GREATEST(1.0, LEAST(180.0, ROUND(({h_expr}) / 3.2)))"
+        elif floor_col:
+            f_expr = f"GREATEST(1.0, LEAST(180.0, COALESCE({f_clean}, 3.0)))"
+            h_expr = f"({f_expr}) * 3.2"
+        else:
+            f_expr = "3.0"
+            h_expr = "9.6"
 
-    est_expr = f'COALESCE(TRY_CAST("{est_col}" AS BOOLEAN), FALSE)' if est_col else "FALSE"
-    yr_expr = f'COALESCE(NULLIF(CAST("{year_col}" AS VARCHAR), \'\'), ?)' if year_col else "?"
-    safe_style = str(source_label or "gba_2025").replace("'", "''")
+        est_methods_sql = ", ".join(f"'{m}'" for m in sorted(ESTIMATED_HEIGHT_METHODS))
+        method_raw = f'LOWER(TRIM(COALESCE(CAST("{method_col}" AS VARCHAR), \'\')))' if method_col else "''"
+        raw_est_expr = f'TRY_CAST("{est_col}" AS BOOLEAN)' if est_col else "NULL::BOOLEAN"
+        est_expr = (
+            f"(COALESCE({raw_est_expr}, ({h_clean} IS NULL AND {f_clean} IS NULL)) "
+            f"OR ({method_raw} IN ({est_methods_sql})) "
+            f"OR ({h_clean} IS NULL AND {f_clean} IS NULL))"
+        )
+        raw_flr_est = f'TRY_CAST("{flr_est_col}" AS BOOLEAN)' if flr_est_col else "NULL::BOOLEAN"
+        flr_est_expr = f"(COALESCE({raw_flr_est}, {f_clean} IS NULL) OR {est_expr} OR ({f_clean} IS NULL))"
+        method_expr = (
+            f"COALESCE(NULLIF(TRIM(CAST(\"{method_col}\" AS VARCHAR)), ''), CASE WHEN {est_expr} THEN 'default_fallback' ELSE 'context_height' END)"
+            if method_col
+            else f"(CASE WHEN {est_expr} THEN 'default_fallback' ELSE 'context_height' END)"
+        )
+        conf_expr = (
+            f"CASE WHEN TRY_CAST(\"{conf_col}\" AS DOUBLE) IS NOT NULL AND NOT isnan(TRY_CAST(\"{conf_col}\" AS DOUBLE)) "
+            f"THEN GREATEST(0.0, LEAST(1.0, TRY_CAST(\"{conf_col}\" AS DOUBLE))) ELSE NULL::DOUBLE END"
+            if conf_col
+            else "NULL::DOUBLE"
+        )
+        safe_style = str(source_label or "gba_2025").replace("'", "''")
+        hsrc_expr = (
+            f"COALESCE(NULLIF(TRIM(CAST(\"{src_col}\" AS VARCHAR)), ''), '{safe_style}')"
+            if src_col
+            else f"'{safe_style}'"
+        )
+        yr_expr = f'COALESCE(NULLIF(CAST("{year_col}" AS VARCHAR), \'\'), ?)' if year_col else "?"
 
-    # Stage into temp table first: repair invalid polygons BEFORE computing spheroid area or replacing live tables
-    conn.execute("DROP TABLE IF EXISTS _tmp_ctx_buildings_enrich")
-    conn.execute(
-        f"""
-        CREATE TEMP TABLE _tmp_ctx_buildings_enrich AS
-        SELECT
-            CAST(10000000 + row_number() OVER () AS INTEGER) AS bldg_id,
-            ROUND(CAST(floor_v AS DOUBLE), 1) AS floor,
-            ROUND(CAST(height_v AS DOUBLE), 2) AS height_m,
-            est_v AS height_estimated,
-            FALSE AS is_historical,
-            '{safe_style}' AS prop_style,
-            '' AS hist_name,
-            '' AS hist_batch,
-            'osm_context' AS data_source,
-            yr_v AS data_year,
-            ST_Area_Spheroid(ST_FlipCoordinates(valid_g)) AS footprint_m2,
-            ST_XMin(valid_g) AS min_lon,
-            ST_YMin(valid_g) AS min_lat,
-            ST_XMax(valid_g) AS max_lon,
-            ST_YMax(valid_g) AS max_lat,
-            valid_g AS geom
-        FROM (
+        # Stage into temp table first: repair invalid polygons BEFORE computing spheroid area or replacing live tables
+        conn.execute("DROP TABLE IF EXISTS _tmp_ctx_buildings_enrich")
+        conn.execute(
+            f"""
+            CREATE TEMP TABLE _tmp_ctx_buildings_enrich AS
             SELECT
-                {f_expr} AS floor_v,
-                {h_expr} AS height_v,
-                {est_expr} AS est_v,
-                {yr_expr} AS yr_v,
-                ST_CollectionExtract(ST_MakeValid("{geom_col}"), 3) AS valid_g
-            FROM ST_Read(?)
-            WHERE "{geom_col}" IS NOT NULL AND NOT ST_IsEmpty("{geom_col}")
-        ) sub
-        WHERE valid_g IS NOT NULL AND NOT ST_IsEmpty(valid_g)
-        """,
-        [snapshot_date or data_year, posix],
-    )
+                CAST(10000000 + row_number() OVER () AS INTEGER) AS bldg_id,
+                CAST(ROUND(CAST(floor_v AS DOUBLE), 1) AS DOUBLE) AS floor,
+                CAST(ROUND(CAST(height_v AS DOUBLE), 2) AS DOUBLE) AS height_m,
+                CAST(est_v AS BOOLEAN) AS height_estimated,
+                CAST(flr_est_v AS BOOLEAN) AS floor_estimated,
+                CAST(method_v AS VARCHAR) AS height_method,
+                CAST(conf_v AS DOUBLE) AS height_confidence,
+                CAST(hsrc_v AS VARCHAR) AS height_source,
+                FALSE AS is_historical,
+                '{safe_style}' AS prop_style,
+                '' AS hist_name,
+                '' AS hist_batch,
+                'osm_context' AS data_source,
+                yr_v AS data_year,
+                ST_Area_Spheroid(ST_FlipCoordinates(valid_g)) AS footprint_m2,
+                ST_XMin(valid_g) AS min_lon,
+                ST_YMin(valid_g) AS min_lat,
+                ST_XMax(valid_g) AS max_lon,
+                ST_YMax(valid_g) AS max_lat,
+                valid_g AS geom
+            FROM (
+                SELECT
+                    {f_expr} AS floor_v,
+                    {h_expr} AS height_v,
+                    {est_expr} AS est_v,
+                    {flr_est_expr} AS flr_est_v,
+                    {method_expr} AS method_v,
+                    {conf_expr} AS conf_v,
+                    {hsrc_expr} AS hsrc_v,
+                    {yr_expr} AS yr_v,
+                    ST_CollectionExtract(ST_MakeValid("{geom_col}"), 3) AS valid_g
+                FROM ST_Read(?)
+                WHERE "{geom_col}" IS NOT NULL AND NOT ST_IsEmpty("{geom_col}")
+            ) sub
+            WHERE valid_g IS NOT NULL AND NOT ST_IsEmpty(valid_g)
+            """,
+            [snapshot_date or data_year, posix],
+        )
     staged_cnt = _table_count(conn, "_tmp_ctx_buildings_enrich")
     if staged_cnt == 0:
         conn.execute("DROP TABLE IF EXISTS _tmp_ctx_buildings_enrich")
@@ -1096,6 +1198,8 @@ def mount_building_context_from_geojson(
         "building_context_source": source_label,
         "building_context_year": snapshot_date or data_year,
         "building_context_attribution": attribution or source_label,
+        "normalization_conflict_count": int(norm_report.get("conflict_count", 0)),
+        "normalization_warnings": list(norm_report.get("warnings") or []),
         "updated_at": time.time(),
     }
     _save_osm_context_meta(conn, meta)
