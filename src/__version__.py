@@ -1,3 +1,3 @@
 """Single source of truth for the UltimateDESIGN application version."""
 
-__version__ = "7.3.2"
+__version__ = "7.3.6"

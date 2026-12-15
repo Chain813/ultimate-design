@@ -667,7 +667,7 @@ def test_udes01_fastapi_building_extract_routes_all_sources_and_modes(
 ) -> None:
     """End-to-end FastAPI route verification for GBA, City62, and RS imagery across target modes."""
     monkeypatch.setenv("UD_USER_DATA_DIR", str(tmp_path / "ud_data"))
-    token = "udes01-route-token"
+    token = "fixture"
     monkeypatch.setenv("UD_SESSION_TOKEN", token)
     headers = {"X-UD-Token": token}
 

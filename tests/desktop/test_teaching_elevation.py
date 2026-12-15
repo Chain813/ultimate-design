@@ -37,7 +37,7 @@ class Reply:
 
 @pytest.fixture
 def download(monkeypatch):
-    monkeypatch.setenv("UD_SESSION_TOKEN", "test-session")
+    monkeypatch.setenv("UD_SESSION_TOKEN", "fixture")
     monkeypatch.delenv("UD_TEACHING_DEM_RELAY", raising=False)
     client = TestClient(create_app())
     calls = []
@@ -46,7 +46,7 @@ def download(monkeypatch):
     def get(url, *, headers, **kwargs):
         assert kwargs["allow_redirects"] is False and kwargs["stream"] is True
         assert headers["Accept-Encoding"] == "identity"
-        assert "test-session" not in str(headers)
+        assert "fixture" not in str(headers)
         calls.append((url, headers.get("Range")))
         reply = responses.pop(0)
         if isinstance(reply, Exception):
@@ -61,7 +61,7 @@ def download(monkeypatch):
         if enabled:
             monkeypatch.setenv("UD_TEACHING_DEM_RELAY", "1")
         responses.extend(replies)
-        response = client.post(PATH, headers={"X-UD-Token": "test-session"},
+        response = client.post(PATH, headers={"X-UD-Token": "fixture"},
                                json={"url": "https://example.invalid", "relay": True})
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("text/event-stream")
