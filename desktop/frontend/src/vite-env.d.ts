@@ -153,6 +153,10 @@ export interface UdDesktopBridge {
   openDatavPopoutWindow: (projectId?: string) => Promise<boolean>;
   openHardwareDiagnostics?: () => Promise<boolean>;
   onMenuCommand?: (callback: (payload: UdMenuCommand) => void) => () => void;
+  setUnsavedSettingsState?: (dirty: boolean) => void;
+  confirmWindowClose?: () => void;
+  cancelWindowClose?: () => void;
+  onWindowCloseRequested?: (callback: () => void) => () => void;
   getPathForFile: (file: File) => string;
 }
 

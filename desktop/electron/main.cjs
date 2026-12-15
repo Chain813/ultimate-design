@@ -22,6 +22,7 @@ const { pathToFileURL } = require("url");
 const { spawn, execSync } = require("child_process");
 const hotUpdater = require("./hotUpdater.cjs");
 const urbanDrawAuth = require("./urbanDrawAuth.cjs");
+const { createWindowCloseGuard } = require("./closeGuard.cjs");
 
 // ============================================================================
 // 1. Pre-Ready GPU & High-Refresh-Rate Engine Configuration
@@ -200,6 +201,32 @@ const sessionToken = crypto.randomBytes(32).toString("hex");
 let mainWindow = null;
 let datavPopoutWindow = null;
 let isQuitting = false;
+
+function saveMainWindowBounds(win) {
+  try {
+    if (win && !win.isDestroyed() && !win.isMinimized()) {
+      const bounds = win.getBounds();
+      saveDesktopPreferences({
+        windowBounds: { width: bounds.width, height: bounds.height },
+      });
+    }
+  } catch (_err) {
+    // ignore
+  }
+}
+
+const windowCloseGuard = createWindowCloseGuard({
+  getWindow: () => mainWindow,
+  onSaveWindowBounds: saveMainWindowBounds,
+  onQuitProceed: () => {
+    isQuitting = true;
+    urbanDrawAuthManager.cleanup();
+    stopSidecar();
+  },
+  onRequestAppQuit: () => {
+    app.quit();
+  },
+});
 
 const urbanDrawAuthManager = urbanDrawAuth.createUrbanDrawAuthManager({
   app,
@@ -1246,7 +1273,20 @@ function registerIpcHandlers() {
     urbanDrawAuthManager.openTrustedAlipayCheckout(targetUrl)
   );
 
+  ipcMain.on("ud:unsaved-settings-state", (_event, dirty) => {
+    windowCloseGuard.setDirty(Boolean(dirty));
+  });
+
+  ipcMain.on("ud:confirm-window-close", () => {
+    windowCloseGuard.confirmClose();
+  });
+
+  ipcMain.on("ud:cancel-window-close", () => {
+    windowCloseGuard.cancelClose();
+  });
+
   ipcMain.handle("ud:relaunchApp", async () => {
+    windowCloseGuard.allowImmediateExit();
     isQuitting = true;
     urbanDrawAuthManager.cleanup();
     stopSidecar();
@@ -1283,19 +1323,11 @@ async function createMainWindow(hasCustomProtocol) {
     mainWindow?.show();
   });
   mainWindow.on("closed", () => {
+    windowCloseGuard.handleWindowClosed();
     mainWindow = null;
   });
-  mainWindow.on("close", () => {
-    try {
-      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isMinimized()) {
-        const bounds = mainWindow.getBounds();
-        saveDesktopPreferences({
-          windowBounds: { width: bounds.width, height: bounds.height },
-        });
-      }
-    } catch (_err) {
-      // ignore
-    }
+  mainWindow.on("close", (event) => {
+    windowCloseGuard.handleWindowClose(event);
   });
 
   try {
@@ -1372,10 +1404,8 @@ if (gotSingleInstanceLock) {
   });
 }
 
-app.on("before-quit", () => {
-  isQuitting = true;
-  urbanDrawAuthManager.cleanup();
-  stopSidecar();
+app.on("before-quit", (event) => {
+  windowCloseGuard.handleBeforeQuit(event);
 });
 
 app.on("will-quit", () => {

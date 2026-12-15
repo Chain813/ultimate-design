@@ -112,6 +112,25 @@ contextBridge.exposeInMainWorld("udDesktop", {
   },
 
   /**
+   * Whole-window unsaved-settings close guard coordination
+   */
+  setUnsavedSettingsState: (dirty) => {
+    ipcRenderer.send("ud:unsaved-settings-state", Boolean(dirty));
+  },
+  confirmWindowClose: () => {
+    ipcRenderer.send("ud:confirm-window-close");
+  },
+  cancelWindowClose: () => {
+    ipcRenderer.send("ud:cancel-window-close");
+  },
+  onWindowCloseRequested: (callback) => {
+    if (typeof callback !== "function") return () => {};
+    const handler = () => callback();
+    ipcRenderer.on("ud:window-close-requested", handler);
+    return () => ipcRenderer.removeListener("ud:window-close-requested", handler);
+  },
+
+  /**
    * Resolves true native filesystem path from a dropped File object
    */
   getPathForFile: (file) => {

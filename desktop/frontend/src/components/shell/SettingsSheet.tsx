@@ -145,12 +145,20 @@ export function SettingsSheet() {
   const [editor, setEditor] = useState<"text" | "image" | "video" | null>(null);
   const [textCheck, setTextCheck] = useState<boolean | null>(null);
   const [asking, setAsking] = useState(false);
+  const [closeIntent, setCloseIntent] = useState<"sheet" | "window">("sheet");
+  const closeIntentRef = useRef<"sheet" | "window">("sheet");
   const confirmRef = useRef<HTMLDivElement | null>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
   const pendingClose = useRef<(() => void) | null>(null);
   const saving = useRef(false);
   const revision = useRef(0);
   const dirty = hasDraft(settingsForm, baseline);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
+  const settingsOpenRef = useRef(false);
+  settingsOpenRef.current = settingsOpen;
+  const askingRef = useRef(false);
+  askingRef.current = asking;
   const setSettingsForm = (change: React.SetStateAction<SystemSettingsPayload>) => {
     if (saving.current || !baseline) return;
     revision.current++;
@@ -160,13 +168,25 @@ export function SettingsSheet() {
     applyForm(change);
   };
 
+  const confirmWindowExit = () => {
+    window.udDesktop?.setUnsavedSettingsState?.(false);
+    window.udDesktop?.confirmWindowClose?.();
+  };
   const continueEditing = () => {
     if (saving.current) return;
+    const wasWindow = closeIntentRef.current === "window";
+    closeIntentRef.current = "sheet";
+    setCloseIntent("sheet");
     pendingClose.current = null;
     setAsking(false);
+    if (wasWindow) {
+      window.udDesktop?.cancelWindowClose?.();
+    }
   };
   const finishClose = () => {
     const proceed = pendingClose.current;
+    closeIntentRef.current = "sheet";
+    setCloseIntent("sheet");
     pendingClose.current = null;
     returnFocus.current = null;
     setAsking(false);
@@ -181,6 +201,8 @@ export function SettingsSheet() {
         continueEditing();
       } else if (dirty) {
         returnFocus.current = document.activeElement as HTMLElement | null;
+        closeIntentRef.current = "sheet";
+        setCloseIntent("sheet");
         pendingClose.current = proceed;
         setAsking(true);
       } else proceed();
@@ -195,6 +217,50 @@ export function SettingsSheet() {
     }
   }, [asking, settingsOpen]);
   const [settingsSaving, setSettingsSaving] = useState(false);
+  const hasUnsavedExitRisk = settingsOpen && (dirty || settingsSaving);
+  useEffect(() => {
+    window.udDesktop?.setUnsavedSettingsState?.(hasUnsavedExitRisk);
+  }, [hasUnsavedExitRisk]);
+  useEffect(() => () => {
+    window.udDesktop?.setUnsavedSettingsState?.(false);
+  }, []);
+  useEffect(() => {
+    const unsubscribe = window.udDesktop?.onWindowCloseRequested?.(() => {
+      if (!settingsOpenRef.current) {
+        confirmWindowExit();
+        return;
+      }
+      if (saving.current) {
+        closeIntentRef.current = "window";
+        setCloseIntent("window");
+        pendingClose.current = confirmWindowExit;
+        return;
+      }
+      if (!dirtyRef.current) {
+        confirmWindowExit();
+        return;
+      }
+      if (!askingRef.current) {
+        returnFocus.current = document.activeElement as HTMLElement | null;
+      }
+      closeIntentRef.current = "window";
+      setCloseIntent("window");
+      pendingClose.current = confirmWindowExit;
+      setAsking(true);
+    });
+    return () => { unsubscribe?.(); };
+  }, []);
+  useEffect(() => {
+    if (!hasUnsavedExitRisk || window.udDesktop?.onWindowCloseRequested) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener?.("beforeunload", onBeforeUnload);
+    return () => {
+      window.removeEventListener?.("beforeunload", onBeforeUnload);
+    };
+  }, [hasUnsavedExitRisk]);
   const [testingLlm, setTestingLlm] = useState(false);
   const [unlockFps, setUnlockFps] = useState(false);
   const [deviceFeedback, setDeviceFeedback] = useState("");
@@ -737,9 +803,15 @@ export function SettingsSheet() {
       // A failed HUD refresh must never offer to save a successful PUT again.
       void Promise.allSettled([Promise.resolve().then(() => refreshSystemHud()), Promise.resolve().then(() => refreshUrbanDrawState())]);
     } catch {
+      const wasWindow = closeIntentRef.current === "window";
+      closeIntentRef.current = "sheet";
+      setCloseIntent("sheet");
       pendingClose.current = null;
       setAsking(false);
       setSettingsFeedback("保存失败，已保留修改，请重试。");
+      if (wasWindow) {
+        window.udDesktop?.cancelWindowClose?.();
+      }
     } finally {
       saving.current = false;
       setSettingsSaving(false);
@@ -1934,9 +2006,13 @@ export function SettingsSheet() {
                 继续编辑
               </AppleButton>
               <AppleButton data-testid="settings-discard" variant="destructive" disabled={settingsSaving}
-                onClick={() => { if (!saving.current) finishClose(); }}>放弃并关闭</AppleButton>
+                onClick={() => { if (!saving.current) finishClose(); }}>
+                {closeIntent === "window" ? "放弃并退出" : "放弃并关闭"}
+              </AppleButton>
               <AppleButton data-testid="settings-save-close" variant="prominent" disabled={settingsSaving || urbanDrawLoggingIn}
-                onClick={() => void handleSaveSettings()}>{settingsSaving ? "保存中…" : "保存并关闭"}</AppleButton>
+                onClick={() => void handleSaveSettings()}>
+                {settingsSaving ? "保存中…" : closeIntent === "window" ? "保存并退出" : "保存并关闭"}
+              </AppleButton>
             </div>
           </div>
         </div>
