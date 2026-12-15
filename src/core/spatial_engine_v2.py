@@ -1446,7 +1446,18 @@ class SpatialEngineV2:
         lon_col = col_map.get("lng") or col_map.get("lon")
         lat_col = col_map.get("lat") or col_map.get("latitude")
         id_col = col_map.get("id") or col_map.get("point_id")
-        gvi_col = col_map.get("gvi")
+        # GVI is in percentage points even below 1. Only an explicit ratio column
+        # changes that contract; infer neither a unit nor a score from the value.
+        gvi_fields = [c for c in df.columns if str(c).lower() in {"gvi", "gvi_pct", "gvi_ratio"}]
+        if len(gvi_fields) > 1:
+            raise ValueError("请仅保留一个绿视率字段：GVI 或 GVI_pct（百分数），或 GVI_ratio（0–1 比例）。")
+        gvi = pd.Series(np.nan, index=df.index)
+        if gvi_fields:
+            field = gvi_fields[0]
+            gvi = pd.to_numeric(df[field], errors="coerce")
+            if str(field).lower() == "gvi_ratio":
+                gvi = gvi * 100
+            gvi = gvi.where(gvi.between(0, 100))
         svf_col = col_map.get("svf")
         enc_col = col_map.get("enclosure")
         clu_col = col_map.get("clutter")
@@ -1466,7 +1477,7 @@ class SpatialEngineV2:
             "point_id": pd.to_numeric(df[id_col], errors="coerce").fillna(pd.Series(range(1, n + 1))).astype(int)
             if id_col
             else np.arange(1, n + 1, dtype=np.int32),
-            "gvi": pd.to_numeric(df[gvi_col], errors="coerce") if gvi_col else np.nan,
+            "gvi": gvi,
             "svf": pd.to_numeric(df[svf_col], errors="coerce") if svf_col else np.nan,
             "enclosure": pd.to_numeric(df[enc_col], errors="coerce") if enc_col else np.nan,
             "clutter": pd.to_numeric(df[clu_col], errors="coerce") if clu_col else np.nan,
@@ -3131,7 +3142,7 @@ class SpatialEngineV2:
             conn = self._get_connection(proj_id)
 
             if clean_layer == "road_syntax_v2" and not self._table_exists(conn, "road_syntax_v2"):
-                self.get_spatial_syntax_summary(proj_id)
+                return b""  # A tile request must not start a new full-network calculation.
 
             fused_tbl = f"fused_mvt_{clean_layer}"
             use_fused = bool(inc_ctx and clean_layer in FUSABLE_LAYERS and self._table_exists(conn, fused_tbl))
@@ -3310,13 +3321,16 @@ class SpatialEngineV2:
                 fields = ["lon", "lat", "sentiment"]
                 df = conn.execute("SELECT lon, lat, sentiment FROM nlp WHERE lon IS NOT NULL AND lat IS NOT NULL ORDER BY doc_id").df()
 
-        arr = np.ascontiguousarray(df[fields].to_numpy(dtype=np.float32, na_value=0.0))
+        missing = np.nan if clean_layer == "gvi" else 0.0
+        arr = np.ascontiguousarray(df[fields].to_numpy(dtype=np.float32, na_value=missing))
         header_dict = {
             "layer": clean_layer,
             "count": int(arr.shape[0]),
             "stride": int(len(fields)),
             "fields": fields,
         }
+        if clean_layer == "gvi":
+            header_dict["units"] = {"gvi": "percent_points", "svf": "percent_points"}
         header_bytes = json.dumps(header_dict, ensure_ascii=False).encode("utf-8")
         # Pad header to 4-byte alignment so Float32Array(buffer, offset) is always 4-byte aligned in JS
         pad_len = (4 - (len(header_bytes) % 4)) % 4

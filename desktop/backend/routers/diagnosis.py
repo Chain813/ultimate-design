@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Response
@@ -554,7 +556,7 @@ def run_spatial_syntax(payload: dict[str, Any] | None = Body(default=None)) -> d
 
     body = payload if isinstance(payload, dict) else {}
     engine = get_spatial_engine_v2()
-    pid = get_active_project_id()
+    pid = body.get("project_id", get_active_project_id())
     owner = _diagnosis_stamp(engine, pid)
     try:
         raw_snap = body.get("snap_tolerance_m", 2.5)
@@ -598,24 +600,105 @@ def run_spatial_syntax(payload: dict[str, Any] | None = Body(default=None)) -> d
     return out
 
 
+def _syntax_for_map(engine, db, pid, stamp):
+    """Only a published calculation can back an analysis layer. Never solve on a read."""
+    from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID
+
+    bus = get_stage_bus() if pid == DEFAULT_PROJECT_ID else engine.load_stage_bus_flat(pid)
+    saved = bus.get(f"04_{SK.SPATIAL_SYNTAX}")
+    if (not isinstance(saved, dict) or saved.get("project_id") != pid
+            or saved.get("project_version") != stamp[1]
+            or saved.get("diagnosis_stamp") != f"{stamp[0]}:{stamp[1]}"
+            or not engine._table_exists(db, "road_syntax_v2")):
+        return {}
+    n = engine._table_count(db, "road_syntax_v2")
+    return saved if n > 0 and n == saved.get("total_segments") else {}
+
+
 @router.get("/spatial-syntax/summary")
 def get_spatial_syntax_summary() -> dict[str, Any]:
-    """Fetch cached spatial syntax summary or trigger full-network computation if not yet cached."""
-    cached = load_stage_output("04", SK.SPATIAL_SYNTAX, None)
-    if not isinstance(cached, dict) or not cached:
-        from src.core.spatial_engine_v2 import get_spatial_engine_v2
+    """Return the current receipt, not a new full-network run on every map refresh."""
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
-        engine = get_spatial_engine_v2()
-        if hasattr(engine, "get_spatial_syntax_summary"):
-            cached = engine.get_spatial_syntax_summary()
-        else:
-            cached = engine.analyze_full_network_syntax()
-        save_stage_output("04", SK.SPATIAL_SYNTAX, cached)
+    engine = get_spatial_engine_v2()
+    pid = get_active_project_id()
+    stamp = _diagnosis_stamp(engine, pid)
+    with engine._get_project_lock(pid):
+        summary = _syntax_for_map(engine, engine._get_connection(pid), pid, stamp)
+        return {"status": "ok", "summary": summary, **summary, **_scope(engine, pid, stamp)}
 
-    out: dict[str, Any] = {"status": "ok", "summary": cached}
-    if isinstance(cached, dict):
-        out.update(cached)
-    return out
+
+@router.get("/analysis-map/check")
+def check_analysis_map(project_id: str, diagnosis_stamp: str) -> dict[str, Any]:
+    """Final ownership check after PNG encoding; the client never supplies a file path."""
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+    engine = get_spatial_engine_v2()
+    scope = _scope(engine, project_id, _diagnosis_stamp(engine, project_id))
+    if scope["diagnosis_stamp"] != diagnosis_stamp:
+        raise HTTPException(409, "工程数据已变化，请重新打开分析图。")
+    return scope
+
+
+@router.get("/analysis-map")
+def get_analysis_map(project_id: str) -> dict[str, Any]:
+    """Unclipped, local vector geometry. Only public measurement fields leave DuckDB."""
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+    engine = get_spatial_engine_v2()
+    stamp = _diagnosis_stamp(engine, project_id)
+    with engine._get_project_lock(project_id):
+        _scope(engine, project_id, stamp)
+        db = engine._get_connection(project_id)
+        syntax = _syntax_for_map(engine, db, project_id, stamp)
+        # This is the same WGS84 geometry as the map, not a navigation extent, a demo
+        # fallback, or the clipped/quantized fragments from visible vector tiles.
+        valid = """
+            geom IS NOT NULL AND NOT ST_IsEmpty(geom) AND ST_IsValid(geom)
+            AND ST_XMin(geom) >= -180 AND ST_XMax(geom) <= 180
+            AND ST_YMin(geom) >= -85.05112878 AND ST_YMax(geom) <= 85.05112878
+        """
+        def shapes(table, dim):
+            if not engine._table_exists(db, table):
+                return []
+            return [json.loads(r[0]) for r in db.execute(
+                f"SELECT ST_AsGeoJSON(geom) FROM {table} WHERE {valid} AND ST_Dimension(geom)={dim}"
+            ).fetchall()]
+
+        boundary = shapes("boundary", 2)
+        roads = shapes("roads", 1)
+        points = [
+            {"id": pid, "position": [x, y], "gvi": gvi, "svf": svf}
+            for pid, x, y, gvi, svf in db.execute("""
+                SELECT point_id, lon, lat, CASE WHEN gvi BETWEEN 0 AND 100 THEN gvi END,
+                       CASE WHEN svf BETWEEN 0 AND 100 THEN svf END
+                FROM gvi WHERE lon BETWEEN -180 AND 180 AND lat BETWEEN -85.05112878 AND 85.05112878
+                ORDER BY point_id
+            """).fetchall()
+        ]
+        segments = []
+        if syntax:
+            rows = db.execute(f"""
+                SELECT road_id, ST_AsGeoJSON(geom), int_r400, int_r800, int_rn, choice_norm, connectivity
+                FROM road_syntax_v2 WHERE {valid} AND ST_Dimension(geom)=1 ORDER BY road_id
+            """).fetchall()
+            metrics = ("int_r400", "int_r800", "int_rn", "choice_norm", "connectivity")
+            for rid, geometry, *values in rows:
+                segments.append({
+                    "id": rid, "geometry": json.loads(geometry),
+                    **{key: float(value) if value is not None and math.isfinite(value) else None
+                       for key, value in zip(metrics, values, strict=True)},
+                })
+        return {
+            **_scope(engine, project_id, stamp),
+            "roads": roads, "boundary": boundary, "points": points, "segments": segments,
+            "syntax": {k: syntax[k] for k in (
+                "scope_mode", "buffer_m", "weight_model", "include_footpaths", "include_osm_context",
+                "osm_data_year", "total_segments",
+            ) if k in syntax},
+            "unlocated_points": engine._table_count(db, "gvi") - len(points),
+            "unlocated_segments": syntax.get("total_segments", 0) - len(segments),
+        }
 
 
 @router.post("/ai-report/stream")
