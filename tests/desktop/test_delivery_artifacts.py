@@ -111,7 +111,9 @@ def test_readback_real_dxf_metadata_and_stale_file(app):
     assert item["download_url"] == f"/output/deliverables/qa-A/{path.name}"
     assert item["size_bytes"] == path.stat().st_size
     assert item["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
-    assert item["acad_version"] == "AC1015"
+    assert item["acad_version"] == "AC1021"
+    assert item["codepage"] == "UTF-8"
+    assert item["encoding"] == "utf-8"
     assert list(item["entity_counts"].values()) == [3, 0, 0, 4, 0]
     assert list(item["layer_aci"].values()) == [1, 8, 2, 5, 3]
     assert item["active_layers_exported"] == ["01_BOUNDARY", "04_ROAD_CENTER"]

@@ -849,7 +849,7 @@ export function AtlasExportView({ active, openTask, inspectorTarget: drawer, tar
                         : renderingSingleDrawing
                           ? `正在渲染 ${currentDrawing.code.toUpperCase()} 高清图纸…`
                           : exportingDxf
-                            ? "正在导出 AutoCAD 2000 米制 DXF…"
+                            ? "正在导出 AutoCAD (AC1021 UTF-8) 1:1 米制 DXF…"
                             : activeReportJob?.message ||
                               "正在编译规划说明书 (.docx)…")}
                   </span>
@@ -1161,7 +1161,7 @@ export function AtlasExportView({ active, openTask, inspectorTarget: drawer, tar
                     CAD 工程矢量导出 (DXF)
                   </h3>
                   <p className="mt-0.5 text-[11.5px] text-[var(--label-secondary)]">
-                    统计文件里的图元（含文字和内环），不是建筑栋数。建筑、道路和用地分别最多读取 800、600、400 条；坐标及中文请在 CAD 中复核。
+                    统计文件里的图元（含文字和内环），不是建筑栋数。正式导出按工程全量输出（默认 AC1021 UTF-8 米制 1:1），不再静默截断；坐标及中文请在 CAD 中复核。
                   </p>
                 </div>
                 {!inspectorTarget && dxfAction}

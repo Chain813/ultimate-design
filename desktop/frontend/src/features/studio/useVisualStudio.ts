@@ -67,6 +67,12 @@ const pendingPreview = {
   receipt: null as WhiteReceipt | null,
   depthPreviewUrl: "", depthPreviewPath: "",
   depthPreviewBldgCount: null as number | null,
+  depthPreviewVisibleCount: null as number | null,
+  depthPreviewIntersectingCount: null as number | null,
+  depthPreviewCentroidInsideCount: null as number | null,
+  depthPreviewSelectionOutlineNorm: [] as Array<Array<[number, number]>>,
+  depthPreviewWidth: null as number | null,
+  depthPreviewHeight: null as number | null,
   depthPreviewError: null as string | null,
   depthPreviewLoading: true,
 };
@@ -102,6 +108,8 @@ export interface PlanPlotOption {
   bboxNorm: [number, number, number, number];
   polygonNorm: Array<[number, number]>;
   bldgCount: number;
+  intersectingCount: number;
+  centroidInsideCount: number;
 }
 
 export interface PlanContextData {
@@ -368,12 +376,22 @@ export function useVisualStudio(whiteEnabled = true) {
   const latestEditor = useRef(current);
   useLayoutEffect(() => { latestEditor.current = current; }, [current]);
   const [availableBasePlots, setAvailableBasePlots] = useState<
-    Array<{ plotId: string; name: string; bbox: [number, number, number, number]; bldgCount: number }>
+    Array<{
+      plotId: string;
+      name: string;
+      bbox: [number, number, number, number];
+      bldgCount: number;
+      intersectingCount?: number;
+      centroidInsideCount?: number;
+    }>
   >([]);
   const [planContext, setPlanContext] = useState<PlanContextData | null>(null);
   const [planContextLoading, setPlanContextLoading] = useState(false);
+  const [showRedlineOverlay, setShowRedlineOverlay] = useState<boolean>(true);
   const depthReqSeqRef = useRef<number>(0);
   const planCtxSeqRef = useRef<number>(0);
+  const depthAbortRef = useRef<AbortController | null>(null);
+  const planCtxAbortRef = useRef<AbortController | null>(null);
   const renderLock = useRef(false);
   const baseDims = useMemo(() => {
     const [w, h] = aspectRatio.split(":").map(Number);
@@ -728,6 +746,10 @@ export function useVisualStudio(whiteEnabled = true) {
     return () => {
       depthReqSeqRef.current++;
       planCtxSeqRef.current++;
+      depthAbortRef.current?.abort();
+      depthAbortRef.current = null;
+      planCtxAbortRef.current?.abort();
+      planCtxAbortRef.current = null;
     };
   }, [activeProjectId, handoffEpoch]);
 
@@ -735,7 +757,11 @@ export function useVisualStudio(whiteEnabled = true) {
     setEditor(initialEditor);
     setPlanContext(null);
     setPlanContextLoading(false);
-    return () => { planCtxSeqRef.current++; };
+    return () => {
+      planCtxSeqRef.current++;
+      planCtxAbortRef.current?.abort();
+      planCtxAbortRef.current = null;
+    };
   }, [initialEditor]);
 
   // Only update the selection that requested this preview. Opening the picker
@@ -759,35 +785,52 @@ export function useVisualStudio(whiteEnabled = true) {
 
   const fetchPlanContext = useCallback(async () => {
     const seq = ++planCtxSeqRef.current;
+    planCtxAbortRef.current?.abort();
+    const abortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    planCtxAbortRef.current = abortCtrl;
     setPlanContextLoading(true);
     setPlanContext(null);
     try {
-      const res = await apiGet<any>("/api/v1/aigc/stage15/plan-context", {
-        project_id:activeProjectId, include_osm_context:showOsmContext, width:1200, height:900,
-      });
-      if (seq !== planCtxSeqRef.current || !res || res.project_id !== activeProjectId ||
+      const res = await apiGet<any>(
+        "/api/v1/aigc/stage15/plan-context",
+        {
+          project_id: activeProjectId,
+          include_osm_context: showOsmContext,
+          width: 1200,
+          height: 900,
+        },
+        abortCtrl ? { signal: abortCtrl.signal } : undefined
+      );
+      if (seq !== planCtxSeqRef.current || abortCtrl?.signal.aborted || !res || res.project_id !== activeProjectId ||
           res.include_osm_context !== showOsmContext || !validRevision(res.data_revision) || !res.plan_image_url ||
           useStudioStore.getState().activeProjectId !== activeProjectId) return;
       const plots: PlanPlotOption[] = Array.isArray(res.plots)
-        ? res.plots.map((p: any) => ({
-            plotId: String(p.plot_id ?? ""),
-            name: String(p.name ?? ""),
-            bbox: (Array.isArray(p.bbox) && p.bbox.length === 4
-              ? [Number(p.bbox[0]), Number(p.bbox[1]), Number(p.bbox[2]), Number(p.bbox[3])]
-              : [0, 0, 0, 0]) as [number, number, number, number],
-            bboxNorm: (Array.isArray(p.bbox_norm) && p.bbox_norm.length === 4
-              ? [
-                  Number(p.bbox_norm[0]),
-                  Number(p.bbox_norm[1]),
-                  Number(p.bbox_norm[2]),
-                  Number(p.bbox_norm[3]),
-                ]
-              : [0, 0, 1, 1]) as [number, number, number, number],
-            polygonNorm: Array.isArray(p.polygon_norm)
-              ? p.polygon_norm.map((pt: any) => [Number(pt[0]), Number(pt[1])] as [number, number])
-              : [],
-            bldgCount: Number(p.bldg_count ?? 0),
-          }))
+        ? res.plots.map((p: any) => {
+            const bldgCnt = Number(p.bldg_count ?? 0);
+            const centroidCnt = Number(p.centroid_inside_count ?? bldgCnt);
+            const intersectingCnt = Number(p.intersecting_count ?? bldgCnt);
+            return {
+              plotId: String(p.plot_id ?? ""),
+              name: String(p.name ?? ""),
+              bbox: (Array.isArray(p.bbox) && p.bbox.length === 4
+                ? [Number(p.bbox[0]), Number(p.bbox[1]), Number(p.bbox[2]), Number(p.bbox[3])]
+                : [0, 0, 0, 0]) as [number, number, number, number],
+              bboxNorm: (Array.isArray(p.bbox_norm) && p.bbox_norm.length === 4
+                ? [
+                    Number(p.bbox_norm[0]),
+                    Number(p.bbox_norm[1]),
+                    Number(p.bbox_norm[2]),
+                    Number(p.bbox_norm[3]),
+                  ]
+                : [0, 0, 1, 1]) as [number, number, number, number],
+              polygonNorm: Array.isArray(p.polygon_norm)
+                ? p.polygon_norm.map((pt: any) => [Number(pt[0]), Number(pt[1])] as [number, number])
+                : [],
+              bldgCount: centroidCnt,
+              intersectingCount: intersectingCnt,
+              centroidInsideCount: centroidCnt,
+            };
+          })
         : [];
       setPlanContext({
         dataRevision: res.data_revision,
@@ -824,6 +867,8 @@ export function useVisualStudio(whiteEnabled = true) {
             name: p.name,
             bbox: p.bbox,
             bldgCount: p.bldgCount,
+            intersectingCount: p.intersectingCount,
+            centroidInsideCount: p.centroidInsideCount,
           }))
         );
       }
@@ -838,7 +883,11 @@ export function useVisualStudio(whiteEnabled = true) {
 
   useEffect(() => {
     if (planPickerOpen) void fetchPlanContext();
-    return () => { planCtxSeqRef.current++; };
+    return () => {
+      planCtxSeqRef.current++;
+      planCtxAbortRef.current?.abort();
+      planCtxAbortRef.current = null;
+    };
   }, [planPickerOpen, fetchPlanContext]);
 
   // Stage 15 handlers
@@ -846,6 +895,9 @@ export function useVisualStudio(whiteEnabled = true) {
     async (overrides?: {silent?: boolean; expected?: WhiteReceipt}) => {
       if (!scene || latestScene.current !== scene) return null;
       const seq = ++depthReqSeqRef.current;
+      depthAbortRef.current?.abort();
+      const abortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      depthAbortRef.current = abortCtrl;
       const {controlMode: effMode, viewPreset: effPreset, baseScopeMode: effScope,
         selectedBasePlotId: effPlotId, selectedBasePlotName: effPlotName, customBbox: effBbox} = selection;
       updatePreview(pendingPreview);
@@ -872,8 +924,12 @@ export function useVisualStudio(whiteEnabled = true) {
           payload.bbox = effBbox;
         }
 
-        const res = await apiPost<any>("/api/v1/aigc/stage15/depth-preview", payload);
-        if (seq !== depthReqSeqRef.current) return "";
+        const res = await apiPost<any>(
+          "/api/v1/aigc/stage15/depth-preview",
+          payload,
+          abortCtrl ? { signal: abortCtrl.signal } : undefined
+        );
+        if (seq !== depthReqSeqRef.current || abortCtrl?.signal.aborted) return "";
 
         const matchingBbox = effScope !== "bbox" || (
           effBbox && Array.isArray(res?.focus_bbox) && res.focus_bbox.length === 4 &&
@@ -892,22 +948,55 @@ export function useVisualStudio(whiteEnabled = true) {
         const freshPath = String(res.file_path || res.output_path || "").trim();
         const previewUrl = String(res.preview_url || res.image_url || "").trim();
         if (!freshPath || !previewUrl) throw new Error("白模文件不完整，请重新渲染。");
+        const visibleCnt = typeof res.visible_count === "number"
+          ? res.visible_count
+          : typeof res.bldg_count === "number"
+            ? res.bldg_count
+            : null;
+        const intersectingCnt = typeof res.intersecting_count === "number"
+          ? res.intersecting_count
+          : typeof res.metadata?.intersecting_count === "number"
+            ? res.metadata.intersecting_count
+            : null;
+        const centroidCnt = typeof res.centroid_inside_count === "number"
+          ? res.centroid_inside_count
+          : typeof res.metadata?.centroid_inside_count === "number"
+            ? res.metadata.centroid_inside_count
+            : null;
+        const outlineNorm: Array<Array<[number, number]>> = Array.isArray(res.selection_outline_norm)
+          ? res.selection_outline_norm
+              .filter((ring: any) => Array.isArray(ring) && ring.length >= 3)
+              .map((ring: any) => ring.map((pt: any) => [Number(pt[0]), Number(pt[1])] as [number, number]))
+          : [];
         updatePreview({
           depthPreviewUrl: appendCacheBust(buildApiUrl(previewUrl, true)),
           depthPreviewPath: freshPath, receipt,
           depthPreviewBldgCount: typeof res.bldg_count === "number" ? res.bldg_count : null,
+          depthPreviewVisibleCount: visibleCnt,
+          depthPreviewIntersectingCount: intersectingCnt,
+          depthPreviewCentroidInsideCount: centroidCnt,
+          depthPreviewSelectionOutlineNorm: outlineNorm,
+          depthPreviewWidth: Number(res.width ?? baseDims.width) || baseDims.width,
+          depthPreviewHeight: Number(res.height ?? baseDims.height) || baseDims.height,
           depthPreviewLoading: false, depthPreviewError: null,
         });
         if (Array.isArray(res?.available_plots) && res.available_plots.length > 0) {
           setAvailableBasePlots(
-            res.available_plots.map((p: any) => ({
-              plotId: String(p.plot_id ?? ""),
-              name: String(p.name ?? ""),
-              bbox: (Array.isArray(p.bbox) && p.bbox.length === 4
-                ? [Number(p.bbox[0]), Number(p.bbox[1]), Number(p.bbox[2]), Number(p.bbox[3])]
-                : [0, 0, 0, 0]) as [number, number, number, number],
-              bldgCount: Number(p.bldg_count ?? 0),
-            }))
+            res.available_plots.map((p: any) => {
+              const bldgCnt = Number(p.bldg_count ?? 0);
+              const centroidVal = Number(p.centroid_inside_count ?? bldgCnt);
+              const intersectingVal = Number(p.intersecting_count ?? bldgCnt);
+              return {
+                plotId: String(p.plot_id ?? ""),
+                name: String(p.name ?? ""),
+                bbox: (Array.isArray(p.bbox) && p.bbox.length === 4
+                  ? [Number(p.bbox[0]), Number(p.bbox[1]), Number(p.bbox[2]), Number(p.bbox[3])]
+                  : [0, 0, 0, 0]) as [number, number, number, number],
+                bldgCount: centroidVal,
+                intersectingCount: intersectingVal,
+                centroidInsideCount: centroidVal,
+              };
+            })
           );
         }
         if (!overrides?.silent) {
@@ -915,12 +1004,16 @@ export function useVisualStudio(whiteEnabled = true) {
           const label =
             effMode === "plan_white" ? "平面白模" : effMode === "canny" ? "边界线稿" : "三维白模";
           const cntSuffix =
-            typeof res?.bldg_count === "number" ? `（含 ${res.bldg_count} 栋建筑）` : "";
+            centroidCnt !== null && intersectingCnt !== null && visibleCnt !== null
+              ? `（选区质心 ${centroidCnt} / 相交 ${intersectingCnt} 栋 · 视口可见 ${visibleCnt} 栋）`
+              : visibleCnt !== null
+                ? `（视口可见 ${visibleCnt} 栋建筑）`
+                : "";
           setAigcFeedback(`已刷新${label}底图${cntSuffix}`);
         }
         return {path: freshPath, receipt};
       } catch (err: any) {
-        if (seq !== depthReqSeqRef.current) return "";
+        if (seq !== depthReqSeqRef.current || abortCtrl?.signal.aborted || err?.name === "AbortError") return "";
         const msg = err?.message || "白模底图渲染失败，请确认当前工程已导入建筑数据。";
         updatePreview({...pendingPreview, receipt: overrides?.expected ?? null, depthPreviewLoading: false, depthPreviewError: msg});
         if (!overrides?.silent) {
@@ -939,7 +1032,11 @@ export function useVisualStudio(whiteEnabled = true) {
     if (scene && (model.size !== size || model.preview.depthPreviewLoading)) {
       void handleGenerateDepthPreview({silent: true});
     }
-    return () => { depthReqSeqRef.current++; };
+    return () => {
+      depthReqSeqRef.current++;
+      depthAbortRef.current?.abort();
+      depthAbortRef.current = null;
+    };
   }, [handleGenerateDepthPreview]);
 
   const setPlanPickerOpen = (open: boolean) => {
@@ -1704,6 +1801,8 @@ export function useVisualStudio(whiteEnabled = true) {
     setStage10Outputs,
     setStrictReference,
     setStylePreset,
+    setShowRedlineOverlay,
+    showRedlineOverlay,
     setSwipePercent,
     setUploadedRefs,
     setViewPreset,

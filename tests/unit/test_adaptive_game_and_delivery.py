@@ -117,8 +117,10 @@ def test_universal_utm_projection_cad_export():
         res_path = export_multi_layer_dxf(layers, out_dxf, to_metric=True, target_crs=f"EPSG:{epsg_gz}")
         assert os.path.exists(res_path)
 
-        with open(res_path, "r", encoding="ascii", errors="ignore") as f:
-            content = f.read()
-        assert "AC1015" in content  # 标准 AutoCAD 2000 头部
+        from src.utils.vector_exporter import read_dxf_with_declared_encoding
+
+        ver, cp, _codec, content = read_dxf_with_declared_encoding(res_path)
+        assert ver == "AC1021" and cp == "UTF-8"
+        assert "广州测试单元" in content
         assert "01_BOUNDARY" in content
         assert "LWPOLYLINE" in content

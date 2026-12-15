@@ -75,6 +75,14 @@ export function AigcStudio({ tab, stageTarget, inspectorTarget }: StudioFeatureP
         depthPreviewUrl={state.picker.depthPreviewUrl}
         depthPreviewLoading={state.picker.depthPreviewLoading}
         depthPreviewBldgCount={state.picker.depthPreviewBldgCount}
+        depthPreviewVisibleCount={state.picker.depthPreviewVisibleCount}
+        depthPreviewIntersectingCount={state.picker.depthPreviewIntersectingCount}
+        depthPreviewCentroidInsideCount={state.picker.depthPreviewCentroidInsideCount}
+        depthPreviewSelectionOutlineNorm={state.picker.depthPreviewSelectionOutlineNorm}
+        depthPreviewWidth={state.picker.depthPreviewWidth}
+        depthPreviewHeight={state.picker.depthPreviewHeight}
+        showRedlineOverlay={state.showRedlineOverlay}
+        onToggleRedlineOverlay={state.setShowRedlineOverlay}
         depthPreviewError={state.picker.depthPreviewError}
         activeBaseScopeLabel={state.picker.activeBaseScopeLabel}
         layers={state.pickerLayers}

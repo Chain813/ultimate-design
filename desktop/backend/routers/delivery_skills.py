@@ -264,7 +264,11 @@ class Stage13ComposeA3Request(DeliveryRequest):
 class Stage13ExportDxfRequest(DeliveryRequest):
     filename: str | None = None
     target_crs: str | None = None
-    max_buildings: int = Field(default=800, ge=50, le=120000)
+    dxf_version: str = Field(default="AC1021", pattern=r"^(AC1021|AC1015)$")
+    max_buildings: int | None = Field(default=None, ge=1, le=1_000_000)
+    max_roads: int | None = Field(default=None, ge=1, le=1_000_000)
+    max_landuse: int | None = Field(default=None, ge=1, le=1_000_000)
+    layers: list[str] | None = None
 
 
 class Stage13CompileReportRequest(DeliveryRequest):
@@ -1107,54 +1111,129 @@ def post_stage13_compose_a3(req: Stage13ComposeA3Request) -> dict[str, Any]:
 
 @router.post("/stage13/export-dxf")
 def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[str, Any]:
-    """Export AutoCAD 2000 (AC1015 / ANSI_936) 1:1 metric UTM projection DXF with Group 39 3D plot heights."""
+    """Export 1:1 metric UTM projection DXF (AC1021 UTF-8 default; optional legacy AC1015/ANSI_936 GBK) without silent truncation."""
     import geopandas as gpd
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
-    from src.utils.vector_exporter import export_multi_layer_dxf
+    from src.utils.vector_exporter import (
+        STANDARD_GB_LAYERS,
+        export_multi_layer_dxf,
+        filter_green_space_gdf,
+        normalize_layer_name,
+    )
 
     body = req or Stage13ExportDxfRequest()
     scope = body.scope()
-    deliverables_dir, url_prefix = _delivery_folder()
-    out_path = _safe_deliverable_path(deliverables_dir, body.filename, ".dxf", "statutory_masterplan_AC1015")
+    deliverables_dir, _url_prefix = _delivery_folder()
+    dxf_version = (body.dxf_version or "AC1021").strip().upper()
+    out_path = _safe_deliverable_path(
+        deliverables_dir, body.filename, ".dxf", f"statutory_masterplan_{dxf_version}"
+    )
+
+    selected_layers: set[str] | None = None
+    if body.layers is not None:
+        selected_layers = {normalize_layer_name(name) for name in body.layers if str(name).strip()}
+
+    def _layer_enabled(gb_layer: str) -> bool:
+        return selected_layers is None or gb_layer in selected_layers
 
     layers_dict: dict[str, Any] = {}
+    layer_export_summary: dict[str, dict[str, Any]] = {
+        key: {
+            "total_count": 0,
+            "exported_count": 0,
+            "omitted_count": 0,
+            "omitted_reason": None,
+        }
+        for key in STANDARD_GB_LAYERS
+    }
+    warnings: list[str] = []
     engine = get_spatial_engine_v2()
     demo = get_active_project_id() == DEFAULT_PROJECT_ID
 
-    def _fc_to_gdf(fc: dict[str, Any] | None) -> gpd.GeoDataFrame | None:
+    def _fc_to_gdf(fc: dict[str, Any] | None) -> tuple[gpd.GeoDataFrame | None, int]:
         if not isinstance(fc, dict) or not fc.get("features"):
-            return None
+            total_c = int(fc.get("total_count", 0)) if isinstance(fc, dict) else 0
+            return None, total_c
+        feats = fc["features"]
+        total_c = int(fc.get("total_count", len(feats)))
         try:
-            gdf = gpd.GeoDataFrame.from_features(fc["features"], crs="EPSG:4326")
-            return gdf if not gdf.empty else None
+            gdf = gpd.GeoDataFrame.from_features(feats, crs="EPSG:4326")
+            if gdf.empty:
+                return None, total_c
+            return gdf, max(total_c, len(gdf))
         except Exception:
-            return None
+            return None, total_c
+
+    def _read_demo_layer(file_key: str, cap: int | None) -> tuple[gpd.GeoDataFrame | None, int]:
+        fpath = resolve_path(str(GIS_FILES[file_key]))
+        if not fpath.exists():
+            return None, 0
+        full_gdf = gpd.read_file(str(fpath))
+        total_c = int(len(full_gdf))
+        if cap is not None and total_c > cap:
+            return full_gdf.iloc[:cap].copy(), total_c
+        return (full_gdf if total_c > 0 else None), total_c
 
     # 1. 01_BOUNDARY (active DuckDB boundary first -> static GIS fallback)
+    bnd_gdf, bnd_total = (None, 0)
     try:
-        bnd_gdf = _fc_to_gdf(engine.get_layer_geojson("boundary"))
+        bnd_gdf, bnd_total = _fc_to_gdf(engine.get_layer_geojson("boundary", limit=None))
     except Exception:
-        bnd_gdf = None
+        bnd_gdf, bnd_total = (None, 0)
+    if bnd_gdf is None and demo:
+        bnd_gdf, bnd_total = _read_demo_layer("boundary", None)
     if bnd_gdf is not None:
-        layers_dict["01_BOUNDARY"] = bnd_gdf
-    elif demo:
-        b_path = resolve_path(str(GIS_FILES["boundary"]))
-        if b_path.exists():
-            layers_dict["01_BOUNDARY"] = gpd.read_file(str(b_path))
+        if _layer_enabled("01_BOUNDARY"):
+            layers_dict["01_BOUNDARY"] = bnd_gdf
+            layer_export_summary["01_BOUNDARY"] = {
+                "total_count": bnd_total,
+                "exported_count": int(len(bnd_gdf)),
+                "omitted_count": max(0, bnd_total - int(len(bnd_gdf))),
+                "omitted_reason": None,
+            }
+        else:
+            layer_export_summary["01_BOUNDARY"] = {
+                "total_count": bnd_total,
+                "exported_count": 0,
+                "omitted_count": bnd_total,
+                "omitted_reason": "excluded_by_layer_selection",
+            }
 
-    # 2. 02_EXISTING_BLDG (bounded row count for sub-second CAD export)
+    # 2. 02_EXISTING_BLDG (full export by default; explicit max_buildings recorded transparently)
+    bldg_cap = int(body.max_buildings) if body.max_buildings is not None else None
+    bldg_gdf, bldg_total = (None, 0)
     try:
-        bldg_gdf = _fc_to_gdf(engine.get_layer_geojson("buildings", limit=int(body.max_buildings)))
+        bldg_gdf, bldg_total = _fc_to_gdf(engine.get_layer_geojson("buildings", limit=bldg_cap))
     except Exception:
-        bldg_gdf = None
+        bldg_gdf, bldg_total = (None, 0)
+    if bldg_gdf is None and demo:
+        bldg_gdf, bldg_total = _read_demo_layer("buildings", bldg_cap)
     if bldg_gdf is not None:
-        layers_dict["02_EXISTING_BLDG"] = bldg_gdf
-    elif demo:
-        bldg_path = resolve_path(str(GIS_FILES["buildings"]))
-        if bldg_path.exists():
-            layers_dict["02_EXISTING_BLDG"] = gpd.read_file(str(bldg_path), rows=int(body.max_buildings))
+        if _layer_enabled("02_EXISTING_BLDG"):
+            layers_dict["02_EXISTING_BLDG"] = bldg_gdf
+            exp_n = int(len(bldg_gdf))
+            omit_n = max(0, bldg_total - exp_n)
+            omit_reason = "explicit_limit" if omit_n > 0 and bldg_cap is not None else None
+            layer_export_summary["02_EXISTING_BLDG"] = {
+                "total_count": bldg_total,
+                "exported_count": exp_n,
+                "omitted_count": omit_n,
+                "omitted_reason": omit_reason,
+            }
+            if omit_n > 0:
+                warnings.append(
+                    f"02_EXISTING_BLDG 按显式上限 max_buildings={bldg_cap} 导出 {exp_n}/{bldg_total} 栋，省略 {omit_n} 栋。"
+                )
+        else:
+            layer_export_summary["02_EXISTING_BLDG"] = {
+                "total_count": bldg_total,
+                "exported_count": 0,
+                "omitted_count": bldg_total,
+                "omitted_reason": "excluded_by_layer_selection",
+            }
 
     # 3. 03_PROPOSED_BLDG (Parametric stepped podium + tower + custom plot heights for 2.5D CAD extrusion)
+    proposed_gdf, proposed_total = (None, 0)
     try:
         massing_fc = engine.generate_parametric_massing_geojson()
         massing_feats = [
@@ -1167,61 +1246,148 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
                 > float(f.get("properties", {}).get("base_height_m", 0) or 0) + 1.0
             )
         ]
-        proposed_gdf = _fc_to_gdf({"type": "FeatureCollection", "features": massing_feats}) if massing_feats else None
+        if massing_feats:
+            proposed_gdf, proposed_total = _fc_to_gdf({"type": "FeatureCollection", "features": massing_feats})
         if proposed_gdf is None:
-            proposed_gdf = _fc_to_gdf(engine.get_fused_plots_geojson())
+            proposed_gdf, proposed_total = _fc_to_gdf(engine.get_fused_plots_geojson())
     except Exception:
-        proposed_gdf = None
-
+        proposed_gdf, proposed_total = (None, 0)
+    if proposed_gdf is None and demo:
+        proposed_gdf, proposed_total = _read_demo_layer("plots", None)
     if proposed_gdf is not None:
-        layers_dict["03_PROPOSED_BLDG"] = proposed_gdf
-    elif demo:
-        plots_path = resolve_path(str(GIS_FILES["plots"]))
-        if plots_path.exists():
-            layers_dict["03_PROPOSED_BLDG"] = gpd.read_file(str(plots_path))
+        if _layer_enabled("03_PROPOSED_BLDG"):
+            layers_dict["03_PROPOSED_BLDG"] = proposed_gdf
+            layer_export_summary["03_PROPOSED_BLDG"] = {
+                "total_count": proposed_total,
+                "exported_count": int(len(proposed_gdf)),
+                "omitted_count": max(0, proposed_total - int(len(proposed_gdf))),
+                "omitted_reason": None,
+            }
+        else:
+            layer_export_summary["03_PROPOSED_BLDG"] = {
+                "total_count": proposed_total,
+                "exported_count": 0,
+                "omitted_count": proposed_total,
+                "omitted_reason": "excluded_by_layer_selection",
+            }
 
-    # 4. 04_ROAD_CENTER
+    # 4. 04_ROAD_CENTER (full export by default; explicit max_roads recorded transparently)
+    road_cap = int(body.max_roads) if body.max_roads is not None else None
+    roads_gdf, roads_total = (None, 0)
     try:
-        roads_gdf = _fc_to_gdf(engine.get_layer_geojson("roads", limit=600))
+        roads_gdf, roads_total = _fc_to_gdf(engine.get_layer_geojson("roads", limit=road_cap))
     except Exception:
-        roads_gdf = None
+        roads_gdf, roads_total = (None, 0)
+    if roads_gdf is None and demo:
+        roads_gdf, roads_total = _read_demo_layer("roads", road_cap)
     if roads_gdf is not None:
-        layers_dict["04_ROAD_CENTER"] = roads_gdf
-    elif demo:
-        roads_path = resolve_path(str(GIS_FILES["roads"]))
-        if roads_path.exists():
-            layers_dict["04_ROAD_CENTER"] = gpd.read_file(str(roads_path), rows=600)
+        if _layer_enabled("04_ROAD_CENTER"):
+            layers_dict["04_ROAD_CENTER"] = roads_gdf
+            exp_n = int(len(roads_gdf))
+            omit_n = max(0, roads_total - exp_n)
+            omit_reason = "explicit_limit" if omit_n > 0 and road_cap is not None else None
+            layer_export_summary["04_ROAD_CENTER"] = {
+                "total_count": roads_total,
+                "exported_count": exp_n,
+                "omitted_count": omit_n,
+                "omitted_reason": omit_reason,
+            }
+            if omit_n > 0:
+                warnings.append(
+                    f"04_ROAD_CENTER 按显式上限 max_roads={road_cap} 导出 {exp_n}/{roads_total} 条，省略 {omit_n} 条。"
+                )
+        else:
+            layer_export_summary["04_ROAD_CENTER"] = {
+                "total_count": roads_total,
+                "exported_count": 0,
+                "omitted_count": roads_total,
+                "omitted_reason": "excluded_by_layer_selection",
+            }
 
-    # 5. 05_GREEN_SPACE
+    # 5. 05_GREEN_SPACE (full landuse scan by default, strict planning code/term classification, never head(15) fallback)
+    lu_cap = int(body.max_landuse) if body.max_landuse is not None else None
+    lu_gdf, lu_total = (None, 0)
     try:
-        lu_gdf = _fc_to_gdf(engine.get_layer_geojson("landuse", limit=400))
+        lu_gdf, lu_total = _fc_to_gdf(engine.get_layer_geojson("landuse", limit=lu_cap))
     except Exception:
-        lu_gdf = None
+        lu_gdf, lu_total = (None, 0)
     if lu_gdf is None and demo:
-        lu_path = resolve_path(str(GIS_FILES["landuse"]))
-        if lu_path.exists():
-            lu_gdf = gpd.read_file(str(lu_path), rows=400)
-    if lu_gdf is not None and not lu_gdf.empty:
-        col_t = "lu_type" if "lu_type" in lu_gdf.columns else ("Type" if "Type" in lu_gdf.columns else None)
-        if col_t:
-            gdf_green = lu_gdf[lu_gdf[col_t].astype(str).str.contains("绿|园|广场|G|park|green", case=False, na=False)]
-            if not gdf_green.empty:
-                layers_dict["05_GREEN_SPACE"] = gdf_green
-            elif demo:
-                layers_dict["05_GREEN_SPACE"] = lu_gdf.head(15)
-        elif demo:
-            layers_dict["05_GREEN_SPACE"] = lu_gdf.head(15)
+        lu_gdf, lu_total = _read_demo_layer("landuse", lu_cap)
+
+    gdf_green, landuse_classification = filter_green_space_gdf(lu_gdf)
+    landuse_classification["source_total_landuse_count"] = max(
+        lu_total, int(landuse_classification.get("total_landuse_count", 0))
+    )
+    lu_omitted_by_cap = max(0, lu_total - (int(len(lu_gdf)) if lu_gdf is not None else 0))
+    if lu_omitted_by_cap > 0 and lu_cap is not None:
+        warnings.append(
+            f"05_GREEN_SPACE 源用地按显式上限 max_landuse={lu_cap} 仅检查 {len(lu_gdf)}/{lu_total} 条，省略 {lu_omitted_by_cap} 条。"
+        )
+    if landuse_classification["unknown_count"] > 0:
+        sample_unk = "、".join(landuse_classification["unknown_values"][:5])
+        warnings.append(
+            f"用地分类存在 {landuse_classification['unknown_count']} 条未识别类型（如：{sample_unk}），未归入绿地图层。"
+        )
+
+    matched_green = int(landuse_classification["green_matched_count"])
+    if _layer_enabled("05_GREEN_SPACE"):
+        if gdf_green is not None and not gdf_green.empty:
+            layers_dict["05_GREEN_SPACE"] = gdf_green
+        layer_export_summary["05_GREEN_SPACE"] = {
+            "total_count": matched_green,
+            "exported_count": matched_green,
+            "omitted_count": lu_omitted_by_cap,
+            "omitted_reason": "explicit_limit" if lu_omitted_by_cap > 0 and lu_cap is not None else None,
+        }
+    else:
+        layer_export_summary["05_GREEN_SPACE"] = {
+            "total_count": matched_green,
+            "exported_count": 0,
+            "omitted_count": matched_green,
+            "omitted_reason": "excluded_by_layer_selection",
+        }
 
     if not layers_dict:
         raise HTTPException(422, "当前工程缺少可导出的矢量图层，请先导入红线或地块。")
 
-    receipt = scope.publish(
-        out_path, "dxf",
-        lambda path: export_multi_layer_dxf(
-            gdfs=layers_dict, output_dxf_path=str(path), to_metric=True, target_crs=body.target_crs,
-        ),
+    export_report: dict[str, Any] = {}
+
+    def _write_dxf(path: Path) -> None:
+        try:
+            export_multi_layer_dxf(
+                gdfs=layers_dict,
+                output_dxf_path=str(path),
+                to_metric=True,
+                target_crs=body.target_crs,
+                dxf_version=dxf_version,
+                report_out=export_report,
+            )
+        except TypeError:
+            # Compatibility with tests that monkeypatch export_multi_layer_dxf with a minimal signature.
+            export_multi_layer_dxf(
+                gdfs=layers_dict,
+                output_dxf_path=str(path),
+                to_metric=True,
+                target_crs=body.target_crs,
+            )
+
+    receipt = scope.publish(out_path, "dxf", _write_dxf)
+    encoding_warnings = list(export_report.get("encoding_warnings") or [])
+    warnings.extend(encoding_warnings)
+    truncated = any(
+        entry.get("omitted_count", 0) > 0 and entry.get("omitted_reason") == "explicit_limit"
+        for entry in layer_export_summary.values()
     )
-    return {**receipt, "dxf_path": receipt["output_path"]}
+    return {
+        **receipt,
+        "dxf_path": receipt["output_path"],
+        "layer_export_summary": layer_export_summary,
+        "landuse_classification": landuse_classification,
+        "truncated": truncated,
+        "warnings": warnings,
+        "encoding_warnings": encoding_warnings,
+        "replaced_char_count": int(export_report.get("replaced_char_count") or 0),
+    }
 
 
 @router.post("/stage13/compile-report")

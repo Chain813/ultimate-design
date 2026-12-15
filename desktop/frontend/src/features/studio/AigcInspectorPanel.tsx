@@ -15,6 +15,9 @@ export function AigcInspectorPanel({
   baseScopeMode,
   customBbox,
   depthPreviewBldgCount,
+  depthPreviewVisibleCount,
+  depthPreviewIntersectingCount,
+  depthPreviewCentroidInsideCount,
   depthPreviewError,
   handleSelectAllScope,
   handleSelectPlotScope,
@@ -138,9 +141,11 @@ export function AigcInspectorPanel({
               {depthPreviewLoading ? "正在生成建筑白模…" : depthPreviewError || `暂无「${activeBaseScopeLabel}」白模`}
             </div>
           )}
-          {depthPreviewBldgCount !== null && (
+          {(depthPreviewVisibleCount ?? depthPreviewBldgCount) !== null && (
             <span className="absolute left-2 top-2 rounded-full bg-white/90 px-2 py-0.5 text-[10.5px] font-medium text-[var(--label-primary)] ud-tabular shadow-xs">
-              {depthPreviewBldgCount} 栋建筑
+              {depthPreviewCentroidInsideCount !== null && depthPreviewIntersectingCount !== null
+                ? `选区 ${depthPreviewCentroidInsideCount}/${depthPreviewIntersectingCount} · 视口可见 ${depthPreviewVisibleCount ?? depthPreviewBldgCount} 栋`
+                : `视口可见 ${depthPreviewVisibleCount ?? depthPreviewBldgCount} 栋`}
             </span>
           )}
           <span className="absolute bottom-2 right-2 rounded-full bg-black/60 px-2 py-0.5 text-[10.5px] font-medium text-white opacity-0 transition-opacity group-hover:opacity-100">

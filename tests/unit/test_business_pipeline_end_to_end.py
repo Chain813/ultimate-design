@@ -121,10 +121,13 @@ def test_stage13_autocad_dxf_vector_generation(tmp_path):
     assert out_dxf.exists()
     assert out_dxf.stat().st_size > 500
 
-    content = out_dxf.read_text(encoding="gbk", errors="ignore")
-    # 验证 AutoCAD 2000 AC1015 头信息
-    assert "AC1015" in content
-    assert "ANSI_936" in content
+    from src.utils.vector_exporter import read_dxf_with_declared_encoding
+
+    ver, cp, _codec, content = read_dxf_with_declared_encoding(out_dxf)
+    # 验证默认 AC1021 (UTF-8) 声明与实际编码严格一致
+    assert ver == "AC1021"
+    assert cp == "UTF-8"
+    assert "长春水产大市场" in content
     # 验证五大 GB/T 图层已全部在 DXF 表格中定义
     for layer in STANDARD_GB_LAYERS:
         assert layer in content

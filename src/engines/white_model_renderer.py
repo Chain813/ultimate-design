@@ -891,8 +891,144 @@ def _draw_dashed_polyline(
             pos += dash_px + gap_px
 
 
+from shapely.geometry import Point as _ShapelyPoint, Polygon as _ShapelyPolygon, box as _shapely_box, shape as _shapely_shape
+from shapely.ops import unary_union as _shapely_unary_union
+from shapely.validation import make_valid as _shapely_make_valid
+
+
 def _point_in_bbox(lon: float, lat: float, bbox: tuple[float, float, float, float]) -> bool:
     return bbox[0] <= lon <= bbox[2] and bbox[1] <= lat <= bbox[3]
+
+
+def _safe_polygon_from_rings(rings: list[list[tuple[float, float]]] | None):
+    polys = []
+    for ring in rings or []:
+        if len(ring) >= 3:
+            try:
+                poly = _ShapelyPolygon(ring)
+                if not poly.is_valid:
+                    poly = _shapely_make_valid(poly)
+                if not poly.is_empty:
+                    polys.append(poly)
+            except Exception:
+                continue
+    if not polys:
+        return None
+    merged = polys[0] if len(polys) == 1 else _shapely_unary_union(polys)
+    return merged if not merged.is_empty else None
+
+
+def _build_focus_geometry(
+    selected_plot: dict | None,
+    focus_bbox: tuple[float, float, float, float],
+    scope: str,
+    boundary_rings: list[list[tuple[float, float]]] | None,
+):
+    """Build true Shapely polygon for planning counts and focus highlighting (never bbox-only when polygon exists)."""
+    if scope == "plot" and selected_plot:
+        raw_geojson = selected_plot.get("geojson")
+        if isinstance(raw_geojson, dict) and raw_geojson.get("type"):
+            try:
+                geom = _shapely_shape(raw_geojson)
+                if not geom.is_valid:
+                    geom = _shapely_make_valid(geom)
+                if not geom.is_empty:
+                    return geom
+            except Exception:
+                pass
+        poly = _safe_polygon_from_rings(selected_plot.get("rings"))
+        if poly is not None:
+            return poly
+        return _shapely_box(*focus_bbox)
+    if scope in ("bbox", "plot"):
+        return _shapely_box(*focus_bbox)
+    poly = _safe_polygon_from_rings(boundary_rings)
+    return poly if poly is not None else _shapely_box(*focus_bbox)
+
+
+def _compute_scope_building_counts(
+    all_buildings: list[dict],
+    scope_geom,
+    scene: dict,
+    selected_plot: dict | None,
+) -> tuple[int, int]:
+    """Return (intersecting_count, centroid_inside_count) independent of camera angle or viewport occlusion."""
+    scope_metrics = scene.get("scope_metrics")
+    if isinstance(scope_metrics, dict):
+        ic = scope_metrics.get("intersecting_count")
+        cc = scope_metrics.get("centroid_inside_count")
+        if isinstance(ic, int) and isinstance(cc, int):
+            return ic, cc
+    if isinstance(selected_plot, dict):
+        ic = selected_plot.get("intersecting_count")
+        cc = selected_plot.get("centroid_inside_count")
+        if isinstance(ic, int) and isinstance(cc, int):
+            return ic, cc
+    if scope_geom is None:
+        unique_ids = {_BuildingCoverage._key(b) for b in all_buildings if len(b.get("footprint") or []) >= 3}
+        n = len(unique_ids)
+        return n, n
+    intersecting_ids: set = set()
+    centroid_ids: set = set()
+    for bld in all_buildings:
+        fp = bld.get("footprint") or []
+        if len(fp) < 3:
+            continue
+        key = _BuildingCoverage._key(bld)
+        try:
+            bpoly = _ShapelyPolygon(fp)
+            if not bpoly.is_valid:
+                bpoly = _shapely_make_valid(bpoly)
+            if not bpoly.is_empty:
+                if scope_geom.intersects(bpoly):
+                    intersecting_ids.add(key)
+                c = bld.get("centroid")
+                cpt = _ShapelyPoint(c[0], c[1]) if c is not None else bpoly.centroid
+                if scope_geom.covers(cpt):
+                    centroid_ids.add(key)
+                continue
+        except Exception:
+            pass
+        c = bld.get("centroid") or fp[0]
+        if scope_geom.covers(_ShapelyPoint(c[0], c[1])):
+            intersecting_ids.add(key)
+            centroid_ids.add(key)
+    return len(intersecting_ids), len(centroid_ids)
+
+
+def _selection_rings_for_overlay(
+    is_subregion: bool,
+    selected_plot: dict | None,
+    focus_bbox: tuple[float, float, float, float],
+    raw_boundary_rings: list[list[tuple[float, float]]],
+) -> list[list[tuple[float, float]]]:
+    if is_subregion:
+        if selected_plot and selected_plot.get("rings"):
+            return [r for r in selected_plot["rings"] if len(r) >= 3]
+        return [[
+            (focus_bbox[0], focus_bbox[1]),
+            (focus_bbox[2], focus_bbox[1]),
+            (focus_bbox[2], focus_bbox[3]),
+            (focus_bbox[0], focus_bbox[3]),
+        ]]
+    return [r for r in raw_boundary_rings if len(r) >= 3]
+
+
+def _draw_redline_outline(
+    draw: ImageDraw.ImageDraw,
+    pts: list[tuple[float, float]],
+    *,
+    ss: int,
+    is_canny: bool = False,
+) -> None:
+    """Draw a clearly distinguishable planning redline boundary without clipping buildings."""
+    if len(pts) < 3:
+        return
+    closed = pts + [pts[0]]
+    halo_col = (18, 22, 30, 210) if is_canny else (255, 255, 255, 210)
+    line_col = (248, 113, 113, 245) if is_canny else (220, 38, 38, 240)
+    _draw_dashed_polyline(draw, closed, fill=halo_col, width=max(4, int(3.5 * ss)), dash_px=12 * ss, gap_px=6 * ss)
+    _draw_dashed_polyline(draw, closed, fill=line_col, width=max(2, int(2.2 * ss)), dash_px=12 * ss, gap_px=6 * ss)
 
 
 def _normalize_ccw_uv(
@@ -1095,8 +1231,15 @@ def render_scene_white_model(
     buildings = all_buildings if visible.get("buildings", True) else []
     roads = (scene.get("roads") or []) if visible.get("roads", True) else []
     water = (scene.get("water") or []) if visible.get("water", True) else []
-    boundary_rings = (scene.get("boundary_rings") or []) if visible.get("boundary", True) else []
+    raw_boundary_rings = scene.get("boundary_rings") or []
+    boundary_rings = raw_boundary_rings if visible.get("boundary", True) else []
     selected_plot = scene.get("selected_plot")
+    focus_geom = _build_focus_geometry(selected_plot, focus_bbox, scope, raw_boundary_rings)
+    intersecting_count, centroid_inside_count = _compute_scope_building_counts(
+        all_buildings, focus_geom, scene, selected_plot,
+    )
+    overlay_rings = _selection_rings_for_overlay(is_subregion, selected_plot, focus_bbox, raw_boundary_rings)
+    selection_outline_norm: list[list[list[float]]] = []
 
     ss = 2 if max(width, height) <= 1200 else 1
     rw, rh = width * ss, height * ss
@@ -1181,7 +1324,7 @@ def render_scene_white_model(
             if _offscreen(pts, rw, rh):
                 continue
             c_lon, c_lat = bld.get("centroid") or fp[0]
-            in_focus = (not is_subregion) or _point_in_bbox(c_lon, c_lat, focus_bbox)
+            in_focus = (not is_subregion) or bool(focus_geom.covers(_ShapelyPoint(c_lon, c_lat)))
             h_m = float(bld.get("height_m") or 10.5)
             sh_px = max(1.0 * ss, min(7.0 * ss, h_m * px_per_m * 0.25))
             # Sweep the footprint along the light vector so the shadow stays attached to the base
@@ -1224,24 +1367,13 @@ def render_scene_white_model(
                 out_c = (112, 122, 138, 255)
             draw.polygon(pts, fill=fill_c, outline=out_c)
 
-        # 6. Optional subtle selection boundary outline
-        if draw_selection_outline and is_subregion:
-            if selected_plot and selected_plot.get("rings"):
-                for ring in selected_plot["rings"]:
-                    pts = [to_px_plan(lon, lat) for lon, lat in ring]
-                    if len(pts) >= 3:
-                        _draw_dashed_polyline(draw, pts + [pts[0]], fill=(0, 113, 227, 220), width=max(2, int(2.0 * ss)), dash_px=10 * ss, gap_px=6 * ss)
-            else:
-                bx0, by0 = to_px_plan(focus_bbox[0], focus_bbox[3])
-                bx1, by1 = to_px_plan(focus_bbox[2], focus_bbox[1])
-                _draw_dashed_polyline(
-                    draw,
-                    [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1), (bx0, by0)],
-                    fill=(0, 113, 227, 220),
-                    width=max(2, int(2.0 * ss)),
-                    dash_px=10 * ss,
-                    gap_px=6 * ss,
-                )
+        # 6. Project selection redline outline (for preview overlay) and optionally bake into PNG
+        for ring in overlay_rings:
+            pts = [to_px_plan(lon, lat) for lon, lat in ring]
+            if len(pts) >= 3:
+                selection_outline_norm.append([[round(px / rw, 5), round(py / rh, 5)] for px, py in pts])
+                if draw_selection_outline and is_subregion:
+                    _draw_redline_outline(draw, pts, ss=ss, is_canny=False)
 
         final_img = canvas.convert("RGB")
         if ss > 1:
@@ -1345,7 +1477,7 @@ def render_scene_white_model(
             if _offscreen(base_scr + roof_scr, rw, rh):
                 continue
             c_lon, c_lat = bld.get("centroid") or fp[0]
-            in_focus = (not is_subregion) or _point_in_bbox(c_lon, c_lat, focus_bbox)
+            in_focus = (not is_subregion) or bool(focus_geom.covers(_ShapelyPoint(c_lon, c_lat)))
             v_cent = sum(pt[1] for pt in uv_ccw) / len(uv_ccw)
             v_max_b = max(pt[1] for pt in uv_ccw)
             sort_depth = v_cent * 0.65 + v_max_b * 0.35
@@ -1432,34 +1564,30 @@ def render_scene_white_model(
                 if edge_w > 1:
                     draw.line(roof_scr + [roof_scr[0]], fill=(*col_edge, 210), width=edge_w)
 
-        if draw_selection_outline and is_subregion:
-            sel_col = (0, 113, 227, 220) if not is_canny else (96, 165, 250, 230)
-            if selected_plot and selected_plot.get("rings"):
-                for ring in selected_plot["rings"]:
-                    pts = [project_screen(*to_uv(lon, lat)) for lon, lat in ring]
-                    if len(pts) >= 3:
-                        _draw_dashed_polyline(draw, pts + [pts[0]], fill=sel_col, width=max(2, int(2.0 * ss)), dash_px=10 * ss, gap_px=6 * ss)
-            else:
-                pts = [
-                    project_screen(*to_uv(focus_bbox[0], focus_bbox[1])),
-                    project_screen(*to_uv(focus_bbox[2], focus_bbox[1])),
-                    project_screen(*to_uv(focus_bbox[2], focus_bbox[3])),
-                    project_screen(*to_uv(focus_bbox[0], focus_bbox[3])),
-                ]
-                _draw_dashed_polyline(draw, pts + [pts[0]], fill=sel_col, width=max(2, int(2.0 * ss)), dash_px=10 * ss, gap_px=6 * ss)
+        for ring in overlay_rings:
+            pts = [project_screen(*to_uv(lon, lat)) for lon, lat in ring]
+            if len(pts) >= 3:
+                selection_outline_norm.append([[round(px / rw, 5), round(py / rh, 5)] for px, py in pts])
+                if draw_selection_outline and is_subregion:
+                    _draw_redline_outline(draw, pts, ss=ss, is_canny=is_canny)
 
         final_img = canvas.convert("RGB")
         if ss > 1:
             final_img = final_img.resize((width, height), Image.Resampling.LANCZOS)
         final_img.save(out_path, "PNG")
 
+    cov_counts = coverage.counts()
     return {
         "output_path": str(out_path),
         "mode": eff_mode,
         "view_preset": view_preset,
         "width": width,
         "height": height,
-        **coverage.counts(),
+        **cov_counts,
+        "visible_count": cov_counts["buildings_count"],
+        "intersecting_count": intersecting_count,
+        "centroid_inside_count": centroid_inside_count,
+        "selection_outline_norm": selection_outline_norm,
         **layer_meta,
         "frame_expansion": round(expansion, 5),
         "plots_count": len(scene.get("plots") or []),
@@ -1515,6 +1643,15 @@ def render_project_white_model(
         if rendered.format != "PNG" or rendered.size != (width, height):
             raise ValueError("白模图像校验失败。")
         rendered.verify()
-    meta["available_plots"] = [{key: p[key] for key in ("plot_id", "name", "bbox", "bldg_count")}
-                               for p in scene["plots"]]
+    meta["available_plots"] = [
+        {
+            "plot_id": p["plot_id"],
+            "name": p["name"],
+            "bbox": p["bbox"],
+            "bldg_count": int(p.get("bldg_count") or 0),
+            "intersecting_count": int(p.get("intersecting_count", p.get("bldg_count") or 0)),
+            "centroid_inside_count": int(p.get("centroid_inside_count", p.get("bldg_count") or 0)),
+        }
+        for p in scene["plots"]
+    ]
     return meta

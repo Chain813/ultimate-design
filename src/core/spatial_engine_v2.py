@@ -3442,10 +3442,10 @@ class SpatialEngineV2:
     def get_layer_geojson(
         self,
         layer: str,
-        limit: int = 50000,
+        limit: int | None = 50000,
         project_id: str | None = None,
     ) -> dict[str, Any]:
-        """Return GeoJSON FeatureCollection for a spatial table."""
+        """Return GeoJSON FeatureCollection for a spatial table (limit=None exports all rows deterministically)."""
         clean_layer = (layer or "").strip().lower()
         if clean_layer in ("plots", "fused_plots"):
             return self.get_fused_plots_geojson(project_id=project_id)
@@ -3464,16 +3464,38 @@ class SpatialEngineV2:
                 raise ValueError(f"Unknown spatial layer: {layer}")
 
             cols_info = conn.execute(f'DESCRIBE "{clean_layer}"').fetchall()
+            all_col_names = [str(c[0]) for c in cols_info]
             prop_cols = [
-                str(c[0])
-                for c in cols_info
-                if str(c[0]) not in ("geom", "min_lon", "min_lat", "max_lon", "max_lat")
+                c
+                for c in all_col_names
+                if c not in ("geom", "min_lon", "min_lat", "max_lon", "max_lat")
             ]
             select_cols = ", ".join(f'"{c}"' for c in prop_cols)
-            rows = conn.execute(
-                f'SELECT {select_cols}, ST_AsGeoJSON(geom) AS _geojson FROM "{clean_layer}" LIMIT ?',
-                [max(1, int(limit))],
-            ).fetchall()
+            total_row = conn.execute(f'SELECT COUNT(*) FROM "{clean_layer}"').fetchone()
+            total_count = int(total_row[0] or 0) if total_row else 0
+
+            # Deterministic ordering so formal exports never depend on table scan order
+            order_parts: list[str] = []
+            for pk_cand in ("bldg_id", "road_id", "lu_id", "plot_id", "water_id", "rail_id", "poi_id", "id"):
+                if pk_cand in all_col_names:
+                    order_parts.append(f'"{pk_cand}"')
+                    break
+            for b_col in ("min_lon", "min_lat", "max_lon", "max_lat"):
+                if b_col in all_col_names:
+                    order_parts.append(f'"{b_col}"')
+            if "geom" in all_col_names:
+                order_parts.append("ST_AsWKB(geom)")
+            order_sql = f" ORDER BY {', '.join(order_parts)}" if order_parts else ""
+
+            if limit is None:
+                rows = conn.execute(
+                    f'SELECT {select_cols}, ST_AsGeoJSON(geom) AS _geojson FROM "{clean_layer}"{order_sql}'
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f'SELECT {select_cols}, ST_AsGeoJSON(geom) AS _geojson FROM "{clean_layer}"{order_sql} LIMIT ?',
+                    [max(1, int(limit))],
+                ).fetchall()
 
             features: list[dict[str, Any]] = []
             for idx, r in enumerate(rows):
@@ -3489,6 +3511,8 @@ class SpatialEngineV2:
             return {
                 "type": "FeatureCollection",
                 "features": features,
+                "total_count": total_count,
+                "truncated": len(features) < total_count,
             }
 
     def ingest_local_file(
@@ -3940,12 +3964,41 @@ class SpatialEngineV2:
                 if b_lons and b_lats:
                     boundary_bbox = (min(b_lons), min(b_lats), max(b_lons), max(b_lats))
 
-            # 2. Key plots with exact building counts inside each plot bbox
+            # 2. Key plots with true polygon geometry building counts (intersecting vs centroid-inside)
             plots_list: list[dict[str, Any]] = []
+            selected_plot_wkb: bytes | None = None
+            plot_wkb_by_id: dict[str, bytes] = {}
             has_buildings = self._table_exists(conn, b_table)
+
+            def _count_buildings_for_wkb(poly_wkb: bytes, p_box: list[float] | tuple[float, float, float, float]) -> tuple[int, int]:
+                if not has_buildings or not poly_wkb:
+                    return (0, 0)
+                try:
+                    row_cnt = conn.execute(
+                        "SELECT "
+                        "  COUNT(*) FILTER (WHERE ST_Intersects(geom, ST_GeomFromWKB(?))), "
+                        "  COUNT(*) FILTER (WHERE ST_Covers(ST_GeomFromWKB(?), ST_Centroid(geom))) "
+                        f"FROM {b_table} "
+                        "WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom) "
+                        "  AND max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ?",
+                        [poly_wkb, poly_wkb, p_box[0], p_box[2], p_box[1], p_box[3]],
+                    ).fetchone()
+                    return (int(row_cnt[0] or 0), int(row_cnt[1] or 0)) if row_cnt else (0, 0)
+                except Exception:
+                    row_cnt = conn.execute(
+                        "SELECT "
+                        "  COUNT(*) FILTER (WHERE ST_Intersects(ST_MakeValid(geom), ST_MakeValid(ST_GeomFromWKB(?)))), "
+                        "  COUNT(*) FILTER (WHERE ST_Covers(ST_MakeValid(ST_GeomFromWKB(?)), ST_Centroid(geom))) "
+                        f"FROM {b_table} "
+                        "WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom) "
+                        "  AND max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ?",
+                        [poly_wkb, poly_wkb, p_box[0], p_box[2], p_box[1], p_box[3]],
+                    ).fetchone()
+                    return (int(row_cnt[0] or 0), int(row_cnt[1] or 0)) if row_cnt else (0, 0)
+
             if self._table_exists(conn, "plots"):
                 p_rows = conn.execute(
-                    "SELECT plot_id, name, min_lon, min_lat, max_lon, max_lat, ST_AsGeoJSON(geom) "
+                    "SELECT plot_id, name, min_lon, min_lat, max_lon, max_lat, ST_AsGeoJSON(geom), ST_AsWKB(geom) "
                     "FROM plots WHERE geom IS NOT NULL ORDER BY plot_id, name, min_lon, min_lat, max_lon, max_lat, ST_AsWKB(geom)"
                 ).fetchall()
                 for row in p_rows:
@@ -3953,21 +4006,24 @@ class SpatialEngineV2:
                     pname = str(row[1] or f"地块 {pid_val}")
                     p_bbox = [float(row[2]), float(row[3]), float(row[4]), float(row[5])]
                     rings = self._extract_geojson_rings(row[6])
-                    b_cnt = 0
-                    if has_buildings:
-                        cnt_row = conn.execute(
-                            f"SELECT COUNT(*) FROM {b_table} "
-                            "WHERE max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ?",
-                            [p_bbox[0], p_bbox[2], p_bbox[1], p_bbox[3]],
-                        ).fetchone()
-                        b_cnt = int(cnt_row[0]) if cnt_row else 0
+                    p_wkb = bytes(row[7]) if row[7] is not None else b""
+                    if p_wkb:
+                        plot_wkb_by_id[pid_val] = p_wkb
+                    inter_cnt, centroid_cnt = _count_buildings_for_wkb(p_wkb, p_bbox)
+                    try:
+                        p_geojson = json.loads(row[6]) if row[6] else None
+                    except Exception:
+                        p_geojson = None
                     plots_list.append(
                         {
                             "plot_id": pid_val,
                             "name": pname,
                             "bbox": p_bbox,
                             "rings": rings,
-                            "bldg_count": b_cnt,
+                            "geojson": p_geojson,
+                            "bldg_count": centroid_cnt,
+                            "intersecting_count": inter_cnt,
+                            "centroid_inside_count": centroid_cnt,
                         }
                     )
 
@@ -4014,9 +4070,55 @@ class SpatialEngineV2:
                 if len(matches) != 1 or not geographic_extent(matches[0]["bbox"]):
                     raise ValueError("当前工程无法唯一匹配所选地块，请刷新后重选。")
                 selected_plot = matches[0]
+                selected_plot_wkb = plot_wkb_by_id.get(selected_plot["plot_id"])
                 focus_bbox = tuple(selected_plot["bbox"])
             elif eff_scope != "all":
                 raise ValueError("不支持的白模范围，请重新选择。")
+
+            # 3b. Compute true polygon planning metrics for the active scope (independent of camera viewport)
+            scope_intersecting_count = 0
+            scope_centroid_inside_count = 0
+            if eff_scope == "plot" and selected_plot is not None:
+                scope_intersecting_count = int(selected_plot.get("intersecting_count") or 0)
+                scope_centroid_inside_count = int(selected_plot.get("centroid_inside_count") or 0)
+            elif has_buildings:
+                if eff_scope == "bbox":
+                    box_row = conn.execute(
+                        "SELECT "
+                        "  COUNT(*) FILTER (WHERE ST_Intersects(geom, ST_MakeEnvelope(?, ?, ?, ?))), "
+                        "  COUNT(*) FILTER (WHERE ST_Covers(ST_MakeEnvelope(?, ?, ?, ?), ST_Centroid(geom))) "
+                        f"FROM {b_table} "
+                        "WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom) "
+                        "  AND max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ?",
+                        [
+                            focus_bbox[0], focus_bbox[1], focus_bbox[2], focus_bbox[3],
+                            focus_bbox[0], focus_bbox[1], focus_bbox[2], focus_bbox[3],
+                            focus_bbox[0], focus_bbox[2], focus_bbox[1], focus_bbox[3],
+                        ],
+                    ).fetchone()
+                    if box_row:
+                        scope_intersecting_count = int(box_row[0] or 0)
+                        scope_centroid_inside_count = int(box_row[1] or 0)
+                elif boundary_rings and self._table_exists(conn, "boundary"):
+                    bnd_row = conn.execute(
+                        "SELECT "
+                        "  COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM boundary bnd WHERE bnd.geom IS NOT NULL AND ST_Intersects(b.geom, bnd.geom))), "
+                        "  COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM boundary bnd WHERE bnd.geom IS NOT NULL AND ST_Covers(bnd.geom, ST_Centroid(b.geom)))) "
+                        f"FROM {b_table} b "
+                        "WHERE b.geom IS NOT NULL AND NOT ST_IsEmpty(b.geom) "
+                        "  AND b.max_lon >= ? AND b.min_lon <= ? AND b.max_lat >= ? AND b.min_lat <= ?",
+                        [boundary_bbox[0], boundary_bbox[2], boundary_bbox[1], boundary_bbox[3]],
+                    ).fetchone()
+                    if bnd_row:
+                        scope_intersecting_count = int(bnd_row[0] or 0)
+                        scope_centroid_inside_count = int(bnd_row[1] or 0)
+                else:
+                    all_row = conn.execute(
+                        f"SELECT COUNT(*) FROM {b_table} WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom)"
+                    ).fetchone()
+                    cnt_all = int(all_row[0] or 0) if all_row else 0
+                    scope_intersecting_count = cnt_all
+                    scope_centroid_inside_count = cnt_all
 
             # 4. Expand query bbox generously so rotated 3D & wide 4:3 frames have seamless urban context edge-to-edge
             pad_ratio = (
@@ -4035,22 +4137,39 @@ class SpatialEngineV2:
                 focus_bbox[3] + span_y * pad_ratio,
             )
 
-            # 5. Query buildings overlapping query_bbox (ordered by footprint area so landmarks never drop)
+            # 5. Query buildings overlapping query_bbox (ordered so true focus buildings & landmarks never drop)
             buildings: list[dict[str, Any]] = []
             if has_buildings:
-                bldg_rows = conn.execute(
-                    "SELECT bldg_id, COALESCE(floor, 3), COALESCE(height_m, 10.5), "
-                    "COALESCE(is_historical, FALSE), COALESCE(prop_style, 'normal'), "
-                    "ST_AsGeoJSON(geom) "
-                    f"FROM {b_table} "
-                    "WHERE geom IS NOT NULL "
-                    "  AND max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ? "
-                    "ORDER BY (max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ?) DESC, "
-                    "COALESCE(footprint_m2, 0) DESC, bldg_id, ST_AsWKB(geom), "
-                    "floor, height_m, is_historical, prop_style LIMIT ?",
-                    [q_bbox[0], q_bbox[2], q_bbox[1], q_bbox[3],
-                     focus_bbox[0], focus_bbox[2], focus_bbox[1], focus_bbox[3], int(max_buildings)],
-                ).fetchall()
+                if selected_plot_wkb:
+                    bldg_rows = conn.execute(
+                        "SELECT bldg_id, COALESCE(floor, 3), COALESCE(height_m, 10.5), "
+                        "COALESCE(is_historical, FALSE), COALESCE(prop_style, 'normal'), "
+                        "ST_AsGeoJSON(geom) "
+                        f"FROM {b_table} "
+                        "WHERE geom IS NOT NULL "
+                        "  AND max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ? "
+                        "ORDER BY (max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ? "
+                        "          AND ST_Intersects(geom, ST_GeomFromWKB(?))) DESC, "
+                        "COALESCE(footprint_m2, 0) DESC, bldg_id, ST_AsWKB(geom), "
+                        "floor, height_m, is_historical, prop_style LIMIT ?",
+                        [q_bbox[0], q_bbox[2], q_bbox[1], q_bbox[3],
+                         focus_bbox[0], focus_bbox[2], focus_bbox[1], focus_bbox[3],
+                         selected_plot_wkb, int(max_buildings)],
+                    ).fetchall()
+                else:
+                    bldg_rows = conn.execute(
+                        "SELECT bldg_id, COALESCE(floor, 3), COALESCE(height_m, 10.5), "
+                        "COALESCE(is_historical, FALSE), COALESCE(prop_style, 'normal'), "
+                        "ST_AsGeoJSON(geom) "
+                        f"FROM {b_table} "
+                        "WHERE geom IS NOT NULL "
+                        "  AND max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ? "
+                        "ORDER BY (max_lon >= ? AND min_lon <= ? AND max_lat >= ? AND min_lat <= ?) DESC, "
+                        "COALESCE(footprint_m2, 0) DESC, bldg_id, ST_AsWKB(geom), "
+                        "floor, height_m, is_historical, prop_style LIMIT ?",
+                        [q_bbox[0], q_bbox[2], q_bbox[1], q_bbox[3],
+                         focus_bbox[0], focus_bbox[2], focus_bbox[1], focus_bbox[3], int(max_buildings)],
+                    ).fetchall()
                 for row in bldg_rows:
                     rings = self._extract_geojson_rings(row[5])
                     if not rings:
@@ -4129,6 +4248,10 @@ class SpatialEngineV2:
                 "query_bbox": list(q_bbox),
                 "boundary_rings": boundary_rings,
                 "selected_plot": selected_plot,
+                "scope_metrics": {
+                    "intersecting_count": scope_intersecting_count,
+                    "centroid_inside_count": scope_centroid_inside_count,
+                },
                 "plots": plots_list,
                 "buildings": buildings,
                 "roads": roads,

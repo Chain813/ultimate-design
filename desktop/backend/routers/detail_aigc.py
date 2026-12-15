@@ -1075,6 +1075,8 @@ def get_stage15_plan_context(width: int = 1200, height: int = 900, project_id: s
                 "bbox_norm": bbox_norm,
                 "polygon_norm": poly_norm,
                 "bldg_count": int(p.get("bldg_count") or 0),
+                "intersecting_count": int(p.get("intersecting_count", p.get("bldg_count") or 0)),
+                "centroid_inside_count": int(p.get("centroid_inside_count", p.get("bldg_count") or 0)),
             }
         )
 
@@ -1094,6 +1096,9 @@ def get_stage15_plan_context(width: int = 1200, height: int = 900, project_id: s
         "boundary_bbox": meta["boundary_bbox"],
         "boundary_norm": boundary_norm,
         "total_buildings": int(meta.get("buildings_count") or 0),
+        "visible_count": int(meta.get("visible_count", meta.get("buildings_count") or 0)),
+        "intersecting_count": int(meta.get("intersecting_count") or 0),
+        "centroid_inside_count": int(meta.get("centroid_inside_count") or 0),
         "plots": plots_payload,
     }
 
@@ -1155,7 +1160,11 @@ def post_stage15_depth_preview(req: Stage15DepthPreviewRequest) -> dict[str, Any
         "scope": meta.get("scope", "all"),
         "selected_plot_name": meta.get("selected_plot_name"),
         "bldg_count": meta.get("buildings_count"),
+        "visible_count": meta.get("visible_count", meta.get("buildings_count")),
+        "intersecting_count": meta.get("intersecting_count"),
+        "centroid_inside_count": meta.get("centroid_inside_count"),
         "focused_bldg_count": meta.get("focused_buildings_count"),
+        "selection_outline_norm": meta.get("selection_outline_norm", []),
         "bbox": meta.get("render_bbox"),
         "focus_bbox": meta.get("focus_bbox"),
         "boundary_bbox": meta.get("boundary_bbox"),
