@@ -56,6 +56,27 @@ def prepare(db):
     """)
 
 
+def test_map_tile_retired_with_its_project_and_generation(scene, monkeypatch):
+    engine, db, registry = scene
+    seen = []
+
+    def tile(*args, project_id, **kw):
+        seen.append(project_id)
+        if len(seen) > 1:
+            registry.stamp += 1
+        return b"fixture"
+
+    monkeypatch.setattr(engine, "get_mvt_tile", tile)
+    route = "tiles/road_syntax_v2/14/14011/6018.pbf"
+    with client_for(scene, monkeypatch) as c:
+        params = {"project_id": PID, "diagnosis_stamp": "1:1"}
+        assert c.get(route, params={**params,"project_id":"other"}).status_code == 409
+        assert c.get(route, params={**params,"diagnosis_stamp":"1:2"}).status_code == 409
+        assert c.get(route, params=params).content == b"fixture"
+        assert c.get(route, params=params).status_code == 409
+        assert seen == [PID, PID]
+
+
 def test_map_reads_only_current_owned_data(scene, monkeypatch):
     engine, db, registry = scene
     prepare(db)
@@ -205,8 +226,28 @@ def test_bundled_demo_recompute_and_export_snapshot(scene, monkeypatch, tmp_path
         receipt = c.get("spatial-syntax/summary").json()
         assert solved["summary"]["diagnosis_stamp"] == layers.json()["diagnosis_stamp"] == receipt["diagnosis_stamp"]
         assert len(solved["geojson"]["features"]) == 1062
+        # Supply real context features to the interactive map. These tiles are entirely local.
+        import base64
+        from collections import OrderedDict
+        engine._mvt_cache = OrderedDict()
+        engine._mvt_cache_max = 512
+        engine._mvt_bounds_use_extent = None
+        tiles = {}
+        for z in (13, 14, 15):
+            factor = 2**z
+            tx = int((125.3416+180)/360*factor)
+            ty = int((1-math.asinh(math.tan(math.radians(43.9)))/math.pi)*factor/2)
+            for x in range(tx-1,tx+2):
+                for y in range(ty-1,ty+2):
+                    for table in ("roads","buildings","water","rails"):
+                        route = f"tiles/{table}/{z}/{x}/{y}.pbf"
+                        tile = c.get(route)
+                        assert tile.status_code == 200
+                        if tile.content:
+                            tiles[route] = base64.b64encode(tile.content).decode("ascii")
+        assert any(k.startswith("tiles/roads/") for k in tiles)
         syntax_file = tmp_path / "syntax-main.json"
-        syntax_file.write_text(json.dumps({"solved": solved, "layers": layers.json(), "receipt": receipt},
+        syntax_file.write_text(json.dumps({"solved": solved, "layers": layers.json(), "receipt": receipt, "tiles": tiles},
                                           allow_nan=False), encoding="utf8")
         print("Main map fixture:", syntax_file)
         export_fixture = tmp_path / "bundled-map.json"

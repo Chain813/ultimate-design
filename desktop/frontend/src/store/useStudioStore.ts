@@ -318,6 +318,11 @@ export interface StudioStoreState {
   lockedTargetPlot: FusedPlot | null;
   mpiResult: MpiResult | null;
   spatialSyntaxSummary: SpatialSyntaxSummary | null;
+  // A solve is a session preview, never a write to the user's saved layer styles.
+  syntaxRun?: {
+    id: symbol; project: string; revision: number;
+    result?: { stamp: string; data: GeoJsonFeatureCollection };
+  };
   stageBus: Record<string, any>;
   jobs: BackgroundJob[];
   copilotOpen: boolean;
@@ -503,6 +508,8 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
 
   bumpMvtRevision: (nextRevision) =>
     set((state) => ({
+      syntaxRun: undefined,
+      spatialSyntaxSummary: null,
       mvtRevision:
         typeof nextRevision === "number" && nextRevision > state.mvtRevision
           ? nextRevision
@@ -845,6 +852,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
         selectedPlotId: null,
         lockedTargetPlot: null,
         fusedPlots: [],
+        syntaxRun: undefined,
         spatialSyntaxSummary: null,
         mpiResult: null,
         stageBus: {},
@@ -889,6 +897,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
         selectedPlotId: null,
         lockedTargetPlot: null,
         fusedPlots: [],
+        syntaxRun: undefined,
         spatialSyntaxSummary: null,
         mpiResult: null,
         stageBus: {},
@@ -928,6 +937,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
         selectedPlotId: null,
         lockedTargetPlot: null,
         fusedPlots: [],
+        syntaxRun: undefined,
         spatialSyntaxSummary: null,
         mpiResult: null,
         projectViewport: null,

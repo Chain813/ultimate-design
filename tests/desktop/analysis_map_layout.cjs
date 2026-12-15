@@ -201,22 +201,43 @@ async function inspect(){
 async function main(){
  const {build}=await import(pathToFileURL(path.join(frontend,"node_modules/vite/dist/node/index.js")));
  const {default:tailwind}=await import(pathToFileURL(path.join(frontend,"node_modules/@tailwindcss/vite/dist/index.mjs")));
+ const solve=process.env.UD_SYNTAX_SAMPLE && require("./syntax_result_map.cjs");
  const entry=path.join(frontend,"analysis-render.tsx").replaceAll("\\","/");
  const code='import React from "react";import {createRoot} from "react-dom/client";'+
    'import {SpatialMap3D} from "./src/components/SpatialMap3D";import {useStudioStore} from "./src/store/useStudioStore";'+
-   'import "./src/index.css";('+fixture.toString()+')()';
+   (solve?'import {useSurveyWorkspace} from "./src/features/site/useSurveyWorkspace";import {SyntaxPanel} from "./src/features/diagnosis/SyntaxPanel";import maplibregl from "maplibre-gl";':'')+
+   'import "./src/index.css";('+(solve?solve.fixture:fixture).toString()+')()';
  const {output}=await build({root:frontend,configFile:false,envFile:false,publicDir:false,logLevel:"error",cacheDir:path.join(scratch,"vite"),
    plugins:[tailwind(),{name:"test-analysis",resolveId:id=>id===entry?entry:null,load:id=>id===entry?code:null}],
    build:{write:false,minify:false,rollupOptions:{input:entry,output:{inlineDynamicImports:true}}}});
  const ses=session.fromPartition("analysis-offline");
  const requests=[],downloads=[];
- ses.webRequest.onBeforeRequest((r,cb)=>{const local=/^(data:|blob:)/.test(r.url);if(!local)requests.push(r.url.split("?")[0]);cb({cancel:!local})});
+ const served={};
+ // MapLibre workers cannot see a renderer fetch stub. Intercept HTTPS in this
+ // ephemeral session; no host, including project.invalid, is ever contacted.
+ if(solve){
+   const {tiles}=JSON.parse(fs.readFileSync(process.env.UD_SYNTAX_SAMPLE,"utf8"));
+   ses.protocol.handle("https",req=>{
+      const url=new URL(req.url);
+      const key=url.pathname.split("/diagnosis/")[1], bytes=tiles[key];
+      if(url.hostname!=="project.invalid"||!key?.startsWith("tiles/")){
+        requests.push(url.origin+url.pathname);return new Response(null,{status:400});
+      }
+      if(bytes){
+        const name=key.split("/")[1];
+        served[name]=(served[name]||0)+1;
+      }
+      return new Response(Buffer.from(bytes??"","base64"),{headers:{
+        "Access-Control-Allow-Origin":"*", "Content-Type":"application/vnd.mapbox-vector-tile"}});
+   });
+ }
+ ses.webRequest.onBeforeRequest((r,cb)=>{const local=/^(data:|blob:)/.test(r.url)||(solve&&r.url.startsWith("https://project.invalid/"));if(!local)requests.push(r.url.split("?")[0]);cb({cancel:!local})});
  ses.on("will-download",(_ev,item)=>{
    const file=path.join(scratch,"sample-"+downloads.length+".png");item.setSavePath(file);
    if(!downloads.length)void view.capturePage().then(image=>fs.writeFileSync(path.join(scratch,"toolbar.png"),image.toPNG()));
    downloads.push(new Promise((resolve,reject)=>item.once("done",(_,state)=>state==="completed"?resolve(file):reject(Error(state)))));
  });
- const example=process.env.UD_ANALYSIS_SAMPLE;
+ const example=process.env.UD_SYNTAX_SAMPLE||process.env.UD_ANALYSIS_SAMPLE;
  const win=new BrowserWindow({width:example?1120:1380,height:example?720:850,frame:false,show:false,useContentSize:true,
     webPreferences:{session:ses,offscreen:true,backgroundThrottling:false}});
  const view=win.webContents;
@@ -225,11 +246,19 @@ async function main(){
  await view.insertCSS(output.find(o=>o.fileName.endsWith(".css")).source);
  if(example) {
    const bundle=JSON.parse(fs.readFileSync(example,"utf8"));
+   if(solve)await view.executeJavaScript('window.udDesktop={runtimeConfig:{apiBaseUrl:"https://project.invalid"}};void 0');
    if(process.env.UD_RELIEF_SAMPLE)bundle.dem=JSON.parse(fs.readFileSync(process.env.UD_RELIEF_SAMPLE,"utf8"));
    await view.executeJavaScript("window.bundled="+JSON.stringify(bundle)+";void 0");
  }
  await view.executeJavaScript(output.find(o=>o.type==="chunk").code+"\n;void 0");
  console.log("analysis QA:",scratch);
+ if(solve){
+   await solve.inspect(view,scratch,served);
+   assert.deepEqual(requests,[]);
+   console.log("MAIN MAP OFFLINE PASS",scratch);
+   win.destroy();
+   return;
+ }
  const result=await view.executeJavaScript("("+inspect.toString()+")()",true);
  const withDem=example&&!!process.env.UD_RELIEF_SAMPLE;
  assert.equal(result.checks,example?(withDem?4:3):5);

@@ -394,7 +394,8 @@ export async function fetchBinaryLayer(layer: string): Promise<BinaryLayerPayloa
 export function getMvtTileUrl(
   layer: string,
   revision?: number,
-  includeOsmContext: boolean = true
+  includeOsmContext: boolean = true,
+  syntaxOwner?: { project: string; stamp: string }
 ): string {
   const origin =
     runtimeBaseUrl ||
@@ -409,6 +410,10 @@ export function getMvtTileUrl(
     qs.set("v", String(revision));
   }
   qs.set("include_osm_context", includeOsmContext ? "1" : "0");
+  if (layer === "road_syntax_v2" && syntaxOwner) {
+    qs.set("project_id", syntaxOwner.project);
+    qs.set("diagnosis_stamp", syntaxOwner.stamp);
+  }
   const token = getSessionToken();
   if (token) {
     qs.set("token", token);

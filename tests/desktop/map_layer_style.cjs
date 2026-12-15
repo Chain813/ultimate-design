@@ -162,12 +162,15 @@ test("Map drawer consumes one active project model and suppresses a misleading s
   const panel=()=>null;
   const deps={
     "./DrawPreview":{canClose:()=>false,addVertex:assert.fail,DrawPreview:()=>null},
+    "../features/analysis/analysisScene":run(read("features/analysis/analysisScene.ts")),
     "../features/analysis/AnalysisMap":{},
     "./projectLayers/FloatingLayerPanel":{FloatingLayerPanel:"test-float"},
     react,"react/jsx-runtime":dep("react/jsx-runtime"),"react-dom":{},"lucide-react":{},
     "maplibre-gl":{},"@deck.gl/mapbox":{},"@deck.gl/core":{},"@deck.gl/layers":{},"@deck.gl/aggregation-layers":{},
     "../utils/projectCamera":{projectFrame:()=>null},"../services/apiClient":{},"../utils/metrics":{},
-    "../store/useStudioStore":{useStudioStore:()=>({activeProjectId:"demo",mvtRevision:9,fusedPlots:[]})},
+    "../store/useStudioStore":{useStudioStore:()=>({activeProjectId:"demo",mvtRevision:9,fusedPlots:[],
+      projectViewport:{project_id:"demo",project_version:3},
+      spatialSyntaxSummary:{project_id:"demo",project_version:3,diagnosis_stamp:"1:3",total_segments:9}})},
     "./projectLayers/ProjectLayerPanel":{ProjectLayerPanel:panel},"./projectLayers/mapLayerStyle":style,
     "./projectLayers/ProjectOverlayPanel":{ProjectOverlayPanel:"test-overlay"},
     "./projectLayers/useProjectOverlays":{useProjectOverlays:id=>({projectId:id,layers:[],shapes:new Map()})},

@@ -89,7 +89,7 @@ test("A loaded project retains its Deck scene while points are added or undone",
   const deps=slice("const deckLayerInputs = [","const appliedDeckLayers");
   const effect=slice("// Build Deck.GL interleaved layers","const toggleLayer =");
   const frames=[];
-  const ctx={projectOverlays:{layers:[],shapes:new Map(),projectId:"a",revision:0},styles:{},
+  const ctx={live:null,liveStyle:null,showLive:false,projectOverlays:{layers:[],shapes:new Map(),projectId:"a",revision:0},styles:{},
     visibleLayers:{boundary:true},boundaryGeojson:{type:"FeatureCollection",features:[{type:"Feature",geometry:{type:"Polygon",
       coordinates:[[[1,2],[4,2],[4,4],[1,4],[1,2]],[[2,3],[3,3],[3,2.5],[2,2.5],[2,3]]]},properties:{}}]},fusedPlotsGeojson:null,massingGeojson:null,
     effectiveSelectedPlotId:null,lockedTargetPlot:null,binaryCache:{},solarState:{ambientIntensity:1,

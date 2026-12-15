@@ -204,7 +204,6 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
     setSyntaxScopePolygon,
     setSelectedPlotId,
     setMpiResult,
-    setSpatialSyntaxSummary,
     lockTargetPlot,
     refreshFusedPlots,
     refreshSystemHud,
@@ -421,10 +420,13 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
       return;
     }
     let revision = mvtRevision;
+    const id = Symbol();
     const current = () => {
       const state = useStudioStore.getState();
-      return state.activeProjectId === activeProjectId && state.mvtRevision === revision;
+      return state.activeProjectId === activeProjectId && state.mvtRevision === revision && state.syntaxRun?.id === id;
     };
+    const run = { id, project: activeProjectId, revision };
+    useStudioStore.setState({syntaxRun: run, spatialSyntaxSummary: null});
     setRunningSyntax(true);
     try {
       const res = await apiPost<any>("/api/v1/diagnosis/spatial-syntax/run", {
@@ -437,13 +439,27 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
       });
       if (!current()) return;
       const summary: SpatialSyntaxSummary = res?.summary;
-      if (summary?.project_id !== activeProjectId || summary.project_version !== res?.project_version ||
+      if (res.status !== "ok" || summary?.project_id !== activeProjectId ||
+          !Number.isSafeInteger(summary.project_version) || summary.project_version !== res.project_version ||
           !summary.diagnosis_stamp) throw Error("工程数据已变化，请刷新后重新计算。");
-      setSpatialSyntaxSummary(summary);
+      const data = res.geojson;
+      if (!(summary.total_segments > 0) || data?.type !== "FeatureCollection" ||
+          data.features?.length !== summary.total_segments)
+        throw Error("本次范围没有完整的路段结果，请检查范围与路网。");
+
+      // The viewport and persisted receipt are independent reads from the live project.
+      // A late solve must not color a different generation, even after switching away and back.
       bumpMvtRevision(summary.project_version);
       revision = useStudioStore.getState().mvtRevision;
+      useStudioStore.setState({syntaxRun:{...run,revision}});
       await refreshFusedPlots(true);
       if (!current()) return;
+      const { spatialSyntaxSummary: saved, projectViewport: view } = useStudioStore.getState();
+      if (view?.project_id !== activeProjectId || view.project_version !== summary.project_version ||
+          saved?.project_id !== activeProjectId || saved.project_version !== summary.project_version ||
+          saved.diagnosis_stamp !== summary.diagnosis_stamp || saved.total_segments !== summary.total_segments)
+        throw Error("本次结果与当前工程不一致，未显示句法路网，请重新计算。");
+      useStudioStore.setState({syntaxRun:{...run,revision,result:{stamp:saved.diagnosis_stamp,data}}});
       const modeLabel =
         syntaxScopeMode === "boundary"
           ? `研究红线${syntaxBufferM > 0 ? ` (+${syntaxBufferM}m 缓冲)` : ""}`
@@ -458,9 +474,14 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
         `已完成「${modeLabel}」${Number(summary?.total_segments || 0).toLocaleString()} 段路网空间句法解算${stitchTxt}。`
       );
     } catch (err: any) {
-      if (current()) setSyntaxError(err instanceof Error ? err.message : "空间句法计算失败，请检查所选范围与路网数据。");
+      if (current()) {
+        useStudioStore.setState({spatialSyntaxSummary:null});
+        setSyntaxError(err instanceof Error ? err.message : "空间句法计算失败，请检查所选范围与路网数据。");
+      }
     } finally {
-      if (useStudioStore.getState().activeProjectId === activeProjectId) setRunningSyntax(false);
+      const state = useStudioStore.getState();
+      if (state.activeProjectId === activeProjectId && (!state.syntaxRun || state.syntaxRun.id === id))
+        setRunningSyntax(false);
     }
   }, [
     activeProjectId,
@@ -471,7 +492,6 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
     syntaxIncludeOsm,
     syntaxIncludeFootpaths,
     osmContextMeta,
-    setSpatialSyntaxSummary,
     bumpMvtRevision,
     refreshFusedPlots,
   ]);

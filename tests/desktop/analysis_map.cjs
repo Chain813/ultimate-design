@@ -86,7 +86,7 @@ test('late syntax response cannot publish after switching the project or revisio
     useCallback:f=>f,activeProjectId:'p',mvtRevision:4,syntaxScopeMode:'full',syntaxBufferM:0,
     syntaxScopePolygon:null,syntaxIncludeOsm:false,syntaxIncludeFootpaths:true,osmContextMeta:null,
     setRunningSyntax:()=>{},setSyntaxToast:s=>s&&published.push(s),setSyntaxError:()=>{},
-    useStudioStore:{getState:()=>live},setSpatialSyntaxSummary:s=>published.push(s),
+    useStudioStore:{getState:()=>live,setState:s=>{Object.assign(live,s);if(s.syntaxRun?.result)published.push(s)}},
     apiPost:()=>new Promise(r=>{finish=r}),bumpMvtRevision:()=>published.push('revision'),refreshFusedPlots:async()=>{}
   },'handleRunSpatialSyntax');
   const job=fn(); if(mode==="project")live.activeProjectId="b"; if(mode==="revision")live.mvtRevision++;

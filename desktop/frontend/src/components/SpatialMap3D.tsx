@@ -31,6 +31,7 @@ import { FloatingLayerPanel } from "./projectLayers/FloatingLayerPanel";
 import { ProjectOverlayPanel } from "./projectLayers/ProjectOverlayPanel";
 import { overlayDeckLayers, useProjectOverlays } from "./projectLayers/useProjectOverlays";
 import { ProjectLayerPanel } from "./projectLayers/ProjectLayerPanel";
+import { classify, noData, valueFor } from "../features/analysis/analysisScene";
 import { AnalysisMap } from "../features/analysis/AnalysisMap";
 import { useProjectLayers } from "./projectLayers/useProjectLayers";
 import { applyMvtStyles, firstDeckGroup, heatRamp, mapLayerPlan, orderedDeckLayers } from "./projectLayers/mapLayerStyle";
@@ -328,6 +329,9 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
 }) => {
   const {
     activeRoute,
+    activeStudio,
+    syntaxRun,
+    spatialSyntaxSummary: receipt,
     activeProjectId,
     fusedPlots,
     fusedPlotsGeojson,
@@ -425,17 +429,47 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   }), [activeLayerPreset, defaultLayers]);
   const [local, setLocal] = useState<{ id: string; preset: typeof defaults; values: typeof defaults }>();
   const fallback = local?.id === activeProjectId && local.preset === defaults ? local.values : defaults;
-  const { styles, visible: visibleLayers } = useMemo(
+  const { styles, visible: configured } = useMemo(
     () => mapLayerPlan(projectLayers.layers, fallback), [projectLayers.layers, fallback]
   );
+  const owned = receipt?.project_id === activeProjectId && projectViewport?.project_id === activeProjectId
+    && receipt?.project_version === projectViewport?.project_version && receipt?.diagnosis_stamp && receipt.total_segments>0;
+  const run = syntaxRun?.project === activeProjectId && syntaxRun.revision === mvtRevision ? syntaxRun : null;
+  const live = owned && run?.result && run.result.stamp === receipt?.diagnosis_stamp && activeStudio === "diagnosis"
+    ? run.result.data : null;
+  const [hiddenRun,hideRun] = useState<symbol>();
+  const showLive = !!live && hiddenRun !== run?.id;
+  // Never draw the saved, single-color tile on top of a result, or an older solve after failure.
+  const stamp = owned && !live && (!run || run.result?.stamp === receipt?.diagnosis_stamp)
+    ? String(receipt?.diagnosis_stamp) : "";
+  const visibleLayers = useMemo(() => ({ ...configured, syntax: configured.syntax && !!stamp }),
+    [configured,stamp]);
 
   // Solar, Space Syntax, Regulatory Envelope & Interactive Height / Drawing states
   const [solarHour, setSolarHour] = useState<number>(14.5);
   const [solarSeason, setSolarSeason] = useState<SolarSeasonKey>("great_cold");
   const [is3DPitch, setIs3DPitch] = useState<boolean>(initialPitch > 10);
-  const [syntaxMetric, setSyntaxMetric] = useState<SyntaxMetricKey>(
-    propSyntaxMetric || "int_r800"
-  );
+  const [metricChoice,chooseMetric] = useState<{project:string; key:SyntaxMetricKey}>();
+  const syntaxMetric = metricChoice?.project === activeProjectId ? metricChoice.key : propSyntaxMetric ?? "int_r400";
+  const setSyntaxMetric = (key:SyntaxMetricKey) => chooseMetric({project:activeProjectId,key});
+  const liveStyle = useMemo(() => {
+    if (!live) return null;
+    const values = live.features.map(f => valueFor(syntaxMetric,f.properties[syntaxMetric]))
+      .filter((v):v is number => v !== null);
+    const bins = classify(syntaxMetric,values);
+    const rgba = (hex:string): [number,number,number,number] => {
+      const n=parseInt(hex.slice(1),16);
+      return [n>>16,(n>>8)&255,n&255,255];
+    };
+    const colors = bins.map(bin => rgba(bin.color));
+    const missing = rgba(noData);
+    return { bins, missing:live.features.length-values.length,
+      color: (f:any) => {
+        const value=valueFor(syntaxMetric,f.properties[syntaxMetric]);
+        return value === null ? missing : colors[bins.findIndex(b=>value<=b.max)];
+      }
+    };
+  }, [live,syntaxMetric]);
   const [analysisOwner, openAnalysis] = useState("");
   const analysisKey = JSON.stringify([activeProjectId,mvtRevision,activeRoute]);
   const analysisOpen = !paused && analysisOwner === analysisKey && mapDrawMode === "none";
@@ -539,15 +573,14 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     [gvi.status, poi.status, traffic.status]);
 
   useEffect(() => {
-    if (propSyntaxMetric) {
-      setSyntaxMetric(propSyntaxMetric);
-    }
-  }, [propSyntaxMetric]);
+    chooseMetric(undefined);
+  }, [propSyntaxMetric,activeProjectId]);
 
-  const mvtSettingsRef = useRef({ syntaxMetric, visibleLayers, styles, mvtRevision, showOsmContext });
+  const syntaxOwner = useMemo(()=>({project:activeProjectId,stamp}),[activeProjectId,stamp]);
+  const mvtSettingsRef = useRef({ syntaxMetric, visibleLayers, styles, mvtRevision, showOsmContext, syntaxOwner });
   useLayoutEffect(() => {
-    mvtSettingsRef.current = { syntaxMetric, visibleLayers, styles, mvtRevision, showOsmContext };
-  }, [syntaxMetric, visibleLayers, styles, mvtRevision, showOsmContext]);
+    mvtSettingsRef.current = { syntaxMetric, visibleLayers, styles, mvtRevision, showOsmContext, syntaxOwner };
+  }, [syntaxMetric, visibleLayers, styles, mvtRevision, showOsmContext, syntaxOwner]);
 
   // Mount MVT sources once per project/revision. Layer changes only update the existing style.
   const attachLocalMvtLayers = useCallback(
@@ -758,7 +791,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         if (!map.getSource(cfg.sourceId)) {
           map.addSource(cfg.sourceId, {
             type: "vector",
-            tiles: [getMvtTileUrl(cfg.layerName, rev, incOsm)],
+            tiles: [getMvtTileUrl(cfg.layerName, rev, incOsm, mvtSettingsRef.current.syntaxOwner)],
             minzoom: 9,
             maxzoom: 18,
           });
@@ -913,10 +946,20 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   }, [paused]);
 
   const mvtSyncSigRef = useRef(`${activeProjectId}:${mvtRevision}:${showOsmContext ? 1 : 0}`);
+  const syntaxStampRef = useRef(stamp);
   useEffect(() => {
     const map = mapRef.current;
     const nextSig = `${activeProjectId}:${mvtRevision}:${showOsmContext ? 1 : 0}`;
-    if (!map || !mapLoaded || mvtSyncSigRef.current === nextSig) return;
+    if (!map || !mapLoaded) return;
+    const newStamp = syntaxStampRef.current !== stamp;
+    syntaxStampRef.current = stamp;
+    if (mvtSyncSigRef.current === nextSig) {
+      if (newStamp && stamp) {
+        const saved = map.getSource("ud-mvt-syntax") as maplibregl.VectorTileSource | undefined;
+        saved?.setTiles([getMvtTileUrl("road_syntax_v2",mvtRevision,showOsmContext,syntaxOwner)]);
+      }
+      return;
+    }
     mvtSyncSigRef.current = nextSig;
     const layerIds = [
       "ud-layer-water",
@@ -942,7 +985,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       if (map.getSource(sid)) map.removeSource(sid);
     });
     attachLocalMvtLayers(map);
-  }, [activeProjectId, mvtRevision, showOsmContext, mapLoaded, attachLocalMvtLayers]);
+  }, [activeProjectId, mvtRevision, showOsmContext, mapLoaded, attachLocalMvtLayers, stamp, syntaxOwner]);
 
   const frame = useMemo(() => projectFrame(activeProjectId,projectViewport), [activeProjectId,projectViewport]);
   const lastFrame = useRef("");
@@ -1074,6 +1117,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     projectOverlays.revision,
     projectOverlays.layers,
     projectOverlays.shapes,
+    live, liveStyle, showLive,
     visibleLayers,
     styles,
     boundaryGeojson,
@@ -1485,9 +1529,17 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       sunDirectionalLight,
     });
 
+    // This is a temporary diagnostic overlay, not a material change to any project layer.
+    // Use the solver's uncut geometry and class breaks shared with the analysis sheet.
+    const result = showLive && live && liveStyle ? [new GeoJsonLayer({
+      id:"ud-deck-syntax-result", data:live as any, filled:false, stroked:true, pickable:false,
+      lineWidthUnits:"pixels", getLineWidth:3.2, lineJointRounded:true, lineCapRounded:true,
+      getLineColor:liveStyle.color, updateTriggers:{getLineColor:[liveStyle]},
+      parameters:{depthCompare:"always",depthWriteEnabled:false},
+    })] : [];
     overlay.setProps({
       // Files are visual underlays, below the study boundary, plot feedback and drawing tools.
-      layers: [...overlayDeckLayers(projectOverlays), ...orderedDeckLayers(layers, styles)],
+      layers: [...overlayDeckLayers(projectOverlays), ...orderedDeckLayers(layers, styles), ...result],
       effects: [lightingEffect],
     });
     appliedDeckLayers.current = { overlay, inputs: deckLayerInputs };
@@ -2489,7 +2541,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         <AnalysisMap key={analysisKey} map={mapRef.current} project={activeProjectId}
           version={projectViewport.project_version} revision={mvtRevision}
           hasBoundary={projectViewport.fit_source==="boundary" && !!projectViewport.fit_revision}
-          initialMetric={visibleLayers.syntax && !visibleLayers.gvi ? syntaxMetric : "gvi"}
+          initialMetric={showLive || (visibleLayers.syntax && !visibleLayers.gvi) ? syntaxMetric : "gvi"}
           close={()=>openAnalysis("")}/>
       )}
       {stageHud ? (
@@ -2508,6 +2560,25 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             }
           }}
         >
+          {live && liveStyle && !drawingMode && !analysisOpen && (
+            <div aria-label="本次句法结果" className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-2 rounded-xl bg-white/95 px-3 py-2 text-xs text-slate-700 shadow-sm">
+              <button type="button" aria-pressed={showLive} className="font-medium text-[#0066cc]"
+                onClick={()=>hideRun(showLive?run?.id:undefined)}>{showLive?"隐藏本次句法":"显示本次句法"}</button>
+              {showLive && <>
+                <select aria-label="句法着色指标" className="bg-transparent font-semibold" value={syntaxMetric}
+                  onChange={e=>setSyntaxMetric(e.target.value as SyntaxMetricKey)}>
+                  {SYNTAX_METRICS.map(m=><option key={m.key} value={m.key}>{m.label}</option>)}
+                </select>
+                {liveStyle.bins.length>0 && <span className="flex items-center gap-1">
+                  {liveStyle.bins.length===1?"同值":"低"}
+                  {liveStyle.bins.map(bin=><span key={bin.max} title={"分级上限 "+bin.max}
+                    className="h-2.5 w-4 rounded-sm" style={{backgroundColor:bin.color}}/>)}
+                  {liveStyle.bins.length>1 && "高"}
+                </span>}
+                {liveStyle.missing>0 && <span>灰色缺测 {liveStyle.missing}</span>}
+              </>}
+            </div>
+          )}
           {solarPopoverOpen && (
             <div className="apple-glass-regular pointer-events-auto rounded-2xl px-3 py-2">
               <div className="flex flex-wrap items-center gap-2">{solarControls}</div>

@@ -172,13 +172,7 @@ export function makeScene(source:Snapshot, metric:Metric, extent:Extent, lens:Le
     for(const s of source.segments)append(s.id,s[metric],projectPaths(s.geometry));
   }
   // Class breaks use all valid observations. Never reclassify a street merely because the camera moved.
-  values.sort((a,b)=>a-b);
-  const classes=Math.min(values.length,5);
-  const maxima=[...new Set(Array.from({length:classes},(_,i)=>values[Math.ceil((i+1)*values.length/classes)-1]))];
-  const palette=metric==="gvi" ? ["#b96c49","#d1a350","#a4b66a","#4b956e","#146755"] :
-    metric==="svf" ? ["#60637b","#617ca1","#4b9abd","#1683ad","#005080"] :
-    ["#436fa4","#438aa7","#439d8b","#d69943","#bb4940"];
-  const legend=maxima.map((max,i)=>({max,count:0,color:palette[maxima.length===1?2:Math.round(i*4/(maxima.length-1))]}));
+  const legend=classify(metric,values);
   let valid=0;
   for(const m of marks){
     if(m.value===null)continue;
@@ -196,6 +190,16 @@ export function makeScene(source:Snapshot, metric:Metric, extent:Extent, lens:Le
     roadTiers, roads:roadTiers.flat(),buildings:[] as XY[][][],water:[] as XY[][][],rails:[] as XY[][],
     unlocated:isPoint(metric)?source.unlocated_points:source.unlocated_segments,
     boundary:rings.map(r=>r.map(project)).filter(line=>visible([line],field))};
+}
+
+export function classify(metric:Metric, values:number[]) {
+  values.sort((a,b)=>a-b);
+  const classes=Math.min(values.length,5);
+  const maxima=[...new Set(Array.from({length:classes},(_,i)=>values[Math.ceil((i+1)*values.length/classes)-1]))];
+  const palette=metric==="gvi" ? ["#b96c49","#d1a350","#a4b66a","#4b956e","#146755"] :
+    metric==="svf" ? ["#60637b","#617ca1","#4b9abd","#1683ad","#005080"] :
+    ["#436fa4","#438aa7","#439d8b","#d69943","#bb4940"];
+  return maxima.map((max,i)=>({max,count:0,color:palette[maxima.length===1?2:Math.round(i*4/(maxima.length-1))]}));
 }
 
 // A polygon can contain the entire frame without any edge crossing it. Test the

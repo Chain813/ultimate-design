@@ -66,6 +66,7 @@ function mapView(useStudioStore){
   return load("components/SpatialMap3D.tsx", {
     // Keep React renders and event callbacks real; the WebGL effects never mount.
     react:{...React,useEffect(){},useLayoutEffect(){}},
+    "../features/analysis/analysisScene":load("features/analysis/analysisScene.ts"),
     "../features/analysis/AnalysisMap":{},
     "./DrawPreview":{canClose:()=>false}, "./projectLayers/FloatingLayerPanel":{},
     "maplibre-gl":{},"@deck.gl/mapbox":{},"@deck.gl/core":{},"@deck.gl/layers":{},"@deck.gl/aggregation-layers":{},

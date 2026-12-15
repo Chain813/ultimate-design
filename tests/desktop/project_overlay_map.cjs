@@ -23,7 +23,7 @@ function delay(){let resolve;return{promise:new Promise(r=>{resolve=r}),resolve}
 const calls=sourceText.slice(sourceText.indexOf("overlay.setProps({"),sourceText.indexOf("appliedDeckLayers.current = { overlay"));
 function paint(h){
   let output;
-  const args={overlay:{setProps:x=>{output=x.layers}},lightingEffect:{},styles:{},orderedDeckLayers:xs=>xs,
+  const args={result:[],overlay:{setProps:x=>{output=x.layers}},lightingEffect:{},styles:{},orderedDeckLayers:xs=>xs,
     layers:[{id:"drawing-tool"}],projectOverlays:h.model,overlayDeckLayers:h.lib.overlayDeckLayers};
   Function(...Object.keys(args),transpile(calls))(...Object.values(args));
   assert.equal(output.at(-1).id,"drawing-tool");
