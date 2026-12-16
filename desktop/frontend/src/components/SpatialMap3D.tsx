@@ -34,7 +34,8 @@ import { ProjectLayerPanel } from "./projectLayers/ProjectLayerPanel";
 import { classify, noData, valueFor } from "../features/analysis/analysisScene";
 import { AnalysisMap } from "../features/analysis/AnalysisMap";
 import { HarnessPanel } from "../features/harness/HarnessPanel";
-import { color as harnessColor, featureKey as harnessFeatureKey, type HarnessOverlay } from "../features/harness/overlay";
+import { type HarnessOverlay } from "../features/harness/overlay";
+import { attachNativeHarnessOverlay } from "../features/harness/nativeOverlay";
 import { useProjectLayers } from "./projectLayers/useProjectLayers";
 import { applyMvtStyles, firstDeckGroup, heatRamp, mapLayerPlan, orderedDeckLayers } from "./projectLayers/mapLayerStyle";
 import { boundaryUpload, locate, projectFrame, remember } from "../utils/projectCamera";
@@ -486,9 +487,26 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   const harnessOpen = stageHud && !paused && harnessOwner === harnessKey && mapLoaded && !analysisOpen
     && mapDrawMode === "none" && !!activeProjectId && projectViewport?.project_id === activeProjectId;
   const harnessButton = useRef<HTMLButtonElement>(null);
+  const harnessActive = useRef(false);
+  const nativeHarness = useRef<ReturnType<typeof attachNativeHarnessOverlay>|null>(null);
   useLayoutEffect(()=>{
+    harnessActive.current = harnessOpen;
     if (!harnessOpen && harnessOwner) openHarness("");
   },[harnessOpen,harnessOwner]);
+  useEffect(()=>{
+    const map = mapRef.current;
+    if (!map || !harnessOpen) return;
+    setHoverPlot(null);
+    const native = attachNativeHarnessOverlay(map);
+    nativeHarness.current = native;
+    return ()=>{
+      nativeHarness.current = null;
+      native.dispose();
+    };
+  },[harnessOpen]);
+  useEffect(()=>{
+    nativeHarness.current?.setOverlay(harnessOverlay);
+  },[harnessOpen,harnessOverlay]);
   const [layerDrawerOpen, setLayerDrawerOpen] = useState(false);
   const layerOpener = useRef<HTMLButtonElement>(null);
   const layerPane = stageHud ? "stage" : isCompactViewport ? "compact" : "map";
@@ -1228,7 +1246,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     projectOverlays.revision,
     projectOverlays.layers,
     projectOverlays.shapes,
-    live, liveStyle, showLive, harnessOpen, harnessOverlay,
+    live, liveStyle, showLive,
     visibleLayers,
     styles,
     boundaryGeojson,
@@ -1295,7 +1313,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           id: "ud-deck-fused-plots",
           opacity: styles.plots?.opacity ?? 1,
           data: fusedPlotsGeojson as any,
-          pickable: !drawingMode && !harnessOpen,
+          pickable: !drawingMode,
           stroked: true,
           filled: true,
           extruded: true,
@@ -1382,7 +1400,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           },
           onHover: (info: any) => {
             if (pausedRef.current) return;
-            if (!info?.object || drawingMode) {
+            if (!info?.object || drawingMode || harnessActive.current) {
               setHoverPlot(null);
               return;
             }
@@ -1412,7 +1430,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             });
           },
           onClick: (info: any) => {
-            if (pausedRef.current || drawingMode || !info?.object) return;
+            if (pausedRef.current || drawingMode || harnessActive.current || !info?.object) return;
             const props = info.object.properties || {};
             const pid = String(props.plot_id ?? props.id ?? info.object.id ?? "");
             if (!pid) return;
@@ -1648,23 +1666,9 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       getLineColor:liveStyle.color, updateTriggers:{getLineColor:[liveStyle]},
       parameters:{depthCompare:"always",depthWriteEnabled:false},
     })] : [];
-    const proposal = harnessOpen && harnessOverlay?.data.features.length ? [new GeoJsonLayer({
-      id:"ud-deck-harness-r0", data:harnessOverlay.data as any, filled:true, stroked:true, pickable:true,
-      lineWidthUnits:"pixels", pointRadiusUnits:"pixels", getPointRadius:6, lineCapRounded:true,
-      getLineWidth:(f:any)=>harnessOverlay.selected && harnessFeatureKey(f)===harnessOverlay.selected
-        ? 5 : f.properties?.baseline ? 1.5 : 3,
-      getLineColor:(f:any)=>harnessColor(f,harnessOverlay.selected),
-      getFillColor:(f:any)=>harnessColor(f,harnessOverlay.selected,true),
-      onClick:({object})=>{
-        if (object && harnessFeatureKey(object)) harnessOverlay.pick(harnessFeatureKey(object));
-      },
-      updateTriggers:{getLineColor:[harnessOverlay.selected], getFillColor:[harnessOverlay.selected],
-        getLineWidth:[harnessOverlay.selected]},
-      parameters:{depthCompare:"always",depthWriteEnabled:false},
-    })] : [];
     overlay.setProps({
-      // Files are visual underlays; temporary analysis and action overlays never change project geometry.
-      layers: [...overlayDeckLayers(projectOverlays), ...orderedDeckLayers(layers, styles), ...result, ...proposal],
+      // Files are visual underlays, below the study boundary, plot feedback and drawing tools.
+      layers: [...overlayDeckLayers(projectOverlays), ...orderedDeckLayers(layers, styles), ...result],
       effects: [lightingEffect],
     });
     appliedDeckLayers.current = { overlay, inputs: deckLayerInputs };
