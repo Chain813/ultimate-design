@@ -408,3 +408,69 @@ def test_changed_in_memory_source_with_unchanged_handles_is_stale(skill):
     feat(scope, "gvi_00")["properties"]["gvi_pct"] = 99
     result = ab(scope, run=run) if skill == "renewal_variants" else s2.run_diagnostic(run, scope)
     assert result["status"] == "stale"
+
+
+def test_route_cannot_use_edge_through_unlisted_source_building():
+    scope = reproject(s1.demo_scope(), "EPSG:32651")
+    feat(scope, "bldg_01")["geometry"] = mapping(box(684030, 4854018, 684039, 4854022))
+    results = ab(scope)
+    for label, condition in (("A", 100), ("B", 130)):
+        metrics = results["metrics"][label]
+        assert metrics["baseline_distance_m"] is None
+        assert metrics["walk_distance_m"] is None
+        assert metrics["conditional_distance_m"] == pytest.approx(condition, abs=.01)
+        assert metrics["conditional_delta_m"] is None
+
+
+def test_network_cannot_use_foreign_evidence_and_returns_trusted_provenance():
+    scope = s1.demo_scope()
+    run = run_for(scope)
+    result = ab(scope, run=run)
+    assert set(result["metrics"]["A"]["walk_evidence_refs"]) <= set(result["evidence_refs"])
+    scope["walk_network"]["edges"][0]["evidence_refs"] = ["ev_other_project"]
+    denied = ab(scope, run=run)
+    assert denied["reason_code"] == "EVIDENCE_DENIED"
+    assert "ev_other_project" not in str(denied)
+
+
+def test_protection_proof_can_overrule_unlocked_building_property():
+    scope = s1.demo_scope()
+    status = scope["evidence"]["bldg_02"]["protection_status"]
+    status["protected"] = True
+    assert ab(scope, {"op": "repair", "feature_ref": "bldg_02"})["reason_code"] == "LOCKED_OR_PROTECTED"
+    status.update(protected=False, expired=True)
+    assert ab(scope, {"op": "reuse", "feature_ref": "bldg_02"})["reason_code"] == "PROTECTION_UNVERIFIED"
+
+
+def test_offline_gate_evidence_repair_preview_and_human_confirmation_use_one_workflow():
+    from desktop.backend.harness_r0.provider import OfflineProvider, build_context, run_assistant
+
+    scope = s1.demo_scope()
+    run = run_for(scope)
+    context = build_context(run, scope["features"])
+    assert "coordinates" not in str(context)
+    request = {"schema_version": "planning.request.v1", "intent": "request_evidence",
+               "scope_ref": scope["scope_ref"], "feature_refs": ["gate_01"],
+               "evidence_kind": "gate_access", "purpose": "walk_variant"}
+    expected = s1.demo_proposal()
+    first = deepcopy(expected)
+    first["variants"][1]["actions"][0] = {"op": "repair", "feature_ref": "bldg_01"}
+    patch = {"mode": "patch_actions", "scope_ref": scope["scope_ref"],
+             "replacements": [{"id": "B1", "action": expected["variants"][1]["actions"][0]}]}
+    fixture = OfflineProvider([request, first, patch])
+    observed = []
+
+    def preview(data):
+        out = s1.preview_variants(run, scope, data, origin="ai")
+        observed.append(out["reason_code"])
+        return out
+
+    result = run_assistant(run, context, fixture, preview=preview)
+    assert result["mode"] == "offline_fixture" and run.request_count == 3
+    assert observed == ["LOCKED_OR_PROTECTED", "OK"]
+    assert result["proposal"] == expected and result["receipt"]["facts"][0]["access"] == "open"
+    assert all(row["origin"] == "ai" for row in result["preview"]["action_receipts"])
+    conflicting = s1.validate_composite(run, scope, ["A2", "B1"], preview=result["preview"])
+    assert not can_save(run, conflicting) and conflicting["reason_code"] == "PATH_COURTYARD_CONFLICT"
+    final = s1.validate_composite(run, scope, ["A1", "B2"], preview=result["preview"])
+    assert not can_save(run, final, human_confirmed=False) and can_save(run, final)

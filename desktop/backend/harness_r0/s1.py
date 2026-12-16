@@ -177,6 +177,10 @@ def _read_scope(run, scope, skill_id="renewal_variants"):
         records[ref] = f
     if set(records) != run.feature_refs:
         return None, run.receipt("stale", "SOURCE_MISMATCH")
+    if skill_id == "renewal_variants" and scope.get("walk_network"):
+        edges = scope["walk_network"].get("edges") or []
+        if any(not isinstance(edge, dict) or not set(_refs(edge)).issubset(run.evidence_refs) for edge in edges):
+            return None, run.receipt("blocked", "EVIDENCE_DENIED")
     return records, None
 
 
@@ -298,6 +302,16 @@ def _compile(scope, catalog, action, action_ref, variant, origin):
         if (not isinstance(data, dict) or data.get("type") not in _GEOM.get(props.get("kind"), ())
                 or not isinstance(data.get("coordinates"), (list, tuple)) or not data["coordinates"]):
             return stop("insufficient_data", "INVALID_FEATURE_GEOMETRY")
+    if p.get("kind") == "building":
+        protection = (scope.get("evidence") or {}).get(ref, {}).get("protection_status", {})
+        if protection.get("protected") or protection.get("status") == "protected":
+            return stop("blocked", "LOCKED_OR_PROTECTED")
+        if op not in _NOTES and (
+                protection.get("verified") is not True or protection.get("authorized") is not True
+                or protection.get("expired") or protection.get("stale")
+                or not set(_refs(protection)).intersection(_refs(p))
+                or not (p.get("protected") is False or p.get("protection_status") == "clear")):
+            return stop("insufficient_data", "PROTECTION_UNVERIFIED")
     if op == "connect":
         if any(catalog[r]["properties"].get("kind") != "gate" for r in refs[1:]) or refs[1] == refs[2]:
             return stop("blocked", "INVALID_GATE_PAIR")
@@ -334,11 +348,8 @@ def _compile(scope, catalog, action, action_ref, variant, origin):
             for status, reason in checks.values():
                 if status == state:
                     return stop(status, reason)
-    if op not in _NOTES:
-        if p.get("kind") == "building" and not (p.get("protected") is False or p.get("protection_status") == "clear"):
-            return stop("insufficient_data", "PROTECTION_UNVERIFIED")
-        if p.get("verified") is not True or not _refs(p):
-            return stop("insufficient_data", "ANCHOR_UNVERIFIED")
+    if op not in _NOTES and (p.get("verified") is not True or not _refs(p)):
+        return stop("insufficient_data", "ANCHOR_UNVERIFIED")
     row["requires_feature_refs"] = list(p.get("requires_feature_refs", ()))
     return row, geom, footprint
 
@@ -379,6 +390,11 @@ def _walking(scope, catalog, compiled):
     # Existing edge admission cannot override a gate closure. Work on a copy:
     # replaying the other variant must not inherit even a temporary closure.
     network = deepcopy(network)
+    # The field survey may omit buildings present in the authoritative project.
+    # Apply them to both routes here, not as self-blockers on building repairs.
+    network["barriers"] = list(network.get("barriers") or []) + [
+        f.get("geometry") for f in catalog.values() if f["properties"].get("kind") in {"building", "barrier", "restriction"}
+    ]
     gates = {k: _access_status(scope, k, f["properties"])[0] for k, f in catalog.items()
              if f["properties"].get("kind") == "gate"}
     for edge in network["edges"]:
@@ -489,8 +505,9 @@ def _origin(origin):
     return origin
 
 
-def _evidence(rows):
-    return sorted({e for row in rows for e in row["evidence_refs"]})
+def _evidence(rows, results):
+    return sorted({e for row in rows for e in row["evidence_refs"]}
+                  | {e for result in results for e in result["metrics"]["walk_evidence_refs"]})
 
 
 def preview_variants(run, scope, proposal, *, origin="human"):
@@ -514,7 +531,7 @@ def preview_variants(run, scope, proposal, *, origin="human"):
     status, code = _rollup(rows)
     proposal_digest = digest([run.snapshot_ref, scope, accepted, origin])
     return run.receipt(
-        status, code, artifact_ref="preview_" + proposal_digest[:20], evidence_refs=_evidence(rows),
+        status, code, artifact_ref="preview_" + proposal_digest[:20], evidence_refs=_evidence(rows, variants),
         scope_digest=digest(scope), variants=variants, action_receipts=rows,
         features=_fc([f for v in variants for f in v["features"]["features"]]),
         action_refs=[r["id"] for r in rows], metrics={v["variant"]: v["metrics"] for v in variants},
@@ -544,7 +561,7 @@ def validate_composite(run, scope, selected_action_refs, *, preview):
     actions = [{"action_ref": key, "origin": origin, **action} for key, action, origin in spec]
     rec = run.issue_composite(
         actions, status=result["status"], reason_code=result["reason_code"],
-        evidence_refs=_evidence(result["action_receipts"]),
+        evidence_refs=_evidence(result["action_receipts"], [result]),
         artifact_ref="composite_" + digest([run.snapshot_ref, actions])[:20],
     )
     if not run.can_preview:
