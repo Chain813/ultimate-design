@@ -154,11 +154,8 @@ function saveDesktopPreferences(patch) {
 
 let desktopPrefs = loadDesktopPreferences();
 
-// Enable hardware-accelerated WebGL2 / ANGLE / zero-copy GPU rasterization
+// Enable WebGL without overriding Chromium's driver compatibility checks or rasterization defaults.
 app.commandLine.appendSwitch("enable-webgl");
-app.commandLine.appendSwitch("ignore-gpu-blocklist");
-app.commandLine.appendSwitch("enable-gpu-rasterization");
-app.commandLine.appendSwitch("enable-zero-copy");
 
 // Optional: Unlock VSync frame-rate ceiling for uncapped GPU benchmarking / max responsiveness
 if (desktopPrefs.unlockFps) {
