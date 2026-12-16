@@ -706,11 +706,33 @@ def retrieve_rag_context(query: str, top_k: int = 3) -> list:
     if not rrf_map:
         return []
 
-    # 4. Cross-Scoring Semantic Reranker
+    # 4. Cross-Scoring Semantic Reranker + Optional Gemini Decision 2 Reranker
     top_candidates = sorted(rrf_map.keys(), key=lambda x: rrf_map[x], reverse=True)[: max(top_k * 3, 10)]
-    reranked_pairs = _semantic_rerank(query, top_candidates, rrf_map, filtered_db)[:top_k]
+    baseline_pairs = _semantic_rerank(query, top_candidates, rrf_map, filtered_db)
+
+    verdicts_by_cid: Dict[str, Dict[str, Any]] = {}
+    try:
+        from src.engines import decision_rag_reranker
+
+        if decision_rag_reranker.get_rag_decision_mode() != "off":
+            reranked_all, verdicts_by_cid = decision_rag_reranker.rerank_candidates_with_decision2(
+                query=query,
+                baseline_pairs=baseline_pairs,
+                filtered_db=filtered_db,
+                scope_meta_map=scope_meta_map,
+                active_city=active_city,
+                active_name=active_name,
+                text_cleaner=clean_pdf_noise,
+            )
+            reranked_pairs = reranked_all[:top_k]
+        else:
+            reranked_pairs = baseline_pairs[:top_k]
+    except Exception as exc:
+        logger.warning("Decision 2 RAG integration fallback: %s", exc)
+        reranked_pairs = baseline_pairs[:top_k]
 
     best_chunks: List[Tuple[float, str, str]] = []
+    verdicts_by_source: Dict[str, Dict[str, Any]] = {}
     for cid, final_score in reranked_pairs:
         p_info = filtered_db.get(cid, {})
         raw_content = p_info.get("content", "") or ""
@@ -726,10 +748,29 @@ def retrieve_rag_context(query: str, top_k: int = 3) -> list:
             if not source.startswith("异地参考先例:"):
                 source = f"异地参考先例:{source}"
 
+        if cid in verdicts_by_cid:
+            verdicts_by_source[source] = verdicts_by_cid[cid]
         best_chunks.append((round(final_score, 6), content, source))
+
+    try:
+        from src.engines import decision_rag_reranker
+
+        decision_rag_reranker.store_verdicts(query, top_k, verdicts_by_source)
+    except Exception:
+        pass
 
     # 5. U-Shaped Attention Packing (when top_k >= 3)
     if top_k >= 3 and len(best_chunks) >= 3:
         best_chunks = _u_shaped_packing(best_chunks)
 
     return best_chunks[:top_k]
+
+
+def get_decision_verdicts_for_query(query: str, top_k: int = 3) -> Dict[str, Dict[str, Any]]:
+    """Return latest Decision 2 verdicts keyed by chunk source for a prior query."""
+    try:
+        from src.engines import decision_rag_reranker
+
+        return decision_rag_reranker.lookup_stored_verdicts(query, top_k=top_k)
+    except Exception:
+        return {}

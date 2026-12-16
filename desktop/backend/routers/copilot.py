@@ -102,10 +102,12 @@ def stream_copilot_chat(payload: dict[str, Any] = Body(default_factory=dict)):
     active_stage_str = str(active_stage).strip() if active_stage is not None else None
 
     # 1. Hybrid RAG legal retrieval
+    verdict_map: dict[str, dict[str, Any]] = {}
     try:
-        from src.engines.rag_engine import retrieve_rag_context
+        from src.engines.rag_engine import get_decision_verdicts_for_query, retrieve_rag_context
 
         rag_hits = retrieve_rag_context(user_msg, top_k=4) or []
+        verdict_map = get_decision_verdicts_for_query(user_msg, top_k=4) or {}
     except Exception as exc:
         logger.warning("Copilot RAG retrieval warning: %s", exc)
         rag_hits = []
@@ -113,11 +115,15 @@ def stream_copilot_chat(payload: dict[str, Any] = Body(default_factory=dict)):
     citations: list[dict[str, Any]] = []
     rag_context_lines: list[str] = []
     for score, content, source in rag_hits:
-        citations.append({
+        cit_entry: dict[str, Any] = {
             "score": float(score),
             "content": str(content),
             "source": str(source),
-        })
+        }
+        verdict = verdict_map.get(str(source))
+        if verdict:
+            cit_entry["decision_verdict"] = verdict
+        citations.append(cit_entry)
         rag_context_lines.append(f"[法规来源: {source}]\n{content}")
 
     rag_context_str = "\n\n".join(rag_context_lines) if rag_context_lines else "未命中特定条文，适用国家通用城市更新技术标准。"
