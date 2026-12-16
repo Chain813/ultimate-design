@@ -198,6 +198,8 @@ def create_app() -> FastAPI:
     # Note: `system.router` keeps `/api/v1/system/health` public for startup health polling
     # and enforces `verify_session_token` on its other endpoints.
     application.include_router(system.router)
+    from desktop.backend.routers.harness_r0 import router as harness_r0_router
+    application.include_router(harness_r0_router)
     application.include_router(project_layers.router)
     application.include_router(project_materials.router)
     application.include_router(project_overlays.router)
