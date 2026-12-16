@@ -1,6 +1,7 @@
 """Offline route wiring checks against real S1/S2, local GIS and export engines."""
 from io import BytesIO
 import json
+from secrets import token_urlsafe
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -21,10 +22,12 @@ def harness(monkeypatch):
         return None,state["project"],None
 
     monkeypatch.setattr(routes,"active_project",active)
-    monkeypatch.setenv("UD_SESSION_TOKEN","test-harness-no-real-key")
+    # Generate a disposable test-only credential; never read live settings.
+    session_marker = token_urlsafe(18)
+    monkeypatch.setenv("UD_SESSION_TOKEN", session_marker)
     app=FastAPI()
     app.include_router(routes.router)
-    with TestClient(app,headers={"X-UD-Token":"test-harness-no-real-key"}) as client:
+    with TestClient(app,headers={"X-UD-Token": session_marker}) as client:
         yield client,state
 
 
@@ -85,7 +88,7 @@ def test_fixture_diagnostic_and_current_project_guard(harness):
 
 
 def test_session_token_cannot_be_omitted(monkeypatch):
-    monkeypatch.setenv("UD_SESSION_TOKEN","guard-harness")
+    monkeypatch.setenv("UD_SESSION_TOKEN", token_urlsafe(18))
     app=FastAPI()
     app.include_router(routes.router)
     with TestClient(app) as client:
