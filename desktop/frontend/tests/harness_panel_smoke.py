@@ -39,7 +39,7 @@ def bundle():
 
 def test():
     html = bundle()
-    errors, requests, harness = [], [], {}
+    errors, requests, harness, archive = [], [], {}, {}
     ref = 'object_1'
     point = dict(type='Point', coordinates=[102.2, 30])
     obj = dict(feature_ref=ref, kind='gate', geometry=point, verified=True, evidence_refs=['ev1'])
@@ -65,7 +65,7 @@ def test():
         if key=='skills':
             return send(dict(configured_model_available=True,requires_remote_consent=True))
         if key=='runs/saved':
-            return send(dict(items=[harness] if harness.get('saved') else []))
+            return send(dict(items=[archive] if archive else []))
         if key=='runs':
             harness.clear()
             harness.update(**current,mode=body['mode'],skill_id=body['skill_id'],
@@ -90,10 +90,16 @@ def test():
             harness['composite']=result
             return send(result)
         if key=='runs/r1/save':
-            harness.update(saved=True,saved_artifact='c',archive_only=True)
+            harness.update(saved=True)
+            if harness['mode']!='fixture':
+                archive.update(harness)
+                archive.update(archive_only=True,saved_artifact=harness['composite'],feature_catalog=[],preview=None,
+                               compare_alternatives=harness['preview']['variants'])
             return send(dict(status='ok',saved=True,artifact_ref='c'))
         if key=='runs/r1':
-            return send(harness)
+            return send(archive)
+        if key=='runs/r1/exports/png?artifact_ref=c':
+            return route.fulfill(status=200,content_type='image/png',body=b'png-test')
         if key=='runs/r1/cancel':
             return send(dict(status='ok'))
         errors.append(key)
@@ -116,6 +122,10 @@ def test():
             }''')
         mode=page.get_by_label('数据与方法',exact=True)
         confirm=button("确认任务书，查看对象")
+        page.get_by_label("本次目标").fill("确认不丢草稿")
+        button("收起推演").click()
+        button("展开推演").click()
+        assert page.get_by_label("本次目标").input_value()=="确认不丢草稿"
         check_layout()
         mode.select_option("fixture")
         confirm.click()
@@ -136,7 +146,7 @@ def test():
         assert not button("确认并另存 C 案").count()
         button("撤销").click()
         button("生成 C 案并重算",False).click()
-        save=button('确认并另存 C 案')
+        save=button('确认教学演练并解锁导出')
         assert save.is_disabled()
         page.get_by_label("我已核对 C 案动作",exact=False).check()
         check_layout()
@@ -150,11 +160,7 @@ def test():
         assert requests[-1]==('runs/r1/save',dict(artifact_ref='c',action_set_sha256='e'*64,human_confirmed=True))
         assert page.evaluate("moves")==1
         button("返回任务列表").click()
-        page.get_by_text('已另存 · 1 份').click()
-        button("拆改留比选 · 教学示例",False).click()
-        button("GPKG + 清单").wait_for()
         assert page.evaluate('restored')==1
-        button("返回任务列表").click()
         button("街段筛查").click()
         confirm.click()
         button("生成待踏勘图层").click()
@@ -172,8 +178,19 @@ def test():
         assert requests[-1][1]['proposal']['variants'][0]['actions']==[
             dict(op="open_existing_gate",feature_ref=ref,evidence_refs=['ev1'])]
         assert 'geometry' not in json.dumps(requests[-1][1])
-        button("撤回本次预演").click()
-        button("确认撤回").click()
+        page.get_by_label('选入 C 案 A1').check()
+        button("生成 C 案并重算",False).click()
+        page.get_by_label("我已核对 C 案动作",exact=False).check()
+        button("确认并另存 C 案").click()
+        button("GPKG + 清单").wait_for()
+        button("返回任务列表").click()
+        page.get_by_text('已另存 · 1 份').click()
+        button("拆改留比选 · 本地手工",False).click()
+        page.get_by_text("只读归档",exact=False).wait_for()
+        button("PNG").click()
+        page.wait_for_timeout(100)
+        assert requests[-1][0]=='runs/r1/exports/png?artifact_ref=c'
+        button("返回任务列表").click()
         mode.select_option('configured_model')
         assert confirm.is_disabled()
         page.get_by_label('我确认项目资料可公开',exact=False).check()

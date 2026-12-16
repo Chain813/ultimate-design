@@ -32,7 +32,7 @@ export const reasons:Record<string,string> = {
   DUPLICATE_ACTION:"重复动作", KEEP_REMOVE_CONFLICT:"保留和拆除讨论冲突", PATH_COURTYARD_CONFLICT:"通道和院落冲突，请取消其中一项",
   DEPENDENCY_MISSING:"缺少前置动作", PREVIEW_STALE:"原方案已过期", UNKNOWN_OR_DUPLICATE_ACTION:"动作已变动或重复",
   DISCUSSION_ONLY:"只供讨论", VERIFY_ON_SITE:"需现场确认", NO_MATCHED_SAMPLES:"没有匹配的样本", MISSING_R800:"缺 R800 指标",
-  PRIORITY_CHECK:"优先踏勘",
+  PRIORITY_CHECK:"优先踏勘", ACCESS_TIME_UNVERIFIED:"开放时段待核实", EVIDENCE_MISSING:"缺少有效证据",
 };
 export function StatusLine({status,reason}:{status:Status; reason?:string}) {
   const cls = status==="ok" ? "text-emerald-800" : status==="insufficient_data" ? "text-amber-800" : "text-rose-700";
@@ -81,7 +81,7 @@ export function AddAction({item,run,add}:{item:ObjectRef;run:Run;add:(i:number,a
   const [width,setWidth]=useState("2.5");
   const gates=run.feature_catalog.filter(i=>i.kind==="gate");
   const connect=op==="connect";
-  const invalid=connect && (!start || !end || start===end || !Number.isFinite(+width) || +width<=0);
+  const invalid=connect && (!start || !end || start===end || !Number.isFinite(+width) || +width<=0 || +width>100);
   return <>
     <select className={input} aria-label="拟议动作" value={op} onChange={e=>setOp(e.currentTarget.value as Op)}>
       {ops.map(v=><option key={v} value={v}>{opLabel(v)}</option>)}
@@ -95,7 +95,7 @@ export function AddAction({item,run,add}:{item:ObjectRef;run:Run;add:(i:number,a
         {gates.map(g=><option key={g.feature_ref} value={g.feature_ref}>{description(g)}</option>)}
       </select>)}
       <label className={row}>通道宽度（米）
-        <input type="number" min={0.1} step={0.1} className={input+" flex-1"} value={width} onChange={e=>setWidth(e.currentTarget.value)}/>
+        <input type="number" min={0.1} max={100} step={0.1} className={input+" flex-1"} value={width} onChange={e=>setWidth(e.currentTarget.value)}/>
       </label>
     </>}
     <div className={row}>

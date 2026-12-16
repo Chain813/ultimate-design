@@ -69,7 +69,7 @@ export function TaskBrief({project,available,remote,history,submit,reopen}:{
     </dl>
     {manual && <details className={section}>
       <summary className="cursor-pointer font-medium">已有现场调查？附加工作锚点（选填）</summary>
-      <p className={hint}>选择 UTF-8 JSON（≤512 KiB），须含来源 source_ref、核实声明 human_verified、入口点和院落或走廊 features。步行指标另需 walk_network 与 walk_request。</p>
+      <p className={hint}>选择 UTF-8 JSON（≤512 KiB），须含来源 source_ref、核实声明 human_verified、入口点及院落或走廊面 features、步行网络 walk_network 与起终点时段 walk_request。</p>
       <input type="file" className="block w-full py-2" aria-label="现场资料" accept=".json,application/json"
         onChange={e=>{setFile(e.currentTarget.files?.[0]);setVerified(false);setConsent(false);}}/>
       {file && <label className="flex items-start gap-2"><input type="checkbox" checked={verified} onChange={e=>setVerified(e.currentTarget.checked)}/>我已确认来源与现场调查相符</label>}

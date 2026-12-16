@@ -3,7 +3,7 @@ import type { Map as MapLibre } from "maplibre-gl";
 import { ChevronDown, ChevronUp, Redo2, Undo2, X } from "lucide-react";
 import type { MapViewportPadding } from "../../components/SpatialMap3D";
 import {
-  emptyHistory, evidenceRequest, getView, invalidate, manualProposal, modeTitles, opLabel, requireMatch,
+  emptyHistory, evidenceRequest, getView, initialView, invalidate, manualProposal, modeTitles, opLabel, requireMatch,
   sameTask, saveRequest, skillTitles, transition,
   type Draft, type Edit, type ObjectRef, type Project, type Receipt, type Run, type Summary, type View,
 } from "./contract";
@@ -99,14 +99,14 @@ export function HarnessPanel({project,map,padding,onOverlay,close}:Props) {
       if (ctrl.signal.aborted) return;
       setConfirmed(false);
       const text=e instanceof Error ? e.message : "操作未完成，请重试。";
-      if (/stale|过期|失效|版本已|已变动/i.test(text) && run) setRun({...run,status:"stale",composite:undefined});
+      if (/stale|过期|失效|版本已|已变动|已变更|发生变化|已切换|已更新/i.test(text) && run) setRun({...run,status:"stale",composite:undefined});
       setError(text.slice(0,220));
     }).finally(()=>{if (ctrl===flight.current) {flight.current=null;setBusy("");}});
   }
   const open=(next:Run)=>{
-    requireMatch(project,next);
+    next=requireMatch(project,next);
     setRun(next);setPicked("");setEvidence(undefined);setEdits(emptyHistory);setConfirmed(false);
-    setView(next.composite?"C":next.preview ? next.skill_id==="street_diagnosis" ? "diagnostic" : "A" : "base");
+    setView(initialView(next));
     scroll.current?.scrollTo({top:0});
   };
   const end=()=>{
@@ -144,7 +144,7 @@ export function HarnessPanel({project,map,padding,onOverlay,close}:Props) {
   const left=(padding?.left??0)+10, top=(padding?.top??50)+10;
   const right=(padding?.right??0)+10, bottom=(padding?.bottom??64)+10;
   const waiting=!!busy;
-  const savedRef=run?.saved_artifact || result?.artifact_ref;
+  const savedRef=run?.saved_artifact?.artifact_ref || result?.artifact_ref;
   const survey=current?.survey_items ?? [];
   const actions=current?.action_receipts ?? [];
   return <aside ref={panel} id="ud-harness" aria-label="方案推演" aria-busy={waiting}
@@ -158,7 +158,7 @@ export function HarnessPanel({project,map,padding,onOverlay,close}:Props) {
         onClick={()=>setFold(!fold)}>{fold?<ChevronDown size={14}/>:<ChevronUp size={14}/>}</button>
       <button type="button" className={button} aria-label="关闭推演" onClick={close}><X size={14}/></button>
     </header>
-    {!fold && <>
+    <div style={{display:fold?"none":"contents"}}>
       {run && !stale && <div className="px-3 pb-2">
         <Options<View> label="同视角对照" value={view} change={v=>{setView(v);setConfirmed(false);scroll.current?.scrollTo({top:0});}}
           items={diagnosis ? [["base","现状"],["diagnostic","问题街段",!run.preview]] :
@@ -175,11 +175,11 @@ export function HarnessPanel({project,map,padding,onOverlay,close}:Props) {
           stale ? <p role="alert">任务已过期，请返回重新确认范围与目标。</p> : <>
           {fixture && <p className="rounded-xl bg-amber-50 p-2 text-amber-900">教学数据不代表当前工程。点击「定位范围」查看示例，退出后恢复视角。</p>}
           <p className={hint}>红线内仅可选择已登记对象。全部修改只作预演，不写入现状或正式台账。</p>
-          <Inspector run={run} selected={picked} pick={pick} locate={locate} read={read}
+          {run.archive_only && !run.feature_catalog.length ? <p className={hint}>只读归档 · 仅展示已保存的结果图层，未载入旧现状。</p> : <Inspector run={run} selected={picked} pick={pick} locate={locate} read={read}
             evidence={evidence && evidence.ref===picked ? <EvidenceCard item={evidence.item}/> : undefined}>
             {source && manual && !locked && <AddAction key={picked} item={source} run={run}
               add={(i,a)=>draft(i,[...drafts[i],a])}/>}
-          </Inspector>
+          </Inspector>}
           {manual && !locked && <details open={!run.preview} className={section}>
             <summary className="cursor-pointer font-semibold">手工动作 · A {drafts[0].length} / B {drafts[1].length}</summary>
             <p className={hint}>选择对象和动作，分别加入 A（保留优先）、B（改造强化），各至少一项。</p>
@@ -226,12 +226,12 @@ export function HarnessPanel({project,map,padding,onOverlay,close}:Props) {
               <button type="button" className={primary} disabled={!confirmed} onClick={()=>execute("另存中",signal=>post(run,"save",save,signal),r=>{
                 if (r.status!=="ok" || !r.saved || !sameTask(run,r) || (r.artifact_ref && r.artifact_ref!==save.artifact_ref))
                   throw Error(r.reason_code || "未确认保存成功，请核对回执。");
-                setRun({...run,saved:true,saved_artifact:save.artifact_ref});setConfirmed(false);
-              })}>{diagnosis?"另存筛查结果":"确认并另存 C 案"}</button>
+                setRun({...run,saved:true,saved_artifact:r});setConfirmed(false);
+              })}>{fixture?"确认教学演练并解锁导出":diagnosis?"另存筛查结果":"确认并另存 C 案"}</button>
             </> : <p role="status">暂不能另存。请核对校核提示、补充证据或调整动作。</p>}
           </div>}
           {locked && savedRef && <div className={section}>
-            <p className="font-semibold text-emerald-800">已另存 · {diagnosis?"街段只读结果":"独立提案，未改现状"}</p>
+            <p className="font-semibold text-emerald-800">{fixture ? "仅本次教学演练可导出，退出后不归档" : diagnosis?"已另存 · 街段只读结果":"已另存 · 独立提案，未改现状"}</p>
             <div className={row}>{(["gpkg","png","geojson"] as const).map(format=><button type="button" key={format} className={button}
               onClick={()=>execute("导出中",signal=>download(run,savedRef,format,signal),()=>{})}>
               {format==="gpkg"?"GPKG + 清单":format==="png"?"PNG":"GeoJSON"}</button>)}</div>
@@ -251,6 +251,6 @@ export function HarnessPanel({project,map,padding,onOverlay,close}:Props) {
           <button type="button" className={button+" w-full"} disabled={waiting}
             onClick={()=>locked || stale ? end() : setConfirmLeave(true)}>{locked || stale ? "返回任务列表" : "撤回本次预演"}</button>}
       </footer>}
-    </>}
+    </div>
   </aside>;
 }

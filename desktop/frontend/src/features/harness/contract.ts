@@ -52,7 +52,8 @@ export interface Receipt {
 export type Summary = {run_ref: string; mode: Mode; skill_id: Skill; artifact_ref?: string};
 export interface Run extends Summary {
   archive_only?: boolean;
-  saved_artifact?: string;
+  saved_artifact?: Receipt;
+  compare_alternatives?: Receipt[];
   project_id?: string;
   project_version?: number;
   scope_ref: string;
@@ -77,7 +78,7 @@ export const operations = {
 };
 export type Op = keyof typeof operations;
 export const objectNames: Record<string,string> = {
-  building:"建筑", plot:"地块", road:"街段", gate:"入口", courtyard:"院落", corridor:"通道", survey_point:"测点",
+  building:"建筑", plot:"地块", road:"街段", gate:"入口", courtyard:"院落", corridor:"通道", survey_point:"测点", gvi:"绿视率测点",
 };
 export const briefGoals: Record<Skill,string> = {
   renewal_variants: "固定红线、保留主体与道路，比较现状通路复用和入口院落改造。",
@@ -110,7 +111,21 @@ export function requireMatch(project: Project, run: Run) {
   }
   if (!run.run_ref || !run.scope_ref || !run.snapshot_ref || !Array.isArray(run.feature_catalog))
     throw Error("任务尚未建立，请核查当前项目的红线和数据。");
+  // Disk archives keep a receipt object, not its identifier. The backend intentionally omits
+  // the live catalog and preview, but records full comparison branches for a read-only replay.
+  if (run.archive_only && run.saved && run.saved_artifact) {
+    const receipt=run.saved_artifact;
+    if (!receipt.artifact_ref || !sameTask(run,receipt)) throw Error("无法核对归档回执。");
+    return run.skill_id==="street_diagnosis"
+      ? {...run,preview:receipt,composite:undefined}
+      : {...run,composite:receipt,preview:run.preview ?? (run.compare_alternatives?.length ?
+        {status:"ok" as const,variants:run.compare_alternatives} : undefined)};
+  }
   return run;
+}
+export function initialView(run:Run):View {
+  if (run.skill_id==="street_diagnosis") return run.preview ? "diagnostic" : "base";
+  return run.composite ? "C" : run.preview ? "A" : "base";
 }
 export function sameTask(run: Run, receipt: Receipt) {
   return (!receipt.snapshot_ref || receipt.snapshot_ref === run.snapshot_ref)
@@ -128,7 +143,7 @@ export function evidenceRequest(run: Run, object: ObjectRef) {
   const diagnostic = run.skill_id === "street_diagnosis";
   const types: Record<string,string> = {
     gate:"gate_access", courtyard:"courtyard_access", corridor:"corridor_permission",
-    building:"building_condition", road:diagnostic ? "sample_coverage" : "walk_access",
+    building:"protection_status", road:diagnostic ? "syntax_coverage" : "walk_access", gvi:"gvi_coverage",
   };
   if (!types[object.kind]) return;
   return {
@@ -152,6 +167,7 @@ export function allowedOps(item: ObjectRef): Op[] {
 export function manualProposal(run: Run, drafts: Draft[][]) {
   const catalog = new Map(run.feature_catalog.map(f=>[f.feature_ref,f]));
   if (drafts.length !== 2 || drafts.some(v=>!v.length)) throw Error("A、B 各需要至少一项动作。");
+  if (drafts.some(v=>v.length>32)) throw Error("每个方案最多 32 项动作。");
   const variants = drafts.map((actions,index) => ({
     label: index === 0 ? "保留优先" : "改造强化",
     actions: actions.map(({op,feature_ref,start_ref,end_ref,width_m})=>{
@@ -159,7 +175,7 @@ export function manualProposal(run: Run, drafts: Draft[][]) {
       if (!item || !allowedOps(item).includes(op)) throw Error("动作对象已失效，请重新选择。");
       if (op === "connect") {
         if (catalog.get(start_ref ?? "")?.kind !== "gate" || catalog.get(end_ref ?? "")?.kind !== "gate"
-            || start_ref === end_ref || !width_m || !Number.isFinite(width_m) || width_m <= 0)
+            || start_ref === end_ref || !width_m || !Number.isFinite(width_m) || width_m <= 0 || width_m>100)
           throw Error("连接需要两个不同的入口和有效宽度。");
         return {op,corridor_ref:feature_ref,start_ref,end_ref,width_m};
       }
@@ -185,7 +201,8 @@ export const metricNames: [string,string,string][] = [
   ["walk_delta_m","步行距离变化"," m"], ["conditional_distance_m","假设可通行时"," m"],
   ["conditional_delta_m","条件距离变化"," m"], ["public_space_m2","意向公共空间"," m²"],
   ["footprint_delta_m2","基底变化（应为 0）"," m²"], ["survey_count","待核查"," 项"],
-  ["road_count","纳入街段"," 段"], ["matched_count","有效匹配"," 段"],
+  ["road_count","纳入街段"," 段"], ["measured_road_count","可评估街段"," 段"],
+  ["sample_count","全部样点"," 个"], ["matched_count","有效匹配"," 个"],
   ["unknown_count","缺测"," 段"], ["issue_count","建议踏勘"," 段"],
 ];
 export function rowsFor(receipt?: Receipt) {
@@ -222,7 +239,9 @@ export function siteAttachment(text:string) {
   try { data=JSON.parse(text); } catch {throw Error("请导入 UTF-8 编码的 JSON。");}
   if (!data || data.human_verified!==true || typeof data.source_ref!=="string" || !data.source_ref.trim()
       || data.source_ref.length>160 || data.features?.type!=="FeatureCollection" || !Array.isArray(data.features.features)
+      || !Array.isArray(data.walk_network?.nodes) || !Array.isArray(data.walk_network?.edges)
+      || !data.walk_request?.start_ref || !data.walk_request?.end_ref || !data.walk_request?.time
       || Object.keys(data).some(k=>!["source_ref","human_verified","features","walk_network","walk_request"].includes(k)))
-    throw Error("请检查来源、现场核实声明与 GeoJSON 对象集。");
+    throw Error("请检查来源、现场核实声明、GeoJSON 对象集、步行网络与起终点时段。");
   return data;
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  allowedOps, blank, emptyHistory, evidenceRequest, getView, invalidate, makeStart, manualProposal, numberText,
+  allowedOps, blank, emptyHistory, evidenceRequest, getView, initialView, invalidate, makeStart, manualProposal, numberText,
   requireMatch, rowsFor, sameTask, saveRequest, siteAttachment, transition, type Edit, type Receipt, type Run,
 } from "../src/features/harness/contract.ts";
 import { color, featureKey, geometryBox, locateOverlay, overlayFeatures } from "../src/features/harness/overlay.ts";
@@ -85,6 +85,20 @@ test("No adoption from a preview, another run, a stale receipt, or even a previo
   assert.equal(invalidate(run,edit,newDraft).preview,undefined);
 });
 
+test("Disk archives restore their bound receipt and diagnostic view without reusing live state",()=>{
+  const archive={...run,feature_catalog:[],preview:undefined,saved:true,archive_only:true,
+    saved_artifact:c,compare_alternatives:[a,b]};
+  const restored=requireMatch(project,archive);
+  assert.equal(initialView(restored),"C");
+  assert.equal(getView(restored,"A"),a);
+  assert.equal(restored.saved_artifact?.artifact_ref,"combined");
+  const street=requireMatch(project,{...archive,skill_id:"street_diagnosis"});
+  assert.equal(initialView(street),"diagnostic");
+  assert.equal(street.preview,c);
+  assert.equal(initialView({...street,composite:c}),"diagnostic");
+  assert.throws(()=>requireMatch(project,{...archive,saved_artifact:{...c,run_ref:"other"}}));
+});
+
 test("Street checks never require artificial branch refs, but cannot use an unknown or stale result",()=>{
   const street:Run={...run,skill_id:"street_diagnosis",preview:c,composite:undefined};
   assert.equal(getView(street,"diagnostic"),c);
@@ -122,7 +136,9 @@ test("Missing and conditional values are never substituted with each other or ze
 });
 
 test("Reject accidental upload of unrelated files and oversized field attachments",()=>{
-  const payload={source_ref:"survey",human_verified:true,features:{type:"FeatureCollection",features:[]}};
+  const payload={source_ref:"survey",human_verified:true,features:{type:"FeatureCollection",features:[]},
+    walk_network:{nodes:[],edges:[]},walk_request:{start_ref:"x",end_ref:"y",time:"09:00"}};
+  assert.throws(()=>siteAttachment(JSON.stringify({...payload,walk_network:null})));
   assert.deepEqual(siteAttachment(JSON.stringify(payload)),payload);
   assert.throws(()=>siteAttachment(JSON.stringify({...payload,human_verified:false})));
   assert.throws(()=>siteAttachment(JSON.stringify({...payload,extra:"unknown"})));
