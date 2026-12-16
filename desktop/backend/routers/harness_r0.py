@@ -171,6 +171,7 @@ def _record(sess, receipt):
         saved = {**_view(sess), "saved":True, "archive_only":True,
                  "saved_artifact":receipt, "feature_catalog":[],
                  "preview":None, "project_version":sess.request.project_version,
+                 "audit":sess.run.audit, "provider_usage":(sess.preview or {}).get("provider_usage",[]),
                  "boundary_revision":sess.request.boundary_revision,
                  "compare_alternatives": (sess.preview or {}).get("variants",[]),
                  "input_digest":sess.versions["input_digest"]}
@@ -397,7 +398,10 @@ def _model_preview(sess):
     receipt = out.get("preview") or out.get("receipt")
     if not isinstance(receipt,dict):
         return sess.run.receipt("blocked","PROVIDER_OUTPUT_INVALID")
-    result = {**receipt,"provider_mode":out.get("mode"),"request_count":out.get("request_count",0)}
+    result = {**receipt,"provider_mode":out.get("mode"),"request_count":out.get("request_count",0),
+              "provider_reason_code":out.get("reason_code"),
+              "provider_usage":[{"attempt":e["attempt"],"usage":e.get("usage"),
+                                 "charged_yuan":e.get("charged_yuan")} for e in out.get("history",())]}
     sess.preview,sess.composite = result,None
     return result
 
