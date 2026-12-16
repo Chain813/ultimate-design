@@ -391,7 +391,7 @@ def _model_preview(sess):
                             brief_goal=sess.request.brief.goal if provider.mode == "configured_local" else None)
     out = run_assistant(sess.run,context,provider,
                         preview=lambda prop:s1.preview_variants(sess.run,sess.scope,prop,origin="ai"),
-                        check_cancelled=lambda: sess.run.cancelled)
+                        check_cancelled=lambda:_fresh(sess))
     _fresh(sess)
     sess.provider_mode = out.get("mode")
     receipt = out.get("preview") or out.get("receipt")

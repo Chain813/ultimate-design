@@ -7,7 +7,8 @@ import json
 from pathlib import Path
 
 from fastapi import HTTPException
-from shapely import force_2d, from_geojson, mapping, shape, union_all
+from shapely import force_2d, from_geojson, union_all
+from shapely.geometry import mapping, shape
 
 from desktop.backend.boundary_export import _decode, _snapshot
 from desktop.backend.project_layer_settings import LayerConflict, _active_dir, _checked_file
@@ -117,4 +118,4 @@ def load_scope(pid, revision, version, skill_id):
 def validate_scope(pid, revision, version, skill_id, expected_digest):
     scope, _ = load_scope(pid, revision, version, skill_id)
     if scope["data_digest"] != expected_digest:
-        raise HTTPException(409, "原始数据发生变化，比赛和旧回执不可采纳。")
+        raise HTTPException(409, "原始数据发生变化，旧比选结果和回执不可采纳。")

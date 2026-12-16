@@ -8,7 +8,8 @@ import re
 
 from fastapi import HTTPException
 from desktop.backend.harness_r0.spatial import is_open_at
-from shapely import force_2d, mapping, shape
+from shapely import force_2d
+from shapely.geometry import mapping, shape
 
 _REF = re.compile(r"^[A-Za-z0-9_-]{2,60}$")
 _KINDS = {"gate": {"Point"}, "courtyard": {"Polygon", "MultiPolygon"},
