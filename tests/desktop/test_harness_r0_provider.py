@@ -113,6 +113,20 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(result["request_count"], 2)
         self.assertEqual(result["reason_code"], "REPEATED_BLOCK")
 
+    def test_stop_when_one_failure_persists_even_if_another_is_added(self):
+        extra = {"id": "A1", "status": "blocked", "reason_code": "FLOOR", "feature_ref": "bldg_1"}
+        replies = iter([BLOCKED, {**BLOCKED, "action_receipts": [extra, BLOCKED["action_receipts"][1]]}])
+        result = run_assistant(*local_run(), OfflineProvider([AB, PATCH]), preview=lambda _: next(replies))
+        self.assertEqual(result["request_count"], 2)
+        self.assertEqual(result["reason_code"], "REPEATED_BLOCK")
+
+    def test_non_numeric_rationales_only(self):
+        bad = {**AB, "variants": [{"label": "A", "actions": [{**REPAIR, "rationale": "改善通行率90%"}]},
+                                AB["variants"][1]]}
+        result = run_assistant(*local_run(), OfflineProvider([bad]), preview=lambda _: self.fail())
+        self.assertEqual(result["reason_code"], "UNVERIFIED_EXPLANATION")
+        self.assertIsNone(result["proposal"])
+
     def test_missing_data_not_repaired(self):
         result = run_assistant(*local_run(), OfflineProvider([AB, PATCH]), preview=lambda _: {
             "status": "insufficient_data", "reason_code": "OPENING_HOURS_UNKNOWN"})
@@ -312,6 +326,41 @@ class RelayTests(unittest.TestCase):
             self.assertIsNone(result["history"][0]["usage"])
         self.assertEqual(self.conn.request.call_count, 4)
         self.response.read.assert_not_called()
+
+    def test_chat_chain_aliases_facts_and_only_discloses_the_rejected_op(self):
+        query = {**QUERY, "scope_ref": "s1", "feature_refs": ["f1"]}
+        self.answer["variants"][1]["actions"][0].update(rationale="not-in-patch", evidence_refs=["e2"])
+        edit = {"mode": "patch_actions", "scope_ref": "s1",
+                "replacements": [{"id": "B1", "action": {**NEEDS, "feature_ref": "f1"}}]}
+        self.response.getheader.side_effect = ["0.0035", None, "not-money"]
+        self.response.read.side_effect = [self.reply(value) for value in (query, self.answer, edit)]
+        previews = iter([BLOCKED, OK])
+        result = run_assistant(self.run_obj, self.context, self.make(), preview=lambda _: next(previews))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["proposal"]["variants"][1]["actions"], [NEEDS])
+        self.assertEqual([r["charged_yuan"] for r in result["history"]], ["0.0035", None, None])
+        self.assertTrue(all(r["elapsed_ms"] >= 0 for r in result["history"]))
+        calls = self.conn.request.call_args_list
+        self.assertEqual(len({c.args[3]["Idempotency-Key"] for c in calls}), 3)
+        prompt = json.loads(json.loads(calls[-1].args[2])["messages"][1]["content"])
+        self.assertEqual(prompt["evidence"]["facts"][0]["evidence_refs"], ["e2"])
+        self.assertEqual(prompt["blocked_actions"], [{"id": "B1", "feature_ref": "f1", "reason_code": "LOCKED",
+                                                      "action": {"op": "open_existing_gate", "feature_ref": "f1",
+                                                                 "evidence_refs": ["e2"]}}])
+        self.assertNotIn("not-in-patch", json.dumps(prompt))
+
+    def test_late_failure_after_cancellation_hides_last_preview(self):
+        def request(*_):
+            if self.conn.request.call_count == 2:
+                self.run_obj.cancel()
+                raise TimeoutError("network error")
+
+        self.conn.request.side_effect = request
+        result = run_assistant(self.run_obj, self.context, self.make(), preview=lambda _: BLOCKED)
+        self.assertEqual(result["reason_code"], "CANCELLED")
+        self.assertEqual(result["request_count"], 2)
+        self.assertIsNone(result["proposal"])
+        self.assertIsNone(result["preview"])
 
     def test_bound_session_cannot_move_to_another_account(self):
         relay = self.make()
