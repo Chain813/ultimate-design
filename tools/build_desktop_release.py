@@ -23,11 +23,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -348,6 +349,45 @@ def run_electron_builder(target: str) -> None:
     _run([str(eb_bin), *target_args], cwd=ELECTRON_DIR, env=env)
 
 
+def verify_packaged_electron_shell(asar_path: Path, electron_dir: Path = ELECTRON_DIR) -> None:
+    """Reject a distributable whose main/preload CJS module closure is incomplete."""
+    import re
+    import struct
+
+    if not asar_path.is_file():
+        raise RuntimeError(f"Missing Electron application archive: {asar_path}")
+    with asar_path.open("rb") as archive:
+        header = archive.read(16)
+        if len(header) != 16:
+            raise RuntimeError("Truncated Electron ASAR header")
+        size_pickle, header_size, payload_size, json_size = struct.unpack("<IIII", header)
+        if (size_pickle != 4 or payload_size + 4 != header_size
+                or not 0 < json_size <= 2 * 1024 * 1024 or json_size + 4 > payload_size):
+            raise RuntimeError("Unsafe or invalid Electron ASAR header")
+        entries = json.loads(archive.read(json_size).decode("utf-8")).get("files", {})
+    candidates = ["main.cjs", "preload.cjs"]
+    seen: set[str] = set()
+    while candidates:
+        name = candidates.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        child = entries
+        for i, part in enumerate(name.split("/")):
+            node = child.get(part)
+            if not node or (i + 1 == len(name.split("/")) and "size" not in node):
+                raise RuntimeError(f"Electron ASAR is missing required module: {name}")
+            child = node.get("files", {})
+        source = (electron_dir / name).read_text(encoding="utf-8")
+        base = PurePosixPath(name).parent
+        for spec in re.findall(r"""require\(\s*["'](\./[^"']+\.cjs)["']\s*\)""", source):
+            candidate = base / spec[2:]
+            if ".." in candidate.parts:
+                raise RuntimeError(f"Unexpected module path in preload/main: {candidate}")
+            candidates.append(candidate.as_posix())
+    print(f"[BUILD] Electron ASAR entrypoint/dependency closure verified ({len(seen)} modules)")
+
+
 def create_windows_shortcut(target_exe: Path, shortcut_path: Path, icon_path: Path) -> None:
     if os.name != "nt" or not target_exe.exists():
         return
@@ -412,6 +452,7 @@ def main() -> int:
 
     unpacked_exe = RELEASE_DIR / "win-unpacked" / "UltimateDESIGN.exe"
     if unpacked_exe.exists():
+        verify_packaged_electron_shell(unpacked_exe.parent / "resources" / "app.asar")
         create_windows_shortcut(unpacked_exe, REPO_ROOT / "UltimateDESIGN.lnk", ICON_ICO)
 
     print("\n" + "=" * 74)
