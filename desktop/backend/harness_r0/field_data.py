@@ -68,6 +68,7 @@ def with_field_data(scope, field_data):
                 "feature_ref":uid,"kind":kind,"verified":verified,
                 "locked":p.get("locked") is not False if not verified else p.get("locked") is True, "evidence_refs":[ref],
                 "field_assertion":"confirmed_by_user" if verified else "unverified",
+                "verification":"document_supported" if verified else "unverified",
                 "open_conditions":p.get("open_conditions") if verified and access!="unknown" else None,
                 "access":access,
                 }})
