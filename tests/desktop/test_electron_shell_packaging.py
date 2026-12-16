@@ -8,9 +8,18 @@ from tools.build_desktop_release import ELECTRON_DIR, verify_packaged_electron_s
 
 
 def _asar_index(path, filenames):
-    body = json.dumps({"files": {n: {"size": 1, "offset": "0"} for n in filenames}}).encode()
+    files = {}
+    chunks = []
+    off = 0
+    for name in filenames:
+        content = (ELECTRON_DIR / name).read_bytes()
+        files[name] = {"size": len(content), "offset": str(off)}
+        chunks.append(content)
+        off += len(content)
+    body = json.dumps({"files": files}).encode()
     payload = (len(body) + 4 + 3) & ~3
-    path.write_bytes(struct.pack("<IIII", 4, payload + 4, payload, len(body)) + body)
+    padding = bytes(payload - len(body) - 4)
+    path.write_bytes(struct.pack("<IIII", 4, payload + 4, payload, len(body)) + body + padding + b"".join(chunks))
 
 
 def test_shell_module_closure_requires_close_guard(tmp_path: Path):
@@ -21,6 +30,10 @@ def test_shell_module_closure_requires_close_guard(tmp_path: Path):
         verify_packaged_electron_shell(asar, ELECTRON_DIR)
     _asar_index(asar, modules | {"closeGuard.cjs"})
     verify_packaged_electron_shell(asar, ELECTRON_DIR)
+    raw = asar.read_bytes()
+    asar.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+    with pytest.raises(RuntimeError, match="not the built source"):
+        verify_packaged_electron_shell(asar, ELECTRON_DIR)
 
 
 def test_actual_builder_manifest_lists_close_guard():

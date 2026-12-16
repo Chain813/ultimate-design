@@ -373,12 +373,22 @@ def verify_packaged_electron_shell(asar_path: Path, electron_dir: Path = ELECTRO
             continue
         seen.add(name)
         child = entries
-        for i, part in enumerate(name.split("/")):
+        parts = name.split("/")
+        for i, part in enumerate(parts):
             node = child.get(part)
-            if not node or (i + 1 == len(name.split("/")) and "size" not in node):
+            if not node or (i + 1 == len(parts) and "size" not in node):
                 raise RuntimeError(f"Electron ASAR is missing required module: {name}")
             child = node.get("files", {})
-        source = (electron_dir / name).read_text(encoding="utf-8")
+        source_bytes = (electron_dir / name).read_bytes()
+        try:
+            with asar_path.open("rb") as archive:
+                archive.seek(8 + header_size + int(node["offset"]))
+                actual = archive.read(len(source_bytes))
+            if node["size"] != len(source_bytes) or actual != source_bytes:
+                raise ValueError("missing or stale payload")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError(f"Electron ASAR content is not the built source: {name}") from exc
+        source = source_bytes.decode("utf-8")
         base = PurePosixPath(name).parent
         for spec in re.findall(r"""require\(\s*["'](\./[^"']+\.cjs)["']\s*\)""", source):
             candidate = base / spec[2:]
@@ -451,6 +461,8 @@ def main() -> int:
     run_electron_builder(args.target)
 
     unpacked_exe = RELEASE_DIR / "win-unpacked" / "UltimateDESIGN.exe"
+    if args.target in {"dir", "all"} and not unpacked_exe.is_file():
+        raise RuntimeError("No unpacked Windows executable from packager")
     if unpacked_exe.exists():
         verify_packaged_electron_shell(unpacked_exe.parent / "resources" / "app.asar")
         create_windows_shortcut(unpacked_exe, REPO_ROOT / "UltimateDESIGN.lnk", ICON_ICO)
