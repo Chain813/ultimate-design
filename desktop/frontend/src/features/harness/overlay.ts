@@ -1,0 +1,69 @@
+import type { Map as MapLibre } from "maplibre-gl";
+import type { GeoJsonFeature as Feature, GeoJsonFeatureCollection as Collection } from "../../types/api";
+import type { Receipt, Run } from "./contract";
+
+export interface HarnessOverlay {
+  data: Collection;
+  selected: string;
+  pick: (feature:string) => void;
+}
+
+export function featureKey(feature: Feature) {
+  return String(feature.properties?.feature_ref ?? feature.properties?.corridor_ref ?? "");
+}
+
+export function overlayFeatures(run?:Run, view?:Receipt): Collection {
+  const features:Feature[]=[];
+  if (run && run.status !== "stale" && view?.status !== "stale") {
+    if (run.boundary?.coordinates)
+      features.push({type:"Feature", geometry:run.boundary, properties:{kind:"boundary"}});
+    for (const {feature_ref,kind,verified,geometry} of run.feature_catalog) {
+      if (geometry?.coordinates)
+        features.push({type:"Feature", geometry, properties:{feature_ref,kind,verified,baseline:true}});
+    }
+    // Feature geometry is an opaque server result. Never replace an object's original outline.
+    for(const feature of view?.features?.features ?? []) {
+      if(feature.geometry?.coordinates) features.push(feature);
+    }
+  }
+  return {type:"FeatureCollection",features};
+}
+
+type Color = [number,number,number,number];
+export function color(feature: Feature, selected: string, fill=false):Color {
+  const p=feature.properties ?? {};
+  if (p.kind === "boundary") return [203,44,61,fill ? 0 : 235];
+  const alpha = fill && !feature.geometry.type.includes("Point") ? 76 : 245;
+  if (selected && featureKey(feature)===selected) return [0,93,236,alpha];
+  if (p.baseline) return [67,86,105, fill ? 35 : 155];
+  if (p.status === "blocked" || p.op === "discuss_removal") return [191,44,88,alpha];
+  if (p.status === "insufficient_data" || p.op === "needs_verification") return [202,112,0,alpha];
+  if (p.op === "repair" || p.op === "reuse") return [4,134,93,alpha];
+  if (p.kind === "road") return p.priority ? [209,66,52,alpha] : [82,116,153,alpha];
+  return [90,74,201,alpha];
+}
+
+export function geometryBox(features: Feature[]) {
+  let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
+  function include(pair: unknown) {
+    if (!Array.isArray(pair)) return;
+    const [x,y]=pair;
+    if (Array.isArray(x)) { pair.forEach(include);return; }
+    if (!Number.isFinite(x) || !Number.isFinite(y) || Math.abs(x)>180 || Math.abs(y)>90) return;
+    minX=Math.min(minX,x); minY=Math.min(minY,y); maxX=Math.max(maxX,x); maxY=Math.max(maxY,y);
+  }
+  features.forEach(f=>include(f.geometry?.coordinates));
+  return Number.isFinite(minX) ? [minX,minY,maxX,maxY] as [number,number,number,number] : undefined;
+}
+
+// Only an explicit locate action can change the camera. A/B/C changes swap the overlay alone.
+export function locateOverlay(map:MapLibre, features:Feature[], ref:string, panelWidth:number) {
+  const box=geometryBox(ref ? features.filter(f=>featureKey(f)===ref) : features);
+  if (!box) return false;
+  const padding=map.getPadding();
+  const free=map.getContainer().clientWidth-(padding.left||0)-(padding.right||0);
+  const extra=Math.min(panelWidth,Math.max(0,free-128));
+  map.fitBounds(box, {maxZoom:18, duration:280, bearing:map.getBearing(), pitch:map.getPitch(),
+    padding:{top:20,right:20,bottom:20,left:20+extra}});
+  return true;
+}

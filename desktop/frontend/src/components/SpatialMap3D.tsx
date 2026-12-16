@@ -33,6 +33,8 @@ import { overlayDeckLayers, useProjectOverlays } from "./projectLayers/useProjec
 import { ProjectLayerPanel } from "./projectLayers/ProjectLayerPanel";
 import { classify, noData, valueFor } from "../features/analysis/analysisScene";
 import { AnalysisMap } from "../features/analysis/AnalysisMap";
+import { HarnessPanel } from "../features/harness/HarnessPanel";
+import { color as harnessColor, featureKey as harnessFeatureKey, type HarnessOverlay } from "../features/harness/overlay";
 import { useProjectLayers } from "./projectLayers/useProjectLayers";
 import { applyMvtStyles, firstDeckGroup, heatRamp, mapLayerPlan, orderedDeckLayers } from "./projectLayers/mapLayerStyle";
 import { boundaryUpload, locate, projectFrame, remember } from "../utils/projectCamera";
@@ -478,6 +480,15 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   const [analysisOwner, openAnalysis] = useState("");
   const analysisKey = JSON.stringify([activeProjectId,mvtRevision,activeRoute]);
   const analysisOpen = !paused && analysisOwner === analysisKey && mapDrawMode === "none";
+  const [harnessOwner, openHarness] = useState("");
+  const [harnessOverlay, setHarnessOverlay] = useState<HarnessOverlay|null>(null);
+  const harnessKey = JSON.stringify([analysisKey,projectViewport?.project_version,projectViewport?.fit_revision]);
+  const harnessOpen = stageHud && !paused && harnessOwner === harnessKey && mapLoaded && !analysisOpen
+    && mapDrawMode === "none" && !!activeProjectId && projectViewport?.project_id === activeProjectId;
+  const harnessButton = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(()=>{
+    if (!harnessOpen && harnessOwner) openHarness("");
+  },[harnessOpen,harnessOwner]);
   const [layerDrawerOpen, setLayerDrawerOpen] = useState(false);
   const layerOpener = useRef<HTMLButtonElement>(null);
   const layerPane = stageHud ? "stage" : isCompactViewport ? "compact" : "map";
@@ -1083,11 +1094,11 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       const state = useStudioStore.getState();
       if (pausedRef.current || state.activeProjectId !== frame.id || state.projectViewport !== projectViewport) return;
       setIs3DPitch(map.getPitch()>10);
-      if (stageHud) remember(map,frame);
+      if (stageHud && !harnessOpen) remember(map,frame);
     };
     map.on("moveend",onMoveEnd);
     return () => { map.off("moveend",onMoveEnd); };
-  }, [activeProjectId,frame,projectViewport,mapLoaded,initialPitch,stageHud,paused]);
+  }, [activeProjectId,frame,projectViewport,mapLoaded,initialPitch,stageHud,paused,harnessOpen]);
 
   // Adjust paint, visibility and in-stack order without replacing MVT sources.
   // Skip redundant re-application when resuming from `paused` if inputs have not changed.
@@ -1217,7 +1228,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     projectOverlays.revision,
     projectOverlays.layers,
     projectOverlays.shapes,
-    live, liveStyle, showLive,
+    live, liveStyle, showLive, harnessOpen, harnessOverlay,
     visibleLayers,
     styles,
     boundaryGeojson,
@@ -1284,7 +1295,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           id: "ud-deck-fused-plots",
           opacity: styles.plots?.opacity ?? 1,
           data: fusedPlotsGeojson as any,
-          pickable: !drawingMode,
+          pickable: !drawingMode && !harnessOpen,
           stroked: true,
           filled: true,
           extruded: true,
@@ -1637,9 +1648,23 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       getLineColor:liveStyle.color, updateTriggers:{getLineColor:[liveStyle]},
       parameters:{depthCompare:"always",depthWriteEnabled:false},
     })] : [];
+    const proposal = harnessOpen && harnessOverlay?.data.features.length ? [new GeoJsonLayer({
+      id:"ud-deck-harness-r0", data:harnessOverlay.data as any, filled:true, stroked:true, pickable:true,
+      lineWidthUnits:"pixels", pointRadiusUnits:"pixels", getPointRadius:6, lineCapRounded:true,
+      getLineWidth:(f:any)=>harnessOverlay.selected && harnessFeatureKey(f)===harnessOverlay.selected
+        ? 5 : f.properties?.baseline ? 1.5 : 3,
+      getLineColor:(f:any)=>harnessColor(f,harnessOverlay.selected),
+      getFillColor:(f:any)=>harnessColor(f,harnessOverlay.selected,true),
+      onClick:({object})=>{
+        if (object && harnessFeatureKey(object)) harnessOverlay.pick(harnessFeatureKey(object));
+      },
+      updateTriggers:{getLineColor:[harnessOverlay.selected], getFillColor:[harnessOverlay.selected],
+        getLineWidth:[harnessOverlay.selected]},
+      parameters:{depthCompare:"always",depthWriteEnabled:false},
+    })] : [];
     overlay.setProps({
-      // Files are visual underlays, below the study boundary, plot feedback and drawing tools.
-      layers: [...overlayDeckLayers(projectOverlays), ...orderedDeckLayers(layers, styles), ...result],
+      // Files are visual underlays; temporary analysis and action overlays never change project geometry.
+      layers: [...overlayDeckLayers(projectOverlays), ...orderedDeckLayers(layers, styles), ...result, ...proposal],
       effects: [lightingEffect],
     });
     appliedDeckLayers.current = { overlay, inputs: deckLayerInputs };
@@ -2655,6 +2680,12 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         </div>
       )}
 
+      {harnessOpen && mapRef.current && (
+        <HarnessPanel key={harnessKey} map={mapRef.current} padding={viewportPadding}
+          project={{project:activeProjectId,version:projectViewport?.project_version,
+            boundaryRevision:projectViewport?.fit_source==="boundary" ? projectViewport.fit_revision : undefined}}
+          onOverlay={setHarnessOverlay} close={()=>{openHarness("");harnessButton.current?.focus();}}/>
+      )}
       {analysisOpen && mapRef.current && projectViewport?.project_id === activeProjectId &&
         typeof projectViewport.project_version === "number" && (
         <AnalysisMap key={analysisKey} map={mapRef.current} project={activeProjectId}
@@ -2707,14 +2738,20 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           <div
             role="group"
             aria-label="地图工具"
-            className="apple-glass-clear pointer-events-auto flex max-w-[calc(100vw-24px)] items-center gap-0.5 overflow-x-auto rounded-full p-1"
+            className="apple-glass-clear pointer-events-auto flex max-w-[calc(100%-16px)] items-center gap-0.5 overflow-x-auto rounded-full p-1"
           >
             <button type="button" ref={layerOpener} className={STAGE_TOOL} aria-expanded={layerDrawerOpen}
               onClick={() => { setLayerDrawerOpen(!layerDrawerOpen); setSolarPopoverOpen(false); }}>
               <Layers className="size-4" /> 图层
             </button>
+            <button type="button" ref={harnessButton} className={STAGE_TOOL} aria-expanded={harnessOpen}
+              aria-controls={harnessOpen ? "ud-harness" : undefined}
+              disabled={!mapLoaded || drawingMode || !activeProjectId || projectViewport?.project_id!==activeProjectId}
+              onClick={()=>{setLayerDrawerOpen(false);setSolarPopoverOpen(false);openHarness(harnessOpen ? "" : harnessKey);}}>
+              方案推演
+            </button>
             <button type="button" className={STAGE_TOOL} aria-expanded={analysisOpen}
-              disabled={!mapLoaded || drawingMode || !frame?.bounds || typeof projectViewport?.project_version !== "number"}
+              disabled={!mapLoaded || harnessOpen || drawingMode || !frame?.bounds || typeof projectViewport?.project_version !== "number"}
               onClick={() => {setLayerDrawerOpen(false); setSolarPopoverOpen(false); openAnalysis(analysisKey);}}>
               分析图
             </button>
@@ -2725,9 +2762,9 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             <button type="button" className={STAGE_TOOL} onClick={handleTogglePitch} aria-pressed={is3DPitch}>
               {is3DPitch ? "3D 轴测" : "2D 平面"}
             </button>
-            <button type="button" className={STAGE_TOOL} disabled={drawingMode || !frame}
+            <button type="button" className={STAGE_TOOL} disabled={harnessOpen || drawingMode || !frame}
               onClick={() => setMapDrawMode("boundary")}>绘制研究范围</button>
-            <button type="button" className={STAGE_TOOL} onClick={handleToggleDrawing} disabled={drawingBoundary} aria-pressed={drawingMode && !drawingBoundary}
+            <button type="button" className={STAGE_TOOL} onClick={handleToggleDrawing} disabled={harnessOpen || drawingBoundary} aria-pressed={drawingMode && !drawingBoundary}
               aria-label={drawingBoundary ? "手绘规划地块" : isSyntaxScopeDrawing ? "退出句法手绘范围" : drawingMode ? "取消绘地" : "手绘规划地块"}>
               <PenTool className="size-4" />{" "}
               {isSyntaxScopeDrawing

@@ -1,0 +1,256 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { Map as MapLibre } from "maplibre-gl";
+import { ChevronDown, ChevronUp, Redo2, Undo2, X } from "lucide-react";
+import type { MapViewportPadding } from "../../components/SpatialMap3D";
+import {
+  emptyHistory, evidenceRequest, getView, invalidate, manualProposal, modeTitles, opLabel, requireMatch,
+  sameTask, saveRequest, skillTitles, transition,
+  type Draft, type Edit, type ObjectRef, type Project, type Receipt, type Run, type Summary, type View,
+} from "./contract";
+import { locateOverlay, overlayFeatures, type HarnessOverlay } from "./overlay";
+import { createRun, discover, download, getRun, post, savedRuns, type Discovery, type Evidence } from "./runClient";
+import {
+  ActionList, AddAction, Inspector, Metrics, Options, StatusLine, StreetList,
+  button, hint, primary, reasons, row, section,
+} from "./HarnessControls";
+import { TaskBrief } from "./TaskBrief";
+
+type Props={
+  project:Project;
+  map:MapLibre;
+  padding?:MapViewportPadding;
+  onOverlay:(value:HarnessOverlay|null)=>void;
+  close:()=>void;
+};
+
+function EvidenceCard({item}:{item:Evidence}) {
+  const facts=item.facts ?? item.approved_facts ?? item.evidence;
+  return <div className="rounded-xl bg-white/80 p-2 text-[11px]" role="status">
+    <StatusLine status={item.status} reason={item.reason_code}/>
+    <p>本地证据 · {item.evidence_refs?.join("、") || "缺少有效引用，需补查"}</p>
+    {facts!=null && <details><summary className="cursor-pointer">核对原始字段</summary>
+      <pre className="whitespace-pre-wrap break-all">{JSON.stringify(facts,null,2)}</pre></details>}
+  </div>;
+}
+
+export function HarnessPanel({project,map,padding,onOverlay,close}:Props) {
+  const panel=useRef<HTMLElement>(null);
+  const scroll=useRef<HTMLFieldSetElement>(null);
+  const [fold,setFold]=useState(false);
+  const [skills,setSkills]=useState<Discovery>();
+  const [saved,setSaved]=useState<Summary[]>([]);
+  const [run,setRun]=useState<Run>();
+  const [view,setView]=useState<View>("base");
+  const [picked,setPicked]=useState("");
+  const [evidence,setEvidence]=useState<{ref:string;item:Evidence}>();
+  const [edits,setEdits]=useState(emptyHistory);
+  const [confirmed,setConfirmed]=useState(false);
+  const [confirmLeave,setConfirmLeave]=useState(false);
+  const [error,setError]=useState("");
+  const [busy,setBusy]=useState("");
+  const flight=useRef<AbortController|null>(null);
+  const {drafts,selected}=edits.present;
+  const diagnosis=run?.skill_id==="street_diagnosis";
+  const manual=run?.mode==="manual" && !diagnosis;
+  const fixture=run?.mode==="fixture";
+  const locked=!!(run?.saved || run?.archive_only);
+  const stale=run?.status==="stale";
+  const current=run && getView(run,view);
+  const result=diagnosis ? run?.preview : run?.composite;
+  const save=run && saveRequest(run,result,selected);
+  const source=run?.feature_catalog.find(f=>f.feature_ref===picked);
+  const data=useMemo(()=>overlayFeatures(run,current),[run,current]);
+
+  // This component is keyed by project, version, boundary and map workspace.
+  useLayoutEffect(()=>()=>{flight.current?.abort();flight.current=null;},[]);
+  useEffect(()=>{
+    if (run) return;
+    const ctrl=new AbortController();
+    discover(ctrl.signal).then(r=>{if(!ctrl.signal.aborted) setSkills(r);})
+      .catch(()=>{if(!ctrl.signal.aborted) setError("推演服务未就绪。请核对程序版本后重新打开。");});
+    savedRuns(ctrl.signal).then(r=>{if(!ctrl.signal.aborted) setSaved(r.items || []);})
+      .catch(()=>{if(!ctrl.signal.aborted) setError("暂时无法读取已另存任务。");});
+    return ()=>ctrl.abort();
+  },[run]);
+  const pick=useCallback((ref:string)=>{
+    setFold(false);setPicked(ref);setEvidence(undefined);
+    if (ref) scroll.current?.scrollTo({top:0});
+  },[]);
+  useLayoutEffect(()=>{
+    onOverlay(run && !stale ? {data,selected:picked,pick} : null);
+    return ()=>onOverlay(null);
+  },[onOverlay,run,stale,data,picked,pick]);
+  useLayoutEffect(()=>{
+    if (!fixture) return;
+    const before={center:map.getCenter(),zoom:map.getZoom(),pitch:map.getPitch(),bearing:map.getBearing()};
+    return ()=>{if(map.getContainer()?.isConnected) map.stop().jumpTo(before);};
+  },[map,fixture]);
+
+  const locate=(ref:string)=>{
+    if (!locateOverlay(map,data.features,ref,panel.current?.offsetWidth || 0)) setError("此对象没有可定位的几何。");
+  };
+  function execute<T>(label:string,request:(signal:AbortSignal)=>Promise<T>,apply:(value:T)=>void) {
+    if (flight.current) return;
+    const ctrl=flight.current=new AbortController();
+    setError("");setBusy(label);setConfirmLeave(false);
+    Promise.resolve().then(()=>request(ctrl.signal)).then(value=>{
+      if (!ctrl.signal.aborted) apply(value);
+    }).catch(e=>{
+      if (ctrl.signal.aborted) return;
+      setConfirmed(false);
+      const text=e instanceof Error ? e.message : "操作未完成，请重试。";
+      if (/stale|过期|失效|版本已|已变动/i.test(text) && run) setRun({...run,status:"stale",composite:undefined});
+      setError(text.slice(0,220));
+    }).finally(()=>{if (ctrl===flight.current) {flight.current=null;setBusy("");}});
+  }
+  const open=(next:Run)=>{
+    requireMatch(project,next);
+    setRun(next);setPicked("");setEvidence(undefined);setEdits(emptyHistory);setConfirmed(false);
+    setView(next.composite?"C":next.preview ? next.skill_id==="street_diagnosis" ? "diagnostic" : "A" : "base");
+    scroll.current?.scrollTo({top:0});
+  };
+  const end=()=>{
+    if (!run || locked || stale) {setError("");setRun(undefined);setConfirmLeave(false);return;}
+    execute("撤回中",signal=>post(run,"cancel",{},signal),()=>setRun(undefined));
+  };
+  function applyResult(receipt:Receipt,composite:boolean) {
+    if (!run || !sameTask(run,receipt) || receipt.status==="stale") throw Error("回执已失效，请重新创建任务。");
+    setRun(composite ? {...run,composite:receipt} : {...run,preview:receipt,composite:undefined});
+    setView(composite ? "C" : diagnosis ? "diagnostic" : "A"); setConfirmed(false);
+    if (!composite) setEdits({previous:[],present:{drafts,selected:[]},next:[]});
+    scroll.current?.scrollTo({top:0});
+  }
+  function change(next:Edit|"undo"|"redo") {
+    if (!run || locked || stale) return;
+    const history=transition(edits,next);
+    const updated=invalidate(run,edits.present,history.present);
+    setEdits(history);setConfirmed(false);setError("");setRun(updated);
+    if (!updated.preview) setView("base");
+    else if (view==="C") setView("A");
+  }
+  const draft=(i:number,actions:Draft[])=>change({selected:[],drafts:drafts.map((v,n)=>n===i ? actions : v)});
+  const toggle=(ref:string)=>change({drafts,selected:selected.includes(ref) ? selected.filter(id=>id!==ref) : [...selected,ref]});
+  const read=(obj:ObjectRef)=>{
+    if (!run) return;
+    const req=evidenceRequest(run,obj);
+    if (!req) {setError("该类型没有单独的查证项。");return;}
+    execute("查证中",signal=>post(run,"evidence",req,signal),item=>{
+      if (!sameTask(run,item) || item.status==="stale") throw Error("证据已过期。");
+      setEvidence({ref:obj.feature_ref,item});
+    });
+  };
+
+  const title=run ? skillTitles[run.skill_id] : "方案推演";
+  const left=(padding?.left??0)+10, top=(padding?.top??50)+10;
+  const right=(padding?.right??0)+10, bottom=(padding?.bottom??64)+10;
+  const waiting=!!busy;
+  const savedRef=run?.saved_artifact || result?.artifact_ref;
+  const survey=current?.survey_items ?? [];
+  const actions=current?.action_receipts ?? [];
+  return <aside ref={panel} id="ud-harness" aria-label="方案推演" aria-busy={waiting}
+    className="pointer-events-auto absolute z-30 flex select-text flex-col overflow-hidden rounded-2xl border border-white/80 bg-white/95 text-xs leading-relaxed text-slate-900 shadow-xl backdrop-blur-xl [overflow-wrap:anywhere]"
+    style={{left,top,width:fold ? 210 : 336,maxWidth:"calc(100% - "+(left+right)+"px)",maxHeight:"calc(100% - "+(top+bottom)+"px)"}}
+    onKeyDown={e=>{if(e.key==="Escape"){e.stopPropagation();setFold(true);}}}>
+    <header className="flex shrink-0 items-center gap-1 px-3 py-2">
+      <div className="flex-1"><h2 className="text-sm font-semibold">{title}</h2>
+        <p className={fixture?"text-[11px] font-semibold text-amber-800":hint}>{run ? modeTitles[run.mode] : "在地图上比较方案与证据"}</p></div>
+      <button type="button" className={button} aria-label={fold?"展开推演":"收起推演"} aria-expanded={!fold}
+        onClick={()=>setFold(!fold)}>{fold?<ChevronDown size={14}/>:<ChevronUp size={14}/>}</button>
+      <button type="button" className={button} aria-label="关闭推演" onClick={close}><X size={14}/></button>
+    </header>
+    {!fold && <>
+      {run && !stale && <div className="px-3 pb-2">
+        <Options<View> label="同视角对照" value={view} change={v=>{setView(v);setConfirmed(false);scroll.current?.scrollTo({top:0});}}
+          items={diagnosis ? [["base","现状"],["diagnostic","问题街段",!run.preview]] :
+            [["base","现状"],["A","A",!run.preview],["B","B",!run.preview?.variants?.some(v=>v.variant==="B")],["C","C",!run.composite]]}/>
+      </div>}
+      {busy && <p className="px-3 pb-2 text-blue-700" role="status">{busy}…</p>}
+      {error && <div className="mx-3 mb-2 flex gap-2 rounded-xl bg-rose-50 p-2 text-rose-800" role="alert">
+        <span className="flex-1">{error}</span><button type="button" aria-label="忽略提示" onClick={()=>setError("")}><X size={14}/></button>
+      </div>}
+      <fieldset ref={scroll} disabled={waiting} className="flex min-h-0 min-w-0 flex-col gap-3 overflow-y-auto overscroll-contain px-3 pb-3">
+        {!run ? <TaskBrief project={project} available={!!skills?.configured_model_available} remote={skills?.requires_remote_consent!==false} history={saved}
+          submit={build=>execute("创建任务中",async signal=>{const body=await build();signal.throwIfAborted();return createRun(body,signal);},open)}
+          reopen={id=>execute("打开任务中",signal=>getRun(id,signal),next=>{if(next.run_ref!==id || !next.saved) throw Error("无法验证已另存任务。");open(next);})}/> :
+          stale ? <p role="alert">任务已过期，请返回重新确认范围与目标。</p> : <>
+          {fixture && <p className="rounded-xl bg-amber-50 p-2 text-amber-900">教学数据不代表当前工程。点击「定位范围」查看示例，退出后恢复视角。</p>}
+          <p className={hint}>红线内仅可选择已登记对象。全部修改只作预演，不写入现状或正式台账。</p>
+          <Inspector run={run} selected={picked} pick={pick} locate={locate} read={read}
+            evidence={evidence && evidence.ref===picked ? <EvidenceCard item={evidence.item}/> : undefined}>
+            {source && manual && !locked && <AddAction key={picked} item={source} run={run}
+              add={(i,a)=>draft(i,[...drafts[i],a])}/>}
+          </Inspector>
+          {manual && !locked && <details open={!run.preview} className={section}>
+            <summary className="cursor-pointer font-semibold">手工动作 · A {drafts[0].length} / B {drafts[1].length}</summary>
+            <p className={hint}>选择对象和动作，分别加入 A（保留优先）、B（改造强化），各至少一项。</p>
+            {drafts.map((list,i)=>list.map((a,k)=><div className={row} key={i+":"+k}>
+              <button type="button" className="flex-1 text-left" onClick={()=>pick(a.feature_ref)}>{i?"B":"A"}{k+1} · {opLabel(a.op)} · {a.feature_ref}</button>
+              <button type="button" className={button} onClick={()=>draft(i,list.filter((_,j)=>k!==j))}>移除</button>
+            </div>))}
+          </details>}
+          {!locked && !diagnosis && <div className={row}>
+            <button type="button" className={button} disabled={!edits.previous.length} onClick={()=>change("undo")}><Undo2 size={14}/>撤销</button>
+            <button type="button" className={button} disabled={!edits.next.length} onClick={()=>change("redo")}><Redo2 size={14}/>重做</button>
+            {selected.length>0 && <button type="button" className={button} onClick={()=>change({drafts,selected:[]})}>清空勾选</button>}
+          </div>}
+          {!run.preview && !locked && <button type="button" className={primary} disabled={manual && drafts.some(v=>!v.length)}
+            onClick={()=>execute("正在预演",signal=>post(run,"preview",manual ? {proposal:manualProposal(run,drafts)} : {},signal),r=>applyResult(r,false))}>
+            {diagnosis?"生成待踏勘图层":run.mode==="configured_model"?"授权模型预演 A / B":"本地预演 A / B"}</button>}
+          {view!=="base" && current && <>
+            <Metrics receipt={current}/>
+            {diagnosis ? <StreetList receipt={current} pick={pick}/> : <>
+              <p className={hint}>绿：修缮或活化 · 紫：通行及院落 · 橙：待核查 · 红：冲突或讨论。蓝色为当前选择。</p>
+              {actions.length>0 && <>
+                {!locked && view!=="C" && <p>勾选希望纳入 C 案的动作，可切换 A / B 混选。</p>}
+                <ActionList actions={actions} selected={selected} pick={pick} toggle={view==="C" ? undefined : toggle} locked={locked}/>
+              </>}
+            </>}
+            {survey.length>0 && <details className={section}>
+              <summary className="cursor-pointer font-semibold">待补调研 · {survey.length} 项</summary>
+              {survey.map((s,i)=><button type="button" key={i} className="block py-1 text-left hover:text-blue-700" onClick={()=>pick(s.feature_ref || "")}>
+                {s.feature_ref} · {s.reason_code && (reasons[s.reason_code] || s.reason_code)} · {s.next_action}</button>)}
+            </details>}
+          </>}
+          {run.preview && !current && view!=="base" && <StatusLine status={run.preview.status} reason={run.preview.reason_code}/>}
+          {!locked && !diagnosis && run.preview?.variants?.length && view!=="C" ? <div className={section}>
+            <button type="button" className={primary} disabled={!selected.length || !run.preview.artifact_ref}
+              onClick={()=>execute("合并并整体校核中",signal=>post(run,"composite",{artifact_ref:run.preview!.artifact_ref,selected_action_refs:selected},signal),r=>applyResult(r,true))}>
+              生成 C 案并重算 · {selected.length} 项</button>
+            {selected.length>0 && <p className={hint}>已选：{selected.join("、")}。重新组合后不沿用 A / B 总指标。</p>}
+          </div> : null}
+          {result && result===current && !locked && <div className={section}>
+            <p className={hint}>回执：{result.artifact_ref || "未生成"} · 动作摘要：{result.action_set_sha256?.slice(0,12) || "无"}</p>
+            {save ? <>
+              <label className="flex gap-2 items-start"><input type="checkbox" className="size-4 shrink-0 accent-blue-600" checked={confirmed} onChange={e=>setConfirmed(e.currentTarget.checked)}/>
+                {diagnosis?"已核对街段和样本，仅保存只读筛查结果":"我已核对 C 案动作和本次校核回执"}</label>
+              <button type="button" className={primary} disabled={!confirmed} onClick={()=>execute("另存中",signal=>post(run,"save",save,signal),r=>{
+                if (r.status!=="ok" || !r.saved || !sameTask(run,r) || (r.artifact_ref && r.artifact_ref!==save.artifact_ref))
+                  throw Error(r.reason_code || "未确认保存成功，请核对回执。");
+                setRun({...run,saved:true,saved_artifact:save.artifact_ref});setConfirmed(false);
+              })}>{diagnosis?"另存筛查结果":"确认并另存 C 案"}</button>
+            </> : <p role="status">暂不能另存。请核对校核提示、补充证据或调整动作。</p>}
+          </div>}
+          {locked && savedRef && <div className={section}>
+            <p className="font-semibold text-emerald-800">已另存 · {diagnosis?"街段只读结果":"独立提案，未改现状"}</p>
+            <div className={row}>{(["gpkg","png","geojson"] as const).map(format=><button type="button" key={format} className={button}
+              onClick={()=>execute("导出中",signal=>download(run,savedRef,format,signal),()=>{})}>
+              {format==="gpkg"?"GPKG + 清单":format==="png"?"PNG":"GeoJSON"}</button>)}</div>
+          </div>}
+          <details className={section}>
+            <summary className="cursor-pointer font-semibold">查看版本与回执</summary>
+            <div className={hint}><p>工程：{fixture ? "独立示例" : run.project_version ?? project.version} · 范围：{run.scope_ref}</p>
+              <p>快照：{run.snapshot_ref}</p><p>运行：{run.run_ref}</p>
+              <p>规则：{result?.ruleset_rev || run.preview?.ruleset_rev || "未提供"} · 算法：{result?.metrics_rev || run.preview?.metrics_rev || "未提供"}</p>
+              <p>动作摘要：{result?.action_set_sha256 || "无"}</p></div>
+          </details>
+        </>}
+      </fieldset>
+      {run && <footer className="shrink-0 border-t border-slate-400/25 p-2">
+        {confirmLeave ? <div className={row}>丢弃临时预演？<button type="button" className={button} onClick={()=>setConfirmLeave(false)}>返回</button>
+          <button type="button" className={button+" text-rose-700"} onClick={end}>确认撤回</button></div> :
+          <button type="button" className={button+" w-full"} disabled={waiting}
+            onClick={()=>locked || stale ? end() : setConfirmLeave(true)}>{locked || stale ? "返回任务列表" : "撤回本次预演"}</button>}
+      </footer>}
+    </>}
+  </aside>;
+}
