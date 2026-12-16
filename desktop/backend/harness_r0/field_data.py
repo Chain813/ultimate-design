@@ -62,8 +62,8 @@ def with_field_data(scope, field_data):
             access_src = p.get("access")
             opening = is_open_at(p.get("open_conditions"), req["time"]) if verified else None
             access = ("open" if opening else "closed") if (opening is not None and access_src in ("open","closed")) else "unknown"
-            if access_src == "closed" and opening is True:
-                access="unknown"
+            if access_src == "closed" and verified:
+                access="closed"
             out["features"]["features"].append({"type":"Feature","geometry":mapping(g),"id":uid,"properties":{
                 "feature_ref":uid,"kind":kind,"verified":verified,
                 "locked":p.get("locked") is not False if not verified else p.get("locked") is True, "evidence_refs":[ref],

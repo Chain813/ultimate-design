@@ -233,7 +233,7 @@ def create_run(body:Start):
                   {ev for edge in net.get("edges",[]) for ev in edge.get("evidence_refs",[])})
     versions = {"workspace_version":body.project_version, "boundary_revision":body.boundary_revision,
                 "input_digest":scope.get("data_digest") or digest(scope),
-                "ruleset_rev":"r0-1", "metrics_rev":"r0-1", "field_ref":scope.get("field_ref")}
+                "ruleset_rev":"r0-1", "metrics_rev":"r0-1", "field_ref":scope.get("field_ref"), "scope_digest":digest(scope)}
     run = Run(body.skill_id, project_id=body.project_id, versions=versions, scope_ref=scope["scope_ref"],
               feature_refs=[f["feature_ref"] for f in catalog], evidence=scope.get("evidence",{}),
               evidence_refs=refs, can_preview=True, can_save=True)
