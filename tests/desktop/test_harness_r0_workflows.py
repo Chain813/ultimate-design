@@ -19,7 +19,7 @@ def run_for(scope, skill="renewal_variants", **kw):
     allowed = {e for p in features for e in p.get("evidence_refs", [])}
     edges = (scope.get("walk_network") or {}).get("edges", [])
     allowed.update(e for edge in edges for e in edge.get("evidence_refs", []))
-    return Run(skill, project_id="prj1", versions=VERSIONS, scope_ref=scope["scope_ref"],
+    return Run(skill, project_id="prj1", versions=kw.pop("versions", VERSIONS), scope_ref=scope["scope_ref"],
                feature_refs=[p["feature_ref"] for p in features], evidence=scope["evidence"],
                evidence_refs=sorted(allowed), can_save=True, **kw)
 
@@ -358,3 +358,53 @@ def test_no_samples_geometry_errors_parameters_and_no_fake_traffic():
     assert diag(scope, {"geometry": {}})["status"] == "blocked"
     feat(scope, "road_00")["geometry"] = {"type": "LineString", "coordinates": []}
     assert diag(scope)["reason_code"] == "INVALID_ROAD_GEOMETRY"
+
+
+def test_closed_second_gate_overrules_unknown_first_gate_and_existing_routes():
+    scope = s1.demo_scope()
+    scope["evidence"]["gate_01"]["gate_access"]["verified"] = False
+    scope["evidence"]["gate_02"]["gate_access"]["access"] = "closed"
+    result = ab(scope)
+    assert result["action_receipts"][1]["reason_code"] == "ACCESS_CLOSED"
+    for m in result["metrics"].values():
+        assert m["walk_distance_m"] is None and m["conditional_distance_m"] is None
+        assert m["baseline_distance_m"] is None
+
+
+def test_missing_court_permission_is_not_zero_new_space():
+    scope = s1.demo_scope()
+    scope["evidence"]["court_04"]["courtyard_access"]["expired"] = True
+    result = ab(scope)
+    assert result["variants"][1]["reason_code"] == "ACCESS_UNVERIFIED"
+    assert result["metrics"]["B"]["public_space_m2"] is None
+
+
+@pytest.mark.parametrize("geometry", [
+    {"type": "Point"}, {"type": "Point", "coordinates": [float("nan"), 44]}, ["not_geometry"],
+])
+def test_invalid_gate_returns_safe_receipt(geometry):
+    scope = s1.demo_scope()
+    feat(scope, "gate_01")["geometry"] = geometry
+    result = ab(scope)
+    assert result["status"] == "insufficient_data"
+    assert not any(r["status"] == "ok" for r in result.get("action_receipts", []) if r["id"] in {"A1", "A2"})
+
+
+def test_reimport_requires_unique_business_ids_else_snapshot_anchor():
+    scope = s1.demo_scope()
+    action = {"op": "repair", "feature_ref": "bldg_02"}
+    result = ab(scope, action)
+    assert result["action_receipts"][0]["identity_status"] == "exact"
+    feat(scope, "bldg_01")["properties"]["source_feature_ref"] = "bldg_02"
+    row = ab(scope, action)["action_receipts"][0]
+    assert row["identity_status"] == "snapshot_only" and row["stable_uid"] is None
+    assert row["anchor_ref"].startswith("anchor_")
+
+
+@pytest.mark.parametrize("skill", ["renewal_variants", "street_diagnosis"])
+def test_changed_in_memory_source_with_unchanged_handles_is_stale(skill):
+    scope = s1.demo_scope()
+    run = run_for(scope, skill, versions={**VERSIONS, "scope_digest": digest(scope)})
+    feat(scope, "gvi_00")["properties"]["gvi_pct"] = 99
+    result = ab(scope, run=run) if skill == "renewal_variants" else s2.run_diagnostic(run, scope)
+    assert result["status"] == "stale"

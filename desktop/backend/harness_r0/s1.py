@@ -148,6 +148,13 @@ def _read_scope(run, scope, skill_id="renewal_variants"):
         return None, run.receipt("insufficient_data", "MISSING_CRS")
     if scope.get("offset_suspected") or scope.get("stale"):
         return None, run.receipt("stale", "SOURCE_MISMATCH")
+    try:
+        current_digest = digest(scope)
+    except ContractError:
+        return None, run.receipt("insufficient_data", "INVALID_FEATURE_GEOMETRY")
+    if run.versions.get("scope_digest", current_digest) != current_digest:
+        run.invalidate()
+        return None, run.receipt("stale", "SOURCE_MISMATCH")
     checked = spatial.validate_geometry(scope["boundary"], scope["boundary"], [], scope["crs"])
     if checked["status"] != "ok":
         return None, run.receipt(checked["status"], "INVALID_BOUNDARY_OR_CRS")
@@ -237,24 +244,27 @@ def _action_ref(action):
     return action.get("feature_ref") or action.get("corridor_ref")
 
 
-def _gate_status(scope, ref, props):
-    record = (scope.get("evidence") or {}).get(ref, {}).get("gate_access", {})
-    if record.get("access") in {"closed", "forbidden", "private"}:
+def _access_status(scope, ref, props):
+    """Apply explicit denials before missing-evidence rules, in local time."""
+    key = {"gate": "gate_access", "corridor": "corridor_permission", "courtyard": "courtyard_access"}[props["kind"]]
+    record = (scope.get("evidence") or {}).get(ref, {}).get(key, {})
+    denied = {"closed", "forbidden", "private"}
+    if record.get("access") in denied or props.get("access") in denied:
         return "blocked", "ACCESS_CLOSED"
-    if (record.get("authorized") is not True or record.get("verified") is not True
+    request = scope.get("walk_request") or {}
+    hours = props.get("open_conditions")
+    if props["kind"] == "courtyard" and hours is None:
+        # A concept-area estimate is not a statement about opening hours.
+        hours = "always"
+    admitted = True if hours == "always" else spatial.is_open_at(hours, request.get("time"))
+    if admitted is False:
+        return "blocked", "ACCESS_CLOSED"
+    if (admitted is not True or record.get("authorized") is not True or record.get("verified") is not True
             or record.get("expired") or record.get("stale")
-            or not _refs(record) or not set(_refs(record)).intersection(_refs(props))
+            or not set(_refs(record)).intersection(_refs(props))
             or record.get("access") != "open" or props.get("verified") is not True):
         return "insufficient_data", "ACCESS_UNVERIFIED"
-    hours = props.get("open_conditions")
-    if hours == "always":
-        return "ok", "OK"
-    # Check actual local-time availability via the same policy as route edges.
-    time = (scope.get("walk_request") or {}).get("time")
-    admitted = spatial.is_open_at(hours, time)
-    if admitted is None:
-        return "insufficient_data", "ACCESS_UNVERIFIED"
-    return ("ok", "OK") if admitted else ("blocked", "ACCESS_CLOSED")
+    return "ok", "OK"
 
 
 def _compile(scope, catalog, action, action_ref, variant, origin):
@@ -284,7 +294,9 @@ def _compile(scope, catalog, action, action_ref, variant, origin):
         props = obj["properties"]
         if props.get("locked") or props.get("protected") or props.get("protection_status") == "protected":
             return stop("blocked", "LOCKED_OR_PROTECTED")
-        if not obj.get("geometry") or obj["geometry"].get("type") not in _GEOM.get(props["kind"], ()):
+        data = obj.get("geometry")
+        if (not isinstance(data, dict) or data.get("type") not in _GEOM.get(props.get("kind"), ())
+                or not isinstance(data.get("coordinates"), (list, tuple)) or not data["coordinates"]):
             return stop("insufficient_data", "INVALID_FEATURE_GEOMETRY")
     if op == "connect":
         if any(catalog[r]["properties"].get("kind") != "gate" for r in refs[1:]) or refs[1] == refs[2]:
@@ -314,32 +326,14 @@ def _compile(scope, catalog, action, action_ref, variant, origin):
         if (not network or not scope.get("walk_request") or network.get("crs") != scope["crs"]
                 or not isinstance(network.get("nodes"), list) or not isinstance(network.get("edges"), list)):
             return stop("insufficient_data", "WALK_NETWORK_MISSING")
-        for gate_ref in refs[1:]:
-            status, reason = _gate_status(scope, gate_ref, catalog[gate_ref]["properties"])
-            if status != "ok":
-                return stop(status, reason)
-        access = (scope.get("evidence") or {}).get(ref, {}).get("corridor_permission", {})
-        if access.get("access") in {"private", "closed", "forbidden"}:
-            return stop("blocked", "ACCESS_CLOSED")
-        if (access.get("authorized") is not True or access.get("verified") is not True
-                or access.get("access") != "open" or access.get("expired") or access.get("stale")
-                or not set(_refs(access)).intersection(_refs(p))):
-            return stop("insufficient_data", "ACCESS_UNVERIFIED")
-        opened = spatial.is_open_at(p.get("open_conditions"), scope["walk_request"].get("time"))
-        if opened is not True:
-            return stop("insufficient_data", "ACCESS_UNVERIFIED") if opened is None else stop("blocked", "ACCESS_CLOSED")
-    if op == "organize_courtyard":
-        access = (scope.get("evidence") or {}).get(ref, {}).get("courtyard_access", {})
-        if access.get("access") in {"closed", "forbidden", "private"}:
-            return stop("blocked", "ACCESS_CLOSED")
-        if (access.get("authorized") is not True or access.get("verified") is not True
-                or access.get("expired") or access.get("stale") or access.get("access") != "open"
-                or not set(_refs(access)).intersection(_refs(p))):
-            return stop("insufficient_data", "ACCESS_UNVERIFIED")
-    if op == "open_existing_gate":
-        status, reason = _gate_status(scope, ref, p)
-        if status != "ok":
-            return stop(status, reason)
+    if op in {"open_existing_gate", "connect", "organize_courtyard"}:
+        checks = {key: _access_status(scope, key, catalog[key]["properties"]) for key in refs}
+        row["access_review_refs"] = [key for key, (status, _) in checks.items() if status != "ok"]
+        # Never report a conditional path if a later gate is positively closed.
+        for state in ("blocked", "insufficient_data"):
+            for status, reason in checks.values():
+                if status == state:
+                    return stop(status, reason)
     if op not in _NOTES:
         if p.get("kind") == "building" and not (p.get("protected") is False or p.get("protection_status") == "clear"):
             return stop("insufficient_data", "PROTECTION_UNVERIFIED")
@@ -375,13 +369,26 @@ def _resolve_conflicts(compiled):
 
 
 
-def _walking(scope, compiled):
+def _walking(scope, catalog, compiled):
     """Baseline excludes proposed edges; compare only like-for-like OD and time."""
     network, request = scope.get("walk_network"), scope.get("walk_request")
     if (not network or not request or network.get("crs") != scope["crs"]
             or not isinstance(network.get("nodes"), list) or not isinstance(network.get("edges"), list)):
         return {}, {}
     start, end = request.get("start_ref"), request.get("end_ref")
+    # Existing edge admission cannot override a gate closure. Work on a copy:
+    # replaying the other variant must not inherit even a temporary closure.
+    network = deepcopy(network)
+    gates = {k: _access_status(scope, k, f["properties"])[0] for k, f in catalog.items()
+             if f["properties"].get("kind") == "gate"}
+    for edge in network["edges"]:
+        if not isinstance(edge, dict):
+            return {}, {}
+        states = {gates.get(edge.get(k)) for k in ("from_ref", "to_ref")}
+        if "blocked" in states:
+            edge["access_status"] = "closed"
+        elif "insufficient_data" in states and edge.get("access_status") == "verified":
+            edge["access_status"] = "unverified"
     baseline = spatial.shortest_walk(network, start, end, request)
     candidate = deepcopy(network)
     levels = {n.get("node_ref"): n.get("level") for n in network["nodes"] if isinstance(n, dict)}
@@ -421,7 +428,9 @@ def _metrics(scope, catalog, compiled, baseline, after, survey_count):
     condition = after.get("conditional_distance_m")
     courts = [fp for row, _, fp in compiled if row["op"] == "organize_courtyard" and row["status"] == "ok"]
     area = spatial.union_area(courts, scope["crs"]).get("area_m2") if courts else 0.0
-    buildings = [f["properties"] for f in catalog.values() if f["properties"]["kind"] == "building"]
+    if any(row["op"] == "organize_courtyard" and row["status"] != "ok" for row, _, _ in compiled):
+        area = None
+    buildings = [f["properties"] for f in catalog.values() if f["properties"].get("kind") == "building"]
     discussed = {r["feature_ref"] for r, _, _ in compiled if r["op"] == "discuss_removal" and r["status"] == "ok"}
     discussion_ratio = None
     if (scope.get("building_inventory_complete") is True and buildings and
@@ -453,14 +462,15 @@ def _metrics(scope, catalog, compiled, baseline, after, survey_count):
 def _evaluate(scope, catalog, variant, label, spec):
     compiled = [_compile(scope, catalog, action, key, variant, origin) for key, action, origin in spec]
     _resolve_conflicts(compiled)
-    baseline, after = _walking(scope, compiled)
+    baseline, after = _walking(scope, catalog, compiled)
     features, rows, surveys = [], [], []
     for row, geometry, _ in compiled:
         rows.append(row)
         if row["status"] == "insufficient_data" or row["op"] in _NOTES:
             reason = row["reason_code"] if row["status"] != "ok" else (
                 "DISCUSSION_ONLY" if row["op"] == "discuss_removal" else "VERIFY_ON_SITE")
-            surveys.append(_survey(row["feature_ref"], reason, row["evidence_refs"]))
+            for ref in row.get("access_review_refs") or [row["feature_ref"]]:
+                surveys.append(_survey(ref, reason, _refs(catalog[ref]["properties"])))
         if geometry is not None and row["reason_code"] not in {"INVALID_FEATURE_GEOMETRY", "INVALID_GEOMETRY_OR_CRS"}:
             props = {k: v for k, v in row.items() if k != "action"}
             features.append({"type": "Feature", "id": row["id"], "properties": props, "geometry": geometry})
