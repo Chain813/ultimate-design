@@ -340,3 +340,243 @@ def clear_context() -> dict[str, Any]:
     res = engine.clear_osm_context(get_active_project_id())
     clear_all_caches()
     return {"status": "ok", **res}
+
+
+def _bbox_around_center(lon: float, lat: float, radius_m: float) -> tuple[float, float, float, float]:
+    import math
+
+    rad = max(300.0, min(5000.0, float(radius_m)))
+    dlat = rad / 111320.0
+    dlon = rad / max(1e-6, 111320.0 * math.cos(math.radians(lat)))
+    return (lon - dlon, lat - dlat, lon + dlon, lat + dlat)
+
+
+@router.post("/auto-hydrate")
+def auto_hydrate_region_async(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+    """Auto-download/cache local provincial OSM SHP and 3D buildings for a newly selected region."""
+    from src.engines.china_gis_catalog import PROVINCE_BY_ADCODE, PROVINCE_BY_ID
+
+    proj_id = str(payload.get("project_id") or "").strip() or get_active_project_id()
+    province_code = str(payload.get("province_code") or "").strip()
+    province_id = str(payload.get("province_id") or "").strip().lower()
+    city_name = str(payload.get("city_name") or "").strip()
+    radius_m = float(payload.get("radius_m", 1500.0))
+    buffer_m = float(payload.get("buffer_m", 1200.0))
+    root = _resolve_root(payload.get("download_root"))
+
+    entry = PROVINCE_BY_ADCODE.get(province_code) or PROVINCE_BY_ID.get(province_id)
+    if entry is None and (province_id or province_code or city_name):
+        for candidate in (province_id, province_code, city_name):
+            if not candidate:
+                continue
+            try:
+                entry = resolve_province_selection([candidate])[0]
+                break
+            except ValueError:
+                continue
+
+    explicit_bbox: tuple[float, float, float, float] | None = None
+    raw_bbox = payload.get("bbox")
+    if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
+        try:
+            b = tuple(float(v) for v in raw_bbox)
+            if b[0] < b[2] and b[1] < b[3]:
+                explicit_bbox = b  # type: ignore[assignment]
+        except (TypeError, ValueError):
+            explicit_bbox = None
+
+    if explicit_bbox is None:
+        raw_center = payload.get("center")
+        if isinstance(raw_center, (list, tuple)) and len(raw_center) == 2:
+            try:
+                explicit_bbox = _bbox_around_center(float(raw_center[0]), float(raw_center[1]), radius_m)
+            except (TypeError, ValueError):
+                explicit_bbox = None
+
+    if explicit_bbox is None:
+        from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+        explicit_bbox = get_spatial_engine_v2().get_project_bbox(proj_id)
+
+    if explicit_bbox is None:
+        raise HTTPException(status_code=422, detail="未获取到有效地区坐标范围，无法自动加载当地数据。")
+
+    region_label = city_name or (entry.name_zh if entry else "当前地区")
+
+    def _worker(ctx: JobContext) -> dict[str, Any]:
+        from desktop.backend.routers.building_extract import _apply_extracted_buildings_to_project
+        from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+        engine = get_spatial_engine_v2()
+        shp_mounted = False
+        bldg_count = 0
+        bldg_source = ""
+        notes: list[str] = []
+        latest_version: int | None = None
+
+        # Step 1: Local cached or downloaded provincial OSM SHP
+        if entry is not None:
+            ctx.check_cancelled()
+            ctx.update(progress=5, message=f"正在检查本地 {entry.name_zh} SHP 缓存…")
+            osm_dir: Path | None = None
+            for item in list_local_downloads(download_root=root):
+                if item.get("kind") in ("osm_province", "osm_shp") and item.get("province_id") == entry.id:
+                    cand_raw = str(item.get("extract_dir") or item.get("output_path") or "").strip()
+                    if not cand_raw:
+                        continue
+                    cand = Path(cand_raw)
+                    if cand.is_dir():
+                        audit = inspect_shapefile_dir(cand)
+                        if not any(i["severity"] == "error" for i in audit["issues"]):
+                            osm_dir = cand
+                            break
+
+            if osm_dir is None:
+                ctx.update(
+                    progress=8,
+                    message=f"正在下载当地数据：{entry.name_zh} OSM SHP（约 {entry.approx_mb} MB）…",
+                )
+                try:
+                    dl = download_province_osm(
+                        entry.id,
+                        source="auto",
+                        download_root=root,
+                        progress_cb=lambda pct, msg: ctx.update(
+                            progress=min(48, 8 + int(pct * 0.40)),
+                            message=f"正在下载当地数据：{msg}",
+                            log=msg,
+                        ),
+                        check_cancelled=ctx.check_cancelled,
+                    )
+                    osm_dir = Path(str(dl["output_path"]))
+                except Exception as exc:
+                    notes.append(f"SHP 下载跳过：{exc}")
+
+            if osm_dir is not None and osm_dir.is_dir():
+                ctx.check_cancelled()
+                ctx.update(progress=52, message=f"正在裁切并挂载 {region_label} 当地 SHP 图层…")
+                try:
+                    meta = engine.mount_osm_context(
+                        osm_dir,
+                        buffer_m=buffer_m,
+                        province_id=entry.id,
+                        region_name=entry.name_zh,
+                        project_id=proj_id,
+                        explicit_bbox=explicit_bbox,
+                    )
+                    clear_all_caches()
+                    shp_mounted = True
+                    latest_version = meta.get("project_version")
+                except Exception as exc:
+                    notes.append(f"SHP 挂载跳过：{exc}")
+
+        # Step 2: Local 62-city buildings first -> GlobalBuildingAtlas 2025 fallback
+        ctx.check_cancelled()
+        ctx.update(progress=60, message=f"正在加载 {region_label} 当地 3D 建筑…")
+        city62_matched = False
+        if city_name:
+            try:
+                from src.engines.city62_buildings import extract_city62_for_bbox, scan_city62_catalog
+
+                cat = scan_city62_catalog(download_root=root)
+                avail_cities = [
+                    str(c.get("city") or "")
+                    for c in (cat.get("cities") or [])
+                    if c.get("city")
+                ]
+                matched = [c for c in avail_cities if c in city_name or city_name.rstrip("市区县") in c]
+                if matched:
+                    city62_matched = True
+                    ctx.update(progress=66, message=f"正在裁切本地 62 城真楼层建筑（{matched[0]}）…")
+                    res62 = extract_city62_for_bbox(
+                        [matched[0]],
+                        bbox=explicit_bbox,
+                        download_root=root,
+                        max_buildings=50000,
+                        include_geojson=False,
+                        progress_cb=lambda pct, msg: ctx.update(
+                            progress=min(92, 66 + int(pct * 0.25)),
+                            message=f"正在加载当地建筑：{msg}",
+                        ),
+                        check_cancelled=ctx.check_cancelled,
+                    )
+                    if res62["summary"]["building_count"] > 0:
+                        apply_res = _apply_extracted_buildings_to_project(
+                            geojson_path=res62["output_path"],
+                            target_mode="osm_context_enrich",
+                            proj_id=proj_id,
+                            source_label="city62_local",
+                            data_year="2018-2020",
+                            snapshot_date="2018-2020",
+                            region_name=matched[0],
+                            attribution="本地 62 城真楼层建筑白模",
+                            buffer_m=buffer_m,
+                        )
+                        bldg_count = int(res62["summary"]["building_count"])
+                        bldg_source = "city62_local"
+                        latest_version = apply_res.get("project_version") or latest_version
+            except Exception as exc:
+                notes.append(f"62 城本地建筑跳过：{exc}")
+
+        if not city62_matched or bldg_count == 0:
+            ctx.check_cancelled()
+            ctx.update(progress=68, message=f"正在下载当地数据：{region_label} 3D 建筑（GlobalBuildingAtlas）…")
+            try:
+                from src.engines.gba_buildings import (
+                    GBA_CITATION,
+                    GBA_DATA_YEAR,
+                    query_gba_buildings_for_bbox,
+                    save_gba_extraction,
+                )
+
+                res_gba = query_gba_buildings_for_bbox(
+                    explicit_bbox,
+                    max_buildings=30000,
+                    progress_cb=lambda pct, msg: ctx.update(
+                        progress=min(94, 68 + int(pct * 0.25)),
+                        message=f"正在下载当地数据：{msg}",
+                    ),
+                    check_cancelled=ctx.check_cancelled,
+                )
+                if res_gba["summary"]["building_count"] > 0:
+                    out_path = save_gba_extraction(res_gba, tag=proj_id, download_root=root)
+                    apply_res = _apply_extracted_buildings_to_project(
+                        geojson_path=out_path,
+                        target_mode="osm_context_enrich",
+                        proj_id=proj_id,
+                        source_label="gba_2025",
+                        data_year=GBA_DATA_YEAR,
+                        snapshot_date=GBA_DATA_YEAR,
+                        region_name=f"GBA 2025 ({region_label})",
+                        attribution=GBA_CITATION,
+                        buffer_m=buffer_m,
+                    )
+                    bldg_count = int(res_gba["summary"]["building_count"])
+                    bldg_source = "gba_2025"
+                    latest_version = apply_res.get("project_version") or latest_version
+            except Exception as exc:
+                notes.append(f"在线 3D 建筑跳过：{exc}")
+
+        if not shp_mounted and bldg_count == 0:
+            raise RuntimeError("未能加载当地 SHP 或建筑数据（" + "；".join(notes or ["网络或本地数据不可用"]) + "）")
+
+        done_parts: list[str] = []
+        if shp_mounted:
+            done_parts.append("当地 SHP 底图已挂载")
+        if bldg_count > 0:
+            done_parts.append(f"3D 建筑 {bldg_count:,} 栋已加载")
+        summary_msg = f"{region_label} 当地数据已就绪：" + "，".join(done_parts)
+        ctx.update(progress=100, message=summary_msg)
+        return {
+            "status": "ok",
+            "project_id": proj_id,
+            "shp_mounted": shp_mounted,
+            "building_count": bldg_count,
+            "building_source": bldg_source,
+            "project_version": latest_version,
+            "notes": notes,
+        }
+
+    jm = get_job_manager()
+    job = jm.submit_job(name=f"自动加载 {region_label} 当地建筑与 SHP", category="region_auto_hydrate", fn=_worker)
+    return {"status": "ok", "job": job, "job_id": job["job_id"]}

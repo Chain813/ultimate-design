@@ -19,6 +19,7 @@ import io
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import re
 import time
@@ -34,7 +35,9 @@ from src.config.paths import get_writable_gis_downloads_dir
 
 logger = logging.getLogger("ultimateDESIGN.gba_buildings")
 
-GBA_BASE_URL = "https://data.source.coop/tge-labs/globalbuildingatlas-lod1"
+_DEFAULT_GBA_UPSTREAM_URL = "https://data.source.coop/tge-labs/globalbuildingatlas-lod1"
+GBA_BASE_URL = _DEFAULT_GBA_UPSTREAM_URL
+DEFAULT_CN_GBA_BASE_URL = ""
 GBA_LICENSE = "CC-BY-NC-4.0"
 GBA_DATA_YEAR = "2025"
 GBA_CITATION = (
@@ -401,13 +404,198 @@ def _confidence_from_variance(var_val: Any) -> float:
         return 0.65
 
 
+def get_gba_cn_mirror_base_url() -> str:
+    """Return configured China domestic OSS/CDN mirror base URL for GBA 2025 tiles, or empty string."""
+    for env_key in ("UD_GBA_CN_MIRROR_URL", "UD_OSS_GBA_BASE_URL"):
+        raw = os.environ.get(env_key)
+        if raw is None:
+            continue
+        val = raw.strip().rstrip("/")
+        if val.lower() in ("0", "off", "none", "false", "disabled"):
+            return ""
+        if val.startswith(("http://", "https://")):
+            return val
+    return DEFAULT_CN_GBA_BASE_URL
+
+
+def get_gba_candidate_base_urls(explicit_base_url: str | None = None) -> list[str]:
+    """Resolve ordered candidate base URLs (domestic OSS/proxy mirror first, Source Coop fallback)."""
+    if explicit_base_url and explicit_base_url.strip().rstrip("/") != _DEFAULT_GBA_UPSTREAM_URL:
+        return [explicit_base_url.strip().rstrip("/")]
+    active_upstream = GBA_BASE_URL.strip().rstrip("/")
+    if active_upstream != _DEFAULT_GBA_UPSTREAM_URL:
+        return [active_upstream]
+    cn_base = get_gba_cn_mirror_base_url()
+    urls: list[str] = []
+    if cn_base:
+        urls.append(cn_base)
+    if active_upstream and active_upstream not in urls:
+        urls.append(active_upstream)
+    return urls
+
+
+def _read_single_gba_tile(
+    url: str,
+    *,
+    tname: str,
+    min_lon: float,
+    min_lat: float,
+    max_lon: float,
+    max_lat: float,
+    clip_poly: Any,
+    fh: float,
+    remaining_budget: int,
+    start_bldg_id: int,
+    base_pct: int,
+    total_tiles: int,
+    sess: requests.Session,
+    progress_cb: Callable[[int, str], None] | None = None,
+    check_cancelled: Callable[[], None] | None = None,
+) -> tuple[list[dict[str, Any]], int, int, bool]:
+    """Read matching row groups for one GBA tile URL, returning (features, bytes, reqs, hit)."""
+    hf = _HttpRangeFile(url, session=sess, check_cancelled=check_cancelled)
+    pf = pq.ParquetFile(hf)
+    rg0 = pf.metadata.row_group(0) if pf.num_row_groups > 0 else None
+    col_map = {rg0.column(i).path_in_schema: i for i in range(rg0.num_columns)} if rg0 else {}
+
+    matching_rgs: list[int] = []
+    for rg_i in range(pf.num_row_groups):
+        rg = pf.metadata.row_group(rg_i)
+        if all(k in col_map for k in ("bbox.xmin", "bbox.xmax", "bbox.ymin", "bbox.ymax")):
+            st_xmin = rg.column(col_map["bbox.xmin"]).statistics
+            st_xmax = rg.column(col_map["bbox.xmax"]).statistics
+            st_ymin = rg.column(col_map["bbox.ymin"]).statistics
+            st_ymax = rg.column(col_map["bbox.ymax"]).statistics
+            if (
+                st_xmin
+                and st_xmax
+                and st_ymin
+                and st_ymax
+                and st_xmin.has_min_max
+                and st_xmax.has_min_max
+                and st_ymin.has_min_max
+                and st_ymax.has_min_max
+            ):
+                if (
+                    st_xmin.min > max_lon
+                    or st_xmax.max < min_lon
+                    or st_ymin.min > max_lat
+                    or st_ymax.max < min_lat
+                ):
+                    continue
+        matching_rgs.append(rg_i)
+
+    if not matching_rgs:
+        return [], hf.bytes_fetched, hf.request_count, False
+
+    avail_names = set(pf.schema_arrow.names)
+    read_cols = [c for c in ("id", "height", "var", "source", "bbox", "geometry") if c in avail_names]
+    tile_features: list[dict[str, Any]] = []
+
+    for chunk_idx, rg_i in enumerate(matching_rgs, start=1):
+        if check_cancelled:
+            check_cancelled()
+        if progress_cb:
+            sub_pct = base_pct + 10 + int((chunk_idx / max(1, len(matching_rgs))) * (75 / max(1, total_tiles)))
+            progress_cb(
+                min(92, sub_pct),
+                f"正在裁剪拉取 {tname} 命中分块 {chunk_idx}/{len(matching_rgs)}（已提取 {start_bldg_id - 1 + len(tile_features):,} 栋）…",
+            )
+        tbl = pf.read_row_group(rg_i, columns=read_cols)
+        if "bbox" in tbl.column_names:
+            b_col = tbl["bbox"]
+            mask = pc.and_(
+                pc.and_(
+                    pc.less_equal(pc.struct_field(b_col, "xmin"), max_lon),
+                    pc.greater_equal(pc.struct_field(b_col, "xmax"), min_lon),
+                ),
+                pc.and_(
+                    pc.less_equal(pc.struct_field(b_col, "ymin"), max_lat),
+                    pc.greater_equal(pc.struct_field(b_col, "ymax"), min_lat),
+                ),
+            )
+            tbl = tbl.filter(mask)
+        if tbl.num_rows == 0:
+            continue
+
+        geom_list = tbl["geometry"].to_pylist()
+        h_list = tbl["height"].to_pylist() if "height" in tbl.column_names else [None] * len(geom_list)
+        var_list = tbl["var"].to_pylist() if "var" in tbl.column_names else [None] * len(geom_list)
+        src_list = tbl["source"].to_pylist() if "source" in tbl.column_names else ["gba"] * len(geom_list)
+        id_list = tbl["id"].to_pylist() if "id" in tbl.column_names else [None] * len(geom_list)
+
+        for raw_g, raw_h, raw_v, raw_s, raw_id in zip(geom_list, h_list, var_list, src_list, id_list):
+            if len(tile_features) >= remaining_budget:
+                break
+            if not raw_g:
+                continue
+            try:
+                geom = from_wkb(raw_g) if isinstance(raw_g, (bytes, bytearray, memoryview)) else None
+                if geom is None or geom.is_empty:
+                    continue
+                if not geom.is_valid:
+                    geom = geom.buffer(0)
+                if geom.is_empty or not geom.intersects(clip_poly):
+                    continue
+            except Exception:
+                continue
+            if geom.geom_type not in ("Polygon", "MultiPolygon"):
+                continue
+
+            h_valid = False
+            h_val = 12.0
+            try:
+                hf_raw = float(raw_h)
+                if math.isfinite(hf_raw) and 1.5 <= hf_raw <= 600.0:
+                    h_val = round(hf_raw, 2)
+                    h_valid = True
+            except (TypeError, ValueError):
+                pass
+
+            var_clean: float | None = None
+            try:
+                if raw_v is not None:
+                    vf = float(raw_v)
+                    if math.isfinite(vf) and vf >= 0.0:
+                        var_clean = round(vf, 3)
+            except (TypeError, ValueError):
+                pass
+
+            floor_est = max(1, int(round(h_val / fh)))
+            conf = _confidence_from_variance(var_clean) if h_valid else 0.35
+            tile_features.append({
+                "type": "Feature",
+                "properties": {
+                    "bldg_id": start_bldg_id + len(tile_features),
+                    "gba_id": str(raw_id or ""),
+                    "height_m": h_val,
+                    "floor": floor_est,
+                    "height_estimated": not h_valid,
+                    "floor_estimated": True,
+                    "height_method": "gba_2025_lod1" if h_valid else "default_fallback",
+                    "height_confidence": conf,
+                    "height_source": "gba_2025",
+                    "height_var": var_clean,
+                    "gba_footprint_source": str(raw_s or ""),
+                    "data_source": "gba_2025",
+                    "data_year": GBA_DATA_YEAR,
+                    "source_citation": GBA_CITATION,
+                },
+                "geometry": shapely_mapping(geom),
+            })
+        if len(tile_features) >= remaining_budget:
+            break
+
+    return tile_features, hf.bytes_fetched, hf.request_count, True
+
+
 def query_gba_buildings_for_bbox(
     bbox: tuple[float, float, float, float],
     *,
     floor_height_m: float = 3.2,
     max_buildings: int = 50000,
     max_span_deg: float = 0.25,
-    base_url: str = GBA_BASE_URL,
+    base_url: str | None = None,
     progress_cb: Callable[[int, str], None] | None = None,
     check_cancelled: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
@@ -425,6 +613,7 @@ def query_gba_buildings_for_bbox(
         )
     fh = max(2.4, min(5.0, float(floor_height_m or 3.2)))
     tile_names = gba_tile_names_for_bbox(min_lon, min_lat, max_lon, max_lat)
+    candidate_bases = get_gba_candidate_base_urls(base_url)
     clip_poly = shapely_box(min_lon, min_lat, max_lon, max_lat)
 
     features: list[dict[str, Any]] = []
@@ -440,155 +629,58 @@ def query_gba_buildings_for_bbox(
                 break
             if check_cancelled:
                 check_cancelled()
-            url = f"{base_url.rstrip('/')}/{tname}"
             base_pct = int(((t_idx - 1) / max(1, len(tile_names))) * 85)
             if progress_cb:
                 progress_cb(max(5, base_pct + 5), f"正在读取 GlobalBuildingAtlas (2025) 索引 {tname}…")
 
-            try:
-                hf = _HttpRangeFile(url, session=sess, check_cancelled=check_cancelled)
-            except FileNotFoundError:
-                logger.info("GBA tile %s not present (likely ocean/unmapped); skipping.", tname)
-                continue
-
-            pf = pq.ParquetFile(hf)
-            rg0 = pf.metadata.row_group(0) if pf.num_row_groups > 0 else None
-            col_map = {rg0.column(i).path_in_schema: i for i in range(rg0.num_columns)} if rg0 else {}
-
-            matching_rgs: list[int] = []
-            for rg_i in range(pf.num_row_groups):
-                rg = pf.metadata.row_group(rg_i)
-                if all(k in col_map for k in ("bbox.xmin", "bbox.xmax", "bbox.ymin", "bbox.ymax")):
-                    st_xmin = rg.column(col_map["bbox.xmin"]).statistics
-                    st_xmax = rg.column(col_map["bbox.xmax"]).statistics
-                    st_ymin = rg.column(col_map["bbox.ymin"]).statistics
-                    st_ymax = rg.column(col_map["bbox.ymax"]).statistics
-                    if (
-                        st_xmin
-                        and st_xmax
-                        and st_ymin
-                        and st_ymax
-                        and st_xmin.has_min_max
-                        and st_xmax.has_min_max
-                        and st_ymin.has_min_max
-                        and st_ymax.has_min_max
-                    ):
-                        if (
-                            st_xmin.min > max_lon
-                            or st_xmax.max < min_lon
-                            or st_ymin.min > max_lat
-                            or st_ymax.max < min_lat
-                        ):
-                            continue
-                matching_rgs.append(rg_i)
-
-            if not matching_rgs:
-                total_bytes_fetched += hf.bytes_fetched
-                total_reqs += hf.request_count
-                continue
-
-            tiles_hit.append(tname)
-            avail_names = set(pf.schema_arrow.names)
-            read_cols = [c for c in ("id", "height", "var", "source", "bbox", "geometry") if c in avail_names]
-
-            # Read matching row groups in small chunks so cancellation and progress stay responsive
-            for chunk_idx, rg_i in enumerate(matching_rgs, start=1):
-                if check_cancelled:
-                    check_cancelled()
-                if progress_cb:
-                    sub_pct = base_pct + 10 + int((chunk_idx / max(1, len(matching_rgs))) * (75 / max(1, len(tile_names))))
-                    progress_cb(
-                        min(92, sub_pct),
-                        f"正在裁剪拉取 {tname} 命中分块 {chunk_idx}/{len(matching_rgs)}（已提取 {len(features):,} 栋）…",
+            last_err: Exception | None = None
+            tile_done = False
+            for cand_idx, cand_base in enumerate(candidate_bases):
+                url = f"{cand_base}/{tname}"
+                try:
+                    t_feats, b_fetched, r_cnt, hit = _read_single_gba_tile(
+                        url,
+                        tname=tname,
+                        min_lon=min_lon,
+                        min_lat=min_lat,
+                        max_lon=max_lon,
+                        max_lat=max_lat,
+                        clip_poly=clip_poly,
+                        fh=fh,
+                        remaining_budget=max_buildings - len(features),
+                        start_bldg_id=len(features) + 1,
+                        base_pct=base_pct,
+                        total_tiles=len(tile_names),
+                        sess=sess,
+                        progress_cb=progress_cb,
+                        check_cancelled=check_cancelled,
                     )
-                tbl = pf.read_row_group(rg_i, columns=read_cols)
-                if "bbox" in tbl.column_names:
-                    b_col = tbl["bbox"]
-                    mask = pc.and_(
-                        pc.and_(
-                            pc.less_equal(pc.struct_field(b_col, "xmin"), max_lon),
-                            pc.greater_equal(pc.struct_field(b_col, "xmax"), min_lon),
-                        ),
-                        pc.and_(
-                            pc.less_equal(pc.struct_field(b_col, "ymin"), max_lat),
-                            pc.greater_equal(pc.struct_field(b_col, "ymax"), min_lat),
-                        ),
-                    )
-                    tbl = tbl.filter(mask)
-                if tbl.num_rows == 0:
-                    continue
-
-                geom_list = tbl["geometry"].to_pylist()
-                h_list = tbl["height"].to_pylist() if "height" in tbl.column_names else [None] * len(geom_list)
-                var_list = tbl["var"].to_pylist() if "var" in tbl.column_names else [None] * len(geom_list)
-                src_list = tbl["source"].to_pylist() if "source" in tbl.column_names else ["gba"] * len(geom_list)
-                id_list = tbl["id"].to_pylist() if "id" in tbl.column_names else [None] * len(geom_list)
-
-                for raw_g, raw_h, raw_v, raw_s, raw_id in zip(geom_list, h_list, var_list, src_list, id_list):
-                    if len(features) >= max_buildings:
-                        break
-                    if not raw_g:
-                        continue
-                    try:
-                        geom = from_wkb(raw_g) if isinstance(raw_g, (bytes, bytearray, memoryview)) else None
-                        if geom is None or geom.is_empty:
-                            continue
-                        if not geom.is_valid:
-                            geom = geom.buffer(0)
-                        if geom.is_empty or not geom.intersects(clip_poly):
-                            continue
-                    except Exception:
-                        continue
-                    if geom.geom_type not in ("Polygon", "MultiPolygon"):
-                        continue
-
-                    # GBA uses negative/sentinel (-999) for invalid heights
-                    h_valid = False
-                    h_val = 12.0
-                    try:
-                        hf_raw = float(raw_h)
-                        if math.isfinite(hf_raw) and 1.5 <= hf_raw <= 600.0:
-                            h_val = round(hf_raw, 2)
-                            h_valid = True
-                    except (TypeError, ValueError):
-                        pass
-
-                    var_clean: float | None = None
-                    try:
-                        if raw_v is not None:
-                            vf = float(raw_v)
-                            if math.isfinite(vf) and vf >= 0.0:
-                                var_clean = round(vf, 3)
-                    except (TypeError, ValueError):
-                        pass
-
-                    floor_est = max(1, int(round(h_val / fh)))
-                    conf = _confidence_from_variance(var_clean) if h_valid else 0.35
-                    features.append({
-                        "type": "Feature",
-                        "properties": {
-                            "bldg_id": len(features) + 1,
-                            "gba_id": str(raw_id or ""),
-                            "height_m": h_val,
-                            "floor": floor_est,
-                            "height_estimated": not h_valid,
-                            "floor_estimated": True,
-                            "height_method": "gba_2025_lod1" if h_valid else "default_fallback",
-                            "height_confidence": conf,
-                            "height_source": "gba_2025",
-                            "height_var": var_clean,
-                            "gba_footprint_source": str(raw_s or ""),
-                            "data_source": "gba_2025",
-                            "data_year": GBA_DATA_YEAR,
-                            "source_citation": GBA_CITATION,
-                        },
-                        "geometry": shapely_mapping(geom),
-                    })
-                if len(features) >= max_buildings:
+                    total_bytes_fetched += b_fetched
+                    total_reqs += r_cnt
+                    if hit:
+                        tiles_hit.append(tname)
+                        features.extend(t_feats)
+                    tile_done = True
                     break
+                except FileNotFoundError as exc:
+                    last_err = exc
+                    if cand_idx + 1 < len(candidate_bases):
+                        logger.debug("GBA tile %s missing on %s; trying fallback.", tname, cand_base)
+                        continue
+                    logger.info("GBA tile %s not present (likely ocean/unmapped); skipping.", tname)
+                    tile_done = True
+                    break
+                except Exception as exc:
+                    if exc.__class__.__name__ == "JobCancelledError":
+                        raise
+                    last_err = exc
+                    if cand_idx + 1 < len(candidate_bases):
+                        logger.warning("GBA mirror %s failed for %s (%s); falling back.", cand_base, tname, exc)
+                        continue
+                    raise
 
-            total_bytes_fetched += hf.bytes_fetched
-            total_reqs += hf.request_count
+            if not tile_done and last_err is not None:
+                raise last_err
 
     observed_features = [f for f in features if not f["properties"]["height_estimated"]]
     observed_heights = [float(f["properties"]["height_m"]) for f in observed_features]

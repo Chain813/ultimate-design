@@ -538,6 +538,7 @@ class SpatialEngineV2:
         province_id: str = "",
         region_name: str = "",
         project_id: str | None = None,
+        explicit_bbox: tuple[float, float, float, float] | None = None,
     ) -> dict[str, Any]:
         """Mount a provincial OSM Shapefile directory as materialized 3D context around the project."""
         from src.core.osm_context_fusion import mount_osm_context_layers
@@ -561,6 +562,7 @@ class SpatialEngineV2:
                 snapshot_date=snapshot_date,
                 province_id=province_id,
                 region_name=region_name,
+                explicit_bbox=explicit_bbox,
             )
             self._bump_version(proj_id)
             self._mvt_cache.clear()
@@ -3514,6 +3516,82 @@ class SpatialEngineV2:
                 "total_count": total_count,
                 "truncated": len(features) < total_count,
             }
+
+    def get_layer_gdf(
+        self,
+        layer: str,
+        limit: int | None = 50000,
+        project_id: str | None = None,
+    ) -> tuple[Any, int]:
+        """Fast direct DuckDB WKB -> GeoDataFrame loader for formal exports (skips GeoJSON round-trip)."""
+        import geopandas as gpd
+        import shapely
+
+        clean_layer = (layer or "").strip().lower()
+        if clean_layer in ("plots", "fused_plots"):
+            fc = self.get_fused_plots_geojson(project_id=project_id)
+            feats = fc.get("features") or []
+            total_c = int(fc.get("total_count", len(feats)))
+            if not feats:
+                return None, total_c
+            gdf = gpd.GeoDataFrame.from_features(feats, crs="EPSG:4326")
+            return (gdf if not gdf.empty else None), max(total_c, len(gdf))
+
+        proj_id = self._resolve_project_id(project_id)
+        plock = self._get_project_lock(proj_id)
+
+        with plock:
+            self.ensure_project_initialized(proj_id)
+            conn = self._get_connection(proj_id)
+
+            if not self._table_exists(conn, clean_layer):
+                raise ValueError(f"Unknown spatial layer: {layer}")
+
+            cols_info = conn.execute(f'DESCRIBE "{clean_layer}"').fetchall()
+            all_col_names = [str(c[0]) for c in cols_info]
+            prop_cols = [
+                c
+                for c in all_col_names
+                if c not in ("geom", "min_lon", "min_lat", "max_lon", "max_lat")
+            ]
+            select_cols = ", ".join(f'"{c}"' for c in prop_cols)
+            total_row = conn.execute(f'SELECT COUNT(*) FROM "{clean_layer}"').fetchone()
+            total_count = int(total_row[0] or 0) if total_row else 0
+            if total_count == 0:
+                return None, 0
+
+            order_parts: list[str] = []
+            for pk_cand in ("bldg_id", "road_id", "lu_id", "plot_id", "water_id", "rail_id", "poi_id", "id"):
+                if pk_cand in all_col_names:
+                    order_parts.append(f'"{pk_cand}"')
+                    break
+            for b_col in ("min_lon", "min_lat", "max_lon", "max_lat"):
+                if b_col in all_col_names:
+                    order_parts.append(f'"{b_col}"')
+            if "geom" in all_col_names:
+                order_parts.append("ST_AsWKB(geom)")
+            order_sql = f" ORDER BY {', '.join(order_parts)}" if order_parts else ""
+
+            if select_cols:
+                sql = f'SELECT {select_cols}, ST_AsWKB(geom) AS _wkb FROM "{clean_layer}"{order_sql}'
+            else:
+                sql = f'SELECT ST_AsWKB(geom) AS _wkb FROM "{clean_layer}"{order_sql}'
+
+            if limit is None:
+                df = conn.execute(sql).fetchdf()
+            else:
+                df = conn.execute(f"{sql} LIMIT ?", [max(1, int(limit))]).fetchdf()
+
+            if df.empty:
+                return None, total_count
+
+            wkb_series = df.pop("_wkb")
+            wkb_vals = [bytes(v) if isinstance(v, (bytearray, memoryview)) else v for v in wkb_series.tolist()]
+            geoms = shapely.from_wkb(wkb_vals, on_invalid="ignore")
+            gdf = gpd.GeoDataFrame(df, geometry=geoms, crs="EPSG:4326")
+            if gdf.empty:
+                return None, total_count
+            return gdf, max(total_count, len(gdf))
 
     def ingest_local_file(
         self,

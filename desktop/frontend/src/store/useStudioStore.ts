@@ -41,6 +41,24 @@ let _plotsReqSeq = 0;
 let _inFlightJobsPromise: Promise<void> | null = null;
 let _jobsReqSeq = 0;
 let _urbanDrawReqSeq = 0;
+let _regionHydrateSeq = 0;
+let _regionHydrateTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearRegionHydrateTimer() {
+  if (_regionHydrateTimer !== null) {
+    clearTimeout(_regionHydrateTimer);
+    _regionHydrateTimer = null;
+  }
+}
+
+export interface RegionHydrateJobState {
+  jobId: string | null;
+  projectId: string;
+  label: string;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  progress: number;
+  message: string;
+}
 
 // Labels can veto mismatches, never establish ownership. The sidecar verifies
 // the wallet's credential and session epoch around its own upstream request.
@@ -337,6 +355,7 @@ export interface StudioStoreState {
   mvtRevision: number;
   showOsmContext: boolean;
   osmContextMeta: OsmContextMeta | null;
+  regionHydrateJob: RegionHydrateJobState | null;
   mapDrawMode: MapDrawMode;
   syntaxScopePolygon: GeoJsonFeature | null;
   urbanDrawSession: UrbanDrawSessionInfo | null;
@@ -356,6 +375,18 @@ export interface StudioStoreState {
   setShowOsmContext: (show: boolean) => void;
   setOsmContextMeta: (meta: OsmContextMeta | null) => void;
   refreshOsmContextStatus: () => Promise<void>;
+  startRegionAutoHydrate: (payload: {
+    project_id: string;
+    province_code?: string;
+    province_id?: string;
+    city_name?: string;
+    center?: [number, number];
+    bbox?: [number, number, number, number];
+    radius_m?: number;
+    buffer_m?: number;
+  }) => Promise<void>;
+  cancelRegionAutoHydrate: () => Promise<void>;
+  dismissRegionHydrateBanner: () => void;
   setMapDrawMode: (mode: MapDrawMode) => void;
   setSyntaxScopePolygon: (poly: GeoJsonFeature | null) => void;
   setSidebarCollapsed: (value: boolean) => void;
@@ -444,6 +475,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   mvtRevision: 1,
   showOsmContext: true,
   osmContextMeta: null,
+  regionHydrateJob: null,
   mapDrawMode: "none",
   syntaxScopePolygon: null,
   urbanDrawSession: null,
@@ -529,6 +561,138 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
     } catch {
       // Ignore if backend is offline or older overlay
     }
+  },
+
+  startRegionAutoHydrate: async (payload) => {
+    const seq = ++_regionHydrateSeq;
+    clearRegionHydrateTimer();
+    const label = (payload.city_name || payload.province_code || "当前地区").trim();
+    set({
+      regionHydrateJob: {
+        jobId: null,
+        projectId: payload.project_id,
+        label,
+        status: "running",
+        progress: 2,
+        message: `正在下载当地数据：准备 ${label} 建筑与 SHP…`,
+      },
+    });
+
+    try {
+      const submitRes = await apiPost<any>("/api/v1/gis-catalog/auto-hydrate", payload);
+      if (seq !== _regionHydrateSeq) return;
+      const jobId = String(submitRes?.job_id || submitRes?.job?.job_id || "").trim();
+      if (!jobId) {
+        throw new Error("未能启动当地数据自动下载任务。");
+      }
+      set((state) => (
+        state.regionHydrateJob
+          ? { regionHydrateJob: { ...state.regionHydrateJob, jobId } }
+          : state
+      ));
+
+      const poll = async () => {
+        if (seq !== _regionHydrateSeq) return;
+        try {
+          const jobRes = await apiGet<any>(`/api/v1/system/jobs/${encodeURIComponent(jobId)}`);
+          if (seq !== _regionHydrateSeq) return;
+          const job = jobRes?.job ?? jobRes;
+          const rawStatus = String(job?.status || "running").toLowerCase();
+          const status: RegionHydrateJobState["status"] =
+            rawStatus === "succeeded" || rawStatus === "completed"
+              ? "completed"
+              : rawStatus === "failed" || rawStatus === "cancelled" || rawStatus === "queued"
+                ? rawStatus
+                : "running";
+          const progress = Math.max(0, Math.min(100, Number(job?.progress ?? 0)));
+          const message = String(job?.message || job?.error || "正在下载当地数据…");
+
+          set({
+            regionHydrateJob: {
+              jobId,
+              projectId: payload.project_id,
+              label,
+              status,
+              progress: status === "completed" ? 100 : progress,
+              message,
+            },
+          });
+
+          if (status === "running" || status === "queued") {
+            _regionHydrateTimer = setTimeout(() => { void poll(); }, 1200);
+            return;
+          }
+
+          if (status === "completed") {
+            const result = job?.result || {};
+            if (get().activeProjectId === payload.project_id) {
+              get().setShowOsmContext(true);
+              get().bumpMvtRevision(typeof result.project_version === "number" ? result.project_version : undefined);
+              void Promise.all([
+                get().refreshOsmContextStatus(),
+                get().refreshSystemHud(),
+                get().refreshFusedPlots(true),
+              ]);
+            }
+            _regionHydrateTimer = setTimeout(() => {
+              if (seq === _regionHydrateSeq) {
+                set({ regionHydrateJob: null });
+              }
+            }, 6000);
+          }
+        } catch {
+          if (seq === _regionHydrateSeq) {
+            _regionHydrateTimer = setTimeout(() => { void poll(); }, 2000);
+          }
+        }
+      };
+
+      _regionHydrateTimer = setTimeout(() => { void poll(); }, 800);
+    } catch (cause) {
+      if (seq !== _regionHydrateSeq) return;
+      set({
+        regionHydrateJob: {
+          jobId: null,
+          projectId: payload.project_id,
+          label,
+          status: "failed",
+          progress: 0,
+          message: cause instanceof Error ? cause.message : "当地数据自动加载失败。",
+        },
+      });
+    }
+  },
+
+  cancelRegionAutoHydrate: async () => {
+    const current = get().regionHydrateJob;
+    if (!current) return;
+    const seq = ++_regionHydrateSeq;
+    clearRegionHydrateTimer();
+    if (current.jobId) {
+      try {
+        await apiPost(`/api/v1/system/jobs/${encodeURIComponent(current.jobId)}/cancel`, {});
+      } catch {
+        // Best-effort cancel
+      }
+    }
+    if (seq === _regionHydrateSeq) {
+      set({
+        regionHydrateJob: {
+          ...current,
+          status: "cancelled",
+          message: "已取消当地数据下载。",
+        },
+      });
+    }
+  },
+
+  dismissRegionHydrateBanner: () => {
+    const current = get().regionHydrateJob;
+    if (current && current.status !== "running" && current.status !== "queued") {
+      ++_regionHydrateSeq;
+      clearRegionHydrateTimer();
+    }
+    set({ regionHydrateJob: null });
   },
 
   setMapDrawMode: (mode) => set({ mapDrawMode: mode }),

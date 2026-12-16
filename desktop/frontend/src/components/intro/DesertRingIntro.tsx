@@ -151,19 +151,35 @@ export function DesertRingIntro({ onExitStart, onComplete }: DesertRingIntroProp
 
   useEffect(() => {
     if (isTransitioningRef.current) return;
-    const fwd = fwdVideoRef.current;
-    if (fwd && fwdSrc && fwd.getAttribute("data-src") !== fwdSrc) {
-      fwd.setAttribute("data-src", fwdSrc);
-      fwd.src = fwdSrc;
-      fwd.load();
+    const applyPreload = () => {
+      if (isTransitioningRef.current || exitingRef.current) return;
+      const fwd = fwdVideoRef.current;
+      if (fwd && fwdSrc && fwd.getAttribute("data-src") !== fwdSrc) {
+        fwd.setAttribute("data-src", fwdSrc);
+        fwd.src = fwdSrc;
+        fwd.load();
+      }
+      const rev = revVideoRef.current;
+      if (rev && revSrc && rev.getAttribute("data-src") !== revSrc) {
+        rev.setAttribute("data-src", revSrc);
+        rev.src = revSrc;
+        rev.load();
+      }
+    };
+    if (preloadPage === 0) {
+      applyPreload();
+      return;
     }
-    const rev = revVideoRef.current;
-    if (rev && revSrc && rev.getAttribute("data-src") !== revSrc) {
-      rev.setAttribute("data-src", revSrc);
-      rev.src = revSrc;
-      rev.load();
+    const ric = (window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number })
+      .requestIdleCallback;
+    const cic = (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
+    if (typeof ric === "function") {
+      const idleId = ric(applyPreload, { timeout: 180 });
+      return () => cic?.(idleId);
     }
-  }, [fwdSrc, revSrc]);
+    const timer = window.setTimeout(applyPreload, 40);
+    return () => window.clearTimeout(timer);
+  }, [fwdSrc, revSrc, preloadPage]);
 
   // One-time DirectComposition hardware video overlay pre-warm on Page 0 idle.
   // Windows GPU drivers incur a ~275-320ms synchronous stall in DCLayerTree::CommitAndClearPendingOverlays

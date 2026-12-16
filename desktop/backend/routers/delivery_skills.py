@@ -1174,10 +1174,15 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
             return full_gdf.iloc[:cap].copy(), total_c
         return (full_gdf if total_c > 0 else None), total_c
 
+    def _load_engine_layer(layer_name: str, cap: int | None) -> tuple[gpd.GeoDataFrame | None, int]:
+        if hasattr(engine, "get_layer_gdf"):
+            return engine.get_layer_gdf(layer_name, limit=cap)
+        return _fc_to_gdf(engine.get_layer_geojson(layer_name, limit=cap))
+
     # 1. 01_BOUNDARY (active DuckDB boundary first -> static GIS fallback)
     bnd_gdf, bnd_total = (None, 0)
     try:
-        bnd_gdf, bnd_total = _fc_to_gdf(engine.get_layer_geojson("boundary", limit=None))
+        bnd_gdf, bnd_total = _load_engine_layer("boundary", None)
     except Exception:
         bnd_gdf, bnd_total = (None, 0)
     if bnd_gdf is None and demo:
@@ -1203,7 +1208,7 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
     bldg_cap = int(body.max_buildings) if body.max_buildings is not None else None
     bldg_gdf, bldg_total = (None, 0)
     try:
-        bldg_gdf, bldg_total = _fc_to_gdf(engine.get_layer_geojson("buildings", limit=bldg_cap))
+        bldg_gdf, bldg_total = _load_engine_layer("buildings", bldg_cap)
     except Exception:
         bldg_gdf, bldg_total = (None, 0)
     if bldg_gdf is None and demo:
@@ -1275,7 +1280,7 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
     road_cap = int(body.max_roads) if body.max_roads is not None else None
     roads_gdf, roads_total = (None, 0)
     try:
-        roads_gdf, roads_total = _fc_to_gdf(engine.get_layer_geojson("roads", limit=road_cap))
+        roads_gdf, roads_total = _load_engine_layer("roads", road_cap)
     except Exception:
         roads_gdf, roads_total = (None, 0)
     if roads_gdf is None and demo:
@@ -1308,7 +1313,7 @@ def post_stage13_export_dxf(req: Stage13ExportDxfRequest | None = None) -> dict[
     lu_cap = int(body.max_landuse) if body.max_landuse is not None else None
     lu_gdf, lu_total = (None, 0)
     try:
-        lu_gdf, lu_total = _fc_to_gdf(engine.get_layer_geojson("landuse", limit=lu_cap))
+        lu_gdf, lu_total = _load_engine_layer("landuse", lu_cap)
     except Exception:
         lu_gdf, lu_total = (None, 0)
     if lu_gdf is None and demo:

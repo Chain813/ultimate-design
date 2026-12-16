@@ -74,8 +74,16 @@ export function MapStageHost({
 
   useLayoutEffect(() => {
     measure();
-    const sizeObserver = new ResizeObserver(measure);
-    const visibilityObserver = new MutationObserver(measure);
+    let rafId = 0;
+    const scheduleMeasure = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        measure();
+      });
+    };
+    const sizeObserver = new ResizeObserver(scheduleMeasure);
+    const visibilityObserver = new MutationObserver(scheduleMeasure);
     if (hostRef.current) sizeObserver.observe(hostRef.current);
     for (const overlay of [sidebarRef?.current, inspectorRef?.current]) {
       if (!overlay) continue;
@@ -83,6 +91,7 @@ export function MapStageHost({
       visibilityObserver.observe(overlay, { attributes: true, attributeFilter: ["class", "hidden", "style"] });
     }
     return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
       sizeObserver.disconnect();
       visibilityObserver.disconnect();
     };

@@ -13,15 +13,20 @@ import secrets
 import threading
 from time import monotonic
 
-import duckdb
 from fastapi import HTTPException
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
 from desktop.backend.project_layer_settings import LayerConflict, _active_dir, _checked_file, _settings
 from src.__version__ import __version__ as APP_VERSION
-from src.core import spatial_engine_v2
-from src.engines.white_model_renderer import scene_geometry_sha256
+
+
+def __getattr__(name: str):
+    if name == "spatial_engine_v2":
+        from src.core import spatial_engine_v2
+
+        return spatial_engine_v2
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 SCENE_VERSION = 1
 _TTL = 300
@@ -87,6 +92,9 @@ def stamp(pid: str, revision: int | None = None) -> Stamp:
     """Check the *live* registry, not merely the middleware's request-scoped binding."""
     if not pid or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", pid):
         raise HTTPException(409, _STALE)
+    import duckdb
+    from src.core import spatial_engine_v2
+
     engine = spatial_engine_v2.get_spatial_engine_v2()
     try:
         with engine._lock:
@@ -178,6 +186,10 @@ def verify(approved: Approved) -> None:
     key = approved.selection
     if approved.expires <= monotonic() or approved.stamp != stamp(key.project_id, key.spec.revision):
         raise HTTPException(409, _STALE)
+    import duckdb
+    from src.core import spatial_engine_v2
+    from src.engines.white_model_renderer import scene_geometry_sha256
+
     engine = spatial_engine_v2.get_spatial_engine_v2()
     try:
         current = engine.get_white_model_scene(

@@ -16,7 +16,8 @@ from fastapi import HTTPException
 
 from desktop.backend.project_layer_settings import LayerConflict, _active_dir
 from src.core.runtime_adapter import get_active_project_id
-from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID
+
+DEFAULT_PROJECT_ID = "changchun_default"
 
 _EXT = {"dxf": ".dxf", "drawing": ".png", "a3": ".png", "report": ".docx", "guideline": ".docx"}
 

@@ -20,6 +20,7 @@ export function ProjectCreateForm({ onCreated }: { onCreated?: () => void }) {
   const [province, setProvince] = useState("");
   const [city, setCity] = useState("");
   const [label, setLabel] = useState("");
+  const [autoHydrate, setAutoHydrate] = useState(true);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
   const busy = useRef(false);
@@ -61,6 +62,20 @@ export function ProjectCreateForm({ onCreated }: { onCreated?: () => void }) {
         } } : {}),
       });
       if (!created) return;
+      if (!demo && region && autoHydrate) {
+        const state = useStudioStore.getState();
+        const selectedCityName = region.cities.find(c => c.id === city)?.name;
+        const vp = state.projectViewport;
+        const center = vp?.nav_center ?? vp?.center ?? undefined;
+        const bbox = vp?.bbox ?? vp?.fit_bbox ?? undefined;
+        void state.startRegionAutoHydrate({
+          project_id: state.activeProjectId,
+          province_code: region.code,
+          city_name: selectedCityName || (manual ? label.trim() : "") || region.name,
+          ...(center ? { center } : {}),
+          ...(bbox ? { bbox } : {}),
+        });
+      }
       onCreated?.();
       if (!demo?.clone_default) navigateToStudio("site", "intake");
     } catch (cause) {
@@ -110,8 +125,23 @@ export function ProjectCreateForm({ onCreated }: { onCreated?: () => void }) {
           {manual && <input aria-label="城市名称（可选）" data-testid="new-project-city"
             value={label} disabled={pending} placeholder="城市名称（不自动定位）" className={field}
             onChange={event => setLabel(event.target.value)} />}
+          {region && (
+            <label className="flex items-center gap-2 rounded-md border border-[var(--sep-hairline)] bg-[var(--surface-grouped)] px-2.5 py-1.5 text-[11.5px] text-[var(--label-primary)] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                data-testid="new-project-auto-hydrate"
+                checked={autoHydrate}
+                disabled={pending}
+                onChange={event => setAutoHydrate(event.target.checked)}
+                className="h-3.5 w-3.5 accent-[var(--accent)]"
+              />
+              <span>创建后自动下载并加载当地建筑与基础 SHP</span>
+            </label>
+          )}
           <p className="text-[11px] leading-4 text-[var(--label-secondary)]">
-            仅设置空白地图初始位置，不生成研究红线或地块。手填城市不改变定位。
+            {region && autoHydrate
+              ? "创建后地图立即飞往所选地区，后台自动下载并挂载当地 SHP 底图与 3D 建筑（已缓存地区秒级加载）。"
+              : "仅设置空白地图初始位置，不生成研究红线或地块。手填城市不改变定位。"}
             {places.length > 0 && <span className="block" title="https://www.geonames.org/ · https://creativecommons.org/licenses/by/4.0/">
               离线导航仅收录部分城市。导航点：GeoNames（CC BY 4.0，坐标已换算取整）。
             </span>}

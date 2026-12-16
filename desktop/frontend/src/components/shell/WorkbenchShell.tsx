@@ -29,7 +29,11 @@ export function WorkbenchShell({ commandOpen, onToggleCommand, onCloseCommand }:
   const sidebar = useRef<HTMLElement>(null);
   const inspector = useRef<HTMLElement>(null);
   const mapControls = useRef<HTMLDivElement>(null);
-  const { activeProjectId, activeStudio, activeInspectorTab, sidebarCollapsed, inspectorOpen, introVisible, setInspectorOpen, setInspectorPaneMode } = useStudioStore();
+  const {
+    activeProjectId, activeStudio, activeInspectorTab, sidebarCollapsed, inspectorOpen, introVisible,
+    setInspectorOpen, setInspectorPaneMode,
+    regionHydrateJob, cancelRegionAutoHydrate, dismissRegionHydrateBanner,
+  } = useStudioStore();
   const tab = activeInspectorTab;
   const mapStudio = isMapStudio(activeStudio);
   const targets = { stageTarget, inspectorTarget, tab };
@@ -42,6 +46,72 @@ export function WorkbenchShell({ commandOpen, onToggleCommand, onCloseCommand }:
     <MapStageHost studio={activeStudio} paused={introVisible} sidebarRef={sidebar} inspectorRef={inspector} inspectorControlsRef={mapControls}
       onOpenInspector={() => { setInspectorOpen(true); setInspectorPaneMode("inspector"); }} />
     <UnifiedToolbar />
+    {regionHydrateJob && (
+      <div
+        role="status"
+        aria-live="polite"
+        data-testid="region-hydrate-banner"
+        className="pointer-events-auto absolute left-1/2 top-[74px] z-30 w-[min(440px,calc(100vw-32px))] -translate-x-1/2 rounded-xl border border-[var(--sep-hairline)] bg-[var(--surface-paper)]/95 px-3.5 py-2.5 shadow-lg backdrop-blur-md"
+      >
+        <div className="flex items-center justify-between gap-2 text-[12px]">
+          <div className="flex min-w-0 items-center gap-2">
+            {(regionHydrateJob.status === "running" || regionHydrateJob.status === "queued") ? (
+              <span className="inline-block h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-[var(--accent)] border-t-transparent" />
+            ) : regionHydrateJob.status === "completed" ? (
+              <span className="inline-block h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-500" />
+            ) : (
+              <span className="inline-block h-2.5 w-2.5 shrink-0 rounded-full bg-amber-500" />
+            )}
+            <span className="truncate font-semibold text-[var(--label-primary)]">
+              {(regionHydrateJob.status === "running" || regionHydrateJob.status === "queued")
+                ? `正在下载当地数据 · ${regionHydrateJob.label}`
+                : regionHydrateJob.status === "completed"
+                ? `当地数据已加载 · ${regionHydrateJob.label}`
+                : regionHydrateJob.status === "cancelled"
+                ? `已取消下载 · ${regionHydrateJob.label}`
+                : `当地数据加载提示 · ${regionHydrateJob.label}`}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <span className="tabular-nums text-[11px] font-medium text-[var(--label-secondary)]">
+              {Math.round(regionHydrateJob.progress)}%
+            </span>
+            {(regionHydrateJob.status === "running" || regionHydrateJob.status === "queued") ? (
+              <button
+                type="button"
+                onClick={() => { void cancelRegionAutoHydrate(); }}
+                className="rounded px-1.5 py-0.5 text-[11px] text-[var(--label-secondary)] hover:bg-[var(--surface-grouped)] hover:text-[var(--label-primary)]"
+              >
+                取消
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={dismissRegionHydrateBanner}
+                className="rounded px-1.5 py-0.5 text-[11px] text-[var(--label-secondary)] hover:bg-[var(--surface-grouped)] hover:text-[var(--label-primary)]"
+              >
+                关闭
+              </button>
+            )}
+          </div>
+        </div>
+        <p className="mt-1 truncate text-[11px] text-[var(--label-secondary)]" title={regionHydrateJob.message}>
+          {regionHydrateJob.message}
+        </p>
+        <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-grouped)]">
+          <div
+            className={`h-full rounded-full transition-all duration-300 ${
+              regionHydrateJob.status === "completed"
+                ? "bg-emerald-500"
+                : regionHydrateJob.status === "failed"
+                ? "bg-amber-500"
+                : "bg-[var(--accent)]"
+            }`}
+            style={{ width: `${Math.max(4, Math.min(100, regionHydrateJob.progress))}%` }}
+          />
+        </div>
+      </div>
+    )}
     <FloatingSidebar sidebarRef={sidebar} onCommand={onToggleCommand} />
     <ContextTools toolsRef={inspector} />
     <InspectorDrawer setFeatureTarget={setInspectorTarget}

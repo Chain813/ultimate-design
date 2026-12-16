@@ -770,36 +770,47 @@ def segment_buildings_segformer(
             bldg_idx = int(k)
             break
 
-    total_tiles = len(ys) * len(xs)
+    tiles: list[tuple[int, int, int, int, int, int]] = []
+    for y0 in ys:
+        y1 = min(H, y0 + tile_size)
+        ph = y1 - y0
+        for x0 in xs:
+            x1 = min(W, x0 + tile_size)
+            pw = x1 - x0
+            tiles.append((y0, x0, y1, x1, ph, pw))
+
+    total_tiles = len(tiles)
+    batch_size = 8 if device == "cuda" else 4
     done = 0
-    with torch.no_grad():
-        for y0 in ys:
-            for x0 in xs:
-                if check_cancelled:
-                    check_cancelled()
-                y1 = min(H, y0 + tile_size)
-                x1 = min(W, x0 + tile_size)
+    with torch.inference_mode():
+        for start in range(0, total_tiles, batch_size):
+            if check_cancelled:
+                check_cancelled()
+            batch_meta = tiles[start : start + batch_size]
+            batch_imgs: list[Image.Image] = []
+            for y0, x0, y1, x1, ph, pw in batch_meta:
                 patch = rgb[y0:y1, x0:x1]
-                ph, pw, _ = patch.shape
                 if ph < tile_size or pw < tile_size:
                     padded = np.zeros((tile_size, tile_size, 3), dtype=np.uint8)
                     padded[:ph, :pw] = patch
-                    pil_patch = Image.fromarray(padded)
+                    batch_imgs.append(Image.fromarray(padded))
                 else:
-                    pil_patch = Image.fromarray(patch)
+                    batch_imgs.append(Image.fromarray(patch))
 
-                inputs = processor(images=pil_patch, return_tensors="pt")
-                inputs = {k: v.to(device) for k, v in inputs.items()}
-                logits = model(**inputs).logits
-                up = F.interpolate(logits, size=(tile_size, tile_size), mode="bilinear", align_corners=False)
-                probs = torch.softmax(up, dim=1)[0, bldg_idx].detach().cpu().numpy()
+            inputs = processor(images=batch_imgs, return_tensors="pt")
+            inputs = {k: v.to(device) for k, v in inputs.items()}
+            logits = model(**inputs).logits
+            up = F.interpolate(logits, size=(tile_size, tile_size), mode="bilinear", align_corners=False)
+            batch_probs = torch.softmax(up, dim=1)[:, bldg_idx].detach().cpu().numpy()
 
-                prob_sum[y0:y1, x0:x1] += probs[:ph, :pw] * win2d[:ph, :pw]
+            for bi, (y0, x0, y1, x1, ph, pw) in enumerate(batch_meta):
+                prob_sum[y0:y1, x0:x1] += batch_probs[bi, :ph, :pw] * win2d[:ph, :pw]
                 weight_sum[y0:y1, x0:x1] += win2d[:ph, :pw]
-                done += 1
-                if progress_cb:
-                    pct = 25 + int((done / max(1, total_tiles)) * 45)
-                    progress_cb(pct, f"SegFormer-B0 深度学习分割推理中（切片 {done}/{total_tiles}，设备 {device}）…")
+
+            done += len(batch_meta)
+            if progress_cb:
+                pct = 25 + int((done / max(1, total_tiles)) * 45)
+                progress_cb(pct, f"SegFormer-B0 深度学习分割推理中（切片 {done}/{total_tiles}，设备 {device}）…")
 
     prob = prob_sum / np.maximum(weight_sum, 1e-6)
     mask = prob >= float(prob_threshold)

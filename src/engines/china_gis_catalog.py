@@ -33,6 +33,7 @@ DATA_REPO = "Chain813/ultimate-design-gis-data"
 DEFAULT_RELEASE_TAG = "gis-data-china-202612"
 DEFAULT_DATA_YEAR = "2026"
 DEFAULT_SNAPSHOT_MONTH = "2026-12"
+DEFAULT_CN_MIRROR_BASE_URL = ""
 GITHUB_CATALOG_RAW_URL = (
     f"https://raw.githubusercontent.com/{DATA_REPO}/main/catalog.json"
 )
@@ -580,20 +581,37 @@ def download_file_resumable(
     raise RuntimeError(f"下载失败（已重试 {max_retries} 次）：{last_err}")
 
 
-def fetch_remote_mirror_catalog(timeout_sec: int = 8) -> dict[str, Any] | None:
-    """Optionally fetch latest `catalog.json` from the dedicated data repository."""
-    try:
-        resp = requests.get(
-            GITHUB_CATALOG_RAW_URL,
-            headers={"User-Agent": USER_AGENT},
-            timeout=timeout_sec,
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            if isinstance(data, dict) and isinstance(data.get("provinces"), list):
-                return data
-    except Exception as exc:
-        logger.debug("Remote mirror catalog unavailable (%s); using built-in defaults.", exc)
+def get_cn_mirror_base_url() -> str:
+    """Return configured China domestic OSS/CDN mirror base URL (no trailing slash), or empty string."""
+    for env_key in ("UD_GIS_CN_MIRROR_URL", "UD_OSS_GIS_BASE_URL"):
+        raw = os.environ.get(env_key)
+        if raw is None:
+            continue
+        val = raw.strip().rstrip("/")
+        if val.lower() in ("0", "off", "none", "false", "disabled"):
+            return ""
+        if val.startswith(("http://", "https://")):
+            return val
+    return DEFAULT_CN_MIRROR_BASE_URL
+
+
+def fetch_remote_mirror_catalog(timeout_sec: int = 6) -> dict[str, Any] | None:
+    """Optionally fetch latest `catalog.json` (preferring configured domestic OSS/CDN mirror)."""
+    cn_base = get_cn_mirror_base_url()
+    urls = [f"{cn_base}/catalog.json"] if cn_base else [GITHUB_CATALOG_RAW_URL]
+    for url in urls:
+        try:
+            resp = requests.get(
+                url,
+                headers={"User-Agent": USER_AGENT},
+                timeout=timeout_sec,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict) and isinstance(data.get("provinces"), list):
+                    return data
+        except Exception as exc:
+            logger.debug("Remote mirror catalog unavailable at %s (%s).", url, exc)
     return None
 
 
@@ -691,19 +709,23 @@ def download_province_osm(
     staging_dir = root / "staging"
     staging_dir.mkdir(parents=True, exist_ok=True)
 
+    cn_base = get_cn_mirror_base_url()
     # Fetch remote catalog only when mirror source may be used and not pre-fetched by batch caller
     remote_meta = (
         remote_manifest
         if remote_manifest is not None
-        else (fetch_remote_mirror_catalog() if source in ("auto", "github") else None)
+        else (fetch_remote_mirror_catalog() if source in ("auto", "github", "cn_mirror") else None)
     )
     release_tag = str((remote_meta or {}).get("release_tag") or DEFAULT_RELEASE_TAG)
     mirror_month = str((remote_meta or {}).get("snapshot_month") or DEFAULT_SNAPSHOT_MONTH)
     mirror_sha: str | None = None
     mirror_url = entry.github_mirror_url(release_tag, mirror_month)
+    cn_mirror_url = f"{cn_base}/{entry.github_asset_name(mirror_month)}" if cn_base else ""
     if remote_meta:
         for item in remote_meta.get("provinces", []):
             if isinstance(item, dict) and item.get("id") == entry.id:
+                if item.get("cn_url"):
+                    cn_mirror_url = str(item["cn_url"])
                 if item.get("github_url"):
                     mirror_url = str(item["github_url"])
                 if item.get("sha256"):
@@ -715,12 +737,18 @@ def download_province_osm(
         if not (custom_url and custom_url.strip().startswith(("http://", "https://"))):
             raise ValueError("自定义下载源必须提供有效的 http(s) URL。")
         candidates.append(("custom", custom_url.strip(), None))
+    elif source == "cn_mirror":
+        if not cn_mirror_url:
+            raise ValueError("未配置国内 OSS/CDN 镜像地址（UD_GIS_CN_MIRROR_URL）。")
+        candidates.append(("cn_mirror", cn_mirror_url, mirror_sha))
     elif source == "geofabrik":
         candidates.append(("geofabrik", entry.geofabrik_url, None))
     elif source == "github":
         candidates.append(("github", mirror_url, mirror_sha))
     else:
-        # auto: Geofabrik daily latest first, GitHub snapshot archive fallback
+        # auto: China domestic OSS/CDN mirror first (if configured), then Geofabrik, then GitHub
+        if cn_mirror_url:
+            candidates.append(("cn_mirror", cn_mirror_url, mirror_sha))
         candidates.append(("geofabrik", entry.geofabrik_url, None))
         candidates.append(("github", mirror_url, mirror_sha))
 
@@ -735,7 +763,15 @@ def download_province_osm(
             check_cancelled()
         try:
             if progress_cb:
-                label = "Geofabrik 官方实时源" if src_name == "geofabrik" else ("GitHub 归档镜像" if src_name == "github" else "自定义源")
+                label = (
+                    "国内高速镜像 (OSS)"
+                    if src_name == "cn_mirror"
+                    else (
+                        "Geofabrik 官方实时源"
+                        if src_name == "geofabrik"
+                        else ("GitHub 归档镜像" if src_name == "github" else "自定义源")
+                    )
+                )
                 progress_cb(5, f"正在连接 {label} 下载 {entry.name_zh} OSM…")
 
             def _dl_cb(done_b: int, total_b: int | None, _u: str) -> None:

@@ -331,6 +331,7 @@ def mount_osm_context_layers(
     snapshot_date: str = "",
     province_id: str = "",
     region_name: str = "",
+    explicit_bbox: tuple[float, float, float, float] | None = None,
 ) -> dict[str, Any]:
     """Clip provincial OSM shapefiles around the active project and materialize fused MVT layers."""
     osm_path = Path(osm_dir)
@@ -351,7 +352,7 @@ def mount_osm_context_layers(
     data_year = data_year or (snapshot_date[:4] if snapshot_date else "2026")
     snapshot_date = snapshot_date or f"{data_year}-12"
 
-    base_bbox = resolve_project_bbox(conn)
+    base_bbox = explicit_bbox if explicit_bbox is not None else resolve_project_bbox(conn)
     if base_bbox is None:
         raise ValueError("当前项目没有任何空间红线或底图图层，无法确定 OSM 周边裁切范围。")
 

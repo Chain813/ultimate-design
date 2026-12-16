@@ -111,17 +111,38 @@ def _ensure_static_directories() -> None:
             pass
 
 
+_spatial_warmup_started = False
+_spatial_warmup_done = threading.Event()
+
+
+def _warmup_spatial_engine_bg() -> None:
+    """Restore active custom project context in background so `/api/v1/system/health` responds immediately."""
+    try:
+        from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID, get_spatial_engine_v2
+
+        engine = get_spatial_engine_v2()
+        active = engine.get_active_project()
+        if active["project_id"] != DEFAULT_PROJECT_ID:
+            engine.switch_project(active["project_id"])
+            system._sync_custom_site_context(engine, active)
+    except Exception:
+        logger.exception("Background spatial engine warmup failed.")
+    finally:
+        _spatial_warmup_done.set()
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
+    global _spatial_warmup_started
     _ensure_static_directories()
     _start_parent_watchdog_if_configured()
-    from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID, get_spatial_engine_v2
-
-    engine = get_spatial_engine_v2()
-    active = engine.get_active_project()
-    if active["project_id"] != DEFAULT_PROJECT_ID:
-        engine.switch_project(active["project_id"])
-        system._sync_custom_site_context(engine, active)
+    _spatial_warmup_done.clear()
+    _spatial_warmup_started = True
+    threading.Thread(
+        target=_warmup_spatial_engine_bg,
+        name="ud_spatial_warmup",
+        daemon=True,
+    ).start()
     yield
 
 
@@ -146,6 +167,8 @@ def create_app() -> FastAPI:
 
         route = request.url.path
         if route.startswith("/api/v1/") and not route.startswith("/api/v1/system/") and route != "/api/v1/assets/ingest/restore-default":
+            if _spatial_warmup_started and not _spatial_warmup_done.is_set():
+                _spatial_warmup_done.wait(timeout=15.0)
             with bind_project(get_active_project_id()):
                 return await call_next(request)
         return await call_next(request)

@@ -377,6 +377,11 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   }, [paused]);
   const [mapLoaded, setMapLoaded] = useState(false);
   const [offlineFallbackActive, setOfflineFallbackActive] = useState(false);
+  const [satelliteBasemap, setSatelliteBasemap] = useState(false);
+  const satelliteBasemapRef = useRef(false);
+  useEffect(() => {
+    satelliteBasemapRef.current = satelliteBasemap;
+  }, [satelliteBasemap]);
   const [liveFps, setLiveFps] = useState<number>(
     () => (typeof window === "undefined" ? 60 : window.udDesktop?.runtimeConfig?.displayRefreshHz || 60)
   );
@@ -581,6 +586,74 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   useLayoutEffect(() => {
     mvtSettingsRef.current = { syntaxMetric, visibleLayers, styles, mvtRevision, showOsmContext, syntaxOwner };
   }, [syntaxMetric, visibleLayers, styles, mvtRevision, showOsmContext, syntaxOwner]);
+
+  const syncSatelliteBasemap = useCallback((map: maplibregl.Map, enabled: boolean) => {
+    const imgLayerId = "ud-basemap-satellite-img";
+    const lblLayerId = "ud-basemap-satellite-lbl";
+    const imgSrcId = "ud-basemap-satellite-src";
+    const lblSrcId = "ud-basemap-satellite-lbl-src";
+    const vis = enabled ? "visible" : "none";
+    const beforeId = map.getLayer("ud-layer-water") ? "ud-layer-water" : undefined;
+    const tk =
+      (typeof window !== "undefined" ? window.localStorage.getItem("ud_tianditu_tk") : "")?.trim() ||
+      String((import.meta as any).env?.VITE_TIANDITU_TK || "").trim();
+
+    try {
+      if (!map.getSource(imgSrcId)) {
+        if (!enabled) return;
+        const imgTiles = tk
+          ? [
+              `https://t0.tianditu.gov.cn/DataServer?T=img_w&x={x}&y={y}&l={z}&tk=${encodeURIComponent(tk)}`,
+              `https://t1.tianditu.gov.cn/DataServer?T=img_w&x={x}&y={y}&l={z}&tk=${encodeURIComponent(tk)}`,
+              `https://t2.tianditu.gov.cn/DataServer?T=img_w&x={x}&y={y}&l={z}&tk=${encodeURIComponent(tk)}`,
+            ]
+          : [
+              "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+            ];
+        map.addSource(imgSrcId, {
+          type: "raster",
+          tiles: imgTiles,
+          tileSize: 256,
+          maxzoom: 18,
+          attribution: tk ? "© 天地图 Tianditu" : "© Esri World Imagery (WGS-84)",
+        });
+        map.addLayer(
+          {
+            id: imgLayerId,
+            type: "raster",
+            source: imgSrcId,
+            paint: { "raster-opacity": 0.92 },
+          },
+          beforeId
+        );
+        if (tk && !map.getSource(lblSrcId)) {
+          map.addSource(lblSrcId, {
+            type: "raster",
+            tiles: [
+              `https://t0.tianditu.gov.cn/DataServer?T=cia_w&x={x}&y={y}&l={z}&tk=${encodeURIComponent(tk)}`,
+              `https://t1.tianditu.gov.cn/DataServer?T=cia_w&x={x}&y={y}&l={z}&tk=${encodeURIComponent(tk)}`,
+            ],
+            tileSize: 256,
+            maxzoom: 18,
+          });
+          map.addLayer(
+            {
+              id: lblLayerId,
+              type: "raster",
+              source: lblSrcId,
+              paint: { "raster-opacity": 0.88 },
+            },
+            beforeId
+          );
+        }
+      } else {
+        if (map.getLayer(imgLayerId)) map.setLayoutProperty(imgLayerId, "visibility", vis);
+        if (map.getLayer(lblLayerId)) map.setLayoutProperty(lblLayerId, "visibility", vis);
+      }
+    } catch {
+      // Style may still be transitioning
+    }
+  }, []);
 
   // Mount MVT sources once per project/revision. Layer changes only update the existing style.
   const attachLocalMvtLayers = useCallback(
@@ -987,6 +1060,12 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     attachLocalMvtLayers(map);
   }, [activeProjectId, mvtRevision, showOsmContext, mapLoaded, attachLocalMvtLayers, stamp, syntaxOwner]);
 
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapLoaded) return;
+    syncSatelliteBasemap(map, satelliteBasemap);
+  }, [satelliteBasemap, mapLoaded, syncSatelliteBasemap]);
+
   const frame = useMemo(() => projectFrame(activeProjectId,projectViewport), [activeProjectId,projectViewport]);
   const lastFrame = useRef("");
   useEffect(() => {
@@ -1011,9 +1090,30 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   }, [activeProjectId,frame,projectViewport,mapLoaded,initialPitch,stageHud,paused]);
 
   // Adjust paint, visibility and in-stack order without replacing MVT sources.
+  // Skip redundant re-application when resuming from `paused` if inputs have not changed.
+  const lastMvtStyleRef = useRef<{
+    map: unknown;
+    styles: unknown;
+    visibleLayers: unknown;
+    syntaxMetric: unknown;
+    attach: unknown;
+  } | null>(null);
   useEffect(() => {
     const map = mapRef.current;
-    if (!paused && map && mapLoaded) attachLocalMvtLayers(map, true);
+    if (paused || !map || !mapLoaded) return;
+    const prev = lastMvtStyleRef.current;
+    if (
+      prev &&
+      prev.map === map &&
+      prev.styles === styles &&
+      prev.visibleLayers === visibleLayers &&
+      prev.syntaxMetric === syntaxMetric &&
+      prev.attach === attachLocalMvtLayers
+    ) {
+      return;
+    }
+    lastMvtStyleRef.current = { map, styles, visibleLayers, syntaxMetric, attach: attachLocalMvtLayers };
+    attachLocalMvtLayers(map, true);
   }, [styles, visibleLayers, syntaxMetric, mapLoaded, paused, attachLocalMvtLayers]);
 
   // Smooth camera flyTo + inspector feedback pulse when selectedPlotId changes
@@ -1918,6 +2018,25 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             </span>
           </button>
         )}
+
+        <button
+          type="button"
+          onClick={() => setSatelliteBasemap((v) => !v)}
+          aria-pressed={satelliteBasemap}
+          data-testid="toggle-satellite-basemap"
+          title="在线无偏移卫星遥感底图（已配置天地图 Token 时优先走天地图，否则自动使用 Esri WGS-84 影像）"
+          className={`ud-btn-press flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold transition-all ${
+            satelliteBasemap
+              ? "bg-emerald-50 text-emerald-800 shadow-2xs border border-emerald-300"
+              : "bg-slate-900/[0.04] text-[#6e6e73] border border-transparent opacity-75 hover:opacity-100 hover:bg-white/60"
+          }`}
+        >
+          <span
+            className="w-2 h-2 rounded-full"
+            style={{ backgroundColor: satelliteBasemap ? "#059669" : "#94a3b8" }}
+          />
+          <span>卫星遥感</span>
+        </button>
       </div>
 
       {Object.values(binaryStatus).includes("failed") && (

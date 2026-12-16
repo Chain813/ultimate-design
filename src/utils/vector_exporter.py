@@ -622,22 +622,57 @@ class VectorExporter:
 
             cad_layer = normalize_layer_name(layer_key)
             layer_feat_cnt = 0
+            n_rows = len(gdf)
+            cols = gdf.columns
 
-            for _idx, row in gdf.iterrows():
-                geom = row.geometry
+            geoms = gdf.geometry.tolist()
+            fixed_tc: Optional[int] = (
+                rgb_to_truecolor(*STANDARD_GB_LAYERS[cad_layer]["rgb"])
+                if cad_layer in STANDARD_GB_LAYERS
+                else None
+            )
+            default_layer_rgb = LANDUSE_RGB.get(cad_layer, (180, 180, 180))
+            type_vals = gdf["type"].tolist() if "type" in cols else None
+            btype_vals = gdf["building_type"].tolist() if "building_type" in cols else None
+            h_vals = gdf["height_m"].tolist() if "height_m" in cols else None
+            eh_vals = gdf["effective_height_m"].tolist() if "effective_height_m" in cols else None
+            th_vals = gdf["thickness"].tolist() if "thickness" in cols else None
+            name_vals = gdf["name"].tolist() if "name" in cols else None
+            has_floor_cap = "Floor" in cols
+            floor_cap_vals = gdf["Floor"].tolist() if has_floor_cap else None
+            floor_low_vals = gdf["floor"].tolist() if (not has_floor_cap and "floor" in cols) else None
+            far_vals = gdf["planned_far"].tolist() if "planned_far" in cols else None
+
+            poly_to_dxf = self._polygon_to_dxf_polyline
+            line_to_dxf = self._line_to_dxf_polyline
+            point_to_dxf = self._point_to_dxf
+            text_to_dxf = self._text_to_dxf
+            extend_body = body_lines.extend
+            delta = 1.0 if is_metric_scale else 0.0001
+
+            for i in range(n_rows):
+                geom = geoms[i]
                 if geom is None or geom.is_empty:
                     continue
 
-                # Determine RGB color
-                lu_type = str(row.get("type", row.get("building_type", cad_layer))).upper()
-                if cad_layer in STANDARD_GB_LAYERS:
-                    rgb = STANDARD_GB_LAYERS[cad_layer]["rgb"]
+                if fixed_tc is not None:
+                    tc = fixed_tc
                 else:
-                    rgb = LANDUSE_RGB.get(lu_type, LANDUSE_RGB.get(cad_layer, (180, 180, 180)))
-                tc = rgb_to_truecolor(*rgb)
+                    raw_t = type_vals[i] if type_vals is not None else (
+                        btype_vals[i] if btype_vals is not None else cad_layer
+                    )
+                    lu_type = str(raw_t).upper()
+                    rgb = LANDUSE_RGB.get(lu_type, default_layer_rgb)
+                    tc = rgb_to_truecolor(*rgb)
 
-                # Optional 3D extrusion thickness (AutoCAD DXF Group Code 39)
-                raw_h = row.get("height_m", row.get("effective_height_m", row.get("thickness")))
+                raw_h = None
+                if h_vals is not None and h_vals[i] is not None:
+                    raw_h = h_vals[i]
+                elif eh_vals is not None and eh_vals[i] is not None:
+                    raw_h = eh_vals[i]
+                elif th_vals is not None:
+                    raw_h = th_vals[i]
+
                 extrude_h: Optional[float] = None
                 if raw_h is not None:
                     try:
@@ -647,70 +682,78 @@ class VectorExporter:
                     except (TypeError, ValueError):
                         extrude_h = None
 
-                # Recursively flatten all geometries (MultiPolygon, MultiLineString, etc.)
                 atomic_geoms = flatten_geometries(geom)
                 if atomic_geoms:
                     layer_feat_cnt += 1
 
+                raw_name = name_vals[i] if name_vals is not None else None
+                raw_floor = (
+                    floor_cap_vals[i]
+                    if floor_cap_vals is not None
+                    else (floor_low_vals[i] if floor_low_vals is not None else None)
+                )
+                raw_far = far_vals[i] if far_vals is not None else None
+
                 for gtype, gpart in atomic_geoms:
                     if gtype == "polygon":
-                        # Exterior boundary
-                        coords = list(gpart.exterior.coords)
-                        body_lines.extend(
-                            self._polygon_to_dxf_polyline(coords, cad_layer, tc, thickness=extrude_h, handle=_alloc_handle())
+                        extend_body(
+                            poly_to_dxf(gpart.exterior.coords, cad_layer, tc, thickness=extrude_h, handle=_alloc_handle())
                         )
 
-                        # Interior rings (holes/courtyards)
                         for interior in gpart.interiors:
-                            int_coords = list(interior.coords)
-                            body_lines.extend(
-                                self._polygon_to_dxf_polyline(int_coords, cad_layer, tc, thickness=extrude_h, handle=_alloc_handle())
+                            extend_body(
+                                poly_to_dxf(interior.coords, cad_layer, tc, thickness=extrude_h, handle=_alloc_handle())
                             )
 
-                        # TEXT label
-                        centroid = gpart.centroid
-                        raw_name = row.get("name")
-                        raw_floor = row.get("Floor") if "Floor" in row else row.get("floor")
                         label = ""
-                        if raw_name is not None and str(raw_name).strip() and str(raw_name).strip().lower() != "nan":
-                            label = str(raw_name).strip()
-                        elif raw_floor is not None and str(raw_floor).strip() and str(raw_floor).strip().lower() != "nan":
-                            label = str(raw_floor).strip()
+                        if raw_name is not None:
+                            s_name = str(raw_name).strip()
+                            if s_name and s_name.lower() != "nan":
+                                label = s_name
+                        if not label and raw_floor is not None:
+                            s_floor = str(raw_floor).strip()
+                            if s_floor and s_floor.lower() != "nan":
+                                label = s_floor
                         if label:
-                            if "Floor" in row and row["Floor"] is not None and str(row["Floor"]).strip().lower() != "nan" and not str(row["Floor"]).endswith("F"):
-                                label += f" ({row['Floor']}F)"
-                            elif extrude_h is not None and row.get("planned_far") is not None:
-                                label += f" H={extrude_h:.1f}m FAR={float(row['planned_far']):.2f}"
+                            if has_floor_cap and raw_floor is not None:
+                                s_fc = str(raw_floor)
+                                if s_fc.strip().lower() != "nan" and not s_fc.endswith("F"):
+                                    label += f" ({raw_floor}F)"
+                                elif extrude_h is not None and raw_far is not None:
+                                    label += f" H={extrude_h:.1f}m FAR={float(raw_far):.2f}"
+                            elif extrude_h is not None and raw_far is not None:
+                                label += f" H={extrude_h:.1f}m FAR={float(raw_far):.2f}"
                             safe_label = _prepare_text(label)
                             if safe_label:
-                                body_lines.extend(
-                                    self._text_to_dxf(centroid.x, centroid.y, safe_label, cad_layer, default_text_height, handle=_alloc_handle())
+                                centroid = gpart.centroid
+                                extend_body(
+                                    text_to_dxf(centroid.x, centroid.y, safe_label, cad_layer, default_text_height, handle=_alloc_handle())
                                 )
 
                     elif gtype == "line":
                         coords = list(gpart.coords)
-                        body_lines.extend(self._line_to_dxf_polyline(coords, cad_layer, tc, handle=_alloc_handle()))
+                        extend_body(line_to_dxf(coords, cad_layer, tc, handle=_alloc_handle()))
 
-                        raw_name = row.get("name")
-                        if raw_name is not None and str(raw_name).strip() and str(raw_name).strip().lower() != "nan":
-                            safe_label = _prepare_text(str(raw_name))
-                            if safe_label:
-                                mid_idx = len(coords) // 2
-                                mx, my = coords[mid_idx]
-                                body_lines.extend(
-                                    self._text_to_dxf(mx, my, safe_label, cad_layer, default_text_height, handle=_alloc_handle())
-                                )
+                        if raw_name is not None:
+                            s_name = str(raw_name)
+                            if s_name.strip() and s_name.strip().lower() != "nan":
+                                safe_label = _prepare_text(s_name)
+                                if safe_label:
+                                    mx, my = coords[len(coords) // 2]
+                                    extend_body(
+                                        text_to_dxf(mx, my, safe_label, cad_layer, default_text_height, handle=_alloc_handle())
+                                    )
 
                     elif gtype == "point":
-                        body_lines.extend(self._point_to_dxf(gpart.x, gpart.y, cad_layer, tc, handle=_alloc_handle()))
-                        raw_name = row.get("name")
-                        if raw_name is not None and str(raw_name).strip() and str(raw_name).strip().lower() != "nan":
-                            safe_label = _prepare_text(str(raw_name))
-                            if safe_label:
-                                delta = 1.0 if is_metric_scale else 0.0001
-                                body_lines.extend(
-                                    self._text_to_dxf(gpart.x + delta, gpart.y + delta, safe_label, cad_layer, default_text_height, handle=_alloc_handle())
-                                )
+                        extend_body(point_to_dxf(gpart.x, gpart.y, cad_layer, tc, handle=_alloc_handle()))
+                        if raw_name is not None:
+                            s_name = str(raw_name)
+                            if s_name.strip() and s_name.strip().lower() != "nan":
+                                safe_label = _prepare_text(s_name)
+                                if safe_label:
+                                    extend_body(
+                                        text_to_dxf(gpart.x + delta, gpart.y + delta, safe_label, cad_layer, default_text_height, handle=_alloc_handle())
+                                    )
 
             exported_feature_counts[cad_layer] = exported_feature_counts.get(cad_layer, 0) + layer_feat_cnt
 

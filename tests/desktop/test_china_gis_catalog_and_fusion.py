@@ -630,3 +630,102 @@ def test_audit_regressions_blank_project_bridges_fujian_and_null_payload(tmp_pat
     with TestClient(app) as client:
         r_null = client.post("/api/v1/diagnosis/spatial-syntax/run", json={"buffer_m": None, "snap_tolerance_m": None})
         assert r_null.status_code == 200
+
+
+def test_auto_hydrate_reuses_local_osm_province_cache(tmp_path: Path, monkeypatch):
+    """Ensure auto-hydrate detects `kind='osm_province'` + `extract_dir` cache and skips network download."""
+    from desktop.backend.job_manager import get_job_manager
+    from desktop.backend.routers import building_extract as bldg_router
+    from desktop.backend.routers import gis_catalog as gis_router
+    from src.engines import gba_buildings
+
+    dl_root = tmp_path / "gis_dl"
+    osm_dir = _create_synthetic_osm_dir(dl_root / "normalized" / "osm" / "2026-12" / "jilin")
+    meta = json.loads((osm_dir / "dataset_metadata.json").read_text(encoding="utf-8"))
+    meta.update({"kind": "osm_province", "province_id": "jilin", "extract_dir": str(osm_dir)})
+    (osm_dir / "dataset_metadata.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+    eng = SpatialEngineV2(projects_root=tmp_path / "hydrate_projects")
+    pid = "hydrate_cache_hit"
+    eng.create_project(project_id=pid, name="缓存复用测试", city="长春", clone_default=False)
+    eng.switch_project(pid)
+
+    called_download = False
+
+    def _forbid_download(*_args, **_kwargs):
+        nonlocal called_download
+        called_download = True
+        raise AssertionError("Should reuse cached osm_province instead of downloading")
+
+    monkeypatch.setattr(gis_router, "download_province_osm", _forbid_download)
+    monkeypatch.setattr("src.core.spatial_engine_v2.get_spatial_engine_v2", lambda: eng)
+    monkeypatch.setattr(
+        gba_buildings,
+        "query_gba_buildings_for_bbox",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("offline_skip")),
+    )
+    monkeypatch.setattr(bldg_router, "_apply_extracted_buildings_to_project", lambda **_kwargs: {})
+
+    monkeypatch.delenv("UD_SESSION_TOKEN", raising=False)
+    app = create_app()
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/gis-catalog/auto-hydrate",
+            json={
+                "project_id": pid,
+                "province_code": "220000",
+                "city_name": "长春市",
+                "bbox": [125.320, 43.880, 125.340, 43.900],
+                "download_root": str(dl_root),
+            },
+        )
+        assert resp.status_code == 200
+        job_id = resp.json()["job_id"]
+
+    import time
+
+    mgr = get_job_manager()
+    job = None
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        job = mgr.get_job(job_id)
+        if job and job.get("status") in ("succeeded", "failed", "cancelled"):
+            break
+        time.sleep(0.05)
+    assert job is not None
+    assert job["status"] == "succeeded", f"Auto-hydrate job failed: {job}"
+    assert called_download is False
+    assert job["result"]["shp_mounted"] is True
+    assert eng.get_osm_context_status(pid)["mounted"] is True
+
+
+def test_gba_cn_mirror_priority_and_404_fallback(tmp_path: Path, monkeypatch):
+    """Verify GBA 2025 tries domestic OSS/mirror first and falls back to upstream on 404/error."""
+    import src.engines.gba_buildings as gba_mod
+    from tests.desktop.test_udes01_05_building_extraction_and_range import (
+        _build_synthetic_gba_parquet,
+        _start_gba_range_server,
+    )
+
+    tile_name = "e125_n45_e130_n40.parquet"
+    raw_pq = _build_synthetic_gba_parquet(
+        tmp_path / tile_name,
+        [("g1", "osm", 18.0, 2.0, Polygon([(125.330, 43.890), (125.331, 43.890), (125.331, 43.891), (125.330, 43.891)]))],
+    )
+    server, upstream_url = _start_gba_range_server(tile_name, raw_pq)
+    # Start a second server hosting ONLY a different tile so requesting `tile_name` returns 404 on mirror
+    empty_server, mirror_url = _start_gba_range_server("e000_n05_e005_n00.parquet", raw_pq)
+    try:
+        monkeypatch.setenv("UD_GBA_CN_MIRROR_URL", mirror_url)
+        monkeypatch.setattr(gba_mod, "_DEFAULT_GBA_UPSTREAM_URL", upstream_url)
+        monkeypatch.setattr(gba_mod, "GBA_BASE_URL", upstream_url)
+
+        cands = gba_mod.get_gba_candidate_base_urls()
+        assert cands == [mirror_url, upstream_url]
+
+        res = gba_mod.query_gba_buildings_for_bbox((125.329, 43.889, 125.332, 43.892))
+        assert res["summary"]["building_count"] == 1
+        assert res["geojson"]["features"][0]["properties"]["height_m"] == 18.0
+    finally:
+        server.shutdown()
+        empty_server.shutdown()
