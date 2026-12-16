@@ -136,7 +136,16 @@ def test():
         button("查证据").click()
         page.get_by_text("本地证据 · ev1").wait_for()
         assert requests[-1][1]['evidence_kind']=='gate_access'
+        # The fieldset itself must not be the scrollport. Chromium's anonymous
+        # fieldset content box can otherwise overlap the footer at intermediate heights.
+        page.set_viewport_size({'width':960,'height':520})
+        assert page.evaluate('''()=>{
+            const field=document.querySelector("#ud-harness fieldset");
+            const source=field.parentElement;
+            return source.scrollHeight>source.clientHeight && getComputedStyle(source).overflowY==="auto";
+        }''')
         button('本地预演 A / B').click()
+        page.set_viewport_size({'width':990,'height':650})
         page.get_by_label('选入 C 案 A1').check()
         button("B").click()
         page.get_by_label('选入 C 案 B1').check()

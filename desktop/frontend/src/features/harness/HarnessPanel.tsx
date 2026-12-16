@@ -35,7 +35,7 @@ function EvidenceCard({item}:{item:Evidence}) {
 
 export function HarnessPanel({project,map,padding,onOverlay,close}:Props) {
   const panel=useRef<HTMLElement>(null);
-  const scroll=useRef<HTMLFieldSetElement>(null);
+  const scroll=useRef<HTMLDivElement>(null);
   const [fold,setFold]=useState(false);
   const [skills,setSkills]=useState<Discovery>();
   const [saved,setSaved]=useState<Summary[]>([]);
@@ -168,7 +168,8 @@ export function HarnessPanel({project,map,padding,onOverlay,close}:Props) {
       {error && <div className="mx-3 mb-2 flex gap-2 rounded-xl bg-rose-50 p-2 text-rose-800" role="alert">
         <span className="flex-1">{error}</span><button type="button" aria-label="忽略提示" onClick={()=>setError("")}><X size={14}/></button>
       </div>}
-      <fieldset ref={scroll} disabled={waiting} className="flex min-h-0 min-w-0 flex-col gap-3 overflow-y-auto overscroll-contain px-3 pb-3">
+      <div ref={scroll} className="min-h-0 min-w-0 overflow-y-auto overscroll-contain">
+      <fieldset disabled={waiting} className="flex min-w-0 flex-col gap-3 px-3 pb-3">
         {!run ? <TaskBrief project={project} available={!!skills?.configured_model_available} remote={skills?.requires_remote_consent!==false} history={saved}
           submit={build=>execute("创建任务中",async signal=>{const body=await build();signal.throwIfAborted();return createRun(body,signal);},open)}
           reopen={id=>execute("打开任务中",signal=>getRun(id,signal),next=>{if(next.run_ref!==id || !next.saved) throw Error("无法验证已另存任务。");open(next);})}/> :
@@ -245,6 +246,7 @@ export function HarnessPanel({project,map,padding,onOverlay,close}:Props) {
           </details>
         </>}
       </fieldset>
+      </div>
       {run && <footer className="shrink-0 border-t border-slate-400/25 p-2">
         {confirmLeave ? <div className={row}>丢弃临时预演？<button type="button" className={button} onClick={()=>setConfirmLeave(false)}>返回</button>
           <button type="button" className={button+" text-rose-700"} onClick={end}>确认撤回</button></div> :
