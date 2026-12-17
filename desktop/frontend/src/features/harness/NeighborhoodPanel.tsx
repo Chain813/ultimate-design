@@ -141,12 +141,14 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
     try{setCheck(await apiPost<SurveyCheck>(base+"/survey",surveyBody()));}catch(e){fail(e);}finally{setBusy("");}
   }
   async function begin(){
+    if(moving||pendingEdit)return;
     setBusy("运行");setError("");setNotice("");setCheck(undefined);setResult(undefined);setPicked("");setPos(undefined);
     try {
       setJob(await apiPost<Job>(base+"/runs",{...surveyBody(),mode,goal:goal.trim(),local_model_confirmed:mode==="configured_local"}));
     }catch(e){fail(e);}finally{setBusy("");}
   }
   async function load(id:string){
+    if(moving||pendingEdit)return;
     setBusy("读取");setError("");setNotice("");
     try{
       setResult(await apiGet<Result>(scenarioUrl(id),query));setPicked("");setPos(undefined);setMoving(false);
@@ -179,14 +181,14 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
       await localSave(await res.blob(),"15分钟生活圈_修订"+result.revision+"."+format);
     }catch(e){fail(e);}finally{setBusy("");}
   }
-  const mayRun=ready && !busy && !running && !!survey && surveyConfirmed && !!goal.trim()
+  const mayRun=ready && !busy && !running && !moving && !pendingEdit && !!survey && surveyConfirmed && !!goal.trim()
     && (mode!=="configured_local" || local?.ready);
   return <aside id="ud-harness" aria-label="15 分钟生活圈推演"
     className="ud-glass-panel pointer-events-auto absolute right-2 top-16 bottom-14 z-40 w-[min(440px,calc(100%-16px))] overflow-y-auto rounded-2xl p-3 text-xs text-slate-900 space-y-3">
     <header className="flex items-start justify-between gap-2">
       <div><h2 className="text-sm font-semibold">15 分钟生活圈推演</h2>
         <p className={hint}>保留现状，比较存量利用与新增服务点。结果是规划情景，不等于现状通行承诺。</p></div>
-      <button type="button" className={button} aria-label="关闭生活圈推演" onClick={close}><X size={14}/></button>
+      <button type="button" className={button} aria-label={moving||pendingEdit?"放弃修改并关闭":"关闭生活圈推演"} title={moving||pendingEdit?"放弃未保存的修改并关闭":undefined} onClick={close}><X size={14}/></button>
     </header>
     {!ready&&<p role="status">请先在「数据与底图」保存研究边界，再开始推演。</p>}
     {error&&<p role="alert" className="rounded-lg bg-red-100 p-2 text-red-900">{error}</p>}
@@ -230,7 +232,7 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
     </section>}
     <section className={section}><b>本项目方案档案</b>
       {saved.length===0&&<p className={hint}>暂无已保存的方案。</p>}
-      {saved.map(item=><button type="button" key={item.run_id} className={button} disabled={!!busy}
+      {saved.map(item=><button type="button" key={item.run_id} className={button} disabled={!!busy||moving||pendingEdit}
         onClick={()=>void load(item.run_id)}>打开 {item.run_id.slice(-8)} · 修订 {item.revision}{item.adopted_variant?" · 已选 "+item.adopted_variant:""}</button>)}
     </section>
     {result&&<section className={section}>
