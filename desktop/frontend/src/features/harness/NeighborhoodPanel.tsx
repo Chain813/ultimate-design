@@ -28,7 +28,7 @@ const toolLabels:Record<string,string>={inventory:"盘点调查数据",evidence_
 const reasons:Record<string,string>={CONFIRMED_BOUNDARY_REQUIRED:"请先在数据与底图中保存研究边界。",
   outside_scope:"修改超出研究边界。",locked_conflict:"修改与锁定对象冲突。",outside_parcel:"修改超出获准用地。",
   outside_corridor:"步道未落在获准通道。",SPATIAL_CHECK_FAILED:"空间校核未通过，原方案不变。",
-  STALE_PROJECT_BOUNDARY:"项目范围或数据已改变，旧草稿只读。",PROJECT_CHANGED:"项目已切换，请打开对应项目。",
+  STALE_PROJECT_BOUNDARY:"项目范围或数据已改变，旧草稿只读。", STALE_PERSISTED_INPUTS:"原始图层、调查资料或规则已改变，旧方案只读。",PROJECT_CHANGED:"项目已切换，请打开对应项目。",
   PROVIDER_UNAVAILABLE:"未能连接本机模型，请检查 Ollama 和已选模型。",
   ANOTHER_RUN_ACTIVE:"已有任务正在执行。",SURVEY_SOURCE_MISSING:"部分调研对象没有对应来源记录。",
   UNSUPPORTED_SURVEY_FIELDS:"调查文件格式不符，红线等内容应在项目中设置。",

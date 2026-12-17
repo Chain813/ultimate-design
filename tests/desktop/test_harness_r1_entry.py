@@ -67,3 +67,45 @@ def test_renderer_receipt_does_not_duplicate_origin_samples_or_include_survey():
     assert "scope" not in view and "origins" not in str(view)
     assert view["variants"]["A"]["receipt"]["metrics"]["coverage"]["unknown"] == 0
     assert result["variants"]["A"]["receipt"]["metrics"]["origins"] == [sample]
+
+def test_archive_uses_durable_project_inputs_not_cold_ram_counter(monkeypatch):
+    from desktop.backend.routers import harness_r1 as api
+
+    class ColdEngine:
+        def get_project_viewport(self, project_id):
+            return {"fit_source": "boundary", "fit_revision": "a" * 32}
+
+        def get_project_version(self, project_id):
+            return 1
+
+    scope = _survey_scope(SurveyRequest(**BODY), BOUNDARY)
+    current = "c" * 64
+    record = {"scope": scope, "stamp": {
+        **BODY, "project_input_digest": current, "input_digest": api._fingerprint(scope),
+        "rule_set_id": api.RULE_SET,
+    }}
+    monkeypatch.setattr(api, "_project_input_digest", lambda *_: current)
+    api._assert_archive(ColdEngine(), "test-project", record)
+    current = "d" * 64
+    with pytest.raises(HTTPException) as exc:
+        api._assert_archive(ColdEngine(), "test-project", record)
+    assert exc.value.status_code == 409
+
+
+def test_archive_rejects_changed_survey_even_when_primary_gis_is_unchanged(monkeypatch):
+    from desktop.backend.routers import harness_r1 as api
+
+    class Engine:
+        def get_project_viewport(self, project_id):
+            return {"fit_source": "boundary", "fit_revision": "a" * 32}
+
+    scope = _survey_scope(SurveyRequest(**BODY), BOUNDARY)
+    record = {"scope": scope, "stamp": {
+        **BODY, "project_input_digest": "c"*64, "input_digest": api._fingerprint(scope),
+        "rule_set_id": api.RULE_SET,
+    }}
+    monkeypatch.setattr(api, "_project_input_digest", lambda *_: "c"*64)
+    scope["profile"] = {"time": "21:30"}
+    with pytest.raises(HTTPException) as exc:
+        api._assert_archive(Engine(), "test-project", record)
+    assert exc.value.status_code == 409

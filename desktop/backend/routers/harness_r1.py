@@ -156,6 +156,52 @@ def _assert_reference(engine, project_id, version, revision):
         raise HTTPException(409, detail="STALE_PROJECT_BOUNDARY")
 
 
+# Stable, source-only tables, not rendered tiles, syntax caches, workspace mtime or
+# the process-local version counter. Include geometry, CRS/schema and physical attributes.
+_SOURCE_TABLES = ("boundary", "buildings", "plots", "roads", "poi", "landuse", "water", "rails")
+_SOURCE_META_KEYS = tuple("layer_source_" + name for name in _SOURCE_TABLES)
+
+
+def _project_input_digest(engine, project_id):
+    stamps = []
+    with closing(engine._connections[project_id].cursor()) as db:
+        for name in _SOURCE_TABLES:
+            # These SQL identifiers are hardcoded, never taken from an uploaded survey.
+            schema = db.execute("""
+                SELECT column_name, data_type FROM information_schema.columns
+                WHERE table_catalog=current_database() AND table_schema='main' AND table_name=?
+                ORDER BY ordinal_position
+            """, [name]).fetchall()
+            if not schema:
+                stamps.append([name, None])
+                continue
+            if not any(row[0] == "geom" and row[1].startswith("GEOMETRY") for row in schema):
+                raise HTTPException(409, detail="SOURCE_GEOMETRY_CHANGED")
+            digest, size = db.execute(f"""
+                SELECT sha256(coalesce(string_agg(fingerprint, '' ORDER BY fingerprint), '')), count(*)
+                FROM (
+                    SELECT sha256(to_json(the_row)) AS fingerprint
+                    FROM (SELECT * EXCLUDE (geom), hex(ST_AsWKB(geom)) AS r1_geom_bytes FROM main."{name}") the_row
+                )
+            """).fetchone()
+            stamps.append([name, schema, digest, size])
+        meta = db.execute("""
+            SELECT key, payload_json FROM main.stage_bus
+            WHERE stage_code='00' AND key IN (SELECT unnest(?)) ORDER BY key
+        """, [list(_SOURCE_META_KEYS)]).fetchall()
+    return _fingerprint([stamps, meta])
+
+
+def _assert_archive(engine, project_id, record):
+    stamp, scope = record.get("stamp", {}), record.get("scope")
+    current = engine.get_project_viewport(project_id)
+    if (stamp.get("project_id") != project_id or stamp.get("rule_set_id") != RULE_SET
+            or current.get("fit_source") != "boundary" or current.get("fit_revision") != stamp.get("boundary_revision")
+            or not scope or _fingerprint(scope) != stamp.get("input_digest")
+            or not stamp.get("project_input_digest")
+            or _project_input_digest(engine, project_id) != stamp["project_input_digest"]):
+        raise HTTPException(409, detail="STALE_PERSISTED_INPUTS")
+
 def _prepare(body):
     from desktop.backend.boundary_export import _snapshot, _decode
     from shapely import force_2d, union_all
@@ -181,6 +227,7 @@ def _prepare(body):
         source = _survey_scope(body, mapping(shape))
         stamp = {"project_id": body.project_id, "project_version": body.project_version,
                  "boundary_revision": body.boundary_revision, "input_digest": _fingerprint(source),
+                 "project_input_digest": _project_input_digest(engine, body.project_id),
                  "rule_set_id": RULE_SET}
         return source, stamp, context, folder
 
@@ -311,6 +358,8 @@ def _run(job, body, scope, stamp, folder):
             # Commit a pair only after final authoritative validation and stale check.
             with _project(body.project_id) as (engine, _):
                 _assert_reference(engine, body.project_id, body.project_version, body.boundary_revision)
+                if _project_input_digest(engine, body.project_id) != stamp["project_input_digest"]:
+                    raise HTTPException(409, detail="STALE_PERSISTED_INPUTS")
                 variants, comparison = _recompute(scope, staged)
                 if (not comparison.get("comparable") or set(variants) != {"A", "B"}
                         or not all(_is_ok(v["receipt"]) for v in variants.values())):
@@ -385,10 +434,9 @@ def scenarios(project_id: str):
 def scenario(run_id: str, project_id: str, revision: int | None = None):
     with _project(project_id) as (engine, folder):
         record = _handle_store(lambda: _store(folder, project_id).get(run_id, revision))
-        stamp = record["stamp"]
         try:
-            _assert_reference(engine, project_id, stamp["project_version"], stamp["boundary_revision"])
-            stale = stamp["rule_set_id"] != RULE_SET
+            _assert_archive(engine, project_id, record)
+            stale = False
         except HTTPException:
             stale = True
         return _public(record) | {"stale": stale}
@@ -406,9 +454,7 @@ def _mutate(run_id, body, operation):
         store = _store(folder, pid)
         current = _handle_store(lambda: store.get(run_id))
         stamp = current["stamp"]
-        if stamp["rule_set_id"] != RULE_SET:
-            raise HTTPException(409, detail="RULES_CHANGED")
-        _assert_reference(engine, pid, stamp["project_version"], stamp["boundary_revision"])
+        _assert_archive(engine, pid, current)
         delta = body.model_dump(exclude={"project_id", "expected_revision", "request_id"})
         if operation != "adopt":
             delta["recompute"] = _recompute
@@ -440,10 +486,7 @@ def export(run_id: str, format: Literal["gpkg", "geojson"], project_id: str, rev
         store = _store(folder, project_id)
         if revision is None:
             current = _handle_store(lambda: store.get(run_id))
-            stamp = current["stamp"]
-            if stamp["rule_set_id"] != RULE_SET:
-                raise HTTPException(409, detail="RULES_CHANGED")
-            _assert_reference(engine, project_id, stamp["project_version"], stamp["boundary_revision"])
+            _assert_archive(engine, project_id, current)
         blob = _handle_store(lambda: store.export(run_id, revision, format))
     media = "application/geopackage+sqlite3" if format == "gpkg" else "application/geo+json"
     return Response(content=blob, media_type=media,
