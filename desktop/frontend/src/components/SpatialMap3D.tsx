@@ -34,6 +34,7 @@ import { ProjectLayerPanel } from "./projectLayers/ProjectLayerPanel";
 import { classify, noData, valueFor } from "../features/analysis/analysisScene";
 import { AnalysisMap } from "../features/analysis/AnalysisMap";
 import { HarnessPanel } from "../features/harness/HarnessPanel";
+import { NeighborhoodPanel } from "../features/harness/NeighborhoodPanel";
 import type { BriefDraft } from "../features/harness/TaskBrief";
 import { type HarnessOverlay } from "../features/harness/overlay";
 import { attachNativeHarnessOverlay } from "../features/harness/nativeOverlay";
@@ -483,6 +484,8 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   const analysisKey = JSON.stringify([activeProjectId,mvtRevision,activeRoute]);
   const analysisOpen = !paused && analysisOwner === analysisKey && mapDrawMode === "none";
   const [harnessOwner, openHarness] = useState("");
+  const [harnessKind, setHarnessKind] = useState<"renewal"|"neighborhood">("renewal");
+  const neighborhoodButton = useRef<HTMLButtonElement>(null);
   const [harnessOverlay, setHarnessOverlay] = useState<HarnessOverlay|null>(null);
   const harnessKey = JSON.stringify([analysisKey,projectViewport?.project_version,projectViewport?.fit_source,projectViewport?.fit_revision]);
   const briefScope = JSON.stringify([activeProjectId,activeRoute,projectViewport?.fit_source,projectViewport?.fit_revision]);
@@ -2721,7 +2724,13 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         </div>
       )}
 
-      {harnessOpen && mapRef.current && (
+      {harnessOpen && harnessKind==="neighborhood" && mapRef.current && (
+        <NeighborhoodPanel key={harnessKey} map={mapRef.current}
+          project={{project:activeProjectId,version:projectViewport?.project_version,
+            boundaryRevision:projectViewport?.fit_source==="boundary" ? projectViewport.fit_revision ?? undefined : undefined}}
+          onOverlay={setHarnessOverlay} close={()=>{openHarness("");neighborhoodButton.current?.focus();}}/>
+      )}
+      {harnessOpen && harnessKind==="renewal" && mapRef.current && (
         <HarnessPanel key={harnessKey} briefScope={briefScope} briefDraft={briefDraft} map={mapRef.current} padding={viewportPadding}
           project={{project:activeProjectId,version:projectViewport?.project_version,
             boundaryRevision:projectViewport?.fit_source==="boundary" ? projectViewport.fit_revision : undefined}}
@@ -2786,11 +2795,17 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
               onClick={() => { setLayerDrawerOpen(!layerDrawerOpen); setSolarPopoverOpen(false); }}>
               <Layers className="size-4" /> 图层
             </button>
-            <button type="button" ref={harnessButton} className={STAGE_TOOL} aria-expanded={harnessOpen}
+            <button type="button" ref={harnessButton} className={STAGE_TOOL} aria-expanded={harnessOpen&&harnessKind==="renewal"}
               aria-controls={harnessOpen ? "ud-harness" : undefined}
               disabled={!mapLoaded || drawingMode || !activeProjectId || projectViewport?.project_id!==activeProjectId}
-              onClick={()=>{setLayerDrawerOpen(false);setSolarPopoverOpen(false);openHarness(harnessOpen ? "" : harnessKey);}}>
+              onClick={()=>{setLayerDrawerOpen(false);setSolarPopoverOpen(false);setHarnessKind("renewal");openHarness(harnessOpen&&harnessKind==="renewal" ? "" : harnessKey);}}>
               方案推演
+            </button>
+            <button type="button" ref={neighborhoodButton} className={STAGE_TOOL} aria-expanded={harnessOpen&&harnessKind==="neighborhood"}
+              aria-controls={harnessOpen&&harnessKind==="neighborhood" ? "ud-harness" : undefined}
+              disabled={!mapLoaded || drawingMode || !activeProjectId || projectViewport?.project_id!==activeProjectId}
+              onClick={()=>{setLayerDrawerOpen(false);setSolarPopoverOpen(false);setHarnessKind("neighborhood");openHarness(harnessOpen&&harnessKind==="neighborhood" ? "" : harnessKey);}}>
+              生活圈推演
             </button>
             <button type="button" className={STAGE_TOOL} aria-expanded={analysisOpen}
               disabled={!mapLoaded || harnessOpen || drawingMode || !frame?.bounds || typeof projectViewport?.project_version !== "number"}

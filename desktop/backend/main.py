@@ -200,6 +200,8 @@ def create_app() -> FastAPI:
     application.include_router(system.router)
     from desktop.backend.routers.harness_r0 import router as harness_r0_router
     application.include_router(harness_r0_router)
+    from desktop.backend.routers.harness_r1 import router as harness_r1_router
+    application.include_router(harness_r1_router)
     application.include_router(project_layers.router)
     application.include_router(project_materials.router)
     application.include_router(project_overlays.router)
