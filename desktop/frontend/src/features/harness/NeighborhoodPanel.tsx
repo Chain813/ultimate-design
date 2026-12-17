@@ -5,7 +5,7 @@ import type {GeoJsonFeatureCollection} from "../../types/api";
 import {apiGet,apiPost,buildApiUrl,ensureRuntimeInitialized,getSessionToken} from "../../services/apiClient";
 import {button,card,hint,input,primary,row,section} from "./HarnessControls";
 import {featureKey,locateOverlay,type HarnessOverlay} from "./overlay";
-import {decisionAllowed,explainReason,metricDisplay,modeLabel,pointEdit,shapeEdit} from "./neighborhoodView";
+import {decisionAllowed,entrancePreview,explainReason,metricDisplay,modeLabel,overlayCanSelect,pointEdit,shapeEdit} from "./neighborhoodView";
 
 const base="/api/v1/harness-r1";
 const maxFile=24*1024*1024;
@@ -82,9 +82,8 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
   useEffect(()=>{setAdvanced(undefined);},[picked,variant,result?.revision]);
   const comparison=result?.comparability;
   const canEdit=!!result && !result.stale && !result.adopted_variant && !busy && !running;
-  const pending=useMemo(()=>current && feature && pos
-    ? {type:"FeatureCollection" as const,features:current.features.map(f=>f!==feature?f:{...f,geometry:{type:"Point",coordinates:pos}})}
-    : current,[current,feature,pos]);
+  const pendingEdit=!!pos||advanced!==undefined;
+  const preview=useMemo(()=>current&&pos ? entrancePreview(current,picked,pos) : current,[current,picked,pos]);
   const fail=(e:unknown)=>setError(nameFor(e instanceof Error?e.message:String(e)));
   const refresh=()=>apiGet<{items:Item[]}>(base+"/scenarios",query).then(r=>setSaved(r.items));
   useEffect(()=>{
@@ -113,9 +112,10 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
     return ()=>{window.clearInterval(timer);ctrl.abort();};
   },[job?.run_id,running,project.project]);
   useEffect(()=>{
-    onOverlay(pending && !result?.stale ? {data:pending,selected:picked,pick:setPicked}:null);
+    onOverlay(preview && !result?.stale ? {data:preview,selected:picked,
+      pick:ref=>{if(overlayCanSelect(moving,pendingEdit)&&!busy)setPicked(ref);}}:null);
     return ()=>onOverlay(null);
-  },[pending,picked,result?.stale,onOverlay]);
+  },[preview,picked,result?.stale,onOverlay,moving,pendingEdit,busy]);
   useEffect(()=>{
     if(!moving) return;
     const capture=(e:MapMouseEvent)=>{
@@ -154,7 +154,7 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
     }catch(e){fail(e);}finally{setBusy("");}
   }
   async function mutate(which:"edit"|"undo"|"adopt"){
-    if(!result)return;
+    if(!result||(which!=="edit"&&(pendingEdit||moving)))return;
     setBusy(which);setError("");setNotice("");
     try{
       const editBody=which==="edit"&&picked&&(pos||feature&&advanced!==undefined) ?
@@ -168,7 +168,7 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
     }catch(e){fail(e);}finally{setBusy("");}
   }
   async function download(format:"geojson"|"gpkg"){
-    if(!result)return;
+    if(!result||pendingEdit||moving)return;
     setBusy("导出");setError("");
     try{
       await ensureRuntimeInitialized();
@@ -246,7 +246,7 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
         {(["A","B"] as const).map(v=>{
           const m=comparison?.alternatives?.[v]??result.variants?.[v]?.receipt?.metrics;
           return <div className={card} key={v}>
-            <button type="button" className={button} aria-pressed={variant===v} onClick={()=>{
+            <button type="button" className={button} aria-pressed={variant===v} disabled={pendingEdit||moving} onClick={()=>{
               setVariant(v);setPicked("");setMoving(false);setPos(undefined);setAdoptChecked(false);
             }}>看 {v} 案</button>
             <p>{m?.mode==="reuse"?"存量利用":m?.mode==="new"?"新增服务点":"规划情景"}</p>
@@ -258,7 +258,7 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
         })}
       </div>
       <p className={hint}>当前是候选方案试算，不是最优解。可达人口不是实际服务人数；缺容量时不判定是否达标。</p>
-      {current?.features.map(f=><button type="button" key={featureKey(f)} aria-pressed={picked===featureKey(f)}
+      {current?.features.map(f=><button type="button" key={featureKey(f)} aria-pressed={picked===featureKey(f)} disabled={pendingEdit||moving}
         className={button} onClick={()=>{setPicked(featureKey(f));setMoving(false);setPos(undefined);}}>
         {f.properties.kind==="entrance"?"服务入口":f.properties.kind==="walk_link"?"步道":f.properties.kind==="service_use"?"服务用地":"空间对象"}
         <span className={hint}>{featureKey(f).slice(-8)}</span>
@@ -266,7 +266,7 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
       {feature&&<button type="button" className={button} disabled={!!result.stale} onClick={()=>locateOverlay(map,current?.features??[],picked,440)}>
         <Crosshair size={14}/> 定位对象</button>}
       {feature?.properties.kind==="entrance"&&canEdit&&<div className={card}>
-        <button type="button" className={button} onClick={()=>{setPos(undefined);setMoving(true);}}>在地图上移动入口</button>
+        <button type="button" className={button} onClick={()=>{setPos(undefined);setAdoptChecked(false);setMoving(true);}}>在地图上移动入口</button>
         {moving&&<p role="status">在候选地内点击新位置，关联步道会重新接入并校核。</p>}
         {pos&&<p>{pos[0].toFixed(6)}, {pos[1].toFixed(6)}</p>}
         {(moving||pos)&&<button type="button" className={button} onClick={()=>{setMoving(false);setPos(undefined);}}>取消移动</button>}
@@ -276,7 +276,7 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
         <summary className="cursor-pointer">编辑选中对象的几何（高级）</summary>
         <p className={hint}>输入 WGS84 GeoJSON 几何。提交后检查边界、拓扑和关联，并重新计算；不通过不会覆盖旧案。</p>
         <textarea className={input} aria-label="编辑选中对象的几何" value={advanced??JSON.stringify(feature.geometry)}
-          onChange={e=>setAdvanced(e.currentTarget.value)} rows={4}/>
+          onChange={e=>{setAdoptChecked(false);setAdvanced(e.currentTarget.value);}} rows={4}/>
         <div className={row}>
           <button type="button" className={button} onClick={()=>setAdvanced(undefined)}>取消几何编辑</button>
           <button type="button" className={button} disabled={advanced===undefined||!!busy}
@@ -284,14 +284,14 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
         </div>
       </details>}
       <div className={row}>
-        <button type="button" className={button} disabled={!canEdit||!result.undo_revision} onClick={()=>void mutate("undo")}>撤销上次方案修改</button>
-        <button type="button" className={button} disabled={!!busy} onClick={()=>void download("gpkg")}>导出 GeoPackage</button>
-        <button type="button" className={button} disabled={!!busy} onClick={()=>void download("geojson")}>导出 GeoJSON</button>
+        <button type="button" className={button} disabled={!canEdit||!result.undo_revision||pendingEdit||moving} onClick={()=>void mutate("undo")}>撤销上次方案修改</button>
+        <button type="button" className={button} disabled={!!busy||pendingEdit||moving} onClick={()=>void download("gpkg")}>导出 GeoPackage</button>
+        <button type="button" className={button} disabled={!!busy||pendingEdit||moving} onClick={()=>void download("geojson")}>导出 GeoJSON</button>
       </div>
       {!result.stale&&!result.adopted_variant&&comparison?.comparable&&<div className={card}>
-        <label className={row}><input type="checkbox" checked={adoptChecked} onChange={e=>setAdoptChecked(e.currentTarget.checked)}/>
+        <label className={row}><input type="checkbox" checked={adoptChecked} disabled={pendingEdit||moving} onChange={e=>setAdoptChecked(e.currentTarget.checked)}/>
           我选择采用 {variant} 案（只记录决定，不改源图层）</label>
-        <button type="button" className={primary} disabled={!!busy||!decisionAllowed(result,adoptChecked)} onClick={()=>void mutate("adopt")}>确认采用 {variant} 案</button>
+        <button type="button" className={primary} disabled={!!busy||pendingEdit||moving||!decisionAllowed(result,adoptChecked)} onClick={()=>void mutate("adopt")}>确认采用 {variant} 案</button>
       </div>}
       {result.adopted_variant&&<p role="status">已记录采用 {result.adopted_variant} 案。</p>}
     </section>}

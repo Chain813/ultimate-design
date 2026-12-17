@@ -55,3 +55,22 @@ export function explainReason(code:string|undefined){
   if(!code||code.toUpperCase()==="OK")return "";
   return reasons[code.toUpperCase()] ?? ("当前操作没有完成。错误代码："+code);
 }
+type PlanCollection=import("../../types/api").GeoJsonFeatureCollection;
+export const overlayCanSelect=(moving:boolean,pending:boolean)=>!moving&&!pending;
+export function entrancePreview(data:PlanCollection,ref:string,xy:[number,number]):PlanCollection {
+  const identity=(p:PlanCollection["features"][number])=>String(p.properties.feature_ref??p.id??"");
+  const target=data.features.find(f=>identity(f)===ref&&f.properties.kind==="entrance"&&f.geometry.type==="Point");
+  if(!target)return data;
+  const next=pointEdit(ref,xy).geometry;
+  const candidate=target.properties.candidate_ref;
+  return {...data,features:data.features.map(f=>{
+    if(f===target)return {...f,geometry:next};
+    if(candidate&&f.properties.candidate_ref===candidate&&f.properties.kind==="walk_link"&&f.geometry.type==="LineString"){
+      const coordinates=f.geometry.coordinates;
+      if(Array.isArray(coordinates)&&coordinates.length>=2){
+        return {...f,geometry:{type:"LineString",coordinates:[...coordinates.slice(0,-1),xy]}};
+      }
+    }
+    return f;
+  })};
+}

@@ -33,4 +33,23 @@ test("Map click mutates exactly the chosen serialized feature via coordinates, n
   assert.match(explainReason("LOCAL_MODEL_NOT_CONFIGURED"), /设置/);
   assert.match(explainReason("no_eligible_pair"), /候选地/);
   assert.equal(explainReason("ok"), "");
+});test("Map move locks the selected entrance and previews its own linked endpoint, not the clicked polygon",async()=>{
+  const {entrancePreview,overlayCanSelect}=await import("../src/features/harness/neighborhoodView.ts");
+  const oldPoint=[104,30], newPoint:[number,number]=[104.01,30.01];
+  const feature=(ref:string,kind:string,geometry:{type:string,coordinates:unknown})=>
+    ({type:"Feature" as const,geometry,properties:{feature_ref:ref,candidate_ref:"site1",kind}});
+  const data={type:"FeatureCollection" as const, features:[
+    feature("pin1","entrance",{type:"Point",coordinates:oldPoint}),
+    feature("link1","walk_link",{type:"LineString",coordinates:[[104,30.001],oldPoint]}),
+    feature("use1","service_use",{type:"Polygon",coordinates:[[[103,29],[105,29],[105,32],[103,29]]]}),
+  ]};
+  assert.equal(overlayCanSelect(true,false),false);
+  assert.equal(overlayCanSelect(false,true),false);
+  assert.equal(overlayCanSelect(false,false),true);
+  const preview=entrancePreview(data,"pin1",newPoint);
+  assert.deepEqual(preview.features[0].geometry.coordinates,newPoint);
+  assert.deepEqual(preview.features[1].geometry.coordinates,[[104,30.001],newPoint]);
+  assert.equal(preview.features[2],data.features[2]);
+  assert.equal(entrancePreview(data,"use1",newPoint),data);
+  assert.deepEqual(data.features[0].geometry.coordinates,oldPoint);
 });
