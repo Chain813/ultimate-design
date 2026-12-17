@@ -169,6 +169,58 @@ def _tile_to_wgs84_bbox(z: int, x: int, y: int) -> tuple[float, float, float, fl
     return min_lon, min_lat, max_lon, max_lat
 
 
+def _clip_syntax_rows(rows, computation, output, *, check_cancelled=None):
+    """Split disjoint in-domain parts before graph construction. Never join across a hole.
+
+    The original roads are read only. Keep the first part's ID, assign a unique
+    segment ID to any extra part, and retain the source row ID for the DB join.
+    A buffer can contribute context but not visible, exportable analysis lines.
+    """
+    from shapely import force_2d
+    from shapely.geometry import mapping, shape
+    from shapely.ops import linemerge
+    from pyproj import Geod
+
+    def lines(g):
+        if g.is_empty:
+            return
+        if g.geom_type == "LineString":
+            if g.length > 0:
+                yield g
+        elif g.geom_type in ("MultiLineString", "GeometryCollection"):
+            for child in g.geoms:
+                yield from lines(child)
+
+    geod = Geod(ellps="WGS84")
+    extra_id = max((int(row[0]) for row in rows), default=0) + 1
+    clipped, original_ids, visible = [], {}, {}
+    for idx, row in enumerate(rows):
+        if check_cancelled and idx % 128 == 0:
+            check_cancelled()
+        original = force_2d(shape(json.loads(row[9])))
+        inside = original if computation.covers(original) else original.intersection(computation)
+        # Separate disconnected components, never invent a connector between them.
+        line_parts = list(lines(inside))
+        # GEOS can split an exactly coincident border street at every polygon vertex.
+        # Rejoin touching parts only, never gaps or point-only boundary contacts.
+        if len(line_parts) > 1:
+            line_parts = list(lines(linemerge(line_parts)))
+        for part_index, line in enumerate(line_parts):
+            rid = int(row[0]) if not part_index else extra_id
+            if part_index:
+                extra_id += 1
+            original_ids[rid] = int(row[0])
+            clipped.append((rid, *row[1:4], geod.geometry_length(line), *line.bounds,
+                            json.dumps(mapping(line)), *row[10:]))
+            if computation is output or output.covers(line):
+                visible[rid] = line
+            else:
+                parts = list(lines(line.intersection(output)))
+                if parts:
+                    visible[rid] = parts[0] if len(parts) == 1 else linemerge(parts)
+    return clipped, original_ids, visible
+
+
 def _extract_linestring_coords(geom_json: str) -> list[tuple[float, float]]:
     """Extract 2D coordinate sequence from a GeoJSON LineString or MultiLineString."""
     try:
@@ -189,6 +241,22 @@ def _extract_linestring_coords(geom_json: str) -> list[tuple[float, float]]:
                     if isinstance(pt, (list, tuple)) and len(pt) >= 2:
                         pts.append((float(pt[0]), float(pt[1])))
     return pts
+
+
+def _check_massing_numbers(params):
+    # Validate before creating a row: a rejected design must not leave a new parcel behind.
+    for key in ("height_m", "effective_height_m", "target_far", "height_limit_m",
+                "podium_height_m", "target_bcr", "tower_coverage_ratio", "setback_m",
+                "floor_height_m", "target_green_ratio"):
+        value = params.get(key)
+        if value is None:
+            continue
+        try:
+            valid = not isinstance(value, bool) and math.isfinite(float(value))
+        except (TypeError, ValueError, OverflowError):
+            valid = False
+        if not valid:
+            raise ValueError("控高、容积率、退距等参数必须是有效数字。")
 
 
 class SpatialEngineV2:
@@ -786,7 +854,6 @@ class SpatialEngineV2:
             min_lon, max_lon = max_lon, min_lon
         if min_lat > max_lat:
             min_lat, max_lat = max_lat, min_lat
-        lon_m, lat_m, deg2_m2 = _metric_factors_for_lat((min_lat + max_lat) * 0.5)
         plock = self._get_project_lock(project_id)
         with plock:
             conn = self._get_connection(project_id)
@@ -794,20 +861,20 @@ class SpatialEngineV2:
             if self._table_count(conn, "plots") > 0:
                 return
 
-            bnd_area = abs(max_lon - min_lon) * abs(max_lat - min_lat) * deg2_m2
             conn.execute("DELETE FROM boundary").fetchall()
             conn.execute(
                 """
                 INSERT INTO boundary (id, name, area_m2, min_lon, min_lat, max_lon, max_lat, geom)
-                SELECT 1, ?, ?, ?, ?, ?, ?, ST_MakeEnvelope(?, ?, ?, ?)
+                SELECT 1, ?, ST_Area_Spheroid(ST_FlipCoordinates(g)), ?, ?, ?, ?, g
+                FROM (SELECT ST_MakeEnvelope(?, ?, ?, ?) g)
                 """,
-                [f"{city_name}·{site_name}研究红线", bnd_area, min_lon, min_lat, max_lon, max_lat, min_lon, min_lat, max_lon, max_lat],
+                [f"{city_name}·{site_name}研究红线", min_lon, min_lat, max_lon, max_lat, min_lon, min_lat, max_lon, max_lat],
             ).fetchall()
             self._normalize_geom_crs(conn, "boundary")
 
             # Seed 2x2 editable starter planning plots inside the central 64% of the study boundary
-            dlon = max(0.002, (max_lon - min_lon) * 0.32)
-            dlat = max(0.002, (max_lat - min_lat) * 0.32)
+            dlon = (max_lon - min_lon) * 0.32
+            dlat = (max_lat - min_lat) * 0.32
             cx = (min_lon + max_lon) * 0.5
             cy = (min_lat + max_lat) * 0.5
             gap_lon = dlon * 0.14
@@ -820,13 +887,13 @@ class SpatialEngineV2:
             ]
             conn.execute("DELETE FROM plots").fetchall()
             for pid, pname, x0, y0, x1, y1, lu_code, h_m, far_val in starter_cells:
-                area_m2 = max(1800.0, abs(x1 - x0) * abs(y1 - y0) * deg2_m2)
                 conn.execute(
                     """
                     INSERT INTO plots (plot_id, name, shape_area, min_lon, min_lat, max_lon, max_lat, geom)
-                    SELECT ?, ?, ?, ?, ?, ?, ?, ST_MakeEnvelope(?, ?, ?, ?)
+                    SELECT ?, ?, ST_Area_Spheroid(ST_FlipCoordinates(g)), ?, ?, ?, ?, g
+                    FROM (SELECT ST_MakeEnvelope(?, ?, ?, ?) g)
                     """,
-                    [pid, pname, area_m2, x0, y0, x1, y1, x0, y0, x1, y1],
+                    [pid, pname, x0, y0, x1, y1, x0, y0, x1, y1],
                 ).fetchall()
                 lu_meta = GB_LANDUSE_CATALOG.get(lu_code, GB_LANDUSE_CATALOG["MIX"])
                 conn.execute(
@@ -1014,6 +1081,9 @@ class SpatialEngineV2:
                 cnt = self._table_count(conn, table_name)
                 if cnt > 0:
                     return cnt
+                # An empty GeoParquet can describe geom as BLOB instead of GEOMETRY.
+                # Let the loader recreate the typed empty schema.
+                conn.execute(f'DROP TABLE IF EXISTS "{table_name}"').fetchall()
             except Exception:
                 conn.execute(f'DROP TABLE IF EXISTS "{table_name}"').fetchall()
         return 0
@@ -1301,7 +1371,7 @@ class SpatialEngineV2:
         cols = self._st_read_col_map(conn, src_path)
         geom_col = cols.get("geom") or cols.get("geometry") or "geom"
         osm_expr = f'COALESCE(CAST("{cols["osm_id"]}" AS VARCHAR), \'\')' if "osm_id" in cols else "''"
-        name_expr = f'COALESCE(NULLIF(TRIM(CAST("{cols["name"]}" AS VARCHAR)), \'\'), \'规划道路\')' if "name" in cols else "'规划道路'"
+        name_expr = f'COALESCE(NULLIF(TRIM(CAST("{cols["name"]}" AS VARCHAR)), \'\'), \'未命名道路\')' if "name" in cols else "'未命名道路'"
         fclass_expr = f'COALESCE(CAST("{cols["fclass"]}" AS VARCHAR), \'residential\')' if "fclass" in cols else "'residential'"
         lvl_expr = f'COALESCE(TRY_CAST("{cols["level"]}" AS INTEGER), 3)' if "level" in cols else "3"
         rtype_col = cols.get("type") or cols.get("road_type")
@@ -1316,7 +1386,7 @@ class SpatialEngineV2:
             {fclass_expr} AS fclass,
             {lvl_expr} AS level,
             {rtype_expr} AS road_type,
-            ST_Length("{geom_col}") * 95000.0 AS length_m,
+            ST_Length_Spheroid(ST_FlipCoordinates("{geom_col}")) AS length_m,
             ST_XMin("{geom_col}") AS min_lon,
             ST_YMin("{geom_col}") AS min_lat,
             ST_XMax("{geom_col}") AS max_lon,
@@ -1383,6 +1453,24 @@ class SpatialEngineV2:
         """
         return self._load_or_create_table_from_parquet(conn, "water", pq_path, sql, [posix_src])
 
+    @staticmethod
+    def _csv_lonlat(df, lon_col, lat_col, *, strict, optional=False):
+        """Validate before any row filtering. Off-site WGS84 observations are legitimate."""
+        lon = pd.to_numeric(df[lon_col], errors="coerce") if lon_col else pd.Series(np.nan, index=df.index)
+        lat = pd.to_numeric(df[lat_col], errors="coerce") if lat_col else pd.Series(np.nan, index=df.index)
+        if strict:
+            valid = (lon.between(-180, 180) & lat.between(-90, 90)).fillna(False)
+            if optional:
+                valid |= ((df[lon_col].isna() if lon_col else True)
+                          & (df[lat_col].isna() if lat_col else True))
+            if not valid.all():
+                first = int(np.flatnonzero(~valid)[0]) + 1
+                raise ValueError(
+                    f"第 {first} 条记录的经纬度有误（共 {int((~valid).sum())} 条）。"
+                    "请使用 WGS84 经度 -180 到 180、纬度 -90 到 90；原图层未替换。"
+                )
+        return lon, lat
+
     def _ingest_poi(self, conn: duckdb.DuckDBPyConnection, pq_path: Path, custom_csv: Path | None = None) -> int:
         cached = self._try_load_cached_table(conn, "poi", pq_path)
         if cached > 0:
@@ -1408,14 +1496,17 @@ class SpatialEngineV2:
         addr_col = col_map.get("address") or col_map.get("地址")
 
         if not lon_col or not lat_col:
+            if custom_csv is not None:
+                raise ValueError("缺少经纬度字段，请使用 lon/lng/longitude 和 lat/latitude。")
             return 0
+        lons, lats = self._csv_lonlat(df, lon_col, lat_col, strict=custom_csv is not None)
 
         clean = pd.DataFrame({
             "name": df[name_col].fillna("POI点").astype(str) if name_col else "POI点",
             "category": df[type_col].fillna("综合服务").astype(str) if type_col else "综合服务",
             "address": df[addr_col].fillna("").astype(str) if addr_col else "",
-            "lon": pd.to_numeric(df[lon_col], errors="coerce"),
-            "lat": pd.to_numeric(df[lat_col], errors="coerce"),
+            "lon": lons,
+            "lat": lats,
         }).dropna(subset=["lon", "lat"])
 
         clean = clean.assign(
@@ -1451,7 +1542,7 @@ class SpatialEngineV2:
             return 0
         df = pd.read_csv(src, encoding="utf-8-sig")
         col_map = {str(c).lower(): c for c in df.columns}
-        lon_col = col_map.get("lng") or col_map.get("lon")
+        lon_col = col_map.get("lng") or col_map.get("lon") or col_map.get("longitude")
         lat_col = col_map.get("lat") or col_map.get("latitude")
         name_col = col_map.get("name")
         type_col = col_map.get("type")
@@ -1459,7 +1550,10 @@ class SpatialEngineV2:
         cong_col = col_map.get("congestion")
 
         if not lon_col or not lat_col:
+            if custom_csv is not None:
+                raise ValueError("缺少经纬度字段，请使用 lon/lng/longitude 和 lat/latitude。")
             return 0
+        lons, lats = self._csv_lonlat(df, lon_col, lat_col, strict=custom_csv is not None)
 
         n = len(df)
         volume = pd.to_numeric(df[vol_col], errors="coerce") if vol_col else pd.Series(np.nan, index=df.index)
@@ -1470,8 +1564,8 @@ class SpatialEngineV2:
             "node_type": df[type_col].fillna("交通设施").astype(str) if type_col else "交通设施",
             "volume": volume.where(np.isfinite(volume) & (volume >= 0)),
             "congestion": congestion.where(congestion.between(0, 1)),
-            "lon": pd.to_numeric(df[lon_col], errors="coerce"),
-            "lat": pd.to_numeric(df[lat_col], errors="coerce"),
+            "lon": lons,
+            "lat": lats,
         }).dropna(subset=["lon", "lat"])
 
         conn.register("_tmp_traffic_df", clean)
@@ -1509,7 +1603,7 @@ class SpatialEngineV2:
             df_gvi["ID"] = pd.to_numeric(df_gvi["ID"], errors="coerce")
 
         col_map = {str(c).lower(): c for c in df_gvi.columns}
-        has_coords = ("lng" in col_map or "lon" in col_map) and ("lat" in col_map or "latitude" in col_map)
+        has_coords = ("lng" in col_map or "lon" in col_map or "longitude" in col_map) and ("lat" in col_map or "latitude" in col_map)
 
         if custom_csv is None and not has_coords and pts_path.exists() and "ID" in df_gvi.columns:
             try:
@@ -1521,7 +1615,7 @@ class SpatialEngineV2:
             df = df_gvi
 
         col_map = {str(c).lower(): c for c in df.columns}
-        lon_col = col_map.get("lng") or col_map.get("lon")
+        lon_col = col_map.get("lng") or col_map.get("lon") or col_map.get("longitude")
         lat_col = col_map.get("lat") or col_map.get("latitude")
         id_col = col_map.get("id") or col_map.get("point_id")
         # GVI is in percentage points even below 1. Only an explicit ratio column
@@ -1546,8 +1640,7 @@ class SpatialEngineV2:
             return 0
 
         if lon_col and lat_col:
-            lons = pd.to_numeric(df[lon_col], errors="coerce")
-            lats = pd.to_numeric(df[lat_col], errors="coerce")
+            lons, lats = self._csv_lonlat(df, lon_col, lat_col, strict=custom_csv is not None)
         else:
             raise ValueError("缺少绿视率采样点经纬度，无法将数据定位到当前工程。")
 
@@ -1602,7 +1695,7 @@ class SpatialEngineV2:
         kw_col = col_map.get("keyword") or col_map.get("topic")
         src_col = col_map.get("source")
         score_col = col_map.get("score") or col_map.get("sentiment")
-        lon_col = col_map.get("lng") or col_map.get("lon")
+        lon_col = col_map.get("lng") or col_map.get("lon") or col_map.get("longitude")
         lat_col = col_map.get("lat") or col_map.get("latitude")
 
         texts = df[text_col].fillna("").astype(str).tolist() if text_col else [""] * n
@@ -1613,8 +1706,7 @@ class SpatialEngineV2:
             sentiments = [_score_text_sentiment(t) if t.strip() else np.nan for t in texts]
 
         # Unlocated documents can inform aggregate sentiment but must never create fake points.
-        lons = pd.to_numeric(df[lon_col], errors="coerce") if lon_col else np.nan
-        lats = pd.to_numeric(df[lat_col], errors="coerce") if lat_col else np.nan
+        lons, lats = self._csv_lonlat(df, lon_col, lat_col, strict=custom_csv is not None, optional=True)
 
         clean = pd.DataFrame({
             "doc_id": np.arange(1, n + 1, dtype=np.int32),
@@ -1834,10 +1926,15 @@ class SpatialEngineV2:
             display = {p["plot_id"]: p for p in self.build_fused_plots_table(pid)}
             version = self.get_project_version(pid)
             result = []
+            db = self._get_connection(pid)
+            drawn = dict(db.execute(
+                "SELECT key, payload_json FROM stage_bus WHERE stage_code='00' AND starts_with(key,'drawn_plot:')"
+            ).fetchall()) if self._table_exists(db, "stage_bus") else {}
             for obs in self.get_plot_observations(pid):
                 row = display.get(obs["plot_id"], {})
                 result.append({
                     **(row if row.get("name") == obs["name"] else {}), **obs,
+                    "is_user_drawn": drawn.get(f"drawn_plot:{obs['plot_id']}") == json.dumps(obs["plot_shape_id"]),
                     "project_id": pid, "project_version": version,
                     "rank": None, "mpi_score": None, "priority": "待评估", "comparable": False,
                 })
@@ -1975,8 +2072,8 @@ class SpatialEngineV2:
                     if poi_cnt > 0:
                         break
 
-                area_ha = max(0.1, area_m2 / 10000.0)
-                poi_density = round(poi_cnt / area_ha, 2)
+                area_ha = area_m2 / 10000.0
+                poi_density = round(poi_cnt / area_ha, 2) if area_ha > 0 else 0
 
                 # 4. GVI & SVF street-view quality means
                 gvi_val, svf_val = 0.0, 0.0
@@ -2118,7 +2215,13 @@ class SpatialEngineV2:
         for rec in records:
             item = dict(rec)
             pid = int(item.get("plot_id", 0))
-            area_m2 = max(500.0, float(item.get("area_m2", 10000.0)))
+            area_m2 = float(item["area_m2"])
+            if area_m2 == 500.0:  # Old hand-drawn lots had a 500 m² floor, even in the cached table.
+                real = self._fetch_one(conn, "SELECT ST_Area_Spheroid(ST_FlipCoordinates(geom)) "
+                                       "FROM plots WHERE plot_id=?", [pid])
+                if real and real[0] and real[0] > 0:
+                    area_m2 = float(real[0])
+                    item.update(area_m2=area_m2, area_ha=area_m2/10000)
             existing_h = float(item.get("existing_height_m") or max(3.2, float(item.get("avg_floor", 3.0)) * 3.2))
             item["existing_height_m"] = round(existing_h, 1)
 
@@ -2284,7 +2387,10 @@ class SpatialEngineV2:
                 raise ValueError(f"Plot '{plot_id}' not found in project '{proj_id}'.")
 
             pid = int(target["plot_id"])
-            area_m2 = max(500.0, float(target.get("area_m2", 10000.0)))
+            _check_massing_numbers(params)
+            area_m2 = float(target["area_m2"])
+            if not math.isfinite(area_m2) or area_m2 <= 0:
+                raise ValueError("地块面积无效，请检查几何后再试。")
             lat_val = float(target["lat"])
 
             solve_mode = str(params.get("solve_mode") or "height_driven").strip().lower()
@@ -2301,8 +2407,8 @@ class SpatialEngineV2:
             h_limit = max(6.0, min(250.0, float(params.get("height_limit_m") or target.get("height_limit_m") or 24.0)))
 
             # Shrinkage factor due to perimeter setback inside the parcel
-            eff_side_m = max(20.0, math.sqrt(area_m2))
-            buildable_ratio = max(0.35, min(1.0, ((eff_side_m - 2.0 * setback_m) / eff_side_m) ** 2))
+            eff_side_m = math.sqrt(area_m2)
+            buildable_ratio = max(0.35, min(1.0, (max(0.0, eff_side_m - 2.0 * setback_m) / eff_side_m) ** 2))
 
             if solve_mode == "far_driven":
                 target_far = max(0.1, min(12.0, float(params.get("target_far") or target.get("planned_far") or 2.0)))
@@ -2476,7 +2582,7 @@ class SpatialEngineV2:
             pid = int(props.get("plot_id", 0))
             lat_val = float(props["lat"] if props.get("lat") is not None else geom.centroid.y)
             lon_m, lat_m, _ = _metric_factors_for_lat(lat_val)
-            meters_per_deg = max(1.0, (lon_m + lat_m) * 0.5)
+            # Anisotropic local scale keeps metre setbacks approximately equal along both axes.
 
             eff_h = float(props.get("effective_height_m", 12.0))
             h_limit = float(props.get("height_limit_m", 24.0))
@@ -2493,10 +2599,15 @@ class SpatialEngineV2:
             })
 
             # 2. Podium (perimeter setback inside parcel)
-            setback_deg = max(0.0, setback_m / meters_per_deg)
-            podium_geom = geom.buffer(-setback_deg, join_style=2) if setback_deg > 0 else geom
-            if podium_geom.is_empty or podium_geom.area < geom.area * 0.08:
-                podium_geom = affinity.scale(geom, xfact=0.82, yfact=0.82, origin="center")
+            podium_geom = geom
+            if setback_m > 0:
+                origin = geom.centroid
+                planar = affinity.scale(geom, xfact=lon_m, yfact=lat_m, origin=origin)
+                inset = planar.buffer(-setback_m, join_style=2)
+                if inset.is_empty or inset.area <= 0:
+                    features[-1]["properties"]["massing_warning"] = "退距后没有可建范围，仅显示限高轮廓。"
+                    continue
+                podium_geom = affinity.scale(inset, xfact=1/lon_m, yfact=1/lat_m, origin=origin)
 
             features.append({
                 "type": "Feature",
@@ -2508,7 +2619,10 @@ class SpatialEngineV2:
             # 3. Stepped Tower (always emit scaled tower polygon so frontend live height sliders extrude towers at 0ms latency)
             scale_f = max(0.45, min(0.88, math.sqrt(tower_cov)))
             tower_geom = affinity.scale(podium_geom, xfact=scale_f, yfact=scale_f, origin="center")
-            if not tower_geom.is_empty:
+            if not podium_geom.covers(tower_geom):
+                # A centroid may be in a courtyard or between detached parcels.
+                tower_geom = tower_geom.intersection(podium_geom).buffer(0)
+            if not tower_geom.is_empty and tower_geom.area > 0:
                 features.append({
                     "type": "Feature",
                     "id": f"tower_{pid}",
@@ -2539,9 +2653,14 @@ class SpatialEngineV2:
 
         ring: list[tuple[float, float]] = []
         for pt in coordinates:
-            if not isinstance(pt, (list, tuple)) or len(pt) < 2:
-                continue
-            lon, lat = float(pt[0]), float(pt[1])
+            if not isinstance(pt, (list, tuple)) or len(pt) < 2 or any(
+                v is None or isinstance(v, bool) for v in pt[:2]
+            ):
+                raise ValueError("存在无效顶点，请检查经纬度后再绘制。")
+            try:
+                lon, lat = float(pt[0]), float(pt[1])
+            except (TypeError, ValueError):
+                raise ValueError("存在无效顶点，请检查经纬度后再绘制。") from None
             if not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):
                 raise ValueError(f"坐标超出 WGS-84 合法范围: ({lon}, {lat})")
             ring.append((lon, lat))
@@ -2553,28 +2672,36 @@ class SpatialEngineV2:
         from shapely.geometry import Polygon
 
         poly = Polygon(ring)
-        if not poly.is_valid:
-            poly = poly.buffer(0)
-        if poly.is_empty or poly.area <= 1e-11:
-            raise ValueError("手绘多边形面积无效或发生严重自相交，请重新绘制闭合地块。")
-        if poly.geom_type == "MultiPolygon":
-            poly = max(poly.geoms, key=lambda g: g.area)
-
+        # Never silently trim a crossing ring or credit a minimum lot size.
+        if poly.is_empty or not poly.is_valid or poly.area <= 1e-11:
+            raise ValueError("手绘地块自相交或面积无效，请调整顶点后再保存。")
         minx, miny, maxx, maxy = poly.bounds
-        c_lat = (miny + maxy) * 0.5
-        _, _, local_deg2_m2 = _metric_factors_for_lat(c_lat)
-        area_m2 = round(max(500.0, float(poly.area) * local_deg2_m2), 2)
+        from pyproj import Geod
+
+        area_m2 = round(abs(Geod(ellps="WGS84").geometry_area_perimeter(poly)[0]), 2)
+        if not math.isfinite(area_m2) or area_m2 <= 0:
+            raise ValueError("无法计算有效地块面积，请检查坐标。")
         wkt_str = poly.wkt
 
         proj_id = self._resolve_project_id(project_id)
         plock = self._get_project_lock(proj_id)
         clean_name = (name or "").strip() or "学生手绘更新地块"
         props = dict(properties or {})
+        _check_massing_numbers(props)
 
         with plock:
             self.ensure_project_initialized(proj_id)
             conn = self._get_connection(proj_id)
             self._normalize_geom_crs(conn, "plots")
+            # An explicit study polygon is binding. A navigation bbox or empty
+            # teaching template is not a verified project boundary.
+            source = self._fetch_one(conn, "SELECT payload_json FROM main.stage_bus "
+                                    "WHERE stage_code='00' AND key='layer_source_boundary'")
+            if source and json.loads(source[0]).get("origin") == "explicit_import":
+                covered = self._fetch_one(conn, "SELECT ST_Covers(ST_Union_Agg(geom), "
+                                         "ST_SetCRS(ST_GeomFromText(?), 'OGC:CRS84')) FROM boundary", [wkt_str])
+                if not covered or not covered[0]:
+                    raise ValueError("手绘地块超出已保存的研究范围，请调整地块或先修改研究范围。")
             max_row = self._fetch_one(conn, "SELECT COALESCE(MAX(plot_id), 0) FROM plots")
             new_pid = int(max_row[0]) + 1 if max_row else 1
 
@@ -2585,6 +2712,9 @@ class SpatialEngineV2:
                 """,
                 [new_pid, clean_name, area_m2, minx, miny, maxx, maxy, wkt_str],
             ).fetchall()
+            conn.execute("INSERT OR REPLACE INTO stage_bus SELECT '00', ?, "
+                         "to_json(sha256(ST_AsWKB(geom))), ? FROM plots WHERE plot_id = ?",
+                         [f"drawn_plot:{new_pid}", time.time(), new_pid])
 
             pq_path = self._parquet_dir(proj_id) / "plots.parquet"
             try:
@@ -2618,9 +2748,14 @@ class SpatialEngineV2:
         with plock:
             self.ensure_project_initialized(proj_id)
             conn = self._get_connection(proj_id)
-            cnt_before = self._table_count(conn, "plots")
-            if cnt_before <= 1:
-                raise ValueError("工程内至少需保留 1 个重点地块。")
+            matches = conn.execute(
+                "SELECT count(*), count(*) FILTER (WHERE b.payload_json = to_json(sha256(ST_AsWKB(p.geom)))) "
+                "FROM plots p LEFT JOIN stage_bus b ON b.stage_code='00' AND b.key=? WHERE p.plot_id=?",
+                [f"drawn_plot:{pid}", pid],
+            ).fetchone()
+            if matches != (1, 1):
+                raise ValueError("这里只能删除本项目已核实为手绘的地块，导入图层请在资料管理中替换。")
+            conn.execute("DELETE FROM stage_bus WHERE stage_code='00' AND key=?", [f"drawn_plot:{pid}"])
             conn.execute("DELETE FROM plots WHERE plot_id = ?", [pid]).fetchall()
             conn.execute("DELETE FROM plot_massing_schemes WHERE plot_id = ?", [pid]).fetchall()
             pq_path = self._parquet_dir(proj_id) / "plots.parquet"
@@ -2740,12 +2875,19 @@ class SpatialEngineV2:
 
             if scope_geom_wkt:
                 if buf_m > 0.0:
-                    c_lat = float(scope_geom.centroid.y)
-                    lon_m_deg, lat_m_deg, _ = _metric_factors_for_lat(c_lat)
-                    buf_deg = buf_m / (0.5 * (lon_m_deg + lat_m_deg))
-                    comp_geom = make_valid(scope_geom.buffer(buf_deg))
+                    from pyproj import CRS, Transformer
+                    from shapely.ops import transform
+
+                    center = scope_geom.centroid
+                    local = CRS.from_proj4(
+                        f"+proj=aeqd +lat_0={center.y} +lon_0={center.x} +datum=WGS84 +units=m"
+                    )
+                    forward = Transformer.from_crs(4326, local, always_xy=True).transform
+                    inverse = Transformer.from_crs(local, 4326, always_xy=True).transform
+                    comp_geom = make_valid(transform(inverse, transform(forward, scope_geom).buffer(buf_m)))
                     comp_geom_wkt = comp_geom.wkt
                 else:
+                    comp_geom = scope_geom
                     comp_geom_wkt = scope_geom_wkt
 
             # Query road rows inside computation domain
@@ -2789,6 +2931,11 @@ class SpatialEngineV2:
             else:
                 sql = f"{base_select} WHERE {' AND '.join(where_clauses)} ORDER BY road_id"
                 road_rows = conn.execute(sql, params).fetchall()
+            source_ids, visible = {}, {}
+            if scope_geom_wkt:
+                road_rows, source_ids, visible = _clip_syntax_rows(
+                    road_rows, comp_geom, scope_geom, check_cancelled=check_cancelled
+                )
             n_seg = len(road_rows)
 
             if n_seg == 0:
@@ -2890,7 +3037,9 @@ class SpatialEngineV2:
                     [band_deg],
                 ).fetchall()
                 band_ids = {int(br[0]) for br in band_rows}
-                boundary_band_indices = {i for i, r in enumerate(road_rows) if int(r[0]) in band_ids}
+                boundary_band_indices = {
+                    i for i, r in enumerate(road_rows) if source_ids.get(int(r[0]), int(r[0])) in band_ids
+                }
 
             edge_set, synthetic_bridges = build_road_graph_edges(
                 segment_xy_lists,
@@ -2918,17 +3067,11 @@ class SpatialEngineV2:
             choice_arr = solved["choice_norm"]
             conn_arr = solved["connectivity"]
 
-            # Separate output domain from buffered computation domain when scope_geom_wkt + buffer_m > 0
-            if scope_geom_wkt and buf_m > 0.0:
-                out_id_rows = conn.execute(
-                    f"""
-                    SELECT road_id FROM {"fused_mvt_roads" if use_fused_roads else "roads"}
-                    WHERE ST_Intersects(geom, ST_SetCRS(ST_GeomFromText(?), 'OGC:CRS84'))
-                    """,
-                    [scope_geom_wkt],
-                ).fetchall()
-                out_id_set = {int(r[0]) for r in out_id_rows}
-                keep_indices = [i for i, r in enumerate(road_rows) if int(r[0]) in out_id_set]
+            # All consumers (map, MVT, export and screening) use the same output domain.
+            if scope_geom_wkt:
+                keep_indices = [i for i, row in enumerate(road_rows) if int(row[0]) in visible]
+                for i in keep_indices:
+                    geoms_parsed[i] = shapely_mapping(visible[int(road_rows[i][0])])
                 if not keep_indices:
                     conn.execute("DROP TABLE IF EXISTS road_syntax_v2")
                     (self._parquet_dir(proj_id) / "road_syntax_v2.parquet").unlink(missing_ok=True)
@@ -2978,13 +3121,20 @@ class SpatialEngineV2:
             })
 
             src_tbl = "fused_mvt_roads" if use_fused_roads else "roads"
+            syntax_df["source_road_id"] = [source_ids.get(rid, rid) for rid in syntax_df["road_id"]]
+            geom_sql = "r.geom"
+            if scope_geom_wkt:
+                syntax_df["visible_wkb"] = [visible[rid].wkb for rid in syntax_df["road_id"]]
+                geom_sql = "ST_SetCRS(ST_GeomFromWKB(s.visible_wkb), 'OGC:CRS84')"
             conn.register("_tmp_syntax_metrics", syntax_df)
-            conn.execute("DROP TABLE IF EXISTS road_syntax_v2")
             conn.execute(
                 f"""
-                CREATE TABLE road_syntax_v2 AS
+                CREATE OR REPLACE TABLE road_syntax_v2 AS
+                SELECT * EXCLUDE(geom), ST_XMin(geom) AS min_lon, ST_YMin(geom) AS min_lat,
+                       ST_XMax(geom) AS max_lon, ST_YMax(geom) AS max_lat, geom
+                FROM (
                 SELECT
-                    r.road_id,
+                    s.road_id, s.source_road_id,
                     r.osm_id,
                     r.name,
                     r.fclass,
@@ -2995,14 +3145,10 @@ class SpatialEngineV2:
                     s.connectivity,
                     s.degree,
                     s.data_source,
-                    r.min_lon,
-                    r.min_lat,
-                    r.max_lon,
-                    r.max_lat,
-                    r.geom
+                    {geom_sql} AS geom
                 FROM "{src_tbl}" r
-                JOIN _tmp_syntax_metrics s ON r.road_id = s.road_id
-                ORDER BY r.road_id
+                JOIN _tmp_syntax_metrics s ON r.road_id = s.source_road_id
+                ) ORDER BY road_id
                 """
             )
             conn.unregister("_tmp_syntax_metrics")
@@ -3027,6 +3173,7 @@ class SpatialEngineV2:
                 r = road_rows[idx]
                 props = {
                     "road_id": int(r[0]),
+                    "source_road_id": source_ids.get(int(r[0]), int(r[0])),
                     "osm_id": str(r[1]),
                     "name": str(r[2]),
                     "fclass": str(r[3]),
@@ -3652,6 +3799,12 @@ class SpatialEngineV2:
                         if check_cancelled:
                             check_cancelled()
                         staged_parquet = Path(staging) / f"{layer}.parquet"
+                        if layer == "plots":
+                            conn.execute("""
+                                CREATE TEMP TABLE _previous_plots AS
+                                SELECT p.plot_id, p.geom FROM plots p
+                                JOIN plot_massing_schemes s ON s.plot_id = p.plot_id
+                            """)
                         conn.execute(f'DROP TABLE IF EXISTS "{layer}"')
                         if layer in vector_readers:
                             cnt = vector_readers[layer](conn, source, staged_parquet)
@@ -3660,6 +3813,9 @@ class SpatialEngineV2:
                         if cnt == 0:
                             raise ValueError(f"{layer} 图层没有可入库的有效记录。")
                         info = {"file": sources[layer].name, "count": cnt}
+                        if layer == "plots":
+                            info["archived_schemes"] = self._reconcile_plot_schemes(conn)
+                            conn.execute("DELETE FROM stage_bus WHERE stage_code='00' AND starts_with(key,'drawn_plot:')")
                         if layer == "boundary":
                             # Same geometry revision as boundary_export._snapshot. Only explicit
                             # imports (including saved sketches), never demo/seed initialization.
@@ -3675,6 +3831,7 @@ class SpatialEngineV2:
                         results[layer] = {
                             "status": "ok", "project_id": proj_id, "layer": layer,
                             "feature_count": int(cnt), "source_path": str(sources[layer]),
+                            **({"archived_schemes": info["archived_schemes"]} if layer == "plots" else {}),
                         }
                     if "roads" in sources:
                         conn.execute("DROP TABLE IF EXISTS road_syntax_v2")
@@ -3724,6 +3881,38 @@ class SpatialEngineV2:
             if proj_id == get_active_project_id():
                 self.sync_site_context(self.get_active_project())
             return results
+
+    @staticmethod
+    def _reconcile_plot_schemes(conn: duckdb.DuckDBPyConnection) -> int:
+        """Run in the replacement transaction; repeated IDs are not a spatial identity."""
+        if conn.execute("SELECT COUNT(*) <> COUNT(DISTINCT plot_id) FROM plots").fetchone()[0]:
+            raise ValueError("地块编号重复或缺失，请检查 OBJECTID 是否唯一；原图层未替换。")
+        # Keep only unambiguous, spatially identical parcels. Archive edits, never transfer
+        # a user's design to unrelated geometry just because IDs were numbered from 1.
+        conn.execute("""
+            CREATE TEMP TABLE _detached_schemes AS
+            SELECT current_timestamp AS archived_at, s.*, ST_AsWKB(o.geom) AS old_geometry_wkb
+            FROM plot_massing_schemes s
+            LEFT JOIN (SELECT *, count(*) OVER (PARTITION BY plot_id) AS n FROM _previous_plots) o
+              ON s.plot_id = o.plot_id
+            LEFT JOIN plots p ON p.plot_id = s.plot_id
+            -- Ignore only sub-mm serialization drift from GeoJSON round trips.
+            WHERE o.n IS DISTINCT FROM 1 OR (
+                ST_Equals(o.geom, p.geom) OR (
+                    NOT ST_IsEmpty(ST_ReducePrecision(o.geom, 1e-10)) AND
+                    ST_Equals(ST_ReducePrecision(o.geom, 1e-10), ST_ReducePrecision(p.geom, 1e-10))
+                )
+            ) IS NOT TRUE
+        """)
+        count = conn.execute("SELECT count(DISTINCT plot_id) FROM _detached_schemes").fetchone()[0]
+        if count:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS plot_massing_archive AS SELECT * FROM _detached_schemes LIMIT 0;
+                INSERT INTO plot_massing_archive BY NAME SELECT * FROM _detached_schemes;
+                DELETE FROM plot_massing_schemes WHERE plot_id IN (SELECT plot_id FROM _detached_schemes)
+            """)
+        conn.execute("DROP TABLE _detached_schemes; DROP TABLE _previous_plots")
+        return count
 
     @staticmethod
     def _normalize_import_source(source: Path, layer: str, staging: Path, source_crs: str | None) -> Path:

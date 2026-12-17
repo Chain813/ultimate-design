@@ -646,6 +646,10 @@ def test_auto_hydrate_reuses_local_osm_province_cache(tmp_path: Path, monkeypatc
     (osm_dir / "dataset_metadata.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
 
     eng = SpatialEngineV2(projects_root=tmp_path / "hydrate_projects")
+    # switch_project updates process-global foreground state. Restore it with the fixture.
+    from src.core import runtime_adapter
+    monkeypatch.setattr(runtime_adapter, "_ACTIVE_PROJECT_ID", runtime_adapter.get_active_project_id())
+    monkeypatch.setattr(runtime_adapter, "_PROJECT_STATES", {})
     pid = "hydrate_cache_hit"
     eng.create_project(project_id=pid, name="缓存复用测试", city="长春", clone_default=False)
     eng.switch_project(pid)

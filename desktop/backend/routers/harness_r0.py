@@ -257,21 +257,27 @@ def saved_runs():
     return {"items":_archived()}
 
 
-@router.get("/runs/{run_ref}")
-def view_run(run_ref:str):
+def _read_result(run_ref):
+    """Saved results always replay their own immutable geometry, including before restart."""
     try:
         sess = _session(run_ref)
-    except HTTPException as e:
-        if e.status_code!=404:
+    except HTTPException as exc:
+        if exc.status_code != 404:
             raise
-        archived = _archived(run_ref)
-        if archived is None:
-            raise
-        archived["saved_export_allowed"] = True
-        return archived
-    with sess.lock:
-        _fresh(sess)
-        return _view(sess)
+    else:
+        with sess.lock:
+            if not sess.saved or sess.request.mode == "fixture":
+                _fresh(sess)
+                return _view(sess)
+    archived = _archived(run_ref)
+    if archived is None:
+        raise HTTPException(404, "未在当前工程中找到此任务的归档。")
+    return {**archived, "saved_export_allowed": True}
+
+
+@router.get("/runs/{run_ref}")
+def view_run(run_ref:str):
+    return _read_result(run_ref)
 
 
 @router.post("/runs/{run_ref}/evidence")
@@ -358,20 +364,12 @@ def save(run_ref:str,body:SaveBody):
 
 @router.get("/runs/{run_ref}/exports/{format}")
 def export(run_ref:str,format:Literal["gpkg","png","geojson"],artifact_ref:str|None=None):
-    try:
-        sess = _session(run_ref)
-    except HTTPException as e:
-        if e.status_code != 404:
-            raise
-        arc = _archived(run_ref)
-        if arc is None:
-            raise
-        return _export_result(format,arc["saved_artifact"],arc["boundary"],arc["mode"],artifact_ref,arc.get("compare_alternatives",()))
-    with sess.lock:
-        _fresh(sess)
-        if not sess.saved:
-            raise HTTPException(409, "仅可导出经确认保存的版本。")
-        return _export_result(format,sess.composite,sess.scope["boundary"],sess.request.mode,artifact_ref,(sess.preview or {}).get("variants",()))
+    result = _read_result(run_ref)
+    if not result["saved"]:
+        raise HTTPException(409, "仅可导出经确认保存的版本。")
+    receipt = result.get("saved_artifact") or result["composite"]
+    variants = result.get("compare_alternatives") or (result.get("preview") or {}).get("variants", ())
+    return _export_result(format, receipt, result["boundary"], result["mode"], artifact_ref, variants)
 
 
 def _model_capabilities():
@@ -388,16 +386,26 @@ def _model_preview(sess):
     if provider is None:
         return sess.run.receipt("blocked","PROVIDER_UNAVAILABLE")
     # Remote sees a closed task intent only. Never send free-text briefs, geometry, filenames or user notes.
-    context = build_context(sess.run,features=sess.scope["features"]["features"],brief_intent=sess.request.brief_intent,
-                            brief_goal=sess.request.brief.goal if provider.mode == "configured_local" else None)
-    out = run_assistant(sess.run,context,provider,
-                        preview=lambda prop:s1.preview_variants(sess.run,sess.scope,prop,origin="ai"),
-                        check_cancelled=lambda:_fresh(sess))
+    from desktop.backend.harness_r0.contracts import ContractError
+
+    try:
+        context = build_context(sess.run,features=sess.scope["features"]["features"],brief_intent=sess.request.brief_intent,
+                                brief_goal=sess.request.brief.goal if provider.mode == "configured_local" else None)
+        out = run_assistant(sess.run,context,provider,
+                            preview=lambda prop:s1.preview_variants(sess.run,sess.scope,prop,origin="ai"),
+                            check_cancelled=lambda:_fresh(sess))
+    except ContractError as exc:
+        # Invalid brief, revoked consent, or cancellation before dispatch.
+        out = {"mode": provider.mode, "reason_code": exc.code, "request_count": sess.run.request_count}
     _fresh(sess)
     sess.provider_mode = out.get("mode")
-    receipt = out.get("preview") or out.get("receipt")
+    # Evidence lookup is an intermediate step. Its OK is never an A/B preview.
+    receipt = out.get("preview")
     if not isinstance(receipt,dict):
-        return sess.run.receipt("blocked","PROVIDER_OUTPUT_INVALID")
+        reason = out.get("reason_code")
+        if not reason or reason == "OK":
+            reason = "PROVIDER_OUTPUT_INVALID"
+        receipt = sess.run.receipt("blocked",reason)
     result = {**receipt,"provider_mode":out.get("mode"),"request_count":out.get("request_count",0),
               "provider_reason_code":out.get("reason_code"),
               "provider_usage":[{"attempt":e["attempt"],"usage":e.get("usage"),

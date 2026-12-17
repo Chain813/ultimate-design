@@ -89,6 +89,12 @@ test("Disk archives restore their bound receipt and diagnostic view without reus
   const archive={...run,feature_catalog:[],preview:undefined,saved:true,archive_only:true,
     saved_artifact:c,compare_alternatives:[a,b]};
   const restored=requireMatch(project,archive);
+  const historic=requireMatch({...project,version:1},archive);
+  assert.equal(historic.saved_artifact?.artifact_ref,"combined");
+  assert.equal(saveRequest(historic,c,["action"]),undefined);
+  assert.throws(()=>requireMatch({...project,project:"other"},archive));
+  assert.throws(()=>requireMatch(project,{...archive,project_id:undefined}));
+  assert.throws(()=>requireMatch(project,{...archive,saved_artifact:undefined}));
   assert.equal(initialView(restored),"C");
   assert.equal(getView(restored,"A"),a);
   assert.equal(restored.saved_artifact?.artifact_ref,"combined");

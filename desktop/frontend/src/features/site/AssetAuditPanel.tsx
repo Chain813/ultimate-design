@@ -19,6 +19,10 @@ export function AssetAuditPanel({ model }: { model: SurveyWorkspaceModel }) {
   } = model;
 
   const available = !loadingCatalog && !catalogError;
+  const readyExtras = additionalLayers.filter(layer => layer.ready).length;
+  const inventory = additionalLayers.length
+    ? `已导入 ${readyCategoryCount + readyExtras} 项（资料 ${readyCategoryCount}/${assetCatalog.length}，其他图层 ${readyExtras}/${additionalLayers.length}）`
+    : `已导入 ${readyCategoryCount} / ${assetCatalog.length} 类资料`;
   return (
     <div className="px-3.5 pb-4">
       <InspectorSection title="当前工程" action={
@@ -31,11 +35,11 @@ export function AssetAuditPanel({ model }: { model: SurveyWorkspaceModel }) {
         <div className="space-y-3">
           <p className="text-xs font-medium">
             {loadingCatalog ? "正在读取清单…" : catalogError || (assetCatalog.length
-              ? "已导入 " + readyCategoryCount + " / " + assetCatalog.length + " 类资料"
+              ? inventory
               : "暂无资料清单")}
           </p>
           <p className="text-[11.5px] leading-relaxed text-[var(--label-secondary)]">
-            清单只统计资料是否存在。检查会核对矢量图形是否有效、坐标是否在 WGS84 范围内。未评定不代表通过。
+            检查包括道路等其他图层。矢量检查只核对图形和 WGS84 坐标范围，不确认楼层等属性。未评定不代表通过。
           </p>
           <div className="flex flex-wrap items-center gap-2">
             <AppleButton variant="prominent" onClick={handleRunQualityCheck}
@@ -115,7 +119,7 @@ export function AssetAuditPanel({ model }: { model: SurveyWorkspaceModel }) {
         ) : <p className="mt-2">{loadingCatalog ? "读取中…" : catalogError || "暂无清单"}</p>}
         {available && additionalLayers.length > 0 && (
           <div className="apple-inset-group mt-2 space-y-1 p-3">
-            <p className="font-medium">其他图层 · 不计入上述分类</p>
+            <p className="font-medium">其他图层 · 已计入导入总数</p>
             {additionalLayers.map(row => <p key={row.id}>{row.name} · {row.amount || row.label}</p>)}
           </div>
         )}

@@ -104,8 +104,8 @@ async function inspect(){
    picker.files=dt.files;picker.dispatchEvent(new Event("change",{bubbles:true}));
  };
  if(!canvas()||!canvas().width)throw Error("No preview");
- const sample=Array.from(document.querySelectorAll("summary")).find(el=>el.textContent.includes("长春教学高程"));
- if(!sample||window.qa.opened)throw Error("sample must be available but never automatic");
+ const sample=Array.from(document.querySelectorAll("summary")).find(el=>el.textContent.includes("高程帮助与教学样例"));
+ if(!sample||sample.parentElement.open||document.body.innerText.includes("长春教学高程")||window.qa.opened)throw Error("sample must be available but never automatic");
  sample.click();await sleep(80);
  const teaching=sample.parentElement;
  if(!teaching.innerText.includes("Copernicus GLO-30 地表高程 DSM（325×289，93,925 像元）") ||

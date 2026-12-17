@@ -442,11 +442,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
       if (res.status !== "ok" || summary?.project_id !== activeProjectId ||
           !Number.isSafeInteger(summary.project_version) || summary.project_version !== res.project_version ||
           !summary.diagnosis_stamp) throw Error("工程数据已变化，请刷新后重新计算。");
-      const data = res.geojson;
-      if (!(summary.total_segments > 0) || data?.type !== "FeatureCollection" ||
-          data.features?.length !== summary.total_segments)
-        throw Error("本次范围没有完整的路段结果，请检查范围与路网。");
-
+      // Even an empty solve advances the data revision and invalidates the previous layer.
       // The viewport and persisted receipt are independent reads from the live project.
       // A late solve must not color a different generation, even after switching away and back.
       bumpMvtRevision(summary.project_version);
@@ -454,6 +450,11 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
       useStudioStore.setState({syntaxRun:{...run,revision}});
       await refreshFusedPlots(true);
       if (!current()) return;
+      const data = res.geojson;
+      if (!(summary.total_segments > 0) || data?.type !== "FeatureCollection" ||
+          data.features?.length !== summary.total_segments)
+        throw Error("本次范围没有完整的路段结果，请检查范围与路网。");
+
       const { spatialSyntaxSummary: saved, projectViewport: view } = useStudioStore.getState();
       if (view?.project_id !== activeProjectId || view.project_version !== summary.project_version ||
           saved?.project_id !== activeProjectId || saved.project_version !== summary.project_version ||

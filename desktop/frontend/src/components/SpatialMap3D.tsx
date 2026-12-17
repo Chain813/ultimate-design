@@ -34,6 +34,7 @@ import { ProjectLayerPanel } from "./projectLayers/ProjectLayerPanel";
 import { classify, noData, valueFor } from "../features/analysis/analysisScene";
 import { AnalysisMap } from "../features/analysis/AnalysisMap";
 import { HarnessPanel } from "../features/harness/HarnessPanel";
+import type { BriefDraft } from "../features/harness/TaskBrief";
 import { type HarnessOverlay } from "../features/harness/overlay";
 import { attachNativeHarnessOverlay } from "../features/harness/nativeOverlay";
 import { useProjectLayers } from "./projectLayers/useProjectLayers";
@@ -483,16 +484,24 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   const analysisOpen = !paused && analysisOwner === analysisKey && mapDrawMode === "none";
   const [harnessOwner, openHarness] = useState("");
   const [harnessOverlay, setHarnessOverlay] = useState<HarnessOverlay|null>(null);
-  const harnessKey = JSON.stringify([analysisKey,projectViewport?.project_version,projectViewport?.fit_revision]);
-  const harnessOpen = stageHud && !paused && harnessOwner === harnessKey && mapLoaded && !analysisOpen
-    && mapDrawMode === "none" && !!activeProjectId && projectViewport?.project_id === activeProjectId;
+  const harnessKey = JSON.stringify([analysisKey,projectViewport?.project_version,projectViewport?.fit_source,projectViewport?.fit_revision]);
+  const briefScope = JSON.stringify([activeProjectId,activeRoute,projectViewport?.fit_source,projectViewport?.fit_revision]);
+  const briefDraft = useRef<BriefDraft | null>(null);
+  const harnessAvailable = stageHud && !paused && mapLoaded && !analysisOpen && mapDrawMode === "none"
+    && !!activeProjectId && projectViewport?.project_id === activeProjectId;
+  const harnessOpen = harnessAvailable && harnessOwner === harnessKey;
   const harnessButton = useRef<HTMLButtonElement>(null);
   const harnessActive = useRef(false);
   const nativeHarness = useRef<ReturnType<typeof attachNativeHarnessOverlay>|null>(null);
   useLayoutEffect(()=>{
     harnessActive.current = harnessOpen;
-    if (!harnessOpen && harnessOwner) openHarness("");
-  },[harnessOpen,harnessOwner]);
+    if (!harnessOwner) briefDraft.current = null;
+    else if (!harnessOpen) {
+      // A solver refresh invalidates actions, not an unsubmitted same-site brief.
+      if (harnessAvailable && briefDraft.current?.scope === briefScope) openHarness(harnessKey);
+      else { briefDraft.current = null; openHarness(""); }
+    }
+  },[harnessOpen,harnessOwner,harnessAvailable,harnessKey,briefScope]);
   useEffect(()=>{
     const map = mapRef.current;
     if (!map || !harnessOpen) return;
@@ -519,6 +528,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     Record<
       string,
       {
+        plot_shape_id?: string;
         solve_mode: "height_driven" | "far_driven";
         effective_height_m: number;
         height_limit_m: number;
@@ -623,13 +633,16 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     const lblSrcId = "ud-basemap-satellite-lbl-src";
     const vis = enabled ? "visible" : "none";
     const beforeId = map.getLayer("ud-layer-water") ? "ud-layer-water" : undefined;
-    const tk =
-      (typeof window !== "undefined" ? window.localStorage.getItem("ud_tianditu_tk") : "")?.trim() ||
-      String((import.meta as any).env?.VITE_TIANDITU_TK || "").trim();
-
     try {
       if (!map.getSource(imgSrcId)) {
         if (!enabled) return;
+        let savedToken = "";
+        try {
+          savedToken = window.localStorage.getItem("ud_tianditu_tk")?.trim() || "";
+        } catch {
+          // Map rendering must also work when browser storage is unavailable.
+        }
+        const tk = savedToken || String((import.meta as any).env?.VITE_TIANDITU_TK || "").trim();
         const imgTiles = tk
           ? [
               `https://t0.tianditu.gov.cn/DataServer?T=img_w&x={x}&y={y}&l={z}&tk=${encodeURIComponent(tk)}`,
@@ -1271,6 +1284,11 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   const deckOwner = useRef(activeProjectId);
   useLayoutEffect(() => {
     if (deckOwner.current !== activeProjectId) {
+      // A plot ID may be reused by another city.
+      setLiveHeightMap({});
+      setMassingToast("");
+      setMassingOpen(false);
+      setHoverPlot(null);
       // A hidden map can outlive a workspace: retire old render objects before the next paint.
       deckOverlayRef.current?.setProps({ layers: [] });
       appliedDeckLayers.current = null;
@@ -1410,14 +1428,14 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
               plot_id: pid,
               name: props.name || pid,
               area_m2: Number(props.area_m2 || props.shape_area || 0),
-              bldg_count: Number(props.bldg_count || 0),
-              bcr: Number(props.bcr || 0),
-              far: Number(props.far || 0),
-              avg_floor: Number(props.avg_floor || 0),
-              poi_density: Number(props.poi_density || 0),
-              gvi_mean: Number(props.gvi_mean || 0),
-              svf_mean: Number(props.svf_mean || 0),
-              syntax_int_mean: Number(props.syntax_int_mean || 0),
+              bldg_count: Number(props.bldg_count ?? NaN),
+              bcr: Number(props.bcr ?? NaN),
+              far: Number(props.far ?? NaN),
+              avg_floor: Number(props.avg_floor ?? NaN),
+              poi_density: Number(props.poi_density ?? NaN),
+              gvi_mean: Number(props.gvi_mean ?? NaN),
+              svf_mean: Number(props.svf_mean ?? NaN),
+              syntax_int_mean: Number(props.syntax_int_mean ?? NaN),
               mpi_score: Number.isFinite(props.mpi_score) ? props.mpi_score : undefined,
               effective_height_m: Number(props.effective_height_m || 12),
               height_limit_m: Number(props.height_limit_m || 24),
@@ -1778,8 +1796,9 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     if (!currentlySelectedPlot) return null;
     const pid = String(currentlySelectedPlot.plot_id);
     const live = liveHeightMap[pid];
-    if (live) return live;
+    if (live && live.plot_shape_id === currentlySelectedPlot.plot_shape_id) return live;
     return {
+      plot_shape_id: currentlySelectedPlot.plot_shape_id as string | undefined,
       solve_mode: "height_driven" as const,
       effective_height_m: Number(
         currentlySelectedPlot.effective_height_m ??
@@ -1805,11 +1824,13 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       if (!currentlySelectedPlot || !activeDraft) return;
       const pid = String(currentlySelectedPlot.plot_id);
       const next = { ...activeDraft, ...patch };
-      const areaM2 = Math.max(500, Number(currentlySelectedPlot.area_m2 || 10000));
-      const side = Math.max(20, Math.sqrt(areaM2));
-      const setbackRatio = Math.max(0.35, Math.min(1, ((side - 2 * next.setback_m) / side) ** 2));
+      const areaM2 = Number(currentlySelectedPlot.area_m2);
+      if (!Number.isFinite(areaM2) || areaM2 <= 0) return;
+      const side = Math.sqrt(areaM2);
+      const setbackRatio = Math.max(0.35, Math.min(1, (Math.max(0, side - 2 * next.setback_m) / side) ** 2));
       const effBcr = Math.max(0.08, next.planned_bcr * setbackRatio);
-      const floorH = 3.6;
+      const floorH = currentlySelectedPlot.floor_height_m ?? 3.6;
+      const towerCoverage = currentlySelectedPlot.tower_coverage_ratio ?? 0.65;
 
       if (next.solve_mode === "far_driven") {
         const podF = Math.max(1, next.podium_height_m / floorH);
@@ -1819,17 +1840,18 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             Math.max(3.5, (next.planned_far / effBcr) * floorH).toFixed(1)
           );
         } else {
-          const towerBcr = Math.max(0.05, effBcr * 0.65);
+          const towerBcr = Math.max(0.05, effBcr * towerCoverage);
           next.effective_height_m = Number(
             (next.podium_height_m + ((next.planned_far - podFar) / towerBcr) * floorH).toFixed(1)
           );
         }
+        next.effective_height_m = Math.min(240, next.effective_height_m);
       } else {
         const podH = Math.min(next.podium_height_m, next.effective_height_m);
         next.podium_height_m = podH;
         const podF = podH / floorH;
         const towerF = Math.max(0, (next.effective_height_m - podH) / floorH);
-        next.planned_far = Number((effBcr * (podF + towerF * 0.65)).toFixed(2));
+        next.planned_far = Number(Math.max(.1, effBcr * (podF + towerF * towerCoverage)).toFixed(2));
       }
       setLiveHeightMap((prev) => ({ ...prev, [pid]: next }));
     },
@@ -1842,7 +1864,8 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     setMassingToast("");
     try {
       const pid = String(currentlySelectedPlot.plot_id);
-      await updatePlotMassing(pid, {
+      const result = await updatePlotMassing(pid, {
+        plot_shape_id: activeDraft.plot_shape_id,
         solve_mode: activeDraft.solve_mode,
         height_m: activeDraft.effective_height_m,
         height_limit_m: activeDraft.height_limit_m,
@@ -1852,13 +1875,17 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         target_far: activeDraft.planned_far,
         landuse_code: activeDraft.landuse_code,
       });
+      if (useStudioStore.getState().activeProjectId !== activeProjectId) return;
+      const warning = result?.massing?.features?.find((f: any) =>
+        String(f.properties?.plot_id) === pid && f.properties?.massing_warning)?.properties.massing_warning;
       setLiveHeightMap((prev) => {
         const copy = { ...prev };
         delete copy[pid];
         return copy;
       });
-      setMassingToast(`已固化 ${currentlySelectedPlot.name} 控高 (${activeDraft.effective_height_m}m)`);
+      setMassingToast(warning || `已保存 ${currentlySelectedPlot.name} 控高 (${result.plot.effective_height_m}m)`);
     } catch (err: any) {
+      if (useStudioStore.getState().activeProjectId !== activeProjectId) return;
       setMassingToast(`保存提示: ${err?.message || "请稍后重试"}`);
     } finally {
       setSavingMassing(false);
@@ -1870,12 +1897,16 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     setMassingToast("");
     try {
       await applyMassingPreset(preset);
+      if (useStudioStore.getState().activeProjectId !== activeProjectId) return;
       setLiveHeightMap({});
       setMassingToast(
         preset === "reset_existing"
           ? "已恢复全区现状基准高度"
           : `已应用「${preset}」三维天际线预设`
       );
+    } catch (err: any) {
+      if (useStudioStore.getState().activeProjectId === activeProjectId)
+        setMassingToast(err?.message || "未能应用预设，请重试。");
     } finally {
       setPresetBusy(false);
     }
@@ -1894,6 +1925,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           height_limit_m: Math.max(24, Math.round(newPlotHeight * 1.25)),
         },
       });
+      if (useStudioStore.getState().activeProjectId !== activeProjectId) return;
       setMapDrawMode("none");
       setDrawCoords([]);
       setMassingToast(`已生成手绘地块「${newPlotName.trim() || "新建地块"}」(${newPlotHeight}m)`);
@@ -2537,11 +2569,9 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
               {/* Summary & Save + Delete */}
               <div className="flex items-center justify-between text-[10px] text-[#515154] bg-white/80 rounded-lg px-2 py-1 border border-slate-900/[0.06] ud-tabular">
                 <span>
-                  计容{" "}
-                  {Math.round(
-                    Number(currentlySelectedPlot.area_m2 || 10000) * activeDraft.planned_far
-                  ).toLocaleString()}{" "}
-                  ㎡
+                  估算计容{" "}
+                  {currentlySelectedPlot.area_m2 > 0 ?
+                    Math.round(currentlySelectedPlot.area_m2 * activeDraft.planned_far).toLocaleString() + " ㎡" : "资料不足"}
                 </span>
                 <span>
                   ≈ {Math.max(1, Math.round(activeDraft.effective_height_m / 3.6))} 层 · 系数{" "}
@@ -2558,14 +2588,21 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
                 >
                   {savingMassing ? "写入 DuckDB 中…" : "应用并固化三维高度"}
                 </button>
-                <button
+                {currentlySelectedPlot.is_user_drawn && <button
                   type="button"
-                  onClick={() => deleteCustomPlot(currentlySelectedPlot.plot_id)}
+                  onClick={async () => {
+                    if (!window.confirm("确定删除该手绘地块和对应的体量方案？")) return;
+                    try { await deleteCustomPlot(currentlySelectedPlot.plot_id); }
+                    catch (err: any) {
+                      if (useStudioStore.getState().activeProjectId === activeProjectId)
+                        setMassingToast(err?.message || "无法删除此地块。");
+                    }
+                  }}
                   className="ud-btn-press p-1.5 rounded-lg bg-white hover:bg-rose-50 border border-slate-900/[0.1] text-rose-600"
                   title="删除当前手绘地块"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
-                </button>
+                </button>}
               </div>
 
               {/* 4 Quick Skyline Presets */}
@@ -2685,7 +2722,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       )}
 
       {harnessOpen && mapRef.current && (
-        <HarnessPanel key={harnessKey} map={mapRef.current} padding={viewportPadding}
+        <HarnessPanel key={harnessKey} briefScope={briefScope} briefDraft={briefDraft} map={mapRef.current} padding={viewportPadding}
           project={{project:activeProjectId,version:projectViewport?.project_version,
             boundaryRevision:projectViewport?.fit_source==="boundary" ? projectViewport.fit_revision : undefined}}
           onOverlay={setHarnessOverlay} close={()=>{openHarness("");harnessButton.current?.focus();}}/>
@@ -2696,6 +2733,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           version={projectViewport.project_version} revision={mvtRevision}
           hasBoundary={projectViewport.fit_source==="boundary" && !!projectViewport.fit_revision}
           initialMetric={showLive || (visibleLayers.syntax && !visibleLayers.gvi) ? syntaxMetric : "gvi"}
+          syntaxFallback={syntaxMetric}
           close={()=>openAnalysis("")}/>
       )}
       {stageHud ? (
@@ -2972,21 +3010,21 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
               规划控高: <strong className="text-[#1d1d1f]">{Number(hoverPlot.plot.effective_height_m || 12).toFixed(1)}m</strong>
             </span>
             <span>
-              限高红线: <strong className="text-[#1d1d1f]">≤{Number(hoverPlot.plot.height_limit_m || 24).toFixed(0)}m</strong>
+              方案限高: <strong className="text-[#1d1d1f]">≤{Number(hoverPlot.plot.height_limit_m || 24).toFixed(0)}m</strong>
             </span>
-            <span>建筑栋数: {hoverPlot.plot.bldg_count || 0} 栋</span>
-            <span>容积率: {Number(hoverPlot.plot.far || 0).toFixed(2)}</span>
+            <span>建筑栋数: {Number.isFinite(hoverPlot.plot.bldg_count) ? hoverPlot.plot.bldg_count + " 栋" : "未采集"}</span>
+            <span>容积率: {Number.isFinite(hoverPlot.plot.far) ? Number(hoverPlot.plot.far).toFixed(2) : "未采集"}</span>
             <span>
-              建筑密度: {bcrToPercent(hoverPlot.plot.bcr, 0).toFixed(1)}%
-            </span>
-            <span>
-              绿视率: {percentPointValue(hoverPlot.plot.gvi_mean, 0).toFixed(1)}%
+              建筑密度: {Number.isFinite(hoverPlot.plot.bcr) ? bcrToPercent(hoverPlot.plot.bcr, 0).toFixed(1) + "%" : "未采集"}
             </span>
             <span>
-              POI密度: {Number(hoverPlot.plot.poi_density || 0).toFixed(1)}
+              绿视率: {Number.isFinite(hoverPlot.plot.gvi_mean) ? percentPointValue(hoverPlot.plot.gvi_mean, 0).toFixed(1) + "%" : "未采集"}
             </span>
             <span>
-              句法整合: {Number(hoverPlot.plot.syntax_int_mean || 0).toFixed(2)}
+              POI密度: {Number.isFinite(hoverPlot.plot.poi_density) ? Number(hoverPlot.plot.poi_density).toFixed(1) : "未采集"}
+            </span>
+            <span>
+              句法整合: {Number.isFinite(hoverPlot.plot.syntax_int_mean) ? Number(hoverPlot.plot.syntax_int_mean).toFixed(2) : "未采集"}
             </span>
           </div>
           <div className="text-[10px] text-[#0071e3] font-semibold pt-0.5 border-t border-slate-900/[0.06]">

@@ -105,8 +105,10 @@ export function makeStart(project: Project, skill: Skill, mode: Mode, goal: stri
 }
 
 export function requireMatch(project: Project, run: Run) {
+  const archive = run.archive_only && run.saved && run.saved_artifact && run.project_id === project.project;
   if (run.status === "stale" || (run.project_id && run.project_id !== project.project)
-      || (run.mode !== "fixture" && run.project_version != null && run.project_version !== project.version)) {
+      || (run.archive_only && !archive)
+      || (!archive && run.mode !== "fixture" && run.project_version != null && run.project_version !== project.version)) {
     throw Error("数据已变动。请在当前工程重新创建任务。");
   }
   if (!run.run_ref || !run.scope_ref || !run.snapshot_ref || !Array.isArray(run.feature_catalog))
@@ -233,15 +235,45 @@ export function invalidate(run:Run,previous:Edit,next:Edit):Run {
   return {...run,composite:undefined,preview:previous.drafts===next.drafts ? run.preview : undefined};
 }
 
+export function buildingReviewTemplate(item:ObjectRef) {
+  if (item.kind!=="building" || item.locked || !item.geometry ||
+      !["Polygon","MultiPolygon"].includes(item.geometry.type))
+    throw Error("请选择一栋红线内可核验的建筑。");
+  // An empty review must never confer field verification.
+  return {
+    source_ref:"", human_verified:false,
+    features:{type:"FeatureCollection",features:[{
+      type:"Feature", geometry:item.geometry,
+      properties:{kind:"building",feature_ref:item.feature_ref,verified:false,
+        protection_status:"unknown",condition_verified:false,evidence_source:""},
+    }]},
+  };
+}
+
 export function siteAttachment(text:string) {
   if (new TextEncoder().encode(text).byteLength>512*1024) throw Error("现场资料最多 512 KiB。");
   let data;
   try { data=JSON.parse(text); } catch {throw Error("请导入 UTF-8 编码的 JSON。");}
   if (!data || data.human_verified!==true || typeof data.source_ref!=="string" || !data.source_ref.trim()
       || data.source_ref.length>160 || data.features?.type!=="FeatureCollection" || !Array.isArray(data.features.features)
-      || !Array.isArray(data.walk_network?.nodes) || !Array.isArray(data.walk_network?.edges)
-      || !data.walk_request?.start_ref || !data.walk_request?.end_ref || !data.walk_request?.time
       || Object.keys(data).some(k=>!["source_ref","human_verified","features","walk_network","walk_request"].includes(k)))
-    throw Error("请检查来源、现场核实声明、GeoJSON 对象集、步行网络与起终点时段。");
+    throw Error("请检查来源、现场核实声明与 GeoJSON 对象集。");
+  const hasWalk="walk_network" in data || "walk_request" in data;
+  if (hasWalk && (!Array.isArray(data.walk_network?.nodes) || !Array.isArray(data.walk_network?.edges)
+      || !data.walk_request?.start_ref || !data.walk_request?.end_ref || !data.walk_request?.time))
+    throw Error("通行调查须同时提供步行网络、起终点和时段。");
+  if (!hasWalk && !data.features.features.length) throw Error("请提供已核验的建筑，或补充步行网络。");
+  for (const feature of data.features.features) {
+    const p=feature?.properties;
+    if (p?.kind!=="building") {
+      if (!hasWalk) throw Error("仅建筑核验可省略步行网络。");
+      continue;
+    }
+    if (!p.feature_ref || p.verified!==true || p.condition_verified!==true ||
+        !["clear","protected"].includes(p.protection_status) || typeof p.evidence_source!=="string" ||
+        !p.evidence_source.trim() || p.evidence_source.length>160 ||
+        !["Polygon","MultiPolygon"].includes(feature.geometry?.type))
+      throw Error("请保留原建筑编号与轮廓，补全核验声明、保护状态和资料出处。");
+  }
   return data;
 }

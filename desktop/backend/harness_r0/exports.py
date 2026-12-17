@@ -175,12 +175,49 @@ def read_gpkg_package(payload):
         return {"manifest": m, "collections": unpacked}
 
 
+def _paint_diagnostic(draw, x0, rows, paint):
+    """Give priority checks the last stroke at crossings. Missing observations are not zero."""
+    from PIL import ImageFont
+
+    groups = [[], [], []]
+    for geom, props, _ in rows:
+        key = 0 if props.get("status") != "ok" else (2 if props.get("priority") is True else 1)
+        groups[key].append(geom)
+    try:
+        font = ImageFont.truetype("msyh.ttc", 15)
+        labels = ("待补测", "已测 · 非优先", "优先核查")
+    except OSError:
+        font = ImageFont.load_default(size=14)
+        labels = ("Missing", "Measured", "Priority check")
+    for i, (color, width) in enumerate((("#ca7000", 3), ("#527499", 4), ("#d14234", 7))):
+        for geom in groups[i]:
+            paint(geom, color, width=width)
+        x = x0 + 364 + 178*i
+        draw.line([(x, 37), (x+21, 37)], fill=color, width=width)
+        draw.text((x+27, 26), f"{labels[i]} ({len(groups[i])})", fill="#153352", font=font)
+
+
 def _png(receipt, collections, boundary, source_mode):
     from PIL import Image, ImageDraw, PngImagePlugin
 
-    panels = {k: [g for g, _, _ in v] for k, v in _groups(collections, boundary)}
-    reference = panels.pop("boundary", [])
-    all_geoms = reference + [g for row in panels.values() for g in row]
+    panels = dict(_groups(collections, boundary))
+    reference = [g for g, _, _ in panels.pop("boundary", [])]
+    if "D" in panels:
+        # The diagnostic join is computed in a metric CRS. Use its axes for
+        # drawing too; treating a longitude degree like a latitude degree
+        # visibly stretches the result away from the equator.
+        from .spatial import _plane
+
+        if not panels["D"]:
+            raise ValueError("Missing street evidence")
+        # Use the same first-street anchor as spatial_join_nearest. Automatic
+        # UTM permits small cross-belt blocks; the saved CRS must still match.
+        plane = _plane("EPSG:4326", panels["D"][0][0])
+        if plane.dst.to_string() != receipt["metrics"]["analysis_crs"]:
+            raise ValueError("Street projection does not match the saved analysis")
+        reference = [plane.project(g) for g in reference]
+        panels["D"] = [(plane.project(g), props, fid) for g, props, fid in panels["D"]]
+    all_geoms = reference + [g for row in panels.values() for g, _, _ in row]
     if not all_geoms:
         raise ValueError("No exportable geometry")
     left = min(g.bounds[0] for g in all_geoms)
@@ -198,7 +235,7 @@ def _png(receipt, collections, boundary, source_mode):
         x0 = i * panel_width
         def xy(p):
             return x0 + 460 + (p[0] - (left+right)/2)*scale, 402 - (p[1] - (bottom+top)/2)*scale
-        def paint(g, color, ref=False):
+        def paint(g, color, ref=False, width=4):
             kind = g.geom_type
             if kind == "Polygon":
                 draw.polygon([xy(p) for p in g.exterior.coords], fill=None if ref else "#dbeafe",
@@ -206,21 +243,24 @@ def _png(receipt, collections, boundary, source_mode):
                 for inner in g.interiors:
                     draw.polygon([xy(p) for p in inner.coords], fill="#f4f7fb", outline=color, width=2)
             elif kind == "LineString":
-                draw.line([xy(p) for p in g.coords], fill=color, width=4)
+                draw.line([xy(p) for p in g.coords], fill=color, width=width)
             elif kind == "Point":
                 x, y = xy((g.x, g.y))
                 draw.ellipse((x-5,y-5,x+5,y+5), fill=color)
             elif hasattr(g, "geoms"):
                 for child in g.geoms:
-                    paint(child, color, ref)
+                    paint(child, color, ref, width)
         draw.rectangle((x0+21, 74, x0+899, 716), outline="#cad5e1", width=2)
         data_label = " | SYNTHETIC" if source_mode == "fixture" else ""
         draw.text((x0+31, 22), f"UltimateDESIGN | {caption}{data_label}", fill="#153352")
         draw.text((x0+31, 51), "Conceptual map / shared viewport / not for surveying", fill="#334155")
         for g in reference:
             paint(g, "#64748b", True)
-        for g in panels.get(caption, []):
-            paint(g, colors[caption])
+        if caption == "D":
+            _paint_diagnostic(draw, x0, panels[caption], paint)
+        else:
+            for g, _, _ in panels.get(caption, []):
+                paint(g, colors[caption])
     meta = PngImagePlugin.PngInfo()
     meta.add_text("Harness", _json(_manifest(receipt, source_mode)))
     buffer = BytesIO()

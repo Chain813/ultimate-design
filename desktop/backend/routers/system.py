@@ -111,7 +111,7 @@ def _get_stage_bus_dict() -> dict[str, Any]:
 
 def _diagnosis_progress(bus: dict[str, Any], expected_pid=None, expected_version=None):
     """Read evidence only. A saved target or report does not certify either analysis."""
-    from desktop.backend.routers.diagnosis import _diagnosis_stamp, _missing_evidence_text, _scope
+    from desktop.backend.routers.diagnosis import _current_syntax, _diagnosis_stamp, _missing_evidence_text, _scope
     from src.core.plot_observations import observations
     from src.core.spatial_engine_v2 import _metric_factors_for_lat, get_spatial_engine_v2
     from src.engines.site_diagnostic_engine import _verified_scores
@@ -142,6 +142,7 @@ def _diagnosis_progress(bus: dict[str, Any], expected_pid=None, expected_version
         # A status read must never initialize a project, rebuild a layer or trigger syntax.
         conn = engine._connections.get(pid)
         if conn is not None:
+            syntax = _current_syntax(engine, conn, pid, stamp, syntax)
             if (current(syntax) and type(syntax.get("total_segments")) is int and syntax["total_segments"] > 0
                     and engine._table_exists(conn, "road_syntax_v2")):
                 total, valid = conn.execute(

@@ -94,6 +94,29 @@ test('late syntax response cannot publish after switching the project or revisio
   await job;assert.deepEqual(published,[],mode);
  }
 });
+test('empty syntax refreshes live project version before reporting no streets',async()=>{
+ const workspace=source("features/site/useSurveyWorkspace.tsx");
+ const previous={project_id:"portland",project_version:3,fit_revision:"abc"};
+ const live={activeProjectId:"portland",mvtRevision:4,projectViewport:previous};
+ const summary={project_id:"portland",project_version:4,total_segments:0,diagnosis_stamp:"0:4"};
+ let error="",fresh=false;
+ const fn=compile(workspace.slice(workspace.indexOf("const handleRunSpatialSyntax"),workspace.indexOf("// An effect owns one debounced")),{
+  useCallback:f=>f,activeProjectId:"portland",mvtRevision:4,syntaxScopeMode:"full",syntaxBufferM:0,
+  syntaxScopePolygon:null,syntaxIncludeOsm:false,syntaxIncludeFootpaths:true,osmContextMeta:null,
+  setRunningSyntax:()=>{},setSyntaxToast:()=>{},setSyntaxError:v=>{error=v;},
+  useStudioStore:{getState:()=>live,setState:s=>Object.assign(live,s)},
+  apiPost:async()=>({status:"ok",summary,project_version:4,geojson:{type:"FeatureCollection",features:[]}}),
+  bumpMvtRevision:()=>{live.mvtRevision++;live.syntaxRun=undefined;},
+  refreshFusedPlots:async(force)=>{fresh=force;live.projectViewport={...previous,project_version:4};}
+ },"handleRunSpatialSyntax");
+ await fn();
+ assert.equal(fresh,true);
+ assert.equal(live.projectViewport.project_version,4);
+ assert.equal(live.projectViewport.fit_revision,"abc");
+ assert.ok(error);
+ assert.equal(live.spatialSyntaxSummary,null);
+ assert.equal(live.syntaxRun?.result,undefined);
+});
 test('boundary extent frames the redline and keeps the surrounding streets and observations',()=>{
  const outside={type:"LineString",coordinates:[[-2,2],[-2,8]]};
  const neighborhood={...data,roads:[outside],segments:[{...data.segments[0],geometry:outside}],
@@ -230,4 +253,19 @@ test("current lens accounts for all map padding and uses the real project functi
  const lens=a.currentLens({getContainer:()=>({clientWidth:1600,clientHeight:900}),
   getPadding:()=>({left:320,right:180,top:60,bottom:40}),project:([x,y])=>({x:x*2+320,y:y*3+60})});
  assert.equal(lens.width,1100);assert.equal(lens.height,800);assert.deepEqual(lens.project([5,7]),[10,21]);
+});
+
+test("opening a map preserves the chosen syntax radius even when street imagery is absent",()=>{
+ const roadsOnly={segments:data.segments,points:[]};
+ const pointsOnly={segments:[],points:data.points};
+ const empty={segments:[],points:[]};
+ for (const metric of ["int_r400","int_r800","int_rn","choice_norm","connectivity"]) {
+   assert.equal(a.openingMetric(metric,"int_r400",roadsOnly),metric);
+   assert.equal(a.openingMetric(metric,"int_r800",data),metric);
+   assert.equal(a.openingMetric(metric,"int_r800",empty),metric);
+   assert.equal(a.openingMetric(metric,"int_r400",pointsOnly),"gvi");
+   for(const pt of ["gvi","svf"]) assert.equal(a.openingMetric(pt,metric,roadsOnly),metric);
+ }
+ assert.equal(a.openingMetric("svf","int_r400",data),"svf");
+ assert.equal(a.openingMetric("gvi","int_r400",empty),"gvi");
 });

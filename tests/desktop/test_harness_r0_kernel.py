@@ -29,7 +29,7 @@ class ContractsTest(unittest.TestCase):
         self.assertEqual(strict_json(' {"a":1} '), {"a": 1})
         for raw in ('null', '[]', '{"a":1,"a":2}', '{"n":NaN}', '{"n":1e9999}', '{"s":"\ud800"}',
                     '### {}', 'a' * 65537, 'null{}', '{"id":'):
-            with self.subTest(raw=raw[:16]), self.assertRaises(ContractError):
+            with self.subTest(raw=ascii(raw[:16])), self.assertRaises(ContractError):
                 strict_json(raw)
 
     def test_action_schema_rejects_unknown_ops_references_and_geometry(self):

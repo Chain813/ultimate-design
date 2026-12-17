@@ -37,6 +37,16 @@ type Mark = {id:number; paths:XY[][]; value:number|null; color:string};
 export type Scene = ReturnType<typeof makeScene>;
 export const noData = "#98a2b3";
 export const isPoint = (k: Metric) => k === "gvi" || k === "svf";
+// Only switch data families when the requested family is absent and the other one exists.
+export function openingMetric(
+  requested: Metric, syntaxFallback: Exclude<Metric, "gvi" | "svf">,
+  snapshot: Pick<Snapshot, "points" | "segments">
+): Metric {
+  if (isPoint(requested)) {
+    return !snapshot.points.length && snapshot.segments.length ? syntaxFallback : requested;
+  }
+  return !snapshot.segments.length && snapshot.points.length ? "gvi" : requested;
+}
 export const sameOwner = (a: Owner, b: Owner) =>
   !!a.diagnosis_stamp && a.project_id === b.project_id && a.project_version === b.project_version &&
   a.diagnosis_stamp === b.diagnosis_stamp;

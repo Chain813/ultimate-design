@@ -164,6 +164,7 @@ test("Map drawer consumes one active project model and suppresses a misleading s
     "./DrawPreview":{canClose:()=>false,addVertex:assert.fail,DrawPreview:()=>null},
     "../features/analysis/analysisScene":run(read("features/analysis/analysisScene.ts")),
     "../features/analysis/AnalysisMap":{},
+    "../features/harness/HarnessPanel":{}, "../features/harness/nativeOverlay":{},
     "./projectLayers/FloatingLayerPanel":{FloatingLayerPanel:"test-float"},
     react,"react/jsx-runtime":dep("react/jsx-runtime"),"react-dom":{},"lucide-react":{},
     "maplibre-gl":{},"@deck.gl/mapbox":{},"@deck.gl/core":{},"@deck.gl/layers":{},"@deck.gl/aggregation-layers":{},
@@ -180,7 +181,7 @@ test("Map drawer consumes one active project model and suppresses a misleading s
     target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX
   }});
   const out={};
-  Function("exports","require",outputText)(out,k=>{assert.ok(k in deps,k);return deps[k]});
+  Function("exports","require",outputText.replaceAll("import.meta.env", "({})"))(out,k=>{assert.ok(k in deps,k);return deps[k]});
   const find=(node,match)=>!node?null:Array.isArray(node)?node.map(n=>find(n,match)).find(Boolean)
     :match(node)?node:find(node.props?.children,match);
   const render=(paused=false)=>{

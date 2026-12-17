@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import logging
 import math
@@ -12,6 +13,7 @@ from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Respons
 from desktop.backend.deps import sse_response, verify_session_token
 from desktop.backend.project_layer_settings import LayerConflict, _active_dir
 from src.config.site import get_site_city, get_site_name
+from src.core.plot_observations import AmbiguousPlotID
 from src.core.runtime_adapter import get_active_project_id
 from src.engines.context_adaptive_engine import infer_plot_diagnostics
 from src.engines.site_diagnostic_engine import metric
@@ -73,7 +75,10 @@ def _snapshot(engine, pid, stamp):
 
     scope = _scope(engine, pid, stamp)
     with engine._get_project_lock(pid):
-        plots = engine.get_diagnostic_plots(pid)
+        try:
+            plots = engine.get_diagnostic_plots(pid)
+        except AmbiguousPlotID as exc:
+            raise HTTPException(422, str(exc)) from exc
         bus = get_stage_bus() if pid == DEFAULT_PROJECT_ID else engine.load_stage_bus_flat(pid)
     by_id = {str(p["plot_id"]): p for p in plots}
     saved = bus.get(f"05_{SK.MPI_RANKING}")
@@ -102,7 +107,8 @@ def _snapshot(engine, pid, stamp):
         ranking.append({**plot, **scope})
     target = bus.get("04_target_plot")
     locked = by_id.get(str(target.get("plot_id"))) if isinstance(target, dict) else None
-    if not locked or target.get("project_id", pid) != pid or target.get("name") != locked["name"]:
+    if (not locked or target.get("project_id", pid) != pid or target.get("name") != locked["name"]
+            or (target.get("plot_shape_id") and target["plot_shape_id"] != locked.get("plot_shape_id"))):
         target = None
     else:
         target = {**target, "project_id": pid}
@@ -110,10 +116,8 @@ def _snapshot(engine, pid, stamp):
             target.update(metrics={}, issues=[], mpi=None, mpi_score=None, priority="待评估")
         if locked["comparable"] or target.get("mpi_score") is not None or target.get("mpi") is not None:
             target.update(mpi=locked["mpi_score"], mpi_score=locked["mpi_score"], priority=locked["priority"])
-    syntax = bus.get(f"04_{SK.SPATIAL_SYNTAX}")
-    if (not isinstance(syntax, dict) or syntax.get("project_id") != pid
-            or syntax.get("project_version") != stamp[1] or syntax.get("diagnosis_stamp") != scope["diagnosis_stamp"]):
-        syntax = {}
+    with engine._get_project_lock(pid):
+        syntax = _current_syntax(engine, engine._get_connection(pid), pid, stamp, bus.get(f"04_{SK.SPATIAL_SYNTAX}"))
     return plots, ranking, target, syntax
 
 
@@ -214,15 +218,53 @@ def get_fused_plots() -> dict[str, Any]:
     }
 
 
+@contextmanager
+def _editing_plots(engine, requested):
+    # A plot ID is local to a project. Confirm the unbound registry under
+    # the same locks as the edit, not just the middleware's request context.
+    project_id = get_active_project_id()
+    if requested is not None and requested != project_id:
+        raise HTTPException(409, "工程已切换，请重新选择地块。")
+    with engine._get_project_lock(project_id), engine._lock:
+        _diagnosis_stamp(engine, project_id)
+        yield project_id
+
+
+def _check_plot_identity(engine, pid, plot_id, expected):
+    identities = engine._get_connection(pid).execute(
+        "SELECT sha256(ST_AsWKB(geom)) FROM plots WHERE cast(plot_id AS VARCHAR) = ?", [str(plot_id)]
+    ).fetchall()
+    if not identities:
+        raise HTTPException(404, "当前工程没有此地块。")
+    if len(identities) != 1 or (expected is not None and identities[0][0] != expected):
+        raise HTTPException(409, "地块边界或编号已经变化，请重新选择。")
+    return identities[0][0]
+
+
+def _plot_response(engine, project_id, result):
+    # The massing solver uses proxy values for drawing. Never merge them
+    # into the store's measured attributes or any returned GeoJSON.
+    plots, _, _, _ = _snapshot(engine, project_id, _diagnosis_stamp(engine, project_id))
+    if "plot" in result:
+        selected = result["plot"]["plot_id"]
+        result["plot"] = next(p for p in plots if p["plot_id"] == selected)
+    if "plots" in result:
+        result["plots"] = plots
+    result["project_id"] = project_id
+    result["massing"] = engine.generate_parametric_massing_geojson(project_id, _snapshot=plots)
+    return result
+
+
 @router.get("/plots/massing")
 def get_plots_parametric_massing() -> dict[str, Any]:
     """Return all plots enriched with parametric massing schemes and stepped podium/tower GeoJSON."""
     from src.core.spatial_engine_v2 import GB_LANDUSE_CATALOG, get_spatial_engine_v2
 
     engine = get_spatial_engine_v2()
-    plots = engine.build_fused_plots_table()
-    massing = engine.generate_parametric_massing_geojson()
-    viewport = engine.get_project_viewport()
+    pid = get_active_project_id()
+    plots, _, _, _ = _snapshot(engine, pid, _diagnosis_stamp(engine, pid))
+    massing = engine.generate_parametric_massing_geojson(pid, _snapshot=plots)
+    viewport = engine.get_project_viewport(pid)
     return {
         "status": "ok",
         "active_project_id": get_active_project_id(),
@@ -242,32 +284,34 @@ def update_plot_parametric_massing(
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
     engine = get_spatial_engine_v2()
-    try:
-        res = engine.upsert_plot_massing(plot_id, payload)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    with _editing_plots(engine, payload.get("project_id")) as pid:
+        shape_id = _check_plot_identity(engine, pid, plot_id, payload.get("plot_shape_id"))
+        try:
+            res = engine.upsert_plot_massing(plot_id, payload, project_id=pid)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    updated_plot = res.get("plot") or {}
-    # Synchronize locked target_plot if this plot is currently anchored downstream
-    cur_tp = load_stage_output("04", "target_plot", None)
-    if isinstance(cur_tp, dict) and (
-        str(cur_tp.get("plot_id")) == str(updated_plot.get("plot_id"))
-        or cur_tp.get("name") == updated_plot.get("name")
-    ):
-        synced_tp = {
-            **cur_tp,
-            "far_max": float(updated_plot.get("planned_far") or cur_tp.get("far_max", 1.4)),
-            "height_max": float(updated_plot.get("effective_height_m") or cur_tp.get("height_max", 18.0)),
-            "height_limit_m": float(updated_plot.get("height_limit_m") or 24.0),
-            "land_use": str(updated_plot.get("landuse_label") or cur_tp.get("land_use", "混合用地")),
-            "density_max": round(float(updated_plot.get("planned_bcr") or 0.32) * 100.0, 1),
-            "green_min": round(float(updated_plot.get("planned_green_ratio") or 0.28) * 100.0, 1),
-        }
-        save_stage_output("04", "target_plot", synced_tp)
-        save_stage_output("05", "target_plot", synced_tp)
-        save_stage_output("07", "target_plot", synced_tp)
+        updated_plot = res.get("plot") or {}
+        # Synchronize locked target_plot if this plot is currently anchored downstream
+        cur_tp = load_stage_output("04", "target_plot", None)
+        if (isinstance(cur_tp, dict) and cur_tp.get("project_id", pid) == pid
+                and str(cur_tp.get("plot_id")) == str(updated_plot.get("plot_id"))
+                and cur_tp.get("name") == updated_plot.get("name")
+                and cur_tp.get("plot_shape_id", shape_id) == shape_id):
+            synced_tp = {
+                **cur_tp,
+                "far_max": float(updated_plot.get("planned_far") or cur_tp.get("far_max", 1.4)),
+                "height_max": float(updated_plot.get("effective_height_m") or cur_tp.get("height_max", 18.0)),
+                "height_limit_m": float(updated_plot.get("height_limit_m") or 24.0),
+                "land_use": str(updated_plot.get("landuse_label") or cur_tp.get("land_use", "混合用地")),
+                "density_max": round(float(updated_plot.get("planned_bcr") or 0.32) * 100.0, 1),
+                "green_min": round(float(updated_plot.get("planned_green_ratio") or 0.28) * 100.0, 1),
+            }
+            save_stage_output("04", "target_plot", synced_tp)
+            save_stage_output("05", "target_plot", synced_tp)
+            save_stage_output("07", "target_plot", synced_tp)
 
-    return res
+        return _plot_response(engine, pid, res)
 
 
 @router.post("/plots/massing/preset")
@@ -277,7 +321,10 @@ def apply_plots_height_preset(payload: dict[str, Any] = Body(default_factory=dic
 
     preset = str(payload.get("preset") or "human_scale").strip()
     engine = get_spatial_engine_v2()
-    return engine.batch_apply_height_preset(preset)
+    with _editing_plots(engine, payload.get("project_id")) as pid:
+        if preset not in {"heritage_stepped", "human_scale", "tod_intensive", "reset_existing"}:
+            raise HTTPException(422, "未知天际线预设，请重新选择。")
+        return _plot_response(engine, pid, engine.batch_apply_height_preset(preset, project_id=pid))
 
 
 @router.post("/plots/draw")
@@ -295,19 +342,23 @@ def create_drawn_plot(payload: dict[str, Any] = Body(default_factory=dict)) -> d
 
     engine = get_spatial_engine_v2()
     try:
-        return engine.create_custom_plot(name=name, coordinates=coords, properties=props)
+        with _editing_plots(engine, payload.get("project_id")) as pid:
+            result = engine.create_custom_plot(name=name, coordinates=coords, properties=props, project_id=pid)
+            return _plot_response(engine, pid, result)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.delete("/plots/{plot_id}")
-def delete_drawn_plot(plot_id: str) -> dict[str, Any]:
+def delete_drawn_plot(plot_id: str, project_id: str | None = None, plot_shape_id: str | None = None) -> dict[str, Any]:
     """Delete a custom plot and its massing scheme."""
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
     engine = get_spatial_engine_v2()
     try:
-        return engine.delete_custom_plot(plot_id)
+        with _editing_plots(engine, project_id) as pid:
+            _check_plot_identity(engine, pid, plot_id, plot_shape_id)
+            return _plot_response(engine, pid, engine.delete_custom_plot(plot_id, project_id=pid))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -500,6 +551,7 @@ def lock_target_plot(payload: dict[str, Any] = Body(default_factory=dict)) -> di
     target_data: dict[str, Any] = {
         **_scope(engine, project_id, stamp),
         "observation_id": matched_plot["observation_id"],
+        "plot_shape_id": matched_plot.get("plot_shape_id"),
         "plot_id": matched_plot["plot_id"],
         "name": plot_name,
         "land_use": land_use,
@@ -598,7 +650,13 @@ def run_spatial_syntax(payload: dict[str, Any] | None = Body(default=None)) -> d
             or summary_inner.get("project_version") != stamp[1]):
         raise HTTPException(409, "工程或句法结果已变化，请刷新。")
     summary_inner = {**summary_inner, **_scope(engine, pid, stamp)}
-    _save_diagnosis(engine, pid, stamp, [("04", SK.SPATIAL_SYNTAX, summary_inner)])
+    with engine._get_project_lock(pid):
+        _scope(engine, pid, stamp)
+        if summary_inner.get("total_segments"):
+            evidence = _syntax_evidence(engine, engine._get_connection(pid), summary_inner)
+            if evidence:
+                summary_inner["syntax_evidence_v1"] = evidence
+        _save_diagnosis(engine, pid, stamp, [("04", SK.SPATIAL_SYNTAX, summary_inner)])
 
     out: dict[str, Any] = {
         "status": "ok",
@@ -610,16 +668,54 @@ def run_spatial_syntax(payload: dict[str, Any] | None = Body(default=None)) -> d
     return out
 
 
+def _syntax_evidence(engine, db, summary):
+    """Stable inputs/outputs of this solver, not the registry mtime or MVT generation.
+
+    The registry changes even when a different project is created. A restart resets
+    the in-memory generation. A new GVI layer is not an input to the road solver.
+    Compare all rows (including duplicate features) independently of scan order.
+    """
+    tables = ["fused_mvt_roads" if summary.get("include_osm_context") else "roads", "road_syntax_v2"]
+    if summary.get("scope_mode") == "boundary":
+        tables.append("boundary")
+    signatures = {}
+    for table in tables:
+        if not engine._table_exists(db, table):
+            return None
+        # Fixed names only. Preserve exact WKB in addition to the row attributes.
+        signature = db.execute(f"""
+            SELECT sha256(string_agg(sig, '' ORDER BY sig)) FROM (
+                SELECT sha256(to_json(t)::VARCHAR || coalesce(hex(ST_AsWKB(t.geom)), '')) AS sig
+                FROM main.{table} t
+            )
+        """).fetchone()[0]
+        if not signature:
+            return None
+        signatures[table] = signature
+    return signatures
+
+
+def _current_syntax(engine, db, pid, stamp, saved):
+    """Rebind *only* verified syntax to this request. Legacy results need their original live stamp."""
+    if not isinstance(saved, dict) or saved.get("project_id") != pid:
+        return {}
+    if "syntax_evidence_v1" not in saved:
+        if saved.get("project_version") == stamp[1] and saved.get("diagnosis_stamp") == f"{stamp[0]}:{stamp[1]}":
+            return saved
+        return {}
+    proof = saved["syntax_evidence_v1"]
+    if not proof or proof != _syntax_evidence(engine, db, saved):
+        return {}
+    return {**saved, **_scope(engine, pid, stamp)}
+
+
 def _syntax_for_map(engine, db, pid, stamp):
     """Only a published calculation can back an analysis layer. Never solve on a read."""
     from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID
 
     bus = get_stage_bus() if pid == DEFAULT_PROJECT_ID else engine.load_stage_bus_flat(pid)
-    saved = bus.get(f"04_{SK.SPATIAL_SYNTAX}")
-    if (not isinstance(saved, dict) or saved.get("project_id") != pid
-            or saved.get("project_version") != stamp[1]
-            or saved.get("diagnosis_stamp") != f"{stamp[0]}:{stamp[1]}"
-            or not engine._table_exists(db, "road_syntax_v2")):
+    saved = _current_syntax(engine, db, pid, stamp, bus.get(f"04_{SK.SPATIAL_SYNTAX}"))
+    if not saved or not engine._table_exists(db, "road_syntax_v2"):
         return {}
     n = engine._table_count(db, "road_syntax_v2")
     return saved if n > 0 and n == saved.get("total_segments") else {}
@@ -770,14 +866,17 @@ def get_analysis_map(project_id: str) -> dict[str, Any]:
         segments = []
         if syntax:
             _, planning = _road_fields(db, "road_syntax_v2")
+            fields = {c[0] for c in db.execute("DESCRIBE road_syntax_v2").fetchall()}
+            source = "data_source" if "data_source" in fields else "NULL"
             rows = db.execute(f"""
-                SELECT road_id, ST_AsGeoJSON(geom), {planning}, int_r400, int_r800, int_rn, choice_norm, connectivity
+                SELECT road_id, ST_AsGeoJSON(geom), {planning}, {source}, int_r400, int_r800, int_rn, choice_norm, connectivity
                 FROM road_syntax_v2 WHERE {valid} AND ST_Dimension(geom)=1 ORDER BY road_id
             """).fetchall()
             metrics = ("int_r400", "int_r800", "int_rn", "choice_norm", "connectivity")
-            for rid, geometry, label, *values in rows:
+            for rid, geometry, label, data_source, *values in rows:
                 segments.append({
                     "id": rid, "geometry": json.loads(geometry), "planning_label": label,
+                    "data_source": data_source if data_source in ("user", "osm_context") else None,
                     **{key: float(value) if value is not None and math.isfinite(value) else None
                        for key, value in zip(metrics, values, strict=True)},
                 })

@@ -24,6 +24,27 @@ def _id(kind, *parts):
     return kind + "_" + sha256("|".join(str(x) for x in parts).encode("utf-8")).hexdigest()[:20]
 
 
+def _explicit_layer(db, layer):
+    """Never treat a demo/seed or the absence of a planning label as evidence."""
+    row = db.execute(
+        "SELECT payload_json FROM main.stage_bus WHERE stage_code='00' AND key=?",
+        ["layer_source_" + layer],
+    ).fetchone()
+    if not row or layer not in ("roads", "gvi", "buildings"):
+        return False
+    meta = json.loads(row[0])
+    if not isinstance(meta, dict) or not meta.get("file") or not meta.get("count"):
+        return False
+    return db.execute(f"SELECT count(*) FROM main.{layer}").fetchone()[0] == meta["count"]
+
+
+def _syntax_eligible(segment, *, roads_imported, osm_included):
+    """Eligible for syntax screening only. Not proof of pedestrian access."""
+    source = segment.get("data_source")
+    sourced = (source == "user" and roads_imported) or (source == "osm_context" and osm_included)
+    return sourced and segment.get("planning_label") is False
+
+
 def _scope_build(engine, pid, revision, version, skill_id):
     from src.config.paths import GIS_DIR
     rows = _snapshot(engine, pid, revision)
@@ -60,22 +81,39 @@ def _scope_build(engine, pid, revision, version, skill_id):
             """, [area.wkt, MAX_PROJECT_FEATURES+1]).fetchall()
             if len(building_rows) > MAX_PROJECT_FEATURES or sum(len(g) for _,g in building_rows) > MAX_RAW_BYTES:
                 raise HTTPException(413, "区域建筑数据超出试用规模。")
+            if building_rows and not _explicit_layer(db, "buildings"):
+                raise HTTPException(422, "当前建筑缺少本项目的导入来源，请导入现场建筑后重试。")
             for bid, raw in building_rows:
                 g = force_2d(shape(json.loads(raw)))
-                add("building", bid, g, locked=not area.covers(g), verified=False,
-                    protection_status="unknown")
+                crosses = not area.covers(g)
+                add("building", bid, g, locked=crosses, crosses_boundary=crosses,
+                    verified=False, protection_status="unknown")
         if skill_id == "street_diagnosis":
             result = get_analysis_map(pid)
             if result.get("project_version") != version:
                 raise HTTPException(409, "诊断时数据已更新，请重开运行。")
             if sum(len(result.get(k, ())) for k in ("segments", "points")) > MAX_PROJECT_FEATURES:
                 raise HTTPException(413, "诊断数据超出 R0 范围，请选更小的项目。")
-            for item in result.get("segments", []):
+            if not result.get("segments"):
+                if result.get("roads"):
+                    raise HTTPException(422, "已有道路，但当前范围暂无有效 R800。请在空间句法中核对范围，重新计算后再筛查。")
+                raise HTTPException(422, "请先导入现状道路并运行空间句法，再补充绿视率采样。")
+            roads_imported = _explicit_layer(db, "roads")
+            gvi_imported = _explicit_layer(db, "gvi")
+            for item in result["segments"]:
+                source = item.get("data_source")
+                eligible = _syntax_eligible(
+                    item, roads_imported=roads_imported,
+                    osm_included=result.get("syntax", {}).get("include_osm_context") is True,
+                )
                 add("road", item["id"], force_2d(shape(item["geometry"])), r800=item.get("int_r800"),
-                    verified=not item.get("planning_label", True))
+                    verified=eligible,
+                    syntax_source=source, planning_label=item.get("planning_label"))
+            if not features:
+                raise HTTPException(422, "本次句法路段不在项目红线内，请调整计算范围后重试。")
             for item in result.get("points", []):
                 add("gvi", item["id"], shape({"type":"Point","coordinates":item["position"]}),
-                    gvi_pct=item.get("gvi"), verified=item.get("gvi") is not None)
+                    gvi_pct=item.get("gvi"), verified=gvi_imported and item.get("gvi") is not None)
         if not features:
             msg = "缺少现状建筑" if skill_id == "renewal_variants" else "缺少当前版本的句法或绿视率"
             raise HTTPException(422, msg + "，没有改用示范数据。")

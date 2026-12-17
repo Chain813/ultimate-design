@@ -20,8 +20,10 @@ from shapely.errors import ShapelyError
 from shapely.geometry import LineString, Point, mapping, shape
 from shapely.ops import transform, unary_union
 
-SPATIAL_REV = "r0.1"
+SPATIAL_REV = "r0.2"
 TOLERANCE_M = 0.01
+# Local design blocks only. Never reinterpret a declared CRS or wrap a dateline.
+_AUTO_SEAM_DEG = 0.05
 _GEOM_ERRORS = (TypeError, KeyError, ValueError, IndexError, AttributeError, OverflowError, ShapelyError, ProjError)
 
 
@@ -91,17 +93,37 @@ def _xy(src, dst):
 class _Plane:
     src: CRS
     dst: CRS
+    auto_utm: tuple[float, float] | None = None
 
     def project(self, geom):
-        if self.src.is_geographic:
+        geographic = self.src.is_geographic
+        lonlat_bounds = geographic or self.auto_utm is not None or self.src.to_epsg() == 3857
+        if lonlat_bounds:
             x0, y0, x1, y1 = geom.bounds
-            if not (-180 <= x0 <= x1 <= 180 and -90 <= y0 <= y1 <= 90):
+            if not geographic:  # Web Mercator (monotone axes)
+                if max(abs(x0), abs(x1)) > 20037508.343:
+                    raise ValueError("invalid_coordinates")
+                invert = _xy(self.src, _crs(4326))
+                x0, y0 = invert(x0, y0)
+                x1, y1 = invert(x1, y1)
+            if not (-180 <= x0 <= x1 <= 180 and x1 - x0 <= 180 and -90 <= y0 <= y1 <= 90):
                 raise ValueError("invalid_coordinates")
+        if lonlat_bounds and (self.auto_utm or self.dst.utm_zone):
+            west, south, east, north = self.dst.area_of_use.bounds
+            if not (west <= x0 <= x1 <= east and south <= y0 <= y1 <= north):
+                # One UTM plane for the whole block, even across the equator.
+                # Bound *all* vertices, not just the centroid of a long feature.
+                if not self.auto_utm:
+                    raise ValueError("outside_crs_area")
+                lon, lat = self.auto_utm
+                if not (-80 <= y0 <= y1 <= 84 and
+                        max(abs(x0 - lon), abs(x1 - lon), abs(y0 - lat), abs(y1 - lat)) <= _AUTO_SEAM_DEG):
+                    raise ValueError("outside_crs_area")
         projected = geom if self.src == self.dst else transform(_xy(self.src, self.dst), geom)
         if projected.is_empty or not projected.is_valid or not all(map(math.isfinite, projected.bounds)):
             raise ValueError("invalid_coordinates")
         # Wrong projection belt/axis must not contaminate even a single edge.
-        if self.dst.area_of_use:
+        if not self.auto_utm and self.dst.area_of_use:
             p = projected.centroid
             lon, lat = _xy(self.dst, self.dst.geodetic_crs)(p.x, p.y)
             west, south, east, north = self.dst.area_of_use.bounds
@@ -120,6 +142,7 @@ def _plane(crs, anchor, analysis_crs=None):
     code = src.to_epsg()
     if not (src.is_projected or code in (4326, 4490) or src.to_string() == "OGC:CRS84"):
         raise ValueError("invalid_crs")
+    auto_utm = None
     if analysis_crs is not None:
         dst = _crs(analysis_crs)
     elif src.is_projected and code != 3857:
@@ -137,12 +160,13 @@ def _plane(crs, anchor, analysis_crs=None):
                 raise ValueError("invalid_coordinates")
             dst = _crs(4534 + min(20, math.floor((lon - 73.5) / 3)))
         else:
+            auto_utm = (lon, lat)
             zone = min(60, math.floor((lon + 180) / 6) + 1)
             dst = _crs((32600 if lat >= 0 else 32700) + zone)
     if (not dst.is_projected or dst.to_epsg() == 3857 or len(dst.axis_info) != 2 or
             any(axis.unit_conversion_factor != 1.0 for axis in dst.axis_info)):
         raise ValueError("invalid_crs")
-    plane = _Plane(src, dst)
+    plane = _Plane(src, dst, auto_utm)
     plane.project(anchor)
     return plane
 
@@ -151,7 +175,8 @@ _POLYGONS = ("Polygon", "MultiPolygon")
 _LINES = ("LineString", "MultiLineString")
 
 
-def validate_geometry(geometry, allowed_scope, locked_features, crs, *, width_m=0.0, analysis_crs=None):
+def validate_geometry(geometry, allowed_scope, locked_features, crs, *, width_m=0.0, analysis_crs=None,
+                      projection_anchor=None):
     """Require the entire intervention (including route width) to fit, without clipping.
 
     A locked feature touching the footprint is a conflict; touching only the redline is
@@ -162,7 +187,8 @@ def validate_geometry(geometry, allowed_scope, locked_features, crs, *, width_m=
         if not _num(width_m) or width_m < 0:
             return _result("blocked", "invalid_width", area_m2=None, length_m=None)
         scope = _geometry(allowed_scope, _POLYGONS)
-        plane = _plane(crs, scope, analysis_crs)
+        anchor = scope if projection_anchor is None else _geometry(projection_anchor, _POLYGONS)
+        plane = _plane(crs, anchor, analysis_crs)
         area = plane.project(scope)
         geom = plane.project(_geometry(geometry))
         if width_m and geom.geom_type not in _LINES:

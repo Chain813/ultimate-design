@@ -42,7 +42,10 @@ def _params(args):
 
 def _measured(props, key):
     value = props.get(key)
-    if (not _number(value) or value < 0 or (key == "gvi_pct" and value > 100)
+    # The syntax solver emits 0 for undefined integration (e.g. <3 streets).
+    # Screen it as unmeasured, consistent with the map. A measured 0% GVI is valid.
+    if (not _number(value) or value < 0 or (key == "r800" and value == 0)
+            or (key == "gvi_pct" and value > 100)
             or props.get("verified") is not True or not _refs(props)):
         return None
     return value

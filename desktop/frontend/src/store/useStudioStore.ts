@@ -1121,10 +1121,13 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   },
 
   updatePlotMassing: async (plotId, params) => {
+    const project = get().activeProjectId, epoch = _projectReqSeq;
     const res = await apiPut<any>(
       `/api/v1/diagnosis/plots/${encodeURIComponent(String(plotId))}/massing`,
-      params
+      { ...params, project_id: project, plot_shape_id: params.plot_shape_id ??
+        get().fusedPlots.find(p => String(p.plot_id) === String(plotId))?.plot_shape_id }
     );
+    if (epoch !== _projectReqSeq || project !== get().activeProjectId || res.project_id !== project) return res;
     const updatedPlot = res?.plot;
     set((state) => {
       const nextPlots = updatedPlot
@@ -1163,24 +1166,33 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   },
 
   applyMassingPreset: async (preset) => {
-    const res = await apiPost<any>("/api/v1/diagnosis/plots/massing/preset", { preset });
-    await get().refreshFusedPlots();
+    const project = get().activeProjectId, epoch = _projectReqSeq;
+    const res = await apiPost<any>("/api/v1/diagnosis/plots/massing/preset", { preset, project_id: project });
+    if (epoch !== _projectReqSeq || project !== get().activeProjectId || res.project_id !== project) return res;
+    await get().refreshFusedPlots(true);
     return res;
   },
 
   createCustomPlot: async (payload) => {
-    const res = await apiPost<any>("/api/v1/diagnosis/plots/draw", payload);
-    await get().refreshFusedPlots();
-    if (res?.plot?.plot_id) {
+    const project = get().activeProjectId, epoch = _projectReqSeq;
+    const res = await apiPost<any>("/api/v1/diagnosis/plots/draw", { ...payload, project_id: project });
+    if (epoch !== _projectReqSeq || project !== get().activeProjectId || res.project_id !== project) return res;
+    await get().refreshFusedPlots(true);
+    if (epoch === _projectReqSeq && project === get().activeProjectId && res?.plot?.plot_id) {
       set({ selectedPlotId: String(res.plot.plot_id) });
     }
     return res;
   },
 
   deleteCustomPlot: async (plotId) => {
+    const project = get().activeProjectId, epoch = _projectReqSeq;
+    const shape = get().fusedPlots.find(p => String(p.plot_id) === String(plotId))?.plot_shape_id;
+    const query = new URLSearchParams({project_id: project});
+    if (shape) query.set("plot_shape_id", shape);
     const res = await apiDelete<any>(
-      `/api/v1/diagnosis/plots/${encodeURIComponent(String(plotId))}`
+      `/api/v1/diagnosis/plots/${encodeURIComponent(String(plotId))}?${query}`
     );
+    if (epoch !== _projectReqSeq || project !== get().activeProjectId || res.project_id !== project) return res;
     set((state) => ({
       selectedPlotId:
         String(state.selectedPlotId) === String(plotId) ? null : state.selectedPlotId,
@@ -1189,7 +1201,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
           ? null
           : state.lockedTargetPlot,
     }));
-    await get().refreshFusedPlots();
+    await get().refreshFusedPlots(true);
     return res;
   },
 

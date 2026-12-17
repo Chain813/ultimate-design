@@ -28,7 +28,8 @@ function load(file, deps) {
   const out = {};
   const imports = {react:React, "react/jsx-runtime":dep("react/jsx-runtime"),
     "react-dom":{createPortal:tree => tree}, "lucide-react":{}, "../../components/ui":{},...deps};
-  new Function("require", "exports", outputText)(id => {
+  // These isolated CJS probes have no Vite build-time environment.
+  new Function("require", "exports", outputText.replaceAll("import.meta.env", "({})"))(id => {
     assert.ok(id in imports, "Unexpected dependency " + id);
     return imports[id];
   }, out);
@@ -68,6 +69,7 @@ function mapView(useStudioStore){
     react:{...React,useEffect(){},useLayoutEffect(){}},
     "../features/analysis/analysisScene":load("features/analysis/analysisScene.ts"),
     "../features/analysis/AnalysisMap":{},
+    "../features/harness/HarnessPanel":{}, "../features/harness/nativeOverlay":{},
     "./DrawPreview":{canClose:()=>false}, "./projectLayers/FloatingLayerPanel":{},
     "maplibre-gl":{},"@deck.gl/mapbox":{},"@deck.gl/core":{},"@deck.gl/layers":{},"@deck.gl/aggregation-layers":{},
     "../utils/projectCamera":{projectFrame:()=>null},"../services/apiClient":{},"../utils/metrics":metrics,

@@ -296,7 +296,12 @@ def _compile(scope, catalog, action, action_ref, variant, origin):
     for key in refs:
         obj = catalog[key]
         props = obj["properties"]
-        if props.get("locked") or props.get("protected") or props.get("protection_status") == "protected":
+        # A survey note on a straddling building is not a spatial intervention.
+        # Keep the authoritative footprint intact; never grant editing rights.
+        boundary_note = (op == "needs_verification" and props.get("kind") == "building"
+                         and props.get("crosses_boundary") is True and props.get("locked") is True)
+        if ((props.get("locked") and not boundary_note) or props.get("protected")
+                or props.get("protection_status") == "protected"):
             return stop("blocked", "LOCKED_OR_PROTECTED")
         data = obj.get("geometry")
         if (not isinstance(data, dict) or data.get("type") not in _GEOM.get(props.get("kind"), ())
@@ -305,6 +310,16 @@ def _compile(scope, catalog, action, action_ref, variant, origin):
     if p.get("kind") == "building":
         protection = (scope.get("evidence") or {}).get(ref, {}).get("protection_status", {})
         if protection.get("protected") or protection.get("status") == "protected":
+            return stop("blocked", "LOCKED_OR_PROTECTED")
+        if boundary_note:
+            try:
+                building, boundary = shape(geom), shape(scope["boundary"])
+                if (building.is_valid and not building.is_empty and boundary.intersects(building)
+                        and not boundary.covers(building)):
+                    row.update(read_only=True, crosses_boundary=True)
+                    return row, geom, None
+            except (GEOSException, ValueError, KeyError, TypeError, IndexError):
+                pass
             return stop("blocked", "LOCKED_OR_PROTECTED")
         if op not in _NOTES and (
                 protection.get("verified") is not True or protection.get("authorized") is not True
@@ -322,6 +337,20 @@ def _compile(scope, catalog, action, action_ref, variant, origin):
             info = feat["properties"]
             if key != ref and (info.get("locked") or info.get("protected") or
                               info.get("kind") in {"barrier", "building", "restriction"}):
+                # In-place work does not occupy neighbouring plots along a common
+                # wall. Do not relax buffers for paths, protected sites or overlaps.
+                if (op in {"repair", "reuse"} and p.get("verified") is True
+                        and info.get("kind") == "building" and not info.get("locked")
+                        and not info.get("protected") and info.get("protection_status") != "protected"):
+                    neighbour = (scope.get("evidence") or {}).get(key, {}).get("protection_status", {})
+                    if not neighbour.get("protected") and neighbour.get("status") != "protected":
+                        try:
+                            candidate = shape(feat["geometry"])
+                            if (candidate.geom_type in {"Polygon", "MultiPolygon"} and candidate.is_valid
+                                    and shape(geom).touches(candidate)):
+                                continue
+                        except (GEOSException, ValueError, KeyError, TypeError, IndexError):
+                            pass
                 obstacles.append({"feature_ref": key, "geometry": feat.get("geometry")})
         obstacles.extend((scope.get("walk_network") or {}).get("barriers") or [])
     width = action.get("width_m", 0.0)
@@ -333,7 +362,7 @@ def _compile(scope, catalog, action, action_ref, variant, origin):
     if op == "connect":
         # The entire buffered path, not just its centerline, must fit the approved corridor.
         in_area = spatial.validate_geometry(geom, target["geometry"], [], scope["crs"], width_m=width,
-                                            analysis_crs=check["analysis_crs"])
+                                            projection_anchor=scope["boundary"])
         if in_area["status"] != "ok":
             return stop(in_area["status"], "OUTSIDE_CORRIDOR")
         network = scope.get("walk_network")

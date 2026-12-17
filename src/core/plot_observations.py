@@ -8,6 +8,10 @@ from collections import Counter
 SCHEMA = "parcel-intersections-v1"
 
 
+class AmbiguousPlotID(ValueError):
+    """A previously imported parcel layer cannot identify individual plots."""
+
+
 def columns(db, table):
     return {r[0] for r in db.execute(
         "SELECT column_name FROM information_schema.columns WHERE table_schema='main' AND table_name=?",
@@ -27,7 +31,7 @@ def observations(db, tables, factors):
     missing = [k for k in ("buildings", "poi", "gvi", "traffic") if not tables.get(k)]
     # All expressions, identifiers and predicates below are static, never supplied by a client.
     observations_sql = """
-        SELECT p.plot_id, p.name, COALESCE(NULLIF(p.shape_area, 0),
+        SELECT p.plot_id, p.name, COALESCE(NULLIF(NULLIF(p.shape_area, 0), 500),
                ST_Area_Spheroid(ST_FlipCoordinates(p.geom))) area_m2,
                (p.min_lat+p.max_lat)/2 center_lat,
                sha256(ST_AsWKB(p.geom)) AS shape_id,
@@ -42,7 +46,7 @@ def observations(db, tables, factors):
             FROM (
                 SELECT ST_Area(ST_Intersection(p.geom,b.geom)) a, {floor} f,
                        {height} h, {hist} historical
-                FROM buildings b WHERE ST_Intersects(p.geom,b.geom)
+                FROM buildings b WHERE ST_Intersects(p.geom,b.geom) AND NOT ST_Touches(p.geom,b.geom)
             ) inputs
         ) b ON true
         WHERE p.geom IS NOT NULL ORDER BY p.plot_id
@@ -53,7 +57,7 @@ def observations(db, tables, factors):
     rows = [dict(zip(keys, record, strict=True)) for record in cursor.fetchall()]
     by_id = {p["plot_id"]: p for p in rows}
     if len(by_id) != len(rows) or None in by_id:
-        raise ValueError("地块编号重复或缺失，无法可靠归属。")
+        raise AmbiguousPlotID("地块编号重复或缺失，请修正 OBJECTID 后重新导入地块图层。")
     specs = {
         "gvi": {
             "gvi": "gvi", "svf": "svf", "enclosure": "enclosure", "clutter": "clutter",
@@ -102,7 +106,7 @@ def observations(db, tables, factors):
             gfa = p["avg_floor"] = None
         p.update(
             area_m2=area, area_ha=area / 10000, missing_layers=missing, observation_schema=SCHEMA,
-            poi_density=None if p["poi_count"] is None else round(p["poi_count"]/max(0.1, area/10000), 2),
+            poi_density=None if p["poi_count"] is None or area <= 0 else round(10000 * p["poi_count"]/area, 2),
             footprint_sum_m2=round(fp*scale, 2) if fp is not None else None,
             gfa_sum_m2=round(gfa*scale, 2) if gfa is not None else None,
             bcr=round(fp*scale/max(1.0, area), 4) if fp is not None else None,
@@ -117,7 +121,7 @@ def observations(db, tables, factors):
         p["missing_metrics"] = [k for k in INPUTS if p[k] is None]
         p["missing_observations"] = list(p["missing_metrics"])
         p["observation_id"] = hashlib.sha256(json.dumps(p, sort_keys=True, allow_nan=False).encode()).hexdigest()
-        p.pop("shape_id")
+        p["plot_shape_id"] = p.pop("shape_id")
     return rows
 
 

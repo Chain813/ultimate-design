@@ -82,12 +82,14 @@ export function TeachingElevation() {
 
   return (
     <details className="min-w-0 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-700">
-      <summary className="cursor-pointer font-medium text-[#0066cc]">{teachingDem.label}样例</summary>
+      <summary className="cursor-pointer font-medium text-[#0066cc]">高程帮助与教学样例</summary>
       <div className="mt-1 max-w-xs space-y-1 leading-5">
+        <p>本项目请使用覆盖研究范围的高程 GeoTIFF。下方教学样例不会自动应用到当前项目。</p>
+        <p className="font-medium">{teachingDem.label}样例</p>
         <p>{teachingDem.product} · 仅覆盖长春示范区，用于地形/山体阴影教学（非原始卫星 RGB 影像或真实建筑高度）。解压后在分析图中选择「高程晕渲」，打开 .tif 文件。</p>
         <button type="button" onClick={download} disabled={busy}
           className="rounded-lg bg-[#0066cc] px-3 py-1.5 font-semibold text-white disabled:opacity-60">
-          {busy ? "正在下载…" : "下载并校验 ZIP"}
+          {busy ? "正在下载…" : "下载并校验长春样例 ZIP"}
         </button>
         {status && <p role="status">{status}</p>}
         {error && <p role="alert" className="text-red-700">{error}</p>}

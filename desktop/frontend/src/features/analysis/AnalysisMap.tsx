@@ -7,7 +7,7 @@ import { useMapContext } from "./useMapContext";
 import { useStudioStore } from "../../store/useStudioStore";
 import {
   baseLabels, hasContent, projectContext, selectLayers, type BaseFlags,
-  currentLens, editSize, isPoint, makeScene, metrics, nearest, sameOwner, sizeProblem,
+  currentLens, editSize, isPoint, makeScene, metrics, nearest, openingMetric, sameOwner, sizeProblem,
   type Extent, type Metric, type Owner, type Size, type Snapshot
 } from "./analysisScene";
 import { drawMap, drawingArea, labelValue, mapLayout, memoryGiB, renderPng } from "./drawMap";
@@ -16,10 +16,10 @@ const endpoint = "/api/v1/diagnosis/analysis-map";
 const field = "h-8 rounded-lg border border-slate-200 bg-white px-2 text-xs font-medium disabled:opacity-50";
 type Props = {
   map: MapLibre; project: string; version: number; revision: number; hasBoundary: boolean;
-  initialMetric: Metric; close: () => void;
+  initialMetric: Metric; syntaxFallback?: Exclude<Metric, "gvi" | "svf">; close: () => void;
 };
 
-export function AnalysisMap({map, project, version, revision, hasBoundary, initialMetric, close}: Props) {
+export function AnalysisMap({map, project, version, revision, hasBoundary, initialMetric, syntaxFallback = "int_r400", close}: Props) {
   const [data, setData] = useState<Snapshot>();
   const [metric, setMetric] = useState<Metric>(initialMetric);
   const [extent, setExtent] = useState<Extent>("view");
@@ -60,11 +60,10 @@ export function AnalysisMap({map, project, version, revision, hasBoundary, initi
       if (packet.project_id !== project || packet.project_version !== version || !packet.diagnosis_stamp)
         throw Error("工程或数据已变化，请刷新地图后重试。");
       setData(packet);
-      if (!packet.segments.length && !isPoint(initialMetric)) setMetric("gvi");
-      else if (!packet.points.length && packet.segments.length) setMetric("int_r800");
+      setMetric(openingMetric(initialMetric, syntaxFallback, packet));
     }).catch(e => { if(active) setError(e.message || "分析图加载失败。"); });
     return () => {active=false;};
-  }, [project,version,initialMetric]);
+  }, [project,version,initialMetric,syntaxFallback]);
 
   const sizeError = sizeProblem(size, memoryGiB());
   const composition = useMemo(() => {

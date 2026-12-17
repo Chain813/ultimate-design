@@ -25,6 +25,12 @@ export function Options<T extends string>({label,value,items,change}:{
   </div>;
 }
 export const reasons:Record<string,string> = {
+  INVALID_BRIEF:"请将目标写成简短文字，避免斜杠、路径、坐标或联系方式。返回任务书后重试。",
+  PROVIDER_UNAVAILABLE:"模型未响应。请检查连接和本地服务，或改选本地计算。",
+  RELAY_LOGIN_REQUIRED:"请重新登录模型服务，或改选本地计算。",
+  RELAY_BALANCE_LOW:"模型服务余额不足。可先改选本地计算。",
+  RELAY_UNAVAILABLE:"模型服务暂时不可用。请稍后重试，或改选本地计算。",
+  PROVIDER_OUTPUT_INVALID:"未获得可校核的两套方案。请调整目标或改用本地计算。",
   WRONG_ACTION_TARGET:"对象类型不适用", EVIDENCE_OBJECT_MISMATCH:"证据不属于当前对象", LOCKED_OR_PROTECTED:"对象已锁定或受保护",
   INVALID_FEATURE_GEOMETRY:"几何无效", INVALID_GATE_PAIR:"入口不成对", OUTSIDE_CORRIDOR:"超出走廊", OUTSIDE_SCOPE:"超出研究范围",
   LOCKED_CONFLICT:"与锁定对象冲突", WALK_NETWORK_MISSING:"缺少步行路网", ACCESS_CLOSED:"当前时段未开放",

@@ -57,7 +57,7 @@ async function survey(t) {
   };
   window.udDesktop={pickFile:()=>{ctx.picks++;return ctx.pick();}};
   const api={buildApiUrl:path=>path,pickLocalFile:async opts=>window.udDesktop?.pickFile?.(opts) || [],resolveDroppedFilePath:()=>"",
-    apiPost:submit,apiUpload:submit,apiGet:async path=>({project_id:store.activeProjectId,categories:ctx.catalog??[],points:ctx.points??[]})};
+    apiPost:submit,apiUpload:submit,apiGet:async path=>({project_id:store.activeProjectId,categories:ctx.catalog??[],additional_layers:ctx.extra??[],points:ctx.points??[]})};
   const survey=load("features/site/useSurveyWorkspace.tsx",{
     "../../store/useStudioStore":{useStudioStore},"../../services/apiClient":api,"../../utils/metrics":{},
     "./assetAudit":load("features/site/assetAudit.ts"),echarts:{},
@@ -119,6 +119,21 @@ test("inventory is not a quality score; explicit check uses real counts, actions
   assert.equal(h.requests.length,1);assert.match(label(h.audit),/未评定/);assert.match(label(h.audit),/记录 12/);
   h.reply=()=>({project_id:"wrong",items:[]});await act(()=>button("重新检查").onClick());
   assert.match(label(h.audit),/质检失败/);assert.doesNotMatch(label(h.audit),/记录 12/);
+});
+
+test("inventory and check both include roads without inferring building heights",async t=>{
+  const h=await survey(t);
+  h.catalog=Array.from({length:16},(_,i)=>({
+    id:i===0?"boundary":i===1?"buildings":"empty_"+i,exists:i<2,record_count:i<2?1:0,
+  }));
+  h.extra=["roads","landuse","rails","water"].map((id,i)=>({id,exists:i===0,record_count:i===0?84:0}));
+  await act(()=>h.model.loadAssetsCatalogAndStreetview());
+  assert.ok(label(h.audit).includes("已导入 3 项（资料 2/16，其他图层 1/4）"));
+  assert.ok(label(h.audit).includes("不确认楼层等属性"));
+  const report=row=>({...row,check_status:row.exists?"pass":"missing",valid_geom_ratio:row.exists?1:null});
+  h.reply=()=>({project_id:"north",items:h.catalog.map(report),additional_layers:h.extra.map(report)});
+  await act(()=>h.model.handleRunQualityCheck());
+  assert.match(label(h.audit),/已通过 3 项/);
 });
 
 test("three task names preserve direct URLs, legacy maps and stage IDs",()=>{

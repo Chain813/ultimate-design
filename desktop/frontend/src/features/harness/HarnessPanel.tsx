@@ -3,7 +3,7 @@ import type { Map as MapLibre } from "maplibre-gl";
 import { ChevronDown, ChevronUp, Redo2, Undo2, X } from "lucide-react";
 import type { MapViewportPadding } from "../../components/SpatialMap3D";
 import {
-  emptyHistory, evidenceRequest, getView, initialView, invalidate, manualProposal, modeTitles, opLabel, requireMatch,
+  buildingReviewTemplate, emptyHistory, evidenceRequest, getView, initialView, invalidate, manualProposal, modeTitles, opLabel, requireMatch,
   sameTask, saveRequest, skillTitles, transition,
   type Draft, type Edit, type ObjectRef, type Project, type Receipt, type Run, type Summary, type View,
 } from "./contract";
@@ -13,10 +13,12 @@ import {
   ActionList, AddAction, Inspector, Metrics, Options, StatusLine, StreetList,
   button, hint, primary, reasons, row, section,
 } from "./HarnessControls";
-import { TaskBrief } from "./TaskBrief";
+import { TaskBrief, type BriefRef } from "./TaskBrief";
 
 type Props={
   project:Project;
+  briefScope:string;
+  briefDraft:BriefRef;
   map:MapLibre;
   padding?:MapViewportPadding;
   onOverlay:(value:HarnessOverlay|null)=>void;
@@ -33,7 +35,7 @@ function EvidenceCard({item}:{item:Evidence}) {
   </div>;
 }
 
-export function HarnessPanel({project,map,padding,onOverlay,close}:Props) {
+export function HarnessPanel({project,map,padding,onOverlay,close,briefScope,briefDraft}:Props) {
   const panel=useRef<HTMLElement>(null);
   const scroll=useRef<HTMLDivElement>(null);
   const [fold,setFold]=useState(false);
@@ -47,6 +49,7 @@ export function HarnessPanel({project,map,padding,onOverlay,close}:Props) {
   const [confirmed,setConfirmed]=useState(false);
   const [confirmLeave,setConfirmLeave]=useState(false);
   const [error,setError]=useState("");
+  const [briefError,setBriefError]=useState("");
   const [busy,setBusy]=useState("");
   const flight=useRef<AbortController|null>(null);
   const {drafts,selected}=edits.present;
@@ -89,10 +92,10 @@ export function HarnessPanel({project,map,padding,onOverlay,close}:Props) {
   const locate=(ref:string)=>{
     if (!locateOverlay(map,data.features,ref,panel.current?.offsetWidth || 0)) setError("此对象没有可定位的几何。");
   };
-  function execute<T>(label:string,request:(signal:AbortSignal)=>Promise<T>,apply:(value:T)=>void) {
+  function execute<T>(label:string,request:(signal:AbortSignal)=>Promise<T>,apply:(value:T)=>void,report:(message:string)=>void=setError) {
     if (flight.current) return;
     const ctrl=flight.current=new AbortController();
-    setError("");setBusy(label);setConfirmLeave(false);
+    setError("");setBriefError("");setBusy(label);setConfirmLeave(false);
     Promise.resolve().then(()=>request(ctrl.signal)).then(value=>{
       if (!ctrl.signal.aborted) apply(value);
     }).catch(e=>{
@@ -100,11 +103,12 @@ export function HarnessPanel({project,map,padding,onOverlay,close}:Props) {
       setConfirmed(false);
       const text=e instanceof Error ? e.message : "操作未完成，请重试。";
       if (/stale|过期|失效|版本已|已变动|已变更|发生变化|已切换|已更新/i.test(text) && run) setRun({...run,status:"stale",composite:undefined});
-      setError(text.slice(0,220));
+      report(text.slice(0,220));
     }).finally(()=>{if (ctrl===flight.current) {flight.current=null;setBusy("");}});
   }
   const open=(next:Run)=>{
     next=requireMatch(project,next);
+    briefDraft.current=null;
     setRun(next);setPicked("");setEvidence(undefined);setEdits(emptyHistory);setConfirmed(false);
     setView(initialView(next));
     scroll.current?.scrollTo({top:0});
@@ -140,6 +144,20 @@ export function HarnessPanel({project,map,padding,onOverlay,close}:Props) {
     });
   };
 
+  function downloadReview(item:ObjectRef) {
+    try {
+      const text=JSON.stringify(buildingReviewTemplate(item));
+      const file=new Blob([text],{type:"application/json"});
+      if (file.size>512*1024) throw Error("该轮廓超出 512 KiB，无法生成可导入的模板。");
+      const link=document.createElement("a");
+      link.href=URL.createObjectURL(file);
+      link.download="建筑核验_"+item.feature_ref+".json";
+      document.body.appendChild(link);
+      try { link.click(); } finally { link.remove(); window.setTimeout(()=>URL.revokeObjectURL(link.href),30000); }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "模板下载未完成。");
+    }
+  }
   const title=run ? skillTitles[run.skill_id] : "方案推演";
   const left=(padding?.left??0)+10, top=(padding?.top??50)+10;
   const right=(padding?.right??0)+10, bottom=(padding?.bottom??64)+10;
@@ -165,21 +183,29 @@ export function HarnessPanel({project,map,padding,onOverlay,close}:Props) {
             [["base","现状"],["A","A",!run.preview],["B","B",!run.preview?.variants?.some(v=>v.variant==="B")],["C","C",!run.composite]]}/>
       </div>}
       {busy && <p className="px-3 pb-2 text-blue-700" role="status">{busy}…</p>}
-      {error && <div className="mx-3 mb-2 flex gap-2 rounded-xl bg-rose-50 p-2 text-rose-800" role="alert">
-        <span className="flex-1">{error}</span><button type="button" aria-label="忽略提示" onClick={()=>setError("")}><X size={14}/></button>
+      {(error || briefError) && <div className="mx-3 mb-2 flex gap-2 rounded-xl bg-rose-50 p-2 text-rose-800" role="alert">
+        <span className="flex-1">{error || briefError}</span><button type="button" aria-label="忽略提示" onClick={()=>{setError("");setBriefError("");}}><X size={14}/></button>
       </div>}
       <div ref={scroll} className="min-h-0 min-w-0 overflow-y-auto overscroll-contain">
       <fieldset disabled={waiting} className="flex min-w-0 flex-col gap-3 px-3 pb-3">
-        {!run ? <TaskBrief project={project} available={!!skills?.configured_model_available} remote={skills?.requires_remote_consent!==false} history={saved}
-          submit={build=>execute("创建任务中",async signal=>{const body=await build();signal.throwIfAborted();return createRun(body,signal);},open)}
+        {!run ? <TaskBrief project={project} draft={briefDraft} scope={briefScope} clearError={()=>setBriefError("")}
+          available={!!skills?.configured_model_available} remote={skills?.requires_remote_consent!==false} history={saved}
+          submit={build=>execute("创建任务中",async signal=>{const body=await build();signal.throwIfAborted();return createRun(body,signal);},open,setBriefError)}
           reopen={id=>execute("打开任务中",signal=>getRun(id,signal),next=>{if(next.run_ref!==id || !next.saved) throw Error("无法验证已另存任务。");open(next);})}/> :
           stale ? <p role="alert">任务已过期，请返回重新确认范围与目标。</p> : <>
           {fixture && <p className="rounded-xl bg-amber-50 p-2 text-amber-900">教学数据不代表当前工程。点击「定位范围」查看示例，退出后恢复视角。</p>}
           <p className={hint}>红线内仅可选择已登记对象。全部修改只作预演，不写入现状或正式台账。</p>
-          {run.archive_only && !run.feature_catalog.length ? <p className={hint}>只读归档 · 仅展示已保存的结果图层，未载入旧现状。</p> : <Inspector run={run} selected={picked} pick={pick} locate={locate} read={read}
+          {run.archive_only && !run.feature_catalog.length ? <p className={hint}>只读归档 · 叠加的是保存时的结果，不代表当前底图或最新数据。</p> : <Inspector run={run} selected={picked} pick={pick} locate={locate} read={read}
             evidence={evidence && evidence.ref===picked ? <EvidenceCard item={evidence.item}/> : undefined}>
             {source && manual && !locked && <AddAction key={picked} item={source} run={run}
               add={(i,a)=>draft(i,[...drafts[i],a])}/>}
+            {source?.kind==="building" && !source.locked && source.geometry && !fixture && !locked &&
+              <details className={hint}>
+                <summary className="cursor-pointer">核验这栋建筑</summary>
+                <p>保留模板中的编号和轮廓。按保护名录填写 protection_status（clear：核实不受保护，protected：受保护），在 source_ref 和 evidence_source 填调查来源与具体出处。</p>
+                <p>现场和房屋状况均已核实后，才能将 human_verified、verified、condition_verified 改为 true。返回任务书附加此文件。仅作概念比选，不代表安全鉴定或拆除许可。</p>
+                <button type="button" className={button} onClick={()=>downloadReview(source)}>下载本栋核验模板</button>
+              </details>}
           </Inspector>}
           {manual && !locked && <details open={!run.preview} className={section}>
             <summary className="cursor-pointer font-semibold">手工动作 · A {drafts[0].length} / B {drafts[1].length}</summary>
