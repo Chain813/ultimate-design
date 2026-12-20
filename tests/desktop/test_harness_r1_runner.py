@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from desktop.backend.harness_r1.runner import (
-    DeterministicProvider, Limits, LocalOllamaProvider, ReadPlugin, ScriptedProvider, run_task,
+    DeepSeekR1Provider, DeterministicProvider, Limits, LocalOllamaProvider, ReadPlugin, ScriptedProvider, run_task,
 )
 from desktop.backend.harness_r0.contracts import ContractError
 from desktop.backend.harness_r0.provider import ConfiguredProvider
@@ -303,3 +303,102 @@ def test_no_stale_or_swapped_metrics():
     s = Session()
     s.services["evaluate"] = lambda _: {"status": "ok", "metrics": {"candidate_ref": "forged"}}
     assert s.run()["status"] != "ok"
+
+
+def test_deepseek_r1_adapter_consent_aliasing_budget_and_usage(monkeypatch):
+    monkeypatch.setattr("src.config.user_settings._load_raw_user_settings", lambda: {})
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    assert DeepSeekR1Provider.readiness()["ready"] is False
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-dummy-deepseek-r1-test-0001")
+    ready = DeepSeekR1Provider.readiness()
+    assert ready["ready"] is True and ready["model"] == "deepseek-chat"
+    with pytest.raises(ContractError):
+        DeepSeekR1Provider.from_settings(opt_in=True, public_data=False)
+
+    s = Session()
+    s.rows[4].update(coverage=dict(total=10, covered=8, unknown=1, basis="origins"), proposed_walk_m=63.8)
+    trace = iter(TRACE[:3] + [stage("A", "site_1"), evaluate("A"), stage("B", "site_3"),
+                              evaluate("B"), cmd("compare")])
+    prompts = []
+
+    with patch("http.client.HTTPSConnection") as https:
+        conn = https.return_value
+        resp = conn.getresponse.return_value
+        resp.status = 200
+
+        def fake_request(method, path, body, headers):
+            assert (method, path) == ("POST", "/chat/completions")
+            assert headers["Authorization"] == "Bearer sk-dummy-deepseek-r1-test-0001"
+            payload = json.loads(body)
+            assert payload["model"] == "deepseek-chat"
+            assert payload["temperature"] == 0
+            assert payload["max_tokens"] == 256
+            assert payload["response_format"] == {"type": "json_object"}
+            prompts.append(json.loads(payload["messages"][1]["content"]))
+            resp.read.return_value = json.dumps({
+                "model": "deepseek-chat",
+                "usage": {"prompt_tokens": 100, "completion_tokens": 25, "total_tokens": 125,
+                          "prompt_cache_hit_tokens": 60, "prompt_cache_miss_tokens": 40},
+                "choices": [{"message": {"content": json.dumps(next(trace))}, "finish_reason": "stop"}],
+            }).encode()
+
+        conn.request.side_effect = fake_request
+        provider = DeepSeekR1Provider.from_settings(opt_in=True, public_data=True)
+        out = s.run(provider=provider, goal="优先补齐步行服务盲区，少占新增建设用地",
+                    limits=Limits(max_steps=20, max_requests=12))
+
+    assert out["status"] == "ok" and out["mode"] == "configured_remote" and out["model"] == "deepseek-chat"
+    assert out["request_count"] == len(prompts) == len(TRACE)
+    assert out["usage_totals"] == {
+        "input_tokens": 100 * len(TRACE),
+        "output_tokens": 25 * len(TRACE),
+        "cache_read_tokens": 60 * len(TRACE),
+        "total_tokens": 125 * len(TRACE),
+    }
+    assert s.candidates == {"A": "x1", "B": "x4"}
+    assert not any(x in json.dumps(prompts) for x in ("x1", "x4", "secret", "Main St", "private-scope", "sk-dummy"))
+
+    # Unsafe goal containing file path / coordinates must be rejected before any network call
+    with patch("http.client.HTTPSConnection") as https_blocked:
+        p2 = DeepSeekR1Provider.from_settings(opt_in=True, public_data=True)
+        bad_out = Session().run(provider=p2, goal="Check C:/secret/file.json at 104.087, 30.670")
+        assert bad_out["status"] == "blocked" and bad_out["reason_code"] == "INVALID_GOAL"
+        https_blocked.assert_not_called()
+
+    # UrbanDraw deepseek-flash relay path works when logged in (with Idempotency-Key & X-UD-Charged-Yuan)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.setenv("LLM_API_URL", "https://draw.239020.xyz/v1/chat/completions")
+    monkeypatch.setenv("UD_LLM_MODEL", "deepseek-flash")
+    from desktop.backend.harness_r0.provider import RelayProvider
+    with patch.object(RelayProvider, "_session", return_value=(7, "ud_dev_dummy_token")):
+        r_ready = DeepSeekR1Provider.readiness()
+        assert r_ready["ready"] is True and r_ready["provider"] == "relay" and r_ready["model"] == "deepseek-flash"
+        s_relay = Session()
+        relay_trace = iter(TRACE[:3] + [stage("A", "site_1"), evaluate("A"), stage("B", "site_3"),
+                                        evaluate("B"), cmd("compare")])
+        with patch("http.client.HTTPSConnection") as https_relay:
+            conn = https_relay.return_value
+            resp = conn.getresponse.return_value
+            resp.status = 200
+            resp.getheader.return_value = "0.0004"
+
+            def fake_relay_req(method, path, body, headers):
+                assert (method, path) == ("POST", "/v1/chat/completions")
+                assert headers["Authorization"] == "Bearer ud_dev_dummy_token"
+                assert headers["Idempotency-Key"].startswith("r1_")
+                assert json.loads(body)["model"] == "deepseek-flash"
+                resp.read.return_value = json.dumps({
+                    "model": "deepseek-flash",
+                    "usage": {"prompt_tokens": 90, "completion_tokens": 20, "total_tokens": 110},
+                    "choices": [{"message": {"content": json.dumps(next(relay_trace))}, "finish_reason": "stop"}],
+                }).encode()
+
+            conn.request.side_effect = fake_relay_req
+            out_relay = s_relay.run(
+                provider=DeepSeekR1Provider.from_settings(opt_in=True, public_data=True),
+                goal="优先提升步行可达覆盖",
+                limits=Limits(max_steps=20, max_requests=12),
+            )
+        assert out_relay["status"] == "ok" and out_relay["model"] == "deepseek-flash"
+        assert len(out_relay["charged_yuan_history"]) == len(TRACE)

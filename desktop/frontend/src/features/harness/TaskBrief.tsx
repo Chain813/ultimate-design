@@ -9,9 +9,9 @@ import { Options, button, card, hint, input, primary, section } from "./HarnessC
 export type BriefDraft={scope:string; skill:Skill; goals:Record<Skill,string>; file?:File; mode:Mode};
 export type BriefRef={current:BriefDraft|null};
 
-export function TaskBrief({project,available,remote,history,submit,reopen,draft,scope,clearError}:{
+export function TaskBrief({project,available,remote,modelName,history,submit,reopen,draft,scope,clearError}:{
   draft:BriefRef; scope:string; clearError:()=>void;
-  project:Project; available:boolean; remote:boolean; history:Summary[];
+  project:Project; available:boolean; remote:boolean; modelName?:string; history:Summary[];
   submit:(payload:()=>Promise<ReturnType<typeof makeStart>>)=>void;
   reopen:(id:string)=>void;
 }) {
@@ -53,7 +53,7 @@ export function TaskBrief({project,available,remote,history,submit,reopen,draft,
     {restored && <p className={hint} role="status">工程数据已更新，已保留本次目标。请重新核对资料及计算方式。</p>}
     {fixture && <p className="rounded-xl bg-amber-50 p-2 text-amber-900">合成数据独立演练，不是项目实景。仅用本地样例，不调用模型。</p>}
     {relay ? <div className={card}>
-      <label>发送给 Gemini 的任务类型
+      <label>发送给 {modelName || "云端模型"} 的任务类型
         <select className={input} value={intent} onChange={e=>{setIntent(e.currentTarget.value);setConsent(false);}}>
           <option value="improve_walkability">优化步行通达性</option><option value="preserve_existing">优先保留现状</option>
           <option value="review_public_space">评估公共空间</option>

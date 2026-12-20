@@ -69,7 +69,7 @@ function mapView(useStudioStore){
     react:{...React,useEffect(){},useLayoutEffect(){}},
     "../features/analysis/analysisScene":load("features/analysis/analysisScene.ts"),
     "../features/analysis/AnalysisMap":{},
-    "../features/harness/HarnessPanel":{}, "../features/harness/nativeOverlay":{},
+    "../features/harness/HarnessPanel":{}, "../features/harness/NeighborhoodPanel":{}, "../features/harness/nativeOverlay":{},
     "./DrawPreview":{canClose:()=>false}, "./projectLayers/FloatingLayerPanel":{},
     "maplibre-gl":{},"@deck.gl/mapbox":{},"@deck.gl/core":{},"@deck.gl/layers":{},"@deck.gl/aggregation-layers":{},
     "../utils/projectCamera":{projectFrame:()=>null},"../services/apiClient":{},"../utils/metrics":metrics,

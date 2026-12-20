@@ -150,6 +150,8 @@ docs/superpowers/
 .worktrees/
 scratch/
 output/
+tmp_oss_sync/
+tmp_gba_sync/
 *.tmp
 *.bak
 start_cc.bat

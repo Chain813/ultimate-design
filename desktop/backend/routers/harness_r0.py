@@ -12,7 +12,9 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from desktop.backend.deps import verify_session_token
 from desktop.backend.harness_r0 import s1, s2
-from desktop.backend.harness_r0.provider import ConfiguredProvider, RelayProvider, build_context, run_assistant
+from desktop.backend.harness_r0.provider import (
+    ConfiguredProvider, DeepSeekProvider, RelayProvider, build_context, run_assistant,
+)
 from desktop.backend.harness_r0.contracts import digest, list_skills
 from desktop.backend.harness_r0.exports import encode_export
 from desktop.backend.harness_r0.field_data import with_field_data
@@ -45,7 +47,7 @@ class Start(StrictBody):
     confirm_brief: StrictBool
     brief: Brief
     site_data: dict[str, Any] | None = None
-    provider_kind: Literal["local","relay"] | None = None
+    provider_kind: Literal["local","relay","deepseek"] | None = None
     brief_intent: Literal["improve_walkability","preserve_existing","review_public_space"] = "improve_walkability"
     allow_remote_summary: StrictBool = False
     public_data_confirmed: StrictBool = False
@@ -197,12 +199,13 @@ def _record(sess, receipt):
 
 @router.get("/skills")
 def skills():
-    local,relay = _model_capabilities()
-    kind = "local" if local else ("relay" if relay else None)
+    local,relay,deepseek = _model_capabilities()
+    kind = "local" if local else ("deepseek" if deepseek else ("relay" if relay else None))
+    model_name = deepseek if kind=="deepseek" else (relay if kind=="relay" else None)
     return {"skills":list_skills(), "configured_model_available":kind is not None,
-            "configured_model_kind":kind, "configured_model_name":relay if kind=="relay" else None,
-            "configured_model_options":[x for x,enabled in [("local",local),("relay",relay)] if enabled],
-            "requires_remote_consent":kind=="relay"}
+            "configured_model_kind":kind, "configured_model_name":model_name,
+            "configured_model_options":[x for x,enabled in [("local",local),("deepseek",deepseek),("relay",relay)] if enabled],
+            "requires_remote_consent":kind in ("relay","deepseek")}
 
 
 @router.post("/runs")
@@ -212,11 +215,14 @@ def create_run(body:Start):
     active_project(body.project_id)
     selected = None
     if body.mode == "configured_model":
-        local,relay = _model_capabilities()
-        selected = body.provider_kind or ("local" if local else ("relay" if relay else None))
-        if body.skill_id != "renewal_variants" or selected is None or (selected=="local" and not local) or (selected=="relay" and not relay):
+        local,relay,deepseek = _model_capabilities()
+        selected = body.provider_kind or ("local" if local else ("deepseek" if deepseek else ("relay" if relay else None)))
+        if (body.skill_id != "renewal_variants" or selected is None
+                or (selected=="local" and not local)
+                or (selected=="relay" and not relay)
+                or (selected=="deepseek" and not deepseek)):
             raise HTTPException(409, "未配置可用的模型通道，仍可使用手工模式。")
-        if selected=="relay" and not (body.allow_remote_summary and body.public_data_confirmed):
+        if selected in ("relay","deepseek") and not (body.allow_remote_summary and body.public_data_confirmed):
             raise HTTPException(422, "仅确认属于公开数据的工程可由用户授权外发本次匿名摘要。")
     if body.mode == "fixture":
         scope = (s2.demo_scope() if body.skill_id == "street_diagnosis" and hasattr(s2,"demo_scope")
@@ -241,8 +247,13 @@ def create_run(body:Start):
     if selected is not None:
         from desktop.backend.harness_r0.contracts import ContractError
         try:
-            sess.provider = (RelayProvider.from_settings(run,opt_in=True,public_data=True)
-                            if selected=="relay" else ConfiguredProvider.from_settings(local_opt_in=True))
+            sess.provider = (
+                DeepSeekProvider.from_settings(run,opt_in=True,public_data=True)
+                if selected=="deepseek"
+                else (RelayProvider.from_settings(run,opt_in=True,public_data=True)
+                      if selected=="relay"
+                      else ConfiguredProvider.from_settings(local_opt_in=True))
+            )
         except (ContractError,OSError,RuntimeError,TypeError,ValueError):
             raise HTTPException(409, "配置或授权已变化，请重新选择模型通道。") from None
     with _runs_lock:
@@ -376,9 +387,10 @@ def _model_capabilities():
     try:
         local = ConfiguredProvider.is_configured()
         relay = RelayProvider.configured_model()
-        return local, relay
+        deepseek = DeepSeekProvider.configured_model()
+        return local, relay, deepseek
     except (OSError, RuntimeError, TypeError, ValueError):
-        return False, None
+        return False, None, None
 
 
 def _model_preview(sess):

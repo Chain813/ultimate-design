@@ -598,7 +598,7 @@ def get_cn_mirror_base_url() -> str:
 def fetch_remote_mirror_catalog(timeout_sec: int = 6) -> dict[str, Any] | None:
     """Optionally fetch latest `catalog.json` (preferring configured domestic OSS/CDN mirror)."""
     cn_base = get_cn_mirror_base_url()
-    urls = [f"{cn_base}/catalog.json"] if cn_base else [GITHUB_CATALOG_RAW_URL]
+    urls = [f"{cn_base}/catalog.json", GITHUB_CATALOG_RAW_URL] if cn_base else [GITHUB_CATALOG_RAW_URL]
     for url in urls:
         try:
             resp = requests.get(

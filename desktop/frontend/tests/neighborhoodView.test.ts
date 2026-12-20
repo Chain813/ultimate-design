@@ -9,6 +9,7 @@ test("Unknown does not turn into zero, real zero survives",()=>{
 test("Rules are never presented as a true model",()=>{
   assert.match(modeLabel("local_rules"), /不是 AI/);
   assert.match(modeLabel("configured_local"), /本机模型/);
+  assert.match(modeLabel("configured_remote"), /DeepSeek/);
 });
 test("Only latest comparable, nonadopted pair with human consent can be adopted",()=>{
   const editable = {comparability:{comparable:true}, revision:2};
@@ -31,6 +32,8 @@ test("Map click mutates exactly the chosen serialized feature via coordinates, n
   const {explainReason}=await import("../src/features/harness/neighborhoodView.ts");
   assert.match(explainReason("no_verified_network"), /核验.*路网/);
   assert.match(explainReason("LOCAL_MODEL_NOT_CONFIGURED"), /设置/);
+  assert.match(explainReason("REMOTE_MODEL_NOT_CONFIGURED"), /DEEPSEEK_API_KEY/);
+  assert.match(explainReason("DEEPSEEK_BALANCE_LOW"), /余额/);
   assert.match(explainReason("no_eligible_pair"), /候选地/);
   assert.equal(explainReason("ok"), "");
 });test("Map move locks the selected entrance and previews its own linked endpoint, not the clicked polygon",async()=>{

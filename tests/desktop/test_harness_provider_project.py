@@ -22,7 +22,7 @@ def site(tmp_path, monkeypatch):
     monkeypatch.setenv("UD_SESSION_TOKEN", "qa-only")
     monkeypatch.setenv("UD_USER_DATA_DIR", str(tmp_path))
     monkeypatch.setattr("src.config.user_settings._load_raw_user_settings", lambda: {})
-    for key in ("LLM_API_URL", "UD_LLM_MODEL", "LLM_MODEL"):
+    for key in ("LLM_API_URL", "UD_LLM_MODEL", "LLM_MODEL", "DEEPSEEK_API_KEY"):
         monkeypatch.delenv(key, raising=False)
     engine = spatial.SpatialEngineV2(tmp_path / "projects")
     reg = engine._ensure_registry()
@@ -216,3 +216,46 @@ def test_relay_error_is_not_retried_or_masked(site, monkeypatch, status, code):
         assert preview["reason_code"] == code and preview["status"] == "blocked", preview
         assert preview["request_count"] == conn.request.call_count == 1
         assert preview["provider_usage"][0]["charged_yuan"] is None and not preview["artifact_ref"]
+
+
+def test_deepseek_consent_and_scoped_summary(site, monkeypatch):
+    client, body, _ = site
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-deepseek-key-123456")
+    skills = client.get(PREFIX + "/skills").json()
+    assert skills["configured_model_available"] is True
+    assert skills["configured_model_kind"] == "deepseek"
+    assert skills["configured_model_name"] == "deepseek-chat"
+    assert skills["requires_remote_consent"] is True
+    with patch("http.client.HTTPSConnection") as https:
+        body["site_data"] = survey()
+        assert client.post(PREFIX + "/runs", json=body).status_code == 422
+        https.assert_not_called()
+        uri, _ = create(client, {**body, "provider_kind": "deepseek", "public_data_confirmed": True,
+                                 "allow_remote_summary": True})
+        conn = https.return_value
+        response = conn.getresponse.return_value
+        response.status = 200
+        response.read.return_value = json.dumps({
+            "model": "deepseek-chat",
+            "usage": {"prompt_tokens": 210, "completion_tokens": 55, "total_tokens": 265,
+                      "prompt_cache_hit_tokens": 128, "prompt_cache_miss_tokens": 82},
+            "choices": [{"message": {"content": json.dumps(propose("s1", "f2", "f3", "f1"))},
+                         "finish_reason": "stop"}],
+        }).encode()
+        preview = client.post(uri + "/preview", json={})
+        assert preview.status_code == 200, preview.text
+        data = preview.json()
+        assert data["status"] == "ok", data
+        assert data["provider_usage"][0]["usage"]["input_tokens"] == 210
+        assert data["provider_usage"][0]["usage"]["cache_read_tokens"] == 128
+        assert data["provider_usage"][0]["charged_yuan"] is None
+        wire_text = conn.request.call_args.args[2].decode()
+        user_msg = json.loads(wire_text)["messages"][1]["content"]
+        for forbidden in (
+            "gate_a", "gate_b", "corridor_1", PID, "private-survey-reference", "private-planning-target",
+            "sk-test-deepseek-key-123456",
+        ):
+            assert json.dumps(forbidden) not in wire_text, f"Leaked {forbidden!r}"
+            assert json.dumps(forbidden) not in user_msg, f"Leaked {forbidden!r} in user prompt"
+        assert "104.087" not in wire_text and "30.67" not in wire_text
+        assert conn.request.call_count == 1

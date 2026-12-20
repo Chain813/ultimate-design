@@ -189,7 +189,8 @@ export function HarnessPanel({project,map,padding,onOverlay,close,briefScope,bri
       <div ref={scroll} className="min-h-0 min-w-0 overflow-y-auto overscroll-contain">
       <fieldset disabled={waiting} className="flex min-w-0 flex-col gap-3 px-3 pb-3">
         {!run ? <TaskBrief project={project} draft={briefDraft} scope={briefScope} clearError={()=>setBriefError("")}
-          available={!!skills?.configured_model_available} remote={skills?.requires_remote_consent!==false} history={saved}
+          available={!!skills?.configured_model_available} remote={skills?.requires_remote_consent!==false}
+          modelName={skills?.configured_model_name ?? undefined} history={saved}
           submit={build=>execute("创建任务中",async signal=>{const body=await build();signal.throwIfAborted();return createRun(body,signal);},open,setBriefError)}
           reopen={id=>execute("打开任务中",signal=>getRun(id,signal),next=>{if(next.run_ref!==id || !next.saved) throw Error("无法验证已另存任务。");open(next);})}/> :
           stale ? <p role="alert">任务已过期，请返回重新确认范围与目标。</p> : <>

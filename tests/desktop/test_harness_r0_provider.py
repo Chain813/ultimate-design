@@ -7,7 +7,7 @@ from unittest.mock import patch
 from desktop.backend.harness_r0.contracts import ContractError
 from desktop.backend.harness_r0.kernel import Run
 from desktop.backend.harness_r0.provider import (
-    ConfiguredProvider, OfflineProvider, RelayProvider, build_context, run_assistant,
+    ConfiguredProvider, DeepSeekProvider, OfflineProvider, RelayProvider, build_context, run_assistant,
 )
 
 
@@ -278,8 +278,11 @@ class RelayTests(unittest.TestCase):
                          "https://draw.239020.xyz/api", "https://draw.239020.xyz?text=test"):
             with self.subTest(endpoint=endpoint), patch.dict(os.environ, {"LLM_API_URL": endpoint}):
                 self.assertFalse(RelayProvider.is_configured())
-        with patch.dict(os.environ, {"UD_LLM_MODEL": "deepseek-flash"}):
+        with patch.dict(os.environ, {"UD_LLM_MODEL": "unlisted-model-x"}):
             self.assertFalse(RelayProvider.is_configured())
+        with patch.dict(os.environ, {"UD_LLM_MODEL": "deepseek-flash"}):
+            self.assertTrue(RelayProvider.is_configured())
+            self.assertEqual(RelayProvider.configured_model(), "deepseek-flash")
         self.session.return_value = (2, "")
         self.assertFalse(RelayProvider.is_configured())
         self.https.assert_not_called()
@@ -377,3 +380,82 @@ class RelayTests(unittest.TestCase):
                 run_assistant(self.run_obj, self.context, relay)
         self.assertTrue(self.run_obj.stale)
         self.https.assert_not_called()
+
+
+class DeepSeekTests(unittest.TestCase):
+    """Offline mocked tests for cost-capped direct DeepSeek R0 adapter."""
+
+    def setUp(self):
+        super().setUp()
+        self.run_obj, _ = local_run()
+        self.context = build_context(self.run_obj, FEATURES, brief_intent="improve_walkability")
+        self.env = self.enterContext(patch.dict(os.environ, {
+            "DEEPSEEK_API_KEY": "sk-dummy-deepseek-test-key-0001",
+        }))
+        self.enterContext(patch("src.config.user_settings._load_raw_user_settings", return_value={}))
+        self.https = self.enterContext(patch("http.client.HTTPSConnection"))
+        self.conn = self.https.return_value
+        self.response = self.conn.getresponse.return_value
+        self.response.status = 200
+        self.answer = {"mode": "full_proposal", "scope_ref": "s1", "variants": [
+            {"label": "A", "actions": [{**REPAIR, "feature_ref": "f2", "evidence_refs": ["e1"]}]},
+            {"label": "B", "actions": [{**OPEN, "feature_ref": "f1"}]},
+        ]}
+        self.response.read.return_value = json.dumps({
+            "model": "deepseek-chat",
+            "usage": {"prompt_tokens": 180, "completion_tokens": 42, "total_tokens": 222,
+                      "prompt_cache_hit_tokens": 64, "prompt_cache_miss_tokens": 116},
+            "choices": [{"message": {"content": json.dumps(self.answer)}, "finish_reason": "stop"}],
+        }).encode()
+
+    def make(self):
+        return DeepSeekProvider.from_settings(self.run_obj, opt_in=True, public_data=True)
+
+    def test_requires_explicit_consent_and_rejects_placeholders(self):
+        for kwargs in ({}, {"opt_in": True}, {"public_data": True}):
+            with self.assertRaises(ContractError):
+                DeepSeekProvider.from_settings(self.run_obj, **kwargs)
+        for bad_key in ("", "YOUR_DEEPSEEK_API_KEY", "PLACEHOLDER", "short", "sk-bad key with space"):
+            with self.subTest(bad_key=bad_key), patch.dict(os.environ, {"DEEPSEEK_API_KEY": bad_key}):
+                self.assertFalse(DeepSeekProvider.is_configured())
+                self.assertIsNone(DeepSeekProvider.configured_model())
+        self.https.assert_not_called()
+
+    def test_aliased_json_request_cost_caps_and_usage_capture(self):
+        provider = self.make()
+        result = run_assistant(self.run_obj, self.context, provider, preview=lambda _: OK)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["mode"], "configured_remote")
+        self.assertEqual(result["model"], "deepseek-chat")
+        self.assertEqual(result["proposal"], AB)
+        self.assertEqual(result["history"][0]["usage"]["input_tokens"], 180)
+        self.assertEqual(result["history"][0]["usage"]["cache_read_tokens"], 64)
+        self.assertIsNone(result["history"][0]["charged_yuan"])
+        self.https.assert_called_once_with("api.deepseek.com", 443, timeout=60)
+        method, path, body, headers = self.conn.request.call_args.args
+        self.assertEqual((method, path), ("POST", "/chat/completions"))
+        self.assertEqual(headers["Authorization"], "Bearer sk-dummy-deepseek-test-key-0001")
+        payload = json.loads(body)
+        self.assertEqual(payload["model"], "deepseek-chat")
+        self.assertEqual(payload["temperature"], 0)
+        self.assertEqual(payload["max_tokens"], 1024)
+        self.assertEqual(payload["response_format"], {"type": "json_object"})
+        for secret in ("gate_1", "scope_1", "ev_1", "bldg_1", "private", "sk-dummy-deepseek"):
+            self.assertNotIn(secret, body.decode())
+        self.assertNotIn("sk-dummy-deepseek", json.dumps([result, self.run_obj.audit]))
+
+    def test_error_mapping_no_retry_and_key_rotation_invalidation(self):
+        for status, expected in ((401, "DEEPSEEK_AUTH_ERROR"), (402, "DEEPSEEK_BALANCE_LOW"),
+                                 (429, "DEEPSEEK_RATE_LIMITED"), (500, "DEEPSEEK_UNAVAILABLE")):
+            self.run_obj, self.context = local_run()
+            self.response.status = status
+            out = run_assistant(self.run_obj, self.context, self.make())
+            self.assertEqual(out["status"], "blocked")
+            self.assertEqual(out["reason_code"], expected)
+            self.assertEqual(out["request_count"], 1)
+        self.run_obj, self.context = local_run()
+        provider = self.make()
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-rotated-different-key-9999"}):
+            with self.assertRaisesRegex(ContractError, "STALE_SNAPSHOT"):
+                run_assistant(self.run_obj, self.context, provider)
+        self.assertTrue(self.run_obj.stale)

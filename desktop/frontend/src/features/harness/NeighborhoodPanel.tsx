@@ -10,13 +10,15 @@ import {decisionAllowed,entrancePreview,explainReason,metricDisplay,modeLabel,ov
 const base="/api/v1/harness-r1";
 const maxFile=24*1024*1024;
 type Pair="A"|"B";
-type Mode="configured_local"|"local_rules";
+type Mode="configured_local"|"configured_remote"|"local_rules";
+type UsageTotals={input_tokens?:number;output_tokens?:number;cache_read_tokens?:number;total_tokens?:number};
 type Coverage={basis?:string;covered?:number|null;total?:number;unknown?:number;people?:number|null;ratio?:number|null};
 type Metrics={coverage?:Coverage;capacity?:number|null;adequacy?:number|null;service_use_area_m2?:number;proposed_walk_m?:number;
   mode?:string;candidate_ref?:string};
 type Item={run_id:string;revision:number;adopted_variant?:Pair|null;created_at?:string};
 type Result=Item&{stale?:boolean;undo_revision?:number|null;variants:Record<Pair,{features:GeoJsonFeatureCollection;receipt?:{metrics?:Metrics}}>;
-  comparability?:{baseline?:Metrics;alternatives?:Record<Pair,Metrics>;comparable?:boolean};trace?:{mode?:string;goal?:string;model?:string;events?:Trace[]}};
+  comparability?:{baseline?:Metrics;alternatives?:Record<Pair,Metrics>;comparable?:boolean};
+  trace?:{mode?:string;goal?:string;model?:string;events?:Trace[];usage_totals?:UsageTotals}};
 type Trace={step:number;tool:string;variant?:Pair;status:string;reason_code?:string};
 type Job={run_id:string;status:string;reason_code?:string;events?:Trace[];scenario?:Result};
 type Inventory={status:string;reason_code?:string;gaps?:string[];counts?:Record<string,number>;eligible_candidates?:number};
@@ -62,6 +64,8 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
   const [goal,setGoal]=useState("优先补齐生活服务盲区，尽量少占用新增建设用地。");
   const [mode,setMode]=useState<Mode>("local_rules");
   const [local,setLocal]=useState<{ready:boolean;model?:string;reason_code?:string}>();
+  const [remote,setRemote]=useState<{ready:boolean;provider?:string;model?:string;reason_code?:string}>();
+  const [remoteConsent,setRemoteConsent]=useState(false);
   const [job,setJob]=useState<Job>();
   const [result,setResult]=useState<Result>();
   const [saved,setSaved]=useState<Item[]>([]);
@@ -88,7 +92,10 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
   const refresh=()=>apiGet<{items:Item[]}>(base+"/scenarios",query).then(r=>setSaved(r.items));
   useEffect(()=>{
     const ctrl=new AbortController(),opts={signal:ctrl.signal};
-    apiGet<{local_model:typeof local}>(base+"/capabilities",undefined,opts).then(x=>setLocal(x.local_model)).catch(()=>{});
+    apiGet<{local_model:typeof local;remote_model?:typeof remote}>(base+"/capabilities",undefined,opts).then(x=>{
+      setLocal(x.local_model);
+      if(x.remote_model && typeof x.remote_model==="object") setRemote(x.remote_model);
+    }).catch(()=>{});
     apiGet<{items:Item[]}>(base+"/scenarios",{project_id:project.project},opts).then(v=>setSaved(v.items)).catch(()=>{});
     apiGet<{items:Job[]}>(base+"/runs",{project_id:project.project},opts).then(v=>{
       setJob(v.items.find(x=>activeStatuses.includes(x.status)));
@@ -144,7 +151,12 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
     if(moving||pendingEdit)return;
     setBusy("运行");setError("");setNotice("");setCheck(undefined);setResult(undefined);setPicked("");setPos(undefined);
     try {
-      setJob(await apiPost<Job>(base+"/runs",{...surveyBody(),mode,goal:goal.trim(),local_model_confirmed:mode==="configured_local"}));
+      setJob(await apiPost<Job>(base+"/runs",{
+        ...surveyBody(),mode,goal:goal.trim(),
+        local_model_confirmed:mode==="configured_local",
+        remote_model_confirmed:mode==="configured_remote"&&remoteConsent,
+        public_data_confirmed:mode==="configured_remote"&&remoteConsent,
+      }));
     }catch(e){fail(e);}finally{setBusy("");}
   }
   async function load(id:string){
@@ -182,7 +194,8 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
     }catch(e){fail(e);}finally{setBusy("");}
   }
   const mayRun=ready && !busy && !running && !moving && !pendingEdit && !!survey && surveyConfirmed && !!goal.trim()
-    && (mode!=="configured_local" || local?.ready);
+    && (mode!=="configured_local" || !!local?.ready)
+    && (mode!=="configured_remote" || (!!remote?.ready && remoteConsent));
   return <aside id="ud-harness" aria-label="15 分钟生活圈推演"
     className="ud-glass-panel pointer-events-auto absolute right-2 top-16 bottom-14 z-40 w-[min(440px,calc(100%-16px))] overflow-y-auto rounded-2xl p-3 text-xs text-slate-900 space-y-3">
     <header className="flex items-start justify-between gap-2">
@@ -216,11 +229,16 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
         <ul>{[...new Set([check.inventory.reason_code,...(check.inventory.gaps??[])])].filter(x=>x&&x.toUpperCase()!=="OK").map(x=><li key={x}>{nameFor(x)}</li>)}</ul>
       </div>}
       <label className="block">执行方式<select aria-label="执行方式" className={input} value={mode}
-        onChange={e=>setMode(e.currentTarget.value as Mode)} disabled={running}>
+        onChange={e=>{setMode(e.currentTarget.value as Mode);setRemoteConsent(false);}} disabled={running}>
         <option value="local_rules">本地规则（不是 AI）</option>
+        <option value="configured_remote" disabled={!remote?.ready}>DeepSeek API{remote?.model?" · "+remote.model:"（未配置密钥）"}</option>
         <option value="configured_local" disabled={!local?.ready}>本机模型{local?.model?" · "+local.model:"（未就绪）"}</option>
       </select></label>
-      {local&&!local.ready&&<p className={hint}>本机模型未就绪；不会转用远端。{nameFor(local.reason_code)}</p>}
+      {mode==="configured_remote"&&<label className={row}><input type="checkbox" checked={remoteConsent}
+        disabled={running} onChange={e=>setRemoteConsent(e.currentTarget.checked)}/>
+        我确认仅发送脱敏对象代号与统计摘要至 DeepSeek API（不传坐标、几何与路径；单次限额 ≤12 轮）</label>}
+      {mode==="configured_local"&&local&&!local.ready&&<p className={hint}>本机模型未就绪；不会自动转用远端。{nameFor(local.reason_code)}</p>}
+      {mode==="configured_remote"&&remote&&!remote.ready&&<p className={hint}>{nameFor(remote.reason_code)}</p>}
       <button type="button" className={primary} disabled={!mayRun} onClick={()=>void begin()}>开始规划推演</button>
     </section>
     {job&&<section className={section} aria-label="执行轨迹">
@@ -237,7 +255,7 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
     </section>
     {result&&<section className={section}>
       <h3 className="font-semibold">方案对比 · 修订 {result.revision}</h3>
-      <p className={hint}>{modeLabel(result.trace?.mode)}{result.trace?.model?" · "+result.trace.model:""}；现状数据未改。</p>
+      <p className={hint}>{modeLabel(result.trace?.mode)}{result.trace?.model?" · "+result.trace.model:""}；现状数据未改。{result.trace?.usage_totals?.total_tokens!=null ? " 本次用量 "+result.trace.usage_totals.total_tokens+" tokens（缓存命中 "+(result.trace.usage_totals.cache_read_tokens ?? 0)+"）。" : ""}</p>
       {result.stale&&<p role="status">输入已更新，这份历史版本只读，不使用它的新旧指标直接比较。</p>}
       {!!result.trace?.events?.length&&<details className={card}><summary>查看已保存的执行轨迹</summary>
         <ol>{result.trace.events.map((ev,i)=><li key={i}>{toolLabels[ev.tool]??ev.tool} {ev.variant} ·

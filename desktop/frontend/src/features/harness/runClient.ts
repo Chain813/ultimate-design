@@ -1,7 +1,7 @@
 import { apiGet, apiPost, buildApiUrl, ensureRuntimeInitialized, getSessionToken } from "../../services/apiClient";
 import { base, type Receipt, type Run, type Summary } from "./contract";
 
-export type Discovery={configured_model_available?:boolean; requires_remote_consent?:boolean};
+export type Discovery={configured_model_available?:boolean; configured_model_kind?:string|null; configured_model_name?:string|null; requires_remote_consent?:boolean};
 export type FileType="gpkg"|"geojson"|"png";
 export type Evidence=Receipt & {facts?:unknown; approved_facts?:unknown; evidence?:unknown};
 export const runUrl=(ref:string)=>base+"/runs/"+encodeURIComponent(ref);

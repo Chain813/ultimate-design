@@ -2,7 +2,9 @@ export function metricDisplay(value:number|null|undefined,unit=""){
   return value==null||!Number.isFinite(value) ? "未知" : Number(value.toFixed(2)).toLocaleString("zh-CN")+unit;
 }
 export function modeLabel(mode:string|undefined){
-  return mode==="configured_local" ? "本机模型" : mode==="local_rules" ? "本地规则（不是 AI）"
+  return mode==="configured_local" ? "本机模型"
+    : mode==="configured_remote" ? "DeepSeek 云端模型"
+    : mode==="local_rules" ? "本地规则（不是 AI）"
     : mode==="scripted" ? "脚本回放（不是实际模型）" : "执行来源未记录";
 }
 export function decisionAllowed(result:{stale?:boolean,adopted_variant?:string|null,comparability?:{comparable?:boolean}}|undefined, confirmed:boolean){
@@ -44,7 +46,19 @@ export function pointEdit(feature_ref:string,xy:[number,number]){
   LOCAL_MODEL_NOT_CONFIGURED:"请先在「模型与生图设置」配置本机 Ollama 模型。",
   LOCAL_PROVIDER_UNAVAILABLE:"本机 Ollama 服务未响应；未转用远端模型。",
   LOCAL_MODEL_MISSING:"在本机 Ollama 未找到所选模型。",
-  PROVIDER_UNAVAILABLE:"模型未返回结果，本次未生成方案；请核对本机服务。",
+  REMOTE_MODEL_NOT_CONFIGURED:"请先登录 UrbanDraw（deepseek-flash）或在设置/.env 配置 DEEPSEEK_API_KEY。",
+  RELAY_LOGIN_REQUIRED:"UrbanDraw 账号未登录或会话已过期，请先重新登录。",
+  RELAY_BALANCE_LOW:"UrbanDraw 账户余额不足，本次未生成方案。",
+  RELAY_UNAVAILABLE:"UrbanDraw 中转服务暂不可用，本次未生成方案。",
+  REMOTE_MODEL_CONFIRMATION_REQUIRED:"请先勾选确认允许发送脱敏摘要至 DeepSeek API。",
+  OUTBOUND_CONSENT_REQUIRED:"需由用户显式授权后才可调用远端模型。",
+  DEEPSEEK_AUTH_ERROR:"DeepSeek API 密钥无效或无权限，请检查配置。",
+  DEEPSEEK_BALANCE_LOW:"DeepSeek 账户余额不足，本次未生成方案。",
+  DEEPSEEK_RATE_LIMITED:"DeepSeek 请求受限，请稍后重试。",
+  DEEPSEEK_UNAVAILABLE:"DeepSeek 服务暂不可用，本次未生成方案。",
+  REMOTE_PROVIDER_ERROR:"远端模型未返回符合协议的工具 JSON，本次未生成方案。",
+  REMOTE_PROFILE_CHANGED:"远端模型配置在运行中发生变化，已中止本次任务。",
+  PROVIDER_UNAVAILABLE:"模型未返回结果，本次未生成方案；请核对模型服务。",
   OUTSIDE_SCOPE:"修改超出研究边界。",
   OUTSIDE_CORRIDOR:"步道不在获准通道内。",
   OUTSIDE_PARCEL:"修改超出可用地块。",

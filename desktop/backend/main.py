@@ -7,6 +7,7 @@ and the optional Electron parent-process watchdog thread.
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 import ctypes
 import logging
@@ -168,7 +169,7 @@ def create_app() -> FastAPI:
         route = request.url.path
         if route.startswith("/api/v1/") and not route.startswith("/api/v1/system/") and route != "/api/v1/assets/ingest/restore-default":
             if _spatial_warmup_started and not _spatial_warmup_done.is_set():
-                _spatial_warmup_done.wait(timeout=15.0)
+                await asyncio.to_thread(_spatial_warmup_done.wait, 15.0)
             with bind_project(get_active_project_id()):
                 return await call_next(request)
         return await call_next(request)

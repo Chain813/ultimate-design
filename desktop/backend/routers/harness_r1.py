@@ -40,8 +40,10 @@ class SurveyRequest(StrictBody):
 
 class Start(SurveyRequest):
     goal: str = Field(min_length=1, max_length=600)
-    mode: Literal["local_rules", "configured_local"]
+    mode: Literal["local_rules", "configured_local", "configured_remote"]
     local_model_confirmed: StrictBool = False
+    remote_model_confirmed: StrictBool = False
+    public_data_confirmed: StrictBool = False
 
 
 class Mutation(StrictBody):
@@ -279,9 +281,10 @@ def _is_ok(response):
 
 @router.get("/capabilities")
 def capabilities():
-    from desktop.backend.harness_r1.runner import LocalOllamaProvider
+    from desktop.backend.harness_r1.runner import DeepSeekR1Provider, LocalOllamaProvider
     return {"rule_set_id": RULE_SET, "max_survey_bytes": LIMIT_BYTES,
-            "local_model": LocalOllamaProvider.readiness(), "remote_model": False}
+            "local_model": LocalOllamaProvider.readiness(),
+            "remote_model": DeepSeekR1Provider.readiness()}
 
 
 @router.post("/survey")
@@ -314,7 +317,9 @@ def _job(run_id, project_id):
 
 def _run(job, body, scope, stamp, folder):
     from desktop.backend.harness_r1 import gis_tools as gis
-    from desktop.backend.harness_r1.runner import DeterministicProvider, LocalOllamaProvider, run_task
+    from desktop.backend.harness_r1.runner import (
+        DeepSeekR1Provider, DeterministicProvider, Limits, LocalOllamaProvider, run_task,
+    )
     staged = {}
 
     def current_stamp():
@@ -343,8 +348,18 @@ def _run(job, body, scope, stamp, folder):
                 "candidate_ref": args["candidate_ref"], "variant": key, "feature_count": len(features["features"])}
 
     try:
-        provider = (DeterministicProvider() if body.mode == "local_rules"
-                    else LocalOllamaProvider.from_settings(local_opt_in=body.local_model_confirmed))
+        if body.mode == "local_rules":
+            provider = DeterministicProvider()
+            limits = Limits()
+        elif body.mode == "configured_remote":
+            provider = DeepSeekR1Provider.from_settings(
+                opt_in=body.remote_model_confirmed,
+                public_data=body.public_data_confirmed,
+            )
+            limits = Limits(max_steps=20, max_requests=12, max_items=4096, max_repairs=2, timeout_seconds=180)
+        else:
+            provider = LocalOllamaProvider.from_settings(local_opt_in=body.local_model_confirmed)
+            limits = Limits()
         services = {
             "inventory": lambda _: gis.inventory(scope),
             "evidence_page": lambda a: gis.evidence_page(scope, **a),
@@ -353,7 +368,7 @@ def _run(job, body, scope, stamp, folder):
             "compare": lambda _: gis.compare(scope, staged),
         }
         report = run_task(snapshot=stamp, provider=provider, services=services, current_snapshot=current_stamp,
-                          cancelled=job.cancel.is_set, goal=body.goal, on_event=event)
+                          cancelled=job.cancel.is_set, goal=body.goal, limits=limits, on_event=event)
         if _is_ok(report):
             # Commit a pair only after final authoritative validation and stale check.
             with _project(body.project_id) as (engine, _):
@@ -367,10 +382,15 @@ def _run(job, body, scope, stamp, folder):
                 elif job.cancel.is_set():
                     report = report | {"status": "cancelled", "reason_code": "RUN_CANCELLED"}
                 else:
+                    trace_doc = {"mode": report.get("mode"), "model": report.get("model"),
+                                 "events": report.get("events", []), "goal": body.goal}
+                    if report.get("usage_totals"):
+                        trace_doc["usage_totals"] = report["usage_totals"]
+                    if report.get("provider_usage"):
+                        trace_doc["provider_usage"] = report["provider_usage"]
                     record = _store(folder, body.project_id).save_pair(
                         run_id=job.id, stamp=stamp, scope=scope, variants=variants, comparability=comparison,
-                        trace={"mode": report.get("mode"), "model": report.get("model"),
-                               "events": report.get("events", []), "goal": body.goal},
+                        trace=trace_doc,
                         request_id=job.id)
                     report = report | {"scenario": _public(record)}
         with _lock:
@@ -389,6 +409,8 @@ def _run(job, body, scope, stamp, folder):
 def start(body: Start):
     if body.mode == "configured_local" and not body.local_model_confirmed:
         raise _bad("LOCAL_MODEL_CONFIRMATION_REQUIRED")
+    if body.mode == "configured_remote" and not (body.remote_model_confirmed and body.public_data_confirmed):
+        raise _bad("REMOTE_MODEL_CONFIRMATION_REQUIRED")
     scope, stamp, _, folder = _prepare(body)
     job = _Job(body)
     with _lock:
