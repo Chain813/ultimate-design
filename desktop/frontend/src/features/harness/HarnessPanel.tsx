@@ -19,9 +19,12 @@ import { DraftBuilderPane } from "./DraftBuilderPane";
 import { LightEditorPane } from "./LightEditorPane";
 import { SpatialToolboxPane } from "./SpatialToolboxPane";
 import { ProposalTreePane } from "./ProposalTreePane";
+import { DiagnosisPane } from "./DiagnosisPane";
+import { RulesCheckPane } from "./RulesCheckPane";
+import { EvidenceLoopPane, type MaterialJumpRequest } from "./EvidenceLoopPane";
 import { registerProposalTreeNode } from "./sp1Client";
 
-export type WorkstationSection = "r0" | "r1" | "draft" | "editor" | "toolbox" | "tree";
+export type WorkstationSection = "r0" | "r1" | "draft" | "editor" | "toolbox" | "diag" | "rules" | "evidence" | "tree";
 
 const WORKSTATION_TABS: Array<[WorkstationSection, string]> = [
   ["r0", "拆改留/街段"],
@@ -29,6 +32,9 @@ const WORKSTATION_TABS: Array<[WorkstationSection, string]> = [
   ["draft", "进场草案"],
   ["editor", "轻编辑"],
   ["toolbox", "工具箱"],
+  ["diag", "定量诊断"],
+  ["rules", "规范校核"],
+  ["evidence", "证据闭环"],
   ["tree", "方案树"],
 ];
 
@@ -60,6 +66,8 @@ export function HarnessPanel({project,map,padding,onOverlay,close,briefScope,bri
   const [compiledSiteData,setCompiledSiteData]=useState<{label:string;data:object}|null>(null);
   const [compiledSurvey,setCompiledSurvey]=useState<{name:string;data:object}|null>(null);
   const [treeRefresh,setTreeRefresh]=useState(0);
+  const [backfillTargetRef,setBackfillTargetRef]=useState("");
+  const [materialJump,setMaterialJump]=useState<MaterialJumpRequest|null>(null);
   const [fold,setFold]=useState(false);
   const [skills,setSkills]=useState<Discovery>();
   const [saved,setSaved]=useState<Summary[]>([]);
@@ -189,6 +197,9 @@ export function HarnessPanel({project,map,padding,onOverlay,close,briefScope,bri
     sectionTab === "draft" ? "进场草案核验" :
     sectionTab === "editor" ? "站内轻编辑与锚点" :
     sectionTab === "toolbox" ? "人工空间工具箱" :
+    sectionTab === "diag" ? "S2 定量现状诊断" :
+    sectionTab === "rules" ? "规划规范与规则校核" :
+    sectionTab === "evidence" ? "现场证据与补调研闭环" :
     sectionTab === "tree" ? "方案版本树" :
     (run ? skillTitles[run.skill_id] : "方案推演");
   const panelWidth = fold ? 210 : sectionTab === "r0" ? 336 : 428;
@@ -298,6 +309,30 @@ export function HarnessPanel({project,map,padding,onOverlay,close,briefScope,bri
           <LightEditorPane project={project} map={map} onOverlay={onOverlay} />
         ) : sectionTab==="toolbox" ? (
           <SpatialToolboxPane project={project} onOverlay={onOverlay} />
+        ) : sectionTab==="diag" ? (
+          <DiagnosisPane
+            project={project}
+            onOverlay={onOverlay}
+            onJumpToBackfill={(item)=>{
+              setBackfillTargetRef(item.feature_ref);
+              setSectionTab("evidence");
+            }}
+          />
+        ) : sectionTab==="rules" ? (
+          <RulesCheckPane
+            project={project}
+            onJumpToMaterial={(req)=>{
+              setMaterialJump(req);
+              setSectionTab("evidence");
+            }}
+          />
+        ) : sectionTab==="evidence" ? (
+          <EvidenceLoopPane
+            project={project}
+            initialTargetRef={backfillTargetRef}
+            initialMaterialJump={materialJump}
+            onTreeInvalidated={()=>setTreeRefresh((k)=>k+1)}
+          />
         ) : sectionTab==="tree" ? (
           <ProposalTreePane project={project} refreshSignal={treeRefresh} />
         ) : !run ? <TaskBrief project={project} draft={briefDraft} scope={briefScope} clearError={()=>setBriefError("")}

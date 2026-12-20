@@ -156,7 +156,15 @@ export function ProposalTreePane({ project, refreshSignal = 0 }: Props) {
                     {node.stale ? " · 已过期" : ""}
                   </p>
                 </div>
-                <span className="shrink-0 rounded-full bg-slate-200/80 px-1.5 py-0.5 text-[10px]">{node.status}</span>
+                <span
+                  className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] ${
+                    node.status === "stale_needs_recompute" || node.stale
+                      ? "bg-amber-100 text-amber-900 font-medium"
+                      : "bg-slate-200/80"
+                  }`}
+                >
+                  {node.status === "stale_needs_recompute" ? "证据已更新·需重算" : node.status}
+                </span>
               </div>
               <div className={row}>
                 <button

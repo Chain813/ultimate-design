@@ -623,7 +623,7 @@ class ProposalTreeStore:
 
     @staticmethod
     def _row_to_dict(r, *, current_boundary_revision: str | None = None, current_project_version: int | None = None) -> dict[str, Any]:
-        stale = False
+        stale = r[10] == "stale_needs_recompute"
         if current_boundary_revision is not None and r[7] != current_boundary_revision:
             stale = True
         if current_project_version is not None and r[8] is not None and int(r[8]) != int(current_project_version):

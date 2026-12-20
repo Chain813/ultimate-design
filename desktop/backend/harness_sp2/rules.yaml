@@ -1,0 +1,135 @@
+ruleset_rev: sp2-rules.v1
+disclaimer: "程序校核提示，不构成法定合规审查或工程审批结论。"
+rules:
+  - rule_id: R_PLAN_FAR
+    title: "地块容积率上限校核"
+    category: "regulatory_control"
+    source_doc: "项目控制性详细规划图则与规划条件"
+    clause: "地块开发强度（FAR）不得超过项目录入控规容积率上限"
+    skills: ["renewal_variants", "massing_study", "neighborhood_15min"]
+    machine_checkable: true
+    metric_key: "far"
+    condition_key: "max_far"
+    operator: "lte"
+    unit: ""
+    rag_query: "控制性详细规划 容积率 开发强度 上限"
+    missing_hint: "需在控规条件中录入 max_far 并提供已核实计容建筑面积与用地面积。"
+
+  - rule_id: R_PLAN_DENSITY
+    title: "建筑密度上限校核"
+    category: "regulatory_control"
+    source_doc: "项目控制性详细规划图则与规划条件"
+    clause: "地块建筑基底覆盖率不得超过控规建筑密度上限"
+    skills: ["renewal_variants", "massing_study"]
+    machine_checkable: true
+    metric_key: "building_density_pct"
+    condition_key: "max_density_pct"
+    operator: "lte"
+    unit: "%"
+    rag_query: "建筑密度 基底覆盖率 控制性详细规划"
+    missing_hint: "需录入控规建筑密度上限 max_density_pct 与实测建筑基底占比。"
+
+  - rule_id: R_PLAN_HEIGHT
+    title: "建筑限高上限校核"
+    category: "regulatory_control"
+    source_doc: "项目控制性详细规划图则 / 历史街区高度管控要求"
+    clause: "规划或拟建建筑高度不得突破控规及风貌协调区限高"
+    skills: ["renewal_variants", "massing_study"]
+    machine_checkable: true
+    metric_key: "height_m"
+    condition_key: "max_height_m"
+    operator: "lte"
+    unit: "m"
+    rag_query: "建筑限高 高度控制 历史文化街区 风貌协调区"
+    missing_hint: "需录入控规限高 max_height_m 并提供核实建筑高度。"
+
+  - rule_id: R_PLAN_GREEN
+    title: "绿地率下限校核"
+    category: "regulatory_control"
+    source_doc: "《城市居住区规划设计标准》GB 50180-2018 / 项目规划条件"
+    clause: "项目绿地率应达到控规或居住区绿地率最低标准"
+    skills: ["renewal_variants", "massing_study", "neighborhood_15min"]
+    machine_checkable: true
+    metric_key: "green_ratio_pct"
+    condition_key: "min_green_ratio_pct"
+    operator: "gte"
+    unit: "%"
+    rag_query: "绿地率 居住区规划设计标准 GB 50180 口袋公园"
+    missing_hint: "需录入绿地率下限 min_green_ratio_pct 及规划绿地面积（绿视率不可替代绿地率）。"
+
+  - rule_id: R_PLAN_SETBACK
+    title: "建筑退线最小距离校核"
+    category: "regulatory_control"
+    source_doc: "项目控制性详细规划图则 / 城市道路退界要求"
+    clause: "新建或改建体块退红线距离不得小于规定最小退线值"
+    skills: ["renewal_variants", "massing_study"]
+    machine_checkable: true
+    metric_key: "setback_m"
+    condition_key: "min_setback_m"
+    operator: "gte"
+    unit: "m"
+    rag_query: "建筑退线 道路红线退界 控规"
+    missing_hint: "需录入最小退线要求 min_setback_m 与实测/方案最小退线值。"
+
+  - rule_id: R_RENEWAL_DEMO_20
+    title: "城市更新拆除讨论假设占比（≤20%）提示"
+    category: "urban_renewal_redline"
+    source_doc: "建科〔2021〕63 号与国务院《城市更新“十五五”规划》（国发〔2026〕12 号）"
+    clause: "城市更新单元内拆除建筑面积原则上不超过现状总建筑面积的 20%（仅作假设讨论提示，不扣减现状）"
+    skills: ["renewal_variants", "massing_study"]
+    machine_checkable: true
+    metric_key: "discussion_removal_ratio_pct"
+    default_threshold: 20.0
+    operator: "lte"
+    unit: "%"
+    rag_query: "城市更新 拆除面积 20% 留改拆 有机更新 防止大拆大建"
+    missing_hint: "需具备全片区经核实的建筑面积总分母后方可核算拆除讨论假设占比。"
+
+  - rule_id: R_HERITAGE_LOCK
+    title: "历史文化街区与保护建筑锁定冲突校核"
+    category: "heritage_protection"
+    source_doc: "中办、国办《关于持续推进城市更新行动的意见》（2025 年 5 月）"
+    clause: "严禁借危房改造名义违规拆改历史文化街区、传统村落、文物和历史建筑；受保护对象默认锁定"
+    skills: ["renewal_variants", "street_diagnosis", "massing_study"]
+    machine_checkable: true
+    metric_key: "protected_conflict_count"
+    default_threshold: 0.0
+    operator: "lte"
+    unit: "处"
+    rag_query: "历史文化街区 历史建筑 文物保护 城市更新 锁定"
+    missing_hint: "需完成红线内建筑保护名录核实，未核实建筑不得视为可拆可改。"
+
+  - rule_id: R_WALK_15MIN
+    title: "15 分钟社区生活圈步行可达覆盖评估"
+    category: "living_circle"
+    source_doc: "自然资源部《国土空间规划城市体检评估规程》（2025 版）与《社区生活圈规划技术指南》TD/T 1062-2021"
+    clause: "结合已核实步行路网与基本公共服务设施评估 15 分钟步行可达覆盖比例"
+    skills: ["neighborhood_15min", "street_diagnosis"]
+    machine_checkable: true
+    metric_key: "walk15_coverage_pct"
+    condition_key: "target_walk15_coverage_pct"
+    default_threshold: 80.0
+    operator: "gte"
+    unit: "%"
+    rag_query: "15分钟社区生活圈 步行可达性 社区生活圈规划技术指南 TD/T 1062"
+    missing_hint: "需基于已核实步行路网与需求样点完成 15 分钟覆盖率核算，缺人口或容量时不作达标定论。"
+
+  - rule_id: R_UD_GUIDELINE_TDT1065
+    title: "城市设计导则要素完整性核对"
+    category: "urban_design_guideline"
+    source_doc: "《国土空间规划城市设计指南》TD/T 1065-2021"
+    clause: "重点片区城市设计应明确公共空间系统、慢行连续性、街道界面与建筑风貌引导要求"
+    skills: ["renewal_variants", "street_diagnosis", "neighborhood_15min", "massing_study"]
+    machine_checkable: false
+    rag_query: "国土空间规划城市设计指南 TD/T 1065 公共空间 街道界面 风貌"
+    missing_hint: "属人工会审指引条款，结合现场踏勘与专题图纸核对。"
+
+  - rule_id: R_SUNLIGHT_FIRE_STRUCT
+    title: "日照、消防与结构安全专项规范提示"
+    category: "specialized_engineering"
+    source_doc: "建筑日照、消防设计及结构安全强制性工程规范"
+    clause: "涉及日照时数、消防车道转弯半径及危房结构鉴定的强制指标须由专门验证算法或注册专业审查确认"
+    skills: ["renewal_variants", "massing_study"]
+    machine_checkable: false
+    rag_query: "日照 消防车道 结构安全 强制性规范"
+    missing_hint: "当前版本不替代专业日照/消防/结构计算，固定标为待专业复核（insufficient_data）。"
