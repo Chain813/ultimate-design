@@ -24,7 +24,10 @@ type Job={run_id:string;status:string;reason_code?:string;events?:Trace[];scenar
 type Inventory={status:string;reason_code?:string;gaps?:string[];counts?:Record<string,number>;eligible_candidates?:number};
 type SurveyCheck={inventory:Inventory;project_context_counts:Record<string,number>};
 type Props={project:{project:string;version?:number;boundaryRevision?:string};map:MapLibre;
-  onOverlay:(value:HarnessOverlay|null)=>void;close:()=>void};
+  onOverlay:(value:HarnessOverlay|null)=>void;close:()=>void;
+  embedded?:boolean;
+  compiledSurvey?:{name:string;data:object}|null;
+  onRegisterTree?:(node:{runRef:string;title:string;snapshotDigest:string;origin:"human"|"ai"|"ai_edited";metrics:Record<string,unknown>;payload:Record<string,unknown>})=>void};
 const toolLabels:Record<string,string>={inventory:"盘点调查数据",evidence_page:"分批读取对象",stage_candidate:"写入方案图层",
   evaluate:"校验并重算",compare:"对比 A / B"};
 const reasons:Record<string,string>={CONFIRMED_BOUNDARY_REQUIRED:"请先在数据与底图中保存研究边界。",
@@ -57,9 +60,9 @@ async function localSave(blob:Blob,file:string){
   link.href=url;link.download=file;document.body.appendChild(link);
   try{link.click();}finally{link.remove();window.setTimeout(()=>URL.revokeObjectURL(url),30000);}
 }
-export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
+export function NeighborhoodPanel({project,map,onOverlay,close,embedded=false,compiledSurvey,onRegisterTree}:Props) {
   const [check,setCheck]=useState<SurveyCheck>();
-  const [survey,setSurvey]=useState<{name:string;data:object}>();
+  const [survey,setSurvey]=useState<{name:string;data:object}|undefined>(compiledSurvey ?? undefined);
   const [surveyConfirmed,setSurveyConfirmed]=useState(false);
   const [goal,setGoal]=useState("优先补齐生活服务盲区，尽量少占用新增建设用地。");
   const [mode,setMode]=useState<Mode>("local_rules");
@@ -83,6 +86,11 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
   const query={project_id:project.project};
   const current=result?.variants?.[variant]?.features;
   const feature=current?.features.find(f=>featureKey(f)===picked);
+  useEffect(()=>{
+    if(!compiledSurvey) return;
+    setSurvey(compiledSurvey);setSurveyConfirmed(false);setCheck(undefined);
+    setNotice("已载入来自「进场草案」的已核验生活圈调查包，请勾选确认后开始推演。");
+  },[compiledSurvey]);
   useEffect(()=>{setAdvanced(undefined);},[picked,variant,result?.revision]);
   const comparison=result?.comparability;
   const canEdit=!!result && !result.stale && !result.adopted_variant && !busy && !running;
@@ -196,13 +204,12 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
   const mayRun=ready && !busy && !running && !moving && !pendingEdit && !!survey && surveyConfirmed && !!goal.trim()
     && (mode!=="configured_local" || !!local?.ready)
     && (mode!=="configured_remote" || (!!remote?.ready && remoteConsent));
-  return <aside id="ud-harness" aria-label="15 分钟生活圈推演"
-    className="ud-glass-panel pointer-events-auto absolute right-2 top-16 bottom-14 z-40 w-[min(440px,calc(100%-16px))] overflow-y-auto rounded-2xl p-3 text-xs text-slate-900 space-y-3">
-    <header className="flex items-start justify-between gap-2">
+  const bodyContent=<>
+    {!embedded&&<header className="flex items-start justify-between gap-2">
       <div><h2 className="text-sm font-semibold">15 分钟生活圈推演</h2>
         <p className={hint}>保留现状，比较存量利用与新增服务点。结果是规划情景，不等于现状通行承诺。</p></div>
       <button type="button" className={button} aria-label={moving||pendingEdit?"放弃修改并关闭":"关闭生活圈推演"} title={moving||pendingEdit?"放弃未保存的修改并关闭":undefined} onClick={close}><X size={14}/></button>
-    </header>
+    </header>}
     {!ready&&<p role="status">请先在「数据与底图」保存研究边界，再开始推演。</p>}
     {error&&<p role="alert" className="rounded-lg bg-red-100 p-2 text-red-900">{error}</p>}
     {notice&&<p role="status" className="rounded-lg bg-blue-100 p-2 text-blue-900">{notice}</p>}
@@ -307,6 +314,18 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
         <button type="button" className={button} disabled={!canEdit||!result.undo_revision||pendingEdit||moving} onClick={()=>void mutate("undo")}>撤销上次方案修改</button>
         <button type="button" className={button} disabled={!!busy||pendingEdit||moving} onClick={()=>void download("gpkg")}>导出 GeoPackage</button>
         <button type="button" className={button} disabled={!!busy||pendingEdit||moving} onClick={()=>void download("geojson")}>导出 GeoJSON</button>
+        {onRegisterTree&&<button type="button" className={button} disabled={!!busy||pendingEdit||moving} onClick={()=>{
+          const m=comparison?.alternatives?.[variant]??result.variants?.[variant]?.receipt?.metrics;
+          onRegisterTree({
+            runRef:result.run_id,
+            title:`15分钟生活圈_${variant}案_r${result.revision}`,
+            snapshotDigest:`r1_${project.boundaryRevision ?? "nobound"}_${project.version ?? 0}`,
+            origin:result.trace?.mode==="configured_remote"||result.trace?.mode==="configured_local" ? (result.revision>1 ? "ai_edited" : "ai") : "human",
+            metrics:(m ?? {}) as Record<string,unknown>,
+            payload:{variant,revision:result.revision,adopted_variant:result.adopted_variant ?? null},
+          });
+          setNotice("已登记当前生活圈版本至方案树。");
+        }}>登记至方案树</button>}
       </div>
       {!result.stale&&!result.adopted_variant&&comparison?.comparable&&<div className={card}>
         <label className={row}><input type="checkbox" checked={adoptChecked} disabled={pendingEdit||moving} onChange={e=>setAdoptChecked(e.currentTarget.checked)}/>
@@ -315,5 +334,10 @@ export function NeighborhoodPanel({project,map,onOverlay,close}:Props) {
       </div>}
       {result.adopted_variant&&<p role="status">已记录采用 {result.adopted_variant} 案。</p>}
     </section>}
+  </>;
+  if(embedded) return <div className="space-y-3">{bodyContent}</div>;
+  return <aside id="ud-harness" aria-label="15 分钟生活圈推演"
+    className="ud-glass-panel pointer-events-auto absolute right-2 top-16 bottom-14 z-40 w-[min(440px,calc(100%-16px))] overflow-y-auto rounded-2xl p-3 text-xs text-slate-900 space-y-3">
+    {bodyContent}
   </aside>;
 }

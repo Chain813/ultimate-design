@@ -9,18 +9,20 @@ import { Options, button, card, hint, input, primary, section } from "./HarnessC
 export type BriefDraft={scope:string; skill:Skill; goals:Record<Skill,string>; file?:File; mode:Mode};
 export type BriefRef={current:BriefDraft|null};
 
-export function TaskBrief({project,available,remote,modelName,history,submit,reopen,draft,scope,clearError}:{
-  draft:BriefRef; scope:string; clearError:()=>void;
+export function TaskBrief({project,available,remote,modelName,history,submit,reopen,draft,scope,clearError,compiledSiteData,onClearCompiledSiteData}:{
+  draft?:BriefRef; scope?:string; clearError:()=>void;
   project:Project; available:boolean; remote:boolean; modelName?:string; history:Summary[];
   submit:(payload:()=>Promise<ReturnType<typeof makeStart>>)=>void;
   reopen:(id:string)=>void;
+  compiledSiteData?:{label:string; data:object}|null;
+  onClearCompiledSiteData?:()=>void;
 }) {
-  const [restored]=useState(()=>draft.current?.scope===scope ? draft.current : null);
+  const [restored]=useState(()=>draft?.current?.scope===scope ? draft?.current ?? null : null);
   const [mode,setMode]=useState<Mode>(restored?.mode==="fixture" ? "fixture" : "manual");
   const [skill,setSkill]=useState<Skill>(restored?.skill ?? "renewal_variants");
   const [goals,setGoals]=useState(restored?.goals ?? briefGoals);
   const [file,setFile]=useState<File | undefined>(restored?.file);
-  useLayoutEffect(()=>{draft.current={scope,skill,goals,file,mode};},[draft,scope,skill,goals,file,mode]);
+  useLayoutEffect(()=>{if(draft && scope) draft.current={scope,skill,goals,file,mode};},[draft,scope,skill,goals,file,mode]);
   const [verified,setVerified]=useState(false);
   const [consent,setConsent]=useState(false);
   const [intent,setIntent]=useState("improve_walkability");
@@ -34,10 +36,16 @@ export function TaskBrief({project,available,remote,modelName,history,submit,reo
       ...makeStart(project,skill,mode,goals[skill]),
       ...(relay ? {public_data_confirmed:true,allow_remote_summary:true,brief_intent:intent} : {}),
     };
-    if (!file || !attachable) return body;
-    if (file.size>512*1024 || !verified) throw Error("仅接受 512 KiB 内、已人工核实的现场资料。");
-    const text=new TextDecoder("utf-8",{fatal:true}).decode(await file.arrayBuffer());
-    return {...body,site_data:siteAttachment(text)};
+    if (!attachable) return body;
+    if (file) {
+      if (file.size>512*1024 || !verified) throw Error("仅接受 512 KiB 内、已人工核实的现场资料。");
+      const text=new TextDecoder("utf-8",{fatal:true}).decode(await file.arrayBuffer());
+      return {...body,site_data:siteAttachment(text)};
+    }
+    if (compiledSiteData) {
+      return {...body,site_data:compiledSiteData.data};
+    }
+    return body;
   };
 
   return <>
@@ -78,6 +86,10 @@ export function TaskBrief({project,available,remote,modelName,history,submit,reo
     {attachable && <details className={section} open={file ? true : undefined}>
       <summary className="cursor-pointer font-medium">已有现场调查？附加核验资料（选填）</summary>
       <p className={hint}>选择 UTF-8 JSON（≤512 KiB），须含来源、核实声明和对象集。只核验建筑时，可先不附资料，进入任务选择建筑并下载模板，填写后再新建任务。涉及通行时，另附出入口、步行网络和起终点时段。</p>
+      {compiledSiteData && !file && <p className="rounded-lg bg-emerald-50 p-1.5 text-[11px] text-emerald-900">
+        已载入进场草案：{compiledSiteData.label} {onClearCompiledSiteData && <button type="button" className={button}
+          onClick={onClearCompiledSiteData}>清除</button>}
+      </p>}
       <input type="file" key={file ? "selected" : "empty"} className={file ? "hidden" : "block w-full py-2"} hidden={!!file} aria-label="现场资料" accept=".json,application/json"
         onChange={e=>{clearError();setFile(e.currentTarget.files?.[0]);setVerified(false);setConsent(false);}}/>
       {file && <p className={hint}>已选：{file.name} <button type="button" className={button}

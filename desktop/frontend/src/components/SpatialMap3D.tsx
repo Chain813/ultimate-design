@@ -34,7 +34,6 @@ import { ProjectLayerPanel } from "./projectLayers/ProjectLayerPanel";
 import { classify, noData, valueFor } from "../features/analysis/analysisScene";
 import { AnalysisMap } from "../features/analysis/AnalysisMap";
 import { HarnessPanel } from "../features/harness/HarnessPanel";
-import { NeighborhoodPanel } from "../features/harness/NeighborhoodPanel";
 import type { BriefDraft } from "../features/harness/TaskBrief";
 import { type HarnessOverlay } from "../features/harness/overlay";
 import { attachNativeHarnessOverlay } from "../features/harness/nativeOverlay";
@@ -2724,17 +2723,13 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         </div>
       )}
 
-      {harnessOpen && harnessKind==="neighborhood" && mapRef.current && (
-        <NeighborhoodPanel key={harnessKey} map={mapRef.current}
-          project={{project:activeProjectId,version:projectViewport?.project_version,
-            boundaryRevision:projectViewport?.fit_source==="boundary" ? projectViewport.fit_revision ?? undefined : undefined}}
-          onOverlay={setHarnessOverlay} close={()=>{openHarness("");neighborhoodButton.current?.focus();}}/>
-      )}
-      {harnessOpen && harnessKind==="renewal" && mapRef.current && (
-        <HarnessPanel key={harnessKey} briefScope={briefScope} briefDraft={briefDraft} map={mapRef.current} padding={viewportPadding}
+      {harnessOpen && mapRef.current && (
+        <HarnessPanel key={harnessKey} briefScope={briefScope} briefDraft={briefDraft}
+          initialSection={harnessKind==="neighborhood" ? "r1" : "r0"}
+          map={mapRef.current} padding={viewportPadding}
           project={{project:activeProjectId,version:projectViewport?.project_version,
             boundaryRevision:projectViewport?.fit_source==="boundary" ? projectViewport.fit_revision : undefined}}
-          onOverlay={setHarnessOverlay} close={()=>{openHarness("");harnessButton.current?.focus();}}/>
+          onOverlay={setHarnessOverlay} close={()=>{openHarness("");(harnessKind==="neighborhood"?neighborhoodButton:harnessButton).current?.focus();}}/>
       )}
       {analysisOpen && mapRef.current && projectViewport?.project_id === activeProjectId &&
         typeof projectViewport.project_version === "number" && (

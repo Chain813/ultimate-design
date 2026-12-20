@@ -14,11 +14,29 @@ import {
   button, hint, primary, reasons, row, section,
 } from "./HarnessControls";
 import { TaskBrief, type BriefRef } from "./TaskBrief";
+import { NeighborhoodPanel } from "./NeighborhoodPanel";
+import { DraftBuilderPane } from "./DraftBuilderPane";
+import { LightEditorPane } from "./LightEditorPane";
+import { SpatialToolboxPane } from "./SpatialToolboxPane";
+import { ProposalTreePane } from "./ProposalTreePane";
+import { registerProposalTreeNode } from "./sp1Client";
+
+export type WorkstationSection = "r0" | "r1" | "draft" | "editor" | "toolbox" | "tree";
+
+const WORKSTATION_TABS: Array<[WorkstationSection, string]> = [
+  ["r0", "拆改留/街段"],
+  ["r1", "生活圈"],
+  ["draft", "进场草案"],
+  ["editor", "轻编辑"],
+  ["toolbox", "工具箱"],
+  ["tree", "方案树"],
+];
 
 type Props={
   project:Project;
-  briefScope:string;
-  briefDraft:BriefRef;
+  briefScope?:string;
+  briefDraft?:BriefRef;
+  initialSection?:WorkstationSection;
   map:MapLibre;
   padding?:MapViewportPadding;
   onOverlay:(value:HarnessOverlay|null)=>void;
@@ -35,9 +53,13 @@ function EvidenceCard({item}:{item:Evidence}) {
   </div>;
 }
 
-export function HarnessPanel({project,map,padding,onOverlay,close,briefScope,briefDraft}:Props) {
+export function HarnessPanel({project,map,padding,onOverlay,close,briefScope,briefDraft,initialSection="r0"}:Props) {
   const panel=useRef<HTMLElement>(null);
   const scroll=useRef<HTMLDivElement>(null);
+  const [sectionTab,setSectionTab]=useState<WorkstationSection>(initialSection);
+  const [compiledSiteData,setCompiledSiteData]=useState<{label:string;data:object}|null>(null);
+  const [compiledSurvey,setCompiledSurvey]=useState<{name:string;data:object}|null>(null);
+  const [treeRefresh,setTreeRefresh]=useState(0);
   const [fold,setFold]=useState(false);
   const [skills,setSkills]=useState<Discovery>();
   const [saved,setSaved]=useState<Summary[]>([]);
@@ -67,22 +89,26 @@ export function HarnessPanel({project,map,padding,onOverlay,close,briefScope,bri
   // This component is keyed by project, version, boundary and map workspace.
   useLayoutEffect(()=>()=>{flight.current?.abort();flight.current=null;},[]);
   useEffect(()=>{
-    if (run) return;
+    setSectionTab(initialSection);
+  },[initialSection]);
+  useEffect(()=>{
+    if (run || sectionTab!=="r0") return;
     const ctrl=new AbortController();
     discover(ctrl.signal).then(r=>{if(!ctrl.signal.aborted) setSkills(r);})
       .catch(()=>{if(!ctrl.signal.aborted) setError("推演服务未就绪。请核对程序版本后重新打开。");});
     savedRuns(ctrl.signal).then(r=>{if(!ctrl.signal.aborted) setSaved(r.items || []);})
       .catch(()=>{if(!ctrl.signal.aborted) setError("暂时无法读取已另存任务。");});
     return ()=>ctrl.abort();
-  },[run]);
+  },[run,sectionTab]);
   const pick=useCallback((ref:string)=>{
     setFold(false);setPicked(ref);setEvidence(undefined);
     if (ref) scroll.current?.scrollTo({top:0});
   },[]);
   useLayoutEffect(()=>{
+    if (sectionTab!=="r0") return;
     onOverlay(run && !stale ? {data,selected:picked,pick} : null);
     return ()=>onOverlay(null);
-  },[onOverlay,run,stale,data,picked,pick]);
+  },[onOverlay,run,stale,data,picked,pick,sectionTab]);
   useLayoutEffect(()=>{
     if (!fixture) return;
     const before={center:map.getCenter(),zoom:map.getZoom(),pitch:map.getPitch(),bearing:map.getBearing()};
@@ -108,7 +134,7 @@ export function HarnessPanel({project,map,padding,onOverlay,close,briefScope,bri
   }
   const open=(next:Run)=>{
     next=requireMatch(project,next);
-    briefDraft.current=null;
+    if (briefDraft) briefDraft.current=null;
     setRun(next);setPicked("");setEvidence(undefined);setEdits(emptyHistory);setConfirmed(false);
     setView(initialView(next));
     scroll.current?.scrollTo({top:0});
@@ -158,26 +184,70 @@ export function HarnessPanel({project,map,padding,onOverlay,close,briefScope,bri
       setError(e instanceof Error ? e.message : "模板下载未完成。");
     }
   }
-  const title=run ? skillTitles[run.skill_id] : "方案推演";
+  const title =
+    sectionTab === "r1" ? "15 分钟生活圈" :
+    sectionTab === "draft" ? "进场草案核验" :
+    sectionTab === "editor" ? "站内轻编辑与锚点" :
+    sectionTab === "toolbox" ? "人工空间工具箱" :
+    sectionTab === "tree" ? "方案版本树" :
+    (run ? skillTitles[run.skill_id] : "方案推演");
+  const panelWidth = fold ? 210 : sectionTab === "r0" ? 336 : 428;
   const left=(padding?.left??0)+10, top=(padding?.top??50)+10;
   const right=(padding?.right??0)+10, bottom=(padding?.bottom??64)+10;
   const waiting=!!busy;
   const savedRef=run?.saved_artifact?.artifact_ref || result?.artifact_ref;
   const survey=current?.survey_items ?? [];
   const actions=current?.action_receipts ?? [];
+  const registerR0ToTree = () => {
+    if (!run || !savedRef) return;
+    execute("登记至方案树", async () => {
+      await registerProposalTreeNode({
+        project_id: project.project,
+        skill_id: run.skill_id,
+        run_ref: run.run_ref,
+        title: `${skillTitles[run.skill_id]} · ${run.run_ref.slice(-6)}`,
+        snapshot_digest: run.snapshot_ref,
+        boundary_revision: project.boundaryRevision ?? undefined,
+        project_version: run.project_version ?? project.version,
+        origin: run.mode === "configured_model" ? "ai" : "human",
+        status: "saved",
+        metrics: (result?.metrics ?? {}) as Record<string, unknown>,
+        payload: { artifact_ref: savedRef, actions: result?.action_receipts ?? [] },
+      });
+    }, () => {
+      setTreeRefresh((n) => n + 1);
+      setSectionTab("tree");
+    });
+  };
   return <aside ref={panel} id="ud-harness" aria-label="方案推演" aria-busy={waiting}
     className="pointer-events-auto absolute z-30 flex select-text flex-col overflow-hidden rounded-2xl border border-white/80 bg-white/95 text-xs leading-relaxed text-slate-900 shadow-xl backdrop-blur-xl [overflow-wrap:anywhere]"
-    style={{left,top,width:fold ? 210 : 336,maxWidth:"calc(100% - "+(left+right)+"px)",maxHeight:"calc(100% - "+(top+bottom)+"px)"}}
+    style={{left,top,width:panelWidth,maxWidth:"calc(100% - "+(left+right)+"px)",maxHeight:"calc(100% - "+(top+bottom)+"px)"}}
     onKeyDown={e=>{if(e.key==="Escape"){e.stopPropagation();setFold(true);}}}>
     <header className="flex shrink-0 items-center gap-1 px-3 py-2">
-      <div className="flex-1"><h2 className="text-sm font-semibold">{title}</h2>
-        <p className={fixture?"text-[11px] font-semibold text-amber-800":hint}>{run ? modeTitles[run.mode] : "在地图上比较方案与证据"}</p></div>
+      <div className="min-w-0 flex-1"><h2 className="text-sm font-semibold truncate">{title}</h2>
+        <p className={fixture?"text-[11px] font-semibold text-amber-800":hint}>{sectionTab==="r0" && run ? modeTitles[run.mode] : "城市设计工作站 · 现状只读"}</p></div>
       <button type="button" className={button} aria-label={fold?"展开推演":"收起推演"} aria-expanded={!fold}
         onClick={()=>setFold(!fold)}>{fold?<ChevronDown size={14}/>:<ChevronUp size={14}/>}</button>
       <button type="button" className={button} aria-label="关闭推演" onClick={close}><X size={14}/></button>
     </header>
     <div style={{display:fold?"none":"contents"}}>
-      {run && !stale && <div className="px-3 pb-2">
+      <nav aria-label="工作站模块" className="flex shrink-0 flex-wrap gap-1 border-b border-slate-300/40 px-3 pb-2">
+        {WORKSTATION_TABS.map(([tabId, tabLabel]) => (
+          <button
+            key={tabId}
+            type="button"
+            aria-pressed={sectionTab === tabId}
+            disabled={waiting}
+            className={`rounded-lg px-2 py-0.5 text-[11px] font-medium transition-colors ${
+              sectionTab === tabId ? "bg-blue-600 text-white" : "bg-slate-500/10 text-slate-700 hover:bg-slate-500/20"
+            }`}
+            onClick={() => { setError(""); setSectionTab(tabId); scroll.current?.scrollTo({top:0}); }}
+          >
+            {tabLabel}
+          </button>
+        ))}
+      </nav>
+      {sectionTab==="r0" && run && !stale && <div className="px-3 pb-2 pt-2">
         <Options<View> label="同视角对照" value={view} change={v=>{setView(v);setConfirmed(false);scroll.current?.scrollTo({top:0});}}
           items={diagnosis ? [["base","现状"],["diagnostic","问题街段",!run.preview]] :
             [["base","现状"],["A","A",!run.preview],["B","B",!run.preview?.variants?.some(v=>v.variant==="B")],["C","C",!run.composite]]}/>
@@ -187,10 +257,53 @@ export function HarnessPanel({project,map,padding,onOverlay,close,briefScope,bri
         <span className="flex-1">{error || briefError}</span><button type="button" aria-label="忽略提示" onClick={()=>{setError("");setBriefError("");}}><X size={14}/></button>
       </div>}
       <div ref={scroll} className="min-h-0 min-w-0 overflow-y-auto overscroll-contain">
-      <fieldset disabled={waiting} className="flex min-w-0 flex-col gap-3 px-3 pb-3">
-        {!run ? <TaskBrief project={project} draft={briefDraft} scope={briefScope} clearError={()=>setBriefError("")}
+      <fieldset disabled={waiting} className="flex min-w-0 flex-col gap-3 px-3 py-2.5">
+        {sectionTab==="r1" ? (
+          <NeighborhoodPanel
+            embedded
+            project={{project:project.project,version:project.version,boundaryRevision:project.boundaryRevision ?? undefined}}
+            map={map}
+            onOverlay={onOverlay}
+            close={close}
+            compiledSurvey={compiledSurvey}
+            onRegisterTree={(n)=>{
+              void registerProposalTreeNode({
+                project_id: project.project,
+                skill_id: "neighborhood_15min",
+                run_ref: n.runRef,
+                title: n.title,
+                snapshot_digest: n.snapshotDigest,
+                boundary_revision: project.boundaryRevision ?? undefined,
+                project_version: project.version,
+                origin: n.origin,
+                metrics: n.metrics,
+                payload: n.payload,
+              }).then(()=>setTreeRefresh((k)=>k+1)).catch((e)=>setError(e instanceof Error ? e.message : "登记方案树失败"));
+            }}
+          />
+        ) : sectionTab==="draft" ? (
+          <DraftBuilderPane
+            project={project}
+            onOverlay={onOverlay}
+            onApplyR0SiteData={(label, data)=>{
+              setCompiledSiteData({label,data});
+              setSectionTab("r0");
+            }}
+            onApplyR1Survey={(name, data)=>{
+              setCompiledSurvey({name,data});
+              setSectionTab("r1");
+            }}
+          />
+        ) : sectionTab==="editor" ? (
+          <LightEditorPane project={project} map={map} onOverlay={onOverlay} />
+        ) : sectionTab==="toolbox" ? (
+          <SpatialToolboxPane project={project} onOverlay={onOverlay} />
+        ) : sectionTab==="tree" ? (
+          <ProposalTreePane project={project} refreshSignal={treeRefresh} />
+        ) : !run ? <TaskBrief project={project} draft={briefDraft} scope={briefScope} clearError={()=>setBriefError("")}
           available={!!skills?.configured_model_available} remote={skills?.requires_remote_consent!==false}
           modelName={skills?.configured_model_name ?? undefined} history={saved}
+          compiledSiteData={compiledSiteData} onClearCompiledSiteData={()=>setCompiledSiteData(null)}
           submit={build=>execute("创建任务中",async signal=>{const body=await build();signal.throwIfAborted();return createRun(body,signal);},open,setBriefError)}
           reopen={id=>execute("打开任务中",signal=>getRun(id,signal),next=>{if(next.run_ref!==id || !next.saved) throw Error("无法验证已另存任务。");open(next);})}/> :
           stale ? <p role="alert">任务已过期，请返回重新确认范围与目标。</p> : <>
@@ -262,7 +375,9 @@ export function HarnessPanel({project,map,padding,onOverlay,close,briefScope,bri
             <p className="font-semibold text-emerald-800">{fixture ? "仅本次教学演练可导出，退出后不归档" : diagnosis?"已另存 · 街段只读结果":"已另存 · 独立提案，未改现状"}</p>
             <div className={row}>{(["gpkg","png","geojson"] as const).map(format=><button type="button" key={format} className={button}
               onClick={()=>execute("导出中",signal=>download(run,savedRef,format,signal),()=>{})}>
-              {format==="gpkg"?"GPKG + 清单":format==="png"?"PNG":"GeoJSON"}</button>)}</div>
+              {format==="gpkg"?"GPKG + 清单":format==="png"?"PNG":"GeoJSON"}</button>)}
+              {!fixture && <button type="button" className={button} onClick={registerR0ToTree}>登记至方案树</button>}
+            </div>
           </div>}
           <details className={section}>
             <summary className="cursor-pointer font-semibold">查看版本与回执</summary>
@@ -274,7 +389,7 @@ export function HarnessPanel({project,map,padding,onOverlay,close,briefScope,bri
         </>}
       </fieldset>
       </div>
-      {run && <footer className="shrink-0 border-t border-slate-400/25 p-2">
+      {sectionTab==="r0" && run && <footer className="shrink-0 border-t border-slate-400/25 p-2">
         {confirmLeave ? <div className={row}>丢弃临时预演？<button type="button" className={button} onClick={()=>setConfirmLeave(false)}>返回</button>
           <button type="button" className={button+" text-rose-700"} onClick={end}>确认撤回</button></div> :
           <button type="button" className={button+" w-full"} disabled={waiting}
