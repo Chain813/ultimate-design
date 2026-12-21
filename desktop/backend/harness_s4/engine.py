@@ -18,7 +18,6 @@ from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timezone
 from decimal import Decimal
-import http.client
 import json
 import math
 from pathlib import Path
@@ -31,9 +30,10 @@ import duckdb
 from shapely import affinity, force_2d, unary_union
 from shapely.geometry import Polygon, box, mapping, shape
 
+from desktop.backend.harness_core.gateway import call_structured_llm
 from desktop.backend.harness_r0 import spatial
-from desktop.backend.harness_r0.contracts import ContractError, MAX_REPLY_BYTES, canonical, digest, strict_json
-from desktop.backend.harness_r0.provider import _DEEPSEEK_PATH, _QUANTITY, _deepseek_profile
+from desktop.backend.harness_r0.contracts import ContractError, digest
+from desktop.backend.harness_r0.provider import _QUANTITY
 from desktop.backend.harness_sp1.store import (
     ProposalTreeStore,
     StoreError,
@@ -1186,13 +1186,12 @@ def propose_massing_params_with_deepseek(
     has_protected_locks: bool = False,
     opt_in: bool = False,
     public_data: bool = False,
+    provider_mode: str = "deepseek",
+    folder: Path | str | None = None,
+    project_id: str | None = None,
+    trace_id: str | None = None,
 ) -> dict[str, Any]:
-    """Ask DeepSeek for zero-coordinate MassingParams (Variant A & B) from anonymized parcel metrics only."""
-    if opt_in is not True or public_data is not True:
-        raise ContractError("OUTBOUND_CONSENT_REQUIRED")
-    host, model, key = _deepseek_profile()
-    from src.utils.provider_usage import parse_provider_usage
-
+    """Ask unified gateway for zero-coordinate MassingParams (Variant A & B) from anonymized parcel metrics only."""
     cond = sanitize_planning_conditions(conditions_raw)
     parcel_g = force_2d(shape(parcel_geojson))
     plane = spatial._plane("EPSG:4326", parcel_g)
@@ -1223,58 +1222,37 @@ def propose_massing_params_with_deepseek(
         "design_goal": clean_goal,
     }
 
-    req_body = {
-        "model": model,
-        "stream": False,
-        "temperature": 0,
-        "max_tokens": 450,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": _DEEPSEEK_S4_SYSTEM},
-            {"role": "user", "content": canonical(wire_payload)},
-        ],
-    }
-    conn = http.client.HTTPSConnection(host, 443, timeout=45)
-    try:
-        conn.request(
-            "POST",
-            _DEEPSEEK_PATH,
-            canonical(req_body).encode("utf-8"),
-            {"Authorization": "Bearer " + key, "Content-Type": "application/json", "Accept": "application/json"},
-        )
-        resp = conn.getresponse()
-        if resp.status != 200:
-            code = {401: "DEEPSEEK_AUTH_ERROR", 403: "DEEPSEEK_AUTH_ERROR", 402: "DEEPSEEK_BALANCE_LOW", 429: "DEEPSEEK_RATE_LIMITED"}
-            raise ContractError(code.get(resp.status, "DEEPSEEK_UNAVAILABLE"))
-        body = strict_json(resp.read(MAX_REPLY_BYTES + 1).decode("utf-8"))
-    finally:
-        conn.close()
+    def _validate_massing_reply(parsed: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        if not isinstance(parsed, dict) or set(parsed.keys()) != {"variant_a", "variant_b"}:
+            raise ContractError("DEEPSEEK_INVALID_MASSING_SCHEMA")
+        va_clean = sanitize_massing_params(parsed["variant_a"], strict_no_coords=True)
+        vb_clean = sanitize_massing_params(parsed["variant_b"], strict_no_coords=True)
+        return va_clean, vb_clean
 
-    choices = body.get("choices")
-    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
-        raise ContractError("DEEPSEEK_INVALID_REPLY")
-    content = (choices[0].get("message") or {}).get("content")
-    if not isinstance(content, str):
-        raise ContractError("DEEPSEEK_INVALID_REPLY")
-    parsed = strict_json(content)
-    if not isinstance(parsed, dict) or set(parsed.keys()) != {"variant_a", "variant_b"}:
-        raise ContractError("DEEPSEEK_INVALID_MASSING_SCHEMA")
-
-    va = sanitize_massing_params(parsed["variant_a"], strict_no_coords=True)
-    vb = sanitize_massing_params(parsed["variant_b"], strict_no_coords=True)
-    usage = parse_provider_usage(body)
+    gw = call_structured_llm(
+        system_prompt=_DEEPSEEK_S4_SYSTEM,
+        user_payload=wire_payload,
+        skill_id="massing_study",
+        project_id=project_id,
+        folder=folder,
+        provider_mode=provider_mode,
+        opt_in=opt_in,
+        public_data=public_data,
+        max_tokens=450,
+        validator=_validate_massing_reply,
+        trace_id=trace_id,
+    )
+    va, vb = gw["validated"]
     return {
-        "model": model,
+        "provider": gw["provider"],
+        "model": gw["model"],
+        "trace_id": gw["trace_id"],
+        "call_id": gw["call_id"],
         "origin": "ai",
         "zero_coordinates_verified": True,
         "variant_a_params": va,
         "variant_b_params": vb,
-        "usage": {
-            "input_tokens": usage.input_tokens,
-            "output_tokens": usage.output_tokens,
-            "cache_read_tokens": usage.cache_read_tokens,
-            "total_tokens": usage.total_tokens,
-        } if usage else None,
+        "usage": gw["usage"],
     }
 
 

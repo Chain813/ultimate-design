@@ -6,7 +6,6 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime, timezone
-import http.client
 import json
 from pathlib import Path
 from typing import Any
@@ -14,8 +13,8 @@ from uuid import uuid4
 
 import duckdb
 
-from desktop.backend.harness_r0.contracts import ContractError, MAX_REPLY_BYTES, canonical, digest, strict_json
-from desktop.backend.harness_r0.provider import _DEEPSEEK_PATH, _deepseek_profile
+from desktop.backend.harness_core.gateway import call_structured_llm
+from desktop.backend.harness_r0.contracts import ContractError, digest
 from desktop.backend.harness_sp1.store import (
     ProposalTreeStore,
     StoreError,
@@ -386,13 +385,12 @@ def mediate_negotiation_with_deepseek(
     *,
     opt_in: bool = False,
     public_data: bool = False,
+    provider_mode: str = "deepseek",
+    folder: Path | str | None = None,
+    project_id: str | None = None,
+    trace_id: str | None = None,
 ) -> dict[str, Any]:
-    """Aliased, cost-capped DeepSeek qualitative mediation commentary (0 fabricated demand/action refs or numbers)."""
-    if opt_in is not True or public_data is not True:
-        raise ContractError("OUTBOUND_CONSENT_REQUIRED")
-    host, model, key = _deepseek_profile()
-    from src.utils.provider_usage import parse_provider_usage
-
+    """Aliased, cost-capped qualitative mediation commentary via unified gateway (0 fabricated refs or numbers)."""
     va = round_result.get("variant_a") or {}
     vb = round_result.get("variant_b") or {}
     d_alias_to_real: dict[str, str] = {}
@@ -428,58 +426,33 @@ def mediate_negotiation_with_deepseek(
         "demands": demands_wire,
         "actions": acts_wire,
     }
-    req_body = {
-        "model": model,
-        "stream": False,
-        "temperature": 0,
-        "max_tokens": 260,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": _DEEPSEEK_S5_SYSTEM},
-            {"role": "user", "content": canonical(wire_payload)},
-        ],
-    }
-    conn = http.client.HTTPSConnection(host, 443, timeout=45)
-    try:
-        conn.request(
-            "POST",
-            _DEEPSEEK_PATH,
-            canonical(req_body).encode("utf-8"),
-            {"Authorization": "Bearer " + key, "Content-Type": "application/json", "Accept": "application/json"},
-        )
-        resp = conn.getresponse()
-        if resp.status != 200:
-            code = {401: "DEEPSEEK_AUTH_ERROR", 403: "DEEPSEEK_AUTH_ERROR", 402: "DEEPSEEK_BALANCE_LOW", 429: "DEEPSEEK_RATE_LIMITED"}
-            raise ContractError(code.get(resp.status, "DEEPSEEK_UNAVAILABLE"))
-        body = strict_json(resp.read(MAX_REPLY_BYTES + 1).decode("utf-8"))
-    finally:
-        conn.close()
-
-    choices = body.get("choices")
-    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
-        raise ContractError("DEEPSEEK_INVALID_REPLY")
-    content = (choices[0].get("message") or {}).get("content")
-    if not isinstance(content, str):
-        raise ContractError("DEEPSEEK_INVALID_REPLY")
-    parsed = strict_json(content)
-    usage = parse_provider_usage(body)
+    gw = call_structured_llm(
+        system_prompt=_DEEPSEEK_S5_SYSTEM,
+        user_payload=wire_payload,
+        skill_id="negotiation",
+        project_id=project_id or round_result.get("project_id"),
+        folder=folder,
+        provider_mode=provider_mode,
+        opt_in=opt_in,
+        public_data=public_data,
+        max_tokens=260,
+        trace_id=trace_id,
+    )
     filtered = verify_and_filter_commentary(
-        parsed,
+        gw["parsed"],
         allowed_refs=set(d_alias_to_real.keys()),
         allowed_clauses=set(a_alias_to_real.keys()),
         ref_field="cited_demand_ids",
     )
     return {
-        "model": model,
+        "provider": gw["provider"],
+        "model": gw["model"],
+        "trace_id": gw["trace_id"],
+        "call_id": gw["call_id"],
         "summary": filtered["summary"],
         "cited_demand_ids": [d_alias_to_real[x] for x in filtered["cited_demand_ids"]],
         "cited_action_refs": [a_alias_to_real[x] for x in filtered["cited_clause_ids"]],
         "audit": filtered["audit"],
         "disclaimer": LEGAL_DISCLAIMER,
-        "usage": {
-            "input_tokens": usage.input_tokens,
-            "output_tokens": usage.output_tokens,
-            "cache_read_tokens": usage.cache_read_tokens,
-            "total_tokens": usage.total_tokens,
-        } if usage else None,
+        "usage": gw["usage"],
     }

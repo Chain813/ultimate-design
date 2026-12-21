@@ -9,7 +9,6 @@ from __future__ import annotations
 from decimal import Decimal
 from functools import lru_cache
 from hashlib import sha256
-import http.client
 import json
 import math
 from pathlib import Path
@@ -17,8 +16,9 @@ from typing import Any
 
 import yaml
 
-from desktop.backend.harness_r0.contracts import ContractError, MAX_REPLY_BYTES, canonical, strict_json
-from desktop.backend.harness_r0.provider import _DEEPSEEK_PATH, _QUANTITY, _deepseek_profile
+from desktop.backend.harness_core.gateway import call_structured_llm
+from desktop.backend.harness_r0.contracts import ContractError
+from desktop.backend.harness_r0.provider import _QUANTITY
 
 LEGAL_DISCLAIMER = "程序校核提示，不构成法定合规审查或工程审批结论。"
 RULES_PATH = Path(__file__).with_name("rules.yaml")
@@ -312,13 +312,12 @@ def explain_rules_with_deepseek(
     *,
     opt_in: bool = False,
     public_data: bool = False,
+    provider_mode: str = "deepseek",
+    folder: Path | str | None = None,
+    project_id: str | None = None,
+    trace_id: str | None = None,
 ) -> dict[str, Any]:
-    """Cost-capped DeepSeek qualitative summary of rule & RAG check with 0-hallucination post-filter."""
-    if opt_in is not True or public_data is not True:
-        raise ContractError("OUTBOUND_CONSENT_REQUIRED")
-    host, model, key = _deepseek_profile()
-    from src.utils.provider_usage import parse_provider_usage
-
+    """Cost-capped qualitative summary of rule & RAG check via unified gateway with 0-hallucination post-filter."""
     rule_rows = check_result.get("rule_results") or []
     # Never send private project material raw text to remote model; only send rag_kb titles/ids + rule statuses
     rag_clauses = [c for c in (check_result.get("retrieved_clauses") or []) if c.get("origin_type") == "rag_kb"]
@@ -339,54 +338,29 @@ def explain_rules_with_deepseek(
         ],
     }
 
-    req_body = {
-        "model": model,
-        "stream": False,
-        "temperature": 0,
-        "max_tokens": 280,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": _DEEPSEEK_SP2_RULES_SYSTEM},
-            {"role": "user", "content": canonical(wire_payload)},
-        ],
-    }
-    conn = http.client.HTTPSConnection(host, 443, timeout=45)
-    try:
-        conn.request(
-            "POST",
-            _DEEPSEEK_PATH,
-            canonical(req_body).encode("utf-8"),
-            {"Authorization": "Bearer " + key, "Content-Type": "application/json", "Accept": "application/json"},
-        )
-        resp = conn.getresponse()
-        if resp.status != 200:
-            code = {401: "DEEPSEEK_AUTH_ERROR", 403: "DEEPSEEK_AUTH_ERROR", 402: "DEEPSEEK_BALANCE_LOW", 429: "DEEPSEEK_RATE_LIMITED"}
-            raise ContractError(code.get(resp.status, "DEEPSEEK_UNAVAILABLE"))
-        body = strict_json(resp.read(MAX_REPLY_BYTES + 1).decode("utf-8"))
-    finally:
-        conn.close()
-
-    choices = body.get("choices")
-    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
-        raise ContractError("DEEPSEEK_INVALID_REPLY")
-    content = (choices[0].get("message") or {}).get("content")
-    if not isinstance(content, str):
-        raise ContractError("DEEPSEEK_INVALID_REPLY")
-    parsed = strict_json(content)
-    usage = parse_provider_usage(body)
+    gw = call_structured_llm(
+        system_prompt=_DEEPSEEK_SP2_RULES_SYSTEM,
+        user_payload=wire_payload,
+        skill_id=str(check_result.get("skill_id") or "rules_check"),
+        project_id=project_id or check_result.get("project_id"),
+        folder=folder,
+        provider_mode=provider_mode,
+        opt_in=opt_in,
+        public_data=public_data,
+        max_tokens=280,
+        trace_id=trace_id,
+    )
     filtered = verify_and_filter_commentary(
-        parsed,
+        gw["parsed"],
         allowed_refs=allowed_rule_ids,
         allowed_clauses=allowed_clause_ids,
         ref_field="cited_rule_ids",
     )
     return {
-        "model": model,
-        "usage": {
-            "input_tokens": usage.input_tokens,
-            "output_tokens": usage.output_tokens,
-            "cache_read_tokens": usage.cache_read_tokens,
-            "total_tokens": usage.total_tokens,
-        } if usage else None,
+        "provider": gw["provider"],
+        "model": gw["model"],
+        "trace_id": gw["trace_id"],
+        "call_id": gw["call_id"],
+        "usage": gw["usage"],
         **filtered,
     }

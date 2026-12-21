@@ -220,6 +220,13 @@ def create_app() -> FastAPI:
     application.include_router(harness_s6_router)
     from desktop.backend.routers.harness_s5 import router as harness_s5_router
     application.include_router(harness_s5_router)
+    from desktop.backend.routers.harness_orchestrator import router as harness_orchestrator_router
+    application.include_router(harness_orchestrator_router)
+    try:
+        from desktop.backend.routers.harness_planning import router as harness_planning_router
+        application.include_router(harness_planning_router)
+    except ModuleNotFoundError:
+        pass
     application.include_router(project_layers.router)
     application.include_router(project_materials.router)
     application.include_router(project_overlays.router)

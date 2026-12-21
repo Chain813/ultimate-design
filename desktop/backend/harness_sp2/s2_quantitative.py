@@ -10,10 +10,10 @@ from collections import defaultdict
 from contextlib import closing
 from decimal import Decimal
 from hashlib import sha256
-import http.client
 import json
 import math
 from math import ceil, fsum, isfinite
+from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException
@@ -22,9 +22,9 @@ from shapely.errors import ShapelyError
 from shapely.geometry import mapping, shape
 
 from desktop.backend.boundary_export import _decode, _snapshot
+from desktop.backend.harness_core.gateway import call_structured_llm
 from desktop.backend.harness_r0 import spatial
-from desktop.backend.harness_r0.contracts import ContractError, MAX_REPLY_BYTES, canonical, digest, strict_json
-from desktop.backend.harness_r0.provider import _DEEPSEEK_PATH, _deepseek_profile
+from desktop.backend.harness_r0.contracts import ContractError, digest
 from desktop.backend.harness_r0.scope import MAX_PROJECT_FEATURES, MAX_RAW_BYTES, _explicit_layer, _id
 from desktop.backend.harness_sp2.rules_engine import LEGAL_DISCLAIMER, verify_and_filter_commentary
 
@@ -552,13 +552,12 @@ def explain_diagnosis_with_deepseek(
     *,
     opt_in: bool = False,
     public_data: bool = False,
+    provider_mode: str = "deepseek",
+    folder: Path | str | None = None,
+    project_id: str | None = None,
+    trace_id: str | None = None,
 ) -> dict[str, Any]:
-    """Aliased, cost-capped DeepSeek qualitative interpretation of S2 quantitative diagnosis (0 fabricated refs/numbers)."""
-    if opt_in is not True or public_data is not True:
-        raise ContractError("OUTBOUND_CONSENT_REQUIRED")
-    host, model, key = _deepseek_profile()
-    from src.utils.provider_usage import parse_provider_usage
-
+    """Aliased, cost-capped qualitative interpretation of S2 quantitative diagnosis via unified gateway."""
     alias_to_real: dict[str, str] = {}
     items_wire: list[dict[str, Any]] = []
     for idx, r in enumerate((receipt.get("roads") or [])[:12], 1):
@@ -588,43 +587,20 @@ def explain_diagnosis_with_deepseek(
         "allowed_feature_refs": sorted(alias_to_real.keys()),
         "items": items_wire,
     }
-    req_body = {
-        "model": model,
-        "stream": False,
-        "temperature": 0,
-        "max_tokens": 260,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": _DEEPSEEK_SP2_DIAG_SYSTEM},
-            {"role": "user", "content": canonical(wire_payload)},
-        ],
-    }
-    conn = http.client.HTTPSConnection(host, 443, timeout=45)
-    try:
-        conn.request(
-            "POST",
-            _DEEPSEEK_PATH,
-            canonical(req_body).encode("utf-8"),
-            {"Authorization": "Bearer " + key, "Content-Type": "application/json", "Accept": "application/json"},
-        )
-        resp = conn.getresponse()
-        if resp.status != 200:
-            code = {401: "DEEPSEEK_AUTH_ERROR", 403: "DEEPSEEK_AUTH_ERROR", 402: "DEEPSEEK_BALANCE_LOW", 429: "DEEPSEEK_RATE_LIMITED"}
-            raise ContractError(code.get(resp.status, "DEEPSEEK_UNAVAILABLE"))
-        body = strict_json(resp.read(MAX_REPLY_BYTES + 1).decode("utf-8"))
-    finally:
-        conn.close()
-
-    choices = body.get("choices")
-    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
-        raise ContractError("DEEPSEEK_INVALID_REPLY")
-    content = (choices[0].get("message") or {}).get("content")
-    if not isinstance(content, str):
-        raise ContractError("DEEPSEEK_INVALID_REPLY")
-    parsed = strict_json(content)
-    usage = parse_provider_usage(body)
+    gw = call_structured_llm(
+        system_prompt=_DEEPSEEK_SP2_DIAG_SYSTEM,
+        user_payload=wire_payload,
+        skill_id="street_diagnosis",
+        project_id=project_id or receipt.get("project_id"),
+        folder=folder,
+        provider_mode=provider_mode,
+        opt_in=opt_in,
+        public_data=public_data,
+        max_tokens=260,
+        trace_id=trace_id,
+    )
     filtered = verify_and_filter_commentary(
-        parsed,
+        gw["parsed"],
         allowed_refs=set(alias_to_real.keys()),
         allowed_clauses=set(),
         ref_field="cited_feature_refs",
@@ -632,12 +608,10 @@ def explain_diagnosis_with_deepseek(
     # Remap verified aliases back to real immutable feature_refs
     filtered["cited_feature_refs"] = [alias_to_real[a] for a in filtered["cited_feature_refs"]]
     return {
-        "model": model,
-        "usage": {
-            "input_tokens": usage.input_tokens,
-            "output_tokens": usage.output_tokens,
-            "cache_read_tokens": usage.cache_read_tokens,
-            "total_tokens": usage.total_tokens,
-        } if usage else None,
+        "provider": gw["provider"],
+        "model": gw["model"],
+        "trace_id": gw["trace_id"],
+        "call_id": gw["call_id"],
+        "usage": gw["usage"],
         **filtered,
     }
