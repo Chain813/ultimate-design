@@ -15,7 +15,8 @@ from desktop.backend.boundary_export import _decode, _snapshot
 from desktop.backend.deps import verify_session_token
 from desktop.backend.harness_r0.contracts import ContractError
 from desktop.backend.harness_r0.scope import active_project
-from desktop.backend.harness_sp1.store import StoreError
+from desktop.backend.harness_s5.course_templates import enforce_course_policy
+from desktop.backend.harness_sp1.store import ProposalTreeStore, StoreError
 from desktop.backend.harness_sp2.evidence_loop import (
     FieldEvidenceStore,
     jump_to_material_paragraph,
@@ -66,6 +67,8 @@ class RulesCheckBody(StrictBody):
     skill_id: Literal["renewal_variants", "street_diagnosis", "neighborhood_15min", "massing_study"] = "renewal_variants"
     metrics: dict[str, Any] = Field(default_factory=dict)
     planning_conditions: dict[str, Any] = Field(default_factory=dict)
+    source_study_id: str | None = Field(default=None, max_length=128)
+    source_node_id: str | None = Field(default=None, max_length=128)
     rag_query: str | None = Field(default=None, max_length=200)
     top_k: int = Field(default=5, ge=1, le=12)
     use_deepseek_summary: StrictBool = False
@@ -142,13 +145,77 @@ def _wrap_errors(fn):
         raise HTTPException(code, detail=exc.code) from None
 
 
+def _resolve_verified_rules_metrics(
+    folder,
+    pid: str,
+    *,
+    source_study_id: str | None,
+    source_node_id: str | None,
+    client_metrics: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Bind rule-check metrics to a server artifact when provided, or mark caller metrics client_declared."""
+    if source_study_id:
+        from desktop.backend.harness_s4.engine import MassingStudyStore
+
+        studies = MassingStudyStore(folder, pid).list_studies(limit=100)
+        matched = next((s for s in studies if s.get("study_id") == source_study_id), None)
+        if matched is None:
+            raise StoreError("SOURCE_ARTIFACT_NOT_FOUND", 404)
+        comp = matched.get("comparison") or {}
+        sel = "B" if str(comp.get("selected_variant") or "A").strip().upper() == "B" else "A"
+        chosen = comp.get("variant_b" if sel == "B" else "variant_a") or {}
+        m = dict(chosen.get("metrics") or {})
+        merged = {
+            "far": m.get("far"),
+            "building_density_pct": m.get("building_density_pct"),
+            "height_m": m.get("max_height_m"),
+            "green_ratio_pct": m.get("green_open_ratio_pct"),
+            "setback_m": (chosen.get("params") or {}).get("setback_m"),
+            "discussion_removal_ratio_pct": m.get("demolition_ratio_pct"),
+            "protected_conflict_count": m.get("protected_conflict_count"),
+        }
+        # Only expose non-None keys from the server artifact
+        server_metrics = {k: v for k, v in merged.items() if v is not None}
+        return server_metrics, {
+            "server_verified": True,
+            "metrics_source": "server_artifact",
+            "artifact_kind": "massing_study",
+            "artifact_id": source_study_id,
+        }
+
+    if source_node_id:
+        node = ProposalTreeStore(folder, pid).get_node(source_node_id)
+        node_metrics = dict(node.get("metrics") or {})
+        return node_metrics, {
+            "server_verified": bool((node.get("payload") or {}).get("server_verified", False)),
+            "metrics_source": "server_artifact" if (node.get("payload") or {}).get("server_verified") else "tree_node",
+            "artifact_kind": "proposal_tree_node",
+            "artifact_id": source_node_id,
+        }
+
+    return dict(client_metrics or {}), {
+        "server_verified": False,
+        "metrics_source": "client_declared",
+        "artifact_kind": None,
+        "artifact_id": None,
+    }
+
+
 # ---------------------------------------------------------------------------
 # 1. S2 Quantitative Diagnosis (road_syntax_v2 + GVI + AHP-MPI)
 # ---------------------------------------------------------------------------
 
 @router.post("/diagnosis/run")
 def diagnosis_run(body: DiagnosisRunBody):
-    with _project_locked(body.project_id) as (engine, pid, _folder):
+    with _project_locked(body.project_id) as (engine, pid, folder):
+        _wrap_errors(
+            lambda: enforce_course_policy(
+                folder,
+                pid,
+                skill_id="street_diagnosis",
+                ai_mode="deepseek_redacted" if body.use_deepseek_summary else None,
+            )
+        )
         _assert_fresh_boundary(engine, pid, body.project_version, body.boundary_revision)
         receipt = run_quantitative_diagnosis(
             engine,
@@ -185,18 +252,38 @@ def rules_catalog():
 
 @router.post("/rules/check")
 def rules_check(body: RulesCheckBody):
-    engine, pid, _folder = active_project(body.project_id)
+    engine, pid, folder = active_project(body.project_id)
+    _wrap_errors(
+        lambda: enforce_course_policy(
+            folder,
+            pid,
+            skill_id=body.skill_id,
+            ai_mode="deepseek_redacted" if body.use_deepseek_summary else None,
+        )
+    )
+    resolved_metrics, provenance = _wrap_errors(
+        lambda: _resolve_verified_rules_metrics(
+            folder,
+            pid,
+            source_study_id=body.source_study_id,
+            source_node_id=body.source_node_id,
+            client_metrics=body.metrics,
+        )
+    )
     result = _wrap_errors(
         lambda: evaluate_rules_and_rag(
             engine,
             pid,
             skill_id=body.skill_id,
-            metrics=body.metrics,
+            metrics=resolved_metrics,
             planning_conditions=body.planning_conditions,
             rag_query=body.rag_query,
             top_k=body.top_k,
         )
     )
+    result["server_verified"] = provenance["server_verified"]
+    result["metrics_source"] = provenance["metrics_source"]
+    result["provenance"] = provenance
     if body.use_deepseek_summary:
         result["ai_commentary"] = _wrap_errors(
             lambda: explain_rules_with_deepseek(

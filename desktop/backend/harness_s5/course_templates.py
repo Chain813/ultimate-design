@@ -163,6 +163,44 @@ class CourseTemplateStore:
                 return {"project_id": self.project_id, "template": json.loads(row[0]), "updated_at": row[1]}
 
 
+def enforce_course_policy(
+    folder: Path | str,
+    project_id: str,
+    *,
+    skill_id: str | None = None,
+    ai_mode: str | None = None,
+    crs_mode: str | None = None,
+) -> dict[str, Any] | None:
+    """Enforce active Teacher Course Brief policy at runtime.
+
+    Raises `StoreError("COURSE_POLICY_VIOLATION", 403)` when an active teacher template
+    forbids the requested `skill_id`, `ai_mode` (e.g. `manual_only` blocking `deepseek_redacted`),
+    or `crs_mode` (if `scope_policy.locked_crs_modes` is configured).
+    Returns the active template dict if present, or None when no course template is bound.
+    """
+    rec = CourseTemplateStore(folder, project_id).get_template()
+    if rec is None:
+        return None
+    tpl = rec.get("template") or {}
+
+    if skill_id is not None:
+        enabled_skills = tpl.get("enabled_skills") or []
+        if enabled_skills and skill_id not in enabled_skills:
+            raise StoreError("COURSE_POLICY_VIOLATION", 403)
+
+    if ai_mode is not None:
+        allowed_modes = tpl.get("allowed_ai_modes") or []
+        if allowed_modes and ai_mode not in allowed_modes:
+            raise StoreError("COURSE_POLICY_VIOLATION", 403)
+
+    if crs_mode is not None:
+        locked_crs = (tpl.get("scope_policy") or {}).get("locked_crs_modes") or []
+        if locked_crs and crs_mode not in locked_crs:
+            raise StoreError("COURSE_POLICY_VIOLATION", 403)
+
+    return tpl
+
+
 def build_student_submission_audit(folder: Path | str, project_id: str) -> dict[str, Any]:
     """Build teacher-grade student attribution scorecard (human/ai_edited/ai shares + decision audit chain)."""
     pid = _check_ref(project_id, "INVALID_PROJECT_ID")

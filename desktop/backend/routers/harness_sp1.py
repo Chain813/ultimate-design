@@ -416,10 +416,129 @@ def list_tree(project_id: str):
         return {"project_id": pid, "project_version": cur_v, "boundary_revision": cur_b, "items": nodes}
 
 
+def _verify_tree_registration_provenance(
+    folder,
+    pid: str,
+    *,
+    skill_id: str,
+    run_ref: str,
+    requested_origin: str,
+) -> dict[str, Any]:
+    """Bind Proposal Tree registrations to server-computed provenance metadata.
+
+    Checks authoritative server stores (`harness_r0._runs`, `massing_studies`,
+    `negotiation_rounds`) for `run_ref`:
+    - When backed by a known server artifact, derives authoritative `origin` and rejects
+      forged downgrades (e.g., claiming `origin="human"` on an AI-produced run/study!).
+    - When no matching server artifact exists, marks `server_verified=False` and
+      `metrics_source="client_declared"` so unverified caller metrics are never mistaken
+      for server-verified computation.
+    """
+    # 1. Check live R0 in-memory run sessions
+    try:
+        from desktop.backend.routers import harness_r0 as r0_api
+
+        with r0_api._runs_lock:
+            sess = r0_api._runs.get(run_ref)
+        if sess is not None and sess.request.project_id == pid:
+            derived_origin = "human" if sess.request.mode == "manual" else "ai"
+            if derived_origin == "ai" and requested_origin == "human":
+                raise HTTPException(403, detail="FORGED_ORIGIN_NOT_ALLOWED")
+            eff_origin = "ai_edited" if (derived_origin == "ai" and requested_origin == "ai_edited") else derived_origin
+            return {
+                "server_verified": True,
+                "metrics_source": "server_artifact",
+                "verified_artifact_kind": "r0_session",
+                "verified_artifact_ref": run_ref,
+                "effective_origin": eff_origin,
+                "origin_verified": True,
+            }
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+
+    # 2. Check persisted S4 massing studies
+    if skill_id == "massing_study" or run_ref.startswith("s4_"):
+        try:
+            from desktop.backend.harness_s4.engine import MassingStudyStore
+
+            studies = MassingStudyStore(folder, pid).list_studies(limit=100)
+            st = next((s for s in studies if s.get("study_id") == run_ref), None)
+            if st is not None:
+                src_origin = str(st.get("origin") or "human")
+                if src_origin in ("ai", "ai_edited") and requested_origin == "human":
+                    raise HTTPException(403, detail="FORGED_ORIGIN_NOT_ALLOWED")
+                eff_origin = "ai_edited" if (src_origin == "ai" and requested_origin == "ai_edited") else src_origin
+                return {
+                    "server_verified": True,
+                    "metrics_source": "server_artifact",
+                    "verified_artifact_kind": "massing_study",
+                    "verified_artifact_ref": run_ref,
+                    "effective_origin": eff_origin,
+                    "origin_verified": True,
+                }
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+
+    # 3. Check persisted S5 negotiation rounds
+    if skill_id == "negotiation" or run_ref.startswith("neg_"):
+        try:
+            from desktop.backend.harness_s5.negotiation import NegotiationStore
+
+            rounds = NegotiationStore(folder, pid).list_rounds(limit=100)
+            rd = next((r for r in rounds if r.get("round_id") == run_ref), None)
+            if rd is not None:
+                return {
+                    "server_verified": True,
+                    "metrics_source": "server_artifact",
+                    "verified_artifact_kind": "negotiation_round",
+                    "verified_artifact_ref": run_ref,
+                    "effective_origin": requested_origin,
+                    "origin_verified": True,
+                }
+        except Exception:
+            pass
+
+    # Unbacked client-submitted registration: mark explicitly as unverified client_declared
+    return {
+        "server_verified": False,
+        "metrics_source": "client_declared",
+        "verified_artifact_kind": None,
+        "verified_artifact_ref": None,
+        "effective_origin": requested_origin,
+        "origin_verified": False,
+    }
+
+
 @router.post("/tree/register")
 def register_tree_node(body: TreeRegisterBody):
     with _project(body.project_id) as (_, pid, folder):
-        return _run_store(lambda: ProposalTreeStore(folder, pid).register_node(
+        prov = _verify_tree_registration_provenance(
+            folder,
+            pid,
+            skill_id=body.skill_id,
+            run_ref=body.run_ref,
+            requested_origin=body.origin,
+        )
+        # Never allow caller payload to spoof server_verified or metrics_source
+        clean_payload = {
+            k: v
+            for k, v in (body.payload or {}).items()
+            if k not in ("server_verified", "metrics_source", "provenance")
+        }
+        clean_payload["server_verified"] = prov["server_verified"]
+        clean_payload["metrics_source"] = prov["metrics_source"]
+        clean_payload["provenance"] = {
+            "server_verified": prov["server_verified"],
+            "metrics_source": prov["metrics_source"],
+            "verified_artifact_kind": prov["verified_artifact_kind"],
+            "verified_artifact_ref": prov["verified_artifact_ref"],
+            "origin_verified": prov["origin_verified"],
+        }
+        node = _run_store(lambda: ProposalTreeStore(folder, pid).register_node(
             skill_id=body.skill_id,
             run_ref=body.run_ref,
             title=body.title,
@@ -428,24 +547,61 @@ def register_tree_node(body: TreeRegisterBody):
             project_version=body.project_version,
             parent_node_id=body.parent_node_id,
             branch_label=body.branch_label,
-            origin=body.origin,
+            origin=prov["effective_origin"],
             status=body.status,
             metrics=body.metrics,
-            payload=body.payload,
+            payload=clean_payload,
         ))
+        return {
+            **node,
+            "server_verified": prov["server_verified"],
+            "metrics_source": prov["metrics_source"],
+        }
 
 
 @router.post("/tree/{node_id}/fork")
 def fork_tree_node(node_id: str, body: TreeForkBody):
     with _project(body.project_id) as (_, pid, folder):
-        return _run_store(lambda: ProposalTreeStore(folder, pid).fork_node(
+        store = ProposalTreeStore(folder, pid)
+        parent = _run_store(lambda: store.get_node(node_id))
+        parent_payload = parent.get("payload") or {}
+        has_override = bool(body.metrics_override)
+        # Reject forged origin override embedded inside payload_patch
+        patch_raw = dict(body.payload_patch or {})
+        if "origin" in patch_raw and parent["origin"] in ("ai", "ai_edited") and patch_raw["origin"] == "human":
+            raise HTTPException(403, detail="FORGED_ORIGIN_NOT_ALLOWED")
+        patch_clean = {
+            k: v
+            for k, v in patch_raw.items()
+            if k not in ("origin", "server_verified", "metrics_source", "provenance")
+        }
+        server_verified = bool(parent_payload.get("server_verified", False)) and not has_override
+        metrics_source = (
+            "client_declared"
+            if has_override
+            else str(parent_payload.get("metrics_source") or ("server_artifact" if server_verified else "client_declared"))
+        )
+        patch_clean["server_verified"] = server_verified
+        patch_clean["metrics_source"] = metrics_source
+        patch_clean["provenance"] = {
+            "server_verified": server_verified,
+            "metrics_source": metrics_source,
+            "forked_from_node_id": parent["node_id"],
+            "metrics_overridden_by_client": has_override,
+        }
+        node = _run_store(lambda: store.fork_node(
             node_id,
             title=body.title,
             branch_label=body.branch_label,
             notes=body.notes,
-            payload_patch=body.payload_patch,
+            payload_patch=patch_clean,
             metrics_override=body.metrics_override,
         ))
+        return {
+            **node,
+            "server_verified": server_verified,
+            "metrics_source": metrics_source,
+        }
 
 
 @router.post("/tree/compare")

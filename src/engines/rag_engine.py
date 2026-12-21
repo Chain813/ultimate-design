@@ -23,6 +23,7 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
 import pickle
 import re
 import tempfile
@@ -208,6 +209,9 @@ def classify_chunk_scope(source: str, content: str = "", explicit_scope: str = "
             "住建部",
             "自然资源部",
             "GB",
+            "TD/T",
+            "建科",
+            "国发",
             "持续推进城市更新行动的意见",
         )
     ):
@@ -226,29 +230,76 @@ def classify_chunk_scope(source: str, content: str = "", explicit_scope: str = "
 
 
 # ─────────────────────────────────────────────────────────────
-# 4. 原生 BGE 向量嵌入接口 (100% 保持向后兼容)
+# 4. 本地高维稠密嵌入 + 可选本地缓存 BGE 向量接口 (零远端 401 阻塞)
 # ─────────────────────────────────────────────────────────────
+_FAST_DENSE_EMBEDDER = FastDenseEmbeddingFunction(dimension=384)
+_DEFAULT_BGE_MODEL_ID = "BAAI/bge-small-zh-v1.5"
+
+
+def _has_local_hf_model_cache(model_id: str) -> bool:
+    """Fast filesystem check for a local directory or HuggingFace hub snapshot without importing transformers/torch."""
+    if not model_id:
+        return False
+    p = Path(model_id)
+    if p.is_dir():
+        return (p / "config.json").is_file()
+    hub_roots = []
+    if os.environ.get("HF_HUB_CACHE"):
+        hub_roots.append(Path(os.environ["HF_HUB_CACHE"]))
+    if os.environ.get("HF_HOME"):
+        hub_roots.append(Path(os.environ["HF_HOME"]) / "hub")
+    hub_roots.append(Path.home() / ".cache" / "huggingface" / "hub")
+    repo_dir_name = "models--" + model_id.replace("/", "--")
+    for root in hub_roots:
+        snap_dir = root / repo_dir_name / "snapshots"
+        if snap_dir.is_dir():
+            try:
+                if any((child / "config.json").is_file() for child in snap_dir.iterdir() if child.is_dir()):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
 @cache_resource
 def load_bge_micro_model():
-    """Lazily load BAAI/bge-micro-zh-v4 for vector retrieval."""
+    """Load an optional locally cached BGE model without ever stalling on broken remote HF downloads.
+
+    NOTE: The historical `BAAI/bge-micro-zh-v4` repo does not exist on HuggingFace and caused a
+    15s 401 stall on every cold retrieval. We check local filesystem cache BEFORE importing
+    heavy `transformers`/`torch`, and strictly require `UD_ENABLE_REMOTE_BGE=1` for remote fetches,
+    falling back in <1ms to local `FastDenseEmbeddingFunction` + precomputed Jieba BM25.
+    """
+    cfg_engines = load_global_config().get("engines", {}) or {}
+    model_id = str(
+        os.environ.get("UD_BGE_MODEL_ID")
+        or cfg_engines.get("bge_model_id")
+        or _DEFAULT_BGE_MODEL_ID
+    ).strip()
+    if not model_id or model_id == "BAAI/bge-micro-zh-v4":
+        return None, None
+    allow_remote = str(os.environ.get("UD_ENABLE_REMOTE_BGE", "0")).strip().lower() in ("1", "true", "yes")
+    if not allow_remote and not _has_local_hf_model_cache(model_id):
+        logger.debug("No local HF cache for %s; using zero-latency FastDense + Jieba BM25.", model_id)
+        return None, None
     try:
         from transformers import AutoModel, AutoTokenizer
 
-        hf_mirror = load_global_config().get("engines", {}).get("hf_mirror", "")
+        hf_mirror = cfg_engines.get("hf_mirror", "")
         if hf_mirror:
             os.environ["HF_ENDPOINT"] = hf_mirror
-        tokenizer = AutoTokenizer.from_pretrained("BAAI/bge-micro-zh-v4")
-        model = AutoModel.from_pretrained("BAAI/bge-micro-zh-v4")
+        tokenizer = AutoTokenizer.from_pretrained(model_id, local_files_only=not allow_remote)
+        model = AutoModel.from_pretrained(model_id, local_files_only=not allow_remote)
         model.eval()
         return tokenizer, model
     except Exception:
-        logger.warning("BGE-Micro model load failed, will use Jieba fallback", exc_info=True)
+        logger.debug("Local BGE model (%s) unavailable; using zero-latency FastDense + Jieba BM25.", model_id)
         return None, None
 
 
 @cache_resource
 def get_cached_db_embeddings():
-    """Pre-compute and cache vector embeddings for all RAG chunks."""
+    """Pre-compute and cache vector embeddings for all RAG chunks (local BGE if cached, else FastDense)."""
     rag_db = load_rag_knowledge()
     if not rag_db:
         return {}, rag_db
@@ -266,47 +317,60 @@ def get_cached_db_embeddings():
         except Exception as e:
             logger.warning("Failed to compute md5 of RAG knowledge file: %s", e)
 
+    tokenizer, model = load_bge_micro_model()
+    backend_tag = "bge" if (tokenizer and model) else "fastdense_v1"
+    cache_sig = f"{backend_tag}:{rag_hash}" if rag_hash else ""
     cache_path = resolve_path("data/rag_embeddings_cache.pkl")
 
-    if cache_path.exists() and rag_hash:
+    if cache_path.exists() and cache_sig:
         try:
             with open(cache_path, "rb") as f:
                 cache_data = pickle.load(f)
-            if cache_data.get("hash") == rag_hash:
-                logger.info("Loaded RAG embeddings from persistent cache: %s", cache_path)
+            if cache_data.get("hash") == cache_sig:
+                logger.info("Loaded RAG embeddings (%s) from persistent cache: %s", backend_tag, cache_path)
                 return cache_data["embeddings"], rag_db
         except Exception as e:
             logger.warning("Failed to load RAG embeddings cache, will re-compute: %s", e)
 
-    # 2. 缓存未命中时进行重计算
-    tokenizer, model = load_bge_micro_model()
-    if not tokenizer or not model:
-        return {}, rag_db
+    # 2. 计算向量：优先本地 BGE，缺失时毫秒级切换至 FastDenseEmbeddingFunction (384d)
+    db_embeddings: Dict[str, np.ndarray] = {}
+    if tokenizer and model:
+        import torch
 
-    import torch
-
-    db_embeddings = {}
-    for cid, p_info in rag_db.items():
-        content = p_info.get("content")
-        if not content:
-            continue
-        inputs = tokenizer(content, padding=True, truncation=True, return_tensors="pt", max_length=512)
-        with torch.no_grad():
-            outputs = model(**inputs)
-            emb = outputs[0][:, 0]
-        emb = torch.nn.functional.normalize(emb, p=2, dim=1).numpy()[0]
-        db_embeddings[cid] = emb
+        for cid, p_info in rag_db.items():
+            content = p_info.get("content")
+            if not content:
+                continue
+            inputs = tokenizer(content, padding=True, truncation=True, return_tensors="pt", max_length=512)
+            with torch.no_grad():
+                outputs = model(**inputs)
+                emb = outputs[0][:, 0]
+            emb = torch.nn.functional.normalize(emb, p=2, dim=1).numpy()[0]
+            db_embeddings[cid] = emb
+    else:
+        cids: List[str] = []
+        texts: List[str] = []
+        for cid, p_info in rag_db.items():
+            content = p_info.get("content") or ""
+            source = p_info.get("source") or ""
+            if content or source:
+                cids.append(cid)
+                texts.append(f"{source}\n{content}")
+        if texts:
+            vecs = _FAST_DENSE_EMBEDDER(texts)
+            db_embeddings = dict(zip(cids, vecs))
 
     # 3. 将计算结果持久化写入本地缓存文件
-    if rag_hash:
+    if cache_sig and db_embeddings:
         try:
             cache_data = {
-                "hash": rag_hash,
+                "hash": cache_sig,
+                "backend": backend_tag,
                 "embeddings": db_embeddings,
             }
             with open(cache_path, "wb") as f:
                 pickle.dump(cache_data, f)
-            logger.info("Saved RAG embeddings to persistent cache: %s", cache_path)
+            logger.info("Saved RAG embeddings (%s) to persistent cache: %s", backend_tag, cache_path)
         except Exception as e:
             logger.warning("Failed to save RAG embeddings cache: %s", e)
 
@@ -314,7 +378,9 @@ def get_cached_db_embeddings():
 
 
 def compute_query_embedding(prompt: str):
-    """Embed a query string with the BGE model."""
+    """Embed a query string with local BGE model (returns None cleanly when BGE is unavailable)."""
+    if not prompt or not str(prompt).strip():
+        return None
     tokenizer, model = load_bge_micro_model()
     if not tokenizer or not model:
         return None
@@ -636,15 +702,19 @@ def retrieve_rag_context(query: str, top_k: int = 3) -> list:
 
     db_embeddings, _ = get_cached_db_embeddings()
 
-    # 1. Rank by Dense Vector Similarity (BGE 优先)
+    # 1. Rank by Dense Vector Similarity (local BGE if cached, else zero-latency FastDense 384d)
     dense_ranks: Dict[str, int] = {}
     if db_embeddings:
         query_emb = compute_query_embedding(query)
+        if query_emb is None:
+            query_emb = _FAST_DENSE_EMBEDDER([expand_query_terms(query)])[0]
         if query_emb is not None:
+            q_dim = int(query_emb.shape[0])
             v_scores = []
             for cid in filtered_db:
-                if cid in db_embeddings:
-                    score = float(np.dot(query_emb, db_embeddings[cid]))
+                emb_vec = db_embeddings.get(cid)
+                if emb_vec is not None and int(emb_vec.shape[0]) == q_dim:
+                    score = float(np.dot(query_emb, emb_vec))
                     v_scores.append((cid, score))
             v_scores.sort(key=lambda x: x[1], reverse=True)
             dense_ranks = {cid: rank + 1 for rank, (cid, _) in enumerate(v_scores)}

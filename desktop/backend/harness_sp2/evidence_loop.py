@@ -17,9 +17,13 @@ from uuid import uuid4
 
 import duckdb
 from PIL import Image, ImageDraw
-from shapely.geometry import shape
+from pyproj import Transformer
+from shapely import force_2d
+from shapely.geometry import Point, shape
+from shapely.ops import transform as shapely_transform
 
 from desktop.backend import project_materials as pm
+from desktop.backend.harness_r0 import spatial
 from desktop.backend.harness_sp1.store import (
     StoreError,
     WorkingAnchorStore,
@@ -148,7 +152,9 @@ def render_numbered_survey_map(
     context_buildings: list[dict[str, Any]] | None = None,
     title: str = "Field Survey Map (SP2)",
 ) -> bytes:
-    """Render a crisp 1200x760 numbered field-survey localization PNG with boundary, callouts and legend."""
+    """Render a crisp 1200x760 projected-metric (1:1 aspect ratio) numbered field-survey PNG with scale bar & legend."""
+    import math
+
     width, height = 1200, 760
     map_w = 780
     pad = 42
@@ -159,18 +165,39 @@ def render_numbered_survey_map(
     draw.rectangle([16, 16, map_w, height - 48], fill=(255, 255, 255), outline=(210, 216, 224), width=2)
     draw.rectangle([map_w + 16, 16, width - 16, height - 48], fill=(255, 255, 255), outline=(210, 216, 224), width=2)
 
-    b_geom = shape(boundary_geojson)
-    minx, miny, maxx, maxy = b_geom.bounds
-    for item in survey_items:
-        coord = item.get("coord")
-        if isinstance(coord, (list, tuple)) and len(coord) == 2:
-            minx = min(minx, float(coord[0]))
-            maxx = max(maxx, float(coord[0]))
-            miny = min(miny, float(coord[1]))
-            maxy = max(maxy, float(coord[1]))
+    b_wgs = force_2d(shape(boundary_geojson))
+    plane = spatial._plane("EPSG:4326", b_wgs)
+    analysis_crs = plane.dst.to_string()
+    fallback_tf = Transformer.from_crs(plane.src, plane.dst, always_xy=True).transform
 
-    span_x = max(maxx - minx, 1e-5)
-    span_y = max(maxy - miny, 1e-5)
+    def _proj(g):
+        g2 = force_2d(g)
+        try:
+            return plane.project(g2)
+        except Exception:
+            return shapely_transform(fallback_tf, g2)
+
+    b_geom = _proj(b_wgs)
+    minx, miny, maxx, maxy = b_geom.bounds
+
+    proj_items: list[tuple[int, dict[str, Any], tuple[float, float] | None]] = []
+    for idx, item in enumerate(survey_items, 1):
+        coord = item.get("coord")
+        pt_xy: tuple[float, float] | None = None
+        if isinstance(coord, (list, tuple)) and len(coord) == 2:
+            try:
+                p_m = _proj(Point(float(coord[0]), float(coord[1])))
+                pt_xy = (float(p_m.x), float(p_m.y))
+                minx = min(minx, pt_xy[0])
+                maxx = max(maxx, pt_xy[0])
+                miny = min(miny, pt_xy[1])
+                maxy = max(maxy, pt_xy[1])
+            except Exception:
+                pt_xy = None
+        proj_items.append((idx, item, pt_xy))
+
+    span_x = max(maxx - minx, 10.0)
+    span_y = max(maxy - miny, 10.0)
     inner_w = (map_w - 16) - 2 * pad
     inner_h = (height - 64) - 2 * pad
     scale = min(inner_w / span_x, inner_h / span_y)
@@ -199,34 +226,48 @@ def render_numbered_survey_map(
             for sub in g.geoms:
                 draw_geom(sub, fill=fill, outline=outline, width_px=width_px)
 
-    # Context buildings and roads
+    # Context buildings and roads (projected into exact metric CRS)
     for raw_b in (context_buildings or [])[:300]:
         try:
-            draw_geom(shape(raw_b), fill=(226, 232, 240), outline=(186, 198, 212), width_px=1)
+            draw_geom(_proj(shape(raw_b)), fill=(226, 232, 240), outline=(186, 198, 212), width_px=1)
         except Exception:
             continue
     for raw_r in (context_roads or [])[:400]:
         try:
-            draw_geom(shape(raw_r), outline=(148, 163, 184), width_px=2)
+            draw_geom(_proj(shape(raw_r)), outline=(148, 163, 184), width_px=2)
         except Exception:
             continue
 
     # Red study boundary
     draw_geom(b_geom, outline=(225, 29, 72), width_px=3)
 
-    # Numbered callout circles
-    for idx, item in enumerate(survey_items[:40], 1):
-        num = int(item.get("survey_no") or idx)
-        coord = item.get("coord")
-        if not (isinstance(coord, (list, tuple)) and len(coord) == 2):
+    # Numbered callout circles (projected coordinates)
+    for idx, item, pt_xy in proj_items[:40]:
+        if pt_xy is None:
             continue
-        px, py = to_px(float(coord[0]), float(coord[1]))
+        num = int(item.get("survey_no") or idx)
+        px, py = to_px(pt_xy[0], pt_xy[1])
         is_priority = item.get("reason_code") in ("PRIORITY_CHECK", "HIGH_MPI_REVIEW")
         badge_fill = (209, 66, 52) if is_priority else (202, 112, 0)
         r = 12
         draw.ellipse([px - r, py - r, px + r, py + r], fill=badge_fill, outline=(255, 255, 255), width=2)
         txt = str(num)
         draw.text((px - (3.5 * len(txt)), py - 5), txt, fill=(255, 255, 255))
+
+    # Metric scale bar inside bottom-left of map canvas
+    target_bar_m = max(10.0, span_x * 0.22)
+    exp = 10.0 ** math.floor(math.log10(target_bar_m))
+    bar_m = exp
+    for mult in (1.0, 2.0, 5.0, 10.0):
+        if mult * exp >= target_bar_m * 0.7:
+            bar_m = mult * exp
+            break
+    bar_px = max(24.0, min(180.0, bar_m * scale))
+    bx0, by0 = 32, height - 66
+    draw.line([(bx0, by0), (bx0 + bar_px, by0)], fill=(15, 23, 42), width=3)
+    draw.line([(bx0, by0 - 5), (bx0, by0 + 5)], fill=(15, 23, 42), width=2)
+    draw.line([(bx0 + bar_px, by0 - 5), (bx0 + bar_px, by0 + 5)], fill=(15, 23, 42), width=2)
+    draw.text((bx0, by0 - 18), f"{int(bar_m)} m  ({analysis_crs})", fill=(15, 23, 42))
 
     # Right legend panel (ASCII-safe default bitmap font labels + item indices/refs/codes)
     lx = map_w + 30
@@ -247,7 +288,7 @@ def render_numbered_survey_map(
     # Footer bar
     draw.text(
         (20, height - 34),
-        "UltimateDESIGN Harness SP2 Field Survey Sheet | CRS: EPSG:4326 | Program check hint only, not statutory approval.",
+        f"UltimateDESIGN Harness SP2 Field Survey Sheet | Projected 1:1 CRS: {analysis_crs} | Program check hint only, not statutory approval.",
         fill=(71, 85, 105),
     )
 

@@ -3,11 +3,16 @@ from __future__ import annotations
 
 from io import BytesIO
 import math
+from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
-from desktop.backend.harness_s6.compliance import build_gb45438_metadata, stamp_png_gb45438
+from desktop.backend.harness_s6.compliance import (
+    GB45438_EXPLICIT_SHORT,
+    build_gb45438_metadata,
+    stamp_png_gb45438,
+)
 
 _CAMERA_TOL = {
     "center_deg": 1e-5,
@@ -16,6 +21,24 @@ _CAMERA_TOL = {
     "bearing": 0.5,
     "fov": 0.5,
 }
+_CJK_FONT_CANDIDATES = (
+    r"C:\Windows\Fonts\msyh.ttc",
+    r"C:\Windows\Fonts\simhei.ttf",
+    r"C:\Windows\Fonts\simsun.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+)
+
+
+def _load_cjk_font(size: int = 14) -> ImageFont.ImageFont:
+    for path_str in _CJK_FONT_CANDIDATES:
+        if Path(path_str).is_file():
+            try:
+                return ImageFont.truetype(path_str, size=size)
+            except Exception:
+                continue
+    return ImageFont.load_default()
 
 
 def _f(val: Any) -> float | None:
@@ -78,7 +101,7 @@ def compose_camera_comparison_png(
     project_id: str = "",
     model_name: str = "gemini-nano-banana-3",
 ) -> tuple[bytes, dict[str, Any]]:
-    """Compose paired white-model + AI render comparison sheet with mandatory GB 45438-2025 explicit + implicit labels."""
+    """Compose paired white-model + AI render comparison sheet with prominent Chinese GB 45438-2025 explicit + implicit labels."""
     parity = compare_camera_params(white_cam, render_cam)
     with Image.open(BytesIO(white_model_png)) as w_raw, Image.open(BytesIO(ai_render_png)) as r_raw:
         w_img = w_raw.convert("RGB")
@@ -90,23 +113,35 @@ def compose_camera_comparison_png(
         r_res = r_img.resize((r_w, target_h))
 
         pad = 20
-        header_h = 44
-        footer_h = 46
-        canvas_w = w_w + r_w + pad * 3
+        header_h = 48
+        footer_h = 54
+        canvas_w = max(560, w_w + r_w + pad * 3)
         canvas_h = target_h + header_h + footer_h
         out_img = Image.new("RGB", (canvas_w, canvas_h), (248, 250, 252))
         draw = ImageDraw.Draw(out_img)
+        font_hdr = _load_cjk_font(14)
+        font_ftr = _load_cjk_font(13)
 
-        status_tag = "SAME-CAMERA ALIGNED (Overlay Eligible)" if parity["aligned"] else f"VIEW MISMATCH - FORCED SIDE-BY-SIDE ({','.join(parity['mismatched_fields'])})"
-        draw.text((pad, 14), f"White Model (Pinned Base)  vs  AI Render  |  {status_tag}", fill=(15, 23, 42))
+        status_tag = (
+            "同机位已对齐（可叠合对照）"
+            if parity["aligned"]
+            else f"视角不一致 · 强制并排（差异：{','.join(parity['mismatched_fields'])}）"
+        )
+        draw.text((pad, 14), f"白模几何基准（锁定） vs AI辅助渲染  |  {status_tag}", fill=(15, 23, 42), font=font_hdr)
         out_img.paste(w_res, (pad, header_h))
         out_img.paste(r_res, (pad * 2 + w_w, header_h))
         draw.rectangle([pad, header_h, pad + w_w, header_h + target_h], outline=(148, 163, 184), width=2)
         draw.rectangle([pad * 2 + w_w, header_h, pad * 2 + w_w + r_w, header_h + target_h], outline=(37, 99, 235), width=2)
+
+        # Prominent GB 45438-2025 explicit Chinese banner at bottom
+        bar_y0 = header_h + target_h + 10
+        bar_y1 = canvas_h - 8
+        draw.rectangle([pad, bar_y0, canvas_w - pad, bar_y1], fill=(254, 226, 226), outline=(220, 38, 38), width=1)
         draw.text(
-            (pad, header_h + target_h + 14),
-            "GB 45438-2025 EXPLICIT AI LABEL: Right image contains AI-generated visual rendering; left white-model is authoritative geometry reference.",
-            fill=(153, 27, 27) if not parity["aligned"] else (30, 41, 59),
+            (pad + 10, bar_y0 + 9),
+            f"【显式标识】{GB45438_EXPLICIT_SHORT} — 右侧含AI辅助生成内容，左侧白模为权威几何基准，仅供方案比选。",
+            fill=(153, 27, 27),
+            font=font_ftr,
         )
 
         buf = BytesIO()

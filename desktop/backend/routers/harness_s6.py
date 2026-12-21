@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from desktop.backend.deps import verify_session_token
 from desktop.backend.harness_r0.contracts import ContractError
 from desktop.backend.harness_r0.scope import active_project
+from desktop.backend.harness_s5.course_templates import enforce_course_policy
 from desktop.backend.harness_s6.camera_compare import compare_camera_params, compose_camera_comparison_png
 from desktop.backend.harness_s6.cartography import render_thematic_board
 from desktop.backend.harness_s6.narrative_v5 import (
@@ -19,12 +20,20 @@ from desktop.backend.harness_s6.narrative_v5 import (
 )
 from desktop.backend.harness_s6.phasing_sync import build_phasing_diff, commit_phasing_sync
 from desktop.backend.harness_s6.vector_export import export_vector_cgcs2000
+from desktop.backend.harness_sp1.store import StoreError
 
 router = APIRouter(
     prefix="/api/v1/harness-s6",
     tags=["harness-s6"],
     dependencies=[Depends(verify_session_token)],
 )
+
+
+def _enforce_policy(folder, pid: str, *, skill_id: str | None = None, ai_mode: str | None = None) -> None:
+    try:
+        enforce_course_policy(folder, pid, skill_id=skill_id, ai_mode=ai_mode)
+    except StoreError as exc:
+        raise HTTPException(exc.status_code, detail=exc.code) from None
 
 
 class StrictBody(BaseModel):
@@ -54,11 +63,11 @@ class ThematicBoardBody(StrictBody):
 
 
 class CameraCheckBody(StrictBody):
+    project_id: str = Field(min_length=1, max_length=96)
     white_camera: dict[str, Any]
     render_camera: dict[str, Any]
     white_model_png_b64: str | None = None
     ai_render_png_b64: str | None = None
-    project_id: str = ""
     model_name: str = "gemini-nano-banana-3"
 
 
@@ -109,6 +118,9 @@ def post_stage11_commit(body: PhasingCommitBody) -> dict[str, Any]:
 
 @router.post("/cartography/export")
 def post_cartography_export(body: ThematicBoardBody):
+    _engine, pid, folder = active_project(body.project_id)
+    if body.origin in ("ai", "ai_edited"):
+        _enforce_policy(folder, pid, ai_mode="deepseek_redacted")
     try:
         raw, meta = render_thematic_board(
             body.panels,
@@ -118,7 +130,7 @@ def post_cartography_export(body: ThematicBoardBody):
             height_px=body.height_px,
             dpi=body.dpi,
             origin=body.origin,
-            project_id=body.project_id,
+            project_id=pid,
             data_source_note=body.data_source_note,
         )
     except ValueError as exc:
@@ -137,6 +149,9 @@ def post_cartography_export(body: ThematicBoardBody):
 
 @router.post("/camera-compare")
 def post_camera_compare(body: CameraCheckBody) -> dict[str, Any]:
+    _engine, pid, folder = active_project(body.project_id)
+    if body.white_model_png_b64 and body.ai_render_png_b64:
+        _enforce_policy(folder, pid, ai_mode="deepseek_redacted")
     parity = compare_camera_params(body.white_camera, body.render_camera)
     if body.white_model_png_b64 and body.ai_render_png_b64:
         try:
@@ -144,7 +159,7 @@ def post_camera_compare(body: CameraCheckBody) -> dict[str, Any]:
             r_bytes = base64.b64decode(body.ai_render_png_b64)
             stamped, meta = compose_camera_comparison_png(
                 w_bytes, r_bytes, body.white_camera, body.render_camera,
-                project_id=body.project_id, model_name=body.model_name,
+                project_id=pid, model_name=body.model_name,
             )
             return {
                 **parity,
@@ -158,13 +173,16 @@ def post_camera_compare(body: CameraCheckBody) -> dict[str, Any]:
 
 @router.post("/narrative/verify")
 def post_narrative_v5(body: NarrativeV5Body):
+    _engine, pid, folder = active_project(body.project_id)
+    if body.use_deepseek_draft:
+        _enforce_policy(folder, pid, ai_mode="deepseek_redacted")
     try:
         if body.use_deepseek_draft:
             res = draft_narrative_with_deepseek(
                 body.metric_receipt,
                 units=body.units,
                 context_summary=body.context_summary,
-                project_id=body.project_id,
+                project_id=pid,
                 opt_in=body.allow_remote_summary,
                 public_data=body.public_data_confirmed,
             )
@@ -174,7 +192,7 @@ def post_narrative_v5(body: NarrativeV5Body):
                 body.metric_receipt,
                 units=body.units,
                 origin=body.origin,
-                project_id=body.project_id,
+                project_id=pid,
             )
     except ContractError as exc:
         status = 403 if str(exc) == "OUTBOUND_CONSENT_REQUIRED" else 422
@@ -187,7 +205,7 @@ def post_narrative_v5(body: NarrativeV5Body):
             body.metric_receipt,
             units=body.units,
             origin="ai" if body.use_deepseek_draft else body.origin,
-            project_id=body.project_id,
+            project_id=pid,
         )
         return Response(
             content=docx_bytes,
@@ -202,6 +220,7 @@ def post_narrative_v5(body: NarrativeV5Body):
 
 @router.post("/vector/export")
 def post_vector_export(body: VectorExportBody):
+    _engine, pid, _folder = active_project(body.project_id)
     try:
         payload, filename, media_type, receipt = export_vector_cgcs2000(
             body.features,
@@ -209,7 +228,7 @@ def post_vector_export(body: VectorExportBody):
             crs_mode=body.crs_mode,
             explicit_epsg=body.explicit_epsg,
             origin=body.origin,
-            project_id=body.project_id,
+            project_id=pid,
             layer_name=body.layer_name,
         )
     except (ValueError, RuntimeError) as exc:

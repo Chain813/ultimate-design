@@ -15,6 +15,8 @@ import json
 import math
 import re
 from typing import Any
+from xml.sax.saxutils import escape as xml_escape
+import zipfile
 
 from docx import Document
 
@@ -24,13 +26,18 @@ from desktop.backend.harness_s6.compliance import (
     GB45438_EXPLICIT_TEXT,
     GB45438_HUMAN_TEXT,
     GB45438_STANDARD,
+    GB45438_XMP_NS,
     OSM_ODBL_NOTICE,
     build_gb45438_metadata,
 )
 from desktop.backend.harness_sp2.rules_engine import LEGAL_DISCLAIMER
 
 _PLACEHOLDER_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
-_RAW_NUMBER_RE = re.compile(r"(?:\d+(?:\.\d+)?|[一二三四五六七八九十百千万亿两]+(?:米|层|倍|处|个|公顷|平方米|%|％))")
+_RAW_NUMBER_RE = re.compile(
+    r"(?:\d+(?:\.\d+)?|百分之|[%％]|"
+    r"[零〇一二三四五六七八九十百千万亿两]+(?:米|层|户|分钟|倍|处|个|公顷|平方米|人|%|％)|"
+    r"[零〇])"
+)
 _DEEPSEEK_V5_SYSTEM = """你是城市设计说明书定性草稿助手，严格只返回 1 个 JSON 对象，不得包含 Markdown 围栏或多余键名。
 必须返回精确结构：
 {"template":"使用输入 allowed_placeholders 中的 {{key}} 占位符撰写不超过180字的定性比选说明","used_placeholders":["far_a"]}
@@ -235,21 +242,80 @@ def build_narrative_docx(
     doc.add_paragraph(OSM_ODBL_NOTICE)
 
     # Implicit GB 45438-2025 metadata in OOXML core properties (strictly <= 255 chars per OOXML spec)
+    aigc = gb_meta["AIGC"]
     compact_meta = {
         "std": GB45438_STANDARD,
         "ai": bool(gb_meta["ai_generated"]),
+        "Label": aigc["Label"],
+        "ContentProducer": aigc["ContentProducer"],
+        "ProduceID": aigc["ProduceID"],
         "origin": origin,
-        "model": gb_meta["model"],
-        "sha": gb_meta["content_sha256"][:16],
-        "ts": gb_meta["timestamp_utc"],
     }
     doc.core_properties.title = str(title or "UrbanDesign Draft")[:100]
     doc.core_properties.author = "UltimateDESIGN Harness"
-    doc.core_properties.keywords = f"{GB45438_STANDARD};origin={origin};ai_generated={gb_meta['ai_generated']}"
+    doc.core_properties.keywords = f"{GB45438_STANDARD};Label={aigc['Label']};origin={origin};ai_generated={gb_meta['ai_generated']}"
     doc.core_properties.comments = json.dumps(compact_meta, ensure_ascii=True, sort_keys=True, separators=(",", ":"))[:250]
 
     buf = BytesIO()
     doc.save(buf)
-    raw = buf.getvalue()
+    raw = _inject_docx_custom_gb45438(buf.getvalue(), gb_meta)
     gb_final = build_gb45438_metadata(origin=origin, content_type="docx", content_bytes=raw, project_id=project_id)
     return raw, gb_final
+
+
+_DOCX_CUSTOM_PROPS_CT = "application/vnd.openxmlformats-officedocument.custom-properties+xml"
+_DOCX_CUSTOM_PROPS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties"
+_DOCX_CUSTOM_FMTID = "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}"
+
+
+def _inject_docx_custom_gb45438(docx_bytes: bytes, gb_meta: dict[str, Any]) -> bytes:
+    """Inject OOXML docProps/custom.xml with full GB 45438-2025 AIGC custom properties cleanly."""
+    aigc = gb_meta.get("AIGC") or {}
+    aigc_json = json.dumps(aigc, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    props_pairs = [
+        ("GB45438_Standard", str(gb_meta.get("standard") or GB45438_STANDARD)),
+        ("GB45438_Namespace", GB45438_XMP_NS),
+        ("AIGC", aigc_json),
+        ("AIGC_Label", str(aigc.get("Label", "0"))),
+        ("AIGC_ContentProducer", str(aigc.get("ContentProducer", ""))),
+        ("AIGC_ProduceID", str(aigc.get("ProduceID", ""))),
+        ("AIGC_ReservedCode1", str(aigc.get("ReservedCode1", ""))),
+        ("AIGC_ContentPropagator", str(aigc.get("ContentPropagator", ""))),
+        ("AIGC_PropagateID", str(aigc.get("PropagateID", ""))),
+        ("AIGC_ReservedCode2", str(aigc.get("ReservedCode2", ""))),
+    ]
+    prop_nodes = "".join(
+        f'<property fmtid="{_DOCX_CUSTOM_FMTID}" pid="{idx}" name="{xml_escape(k)}">'
+        f'<vt:lpwstr>{xml_escape(v)}</vt:lpwstr></property>'
+        for idx, (k, v) in enumerate(props_pairs, start=2)
+    )
+    custom_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" '
+        'xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">'
+        f"{prop_nodes}"
+        "</Properties>"
+    ).encode("utf-8")
+
+    out_buf = BytesIO()
+    with zipfile.ZipFile(BytesIO(docx_bytes), "r") as zin, zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "[Content_Types].xml":
+                ct_txt = data.decode("utf-8")
+                if "/docProps/custom.xml" not in ct_txt:
+                    override = f'<Override PartName="/docProps/custom.xml" ContentType="{_DOCX_CUSTOM_PROPS_CT}"/>'
+                    ct_txt = ct_txt.replace("</Types>", override + "</Types>", 1)
+                    data = ct_txt.encode("utf-8")
+            elif item.filename == "_rels/.rels":
+                rel_txt = data.decode("utf-8")
+                if "docProps/custom.xml" not in rel_txt:
+                    rid = "rIdGB45438Custom"
+                    rel_entry = f'<Relationship Id="{rid}" Type="{_DOCX_CUSTOM_PROPS_REL}" Target="docProps/custom.xml"/>'
+                    rel_txt = rel_txt.replace("</Relationships>", rel_entry + "</Relationships>", 1)
+                    data = rel_txt.encode("utf-8")
+            elif item.filename == "docProps/custom.xml":
+                continue
+            zout.writestr(item, data)
+        zout.writestr("docProps/custom.xml", custom_xml)
+    return out_buf.getvalue()

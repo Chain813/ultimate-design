@@ -192,7 +192,14 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["X-UD-Token", "Content-Disposition", "Retry-After"],
+        expose_headers=[
+            "X-UD-Token",
+            "Content-Disposition",
+            "Retry-After",
+            "X-UD-GB45438-Standard",
+            "X-UD-Target-CRS",
+            "X-UD-Roundtrip-Passed",
+        ],
     )
 
     # 2. Domain Routers (9 Routers)
