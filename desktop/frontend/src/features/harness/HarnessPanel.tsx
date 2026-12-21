@@ -773,6 +773,8 @@ export function HarnessPanel({
                   map={map}
                   workspace={workspace}
                   active={sectionTab === "delivery"}
+                  initialSubTab={initialSection === "delivery" ? initialSubTab : undefined}
+                  launchNonce={launchNonce}
                   onJumpSection={switchSection}
                 />
               </div>

@@ -26,6 +26,8 @@ import {
   resolveDeliverySource,
 } from "./s6Logic";
 import { listProposalTree, type ProposalTreeNode } from "./sp1Client";
+import { ReportingStudioPane } from "./ReportingStudioPane";
+import { DELIVERY_SUBTABS, normalizeDeliverySubTab, type DeliverySubTab } from "./deliveryStudioLogic";
 import type { HarnessWorkspaceState, WorkstationSection } from "./workspaceState";
 
 interface Props {
@@ -33,10 +35,22 @@ interface Props {
   map: MapLibre;
   workspace: HarnessWorkspaceState;
   active?: boolean;
+  initialSubTab?: string;
+  launchNonce?: number;
   onJumpSection?: (tab: WorkstationSection) => void;
 }
 
-export function DeliveryLoopPane({ project, map, workspace, active = true, onJumpSection }: Props) {
+export function DeliveryLoopPane({
+  project,
+  map,
+  workspace,
+  active = true,
+  initialSubTab,
+  launchNonce,
+  onJumpSection,
+}: Props) {
+  const [subTab, setSubTab] = useState<DeliverySubTab>(() => normalizeDeliverySubTab(initialSubTab) ?? "s6");
+  const [visitedReporting, setVisitedReporting] = useState<boolean>(() => normalizeDeliverySubTab(initialSubTab) === "reporting");
   const [savedStudies, setSavedStudies] = useState<S4SavedStudy[]>([]);
   const [treeNodes, setTreeNodes] = useState<ProposalTreeNode[]>([]);
   const [loadingContext, setLoadingContext] = useState(false);
@@ -81,6 +95,19 @@ export function DeliveryLoopPane({ project, map, workspace, active = true, onJum
     } finally {
       if (!signal?.aborted) setLoadingContext(false);
     }
+  };
+
+  useEffect(() => {
+    const next = normalizeDeliverySubTab(initialSubTab);
+    if (next) {
+      setSubTab(next);
+      if (next === "reporting") setVisitedReporting(true);
+    }
+  }, [initialSubTab, launchNonce]);
+
+  const switchSubTab = (next: DeliverySubTab) => {
+    setSubTab(next);
+    if (next === "reporting") setVisitedReporting(true);
   };
 
   useEffect(() => {
@@ -310,6 +337,32 @@ export function DeliveryLoopPane({ project, map, workspace, active = true, onJum
 
   return (
     <div className="flex flex-col gap-2.5 text-[11px]">
+      <div
+        role="group"
+        aria-label="交付工作台视图切换"
+        className="flex gap-0.5 rounded-[9px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-secondary,#efeff4)] p-0.5"
+      >
+        {DELIVERY_SUBTABS.map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            data-testid={`delivery-tab-${id}`}
+            aria-pressed={subTab === id}
+            className="flex-1 rounded-[7px] px-1.5 py-1.5 text-[10.5px] font-medium text-[var(--label-secondary,#6e6e73)] transition-colors duration-150 aria-pressed:bg-[var(--surface-paper,#ffffff)] aria-pressed:text-[var(--accent,#0071e3)] aria-pressed:shadow-2xs"
+            onClick={() => switchSubTab(id)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {visitedReporting && (
+        <div className={subTab === "reporting" ? "contents" : "hidden"} aria-hidden={subTab !== "reporting"}>
+          <ReportingStudioPane project={project} workspace={workspace} />
+        </div>
+      )}
+
+      <div className={subTab === "s6" ? "contents" : "hidden"} aria-hidden={subTab !== "s6"}>
       {busy && <p className="text-blue-700" role="status">{busy}…</p>}
       {error && <p className="rounded-lg bg-rose-50 p-2 text-rose-800" role="alert">{error}</p>}
       {notice && <p className="rounded-lg bg-emerald-50 p-2 text-emerald-800" role="status">{notice}</p>}
@@ -531,6 +584,7 @@ export function DeliveryLoopPane({ project, map, workspace, active = true, onJum
             往返通过 · {vecReceipt.target_crs} · {vecReceipt.roundtrip.driver} · 要素 {vecReceipt.roundtrip.actual_count}/{vecReceipt.roundtrip.expected_count}
           </div>
         )}
+      </div>
       </div>
     </div>
   );
