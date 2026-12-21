@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import closing
 from dataclasses import dataclass, field
 import json
 from threading import Lock, RLock
@@ -20,6 +21,7 @@ from desktop.backend.harness_r0.exports import encode_export
 from desktop.backend.harness_r0.field_data import with_field_data
 from desktop.backend.harness_r0.kernel import Run
 from desktop.backend.harness_r0.scope import active_project, load_scope, validate_scope
+from desktop.backend.harness_sp1.store import _DB_CONFIG, _DB_LOCK
 from desktop.backend.project_layer_settings import LayerConflict, _active_dir, _checked_file
 
 router = APIRouter(prefix="/api/v1/harness-r0", tags=["harness-r0"],
@@ -135,7 +137,7 @@ def _db(folder):
 
     path = _checked_file(folder / "harness-proposals.duckdb")
     _checked_file(folder / "harness-proposals.duckdb.wal")
-    return duckdb.connect(str(path))
+    return duckdb.connect(str(path), config=_DB_CONFIG)
 
 
 def _encode(value):
@@ -153,7 +155,12 @@ def _archived(rid=None):
         _checked_file(folder / "harness-proposals.duckdb.wal")
         if not path.is_file():
             return [] if rid is None else None
-        with duckdb.connect(str(path), read_only=True) as db:
+        with _DB_LOCK, closing(duckdb.connect(str(path), read_only=True, config=_DB_CONFIG)) as db:
+            has_tbl = db.execute(
+                "SELECT 1 FROM information_schema.tables WHERE table_schema='main' AND table_name='harness_saved' LIMIT 1"
+            ).fetchone()
+            if not has_tbl:
+                return [] if rid is None else None
             if rid is None:
                 return [{"run_ref":r, "mode":m, "skill_id":s, "artifact_ref":a} for r,m,s,a in db.execute(
                     "SELECT run_ref,mode,skill_id,artifact_ref FROM harness_saved WHERE project_id=? "
@@ -180,21 +187,25 @@ def _record(sess, receipt):
         raw = _encode(saved)
         if len(raw.encode("utf-8")) > 8 * 1024 * 1024:
             raise HTTPException(413, "方案数据过大，未保存。")
-        with _db(folder) as db:
+        with _DB_LOCK, closing(_db(folder)) as db:
             db.execute("BEGIN TRANSACTION")
-            db.execute("""CREATE TABLE IF NOT EXISTS harness_saved (
-                project_id VARCHAR, run_ref VARCHAR PRIMARY KEY,
-                mode VARCHAR, skill_id VARCHAR, artifact_ref VARCHAR, payload VARCHAR,
-                saved_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
-            old = db.execute("SELECT artifact_ref FROM harness_saved WHERE run_ref=?",
-                             [sess.run.run_ref]).fetchone()
-            if old is not None:
-                if old[0] != receipt["artifact_ref"]:
-                    raise HTTPException(409, "此版本已保存。要采纳另一个版本，请另建运行。")
-            else:
-                db.execute("INSERT INTO harness_saved(project_id,run_ref,mode,skill_id,artifact_ref,payload) VALUES (?,?,?,?,?,?)",
-                           [pid,sess.run.run_ref,sess.request.mode,sess.request.skill_id,receipt["artifact_ref"],raw])
-            db.execute("COMMIT")
+            try:
+                db.execute("""CREATE TABLE IF NOT EXISTS harness_saved (
+                    project_id VARCHAR, run_ref VARCHAR PRIMARY KEY,
+                    mode VARCHAR, skill_id VARCHAR, artifact_ref VARCHAR, payload VARCHAR,
+                    saved_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
+                old = db.execute("SELECT artifact_ref FROM harness_saved WHERE run_ref=?",
+                                 [sess.run.run_ref]).fetchone()
+                if old is not None:
+                    if old[0] != receipt["artifact_ref"]:
+                        raise HTTPException(409, "此版本已保存。要采纳另一个版本，请另建运行。")
+                else:
+                    db.execute("INSERT INTO harness_saved(project_id,run_ref,mode,skill_id,artifact_ref,payload) VALUES (?,?,?,?,?,?)",
+                               [pid,sess.run.run_ref,sess.request.mode,sess.request.skill_id,receipt["artifact_ref"],raw])
+                db.execute("COMMIT")
+            except Exception:
+                db.execute("ROLLBACK")
+                raise
 
 
 @router.get("/skills")

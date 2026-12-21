@@ -79,22 +79,33 @@ class MassingSaveBody(StrictBody):
     register_tree: StrictBool = True
 
 
+def _check_course_policy(
+    folder,
+    project_id: str,
+    *,
+    skill_id: str | None = None,
+    ai_mode: str | None = None,
+) -> None:
+    try:
+        from desktop.backend.harness_s5.course_templates import enforce_course_policy
+    except ImportError:
+        return
+    try:
+        enforce_course_policy(folder, project_id, skill_id=skill_id, ai_mode=ai_mode)
+    except StoreError as exc:
+        raise HTTPException(exc.status_code, exc.code) from exc
+
+
 @contextmanager
 def _project_locked(project_id: str):
-    engine, pid, folder = active_project(project_id)
-    try:
-        with engine._get_project_lock(pid), engine._lock:
-            _active_dir(engine, pid)
+    engine, pid, _folder = active_project(project_id)
+    with engine._get_project_lock(pid), engine._lock:
+        try:
+            folder = _active_dir(engine, pid)
             engine._get_connection(pid)
-            yield engine, folder
-    except (LayerConflict, OSError, ValueError, KeyError):
-        raise HTTPException(409, "工程已切换，请刷新页面后重试。") from None
-
-
-def _project_folder(project_id: str):
-    engine, pid, folder = active_project(project_id)
-    engine._get_connection(pid)
-    return engine, folder
+        except (LayerConflict, OSError, ValueError, KeyError):
+            raise HTTPException(409, "工程已切换，请刷新页面后重试。") from None
+        yield engine, folder
 
 
 def _resolve_parcel(engine, project_id: str, folder, parcel_ref: str):
@@ -113,10 +124,11 @@ def get_massing_parcels(project_id: str) -> dict[str, Any]:
 
 @router.post("/evaluate")
 def post_evaluate_massing(body: MassingEvaluateBody) -> dict[str, Any]:
-    # Note: evaluate_massing_comparison calls evaluate_rules_and_rag which calls pm.access() internally
-    # (acquiring project lock). So resolve parcel under _project_folder without outer re-entrant lock.
-    engine, folder = _project_folder(body.project_id)
-    parcel, protected = _resolve_parcel(engine, body.project_id, folder, body.parcel_ref)
+    # Acquire project lock strictly while reading workspace.duckdb & course policy,
+    # then release BEFORE evaluate_massing_comparison (which calls pm.access() -> acquires project lock).
+    with _project_locked(body.project_id) as (engine, folder):
+        _check_course_policy(folder, body.project_id, skill_id="massing_study")
+        parcel, protected = _resolve_parcel(engine, body.project_id, folder, body.parcel_ref)
     defaults = build_default_massing_variants(body.conditions)
     va = body.variant_a or defaults["variant_a"]
     vb = body.variant_b or defaults["variant_b"]
@@ -141,8 +153,10 @@ def post_evaluate_massing(body: MassingEvaluateBody) -> dict[str, Any]:
 
 @router.post("/propose-ai")
 def post_propose_massing_ai(body: MassingAiProposeBody) -> dict[str, Any]:
-    engine, folder = _project_folder(body.project_id)
-    parcel, protected = _resolve_parcel(engine, body.project_id, folder, body.parcel_ref)
+    # Resolve parcel & enforce teacher course policy under lock, then release before outbound HTTPS / pm.access().
+    with _project_locked(body.project_id) as (engine, folder):
+        _check_course_policy(folder, body.project_id, skill_id="massing_study", ai_mode="deepseek_redacted")
+        parcel, protected = _resolve_parcel(engine, body.project_id, folder, body.parcel_ref)
     try:
         proposal = propose_massing_params_with_deepseek(
             parcel["geometry"],
@@ -180,21 +194,21 @@ def post_propose_massing_ai(body: MassingAiProposeBody) -> dict[str, Any]:
 
 @router.post("/white-model-preview")
 def post_massing_white_model(body: MassingWhiteModelBody):
-    engine, folder = _project_folder(body.project_id)
-    parcel, _ = _resolve_parcel(engine, body.project_id, folder, body.parcel_ref)
-    try:
-        png_bytes, _meta = render_massing_white_model(
-            engine,
-            body.project_id,
-            parcel["geometry"],
-            body.massing_fc,
-            mode=body.mode,
-            view_preset=body.view_preset,
-            width=body.width,
-            height=body.height,
-        )
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+    with _project_locked(body.project_id) as (engine, folder):
+        parcel, _ = _resolve_parcel(engine, body.project_id, folder, body.parcel_ref)
+        try:
+            png_bytes, _meta = render_massing_white_model(
+                engine,
+                body.project_id,
+                parcel["geometry"],
+                body.massing_fc,
+                mode=body.mode,
+                view_preset=body.view_preset,
+                width=body.width,
+                height=body.height,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
     return Response(
         content=png_bytes,
         media_type="image/png",
@@ -204,14 +218,43 @@ def post_massing_white_model(body: MassingWhiteModelBody):
 
 @router.post("/save")
 def post_save_massing_study(body: MassingSaveBody) -> dict[str, Any]:
-    with _project_locked(body.project_id) as (_engine, folder):
+    with _project_locked(body.project_id) as (engine, folder):
+        _check_course_policy(
+            folder,
+            body.project_id,
+            skill_id="massing_study",
+            ai_mode="deepseek_redacted" if body.origin in ("ai", "ai_edited") else None,
+        )
+        parcel, protected = _resolve_parcel(engine, body.project_id, folder, body.parcel_ref)
+        comp_in = body.comparison if isinstance(body.comparison, dict) else {}
+        va_raw = (comp_in.get("variant_a") or {}).get("params") if isinstance(comp_in.get("variant_a"), dict) else None
+        vb_raw = (comp_in.get("variant_b") or {}).get("params") if isinstance(comp_in.get("variant_b"), dict) else None
+        if not isinstance(va_raw, dict) or not isinstance(vb_raw, dict):
+            raise HTTPException(422, "MASSING_PARAMS_REQUIRED_FOR_SAVE")
         try:
-            return MassingStudyStore(folder, body.project_id).save_study(
-                parcel_ref=body.parcel_ref,
-                parcel_name=body.parcel_name,
+            # Always re-evaluate server-side from authoritative parcel geometry + submitted params so
+            # clients cannot forge `status="ok"`, fake `far`, or suppress regulatory violations.
+            verified_comp = evaluate_massing_comparison(
+                engine,
+                body.project_id,
+                parcel["geometry"],
+                parcel["parcel_ref"],
+                parcel["name"],
+                body.conditions,
+                va_raw,
+                vb_raw,
                 origin=body.origin,
-                conditions=body.conditions,
-                comparison=body.comparison,
+                protected_geoms=protected,
+                auto_repair=False,
+                include_rag=False,
+            )
+            verified_comp["server_verified"] = True
+            return MassingStudyStore(folder, body.project_id).save_study(
+                parcel_ref=parcel["parcel_ref"],
+                parcel_name=parcel["name"],
+                origin=body.origin,
+                conditions=verified_comp["conditions"],
+                comparison=verified_comp,
                 boundary_revision=body.boundary_revision,
                 project_version=body.project_version,
                 register_tree=body.register_tree,
@@ -220,6 +263,8 @@ def post_save_massing_study(body: MassingSaveBody) -> dict[str, Any]:
             )
         except StoreError as exc:
             raise HTTPException(exc.status_code, exc.code) from exc
+        except (ContractError, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from exc
 
 
 @router.get("/studies")

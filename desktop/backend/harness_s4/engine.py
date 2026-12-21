@@ -33,7 +33,7 @@ from shapely.geometry import Polygon, box, mapping, shape
 
 from desktop.backend.harness_r0 import spatial
 from desktop.backend.harness_r0.contracts import ContractError, MAX_REPLY_BYTES, canonical, digest, strict_json
-from desktop.backend.harness_r0.provider import _DEEPSEEK_PATH, _deepseek_profile
+from desktop.backend.harness_r0.provider import _DEEPSEEK_PATH, _QUANTITY, _deepseek_profile
 from desktop.backend.harness_sp1.store import (
     ProposalTreeStore,
     StoreError,
@@ -54,6 +54,12 @@ ALLOWED_LAYOUTS = frozenset({"courtyard", "row_bars", "point_towers", "podium_to
 _COORD_FORBIDDEN_KEYS = frozenset({
     "coordinates", "geometry", "geojson", "polygon", "points", "rings", "bbox", "lat", "lon", "x", "y",
 })
+_COORD_PAIR_RE = re.compile(r"-?\d{1,3}\.\d{2,}\s*[,， ]\s*-?\d{1,3}\.\d{2,}")
+_UNSAFE_TEXT_RE = re.compile(
+    r"[\\/@<>\x00-\x1f]|(?:api[_-]?key|bearer|ud_live_|ud_dev_|sk-)",
+    re.I,
+)
+_SAFE_RATIONALE_FALLBACK = "纯定性空间形态与退线意向说明（具体数值以本地机算校验结果为准）。"
 _ALLOWED_PARAM_KEYS = frozenset({
     "layout_type",
     "orientation_deg",
@@ -258,7 +264,17 @@ def sanitize_massing_params(raw: dict[str, Any], *, strict_no_coords: bool = Tru
     else:
         pmix = {"residential_pct": 50, "commercial_pct": 30, "public_service_pct": 20}
 
-    rationale = str(raw.get("rationale") or "").strip()[:160]
+    raw_rationale = str(raw.get("rationale") or "").strip()[:160]
+    if strict_no_coords and raw_rationale and _COORD_PAIR_RE.search(raw_rationale):
+        raise ContractError("COORDINATES_FORBIDDEN_IN_MASSING_PARAMS")
+    if raw_rationale and (
+        _QUANTITY.search(raw_rationale)
+        or _UNSAFE_TEXT_RE.search(raw_rationale)
+        or _COORD_PAIR_RE.search(raw_rationale)
+    ):
+        rationale = _SAFE_RATIONALE_FALLBACK
+    else:
+        rationale = raw_rationale
     return {
         "layout_type": layout,
         "orientation_deg": orient,
@@ -279,7 +295,8 @@ def list_massing_parcels(engine, project_id: str, folder: Path) -> dict[str, Any
     parcels: list[dict[str, Any]] = []
     protected_geoms: list[dict[str, Any]] = []
 
-    with closing(engine._connections[project_id].cursor()) as db:
+    conn = engine._get_connection(project_id)
+    with closing(conn.cursor()) as db:
         # 1. Protected historical buildings from workspace.duckdb (read-only)
         if _table_exists(db, "buildings"):
             bcols = _table_columns(db, "buildings")
@@ -297,15 +314,68 @@ def list_massing_parcels(engine, project_id: str, folder: Path) -> dict[str, Any
                     except Exception:
                         continue
 
-        # 2. Parcels from plots or fused_plots
-        table = "fused_plots" if _table_exists(db, "fused_plots") else ("plots" if _table_exists(db, "plots") else None)
+        # 2. Regulatory defaults from plot_massing_schemes (joined on plot_id) + optional fused_plots fallbacks
+        schemes_by_pid: dict[str, dict[str, Any]] = {}
+        if _table_exists(db, "plot_massing_schemes"):
+            scols = _table_columns(db, "plot_massing_schemes")
+            if "plot_id" in scols:
+                hl_s = "height_limit_m" if "height_limit_m" in scols else "NULL"
+                sb_s = "setback_m" if "setback_m" in scols else "NULL"
+                far_s = "target_far" if "target_far" in scols else "NULL"
+                bcr_s = "target_bcr" if "target_bcr" in scols else "NULL"
+                grn_s = "target_green_ratio" if "target_green_ratio" in scols else "NULL"
+                for sr in db.execute(
+                    f"SELECT plot_id, {hl_s}, {sb_s}, {far_s}, {bcr_s}, {grn_s} FROM plot_massing_schemes"
+                ).fetchall():
+                    schemes_by_pid[str(sr[0])] = {
+                        "height_limit_m": _opt_float(sr[1]),
+                        "setback_m": _opt_float(sr[2]),
+                        "target_far": _opt_float(sr[3]),
+                        "target_bcr": _opt_float(sr[4]),
+                        "target_green_ratio": _opt_float(sr[5]),
+                    }
+
+        has_fused = _table_exists(db, "fused_plots")
+        fcols = _table_columns(db, "fused_plots") if has_fused else set()
+        fused_defaults_by_pid: dict[str, dict[str, Any]] = {}
+        if has_fused and "plot_id" in fcols and (fcols & {"name", "height_limit_m", "setback_m", "target_far", "target_bcr"}):
+            fn_c = "name" if "name" in fcols else "NULL"
+            hl_f = "height_limit_m" if "height_limit_m" in fcols else "NULL"
+            sb_f = "setback_m" if "setback_m" in fcols else "NULL"
+            far_f = "target_far" if "target_far" in fcols else "NULL"
+            bcr_f = "target_bcr" if "target_bcr" in fcols else "NULL"
+            for fr in db.execute(
+                f"SELECT plot_id, {fn_c}, {hl_f}, {sb_f}, {far_f}, {bcr_f} FROM fused_plots"
+            ).fetchall():
+                fused_defaults_by_pid[str(fr[0])] = {
+                    "name": str(fr[1]).strip() if fr[1] is not None else "",
+                    "height_limit_m": _opt_float(fr[2]),
+                    "setback_m": _opt_float(fr[3]),
+                    "target_far": _opt_float(fr[4]),
+                    "target_bcr": _opt_float(fr[5]),
+                }
+
+        # 3. Parcels from `plots` (real SpatialEngineV2 geometry table),
+        #    falling back to `fused_plots` ONLY when `fused_plots` actually has a `geom` column.
+        has_plots = _table_exists(db, "plots")
+        pcols = _table_columns(db, "plots") if has_plots else set()
+        table: str | None = None
+        tcols: set[str] = set()
+        if has_plots and "geom" in pcols and "plot_id" in pcols:
+            plots_cnt = int(db.execute("SELECT COUNT(*) FROM plots WHERE geom IS NOT NULL").fetchone()[0] or 0)
+            if plots_cnt > 0 or not (has_fused and "geom" in fcols and "plot_id" in fcols):
+                table, tcols = "plots", pcols
+            else:
+                table, tcols = "fused_plots", fcols
+        elif has_fused and "geom" in fcols and "plot_id" in fcols:
+            table, tcols = "fused_plots", fcols
+
         if table:
-            pcols = _table_columns(db, table)
-            name_col = "name" if "name" in pcols else "CAST(plot_id AS VARCHAR)"
-            hl_col = "height_limit_m" if "height_limit_m" in pcols else "NULL"
-            sb_col = "setback_m" if "setback_m" in pcols else "NULL"
-            far_col = "target_far" if "target_far" in pcols else "NULL"
-            bcr_col = "target_bcr" if "target_bcr" in pcols else "NULL"
+            name_col = "name" if "name" in tcols else "CAST(plot_id AS VARCHAR)"
+            hl_col = "height_limit_m" if "height_limit_m" in tcols else "NULL"
+            sb_col = "setback_m" if "setback_m" in tcols else "NULL"
+            far_col = "target_far" if "target_far" in tcols else "NULL"
+            bcr_col = "target_bcr" if "target_bcr" in tcols else "NULL"
             rows = db.execute(
                 f"SELECT plot_id, {name_col}, {hl_col}, {sb_col}, {far_col}, {bcr_col}, ST_AsGeoJSON(geom) "
                 f"FROM {table} WHERE geom IS NOT NULL ORDER BY plot_id"
@@ -321,20 +391,38 @@ def list_massing_parcels(engine, project_id: str, folder: Path) -> dict[str, Any
                     area_m2 = round(float(plane.project(g).area), 2)
                 except Exception:
                     continue
-                bcr_raw = _opt_float(r[5])
+                pid_key = str(r[0])
+                sch = schemes_by_pid.get(pid_key) or {}
+                fdef = fused_defaults_by_pid.get(pid_key) or {}
+
+                def _pick(sch_key: str, col_val: Any, fused_key: str) -> float | None:
+                    if sch.get(sch_key) is not None:
+                        return sch[sch_key]
+                    cv = _opt_float(col_val)
+                    if cv is not None:
+                        return cv
+                    return fdef.get(fused_key)
+
+                bcr_raw = _pick("target_bcr", r[5], "target_bcr")
                 bcr_pct = round(bcr_raw * 100.0, 2) if (bcr_raw is not None and bcr_raw <= 1.0) else bcr_raw
+                grn_raw = sch.get("target_green_ratio")
+                grn_pct = round(grn_raw * 100.0, 2) if (grn_raw is not None and grn_raw <= 1.0) else grn_raw
+                defaults_dict: dict[str, Any] = {
+                    "max_height_m": _pick("height_limit_m", r[2], "height_limit_m"),
+                    "min_setback_m": _pick("setback_m", r[3], "setback_m"),
+                    "max_far": _pick("target_far", r[4], "target_far"),
+                    "max_density_pct": bcr_pct,
+                }
+                if grn_pct is not None:
+                    defaults_dict["min_green_ratio_pct"] = grn_pct
+                raw_name = str(r[1] or "").strip() or fdef.get("name") or f"地块 {r[0]}"
                 parcels.append({
                     "parcel_ref": f"plot_{r[0]}",
-                    "plot_id": str(r[0]),
-                    "name": str(r[1] or f"地块 {r[0]}"),
+                    "plot_id": pid_key,
+                    "name": raw_name,
                     "source": table,
                     "area_m2": area_m2,
-                    "defaults": {
-                        "max_height_m": _opt_float(r[2]),
-                        "min_setback_m": _opt_float(r[3]),
-                        "max_far": _opt_float(r[4]),
-                        "max_density_pct": bcr_pct,
-                    },
+                    "defaults": defaults_dict,
                     "geometry": mapping(g),
                 })
 
@@ -1005,6 +1093,7 @@ def evaluate_massing_comparison(
     protected_geoms: list[dict[str, Any]] | None = None,
     auto_repair: bool = False,
     max_repair_rounds: int = MAX_REPAIR_ROUNDS,
+    include_rag: bool = True,
 ) -> dict[str, Any]:
     """Evaluate & compare Variant A vs Variant B under identical parcel geometry & planning conditions."""
     cond = sanitize_planning_conditions(conditions_raw)
@@ -1033,23 +1122,32 @@ def evaluate_massing_comparison(
         res_b["repair_history"] = []
         res_b["repair_rounds_used"] = 0
 
-    # Cross-check SP2 declarative rules on Variant A for normative traceability
-    rules_a = evaluate_rules_and_rag(
-        engine,
-        project_id,
-        skill_id="massing_study",
-        metrics={
-            "far": res_a["metrics"]["far"],
-            "building_density_pct": res_a["metrics"]["building_density_pct"],
-            "height_m": res_a["metrics"]["max_height_m"],
-            "green_ratio_pct": res_a["metrics"]["green_ratio_pct"],
-            "setback_m": res_a["metrics"]["actual_min_setback_m"],
-            "protected_conflict_count": res_a["metrics"]["protected_conflict_count"],
-            "discussion_removal_ratio_pct": res_a["metrics"]["demolition_ratio_pct"],
-        },
-        planning_conditions=cond,
-        top_k=3,
-    )
+    def _run_normative(res: dict[str, Any]) -> dict[str, Any]:
+        rules = evaluate_rules_and_rag(
+            engine,
+            project_id,
+            skill_id="massing_study",
+            metrics={
+                "far": res["metrics"]["far"],
+                "building_density_pct": res["metrics"]["building_density_pct"],
+                "height_m": res["metrics"]["max_height_m"],
+                "green_ratio_pct": res["metrics"]["green_ratio_pct"],
+                "setback_m": res["metrics"]["actual_min_setback_m"],
+                "protected_conflict_count": res["metrics"]["protected_conflict_count"],
+                "discussion_removal_ratio_pct": res["metrics"]["demolition_ratio_pct"],
+            },
+            planning_conditions=cond,
+            top_k=3,
+        )
+        return {
+            "status": rules["status"],
+            "summary": rules["summary"],
+            "retrieved_clauses": rules["retrieved_clauses"],
+        }
+
+    # Cross-check SP2 declarative rules on BOTH Variant A and Variant B for normative traceability
+    norm_a = _run_normative(res_a) if include_rag else None
+    norm_b = _run_normative(res_b) if include_rag else None
 
     def _diff(key: str) -> float | None:
         va, vb = res_a["metrics"].get(key), res_b["metrics"].get(key)
@@ -1074,11 +1172,8 @@ def evaluate_massing_comparison(
             "max_height_m": _diff("max_height_m"),
             "total_gfa_m2": _diff("total_gfa_m2"),
         },
-        "normative_check_a": {
-            "status": rules_a["status"],
-            "summary": rules_a["summary"],
-            "retrieved_clauses": rules_a["retrieved_clauses"],
-        },
+        "normative_check_a": norm_a,
+        "normative_check_b": norm_b,
         "disclaimer": LEGAL_DISCLAIMER,
     }
 
@@ -1106,6 +1201,11 @@ def propose_massing_params_with_deepseek(
     span_x = round(max(maxx - minx, 1.0), 1)
     span_y = round(max(maxy - miny, 1.0), 1)
 
+    raw_goal = str(design_goal or "").strip()
+    if raw_goal and (_UNSAFE_TEXT_RE.search(raw_goal) or _COORD_PAIR_RE.search(raw_goal)):
+        raise ContractError("INVALID_DESIGN_GOAL")
+    clean_goal = raw_goal[:120] if raw_goal else "对比围合院落与退台塔楼两种城市更新体块组织"
+
     # Anonymized geometry-free payload: NO coordinates, NO filenames, NO private material text
     wire_payload = {
         "parcel_summary": {
@@ -1120,7 +1220,7 @@ def propose_massing_params_with_deepseek(
             for k in ("max_far", "min_far", "max_density_pct", "min_green_ratio_pct", "max_height_m", "min_setback_m")
             if cond.get(k) is not None
         },
-        "design_goal": str(design_goal or "对比围合院落与退台塔楼两种城市更新体块组织").strip()[:120],
+        "design_goal": clean_goal,
     }
 
     req_body = {
@@ -1203,7 +1303,8 @@ def render_massing_white_model(
     kept_buildings: list[dict[str, Any]] = []
     roads: list[dict[str, Any]] = []
     boundary_rings: list[list[tuple[float, float]]] = []
-    with closing(engine._connections[project_id].cursor()) as db:
+    conn = engine._get_connection(project_id)
+    with closing(conn.cursor()) as db:
         if _table_exists(db, "boundary"):
             for (gj,) in db.execute("SELECT ST_AsGeoJSON(geom) FROM boundary WHERE geom IS NOT NULL").fetchall():
                 if not gj:
@@ -1335,22 +1436,24 @@ class MassingStudyStore:
     ) -> dict[str, Any]:
         sid = f"s4_{uuid4().hex[:12]}"
         now = _now_iso()
-        chosen = comparison.get("variant_a" if selected_variant == "A" else "variant_b") or {}
+        selected_var = "B" if str(selected_variant).upper() == "B" else "A"
+        chosen = comparison.get("variant_a" if selected_var == "A" else "variant_b") or {}
+        comparison_to_store = {**comparison, "selected_variant": selected_var}
         tree_node_id: str | None = None
         if register_tree:
-            snap_digest = digest([self.project_id, parcel_ref, selected_variant, chosen.get("metrics")])
+            snap_digest = digest([self.project_id, parcel_ref, selected_var, chosen.get("metrics")])
             node = ProposalTreeStore(self.folder, self.project_id).register_node(
                 skill_id="massing_study",
                 run_ref=sid,
-                title=(title or f"S4 体块方案 {selected_variant} · {parcel_name}")[:120],
-                branch_label=f"massing-{selected_variant.lower()}",
+                title=(title or f"S4 体块方案 {selected_var} · {parcel_name}")[:120],
+                branch_label=f"massing-{selected_var.lower()}",
                 snapshot_digest=snap_digest,
                 boundary_revision=boundary_revision,
                 project_version=project_version,
                 origin=origin if origin in ("human", "ai", "ai_edited") else "human",
                 status="saved" if chosen.get("status") == "ok" else "blocked",
                 metrics=chosen.get("metrics") or {},
-                payload={"study_id": sid, "parcel_ref": parcel_ref, "selected_variant": selected_variant},
+                payload={"study_id": sid, "parcel_ref": parcel_ref, "selected_variant": selected_var},
             )
             tree_node_id = node["node_id"]
 
@@ -1375,12 +1478,12 @@ class MassingStudyStore:
                         boundary_revision,
                         project_version,
                         _encode(conditions),
-                        _encode(comparison),
+                        _encode(comparison_to_store),
                         tree_node_id,
                         now,
                     ],
                 )
-        return {"study_id": sid, "tree_node_id": tree_node_id, "created_at": now}
+        return {"study_id": sid, "tree_node_id": tree_node_id, "selected_variant": selected_var, "created_at": now}
 
     def list_studies(self, limit: int = 30) -> list[dict[str, Any]]:
         cap = max(1, min(100, int(limit)))
@@ -1401,18 +1504,20 @@ class MassingStudyStore:
                     """,
                     [self.project_id, cap],
                 ).fetchall()
-                return [
-                    {
+                items: list[dict[str, Any]] = []
+                for r in rows:
+                    comp = json.loads(r[7])
+                    items.append({
                         "study_id": r[0],
                         "parcel_ref": r[1],
                         "parcel_name": r[2],
                         "origin": r[3],
+                        "selected_variant": comp.get("selected_variant", "A"),
                         "boundary_revision": r[4],
                         "project_version": r[5],
                         "conditions": json.loads(r[6]),
-                        "comparison": json.loads(r[7]),
+                        "comparison": comp,
                         "tree_node_id": r[8],
                         "created_at": r[9],
-                    }
-                    for r in rows
-                ]
+                    })
+                return items

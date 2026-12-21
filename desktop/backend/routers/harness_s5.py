@@ -1,6 +1,8 @@
 """SP5 Harness router: S5 stakeholder negotiation, teacher course templates, student audit, and loopback read-only MCP."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from threading import Lock
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -23,12 +25,17 @@ from desktop.backend.harness_s5.negotiation import (
 )
 from desktop.backend.harness_s5.readonly_mcp import MCP_READONLY_TOOLS, ReadOnlyHarnessMCPServer
 from desktop.backend.harness_sp1.store import StoreError
+from desktop.backend.project_layer_settings import LayerConflict, _active_dir
 
 router = APIRouter(
     prefix="/api/v1/harness-s5",
     tags=["harness-s5"],
     dependencies=[Depends(verify_session_token)],
 )
+
+# Process-level bounded read-only MCP audit log (persists across loopback HTTP RPC calls)
+_MCP_AUDIT_LOCK = Lock()
+_MCP_AUDIT_LOG: list[dict[str, Any]] = []
 
 
 class StrictBody(BaseModel):
@@ -71,36 +78,72 @@ class McpRpcBody(StrictBody):
     rpc: dict[str, Any]
 
 
-@router.get("/demands")
-def get_demands(project_id: str) -> dict[str, Any]:
-    _engine, pid, folder = active_project(project_id)
-    store = NegotiationStore(folder, pid)
-    return {"project_id": pid, "demands": store.list_demands(), "rounds": store.list_rounds()}
-
-
-@router.post("/demands")
-def post_demand(body: DemandCreateBody) -> dict[str, Any]:
-    _engine, pid, folder = active_project(body.project_id)
+def _check_course_policy(
+    folder,
+    project_id: str,
+    *,
+    skill_id: str | None = None,
+    ai_mode: str | None = None,
+) -> None:
     try:
-        item = NegotiationStore(folder, pid).add_demand(
-            stakeholder_group=body.stakeholder_group,
-            stakeholder_label=body.stakeholder_label,
-            target_stable_uid=body.target_stable_uid,
-            priority=body.priority,
-            intent=body.intent,
-            summary=body.summary,
-            evidence_ref=body.evidence_ref,
-        )
-        return {"status": "ok", "item": item}
+        from desktop.backend.harness_s5.course_templates import enforce_course_policy
+    except ImportError:
+        return
+    try:
+        enforce_course_policy(folder, project_id, skill_id=skill_id, ai_mode=ai_mode)
     except StoreError as exc:
         raise HTTPException(exc.status_code, exc.code) from exc
 
 
+@contextmanager
+def _project_locked(project_id: str):
+    engine, pid, _folder = active_project(project_id)
+    with engine._get_project_lock(pid), engine._lock:
+        try:
+            folder = _active_dir(engine, pid)
+        except (LayerConflict, OSError, ValueError, KeyError):
+            raise HTTPException(409, "工程已切换，请刷新页面后重试。") from None
+        yield engine, pid, folder
+
+
+@router.get("/demands")
+def get_demands(project_id: str) -> dict[str, Any]:
+    with _project_locked(project_id) as (_engine, pid, folder):
+        store = NegotiationStore(folder, pid)
+        return {"project_id": pid, "demands": store.list_demands(), "rounds": store.list_rounds()}
+
+
+@router.post("/demands")
+def post_demand(body: DemandCreateBody) -> dict[str, Any]:
+    with _project_locked(body.project_id) as (_engine, pid, folder):
+        _check_course_policy(folder, pid, skill_id="negotiation")
+        try:
+            item = NegotiationStore(folder, pid).add_demand(
+                stakeholder_group=body.stakeholder_group,
+                stakeholder_label=body.stakeholder_label,
+                target_stable_uid=body.target_stable_uid,
+                priority=body.priority,
+                intent=body.intent,
+                summary=body.summary,
+                evidence_ref=body.evidence_ref,
+            )
+            return {"status": "ok", "item": item}
+        except StoreError as exc:
+            raise HTTPException(exc.status_code, exc.code) from exc
+
+
 @router.post("/negotiation/evaluate")
 def post_evaluate_negotiation(body: NegotiationRoundBody) -> dict[str, Any]:
-    _engine, pid, folder = active_project(body.project_id)
-    store = NegotiationStore(folder, pid)
-    demands = store.list_demands()
+    # Enforce course policy and snapshot demands under project lock, then release before optional DeepSeek call.
+    with _project_locked(body.project_id) as (_engine, pid, folder):
+        _check_course_policy(
+            folder,
+            pid,
+            skill_id="negotiation",
+            ai_mode="deepseek_redacted" if body.use_deepseek_mediation else None,
+        )
+        demands = NegotiationStore(folder, pid).list_demands()
+
     res = evaluate_negotiation_round(demands, body.variant_a_actions, body.variant_b_actions)
     mediation = None
     origin = "human"
@@ -115,22 +158,23 @@ def post_evaluate_negotiation(body: NegotiationRoundBody) -> dict[str, Any]:
             raise HTTPException(status, str(exc)) from exc
     res["mediation"] = mediation
     if body.save_round:
-        saved = store.save_round(
-            title=body.title,
-            origin=origin,
-            result=res,
-            register_tree=body.register_tree,
-            boundary_revision=body.boundary_revision,
-            project_version=body.project_version,
-        )
-        res["saved_round"] = saved
+        with _project_locked(body.project_id) as (_engine, pid, folder):
+            saved = NegotiationStore(folder, pid).save_round(
+                title=body.title,
+                origin=origin,
+                result=res,
+                register_tree=body.register_tree,
+                boundary_revision=body.boundary_revision,
+                project_version=body.project_version,
+            )
+            res["saved_round"] = saved
     return res
 
 
 @router.get("/course-template")
 def get_course_template(project_id: str, fmt: Literal["yaml", "json"] = "yaml") -> dict[str, Any]:
-    _engine, pid, folder = active_project(project_id)
-    saved = CourseTemplateStore(folder, pid).get_template()
+    with _project_locked(project_id) as (_engine, pid, folder):
+        saved = CourseTemplateStore(folder, pid).get_template()
     tpl = saved["template"] if saved else build_default_course_template()
     return {
         "project_id": pid,
@@ -143,33 +187,46 @@ def get_course_template(project_id: str, fmt: Literal["yaml", "json"] = "yaml") 
 
 @router.post("/course-template/import")
 def post_import_course_template(body: CourseTemplateImportBody) -> dict[str, Any]:
-    _engine, pid, folder = active_project(body.project_id)
-    try:
-        parsed = parse_course_template(body.content, fmt=body.format)
-        saved = CourseTemplateStore(folder, pid).save_template(parsed)
-        return {
-            "status": "ok",
-            **saved,
-            "serialized": export_course_template(saved["template"], fmt=body.format),
-        }
-    except (ValueError, StoreError) as exc:
-        raise HTTPException(422, str(exc)) from exc
+    with _project_locked(body.project_id) as (_engine, pid, folder):
+        try:
+            parsed = parse_course_template(body.content, fmt=body.format)
+            saved = CourseTemplateStore(folder, pid).save_template(parsed)
+            return {
+                "status": "ok",
+                **saved,
+                "serialized": export_course_template(saved["template"], fmt=body.format),
+            }
+        except (ValueError, StoreError) as exc:
+            raise HTTPException(422, str(exc)) from exc
 
 
 @router.get("/student-audit")
 def get_student_audit(project_id: str) -> dict[str, Any]:
-    _engine, pid, folder = active_project(project_id)
-    return build_student_submission_audit(folder, pid)
+    with _project_locked(project_id) as (_engine, pid, folder):
+        return build_student_submission_audit(folder, pid)
 
 
 @router.get("/mcp/tools")
 def get_mcp_tools(project_id: str) -> dict[str, Any]:
-    _engine, pid, _folder = active_project(project_id)
-    return {"project_id": pid, "read_only": True, "tools": MCP_READONLY_TOOLS}
+    with _project_locked(project_id) as (_engine, pid, _folder):
+        with _MCP_AUDIT_LOCK:
+            audit_count = len(_MCP_AUDIT_LOG)
+        return {
+            "project_id": pid,
+            "read_only": True,
+            "tools": MCP_READONLY_TOOLS,
+            "audit_log_count": audit_count,
+        }
 
 
 @router.post("/mcp/rpc")
 def post_mcp_rpc(body: McpRpcBody) -> dict[str, Any]:
-    _engine, pid, folder = active_project(body.project_id)
-    srv = ReadOnlyHarnessMCPServer(folder, pid)
-    return srv.handle_request(body.rpc)
+    with _project_locked(body.project_id) as (engine, pid, folder):
+        srv = ReadOnlyHarnessMCPServer(
+            folder,
+            pid,
+            engine=engine,
+            audit_log=_MCP_AUDIT_LOG,
+            audit_lock=_MCP_AUDIT_LOCK,
+        )
+        return srv.handle_request(body.rpc)

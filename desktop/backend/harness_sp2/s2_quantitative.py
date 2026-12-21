@@ -55,6 +55,46 @@ def _num(val: Any) -> bool:
     return isfinite(float(val))
 
 
+def _safe_json_loads(raw: Any, default: Any) -> Any:
+    if not isinstance(raw, str) or not raw.strip():
+        return default
+    try:
+        return json.loads(raw)
+    except Exception:
+        return default
+
+
+def _load_stage_bus_mpi_scores(db, engine) -> dict[str, float]:
+    """Read verified AHP-MPI scores from stage_bus (stage_code='05', key='mpi_ranking')."""
+    if not engine._table_exists(db, "stage_bus"):
+        return {}
+    row = db.execute(
+        """
+        SELECT payload_json FROM main.stage_bus
+        WHERE stage_code = '05' AND key = 'mpi_ranking'
+        LIMIT 1
+        """
+    ).fetchone()
+    if not row or not row[0]:
+        return {}
+    payload = _safe_json_loads(row[0], None)
+    if isinstance(payload, dict):
+        items = payload.get("ranking") or payload.get("mpi_ranking") or []
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        return {}
+    scores: dict[str, float] = {}
+    for entry in items:
+        if not isinstance(entry, dict) or entry.get("simulated") is True:
+            continue
+        pid = entry.get("plot_id")
+        val = entry.get("mpi_score")
+        if pid is not None and _num(val) and 0.0 <= float(val) <= 100.0:
+            scores[str(pid)] = round(float(val), 3)
+    return scores
+
+
 def _table_columns(db, table_name: str) -> set[str]:
     rows = db.execute(
         """
@@ -103,11 +143,16 @@ def run_quantitative_diagnosis(
     if len(rows) > MAX_PROJECT_FEATURES or sum(len(wkb) for _, _, wkb in rows) > MAX_RAW_BYTES:
         raise HTTPException(413, "研究红线复杂度超出诊断限额。")
 
-    with closing(engine._connections[project_id].cursor()) as db:
-        entry = db.execute(
-            "SELECT payload_json FROM main.stage_bus WHERE stage_code='00' AND key='layer_source_boundary'"
-        ).fetchone()
-        provenance = json.loads(entry[0]) if entry else {}
+    conn = engine._get_connection(project_id)
+    with closing(conn.cursor()) as db:
+        entry = (
+            db.execute(
+                "SELECT payload_json FROM main.stage_bus WHERE stage_code='00' AND key='layer_source_boundary'"
+            ).fetchone()
+            if engine._table_exists(db, "stage_bus")
+            else None
+        )
+        provenance = _safe_json_loads(entry[0], {}) if entry else {}
         if (not isinstance(provenance, dict)
                 or provenance.get("origin") != "explicit_import"
                 or provenance.get("revision") != boundary_revision
@@ -145,10 +190,22 @@ def run_quantitative_diagnosis(
         # 1. Read road_syntax_v2 (reusing spatial_syntax_engine output)
         roads_imported = _explicit_layer(db, "roads")
         gvi_imported = _explicit_layer(db, "gvi")
-        syntax_meta_row = db.execute(
-            "SELECT payload_json FROM main.stage_bus WHERE stage_code='04' AND key='spatial_syntax_summary'"
-        ).fetchone()
-        syntax_meta = json.loads(syntax_meta_row[0]) if syntax_meta_row else {}
+        syntax_meta: dict[str, Any] = {}
+        if engine._table_exists(db, "stage_bus"):
+            syntax_meta_row = db.execute(
+                """
+                SELECT payload_json FROM main.stage_bus
+                WHERE (stage_code = '04' AND key IN ('spatial_syntax', 'spatial_syntax_summary'))
+                   OR (stage_code = '03' AND key IN ('spatial_syntax', 'spatial_syntax_summary'))
+                ORDER BY
+                    CASE stage_code WHEN '04' THEN 0 ELSE 1 END,
+                    CASE key WHEN 'spatial_syntax' THEN 0 ELSE 1 END
+                LIMIT 1
+                """
+            ).fetchone()
+            parsed_syntax = _safe_json_loads(syntax_meta_row[0], {}) if syntax_meta_row else {}
+            if isinstance(parsed_syntax, dict):
+                syntax_meta = parsed_syntax
         osm_included = syntax_meta.get("include_osm_context") is True
 
         roads_list: list[dict[str, Any]] = []
@@ -237,11 +294,45 @@ def run_quantitative_diagnosis(
                     "evidence_refs": [ev],
                 }
 
-        # 3. Read plot AHP-MPI diagnostics (from fused_plots or plots)
+        # 3. Read plot AHP-MPI diagnostics (real SpatialEngineV2 schema: geometry from `plots`,
+        #    falling back to `fused_plots` ONLY when `fused_plots` actually has a `geom` column;
+        #    AHP-MPI scores from table column / `fused_plots.mpi_score` / `stage_bus` `05/mpi_ranking`).
         plot_diagnostics: list[dict[str, Any]] = []
-        plot_table = "fused_plots" if engine._table_exists(db, "fused_plots") else ("plots" if engine._table_exists(db, "plots") else None)
+        has_plots = engine._table_exists(db, "plots")
+        plots_cols = _table_columns(db, "plots") if has_plots else set()
+        has_fused = engine._table_exists(db, "fused_plots")
+        fused_cols = _table_columns(db, "fused_plots") if has_fused else set()
+
+        plot_table: str | None = None
+        p_cols: set[str] = set()
+        if has_plots and "geom" in plots_cols and "plot_id" in plots_cols:
+            plots_cnt = int(db.execute("SELECT COUNT(*) FROM main.plots WHERE geom IS NOT NULL").fetchone()[0] or 0)
+            if plots_cnt > 0 or not (has_fused and "geom" in fused_cols and "plot_id" in fused_cols):
+                plot_table, p_cols = "plots", plots_cols
+            else:
+                plot_table, p_cols = "fused_plots", fused_cols
+        elif has_fused and "geom" in fused_cols and "plot_id" in fused_cols:
+            plot_table, p_cols = "fused_plots", fused_cols
+
         if plot_table:
-            p_cols = _table_columns(db, plot_table)
+            fused_mpi: dict[str, float] = {}
+            fused_names: dict[str, str] = {}
+            if has_fused and "plot_id" in fused_cols:
+                if "mpi_score" in fused_cols:
+                    for fp_id, fp_mpi in db.execute(
+                        "SELECT plot_id, mpi_score FROM main.fused_plots WHERE mpi_score IS NOT NULL"
+                    ).fetchall():
+                        if _num(fp_mpi) and 0.0 <= float(fp_mpi) <= 100.0:
+                            fused_mpi[str(fp_id)] = round(float(fp_mpi), 3)
+                if "name" in fused_cols:
+                    for fp_id, fp_name in db.execute(
+                        "SELECT plot_id, name FROM main.fused_plots WHERE name IS NOT NULL"
+                    ).fetchall():
+                        clean_nm = str(fp_name).strip()
+                        if clean_nm:
+                            fused_names[str(fp_id)] = clean_nm
+            bus_mpi = _load_stage_bus_mpi_scores(db, engine)
+
             mpi_col = "mpi_score" if "mpi_score" in p_cols else "NULL"
             name_col = "COALESCE(name, '')" if "name" in p_cols else "''"
             p_rows = db.execute(
@@ -261,16 +352,24 @@ def run_quantitative_diagnosis(
                     continue
                 if g.is_empty or not g.is_valid:
                     continue
+                pid_key = str(pl_id)
                 pref = _id("plot", project_id, pl_id, g.normalize().wkb_hex)
                 ev = _id("ev", project_id, "plot", pl_id, project_version, boundary_revision)
-                mpi_measured = round(float(mpi_v), 3) if (_num(mpi_v) and 0.0 <= float(mpi_v) <= 100.0) else None
+                if _num(mpi_v) and 0.0 <= float(mpi_v) <= 100.0:
+                    mpi_measured = round(float(mpi_v), 3)
+                elif pid_key in fused_mpi:
+                    mpi_measured = fused_mpi[pid_key]
+                elif pid_key in bus_mpi:
+                    mpi_measured = bus_mpi[pid_key]
+                else:
+                    mpi_measured = None
                 gp = plane.project(g)
                 is_high = mpi_measured is not None and mpi_measured >= float(high_mpi_threshold)
                 plot_diagnostics.append({
                     "feature_ref": pref,
-                    "plot_id": str(pl_id),
+                    "plot_id": pid_key,
                     "kind": "plot",
-                    "label": str(pl_name).strip() or f"地块 {pl_id}",
+                    "label": str(pl_name).strip() or fused_names.get(pid_key) or f"地块 {pl_id}",
                     "area_m2": round(float(gp.area), 2),
                     "mpi_score": mpi_measured,
                     "priority": is_high,
