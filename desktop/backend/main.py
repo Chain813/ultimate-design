@@ -199,6 +199,8 @@ def create_app() -> FastAPI:
             "X-UD-GB45438-Standard",
             "X-UD-Target-CRS",
             "X-UD-Roundtrip-Passed",
+            "X-UD-Scene-Id",
+            "X-UD-Export-Format",
         ],
     )
 
@@ -227,6 +229,11 @@ def create_app() -> FastAPI:
     try:
         from desktop.backend.routers.harness_planning import router as harness_planning_router
         application.include_router(harness_planning_router)
+    except ModuleNotFoundError:
+        pass
+    try:
+        from desktop.backend.routers.harness_modeling import router as harness_modeling_router
+        application.include_router(harness_modeling_router)
     except ModuleNotFoundError:
         pass
     application.include_router(project_layers.router)
