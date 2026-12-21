@@ -746,7 +746,8 @@ class Orchestrator:
                 row = db.execute(
                     """
                     SELECT trace_id, status, provider_mode, step_index, total_steps,
-                           boundary_revision, project_version, config_json, context_json, artifact_refs_json
+                           boundary_revision, project_version, config_json, context_json, artifact_refs_json,
+                           pipeline_id
                     FROM orchestrator_runs
                     WHERE project_id = ? AND run_id = ?
                     """,
@@ -764,6 +765,8 @@ class Orchestrator:
                 config = json.loads(row[7])
                 context = json.loads(row[8])
                 artifact_refs = json.loads(row[9])
+                pipeline_id = str(row[10] or "")
+                context.setdefault("pipeline_id", pipeline_id)
                 if status in _TERMINAL_RUN_STATUSES:
                     raise StoreError("RUN_ALREADY_TERMINAL", 409)
                 db.execute(
@@ -1366,8 +1369,12 @@ class Orchestrator:
         elif skill_id == "three_lines":
             fn = _find_callable(mod, ("solve_three_lines_compliance", "evaluate_three_lines", "run_three_lines"))
             parcels = solver_cfg.get("parcels")
-            if not parcels and isinstance(context.get("parcel_geojson"), dict):
-                parcels = [{"parcel_id": context.get("parcel_ref") or "parcel_1", "parcel_ref": context.get("parcel_ref") or "parcel_1", "geometry": context["parcel_geojson"]}]
+            fallback_geom = context.get("parcel_geojson") if isinstance(context.get("parcel_geojson"), dict) else (
+                config.get("parcel_geojson") if isinstance(config.get("parcel_geojson"), dict) else None
+            )
+            if not parcels and fallback_geom is not None:
+                pref = context.get("parcel_ref") or config.get("parcel_ref") or "parcel_1"
+                parcels = [{"parcel_id": pref, "parcel_ref": pref, "geometry": fallback_geom}]
             if fn is None:
                 return {"status": "skipped", "reason_code": "SOLVER_ENTRYPOINT_MISSING", "artifact_ref": None, "output": {"installed": True}}
             if not parcels:
@@ -1390,12 +1397,16 @@ class Orchestrator:
         elif skill_id == "district_fabric":
             fn = _find_callable(mod, ("solve_district_fabric", "evaluate_district_fabric", "run_district_fabric"))
             parcels = solver_cfg.get("parcels")
-            if not parcels and isinstance(context.get("parcel_geojson"), dict):
+            fallback_geom = context.get("parcel_geojson") if isinstance(context.get("parcel_geojson"), dict) else (
+                config.get("parcel_geojson") if isinstance(config.get("parcel_geojson"), dict) else None
+            )
+            if not parcels and fallback_geom is not None:
                 s4m = context.get("s4_metrics") or {}
+                pref = context.get("parcel_ref") or config.get("parcel_ref") or "parcel_1"
                 parcels = [{
-                    "parcel_id": context.get("parcel_ref") or "parcel_1",
-                    "parcel_ref": context.get("parcel_ref") or "parcel_1",
-                    "geometry": context["parcel_geojson"],
+                    "parcel_id": pref,
+                    "parcel_ref": pref,
+                    "geometry": fallback_geom,
                     "far": s4m.get("far"),
                     "building_density_pct": s4m.get("building_density_pct"),
                 }]
@@ -1469,7 +1480,12 @@ class Orchestrator:
             fb = res_dict.get("farmland_balance") or {}
             if hc.get("max_homestead_footprint_m2") is not None:
                 solver_metrics["max_homestead_footprint_m2"] = hc["max_homestead_footprint_m2"]
+            if hc.get("homestead_cap_m2") is not None:
+                cond_ctx = dict(context.get("planning_conditions") or {})
+                cond_ctx.setdefault("homestead_cap_m2", hc["homestead_cap_m2"])
+                context["planning_conditions"] = cond_ctx
             if fb.get("net_balance_m2") is not None:
+                solver_metrics["farmland_balance_net_m2"] = fb["net_balance_m2"]
                 solver_metrics["farmland_net_balance_m2"] = fb["net_balance_m2"]
         context["solver_metrics"] = solver_metrics
         context[f"{skill_id}_result"] = {
@@ -1512,7 +1528,12 @@ class Orchestrator:
             **(context.get("planning_conditions") or {}),
             **(config.get("planning_conditions") or config.get("conditions") or {}),
         }
-        rules_skill = str(config.get("rules_skill_id") or "massing_study")
+        inferred_skill = (
+            "rural_village"
+            if ("rural_village_result" in context or context.get("pipeline_id") == "rural_village_plan")
+            else "massing_study"
+        )
+        rules_skill = str(config.get("rules_skill_id") or inferred_skill)
         res = evaluate_rules_and_rag(
             self.engine,
             self.project_id,
