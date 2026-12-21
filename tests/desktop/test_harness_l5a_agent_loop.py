@@ -347,12 +347,21 @@ def test_autonomous_loop_self_correction_approval_pause_resume_and_dynamic_pack(
     pipe = runtime._get_pipeline()
     orig_exec = pipe.execute
 
-    def _mock_exec(tool_name, arguments, ctx, **kwargs):
+    def _mock_exec(
+        tool_name,
+        arguments,
+        ctx,
+        *,
+        turn_snapshot=None,
+        call_id=None,
+        approved=False,
+        timeout_s=None,
+    ):
         if tool_name == "check_sunlight_and_fire":
             sunlight_checks["count"] += 1
             if sunlight_checks["count"] == 1:
                 return {
-                    "call_id": kwargs.get("call_id") or "c_sf_1",
+                    "call_id": call_id or "c_sf_1",
                     "tool_name": tool_name,
                     "pack_id": "pack_statutory",
                     "risk_level": "read_only",
@@ -371,7 +380,7 @@ def test_autonomous_loop_self_correction_approval_pause_resume_and_dynamic_pack(
                     "truncated": False,
                 }
             return {
-                "call_id": kwargs.get("call_id") or "c_sf_2",
+                "call_id": call_id or "c_sf_2",
                 "tool_name": tool_name,
                 "pack_id": "pack_statutory",
                 "risk_level": "read_only",
@@ -389,7 +398,15 @@ def test_autonomous_loop_self_correction_approval_pause_resume_and_dynamic_pack(
                 "duration_ms": 14,
                 "truncated": False,
             }
-        return orig_exec(tool_name, arguments, ctx, **kwargs)
+        return orig_exec(
+            tool_name,
+            arguments,
+            ctx,
+            turn_snapshot=turn_snapshot,
+            call_id=call_id,
+            approved=approved,
+            timeout_s=timeout_s,
+        )
 
     scripted_replies = [
         _tc_reply("t1", "load_tool_pack", {"pack_ids": ["pack_editing_massing", "pack_statutory"]}),
@@ -411,7 +428,7 @@ def test_autonomous_loop_self_correction_approval_pause_resume_and_dynamic_pack(
 
     try:
         with patch("desktop.backend.harness_core.agent_loop.call_tool_chat_turn", side_effect=_fake_llm), \
-                patch.object(pipe, "execute", side_effect=_mock_exec), \
+                patch.object(pipe, "execute", new=_mock_exec), \
                 patch("src.engines.rag_engine.retrieve_rag_context", return_value=[]):
             paused = runtime.run_turn(sid, message="评估 plot_101 并修复日照消防后保存方案")
 

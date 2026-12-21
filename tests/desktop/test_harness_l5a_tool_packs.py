@@ -52,6 +52,7 @@ def _seed_realistic_project(tmp_path: Path):
     """Create a realistic SpatialEngineV2 project + disconnected project-materials.duckdb."""
     engine = spatial_v2.SpatialEngineV2(tmp_path / "projects")
     engine.create_project(PID, name="L5A工具包全量测试工程", city="成都", clone_default=False)
+    engine.switch_project(PID)
     folder = engine._project_dir(PID)
     db = engine._get_connection(PID)
     engine.ensure_project_initialized(PID)
@@ -169,6 +170,8 @@ def _seed_realistic_project(tmp_path: Path):
 
     # Save an AI-enabled course template so policy tools return concrete data
     tpl = build_default_course_template("城市更新智能体课程")
+    if "neighborhood_15min" not in tpl["enabled_skills"]:
+        tpl["enabled_skills"].append("neighborhood_15min")
     CourseTemplateStore(folder, PID).save_template(tpl)
 
     return engine, folder
