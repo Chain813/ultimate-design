@@ -37,6 +37,10 @@ export function color(feature: Feature, selected: string, fill=false):Color {
   if (selected && featureKey(feature)===selected) return [0,93,236,alpha];
   if (p.baseline) return [67,86,105, fill ? 35 : 155];
   if (p.kind === "vertex_handle") return p.status === "blocked" ? [215,0,21,alpha] : [36,138,61,alpha];
+  if (p.kind === "shadow" || p.layer === "shadow") return [51,65,85, fill ? 92 : 165];
+  if (p.kind === "fire_conflict" || p.layer === "fire_conflict" || p.kind === "redline_overlap") return [215,0,21, fill ? 105 : 245];
+  if (p.kind === "view_corridor" || p.layer === "view_corridor") return [0,113,227, fill ? 42 : 225];
+  if (p.kind === "village_boundary" || p.layer === "village_boundary") return [36,138,61, fill ? 30 : 225];
   if (p.status === "blocked" || p.op === "discuss_removal") return [191,44,88,alpha];
   if (p.status === "insufficient_data" || p.op === "needs_verification") return [202,112,0,alpha];
   if (p.op === "repair" || p.op === "reuse") return [4,134,93,alpha];

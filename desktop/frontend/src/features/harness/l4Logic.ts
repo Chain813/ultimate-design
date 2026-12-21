@@ -1,0 +1,389 @@
+import type { GeoJsonFeature, GeoJsonFeatureCollection } from "../../types/api";
+import type {
+  DistrictFabricResponse,
+  PlanningSolverStatus,
+  RedlineCheckItem,
+  RuralVillageResponse,
+  SunlightBuildingInput,
+  SunlightFireResponse,
+  ThreeLinesResponse,
+  VillageCategory,
+} from "./planningClient.ts";
+import type { S4ParcelItem } from "./s4Client.ts";
+import type { HarnessWorkspaceState, WorkstationSection } from "./workspaceState.ts";
+
+export type ProviderMode = "auto" | "deepseek" | "urbandraw_relay" | "ollama_local";
+export type PlanningSolverTab = "sunlight_fire" | "three_lines" | "district_fabric" | "rural_village";
+
+export const PROVIDER_MODE_LABELS: Record<ProviderMode, string> = {
+  auto: "自动路由（依课程/设置）",
+  deepseek: "DeepSeek 直连",
+  urbandraw_relay: "UrbanDraw 云端中继",
+  ollama_local: "本地 Ollama（离线）",
+};
+
+export const PIPELINE_LABELS: Record<string, string> = {
+  urban_renewal_full: "城市更新全流程编排",
+  parcel_massing_compliance: "地块体块与规范校核",
+  rural_village_plan: "多规合一村庄规划",
+};
+
+export const VILLAGE_CATEGORY_LABELS: Record<VillageCategory, string> = {
+  jiju_tisheng: "集聚提升类",
+  chengjiao_ronghe: "城郊融合类",
+  tese_baohu: "特色保护类",
+  banqian_chebing: "搬迁撤并类",
+};
+
+export const VILLAGE_CATEGORY_RULES: Record<VillageCategory, string> = {
+  jiju_tisheng: "在村庄建设边界内集约布局，严守宅基地上限与耕地占补平衡。",
+  chengjiao_ronghe: "强化与城镇开发边界衔接，统筹城乡基础设施与集体经营性建设用地。",
+  tese_baohu: "严格保护历史文化风貌与传统建筑（建议限高 ≤10m，严禁大拆大建）。",
+  banqian_chebing: "禁止新增永久宅基地扩建，严控非必要新增建设用地投入。",
+};
+
+export const PLANNING_SOLVER_TABS: Array<[PlanningSolverTab, string]> = [
+  ["sunlight_fire", "日照与消防"],
+  ["three_lines", "三区三线"],
+  ["district_fabric", "多地块肌理"],
+  ["rural_village", "乡村与村庄"],
+];
+
+export function formatL4Metric(
+  value: number | null | undefined,
+  unit = "",
+  digits = 2,
+  missingLabel = "数据不足",
+): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return missingLabel;
+  const rounded = Number(value.toFixed(digits));
+  return `${rounded}${unit}`;
+}
+
+export function formatL4Percent(
+  value: number | null | undefined,
+  isUnitRatio = false,
+  digits = 1,
+  missingLabel = "数据不足",
+): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return missingLabel;
+  const pct = isUnitRatio ? value * 100 : value;
+  return `${Number(pct.toFixed(digits))}%`;
+}
+
+export function formatCnyCost(value: number | null | undefined, missingLabel = "未计费"): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return missingLabel;
+  return `¥${value.toFixed(4)}`;
+}
+
+export function formatTokenCount(value: number | null | undefined, missingLabel = "未统计"): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return missingLabel;
+  return Math.round(value).toLocaleString("zh-CN");
+}
+
+export function solverStatusTone(status: string | null | undefined): PlanningSolverStatus {
+  if (status === "ok") return "ok";
+  if (status === "blocked" || status === "failed" || status === "error") return "blocked";
+  return "insufficient_data";
+}
+
+export function solverStatusLabel(status: string | null | undefined): string {
+  if (status === "ok") return "通过";
+  if (status === "blocked") return "阻断/违规";
+  if (status === "insufficient_data") return "数据不足";
+  return "未核实";
+}
+
+export function pipelineStatusLabel(status: string | null | undefined): string {
+  switch (String(status ?? "").toLowerCase()) {
+    case "completed":
+    case "succeeded":
+    case "ok":
+      return "已完成";
+    case "paused":
+      return "已暂停（检查点）";
+    case "running":
+      return "执行中";
+    case "cancelled":
+    case "canceled":
+      return "已取消";
+    case "failed":
+    case "error":
+      return "执行异常";
+    case "blocked":
+      return "规则阻断";
+    case "skipped":
+    case "not_installed":
+      return "已跳过";
+    case "pending":
+    case "queued":
+      return "待执行";
+    default:
+      return status ? String(status) : "未知状态";
+  }
+}
+
+export function canResumePipelineRun(status: string | null | undefined): boolean {
+  const s = String(status ?? "").toLowerCase();
+  return s === "paused" || s === "interrupted" || s === "pending";
+}
+
+export function canCancelPipelineRun(status: string | null | undefined): boolean {
+  const s = String(status ?? "").toLowerCase();
+  return s === "running" || s === "paused" || s === "pending" || s === "queued";
+}
+
+export function providerModeLabel(mode: string | null | undefined): string {
+  const key = String(mode ?? "") as ProviderMode;
+  return PROVIDER_MODE_LABELS[key] || (mode ? String(mode) : "未指定");
+}
+
+export function pipelineDisplayLabel(pipelineId: string | null | undefined, fallbackTitle?: string): string {
+  if (fallbackTitle && fallbackTitle.trim()) return fallbackTitle.trim();
+  const key = String(pipelineId ?? "");
+  return PIPELINE_LABELS[key] || key || "自定义编排";
+}
+
+export function normalizePlanningSubTab(raw: string | undefined): PlanningSolverTab | null {
+  if (raw === "sunlight_fire" || raw === "three_lines" || raw === "district_fabric" || raw === "rural_village") {
+    return raw;
+  }
+  return null;
+}
+
+export function normalizePlanningOverlay(
+  fc: GeoJsonFeatureCollection | null | undefined,
+  fallbackPrefix = "solver",
+  extraProps?: Record<string, unknown>,
+): GeoJsonFeatureCollection | null {
+  if (!fc || !Array.isArray(fc.features) || fc.features.length === 0) return null;
+  const features: GeoJsonFeature[] = [];
+  for (let i = 0; i < fc.features.length; i++) {
+    const f = fc.features[i];
+    if (!f?.geometry?.coordinates) continue;
+    const p = { ...(extraProps ?? {}), ...(f.properties ?? {}) };
+    const existingRef = String(
+      p.feature_ref ?? p.corridor_ref ?? p.building_id ?? p.parcel_id ?? f.id ?? "",
+    ).trim();
+    p.feature_ref = existingRef || `${fallbackPrefix}_${i + 1}`;
+    features.push({
+      type: "Feature",
+      id: f.id ?? p.feature_ref,
+      geometry: f.geometry,
+      properties: p,
+    });
+  }
+  return features.length > 0 ? { type: "FeatureCollection", features } : null;
+}
+
+export function mergeOverlayCollections(
+  collections: Array<GeoJsonFeatureCollection | null | undefined>,
+): GeoJsonFeatureCollection | null {
+  const features: GeoJsonFeature[] = [];
+  for (const col of collections) {
+    if (col?.features?.length) {
+      features.push(...col.features);
+    }
+  }
+  return features.length > 0 ? { type: "FeatureCollection", features } : null;
+}
+
+export function extractSunlightFireOverlay(res: SunlightFireResponse | null): GeoJsonFeatureCollection | null {
+  if (!res) return null;
+  const direct = normalizePlanningOverlay(res.overlay_geojson, "sunfire");
+  if (direct) return direct;
+  const shadows = normalizePlanningOverlay(res.sunlight?.shadow_geojson, "shadow", { kind: "shadow" });
+  const conflicts = normalizePlanningOverlay(res.fire_separation?.conflict_geojson, "fire_conflict", {
+    kind: "fire_conflict",
+    status: "blocked",
+  });
+  return mergeOverlayCollections([shadows, conflicts]);
+}
+
+export function extractThreeLinesOverlay(res: ThreeLinesResponse | null): GeoJsonFeatureCollection | null {
+  if (!res) return null;
+  const direct = normalizePlanningOverlay(res.overlay_geojson, "three_lines");
+  if (direct) return direct;
+  return mergeOverlayCollections([
+    normalizePlanningOverlay(res.checks?.permanent_farmland?.overlap_geojson, "farmland_overlap", {
+      kind: "redline_overlap",
+      status: "blocked",
+    }),
+    normalizePlanningOverlay(res.checks?.ecological_redline?.overlap_geojson, "eco_overlap", {
+      kind: "redline_overlap",
+      status: "blocked",
+    }),
+    normalizePlanningOverlay(res.checks?.urban_development_boundary?.outside_geojson, "udb_outside", {
+      kind: "redline_overlap",
+      status: "blocked",
+    }),
+  ]);
+}
+
+export function extractDistrictFabricOverlay(res: DistrictFabricResponse | null): GeoJsonFeatureCollection | null {
+  if (!res) return null;
+  const direct = normalizePlanningOverlay(res.overlay_geojson, "fabric");
+  if (direct) return direct;
+  return normalizePlanningOverlay(res.view_corridor?.corridor_geojson, "view_corridor", {
+    kind: "view_corridor",
+  });
+}
+
+export function extractRuralVillageOverlay(res: RuralVillageResponse | null): GeoJsonFeatureCollection | null {
+  if (!res) return null;
+  return normalizePlanningOverlay(res.overlay_geojson, "rural");
+}
+
+export function extractBuildingsFromWorkspace(workspace: HarnessWorkspaceState): SunlightBuildingInput[] {
+  const comp = workspace.latestMassing;
+  if (!comp) return [];
+  const variant = workspace.latestMassingVariant === "B" ? comp.variant_b : comp.variant_a;
+  const features = variant?.features?.features ?? [];
+  const out: SunlightBuildingInput[] = [];
+  for (let i = 0; i < features.length; i++) {
+    const f = features[i];
+    const g = f?.geometry;
+    if (!g || (g.type !== "Polygon" && g.type !== "MultiPolygon")) continue;
+    const props = f.properties ?? {};
+    const rawH = Number(props.height_m);
+    if (!Number.isFinite(rawH) || rawH <= 0) continue;
+    const rawFloors = Number(props.floors);
+    const bid = String(props.feature_ref ?? f.id ?? `mass_${variant.variant_id}_${i + 1}`);
+    out.push({
+      id: bid,
+      building_id: bid,
+      name: String(props.label ?? props.tier ?? bid),
+      geometry: g as unknown as Record<string, unknown>,
+      height_m: rawH,
+      ...(Number.isFinite(rawFloors) && rawFloors > 0 ? { floors: Math.round(rawFloors) } : {}),
+      is_residential: true,
+      role: "proposed",
+    });
+  }
+  return out;
+}
+
+export interface PlanningParcelDraft {
+  parcel_id: string;
+  parcel_ref: string;
+  name: string;
+  geometry: Record<string, unknown>;
+  landuse_code?: string;
+  far?: number | null;
+  gfa_m2?: number | null;
+  footprint_m2?: number | null;
+  building_density_pct?: number | null;
+  height_m?: number | null;
+}
+
+export function extractParcelsForPlanning(
+  s4Parcels: S4ParcelItem[],
+  workspace: HarnessWorkspaceState,
+): PlanningParcelDraft[] {
+  const comp = workspace.latestMassing;
+  const activeVar = comp ? (workspace.latestMassingVariant === "B" ? comp.variant_b : comp.variant_a) : null;
+  const out: PlanningParcelDraft[] = [];
+
+  for (const p of s4Parcels) {
+    if (!p?.geometry || typeof p.geometry !== "object") continue;
+    const isMatchedMassing = comp && activeVar && comp.parcel_ref === p.parcel_ref;
+    out.push({
+      parcel_id: p.plot_id || p.parcel_ref,
+      parcel_ref: p.parcel_ref,
+      name: p.name || p.parcel_ref,
+      geometry: p.geometry,
+      far: isMatchedMassing ? activeVar.metrics.far : (p.defaults?.max_far ?? null),
+      gfa_m2: isMatchedMassing ? activeVar.metrics.total_gfa_m2 : null,
+      footprint_m2: isMatchedMassing ? activeVar.metrics.footprint_area_m2 : null,
+      building_density_pct: isMatchedMassing
+        ? activeVar.metrics.building_density_pct
+        : (p.defaults?.max_density_pct ?? null),
+      height_m: isMatchedMassing ? activeVar.metrics.max_height_m : (p.defaults?.max_height_m ?? null),
+    });
+  }
+  return out;
+}
+
+export function describeThreeLinesCheck(
+  check: RedlineCheckItem | undefined,
+  label: string,
+): { label: string; status: PlanningSolverStatus; statusText: string; detail: string } {
+  if (!check) {
+    return {
+      label,
+      status: "insufficient_data",
+      statusText: "数据不足",
+      detail: "未返回校核结果（数据不足）。",
+    };
+  }
+  const status = solverStatusTone(check.status);
+  if (status === "insufficient_data") {
+    return {
+      label,
+      status: "insufficient_data",
+      statusText: "数据不足",
+      detail: `未提供${label}图层且工程库缺失，无法确认合规（${check.reason_code || "MISSING_LAYER"}）。`,
+    };
+  }
+  if (status === "blocked") {
+    const areaVal = check.overlap_area_m2 ?? check.outside_area_m2;
+    const areaText = formatL4Metric(areaVal, " ㎡", 1);
+    return {
+      label,
+      status: "blocked",
+      statusText: "阻断/违规",
+      detail:
+        check.outside_area_m2 != null
+          ? `超出边界范围 ${areaText}（${check.reason_code || "OUTSIDE_BOUNDARY"}）。`
+          : `存在侵占重叠 ${areaText}（${check.reason_code || "REDLINE_OVERLAP"}）。`,
+    };
+  }
+  if (check.exempt) {
+    return {
+      label,
+      status: "ok",
+      statusText: "通过（豁免）",
+      detail: "按项目类型豁免城镇开发边界约束。",
+    };
+  }
+  const areaVal = check.overlap_area_m2 ?? check.outside_area_m2;
+  return {
+    label,
+    status: "ok",
+    statusText: "通过",
+    detail: `校核通过（核查面积 ${formatL4Metric(areaVal, " ㎡", 1, "0 ㎡")}）。`,
+  };
+}
+
+export function parseOptionalGeoJson(raw: string): { value: Record<string, unknown> | null; error: string | null } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: null, error: null };
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { value: null, error: "GeoJSON 必须为合法 JSON 对象（Feature / FeatureCollection / Geometry）。" };
+    }
+    return { value: parsed as Record<string, unknown>, error: null };
+  } catch {
+    return { value: null, error: "GeoJSON 解析失败，请检查括号与引号格式。" };
+  }
+}
+
+export function createStoreLaunchRequest(
+  section: WorkstationSection,
+  prevNonce: number,
+  subTab?: string,
+): { section: WorkstationSection; subTab?: string; nonce: number } {
+  const nonce = Math.max(0, Math.floor(prevNonce)) + 1;
+  return subTab ? { section, subTab, nonce } : { section, nonce };
+}
+
+export function computeHarnessPanelWidth(
+  fold: boolean,
+  sectionTab: WorkstationSection,
+  drawerWidth: "standard" | "wide",
+): number {
+  if (fold) return 216;
+  if (drawerWidth === "wide") return 548;
+  return sectionTab === "r0" ? 340 : 432;
+}

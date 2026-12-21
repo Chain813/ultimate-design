@@ -23,10 +23,18 @@ function matches(query: string, candidate: string): boolean {
 export function CommandPalette({ open, onClose }: { open: boolean; onClose: () => void }) {
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
-  const { activeProjectId, fusedPlots, selectedPlotId, navigateToStudio, navigateToStage, setSelectedPlotId, lockTargetPlot, startTour, setGuideOpen, openIntro } = useStudioStore();
+  const {
+    activeProjectId, fusedPlots, selectedPlotId, navigateToStudio, navigateToStage,
+    setSelectedPlotId, lockTargetPlot, startTour, setGuideOpen, openIntro, requestOpenHarness,
+  } = useStudioStore();
   useEffect(() => { if (open) { setQuery(""); setIndex(0); } }, [open]);
   const commands = useMemo(() => {
     const actions: Command[] = [
+      { id: "harness-orchestrator", label: "打开规划智能体编排工作站", keywords: "harness orchestrator agent pipeline workflow 规划工作站 编排总控 智能体 流水线", run: () => requestOpenHarness("orchestrator") },
+      { id: "harness-sunlight-fire", label: "运行日照与消防规范校核", keywords: "sunlight daylight fire gb50180 gb50016 日照 阴影 消防 间距 车道 专业求解", run: () => requestOpenHarness("solvers", "sunlight_fire") },
+      { id: "harness-three-lines", label: "运行三区三线与用地合规校验", keywords: "three lines farmland ecological redline udb landuse 三区三线 永农 生态红线 城镇开发边界 用地兼容", run: () => requestOpenHarness("solvers", "three_lines") },
+      { id: "harness-rural-village", label: "打开乡村与村庄规划", keywords: "rural village homestead farmland 乡村 村庄规划 宅基地 占补平衡 集聚提升 特色保护", run: () => requestOpenHarness("solvers", "rural_village") },
+      { id: "harness-cost-ledger", label: "查看 AI 推演费用与追踪台账", keywords: "ledger cost token cny trace audit 费用 台账 追踪 耗时 账单", run: () => requestOpenHarness("orchestrator", "ledger") },
       { id: "aigc-chat", label: "打开 Nano Banana 画室", keywords: "nano banana omni aigc image video render gemini urbandraw 生图 视频 效果图 渲染", run: () => navigateToStudio("nano-banana") },
       { id: "tour", label: "开始分步教程", keywords: "guide tour onboarding help 教程 新手 引导", run: () => startTour(0) },
       { id: "guide", label: "打开使用说明与快捷键", keywords: "help manual docs f1 说明 帮助 快捷键", run: () => setGuideOpen(true) },
@@ -51,7 +59,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
         navigateToStudio("diagnosis", "targeting");
       } }));
     return [...studios, ...actions, ...stages, ...plots];
-  }, [activeProjectId, fusedPlots, selectedPlotId, navigateToStage, navigateToStudio, setSelectedPlotId, lockTargetPlot, startTour, setGuideOpen, openIntro]);
+  }, [activeProjectId, fusedPlots, selectedPlotId, navigateToStage, navigateToStudio, setSelectedPlotId, lockTargetPlot, startTour, setGuideOpen, openIntro, requestOpenHarness]);
   const results = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return commands.slice(0, 10);

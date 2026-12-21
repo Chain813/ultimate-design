@@ -1,7 +1,8 @@
-import { Compass, FileOutput, House, Layers, Map, PanelLeftClose, PanelLeftOpen, Search, Settings, Sparkles } from "lucide-react";
+import { Compass, Cpu, FileOutput, House, Layers, Map, PanelLeftClose, PanelLeftOpen, Search, Settings, Sparkles } from "lucide-react";
 import type { RefObject } from "react";
-import { NANO_TOOL, SHELL_STUDIOS, shellStudio, TASK_GROUPS } from "../../store/studioRegistry";
+import { isMapStudio, NANO_TOOL, SHELL_STUDIOS, shellStudio, TASK_GROUPS } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
+import type { WorkstationSection } from "../../features/harness/workspaceState";
 import type { InspectorTabId, StudioId } from "../../types/api";
 
 const icons = { overview: House, data: Map, analysis: Compass, design: Layers, delivery: FileOutput };
@@ -36,7 +37,7 @@ const shortcut = (item: Section) => "Ctrl+" + SHELL_STUDIOS.indexOf(item);
 
 export function FloatingSidebar({ sidebarRef, onCommand }: { sidebarRef: RefObject<HTMLElement | null>; onCommand: () => void }) {
   const { activeStudio, activeInspectorTab, sidebarCollapsed: compact, setSidebarCollapsed, navigateToStudio,
-    inspectorOpen, setInspectorOpen, setSettingsOpen,
+    inspectorOpen, setInspectorOpen, setSettingsOpen, requestOpenHarness,
     fusedPlots, fusedPlotsGeojson, lockedTargetPlot, loading } = useStudioStore();
   const current = shellStudio(activeStudio);
   const group = TASK_GROUPS.find((item) => item.studios.some(({ id }) => id === activeStudio));
@@ -54,6 +55,14 @@ export function FloatingSidebar({ sidebarRef, onCommand }: { sidebarRef: RefObje
     navigateToStudio(studio, task);
     const onCanvas = (studio === "site" && (task === "intake" || task === "documents")) || studio === "studio" || studio === "nano-banana";
     if (!onCanvas && !inspectorOpen) setInspectorOpen(true);
+  }
+
+  function launchHarness(section: WorkstationSection) {
+    if (!isMapStudio(activeStudio)) {
+      navigateToStudio("diagnosis", "targeting");
+    }
+    setInspectorOpen(false);
+    requestOpenHarness(section);
   }
 
   const button = "flex h-9 w-full items-center gap-2 rounded-lg px-2.5 text-sm font-medium hover:bg-black/5 aria-[current=page]:bg-[var(--accent-tint)] aria-[current=page]:text-[var(--accent)]";
@@ -105,6 +114,43 @@ export function FloatingSidebar({ sidebarRef, onCommand }: { sidebarRef: RefObje
         className="mt-1 w-full rounded-md py-1.5 text-xs text-[var(--accent)] hover:bg-black/5">
         {noPlots ? (compact ? "导入" : "去导入地块数据 →") : (compact ? "选地" : "去选择对比地块 →")}
       </button>}
+      <div role="group" aria-label="规划工作站" className="mt-2 border-t border-[var(--sep-hairline)] pt-2">
+        <button
+          type="button"
+          data-testid="sidebar-harness-workstation"
+          aria-label="打开规划工作站"
+          title="规划工作站 · 智能编排总控与专业求解器"
+          className={button + " text-[var(--accent)] hover:bg-[var(--accent-tint)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"}
+          onClick={() => launchHarness("orchestrator")}
+        >
+          <Cpu size={16} aria-hidden="true" className="shrink-0" />
+          {!compact && <span className="flex-1 truncate text-left font-semibold">规划工作站</span>}
+        </button>
+        {!compact && (
+          <div className="mt-1 space-y-0.5 pl-4">
+            <button
+              type="button"
+              data-testid="sidebar-harness-solvers"
+              aria-label="打开规划工作站·专业求解"
+              title="日照消防、三区三线、多地块肌理与乡村村庄规划"
+              className="block h-7 w-full rounded-md px-2 text-left text-[12.5px] text-[var(--label-secondary)] hover:bg-black/5 hover:text-[var(--label-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+              onClick={() => launchHarness("solvers")}
+            >
+              专业求解
+            </button>
+            <button
+              type="button"
+              data-testid="sidebar-harness-delivery"
+              aria-label="打开规划工作站·成果交付"
+              title="Stage 11 同步、专题图版、校核器 5 与 CGCS2000 导出"
+              className="block h-7 w-full rounded-md px-2 text-left text-[12.5px] text-[var(--label-secondary)] hover:bg-black/5 hover:text-[var(--label-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+              onClick={() => launchHarness("delivery")}
+            >
+              工作站交付
+            </button>
+          </div>
+        )}
+      </div>
     </div>
     <div className="mt-2 shrink-0 border-t border-[var(--sep-hairline)] pt-2">
       <button type="button" data-testid="sidebar-nano-banana" title="Nano Banana 画室 (Ctrl+7)" aria-label={NANO_TOOL.title}

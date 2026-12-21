@@ -7,20 +7,22 @@ import {
 } from "./contract";
 import { featureKey } from "./overlay";
 
-export const button = "inline-flex min-h-8 items-center justify-center gap-1 rounded-xl px-2.5 text-xs font-medium bg-slate-500/[.09] hover:bg-slate-500/[.15] focus-visible:outline-2 focus-visible:outline-blue-600 disabled:opacity-45 disabled:cursor-not-allowed";
-export const primary = "flex w-full min-h-9 items-center justify-center rounded-xl px-2.5 bg-[#006bd6] text-white text-xs font-semibold hover:bg-[#005abe] disabled:opacity-45 disabled:cursor-not-allowed";
-export const input = "block min-h-8 w-full min-w-0 rounded-xl border border-slate-400/35 bg-white/80 px-2 py-1.5 text-xs text-slate-900 focus-visible:outline-2 focus-visible:outline-blue-600";
-export const hint = "text-[11px] leading-relaxed text-slate-600";
-export const card = "rounded-xl bg-slate-500/[.06] p-2.5 space-y-2";
-export const section = "flex flex-col gap-2.5 border-t border-slate-400/25 pt-3";
+export const button = "inline-flex min-h-8 items-center justify-center gap-1 rounded-[var(--radius-control,7px)] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-secondary,#efeff4)] px-2.5 text-xs font-medium text-[var(--label-primary,#1d1d1f)] transition-colors duration-150 hover:bg-[var(--surface-tertiary,#e5e5ea)] focus-visible:outline-2 focus-visible:outline-[var(--accent,#0071e3)] disabled:opacity-45 disabled:cursor-not-allowed";
+export const primary = "flex w-full min-h-9 items-center justify-center gap-1.5 rounded-[var(--radius-control,7px)] bg-[var(--accent,#0071e3)] px-3 text-xs font-semibold text-white transition-colors duration-150 hover:bg-[var(--accent-hover,#0077ed)] active:bg-[var(--accent-pressed,#0066cc)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent,#0071e3)] disabled:opacity-45 disabled:cursor-not-allowed";
+export const input = "apple-field block min-h-8 w-full min-w-0 px-2.5 py-1.5 text-xs text-[var(--label-primary,#1d1d1f)]";
+export const hint = "text-[11px] leading-relaxed text-[var(--label-secondary,#6e6e73)]";
+export const card = "apple-surface-group p-2.5 space-y-2";
+export const insetCard = "apple-inset-group p-2.5 space-y-2";
+export const statTile = "apple-stat-tile";
+export const section = "flex flex-col gap-2.5 border-t border-[var(--sep-hairline,rgba(0,0,0,0.08))] pt-3";
 export const row = "flex flex-wrap items-center gap-1.5";
 
 export function Options<T extends string>({label,value,items,change}:{
   label:string; value:T; items:[T,string,boolean?][]; change:(v:T)=>void;
 }) {
-  return <div role="group" aria-label={label} className="flex gap-0.5 rounded-xl bg-slate-500/[.09] p-0.5">
+  return <div role="group" aria-label={label} className="flex gap-0.5 rounded-[9px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-secondary,#efeff4)] p-0.5">
     {items.map(([id,title,disabled]) => <button type="button" key={id} disabled={disabled} aria-pressed={value===id}
-      className="flex-1 rounded-[10px] px-1 py-1.5 font-medium aria-pressed:bg-white aria-pressed:shadow-sm aria-pressed:text-blue-700 disabled:opacity-35"
+      className="flex-1 rounded-[7px] px-1.5 py-1.5 font-medium text-[var(--label-secondary,#6e6e73)] transition-colors duration-150 aria-pressed:bg-[var(--surface-paper,#ffffff)] aria-pressed:shadow-2xs aria-pressed:text-[var(--accent,#0071e3)] disabled:opacity-35"
       onClick={()=>change(id)}>{title}</button>)}
   </div>;
 }

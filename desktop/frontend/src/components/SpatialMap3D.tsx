@@ -361,6 +361,11 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     applyMassingPreset,
     createCustomPlot,
     deleteCustomPlot,
+    setInspectorOpen,
+    harnessLaunchRequest,
+    clearHarnessLaunchRequest,
+    harnessDrawerWidth,
+    setHarnessDrawerWidth,
   } = useStudioStore();
 
   const effectiveSelectedPlotId = String(
@@ -483,27 +488,51 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   const analysisKey = JSON.stringify([activeProjectId,mvtRevision,activeRoute]);
   const analysisOpen = !paused && analysisOwner === analysisKey && mapDrawMode === "none";
   const [harnessOwner, openHarness] = useState("");
-  const [harnessKind, setHarnessKind] = useState<"renewal"|"neighborhood">("renewal");
+  const [harnessSection, setHarnessSection] = useState<NonNullable<React.ComponentProps<typeof HarnessPanel>["initialSection"]>>("r0");
+  const [harnessSubTab, setHarnessSubTab] = useState<string | undefined>(undefined);
+  const [harnessLaunchNonce, setHarnessLaunchNonce] = useState(0);
   const neighborhoodButton = useRef<HTMLButtonElement>(null);
   const [harnessOverlay, setHarnessOverlay] = useState<HarnessOverlay|null>(null);
-  const harnessKey = JSON.stringify([analysisKey,projectViewport?.project_version,projectViewport?.fit_source,projectViewport?.fit_revision]);
-  const briefScope = JSON.stringify([activeProjectId,activeRoute,projectViewport?.fit_source,projectViewport?.fit_revision]);
+  const harnessKey = JSON.stringify([activeProjectId,mvtRevision,projectViewport?.project_version,projectViewport?.fit_source,projectViewport?.fit_revision]);
+  const briefScope = JSON.stringify([activeProjectId,projectViewport?.fit_source,projectViewport?.fit_revision]);
   const briefDraft = useRef<BriefDraft | null>(null);
   const harnessAvailable = stageHud && !paused && mapLoaded && !analysisOpen && mapDrawMode === "none"
     && !!activeProjectId && projectViewport?.project_id === activeProjectId;
   const harnessOpen = harnessAvailable && harnessOwner === harnessKey;
   const harnessButton = useRef<HTMLButtonElement>(null);
   const harnessActive = useRef(false);
+  const prevHarnessOpen = useRef(false);
   const nativeHarness = useRef<ReturnType<typeof attachNativeHarnessOverlay>|null>(null);
   useLayoutEffect(()=>{
     harnessActive.current = harnessOpen;
     if (!harnessOwner) briefDraft.current = null;
-    else if (!harnessOpen) {
+    else if (!harnessOpen && !paused) {
       // A solver refresh invalidates actions, not an unsubmitted same-site brief.
       if (harnessAvailable && briefDraft.current?.scope === briefScope) openHarness(harnessKey);
       else { briefDraft.current = null; openHarness(""); }
     }
-  },[harnessOpen,harnessOwner,harnessAvailable,harnessKey,briefScope]);
+  },[harnessOpen,harnessOwner,harnessAvailable,harnessKey,briefScope,paused]);
+  useEffect(() => {
+    if (!harnessLaunchRequest || !stageHud || paused || !mapLoaded || !activeProjectId || projectViewport?.project_id !== activeProjectId) {
+      return;
+    }
+    setLayerDrawerOpen(false);
+    setSolarPopoverOpen(false);
+    openAnalysis("");
+    if (mapDrawMode !== "none") setMapDrawMode("none");
+    setHarnessSection(harnessLaunchRequest.section);
+    setHarnessSubTab(harnessLaunchRequest.subTab);
+    setHarnessLaunchNonce(harnessLaunchRequest.nonce);
+    openHarness(harnessKey);
+    setInspectorOpen?.(false);
+    clearHarnessLaunchRequest?.();
+  }, [harnessLaunchRequest, stageHud, paused, mapLoaded, activeProjectId, projectViewport, mapDrawMode, setMapDrawMode, harnessKey, setInspectorOpen, clearHarnessLaunchRequest]);
+  useEffect(() => {
+    if (harnessOpen && !prevHarnessOpen.current) {
+      setInspectorOpen?.(false);
+    }
+    prevHarnessOpen.current = harnessOpen;
+  }, [harnessOpen, setInspectorOpen]);
   useEffect(()=>{
     const map = mapRef.current;
     if (!map || !harnessOpen) return;
@@ -2725,11 +2754,12 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
 
       {harnessOpen && mapRef.current && (
         <HarnessPanel key={harnessKey} briefScope={briefScope} briefDraft={briefDraft}
-          initialSection={harnessKind==="neighborhood" ? "r1" : "r0"}
+          initialSection={harnessSection} initialSubTab={harnessSubTab} launchNonce={harnessLaunchNonce}
+          drawerWidth={harnessDrawerWidth} onChangeDrawerWidth={setHarnessDrawerWidth}
           map={mapRef.current} padding={viewportPadding}
           project={{project:activeProjectId,version:projectViewport?.project_version,
             boundaryRevision:projectViewport?.fit_source==="boundary" ? projectViewport.fit_revision : undefined}}
-          onOverlay={setHarnessOverlay} close={()=>{openHarness("");(harnessKind==="neighborhood"?neighborhoodButton:harnessButton).current?.focus();}}/>
+          onOverlay={setHarnessOverlay} close={()=>{openHarness("");(harnessSection==="r1"?neighborhoodButton:harnessButton).current?.focus();}}/>
       )}
       {analysisOpen && mapRef.current && projectViewport?.project_id === activeProjectId &&
         typeof projectViewport.project_version === "number" && (
@@ -2790,16 +2820,16 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
               onClick={() => { setLayerDrawerOpen(!layerDrawerOpen); setSolarPopoverOpen(false); }}>
               <Layers className="size-4" /> 图层
             </button>
-            <button type="button" ref={harnessButton} className={STAGE_TOOL} aria-expanded={harnessOpen&&harnessKind==="renewal"}
+            <button type="button" ref={harnessButton} className={STAGE_TOOL} aria-expanded={harnessOpen&&harnessSection==="r0"}
               aria-controls={harnessOpen ? "ud-harness" : undefined}
               disabled={!mapLoaded || drawingMode || !activeProjectId || projectViewport?.project_id!==activeProjectId}
-              onClick={()=>{setLayerDrawerOpen(false);setSolarPopoverOpen(false);setHarnessKind("renewal");openHarness(harnessOpen&&harnessKind==="renewal" ? "" : harnessKey);}}>
+              onClick={()=>{setLayerDrawerOpen(false);setSolarPopoverOpen(false);setHarnessSection("r0");setHarnessSubTab(undefined);openHarness(harnessOpen&&harnessSection==="r0" ? "" : harnessKey);}}>
               方案推演
             </button>
-            <button type="button" ref={neighborhoodButton} className={STAGE_TOOL} aria-expanded={harnessOpen&&harnessKind==="neighborhood"}
-              aria-controls={harnessOpen&&harnessKind==="neighborhood" ? "ud-harness" : undefined}
+            <button type="button" ref={neighborhoodButton} className={STAGE_TOOL} aria-expanded={harnessOpen&&harnessSection==="r1"}
+              aria-controls={harnessOpen&&harnessSection==="r1" ? "ud-harness" : undefined}
               disabled={!mapLoaded || drawingMode || !activeProjectId || projectViewport?.project_id!==activeProjectId}
-              onClick={()=>{setLayerDrawerOpen(false);setSolarPopoverOpen(false);setHarnessKind("neighborhood");openHarness(harnessOpen&&harnessKind==="neighborhood" ? "" : harnessKey);}}>
+              onClick={()=>{setLayerDrawerOpen(false);setSolarPopoverOpen(false);setHarnessSection("r1");setHarnessSubTab(undefined);openHarness(harnessOpen&&harnessSection==="r1" ? "" : harnessKey);}}>
               生活圈推演
             </button>
             <button type="button" className={STAGE_TOOL} aria-expanded={analysisOpen}

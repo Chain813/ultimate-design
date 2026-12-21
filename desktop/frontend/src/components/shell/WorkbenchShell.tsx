@@ -1,4 +1,4 @@
-import { Suspense,lazy,useRef,useState,type CSSProperties } from "react";
+import { Suspense,lazy,useEffect,useRef,useState,type CSSProperties } from "react";
 import { isMapStudio } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
 import { InlineSkeleton } from "../ui/EmptyState";
@@ -31,11 +31,21 @@ export function WorkbenchShell({ commandOpen, onToggleCommand, onCloseCommand }:
   const mapControls = useRef<HTMLDivElement>(null);
   const {
     activeProjectId, activeStudio, activeInspectorTab, sidebarCollapsed, inspectorOpen, introVisible,
-    setInspectorOpen, setInspectorPaneMode,
+    setInspectorOpen, setInspectorPaneMode, navigateToStudio, harnessLaunchRequest,
     regionHydrateJob, cancelRegionAutoHydrate, dismissRegionHydrateBanner,
   } = useStudioStore();
   const tab = activeInspectorTab;
   const mapStudio = isMapStudio(activeStudio);
+
+  useEffect(() => {
+    if (!harnessLaunchRequest) return;
+    if (!isMapStudio(activeStudio)) {
+      navigateToStudio("diagnosis", "targeting");
+    }
+    if (inspectorOpen) {
+      setInspectorOpen(false);
+    }
+  }, [harnessLaunchRequest, activeStudio, inspectorOpen, navigateToStudio, setInspectorOpen]);
   const targets = { stageTarget, inspectorTarget, tab };
   const style = {
     "--sidebar-space": sidebarCollapsed ? "76px" : "244px",
@@ -43,7 +53,7 @@ export function WorkbenchShell({ commandOpen, onToggleCommand, onCloseCommand }:
     "--inspector-space": inspectorOpen ? "calc(var(--inspector-width) + 20px)" : "64px",
   } as CSSProperties;
   return <div data-studio={activeStudio} className="relative isolate h-full overflow-hidden bg-[var(--surface-canvas)]" style={style} inert={introVisible}>
-    <MapStageHost studio={activeStudio} paused={introVisible} sidebarRef={sidebar} inspectorRef={inspector} inspectorControlsRef={mapControls}
+    <MapStageHost studio={activeStudio} paused={introVisible} eagerActivate={Boolean(harnessLaunchRequest)} sidebarRef={sidebar} inspectorRef={inspector} inspectorControlsRef={mapControls}
       onOpenInspector={() => { setInspectorOpen(true); setInspectorPaneMode("inspector"); }} />
     <UnifiedToolbar />
     {regionHydrateJob && (

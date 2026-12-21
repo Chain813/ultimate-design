@@ -31,6 +31,8 @@ import type {
   StudioSubTab,
 } from "../types/api";
 
+import type { WorkstationSection } from "../features/harness/workspaceState";
+
 // In-flight deduplication and monotonic sequence guards to eliminate burst duplicates & stale overwrites
 let _inFlightHudPromise: Promise<void> | null = null;
 let _hudReqSeq = 0;
@@ -43,6 +45,7 @@ let _jobsReqSeq = 0;
 let _urbanDrawReqSeq = 0;
 let _regionHydrateSeq = 0;
 let _regionHydrateTimer: ReturnType<typeof setTimeout> | null = null;
+let _harnessLaunchNonce = 0;
 
 function clearRegionHydrateTimer() {
   if (_regionHydrateTimer !== null) {
@@ -256,12 +259,40 @@ export const STAGE_MATRIX: StageMetadata[] = [
 ];
 
 const SIDEBAR_STORAGE_KEY = "ud_sidebar_collapsed_v1";
+const HARNESS_WIDTH_STORAGE_KEY = "ud_harness_drawer_width_v1";
 
 function readSidebarPreference(): boolean {
   try {
     return typeof window !== "undefined" && window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "1";
   } catch {
     return false;
+  }
+}
+
+export type HarnessDrawerWidth = "standard" | "wide";
+
+export interface HarnessLaunchRequest {
+  section: WorkstationSection;
+  subTab?: string;
+  nonce: number;
+}
+
+function readHarnessDrawerWidth(): HarnessDrawerWidth {
+  try {
+    return typeof window !== "undefined" && window.localStorage.getItem(HARNESS_WIDTH_STORAGE_KEY) === "wide"
+      ? "wide"
+      : "standard";
+  } catch {
+    return "standard";
+  }
+}
+
+function writeHarnessDrawerWidth(width: HarnessDrawerWidth): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(HARNESS_WIDTH_STORAGE_KEY, width);
+  } catch {
+    // Ignore storage restriction
   }
 }
 
@@ -364,7 +395,12 @@ export interface StudioStoreState {
   urbanDrawRechargeOpen: boolean;
   urbanDrawRechargeSuggestedYuan: number | null;
   urbanDrawLastPaidAt: number;
+  harnessLaunchRequest: HarnessLaunchRequest | null;
+  harnessDrawerWidth: HarnessDrawerWidth;
 
+  requestOpenHarness: (section: WorkstationSection, subTab?: string) => void;
+  clearHarnessLaunchRequest: () => void;
+  setHarnessDrawerWidth: (width: HarnessDrawerWidth) => void;
   navigateToStudio: (studio: StudioId, tab?: InspectorTabId, stageCode?: string) => void;
   invalidateUrbanDrawState: () => void;
   refreshUrbanDrawState: () => Promise<void>;
@@ -484,6 +520,29 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   urbanDrawRechargeOpen: false,
   urbanDrawRechargeSuggestedYuan: null,
   urbanDrawLastPaidAt: 0,
+  harnessLaunchRequest: null,
+  harnessDrawerWidth: readHarnessDrawerWidth(),
+
+  requestOpenHarness: (section, subTab) => {
+    const nonce = ++_harnessLaunchNonce;
+    const current = get();
+    const onMap = current.activeStudio === "site" || current.activeStudio === "diagnosis" || current.activeStudio === "masterplan";
+    if (!onMap && Array.isArray(STUDIOS)) {
+      current.navigateToStudio("diagnosis", "targeting");
+    }
+    set({
+      inspectorOpen: false,
+      harnessLaunchRequest: subTab ? { section, subTab, nonce } : { section, nonce },
+    });
+  },
+
+  clearHarnessLaunchRequest: () => set({ harnessLaunchRequest: null }),
+
+  setHarnessDrawerWidth: (width) => {
+    const normalized: HarnessDrawerWidth = width === "wide" ? "wide" : "standard";
+    writeHarnessDrawerWidth(normalized);
+    set({ harnessDrawerWidth: normalized });
+  },
 
   invalidateUrbanDrawState: () => {
     ++_urbanDrawReqSeq;

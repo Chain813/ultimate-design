@@ -5,6 +5,8 @@ import type { S4ComparisonResponse } from "./s4Client.ts";
 import type { QuantDiagnosisResult, RulesCheckResult } from "./sp2Client.ts";
 
 export type WorkstationSection =
+  | "orchestrator"
+  | "solvers"
   | "r0"
   | "r1"
   | "draft"
@@ -23,6 +25,11 @@ export interface WorkstationTabGroup {
   label: string;
   tabs: Array<[WorkstationSection, string]>;
 }
+
+export const WORKSTATION_CORE_TABS: Array<[WorkstationSection, string]> = [
+  ["orchestrator", "编排总控"],
+  ["solvers", "专业求解"],
+];
 
 export const WORKSTATION_TAB_GROUPS: WorkstationTabGroup[] = [
   {
@@ -52,6 +59,8 @@ export const WORKSTATION_TAB_GROUPS: WorkstationTabGroup[] = [
 ];
 
 export const WORKSTATION_TITLES: Record<Exclude<WorkstationSection, "r0">, string> = {
+  orchestrator: "规划智能体编排总控",
+  solvers: "法定规划专业求解器",
   r1: "15 分钟生活圈",
   draft: "进场草案核验",
   editor: "站内轻编辑与锚点",

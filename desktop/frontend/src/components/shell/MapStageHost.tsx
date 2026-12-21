@@ -38,6 +38,7 @@ export function measureMapPadding(sidebar?: HTMLElement | null, inspector?: HTML
 export interface MapStageHostProps {
   studio: string;
   paused?: boolean;
+  eagerActivate?: boolean;
   sidebarRef?: RefObject<HTMLElement | null>;
   inspectorRef?: RefObject<HTMLElement | null>;
   inspectorControlsRef?: RefObject<HTMLElement | null>;
@@ -47,6 +48,7 @@ export interface MapStageHostProps {
 export function MapStageHost({
   studio,
   paused = false,
+  eagerActivate = false,
   sidebarRef,
   inspectorRef,
   inspectorControlsRef,
@@ -54,12 +56,12 @@ export function MapStageHost({
 }: MapStageHostProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const active = isMapStudio(studio);
-  const [mapActivated, setMapActivated] = useState(active);
+  const [mapActivated, setMapActivated] = useState(active || eagerActivate);
   useEffect(() => {
-    if (active && !mapActivated) {
+    if ((active || eagerActivate) && !mapActivated) {
       setMapActivated(true);
     }
-  }, [active, mapActivated]);
+  }, [active, eagerActivate, mapActivated]);
   const preset = active ? MAP_PRESETS[studio] : undefined;
   const [padding, setPadding] = useState(() => measureMapPadding());
   const [inspectorTarget, setInspectorTarget] = useState<HTMLElement | null>(null);

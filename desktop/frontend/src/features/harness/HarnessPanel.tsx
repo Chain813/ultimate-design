@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Map as MapLibre } from "maplibre-gl";
-import { ChevronDown, ChevronUp, Redo2, Undo2, X } from "lucide-react";
+import { ChevronDown, ChevronUp, Cpu, Compass, Redo2, Undo2, X } from "lucide-react";
 import type { MapViewportPadding } from "../../components/SpatialMap3D";
 import type { GeoJsonFeatureCollection } from "../../types/api";
 import {
@@ -26,6 +26,9 @@ import { EvidenceLoopPane, type MaterialJumpRequest } from "./EvidenceLoopPane";
 import { MassingPane } from "./MassingPane";
 import { DeliveryLoopPane } from "./DeliveryLoopPane";
 import { EcosystemPane } from "./EcosystemPane";
+import { OrchestratorPane } from "./OrchestratorPane";
+import { PlanningSolversPane } from "./PlanningSolversPane";
+import { computeHarnessPanelWidth } from "./l4Logic";
 import { registerProposalTreeNode } from "./sp1Client";
 import type { S4ComparisonResponse } from "./s4Client";
 import type { QuantDiagnosisResult, RulesCheckResult } from "./sp2Client";
@@ -33,6 +36,7 @@ import {
   emptyWorkspaceState,
   extractR0WorkspaceSlice,
   getWorkstationTitle,
+  WORKSTATION_CORE_TABS,
   WORKSTATION_TAB_GROUPS,
   type HarnessWorkspaceState,
   type WorkstationSection,
@@ -45,6 +49,10 @@ type Props = {
   briefScope?: string;
   briefDraft?: BriefRef;
   initialSection?: WorkstationSection;
+  initialSubTab?: string;
+  launchNonce?: number;
+  drawerWidth?: "standard" | "wide";
+  onChangeDrawerWidth?: (width: "standard" | "wide") => void;
   map: MapLibre;
   padding?: MapViewportPadding;
   onOverlay: (value: HarnessOverlay | null) => void;
@@ -67,7 +75,23 @@ function EvidenceCard({ item }: { item: Evidence }) {
   );
 }
 
-export function HarnessPanel({ project, map, padding, onOverlay, close, briefScope, briefDraft, initialSection = "r0" }: Props) {
+export function HarnessPanel({
+  project,
+  map,
+  padding,
+  onOverlay,
+  close,
+  briefScope,
+  briefDraft,
+  initialSection = "r0",
+  initialSubTab,
+  launchNonce = 0,
+  drawerWidth,
+  onChangeDrawerWidth,
+}: Props) {
+  const [localWidth, setLocalWidth] = useState<"standard" | "wide">("standard");
+  const harnessDrawerWidth = drawerWidth ?? localWidth;
+  const setHarnessDrawerWidth = onChangeDrawerWidth ?? setLocalWidth;
   const panel = useRef<HTMLElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
   const [sectionTab, setSectionTab] = useState<WorkstationSection>(initialSection);
@@ -122,7 +146,7 @@ export function HarnessPanel({ project, map, padding, onOverlay, close, briefSco
   useLayoutEffect(() => () => { flight.current?.abort(); flight.current = null; }, []);
   useEffect(() => {
     switchSection(initialSection);
-  }, [initialSection, switchSection]);
+  }, [initialSection, launchNonce, switchSection]);
   useEffect(() => {
     if (run || sectionTab !== "r0") return;
     const ctrl = new AbortController();
@@ -257,7 +281,7 @@ export function HarnessPanel({ project, map, padding, onOverlay, close, briefSco
   }
 
   const title = getWorkstationTitle(sectionTab, run?.skill_id);
-  const panelWidth = fold ? 210 : sectionTab === "r0" ? 336 : 428;
+  const panelWidth = computeHarnessPanelWidth(fold, sectionTab, harnessDrawerWidth);
   const left = (padding?.left ?? 0) + 10, top = (padding?.top ?? 50) + 10;
   const right = (padding?.right ?? 0) + 10, bottom = (padding?.bottom ?? 64) + 10;
   const waiting = !!busy;
@@ -295,17 +319,30 @@ export function HarnessPanel({ project, map, padding, onOverlay, close, briefSco
       id="ud-harness"
       aria-label="方案推演"
       aria-busy={waiting}
-      className="apple-glass-regular pointer-events-auto absolute z-30 flex select-text flex-col overflow-hidden rounded-2xl text-xs leading-relaxed text-[var(--label-primary,#1d1d1f)] [overflow-wrap:anywhere]"
-      style={{ left, top, width: panelWidth, maxWidth: "calc(100% - " + (left + right) + "px)", maxHeight: "calc(100% - " + (top + bottom) + "px)" }}
+      className="apple-glass-regular pointer-events-auto absolute z-30 flex select-text flex-col overflow-hidden rounded-[var(--radius-chrome,14px)] text-xs leading-relaxed text-[var(--label-primary,#1d1d1f)] [overflow-wrap:anywhere]"
+      style={{ left, top, width: panelWidth, maxWidth: "min(calc(100% - " + (left + right) + "px), 48vw)", maxHeight: "calc(100% - " + (top + bottom) + "px)" }}
       onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); setFold(true); } }}
     >
-      <header className="flex shrink-0 items-center gap-1 border-b border-[var(--sep-hairline,rgba(0,0,0,0.08))] px-3 py-2">
+      <header className="flex shrink-0 items-center gap-1 border-b border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)]/80 px-3 py-2">
         <div className="min-w-0 flex-1">
           <h2 className="truncate text-sm font-semibold text-[var(--label-primary,#1d1d1f)]">{title}</h2>
           <p className={fixture ? "text-[11px] font-semibold text-amber-800" : hint}>
             {sectionTab === "r0" && run ? modeTitles[run.mode] : "城市设计工作站 · 现状只读"}
           </p>
         </div>
+        {!fold && (
+          <button
+            type="button"
+            data-testid="harness-width-toggle"
+            className={button + " !min-h-7 !px-2 text-[11px]"}
+            aria-label={harnessDrawerWidth === "wide" ? "切换标准宽度" : "切换宽屏模式"}
+            aria-pressed={harnessDrawerWidth === "wide"}
+            title="切换工作站宽度（标准 / 宽屏）"
+            onClick={() => setHarnessDrawerWidth?.(harnessDrawerWidth === "wide" ? "standard" : "wide")}
+          >
+            {harnessDrawerWidth === "wide" ? "标准" : "宽屏"}
+          </button>
+        )}
         <button
           type="button"
           className={button}
@@ -320,7 +357,32 @@ export function HarnessPanel({ project, map, padding, onOverlay, close, briefSco
         </button>
       </header>
       <div style={{ display: fold ? "none" : "contents" }}>
-        <nav aria-label="工作站模块" className="flex shrink-0 flex-col gap-1 border-b border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)]/70 px-2.5 py-1.5">
+        <nav aria-label="工作站模块" className="flex shrink-0 flex-col gap-1.5 border-b border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)]/90 px-2.5 py-2">
+          <div className="grid grid-cols-2 gap-1" role="group" aria-label="智能编排与专业求解">
+            {WORKSTATION_CORE_TABS.map(([tabId, tabLabel]) => {
+              const isActive = sectionTab === tabId;
+              const Icon = tabId === "orchestrator" ? Cpu : Compass;
+              return (
+                <button
+                  key={tabId}
+                  type="button"
+                  data-testid={`harness-tab-${tabId}`}
+                  aria-pressed={isActive}
+                  disabled={waiting}
+                  title={`L4 规划中枢 · ${tabLabel}`}
+                  className={`flex items-center justify-center gap-1 rounded-[var(--radius-control,7px)] px-2 py-1 text-[11px] font-semibold transition-colors duration-150 ${
+                    isActive
+                      ? "bg-[var(--accent,#0071e3)] text-white shadow-2xs"
+                      : "border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] text-[var(--label-primary,#1d1d1f)] hover:bg-[var(--surface-secondary,#efeff4)]"
+                  }`}
+                  onClick={() => switchSection(tabId)}
+                >
+                  <Icon size={12} aria-hidden="true" className="shrink-0" />
+                  <span className="truncate">{tabLabel}</span>
+                </button>
+              );
+            })}
+          </div>
           {WORKSTATION_TAB_GROUPS.map((group) => (
             <div key={group.id} className="grid grid-cols-6 gap-1" role="group" aria-label={group.label}>
               {group.tabs.map(([tabId, tabLabel]) => {
@@ -332,10 +394,10 @@ export function HarnessPanel({ project, map, padding, onOverlay, close, briefSco
                     aria-pressed={isActive}
                     disabled={waiting}
                     title={`${group.label} · ${tabLabel}`}
-                    className={`truncate rounded-[7px] px-1 py-1 text-center text-[10px] font-medium transition-colors duration-150 ${
+                    className={`truncate rounded-[var(--radius-control,7px)] px-1 py-1 text-center text-[10px] font-medium transition-colors duration-150 ${
                       isActive
-                        ? "bg-[var(--accent,#0071e3)] text-white shadow-xs"
-                        : "bg-white/80 text-[var(--label-primary,#1d1d1f)] ring-1 ring-inset ring-black/[0.06] hover:bg-white"
+                        ? "bg-[var(--accent,#0071e3)] text-white shadow-2xs"
+                        : "border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] text-[var(--label-primary,#1d1d1f)] hover:bg-[var(--surface-secondary,#efeff4)]"
                     }`}
                     onClick={() => switchSection(tabId)}
                   >
@@ -369,8 +431,35 @@ export function HarnessPanel({ project, map, padding, onOverlay, close, briefSco
           </div>
         )}
 
-        <div ref={scroll} className="min-h-0 min-w-0 overflow-y-auto overscroll-contain">
+        <div ref={scroll} className="min-h-0 min-w-0 overflow-y-auto overscroll-contain bg-[var(--surface-canvas,#f5f5f7)]/90">
           <fieldset disabled={waiting} className="flex min-w-0 flex-col gap-3 px-3 py-2.5">
+            {hasVisited("orchestrator") && (
+              <div className={sectionTab === "orchestrator" ? "contents" : "hidden"} aria-hidden={sectionTab !== "orchestrator"}>
+                <OrchestratorPane
+                  project={project}
+                  active={sectionTab === "orchestrator"}
+                  initialSubTab={initialSection === "orchestrator" ? initialSubTab : undefined}
+                  launchNonce={launchNonce}
+                  onJumpSection={switchSection}
+                />
+              </div>
+            )}
+
+            {hasVisited("solvers") && (
+              <div className={sectionTab === "solvers" ? "contents" : "hidden"} aria-hidden={sectionTab !== "solvers"}>
+                <PlanningSolversPane
+                  project={project}
+                  map={map}
+                  workspace={workspace}
+                  active={sectionTab === "solvers"}
+                  initialSubTab={initialSection === "solvers" ? initialSubTab : undefined}
+                  launchNonce={launchNonce}
+                  onOverlay={onOverlay}
+                  onTreeUpdated={() => setTreeRefresh((k) => k + 1)}
+                />
+              </div>
+            )}
+
             {hasVisited("r0") && (
               <div className={sectionTab === "r0" ? "contents" : "hidden"} aria-hidden={sectionTab !== "r0"}>
                 {!run ? (
