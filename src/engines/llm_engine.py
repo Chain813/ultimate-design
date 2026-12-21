@@ -28,11 +28,16 @@ load_dotenv()
 logger = logging.getLogger("ultimateDESIGN")
 
 URBANDRAW_LLM_ENDPOINT = "https://draw.239020.xyz/v1/chat/completions"
+DEFAULT_GEMINI_TEXT_MODEL = "gemini-helium"
+GEMINI_TEXT_MODEL_ALIASES: dict[str, str] = {
+    "gemini-4-hydrogen": "gemini-helium",
+}
 URBANDRAW_TEXT_MODELS: tuple[str, ...] = (
     "deepseek-flash",
-    "gemini-4-hydrogen",
+    "gemini-helium",
     "gemini-4-neon",
     "gemini-4-carbon",
+    "gemini-4-hydrogen",
 )
 DEFAULT_URBANDRAW_TEXT_MODEL = "deepseek-flash"
 

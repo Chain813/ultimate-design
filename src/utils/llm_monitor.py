@@ -18,7 +18,7 @@ _SCOPE_KEY = "_llm_numeric_window"
 _WINDOW: deque = deque(maxlen=_LIMIT)
 _LOCK = RLock()
 _MODELS = ("deepseek-chat", "deepseek-reasoner", "deepseek-v4-pro", "deepseek-v4-flash",
-           "deepseek-flash", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon")
+           "deepseek-flash", "gemini-helium", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon")
 _PROVIDERS = ("urbandraw", "ollama", "deepseek", "openai", "gemini", "compatible")
 _FIELDS = ("input_tokens", "output_tokens", "total_tokens", "thought_tokens", "cache_read_tokens",
            "cache_write_tokens", "uncached_tokens")

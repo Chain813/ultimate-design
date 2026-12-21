@@ -222,6 +222,8 @@ def create_app() -> FastAPI:
     application.include_router(harness_s5_router)
     from desktop.backend.routers.harness_orchestrator import router as harness_orchestrator_router
     application.include_router(harness_orchestrator_router)
+    from desktop.backend.routers.harness_agent import router as harness_agent_router
+    application.include_router(harness_agent_router)
     try:
         from desktop.backend.routers.harness_planning import router as harness_planning_router
         application.include_router(harness_planning_router)
