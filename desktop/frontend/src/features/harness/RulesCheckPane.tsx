@@ -1,16 +1,33 @@
-import { useState } from "react";
-import { BookOpen, ExternalLink, Scale, ShieldAlert } from "lucide-react";
-import { button, card, hint, input, primary, section } from "./HarnessControls";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { BookOpen, ExternalLink, RefreshCw, Scale, ShieldAlert } from "lucide-react";
+import { button, card, hint, input, primary, row, section } from "./HarnessControls";
 import type { Project } from "./contract";
 import { runRulesCheck, type GroundedClause, type RulesCheckResult } from "./sp2Client";
-import { parseOptionalNumber, ruleStatusLabel } from "./sp2Logic";
+import { deriveRulesAutoFill, parseOptionalNumber, ruleStatusLabel } from "./sp2Logic";
+import type { HarnessWorkspaceState } from "./workspaceState";
 
 interface Props {
   project: Project;
+  workspace: HarnessWorkspaceState;
   onJumpToMaterial: (target: { materialId: string; blockNumber?: number; start?: number; end?: number }) => void;
+  onRulesResult?: (res: RulesCheckResult) => void;
 }
 
-export function RulesCheckPane({ project, onJumpToMaterial }: Props) {
+type ManualFieldKey =
+  | "far"
+  | "maxFar"
+  | "heightM"
+  | "maxHeight"
+  | "density"
+  | "maxDensity"
+  | "green"
+  | "minGreen"
+  | "setbackM"
+  | "minSetback"
+  | "demoRatio"
+  | "walk15";
+
+export function RulesCheckPane({ project, workspace, onJumpToMaterial, onRulesResult }: Props) {
   const [skillId, setSkillId] = useState<"renewal_variants" | "street_diagnosis" | "neighborhood_15min" | "massing_study">("renewal_variants");
   const [maxFar, setMaxFar] = useState("2.5");
   const [far, setFar] = useState("");
@@ -20,6 +37,8 @@ export function RulesCheckPane({ project, onJumpToMaterial }: Props) {
   const [density, setDensity] = useState("");
   const [minGreen, setMinGreen] = useState("25");
   const [green, setGreen] = useState("");
+  const [minSetback, setMinSetback] = useState("6");
+  const [setbackM, setSetbackM] = useState("");
   const [demoRatio, setDemoRatio] = useState("");
   const [walk15, setWalk15] = useState("");
   const [ragQuery, setRagQuery] = useState("");
@@ -29,11 +48,43 @@ export function RulesCheckPane({ project, onJumpToMaterial }: Props) {
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
 
+  // Track which inputs were explicitly overridden by the planner so auto-fill never clobbers manual edits.
+  const dirtyFieldsRef = useRef<Set<ManualFieldKey>>(new Set());
+  const markDirty = (key: ManualFieldKey) => {
+    dirtyFieldsRef.current.add(key);
+  };
+
+  const autoFill = useMemo(() => deriveRulesAutoFill(workspace), [workspace]);
+
+  const applyAutoFill = (force: boolean) => {
+    const dirty = dirtyFieldsRef.current;
+    if (force) dirty.clear();
+    const { fields, conditions } = autoFill;
+    if (fields.far !== undefined && (force || !dirty.has("far"))) setFar(fields.far);
+    if (fields.heightM !== undefined && (force || !dirty.has("heightM"))) setHeightM(fields.heightM);
+    if (fields.density !== undefined && (force || !dirty.has("density"))) setDensity(fields.density);
+    if (fields.green !== undefined && (force || !dirty.has("green"))) setGreen(fields.green);
+    if (fields.setbackM !== undefined && (force || !dirty.has("setbackM"))) setSetbackM(fields.setbackM);
+    if (fields.demoRatio !== undefined && (force || !dirty.has("demoRatio"))) setDemoRatio(fields.demoRatio);
+    if (fields.walk15 !== undefined && (force || !dirty.has("walk15"))) setWalk15(fields.walk15);
+
+    if (conditions.maxFar !== undefined && (force || !dirty.has("maxFar"))) setMaxFar(conditions.maxFar);
+    if (conditions.maxHeight !== undefined && (force || !dirty.has("maxHeight"))) setMaxHeight(conditions.maxHeight);
+    if (conditions.maxDensity !== undefined && (force || !dirty.has("maxDensity"))) setMaxDensity(conditions.maxDensity);
+    if (conditions.minGreen !== undefined && (force || !dirty.has("minGreen"))) setMinGreen(conditions.minGreen);
+    if (conditions.minSetback !== undefined && (force || !dirty.has("minSetback"))) setMinSetback(conditions.minSetback);
+  };
+
+  useEffect(() => {
+    if (autoFill.sources.length === 0) return;
+    applyAutoFill(false);
+  }, [autoFill]);
+
   async function handleCheck() {
     setBusy("校核规则并检索条文");
     setError("");
     try {
-      const metrics: Record<string, number> = {};
+      const metrics: Record<string, number> = { ...autoFill.extraMetrics };
       const cond: Record<string, number> = {};
       const addM = (k: string, v: string) => {
         const n = parseOptionalNumber(v);
@@ -51,6 +102,8 @@ export function RulesCheckPane({ project, onJumpToMaterial }: Props) {
       addC("max_density_pct", maxDensity);
       addM("green_ratio_pct", green);
       addC("min_green_ratio_pct", minGreen);
+      addM("setback_m", setbackM);
+      addC("min_setback_m", minSetback);
       addM("discussion_removal_ratio_pct", demoRatio);
       addM("walk15_coverage_pct", walk15);
 
@@ -66,6 +119,7 @@ export function RulesCheckPane({ project, onJumpToMaterial }: Props) {
         public_data_confirmed: useAi && aiConsent,
       });
       setResult(res);
+      onRulesResult?.(res);
     } catch (e) {
       setError(e instanceof Error ? e.message : "规范校核失败。");
     } finally {
@@ -106,12 +160,24 @@ export function RulesCheckPane({ project, onJumpToMaterial }: Props) {
   return (
     <div className="flex flex-col gap-2.5">
       <div className={card}>
-        <div className="flex items-center gap-1.5 font-semibold">
-          <Scale size={13} /> YAML 规则库 + RAG 规范受控校核
+        <div className="flex items-center justify-between gap-1">
+          <span className="flex items-center gap-1.5 font-semibold">
+            <Scale size={13} /> YAML 规则库 + RAG 规范受控校核
+          </span>
+          {autoFill.sources.length > 0 && (
+            <button type="button" className={button} onClick={() => applyAutoFill(true)}>
+              <RefreshCw size={11} /> 重新带入成果指标
+            </button>
+          )}
         </div>
         <p className={hint}>
           按声明式规划规则做确定性差值计算，并仅引用本地知识库与项目资料真实命中的条文出处；未命中时不编造条文。
         </p>
+        {autoFill.sources.length > 0 && (
+          <div className={`${row} rounded-lg bg-blue-50/80 px-2 py-1 text-[10px] text-blue-900`} role="status">
+            已自动关联工程成果：{autoFill.sources.join(" + ")}（支持手工覆写任意指标）
+          </div>
+        )}
 
         <label className="block space-y-1">
           <span>适用技能场景</span>
@@ -131,43 +197,51 @@ export function RulesCheckPane({ project, onJumpToMaterial }: Props) {
         <div className="grid grid-cols-2 gap-1.5 text-[11px]">
           <label className="block space-y-0.5">
             <span>方案容积率 (FAR)</span>
-            <input className={input} placeholder="留空=未测" value={far} onChange={(e) => setFar(e.currentTarget.value)} />
+            <input className={input} placeholder="留空=未测" value={far} onChange={(e) => { markDirty("far"); setFar(e.currentTarget.value); }} />
           </label>
           <label className="block space-y-0.5">
             <span>控规容积率上限</span>
-            <input className={input} value={maxFar} onChange={(e) => setMaxFar(e.currentTarget.value)} />
+            <input className={input} value={maxFar} onChange={(e) => { markDirty("maxFar"); setMaxFar(e.currentTarget.value); }} />
           </label>
           <label className="block space-y-0.5">
             <span>建筑高度 (m)</span>
-            <input className={input} placeholder="留空=未测" value={heightM} onChange={(e) => setHeightM(e.currentTarget.value)} />
+            <input className={input} placeholder="留空=未测" value={heightM} onChange={(e) => { markDirty("heightM"); setHeightM(e.currentTarget.value); }} />
           </label>
           <label className="block space-y-0.5">
             <span>控规限高 (m)</span>
-            <input className={input} value={maxHeight} onChange={(e) => setMaxHeight(e.currentTarget.value)} />
+            <input className={input} value={maxHeight} onChange={(e) => { markDirty("maxHeight"); setMaxHeight(e.currentTarget.value); }} />
           </label>
           <label className="block space-y-0.5">
             <span>建筑密度 (%)</span>
-            <input className={input} placeholder="留空=未测" value={density} onChange={(e) => setDensity(e.currentTarget.value)} />
+            <input className={input} placeholder="留空=未测" value={density} onChange={(e) => { markDirty("density"); setDensity(e.currentTarget.value); }} />
           </label>
           <label className="block space-y-0.5">
             <span>密度上限 (%)</span>
-            <input className={input} value={maxDensity} onChange={(e) => setMaxDensity(e.currentTarget.value)} />
+            <input className={input} value={maxDensity} onChange={(e) => { markDirty("maxDensity"); setMaxDensity(e.currentTarget.value); }} />
           </label>
           <label className="block space-y-0.5">
             <span>绿地率 (%)</span>
-            <input className={input} placeholder="留空=未测" value={green} onChange={(e) => setGreen(e.currentTarget.value)} />
+            <input className={input} placeholder="留空=未测" value={green} onChange={(e) => { markDirty("green"); setGreen(e.currentTarget.value); }} />
           </label>
           <label className="block space-y-0.5">
             <span>绿地率下限 (%)</span>
-            <input className={input} value={minGreen} onChange={(e) => setMinGreen(e.currentTarget.value)} />
+            <input className={input} value={minGreen} onChange={(e) => { markDirty("minGreen"); setMinGreen(e.currentTarget.value); }} />
+          </label>
+          <label className="block space-y-0.5">
+            <span>实测最小退线 (m)</span>
+            <input className={input} placeholder="留空=未测" value={setbackM} onChange={(e) => { markDirty("setbackM"); setSetbackM(e.currentTarget.value); }} />
+          </label>
+          <label className="block space-y-0.5">
+            <span>退线下限 (m)</span>
+            <input className={input} value={minSetback} onChange={(e) => { markDirty("minSetback"); setMinSetback(e.currentTarget.value); }} />
           </label>
           <label className="block space-y-0.5">
             <span>拆除讨论占比 (%)</span>
-            <input className={input} placeholder="上限 20%" value={demoRatio} onChange={(e) => setDemoRatio(e.currentTarget.value)} />
+            <input className={input} placeholder="上限 20%" value={demoRatio} onChange={(e) => { markDirty("demoRatio"); setDemoRatio(e.currentTarget.value); }} />
           </label>
           <label className="block space-y-0.5">
             <span>15分钟覆盖率 (%)</span>
-            <input className={input} placeholder="目标 80%" value={walk15} onChange={(e) => setWalk15(e.currentTarget.value)} />
+            <input className={input} placeholder="目标 80%" value={walk15} onChange={(e) => { markDirty("walk15"); setWalk15(e.currentTarget.value); }} />
           </label>
         </div>
 

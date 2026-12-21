@@ -13,11 +13,13 @@ import { formatMeasured } from "./sp2Logic";
 
 interface Props {
   project: Project;
+  active?: boolean;
   onOverlay: (value: HarnessOverlay | null) => void;
   onJumpToBackfill: (item: NumberedSurveyItem) => void;
+  onDiagnosisResult?: (res: QuantDiagnosisResult) => void;
 }
 
-export function DiagnosisPane({ project, onOverlay, onJumpToBackfill }: Props) {
+export function DiagnosisPane({ project, active = true, onOverlay, onJumpToBackfill, onDiagnosisResult }: Props) {
   const [bufferM, setBufferM] = useState("0");
   const [topPct, setTopPct] = useState("20");
   const [lowGviPct, setLowGviPct] = useState("15");
@@ -31,6 +33,7 @@ export function DiagnosisPane({ project, onOverlay, onJumpToBackfill }: Props) {
   const ready = Number.isInteger(project.version) && !!project.boundaryRevision;
 
   useEffect(() => {
+    if (!active) return;
     if (!result) {
       onOverlay(null);
       return;
@@ -41,7 +44,7 @@ export function DiagnosisPane({ project, onOverlay, onJumpToBackfill }: Props) {
       pick: (ref) => setSelectedRef(ref),
     });
     return () => onOverlay(null);
-  }, [result, selectedRef, onOverlay]);
+  }, [active, result, selectedRef, onOverlay]);
 
   async function handleRun() {
     if (!ready) return;
@@ -61,6 +64,7 @@ export function DiagnosisPane({ project, onOverlay, onJumpToBackfill }: Props) {
       });
       setResult(res);
       setSelectedRef("");
+      onDiagnosisResult?.(res);
     } catch (e) {
       setError(e instanceof Error ? e.message : "定量现状诊断未完成。");
     } finally {

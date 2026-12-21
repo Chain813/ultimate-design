@@ -1,5 +1,5 @@
-import type { GeoJsonFeatureCollection } from "../../types/api";
-import type { MassingLayoutType, S4ComparisonResponse, S4MassingParams, S4VariantResult } from "./s4Client.ts";
+import type { GeoJsonFeature, GeoJsonFeatureCollection } from "../../types/api";
+import type { MassingLayoutType, S4ComparisonResponse, S4MassingParams, S4ParcelItem, S4VariantResult } from "./s4Client.ts";
 
 export type MassingViewportMode = "base" | "A" | "B";
 export type TrafficLight = "ok" | "blocked" | "insufficient_data";
@@ -82,4 +82,111 @@ export function massingOverlayForView(
       ...(variant.features?.features ?? []),
     ],
   };
+}
+
+export interface ParcelConditionStrings {
+  maxFar: string;
+  maxDensity: string;
+  maxHeight: string;
+  minSetback: string;
+}
+
+export const DEFAULT_PARCEL_CONDITIONS: ParcelConditionStrings = {
+  maxFar: "2.0",
+  maxDensity: "35",
+  maxHeight: "24",
+  minSetback: "6",
+};
+
+export function parcelConditionDefaults(
+  parcel: S4ParcelItem | undefined,
+  fallback: ParcelConditionStrings = DEFAULT_PARCEL_CONDITIONS,
+): ParcelConditionStrings {
+  const d = parcel?.defaults;
+  return {
+    maxFar: d?.max_far != null && Number.isFinite(d.max_far) ? String(d.max_far) : fallback.maxFar,
+    maxDensity: d?.max_density_pct != null && Number.isFinite(d.max_density_pct) ? String(d.max_density_pct) : fallback.maxDensity,
+    maxHeight: d?.max_height_m != null && Number.isFinite(d.max_height_m) ? String(d.max_height_m) : fallback.maxHeight,
+    minSetback: d?.min_setback_m != null && Number.isFinite(d.min_setback_m) ? String(d.min_setback_m) : fallback.minSetback,
+  };
+}
+
+const TIER_LABELS: Record<string, string> = {
+  podium: "裙房体块",
+  tower: "塔楼体块",
+  main: "主体建筑",
+  high: "高区退台",
+  courtyard: "围合院落",
+  bar: "板式体块",
+};
+
+export interface SelectedMassingVolumeDetail {
+  featureRef: string;
+  title: string;
+  kind: string;
+  variantId?: string;
+  heightM: number | null;
+  baseHeightM: number | null;
+  floors: number | null;
+  footprintM2: number | null;
+  gfaM2: number | null;
+  setbackM: number | null;
+  status?: string;
+}
+
+function asFiniteNumber(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
+export function describeSelectedMassingFeature(
+  comparison: S4ComparisonResponse | null,
+  view: MassingViewportMode,
+  selectedRef: string,
+): SelectedMassingVolumeDetail | null {
+  if (!comparison || !selectedRef) return null;
+  const fc = massingOverlayForView(comparison, view);
+  if (!fc) return null;
+  const hit = fc.features.find((f) => String(f.properties?.feature_ref ?? "") === selectedRef);
+  if (!hit) return null;
+  const p = hit.properties ?? {};
+  const kind = String(p.kind ?? "massing_volume");
+  const tier = typeof p.tier === "string" ? p.tier : "";
+  const title =
+    kind === "boundary"
+      ? `推敲地块 · ${comparison.parcel_name}`
+      : kind === "envelope"
+      ? "可建退线包络"
+      : TIER_LABELS[tier] ?? (tier ? `体块单元（${tier}）` : "3D 体块单元");
+  return {
+    featureRef: selectedRef,
+    title,
+    kind,
+    variantId: typeof p.variant_id === "string" ? p.variant_id : undefined,
+    heightM: asFiniteNumber(p.height_m),
+    baseHeightM: asFiniteNumber(p.base_height_m),
+    floors: asFiniteNumber(p.floors),
+    footprintM2: asFiniteNumber(p.footprint_m2),
+    gfaM2: asFiniteNumber(p.gfa_m2),
+    setbackM: asFiniteNumber(p.setback_m),
+    status: typeof p.status === "string" ? p.status : undefined,
+  };
+}
+
+export function massingLocateFeatures(
+  comparison: S4ComparisonResponse | null,
+  view: MassingViewportMode,
+  selectedParcel: S4ParcelItem | undefined,
+): GeoJsonFeature[] {
+  const fc = massingOverlayForView(comparison, view);
+  if (fc && fc.features.length > 0) return fc.features;
+  if (selectedParcel?.geometry && typeof selectedParcel.geometry === "object" && "coordinates" in selectedParcel.geometry) {
+    return [
+      {
+        type: "Feature",
+        properties: { feature_ref: selectedParcel.parcel_ref, kind: "boundary" },
+        geometry: selectedParcel.geometry as unknown as GeoJsonFeature["geometry"],
+      },
+    ];
+  }
+  return [];
 }

@@ -6,6 +6,7 @@ import {apiGet,apiPost,buildApiUrl,ensureRuntimeInitialized,getSessionToken} fro
 import {button,card,hint,input,primary,row,section} from "./HarnessControls";
 import {featureKey,locateOverlay,type HarnessOverlay} from "./overlay";
 import {decisionAllowed,entrancePreview,explainReason,metricDisplay,modeLabel,overlayCanSelect,pointEdit,shapeEdit} from "./neighborhoodView";
+import {extractR1WorkspaceMetrics} from "./workspaceState";
 
 const base="/api/v1/harness-r1";
 const maxFile=24*1024*1024;
@@ -26,7 +27,9 @@ type SurveyCheck={inventory:Inventory;project_context_counts:Record<string,numbe
 type Props={project:{project:string;version?:number;boundaryRevision?:string};map:MapLibre;
   onOverlay:(value:HarnessOverlay|null)=>void;close:()=>void;
   embedded?:boolean;
+  active?:boolean;
   compiledSurvey?:{name:string;data:object}|null;
+  onResultChange?:(info:{metrics:Record<string,number|null>|null;features:GeoJsonFeatureCollection|null})=>void;
   onRegisterTree?:(node:{runRef:string;title:string;snapshotDigest:string;origin:"human"|"ai"|"ai_edited";metrics:Record<string,unknown>;payload:Record<string,unknown>})=>void};
 const toolLabels:Record<string,string>={inventory:"盘点调查数据",evidence_page:"分批读取对象",stage_candidate:"写入方案图层",
   evaluate:"校验并重算",compare:"对比 A / B"};
@@ -60,7 +63,7 @@ async function localSave(blob:Blob,file:string){
   link.href=url;link.download=file;document.body.appendChild(link);
   try{link.click();}finally{link.remove();window.setTimeout(()=>URL.revokeObjectURL(url),30000);}
 }
-export function NeighborhoodPanel({project,map,onOverlay,close,embedded=false,compiledSurvey,onRegisterTree}:Props) {
+export function NeighborhoodPanel({project,map,onOverlay,close,embedded=false,active=true,compiledSurvey,onResultChange,onRegisterTree}:Props) {
   const [check,setCheck]=useState<SurveyCheck>();
   const [survey,setSurvey]=useState<{name:string;data:object}|undefined>(compiledSurvey ?? undefined);
   const [surveyConfirmed,setSurveyConfirmed]=useState(false);
@@ -127,18 +130,27 @@ export function NeighborhoodPanel({project,map,onOverlay,close,embedded=false,co
     return ()=>{window.clearInterval(timer);ctrl.abort();};
   },[job?.run_id,running,project.project]);
   useEffect(()=>{
+    if(!active) return;
     onOverlay(preview && !result?.stale ? {data:preview,selected:picked,
       pick:ref=>{if(overlayCanSelect(moving,pendingEdit)&&!busy)setPicked(ref);}}:null);
     return ()=>onOverlay(null);
-  },[preview,picked,result?.stale,onOverlay,moving,pendingEdit,busy]);
+  },[active,preview,picked,result?.stale,onOverlay,moving,pendingEdit,busy]);
   useEffect(()=>{
-    if(!moving) return;
+    if(!result || result.stale || !onResultChange) return;
+    const activeMetrics=comparison?.alternatives?.[variant]??result.variants?.[variant]?.receipt?.metrics;
+    onResultChange({
+      metrics:extractR1WorkspaceMetrics(activeMetrics),
+      features:current ?? null,
+    });
+  },[result,variant,comparison,current,onResultChange]);
+  useEffect(()=>{
+    if(!active || !moving) return;
     const capture=(e:MapMouseEvent)=>{
       setPos([e.lngLat.lng,e.lngLat.lat]);setMoving(false);
     };
     map.on("click",capture);
     return ()=>{map.off("click",capture);};
-  },[moving,map]);
+  },[active,moving,map]);
 
   async function fileChanged(file?:File){
     setCheck(undefined);setSurvey(undefined);setSurveyConfirmed(false);setError("");

@@ -13,6 +13,7 @@ import {
 
 interface Props {
   project: Project;
+  active?: boolean;
   onOverlay: (value: HarnessOverlay | null) => void;
   onApplyR0SiteData: (label: string, siteData: object) => void;
   onApplyR1Survey: (name: string, survey: object) => void;
@@ -26,7 +27,7 @@ const GAP_LABELS: Record<string, string> = {
   MISSING_NEW_CANDIDATE: "缺少新增服务点（new）候选对象",
 };
 
-export function DraftBuilderPane({ project, onOverlay, onApplyR0SiteData, onApplyR1Survey }: Props) {
+export function DraftBuilderPane({ project, active = true, onOverlay, onApplyR0SiteData, onApplyR1Survey }: Props) {
   const [draft, setDraft] = useState<ProjectDraft | null>(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -46,6 +47,7 @@ export function DraftBuilderPane({ project, onOverlay, onApplyR0SiteData, onAppl
   const ready = Number.isInteger(project.version) && !!project.boundaryRevision;
 
   useEffect(() => {
+    if (!active) return;
     if (!draft) {
       onOverlay(null);
       return;
@@ -92,7 +94,7 @@ export function DraftBuilderPane({ project, onOverlay, onApplyR0SiteData, onAppl
     }
     onOverlay({ data: { type: "FeatureCollection", features: feats }, selected: "", pick: () => {} });
     return () => onOverlay(null);
-  }, [draft, bldgReview, anchorChecked, edgeChecked, onOverlay]);
+  }, [active, draft, bldgReview, anchorChecked, edgeChecked, onOverlay]);
 
   async function handleExtract() {
     if (!ready) return;

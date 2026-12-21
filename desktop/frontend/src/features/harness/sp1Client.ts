@@ -275,8 +275,8 @@ export const compileR1Draft = (body: {
     body,
   );
 
-export const listWorkingAnchors = (projectId: string) =>
-  apiGet<AnchorStateEnvelope>(sp1Base + "/anchors", { project_id: projectId });
+export const listWorkingAnchors = (projectId: string, signal?: AbortSignal) =>
+  apiGet<AnchorStateEnvelope>(sp1Base + "/anchors", { project_id: projectId }, { signal });
 
 export const createWorkingAnchor = (body: {
   project_id: string;
@@ -340,10 +340,11 @@ export const runHumanSpatialOp = (body: {
 export const listSpatialOpLogs = (projectId: string, limit = 20) =>
   apiGet<{ items: SpatialOpLogItem[] }>(sp1Base + "/spatial-ops/logs", { project_id: projectId, limit });
 
-export const listProposalTree = (projectId: string) =>
+export const listProposalTree = (projectId: string, signal?: AbortSignal) =>
   apiGet<{ project_id: string; project_version?: number; boundary_revision?: string | null; items: ProposalTreeNode[] }>(
     sp1Base + "/tree",
     { project_id: projectId },
+    { signal },
   );
 
 export const registerProposalTreeNode = (body: {

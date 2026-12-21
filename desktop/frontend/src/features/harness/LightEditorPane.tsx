@@ -1,16 +1,19 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Map as MapLibre, MapMouseEvent } from "maplibre-gl";
 import { Lock, Magnet, Merge, PenTool, Redo2, Scissors, Trash2, Undo2 } from "lucide-react";
 import { button, card, hint, input, primary, row, section } from "./HarnessControls";
 import type { HarnessOverlay } from "./overlay";
+import { harnessLayerIds } from "./nativeOverlay";
 import type { Project } from "./contract";
 import {
   ANCHOR_KIND_LABELS,
   anchorsToOverlayCollection,
   buildAnchorGeometry,
   drawModeForAnchorKind,
+  executeSafePolygonSplit,
   extractEditableVertices,
   moveVertexInGeometry,
+  resolveVertexClickAction,
   snapPointLocally,
   type Coord,
 } from "./lightEditMath";
@@ -32,12 +35,13 @@ import {
 interface Props {
   project: Project;
   map: MapLibre;
+  active?: boolean;
   onOverlay: (value: HarnessOverlay | null) => void;
 }
 
 type ToolMode = "select" | "draw" | "vertex" | "split";
 
-export function LightEditorPane({ project, map, onOverlay }: Props) {
+export function LightEditorPane({ project, map, active = true, onOverlay }: Props) {
   const [env, setEnv] = useState<AnchorStateEnvelope | null>(null);
   const [tool, setTool] = useState<ToolMode>("select");
   const [drawKind, setDrawKind] = useState<AnchorKind>("gate");
@@ -46,6 +50,7 @@ export function LightEditorPane({ project, map, onOverlay }: Props) {
   const [selectedId, setSelectedId] = useState("");
   const [selectedMulti, setSelectedMulti] = useState<string[]>([]);
   const [editingVertexIdx, setEditingVertexIdx] = useState<number | null>(null);
+  const [removeOriginalOnSplit, setRemoveOriginalOnSplit] = useState(false);
   const [filterKind, setFilterKind] = useState<string>("all");
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [snapTolM, setSnapTolM] = useState(5);
@@ -59,8 +64,13 @@ export function LightEditorPane({ project, map, onOverlay }: Props) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
+  // Synchronously tracks when the native overlay click handler just picked a vertex handle
+  // in the current click tick, preventing the secondary map click listener from moving the old vertex.
+  const vertexPickedThisTickRef = useRef(false);
+
   const anchors = env?.items ?? [];
   const selected = useMemo(() => anchors.find((a) => a.anchor_id === selectedId) ?? null, [anchors, selectedId]);
+  const selectedVertices = useMemo(() => (selected ? extractEditableVertices(selected.geometry) : []), [selected]);
   const drawMode = tool === "split" ? "line" : drawModeForAnchorKind(drawKind);
 
   async function refresh() {
@@ -100,6 +110,7 @@ export function LightEditorPane({ project, map, onOverlay }: Props) {
   );
 
   useEffect(() => {
+    if (!active) return;
     onOverlay({
       data: overlayData,
       selected: selectedId,
@@ -108,6 +119,10 @@ export function LightEditorPane({ project, map, onOverlay }: Props) {
         if (ref.startsWith("vtx_")) {
           const idx = Number(ref.slice(4));
           if (Number.isInteger(idx)) {
+            vertexPickedThisTickRef.current = true;
+            queueMicrotask(() => {
+              vertexPickedThisTickRef.current = false;
+            });
             setTool("vertex");
             setEditingVertexIdx(idx);
             setNotice(`已选中顶点 #${idx + 1}，请在地图点击新位置移动该顶点。`);
@@ -115,26 +130,60 @@ export function LightEditorPane({ project, map, onOverlay }: Props) {
           return;
         }
         if (anchors.some((a) => a.anchor_id === ref)) {
+          vertexPickedThisTickRef.current = true;
+          queueMicrotask(() => {
+            vertexPickedThisTickRef.current = false;
+          });
           setSelectedId(ref);
         }
       },
     });
     return () => onOverlay(null);
-  }, [overlayData, selectedId, tool, anchors, onOverlay]);
+  }, [active, overlayData, selectedId, tool, anchors, onOverlay]);
 
-  // Map click listener for draw / vertex move / split blade
+  // Map click listener for draw / vertex move / split blade (only active when this tab is visible)
   useEffect(() => {
-    if (tool === "select") return;
+    if (!active || tool === "select") return;
     const onClick = (e: MapMouseEvent) => {
       if (e.originalEvent && e.originalEvent.button !== 0) return;
-      let pt: Coord = [e.lngLat.lng, e.lngLat.lat];
+      const rawPt: Coord = [e.lngLat.lng, e.lngLat.lat];
+
+      if (tool === "vertex" && selected) {
+        const activeLayerIds = harnessLayerIds.filter((id) => !!map.getLayer(id));
+        const hitRefs = activeLayerIds.length
+          ? map
+              .queryRenderedFeatures(e.point, { layers: activeLayerIds })
+              .map((f) => String(f.properties?.ref ?? ""))
+              .filter(Boolean)
+          : [];
+        const decision = resolveVertexClickAction({
+          suppressedByPick: vertexPickedThisTickRef.current,
+          hitFeatureRefs: hitRefs,
+          editingVertexIndex: editingVertexIdx,
+          clickCoord: rawPt,
+          selectedVertices,
+        });
+        vertexPickedThisTickRef.current = false;
+        if (decision.kind === "select_vertex") {
+          setEditingVertexIdx(decision.index);
+          setNotice(`已选中顶点 #${decision.index + 1}，请在地图点击新位置移动该顶点。`);
+          return;
+        }
+        if (decision.kind === "move_vertex") {
+          let movePt: Coord = rawPt;
+          if (snapEnabled) {
+            const localSnap = snapPointLocally(movePt, anchors, snapTolM);
+            if (localSnap.snapped) movePt = localSnap.coord;
+          }
+          void commitVertexMove(selected, decision.index, movePt);
+        }
+        return;
+      }
+
+      let pt: Coord = rawPt;
       if (snapEnabled) {
         const localSnap = snapPointLocally(pt, anchors, snapTolM);
         if (localSnap.snapped) pt = localSnap.coord;
-      }
-      if (tool === "vertex" && selected && editingVertexIdx !== null) {
-        void commitVertexMove(selected, editingVertexIdx, pt);
-        return;
       }
       if (tool === "draw") {
         if (drawMode === "point") {
@@ -152,7 +201,7 @@ export function LightEditorPane({ project, map, onOverlay }: Props) {
     return () => {
       map.off("click", onClick);
     };
-  }, [tool, drawMode, snapEnabled, snapTolM, anchors, selected, editingVertexIdx, env?.revision]);
+  }, [active, map, tool, drawMode, snapEnabled, snapTolM, anchors, selected, selectedVertices, editingVertexIdx, env?.revision]);
 
   async function maybeServerSnap(geom: { type: string; coordinates: unknown }) {
     if (!snapEnabled || !snapLayers.length) return geom;
@@ -223,7 +272,7 @@ export function LightEditorPane({ project, map, onOverlay }: Props) {
 
   async function commitSplitPolygon() {
     if (!selected || (selected.geometry.type !== "Polygon" && selected.geometry.type !== "MultiPolygon")) return;
-    setBusy("分割多边形");
+    setBusy("安全分割多边形");
     setError("");
     setNotice("");
     try {
@@ -236,30 +285,51 @@ export function LightEditorPane({ project, map, onOverlay }: Props) {
         boundary_revision: project.boundaryRevision ?? undefined,
         project_version: project.version,
       });
-      if (splitRes.status !== "ok" || !splitRes.features?.features?.length) {
-        throw Error("分割线未将所选多边形分为两部分，请确保分割线穿过整个多边形。");
+      const parts = splitRes.features?.features ?? [];
+      if (splitRes.status !== "ok" || parts.length < 2) {
+        throw Error("分割线未将所选多边形分为至少两部分，请确保分割线穿过整个多边形。");
       }
-      let current = await deleteWorkingAnchor(selected.anchor_id, project.project, env?.revision);
-      for (let i = 0; i < splitRes.features.features.length; i++) {
-        const part = splitRes.features.features[i];
-        current = await createWorkingAnchor({
-          project_id: project.project,
-          kind: selected.kind,
-          label: `${selected.label}_分块${i + 1}`,
-          geometry: part.geometry,
-          properties: { ...selected.properties, origin: "human" },
-          boundary_revision: project.boundaryRevision ?? undefined,
-          project_version: project.version,
-          expected_revision: current.revision,
-        });
-      }
-      setEnv(current);
+      const outcome = await executeSafePolygonSplit({
+        originalAnchorId: selected.anchor_id,
+        initialRevision: env?.revision,
+        parts,
+        removeOriginal: removeOriginalOnSplit,
+        createPart: (geometry, partIndex, expectedRevision) =>
+          createWorkingAnchor({
+            project_id: project.project,
+            kind: selected.kind,
+            label: `${selected.label}_分块${partIndex + 1}`,
+            geometry,
+            properties: { ...selected.properties, origin: "human", split_parent: selected.anchor_id },
+            boundary_revision: project.boundaryRevision ?? undefined,
+            project_version: project.version,
+            expected_revision: expectedRevision,
+          }),
+        deleteAnchor: (anchorId, expectedRevision) =>
+          deleteWorkingAnchor(anchorId, project.project, expectedRevision),
+      });
+      setEnv(outcome.envelope);
       setDraftVertices([]);
-      setSelectedId("");
+      if (outcome.originalRemoved) {
+        setSelectedId(outcome.createdIds[0] ?? "");
+      }
       setTool("select");
-      setNotice(`已分割为 ${splitRes.part_count} 块（面积误差 ${splitRes.after_area_m2 && splitRes.before_area_m2 ? Math.abs(splitRes.after_area_m2 - splitRes.before_area_m2).toFixed(3) : "0"} ㎡）。`);
+      const errArea =
+        splitRes.after_area_m2 && splitRes.before_area_m2
+          ? Math.abs(splitRes.after_area_m2 - splitRes.before_area_m2).toFixed(3)
+          : "0";
+      if (outcome.warning) {
+        setNotice(outcome.warning);
+      } else {
+        setNotice(
+          `已安全分割为 ${outcome.createdIds.length} 块（面积误差 ${errArea} ㎡；${
+            outcome.originalRemoved ? "原多边形已安全替换" : "原多边形已保留供对照"
+          }）。`,
+        );
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : "多边形分割失败。");
+      void refresh();
     } finally {
       setBusy("");
     }
@@ -354,7 +424,6 @@ export function LightEditorPane({ project, map, onOverlay }: Props) {
     () => (filterKind === "all" ? anchors : anchors.filter((a) => a.kind === filterKind)),
     [anchors, filterKind],
   );
-  const selectedVertices = selected ? extractEditableVertices(selected.geometry) : [];
 
   return (
     <div className="flex flex-col gap-2.5">
@@ -407,7 +476,7 @@ export function LightEditorPane({ project, map, onOverlay }: Props) {
               setDraftVertices([]);
             }}
           >
-            顶点拖拽
+            顶点移动
           </button>
           <button
             type="button"
@@ -519,13 +588,23 @@ export function LightEditorPane({ project, map, onOverlay }: Props) {
       {tool === "split" && selected && (
         <div className={card}>
           <p className="font-semibold">正在分割：{selected.label}</p>
-          <p className={hint}>已点 {draftVertices.length} 个分割线顶点（至少 2 点并穿过该面）。</p>
+          <p className={hint}>
+            已点 {draftVertices.length} 个分割线顶点（至少 2 点并穿过该面）。将先校验并创建全部分块，失败自动回滚，避免原面丢失。
+          </p>
+          <label className="flex items-center gap-1.5 text-[11px]">
+            <input
+              type="checkbox"
+              checked={removeOriginalOnSplit}
+              onChange={(e) => setRemoveOriginalOnSplit(e.currentTarget.checked)}
+            />
+            确认全部分块成功写入后移除原多边形（默认保留原面供对照）
+          </label>
           <div className={row}>
             <button type="button" className={button} onClick={() => { setTool("select"); setDraftVertices([]); }}>
               取消
             </button>
             <button type="button" className={primary + " flex-1"} disabled={draftVertices.length < 2 || !!busy} onClick={() => void commitSplitPolygon()}>
-              执行分割
+              执行安全分割
             </button>
           </div>
         </div>
@@ -534,7 +613,7 @@ export function LightEditorPane({ project, map, onOverlay }: Props) {
       {tool === "vertex" && selected && (
         <div className={card}>
           <p className="font-semibold">顶点编辑 · {selected.label}</p>
-          <p className={hint}>先选一个顶点（或在地图直接点击绿色顶点圆点），再点击地图新位置即可移动并校核拓扑。</p>
+          <p className={hint}>先选一个顶点（或在地图直接点击绿色顶点圆点切换目标顶点），再点击地图空白新位置移动并校核拓扑。</p>
           <div className="flex flex-wrap gap-1">
             {selectedVertices.map((c, idx) => (
               <button

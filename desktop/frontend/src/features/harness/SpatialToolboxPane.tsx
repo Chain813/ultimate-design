@@ -15,6 +15,7 @@ import {
 
 interface Props {
   project: Project;
+  active?: boolean;
   onOverlay: (value: HarnessOverlay | null) => void;
 }
 
@@ -29,7 +30,7 @@ const OP_LABELS: Array<[SpatialOpName, string]> = [
   ["screen_crs", "坐标合法性筛查"],
 ];
 
-export function SpatialToolboxPane({ project, onOverlay }: Props) {
+export function SpatialToolboxPane({ project, active = true, onOverlay }: Props) {
   const [anchors, setAnchors] = useState<WorkingAnchor[]>([]);
   const [logs, setLogs] = useState<SpatialOpLogItem[]>([]);
   const [op, setOp] = useState<SpatialOpName>("measure");
@@ -63,13 +64,14 @@ export function SpatialToolboxPane({ project, onOverlay }: Props) {
   }, [project.project]);
 
   useEffect(() => {
+    if (!active) return;
     if (result?.features?.features?.length) {
       onOverlay({ data: result.features, selected: "", pick: () => {} });
     } else {
       onOverlay(null);
     }
     return () => onOverlay(null);
-  }, [result, onOverlay]);
+  }, [active, result, onOverlay]);
 
   function pickedFeatures() {
     return anchors

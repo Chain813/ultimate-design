@@ -286,3 +286,134 @@ export function redoDraftHistory<T>(state: ClientDraftHistory<T>): ClientDraftHi
     future: state.future.slice(1),
   };
 }
+
+export type VertexClickDecision =
+  | { kind: "select_vertex"; index: number }
+  | { kind: "move_vertex"; index: number }
+  | { kind: "ignore" };
+
+/**
+ * Pure disambiguator between selecting a vertex handle vs moving the currently active vertex.
+ * Prevents the dual map.on("click") race where clicking a different vertex handle also moved
+ * the previously active vertex onto the clicked coordinate in the same event tick.
+ */
+export function resolveVertexClickAction(params: {
+  suppressedByPick: boolean;
+  hitFeatureRefs: string[];
+  editingVertexIndex: number | null;
+  clickCoord: Coord;
+  selectedVertices: Coord[];
+  vertexHitRadiusM?: number;
+}): VertexClickDecision {
+  for (const ref of params.hitFeatureRefs) {
+    if (ref.startsWith("vtx_")) {
+      const idx = Number(ref.slice(4));
+      if (Number.isInteger(idx) && idx >= 0 && idx < params.selectedVertices.length) {
+        return { kind: "select_vertex", index: idx };
+      }
+    }
+  }
+  if (params.suppressedByPick) {
+    return { kind: "ignore" };
+  }
+  if (params.editingVertexIndex === null) {
+    return { kind: "ignore" };
+  }
+  const radius = params.vertexHitRadiusM ?? 1.5;
+  if (radius > 0 && isFiniteCoord(params.clickCoord)) {
+    for (let idx = 0; idx < params.selectedVertices.length; idx++) {
+      if (idx === params.editingVertexIndex) continue;
+      if (approxDistanceMeters(params.clickCoord, params.selectedVertices[idx]) <= radius) {
+        return { kind: "select_vertex", index: idx };
+      }
+    }
+  }
+  return { kind: "move_vertex", index: params.editingVertexIndex };
+}
+
+export interface SafeSplitEnvelope {
+  revision: number;
+  anchor_id?: string;
+}
+
+export interface SafeSplitResult<TEnv extends SafeSplitEnvelope> {
+  envelope: TEnv;
+  createdIds: string[];
+  originalRemoved: boolean;
+  warning?: string;
+}
+
+/**
+ * Safer create-first polygon split: validates all parts before mutating, creates every split part
+ * before removing the original polygon, and rolls back created parts if any creation step fails.
+ */
+export async function executeSafePolygonSplit<TEnv extends SafeSplitEnvelope>(params: {
+  originalAnchorId: string;
+  initialRevision?: number;
+  parts: Array<{ geometry: { type: string; coordinates: unknown } }>;
+  removeOriginal: boolean;
+  createPart: (geometry: { type: string; coordinates: unknown }, partIndex: number, expectedRevision?: number) => Promise<TEnv>;
+  deleteAnchor: (anchorId: string, expectedRevision?: number) => Promise<TEnv>;
+}): Promise<SafeSplitResult<TEnv>> {
+  if (!Array.isArray(params.parts) || params.parts.length < 2) {
+    throw new Error("分割结果不足 2 块，已取消操作，原多边形保持完整。");
+  }
+  for (const part of params.parts) {
+    if (
+      !part?.geometry ||
+      (part.geometry.type !== "Polygon" && part.geometry.type !== "MultiPolygon") ||
+      !part.geometry.coordinates
+    ) {
+      throw new Error("分割结果包含无效多边形几何，已取消操作，原多边形保持完整。");
+    }
+  }
+
+  let latestEnv: TEnv | null = null;
+  let currentRevision = params.initialRevision;
+  const createdIds: string[] = [];
+
+  try {
+    for (let i = 0; i < params.parts.length; i++) {
+      const next = await params.createPart(params.parts[i].geometry, i, currentRevision);
+      latestEnv = next;
+      currentRevision = next.revision;
+      if (next.anchor_id) createdIds.push(next.anchor_id);
+    }
+  } catch (err) {
+    let rolledBack = 0;
+    for (let i = createdIds.length - 1; i >= 0; i--) {
+      try {
+        const rb = await params.deleteAnchor(createdIds[i], currentRevision);
+        currentRevision = rb.revision;
+        rolledBack += 1;
+      } catch {
+        // Best-effort rollback for remaining partial split parts.
+      }
+    }
+    const detail = err instanceof Error ? err.message : "写入分块失败";
+    throw new Error(
+      `多边形分割中止（${detail}），已自动回滚 ${rolledBack}/${createdIds.length} 个临时分块，原多边形未删除。`,
+    );
+  }
+
+  if (!latestEnv) {
+    throw new Error("未生成有效分块。");
+  }
+
+  if (!params.removeOriginal) {
+    return { envelope: latestEnv, createdIds, originalRemoved: false };
+  }
+
+  try {
+    const afterDelete = await params.deleteAnchor(params.originalAnchorId, currentRevision);
+    return { envelope: afterDelete, createdIds, originalRemoved: true };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : "移除原多边形失败";
+    return {
+      envelope: latestEnv,
+      createdIds,
+      originalRemoved: false,
+      warning: `已安全创建 ${createdIds.length} 个新分块，但移除原多边形失败（${detail}），请人工核对后决定是否删除原面。`,
+    };
+  }
+}

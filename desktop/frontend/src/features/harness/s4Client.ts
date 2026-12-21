@@ -193,6 +193,19 @@ export async function renderS4WhiteModelBlob(
   return resp.blob();
 }
 
+export interface S4SavedStudy {
+  study_id: string;
+  parcel_ref: string;
+  parcel_name: string;
+  origin: "human" | "ai" | "ai_edited";
+  boundary_revision?: string | null;
+  project_version?: number | null;
+  conditions: S4PlanningConditions;
+  comparison: S4ComparisonResponse & { selected_variant?: "A" | "B" };
+  tree_node_id?: string | null;
+  created_at: string;
+}
+
 export function saveS4Study(
   body: {
     project_id: string;
@@ -210,4 +223,12 @@ export function saveS4Study(
   signal?: AbortSignal,
 ): Promise<{ study_id: string; tree_node_id: string | null; created_at: string }> {
   return apiPost(`${s4Base}/save`, body, { signal });
+}
+
+export function listS4Studies(
+  projectId: string,
+  limit = 30,
+  signal?: AbortSignal,
+): Promise<{ project_id: string; items: S4SavedStudy[] }> {
+  return apiGet(`${s4Base}/studies`, { project_id: projectId, limit }, { signal });
 }

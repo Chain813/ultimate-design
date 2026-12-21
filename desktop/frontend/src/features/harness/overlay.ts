@@ -36,6 +36,7 @@ export function color(feature: Feature, selected: string, fill=false):Color {
   const alpha = fill && !feature.geometry.type.includes("Point") ? 76 : 245;
   if (selected && featureKey(feature)===selected) return [0,93,236,alpha];
   if (p.baseline) return [67,86,105, fill ? 35 : 155];
+  if (p.kind === "vertex_handle") return p.status === "blocked" ? [215,0,21,alpha] : [36,138,61,alpha];
   if (p.status === "blocked" || p.op === "discuss_removal") return [191,44,88,alpha];
   if (p.status === "insufficient_data" || p.op === "needs_verification") return [202,112,0,alpha];
   if (p.op === "repair" || p.op === "reuse") return [4,134,93,alpha];

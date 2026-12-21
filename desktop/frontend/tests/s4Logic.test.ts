@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { nativeHarnessData } from "../src/features/harness/nativeOverlay.ts";
-import { formatS4Metric, massingOverlayForView, metricLight } from "../src/features/harness/s4Logic.ts";
-import type { S4ComparisonResponse, S4VariantResult } from "../src/features/harness/s4Client.ts";
+import {
+  describeSelectedMassingFeature,
+  formatS4Metric,
+  massingLocateFeatures,
+  massingOverlayForView,
+  metricLight,
+  parcelConditionDefaults,
+} from "../src/features/harness/s4Logic.ts";
+import type { S4ComparisonResponse, S4ParcelItem, S4VariantResult } from "../src/features/harness/s4Client.ts";
 
 const mockVariant = (id: "A" | "B", blocked: boolean): S4VariantResult => ({
   variant_id: id,
@@ -90,4 +97,77 @@ test("massingOverlayForView swaps base/A/B cleanly and nativeHarnessData preserv
   assert.equal(native.features[0].properties?.height_m, undefined);
   assert.equal(native.features[1].properties?.height_m, 30);
   assert.equal(native.features[1].properties?.base_height_m, 0);
+});
+
+test("parcelConditionDefaults reloads per-parcel regulatory defaults when switching parcelRef", () => {
+  const parcelB: S4ParcelItem = {
+    parcel_ref: "plot_202",
+    plot_id: "202",
+    name: "滨水地块",
+    source: "plots",
+    area_m2: 6400,
+    defaults: { max_far: 1.4, max_density_pct: 28, max_height_m: 15, min_setback_m: 8 },
+    geometry: { type: "Polygon", coordinates: [[[116.4, 39.9], [116.401, 39.9], [116.401, 39.901], [116.4, 39.901], [116.4, 39.9]]] },
+  };
+  assert.deepEqual(parcelConditionDefaults(parcelB), {
+    maxFar: "1.4",
+    maxDensity: "28",
+    maxHeight: "15",
+    minSetback: "8",
+  });
+  // Missing defaults fall back cleanly without producing "null" or "undefined"
+  const sparseParcel: S4ParcelItem = { ...parcelB, defaults: { max_height_m: 18 } };
+  assert.deepEqual(parcelConditionDefaults(sparseParcel), {
+    maxFar: "2.0",
+    maxDensity: "35",
+    maxHeight: "18",
+    minSetback: "6",
+  });
+});
+
+test("describeSelectedMassingFeature and massingLocateFeatures resolve clicked volume and parcel geometry", () => {
+  const va = mockVariant("A", true);
+  va.features.features[0].properties = {
+    feature_ref: "mass_A",
+    kind: "massing_volume",
+    variant_id: "A",
+    tier: "tower",
+    floors: 8,
+    height_m: 30,
+    base_height_m: 7.2,
+    footprint_m2: 900,
+    gfa_m2: 7200,
+    setback_m: 6,
+  };
+  const comp: S4ComparisonResponse = {
+    status: "blocked",
+    skill_id: "massing_study",
+    operator_rev: "s4-massing.v1",
+    parcel_ref: "plot_101",
+    parcel_name: "核心地块",
+    parcel_geometry: { type: "Polygon", coordinates: [[[104.08, 30.67], [104.082, 30.67], [104.082, 30.672], [104.08, 30.672], [104.08, 30.67]]] },
+    conditions: {},
+    variant_a: va,
+    variant_b: mockVariant("B", false),
+    delta_b_minus_a: {},
+    disclaimer: "",
+  };
+  const detail = describeSelectedMassingFeature(comp, "A", "mass_A");
+  assert.ok(detail);
+  assert.equal(detail.title, "塔楼体块");
+  assert.equal(detail.heightM, 30);
+  assert.equal(detail.floors, 8);
+  assert.equal(detail.gfaM2, 7200);
+
+  const parcelOnly: S4ParcelItem = {
+    parcel_ref: "plot_202",
+    plot_id: "202",
+    name: "滨水地块",
+    source: "plots",
+    area_m2: 6400,
+    defaults: {},
+    geometry: { type: "Polygon", coordinates: [[[116.4, 39.9], [116.401, 39.9], [116.401, 39.901], [116.4, 39.901], [116.4, 39.9]]] },
+  };
+  assert.equal(massingLocateFeatures(null, "A", parcelOnly).length, 1);
+  assert.equal(massingLocateFeatures(comp, "A", parcelOnly).length, 2);
 });

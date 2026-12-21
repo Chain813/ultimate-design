@@ -1,7 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import type { Map as MapLibre } from "maplibre-gl";
+import { Crosshair } from "lucide-react";
 import type { Project } from "./contract";
-import type { HarnessOverlay } from "./overlay";
-import { button, hint, primary, row, section } from "./HarnessControls";
+import { locateOverlay, type HarnessOverlay } from "./overlay";
+import { button, card, hint, primary, row, section } from "./HarnessControls";
 import { parseOptionalNumber } from "./sp2Logic";
 import {
   evaluateS4Massing,
@@ -16,12 +18,16 @@ import {
   type S4PlanningConditions,
 } from "./s4Client";
 import {
+  DEFAULT_PARCEL_CONDITIONS,
   DEFAULT_VARIANT_A,
   DEFAULT_VARIANT_B,
+  describeSelectedMassingFeature,
   formatS4Metric,
   LAYOUT_LABELS,
+  massingLocateFeatures,
   massingOverlayForView,
   metricLight,
+  parcelConditionDefaults,
   type MassingViewportMode,
   type TrafficLight,
 } from "./s4Logic";
@@ -34,11 +40,14 @@ const LIGHT_CLASS: Record<TrafficLight, string> = {
 
 interface Props {
   project: Project;
+  map: MapLibre;
+  active?: boolean;
   onOverlay: (value: HarnessOverlay | null) => void;
   onTreeUpdated?: () => void;
+  onComparisonChange?: (comparison: S4ComparisonResponse, activeVariant: "A" | "B") => void;
 }
 
-export function MassingPane({ project, onOverlay, onTreeUpdated }: Props) {
+export function MassingPane({ project, map, active = true, onOverlay, onTreeUpdated, onComparisonChange }: Props) {
   const [parcels, setParcels] = useState<S4ParcelItem[]>([]);
   const [protectedCount, setProtectedCount] = useState(0);
   const [parcelRef, setParcelRef] = useState("");
@@ -46,11 +55,11 @@ export function MassingPane({ project, onOverlay, onTreeUpdated }: Props) {
   const [selectedRef, setSelectedRef] = useState("");
 
   // Regulatory planning conditions inputs
-  const [maxFar, setMaxFar] = useState("2.0");
-  const [maxDensity, setMaxDensity] = useState("35");
+  const [maxFar, setMaxFar] = useState(DEFAULT_PARCEL_CONDITIONS.maxFar);
+  const [maxDensity, setMaxDensity] = useState(DEFAULT_PARCEL_CONDITIONS.maxDensity);
   const [minGreen, setMinGreen] = useState("30");
-  const [maxHeight, setMaxHeight] = useState("24");
-  const [minSetback, setMinSetback] = useState("6");
+  const [maxHeight, setMaxHeight] = useState(DEFAULT_PARCEL_CONDITIONS.maxHeight);
+  const [minSetback, setMinSetback] = useState(DEFAULT_PARCEL_CONDITIONS.minSetback);
   const [siteTotalGfa, setSiteTotalGfa] = useState("");
   const [parcelExistingGfa, setParcelExistingGfa] = useState("");
   const [assumeDemo, setAssumeDemo] = useState(false);
@@ -68,6 +77,14 @@ export function MassingPane({ project, onOverlay, onTreeUpdated }: Props) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
+  const applyParcelDefaults = (parcel: S4ParcelItem | undefined) => {
+    const next = parcelConditionDefaults(parcel);
+    setMaxFar(next.maxFar);
+    setMaxDensity(next.maxDensity);
+    setMaxHeight(next.maxHeight);
+    setMinSetback(next.minSetback);
+  };
+
   useEffect(() => {
     const ctrl = new AbortController();
     listS4Parcels(project.project, ctrl.signal)
@@ -78,10 +95,7 @@ export function MassingPane({ project, onOverlay, onTreeUpdated }: Props) {
         if (res.parcels.length > 0) {
           const first = res.parcels[0];
           setParcelRef(first.parcel_ref);
-          if (first.defaults.max_far != null) setMaxFar(String(first.defaults.max_far));
-          if (first.defaults.max_density_pct != null) setMaxDensity(String(first.defaults.max_density_pct));
-          if (first.defaults.max_height_m != null) setMaxHeight(String(first.defaults.max_height_m));
-          if (first.defaults.min_setback_m != null) setMinSetback(String(first.defaults.min_setback_m));
+          applyParcelDefaults(first);
         }
       })
       .catch((e) => {
@@ -98,15 +112,41 @@ export function MassingPane({ project, onOverlay, onTreeUpdated }: Props) {
 
   // Zero-drift 3D overlay switcher: swapping base | A | B updates MapLibre GeoJSON source only!
   useEffect(() => {
+    if (!active) return;
     const fc = massingOverlayForView(comparison, viewMode);
     if (!fc) {
       onOverlay(null);
       return;
     }
     onOverlay({ data: fc, selected: selectedRef, pick: (ref) => setSelectedRef(ref) });
-  }, [comparison, viewMode, selectedRef, onOverlay]);
+    return () => onOverlay(null);
+  }, [active, comparison, viewMode, selectedRef, onOverlay]);
 
-  useEffect(() => () => onOverlay(null), [onOverlay]);
+  const selectedParcel = useMemo(
+    () => parcels.find((p) => p.parcel_ref === parcelRef),
+    [parcels, parcelRef],
+  );
+
+  const selectedDetail = useMemo(
+    () => describeSelectedMassingFeature(comparison, viewMode, selectedRef),
+    [comparison, viewMode, selectedRef],
+  );
+
+  const handleParcelChange = (nextRef: string) => {
+    setParcelRef(nextRef);
+    setSelectedRef("");
+    const matched = parcels.find((p) => p.parcel_ref === nextRef);
+    applyParcelDefaults(matched);
+  };
+
+  const handleLocateParcel = () => {
+    const feats = massingLocateFeatures(comparison, viewMode, selectedParcel);
+    if (!feats.length || !locateOverlay(map, feats, selectedRef, 428)) {
+      setError("当前地块暂无可定位的边界几何。");
+      return;
+    }
+    setError("");
+  };
 
   const buildConditions = (): S4PlanningConditions => ({
     max_far: parseOptionalNumber(maxFar),
@@ -137,7 +177,9 @@ export function MassingPane({ project, onOverlay, onTreeUpdated }: Props) {
       setComparison(res);
       setVarA(res.variant_a.params);
       setVarB(res.variant_b.params);
+      setSelectedRef("");
       setViewMode("A");
+      onComparisonChange?.(res, "A");
       if (autoRepair) {
         setNotice(`已完成局部回修：A 案 ${res.variant_a.status}（${res.variant_a.repair_rounds_used} 轮），B 案 ${res.variant_b.status}（${res.variant_b.repair_rounds_used} 轮）。`);
       }
@@ -167,8 +209,10 @@ export function MassingPane({ project, onOverlay, onTreeUpdated }: Props) {
       setComparison(res);
       setVarA(res.variant_a.params);
       setVarB(res.variant_b.params);
+      setSelectedRef("");
       setViewMode("A");
-      setNotice(`DeepSeek 参数已生成并通过本地几何与控规校验（零坐标验证通过）。`);
+      onComparisonChange?.(res, "A");
+      setNotice("DeepSeek 参数已生成并通过本地几何与控规校验（零坐标验证通过）。");
     } catch (e) {
       setError(e instanceof Error ? e.message : "DeepSeek 体块建议失败");
     } finally {
@@ -178,14 +222,14 @@ export function MassingPane({ project, onOverlay, onTreeUpdated }: Props) {
 
   const handleWhiteModel = async () => {
     if (!comparison) return;
-    const active = viewMode === "B" ? comparison.variant_b : comparison.variant_a;
+    const activeVariant = viewMode === "B" ? comparison.variant_b : comparison.variant_a;
     setBusy("渲染 2.5D 建筑白模预览");
     setError("");
     try {
       const blob = await renderS4WhiteModelBlob({
         project_id: project.project,
         parcel_ref: comparison.parcel_ref,
-        massing_fc: active.features,
+        massing_fc: activeVariant.features,
         mode: "white_model",
         view_preset: "birdseye_sw",
         width: 720,
@@ -193,7 +237,7 @@ export function MassingPane({ project, onOverlay, onTreeUpdated }: Props) {
       });
       if (whiteModelUrl) URL.revokeObjectURL(whiteModelUrl);
       setWhiteModelUrl(URL.createObjectURL(blob));
-      setNotice(`已生成方案 ${active.variant_id} 建筑白模预览（仅内存叠合，未写现状库）。`);
+      setNotice(`已生成方案 ${activeVariant.variant_id} 建筑白模预览（仅内存叠合，未写现状库）。`);
     } catch (e) {
       setError(e instanceof Error ? e.message : "白模预览生成失败");
     } finally {
@@ -218,6 +262,7 @@ export function MassingPane({ project, onOverlay, onTreeUpdated }: Props) {
         comparison,
         register_tree: true,
       });
+      onComparisonChange?.(comparison, chosen);
       setNotice(`已保存体块研究 ${saved.study_id} 并登记至方案树（未改现状底图）。`);
       onTreeUpdated?.();
     } catch (e) {
@@ -241,25 +286,32 @@ export function MassingPane({ project, onOverlay, onTreeUpdated }: Props) {
         </div>
         <p className={hint}>模型仅输出布局类型与参数（零坐标）；3D 体块由本地引擎在退线与保护锁区内生成，现状库只读。</p>
 
-        <label className="mt-1.5 flex flex-col gap-0.5">
-          <span className="text-[10px] text-slate-600">推敲地块</span>
-          <select
-            aria-label="选择体块推敲地块"
-            className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px]"
-            value={parcelRef}
-            onChange={(e) => {
-              const val = e.currentTarget.value;
-              setParcelRef(val);
-            }}
+        <div className="mt-1.5 flex items-end gap-1.5">
+          <label className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <span className="text-[10px] text-slate-600">推敲地块</span>
+            <select
+              aria-label="选择体块推敲地块"
+              className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px]"
+              value={parcelRef}
+              onChange={(e) => handleParcelChange(e.currentTarget.value)}
+            >
+              {parcels.length === 0 && <option value="">当前工程暂无可用地块</option>}
+              {parcels.map((p) => (
+                <option key={p.parcel_ref} value={p.parcel_ref}>
+                  {p.name} ({Math.round(p.area_m2)} m²)
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            type="button"
+            className={button}
+            disabled={!parcelRef && !comparison}
+            onClick={handleLocateParcel}
           >
-            {parcels.length === 0 && <option value="">当前工程暂无可用地块</option>}
-            {parcels.map((p) => (
-              <option key={p.parcel_ref} value={p.parcel_ref}>
-                {p.name} ({Math.round(p.area_m2)} m²)
-              </option>
-            ))}
-          </select>
-        </label>
+            <Crosshair size={12} /> 定位地块
+          </button>
+        </div>
 
         <div className="mt-2 grid grid-cols-3 gap-1.5">
           <label className="flex flex-col gap-0.5">
@@ -340,6 +392,36 @@ export function MassingPane({ project, onOverlay, onTreeUpdated }: Props) {
                   <input type="number" className="w-full rounded border border-slate-300 px-1" value={v.coverage_target_pct}
                     onChange={(e) => { const n = Number(e.currentTarget.value); if (Number.isFinite(n)) updateParam(label, { coverage_target_pct: n }); }} />
                 </label>
+                <label>朝向角°
+                  <input
+                    type="number"
+                    aria-label={`方案 ${label} 朝向角`}
+                    min={-180}
+                    max={180}
+                    step={5}
+                    className="w-full rounded border border-slate-300 px-1"
+                    value={v.orientation_deg}
+                    onChange={(e) => {
+                      const n = Number(e.currentTarget.value);
+                      if (Number.isFinite(n)) updateParam(label, { orientation_deg: Math.max(-180, Math.min(180, n)) });
+                    }}
+                  />
+                </label>
+                <label>裙房层数
+                  <input
+                    type="number"
+                    aria-label={`方案 ${label} 裙房层数`}
+                    min={0}
+                    max={6}
+                    step={1}
+                    className="w-full rounded border border-slate-300 px-1"
+                    value={v.podium_floors}
+                    onChange={(e) => {
+                      const n = Number(e.currentTarget.value);
+                      if (Number.isFinite(n)) updateParam(label, { podium_floors: Math.max(0, Math.min(6, Math.round(n))) });
+                    }}
+                  />
+                </label>
               </div>
             </div>
           ))}
@@ -390,13 +472,40 @@ export function MassingPane({ project, onOverlay, onTreeUpdated }: Props) {
                   type="button"
                   aria-pressed={viewMode === m}
                   className={`rounded px-2 py-0.5 text-[10px] font-medium ${viewMode === m ? "bg-blue-600 text-white" : "bg-slate-200 text-slate-700"}`}
-                  onClick={() => setViewMode(m)}
+                  onClick={() => {
+                    setViewMode(m);
+                    setSelectedRef("");
+                    if (m === "A" || m === "B") onComparisonChange?.(comparison, m);
+                  }}
                 >
                   {m === "base" ? "现状" : `体块方案 ${m}`}
                 </button>
               ))}
             </div>
           </div>
+
+          {selectedDetail && (
+            <div className={card} role="region" aria-label="选中体块详情">
+              <div className="flex items-center justify-between gap-1">
+                <span className="font-semibold text-slate-900">
+                  已选对象：{selectedDetail.title}
+                  {selectedDetail.variantId ? ` · 方案 ${selectedDetail.variantId}` : ""}
+                </span>
+                <button type="button" className={button + " !min-h-6 !px-1.5 text-[10px]"} onClick={() => setSelectedRef("")}>
+                  清除选中
+                </button>
+              </div>
+              <p className={hint}>编号：{selectedDetail.featureRef}</p>
+              <div className="grid grid-cols-2 gap-1 text-[10px] text-slate-700">
+                <span>顶高：{formatS4Metric(selectedDetail.heightM, " m", 1)}</span>
+                <span>基底高程：{formatS4Metric(selectedDetail.baseHeightM, " m", 1)}</span>
+                <span>层数：{formatS4Metric(selectedDetail.floors, " 层", 0)}</span>
+                <span>退线：{formatS4Metric(selectedDetail.setbackM, " m", 1)}</span>
+                <span>基底面积：{formatS4Metric(selectedDetail.footprintM2, " ㎡", 1)}</span>
+                <span>建筑面积：{formatS4Metric(selectedDetail.gfaM2, " ㎡", 1)}</span>
+              </div>
+            </div>
+          )}
 
           <table className="mt-2 w-full border-collapse text-[10px]">
             <thead>
