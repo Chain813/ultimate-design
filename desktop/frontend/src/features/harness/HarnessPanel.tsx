@@ -24,9 +24,10 @@ import { RulesCheckPane } from "./RulesCheckPane";
 import { EvidenceLoopPane, type MaterialJumpRequest } from "./EvidenceLoopPane";
 import { MassingPane } from "./MassingPane";
 import { DeliveryLoopPane } from "./DeliveryLoopPane";
+import { EcosystemPane } from "./EcosystemPane";
 import { registerProposalTreeNode } from "./sp1Client";
 
-export type WorkstationSection = "r0" | "r1" | "draft" | "editor" | "toolbox" | "diag" | "rules" | "evidence" | "massing" | "delivery" | "tree";
+export type WorkstationSection = "r0" | "r1" | "draft" | "editor" | "toolbox" | "diag" | "rules" | "evidence" | "massing" | "delivery" | "ecosystem" | "tree";
 
 const WORKSTATION_TABS: Array<[WorkstationSection, string]> = [
   ["r0", "拆改留/街段"],
@@ -39,6 +40,7 @@ const WORKSTATION_TABS: Array<[WorkstationSection, string]> = [
   ["evidence", "证据闭环"],
   ["massing", "体块推敲"],
   ["delivery", "成果交付"],
+  ["ecosystem", "协商与教学"],
   ["tree", "方案树"],
 ];
 
@@ -345,6 +347,8 @@ export function HarnessPanel({project,map,padding,onOverlay,close,briefScope,bri
           />
         ) : sectionTab==="delivery" ? (
           <DeliveryLoopPane project={project} />
+        ) : sectionTab==="ecosystem" ? (
+          <EcosystemPane project={project} onTreeUpdated={()=>setTreeRefresh((k)=>k+1)} />
         ) : sectionTab==="tree" ? (
           <ProposalTreePane project={project} refreshSignal={treeRefresh} />
         ) : !run ? <TaskBrief project={project} draft={briefDraft} scope={briefScope} clearError={()=>setBriefError("")}
