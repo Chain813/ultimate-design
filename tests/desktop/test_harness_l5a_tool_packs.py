@@ -190,16 +190,22 @@ def _block_imports(*blocked_prefixes: str):
 
 
 def test_default_registry_catalog_and_mode_windows():
-    reg = build_default_registry()
-    report = verify_tool_catalog(reg)
-    assert report["ok"] is True, report["issues"]
-    assert report["pack_count"] == 7
-    assert report["tool_count"] == 37
+    base_reg = build_default_registry(include_extensions=False)
+    base_report = verify_tool_catalog(base_reg)
+    assert base_report["ok"] is True, base_report["issues"]
+    assert base_report["pack_count"] == 7
+    assert base_report["tool_count"] == 37
 
-    assert len(AgentToolRegistry(reg, mode="general").visible_names()) == 10
-    assert len(AgentToolRegistry(reg, mode="urban_renewal").visible_names()) == 10
-    assert len(AgentToolRegistry(reg, mode="parcel_massing").visible_names()) == 12
-    assert len(AgentToolRegistry(reg, mode="rural_village").visible_names()) == 10
+    ext_reg = build_default_registry(include_extensions=True)
+    ext_report = verify_tool_catalog(ext_reg)
+    assert ext_report["ok"] is True, ext_report["issues"]
+    assert ext_report["pack_count"] >= 7
+    assert ext_report["tool_count"] >= 37
+
+    assert len(AgentToolRegistry(base_reg, mode="general").visible_names()) == 10
+    assert len(AgentToolRegistry(base_reg, mode="urban_renewal").visible_names()) == 10
+    assert len(AgentToolRegistry(base_reg, mode="parcel_massing").visible_names()) == 12
+    assert len(AgentToolRegistry(base_reg, mode="rural_village").visible_names()) == 10
 
     enhancers = get_optional_enhancers_status()
     assert {"momepy", "ladybug_core", "pyswmm"} <= set(enhancers.keys())
@@ -212,7 +218,7 @@ def test_all_37_tools_honest_missing_data_dual_track_and_workspace_immutability(
     ws_sha_before = sha256(ws_path.read_bytes()).hexdigest()
     engine._get_connection(PID)
 
-    reg = build_default_registry()
+    reg = build_default_registry(include_extensions=False)
     pipeline = ToolExecutionPipeline(reg)
     ctx = ToolContext(
         project_id=PID,

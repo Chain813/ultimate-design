@@ -326,12 +326,19 @@ def test_verify_tool_catalog_37_tools_mcp_parity_and_workspace_immutability(tmp_
     engine._get_connection(PID)
 
     try:
-        reg = build_default_registry()
+        base_reg = build_default_registry(include_extensions=False)
+        base_report = verify_tool_catalog(base_reg)
+        assert base_report["ok"] is True, base_report["issues"]
+        assert base_report["issues"] == []
+        assert base_report["pack_count"] == 7
+        assert base_report["tool_count"] == 37
+
+        reg = build_default_registry(include_extensions=True)
         report = verify_tool_catalog(reg)
         assert report["ok"] is True, report["issues"]
         assert report["issues"] == []
-        assert report["pack_count"] == 7
-        assert report["tool_count"] == 37
+        assert report["pack_count"] >= 7
+        assert report["tool_count"] >= 37
 
         expected_mcp = sorted(t["name"] for t in MCP_READONLY_TOOLS)
         assert len(expected_mcp) == 4

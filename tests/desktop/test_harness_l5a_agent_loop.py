@@ -582,12 +582,16 @@ def test_create_app_agent_routes_sse_stream_and_ollama_rejection(tmp_path, monke
             ws_sha_before = sha256(ws_path.read_bytes()).hexdigest()
             engine._get_connection(PID)
 
-            # 1. GET /tools/catalog -> 7 packs / 37 tools
+            # 1. GET /tools/catalog -> base 7 packs / 37 tools (+ optional extension packs such as pack_modeling_dcc)
             cat_res = client.get("/api/v1/harness-core/agent/tools/catalog", params={"project_id": PID})
             assert cat_res.status_code == 200, cat_res.text
             cat = cat_res.json()
-            assert cat["total_tools"] == 37
-            assert len(cat["packs"]) == 7
+            assert cat["total_tools"] >= 37
+            assert len(cat["packs"]) >= 7
+            pack_ids = {p["pack_id"] for p in cat["packs"]}
+            if "pack_modeling_dcc" in pack_ids:
+                assert cat["total_tools"] >= 47
+                assert len(cat["packs"]) >= 8
             assert cat["catalog_check"]["ok"] is True
 
             # 2. POST /sessions rejects ollama_local with 422
