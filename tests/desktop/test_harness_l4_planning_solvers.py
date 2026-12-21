@@ -586,13 +586,17 @@ def test_harness_planning_routes_mounted_on_create_app_with_zero_workspace_write
     monkeypatch.setenv("UD_SESSION_TOKEN", "test-token")
     monkeypatch.setenv("UD_USER_DATA_DIR", str(tmp_path))
 
+    # Patch runtime_adapter._ACTIVE_PROJECT_ID BEFORE engine.switch_project(PID) so monkeypatch
+    # captures and restores the original active project ID (preventing cross-test 409 pollution)!
+    monkeypatch.setattr(runtime_adapter, "_ACTIVE_PROJECT_ID", PID)
+    monkeypatch.setattr(backend_main, "_warmup_spatial_engine_bg", lambda: backend_main._spatial_warmup_done.set())
+
     engine = spatial_v2.SpatialEngineV2(tmp_path / "projects")
     engine.create_project(PID, name="L4法定规划求解测试片区", city="成都", clone_default=False)
     engine.switch_project(PID)
     monkeypatch.setattr(spatial_v2, "_ENGINE_SINGLETON", engine)
     monkeypatch.setattr(spatial_v2, "get_spatial_engine_v2", lambda: engine)
     monkeypatch.setattr(r0_scope, "get_spatial_engine_v2", lambda: engine)
-    monkeypatch.setattr(runtime_adapter, "_ACTIVE_PROJECT_ID", PID)
 
     folder = engine._project_dir(PID)
     db = engine._get_connection(PID)
