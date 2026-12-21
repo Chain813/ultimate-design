@@ -31,6 +31,9 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
   const commands = useMemo(() => {
     const actions: Command[] = [
       { id: "harness-orchestrator", label: "打开规划智能体编排工作站", keywords: "harness orchestrator agent pipeline workflow 规划工作站 编排总控 智能体 流水线", run: () => requestOpenHarness("orchestrator") },
+      { id: "harness-modeling", label: "打开三维建模与 CAD/SU/Blender 工作台", keywords: "modeling 3d scene ir cad dxf sketchup blender cityjson raytrace 三维建模 场景模型 联动 光追", run: () => requestOpenHarness("modeling", "scene") },
+      { id: "harness-cad-import", label: "导入并校核 CAD DXF 图纸", keywords: "cad dxf import audit layer polyline autocad 导入 校核 图纸", run: () => requestOpenHarness("modeling", "cad") },
+      { id: "harness-sketchup-export", label: "导出 SketchUp 建模包 (.dae + .rb)", keywords: "sketchup dae rb rbz obj ruby export 草图大师 导出 建模包", run: () => requestOpenHarness("modeling", "sketchup") },
       { id: "harness-sunlight-fire", label: "运行日照与消防规范校核", keywords: "sunlight daylight fire gb50180 gb50016 日照 阴影 消防 间距 车道 专业求解", run: () => requestOpenHarness("solvers", "sunlight_fire") },
       { id: "harness-three-lines", label: "运行三区三线与用地合规校验", keywords: "three lines farmland ecological redline udb landuse 三区三线 永农 生态红线 城镇开发边界 用地兼容", run: () => requestOpenHarness("solvers", "three_lines") },
       { id: "harness-rural-village", label: "打开乡村与村庄规划", keywords: "rural village homestead farmland 乡村 村庄规划 宅基地 占补平衡 集聚提升 特色保护", run: () => requestOpenHarness("solvers", "rural_village") },

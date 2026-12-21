@@ -60,6 +60,14 @@ export function color(feature: Feature, selected: string, fill=false):Color {
     p.layer === "village_boundary" ||
     p.layer === "village_construction_boundary"
   ) return [36,138,61, fill ? 30 : 225];
+  // L5-B Unified 3D Scene IR, raytrace physics, and CAD DXF audit layers
+  if (p.layer === "cad_open_polyline_warn") return [215,0,21, fill ? 100 : 245];
+  if (p.layer === "cad_import_parcel") return [36,138,61, fill ? 46 : 230];
+  if (p.layer === "scene_ir_setback") return [202,112,0, fill ? 38 : 215];
+  if (p.layer === "scene_ir_podium") return [92,116,145, fill ? 72 : 215];
+  if (p.layer === "scene_ir_tower") return [45,95,195, fill ? 86 : 235];
+  if (p.layer === "raytrace_sunlight_3d") return [217,119,6, fill ? 92 : 240];
+  if (p.layer === "raytrace_svf_point") return [14,116,144, fill ? 90 : 240];
   if (p.status === "blocked" || p.op === "discuss_removal") return [191,44,88,alpha];
   if (p.status === "insufficient_data" || p.op === "needs_verification") return [202,112,0,alpha];
   if (p.op === "repair" || p.op === "reuse") return [4,134,93,alpha];

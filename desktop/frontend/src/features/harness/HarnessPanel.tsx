@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Map as MapLibre } from "maplibre-gl";
-import { ChevronDown, ChevronUp, Cpu, Compass, Redo2, Undo2, X } from "lucide-react";
+import { Box, ChevronDown, ChevronUp, Cpu, Compass, Redo2, Undo2, X } from "lucide-react";
 import type { MapViewportPadding } from "../../components/SpatialMap3D";
 import type { GeoJsonFeatureCollection } from "../../types/api";
 import {
@@ -28,6 +28,7 @@ import { DeliveryLoopPane } from "./DeliveryLoopPane";
 import { EcosystemPane } from "./EcosystemPane";
 import { OrchestratorPane } from "./OrchestratorPane";
 import { PlanningSolversPane } from "./PlanningSolversPane";
+import { ModelingStudioPane } from "./ModelingStudioPane";
 import { computeHarnessPanelWidth } from "./l4Logic";
 import { registerProposalTreeNode } from "./sp1Client";
 import type { S4ComparisonResponse } from "./s4Client";
@@ -358,10 +359,10 @@ export function HarnessPanel({
       </header>
       <div style={{ display: fold ? "none" : "contents" }}>
         <nav aria-label="工作站模块" className="flex shrink-0 flex-col gap-1.5 border-b border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)]/90 px-2.5 py-2">
-          <div className="grid grid-cols-2 gap-1" role="group" aria-label="智能编排与专业求解">
+          <div className="grid grid-cols-3 gap-1" role="group" aria-label="智能编排、专业求解与三维建模">
             {WORKSTATION_CORE_TABS.map(([tabId, tabLabel]) => {
               const isActive = sectionTab === tabId;
-              const Icon = tabId === "orchestrator" ? Cpu : Compass;
+              const Icon = tabId === "orchestrator" ? Cpu : tabId === "solvers" ? Compass : Box;
               return (
                 <button
                   key={tabId}
@@ -369,7 +370,7 @@ export function HarnessPanel({
                   data-testid={`harness-tab-${tabId}`}
                   aria-pressed={isActive}
                   disabled={waiting}
-                  title={`L4 规划中枢 · ${tabLabel}`}
+                  title={`规划工作站 · ${tabLabel}`}
                   className={`flex items-center justify-center gap-1 rounded-[var(--radius-control,7px)] px-2 py-1 text-[11px] font-semibold transition-colors duration-150 ${
                     isActive
                       ? "bg-[var(--accent,#0071e3)] text-white shadow-2xs"
@@ -457,6 +458,20 @@ export function HarnessPanel({
                   launchNonce={launchNonce}
                   onOverlay={onOverlay}
                   onTreeUpdated={() => setTreeRefresh((k) => k + 1)}
+                />
+              </div>
+            )}
+
+            {hasVisited("modeling") && (
+              <div className={sectionTab === "modeling" ? "contents" : "hidden"} aria-hidden={sectionTab !== "modeling"}>
+                <ModelingStudioPane
+                  project={project}
+                  map={map}
+                  workspace={workspace}
+                  active={sectionTab === "modeling"}
+                  initialSubTab={initialSection === "modeling" ? initialSubTab : undefined}
+                  launchNonce={launchNonce}
+                  onOverlay={onOverlay}
                 />
               </div>
             )}

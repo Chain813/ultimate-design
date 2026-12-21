@@ -321,10 +321,15 @@ test("store launch request, drawer width, GeoJSON parser, and L4 workstation nav
   assert.equal(solverStatusTone("insufficient_data"), "insufficient_data");
   assert.equal(solverStatusLabel("insufficient_data"), "数据不足");
 
-  assert.equal(WORKSTATION_CORE_TABS.length, 2);
+  assert.equal(WORKSTATION_CORE_TABS.length, 3);
+  assert.deepEqual(
+    WORKSTATION_CORE_TABS.map(([id]) => id),
+    ["orchestrator", "solvers", "modeling"],
+  );
   assert.equal(WORKSTATION_TAB_GROUPS.length, 2);
   assert.equal(getWorkstationTitle("orchestrator"), "规划智能体编排总控");
   assert.equal(getWorkstationTitle("solvers"), "法定规划专业求解器");
+  assert.equal(getWorkstationTitle("modeling"), "三维建模与 CAD / SketchUp / Blender 联动");
 });
 
 test("rural 6-key facility parity, duplicate_households object formatting, and backend overlay semantic colors", () => {

@@ -140,6 +140,16 @@ export function FloatingSidebar({ sidebarRef, onCommand }: { sidebarRef: RefObje
             </button>
             <button
               type="button"
+              data-testid="sidebar-harness-modeling"
+              aria-label="打开规划工作站·三维建模"
+              title="CityJSON 场景模型、真 3D 日照视廊光追与 CAD / SketchUp / Blender 联动"
+              className="block h-7 w-full rounded-md px-2 text-left text-[12.5px] text-[var(--label-secondary)] hover:bg-black/5 hover:text-[var(--label-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+              onClick={() => launchHarness("modeling")}
+            >
+              三维建模
+            </button>
+            <button
+              type="button"
               data-testid="sidebar-harness-delivery"
               aria-label="打开规划工作站·成果交付"
               title="Stage 11 同步、专题图版、校核器 5 与 CGCS2000 导出"
