@@ -248,8 +248,10 @@ async function inspect() {
 
   // 1. Stage 11 diff -> 3-way confirmation -> commit & jump link (#/delivery/phasing)
   btn("读取台账对比").click();
-  await wait(() => panel().textContent.includes("北京胡同更新地块"), "stage11 diff");
-  const boxes = [...panel().querySelectorAll('input[type="checkbox"]')];
+  const boxes = await wait(() => {
+    const visible = [...panel().querySelectorAll('input[type="checkbox"]')].filter((el) => el.offsetParent !== null);
+    return panel().textContent.includes("有采纳建议") && visible.length >= 4 ? visible : null;
+  }, "stage11 diff checkboxes");
   boxes[0].click();
   boxes[1].click();
   boxes[3].click();

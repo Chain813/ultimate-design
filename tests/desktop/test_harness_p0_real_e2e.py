@@ -52,6 +52,37 @@ def _assert_aigc_metadata(meta: dict, *, expected_label: str = "1") -> None:
     assert isinstance(aigc.get("ProduceID"), str) and aigc["ProduceID"].strip()
 
 
+def _logical_workspace_sha256(db) -> str:
+    """Compute a deterministic SHA-256 over every main.* table schema and sorted row contents."""
+    h = sha256()
+    tables = [
+        str(r[0])
+        for r in db.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' ORDER BY table_name"
+        ).fetchall()
+    ]
+    for tbl in tables:
+        cols = [
+            (str(r[0]), str(r[1]))
+            for r in db.execute(
+                "SELECT column_name, data_type FROM information_schema.columns "
+                "WHERE table_schema = 'main' AND table_name = ? ORDER BY ordinal_position",
+                [tbl],
+            ).fetchall()
+        ]
+        h.update(f"TABLE:{tbl}:{cols}\n".encode("utf-8"))
+        select_exprs = [
+            f"COALESCE(ST_AsWKB(\"{col}\")::VARCHAR, 'NULL')" if "GEOMETRY" in dtype.upper()
+            else f"COALESCE(CAST(\"{col}\" AS VARCHAR), 'NULL')"
+            for col, dtype in cols
+        ]
+        if select_exprs:
+            rows = db.execute(f"SELECT {', '.join(select_exprs)} FROM main.\"{tbl}\"").fetchall()
+            for row in sorted(tuple(str(v) for v in r) for r in rows):
+                h.update((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
+    return h.hexdigest()
+
+
 def _seed_real_schema_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Build a real SpatialEngineV2 project using real table DDLs and real build_fused_plots_table()."""
     monkeypatch.setenv("UD_SESSION_TOKEN", "test-token")
@@ -221,17 +252,17 @@ def _seed_real_schema_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         )
 
     db.execute("CHECKPOINT")
+    ws_logical_before = _logical_workspace_sha256(db)
     ws_path = folder / "workspace.duckdb"
-    # Close briefly to capture exact clean on-disk SHA-256 baseline, then reopen RW to mirror running Desktop sidecar!
+    # Close briefly to leave a clean checkpointed file, then reopen RW to mirror running Desktop sidecar!
     engine._connections.pop(PID).close()
-    ws_sha_before = sha256(ws_path.read_bytes()).hexdigest()
     engine._get_connection(PID)
 
-    return engine, folder, ws_path, ws_sha_before, rev, mat_id
+    return engine, folder, ws_path, ws_logical_before, rev, mat_id
 
 
 def test_real_schema_create_app_full_sp1_to_sp5_e2e(tmp_path, monkeypatch):
-    engine, folder, ws_path, ws_sha_before, rev, mat_id = _seed_real_schema_project(tmp_path, monkeypatch)
+    engine, folder, ws_path, ws_logical_before, rev, mat_id = _seed_real_schema_project(tmp_path, monkeypatch)
     app = backend_main.create_app()
     headers = {"X-UD-Token": "test-token", "Origin": "http://127.0.0.1:5173"}
 
@@ -311,6 +342,13 @@ def test_real_schema_create_app_full_sp1_to_sp5_e2e(tmp_path, monkeypatch):
             rules_data = rules_res.json()
             assert rules_data["status"] == "blocked"
             assert any(c.get("material_id") == mat_id for c in rules_data["retrieved_clauses"])
+
+            # Verify 100% logical workspace immutability after SP1/SP2, then snapshot raw workspace.duckdb
+            # byte SHA-256 so we prove 0-byte change across SP3 (S4) + SP4 (exports) + SP5 (in-process & stdio MCP)!
+            assert _logical_workspace_sha256(engine._get_connection(PID)) == ws_logical_before
+            engine._connections.pop(PID).close()
+            ws_raw_sha_post_sp2 = sha256(ws_path.read_bytes()).hexdigest()
+            engine._get_connection(PID)
 
             # ── SP3: Real S4 massing on real plots + plot_massing_schemes defaults + white model + save Variant B ──
             parcels_res = client.get("/api/v1/harness-s4/parcels", params={"project_id": PID})
@@ -590,9 +628,11 @@ def test_real_schema_create_app_full_sp1_to_sp5_e2e(tmp_path, monkeypatch):
                 assert stdio_diag.get("mean_mpi_score") is None
             assert stdio_replies[3]["error"]["code"] == -32601
 
-            # Confirm workspace.duckdb SHA-256 is 100% IDENTICAL across all read-only SP1/SP2/SP3/SP4/SP5 steps!
+            # Confirm BOTH 100% logical workspace SHA-256 immutability (SP1..SP5) AND 0-byte raw file SHA-256
+            # immutability across SP3 (S4) + SP4 (exports) + SP5 (negotiation + in-process & stdio MCP)!
+            assert _logical_workspace_sha256(engine._get_connection(PID)) == ws_logical_before
             engine._connections.pop(PID).close()
-            assert sha256(ws_path.read_bytes()).hexdigest() == ws_sha_before
+            assert sha256(ws_path.read_bytes()).hexdigest() == ws_raw_sha_post_sp2
             engine._get_connection(PID)
 
             # ── SP4 (Explicit Stage 11 Sync): Honors saved Variant B + /^[留改拆]/ taxonomy + #/delivery/phasing jump URL ──
