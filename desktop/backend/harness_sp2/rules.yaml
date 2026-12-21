@@ -133,3 +133,75 @@ rules:
     machine_checkable: false
     rag_query: "日照 消防车道 结构安全 强制性规范"
     missing_hint: "当前版本不替代专业日照/消防/结构计算，固定标为待专业复核（insufficient_data）。"
+
+  - rule_id: R_GB50180_SUNLIGHT_HOURS
+    title: "居住建筑有效日照时数下限校核（GB 50180-2018）"
+    category: "sunlight_daylight"
+    source_doc: "《城市居住区规划设计标准》GB 50180-2018"
+    clause: "居住建筑标准日（大寒日或冬至日）南向有效日照时数不得低于所在建筑气候区规定下限（常规大寒日≥2.0h，冬至日≥1.0h）"
+    skills: ["sunlight_fire", "massing_study", "renewal_variants"]
+    machine_checkable: true
+    metric_key: "min_sunshine_hours"
+    condition_key: "required_sunshine_hours"
+    default_threshold: 2.0
+    operator: "gte"
+    unit: "h"
+    rag_query: "居住建筑 日照标准 大寒日 2小时 冬至日 GB 50180"
+    missing_hint: "需先运行日照与消防求解器（sunlight-fire）获取实算最小有效日照时数 min_sunshine_hours。"
+
+  - rule_id: R_GB50016_FIRE_SEPARATION
+    title: "建筑防火间距与消防车道违规校核（GB 50016-2014/2018）"
+    category: "fire_safety"
+    source_doc: "《建筑设计防火规范》GB 50016-2014（2018年版）"
+    clause: "民用建筑防火间距须满足多层-多层≥6.0m、高层-多层≥9.0m、高层-高层≥13.0m，且消防车道净宽≥4.0m"
+    skills: ["sunlight_fire", "massing_study", "renewal_variants"]
+    machine_checkable: true
+    metric_key: "fire_violation_count"
+    default_threshold: 0.0
+    operator: "lte"
+    unit: "处"
+    rag_query: "建筑设计防火规范 GB 50016 防火间距 消防车道 13米 9米 6米"
+    missing_hint: "需先运行日照与消防求解器（sunlight-fire）获取实算防火间距违规对数 fire_violation_count。"
+
+  - rule_id: R_THREE_LINES_REDLINE_OVERLAP
+    title: "“三区三线”生态保护红线与永久基本农田占用校核"
+    category: "statutory_redline"
+    source_doc: "自然资源部《国土空间规划“三区三线”划定规则》与《土地管理法》"
+    clause: "规划建设项目严禁非法占用永久基本农田与生态保护红线（几何容差≤0.1m²）"
+    skills: ["three_lines", "rural_village", "renewal_variants", "massing_study"]
+    machine_checkable: true
+    metric_key: "redline_overlap_m2"
+    default_threshold: 0.1
+    operator: "lte"
+    unit: "m²"
+    rag_query: "三区三线 永久基本农田 生态保护红线 城镇开发边界 空间管制"
+    missing_hint: "需导入或提供永久基本农田、生态保护红线图层并运行三区三线校验（three-lines）。"
+
+  - rule_id: R_RURAL_HOMESTEAD_CAP
+    title: "农村宅基地户均占地面积上限校核（一户一宅）"
+    category: "rural_village_planning"
+    source_doc: "《中华人民共和国土地管理法》与“多规合一”实用性村庄规划编制要求"
+    clause: "农村村民严格执行一户一宅，单户宅基地占地面积不得超过地方规定上限（默认160m²）"
+    skills: ["rural_village"]
+    machine_checkable: true
+    metric_key: "max_homestead_footprint_m2"
+    condition_key: "homestead_cap_m2"
+    default_threshold: 160.0
+    operator: "lte"
+    unit: "m²"
+    rag_query: "实用性村庄规划 宅基地 一户一宅 面积上限 农村建设用地"
+    missing_hint: "需运行乡村与村庄规划模块（rural-village）核算宅基地最大单户占地面积 max_homestead_footprint_m2。"
+
+  - rule_id: R_RURAL_FARMLAND_BALANCE
+    title: "耕地占补平衡净余量校核（占一补一、严禁占永农）"
+    category: "rural_village_planning"
+    source_doc: "《中华人民共和国土地管理法》与《耕地占补平衡管理办法》"
+    clause: "建设项目占用耕地须落实耕地占补平衡（补充耕地面积减占用耕地面积≥0），且严禁占用永久基本农田"
+    skills: ["rural_village", "three_lines"]
+    machine_checkable: true
+    metric_key: "farmland_balance_net_m2"
+    default_threshold: 0.0
+    operator: "gte"
+    unit: "m²"
+    rag_query: "耕地占补平衡 永久基本农田 村庄规划 土地管理法"
+    missing_hint: "需提供占用耕地面积与补充耕地面积以核算净平衡量 farmland_balance_net_m2。"
