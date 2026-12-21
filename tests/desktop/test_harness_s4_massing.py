@@ -143,7 +143,7 @@ def test_deepseek_propose_enforces_consent_and_zero_coordinates(monkeypatch):
     with pytest.raises(ContractError, match="OUTBOUND_CONSENT_REQUIRED"):
         propose_massing_params_with_deepseek(PARCEL_RECT, {"max_height_m": 24.0}, opt_in=False, public_data=True)
 
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-dummy-sp3-s4-test-0001")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-s4-key")
     with patch("http.client.HTTPSConnection") as https:
         resp = https.return_value.getresponse.return_value
         resp.status = 200
@@ -194,7 +194,7 @@ def test_deepseek_propose_enforces_consent_and_zero_coordinates(monkeypatch):
 
 @pytest.fixture
 def s4_client(tmp_path, monkeypatch):
-    monkeypatch.setenv("UD_SESSION_TOKEN", "sp3-test-token")
+    monkeypatch.setenv("UD_SESSION_TOKEN", "test-token")
     monkeypatch.setenv("UD_USER_DATA_DIR", str(tmp_path))
     engine = spatial.SpatialEngineV2(tmp_path / "projects")
     reg = engine._ensure_registry()
@@ -233,7 +233,7 @@ def s4_client(tmp_path, monkeypatch):
     app = FastAPI()
     app.include_router(s4_api.router)
     try:
-        with TestClient(app, headers={"X-UD-Token": "sp3-test-token"}) as client:
+        with TestClient(app, headers={"X-UD-Token": "test-token"}) as client:
             yield client, folder, engine, ws_path, ws_sha_before
     finally:
         c = engine._connections.pop(PID, None)

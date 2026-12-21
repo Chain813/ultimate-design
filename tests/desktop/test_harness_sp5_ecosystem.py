@@ -90,7 +90,7 @@ def test_s5_deepseek_mediation_filters_fabricated_ids_and_numbers(tmp_path, monk
         [{"action_ref": "act_real", "target_stable_uid": "bldg_01", "op": "repair"}],
         [{"action_ref": "act_real", "target_stable_uid": "bldg_01", "op": "discuss_removal"}],
     )
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-dummy-sp5-test-0001")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-s5-key")
     with patch("http.client.HTTPSConnection") as https:
         resp = https.return_value.getresponse.return_value
         resp.status = 200
@@ -212,7 +212,7 @@ def test_readonly_mcp_stdio_subprocess_allows_4_readonly_tools_and_denies_writes
 
 
 def test_sp5_http_endpoints_end_to_end(tmp_path, monkeypatch):
-    monkeypatch.setenv("UD_SESSION_TOKEN", "sp5-test-token")
+    monkeypatch.setenv("UD_SESSION_TOKEN", "test-token")
     monkeypatch.setenv("UD_USER_DATA_DIR", str(tmp_path))
     engine = spatial.SpatialEngineV2(tmp_path / "projects")
     reg = engine._ensure_registry()
@@ -225,7 +225,7 @@ def test_sp5_http_endpoints_end_to_end(tmp_path, monkeypatch):
 
     app = FastAPI()
     app.include_router(s5_api.router)
-    with TestClient(app, headers={"X-UD-Token": "sp5-test-token"}) as client:
+    with TestClient(app, headers={"X-UD-Token": "test-token"}) as client:
         d = client.post("/api/v1/harness-s5/demands", json={
             "project_id": PID, "stakeholder_group": "resident", "stakeholder_label": "社区代表",
             "target_stable_uid": "gate_01", "priority": "must", "intent": "open_access", "summary": "开放通道",

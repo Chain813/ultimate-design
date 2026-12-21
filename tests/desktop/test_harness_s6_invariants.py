@@ -332,7 +332,7 @@ def test_inv34_camera_composite_png_embeds_gb45438_metadata():
 
 # ── [35-36] Stage 11 Optimistic Lock + HTTP Integration + 10.2 Bench ─
 def test_inv35_stage11_diff_preserves_manual_and_optimistic_lock_rejects_stale(tmp_path, monkeypatch):
-    monkeypatch.setenv("UD_SESSION_TOKEN", "sp4-test-token")
+    monkeypatch.setenv("UD_SESSION_TOKEN", "test-token")
     monkeypatch.setenv("UD_USER_DATA_DIR", str(tmp_path))
     engine = spatial.SpatialEngineV2(tmp_path / "projects")
     reg = engine._ensure_registry()
@@ -365,7 +365,7 @@ def test_inv35_stage11_diff_preserves_manual_and_optimistic_lock_rejects_stale(t
     app = FastAPI()
     app.include_router(s6_api.router)
     try:
-        with TestClient(app, headers={"X-UD-Token": "sp4-test-token"}) as client:
+        with TestClient(app, headers={"X-UD-Token": "test-token"}) as client:
             diff = client.get("/api/v1/harness-s6/stage11/diff", params={"project_id": PID})
             assert diff.status_code == 200, diff.text
             d = diff.json()
