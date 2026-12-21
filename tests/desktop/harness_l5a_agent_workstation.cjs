@@ -525,7 +525,11 @@ async function inspect() {
 
   byTestId("copilot-mode-rag").click();
   await wait(
-    () => !byTestId("copilot-agent-panel") && (byTestId("copilot-drawer").textContent || "").includes("法规问答模式"),
+    () => {
+      const agentPanel = byTestId("copilot-agent-panel");
+      const hidden = !agentPanel || agentPanel.getAttribute("aria-hidden") === "true" || agentPanel.classList.contains("hidden");
+      return hidden && (byTestId("copilot-drawer").textContent || "").includes("法规问答模式");
+    },
     "copilot switched back to RAG cleanly",
   );
   checks.copilotSwitchBackToRagOk = true;

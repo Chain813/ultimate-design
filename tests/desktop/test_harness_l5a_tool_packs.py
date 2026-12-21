@@ -241,12 +241,15 @@ def test_all_37_tools_honest_missing_data_dual_track_and_workspace_immutability(
         # Disconnected materials MUST NEVER leak raw text excerpts
         mat_res = pipeline.execute(
             "search_project_materials_summary",
-            {"project_id": PID, "query": "SECRET_RAW_MARKER_99", "include_excerpts": True},
+            {"project_id": PID, "query": "保密原始访谈内容", "include_excerpts": True},
             ctx,
             turn_snapshot=snap,
         )
         assert mat_res["status"] == "ok"
         assert "SECRET_RAW_MARKER_99" not in json.dumps(mat_res["result"], ensure_ascii=False)
+        for hit in mat_res["result"].get("hits") or []:
+            assert hit.get("excerpt") is None
+            assert hit.get("excerpt_redacted") is True
 
         # ── Pack 3: diagnosis (6) ──
         assert pipeline.execute("get_diagnosis_summary", {"project_id": PID}, ctx, turn_snapshot=snap)["status"] == "ok"
