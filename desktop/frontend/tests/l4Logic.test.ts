@@ -13,6 +13,7 @@ import {
   extractSunlightFireOverlay,
   extractThreeLinesOverlay,
   formatCnyCost,
+  formatDuplicateHouseholds,
   formatL4Metric,
   formatL4Percent,
   formatTokenCount,
@@ -23,11 +24,13 @@ import {
   pipelineStatusLabel,
   PROVIDER_MODE_LABELS,
   providerModeLabel,
+  RURAL_FACILITY_CHECKLIST_ITEMS,
   solverStatusLabel,
   solverStatusTone,
   VILLAGE_CATEGORY_LABELS,
   VILLAGE_CATEGORY_RULES,
 } from "../src/features/harness/l4Logic.ts";
+import { color } from "../src/features/harness/overlay.ts";
 import {
   emptyWorkspaceState,
   getWorkstationTitle,
@@ -322,4 +325,49 @@ test("store launch request, drawer width, GeoJSON parser, and L4 workstation nav
   assert.equal(WORKSTATION_TAB_GROUPS.length, 2);
   assert.equal(getWorkstationTitle("orchestrator"), "规划智能体编排总控");
   assert.equal(getWorkstationTitle("solvers"), "法定规划专业求解器");
+});
+
+test("rural 6-key facility parity, duplicate_households object formatting, and backend overlay semantic colors", () => {
+  assert.deepEqual(
+    RURAL_FACILITY_CHECKLIST_ITEMS.map(([k]) => k),
+    [
+      "village_clinic",
+      "elderly_daycare",
+      "cultural_square",
+      "sewage_treatment",
+      "waste_sorting_station",
+      "drinking_water_safe",
+    ],
+  );
+
+  const formattedDup = formatDuplicateHouseholds([
+    { household_id: "hh_01", homestead_ids: ["hs_1", "hs_2"], count: 2 },
+    "hh_02",
+  ]);
+  assert.equal(formattedDup, "hh_01 2宗 (hs_1/hs_2)、hh_02");
+  assert.ok(!formattedDup.includes("[object Object]"));
+
+  const poly = { type: "Polygon" as const, coordinates: [[[116.4, 39.9], [116.401, 39.9], [116.401, 39.901], [116.4, 39.9]]] };
+  const mk = (layer: string) => ({ type: "Feature" as const, geometry: poly, properties: { feature_ref: layer, layer } });
+
+  // Shadow -> slate
+  assert.deepEqual(color(mk("sunlight_shadow"), "", true), [51, 65, 85, 92]);
+  // Encroachments / conflicts / intrusions / outside -> red
+  for (const redLayer of [
+    "fire_conflict",
+    "permanent_farmland_encroachment",
+    "ecological_redline_encroachment",
+    "outside_urban_dev_boundary",
+    "landuse_incompatibility",
+    "view_corridor_intrusion",
+    "outside_village_boundary",
+  ]) {
+    assert.deepEqual(color(mk(redLayer), "", false), [215, 0, 21, 245], `expected red for ${redLayer}`);
+  }
+  // View corridor -> blue
+  for (const blueLayer of ["view_corridor_sightline", "view_corridor_zone"]) {
+    assert.deepEqual(color(mk(blueLayer), "", false), [0, 113, 227, 225], `expected blue for ${blueLayer}`);
+  }
+  // Village construction boundary -> green
+  assert.deepEqual(color(mk("village_construction_boundary"), "", false), [36, 138, 61, 225]);
 });

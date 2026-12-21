@@ -32,11 +32,13 @@ import {
   extractRuralVillageOverlay,
   extractSunlightFireOverlay,
   extractThreeLinesOverlay,
+  formatDuplicateHouseholds,
   formatL4Metric,
   formatL4Percent,
   normalizePlanningSubTab,
   parseOptionalGeoJson,
   PLANNING_SOLVER_TABS,
+  RURAL_FACILITY_CHECKLIST_ITEMS,
   solverStatusLabel,
   solverStatusTone,
   VILLAGE_CATEGORY_LABELS,
@@ -69,13 +71,7 @@ interface HomesteadDraftRow {
   is_new: boolean;
 }
 
-const DEFAULT_FACILITY_ITEMS: Array<[string, string]> = [
-  ["safe_drinking_water", "饮水安全设施"],
-  ["sewage_treatment", "生活污水治理"],
-  ["waste_collection", "生活垃圾收运"],
-  ["village_clinic", "村卫生室"],
-  ["cultural_center", "文化活动室"],
-];
+const DEFAULT_FACILITY_ITEMS: Array<[string, string]> = RURAL_FACILITY_CHECKLIST_ITEMS;
 
 interface Props {
   project: Project;
@@ -149,11 +145,12 @@ export function PlanningSolversPane({
     { id: "hs_1", household_id: "hh_01", footprint_m2: "140", floors: "2", height_m: "7.2", is_new: false },
   ]);
   const [facilities, setFacilities] = useState<Record<string, boolean>>({
-    safe_drinking_water: true,
-    sewage_treatment: true,
-    waste_collection: true,
     village_clinic: true,
-    cultural_center: false,
+    elderly_daycare: true,
+    cultural_square: true,
+    sewage_treatment: true,
+    waste_sorting_station: true,
+    drinking_water_safe: true,
   });
   const [ruralResult, setRuralResult] = useState<RuralVillageResponse | null>(null);
   const [savedPlans, setSavedPlans] = useState<RuralVillageSavedPlan[]>([]);
@@ -1132,6 +1129,11 @@ export function PlanningSolversPane({
                   </dd>
                 </div>
               </dl>
+              {ruralResult.homestead_check?.duplicate_households?.length > 0 && (
+                <p className="rounded-[8px] bg-[var(--status-err-tint,rgba(215,0,21,0.09))] px-2 py-1 text-[11px] text-[var(--status-err,#d70015)]">
+                  一户多宅冲突：{formatDuplicateHouseholds(ruralResult.homestead_check.duplicate_households)}
+                </p>
+              )}
               {ruralResult.violations?.length > 0 && (
                 <ul className="space-y-1">
                   {ruralResult.violations.map((v, idx) => (

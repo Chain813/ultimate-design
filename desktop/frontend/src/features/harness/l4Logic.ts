@@ -1,6 +1,7 @@
 import type { GeoJsonFeature, GeoJsonFeatureCollection } from "../../types/api";
 import type {
   DistrictFabricResponse,
+  DuplicateHouseholdItem,
   PlanningSolverStatus,
   RedlineCheckItem,
   RuralVillageResponse,
@@ -41,6 +42,32 @@ export const VILLAGE_CATEGORY_RULES: Record<VillageCategory, string> = {
   tese_baohu: "严格保护历史文化风貌与传统建筑（建议限高 ≤10m，严禁大拆大建）。",
   banqian_chebing: "禁止新增永久宅基地扩建，严控非必要新增建设用地投入。",
 };
+
+export const RURAL_FACILITY_CHECKLIST_ITEMS: Array<[string, string]> = [
+  ["village_clinic", "村卫生室/基层医疗点"],
+  ["elderly_daycare", "农村幸福院/日间照料中心"],
+  ["cultural_square", "党群服务中心/文化活动广场"],
+  ["sewage_treatment", "生活污水处理设施与管网"],
+  ["waste_sorting_station", "生活垃圾分类收集转运点"],
+  ["drinking_water_safe", "农村安全饮水工程保障"],
+];
+
+export function formatDuplicateHouseholds(items: Array<DuplicateHouseholdItem | string> | undefined | null): string {
+  if (!Array.isArray(items) || items.length === 0) return "";
+  return items
+    .map((entry) => {
+      if (typeof entry === "string") return entry;
+      if (!entry || typeof entry !== "object") return "";
+      const id = String(entry.household_id || "").trim();
+      const count = typeof entry.count === "number" && Number.isFinite(entry.count) ? `${entry.count}宗` : "";
+      const hs = Array.isArray(entry.homestead_ids) && entry.homestead_ids.length > 0
+        ? `(${entry.homestead_ids.join("/")})`
+        : "";
+      return [id, count, hs].filter(Boolean).join(" ");
+    })
+    .filter(Boolean)
+    .join("、");
+}
 
 export const PLANNING_SOLVER_TABS: Array<[PlanningSolverTab, string]> = [
   ["sunlight_fire", "日照与消防"],

@@ -317,6 +317,12 @@ export interface RuralVillageViolation {
   [key: string]: unknown;
 }
 
+export interface DuplicateHouseholdItem {
+  household_id: string;
+  homestead_ids?: string[];
+  count?: number;
+}
+
 export interface RuralVillageResponse {
   plan_id?: string | null;
   tree_node_id?: string | null;
@@ -342,7 +348,7 @@ export interface RuralVillageResponse {
     max_floors: number;
     max_height_m: number | null;
     max_homestead_footprint_m2: number | null;
-    duplicate_households: string[];
+    duplicate_households: Array<DuplicateHouseholdItem | string>;
     violations: RuralVillageViolation[];
   };
   farmland_balance: {
