@@ -3,6 +3,7 @@ import { BookOpen, Cpu, Loader2, Send, Sparkles, Trash2, X } from "lucide-react"
 import { AppleButton } from "../ui";
 import { apiDelete, apiGet, streamSSE } from "../../services/apiClient";
 import { STAGE_MATRIX, useStudioStore } from "../../store/useStudioStore";
+import { AgentSessionPane } from "../../features/harness/AgentSessionPane";
 import type { WorkstationSection } from "../../features/harness/workspaceState";
 import type { CopilotCitation, CopilotMessage } from "../../types/api";
 
@@ -24,6 +25,8 @@ export function CopilotPane() {
     activeStageCode, activeStudio, activeProjectId, projects, fusedPlots,
     copilotOpen, setCopilotOpen, lockedTargetPlot, requestOpenHarness,
   } = useStudioStore();
+  const [copilotMode, setCopilotMode] = useState<"rag" | "agent">("rag");
+  const [visitedAgentMode, setVisitedAgentMode] = useState(false);
   const [messages, setMessages] = useState<CopilotMessage[]>([]);
   const [copilotInput, setCopilotInput] = useState("");
   const [copilotStreaming, setCopilotStreaming] = useState(false);
@@ -244,7 +247,7 @@ export function CopilotPane() {
         <div className="flex items-center gap-1">
           <button
             type="button"
-            onClick={handleClearCopilot} disabled={copilotStreaming || clearing || !messages.length}
+            onClick={handleClearCopilot} disabled={copilotMode !== "rag" || copilotStreaming || clearing || !messages.length}
             className="rounded-lg p-1.5 text-[var(--label-secondary)] hover:bg-[var(--surface-secondary)] hover:text-[var(--label-primary)]"
             title="清空对话"
           >
@@ -299,7 +302,40 @@ export function CopilotPane() {
         </div>
       </div>
 
-      {/* Messages Stream */}
+      {/* Mode Toggle: Statutory RAG vs Autonomous Tool Agent */}
+      <div className="border-b border-[var(--separator)] bg-[var(--surface-paper)] px-3.5 py-2">
+        <div
+          role="group"
+          aria-label="AI 规划助手模式"
+          className="flex gap-0.5 rounded-[9px] border border-[var(--sep-hairline)] bg-[var(--surface-secondary)] p-0.5 text-[11px]"
+        >
+          <button
+            type="button"
+            data-testid="copilot-mode-rag"
+            aria-pressed={copilotMode === "rag"}
+            onClick={() => setCopilotMode("rag")}
+            className="flex-1 rounded-[7px] px-2 py-1 font-medium text-[var(--label-secondary)] transition-colors duration-150 aria-pressed:bg-[var(--surface-paper)] aria-pressed:text-[var(--accent)] aria-pressed:shadow-2xs"
+          >
+            法规问答
+          </button>
+          <button
+            type="button"
+            data-testid="copilot-mode-agent"
+            aria-pressed={copilotMode === "agent"}
+            onClick={() => {
+              setVisitedAgentMode(true);
+              setCopilotMode("agent");
+            }}
+            className="flex-1 rounded-[7px] px-2 py-1 font-medium text-[var(--label-secondary)] transition-colors duration-150 aria-pressed:bg-[var(--surface-paper)] aria-pressed:text-[var(--accent)] aria-pressed:shadow-2xs"
+          >
+            自主工具 Agent
+          </button>
+        </div>
+      </div>
+
+      {copilotMode === "rag" ? (
+        <>
+          {/* Messages Stream */}
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3.5">
         {notice && <p role="alert" className="text-xs text-[#983914]">{notice}</p>}
         {!messages.length && <p className="text-sm text-[var(--label-secondary)]">可以从当前项目、地块指标或规划规范问起。</p>}
@@ -399,6 +435,27 @@ export function CopilotPane() {
           </AppleButton>
         </form>
       </div>
+        </>
+      ) : null}
+
+      {visitedAgentMode && (
+        <div
+          className={
+            copilotMode === "agent"
+              ? "flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--surface-canvas)] p-2.5"
+              : "hidden"
+          }
+          aria-hidden={copilotMode !== "agent"}
+          data-testid="copilot-agent-panel"
+        >
+          <AgentSessionPane
+            compact
+            project={{ project: activeProjectId }}
+            active={copilotOpen && copilotMode === "agent"}
+            onOpenFullWorkspace={() => requestOpenHarness("orchestrator", "agent")}
+          />
+        </div>
+      )}
     </aside>
   );
 }

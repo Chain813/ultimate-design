@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pause, Play, RefreshCw, Square } from "lucide-react";
 import type { Project } from "./contract";
-import { button, card, hint, input, insetCard, Options, primary, row, section, statTile } from "./HarnessControls";
+import { button, card, hint, input, insetCard, primary, row, section, statTile } from "./HarnessControls";
+import type { HarnessOverlay } from "./overlay";
+import { AgentSessionPane } from "./AgentSessionPane";
 import {
   cancelOrchestratorRun,
   getCoreLedger,
@@ -31,7 +33,7 @@ import {
 } from "./l4Logic";
 import type { WorkstationSection } from "./workspaceState";
 
-type OrchestratorSubView = "runs" | "ledger";
+type OrchestratorSubView = "runs" | "ledger" | "agent";
 
 const DEFAULT_PIPELINES: CorePipelineInfo[] = [
   {
@@ -80,11 +82,15 @@ interface Props {
   active?: boolean;
   initialSubTab?: string;
   launchNonce?: number;
+  onOverlay?: (value: HarnessOverlay | null) => void;
   onJumpSection?: (tab: WorkstationSection) => void;
 }
 
-export function OrchestratorPane({ project, active = true, initialSubTab, launchNonce, onJumpSection }: Props) {
-  const [subView, setSubView] = useState<OrchestratorSubView>(() => (initialSubTab === "ledger" ? "ledger" : "runs"));
+export function OrchestratorPane({ project, active = true, initialSubTab, launchNonce, onOverlay, onJumpSection }: Props) {
+  const [subView, setSubView] = useState<OrchestratorSubView>(() =>
+    initialSubTab === "ledger" ? "ledger" : initialSubTab === "agent" ? "agent" : "runs",
+  );
+  const [visitedAgent, setVisitedAgent] = useState<boolean>(() => initialSubTab === "agent");
   const [providersInfo, setProvidersInfo] = useState<CoreProvidersResponse | null>(null);
   const [pipelines, setPipelines] = useState<CorePipelineInfo[]>(DEFAULT_PIPELINES);
   const [selectedPipeline, setSelectedPipeline] = useState("urban_renewal_full");
@@ -102,7 +108,10 @@ export function OrchestratorPane({ project, active = true, initialSubTab, launch
 
   useEffect(() => {
     if (initialSubTab === "ledger") setSubView("ledger");
-    else if (initialSubTab === "runs") setSubView("runs");
+    else if (initialSubTab === "agent") {
+      setVisitedAgent(true);
+      setSubView("agent");
+    } else if (initialSubTab === "runs") setSubView("runs");
   }, [initialSubTab, launchNonce]);
 
   const refreshAll = useCallback(
@@ -288,15 +297,33 @@ export function OrchestratorPane({ project, active = true, initialSubTab, launch
         )}
       </div>
 
-      <Options<OrchestratorSubView>
-        label="编排总控视图"
-        value={subView}
-        items={[
-          ["runs", "流水线编排与追踪"],
-          ["ledger", "Token 与费用台账"],
-        ]}
-        change={(v) => setSubView(v)}
-      />
+      <div
+        role="group"
+        aria-label="编排总控视图"
+        className="flex gap-0.5 rounded-[9px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-secondary,#efeff4)] p-0.5"
+      >
+        {(
+          [
+            ["runs", "流水线编排与追踪", "orchestrator-runs-tab"],
+            ["ledger", "Token 与费用台账", "orchestrator-ledger-tab"],
+            ["agent", "自主规划 Agent", "orchestrator-agent-view"],
+          ] as Array<[OrchestratorSubView, string, string]>
+        ).map(([id, title, testId]) => (
+          <button
+            key={id}
+            type="button"
+            data-testid={testId}
+            aria-pressed={subView === id}
+            className="flex-1 rounded-[7px] px-1.5 py-1.5 font-medium text-[var(--label-secondary,#6e6e73)] transition-colors duration-150 aria-pressed:bg-[var(--surface-paper,#ffffff)] aria-pressed:text-[var(--accent,#0071e3)] aria-pressed:shadow-2xs"
+            onClick={() => {
+              if (id === "agent") setVisitedAgent(true);
+              setSubView(id);
+            }}
+          >
+            {title}
+          </button>
+        ))}
+      </div>
 
       {busy && <p className="text-xs font-medium text-[var(--accent,#0071e3)]" role="status">{busy}…</p>}
       {notice && !error && <p className="rounded-[var(--radius-control,7px)] bg-[var(--status-ok-tint,rgba(36,138,61,0.10))] px-2.5 py-1.5 text-[11px] font-medium text-[var(--status-ok,#248a3d)]" role="status">{notice}</p>}
@@ -643,6 +670,19 @@ export function OrchestratorPane({ project, active = true, initialSubTab, launch
               </ul>
             </details>
           )}
+        </div>
+      )}
+      {visitedAgent && (
+        <div
+          className={subView === "agent" ? "block" : "hidden"}
+          aria-hidden={subView !== "agent"}
+          data-testid="orchestrator-agent-panel"
+        >
+          <AgentSessionPane
+            project={project}
+            active={active && subView === "agent"}
+            onOverlay={onOverlay}
+          />
         </div>
       )}
     </div>

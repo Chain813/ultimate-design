@@ -19,6 +19,7 @@ Guarantees:
 from __future__ import annotations
 
 import http.client
+import json
 import logging
 import os
 from pathlib import Path
@@ -52,9 +53,24 @@ from desktop.backend.harness_r0.provider import (
 from desktop.backend.harness_sp1.store import StoreError
 
 PROVIDER_MODES = ("auto", "deepseek", "urbandraw_relay", "ollama_local")
+AGENT_PROVIDER_MODES = ("auto", "gemini_direct", "urbandraw_relay", "deepseek", "custom_openai")
+DEFAULT_GEMINI_AGENT_MODEL = "gemini-helium"
+GEMINI_AGENT_MODELS = ("gemini-helium", "gemini-4-neon", "gemini-4-carbon")
+GEMINI_MODEL_ALIASES: dict[str, str] = {
+    "gemini-4-hydrogen": "gemini-helium",
+}
+VISION_CAPABLE_MODELS = frozenset({"gemini-helium", "gemini-4-neon", "gemini-4-carbon"})
+_GEMINI_PLACEHOLDERS = frozenset({
+    "",
+    "YOUR_GEMINI_API_KEY",
+    "your_gemini_api_key",
+    "PLACEHOLDER",
+    "sk-placeholder",
+})
 _LOCAL_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _CHARGE_RE = re.compile(r"^\d{1,8}(?:\.\d{1,6})?$")
 _DEFAULT_OLLAMA_MODEL = "qwen2.5:7b"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 # Error codes that represent malformed JSON/format and are eligible for bounded 1-retry repair
 _FORMAT_RETRYABLE_CODES = frozenset({
@@ -771,3 +787,594 @@ def call_structured_llm(
             raise
 
     raise ContractError("PROVIDER_UNAVAILABLE")
+
+
+# ============================================================================
+# Harness L5-A Native Tool-Calling & Multimodal Gateway (`call_tool_chat_turn`)
+# ============================================================================
+
+
+def normalize_agent_model(model: str | None) -> str | None:
+    """Canonicalize model IDs, mapping legacy `gemini-4-hydrogen` -> `gemini-helium`."""
+    if model is None:
+        return None
+    raw = str(model).strip()
+    if not raw:
+        return None
+    if raw.startswith("models/"):
+        raw = raw[len("models/"):]
+    return GEMINI_MODEL_ALIASES.get(raw, raw)
+
+
+def is_vision_capable_model(provider: str, model: str | None) -> bool:
+    """Return True when `(provider, model)` accepts multimodal `image_url` content parts."""
+    prov = str(provider or "").strip().lower()
+    norm = normalize_agent_model(model)
+    if prov == "deepseek":
+        return False
+    if prov == "gemini_direct":
+        return norm is None or norm in VISION_CAPABLE_MODELS or norm.startswith("gemini-")
+    if prov == "urbandraw_relay":
+        target = norm or DEFAULT_GEMINI_AGENT_MODEL
+        return target in VISION_CAPABLE_MODELS
+    if prov == "custom_openai":
+        return True
+    return False
+
+
+def _read_setting(key: str, default: str = "") -> str:
+    env_val = os.getenv(key)
+    if env_val is not None and str(env_val).strip():
+        return str(env_val).strip()
+    try:
+        from src.config.user_settings import _load_raw_user_settings
+
+        saved = _load_raw_user_settings()
+        val = saved.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    except Exception:
+        pass
+    return default
+
+
+def _gemini_direct_profile(requested_model: str | None = None) -> tuple[str, str, int, str, str, str]:
+    """Resolve `(scheme, host, port, path, model, api_key)` for direct Gemini OpenAI-compatible chat."""
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key or api_key in _GEMINI_PLACEHOLDERS or api_key.upper().startswith("YOUR_"):
+        try:
+            from src.engines.gemini_image_engine import get_configured_gemini_api_key
+
+            api_key = str(get_configured_gemini_api_key() or "").strip()
+        except Exception:
+            api_key = ""
+    if not api_key or api_key in _GEMINI_PLACEHOLDERS or api_key.upper().startswith("YOUR_") or "****" in api_key:
+        raise ContractError("GEMINI_NOT_CONFIGURED")
+
+    raw_base = _read_setting("GEMINI_API_BASE_URL", "https://generativelanguage.googleapis.com")
+    parsed = urlsplit(raw_base.strip())
+    scheme = (parsed.scheme or "https").lower()
+    host = (parsed.hostname or "").strip()
+    if scheme not in ("http", "https") or not host:
+        raise ContractError("GEMINI_NOT_CONFIGURED")
+    port = parsed.port or (443 if scheme == "https" else 80)
+    base_path = parsed.path.rstrip("/")
+    if base_path.endswith("/v1beta/openai/chat/completions"):
+        path = base_path
+    elif base_path.endswith("/v1beta/openai"):
+        path = base_path + "/chat/completions"
+    elif base_path.endswith("/v1beta"):
+        path = base_path + "/openai/chat/completions"
+    else:
+        path = base_path + "/v1beta/openai/chat/completions"
+
+    model = (
+        normalize_agent_model(requested_model)
+        or normalize_agent_model(os.getenv("UD_GEMINI_MODEL"))
+        or DEFAULT_GEMINI_AGENT_MODEL
+    )
+    return scheme, host, port, path, model, api_key
+
+
+def _gemini_direct_is_configured() -> bool:
+    try:
+        _gemini_direct_profile()
+        return True
+    except (ContractError, ImportError, OSError, ValueError):
+        return False
+
+
+def _custom_openai_profile(
+    requested_model: str | None = None,
+) -> tuple[str, str, int, str, str, str | None, bool]:
+    """Resolve `(scheme, host, port, path, model, api_key, is_loopback)` for `custom_openai`."""
+    raw_base = _read_setting("UD_CUSTOM_OPENAI_BASE_URL", "")
+    if not raw_base:
+        raise ContractError("CUSTOM_OPENAI_NOT_CONFIGURED")
+    parsed = urlsplit(raw_base.strip())
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip()
+    if scheme not in ("http", "https") or not host:
+        raise ContractError("CUSTOM_OPENAI_NOT_CONFIGURED")
+    port = parsed.port or (443 if scheme == "https" else 80)
+    base_path = parsed.path.rstrip("/")
+    if base_path.endswith("/chat/completions"):
+        path = base_path
+    elif base_path.endswith("/v1") or base_path.endswith("/v1beta"):
+        path = base_path + "/chat/completions"
+    else:
+        path = base_path + "/v1/chat/completions"
+
+    model = (
+        normalize_agent_model(requested_model)
+        or normalize_agent_model(_read_setting("UD_CUSTOM_OPENAI_MODEL", ""))
+    )
+    if not model:
+        raise ContractError("CUSTOM_OPENAI_NOT_CONFIGURED")
+
+    api_key = _read_setting("UD_CUSTOM_OPENAI_API_KEY", "") or None
+    is_loopback = host.lower() in _LOOPBACK_HOSTS
+    return scheme, host, port, path, model, api_key, is_loopback
+
+
+def _custom_openai_is_configured(*, loopback_only: bool = False) -> bool:
+    try:
+        _s, _h, _p, _path, _m, _k, is_loopback = _custom_openai_profile()
+        return is_loopback if loopback_only else True
+    except (ContractError, ImportError, OSError, ValueError):
+        return False
+
+
+def _relay_agent_profile(requested_model: str | None = None) -> tuple[str, str, str]:
+    """Resolve UrbanDraw relay `(host, model, token)` with `gemini-helium` promoted as default."""
+    host, default_model, token = _relay_profile()
+    norm_req = normalize_agent_model(requested_model)
+    if norm_req:
+        if norm_req not in _RELAY_MODELS:
+            raise ContractError("INVALID_MODEL")
+        return host, norm_req, token
+    env_relay = normalize_agent_model(os.getenv("UD_RELAY_MODEL"))
+    if env_relay and env_relay in _RELAY_MODELS:
+        return host, env_relay, token
+    norm_default = normalize_agent_model(default_model)
+    if norm_default in _RELAY_MODELS and norm_default != "deepseek-flash":
+        return host, norm_default, token
+    return host, DEFAULT_GEMINI_AGENT_MODEL, token
+
+
+def resolve_agent_provider(
+    provider_mode: str = "auto",
+    *,
+    folder: Path | str | None = None,
+    project_id: str | None = None,
+) -> tuple[str, dict[str, Any] | None, bool]:
+    """Resolve L5-A agent provider (`gemini_direct` | `urbandraw_relay` | `deepseek` | `custom_openai`).
+
+    Strictly rejects `ollama_local` (not exposed in L5-A routes/UI).
+    Enforces `CourseTemplateStore`:
+      - `manual_only` -> StoreError("COURSE_POLICY_VIOLATION", 403)
+      - `local_only` -> permits strictly loopback `custom_openai` when configured, else 403.
+    Returns `(provider, course_template, is_loopback)`.
+    """
+    mode = str(provider_mode or "auto").strip().lower()
+    if mode not in AGENT_PROVIDER_MODES:
+        raise ContractError("INVALID_PROVIDER_MODE")
+
+    resolved_folder, resolved_pid = _resolve_ledger_target(project_id, folder)
+    tpl, allowed_modes = _get_active_course_policy(resolved_folder, resolved_pid)
+
+    allow_local = allowed_modes is None or ("local_only" in allowed_modes)
+    allow_remote = allowed_modes is None or ("deepseek_redacted" in allowed_modes)
+
+    if allowed_modes is not None and not allow_local and not allow_remote:
+        raise StoreError("COURSE_POLICY_VIOLATION", 403)
+
+    if mode == "custom_openai":
+        _s, _h, _p, _path, _m, _k, is_loopback = _custom_openai_profile()
+        if is_loopback:
+            if not allow_local:
+                raise StoreError("COURSE_POLICY_VIOLATION", 403)
+            return "custom_openai", tpl, True
+        if not allow_remote:
+            raise StoreError("COURSE_POLICY_VIOLATION", 403)
+        return "custom_openai", tpl, False
+
+    if mode in ("gemini_direct", "urbandraw_relay", "deepseek"):
+        if not allow_remote:
+            raise StoreError("COURSE_POLICY_VIOLATION", 403)
+        return mode, tpl, False
+
+    # mode == "auto"
+    if not allow_remote and allow_local:
+        if _custom_openai_is_configured(loopback_only=True):
+            return "custom_openai", tpl, True
+        raise StoreError("COURSE_POLICY_VIOLATION", 403)
+
+    if allow_remote:
+        if _gemini_direct_is_configured():
+            return "gemini_direct", tpl, False
+        if _relay_is_configured():
+            return "urbandraw_relay", tpl, False
+        if _deepseek_is_configured():
+            return "deepseek", tpl, False
+        if _custom_openai_is_configured(loopback_only=False):
+            _s, _h, _p, _path, _m, _k, is_loopback = _custom_openai_profile()
+            return "custom_openai", tpl, is_loopback
+
+    if allow_local and _custom_openai_is_configured(loopback_only=True):
+        return "custom_openai", tpl, True
+
+    raise ContractError("NO_LLM_PROVIDER_CONFIGURED")
+
+
+def _sanitize_messages_for_provider(
+    messages: list[dict[str, Any]],
+    *,
+    supports_vision: bool,
+) -> tuple[list[dict[str, Any]], int]:
+    """Prepare messages for upstream provider; strip `image_url` parts with clear note on text-only models."""
+    out: list[dict[str, Any]] = []
+    stripped_images = 0
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        cloned = dict(msg)
+        content = cloned.get("content")
+        if isinstance(content, list) and not supports_vision:
+            text_chunks: list[str] = []
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                ptype = str(part.get("type") or "").strip().lower()
+                if ptype == "text" and isinstance(part.get("text"), str):
+                    text_chunks.append(part["text"])
+                elif ptype == "image_url":
+                    stripped_images += 1
+                    text_chunks.append("[图像附件已省略：当前文本模型不支持视觉输入]")
+            cloned["content"] = "\n".join(ch for ch in text_chunks if ch) or ""
+        out.append(cloned)
+    return out, stripped_images
+
+
+def _parse_openai_tool_calls(raw_tool_calls: Any) -> list[dict[str, Any]]:
+    """Normalize OpenAI `message.tool_calls` -> `[{id, name, arguments_dict, raw_arguments}]`."""
+    if not isinstance(raw_tool_calls, list):
+        return []
+    parsed_calls: list[dict[str, Any]] = []
+    for item in raw_tool_calls:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function")
+        if not isinstance(fn, dict):
+            continue
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        call_id = str(item.get("id") or f"call_{uuid4().hex[:10]}").strip()
+        raw_args = fn.get("arguments")
+        args_dict: dict[str, Any] = {}
+        parse_error: str | None = None
+        if isinstance(raw_args, dict):
+            args_dict = dict(raw_args)
+            raw_args_str = json.dumps(args_dict, ensure_ascii=False, sort_keys=True)
+        elif isinstance(raw_args, str):
+            raw_args_str = raw_args
+            stripped = raw_args.strip()
+            if stripped:
+                try:
+                    loaded = json.loads(stripped)
+                    if isinstance(loaded, dict):
+                        args_dict = loaded
+                    else:
+                        parse_error = "TOOL_ARGUMENTS_NOT_OBJECT"
+                except Exception as exc:
+                    parse_error = f"INVALID_TOOL_ARGUMENTS_JSON: {exc}"
+        elif raw_args is None:
+            raw_args_str = "{}"
+        else:
+            raw_args_str = str(raw_args)
+            parse_error = "TOOL_ARGUMENTS_NOT_OBJECT"
+
+        entry: dict[str, Any] = {
+            "id": call_id,
+            "name": name,
+            "arguments_dict": args_dict,
+            "raw_arguments": raw_args_str,
+        }
+        if parse_error:
+            entry["parse_error"] = parse_error
+        parsed_calls.append(entry)
+    return parsed_calls
+
+
+def _extract_usage_dict(body: dict[str, Any]) -> dict[str, int | None] | None:
+    """Extract normalized token counters from OpenAI / Gemini / DeepSeek response JSON."""
+    from src.utils.provider_usage import parse_provider_usage
+
+    usage = parse_provider_usage(body)
+    if usage and not usage.invalid:
+        return {
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+            "cache_read_tokens": usage.cache_read_tokens,
+            "total_tokens": usage.total_tokens,
+        }
+    raw_u = body.get("usage")
+    if not isinstance(raw_u, dict):
+        return None
+
+    def _int_or_none(v: Any) -> int | None:
+        if isinstance(v, bool) or v is None:
+            return None
+        try:
+            iv = int(v)
+            return iv if iv >= 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    in_tok = _int_or_none(raw_u.get("prompt_tokens") if "prompt_tokens" in raw_u else raw_u.get("input_tokens"))
+    out_tok = _int_or_none(
+        raw_u.get("completion_tokens") if "completion_tokens" in raw_u else raw_u.get("output_tokens")
+    )
+    details = raw_u.get("prompt_tokens_details") if isinstance(raw_u.get("prompt_tokens_details"), dict) else {}
+    cache_tok = _int_or_none(
+        raw_u.get("prompt_cache_hit_tokens")
+        if "prompt_cache_hit_tokens" in raw_u
+        else details.get("cached_tokens", raw_u.get("cached_tokens"))
+    )
+    tot_tok = _int_or_none(raw_u.get("total_tokens"))
+    if tot_tok is None and in_tok is not None and out_tok is not None:
+        tot_tok = in_tok + out_tok
+    if in_tok is None and out_tok is None and tot_tok is None:
+        return None
+    return {
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "cache_read_tokens": cache_tok,
+        "total_tokens": tot_tok,
+    }
+
+
+def call_tool_chat_turn(
+    *,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+    provider_mode: str = "auto",
+    model: str | None = None,
+    project_id: str | None = None,
+    folder: Path | str | None = None,
+    opt_in: bool = False,
+    public_data: bool = False,
+    max_tokens: int = 2048,
+    trace_id: str | None = None,
+    timeout: int = 90,
+) -> dict[str, Any]:
+    """Execute one native OpenAI-compatible tool-calling (+ optional vision) turn for L5-A Agent.
+
+    Supports `gemini_direct` (default `gemini-helium`), `urbandraw_relay`, `deepseek`, and `custom_openai`.
+    Enforces `CourseTemplateStore` (`manual_only` -> 403 `COURSE_POLICY_VIOLATION`) and outbound consent flags,
+    strips/notes images for text-only models, parses native `tool_calls`, and logs real tokens/cost into
+    `UsageLedgerStore` (`skill_id="l5_agent_turn"`).
+    """
+    tid = str(trace_id or f"tr_{uuid4().hex[:12]}")
+    cid = f"llm_{uuid4().hex[:12]}"
+    resolved_folder, resolved_pid = _resolve_ledger_target(project_id, folder)
+    started = perf_counter()
+
+    def _record(
+        *,
+        provider: str,
+        resolved_model: str | None,
+        usage: dict[str, int | None] | None,
+        status: str,
+        error_code: str | None = None,
+        explicit_charge_cny: float | None = None,
+    ) -> float:
+        latency_ms = max(0, int(round((perf_counter() - started) * 1000.0)))
+        in_tok = usage.get("input_tokens") if isinstance(usage, dict) else None
+        out_tok = usage.get("output_tokens") if isinstance(usage, dict) else None
+        cache_tok = usage.get("cache_read_tokens") if isinstance(usage, dict) else None
+        tot_tok = usage.get("total_tokens") if isinstance(usage, dict) else None
+        cost_cny = estimate_llm_cost_cny(
+            provider,
+            resolved_model,
+            in_tok,
+            out_tok,
+            cache_tok,
+            explicit_charged_cny=explicit_charge_cny,
+        )
+        if resolved_folder is not None and resolved_pid:
+            try:
+                UsageLedgerStore(resolved_folder, resolved_pid).record_call(
+                    call_id=cid,
+                    trace_id=tid,
+                    skill_id="l5_agent_turn",
+                    provider=provider,
+                    model=resolved_model,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    cache_read_tokens=cache_tok,
+                    total_tokens=tot_tok,
+                    estimated_cost_cny=cost_cny,
+                    latency_ms=latency_ms,
+                    status=status,
+                    error_code=error_code,
+                )
+                return cost_cny
+            except Exception:
+                pass
+        emit_structured_log(
+            "llm_call",
+            level=logging.INFO if status == "ok" else logging.WARNING,
+            trace_id=tid,
+            project_id=resolved_pid,
+            skill_id="l5_agent_turn",
+            call_id=cid,
+            provider=provider,
+            model=resolved_model,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cache_read_tokens=cache_tok,
+            total_tokens=tot_tok,
+            estimated_cost_cny=cost_cny,
+            latency_ms=latency_ms,
+            status=status,
+            error_code=error_code,
+        )
+        return cost_cny
+
+    # 1. Resolve provider & enforce course policy
+    try:
+        provider, _tpl, is_loopback = resolve_agent_provider(
+            provider_mode,
+            folder=resolved_folder,
+            project_id=resolved_pid,
+        )
+    except StoreError as exc:
+        _record(provider=str(provider_mode), resolved_model=model, usage=None, status="blocked", error_code=exc.code)
+        raise
+    except ContractError as exc:
+        _record(provider=str(provider_mode), resolved_model=model, usage=None, status="error", error_code=exc.code)
+        raise
+
+    # 2. Enforce outbound consent for any non-loopback endpoint
+    if not is_loopback and (opt_in is not True or public_data is not True):
+        _record(provider=provider, resolved_model=model, usage=None, status="blocked", error_code="OUTBOUND_CONSENT_REQUIRED")
+        raise ContractError("OUTBOUND_CONSENT_REQUIRED")
+
+    # 3. Resolve provider connection parameters & model
+    scheme = "https"
+    host = ""
+    port = 443
+    path = "/v1/chat/completions"
+    actual_model = ""
+    headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    status_map: dict[int, str] = {}
+    default_error = "PROVIDER_UNAVAILABLE"
+    explicit_zero_cost = False
+
+    try:
+        if provider == "gemini_direct":
+            scheme, host, port, path, actual_model, api_key = _gemini_direct_profile(model)
+            headers["Authorization"] = "Bearer " + api_key
+            status_map = {
+                401: "GEMINI_AUTH_ERROR",
+                403: "GEMINI_AUTH_ERROR",
+                402: "GEMINI_QUOTA_EXCEEDED",
+                429: "GEMINI_RATE_LIMITED",
+            }
+            default_error = "GEMINI_UNAVAILABLE"
+        elif provider == "urbandraw_relay":
+            host, actual_model, token = _relay_agent_profile(model)
+            scheme, port, path = "https", 443, "/v1/chat/completions"
+            headers["Authorization"] = "Bearer " + token
+            headers["Idempotency-Key"] = "ag_" + uuid4().hex
+            status_map = {
+                401: "RELAY_LOGIN_REQUIRED",
+                403: "RELAY_LOGIN_REQUIRED",
+                402: "RELAY_BALANCE_LOW",
+                429: "RELAY_RATE_LIMITED",
+            }
+            default_error = "RELAY_UNAVAILABLE"
+        elif provider == "deepseek":
+            host, ds_default_model, key = _deepseek_profile()
+            scheme, port, path = "https", 443, _DEEPSEEK_PATH
+            actual_model = str(model or "").strip() or ds_default_model
+            headers["Authorization"] = "Bearer " + key
+            status_map = {
+                401: "DEEPSEEK_AUTH_ERROR",
+                403: "DEEPSEEK_AUTH_ERROR",
+                402: "DEEPSEEK_BALANCE_LOW",
+                429: "DEEPSEEK_RATE_LIMITED",
+            }
+            default_error = "DEEPSEEK_UNAVAILABLE"
+        elif provider == "custom_openai":
+            scheme, host, port, path, actual_model, api_key, is_loopback_now = _custom_openai_profile(model)
+            if api_key:
+                headers["Authorization"] = "Bearer " + api_key
+            explicit_zero_cost = is_loopback_now
+            status_map = {
+                401: "CUSTOM_OPENAI_AUTH_ERROR",
+                403: "CUSTOM_OPENAI_AUTH_ERROR",
+                429: "CUSTOM_OPENAI_RATE_LIMITED",
+            }
+            default_error = "CUSTOM_OPENAI_UNAVAILABLE"
+        else:
+            raise ContractError("INVALID_PROVIDER_MODE")
+    except ContractError as exc:
+        _record(provider=provider, resolved_model=model, usage=None, status="error", error_code=exc.code)
+        raise
+
+    # 4. Sanitize messages for vision vs text-only models and build payload
+    vision_ok = is_vision_capable_model(provider, actual_model)
+    wire_messages, stripped_images = _sanitize_messages_for_provider(messages, supports_vision=vision_ok)
+
+    payload: dict[str, Any] = {
+        "model": actual_model,
+        "stream": False,
+        "temperature": 0.2,
+        "max_tokens": max(64, int(max_tokens)),
+        "messages": wire_messages,
+    }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+
+    # 5. Execute HTTP request & parse response
+    try:
+        body, charged_cny = _http_post_json(
+            scheme=scheme,
+            host=host,
+            port=port,
+            path=path,
+            payload=payload,
+            headers=headers,
+            timeout=max(10, int(timeout)),
+            status_map=status_map,
+            default_error=default_error,
+        )
+        choices = body.get("choices")
+        if not isinstance(choices, list) or len(choices) < 1 or not isinstance(choices[0], dict) or body.get("error"):
+            raise ContractError(f"{provider.upper()}_INVALID_REPLY")
+        choice0 = choices[0]
+        message = choice0.get("message")
+        if not isinstance(message, dict):
+            raise ContractError(f"{provider.upper()}_INVALID_REPLY")
+
+        raw_content = message.get("content")
+        content_text = raw_content if isinstance(raw_content, str) else ""
+        parsed_tool_calls = _parse_openai_tool_calls(message.get("tool_calls"))
+        finish_reason = str(choice0.get("finish_reason") or ("tool_calls" if parsed_tool_calls else "stop"))
+
+        usage_dict = _extract_usage_dict(body)
+        resp_model = normalize_agent_model(str(body.get("model") or actual_model)) or actual_model
+        explicit_charge = 0.0 if explicit_zero_cost else charged_cny
+
+        cost_cny = _record(
+            provider=provider,
+            resolved_model=resp_model,
+            usage=usage_dict,
+            status="ok",
+            explicit_charge_cny=explicit_charge,
+        )
+        latency_ms = max(0, int(round((perf_counter() - started) * 1000.0)))
+        return {
+            "call_id": cid,
+            "trace_id": tid,
+            "provider": provider,
+            "model": resp_model,
+            "content": content_text,
+            "tool_calls": parsed_tool_calls,
+            "finish_reason": finish_reason,
+            "usage": usage_dict,
+            "estimated_cost_cny": cost_cny,
+            "latency_ms": latency_ms,
+            "raw_message": message,
+            "images_stripped": stripped_images,
+        }
+    except ContractError as exc:
+        _record(provider=provider, resolved_model=actual_model, usage=None, status="error", error_code=exc.code)
+        raise

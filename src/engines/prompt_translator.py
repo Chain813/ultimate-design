@@ -2,7 +2,7 @@
 
 Zero preset templates, zero extra dependencies:
 1. Reuses configured text LLM (`DEEPSEEK_API_KEY` / custom `LLM_API_URL` / local Ollama) when available.
-2. Otherwise uses `gemini-4-hydrogen` (`thinkingLevel: LOW`) with automatic 404 fallback to `gemini-3.5-flash-lite` (`MINIMAL`).
+2. Otherwise uses `gemini-helium` (`thinkingLevel: LOW`, with legacy `gemini-4-hydrogen` alias compatibility) and automatic 404 fallback to `gemini-3.5-flash-lite` (`MINIMAL`).
 3. Never blocks generation: on timeout, missing credentials, or error, returns the original prompt cleanly.
 """
 
@@ -27,9 +27,12 @@ from src.engines.llm_engine import _normalize_chat_endpoint, is_local_ollama_end
 logger = logging.getLogger("ultimateDESIGN.engines.prompt_translator")
 
 _NON_LATIN_RE = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")
-_DEFAULT_GEMINI_TRANSLATE_MODEL = "gemini-4-hydrogen"
+_DEFAULT_GEMINI_TRANSLATE_MODEL = "gemini-helium"
+_GEMINI_TRANSLATE_MODEL_ALIASES: dict[str, str] = {
+    "gemini-4-hydrogen": "gemini-helium",
+}
 _GEMINI_TRANSLATE_MODELS: tuple[tuple[str, str | None], ...] = (
-    ("gemini-4-hydrogen", "LOW"),
+    ("gemini-helium", "LOW"),
     ("gemini-3.5-flash-lite", "MINIMAL"),
     ("gemini-flash-lite-latest", None),
     ("gemini-2.5-flash", None),

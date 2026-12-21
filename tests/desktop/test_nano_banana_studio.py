@@ -360,7 +360,7 @@ def test_prompt_translator_passthrough_and_real_time_translation(tmp_path: Path,
     assert tr["translated"] is True
     assert tr["provider"] == "gemini"
     assert tr["english"] == 'Red-brick pedestrian street at golden hour with a wooden signboard reading "老茶馆".'
-    assert "/models/gemini-4-hydrogen:generateContent" in called_reqs[0][0]
+    assert "/models/gemini-helium:generateContent" in called_reqs[0][0]
     assert called_reqs[0][1]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "LOW"}
     sys_txt = called_reqs[0][1]["systemInstruction"]["parts"][0]["text"]
     assert "老茶馆" in sys_txt and "8k" in sys_txt
@@ -370,7 +370,7 @@ def test_prompt_translator_passthrough_and_real_time_translation(tmp_path: Path,
 
     def _fake_fallback_404(url: str, headers: dict, json: dict, timeout: float):
         fallback_reqs.append((url, json))
-        if "gemini-4-hydrogen" in url:
+        if "gemini-helium" in url:
             return _FakeResp(
                 status_code=404,
                 json_data={"error": {"code": 404, "message": "model not mapped on relay"}},

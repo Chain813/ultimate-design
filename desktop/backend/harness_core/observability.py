@@ -27,16 +27,25 @@ from desktop.backend.harness_sp1.store import (
 
 HARNESS_LOGGER = logging.getLogger("ultimateDESIGN.harness")
 
-# Upper-bound transparent CNY per 1M token rate cards (matched to eval_harness_models.py)
+# Transparent CNY per 1M token rate cards (USD->CNY FX = 7.25 for Gemini 4 flagship models)
+_USD_TO_CNY_RATE = 7.25
+
+_MODEL_ALIASES: dict[str, str] = {
+    "gemini-4-hydrogen": "gemini-helium",
+}
+
 _PRICE_CARDS_CNY_PER_M: dict[str, tuple[float, float, float]] = {
     # provider_or_model: (uncached_input_per_m, cache_read_per_m, output_per_m)
     "deepseek": (2.0, 0.5, 8.0),
     "deepseek-chat": (2.0, 0.5, 8.0),
-    "deepseek-flash": (2.0, 0.5, 8.0),
-    "urbandraw_relay": (2.5, 0.6, 10.0),
-    "gemini-4-neon": (3.0, 0.75, 12.0),
-    "gemini-4-carbon": (3.0, 0.75, 12.0),
-    "gemini-4-hydrogen": (2.0, 0.5, 8.0),
+    "deepseek-flash": (2.0, 0.04, 8.0),
+    "urbandraw_relay": (1.5 * _USD_TO_CNY_RATE, 0.075 * _USD_TO_CNY_RATE, 7.5 * _USD_TO_CNY_RATE),
+    "gemini_direct": (1.5 * _USD_TO_CNY_RATE, 0.075 * _USD_TO_CNY_RATE, 7.5 * _USD_TO_CNY_RATE),
+    "gemini-helium": (1.5 * _USD_TO_CNY_RATE, 0.075 * _USD_TO_CNY_RATE, 7.5 * _USD_TO_CNY_RATE),
+    "gemini-4-hydrogen": (1.5 * _USD_TO_CNY_RATE, 0.075 * _USD_TO_CNY_RATE, 7.5 * _USD_TO_CNY_RATE),
+    "gemini-4-neon": (3.0 * _USD_TO_CNY_RATE, 0.15 * _USD_TO_CNY_RATE, 15.0 * _USD_TO_CNY_RATE),
+    "gemini-4-carbon": (4.0 * _USD_TO_CNY_RATE, 0.20 * _USD_TO_CNY_RATE, 20.0 * _USD_TO_CNY_RATE),
+    "custom_openai": (2.0, 0.5, 8.0),
     "ollama_local": (0.0, 0.0, 0.0),
 }
 
@@ -121,6 +130,9 @@ def estimate_llm_cost_cny(
     if in_tok == 0 and out_tok == 0 and cache_tok == 0:
         return 0.0
     model_key = str(model or "").strip().lower()
+    if model_key.startswith("models/"):
+        model_key = model_key[len("models/"):]
+    model_key = _MODEL_ALIASES.get(model_key, model_key)
     in_rate, cache_rate, out_rate = (
         _PRICE_CARDS_CNY_PER_M.get(model_key)
         or _PRICE_CARDS_CNY_PER_M.get(prov)

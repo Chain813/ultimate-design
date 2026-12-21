@@ -440,6 +440,7 @@ export function HarnessPanel({
                   active={sectionTab === "orchestrator"}
                   initialSubTab={initialSection === "orchestrator" ? initialSubTab : undefined}
                   launchNonce={launchNonce}
+                  onOverlay={onOverlay}
                   onJumpSection={switchSection}
                 />
               </div>

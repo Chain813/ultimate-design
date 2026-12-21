@@ -31,7 +31,8 @@ _CONTEXT_BYTES = 12_000
 _MAX_PROMPT_BYTES = 24_000
 _INTENTS = ("improve_walkability", "preserve_existing", "review_public_space")
 _RELAY_HOSTS = ("draw.239020.xyz", "draw.jiyan.ink")
-_RELAY_MODELS = ("deepseek-flash", "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen")
+_RELAY_MODELS = ("deepseek-flash", "gemini-helium", "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen")
+_RELAY_MODEL_ALIASES = {"gemini-4-hydrogen": "gemini-helium"}
 _DEEPSEEK_HOST = "api.deepseek.com"
 _DEEPSEEK_PATH = "/chat/completions"
 _DEEPSEEK_MODEL = "deepseek-chat"
@@ -373,7 +374,10 @@ class RelayProvider:
             charge = response.getheader("X-UD-Charged-Yuan")
         finally:
             conn.close()
-        if body.get("model", self.model) != self.model:
+        resp_model = body.get("model", self.model)
+        canonical_expected = _RELAY_MODEL_ALIASES.get(self.model, self.model)
+        canonical_resp = _RELAY_MODEL_ALIASES.get(str(resp_model), str(resp_model))
+        if resp_model != self.model and canonical_resp != canonical_expected:
             raise ContractError("RELAY_MODEL_MISMATCH")
         choices = body.get("choices")
         if type(choices) is not list or len(choices) != 1 or type(choices[0]) is not dict or body.get("error"):
