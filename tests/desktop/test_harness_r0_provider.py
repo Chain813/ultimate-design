@@ -390,7 +390,7 @@ class DeepSeekTests(unittest.TestCase):
         self.run_obj, _ = local_run()
         self.context = build_context(self.run_obj, FEATURES, brief_intent="improve_walkability")
         self.env = self.enterContext(patch.dict(os.environ, {
-            "DEEPSEEK_API_KEY": "sk-dummy-deepseek-test-key-0001",
+            "DEEPSEEK_API_KEY": "sk-test-deepseek-key",
         }))
         self.enterContext(patch("src.config.user_settings._load_raw_user_settings", return_value={}))
         self.https = self.enterContext(patch("http.client.HTTPSConnection"))
@@ -434,7 +434,7 @@ class DeepSeekTests(unittest.TestCase):
         self.https.assert_called_once_with("api.deepseek.com", 443, timeout=60)
         method, path, body, headers = self.conn.request.call_args.args
         self.assertEqual((method, path), ("POST", "/chat/completions"))
-        self.assertEqual(headers["Authorization"], "Bearer sk-dummy-deepseek-test-key-0001")
+        self.assertEqual(headers["Authorization"], "Bearer sk-test-deepseek-key")
         payload = json.loads(body)
         self.assertEqual(payload["model"], "deepseek-chat")
         self.assertEqual(payload["temperature"], 0)
@@ -455,7 +455,7 @@ class DeepSeekTests(unittest.TestCase):
             self.assertEqual(out["request_count"], 1)
         self.run_obj, self.context = local_run()
         provider = self.make()
-        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-rotated-different-key-9999"}):
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-test-rotated-key"}):
             with self.assertRaisesRegex(ContractError, "STALE_SNAPSHOT"):
                 run_assistant(self.run_obj, self.context, provider)
         self.assertTrue(self.run_obj.stale)

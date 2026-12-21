@@ -20,7 +20,7 @@ PID = "sp1_http_site"
 
 @pytest.fixture
 def sp1_client(tmp_path, monkeypatch):
-    monkeypatch.setenv("UD_SESSION_TOKEN", "sp1-test-token")
+    monkeypatch.setenv("UD_SESSION_TOKEN", "test-token")
     monkeypatch.setenv("UD_USER_DATA_DIR", str(tmp_path))
     engine = spatial.SpatialEngineV2(tmp_path / "projects")
     reg = engine._ensure_registry()
@@ -73,7 +73,7 @@ def sp1_client(tmp_path, monkeypatch):
     version = engine.get_project_version(PID)
     meta = {"project_id": PID, "project_version": version, "boundary_revision": rev}
     try:
-        with TestClient(app, headers={"X-UD-Token": "sp1-test-token"}) as client:
+        with TestClient(app, headers={"X-UD-Token": "test-token"}) as client:
             yield client, meta
     finally:
         db.close()
