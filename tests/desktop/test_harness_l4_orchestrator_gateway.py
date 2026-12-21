@@ -568,3 +568,56 @@ def test_durable_orchestrator_pause_resume_restart_staleness_and_http_routes(tmp
         c = engine._connections.pop(PID, None)
         if c is not None:
             c.close()
+
+
+def test_rural_village_pipeline_propagates_farmland_deficit_to_sp2_rules_and_three_lines_config_parcel(tmp_path):
+    """Regression for #61/#62: rural_village_plan auto-wires rules_skill_id='rural_village',
+    farmland_balance_net_m2 (-300 m2 -> R_RURAL_FARMLAND_BALANCE blocked), and three_lines config.parcel_geojson."""
+    orch = Orchestrator(tmp_path, PID)
+    with patch("src.engines.rag_engine.retrieve_rag_context", return_value=[]):
+        run = orch.start_run(
+            pipeline_id="rural_village_plan",
+            title="村庄规划占补平衡回归",
+            config={
+                "parcel_geojson": PARCEL_RECT,
+                "three_lines": {"redline_layers": {}},
+                "rural_village": {
+                    "village_name": "占补赤字测试村",
+                    "village_category": "jiju_tisheng",
+                    "homesteads": [{
+                        "homestead_id": "hs_1",
+                        "household_id": "hh_1",
+                        "footprint_m2": 140.0,
+                        "floors": 2,
+                        "height_m": 7.5,
+                    }],
+                    "occupied_farmland_m2": 800.0,
+                    "supplemented_farmland_m2": 500.0,
+                    "occupied_permanent_farmland_m2": 0.0,
+                },
+            },
+        )
+    assert run["status"] == "completed"
+    steps_by_skill = {s["skill_id"]: s for s in run["steps"]}
+
+    # 1. three_lines MUST pick up config["parcel_geojson"] (NOT NO_PARCELS_FOR_THREE_LINES)
+    tl_step = steps_by_skill["three_lines"]
+    assert tl_step["reason_code"] != "NO_PARCELS_FOR_THREE_LINES"
+    assert tl_step["output"]["parcel_count"] == 1
+    assert tl_step["status"] == "insufficient_data"  # missing statutory redline layers
+
+    # 2. rural_village blocks on -300 m2 farmland balance deficit
+    rv_step = steps_by_skill["rural_village"]
+    assert rv_step["status"] == "blocked"
+    assert rv_step["output"]["farmland_balance"]["net_balance_m2"] == pytest.approx(-300.0, abs=0.1)
+
+    # 3. sp2_rules auto-infers skill_id="rural_village" and flags R_RURAL_FARMLAND_BALANCE as blocked (never insufficient_data!)
+    rules_step = steps_by_skill["sp2_rules"]
+    assert rules_step["status"] == "blocked"
+    by_rule = {r["rule_id"]: r for r in (rules_step["output"].get("rule_results") or [])}
+    assert "R_RURAL_FARMLAND_BALANCE" in by_rule
+    assert by_rule["R_RURAL_FARMLAND_BALANCE"]["status"] == "blocked"
+    assert by_rule["R_RURAL_FARMLAND_BALANCE"]["measured_value"] == pytest.approx(-300.0, abs=0.1)
+    assert "R_RURAL_HOMESTEAD_CAP" in by_rule
+    assert by_rule["R_RURAL_HOMESTEAD_CAP"]["status"] == "ok"
+

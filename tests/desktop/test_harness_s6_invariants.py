@@ -617,8 +617,8 @@ def test_inv35_stage11_diff_preserves_manual_and_optimistic_lock_rejects_stale(t
 
 def test_inv36_model_benchmark_offline_hits_zero_hallucination_and_zero_guessing():
     rep = run_benchmark("offline")
-    assert rep["stages_covered"] == ["R0", "R1", "S2", "S4", "S5", "S6"]
-    assert rep["case_count"] >= 7
+    assert {"R0", "R1", "S2", "S4", "S5", "S6", "L4_CORE", "L4_PLANNING"} <= set(rep["stages_covered"])
+    assert rep["case_count"] >= 10
     assert rep["raw_hallucination_rate"] > 0.0
     assert rep["json_first_pass_rate"] == 1.0
     assert rep["post_filter_hallucination_rate"] == 0.0
