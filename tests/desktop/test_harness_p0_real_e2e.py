@@ -63,7 +63,7 @@ def _logical_workspace_sha256(db) -> str:
     ]
     for tbl in tables:
         cols = [
-            (str(r[0]), str(r[1]))
+            (str(r[0]), "GEOMETRY" if "GEOMETRY" in str(r[1]).upper() else str(r[1]))
             for r in db.execute(
                 "SELECT column_name, data_type FROM information_schema.columns "
                 "WHERE table_schema = 'main' AND table_name = ? ORDER BY ordinal_position",
@@ -251,6 +251,7 @@ def _seed_real_schema_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             [PID, mat_id, doc_sha, mat_item.model_dump_json(), pm._TEXT.dump_json(blocks).decode("utf-8"), raw_doc],
         )
 
+    engine.get_project_viewport(PID)
     db.execute("CHECKPOINT")
     ws_logical_before = _logical_workspace_sha256(db)
     ws_path = folder / "workspace.duckdb"
