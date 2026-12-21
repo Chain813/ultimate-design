@@ -182,6 +182,8 @@ def test_readonly_mcp_stdio_subprocess_allows_4_readonly_tools_and_denies_writes
         {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "desktop_click", "arguments": {"x": 10, "y": 10}}},
         # Cross-project scope escalation MUST be denied!
         {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "get_authorized_project_meta", "arguments": {"project_id": "other_secret_project"}}},
+        # Unknown tool argument MUST be denied (-32602 additionalProperties: false)
+        {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "get_authorized_project_meta", "arguments": {"project_id": PID, "extra_injected": True}}},
     ]) + "\n"
 
     proc = subprocess.run(
@@ -198,7 +200,10 @@ def test_readonly_mcp_stdio_subprocess_allows_4_readonly_tools_and_denies_writes
     assert replies[3]["result"]["structuredContent"]["boundary_feature_count"] == 1
     assert replies[4]["result"]["structuredContent"]["mean_gvi_pct"] == 14.5
     assert len(replies[5]["result"]["structuredContent"]["tree_nodes"]) == 1
-    assert len(replies[6]["result"]["structuredContent"]["hits"]) == 1
+    mat_sc = replies[6]["result"]["structuredContent"]
+    assert len(mat_sc["hits"]) == 1
+    # Disconnected project material text MUST be redacted (never leaked to external MCP clients!)
+    assert mat_sc["hits"][0]["excerpt"] is None and mat_sc["hits"][0]["excerpt_redacted"] is True
     assert "local-pdf-blob" not in json.dumps(replies[6])
     # All 3 write/desktop tools strictly refused (-32601)
     for bad_id in (7, 8, 9):
@@ -207,6 +212,8 @@ def test_readonly_mcp_stdio_subprocess_allows_4_readonly_tools_and_denies_writes
     # Cross-project strictly refused (-32003)
     assert replies[10]["error"]["code"] == -32003
     assert "UNAUTHORIZED_PROJECT_SCOPE" in replies[10]["error"]["message"]
+    # Unknown extra argument strictly refused (-32602)
+    assert replies[11]["error"]["code"] == -32602
     # workspace.duckdb untouched!
     assert sha256(ws_path.read_bytes()).hexdigest() == ws_sha_before
 

@@ -29,7 +29,8 @@ app.commandLine.appendSwitch("use-angle", "swiftshader");
 function fixture() {
   Object.defineProperty(navigator, "onLine", { value: false });
   const calls = [];
-  window.qa = { calls, store: useStudioStore };
+  const payloads = {};
+  window.qa = { calls, payloads, store: useStudioStore };
   const matId = "2".repeat(32);
   let treeStale = false;
   const boundary = {
@@ -41,12 +42,44 @@ function fixture() {
     const p = new URL(String(input), "https://project.invalid").pathname;
     const method = (opts.method || "GET").toUpperCase();
     calls.push(method + " " + p);
+    const parsedBody = opts.body && typeof opts.body === "string" ? (() => { try { return JSON.parse(opts.body); } catch { return opts.body; } })() : null;
+    if (parsedBody && typeof parsedBody === "object") {
+      payloads[method + " " + p] = parsedBody;
+    }
     if (p.endsWith("/harness-r0/skills")) {
       return Response.json({ configured_model_available: true, requires_remote_consent: true, configured_model_name: "deepseek-chat" });
     }
     if (p.endsWith("/harness-r0/runs/saved")) return Response.json({ items: [] });
     if (p.endsWith("/harness-sp1/anchors")) {
       return Response.json({ project_id: "qa", revision: 0, max_revision: 0, can_undo: false, can_redo: false, items: [] });
+    }
+    if (p.endsWith("/harness-s4/parcels")) {
+      return Response.json({
+        project_id: "qa",
+        protected_lock_count: 0,
+        parcels: [{
+          parcel_ref: "plot_202", plot_id: "202", name: "北京旧城更新地块", source: "plots", area_m2: 9600,
+          defaults: { max_height_m: 24, min_setback_m: 6, max_far: 2.0, max_density_pct: 35 },
+          geometry: boundary,
+        }],
+      });
+    }
+    if (p.endsWith("/harness-s4/evaluate")) {
+      const mkVar = (id) => ({
+        variant_id: id, parcel_ref: "plot_202", origin: "human", operator_rev: "s4-massing.v1", analysis_crs: "EPSG:32648",
+        status: "ok", reason_code: "OK",
+        params: { layout_type: "courtyard", orientation_deg: 0, setback_m: 6, podium_floors: 0, main_floors: 4, stepped_high_floors: 6, floor_height_m: 3.6, coverage_target_pct: 31, green_open_ratio_pct: 34, program_mix: { residential_pct: 50, commercial_pct: 30, public_service_pct: 20 }, rationale: "围合" },
+        metrics: { site_area_m2: 9600, buildable_area_m2: 7200, footprint_area_m2: 2976, total_gfa_m2: 18432, far: 1.92, building_density_pct: 31.0, green_ratio_pct: 34.0, max_height_m: 28.0, actual_min_setback_m: 6.2, protected_conflict_count: 0, demolition_ratio_pct: null, demolition_status: "insufficient_data", volume_count: 1 },
+        violations: [], repair_history: [], repair_rounds_used: 0,
+        features: { type: "FeatureCollection", features: [{ type: "Feature", id: `mass_${id}`, properties: { feature_ref: `mass_${id}`, op: "massing", height_m: 28.0, base_height_m: 0 }, geometry: boundary }] },
+        disclaimer: "程序校核提示，不构成法定合规审查或工程审批结论。",
+      });
+      return Response.json({
+        status: "ok", skill_id: "massing_study", operator_rev: "s4-massing.v1",
+        parcel_ref: "plot_202", parcel_name: "北京旧城更新地块", parcel_geometry: boundary,
+        conditions: parsedBody?.conditions || {}, variant_a: mkVar("A"), variant_b: mkVar("B"),
+        delta_b_minus_a: { far: 0 }, disclaimer: "程序校核提示，不构成法定合规审查或工程审批结论。",
+      });
     }
     if (p.endsWith("/harness-sp2/diagnosis/run")) {
       return Response.json({
@@ -204,19 +237,36 @@ async function inspect() {
   await wait(() => btn("运行 S2 定量现状诊断"), "diag tab");
   btn("运行 S2 定量现状诊断").click();
   await wait(() => panel().textContent.includes("高可达低绿街") && panel().textContent.includes("未实测") && panel().textContent.includes("#2"), "diag results");
+  const diagReq = window.qa.payloads["POST /api/v1/harness-sp2/diagnosis/run"];
+  checks.diagPayloadValid = Boolean(diagReq && diagReq.project_id === "qa" && diagReq.boundary_revision === "a".repeat(32) && diagReq.project_version === 5);
   checks.diagQuantitativeOk = true;
 
-  // 3. Rules & RAG check renders disclaimer + jumps to local material paragraph
+  // 2b. Run S4 massing so shared cross-stage metrics auto-populate RulesCheckPane (eliminating empty metrics: {})
+  btn("体块推敲").click();
+  await wait(() => panel().textContent.includes("北京旧城更新地块"), "s4 tab loaded for cross-stage flow");
+  btn("生成 3D 体块并校核").click();
+  await wait(() => panel().textContent.includes("1.92"), "s4 massing metrics ready");
+
+  // 3. Rules & RAG check auto-populates non-empty metrics from S4, sends real payload, renders disclaimer + jumps to local material
   btn("规范校核").click();
   await wait(() => btn("运行规则与规范校核"), "rules tab");
+  await delay(80);
   btn("运行规则与规范校核").click();
   await wait(() => panel().textContent.includes("不构成法定合规审查") && btn("跳至本地原文段落 #2"), "rules & rag clauses");
+  const rulesReq = window.qa.payloads["POST /api/v1/harness-sp2/rules/check"];
+  const sentMetrics = rulesReq && rulesReq.metrics && typeof rulesReq.metrics === "object" ? rulesReq.metrics : {};
+  checks.rulesAutoPopulatedNonEmptyMetrics =
+    Object.keys(sentMetrics).length > 0 &&
+    Number(sentMetrics.far) === 1.92 &&
+    Number(sentMetrics.height_m) === 28 &&
+    Number(sentMetrics.building_density_pct) === 31 &&
+    Number(sentMetrics.green_ratio_pct) === 34;
   checks.rulesDisclaimerAndClause = true;
   btn("跳至本地原文段落 #2").click();
   await wait(() => panel().textContent.includes("片区控规条件.pdf") && panel().textContent.includes("限高不得超过2"), "material jump highlight");
   checks.materialJumpHighlighted = true;
 
-  // 4. Submit field survey backfill -> triggers ProposalTree stale_needs_recompute!
+  // 4. Submit field survey backfill -> verify actual outgoing payload & ProposalTree stale_needs_recompute!
   const targetInput = panel().querySelector('[aria-label="补调研对象代号"]');
   const notesInput = panel().querySelector('[aria-label="现场核实说明"]');
   setVal(targetInput, "road_u2");
@@ -224,7 +274,14 @@ async function inspect() {
   await delay(80);
   btn("提交现场回填并标记旧方案失效").click();
   await wait(() => panel().textContent.includes("自动将 1 份旧方案标为已失效"), "backfill invalidated notice");
+  const bfReq = window.qa.payloads["POST /api/v1/harness-sp2/evidence/backfill"];
+  checks.backfillPayloadValid = Boolean(bfReq && bfReq.target_ref === "road_u2" && String(bfReq.notes || "").includes("现场补采完成"));
   checks.backfillInvalidated = true;
+
+  // 4b. Verify no unmount amnesia: switching back to 定量诊断 still retains prior diagnosis output!
+  btn("定量诊断").click();
+  await delay(60);
+  checks.noUnmountAmnesiaOnDiag = panel().textContent.includes("高可达低绿街");
 
   btn("方案树").click();
   await wait(() => panel().textContent.includes("证据已更新·需重算"), "tree reflects stale status");

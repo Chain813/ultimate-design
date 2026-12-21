@@ -99,3 +99,30 @@ jobs:
 
       - name: Data quality check
         run: python tools/data_quality_check.py
+
+      - name: Harness offline model benchmark
+        run: python scripts/eval_harness_models.py --mode offline
+
+  frontend:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install frontend dependencies
+        working-directory: desktop/frontend
+        run: npm install --no-audit --no-fund
+
+      - name: Frontend typecheck (tsc --noEmit)
+        working-directory: desktop/frontend
+        run: npx tsc --noEmit
+
+      - name: Frontend TypeScript unit tests
+        working-directory: desktop/frontend
+        run: npm test

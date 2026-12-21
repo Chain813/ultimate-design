@@ -18,6 +18,8 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
+import re
+import tempfile
 from unittest.mock import patch
 import zipfile
 
@@ -25,10 +27,12 @@ from docx import Document
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
+import pyogrio
+from pyproj import Transformer
 import pytest
 
-from desktop.backend.harness_r0 import scope as r0_scope
-from desktop.backend.harness_r0.contracts import ContractError, digest
+from desktop.backend.harness_r0 import s1 as r0_s1, scope as r0_scope
+from desktop.backend.harness_r0.contracts import ContractError
 from desktop.backend.harness_s4.engine import (
     MassingStudyStore,
     evaluate_massing_variant,
@@ -46,6 +50,7 @@ from desktop.backend.harness_s6.compliance import (
 )
 from desktop.backend.harness_s6.narrative_v5 import build_narrative_docx, verify_and_fill_narrative
 from desktop.backend.harness_s6.vector_export import export_vector_cgcs2000
+from desktop.backend.harness_sp1.drafts import extract_project_draft
 from desktop.backend.harness_sp1.spatial_ops import run_spatial_op
 from desktop.backend.harness_sp1.store import ProposalTreeStore, WorkingAnchorStore
 from desktop.backend.harness_sp2.evidence_loop import FieldEvidenceStore
@@ -87,8 +92,30 @@ def _tiny_png(color=(230, 236, 244)) -> bytes:
     return buf.getvalue()
 
 
-def _stable_uid(kind: str, geom: dict) -> str:
-    return f"{kind}_{digest([kind, geom])[:16]}"
+def _make_source_feature(ref: str, kind: str, geom: dict, *, name: str = "地块", business_id: bool = True, **extra) -> dict:
+    return {
+        "type": "Feature",
+        "id": ref,
+        "properties": {
+            "feature_ref": ref,
+            "layer_id": f"{kind}s",
+            "kind": kind,
+            "name": name,
+            "source_dataset_ref": "cadastre_v1",
+            "source_feature_ref": ref,
+            "business_id": business_id,
+            **extra,
+        },
+        "geometry": geom,
+    }
+
+
+def _assert_aigc_keys(meta: dict, *, expected_label: str = "1") -> None:
+    """Assert GB 45438-2025 mandatory AIGC metadata fields whether nested under `AIGC` or top-level."""
+    aigc = meta.get("AIGC") if isinstance(meta.get("AIGC"), dict) else meta
+    assert aigc.get("Label") == expected_label, f"Expected AIGC Label={expected_label!r}, got {meta}"
+    assert isinstance(aigc.get("ContentProducer"), str) and aigc["ContentProducer"].strip()
+    assert isinstance(aigc.get("ProduceID"), str) and aigc["ProduceID"].strip()
 
 
 # ── [01-04] Coordinate Sanity & CGCS2000 CRS Invariants ──────────────
@@ -105,10 +132,29 @@ def test_inv02_cgcs2000_geographic_4490_resolved():
     assert resolve_cgcs2000_crs(crs_mode="cgcs2000_geo") == "EPSG:4490"
 
 
-def test_inv03_cgcs2000_3deg_and_6deg_zones_resolved_for_chengdu():
-    # Chengdu 104.08E -> 3-deg CM 105E (zone 35 -> EPSG:4544), 6-deg zone 18 (CM 105E -> EPSG:4518)
+def test_inv03_cgcs2000_3deg_and_6deg_zones_resolved_and_geodetically_accurate():
+    # 3-degree zone (unprefixed): Chengdu 104.08E -> CM 105E (zone 35 -> EPSG:4544)
     assert resolve_cgcs2000_crs(crs_mode="cgcs2000_3deg", centroid_lon=104.08, centroid_lat=30.67) == "EPSG:4544"
-    assert resolve_cgcs2000_crs(crs_mode="cgcs2000_6deg", centroid_lon=104.08, centroid_lat=30.67) == "EPSG:4518"
+
+    # Real 6-degree zone-prefixed CGCS2000 (EPSG:4491..4501): Chengdu/Beijing/Shanghai
+    city_cases = [
+        ("Chengdu", 104.08, 30.67, "EPSG:4496", 18),
+        ("Beijing", 116.40, 39.90, "EPSG:4498", 20),
+        ("Shanghai", 121.47, 31.23, "EPSG:4499", 21),
+    ]
+    for city, lon, lat, expected_epsg, zone_no in city_cases:
+        resolved = resolve_cgcs2000_crs(crs_mode="cgcs2000_6deg", centroid_lon=lon, centroid_lat=lat)
+        assert resolved == expected_epsg, f"{city}: expected {expected_epsg}, got {resolved}"
+        tr = Transformer.from_crs("EPSG:4490", resolved, always_xy=True)
+        easting, northing = tr.transform(lon, lat)
+        zone_cm_easting = zone_no * 1_000_000 + 500_000
+        # Must project within 300 km of the zone central meridian (never shifted ~1,700 km west!)
+        assert abs(easting - zone_cm_easting) < 300_000, f"{city} easting {easting} drifted from zone {zone_no} CM {zone_cm_easting}"
+        assert 2_000_000 < northing < 6_000_000
+
+    # Eastern-China 3-degree zone-prefixed codes (EPSG:4524..4533) must be accepted explicitly
+    for eastern_code in (4524, 4527, 4530, 4533):
+        assert resolve_cgcs2000_crs(explicit_epsg=f"EPSG:{eastern_code}") == f"EPSG:{eastern_code}"
 
 
 def test_inv04_non_cgcs2000_explicit_epsg_rejected():
@@ -116,40 +162,131 @@ def test_inv04_non_cgcs2000_explicit_epsg_rejected():
         resolve_cgcs2000_crs(explicit_epsg="EPSG:3857")
 
 
-# ── [05-10] stable_uid 6-Class Mutation Invariants ───────────────────
-def test_inv05_stable_uid_survives_rename():
+# ── [05-10] Production stable_uid & drafts 6-Class Mutation Invariants ──
+def test_inv05_stable_uid_survives_rename_and_rejects_raw_fid(tmp_path, monkeypatch):
     g = PARCEL_FC["features"][0]["geometry"]
-    assert _stable_uid("plot", g) == _stable_uid("plot", g)
+    uid_direct = r0_s1.stable_uid("plots", "cadastre_v1", "plot_101", g, "EPSG:4326", unique=True, business_id=True)
+    assert uid_direct is not None and uid_direct.startswith("uid_") and len(uid_direct) == 36
+    # Never inherit a raw FID when business_id or uniqueness is missing
+    assert r0_s1.stable_uid("plots", "cadastre_v1", "plot_101", g, "EPSG:4326", unique=False, business_id=True) is None
+    assert r0_s1.stable_uid("plots", "cadastre_v1", "plot_101", g, "EPSG:4326", unique=True, business_id=False) is None
+
+    scope = {"crs": "EPSG:4326"}
+    before = r0_s1._bind_sources({"plot_101": _make_source_feature("plot_101", "plot", g, name="核心更新地块")}, scope, "snap_1")
+    after = r0_s1._bind_sources({"plot_101": _make_source_feature("plot_101", "plot", g, name="改名后的核心地块")}, scope, "snap_2")
+    assert before["plot_101"]["properties"]["stable_uid"] == uid_direct
+    assert after["plot_101"]["properties"]["stable_uid"] == uid_direct
+    assert after["plot_101"]["properties"]["identity_status"] == "exact"
+
+    # Real harness_sp1/drafts.py building feature_ref also survives hist_name rename
+    engine = spatial.SpatialEngineV2(tmp_path / "projects")
+    pid = "uid_rename_site"
+    engine.create_project(pid, name="UID Rename Test", city="成都", clone_default=False)
+    engine.switch_project(pid)
+    monkeypatch.setattr(runtime_adapter, "_ACTIVE_PROJECT_ID", pid)
+    db = engine._get_connection(pid)
+    try:
+        db.execute(
+            "INSERT INTO boundary VALUES (1, 'scope', 100000, 104.080, 30.665, 104.090, 30.675, ST_MakeEnvelope(104.080, 30.665, 104.090, 30.675))"
+        )
+        db.execute(
+            "INSERT INTO buildings VALUES (11, 4, 14.0, FALSE, 'normal', '老百货楼', '', 400.0, 104.082, 30.669, 104.083, 30.670, ST_MakeEnvelope(104.082, 30.669, 104.083, 30.670))"
+        )
+        rev = db.execute("SELECT md5(md5(ST_AsWKB(geom))) FROM boundary").fetchone()[0]
+        db.execute("INSERT INTO stage_bus VALUES ('00', 'layer_source_boundary', ?, 0.0)", [json.dumps({"origin": "explicit_import", "count": 1, "revision": rev})])
+        d1 = extract_project_draft(engine, pid, rev, 1, engine._project_dir(pid))
+        db.execute("UPDATE buildings SET hist_name = '重命名建筑' WHERE bldg_id = 11")
+        d2 = extract_project_draft(engine, pid, rev, 2, engine._project_dir(pid))
+        assert d1["r0_draft"]["buildings"][0]["feature_ref"] == d2["r0_draft"]["buildings"][0]["feature_ref"]
+    finally:
+        c = engine._connections.pop(pid, None)
+        if c is not None:
+            c.close()
 
 
 def test_inv06_stable_uid_survives_feature_reorder():
     g0, g1 = PARCEL_FC["features"][0]["geometry"], PARCEL_FC["features"][1]["geometry"]
-    assert {_stable_uid("plot", g0), _stable_uid("mass", g1)} == {_stable_uid("mass", g1), _stable_uid("plot", g0)}
+    scope = {"crs": "EPSG:4326"}
+    cat_fwd = {
+        "plot_101": _make_source_feature("plot_101", "plot", g0),
+        "mass_a_1": _make_source_feature("mass_a_1", "building", g1),
+    }
+    cat_rev = {
+        "mass_a_1": _make_source_feature("mass_a_1", "building", g1),
+        "plot_101": _make_source_feature("plot_101", "plot", g0),
+    }
+    bound_fwd = r0_s1._bind_sources(cat_fwd, scope, "snap_1")
+    bound_rev = r0_s1._bind_sources(cat_rev, scope, "snap_2")
+    assert bound_fwd["plot_101"]["properties"]["stable_uid"] == bound_rev["plot_101"]["properties"]["stable_uid"]
+    assert bound_fwd["mass_a_1"]["properties"]["stable_uid"] == bound_rev["mass_a_1"]["properties"]["stable_uid"]
+    assert bound_fwd["plot_101"]["properties"]["stable_uid"] != bound_fwd["mass_a_1"]["properties"]["stable_uid"]
 
 
-def test_inv07_stable_uid_survives_non_geometric_attribute_edit():
-    f_copy = json.loads(json.dumps(PARCEL_FC["features"][0]))
-    f_copy["properties"]["name"] = "改名后的地块"
-    assert _stable_uid("plot", PARCEL_FC["features"][0]["geometry"]) == _stable_uid("plot", f_copy["geometry"])
+def test_inv07_stable_uid_survives_non_geometric_attribute_edit_and_ring_reversal():
+    g_orig = PARCEL_FC["features"][0]["geometry"]
+    g_reversed = {"type": "Polygon", "coordinates": [list(reversed(g_orig["coordinates"][0]))]}
+    scope = {"crs": "EPSG:4326"}
+    b1 = r0_s1._bind_sources(
+        {"plot_101": _make_source_feature("plot_101", "plot", g_orig, name="原名", floors=4, notes="初版")},
+        scope, "snap_1",
+    )
+    b2 = r0_s1._bind_sources(
+        {"plot_101": _make_source_feature("plot_101", "plot", g_reversed, name="改名后的地块", floors=6, notes="更新属性")},
+        scope, "snap_2",
+    )
+    assert b1["plot_101"]["properties"]["stable_uid"] is not None
+    assert b1["plot_101"]["properties"]["stable_uid"] == b2["plot_101"]["properties"]["stable_uid"]
 
 
 def test_inv08_stable_uid_changes_on_vertex_tweak():
-    g1 = json.loads(json.dumps(PARCEL_FC["features"][0]["geometry"]))
+    g0 = PARCEL_FC["features"][0]["geometry"]
+    g1 = json.loads(json.dumps(g0))
     g1["coordinates"][0][1][0] += 0.0001
-    assert _stable_uid("plot", PARCEL_FC["features"][0]["geometry"]) != _stable_uid("plot", g1)
+    uid0 = r0_s1.stable_uid("plots", "cadastre_v1", "plot_101", g0, "EPSG:4326", unique=True, business_id=True)
+    uid1 = r0_s1.stable_uid("plots", "cadastre_v1", "plot_101", g1, "EPSG:4326", unique=True, business_id=True)
+    assert uid0 is not None and uid1 is not None and uid0 != uid1
 
 
-def test_inv09_stable_uid_distinguishes_split_parts():
+def test_inv09_stable_uid_distinguishes_split_parts_and_blocks_duplicate_identity():
+    g_orig = PARCEL_FC["features"][0]["geometry"]
     g_left = {"type": "Polygon", "coordinates": [[[104.082, 30.669], [104.0826, 30.669], [104.0826, 30.6699], [104.082, 30.6699], [104.082, 30.669]]]}
     g_right = {"type": "Polygon", "coordinates": [[[104.0826, 30.669], [104.0832, 30.669], [104.0832, 30.6699], [104.0826, 30.6699], [104.0826, 30.669]]]}
-    uid_orig = _stable_uid("plot", PARCEL_FC["features"][0]["geometry"])
-    assert len({uid_orig, _stable_uid("plot", g_left), _stable_uid("plot", g_right)}) == 3
+    uid_orig = r0_s1.stable_uid("plots", "cadastre_v1", "plot_101", g_orig, "EPSG:4326", unique=True, business_id=True)
+    uid_left = r0_s1.stable_uid("plots", "cadastre_v1", "plot_101_L", g_left, "EPSG:4326", unique=True, business_id=True)
+    uid_right = r0_s1.stable_uid("plots", "cadastre_v1", "plot_101_R", g_right, "EPSG:4326", unique=True, business_id=True)
+    assert all(u is not None for u in (uid_orig, uid_left, uid_right))
+    assert len({uid_orig, uid_left, uid_right}) == 3
+
+    # If a messy GIS split accidentally reuses the same source_feature_ref, _bind_sources must NOT silently collide!
+    dup_left = _make_source_feature("plot_101_a", "plot", g_left)
+    dup_left["properties"]["source_feature_ref"] = "plot_101"
+    dup_right = _make_source_feature("plot_101_b", "plot", g_right)
+    dup_right["properties"]["source_feature_ref"] = "plot_101"
+    bound_dup = r0_s1._bind_sources({"plot_101_a": dup_left, "plot_101_b": dup_right}, {"crs": "EPSG:4326"}, "snap_split")
+    assert bound_dup["plot_101_a"]["properties"]["stable_uid"] is None
+    assert bound_dup["plot_101_b"]["properties"]["stable_uid"] is None
+    assert bound_dup["plot_101_a"]["properties"]["identity_status"] == "snapshot_only"
+    assert bound_dup["plot_101_b"]["properties"]["identity_status"] == "snapshot_only"
 
 
 def test_inv10_stable_uid_detects_deleted_target_in_set_diff():
-    before = {_stable_uid("plot", PARCEL_FC["features"][0]["geometry"]), _stable_uid("mass", PARCEL_FC["features"][1]["geometry"])}
-    after = {_stable_uid("plot", PARCEL_FC["features"][0]["geometry"])}
-    assert len(before - after) == 1
+    g0, g1 = PARCEL_FC["features"][0]["geometry"], PARCEL_FC["features"][1]["geometry"]
+    scope = {"crs": "EPSG:4326"}
+    before_bound = r0_s1._bind_sources(
+        {
+            "plot_101": _make_source_feature("plot_101", "plot", g0),
+            "mass_a_1": _make_source_feature("mass_a_1", "building", g1),
+        },
+        scope, "snap_1",
+    )
+    after_bound = r0_s1._bind_sources(
+        {"plot_101": _make_source_feature("plot_101", "plot", g0)},
+        scope, "snap_2",
+    )
+    before_uids = {v["properties"]["stable_uid"] for v in before_bound.values()}
+    after_uids = {v["properties"]["stable_uid"] for v in after_bound.values()}
+    deleted = before_uids - after_uids
+    assert deleted == {before_bound["mass_a_1"]["properties"]["stable_uid"]}
 
 
 # ── [11-12] Anchor Degradation & Evidence Staleness Invariants ───────
@@ -212,17 +349,57 @@ def test_inv18_shp_zip_cgcs2000_roundtrip_contains_prj_and_license():
 
 
 def test_inv19_dxf_cgcs2000_3deg_gdal_roundtrip():
-    payload, fname, _mt, rec = export_vector_cgcs2000(PARCEL_FC, fmt="dxf", crs_mode="cgcs2000_3deg", project_id=PID)
-    assert fname.endswith(".dxf") and b"SECTION" in payload and rec["roundtrip"]["passed"] is True
+    payload, fname, mt, rec = export_vector_cgcs2000(PARCEL_FC, fmt="dxf", crs_mode="cgcs2000_3deg", project_id=PID)
+    assert fname.endswith("_dxf.zip") and mt == "application/zip"
+    assert rec["target_crs"] == "EPSG:4544" and rec["roundtrip"]["passed"] is True
+    assert rec["roundtrip"].get("prj_verified") is True
+    assert rec.get("dxf_version") == "AC1021" and rec.get("dxf_codepage") == "UTF-8"
+    with zipfile.ZipFile(BytesIO(payload)) as zf:
+        names = set(zf.namelist())
+        dxf_name = next((n for n in names if n.endswith(".dxf")), None)
+        prj_name = next((n for n in names if n.endswith(".prj")), None)
+        assert dxf_name is not None and prj_name is not None
+        assert "LICENSE_AND_PROVENANCE.json" in names
+        dxf_bytes = zf.read(dxf_name)
+        assert b"SECTION" in dxf_bytes and b"AC1021" in dxf_bytes
 
 
-def test_inv20_gpkg_cgcs2000_6deg_zone_roundtrip():
-    _p, _f, _m, rec = export_vector_cgcs2000(PARCEL_FC, fmt="gpkg", crs_mode="cgcs2000_6deg", project_id=PID)
-    assert rec["target_crs"] == "EPSG:4518" and rec["roundtrip"]["passed"] is True
+def test_inv20_gpkg_cgcs2000_6deg_zone_roundtrip_and_easting_bounds():
+    payload, _f, _m, rec = export_vector_cgcs2000(PARCEL_FC, fmt="gpkg", crs_mode="cgcs2000_6deg", project_id=PID)
+    assert rec["target_crs"] == "EPSG:4496" and rec["roundtrip"]["passed"] is True
+    with tempfile.TemporaryDirectory(prefix="inv20_") as td:
+        gpkg_path = Path(td) / "chengdu_6deg.gpkg"
+        gpkg_path.write_bytes(payload)
+        gdf = pyogrio.read_dataframe(str(gpkg_path))
+        cx = float(gdf.geometry.union_all().centroid.x)
+        # Zone 18 (CM 105E) zone-prefixed easting MUST sit near 18,500,000 +/- 300,000 m
+        assert 18_200_000 < cx < 18_800_000, f"Unexpected Chengdu 6-deg easting: {cx}"
+
+    # Verify Beijing 6-degree zone (EPSG:4498, zone 20) does NOT drift 1,700 km west
+    beijing_fc = {
+        "type": "FeatureCollection",
+        "features": [{
+            "type": "Feature",
+            "id": "bj_plot_1",
+            "properties": {"feature_ref": "bj_plot_1", "name": "北京示范地块"},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[116.398, 39.908], [116.402, 39.908], [116.402, 39.911], [116.398, 39.911], [116.398, 39.908]]],
+            },
+        }],
+    }
+    bj_payload, _bf, _bm, bj_rec = export_vector_cgcs2000(beijing_fc, fmt="gpkg", crs_mode="cgcs2000_6deg", project_id=PID)
+    assert bj_rec["target_crs"] == "EPSG:4498" and bj_rec["roundtrip"]["passed"] is True
+    with tempfile.TemporaryDirectory(prefix="inv20_bj_") as td:
+        bj_path = Path(td) / "beijing_6deg.gpkg"
+        bj_path.write_bytes(bj_payload)
+        bj_gdf = pyogrio.read_dataframe(str(bj_path))
+        bj_x = float(bj_gdf.geometry.union_all().centroid.x)
+        assert 20_200_000 < bj_x < 20_800_000, f"Unexpected Beijing 6-deg easting: {bj_x}"
 
 
-# ── [21-25] GB 45438-2025 Explicit + Implicit Labeling & Cartography ─
-def test_inv21_thematic_board_png_has_gb45438_implicit_chunk_and_scale():
+# ── [21-25] GB 45438-2025 Explicit + Implicit AIGC Labeling & Cartography ─
+def test_inv21_thematic_board_png_has_gb45438_aigc_chunk_and_scale():
     raw, meta = render_thematic_board(
         [{"title": "现状", "features": PARCEL_FC}, {"title": "方案 A", "features": PARCEL_FC}],
         title="同视角多图对比板", fmt="png", width_px=1000, height_px=520, dpi=120, origin="ai", project_id=PID,
@@ -230,6 +407,11 @@ def test_inv21_thematic_board_png_has_gb45438_implicit_chunk_and_scale():
     assert raw[:8] == b"\x89PNG\r\n\x1a\n" and meta["scale_bar_m"] >= 10
     embedded = read_png_gb45438_metadata(raw)
     assert embedded is not None and embedded["standard"] == GB45438_STANDARD and embedded["ai_generated"] is True
+    _assert_aigc_keys(embedded, expected_label="1")
+    with Image.open(BytesIO(raw)) as img:
+        assert "AIGC" in (img.info or {})
+        aigc_chunk = json.loads(str(img.info["AIGC"]))
+        _assert_aigc_keys(aigc_chunk, expected_label="1")
 
 
 def test_inv22_thematic_board_svg_has_gb45438_xml_metadata():
@@ -389,17 +571,19 @@ def test_inv35_stage11_diff_preserves_manual_and_optimistic_lock_rejects_stale(t
             assert stale.status_code == 409
 
             # Valid 3-way confirmed commit updates plot 101 AND preserves plot 102 manual value!
+            sug_mode = next(r["harness_suggestion"]["renewal_mode"] for r in d["rows"] if r["plot_id"] == "101")
+            assert re.match(r"^[留改拆](?:$|[（(])", sug_mode), f"Stage 11 taxonomy mismatch: {sug_mode}"
             ok = client.post("/api/v1/harness-s6/stage11/commit", json={
                 "project_id": PID, "revision": d["revision"], "target_plot_id": d["target_plot_id"],
-                "accepted_edits": [{"plot_id": "101", "name": "核心更新地块", "renewal_mode": "有机更新·局部加建", "phase": "近期"}],
+                "accepted_edits": [{"plot_id": "101", "name": "核心更新地块", "renewal_mode": sug_mode, "phase": "近期"}],
                 "human_reviewed": True, "preserve_unselected_manual": True, "confirm_write_stage11": True,
             })
             assert ok.status_code == 200, ok.text
-            assert "#/delivery?stage=11&highlight_plot=101" in ok.json()["stage11_jump_url"]
+            assert "#/delivery/phasing?highlight_plot=101" in ok.json()["stage11_jump_url"]
 
             after = client.get("/api/v1/harness-s6/stage11/diff", params={"project_id": PID}).json()
             by_id = {r["plot_id"]: r["ledger_current"] for r in after["rows"]}
-            assert by_id["101"]["renewal_mode"] == "有机更新·局部加建"
+            assert by_id["101"]["renewal_mode"] == sug_mode
             assert by_id["102"]["renewal_mode"] == "人工保留原值"
 
             # Verify HTTP cartography, camera, narrative DOCX, and vector export routes
@@ -409,6 +593,7 @@ def test_inv35_stage11_diff_preserves_manual_and_optimistic_lock_rejects_stale(t
             assert b_png.status_code == 200 and b_png.headers["x-ud-gb45438-standard"] == GB45438_STANDARD
 
             cam = client.post("/api/v1/harness-s6/camera-compare", json={
+                "project_id": PID,
                 "white_camera": BASE_CAM, "render_camera": {**BASE_CAM, "pitch": 60.0},
                 "white_model_png_b64": base64.b64encode(_tiny_png()).decode("ascii"),
                 "ai_render_png_b64": base64.b64encode(_tiny_png((200, 220, 240))).decode("ascii"),
@@ -432,7 +617,11 @@ def test_inv35_stage11_diff_preserves_manual_and_optimistic_lock_rejects_stale(t
 
 def test_inv36_model_benchmark_offline_hits_zero_hallucination_and_zero_guessing():
     rep = run_benchmark("offline")
+    assert rep["stages_covered"] == ["R0", "R1", "S2", "S4", "S5", "S6"]
+    assert rep["case_count"] >= 7
+    assert rep["raw_hallucination_rate"] > 0.0
     assert rep["json_first_pass_rate"] == 1.0
     assert rep["post_filter_hallucination_rate"] == 0.0
+    assert rep["contradiction_count"] == 0
     assert rep["insufficient_data_guess_rate"] == 0.0
     assert rep["estimated_cost_cny"] == 0.0

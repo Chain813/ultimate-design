@@ -29,8 +29,20 @@ app.commandLine.appendSwitch("use-angle", "swiftshader");
 function fixture() {
   Object.defineProperty(navigator, "onLine", { value: false });
   const calls = [];
-  window.qa = { calls, store: useStudioStore };
+  const payloads = [];
+  window.qa = { calls, payloads, store: useStudioStore, map: null };
+  // Capture live MapLibre instance cleanly via prototype hook without modifying SpatialMap3D.tsx
+  const origGetCenter = maplibregl.Map.prototype.getCenter;
+  if (!origGetCenter.__qaWrapped) {
+    const wrapped = function (...args) {
+      if (!window.qa.map) window.qa.map = this;
+      return origGetCenter.apply(this, args);
+    };
+    wrapped.__qaWrapped = true;
+    maplibregl.Map.prototype.getCenter = wrapped;
+  }
   const PARCEL_POLY = { type: "Polygon", coordinates: [[[104.082, 30.669], [104.0832, 30.669], [104.0832, 30.6699], [104.082, 30.6699], [104.082, 30.669]]] };
+  const PARCEL_POLY_2 = { type: "Polygon", coordinates: [[[104.084, 30.669], [104.0852, 30.669], [104.0852, 30.6699], [104.084, 30.6699], [104.084, 30.669]]] };
   const VOL_POLY = { type: "Polygon", coordinates: [[[104.0823, 30.6692], [104.0829, 30.6692], [104.0829, 30.6697], [104.0823, 30.6697], [104.0823, 30.6692]]] };
   const TINY_PNG_BYTES = new Uint8Array([
     137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222,
@@ -71,13 +83,18 @@ function fixture() {
     const p = new URL(String(input), "https://project.invalid").pathname;
     const method = (opts.method || "GET").toUpperCase();
     calls.push(method + " " + p);
+    const parsedBody = opts.body && typeof opts.body === "string" ? (() => { try { return JSON.parse(opts.body); } catch { return null; } })() : null;
+    if (parsedBody) payloads.push({ method, path: p, body: parsedBody });
     if (p.endsWith("/harness-r0/skills")) return Response.json({ configured_model_available: true, requires_remote_consent: true, configured_model_name: "deepseek-chat" });
     if (p.endsWith("/harness-r0/runs/saved")) return Response.json({ items: [] });
     if (p.endsWith("/harness-s4/parcels")) {
       return Response.json({
         project_id: "qa",
         protected_lock_count: 1,
-        parcels: [{ parcel_ref: "plot_101", plot_id: "101", name: "核心更新地块", source: "fused_plots", area_m2: 9600, defaults: { max_height_m: 24, min_setback_m: 6, max_far: 2.0, max_density_pct: 35 }, geometry: PARCEL_POLY }],
+        parcels: [
+          { parcel_ref: "plot_101", plot_id: "101", name: "核心更新地块", source: "plots", area_m2: 9600, defaults: { max_height_m: 24, min_setback_m: 6, max_far: 2.0, max_density_pct: 35 }, geometry: PARCEL_POLY },
+          { parcel_ref: "plot_102", plot_id: "102", name: "滨水次核心地块", source: "plots", area_m2: 8800, defaults: { max_height_m: 18, min_setback_m: 8, max_far: 1.5, max_density_pct: 28 }, geometry: PARCEL_POLY_2 },
+        ],
       });
     }
     if (p.endsWith("/harness-s4/evaluate")) {
@@ -152,28 +169,56 @@ async function inspect() {
   await wait(() => panel().textContent.includes("核心更新地块"), "s4 parcels loaded");
   checks.parcelLoaded = true;
 
+  // Verify panel heading is specific to S4 Massing (not stale default "方案推演")
+  const h2 = panel().querySelector("h2")?.textContent?.trim() || "";
+  checks.massingHeaderFixed = h2.includes("体块");
+
   btn("生成 3D 体块并校核").click();
   await wait(() => panel().textContent.includes("控规阻断提示") && panel().textContent.includes("数据不足"), "blocked & insufficient_data shown");
+  const eval1 = window.qa.payloads.find((x) => x.path.endsWith("/harness-s4/evaluate") && x.body.auto_repair === false);
+  checks.evalPayloadValid = Boolean(
+    eval1 && eval1.body.parcel_ref === "plot_101" && eval1.body.conditions?.max_height_m === 24 &&
+    eval1.body.variant_a && !("coordinates" in eval1.body.variant_a) && !("geometry" in eval1.body.variant_a),
+  );
   checks.blockedAndHonest = true;
 
   btn("本地回修（≤2轮）").click();
   await wait(() => panel().textContent.includes("已完成局部回修"), "bounded repair applied");
+  const eval2 = window.qa.payloads.find((x) => x.path.endsWith("/harness-s4/evaluate") && x.body.auto_repair === true);
+  checks.repairPayloadValid = Boolean(eval2 && eval2.body.max_repair_rounds === 2);
   checks.repairedOk = true;
 
+  // Capture MapLibre camera state BEFORE switching Base / A / B and prove ZERO camera drift!
+  const readCamera = () => {
+    const m = window.qa.map;
+    if (!m) return null;
+    const c = m.getCenter();
+    return { lng: Number(c.lng.toFixed(6)), lat: Number(c.lat.toFixed(6)), zoom: Number(m.getZoom().toFixed(4)), pitch: Number(m.getPitch().toFixed(2)), bearing: Number(m.getBearing().toFixed(2)) };
+  };
+  const camBefore = readCamera();
   btn("体块方案 B").click();
-  await delay(60);
+  await delay(80);
+  const camAfterB = readCamera();
   btn("现状").click();
-  await delay(60);
+  await delay(80);
+  const camAfterBase = readCamera();
   btn("体块方案 A").click();
-  await delay(60);
+  await delay(80);
+  const camAfterA = readCamera();
+  const sameCam = (x, y) => Boolean(x && y && x.lng === y.lng && x.lat === y.lat && x.zoom === y.zoom && x.pitch === y.pitch && x.bearing === y.bearing);
+  checks.cameraUnchangedOnABSwitch = sameCam(camBefore, camAfterB) && sameCam(camBefore, camAfterBase) && sameCam(camBefore, camAfterA);
   checks.viewportSwitched = true;
 
   btn("联动 2.5D 白模预览").click();
   await wait(() => panel().querySelector('img[alt="S4 白模预览"]'), "white model preview rendered");
+  const wmReq = window.qa.payloads.find((x) => x.path.endsWith("/harness-s4/white-model-preview"));
+  checks.whiteModelPayloadValid = Boolean(wmReq && wmReq.body.parcel_ref === "plot_101" && Array.isArray(wmReq.body.massing_fc?.features) && wmReq.body.massing_fc.features.length > 0);
   checks.whiteModelShown = true;
 
-  btn("保存 A 案入树").click();
+  btn("保存 B 案入树").click();
   await wait(() => panel().textContent.includes("已保存体块研究 s4_demo01"), "saved to tree");
+  const saveReq = window.qa.payloads.find((x) => x.path.endsWith("/harness-s4/save"));
+  checks.saveVariantBPayloadValid = Boolean(saveReq && saveReq.body.selected_variant === "B" && saveReq.body.parcel_ref === "plot_101" && saveReq.body.register_tree === true);
   checks.savedToTree = true;
 
   return checks;
@@ -183,7 +228,7 @@ async function main() {
   const { build } = await import(pathToFileURL(path.join(frontend, "node_modules/vite/dist/node/index.js")));
   const entry = path.join(frontend, "harness-sp3-entry.tsx").replaceAll("\\", "/");
   const code =
-    'import React from "react";import {createRoot} from "react-dom/client";' +
+    'import React from "react";import {createRoot} from "react-dom/client";import maplibregl from "maplibre-gl";' +
     'import {SpatialMap3D} from "./src/components/SpatialMap3D";import {useStudioStore} from "./src/store/useStudioStore";' +
     "(" + fixture.toString() + ")()";
   const { output } = await build({
