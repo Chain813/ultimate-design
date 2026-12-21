@@ -116,6 +116,30 @@ _AGENT_SYSTEM_PROMPT = (
 )
 
 
+def _build_session_system_prompt(project_id: str) -> str:
+    return (
+        f"{_AGENT_SYSTEM_PROMPT}\n"
+        f"当前工程上下文：project_id={project_id}（调用工具时可选的 project_id 参数可省略，若显式填写必须严格使用 \"{project_id}\"）。"
+    )
+
+
+def _sanitize_json_state(obj: Any, *, max_bytes: int = 512_000) -> dict[str, Any]:
+    """Return a JSON-safe deep copy of session scratch `extra` state bounded to `max_bytes`."""
+    if not isinstance(obj, dict) or not obj:
+        return {}
+    safe: dict[str, Any] = {}
+    for k, v in obj.items():
+        if not isinstance(k, str) or k.startswith("_"):
+            continue
+        try:
+            encoded = json.dumps(v, ensure_ascii=False, allow_nan=False)
+            if len(encoded.encode("utf-8")) <= max_bytes:
+                safe[k] = json.loads(encoded)
+        except Exception:
+            continue
+    return safe
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
@@ -343,6 +367,15 @@ class AutonomousAgentRuntime:
         self.engine = engine
         self._registry = registry
         self._pipeline = pipeline
+        self._session_extras: dict[str, dict[str, Any]] = {}
+
+    @property
+    def registry(self) -> Any:
+        return self._get_registry()
+
+    @property
+    def pipeline(self) -> Any:
+        return self._get_pipeline()
 
     def _get_registry(self) -> Any:
         if self._registry is None:
@@ -418,6 +451,23 @@ class AutonomousAgentRuntime:
                     return list(dict.fromkeys(packs))
         return list(dict.fromkeys(fallback))
 
+    def _load_session_extra(self, session: dict[str, Any]) -> dict[str, Any]:
+        sid = session["session_id"]
+        if sid not in self._session_extras:
+            cfg = session.get("config") or {}
+            persisted = cfg.get("ctx_extra")
+            self._session_extras[sid] = dict(persisted) if isinstance(persisted, dict) else {}
+        return self._session_extras[sid]
+
+    def _sync_session_extra(self, session_id: str, cfg: dict[str, Any], tool_ctx: Any) -> None:
+        extra_obj = tool_ctx.get("extra") if isinstance(tool_ctx, dict) else getattr(tool_ctx, "extra", None)
+        if not isinstance(extra_obj, dict):
+            return
+        self._session_extras[session_id] = extra_obj
+        sanitized = _sanitize_json_state(extra_obj)
+        if sanitized != cfg.get("ctx_extra"):
+            cfg["ctx_extra"] = sanitized
+
     def _build_tool_context(
         self,
         *,
@@ -426,6 +476,7 @@ class AutonomousAgentRuntime:
         trace_id: str,
         turn_index: int = 0,
     ) -> Any:
+        session_extra = self._load_session_extra(session)
         if ToolContext is None:
             return {
                 "project_id": self.project_id,
@@ -438,6 +489,7 @@ class AutonomousAgentRuntime:
                 "agent_tools": agent_registry,
                 "trace_id": trace_id,
                 "turn_index": turn_index,
+                "extra": session_extra,
             }
         cfg = session.get("config") or {}
         candidates: dict[str, Any] = {
@@ -457,6 +509,7 @@ class AutonomousAgentRuntime:
             "project_version": session.get("project_version"),
             "allow_remote_summary": bool(cfg.get("allow_remote_summary", False)),
             "public_data_confirmed": bool(cfg.get("public_data_confirmed", False)),
+            "extra": session_extra,
         }
         sig = inspect.signature(ToolContext)
         kwargs = {k: v for k, v in candidates.items() if k in sig.parameters}
@@ -645,6 +698,7 @@ class AutonomousAgentRuntime:
                 "compaction_digest": None,
                 "compaction_count": 0,
                 "extra_loaded_packs": [],
+                "ctx_extra": {},
                 "pending_tail_tool_calls": [],
             }
         )
@@ -685,6 +739,7 @@ class AutonomousAgentRuntime:
                     ],
                 )
                 sys_msg_id = f"msg_{uuid4().hex[:12]}"
+                sys_prompt = _build_session_system_prompt(self.project_id)
                 db.execute(
                     """
                     INSERT INTO agent_messages(
@@ -695,8 +750,8 @@ class AutonomousAgentRuntime:
                     [
                         sys_msg_id,
                         session_id,
-                        _AGENT_SYSTEM_PROMPT,
-                        _estimate_tokens(_AGENT_SYSTEM_PROMPT),
+                        sys_prompt,
+                        _estimate_tokens(sys_prompt),
                         now,
                     ],
                 )
@@ -1613,6 +1668,7 @@ class AutonomousAgentRuntime:
                         estimated_cost_cny=exec_res["estimated_cost_cny"],
                     )
                     cfg["pending_tail_tool_calls"] = parsed_calls[idx + 1 :]
+                    self._sync_session_extra(sid, cfg, tool_ctx)
                     new_packs = self._extract_loaded_packs(agent_reg, session.get("loaded_packs") or [])
                     self._update_session_state(
                         sid,
@@ -1659,6 +1715,8 @@ class AutonomousAgentRuntime:
                     content=exec_res["llm_content"],
                     tool_call_id=tc_id,
                 )
+
+                self._sync_session_extra(sid, cfg, tool_ctx)
 
                 # Sync loaded packs (e.g., if `load_tool_pack` ran)
                 new_packs = self._extract_loaded_packs(agent_reg, session.get("loaded_packs") or [])
@@ -1981,10 +2039,11 @@ class AutonomousAgentRuntime:
                 tool_call_id=call_id,
             )
             new_packs = self._extract_loaded_packs(agent_reg, session.get("loaded_packs") or [])
-            self._update_session_state(sid, loaded_packs=new_packs)
+            self._sync_session_extra(sid, cfg_init, tool_ctx)
+            self._update_session_state(sid, loaded_packs=new_packs, config=cfg_init)
 
         # Drain any remaining tail tool calls queued from the same assistant turn
-        cfg = dict(session.get("config") or {})
+        cfg = dict(cfg_init)
         tail_calls: list[dict[str, Any]] = list(cfg.get("pending_tail_tool_calls") or [])
         cfg["pending_tail_tool_calls"] = []
         self._update_session_state(sid, status="running", config=cfg)
@@ -2057,6 +2116,8 @@ class AutonomousAgentRuntime:
                 content=exec_res["llm_content"],
                 tool_call_id=tc_id,
             )
+            self._sync_session_extra(sid, cfg, tool_ctx)
+            self._update_session_state(sid, config=cfg)
 
         if resume:
             return self.run_turn(sid, trace_id=tid)
