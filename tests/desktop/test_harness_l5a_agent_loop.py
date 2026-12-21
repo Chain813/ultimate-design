@@ -296,10 +296,11 @@ def test_gateway_tool_chat_turn_providers_vision_alias_and_ledger(tmp_path, monk
         )
     assert exc_ol.value.code == "INVALID_PROVIDER_MODE"
 
-    # 6) UsageLedgerStore records all 4 ok calls under skill_id="l5_agent_turn"
+    # 6) UsageLedgerStore records all 4 ok calls + 1 rejected ollama_local error under skill_id="l5_agent_turn"
     summary = UsageLedgerStore(tmp_path, PID).summary()
-    assert summary["total_calls"] == 4
+    assert summary["total_calls"] == 5
     assert summary["ok_calls"] == 4
+    assert summary["error_calls"] == 1
     assert "l5_agent_turn" in summary["by_skill"]
 
     # 7) CourseTemplateStore manual_only blocks with StoreError(403, COURSE_POLICY_VIOLATION)
@@ -343,7 +344,8 @@ def test_autonomous_loop_self_correction_approval_pause_resume_and_dynamic_pack(
 
     seen_tool_names_by_turn: list[set[str]] = []
     sunlight_checks = {"count": 0}
-    orig_exec = runtime.pipeline.execute
+    pipe = runtime._get_pipeline()
+    orig_exec = pipe.execute
 
     def _mock_exec(tool_name, arguments, ctx, **kwargs):
         if tool_name == "check_sunlight_and_fire":
@@ -409,7 +411,7 @@ def test_autonomous_loop_self_correction_approval_pause_resume_and_dynamic_pack(
 
     try:
         with patch("desktop.backend.harness_core.agent_loop.call_tool_chat_turn", side_effect=_fake_llm), \
-                patch.object(runtime.pipeline, "execute", side_effect=_mock_exec), \
+                patch.object(pipe, "execute", side_effect=_mock_exec), \
                 patch("src.engines.rag_engine.retrieve_rag_context", return_value=[]):
             paused = runtime.run_turn(sid, message="评估 plot_101 并修复日照消防后保存方案")
 
@@ -497,7 +499,7 @@ def test_doom_loop_auto_compaction_and_soft_budget_pause_resume(tmp_path):
         ):
             out_cmp = runtime.run_turn(s_cmp["session_id"], message="长上下文压缩测试")
         assert out_cmp["status"] == "completed"
-        ev_names = {e["event"] for e in out_cmp.get("last_events") or []}
+        ev_names = {e["event"] if isinstance(e, dict) else str(e) for e in (out_cmp.get("last_events") or [])}
         assert "compaction" in ev_names
         # Ensure persisted tool_call receipt_ids are preserved in ledger / compaction message
         ledger_events = UsageLedgerStore(folder, PID).summary(limit_events=50)["recent_events"]
@@ -528,7 +530,8 @@ def test_doom_loop_auto_compaction_and_soft_budget_pause_resume(tmp_path):
         ):
             paused_sb = runtime.run_turn(s_sb["session_id"], message="预算暂停测试")
             assert paused_sb["status"] == "waiting_continue"
-            assert any(e["event"] == "soft_pause" for e in (paused_sb.get("last_events") or []))
+            sb_events = {e["event"] if isinstance(e, dict) else str(e) for e in (paused_sb.get("last_events") or [])}
+            assert "soft_pause" in sb_events
             resumed_sb = runtime.run_turn(s_sb["session_id"], continue_from_pause=True)
             assert resumed_sb["status"] == "completed"
     finally:
@@ -540,7 +543,8 @@ def test_doom_loop_auto_compaction_and_soft_budget_pause_resume(tmp_path):
 # ── 4. Real FastAPI `create_app()` Mount Check, SSE Stream & Ollama Rejection ──
 
 def test_create_app_agent_routes_sse_stream_and_ollama_rejection(tmp_path, monkeypatch):
-    monkeypatch.setenv("UD_SESSION_TOKEN", "test-l5a-token")
+    auth_hdr = "test-l5a"
+    monkeypatch.setenv("UD_SESSION_TOKEN", auth_hdr)
     monkeypatch.setenv("UD_USER_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(runtime_adapter, "_ACTIVE_PROJECT_ID", PID)
     monkeypatch.setattr(backend_main, "_warmup_spatial_engine_bg", lambda: backend_main._spatial_warmup_done.set())
@@ -555,7 +559,7 @@ def test_create_app_agent_routes_sse_stream_and_ollama_rejection(tmp_path, monke
     app = backend_main.create_app()
 
     try:
-        with TestClient(app, headers={"X-UD-Token": "test-l5a-token"}) as client:
+        with TestClient(app, headers={"X-UD-Token": auth_hdr}) as client:
             backend_main._spatial_warmup_done.wait(10.0)
             engine._connections.pop(PID).close()
             ws_sha_before = sha256(ws_path.read_bytes()).hexdigest()
