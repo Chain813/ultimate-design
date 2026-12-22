@@ -27,6 +27,7 @@ import {
 } from "./s6Logic";
 import { listProposalTree, type ProposalTreeNode } from "./sp1Client";
 import { ReportingStudioPane } from "./ReportingStudioPane";
+import { FigureGalleryPane } from "./FigureGalleryPane";
 import { DELIVERY_SUBTABS, normalizeDeliverySubTab, type DeliverySubTab } from "./deliveryStudioLogic";
 import type { HarnessWorkspaceState, WorkstationSection } from "./workspaceState";
 
@@ -51,6 +52,7 @@ export function DeliveryLoopPane({
 }: Props) {
   const [subTab, setSubTab] = useState<DeliverySubTab>(() => normalizeDeliverySubTab(initialSubTab) ?? "s6");
   const [visitedReporting, setVisitedReporting] = useState<boolean>(() => normalizeDeliverySubTab(initialSubTab) === "reporting");
+  const [visitedFigures, setVisitedFigures] = useState<boolean>(() => normalizeDeliverySubTab(initialSubTab) === "figures");
   const [savedStudies, setSavedStudies] = useState<S4SavedStudy[]>([]);
   const [treeNodes, setTreeNodes] = useState<ProposalTreeNode[]>([]);
   const [loadingContext, setLoadingContext] = useState(false);
@@ -102,12 +104,14 @@ export function DeliveryLoopPane({
     if (next) {
       setSubTab(next);
       if (next === "reporting") setVisitedReporting(true);
+      if (next === "figures") setVisitedFigures(true);
     }
   }, [initialSubTab, launchNonce]);
 
   const switchSubTab = (next: DeliverySubTab) => {
     setSubTab(next);
     if (next === "reporting") setVisitedReporting(true);
+    if (next === "figures") setVisitedFigures(true);
   };
 
   useEffect(() => {
@@ -359,6 +363,12 @@ export function DeliveryLoopPane({
       {visitedReporting && (
         <div className={subTab === "reporting" ? "contents" : "hidden"} aria-hidden={subTab !== "reporting"}>
           <ReportingStudioPane project={project} workspace={workspace} />
+        </div>
+      )}
+
+      {visitedFigures && (
+        <div className={subTab === "figures" ? "contents" : "hidden"} aria-hidden={subTab !== "figures"}>
+          <FigureGalleryPane project={project} map={map} active={active && subTab === "figures"} />
         </div>
       )}
 

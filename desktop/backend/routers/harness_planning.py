@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from shapely.ops import unary_union
 
 from desktop.backend.deps import verify_session_token
+from desktop.backend.harness_figures import maybe_record_tool_figure
 from desktop.backend.harness_planning import (
     LEGAL_DISCLAIMER,
     PlanningReceiptStore,
@@ -459,6 +460,17 @@ def post_sunlight_fire(body: SunlightFireBody) -> dict[str, Any]:
                 result = {**rec, **result}
             except StoreError as exc:
                 raise HTTPException(exc.status_code, detail=exc.code) from exc
+            fig = maybe_record_tool_figure(
+                project_dir=folder,
+                project_id=pid,
+                tool_name="check_sunlight_and_fire",
+                raw_result=result,
+                overlay_geojson=result.get("overlay_geojson"),
+                receipt_id=result.get("receipt_id"),
+                origin="human",
+            )
+            if fig is not None:
+                result["figure"] = fig
         return result
 
 
@@ -515,6 +527,17 @@ def post_three_lines(body: ThreeLinesBody) -> dict[str, Any]:
                 result = {**rec, **result}
             except StoreError as exc:
                 raise HTTPException(exc.status_code, detail=exc.code) from exc
+            fig = maybe_record_tool_figure(
+                project_dir=folder,
+                project_id=pid,
+                tool_name="check_three_lines_compliance",
+                raw_result=result,
+                overlay_geojson=result.get("overlay_geojson"),
+                receipt_id=result.get("receipt_id"),
+                origin="human",
+            )
+            if fig is not None:
+                result["figure"] = fig
         return result
 
 
@@ -573,6 +596,17 @@ def post_district_fabric(body: DistrictFabricBody) -> dict[str, Any]:
                 result = {**rec, **result}
             except StoreError as exc:
                 raise HTTPException(exc.status_code, detail=exc.code) from exc
+            fig = maybe_record_tool_figure(
+                project_dir=folder,
+                project_id=pid,
+                tool_name="check_district_fabric",
+                raw_result=result,
+                overlay_geojson=result.get("overlay_geojson"),
+                receipt_id=result.get("receipt_id"),
+                origin="human",
+            )
+            if fig is not None:
+                result["figure"] = fig
         return result
 
 
@@ -618,6 +652,18 @@ def post_rural_village(body: RuralVillageBody) -> dict[str, Any]:
                 result = {**saved, **result}
             except StoreError as exc:
                 raise HTTPException(exc.status_code, detail=exc.code) from exc
+            fig = maybe_record_tool_figure(
+                project_dir=folder,
+                project_id=pid,
+                tool_name="evaluate_rural_village_plan",
+                raw_result=result,
+                overlay_geojson=result.get("overlay_geojson"),
+                receipt_id=result.get("receipt_id"),
+                title_override=f"村庄规划评估 · {body.village_name}",
+                origin="human",
+            )
+            if fig is not None:
+                result["figure"] = fig
         return result
 
 

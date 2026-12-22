@@ -168,6 +168,17 @@ def post_evaluate_negotiation(body: NegotiationRoundBody) -> dict[str, Any]:
                 project_version=body.project_version,
             )
             res["saved_round"] = saved
+            from desktop.backend.harness_figures import maybe_record_tool_figure
+            fig = maybe_record_tool_figure(
+                project_dir=folder,
+                project_id=pid,
+                tool_name="evaluate_stakeholder_negotiation",
+                raw_result=res,
+                title_override=f"多方协商矩阵 · {body.title}",
+                origin=origin,
+            )
+            if fig is not None:
+                res["figure"] = fig
     return res
 
 

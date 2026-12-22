@@ -238,6 +238,17 @@ def diagnosis_run(body: DiagnosisRunBody):
                 public_data=body.public_data_confirmed,
             )
         )
+    from desktop.backend.harness_figures import maybe_record_tool_figure
+    fig = maybe_record_tool_figure(
+        project_dir=folder,
+        project_id=pid,
+        tool_name="run_s2_quantitative_diagnosis",
+        raw_result=receipt,
+        overlay_geojson=receipt.get("overlay_geojson") if isinstance(receipt, dict) else None,
+        origin="ai_edited" if body.use_deepseek_summary else "human",
+    )
+    if fig is not None and isinstance(receipt, dict):
+        receipt["figure"] = fig
     return receipt
 
 

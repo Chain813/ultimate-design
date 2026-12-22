@@ -19,7 +19,7 @@ test("delivery subtab normalization keeps WORKSTATION_CORE_TABS strictly at 3", 
   assert.equal(WORKSTATION_CORE_TABS.length, 3);
   assert.deepEqual(
     DELIVERY_SUBTABS.map(([id]) => id),
-    ["s6", "reporting"],
+    ["s6", "reporting", "figures"],
   );
   assert.equal(normalizeDeliverySubTab("s6"), "s6");
   assert.equal(normalizeDeliverySubTab("vector"), "s6");
@@ -27,6 +27,8 @@ test("delivery subtab normalization keeps WORKSTATION_CORE_TABS strictly at 3", 
   assert.equal(normalizeDeliverySubTab("docx"), "reporting");
   assert.equal(normalizeDeliverySubTab("PPTX"), "reporting");
   assert.equal(normalizeDeliverySubTab("video"), "reporting");
+  assert.equal(normalizeDeliverySubTab("figures"), "figures");
+  assert.equal(normalizeDeliverySubTab("gallery"), "figures");
   assert.equal(normalizeDeliverySubTab("unknown"), null);
 });
 

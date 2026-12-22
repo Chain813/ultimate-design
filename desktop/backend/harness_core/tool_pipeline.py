@@ -712,10 +712,39 @@ class ToolExecutionPipeline:
 
         artifact_images = list(raw_result.get("artifact_images") or [])
 
+        # Stage 4b: Fail-safe auto-capture of 300 DPI PNG + SVG figure for visual/analytical tools
+        figure_meta: dict[str, Any] | None = None
+        if status not in ("error", "denied", "waiting_approval") and ctx.project_dir:
+            try:
+                from desktop.backend.harness_figures import maybe_record_tool_figure
+                fig_rec = maybe_record_tool_figure(
+                    project_dir=ctx.project_dir,
+                    project_id=ctx.project_id,
+                    tool_name=tool.name,
+                    raw_result=raw_result,
+                    overlay_geojson=overlay_geojson,
+                    receipt_id=receipt_id,
+                    origin="ai",
+                )
+                if fig_rec is not None:
+                    figure_meta = {
+                        "figure_id": fig_rec["figure_id"],
+                        "seq_no": fig_rec["seq_no"],
+                        "title": fig_rec["title"],
+                        "png_url": fig_rec["png_url"],
+                        "svg_url": fig_rec["svg_url"],
+                        "has_svg": fig_rec["has_svg"],
+                    }
+                    raw_result["figure"] = figure_meta
+            except Exception:
+                figure_meta = None
+
         llm_result = _strip_geometry_rings(raw_result)
         if not isinstance(llm_result, dict):
             llm_result = {"status": status, "reason_code": reason_code, "receipt_id": receipt_id}
         llm_result["receipt_id"] = receipt_id
+        if figure_meta is not None:
+            llm_result["figure"] = figure_meta
         if overlay_summary is not None:
             llm_result["overlay_summary"] = overlay_summary
 

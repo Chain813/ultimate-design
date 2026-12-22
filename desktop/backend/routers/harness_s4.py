@@ -133,7 +133,7 @@ def post_evaluate_massing(body: MassingEvaluateBody) -> dict[str, Any]:
     va = body.variant_a or defaults["variant_a"]
     vb = body.variant_b or defaults["variant_b"]
     try:
-        return evaluate_massing_comparison(
+        res = evaluate_massing_comparison(
             engine,
             body.project_id,
             parcel["geometry"],
@@ -149,6 +149,19 @@ def post_evaluate_massing(body: MassingEvaluateBody) -> dict[str, Any]:
         )
     except (ContractError, StoreError, ValueError) as exc:
         raise HTTPException(422, str(exc)) from exc
+    from desktop.backend.harness_figures import maybe_record_tool_figure
+    fig = maybe_record_tool_figure(
+        project_dir=folder,
+        project_id=body.project_id,
+        tool_name="evaluate_s4_massing",
+        raw_result=res,
+        overlay_geojson=res.get("overlay_geojson") if isinstance(res, dict) else None,
+        title_override=f"体块方案对比 · {parcel.get('name') or parcel.get('parcel_ref')}",
+        origin=body.origin,
+    )
+    if fig is not None and isinstance(res, dict):
+        res["figure"] = fig
+    return res
 
 
 @router.post("/propose-ai")

@@ -244,7 +244,21 @@ def post_scene_ir_build(body: BuildSceneIRBody) -> dict[str, Any]:
             raise HTTPException(exc.status_code, detail=exc.code) from exc
         except ValueError as exc:
             raise HTTPException(422, detail=str(exc)) from exc
-        return _scene_response_envelope(scene, overlay=overlay, prefix="scene_build")
+        env = _scene_response_envelope(scene, overlay=overlay, prefix="scene_build")
+        if body.persist:
+            from desktop.backend.harness_figures import maybe_record_tool_figure
+            fig = maybe_record_tool_figure(
+                project_dir=folder,
+                project_id=pid,
+                tool_name="build_scene_ir_from_project",
+                raw_result=env,
+                overlay_geojson=overlay,
+                receipt_id=env.get("receipt_id"),
+                origin="human",
+            )
+            if fig is not None:
+                env["figure"] = fig
+        return env
 
 
 @router.get("/scene-ir/list")
@@ -331,6 +345,18 @@ def post_scene_ir_raytrace_3d(scene_id: str, body: Raytrace3DBody) -> dict[str, 
         out = dict(res)
         out["scene_id"] = scene_id
         out.setdefault("receipt_id", _rcpt("ray3d"))
+        from desktop.backend.harness_figures import maybe_record_tool_figure
+        fig = maybe_record_tool_figure(
+            project_dir=folder,
+            project_id=pid,
+            tool_name="raytrace_scene_3d_physics",
+            raw_result=out,
+            overlay_geojson=out.get("overlay_geojson"),
+            receipt_id=out.get("receipt_id"),
+            origin="human",
+        )
+        if fig is not None:
+            out["figure"] = fig
         return out
 
 
@@ -342,7 +368,7 @@ def post_scene_ir_raytrace_3d(scene_id: str, body: Raytrace3DBody) -> dict[str, 
 def post_cad_import_audit(body: CadImportAuditBody) -> dict[str, Any]:
     from desktop.backend.harness_modeling.cad_dxf import import_and_audit_dxf
 
-    with _project_locked(body.project_id) as (_engine, pid, _folder):
+    with _project_locked(body.project_id) as (_engine, pid, folder):
         if body.dxf_base64:
             try:
                 raw_bytes = base64.b64decode(body.dxf_base64)
@@ -362,6 +388,18 @@ def post_cad_import_audit(body: CadImportAuditBody) -> dict[str, Any]:
         )
         out = dict(res)
         out.setdefault("receipt_id", _rcpt("cad_audit"))
+        from desktop.backend.harness_figures import maybe_record_tool_figure
+        fig = maybe_record_tool_figure(
+            project_dir=folder,
+            project_id=pid,
+            tool_name="audit_imported_cad_dxf",
+            raw_result=out,
+            overlay_geojson=out.get("overlay_geojson"),
+            receipt_id=out.get("receipt_id"),
+            origin="human",
+        )
+        if fig is not None:
+            out["figure"] = fig
         return out
 
 

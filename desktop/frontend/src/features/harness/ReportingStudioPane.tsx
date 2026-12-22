@@ -415,16 +415,32 @@ export function ReportingStudioPane({ project, workspace }: Props) {
         )}
       </div>
 
-      {/* ③ 8 版式设计院汇报 PPT (.pptx) */}
-      <div className={section}>
-        <div className="flex items-center justify-between gap-2">
-          <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--label-primary,#1d1d1f)]">
-            <Presentation size={13} aria-hidden="true" className="text-[var(--accent,#0071e3)]" />
-            3. 8 版式设计院汇报 PPT (.pptx)
+      {/* ③ 可选扩展：概要汇报提纲 (.pptx)，默认收起 */}
+      <details data-testid="l5c-pptx-optional-section" className={section + " group"}>
+        <summary
+          data-testid="l5c-pptx-optional-toggle"
+          className="flex cursor-pointer list-none items-center justify-between gap-2 select-none [&::-webkit-details-marker]:hidden"
+        >
+          <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--label-secondary,#6e6e73)] group-open:text-[var(--label-primary,#1d1d1f)]">
+            <ChevronRight
+              size={13}
+              aria-hidden="true"
+              className="text-[var(--label-tertiary,#86868b)] transition-transform duration-150 group-open:rotate-90"
+            />
+            <Presentation
+              size={13}
+              aria-hidden="true"
+              className="text-[var(--label-secondary,#6e6e73)] group-open:text-[var(--accent,#0071e3)]"
+            />
+            3. 可选扩展：方案概要提纲 (.pptx)
           </span>
-        </div>
+          <span className="rounded-full bg-[var(--surface-secondary,#efeff4)] px-2 py-0.5 text-[10px] font-medium text-[var(--label-secondary,#6e6e73)]">
+            按需展开
+          </span>
+        </summary>
+        <div className="mt-2 flex flex-col gap-2">
         <p className={hint}>
-          16:9 浅色设计院版式，涵盖封面、核心 KPI、定量诊断、空间概念、体块对比、法定规范与三维光追、协商分期及 GB 45438 合规附录。
+          仅用于快速导出 8 页精简概要提纲（非百页正式答辩演示稿）；当前默认聚焦完整设计文本 (.docx)，需要时再展开使用。
         </p>
         <div className={row}>
           <button
@@ -435,7 +451,7 @@ export function ReportingStudioPane({ project, workspace }: Props) {
             onClick={() => void handleExportPptx()}
           >
             <Presentation size={13} aria-hidden="true" />
-            生成 8 页汇报 PPT (.pptx)
+            生成概要提纲 (.pptx)
           </button>
           <button
             type="button"
@@ -445,7 +461,7 @@ export function ReportingStudioPane({ project, workspace }: Props) {
             onClick={() => void handlePreviewPptx()}
           >
             <LayoutGrid size={13} aria-hidden="true" />
-            预览 4×2 版式缩略图
+            预览 4×2 提纲缩略图
           </button>
         </div>
         {pptxStatus && (
@@ -460,7 +476,7 @@ export function ReportingStudioPane({ project, workspace }: Props) {
               <img
                 data-testid="l5c-pptx-preview-img"
                 src={previewSummary.imageUrl}
-                alt="8 页汇报 PPT 4×2 版式缩略图"
+                alt="8 页概要提纲 4×2 版式缩略图"
                 className="w-full rounded-[var(--radius-control,7px)] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] object-contain"
               />
             ) : (
@@ -480,7 +496,8 @@ export function ReportingStudioPane({ project, workspace }: Props) {
             )}
           </div>
         )}
-      </div>
+        </div>
+      </details>
 
       {/* ④ 可选扩展：双轨汇报视频 (.mp4)，默认收起 */}
       <details data-testid="l5c-video-optional-section" className={section + " group"}>
@@ -507,7 +524,7 @@ export function ReportingStudioPane({ project, workspace }: Props) {
         </summary>
         <div className="mt-2 flex flex-col gap-2">
           <p className={hint}>
-            当前默认聚焦完整文本 (.docx) 与汇报 PPT (.pptx)；如需合成漫游汇报视频，展开后可按需使用。
+            当前默认聚焦完整设计文本 (.docx)；如需合成漫游汇报视频，展开后可按需使用。
           </p>
 
         {/* Track 1: Zero-cost deterministic flythrough */}

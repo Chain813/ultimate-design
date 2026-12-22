@@ -22,7 +22,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from shapely import affinity
+from shapely import STRtree, affinity
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon
 from shapely.geometry.polygon import orient
 from shapely.ops import nearest_points, unary_union
@@ -115,6 +115,11 @@ def _sweep_single_polygon(poly: Polygon, dx: float, dy: float) -> Polygon | Mult
     if abs(dx) < 1e-6 and abs(dy) < 1e-6:
         return poly
     translated = affinity.translate(poly, xoff=dx, yoff=dy)
+    # Fast exact path for convex footprints without holes: swept volume == convex hull of base + top
+    if not poly.interiors:
+        hull = poly.convex_hull
+        if hull.area > 0.0 and poly.area >= 0.985 * hull.area:
+            return MultiPolygon([poly, translated]).convex_hull
     parts: list[Any] = [poly, translated]
 
     def _add_ring_walls(coords) -> None:
@@ -375,6 +380,14 @@ def solve_sunlight_and_fire(
     }
     blocker_hits: dict[int, dict[int, int]] = {i: {} for i in target_indices}
 
+    # Pre-flatten all south facade sample points for vectorized C-level STRtree shadow queries
+    flat_pts: list[Point] = []
+    flat_meta: list[tuple[int, int]] = []
+    for ti in target_indices:
+        for pi, pt in enumerate(sample_points_by_idx[ti]):
+            flat_pts.append(pt)
+            flat_meta.append((ti, pi))
+
     effective_step_count = 0
     for k in range(n_steps):
         t_h = start_h + (k + 0.5) * dt_h
@@ -382,24 +395,29 @@ def solve_sunlight_and_fire(
         if alt_deg <= MIN_SOLAR_ALTITUDE_DEG:
             continue
         effective_step_count += 1
+        if not flat_pts:
+            continue
         shadows_at_step = [
             cast_shadow_polygon(b["proj_geom"], max(0.0, b["height_m"] - sill_h), alt_deg, az_deg)
             for b in all_bldgs
         ]
-        for ti in target_indices:
-            pts = sample_points_by_idx[ti]
-            for pi, pt in enumerate(pts):
-                blocked_by = None
-                for oi, sh in enumerate(shadows_at_step):
-                    if oi == ti:
-                        continue
-                    if sh.covers(pt):
-                        blocked_by = oi
-                        break
-                if blocked_by is None:
-                    unobstructed_steps[ti][pi] += 1
-                else:
-                    blocker_hits[ti][blocked_by] = blocker_hits[ti].get(blocked_by, 0) + 1
+        shadow_tree = STRtree(shadows_at_step)
+        # query(flat_pts, predicate="covered_by") is the exact dual of shadow.covers(pt)
+        pairs = shadow_tree.query(flat_pts, predicate="covered_by")
+        blocked_by_pt: dict[int, int] = {}
+        for pt_idx_raw, sh_idx_raw in zip(pairs[0].tolist(), pairs[1].tolist()):
+            if pt_idx_raw in blocked_by_pt:
+                continue
+            ti_hit = flat_meta[pt_idx_raw][0]
+            if sh_idx_raw == ti_hit:
+                continue
+            blocked_by_pt[pt_idx_raw] = sh_idx_raw
+        for pt_idx, (ti, pi) in enumerate(flat_meta):
+            blocker = blocked_by_pt.get(pt_idx)
+            if blocker is None:
+                unobstructed_steps[ti][pi] += 1
+            else:
+                blocker_hits[ti][blocker] = blocker_hits[ti].get(blocker, 0) + 1
 
     # Representative shadow GeoJSON at key solar times (e.g. 09:00, 12:00, 15:00)
     shadow_features: list[dict[str, Any]] = []
@@ -504,18 +522,32 @@ def solve_sunlight_and_fire(
         sunlight_status = "ok"
 
     # ------------------------------------------------------------------
-    # 2. GB 50016-2014(2018) Pairwise Fire Separation
+    # 2. GB 50016-2014(2018) Pairwise Fire Separation (STRtree indexed)
     # ------------------------------------------------------------------
     fire_violations: list[dict[str, Any]] = []
     conflict_features: list[dict[str, Any]] = []
-    checked_pairs = 0
+    n_all = len(all_bldgs)
+    if include_context_pairs:
+        checked_pairs = n_all * (n_all - 1) // 2
+    else:
+        n_prop = sum(1 for b in all_bldgs if b["role"] != "context")
+        n_ctx = n_all - n_prop
+        checked_pairs = n_prop * (n_prop - 1) // 2 + n_prop * n_ctx
 
-    for i in range(len(all_bldgs)):
-        for j in range(i + 1, len(all_bldgs)):
+    if n_all >= 2:
+        proj_geoms = [b["proj_geom"] for b in all_bldgs]
+        bldg_tree = STRtree(proj_geoms)
+        # Max GB 50016 separation threshold is 13.0m -> only pairs within 13.1m can ever violate
+        near_pairs = bldg_tree.query(proj_geoms, predicate="dwithin", distance=13.1)
+        candidate_pairs = sorted({
+            (min(a_i, b_i), max(a_i, b_i))
+            for a_i, b_i in zip(near_pairs[0].tolist(), near_pairs[1].tolist())
+            if a_i != b_i
+        })
+        for i, j in candidate_pairs:
             ba, bb = all_bldgs[i], all_bldgs[j]
             if not include_context_pairs and ba["role"] == "context" and bb["role"] == "context":
                 continue
-            checked_pairs += 1
             req_sep, tier = _fire_separation_requirement(ba["height_m"], bb["height_m"])
             dist_m = float(ba["proj_geom"].distance(bb["proj_geom"]))
             if dist_m + 1e-6 < req_sep:

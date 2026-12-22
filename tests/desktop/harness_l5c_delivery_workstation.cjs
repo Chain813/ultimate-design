@@ -324,7 +324,13 @@ async function inspect() {
   await wait(() => (byTestId("l5c-docx-badge")?.textContent || "").includes("GB 45438-2025"), "DOCX badge rendered");
   checks.docxExportDownloaded = window.qa.downloads.some((d) => d.download.endsWith(".docx") && d.href.startsWith("blob:"));
 
-  // 6. Export 8-slide PPTX -> real blob download + 4×2 preview sheet render
+  // 6. Optional PPTX outline starts collapsed by default, then expands on demand -> real blob download + 4×2 preview sheet render
+  const pptxDetails = byTestId("l5c-pptx-optional-section");
+  checks.pptxSectionCollapsedByDefault = Boolean(pptxDetails) && pptxDetails.open === false;
+  (await wait(() => byTestId("l5c-pptx-optional-toggle"), "PPTX optional toggle present")).click();
+  await wait(() => byTestId("l5c-pptx-optional-section")?.open === true, "PPTX optional section expanded");
+  checks.pptxSectionExpandedOnDemand = true;
+
   const dlBeforePptx = window.qa.downloads.length;
   (await wait(() => { const el = byTestId("l5c-export-pptx"); return el && !el.disabled ? el : null; }, "PPTX btn enabled")).click();
   await wait(() => window.qa.downloads.length > dlBeforePptx, "PPTX download triggered");
