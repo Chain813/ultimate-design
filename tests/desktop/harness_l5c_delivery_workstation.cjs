@@ -334,7 +334,13 @@ async function inspect() {
   const previewImg = await wait(() => byTestId("l5c-pptx-preview-img"), "PPTX 4x2 preview img rendered");
   checks.pptxPreviewRendered = String(previewImg.getAttribute("src") || "").startsWith("data:image/png;base64,");
 
-  // 7. Export local zero-cost MP4 -> real blob download
+  // 7. Optional video section starts collapsed by default, then expands on demand to export local zero-cost MP4
+  const videoDetails = byTestId("l5c-video-optional-section");
+  checks.videoSectionCollapsedByDefault = Boolean(videoDetails) && videoDetails.open === false;
+  (await wait(() => byTestId("l5c-video-optional-toggle"), "video optional toggle present")).click();
+  await wait(() => byTestId("l5c-video-optional-section")?.open === true, "video optional section expanded");
+  checks.videoSectionExpandedOnDemand = true;
+
   const dlBeforeMp4 = window.qa.downloads.length;
   (await wait(() => { const el = byTestId("l5c-export-local-mp4"); return el && !el.disabled ? el : null; }, "MP4 btn enabled")).click();
   await wait(() => window.qa.downloads.length > dlBeforeMp4, "local MP4 download triggered");

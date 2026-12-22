@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import {
   Calculator,
   CheckCircle2,
+  ChevronRight,
   ClipboardCheck,
   FileText,
   Film,
@@ -481,14 +482,33 @@ export function ReportingStudioPane({ project, workspace }: Props) {
         )}
       </div>
 
-      {/* ④ 双轨汇报视频 (.mp4) */}
-      <div className={section}>
-        <div className="flex items-center justify-between gap-2">
-          <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--label-primary,#1d1d1f)]">
-            <Video size={13} aria-hidden="true" className="text-[var(--accent,#0071e3)]" />
-            4. 双轨汇报视频 (.mp4)
+      {/* ④ 可选扩展：双轨汇报视频 (.mp4)，默认收起 */}
+      <details data-testid="l5c-video-optional-section" className={section + " group"}>
+        <summary
+          data-testid="l5c-video-optional-toggle"
+          className="flex cursor-pointer list-none items-center justify-between gap-2 select-none [&::-webkit-details-marker]:hidden"
+        >
+          <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--label-secondary,#6e6e73)] group-open:text-[var(--label-primary,#1d1d1f)]">
+            <ChevronRight
+              size={13}
+              aria-hidden="true"
+              className="text-[var(--label-tertiary,#86868b)] transition-transform duration-150 group-open:rotate-90"
+            />
+            <Video
+              size={13}
+              aria-hidden="true"
+              className="text-[var(--label-secondary,#6e6e73)] group-open:text-[var(--accent,#0071e3)]"
+            />
+            4. 可选扩展：双轨汇报视频 (.mp4)
           </span>
-        </div>
+          <span className="rounded-full bg-[var(--surface-secondary,#efeff4)] px-2 py-0.5 text-[10px] font-medium text-[var(--label-secondary,#6e6e73)]">
+            按需展开
+          </span>
+        </summary>
+        <div className="mt-2 flex flex-col gap-2">
+          <p className={hint}>
+            当前默认聚焦完整文本 (.docx) 与汇报 PPT (.pptx)；如需合成漫游汇报视频，展开后可按需使用。
+          </p>
 
         {/* Track 1: Zero-cost deterministic flythrough */}
         <div className={card}>
@@ -669,7 +689,8 @@ export function ReportingStudioPane({ project, workspace }: Props) {
             </p>
           )}
         </div>
-      </div>
+        </div>
+      </details>
     </div>
   );
 }

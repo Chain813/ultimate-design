@@ -12,7 +12,7 @@ export type DeliverySubTab = "s6" | "reporting";
 
 export const DELIVERY_SUBTABS: Array<[DeliverySubTab, string]> = [
   ["s6", "专题图与矢量交付"],
-  ["reporting", "完整汇报套件 (文本/PPT/视频)"],
+  ["reporting", "完整汇报套件 (文本/PPT)"],
 ];
 
 export const REPORT_MODE_OPTIONS: Array<{
