@@ -1,0 +1,38 @@
+cff-version: 1.2.0
+title: "UltimateDESIGN: 3D Urban Design Workstation with AI Planning Assistant"
+message: >-
+  If you use UltimateDESIGN, its AI planning tools, statutory compliance checks,
+  or evaluation benchmarks in academic research, coursework, or urban design
+  studies, please cite this software and credit underlying geographic datasets
+  separately.
+type: software
+authors:
+  - name: "Chain813"
+    alias: "Chain813"
+repository-code: "https://github.com/Chain813/ultimate-design"
+url: "https://github.com/Chain813/ultimate-design"
+abstract: >-
+  UltimateDESIGN is a desktop 3D urban renewal and urban design workstation with
+  an integrated AI planning assistant. While keeping existing site boundaries,
+  buildings, and roads strictly read-only, it combines deterministic spatial
+  analysis (space syntax, 15-minute walkability, sunlight hours, fire spacing,
+  land-use compliance, microclimate, and stormwater runoff) with parametric
+  massing, editable AutoCAD/SketchUp/Blender model export, georeferenced
+  CGCS2000 GIS export, and automatically number-checked Word reports and
+  PowerPoint presentations.
+keywords:
+  - urban-planning
+  - urban-design
+  - urban-renewal
+  - ai-agent-harness
+  - geospatial
+  - duckdb-spatial
+  - cgcs2000
+  - cityjson
+  - cad-dxf
+  - sketchup
+  - blender
+  - statutory-compliance
+license: CC-BY-NC-4.0
+version: "7.3.9"
+date-released: "2026-12-21"

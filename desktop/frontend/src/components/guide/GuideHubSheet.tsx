@@ -70,7 +70,7 @@ export function GuideHubSheet() {
                 使用说明
               </h2>
               <p className="text-[12px] text-[var(--label-secondary)]">
-                随时启动分步教程、重温开场，或查看六大工作室、规划智能体工作站与快捷键。
+                随时启动分步教程、重温开场，或查看六大工作室、AI 方案推演与快捷键。
               </p>
             </div>
           </div>
@@ -234,7 +234,7 @@ export function GuideHubSheet() {
                     无需联网即可运行核心空间计算
                   </div>
                   <p className="mt-1 text-[12.5px] leading-[1.6] text-[var(--label-secondary)]">
-                    三维底图、路网句法、地块评分、参数化体块、日照/消防/三区三线求解、CAD/SketchUp/Blender 离线建模包，以及确定性 27 节完整文本 (.docx) 与 8 页汇报 PPT (.pptx) 均在本地离线完成；AI 智能体推演、文本润色与效果图生成可在「设置」中一键登录 UrbanDraw 云端账号（默认 Gemini Helium / DeepSeek），或配置个人 API Key / 自定义 OpenAI 兼容接口。
+                    三维底图、路网句法、地块评分、体块测算、日照/消防/三区三线校核、CAD/SketchUp/Blender 模型导出，以及本地版 Word 设计文本与汇报 PPT 全部无需联网即可完成；需要 AI 规划助手、文字润色或高清效果图时，在「设置」中登录 UrbanDraw 账号或填写个人 API Key 即可开启。
                   </p>
                 </div>
               </div>
@@ -248,7 +248,7 @@ export function GuideHubSheet() {
                     按需开启大模型与零显卡 AI 生图
                   </div>
                   <p className="mt-1 text-[12.5px] leading-[1.6] text-[var(--label-secondary)]">
-                    自主规划智能体与对话推演默认支持 UrbanDraw 云端（Gemini Helium / DeepSeek Flash / Gemini 4 Neon &amp; Carbon）、个人 API Key 或自定义 OpenAI 兼容接口；「05 地段生形」与 Nano Banana 画室支持云端高清生图，也支持内网本地 SD WebUI。
+                    AI 规划助手与文本润色支持登录 UrbanDraw 账号一键使用（内置 Gemini / DeepSeek），也支持填写个人 API Key 或自定义兼容接口；「05 地段生形」与画室支持云端高清生图，也支持本机 SD WebUI。
                   </p>
                   <button
                     type="button"
@@ -273,7 +273,7 @@ export function GuideHubSheet() {
                     本机隐私隔离与轻量化热更新
                   </div>
                   <p className="mt-1 text-[12.5px] leading-[1.6] text-[var(--label-secondary)]">
-                    工程现状库（workspace.duckdb）对 AI 默认只读，所有方案草稿隔离存入 harness-proposals.duckdb，密钥与资料均保留在本机（~/.ultimatedesign/）；高风险写入与付费媒体操作均需人工明确确认，涉密项目可全程离线运行确定性计算与交付模块。
+                    你的原始现状底图始终只读保护，所有 AI 方案草稿都单独存放，随时可撤销回退，不会覆盖原始数据；项目文件与个人密钥均保存在本机，重要写入和付费功能都会先弹出确认，涉密项目可全程离线使用核心分析与导出功能。
                   </p>
                 </div>
               </div>

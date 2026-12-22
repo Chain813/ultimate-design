@@ -1,8 +1,8 @@
 # UltimateDESIGN
 
-[简体中文](README.md) · [Documentation](docs/README.md) · [Module Specs & Boundaries](docs/HARNESS_MODULES.md) · [Releases](https://github.com/Chain813/ultimate-design/releases) · [Changes](CHANGELOG.md)
+[简体中文](README.md) · [Documentation](docs/README.md) · [Technical Module Specs](docs/HARNESS_MODULES.md) · [Releases](https://github.com/Chain813/ultimate-design/releases) · [Changes](CHANGELOG.md)
 
-UltimateDESIGN is a desktop workspace and autonomous urban planning harness for urban renewal and urban design. Combine 3D site boundaries, buildings, and street networks with 9 domain tool packs (53 deterministic planning, 3D/CAD/SketchUp/Blender modeling, statutory verification, and reporting tools) to run quantitative diagnosis, parametric massing, code compliance, and traceable DOCX/PPTX/CGCS2000 deliverables.
+UltimateDESIGN is a 3D desktop workspace with an integrated AI planning assistant for urban renewal and urban design. Import your site boundary, buildings, and roads onto one 3D map, run sunlight, fire-spacing, and regulatory checks offline, compare massing options, and export editable **AutoCAD, SketchUp, and Blender models** along with consistent **Word design reports and PowerPoint presentations**.
 
 ![Changchun street network and buildings with multi-radius space syntax results in the inspector](docs/handover/images/diagnosis-syntax.png)
 
@@ -45,14 +45,16 @@ Site checks use the current project's records. An unverified layer is not a pass
 
 In GIS-guided mode, the design studio renders a fresh reference for the current project, selection and view. If that fails, generation stops. In Nano Banana, `1:1` and download use the saved image without increasing its resolution. After an interruption, check [the session and saved files](docs/handover/AIGC_STUDIO_GUIDE.md) before resubmitting.
 
-## Urban Planning Harness (L0–L5)
+## What the AI Planning Assistant Helps You Do
 
-Open **方案推演** from the 3D canvas toolbar, press `Ctrl+K`, or switch the right-side Copilot (`Ctrl+/`) to Agent mode. See [Module Specs & Boundaries](docs/HARNESS_MODULES.md) and [Local DCC Bridges](tools/dcc_bridges/README.md) for full contracts:
+Click **方案推演** on the 3D canvas toolbar, press `Ctrl+K`, or open the right-side **AI Assistant** (`Ctrl+/`):
 
-- **Autonomous Agent & Orchestrator**: 9 on-demand tool packs / 53 deterministic tools, default `gemini-helium` (plus `deepseek-flash`, `gemini-4-neon`, `gemini-4-carbon`, and custom OpenAI-compatible endpoints), turn/budget/doom-loop guardrails, read-only `workspace.duckdb`, and zero coordinate handwriting.
-- **Statutory & Ecological Solvers**: CPU-local GB 50180 sunlight, GB 50016 fire spacing, Three-Lines compliance, district fabric, village planning, Ladybug solar microclimate, and PySWMM sponge-city runoff (missing data strictly returns `insufficient_data`, never zero-filled).
-- **3D Scene IR & CAD / SketchUp / Blender**: CityJSON 2.0 Scene IR, Trimesh 3D raytracing, bidirectional GB/T DXF, offline zero-dependency SketchUp (`.dae/.obj/.rb/.rbz`) and Blender (`.glb/.py`) bundles, plus optional token-authenticated loopback bridges (`127.0.0.1:19831–19833`).
-- **Delivery & Compliance Suite**: Unified read-only dossier, 27-section Verifier-5 zero-contradiction `.docx` report, 8-slide 16:9 `.pptx` presentation with 4×2 visual preview, CGCS2000 GPKG/GeoJSON/SHP/DXF export, GB 45438-2025 metadata labeling, and an optional collapsed-by-default `.mp4` flythrough studio. High-risk writes (`stage11_phasing_sync`, `sync_live_dcc_scene`) and paid AI video always require explicit human approval.
+- **Never overwrites your baseline site**: Your existing boundary, buildings, and roads remain read-only. Every AI proposal lives in a separate draft, and building envelopes, setbacks, and floor-area ratios are computed geometrically instead of guessed by the model.
+- **No made-up numbers or mismatched reports**: When terrain, zoning, or survey data is missing, the tool reports insufficient data rather than inventing zeros. Every figure in the 27-section Word report (`.docx`) and 8-slide presentation (`.pptx`) is filled automatically from real local calculations.
+- **Offline code & environment checks**: Run space syntax, 15-minute walkability, sunlight hours, fire-lane spacing, land-use compliance, microclimate, and stormwater checks locally on CPU.
+- **Works with CAD, SketchUp, and Blender**: Export layered `.dxf` drawings, `.dae/.obj/.rb` SketchUp bundles, `.glb/.py` Blender scenes, and CGCS2000 GIS files without needing those apps installed—or optionally connect to locally running software ([Bridge Guide](tools/dcc_bridges/README.md)). High-impact writes and optional paid video generation always ask for confirmation first.
+
+> For developers and reviewers: see the full engineering specification, 53-tool catalog, and safety boundaries in [Technical Module Specs](docs/HARNESS_MODULES.md).
 
 ## Before starting a new site
 
@@ -64,7 +66,7 @@ Open **方案推演** from the 3D canvas toolbar, press `Ctrl+K`, or switch the 
 
 The site download panel offers regional OSM data, administrative boundaries and three building workflows. Select GlobalBuildingAtlas, a local city dataset or georeferenced imagery according to coverage and data quality. Check estimated heights against observations.
 
-Open settings with `Ctrl+,`. Autonomous agent and text services support UrbanDraw (`gemini-helium` default, `deepseek-flash`, `gemini-4-neon`, `gemini-4-carbon`), BYOK API keys, or custom OpenAI-compatible endpoints. Configure image generation separately; the visualization studio can also use a local Stable Diffusion WebUI. Check the actual engine after a job finishes, since a preview may appear before the final result.
+Open settings with `Ctrl+,`. Sign in with an UrbanDraw account (Gemini / DeepSeek built in) or enter your own API key / OpenAI-compatible endpoint. Configure image generation separately; the visualization studio can also use a local Stable Diffusion WebUI. Check the actual engine after a job finishes, since a preview may appear before the final result.
 
 ## Documentation and license
 

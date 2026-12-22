@@ -1,8 +1,8 @@
 # UltimateDESIGN
 
-[English](README_EN.md) · [文档中心](docs/README.md) · [模块功能与边界](docs/HARNESS_MODULES.md) · [安装与启动](docs/handover/GETTING_STARTED.md) · [版本记录](CHANGELOG.md) · [下载发布包](https://github.com/Chain813/ultimate-design/releases)
+[English](README_EN.md) · [文档中心](docs/README.md) · [功能与模块边界](docs/HARNESS_MODULES.md) · [安装与启动](docs/handover/GETTING_STARTED.md) · [版本记录](CHANGELOG.md) · [下载发布包](https://github.com/Chain813/ultimate-design/releases)
 
-UltimateDESIGN 是一套面向城市更新与城市设计的桌面工作站与自主规划智能体平台（Urban Planning Harness）。你可以在三维地图上组织研究范围、建筑与路网，结合 9 个专业工具包（53 项确定性规划、建模与交付工具）完成现状定量诊断、法定规范求解、参数化体块推敲、CAD / SketchUp / Blender 三维建模联动，以及零矛盾完整文本（`.docx`）、设计院汇报 PPT（`.pptx`）与国标矢量交付。
+UltimateDESIGN 是一套面向城市更新与城市设计的三维桌面工作站，内置 **AI 规划助手**。你可以把基地红线、建筑和道路导入三维地图，在同一界面里完成现状分析、日照与消防校核、体块推敲和效果图生成，并直接导出可继续编辑的 **AutoCAD 图纸、SketchUp / Blender 三维模型**，以及能直接汇报的 **Word 完整设计文本和 PPT 演示文稿**。
 
 ![长春示范工程的空间句法视图，地图叠加建筑和路网，右侧显示不同半径的整合度与穿行度](docs/handover/images/diagnosis-syntax.png)
 
@@ -43,16 +43,18 @@ UltimateDESIGN 是一套面向城市更新与城市设计的桌面工作站与�
 
 在「地段生形」用白模生图时，程序会按当前工程、选区和视角重新生成底图；失败时不会改用旧图。画室可按 `1:1` 查看原图并下载保存的文件，缩放不改变分辨率。任务中断后先检查[会话和已保存的结果](docs/handover/AIGC_STUDIO_GUIDE.md)，不要直接重发。
 
-## 规划智能体工作站（Urban Planning Harness）
+## 内置 AI 规划助手能帮你做什么
 
-在三维画布悬浮栏点击「**方案推演**」、按 `Ctrl+K` 或在右侧「**AI 助手**」（`Ctrl+/`）切换至智能体模式，即可使用全链路规划 Harness（详细职责、权限分级与禁区见 [模块功能与边界约束](docs/HARNESS_MODULES.md)）：
+在三维地图上方点「**方案推演**」、按 `Ctrl+K` 搜索操作，或按 `Ctrl+/` 打开右侧「**AI 助手**」，即可把对话和专业规划工具串在一起用：
 
-| 能力域 | 核心模块 | 关键约束 |
+| 规划环节 | 能帮你做什么 | 让人放心的地方 |
 | --- | --- | --- |
-| **自主编排与多模型网关** | 9 个工具包 / 53 项工具按需动态挂载，支持 SSE 流式追踪、预算/轮次护栏与费用台账 | 默认模型 `gemini-helium`（支持 `deepseek-flash` / `gemini-4-neon` / `gemini-4-carbon` / 自定义 OpenAI 接口）；现状 `workspace.duckdb` 严格只读，模型零坐标手写 |
-| **法定规范与生态求解** | GB 50180 日照 / GB 50016 消防间距、三区三线合规、多地块肌理、多规合一村庄规划、Ladybug 微气候与 PySWMM 海绵径流 | 全部纯 CPU 本地计算；缺底图或统计分母一律标 `insufficient_data`，严禁补零 |
-| **三维建模与 DCC 联动** | CityJSON 2.0 统一场景 IR、真 3D 光追、国标 5 层双向 CAD DXF、SketchUp (`.dae/.obj/.rb/.rbz`) 与 Blender (`.glb/.py`) 离线包及本机回环桥接 | 离线包零第三方依赖；实时桥接限 `127.0.0.1:19831–19833` 且强制令牌鉴权与人工审批（见 [DCC 桥接说明](tools/dcc_bridges/README.md)） |
-| **全流程交付与合规** | 统一只读底账、27 节 Verifier-5 零矛盾完整文本 (`.docx`)、8 版式 16:9 设计院汇报 (`.pptx`) + 4×2 预览、CGCS2000 矢量导出、GB 45438-2025 合规标识 | 双轨汇报视频 (`.mp4`) 默认折叠为可选扩展，按需展开；Stage 11 落账、DCC 写入与付费 AI 视频均需人工确认 |
+| **现状分析与合规校核** | 在本机离线算空间句法、15 分钟步行生活圈、**日照时长**、**消防间距与车道**、**三区三线**、微气候和海绵径流，并检索规划规范条文 | 缺地形、缺红线或缺少调研数据时直接提示「数据不足」，绝不靠猜或补零；检索条文附原文出处 |
+| **方案推敲与体块对比** | 根据控规退线和限高自动生成并对比 A/B 三维体块方案，实时核算容积率、建筑密度、绿地率和拆建比 | **不会乱改你的原始现状图**，所有方案都单开草稿；地块与体块全部按真尺寸算出来，不让 AI 瞎画歪掉的坐标 |
+| **衔接常用建模与制图软件** | 一键导出国标分层的 **AutoCAD（`.dxf`）**、**SketchUp（`.dae/.obj/.rb`）**、**Blender（`.glb/.py`）** 和 **CGCS2000 GIS 文件（`.gpkg/.shp`）** | 没装 SketchUp/Blender/CAD 也能离线导出可编辑文件包；装了软件还可按需开启本机实时联动（见[建模联动说明](tools/dcc_bridges/README.md)） |
+| **直接出汇报文本与 PPT** | 汇总当前项目真实计算结果，一键导出 **27 节完整设计文本（`.docx`）** 与 **8 页 16:9 汇报 PPT（`.pptx`）**（支持 4×2 预览） | 报告与 PPT 里的所有面积、指标全由程序自动回填核对，避免“图纸和文字对不上”；漫游视频默认收起，需要时再展开；重要改动与付费操作都会先弹窗请你确认 |
+
+> 想了解背后的工程架构、全部 53 项工具清单与接口边界，请看给开发者和审稿人准备的 [模块功能与边界约束](docs/HARNESS_MODULES.md)。
 
 ## 用自己的数据前，先确认三件事
 
@@ -65,7 +67,7 @@ UltimateDESIGN 是一套面向城市更新与城市设计的桌面工作站与�
 | 使用场景 | 工作台入口 | 准备材料 |
 | --- | --- | --- |
 | 补充周边路网、建筑和行政边界 | 基地建库 → 导入 → 全国地理底图下载中心 | 按地区选择 OSM 数据或导入 ZIP。建筑可使用 GlobalBuildingAtlas、本地城市数据或已定位的正射影像，见[来源与提取步骤](docs/handover/NEW_SITE_TUTORIAL.md) |
-| 自主规划推演、诊断文字或文本润色 | 设置 → 对话与文本推演模型 / 智能体编排总控 | 支持 UrbanDraw 云端账号（默认 `gemini-helium` / `deepseek-flash` / `gemini-4-neon` / `gemini-4-carbon`）、自有 DeepSeek / Gemini API Key 或自定义 OpenAI 兼容接口 |
+| 使用 AI 规划助手、生成诊断文字或润色文本 | 设置 → 对话与文本推演模型 | 登录 UrbanDraw 账号即可一键使用（内置 Gemini / DeepSeek），也可填写自己的 API Key 或兼容接口 |
 | 生成方案图或视频 | 设置 → AI 效果图生图与视频接口 | 云端图像服务可供地段生形与画室使用。地段生形另支持本地 SD WebUI，详见[图像与视频指南](docs/handover/AIGC_STUDIO_GUIDE.md) |
 
 ## 在 Windows 从源码运行
