@@ -54,6 +54,14 @@ Click **方案推演** on the 3D canvas toolbar, press `Ctrl+K`, or open the rig
 - **Offline code & environment checks**: Run space syntax, 15-minute walkability, sunlight hours, fire-lane spacing, land-use compliance, microclimate, and stormwater checks locally on CPU.
 - **Works with CAD, SketchUp, and Blender**: Export layered `.dxf` drawings, `.dae/.obj/.rb` SketchUp bundles, `.glb/.py` Blender scenes, and CGCS2000 GIS files without needing those apps installed—or optionally connect to locally running software ([Bridge Guide](tools/dcc_bridges/README.md)). High-impact writes and optional paid video generation always ask for confirmation first.
 
+| AI Planning Assistant & Domain Tool Catalog | 3D Modeling · AutoCAD / SketchUp / Blender |
+| --- | --- |
+| [![AI planning assistant floating over the 3D Changchun site with domain tool packs and budget controls](docs/handover/images/harness-agent-workstation.png)](docs/handover/images/harness-agent-workstation.png) | [![3D modeling studio loading 801 real buildings from the Changchun example with AutoCAD, SketchUp, and Blender workflows](docs/handover/images/harness-modeling-cad.png)](docs/handover/images/harness-modeling-cad.png) |
+
+![Reporting studio rendering a live 4x2 preview of the 8-slide PowerPoint deck for the Changchun site, with optional video collapsed by default](docs/handover/images/harness-reporting-pptx.png)
+
+*Live screenshots captured from the current build running the bundled Changchun example (`1606×996`, click to view full size). Basemap © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) and © [CARTO](https://carto.com/attributions).*
+
 > For developers and reviewers: see the full engineering specification, 53-tool catalog, and safety boundaries in [Technical Module Specs](docs/HARNESS_MODULES.md).
 
 ## Before starting a new site

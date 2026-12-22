@@ -54,6 +54,14 @@ UltimateDESIGN 是一套面向城市更新与城市设计的三维桌面工作�
 | **衔接常用建模与制图软件** | 一键导出国标分层的 **AutoCAD（`.dxf`）**、**SketchUp（`.dae/.obj/.rb`）**、**Blender（`.glb/.py`）** 和 **CGCS2000 GIS 文件（`.gpkg/.shp`）** | 没装 SketchUp/Blender/CAD 也能离线导出可编辑文件包；装了软件还可按需开启本机实时联动（见[建模联动说明](tools/dcc_bridges/README.md)） |
 | **直接出汇报文本与 PPT** | 汇总当前项目真实计算结果，一键导出 **27 节完整设计文本（`.docx`）** 与 **8 页 16:9 汇报 PPT（`.pptx`）**（支持 4×2 预览） | 报告与 PPT 里的所有面积、指标全由程序自动回填核对，避免“图纸和文字对不上”；漫游视频默认收起，需要时再展开；重要改动与付费操作都会先弹窗请你确认 |
 
+| AI 规划助手 · 按需调用专业规划工具 | 三维建模 · CAD / SketchUp / Blender 联动 |
+| --- | --- |
+| [![三维地图叠加 AI 规划助手面板，展示全部专业工具目录与模型设置](docs/handover/images/harness-agent-workstation.png)](docs/handover/images/harness-agent-workstation.png) | [![三维建模工作台实测加载长春示范工程 801 栋建筑与 173 万平方米指标，并衔接 CAD/SketchUp/Blender](docs/handover/images/harness-modeling-cad.png)](docs/handover/images/harness-modeling-cad.png) |
+
+![完整汇报套件面板实测渲染长春工程 8 页汇报 PPT 4×2 版式预览，下方可选视频默认折叠](docs/handover/images/harness-reporting-pptx.png)
+
+*以上三张实机截图均来自本仓库当前构建加载长春伪满皇宫示范工程的真实界面（点击图片可查看 `1606×996` 原图）。地图底图 © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright)、© [CARTO](https://carto.com/attributions)。*
+
 > 想了解背后的工程架构、全部 53 项工具清单与接口边界，请看给开发者和审稿人准备的 [模块功能与边界约束](docs/HARNESS_MODULES.md)。
 
 ## 用自己的数据前，先确认三件事
