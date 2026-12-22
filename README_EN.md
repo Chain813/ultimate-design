@@ -2,7 +2,9 @@
 
 [简体中文](README.md) · [Documentation](docs/README.md) · [Technical Module Specs](docs/HARNESS_MODULES.md) · [Releases](https://github.com/Chain813/ultimate-design/releases) · [Changes](CHANGELOG.md)
 
-UltimateDESIGN is a 3D desktop workspace with an integrated AI planning assistant for urban renewal and urban design. Import your site boundary, buildings, and roads onto one 3D map, run sunlight, fire-spacing, and regulatory checks offline, compare massing options, and export editable **AutoCAD, SketchUp, and Blender models** along with consistent **Word design reports and PowerPoint presentations**.
+UltimateDESIGN is an open-source **Agent Harness dedicated to urban design, urban renewal, and urban/rural planning**, built as a 3D desktop workstation.
+
+Rather than a text-only chat wrapper, it gives AI models a structured, verifiable workspace of deterministic planning tools—keeping your baseline site strictly read-only while letting you run spatial diagnosis, regulatory code checks, parametric 3D massing, **AutoCAD / SketchUp / Blender model export**, and number-checked **Word design reports** in one place.
 
 ![Changchun street network and buildings with multi-radius space syntax results in the inspector](docs/handover/images/diagnosis-syntax.png)
 
@@ -45,20 +47,27 @@ Site checks use the current project's records. An unverified layer is not a pass
 
 In GIS-guided mode, the design studio renders a fresh reference for the current project, selection and view. If that fails, generation stops. In Nano Banana, `1:1` and download use the saved image without increasing its resolution. After an interruption, check [the session and saved files](docs/handover/AIGC_STUDIO_GUIDE.md) before resubmitting.
 
-## What the AI Planning Assistant Helps You Do
+## An Open-Source Agent Harness for Urban Design & Planning
 
-Click **方案推演** on the 3D canvas toolbar, press `Ctrl+K`, or open the right-side **AI Assistant** (`Ctrl+/`):
+### Core Capabilities
 
-- **Never overwrites your baseline site**: Your existing boundary, buildings, and roads remain read-only. Every AI proposal lives in a separate draft, and building envelopes, setbacks, and floor-area ratios are computed geometrically instead of guessed by the model.
-- **No made-up numbers or mismatched reports**: When terrain, zoning, or survey data is missing, the tool reports insufficient data rather than inventing zeros. Every figure in the 27-section Word report (`.docx`) and 8-slide presentation (`.pptx`) is filled automatically from real local calculations.
-- **Offline code & environment checks**: Run space syntax, 15-minute walkability, sunlight hours, fire-lane spacing, land-use compliance, microclimate, and stormwater checks locally on CPU.
-- **Works with CAD, SketchUp, and Blender**: Export layered `.dxf` drawings, `.dae/.obj/.rb` SketchUp bundles, `.glb/.py` Blender scenes, and CGCS2000 GIS files without needing those apps installed—or optionally connect to locally running software ([Bridge Guide](tools/dcc_bridges/README.md)). High-impact writes and optional paid video generation always ask for confirmation first.
+- **Autonomous Planning Agent Harness**: Give the agent a planning goal on the 3D canvas (e.g., check sunlight & fire spacing, compare massing options, and export a SketchUp model). It dynamically calls domain tools with live step traces, budget guardrails, and human approval before any high-impact write.
+- **Offline Quantitative Analysis & Code Checks**: Run space syntax, 15-minute walkability, winter sunlight hours, fire-lane spacing, land-use compliance, district fabric, village planning, solar microclimate, and stormwater checks locally on CPU—reporting missing data honestly instead of fabricating zeros.
+- **Read-Only Baseline & Parametric Massing**: Your original site boundary, buildings, and roads are never overwritten. Every AI proposal stays in an isolated draft with version rollback, and building footprints, setbacks, heights, and floor-area ratios are computed geometrically rather than guessed by the model.
+- **Process Figure Gallery & Direct Folder Export**: Every spatial, solver, or modeling tool run automatically captures a 300 DPI PNG + editable SVG into the project's **Figure Gallery**, alongside 1-click 3D map canvas snapshots. Select individual figures or click **Select All**, pick any custom local folder, and write numbered figures directly into your presentation assets folder without overwriting existing files—ready to drop into 100+ slide review decks.
+- **CAD / SketchUp / Blender & Verified Reports**: Export layered `.dxf` drawings, `.dae/.obj/.rb` SketchUp bundles, `.glb/.py` Blender scenes, CGCS2000 GIS vectors, and automatically number-checked 27-section `.docx` reports without needing external software installed—or optionally connect to locally running CAD/SU/Blender ([Bridge Guide](tools/dcc_bridges/README.md)).
 
-| AI Planning Assistant & Domain Tool Catalog | 3D Modeling · AutoCAD / SketchUp / Blender |
+### How to Use It (3 Steps)
+
+1. **Open the bundled Changchun example or import your own site**: Launch the desktop app to explore the built-in Changchun site right away, or click **新建库** to import your own GeoJSON/Shapefile boundary and fetch OSM roads & 3D buildings.
+2. **Launch the Harness (`方案推演`, `Ctrl+K`, or `Ctrl+/`)**: Run offline solvers, massing comparisons, and CAD/3D exports at zero API cost—or sign in with an UrbanDraw account / enter your own Gemini, DeepSeek, or OpenAI-compatible API key in Settings (`Ctrl+,`) to let the agent chain multi-step planning workflows automatically.
+3. **Review on the 3D map and export deliverables**: Compare options side by side on the 3D canvas, verify compliance indicators, and export editable CAD/SketchUp/Blender packages, georeferenced GIS layers, and verified Word design reports.
+
+| Agent Harness · Tool Catalog & Budget Guardrails | Statutory Solvers · Live Sunlight & Fire Checks |
 | --- | --- |
-| [![AI planning assistant floating over the 3D Changchun site with domain tool packs and budget controls](docs/handover/images/harness-agent-workstation.png)](docs/handover/images/harness-agent-workstation.png) | [![3D modeling studio loading 801 real buildings from the Changchun example with AutoCAD, SketchUp, and Blender workflows](docs/handover/images/harness-modeling-cad.png)](docs/handover/images/harness-modeling-cad.png) |
+| [![Agent Harness panel over the 3D Changchun site with domain tool packs and budget controls](docs/handover/images/harness-agent-workstation.png)](docs/handover/images/harness-agent-workstation.png) | [![Sunlight hours and fire-spacing solver running on the 3D Changchun site](docs/handover/images/harness-solvers-sunlight.png)](docs/handover/images/harness-solvers-sunlight.png) |
 
-![Reporting studio rendering a live 4x2 preview of the 8-slide PowerPoint deck for the Changchun site, with optional video collapsed by default](docs/handover/images/harness-reporting-pptx.png)
+![3D modeling studio loading 801 real buildings from the Changchun example with AutoCAD, SketchUp, and Blender workflows](docs/handover/images/harness-modeling-cad.png)
 
 *Live screenshots captured from the current build running the bundled Changchun example (`1606×996`, click to view full size). Basemap © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) and © [CARTO](https://carto.com/attributions).*
 

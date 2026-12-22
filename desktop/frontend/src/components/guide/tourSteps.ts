@@ -162,13 +162,13 @@ export const STUDIO_MANUAL_ITEMS: readonly StudioGuideItem[] = [
     id: "delivery",
     step: "06",
     name: "导则与交付",
-    role: "编排分期计划与设计导则，一键导出带坐标的 CAD/GIS 图纸、数字自动核对的 Word 完整文本与汇报 PPT（可选漫游视频）。",
-    outputs: "A3 图册、CAD/GIS 图纸、Word 设计文本与汇报 PPT",
+    role: "编排分期计划与设计导则，一键导出带坐标的 CAD/GIS 图纸与数字自动核对的 Word 完整设计说明书。",
+    outputs: "A3 图册、CAD/GIS 图纸与 Word 完整说明书",
   },
 ];
 
 export const KEYBOARD_SHORTCUTS: ReadonlyArray<{ keys: string; desc: string }> = [
-  { keys: "Ctrl + K", desc: "打开命令面板（快速搜索工作室、日照校核、三维导出或 Word/PPT 生成）" },
+  { keys: "Ctrl + K", desc: "打开命令面板（快速搜索工作室、日照校核、三维导出或 Word 说明书生成）" },
   { keys: "Ctrl + 0 ~ 6", desc: "在项目概览与六个工作室之间切换" },
   { keys: "Ctrl + 7", desc: "打开独立 Nano Banana 画室（静帧与视频）" },
   { keys: "Ctrl + \\", desc: "展开或收起左侧导航栏" },

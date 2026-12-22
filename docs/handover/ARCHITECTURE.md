@@ -17,7 +17,7 @@
 
 ## 如何查看真实接口
 
-运行 `.\start.bat --server-only` 后访问 [OpenAPI 交互页](http://127.0.0.1:8765/docs)或[接口定义](http://127.0.0.1:8765/openapi.json)。桌面外壳使用动态端口，端点和参数以运行实例为准。当前 `create_app()` 共装配 **26 个路由前缀 / 244 条 OpenAPI 路径**，分为基础工作台、项目底座与规划智能体（Harness L0–L5）三组。
+运行 `.\start.bat --server-only` 后访问 [OpenAPI 交互页](http://127.0.0.1:8765/docs)或[接口定义](http://127.0.0.1:8765/openapi.json)。桌面外壳使用动态端口，端点和参数以运行实例为准。当前 `create_app()` 共装配 **27 个路由前缀 / 249 条 OpenAPI 路径**，分为基础工作台、项目底座与规划智能体（Harness L0–L5）三组。
 
 ### 1. 基础工作台与项目底座（15 组路由前缀）
 
@@ -36,7 +36,7 @@
 | `/api/v1/nano-banana` | [nano_banana](../../desktop/backend/routers/nano_banana.py) | 模型目录、会话、图像与视频 |
 | `/api/urban-draw` | [urban_draw](../../desktop/backend/routers/urban_draw.py) | 账号会话、余额、产品与订单（无 `v1` 前缀） |
 
-### 2. 规划智能体工作站 · Urban Planning Harness（11 组路由前缀）
+### 2. 规划智能体工作站 · Urban Planning Harness（12 组路由前缀）
 
 各模块职责、约束与 9 工具包 / 53 工具明细见 [模块功能与边界约束](../HARNESS_MODULES.md)。所有方案草稿隔离存入独立 `harness-proposals.duckdb`，严禁直接篡改现状 `workspace.duckdb`。
 
@@ -52,7 +52,8 @@
 | `/api/v1/harness-core` | [harness_orchestrator](../../desktop/backend/routers/harness_orchestrator.py)、[harness_agent](../../desktop/backend/routers/harness_agent.py) | L4 DAG 编排/模型网关/费用台账 + L5-A 自主规划 Agent（9 工具包 / 53 工具、SSE 流与审批队列） |
 | `/api/v1/harness-planning` | [harness_planning](../../desktop/backend/routers/harness_planning.py) | L4 日照/消防、三区三线、片区肌理、乡村村庄规划与微气候/海绵求解器 |
 | `/api/v1/harness-modeling` | [harness_modeling](../../desktop/backend/routers/harness_modeling.py) | L5-B CityJSON 2.0 场景 IR、真 3D 光追、CAD/SketchUp/Blender 离线包与回环实时桥接（见 [DCC 桥接文档](../../tools/dcc_bridges/README.md)） |
-| `/api/v1/harness-delivery` | [harness_delivery](../../desktop/backend/routers/harness_delivery.py) | L5-C 统一交付底账、27 节零矛盾 `.docx`、8 版式 `.pptx` 与 4×2 预览、可选双轨 `.mp4` 视频 |
+| `/api/v1/harness-delivery` | [harness_delivery](../../desktop/backend/routers/harness_delivery.py) | L5-C 统一交付底账、27 节零矛盾 `.docx` 与可选概要 `.pptx` / 双轨 `.mp4` |
+| `/api/v1/harness-figures` | [harness_figures](../../desktop/backend/routers/harness_figures.py) | 过程分析图库（工具运行自动产出 300 DPI PNG + SVG、三维画布快照、自由勾选/全选直接写入自定义本地文件夹） |
 
 `GET /api/v1/system/health` 用于启动探测。[会话依赖](../../desktop/backend/deps.py)在设置 `UD_SESSION_TOKEN` 后校验受保护的路由。独立服务默认可能没有会话令牌，请保留回环绑定。静态挂载还包括 `/static`、`/output`、`/legacy-assets` 及存在前端构建产物时的 `/assets` 和首页。
 

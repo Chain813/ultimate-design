@@ -2,7 +2,9 @@
 
 [English](README_EN.md) · [文档中心](docs/README.md) · [功能与模块边界](docs/HARNESS_MODULES.md) · [安装与启动](docs/handover/GETTING_STARTED.md) · [版本记录](CHANGELOG.md) · [下载发布包](https://github.com/Chain813/ultimate-design/releases)
 
-UltimateDESIGN 是一套面向城市更新与城市设计的三维桌面工作站，内置 **AI 规划助手**。你可以把基地红线、建筑和道路导入三维地图，在同一界面里完成现状分析、日照与消防校核、体块推敲和效果图生成，并直接导出可继续编辑的 **AutoCAD 图纸、SketchUp / Blender 三维模型**，以及能直接汇报的 **Word 完整设计文本和 PPT 演示文稿**。
+UltimateDESIGN 是一套**专用于城市设计、城市更新与城镇规划的开源 Agent Harness（智能体工作底座）**与三维桌面工作站。
+
+它不是只会空谈建议的 AI 聊天框，而是把三维地图、现状分析、规范校核、体块推敲、**AutoCAD / SketchUp / Blender 建模**与 **Word 完整设计说明书**封装成可供大模型自主调用的专业工具底座——同时锁死原始底图只读，让几何尺寸与指标全部由本地专业引擎算出，不靠 AI 瞎猜坐标和数字。
 
 ![长春示范工程的空间句法视图，地图叠加建筑和路网，右侧显示不同半径的整合度与穿行度](docs/handover/images/diagnosis-syntax.png)
 
@@ -15,7 +17,7 @@ UltimateDESIGN 是一套面向城市更新与城市设计的三维桌面工作�
 | 第一次打开工作台 | 在 [Releases](https://github.com/Chain813/ultimate-design/releases) 选择含 `UltimateDESIGN-Setup-…-x64.exe` 的版本，按[快速上手](docs/handover/GETTING_STARTED.md)查看长春工程。 |
 | 研究自己的基地 | 在顶栏点「新建库」，取消复制示范底图，按[建库教程](docs/handover/NEW_SITE_TUTORIAL.md)导入研究范围和地块。 |
 | 准备课程设计或研究 | 从[选题与实验设计](docs/handover/THESIS_TOPICS.md)选一个可以检验的问题，按[成果整理指南](docs/handover/THESIS_GUIDE.md)记录数据和参数。 |
-| 检查图纸与报告 | 先读[交付检查表](docs/practitioner/DELIVERABLES_STANDARDS.md)与[模块功能与边界](docs/HARNESS_MODULES.md)，核对底图、CGCS2000 矢量、DXF 图层和 Word/PPT 内容。 |
+| 检查图纸与报告 | 先读[交付检查表](docs/practitioner/DELIVERABLES_STANDARDS.md)与[模块功能与边界](docs/HARNESS_MODULES.md)，核对底图、CGCS2000 矢量、DXF 图层和 Word 说明书内容。 |
 | 运行或修改源码 | 按下方命令启动。模块关系见[架构说明](docs/handover/ARCHITECTURE.md)与[模块约束](docs/HARNESS_MODULES.md)，提交流程见[贡献指南](CONTRIBUTING.md)。 |
 
 本分支的[源码版本](src/__version__.py)为 **7.3.9**。发布页可能同时有安装器、热更新 ZIP 和源码包。首次安装请选择 Windows x64 安装器，具体版本以该条发布记录的附件为准。
@@ -43,26 +45,34 @@ UltimateDESIGN 是一套面向城市更新与城市设计的三维桌面工作�
 
 在「地段生形」用白模生图时，程序会按当前工程、选区和视角重新生成底图；失败时不会改用旧图。画室可按 `1:1` 查看原图并下载保存的文件，缩放不改变分辨率。任务中断后先检查[会话和已保存的结果](docs/handover/AIGC_STUDIO_GUIDE.md)，不要直接重发。
 
-## 内置 AI 规划助手能帮你做什么
+## 核心定位：专用于城市设计、城市更新与城镇规划的 Agent Harness
 
-在三维地图上方点「**方案推演**」、按 `Ctrl+K` 搜索操作，或按 `Ctrl+/` 打开右侧「**AI 助手**」，即可把对话和专业规划工具串在一起用：
+### 1. 具备哪些核心功能
 
-| 规划环节 | 能帮你做什么 | 让人放心的地方 |
+| 模块 | 具体能做什么 | 工程底线 |
 | --- | --- | --- |
-| **现状分析与合规校核** | 在本机离线算空间句法、15 分钟步行生活圈、**日照时长**、**消防间距与车道**、**三区三线**、微气候和海绵径流，并检索规划规范条文 | 缺地形、缺红线或缺少调研数据时直接提示「数据不足」，绝不靠猜或补零；检索条文附原文出处 |
-| **方案推敲与体块对比** | 根据控规退线和限高自动生成并对比 A/B 三维体块方案，实时核算容积率、建筑密度、绿地率和拆建比 | **不会乱改你的原始现状图**，所有方案都单开草稿；地块与体块全部按真尺寸算出来，不让 AI 瞎画歪掉的坐标 |
-| **衔接常用建模与制图软件** | 一键导出国标分层的 **AutoCAD（`.dxf`）**、**SketchUp（`.dae/.obj/.rb`）**、**Blender（`.glb/.py`）** 和 **CGCS2000 GIS 文件（`.gpkg/.shp`）** | 没装 SketchUp/Blender/CAD 也能离线导出可编辑文件包；装了软件还可按需开启本机实时联动（见[建模联动说明](tools/dcc_bridges/README.md)） |
-| **直接出汇报文本与 PPT** | 汇总当前项目真实计算结果，一键导出 **27 节完整设计文本（`.docx`）** 与 **8 页 16:9 汇报 PPT（`.pptx`）**（支持 4×2 预览） | 报告与 PPT 里的所有面积、指标全由程序自动回填核对，避免“图纸和文字对不上”；漫游视频默认收起，需要时再展开；重要改动与付费操作都会先弹窗请你确认 |
+| **自主规划 Agent Harness** | 在三维地图上直接给 AI 下达规划任务（如“先查日照消防，再做地块体块比选并导出模型”），AI 按需自主调用空间分析、规范校核、体块生成与建模导出工具，并实时展示每一步依据与费用 | 内置轮次与费用上限；写入正式分期表、修改本机建模软件等重要操作必须先经你确认 |
+| **现状诊断与法定规范校核** | 本机离线运行**空间句法**、**15 分钟生活圈**、**大寒/冬至日照时长**、**消防间距与车道**、**三区三线**、多地块肌理、**村庄规划**、微气候与海绵径流测算，并检索规划规范条文 | 缺地形、缺红线或缺少调研数据时直接提示「数据不足」，绝不靠猜或补零；条文引用附出处 |
+| **方案推敲与原图保护** | 根据控规退线和限高生成 A/B 三维体块方案，同视角无漂移对比容积率、建筑密度、绿地率与拆建比；支持站内轻编辑、人工空间工具箱与方案版本树回退 | **原始现状红线、建筑和道路始终只读锁定**；所有方案单开草稿，地块与体块均按真实尺寸计算 |
+| **专业软件衔接与过程图库交付** | 每次跑完分析/求解/建模工具自动沉淀 300 DPI 高清专题图与矢量图（**PNG / SVG**），支持三维地图一键抓图，并在「**过程图库导出**」中自由勾选、一键全选，直接导出到你自定义的本地汇报文件夹（方便直接拖进百页 PPT）；另支持导出国标分层 **AutoCAD（`.dxf`）**、**SketchUp（`.dae/.obj/.rb`）**、**Blender（`.glb/.py`）**、**CGCS2000 GIS 文件**与 **27 节 Word 设计说明书（`.docx`）** | 没装 SketchUp/Blender/CAD 也能离线导出可编辑包（已装可按需联动，见[联动指南](tools/dcc_bridges/README.md)）；写入自定义文件夹时同名自动编号，绝不覆盖已有素材；概要提纲 PPT 与漫游视频默认收起按需展开 |
 
-| AI 规划助手 · 按需调用专业规划工具 | 三维建模 · CAD / SketchUp / Blender 联动 |
+### 2. 具体怎么使用（三步跑通）
+
+1. **导入基地，或先用内置长春示范工程**：下载安装后直接打开内置的「长春伪满皇宫周边街区」示范工程熟悉界面；做自己的项目时，在顶栏点「新建库」，拖入红线/地块 GeoJSON 或 Shapefile，或在「01 基地建库」一键拉取 OSM 路网、建筑白模与行政边界。
+2. **启动 Agent Harness 开始分析与推敲**：在三维地图上方点「**方案推演**」、按 `Ctrl+K` 搜索操作，或按 `Ctrl+/` 打开右侧「**AI 助手**」。
+   - **纯本地零费用**：直接在「专业求解」「体块推敲」「三维建模」里离线跑日照、消防、三区三线、强排比选和模型导出；
+   - **让 AI 自动串联多步任务**：在「设置」（`Ctrl+,`）中登录 UrbanDraw 账号或填入个人 Gemini / DeepSeek / 兼容 API Key，输入你的规划目标，AI 会自己按步骤调用工具并把方案叠到三维地图上供你对比。
+3. **人工审阅并带走工程成果**：在三维画布切换对比方案与合规红绿灯，打开「成果交付 → 过程图库导出」自由勾选或一键全选过程分析图，直接写入你的本地汇报配图目录（PNG / SVG）；同时可按需导出可继续深化的 **CAD / SketchUp / Blender 模型包**、**CGCS2000 GIS 矢量**和数字全部核对一致的 **Word 说明书**。
+
+| Agent Harness 编排台 · 工具目录与模型控制 | 专业求解 · 日照时长与消防间距实机校核 |
 | --- | --- |
-| [![三维地图叠加 AI 规划助手面板，展示全部专业工具目录与模型设置](docs/handover/images/harness-agent-workstation.png)](docs/handover/images/harness-agent-workstation.png) | [![三维建模工作台实测加载长春示范工程 801 栋建筑与 173 万平方米指标，并衔接 CAD/SketchUp/Blender](docs/handover/images/harness-modeling-cad.png)](docs/handover/images/harness-modeling-cad.png) |
+| [![三维地图叠加规划 Agent Harness 面板，展示专业工具包目录、模型与软预算控制](docs/handover/images/harness-agent-workstation.png)](docs/handover/images/harness-agent-workstation.png) | [![专业求解器实测运行长春示范工程日照与消防校核，实时输出太阳高度角、影长系数与合规判定](docs/handover/images/harness-solvers-sunlight.png)](docs/handover/images/harness-solvers-sunlight.png) |
 
-![完整汇报套件面板实测渲染长春工程 8 页汇报 PPT 4×2 版式预览，下方可选视频默认折叠](docs/handover/images/harness-reporting-pptx.png)
+![三维建模工作台实测加载长春示范工程 801 栋建筑与 173 万平方米指标，无缝衔接 AutoCAD、SketchUp 与 Blender](docs/handover/images/harness-modeling-cad.png)
 
 *以上三张实机截图均来自本仓库当前构建加载长春伪满皇宫示范工程的真实界面（点击图片可查看 `1606×996` 原图）。地图底图 © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright)、© [CARTO](https://carto.com/attributions)。*
 
-> 想了解背后的工程架构、全部 53 项工具清单与接口边界，请看给开发者和审稿人准备的 [模块功能与边界约束](docs/HARNESS_MODULES.md)。
+> 开发者与审稿人如需查看完整模块边界、53 项工具清单与接口规范，请见 [模块功能与边界约束](docs/HARNESS_MODULES.md)。
 
 ## 用自己的数据前，先确认三件事
 

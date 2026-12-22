@@ -47,7 +47,7 @@
 | **M6 · L4+L5-A 自主智能体与多模型编排** | `/api/v1/harness-core` | 核心页签 `编排总控`、右侧 `Copilot` 智能体模式 | 统一多轮自主规划 Agent（9 工具包 / 53 工具按需动态挂载）、DAG 流水线与断点续跑、实时 SSE 流与费用追踪台账 | 默认模型 `gemini-helium`（支持 `deepseek-flash`、`gemini-4-neon`、`gemini-4-carbon` 及自定义 OpenAI 兼容接口；**L5 智能体默认不提供 Ollama**）；硬预算与轮次护栏（默认 ≤12 轮 / ¥0.30 上限）、死循环熔断与上下文自动压缩 |
 | **M7 · L5-B 三维场景 IR 与 CAD / SU / Blender 联动** | `/api/v1/harness-modeling` + `tools/dcc_bridges/` | 核心页签 `三维建模` | CityJSON 2.0 统一三维场景 IR、语义参数编辑、Trimesh 真 3D 光线追踪（日照/SVF/视廊）；国标 5 层双向 CAD DXF 读写校核；SketchUp（`.dae+.obj+.rb/.rbz`）与 Blender（`.glb+.py`）零依赖离线包；可选本机回环实时桥接（`127.0.0.1:19831–19833`） | 离线包无需安装第三方建模软件即可生成；实时桥接严禁非回环地址、强制 `UD_BRIDGE_TOKEN` 鉴权、禁止 `eval/exec` 动态执行，写操作强审批 |
 | **M8 · SP5 多方协商、教学模板与只读 MCP** | `/api/v1/harness-s5` + `scripts/harness_mcp_readonly.py` | `协商与教学` | 利益相关者诉求绑定 `stable_uid` 与方案动作的双向追溯矩阵；教师课程任务书 JSON/YAML 策略约束与 `ai/ai_edited/human` 署名审计链；本机 stdio/HTTP 只读 MCP 窄接口 | 课程模板在运行期硬拦截禁用的技能与 AI 模式；只读 MCP 严禁任何写库、改图、删除或桌面操控 |
-| **M9 · SP4+L5-C 全流程成果交付与汇报套件** | `/api/v1/harness-s6`、`/api/v1/harness-delivery` | `成果交付`（`专题图与矢量交付` + `完整汇报套件 (文本/PPT)`） | Stage 11 分期台账乐观锁三方确认同步；专题展板 PNG/SVG/PDF；同机位白模/效果图校验；CGCS2000 GPKG/GeoJSON/SHP/DXF 导出；统一只读交付底账；**27 节 Verifier-5 零矛盾完整文本 `.docx`**；**8 版式 16:9 设计院汇报 `.pptx`** 与 4×2 预览图；**可选扩展（默认折叠）**：双轨漫游视频 `.mp4` | 默认聚焦完整文本与汇报 PPT，视频模块默认折叠按需展开；相机参数不一致时强制降级并排展示并提示；付费 AI 视频须先测算费用并显式勾选 `confirm_paid_media` + 外发确认 |
+| **M9 · SP4+L5-C 全流程成果交付与过程图库** | `/api/v1/harness-s6`、`/api/v1/harness-delivery`、`/api/v1/harness-figures` | `成果交付`（`专题图与矢量` + `完整文本 (.docx)` + `过程图库导出`） | Stage 11 分期台账乐观锁三方确认同步；专题展板 PNG/SVG/PDF；同机位白模/效果图校验；CGCS2000 GPKG/GeoJSON/SHP/DXF 导出；**过程图库**（各工具自动产出 300 DPI PNG + SVG + 三维画布快照，自由勾选/一键全选直出自定义本地目录）；**27 节 Verifier-5 零矛盾完整文本 `.docx`**；**可选扩展（默认折叠）**：8 页方案概要提纲 `.pptx` 与双轨漫游视频 `.mp4` | 默认聚焦过程分析图直出、CGCS2000 矢量与完整设计文本（`.docx`）；直出本地文件夹严禁相对路径/系统目录且遇同名自动编号绝不覆盖已有文件；概要 PPT 与视频模块均默认折叠按需展开；付费 AI 视频须先测算费用并显式勾选 `confirm_paid_media` + 外发确认 |
 
 ---
 
@@ -63,6 +63,6 @@
 | `pack_strategy_collab` | 策略沙盘与多方协同治理 | 4 | 按需 `load_tool_pack` | `read_only` (4) |
 | `pack_visual_delivery` | 图面表达与法定交付同步 | 6 | 按需 `load_tool_pack` | `read_only` (3), `proposal_write` (2), `external_write` (1: `stage11_phasing_sync`) |
 | `pack_modeling_dcc` | 三维场景 IR 与 CAD/SU/Blender 联动 | 10 | 按需 `load_tool_pack` | `read_only` (5), `proposal_write` (4), `external_write` (1: `sync_live_dcc_scene`) |
-| `pack_reporting_media` | 完整文本、设计院 PPT 与可选视频 | 6 | 按需 `load_tool_pack` | `read_only` (2), `proposal_write` (3), `paid_media` (1: `generate_ai_cinematic_video`) |
+| `pack_reporting_media` | 完整文本与可选概要提纲/视频 | 6 | 按需 `load_tool_pack` | `read_only` (2), `proposal_write` (3), `paid_media` (1: `generate_ai_cinematic_video`) |
 
 > **说明**：当外部测试或轻量集成需要仅挂载核心规划工具（不含 L5-B/L5-C 扩展包）时，可通过 `build_default_registry(include_extensions=False)` 获取前 7 个核心包（37 项工具）；生产环境默认启用全量 9 包 / 53 项工具。

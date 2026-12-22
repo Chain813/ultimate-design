@@ -234,7 +234,7 @@ export function GuideHubSheet() {
                     无需联网即可运行核心空间计算
                   </div>
                   <p className="mt-1 text-[12.5px] leading-[1.6] text-[var(--label-secondary)]">
-                    三维底图、路网句法、地块评分、体块测算、日照/消防/三区三线校核、CAD/SketchUp/Blender 模型导出，以及本地版 Word 设计文本与汇报 PPT 全部无需联网即可完成；需要 AI 规划助手、文字润色或高清效果图时，在「设置」中登录 UrbanDraw 账号或填写个人 API Key 即可开启。
+                    三维底图、路网句法、地块评分、体块测算、日照/消防/三区三线校核、CAD/SketchUp/Blender 模型导出，以及本地版 Word 完整设计说明书全部无需联网即可完成；需要 AI 规划助手、文字润色或高清效果图时，在「设置」中登录 UrbanDraw 账号或填写个人 API Key 即可开启。
                   </p>
                 </div>
               </div>

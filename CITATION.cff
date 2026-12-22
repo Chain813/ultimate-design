@@ -1,10 +1,10 @@
 cff-version: 1.2.0
-title: "UltimateDESIGN: 3D Urban Design Workstation with AI Planning Assistant"
+title: "UltimateDESIGN: An Open-Source Agent Harness for Urban Design, Urban Renewal, and Urban Planning"
 message: >-
-  If you use UltimateDESIGN, its AI planning tools, statutory compliance checks,
-  or evaluation benchmarks in academic research, coursework, or urban design
-  studies, please cite this software and credit underlying geographic datasets
-  separately.
+  If you use UltimateDESIGN, its Urban Planning Agent Harness, statutory
+  compliance solvers, or evaluation benchmarks in academic research, coursework,
+  or urban design studies, please cite this software and credit underlying
+  geographic datasets separately.
 type: software
 authors:
   - name: "Chain813"
@@ -12,14 +12,14 @@ authors:
 repository-code: "https://github.com/Chain813/ultimate-design"
 url: "https://github.com/Chain813/ultimate-design"
 abstract: >-
-  UltimateDESIGN is a desktop 3D urban renewal and urban design workstation with
-  an integrated AI planning assistant. While keeping existing site boundaries,
-  buildings, and roads strictly read-only, it combines deterministic spatial
-  analysis (space syntax, 15-minute walkability, sunlight hours, fire spacing,
-  land-use compliance, microclimate, and stormwater runoff) with parametric
-  massing, editable AutoCAD/SketchUp/Blender model export, georeferenced
-  CGCS2000 GIS export, and automatically number-checked Word reports and
-  PowerPoint presentations.
+  UltimateDESIGN is an open-source Agent Harness and 3D desktop workstation
+  dedicated to urban design, urban renewal, and urban/rural planning. While
+  keeping existing site boundaries, buildings, and roads strictly read-only,
+  it pairs LLM orchestration with deterministic spatial analysis (space syntax,
+  15-minute walkability, sunlight hours, fire spacing, land-use compliance,
+  microclimate, and stormwater runoff), parametric 3D massing, editable
+  AutoCAD/SketchUp/Blender model export, georeferenced CGCS2000 GIS export,
+  and automatically number-checked Word design reports.
 keywords:
   - urban-planning
   - urban-design
