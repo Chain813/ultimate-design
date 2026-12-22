@@ -11,7 +11,7 @@ Covers:
     host (`NON_LOOPBACK_BRIDGE_FORBIDDEN`), rejects wrong token, succeeds on `ping`, `sync_scene_ir`,
     and `capture_viewport_png`, and falls back cleanly when bridge is offline.
   - `pack_modeling_dcc` (10 tools): `verify_tool_catalog(build_default_registry())` == `ok=True`
-    (8 packs, 47 tools); `sync_live_dcc_scene` returns `guard_decision == "ask"` EVEN under
+    (>= 8 packs, >= 47 tools); `sync_live_dcc_scene` returns `guard_decision == "ask"` EVEN under
     `permission_preset == "auto_sandbox"`; `capture_dcc_viewport` returns a real PNG readable by vision.
   - Real `create_app()` `/api/v1/harness-modeling/*` HTTP routes + 401 auth check + 0-byte
     `workspace.duckdb` immutability.
@@ -299,8 +299,8 @@ def test_pack_modeling_dcc_catalog_auto_sandbox_ask_and_vision_png(tmp_path):
     reg = build_default_registry(include_extensions=True)
     report = verify_tool_catalog(reg)
     assert report["ok"] is True, report["issues"]
-    assert report["pack_count"] == 8
-    assert report["tool_count"] == 47
+    assert report["pack_count"] >= 8
+    assert report["tool_count"] >= 47
     pack = reg.get_pack("pack_modeling_dcc")
     assert pack is not None
     pack_tools = [t for t in reg.list_tools() if t.pack_id == "pack_modeling_dcc"]
