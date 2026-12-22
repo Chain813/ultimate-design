@@ -14,7 +14,7 @@ from desktop.backend.harness_core.tool_registry import (
 PACK_META = ToolPack(
     pack_id="pack_meta",
     title="元工具与动态挂载",
-    description="始终挂载的元工具包：支持按需动态加载专业规划工具包与关键词检索全量 37+ 工具目录。",
+    description="始终挂载的元工具包：支持按需动态加载其余 8 个专业规划工具包与关键词检索全量 53 项工具目录。",
     default_loaded_for_modes=("general", "urban_renewal", "parcel_massing", "rural_village"),
 )
 
@@ -109,9 +109,9 @@ def register(registry: ToolRegistry) -> None:
             pack_id=PACK_META.pack_id,
             title="加载专业工具包",
             description=(
-                "动态加载指定专业规划工具包到当前会话（如 pack_perception、pack_diagnosis、"
-                "pack_editing_massing、pack_statutory、pack_strategy_collab、pack_visual_delivery），"
-                "下一轮推理即可直接调用新挂载工具。"
+                "动态加载指定专业规划工具包到当前会话（可选：pack_perception、pack_diagnosis、"
+                "pack_editing_massing、pack_statutory、pack_strategy_collab、pack_visual_delivery、"
+                "pack_modeling_dcc、pack_reporting_media），下一轮推理即可直接调用新挂载工具。"
             ),
             input_schema={
                 "type": "object",
@@ -136,7 +136,7 @@ def register(registry: ToolRegistry) -> None:
             name="search_tools",
             pack_id=PACK_META.pack_id,
             title="检索专业工具目录",
-            description="按中英文关键词检索全量 37+ 城乡规划专业工具的名称、所属工具包与风险级别。",
+            description="按中英文关键词检索全量 9 个工具包 / 53 项城乡规划专业工具的名称、所属工具包与风险级别。",
             input_schema={
                 "type": "object",
                 "properties": {

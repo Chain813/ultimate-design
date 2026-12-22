@@ -1,8 +1,8 @@
 # UltimateDESIGN
 
-[English](README_EN.md) · [文档中心](docs/README.md) · [安装与启动](docs/handover/GETTING_STARTED.md) · [版本记录](CHANGELOG.md) · [下载发布包](https://github.com/Chain813/ultimate-design/releases)
+[English](README_EN.md) · [文档中心](docs/README.md) · [模块功能与边界](docs/HARNESS_MODULES.md) · [安装与启动](docs/handover/GETTING_STARTED.md) · [版本记录](CHANGELOG.md) · [下载发布包](https://github.com/Chain813/ultimate-design/releases)
 
-UltimateDESIGN 是一套面向城市更新与城市设计的桌面工作站。你可以把研究范围、建筑和道路叠在一张三维地图上，比较不同地块的更新条件，再把选中的地块带到方案讨论、用地测算、效果图和成果编排中。
+UltimateDESIGN 是一套面向城市更新与城市设计的桌面工作站与自主规划智能体平台（Urban Planning Harness）。你可以在三维地图上组织研究范围、建筑与路网，结合 9 个专业工具包（53 项确定性规划、建模与交付工具）完成现状定量诊断、法定规范求解、参数化体块推敲、CAD / SketchUp / Blender 三维建模联动，以及零矛盾完整文本（`.docx`）、设计院汇报 PPT（`.pptx`）与国标矢量交付。
 
 ![长春示范工程的空间句法视图，地图叠加建筑和路网，右侧显示不同半径的整合度与穿行度](docs/handover/images/diagnosis-syntax.png)
 
@@ -15,10 +15,10 @@ UltimateDESIGN 是一套面向城市更新与城市设计的桌面工作站。�
 | 第一次打开工作台 | 在 [Releases](https://github.com/Chain813/ultimate-design/releases) 选择含 `UltimateDESIGN-Setup-…-x64.exe` 的版本，按[快速上手](docs/handover/GETTING_STARTED.md)查看长春工程。 |
 | 研究自己的基地 | 在顶栏点「新建库」，取消复制示范底图，按[建库教程](docs/handover/NEW_SITE_TUTORIAL.md)导入研究范围和地块。 |
 | 准备课程设计或研究 | 从[选题与实验设计](docs/handover/THESIS_TOPICS.md)选一个可以检验的问题，按[成果整理指南](docs/handover/THESIS_GUIDE.md)记录数据和参数。 |
-| 检查图纸与报告 | 先读[交付检查表](docs/practitioner/DELIVERABLES_STANDARDS.md)，核对底图、DXF 图层和 Word 内容。 |
-| 运行或修改源码 | 按下方命令启动。模块关系见[架构说明](docs/handover/ARCHITECTURE.md)，提交流程见[贡献指南](CONTRIBUTING.md)。 |
+| 检查图纸与报告 | 先读[交付检查表](docs/practitioner/DELIVERABLES_STANDARDS.md)与[模块功能与边界](docs/HARNESS_MODULES.md)，核对底图、CGCS2000 矢量、DXF 图层和 Word/PPT 内容。 |
+| 运行或修改源码 | 按下方命令启动。模块关系见[架构说明](docs/handover/ARCHITECTURE.md)与[模块约束](docs/HARNESS_MODULES.md)，提交流程见[贡献指南](CONTRIBUTING.md)。 |
 
-本分支的[源码版本](src/__version__.py)为 **7.3.0**。发布页可能同时有安装器、热更新 ZIP 和源码包。首次安装请选择 Windows x64 安装器，具体版本以该条发布记录的附件为准。
+本分支的[源码版本](src/__version__.py)为 **7.3.9**。发布页可能同时有安装器、热更新 ZIP 和源码包。首次安装请选择 Windows x64 安装器，具体版本以该条发布记录的附件为准。
 
 ## 用长春工程走一遍设计流程
 
@@ -43,6 +43,17 @@ UltimateDESIGN 是一套面向城市更新与城市设计的桌面工作站。�
 
 在「地段生形」用白模生图时，程序会按当前工程、选区和视角重新生成底图；失败时不会改用旧图。画室可按 `1:1` 查看原图并下载保存的文件，缩放不改变分辨率。任务中断后先检查[会话和已保存的结果](docs/handover/AIGC_STUDIO_GUIDE.md)，不要直接重发。
 
+## 规划智能体工作站（Urban Planning Harness）
+
+在三维画布悬浮栏点击「**方案推演**」、按 `Ctrl+K` 或在右侧「**AI 助手**」（`Ctrl+/`）切换至智能体模式，即可使用全链路规划 Harness（详细职责、权限分级与禁区见 [模块功能与边界约束](docs/HARNESS_MODULES.md)）：
+
+| 能力域 | 核心模块 | 关键约束 |
+| --- | --- | --- |
+| **自主编排与多模型网关** | 9 个工具包 / 53 项工具按需动态挂载，支持 SSE 流式追踪、预算/轮次护栏与费用台账 | 默认模型 `gemini-helium`（支持 `deepseek-flash` / `gemini-4-neon` / `gemini-4-carbon` / 自定义 OpenAI 接口）；现状 `workspace.duckdb` 严格只读，模型零坐标手写 |
+| **法定规范与生态求解** | GB 50180 日照 / GB 50016 消防间距、三区三线合规、多地块肌理、多规合一村庄规划、Ladybug 微气候与 PySWMM 海绵径流 | 全部纯 CPU 本地计算；缺底图或统计分母一律标 `insufficient_data`，严禁补零 |
+| **三维建模与 DCC 联动** | CityJSON 2.0 统一场景 IR、真 3D 光追、国标 5 层双向 CAD DXF、SketchUp (`.dae/.obj/.rb/.rbz`) 与 Blender (`.glb/.py`) 离线包及本机回环桥接 | 离线包零第三方依赖；实时桥接限 `127.0.0.1:19831–19833` 且强制令牌鉴权与人工审批（见 [DCC 桥接说明](tools/dcc_bridges/README.md)） |
+| **全流程交付与合规** | 统一只读底账、27 节 Verifier-5 零矛盾完整文本 (`.docx`)、8 版式 16:9 设计院汇报 (`.pptx`) + 4×2 预览、CGCS2000 矢量导出、GB 45438-2025 合规标识 | 双轨汇报视频 (`.mp4`) 默认折叠为可选扩展，按需展开；Stage 11 落账、DCC 写入与付费 AI 视频均需人工确认 |
+
 ## 用自己的数据前，先确认三件事
 
 - **数据范围**　仓库包含长春案例的 [GIS 文件](data/gis/)、[观测表](data/csv/)和[项目缓存](data/projects/changchun_default/)。16 个城市预设包含长春，其他预设提供项目名称和定位范围。其他城市的详细底图需要导入或下载。
@@ -54,7 +65,7 @@ UltimateDESIGN 是一套面向城市更新与城市设计的桌面工作站。�
 | 使用场景 | 工作台入口 | 准备材料 |
 | --- | --- | --- |
 | 补充周边路网、建筑和行政边界 | 基地建库 → 导入 → 全国地理底图下载中心 | 按地区选择 OSM 数据或导入 ZIP。建筑可使用 GlobalBuildingAtlas、本地城市数据或已定位的正射影像，见[来源与提取步骤](docs/handover/NEW_SITE_TUTORIAL.md) |
-| 生成诊断文字或协商草稿 | 设置 → 对话与文本推演模型 | 可用 UrbanDraw 账号、自有 DeepSeek、通义千问、OpenAI 兼容接口或[本地 Ollama](docs/handover/OLLAMA_GUIDE.md) |
+| 自主规划推演、诊断文字或文本润色 | 设置 → 对话与文本推演模型 / 智能体编排总控 | 支持 UrbanDraw 云端账号（默认 `gemini-helium` / `deepseek-flash` / `gemini-4-neon` / `gemini-4-carbon`）、自有 DeepSeek / Gemini API Key 或自定义 OpenAI 兼容接口 |
 | 生成方案图或视频 | 设置 → AI 效果图生图与视频接口 | 云端图像服务可供地段生形与画室使用。地段生形另支持本地 SD WebUI，详见[图像与视频指南](docs/handover/AIGC_STUDIO_GUIDE.md) |
 
 ## 在 Windows 从源码运行

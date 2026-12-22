@@ -1,6 +1,6 @@
 # UltimateDESIGN 文档中心
 
-[项目首页](../README.md) · [English](../README_EN.md) · [版本记录](../CHANGELOG.md) · [功能边界](ROADMAP_AND_STATUS.md)
+[项目首页](../README.md) · [English](../README_EN.md) · [模块功能与边界](HARNESS_MODULES.md) · [版本记录](../CHANGELOG.md) · [功能边界](ROADMAP_AND_STATUS.md)
 
 第一次使用，先[打开长春工程](handover/GETTING_STARTED.md)，在「空间诊断」找到当前路网段数，再[新建自己的工程](handover/NEW_SITE_TUTORIAL.md)。已有项目遇到问题，可直接查[故障排除](handover/FAQ.md)。
 
@@ -8,9 +8,10 @@
 
 | 现在要做什么 | 阅读顺序 |
 | --- | --- |
+| 了解各模块能力、权限边界与 53 项智能体工具 | [模块功能与边界约束](HARNESS_MODULES.md) → [本地 DCC 桥接](../tools/dcc_bridges/README.md) → [功能边界](ROADMAP_AND_STATUS.md) |
 | 找入口、快捷键或阶段编号 | [工作室手册](handover/USER_GUIDE.md) → [工作流与阶段表](WORKFLOW.md) → [术语表](GLOSSARY.md) |
 | 导入 GIS、下载底图或提取建筑 | [建库教程](handover/NEW_SITE_TUTORIAL.md) → [字段与坐标检查](practitioner/DATA_PREPARATION_WORKFLOW.md) → [数据来源与存储](handover/DATA_SOURCES.md) |
-| 接入文本模型、生成图像或视频 | [本地 Ollama](handover/OLLAMA_GUIDE.md) · [地段生形与 Nano Banana](handover/AIGC_STUDIO_GUIDE.md) · [账号和隐私](../SECURITY.md) |
+| 接入文本模型、生成图像或视频 | [地段生形与 Nano Banana](handover/AIGC_STUDIO_GUIDE.md) · [账号和隐私](../SECURITY.md) · [旧版 Ollama 参考](handover/OLLAMA_GUIDE.md) |
 | 组织研究和课程作业 | [可复核的选题](handover/THESIS_TOPICS.md) → [课程与毕设成果](handover/THESIS_GUIDE.md) → [引用与检索](handover/REFERENCES.md) |
 | 组织方案评审和交付 | [项目协作与复核](practitioner/PRACTITIONER_GUIDE.md) → [A3、DXF 和 Word 验收](practitioner/DELIVERABLES_STANDARDS.md) |
 | 找到实现或扩展接口 | [架构与接口](handover/ARCHITECTURE.md) → [数据流图](workflow_diagrams.md) → [贡献指南](../CONTRIBUTING.md) |

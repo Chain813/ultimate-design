@@ -1,8 +1,8 @@
 # UltimateDESIGN
 
-[简体中文](README.md) · [Documentation](docs/README.md) · [Releases](https://github.com/Chain813/ultimate-design/releases) · [Changes](CHANGELOG.md)
+[简体中文](README.md) · [Documentation](docs/README.md) · [Module Specs & Boundaries](docs/HARNESS_MODULES.md) · [Releases](https://github.com/Chain813/ultimate-design/releases) · [Changes](CHANGELOG.md)
 
-UltimateDESIGN is a desktop workspace for urban renewal and urban design. Bring site boundaries, buildings and streets onto a 3D map, compare potential interventions, then carry a selected plot into land-use studies, visual design and reporting.
+UltimateDESIGN is a desktop workspace and autonomous urban planning harness for urban renewal and urban design. Combine 3D site boundaries, buildings, and street networks with 9 domain tool packs (53 deterministic planning, 3D/CAD/SketchUp/Blender modeling, statutory verification, and reporting tools) to run quantitative diagnosis, parametric massing, code compliance, and traceable DOCX/PPTX/CGCS2000 deliverables.
 
 ![Changchun street network and buildings with multi-radius space syntax results in the inspector](docs/handover/images/diagnosis-syntax.png)
 
@@ -10,7 +10,7 @@ UltimateDESIGN is a desktop workspace for urban renewal and urban design. Bring 
 
 ## Get started
 
-**Windows x64** · Choose a [release](https://github.com/Chain813/ultimate-design/releases) that includes an `UltimateDESIGN-Setup-…-x64.exe` installer. A hot-update ZIP requires a compatible desktop installation. The [source version](src/__version__.py) is **7.3.0**. Check the attached files for the version actually distributed.
+**Windows x64** · Choose a [release](https://github.com/Chain813/ultimate-design/releases) that includes an `UltimateDESIGN-Setup-…-x64.exe` installer. A hot-update ZIP requires a compatible desktop installation. The [source version](src/__version__.py) is **7.3.9**. Check the attached files for the version actually distributed.
 
 **From source** · Use Python 3.13, Node.js 24, pnpm 11 and npm. Run these commands in PowerShell. The setup script handles the Python environment and builds the web interface when missing. Install Electron separately.
 
@@ -45,6 +45,15 @@ Site checks use the current project's records. An unverified layer is not a pass
 
 In GIS-guided mode, the design studio renders a fresh reference for the current project, selection and view. If that fails, generation stops. In Nano Banana, `1:1` and download use the saved image without increasing its resolution. After an interruption, check [the session and saved files](docs/handover/AIGC_STUDIO_GUIDE.md) before resubmitting.
 
+## Urban Planning Harness (L0–L5)
+
+Open **方案推演** from the 3D canvas toolbar, press `Ctrl+K`, or switch the right-side Copilot (`Ctrl+/`) to Agent mode. See [Module Specs & Boundaries](docs/HARNESS_MODULES.md) and [Local DCC Bridges](tools/dcc_bridges/README.md) for full contracts:
+
+- **Autonomous Agent & Orchestrator**: 9 on-demand tool packs / 53 deterministic tools, default `gemini-helium` (plus `deepseek-flash`, `gemini-4-neon`, `gemini-4-carbon`, and custom OpenAI-compatible endpoints), turn/budget/doom-loop guardrails, read-only `workspace.duckdb`, and zero coordinate handwriting.
+- **Statutory & Ecological Solvers**: CPU-local GB 50180 sunlight, GB 50016 fire spacing, Three-Lines compliance, district fabric, village planning, Ladybug solar microclimate, and PySWMM sponge-city runoff (missing data strictly returns `insufficient_data`, never zero-filled).
+- **3D Scene IR & CAD / SketchUp / Blender**: CityJSON 2.0 Scene IR, Trimesh 3D raytracing, bidirectional GB/T DXF, offline zero-dependency SketchUp (`.dae/.obj/.rb/.rbz`) and Blender (`.glb/.py`) bundles, plus optional token-authenticated loopback bridges (`127.0.0.1:19831–19833`).
+- **Delivery & Compliance Suite**: Unified read-only dossier, 27-section Verifier-5 zero-contradiction `.docx` report, 8-slide 16:9 `.pptx` presentation with 4×2 visual preview, CGCS2000 GPKG/GeoJSON/SHP/DXF export, GB 45438-2025 metadata labeling, and an optional collapsed-by-default `.mp4` flythrough studio. High-risk writes (`stage11_phasing_sync`, `sync_live_dcc_scene`) and paid AI video always require explicit human approval.
+
 ## Before starting a new site
 
 - The repository includes a [Changchun dataset](data/projects/changchun_default/). The 16 location presets include Changchun. The other presets supply names and extents. Leave the sample-copy option unchecked and import your own layers or download suitable data.
@@ -55,7 +64,7 @@ In GIS-guided mode, the design studio renders a fresh reference for the current 
 
 The site download panel offers regional OSM data, administrative boundaries and three building workflows. Select GlobalBuildingAtlas, a local city dataset or georeferenced imagery according to coverage and data quality. Check estimated heights against observations.
 
-Open settings with `Ctrl+,`. Text services include UrbanDraw, DeepSeek, DashScope, OpenAI-compatible endpoints and [local Ollama](docs/handover/OLLAMA_GUIDE.md). Configure image generation separately. The visualization studio can also use a local Stable Diffusion WebUI. Check the actual engine after a job finishes, since a preview may appear before the final result.
+Open settings with `Ctrl+,`. Autonomous agent and text services support UrbanDraw (`gemini-helium` default, `deepseek-flash`, `gemini-4-neon`, `gemini-4-carbon`), BYOK API keys, or custom OpenAI-compatible endpoints. Configure image generation separately; the visualization studio can also use a local Stable Diffusion WebUI. Check the actual engine after a job finishes, since a preview may appear before the final result.
 
 ## Documentation and license
 

@@ -1,6 +1,6 @@
 # 工作台架构与接口定位
 
-[文档中心](../README.md) · [数据流图](../workflow_diagrams.md) · [维护手册](MAINTAINER_HANDOVER.md)
+[文档中心](../README.md) · [模块功能与边界约束](../HARNESS_MODULES.md) · [数据流图](../workflow_diagrams.md) · [维护手册](MAINTAINER_HANDOVER.md)
 
 ## 从入口追到结果
 
@@ -17,12 +17,15 @@
 
 ## 如何查看真实接口
 
-运行 `.\start.bat --server-only` 后访问 [OpenAPI 交互页](http://127.0.0.1:8765/docs)或[接口定义](http://127.0.0.1:8765/openapi.json)。桌面外壳使用动态端口。端点和参数以运行实例为准。下表按后端装配的 11 个路由模块列出相对入口。
+运行 `.\start.bat --server-only` 后访问 [OpenAPI 交互页](http://127.0.0.1:8765/docs)或[接口定义](http://127.0.0.1:8765/openapi.json)。桌面外壳使用动态端口，端点和参数以运行实例为准。当前 `create_app()` 共装配 **26 个路由前缀 / 244 条 OpenAPI 路径**，分为基础工作台、项目底座与规划智能体（Harness L0–L5）三组。
+
+### 1. 基础工作台与项目底座（15 组路由前缀）
 
 | 前缀 | 模块 | 典型操作 |
 | --- | --- | --- |
 | `/api/v1/system` | [system](../../desktop/backend/routers/system.py) | 健康检查、引擎、设置、项目、阶段、后台作业 |
 | `/api/v1/assets` | [site_assets](../../desktop/backend/routers/site_assets.py) | 预设、导入、质检、文本和街景 |
+| `/api/v1/project-layers`、`/project-materials`、`/project-overlays`、`/regional-clip` | [project_layers](../../desktop/backend/routers/project_layers.py) 等 4 个路由 | 项目图层只读查询、资料入库检索、叠加层管理、区域裁切 |
 | `/api/v1/gis-catalog` | [gis_catalog](../../desktop/backend/routers/gis_catalog.py) | 底图目录、下载、OSM 周边数据挂载 |
 | `/api/v1/building-extract` | [building_extract](../../desktop/backend/routers/building_extract.py) | GBA、本地城市数据和影像提取 |
 | `/api/v1/diagnosis` | [diagnosis](../../desktop/backend/routers/diagnosis.py) | MVT、二进制图层、地块、句法、评分与大屏数据 |
@@ -31,7 +34,25 @@
 | `/api/v1/delivery` | [delivery_skills](../../desktop/backend/routers/delivery_skills.py) | 09 专项、11–13 分期与交付、16 规范听证 |
 | `/api/v1/copilot` | [copilot](../../desktop/backend/routers/copilot.py) | 助手对话与历史 |
 | `/api/v1/nano-banana` | [nano_banana](../../desktop/backend/routers/nano_banana.py) | 模型目录、会话、图像与视频 |
-| `/api/urban-draw` | [urban_draw](../../desktop/backend/routers/urban_draw.py) | 账号会话、余额、产品与订单。此处没有 `v1` |
+| `/api/urban-draw` | [urban_draw](../../desktop/backend/routers/urban_draw.py) | 账号会话、余额、产品与订单（无 `v1` 前缀） |
+
+### 2. 规划智能体工作站 · Urban Planning Harness（11 组路由前缀）
+
+各模块职责、约束与 9 工具包 / 53 工具明细见 [模块功能与边界约束](../HARNESS_MODULES.md)。所有方案草稿隔离存入独立 `harness-proposals.duckdb`，严禁直接篡改现状 `workspace.duckdb`。
+
+| 前缀 | 后端模块 | 对应阶段 / 职责 |
+| --- | --- | --- |
+| `/api/v1/harness-r0` | [harness_r0](../../desktop/backend/routers/harness_r0.py) | R0 拆改留/街段微更新（冻结内核 `harness_r0/kernel.py`） |
+| `/api/v1/harness-r1` | [harness_r1](../../desktop/backend/routers/harness_r1.py) | R1 15 分钟生活圈推演（冻结内核 `harness_r1/runner.py`） |
+| `/api/v1/harness-sp1` | [harness_sp1](../../desktop/backend/routers/harness_sp1.py) | SP1 进场草案、站内轻编辑、`spatial_ops` 与版本树 |
+| `/api/v1/harness-sp2` | [harness_sp2](../../desktop/backend/routers/harness_sp2.py) | SP2 S2 定量诊断、YAML+RAG 规范校核与证据补调研闭环 |
+| `/api/v1/harness-s4` | [harness_s4](../../desktop/backend/routers/harness_s4.py) | SP3 S4 参数化 3D 体块推敲与控规指标校验 |
+| `/api/v1/harness-s6` | [harness_s6](../../desktop/backend/routers/harness_s6.py) | SP4 Stage 11 对账、专题展板、Verifier-5、CGCS2000 导出与 GB 45438 合规 |
+| `/api/v1/harness-s5` | [harness_s5](../../desktop/backend/routers/harness_s5.py) | SP5 多方诉求协商、课程任务书模板与进程内只读 MCP |
+| `/api/v1/harness-core` | [harness_orchestrator](../../desktop/backend/routers/harness_orchestrator.py)、[harness_agent](../../desktop/backend/routers/harness_agent.py) | L4 DAG 编排/模型网关/费用台账 + L5-A 自主规划 Agent（9 工具包 / 53 工具、SSE 流与审批队列） |
+| `/api/v1/harness-planning` | [harness_planning](../../desktop/backend/routers/harness_planning.py) | L4 日照/消防、三区三线、片区肌理、乡村村庄规划与微气候/海绵求解器 |
+| `/api/v1/harness-modeling` | [harness_modeling](../../desktop/backend/routers/harness_modeling.py) | L5-B CityJSON 2.0 场景 IR、真 3D 光追、CAD/SketchUp/Blender 离线包与回环实时桥接（见 [DCC 桥接文档](../../tools/dcc_bridges/README.md)） |
+| `/api/v1/harness-delivery` | [harness_delivery](../../desktop/backend/routers/harness_delivery.py) | L5-C 统一交付底账、27 节零矛盾 `.docx`、8 版式 `.pptx` 与 4×2 预览、可选双轨 `.mp4` 视频 |
 
 `GET /api/v1/system/health` 用于启动探测。[会话依赖](../../desktop/backend/deps.py)在设置 `UD_SESSION_TOKEN` 后校验受保护的路由。独立服务默认可能没有会话令牌，请保留回环绑定。静态挂载还包括 `/static`、`/output`、`/legacy-assets` 及存在前端构建产物时的 `/assets` 和首页。
 
