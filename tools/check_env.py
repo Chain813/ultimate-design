@@ -7,6 +7,7 @@ from pathlib import Path
 PACKAGE_IMPORT_NAMES = {
     "beautifulsoup4": "bs4",
     "geopandas": "geopandas",
+    "ladybug-core": "ladybug",
     "opencv-python": "cv2",
     "pdfminer.six": "pdfminer",
     "pillow": "PIL",
@@ -14,6 +15,7 @@ PACKAGE_IMPORT_NAMES = {
     "python-docx": "docx",
     "python-dotenv": "dotenv",
     "python-multipart": "multipart",
+    "python-pptx": "pptx",
     "PyYAML": "yaml",
     "scikit-learn": "sklearn",
     "streamlit-folium": "streamlit_folium",
