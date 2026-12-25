@@ -5,8 +5,46 @@ export const planningBase = "/api/v1/harness-planning";
 
 export type PlanningSolverStatus = "ok" | "blocked" | "insufficient_data";
 
-export type StandardSolarDay = "dahan" | "dongzhi";
+export type StandardSolarDay =
+  | "dahan"
+  | "dongzhi"
+  | "winter_solstice_north"
+  | "winter_solstice_south"
+  | "equinox";
 export type ClimateZone = "I" | "II" | "III" | "IV" | "V" | "VI" | "VII";
+export type BuildingSensitivity = "residential" | "special_sensitive" | "commercial_exempt";
+export type UntaggedContextPolicy = "conservative_residential" | "require_verified_use";
+
+export interface LockedConditionsMeta {
+  locked_active: boolean;
+  locked_revision: number | null;
+  conditions_digest: string | null;
+  clamped_fields: string[];
+  locked_condition_enforced: boolean;
+}
+
+export interface OffsiteSunlightRow {
+  building_id: string;
+  name?: string | null;
+  sensitivity: BuildingSensitivity;
+  use_verified: boolean;
+  baseline_hours: number | null;
+  post_hours: number | null;
+  delta_hours?: number | null;
+  required_hours: number | null;
+  standard_day_evaluated?: StandardSolarDay | string | null;
+  violation_type: string | null;
+  status: PlanningSolverStatus;
+}
+
+export interface FireRescuePadResult {
+  status: PlanningSolverStatus;
+  applicable_highrise_count: number;
+  passed_count: number;
+  blocked_count: number;
+  buildings?: Array<Record<string, unknown>>;
+  pad_geojson?: GeoJsonFeatureCollection | null;
+}
 
 export interface SunlightBuildingInput {
   id?: string;
@@ -30,6 +68,10 @@ export interface SunlightFireRequest {
   step_minutes?: number;
   sill_height_m?: number;
   fire_lane_width_m?: number | null;
+  untagged_context_policy?: UntaggedContextPolicy;
+  is_old_city_renewal?: boolean;
+  check_offsite_impact?: boolean;
+  check_fire_rescue_pad?: boolean;
   analysis_crs?: string | null;
   persist?: boolean;
 }
@@ -93,6 +135,18 @@ export interface SunlightFireResponse {
     turning_pad_required_m: number;
     turning_pad_ok: boolean | null;
   };
+  hemisphere?: string | null;
+  old_city_relaxation_applied?: boolean;
+  offsite_sunlight?: {
+    status: PlanningSolverStatus;
+    checked_count: number;
+    impacted_count: number;
+    blocked_count: number;
+    unverified_impacted_building_ids?: string[];
+    buildings: OffsiteSunlightRow[];
+  } | null;
+  fire_rescue_pad?: FireRescuePadResult | null;
+  locked_conditions_meta?: LockedConditionsMeta | null;
   overlay_geojson?: GeoJsonFeatureCollection | null;
   disclaimer: string;
 }
@@ -418,10 +472,217 @@ export function solveRuralVillagePlan(
   return apiPost<RuralVillageResponse>(`${planningBase}/rural-village`, body, { signal });
 }
 
+export interface GlobalRegulationPackItem {
+  pack_id: string;
+  title_zh: string;
+  title_en: string;
+  jurisdiction_family: string;
+  hemisphere_default: string;
+  representative_cities: string[];
+  source_standards: string[];
+  solar: Record<string, unknown>;
+  parameters: Record<string, unknown>;
+}
+
+export interface GlobalRegulationPacksResponse {
+  project_id: string;
+  active_pack_id: string;
+  recommended_pack_id: string;
+  hemisphere: string | null;
+  site_latitude_deg: number | null;
+  packs: GlobalRegulationPackItem[];
+  custom_overrides: Record<string, unknown>;
+}
+
+export interface GlobalOperatorResult {
+  operator_id: string;
+  title: string;
+  status: PlanningSolverStatus;
+  applicable?: boolean;
+  reason_code?: string;
+  message?: string;
+  missing_inputs?: string[];
+  metrics?: Record<string, unknown>;
+}
+
+export interface GlobalRegulationEvaluateResponse {
+  status: PlanningSolverStatus;
+  reason_code: string;
+  pack_id: string;
+  pack_title_zh?: string;
+  summary: {
+    total: number;
+    ok: number;
+    blocked: number;
+    insufficient_data: number;
+  };
+  operator_results: GlobalOperatorResult[];
+  locked_conditions_meta?: LockedConditionsMeta | null;
+  overlay_geojson?: GeoJsonFeatureCollection | null;
+  receipt_id?: string | null;
+  disclaimer?: string;
+}
+
+export interface PlanningConditionProvenanceItem {
+  field: string;
+  raw_match: string;
+  value: unknown;
+  unit?: string | null;
+  material_id: string;
+  material_name: string;
+  block_number: number;
+  char_start: number;
+  char_end: number;
+  excerpt: string;
+}
+
+export interface PlanningConditionsRecord {
+  revision: number;
+  status: "draft" | "locked" | "unlocked";
+  conditions: Record<string, unknown>;
+  provenance: PlanningConditionProvenanceItem[];
+  conditions_digest: string;
+  locked_by: string | null;
+  note: string | null;
+  created_at: string;
+}
+
+export interface ContextBuildingOverrideItem {
+  building_id: string;
+  sensitivity: BuildingSensitivity;
+  verified_by: string;
+  note?: string | null;
+  updated_at: string;
+}
+
+export interface PlanningConditionsStateResponse {
+  project_id: string;
+  locked: PlanningConditionsRecord | null;
+  latest_draft: PlanningConditionsRecord | null;
+  history_count?: number;
+  context_overrides: ContextBuildingOverrideItem[];
+}
+
+export interface GlobalRegulationProfileSaveResponse {
+  project_id: string;
+  pack_id: string;
+  custom_overrides?: Record<string, unknown>;
+  updated_at?: string;
+  [key: string]: unknown;
+}
+
+export interface PlanningConditionsExtractResponse {
+  project_id?: string;
+  status: PlanningSolverStatus;
+  outbound_bytes?: number;
+  scanned_materials?: number;
+  matched_field_count?: number;
+  conditions: Record<string, unknown>;
+  provenance: PlanningConditionProvenanceItem[];
+  draft?: PlanningConditionsRecord | null;
+  record?: PlanningConditionsRecord | null;
+  disclaimer?: string;
+}
+
+export interface PlanningConditionsMutationResponse {
+  project_id?: string;
+  record?: PlanningConditionsRecord | null;
+  locked?: PlanningConditionsRecord | null;
+  latest_draft?: PlanningConditionsRecord | null;
+  revision?: number;
+  status?: "draft" | "locked" | "unlocked";
+  conditions?: Record<string, unknown>;
+  provenance?: PlanningConditionProvenanceItem[];
+  conditions_digest?: string;
+  locked_by?: string | null;
+  note?: string | null;
+  created_at?: string;
+  [key: string]: unknown;
+}
+
+export interface ContextBuildingOverridesSaveResponse {
+  project_id?: string;
+  context_overrides?: ContextBuildingOverrideItem[];
+  overrides?: ContextBuildingOverrideItem[];
+  updated_count?: number;
+  [key: string]: unknown;
+}
+
 export function listRuralVillagePlans(
   projectId: string,
   limit = 30,
   signal?: AbortSignal,
 ): Promise<{ project_id: string; items: RuralVillageSavedPlan[]; disclaimer: string }> {
   return apiGet(`${planningBase}/rural-village/plans`, { project_id: projectId, limit }, { signal });
+}
+
+export function fetchGlobalRegulationPacks(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<GlobalRegulationPacksResponse> {
+  return apiGet<GlobalRegulationPacksResponse>(
+    `${planningBase}/regulations/packs`,
+    { project_id: projectId },
+    { signal },
+  );
+}
+
+export function saveGlobalRegulationProfile(
+  payload: { project_id: string; pack_id: string; custom_overrides?: Record<string, unknown> },
+  signal?: AbortSignal,
+): Promise<GlobalRegulationProfileSaveResponse> {
+  return apiPost<GlobalRegulationProfileSaveResponse>(`${planningBase}/regulations/profile`, payload, { signal });
+}
+
+export function evaluateGlobalRegulations(
+  payload: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<GlobalRegulationEvaluateResponse> {
+  return apiPost<GlobalRegulationEvaluateResponse>(`${planningBase}/regulations/evaluate`, payload, { signal });
+}
+
+export function fetchPlanningConditionsState(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<PlanningConditionsStateResponse> {
+  return apiGet<PlanningConditionsStateResponse>(
+    `${planningBase}/conditions`,
+    { project_id: projectId },
+    { signal },
+  );
+}
+
+export function extractPlanningConditionsDraft(
+  payload: { project_id: string; material_ids?: string[]; save_draft?: boolean },
+  signal?: AbortSignal,
+): Promise<PlanningConditionsExtractResponse> {
+  return apiPost<PlanningConditionsExtractResponse>(`${planningBase}/conditions/extract`, payload, { signal });
+}
+
+export function lockPlanningConditions(
+  payload: { project_id: string; conditions: Record<string, unknown>; provenance?: unknown[]; note?: string },
+  signal?: AbortSignal,
+): Promise<PlanningConditionsMutationResponse> {
+  return apiPost<PlanningConditionsMutationResponse>(`${planningBase}/conditions/lock`, payload, { signal });
+}
+
+export function unlockPlanningConditions(
+  payload: { project_id: string; note?: string },
+  signal?: AbortSignal,
+): Promise<PlanningConditionsMutationResponse> {
+  return apiPost<PlanningConditionsMutationResponse>(`${planningBase}/conditions/unlock`, payload, { signal });
+}
+
+export function saveContextBuildingOverrides(
+  payload: {
+    project_id: string;
+    overrides: Array<{ building_id: string; sensitivity: BuildingSensitivity; note?: string }>;
+  },
+  signal?: AbortSignal,
+): Promise<ContextBuildingOverridesSaveResponse> {
+  return apiPost<ContextBuildingOverridesSaveResponse>(
+    `${planningBase}/context-buildings/override`,
+    payload,
+    { signal },
+  );
 }

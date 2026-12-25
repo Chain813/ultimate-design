@@ -1,19 +1,33 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { Map as MapLibre } from "maplibre-gl";
-import { Crosshair, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { Crosshair, FileSearch, Globe, Lock, Plus, RefreshCw, ShieldCheck, Trash2, Unlock } from "lucide-react";
 import type { Project } from "./contract";
 import { locateOverlay, type HarnessOverlay } from "./overlay";
-import { button, card, hint, input, insetCard, Options, primary, row, section, statTile } from "./HarnessControls";
+import { button, card, hint, input, insetCard, primary, row, section, statTile } from "./HarnessControls";
 import { listS4Parcels, type S4ParcelItem } from "./s4Client";
 import { parseOptionalNumber } from "./sp2Logic";
 import {
+  evaluateGlobalRegulations,
+  extractPlanningConditionsDraft,
+  fetchGlobalRegulationPacks,
+  fetchPlanningConditionsState,
   listRuralVillagePlans,
+  lockPlanningConditions,
+  saveContextBuildingOverrides,
+  saveGlobalRegulationProfile,
   solveDistrictFabric,
   solveRuralVillagePlan,
   solveSunlightAndFire,
   solveThreeLines,
+  unlockPlanningConditions,
+  type BuildingSensitivity,
   type ClimateZone,
   type DistrictFabricResponse,
+  type GlobalRegulationEvaluateResponse,
+  type GlobalRegulationPacksResponse,
+  type PlanningConditionProvenanceItem,
+  type PlanningConditionsRecord,
+  type PlanningConditionsStateResponse,
   type PlanningSolverStatus,
   type RuralHomesteadInput,
   type RuralVillageResponse,
@@ -22,19 +36,25 @@ import {
   type SunlightFireResponse,
   type ThreeLinesProjectType,
   type ThreeLinesResponse,
+  type UntaggedContextPolicy,
   type VillageCategory,
 } from "./planningClient";
 import {
+  BUILDING_SENSITIVITY_LABELS,
   describeThreeLinesCheck,
   extractBuildingsFromWorkspace,
   extractDistrictFabricOverlay,
+  extractGlobalRegulationsOverlay,
   extractParcelsForPlanning,
   extractRuralVillageOverlay,
   extractSunlightFireOverlay,
   extractThreeLinesOverlay,
+  formatConditionsLockBadge,
   formatDuplicateHouseholds,
   formatL4Metric,
   formatL4Percent,
+  formatOffsiteSunlightDelta,
+  GLOBAL_SOLAR_DAY_OPTIONS,
   normalizePlanningSubTab,
   parseOptionalGeoJson,
   PLANNING_SOLVER_TABS,
@@ -52,6 +72,73 @@ const STATUS_BADGE: Record<PlanningSolverStatus, string> = {
   blocked: "bg-[var(--status-err-tint,rgba(215,0,21,0.09))] text-[var(--status-err,#d70015)]",
   insufficient_data: "bg-[var(--status-warn-tint,rgba(178,80,0,0.10))] text-[var(--status-warn,#b25000)]",
 };
+
+const LOCK_BADGE_TONE: Record<"ok" | "warn" | "neutral", string> = {
+  ok: STATUS_BADGE.ok,
+  warn: STATUS_BADGE.insufficient_data,
+  neutral: "bg-[var(--surface-secondary,#efeff4)] text-[var(--label-secondary,#6e6e73)]",
+};
+
+const CONDITION_FIELD_LABELS: Record<string, string> = {
+  landuse_code: "用地性质代码",
+  max_far: "容积率上限",
+  min_far: "容积率下限",
+  max_density_pct: "建筑密度上限",
+  min_green_ratio_pct: "绿地率下限",
+  max_height_m: "建筑限高",
+  min_setback_m: "退线距离下限",
+  parking_per_100m2: "车位配建",
+  is_old_city_renewal: "旧区改建属性",
+  allow_pops_bonus: "公共空间容积率奖励",
+  required_facilities_m2: "配套设施面积",
+  road_setbacks_m: "道路分类退界",
+};
+
+interface ConditionsFormState {
+  landuse_code: string;
+  max_far: string;
+  min_far: string;
+  max_density_pct: string;
+  min_green_ratio_pct: string;
+  max_height_m: string;
+  min_setback_m: string;
+  parking_per_100m2: string;
+}
+
+const EMPTY_CONDITIONS_FORM: ConditionsFormState = {
+  landuse_code: "",
+  max_far: "",
+  min_far: "",
+  max_density_pct: "",
+  min_green_ratio_pct: "",
+  max_height_m: "",
+  min_setback_m: "",
+  parking_per_100m2: "",
+};
+
+function conditionsRecordToForm(conditions: Record<string, unknown> | null | undefined): ConditionsFormState {
+  if (!conditions || typeof conditions !== "object") return { ...EMPTY_CONDITIONS_FORM };
+  const asNumStr = (v: unknown) =>
+    typeof v === "number" && Number.isFinite(v) ? String(v) : "";
+  return {
+    landuse_code: typeof conditions.landuse_code === "string" ? conditions.landuse_code : "",
+    max_far: asNumStr(conditions.max_far),
+    min_far: asNumStr(conditions.min_far),
+    max_density_pct: asNumStr(conditions.max_density_pct),
+    min_green_ratio_pct: asNumStr(conditions.min_green_ratio_pct),
+    max_height_m: asNumStr(conditions.max_height_m),
+    min_setback_m: asNumStr(conditions.min_setback_m),
+    parking_per_100m2: asNumStr(conditions.parking_per_100m2),
+  };
+}
+
+function formatOperatorMetricValue(v: unknown): string {
+  if (v === null || v === undefined) return "数据不足";
+  if (typeof v === "number") return Number.isFinite(v) ? String(Number(v.toFixed(2))) : "数据不足";
+  if (typeof v === "boolean") return v ? "是" : "否";
+  if (typeof v === "string") return v || "数据不足";
+  return "";
+}
 
 function StatusPill({ status, text }: { status: string | null | undefined; text?: string }) {
   const tone = solverStatusTone(status);
@@ -107,6 +194,8 @@ export function PlanningSolversPane({
   const [requiredHoursStr, setRequiredHoursStr] = useState("");
   const [fireLaneWidthStr, setFireLaneWidthStr] = useState("4.0");
   const [includeWorkspaceBuildings, setIncludeWorkspaceBuildings] = useState(true);
+  const [untaggedContextPolicy, setUntaggedContextPolicy] = useState<UntaggedContextPolicy>("conservative_residential");
+  const [isOldCityRenewal, setIsOldCityRenewal] = useState(false);
   const [sunFireResult, setSunFireResult] = useState<SunlightFireResponse | null>(null);
 
   // ② Three Lines state
@@ -155,6 +244,30 @@ export function PlanningSolversPane({
   const [ruralResult, setRuralResult] = useState<RuralVillageResponse | null>(null);
   const [savedPlans, setSavedPlans] = useState<RuralVillageSavedPlan[]>([]);
 
+  // ⑤ Global Statutory Regulations & Planning Conditions Ledger state
+  const [packsState, setPacksState] = useState<GlobalRegulationPacksResponse | null>(null);
+  const [selectedPackId, setSelectedPackId] = useState("");
+  const [frontRoadWidthStr, setFrontRoadWidthStr] = useState("");
+  const [globalEvalResult, setGlobalEvalResult] = useState<GlobalRegulationEvaluateResponse | null>(null);
+  const [conditionsState, setConditionsState] = useState<PlanningConditionsStateResponse | null>(null);
+  const [condForm, setCondForm] = useState<ConditionsFormState>({ ...EMPTY_CONDITIONS_FORM });
+  const [extraConditions, setExtraConditions] = useState<Record<string, unknown>>({});
+  const [activeProvenance, setActiveProvenance] = useState<PlanningConditionProvenanceItem[]>([]);
+  const [condNote, setCondNote] = useState("");
+  const [loadingGlobalMeta, setLoadingGlobalMeta] = useState(false);
+
+  const syncConditionFormFromRecord = useCallback((rec: PlanningConditionsRecord | null | undefined) => {
+    if (!rec) {
+      setCondForm({ ...EMPTY_CONDITIONS_FORM });
+      setExtraConditions({});
+      setActiveProvenance([]);
+      return;
+    }
+    setCondForm(conditionsRecordToForm(rec.conditions));
+    setExtraConditions(rec.conditions ?? {});
+    setActiveProvenance(Array.isArray(rec.provenance) ? rec.provenance : []);
+  }, []);
+
   // Honor external subtab jump (e.g. CommandPalette)
   useEffect(() => {
     const target = normalizePlanningSubTab(initialSubTab);
@@ -175,8 +288,9 @@ export function PlanningSolversPane({
     [project.project],
   );
 
-  // Load real project parcels + persisted rural plans when this pane mounts
+  // Load real project parcels + persisted rural plans only when this pane is active
   useEffect(() => {
+    if (!active) return;
     const ctrl = new AbortController();
     listS4Parcels(project.project, ctrl.signal)
       .then((res) => {
@@ -189,7 +303,48 @@ export function PlanningSolversPane({
       });
     void loadRuralPlans(ctrl.signal);
     return () => ctrl.abort();
-  }, [project.project, loadRuralPlans]);
+  }, [active, project.project, loadRuralPlans]);
+
+  const loadGlobalStatutoryMeta = useCallback(
+    async (signal?: AbortSignal, syncForm = true) => {
+      setLoadingGlobalMeta(true);
+      try {
+        const [packsRes, condRes] = await Promise.allSettled([
+          fetchGlobalRegulationPacks(project.project, signal),
+          fetchPlanningConditionsState(project.project, signal),
+        ]);
+        if (signal?.aborted) return;
+        if (packsRes.status === "fulfilled" && packsRes.value) {
+          const data = packsRes.value;
+          setPacksState(data);
+          if (syncForm) {
+            setSelectedPackId(
+              data.active_pack_id || data.recommended_pack_id || data.packs?.[0]?.pack_id || "",
+            );
+          }
+        }
+        if (condRes.status === "fulfilled" && condRes.value) {
+          setConditionsState(condRes.value);
+          if (syncForm) {
+            syncConditionFormFromRecord(condRes.value.locked ?? condRes.value.latest_draft);
+          }
+        }
+      } finally {
+        if (!signal?.aborted) {
+          setLoadingGlobalMeta(false);
+        }
+      }
+    },
+    [project.project, syncConditionFormFromRecord],
+  );
+
+  // Lazy-load Global Regulation Packs & Planning Conditions strictly when active && subTab === "global_regulations"
+  useEffect(() => {
+    if (!active || subTab !== "global_regulations") return;
+    const ctrl = new AbortController();
+    void loadGlobalStatutoryMeta(ctrl.signal, true);
+    return () => ctrl.abort();
+  }, [active, subTab, loadGlobalStatutoryMeta]);
 
   const workspaceBuildings = useMemo(() => extractBuildingsFromWorkspace(workspace), [workspace]);
   const planningParcels = useMemo(() => extractParcelsForPlanning(parcels, workspace), [parcels, workspace]);
@@ -198,8 +353,9 @@ export function PlanningSolversPane({
     if (subTab === "sunlight_fire") return extractSunlightFireOverlay(sunFireResult);
     if (subTab === "three_lines") return extractThreeLinesOverlay(threeLinesResult);
     if (subTab === "district_fabric") return extractDistrictFabricOverlay(fabricResult);
-    return extractRuralVillageOverlay(ruralResult);
-  }, [subTab, sunFireResult, threeLinesResult, fabricResult, ruralResult]);
+    if (subTab === "rural_village") return extractRuralVillageOverlay(ruralResult);
+    return extractGlobalRegulationsOverlay(globalEvalResult);
+  }, [subTab, sunFireResult, threeLinesResult, fabricResult, ruralResult, globalEvalResult]);
 
   useEffect(() => {
     if (!active) return;
@@ -242,6 +398,10 @@ export function PlanningSolversPane({
         required_hours: reqHours ?? null,
         step_minutes: 15,
         fire_lane_width_m: laneW ?? null,
+        untagged_context_policy: untaggedContextPolicy,
+        is_old_city_renewal: isOldCityRenewal,
+        check_offsite_impact: true,
+        check_fire_rescue_pad: true,
         persist: true,
       });
       setSunFireResult(res);
@@ -249,6 +409,39 @@ export function PlanningSolversPane({
       setNotice(`日照与消防校核完成（CRS ${res.analysis_crs || "自动"}）。`);
     } catch (e) {
       setError(e instanceof Error ? e.message : "日照与消防校核失败");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleOverrideContextBuilding = async (buildingId: string, sensitivity: BuildingSensitivity) => {
+    setBusy(`正在保存客体建筑 ${buildingId} 用途标注`);
+    setError("");
+    setNotice("");
+    try {
+      const res = await saveContextBuildingOverrides({
+        project_id: project.project,
+        overrides: [{ building_id: buildingId, sensitivity }],
+      });
+      setSunFireResult((prev) => {
+        if (!prev?.offsite_sunlight) return prev;
+        return {
+          ...prev,
+          offsite_sunlight: {
+            ...prev.offsite_sunlight,
+            buildings: prev.offsite_sunlight.buildings.map((b) =>
+              b.building_id === buildingId ? { ...b, sensitivity, use_verified: true } : b,
+            ),
+          },
+        };
+      });
+      const updatedList = res?.context_overrides ?? res?.overrides;
+      if (Array.isArray(updatedList)) {
+        setConditionsState((prev) => (prev ? { ...prev, context_overrides: updatedList } : prev));
+      }
+      setNotice(`已标注 ${buildingId} 为「${BUILDING_SENSITIVITY_LABELS[sensitivity]}」（仅写入提案台账，未修改现状库），可重新校核日照。`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "保存客体建筑用途标注失败");
     } finally {
       setBusy("");
     }
@@ -418,6 +611,169 @@ export function PlanningSolversPane({
     }
   };
 
+  // ⑤ Global Statutory Regulations & Planning Conditions Ledger handlers
+  const handleSaveRegulationProfile = async () => {
+    if (!selectedPackId) {
+      setError("请先选择一个全球规划法系规则包。");
+      return;
+    }
+    setBusy("正在保存工程规划法系配置");
+    setError("");
+    setNotice("");
+    try {
+      await saveGlobalRegulationProfile({
+        project_id: project.project,
+        pack_id: selectedPackId,
+      });
+      setPacksState((prev) => (prev ? { ...prev, active_pack_id: selectedPackId } : prev));
+      const matched = packsState?.packs?.find((p) => p.pack_id === selectedPackId);
+      setNotice(`已保存当前工程适用规则包：${matched?.title_zh || selectedPackId}。`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "保存规则包配置失败");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleEvaluateGlobalRegulations = async () => {
+    setBusy("正在运行全球法规 9 大几何算子校核");
+    setError("");
+    setNotice("");
+    try {
+      const roadW = parseOptionalNumber(frontRoadWidthStr);
+      const res = await evaluateGlobalRegulations({
+        project_id: project.project,
+        ...(selectedPackId ? { pack_id: selectedPackId } : {}),
+        ...(workspaceBuildings.length > 0 ? { buildings: workspaceBuildings } : {}),
+        ...(planningParcels.length > 0 ? { parcels: planningParcels } : {}),
+        ...(workspace.latestMassing?.parcel_geometry
+          ? { parcel_boundary: workspace.latestMassing.parcel_geometry }
+          : planningParcels[0]?.geometry
+          ? { parcel_boundary: planningParcels[0].geometry }
+          : {}),
+        ...(roadW != null ? { front_road_width_m: roadW } : {}),
+        include_workspace_context: true,
+        persist: true,
+      });
+      setGlobalEvalResult(res);
+      setPickedRef("");
+      setNotice(
+        `全球法规校核完成（通过 ${res.summary?.ok ?? 0} · 阻断 ${res.summary?.blocked ?? 0} · 数据不足 ${res.summary?.insufficient_data ?? 0}）。`,
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "全球法规 9 大几何算子校核失败");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleExtractConditionsDraft = async () => {
+    setBusy("正在从工程资料库本地抽取规划条件草案");
+    setError("");
+    setNotice("");
+    try {
+      const res = await extractPlanningConditionsDraft({
+        project_id: project.project,
+        save_draft: true,
+      });
+      setCondForm(conditionsRecordToForm(res.conditions));
+      setExtraConditions(res.conditions ?? {});
+      setActiveProvenance(Array.isArray(res.provenance) ? res.provenance : []);
+      await loadGlobalStatutoryMeta(undefined, false);
+      if (res.status === "ok") {
+        setNotice(
+          `本地零外发抽取完成（识别 ${res.matched_field_count ?? res.provenance?.length ?? 0} 项条件，外发字节 ${res.outbound_bytes ?? 0} B），请人工核对后点击「确认锁定生效」。`,
+        );
+      } else {
+        setNotice("工程资料库暂未检出可解析的《规划条件》条款，请在下方手工录入并人工锁定。");
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "本地抽取规划条件草案失败");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleLockPlanningConditions = async () => {
+    const numericFields: Array<[keyof ConditionsFormState, string]> = [
+      ["max_far", "容积率上限"],
+      ["min_far", "容积率下限"],
+      ["max_density_pct", "建筑密度上限"],
+      ["min_green_ratio_pct", "绿地率下限"],
+      ["max_height_m", "建筑限高"],
+      ["min_setback_m", "退线距离下限"],
+      ["parking_per_100m2", "车位配建标准"],
+    ];
+    for (const [key, label] of numericFields) {
+      const raw = condForm[key].trim();
+      if (raw && parseOptionalNumber(raw) === undefined) {
+        setError(`${label}必须为有效数字。`);
+        return;
+      }
+    }
+
+    const conditionsPayload: Record<string, unknown> = {
+      ...extraConditions,
+      landuse_code: condForm.landuse_code.trim() ? condForm.landuse_code.trim().toUpperCase() : null,
+      max_far: parseOptionalNumber(condForm.max_far) ?? null,
+      min_far: parseOptionalNumber(condForm.min_far) ?? null,
+      max_density_pct: parseOptionalNumber(condForm.max_density_pct) ?? null,
+      min_green_ratio_pct: parseOptionalNumber(condForm.min_green_ratio_pct) ?? null,
+      max_height_m: parseOptionalNumber(condForm.max_height_m) ?? null,
+      min_setback_m: parseOptionalNumber(condForm.min_setback_m) ?? null,
+      parking_per_100m2: parseOptionalNumber(condForm.parking_per_100m2) ?? null,
+    };
+
+    setBusy("正在人工审定并锁定规划条件");
+    setError("");
+    setNotice("");
+    try {
+      await lockPlanningConditions({
+        project_id: project.project,
+        conditions: conditionsPayload,
+        provenance: activeProvenance,
+        ...(condNote.trim() ? { note: condNote.trim() } : {}),
+      });
+      await loadGlobalStatutoryMeta(undefined, true);
+      setNotice("规划条件已人工审定锁定生效；所有求解器与规则引擎将强制遵循锁定上限。");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "锁定规划条件失败");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleUnlockPlanningConditions = async () => {
+    setBusy("正在解除规划条件锁定");
+    setError("");
+    setNotice("");
+    try {
+      await unlockPlanningConditions({
+        project_id: project.project,
+        ...(condNote.trim() ? { note: condNote.trim() } : {}),
+      });
+      await loadGlobalStatutoryMeta(undefined, false);
+      setNotice("已解除规划条件锁定（审计记录已留存）。");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "解除规划条件锁定失败");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const selectedPack = useMemo(
+    () => packsState?.packs?.find((p) => p.pack_id === selectedPackId) ?? null,
+    [packsState, selectedPackId],
+  );
+  const recommendedPack = useMemo(
+    () => packsState?.packs?.find((p) => p.pack_id === packsState.recommended_pack_id) ?? null,
+    [packsState],
+  );
+  const lockBadge = useMemo(
+    () => formatConditionsLockBadge(conditionsState?.locked, conditionsState?.latest_draft),
+    [conditionsState],
+  );
+
   const addHomesteadRow = () => {
     const nextIdx = homesteads.length + 1;
     setHomesteads((prev) => [
@@ -459,16 +815,28 @@ export function PlanningSolversPane({
         </p>
       </div>
 
-      <Options<PlanningSolverTab>
-        label="专业求解器模块"
-        value={subTab}
-        items={PLANNING_SOLVER_TABS}
-        change={(next) => {
-          setError("");
-          setNotice("");
-          setSubTab(next);
-        }}
-      />
+      <div
+        role="group"
+        aria-label="专业求解器模块"
+        className="flex flex-wrap gap-0.5 rounded-[9px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-secondary,#efeff4)] p-0.5"
+      >
+        {PLANNING_SOLVER_TABS.map(([id, title]) => (
+          <button
+            type="button"
+            key={id}
+            data-testid={`solver-tab-${id.replace(/_/g, "-")}`}
+            aria-pressed={subTab === id}
+            className="min-w-[78px] flex-1 whitespace-nowrap rounded-[7px] px-2 py-1.5 text-[11px] font-medium text-[var(--label-secondary,#6e6e73)] transition-colors duration-150 aria-pressed:bg-[var(--surface-paper,#ffffff)] aria-pressed:text-[var(--accent,#0071e3)] aria-pressed:shadow-2xs"
+            onClick={() => {
+              setError("");
+              setNotice("");
+              setSubTab(id);
+            }}
+          >
+            {title}
+          </button>
+        ))}
+      </div>
 
       {busy && <p className="text-xs font-medium text-[var(--accent,#0071e3)]" role="status">{busy}…</p>}
       {notice && !error && <p className="rounded-[var(--radius-control,7px)] bg-[var(--status-ok-tint,rgba(36,138,61,0.10))] px-2.5 py-1.5 text-[11px] font-medium text-[var(--status-ok,#248a3d)]" role="status">{notice}</p>}
@@ -480,15 +848,16 @@ export function PlanningSolversPane({
           <div className={card}>
             <div className="grid grid-cols-2 gap-2">
               <label className="space-y-1">
-                <span className={hint}>节气标准 (GB 50180)</span>
+                <span className={hint}>日照标准日（全球南北半球）</span>
                 <select
                   aria-label="日照节气标准"
                   className={input}
                   value={standardDay}
                   onChange={(e) => setStandardDay(e.currentTarget.value as StandardSolarDay)}
                 >
-                  <option value="dahan">大寒日（08:00-16:00 · 2.0h）</option>
-                  <option value="dongzhi">冬至日（09:00-15:00 · 1.0h）</option>
+                  {GLOBAL_SOLAR_DAY_OPTIONS.map(([dayId, dayLabel]) => (
+                    <option key={dayId} value={dayId}>{dayLabel}</option>
+                  ))}
                 </select>
               </label>
               <label className="space-y-1">
@@ -513,7 +882,15 @@ export function PlanningSolversPane({
                   min={0.5}
                   max={8}
                   aria-label="最低日照时数"
-                  placeholder={standardDay === "dahan" ? "默认 2.0" : "默认 1.0"}
+                  placeholder={
+                    standardDay === "dahan"
+                      ? "默认 2.0"
+                      : standardDay === "dongzhi"
+                      ? "默认 1.0"
+                      : standardDay === "equinox"
+                      ? "按规则包（如 1.5）"
+                      : "按规则包（如 2.0）"
+                  }
                   className={input}
                   value={requiredHoursStr}
                   onChange={(e) => setRequiredHoursStr(e.currentTarget.value)}
@@ -533,16 +910,51 @@ export function PlanningSolversPane({
                 />
               </label>
             </div>
-            <label className="flex items-center gap-2 text-[11px] text-[var(--label-primary,#1d1d1f)]">
-              <input
-                type="checkbox"
-                aria-label="包含现状周边建筑"
-                className="size-3.5 accent-[var(--accent,#0071e3)]"
-                checked={includeWorkspaceBuildings}
-                onChange={(e) => setIncludeWorkspaceBuildings(e.currentTarget.checked)}
-              />
-              纳入工程库现状周边建筑参与日照遮挡与消防间距计算
-            </label>
+            <div className="space-y-1.5 rounded-[8px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)] p-2">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className={hint}>未标注周边建筑用途策略</span>
+                <div
+                  role="group"
+                  aria-label="未标注周边建筑用途策略"
+                  className="inline-flex gap-0.5 rounded-[7px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-secondary,#efeff4)] p-0.5"
+                >
+                  {([
+                    ["conservative_residential", "保守底线"],
+                    ["require_verified_use", "强制核实"],
+                  ] as Array<[UntaggedContextPolicy, string]>).map(([pol, lbl]) => (
+                    <button
+                      key={pol}
+                      type="button"
+                      aria-pressed={untaggedContextPolicy === pol}
+                      className="rounded-[5px] px-2 py-0.5 text-[10.5px] font-medium text-[var(--label-secondary,#6e6e73)] transition-colors aria-pressed:bg-[var(--surface-paper,#ffffff)] aria-pressed:text-[var(--accent,#0071e3)] aria-pressed:shadow-2xs"
+                      onClick={() => setUntaggedContextPolicy(pol)}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <label className="flex items-center gap-2 text-[11px] text-[var(--label-primary,#1d1d1f)]">
+                <input
+                  type="checkbox"
+                  aria-label="旧区改建折减 (大寒1h)"
+                  className="size-3.5 accent-[var(--accent,#0071e3)]"
+                  checked={isOldCityRenewal}
+                  onChange={(e) => setIsOldCityRenewal(e.currentTarget.checked)}
+                />
+                旧区改建折减 (大寒1h · GB 50180)
+              </label>
+              <label className="flex items-center gap-2 text-[11px] text-[var(--label-primary,#1d1d1f)]">
+                <input
+                  type="checkbox"
+                  aria-label="包含现状周边建筑"
+                  className="size-3.5 accent-[var(--accent,#0071e3)]"
+                  checked={includeWorkspaceBuildings}
+                  onChange={(e) => setIncludeWorkspaceBuildings(e.currentTarget.checked)}
+                />
+                纳入工程库现状周边建筑参与日照遮挡与消防间距计算
+              </label>
+            </div>
             <div className={row}>
               <button
                 type="button"
@@ -596,8 +1008,145 @@ export function PlanningSolversPane({
                 </dl>
                 <p className={hint}>
                   消防回车场要求：{formatL4Metric(sunFireResult.fire_lane?.turning_pad_required_m, "m", 0)} × {formatL4Metric(sunFireResult.fire_lane?.turning_pad_required_m, "m", 0)} · 状态：{solverStatusLabel(sunFireResult.fire_lane?.status)}
+                  {sunFireResult.hemisphere ? ` · 半球：${sunFireResult.hemisphere}` : ""}
+                  {sunFireResult.old_city_relaxation_applied ? " · 已适用旧区改建折减" : ""}
                 </p>
+                {sunFireResult.locked_conditions_meta?.locked_active && (
+                  <p className="flex items-center gap-1 rounded-[7px] bg-[var(--status-ok-tint,rgba(36,138,61,0.10))] px-2 py-1 text-[10.5px] font-medium text-[var(--status-ok,#248a3d)]">
+                    <Lock size={11} aria-hidden="true" className="shrink-0" />
+                    已强制执行锁定规划条件 v{sunFireResult.locked_conditions_meta.locked_revision ?? "—"}
+                    {sunFireResult.locked_conditions_meta.clamped_fields?.length > 0
+                      ? `（钳制字段：${sunFireResult.locked_conditions_meta.clamped_fields.join("、")}）`
+                      : ""}
+                  </p>
+                )}
               </div>
+
+              {sunFireResult.offsite_sunlight && (
+                <div className={card} data-testid="offsite-sunlight-card">
+                  <div className="flex items-center justify-between gap-2">
+                    <b className="text-xs">场外客体建筑日照不恶化前后对比</b>
+                    <StatusPill status={sunFireResult.offsite_sunlight.status} />
+                  </div>
+                  <p className={hint + " tabular-nums"}>
+                    核查客体 {sunFireResult.offsite_sunlight.checked_count} 栋 · 受影响 {sunFireResult.offsite_sunlight.impacted_count} 栋 · 阻断 {sunFireResult.offsite_sunlight.blocked_count} 栋
+                  </p>
+                  {sunFireResult.offsite_sunlight.buildings?.length > 0 ? (
+                    <ul className="space-y-1.5">
+                      {sunFireResult.offsite_sunlight.buildings.map((ob) => {
+                        const delta = formatOffsiteSunlightDelta(ob);
+                        return (
+                          <li
+                            key={ob.building_id}
+                            className={`space-y-1.5 rounded-[8px] border px-2 py-1.5 ${
+                              delta.isBlocked
+                                ? "border-[var(--status-err,#d70015)]/25 bg-[var(--status-err-tint,rgba(215,0,21,0.06))]"
+                                : "border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)]"
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <div className="min-w-0 flex items-center gap-1.5">
+                                <span className="truncate font-medium">{ob.name || ob.building_id}</span>
+                                {delta.unverifiedBadge && (
+                                  <span className="inline-flex shrink-0 items-center rounded-full bg-[var(--status-warn-tint,rgba(178,80,0,0.10))] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--status-warn,#b25000)]">
+                                    {delta.unverifiedBadge}
+                                  </span>
+                                )}
+                              </div>
+                              <StatusPill status={ob.status} />
+                            </div>
+                            <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] tabular-nums">
+                              <span className="font-medium text-[var(--label-primary,#1d1d1f)]">
+                                日照前后：{delta.summary}
+                              </span>
+                              <span className={hint}>
+                                要求 {formatL4Metric(ob.required_hours, "h", 1)}
+                              </span>
+                            </div>
+                            {delta.violationLabel && (
+                              <p className="text-[10.5px] font-medium text-[var(--status-err,#d70015)]">
+                                违规原因：{delta.violationLabel}
+                              </p>
+                            )}
+                            <label className="flex items-center gap-1.5">
+                              <span className={hint + " shrink-0"}>用途标注</span>
+                              <select
+                                aria-label={`客体建筑 ${ob.building_id} 用途分类`}
+                                className={input + " !min-h-7 !py-0.5 text-[11px]"}
+                                value={ob.sensitivity}
+                                disabled={!!busy}
+                                onChange={(e) =>
+                                  void handleOverrideContextBuilding(
+                                    ob.building_id,
+                                    e.currentTarget.value as BuildingSensitivity,
+                                  )
+                                }
+                              >
+                                {(Object.keys(BUILDING_SENSITIVITY_LABELS) as BuildingSensitivity[]).map((sens) => (
+                                  <option key={sens} value={sens}>
+                                    {BUILDING_SENSITIVITY_LABELS[sens]}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  ) : (
+                    <p className={hint}>当前范围内未检出受拟建阴影影响的场外现状客体建筑。</p>
+                  )}
+                </div>
+              )}
+
+              {sunFireResult.fire_rescue_pad && (
+                <div className={card} data-testid="fire-rescue-pad-card">
+                  <div className="flex items-center justify-between gap-2">
+                    <b className="text-xs">高层消防登高操作场地（GB 50016 §7.2）</b>
+                    <StatusPill status={sunFireResult.fire_rescue_pad.status} />
+                  </div>
+                  <dl className="grid grid-cols-3 gap-1.5 tabular-nums">
+                    <div className={statTile}>
+                      <dt className={hint}>适用高层</dt>
+                      <dd className="font-semibold">{sunFireResult.fire_rescue_pad.applicable_highrise_count} 栋</dd>
+                    </div>
+                    <div className={statTile}>
+                      <dt className={hint}>场地达标</dt>
+                      <dd className="font-semibold text-[var(--status-ok,#248a3d)]">
+                        {sunFireResult.fire_rescue_pad.passed_count} 栋
+                      </dd>
+                    </div>
+                    <div className={statTile}>
+                      <dt className={hint}>场地受阻</dt>
+                      <dd className="font-semibold text-[var(--status-err,#d70015)]">
+                        {sunFireResult.fire_rescue_pad.blocked_count} 栋
+                      </dd>
+                    </div>
+                  </dl>
+                  {Array.isArray(sunFireResult.fire_rescue_pad.buildings) &&
+                    sunFireResult.fire_rescue_pad.buildings.length > 0 && (
+                      <ul className="space-y-1">
+                        {sunFireResult.fire_rescue_pad.buildings.map((fb, idx) => {
+                          const bid = String(fb.building_id ?? fb.name ?? `highrise_${idx + 1}`);
+                          const st = String(fb.status ?? "insufficient_data");
+                          const msg = String(fb.message ?? fb.reason_code ?? "");
+                          return (
+                            <li
+                              key={bid + idx}
+                              className="flex items-center justify-between gap-2 rounded-[8px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)] px-2 py-1 text-[11px]"
+                            >
+                              <div className="min-w-0">
+                                <div className="truncate font-medium">{bid}</div>
+                                {msg && <div className={hint + " truncate"}>{msg}</div>}
+                              </div>
+                              <StatusPill status={st} />
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                </div>
+              )}
 
               {sunFireResult.sunlight?.buildings?.length > 0 && (
                 <div className={card}>
@@ -1168,6 +1717,483 @@ export function PlanningSolversPane({
                   </li>
                 ))}
               </ul>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ⑤ Global Statutory Regulations & Planning Conditions Ledger */}
+      {subTab === "global_regulations" && (
+        <div className="space-y-3" data-testid="solver-panel-global-regulations">
+          {/* Section 1: 12 Global Regulation Packs & 9 Dynamic Geometry Operators (OP1-OP9) */}
+          <div className={card}>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <Globe size={13} aria-hidden="true" className="shrink-0 text-[var(--accent,#0071e3)]" />
+                <b className="truncate text-xs">全球 12 大规划法系规则包与 9 大几何算子</b>
+              </div>
+              <button
+                type="button"
+                className={button + " !min-h-7 !px-2 text-[11px]"}
+                aria-label="刷新全球法规与规划条件"
+                disabled={!!busy || loadingGlobalMeta}
+                onClick={() => void loadGlobalStatutoryMeta(undefined, true)}
+              >
+                <RefreshCw size={12} /> 刷新
+              </button>
+            </div>
+
+            {packsState && (
+              <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-[8px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)] px-2 py-1.5 text-[11px] tabular-nums">
+                <span className="text-[var(--label-secondary,#6e6e73)]">
+                  场地纬度 {formatL4Metric(packsState.site_latitude_deg, "°", 2)} · 半球 {packsState.hemisphere ?? "数据不足"}
+                </span>
+                {packsState.recommended_pack_id && (
+                  <span className="inline-flex items-center rounded-full bg-[var(--accent-tint,rgba(0,113,227,0.10))] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--accent,#0071e3)]">
+                    推荐：{recommendedPack?.title_zh ?? packsState.recommended_pack_id}
+                  </span>
+                )}
+              </div>
+            )}
+
+            <label className="block space-y-1">
+              <span className={hint}>适用规划法系规则包（{packsState?.packs?.length ?? 0} 套）</span>
+              <select
+                aria-label="全球规划法系规则包"
+                data-testid="global-regulation-pack-select"
+                className={input}
+                value={selectedPackId}
+                disabled={loadingGlobalMeta && !packsState}
+                onChange={(e) => setSelectedPackId(e.currentTarget.value)}
+              >
+                {!packsState?.packs?.length ? (
+                  <option value="">{loadingGlobalMeta ? "正在加载全球规则包…" : "暂无可用规则包"}</option>
+                ) : (
+                  packsState.packs.map((pack) => {
+                    const cities = Array.isArray(pack.representative_cities)
+                      ? pack.representative_cities.slice(0, 3).join(" / ")
+                      : "";
+                    const isRec = pack.pack_id === packsState.recommended_pack_id;
+                    return (
+                      <option key={pack.pack_id} value={pack.pack_id}>
+                        {pack.title_zh}
+                        {cities ? `（${cities}）` : ""}
+                        {isRec ? " · 推荐" : ""}
+                      </option>
+                    );
+                  })
+                )}
+              </select>
+            </label>
+
+            {selectedPack && (
+              <div className="rounded-[8px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)] px-2 py-1.5 text-[11px]">
+                <div className="font-medium text-[var(--label-primary,#1d1d1f)]">
+                  {selectedPack.title_en} · {selectedPack.jurisdiction_family}
+                </div>
+                <p className={hint}>
+                  法规依据：{selectedPack.source_standards?.join("；") || "—"}
+                </p>
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-1">
+                <span className={hint}>临街道路宽度（米，可选）</span>
+                <input
+                  type="number"
+                  min={2}
+                  max={120}
+                  step={0.5}
+                  aria-label="临街道路宽度"
+                  placeholder="留空自动推断或标数据不足"
+                  className={input}
+                  value={frontRoadWidthStr}
+                  onChange={(e) => setFrontRoadWidthStr(e.currentTarget.value)}
+                />
+              </label>
+              <div className="flex items-end">
+                <button
+                  type="button"
+                  data-testid="save-regulation-profile-btn"
+                  aria-label="保存规则包配置"
+                  className={button + " w-full"}
+                  disabled={!!busy || !selectedPackId}
+                  onClick={() => void handleSaveRegulationProfile()}
+                >
+                  <ShieldCheck size={13} /> 保存规则包
+                </button>
+              </div>
+            </div>
+
+            <div className={row}>
+              <button
+                type="button"
+                data-testid="run-global-regulations-btn"
+                aria-label="运行 9 大几何算子校核"
+                className={primary + " flex-1"}
+                disabled={!!busy}
+                onClick={() => void handleEvaluateGlobalRegulations()}
+              >
+                运行 9 大几何算子校核
+              </button>
+              {activeOverlayFc && (
+                <button
+                  type="button"
+                  className={button}
+                  aria-label="定位法规冲突图斑"
+                  onClick={handleLocateOverlay}
+                >
+                  <Crosshair size={13} /> 定位
+                </button>
+              )}
+            </div>
+          </div>
+
+          {globalEvalResult && (
+            <div className="space-y-2" data-testid="global-regulations-result">
+              <div className={card}>
+                <div className="flex items-center justify-between gap-2">
+                  <b className="truncate text-xs">
+                    {globalEvalResult.pack_title_zh || selectedPack?.title_zh || globalEvalResult.pack_id} · 校核总评
+                  </b>
+                  <StatusPill status={globalEvalResult.status} />
+                </div>
+                <dl className="grid grid-cols-4 gap-1.5 tabular-nums">
+                  <div className={statTile}>
+                    <dt className={hint}>总计</dt>
+                    <dd className="font-semibold">{globalEvalResult.summary?.total ?? globalEvalResult.operator_results.length}</dd>
+                  </div>
+                  <div className={statTile}>
+                    <dt className={hint}>通过</dt>
+                    <dd className="font-semibold text-[var(--status-ok,#248a3d)]">{globalEvalResult.summary?.ok ?? 0}</dd>
+                  </div>
+                  <div className={statTile}>
+                    <dt className={hint}>阻断</dt>
+                    <dd className="font-semibold text-[var(--status-err,#d70015)]">{globalEvalResult.summary?.blocked ?? 0}</dd>
+                  </div>
+                  <div className={statTile}>
+                    <dt className={hint}>数据不足</dt>
+                    <dd className="font-semibold text-[var(--status-warn,#b25000)]">{globalEvalResult.summary?.insufficient_data ?? 0}</dd>
+                  </div>
+                </dl>
+                {globalEvalResult.locked_conditions_meta?.locked_active && (
+                  <p className="flex items-center gap-1 rounded-[7px] bg-[var(--status-ok-tint,rgba(36,138,61,0.10))] px-2 py-1 text-[10.5px] font-medium text-[var(--status-ok,#248a3d)]">
+                    <Lock size={11} aria-hidden="true" className="shrink-0" />
+                    已联动锁定规划条件 v{globalEvalResult.locked_conditions_meta.locked_revision ?? "—"}
+                    {globalEvalResult.locked_conditions_meta.clamped_fields?.length > 0
+                      ? `（钳制：${globalEvalResult.locked_conditions_meta.clamped_fields.join("、")}）`
+                      : ""}
+                  </p>
+                )}
+              </div>
+
+              <ul className="space-y-1.5" data-testid="global-operator-cards">
+                {globalEvalResult.operator_results.map((op) => {
+                  const metricEntries = op.metrics
+                    ? Object.entries(op.metrics).filter(([, v]) =>
+                        v === null || typeof v === "number" || typeof v === "boolean" || typeof v === "string",
+                      )
+                    : [];
+                  return (
+                    <li
+                      key={op.operator_id}
+                      className="space-y-1 rounded-[10px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] p-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="inline-flex shrink-0 items-center rounded bg-[var(--surface-secondary,#efeff4)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--label-primary,#1d1d1f)]">
+                            {op.operator_id}
+                          </span>
+                          <span className="truncate text-xs font-semibold text-[var(--label-primary,#1d1d1f)]">
+                            {op.title}
+                          </span>
+                          {op.applicable === false && (
+                            <span className="inline-flex shrink-0 rounded-full bg-[var(--surface-secondary,#efeff4)] px-1.5 py-0.5 text-[10px] text-[var(--label-secondary,#6e6e73)]">
+                              本法系不适用
+                            </span>
+                          )}
+                        </div>
+                        <StatusPill status={op.status} />
+                      </div>
+                      {(op.message || op.reason_code) && (
+                        <p className={hint}>{op.message || op.reason_code}</p>
+                      )}
+                      {op.missing_inputs && op.missing_inputs.length > 0 && (
+                        <p className="rounded-[6px] bg-[var(--status-warn-tint,rgba(178,80,0,0.10))] px-2 py-1 text-[10.5px] text-[var(--status-warn,#b25000)]">
+                          缺失输入：{op.missing_inputs.join("、")}
+                        </p>
+                      )}
+                      {metricEntries.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-0.5 text-[10.5px] tabular-nums text-[var(--label-secondary,#6e6e73)]">
+                          {metricEntries.slice(0, 4).map(([k, v]) => (
+                            <span
+                              key={k}
+                              className="rounded bg-[var(--surface-canvas,#f5f5f7)] px-1.5 py-0.5"
+                            >
+                              {k}: <strong className="font-medium text-[var(--label-primary,#1d1d1f)]">{formatOperatorMetricValue(v)}</strong>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+              {globalEvalResult.disclaimer && <p className={hint}>{globalEvalResult.disclaimer}</p>}
+            </div>
+          )}
+
+          {/* Section 2: Local Zero-Outbound Planning Conditions Extraction & Human-Only Lock Ledger */}
+          <div className={card} data-testid="planning-conditions-ledger-card">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5">
+                {conditionsState?.locked ? (
+                  <Lock size={13} aria-hidden="true" className="shrink-0 text-[var(--status-ok,#248a3d)]" />
+                ) : (
+                  <Unlock size={13} aria-hidden="true" className="shrink-0 text-[var(--label-secondary,#6e6e73)]" />
+                )}
+                <b className="truncate text-xs">资料库《规划条件》本机抽取与人工锁定台账</b>
+              </div>
+              <span
+                data-testid="conditions-lock-badge"
+                className={`inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${LOCK_BADGE_TONE[lockBadge.tone]}`}
+              >
+                {lockBadge.label}
+              </span>
+            </div>
+
+            <p className="rounded-[8px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)] px-2.5 py-1.5 text-[11px] leading-relaxed text-[var(--label-secondary,#6e6e73)]">
+              仅限规划师人工审定锁定；后端 AI 智能体工具对法定上位规划条件严格只读解读，禁止私自锁定或篡改。
+            </p>
+
+            {conditionsState?.locked && (
+              <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums text-[var(--status-ok,#248a3d)]">
+                <span className="font-semibold">生效版本 v{conditionsState.locked.revision}</span>
+                <span>摘要 {conditionsState.locked.conditions_digest.slice(0, 12)}</span>
+                <span>锁定人 {conditionsState.locked.locked_by || "human_ui"}</span>
+              </p>
+            )}
+
+            <button
+              type="button"
+              data-testid="extract-conditions-draft-btn"
+              aria-label="从工程资料库本地抽取草案"
+              className={button + " w-full"}
+              disabled={!!busy}
+              onClick={() => void handleExtractConditionsDraft()}
+            >
+              <FileSearch size={13} /> 从工程资料库本地抽取草案
+            </button>
+
+            {activeProvenance.length > 0 && (
+              <details
+                open
+                className="rounded-[8px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)] p-2"
+                data-testid="conditions-provenance-list"
+              >
+                <summary className="cursor-pointer text-[11px] font-semibold text-[var(--label-primary,#1d1d1f)]">
+                  条款原文溯源摘录（{activeProvenance.length} 项 · 本机零外发）
+                </summary>
+                <ul className="mt-2 space-y-1.5">
+                  {activeProvenance.map((p, idx) => (
+                    <li
+                      key={`${p.field}-${p.material_id}-${p.block_number}-${idx}`}
+                      className="rounded-[7px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] p-2 text-[11px]"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-1">
+                        <span className="font-semibold text-[var(--label-primary,#1d1d1f)]">
+                          {CONDITION_FIELD_LABELS[p.field] ?? p.field}
+                          {p.value != null ? `：${String(p.value)}${p.unit ? ` ${p.unit}` : ""}` : ""}
+                        </span>
+                        <span className={hint + " tabular-nums"}>
+                          {p.material_name} · #{p.block_number}
+                        </span>
+                      </div>
+                      <blockquote className="mt-1 border-l-2 border-[var(--accent,#0071e3)]/40 pl-2 text-[10.5px] leading-relaxed text-[var(--label-secondary,#6e6e73)]">
+                        “{p.excerpt}”
+                      </blockquote>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-1">
+                <span className={hint}>用地性质代码 (landuse_code)</span>
+                <input
+                  type="text"
+                  aria-label="用地性质代码"
+                  placeholder="例：R21 / B1"
+                  className={input}
+                  value={condForm.landuse_code}
+                  onChange={(e) => {
+                    const v = e.currentTarget.value;
+                    setCondForm((prev) => ({ ...prev, landuse_code: v }));
+                  }}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className={hint}>容积率上限 (max_far)</span>
+                <input
+                  type="number"
+                  step={0.1}
+                  min={0.1}
+                  max={30}
+                  aria-label="容积率上限"
+                  placeholder="留空不设限"
+                  className={input}
+                  value={condForm.max_far}
+                  onChange={(e) => {
+                    const v = e.currentTarget.value;
+                    setCondForm((prev) => ({ ...prev, max_far: v }));
+                  }}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className={hint}>容积率下限 (min_far)</span>
+                <input
+                  type="number"
+                  step={0.1}
+                  min={0.1}
+                  max={30}
+                  aria-label="容积率下限"
+                  placeholder="可选"
+                  className={input}
+                  value={condForm.min_far}
+                  onChange={(e) => {
+                    const v = e.currentTarget.value;
+                    setCondForm((prev) => ({ ...prev, min_far: v }));
+                  }}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className={hint}>建筑密度上限 % (max_density_pct)</span>
+                <input
+                  type="number"
+                  step={1}
+                  min={1}
+                  max={100}
+                  aria-label="建筑密度上限"
+                  placeholder="例：32"
+                  className={input}
+                  value={condForm.max_density_pct}
+                  onChange={(e) => {
+                    const v = e.currentTarget.value;
+                    setCondForm((prev) => ({ ...prev, max_density_pct: v }));
+                  }}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className={hint}>绿地率下限 % (min_green_ratio_pct)</span>
+                <input
+                  type="number"
+                  step={1}
+                  min={0}
+                  max={100}
+                  aria-label="绿地率下限"
+                  placeholder="例：35"
+                  className={input}
+                  value={condForm.min_green_ratio_pct}
+                  onChange={(e) => {
+                    const v = e.currentTarget.value;
+                    setCondForm((prev) => ({ ...prev, min_green_ratio_pct: v }));
+                  }}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className={hint}>建筑限高 m (max_height_m)</span>
+                <input
+                  type="number"
+                  step={1}
+                  min={3}
+                  max={600}
+                  aria-label="建筑限高"
+                  placeholder="例：24"
+                  className={input}
+                  value={condForm.max_height_m}
+                  onChange={(e) => {
+                    const v = e.currentTarget.value;
+                    setCondForm((prev) => ({ ...prev, max_height_m: v }));
+                  }}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className={hint}>退线距离下限 m (min_setback_m)</span>
+                <input
+                  type="number"
+                  step={0.5}
+                  min={0}
+                  max={200}
+                  aria-label="退线距离下限"
+                  placeholder="例：8"
+                  className={input}
+                  value={condForm.min_setback_m}
+                  onChange={(e) => {
+                    const v = e.currentTarget.value;
+                    setCondForm((prev) => ({ ...prev, min_setback_m: v }));
+                  }}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className={hint}>车位配建 个/100㎡ (parking_per_100m2)</span>
+                <input
+                  type="number"
+                  step={0.1}
+                  min={0}
+                  max={10}
+                  aria-label="车位配建标准"
+                  placeholder="例：1.2"
+                  className={input}
+                  value={condForm.parking_per_100m2}
+                  onChange={(e) => {
+                    const v = e.currentTarget.value;
+                    setCondForm((prev) => ({ ...prev, parking_per_100m2: v }));
+                  }}
+                />
+              </label>
+            </div>
+
+            <label className="block space-y-1">
+              <span className={hint}>人工审定备注（可选）</span>
+              <input
+                type="text"
+                aria-label="人工审定备注"
+                placeholder="例：核对规划条件通知书（2026年第12号）后锁定"
+                className={input}
+                value={condNote}
+                onChange={(e) => setCondNote(e.currentTarget.value)}
+              />
+            </label>
+
+            <div className={row}>
+              <button
+                type="button"
+                data-testid="lock-planning-conditions-btn"
+                aria-label="确认锁定生效"
+                className={primary + " flex-1"}
+                disabled={!!busy}
+                onClick={() => void handleLockPlanningConditions()}
+              >
+                <Lock size={13} /> 确认锁定生效
+              </button>
+              <button
+                type="button"
+                data-testid="unlock-planning-conditions-btn"
+                aria-label="解除锁定"
+                className={button}
+                disabled={!!busy || !conditionsState?.locked}
+                onClick={() => void handleUnlockPlanningConditions()}
+              >
+                <Unlock size={13} /> 解除锁定
+              </button>
+            </div>
+
+            {conditionsState?.context_overrides && conditionsState.context_overrides.length > 0 && (
+              <p className={hint}>
+                已人工标注周边客体建筑用途 {conditionsState.context_overrides.length} 栋（仅存提案台账，未修改现状库）。
+              </p>
             )}
           </div>
         </div>

@@ -1,10 +1,15 @@
 import type { GeoJsonFeature, GeoJsonFeatureCollection } from "../../types/api";
 import type {
+  BuildingSensitivity,
   DistrictFabricResponse,
   DuplicateHouseholdItem,
+  GlobalRegulationEvaluateResponse,
+  OffsiteSunlightRow,
+  PlanningConditionsRecord,
   PlanningSolverStatus,
   RedlineCheckItem,
   RuralVillageResponse,
+  StandardSolarDay,
   SunlightBuildingInput,
   SunlightFireResponse,
   ThreeLinesResponse,
@@ -14,7 +19,12 @@ import type { S4ParcelItem } from "./s4Client.ts";
 import type { HarnessWorkspaceState, WorkstationSection } from "./workspaceState.ts";
 
 export type ProviderMode = "auto" | "deepseek" | "urbandraw_relay" | "ollama_local";
-export type PlanningSolverTab = "sunlight_fire" | "three_lines" | "district_fabric" | "rural_village";
+export type PlanningSolverTab =
+  | "sunlight_fire"
+  | "three_lines"
+  | "district_fabric"
+  | "rural_village"
+  | "global_regulations";
 
 export const PROVIDER_MODE_LABELS: Record<ProviderMode, string> = {
   auto: "自动路由（依课程/设置）",
@@ -74,7 +84,63 @@ export const PLANNING_SOLVER_TABS: Array<[PlanningSolverTab, string]> = [
   ["three_lines", "三区三线"],
   ["district_fabric", "多地块肌理"],
   ["rural_village", "乡村与村庄"],
+  ["global_regulations", "全球法规与规划条件"],
 ];
+
+export const GLOBAL_SOLAR_DAY_OPTIONS: Array<[StandardSolarDay, string]> = [
+  ["dahan", "大寒日 (北半球 1月20日)"],
+  ["dongzhi", "冬至日 (北半球 12月21日)"],
+  ["winter_solstice_south", "南半球冬至 (6月21日·正北向)"],
+  ["equinox", "春/秋分日 (EN 17037 / BRE)"],
+];
+
+export const BUILDING_SENSITIVITY_LABELS: Record<BuildingSensitivity, string> = {
+  residential: "住宅",
+  special_sensitive: "托幼/医院/养老 (冬至3h)",
+  commercial_exempt: "商业/办公 (豁免受照)",
+};
+
+const OFFSITE_VIOLATION_LABELS: Record<string, string> = {
+  drops_below_standard: "跌破法定日照标准",
+  below_standard: "跌破法定日照标准",
+  aggravates_existing_deficit: "加剧既有日照不足（违背不恶化底线）",
+  worsened_existing_deficit: "加剧既有日照不足（违背不恶化底线）",
+  existing_deficit_worsened: "加剧既有日照不足（违背不恶化底线）",
+  unverified_use_requires_confirmation: "受遮挡客体建筑用途未核实",
+  unverified_context_use: "受遮挡客体建筑用途未核实",
+  special_sensitive_deficit: "特殊敏感建筑日照不达标",
+};
+
+export function formatOffsiteSunlightDelta(row: OffsiteSunlightRow): {
+  summary: string;
+  isBlocked: boolean;
+  unverifiedBadge: string | null;
+  violationLabel: string | null;
+} {
+  const fmtHours = (v: number | null | undefined) =>
+    typeof v === "number" && Number.isFinite(v) ? `${v.toFixed(2)}h` : "数据不足";
+  const summary = `${fmtHours(row.baseline_hours)} → ${fmtHours(row.post_hours)}`;
+  const isBlocked = row.status === "blocked";
+  const unverifiedBadge = !row.use_verified ? "疑似住宅（待核）" : null;
+  const rawViolation = typeof row.violation_type === "string" ? row.violation_type.trim() : "";
+  const violationLabel = rawViolation
+    ? OFFSITE_VIOLATION_LABELS[rawViolation] ?? rawViolation
+    : null;
+  return { summary, isBlocked, unverifiedBadge, violationLabel };
+}
+
+export function formatConditionsLockBadge(
+  locked: PlanningConditionsRecord | null | undefined,
+  draft: PlanningConditionsRecord | null | undefined,
+): { tone: "ok" | "warn" | "neutral"; label: string } {
+  if (locked) {
+    return { tone: "ok", label: "已锁定生效" };
+  }
+  if (draft) {
+    return { tone: "warn", label: "待人工审定草案" };
+  }
+  return { tone: "neutral", label: "未锁定" };
+}
 
 export function formatL4Metric(
   value: number | null | undefined,
@@ -172,8 +238,17 @@ export function pipelineDisplayLabel(pipelineId: string | null | undefined, fall
 }
 
 export function normalizePlanningSubTab(raw: string | undefined): PlanningSolverTab | null {
-  if (raw === "sunlight_fire" || raw === "three_lines" || raw === "district_fabric" || raw === "rural_village") {
+  if (
+    raw === "sunlight_fire" ||
+    raw === "three_lines" ||
+    raw === "district_fabric" ||
+    raw === "rural_village" ||
+    raw === "global_regulations"
+  ) {
     return raw;
+  }
+  if (raw === "regulations" || raw === "conditions") {
+    return "global_regulations";
   }
   return null;
 }
@@ -224,7 +299,10 @@ export function extractSunlightFireOverlay(res: SunlightFireResponse | null): Ge
     kind: "fire_conflict",
     status: "blocked",
   });
-  return mergeOverlayCollections([shadows, conflicts]);
+  const rescuePads = normalizePlanningOverlay(res.fire_rescue_pad?.pad_geojson, "fire_rescue_pad", {
+    layer: "fire_rescue_pad",
+  });
+  return mergeOverlayCollections([shadows, conflicts, rescuePads]);
 }
 
 export function extractThreeLinesOverlay(res: ThreeLinesResponse | null): GeoJsonFeatureCollection | null {
@@ -259,6 +337,13 @@ export function extractDistrictFabricOverlay(res: DistrictFabricResponse | null)
 export function extractRuralVillageOverlay(res: RuralVillageResponse | null): GeoJsonFeatureCollection | null {
   if (!res) return null;
   return normalizePlanningOverlay(res.overlay_geojson, "rural");
+}
+
+export function extractGlobalRegulationsOverlay(
+  res: GlobalRegulationEvaluateResponse | null,
+): GeoJsonFeatureCollection | null {
+  if (!res) return null;
+  return normalizePlanningOverlay(res.overlay_geojson, "global_reg");
 }
 
 export function extractBuildingsFromWorkspace(workspace: HarnessWorkspaceState): SunlightBuildingInput[] {

@@ -68,6 +68,24 @@ export function color(feature: Feature, selected: string, fill=false):Color {
   if (p.layer === "scene_ir_tower") return [45,95,195, fill ? 86 : 235];
   if (p.layer === "raytrace_sunlight_3d") return [217,119,6, fill ? 92 : 240];
   if (p.layer === "raytrace_svf_point") return [14,116,144, fill ? 90 : 240];
+  // L6-A Global Statutory & Offsite Sunlight / Fire Rescue Pad layers
+  if (p.layer === "fire_rescue_pad" || p.kind === "fire_rescue_pad") {
+    if (p.status === "blocked") return [215, 0, 21, fill ? 95 : 245];
+    if (p.status === "insufficient_data") return [202, 112, 0, fill ? 72 : 225];
+    return [36, 138, 61, fill ? 72 : 235];
+  }
+  if (
+    p.layer === "slant_plane_breach" ||
+    p.kind === "slant_plane_breach" ||
+    p.layer === "shadow_isochrone" ||
+    p.kind === "shadow_isochrone" ||
+    p.layer === "setback_deficit" ||
+    p.kind === "setback_deficit" ||
+    p.layer === "offsite_sunlight_blocked" ||
+    p.kind === "offsite_sunlight_blocked"
+  ) {
+    return [215, 0, 21, fill ? 95 : 245];
+  }
   if (p.status === "blocked" || p.op === "discuss_removal") return [191,44,88,alpha];
   if (p.status === "insufficient_data" || p.op === "needs_verification") return [202,112,0,alpha];
   if (p.op === "repair" || p.op === "reuse") return [4,134,93,alpha];
