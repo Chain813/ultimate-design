@@ -107,14 +107,14 @@ class CadExportBody(StrictBody):
 class SketchUpExportBody(StrictBody):
     project_id: str = Field(min_length=1, max_length=96)
     scene_id: str | None = Field(default=None, min_length=1, max_length=96)
-    standard_day: StandardDayLiteral = "dahan"
+    standard_day: Literal["dahan", "dongzhi"] = "dahan"
     return_receipt_only: StrictBool = False
 
 
 class BlenderExportBody(StrictBody):
     project_id: str = Field(min_length=1, max_length=96)
     scene_id: str | None = Field(default=None, min_length=1, max_length=96)
-    standard_day: StandardDayLiteral = "dahan"
+    standard_day: Literal["dahan", "dongzhi"] = "dahan"
     run_headless_render: StrictBool = False
     return_receipt_only: StrictBool = False
 
@@ -125,7 +125,7 @@ class BridgeSyncBody(StrictBody):
     host: str = Field(default="127.0.0.1", min_length=1, max_length=64)
     port: int | None = Field(default=None, ge=1024, le=65535)
     bridge_token: str | None = Field(default=None, max_length=128)
-    standard_day: StandardDayLiteral = "dahan"
+    standard_day: Literal["dahan", "dongzhi"] = "dahan"
     camera_preset: str = Field(default="Birdseye_SW", min_length=1, max_length=64)
 
 

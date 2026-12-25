@@ -461,6 +461,64 @@ def test_old_city_renewal_dahan_relaxation_to_1h():
     assert old_city["sunlight"]["status"] == "ok"
 
 
+def test_onsite_special_sensitive_winter_solstice_3h_not_relaxed_by_old_city():
+    lon, lat = BEIJING
+    # Moderate south blocker: leaves >= 2.0h on dahan, but drops dongzhi below 3.0h!
+    bldgs = [
+        {
+            "id": "south_comm",
+            "geometry": _rect_wgs84(lon, lat, -30, 0, 30, 15),
+            "height_m": 32.0,
+            "sensitivity": "commercial_exempt",
+        },
+        {
+            "id": "onsite_kindergarten",
+            "geometry": _rect_wgs84(lon, lat, -10, 48, 10, 60),
+            "height_m": 12.0,
+            "sensitivity": "special_sensitive",
+        },
+        {
+            "id": "onsite_res_clear",
+            "geometry": _rect_wgs84(lon, lat, 60, 48, 80, 60),
+            "height_m": 18.0,
+            "sensitivity": "residential",
+        },
+    ]
+    normal = solve_sunlight_and_fire(
+        buildings=bldgs,
+        standard_day="dahan",
+        is_old_city_renewal=False,
+        check_fire_rescue_pad=False,
+    )
+    old_city = solve_sunlight_and_fire(
+        buildings=bldgs,
+        standard_day="dahan",
+        is_old_city_renewal=True,
+        check_fire_rescue_pad=False,
+    )
+
+    assert normal["old_city_relaxation_applied"] is False
+    assert old_city["old_city_relaxation_applied"] is True
+    assert old_city["required_hours"] == pytest.approx(1.0)
+
+    for res, expected_res_req in ((normal, 2.0), (old_city, 1.0)):
+        by_id = {r["building_id"]: r for r in res["sunlight"]["buildings"]}
+        kg = by_id["onsite_kindergarten"]
+        rs = by_id["onsite_res_clear"]
+
+        assert kg["standard_day_evaluated"] == "dongzhi"
+        assert kg["required_hours"] == pytest.approx(3.0)
+        assert kg["sunshine_hours"] < 3.0
+        assert kg["status"] == "blocked"
+
+        assert rs["standard_day_evaluated"] == "dahan"
+        assert rs["required_hours"] == pytest.approx(expected_res_req)
+        assert rs["status"] == "ok"
+
+        assert res["sunlight"]["status"] == "blocked"
+        assert res["status"] == "blocked"
+
+
 # ── 3. GB 50016 §7.2 High-Rise Fire Rescue Staging Pad & Podium-Tower Separation ──
 
 def test_fire_rescue_pad_pass_tight_parcel_and_podium_protrusion_fail():
@@ -534,6 +592,37 @@ def test_fire_rescue_pad_pass_tight_parcel_and_podium_protrusion_fail():
     )
     assert no_parcel["fire_rescue_pad"]["status"] == "insufficient_data"
     assert no_parcel["status"] == "ok"
+
+    # 5. Upper standoff bound (10.0m) succeeds when obstacles occupy 5.0..9.8m on both long sides
+    ten_m_res = solve_sunlight_and_fire(
+        buildings=[
+            {
+                "id": "tower_36m_10m",
+                "geometry": _rect_wgs84(lon, lat, -10, -8, 10, 8),
+                "height_m": 36.0,
+                "sensitivity": "commercial_exempt",
+            },
+            # Low kiosks blocking 5.0..9.8m standoff on both South (y=-17.8..-13.0) and North (y=13.0..17.8)
+            # Wait: kept >= 9.0m away? Place at x=0..1, y=17.2..17.8 (distance 9.2m >= 9.0m high_to_multi ok!)
+            # so d in (5.0, 6.5, 8.0, 9.5) all intersect y=17.2..17.8 (since 8 + 9.5 = 17.5 < 17.8!),
+            # while d = 10.0 starts at y = 18.0 > 17.8 -> unobstructed!
+            {
+                "id": "kiosk_north",
+                "geometry": _rect_wgs84(lon, lat, -1, 17.2, 1, 17.8),
+                "height_m": 4.0,
+                "sensitivity": "commercial_exempt",
+            },
+            {
+                "id": "kiosk_south",
+                "geometry": _rect_wgs84(lon, lat, -1, -17.8, 1, -17.2),
+                "height_m": 4.0,
+                "sensitivity": "commercial_exempt",
+            },
+        ],
+        parcel_boundary=_rect_wgs84(lon, lat, -45, -45, 45, 45),
+    )
+    assert ten_m_res["fire_rescue_pad"]["status"] == "ok"
+    assert ten_m_res["fire_rescue_pad"]["buildings"][0]["standoff_m"] == pytest.approx(10.0)
 
 
 def test_podium_tower_differential_fire_separation():
@@ -800,6 +889,11 @@ def test_raytrace_3d_offsite_sunlight_and_compare_25d_vs_3d():
     assert ex_row["post_hours"] < 2.0
     assert ex_row["delta_hours"] < 0.0
     assert ex_row["violation_type"] == "NEWLY_SUBSTANDARD"
+    # Proposed building is commercial_exempt -> sunlight_3d is not_applicable, overall blocked specifically for OFFSITE
+    assert res_3d["sunlight_3d"]["buildings"] == []
+    assert res_3d["sunlight_3d"]["status"] == "not_applicable"
+    assert res_3d["status"] == "blocked"
+    assert res_3d["reason_code"] == "OFFSITE_SUNLIGHT_3D_WORSENED"
 
     cmp_ok = compare_25d_vs_3d_sunlight(res_25d, res_3d)
     assert cmp_ok["matched_building_count"] == 1
@@ -827,13 +921,91 @@ def test_raytrace_3d_offsite_sunlight_and_compare_25d_vs_3d():
     assert cmp_empty["verdict_agreement"] is None
 
 
-def test_harness_modeling_router_bodies_accept_all_5_standard_days():
-    days = ("dahan", "dongzhi", "winter_solstice_north", "winter_solstice_south", "equinox")
-    for d in days:
+def test_raytrace_3d_onsite_targets_unworsened_substandard_and_exempt_only():
+    lon, lat = BEIJING
+    # (a) Unworsened existing substandard neighbor + distant compliant proposed building -> overall OK (matches Track-1)
+    unworsened_ir = build_scene_ir_from_geometries(
+        project_id="dual_unworsened",
+        site_boundary_wgs84=_rect_wgs84(lon, lat, -80, -30, 170, 170),
+        buildings=[
+            {
+                "building_id": "EX_OLD_BLOCKER",
+                "role": "existing",
+                "is_residential": False,
+                "podium_floors": 15,
+                "tower_floors": 0,
+                "floor_height_m": 3.0,
+                "geometry": _rect_wgs84(lon, lat, -55, 0, 5, 16),
+            },
+            {
+                "building_id": "EX_VICTIM",
+                "role": "existing",
+                "is_residential": True,
+                "podium_floors": 5,
+                "tower_floors": 0,
+                "floor_height_m": 3.0,
+                "geometry": _rect_wgs84(lon, lat, -12, 34, 12, 46),
+            },
+            {
+                "building_id": "PROP_FAR",
+                "role": "proposed",
+                "is_residential": True,
+                "podium_floors": 6,
+                "tower_floors": 0,
+                "floor_height_m": 3.0,
+                "geometry": _rect_wgs84(lon, lat, 120, 120, 140, 135),
+            },
+        ],
+    )
+    res_unworsened = raytrace_scene_3d(unworsened_ir, standard_day="dahan", required_hours=2.0, step_minutes=15)
+    assert [r["building_id"] for r in res_unworsened["sunlight_3d"]["buildings"]] == ["PROP_FAR"]
+    assert res_unworsened["sunlight_3d"]["status"] == "ok"
+    assert res_unworsened["offsite_sunlight_3d"]["status"] == "ok"
+    v_row = next(r for r in res_unworsened["offsite_sunlight_3d"]["buildings"] if r["building_id"] == "EX_VICTIM")
+    assert v_row["baseline_hours"] < 2.0
+    assert v_row["post_hours"] == pytest.approx(v_row["baseline_hours"], abs=1e-4)
+    assert v_row["violation_type"] is None
+    assert res_unworsened["status"] == "ok"
+    assert res_unworsened["reason_code"] == "OK"
+
+    # (b) All-existing commercial-only scene -> never falls back to evaluating exempt malls
+    exempt_only_ir = build_scene_ir_from_geometries(
+        project_id="exempt_only",
+        site_boundary_wgs84=_rect_wgs84(lon, lat, -60, -60, 60, 60),
+        buildings=[{
+            "building_id": "EX_MALL",
+            "role": "existing",
+            "is_residential": False,
+            "podium_floors": 4,
+            "tower_floors": 0,
+            "floor_height_m": 4.0,
+            "geometry": _rect_wgs84(lon, lat, -15, -10, 15, 10),
+        }],
+    )
+    exempt_res = raytrace_scene_3d(exempt_only_ir, standard_day="dahan", step_minutes=15)
+    assert exempt_res["sunlight_3d"]["buildings"] == []
+    assert exempt_res["sunlight_3d"]["status"] == "not_applicable"
+    assert exempt_res["status"] == "ok"
+
+
+def test_harness_modeling_router_bodies_standard_day_validation():
+    all_5_days = ("dahan", "dongzhi", "winter_solstice_north", "winter_solstice_south", "equinox")
+    for d in all_5_days:
         assert Raytrace3DBody(project_id="p1", standard_day=d).standard_day == d
+
+    with pytest.raises(ValidationError):
+        Raytrace3DBody(project_id="p1", standard_day="summer_solstice_invalid")
+
+    # DCC export / live sync bodies strictly enforce dahan/dongzhi to avoid silent wrong-physics sun exports
+    for d in ("dahan", "dongzhi"):
         assert SketchUpExportBody(project_id="p1", standard_day=d).standard_day == d
         assert BlenderExportBody(project_id="p1", standard_day=d).standard_day == d
         assert BridgeSyncBody(project_id="p1", standard_day=d).standard_day == d
 
-    with pytest.raises(ValidationError):
-        Raytrace3DBody(project_id="p1", standard_day="summer_solstice_invalid")
+    for unsupported_dcc_day in ("winter_solstice_north", "winter_solstice_south", "equinox"):
+        with pytest.raises(ValidationError):
+            SketchUpExportBody(project_id="p1", standard_day=unsupported_dcc_day)
+        with pytest.raises(ValidationError):
+            BlenderExportBody(project_id="p1", standard_day=unsupported_dcc_day)
+        with pytest.raises(ValidationError):
+            BridgeSyncBody(project_id="p1", standard_day=unsupported_dcc_day)

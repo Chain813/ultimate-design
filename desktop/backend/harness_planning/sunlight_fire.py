@@ -555,7 +555,7 @@ def _evaluate_fire_rescue_pads(
 
             min_d = max(5.0, protrusion + 0.1)
             standoffs: list[float] = []
-            for raw_d in (5.0, 6.5, 8.0, 9.5):
+            for raw_d in (5.0, 6.5, 8.0, 9.5, 10.0):
                 d_val = max(min_d, min(10.0, raw_d))
                 if d_val <= 10.0 + 1e-6 and all(abs(d_val - prev) > 1e-4 for prev in standoffs):
                     standoffs.append(d_val)
@@ -700,16 +700,17 @@ def solve_sunlight_and_fire(
         )
 
     day_cfg = STANDARD_DAYS[day_key]
+    base_req_h = (
+        float(required_hours)
+        if _num(required_hours) and float(required_hours) >= 0.0
+        else float(day_cfg["default_required_hours"])
+    )
     old_city_relaxation_applied = False
     if bool(is_old_city_renewal) and day_key == "dahan" and explicit_required_hours is None:
         req_h = 1.0
         old_city_relaxation_applied = True
     else:
-        req_h = (
-            float(required_hours)
-            if _num(required_hours) and float(required_hours) >= 0.0
-            else float(day_cfg["default_required_hours"])
-        )
+        req_h = base_req_h
     step_min = max(5, min(60, int(step_minutes)))
     sill_h = max(0.0, min(3.0, float(sill_height_m or 0.0)))
 
@@ -851,6 +852,7 @@ def solve_sunlight_and_fire(
     # ------------------------------------------------------------------
     start_h = float(day_cfg["window_start_h"])
     end_h = float(day_cfg["window_end_h"])
+    ss_day_key = "dongzhi" if site_lat_deg >= 0.0 else "winter_solstice_south"
 
     # On-site sunlight focuses on proposed habitable buildings (or all residential if no proposed)
     if proposed:
@@ -864,17 +866,52 @@ def solve_sunlight_and_fire(
     }
     all_casters = [(i, b["parts_proj"]) for i, b in enumerate(all_bldgs)]
 
-    unobstructed_steps, blocker_hits, effective_step_count, dt_h = _evaluate_sunshine_window(
-        caster_entries=all_casters,
-        target_indices=target_indices,
-        sample_points_by_idx=sample_points_by_idx,
-        site_lat_deg=site_lat_deg,
-        decl_deg=decl_deg,
-        start_h=start_h,
-        end_h=end_h,
-        step_min=step_min,
-        sill_h=sill_h,
-    )
+    # Group on-site targets by statutory evaluation day (`special_sensitive` -> winter solstice >= 3.0h, never relaxed)
+    onsite_by_eval_day: dict[str, list[int]] = {}
+    onsite_req_by_idx: dict[int, float] = {}
+    onsite_day_by_idx: dict[int, str] = {}
+    for ti in target_indices:
+        if all_bldgs[ti]["sensitivity"] == "special_sensitive":
+            ek = ss_day_key
+            t_req = max(3.0, base_req_h)
+        else:
+            ek = day_key
+            t_req = req_h
+        onsite_by_eval_day.setdefault(ek, []).append(ti)
+        onsite_req_by_idx[ti] = t_req
+        onsite_day_by_idx[ti] = ek
+
+    unobstructed_steps: dict[int, list[int]] = {}
+    blocker_hits: dict[int, dict[int, int]] = {}
+    dt_h = step_min / 60.0
+    effective_step_count: int | None = None
+
+    for ek, idxs in onsite_by_eval_day.items():
+        ecfg = STANDARD_DAYS[ek]
+        e_steps, e_hits, e_eff, e_dt = _evaluate_sunshine_window(
+            caster_entries=all_casters,
+            target_indices=idxs,
+            sample_points_by_idx=sample_points_by_idx,
+            site_lat_deg=site_lat_deg,
+            decl_deg=float(ecfg["declination_deg"]),
+            start_h=float(ecfg["window_start_h"]),
+            end_h=float(ecfg["window_end_h"]),
+            step_min=step_min,
+            sill_h=sill_h,
+        )
+        unobstructed_steps.update(e_steps)
+        blocker_hits.update(e_hits)
+        dt_h = e_dt
+        if ek == day_key:
+            effective_step_count = e_eff
+
+    if effective_step_count is None:
+        n_req_steps = max(1, int(round((end_h - start_h) / dt_h)))
+        effective_step_count = sum(
+            1
+            for k in range(n_req_steps)
+            if solar_position(site_lat_deg, decl_deg, start_h + (k + 0.5) * dt_h)[0] > MIN_SOLAR_ALTITUDE_DEG
+        )
 
     # Optional West-facade afternoon solar exposure (13:00-17:00, alpha > 5 deg) for low latitudes (|lat| <= 28)
     west_exposure_by_idx: dict[int, float | None] = {ti: None for ti in target_indices}
@@ -974,7 +1011,9 @@ def solve_sunlight_and_fire(
             if dom_b["height_m"] > 0.0:
                 spacing_ratio = round(dist_l / dom_b["height_m"], 3)
 
-        b_status = "ok" if sun_h + 1e-6 >= req_h else "blocked"
+        target_req_h = onsite_req_by_idx[i]
+        target_day_key = onsite_day_by_idx[i]
+        b_status = "ok" if sun_h + 1e-6 >= target_req_h else "blocked"
         if b_status == "ok":
             passed_count += 1
         else:
@@ -993,12 +1032,13 @@ def solve_sunlight_and_fire(
             "sensitivity": b["sensitivity"],
             "height_m": b["height_m"],
             "is_residential": True,
+            "standard_day_evaluated": target_day_key,
             "sunshine_hours": sun_h,
             "avg_sunshine_hours": avg_h,
             "max_sunshine_hours": max_h,
             "west_facade_exposure_hours": west_h,
             "sample_point_count": len(pt_hours),
-            "required_hours": req_h,
+            "required_hours": target_req_h,
             "spacing_ratio": spacing_ratio,
             "dominant_blocker_id": dom_id,
             "status": b_status,
@@ -1026,7 +1066,6 @@ def solve_sunlight_and_fire(
             if b["role"] == "context" and b["sensitivity"] != "commercial_exempt"
         ]
         if non_exempt_ctx:
-            ss_day_key = "dongzhi" if site_lat_deg >= 0.0 else "winter_solstice_south"
             ctx_samples = {
                 i: _sample_equatorward_facade_points(all_bldgs[i]["proj_geom"], lat_deg=site_lat_deg)
                 for i in non_exempt_ctx
@@ -1040,7 +1079,7 @@ def solve_sunlight_and_fire(
             for ci in non_exempt_ctx:
                 if all_bldgs[ci]["sensitivity"] == "special_sensitive":
                     ek = ss_day_key
-                    t_req = max(3.0, req_h)
+                    t_req = max(3.0, base_req_h)
                 else:
                     ek = day_key
                     t_req = req_h

@@ -942,7 +942,20 @@ def raytrace_scene_3d(
     sun_dir_arr = np.asarray(sun_dirs, dtype=np.float64)
     n_sun = len(sun_dir_arr)
 
-    targets = [b for b in buildings if b.get("is_residential")] or buildings
+    proposed_bldgs = [
+        b for b in buildings
+        if str(b.get("role") or "proposed").strip().lower() != "existing"
+    ]
+
+    def _is_onsite_sunlight_target(b: dict[str, Any]) -> bool:
+        if str(b.get("sensitivity") or "").strip().lower() == "commercial_exempt":
+            return False
+        return bool(b.get("is_residential"))
+
+    if proposed_bldgs:
+        targets = [b for b in proposed_bldgs if _is_onsite_sunlight_target(b)]
+    else:
+        targets = [b for b in buildings if _is_onsite_sunlight_target(b)]
     sunlight_rows: list[dict[str, Any]] = []
     overlay_features: list[dict[str, Any]] = []
     passed_count = 0
@@ -1005,7 +1018,7 @@ def raytrace_scene_3d(
                 },
             })
 
-    sun_status = "blocked" if blocked_count > 0 else ("ok" if sunlight_rows else "insufficient_data")
+    sun_status = "blocked" if blocked_count > 0 else ("ok" if sunlight_rows else "not_applicable")
     avg_sun_h = round(sum(all_bldg_avgs) / len(all_bldg_avgs), 2) if all_bldg_avgs else None
 
     # ------------------------------------------------------------------
