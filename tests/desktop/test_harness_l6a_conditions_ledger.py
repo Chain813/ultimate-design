@@ -638,12 +638,21 @@ def test_subkey_canonicalization_non_string_resilience_and_string_coercion(proje
     assert eff_dup["road_setbacks_m"] == {"arterial": 14.0}
     assert "road_setbacks_m" in meta_dup["clamped_fields"]
 
-    # required_facilities_m2 whitespace canonicalization + non-numeric resilience
+    # required_facilities_m2 whitespace & case canonicalization + non-numeric resilience
     eff_fac, meta_fac = resolve_effective_planning_conditions(
         folder, PID, {"required_facilities_m2": {" kindergarten_m2 ": "1800", 2: "bad"}},
     )
     assert eff_fac["required_facilities_m2"] == {"kindergarten_m2": 3200.0}
     assert "required_facilities_m2" in meta_fac["clamped_fields"]
+
+    eff_fac_case, meta_fac_case = resolve_effective_planning_conditions(
+        folder, PID, {"required_facilities_m2": {"Kindergarten_M2": 1800.0}},
+    )
+    assert eff_fac_case["required_facilities_m2"] == {"kindergarten_m2": 3200.0}
+    assert "required_facilities_m2" in meta_fac_case["clamped_fields"]
+    assert normalize_conditions_dict({"required_facilities_m2": {"Kindergarten_M2": 3200.0}})["required_facilities_m2"] == {
+        "kindergarten_m2": 3200.0,
+    }
 
     # Numeric strings & whitespace-only protected_heritage_notes
     eff_str, meta_str = resolve_effective_planning_conditions(
@@ -691,6 +700,11 @@ def test_cross_clause_number_theft_prevention_and_provenance_dedup_and_drop(proj
             "clause_5.docx",
             "容积率不低于1.0，不大于2.2。",
             {"min_far": 1.0, "max_far": 2.2, "max_height_m": None, "min_setback_m": None},
+        ),
+        (
+            "clause_6_en_periods.docx",
+            "Max FAR <= 3.0. Min FAR >= 1.2.",
+            {"max_far": 3.0, "min_far": 1.2, "max_height_m": None, "min_setback_m": None},
         ),
     ]
     for fname, text, expected in cases:

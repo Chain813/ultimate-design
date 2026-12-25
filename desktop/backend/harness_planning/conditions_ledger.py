@@ -64,7 +64,7 @@ _EXACT_BOOL_FIELDS = ("is_old_city_renewal", "allow_pops_bonus")
 _WS = r"[ \t\u3000]{0,4}"
 _WS1 = r"[ \t\u3000]{1,4}"
 _SEP = r"[ \t\u3000]{0,4}(?:[:：为][ \t\u3000]{0,4})?"
-_NUM = r"(?P<val>[0-9]{1,7}(?:\.[0-9]{1,4})?)(?![0-9.])"
+_NUM = r"(?P<val>[0-9]{1,7}(?:\.[0-9]{1,4})?)(?![0-9]|\.[0-9])"
 _FAR_NO_UNIT = (
     r"(?![ \t\u3000]{0,4}(?:%|％|米|m(?![a-zA-Z0-9])|m2|m²|㎡|平方米|个|车位|/[ \t\u3000]{0,4}100))"
 )
@@ -261,10 +261,13 @@ def resolve_project_dir_readonly(
 
     try:
         root_resolved = Path(root).resolve()
-        cand = (root_resolved / clean_pid).resolve()
+        raw_cand = root_resolved / clean_pid
+        if raw_cand.is_symlink() or raw_cand.is_junction():
+            return None
+        cand = raw_cand.resolve()
     except OSError:
         return None
-    if cand.parent != root_resolved:
+    if cand != raw_cand or cand.parent != root_resolved:
         return None
     return cand if cand.is_dir() else None
 
@@ -331,7 +334,7 @@ def normalize_conditions_dict(raw: dict[str, Any] | None) -> dict[str, Any]:
         if not isinstance(raw_fac, dict):
             raise ValueError("规划条件 required_facilities_m2 必须为字典")
         for fk, fv_raw in raw_fac.items():
-            fk_clean = fk.strip() if isinstance(fk, str) else fk
+            fk_clean = fk.strip().lower()[:40] if isinstance(fk, str) else fk
             if fk_clean not in ALLOWED_FACILITY_KEYS:
                 raise ValueError(f"不支持的配套设施键名: {fk}")
             if fv_raw is None or fv_raw == "":
@@ -1155,10 +1158,7 @@ def resolve_effective_planning_conditions(
             for raw_k, raw_v in caller_raw.items():
                 if raw_k is None or isinstance(raw_k, bool):
                     continue
-                if dict_key == "road_setbacks_m":
-                    ck = str(raw_k).strip().lower()[:40]
-                else:
-                    ck = str(raw_k).strip()
+                ck = str(raw_k).strip().lower()[:40]
                 if not ck:
                     continue
                 cv = _opt_float(raw_v)
