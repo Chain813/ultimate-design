@@ -481,7 +481,7 @@ export interface GlobalRegulationPackItem {
   representative_cities: string[];
   source_standards: string[];
   solar: Record<string, unknown>;
-  parameters: Record<string, unknown>;
+  parameters?: Record<string, unknown>;
 }
 
 export interface GlobalRegulationPacksResponse {
@@ -690,7 +690,12 @@ export function extractPlanningConditionsDraft(
 }
 
 export function lockPlanningConditions(
-  payload: { project_id: string; conditions: Record<string, unknown>; provenance?: unknown[]; note?: string },
+  payload: {
+    project_id: string;
+    conditions: Record<string, unknown>;
+    provenance?: PlanningConditionProvenanceItem[];
+    note?: string;
+  },
   signal?: AbortSignal,
 ): Promise<PlanningConditionsMutationResponse> {
   return apiPost<PlanningConditionsMutationResponse>(`${planningBase}/conditions/lock`, payload, { signal });

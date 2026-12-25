@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildPlanningConditionsPayload,
   BUILDING_SENSITIVITY_LABELS,
+  CONDITION_FIELD_LABELS,
+  conditionsRecordToForm,
+  EMPTY_CONDITIONS_FORM,
   extractGlobalRegulationsOverlay,
   extractSunlightFireOverlay,
   formatConditionsLockBadge,
   formatOffsiteSunlightDelta,
+  formatOperatorMetricValue,
   GLOBAL_SOLAR_DAY_OPTIONS,
   normalizePlanningSubTab,
   PLANNING_SOLVER_TABS,
@@ -330,5 +335,120 @@ test("overlay color() maps L6-A fire rescue pad and statutory breach layers accu
   ]) {
     assert.deepEqual(color(mk({ layer }), "", true), [215, 0, 21, 95], `expected crimson fill for ${layer}`);
     assert.deepEqual(color(mk({ layer }), "", false), [215, 0, 21, 245], `expected crimson stroke for ${layer}`);
+    assert.deepEqual(
+      color(mk({ kind: layer }), "", false),
+      [215, 0, 21, 245],
+      `expected crimson stroke for kind=${layer}`,
+    );
   }
+});
+
+test("conditions form helpers preserve 0, convert blanks to null, preserve extraConditions, and validate min_far <= max_far", () => {
+  assert.equal(CONDITION_FIELD_LABELS.max_far, "容积率上限");
+  assert.equal(CONDITION_FIELD_LABELS.landuse_code, "用地性质代码");
+  assert.deepEqual(EMPTY_CONDITIONS_FORM, {
+    landuse_code: "",
+    max_far: "",
+    min_far: "",
+    max_density_pct: "",
+    min_green_ratio_pct: "",
+    max_height_m: "",
+    min_setback_m: "",
+    parking_per_100m2: "",
+  });
+
+  // conditionsRecordToForm preserves real 0 and maps null/undefined/NaN to ""
+  assert.deepEqual(conditionsRecordToForm(null), EMPTY_CONDITIONS_FORM);
+  assert.deepEqual(
+    conditionsRecordToForm({
+      landuse_code: "R21",
+      max_far: 2.2,
+      min_far: null,
+      max_density_pct: 32.5,
+      min_green_ratio_pct: 0,
+      max_height_m: Number.NaN,
+      min_setback_m: 0,
+      parking_per_100m2: 0,
+    }),
+    {
+      landuse_code: "R21",
+      max_far: "2.2",
+      min_far: "",
+      max_density_pct: "32.5",
+      min_green_ratio_pct: "0",
+      max_height_m: "",
+      min_setback_m: "0",
+      parking_per_100m2: "0",
+    },
+  );
+
+  // buildPlanningConditionsPayload preserves 0, converts blanks to null, uppercases landuse_code, keeps extraConditions
+  const built = buildPlanningConditionsPayload(
+    {
+      landuse_code: "  r21 ",
+      max_far: "2.2",
+      min_far: "1.0",
+      max_density_pct: "",
+      min_green_ratio_pct: "0",
+      max_height_m: "24",
+      min_setback_m: "0",
+      parking_per_100m2: "0",
+    },
+    {
+      required_facilities_m2: { kindergarten_m2: 3200 },
+      is_old_city_renewal: true,
+    },
+  );
+  assert.equal(built.error, null);
+  assert.deepEqual(built.conditions, {
+    required_facilities_m2: { kindergarten_m2: 3200 },
+    is_old_city_renewal: true,
+    landuse_code: "R21",
+    max_far: 2.2,
+    min_far: 1.0,
+    max_density_pct: null,
+    min_green_ratio_pct: 0,
+    max_height_m: 24,
+    min_setback_m: 0,
+    parking_per_100m2: 0,
+  });
+
+  // Rejects min_far > max_far
+  const badFarOrder = buildPlanningConditionsPayload({
+    ...EMPTY_CONDITIONS_FORM,
+    min_far: "3.0",
+    max_far: "2.2",
+  });
+  assert.equal(badFarOrder.conditions, null);
+  assert.ok(badFarOrder.error && /min_far|下限/.test(badFarOrder.error));
+
+  // Accepts min_far === max_far
+  const equalFar = buildPlanningConditionsPayload({
+    ...EMPTY_CONDITIONS_FORM,
+    min_far: "2.0",
+    max_far: "2.0",
+  });
+  assert.equal(equalFar.error, null);
+  assert.equal(equalFar.conditions?.min_far, 2.0);
+  assert.equal(equalFar.conditions?.max_far, 2.0);
+
+  // Rejects non-numeric text
+  const invalidNum = buildPlanningConditionsPayload({
+    ...EMPTY_CONDITIONS_FORM,
+    max_height_m: "abc",
+  });
+  assert.equal(invalidNum.conditions, null);
+  assert.ok(invalidNum.error && invalidNum.error.includes("建筑限高"));
+
+  // formatOperatorMetricValue never converts null/undefined/NaN to 0 and preserves real 0
+  assert.equal(formatOperatorMetricValue(null), "数据不足");
+  assert.equal(formatOperatorMetricValue(undefined), "数据不足");
+  assert.equal(formatOperatorMetricValue(Number.NaN), "数据不足");
+  assert.equal(formatOperatorMetricValue(""), "数据不足");
+  assert.equal(formatOperatorMetricValue(0), "0");
+  assert.equal(formatOperatorMetricValue(12.345), "12.35");
+  assert.equal(formatOperatorMetricValue(true), "是");
+  assert.equal(formatOperatorMetricValue(false), "否");
+  assert.equal(formatOperatorMetricValue("R21"), "R21");
+  assert.equal(formatOperatorMetricValue({ nested: 1 }), "");
 });

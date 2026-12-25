@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { Map as MapLibre } from "maplibre-gl";
 import { Crosshair, FileSearch, Globe, Lock, Plus, RefreshCw, ShieldCheck, Trash2, Unlock } from "lucide-react";
 import type { Project } from "./contract";
@@ -40,8 +40,12 @@ import {
   type VillageCategory,
 } from "./planningClient";
 import {
+  buildPlanningConditionsPayload,
   BUILDING_SENSITIVITY_LABELS,
+  CONDITION_FIELD_LABELS,
+  conditionsRecordToForm,
   describeThreeLinesCheck,
+  EMPTY_CONDITIONS_FORM,
   extractBuildingsFromWorkspace,
   extractDistrictFabricOverlay,
   extractGlobalRegulationsOverlay,
@@ -54,6 +58,7 @@ import {
   formatL4Metric,
   formatL4Percent,
   formatOffsiteSunlightDelta,
+  formatOperatorMetricValue,
   GLOBAL_SOLAR_DAY_OPTIONS,
   normalizePlanningSubTab,
   parseOptionalGeoJson,
@@ -64,6 +69,7 @@ import {
   summarizeGlobalRegulations,
   VILLAGE_CATEGORY_LABELS,
   VILLAGE_CATEGORY_RULES,
+  type ConditionsFormState,
   type PlanningSolverTab,
 } from "./l4Logic";
 import type { HarnessWorkspaceState } from "./workspaceState";
@@ -80,65 +86,8 @@ const LOCK_BADGE_TONE: Record<"ok" | "warn" | "neutral", string> = {
   neutral: "bg-[var(--surface-secondary,#efeff4)] text-[var(--label-secondary,#6e6e73)]",
 };
 
-const CONDITION_FIELD_LABELS: Record<string, string> = {
-  landuse_code: "用地性质代码",
-  max_far: "容积率上限",
-  min_far: "容积率下限",
-  max_density_pct: "建筑密度上限",
-  min_green_ratio_pct: "绿地率下限",
-  max_height_m: "建筑限高",
-  min_setback_m: "退线距离下限",
-  parking_per_100m2: "车位配建",
-  is_old_city_renewal: "旧区改建属性",
-  allow_pops_bonus: "公共空间容积率奖励",
-  required_facilities_m2: "配套设施面积",
-  road_setbacks_m: "道路分类退界",
-};
-
-interface ConditionsFormState {
-  landuse_code: string;
-  max_far: string;
-  min_far: string;
-  max_density_pct: string;
-  min_green_ratio_pct: string;
-  max_height_m: string;
-  min_setback_m: string;
-  parking_per_100m2: string;
-}
-
-const EMPTY_CONDITIONS_FORM: ConditionsFormState = {
-  landuse_code: "",
-  max_far: "",
-  min_far: "",
-  max_density_pct: "",
-  min_green_ratio_pct: "",
-  max_height_m: "",
-  min_setback_m: "",
-  parking_per_100m2: "",
-};
-
-function conditionsRecordToForm(conditions: Record<string, unknown> | null | undefined): ConditionsFormState {
-  if (!conditions || typeof conditions !== "object") return { ...EMPTY_CONDITIONS_FORM };
-  const asNumStr = (v: unknown) =>
-    typeof v === "number" && Number.isFinite(v) ? String(v) : "";
-  return {
-    landuse_code: typeof conditions.landuse_code === "string" ? conditions.landuse_code : "",
-    max_far: asNumStr(conditions.max_far),
-    min_far: asNumStr(conditions.min_far),
-    max_density_pct: asNumStr(conditions.max_density_pct),
-    min_green_ratio_pct: asNumStr(conditions.min_green_ratio_pct),
-    max_height_m: asNumStr(conditions.max_height_m),
-    min_setback_m: asNumStr(conditions.min_setback_m),
-    parking_per_100m2: asNumStr(conditions.parking_per_100m2),
-  };
-}
-
-function formatOperatorMetricValue(v: unknown): string {
-  if (v === null || v === undefined) return "数据不足";
-  if (typeof v === "number") return Number.isFinite(v) ? String(Number(v.toFixed(2))) : "数据不足";
-  if (typeof v === "boolean") return v ? "是" : "否";
-  if (typeof v === "string") return v || "数据不足";
-  return "";
+function isAbortError(err: unknown): boolean {
+  return typeof err === "object" && err !== null && (err as { name?: unknown }).name === "AbortError";
 }
 
 function StatusPill({ status, text }: { status: string | null | undefined; text?: string }) {
@@ -257,6 +206,39 @@ export function PlanningSolversPane({
   const [condNote, setCondNote] = useState("");
   const [loadingGlobalMeta, setLoadingGlobalMeta] = useState(false);
 
+  // Concurrency, abort, and stale-project guards
+  const activeProjectRef = useRef(project.project);
+  activeProjectRef.current = project.project;
+  const prevProjectRef = useRef(project.project);
+  const actionCtrlRef = useRef<AbortController | null>(null);
+  const metaCtrlRef = useRef<AbortController | null>(null);
+  const metaSeqRef = useRef(0);
+  const tabRefs = useRef<Partial<Record<PlanningSolverTab, HTMLButtonElement | null>>>({});
+
+  const beginAction = (label: string): { ctrl: AbortController; reqProjectId: string } | null => {
+    if (actionCtrlRef.current) return null;
+    const ctrl = new AbortController();
+    actionCtrlRef.current = ctrl;
+    setBusy(label);
+    setError("");
+    setNotice("");
+    return { ctrl, reqProjectId: activeProjectRef.current };
+  };
+
+  const finishAction = (ctrl: AbortController) => {
+    if (actionCtrlRef.current === ctrl) {
+      actionCtrlRef.current = null;
+      setBusy("");
+    }
+  };
+
+  const supersedeMetaLoads = useCallback(() => {
+    metaCtrlRef.current?.abort();
+    metaCtrlRef.current = null;
+    metaSeqRef.current += 1;
+    setLoadingGlobalMeta(false);
+  }, []);
+
   const syncConditionFormFromRecord = useCallback((rec: PlanningConditionsRecord | null | undefined) => {
     if (!rec) {
       setCondForm({ ...EMPTY_CONDITIONS_FORM });
@@ -269,6 +251,49 @@ export function PlanningSolversPane({
     setActiveProvenance(Array.isArray(rec.provenance) ? rec.provenance : []);
   }, []);
 
+  // Abort any in-flight requests on unmount
+  useEffect(() => {
+    return () => {
+      actionCtrlRef.current?.abort();
+      actionCtrlRef.current = null;
+      metaCtrlRef.current?.abort();
+      metaCtrlRef.current = null;
+      metaSeqRef.current += 1;
+    };
+  }, []);
+
+  // Reset all project-scoped state & abort stale in-flight requests when switching projects
+  useEffect(() => {
+    activeProjectRef.current = project.project;
+    if (prevProjectRef.current === project.project) return;
+    prevProjectRef.current = project.project;
+    actionCtrlRef.current?.abort();
+    actionCtrlRef.current = null;
+    metaCtrlRef.current?.abort();
+    metaCtrlRef.current = null;
+    metaSeqRef.current += 1;
+    setParcels([]);
+    setPickedRef("");
+    setBusy("");
+    setError("");
+    setNotice("");
+    setSunFireResult(null);
+    setThreeLinesResult(null);
+    setFabricResult(null);
+    setRuralResult(null);
+    setSavedPlans([]);
+    setPacksState(null);
+    setSelectedPackId("");
+    setFrontRoadWidthStr("");
+    setGlobalEvalResult(null);
+    setConditionsState(null);
+    setCondForm({ ...EMPTY_CONDITIONS_FORM });
+    setExtraConditions({});
+    setActiveProvenance([]);
+    setCondNote("");
+    setLoadingGlobalMeta(false);
+  }, [project.project]);
+
   // Honor external subtab jump (e.g. CommandPalette)
   useEffect(() => {
     const target = normalizePlanningSubTab(initialSubTab);
@@ -276,10 +301,10 @@ export function PlanningSolversPane({
   }, [initialSubTab, launchNonce]);
 
   const loadRuralPlans = useCallback(
-    async (signal?: AbortSignal) => {
+    async (signal?: AbortSignal, reqProjectId = project.project) => {
       try {
-        const res = await listRuralVillagePlans(project.project, 30, signal);
-        if (!signal?.aborted) {
+        const res = await listRuralVillagePlans(reqProjectId, 30, signal);
+        if (!signal?.aborted && activeProjectRef.current === reqProjectId) {
           setSavedPlans(Array.isArray(res?.items) ? res.items : []);
         }
       } catch {
@@ -292,29 +317,51 @@ export function PlanningSolversPane({
   // Load real project parcels + persisted rural plans only when this pane is active
   useEffect(() => {
     if (!active) return;
+    const reqProjectId = project.project;
     const ctrl = new AbortController();
-    listS4Parcels(project.project, ctrl.signal)
+    listS4Parcels(reqProjectId, ctrl.signal)
       .then((res) => {
-        if (!ctrl.signal.aborted) {
+        if (!ctrl.signal.aborted && activeProjectRef.current === reqProjectId) {
           setParcels(Array.isArray(res?.parcels) ? res.parcels : []);
         }
       })
       .catch(() => {
         // Project may rely directly on workspace DuckDB buildings/layers
       });
-    void loadRuralPlans(ctrl.signal);
+    void loadRuralPlans(ctrl.signal, reqProjectId);
     return () => ctrl.abort();
   }, [active, project.project, loadRuralPlans]);
 
+  // Refresh planning conditions state ONLY (without re-fetching packs or clobbering selectedPackId)
+  const refreshConditionsState = useCallback(
+    async (signal: AbortSignal, reqProjectId: string, syncForm = false) => {
+      const data = await fetchPlanningConditionsState(reqProjectId, signal);
+      if (signal.aborted || activeProjectRef.current !== reqProjectId) return null;
+      setConditionsState(data);
+      if (syncForm) {
+        syncConditionFormFromRecord(data.locked ?? data.latest_draft);
+      }
+      return data;
+    },
+    [syncConditionFormFromRecord],
+  );
+
   const loadGlobalStatutoryMeta = useCallback(
-    async (signal?: AbortSignal, syncForm = true) => {
+    async (syncForm = true) => {
+      metaCtrlRef.current?.abort();
+      const ctrl = new AbortController();
+      metaCtrlRef.current = ctrl;
+      const seq = ++metaSeqRef.current;
+      const reqProjectId = project.project;
       setLoadingGlobalMeta(true);
       try {
         const [packsRes, condRes] = await Promise.allSettled([
-          fetchGlobalRegulationPacks(project.project, signal),
-          fetchPlanningConditionsState(project.project, signal),
+          fetchGlobalRegulationPacks(reqProjectId, ctrl.signal),
+          fetchPlanningConditionsState(reqProjectId, ctrl.signal),
         ]);
-        if (signal?.aborted) return;
+        if (ctrl.signal.aborted || metaSeqRef.current !== seq || activeProjectRef.current !== reqProjectId) {
+          return;
+        }
         const loadErrors: string[] = [];
         if (packsRes.status === "fulfilled" && packsRes.value) {
           const data = packsRes.value;
@@ -324,28 +371,29 @@ export function PlanningSolversPane({
               data.active_pack_id || data.recommended_pack_id || data.packs?.[0]?.pack_id || "",
             );
           }
-        } else if (packsRes.status === "rejected") {
-          const reason = packsRes.reason;
-          if (!(reason instanceof Error && reason.name === "AbortError")) {
-            loadErrors.push(reason instanceof Error ? reason.message : "加载全球法规规则包失败");
-          }
+        } else if (packsRes.status === "rejected" && !isAbortError(packsRes.reason)) {
+          loadErrors.push(
+            packsRes.reason instanceof Error ? packsRes.reason.message : "加载全球法规规则包失败",
+          );
         }
         if (condRes.status === "fulfilled" && condRes.value) {
           setConditionsState(condRes.value);
           if (syncForm) {
             syncConditionFormFromRecord(condRes.value.locked ?? condRes.value.latest_draft);
           }
-        } else if (condRes.status === "rejected") {
-          const reason = condRes.reason;
-          if (!(reason instanceof Error && reason.name === "AbortError")) {
-            loadErrors.push(reason instanceof Error ? reason.message : "加载规划条件台账失败");
-          }
+        } else if (condRes.status === "rejected" && !isAbortError(condRes.reason)) {
+          loadErrors.push(
+            condRes.reason instanceof Error ? condRes.reason.message : "加载规划条件台账失败",
+          );
         }
         if (loadErrors.length > 0) {
           setError(loadErrors.join("；"));
         }
       } finally {
-        if (!signal?.aborted) {
+        if (metaCtrlRef.current === ctrl) {
+          metaCtrlRef.current = null;
+        }
+        if (!ctrl.signal.aborted && metaSeqRef.current === seq && activeProjectRef.current === reqProjectId) {
           setLoadingGlobalMeta(false);
         }
       }
@@ -356,10 +404,11 @@ export function PlanningSolversPane({
   // Lazy-load Global Regulation Packs & Planning Conditions strictly when active && subTab === "global_regulations"
   useEffect(() => {
     if (!active || subTab !== "global_regulations") return;
-    const ctrl = new AbortController();
-    void loadGlobalStatutoryMeta(ctrl.signal, true);
-    return () => ctrl.abort();
-  }, [active, subTab, loadGlobalStatutoryMeta]);
+    void loadGlobalStatutoryMeta(true);
+    return () => {
+      supersedeMetaLoads();
+    };
+  }, [active, subTab, loadGlobalStatutoryMeta, supersedeMetaLoads]);
 
   const workspaceBuildings = useMemo(() => extractBuildingsFromWorkspace(workspace), [workspace]);
   const planningParcels = useMemo(() => extractParcelsForPlanning(parcels, workspace), [parcels, workspace]);
@@ -393,51 +442,60 @@ export function PlanningSolversPane({
 
   // ① Run Sunlight & Fire
   const handleRunSunlightFire = async () => {
-    setBusy("正在计算日照阴影与消防间距");
-    setError("");
-    setNotice("");
+    const flight = beginAction("正在计算日照阴影与消防间距");
+    if (!flight) return;
+    const { ctrl, reqProjectId } = flight;
     try {
       const reqHours = parseOptionalNumber(requiredHoursStr);
       const laneW = parseOptionalNumber(fireLaneWidthStr);
-      const res = await solveSunlightAndFire({
-        project_id: project.project,
-        ...(workspaceBuildings.length > 0 ? { buildings: workspaceBuildings } : {}),
-        ...(workspace.latestMassing?.parcel_geometry
-          ? { parcel_boundary: workspace.latestMassing.parcel_geometry }
-          : planningParcels[0]?.geometry
-          ? { parcel_boundary: planningParcels[0].geometry }
-          : {}),
-        include_workspace_buildings: includeWorkspaceBuildings,
-        standard_day: standardDay,
-        climate_zone: climateZone || null,
-        required_hours: reqHours ?? null,
-        step_minutes: 15,
-        fire_lane_width_m: laneW ?? null,
-        untagged_context_policy: untaggedContextPolicy,
-        is_old_city_renewal: isOldCityRenewal,
-        check_offsite_impact: true,
-        check_fire_rescue_pad: true,
-        persist: true,
-      });
+      const res = await solveSunlightAndFire(
+        {
+          project_id: reqProjectId,
+          ...(workspaceBuildings.length > 0 ? { buildings: workspaceBuildings } : {}),
+          ...(workspace.latestMassing?.parcel_geometry
+            ? { parcel_boundary: workspace.latestMassing.parcel_geometry }
+            : planningParcels[0]?.geometry
+            ? { parcel_boundary: planningParcels[0].geometry }
+            : {}),
+          include_workspace_buildings: includeWorkspaceBuildings,
+          standard_day: standardDay,
+          climate_zone: climateZone || null,
+          required_hours: reqHours ?? null,
+          step_minutes: 15,
+          fire_lane_width_m: laneW ?? null,
+          untagged_context_policy: untaggedContextPolicy,
+          is_old_city_renewal: isOldCityRenewal,
+          check_offsite_impact: true,
+          check_fire_rescue_pad: true,
+          persist: true,
+        },
+        ctrl.signal,
+      );
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setSunFireResult(res);
       setPickedRef("");
       setNotice(`日照与消防校核完成（CRS ${res.analysis_crs || "自动"}）。`);
     } catch (e) {
+      if (ctrl.signal.aborted || isAbortError(e) || activeProjectRef.current !== reqProjectId) return;
       setError(e instanceof Error ? e.message : "日照与消防校核失败");
     } finally {
-      setBusy("");
+      finishAction(ctrl);
     }
   };
 
   const handleOverrideContextBuilding = async (buildingId: string, sensitivity: BuildingSensitivity) => {
-    setBusy(`正在保存客体建筑 ${buildingId} 用途标注`);
-    setError("");
-    setNotice("");
+    const flight = beginAction(`正在保存客体建筑 ${buildingId} 用途标注`);
+    if (!flight) return;
+    const { ctrl, reqProjectId } = flight;
     try {
-      const res = await saveContextBuildingOverrides({
-        project_id: project.project,
-        overrides: [{ building_id: buildingId, sensitivity }],
-      });
+      const res = await saveContextBuildingOverrides(
+        {
+          project_id: reqProjectId,
+          overrides: [{ building_id: buildingId, sensitivity }],
+        },
+        ctrl.signal,
+      );
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setSunFireResult((prev) => {
         if (!prev?.offsite_sunlight) return prev;
         return {
@@ -456,125 +514,136 @@ export function PlanningSolversPane({
       }
       setNotice(`已标注 ${buildingId} 为「${BUILDING_SENSITIVITY_LABELS[sensitivity]}」（仅写入提案台账，未修改现状库），可重新校核日照。`);
     } catch (e) {
+      if (ctrl.signal.aborted || isAbortError(e) || activeProjectRef.current !== reqProjectId) return;
       setError(e instanceof Error ? e.message : "保存客体建筑用途标注失败");
     } finally {
-      setBusy("");
+      finishAction(ctrl);
     }
   };
 
   // ② Run Three Lines
   const handleRunThreeLines = async () => {
-    setBusy("正在校核三区三线与用地兼容性");
-    setError("");
-    setNotice("");
     const farm = parseOptionalGeoJson(farmlandGeoText);
     const eco = parseOptionalGeoJson(ecoGeoText);
     const udb = parseOptionalGeoJson(udbGeoText);
     const parseErr = farm.error || eco.error || udb.error;
     if (parseErr) {
       setError(parseErr);
-      setBusy("");
+      setNotice("");
       return;
     }
+    const flight = beginAction("正在校核三区三线与用地兼容性");
+    if (!flight) return;
+    const { ctrl, reqProjectId } = flight;
     try {
       const redlineLayers: Record<string, Record<string, unknown>> = {};
       if (farm.value) redlineLayers.permanent_farmland = farm.value;
       if (eco.value) redlineLayers.ecological_redline = eco.value;
       if (udb.value) redlineLayers.urban_development_boundary = udb.value;
 
-      const res = await solveThreeLines({
-        project_id: project.project,
-        ...(planningParcels.length > 0
-          ? {
-              parcels: planningParcels.map((p) => ({
-                parcel_id: p.parcel_id,
-                parcel_ref: p.parcel_ref,
-                name: p.name,
-                geometry: p.geometry,
-                ...(p.landuse_code ? { landuse_code: p.landuse_code } : {}),
-              })),
-            }
-          : {}),
-        project_type: projectType,
-        ...(Object.keys(redlineLayers).length > 0 ? { redline_layers: redlineLayers } : {}),
-        include_workspace_context: true,
-        persist: true,
-      });
+      const res = await solveThreeLines(
+        {
+          project_id: reqProjectId,
+          ...(planningParcels.length > 0
+            ? {
+                parcels: planningParcels.map((p) => ({
+                  parcel_id: p.parcel_id,
+                  parcel_ref: p.parcel_ref,
+                  name: p.name,
+                  geometry: p.geometry,
+                  ...(p.landuse_code ? { landuse_code: p.landuse_code } : {}),
+                })),
+              }
+            : {}),
+          project_type: projectType,
+          ...(Object.keys(redlineLayers).length > 0 ? { redline_layers: redlineLayers } : {}),
+          include_workspace_context: true,
+          persist: true,
+        },
+        ctrl.signal,
+      );
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setThreeLinesResult(res);
       setPickedRef("");
       setNotice(`三区三线校核完成（共校核 ${res.parcel_count} 个地块）。`);
     } catch (e) {
+      if (ctrl.signal.aborted || isAbortError(e) || activeProjectRef.current !== reqProjectId) return;
       setError(e instanceof Error ? e.message : "三区三线合规校验失败");
     } finally {
-      setBusy("");
+      finishAction(ctrl);
     }
   };
 
   // ③ Run District Fabric
   const handleRunDistrictFabric = async () => {
-    setBusy("正在计算多地块肌理与公服容量");
-    setError("");
-    setNotice("");
-    try {
-      const pop = parseOptionalNumber(populationStr);
-      const park = parseOptionalNumber(parkingStr);
-      let viewCorridor: {
-        viewpoint: [number, number, number];
-        landmark: [number, number, number];
-        corridor_width_m?: number;
-      } | null = null;
-      if (useViewCorridor) {
-        const vLon = parseOptionalNumber(vpLon);
-        const vLat = parseOptionalNumber(vpLat);
-        const vEye = parseOptionalNumber(vpEyeH) ?? 1.6;
-        const lLon = parseOptionalNumber(lmLon);
-        const lLat = parseOptionalNumber(lmLat);
-        const lH = parseOptionalNumber(lmH);
-        const cW = parseOptionalNumber(corridorWidthStr) ?? 30;
-        if (vLon == null || vLat == null || lLon == null || lLat == null || lH == null) {
-          setError("启用 3D 视廊校核时，请完整填写视点与地标经纬度及地标标高。");
-          setBusy("");
-          return;
-        }
-        viewCorridor = {
-          viewpoint: [vLon, vLat, vEye],
-          landmark: [lLon, lLat, lH],
-          corridor_width_m: cW,
-        };
+    const pop = parseOptionalNumber(populationStr);
+    const park = parseOptionalNumber(parkingStr);
+    let viewCorridor: {
+      viewpoint: [number, number, number];
+      landmark: [number, number, number];
+      corridor_width_m?: number;
+    } | null = null;
+    if (useViewCorridor) {
+      const vLon = parseOptionalNumber(vpLon);
+      const vLat = parseOptionalNumber(vpLat);
+      const vEye = parseOptionalNumber(vpEyeH) ?? 1.6;
+      const lLon = parseOptionalNumber(lmLon);
+      const lLat = parseOptionalNumber(lmLat);
+      const lH = parseOptionalNumber(lmH);
+      const cW = parseOptionalNumber(corridorWidthStr) ?? 30;
+      if (vLon == null || vLat == null || lLon == null || lLat == null || lH == null) {
+        setError("启用 3D 视廊校核时，请完整填写视点与地标经纬度及地标标高。");
+        setNotice("");
+        return;
       }
+      viewCorridor = {
+        viewpoint: [vLon, vLat, vEye],
+        landmark: [lLon, lLat, lH],
+        corridor_width_m: cW,
+      };
+    }
 
-      const res = await solveDistrictFabric({
-        project_id: project.project,
-        ...(planningParcels.length > 0 ? { parcels: planningParcels } : {}),
-        ...(workspaceBuildings.length > 0 ? { buildings: workspaceBuildings } : {}),
-        view_corridor: viewCorridor,
-        population: pop ?? null,
-        proposed_parking_spaces: park != null ? Math.round(park) : null,
-        include_workspace_context: true,
-        persist: true,
-      });
+    const flight = beginAction("正在计算多地块肌理与公服容量");
+    if (!flight) return;
+    const { ctrl, reqProjectId } = flight;
+    try {
+      const res = await solveDistrictFabric(
+        {
+          project_id: reqProjectId,
+          ...(planningParcels.length > 0 ? { parcels: planningParcels } : {}),
+          ...(workspaceBuildings.length > 0 ? { buildings: workspaceBuildings } : {}),
+          view_corridor: viewCorridor,
+          population: pop ?? null,
+          proposed_parking_spaces: park != null ? Math.round(park) : null,
+          include_workspace_context: true,
+          persist: true,
+        },
+        ctrl.signal,
+      );
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setFabricResult(res);
       setPickedRef("");
       setNotice(`片区多地块评估完成（${res.summary?.parcel_count ?? 0} 个地块）。`);
     } catch (e) {
+      if (ctrl.signal.aborted || isAbortError(e) || activeProjectRef.current !== reqProjectId) return;
       setError(e instanceof Error ? e.message : "多地块肌理与容量评估失败");
     } finally {
-      setBusy("");
+      finishAction(ctrl);
     }
   };
 
   // ④ Run Rural & Village Plan
   const handleRunRuralVillage = async () => {
-    const trimmedName = villageName.trim() || `${project.project}_村庄规划`;
-    setBusy("正在校核并保存村庄规划方案");
-    setError("");
-    setNotice("");
     const vb = parseOptionalGeoJson(villageBoundaryText);
     if (vb.error) {
       setError(vb.error);
-      setBusy("");
+      setNotice("");
       return;
     }
+    const flight = beginAction("正在校核并保存村庄规划方案");
+    if (!flight) return;
+    const { ctrl, reqProjectId } = flight;
+    const trimmedName = villageName.trim() || `${reqProjectId}_村庄规划`;
     try {
       const cap = parseOptionalNumber(homesteadCapStr) ?? 160;
       const mFloors = parseOptionalNumber(maxFloorsStr) ?? 3;
@@ -593,36 +662,53 @@ export function PlanningSolversPane({
         is_new: h.is_new,
       }));
 
-      const res = await solveRuralVillagePlan({
-        project_id: project.project,
-        village_name: trimmedName,
-        village_category: villageCategory,
-        village_boundary: vb.value,
-        homesteads: cleanHomesteads,
-        homestead_cap_m2: cap,
-        max_floors: Math.max(1, Math.round(mFloors)),
-        max_height_m: mHeight ?? null,
-        occupied_farmland_m2: occFarm ?? null,
-        supplemented_farmland_m2: suppFarm ?? null,
-        occupied_permanent_farmland_m2: occPerm,
-        collective_commercial_area_m2: collArea ?? null,
-        facilities_checklist: facilities,
-        boundary_revision: project.boundaryRevision ?? null,
-        project_version: project.version ?? null,
-        persist: true,
-        register_tree: registerTree,
-      });
+      const res = await solveRuralVillagePlan(
+        {
+          project_id: reqProjectId,
+          village_name: trimmedName,
+          village_category: villageCategory,
+          village_boundary: vb.value,
+          homesteads: cleanHomesteads,
+          homestead_cap_m2: cap,
+          max_floors: Math.max(1, Math.round(mFloors)),
+          max_height_m: mHeight ?? null,
+          occupied_farmland_m2: occFarm ?? null,
+          supplemented_farmland_m2: suppFarm ?? null,
+          occupied_permanent_farmland_m2: occPerm,
+          collective_commercial_area_m2: collArea ?? null,
+          facilities_checklist: facilities,
+          boundary_revision: project.boundaryRevision ?? null,
+          project_version: project.version ?? null,
+          persist: true,
+          register_tree: registerTree,
+        },
+        ctrl.signal,
+      );
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setRuralResult(res);
       setPickedRef("");
       setNotice(`村庄规划校核完成${res.plan_id ? `（已持久化 ${res.plan_id}）` : ""}。`);
-      await loadRuralPlans();
+      await loadRuralPlans(ctrl.signal, reqProjectId);
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       if (registerTree && res.tree_node_id) {
         onTreeUpdated?.();
       }
     } catch (e) {
+      if (ctrl.signal.aborted || isAbortError(e) || activeProjectRef.current !== reqProjectId) return;
       setError(e instanceof Error ? e.message : "乡村与村庄规划校核失败");
     } finally {
-      setBusy("");
+      finishAction(ctrl);
+    }
+  };
+
+  const handleRefreshRuralPlans = async () => {
+    const flight = beginAction("正在刷新村庄规划列表");
+    if (!flight) return;
+    const { ctrl, reqProjectId } = flight;
+    try {
+      await loadRuralPlans(ctrl.signal, reqProjectId);
+    } finally {
+      finishAction(ctrl);
     }
   };
 
@@ -632,42 +718,52 @@ export function PlanningSolversPane({
       setError("请先选择一个全球规划法系规则包。");
       return;
     }
-    setBusy("正在保存工程规划法系配置");
-    setError("");
-    setNotice("");
+    const flight = beginAction("正在保存工程规划法系配置");
+    if (!flight) return;
+    const { ctrl, reqProjectId } = flight;
+    supersedeMetaLoads();
     try {
-      await saveGlobalRegulationProfile({
-        project_id: project.project,
-        pack_id: selectedPackId,
-      });
+      await saveGlobalRegulationProfile(
+        {
+          project_id: reqProjectId,
+          pack_id: selectedPackId,
+        },
+        ctrl.signal,
+      );
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setPacksState((prev) => (prev ? { ...prev, active_pack_id: selectedPackId } : prev));
       const matched = packsState?.packs?.find((p) => p.pack_id === selectedPackId);
       setNotice(`已保存当前工程适用规则包：${matched?.title_zh || selectedPackId}。`);
     } catch (e) {
+      if (ctrl.signal.aborted || isAbortError(e) || activeProjectRef.current !== reqProjectId) return;
       setError(e instanceof Error ? e.message : "保存规则包配置失败");
     } finally {
-      setBusy("");
+      finishAction(ctrl);
     }
   };
 
   const handleEvaluateGlobalRegulations = async () => {
-    setBusy("正在运行全球法规 9 大几何算子校核");
-    setError("");
-    setNotice("");
+    const flight = beginAction("正在运行全球法规 9 大几何算子校核");
+    if (!flight) return;
+    const { ctrl, reqProjectId } = flight;
     try {
       const roadW = parseOptionalNumber(frontRoadWidthStr);
-      const res = await evaluateGlobalRegulations({
-        project_id: project.project,
-        ...(selectedPackId ? { pack_id: selectedPackId } : {}),
-        ...(workspaceBuildings.length > 0 ? { buildings: workspaceBuildings } : {}),
-        ...(workspace.latestMassing?.parcel_geometry
-          ? { parcel_boundary: workspace.latestMassing.parcel_geometry }
-          : planningParcels[0]?.geometry
-          ? { parcel_boundary: planningParcels[0].geometry }
-          : {}),
-        ...(roadW != null ? { front_road_width_m: roadW } : {}),
-        persist: true,
-      });
+      const res = await evaluateGlobalRegulations(
+        {
+          project_id: reqProjectId,
+          ...(selectedPackId ? { pack_id: selectedPackId } : {}),
+          ...(workspaceBuildings.length > 0 ? { buildings: workspaceBuildings } : {}),
+          ...(workspace.latestMassing?.parcel_geometry
+            ? { parcel_boundary: workspace.latestMassing.parcel_geometry }
+            : planningParcels[0]?.geometry
+            ? { parcel_boundary: planningParcels[0].geometry }
+            : {}),
+          ...(roadW != null ? { front_road_width_m: roadW } : {}),
+          persist: true,
+        },
+        ctrl.signal,
+      );
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setGlobalEvalResult(res);
       setPickedRef("");
       const counts = summarizeGlobalRegulations(res);
@@ -675,104 +771,126 @@ export function PlanningSolversPane({
         `全球法规校核完成（通过 ${counts.ok} · 阻断 ${counts.blocked} · 数据不足 ${counts.insufficient_data}）。`,
       );
     } catch (e) {
+      if (ctrl.signal.aborted || isAbortError(e) || activeProjectRef.current !== reqProjectId) return;
       setError(e instanceof Error ? e.message : "全球法规 9 大几何算子校核失败");
     } finally {
-      setBusy("");
+      finishAction(ctrl);
     }
   };
 
   const handleExtractConditionsDraft = async () => {
-    setBusy("正在从工程资料库本地抽取规划条件草案");
-    setError("");
-    setNotice("");
+    const flight = beginAction("正在从工程资料库本地抽取规划条件草案");
+    if (!flight) return;
+    const { ctrl, reqProjectId } = flight;
+    supersedeMetaLoads();
     try {
-      const res = await extractPlanningConditionsDraft({
-        project_id: project.project,
-        save_draft: true,
-      });
-      setCondForm(conditionsRecordToForm(res.conditions));
-      setExtraConditions(res.conditions ?? {});
-      setActiveProvenance(Array.isArray(res.provenance) ? res.provenance : []);
-      await loadGlobalStatutoryMeta(undefined, false);
-      if (res.status === "ok") {
+      const res = await extractPlanningConditionsDraft(
+        {
+          project_id: reqProjectId,
+          save_draft: true,
+        },
+        ctrl.signal,
+      );
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
+      const hasExtracted =
+        res.status === "ok" ||
+        (typeof res.matched_field_count === "number" && res.matched_field_count > 0) ||
+        (Array.isArray(res.provenance) && res.provenance.length > 0);
+      if (hasExtracted) {
+        setCondForm(conditionsRecordToForm(res.conditions));
+        setExtraConditions(res.conditions ?? {});
+        setActiveProvenance(Array.isArray(res.provenance) ? res.provenance : []);
+      }
+      await refreshConditionsState(ctrl.signal, reqProjectId, false);
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
+      if (hasExtracted) {
         setNotice(
           `本地零外发抽取完成（识别 ${res.matched_field_count ?? res.provenance?.length ?? 0} 项条件，外发字节 ${res.outbound_bytes ?? 0} B），请人工核对后点击「确认锁定生效」。`,
         );
       } else {
-        setNotice("工程资料库暂未检出可解析的《规划条件》条款，请在下方手工录入并人工锁定。");
+        setNotice("工程资料库暂未检出可解析的《规划条件》条款，已保留当前表单内容，可在下方手工录入并人工锁定。");
       }
     } catch (e) {
+      if (ctrl.signal.aborted || isAbortError(e) || activeProjectRef.current !== reqProjectId) return;
       setError(e instanceof Error ? e.message : "本地抽取规划条件草案失败");
     } finally {
-      setBusy("");
+      finishAction(ctrl);
     }
   };
 
   const handleLockPlanningConditions = async () => {
-    const numericFields: Array<[keyof ConditionsFormState, string]> = [
-      ["max_far", "容积率上限"],
-      ["min_far", "容积率下限"],
-      ["max_density_pct", "建筑密度上限"],
-      ["min_green_ratio_pct", "绿地率下限"],
-      ["max_height_m", "建筑限高"],
-      ["min_setback_m", "退线距离下限"],
-      ["parking_per_100m2", "车位配建标准"],
-    ];
-    for (const [key, label] of numericFields) {
-      const raw = condForm[key].trim();
-      if (raw && parseOptionalNumber(raw) === undefined) {
-        setError(`${label}必须为有效数字。`);
-        return;
-      }
+    const built = buildPlanningConditionsPayload(condForm, extraConditions);
+    if (built.error || !built.conditions) {
+      setError(built.error ?? "规划条件参数无效。");
+      setNotice("");
+      return;
     }
 
-    const conditionsPayload: Record<string, unknown> = {
-      ...extraConditions,
-      landuse_code: condForm.landuse_code.trim() ? condForm.landuse_code.trim().toUpperCase() : null,
-      max_far: parseOptionalNumber(condForm.max_far) ?? null,
-      min_far: parseOptionalNumber(condForm.min_far) ?? null,
-      max_density_pct: parseOptionalNumber(condForm.max_density_pct) ?? null,
-      min_green_ratio_pct: parseOptionalNumber(condForm.min_green_ratio_pct) ?? null,
-      max_height_m: parseOptionalNumber(condForm.max_height_m) ?? null,
-      min_setback_m: parseOptionalNumber(condForm.min_setback_m) ?? null,
-      parking_per_100m2: parseOptionalNumber(condForm.parking_per_100m2) ?? null,
-    };
-
-    setBusy("正在人工审定并锁定规划条件");
-    setError("");
-    setNotice("");
+    const flight = beginAction("正在人工审定并锁定规划条件");
+    if (!flight) return;
+    const { ctrl, reqProjectId } = flight;
+    supersedeMetaLoads();
     try {
-      await lockPlanningConditions({
-        project_id: project.project,
-        conditions: conditionsPayload,
-        provenance: activeProvenance,
-        ...(condNote.trim() ? { note: condNote.trim() } : {}),
-      });
-      await loadGlobalStatutoryMeta(undefined, true);
+      await lockPlanningConditions(
+        {
+          project_id: reqProjectId,
+          conditions: built.conditions,
+          provenance: activeProvenance,
+          ...(condNote.trim() ? { note: condNote.trim() } : {}),
+        },
+        ctrl.signal,
+      );
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
+      await refreshConditionsState(ctrl.signal, reqProjectId, true);
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setNotice("规划条件已人工审定锁定生效；所有求解器与规则引擎将强制遵循锁定上限。");
     } catch (e) {
+      if (ctrl.signal.aborted || isAbortError(e) || activeProjectRef.current !== reqProjectId) return;
       setError(e instanceof Error ? e.message : "锁定规划条件失败");
     } finally {
-      setBusy("");
+      finishAction(ctrl);
     }
   };
 
   const handleUnlockPlanningConditions = async () => {
-    setBusy("正在解除规划条件锁定");
-    setError("");
-    setNotice("");
+    const flight = beginAction("正在解除规划条件锁定");
+    if (!flight) return;
+    const { ctrl, reqProjectId } = flight;
+    supersedeMetaLoads();
     try {
-      await unlockPlanningConditions({
-        project_id: project.project,
-        ...(condNote.trim() ? { note: condNote.trim() } : {}),
-      });
-      await loadGlobalStatutoryMeta(undefined, false);
+      await unlockPlanningConditions(
+        {
+          project_id: reqProjectId,
+          ...(condNote.trim() ? { note: condNote.trim() } : {}),
+        },
+        ctrl.signal,
+      );
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
+      await refreshConditionsState(ctrl.signal, reqProjectId, false);
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setNotice("已解除规划条件锁定（审计记录已留存）。");
     } catch (e) {
+      if (ctrl.signal.aborted || isAbortError(e) || activeProjectRef.current !== reqProjectId) return;
       setError(e instanceof Error ? e.message : "解除规划条件锁定失败");
     } finally {
-      setBusy("");
+      finishAction(ctrl);
     }
+  };
+
+  const handleTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, currentIdx: number) => {
+    const count = PLANNING_SOLVER_TABS.length;
+    let nextIdx = -1;
+    if (e.key === "ArrowRight") nextIdx = (currentIdx + 1) % count;
+    else if (e.key === "ArrowLeft") nextIdx = (currentIdx - 1 + count) % count;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = count - 1;
+    if (nextIdx < 0) return;
+    e.preventDefault();
+    const [nextId] = PLANNING_SOLVER_TABS[nextIdx];
+    setError("");
+    setNotice("");
+    setSubTab(nextId);
+    tabRefs.current[nextId]?.focus();
   };
 
   const selectedPack = useMemo(
@@ -834,26 +952,37 @@ export function PlanningSolversPane({
       </div>
 
       <div
-        role="group"
+        role="tablist"
         aria-label="专业求解器模块"
         className="flex flex-wrap gap-0.5 rounded-[9px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-secondary,#efeff4)] p-0.5"
       >
-        {PLANNING_SOLVER_TABS.map(([id, title]) => (
-          <button
-            type="button"
-            key={id}
-            data-testid={`solver-tab-${id.replace(/_/g, "-")}`}
-            aria-pressed={subTab === id}
-            className="min-w-[78px] flex-1 whitespace-nowrap rounded-[7px] px-2 py-1.5 text-[11px] font-medium text-[var(--label-secondary,#6e6e73)] transition-colors duration-150 aria-pressed:bg-[var(--surface-paper,#ffffff)] aria-pressed:text-[var(--accent,#0071e3)] aria-pressed:shadow-2xs"
-            onClick={() => {
-              setError("");
-              setNotice("");
-              setSubTab(id);
-            }}
-          >
-            {title}
-          </button>
-        ))}
+        {PLANNING_SOLVER_TABS.map(([id, title], idx) => {
+          const isSelected = subTab === id;
+          return (
+            <button
+              ref={(el) => {
+                tabRefs.current[id] = el;
+              }}
+              type="button"
+              role="tab"
+              key={id}
+              id={`solver-tab-${id}`}
+              data-testid={`solver-tab-${id.replace(/_/g, "-")}`}
+              aria-selected={isSelected}
+              aria-controls={`solver-panel-${id}`}
+              tabIndex={isSelected ? 0 : -1}
+              className="min-w-[78px] flex-1 whitespace-nowrap rounded-[7px] px-2 py-1.5 text-[11px] font-medium text-[var(--label-secondary,#6e6e73)] transition-colors duration-150 aria-selected:bg-[var(--surface-paper,#ffffff)] aria-selected:text-[var(--accent,#0071e3)] aria-selected:shadow-2xs focus-visible:outline-2 focus-visible:outline-offset-[-1px] focus-visible:outline-[var(--accent,#0071e3)]"
+              onKeyDown={(e) => handleTabKeyDown(e, idx)}
+              onClick={() => {
+                setError("");
+                setNotice("");
+                setSubTab(id);
+              }}
+            >
+              {title}
+            </button>
+          );
+        })}
       </div>
 
       {busy && <p className="text-xs font-medium text-[var(--accent,#0071e3)]" role="status">{busy}…</p>}
@@ -862,7 +991,13 @@ export function PlanningSolversPane({
 
       {/* ① Sunlight & Fire */}
       {subTab === "sunlight_fire" && (
-        <div className="space-y-2.5" data-testid="solver-panel-sunlight-fire">
+        <div
+          role="tabpanel"
+          id="solver-panel-sunlight_fire"
+          aria-labelledby="solver-tab-sunlight_fire"
+          className="space-y-2.5"
+          data-testid="solver-panel-sunlight-fire"
+        >
           <div className={card}>
             <div className="grid grid-cols-2 gap-2">
               <label className="space-y-1">
@@ -942,7 +1077,7 @@ export function PlanningSolversPane({
                       key={pol}
                       type="button"
                       aria-pressed={untaggedContextPolicy === pol}
-                      className="rounded-[5px] px-2 py-0.5 text-[10.5px] font-medium text-[var(--label-secondary,#6e6e73)] transition-colors aria-pressed:bg-[var(--surface-paper,#ffffff)] aria-pressed:text-[var(--accent,#0071e3)] aria-pressed:shadow-2xs"
+                      className="rounded-[5px] px-2 py-0.5 text-[10.5px] font-medium text-[var(--label-secondary,#6e6e73)] transition-colors aria-pressed:bg-[var(--surface-paper,#ffffff)] aria-pressed:text-[var(--accent,#0071e3)] aria-pressed:shadow-2xs focus-visible:outline-2 focus-visible:outline-[var(--accent,#0071e3)]"
                       onClick={() => setUntaggedContextPolicy(pol)}
                     >
                       {lbl}
@@ -983,7 +1118,7 @@ export function PlanningSolversPane({
               </button>
               {activeOverlayFc && (
                 <button type="button" className={button} aria-label="定位阴影与消防冲突" onClick={handleLocateOverlay}>
-                  <Crosshair size={13} /> 定位图斑
+                  <Crosshair size={13} aria-hidden="true" /> 定位图斑
                 </button>
               )}
             </div>
@@ -1232,7 +1367,13 @@ export function PlanningSolversPane({
 
       {/* ② Three Lines & Landuse */}
       {subTab === "three_lines" && (
-        <div className="space-y-2.5" data-testid="solver-panel-three-lines">
+        <div
+          role="tabpanel"
+          id="solver-panel-three_lines"
+          aria-labelledby="solver-tab-three_lines"
+          className="space-y-2.5"
+          data-testid="solver-panel-three-lines"
+        >
           <div className={card}>
             <label className="block space-y-1">
               <span className={hint}>项目建设类型</span>
@@ -1299,7 +1440,7 @@ export function PlanningSolversPane({
               </button>
               {activeOverlayFc && (
                 <button type="button" className={button} aria-label="定位红线冲突图斑" onClick={handleLocateOverlay}>
-                  <Crosshair size={13} /> 定位
+                  <Crosshair size={13} aria-hidden="true" /> 定位
                 </button>
               )}
             </div>
@@ -1352,7 +1493,13 @@ export function PlanningSolversPane({
 
       {/* ③ District Fabric & Capacity */}
       {subTab === "district_fabric" && (
-        <div className="space-y-2.5" data-testid="solver-panel-district-fabric">
+        <div
+          role="tabpanel"
+          id="solver-panel-district_fabric"
+          aria-labelledby="solver-tab-district_fabric"
+          className="space-y-2.5"
+          data-testid="solver-panel-district-fabric"
+        >
           <div className={card}>
             <div className="grid grid-cols-2 gap-2">
               <label className="space-y-1">
@@ -1415,7 +1562,7 @@ export function PlanningSolversPane({
               </button>
               {activeOverlayFc && (
                 <button type="button" className={button} aria-label="定位片区视廊图斑" onClick={handleLocateOverlay}>
-                  <Crosshair size={13} /> 定位
+                  <Crosshair size={13} aria-hidden="true" /> 定位
                 </button>
               )}
             </div>
@@ -1488,7 +1635,13 @@ export function PlanningSolversPane({
 
       {/* ④ Rural & Village Planning */}
       {subTab === "rural_village" && (
-        <div className="space-y-2.5" data-testid="solver-panel-rural-village">
+        <div
+          role="tabpanel"
+          id="solver-panel-rural_village"
+          aria-labelledby="solver-tab-rural_village"
+          className="space-y-2.5"
+          data-testid="solver-panel-rural-village"
+        >
           <div className={card}>
             <div className="grid grid-cols-2 gap-2">
               <label className="space-y-1">
@@ -1557,7 +1710,7 @@ export function PlanningSolversPane({
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-semibold">宅基地台账（一户一宅校核 · {homesteads.length} 宗）</span>
                 <button type="button" className={button + " !min-h-6 !px-2 text-[11px]"} aria-label="新增宅基地记录" onClick={addHomesteadRow}>
-                  <Plus size={12} /> 新增
+                  <Plus size={12} aria-hidden="true" /> 新增
                 </button>
               </div>
               {homesteads.map((hs, idx) => (
@@ -1613,7 +1766,7 @@ export function PlanningSolversPane({
                     className="col-span-1 grid size-6 place-items-center rounded text-[var(--label-secondary,#6e6e73)] hover:text-[var(--status-err,#d70015)]"
                     onClick={() => setHomesteads((prev) => prev.filter((_, k) => k !== idx))}
                   >
-                    <Trash2 size={12} />
+                    <Trash2 size={12} aria-hidden="true" />
                   </button>
                 </div>
               ))}
@@ -1673,9 +1826,9 @@ export function PlanningSolversPane({
                 aria-label="刷新已保存村庄方案"
                 className={button}
                 disabled={!!busy}
-                onClick={() => void loadRuralPlans()}
+                onClick={() => void handleRefreshRuralPlans()}
               >
-                <RefreshCw size={13} /> 刷新列表
+                <RefreshCw size={13} aria-hidden="true" /> 刷新列表
               </button>
             </div>
           </div>
@@ -1756,7 +1909,13 @@ export function PlanningSolversPane({
 
       {/* ⑤ Global Statutory Regulations & Planning Conditions Ledger */}
       {subTab === "global_regulations" && (
-        <div className="space-y-3" data-testid="solver-panel-global-regulations">
+        <div
+          role="tabpanel"
+          id="solver-panel-global_regulations"
+          aria-labelledby="solver-tab-global_regulations"
+          className="space-y-3"
+          data-testid="solver-panel-global-regulations"
+        >
           {/* Section 1: 12 Global Regulation Packs & 9 Dynamic Geometry Operators (OP1-OP9) */}
           <div className={card}>
             <div className="flex items-center justify-between gap-2">
@@ -1769,9 +1928,13 @@ export function PlanningSolversPane({
                 className={button + " !min-h-7 !px-2 text-[11px]"}
                 aria-label="刷新全球法规与规划条件"
                 disabled={!!busy || loadingGlobalMeta}
-                onClick={() => void loadGlobalStatutoryMeta(undefined, true)}
+                onClick={() => {
+                  setError("");
+                  setNotice("");
+                  void loadGlobalStatutoryMeta(true);
+                }}
               >
-                <RefreshCw size={12} /> 刷新
+                <RefreshCw size={12} aria-hidden="true" /> 刷新
               </button>
             </div>
 
@@ -1850,10 +2013,10 @@ export function PlanningSolversPane({
                   data-testid="save-regulation-profile-btn"
                   aria-label="保存规则包配置"
                   className={button + " w-full"}
-                  disabled={!!busy || !selectedPackId}
+                  disabled={!!busy || loadingGlobalMeta || !selectedPackId}
                   onClick={() => void handleSaveRegulationProfile()}
                 >
-                  <ShieldCheck size={13} /> 保存规则包
+                  <ShieldCheck size={13} aria-hidden="true" /> 保存规则包
                 </button>
               </div>
             </div>
@@ -1876,7 +2039,7 @@ export function PlanningSolversPane({
                   aria-label="定位法规冲突图斑"
                   onClick={handleLocateOverlay}
                 >
-                  <Crosshair size={13} /> 定位
+                  <Crosshair size={13} aria-hidden="true" /> 定位
                 </button>
               )}
             </div>
@@ -1921,7 +2084,7 @@ export function PlanningSolversPane({
               </div>
 
               <ul className="space-y-1.5" data-testid="global-operator-cards">
-                {globalEvalResult.operator_results.map((op) => {
+                {(globalEvalResult.operator_results ?? []).map((op) => {
                   const metricEntries = op.metrics
                     ? Object.entries(op.metrics).filter(([, v]) =>
                         v === null || typeof v === "number" || typeof v === "boolean" || typeof v === "string",
@@ -2012,10 +2175,10 @@ export function PlanningSolversPane({
               data-testid="extract-conditions-draft-btn"
               aria-label="从工程资料库本地抽取草案"
               className={button + " w-full"}
-              disabled={!!busy}
+              disabled={!!busy || loadingGlobalMeta}
               onClick={() => void handleExtractConditionsDraft()}
             >
-              <FileSearch size={13} /> 从工程资料库本地抽取草案
+              <FileSearch size={13} aria-hidden="true" /> 从工程资料库本地抽取草案
             </button>
 
             {activeProvenance.length > 0 && (
@@ -2070,9 +2233,9 @@ export function PlanningSolversPane({
                 <span className={hint}>容积率上限 (max_far)</span>
                 <input
                   type="number"
-                  step={0.1}
-                  min={0.1}
-                  max={30}
+                  step={0.05}
+                  min={0.05}
+                  max={20}
                   aria-label="容积率上限"
                   placeholder="留空不设限"
                   className={input}
@@ -2087,9 +2250,9 @@ export function PlanningSolversPane({
                 <span className={hint}>容积率下限 (min_far)</span>
                 <input
                   type="number"
-                  step={0.1}
-                  min={0.1}
-                  max={30}
+                  step={0.01}
+                  min={0.01}
+                  max={20}
                   aria-label="容积率下限"
                   placeholder="可选"
                   className={input}
@@ -2104,7 +2267,7 @@ export function PlanningSolversPane({
                 <span className={hint}>建筑密度上限 % (max_density_pct)</span>
                 <input
                   type="number"
-                  step={1}
+                  step={0.5}
                   min={1}
                   max={100}
                   aria-label="建筑密度上限"
@@ -2121,9 +2284,9 @@ export function PlanningSolversPane({
                 <span className={hint}>绿地率下限 % (min_green_ratio_pct)</span>
                 <input
                   type="number"
-                  step={1}
+                  step={0.5}
                   min={0}
-                  max={100}
+                  max={95}
                   aria-label="绿地率下限"
                   placeholder="例：35"
                   className={input}
@@ -2138,9 +2301,9 @@ export function PlanningSolversPane({
                 <span className={hint}>建筑限高 m (max_height_m)</span>
                 <input
                   type="number"
-                  step={1}
-                  min={3}
-                  max={600}
+                  step={0.5}
+                  min={2}
+                  max={650}
                   aria-label="建筑限高"
                   placeholder="例：24"
                   className={input}
@@ -2157,7 +2320,7 @@ export function PlanningSolversPane({
                   type="number"
                   step={0.5}
                   min={0}
-                  max={200}
+                  max={100}
                   aria-label="退线距离下限"
                   placeholder="例：8"
                   className={input}
@@ -2205,20 +2368,20 @@ export function PlanningSolversPane({
                 data-testid="lock-planning-conditions-btn"
                 aria-label="确认锁定生效"
                 className={primary + " flex-1"}
-                disabled={!!busy}
+                disabled={!!busy || loadingGlobalMeta}
                 onClick={() => void handleLockPlanningConditions()}
               >
-                <Lock size={13} /> 确认锁定生效
+                <Lock size={13} aria-hidden="true" /> 确认锁定生效
               </button>
               <button
                 type="button"
                 data-testid="unlock-planning-conditions-btn"
                 aria-label="解除锁定"
                 className={button}
-                disabled={!!busy || !conditionsState?.locked}
+                disabled={!!busy || loadingGlobalMeta || !conditionsState?.locked}
                 onClick={() => void handleUnlockPlanningConditions()}
               >
-                <Unlock size={13} /> 解除锁定
+                <Unlock size={13} aria-hidden="true" /> 解除锁定
               </button>
             </div>
 

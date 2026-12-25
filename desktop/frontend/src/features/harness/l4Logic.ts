@@ -16,6 +16,7 @@ import type {
   VillageCategory,
 } from "./planningClient.ts";
 import type { S4ParcelItem } from "./s4Client.ts";
+import { parseOptionalNumber } from "./sp2Logic.ts";
 import type { HarnessWorkspaceState, WorkstationSection } from "./workspaceState.ts";
 
 export type ProviderMode = "auto" | "deepseek" | "urbandraw_relay" | "ollama_local";
@@ -164,6 +165,118 @@ export function summarizeGlobalRegulations(
     blocked: pick(s?.blocked_count, s?.blocked, blockedFallback),
     insufficient_data: pick(s?.insufficient_data_count, s?.insufficient_data, insuffFallback),
   };
+}
+
+export const CONDITION_FIELD_LABELS: Record<string, string> = {
+  landuse_code: "用地性质代码",
+  max_far: "容积率上限",
+  min_far: "容积率下限",
+  max_density_pct: "建筑密度上限",
+  min_green_ratio_pct: "绿地率下限",
+  max_height_m: "建筑限高",
+  min_setback_m: "退线距离下限",
+  parking_per_100m2: "车位配建",
+  is_old_city_renewal: "旧区改建属性",
+  allow_pops_bonus: "公共空间容积率奖励",
+  required_facilities_m2: "配套设施面积",
+  road_setbacks_m: "道路分类退界",
+};
+
+export interface ConditionsFormState {
+  landuse_code: string;
+  max_far: string;
+  min_far: string;
+  max_density_pct: string;
+  min_green_ratio_pct: string;
+  max_height_m: string;
+  min_setback_m: string;
+  parking_per_100m2: string;
+}
+
+export const EMPTY_CONDITIONS_FORM: ConditionsFormState = {
+  landuse_code: "",
+  max_far: "",
+  min_far: "",
+  max_density_pct: "",
+  min_green_ratio_pct: "",
+  max_height_m: "",
+  min_setback_m: "",
+  parking_per_100m2: "",
+};
+
+export function conditionsRecordToForm(conditions: Record<string, unknown> | null | undefined): ConditionsFormState {
+  if (!conditions || typeof conditions !== "object") return { ...EMPTY_CONDITIONS_FORM };
+  const asNumStr = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? String(v) : "");
+  return {
+    landuse_code: typeof conditions.landuse_code === "string" ? conditions.landuse_code : "",
+    max_far: asNumStr(conditions.max_far),
+    min_far: asNumStr(conditions.min_far),
+    max_density_pct: asNumStr(conditions.max_density_pct),
+    min_green_ratio_pct: asNumStr(conditions.min_green_ratio_pct),
+    max_height_m: asNumStr(conditions.max_height_m),
+    min_setback_m: asNumStr(conditions.min_setback_m),
+    parking_per_100m2: asNumStr(conditions.parking_per_100m2),
+  };
+}
+
+const CONDITION_NUMERIC_FIELDS: Array<[Exclude<keyof ConditionsFormState, "landuse_code">, string]> = [
+  ["max_far", "容积率上限"],
+  ["min_far", "容积率下限"],
+  ["max_density_pct", "建筑密度上限"],
+  ["min_green_ratio_pct", "绿地率下限"],
+  ["max_height_m", "建筑限高"],
+  ["min_setback_m", "退线距离下限"],
+  ["parking_per_100m2", "车位配建标准"],
+];
+
+export function buildPlanningConditionsPayload(
+  form: ConditionsFormState,
+  extraConditions?: Record<string, unknown>,
+): { conditions: Record<string, unknown> | null; error: string | null } {
+  const parsed: Record<Exclude<keyof ConditionsFormState, "landuse_code">, number | null> = {
+    max_far: null,
+    min_far: null,
+    max_density_pct: null,
+    min_green_ratio_pct: null,
+    max_height_m: null,
+    min_setback_m: null,
+    parking_per_100m2: null,
+  };
+  for (const [key, label] of CONDITION_NUMERIC_FIELDS) {
+    const raw = form[key].trim();
+    if (!raw) {
+      parsed[key] = null;
+      continue;
+    }
+    const num = parseOptionalNumber(raw);
+    if (num === undefined) {
+      return { conditions: null, error: `${label}必须为有效数字。` };
+    }
+    parsed[key] = num;
+  }
+  if (parsed.min_far !== null && parsed.max_far !== null && parsed.min_far > parsed.max_far) {
+    return {
+      conditions: null,
+      error: `容积率下限 (${parsed.min_far}) 不得大于容积率上限 (${parsed.max_far})。`,
+    };
+  }
+  const landuseCode = form.landuse_code.trim();
+  return {
+    conditions: {
+      ...(extraConditions ?? {}),
+      landuse_code: landuseCode ? landuseCode.toUpperCase() : null,
+      ...parsed,
+    },
+    error: null,
+  };
+}
+
+export function formatOperatorMetricValue(v: unknown): string {
+  if (v === null || v === undefined) return "数据不足";
+  if (typeof v === "number") return Number.isFinite(v) ? String(Number(v.toFixed(2))) : "数据不足";
+  if (typeof v === "boolean") return v ? "是" : "否";
+  if (typeof v === "string") return v || "数据不足";
+  return "";
 }
 
 export function formatL4Metric(

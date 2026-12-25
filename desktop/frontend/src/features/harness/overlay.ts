@@ -30,6 +30,17 @@ export function overlayFeatures(run?:Run, view?:Receipt): Collection {
 }
 
 type Color = [number,number,number,number];
+const L6A_CRIMSON_LAYERS = new Set<string>([
+  "slant_plane_breach",
+  "shadow_isochrone",
+  "setback_deficit",
+  "offsite_sunlight_blocked",
+  "setback_violation",
+  "separation_violation",
+  "abstand_violation",
+  "slope_setback_violation",
+]);
+
 export function color(feature: Feature, selected: string, fill=false):Color {
   const p=feature.properties ?? {};
   if (p.kind === "boundary") return [203,44,61,fill ? 0 : 235];
@@ -75,22 +86,8 @@ export function color(feature: Feature, selected: string, fill=false):Color {
     return [36, 138, 61, fill ? 72 : 235];
   }
   if (
-    p.layer === "slant_plane_breach" ||
-    p.kind === "slant_plane_breach" ||
-    p.layer === "shadow_isochrone" ||
-    p.kind === "shadow_isochrone" ||
-    p.layer === "setback_deficit" ||
-    p.kind === "setback_deficit" ||
-    p.layer === "offsite_sunlight_blocked" ||
-    p.kind === "offsite_sunlight_blocked" ||
-    p.layer === "setback_violation" ||
-    p.kind === "setback_violation" ||
-    p.layer === "separation_violation" ||
-    p.kind === "separation_violation" ||
-    p.layer === "abstand_violation" ||
-    p.kind === "abstand_violation" ||
-    p.layer === "slope_setback_violation" ||
-    p.kind === "slope_setback_violation"
+    L6A_CRIMSON_LAYERS.has(String(p.layer ?? "")) ||
+    L6A_CRIMSON_LAYERS.has(String(p.kind ?? ""))
   ) {
     return [215, 0, 21, fill ? 95 : 245];
   }
