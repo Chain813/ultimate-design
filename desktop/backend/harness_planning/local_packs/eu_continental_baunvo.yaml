@@ -1,0 +1,64 @@
+pack_id: eu_continental_baunvo
+title_zh: 欧洲大陆区（BauNVO / 0.4H Abstandsflächen / EN 17037 · 柏林/慕尼黑/巴黎/维也纳）
+title_en: Continental Europe BauNVO & EN 17037 (Berlin / Munich / Paris / Vienna)
+jurisdiction_family: EU
+hemisphere_default: northern
+representative_cities:
+  - 柏林
+  - 慕尼黑
+  - 巴黎
+  - 维也纳
+source_standards:
+  - German BauNVO & MBO §6 Abstandsflächen (0.4H, min 3.0m)
+  - EN 17037 Daylight in Buildings
+  - Berlin Biotope Area Factor (BFF/BAF)
+  - Paris PLU Bioclimatique
+solar:
+  standard_day: equinox
+  required_hours: 2.0
+  special_sensitive_day: dongzhi
+  special_sensitive_hours: 3.0
+  open_space_day: equinox
+  min_open_space_sun_pct: 50.0
+  old_city_renewal_min_hours: null
+parameters:
+  setback_road_b0_m: 3.0
+  setback_road_h0_m: 22.0
+  setback_road_k_h: 0.10
+  setback_road_k_w: 0.0
+  setback_lot_b0_m: 3.0
+  setback_lot_h0_m: 22.0
+  setback_lot_k_h: 0.10
+  setback_water_blueline_m: null
+  slant_road_base_h_m: 0.0
+  slant_road_slope: 1.0
+  slant_lot_base_h_m: 0.0
+  slant_lot_slope: 2.5
+  slant_poleward_base_h_m: null
+  slant_poleward_slope: null
+  sep_alpha_h: 0.40
+  sep_d0_m: 3.0
+  sep_gable_multi_m: 6.0
+  sep_gable_high_m: 10.0
+  sep_privacy_tiers_m: null
+  max_continuous_facade_width_m: 65.0
+  facade_merge_gap_m: 6.0
+  min_permeability_pct: null
+  btz_min_setback_m: 0.0
+  btz_max_setback_m: 6.0
+  btz_min_frontage_pct: 65.0
+  btz_max_frontage_pct: 95.0
+  max_tower_coverage_pct: 45.0
+  min_tower_stepback_m: 3.0
+  road_width_far_coeff: null
+  shadow_isochrone_5m_max_h: null
+  shadow_isochrone_10m_max_h: null
+  min_baf_score: 0.40
+  max_exempt_gfa_pct: null
+  max_pops_bonus_far_pct: null
+  target_canyon_hw_min: null
+  target_canyon_hw_max: null
+  max_west_exposure_hours: null
+  min_arcade_continuity_pct: null
+  slope_setback_min_m: null
+  slope_setback_height_ratio: null

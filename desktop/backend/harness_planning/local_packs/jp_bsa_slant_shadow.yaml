@@ -1,0 +1,64 @@
+pack_id: jp_bsa_slant_shadow
+title_zh: 日本建筑基准法（斜线限制 + 日影规制 + 前面道路容积率 · 东京/大阪/横滨）
+title_en: Japan Building Standards Act (Tokyo / Osaka / Yokohama)
+jurisdiction_family: JP
+hemisphere_default: northern
+representative_cities:
+  - 东京
+  - 大阪
+  - 横滨
+  - 名古屋
+source_standards:
+  - Japan Building Standards Act (建築基準法) Art. 52 Front-Road FAR
+  - Japan Building Standards Act Art. 56 Road / Adjacent-Lot / North Slant Planes
+  - Japan Building Standards Act Art. 56-2 Off-Lot Shadow Isochrone (日影規制)
+  - Comprehensive Design System (総合設計制度) POPS Bonus
+solar:
+  standard_day: dongzhi
+  required_hours: 1.0
+  special_sensitive_day: dongzhi
+  special_sensitive_hours: 3.0
+  open_space_day: dongzhi
+  min_open_space_sun_pct: null
+  old_city_renewal_min_hours: null
+parameters:
+  setback_road_b0_m: 3.0
+  setback_road_h0_m: 15.0
+  setback_road_k_h: 0.10
+  setback_road_k_w: 0.0
+  setback_lot_b0_m: 2.0
+  setback_lot_h0_m: 15.0
+  setback_lot_k_h: 0.10
+  setback_water_blueline_m: null
+  slant_road_base_h_m: 0.0
+  slant_road_slope: 1.5
+  slant_lot_base_h_m: 20.0
+  slant_lot_slope: 1.25
+  slant_poleward_base_h_m: 10.0
+  slant_poleward_slope: 1.25
+  sep_alpha_h: 0.0
+  sep_d0_m: 0.0
+  sep_gable_multi_m: 4.0
+  sep_gable_high_m: 9.0
+  sep_privacy_tiers_m: null
+  max_continuous_facade_width_m: 60.0
+  facade_merge_gap_m: 6.0
+  min_permeability_pct: null
+  btz_min_setback_m: null
+  btz_max_setback_m: null
+  btz_min_frontage_pct: null
+  btz_max_frontage_pct: null
+  max_tower_coverage_pct: null
+  min_tower_stepback_m: 3.0
+  road_width_far_coeff: 0.6
+  shadow_isochrone_5m_max_h: 4.0
+  shadow_isochrone_10m_max_h: 2.5
+  min_baf_score: 0.30
+  max_exempt_gfa_pct: 10.0
+  max_pops_bonus_far_pct: 15.0
+  target_canyon_hw_min: null
+  target_canyon_hw_max: null
+  max_west_exposure_hours: null
+  min_arcade_continuity_pct: null
+  slope_setback_min_m: null
+  slope_setback_height_ratio: null

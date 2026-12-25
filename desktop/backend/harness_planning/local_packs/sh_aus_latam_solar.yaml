@@ -1,0 +1,66 @@
+pack_id: sh_aus_latam_solar
+title_zh: 南半球区（澳洲 NSW SEPP 65 隐私分级间距 + 南侧斜线 + 圣保罗 PDE · 悉尼/墨尔本/圣保罗/开普敦）
+title_en: Southern Hemisphere NSW SEPP 65 & São Paulo PDE (Sydney / Melbourne / São Paulo / Cape Town)
+jurisdiction_family: SH
+hemisphere_default: southern
+representative_cities:
+  - 悉尼
+  - 墨尔本
+  - 圣保罗
+  - 开普敦
+source_standards:
+  - NSW SEPP 65 Apartment Design Guide (ADG)
+  - São Paulo Plano Diretor Estratégico (PDE)
+  - Melbourne Planning Scheme
+solar:
+  standard_day: winter_solstice_south
+  required_hours: 2.0
+  special_sensitive_day: winter_solstice_south
+  special_sensitive_hours: 3.0
+  open_space_day: winter_solstice_south
+  min_open_space_sun_pct: 50.0
+  old_city_renewal_min_hours: null
+parameters:
+  setback_road_b0_m: 4.0
+  setback_road_h0_m: 18.0
+  setback_road_k_h: 0.12
+  setback_road_k_w: 0.0
+  setback_lot_b0_m: 3.0
+  setback_lot_h0_m: 18.0
+  setback_lot_k_h: 0.12
+  setback_water_blueline_m: null
+  slant_road_base_h_m: 12.0
+  slant_road_slope: 1.0
+  slant_lot_base_h_m: null
+  slant_lot_slope: null
+  slant_poleward_base_h_m: 10.0
+  slant_poleward_slope: 1.0
+  sep_alpha_h: 0.0
+  sep_d0_m: 0.0
+  sep_gable_multi_m: 6.0
+  sep_gable_high_m: 12.0
+  sep_privacy_tiers_m:
+    - [4, 12.0]
+    - [8, 18.0]
+    - [99, 24.0]
+  max_continuous_facade_width_m: 55.0
+  facade_merge_gap_m: 6.0
+  min_permeability_pct: 20.0
+  btz_min_setback_m: 2.0
+  btz_max_setback_m: 6.0
+  btz_min_frontage_pct: 55.0
+  btz_max_frontage_pct: 85.0
+  max_tower_coverage_pct: 40.0
+  min_tower_stepback_m: 3.0
+  road_width_far_coeff: null
+  shadow_isochrone_5m_max_h: null
+  shadow_isochrone_10m_max_h: null
+  min_baf_score: 0.40
+  max_exempt_gfa_pct: null
+  max_pops_bonus_far_pct: 10.0
+  target_canyon_hw_min: null
+  target_canyon_hw_max: null
+  max_west_exposure_hours: null
+  min_arcade_continuity_pct: null
+  slope_setback_min_m: null
+  slope_setback_height_ratio: null

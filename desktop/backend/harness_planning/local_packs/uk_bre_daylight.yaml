@@ -1,0 +1,61 @@
+pack_id: uk_bre_daylight
+title_zh: 英国与英联邦区（BRE BR 209 25°/45°采光角 + 开放空间日照 · 伦敦/曼彻斯特/爱丁堡）
+title_en: UK & Commonwealth BRE BR 209 (London / Manchester / Edinburgh)
+jurisdiction_family: UK
+hemisphere_default: northern
+representative_cities:
+  - 伦敦
+  - 曼彻斯特
+  - 爱丁堡
+source_standards:
+  - BRE BR 209 Site Layout Planning for Daylight and Sunlight (2022)
+  - London Plan Urban Greening Factor (UGF)
+solar:
+  standard_day: equinox
+  required_hours: 2.0
+  special_sensitive_day: dongzhi
+  special_sensitive_hours: 3.0
+  open_space_day: equinox
+  min_open_space_sun_pct: 50.0
+  old_city_renewal_min_hours: null
+parameters:
+  setback_road_b0_m: 3.0
+  setback_road_h0_m: 20.0
+  setback_road_k_h: 0.12
+  setback_road_k_w: 0.0
+  setback_lot_b0_m: 3.0
+  setback_lot_h0_m: 20.0
+  setback_lot_k_h: 0.12
+  setback_water_blueline_m: null
+  slant_road_base_h_m: 0.0
+  slant_road_slope: 0.466
+  slant_lot_base_h_m: 0.0
+  slant_lot_slope: 1.0
+  slant_poleward_base_h_m: null
+  slant_poleward_slope: null
+  sep_alpha_h: 0.25
+  sep_d0_m: 3.0
+  sep_gable_multi_m: 6.0
+  sep_gable_high_m: 12.0
+  sep_privacy_tiers_m: null
+  max_continuous_facade_width_m: 60.0
+  facade_merge_gap_m: 6.0
+  min_permeability_pct: null
+  btz_min_setback_m: 1.0
+  btz_max_setback_m: 6.0
+  btz_min_frontage_pct: 60.0
+  btz_max_frontage_pct: 90.0
+  max_tower_coverage_pct: 45.0
+  min_tower_stepback_m: 3.0
+  road_width_far_coeff: null
+  shadow_isochrone_5m_max_h: null
+  shadow_isochrone_10m_max_h: null
+  min_baf_score: 0.35
+  max_exempt_gfa_pct: null
+  max_pops_bonus_far_pct: null
+  target_canyon_hw_min: null
+  target_canyon_hw_max: null
+  max_west_exposure_hours: null
+  min_arcade_continuity_pct: null
+  slope_setback_min_m: null
+  slope_setback_height_ratio: null

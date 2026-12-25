@@ -1,0 +1,65 @@
+pack_id: cn_east_yangtze
+title_zh: 中国长三角与长江中下游夏热冬冷区（III类 · 上海/南京/苏州/杭州）
+title_en: China Yangtze Delta Zone III (Shanghai / Nanjing / Suzhou / Hangzhou)
+jurisdiction_family: CN
+hemisphere_default: northern
+representative_cities:
+  - 上海
+  - 南京
+  - 苏州
+  - 杭州
+  - 武汉
+source_standards:
+  - GB 50180-2018 城市居住区规划设计标准
+  - 上海市城市规划管理技术规定
+  - 江苏省城市规划管理技术规定
+  - 杭州市城乡规划管理技术规定
+solar:
+  standard_day: dahan
+  required_hours: 2.0
+  special_sensitive_day: dongzhi
+  special_sensitive_hours: 3.0
+  open_space_day: dahan
+  min_open_space_sun_pct: 50.0
+  old_city_renewal_min_hours: 1.0
+parameters:
+  setback_road_b0_m: 5.0
+  setback_road_h0_m: 24.0
+  setback_road_k_h: 0.15
+  setback_road_k_w: 0.0
+  setback_lot_b0_m: 4.0
+  setback_lot_h0_m: 24.0
+  setback_lot_k_h: 0.12
+  setback_water_blueline_m: 8.0
+  slant_road_base_h_m: 0.0
+  slant_road_slope: 1.2
+  slant_lot_base_h_m: null
+  slant_lot_slope: null
+  slant_poleward_base_h_m: null
+  slant_poleward_slope: null
+  sep_alpha_h: 0.0
+  sep_d0_m: 0.0
+  sep_gable_multi_m: 6.0
+  sep_gable_high_m: 13.0
+  sep_privacy_tiers_m: null
+  max_continuous_facade_width_m: 60.0
+  facade_merge_gap_m: 6.0
+  min_permeability_pct: 15.0
+  btz_min_setback_m: 3.0
+  btz_max_setback_m: 10.0
+  btz_min_frontage_pct: 55.0
+  btz_max_frontage_pct: 85.0
+  max_tower_coverage_pct: 45.0
+  min_tower_stepback_m: 3.5
+  road_width_far_coeff: null
+  shadow_isochrone_5m_max_h: null
+  shadow_isochrone_10m_max_h: null
+  min_baf_score: 0.35
+  max_exempt_gfa_pct: 8.0
+  max_pops_bonus_far_pct: null
+  target_canyon_hw_min: null
+  target_canyon_hw_max: null
+  max_west_exposure_hours: null
+  min_arcade_continuity_pct: null
+  slope_setback_min_m: null
+  slope_setback_height_ratio: null

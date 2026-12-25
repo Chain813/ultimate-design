@@ -1,0 +1,73 @@
+pack_id: cn_northeast_severe_cold
+title_zh: 中国东北严寒区（I类气候区 · 长春/哈尔滨/沈阳）
+title_en: China Severe Cold Zone I (Changchun / Harbin / Shenyang)
+jurisdiction_family: CN
+hemisphere_default: northern
+representative_cities:
+  - 长春
+  - 哈尔滨
+  - 沈阳
+  - 呼和浩特
+source_standards:
+  - GB 50180-2018 城市居住区规划设计标准
+  - GB 50016-2014(2018) 建筑设计防火规范
+  - 长春市城市规划管理技术规定
+  - 哈尔滨市城乡规划管理技术规定
+solar:
+  standard_day: dahan
+  required_hours: 2.0
+  special_sensitive_day: dongzhi
+  special_sensitive_hours: 3.0
+  open_space_day: dahan
+  min_open_space_sun_pct: 50.0
+  old_city_renewal_min_hours: 1.0
+parameters:
+  # OP1: Piecewise Setback s_req = max(s_min, b0 + k_h * max(0, H - h0) + k_w * W_road)
+  setback_road_b0_m: 5.0
+  setback_road_h0_m: 24.0
+  setback_road_k_h: 0.20
+  setback_road_k_w: 0.0
+  setback_lot_b0_m: 4.0
+  setback_lot_h0_m: 24.0
+  setback_lot_k_h: 0.15
+  setback_water_blueline_m: null
+  # OP2: 3D Slant / Sky Exposure / Angular Plane
+  slant_road_base_h_m: null
+  slant_road_slope: null
+  slant_lot_base_h_m: null
+  slant_lot_slope: null
+  slant_poleward_base_h_m: null
+  slant_poleward_slope: null
+  # OP3: Proportional Separation & Abstandsflaechen
+  sep_alpha_h: 0.0
+  sep_d0_m: 0.0
+  sep_gable_multi_m: 6.0
+  sep_gable_high_m: 13.0
+  sep_privacy_tiers_m: null
+  # OP4: Anti-Wall Continuous Facade Width & Permeability
+  max_continuous_facade_width_m: 65.0
+  facade_merge_gap_m: 6.0
+  min_permeability_pct: null
+  # OP5: Form-Based Build-to-Zone (BTZ)
+  btz_min_setback_m: null
+  btz_max_setback_m: null
+  btz_min_frontage_pct: null
+  btz_max_frontage_pct: null
+  # OP6: Tower Coverage, Tower Stepback & Road-Width FAR
+  max_tower_coverage_pct: null
+  min_tower_stepback_m: 3.0
+  road_width_far_coeff: null
+  # OP7: Off-Lot Shadow Isochrone
+  shadow_isochrone_5m_max_h: null
+  shadow_isochrone_10m_max_h: null
+  # OP8: Ecological Biotope (BAF/GnPR) & GFA Exemption / POPS Bonus
+  min_baf_score: 0.35
+  max_exempt_gfa_pct: 5.0
+  max_pops_bonus_far_pct: null
+  # OP9: Arid/Tropical Canyon H/W, West Exposure & Mountain Slope Safety
+  target_canyon_hw_min: null
+  target_canyon_hw_max: null
+  max_west_exposure_hours: null
+  min_arcade_continuity_pct: null
+  slope_setback_min_m: null
+  slope_setback_height_ratio: null

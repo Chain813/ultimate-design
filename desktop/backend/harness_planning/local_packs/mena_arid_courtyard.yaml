@@ -1,0 +1,63 @@
+pack_id: mena_arid_courtyard
+title_zh: 中东与干旱炎热区（遮阴街谷 H/W + 西晒控制 + 连续骑楼 · 迪拜/利雅得/阿布扎比/开罗）
+title_en: Middle East & Arid Hot Courtyard/Canyon (Dubai / Riyadh / Abu Dhabi / Cairo)
+jurisdiction_family: MENA
+hemisphere_default: northern
+representative_cities:
+  - 迪拜
+  - 利雅得
+  - 阿布扎比
+  - 开罗
+source_standards:
+  - Abu Dhabi Estidama Pearl Community Rating System
+  - Dubai Urban Master Plan 2040 Shading Guidelines
+  - Riyadh Urban Design Code
+solar:
+  standard_day: equinox
+  required_hours: 2.0
+  special_sensitive_day: dongzhi
+  special_sensitive_hours: 3.0
+  open_space_day: equinox
+  min_open_space_sun_pct: null
+  old_city_renewal_min_hours: null
+parameters:
+  setback_road_b0_m: 3.0
+  setback_road_h0_m: 24.0
+  setback_road_k_h: 0.08
+  setback_road_k_w: 0.0
+  setback_lot_b0_m: 3.0
+  setback_lot_h0_m: 24.0
+  setback_lot_k_h: 0.08
+  setback_water_blueline_m: null
+  slant_road_base_h_m: null
+  slant_road_slope: null
+  slant_lot_base_h_m: null
+  slant_lot_slope: null
+  slant_poleward_base_h_m: null
+  slant_poleward_slope: null
+  sep_alpha_h: 0.0
+  sep_d0_m: 0.0
+  sep_gable_multi_m: 6.0
+  sep_gable_high_m: 12.0
+  sep_privacy_tiers_m: null
+  max_continuous_facade_width_m: 70.0
+  facade_merge_gap_m: 6.0
+  min_permeability_pct: null
+  btz_min_setback_m: 0.0
+  btz_max_setback_m: 5.0
+  btz_min_frontage_pct: 65.0
+  btz_max_frontage_pct: 95.0
+  max_tower_coverage_pct: 45.0
+  min_tower_stepback_m: 3.0
+  road_width_far_coeff: null
+  shadow_isochrone_5m_max_h: null
+  shadow_isochrone_10m_max_h: null
+  min_baf_score: 0.25
+  max_exempt_gfa_pct: 15.0
+  max_pops_bonus_far_pct: null
+  target_canyon_hw_min: 1.2
+  target_canyon_hw_max: 2.5
+  max_west_exposure_hours: 2.5
+  min_arcade_continuity_pct: 60.0
+  slope_setback_min_m: null
+  slope_setback_height_ratio: null

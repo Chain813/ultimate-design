@@ -1,0 +1,64 @@
+pack_id: cn_southwest_mountain
+title_zh: 中国西南山地丘陵区（III/V类 · 重庆/成都/贵阳/昆明）
+title_en: China Southwest Mountain Zone III/V (Chongqing / Chengdu / Guiyang / Kunming)
+jurisdiction_family: CN
+hemisphere_default: northern
+representative_cities:
+  - 重庆
+  - 成都
+  - 贵阳
+  - 昆明
+source_standards:
+  - GB 50180-2018 城市居住区规划设计标准
+  - 重庆市城市规划管理技术规定
+  - 成都市规划管理技术规定
+  - GB 50330 建筑边坡工程技术规范
+solar:
+  standard_day: dahan
+  required_hours: 2.0
+  special_sensitive_day: dongzhi
+  special_sensitive_hours: 3.0
+  open_space_day: dahan
+  min_open_space_sun_pct: 45.0
+  old_city_renewal_min_hours: 1.0
+parameters:
+  setback_road_b0_m: 5.0
+  setback_road_h0_m: 24.0
+  setback_road_k_h: 0.15
+  setback_road_k_w: 0.0
+  setback_lot_b0_m: 4.0
+  setback_lot_h0_m: 24.0
+  setback_lot_k_h: 0.12
+  setback_water_blueline_m: null
+  slant_road_base_h_m: null
+  slant_road_slope: null
+  slant_lot_base_h_m: null
+  slant_lot_slope: null
+  slant_poleward_base_h_m: null
+  slant_poleward_slope: null
+  sep_alpha_h: 0.0
+  sep_d0_m: 0.0
+  sep_gable_multi_m: 6.0
+  sep_gable_high_m: 13.0
+  sep_privacy_tiers_m: null
+  max_continuous_facade_width_m: 55.0
+  facade_merge_gap_m: 6.0
+  min_permeability_pct: 20.0
+  btz_min_setback_m: null
+  btz_max_setback_m: null
+  btz_min_frontage_pct: null
+  btz_max_frontage_pct: null
+  max_tower_coverage_pct: 40.0
+  min_tower_stepback_m: 4.0
+  road_width_far_coeff: null
+  shadow_isochrone_5m_max_h: null
+  shadow_isochrone_10m_max_h: null
+  min_baf_score: 0.35
+  max_exempt_gfa_pct: 8.0
+  max_pops_bonus_far_pct: null
+  target_canyon_hw_min: null
+  target_canyon_hw_max: null
+  max_west_exposure_hours: null
+  min_arcade_continuity_pct: null
+  slope_setback_min_m: 4.0
+  slope_setback_height_ratio: 0.40
