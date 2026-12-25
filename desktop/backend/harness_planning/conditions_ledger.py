@@ -1071,6 +1071,25 @@ class ContextBuildingOverrideStore:
         return {row["building_id"]: row for row in self.list_overrides()}
 
 
+def expand_context_overrides_map(raw_map: dict[str, dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+    """Allow matching context building overrides keyed by either `ws_bldg_{id}` or bare `{id}`."""
+    if not isinstance(raw_map, dict):
+        return {}
+    expanded = dict(raw_map)
+    for key, val in raw_map.items():
+        if not isinstance(key, str) or not key:
+            continue
+        if key.startswith("ws_bldg_"):
+            bare = key[len("ws_bldg_") :]
+            if bare and bare not in expanded:
+                expanded[bare] = val
+        else:
+            prefixed = f"ws_bldg_{key}"
+            if prefixed not in expanded:
+                expanded[prefixed] = val
+    return expanded
+
+
 def resolve_effective_planning_conditions(
     folder: Path | str | None,
     project_id: str | None,

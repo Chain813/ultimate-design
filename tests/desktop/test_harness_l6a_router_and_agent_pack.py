@@ -1172,3 +1172,268 @@ def test_regulations_evaluate_last_massing_and_building_centroid_fallback(tmp_pa
             c = engine._connections.pop(pid_k, None)
             if c is not None:
                 c.close()
+
+
+# ── 8. Stage 2 Review Regressions: HTTP 422 Bounds, Symmetric Cache Invalidation & Cross-Scope 3D Isolation ──
+
+
+def test_stage2_http422_cache_invalidation_and_cross_scope_isolation(tmp_path: Path, monkeypatch):
+    from desktop.backend.harness_planning.tool_pack import _canonicalize_track2_for_compare
+    from desktop.backend.harness_s5.course_templates import (
+        CourseTemplateStore,
+        build_student_submission_audit,
+    )
+
+    engine, folder, ws_path, ws_sha_before = _seed_workspace_project(tmp_path, monkeypatch)
+    app = backend_main.create_app()
+    try:
+        with TestClient(app, headers={"X-UD-Token": "test-token"}, raise_server_exceptions=False) as client:
+            backend_main._spatial_warmup_done.wait(10.0)
+
+            # 1. POST /regulations/evaluate without pack_id & with unprojected CGCS2000 meters -> HTTP 422 (NOT 500)
+            cgcs_parcel = {
+                "type": "Polygon",
+                "coordinates": [[
+                    [500000.0, 3390000.0],
+                    [500090.0, 3390000.0],
+                    [500090.0, 3390070.0],
+                    [500000.0, 3390070.0],
+                    [500000.0, 3390000.0],
+                ]],
+            }
+            cgcs_bldg = {
+                "id": "cgcs_b1",
+                "height_m": 18.0,
+                "floors": 6,
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        [500010.0, 3390010.0],
+                        [500040.0, 3390010.0],
+                        [500040.0, 3390030.0],
+                        [500010.0, 3390030.0],
+                        [500010.0, 3390010.0],
+                    ]],
+                },
+            }
+            r_cgcs = client.post(
+                "/api/v1/harness-planning/regulations/evaluate",
+                json={
+                    "project_id": PID,
+                    "parcel_boundary": cgcs_parcel,
+                    "buildings": [cgcs_bldg],
+                    "persist": False,
+                },
+            )
+            assert r_cgcs.status_code == 422, f"Expected 422, got {r_cgcs.status_code}: {r_cgcs.text}"
+
+            # Tightened Pydantic bounds (Minor #5)
+            r_bad_mid = client.post(
+                "/api/v1/harness-planning/conditions/extract",
+                json={"project_id": PID, "material_ids": [""]},
+            )
+            assert r_bad_mid.status_code == 422
+            r_bad_gfa = client.post(
+                "/api/v1/harness-planning/regulations/evaluate",
+                json={"project_id": PID, "pack_id": "cn_east_yangtze", "exempt_gfa_m2": 20_000_000.0, "persist": False},
+            )
+            assert r_bad_gfa.status_code == 422
+
+            # 2. POST /harness-s4/evaluate (unlocked) with invalid conditions={"max_far": -1.0} -> HTTP 422 (NOT 500)
+            r_bad_s4 = client.post(
+                "/api/v1/harness-s4/evaluate",
+                json={
+                    "project_id": PID,
+                    "parcel_ref": "plot_101",
+                    "conditions": {"max_far": -1.0},
+                    "auto_repair": False,
+                },
+            )
+            assert r_bad_s4.status_code == 422, f"Expected 422, got {r_bad_s4.status_code}: {r_bad_s4.text}"
+
+        # 3. evaluate_s4_massing under locked conditions -> unlock_conditions() -> save_s4_massing_study invalidates cache!
+        ledger = PlanningConditionsLedgerStore(folder, PID)
+        ledger.lock_conditions(
+            conditions={"landuse_code": "R21", "max_far": 1.2, "max_height_m": 18.0, "min_setback_m": 10.0},
+            note="对称缓存失效测试锁定",
+            locked_by="human_ui",
+        )
+        reg = build_default_registry(include_extensions=True)
+        pipeline = ToolExecutionPipeline(reg)
+        agent_tools = AgentToolRegistry(reg, mode="parcel_massing")
+        agent_tools.load_pack("pack_global_regulations")
+        snap = agent_tools.capture_turn_snapshot()
+        ctx = ToolContext(
+            project_id=PID,
+            project_dir=folder,
+            engine=engine,
+            permission_preset="auto_sandbox",
+            agent_tools=agent_tools,
+        )
+
+        ev_locked = pipeline.execute(
+            "evaluate_s4_massing",
+            {"parcel_ref": "plot_101", "include_rag": False},
+            ctx,
+            turn_snapshot=snap,
+        )
+        assert ev_locked["status"] in ("ok", "blocked"), ev_locked
+        assert ev_locked["result"]["locked_conditions_meta"]["locked_active"] is True
+
+        ledger.unlock_conditions(note="解除锁定验证缓存失效", locked_by="human_ui")
+        save_unlocked = pipeline.execute(
+            "save_s4_massing_study",
+            {"parcel_ref": "plot_101", "register_tree": False},
+            ctx,
+            turn_snapshot=snap,
+        )
+        assert save_unlocked["status"] == "ok", save_unlocked
+        assert save_unlocked["result"]["locked_conditions_meta"]["locked_active"] is False
+        study_id = save_unlocked["result"]["study_id"]
+
+        # 4. compare_dual_track_sunlight_audit(source="workspace_buildings") against SceneIR with prop_* + ex_1
+        # MUST NOT cross-match 3D off-site ex_1 onto 2.5D on-site workspace building 1 / ws_bldg_1!
+        ir = build_scene_ir_from_project(
+            engine,
+            folder,
+            PID,
+            variant="A",
+            massing_study_id=study_id,
+            title="跨作用域隔离测试场景",
+        )
+        ir_dict = ir.to_dict() if hasattr(ir, "to_dict") else ir
+        scene_roles = {b["building_id"]: b["role"] for b in ir_dict["buildings"]}
+        assert any(bid.startswith("prop_") and role == "proposed" for bid, role in scene_roles.items())
+        assert scene_roles.get("ex_1") == "existing"
+        saved_ir = SceneIRStore(folder, PID).save_scene(ir_dict)
+        scene_id = saved_ir.get("scene_id") or ir_dict.get("scene_id")
+
+        cmp_ws = pipeline.execute(
+            "compare_dual_track_sunlight_audit",
+            {"source": "workspace_buildings", "scene_id": scene_id, "step_minutes": 30},
+            ctx,
+            turn_snapshot=snap,
+        )
+        assert cmp_ws["status"] in ("ok", "blocked"), cmp_ws
+        comp_ws_data = cmp_ws["result"]["comparison"]
+        assert comp_ws_data["matched_building_count"] == 0, comp_ws_data
+        assert comp_ws_data["status"] == "insufficient_data", comp_ws_data
+        off3d_ids = [
+            r["building_id"]
+            for r in ((cmp_ws["result"]["track2_3d"].get("offsite_sunlight_3d") or {}).get("buildings") or [])
+        ]
+        assert "1" not in off3d_ids and "ws_bldg_1" not in off3d_ids, off3d_ids
+
+        # Direct disambiguation & dedup check on _canonicalize_track2_for_compare (even if t1_onsite_ids has "ex_1")
+        canon_check = _canonicalize_track2_for_compare(
+            track1={
+                "sunlight": {"buildings": [{"building_id": "ex_1", "sunshine_hours": 4.0, "status": "ok"}]},
+                "offsite_sunlight": {"buildings": [{"building_id": "ws_bldg_2", "post_hours": 3.0, "status": "ok"}]},
+            },
+            track2_raw={
+                "status": "ok",
+                "reason_code": "OK",
+                "sunlight_3d": {"buildings": [{"building_id": "prop_x", "sunshine_hours": 3.5, "status": "ok"}]},
+                "offsite_sunlight_3d": {
+                    "buildings": [
+                        {"building_id": "ex_1", "post_hours": 1.0, "delta_hours": False, "status": "blocked"},
+                        {"building_id": "ex_2", "post_hours": 3.0, "delta_hours": 0.0, "status": "ok"},
+                        {"building_id": "ws_bldg_2", "post_hours": 2.5, "delta_hours": -0.5, "status": "ok"},
+                        {"building_id": "ex_99", "post_hours": 0.5, "delta_hours": -1.5, "status": "blocked"},
+                    ]
+                },
+            },
+            exempt_scene_bids={"ex_99"},
+        )
+        canon_off_ids = [r["building_id"] for r in canon_check["offsite_sunlight_3d"]["buildings"]]
+        assert "ex_1" not in canon_off_ids, canon_off_ids
+        assert canon_off_ids.count("ws_bldg_2") == 1, canon_off_ids
+        assert len(set(canon_off_ids)) == len(canon_off_ids), canon_off_ids
+        # bool delta_hours=False MUST NOT be counted as numeric < -1e-6 (only ws_bldg_2 has delta_hours=-0.5)
+        assert canon_check["offsite_sunlight_3d"]["impacted_count"] == 1
+
+        # Defensive course_templates check against null notes / malformed JSON (Minor #4)
+        import duckdb
+
+        prop_db = folder / "harness-proposals.duckdb"
+        with duckdb.connect(str(prop_db)) as db:
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS course_brief_templates (
+                    project_id VARCHAR PRIMARY KEY,
+                    template_id VARCHAR NOT NULL,
+                    template_json VARCHAR NOT NULL,
+                    updated_at VARCHAR NOT NULL
+                )
+                """
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO course_brief_templates VALUES (?, 'bad_tpl', '[\"not_a_dict\"]', '2026-01-01T00:00:00Z')",
+                [PID],
+            )
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS field_survey_records (
+                    project_id VARCHAR NOT NULL,
+                    record_id VARCHAR NOT NULL,
+                    target_ref VARCHAR NOT NULL,
+                    verification_status VARCHAR NOT NULL,
+                    notes VARCHAR,
+                    created_at VARCHAR NOT NULL
+                )
+                """
+            )
+            db.execute(
+                "INSERT INTO field_survey_records VALUES (?, 'rec_null_note', 'plot_101', 'verified', NULL, '2026-01-01T00:00:00Z')",
+                [PID],
+            )
+        assert CourseTemplateStore(folder, PID).get_template() is None
+        audit_res = build_student_submission_audit(folder, PID)
+        assert audit_res["status"] == "ok"
+        assert audit_res["field_evidence_count"] == 1
+
+        # Verify optimize_s4_massing_params passes off-parcel context buildings & overrides to solve_sunlight_and_fire
+        ContextBuildingOverrideStore(folder, PID).upsert_overrides(
+            [{"building_id": "1", "sensitivity": "special_sensitive", "note": "北侧托幼"}],
+            verified_by="human_ui",
+        )
+        opt_ctx_res = pipeline.execute(
+            "optimize_s4_massing_params",
+            {"parcel_ref": "plot_101", "max_candidates": 4, "check_sunlight_fire": True},
+            ctx,
+            turn_snapshot=snap,
+        )
+        assert opt_ctx_res["status"] in ("ok", "blocked"), opt_ctx_res
+
+        # Defensive dossier.py check against non-dict JSON in planning_solver_receipts & planning_conditions_ledger
+        with duckdb.connect(str(prop_db)) as db:
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS planning_solver_receipts (
+                    project_id VARCHAR NOT NULL,
+                    receipt_id VARCHAR NOT NULL,
+                    solver_kind VARCHAR NOT NULL,
+                    operator_rev VARCHAR NOT NULL,
+                    status VARCHAR NOT NULL,
+                    reason_code VARCHAR NOT NULL,
+                    analysis_crs VARCHAR,
+                    summary_json VARCHAR NOT NULL,
+                    created_at VARCHAR NOT NULL,
+                    PRIMARY KEY (project_id, receipt_id)
+                )
+                """
+            )
+            db.execute(
+                "INSERT INTO planning_solver_receipts VALUES (?, 'bad_rec_1', 'global_regulations', 'rev1', 'ok', 'OK', 'EPSG:4544', '[\"bad\"]', '2026-12-31T00:00:00Z')",
+                [PID],
+            )
+            db.execute(
+                "INSERT INTO planning_conditions_ledger VALUES (?, 99, 'locked', '[\"not_a_dict\"]', '[]', 'dig99', 'human_ui', 'bad', '2026-12-31T00:00:00Z')",
+                [PID],
+            )
+        dossier_safe = assemble_delivery_dossier(engine, folder, PID, generate_figures=False)
+        assert dossier_safe["statutory_summary"]["locked_planning_conditions"] is None
+        assert dossier_safe["statutory_summary"]["global_regulations_receipt"]["summary"] == {}
+    finally:
+        _close_engine(engine)
+

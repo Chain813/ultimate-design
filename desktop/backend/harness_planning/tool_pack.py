@@ -43,6 +43,7 @@ from desktop.backend.harness_core.tool_registry import (
 from desktop.backend.harness_planning.conditions_ledger import (
     ContextBuildingOverrideStore,
     PlanningConditionsLedgerStore,
+    expand_context_overrides_map,
     extract_conditions_from_project_materials,
     resolve_effective_planning_conditions,
 )
@@ -64,21 +65,6 @@ PACK_GLOBAL_REGULATIONS = ToolPack(
     ),
     default_loaded_for_modes=(),
 )
-
-
-def _expand_context_overrides_map(raw_map: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Allow matching context building overrides keyed by either `ws_bldg_{id}` or bare `{id}`."""
-    expanded = dict(raw_map)
-    for key, val in raw_map.items():
-        if key.startswith("ws_bldg_"):
-            bare = key[len("ws_bldg_") :]
-            if bare and bare not in expanded:
-                expanded[bare] = val
-        else:
-            prefixed = f"ws_bldg_{key}"
-            if prefixed not in expanded:
-                expanded[prefixed] = val
-    return expanded
 
 
 def _load_workspace_context_buildings_ro(
@@ -205,8 +191,12 @@ def _handle_list_global_regulation_packs(ctx: ToolContext, args: dict[str, Any])
             profile = None
 
     ws_lon, ws_lat, ws_pcode, ws_ccode = _resolve_site_centroid_and_codes_ro(ctx)
+    if ws_lon is not None and ws_lat is not None and not (-180.0 <= ws_lon <= 180.0 and -90.0 <= ws_lat <= 90.0):
+        ws_lon, ws_lat = None, None
     lon = float(args["lon"]) if is_num(args.get("lon")) else ws_lon
     lat = float(args["lat"]) if is_num(args.get("lat")) else ws_lat
+    if lon is not None and lat is not None and not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):
+        lon, lat = None, None
     province_code = str(args["province_code"]).strip() if args.get("province_code") else ws_pcode
     country_code = str(args["country_code"]).strip().upper() if args.get("country_code") else ws_ccode
 
@@ -289,6 +279,8 @@ def _handle_evaluate_global_zoning_envelope(ctx: ToolContext, args: dict[str, An
         if isinstance(b.get("geometry"), dict):
             fallback_geoms.append(b["geometry"])
     lon, lat, pcode, ccode = _resolve_site_centroid_and_codes_ro(ctx, fallback_geoms=fallback_geoms)
+    if lon is not None and lat is not None and not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):
+        lon, lat = None, None
 
     if args.get("pack_id"):
         resolved_pack_id = str(args["pack_id"]).strip()
@@ -296,6 +288,8 @@ def _handle_evaluate_global_zoning_envelope(ctx: ToolContext, args: dict[str, An
         resolved_pack_id = str(profile["pack_id"])
     elif lon is not None and lat is not None:
         resolved_pack_id = str(recommend_global_pack(lon, lat, province_code=pcode, country_code=ccode)["pack_id"])
+    elif pcode or ccode:
+        resolved_pack_id = str(recommend_global_pack(116.4, 39.9, province_code=pcode, country_code=ccode)["pack_id"])
     else:
         resolved_pack_id = "cn_east_yangtze"
 
@@ -483,7 +477,7 @@ def _canonicalize_track2_for_compare(
     track2_raw: dict[str, Any],
     exempt_scene_bids: set[str],
 ) -> dict[str, Any]:
-    """Align Track-2 SceneIR building IDs (`prop_<ref>`, `ex_<id>`) with Track-1 IDs and filter exempt context rows."""
+    """Align Track-2 SceneIR building IDs (`prop_<ref>`, `ex_<id>`) strictly within scope and filter exempt context rows."""
     t1_onsite_ids = {
         str(r.get("building_id") or "").strip()
         for r in ((track1.get("sunlight") or {}).get("buildings") or [])
@@ -494,11 +488,8 @@ def _canonicalize_track2_for_compare(
         for r in ((track1.get("offsite_sunlight") or {}).get("buildings") or [])
         if isinstance(r, dict) and r.get("building_id")
     }
-    has_ws_prefix = any(bid.startswith("ws_bldg_") for bid in (t1_offsite_ids | t1_onsite_ids))
 
-    def _canonical_bid(raw_bid: str, *, prefer_offsite: bool) -> str:
-        primary = t1_offsite_ids if prefer_offsite else t1_onsite_ids
-        secondary = t1_onsite_ids if prefer_offsite else t1_offsite_ids
+    def _candidate_bids(raw_bid: str) -> list[str]:
         cands = [raw_bid]
         if raw_bid.startswith("prop_"):
             stripped = raw_bid[len("prop_") :]
@@ -512,20 +503,35 @@ def _canonicalize_track2_for_compare(
             bare = raw_bid[len("ws_bldg_") :]
             if bare:
                 cands.extend([bare, f"ex_{bare}"])
-        else:
+        elif not raw_bid.startswith("prop_"):
             cands.extend([f"ws_bldg_{raw_bid}", f"prop_{raw_bid}"])
+        return list(dict.fromkeys(c for c in cands if c))
 
-        for cand in cands:
-            if cand in primary:
+    def _resolve_scope_bid(
+        raw_bid: str,
+        *,
+        target_ids: set[str],
+        other_scope_ids: set[str],
+        used_ids: set[str],
+        disambig_prefix: str,
+    ) -> str:
+        for cand in _candidate_bids(raw_bid):
+            if cand in target_ids and cand not in used_ids:
+                used_ids.add(cand)
                 return cand
-        for cand in cands:
-            if cand in secondary:
-                return cand
-        if raw_bid.startswith("ex_") and has_ws_prefix:
-            bare = raw_bid[len("ex_") :]
-            if bare:
-                return f"ws_bldg_{bare}"
-        return raw_bid
+        if raw_bid not in other_scope_ids and raw_bid not in target_ids and raw_bid not in used_ids:
+            used_ids.add(raw_bid)
+            return raw_bid
+        cand_dis = f"{disambig_prefix}_{raw_bid}"
+        idx = 2
+        while cand_dis in other_scope_ids or cand_dis in target_ids or cand_dis in used_ids:
+            cand_dis = f"{disambig_prefix}_{raw_bid}_{idx}"
+            idx += 1
+        used_ids.add(cand_dis)
+        return cand_dis
+
+    used_onsite: set[str] = set()
+    used_offsite: set[str] = set()
 
     norm = dict(track2_raw)
     sun3d = dict(track2_raw.get("sunlight_3d") or {})
@@ -534,7 +540,16 @@ def _canonicalize_track2_for_compare(
         if not isinstance(row, dict):
             continue
         raw_bid = str(row.get("building_id") or "").strip()
-        mapped = _canonical_bid(raw_bid, prefer_offsite=False)
+        if not raw_bid:
+            sun_rows_out.append(dict(row))
+            continue
+        mapped = _resolve_scope_bid(
+            raw_bid,
+            target_ids=t1_onsite_ids,
+            other_scope_ids=t1_offsite_ids,
+            used_ids=used_onsite,
+            disambig_prefix="onsite3d",
+        )
         sun_rows_out.append({**row, "building_id": mapped})
     sun3d["buildings"] = sun_rows_out
     norm["sunlight_3d"] = sun3d
@@ -550,14 +565,23 @@ def _canonicalize_track2_for_compare(
         if raw_bid in exempt_scene_bids:
             filtered_any = True
             continue
-        mapped = _canonical_bid(raw_bid, prefer_offsite=True)
+        if not raw_bid:
+            off_rows_out.append(dict(row))
+            continue
+        mapped = _resolve_scope_bid(
+            raw_bid,
+            target_ids=t1_offsite_ids,
+            other_scope_ids=t1_onsite_ids,
+            used_ids=used_offsite,
+            disambig_prefix="offsite3d",
+        )
         off_rows_out.append({**row, "building_id": mapped})
     off3d["buildings"] = off_rows_out
     if filtered_any:
         impacted = sum(
             1
             for r in off_rows_out
-            if isinstance(r.get("delta_hours"), (int, float)) and float(r["delta_hours"]) < -1e-6
+            if is_num(r.get("delta_hours")) and float(r["delta_hours"]) < -1e-6
         )
         blocked = sum(1 for r in off_rows_out if r.get("status") == "blocked")
         off3d["checked_count"] = len(off_rows_out)
@@ -606,7 +630,7 @@ def _handle_compare_dual_track_sunlight_audit(ctx: ToolContext, args: dict[str, 
     raw_overrides: dict[str, dict[str, Any]] = {}
     if ctx.project_dir and Path(ctx.project_dir).exists():
         raw_overrides = ContextBuildingOverrideStore(ctx.project_dir, ctx.project_id).get_overrides_map()
-    overrides_map = _expand_context_overrides_map(raw_overrides)
+    overrides_map = expand_context_overrides_map(raw_overrides)
 
     caller_cond: dict[str, Any] = {}
     if args.get("is_old_city_renewal") is not None:

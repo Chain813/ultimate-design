@@ -30,6 +30,18 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def _safe_json_dict(raw: Any) -> dict[str, Any] | None:
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def _table_exists_ro(db: duckdb.DuckDBPyConnection, table_name: str) -> bool:
     row = db.execute(
         """
@@ -173,7 +185,10 @@ class CourseTemplateStore:
                 ).fetchone()
                 if row is None:
                     return None
-                return {"project_id": self.project_id, "template": json.loads(row[0]), "updated_at": row[1]}
+                tpl = _safe_json_dict(row[0])
+                if tpl is None:
+                    return None
+                return {"project_id": self.project_id, "template": tpl, "updated_at": row[1]}
 
 
 def enforce_course_policy(
@@ -237,7 +252,7 @@ def build_student_submission_audit(folder: Path | str, project_id: str) -> dict[
                         "SELECT template_json FROM course_brief_templates WHERE project_id = ?", [pid]
                     ).fetchone()
                     if tpl_row:
-                        active_template = json.loads(tpl_row[0])
+                        active_template = _safe_json_dict(tpl_row[0])
 
                 # 1. Proposal tree nodes
                 if "proposal_tree_nodes" in existing_tables:
@@ -264,7 +279,7 @@ def build_student_submission_audit(folder: Path | str, project_id: str) -> dict[
                         "SELECT anchor_id, kind, label, properties_json, created_at FROM working_anchors WHERE project_id = ? ORDER BY created_at ASC",
                         [pid],
                     ).fetchall():
-                        props = json.loads(props_raw)
+                        props = _safe_json_dict(props_raw) or {}
                         org = props.get("origin") if props.get("origin") in counts else "human"
                         counts[org] += 1
                         audit_chain.append({
@@ -289,7 +304,7 @@ def build_student_submission_audit(folder: Path | str, project_id: str) -> dict[
                             "event_type": "field_backfill",
                             "ref": rid,
                             "skill_id": "street_diagnosis",
-                            "title": f"现场回填 {tref}: {notes[:48]}",
+                            "title": f"现场回填 {tref}: {(notes or '')[:48]}",
                             "origin": "human",
                             "status": vst,
                             "timestamp": ts,

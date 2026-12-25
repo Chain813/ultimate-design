@@ -43,6 +43,7 @@ __all__ = [
     "RuralVillagePlanStore",
     "build_analysis_plane",
     "evaluate_global_regulations",
+    "expand_context_overrides_map",
     "extract_conditions_from_project_materials",
     "extract_geometries",
     "list_global_regulation_packs",
@@ -287,6 +288,7 @@ from desktop.backend.harness_planning.rural_village import (  # noqa: E402
 from desktop.backend.harness_planning.conditions_ledger import (  # noqa: E402
     ContextBuildingOverrideStore,
     PlanningConditionsLedgerStore,
+    expand_context_overrides_map,
     extract_conditions_from_project_materials,
     resolve_effective_planning_conditions,
 )

@@ -286,18 +286,58 @@ _STANDARD_DAY_ALIASES: dict[str, str] = {
 }
 
 
-def _expand_context_overrides(raw_map: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    expanded = dict(raw_map)
-    for key, val in raw_map.items():
-        if key.startswith("ws_bldg_"):
-            bare = key[len("ws_bldg_") :]
-            if bare and bare not in expanded:
-                expanded[bare] = val
-        else:
-            prefixed = f"ws_bldg_{key}"
-            if prefixed not in expanded:
-                expanded[prefixed] = val
-    return expanded
+def _load_offparcel_context_buildings(
+    ctx: ToolContext,
+    parcel_geom: dict[str, Any] | None,
+    *,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """Read off-parcel surrounding existing buildings strictly read-only from `workspace.duckdb`."""
+    parcel_poly = None
+    if isinstance(parcel_geom, dict):
+        try:
+            pg = force_2d(shape(parcel_geom))
+            if not pg.is_empty:
+                parcel_poly = pg if pg.is_valid else pg.buffer(0)
+        except Exception:
+            parcel_poly = None
+
+    bldg_feats, _ = read_layer_features_ro(ctx, "buildings", limit=limit)
+    out: list[dict[str, Any]] = []
+    for f in bldg_feats:
+        g = f.get("geometry")
+        if not isinstance(g, dict) or g.get("type") not in ("Polygon", "MultiPolygon"):
+            continue
+        raw_id = str(f.get("id") or "").strip()
+        if not raw_id:
+            continue
+        try:
+            bg = force_2d(shape(g))
+            if bg.is_empty:
+                continue
+            if parcel_poly is not None and parcel_poly.covers(bg.centroid):
+                continue
+        except Exception:
+            continue
+        bid = raw_id if raw_id.startswith("ws_bldg_") else f"ws_bldg_{raw_id}"
+        props = f.get("properties") or {}
+        h = props.get("height_m") or props.get("height")
+        fl = props.get("floors") if props.get("floors") is not None else props.get("floor")
+        height_m = (
+            float(h)
+            if (is_num(h) and float(h) > 0)
+            else (float(fl) * 3.0 if (is_num(fl) and float(fl) > 0) else 12.0)
+        )
+        out.append({
+            "building_id": bid,
+            "name": str(props.get("name") or f"现状建筑 {raw_id}"),
+            "height_m": round(height_m, 3),
+            "floors": int(round(float(fl))) if (is_num(fl) and float(fl) > 0) else max(1, int(round(height_m / 3.0))),
+            "role": "context",
+            "use_verified": False,
+            "geometry": g,
+        })
+    return out
 
 
 def _handle_evaluate_s4_massing(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
@@ -388,6 +428,7 @@ def _handle_evaluate_s4_massing(ctx: ToolContext, args: dict[str, Any]) -> dict[
 def _handle_optimize_s4_massing_params(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     from desktop.backend.harness_planning.conditions_ledger import (
         ContextBuildingOverrideStore,
+        expand_context_overrides_map,
         resolve_effective_planning_conditions,
     )
     from desktop.backend.harness_planning.sunlight_fire import solve_sunlight_and_fire
@@ -439,8 +480,9 @@ def _handle_optimize_s4_massing_params(ctx: ToolContext, args: dict[str, Any]) -
             raw_overrides = ContextBuildingOverrideStore(ctx.project_dir, ctx.project_id).get_overrides_map()
         except Exception:
             raw_overrides = {}
-    overrides_map = _expand_context_overrides(raw_overrides)
+    overrides_map = expand_context_overrides_map(raw_overrides)
     eff_old_city = bool(eff_cond_raw.get("is_old_city_renewal"))
+    ctx_bldgs = _load_offparcel_context_buildings(ctx, parcel.get("geometry"), limit=200) if check_sf else []
 
     def _eval_candidate(params: dict[str, Any]) -> dict[str, Any]:
         ev = evaluate_massing_variant(
@@ -461,6 +503,7 @@ def _handle_optimize_s4_massing_params(ctx: ToolContext, args: dict[str, Any]) -
             if bldgs:
                 sf_res = solve_sunlight_and_fire(
                     bldgs,
+                    context_buildings=ctx_bldgs,
                     parcel_boundary=parcel["geometry"],
                     climate_zone=climate_zone,
                     standard_day=standard_day,
@@ -469,7 +512,14 @@ def _handle_optimize_s4_massing_params(ctx: ToolContext, args: dict[str, Any]) -
                 )
                 sl = sf_res.get("sunlight") or {}
                 fs = sf_res.get("fire_separation") or {}
-                sf_violations = int(sl.get("violation_count") or 0) + int(fs.get("violation_count") or 0)
+                off_sl = sf_res.get("offsite_sunlight") or {}
+                pad = sf_res.get("fire_rescue_pad") or {}
+                sf_violations = (
+                    int(sl.get("violation_count") or 0)
+                    + int(fs.get("violation_count") or 0)
+                    + int(off_sl.get("blocked_count") or 0)
+                    + int(pad.get("blocked_count") or 0)
+                )
                 if sf_res.get("status") == "blocked" and sf_violations == 0:
                     sf_violations = 1
                 min_sun = sl.get("min_sunshine_hours")
@@ -648,9 +698,9 @@ def _handle_save_s4_massing_study(ctx: ToolContext, args: dict[str, Any]) -> dic
             cached.get("conditions"),
         )
         cached_meta = cached.get("locked_conditions_meta") or {}
-        if cur_locked_meta.get("locked_active") and (
-            cached_meta.get("conditions_digest") != cur_locked_meta.get("conditions_digest")
-            or not cached_meta.get("locked_active")
+        if (
+            bool(cached_meta.get("locked_active")) != bool(cur_locked_meta.get("locked_active"))
+            or cached_meta.get("conditions_digest") != cur_locked_meta.get("conditions_digest")
         ):
             can_use_cache = False
 
@@ -697,6 +747,19 @@ def _handle_save_s4_massing_study(ctx: ToolContext, args: dict[str, Any]) -> dic
         )
         conditions = comp.get("conditions") or eff_conditions
         final_locked_meta = comp.get("locked_conditions_meta") or locked_meta
+        if (
+            isinstance(cached, dict)
+            and cached.get("parcel_ref") == parcel_ref
+            and not args.get("variant_a")
+            and not args.get("variant_b")
+            and not args.get("conditions")
+        ):
+            ctx.extra["last_massing_eval"] = {
+                **cached,
+                "conditions": conditions,
+                "locked_conditions_meta": final_locked_meta,
+                "comparison": comp,
+            }
 
     boundary_rev, project_ver = resolve_boundary_meta_ro(ctx)
     selected_variant = "B" if str(args.get("selected_variant") or "A").upper() == "B" else "A"

@@ -26,7 +26,7 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 import json
 import math
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
@@ -42,6 +42,7 @@ from desktop.backend.harness_planning import (
     PlanningReceiptStore,
     RuralVillagePlanStore,
     evaluate_global_regulations,
+    expand_context_overrides_map,
     extract_conditions_from_project_materials,
     extract_geometries,
     list_global_regulation_packs,
@@ -107,19 +108,22 @@ class GlobalRegulationEvaluateBody(StrictBody):
     water_geoms: list[dict[str, Any]] | dict[str, Any] | None = None
     slope_geoms: list[dict[str, Any]] | dict[str, Any] | None = None
     open_spaces: list[dict[str, Any]] | dict[str, Any] | None = None
-    front_road_width_m: float | None = Field(default=None, gt=0.0, le=200.0)
+    front_road_width_m: float | None = Field(default=None, gt=0.0, le=200.0, allow_inf_nan=False)
     surface_areas_m2: dict[str, float] | None = None
-    exempt_gfa_m2: float | None = Field(default=None, ge=0.0)
-    pops_area_m2: float | None = Field(default=None, ge=0.0)
-    arcade_frontage_ratio_pct: float | None = Field(default=None, ge=0.0, le=100.0)
-    slope_height_m: float | None = Field(default=None, ge=0.0, le=1000.0)
+    exempt_gfa_m2: float | None = Field(default=None, ge=0.0, le=10_000_000.0, allow_inf_nan=False)
+    pops_area_m2: float | None = Field(default=None, ge=0.0, le=10_000_000.0, allow_inf_nan=False)
+    arcade_frontage_ratio_pct: float | None = Field(default=None, ge=0.0, le=100.0, allow_inf_nan=False)
+    slope_height_m: float | None = Field(default=None, ge=0.0, le=1000.0, allow_inf_nan=False)
     custom_overrides: dict[str, Any] | None = None
     persist: StrictBool = True
 
 
 class ConditionsExtractBody(StrictBody):
     project_id: str = Field(min_length=1, max_length=96)
-    material_ids: list[str] | None = Field(default=None, max_length=50)
+    material_ids: list[Annotated[str, Field(min_length=1, max_length=128)]] | None = Field(
+        default=None,
+        max_length=50,
+    )
     save_draft: StrictBool = True
 
 
@@ -307,20 +311,6 @@ def _read_workspace_buildings(
                 rec["is_residential"] = True
             out.append(rec)
     return out
-
-
-def _expand_context_overrides_map(raw_map: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    expanded = dict(raw_map)
-    for key, val in raw_map.items():
-        if key.startswith("ws_bldg_"):
-            bare = key[len("ws_bldg_") :]
-            if bare and bare not in expanded:
-                expanded[bare] = val
-        else:
-            prefixed = f"ws_bldg_{key}"
-            if prefixed not in expanded:
-                expanded[prefixed] = val
-    return expanded
 
 
 def _read_workspace_boundary_geom(engine, pid: str) -> dict[str, Any] | None:
@@ -653,16 +643,15 @@ def post_sunlight_fire(body: SunlightFireBody) -> dict[str, Any]:
             else:
                 proposed = _read_workspace_buildings(engine, pid, role="proposed")
 
-        raw_overrides = ContextBuildingOverrideStore(folder, pid).get_overrides_map()
-        overrides_map = _expand_context_overrides_map(raw_overrides)
-        eff_cond, locked_meta = resolve_effective_planning_conditions(
-            folder,
-            pid,
-            {"is_old_city_renewal": body.is_old_city_renewal},
-        )
-        eff_old_city = bool(eff_cond.get("is_old_city_renewal", body.is_old_city_renewal))
-
         try:
+            raw_overrides = ContextBuildingOverrideStore(folder, pid).get_overrides_map()
+            overrides_map = expand_context_overrides_map(raw_overrides)
+            eff_cond, locked_meta = resolve_effective_planning_conditions(
+                folder,
+                pid,
+                {"is_old_city_renewal": body.is_old_city_renewal},
+            )
+            eff_old_city = bool(eff_cond.get("is_old_city_renewal", body.is_old_city_renewal))
             result = solve_sunlight_and_fire(
                 proposed,
                 context_buildings=context_bldgs,
@@ -680,6 +669,8 @@ def post_sunlight_fire(body: SunlightFireBody) -> dict[str, Any]:
                 check_fire_rescue_pad=body.check_fire_rescue_pad,
                 context_sensitivity_overrides=overrides_map,
             )
+        except StoreError as exc:
+            raise HTTPException(exc.status_code, detail=exc.code) from exc
         except (ValueError, *_GEOM_ERRORS) as exc:
             raise HTTPException(422, detail=str(exc)) from exc
 
@@ -777,6 +768,8 @@ def post_three_lines(body: ThreeLinesBody) -> dict[str, Any]:
                 project_type=body.project_type,
                 analysis_crs=body.analysis_crs,
             )
+        except StoreError as exc:
+            raise HTTPException(exc.status_code, detail=exc.code) from exc
         except (ValueError, *_GEOM_ERRORS) as exc:
             raise HTTPException(422, detail=str(exc)) from exc
 
@@ -845,6 +838,8 @@ def post_district_fabric(body: DistrictFabricBody) -> dict[str, Any]:
                 auto_mode_share=body.auto_mode_share,
                 analysis_crs=body.analysis_crs,
             )
+        except StoreError as exc:
+            raise HTTPException(exc.status_code, detail=exc.code) from exc
         except (ValueError, *_GEOM_ERRORS) as exc:
             raise HTTPException(422, detail=str(exc)) from exc
 
@@ -910,6 +905,8 @@ def post_rural_village(body: RuralVillageBody) -> dict[str, Any]:
                 facilities_checklist=body.facilities_checklist,
                 analysis_crs=body.analysis_crs,
             )
+        except StoreError as exc:
+            raise HTTPException(exc.status_code, detail=exc.code) from exc
         except (ValueError, *_GEOM_ERRORS) as exc:
             raise HTTPException(422, detail=str(exc)) from exc
 
@@ -966,8 +963,13 @@ def get_rural_village_plans(
 def get_global_regulation_packs(project_id: str) -> dict[str, Any]:
     with _project_locked(project_id) as (engine, pid, folder):
         packs = list_global_regulation_packs()
-        profile = LocalRegulationProfileStore(folder, pid).get_profile()
+        try:
+            profile = LocalRegulationProfileStore(folder, pid).get_profile()
+        except StoreError as exc:
+            raise HTTPException(exc.status_code, detail=exc.code) from exc
         lon, lat, pcode, ccode = _read_workspace_site_centroid_and_codes(engine, pid)
+        if lon is not None and lat is not None and not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):
+            lon, lat = None, None
 
         recommended: dict[str, Any] | None = None
         if lon is not None and lat is not None:
@@ -1004,10 +1006,10 @@ def post_global_regulation_profile(body: RegulationProfileBody) -> dict[str, Any
                 body.pack_id,
                 custom_overrides=body.custom_overrides,
             )
-        except (ValueError, FileNotFoundError) as exc:
-            raise HTTPException(422, detail=str(exc)) from exc
         except StoreError as exc:
             raise HTTPException(exc.status_code, detail=exc.code) from exc
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
 
         profile_view = {
             "project_id": pid,
@@ -1131,34 +1133,34 @@ def post_evaluate_global_regulations(body: GlobalRegulationEvaluateBody) -> dict
             if ws_water:
                 water_geoms = ws_water
 
-        profile = LocalRegulationProfileStore(folder, pid).get_profile()
         fallback_geoms: list[Any] = [parcel_boundary] if parcel_boundary is not None else []
         for b in buildings[:5]:
             if isinstance(b, dict) and isinstance(b.get("geometry"), dict):
                 fallback_geoms.append(b["geometry"])
         lon, lat, pcode, ccode = _read_workspace_site_centroid_and_codes(engine, pid, fallback_geoms=fallback_geoms)
 
-        if body.pack_id:
-            resolved_pack_id = body.pack_id
-        elif isinstance(profile, dict) and profile.get("pack_id"):
-            resolved_pack_id = str(profile["pack_id"])
-        elif lon is not None and lat is not None:
-            resolved_pack_id = str(recommend_global_pack(lon, lat, province_code=pcode, country_code=ccode)["pack_id"])
-        elif pcode or ccode:
-            resolved_pack_id = str(
-                recommend_global_pack(116.4, 39.9, province_code=pcode, country_code=ccode)["pack_id"]
-            )
-        else:
-            resolved_pack_id = "cn_east_yangtze"
-
-        merged_overrides: dict[str, Any] = {}
-        if isinstance(profile, dict) and profile.get("pack_id") == resolved_pack_id:
-            if isinstance(profile.get("custom_overrides"), dict):
-                merged_overrides.update(profile["custom_overrides"])
-        if isinstance(body.custom_overrides, dict):
-            merged_overrides.update(body.custom_overrides)
-
         try:
+            profile = LocalRegulationProfileStore(folder, pid).get_profile()
+            if body.pack_id:
+                resolved_pack_id = body.pack_id
+            elif isinstance(profile, dict) and profile.get("pack_id"):
+                resolved_pack_id = str(profile["pack_id"])
+            elif lon is not None and lat is not None:
+                resolved_pack_id = str(recommend_global_pack(lon, lat, province_code=pcode, country_code=ccode)["pack_id"])
+            elif pcode or ccode:
+                resolved_pack_id = str(
+                    recommend_global_pack(116.4, 39.9, province_code=pcode, country_code=ccode)["pack_id"]
+                )
+            else:
+                resolved_pack_id = "cn_east_yangtze"
+
+            merged_overrides: dict[str, Any] = {}
+            if isinstance(profile, dict) and profile.get("pack_id") == resolved_pack_id:
+                if isinstance(profile.get("custom_overrides"), dict):
+                    merged_overrides.update(profile["custom_overrides"])
+            if isinstance(body.custom_overrides, dict):
+                merged_overrides.update(body.custom_overrides)
+
             result = evaluate_global_regulations(
                 pack_id=resolved_pack_id,
                 parcel_boundary=parcel_boundary,
@@ -1177,6 +1179,8 @@ def post_evaluate_global_regulations(body: GlobalRegulationEvaluateBody) -> dict
                 folder=folder,
                 project_id=pid,
             )
+        except StoreError as exc:
+            raise HTTPException(exc.status_code, detail=exc.code) from exc
         except (ValueError, FileNotFoundError, *_GEOM_ERRORS) as exc:
             raise HTTPException(422, detail=str(exc)) from exc
 
@@ -1267,6 +1271,8 @@ def post_extract_planning_conditions(body: ConditionsExtractBody) -> dict[str, A
         )
     except LayerConflict:
         raise HTTPException(409, detail="PROJECT_CHANGED") from None
+    except StoreError as exc:
+        raise HTTPException(exc.status_code, detail=exc.code) from exc
     except ValueError as exc:
         raise HTTPException(422, detail=str(exc)) from exc
 
@@ -1279,10 +1285,10 @@ def post_extract_planning_conditions(body: ConditionsExtractBody) -> dict[str, A
                     provenance=extracted["provenance"],
                     note="本地零外发资料库自动抽取草案（待人工审定）",
                 )
-            except ValueError as exc:
-                raise HTTPException(422, detail=str(exc)) from exc
             except StoreError as exc:
                 raise HTTPException(exc.status_code, detail=exc.code) from exc
+            except ValueError as exc:
+                raise HTTPException(422, detail=str(exc)) from exc
 
     return {
         "project_id": bound_pid,
@@ -1302,8 +1308,8 @@ def post_extract_planning_conditions(body: ConditionsExtractBody) -> dict[str, A
 def post_lock_planning_conditions(body: ConditionsLockBody) -> dict[str, Any]:
     """Human UI Action ONLY: lock human-verified planning conditions as immutable hard bounds."""
     with _project_locked(body.project_id) as (_engine, pid, folder):
-        store = PlanningConditionsLedgerStore(folder, pid)
         try:
+            store = PlanningConditionsLedgerStore(folder, pid)
             locked_rec = store.lock_conditions(
                 conditions=body.conditions,
                 provenance=body.provenance,
@@ -1311,10 +1317,10 @@ def post_lock_planning_conditions(body: ConditionsLockBody) -> dict[str, Any]:
                 locked_by="human_ui",
             )
             state = store.get_state()
-        except ValueError as exc:
-            raise HTTPException(422, detail=str(exc)) from exc
         except StoreError as exc:
             raise HTTPException(exc.status_code, detail=exc.code) from exc
+        except ValueError as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
 
         return {
             "project_id": pid,
@@ -1329,8 +1335,8 @@ def post_lock_planning_conditions(body: ConditionsLockBody) -> dict[str, Any]:
 def post_unlock_planning_conditions(body: ConditionsUnlockBody) -> dict[str, Any]:
     """Human UI Action ONLY: unlock active planning conditions while keeping append-only audit trail."""
     with _project_locked(body.project_id) as (_engine, pid, folder):
-        store = PlanningConditionsLedgerStore(folder, pid)
         try:
+            store = PlanningConditionsLedgerStore(folder, pid)
             unlocked_rec = store.unlock_conditions(
                 note=body.note,
                 locked_by="human_ui",
@@ -1352,8 +1358,8 @@ def post_unlock_planning_conditions(body: ConditionsUnlockBody) -> dict[str, Any
 @router.post("/context-buildings/override")
 def post_context_buildings_override(body: ContextBuildingOverridesBody) -> dict[str, Any]:
     with _project_locked(body.project_id) as (_engine, pid, folder):
-        store = ContextBuildingOverrideStore(folder, pid)
         try:
+            store = ContextBuildingOverrideStore(folder, pid)
             updated = store.upsert_overrides(
                 [item.model_dump() for item in body.overrides],
                 verified_by="human_ui",

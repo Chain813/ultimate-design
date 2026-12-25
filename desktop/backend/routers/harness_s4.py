@@ -130,11 +130,11 @@ def post_evaluate_massing(body: MassingEvaluateBody) -> dict[str, Any]:
     with _project_locked(body.project_id) as (engine, folder):
         _check_course_policy(folder, body.project_id, skill_id="massing_study")
         parcel, protected = _resolve_parcel(engine, body.project_id, folder, body.parcel_ref)
-    eff_conditions, _ = resolve_effective_planning_conditions(folder, body.project_id, body.conditions)
-    defaults = build_default_massing_variants(eff_conditions)
-    va = body.variant_a or defaults["variant_a"]
-    vb = body.variant_b or defaults["variant_b"]
     try:
+        eff_conditions, _ = resolve_effective_planning_conditions(folder, body.project_id, body.conditions)
+        defaults = build_default_massing_variants(eff_conditions)
+        va = body.variant_a or defaults["variant_a"]
+        vb = body.variant_b or defaults["variant_b"]
         res = evaluate_massing_comparison(
             engine,
             body.project_id,

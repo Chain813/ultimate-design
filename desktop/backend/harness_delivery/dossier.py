@@ -692,6 +692,7 @@ def _read_proposals_snapshot_ro(
                 for r in rows:
                     sk = str(r[1])
                     if sk not in out["statutory_receipts"]:
+                        raw_sum = _safe_json_loads(r[6], {})
                         out["statutory_receipts"][sk] = {
                             "receipt_id": str(r[0]),
                             "solver_kind": sk,
@@ -699,7 +700,7 @@ def _read_proposals_snapshot_ro(
                             "status": str(r[3]),
                             "reason_code": str(r[4]),
                             "analysis_crs": r[5],
-                            "summary": _safe_json_loads(r[6], {}),
+                            "summary": raw_sum if isinstance(raw_sum, dict) else {},
                             "created_at": str(r[7]),
                         }
             except Exception:
@@ -897,8 +898,10 @@ def _read_proposals_snapshot_ro(
                     [project_id],
                 ).fetchone()
                 if row and str(row[1]) == "locked":
-                    out["locked_conditions_revision"] = int(row[0])
-                    out["locked_planning_conditions"] = _safe_json_loads(row[2], None)
+                    parsed_cond = _safe_json_loads(row[2], None)
+                    if isinstance(parsed_cond, dict):
+                        out["locked_conditions_revision"] = int(row[0])
+                        out["locked_planning_conditions"] = parsed_cond
             except Exception:
                 pass
 

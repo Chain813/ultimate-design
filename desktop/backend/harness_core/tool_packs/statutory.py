@@ -118,20 +118,6 @@ _STANDARD_DAY_ALIASES: dict[str, str] = {
 }
 
 
-def _expand_context_overrides(raw_map: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    expanded = dict(raw_map)
-    for key, val in raw_map.items():
-        if key.startswith("ws_bldg_"):
-            bare = key[len("ws_bldg_") :]
-            if bare and bare not in expanded:
-                expanded[bare] = val
-        else:
-            prefixed = f"ws_bldg_{key}"
-            if prefixed not in expanded:
-                expanded[prefixed] = val
-    return expanded
-
-
 def _load_workspace_context_buildings(
     ctx: ToolContext,
     *,
@@ -173,6 +159,7 @@ def _load_workspace_context_buildings(
 def _handle_check_sunlight_and_fire(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     from desktop.backend.harness_planning.conditions_ledger import (
         ContextBuildingOverrideStore,
+        expand_context_overrides_map,
         resolve_effective_planning_conditions,
     )
     from desktop.backend.harness_planning.sunlight_fire import solve_sunlight_and_fire
@@ -210,7 +197,7 @@ def _handle_check_sunlight_and_fire(ctx: ToolContext, args: dict[str, Any]) -> d
             raw_overrides = ContextBuildingOverrideStore(ctx.project_dir, ctx.project_id).get_overrides_map()
         except Exception:
             raw_overrides = {}
-    overrides_map = _expand_context_overrides(raw_overrides)
+    overrides_map = expand_context_overrides_map(raw_overrides)
 
     caller_cond: dict[str, Any] = {}
     if args.get("is_old_city_renewal") is not None:
