@@ -6,6 +6,7 @@ from __future__ import annotations
 from hashlib import sha256
 import io
 import json
+import time
 from unittest.mock import patch
 
 from docx import Document
@@ -19,6 +20,7 @@ from desktop.backend.harness_planning.conditions_ledger import (
     extract_conditions_from_project_materials,
     normalize_conditions_dict,
     resolve_effective_planning_conditions,
+    resolve_project_dir_readonly,
 )
 from desktop.backend.harness_s4.engine import (
     evaluate_massing_comparison,
@@ -570,4 +572,269 @@ def test_extractor_long_excerpt_cap_no_match_and_facility_boundary_guard(project
     for p in res_tricky["provenance"]:
         assert len(p["excerpt"]) <= 220
         assert p["raw_match"] in p["excerpt"]
+
+
+def test_extractor_redos_adversarial_200k_block_completes_under_half_second(project_env, monkeypatch):
+    engine, _folder, _ws, _ws_sha = project_env
+
+    def _forbid_network(*args, **kwargs):
+        pytest.fail("Zero outbound allowed")
+
+    monkeypatch.setattr("urllib.request.urlopen", _forbid_network)
+
+    adversarial = "Setback min" + (" " * 100_000) + ("9" * 99_900) + "X"
+    raw_doc = _make_docx([adversarial])
+    receipt = pm.access(engine, PID, upload=("adversarial_redos.docx", raw_doc))
+
+    t0 = time.perf_counter()
+    res = extract_conditions_from_project_materials(engine, PID, material_ids=[receipt.item.id])
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 0.5, f"ReDoS regression: extraction took {elapsed:.3f}s"
+    assert res["status"] == "insufficient_data"
+    assert res["outbound_bytes"] == 0
+
+
+def test_subkey_canonicalization_non_string_resilience_and_string_coercion(project_env):
+    _engine, folder, _ws, _ws_sha = project_env
+
+    # normalize_conditions_dict preserves max() on case-colliding road_setbacks_m keys
+    norm = normalize_conditions_dict({"road_setbacks_m": {"Arterial": 12.0, "arterial": 6.0}})
+    assert norm["road_setbacks_m"] == {"arterial": 12.0}
+
+    store = PlanningConditionsLedgerStore(folder, PID)
+    store.lock_conditions(conditions={
+        "max_far": 2.2,
+        "min_setback_m": 8.0,
+        "road_setbacks_m": {"arterial": 10.0},
+        "required_facilities_m2": {"kindergarten_m2": 3200.0},
+        "protected_heritage_notes": "保护名录历史建筑不得拆除",
+    })
+
+    # Uppercase / trailing-space caller subkeys MUST clamp and never bypass
+    eff_upper, meta_upper = resolve_effective_planning_conditions(
+        folder, PID, {"road_setbacks_m": {"Arterial": 3.0}},
+    )
+    assert eff_upper["road_setbacks_m"] == {"arterial": 10.0}
+    assert "road_setbacks_m" in meta_upper["clamped_fields"]
+
+    eff_space, meta_space = resolve_effective_planning_conditions(
+        folder, PID, {"road_setbacks_m": {"arterial ": 3.0}},
+    )
+    assert eff_space["road_setbacks_m"] == {"arterial": 10.0}
+    assert "road_setbacks_m" in meta_space["clamped_fields"]
+
+    # Non-string key {1: 3.0} MUST NOT raise TypeError
+    eff_int_key, meta_int_key = resolve_effective_planning_conditions(
+        folder, PID, {"road_setbacks_m": {1: 3.0}},
+    )
+    assert eff_int_key["road_setbacks_m"] == {"1": 3.0, "arterial": 10.0}
+    assert "road_setbacks_m" not in meta_int_key["clamped_fields"]
+
+    # Duplicate canonical keys aggregate with max(), while recording clamp if any raw value < locked
+    eff_dup, meta_dup = resolve_effective_planning_conditions(
+        folder, PID, {"road_setbacks_m": {"Arterial": 3.0, "arterial ": 14.0}},
+    )
+    assert eff_dup["road_setbacks_m"] == {"arterial": 14.0}
+    assert "road_setbacks_m" in meta_dup["clamped_fields"]
+
+    # required_facilities_m2 whitespace canonicalization + non-numeric resilience
+    eff_fac, meta_fac = resolve_effective_planning_conditions(
+        folder, PID, {"required_facilities_m2": {" kindergarten_m2 ": "1800", 2: "bad"}},
+    )
+    assert eff_fac["required_facilities_m2"] == {"kindergarten_m2": 3200.0}
+    assert "required_facilities_m2" in meta_fac["clamped_fields"]
+
+    # Numeric strings & whitespace-only protected_heritage_notes
+    eff_str, meta_str = resolve_effective_planning_conditions(
+        folder,
+        PID,
+        {"max_far": "4.0", "min_setback_m": "12.5", "protected_heritage_notes": "   "},
+    )
+    assert eff_str["max_far"] == 2.2
+    assert eff_str["min_setback_m"] == 12.5
+    assert eff_str["protected_heritage_notes"] == "保护名录历史建筑不得拆除"
+    assert "max_far" in meta_str["clamped_fields"]
+    assert "min_setback_m" not in meta_str["clamped_fields"]
+
+
+def test_cross_clause_number_theft_prevention_and_provenance_dedup_and_drop(project_env, monkeypatch):
+    engine, _folder, _ws, _ws_sha = project_env
+
+    def _forbid_network(*args, **kwargs):
+        pytest.fail("Zero outbound allowed")
+
+    monkeypatch.setattr("urllib.request.urlopen", _forbid_network)
+
+    cases = [
+        (
+            "clause_1.docx",
+            "容积率不大于3.5，建筑退红线不小于3米。",
+            {"max_far": 3.5, "min_far": None, "min_setback_m": 3.0, "max_height_m": None},
+        ),
+        (
+            "clause_2.docx",
+            "容积率不低于1.0，建筑限高不超过18米。",
+            {"min_far": 1.0, "max_far": None, "max_height_m": 18.0, "min_setback_m": None},
+        ),
+        (
+            "clause_3.docx",
+            "FAR <= 4.0, Setback >= 3m.",
+            {"max_far": 4.0, "min_far": None, "min_setback_m": 3.0, "max_height_m": None},
+        ),
+        (
+            "clause_4.docx",
+            "建筑限高待定，建筑退红线不小于 8 米。",
+            {"max_height_m": None, "min_setback_m": 8.0, "max_far": None, "min_far": None},
+        ),
+        (
+            "clause_5.docx",
+            "容积率不低于1.0，不大于2.2。",
+            {"min_far": 1.0, "max_far": 2.2, "max_height_m": None, "min_setback_m": None},
+        ),
+    ]
+    for fname, text, expected in cases:
+        rec = pm.access(engine, PID, upload=(fname, _make_docx([text])))
+        res = extract_conditions_from_project_materials(engine, PID, material_ids=[rec.item.id])
+        assert res["status"] == "ok", f"{fname}: {res}"
+        for k, v in expected.items():
+            assert res["conditions"][k] == v, f"{fname} field {k}: got {res['conditions'][k]!r}, expected {v!r}"
+
+    # Prefix pattern deduplication on captured value span
+    rec_dedup = pm.access(engine, PID, upload=("dedup.docx", _make_docx(["Max FAR <= 3.0"])))
+    res_dedup = extract_conditions_from_project_materials(engine, PID, material_ids=[rec_dedup.item.id])
+    max_far_provs = [p for p in res_dedup["provenance"] if p["field"] == "max_far"]
+    assert len(max_far_provs) == 1
+    assert max_far_provs[0]["raw_match"] == "Max FAR <= 3.0"
+
+    # Conflicting min_far > max_far drops both value and min_far provenance rows
+    rec_conflict = pm.access(
+        engine, PID, upload=("conflict_far.docx", _make_docx(["容积率不大于2.0，容积率不低于2.5。"])),
+    )
+    res_conflict = extract_conditions_from_project_materials(engine, PID, material_ids=[rec_conflict.item.id])
+    assert res_conflict["conditions"]["max_far"] == 2.0
+    assert res_conflict["conditions"]["min_far"] is None
+    assert not any(p["field"] == "min_far" for p in res_conflict["provenance"])
+
+
+def test_s4_accepts_locked_supertall_conditions_aligned_with_ledger_bounds(project_env, monkeypatch):
+    engine, folder, _ws, _ws_sha = project_env
+    store = PlanningConditionsLedgerStore(folder, PID)
+    store.lock_conditions(conditions={
+        "max_height_m": 350.0,
+        "max_far": 25.0,
+        "min_setback_m": 80.0,
+    })
+
+    variant = {
+        "layout_type": "point_towers",
+        "orientation_deg": 0.0,
+        "setback_m": 6.0,
+        "podium_floors": 0,
+        "main_floors": 5,
+        "stepped_high_floors": 5,
+        "floor_height_m": 3.5,
+        "coverage_target_pct": 25.0,
+        "green_open_ratio_pct": 40.0,
+    }
+    with patch("src.engines.rag_engine.retrieve_rag_context", return_value=[]):
+        comp = evaluate_massing_comparison(
+            engine,
+            PID,
+            PARCEL_RECT,
+            "plot_super",
+            "超高层地块",
+            {"max_height_m": 400.0},
+            variant,
+            variant,
+            include_rag=True,
+        )
+    assert comp["conditions"]["max_height_m"] == 350.0
+    assert comp["conditions"]["max_far"] == 25.0
+    assert comp["conditions"]["min_setback_m"] == 80.0
+    assert "max_height_m" in comp["locked_conditions_meta"]["clamped_fields"]
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-supertall-key")
+    with patch("http.client.HTTPSConnection") as https:
+        resp = https.return_value.getresponse.return_value
+        resp.status = 200
+        resp.read.return_value = json.dumps({
+            "model": "deepseek-chat",
+            "usage": {"prompt_tokens": 100, "completion_tokens": 80, "total_tokens": 180},
+            "choices": [{
+                "message": {
+                    "content": json.dumps({
+                        "variant_a": {
+                            "layout_type": "courtyard",
+                            "orientation_deg": 0,
+                            "setback_m": 6.0,
+                            "podium_floors": 0,
+                            "main_floors": 4,
+                            "stepped_high_floors": 5,
+                            "floor_height_m": 3.5,
+                            "coverage_target_pct": 28.0,
+                            "green_open_ratio_pct": 35.0,
+                            "program_mix": {"residential_pct": 50, "commercial_pct": 30, "public_service_pct": 20},
+                            "rationale": "围合院落组织公共绿院。",
+                        },
+                        "variant_b": {
+                            "layout_type": "point_towers",
+                            "orientation_deg": 15,
+                            "setback_m": 6.0,
+                            "podium_floors": 0,
+                            "main_floors": 5,
+                            "stepped_high_floors": 6,
+                            "floor_height_m": 3.5,
+                            "coverage_target_pct": 24.0,
+                            "green_open_ratio_pct": 40.0,
+                            "program_mix": {"residential_pct": 60, "commercial_pct": 20, "public_service_pct": 20},
+                            "rationale": "点式布局打通南北通风廊道。",
+                        },
+                    }),
+                },
+            }],
+        }).encode("utf-8")
+        prop = propose_massing_params_with_deepseek(
+            PARCEL_RECT,
+            {"max_height_m": 400.0},
+            opt_in=True,
+            public_data=True,
+            folder=folder,
+            project_id=PID,
+        )
+        assert prop["locked_conditions_meta"]["locked_active"] is True
+        assert "max_height_m" in prop["locked_conditions_meta"]["clamped_fields"]
+
+
+def test_readonly_project_dir_never_creates_dirs_and_empty_override_skips_db_creation(project_env):
+    engine, folder, _ws, _ws_sha = project_env
+
+    # Invalid or nonexistent project_id MUST NOT trigger mkdir
+    assert resolve_project_dir_readonly(engine, "../escape_attempt") is None
+    assert resolve_project_dir_readonly(engine, "nonexistent_proj_xyz") is None
+    assert not (engine.projects_root / "nonexistent_proj_xyz").exists()
+    assert not (engine.projects_root.parent / "escape_attempt").exists()
+
+    with patch("src.engines.rag_engine.retrieve_rag_context", return_value=[]):
+        sp2_res = evaluate_rules_and_rag(
+            engine,
+            "nonexistent_proj_xyz",
+            skill_id="massing_study",
+            metrics={"far": 2.0},
+            planning_conditions={"max_far": 3.0},
+        )
+    assert sp2_res["locked_conditions_meta"]["locked_active"] is False
+    assert not (engine.projects_root / "nonexistent_proj_xyz").exists()
+
+    # Empty override list must NOT create harness-proposals.duckdb, and empty verified_by must fail
+    ov_store = ContextBuildingOverrideStore(folder, PID)
+    assert ov_store.upsert_overrides([]) == []
+    assert not (folder / "harness-proposals.duckdb").exists()
+
+    with pytest.raises(StoreError):
+        ov_store.upsert_overrides([
+            {"building_id": "bldg_01", "sensitivity": "residential", "verified_by": ""},
+        ])
+    assert not (folder / "harness-proposals.duckdb").exists()
+
 

@@ -175,16 +175,24 @@ def sanitize_planning_conditions(raw: dict[str, Any] | None) -> dict[str, Any]:
     }
     if out["max_demolition_ratio_pct"] is None:
         out["max_demolition_ratio_pct"] = 20.0
-    # Bound checks
-    for k, lo, hi in (
-        ("max_far", 0.1, 20.0),
-        ("min_far", 0.05, 15.0),
-        ("max_density_pct", 5.0, 95.0),
-        ("min_green_ratio_pct", 0.0, 90.0),
-        ("max_height_m", 3.0, 300.0),
-        ("min_setback_m", 0.0, 60.0),
+    # Bound checks (aligned with canonical conditions_ledger.PLANNING_CONDITION_BOUNDS)
+    from desktop.backend.harness_planning.conditions_ledger import PLANNING_CONDITION_BOUNDS
+
+    bounds = (
+        *(
+            (k, *PLANNING_CONDITION_BOUNDS[k])
+            for k in (
+                "max_far",
+                "min_far",
+                "max_density_pct",
+                "min_green_ratio_pct",
+                "max_height_m",
+                "min_setback_m",
+            )
+        ),
         ("max_demolition_ratio_pct", 0.0, 100.0),
-    ):
+    )
+    for k, lo, hi in bounds:
         v = out[k]
         if v is not None and not (lo <= v <= hi):
             raise ValueError(f"规划条件 {k} 超出合法区间 [{lo}, {hi}]")
@@ -1097,14 +1105,12 @@ def evaluate_massing_comparison(
     project_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Evaluate & compare Variant A vs Variant B under identical parcel geometry & planning conditions."""
-    from desktop.backend.harness_planning.conditions_ledger import resolve_effective_planning_conditions
+    from desktop.backend.harness_planning.conditions_ledger import (
+        resolve_effective_planning_conditions,
+        resolve_project_dir_readonly,
+    )
 
-    folder: Path | str | None = project_dir
-    if folder is None and engine is not None and project_id and hasattr(engine, "_project_dir"):
-        try:
-            folder = engine._project_dir(project_id)
-        except Exception:
-            folder = None
+    folder = resolve_project_dir_readonly(engine, project_id, project_dir=project_dir)
     eff_cond_raw, locked_meta = resolve_effective_planning_conditions(folder, project_id, conditions_raw)
     cond = sanitize_planning_conditions(eff_cond_raw)
     if auto_repair:
@@ -1205,10 +1211,14 @@ def propose_massing_params_with_deepseek(
     project_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Ask unified gateway for zero-coordinate MassingParams (Variant A & B) from anonymized parcel metrics only."""
-    from desktop.backend.harness_planning.conditions_ledger import resolve_effective_planning_conditions
+    from desktop.backend.harness_planning.conditions_ledger import (
+        resolve_effective_planning_conditions,
+        resolve_project_dir_readonly,
+    )
 
     resolved_folder = project_dir if project_dir is not None else folder
-    eff_cond_raw, locked_meta = resolve_effective_planning_conditions(resolved_folder, project_id, conditions_raw)
+    ro_folder = resolve_project_dir_readonly(None, project_id, project_dir=resolved_folder)
+    eff_cond_raw, locked_meta = resolve_effective_planning_conditions(ro_folder, project_id, conditions_raw)
     cond = sanitize_planning_conditions(eff_cond_raw)
     parcel_g = force_2d(shape(parcel_geojson))
     plane = spatial._plane("EPSG:4326", parcel_g)

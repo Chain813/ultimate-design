@@ -226,18 +226,16 @@ def evaluate_rules_and_rag(
     project_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Deterministically evaluate YAML planning rules and retrieve grounded normative clauses."""
-    from desktop.backend.harness_planning.conditions_ledger import resolve_effective_planning_conditions
+    from desktop.backend.harness_planning.conditions_ledger import (
+        resolve_effective_planning_conditions,
+        resolve_project_dir_readonly,
+    )
 
     catalog = load_rules_catalog()
     m = metrics if isinstance(metrics, dict) else {}
     cond = planning_conditions if isinstance(planning_conditions, dict) else {}
 
-    folder: Path | str | None = project_dir
-    if folder is None and engine is not None and project_id and hasattr(engine, "_project_dir"):
-        try:
-            folder = engine._project_dir(project_id)
-        except Exception:
-            folder = None
+    folder = resolve_project_dir_readonly(engine, project_id, project_dir=project_dir)
     cond, locked_meta = resolve_effective_planning_conditions(folder, project_id, cond)
 
     applicable = [r for r in catalog["rules"] if not skill_id or skill_id in (r.get("skills") or [])]
