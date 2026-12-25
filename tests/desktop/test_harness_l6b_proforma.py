@@ -1,0 +1,585 @@
+"""TDD suite for Harness L6-B Task 2:
+Property Ownership Fragmentation Registry & Full-Cycle Urban Renewal Financial Pro Forma.
+"""
+from __future__ import annotations
+
+from hashlib import sha256
+import math
+from pathlib import Path
+
+import pytest
+
+from desktop.backend.harness_district.renewal_proforma import (
+    ALLOWED_OWNERSHIP_CLASSES,
+    ParcelOwnershipStore,
+    RenewalProFormaStore,
+    analyze_ownership_fragmentation,
+    solve_renewal_proforma,
+)
+from desktop.backend.harness_planning.conditions_ledger import PlanningConditionsLedgerStore
+from desktop.backend.harness_sp1.store import StoreError
+
+
+def _file_sha256(path: Path) -> str:
+    return sha256(path.read_bytes()).hexdigest()
+
+
+def _base_proforma_kwargs() -> dict:
+    return {
+        "site_area_m2": 20_000.0,
+        "demolish_gfa_m2": 15_000.0,
+        "retain_renovate_gfa_m2": 2_000.0,
+        "new_build_gfa_m2": 50_000.0,
+        "resettlement_return_gfa_m2": 10_000.0,
+        "public_handover_gfa_m2": 3_000.0,
+        "self_held_operating_gfa_m2": 5_000.0,
+        "underground_gfa_m2": 12_000.0,
+        "underground_cost_per_m2": 4_500.0,
+        "relocation_cost_per_m2": 12_000.0,
+        "renovation_cost_per_m2": 3_500.0,
+        "new_build_cost_per_m2": 6_500.0,
+        "transition_rent_per_m2_yr": 480.0,
+        "transition_years": 3.0,
+        "infra_share_cny": 15_000_000.0,
+        "land_premium_cny": 40_000_000.0,
+        "sale_price_per_m2": 36_000.0,
+        "annual_rent_per_m2": 1_200.0,
+        "occupancy_curve": [0.7, 0.85, 0.92],
+        "opex_ratio_pct": 25.0,
+        "cap_rate_pct": 6.0,
+        "debt_ratio_pct": 50.0,
+        "debt_interest_rate_pct": 4.8,
+        "discount_rate_pct": 8.0,
+        "horizon_years": 5,
+        "phasing_weights": [0.4, 0.35, 0.25, 0.0, 0.0, 0.0],
+        "absorption_weights": [0.0, 0.0, 0.3, 0.4, 0.3, 0.0],
+    }
+
+
+def test_missing_price_returns_insufficient_data():
+    kwargs = _base_proforma_kwargs()
+    kwargs["sale_price_per_m2"] = None
+    res = solve_renewal_proforma(**kwargs)
+
+    assert res["status"] == "insufficient_data"
+    assert res["reason_code"] == "MISSING_PROFORMA_INPUTS"
+    assert "sale_price_per_m2" in res["missing_inputs"]
+    assert res["npv_cny"] is None
+    assert res["irr_pct"] is None
+    assert res["dynamic_payback_years"] is None
+    assert res["break_even_far"] is None
+    assert res["total_capex_cny"] is None
+    assert res["total_revenue_cny"] is None
+
+    # Omitting multiple required fields reports every missing key honestly
+    res2 = solve_renewal_proforma(
+        site_area_m2=10_000.0,
+        demolish_gfa_m2=5_000.0,
+        retain_renovate_gfa_m2=0.0,
+        new_build_gfa_m2=20_000.0,
+        relocation_cost_per_m2=None,
+        renovation_cost_per_m2=2_000.0,
+        new_build_cost_per_m2=5_000.0,
+        sale_price_per_m2=25_000.0,
+        annual_rent_per_m2=800.0,
+        discount_rate_pct=None,
+        horizon_years=4,
+    )
+    assert res2["status"] == "insufficient_data"
+    assert res2["reason_code"] == "MISSING_PROFORMA_INPUTS"
+    assert set(res2["missing_inputs"]) == {"relocation_cost_per_m2", "discount_rate_pct"}
+    assert res2["npv_cny"] is None
+    assert res2["break_even_far"] is None
+
+    # Positive underground GFA with explicitly missing unit cost -> insufficient_data
+    kwargs3 = _base_proforma_kwargs()
+    kwargs3["underground_cost_per_m2"] = None
+    res3 = solve_renewal_proforma(**kwargs3)
+    assert res3["status"] == "insufficient_data"
+    assert res3["reason_code"] == "MISSING_PROFORMA_INPUTS"
+    assert "underground_cost_per_m2" in res3["missing_inputs"]
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"sale_price_per_m2": True},
+        {"sale_price_per_m2": -100.0},
+        {"sale_price_per_m2": float("nan")},
+        {"relocation_cost_per_m2": float("inf")},
+        {"site_area_m2": 0.0},
+        {"horizon_years": 0},
+        {"horizon_years": 51},
+        {"horizon_years": True},
+        {"horizon_years": 3.5},
+        {"discount_rate_pct": -1.0},
+        {"phasing_weights": [0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0]},
+        {"occupancy_curve": [0.8, 1.2]},
+        {"cap_rate_pct": 0.0},
+    ],
+)
+def test_invalid_proforma_inputs_raise_value_error(patch: dict):
+    kwargs = _base_proforma_kwargs()
+    kwargs.update(patch)
+    with pytest.raises(ValueError):
+        solve_renewal_proforma(**kwargs)
+
+
+def test_proforma_npv_irr_payback_and_breakeven_far_accuracy():
+    # Part 1: Closed-form 2-year analytical case where exact NPV, IRR, Payback are known by hand.
+    # Year 0: CapEx = 100M (site=10,000, demolish=0, new_build=20,000 * 5,000 = 100M)
+    # Year 1: Sales = 60M (30% of 200M)
+    # Year 2: Sales = 140M (70% of 200M)
+    # Discount rate r = 10%:
+    #   DCF_0 = -100M
+    #   DCF_1 = 60M / 1.1 = 54,545,454.54545455 -> CumDCF_1 = -45,454,545.45454545
+    #   DCF_2 = 140M / 1.21 = 115,702,479.33884298 -> CumDCF_2 = +70,247,933.88429752
+    #   Exact NPV = 70,247,933.88429752
+    #   Exact IRR: -100 + 60/(1+r) + 140/(1+r)^2 = 0 => 100x^2 - 60x - 140 = 0 (x=1+r)
+    #              x = (60 + sqrt(3600 + 56000)) / 200 = (60 + sqrt(59600)) / 200 = 1.5206555615733703
+    #              IRR = 52.06555615733703%
+    #   Exact Payback: 1 + 45,454,545.45454545 / 115,702,479.33884298 = 1 + (50/1.1)/(140/1.21)
+    #                = 1 + 55/140 = 1.3928571428571428 years
+    simple = solve_renewal_proforma(
+        site_area_m2=10_000.0,
+        demolish_gfa_m2=0.0,
+        retain_renovate_gfa_m2=0.0,
+        new_build_gfa_m2=20_000.0,
+        relocation_cost_per_m2=0.0,
+        renovation_cost_per_m2=0.0,
+        new_build_cost_per_m2=5_000.0,
+        sale_price_per_m2=10_000.0,
+        annual_rent_per_m2=0.0,
+        discount_rate_pct=10.0,
+        horizon_years=2,
+        phasing_weights=[1.0, 0.0, 0.0],
+        absorption_weights=[0.0, 0.3, 0.7],
+    )
+    expected_npv = -100_000_000.0 + 60_000_000.0 / 1.1 + 140_000_000.0 / 1.21
+    expected_irr = (((60.0 + math.sqrt(59_600.0)) / 200.0) - 1.0) * 100.0
+    expected_payback = 1.0 + (55.0 / 140.0)
+
+    assert simple["status"] == "ok"
+    assert simple["reason_code"] == "OK"
+    assert abs(simple["npv_cny"] - expected_npv) < 1.0
+    assert abs(simple["irr_pct"] - expected_irr) < 0.05
+    assert abs(simple["dynamic_payback_years"] - expected_payback) < 1e-5
+    assert simple["peak_funding_gap_cny"] == pytest.approx(-100_000_000.0, abs=1.0)
+    assert len(simple["cash_flow_table"]) == 3
+
+    # Part 2: Full-cycle urban renewal case with relocation, resettlement return,
+    # public handover, self-held NOI + terminal cap rate, underground garage, and debt.
+    kwargs = _base_proforma_kwargs()
+    res = solve_renewal_proforma(**kwargs)
+
+    assert res["status"] == "ok"
+    assert res["saleable_gfa_m2"] == pytest.approx(32_000.0)
+    assert res["irr_pct"] is not None
+    assert res["dynamic_payback_years"] is not None
+    assert res["break_even_far"] is not None
+
+    # Verify NPV against raw cash_flow_table entries
+    r = kwargs["discount_rate_pct"] / 100.0
+    table_npv = sum(row["net_cf_cny"] / ((1.0 + r) ** row["year"]) for row in res["cash_flow_table"])
+    assert abs(res["npv_cny"] - table_npv) < 1.0
+
+    # Verify IRR root satisfies NPV(irr) == 0 within ¥1.0
+    r_irr = res["irr_pct"] / 100.0
+    npv_at_irr = sum(row["net_cf_cny"] / ((1.0 + r_irr) ** row["year"]) for row in res["cash_flow_table"])
+    assert abs(npv_at_irr) < 1.0
+
+    # Verify break_even_far roundtrip substitution yields abs(npv_cny) < 100.0
+    be_kwargs = dict(kwargs)
+    be_kwargs["new_build_gfa_m2"] = res["break_even_far"] * kwargs["site_area_m2"]
+    be_res = solve_renewal_proforma(**be_kwargs)
+    assert abs(be_res["npv_cny"]) < 100.0
+
+
+def test_unbalanced_renewal_blocks_and_flags_locked_far_gap(tmp_path: Path):
+    pid = "proj_l6b_renewal_lock"
+    ledger = PlanningConditionsLedgerStore(tmp_path, pid)
+    ledger.lock_conditions(
+        conditions={"max_far": 2.2, "max_height_m": 60.0},
+        locked_by="chief_planner_lin",
+        note="Statutory district regulatory plan cap",
+    )
+
+    # High relocation + resettlement burden makes FAR 2.0 deeply unprofitable,
+    # requiring break_even_far > 2.2 (exceeding locked_max_far!).
+    kwargs = {
+        "site_area_m2": 15_000.0,
+        "demolish_gfa_m2": 22_000.0,
+        "retain_renovate_gfa_m2": 1_500.0,
+        "new_build_gfa_m2": 30_000.0,  # FAR = 2.0
+        "resettlement_return_gfa_m2": 14_000.0,
+        "public_handover_gfa_m2": 3_000.0,
+        "self_held_operating_gfa_m2": 2_000.0,
+        "underground_gfa_m2": 10_000.0,
+        "underground_cost_per_m2": 4_800.0,
+        "relocation_cost_per_m2": 18_000.0,
+        "renovation_cost_per_m2": 4_000.0,
+        "new_build_cost_per_m2": 7_000.0,
+        "transition_rent_per_m2_yr": 540.0,
+        "transition_years": 3.0,
+        "infra_share_cny": 20_000_000.0,
+        "land_premium_cny": 30_000_000.0,
+        "sale_price_per_m2": 32_000.0,
+        "annual_rent_per_m2": 900.0,
+        "opex_ratio_pct": 20.0,
+        "cap_rate_pct": 6.5,
+        "discount_rate_pct": 8.0,
+        "horizon_years": 5,
+        # Caller tries passing looser locked_max_far=4.0 -> L6-A lock MUST hard-clamp to 2.2!
+        "locked_max_far": 4.0,
+        "project_dir": tmp_path,
+        "project_id": pid,
+    }
+    res = solve_renewal_proforma(**kwargs)
+
+    assert res["status"] == "blocked"
+    assert res["reason_code"] == "FINANCIAL_DEFICIT_UNBALANCED"
+    assert res["npv_cny"] < 0.0
+    assert res["locked_max_far"] == pytest.approx(2.2)
+    assert res["planning_conditions_meta"]["locked_active"] is True
+    assert "max_far" in res["planning_conditions_meta"]["clamped_fields"]
+    assert res["break_even_far"] is not None
+    assert res["break_even_far"] > 2.2
+    assert res["feasible_under_locked_far"] is False
+    assert res["needed_subsidy_cny"] > 0.0
+    assert res["needed_extra_far"] > 0.0
+    assert res["needed_cost_reduction_pct"] > 0.0
+
+    # Roundtrip break_even_far still hits NPV ~ 0
+    be_kwargs = dict(kwargs)
+    be_kwargs["new_build_gfa_m2"] = res["break_even_far"] * kwargs["site_area_m2"]
+    be_check = solve_renewal_proforma(**be_kwargs)
+    assert abs(be_check["npv_cny"]) < 100.0
+
+    # Applying exact needed_subsidy_cny balances NPV to >= 0 and status="ok"
+    sub_kwargs = dict(kwargs)
+    sub_kwargs["government_subsidy_cny"] = res["needed_subsidy_cny"]
+    sub_check = solve_renewal_proforma(**sub_kwargs)
+    assert abs(sub_check["npv_cny"]) < 1.0
+    assert sub_check["status"] == "ok"
+
+
+def test_proforma_target_irr_and_non_positive_marginal_contribution():
+    # Positive NPV at 8% (IRR ~ 10.6%), but fails min_target_irr_pct=15.0%
+    base = {
+        "site_area_m2": 10_000.0,
+        "demolish_gfa_m2": 0.0,
+        "retain_renovate_gfa_m2": 0.0,
+        "new_build_gfa_m2": 10_000.0,
+        "relocation_cost_per_m2": 0.0,
+        "renovation_cost_per_m2": 0.0,
+        "new_build_cost_per_m2": 10_000.0,
+        "sale_price_per_m2": 11_000.0,
+        "annual_rent_per_m2": 0.0,
+        "discount_rate_pct": 8.0,
+        "horizon_years": 1,
+        "phasing_weights": [1.0, 0.0],
+        "absorption_weights": [0.0, 1.0],
+    }
+    ok_res = solve_renewal_proforma(**base)
+    assert ok_res["status"] == "ok"
+    assert ok_res["irr_pct"] == pytest.approx(10.0, abs=1e-4)
+
+    blocked_irr = solve_renewal_proforma(**base, min_target_irr_pct=15.0)
+    assert blocked_irr["status"] == "blocked"
+    assert blocked_irr["reason_code"] == "FINANCIAL_DEFICIT_UNBALANCED"
+    assert blocked_irr["needed_subsidy_cny"] > 0.0
+    sub_irr_ok = solve_renewal_proforma(
+        **base,
+        min_target_irr_pct=15.0,
+        government_subsidy_cny=blocked_irr["needed_subsidy_cny"],
+    )
+    assert sub_irr_ok["status"] == "ok"
+    assert sub_irr_ok["irr_pct"] >= 15.0 - 1e-6
+
+    # Marginal net contribution <= 0 (sale price below build cost) -> break_even_far is None
+    underwater = dict(base)
+    underwater["sale_price_per_m2"] = 5_000.0
+    uw_res = solve_renewal_proforma(**underwater)
+    assert uw_res["status"] == "blocked"
+    assert uw_res["break_even_far"] is None
+    assert uw_res["needed_extra_far"] is None
+    assert uw_res["dynamic_payback_years"] is None
+
+    # All-negative cash flows -> irr_pct is None
+    zero_rev = dict(base)
+    zero_rev["sale_price_per_m2"] = 0.0
+    zr_res = solve_renewal_proforma(**zero_rev)
+    assert zr_res["irr_pct"] is None
+    assert zr_res["dynamic_payback_years"] is None
+
+
+def test_ownership_fragmentation_and_consent_threshold():
+    assert ALLOWED_OWNERSHIP_CLASSES == frozenset({
+        "state_owned_allocated",
+        "state_owned_granted",
+        "collective_construction",
+        "private_residential_strata",
+        "public_institution",
+        "mixed_unknown",
+    })
+
+    # Empty records -> insufficient_data
+    empty = analyze_ownership_fragmentation([])
+    assert empty["status"] == "insufficient_data"
+    assert empty["reason_code"] == "MISSING_OWNERSHIP_REGISTRY"
+    assert empty["missing_inputs"] == ["ownership_records"]
+    assert empty["fragmentation_index"] is None
+    assert empty["weighted_consent_rate_pct"] is None
+
+    # Missing consent rate -> honestly insufficient_data (never substitutes 0)
+    missing_consent = analyze_ownership_fragmentation([
+        {
+            "parcel_id": "P-01",
+            "ownership_class": "private_residential_strata",
+            "area_m2": 6_000.0,
+            "household_count": 120,
+            "consent_rate_pct": None,
+        },
+        {
+            "parcel_id": "P-02",
+            "ownership_class": "collective_construction",
+            "area_m2": 4_000.0,
+            "household_count": 30,
+            "consent_rate_pct": 85.0,
+        },
+    ])
+    assert missing_consent["status"] == "insufficient_data"
+    assert missing_consent["reason_code"] == "MISSING_CONSENT_DATA"
+    assert "consent_rate_pct" in missing_consent["missing_inputs"]
+    assert missing_consent["weighted_consent_rate_pct"] is None
+    assert missing_consent["fragmentation_index"] is not None
+
+    # Mixed strata + collective with consent < 80% -> blocked CRITICAL_HOLDOUT_RISK
+    records_low = [
+        {
+            "parcel_id": "P-01",
+            "ownership_class": "private_residential_strata",
+            "area_m2": 6_000.0,
+            "household_count": 180,
+            "consent_rate_pct": 68.0,
+        },
+        {
+            "parcel_id": "P-02",
+            "ownership_class": "collective_construction",
+            "area_m2": 4_000.0,
+            "household_count": 40,
+            "consent_rate_pct": 82.0,
+        },
+        {
+            "parcel_id": "P-03",
+            "ownership_class": "state_owned_allocated",
+            "area_m2": 2_000.0,
+            "household_count": 0,
+            "consent_rate_pct": 95.0,
+        },
+    ]
+    # Area-weighted consent = (6000*68 + 4000*82 + 2000*95) / 12000 = 926000 / 12000 = 77.1667% < 80%
+    res_low = analyze_ownership_fragmentation(records_low, renewal_mode="organic_mixed")
+    assert res_low["status"] == "blocked"
+    assert res_low["reason_code"] == "CRITICAL_HOLDOUT_RISK"
+    assert res_low["relocation_risk_tier"] == "critical_holdout_risk"
+    assert res_low["weighted_consent_rate_pct"] == pytest.approx(77.17, abs=0.05)
+    assert res_low["consent_threshold_pct"] == pytest.approx(80.0)
+    assert 0.0 < res_low["normalized_entropy"] <= 1.0
+    assert 0.0 < res_low["fragmentation_index"] <= 1.0
+    assert res_low["households_per_ha"] == pytest.approx(220.0 / 1.2, abs=0.05)
+    assert "P-01" in res_low["holdout_parcels"]
+
+    # Same parcels with 90% consent -> ok for organic_mixed (80%), blocked for full_demolition (95%)
+    records_mid = [dict(r, consent_rate_pct=90.0) for r in records_low]
+    res_organic = analyze_ownership_fragmentation(records_mid, renewal_mode="organic_mixed")
+    assert res_organic["status"] == "ok"
+    assert res_organic["relocation_risk_tier"] in {"low", "medium", "high"}
+
+    res_demo = analyze_ownership_fragmentation(records_mid, renewal_mode="full_demolition")
+    assert res_demo["status"] == "blocked"
+    assert res_demo["reason_code"] == "CRITICAL_HOLDOUT_RISK"
+    assert res_demo["consent_threshold_pct"] == pytest.approx(95.0)
+
+    # Explicit consent_threshold_pct override + single-class zero entropy (not -0.0)
+    res_override = analyze_ownership_fragmentation(records_mid, consent_threshold_pct=92.0)
+    assert res_override["status"] == "blocked"
+    assert res_override["reason_code"] == "CRITICAL_HOLDOUT_RISK"
+    assert res_override["consent_threshold_pct"] == pytest.approx(92.0)
+
+    single_state = analyze_ownership_fragmentation([
+        {
+            "parcel_id": "P-STATE",
+            "ownership_class": "state_owned_allocated",
+            "area_m2": 10_000.0,
+            "household_count": 0,
+            "consent_rate_pct": 100.0,
+        }
+    ])
+    assert single_state["status"] == "ok"
+    assert single_state["shannon_entropy"] == 0.0
+    assert not math.copysign(1.0, single_state["shannon_entropy"]) < 0.0
+    assert single_state["normalized_entropy"] == 0.0
+    assert single_state["fragmentation_index"] == 0.0
+    assert single_state["relocation_risk_tier"] == "low"
+    assert single_state["household_weighted_consent_rate_pct"] is None
+
+
+def test_ownership_and_proforma_stores_readonly_immutability_and_transactions(tmp_path: Path):
+    pid = "proj_l6b_store_ro"
+    db_path = tmp_path / "harness-proposals.duckdb"
+    own_store = ParcelOwnershipStore(tmp_path, pid)
+    pf_store = RenewalProFormaStore(tmp_path, pid)
+
+    # 1. Reads on absent DB must NOT create harness-proposals.duckdb
+    assert own_store.list_records() == []
+    assert own_store.get_record("P-01") is None
+    assert pf_store.list_models() == []
+    assert pf_store.get_model("pf_missing") is None
+    assert not db_path.exists()
+
+    # 2. Create harness-proposals.duckdb with ONLY an unrelated L6-A table;
+    #    reads on missing L6-B tables must leave DB 0-byte SHA-256 identical!
+    PlanningConditionsLedgerStore(tmp_path, pid).save_draft(conditions={"max_far": 2.5})
+    assert db_path.exists()
+    before_sha = _file_sha256(db_path)
+
+    assert own_store.list_records() == []
+    assert own_store.get_record("P-01") is None
+    assert pf_store.list_models() == []
+    assert pf_store.get_model("pf_missing") is None
+    assert _file_sha256(db_path) == before_sha
+
+    # 3. Transactional validation: invalid record rejects whole batch
+    with pytest.raises(StoreError):
+        own_store.upsert_records(
+            [
+                {
+                    "parcel_id": "P-01",
+                    "ownership_class": "private_residential_strata",
+                    "area_m2": 5_000.0,
+                    "household_count": 80,
+                    "consent_rate_pct": 85.0,
+                },
+                {
+                    "parcel_id": "P-02",
+                    "ownership_class": "bogus_class",
+                    "area_m2": 3_000.0,
+                    "household_count": 10,
+                    "consent_rate_pct": 90.0,
+                },
+            ],
+            verified_by="surveyor_wang",
+        )
+    assert own_store.list_records() == []
+
+    # Empty verified_by, out-of-range consent_rate_pct, invalid area_m2 / household_count rejected
+    for bad_records, bad_actor in [
+        (
+            [{
+                "parcel_id": "P-01",
+                "ownership_class": "state_owned_granted",
+                "area_m2": 4_000.0,
+                "household_count": 0,
+                "consent_rate_pct": 100.0,
+            }],
+            "   ",
+        ),
+        (
+            [{
+                "parcel_id": "P-01",
+                "ownership_class": "state_owned_granted",
+                "area_m2": 4_000.0,
+                "household_count": 0,
+                "consent_rate_pct": 105.0,
+            }],
+            "surveyor_wang",
+        ),
+        (
+            [{
+                "parcel_id": "P-01",
+                "ownership_class": "state_owned_granted",
+                "area_m2": 0.0,
+                "household_count": 0,
+                "consent_rate_pct": 90.0,
+            }],
+            "surveyor_wang",
+        ),
+        (
+            [{
+                "parcel_id": "P-01",
+                "ownership_class": "state_owned_granted",
+                "area_m2": 4_000.0,
+                "household_count": -1,
+                "consent_rate_pct": 90.0,
+            }],
+            "surveyor_wang",
+        ),
+    ]:
+        with pytest.raises(StoreError):
+            own_store.upsert_records(bad_records, verified_by=bad_actor)
+
+    # 4. Valid upsert + update-on-conflict + read-only SHA-256 immutability after write
+    saved = own_store.upsert_records(
+        [
+            {
+                "parcel_id": "P-01",
+                "ownership_class": "private_residential_strata",
+                "area_m2": 5_000.0,
+                "household_count": 80,
+                "consent_rate_pct": 72.0,
+                "note": "Phase 1 survey",
+            },
+            {
+                "parcel_id": "P-02",
+                "ownership_class": "collective_construction",
+                "area_m2": 3_000.0,
+                "household_count": 20,
+                "consent_rate_pct": None,
+            },
+        ],
+        verified_by="surveyor_wang",
+    )
+    assert len(saved) == 2
+    assert own_store.get_record("P-01")["consent_rate_pct"] == pytest.approx(72.0)
+    assert own_store.get_record("P-02")["consent_rate_pct"] is None
+
+    # Update P-02 consent rate
+    own_store.upsert_records(
+        [
+            {
+                "parcel_id": "P-02",
+                "ownership_class": "collective_construction",
+                "area_m2": 3_000.0,
+                "household_count": 20,
+                "consent_rate_pct": 88.0,
+            }
+        ],
+        verified_by="surveyor_li",
+    )
+    rec2 = own_store.get_record("P-02")
+    assert rec2["consent_rate_pct"] == pytest.approx(88.0)
+    assert rec2["verified_by"] == "surveyor_li"
+
+    # 5. Save & reload RenewalProFormaStore model + verify read-only SHA-256 invariance
+    inputs = _base_proforma_kwargs()
+    result = solve_renewal_proforma(**inputs)
+    saved_model = pf_store.save_model(
+        title="Baseline Renewal Pro Forma",
+        inputs=inputs,
+        result=result,
+        created_by="planner_chen",
+        note="Initial balanced test",
+    )
+    assert saved_model["model_id"].startswith("pf_")
+    assert saved_model["status"] == "ok"
+
+    sha_after_writes = _file_sha256(db_path)
+    listed = pf_store.list_models()
+    assert len(listed) == 1
+    assert listed[0]["model_id"] == saved_model["model_id"]
+    fetched = pf_store.get_model(saved_model["model_id"])
+    assert fetched is not None
+    assert fetched["result"]["npv_cny"] == pytest.approx(result["npv_cny"])
+    assert own_store.list_records()[0]["parcel_id"] == "P-01"
+    assert _file_sha256(db_path) == sha_after_writes
