@@ -1094,9 +1094,19 @@ def evaluate_massing_comparison(
     auto_repair: bool = False,
     max_repair_rounds: int = MAX_REPAIR_ROUNDS,
     include_rag: bool = True,
+    project_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Evaluate & compare Variant A vs Variant B under identical parcel geometry & planning conditions."""
-    cond = sanitize_planning_conditions(conditions_raw)
+    from desktop.backend.harness_planning.conditions_ledger import resolve_effective_planning_conditions
+
+    folder: Path | str | None = project_dir
+    if folder is None and engine is not None and project_id and hasattr(engine, "_project_dir"):
+        try:
+            folder = engine._project_dir(project_id)
+        except Exception:
+            folder = None
+    eff_cond_raw, locked_meta = resolve_effective_planning_conditions(folder, project_id, conditions_raw)
+    cond = sanitize_planning_conditions(eff_cond_raw)
     if auto_repair:
         res_a = repair_massing_variant(
             parcel_geojson, variant_a_params, cond,
@@ -1138,6 +1148,7 @@ def evaluate_massing_comparison(
             },
             planning_conditions=cond,
             top_k=3,
+            project_dir=folder,
         )
         return {
             "status": rules["status"],
@@ -1174,6 +1185,7 @@ def evaluate_massing_comparison(
         },
         "normative_check_a": norm_a,
         "normative_check_b": norm_b,
+        "locked_conditions_meta": locked_meta,
         "disclaimer": LEGAL_DISCLAIMER,
     }
 
@@ -1190,9 +1202,14 @@ def propose_massing_params_with_deepseek(
     folder: Path | str | None = None,
     project_id: str | None = None,
     trace_id: str | None = None,
+    project_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Ask unified gateway for zero-coordinate MassingParams (Variant A & B) from anonymized parcel metrics only."""
-    cond = sanitize_planning_conditions(conditions_raw)
+    from desktop.backend.harness_planning.conditions_ledger import resolve_effective_planning_conditions
+
+    resolved_folder = project_dir if project_dir is not None else folder
+    eff_cond_raw, locked_meta = resolve_effective_planning_conditions(resolved_folder, project_id, conditions_raw)
+    cond = sanitize_planning_conditions(eff_cond_raw)
     parcel_g = force_2d(shape(parcel_geojson))
     plane = spatial._plane("EPSG:4326", parcel_g)
     pm = plane.project(parcel_g)
@@ -1234,7 +1251,7 @@ def propose_massing_params_with_deepseek(
         user_payload=wire_payload,
         skill_id="massing_study",
         project_id=project_id,
-        folder=folder,
+        folder=resolved_folder,
         provider_mode=provider_mode,
         opt_in=opt_in,
         public_data=public_data,
@@ -1252,6 +1269,7 @@ def propose_massing_params_with_deepseek(
         "zero_coordinates_verified": True,
         "variant_a_params": va,
         "variant_b_params": vb,
+        "locked_conditions_meta": locked_meta,
         "usage": gw["usage"],
     }
 
