@@ -13,6 +13,7 @@ Covers:
 from __future__ import annotations
 
 from pathlib import Path
+import time
 
 import pytest
 from shapely.geometry import GeometryCollection, LineString, MultiPolygon, Point, Polygon, box
@@ -1067,3 +1068,223 @@ def test_regression_op3_articulated_podium_tower_abstand_op1_nonpos_road_and_rea
     assert _op_by_id(db_res, "OP1_PIECEWISE_SETBACK")["status"] == "blocked"
     assert _op_by_id(db_res, "OP6_TOWER_COVERAGE_AND_ROAD_FAR")["status"] == "blocked"
     assert {"min_setback_m", "max_far"} <= set(db_res["locked_conditions_meta"]["clamped_fields"])
+
+
+# ── 12. Stage 2 Code Quality Review Hardening Tests ──
+
+
+def test_stage2_rejects_none_on_mandatory_parameters(tmp_path: Path):
+    """Critical #1: None overrides on mandatory parameters must raise ValueError and never poison profile store."""
+    for mandatory_key in (
+        "setback_road_b0_m",
+        "setback_road_h0_m",
+        "setback_road_k_h",
+        "setback_road_k_w",
+        "setback_lot_b0_m",
+        "setback_lot_h0_m",
+        "setback_lot_k_h",
+        "sep_alpha_h",
+        "sep_d0_m",
+        "sep_gable_multi_m",
+        "sep_gable_high_m",
+        "max_continuous_facade_width_m",
+    ):
+        with pytest.raises(ValueError, match=f"INVALID_PACK_PARAMETER:{mandatory_key}"):
+            load_global_regulation_pack("cn_east_yangtze", overrides={mandatory_key: None})
+
+    folder = tmp_path / "l6a_none_guard"
+    folder.mkdir(parents=True)
+    store = LocalRegulationProfileStore(folder, "l6a_none_guard")
+    with pytest.raises(ValueError, match="INVALID_PACK_PARAMETER:setback_road_b0_m"):
+        store.save_profile("cn_east_yangtze", custom_overrides={"setback_road_b0_m": None})
+    assert store.get_profile() is None
+
+
+def test_stage2_op4_facade_merge_gap_zero_vs_none_default():
+    """Important #4: facade_merge_gap_m=0.0 must be preserved (not treated as falsy 6.0), while None defaults to 6.0."""
+    gz_parcel = _rect_wgs84(GUANGZHOU, 0, 0, 120, 80)
+    gz_road = _line_wgs84(GUANGZHOU, [(-5, -2), (125, -2)])
+    # Two 35m blocks with a 4m gap (x=10..45 and x=49..84)
+    bldgs = [
+        {"id": "w1", "geometry": _rect_wgs84(GUANGZHOU, 10, 20, 45, 40), "height_m": 40.0},
+        {"id": "w2", "geometry": _rect_wgs84(GUANGZHOU, 49, 20, 84, 40), "height_m": 40.0},
+    ]
+
+    # Explicit 0.0 -> 4m gap is NOT merged -> max_merged_width_m = 35m <= 60m -> ok!
+    res_zero = evaluate_global_regulations(
+        pack_id="cn_south_subtropical",
+        parcel_boundary=gz_parcel,
+        buildings=bldgs,
+        roads=[gz_road],
+        custom_overrides={"facade_merge_gap_m": 0.0},
+    )
+    op4_zero = _op_by_id(res_zero, "OP4_FACADE_WIDTH_AND_PERMEABILITY")
+    assert op4_zero["status"] == "ok"
+    assert op4_zero["metrics"]["facade_merge_gap_m"] == pytest.approx(0.0)
+    assert op4_zero["metrics"]["max_merged_width_m"] == pytest.approx(35.0, abs=0.5)
+
+    # Explicit None -> defaults to 6.0 -> 4m gap IS merged -> max_merged_width_m = 74m > 60m -> blocked!
+    res_none = evaluate_global_regulations(
+        pack_id="cn_south_subtropical",
+        parcel_boundary=gz_parcel,
+        buildings=bldgs,
+        roads=[gz_road],
+        custom_overrides={"facade_merge_gap_m": None},
+    )
+    op4_none = _op_by_id(res_none, "OP4_FACADE_WIDTH_AND_PERMEABILITY")
+    assert op4_none["status"] == "blocked"
+    assert op4_none["metrics"]["facade_merge_gap_m"] == pytest.approx(6.0)
+    assert op4_none["metrics"]["max_merged_width_m"] == pytest.approx(74.0, abs=0.5)
+
+
+def test_stage2_cross_field_range_validation_and_op9_arcade_bounds():
+    """Important #5: Cross-field min<=max, percentage [0,100], hour [0,24], and OP9 arcade bounds."""
+    # Inverted ranges
+    with pytest.raises(ValueError):
+        load_global_regulation_pack(
+            "eu_continental_baunvo",
+            overrides={"btz_min_setback_m": 10.0, "btz_max_setback_m": 4.0},
+        )
+    with pytest.raises(ValueError):
+        load_global_regulation_pack(
+            "eu_continental_baunvo",
+            overrides={"btz_min_frontage_pct": 90.0, "btz_max_frontage_pct": 60.0},
+        )
+    with pytest.raises(ValueError):
+        load_global_regulation_pack(
+            "mena_arid_courtyard",
+            overrides={"target_canyon_hw_min": 3.0, "target_canyon_hw_max": 1.5},
+        )
+
+    # Out-of-range percentages (> 100)
+    for pct_key in (
+        "min_permeability_pct",
+        "btz_min_frontage_pct",
+        "btz_max_frontage_pct",
+        "max_tower_coverage_pct",
+        "min_arcade_continuity_pct",
+    ):
+        with pytest.raises(ValueError):
+            load_global_regulation_pack("mena_arid_courtyard", overrides={pct_key: 120.0})
+    with pytest.raises(ValueError):
+        load_global_regulation_pack("cn_northeast_severe_cold", overrides={"min_open_space_sun_pct": 110.0})
+
+    # Out-of-range hours (> 24)
+    for hr_key in (
+        "shadow_isochrone_5m_max_h",
+        "shadow_isochrone_10m_max_h",
+        "max_west_exposure_hours",
+        "required_hours",
+    ):
+        with pytest.raises(ValueError):
+            load_global_regulation_pack("jp_bsa_slant_shadow", overrides={hr_key: 25.0})
+
+    # OP9 rejects out-of-range arcade_frontage_ratio_pct (150% or -5%) as insufficient_data (never fake ok!)
+    dxb_parcel = _rect_wgs84(DUBAI, 0, 0, 100, 80)
+    dxb_road = _line_wgs84(DUBAI, [(-5, -2), (105, -2)])
+    shaded_bldgs = [
+        {"id": "ctx_shade", "role": "context", "geometry": _rect_wgs84(DUBAI, 5, 10, 20, 70), "height_m": 40.0},
+        {"id": "prop_east", "role": "proposed", "geometry": _rect_wgs84(DUBAI, 24, 20, 50, 60), "height_m": 24.0},
+    ]
+    for bad_arcade in (150.0, -5.0):
+        res_bad = evaluate_global_regulations(
+            pack_id="mena_arid_courtyard",
+            parcel_boundary=dxb_parcel,
+            buildings=shaded_bldgs,
+            roads=[dxb_road],
+            front_road_width_m=12.0,
+            arcade_frontage_ratio_pct=bad_arcade,
+        )
+        op9_bad = _op_by_id(res_bad, "OP9_CLIMATE_ARCADE_CANYON_AND_SLOPE_SAFETY")
+        assert op9_bad["status"] == "insufficient_data"
+        assert "arcade_frontage_ratio_pct" in op9_bad["missing_inputs"]
+
+
+def test_stage2_op6_degenerate_tiny_parcel_is_insufficient_data():
+    """Important #6: Degenerate parcel_area <= 1e-6 must emit insufficient_data instead of 0.0 / fake ok."""
+    tiny_nyc = _rect_wgs84(NEW_YORK, 0.0, 0.0, 0.0005, 0.0005)  # 2.5e-7 m² <= 1e-6
+    res_nyc = evaluate_global_regulations(
+        pack_id="us_sky_exposure_fbc",
+        parcel_boundary=tiny_nyc,
+        buildings=[{"id": "n1", "geometry": _rect_wgs84(NEW_YORK, 10, 10, 30, 30), "height_m": 30.0}],
+    )
+    op6_nyc = _op_by_id(res_nyc, "OP6_TOWER_COVERAGE_AND_ROAD_FAR")
+    assert op6_nyc["status"] == "insufficient_data"
+    assert "parcel_boundary" in op6_nyc["missing_inputs"]
+    assert op6_nyc["metrics"]["tower_coverage_pct"] is None
+
+    tiny_jp = _rect_wgs84(TOKYO, 0.0, 0.0, 0.0005, 0.0005)  # 2.5e-7 m² <= 1e-6
+    res_jp = evaluate_global_regulations(
+        pack_id="jp_bsa_slant_shadow",
+        parcel_boundary=tiny_jp,
+        buildings=[{"id": "j1", "geometry": _rect_wgs84(TOKYO, 10, 10, 30, 30), "height_m": 18.0}],
+        front_road_width_m=10.0,
+    )
+    op6_jp = _op_by_id(res_jp, "OP6_TOWER_COVERAGE_AND_ROAD_FAR")
+    assert op6_jp["status"] == "insufficient_data"
+    assert "parcel_boundary" in op6_jp["missing_inputs"]
+    assert op6_jp["metrics"]["actual_far"] is None
+
+
+def test_stage2_op2_unrelated_edge_encroachment_and_floor_normalization():
+    """Minor #10 & #11: Unrelated edge encroachment must not negate distance on opposite slant plane; floors=0.3 -> >=1."""
+    jp_parcel = _rect_wgs84(TOKYO, 0, 0, 80, 80)
+    jp_road = _line_wgs84(TOKYO, [(-5, -2), (85, -2)])
+    # Building encroaches 2m south past road edge (y=-2..15) with H=16m:
+    # - Road slant allows 0 + 1.5*(-2 + 12) = 15.0m -> road breach ~1m
+    # - North poleward edge is 65m away -> allows 10 + 1.25*65 = 91.25m -> MUST NOT trigger poleward breach!
+    res = evaluate_global_regulations(
+        pack_id="jp_bsa_slant_shadow",
+        parcel_boundary=jp_parcel,
+        buildings=[{"id": "enc1", "geometry": _rect_wgs84(TOKYO, 25, -2, 55, 15), "height_m": 16.0, "floors": 0.3}],
+        roads=[jp_road],
+        front_road_width_m=12.0,
+    )
+    op2 = _op_by_id(res, "OP2_SLANT_SKY_EXPOSURE_PLANE")
+    assert op2["status"] == "blocked"
+    plane_types = {v["plane_type"] for v in op2["violations"]}
+    assert "road" in plane_types
+    assert "poleward" not in plane_types
+    # floors=0.3 must normalize to >= 1 floor so GFA > 0
+    assert res["summary"]["total_gfa_m2"] > 400.0
+
+
+def test_stage2_500_buildings_performance_and_overlay_caps():
+    """Important #2, #3 & Minor #9: 500-building district evaluation finishes in < 3.0s with bounded overlay features."""
+    lon0, lat0 = BERLIN
+    plane = spatial._plane("EPSG:4326", Point(lon0, lat0))
+    origin = plane.project(Point(lon0, lat0))
+
+    parcel = plane.output(box(origin.x, origin.y, origin.x + 1200.0, origin.y + 960.0))
+    road = plane.output(LineString([(origin.x - 10.0, origin.y - 2.0), (origin.x + 1210.0, origin.y - 2.0)]))
+
+    buildings = []
+    idx = 0
+    for row in range(20):
+        for col in range(25):
+            idx += 1
+            x0 = 20.0 + col * 46.0
+            y0 = 20.0 + row * 46.0
+            buildings.append({
+                "id": f"b_{idx}",
+                "geometry": plane.output(box(origin.x + x0, origin.y + y0, origin.x + x0 + 24.0, origin.y + y0 + 20.0)),
+                "height_m": 21.0,
+                "floors": 7,
+            })
+    assert len(buildings) == 500
+
+    t0 = time.perf_counter()
+    res = evaluate_global_regulations(
+        pack_id="eu_continental_baunvo",
+        parcel_boundary=parcel,
+        buildings=buildings,
+        roads=[road],
+        front_road_width_m=24.0,
+        surface_areas_m2={"natural_soil_green": 500_000.0},
+    )
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 3.0, f"500-building evaluation took {elapsed:.2f}s (expected < 3.0s)"
+    op3 = _op_by_id(res, "OP3_PROPORTIONAL_SEPARATION_ABSTAND")
+    assert op3["metrics"]["checked_pairs"] == 500 * 499 // 2
+    assert len(res["overlay_geojson"]["features"]) <= 1200

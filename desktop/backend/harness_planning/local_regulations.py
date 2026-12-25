@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
+import numpy as np
+import shapely
 from shapely import STRtree
 from shapely.geometry import LineString, MultiLineString, Point, Polygon
 from shapely.geometry.polygon import orient
@@ -36,8 +38,16 @@ from desktop.backend.harness_planning import (
     extract_geometries,
     safe_geojson_output,
 )
+from desktop.backend.harness_planning.conditions_ledger import (
+    _safe_rollback,
+    resolve_effective_planning_conditions,
+)
 from desktop.backend.harness_planning.sunlight_fire import (
+    HIGH_RISE_THRESHOLD_M,
     MIN_SOLAR_ALTITUDE_DEG,
+    STANDARD_DAYS,
+    _resolve_hemisphere,
+    _sample_west_facade_points,
     cast_shadow_polygon,
     solar_position,
 )
@@ -91,17 +101,11 @@ BAF_SURFACE_WEIGHTS: dict[str, float] = {
     "permeable_paving": 0.3,
 }
 
-_SOLAR_DAY_CONFIGS: dict[str, dict[str, float]] = {
-    "dahan": {"declination_deg": -20.1, "window_start_h": 8.0, "window_end_h": 16.0},
-    "dongzhi": {"declination_deg": -23.44, "window_start_h": 9.0, "window_end_h": 15.0},
-    "winter_solstice_north": {"declination_deg": -23.44, "window_start_h": 9.0, "window_end_h": 15.0},
-    "winter_solstice_south": {"declination_deg": 23.44, "window_start_h": 9.0, "window_end_h": 15.0},
-    "equinox": {"declination_deg": 0.0, "window_start_h": 8.0, "window_end_h": 16.0},
-}
-
 _ALLOWED_FAMILIES = frozenset({"CN", "JP", "SG", "EU", "UK", "US", "MENA", "SH"})
 _ALLOWED_HEMISPHERES = frozenset({"northern", "southern", "equatorial"})
-_ALLOWED_SOLAR_DAYS = frozenset(_SOLAR_DAY_CONFIGS.keys())
+_ALLOWED_SOLAR_DAYS = frozenset(STANDARD_DAYS.keys())
+_MAX_ISOCHRONE_PTS_PER_RING = 1500
+_MAX_VIOLATION_OVERLAY_FEATURES = 200
 _REQUIRED_TOP_KEYS = frozenset({
     "pack_id",
     "title_zh",
@@ -120,6 +124,11 @@ _ALLOWED_SOLAR_KEYS = frozenset({
     "special_sensitive_hours",
     "open_space_day",
     "min_open_space_sun_pct",
+    "old_city_renewal_min_hours",
+})
+_HOUR_SOLAR_KEYS = frozenset({
+    "required_hours",
+    "special_sensitive_hours",
     "old_city_renewal_min_hours",
 })
 _ALLOWED_PARAM_KEYS = frozenset({
@@ -163,6 +172,33 @@ _ALLOWED_PARAM_KEYS = frozenset({
     "min_arcade_continuity_pct",
     "slope_setback_min_m",
     "slope_setback_height_ratio",
+})
+_NON_NULL_PARAM_KEYS = frozenset({
+    "setback_road_b0_m",
+    "setback_road_h0_m",
+    "setback_road_k_h",
+    "setback_road_k_w",
+    "setback_lot_b0_m",
+    "setback_lot_h0_m",
+    "setback_lot_k_h",
+    "sep_alpha_h",
+    "sep_d0_m",
+    "sep_gable_multi_m",
+    "sep_gable_high_m",
+    "max_continuous_facade_width_m",
+})
+_PCT_PARAM_KEYS = frozenset({
+    "min_permeability_pct",
+    "btz_min_frontage_pct",
+    "btz_max_frontage_pct",
+    "max_tower_coverage_pct",
+    "max_exempt_gfa_pct",
+    "min_arcade_continuity_pct",
+})
+_HOUR_PARAM_KEYS = frozenset({
+    "shadow_isochrone_5m_max_h",
+    "shadow_isochrone_10m_max_h",
+    "max_west_exposure_hours",
 })
 
 _CN_PROVINCE_TO_PACK: dict[str, str] = {
@@ -261,10 +297,19 @@ def _validate_param_value(key: str, val: Any) -> Any:
     if key == "sep_privacy_tiers_m":
         return _validate_privacy_tiers(val)
     if val is None:
+        if key in _NON_NULL_PARAM_KEYS:
+            raise ValueError(f"INVALID_PACK_PARAMETER:{key}")
         return None
-    if not _num(val) or float(val) < 0.0:
+    if not _num(val):
         raise ValueError(f"INVALID_PACK_PARAMETER:{key}")
-    return float(val)
+    fv = float(val)
+    if fv < 0.0:
+        raise ValueError(f"INVALID_PACK_PARAMETER:{key}")
+    if key in _PCT_PARAM_KEYS and fv > 100.0:
+        raise ValueError(f"INVALID_PACK_PARAMETER:{key}")
+    if key in _HOUR_PARAM_KEYS and fv > 24.0:
+        raise ValueError(f"INVALID_PACK_PARAMETER:{key}")
+    return fv
 
 
 def _validate_solar_value(key: str, val: Any) -> Any:
@@ -276,9 +321,31 @@ def _validate_solar_value(key: str, val: Any) -> Any:
         if key in ("min_open_space_sun_pct", "old_city_renewal_min_hours"):
             return None
         raise ValueError(f"INVALID_SOLAR_VALUE:{key}")
-    if not _num(val) or float(val) < 0.0:
+    if not _num(val):
         raise ValueError(f"INVALID_SOLAR_VALUE:{key}")
-    return float(val)
+    fv = float(val)
+    if fv < 0.0:
+        raise ValueError(f"INVALID_SOLAR_VALUE:{key}")
+    if key == "min_open_space_sun_pct" and fv > 100.0:
+        raise ValueError(f"INVALID_SOLAR_VALUE:{key}")
+    if key in _HOUR_SOLAR_KEYS and fv > 24.0:
+        raise ValueError(f"INVALID_SOLAR_VALUE:{key}")
+    return fv
+
+
+def _validate_pack_cross_fields(params: dict[str, Any]) -> None:
+    btz_min = params.get("btz_min_setback_m")
+    btz_max = params.get("btz_max_setback_m")
+    if btz_min is not None and btz_max is not None and float(btz_min) > float(btz_max):
+        raise ValueError("INVALID_PACK_RANGE:btz_setback_m")
+    fr_min = params.get("btz_min_frontage_pct")
+    fr_max = params.get("btz_max_frontage_pct")
+    if fr_min is not None and fr_max is not None and float(fr_min) > float(fr_max):
+        raise ValueError("INVALID_PACK_RANGE:btz_frontage_pct")
+    hw_min = params.get("target_canyon_hw_min")
+    hw_max = params.get("target_canyon_hw_max")
+    if hw_min is not None and hw_max is not None and float(hw_min) > float(hw_max):
+        raise ValueError("INVALID_PACK_RANGE:target_canyon_hw")
 
 
 def _validate_pack_schema(raw: Any, expected_id: str) -> dict[str, Any]:
@@ -315,6 +382,7 @@ def _validate_pack_schema(raw: Any, expected_id: str) -> dict[str, Any]:
     if unknown_params or missing_params:
         raise ValueError(f"INVALID_PARAMETERS_SCHEMA:{expected_id}:{sorted(missing_params or unknown_params)}")
     clean_params = {k: _validate_param_value(k, raw_params[k]) for k in sorted(_ALLOWED_PARAM_KEYS)}
+    _validate_pack_cross_fields(clean_params)
 
     return {
         "pack_id": expected_id,
@@ -395,6 +463,7 @@ def _apply_pack_overrides(pack: dict[str, Any], overrides: dict[str, Any] | None
         else:
             raise ValueError(f"UNKNOWN_OVERRIDE_KEY:{k}")
 
+    _validate_pack_cross_fields(pack["parameters"])
     return pack, applied
 
 
@@ -414,12 +483,6 @@ def list_global_regulation_packs() -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # 2. Global Coordinate & Adcode Recommender
 # ---------------------------------------------------------------------------
-
-
-def _resolve_hemisphere(lat_deg: float) -> str:
-    if abs(lat_deg) <= 10.0:
-        return "equatorial"
-    return "southern" if lat_deg < -10.0 else "northern"
 
 
 def recommend_global_pack(
@@ -612,7 +675,7 @@ class LocalRegulationProfileStore:
                     )
                     db.execute("COMMIT")
                 except Exception:
-                    db.execute("ROLLBACK")
+                    _safe_rollback(db)
                     raise
         return {
             "project_id": self.project_id,
@@ -635,22 +698,15 @@ def _resolve_locked_conditions(
     project_id: str | None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if folder is not None and project_id:
-        try:
-            from desktop.backend.harness_planning.conditions_ledger import (
-                resolve_effective_planning_conditions,
-            )
-
-            eff, meta = resolve_effective_planning_conditions(folder, project_id, locked_conditions)
-            if meta.get("locked_active"):
-                return dict(eff), {
-                    "locked_active": True,
-                    "locked_revision": meta.get("locked_revision"),
-                    "conditions_digest": meta.get("conditions_digest"),
-                    "clamped_fields": list(meta.get("clamped_fields") or []),
-                    "locked_condition_enforced": bool(meta.get("locked_condition_enforced", False)),
-                }
-        except ImportError:
-            pass
+        eff, meta = resolve_effective_planning_conditions(folder, project_id, locked_conditions)
+        if meta.get("locked_active"):
+            return dict(eff), {
+                "locked_active": True,
+                "locked_revision": meta.get("locked_revision"),
+                "conditions_digest": meta.get("conditions_digest"),
+                "clamped_fields": list(meta.get("clamped_fields") or []),
+                "locked_condition_enforced": bool(meta.get("locked_condition_enforced", False)),
+            }
     if isinstance(locked_conditions, dict) and locked_conditions:
         return dict(locked_conditions), {
             "locked_active": True,
@@ -705,7 +761,11 @@ def _parse_zoning_buildings(raw_buildings: list[dict[str, Any]] | None) -> list[
                 height_m = round(floors * 3.0, 2)
             else:
                 continue
-        floors_int = int(round(floors)) if floors is not None and floors > 0 else max(1, int(round(height_m / 3.0)))
+        floors_int = (
+            max(1, int(round(floors)))
+            if floors is not None and floors > 0.0
+            else max(1, int(round(height_m / 3.0)))
+        )
         role = str(item.get("role") or props.get("role") or "proposed").strip().lower()
         if role not in ("proposed", "context"):
             role = "proposed"
@@ -834,8 +894,13 @@ def _sample_polygon_perimeter_points(geom, *, step_m: float = 3.0) -> list[Point
     return pts
 
 
-def _sample_line_points(geom, *, step_m: float = 4.0) -> list[list[Point]]:
-    """Sample ordered point sequences along each LineString component of a boundary."""
+def _sample_line_points(
+    geom,
+    *,
+    step_m: float = 4.0,
+    max_points: int = _MAX_ISOCHRONE_PTS_PER_RING,
+) -> list[list[Point]]:
+    """Sample ordered point sequences along each LineString component with adaptive step cap."""
     lines: list[LineString] = []
     if isinstance(geom, LineString):
         lines = [geom]
@@ -848,12 +913,14 @@ def _sample_line_points(geom, *, step_m: float = 4.0) -> list[list[Point]]:
             elif isinstance(sub, MultiLineString):
                 lines.extend(sub.geoms)
 
+    valid_lines = [line for line in lines if float(line.length) >= 0.5]
+    total_len = sum(float(line.length) for line in valid_lines)
+    eff_step = max(step_m, total_len / max_points) if (max_points > 0 and total_len > 0.0) else step_m
+
     sequences: list[list[Point]] = []
-    for line in lines:
+    for line in valid_lines:
         length = float(line.length)
-        if length < 0.5:
-            continue
-        n = max(4, int(math.ceil(length / step_m)))
+        n = max(4, int(math.ceil(length / eff_step)))
         seq = [line.interpolate((k / n) * length) for k in range(n)]
         sequences.append(seq)
     return sequences
@@ -903,8 +970,9 @@ def _merge_intervals(intervals: list[tuple[float, float]], *, merge_gap: float =
         return []
     ordered = sorted(intervals, key=lambda iv: (iv[0], iv[1]))
     merged: list[list[float]] = [[ordered[0][0], ordered[0][1]]]
+    threshold = 1e-9 if merge_gap <= 0.0 else (merge_gap - 1e-9)
     for start, end in ordered[1:]:
-        if start - merged[-1][1] < merge_gap - 1e-9:
+        if start - merged[-1][1] < threshold:
             if end > merged[-1][1]:
                 merged[-1][1] = end
         else:
@@ -925,28 +993,24 @@ def _nearest_segment_feature(plane, geom_a, geom_b, props: dict[str, Any]) -> di
     return {"type": "Feature", "geometry": gj, "properties": props}
 
 
-def _sample_west_facade_points(geom) -> list[Point]:
-    samples: list[Point] = []
-    for raw_poly in _iter_polygons(geom):
-        poly = orient(raw_poly, sign=1.0)
-        coords = list(poly.exterior.coords)
-        for i in range(len(coords) - 1):
-            x0, y0 = float(coords[i][0]), float(coords[i][1])
-            x1, y1 = float(coords[i + 1][0]), float(coords[i + 1][1])
-            ex, ey = x1 - x0, y1 - y0
-            seg_len = math.hypot(ex, ey)
-            if seg_len < 0.5:
-                continue
-            nx, ny = ey / seg_len, -ex / seg_len
-            if nx < -0.25:
-                n_pts = max(3, min(11, int(math.ceil(seg_len / 5.0)) + 1))
-                for k in range(n_pts):
-                    frac = (k + 0.5) / n_pts
-                    samples.append(Point(x0 + frac * ex + 0.05 * nx, y0 + frac * ey + 0.05 * ny))
-    if not samples:
-        minx, miny, _, maxy = geom.bounds
-        samples.append(Point(minx - 0.05, (miny + maxy) / 2.0))
-    return samples
+def _emit_capped_segment_overlays(
+    plane,
+    candidates: list[tuple[float, Any, Any, dict[str, Any]]],
+    overlay_features: list[dict[str, Any]],
+    *,
+    cap: int = _MAX_VIOLATION_OVERLAY_FEATURES,
+) -> None:
+    if plane is None or not candidates:
+        return
+    ordered = (
+        sorted(candidates, key=lambda item: item[0], reverse=True)[:cap]
+        if len(candidates) > cap
+        else candidates
+    )
+    for _, geom_a, geom_b, props in ordered:
+        feat = _nearest_segment_feature(plane, geom_a, geom_b, props)
+        if feat is not None:
+            overlay_features.append(feat)
 
 
 def _make_op_result(
@@ -981,6 +1045,7 @@ def _eval_op1_piecewise_setback(
     *,
     params: dict[str, Any],
     parcel_proj,
+    parcel_cov,
     proposed: list[dict[str, Any]],
     edges: list[dict[str, Any]],
     water_union,
@@ -1021,70 +1086,69 @@ def _eval_op1_piecewise_setback(
     locked_min_sb = _opt_float(locked_cond.get("min_setback_m")) or 0.0
     w_road = float(front_road_width_m) if (_num(front_road_width_m) and float(front_road_width_m) > 0.0) else 0.0
     violations: list[dict[str, Any]] = []
+    overlay_cands: list[tuple[float, Any, Any, dict[str, Any]]] = []
     min_observed: dict[str, float | None] = {"road_frontage": None, "water_blueline": None, "lot_line": None}
 
-    edge_groups: list[tuple[str, list[Any]]] = [
+    water_targets = water_segs
+    if not water_targets and water_union is not None and params["setback_water_blueline_m"] is not None:
+        water_targets = [water_union]
+
+    # Pre-index each non-empty edge class with STRtree (O(log E) lookup)
+    indexed_groups: list[tuple[str, list[Any], STRtree]] = []
+    for cls_name, seg_list in (
         ("road_frontage", road_segs),
-        ("water_blueline", water_segs),
+        ("water_blueline", water_targets),
         ("lot_line", lot_segs),
-    ]
-    # If water_geoms is supplied and pack specifies water blueline setback, also check direct water geometry when no edge classified
-    if not water_segs and water_union is not None and params["setback_water_blueline_m"] is not None:
-        edge_groups[1] = ("water_blueline", [water_union])
+    ):
+        if seg_list:
+            indexed_groups.append((cls_name, seg_list, STRtree(seg_list)))
+
+    road_b0 = float(params["setback_road_b0_m"])
+    road_h0 = float(params["setback_road_h0_m"])
+    road_kh = float(params["setback_road_k_h"])
+    lot_b0 = float(params["setback_lot_b0_m"])
+    lot_h0 = float(params["setback_lot_h0_m"])
+    lot_kh = float(params["setback_lot_k_h"])
+    water_bl = params["setback_water_blueline_m"]
 
     for b in proposed:
         for part_geom, part_h, part_name in b["parts"]:
-            if not parcel_proj.buffer(0.05).covers(part_geom):
+            if not parcel_cov.covers(part_geom):
+                req_enc = max(locked_min_sb, lot_b0)
                 v = {
                     "building_id": b["building_id"],
                     "part": part_name,
                     "edge_class": "parcel_boundary",
                     "height_m": part_h,
                     "actual_setback_m": 0.0,
-                    "required_setback_m": max(locked_min_sb, float(params["setback_lot_b0_m"])),
-                    "deficit_m": round(max(locked_min_sb, float(params["setback_lot_b0_m"])), 3),
+                    "required_setback_m": req_enc,
+                    "deficit_m": round(req_enc, 3),
                     "reason": "PARCEL_BOUNDARY_ENCROACHMENT",
                 }
                 violations.append(v)
                 continue
 
-            for cls_name, seg_list in edge_groups:
-                if not seg_list:
-                    continue
-                best_dist = math.inf
-                best_seg = None
-                for seg in seg_list:
-                    d = float(part_geom.distance(seg))
-                    if d < best_dist:
-                        best_dist = d
-                        best_seg = seg
+            for cls_name, seg_list, seg_tree in indexed_groups:
+                nearest_idx = int(seg_tree.nearest(part_geom))
+                best_seg = seg_list[nearest_idx]
+                best_dist = float(part_geom.distance(best_seg))
                 prev_min = min_observed[cls_name]
                 if prev_min is None or best_dist < prev_min:
                     min_observed[cls_name] = round(best_dist, 3)
 
                 if cls_name == "road_frontage":
-                    base_req = (
-                        float(params["setback_road_b0_m"])
-                        + float(params["setback_road_k_h"]) * max(0.0, part_h - float(params["setback_road_h0_m"]))
-                        + k_w * w_road
-                    )
-                elif cls_name == "water_blueline":
-                    if params["setback_water_blueline_m"] is not None:
-                        base_req = float(params["setback_water_blueline_m"])
-                    else:
-                        base_req = float(params["setback_lot_b0_m"]) + float(params["setback_lot_k_h"]) * max(
-                            0.0, part_h - float(params["setback_lot_h0_m"])
-                        )
+                    base_req = road_b0 + road_kh * max(0.0, part_h - road_h0) + k_w * w_road
+                elif cls_name == "water_blueline" and water_bl is not None:
+                    base_req = float(water_bl)
                 else:
-                    base_req = float(params["setback_lot_b0_m"]) + float(params["setback_lot_k_h"]) * max(
-                        0.0, part_h - float(params["setback_lot_h0_m"])
-                    )
+                    base_req = lot_b0 + lot_kh * max(0.0, part_h - lot_h0)
 
                 if locked_min_sb > base_req + 1e-6:
                     _record_clamped(locked_meta, "min_setback_m")
                 s_req = max(locked_min_sb, base_req)
 
                 if best_dist + 1e-6 < s_req:
+                    deficit = round(s_req - best_dist, 3)
                     v = {
                         "building_id": b["building_id"],
                         "part": part_name,
@@ -1092,18 +1156,12 @@ def _eval_op1_piecewise_setback(
                         "height_m": part_h,
                         "actual_setback_m": round(best_dist, 3),
                         "required_setback_m": round(s_req, 3),
-                        "deficit_m": round(s_req - best_dist, 3),
+                        "deficit_m": deficit,
                     }
                     violations.append(v)
-                    if best_seg is not None and plane is not None:
-                        feat = _nearest_segment_feature(
-                            plane,
-                            part_geom,
-                            best_seg,
-                            {"layer": "setback_violation", **v},
-                        )
-                        if feat is not None:
-                            overlay_features.append(feat)
+                    overlay_cands.append((deficit, part_geom, best_seg, {"layer": "setback_violation", **v}))
+
+    _emit_capped_segment_overlays(plane, overlay_cands, overlay_features)
 
     status = "blocked" if violations else "ok"
     return _make_op_result(
@@ -1128,6 +1186,7 @@ def _eval_op2_slant_planes(
     *,
     params: dict[str, Any],
     parcel_proj,
+    parcel_cov,
     proposed: list[dict[str, Any]],
     edges: list[dict[str, Any]],
     site_lat_deg: float | None,
@@ -1163,8 +1222,8 @@ def _eval_op2_slant_planes(
         )
 
     lat = float(site_lat_deg) if site_lat_deg is not None else 35.0
-    road_segs = [e["seg"] for e in edges if e["edge_class"] == "road_frontage"]
-    lot_segs = [e["seg"] for e in edges if e["edge_class"] == "lot_line"]
+    road_edge_recs = [e for e in edges if e["edge_class"] == "road_frontage"]
+    lot_edge_recs = [e for e in edges if e["edge_class"] == "lot_line"]
 
     # Poleward parcel boundary edges: North (ny > 0.25) for NH (lat >= 0), South (ny < -0.25) for SH (lat < 0)
     if lat >= 0.0:
@@ -1178,18 +1237,22 @@ def _eval_op2_slant_planes(
             pole_edges = [min(edges, key=lambda e: e["out_normal"][1])]
         pole_dir = "south"
 
-    plane_specs: list[tuple[str, Any, float, float, float]] = []
+    has_pos_road_w = _num(front_road_width_m) and float(front_road_width_m) > 0.0
+    plane_specs: list[tuple[str, Any, list[dict[str, Any]], STRtree, float, float, float]] = []
     active_plane_names: list[str] = []
     if has_road_slant:
         active_plane_names.append("road")
-        if not road_segs:
+        if not road_edge_recs:
             missing.append("roads")
-        if not _num(front_road_width_m) or float(front_road_width_m) <= 0.0:
+        if not has_pos_road_w:
             missing.append("front_road_width_m")
-        if road_segs and _num(front_road_width_m) and float(front_road_width_m) > 0.0:
+        if road_edge_recs and has_pos_road_w:
+            r_segs = [e["seg"] for e in road_edge_recs]
             plane_specs.append((
                 "road",
-                unary_union(road_segs),
+                unary_union(r_segs),
+                road_edge_recs,
+                STRtree(r_segs),
                 float(params["slant_road_base_h_m"]),
                 float(params["slant_road_slope"]),
                 float(front_road_width_m),
@@ -1197,10 +1260,13 @@ def _eval_op2_slant_planes(
 
     if has_lot_slant:
         active_plane_names.append("lot")
-        if lot_segs:
+        if lot_edge_recs:
+            l_segs = [e["seg"] for e in lot_edge_recs]
             plane_specs.append((
                 "lot",
-                unary_union(lot_segs),
+                unary_union(l_segs),
+                lot_edge_recs,
+                STRtree(l_segs),
                 float(params["slant_lot_base_h_m"]),
                 float(params["slant_lot_slope"]),
                 0.0,
@@ -1210,65 +1276,73 @@ def _eval_op2_slant_planes(
         active_plane_names.append("poleward")
         if pole_edges:
             pole_all_road = all(e["edge_class"] == "road_frontage" for e in pole_edges)
-            pole_ref_offset = float(front_road_width_m) if (pole_all_road and _num(front_road_width_m)) else 0.0
+            pole_ref_offset = float(front_road_width_m) if (pole_all_road and has_pos_road_w) else 0.0
+            p_segs = [e["seg"] for e in pole_edges]
             plane_specs.append((
                 "poleward",
-                unary_union([e["seg"] for e in pole_edges]),
+                unary_union(p_segs),
+                pole_edges,
+                STRtree(p_segs),
                 float(params["slant_poleward_base_h_m"]),
                 float(params["slant_poleward_slope"]),
                 pole_ref_offset,
             ))
 
-    violations: list[dict[str, Any]] = []
-    global_max_breach = 0.0
-    evaluated_planes: list[str] = []
-
-    for plane_type, ref_line, base_h, slope, d_ref in plane_specs:
-        evaluated_planes.append(plane_type)
+    # Cache perimeter sample arrays + inside-parcel masks once across all slant planes
+    sampled_parts: list[tuple[str, str, float, list[Point], np.ndarray, np.ndarray]] = []
+    if plane_specs:
         for b in proposed:
             for part_geom, part_h, part_name in b["parts"]:
                 pts = _sample_polygon_perimeter_points(part_geom, step_m=3.0)
-                worst_breach = -math.inf
-                worst_pt: Point | None = None
-                worst_allowed = 0.0
-                worst_dist = 0.0
-                for pt in pts:
-                    d_v = (
-                        float(pt.distance(ref_line))
-                        if parcel_proj.buffer(0.05).covers(pt)
-                        else -float(pt.distance(parcel_proj.boundary))
-                    )
-                    allowed_h = base_h + slope * (d_v + d_ref)
-                    breach = part_h - allowed_h
-                    if breach > worst_breach:
-                        worst_breach = breach
-                        worst_pt = pt
-                        worst_allowed = allowed_h
-                        worst_dist = d_v
-                if worst_breach > global_max_breach:
-                    global_max_breach = worst_breach
-                if worst_breach > 0.05 and worst_pt is not None:
-                    v = {
-                        "building_id": b["building_id"],
-                        "part": part_name,
-                        "plane_type": plane_type,
-                        "poleward_direction": pole_dir if plane_type == "poleward" else None,
-                        "actual_height_m": round(part_h, 3),
-                        "allowed_height_m": round(worst_allowed, 3),
-                        "distance_to_ref_m": round(worst_dist, 3),
-                        "d_ref_offset_m": round(d_ref, 3),
-                        "breach_m": round(worst_breach, 3),
-                    }
-                    violations.append(v)
-                    if plane is not None:
-                        feat = _nearest_segment_feature(
-                            plane,
-                            worst_pt,
-                            ref_line,
-                            {"layer": "slant_plane_breach", **v},
-                        )
-                        if feat is not None:
-                            overlay_features.append(feat)
+                if not pts:
+                    continue
+                pts_arr = np.array(pts, dtype=object)
+                inside_mask = shapely.covers(parcel_cov, pts_arr)
+                sampled_parts.append((b["building_id"], part_name, part_h, pts, pts_arr, inside_mask))
+
+    violations: list[dict[str, Any]] = []
+    overlay_cands: list[tuple[float, Any, Any, dict[str, Any]]] = []
+    global_max_breach = 0.0
+    evaluated_planes: list[str] = []
+
+    for plane_type, ref_line, plane_edges, plane_tree, base_h, slope, d_ref in plane_specs:
+        evaluated_planes.append(plane_type)
+        for bid, part_name, part_h, pts, pts_arr, inside_mask in sampled_parts:
+            dists = np.asarray(shapely.distance(pts_arr, ref_line), dtype=float)
+            # Only negate d_v for points strictly on the outward side of THIS evaluated slant plane
+            outside_indices = np.flatnonzero(~inside_mask)
+            for idx_raw in outside_indices:
+                pi = int(idx_raw)
+                pt = pts[pi]
+                e_rec = plane_edges[int(plane_tree.nearest(pt))]
+                _, q_pt = nearest_points(pt, e_rec["seg"])
+                out_nx, out_ny = e_rec["out_normal"]
+                out_dot = (float(pt.x) - float(q_pt.x)) * out_nx + (float(pt.y) - float(q_pt.y)) * out_ny
+                if out_dot > 1e-6:
+                    dists[pi] = -float(pt.distance(e_rec["seg"]))
+
+            allowed_arr = base_h + slope * (dists + d_ref)
+            breaches = part_h - allowed_arr
+            worst_idx = int(np.argmax(breaches))
+            worst_breach = float(breaches[worst_idx])
+            if worst_breach > global_max_breach:
+                global_max_breach = worst_breach
+            if worst_breach > 0.05:
+                v = {
+                    "building_id": bid,
+                    "part": part_name,
+                    "plane_type": plane_type,
+                    "poleward_direction": pole_dir if plane_type == "poleward" else None,
+                    "actual_height_m": round(part_h, 3),
+                    "allowed_height_m": round(float(allowed_arr[worst_idx]), 3),
+                    "distance_to_ref_m": round(float(dists[worst_idx]), 3),
+                    "d_ref_offset_m": round(d_ref, 3),
+                    "breach_m": round(worst_breach, 3),
+                }
+                violations.append(v)
+                overlay_cands.append((worst_breach, pts[worst_idx], ref_line, {"layer": "slant_plane_breach", **v}))
+
+    _emit_capped_segment_overlays(plane, overlay_cands, overlay_features)
 
     if violations:
         status = "blocked"
@@ -1301,6 +1375,7 @@ def _eval_op3_separation_abstand(
     *,
     params: dict[str, Any],
     parcel_proj,
+    parcel_cov,
     proposed: list[dict[str, Any]],
     all_bldgs: list[dict[str, Any]],
     edges: list[dict[str, Any]],
@@ -1333,7 +1408,11 @@ def _eval_op3_separation_abstand(
         )
 
     violations: list[dict[str, Any]] = []
-    checked_pairs = 0
+    overlay_cands: list[tuple[float, Any, Any, dict[str, Any]]] = []
+    n_all = len(all_bldgs)
+    n_prop = len(proposed)
+    n_ctx = n_all - n_prop
+    checked_pairs = n_prop * (n_prop - 1) // 2 + n_prop * n_ctx
 
     def _privacy_req(floors_max: int, is_gable: bool) -> float:
         if not privacy_tiers:
@@ -1345,64 +1424,77 @@ def _eval_op3_separation_abstand(
                 break
         return 0.5 * dist_m if is_gable else dist_m
 
-    # 1. Pairwise building-to-building clearance
-    n_all = len(all_bldgs)
-    if n_all >= 2:
-        axes = [_obb_long_axis(b["proj_geom"]) for b in all_bldgs]
-        for i in range(n_all):
-            for j in range(i + 1, n_all):
-                ba, bb = all_bldgs[i], all_bldgs[j]
-                if ba["role"] == "context" and bb["role"] == "context":
-                    continue
-                checked_pairs += 1
-                ca, cb = ba["proj_geom"].centroid, bb["proj_geom"].centroid
-                vx, vy = cb.x - ca.x, cb.y - ca.y
-                v_len = math.hypot(vx, vy)
-                if v_len > 1e-6:
-                    vx, vy = vx / v_len, vy / v_len
-                    (ua, aspa), (ub, aspb) = axes[i], axes[j]
-                    dot_a = abs(ua[0] * vx + ua[1] * vy)
-                    dot_b = abs(ub[0] * vx + ub[1] * vy)
-                    is_gable = aspa >= 1.15 and aspb >= 1.15 and dot_a > 0.707 and dot_b > 0.707
-                else:
-                    is_gable = False
+    # 1. Pairwise building-to-building clearance via C-level STRtree dwithin pruning
+    if n_all >= 2 and checked_pairs > 0:
+        max_h = max(b["height_m"] for b in all_bldgs)
+        max_priv = max((float(d) for _, d in privacy_tiers), default=0.0) if privacy_tiers else 0.0
+        max_possible_req = max(
+            gable_multi,
+            gable_high,
+            (d0 + alpha * max_h) if alpha > 0.0 else d0,
+            max_priv,
+        )
+        proj_geoms = [b["proj_geom"] for b in all_bldgs]
+        bldg_tree = STRtree(proj_geoms)
+        near_pairs = bldg_tree.query(proj_geoms, predicate="dwithin", distance=max_possible_req + 0.1)
+        candidate_pairs = sorted({
+            (min(a_i, b_i), max(a_i, b_i))
+            for a_i, b_i in zip(near_pairs[0].tolist(), near_pairs[1].tolist())
+            if a_i != b_i
+            and not (all_bldgs[a_i]["role"] == "context" and all_bldgs[b_i]["role"] == "context")
+        })
+        axes_cache: dict[int, tuple[tuple[float, float], float]] = {}
 
-                h_a, h_b = ba["height_m"], bb["height_m"]
-                a_hi, b_hi = h_a > 24.0, h_b > 24.0
-                if a_hi and b_hi:
-                    d_fire = gable_high
-                elif a_hi or b_hi:
-                    d_fire = max(gable_multi, min(gable_high, 9.0))
-                else:
-                    d_fire = gable_multi
+        def _get_axis(b_idx: int) -> tuple[tuple[float, float], float]:
+            res = axes_cache.get(b_idx)
+            if res is None:
+                res = _obb_long_axis(proj_geoms[b_idx])
+                axes_cache[b_idx] = res
+            return res
 
-                d_prop = (d0 + alpha * max(h_a, h_b)) if alpha > 0.0 else d0
-                d_priv = _privacy_req(max(ba["floors"], bb["floors"]), is_gable)
-                d_req = max(d_fire, d_prop, d_priv)
+        for i, j in candidate_pairs:
+            ba, bb = all_bldgs[i], all_bldgs[j]
+            ca, cb = ba["proj_geom"].centroid, bb["proj_geom"].centroid
+            vx, vy = cb.x - ca.x, cb.y - ca.y
+            v_len = math.hypot(vx, vy)
+            if v_len > 1e-6:
+                vx, vy = vx / v_len, vy / v_len
+                (ua, aspa), (ub, aspb) = _get_axis(i), _get_axis(j)
+                dot_a = abs(ua[0] * vx + ua[1] * vy)
+                dot_b = abs(ub[0] * vx + ub[1] * vy)
+                is_gable = aspa >= 1.15 and aspb >= 1.15 and dot_a > 0.707 and dot_b > 0.707
+            else:
+                is_gable = False
 
-                dist_m = float(ba["proj_geom"].distance(bb["proj_geom"]))
-                if dist_m + 1e-6 < d_req:
-                    v = {
-                        "check_kind": "pairwise_separation",
-                        "facing_mode": "gable_to_gable" if is_gable else "primary_facing",
-                        "building_a": ba["building_id"],
-                        "building_b": bb["building_id"],
-                        "height_a_m": h_a,
-                        "height_b_m": h_b,
-                        "actual_clearance_m": round(dist_m, 3),
-                        "required_clearance_m": round(d_req, 3),
-                        "deficit_m": round(d_req - dist_m, 3),
-                    }
-                    violations.append(v)
-                    if plane is not None:
-                        feat = _nearest_segment_feature(
-                            plane,
-                            ba["proj_geom"],
-                            bb["proj_geom"],
-                            {"layer": "separation_violation", **v},
-                        )
-                        if feat is not None:
-                            overlay_features.append(feat)
+            h_a, h_b = ba["height_m"], bb["height_m"]
+            a_hi, b_hi = h_a > HIGH_RISE_THRESHOLD_M, h_b > HIGH_RISE_THRESHOLD_M
+            if a_hi and b_hi:
+                d_fire = gable_high
+            elif a_hi or b_hi:
+                d_fire = max(gable_multi, min(gable_high, 9.0))
+            else:
+                d_fire = gable_multi
+
+            d_prop = (d0 + alpha * max(h_a, h_b)) if alpha > 0.0 else d0
+            d_priv = _privacy_req(max(ba["floors"], bb["floors"]), is_gable)
+            d_req = max(d_fire, d_prop, d_priv)
+
+            dist_m = float(ba["proj_geom"].distance(bb["proj_geom"]))
+            if dist_m + 1e-6 < d_req:
+                deficit = round(d_req - dist_m, 3)
+                v = {
+                    "check_kind": "pairwise_separation",
+                    "facing_mode": "gable_to_gable" if is_gable else "primary_facing",
+                    "building_a": ba["building_id"],
+                    "building_b": bb["building_id"],
+                    "height_a_m": h_a,
+                    "height_b_m": h_b,
+                    "actual_clearance_m": round(dist_m, 3),
+                    "required_clearance_m": round(d_req, 3),
+                    "deficit_m": deficit,
+                }
+                violations.append(v)
+                overlay_cands.append((deficit, ba["proj_geom"], bb["proj_geom"], {"layer": "separation_violation", **v}))
 
     # 2. German/European Abstandsflächen (alpha * H to non-road lot lines)
     lot_abstand_checked = 0
@@ -1411,39 +1503,32 @@ def _eval_op3_separation_abstand(
             missing.append("parcel_boundary")
         else:
             lot_segs = [e["seg"] for e in edges if e["edge_class"] == "lot_line"]
-            for b in proposed:
-                for part_geom, part_h, part_name in b["parts"]:
-                    req_abstand = max(d0, alpha * part_h)
-                    worst_dist = math.inf
-                    worst_seg = None
-                    inside = parcel_proj.buffer(0.05).covers(part_geom)
-                    for seg in lot_segs:
-                        lot_abstand_checked += 1
-                        dist_m = float(part_geom.distance(seg)) if inside else 0.0
-                        if dist_m < worst_dist:
-                            worst_dist = dist_m
-                            worst_seg = seg
-                    if worst_seg is not None and worst_dist + 1e-6 < req_abstand:
-                        v = {
-                            "check_kind": "lot_line_abstand",
-                            "building_id": b["building_id"],
-                            "part": part_name,
-                            "height_m": part_h,
-                            "alpha_h": alpha,
-                            "actual_clearance_m": round(worst_dist, 3),
-                            "required_clearance_m": round(req_abstand, 3),
-                            "deficit_m": round(req_abstand - worst_dist, 3),
-                        }
-                        violations.append(v)
-                        if plane is not None:
-                            feat = _nearest_segment_feature(
-                                plane,
-                                part_geom,
-                                worst_seg,
-                                {"layer": "abstand_violation", **v},
-                            )
-                            if feat is not None:
-                                overlay_features.append(feat)
+            if lot_segs:
+                lot_tree = STRtree(lot_segs)
+                n_lot = len(lot_segs)
+                for b in proposed:
+                    for part_geom, part_h, part_name in b["parts"]:
+                        req_abstand = max(d0, alpha * part_h)
+                        lot_abstand_checked += n_lot
+                        inside = bool(parcel_cov.covers(part_geom))
+                        worst_seg = lot_segs[int(lot_tree.nearest(part_geom))]
+                        worst_dist = float(part_geom.distance(worst_seg)) if inside else 0.0
+                        if worst_dist + 1e-6 < req_abstand:
+                            deficit = round(req_abstand - worst_dist, 3)
+                            v = {
+                                "check_kind": "lot_line_abstand",
+                                "building_id": b["building_id"],
+                                "part": part_name,
+                                "height_m": part_h,
+                                "alpha_h": alpha,
+                                "actual_clearance_m": round(worst_dist, 3),
+                                "required_clearance_m": round(req_abstand, 3),
+                                "deficit_m": deficit,
+                            }
+                            violations.append(v)
+                            overlay_cands.append((deficit, part_geom, worst_seg, {"layer": "abstand_violation", **v}))
+
+    _emit_capped_segment_overlays(plane, overlay_cands, overlay_features)
 
     if violations:
         status = "blocked"
@@ -1516,7 +1601,8 @@ def _eval_op4_facade_width_permeability(
             missing_inputs=["parcel_boundary"],
         )
 
-    merge_gap = float(params["facade_merge_gap_m"] or 6.0)
+    raw_gap = params["facade_merge_gap_m"]
+    merge_gap = 6.0 if raw_gap is None else float(raw_gap)
     raw_intervals = [_project_interval(b["proj_geom"], axis) for b in proposed]
     merged = _merge_intervals(raw_intervals, merge_gap=merge_gap)
     max_merged_w = max((b - a for a, b in merged), default=0.0)
@@ -1727,16 +1813,20 @@ def _eval_op6_tower_and_road_far(
 
     # (a) Tower coverage
     if max_cov is not None:
-        tower_geoms = [b["tower_proj"] for b in proposed if b["tower_proj"] is not None]
-        tower_area = float(unary_union(tower_geoms).area) if tower_geoms else 0.0
-        tower_cov_pct = round(tower_area / parcel_area * 100.0, 2) if parcel_area > 1e-6 else 0.0
-        if tower_cov_pct > float(max_cov) + 1e-6:
-            violations.append({
-                "check_kind": "tower_coverage",
-                "actual_tower_coverage_pct": tower_cov_pct,
-                "max_tower_coverage_pct": float(max_cov),
-                "excess_pct": round(tower_cov_pct - float(max_cov), 2),
-            })
+        if parcel_area <= 1e-6:
+            if "parcel_boundary" not in missing:
+                missing.append("parcel_boundary")
+        else:
+            tower_geoms = [b["tower_proj"] for b in proposed if b["tower_proj"] is not None]
+            tower_area = float(unary_union(tower_geoms).area) if tower_geoms else 0.0
+            tower_cov_pct = round(tower_area / parcel_area * 100.0, 2)
+            if tower_cov_pct > float(max_cov) + 1e-6:
+                violations.append({
+                    "check_kind": "tower_coverage",
+                    "actual_tower_coverage_pct": tower_cov_pct,
+                    "max_tower_coverage_pct": float(max_cov),
+                    "excess_pct": round(tower_cov_pct - float(max_cov), 2),
+                })
 
     # (b) Tower stepback from street-side podium edge
     if min_step is not None:
@@ -1790,11 +1880,15 @@ def _eval_op6_tower_and_road_far(
 
     # (c) Road-width-linked FAR cap
     if road_far_coeff is not None:
-        if not _num(front_road_width_m) or float(front_road_width_m) <= 0.0:
+        road_w_missing = not _num(front_road_width_m) or float(front_road_width_m) <= 0.0
+        if road_w_missing:
             missing.append("front_road_width_m")
-        else:
+        if parcel_area <= 1e-6:
+            if "parcel_boundary" not in missing:
+                missing.append("parcel_boundary")
+        elif not road_w_missing:
             total_gfa = sum(b["gfa_m2"] for b in proposed)
-            actual_far = round(total_gfa / parcel_area, 3) if parcel_area > 1e-6 else 0.0
+            actual_far = round(total_gfa / parcel_area, 3)
             road_cap = float(road_far_coeff) * float(front_road_width_m)
             locked_far = _opt_float(locked_cond.get("max_far"))
             if locked_far is not None and locked_far < road_cap - 1e-6:
@@ -1817,7 +1911,11 @@ def _eval_op6_tower_and_road_far(
         reason_code = "TOWER_OR_ROAD_FAR_VIOLATION"
     elif missing:
         status = "insufficient_data"
-        reason_code = "MISSING_FRONT_ROAD_WIDTH"
+        reason_code = (
+            "DEGENERATE_PARCEL_AREA"
+            if "parcel_boundary" in missing and "front_road_width_m" not in missing
+            else "MISSING_FRONT_ROAD_WIDTH"
+        )
     else:
         status = "ok"
         reason_code = "OK"
@@ -1900,7 +1998,11 @@ def _eval_op7_shadow_isochrone_and_open_space_sun(
         for dist_m, cap_h in ring_specs:
             if cap_h is None:
                 continue
-            seqs = _sample_line_points(parcel_proj.buffer(dist_m).boundary, step_m=4.0)
+            seqs = _sample_line_points(
+                parcel_proj.buffer(dist_m).boundary,
+                step_m=4.0,
+                max_points=_MAX_ISOCHRONE_PTS_PER_RING,
+            )
             ring_sequences[dist_m] = seqs
             for si, seq in enumerate(seqs):
                 for pi, pt in enumerate(seq):
@@ -1932,6 +2034,7 @@ def _eval_op7_shadow_isochrone_and_open_space_sun(
             for idx, (dist_m, si, pi) in enumerate(flat_meta):
                 hours_by_ring[dist_m][(si, pi)] = round(hit_counts[idx] * dt_h, 3)
 
+            iso_overlay_cands: list[tuple[float, Any, dict[str, Any]]] = []
             for dist_m, cap_h in ring_specs:
                 if cap_h is None:
                     continue
@@ -1958,18 +2061,16 @@ def _eval_op7_shadow_isochrone_and_open_space_sun(
                                 if not pts_run:
                                     return
                                 geom_out = LineString([(p.x, p.y) for p in pts_run]) if len(pts_run) >= 2 else pts_run[0]
-                                gj = safe_geojson_output(plane, geom_out)
-                                if gj is not None:
-                                    overlay_features.append({
-                                        "type": "Feature",
-                                        "geometry": gj,
-                                        "properties": {
-                                            "layer": "shadow_isochrone",
-                                            "ring_distance_m": dist_m,
-                                            "max_shadow_hours": round(peak, 2),
-                                            "allowed_max_hours": float(cap_h),
-                                        },
-                                    })
+                                iso_overlay_cands.append((
+                                    peak - float(cap_h),
+                                    geom_out,
+                                    {
+                                        "layer": "shadow_isochrone",
+                                        "ring_distance_m": dist_m,
+                                        "max_shadow_hours": round(peak, 2),
+                                        "allowed_max_hours": float(cap_h),
+                                    },
+                                ))
 
                             for pi, pt in enumerate(seq):
                                 h_val = hours_by_ring[dist_m].get((si, pi), 0.0)
@@ -1982,10 +2083,21 @@ def _eval_op7_shadow_isochrone_and_open_space_sun(
                                     run_max = 0.0
                             _flush(run_pts, run_max)
 
+            if plane is not None and iso_overlay_cands:
+                capped_iso = (
+                    sorted(iso_overlay_cands, key=lambda item: item[0], reverse=True)[:_MAX_VIOLATION_OVERLAY_FEATURES]
+                    if len(iso_overlay_cands) > _MAX_VIOLATION_OVERLAY_FEATURES
+                    else iso_overlay_cands
+                )
+                for _, geom_out, props in capped_iso:
+                    gj = safe_geojson_output(plane, geom_out)
+                    if gj is not None:
+                        overlay_features.append({"type": "Feature", "geometry": gj, "properties": props})
+
     # (b) Open-space sunlight coverage (>= 2.0h on open_space_day)
     if has_open:
         day_key = solar["open_space_day"]
-        day_cfg = _SOLAR_DAY_CONFIGS[day_key]
+        day_cfg = STANDARD_DAYS[day_key]
         if open_spaces_proj:
             os_geom = unary_union(open_spaces_proj)
         else:
@@ -1998,29 +2110,29 @@ def _eval_op7_shadow_isochrone_and_open_space_sun(
             minx, miny, maxx, maxy = os_geom.bounds
             est_cells = max(1.0, ((maxx - minx) / 4.0) * ((maxy - miny) / 4.0))
             step = 4.0 if est_cells <= 4000 else max(4.0, math.sqrt(((maxx - minx) * (maxy - miny)) / 3000.0))
-            grid_pts: list[Point] = []
-            x = minx + step * 0.5
-            while x < maxx:
-                y = miny + step * 0.5
-                while y < maxy:
-                    pt = Point(x, y)
-                    if os_geom.covers(pt):
-                        grid_pts.append(pt)
-                    y += step
-                x += step
+            xs = np.arange(minx + step * 0.5, maxx, step)
+            ys = np.arange(miny + step * 0.5, maxy, step)
+            if xs.size > 0 and ys.size > 0:
+                gx, gy = np.meshgrid(xs, ys)
+                cand_pts = shapely.points(gx.ravel(), gy.ravel())
+                shapely.prepare(os_geom)
+                grid_pts = cand_pts[shapely.covers(os_geom, cand_pts)].tolist()
+            else:
+                grid_pts = []
             if not grid_pts:
                 grid_pts = [os_geom.representative_point()]
             grid_count = len(grid_pts)
 
             unobstructed = [0] * grid_count
-            start_h = day_cfg["window_start_h"]
-            end_h = day_cfg["window_end_h"]
+            start_h = float(day_cfg["window_start_h"])
+            end_h = float(day_cfg["window_end_h"])
+            decl_open = float(day_cfg["declination_deg"])
             n_steps = max(1, int(round((end_h - start_h) / dt_h)))
             all_parts = [(pg, ph) for b in all_bldgs for pg, ph, _ in b["parts"]]
             eff_steps = 0
             for k in range(n_steps):
                 t_h = start_h + (k + 0.5) * dt_h
-                alt_deg, az_deg = solar_position(lat, day_cfg["declination_deg"], t_h)
+                alt_deg, az_deg = solar_position(lat, decl_open, t_h)
                 if alt_deg <= MIN_SOLAR_ALTITUDE_DEG:
                     continue
                 eff_steps += 1
@@ -2349,7 +2461,7 @@ def _eval_op9_climate_canyon_and_slope(
 
     # (c) Shaded arcade continuity
     if has_arcade:
-        if not _num(arcade_frontage_ratio_pct):
+        if not _num(arcade_frontage_ratio_pct) or not (0.0 <= float(arcade_frontage_ratio_pct) <= 100.0):
             missing.append("arcade_frontage_ratio_pct")
         else:
             arc = round(float(arcade_frontage_ratio_pct), 2)
@@ -2376,28 +2488,23 @@ def _eval_op9_climate_canyon_and_slope(
             eff_h = float(slope_height_m) if _num(slope_height_m) else 0.0
             req_sb = max(float(slope_min or 0.0), float(slope_ratio or 0.0) * eff_h)
             min_slope_d = math.inf
+            slope_overlay_cands: list[tuple[float, Any, Any, dict[str, Any]]] = []
             for b in proposed:
                 d = float(b["proj_geom"].distance(slope_union))
                 min_slope_d = min(min_slope_d, d)
                 if d + 1e-6 < req_sb:
+                    deficit = round(req_sb - d, 3)
                     v = {
                         "check_kind": "mountain_slope_setback",
                         "building_id": b["building_id"],
                         "actual_clearance_m": round(d, 3),
                         "required_clearance_m": round(req_sb, 3),
                         "slope_height_m": eff_h,
-                        "deficit_m": round(req_sb - d, 3),
+                        "deficit_m": deficit,
                     }
                     violations.append(v)
-                    if plane is not None:
-                        feat = _nearest_segment_feature(
-                            plane,
-                            b["proj_geom"],
-                            slope_union,
-                            {"layer": "slope_setback_violation", **v},
-                        )
-                        if feat is not None:
-                            overlay_features.append(feat)
+                    slope_overlay_cands.append((deficit, b["proj_geom"], slope_union, {"layer": "slope_setback_violation", **v}))
+            _emit_capped_segment_overlays(plane, slope_overlay_cands, overlay_features)
             metrics["min_slope_clearance_m"] = round(min_slope_d, 3) if math.isfinite(min_slope_d) else None
             metrics["required_slope_clearance_m"] = round(req_sb, 3)
 
@@ -2507,7 +2614,10 @@ def evaluate_global_regulations(
     geom_pool: list[Any] = []
     if parcel_wgs is not None:
         geom_pool.append(parcel_wgs)
-    geom_pool.extend(b["wgs_geom"] for b in all_bldgs)
+    for b in all_bldgs:
+        geom_pool.append(b["wgs_geom"])
+        if b["tower_wgs"] is not None:
+            geom_pool.append(b["tower_wgs"])
     geom_pool.extend(roads_wgs)
     geom_pool.extend(water_wgs)
     geom_pool.extend(slope_wgs)
@@ -2516,6 +2626,10 @@ def evaluate_global_regulations(
     plane = build_analysis_plane(geom_pool, crs="EPSG:4326", analysis_crs=analysis_crs) if geom_pool else None
 
     parcel_proj = plane.project(parcel_wgs) if (plane is not None and parcel_wgs is not None) else None
+    parcel_cov = None
+    if parcel_proj is not None:
+        parcel_cov = parcel_proj.buffer(0.05)
+        shapely.prepare(parcel_cov)
     roads_proj = [plane.project(g) for g in roads_wgs] if plane is not None else []
     water_proj = [plane.project(g) for g in water_wgs] if plane is not None else []
     slope_proj = [plane.project(g) for g in slope_wgs] if plane is not None else []
@@ -2549,7 +2663,7 @@ def evaluate_global_regulations(
             b["gfa_m2"] = b["gfa_override_m2"] or float(b["proj_geom"].area) * b["floors"]
         else:
             b["parts"] = [(b["proj_geom"], b["height_m"], "main")]
-            b["tower_proj"] = b["proj_geom"] if b["height_m"] > 24.0 else None
+            b["tower_proj"] = b["proj_geom"] if b["height_m"] > HIGH_RISE_THRESHOLD_M else None
             b["has_podium_and_tower"] = False
             b["flush_podium_tower"] = False
             b["gfa_m2"] = b["gfa_override_m2"] or float(b["proj_geom"].area) * b["floors"]
@@ -2580,6 +2694,7 @@ def evaluate_global_regulations(
         _eval_op1_piecewise_setback(
             params=params,
             parcel_proj=parcel_proj,
+            parcel_cov=parcel_cov,
             proposed=proposed,
             edges=edges,
             water_union=water_union,
@@ -2592,6 +2707,7 @@ def evaluate_global_regulations(
         _eval_op2_slant_planes(
             params=params,
             parcel_proj=parcel_proj,
+            parcel_cov=parcel_cov,
             proposed=proposed,
             edges=edges,
             site_lat_deg=site_lat_deg,
@@ -2602,6 +2718,7 @@ def evaluate_global_regulations(
         _eval_op3_separation_abstand(
             params=params,
             parcel_proj=parcel_proj,
+            parcel_cov=parcel_cov,
             proposed=proposed,
             all_bldgs=all_bldgs,
             edges=edges,
