@@ -22,7 +22,7 @@ from typing import Any
 
 import duckdb
 from shapely import STRtree
-from shapely.geometry import LineString, MultiLineString, MultiPolygon, Point, Polygon
+from shapely.geometry import LineString, MultiLineString, Point, Polygon
 from shapely.geometry.polygon import orient
 from shapely.ops import nearest_points, unary_union
 import yaml
@@ -741,8 +741,11 @@ def _iter_polygons(geom) -> list[Polygon]:
         return []
     if isinstance(geom, Polygon):
         return [geom]
-    if isinstance(geom, MultiPolygon):
-        return [p for p in geom.geoms if not p.is_empty]
+    if hasattr(geom, "geoms"):
+        out: list[Polygon] = []
+        for sub in geom.geoms:
+            out.extend(_iter_polygons(sub))
+        return out
     return []
 
 
@@ -1006,7 +1009,7 @@ def _eval_op1_piecewise_setback(
     lot_segs = [e["seg"] for e in edges if e["edge_class"] == "lot_line"]
 
     k_w = float(params["setback_road_k_w"] or 0.0)
-    if k_w > 0.0 and road_segs and not _num(front_road_width_m):
+    if k_w > 0.0 and road_segs and (not _num(front_road_width_m) or float(front_road_width_m) <= 0.0):
         return _make_op_result(
             "OP1_PIECEWISE_SETBACK",
             "分段高度/道路/蓝线退界",
@@ -1016,7 +1019,7 @@ def _eval_op1_piecewise_setback(
         )
 
     locked_min_sb = _opt_float(locked_cond.get("min_setback_m")) or 0.0
-    w_road = float(front_road_width_m) if _num(front_road_width_m) else 0.0
+    w_road = float(front_road_width_m) if (_num(front_road_width_m) and float(front_road_width_m) > 0.0) else 0.0
     violations: list[dict[str, Any]] = []
     min_observed: dict[str, float | None] = {"road_frontage": None, "water_blueline": None, "lot_line": None}
 
@@ -1409,36 +1412,38 @@ def _eval_op3_separation_abstand(
         else:
             lot_segs = [e["seg"] for e in edges if e["edge_class"] == "lot_line"]
             for b in proposed:
-                req_abstand = max(d0, alpha * b["height_m"])
-                worst_dist = math.inf
-                worst_seg = None
-                inside = parcel_proj.buffer(0.05).covers(b["proj_geom"])
-                for seg in lot_segs:
-                    lot_abstand_checked += 1
-                    dist_m = float(b["proj_geom"].distance(seg)) if inside else 0.0
-                    if dist_m < worst_dist:
-                        worst_dist = dist_m
-                        worst_seg = seg
-                if worst_seg is not None and worst_dist + 1e-6 < req_abstand:
-                    v = {
-                        "check_kind": "lot_line_abstand",
-                        "building_id": b["building_id"],
-                        "height_m": b["height_m"],
-                        "alpha_h": alpha,
-                        "actual_clearance_m": round(worst_dist, 3),
-                        "required_clearance_m": round(req_abstand, 3),
-                        "deficit_m": round(req_abstand - worst_dist, 3),
-                    }
-                    violations.append(v)
-                    if plane is not None:
-                        feat = _nearest_segment_feature(
-                            plane,
-                            b["proj_geom"],
-                            worst_seg,
-                            {"layer": "abstand_violation", **v},
-                        )
-                        if feat is not None:
-                            overlay_features.append(feat)
+                for part_geom, part_h, part_name in b["parts"]:
+                    req_abstand = max(d0, alpha * part_h)
+                    worst_dist = math.inf
+                    worst_seg = None
+                    inside = parcel_proj.buffer(0.05).covers(part_geom)
+                    for seg in lot_segs:
+                        lot_abstand_checked += 1
+                        dist_m = float(part_geom.distance(seg)) if inside else 0.0
+                        if dist_m < worst_dist:
+                            worst_dist = dist_m
+                            worst_seg = seg
+                    if worst_seg is not None and worst_dist + 1e-6 < req_abstand:
+                        v = {
+                            "check_kind": "lot_line_abstand",
+                            "building_id": b["building_id"],
+                            "part": part_name,
+                            "height_m": part_h,
+                            "alpha_h": alpha,
+                            "actual_clearance_m": round(worst_dist, 3),
+                            "required_clearance_m": round(req_abstand, 3),
+                            "deficit_m": round(req_abstand - worst_dist, 3),
+                        }
+                        violations.append(v)
+                        if plane is not None:
+                            feat = _nearest_segment_feature(
+                                plane,
+                                part_geom,
+                                worst_seg,
+                                {"layer": "abstand_violation", **v},
+                            )
+                            if feat is not None:
+                                overlay_features.append(feat)
 
     if violations:
         status = "blocked"
@@ -1516,11 +1521,10 @@ def _eval_op4_facade_width_permeability(
     merged = _merge_intervals(raw_intervals, merge_gap=merge_gap)
     max_merged_w = max((b - a for a, b in merged), default=0.0)
 
-    # Unmerged union of projected footprints clamped to parcel span measures physical solid blockage
-    solid_union = _merge_intervals(raw_intervals, merge_gap=0.0)
+    # Merged intervals (gaps < facade_merge_gap_m sealed per Spec §2.2.C) clamped to parcel span
     occupied_span = sum(
         max(0.0, min(b, p_max) - max(a, p_min))
-        for a, b in solid_union
+        for a, b in merged
         if b > p_min and a < p_max
     )
     permeability_pct = round(max(0.0, (parcel_span - occupied_span) / parcel_span * 100.0), 2)
@@ -1630,17 +1634,17 @@ def _eval_op5_btz_frontage(
             inter = b["proj_geom"].intersection(band)
             if inter.is_empty:
                 continue
-            s_min, s_max = math.inf, -math.inf
             for sub in _iter_polygons(inter):
+                s_min, s_max = math.inf, -math.inf
                 for px, py in sub.exterior.coords:
                     s = (float(px) - x0) * tx + (float(py) - y0) * ty
                     s_min = min(s_min, s)
                     s_max = max(s_max, s)
-            if math.isfinite(s_min):
-                lo = max(0.0, min(L_seg, s_min))
-                hi = max(0.0, min(L_seg, s_max))
-                if hi > lo + 1e-4:
-                    seg_intervals.append((lo, hi))
+                if math.isfinite(s_min):
+                    lo = max(0.0, min(L_seg, s_min))
+                    hi = max(0.0, min(L_seg, s_max))
+                    if hi > lo + 1e-4:
+                        seg_intervals.append((lo, hi))
         for a, b_end in _merge_intervals(seg_intervals, merge_gap=0.0):
             covered_frontage_m += b_end - a
 
@@ -1745,16 +1749,28 @@ def _eval_op6_tower_and_road_far(
             if b["flush_podium_tower"] or tower is None or not podium.buffer(0.05).covers(tower):
                 sb = 0.0
             elif roads_union is not None:
-                p_segs: list[tuple[float, LineString]] = []
-                for poly in _iter_polygons(podium):
+                facing_segs: list[tuple[float, LineString]] = []
+                mid_segs: list[tuple[float, LineString]] = []
+                for raw_poly in _iter_polygons(podium):
+                    poly = orient(raw_poly, sign=1.0)
                     coords = list(poly.exterior.coords)
                     for i in range(len(coords) - 1):
-                        s = LineString([coords[i], coords[i + 1]])
-                        if s.length > 0.1:
-                            p_segs.append((float(s.distance(roads_union)), s))
-                if p_segs:
-                    min_r_d = min(d for d, _ in p_segs)
-                    street_edges = [s for d, s in p_segs if d <= min_r_d + 2.0]
+                        x0, y0 = float(coords[i][0]), float(coords[i][1])
+                        x1, y1 = float(coords[i + 1][0]), float(coords[i + 1][1])
+                        seg_len = math.hypot(x1 - x0, y1 - y0)
+                        if seg_len <= 0.1:
+                            continue
+                        s = LineString([(x0, y0), (x1, y1)])
+                        out_nx, out_ny = (y1 - y0) / seg_len, -(x1 - x0) / seg_len
+                        d_face = _edge_faces_target(s, (out_nx, out_ny), roads_union, math.inf)
+                        if d_face is not None:
+                            facing_segs.append((d_face, s))
+                        mid_d = float(s.interpolate(0.5, normalized=True).distance(roads_union))
+                        mid_segs.append((mid_d, s))
+                candidates = facing_segs if facing_segs else mid_segs
+                if candidates:
+                    min_r_d = min(d for d, _ in candidates)
+                    street_edges = [s for d, s in candidates if d <= min_r_d + 2.0]
                     sb = float(tower.distance(unary_union(street_edges)))
                 else:
                     sb = float(tower.distance(podium.boundary))
@@ -2095,6 +2111,7 @@ def _eval_op8_baf_and_gfa_bonus(
     exempt_pct_obs: float | None = None
     earned_pops_pct: float | None = None
     effective_far_cap: float | None = None
+    evaluated_subchecks = 0
 
     # (a) Weighted Biotope Area Factor / GnPR
     if min_baf is not None:
@@ -2107,6 +2124,7 @@ def _eval_op8_baf_and_gfa_bonus(
         elif site_area is None or site_area <= 1e-6:
             missing.append("parcel_boundary")
         else:
+            evaluated_subchecks += 1
             weighted_sum = sum(
                 BAF_SURFACE_WEIGHTS[k] * float(v)
                 for k, v in surface_areas_m2.items()
@@ -2128,6 +2146,7 @@ def _eval_op8_baf_and_gfa_bonus(
         elif total_gfa <= 1e-6:
             missing.append("buildings")
         else:
+            evaluated_subchecks += 1
             exempt_pct_obs = round(float(exempt_gfa_m2) / total_gfa * 100.0, 2)
             if exempt_pct_obs > float(max_exempt_pct) + 1e-6:
                 violations.append({
@@ -2144,6 +2163,7 @@ def _eval_op8_baf_and_gfa_bonus(
         elif site_area is None or site_area <= 1e-6:
             missing.append("parcel_boundary")
         else:
+            evaluated_subchecks += 1
             pops_val = float(pops_area_m2)
             allow_pops = locked_cond.get("allow_pops_bonus")
             if allow_pops is False:
@@ -2168,10 +2188,16 @@ def _eval_op8_baf_and_gfa_bonus(
                         "allow_pops_bonus_locked": allow_pops,
                     })
 
+    if evaluated_subchecks == 0 and not missing:
+        if max_exempt_pct is not None and exempt_gfa_m2 is None:
+            missing.append("exempt_gfa_m2")
+        if max_pops_pct is not None and pops_area_m2 is None:
+            missing.append("pops_area_m2")
+
     if violations:
         status = "blocked"
         reason_code = "BAF_OR_GFA_EXEMPTION_VIOLATION"
-    elif missing:
+    elif missing or evaluated_subchecks == 0:
         status = "insufficient_data"
         reason_code = "MISSING_BAF_OR_GFA_INPUTS"
     else:

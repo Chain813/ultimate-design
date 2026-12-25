@@ -15,12 +15,14 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from shapely.geometry import LineString, Point, box
+from shapely.geometry import GeometryCollection, LineString, MultiPolygon, Point, Polygon, box
 
+from desktop.backend.harness_planning.conditions_ledger import PlanningConditionsLedgerStore
 from desktop.backend.harness_planning.local_regulations import (
     EXPECTED_GLOBAL_PACK_IDS,
     OPERATOR_IDS,
     LocalRegulationProfileStore,
+    _iter_polygons,
     evaluate_global_regulations,
     list_global_regulation_packs,
     load_global_regulation_pack,
@@ -57,6 +59,14 @@ def _line_wgs84(anchor: tuple[float, float], coords: list[tuple[float, float]]) 
     origin = plane.project(Point(lon0, lat0))
     line = LineString([(origin.x + x, origin.y + y) for x, y in coords])
     return plane.output(line)
+
+
+def _poly_wgs84(anchor: tuple[float, float], coords: list[tuple[float, float]]) -> dict:
+    lon0, lat0 = anchor
+    plane = spatial._plane("EPSG:4326", Point(lon0, lat0))
+    origin = plane.project(Point(lon0, lat0))
+    poly = Polygon([(origin.x + x, origin.y + y) for x, y in coords])
+    return plane.output(poly)
 
 
 def _op_by_id(res: dict, op_id: str) -> dict:
@@ -904,3 +914,156 @@ def test_uk_25deg_slant_all_6_baf_weights_and_empty_inputs_insufficient():
     assert empty_all["overall_status"] == "insufficient_data"
     assert empty_all["status"] == "insufficient_data"
     assert empty_all["summary"]["total_operators"] == 9
+
+
+# ── 11. Spec-Compliance Regression Tests (5 Verified Geometry & Ledger Fixes) ──
+
+
+def test_regression_op6_nyc_perimeter_podium_side_party_wall_flush_tower_passes():
+    """Bug 1: Tower stepped back 6.0m from street edge but flush on perpendicular side party walls must pass OP6."""
+    nyc_parcel = _rect_wgs84(NEW_YORK, 0, 0, 100, 100)
+    nyc_road = _line_wgs84(NEW_YORK, [(-10, -2), (110, -2)])
+    res = evaluate_global_regulations(
+        pack_id="us_sky_exposure_fbc",
+        parcel_boundary=nyc_parcel,
+        buildings=[{
+            "id": "ny_party_wall",
+            "geometry": _rect_wgs84(NEW_YORK, 20, 4, 80, 54),
+            "podium_height_m": 15.0,
+            "tower_geometry": _rect_wgs84(NEW_YORK, 20, 10, 80, 50),  # 6.0m from south street, 0m from side walls
+            "height_m": 60.0,
+        }],
+        roads=[nyc_road],
+        front_road_width_m=24.0,
+    )
+    op6 = _op_by_id(res, "OP6_TOWER_COVERAGE_AND_ROAD_FAR")
+    assert op6["status"] == "ok"
+    assert op6["metrics"]["min_tower_stepback_observed_m"] == pytest.approx(6.0, abs=0.1)
+
+
+def test_regression_op4_permeability_uses_merged_intervals_not_unmerged_solid():
+    """Bug 2: Five 16m blocks with 5m gaps (< 6.0m merge_gap) across 100m parcel yield 0.0% permeability -> blocked."""
+    gz_parcel = _rect_wgs84(GUANGZHOU, 0, 0, 100, 80)
+    gz_road = _line_wgs84(GUANGZHOU, [(-5, -2), (105, -2)])
+    blocks = [
+        {"id": f"b{i + 1}", "geometry": _rect_wgs84(GUANGZHOU, x0, 20, x0 + 16, 40), "height_m": 30.0}
+        for i, x0 in enumerate((0, 21, 42, 63, 84))
+    ]
+    res = evaluate_global_regulations(
+        pack_id="cn_south_subtropical",
+        parcel_boundary=gz_parcel,
+        buildings=blocks,
+        roads=[gz_road],
+    )
+    op4 = _op_by_id(res, "OP4_FACADE_WIDTH_AND_PERMEABILITY")
+    assert op4["status"] == "blocked"
+    assert op4["metrics"]["permeability_pct"] == pytest.approx(0.0, abs=0.01)
+    assert any(v["check_kind"] == "facade_permeability" for v in op4["violations"])
+
+
+def test_regression_op8_overridden_none_baf_with_no_inputs_is_insufficient_data():
+    """Bug 3: When min_baf_score is overridden to None on a pack with exempt/POPS caps and no inputs supplied -> insufficient_data."""
+    jp_parcel = _rect_wgs84(TOKYO, 0, 0, 60, 60)
+    res = evaluate_global_regulations(
+        pack_id="jp_bsa_slant_shadow",
+        parcel_boundary=jp_parcel,
+        buildings=[{"id": "j1", "geometry": _rect_wgs84(TOKYO, 15, 15, 45, 45), "height_m": 24.0}],
+        custom_overrides={"min_baf_score": None},
+    )
+    op8 = _op_by_id(res, "OP8_BIOTOPE_GNPR_AND_GFA_EXEMPTION_BONUS")
+    assert op8["status"] == "insufficient_data"
+    assert set(op8["missing_inputs"]) >= {"exempt_gfa_m2", "pops_area_m2"}
+
+
+def test_regression_op5_u_shaped_courtyard_measures_wings_only_not_courtyard_gap():
+    """Bug 4: U-shaped Berlin courtyard with wings [10,30] and [60,80] along 100m street measures 40% (blocked < 65%)."""
+    ber_parcel = _rect_wgs84(BERLIN, 0, 0, 100, 80)
+    ber_road = _line_wgs84(BERLIN, [(-5, -2), (105, -2)])
+    u_court = _poly_wgs84(
+        BERLIN,
+        [(10, 2), (30, 2), (30, 15), (60, 15), (60, 2), (80, 2), (80, 30), (10, 30), (10, 2)],
+    )
+    res = evaluate_global_regulations(
+        pack_id="eu_continental_baunvo",
+        parcel_boundary=ber_parcel,
+        buildings=[{"id": "u1", "geometry": u_court, "height_m": 20.0}],
+        roads=[ber_road],
+    )
+    op5 = _op_by_id(res, "OP5_BUILD_TO_ZONE_FRONTAGE")
+    assert op5["status"] == "blocked"
+    assert op5["metrics"]["frontage_ratio_pct"] == pytest.approx(40.0, abs=0.5)
+
+    # Also verify _iter_polygons recursively extracts polygons from mixed GeometryCollection
+    gc = GeometryCollection([
+        box(0, 0, 2, 2),
+        LineString([(4, 0), (8, 0)]),
+        MultiPolygon([box(10, 0, 12, 2), box(14, 0, 16, 2)]),
+    ])
+    polys = _iter_polygons(gc)
+    assert len(polys) == 3
+    assert sum(p.area for p in polys) == pytest.approx(12.0)
+
+
+def test_regression_op3_articulated_podium_tower_abstand_op1_nonpos_road_and_real_db_lock(tmp_path: Path):
+    """Bug 5: Articulated podium+tower Abstandsflächen, OP1 non-positive road width, and real PlanningConditionsLedgerStore lock."""
+    # (a) Berlin articulated podium (12m at 5m >= 0.4*12=4.8m) + tower (50m at 25m >= 0.4*50=20m) -> OP3 ok!
+    ber_parcel = _rect_wgs84(BERLIN, 0, 0, 100, 100)
+    ber_road = _line_wgs84(BERLIN, [(-5, -2), (105, -2)])
+    ber_res = evaluate_global_regulations(
+        pack_id="eu_continental_baunvo",
+        parcel_boundary=ber_parcel,
+        buildings=[{
+            "id": "ber_art",
+            "geometry": _rect_wgs84(BERLIN, 5, 5, 95, 95),
+            "podium_height_m": 12.0,
+            "tower_geometry": _rect_wgs84(BERLIN, 25, 25, 75, 75),
+            "height_m": 50.0,
+        }],
+        roads=[ber_road],
+    )
+    assert _op_by_id(ber_res, "OP3_PROPORTIONAL_SEPARATION_ABSTAND")["status"] == "ok"
+
+    # (b) OP1 with k_w > 0 and non-positive front_road_width_m=0.0 -> strictly insufficient_data
+    op1_zero = evaluate_global_regulations(
+        pack_id="cn_east_yangtze",
+        parcel_boundary=_rect_wgs84(SHANGHAI, 0, 0, 100, 100),
+        buildings=[{"id": "s1", "geometry": _rect_wgs84(SHANGHAI, 20, 20, 80, 80), "height_m": 24.0}],
+        roads=[_line_wgs84(SHANGHAI, [(-5, -2), (105, -2)])],
+        front_road_width_m=0.0,
+        custom_overrides={"setback_road_k_w": 0.25},
+    )
+    op1_z = _op_by_id(op1_zero, "OP1_PIECEWISE_SETBACK")
+    assert op1_z["status"] == "insufficient_data"
+    assert "front_road_width_m" in op1_z["missing_inputs"]
+
+    # (c) Real PlanningConditionsLedgerStore DB lock enforces min_setback_m=15.0 & max_far=2.5 via folder+project_id
+    pid = "l6a_real_lock_site"
+    folder = tmp_path / pid
+    folder.mkdir(parents=True)
+    ledger = PlanningConditionsLedgerStore(folder, pid)
+    locked = ledger.lock_conditions(
+        conditions={"min_setback_m": 15.0, "max_far": 2.5},
+        provenance=[],
+        note="规划师人工锁定测试",
+    )
+    assert locked["status"] == "locked"
+
+    # Even if caller passes weaker dict or None, DB-locked conditions win and block 10m setback & 3.6 FAR!
+    jp_parcel = _rect_wgs84(TOKYO, 0, 0, 50, 50)  # 2500 m2
+    jp_road = _line_wgs84(TOKYO, [(-5, -2), (55, -2)])
+    db_res = evaluate_global_regulations(
+        pack_id="jp_bsa_slant_shadow",
+        parcel_boundary=jp_parcel,
+        buildings=[{"id": "j1", "geometry": _rect_wgs84(TOKYO, 10, 10, 40, 40), "height_m": 30.0, "floors": 10}],
+        roads=[jp_road],
+        front_road_width_m=8.0,  # road-FAR cap 4.8, but DB-locked max_far=2.5 clamps it!
+        locked_conditions={"min_setback_m": 3.0, "max_far": 6.0},  # attempted caller relaxation!
+        folder=folder,
+        project_id=pid,
+    )
+    assert db_res["locked_conditions_meta"]["locked_active"] is True
+    assert db_res["locked_conditions_meta"]["locked_revision"] == locked["revision"]
+    assert db_res["locked_conditions_meta"]["conditions_digest"] == locked["conditions_digest"]
+    assert _op_by_id(db_res, "OP1_PIECEWISE_SETBACK")["status"] == "blocked"
+    assert _op_by_id(db_res, "OP6_TOWER_COVERAGE_AND_ROAD_FAR")["status"] == "blocked"
+    assert {"min_setback_m", "max_far"} <= set(db_res["locked_conditions_meta"]["clamped_fields"])
