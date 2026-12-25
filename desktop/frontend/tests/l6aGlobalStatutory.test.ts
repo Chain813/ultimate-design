@@ -9,6 +9,7 @@ import {
   GLOBAL_SOLAR_DAY_OPTIONS,
   normalizePlanningSubTab,
   PLANNING_SOLVER_TABS,
+  summarizeGlobalRegulations,
 } from "../src/features/harness/l4Logic.ts";
 import { color } from "../src/features/harness/overlay.ts";
 import type {
@@ -106,6 +107,80 @@ test("formatOffsiteSunlightDelta formats before/after hours honestly without sub
   assert.equal(r3.summary, "数据不足 → 数据不足");
   assert.equal(r3.isBlocked, false);
   assert.ok(!r3.summary.includes("0.00h"));
+
+  // Exact backend uppercase violation_type codes
+  assert.equal(
+    formatOffsiteSunlightDelta({ ...blockedUnverified, violation_type: "NEWLY_SUBSTANDARD" }).violationLabel,
+    "新增跌破法定日照标准",
+  );
+  assert.equal(
+    formatOffsiteSunlightDelta({ ...blockedUnverified, violation_type: "WORSENED_EXISTING_SUBSTANDARD" }).violationLabel,
+    "恶化既有不达标建筑日照",
+  );
+  assert.equal(
+    formatOffsiteSunlightDelta({
+      ...blockedUnverified,
+      status: "insufficient_data",
+      violation_type: "UNVERIFIED_IMPACTED_CONTEXT",
+    }).violationLabel,
+    "受新增阴影影响但现状用途未核实",
+  );
+});
+
+test("summarizeGlobalRegulations resolves backend *_count keys, short keys, and operator_results fallback", () => {
+  // Real backend shape from evaluate_global_regulations()
+  const backendLong: GlobalRegulationEvaluateResponse = {
+    status: "blocked",
+    reason_code: "SLANT_PLANE_BREACH",
+    pack_id: "jp_bsa",
+    summary: {
+      total_operators: 9,
+      ok_count: 6,
+      blocked_count: 2,
+      insufficient_data_count: 1,
+    },
+    operator_results: [],
+  };
+  assert.deepEqual(summarizeGlobalRegulations(backendLong), {
+    total: 9,
+    ok: 6,
+    blocked: 2,
+    insufficient_data: 1,
+  });
+
+  // Short router alias shape
+  const shortAlias: GlobalRegulationEvaluateResponse = {
+    status: "ok",
+    reason_code: "OK",
+    pack_id: "cn_gb50180",
+    summary: { total: 9, ok: 8, blocked: 0, insufficient_data: 1 },
+    operator_results: [],
+  };
+  assert.deepEqual(summarizeGlobalRegulations(shortAlias), {
+    total: 9,
+    ok: 8,
+    blocked: 0,
+    insufficient_data: 1,
+  });
+
+  // Missing summary falls back to counting operator_results statuses (never silent 0)
+  const fallbackOnly: GlobalRegulationEvaluateResponse = {
+    status: "blocked",
+    reason_code: "MIXED",
+    pack_id: "de_bauo",
+    operator_results: [
+      { operator_id: "OP1", title: "退界", status: "ok" },
+      { operator_id: "OP2", title: "斜线", status: "blocked" },
+      { operator_id: "OP3", title: "间距", status: "blocked" },
+      { operator_id: "OP4", title: "绿地率", status: "insufficient_data" },
+    ],
+  };
+  assert.deepEqual(summarizeGlobalRegulations(fallbackOnly), {
+    total: 4,
+    ok: 1,
+    blocked: 2,
+    insufficient_data: 1,
+  });
 });
 
 test("formatConditionsLockBadge distinguishes locked, draft-only, and unlocked states", () => {
@@ -242,12 +317,16 @@ test("overlay color() maps L6-A fire rescue pad and statutory breach layers accu
   assert.deepEqual(color(mk({ layer: "fire_rescue_pad", status: "blocked" }), "", true), [215, 0, 21, 95]);
   assert.deepEqual(color(mk({ layer: "fire_rescue_pad", status: "blocked" }), "", false), [215, 0, 21, 245]);
 
-  // Statutory breach layers -> crimson
+  // Statutory breach layers (including real OP1/OP3/OP9 backend layer names) -> crimson
   for (const layer of [
     "slant_plane_breach",
     "shadow_isochrone",
     "setback_deficit",
     "offsite_sunlight_blocked",
+    "setback_violation",
+    "separation_violation",
+    "abstand_violation",
+    "slope_setback_violation",
   ]) {
     assert.deepEqual(color(mk({ layer }), "", true), [215, 0, 21, 95], `expected crimson fill for ${layer}`);
     assert.deepEqual(color(mk({ layer }), "", false), [215, 0, 21, 245], `expected crimson stroke for ${layer}`);

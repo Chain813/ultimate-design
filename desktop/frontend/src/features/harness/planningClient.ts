@@ -138,7 +138,7 @@ export interface SunlightFireResponse {
   hemisphere?: string | null;
   old_city_relaxation_applied?: boolean;
   offsite_sunlight?: {
-    status: PlanningSolverStatus;
+    status: PlanningSolverStatus | "not_applicable";
     checked_count: number;
     impacted_count: number;
     blocked_count: number;
@@ -505,17 +505,47 @@ export interface GlobalOperatorResult {
   metrics?: Record<string, unknown>;
 }
 
+export interface GlobalRegulationEvaluateRequest {
+  project_id: string;
+  pack_id?: string | null;
+  source?: string | null;
+  study_id?: string | null;
+  scene_id?: string | null;
+  selected_variant?: string | null;
+  parcel_boundary?: Record<string, unknown> | null;
+  buildings?: SunlightBuildingInput[];
+  roads?: Array<Record<string, unknown>>;
+  water_geoms?: Array<Record<string, unknown>>;
+  slope_geoms?: Array<Record<string, unknown>>;
+  open_spaces?: Array<Record<string, unknown>>;
+  front_road_width_m?: number | null;
+  surface_areas_m2?: Record<string, number> | null;
+  exempt_gfa_m2?: number | null;
+  pops_area_m2?: number | null;
+  arcade_frontage_ratio_pct?: number | null;
+  slope_height_m?: number | null;
+  custom_overrides?: Record<string, unknown> | null;
+  persist?: boolean;
+}
+
+export interface GlobalRegulationEvaluateSummary {
+  total_operators?: number;
+  ok_count?: number;
+  blocked_count?: number;
+  insufficient_data_count?: number;
+  not_applicable_count?: number;
+  total?: number;
+  ok?: number;
+  blocked?: number;
+  insufficient_data?: number;
+}
+
 export interface GlobalRegulationEvaluateResponse {
   status: PlanningSolverStatus;
   reason_code: string;
   pack_id: string;
   pack_title_zh?: string;
-  summary: {
-    total: number;
-    ok: number;
-    blocked: number;
-    insufficient_data: number;
-  };
+  summary?: GlobalRegulationEvaluateSummary | null;
   operator_results: GlobalOperatorResult[];
   locked_conditions_meta?: LockedConditionsMeta | null;
   overlay_geojson?: GeoJsonFeatureCollection | null;
@@ -635,7 +665,7 @@ export function saveGlobalRegulationProfile(
 }
 
 export function evaluateGlobalRegulations(
-  payload: Record<string, unknown>,
+  payload: GlobalRegulationEvaluateRequest,
   signal?: AbortSignal,
 ): Promise<GlobalRegulationEvaluateResponse> {
   return apiPost<GlobalRegulationEvaluateResponse>(`${planningBase}/regulations/evaluate`, payload, { signal });

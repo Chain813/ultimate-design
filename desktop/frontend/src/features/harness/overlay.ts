@@ -82,7 +82,15 @@ export function color(feature: Feature, selected: string, fill=false):Color {
     p.layer === "setback_deficit" ||
     p.kind === "setback_deficit" ||
     p.layer === "offsite_sunlight_blocked" ||
-    p.kind === "offsite_sunlight_blocked"
+    p.kind === "offsite_sunlight_blocked" ||
+    p.layer === "setback_violation" ||
+    p.kind === "setback_violation" ||
+    p.layer === "separation_violation" ||
+    p.kind === "separation_violation" ||
+    p.layer === "abstand_violation" ||
+    p.kind === "abstand_violation" ||
+    p.layer === "slope_setback_violation" ||
+    p.kind === "slope_setback_violation"
   ) {
     return [215, 0, 21, fill ? 95 : 245];
   }

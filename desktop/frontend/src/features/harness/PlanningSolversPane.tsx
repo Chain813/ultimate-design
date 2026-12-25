@@ -61,6 +61,7 @@ import {
   RURAL_FACILITY_CHECKLIST_ITEMS,
   solverStatusLabel,
   solverStatusTone,
+  summarizeGlobalRegulations,
   VILLAGE_CATEGORY_LABELS,
   VILLAGE_CATEGORY_RULES,
   type PlanningSolverTab,
@@ -314,6 +315,7 @@ export function PlanningSolversPane({
           fetchPlanningConditionsState(project.project, signal),
         ]);
         if (signal?.aborted) return;
+        const loadErrors: string[] = [];
         if (packsRes.status === "fulfilled" && packsRes.value) {
           const data = packsRes.value;
           setPacksState(data);
@@ -322,12 +324,25 @@ export function PlanningSolversPane({
               data.active_pack_id || data.recommended_pack_id || data.packs?.[0]?.pack_id || "",
             );
           }
+        } else if (packsRes.status === "rejected") {
+          const reason = packsRes.reason;
+          if (!(reason instanceof Error && reason.name === "AbortError")) {
+            loadErrors.push(reason instanceof Error ? reason.message : "加载全球法规规则包失败");
+          }
         }
         if (condRes.status === "fulfilled" && condRes.value) {
           setConditionsState(condRes.value);
           if (syncForm) {
             syncConditionFormFromRecord(condRes.value.locked ?? condRes.value.latest_draft);
           }
+        } else if (condRes.status === "rejected") {
+          const reason = condRes.reason;
+          if (!(reason instanceof Error && reason.name === "AbortError")) {
+            loadErrors.push(reason instanceof Error ? reason.message : "加载规划条件台账失败");
+          }
+        }
+        if (loadErrors.length > 0) {
+          setError(loadErrors.join("；"));
         }
       } finally {
         if (!signal?.aborted) {
@@ -645,20 +660,19 @@ export function PlanningSolversPane({
         project_id: project.project,
         ...(selectedPackId ? { pack_id: selectedPackId } : {}),
         ...(workspaceBuildings.length > 0 ? { buildings: workspaceBuildings } : {}),
-        ...(planningParcels.length > 0 ? { parcels: planningParcels } : {}),
         ...(workspace.latestMassing?.parcel_geometry
           ? { parcel_boundary: workspace.latestMassing.parcel_geometry }
           : planningParcels[0]?.geometry
           ? { parcel_boundary: planningParcels[0].geometry }
           : {}),
         ...(roadW != null ? { front_road_width_m: roadW } : {}),
-        include_workspace_context: true,
         persist: true,
       });
       setGlobalEvalResult(res);
       setPickedRef("");
+      const counts = summarizeGlobalRegulations(res);
       setNotice(
-        `全球法规校核完成（通过 ${res.summary?.ok ?? 0} · 阻断 ${res.summary?.blocked ?? 0} · 数据不足 ${res.summary?.insufficient_data ?? 0}）。`,
+        `全球法规校核完成（通过 ${counts.ok} · 阻断 ${counts.blocked} · 数据不足 ${counts.insufficient_data}）。`,
       );
     } catch (e) {
       setError(e instanceof Error ? e.message : "全球法规 9 大几何算子校核失败");
@@ -772,6 +786,10 @@ export function PlanningSolversPane({
   const lockBadge = useMemo(
     () => formatConditionsLockBadge(conditionsState?.locked, conditionsState?.latest_draft),
     [conditionsState],
+  );
+  const globalSummary = useMemo(
+    () => summarizeGlobalRegulations(globalEvalResult),
+    [globalEvalResult],
   );
 
   const addHomesteadRow = () => {
@@ -887,8 +905,6 @@ export function PlanningSolversPane({
                       ? "默认 2.0"
                       : standardDay === "dongzhi"
                       ? "默认 1.0"
-                      : standardDay === "equinox"
-                      ? "按规则包（如 1.5）"
                       : "按规则包（如 2.0）"
                   }
                   className={input}
@@ -1026,7 +1042,13 @@ export function PlanningSolversPane({
                 <div className={card} data-testid="offsite-sunlight-card">
                   <div className="flex items-center justify-between gap-2">
                     <b className="text-xs">场外客体建筑日照不恶化前后对比</b>
-                    <StatusPill status={sunFireResult.offsite_sunlight.status} />
+                    {sunFireResult.offsite_sunlight.status === "not_applicable" ? (
+                      <span className="inline-flex shrink-0 items-center rounded-full bg-[var(--surface-secondary,#efeff4)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--label-secondary,#6e6e73)]">
+                        无适用客体
+                      </span>
+                    ) : (
+                      <StatusPill status={sunFireResult.offsite_sunlight.status} />
+                    )}
                   </div>
                   <p className={hint + " tabular-nums"}>
                     核查客体 {sunFireResult.offsite_sunlight.checked_count} 栋 · 受影响 {sunFireResult.offsite_sunlight.impacted_count} 栋 · 阻断 {sunFireResult.offsite_sunlight.blocked_count} 栋
@@ -1035,12 +1057,15 @@ export function PlanningSolversPane({
                     <ul className="space-y-1.5">
                       {sunFireResult.offsite_sunlight.buildings.map((ob) => {
                         const delta = formatOffsiteSunlightDelta(ob);
+                        const isInsuff = ob.status === "insufficient_data";
                         return (
                           <li
                             key={ob.building_id}
                             className={`space-y-1.5 rounded-[8px] border px-2 py-1.5 ${
                               delta.isBlocked
                                 ? "border-[var(--status-err,#d70015)]/25 bg-[var(--status-err-tint,rgba(215,0,21,0.06))]"
+                                : isInsuff
+                                ? "border-[var(--status-warn,#b25000)]/25 bg-[var(--status-warn-tint,rgba(178,80,0,0.08))]"
                                 : "border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)]"
                             }`}
                           >
@@ -1064,8 +1089,15 @@ export function PlanningSolversPane({
                               </span>
                             </div>
                             {delta.violationLabel && (
-                              <p className="text-[10.5px] font-medium text-[var(--status-err,#d70015)]">
-                                违规原因：{delta.violationLabel}
+                              <p
+                                className={`text-[10.5px] font-medium ${
+                                  isInsuff
+                                    ? "text-[var(--status-warn,#b25000)]"
+                                    : "text-[var(--status-err,#d70015)]"
+                                }`}
+                              >
+                                {isInsuff ? "待核原因：" : "违规原因："}
+                                {delta.violationLabel}
                               </p>
                             )}
                             <label className="flex items-center gap-1.5">
@@ -1862,19 +1894,19 @@ export function PlanningSolversPane({
                 <dl className="grid grid-cols-4 gap-1.5 tabular-nums">
                   <div className={statTile}>
                     <dt className={hint}>总计</dt>
-                    <dd className="font-semibold">{globalEvalResult.summary?.total ?? globalEvalResult.operator_results.length}</dd>
+                    <dd className="font-semibold">{globalSummary.total}</dd>
                   </div>
                   <div className={statTile}>
                     <dt className={hint}>通过</dt>
-                    <dd className="font-semibold text-[var(--status-ok,#248a3d)]">{globalEvalResult.summary?.ok ?? 0}</dd>
+                    <dd className="font-semibold text-[var(--status-ok,#248a3d)]">{globalSummary.ok}</dd>
                   </div>
                   <div className={statTile}>
                     <dt className={hint}>阻断</dt>
-                    <dd className="font-semibold text-[var(--status-err,#d70015)]">{globalEvalResult.summary?.blocked ?? 0}</dd>
+                    <dd className="font-semibold text-[var(--status-err,#d70015)]">{globalSummary.blocked}</dd>
                   </div>
                   <div className={statTile}>
                     <dt className={hint}>数据不足</dt>
-                    <dd className="font-semibold text-[var(--status-warn,#b25000)]">{globalEvalResult.summary?.insufficient_data ?? 0}</dd>
+                    <dd className="font-semibold text-[var(--status-warn,#b25000)]">{globalSummary.insufficient_data}</dd>
                   </div>
                 </dl>
                 {globalEvalResult.locked_conditions_meta?.locked_active && (
@@ -1970,7 +2002,7 @@ export function PlanningSolversPane({
             {conditionsState?.locked && (
               <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums text-[var(--status-ok,#248a3d)]">
                 <span className="font-semibold">生效版本 v{conditionsState.locked.revision}</span>
-                <span>摘要 {conditionsState.locked.conditions_digest.slice(0, 12)}</span>
+                <span>摘要 {conditionsState.locked.conditions_digest?.slice(0, 12) || "—"}</span>
                 <span>锁定人 {conditionsState.locked.locked_by || "human_ui"}</span>
               </p>
             )}

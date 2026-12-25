@@ -101,6 +101,9 @@ export const BUILDING_SENSITIVITY_LABELS: Record<BuildingSensitivity, string> = 
 };
 
 const OFFSITE_VIOLATION_LABELS: Record<string, string> = {
+  NEWLY_SUBSTANDARD: "新增跌破法定日照标准",
+  WORSENED_EXISTING_SUBSTANDARD: "恶化既有不达标建筑日照",
+  UNVERIFIED_IMPACTED_CONTEXT: "受新增阴影影响但现状用途未核实",
   drops_below_standard: "跌破法定日照标准",
   below_standard: "跌破法定日照标准",
   aggravates_existing_deficit: "加剧既有日照不足（违背不恶化底线）",
@@ -140,6 +143,27 @@ export function formatConditionsLockBadge(
     return { tone: "warn", label: "待人工审定草案" };
   }
   return { tone: "neutral", label: "未锁定" };
+}
+
+export function summarizeGlobalRegulations(
+  res: GlobalRegulationEvaluateResponse | null | undefined,
+): { total: number; ok: number; blocked: number; insufficient_data: number } {
+  const ops = Array.isArray(res?.operator_results) ? res.operator_results : [];
+  const s = res?.summary;
+  const pick = (primaryVal: number | undefined, aliasVal: number | undefined, fallback: number): number => {
+    if (typeof primaryVal === "number" && Number.isFinite(primaryVal)) return primaryVal;
+    if (typeof aliasVal === "number" && Number.isFinite(aliasVal)) return aliasVal;
+    return fallback;
+  };
+  const okFallback = ops.filter((op) => op.status === "ok").length;
+  const blockedFallback = ops.filter((op) => op.status === "blocked").length;
+  const insuffFallback = ops.filter((op) => op.status === "insufficient_data").length;
+  return {
+    total: pick(s?.total_operators, s?.total, ops.length),
+    ok: pick(s?.ok_count, s?.ok, okFallback),
+    blocked: pick(s?.blocked_count, s?.blocked, blockedFallback),
+    insufficient_data: pick(s?.insufficient_data_count, s?.insufficient_data, insuffFallback),
+  };
 }
 
 export function formatL4Metric(
