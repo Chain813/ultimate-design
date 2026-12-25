@@ -1,29 +1,33 @@
-"""GB 50180-2018 Residential Sunlight/Daylight & GB 50016-2014(2018) Fire Separation Solver.
+"""Global Multi-Day Sunlight/Daylight, Off-Site Non-Worsening & GB 50016 Fire Safety Solver.
 
-Solar Geometry (GB 50180-2018):
+Solar Geometry & Daylight Compliance (GB 50180-2018 & International Benchmarks):
 - Exact spherical trigonometry for solar altitude `alpha` and clockwise-from-North azimuth `gamma`
-  given site latitude `phi`, standard-day declination `delta` (`dahan` Jan 20 = -20.1 deg,
-  `dongzhi` Dec 21 = -23.44 deg), and hour angle `omega = 15 * (t - 12)` at 15-min intervals
-  across the statutory effective window (`08:00-16:00` dahan / `09:00-15:00` dongzhi).
-- Casts exact swept directional shadow polygons in projected metric CRS along vector
-  `(-H/tan(alpha) * sin(gamma), -H/tan(alpha) * cos(gamma))` for all steps with `alpha > 5 deg`.
-- Samples south-facing facade points of target residential buildings to compute exact
-  cumulative unobstructed sunshine hours and spacing ratio `L / H`.
+  in `[0, 360)` across 5 global standard days (`dahan` -20.1 deg, `dongzhi` / `winter_solstice_north`
+  -23.44 deg, `winter_solstice_south` +23.44 deg, and `equinox` 0.0 deg).
+- Hemisphere-adaptive equatorward facade sampling (South-facing for `lat >= 0`, North-facing for
+  `lat < 0`), optional low-latitude West-facade afternoon solar exposure (`|lat| <= 28 deg`,
+  `13:00-17:00`), and articulated podium + recessed tower shadow casting in projected metric CRS.
+- Two-pass per-point off-site sunlight non-worsening audit (baseline context-only vs post
+  context+proposed) with building sensitivity tiers (`residential`, `special_sensitive` winter
+  solstice >= 3.0h never relaxed, `commercial_exempt`), `untagged_context_policy`, and
+  `is_old_city_renewal` (`dahan` 1.0h residential relaxation).
 
-Fire Separation & Fire Lane (GB 50016-2014/2018):
-- Pairwise minimum polygon-to-polygon metric clearance:
-  multi-story (<= 24m) to multi-story >= 6.0m;
-  high-rise (> 24m) to multi-story >= 9.0m;
+Fire Separation, Fire Lane & High-Rise Rescue Pads (GB 50016-2014/2018):
+- Podium-tower differential pairwise metric fire separation clearance:
+  multi-story (<= 24m) to multi-story >= 6.0m; high-rise (> 24m) to multi-story >= 9.0m;
   high-rise to high-rise >= 13.0m.
-- Perimeter fire lane clearance (>= 4.0m) and turning pad (12m x 12m, or 15m x 15m if > 24m).
+- Perimeter fire lane clearance (>= 4.0m), turning pad (12m / 15m), and GB 50016 §7.2
+  high-rise fire rescue staging pad (15m/20m x 10m, 5-10m standoff, podium protrusion <= 4.0m).
 """
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, Sequence
 
+import numpy as np
+import shapely
 from shapely import STRtree, affinity
-from shapely.geometry import LineString, MultiPolygon, Point, Polygon
+from shapely.geometry import LineString, MultiPolygon, Point, Polygon, mapping
 from shapely.geometry.polygon import orient
 from shapely.ops import nearest_points, unary_union
 
@@ -35,7 +39,7 @@ from desktop.backend.harness_planning import (
     extract_geometries,
     safe_geojson_output,
 )
-from desktop.backend.harness_r0.spatial import _GEOM_ERRORS
+from desktop.backend.harness_r0.spatial import _GEOM_ERRORS, _xy
 
 SUNLIGHT_FIRE_REV = "l6a-sunlight-fire.v2"
 
@@ -122,6 +126,8 @@ def solar_position(lat_deg: float, declination_deg: float, solar_time_h: float) 
     u_east = -math.cos(delta) * math.sin(omega)
     u_north = math.cos(phi) * math.sin(delta) - math.sin(phi) * math.cos(delta) * math.cos(omega)
     az_deg = math.degrees(math.atan2(u_east, u_north)) % 360.0
+    if az_deg >= 360.0:
+        az_deg = 0.0
     return math.degrees(alpha_rad), az_deg
 
 
@@ -137,16 +143,36 @@ def shadow_vector(height_m: float, altitude_deg: float, azimuth_deg: float) -> t
     return dx, dy, length_m
 
 
-def _sweep_single_polygon(poly: Polygon, dx: float, dy: float) -> Polygon | MultiPolygon:
+def _is_nearly_convex_polygon(poly: Polygon) -> bool:
+    if poly.interiors:
+        return False
+    hull = poly.convex_hull
+    return hull.area > 0.0 and poly.area >= 0.985 * hull.area
+
+
+def _is_nearly_convex_geom(geom: Polygon | MultiPolygon) -> bool:
+    if isinstance(geom, Polygon):
+        return _is_nearly_convex_polygon(geom)
+    if isinstance(geom, MultiPolygon):
+        return all(_is_nearly_convex_polygon(p) for p in geom.geoms)
+    return False
+
+
+def _sweep_single_polygon(
+    poly: Polygon,
+    dx: float,
+    dy: float,
+    *,
+    is_convex: bool | None = None,
+) -> Polygon | MultiPolygon:
     """Exact swept shadow of a Polygon (convex or concave) translated by `(dx, dy)`."""
     if abs(dx) < 1e-6 and abs(dy) < 1e-6:
         return poly
     translated = affinity.translate(poly, xoff=dx, yoff=dy)
     # Fast exact path for convex footprints without holes: swept volume == convex hull of base + top
-    if not poly.interiors:
-        hull = poly.convex_hull
-        if hull.area > 0.0 and poly.area >= 0.985 * hull.area:
-            return MultiPolygon([poly, translated]).convex_hull
+    convex = _is_nearly_convex_polygon(poly) if is_convex is None else is_convex
+    if convex:
+        return MultiPolygon([poly, translated]).convex_hull
     parts: list[Any] = [poly, translated]
 
     def _add_ring_walls(coords) -> None:
@@ -177,15 +203,22 @@ def _sweep_single_polygon(poly: Polygon, dx: float, dy: float) -> Polygon | Mult
     return merged
 
 
-def cast_shadow_polygon(geom: Polygon | MultiPolygon, height_m: float, altitude_deg: float, azimuth_deg: float):
+def cast_shadow_polygon(
+    geom: Polygon | MultiPolygon,
+    height_m: float,
+    altitude_deg: float,
+    azimuth_deg: float,
+    *,
+    is_convex: bool | None = None,
+):
     """Cast the exact directional shadow polygon of a building footprint in metric CRS."""
     dx, dy, _ = shadow_vector(height_m, altitude_deg, azimuth_deg)
     if abs(dx) < 1e-6 and abs(dy) < 1e-6:
         return geom
     if isinstance(geom, Polygon):
-        return _sweep_single_polygon(geom, dx, dy)
+        return _sweep_single_polygon(geom, dx, dy, is_convex=is_convex)
     if isinstance(geom, MultiPolygon):
-        return unary_union([_sweep_single_polygon(p, dx, dy) for p in geom.geoms])
+        return unary_union([_sweep_single_polygon(p, dx, dy, is_convex=is_convex) for p in geom.geoms])
     return geom
 
 
@@ -288,6 +321,58 @@ def _format_solar_time(hours: float) -> str:
     return f"{total_min // 60:02d}:{total_min % 60:02d}"
 
 
+def _classify_offsite_point_pairs(
+    base_pts: Sequence[float],
+    post_pts: Sequence[float],
+    *,
+    required_hours: float,
+    policy: str = "conservative_residential",
+    use_verified: bool = True,
+) -> tuple[float, float, float, bool, str, str | None]:
+    """Classify per-point baseline vs post sunshine hours for a single off-site building.
+
+    Evaluates every paired facade sample point `(b_p, p_p, delta_p = p_p - b_p)` so an already-shaded
+    corner cannot mask a newly-substandard or worsened wing.
+
+    Returns `(baseline_hours, post_hours, delta_hours, impacted, status, violation_type)`.
+    """
+    pairs = [(float(b_p), float(p_p), float(p_p) - float(b_p)) for b_p, p_p in zip(base_pts, post_pts)]
+    if not pairs:
+        return 0.0, 0.0, 0.0, False, "ok", None
+
+    req = float(required_hours)
+    newly_pts = [t for t in pairs if t[0] >= req - 1e-6 and t[1] < req - 1e-6]
+    worsened_pts = [t for t in pairs if t[0] < req - 1e-6 and t[1] < t[0] - 1e-6]
+    impacted_pts = [t for t in pairs if t[2] < -1e-6]
+    any_impacted = bool(impacted_pts)
+
+    # Governing point priority:
+    # NEWLY_SUBSTANDARD -> WORSENED_EXISTING_SUBSTANDARD -> largest negative delta_p -> building minimum
+    if newly_pts:
+        gov_b, gov_p, gov_d = min(newly_pts, key=lambda t: (t[1], t[2]))
+    elif worsened_pts:
+        gov_b, gov_p, gov_d = min(worsened_pts, key=lambda t: (t[2], t[1]))
+    elif impacted_pts:
+        gov_b, gov_p, gov_d = min(impacted_pts, key=lambda t: (t[2], t[1]))
+    else:
+        gov_b, gov_p, gov_d = min(pairs, key=lambda t: (t[1], t[0]))
+
+    if policy == "require_verified_use" and not use_verified and any_impacted:
+        r_status = "insufficient_data"
+        v_type: str | None = "UNVERIFIED_IMPACTED_CONTEXT"
+    elif newly_pts:
+        r_status = "blocked"
+        v_type = "NEWLY_SUBSTANDARD"
+    elif worsened_pts:
+        r_status = "blocked"
+        v_type = "WORSENED_EXISTING_SUBSTANDARD"
+    else:
+        r_status = "ok"
+        v_type = None
+
+    return round(gov_b, 2), round(gov_p, 2), round(gov_d, 2), any_impacted, r_status, v_type
+
+
 def _parse_building_records(
     raw_buildings: list[dict[str, Any]],
     *,
@@ -306,6 +391,18 @@ def _parse_building_records(
             continue
         geom = geoms[0]
         props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
+
+        def _field(*keys: str, _item: dict[str, Any] = item, _props: dict[str, Any] = props) -> Any:
+            for k in keys:
+                val = _item.get(k)
+                if val is not None:
+                    return val
+            for k in keys:
+                val = _props.get(k)
+                if val is not None:
+                    return val
+            return None
+
         bid = str(
             item.get("building_id")
             or item.get("id")
@@ -314,8 +411,8 @@ def _parse_building_records(
             or f"{default_role}_{idx + 1}"
         ).strip()
         name = str(item.get("name") or props.get("name") or bid).strip()[:120]
-        height_m = _opt_float(item.get("height_m", props.get("height_m")))
-        floors = _opt_float(item.get("floors", props.get("floors", props.get("floor"))))
+        height_m = _opt_float(_field("height_m"))
+        floors = _opt_float(_field("floors", "floor"))
         if height_m is None or height_m <= 0.0:
             if floors is not None and floors > 0.0:
                 height_m = round(floors * 3.0, 2)
@@ -325,8 +422,8 @@ def _parse_building_records(
         if role not in ("proposed", "context"):
             role = default_role
 
-        sens_raw = item.get("sensitivity", props.get("sensitivity"))
-        is_res_raw = item.get("is_residential", props.get("is_residential"))
+        sens_raw = _field("sensitivity")
+        is_res_raw = _field("is_residential")
         sens_norm = str(sens_raw).strip().lower() if sens_raw is not None else ""
         if sens_norm in VALID_SENSITIVITIES:
             sensitivity = sens_norm
@@ -335,11 +432,17 @@ def _parse_building_records(
         else:
             sensitivity = "residential"
         is_residential = sensitivity != "commercial_exempt"
-        use_verified = bool(item.get("use_verified", props.get("use_verified", role == "proposed")))
+        use_verified_raw = _field("use_verified")
+        use_verified = bool(use_verified_raw) if use_verified_raw is not None else (role == "proposed")
 
-        podium_h_raw = _opt_float(item.get("podium_height_m", props.get("podium_height_m")))
-        podium_height_m = round(float(podium_h_raw), 3) if (podium_h_raw is not None and podium_h_raw > 0.0) else None
-        tower_geom_raw = item.get("tower_geometry", props.get("tower_geometry"))
+        height_val = round(float(height_m), 3)
+        podium_h_raw = _opt_float(_field("podium_height_m"))
+        podium_height_m = (
+            round(float(podium_h_raw), 3)
+            if (podium_h_raw is not None and 0.0 < float(podium_h_raw) < height_val)
+            else None
+        )
+        tower_geom_raw = _field("tower_geometry")
         tower_wgs_geom = None
         if tower_geom_raw is not None:
             try:
@@ -356,41 +459,286 @@ def _parse_building_records(
             "sensitivity": sensitivity,
             "is_residential": is_residential,
             "use_verified": use_verified,
-            "height_m": round(float(height_m), 3),
+            "height_m": height_val,
             "podium_height_m": podium_height_m,
-            "floors": int(round(floors)) if floors is not None and floors > 0 else max(1, int(round(height_m / 3.0))),
+            "floors": int(round(floors)) if floors is not None and floors > 0 else max(1, int(round(height_val / 3.0))),
             "wgs_geom": geom,
             "tower_wgs_geom": tower_wgs_geom,
         })
     return parsed
 
 
-def _evaluate_sunshine_window(
+def _batch_safe_geojson_output(plane: Any, geoms: Sequence[Any]) -> list[dict[str, Any] | None]:
+    """Vectorized inverse-CRS projection + GeoJSON mapping matching `safe_geojson_output`."""
+    n = len(geoms)
+    if n == 0:
+        return []
+    out: list[dict[str, Any] | None] = [None] * n
+    valid_idx: list[int] = []
+    valid_geoms: list[Any] = []
+    for idx, g in enumerate(geoms):
+        if g is not None and not g.is_empty:
+            valid_idx.append(idx)
+            valid_geoms.append(g)
+    if not valid_geoms:
+        return out
+    try:
+        if plane.src != plane.dst:
+            inv_fn = _xy(plane.dst, plane.src)
+            geom_arr = np.empty(len(valid_geoms), dtype=object)
+            geom_arr[:] = valid_geoms
+            projected_back = shapely.transform(
+                geom_arr,
+                lambda xy: np.column_stack(inv_fn(xy[:, 0], xy[:, 1])),
+            )
+            for slot, g_out in zip(valid_idx, projected_back):
+                out[slot] = mapping(g_out)
+        else:
+            for slot, g_in in zip(valid_idx, valid_geoms):
+                out[slot] = mapping(g_in)
+        return out
+    except _GEOM_ERRORS:
+        for slot, g_in in zip(valid_idx, valid_geoms):
+            out[slot] = safe_geojson_output(plane, g_in)
+        return out
+
+
+def _prepare_vectorized_caster_pack(
+    caster_entries: list[tuple[int, bool, list[tuple[Any, float, bool, tuple[float, float, float, float]]]]],
     *,
-    caster_entries: list[tuple[int, list[tuple[Any, float]]]],
+    sill_h: float,
+) -> dict[str, Any]:
+    """Pre-pack building caster parts and convex exterior coordinates for C-vectorized shadow sweeping."""
+    owners_list: list[int] = []
+    is_ctx_list: list[bool] = []
+    eff_h_list: list[float] = []
+    bminx_list: list[float] = []
+    bminy_list: list[float] = []
+    bmaxx_list: list[float] = []
+    bmaxy_list: list[float] = []
+    geoms_list: list[Any] = []
+    is_cvx_flag_list: list[bool] = []
+    is_cvx_poly_list: list[bool] = []
+    entry_slices: list[tuple[int, int]] = []
+
+    cursor = 0
+    for owner_idx, is_ctx, parts in caster_entries:
+        start_p = cursor
+        for part_geom, part_h, is_cvx, (bminx, bminy, bmaxx, bmaxy) in parts:
+            owners_list.append(owner_idx)
+            is_ctx_list.append(is_ctx)
+            eff_h_list.append(max(0.0, float(part_h) - sill_h))
+            bminx_list.append(float(bminx))
+            bminy_list.append(float(bminy))
+            bmaxx_list.append(float(bmaxx))
+            bmaxy_list.append(float(bmaxy))
+            geoms_list.append(part_geom)
+            cvx_bool = bool(is_cvx)
+            is_cvx_flag_list.append(cvx_bool)
+            is_cvx_poly_list.append(cvx_bool and isinstance(part_geom, Polygon) and not part_geom.is_empty)
+            cursor += 1
+        entry_slices.append((start_p, cursor))
+
+    n_parts = cursor
+    geoms_arr = np.empty(n_parts, dtype=object)
+    if n_parts > 0:
+        geoms_arr[:] = geoms_list
+    is_cvx_poly_arr = np.asarray(is_cvx_poly_list, dtype=bool)
+    cvx_p_indices = np.flatnonzero(is_cvx_poly_arr)
+    n_cvx_polys = len(cvx_p_indices)
+
+    if n_cvx_polys > 0:
+        cvx_geoms_sub = geoms_arr[cvx_p_indices]
+        cvx_coords, cvx_local_idx = shapely.get_coordinates(cvx_geoms_sub, return_index=True)
+        cvx_part_id = cvx_p_indices[cvx_local_idx]
+        m_all = len(cvx_coords)
+        cvx_xy2_buf = np.empty((2 * m_all, 2), dtype=np.float64)
+        cvx_xy2_buf[0::2] = cvx_coords
+        cvx_idx2_all = np.repeat(cvx_local_idx, 2)
+    else:
+        cvx_coords = np.empty((0, 2), dtype=np.float64)
+        cvx_local_idx = np.empty(0, dtype=np.intp)
+        cvx_part_id = np.empty(0, dtype=np.intp)
+        cvx_xy2_buf = np.empty((0, 2), dtype=np.float64)
+        cvx_idx2_all = np.empty(0, dtype=np.intp)
+
+    return {
+        "n_parts": n_parts,
+        "entry_slices": entry_slices,
+        "owners": np.asarray(owners_list, dtype=np.intp),
+        "is_ctx": np.asarray(is_ctx_list, dtype=bool),
+        "eff_h": np.asarray(eff_h_list, dtype=np.float64),
+        "bminx": np.asarray(bminx_list, dtype=np.float64),
+        "bminy": np.asarray(bminy_list, dtype=np.float64),
+        "bmaxx": np.asarray(bmaxx_list, dtype=np.float64),
+        "bmaxy": np.asarray(bmaxy_list, dtype=np.float64),
+        "geoms": geoms_arr,
+        "is_cvx_flag": np.asarray(is_cvx_flag_list, dtype=bool),
+        "is_cvx_poly": is_cvx_poly_arr,
+        "n_cvx_polys": n_cvx_polys,
+        "cvx_p_indices": cvx_p_indices,
+        "cvx_coords": cvx_coords,
+        "cvx_local_idx": cvx_local_idx,
+        "cvx_part_id": cvx_part_id,
+        "cvx_xy2_buf": cvx_xy2_buf,
+        "cvx_idx2_all": cvx_idx2_all,
+    }
+
+
+def _batch_sweep_part_shadows(
+    pack: dict[str, Any],
+    kept_p: np.ndarray,
+    *,
+    ux: float,
+    uy: float,
+) -> np.ndarray:
+    """Compute swept directional shadow geometries for `kept_p` parts in a single C-vectorized batch."""
+    k_len = len(kept_p)
+    if k_len == 0:
+        return np.empty(0, dtype=object)
+
+    dx_k = pack["eff_h"][kept_p] * ux
+    dy_k = pack["eff_h"][kept_p] * uy
+    step_shadows = np.empty(k_len, dtype=object)
+
+    zero_mask = (np.abs(dx_k) < 1e-6) & (np.abs(dy_k) < 1e-6)
+    if np.any(zero_mask):
+        step_shadows[zero_mask] = pack["geoms"][kept_p[zero_mask]]
+
+    non_zero = ~zero_mask
+    if not np.any(non_zero):
+        return step_shadows
+
+    cvx_slot_mask = non_zero & pack["is_cvx_poly"][kept_p]
+    if np.any(cvx_slot_mask):
+        active_p = kept_p[cvx_slot_mask]
+        dx_act = dx_k[cvx_slot_mask]
+        dy_act = dy_k[cvx_slot_mask]
+        n_act = len(active_p)
+        if n_act == pack["n_cvx_polys"] and np.array_equal(active_p, pack["cvx_p_indices"]):
+            xy2 = pack["cvx_xy2_buf"]
+            base_xy = pack["cvx_coords"]
+            loc_idx = pack["cvx_local_idx"]
+            xy2[1::2, 0] = base_xy[:, 0] + dx_act[loc_idx]
+            xy2[1::2, 1] = base_xy[:, 1] + dy_act[loc_idx]
+            step_shadows[cvx_slot_mask] = shapely.convex_hull(
+                shapely.multipoints(xy2, indices=pack["cvx_idx2_all"])
+            )
+        else:
+            remap = np.full(pack["n_parts"], -1, dtype=np.intp)
+            remap[active_p] = np.arange(n_act, dtype=np.intp)
+            mapped = remap[pack["cvx_part_id"]]
+            v_mask = mapped >= 0
+            xy_sub = pack["cvx_coords"][v_mask]
+            g_sub = mapped[v_mask]
+            m_sub = len(xy_sub)
+            xy2 = np.empty((2 * m_sub, 2), dtype=np.float64)
+            xy2[0::2] = xy_sub
+            xy2[1::2, 0] = xy_sub[:, 0] + dx_act[g_sub]
+            xy2[1::2, 1] = xy_sub[:, 1] + dy_act[g_sub]
+            step_shadows[cvx_slot_mask] = shapely.convex_hull(
+                shapely.multipoints(xy2, indices=np.repeat(g_sub, 2))
+            )
+
+    fb_slot_mask = non_zero & (~pack["is_cvx_poly"][kept_p])
+    if np.any(fb_slot_mask):
+        geoms_arr = pack["geoms"]
+        cvx_flags = pack["is_cvx_flag"]
+        for slot in np.flatnonzero(fb_slot_mask).tolist():
+            p_idx = int(kept_p[slot])
+            pg = geoms_arr[p_idx]
+            is_cvx = bool(cvx_flags[p_idx])
+            dx_s = float(dx_k[slot])
+            dy_s = float(dy_k[slot])
+            if isinstance(pg, Polygon):
+                step_shadows[slot] = _sweep_single_polygon(pg, dx_s, dy_s, is_convex=is_cvx)
+            elif isinstance(pg, MultiPolygon):
+                step_shadows[slot] = unary_union(
+                    [_sweep_single_polygon(sub_p, dx_s, dy_s, is_convex=is_cvx) for sub_p in pg.geoms]
+                )
+            else:
+                step_shadows[slot] = pg
+
+    return step_shadows
+
+
+def _evaluate_sunshine_window_dual(
+    *,
+    caster_entries: list[tuple[int, bool, list[tuple[Any, float, bool, tuple[float, float, float, float]]]]],
     target_indices: list[int],
     sample_points_by_idx: dict[int, list[Point]],
+    need_baseline_set: set[int],
+    need_blockers_set: set[int],
     site_lat_deg: float,
     decl_deg: float,
     start_h: float,
     end_h: float,
     step_min: int,
     sill_h: float,
-) -> tuple[dict[int, list[int]], dict[int, dict[int, int]], int, float]:
-    """Run vectorized STRtree directional shadow sweep across `[start_h, end_h]`."""
+    caster_pack: dict[str, Any] | None = None,
+) -> tuple[dict[int, list[int]], dict[int, list[int]], dict[int, dict[int, int]], int, float]:
+    """Single-pass vectorized STRtree directional shadow sweep tracking BOTH post (all) & baseline (context-only)."""
     dt_h = step_min / 60.0
     n_steps = max(1, int(round((end_h - start_h) / dt_h)))
-    unobstructed_steps: dict[int, list[int]] = {
+    post_steps: dict[int, list[int]] = {
         ti: [0] * len(sample_points_by_idx[ti]) for ti in target_indices
     }
-    blocker_hits: dict[int, dict[int, int]] = {ti: {} for ti in target_indices}
+    base_steps: dict[int, list[int]] = {
+        ti: [0] * len(sample_points_by_idx[ti]) for ti in target_indices if ti in need_baseline_set
+    }
+    blocker_hits: dict[int, dict[int, int]] = {
+        ti: {} for ti in target_indices if ti in need_blockers_set
+    }
 
     flat_pts: list[Point] = []
-    flat_meta: list[tuple[int, int]] = []
+    flat_ti_list: list[int] = []
+    flat_need_k_list: list[bool] = []
+    target_slices: list[tuple[int, int, int, bool]] = []
+    pts_minx = math.inf
+    pts_miny = math.inf
+    pts_maxx = -math.inf
+    pts_maxy = -math.inf
+    pt_cursor = 0
     for ti in target_indices:
-        for pi, pt in enumerate(sample_points_by_idx[ti]):
+        need_b = ti in need_baseline_set
+        need_k = ti in need_blockers_set
+        t_pts = sample_points_by_idx[ti]
+        s0 = pt_cursor
+        for pt in t_pts:
             flat_pts.append(pt)
-            flat_meta.append((ti, pi))
+            flat_ti_list.append(ti)
+            flat_need_k_list.append(need_k)
+            px, py = pt.x, pt.y
+            if px < pts_minx:
+                pts_minx = px
+            if px > pts_maxx:
+                pts_maxx = px
+            if py < pts_miny:
+                pts_miny = py
+            if py > pts_maxy:
+                pts_maxy = py
+            pt_cursor += 1
+        target_slices.append((ti, s0, pt_cursor, need_b))
+
+    n_flat = len(flat_pts)
+    flat_pts_arr = np.empty(n_flat, dtype=object)
+    if n_flat > 0:
+        flat_pts_arr[:] = flat_pts
+    flat_ti_arr = np.asarray(flat_ti_list, dtype=np.intp)
+    flat_need_k_arr = np.asarray(flat_need_k_list, dtype=bool)
+    any_baseline = bool(need_baseline_set) and n_flat > 0
+    any_blockers = bool(need_blockers_set) and n_flat > 0
+    post_cnt = np.zeros(n_flat, dtype=np.int32)
+    base_cnt = np.zeros(n_flat, dtype=np.int32)
+
+    pack = caster_pack if caster_pack is not None else _prepare_vectorized_caster_pack(caster_entries, sill_h=sill_h)
+    eff_h_arr = pack["eff_h"]
+    bminx_arr = pack["bminx"]
+    bminy_arr = pack["bminy"]
+    bmaxx_arr = pack["bmaxx"]
+    bmaxy_arr = pack["bmaxy"]
+    owners_arr = pack["owners"]
+    is_ctx_arr = pack["is_ctx"]
 
     effective_step_count = 0
     for k in range(n_steps):
@@ -399,36 +747,91 @@ def _evaluate_sunshine_window(
         if alt_deg <= MIN_SOLAR_ALTITUDE_DEG:
             continue
         effective_step_count += 1
-        if not flat_pts:
+        if n_flat == 0:
             continue
-        shadows_at_step: list[Any] = []
-        shadow_owners: list[int] = []
-        for owner_idx, parts in caster_entries:
-            for part_geom, part_h in parts:
-                shadows_at_step.append(
-                    cast_shadow_polygon(part_geom, max(0.0, part_h - sill_h), alt_deg, az_deg)
-                )
-                shadow_owners.append(owner_idx)
-        blocked_by_pt: dict[int, int] = {}
-        if shadows_at_step:
-            shadow_tree = STRtree(shadows_at_step)
-            pairs = shadow_tree.query(flat_pts, predicate="covered_by")
-            for pt_idx_raw, sh_idx_raw in zip(pairs[0].tolist(), pairs[1].tolist()):
-                if pt_idx_raw in blocked_by_pt:
-                    continue
-                ti_hit = flat_meta[pt_idx_raw][0]
-                owner_idx = shadow_owners[sh_idx_raw]
-                if owner_idx == ti_hit:
-                    continue
-                blocked_by_pt[pt_idx_raw] = owner_idx
-        for pt_idx, (ti, pi) in enumerate(flat_meta):
-            blocker = blocked_by_pt.get(pt_idx)
-            if blocker is None:
-                unobstructed_steps[ti][pi] += 1
-            else:
-                blocker_hits[ti][blocker] = blocker_hits[ti].get(blocker, 0) + 1
+        if pack["n_parts"] == 0:
+            post_cnt += 1
+            if any_baseline:
+                base_cnt += 1
+            continue
 
-    return unobstructed_steps, blocker_hits, effective_step_count, dt_h
+        alt_rad = math.radians(alt_deg)
+        az_rad = math.radians(az_deg)
+        inv_tan_alt = 1.0 / math.tan(alt_rad)
+        ux = -inv_tan_alt * math.sin(az_rad)
+        uy = -inv_tan_alt * math.cos(az_rad)
+
+        dx_all = eff_h_arr * ux
+        dy_all = eff_h_arr * uy
+        s_minx = bminx_arr + np.minimum(dx_all, 0.0)
+        s_maxx = bmaxx_arr + np.maximum(dx_all, 0.0)
+        s_miny = bminy_arr + np.minimum(dy_all, 0.0)
+        s_maxy = bmaxy_arr + np.maximum(dy_all, 0.0)
+        keep_mask = (
+            (s_maxx >= pts_minx)
+            & (s_minx <= pts_maxx)
+            & (s_maxy >= pts_miny)
+            & (s_miny <= pts_maxy)
+        )
+        kept_p = np.flatnonzero(keep_mask)
+        if len(kept_p) == 0:
+            post_cnt += 1
+            if any_baseline:
+                base_cnt += 1
+            continue
+
+        shadows_at_step = _batch_sweep_part_shadows(pack, kept_p, ux=ux, uy=uy)
+        step_owners = owners_arr[kept_p]
+        step_is_ctx = is_ctx_arr[kept_p]
+
+        shadow_tree = STRtree(shadows_at_step)
+        pairs = shadow_tree.query(flat_pts_arr, predicate="covered_by")
+        p_idx = pairs[0]
+        s_idx = pairs[1]
+        if len(p_idx) > 0:
+            hit_owners = step_owners[s_idx]
+            non_self = hit_owners != flat_ti_arr[p_idx]
+            p_idx = p_idx[non_self]
+            s_idx = s_idx[non_self]
+            hit_owners = hit_owners[non_self]
+
+        if len(p_idx) == 0:
+            post_cnt += 1
+            if any_baseline:
+                base_cnt += 1
+            continue
+
+        blocked_any_mask = np.zeros(n_flat, dtype=bool)
+        blocked_any_mask[p_idx] = True
+        post_cnt += ~blocked_any_mask
+
+        if any_baseline:
+            blocked_ctx_mask = np.zeros(n_flat, dtype=bool)
+            ctx_hits = step_is_ctx[s_idx]
+            if np.any(ctx_hits):
+                blocked_ctx_mask[p_idx[ctx_hits]] = True
+            base_cnt += ~blocked_ctx_mask
+
+        if any_blockers:
+            k_hits = flat_need_k_arr[p_idx]
+            if np.any(k_hits):
+                seen_pts: set[int] = set()
+                for pt_i, own_i in zip(p_idx[k_hits].tolist(), hit_owners[k_hits].tolist()):
+                    if pt_i not in seen_pts:
+                        seen_pts.add(pt_i)
+                        ti_k = int(flat_ti_arr[pt_i])
+                        hits = blocker_hits[ti_k]
+                        hits[own_i] = hits.get(own_i, 0) + 1
+
+    if n_flat > 0:
+        post_list = post_cnt.tolist()
+        base_list = base_cnt.tolist() if any_baseline else []
+        for ti, s0, s1, need_b in target_slices:
+            post_steps[ti] = post_list[s0:s1]
+            if need_b:
+                base_steps[ti] = base_list[s0:s1]
+
+    return post_steps, base_steps, blocker_hits, effective_step_count, dt_h
 
 
 def _make_oriented_pad(
@@ -489,8 +892,18 @@ def _evaluate_fire_rescue_pads(
             [],
         )
 
-    all_parts_union = unary_union([pg for b in all_bldgs for pg, _ in b["parts_proj"]])
+    part_geoms = [pg for b in all_bldgs for pg, _ in b["parts_proj"]]
+    parts_tree = STRtree(part_geoms) if part_geoms else None
     parcel_cov = parcel_proj.buffer(0.05) if parcel_proj is not None else None
+
+    def _pad_is_clear(cand: Polygon) -> bool:
+        if parts_tree is None:
+            return True
+        hit_idxs = parts_tree.query(cand, predicate="intersects")
+        for h_idx in hit_idxs.tolist():
+            if part_geoms[h_idx].intersection(cand).area > 1e-3:
+                return False
+        return True
 
     pad_rows: list[dict[str, Any]] = []
     pad_features: list[dict[str, Any]] = []
@@ -562,8 +975,15 @@ def _evaluate_fire_rescue_pads(
 
             s_offsets = [0.0]
             if edge_len > req_len + 0.5:
-                shift = (edge_len - req_len) * 0.5
-                s_offsets.extend([-shift, shift])
+                max_shift = (edge_len - req_len) * 0.5
+                if edge_len > 2.0 * req_len:
+                    n_half = max(2, min(6, int(math.ceil(max_shift / (req_len * 0.5)))))
+                    for step_i in range(1, n_half + 1):
+                        sh = max_shift * (step_i / n_half)
+                        s_offsets.append(-sh)
+                        s_offsets.append(sh)
+                else:
+                    s_offsets.extend([-max_shift, max_shift])
 
             for d_val in standoffs:
                 for s_off in s_offsets:
@@ -581,7 +1001,7 @@ def _evaluate_fire_rescue_pads(
                     )
                     if fallback_hit is None:
                         fallback_hit = (cand, d_val, protrusion)
-                    if all_parts_union.intersection(cand).area <= 1e-3 and parcel_cov.covers(cand):
+                    if _pad_is_clear(cand) and parcel_cov.covers(cand):
                         valid_hit = (cand, d_val, protrusion)
                         break
                 if valid_hit is not None:
@@ -825,7 +1245,11 @@ def solve_sunlight_and_fire(
         b["proj_geom"] = plane.project(b["wgs_geom"])
         b["tower_proj_geom"] = plane.project(b["tower_wgs_geom"]) if b["tower_wgs_geom"] is not None else None
         b["centroid_wgs"] = b["wgs_geom"].centroid
-        if b["podium_height_m"] is not None and b["podium_height_m"] > 0.0 and b["tower_proj_geom"] is not None:
+        if (
+            b["podium_height_m"] is not None
+            and 0.0 < b["podium_height_m"] < b["height_m"]
+            and b["tower_proj_geom"] is not None
+        ):
             b["parts_proj"] = [
                 (b["proj_geom"], b["podium_height_m"]),
                 (b["tower_proj_geom"], b["height_m"]),
@@ -834,6 +1258,10 @@ def solve_sunlight_and_fire(
         else:
             b["parts_proj"] = [(b["proj_geom"], b["height_m"])]
             b["part_labels"] = ["body"]
+        b["parts_proj_meta"] = [
+            (pg, ph, _is_nearly_convex_geom(pg), pg.bounds)
+            for pg, ph in b["parts_proj"]
+        ]
 
     parcel_proj = plane.project(parcel_wgs) if parcel_wgs is not None else None
 
@@ -848,11 +1276,14 @@ def solve_sunlight_and_fire(
     noon_shadow_factor = round(1.0 / math.tan(math.radians(noon_alt_deg)), 4) if noon_alt_deg > 0.5 else None
 
     # ------------------------------------------------------------------
-    # 1. Multi-Step Solar Shadow Integration (Hemisphere-Adaptive & Podium-Tower Parts)
+    # 1. Unified Multi-Step Solar Shadow Integration (On-Site + Two-Pass Off-Site in 1 Pass/Day)
     # ------------------------------------------------------------------
     start_h = float(day_cfg["window_start_h"])
     end_h = float(day_cfg["window_end_h"])
-    ss_day_key = "dongzhi" if site_lat_deg >= 0.0 else "winter_solstice_south"
+    if site_lat_deg >= 0.0:
+        ss_day_key = "winter_solstice_north" if day_key == "winter_solstice_north" else "dongzhi"
+    else:
+        ss_day_key = "winter_solstice_south"
 
     # On-site sunlight focuses on proposed habitable buildings (or all residential if no proposed)
     if proposed:
@@ -860,16 +1291,45 @@ def solve_sunlight_and_fire(
     else:
         target_indices = [i for i, b in enumerate(all_bldgs) if b["is_residential"]]
 
+    non_exempt_ctx = (
+        [
+            i for i, b in enumerate(all_bldgs)
+            if b["role"] == "context" and b["sensitivity"] != "commercial_exempt"
+        ]
+        if (context and check_offsite_impact)
+        else []
+    )
+
+    all_target_union = list(dict.fromkeys(target_indices + non_exempt_ctx))
     sample_points_by_idx: dict[int, list[Point]] = {
         i: _sample_equatorward_facade_points(all_bldgs[i]["proj_geom"], lat_deg=site_lat_deg)
-        for i in target_indices
+        for i in all_target_union
     }
-    all_casters = [(i, b["parts_proj"]) for i, b in enumerate(all_bldgs)]
+    all_casters = [
+        (i, b["role"] == "context", b["parts_proj_meta"])
+        for i, b in enumerate(all_bldgs)
+    ]
+    shared_caster_pack = _prepare_vectorized_caster_pack(all_casters, sill_h=sill_h)
 
-    # Group on-site targets by statutory evaluation day (`special_sensitive` -> winter solstice >= 3.0h, never relaxed)
-    onsite_by_eval_day: dict[str, list[int]] = {}
+    # Group on-site & off-site targets by unique solar window `(decl_deg, start_h, end_h)` for 1x shadow pass
     onsite_req_by_idx: dict[int, float] = {}
     onsite_day_by_idx: dict[int, str] = {}
+    offsite_req_by_idx: dict[int, float] = {}
+    offsite_day_by_idx: dict[int, str] = {}
+
+    # Keyed by (decl_deg, start_h, end_h) -> {onsite: [...], offsite: [...], keys: set[str]}
+    window_groups: dict[tuple[float, float, float], dict[str, Any]] = {}
+
+    def _register_target(ti: int, ek: str, is_onsite: bool) -> None:
+        ecfg = STANDARD_DAYS[ek]
+        w_key = (float(ecfg["declination_deg"]), float(ecfg["window_start_h"]), float(ecfg["window_end_h"]))
+        grp = window_groups.setdefault(w_key, {"onsite": [], "offsite": [], "keys": set()})
+        grp["keys"].add(ek)
+        if is_onsite:
+            grp["onsite"].append(ti)
+        else:
+            grp["offsite"].append(ti)
+
     for ti in target_indices:
         if all_bldgs[ti]["sensitivity"] == "special_sensitive":
             ek = ss_day_key
@@ -877,32 +1337,55 @@ def solve_sunlight_and_fire(
         else:
             ek = day_key
             t_req = req_h
-        onsite_by_eval_day.setdefault(ek, []).append(ti)
         onsite_req_by_idx[ti] = t_req
         onsite_day_by_idx[ti] = ek
+        _register_target(ti, ek, is_onsite=True)
+
+    for ci in non_exempt_ctx:
+        if all_bldgs[ci]["sensitivity"] == "special_sensitive":
+            ek = ss_day_key
+            t_req = max(3.0, base_req_h)
+        else:
+            ek = day_key
+            t_req = req_h
+        offsite_req_by_idx[ci] = t_req
+        offsite_day_by_idx[ci] = ek
+        _register_target(ci, ek, is_onsite=False)
 
     unobstructed_steps: dict[int, list[int]] = {}
     blocker_hits: dict[int, dict[int, int]] = {}
+    offsite_base_steps: dict[int, list[int]] = {}
+    offsite_post_steps: dict[int, list[int]] = {}
     dt_h = step_min / 60.0
     effective_step_count: int | None = None
+    primary_w_key = (decl_deg, start_h, end_h)
 
-    for ek, idxs in onsite_by_eval_day.items():
-        ecfg = STANDARD_DAYS[ek]
-        e_steps, e_hits, e_eff, e_dt = _evaluate_sunshine_window(
+    for (w_decl, w_start, w_end), grp in window_groups.items():
+        grp_onsite: list[int] = grp["onsite"]
+        grp_offsite: list[int] = grp["offsite"]
+        grp_targets = list(dict.fromkeys(grp_onsite + grp_offsite))
+        p_steps, b_steps, b_hits, e_eff, e_dt = _evaluate_sunshine_window_dual(
             caster_entries=all_casters,
-            target_indices=idxs,
+            target_indices=grp_targets,
             sample_points_by_idx=sample_points_by_idx,
+            need_baseline_set=set(grp_offsite),
+            need_blockers_set=set(grp_onsite),
             site_lat_deg=site_lat_deg,
-            decl_deg=float(ecfg["declination_deg"]),
-            start_h=float(ecfg["window_start_h"]),
-            end_h=float(ecfg["window_end_h"]),
+            decl_deg=w_decl,
+            start_h=w_start,
+            end_h=w_end,
             step_min=step_min,
             sill_h=sill_h,
+            caster_pack=shared_caster_pack,
         )
-        unobstructed_steps.update(e_steps)
-        blocker_hits.update(e_hits)
+        for ti in grp_onsite:
+            unobstructed_steps[ti] = p_steps[ti]
+            blocker_hits[ti] = b_hits[ti]
+        for ci in grp_offsite:
+            offsite_base_steps[ci] = b_steps[ci]
+            offsite_post_steps[ci] = p_steps[ci]
         dt_h = e_dt
-        if ek == day_key:
+        if (w_decl, w_start, w_end) == primary_w_key:
             effective_step_count = e_eff
 
     if effective_step_count is None:
@@ -917,16 +1400,19 @@ def solve_sunlight_and_fire(
     west_exposure_by_idx: dict[int, float | None] = {ti: None for ti in target_indices}
     if abs(site_lat_deg) <= 28.0 and target_indices:
         west_samples = {ti: _sample_west_facade_points(all_bldgs[ti]["proj_geom"]) for ti in target_indices}
-        west_steps, _, _, west_dt = _evaluate_sunshine_window(
+        west_steps, _, _, _, west_dt = _evaluate_sunshine_window_dual(
             caster_entries=all_casters,
             target_indices=target_indices,
             sample_points_by_idx=west_samples,
+            need_baseline_set=set(),
+            need_blockers_set=set(),
             site_lat_deg=site_lat_deg,
             decl_deg=decl_deg,
             start_h=13.0,
             end_h=17.0,
             step_min=step_min,
             sill_h=sill_h,
+            caster_pack=shared_caster_pack,
         )
         for ti in target_indices:
             w_hrs = [c * west_dt for c in west_steps[ti]]
@@ -934,36 +1420,48 @@ def solve_sunlight_and_fire(
 
     # Representative shadow GeoJSON at key solar times (e.g. 09:00, 12:00, 15:00)
     shadow_features: list[dict[str, Any]] = []
+    pending_sh_polys: list[Any] = []
+    pending_sh_props: list[dict[str, Any]] = []
+    all_part_indices = np.arange(shared_caster_pack["n_parts"], dtype=np.intp)
+    entry_slices = shared_caster_pack["entry_slices"]
     for rep_h in day_cfg["representative_times"]:
         alt_deg, az_deg = solar_position(site_lat_deg, decl_deg, rep_h)
         if alt_deg <= MIN_SOLAR_ALTITUDE_DEG:
             continue
         t_label = _format_solar_time(rep_h)
-        for b in all_bldgs:
-            _, _, sh_len = shadow_vector(b["height_m"], alt_deg, az_deg)
-            if len(b["parts_proj"]) > 1:
-                sh_poly = unary_union([
-                    cast_shadow_polygon(pg, max(0.0, ph - sill_h), alt_deg, az_deg)
-                    for pg, ph in b["parts_proj"]
-                ])
-            else:
-                sh_poly = cast_shadow_polygon(b["proj_geom"], max(0.0, b["height_m"] - sill_h), alt_deg, az_deg)
-            gj = safe_geojson_output(plane, sh_poly)
+        alt_rad = math.radians(alt_deg)
+        az_rad = math.radians(az_deg)
+        tan_alt = math.tan(alt_rad)
+        inv_tan_alt = 1.0 / tan_alt
+        ux = -inv_tan_alt * math.sin(az_rad)
+        uy = -inv_tan_alt * math.cos(az_rad)
+        swept_parts = _batch_sweep_part_shadows(shared_caster_pack, all_part_indices, ux=ux, uy=uy)
+        alt_round = round(alt_deg, 2)
+        az_round = round(az_deg, 2)
+        for bi, b in enumerate(all_bldgs):
+            sh_len = float(b["height_m"]) / tan_alt if b["height_m"] > 0.0 else 0.0
+            p0, p1 = entry_slices[bi]
+            sh_poly = swept_parts[p0] if (p1 - p0) == 1 else unary_union(swept_parts[p0:p1].tolist())
+            pending_sh_polys.append(sh_poly)
+            pending_sh_props.append({
+                "layer": "sunlight_shadow",
+                "building_id": b["building_id"],
+                "name": b["name"],
+                "role": b["role"],
+                "height_m": b["height_m"],
+                "solar_time": t_label,
+                "solar_altitude_deg": alt_round,
+                "solar_azimuth_deg": az_round,
+                "shadow_length_m": round(sh_len, 2),
+            })
+
+    if pending_sh_polys:
+        for gj, props in zip(_batch_safe_geojson_output(plane, pending_sh_polys), pending_sh_props):
             if gj is not None:
                 shadow_features.append({
                     "type": "Feature",
                     "geometry": gj,
-                    "properties": {
-                        "layer": "sunlight_shadow",
-                        "building_id": b["building_id"],
-                        "name": b["name"],
-                        "role": b["role"],
-                        "height_m": b["height_m"],
-                        "solar_time": t_label,
-                        "solar_altitude_deg": round(alt_deg, 2),
-                        "solar_azimuth_deg": round(az_deg, 2),
-                        "shadow_length_m": round(sh_len, 2),
-                    },
+                    "properties": props,
                 })
 
     # Per-building on-site sunlight summary & spacing ratio L/H
@@ -1053,115 +1551,47 @@ def solve_sunlight_and_fire(
     sunlight_west_max = round(max(west_vals), 2) if west_vals else None
 
     # ------------------------------------------------------------------
-    # 1b. Two-Pass Off-Site Sunlight Non-Worsening (Baseline vs Post)
+    # 1b. Two-Pass Per-Point Off-Site Sunlight Non-Worsening (Baseline vs Post)
     # ------------------------------------------------------------------
     offsite_rows: list[dict[str, Any]] = []
     offsite_impacted_count = 0
     offsite_blocked_count = 0
     unverified_impacted_ids: list[str] = []
 
-    if context and check_offsite_impact:
-        non_exempt_ctx = [
-            i for i, b in enumerate(all_bldgs)
-            if b["role"] == "context" and b["sensitivity"] != "commercial_exempt"
-        ]
-        if non_exempt_ctx:
-            ctx_samples = {
-                i: _sample_equatorward_facade_points(all_bldgs[i]["proj_geom"], lat_deg=site_lat_deg)
-                for i in non_exempt_ctx
-            }
-            ctx_casters = [(i, b["parts_proj"]) for i, b in enumerate(all_bldgs) if b["role"] == "context"]
+    for ci in non_exempt_ctx:
+        cb = all_bldgs[ci]
+        target_req_h = offsite_req_by_idx[ci]
+        b_pts = [c * dt_h for c in offsite_base_steps[ci]]
+        p_pts = [c * dt_h for c in offsite_post_steps[ci]]
+        base_h, post_h, delta_h, impacted, r_status, v_type = _classify_offsite_point_pairs(
+            b_pts,
+            p_pts,
+            required_hours=target_req_h,
+            policy=policy,
+            use_verified=cb["use_verified"],
+        )
+        if impacted:
+            offsite_impacted_count += 1
+        if r_status == "blocked":
+            offsite_blocked_count += 1
+        elif v_type == "UNVERIFIED_IMPACTED_CONTEXT":
+            unverified_impacted_ids.append(cb["building_id"])
 
-            # Group non-exempt context buildings by their statutory evaluation standard day
-            by_eval_day: dict[str, list[int]] = {}
-            req_by_idx: dict[int, float] = {}
-            day_by_idx: dict[int, str] = {}
-            for ci in non_exempt_ctx:
-                if all_bldgs[ci]["sensitivity"] == "special_sensitive":
-                    ek = ss_day_key
-                    t_req = max(3.0, base_req_h)
-                else:
-                    ek = day_key
-                    t_req = req_h
-                by_eval_day.setdefault(ek, []).append(ci)
-                req_by_idx[ci] = t_req
-                day_by_idx[ci] = ek
-
-            base_hours_by_idx: dict[int, float] = {}
-            post_hours_by_idx: dict[int, float] = {}
-            for ek, idxs in by_eval_day.items():
-                ecfg = STANDARD_DAYS[ek]
-                e_decl = float(ecfg["declination_deg"])
-                e_start = float(ecfg["window_start_h"])
-                e_end = float(ecfg["window_end_h"])
-                base_steps, _, _, e_dt = _evaluate_sunshine_window(
-                    caster_entries=ctx_casters,
-                    target_indices=idxs,
-                    sample_points_by_idx=ctx_samples,
-                    site_lat_deg=site_lat_deg,
-                    decl_deg=e_decl,
-                    start_h=e_start,
-                    end_h=e_end,
-                    step_min=step_min,
-                    sill_h=sill_h,
-                )
-                post_steps, _, _, _ = _evaluate_sunshine_window(
-                    caster_entries=all_casters,
-                    target_indices=idxs,
-                    sample_points_by_idx=ctx_samples,
-                    site_lat_deg=site_lat_deg,
-                    decl_deg=e_decl,
-                    start_h=e_start,
-                    end_h=e_end,
-                    step_min=step_min,
-                    sill_h=sill_h,
-                )
-                for ci in idxs:
-                    b_pts = [c * e_dt for c in base_steps[ci]]
-                    p_pts = [c * e_dt for c in post_steps[ci]]
-                    base_hours_by_idx[ci] = round(min(b_pts), 2) if b_pts else 0.0
-                    post_hours_by_idx[ci] = round(min(p_pts), 2) if p_pts else 0.0
-
-            for ci in non_exempt_ctx:
-                cb = all_bldgs[ci]
-                base_h = base_hours_by_idx[ci]
-                post_h = post_hours_by_idx[ci]
-                delta_h = round(post_h - base_h, 2)
-                target_req_h = req_by_idx[ci]
-                if delta_h < -1e-6:
-                    offsite_impacted_count += 1
-
-                if policy == "require_verified_use" and not cb["use_verified"] and delta_h < -1e-6:
-                    r_status = "insufficient_data"
-                    v_type: str | None = "UNVERIFIED_IMPACTED_CONTEXT"
-                    unverified_impacted_ids.append(cb["building_id"])
-                elif base_h >= target_req_h - 1e-6 and post_h < target_req_h - 1e-6:
-                    r_status = "blocked"
-                    v_type = "NEWLY_SUBSTANDARD"
-                    offsite_blocked_count += 1
-                elif base_h < target_req_h - 1e-6 and post_h < base_h - 1e-6:
-                    r_status = "blocked"
-                    v_type = "WORSENED_EXISTING_SUBSTANDARD"
-                    offsite_blocked_count += 1
-                else:
-                    r_status = "ok"
-                    v_type = None
-
-                offsite_rows.append({
-                    "building_id": cb["building_id"],
-                    "name": cb["name"],
-                    "role": cb["role"],
-                    "height_m": cb["height_m"],
-                    "sensitivity": cb["sensitivity"],
-                    "use_verified": cb["use_verified"],
-                    "standard_day_evaluated": day_by_idx[ci],
-                    "required_hours": target_req_h,
-                    "baseline_hours": base_h,
-                    "post_hours": post_h,
-                    "delta_hours": delta_h,
-                    "status": r_status,
-                    "violation_type": v_type,
-                })
+        offsite_rows.append({
+            "building_id": cb["building_id"],
+            "name": cb["name"],
+            "role": cb["role"],
+            "height_m": cb["height_m"],
+            "sensitivity": cb["sensitivity"],
+            "use_verified": cb["use_verified"],
+            "standard_day_evaluated": offsite_day_by_idx[ci],
+            "required_hours": target_req_h,
+            "baseline_hours": base_h,
+            "post_hours": post_h,
+            "delta_hours": delta_h,
+            "status": r_status,
+            "violation_type": v_type,
+        })
 
     if offsite_blocked_count > 0:
         offsite_status = "blocked"
@@ -1342,7 +1772,7 @@ def solve_sunlight_and_fire(
     for b in all_bldgs:
         sr = sun_by_id.get(b["building_id"])
         off_r = off_by_id.get(b["building_id"])
-        gj = safe_geojson_output(plane, b["proj_geom"])
+        gj = mapping(b["wgs_geom"]) if b.get("wgs_geom") is not None else safe_geojson_output(plane, b["proj_geom"])
         if gj is not None:
             overlay_features.append({
                 "type": "Feature",

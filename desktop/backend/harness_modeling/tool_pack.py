@@ -184,14 +184,31 @@ def _handle_raytrace_scene_3d(ctx: ToolContext, args: dict[str, Any]) -> dict[st
             "receipt_id": make_receipt_id("ray3d"),
         }
 
-    res = raytrace_scene_3d(
-        scene,
-        standard_day=str(args.get("standard_day") or "dahan"),
-        step_minutes=int(args.get("step_minutes", 15)),
-        required_hours=args.get("required_hours"),
-        svf_grid_step_m=float(args.get("svf_grid_step_m", 20.0)),
-        view_corridor=args.get("view_corridor"),
-    )
+    try:
+        res = raytrace_scene_3d(
+            scene,
+            standard_day=str(args.get("standard_day") or "dahan"),
+            step_minutes=int(args.get("step_minutes", 15)),
+            required_hours=args.get("required_hours"),
+            svf_grid_step_m=float(args.get("svf_grid_step_m", 20.0)),
+            view_corridor=args.get("view_corridor"),
+        )
+    except ValueError as exc:
+        return {
+            "status": "error",
+            "reason_code": str(exc)[:64] or "INVALID_RAYTRACE_ARGUMENT",
+            "message": str(exc)[:300],
+            "receipt_id": make_receipt_id("ray3d"),
+        }
+    except RuntimeError as exc:
+        if str(exc) == "TRIMESH_UNAVAILABLE":
+            return {
+                "status": "insufficient_data",
+                "reason_code": "TRIMESH_UNAVAILABLE",
+                "message": "当前运行环境未安装 trimesh，无法执行真 3D 网格光线追踪。",
+                "receipt_id": make_receipt_id("ray3d"),
+            }
+        raise
     out = dict(res)
     out["scene_id"] = str(scene.get("scene_id") or "")
     out.setdefault("receipt_id", make_receipt_id("ray3d"))
@@ -563,7 +580,16 @@ def build_modeling_tool_defs() -> tuple[ToolDef, ...]:
                 "type": "object",
                 "properties": {
                     "scene_id": {"type": "string", "minLength": 1, "maxLength": 96},
-                    "standard_day": {"type": "string", "enum": ["dahan", "dongzhi"]},
+                    "standard_day": {
+                        "type": "string",
+                        "enum": [
+                            "dahan",
+                            "dongzhi",
+                            "winter_solstice_north",
+                            "winter_solstice_south",
+                            "equinox",
+                        ],
+                    },
                     "step_minutes": {"type": "integer", "minimum": 5, "maximum": 60},
                     "required_hours": {"type": "number", "minimum": 0.0, "maximum": 12.0},
                     "svf_grid_step_m": {"type": "number", "minimum": 5.0, "maximum": 100.0},

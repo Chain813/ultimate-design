@@ -17,22 +17,29 @@ Covers:
 """
 from __future__ import annotations
 
+import builtins
+import time
+
 from pydantic import ValidationError
 import pytest
 from shapely.geometry import Point, box
 
 from desktop.backend.harness_modeling.mesh_3d import (
+    _load_trimesh,
     _sample_south_facade_points_3d,
     compare_25d_vs_3d_sunlight,
     raytrace_scene_3d,
 )
 from desktop.backend.harness_modeling.scene_ir import build_scene_ir_from_geometries
+from desktop.backend.harness_modeling.tool_pack import build_modeling_tool_defs
 from desktop.backend.harness_planning.sunlight_fire import (
     STANDARD_DAYS,
+    _parse_building_records,
     _resolve_hemisphere,
     _sample_equatorward_facade_points,
     _sample_south_facade_points,
     _sample_west_facade_points,
+    solar_position,
     solve_sunlight_and_fire,
 )
 from desktop.backend.harness_r0 import spatial
@@ -249,17 +256,17 @@ def test_offsite_newly_substandard_and_worsened_existing_substandard():
     assert newly["status"] == "blocked"
     assert newly["reason_code"] == "OFFSITE_SUNLIGHT_WORSENED"
 
-    # Case B: Context neighbor ALREADY substandard due to existing south-west context block (baseline = 1.25h < 2.0h)
+    # Case B: Context neighbor ALREADY substandard across EVERY facade point (0 < b_p < 2.0h)
     ctx_existing = [
         {
             "id": "ctx_old_blocker",
-            "geometry": _rect_wgs84(lon, lat, -55, 0, 5, 16),
+            "geometry": _rect_wgs84(lon, lat, -55, 0, 20, 16),
             "height_m": 45.0,
             "sensitivity": "commercial_exempt",
         },
         {
             "id": "ctx_victim",
-            "geometry": _rect_wgs84(lon, lat, -12, 34, 12, 46),
+            "geometry": _rect_wgs84(lon, lat, -8, 36, 8, 48),
             "height_m": 18.0,
             "sensitivity": "residential",
             "use_verified": True,
@@ -281,7 +288,7 @@ def test_offsite_newly_substandard_and_worsened_existing_substandard():
     assert off_ok["status"] == "ok"
     assert off_ok["blocked_count"] == 0
     v_ok = off_ok["buildings"][0]
-    assert v_ok["baseline_hours"] < 2.0
+    assert 0.0 < v_ok["baseline_hours"] < 2.0
     assert v_ok["post_hours"] == pytest.approx(v_ok["baseline_hours"], abs=1e-4)
     assert v_ok["violation_type"] is None
     assert no_worsen["status"] == "ok"
@@ -290,7 +297,7 @@ def test_offsite_newly_substandard_and_worsened_existing_substandard():
     worsened = solve_sunlight_and_fire(
         buildings=[{
             "id": "prop_east_wing",
-            "geometry": _rect_wgs84(lon, lat, 6, 0, 55, 16),
+            "geometry": _rect_wgs84(lon, lat, 34, 0, 85, 16),
             "height_m": 50.0,
             "sensitivity": "commercial_exempt",
         }],
@@ -301,10 +308,11 @@ def test_offsite_newly_substandard_and_worsened_existing_substandard():
     off_bad = worsened["offsite_sunlight"]
     assert off_bad["status"] == "blocked"
     v_bad = off_bad["buildings"][0]
-    assert v_bad["baseline_hours"] < 2.0
+    assert 0.0 < v_bad["baseline_hours"] < 2.0
     assert v_bad["post_hours"] < v_bad["baseline_hours"]
     assert v_bad["violation_type"] == "WORSENED_EXISTING_SUBSTANDARD"
     assert worsened["status"] == "blocked"
+    assert worsened["reason_code"] == "OFFSITE_SUNLIGHT_WORSENED"
 
 
 def test_offsite_require_verified_use_policy_and_overrides():
@@ -1009,3 +1017,456 @@ def test_harness_modeling_router_bodies_standard_day_validation():
             BlenderExportBody(project_id="p1", standard_day=unsupported_dcc_day)
         with pytest.raises(ValidationError):
             BridgeSyncBody(project_id="p1", standard_day=unsupported_dcc_day)
+
+
+# ── 5. Stage 2 Code Quality Regression Tests (Per-Point Diff, Scene IR Parity, Validation & Perf) ──
+
+def test_offsite_per_point_diff_detects_newly_substandard_wing_despite_shaded_corner_both_tracks():
+    lon, lat = BEIJING
+    # 60m wide residential slab: west half shaded to 0h by existing west block, east half sunny (>=4h)
+    geom_slab = _rect_wgs84(lon, lat, -30, 26, 30, 38)
+    geom_ex_west = _rect_wgs84(lon, lat, -55, 0, -5, 16)
+    # Proposed east tower blocks east half below 2.0h while west corner stays 0.0h
+    geom_prop_east = _rect_wgs84(lon, lat, 5, 0, 55, 16)
+
+    # Track-1 (2.5D): must NOT be masked by the 0.0h west corner!
+    res_25d = solve_sunlight_and_fire(
+        buildings=[{
+            "id": "PROP_EAST",
+            "geometry": geom_prop_east,
+            "height_m": 48.0,
+            "sensitivity": "commercial_exempt",
+        }],
+        context_buildings=[
+            {
+                "id": "EX_WEST_BLK",
+                "geometry": geom_ex_west,
+                "height_m": 48.0,
+                "sensitivity": "commercial_exempt",
+            },
+            {
+                "id": "EX_SLAB",
+                "geometry": geom_slab,
+                "height_m": 15.0,
+                "sensitivity": "residential",
+                "use_verified": True,
+            },
+        ],
+        standard_day="dahan",
+        required_hours=2.0,
+        step_minutes=15,
+    )
+    off25 = res_25d["offsite_sunlight"]
+    assert off25["status"] == "blocked"
+    assert off25["impacted_count"] == 1
+    assert off25["blocked_count"] == 1
+    row25 = off25["buildings"][0]
+    assert row25["violation_type"] == "NEWLY_SUBSTANDARD"
+    assert row25["baseline_hours"] >= 2.0
+    assert row25["post_hours"] < 2.0
+    assert row25["delta_hours"] < 0.0
+    assert res_25d["status"] == "blocked"
+
+    # Under require_verified_use with use_verified=False, impacted wing must trigger UNVERIFIED_IMPACTED_CONTEXT
+    res_25d_unv = solve_sunlight_and_fire(
+        buildings=[{
+            "id": "PROP_EAST",
+            "geometry": geom_prop_east,
+            "height_m": 48.0,
+            "sensitivity": "commercial_exempt",
+        }],
+        context_buildings=[
+            {
+                "id": "EX_WEST_BLK",
+                "geometry": geom_ex_west,
+                "height_m": 48.0,
+                "sensitivity": "commercial_exempt",
+            },
+            {
+                "id": "EX_SLAB",
+                "geometry": geom_slab,
+                "height_m": 15.0,
+            },
+        ],
+        standard_day="dahan",
+        required_hours=2.0,
+        untagged_context_policy="require_verified_use",
+    )
+    assert res_25d_unv["offsite_sunlight"]["status"] == "insufficient_data"
+    assert "EX_SLAB" in res_25d_unv["offsite_sunlight"]["unverified_impacted_building_ids"]
+    assert res_25d_unv["offsite_sunlight"]["buildings"][0]["violation_type"] == "UNVERIFIED_IMPACTED_CONTEXT"
+
+    # Track-2 (3D Trimesh): exact same per-point non-masking behavior!
+    ir = build_scene_ir_from_geometries(
+        project_id="per_pt_3d",
+        site_boundary_wgs84=_rect_wgs84(lon, lat, -80, -30, 80, 80),
+        buildings=[
+            {
+                "building_id": "EX_WEST_BLK",
+                "role": "existing",
+                "is_residential": False,
+                "podium_floors": 15,
+                "tower_floors": 0,
+                "floor_height_m": 3.2,
+                "geometry": geom_ex_west,
+            },
+            {
+                "building_id": "EX_SLAB",
+                "role": "existing",
+                "is_residential": True,
+                "podium_floors": 5,
+                "tower_floors": 0,
+                "floor_height_m": 3.0,
+                "geometry": geom_slab,
+            },
+            {
+                "building_id": "PROP_EAST",
+                "role": "proposed",
+                "is_residential": False,
+                "podium_floors": 15,
+                "tower_floors": 0,
+                "floor_height_m": 3.2,
+                "geometry": geom_prop_east,
+            },
+        ],
+    )
+    res_3d = raytrace_scene_3d(ir, standard_day="dahan", required_hours=2.0, step_minutes=15)
+    off3d = res_3d["offsite_sunlight_3d"]
+    assert off3d["status"] == "blocked"
+    assert off3d["checked_count"] == 1
+    assert off3d["impacted_count"] == 1
+    assert off3d["blocked_count"] == 1
+    row3d = off3d["buildings"][0]
+    assert row3d["building_id"] == "EX_SLAB"
+    assert row3d["violation_type"] == "NEWLY_SUBSTANDARD"
+    assert row3d["baseline_hours"] >= 2.0
+    assert row3d["post_hours"] < 2.0
+    assert row3d["delta_hours"] < 0.0
+    assert res_3d["status"] == "blocked"
+    assert res_3d["reason_code"] == "OFFSITE_SUNLIGHT_3D_WORSENED"
+
+
+def test_raytrace_3d_excludes_shaded_existing_commercial_building():
+    lon, lat = BEIJING
+    ir = build_scene_ir_from_geometries(
+        project_id="ex_comm_exempt",
+        site_boundary_wgs84=_rect_wgs84(lon, lat, -80, -30, 80, 80),
+        buildings=[
+            {
+                "building_id": "EX_MALL",
+                "role": "existing",
+                "is_residential": False,
+                "podium_floors": 4,
+                "tower_floors": 0,
+                "floor_height_m": 3.5,
+                "geometry": _rect_wgs84(lon, lat, -12, 26, 12, 38),
+            },
+            {
+                "building_id": "PROP_TWR",
+                "role": "proposed",
+                "is_residential": False,
+                "podium_floors": 16,
+                "tower_floors": 0,
+                "floor_height_m": 3.2,
+                "geometry": _rect_wgs84(lon, lat, -40, 0, 40, 16),
+            },
+        ],
+    )
+    res_3d = raytrace_scene_3d(ir, standard_day="dahan", required_hours=2.0, step_minutes=15)
+    assert res_3d["offsite_sunlight_3d"]["checked_count"] == 0
+    assert res_3d["offsite_sunlight_3d"]["status"] == "not_applicable"
+    assert res_3d["status"] == "ok"
+
+
+def test_scene_ir_role_context_sensitivity_preservation_and_dual_track_special_sensitive_agreement():
+    lon, lat = BEIJING
+    geom_prop_blk = _rect_wgs84(lon, lat, -30, 0, 30, 15)
+    geom_ctx_kg = _rect_wgs84(lon, lat, -10, 48, 10, 60)
+    geom_untagged = _rect_wgs84(lon, lat, 80, 80, 100, 92)
+
+    ir = build_scene_ir_from_geometries(
+        project_id="sens_roundtrip",
+        site_boundary_wgs84=_rect_wgs84(lon, lat, -80, -30, 140, 130),
+        buildings=[
+            {
+                "building_id": "PROP_MID",
+                "role": "proposed",
+                "sensitivity": "commercial_exempt",
+                "podium_floors": 10,
+                "tower_floors": 0,
+                "floor_height_m": 3.2,
+                "geometry": geom_prop_blk,
+            },
+            {
+                "building_id": "CTX_KG",
+                "role": "context",
+                "sensitivity": "special_sensitive",
+                "use_verified": True,
+                "podium_floors": 4,
+                "tower_floors": 0,
+                "floor_height_m": 3.0,
+                "geometry": geom_ctx_kg,
+            },
+            {
+                "building_id": "CTX_UNTAGGED",
+                "role": "context",
+                "podium_floors": 4,
+                "tower_floors": 0,
+                "floor_height_m": 3.0,
+                "geometry": geom_untagged,
+            },
+        ],
+    )
+    by_id = {b["building_id"]: b for b in ir["buildings"]}
+    assert by_id["CTX_KG"]["role"] == "existing"
+    assert by_id["CTX_KG"]["sensitivity"] == "special_sensitive"
+    assert by_id["CTX_KG"]["use_verified"] is True
+    assert by_id["CTX_KG"]["is_residential"] is True
+    assert by_id["CTX_UNTAGGED"]["role"] == "existing"
+    assert by_id["CTX_UNTAGGED"]["sensitivity"] == "residential"
+    assert by_id["CTX_UNTAGGED"]["is_residential"] is True
+    assert by_id["PROP_MID"]["sensitivity"] == "commercial_exempt"
+    assert by_id["PROP_MID"]["is_residential"] is False
+
+    # Dual-track agreement on dahan with special_sensitive kindergarten (must evaluate on dongzhi >= 3.0h)
+    res_25d = solve_sunlight_and_fire(
+        buildings=[{
+            "id": "PROP_MID",
+            "geometry": geom_prop_blk,
+            "height_m": 32.0,
+            "sensitivity": "commercial_exempt",
+        }],
+        context_buildings=[{
+            "id": "CTX_KG",
+            "geometry": geom_ctx_kg,
+            "height_m": 12.0,
+            "sensitivity": "special_sensitive",
+            "use_verified": True,
+        }],
+        standard_day="dahan",
+        required_hours=2.0,
+        step_minutes=15,
+    )
+    res_3d = raytrace_scene_3d(ir, standard_day="dahan", required_hours=2.0, step_minutes=15)
+    kg_3d = next(r for r in res_3d["offsite_sunlight_3d"]["buildings"] if r["building_id"] == "CTX_KG")
+    assert kg_3d["sensitivity"] == "special_sensitive"
+    assert kg_3d["standard_day_evaluated"] == "dongzhi"
+    assert kg_3d["required_hours"] == pytest.approx(3.0)
+    assert kg_3d["status"] == "blocked"
+    assert kg_3d["violation_type"] == "NEWLY_SUBSTANDARD"
+
+    cmp_res = compare_25d_vs_3d_sunlight(res_25d, res_3d)
+    assert cmp_res["matched_building_count"] == 1
+    assert cmp_res["verdict_agreement"] is True
+    assert cmp_res["status"] == "ok"
+
+
+def test_raytrace_3d_validation_trimesh_unavailable_and_mcp_tool_schema(monkeypatch):
+    lon, lat = BEIJING
+    ir = build_scene_ir_from_geometries(
+        project_id="val_3d",
+        site_boundary_wgs84=_rect_wgs84(lon, lat, -50, -50, 50, 50),
+        buildings=[{
+            "building_id": "B1",
+            "role": "proposed",
+            "podium_floors": 3,
+            "tower_floors": 0,
+            "floor_height_m": 3.0,
+            "geometry": _rect_wgs84(lon, lat, -10, -10, 10, 10),
+        }],
+    )
+    for bad_hours in (float("nan"), float("inf"), -5.0, True):
+        with pytest.raises(ValueError, match="INVALID_REQUIRED_HOURS"):
+            raytrace_scene_3d(ir, required_hours=bad_hours)
+
+    # Graceful RuntimeError("TRIMESH_UNAVAILABLE") when trimesh cannot be imported
+    real_import = builtins.__import__
+
+    def _fake_import(name, *args, **kwargs):
+        if name == "trimesh" or name.startswith("trimesh."):
+            raise ImportError("mock missing trimesh")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _fake_import)
+    with pytest.raises(RuntimeError, match="TRIMESH_UNAVAILABLE"):
+        _load_trimesh()
+    monkeypatch.undo()
+
+    # MCP tool schema: raytrace_scene_3d_physics has all 5 days; DCC export tools stay 2-day
+    defs = {t.name: t for t in build_modeling_tool_defs()}
+    rt_enum = set(defs["raytrace_scene_3d_physics"].input_schema["properties"]["standard_day"]["enum"])
+    assert rt_enum == {"dahan", "dongzhi", "winter_solstice_north", "winter_solstice_south", "equinox"}
+    for dcc_tool in ("export_sketchup_bundle", "export_blender_bundle", "sync_live_dcc_scene"):
+        dcc_enum = set(defs[dcc_tool].input_schema["properties"]["standard_day"]["enum"])
+        assert dcc_enum == {"dahan", "dongzhi"}
+
+
+def test_minor_guards_podium_clamp_azimuth_props_fallback_and_long_facade_pad():
+    lon, lat = BEIJING
+    # Minor #1 & #4: podium_height_m >= height_m does not split; top-level None does not shadow properties
+    geom = _rect_wgs84(lon, lat, 0, 0, 20, 12)
+    recs = _parse_building_records([{
+        "id": "b_props",
+        "geometry": geom,
+        "height_m": None,
+        "sensitivity": None,
+        "use_verified": None,
+        "podium_height_m": 30.0,
+        "properties": {
+            "height_m": 24.0,
+            "sensitivity": "special_sensitive",
+            "use_verified": False,
+        },
+    }])
+    assert len(recs) == 1
+    assert recs[0]["height_m"] == pytest.approx(24.0)
+    assert recs[0]["sensitivity"] == "special_sensitive"
+    assert recs[0]["use_verified"] is False
+    assert recs[0]["podium_height_m"] is None
+
+    # Minor #2: azimuth strictly in [0.0, 360.0) across latitudes & times
+    for lat_v in (-33.87, 0.0, 35.0, 51.51):
+        for decl_v in (-23.44, 0.0, 23.44):
+            for t_h in (8.0, 12.0, 16.0):
+                _, az = solar_position(lat_v, decl_v, t_h)
+                assert 0.0 <= az < 360.0
+
+    # Minor #3: long facade (> 2 * req_len) finds intermediate rescue pad offset around center & end obstacles
+    # 70m wide 36m high-rise (req_len = 15m): obstacles at center (x=-3..3) and both ends (x=-35..-27, x=27..35)
+    # on both north and south sides -> only intermediate shifts around x = +-15m are clear!
+    long_res = solve_sunlight_and_fire(
+        buildings=[
+            {
+                "id": "long_slab_36m",
+                "geometry": _rect_wgs84(lon, lat, -35, -8, 35, 8),
+                "height_m": 36.0,
+                "sensitivity": "commercial_exempt",
+            },
+            # Center & end kiosks at y=16..20 and y=-20..-16 (clear of 8m building, blocking center & ends)
+            {"id": "k_nc", "geometry": _rect_wgs84(lon, lat, -2, 17.5, 2, 19.5), "height_m": 4.0, "sensitivity": "commercial_exempt"},
+            {"id": "k_nw", "geometry": _rect_wgs84(lon, lat, -34, 17.5, -28, 19.5), "height_m": 4.0, "sensitivity": "commercial_exempt"},
+            {"id": "k_ne", "geometry": _rect_wgs84(lon, lat, 28, 17.5, 34, 19.5), "height_m": 4.0, "sensitivity": "commercial_exempt"},
+            {"id": "k_sc", "geometry": _rect_wgs84(lon, lat, -2, -19.5, 2, -17.5), "height_m": 4.0, "sensitivity": "commercial_exempt"},
+            {"id": "k_sw", "geometry": _rect_wgs84(lon, lat, -34, -19.5, -28, -17.5), "height_m": 4.0, "sensitivity": "commercial_exempt"},
+            {"id": "k_se", "geometry": _rect_wgs84(lon, lat, 28, -19.5, 34, -17.5), "height_m": 4.0, "sensitivity": "commercial_exempt"},
+        ],
+        parcel_boundary=_rect_wgs84(lon, lat, -55, -35, 55, 35),
+    )
+    assert long_res["fire_rescue_pad"]["status"] == "ok"
+
+
+def test_track1_500_building_performance_under_3_seconds():
+    lon, lat = BEIJING
+    plane = spatial._plane("EPSG:4326", Point(lon, lat))
+    origin_m = plane.project(Point(lon, lat))
+
+    proposed_bldgs = []
+    context_bldgs = []
+    # 25 x 20 = 500 buildings on a 35m x 35m grid (50 proposed + 450 context)
+    for gx in range(25):
+        for gy in range(20):
+            x0 = gx * 35.0
+            y0 = gy * 35.0
+            geom = plane.output(box(origin_m.x + x0, origin_m.y + y0, origin_m.x + x0 + 18.0, origin_m.y + y0 + 12.0))
+            idx = gx * 20 + gy
+            rec = {
+                "id": f"b_{idx}",
+                "geometry": geom,
+                "height_m": 18.0 if (idx % 5) else 30.0,
+                "sensitivity": "residential",
+                "use_verified": True,
+            }
+            if idx < 50:
+                proposed_bldgs.append(rec)
+            else:
+                context_bldgs.append(rec)
+
+    t0 = time.perf_counter()
+    res = solve_sunlight_and_fire(
+        buildings=proposed_bldgs,
+        context_buildings=context_bldgs,
+        standard_day="dahan",
+        step_minutes=15,
+        check_offsite_impact=True,
+        check_fire_rescue_pad=True,
+    )
+    elapsed_s = time.perf_counter() - t0
+    assert res["sunlight"]["passed_count"] + res["sunlight"]["blocked_count"] == 50
+    assert res["offsite_sunlight"]["checked_count"] == 450
+    assert elapsed_s < 3.0, f"500-building Track-1 took {elapsed_s:.2f}s (expected < 3.0s)"
+
+
+def test_vectorized_shadow_sweep_and_batch_geojson_exact_equivalence():
+    import numpy as np
+    from shapely.geometry import MultiPolygon, Polygon
+    from shapely.ops import unary_union
+
+    from desktop.backend.harness_planning import safe_geojson_output
+    from desktop.backend.harness_planning.sunlight_fire import (
+        _batch_safe_geojson_output,
+        _batch_sweep_part_shadows,
+        _is_nearly_convex_geom,
+        _prepare_vectorized_caster_pack,
+        _sweep_single_polygon,
+    )
+
+    # Mixed convex quads/triangles/hexagons, zero-height part, concave L-shape, holed courtyard, MultiPolygon
+    quad = box(0.0, 0.0, 18.0, 12.0)
+    tri = Polygon([(30.0, 0.0), (48.0, 0.0), (39.0, 15.0), (30.0, 0.0)])
+    hexa = Polygon([(63.0, 0.0), (75.0, 0.0), (78.0, 6.0), (75.0, 12.0), (63.0, 12.0), (60.0, 6.0), (63.0, 0.0)])
+    l_shape = Polygon([(90.0, 0.0), (110.0, 0.0), (110.0, 8.0), (98.0, 8.0), (98.0, 20.0), (90.0, 20.0), (90.0, 0.0)])
+    courtyard = Polygon(
+        [(120.0, 0.0), (144.0, 0.0), (144.0, 24.0), (120.0, 24.0), (120.0, 0.0)],
+        [[(126.0, 6.0), (126.0, 18.0), (138.0, 18.0), (138.0, 6.0), (126.0, 6.0)]],
+    )
+    mpoly = MultiPolygon([box(160.0, 0.0, 170.0, 10.0), box(175.0, 0.0, 185.0, 10.0)])
+    zero_part = box(200.0, 0.0, 212.0, 10.0)
+
+    raw_geoms = [quad, tri, hexa, l_shape, courtyard, mpoly, zero_part]
+    raw_heights = [24.0, 30.0, 18.0, 27.0, 21.0, 15.0, 1.0]
+    sill_h = 1.5
+
+    caster_entries = [
+        (i, bool(i % 2), [(g, h, _is_nearly_convex_geom(g), g.bounds)])
+        for i, (g, h) in enumerate(zip(raw_geoms, raw_heights))
+    ]
+    pack = _prepare_vectorized_caster_pack(caster_entries, sill_h=sill_h)
+    kept_all = np.arange(len(raw_geoms), dtype=np.intp)
+    ux, uy = -0.85, 1.65
+    swept = _batch_sweep_part_shadows(pack, kept_all, ux=ux, uy=uy)
+
+    assert len(swept) == len(raw_geoms)
+    for i, (g, h) in enumerate(zip(raw_geoms, raw_heights)):
+        eff_h = max(0.0, h - sill_h)
+        dx, dy = eff_h * ux, eff_h * uy
+        is_cvx = _is_nearly_convex_geom(g)
+        if abs(dx) < 1e-6 and abs(dy) < 1e-6:
+            expected = g
+        elif isinstance(g, Polygon):
+            expected = _sweep_single_polygon(g, dx, dy, is_convex=is_cvx)
+        else:
+            expected = unary_union([_sweep_single_polygon(p, dx, dy, is_convex=is_cvx) for p in g.geoms])
+        assert expected.symmetric_difference(swept[i]).area < 1e-9
+
+    # Batch inverse CRS GeoJSON output matches scalar safe_geojson_output
+    lon, lat = BEIJING
+    plane_geo = spatial._plane("EPSG:4326", Point(lon, lat))
+    orig_m = plane_geo.project(Point(lon, lat))
+    shifted_geoms = [
+        box(orig_m.x + i * 25.0, orig_m.y, orig_m.x + i * 25.0 + 15.0, orig_m.y + 10.0)
+        for i in range(6)
+    ]
+    batch_gj = _batch_safe_geojson_output(plane_geo, shifted_geoms)
+    scalar_gj = [safe_geojson_output(plane_geo, g) for g in shifted_geoms]
+    for bg, sg in zip(batch_gj, scalar_gj):
+        assert bg is not None and sg is not None
+        assert bg["type"] == sg["type"]
+        assert np.allclose(bg["coordinates"][0], sg["coordinates"][0], atol=1e-11)
+
+    # Identity projected CRS plane
+    plane_id = spatial._plane(plane_geo.dst.to_string(), orig_m)
+    batch_id = _batch_safe_geojson_output(plane_id, shifted_geoms)
+    scalar_id = [safe_geojson_output(plane_id, g) for g in shifted_geoms]
+    for bg, sg in zip(batch_id, scalar_id):
+        assert bg is not None and sg is not None
+        assert np.allclose(bg["coordinates"][0], sg["coordinates"][0], atol=1e-11)

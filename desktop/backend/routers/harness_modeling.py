@@ -351,6 +351,10 @@ def post_scene_ir_raytrace_3d(scene_id: str, body: Raytrace3DBody) -> dict[str, 
             )
         except ValueError as exc:
             raise HTTPException(422, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            if str(exc) == "TRIMESH_UNAVAILABLE":
+                raise HTTPException(503, detail="TRIMESH_UNAVAILABLE") from exc
+            raise
         out = dict(res)
         out["scene_id"] = scene_id
         out.setdefault("receipt_id", _rcpt("ray3d"))
@@ -481,7 +485,12 @@ def post_sketchup_export(body: SketchUpExportBody):
     with _project_locked(body.project_id) as (engine, pid, folder):
         scene = _load_or_build_scene(engine, folder, pid, body.scene_id)
         scene_id = str(scene.get("scene_id") or "scene")
-        zip_bytes, receipt = build_sketchup_zip_bundle(scene, standard_day=body.standard_day, origin="human")
+        try:
+            zip_bytes, receipt = build_sketchup_zip_bundle(scene, standard_day=body.standard_day, origin="human")
+        except RuntimeError as exc:
+            if str(exc) == "TRIMESH_UNAVAILABLE":
+                raise HTTPException(503, detail="TRIMESH_UNAVAILABLE") from exc
+            raise
         fname = f"ud_sketchup_{scene_id}.zip"
         try:
             SceneIRStore(folder, pid).record_export(
@@ -540,7 +549,12 @@ def post_blender_export(body: BlenderExportBody):
     with _project_locked(body.project_id) as (engine, pid, folder):
         scene = _load_or_build_scene(engine, folder, pid, body.scene_id)
         scene_id = str(scene.get("scene_id") or "scene")
-        zip_bytes, receipt = build_blender_zip_bundle(scene, standard_day=body.standard_day, origin="human")
+        try:
+            zip_bytes, receipt = build_blender_zip_bundle(scene, standard_day=body.standard_day, origin="human")
+        except RuntimeError as exc:
+            if str(exc) == "TRIMESH_UNAVAILABLE":
+                raise HTTPException(503, detail="TRIMESH_UNAVAILABLE") from exc
+            raise
         if body.run_headless_render:
             export_dir = Path(folder) / "harness_exports"
             receipt["headless_result"] = run_blender_headless(scene, export_dir, standard_day=body.standard_day)

@@ -32,6 +32,7 @@ from desktop.backend.harness_modeling.scene_ir import (
 from desktop.backend.harness_planning.sunlight_fire import (
     MIN_SOLAR_ALTITUDE_DEG,
     STANDARD_DAYS,
+    _classify_offsite_point_pairs,
     _resolve_hemisphere,
     solar_position,
 )
@@ -40,8 +41,10 @@ RAYTRACE_3D_REV = "l6a-raytrace-3d.v2"
 
 
 def _load_trimesh():
-    import trimesh
-
+    try:
+        import trimesh
+    except ImportError as exc:
+        raise RuntimeError("TRIMESH_UNAVAILABLE") from exc
     return trimesh
 
 
@@ -675,7 +678,7 @@ def _ray_triangles_first_hit(
     e2 = triangles[:, 2, :] - v0
 
     # Chunk rays so memory stays tightly bounded (< 8 MB) even on dense scenes
-    chunk_size = max(1, min(m, 256))
+    chunk_size = max(1, min(m, max(16, 65536 // max(1, len(triangles)))))
     for start in range(0, m, chunk_size):
         end = min(m, start + chunk_size)
         ro = origins[start:end]  # (C, 3)
@@ -820,7 +823,17 @@ def raytrace_scene_3d(
             f"Unsupported standard_day: {standard_day!r} (expected one of {sorted(STANDARD_DAYS)})"
         )
     day_cfg = STANDARD_DAYS[day_key]
-    req_h = float(required_hours) if required_hours is not None else float(day_cfg["default_required_hours"])
+    if required_hours is not None:
+        if isinstance(required_hours, bool):
+            raise ValueError("INVALID_REQUIRED_HOURS")
+        try:
+            req_h = float(required_hours)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("INVALID_REQUIRED_HOURS") from exc
+        if not math.isfinite(req_h) or req_h < 0.0:
+            raise ValueError("INVALID_REQUIRED_HOURS")
+    else:
+        req_h = float(day_cfg["default_required_hours"])
     step_min = max(5, min(60, int(step_minutes)))
 
     meta = doc.get("metadata") or {}
@@ -888,6 +901,7 @@ def raytrace_scene_3d(
     # Group building meshes for fast raycasting & per-building identification
     bldg_mesh_entries: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
     existing_mesh_entries: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    proposed_mesh_entries: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
     meshes_by_bid: dict[str, list[tuple[np.ndarray, np.ndarray, np.ndarray]]] = {}
     for p in parts:
         bid = p.get("building_id")
@@ -902,6 +916,8 @@ def raytrace_scene_3d(
         bldg_mesh_entries.append(entry)
         if str(p.get("role") or "").strip().lower() == "existing":
             existing_mesh_entries.append(entry)
+        else:
+            proposed_mesh_entries.append(entry)
         meshes_by_bid.setdefault(str(bid), []).append(entry)
 
     inv = Transformer.from_crs(crs_epsg, "EPSG:4326", always_xy=True).transform
@@ -918,29 +934,51 @@ def raytrace_scene_3d(
         return mapping(shapely_transform(inv, affinity.translate(poly, xoff=ox, yoff=oy)))
 
     # ------------------------------------------------------------------
-    # 1. True 3D GB 50180 South-Facade Sunlight Hours
+    # 1. True 3D GB 50180 Equatorward-Facade Sunlight Hours (with special_sensitive winter solstice 3.0h)
     # ------------------------------------------------------------------
     decl_deg = float(day_cfg["declination_deg"])
     noon_alt, _ = solar_position(site_lat, decl_deg, 12.0)
     noon_shadow_factor = round(1.0 / math.tan(math.radians(noon_alt)), 4) if noon_alt > 0.5 else None
 
-    start_h = float(day_cfg["window_start_h"])
-    end_h = float(day_cfg["window_end_h"])
     dt_h = step_min / 60.0
-    n_steps = max(1, int(round((end_h - start_h) / dt_h)))
+    if site_lat >= 0.0:
+        ss_day_key = "winter_solstice_north" if day_key == "winter_solstice_north" else "dongzhi"
+    else:
+        ss_day_key = "winter_solstice_south"
 
-    sun_dirs: list[tuple[float, float, float]] = []
-    for k in range(n_steps):
-        t_h = start_h + (k + 0.5) * dt_h
-        alt_deg, az_deg = solar_position(site_lat, decl_deg, t_h)
-        if alt_deg <= MIN_SOLAR_ALTITUDE_DEG:
-            continue
-        alt_r = math.radians(alt_deg)
-        az_r = math.radians(az_deg)
-        sun_dirs.append((math.sin(az_r) * math.cos(alt_r), math.cos(az_r) * math.cos(alt_r), math.sin(alt_r)))
+    sun_dir_cache: dict[tuple[float, float, float], np.ndarray] = {}
 
-    sun_dir_arr = np.asarray(sun_dirs, dtype=np.float64)
-    n_sun = len(sun_dir_arr)
+    def _get_sun_dirs(eval_day_key: str) -> np.ndarray:
+        ecfg = STANDARD_DAYS[eval_day_key]
+        w_key = (float(ecfg["declination_deg"]), float(ecfg["window_start_h"]), float(ecfg["window_end_h"]))
+        cached = sun_dir_cache.get(w_key)
+        if cached is not None:
+            return cached
+        e_decl, e_start, e_end = w_key
+        n_steps_d = max(1, int(round((e_end - e_start) / dt_h)))
+        dirs_list: list[tuple[float, float, float]] = []
+        for k in range(n_steps_d):
+            t_h = e_start + (k + 0.5) * dt_h
+            alt_deg, az_deg = solar_position(site_lat, e_decl, t_h)
+            if alt_deg <= MIN_SOLAR_ALTITUDE_DEG:
+                continue
+            alt_r = math.radians(alt_deg)
+            az_r = math.radians(az_deg)
+            dirs_list.append((math.sin(az_r) * math.cos(alt_r), math.cos(az_r) * math.cos(alt_r), math.sin(alt_r)))
+        arr = np.asarray(dirs_list, dtype=np.float64) if dirs_list else np.empty((0, 3), dtype=np.float64)
+        sun_dir_cache[w_key] = arr
+        return arr
+
+    def _building_sensitivity(b: dict[str, Any]) -> str:
+        raw = str(b.get("sensitivity") or "").strip().lower()
+        if raw in ("residential", "special_sensitive", "commercial_exempt"):
+            return raw
+        if b.get("is_residential") is False:
+            return "commercial_exempt"
+        return "residential"
+
+    def _is_exempt_building(b: dict[str, Any]) -> bool:
+        return _building_sensitivity(b) == "commercial_exempt" or b.get("is_residential") is False
 
     proposed_bldgs = [
         b for b in buildings
@@ -948,7 +986,7 @@ def raytrace_scene_3d(
     ]
 
     def _is_onsite_sunlight_target(b: dict[str, Any]) -> bool:
-        if str(b.get("sensitivity") or "").strip().lower() == "commercial_exempt":
+        if _is_exempt_building(b):
             return False
         return bool(b.get("is_residential"))
 
@@ -965,6 +1003,12 @@ def raytrace_scene_3d(
 
     for b in targets:
         bid = str(b["building_id"])
+        b_sens = _building_sensitivity(b)
+        eval_day = ss_day_key if b_sens == "special_sensitive" else day_key
+        target_req_h = max(3.0, req_h) if b_sens == "special_sensitive" else req_h
+        sun_dir_arr = _get_sun_dirs(eval_day)
+        n_sun = len(sun_dir_arr)
+
         sample_pts = _sample_south_facade_points_3d(b, site_lat_deg=site_lat)
         if not sample_pts or n_sun == 0:
             sun_h, avg_h, max_h = 0.0, 0.0, 0.0
@@ -983,7 +1027,7 @@ def raytrace_scene_3d(
             avg_h = round(float(np.mean(pt_hours)), 2)
             max_h = round(float(np.max(pt_hours)), 2)
 
-        b_status = "ok" if sun_h + 1e-6 >= req_h else "blocked"
+        b_status = "ok" if sun_h + 1e-6 >= target_req_h else "blocked"
         if b_status == "ok":
             passed_count += 1
         else:
@@ -996,12 +1040,14 @@ def raytrace_scene_3d(
             "building_id": bid,
             "name": b.get("name", bid),
             "role": b.get("role", "proposed"),
+            "sensitivity": b_sens,
+            "standard_day_evaluated": eval_day,
             "total_height_m": b.get("total_height_m"),
             "sample_point_count": len(sample_pts),
             "sunshine_hours": sun_h,
             "avg_sunshine_hours": avg_h,
             "max_sunshine_hours": max_h,
-            "required_hours": req_h,
+            "required_hours": target_req_h,
             "status": b_status,
         }
         sunlight_rows.append(row)
@@ -1022,12 +1068,12 @@ def raytrace_scene_3d(
     avg_sun_h = round(sum(all_bldg_avgs) / len(all_bldg_avgs), 2) if all_bldg_avgs else None
 
     # ------------------------------------------------------------------
-    # 1b. True 3D Two-Pass Off-Site Sunlight Non-Worsening (`role == "existing"`)
+    # 1b. True 3D Two-Pass Per-Point Off-Site Sunlight Non-Worsening (`role == "existing"`)
     # ------------------------------------------------------------------
     existing_bldgs = [
         b for b in buildings
         if str(b.get("role") or "").strip().lower() == "existing"
-        and str(b.get("sensitivity") or "").strip().lower() != "commercial_exempt"
+        and not _is_exempt_building(b)
     ]
     offsite_3d_rows: list[dict[str, Any]] = []
     offsite_3d_impacted = 0
@@ -1035,44 +1081,57 @@ def raytrace_scene_3d(
 
     for b in existing_bldgs:
         bid = str(b["building_id"])
+        b_sens = _building_sensitivity(b)
+        eval_day = ss_day_key if b_sens == "special_sensitive" else day_key
+        target_req_h = max(3.0, req_h) if b_sens == "special_sensitive" else req_h
+        sun_dir_arr = _get_sun_dirs(eval_day)
+        n_sun = len(sun_dir_arr)
+
         sample_pts = _sample_south_facade_points_3d(b, site_lat_deg=site_lat)
         if not sample_pts or n_sun == 0:
-            base_h, post_h = 0.0, 0.0
+            base_pt_list: list[float] = []
+            post_pt_list: list[float] = []
         else:
             n_pts = len(sample_pts)
             pts_arr = np.asarray(sample_pts, dtype=np.float64)
             origins = np.repeat(pts_arr, n_sun, axis=0)
             dirs = np.tile(sun_dir_arr, (n_pts, 1))
-            base_blocked = _raycast_mesh_list_any(origins, dirs, existing_mesh_entries).reshape(n_pts, n_sun)
-            post_blocked = _raycast_mesh_list_any(origins, dirs, bldg_mesh_entries).reshape(n_pts, n_sun)
-            base_pt_h = np.sum(~base_blocked, axis=1).astype(np.float64) * dt_h
-            post_pt_h = np.sum(~post_blocked, axis=1).astype(np.float64) * dt_h
-            base_h = round(float(np.min(base_pt_h)), 2)
-            post_h = round(float(np.min(post_pt_h)), 2)
+            # Reuse baseline ray hits: only raycast proposed meshes on rays unobstructed by existing context
+            base_blocked_flat = _raycast_mesh_list_any(origins, dirs, existing_mesh_entries)
+            post_blocked_flat = base_blocked_flat.copy()
+            if proposed_mesh_entries:
+                unblocked_idx = np.flatnonzero(~base_blocked_flat)
+                if len(unblocked_idx) > 0:
+                    prop_hit = _raycast_mesh_list_any(
+                        origins[unblocked_idx],
+                        dirs[unblocked_idx],
+                        proposed_mesh_entries,
+                    )
+                    post_blocked_flat[unblocked_idx[prop_hit]] = True
+            base_blocked = base_blocked_flat.reshape(n_pts, n_sun)
+            post_blocked = post_blocked_flat.reshape(n_pts, n_sun)
+            base_pt_list = (np.sum(~base_blocked, axis=1).astype(np.float64) * dt_h).tolist()
+            post_pt_list = (np.sum(~post_blocked, axis=1).astype(np.float64) * dt_h).tolist()
 
-        delta_h = round(post_h - base_h, 2)
-        if delta_h < -1e-6:
+        base_h, post_h, delta_h, impacted, r_status, v_type = _classify_offsite_point_pairs(
+            base_pt_list,
+            post_pt_list,
+            required_hours=target_req_h,
+        )
+        if impacted:
             offsite_3d_impacted += 1
-
-        if base_h >= req_h - 1e-6 and post_h < req_h - 1e-6:
-            r_status = "blocked"
-            v_type: str | None = "NEWLY_SUBSTANDARD"
+        if r_status == "blocked":
             offsite_3d_blocked += 1
-        elif base_h < req_h - 1e-6 and post_h < base_h - 1e-6:
-            r_status = "blocked"
-            v_type = "WORSENED_EXISTING_SUBSTANDARD"
-            offsite_3d_blocked += 1
-        else:
-            r_status = "ok"
-            v_type = None
 
         offsite_3d_rows.append({
             "building_id": bid,
             "name": b.get("name", bid),
             "role": "existing",
+            "sensitivity": b_sens,
+            "standard_day_evaluated": eval_day,
             "total_height_m": b.get("total_height_m"),
             "sample_point_count": len(sample_pts),
-            "required_hours": req_h,
+            "required_hours": target_req_h,
             "baseline_hours": base_h,
             "post_hours": post_h,
             "delta_hours": delta_h,

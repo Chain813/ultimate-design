@@ -49,6 +49,7 @@ SCENE_IR_SCHEMA_VERSION = "cityjson-ud-2.0.v1"
 
 ALLOWED_ROOF_TYPES = frozenset({"flat", "gable", "hip", "terrace"})
 ALLOWED_BUILDING_ROLES = frozenset({"existing", "proposed"})
+ALLOWED_BUILDING_SENSITIVITIES = frozenset({"residential", "special_sensitive", "commercial_exempt"})
 ALLOWED_SEMANTIC_OPS = frozenset({
     "set_building_floors",
     "set_podium_tower",
@@ -371,7 +372,9 @@ def _normalize_building_record(b: dict[str, Any], idx: int) -> dict[str, Any]:
     """Deterministically normalize a building record and compute podium/tower/roof heights & GFA."""
     bid = str(b.get("building_id") or f"bldg_{idx + 1}").strip()
     role = str(b.get("role") or "proposed").strip().lower()
-    if role not in ALLOWED_BUILDING_ROLES:
+    if role == "context":
+        role = "existing"
+    elif role not in ALLOWED_BUILDING_ROLES:
         role = "proposed"
     stable_uid = str(b.get("stable_uid") or f"ud_{role}_{bid}").strip()
     name = str(b.get("name") or bid).strip()[:120]
@@ -478,12 +481,32 @@ def _normalize_building_record(b: dict[str, Any], idx: int) -> dict[str, Any]:
     if tower_material_id not in MATERIAL_PALETTE:
         tower_material_id = material_id
 
-    landuse_code = str(b.get("landuse_code") or ("R2" if role == "proposed" else "EXISTING")).strip()[:24]
+    landuse_code_in = str(b.get("landuse_code") or "").strip()
+    landuse_code = (landuse_code_in or ("R2" if role == "proposed" else "EXISTING"))[:24]
+    lu_upper = landuse_code_in.upper()
+    is_commercial_lu = bool(
+        lu_upper
+        and (
+            lu_upper.startswith(("B", "M", "W", "COMMERCIAL", "INDUSTRIAL", "OFFICE"))
+            or lu_upper in ("C", "C1", "C2", "C3")
+        )
+    )
+
+    sens_raw = b.get("sensitivity")
+    sens_norm = str(sens_raw).strip().lower() if sens_raw is not None else ""
     is_res_raw = b.get("is_residential")
-    if is_res_raw is None:
-        is_residential = role == "proposed" or landuse_code.upper().startswith("R")
+    if sens_norm in ALLOWED_BUILDING_SENSITIVITIES:
+        sensitivity = sens_norm
+    elif is_res_raw is False:
+        sensitivity = "commercial_exempt"
+    elif is_res_raw is None and is_commercial_lu:
+        sensitivity = "commercial_exempt"
     else:
-        is_residential = bool(is_res_raw)
+        sensitivity = "residential"
+    is_residential = sensitivity != "commercial_exempt"
+
+    uv_raw = b.get("use_verified")
+    use_verified: bool | None = bool(uv_raw) if uv_raw is not None else None
 
     return {
         "building_id": bid,
@@ -492,6 +515,8 @@ def _normalize_building_record(b: dict[str, Any], idx: int) -> dict[str, Any]:
         "role": role,
         "parcel_id": str(b["parcel_id"]) if b.get("parcel_id") is not None else None,
         "landuse_code": landuse_code,
+        "sensitivity": sensitivity,
+        "use_verified": use_verified,
         "is_residential": is_residential,
         "is_historical": is_historical,
         "footprint_local_m": _round_ring(poly.exterior.coords) if poly is not None else ring,
