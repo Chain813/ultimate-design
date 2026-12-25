@@ -178,6 +178,8 @@ def post_propose_massing_ai(body: MassingAiProposeBody) -> dict[str, Any]:
             has_protected_locks=bool(protected),
             opt_in=body.allow_remote_summary,
             public_data=body.public_data_confirmed,
+            folder=folder,
+            project_id=body.project_id,
         )
         comparison = evaluate_massing_comparison(
             engine,

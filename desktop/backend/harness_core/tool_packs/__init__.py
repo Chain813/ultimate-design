@@ -271,6 +271,12 @@ def build_default_registry(*, include_extensions: bool = True) -> ToolRegistry:
             register_reporting_media(reg)
         except ImportError:
             pass
+        try:
+            from desktop.backend.harness_planning.tool_pack import register as register_global_regulations
+
+            register_global_regulations(reg)
+        except ImportError:
+            pass
         for pack, tools in _EXTENSION_PACKS:
             if reg.get_pack(pack.pack_id) is None:
                 reg.register_pack(pack)

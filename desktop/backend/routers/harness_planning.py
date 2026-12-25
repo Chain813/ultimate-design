@@ -1,4 +1,4 @@
-"""L4 Statutory Planning Solvers Router (`/api/v1/harness-planning`).
+"""L4/L6-A Statutory Planning & Global Regulations Router (`/api/v1/harness-planning`).
 
 Endpoints:
 - POST /api/v1/harness-planning/sunlight-fire
@@ -6,17 +6,26 @@ Endpoints:
 - POST /api/v1/harness-planning/district-fabric
 - POST /api/v1/harness-planning/rural-village
 - GET  /api/v1/harness-planning/rural-village/plans
+- GET  /api/v1/harness-planning/regulations/packs
+- POST /api/v1/harness-planning/regulations/profile
+- POST /api/v1/harness-planning/regulations/evaluate
+- GET  /api/v1/harness-planning/conditions
+- POST /api/v1/harness-planning/conditions/extract
+- POST /api/v1/harness-planning/conditions/lock          (Human UI Action ONLY)
+- POST /api/v1/harness-planning/conditions/unlock        (Human UI Action ONLY)
+- POST /api/v1/harness-planning/context-buildings/override
 
 Security & Isolation Invariants:
 - Protected by `Depends(verify_session_token)` and bound via `active_project(project_id)`.
-- Strictly READ-ONLY on `workspace.duckdb` (SELECT-only under project locks).
-- All receipts & rural village plans persist exclusively inside `<project_dir>/harness-proposals.duckdb`
-  using `_DB_LOCK` and `_DB_CONFIG`.
+- Strictly READ-ONLY on `workspace.duckdb` and `project-materials.duckdb`.
+- All receipts, regulation profiles, planning conditions ledger rows, context overrides & rural plans
+  persist exclusively inside `<project_dir>/harness-proposals.duckdb` using `_DB_LOCK` and `_DB_CONFIG`.
 """
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
 import json
+import math
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -26,10 +35,19 @@ from shapely.ops import unary_union
 from desktop.backend.deps import verify_session_token
 from desktop.backend.harness_figures import maybe_record_tool_figure
 from desktop.backend.harness_planning import (
+    ContextBuildingOverrideStore,
     LEGAL_DISCLAIMER,
+    LocalRegulationProfileStore,
+    PlanningConditionsLedgerStore,
     PlanningReceiptStore,
     RuralVillagePlanStore,
+    evaluate_global_regulations,
+    extract_conditions_from_project_materials,
     extract_geometries,
+    list_global_regulation_packs,
+    load_global_regulation_pack,
+    recommend_global_pack,
+    resolve_effective_planning_conditions,
     solve_district_fabric,
     solve_rural_village_plan,
     solve_sunlight_and_fire,
@@ -56,14 +74,76 @@ class SunlightFireBody(StrictBody):
     buildings: list[dict[str, Any]] = Field(default_factory=list, max_length=500)
     parcel_boundary: dict[str, Any] | None = None
     include_workspace_buildings: StrictBool = True
-    standard_day: Literal["dahan", "dongzhi"] | None = None
+    standard_day: Literal["dahan", "dongzhi", "winter_solstice_north", "winter_solstice_south", "equinox"] | None = None
     climate_zone: Literal["I", "II", "III", "IV", "V", "VI", "VII"] | None = None
     required_hours: float | None = Field(default=None, ge=0.0, le=12.0)
     step_minutes: int = Field(default=15, ge=5, le=60)
     sill_height_m: float = Field(default=0.0, ge=0.0, le=3.0)
     fire_lane_width_m: float | None = Field(default=None, ge=0.0, le=100.0)
+    untagged_context_policy: Literal["conservative_residential", "require_verified_use"] = "conservative_residential"
+    is_old_city_renewal: StrictBool = False
+    check_offsite_impact: StrictBool = True
+    check_fire_rescue_pad: StrictBool = True
     analysis_crs: str | None = Field(default=None, max_length=32)
     persist: StrictBool = True
+
+
+class RegulationProfileBody(StrictBody):
+    project_id: str = Field(min_length=1, max_length=96)
+    pack_id: str = Field(min_length=2, max_length=64)
+    custom_overrides: dict[str, Any] | None = None
+
+
+class GlobalRegulationEvaluateBody(StrictBody):
+    project_id: str = Field(min_length=1, max_length=96)
+    pack_id: str | None = Field(default=None, min_length=2, max_length=64)
+    source: Literal["last_massing", "workspace_buildings", "saved_study", "scene_ir"] | None = None
+    study_id: str | None = Field(default=None, min_length=1, max_length=128)
+    scene_id: str | None = Field(default=None, min_length=1, max_length=128)
+    selected_variant: Literal["A", "B"] | None = None
+    parcel_boundary: dict[str, Any] | None = None
+    buildings: list[dict[str, Any]] = Field(default_factory=list, max_length=500)
+    roads: list[dict[str, Any]] | dict[str, Any] | None = None
+    water_geoms: list[dict[str, Any]] | dict[str, Any] | None = None
+    slope_geoms: list[dict[str, Any]] | dict[str, Any] | None = None
+    open_spaces: list[dict[str, Any]] | dict[str, Any] | None = None
+    front_road_width_m: float | None = Field(default=None, gt=0.0, le=200.0)
+    surface_areas_m2: dict[str, float] | None = None
+    exempt_gfa_m2: float | None = Field(default=None, ge=0.0)
+    pops_area_m2: float | None = Field(default=None, ge=0.0)
+    arcade_frontage_ratio_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    slope_height_m: float | None = Field(default=None, ge=0.0, le=1000.0)
+    custom_overrides: dict[str, Any] | None = None
+    persist: StrictBool = True
+
+
+class ConditionsExtractBody(StrictBody):
+    project_id: str = Field(min_length=1, max_length=96)
+    material_ids: list[str] | None = Field(default=None, max_length=50)
+    save_draft: StrictBool = True
+
+
+class ConditionsLockBody(StrictBody):
+    project_id: str = Field(min_length=1, max_length=96)
+    conditions: dict[str, Any]
+    provenance: list[dict[str, Any]] = Field(default_factory=list, max_length=300)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class ConditionsUnlockBody(StrictBody):
+    project_id: str = Field(min_length=1, max_length=96)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class ContextBuildingOverrideItemBody(StrictBody):
+    building_id: str = Field(min_length=1, max_length=96)
+    sensitivity: Literal["residential", "special_sensitive", "commercial_exempt"]
+    note: str | None = Field(default=None, max_length=500)
+
+
+class ContextBuildingOverridesBody(StrictBody):
+    project_id: str = Field(min_length=1, max_length=96)
+    overrides: list[ContextBuildingOverrideItemBody] = Field(min_length=1, max_length=500)
 
 
 class ThreeLinesBody(StrictBody):
@@ -214,16 +294,165 @@ def _read_workspace_buildings(
                 gj = json.loads(raw_gj)
             except Exception:
                 continue
-            out.append({
+            rec: dict[str, Any] = {
                 "building_id": bid_str,
                 "name": f"现状建筑 {bid}",
                 "geometry": gj,
                 "height_m": hm,
                 "floors": fl,
                 "role": role,
-                "is_residential": role == "proposed",
-            })
+                "use_verified": role == "proposed",
+            }
+            if role == "proposed":
+                rec["is_residential"] = True
+            out.append(rec)
     return out
+
+
+def _expand_context_overrides_map(raw_map: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    expanded = dict(raw_map)
+    for key, val in raw_map.items():
+        if key.startswith("ws_bldg_"):
+            bare = key[len("ws_bldg_") :]
+            if bare and bare not in expanded:
+                expanded[bare] = val
+        else:
+            prefixed = f"ws_bldg_{key}"
+            if prefixed not in expanded:
+                expanded[prefixed] = val
+    return expanded
+
+
+def _read_workspace_boundary_geom(engine, pid: str) -> dict[str, Any] | None:
+    """Strictly read-only lookup of first valid polygon in `main.boundary`."""
+    conn = engine._get_connection(pid)
+    with closing(conn.cursor()) as db:
+        if not _table_exists(db, "boundary"):
+            return None
+        if "geom" not in _table_columns(db, "boundary"):
+            return None
+        row = db.execute(
+            "SELECT ST_AsGeoJSON(geom) FROM main.boundary WHERE geom IS NOT NULL AND ST_IsValid(geom) LIMIT 1"
+        ).fetchone()
+        if row and row[0]:
+            try:
+                return json.loads(row[0])
+            except Exception:
+                return None
+    return None
+
+
+def _read_workspace_water(
+    engine,
+    pid: str,
+    *,
+    bbox: tuple[float, float, float, float] | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    """Strictly read-only query of optional `main.water` from workspace.duckdb."""
+    conn = engine._get_connection(pid)
+    out: list[dict[str, Any]] = []
+    with closing(conn.cursor()) as db:
+        if not _table_exists(db, "water"):
+            return out
+        if "geom" not in _table_columns(db, "water"):
+            return out
+        if bbox is not None:
+            rows = db.execute(
+                "SELECT ST_AsGeoJSON(geom) FROM main.water "
+                "WHERE geom IS NOT NULL AND ST_IsValid(geom) "
+                "AND ST_Intersects(geom, ST_MakeEnvelope(?, ?, ?, ?)) LIMIT ?",
+                [bbox[0], bbox[1], bbox[2], bbox[3], int(limit)],
+            ).fetchall()
+        else:
+            rows = db.execute(
+                "SELECT ST_AsGeoJSON(geom) FROM main.water WHERE geom IS NOT NULL AND ST_IsValid(geom) LIMIT ?",
+                [int(limit)],
+            ).fetchall()
+        for (raw_gj,) in rows:
+            if not raw_gj:
+                continue
+            try:
+                out.append(json.loads(raw_gj))
+            except Exception:
+                continue
+    return out
+
+
+def _read_workspace_site_centroid_and_codes(
+    engine,
+    pid: str,
+    *,
+    fallback_geoms: list[Any] | None = None,
+) -> tuple[float | None, float | None, str | None, str | None]:
+    """Strictly read-only lookup of (lon, lat, province_code, country_code) for global pack auto-recommendation."""
+    lon: float | None = None
+    lat: float | None = None
+    province_code: str | None = None
+    country_code: str | None = None
+
+    geoms: list[Any] = []
+    for raw_g in fallback_geoms or []:
+        if raw_g is None:
+            continue
+        try:
+            geoms.extend(extract_geometries(raw_g))
+        except _GEOM_ERRORS:
+            continue
+
+    conn = engine._get_connection(pid)
+    with closing(conn.cursor()) as db:
+        if not geoms:
+            for tbl in ("boundary", "plots", "buildings"):
+                if not _table_exists(db, tbl) or "geom" not in _table_columns(db, tbl):
+                    continue
+                rows = db.execute(
+                    f'SELECT ST_AsGeoJSON(geom) FROM main."{tbl}" WHERE geom IS NOT NULL AND ST_IsValid(geom) LIMIT 20'
+                ).fetchall()
+                for (raw_gj,) in rows:
+                    if not raw_gj:
+                        continue
+                    try:
+                        geoms.extend(extract_geometries(json.loads(raw_gj)))
+                    except Exception:
+                        continue
+                if geoms:
+                    break
+
+        if _table_exists(db, "stage_bus"):
+            sb_cols = _table_columns(db, "stage_bus")
+            if {"stage_code", "key", "payload_json"} <= sb_cols:
+                rows = db.execute(
+                    "SELECT payload_json FROM main.stage_bus WHERE stage_code='00' AND key IN ('site_info', 'project_info') LIMIT 4"
+                ).fetchall()
+                for (raw_p,) in rows:
+                    if not isinstance(raw_p, str) or not raw_p.strip():
+                        continue
+                    try:
+                        parsed = json.loads(raw_p)
+                    except Exception:
+                        continue
+                    if not isinstance(parsed, dict):
+                        continue
+                    if not province_code:
+                        pc = parsed.get("province_code") or parsed.get("adcode")
+                        if pc is not None and str(pc).strip():
+                            province_code = str(pc).strip()
+                    if not country_code:
+                        cc = parsed.get("country_code")
+                        if cc is not None and str(cc).strip():
+                            country_code = str(cc).strip().upper()
+
+    if geoms:
+        try:
+            c = unary_union(geoms).centroid
+            if math.isfinite(c.x) and math.isfinite(c.y):
+                lon = float(c.x)
+                lat = float(c.y)
+        except Exception:
+            pass
+
+    return lon, lat, province_code, country_code
 
 
 def _read_workspace_plots(engine, pid: str, *, limit: int = 200) -> list[dict[str, Any]]:
@@ -424,6 +653,15 @@ def post_sunlight_fire(body: SunlightFireBody) -> dict[str, Any]:
             else:
                 proposed = _read_workspace_buildings(engine, pid, role="proposed")
 
+        raw_overrides = ContextBuildingOverrideStore(folder, pid).get_overrides_map()
+        overrides_map = _expand_context_overrides_map(raw_overrides)
+        eff_cond, locked_meta = resolve_effective_planning_conditions(
+            folder,
+            pid,
+            {"is_old_city_renewal": body.is_old_city_renewal},
+        )
+        eff_old_city = bool(eff_cond.get("is_old_city_renewal", body.is_old_city_renewal))
+
         try:
             result = solve_sunlight_and_fire(
                 proposed,
@@ -436,11 +674,42 @@ def post_sunlight_fire(body: SunlightFireBody) -> dict[str, Any]:
                 sill_height_m=body.sill_height_m,
                 fire_lane_width_m=body.fire_lane_width_m,
                 analysis_crs=body.analysis_crs,
+                untagged_context_policy=body.untagged_context_policy,
+                is_old_city_renewal=eff_old_city,
+                check_offsite_impact=body.check_offsite_impact,
+                check_fire_rescue_pad=body.check_fire_rescue_pad,
+                context_sensitivity_overrides=overrides_map,
             )
         except (ValueError, *_GEOM_ERRORS) as exc:
             raise HTTPException(422, detail=str(exc)) from exc
 
+        result["locked_conditions_meta"] = locked_meta
+
         if body.persist:
+            off_raw = result.get("offsite_sunlight")
+            pad_raw = result.get("fire_rescue_pad")
+            offsite_summary = (
+                {
+                    "status": off_raw.get("status"),
+                    "policy": off_raw.get("policy"),
+                    "checked_count": off_raw.get("checked_count"),
+                    "impacted_count": off_raw.get("impacted_count"),
+                    "blocked_count": off_raw.get("blocked_count"),
+                    "unverified_impacted_building_ids": list(off_raw.get("unverified_impacted_building_ids") or []),
+                }
+                if isinstance(off_raw, dict)
+                else None
+            )
+            pad_summary = (
+                {
+                    "status": pad_raw.get("status"),
+                    "applicable_highrise_count": pad_raw.get("applicable_highrise_count"),
+                    "passed_count": pad_raw.get("passed_count"),
+                    "blocked_count": pad_raw.get("blocked_count"),
+                }
+                if isinstance(pad_raw, dict)
+                else None
+            )
             try:
                 rec = PlanningReceiptStore(folder, pid).save_receipt(
                     solver_kind="sunlight_fire",
@@ -455,6 +724,10 @@ def post_sunlight_fire(body: SunlightFireBody) -> dict[str, Any]:
                         "min_sunshine_hours": result["sunlight"]["min_sunshine_hours"],
                         "fire_violation_count": result["fire_separation"]["violation_count"],
                         "fire_lane_status": result["fire_lane"]["status"],
+                        "old_city_relaxation_applied": bool(result.get("old_city_relaxation_applied", False)),
+                        "offsite_sunlight": offsite_summary,
+                        "fire_rescue_pad": pad_summary,
+                        "locked_conditions_meta": locked_meta,
                     },
                 )
                 result = {**rec, **result}
@@ -681,4 +954,414 @@ def get_rural_village_plans(
             "project_id": pid,
             "items": items,
             "disclaimer": LEGAL_DISCLAIMER,
+        }
+
+
+# ---------------------------------------------------------------------------
+# 5. Global 12-Jurisdiction Regulation Packs & OP1-OP9 Evaluator (L6-A)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/regulations/packs")
+def get_global_regulation_packs(project_id: str) -> dict[str, Any]:
+    with _project_locked(project_id) as (engine, pid, folder):
+        packs = list_global_regulation_packs()
+        profile = LocalRegulationProfileStore(folder, pid).get_profile()
+        lon, lat, pcode, ccode = _read_workspace_site_centroid_and_codes(engine, pid)
+
+        recommended: dict[str, Any] | None = None
+        if lon is not None and lat is not None:
+            recommended = recommend_global_pack(lon, lat, province_code=pcode, country_code=ccode)
+        elif pcode or ccode:
+            recommended = recommend_global_pack(116.4, 39.9, province_code=pcode, country_code=ccode)
+
+        recommended_pack_id = (
+            str(recommended["pack_id"])
+            if isinstance(recommended, dict) and recommended.get("pack_id")
+            else (str(profile["pack_id"]) if isinstance(profile, dict) else "cn_east_yangtze")
+        )
+        active_pack_id = str(profile["pack_id"]) if isinstance(profile, dict) else recommended_pack_id
+        custom_overrides = dict(profile.get("custom_overrides") or {}) if isinstance(profile, dict) else {}
+        hemisphere = recommended.get("hemisphere") if (isinstance(recommended, dict) and lat is not None) else None
+
+        return {
+            "project_id": pid,
+            "active_pack_id": active_pack_id,
+            "recommended_pack_id": recommended_pack_id,
+            "hemisphere": hemisphere,
+            "site_latitude_deg": round(lat, 5) if lat is not None else None,
+            "packs": packs,
+            "custom_overrides": custom_overrides,
+        }
+
+
+@router.post("/regulations/profile")
+def post_global_regulation_profile(body: RegulationProfileBody) -> dict[str, Any]:
+    with _project_locked(body.project_id) as (_engine, pid, folder):
+        try:
+            load_global_regulation_pack(body.pack_id, overrides=body.custom_overrides)
+            saved = LocalRegulationProfileStore(folder, pid).save_profile(
+                body.pack_id,
+                custom_overrides=body.custom_overrides,
+            )
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+        except StoreError as exc:
+            raise HTTPException(exc.status_code, detail=exc.code) from exc
+
+        profile_view = {
+            "project_id": pid,
+            "pack_id": saved["pack_id"],
+            "custom_overrides": saved["custom_overrides"],
+            "updated_at": saved["updated_at"],
+        }
+        return {
+            "project_id": pid,
+            "pack_id": saved["pack_id"],
+            "custom_overrides": saved["custom_overrides"],
+            "updated_at": saved["updated_at"],
+            "profile": profile_view,
+            "effective_pack": saved["effective_pack"],
+        }
+
+
+def _load_massing_buildings_for_eval(
+    folder,
+    pid: str,
+    *,
+    study_id: str | None = None,
+    selected_variant: str = "A",
+) -> list[dict[str, Any]]:
+    try:
+        from desktop.backend.harness_s4.engine import MassingStudyStore
+
+        studies = MassingStudyStore(folder, pid).list_studies(limit=20)
+        chosen = next((s for s in studies if s.get("study_id") == study_id), studies[0] if studies else None)
+        if not chosen:
+            return []
+        comp = chosen.get("comparison") or {}
+        var = comp.get("variant_b" if selected_variant.upper() == "B" else "variant_a") or {}
+        fc = var.get("features") or {}
+        out: list[dict[str, Any]] = []
+        for feat in fc.get("features") or []:
+            props = feat.get("properties") or {}
+            if props.get("op") == "massing" and isinstance(feat.get("geometry"), dict):
+                out.append({
+                    "building_id": str(props.get("feature_ref") or f"bldg_{len(out) + 1}"),
+                    "height_m": float(props.get("height_m") or 12.0),
+                    "floors": int(props.get("top_floors") or props.get("floors") or 3),
+                    "role": "proposed",
+                    "geometry": feat["geometry"],
+                })
+        return out
+    except Exception:
+        return []
+
+
+def _load_scene_buildings_for_eval(folder, pid: str, *, scene_id: str | None = None) -> list[dict[str, Any]]:
+    try:
+        from desktop.backend.harness_modeling.scene_ir import SceneIRStore, scene_ir_to_wgs84_overlay
+
+        store = SceneIRStore(folder, pid)
+        scene = store.get_scene(scene_id) if scene_id else None
+        if scene is None:
+            recent = store.list_scenes(limit=1)
+            if recent:
+                scene = store.get_scene(str(recent[0]["scene_id"]))
+        if not isinstance(scene, dict):
+            return []
+        fc = scene_ir_to_wgs84_overlay(scene)
+        out: list[dict[str, Any]] = []
+        for feat in (fc.get("features") or []):
+            props = feat.get("properties") or {}
+            geom = feat.get("geometry")
+            if props.get("layer") == "building" and isinstance(geom, dict):
+                out.append({
+                    "building_id": str(props.get("building_id") or feat.get("id") or f"scene_bldg_{len(out) + 1}"),
+                    "name": str(props.get("name") or ""),
+                    "height_m": props.get("height_m"),
+                    "floors": props.get("floors"),
+                    "role": props.get("role") or "proposed",
+                    "geometry": geom,
+                })
+        return out
+    except Exception:
+        return []
+
+
+@router.post("/regulations/evaluate")
+def post_evaluate_global_regulations(body: GlobalRegulationEvaluateBody) -> dict[str, Any]:
+    with _project_locked(body.project_id) as (engine, pid, folder):
+        buildings = list(body.buildings)
+        if not buildings:
+            if body.study_id or body.source == "saved_study":
+                buildings = _load_massing_buildings_for_eval(
+                    folder,
+                    pid,
+                    study_id=body.study_id,
+                    selected_variant=str(body.selected_variant or "A"),
+                )
+            elif body.scene_id or body.source == "scene_ir":
+                buildings = _load_scene_buildings_for_eval(folder, pid, scene_id=body.scene_id)
+            if not buildings:
+                buildings = _read_workspace_buildings(engine, pid, role="proposed")
+
+        parcel_boundary = body.parcel_boundary
+        if parcel_boundary is None:
+            ws_plots = _read_workspace_plots(engine, pid, limit=5)
+            if ws_plots and isinstance(ws_plots[0].get("geometry"), dict):
+                parcel_boundary = ws_plots[0]["geometry"]
+            else:
+                parcel_boundary = _read_workspace_boundary_geom(engine, pid)
+
+        geom_items = list(buildings)
+        if isinstance(parcel_boundary, dict):
+            geom_items.append({"geometry": parcel_boundary})
+        bbox = _wgs_bbox_from_items(geom_items, pad_deg=0.002)
+
+        roads = body.roads
+        if roads is None:
+            ws_roads = _read_workspace_roads(engine, pid, bbox=bbox)
+            if ws_roads:
+                roads = ws_roads
+
+        water_geoms = body.water_geoms
+        if water_geoms is None:
+            ws_water = _read_workspace_water(engine, pid, bbox=bbox)
+            if ws_water:
+                water_geoms = ws_water
+
+        profile = LocalRegulationProfileStore(folder, pid).get_profile()
+        fallback_geoms = [parcel_boundary] if parcel_boundary is not None else []
+        lon, lat, pcode, ccode = _read_workspace_site_centroid_and_codes(engine, pid, fallback_geoms=fallback_geoms)
+
+        if body.pack_id:
+            resolved_pack_id = body.pack_id
+        elif isinstance(profile, dict) and profile.get("pack_id"):
+            resolved_pack_id = str(profile["pack_id"])
+        elif lon is not None and lat is not None:
+            resolved_pack_id = str(recommend_global_pack(lon, lat, province_code=pcode, country_code=ccode)["pack_id"])
+        elif pcode or ccode:
+            resolved_pack_id = str(
+                recommend_global_pack(116.4, 39.9, province_code=pcode, country_code=ccode)["pack_id"]
+            )
+        else:
+            resolved_pack_id = "cn_east_yangtze"
+
+        merged_overrides: dict[str, Any] = {}
+        if isinstance(profile, dict) and profile.get("pack_id") == resolved_pack_id:
+            if isinstance(profile.get("custom_overrides"), dict):
+                merged_overrides.update(profile["custom_overrides"])
+        if isinstance(body.custom_overrides, dict):
+            merged_overrides.update(body.custom_overrides)
+
+        try:
+            result = evaluate_global_regulations(
+                pack_id=resolved_pack_id,
+                parcel_boundary=parcel_boundary,
+                buildings=buildings,
+                roads=roads,
+                water_geoms=water_geoms,
+                slope_geoms=body.slope_geoms,
+                open_spaces=body.open_spaces,
+                front_road_width_m=body.front_road_width_m,
+                surface_areas_m2=body.surface_areas_m2,
+                exempt_gfa_m2=body.exempt_gfa_m2,
+                pops_area_m2=body.pops_area_m2,
+                arcade_frontage_ratio_pct=body.arcade_frontage_ratio_pct,
+                slope_height_m=body.slope_height_m,
+                custom_overrides=merged_overrides or None,
+                folder=folder,
+                project_id=pid,
+            )
+        except (ValueError, FileNotFoundError, *_GEOM_ERRORS) as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+
+        # Ensure summary exposes both canonical (*_count / total_operators) and compact (total/ok/blocked/insufficient_data) keys
+        op_results = result.get("operator_results") or []
+        summary = dict(result.get("summary") or {})
+        not_applicable_count = sum(1 for op in op_results if op.get("applicable") is False)
+        summary["not_applicable_count"] = not_applicable_count
+        summary["total"] = int(summary.get("total_operators", len(op_results)))
+        summary["ok"] = int(summary.get("ok_count", 0))
+        summary["blocked"] = int(summary.get("blocked_count", 0))
+        summary["insufficient_data"] = int(summary.get("insufficient_data_count", 0))
+        result["summary"] = summary
+
+        if body.persist:
+            try:
+                rec = PlanningReceiptStore(folder, pid).save_receipt(
+                    solver_kind="global_regulations",
+                    operator_rev=result["operator_rev"],
+                    status=result["status"],
+                    reason_code=result["reason_code"],
+                    analysis_crs=result["analysis_crs"],
+                    summary={
+                        "pack_id": result["pack_id"],
+                        "pack_title_zh": result.get("pack_title_zh"),
+                        "jurisdiction_family": result.get("jurisdiction_family"),
+                        "total_operators": summary["total"],
+                        "ok_count": summary["ok"],
+                        "blocked_count": summary["blocked"],
+                        "insufficient_data_count": summary["insufficient_data"],
+                        "blocked_operators": summary.get("blocked_operators") or [],
+                        "locked_conditions_meta": result.get("locked_conditions_meta"),
+                    },
+                )
+                result = {**rec, **result}
+            except StoreError as exc:
+                raise HTTPException(exc.status_code, detail=exc.code) from exc
+
+            fig = maybe_record_tool_figure(
+                project_dir=folder,
+                project_id=pid,
+                tool_name="evaluate_global_zoning_envelope",
+                raw_result=result,
+                overlay_geojson=result.get("overlay_geojson"),
+                receipt_id=result.get("receipt_id"),
+                origin="human",
+            )
+            if fig is not None:
+                result["figure"] = fig
+
+        return result
+
+
+# ---------------------------------------------------------------------------
+# 6. Statutory Planning Conditions Ledger (Human-Only Lock) & Context Overrides
+# ---------------------------------------------------------------------------
+
+
+@router.get("/conditions")
+def get_planning_conditions_state(project_id: str) -> dict[str, Any]:
+    with _project_locked(project_id) as (_engine, pid, folder):
+        try:
+            state = PlanningConditionsLedgerStore(folder, pid).get_state()
+            overrides = ContextBuildingOverrideStore(folder, pid).list_overrides()
+        except StoreError as exc:
+            raise HTTPException(exc.status_code, detail=exc.code) from exc
+        return {
+            "project_id": pid,
+            "locked": state["locked"],
+            "latest_draft": state["latest_draft"],
+            "history_count": state["history_count"],
+            "context_overrides": overrides,
+        }
+
+
+@router.post("/conditions/extract")
+def post_extract_planning_conditions(body: ConditionsExtractBody) -> dict[str, Any]:
+    # Verify active project binding first, then release before pm.access() scan to avoid lock contention.
+    with _project_locked(body.project_id) as (engine, pid, folder):
+        bound_engine = engine
+        bound_pid = pid
+        bound_folder = folder
+
+    try:
+        extracted = extract_conditions_from_project_materials(
+            bound_engine,
+            bound_pid,
+            material_ids=body.material_ids,
+        )
+    except LayerConflict:
+        raise HTTPException(409, detail="PROJECT_CHANGED") from None
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+
+    draft_rec: dict[str, Any] | None = None
+    if body.save_draft and int(extracted.get("matched_field_count") or 0) > 0:
+        with _project_locked(body.project_id) as (_engine, pid, folder):
+            try:
+                draft_rec = PlanningConditionsLedgerStore(folder, pid).save_draft(
+                    conditions=extracted["conditions"],
+                    provenance=extracted["provenance"],
+                    note="本地零外发资料库自动抽取草案（待人工审定）",
+                )
+            except ValueError as exc:
+                raise HTTPException(422, detail=str(exc)) from exc
+            except StoreError as exc:
+                raise HTTPException(exc.status_code, detail=exc.code) from exc
+            bound_folder = folder
+
+    return {
+        "project_id": bound_pid,
+        "status": extracted["status"],
+        "reason_code": extracted["reason_code"],
+        "outbound_bytes": 0,
+        "scanned_materials": extracted["scanned_materials"],
+        "matched_field_count": extracted["matched_field_count"],
+        "conditions": extracted["conditions"],
+        "provenance": extracted["provenance"],
+        "draft": draft_rec,
+        "disclaimer": LEGAL_DISCLAIMER,
+    }
+
+
+@router.post("/conditions/lock")
+def post_lock_planning_conditions(body: ConditionsLockBody) -> dict[str, Any]:
+    """Human UI Action ONLY: lock human-verified planning conditions as immutable hard bounds."""
+    with _project_locked(body.project_id) as (_engine, pid, folder):
+        store = PlanningConditionsLedgerStore(folder, pid)
+        try:
+            locked_rec = store.lock_conditions(
+                conditions=body.conditions,
+                provenance=body.provenance,
+                note=body.note,
+                locked_by="human_ui",
+            )
+            state = store.get_state()
+        except ValueError as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+        except StoreError as exc:
+            raise HTTPException(exc.status_code, detail=exc.code) from exc
+
+        return {
+            "project_id": pid,
+            "record": locked_rec,
+            "locked": state["locked"],
+            "latest_draft": state["latest_draft"],
+            "history_count": state["history_count"],
+        }
+
+
+@router.post("/conditions/unlock")
+def post_unlock_planning_conditions(body: ConditionsUnlockBody) -> dict[str, Any]:
+    """Human UI Action ONLY: unlock active planning conditions while keeping append-only audit trail."""
+    with _project_locked(body.project_id) as (_engine, pid, folder):
+        store = PlanningConditionsLedgerStore(folder, pid)
+        try:
+            unlocked_rec = store.unlock_conditions(
+                note=body.note,
+                locked_by="human_ui",
+            )
+            state = store.get_state()
+        except StoreError as exc:
+            raise HTTPException(exc.status_code, detail=exc.code) from exc
+
+        return {
+            "project_id": pid,
+            "record": unlocked_rec,
+            "unlocked": unlocked_rec,
+            "locked": None,
+            "latest_draft": state["latest_draft"],
+            "history_count": state["history_count"],
+        }
+
+
+@router.post("/context-buildings/override")
+def post_context_buildings_override(body: ContextBuildingOverridesBody) -> dict[str, Any]:
+    with _project_locked(body.project_id) as (_engine, pid, folder):
+        store = ContextBuildingOverrideStore(folder, pid)
+        try:
+            updated = store.upsert_overrides(
+                [item.model_dump() for item in body.overrides],
+                verified_by="human_ui",
+            )
+        except StoreError as exc:
+            raise HTTPException(exc.status_code, detail=exc.code) from exc
+
+        return {
+            "project_id": pid,
+            "updated_count": len(body.overrides),
+            "context_overrides": updated,
         }

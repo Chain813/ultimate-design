@@ -112,7 +112,69 @@ def _extract_buildings_for_solver(
     return buildings, parcel_boundary
 
 
+_STANDARD_DAY_ALIASES: dict[str, str] = {
+    "great_cold": "dahan",
+    "winter_solstice": "dongzhi",
+}
+
+
+def _expand_context_overrides(raw_map: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    expanded = dict(raw_map)
+    for key, val in raw_map.items():
+        if key.startswith("ws_bldg_"):
+            bare = key[len("ws_bldg_") :]
+            if bare and bare not in expanded:
+                expanded[bare] = val
+        else:
+            prefixed = f"ws_bldg_{key}"
+            if prefixed not in expanded:
+                expanded[prefixed] = val
+    return expanded
+
+
+def _load_workspace_context_buildings(
+    ctx: ToolContext,
+    *,
+    exclude_ids: set[str],
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    bldg_feats, _ = read_layer_features_ro(ctx, "buildings", limit=limit)
+    out: list[dict[str, Any]] = []
+    for f in bldg_feats:
+        g = f.get("geometry")
+        if not isinstance(g, dict) or g.get("type") not in ("Polygon", "MultiPolygon"):
+            continue
+        raw_id = str(f.get("id") or "").strip()
+        if not raw_id:
+            continue
+        bid = raw_id if raw_id.startswith("ws_bldg_") else f"ws_bldg_{raw_id}"
+        if bid in exclude_ids or raw_id in exclude_ids:
+            continue
+        props = f.get("properties") or {}
+        h = props.get("height_m") or props.get("height")
+        fl = props.get("floors") if props.get("floors") is not None else props.get("floor")
+        height_m = (
+            float(h)
+            if (is_num(h) and float(h) > 0)
+            else (float(fl) * 3.0 if (is_num(fl) and float(fl) > 0) else 12.0)
+        )
+        out.append({
+            "building_id": bid,
+            "name": str(props.get("name") or f"现状建筑 {raw_id}"),
+            "height_m": round(height_m, 3),
+            "floors": int(round(float(fl))) if (is_num(fl) and float(fl) > 0) else max(1, int(round(height_m / 3.0))),
+            "role": "context",
+            "use_verified": False,
+            "geometry": g,
+        })
+    return out
+
+
 def _handle_check_sunlight_and_fire(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from desktop.backend.harness_planning.conditions_ledger import (
+        ContextBuildingOverrideStore,
+        resolve_effective_planning_conditions,
+    )
     from desktop.backend.harness_planning.sunlight_fire import solve_sunlight_and_fire
 
     source = str(args.get("source") or "last_massing")
@@ -130,16 +192,52 @@ def _handle_check_sunlight_and_fire(ctx: ToolContext, args: dict[str, Any]) -> d
             "receipt_id": make_receipt_id("sunlight_fire"),
         }
 
+    prop_ids: set[str] = set()
+    for b in buildings:
+        bid = str(b.get("building_id") or b.get("id") or "").strip()
+        if bid:
+            prop_ids.add(bid)
+            if bid.startswith("ws_bldg_"):
+                prop_ids.add(bid[len("ws_bldg_") :])
+            else:
+                prop_ids.add(f"ws_bldg_{bid}")
+
+    context_buildings = _load_workspace_context_buildings(ctx, exclude_ids=prop_ids, limit=200)
+
+    raw_overrides: dict[str, dict[str, Any]] = {}
+    if ctx.project_dir and Path(ctx.project_dir).exists():
+        try:
+            raw_overrides = ContextBuildingOverrideStore(ctx.project_dir, ctx.project_id).get_overrides_map()
+        except Exception:
+            raw_overrides = {}
+    overrides_map = _expand_context_overrides(raw_overrides)
+
+    caller_cond: dict[str, Any] = {}
+    if args.get("is_old_city_renewal") is not None:
+        caller_cond["is_old_city_renewal"] = bool(args["is_old_city_renewal"])
+    eff_cond, locked_meta = resolve_effective_planning_conditions(ctx.project_dir, ctx.project_id, caller_cond)
+    eff_old_city = bool(eff_cond.get("is_old_city_renewal"))
+
+    raw_day = args.get("standard_day")
+    norm_day = _STANDARD_DAY_ALIASES.get(str(raw_day).strip().lower(), raw_day) if raw_day else None
+
     res = solve_sunlight_and_fire(
         buildings,
+        context_buildings=context_buildings,
         parcel_boundary=parcel_boundary,
-        standard_day=args.get("standard_day"),
+        standard_day=norm_day,
         climate_zone=args.get("climate_zone"),
         required_hours=args.get("required_hours"),
         step_minutes=int(args.get("step_minutes", 15)),
         fire_lane_width_m=args.get("fire_lane_width_m"),
+        untagged_context_policy=str(args.get("untagged_context_policy") or "conservative_residential"),
+        is_old_city_renewal=eff_old_city,
+        check_offsite_impact=bool(args.get("check_offsite_impact", True)),
+        check_fire_rescue_pad=bool(args.get("check_fire_rescue_pad", True)),
+        context_sensitivity_overrides=overrides_map,
     )
     out = dict(res)
+    out["locked_conditions_meta"] = locked_meta
     out["receipt_id"] = str(out.get("receipt_id") or make_receipt_id("sunlight_fire"))
     if isinstance(out.get("overlay"), dict) and "overlay_geojson" not in out:
         out["overlay_geojson"] = out["overlay"]
@@ -362,6 +460,7 @@ def _handle_check_planning_rules_and_rag(ctx: ToolContext, args: dict[str, Any])
         planning_conditions=merged_cond,
         rag_query=args.get("rag_query"),
         top_k=int(args.get("top_k", 5)),
+        project_dir=ctx.project_dir,
     )
     out = dict(res)
     out["receipt_id"] = make_receipt_id("rules_rag")
@@ -639,11 +738,29 @@ def register(registry: ToolRegistry) -> None:
                     "source": {"type": "string", "enum": ["last_massing", "workspace_buildings", "saved_study"]},
                     "study_id": {"type": "string", "minLength": 1, "maxLength": 128},
                     "selected_variant": {"type": "string", "enum": ["A", "B"]},
-                    "standard_day": {"type": "string", "enum": ["great_cold", "winter_solstice"]},
+                    "standard_day": {
+                        "type": "string",
+                        "enum": [
+                            "great_cold",
+                            "winter_solstice",
+                            "dahan",
+                            "dongzhi",
+                            "winter_solstice_north",
+                            "winter_solstice_south",
+                            "equinox",
+                        ],
+                    },
                     "climate_zone": {"type": "string", "minLength": 1, "maxLength": 32},
                     "required_hours": {"type": "number", "minimum": 0.5, "maximum": 8.0},
                     "fire_lane_width_m": {"type": "number", "minimum": 3.0, "maximum": 20.0},
                     "step_minutes": {"type": "integer", "minimum": 5, "maximum": 60},
+                    "untagged_context_policy": {
+                        "type": "string",
+                        "enum": ["conservative_residential", "require_verified_use"],
+                    },
+                    "is_old_city_renewal": {"type": "boolean"},
+                    "check_offsite_impact": {"type": "boolean"},
+                    "check_fire_rescue_pad": {"type": "boolean"},
                 },
                 "additionalProperties": False,
             },

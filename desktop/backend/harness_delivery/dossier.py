@@ -636,6 +636,8 @@ def _read_proposals_snapshot_ro(
         "negotiation_demand_count": 0,
         "tree_nodes": [],
         "delivery_bundles": [],
+        "locked_planning_conditions": None,
+        "locked_conditions_revision": None,
     }
 
     with mcp._file_ro("harness-proposals.duckdb", use_proposals_lock=True) as db:
@@ -878,6 +880,25 @@ def _read_proposals_snapshot_ro(
                     }
                     for r in rows
                 ]
+            except Exception:
+                pass
+
+        # 8. L6-A planning_conditions_ledger (active human-locked revision only, strictly read-only)
+        if "planning_conditions_ledger" in tables:
+            try:
+                row = db.execute(
+                    """
+                    SELECT revision, status, conditions_json
+                    FROM planning_conditions_ledger
+                    WHERE project_id = ? AND status IN ('locked', 'unlocked')
+                    ORDER BY revision DESC
+                    LIMIT 1
+                    """,
+                    [project_id],
+                ).fetchone()
+                if row and str(row[1]) == "locked":
+                    out["locked_conditions_revision"] = int(row[0])
+                    out["locked_planning_conditions"] = _safe_json_loads(row[2], None)
             except Exception:
                 pass
 
@@ -1637,6 +1658,34 @@ def assemble_delivery_dossier(
 
     # Structured summaries
     statutory_rows = _build_statutory_rows(statutory_receipts, raytrace_3d, massing_study, rural_plan, metric_receipt)
+    global_reg_rec = statutory_receipts.get("global_regulations")
+    statutory_summary: dict[str, Any] = {
+        "locked_planning_conditions": prop_snap.get("locked_planning_conditions"),
+        "locked_conditions_revision": prop_snap.get("locked_conditions_revision"),
+        "global_regulations_receipt": (
+            {
+                "receipt_id": global_reg_rec["receipt_id"],
+                "operator_rev": global_reg_rec["operator_rev"],
+                "status": global_reg_rec["status"],
+                "reason_code": global_reg_rec["reason_code"],
+                "analysis_crs": global_reg_rec.get("analysis_crs"),
+                "summary": global_reg_rec.get("summary") or {},
+                "created_at": global_reg_rec.get("created_at"),
+            }
+            if isinstance(global_reg_rec, dict)
+            else None
+        ),
+        "offsite_sunlight": (
+            sf_sum.get("offsite_sunlight")
+            if isinstance(sf_sum.get("offsite_sunlight"), dict)
+            else None
+        ),
+        "fire_rescue_pad": (
+            sf_sum.get("fire_rescue_pad")
+            if isinstance(sf_sum.get("fire_rescue_pad"), dict)
+            else None
+        ),
+    }
     variant_comparison = _build_variant_comparison(massing_study)
     phasing_summary = _build_phasing_summary(ws_snap, massing_study, tree_nodes)
 
@@ -1771,6 +1820,7 @@ def assemble_delivery_dossier(
         "readiness": readiness,
         "readiness_score_pct": readiness_score_pct,
         "statutory_rows": statutory_rows,
+        "statutory_summary": statutory_summary,
         "variant_comparison": variant_comparison,
         "negotiation_summary": neg_summary,
         "phasing_summary": phasing_summary,

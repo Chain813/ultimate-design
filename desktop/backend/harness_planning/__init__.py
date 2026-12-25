@@ -35,15 +35,24 @@ from desktop.backend.harness_sp1.store import (
 from desktop.backend.harness_sp2.rules_engine import LEGAL_DISCLAIMER
 
 __all__ = [
+    "ContextBuildingOverrideStore",
     "LEGAL_DISCLAIMER",
+    "LocalRegulationProfileStore",
+    "PlanningConditionsLedgerStore",
     "PlanningReceiptStore",
+    "RuralVillagePlanStore",
     "build_analysis_plane",
+    "evaluate_global_regulations",
+    "extract_conditions_from_project_materials",
     "extract_geometries",
+    "list_global_regulation_packs",
+    "load_global_regulation_pack",
+    "recommend_global_pack",
+    "resolve_effective_planning_conditions",
     "solve_district_fabric",
     "solve_rural_village_plan",
     "solve_sunlight_and_fire",
     "solve_three_lines_compliance",
-    "RuralVillagePlanStore",
 ]
 
 
@@ -274,4 +283,17 @@ from desktop.backend.harness_planning.district_fabric import solve_district_fabr
 from desktop.backend.harness_planning.rural_village import (  # noqa: E402
     RuralVillagePlanStore,
     solve_rural_village_plan,
+)
+from desktop.backend.harness_planning.conditions_ledger import (  # noqa: E402
+    ContextBuildingOverrideStore,
+    PlanningConditionsLedgerStore,
+    extract_conditions_from_project_materials,
+    resolve_effective_planning_conditions,
+)
+from desktop.backend.harness_planning.local_regulations import (  # noqa: E402
+    LocalRegulationProfileStore,
+    evaluate_global_regulations,
+    list_global_regulation_packs,
+    load_global_regulation_pack,
+    recommend_global_pack,
 )

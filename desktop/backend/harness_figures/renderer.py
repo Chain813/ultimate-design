@@ -51,6 +51,8 @@ VISUAL_TOOL_SPECS: dict[str, tuple[str, str, str]] = {
     "evaluate_s4_massing": ("S4 参数化体块推敲", "spatial", "#1D4ED8"),
     "optimize_s4_massing_params": ("S4 体块多目标优化", "spatial", "#1D4ED8"),
     "check_sunlight_and_fire": ("日照时长与消防间距校核", "spatial", "#D97706"),
+    "evaluate_global_zoning_envelope": ("全球规划法系与 9 大几何算子校核", "spatial", "#0071E3"),
+    "compare_dual_track_sunlight_audit": ("双轨场内外日照不恶化终审对比", "spatial", "#D97706"),
     "check_three_lines_compliance": ("三区三线合规核查", "spatial", "#DC2626"),
     "check_district_fabric": ("多地块片区肌理协调", "spatial", "#4F46E5"),
     "evaluate_rural_village_plan": ("多规合一村庄规划评估", "spatial", "#15803D"),

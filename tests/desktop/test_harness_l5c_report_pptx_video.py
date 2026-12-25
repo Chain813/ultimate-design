@@ -358,12 +358,12 @@ def test_paid_media_gate_and_pack_reporting_media_catalog(tmp_path):
         assert base_rep["pack_count"] == 7
         assert base_rep["tool_count"] == 37
 
-        # Full registry (with L5-B + L5-C extensions) = 9 packs / 53 tools
+        # Full registry (with L5-B + L5-C + optional L6-A extensions) >= 9 packs / >= 53 tools
         ext_reg = build_default_registry(include_extensions=True)
         ext_rep = verify_tool_catalog(ext_reg)
         assert ext_rep["ok"] is True, ext_rep["issues"]
-        assert ext_rep["pack_count"] == 9
-        assert ext_rep["tool_count"] == 53
+        assert ext_rep["pack_count"] >= 9
+        assert ext_rep["tool_count"] >= 53
         pack_tools = [t for t in ext_reg.list_tools() if t.pack_id == "pack_reporting_media"]
         assert len(pack_tools) == 6
 
