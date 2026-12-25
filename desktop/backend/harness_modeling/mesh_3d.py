@@ -32,10 +32,11 @@ from desktop.backend.harness_modeling.scene_ir import (
 from desktop.backend.harness_planning.sunlight_fire import (
     MIN_SOLAR_ALTITUDE_DEG,
     STANDARD_DAYS,
+    _resolve_hemisphere,
     solar_position,
 )
 
-RAYTRACE_3D_REV = "l5b-raytrace-3d.v1"
+RAYTRACE_3D_REV = "l6a-raytrace-3d.v2"
 
 
 def _load_trimesh():
@@ -735,14 +736,23 @@ def _raycast_mesh_list_any(
     return hit
 
 
-def _sample_south_facade_points_3d(building: dict[str, Any]) -> list[tuple[float, float, float]]:
-    """Sample 3D south-facing window points (podium sill + optional tower sill), nudged 0.15m outward."""
+def _sample_south_facade_points_3d(
+    building: dict[str, Any],
+    *,
+    site_lat_deg: float = 35.0,
+) -> list[tuple[float, float, float]]:
+    """Sample 3D equator-facing window points (podium sill + optional tower sill), nudged 0.15m outward.
+
+    Northern/Equatorial (`site_lat_deg >= 0.0`): South-facing (`ny < -0.25`, fallback `miny - 0.15`).
+    Southern (`site_lat_deg < 0.0`): North-facing (`ny > 0.25`, fallback `maxy + 0.15`).
+    """
     pts: list[tuple[float, float, float]] = []
+    is_south_hem = float(site_lat_deg) < 0.0
 
     def _add_poly_samples(poly: Polygon, z_val: float) -> None:
         p = orient(poly, sign=1.0)
         coords = list(p.exterior.coords)
-        found_south = False
+        found_equatorward = False
         for i in range(len(coords) - 1):
             x0, y0 = coords[i][0], coords[i][1]
             x1, y1 = coords[i + 1][0], coords[i + 1][1]
@@ -751,15 +761,18 @@ def _sample_south_facade_points_3d(building: dict[str, Any]) -> list[tuple[float
             if seg_len < 0.5:
                 continue
             nx, ny = ey / seg_len, -ex / seg_len
-            if ny < -0.25:  # South-facing
-                found_south = True
+            if (ny > 0.25) if is_south_hem else (ny < -0.25):
+                found_equatorward = True
                 n_pts = max(2, min(7, int(math.ceil(seg_len / 6.0)) + 1))
                 for k in range(n_pts):
                     frac = (k + 0.5) / n_pts
                     pts.append((x0 + frac * ex + 0.15 * nx, y0 + frac * ey + 0.15 * ny, z_val))
-        if not found_south:
-            minx, miny, maxx, _ = p.bounds
-            pts.append(((minx + maxx) * 0.5, miny - 0.15, z_val))
+        if not found_equatorward:
+            minx, miny, maxx, maxy = p.bounds
+            if is_south_hem:
+                pts.append(((minx + maxx) * 0.5, maxy + 0.15, z_val))
+            else:
+                pts.append(((minx + maxx) * 0.5, miny - 0.15, z_val))
 
     podium_poly = _ring_to_polygon(building.get("footprint_local_m") or [], building.get("holes_local_m"))
     if podium_poly is not None:
@@ -803,7 +816,9 @@ def raytrace_scene_3d(
     doc = normalize_scene_ir(scene_ir)
     day_key = str(standard_day or "dahan").strip().lower()
     if day_key not in STANDARD_DAYS:
-        raise ValueError(f"Unsupported standard_day: {standard_day!r} (expected 'dahan' or 'dongzhi')")
+        raise ValueError(
+            f"Unsupported standard_day: {standard_day!r} (expected one of {sorted(STANDARD_DAYS)})"
+        )
     day_cfg = STANDARD_DAYS[day_key]
     req_h = float(required_hours) if required_hours is not None else float(day_cfg["default_required_hours"])
     step_min = max(5, min(60, int(step_minutes)))
@@ -812,8 +827,11 @@ def raytrace_scene_3d(
     crs_epsg = str(meta.get("crs_epsg") or "EPSG:4544")
     origin = (doc.get("transform") or {}).get("translate") or meta.get("local_origin_m") or [0.0, 0.0, 0.0]
     ox, oy = float(origin[0]), float(origin[1])
-    site_lat = float(meta.get("site_latitude_deg") or 30.67)
-    site_lon = float(meta.get("site_longitude_deg") or 104.08)
+    raw_lat = meta.get("site_latitude_deg")
+    site_lat = float(raw_lat) if raw_lat is not None else 30.67
+    raw_lon = meta.get("site_longitude_deg")
+    site_lon = float(raw_lon) if raw_lon is not None else 104.08
+    hemisphere = _resolve_hemisphere(site_lat)
 
     buildings = doc.get("buildings") or []
     if not buildings:
@@ -825,6 +843,7 @@ def raytrace_scene_3d(
             "scene_id": doc.get("scene_id"),
             "site_latitude_deg": round(site_lat, 5),
             "site_longitude_deg": round(site_lon, 5),
+            "hemisphere": hemisphere,
             "standard_day": day_key,
             "required_hours": req_h,
             "step_minutes": step_min,
@@ -836,6 +855,13 @@ def raytrace_scene_3d(
                 "blocked_count": 0,
                 "min_sunshine_hours": None,
                 "avg_sunshine_hours": None,
+                "buildings": [],
+            },
+            "offsite_sunlight_3d": {
+                "status": "insufficient_data",
+                "checked_count": 0,
+                "impacted_count": 0,
+                "blocked_count": 0,
                 "buildings": [],
             },
             "svf_3d": {
@@ -861,6 +887,7 @@ def raytrace_scene_3d(
     parts, mesh_stats = _compile_scene_parts(doc)
     # Group building meshes for fast raycasting & per-building identification
     bldg_mesh_entries: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    existing_mesh_entries: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
     meshes_by_bid: dict[str, list[tuple[np.ndarray, np.ndarray, np.ndarray]]] = {}
     for p in parts:
         bid = p.get("building_id")
@@ -873,6 +900,8 @@ def raytrace_scene_3d(
         bounds = np.asarray(mesh.bounds, dtype=np.float64)
         entry = (bounds[0], bounds[1], tris)
         bldg_mesh_entries.append(entry)
+        if str(p.get("role") or "").strip().lower() == "existing":
+            existing_mesh_entries.append(entry)
         meshes_by_bid.setdefault(str(bid), []).append(entry)
 
     inv = Transformer.from_crs(crs_epsg, "EPSG:4326", always_xy=True).transform
@@ -923,7 +952,7 @@ def raytrace_scene_3d(
 
     for b in targets:
         bid = str(b["building_id"])
-        sample_pts = _sample_south_facade_points_3d(b)
+        sample_pts = _sample_south_facade_points_3d(b, site_lat_deg=site_lat)
         if not sample_pts or n_sun == 0:
             sun_h, avg_h, max_h = 0.0, 0.0, 0.0
         else:
@@ -978,6 +1007,80 @@ def raytrace_scene_3d(
 
     sun_status = "blocked" if blocked_count > 0 else ("ok" if sunlight_rows else "insufficient_data")
     avg_sun_h = round(sum(all_bldg_avgs) / len(all_bldg_avgs), 2) if all_bldg_avgs else None
+
+    # ------------------------------------------------------------------
+    # 1b. True 3D Two-Pass Off-Site Sunlight Non-Worsening (`role == "existing"`)
+    # ------------------------------------------------------------------
+    existing_bldgs = [
+        b for b in buildings
+        if str(b.get("role") or "").strip().lower() == "existing"
+        and str(b.get("sensitivity") or "").strip().lower() != "commercial_exempt"
+    ]
+    offsite_3d_rows: list[dict[str, Any]] = []
+    offsite_3d_impacted = 0
+    offsite_3d_blocked = 0
+
+    for b in existing_bldgs:
+        bid = str(b["building_id"])
+        sample_pts = _sample_south_facade_points_3d(b, site_lat_deg=site_lat)
+        if not sample_pts or n_sun == 0:
+            base_h, post_h = 0.0, 0.0
+        else:
+            n_pts = len(sample_pts)
+            pts_arr = np.asarray(sample_pts, dtype=np.float64)
+            origins = np.repeat(pts_arr, n_sun, axis=0)
+            dirs = np.tile(sun_dir_arr, (n_pts, 1))
+            base_blocked = _raycast_mesh_list_any(origins, dirs, existing_mesh_entries).reshape(n_pts, n_sun)
+            post_blocked = _raycast_mesh_list_any(origins, dirs, bldg_mesh_entries).reshape(n_pts, n_sun)
+            base_pt_h = np.sum(~base_blocked, axis=1).astype(np.float64) * dt_h
+            post_pt_h = np.sum(~post_blocked, axis=1).astype(np.float64) * dt_h
+            base_h = round(float(np.min(base_pt_h)), 2)
+            post_h = round(float(np.min(post_pt_h)), 2)
+
+        delta_h = round(post_h - base_h, 2)
+        if delta_h < -1e-6:
+            offsite_3d_impacted += 1
+
+        if base_h >= req_h - 1e-6 and post_h < req_h - 1e-6:
+            r_status = "blocked"
+            v_type: str | None = "NEWLY_SUBSTANDARD"
+            offsite_3d_blocked += 1
+        elif base_h < req_h - 1e-6 and post_h < base_h - 1e-6:
+            r_status = "blocked"
+            v_type = "WORSENED_EXISTING_SUBSTANDARD"
+            offsite_3d_blocked += 1
+        else:
+            r_status = "ok"
+            v_type = None
+
+        offsite_3d_rows.append({
+            "building_id": bid,
+            "name": b.get("name", bid),
+            "role": "existing",
+            "total_height_m": b.get("total_height_m"),
+            "sample_point_count": len(sample_pts),
+            "required_hours": req_h,
+            "baseline_hours": base_h,
+            "post_hours": post_h,
+            "delta_hours": delta_h,
+            "status": r_status,
+            "violation_type": v_type,
+        })
+
+    if offsite_3d_blocked > 0:
+        offsite_3d_status = "blocked"
+    elif offsite_3d_rows:
+        offsite_3d_status = "ok"
+    else:
+        offsite_3d_status = "not_applicable"
+
+    offsite_sunlight_3d = {
+        "status": offsite_3d_status,
+        "checked_count": len(offsite_3d_rows),
+        "impacted_count": offsite_3d_impacted,
+        "blocked_count": offsite_3d_blocked,
+        "buildings": offsite_3d_rows,
+    }
 
     # ------------------------------------------------------------------
     # 2. True 3D Upper-Hemisphere Sky View Factor (SVF)
@@ -1183,6 +1286,9 @@ def raytrace_scene_3d(
     if sun_status == "blocked":
         overall_status = "blocked"
         reason_code = "SUNLIGHT_3D_VIOLATION"
+    elif offsite_3d_status == "blocked":
+        overall_status = "blocked"
+        reason_code = "OFFSITE_SUNLIGHT_3D_WORSENED"
     elif vc_result["status"] == "blocked":
         overall_status = "blocked"
         reason_code = "VIEW_CORRIDOR_3D_OBSTRUCTED"
@@ -1195,6 +1301,7 @@ def raytrace_scene_3d(
         "scene_id": doc.get("scene_id"),
         "site_latitude_deg": round(site_lat, 5),
         "site_longitude_deg": round(site_lon, 5),
+        "hemisphere": hemisphere,
         "standard_day": day_key,
         "standard_day_label": day_cfg["label"],
         "required_hours": req_h,
@@ -1209,10 +1316,117 @@ def raytrace_scene_3d(
             "avg_sunshine_hours": avg_sun_h,
             "buildings": sunlight_rows,
         },
+        "offsite_sunlight_3d": offsite_sunlight_3d,
         "svf_3d": svf_summary,
         "view_corridor_3d": vc_result,
         "mesh_stats": mesh_stats,
         "overlay_geojson": {"type": "FeatureCollection", "features": overlay_features},
+    }
+
+
+def compare_25d_vs_3d_sunlight(
+    res_25d: dict[str, Any],
+    res_3d: dict[str, Any],
+    *,
+    tolerance_hours: float = 0.5,
+) -> dict[str, Any]:
+    """Compare matched building sunshine hours between Track-1 (2.5D sweep) and Track-2 (3D Trimesh raytrace)."""
+    tol = max(0.0, float(tolerance_hours))
+    onsite_25d: dict[str, dict[str, Any]] = {}
+    offsite_25d: dict[str, dict[str, Any]] = {}
+    for row in ((res_25d or {}).get("sunlight") or {}).get("buildings") or []:
+        bid = str(row.get("building_id") or "").strip()
+        if bid and row.get("sunshine_hours") is not None:
+            onsite_25d[bid] = {"hours": float(row["sunshine_hours"]), "status": str(row.get("status") or "")}
+    for row in ((res_25d or {}).get("offsite_sunlight") or {}).get("buildings") or []:
+        bid = str(row.get("building_id") or "").strip()
+        if bid and row.get("post_hours") is not None:
+            offsite_25d[bid] = {"hours": float(row["post_hours"]), "status": str(row.get("status") or "")}
+
+    onsite_3d: dict[str, dict[str, Any]] = {}
+    offsite_3d: dict[str, dict[str, Any]] = {}
+    for row in ((res_3d or {}).get("sunlight_3d") or {}).get("buildings") or []:
+        bid = str(row.get("building_id") or "").strip()
+        if bid and row.get("sunshine_hours") is not None:
+            onsite_3d[bid] = {"hours": float(row["sunshine_hours"]), "status": str(row.get("status") or "")}
+    for row in ((res_3d or {}).get("offsite_sunlight_3d") or {}).get("buildings") or []:
+        bid = str(row.get("building_id") or "").strip()
+        if bid and row.get("post_hours") is not None:
+            offsite_3d[bid] = {"hours": float(row["post_hours"]), "status": str(row.get("status") or "")}
+
+    matched: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
+    seen_ids: set[str] = set()
+    for bid, rec25 in onsite_25d.items():
+        rec3d = onsite_3d.get(bid) or offsite_3d.get(bid)
+        if rec3d is not None:
+            matched.append((bid, "onsite", rec25, rec3d))
+            seen_ids.add(bid)
+    for bid, rec25 in offsite_25d.items():
+        if bid in seen_ids:
+            continue
+        rec3d = offsite_3d.get(bid) or onsite_3d.get(bid)
+        if rec3d is not None:
+            matched.append((bid, "offsite", rec25, rec3d))
+            seen_ids.add(bid)
+
+    if not matched:
+        return {
+            "status": "insufficient_data",
+            "matched_building_count": 0,
+            "max_abs_diff_hours": None,
+            "verdict_agreement": None,
+            "discrepancies": [],
+            "summary": "No matched building IDs between Track-1 (2.5D) and Track-2 (3D) sunlight results.",
+        }
+
+    max_abs_diff = 0.0
+    all_verdicts_agree = True
+    discrepancies: list[dict[str, Any]] = []
+
+    for bid, scope, r25, r3d in matched:
+        h25 = r25["hours"]
+        h3d = r3d["hours"]
+        diff = round(h3d - h25, 2)
+        abs_diff = round(abs(h3d - h25), 2)
+        if abs_diff > max_abs_diff:
+            max_abs_diff = abs_diff
+        st25 = r25["status"]
+        st3d = r3d["status"]
+        agrees = st25 == st3d
+        if not agrees:
+            all_verdicts_agree = False
+        if (not agrees) or (abs_diff > tol + 1e-6):
+            discrepancies.append({
+                "building_id": bid,
+                "scope": scope,
+                "hours_25d": round(h25, 2),
+                "hours_3d": round(h3d, 2),
+                "diff_hours": diff,
+                "abs_diff_hours": abs_diff,
+                "status_25d": st25,
+                "status_3d": st3d,
+                "verdict_agrees": agrees,
+            })
+
+    if not all_verdicts_agree:
+        cmp_status = "discrepancy"
+    elif discrepancies:
+        cmp_status = "warning"
+    else:
+        cmp_status = "ok"
+
+    summary = (
+        f"Matched {len(matched)} building(s) across Track-1 (2.5D) and Track-2 (3D): "
+        f"max |Δh| = {max_abs_diff:.2f}h, verdict_agreement={all_verdicts_agree}, "
+        f"discrepancies={len(discrepancies)}."
+    )
+    return {
+        "status": cmp_status,
+        "matched_building_count": len(matched),
+        "max_abs_diff_hours": round(max_abs_diff, 2),
+        "verdict_agreement": all_verdicts_agree,
+        "discrepancies": discrepancies,
+        "summary": summary,
     }
 
 

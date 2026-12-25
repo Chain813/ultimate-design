@@ -51,6 +51,15 @@ class StrictBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+StandardDayLiteral = Literal[
+    "dahan",
+    "dongzhi",
+    "winter_solstice_north",
+    "winter_solstice_south",
+    "equinox",
+]
+
+
 class BuildSceneIRBody(StrictBody):
     project_id: str = Field(min_length=1, max_length=96)
     variant: Literal["A", "B", "C"] = "A"
@@ -69,7 +78,7 @@ class EditSceneIRBody(StrictBody):
 
 class Raytrace3DBody(StrictBody):
     project_id: str = Field(min_length=1, max_length=96)
-    standard_day: Literal["dahan", "dongzhi"] = "dahan"
+    standard_day: StandardDayLiteral = "dahan"
     step_minutes: int = Field(default=15, ge=5, le=60)
     required_hours: float | None = Field(default=None, ge=0.0, le=12.0)
     svf_grid_step_m: float = Field(default=20.0, ge=5.0, le=100.0)
@@ -98,14 +107,14 @@ class CadExportBody(StrictBody):
 class SketchUpExportBody(StrictBody):
     project_id: str = Field(min_length=1, max_length=96)
     scene_id: str | None = Field(default=None, min_length=1, max_length=96)
-    standard_day: Literal["dahan", "dongzhi"] = "dahan"
+    standard_day: StandardDayLiteral = "dahan"
     return_receipt_only: StrictBool = False
 
 
 class BlenderExportBody(StrictBody):
     project_id: str = Field(min_length=1, max_length=96)
     scene_id: str | None = Field(default=None, min_length=1, max_length=96)
-    standard_day: Literal["dahan", "dongzhi"] = "dahan"
+    standard_day: StandardDayLiteral = "dahan"
     run_headless_render: StrictBool = False
     return_receipt_only: StrictBool = False
 
@@ -116,7 +125,7 @@ class BridgeSyncBody(StrictBody):
     host: str = Field(default="127.0.0.1", min_length=1, max_length=64)
     port: int | None = Field(default=None, ge=1024, le=65535)
     bridge_token: str | None = Field(default=None, max_length=128)
-    standard_day: Literal["dahan", "dongzhi"] = "dahan"
+    standard_day: StandardDayLiteral = "dahan"
     camera_preset: str = Field(default="Birdseye_SW", min_length=1, max_length=64)
 
 
