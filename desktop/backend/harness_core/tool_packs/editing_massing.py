@@ -280,7 +280,28 @@ def _handle_run_spatial_op_preview(ctx: ToolContext, args: dict[str, Any]) -> di
     }
 
 
+_STANDARD_DAY_ALIASES: dict[str, str] = {
+    "great_cold": "dahan",
+    "winter_solstice": "dongzhi",
+}
+
+
+def _expand_context_overrides(raw_map: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    expanded = dict(raw_map)
+    for key, val in raw_map.items():
+        if key.startswith("ws_bldg_"):
+            bare = key[len("ws_bldg_") :]
+            if bare and bare not in expanded:
+                expanded[bare] = val
+        else:
+            prefixed = f"ws_bldg_{key}"
+            if prefixed not in expanded:
+                expanded[prefixed] = val
+    return expanded
+
+
 def _handle_evaluate_s4_massing(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from desktop.backend.harness_planning.conditions_ledger import resolve_effective_planning_conditions
     from desktop.backend.harness_s4.engine import (
         build_default_massing_variants,
         evaluate_massing_comparison,
@@ -295,8 +316,13 @@ def _handle_evaluate_s4_massing(ctx: ToolContext, args: dict[str, Any]) -> dict[
             "receipt_id": make_receipt_id("s4_eval"),
         }
 
-    conditions = {**(parcel.get("defaults") or {}), **(args.get("conditions") or {})}
-    defaults = build_default_massing_variants(conditions)
+    raw_conditions = {**(parcel.get("defaults") or {}), **(args.get("conditions") or {})}
+    eff_conditions, locked_meta = resolve_effective_planning_conditions(
+        ctx.project_dir,
+        ctx.project_id,
+        raw_conditions,
+    )
+    defaults = build_default_massing_variants(eff_conditions)
     va = args.get("variant_a") or defaults["variant_a"]
     vb = args.get("variant_b") or defaults["variant_b"]
 
@@ -306,14 +332,16 @@ def _handle_evaluate_s4_massing(ctx: ToolContext, args: dict[str, Any]) -> dict[
         parcel["geometry"],
         parcel["parcel_ref"],
         parcel["name"],
-        conditions,
+        raw_conditions,
         va,
         vb,
         origin="ai",
         protected_geoms=protected,
         auto_repair=bool(args.get("auto_repair", False)),
         include_rag=bool(args.get("include_rag", False)),
+        project_dir=ctx.project_dir,
     )
+    final_locked_meta = comp.get("locked_conditions_meta") or locked_meta
 
     var_a = comp.get("variant_a") or {}
     var_b = comp.get("variant_b") or {}
@@ -323,7 +351,8 @@ def _handle_evaluate_s4_massing(ctx: ToolContext, args: dict[str, Any]) -> dict[
         "parcel_ref": parcel["parcel_ref"],
         "parcel_name": parcel["name"],
         "parcel_geometry": parcel["geometry"],
-        "conditions": comp.get("conditions") or conditions,
+        "conditions": comp.get("conditions") or eff_conditions,
+        "locked_conditions_meta": final_locked_meta,
         "comparison": comp,
         "selected_variant": "A",
     }
@@ -334,7 +363,8 @@ def _handle_evaluate_s4_massing(ctx: ToolContext, args: dict[str, Any]) -> dict[
         "receipt_id": receipt_id,
         "parcel_ref": parcel["parcel_ref"],
         "parcel_name": parcel["name"],
-        "conditions": comp.get("conditions") or conditions,
+        "conditions": comp.get("conditions") or eff_conditions,
+        "locked_conditions_meta": final_locked_meta,
         "variant_a": {
             "status": var_a.get("status"),
             "reason_code": var_a.get("reason_code"),
@@ -356,6 +386,10 @@ def _handle_evaluate_s4_massing(ctx: ToolContext, args: dict[str, Any]) -> dict[
 
 
 def _handle_optimize_s4_massing_params(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from desktop.backend.harness_planning.conditions_ledger import (
+        ContextBuildingOverrideStore,
+        resolve_effective_planning_conditions,
+    )
     from desktop.backend.harness_planning.sunlight_fire import solve_sunlight_and_fire
     from desktop.backend.harness_s4.engine import (
         build_default_massing_variants,
@@ -378,7 +412,12 @@ def _handle_optimize_s4_massing_params(ctx: ToolContext, args: dict[str, Any]) -
         **(cached.get("conditions") or {}),
         **(args.get("conditions") or {}),
     }
-    conditions = sanitize_planning_conditions(raw_conditions)
+    eff_cond_raw, locked_meta = resolve_effective_planning_conditions(
+        ctx.project_dir,
+        ctx.project_id,
+        raw_conditions,
+    )
+    conditions = sanitize_planning_conditions(eff_cond_raw)
     defaults = build_default_massing_variants(conditions)
     base_params = dict(
         args.get("initial_params")
@@ -388,8 +427,20 @@ def _handle_optimize_s4_massing_params(ctx: ToolContext, args: dict[str, Any]) -
     check_sf = bool(args.get("check_sunlight_fire", True))
     max_candidates = int(args.get("max_candidates", 24))
     target_far = float(args["target_far"]) if is_num(args.get("target_far")) else (conditions.get("max_far") or 2.0) * 0.85
+    if is_num(conditions.get("max_far")):
+        target_far = min(target_far, float(conditions["max_far"]))
     climate_zone = args.get("climate_zone")
-    standard_day = args.get("standard_day")
+    raw_day = args.get("standard_day")
+    standard_day = _STANDARD_DAY_ALIASES.get(str(raw_day).strip().lower(), raw_day) if raw_day else None
+
+    raw_overrides: dict[str, dict[str, Any]] = {}
+    if ctx.project_dir and Path(ctx.project_dir).exists():
+        try:
+            raw_overrides = ContextBuildingOverrideStore(ctx.project_dir, ctx.project_id).get_overrides_map()
+        except Exception:
+            raw_overrides = {}
+    overrides_map = _expand_context_overrides(raw_overrides)
+    eff_old_city = bool(eff_cond_raw.get("is_old_city_renewal"))
 
     def _eval_candidate(params: dict[str, Any]) -> dict[str, Any]:
         ev = evaluate_massing_variant(
@@ -413,6 +464,8 @@ def _handle_optimize_s4_massing_params(ctx: ToolContext, args: dict[str, Any]) -
                     parcel_boundary=parcel["geometry"],
                     climate_zone=climate_zone,
                     standard_day=standard_day,
+                    is_old_city_renewal=eff_old_city,
+                    context_sensitivity_overrides=overrides_map,
                 )
                 sl = sf_res.get("sunlight") or {}
                 fs = sf_res.get("fire_separation") or {}
@@ -518,14 +571,16 @@ def _handle_optimize_s4_massing_params(ctx: ToolContext, args: dict[str, Any]) -
         parcel["geometry"],
         parcel["parcel_ref"],
         parcel["name"],
-        conditions,
+        raw_conditions,
         best["params"],
         defaults["variant_b"],
         origin="ai",
         protected_geoms=protected,
         auto_repair=False,
         include_rag=False,
+        project_dir=ctx.project_dir,
     )
+    final_locked_meta = comp.get("locked_conditions_meta") or locked_meta
     receipt_id = make_receipt_id("s4_opt")
     ctx.extra["last_massing_eval"] = {
         "receipt_id": receipt_id,
@@ -533,6 +588,7 @@ def _handle_optimize_s4_massing_params(ctx: ToolContext, args: dict[str, Any]) -
         "parcel_name": parcel["name"],
         "parcel_geometry": parcel["geometry"],
         "conditions": comp.get("conditions") or conditions,
+        "locked_conditions_meta": final_locked_meta,
         "comparison": comp,
         "selected_variant": "A",
     }
@@ -542,6 +598,8 @@ def _handle_optimize_s4_massing_params(ctx: ToolContext, args: dict[str, Any]) -
         "reason_code": "OPTIMIZED_COMPLIANT" if all_ok else "NO_FULLY_COMPLIANT_CANDIDATE",
         "receipt_id": receipt_id,
         "parcel_ref": parcel["parcel_ref"],
+        "conditions": comp.get("conditions") or conditions,
+        "locked_conditions_meta": final_locked_meta,
         "candidates_evaluated": len(candidates),
         "before": {
             "status": baseline["eval"].get("status"),
@@ -567,6 +625,7 @@ def _handle_optimize_s4_massing_params(ctx: ToolContext, args: dict[str, Any]) -
 
 
 def _handle_save_s4_massing_study(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from desktop.backend.harness_planning.conditions_ledger import resolve_effective_planning_conditions
     from desktop.backend.harness_s4.engine import (
         MassingStudyStore,
         build_default_massing_variants,
@@ -575,11 +634,32 @@ def _handle_save_s4_massing_study(ctx: ToolContext, args: dict[str, Any]) -> dic
 
     cached = ctx.extra.get("last_massing_eval") if isinstance(ctx.extra.get("last_massing_eval"), dict) else None
     req_pref = args.get("parcel_ref")
-    if cached and (not req_pref or cached.get("parcel_ref") == req_pref) and not args.get("variant_a") and not args.get("variant_b"):
+    can_use_cache = (
+        cached is not None
+        and (not req_pref or cached.get("parcel_ref") == req_pref)
+        and not args.get("variant_a")
+        and not args.get("variant_b")
+        and not args.get("conditions")
+    )
+    if can_use_cache:
+        _, cur_locked_meta = resolve_effective_planning_conditions(
+            ctx.project_dir,
+            ctx.project_id,
+            cached.get("conditions"),
+        )
+        cached_meta = cached.get("locked_conditions_meta") or {}
+        if cur_locked_meta.get("locked_active") and (
+            cached_meta.get("conditions_digest") != cur_locked_meta.get("conditions_digest")
+            or not cached_meta.get("locked_active")
+        ):
+            can_use_cache = False
+
+    if can_use_cache and cached is not None:
         parcel_ref = cached["parcel_ref"]
         parcel_name = cached["parcel_name"]
         conditions = cached["conditions"]
         comp = cached["comparison"]
+        final_locked_meta = cached.get("locked_conditions_meta") or comp.get("locked_conditions_meta")
     else:
         parcel, protected = _resolve_parcel(ctx, req_pref)
         if parcel is None:
@@ -590,24 +670,33 @@ def _handle_save_s4_massing_study(ctx: ToolContext, args: dict[str, Any]) -> dic
             }
         parcel_ref = parcel["parcel_ref"]
         parcel_name = parcel["name"]
-        conditions = {**(parcel.get("defaults") or {}), **(args.get("conditions") or {})}
-        defaults = build_default_massing_variants(conditions)
-        va = args.get("variant_a") or defaults["variant_a"]
-        vb = args.get("variant_b") or defaults["variant_b"]
+        raw_conditions = {**(parcel.get("defaults") or {}), **(args.get("conditions") or {})}
+        eff_conditions, locked_meta = resolve_effective_planning_conditions(
+            ctx.project_dir,
+            ctx.project_id,
+            raw_conditions,
+        )
+        defaults = build_default_massing_variants(eff_conditions)
+        cached_comp = (cached.get("comparison") or {}) if isinstance(cached, dict) else {}
+        va = args.get("variant_a") or (cached_comp.get("variant_a") or {}).get("params") or defaults["variant_a"]
+        vb = args.get("variant_b") or (cached_comp.get("variant_b") or {}).get("params") or defaults["variant_b"]
         comp = evaluate_massing_comparison(
             ctx.engine,
             ctx.project_id,
             parcel["geometry"],
             parcel_ref,
             parcel_name,
-            conditions,
+            raw_conditions,
             va,
             vb,
             origin="ai",
             protected_geoms=protected,
             auto_repair=False,
             include_rag=False,
+            project_dir=ctx.project_dir,
         )
+        conditions = comp.get("conditions") or eff_conditions
+        final_locked_meta = comp.get("locked_conditions_meta") or locked_meta
 
     boundary_rev, project_ver = resolve_boundary_meta_ro(ctx)
     selected_variant = "B" if str(args.get("selected_variant") or "A").upper() == "B" else "A"
@@ -632,6 +721,7 @@ def _handle_save_s4_massing_study(ctx: ToolContext, args: dict[str, Any]) -> dic
         "tree_node_id": saved.get("tree_node_id"),
         "parcel_ref": parcel_ref,
         "selected_variant": selected_variant,
+        "locked_conditions_meta": final_locked_meta,
         "created_at": saved.get("created_at"),
     }
 

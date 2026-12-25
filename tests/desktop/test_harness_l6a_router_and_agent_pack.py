@@ -13,6 +13,7 @@ from hashlib import sha256
 import io
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 from docx import Document
 from fastapi.testclient import TestClient
@@ -39,6 +40,12 @@ from desktop.backend.harness_planning import (
     PlanningConditionsLedgerStore,
 )
 from desktop.backend.harness_r0 import scope as r0_scope, spatial
+from desktop.backend.harness_s4.engine import (
+    MassingStudyStore,
+    build_default_massing_variants,
+    evaluate_massing_comparison,
+)
+from desktop.backend.harness_sp1.store import WorkingAnchorStore
 from src.core import runtime_adapter, spatial_engine_v2 as spatial_v2
 
 PID = "l6a_task4_site"
@@ -385,6 +392,8 @@ def test_pack_global_regulations_pipeline_figures_and_statutory_injection(tmp_pa
         assert cmp_res["result"]["track1_25d"]["old_city_relaxation_applied"] is True
         assert cmp_res["result"]["track2_3d"] is not None
         assert cmp_res["result"]["comparison"] is not None
+        assert cmp_res["result"]["comparison"]["matched_building_count"] >= 1, cmp_res["result"]["comparison"]
+        assert cmp_res["result"]["comparison"]["status"] != "insufficient_data", cmp_res["result"]["comparison"]
         assert cmp_res["result"].get("figure") is not None
 
         # Verify both figures exist in FigureGalleryStore with PNG + SVG
@@ -656,3 +665,510 @@ def test_harness_planning_l6a_http_endpoints_and_delivery_dossier_sync(tmp_path:
             engine._get_connection(PID)
     finally:
         _close_engine(engine)
+
+
+# ── 4. Spec Gap 1: Real MassingStudy + SceneIR Dual-Track ID Alignment & Override Injection ──
+
+
+def test_dual_track_sunlight_real_study_id_alignment_and_override_injection(tmp_path: Path, monkeypatch):
+    engine, folder, ws_path, ws_sha_before = _seed_workspace_project(tmp_path, monkeypatch)
+    try:
+        parcel_poly = _rect_wgs84(CD_LON, CD_LAT, -45, -35, 45, 35)
+        cond = {"max_far": 2.4, "max_height_m": 24.0, "min_setback_m": 6.0, "max_density_pct": 35.0}
+        defaults = build_default_massing_variants(cond)
+        comp = evaluate_massing_comparison(
+            engine,
+            PID,
+            parcel_poly,
+            "plot_101",
+            "L6A核心地块",
+            cond,
+            defaults["variant_a"],
+            defaults["variant_b"],
+            origin="human",
+            include_rag=False,
+            project_dir=folder,
+        )
+        saved_study = MassingStudyStore(folder, PID).save_study(
+            parcel_ref="plot_101",
+            parcel_name="L6A核心地块",
+            origin="human",
+            conditions=comp["conditions"],
+            comparison=comp,
+            register_tree=False,
+            selected_variant="A",
+        )
+        study_id = saved_study["study_id"]
+
+        # Build real SceneIR from saved MassingStudy (`prop_<ref>`) + workspace buildings (`ex_1`)
+        ir = build_scene_ir_from_project(engine, folder, PID, variant="A", massing_study_id=study_id, title="真实双轨对齐场景")
+        ir_dict = ir.to_dict() if hasattr(ir, "to_dict") else ir
+        saved_ir = SceneIRStore(folder, PID).save_scene(ir_dict)
+        scene_id = saved_ir.get("scene_id") or ir_dict.get("scene_id")
+        scene_before = SceneIRStore(folder, PID).get_scene(scene_id)
+
+        # Case A: default residential context -> both proposed (`prop_mass_*` <-> `mass_*`) AND context (`ex_1` <-> `ws_bldg_1`) match!
+        reg = build_default_registry(include_extensions=True)
+        pipeline = ToolExecutionPipeline(reg)
+        agent_tools = AgentToolRegistry(reg, mode="parcel_massing")
+        agent_tools.load_pack("pack_global_regulations")
+        snap = agent_tools.capture_turn_snapshot()
+        ctx = ToolContext(
+            project_id=PID,
+            project_dir=folder,
+            engine=engine,
+            permission_preset="auto_sandbox",
+            agent_tools=agent_tools,
+        )
+
+        cmp_all = pipeline.execute(
+            "compare_dual_track_sunlight_audit",
+            {"source": "saved_study", "study_id": study_id, "scene_id": scene_id, "step_minutes": 30},
+            ctx,
+            turn_snapshot=snap,
+        )
+        assert cmp_all["status"] in ("ok", "blocked"), cmp_all
+        comparison = cmp_all["result"]["comparison"]
+        assert comparison["matched_building_count"] >= 2, comparison
+        assert comparison["status"] != "insufficient_data", comparison
+
+        # Case B: mark `ws_bldg_1` as `commercial_exempt` -> Track-2 MUST honor override in-memory without mutating stored SceneIR!
+        ContextBuildingOverrideStore(folder, PID).upsert_overrides(
+            [{"building_id": "ws_bldg_1", "sensitivity": "commercial_exempt", "note": "商业豁免"}],
+            verified_by="human_ui",
+        )
+        cmp_exempt = pipeline.execute(
+            "compare_dual_track_sunlight_audit",
+            {"source": "saved_study", "study_id": study_id, "scene_id": scene_id, "step_minutes": 30},
+            ctx,
+            turn_snapshot=snap,
+        )
+        assert cmp_exempt["status"] in ("ok", "blocked"), cmp_exempt
+        assert cmp_exempt["result"]["comparison"]["matched_building_count"] >= 1, cmp_exempt["result"]["comparison"]
+        assert cmp_exempt["result"]["comparison"]["status"] != "insufficient_data"
+        t2_offsite_rows = (cmp_exempt["result"]["track2_3d"].get("offsite_sunlight_3d") or {}).get("buildings") or []
+        assert all(r["building_id"] not in ("ws_bldg_1", "ex_1", "1") for r in t2_offsite_rows), t2_offsite_rows
+
+        # Persisted SceneIR MUST remain unmodified
+        assert SceneIRStore(folder, PID).get_scene(scene_id) == scene_before
+
+        _close_engine(engine)
+        assert sha256(ws_path.read_bytes()).hexdigest() == ws_sha_before
+    finally:
+        _close_engine(engine)
+
+
+# ── 5. Spec Gap 2: Locked Planning Conditions Enforced in S4 Tools (`editing_massing.py`) & `routers/harness_s4.py` ──
+
+
+def test_locked_planning_conditions_enforced_in_s4_tools_and_router(tmp_path: Path, monkeypatch):
+    engine, folder, ws_path, ws_sha_before = _seed_workspace_project(tmp_path, monkeypatch)
+    try:
+        PlanningConditionsLedgerStore(folder, PID).lock_conditions(
+            conditions={
+                "landuse_code": "R21",
+                "max_far": 1.2,
+                "max_height_m": 18.0,
+                "min_setback_m": 10.0,
+                "is_old_city_renewal": True,
+            },
+            note="严控上限回归测试",
+            locked_by="human_ui",
+        )
+
+        reg = build_default_registry(include_extensions=True)
+        pipeline = ToolExecutionPipeline(reg)
+        agent_tools = AgentToolRegistry(reg, mode="parcel_massing")
+        snap = agent_tools.capture_turn_snapshot()
+
+        # 5a. `optimize_s4_massing_params` with relaxed LLM conditions MUST enforce locked bounds!
+        ctx = ToolContext(
+            project_id=PID,
+            project_dir=folder,
+            engine=engine,
+            permission_preset="auto_sandbox",
+            agent_tools=agent_tools,
+        )
+        opt_res = pipeline.execute(
+            "optimize_s4_massing_params",
+            {
+                "parcel_ref": "plot_101",
+                "conditions": {"max_far": 5.0, "max_height_m": 90.0, "min_setback_m": 2.0},
+                "initial_params": {
+                    "layout_type": "courtyard",
+                    "main_floors": 10,
+                    "stepped_high_floors": 12,
+                    "floor_height_m": 3.5,
+                    "setback_m": 3.0,
+                    "coverage_target_pct": 42.0,
+                    "green_open_ratio_pct": 25.0,
+                },
+                "check_sunlight_fire": True,
+                "max_candidates": 24,
+            },
+            ctx,
+            turn_snapshot=snap,
+        )
+        assert opt_res["status"] in ("ok", "blocked"), opt_res
+        opt_payload = opt_res["result"]
+        lmeta = opt_payload.get("locked_conditions_meta") or {}
+        assert lmeta.get("locked_active") is True, opt_payload
+        assert lmeta.get("locked_condition_enforced") is True, opt_payload
+        assert {"max_far", "max_height_m", "min_setback_m"} <= set(lmeta.get("clamped_fields") or [])
+        best_m = opt_payload.get("best_metrics") or {}
+        if opt_res["status"] == "ok":
+            assert best_m["far"] <= 1.2 + 1e-6
+            assert best_m["max_height_m"] <= 18.0 + 1e-6
+            assert best_m["actual_min_setback_m"] >= 10.0 - 1e-6
+        else:
+            # Even if blocked, a candidate exceeding locked bounds must have violations > 0
+            if best_m.get("far", 0) > 1.2 or best_m.get("max_height_m", 0) > 18.0:
+                assert opt_payload["after"]["mass_violations"] >= 1
+
+        # 5b. `evaluate_s4_massing` with `ctx.engine=None` MUST STILL enforce locked bounds via `project_dir`!
+        _close_engine(engine)  # Ensure read-only workspace access cleanly works with engine=None
+        ctx_no_engine = ToolContext(
+            project_id=PID,
+            project_dir=folder,
+            engine=None,
+            permission_preset="auto_sandbox",
+            agent_tools=agent_tools,
+        )
+        eval_res = pipeline.execute(
+            "evaluate_s4_massing",
+            {
+                "parcel_ref": "plot_101",
+                "conditions": {"max_far": 5.0, "max_height_m": 90.0, "min_setback_m": 2.0},
+                "variant_a": {
+                    "layout_type": "courtyard",
+                    "main_floors": 9,
+                    "stepped_high_floors": 9,
+                    "floor_height_m": 3.5,
+                    "setback_m": 3.0,
+                    "coverage_target_pct": 35.0,
+                },
+                "include_rag": False,
+            },
+            ctx_no_engine,
+            turn_snapshot=snap,
+        )
+        assert eval_res["status"] == "blocked", eval_res
+        eval_payload = eval_res["result"]
+        assert (eval_payload.get("locked_conditions_meta") or {}).get("locked_condition_enforced") is True
+        assert "max_height_m" in (eval_payload.get("locked_conditions_meta") or {}).get("clamped_fields", [])
+        assert eval_payload["conditions"]["max_far"] == 1.2
+        assert eval_payload["conditions"]["max_height_m"] == 18.0
+        assert eval_payload["conditions"]["min_setback_m"] == 10.0
+
+        # 5c. `save_s4_massing_study` with `ctx.engine=None` enforces locked conditions and exposes meta
+        save_res = pipeline.execute(
+            "save_s4_massing_study",
+            {
+                "parcel_ref": "plot_101",
+                "conditions": {"max_far": 5.0, "max_height_m": 90.0, "min_setback_m": 2.0},
+                "variant_a": {
+                    "layout_type": "courtyard",
+                    "main_floors": 3,
+                    "stepped_high_floors": 3,
+                    "floor_height_m": 3.2,
+                    "setback_m": 10.0,
+                    "coverage_target_pct": 25.0,
+                },
+                "register_tree": False,
+            },
+            ctx_no_engine,
+            turn_snapshot=snap,
+        )
+        assert save_res["status"] == "ok", save_res
+        assert (save_res["result"].get("locked_conditions_meta") or {}).get("locked_condition_enforced") is True
+
+        # Re-open engine connection for HTTP router checks
+        engine._get_connection(PID)
+        app = backend_main.create_app()
+        with TestClient(app, headers={"X-UD-Token": "test-token"}) as client:
+            backend_main._spatial_warmup_done.wait(10.0)
+
+            # 5d. POST /api/v1/harness-s4/evaluate clamps defaults & enforces locked bounds
+            r_s4_eval = client.post(
+                "/api/v1/harness-s4/evaluate",
+                json={
+                    "project_id": PID,
+                    "parcel_ref": "plot_101",
+                    "conditions": {"max_far": 5.0, "max_height_m": 90.0, "min_setback_m": 2.0},
+                    "auto_repair": False,
+                },
+            )
+            assert r_s4_eval.status_code == 200, r_s4_eval.text
+            s4_eval_data = r_s4_eval.json()
+            assert s4_eval_data["locked_conditions_meta"]["locked_condition_enforced"] is True
+            assert s4_eval_data["conditions"]["max_far"] == 1.2
+            assert s4_eval_data["conditions"]["max_height_m"] == 18.0
+            assert s4_eval_data["conditions"]["min_setback_m"] == 10.0
+            assert s4_eval_data["variant_a"]["metrics"]["max_height_m"] <= 18.0 + 1e-6
+
+            # 5e. POST /api/v1/harness-s4/propose-ai enforces locked bounds in BOTH LLM prompt AND evaluation!
+            monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-l6a-key")
+            with patch("http.client.HTTPSConnection") as https:
+                resp = https.return_value.getresponse.return_value
+                resp.status = 200
+                resp.read.return_value = json.dumps({
+                    "model": "deepseek-chat",
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 90, "total_tokens": 210},
+                    "choices": [{
+                        "message": {
+                            "content": json.dumps({
+                                "variant_a": {
+                                    "layout_type": "courtyard",
+                                    "orientation_deg": 0,
+                                    "setback_m": 3.0,
+                                    "podium_floors": 2,
+                                    "main_floors": 9,
+                                    "stepped_high_floors": 10,
+                                    "floor_height_m": 3.5,
+                                    "coverage_target_pct": 38.0,
+                                    "green_open_ratio_pct": 35.0,
+                                    "program_mix": {"residential_pct": 50, "commercial_pct": 30, "public_service_pct": 20},
+                                    "rationale": "围合院落组织公共绿院。",
+                                },
+                                "variant_b": {
+                                    "layout_type": "point_towers",
+                                    "orientation_deg": 15,
+                                    "setback_m": 10.5,
+                                    "podium_floors": 1,
+                                    "main_floors": 3,
+                                    "stepped_high_floors": 4,
+                                    "floor_height_m": 3.2,
+                                    "coverage_target_pct": 24.0,
+                                    "green_open_ratio_pct": 40.0,
+                                    "program_mix": {"residential_pct": 60, "commercial_pct": 20, "public_service_pct": 20},
+                                    "rationale": "点式布局打通南北通风廊道。",
+                                },
+                            }, ensure_ascii=False)
+                        }
+                    }],
+                }).encode("utf-8")
+
+                r_ai = client.post(
+                    "/api/v1/harness-s4/propose-ai",
+                    json={
+                        "project_id": PID,
+                        "parcel_ref": "plot_101",
+                        "conditions": {"max_far": 5.0, "max_height_m": 90.0, "min_setback_m": 2.0},
+                        "design_goal": "测试锁定上限",
+                        "auto_repair": False,
+                        "allow_remote_summary": True,
+                        "public_data_confirmed": True,
+                    },
+                )
+                assert r_ai.status_code == 200, r_ai.text
+                ai_data = r_ai.json()
+                assert ai_data["locked_conditions_meta"]["locked_condition_enforced"] is True
+                assert ai_data["conditions"]["max_far"] == 1.2
+                assert ai_data["conditions"]["max_height_m"] == 18.0
+                assert ai_data["conditions"]["min_setback_m"] == 10.0
+                # Variant A (10 floors = 35.0m > 18m, setback 3m < 10m) MUST be blocked!
+                assert ai_data["variant_a"]["status"] == "blocked"
+                # Wire payload sent to DeepSeek MUST contain clamped planning_conditions (18.0 / 1.2 / 10.0), NOT 90.0 / 5.0 / 2.0!
+                sent_req = json.loads(https.return_value.request.call_args[0][2].decode("utf-8"))
+                sent_user = json.loads(sent_req["messages"][1]["content"])
+                assert sent_user["planning_conditions"]["max_far"] == 1.2
+                assert sent_user["planning_conditions"]["max_height_m"] == 18.0
+                assert sent_user["planning_conditions"]["min_setback_m"] == 10.0
+
+                # With auto_repair=True, Variant A is bounded-repaired strictly inside locked limits
+                r_ai_repaired = client.post(
+                    "/api/v1/harness-s4/propose-ai",
+                    json={
+                        "project_id": PID,
+                        "parcel_ref": "plot_101",
+                        "conditions": {"max_far": 5.0, "max_height_m": 90.0, "min_setback_m": 2.0},
+                        "design_goal": "测试锁定上限自动收敛",
+                        "auto_repair": True,
+                        "allow_remote_summary": True,
+                        "public_data_confirmed": True,
+                    },
+                )
+                assert r_ai_repaired.status_code == 200, r_ai_repaired.text
+                ai_rep_data = r_ai_repaired.json()
+                assert ai_rep_data["locked_conditions_meta"]["locked_condition_enforced"] is True
+                assert ai_rep_data["variant_a"]["metrics"]["max_height_m"] <= 18.0 + 1e-6
+                assert ai_rep_data["variant_a"]["metrics"]["actual_min_setback_m"] >= 10.0 - 1e-6
+                assert ai_rep_data["variant_a"]["metrics"]["far"] <= 1.2 + 1e-6
+
+        _close_engine(engine)
+        assert sha256(ws_path.read_bytes()).hexdigest() == ws_sha_before
+    finally:
+        _close_engine(engine)
+
+
+# ── 6. Spec Gap 3: Strictly 0-Byte Immutable `harness-proposals.duckdb` on All Read Methods & `inspect` Tool ──
+
+
+def test_readonly_stores_and_inspect_tool_zero_byte_proposals_db_immutability(tmp_path: Path, monkeypatch):
+    engine, folder, ws_path, ws_sha_before = _seed_workspace_project(tmp_path, monkeypatch)
+    try:
+        # Upload a material so project-materials.duckdb exists
+        raw_docx = _make_docx([
+            "规划条件通知书（只读测试）",
+            "用地代码：R21；容积率不大于 2.0；建筑限高 24 米。",
+        ])
+        pm.access(engine, PID, upload=("只读规划条件.docx", raw_docx))
+        pm_path = folder / pm.DB
+        pm_sha_before = sha256(pm_path.read_bytes()).hexdigest()
+
+        # Pre-create `harness-proposals.duckdb` WITHOUT `planning_conditions_ledger`,
+        # `context_building_overrides`, or `local_regulation_profiles` tables!
+        WorkingAnchorStore(folder, PID).create(
+            kind="gate",
+            label="现状入口点",
+            geometry={"type": "Point", "coordinates": [CD_LON, CD_LAT]},
+        )
+        prop_db_path = folder / "harness-proposals.duckdb"
+        assert prop_db_path.is_file()
+        prop_sha_before = sha256(prop_db_path.read_bytes()).hexdigest()
+
+        # 1. Direct store read methods MUST NOT run DDL or mutate `harness-proposals.duckdb`!
+        ledger = PlanningConditionsLedgerStore(folder, PID)
+        assert ledger.get_locked() is None
+        assert ledger.get_latest_draft() is None
+        assert ledger.get_state() == {
+            "project_id": PID,
+            "locked": None,
+            "latest_draft": None,
+            "history_count": 0,
+        }
+        assert ContextBuildingOverrideStore(folder, PID).list_overrides() == []
+        assert LocalRegulationProfileStore(folder, PID).get_profile() is None
+        assert sha256(prop_db_path.read_bytes()).hexdigest() == prop_sha_before
+
+        # 2. `inspect_statutory_planning_conditions` tool (with skip_ledger_write=True isolating tool handler)
+        reg = build_default_registry(include_extensions=True)
+        pipeline = ToolExecutionPipeline(reg)
+        agent_tools = AgentToolRegistry(reg, mode="parcel_massing")
+        agent_tools.load_pack("pack_global_regulations")
+        snap = agent_tools.capture_turn_snapshot()
+        ctx = ToolContext(
+            project_id=PID,
+            project_dir=folder,
+            engine=engine,
+            permission_preset="auto_sandbox",
+            agent_tools=agent_tools,
+            extra={"skip_ledger_write": True},
+        )
+        ins_res = pipeline.execute(
+            "inspect_statutory_planning_conditions",
+            {"include_material_preview": True},
+            ctx,
+            turn_snapshot=snap,
+        )
+        assert ins_res["status"] == "ok", ins_res
+        assert ins_res["result"]["outbound_bytes"] == 0
+        assert ins_res["result"]["material_preview"]["conditions"]["max_far"] == 2.0
+        assert sha256(prop_db_path.read_bytes()).hexdigest() == prop_sha_before
+
+        # 3. HTTP GET /conditions & GET /regulations/packs MUST keep all 3 DBs 0-byte unchanged!
+        app = backend_main.create_app()
+        with TestClient(app, headers={"X-UD-Token": "test-token"}) as client:
+            backend_main._spatial_warmup_done.wait(10.0)
+            _close_engine(engine)
+            ws_sha_before = sha256(ws_path.read_bytes()).hexdigest()
+            engine._get_connection(PID)
+
+            assert client.get("/api/v1/harness-planning/conditions", params={"project_id": PID}).status_code == 200
+            assert client.get("/api/v1/harness-planning/regulations/packs", params={"project_id": PID}).status_code == 200
+
+            assert sha256(prop_db_path.read_bytes()).hexdigest() == prop_sha_before
+            assert sha256(pm_path.read_bytes()).hexdigest() == pm_sha_before
+            _close_engine(engine)
+            assert sha256(ws_path.read_bytes()).hexdigest() == ws_sha_before
+    finally:
+        _close_engine(engine)
+
+
+# ── 7. Spec Gap 4: `POST /regulations/evaluate` `source="last_massing"` & Building Centroid Fallback ──
+
+
+def test_regulations_evaluate_last_massing_and_building_centroid_fallback(tmp_path: Path, monkeypatch):
+    engine, folder, ws_path, ws_sha_before = _seed_workspace_project(tmp_path, monkeypatch)
+    try:
+        # Save a massing study with a distinctive multi-building layout (`point_towers` -> >= 2 buildings vs 1 workspace building)
+        parcel_poly = _rect_wgs84(CD_LON, CD_LAT, -45, -35, 45, 35)
+        cond = {"max_far": 2.0, "max_height_m": 24.0, "min_setback_m": 6.0}
+        defaults = build_default_massing_variants(cond)
+        va_multi = {**defaults["variant_a"], "layout_type": "point_towers", "main_floors": 5, "stepped_high_floors": 6}
+        comp = evaluate_massing_comparison(
+            engine,
+            PID,
+            parcel_poly,
+            "plot_101",
+            "L6A核心地块",
+            cond,
+            va_multi,
+            defaults["variant_b"],
+            origin="human",
+            include_rag=False,
+            project_dir=folder,
+        )
+        MassingStudyStore(folder, PID).save_study(
+            parcel_ref="plot_101",
+            parcel_name="L6A核心地块",
+            origin="human",
+            conditions=comp["conditions"],
+            comparison=comp,
+            register_tree=False,
+            selected_variant="A",
+        )
+
+        # Create a second empty-workspace project (no boundary/plots/buildings/profile) for Tokyo centroid test
+        empty_pid = "l6a_tokyo_empty"
+        engine.create_project(empty_pid, name="东京无底图测试", city="Tokyo", clone_default=False)
+
+        app = backend_main.create_app()
+        with TestClient(app, headers={"X-UD-Token": "test-token"}) as client:
+            backend_main._spatial_warmup_done.wait(10.0)
+
+            # 7a. `source="last_massing"` loads the saved massing study buildings (not just workspace fallback)
+            r_last = client.post(
+                "/api/v1/harness-planning/regulations/evaluate",
+                json={
+                    "project_id": PID,
+                    "source": "last_massing",
+                    "persist": False,
+                },
+            )
+            assert r_last.status_code == 200, r_last.text
+            last_data = r_last.json()
+            expected_mass_count = sum(
+                1
+                for f in ((comp["variant_a"].get("features") or {}).get("features") or [])
+                if (f.get("properties") or {}).get("op") == "massing"
+            )
+            assert expected_mass_count >= 2
+            assert last_data["summary"]["building_count"] == expected_mass_count
+
+            # 7b. Omitted `parcel_boundary` & empty workspace -> pack auto-recommended from `buildings` centroid (Tokyo -> jp_bsa_slant_shadow)!
+            monkeypatch.setattr(runtime_adapter, "_ACTIVE_PROJECT_ID", empty_pid)
+            engine.switch_project(empty_pid)
+            tokyo_bldg = {
+                "id": "tokyo_b1",
+                "geometry": _rect_wgs84(139.75, 35.68, -10, -10, 10, 10),
+                "height_m": 24.0,
+                "floors": 8,
+            }
+            r_tokyo = client.post(
+                "/api/v1/harness-planning/regulations/evaluate",
+                json={
+                    "project_id": empty_pid,
+                    "buildings": [tokyo_bldg],
+                    "persist": False,
+                },
+            )
+            assert r_tokyo.status_code == 200, r_tokyo.text
+            assert r_tokyo.json()["pack_id"] == "jp_bsa_slant_shadow"
+
+            engine.switch_project(PID)
+    finally:
+        for pid_k in (PID, "l6a_tokyo_empty"):
+            c = engine._connections.pop(pid_k, None)
+            if c is not None:
+                c.close()

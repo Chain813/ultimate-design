@@ -1094,7 +1094,7 @@ def post_evaluate_global_regulations(body: GlobalRegulationEvaluateBody) -> dict
     with _project_locked(body.project_id) as (engine, pid, folder):
         buildings = list(body.buildings)
         if not buildings:
-            if body.study_id or body.source == "saved_study":
+            if body.study_id or body.source in ("saved_study", "last_massing"):
                 buildings = _load_massing_buildings_for_eval(
                     folder,
                     pid,
@@ -1132,7 +1132,10 @@ def post_evaluate_global_regulations(body: GlobalRegulationEvaluateBody) -> dict
                 water_geoms = ws_water
 
         profile = LocalRegulationProfileStore(folder, pid).get_profile()
-        fallback_geoms = [parcel_boundary] if parcel_boundary is not None else []
+        fallback_geoms: list[Any] = [parcel_boundary] if parcel_boundary is not None else []
+        for b in buildings[:5]:
+            if isinstance(b, dict) and isinstance(b.get("geometry"), dict):
+                fallback_geoms.append(b["geometry"])
         lon, lat, pcode, ccode = _read_workspace_site_centroid_and_codes(engine, pid, fallback_geoms=fallback_geoms)
 
         if body.pack_id:
@@ -1252,10 +1255,9 @@ def get_planning_conditions_state(project_id: str) -> dict[str, Any]:
 @router.post("/conditions/extract")
 def post_extract_planning_conditions(body: ConditionsExtractBody) -> dict[str, Any]:
     # Verify active project binding first, then release before pm.access() scan to avoid lock contention.
-    with _project_locked(body.project_id) as (engine, pid, folder):
+    with _project_locked(body.project_id) as (engine, pid, _folder):
         bound_engine = engine
         bound_pid = pid
-        bound_folder = folder
 
     try:
         extracted = extract_conditions_from_project_materials(
@@ -1281,7 +1283,6 @@ def post_extract_planning_conditions(body: ConditionsExtractBody) -> dict[str, A
                 raise HTTPException(422, detail=str(exc)) from exc
             except StoreError as exc:
                 raise HTTPException(exc.status_code, detail=exc.code) from exc
-            bound_folder = folder
 
     return {
         "project_id": bound_pid,

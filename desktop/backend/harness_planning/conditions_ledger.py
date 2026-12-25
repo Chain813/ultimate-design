@@ -645,6 +645,18 @@ def extract_conditions_from_project_materials(
     }
 
 
+def _table_exists_ro(db: duckdb.DuckDBPyConnection, table_name: str) -> bool:
+    row = db.execute(
+        """
+        SELECT 1 FROM information_schema.tables
+        WHERE table_catalog = current_database() AND table_schema = 'main' AND table_name = ?
+        LIMIT 1
+        """,
+        [table_name],
+    ).fetchone()
+    return row is not None
+
+
 def _init_conditions_tables(db: duckdb.DuckDBPyConnection) -> None:
     _init_tables(db)
     db.execute("""
@@ -912,8 +924,9 @@ class PlanningConditionsLedgerStore:
             path = _db_path(self.folder)
             if not path.exists():
                 return None
-            with closing(duckdb.connect(str(path), config=_DB_CONFIG)) as db:
-                _init_conditions_tables(db)
+            with closing(duckdb.connect(str(path), read_only=True, config=_DB_CONFIG)) as db:
+                if not _table_exists_ro(db, "planning_conditions_ledger"):
+                    return None
                 return self._read_locked(db)
 
     def get_latest_draft(self) -> dict[str, Any] | None:
@@ -921,8 +934,9 @@ class PlanningConditionsLedgerStore:
             path = _db_path(self.folder)
             if not path.exists():
                 return None
-            with closing(duckdb.connect(str(path), config=_DB_CONFIG)) as db:
-                _init_conditions_tables(db)
+            with closing(duckdb.connect(str(path), read_only=True, config=_DB_CONFIG)) as db:
+                if not _table_exists_ro(db, "planning_conditions_ledger"):
+                    return None
                 return self._read_latest_draft(db)
 
     def get_state(self) -> dict[str, Any]:
@@ -935,8 +949,14 @@ class PlanningConditionsLedgerStore:
                     "latest_draft": None,
                     "history_count": 0,
                 }
-            with closing(duckdb.connect(str(path), config=_DB_CONFIG)) as db:
-                _init_conditions_tables(db)
+            with closing(duckdb.connect(str(path), read_only=True, config=_DB_CONFIG)) as db:
+                if not _table_exists_ro(db, "planning_conditions_ledger"):
+                    return {
+                        "project_id": self.project_id,
+                        "locked": None,
+                        "latest_draft": None,
+                        "history_count": 0,
+                    }
                 locked = self._read_locked(db)
                 latest_draft = self._read_latest_draft(db)
                 history_count = int(
@@ -1042,8 +1062,9 @@ class ContextBuildingOverrideStore:
             path = _db_path(self.folder)
             if not path.exists():
                 return []
-            with closing(duckdb.connect(str(path), config=_DB_CONFIG)) as db:
-                _init_conditions_tables(db)
+            with closing(duckdb.connect(str(path), read_only=True, config=_DB_CONFIG)) as db:
+                if not _table_exists_ro(db, "context_building_overrides"):
+                    return []
                 return self._read_overrides(db)
 
     def get_overrides_map(self) -> dict[str, dict[str, Any]]:

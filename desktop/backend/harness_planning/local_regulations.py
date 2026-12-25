@@ -600,6 +600,18 @@ def recommend_global_pack(
 # ---------------------------------------------------------------------------
 
 
+def _table_exists_ro(db: duckdb.DuckDBPyConnection, table_name: str) -> bool:
+    row = db.execute(
+        """
+        SELECT 1 FROM information_schema.tables
+        WHERE table_catalog = current_database() AND table_schema = 'main' AND table_name = ?
+        LIMIT 1
+        """,
+        [table_name],
+    ).fetchone()
+    return row is not None
+
+
 def _init_regulation_tables(db: duckdb.DuckDBPyConnection) -> None:
     _init_tables(db)
     db.execute("""
@@ -624,8 +636,9 @@ class LocalRegulationProfileStore:
             path = _db_path(self.folder)
             if not path.exists():
                 return None
-            with closing(duckdb.connect(str(path), config=_DB_CONFIG)) as db:
-                _init_regulation_tables(db)
+            with closing(duckdb.connect(str(path), read_only=True, config=_DB_CONFIG)) as db:
+                if not _table_exists_ro(db, "local_regulation_profiles"):
+                    return None
                 row = db.execute(
                     """
                     SELECT pack_id, custom_overrides_json, updated_at

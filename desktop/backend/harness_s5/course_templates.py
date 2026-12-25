@@ -30,6 +30,18 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def _table_exists_ro(db: duckdb.DuckDBPyConnection, table_name: str) -> bool:
+    row = db.execute(
+        """
+        SELECT 1 FROM information_schema.tables
+        WHERE table_catalog = current_database() AND table_schema = 'main' AND table_name = ?
+        LIMIT 1
+        """,
+        [table_name],
+    ).fetchone()
+    return row is not None
+
+
 def _init_course_tables(db: duckdb.DuckDBPyConnection) -> None:
     _init_tables(db)
     db.execute("""
@@ -152,8 +164,9 @@ class CourseTemplateStore:
             path = _db_path(self.folder)
             if not path.exists():
                 return None
-            with closing(duckdb.connect(str(path), config=_DB_CONFIG)) as db:
-                _init_course_tables(db)
+            with closing(duckdb.connect(str(path), read_only=True, config=_DB_CONFIG)) as db:
+                if not _table_exists_ro(db, "course_brief_templates"):
+                    return None
                 row = db.execute(
                     "SELECT template_json, updated_at FROM course_brief_templates WHERE project_id = ?",
                     [self.project_id],
@@ -213,54 +226,56 @@ def build_student_submission_audit(folder: Path | str, project_id: str) -> dict[
     with _DB_LOCK:
         path = _db_path(Path(folder))
         if path.exists():
-            with closing(duckdb.connect(str(path), config=_DB_CONFIG)) as db:
-                _init_course_tables(db)
+            with closing(duckdb.connect(str(path), read_only=True, config=_DB_CONFIG)) as db:
                 existing_tables = {
                     str(r[0]) for r in db.execute(
-                        "SELECT table_name FROM information_schema.tables WHERE table_schema='main'"
+                        "SELECT table_name FROM information_schema.tables WHERE table_catalog = current_database() AND table_schema = 'main'"
                     ).fetchall()
                 }
-                tpl_row = db.execute(
-                    "SELECT template_json FROM course_brief_templates WHERE project_id = ?", [pid]
-                ).fetchone()
-                if tpl_row:
-                    active_template = json.loads(tpl_row[0])
+                if "course_brief_templates" in existing_tables:
+                    tpl_row = db.execute(
+                        "SELECT template_json FROM course_brief_templates WHERE project_id = ?", [pid]
+                    ).fetchone()
+                    if tpl_row:
+                        active_template = json.loads(tpl_row[0])
 
                 # 1. Proposal tree nodes
-                for nid, skill_id, title, origin, status, ts in db.execute(
-                    "SELECT node_id, skill_id, title, origin, status, created_at FROM proposal_tree_nodes WHERE project_id = ? ORDER BY created_at ASC",
-                    [pid],
-                ).fetchall():
-                    org = origin if origin in counts else "human"
-                    counts[org] += 1
-                    completed_skills.add(str(skill_id))
-                    audit_chain.append({
-                        "event_type": "proposal_node",
-                        "ref": nid,
-                        "skill_id": skill_id,
-                        "title": title,
-                        "origin": org,
-                        "status": status,
-                        "timestamp": ts,
-                    })
+                if "proposal_tree_nodes" in existing_tables:
+                    for nid, skill_id, title, origin, status, ts in db.execute(
+                        "SELECT node_id, skill_id, title, origin, status, created_at FROM proposal_tree_nodes WHERE project_id = ? ORDER BY created_at ASC",
+                        [pid],
+                    ).fetchall():
+                        org = origin if origin in counts else "human"
+                        counts[org] += 1
+                        completed_skills.add(str(skill_id))
+                        audit_chain.append({
+                            "event_type": "proposal_node",
+                            "ref": nid,
+                            "skill_id": skill_id,
+                            "title": title,
+                            "origin": org,
+                            "status": status,
+                            "timestamp": ts,
+                        })
 
                 # 2. Working anchors
-                for aid, kind, label, props_raw, ts in db.execute(
-                    "SELECT anchor_id, kind, label, properties_json, created_at FROM working_anchors WHERE project_id = ? ORDER BY created_at ASC",
-                    [pid],
-                ).fetchall():
-                    props = json.loads(props_raw)
-                    org = props.get("origin") if props.get("origin") in counts else "human"
-                    counts[org] += 1
-                    audit_chain.append({
-                        "event_type": "working_anchor",
-                        "ref": aid,
-                        "skill_id": "light_editor",
-                        "title": f"{kind}: {label}",
-                        "origin": org,
-                        "status": "verified" if props.get("verified") else "unverified",
-                        "timestamp": ts,
-                    })
+                if "working_anchors" in existing_tables:
+                    for aid, kind, label, props_raw, ts in db.execute(
+                        "SELECT anchor_id, kind, label, properties_json, created_at FROM working_anchors WHERE project_id = ? ORDER BY created_at ASC",
+                        [pid],
+                    ).fetchall():
+                        props = json.loads(props_raw)
+                        org = props.get("origin") if props.get("origin") in counts else "human"
+                        counts[org] += 1
+                        audit_chain.append({
+                            "event_type": "working_anchor",
+                            "ref": aid,
+                            "skill_id": "light_editor",
+                            "title": f"{kind}: {label}",
+                            "origin": org,
+                            "status": "verified" if props.get("verified") else "unverified",
+                            "timestamp": ts,
+                        })
 
                 # 3. Field survey backfill records
                 if "field_survey_records" in existing_tables:

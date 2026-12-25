@@ -17,6 +17,7 @@ HARD SECURITY INVARIANT:
 """
 from __future__ import annotations
 
+import copy
 import math
 from pathlib import Path
 from typing import Any
@@ -435,6 +436,145 @@ def _load_existing_scene_ro(ctx: ToolContext, scene_id: str | None) -> dict[str,
     return None
 
 
+def _apply_context_overrides_to_scene_copy(
+    scene_ir: dict[str, Any],
+    overrides_map: dict[str, dict[str, Any]],
+) -> tuple[dict[str, Any], set[str]]:
+    """Deep-copy `scene_ir` and overlay verified context sensitivity overrides onto `role == 'existing'` buildings."""
+    scene_copy = copy.deepcopy(scene_ir)
+    exempt_scene_bids: set[str] = set()
+    if not overrides_map:
+        return scene_copy, exempt_scene_bids
+
+    for b in scene_copy.get("buildings") or []:
+        if not isinstance(b, dict):
+            continue
+        if str(b.get("role") or "").strip().lower() != "existing":
+            continue
+        raw_bid = str(b.get("building_id") or "").strip()
+        if not raw_bid:
+            continue
+        cand_keys = [raw_bid]
+        if raw_bid.startswith("ex_"):
+            bare = raw_bid[len("ex_") :]
+            if bare:
+                cand_keys.extend([f"ws_bldg_{bare}", bare])
+        elif raw_bid.startswith("ws_bldg_"):
+            bare = raw_bid[len("ws_bldg_") :]
+            if bare:
+                cand_keys.extend([bare, f"ex_{bare}"])
+        else:
+            cand_keys.extend([f"ws_bldg_{raw_bid}", f"ex_{raw_bid}"])
+
+        matched_ov = next((overrides_map[k] for k in cand_keys if k in overrides_map), None)
+        if not isinstance(matched_ov, dict):
+            continue
+        sens = str(matched_ov.get("sensitivity") or "").strip().lower()
+        if sens:
+            b["sensitivity"] = sens
+            b["is_residential"] = sens != "commercial_exempt"
+            if sens == "commercial_exempt":
+                exempt_scene_bids.add(raw_bid)
+    return scene_copy, exempt_scene_bids
+
+
+def _canonicalize_track2_for_compare(
+    track1: dict[str, Any],
+    track2_raw: dict[str, Any],
+    exempt_scene_bids: set[str],
+) -> dict[str, Any]:
+    """Align Track-2 SceneIR building IDs (`prop_<ref>`, `ex_<id>`) with Track-1 IDs and filter exempt context rows."""
+    t1_onsite_ids = {
+        str(r.get("building_id") or "").strip()
+        for r in ((track1.get("sunlight") or {}).get("buildings") or [])
+        if isinstance(r, dict) and r.get("building_id")
+    }
+    t1_offsite_ids = {
+        str(r.get("building_id") or "").strip()
+        for r in ((track1.get("offsite_sunlight") or {}).get("buildings") or [])
+        if isinstance(r, dict) and r.get("building_id")
+    }
+    has_ws_prefix = any(bid.startswith("ws_bldg_") for bid in (t1_offsite_ids | t1_onsite_ids))
+
+    def _canonical_bid(raw_bid: str, *, prefer_offsite: bool) -> str:
+        primary = t1_offsite_ids if prefer_offsite else t1_onsite_ids
+        secondary = t1_onsite_ids if prefer_offsite else t1_offsite_ids
+        cands = [raw_bid]
+        if raw_bid.startswith("prop_"):
+            stripped = raw_bid[len("prop_") :]
+            if stripped:
+                cands.append(stripped)
+        if raw_bid.startswith("ex_"):
+            bare = raw_bid[len("ex_") :]
+            if bare:
+                cands.extend([f"ws_bldg_{bare}", bare])
+        elif raw_bid.startswith("ws_bldg_"):
+            bare = raw_bid[len("ws_bldg_") :]
+            if bare:
+                cands.extend([bare, f"ex_{bare}"])
+        else:
+            cands.extend([f"ws_bldg_{raw_bid}", f"prop_{raw_bid}"])
+
+        for cand in cands:
+            if cand in primary:
+                return cand
+        for cand in cands:
+            if cand in secondary:
+                return cand
+        if raw_bid.startswith("ex_") and has_ws_prefix:
+            bare = raw_bid[len("ex_") :]
+            if bare:
+                return f"ws_bldg_{bare}"
+        return raw_bid
+
+    norm = dict(track2_raw)
+    sun3d = dict(track2_raw.get("sunlight_3d") or {})
+    sun_rows_out: list[dict[str, Any]] = []
+    for row in sun3d.get("buildings") or []:
+        if not isinstance(row, dict):
+            continue
+        raw_bid = str(row.get("building_id") or "").strip()
+        mapped = _canonical_bid(raw_bid, prefer_offsite=False)
+        sun_rows_out.append({**row, "building_id": mapped})
+    sun3d["buildings"] = sun_rows_out
+    norm["sunlight_3d"] = sun3d
+
+    off3d = dict(track2_raw.get("offsite_sunlight_3d") or {})
+    off_rows_in = off3d.get("buildings") or []
+    off_rows_out: list[dict[str, Any]] = []
+    filtered_any = False
+    for row in off_rows_in:
+        if not isinstance(row, dict):
+            continue
+        raw_bid = str(row.get("building_id") or "").strip()
+        if raw_bid in exempt_scene_bids:
+            filtered_any = True
+            continue
+        mapped = _canonical_bid(raw_bid, prefer_offsite=True)
+        off_rows_out.append({**row, "building_id": mapped})
+    off3d["buildings"] = off_rows_out
+    if filtered_any:
+        impacted = sum(
+            1
+            for r in off_rows_out
+            if isinstance(r.get("delta_hours"), (int, float)) and float(r["delta_hours"]) < -1e-6
+        )
+        blocked = sum(1 for r in off_rows_out if r.get("status") == "blocked")
+        off3d["checked_count"] = len(off_rows_out)
+        off3d["impacted_count"] = impacted
+        off3d["blocked_count"] = blocked
+        off3d["status"] = "blocked" if blocked > 0 else ("ok" if off_rows_out else "not_applicable")
+        if (
+            norm.get("status") == "blocked"
+            and norm.get("reason_code") == "OFFSITE_SUNLIGHT_3D_WORSENED"
+            and blocked == 0
+        ):
+            norm["status"] = "ok"
+            norm["reason_code"] = "OK"
+    norm["offsite_sunlight_3d"] = off3d
+    return norm
+
+
 def _handle_compare_dual_track_sunlight_audit(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     source = str(args.get("source") or "last_massing")
     proposed, parcel_boundary = _extract_buildings_for_solver(
@@ -507,26 +647,28 @@ def _handle_compare_dual_track_sunlight_audit(ctx: ToolContext, args: dict[str, 
             raytrace_scene_3d,
         )
 
+        scene_copy, exempt_scene_bids = _apply_context_overrides_to_scene_copy(scene_ir, overrides_map)
         track2_raw = raytrace_scene_3d(
-            scene_ir,
+            scene_copy,
             standard_day=track1["standard_day"],
             step_minutes=step_minutes,
             required_hours=track1["required_hours"],
             svf_grid_step_m=25.0,
         )
+        track2_aligned = _canonicalize_track2_for_compare(track1, track2_raw, exempt_scene_bids)
         comparison = compare_25d_vs_3d_sunlight(
             track1,
-            track2_raw,
+            track2_aligned,
             tolerance_hours=float(args.get("tolerance_hours", 0.5)),
         )
         track2_compact = {
             "scene_id": str(scene_ir.get("scene_id") or ""),
-            "status": track2_raw.get("status"),
-            "reason_code": track2_raw.get("reason_code"),
-            "standard_day": track2_raw.get("standard_day"),
-            "required_hours": track2_raw.get("required_hours"),
-            "sunlight_3d": track2_raw.get("sunlight_3d"),
-            "offsite_sunlight_3d": track2_raw.get("offsite_sunlight_3d"),
+            "status": track2_aligned.get("status"),
+            "reason_code": track2_aligned.get("reason_code"),
+            "standard_day": track2_aligned.get("standard_day"),
+            "required_hours": track2_aligned.get("required_hours"),
+            "sunlight_3d": track2_aligned.get("sunlight_3d"),
+            "offsite_sunlight_3d": track2_aligned.get("offsite_sunlight_3d"),
         }
 
     track1_compact = {
