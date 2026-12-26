@@ -631,6 +631,10 @@ export function EngineeringFieldsTab({
       if (eCap !== undefined) availCaps.electric_kw = eCap;
       if (hCap !== undefined) availCaps.heating_mw = hCap;
 
+      const validMunicipalParcels = s4Parcels
+        .filter((p) => p.geometry)
+        .map((p) => ({ id: p.parcel_ref || p.plot_id, name: p.name, geometry: p.geometry }));
+
       const payload: MunicipalCapacityRequest = {
         project_id: reqProjectId,
         ...(Object.keys(programGfa).length > 0 ? { program_gfa_m2: programGfa } : {}),
@@ -639,13 +643,7 @@ export function EngineeringFieldsTab({
         ...(Object.keys(availCaps).length > 0 ? { available_capacities: availCaps } : {}),
         ...(facParsed.value ? { facilities: facParsed.value } : {}),
         ...(recParsed.value ? { receptors: recParsed.value } : {}),
-        ...(s4Parcels.length > 0
-          ? {
-              parcels: s4Parcels
-                .filter((p) => p.geometry)
-                .map((p) => ({ id: p.parcel_ref || p.plot_id, name: p.name, geometry: p.geometry })),
-            }
-          : {}),
+        ...(validMunicipalParcels.length > 0 ? { parcels: validMunicipalParcels } : {}),
         persist: true,
       };
       const sim = parseOptionalNumber(simultaneityStr);
@@ -1124,14 +1122,14 @@ export function EngineeringFieldsTab({
             </summary>
             <div className="mt-2 space-y-1.5">
               <label className="block space-y-1">
-                <span className={hint}>核心筒与机房占比 (0–0.99)</span>
+                <span className={hint}>核心筒与机房占比 (0–0.8)</span>
                 <input
                   type="number"
                   min={0}
-                  max={0.9}
+                  max={0.8}
                   step={0.05}
                   aria-label="核心筒与机房占比"
-                  placeholder="默认 0.15"
+                  placeholder="默认 0.18"
                   className={input}
                   value={ugCoreMepStr}
                   onChange={(e) => setUgCoreMepStr(e.currentTarget.value)}

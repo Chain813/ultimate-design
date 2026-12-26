@@ -148,7 +148,7 @@ export interface UndergroundSpaceRequest {
   core_mep_ratio?: number | null;
   max_basement_levels?: number | null;
   soil_cover_depth_m?: number | null;
-  soil_cover_credit_table?: Array<Record<string, unknown>> | Record<string, unknown> | null;
+  soil_cover_credit_table?: Array<Record<string, unknown>> | null;
   green_share_natural?: number | null;
   green_share_over_slab?: number | null;
   min_green_ratio_pct?: number | null;
@@ -429,8 +429,8 @@ export interface MunicipalCapacityRequest {
   include_heating?: boolean | null;
   available_capacities?: MunicipalAvailableCapacitiesInput | null;
   simultaneity_factor?: number | null;
-  facilities?: Array<Record<string, unknown>> | Record<string, unknown> | null;
-  receptors?: Array<Record<string, unknown>> | Record<string, unknown> | null;
+  facilities?: Array<Record<string, unknown>> | null;
+  receptors?: Array<Record<string, unknown>> | null;
   parcels?: Array<Record<string, unknown>> | Record<string, unknown> | null;
   fire_coverage_max_m?: number | null;
   analysis_crs?: string | null;
