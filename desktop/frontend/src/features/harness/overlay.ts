@@ -215,6 +215,54 @@ export function color(feature: Feature, selected: string, fill=false):Color {
   if (p.layer === "consolidated_farmland") return [22, 163, 74, fill ? 52 : 220];
   if (p.layer === "idle_homestead") return [202, 138, 4, fill ? 64 : 225];
   if (p.layer === "point_supply_allocation") return [37, 99, 235, fill ? 64 : 225];
+  // L6-D Dynamic Urban Health Check layers (transit, E2SFCA, vitality tidal, morphology epochs)
+  if (p.layer === "transit_isochrone" || p.kind === "transit_isochrone") {
+    const rawThr = p.threshold_min;
+    const thr =
+      typeof rawThr === "number"
+        ? rawThr
+        : typeof rawThr === "string" && rawThr.trim() !== ""
+        ? Number(rawThr)
+        : Number.NaN;
+    if (Number.isFinite(thr) && thr <= 15) return [2, 132, 199, fill ? 78 : 235];
+    if (Number.isFinite(thr) && thr <= 30) return [14, 165, 233, fill ? 62 : 230];
+    return [56, 189, 248, fill ? 46 : 220];
+  }
+  if (p.layer === "transit_stop" || p.kind === "transit_stop") {
+    const mode = typeof p.mode === "string" ? p.mode.trim().toLowerCase() : "";
+    if (mode === "rail") return [79, 70, 229, fill ? 185 : 245];
+    if (mode === "brt") return [8, 145, 178, fill ? 175 : 240];
+    return [100, 116, 139, fill ? 165 : 230];
+  }
+  if (p.layer === "e2sfca_deficit" || p.kind === "e2sfca_deficit") {
+    return [234, 88, 12, fill ? 86 : 238];
+  }
+  if (p.layer === "facility_overloaded" || p.kind === "facility_overloaded") {
+    return [220, 38, 38, fill ? 105 : 245];
+  }
+  if (p.layer === "facility_adequate" || p.kind === "facility_adequate") {
+    return [22, 163, 74, fill ? 84 : 235];
+  }
+  if (p.layer === "vitality_tidal_zone" || p.kind === "vitality_tidal_zone") {
+    const typology = typeof p.typology === "string" ? p.typology.trim().toLowerCase() : "";
+    if (typology === "balanced_all_day") return [22, 163, 74, fill ? 74 : 232];
+    if (typology === "daytime_cbd_hollow_night") return [220, 38, 38, fill ? 88 : 242];
+    if (typology === "dormitory_tidal_outflow") return [217, 119, 6, fill ? 82 : 236];
+    if (typology === "chronically_inactive") return [100, 116, 139, fill ? 68 : 220];
+    return [124, 58, 237, fill ? 72 : 230];
+  }
+  if (p.layer === "epoch_persisted" || p.kind === "epoch_persisted") {
+    return [5, 150, 105, fill ? 76 : 232];
+  }
+  if (p.layer === "epoch_modified" || p.kind === "epoch_modified") {
+    return [217, 119, 6, fill ? 80 : 236];
+  }
+  if (p.layer === "epoch_demolished" || p.kind === "epoch_demolished") {
+    return [220, 38, 38, fill ? 88 : 242];
+  }
+  if (p.layer === "epoch_newly_built" || p.kind === "epoch_newly_built") {
+    return [37, 99, 235, fill ? 80 : 236];
+  }
   if (p.status === "blocked" || p.op === "discuss_removal") return [191,44,88,alpha];
   if (p.status === "insufficient_data" || p.op === "needs_verification") return [202,112,0,alpha];
   if (p.op === "repair" || p.op === "reuse") return [4,134,93,alpha];

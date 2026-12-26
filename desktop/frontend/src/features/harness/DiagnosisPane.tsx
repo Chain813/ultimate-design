@@ -10,6 +10,7 @@ import {
   type QuantDiagnosisResult,
 } from "./sp2Client";
 import { formatMeasured } from "./sp2Logic";
+import { DynamicHealthView } from "./DynamicHealthView";
 
 interface Props {
   project: Project;
@@ -19,7 +20,11 @@ interface Props {
   onDiagnosisResult?: (res: QuantDiagnosisResult) => void;
 }
 
+type DiagnosisSubTab = "static_s2" | "dynamic_health";
+
 export function DiagnosisPane({ project, active = true, onOverlay, onJumpToBackfill, onDiagnosisResult }: Props) {
+  const [subTab, setSubTab] = useState<DiagnosisSubTab>("static_s2");
+  const [visitedDynamic, setVisitedDynamic] = useState(false);
   const [bufferM, setBufferM] = useState("0");
   const [topPct, setTopPct] = useState("20");
   const [lowGviPct, setLowGviPct] = useState("15");
@@ -31,9 +36,10 @@ export function DiagnosisPane({ project, active = true, onOverlay, onJumpToBackf
   const [error, setError] = useState("");
 
   const ready = Number.isInteger(project.version) && !!project.boundaryRevision;
+  const staticActive = active && subTab === "static_s2";
 
   useEffect(() => {
-    if (!active) return;
+    if (!staticActive) return;
     if (!result) {
       onOverlay(null);
       return;
@@ -44,7 +50,7 @@ export function DiagnosisPane({ project, active = true, onOverlay, onJumpToBackf
       pick: (ref) => setSelectedRef(ref),
     });
     return () => onOverlay(null);
-  }, [active, result, selectedRef, onOverlay]);
+  }, [staticActive, result, selectedRef, onOverlay]);
 
   async function handleRun() {
     if (!ready) return;
@@ -104,7 +110,49 @@ export function DiagnosisPane({ project, active = true, onOverlay, onJumpToBackf
 
   return (
     <div className="flex flex-col gap-2.5">
-      <div className={card}>
+      <div
+        role="tablist"
+        aria-label="诊断分析模式"
+        className="flex gap-0.5 rounded-[9px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-secondary,#efeff4)] p-0.5"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === "static_s2"}
+          data-testid="diag-tab-static-s2"
+          className={`flex-1 rounded-[7px] px-2 py-1.5 text-xs font-medium transition-colors duration-150 ${
+            subTab === "static_s2"
+              ? "bg-[var(--surface-paper,#ffffff)] text-[var(--accent,#0071e3)] shadow-2xs"
+              : "text-[var(--label-secondary,#6e6e73)] hover:text-[var(--label-primary,#1d1d1f)]"
+          }`}
+          onClick={() => setSubTab("static_s2")}
+        >
+          S2 静态现状诊断
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === "dynamic_health"}
+          data-testid="diag-tab-dynamic-health"
+          className={`flex-1 rounded-[7px] px-2 py-1.5 text-xs font-medium transition-colors duration-150 ${
+            subTab === "dynamic_health"
+              ? "bg-[var(--surface-paper,#ffffff)] text-[var(--accent,#0071e3)] shadow-2xs"
+              : "text-[var(--label-secondary,#6e6e73)] hover:text-[var(--label-primary,#1d1d1f)]"
+          }`}
+          onClick={() => {
+            setVisitedDynamic(true);
+            setSubTab("dynamic_health");
+          }}
+        >
+          动态城乡体检
+        </button>
+      </div>
+
+      <div
+        className={subTab === "static_s2" ? "flex flex-col gap-2.5" : "hidden"}
+        aria-hidden={subTab !== "static_s2"}
+      >
+        <div className={card}>
         <div className="flex items-center justify-between gap-2">
           <span className="flex items-center gap-1 font-semibold">
             <Activity size={13} /> S2 定量现状诊断（句法 · 绿视率 · AHP-MPI）
@@ -310,6 +358,20 @@ export function DiagnosisPane({ project, active = true, onOverlay, onJumpToBackf
             </details>
           )}
         </>
+      )}
+      </div>
+
+      {visitedDynamic && (
+        <div
+          className={subTab === "dynamic_health" ? "contents" : "hidden"}
+          aria-hidden={subTab !== "dynamic_health"}
+        >
+          <DynamicHealthView
+            project={project}
+            active={active && subTab === "dynamic_health"}
+            onOverlay={onOverlay}
+          />
+        </div>
       )}
     </div>
   );
