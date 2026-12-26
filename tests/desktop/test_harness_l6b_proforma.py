@@ -91,13 +91,42 @@ def test_missing_price_returns_insufficient_data():
     assert res2["npv_cny"] is None
     assert res2["break_even_far"] is None
 
-    # Positive underground GFA with explicitly missing unit cost -> insufficient_data
+    # Positive underground GFA with explicitly missing OR completely omitted unit cost -> insufficient_data
     kwargs3 = _base_proforma_kwargs()
     kwargs3["underground_cost_per_m2"] = None
     res3 = solve_renewal_proforma(**kwargs3)
     assert res3["status"] == "insufficient_data"
     assert res3["reason_code"] == "MISSING_PROFORMA_INPUTS"
     assert "underground_cost_per_m2" in res3["missing_inputs"]
+
+    kwargs4 = _base_proforma_kwargs()
+    del kwargs4["underground_cost_per_m2"]
+    res4 = solve_renewal_proforma(**kwargs4)
+    assert res4["status"] == "insufficient_data"
+    assert res4["reason_code"] == "MISSING_PROFORMA_INPUTS"
+    assert "underground_cost_per_m2" in res4["missing_inputs"]
+
+    # Zero underground GFA with omitted underground_cost_per_m2 stays valid; explicit 0.0 also valid
+    kwargs_zero_ug = _base_proforma_kwargs()
+    kwargs_zero_ug["underground_gfa_m2"] = 0.0
+    del kwargs_zero_ug["underground_cost_per_m2"]
+    res_zero_ug = solve_renewal_proforma(**kwargs_zero_ug)
+    assert res_zero_ug["status"] == "ok"
+
+    kwargs_explicit_zero = _base_proforma_kwargs()
+    kwargs_explicit_zero["underground_cost_per_m2"] = 0.0
+    assert solve_renewal_proforma(**kwargs_explicit_zero)["status"] == "ok"
+
+    # Exact schema key parity between insufficient_data and ok responses
+    for key in (
+        "total_sales_revenue_cny",
+        "total_operating_noi_cny",
+        "total_terminal_value_cny",
+        "total_subsidy_cny",
+    ):
+        assert key in res
+        assert res[key] is None
+    assert set(res.keys()) == set(res_zero_ug.keys())
 
 
 @pytest.mark.parametrize(
@@ -188,9 +217,12 @@ def test_proforma_npv_irr_payback_and_breakeven_far_accuracy():
     npv_at_irr = sum(row["net_cf_cny"] / ((1.0 + r_irr) ** row["year"]) for row in res["cash_flow_table"])
     assert abs(npv_at_irr) < 1.0
 
-    # Verify break_even_far roundtrip substitution yields abs(npv_cny) < 100.0
+    # Verify break_even_far (total site FAR = (new_build + retain_renovate) / site_area)
+    # roundtrip substitution yields abs(npv_cny) < 100.0
     be_kwargs = dict(kwargs)
-    be_kwargs["new_build_gfa_m2"] = res["break_even_far"] * kwargs["site_area_m2"]
+    be_kwargs["new_build_gfa_m2"] = (
+        res["break_even_far"] * kwargs["site_area_m2"] - kwargs["retain_renovate_gfa_m2"]
+    )
     be_res = solve_renewal_proforma(**be_kwargs)
     assert abs(be_res["npv_cny"]) < 100.0
 
@@ -249,9 +281,11 @@ def test_unbalanced_renewal_blocks_and_flags_locked_far_gap(tmp_path: Path):
     assert res["needed_extra_far"] > 0.0
     assert res["needed_cost_reduction_pct"] > 0.0
 
-    # Roundtrip break_even_far still hits NPV ~ 0
+    # Roundtrip break_even_far (total site FAR) still hits NPV ~ 0
     be_kwargs = dict(kwargs)
-    be_kwargs["new_build_gfa_m2"] = res["break_even_far"] * kwargs["site_area_m2"]
+    be_kwargs["new_build_gfa_m2"] = (
+        res["break_even_far"] * kwargs["site_area_m2"] - kwargs["retain_renovate_gfa_m2"]
+    )
     be_check = solve_renewal_proforma(**be_kwargs)
     assert abs(be_check["npv_cny"]) < 100.0
 
@@ -311,6 +345,117 @@ def test_proforma_target_irr_and_non_positive_marginal_contribution():
     zr_res = solve_renewal_proforma(**zero_rev)
     assert zr_res["irr_pct"] is None
     assert zr_res["dynamic_payback_years"] is None
+
+
+def test_breakeven_far_includes_retained_renovation_and_pure_rental_feasibility():
+    # Part 1: retain_renovate_gfa_m2 > 0 pushes total break_even_far > locked_max_far (2.2),
+    # while new-build-only break-even FAR is < 2.2.
+    # site=10,000, retain=6,000 (FAR 0.6), locked_max_far=2.2.
+    # Build cost 10k at t=0, sale price 22k at t=1 (r=10% => s_pv=20k, c_pv=10k, m_pv=10k).
+    # Fixed CapEx = demolish 10k * 16k + retain 6k * 3k = 178M => g_star = 17,800 m2 (new FAR 1.78 < 2.2),
+    # total break-even FAR = (17,800 + 6,000) / 10,000 = 2.38 > 2.2!
+    kwargs = {
+        "site_area_m2": 10_000.0,
+        "demolish_gfa_m2": 10_000.0,
+        "retain_renovate_gfa_m2": 6_000.0,
+        "new_build_gfa_m2": 15_000.0,
+        "relocation_cost_per_m2": 16_000.0,
+        "renovation_cost_per_m2": 3_000.0,
+        "new_build_cost_per_m2": 10_000.0,
+        "sale_price_per_m2": 22_000.0,
+        "annual_rent_per_m2": 0.0,
+        "discount_rate_pct": 10.0,
+        "horizon_years": 1,
+        "phasing_weights": [1.0, 0.0],
+        "absorption_weights": [0.0, 1.0],
+        "locked_max_far": 2.2,
+    }
+    res = solve_renewal_proforma(**kwargs)
+    assert res["status"] == "blocked"
+    assert res["break_even_far"] == pytest.approx(2.38, abs=1e-6)
+    assert res["feasible_under_locked_far"] is False
+
+    # Roundtrip substituting break_even_far * site_area - retain_renovate_gfa_m2 hits NPV ~ 0
+    be_kwargs = dict(kwargs)
+    be_kwargs["new_build_gfa_m2"] = (
+        res["break_even_far"] * kwargs["site_area_m2"] - kwargs["retain_renovate_gfa_m2"]
+    )
+    be_res = solve_renewal_proforma(**be_kwargs)
+    assert abs(be_res["npv_cny"]) < 100.0
+
+    # Part 2: Pure self-held rental renewal with positive NOI NPV and marginal_pv_per_m2 <= 0
+    # (sale_price=0) should check total_site_far <= locked_max_far instead of blindly returning False.
+    rental_base = {
+        "site_area_m2": 10_000.0,
+        "demolish_gfa_m2": 0.0,
+        "retain_renovate_gfa_m2": 5_000.0,
+        "new_build_gfa_m2": 10_000.0,  # total_site_far = 1.5
+        "self_held_operating_gfa_m2": 10_000.0,
+        "relocation_cost_per_m2": 0.0,
+        "renovation_cost_per_m2": 1_000.0,
+        "new_build_cost_per_m2": 5_000.0,
+        "sale_price_per_m2": 0.0,
+        "annual_rent_per_m2": 1_500.0,
+        "opex_ratio_pct": 10.0,
+        "cap_rate_pct": 6.0,
+        "discount_rate_pct": 8.0,
+        "horizon_years": 3,
+        "phasing_weights": [1.0, 0.0, 0.0, 0.0],
+        "absorption_weights": [0.0, 0.0, 0.0, 1.0],
+    }
+    ok_under_cap = solve_renewal_proforma(**rental_base, locked_max_far=2.0)
+    assert ok_under_cap["status"] == "ok"
+    assert ok_under_cap["npv_cny"] > 0.0
+    assert ok_under_cap["break_even_far"] is None
+    assert ok_under_cap["needed_extra_far"] == 0.0
+    assert ok_under_cap["feasible_under_locked_far"] is True
+
+    over_cap = solve_renewal_proforma(**rental_base, locked_max_far=1.2)
+    assert over_cap["status"] == "ok"
+    assert over_cap["break_even_far"] is None
+    assert over_cap["feasible_under_locked_far"] is False
+
+
+def test_needed_extra_far_accounts_for_target_irr_shortfall():
+    # Positive NPV at 8% (IRR = 9.09%), blocked at min_target_irr_pct=15.0%
+    # At r=15%: m_pv = 12,000/1.15 - 10,000 = +434.7826 > 0 => g_req = 23,000 => needed_extra_far = 1.3
+    kwargs = {
+        "site_area_m2": 10_000.0,
+        "demolish_gfa_m2": 1_000.0,
+        "retain_renovate_gfa_m2": 0.0,
+        "new_build_gfa_m2": 10_000.0,
+        "relocation_cost_per_m2": 10_000.0,
+        "renovation_cost_per_m2": 0.0,
+        "new_build_cost_per_m2": 10_000.0,
+        "sale_price_per_m2": 12_000.0,
+        "annual_rent_per_m2": 0.0,
+        "discount_rate_pct": 8.0,
+        "horizon_years": 1,
+        "phasing_weights": [1.0, 0.0],
+        "absorption_weights": [0.0, 1.0],
+        "min_target_irr_pct": 15.0,
+    }
+    res = solve_renewal_proforma(**kwargs)
+    assert res["status"] == "blocked"
+    assert res["reason_code"] == "FINANCIAL_DEFICIT_UNBALANCED"
+    assert res["npv_cny"] > 0.0
+    assert res["needed_extra_far"] is not None
+    assert res["needed_extra_far"] == pytest.approx(1.3, abs=1e-5)
+
+    # Roundtrip: adding needed_extra_far * site_area_m2 achieves irr_pct >= min_target_irr_pct
+    rt_kwargs = dict(kwargs)
+    rt_kwargs["new_build_gfa_m2"] = kwargs["new_build_gfa_m2"] + res["needed_extra_far"] * kwargs["site_area_m2"]
+    rt_res = solve_renewal_proforma(**rt_kwargs)
+    assert rt_res["status"] == "ok"
+    assert rt_res["irr_pct"] is not None
+    assert rt_res["irr_pct"] >= 15.0 - 1e-6
+
+    # At min_target_irr_pct=25.0%: m_pv = 12,000/1.25 - 10,000 = -400 <= 0 => needed_extra_far is None
+    impossible = dict(kwargs)
+    impossible["min_target_irr_pct"] = 25.0
+    imp_res = solve_renewal_proforma(**impossible)
+    assert imp_res["status"] == "blocked"
+    assert imp_res["needed_extra_far"] is None
 
 
 def test_ownership_fragmentation_and_consent_threshold():

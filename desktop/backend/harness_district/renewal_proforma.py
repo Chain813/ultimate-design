@@ -776,6 +776,10 @@ def _insufficient_proforma_response(
         "saleable_gfa_m2": None,
         "capex_breakdown": None,
         "total_capex_cny": None,
+        "total_sales_revenue_cny": None,
+        "total_operating_noi_cny": None,
+        "total_terminal_value_cny": None,
+        "total_subsidy_cny": None,
         "total_revenue_cny": None,
         "net_profit_cny": None,
         "static_profit_margin_pct": None,
@@ -811,7 +815,7 @@ def solve_renewal_proforma(
     public_handover_gfa_m2: float = 0.0,
     self_held_operating_gfa_m2: float = 0.0,
     underground_gfa_m2: float = 0.0,
-    underground_cost_per_m2: float | None = 0.0,
+    underground_cost_per_m2: float | None = None,
     transition_rent_per_m2_yr: float = 0.0,
     transition_years: float = 0.0,
     infra_share_cny: float = 0.0,
@@ -1099,31 +1103,35 @@ def solve_renewal_proforma(
     payback = _solve_dynamic_payback_years(calc["disc_cfs"], calc["cum_dcfs"])
     peak_gap = min(calc["cum_cfs"])
 
-    # 4. Exact Closed-Form Break-Even FAR
+    # 4. Exact Closed-Form Break-Even Total Site FAR (includes retain_renovate_gfa_m2)
     pv_capex_factor = _pv_weight_sum(phasing, r)
     pv_sales_factor = _pv_weight_sum(absorption, r)
     c_pv_per_m2 = build_cost * debt_multiplier * pv_capex_factor
     s_pv_per_m2 = sale_price * pv_sales_factor
     marginal_pv_per_m2 = s_pv_per_m2 - c_pv_per_m2
+    g_min_calc = _compute_streams(non_saleable_gfa)
 
     if marginal_pv_per_m2 <= 1e-9:
         break_even_far: float | None = None
     else:
-        npv_at_g_min = _compute_streams(non_saleable_gfa)["npv_cny"]
+        npv_at_g_min = g_min_calc["npv_cny"]
         if npv_at_g_min <= 0.0:
             g_star = non_saleable_gfa + (-npv_at_g_min) / marginal_pv_per_m2
-            break_even_far = round(g_star / site_area, 10)
+            break_even_far = round((g_star + renovate_gfa) / site_area, 10)
         else:
-            break_even_far = 0.0
+            break_even_far = round(renovate_gfa / site_area, 10)
 
     current_far = new_gfa / site_area
     total_site_far = (new_gfa + renovate_gfa) / site_area
 
-    feasible_under_locked_far: bool | None = (
-        None
-        if resolved_locked_far is None
-        else bool(break_even_far is not None and break_even_far <= resolved_locked_far + 1e-6)
-    )
+    if resolved_locked_far is None:
+        feasible_under_locked_far: bool | None = None
+    elif break_even_far is not None:
+        feasible_under_locked_far = bool(break_even_far <= resolved_locked_far + 1e-6)
+    elif npv_cny >= -1e-9:
+        feasible_under_locked_far = bool(total_site_far <= resolved_locked_far + 1e-6)
+    else:
+        feasible_under_locked_far = False
 
     # 5. Status & Actionable Levers
     irr_ok = (
@@ -1136,6 +1144,7 @@ def solve_renewal_proforma(
         reason_code = "OK"
         needed_subsidy = 0.0
         needed_cost_reduction_pct: float | None = 0.0
+        needed_extra_far: float | None = 0.0
     else:
         status = "blocked"
         reason_code = "FINANCIAL_DEFICIT_UNBALANCED"
@@ -1161,11 +1170,40 @@ def solve_renewal_proforma(
             round(max(pct_candidates), 2) if pct_candidates else None
         )
 
-    needed_extra_far: float | None = (
-        None
-        if break_even_far is None
-        else round(max(0.0, break_even_far - current_far), 6)
-    )
+        shortfall_rates: list[float] = []
+        if deficit_disc > 0.0:
+            shortfall_rates.append(r)
+        if target_irr is not None and deficit_target > 0.0:
+            shortfall_rates.append(target_irr / 100.0)
+
+        extra_far_candidates: list[float] = []
+        extra_far_impossible = False
+        g_min_net_cfs = g_min_calc["net_cfs"]
+        for rate_val in shortfall_rates:
+            m_pv_rate = (
+                sale_price * _pv_weight_sum(absorption, rate_val)
+                - build_cost * debt_multiplier * _pv_weight_sum(phasing, rate_val)
+            )
+            if m_pv_rate <= 1e-9:
+                extra_far_impossible = True
+                break
+            npv_g_min_rate = _npv_at_rate(g_min_net_cfs, rate_val)
+            g_req = (
+                non_saleable_gfa + (-npv_g_min_rate) / m_pv_rate
+                if npv_g_min_rate <= 0.0
+                else 0.0
+            )
+            extra_far_candidates.append(max(0.0, (g_req - new_gfa) / site_area))
+
+        if extra_far_impossible or not extra_far_candidates:
+            needed_extra_far = None
+        else:
+            raw_extra = max(extra_far_candidates)
+            needed_extra_far = (
+                math.ceil(raw_extra * 1_000_000.0 - 1e-9) / 1_000_000.0
+                if raw_extra > 0.0
+                else 0.0
+            )
 
     return {
         "status": status,
