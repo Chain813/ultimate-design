@@ -73,6 +73,7 @@ import {
   mergeOverlayCollections,
   normalizePlanningSubTab,
   parseOptionalGeoJson,
+  parseOptionalGeoJsonList,
   PLANNING_SOLVER_TABS,
   RURAL_FACILITY_CHECKLIST_ITEMS,
   solverStatusLabel,
@@ -143,7 +144,14 @@ export function PlanningSolversPane({
   onTreeUpdated,
 }: Props) {
   const [subTab, setSubTab] = useState<PlanningSolverTab>(() => normalizePlanningSubTab(initialSubTab) ?? "sunlight_fire");
-  const [parcels, setParcels] = useState<S4ParcelItem[]>([]);
+  const [parcelsState, setParcelsState] = useState<{ projectId: string; items: S4ParcelItem[] }>({
+    projectId: project.project,
+    items: [],
+  });
+  const parcels = useMemo(
+    () => (parcelsState.projectId === project.project ? parcelsState.items : []),
+    [parcelsState, project.project],
+  );
   const [pickedRef, setPickedRef] = useState("");
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -212,6 +220,13 @@ export function PlanningSolversPane({
   const [holidayPeakPopStr, setHolidayPeakPopStr] = useState("");
   const [townshipDistKmStr, setTownshipDistKmStr] = useState("");
   const [geohazardBufStr, setGeohazardBufStr] = useState("");
+  const [hasPrimarySchool, setHasPrimarySchool] = useState(false);
+  const [ruralWaterCapStr, setRuralWaterCapStr] = useState("");
+  const [ruralSewageCapStr, setRuralSewageCapStr] = useState("");
+  const [ruralParkingCapStr, setRuralParkingCapStr] = useState("");
+  const [idleHomesteadsGeoText, setIdleHomesteadsGeoText] = useState("");
+  const [existingFarmlandGeoText, setExistingFarmlandGeoText] = useState("");
+  const [consolidatedFarmlandGeoText, setConsolidatedFarmlandGeoText] = useState("");
   const [floodGeoText, setFloodGeoText] = useState("");
   const [geohazardGeoText, setGeohazardGeoText] = useState("");
   const [steepSlopeGeoText, setSteepSlopeGeoText] = useState("");
@@ -301,7 +316,7 @@ export function PlanningSolversPane({
     metaCtrlRef.current?.abort();
     metaCtrlRef.current = null;
     metaSeqRef.current += 1;
-    setParcels([]);
+    setParcelsState({ projectId: project.project, items: [] });
     setPickedRef("");
     setBusy("");
     setError("");
@@ -310,6 +325,13 @@ export function PlanningSolversPane({
     setThreeLinesResult(null);
     setFabricResult(null);
     setRuralResult(null);
+    setHasPrimarySchool(false);
+    setRuralWaterCapStr("");
+    setRuralSewageCapStr("");
+    setRuralParkingCapStr("");
+    setIdleHomesteadsGeoText("");
+    setExistingFarmlandGeoText("");
+    setConsolidatedFarmlandGeoText("");
     setRuralConsResult(null);
     setCapTransferResult(null);
     setNetSubdivResult(null);
@@ -355,7 +377,10 @@ export function PlanningSolversPane({
     listS4Parcels(reqProjectId, ctrl.signal)
       .then((res) => {
         if (!ctrl.signal.aborted && activeProjectRef.current === reqProjectId) {
-          setParcels(Array.isArray(res?.parcels) ? res.parcels : []);
+          setParcelsState({
+            projectId: reqProjectId,
+            items: Array.isArray(res?.parcels) ? res.parcels : [],
+          });
         }
       })
       .catch(() => {
@@ -768,8 +793,18 @@ export function PlanningSolversPane({
     const flood = parseOptionalGeoJson(floodGeoText);
     const geo = parseOptionalGeoJson(geohazardGeoText);
     const slope = parseOptionalGeoJson(steepSlopeGeoText);
-    const proposed = parseOptionalGeoJson(proposedSitesGeoText);
-    const parseErr = flood.error || geo.error || slope.error || proposed.error;
+    const proposed = parseOptionalGeoJsonList(proposedSitesGeoText);
+    const idleHs = parseOptionalGeoJsonList(idleHomesteadsGeoText);
+    const existFarm = parseOptionalGeoJsonList(existingFarmlandGeoText);
+    const consFarm = parseOptionalGeoJsonList(consolidatedFarmlandGeoText);
+    const parseErr =
+      flood.error ||
+      geo.error ||
+      slope.error ||
+      proposed.error ||
+      idleHs.error ||
+      existFarm.error ||
+      consFarm.error;
     if (parseErr) {
       setError(parseErr);
       setNotice("");
@@ -786,20 +821,25 @@ export function PlanningSolversPane({
       const holidayPop = parseOptionalNumber(holidayPeakPopStr);
       const townshipKm = parseOptionalNumber(townshipDistKmStr);
       const geoBuf = parseOptionalNumber(geohazardBufStr);
+      const waterCap = parseOptionalNumber(ruralWaterCapStr);
+      const sewageCap = parseOptionalNumber(ruralSewageCapStr);
+      const parkingCap = parseOptionalNumber(ruralParkingCapStr);
 
-      let proposedSites: Array<Record<string, unknown>> | undefined;
-      if (proposed.value) {
-        if (proposed.value.type === "FeatureCollection" && Array.isArray(proposed.value.features)) {
-          proposedSites = proposed.value.features as Array<Record<string, unknown>>;
-        } else {
-          proposedSites = [proposed.value];
-        }
-      }
+      const providedFacilities: Record<string, boolean | number> = {
+        ...facilities,
+        primary_school: hasPrimarySchool,
+      };
+      if (waterCap != null) providedFacilities.water_capacity_m3_day = waterCap;
+      if (sewageCap != null) providedFacilities.sewage_capacity_m3_day = sewageCap;
+      if (parkingCap != null) providedFacilities.parking_spaces = Math.max(0, Math.round(parkingCap));
 
       const res = await solveRuralConsolidation(
         {
           project_id: reqProjectId,
           ...(villageName.trim() ? { village_name: villageName.trim() } : {}),
+          ...(existFarm.value ? { existing_farmland_patches: existFarm.value } : {}),
+          ...(consFarm.value ? { consolidated_farmland_patches: consFarm.value } : {}),
+          ...(idleHs.value ? { idle_homesteads: idleHs.value } : {}),
           ...(yieldRatio != null ? { reclamation_yield_ratio: yieldRatio } : {}),
           ...(permPop != null && permPop > 0 ? { permanent_population: Math.round(permPop) } : {}),
           ...(elderlyPct != null ? { elderly_65_plus_pct: elderlyPct } : {}),
@@ -809,8 +849,8 @@ export function PlanningSolversPane({
           ...(flood.value ? { flood_inundation_zones: flood.value } : {}),
           ...(geo.value ? { geohazard_zones: geo.value } : {}),
           ...(slope.value ? { steep_slope_gt25_zones: slope.value } : {}),
-          ...(proposedSites ? { proposed_sites: proposedSites } : {}),
-          provided_facilities: facilities,
+          ...(proposed.value ? { proposed_sites: proposed.value } : {}),
+          provided_facilities: providedFacilities,
           persist: true,
         },
         ctrl.signal,
@@ -2094,11 +2134,98 @@ export function PlanningSolversPane({
               </label>
             </div>
 
+            <div className="space-y-1.5 rounded-[8px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)] p-2">
+              <label className="flex items-center gap-1.5 text-[11px] text-[var(--label-primary,#1d1d1f)]">
+                <input
+                  type="checkbox"
+                  aria-label="村级小学配套"
+                  className="size-3.5 accent-[var(--accent,#0071e3)]"
+                  checked={hasPrimarySchool}
+                  onChange={(e) => setHasPrimarySchool(e.currentTarget.checked)}
+                />
+                已配置村级小学（primary_school；距镇 ＞3km 时须村级自配）
+              </label>
+              <div className="grid grid-cols-3 gap-1.5">
+                <label className="space-y-0.5">
+                  <span className={hint}>供水能力 (m³/d)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={10}
+                    aria-label="现状或规划供水能力"
+                    placeholder="留空标数据不足"
+                    className={input + " !min-h-7 !px-1.5"}
+                    value={ruralWaterCapStr}
+                    onChange={(e) => setRuralWaterCapStr(e.currentTarget.value)}
+                  />
+                </label>
+                <label className="space-y-0.5">
+                  <span className={hint}>污水能力 (m³/d)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={10}
+                    aria-label="现状或规划污水处理能力"
+                    placeholder="留空标数据不足"
+                    className={input + " !min-h-7 !px-1.5"}
+                    value={ruralSewageCapStr}
+                    onChange={(e) => setRuralSewageCapStr(e.currentTarget.value)}
+                  />
+                </label>
+                <label className="space-y-0.5">
+                  <span className={hint}>停车泊位 (位)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={5}
+                    aria-label="现状或规划乡村停车泊位"
+                    placeholder="留空标数据不足"
+                    className={input + " !min-h-7 !px-1.5"}
+                    value={ruralParkingCapStr}
+                    onChange={(e) => setRuralParkingCapStr(e.currentTarget.value)}
+                  />
+                </label>
+              </div>
+            </div>
+
             <details className="rounded-[8px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)] p-2">
               <summary className="cursor-pointer text-[11px] font-medium text-[var(--label-primary,#1d1d1f)]">
-                山洪 / 地质灾害 / ＞25° 陡坡与拟选址 GeoJSON（可选，缺失标数据不足）
+                农田图斑 / 闲置宅基地 / 山洪地灾与拟选址 GeoJSON（可选，缺失标数据不足）
               </summary>
               <div className="mt-2 space-y-1.5">
+                <label className="block space-y-1">
+                  <span className={hint}>闲置宅基地 GeoJSON / 对象数组（idle_homesteads）</span>
+                  <textarea
+                    rows={2}
+                    aria-label="闲置宅基地 GeoJSON"
+                    placeholder='[{"id":"ih_1","area_m2":180}] 或 FeatureCollection'
+                    className={input + " font-mono text-[11px]"}
+                    value={idleHomesteadsGeoText}
+                    onChange={(e) => setIdleHomesteadsGeoText(e.currentTarget.value)}
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className={hint}>整治前耕地图斑 GeoJSON（existing_farmland_patches）</span>
+                  <textarea
+                    rows={2}
+                    aria-label="整治前耕地图斑 GeoJSON"
+                    placeholder='{"type":"FeatureCollection","features":[...]}'
+                    className={input + " font-mono text-[11px]"}
+                    value={existingFarmlandGeoText}
+                    onChange={(e) => setExistingFarmlandGeoText(e.currentTarget.value)}
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className={hint}>整治后高标准农田图斑 GeoJSON（consolidated_farmland_patches）</span>
+                  <textarea
+                    rows={2}
+                    aria-label="整治后农田图斑 GeoJSON"
+                    placeholder='{"type":"FeatureCollection","features":[...]}'
+                    className={input + " font-mono text-[11px]"}
+                    value={consolidatedFarmlandGeoText}
+                    onChange={(e) => setConsolidatedFarmlandGeoText(e.currentTarget.value)}
+                  />
+                </label>
                 <label className="block space-y-1">
                   <span className={hint}>山洪淹没线 GeoJSON</span>
                   <textarea
@@ -2173,8 +2300,13 @@ export function PlanningSolversPane({
                       <StatusPill status={ruralConsResult.farmland_consolidation?.status} />
                     </div>
                     <div className="mt-1 text-[11px] font-semibold">
-                      图斑 {formatL4Metric(ruralConsResult.farmland_consolidation?.before_patch_count, "", 0)} → {formatL4Metric(ruralConsResult.farmland_consolidation?.after_patch_count, "", 0)} · 灌排 {formatL4Percent(ruralConsResult.farmland_consolidation?.irrigation_coverage_pct, false, 1)}
+                      图斑 {formatL4Metric(ruralConsResult.farmland_consolidation?.before?.patch_count, "", 0)} → {formatL4Metric(ruralConsResult.farmland_consolidation?.after?.patch_count, "", 0)} · 灌排 {formatL4Percent(ruralConsResult.farmland_consolidation?.tractor_access?.coverage_ratio_pct, false, 1)}
                     </div>
+                    {ruralConsResult.farmland_consolidation?.quality_balance?.weighted_net_balance_m2 != null && (
+                      <div className={hint}>
+                        等别净当量 {formatL4Metric(ruralConsResult.farmland_consolidation.quality_balance.weighted_net_balance_m2, " ㎡", 1)}
+                      </div>
+                    )}
                   </div>
                   <div className={statTile}>
                     <div className="flex items-center justify-between gap-1">
@@ -2184,6 +2316,12 @@ export function PlanningSolversPane({
                     <div className="mt-1 text-[11px] font-semibold">
                       复垦 {formatL4Metric(ruralConsResult.homestead_reclamation?.reclaimed_farmland_m2, " ㎡", 0)} · 结余 {formatL4Metric(ruralConsResult.homestead_reclamation?.transferable_quota_m2, " ㎡", 0)}
                     </div>
+                    {(ruralConsResult.homestead_reclamation?.total_idle_area_m2 != null ||
+                      ruralConsResult.homestead_reclamation?.remaining_quota_m2 != null) && (
+                      <div className={hint}>
+                        闲置 {formatL4Metric(ruralConsResult.homestead_reclamation?.total_idle_area_m2, " ㎡", 0)} · 余量 {formatL4Metric(ruralConsResult.homestead_reclamation?.remaining_quota_m2, " ㎡", 0)}
+                      </div>
+                    )}
                   </div>
                   <div className={statTile}>
                     <div className="flex items-center justify-between gap-1">
@@ -2191,8 +2329,14 @@ export function PlanningSolversPane({
                       <StatusPill status={ruralConsResult.hazard_avoidance?.status} />
                     </div>
                     <div className="mt-1 text-[11px] font-semibold">
-                      侵入 {ruralConsResult.hazard_avoidance?.intrusion_count ?? "—"} 处 · 山洪 {formatL4Metric(ruralConsResult.hazard_avoidance?.flood_overlap_m2, " ㎡", 1)}
+                      侵入 {ruralConsResult.hazard_avoidance ? (ruralConsResult.hazard_avoidance.violations?.length ?? 0) : "—"} 处 · 山洪 {formatL4Metric(ruralConsResult.hazard_avoidance?.checks?.flood_inundation?.overlap_area_m2, " ㎡", 1)}
                     </div>
+                    {(ruralConsResult.hazard_avoidance?.checks?.geohazard?.overlap_area_m2 != null ||
+                      ruralConsResult.hazard_avoidance?.checks?.steep_slope_gt25?.overlap_area_m2 != null) && (
+                      <div className={hint}>
+                        地灾 {formatL4Metric(ruralConsResult.hazard_avoidance?.checks?.geohazard?.overlap_area_m2, " ㎡", 1)} · 陡坡 {formatL4Metric(ruralConsResult.hazard_avoidance?.checks?.steep_slope_gt25?.overlap_area_m2, " ㎡", 1)}
+                      </div>
+                    )}
                   </div>
                   <div className={statTile}>
                     <div className="flex items-center justify-between gap-1">
@@ -2200,13 +2344,28 @@ export function PlanningSolversPane({
                       <StatusPill status={ruralConsResult.elastic_facilities?.status} />
                     </div>
                     <div className="mt-1 text-[11px] font-semibold">
-                      {ruralConsResult.elastic_facilities?.high_aging_mode ? "高龄刚性配建" : "常规配建"} · {ruralConsResult.elastic_facilities?.township_shared_eligible ? "可乡镇共享" : "村级自配"}
+                      {ruralConsResult.elastic_facilities?.is_high_aging_village === true
+                        ? "高龄刚性配建"
+                        : ruralConsResult.elastic_facilities?.is_high_aging_village === false
+                        ? "常规配建"
+                        : "老龄占比待补"}
+                      {" · "}
+                      {ruralConsResult.elastic_facilities?.township_shared_eligible === true
+                        ? "可乡镇共享"
+                        : ruralConsResult.elastic_facilities?.township_shared_eligible === false
+                        ? "村级自配"
+                        : "距镇距离待补"}
                     </div>
+                    {ruralConsResult.elastic_facilities?.design_peak_population != null && (
+                      <div className={hint}>
+                        设计峰值 {formatL4Metric(ruralConsResult.elastic_facilities.design_peak_population, " 人", 0)}
+                      </div>
+                    )}
                   </div>
                 </div>
-                {ruralConsResult.elastic_facilities && (
+                {ruralConsResult.elastic_facilities?.seasonal_infrastructure && (
                   <p className={hint + " tabular-nums"}>
-                    返乡峰值配套：供水 {formatL4Metric(ruralConsResult.elastic_facilities.peak_water_m3_day, " m³/d", 1)} · 污水 {formatL4Metric(ruralConsResult.elastic_facilities.peak_sewage_m3_day, " m³/d", 1)} · 停车 {formatL4Metric(ruralConsResult.elastic_facilities.peak_parking_spaces, " 位", 0)}
+                    返乡峰值配套需配：供水 {formatL4Metric(ruralConsResult.elastic_facilities.seasonal_infrastructure.required_water_m3_day, " m³/d", 1)} · 污水 {formatL4Metric(ruralConsResult.elastic_facilities.seasonal_infrastructure.required_sewage_m3_day, " m³/d", 1)} · 停车 {formatL4Metric(ruralConsResult.elastic_facilities.seasonal_infrastructure.required_parking_spaces, " 位", 0)}
                   </p>
                 )}
                 {Array.isArray(ruralConsResult.missing_inputs) && ruralConsResult.missing_inputs.length > 0 && (

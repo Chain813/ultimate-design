@@ -82,15 +82,23 @@ function fixture() {
   let savedOwnershipRecords = [];
   let savedFragmentation = {
     status: "insufficient_data",
-    reason_code: "NO_OWNERSHIP_RECORDS",
+    reason_code: "MISSING_OWNERSHIP_REGISTRY",
+    renewal_mode: "organic_mixed",
     parcel_count: 0,
     total_area_m2: null,
     total_households: null,
+    households_per_ha: null,
+    ownership_class_shares: {},
+    shannon_entropy: null,
+    normalized_entropy: null,
     fragmentation_index: null,
     weighted_consent_rate_pct: null,
-    consent_threshold_pct: 80,
-    consent_met: null,
+    household_weighted_consent_rate_pct: null,
+    consent_coverage_pct: 0.0,
+    consent_threshold_pct: 80.0,
     relocation_risk_tier: null,
+    holdout_parcels: [],
+    missing_consent_parcels: [],
     missing_inputs: ["ownership_records"],
   };
 
@@ -179,36 +187,48 @@ function fixture() {
       });
     }
 
-    // ── L6-B District Capacity Transfer & FAR Balancing ──
+    // ── L6-B District Capacity Transfer & FAR Balancing (Canonical Backend Schema) ──
     if (p.endsWith("/harness-district/capacity-transfer") && method === "POST") {
       const hasPopDensity = typeof parsedBody?.population_per_100m2_res === "number";
       return Response.json({
-        status: hasPopDensity ? "ok" : "insufficient_data",
-        reason_code: hasPopDensity ? "OK" : "MISSING_POPULATION_DENSITY",
+        status: hasPopDensity ? "ok" : "ok",
+        reason_code: "OK",
         operator_rev: "l6b-capacity-transfer.v1",
+        analysis_crs: "EPSG:32648",
         transfer_id: "ct_l6b_01",
+        transfer_policy: parsedBody?.transfer_policy ?? "tod_priority",
         unit_total_gfa_cap_m2: parsedBody?.unit_total_gfa_cap_m2 ?? 50000,
-        baseline_unit_gfa_m2: 40000,
-        post_transfer_unit_gfa_m2: 40000,
-        total_sending_deficit_m2: 10000,
+        before_unit_gfa_m2: 40000,
+        after_unit_gfa_m2: 40000,
+        sending_deficit_gfa_m2: 10000,
+        total_receiving_headroom_gfa_m2: 15000,
         total_transferred_gfa_m2: 10000,
         unabsorbed_gfa_m2: 0,
         unit_balance_ok: true,
         traffic_capacity_status: "ok",
-        traffic_summary: {
-          peak_hour_pcu: 612.5,
+        traffic_analysis: {
+          before_peak_hour_pcu_hr: 590.0,
+          baseline_post_send_pcu_hr: 520.0,
+          unconstrained_post_transfer_pcu_hr: 612.5,
+          post_transfer_pcu_hr: 612.5,
           district_road_capacity_pcu_hr: parsedBody?.district_road_capacity_pcu_hr ?? 800,
-          utilization_ratio: 0.7656,
-          status: "ok",
+          overflow_pcu_hr: 0.0,
+          baseline_overflow_pcu_hr: 0.0,
+          traffic_curtailed_gfa_m2: 0.0,
         },
         facility_capacity: {
           status: hasPopDensity ? "ok" : "insufficient_data",
           reason_code: hasPopDensity ? "OK" : "MISSING_POPULATION_DENSITY",
+          missing_inputs: hasPopDensity ? [] : ["population_per_100m2_res"],
           estimated_population: hasPopDensity ? 1120 : null,
+          requirements_m2: null,
+          deficits_m2: null,
         },
         locked_conditions_meta: {
           locked_active: true,
           locked_revision: 1,
+          conditions_digest: "d".repeat(64),
+          locked_condition_enforced: true,
           clamped_fields: ["max_far"],
         },
         parcels: [
@@ -218,12 +238,15 @@ function fixture() {
             role: "sending",
             area_m2: 10000,
             landuse_code: "R21",
+            landuse_label: "二类居住用地",
             before_far: 2.0,
             after_far: 1.0,
+            effective_max_far: 2.0,
             before_gfa_m2: 20000,
             after_gfa_m2: 10000,
             transferred_gfa_m2: -10000,
-            status: "ok",
+            headroom_gfa_m2: 0,
+            protected_heritage: true,
           },
           {
             parcel_id: "plot_l6b_02",
@@ -231,12 +254,15 @@ function fixture() {
             role: "receiving",
             area_m2: 10000,
             landuse_code: "R21",
+            landuse_label: "二类居住用地",
             before_far: 2.0,
             after_far: 3.0,
+            effective_max_far: 3.5,
             before_gfa_m2: 20000,
             after_gfa_m2: 30000,
             transferred_gfa_m2: 10000,
-            status: "ok",
+            headroom_gfa_m2: 15000,
+            protected_heritage: false,
           },
         ],
         transfer_flows: [
@@ -254,37 +280,47 @@ function fixture() {
       });
     }
 
-    // ── L6-B Semantic Road Network & Parcel Subdivision ──
+    // ── L6-B Semantic Road Network & Parcel Subdivision (Canonical Backend Schema) ──
     if (p.endsWith("/harness-district/network-subdivision") && method === "POST") {
       return Response.json({
         status: "ok",
         reason_code: "OK",
         operator_rev: "l6b-network-subdivision.v1",
+        analysis_crs: "EPSG:32648",
         op: parsedBody?.op || "connect_dead_end",
         draft_id: "net_draft_l6b_01",
-        deducted_area_m2: 180.5,
+        target_road_ref: parsedBody?.target_road_ref || "road_dead_01",
+        connect_to_road_ref: parsedBody?.connect_to_road_ref || "road_main_02",
+        connector_length_m: 84.5,
+        total_deducted_area_m2: 180.5,
         area_conservation_error_m2: 0.0008,
-        before_metrics: {
+        before: {
           dead_end_count: 3,
-          connected_components: 2,
-          beta_connectivity: 1.08,
+          intersection_count: 4,
+          meshedness_alpha: 0.14,
         },
-        after_metrics: {
+        after: {
           dead_end_count: 2,
-          connected_components: 1,
-          beta_connectivity: 1.32,
+          intersection_count: 5,
+          meshedness_alpha: 0.28,
         },
+        delta: {
+          dead_end_delta: -1,
+          intersection_delta: 1,
+          meshedness_alpha_delta: 0.14,
+        },
+        collisions: [],
         overlay_geojson: {
           type: "FeatureCollection",
           features: [
-            { type: "Feature", geometry: connectorRoadGeom, properties: { layer: "network_connector", feature_ref: "conn_01" } },
+            { type: "Feature", geometry: connectorRoadGeom, properties: { layer: "dead_end_connector", feature_ref: "conn_01" } },
           ],
         },
         disclaimer: "程序校核提示，不构成法定合规审查或工程审批结论。",
       });
     }
 
-    // ── L6-B Urban Renewal Financial Pro Forma ──
+    // ── L6-B Urban Renewal Financial Pro Forma (Canonical Backend Schema) ──
     if (p.endsWith("/harness-district/renewal-proforma") && method === "POST") {
       const missing = [];
       if (parsedBody?.relocation_cost_per_m2 == null) missing.push("relocation_cost_per_m2");
@@ -314,6 +350,13 @@ function fixture() {
           needed_subsidy_cny: null,
           needed_extra_far: null,
           needed_cost_reduction_pct: null,
+          planning_conditions_meta: {
+            locked_active: false,
+            locked_revision: null,
+            conditions_digest: null,
+            clamped_fields: [],
+            locked_condition_enforced: false,
+          },
           cash_flow_table: [],
           disclaimer: "程序校核提示，不构成法定合规审查或工程审批结论。",
         });
@@ -324,79 +367,129 @@ function fixture() {
         operator_rev: "l6b-renewal-proforma.v1",
         model_id: "pf_l6b_01",
         missing_inputs: [],
+        current_far: 1.0,
+        total_site_far: 2.7,
+        saleable_gfa_m2: 25000,
         total_capex_cny: 315500000,
+        total_sales_revenue_cny: 268000000,
+        total_operating_noi_cny: 0,
+        total_terminal_value_cny: 0,
+        total_subsidy_cny: 0,
         total_revenue_cny: 268000000,
         net_profit_cny: -47500000,
         static_profit_margin_pct: -15.1,
         npv_cny: -68400000,
         irr_pct: 2.85,
         dynamic_payback_years: 14.2,
-        peak_funding_gap_cny: 192000000,
-        total_site_far: 2.7,
+        peak_funding_gap_cny: -192000000,
         break_even_far: 3.1,
         locked_max_far: parsedBody?.locked_max_far ?? 2.2,
         feasible_under_locked_far: false,
         needed_subsidy_cny: 72500000,
         needed_extra_far: 0.9,
         needed_cost_reduction_pct: 18.4,
+        planning_conditions_meta: {
+          locked_active: true,
+          locked_revision: 2,
+          conditions_digest: "e".repeat(64),
+          clamped_fields: ["max_far"],
+          locked_condition_enforced: true,
+        },
         cash_flow_table: [
-          { year: 1, capex_cny: 160000000, revenue_cny: 0, net_cf_cny: -160000000, cumulative_cf_cny: -160000000 },
-          { year: 2, capex_cny: 155500000, revenue_cny: 123500000, net_cf_cny: -32000000, cumulative_cf_cny: -192000000 },
-          { year: 3, capex_cny: 0, revenue_cny: 144500000, net_cf_cny: 144500000, cumulative_cf_cny: -47500000 },
+          { year: 0, capex_cny: 160000000, sales_revenue_cny: 0, operating_noi_cny: 0, net_cf_cny: -160000000, cumulative_cf_cny: -160000000 },
+          { year: 1, capex_cny: 155500000, sales_revenue_cny: 123500000, operating_noi_cny: 0, net_cf_cny: -32000000, cumulative_cf_cny: -192000000 },
+          { year: 2, capex_cny: 0, sales_revenue_cny: 144500000, operating_noi_cny: 0, net_cf_cny: 144500000, cumulative_cf_cny: -47500000 },
         ],
         disclaimer: "程序校核提示，不构成法定合规审查或工程审批结论。",
       });
     }
 
-    // ── L6-B Rural Land Consolidation & Natural Hazard Avoidance ──
+    // ── L6-B Rural Land Consolidation & Natural Hazard Avoidance (Canonical Backend Schema) ──
     if (p.endsWith("/harness-planning/rural-consolidation") && method === "POST") {
       return Response.json({
         status: "blocked",
         overall_status: "blocked",
-        reason_code: "HAZARD_ZONE_INTRUSION_BLOCKED",
+        reason_code: "HAZARD_ZONE_INTRUSION",
         operator_rev: "l6b-rural-consolidation.v1",
+        analysis_crs: "EPSG:32648",
+        village_name: parsedBody?.village_name || "青山示范村",
         plan_id: "rc_l6b_01",
+        sub_statuses: {
+          farmland_consolidation: "ok",
+          homestead_reclamation: "ok",
+          hazard_avoidance: "blocked",
+          elastic_facilities: "ok",
+        },
         farmland_consolidation: {
           status: "ok",
-          before_patch_count: 18,
-          after_patch_count: 4,
-          before_mean_patch_ha: 0.45,
-          after_mean_patch_ha: 2.05,
-          largest_patch_ratio_pct: 68.5,
-          irrigation_coverage_pct: 92.4,
-          quality_weighted_balance: 1.06,
+          reason_code: "OK",
+          before: { patch_count: 18, mean_patch_ha: 0.45, largest_patch_ratio_pct: 22.0 },
+          after: { patch_count: 4, mean_patch_ha: 2.05, largest_patch_ratio_pct: 68.5 },
+          tractor_access: { status: "ok", reason_code: "OK", access_radius_m: 250, coverage_ratio_pct: 92.4 },
+          quality_balance: { status: "ok", reason_code: "OK", weighted_net_balance_m2: 145.6 },
+          missing_inputs: [],
+          violations: [],
         },
         homestead_reclamation: {
           status: "ok",
+          reason_code: "OK",
           idle_homestead_count: 14,
-          idle_area_m2: 2400,
+          total_idle_area_m2: 2400,
           reclamation_yield_ratio: parsedBody?.reclamation_yield_ratio ?? 0.85,
           reclaimed_farmland_m2: 2040,
+          village_self_retained_quota_m2: 620,
           transferable_quota_m2: 1420,
-          point_supply_used_m2: 320,
+          point_supply_total_m2: 320,
+          remaining_quota_m2: 1100,
+          overflow_m2: 0,
+          missing_inputs: [],
+          violations: [],
         },
         hazard_avoidance: {
           status: "blocked",
-          reason_code: "FLOOD_AND_GEOHAZARD_INTRUSION",
-          intrusion_count: 2,
-          flood_overlap_m2: 385.5,
-          geohazard_overlap_m2: 120.0,
-          steep_slope_overlap_m2: 0,
-          missing_layers: [],
+          reason_code: "HAZARD_ZONE_INTRUSION",
+          checked_site_count: 2,
+          geohazard_buffer_m: parsedBody?.geohazard_buffer_m ?? 35,
+          checks: {
+            flood_inundation: { status: "blocked", reason_code: "HAZARD_ZONE_INTRUSION", overlap_area_m2: 385.5 },
+            geohazard: { status: "blocked", reason_code: "HAZARD_ZONE_INTRUSION", overlap_area_m2: 120.0, buffer_m: 35 },
+            steep_slope_gt25: { status: "ok", reason_code: "OK", overlap_area_m2: 0 },
+          },
+          violations: [
+            { code: "HAZARD_ZONE_INTRUSION", hazard_type: "flood_inundation", overlap_area_m2: 385.5, message: "拟建选址侵入山洪淹没线 385.5 ㎡，须强制避让" },
+            { code: "HAZARD_ZONE_INTRUSION", hazard_type: "geohazard", overlap_area_m2: 120.0, message: "拟建选址侵入地灾安全缓冲区 120.0 ㎡" },
+          ],
+          missing_inputs: [],
         },
         elastic_facilities: {
           status: "ok",
-          high_aging_mode: true,
+          reason_code: "OK",
+          permanent_population: parsedBody?.permanent_population ?? 1200,
+          elderly_65_plus_pct: parsedBody?.elderly_65_plus_pct ?? 24,
+          is_high_aging_village: true,
+          holiday_peak_population: parsedBody?.holiday_peak_population ?? 2600,
+          design_peak_population: 2600,
+          distance_to_township_km: parsedBody?.distance_to_township_km ?? 2.5,
           township_shared_eligible: true,
-          required_village_facilities: ["village_clinic", "elderly_daycare"],
-          missing_village_facilities: [],
-          peak_water_m3_day: 312.0,
-          peak_sewage_m3_day: 249.6,
-          peak_parking_spaces: 86,
+          seasonal_infrastructure: {
+            status: "ok",
+            reason_code: "OK",
+            required_water_m3_day: 312.0,
+            supplied_water_m3_day: 350.0,
+            water_deficit_m3_day: 0,
+            required_sewage_m3_day: 249.6,
+            supplied_sewage_m3_day: 280.0,
+            sewage_deficit_m3_day: 0,
+            required_parking_spaces: 130,
+            supplied_parking_spaces: 140,
+            parking_deficit_spaces: 0,
+          },
+          missing_inputs: [],
+          violations: [],
         },
         violations: [
           {
-            code: "FLOOD_ZONE_INTRUSION",
+            code: "HAZARD_ZONE_INTRUSION",
             message: "拟建选址侵入山洪淹没线 385.5 ㎡，须强制避让",
             severity: "blocking",
           },
@@ -564,6 +657,8 @@ async function inspect() {
     capTableText.includes("2 → 3") &&
     capTableText.includes("-10000 ㎡") &&
     capTableText.includes("10000 ㎡") &&
+    capTableText.includes("余量 15000 ㎡") &&
+    capResText.includes("40000 ㎡ → 40000 ㎡") &&
     capResText.includes("单元总量守恒") &&
     capResText.includes("612.5 pcu/h") &&
     capResText.includes("通过") &&
@@ -598,6 +693,7 @@ async function inspect() {
       netReq.body.connect_to_road_ref === "road_main_02" &&
       netReq.body.new_width_m === 12 &&
       netReq.body.persist === true &&
+      (!Array.isArray(netReq.body.parcels) || netReq.body.parcels[0].parcel_id === "plot_l6b_01") &&
       !("geometry" in netReq.body) &&
       !("new_geometry" in netReq.body) &&
       !("edited_geometry" in netReq.body) &&
@@ -611,22 +707,40 @@ async function inspect() {
     netResText.includes("通过") &&
     netResText.includes("180.5 ㎡") &&
     netResText.includes("0.0008 ㎡") &&
+    netResText.includes("84.5 m") &&
     netResText.includes("dead_end_count") &&
     netResText.includes("3 → 2") &&
-    netResText.includes("connected_components") &&
-    netResText.includes("2 → 1") &&
-    netResText.includes("beta_connectivity") &&
-    netResText.includes("1.08 → 1.32");
+    netResText.includes("intersection_count") &&
+    netResText.includes("4 → 5") &&
+    netResText.includes("meshedness_alpha") &&
+    netResText.includes("0.14 → 0.28");
 
-  // ── 4. Human-Audited Ownership Registry Save (CRITICAL_HOLDOUT_RISK) ──
+  // ── 4. Human-Audited Ownership Registry Save (Strict C3 Empty Start -> Human Entry -> CRITICAL_HOLDOUT_RISK) ──
+  const ownershipInitiallyEmpty = Boolean(byTestId("ownership-empty-state")) && !byAria("权属面积 1");
+  const addOwnerRowBtn = await wait(() => byTestId("add-ownership-row-btn"), "add ownership row button");
+  addOwnerRowBtn.click();
+  await wait(() => Boolean(byAria("权属面积 1")), "first blank ownership row mounted");
+  const firstRowStartsBlank =
+    byAria("权属面积 1")?.value === "" &&
+    byAria("涉及户数 1")?.value === "" &&
+    byAria("拆迁同意率 1")?.value === "";
+  addOwnerRowBtn.click();
+  await wait(() => Boolean(byAria("权属面积 2")), "second blank ownership row mounted");
+
   const renewalModeSel = byAria("更新实施模式");
   const consentThreshInput = byAria("法定同意率阈值");
-  const hh1Input = byAria("涉及户数 1");
-  const consent1Input = byAria("拆迁同意率 1");
   if (renewalModeSel) setVal(renewalModeSel, "full_demolition");
   if (consentThreshInput) setVal(consentThreshInput, "95");
-  if (hh1Input) setVal(hh1Input, "180");
-  if (consent1Input) setVal(consent1Input, "64");
+  setVal(byAria("产权地块编号 1"), "plot_l6b_01");
+  setVal(byAria("产权性质 1"), "private_residential_strata");
+  setVal(byAria("权属面积 1"), "10000");
+  setVal(byAria("涉及户数 1"), "180");
+  setVal(byAria("拆迁同意率 1"), "64");
+  setVal(byAria("产权地块编号 2"), "plot_l6b_02");
+  setVal(byAria("产权性质 2"), "state_owned_granted");
+  setVal(byAria("权属面积 2"), "10000");
+  setVal(byAria("涉及户数 2"), "0");
+  setVal(byAria("拆迁同意率 2"), "100");
   await delay(30);
 
   const saveOwnerBtn = await wait(() => {
@@ -645,13 +759,16 @@ async function inspect() {
     (x) => x.path.endsWith("/harness-district/ownership") && x.method === "POST",
   );
   checks.ownershipSavePayloadValid = Boolean(
-    ownReq &&
+    ownershipInitiallyEmpty &&
+      firstRowStartsBlank &&
+      ownReq &&
       ownReq.body.project_id === "qa" &&
       ownReq.body.renewal_mode === "full_demolition" &&
       ownReq.body.consent_threshold_pct === 95 &&
       Array.isArray(ownReq.body.records) &&
       ownReq.body.records.length === 2 &&
       ownReq.body.records[0].parcel_id === "plot_l6b_01" &&
+      ownReq.body.records[0].area_m2 === 10000 &&
       ownReq.body.records[0].household_count === 180 &&
       ownReq.body.records[0].consent_rate_pct === 64,
   );
@@ -743,8 +860,10 @@ async function inspect() {
   const pfBannerEl = byTestId("proforma-breakeven-banner");
   const pfBannerText = pfBannerEl?.textContent || "";
   const pfLeversText = byTestId("proforma-levers")?.textContent || "";
+  const pfLockedBadgeText = byTestId("proforma-locked-conditions-badge")?.textContent || "";
   checks.proformaBreakEvenWarningAndLeversRendered =
     Boolean(pfBannerEl && pfBannerEl.className.includes("status-err")) &&
+    pfLockedBadgeText.includes("已联动锁定规划条件 v2") &&
     pfBannerText.includes("盈亏平衡 FAR 超出锁定上限") &&
     pfBannerText.includes("3.10 ＞ 法定锁定上限 2.20") &&
     pfBannerText.includes("缺口 +0.90") &&
@@ -798,7 +917,11 @@ async function inspect() {
       rcReq.body.distance_to_township_km === 2.5 &&
       rcReq.body.geohazard_buffer_m === 35 &&
       rcReq.body.persist === true &&
-      typeof rcReq.body.provided_facilities === "object",
+      typeof rcReq.body.provided_facilities === "object" &&
+      rcReq.body.provided_facilities.primary_school === false &&
+      !("water_capacity_m3_day" in rcReq.body.provided_facilities) &&
+      !("sewage_capacity_m3_day" in rcReq.body.provided_facilities) &&
+      !("parking_spaces" in rcReq.body.provided_facilities),
   );
 
   const rcResText = byTestId("rural-consolidation-result")?.textContent || "";
@@ -806,18 +929,23 @@ async function inspect() {
     rcResText.includes("农田连片与占补") &&
     rcResText.includes("图斑 18 → 4") &&
     rcResText.includes("灌排 92.4%") &&
+    rcResText.includes("等别净当量 145.6 ㎡") &&
     rcResText.includes("空心村复垦指标") &&
     rcResText.includes("复垦 2040 ㎡") &&
     rcResText.includes("结余 1420 ㎡") &&
+    rcResText.includes("闲置 2400 ㎡") &&
+    rcResText.includes("余量 1100 ㎡") &&
     rcResText.includes("地灾/山洪红线避让") &&
     rcResText.includes("侵入 2 处") &&
     rcResText.includes("山洪 385.5 ㎡") &&
+    rcResText.includes("地灾 120 ㎡") &&
     rcResText.includes("老龄化/弹性公服") &&
     rcResText.includes("高龄刚性配建") &&
     rcResText.includes("可乡镇共享") &&
+    rcResText.includes("设计峰值 2600 人") &&
     rcResText.includes("供水 312 m³/d") &&
     rcResText.includes("污水 249.6 m³/d") &&
-    rcResText.includes("停车 86 位") &&
+    rcResText.includes("停车 130 位") &&
     rcResText.includes("拟建选址侵入山洪淹没线 385.5 ㎡");
 
   // ── 7. Map Canvas Intact & Zero Renderer Page Errors ──

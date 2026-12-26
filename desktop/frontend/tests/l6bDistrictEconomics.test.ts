@@ -7,6 +7,7 @@ import {
   formatCnyCompact,
   normalizePlanningSubTab,
   OWNERSHIP_CLASS_LABELS,
+  parseOptionalGeoJsonList,
   PLANNING_SOLVER_TABS,
   RELOCATION_RISK_META,
 } from "../src/features/harness/l4Logic.ts";
@@ -103,7 +104,37 @@ test("OWNERSHIP_CLASS_LABELS and RELOCATION_RISK_META cover all statutory owners
   assert.equal(RELOCATION_RISK_META.critical_holdout_risk.badge, "CRITICAL_HOLDOUT_RISK");
 });
 
-test("extractDistrictRenewalOverlay and extractRuralConsolidationOverlay normalize and merge L6-B overlays", () => {
+test("parseOptionalGeoJsonList handles blank, FeatureCollection, JSON arrays, single objects, and rejects invalid inputs", () => {
+  assert.deepEqual(parseOptionalGeoJsonList(""), { value: null, error: null });
+  assert.deepEqual(parseOptionalGeoJsonList("   "), { value: null, error: null });
+
+  const fc = parseOptionalGeoJsonList(
+    JSON.stringify({
+      type: "FeatureCollection",
+      features: [{ type: "Feature", geometry: { type: "Polygon", coordinates: [] }, properties: { id: "p1" } }],
+    }),
+  );
+  assert.equal(fc.error, null);
+  assert.equal(fc.value?.length, 1);
+
+  const arr = parseOptionalGeoJsonList(JSON.stringify([{ id: "ih_1", area_m2: 180 }, { id: "ih_2", area_m2: 200 }]));
+  assert.equal(arr.error, null);
+  assert.equal(arr.value?.length, 2);
+
+  const single = parseOptionalGeoJsonList(JSON.stringify({ id: "ih_1", area_m2: 180 }));
+  assert.equal(single.error, null);
+  assert.equal(single.value?.length, 1);
+
+  const bad = parseOptionalGeoJsonList("{invalid");
+  assert.equal(bad.value, null);
+  assert.ok(bad.error);
+
+  const badArr = parseOptionalGeoJsonList("[1, 2, 3]");
+  assert.equal(badArr.value, null);
+  assert.ok(badArr.error);
+});
+
+test("extractDistrictRenewalOverlay and extractRuralConsolidationOverlay normalize canonical backend responses", () => {
   assert.equal(extractDistrictRenewalOverlay(null, null), null);
   assert.equal(extractRuralConsolidationOverlay(null), null);
 
@@ -119,16 +150,37 @@ test("extractDistrictRenewalOverlay and extractRuralConsolidationOverlay normali
   const capRes: CapacityTransferResponse = {
     status: "ok",
     reason_code: "OK",
-    operator_rev: "l6b-cap.v1",
+    operator_rev: "l6b-capacity-transfer.v1",
     unit_total_gfa_cap_m2: 60000,
-    baseline_unit_gfa_m2: 50000,
-    post_transfer_unit_gfa_m2: 50000,
-    total_sending_deficit_m2: 10000,
+    before_unit_gfa_m2: 50000,
+    after_unit_gfa_m2: 50000,
+    sending_deficit_gfa_m2: 10000,
+    total_receiving_headroom_gfa_m2: 15000,
     total_transferred_gfa_m2: 10000,
     unabsorbed_gfa_m2: 0,
     unit_balance_ok: true,
     traffic_capacity_status: "ok",
-    parcels: [],
+    traffic_analysis: {
+      before_peak_hour_pcu_hr: 420,
+      post_transfer_pcu_hr: 430,
+      district_road_capacity_pcu_hr: 600,
+      overflow_pcu_hr: 0,
+    },
+    parcels: [
+      {
+        parcel_id: "p_send",
+        role: "sending",
+        area_m2: 10000,
+        landuse_code: "R21",
+        before_far: 2.0,
+        after_far: 1.0,
+        before_gfa_m2: 20000,
+        after_gfa_m2: 10000,
+        transferred_gfa_m2: -10000,
+        headroom_gfa_m2: 0,
+        effective_max_far: 2.0,
+      },
+    ],
     overlay_geojson: {
       type: "FeatureCollection",
       features: [
@@ -141,12 +193,15 @@ test("extractDistrictRenewalOverlay and extractRuralConsolidationOverlay normali
   const netRes: NetworkSubdivisionResponse = {
     status: "ok",
     reason_code: "OK",
-    operator_rev: "l6b-net.v1",
+    operator_rev: "l6b-network-subdivision.v1",
     op: "connect_dead_end",
+    before: { dead_end_count: 3, meshedness_alpha: 0.12 },
+    after: { dead_end_count: 2, meshedness_alpha: 0.25 },
+    children: [],
     overlay_geojson: {
       type: "FeatureCollection",
       features: [
-        { type: "Feature", geometry: line, properties: { layer: "network_connector" } },
+        { type: "Feature", geometry: line, properties: { layer: "dead_end_connector" } },
       ],
     },
   };
@@ -162,7 +217,44 @@ test("extractDistrictRenewalOverlay and extractRuralConsolidationOverlay normali
     status: "blocked",
     overall_status: "blocked",
     reason_code: "HAZARD_ZONE_INTRUSION",
-    operator_rev: "l6b-rural.v1",
+    operator_rev: "l6b-rural-consolidation.v1",
+    farmland_consolidation: {
+      status: "ok",
+      before: { patch_count: 10, mean_patch_ha: 0.5 },
+      after: { patch_count: 3, mean_patch_ha: 1.67 },
+      tractor_access: { status: "ok", coverage_ratio_pct: 91.2 },
+      quality_balance: { status: "ok", weighted_net_balance_m2: 120.5 },
+    },
+    homestead_reclamation: {
+      status: "ok",
+      total_idle_area_m2: 2000,
+      reclaimed_farmland_m2: 1600,
+      transferable_quota_m2: 1200,
+      point_supply_total_m2: 400,
+      remaining_quota_m2: 800,
+    },
+    hazard_avoidance: {
+      status: "blocked",
+      reason_code: "HAZARD_ZONE_INTRUSION",
+      checks: {
+        flood_inundation: { status: "blocked", overlap_area_m2: 245.5 },
+        geohazard: { status: "ok", overlap_area_m2: 0 },
+        steep_slope_gt25: { status: "ok", overlap_area_m2: 0 },
+      },
+      violations: [{ code: "HAZARD_ZONE_INTRUSION", message: "侵占山洪淹没线" }],
+    },
+    elastic_facilities: {
+      status: "ok",
+      is_high_aging_village: true,
+      township_shared_eligible: true,
+      design_peak_population: 2200,
+      seasonal_infrastructure: {
+        status: "ok",
+        required_water_m3_day: 264,
+        required_sewage_m3_day: 211.2,
+        required_parking_spaces: 110,
+      },
+    },
     overlay_geojson: {
       type: "FeatureCollection",
       features: [
@@ -176,7 +268,7 @@ test("extractDistrictRenewalOverlay and extractRuralConsolidationOverlay normali
   assert.equal(rcOverlay.features[0].properties?.feature_ref, "rural_consolidation_1");
 });
 
-test("overlay color() renders L6-B FAR transfer, hazard intrusion, and network subdivision layers distinctly", () => {
+test("overlay color() renders ALL real L6-B backend layer names distinctly and maps collisions/hazards to crimson", () => {
   const poly = {
     type: "Polygon" as const,
     coordinates: [[[104.08, 30.66], [104.081, 30.66], [104.081, 30.661], [104.08, 30.66]]],
@@ -196,20 +288,51 @@ test("overlay color() renders L6-B FAR transfer, hazard intrusion, and network s
     properties: { feature_ref: "f2", ...props },
   });
 
-  // FAR transfer sending (amber), receiving (blue), arc (cyan)
+  // FAR transfer sending (amber), receiving (blue), fixed (slate), arc (cyan)
   assert.deepEqual(color(mkPoly({ layer: "far_transfer_sending" }), "", true), [245, 158, 11, 78]);
   assert.deepEqual(color(mkPoly({ layer: "far_transfer_sending" }), "", false), [245, 158, 11, 235]);
   assert.deepEqual(color(mkPoly({ layer: "far_transfer_receiving" }), "", true), [37, 99, 235, 78]);
   assert.deepEqual(color(mkPoly({ layer: "far_transfer_receiving" }), "", false), [37, 99, 235, 235]);
+  assert.deepEqual(color(mkPoly({ layer: "far_transfer_fixed" }), "", true), [100, 116, 139, 60]);
   assert.deepEqual(color(mkLine({ layer: "far_transfer_arc" }), "", false), [6, 182, 212, 240]);
 
-  // Rural hazard intrusion -> crimson (overrides generic blocked fallback)
-  assert.deepEqual(color(mkPoly({ layer: "hazard_zone_intrusion", status: "blocked" }), "", true), [215, 0, 21, 95]);
-  assert.deepEqual(color(mkPoly({ layer: "hazard_zone_intrusion", status: "blocked" }), "", false), [215, 0, 21, 245]);
+  // Crimson hard-block layers: hazard_zone_intrusion & protected_lock_collision
+  for (const crimsonLayer of ["hazard_zone_intrusion", "protected_lock_collision"]) {
+    assert.deepEqual(
+      color(mkPoly({ layer: crimsonLayer, status: "blocked" }), "", true),
+      [215, 0, 21, 95],
+      `${crimsonLayer} fill must be crimson`,
+    );
+    assert.deepEqual(
+      color(mkPoly({ layer: crimsonLayer, status: "blocked" }), "", false),
+      [215, 0, 21, 245],
+      `${crimsonLayer} stroke must be crimson`,
+    );
+  }
 
-  // Network & subdivision semantic layers are distinct from generic purple default [90,74,201,*]
+  // Real backend network & subdivision layer names must never fall through to generic purple [90, 74, 201]
   const genericDefault = [90, 74, 201];
-  const subdivLayers = [
+  const realBackendSubdivLayers = [
+    "dead_end_connector",
+    "dead_end_connector_corridor",
+    "sight_chamfer_triangle",
+    "chamfered_parcel",
+    "subdivided_parcel",
+    "internal_branch_road",
+    "merged_parcel",
+    "parcel_deducted_strip",
+    "parcel_remaining",
+    "road_widening_strip",
+  ];
+  for (const layer of realBackendSubdivLayers) {
+    const stroke = color(mkPoly({ layer }), "", false);
+    const fill = color(mkPoly({ layer }), "", true);
+    assert.notDeepEqual(stroke.slice(0, 3), genericDefault, `${layer} should have a dedicated semantic stroke color`);
+    assert.notDeepEqual(fill.slice(0, 3), genericDefault, `${layer} should have a dedicated semantic fill color`);
+  }
+
+  // Legacy aliases also remain distinct
+  const aliasLayers = [
     "network_connector",
     "parcel_split_child",
     "parcel_merged",
@@ -217,11 +340,9 @@ test("overlay color() renders L6-B FAR transfer, hazard intrusion, and network s
     "road_widening_strip",
   ];
   const seenRgb = new Set<string>();
-  for (const layer of subdivLayers) {
+  for (const layer of aliasLayers) {
     const stroke = color(mkPoly({ layer }), "", false);
-    const rgb = stroke.slice(0, 3);
-    assert.notDeepEqual(rgb, genericDefault, `${layer} should have a dedicated semantic color`);
-    seenRgb.add(rgb.join(","));
+    seenRgb.add(stroke.slice(0, 3).join(","));
   }
-  assert.equal(seenRgb.size, subdivLayers.length, "each subdivision layer should have a distinct RGB color");
+  assert.equal(seenRgb.size, aliasLayers.length, "each alias subdivision layer should have a distinct RGB color");
 });

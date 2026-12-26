@@ -45,6 +45,7 @@ const L6B_CRIMSON_LAYERS = new Set<string>([
   "flood_intrusion",
   "geohazard_intrusion",
   "steep_slope_intrusion",
+  "protected_lock_collision",
 ]);
 
 export function color(feature: Feature, selected: string, fill=false):Color {
@@ -99,31 +100,75 @@ export function color(feature: Feature, selected: string, fill=false):Color {
   ) {
     return [215, 0, 21, fill ? 95 : 245];
   }
-  // L6-B District Capacity Transfer & Semantic Road/Parcel Subdivision layers
+  // L6-B District Capacity Transfer, Semantic Road/Parcel Subdivision & Rural Consolidation layers
   if (p.layer === "far_transfer_sending" || p.kind === "far_transfer_sending") {
     return [245, 158, 11, fill ? 78 : 235];
   }
   if (p.layer === "far_transfer_receiving" || p.kind === "far_transfer_receiving") {
     return [37, 99, 235, fill ? 78 : 235];
   }
+  if (p.layer === "far_transfer_fixed" || p.kind === "far_transfer_fixed") {
+    return [100, 116, 139, fill ? 60 : 215];
+  }
   if (p.layer === "far_transfer_arc" || p.kind === "far_transfer_arc") {
     return [6, 182, 212, 240];
   }
-  if (p.layer === "network_connector" || p.kind === "network_connector") {
+  if (
+    p.layer === "dead_end_connector" ||
+    p.kind === "dead_end_connector" ||
+    p.layer === "network_connector" ||
+    p.kind === "network_connector"
+  ) {
     return [16, 185, 129, fill ? 80 : 240];
+  }
+  if (p.layer === "dead_end_connector_corridor" || p.kind === "dead_end_connector_corridor") {
+    return [20, 184, 166, fill ? 54 : 225];
   }
   if (p.layer === "road_widening_strip" || p.kind === "road_widening_strip") {
     return [234, 88, 12, fill ? 88 : 235];
   }
-  if (p.layer === "sight_chamfer" || p.kind === "sight_chamfer") {
+  if (p.layer === "parcel_deducted_strip" || p.kind === "parcel_deducted_strip") {
+    return [220, 38, 38, fill ? 82 : 235];
+  }
+  if (p.layer === "parcel_remaining" || p.kind === "parcel_remaining") {
+    return [2, 132, 199, fill ? 58 : 220];
+  }
+  if (
+    p.layer === "sight_chamfer_triangle" ||
+    p.kind === "sight_chamfer_triangle" ||
+    p.layer === "sight_chamfer" ||
+    p.kind === "sight_chamfer"
+  ) {
     return [147, 51, 234, fill ? 88 : 235];
   }
-  if (p.layer === "parcel_split_child" || p.kind === "parcel_split_child") {
+  if (p.layer === "chamfered_parcel" || p.kind === "chamfered_parcel") {
+    return [14, 165, 233, fill ? 54 : 220];
+  }
+  if (
+    p.layer === "subdivided_parcel" ||
+    p.kind === "subdivided_parcel" ||
+    p.layer === "parcel_split_child" ||
+    p.kind === "parcel_split_child"
+  ) {
     return [79, 70, 229, fill ? 68 : 230];
   }
-  if (p.layer === "parcel_merged" || p.kind === "parcel_merged") {
+  if (p.layer === "internal_branch_road" || p.kind === "internal_branch_road") {
+    return [217, 119, 6, fill ? 74 : 230];
+  }
+  if (
+    p.layer === "merged_parcel" ||
+    p.kind === "merged_parcel" ||
+    p.layer === "parcel_merged" ||
+    p.kind === "parcel_merged"
+  ) {
     return [5, 150, 105, fill ? 68 : 230];
   }
+  if (p.layer === "flood_inundation_zone") return [14, 116, 144, fill ? 58 : 220];
+  if (p.layer === "geohazard_buffer_zone") return [194, 65, 12, fill ? 58 : 225];
+  if (p.layer === "steep_slope_gt25_zone") return [180, 83, 9, fill ? 54 : 215];
+  if (p.layer === "consolidated_farmland") return [22, 163, 74, fill ? 52 : 220];
+  if (p.layer === "idle_homestead") return [202, 138, 4, fill ? 64 : 225];
+  if (p.layer === "point_supply_allocation") return [37, 99, 235, fill ? 64 : 225];
   if (p.status === "blocked" || p.op === "discuss_removal") return [191,44,88,alpha];
   if (p.status === "insufficient_data" || p.op === "needs_verification") return [202,112,0,alpha];
   if (p.op === "repair" || p.op === "reuse") return [4,134,93,alpha];

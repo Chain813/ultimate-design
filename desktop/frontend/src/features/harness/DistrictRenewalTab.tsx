@@ -26,6 +26,7 @@ import {
   type CapacityTransferParcelRole,
   type CapacityTransferResponse,
   type NetworkSubdivisionOp,
+  type NetworkSubdivisionRequest,
   type NetworkSubdivisionResponse,
   type OwnershipClass,
   type OwnershipFragmentationResult,
@@ -74,6 +75,13 @@ const NETWORK_OP_OPTIONS: Array<[NetworkSubdivisionOp, string]> = [
   ["merge", "相邻地块合宗 (merge)"],
 ];
 
+type SplitAxisOption = NonNullable<NetworkSubdivisionRequest["split_axis"]>;
+
+let _rowKeyCounter = 1;
+function nextRowKey(prefix: string): string {
+  return `${prefix}_${_rowKeyCounter++}`;
+}
+
 function isAbortError(err: unknown): boolean {
   return typeof err === "object" && err !== null && (err as { name?: unknown }).name === "AbortError";
 }
@@ -88,6 +96,7 @@ function StatusPill({ status, text }: { status: string | null | undefined; text?
 }
 
 interface CapParcelDraft {
+  _key: string;
   parcel_id: string;
   name: string;
   role: CapacityTransferParcelRole;
@@ -101,6 +110,7 @@ interface CapParcelDraft {
 }
 
 interface OwnerRowDraft {
+  _key: string;
   parcel_id: string;
   ownership_class: OwnershipClass;
   area_m2: string;
@@ -112,6 +122,7 @@ interface OwnerRowDraft {
 function buildDefaultCapParcels(s4Parcels: S4ParcelItem[]): CapParcelDraft[] {
   if (s4Parcels.length >= 2) {
     return s4Parcels.slice(0, 6).map((p, idx) => ({
+      _key: nextRowKey("cap"),
       parcel_id: p.parcel_ref || p.plot_id || `P_${idx + 1}`,
       name: p.name || p.parcel_ref || `地块 ${idx + 1}`,
       role: idx === 0 ? "sending" : "receiving",
@@ -128,6 +139,7 @@ function buildDefaultCapParcels(s4Parcels: S4ParcelItem[]): CapParcelDraft[] {
   const firstArea = first?.area_m2 ? Math.round(first.area_m2) : 10000;
   return [
     {
+      _key: nextRowKey("cap"),
       parcel_id: first?.parcel_ref || "P-SEND-01",
       name: first?.name || "历史保护移出地块",
       role: "sending",
@@ -140,6 +152,7 @@ function buildDefaultCapParcels(s4Parcels: S4ParcelItem[]): CapParcelDraft[] {
       geometry: first?.geometry ?? null,
     },
     {
+      _key: nextRowKey("cap"),
       parcel_id: "P-RECV-01",
       name: "轨交站点承接地块",
       role: "receiving",
@@ -150,29 +163,6 @@ function buildDefaultCapParcels(s4Parcels: S4ParcelItem[]): CapParcelDraft[] {
       transit_tod_bonus_far: "0.3",
       landuse_code: "R21",
       geometry: null,
-    },
-  ];
-}
-
-function buildDefaultOwnerRows(s4Parcels: S4ParcelItem[]): OwnerRowDraft[] {
-  if (s4Parcels.length > 0) {
-    return s4Parcels.slice(0, 4).map((p, idx) => ({
-      parcel_id: p.parcel_ref || p.plot_id || `plot_${idx + 1}`,
-      ownership_class: idx === 0 ? "private_residential_strata" : "state_owned_granted",
-      area_m2: String(Math.round(p.area_m2 || 5000)),
-      household_count: idx === 0 ? "120" : "0",
-      consent_rate_pct: idx === 0 ? "72" : "100",
-      note: "",
-    }));
-  }
-  return [
-    {
-      parcel_id: "plot_01",
-      ownership_class: "private_residential_strata",
-      area_m2: "6000",
-      household_count: "120",
-      consent_rate_pct: "72",
-      note: "",
     },
   ];
 }
@@ -243,17 +233,17 @@ export function DistrictRenewalTab({
   const [minBuildableStr, setMinBuildableStr] = useState("400");
   const [chamferStr, setChamferStr] = useState("5");
   const [parcelRefsStr, setParcelRefsStr] = useState(() => s4Parcels[0]?.parcel_ref || "plot_01");
-  const [splitAxis, setSplitAxis] = useState("along_minor_axis");
+  const [splitAxis, setSplitAxis] = useState<SplitAxisOption>("along_minor_axis");
   const [splitRatiosStr, setSplitRatiosStr] = useState("0.4, 0.6");
   const [splitLineRoadRef, setSplitLineRoadRef] = useState("");
   const [internalRoadWidthStr, setInternalRoadWidthStr] = useState("10");
   const [netPersist, setNetPersist] = useState(true);
 
-  // ③ Ownership Fragmentation Registry state
+  // ③ Ownership Fragmentation Registry state (STRICT C3: starts empty, zero fabricated rows!)
   const [loadingOwnership, setLoadingOwnership] = useState(false);
   const [renewalMode, setRenewalMode] = useState<RenewalMode>("organic_mixed");
   const [consentThresholdStr, setConsentThresholdStr] = useState("");
-  const [ownerRows, setOwnerRows] = useState<OwnerRowDraft[]>(() => buildDefaultOwnerRows(s4Parcels));
+  const [ownerRows, setOwnerRows] = useState<OwnerRowDraft[]>([]);
   const [fragmentation, setFragmentation] = useState<OwnershipFragmentationResult | null>(null);
 
   // ④ Urban Renewal Pro Forma state — economic prices/costs strictly blank by default (C3 honesty)
@@ -281,13 +271,17 @@ export function DistrictRenewalTab({
   const [debtRatioStr, setDebtRatioStr] = useState("");
   const [debtRateStr, setDebtRateStr] = useState("");
 
-  // Concurrency, abort, and stale-project guards
+  // Concurrency, abort, stale-project & one-shot s4Parcels hydration guards
   const activeProjectRef = useRef(projectId);
   activeProjectRef.current = projectId;
   const prevProjectRef = useRef(projectId);
   const actionCtrlRef = useRef<AbortController | null>(null);
   const ownershipCtrlRef = useRef<AbortController | null>(null);
   const ownershipSeqRef = useRef(0);
+  const capDirtyRef = useRef(false);
+  const netRefsDirtyRef = useRef(false);
+  const siteAreaDirtyRef = useRef(false);
+  const hydratedProjectRef = useRef<string | null>(s4Parcels.length > 0 ? projectId : null);
 
   const beginAction = (label: string): { ctrl: AbortController; reqProjectId: string } | null => {
     if (actionCtrlRef.current) return null;
@@ -324,7 +318,7 @@ export function DistrictRenewalTab({
     };
   }, []);
 
-  // Reset local state & abort stale flights when project changes
+  // Reset project-scoped state cleanly when switching projects (never reads stale previous-project s4Parcels)
   useEffect(() => {
     activeProjectRef.current = projectId;
     if (prevProjectRef.current === projectId) return;
@@ -334,13 +328,35 @@ export function DistrictRenewalTab({
     ownershipCtrlRef.current?.abort();
     ownershipCtrlRef.current = null;
     ownershipSeqRef.current += 1;
+    capDirtyRef.current = false;
+    netRefsDirtyRef.current = false;
+    siteAreaDirtyRef.current = false;
+    hydratedProjectRef.current = null;
     setBusy("");
     setError("");
     setNotice("");
     setLoadingOwnership(false);
     setFragmentation(null);
-    setOwnerRows(buildDefaultOwnerRows(s4Parcels));
-    setCapParcels(buildDefaultCapParcels(s4Parcels));
+    setOwnerRows([]);
+    setCapParcels(buildDefaultCapParcels([]));
+    setParcelRefsStr("plot_01");
+    setSiteAreaStr("10000");
+  }, [projectId]);
+
+  // One-shot hydration when the active project's s4Parcels arrive asynchronously (never clobbers user edits)
+  useEffect(() => {
+    if (s4Parcels.length === 0) return;
+    if (hydratedProjectRef.current === projectId) return;
+    hydratedProjectRef.current = projectId;
+    if (!capDirtyRef.current) {
+      setCapParcels(buildDefaultCapParcels(s4Parcels));
+    }
+    if (!netRefsDirtyRef.current && s4Parcels[0]?.parcel_ref) {
+      setParcelRefsStr(s4Parcels[0].parcel_ref);
+    }
+    if (!siteAreaDirtyRef.current && s4Parcels[0]?.area_m2) {
+      setSiteAreaStr(String(Math.round(s4Parcels[0].area_m2)));
+    }
   }, [projectId, s4Parcels]);
 
   const loadOwnershipRegistry = useCallback(async () => {
@@ -361,6 +377,7 @@ export function DistrictRenewalTab({
       if (Array.isArray(res?.records) && res.records.length > 0) {
         setOwnerRows(
           res.records.map((r) => ({
+            _key: nextRowKey("own"),
             parcel_id: r.parcel_id,
             ownership_class: r.ownership_class,
             area_m2: typeof r.area_m2 === "number" && Number.isFinite(r.area_m2) ? String(r.area_m2) : "",
@@ -375,6 +392,8 @@ export function DistrictRenewalTab({
             note: r.note ?? "",
           })),
         );
+      } else {
+        setOwnerRows([]);
       }
     } catch (e) {
       if (ctrl.signal.aborted || isAbortError(e) || ownershipSeqRef.current !== seq || activeProjectRef.current !== reqProjectId) {
@@ -500,7 +519,7 @@ export function DistrictRenewalTab({
       const matchedParcels = s4Parcels
         .filter((p) => refs.length === 0 || refs.includes(p.parcel_ref) || refs.includes(p.plot_id))
         .map((p) => ({
-          parcel_id: p.plot_id || p.parcel_ref,
+          parcel_id: p.parcel_ref || p.plot_id,
           parcel_ref: p.parcel_ref,
           name: p.name,
           area_m2: p.area_m2,
@@ -569,7 +588,12 @@ export function DistrictRenewalTab({
     const cleanRecords: ParcelOwnershipInput[] = [];
     for (let i = 0; i < ownerRows.length; i++) {
       const r = ownerRows[i];
-      const pid = r.parcel_id.trim() || `plot_${i + 1}`;
+      const pid = r.parcel_id.trim();
+      if (!pid) {
+        setError(`第 ${i + 1} 条产权记录请填写明确的地块编号。`);
+        setNotice("");
+        return;
+      }
       const area = parseOptionalNumber(r.area_m2);
       if (area == null || area <= 0) {
         setError(`产权记录 ${pid} 的用地面积须为正数。`);
@@ -593,7 +617,7 @@ export function DistrictRenewalTab({
       });
     }
     if (cleanRecords.length === 0) {
-      setError("请至少填写一条人工核实的产权记录。");
+      setError("请先点击「新增」录入至少一条人工核实的产权记录。");
       setNotice("");
       return;
     }
@@ -723,11 +747,15 @@ export function DistrictRenewalTab({
   const netMetricKeys = useMemo(() => {
     if (!netResult) return [];
     const keys = new Set<string>([
-      ...Object.keys(netResult.before_metrics ?? {}),
-      ...Object.keys(netResult.after_metrics ?? {}),
+      ...Object.keys(netResult.before ?? {}),
+      ...Object.keys(netResult.after ?? {}),
     ]);
     return Array.from(keys).slice(0, 6);
   }, [netResult]);
+
+  const netDeductedArea = netResult
+    ? (netResult.deducted_area_m2 ?? netResult.total_deducted_area_m2)
+    : undefined;
 
   return (
     <div
@@ -767,7 +795,10 @@ export function DistrictRenewalTab({
               type="button"
               className={button + " !min-h-6 !px-2 text-[10.5px]"}
               aria-label="载入当前工程地块"
-              onClick={() => setCapParcels(buildDefaultCapParcels(s4Parcels))}
+              onClick={() => {
+                capDirtyRef.current = false;
+                setCapParcels(buildDefaultCapParcels(s4Parcels));
+              }}
             >
               载入工程地块 ({s4Parcels.length})
             </button>
@@ -838,10 +869,12 @@ export function DistrictRenewalTab({
               type="button"
               className={button + " !min-h-6 !px-2 text-[11px]"}
               aria-label="新增容量传导地块"
-              onClick={() =>
+              onClick={() => {
+                capDirtyRef.current = true;
                 setCapParcels((prev) => [
                   ...prev,
                   {
+                    _key: nextRowKey("cap"),
                     parcel_id: `P-RECV-0${prev.length + 1}`,
                     name: `承接地块 ${prev.length + 1}`,
                     role: "receiving",
@@ -853,14 +886,14 @@ export function DistrictRenewalTab({
                     landuse_code: "R21",
                     geometry: null,
                   },
-                ])
-              }
+                ]);
+              }}
             >
               <Plus size={12} aria-hidden="true" /> 新增
             </button>
           </div>
           {capParcels.map((cp, idx) => (
-            <div key={idx} className="space-y-1 rounded-[7px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] p-1.5">
+            <div key={cp._key} className="space-y-1 rounded-[7px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] p-1.5">
               <div className="grid grid-cols-12 items-center gap-1">
                 <input
                   type="text"
@@ -870,7 +903,8 @@ export function DistrictRenewalTab({
                   value={cp.parcel_id}
                   onChange={(e) => {
                     const v = e.currentTarget.value;
-                    setCapParcels((prev) => prev.map((it, k) => (k === idx ? { ...it, parcel_id: v } : it)));
+                    capDirtyRef.current = true;
+                    setCapParcels((prev) => prev.map((it) => (it._key === cp._key ? { ...it, parcel_id: v } : it)));
                   }}
                 />
                 <select
@@ -879,7 +913,8 @@ export function DistrictRenewalTab({
                   value={cp.role}
                   onChange={(e) => {
                     const v = e.currentTarget.value as CapacityTransferParcelRole;
-                    setCapParcels((prev) => prev.map((it, k) => (k === idx ? { ...it, role: v } : it)));
+                    capDirtyRef.current = true;
+                    setCapParcels((prev) => prev.map((it) => (it._key === cp._key ? { ...it, role: v } : it)));
                   }}
                 >
                   {(Object.keys(PARCEL_ROLE_LABELS) as CapacityTransferParcelRole[]).map((role) => (
@@ -894,14 +929,18 @@ export function DistrictRenewalTab({
                   value={cp.area_m2}
                   onChange={(e) => {
                     const v = e.currentTarget.value;
-                    setCapParcels((prev) => prev.map((it, k) => (k === idx ? { ...it, area_m2: v } : it)));
+                    capDirtyRef.current = true;
+                    setCapParcels((prev) => prev.map((it) => (it._key === cp._key ? { ...it, area_m2: v } : it)));
                   }}
                 />
                 <button
                   type="button"
                   aria-label={`删除转移地块 ${idx + 1}`}
                   className="col-span-1 grid size-6 place-items-center rounded text-[var(--label-secondary,#6e6e73)] hover:text-[var(--status-err,#d70015)]"
-                  onClick={() => setCapParcels((prev) => prev.filter((_, k) => k !== idx))}
+                  onClick={() => {
+                    capDirtyRef.current = true;
+                    setCapParcels((prev) => prev.filter((it) => it._key !== cp._key));
+                  }}
                 >
                   <Trash2 size={12} aria-hidden="true" />
                 </button>
@@ -916,7 +955,8 @@ export function DistrictRenewalTab({
                   value={cp.base_far}
                   onChange={(e) => {
                     const v = e.currentTarget.value;
-                    setCapParcels((prev) => prev.map((it, k) => (k === idx ? { ...it, base_far: v } : it)));
+                    capDirtyRef.current = true;
+                    setCapParcels((prev) => prev.map((it) => (it._key === cp._key ? { ...it, base_far: v } : it)));
                   }}
                 />
                 <input
@@ -928,7 +968,8 @@ export function DistrictRenewalTab({
                   value={cp.max_far}
                   onChange={(e) => {
                     const v = e.currentTarget.value;
-                    setCapParcels((prev) => prev.map((it, k) => (k === idx ? { ...it, max_far: v } : it)));
+                    capDirtyRef.current = true;
+                    setCapParcels((prev) => prev.map((it) => (it._key === cp._key ? { ...it, max_far: v } : it)));
                   }}
                 />
                 {cp.role === "sending" ? (
@@ -941,7 +982,10 @@ export function DistrictRenewalTab({
                     value={cp.achievable_gfa_m2}
                     onChange={(e) => {
                       const v = e.currentTarget.value;
-                      setCapParcels((prev) => prev.map((it, k) => (k === idx ? { ...it, achievable_gfa_m2: v } : it)));
+                      capDirtyRef.current = true;
+                      setCapParcels((prev) =>
+                        prev.map((it) => (it._key === cp._key ? { ...it, achievable_gfa_m2: v } : it)),
+                      );
                     }}
                   />
                 ) : (
@@ -954,7 +998,10 @@ export function DistrictRenewalTab({
                     value={cp.transit_tod_bonus_far}
                     onChange={(e) => {
                       const v = e.currentTarget.value;
-                      setCapParcels((prev) => prev.map((it, k) => (k === idx ? { ...it, transit_tod_bonus_far: v } : it)));
+                      capDirtyRef.current = true;
+                      setCapParcels((prev) =>
+                        prev.map((it) => (it._key === cp._key ? { ...it, transit_tod_bonus_far: v } : it)),
+                      );
                     }}
                   />
                 )}
@@ -999,7 +1046,7 @@ export function DistrictRenewalTab({
               <div className={statTile}>
                 <dt className={hint}>基线 / 转移后总建面</dt>
                 <dd className="font-semibold">
-                  {formatL4Metric(capResult.baseline_unit_gfa_m2, " ㎡", 0)} → {formatL4Metric(capResult.post_transfer_unit_gfa_m2, " ㎡", 0)}
+                  {formatL4Metric(capResult.before_unit_gfa_m2, " ㎡", 0)} → {formatL4Metric(capResult.after_unit_gfa_m2, " ㎡", 0)}
                 </dd>
               </div>
               <div className={statTile}>
@@ -1010,11 +1057,11 @@ export function DistrictRenewalTab({
               </div>
               <div className={statTile}>
                 <dt className={hint}>道路高峰交通容量</dt>
-                <dd className="mt-0.5 flex items-center gap-1.5 font-semibold">
+                <dd className="mt-0.5 flex flex-wrap items-center gap-1.5 font-semibold">
                   <StatusPill status={capResult.traffic_capacity_status} />
-                  {capResult.traffic_summary?.peak_hour_pcu != null && (
+                  {capResult.traffic_analysis?.post_transfer_pcu_hr != null && (
                     <span className="text-[11px]">
-                      {formatL4Metric(capResult.traffic_summary.peak_hour_pcu, " pcu/h", 1)}
+                      {formatL4Metric(capResult.traffic_analysis.post_transfer_pcu_hr, " pcu/h", 1)}
                     </span>
                   )}
                 </dd>
@@ -1040,7 +1087,7 @@ export function DistrictRenewalTab({
                       <th className="px-2 py-1 font-medium">地块</th>
                       <th className="px-2 py-1 font-medium">角色</th>
                       <th className="px-2 py-1 font-medium">FAR 变化</th>
-                      <th className="px-2 py-1 text-right font-medium">转移建面</th>
+                      <th className="px-2 py-1 text-right font-medium">转移 / 余量</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1052,7 +1099,10 @@ export function DistrictRenewalTab({
                           {formatL4Metric(p.before_far, "", 2)} → {formatL4Metric(p.after_far, "", 2)}
                         </td>
                         <td className="px-2 py-1 text-right font-medium">
-                          {formatL4Metric(p.transferred_gfa_m2, " ㎡", 0)}
+                          <div>{formatL4Metric(p.transferred_gfa_m2, " ㎡", 0)}</div>
+                          {p.role === "receiving" && p.headroom_gfa_m2 != null && (
+                            <div className={hint}>余量 {formatL4Metric(p.headroom_gfa_m2, " ㎡", 0)}</div>
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -1132,7 +1182,16 @@ export function DistrictRenewalTab({
           <div className="grid grid-cols-2 gap-1.5">
             <label className="space-y-1">
               <span className={hint}>目标地块编号（逗号分隔）</span>
-              <input type="text" aria-label="目标地块编号列表" className={input} value={parcelRefsStr} onChange={(e) => setParcelRefsStr(e.currentTarget.value)} />
+              <input
+                type="text"
+                aria-label="目标地块编号列表"
+                className={input}
+                value={parcelRefsStr}
+                onChange={(e) => {
+                  netRefsDirtyRef.current = true;
+                  setParcelRefsStr(e.currentTarget.value);
+                }}
+              />
             </label>
             <label className="space-y-1">
               <span className={hint}>视距切角边长 (m)</span>
@@ -1145,11 +1204,25 @@ export function DistrictRenewalTab({
           <div className="grid grid-cols-2 gap-1.5">
             <label className="space-y-1">
               <span className={hint}>待分宗地块编号</span>
-              <input type="text" aria-label="目标地块编号列表" className={input} value={parcelRefsStr} onChange={(e) => setParcelRefsStr(e.currentTarget.value)} />
+              <input
+                type="text"
+                aria-label="目标地块编号列表"
+                className={input}
+                value={parcelRefsStr}
+                onChange={(e) => {
+                  netRefsDirtyRef.current = true;
+                  setParcelRefsStr(e.currentTarget.value);
+                }}
+              />
             </label>
             <label className="space-y-1">
               <span className={hint}>切分方向</span>
-              <select aria-label="分宗切分方向" className={input} value={splitAxis} onChange={(e) => setSplitAxis(e.currentTarget.value)}>
+              <select
+                aria-label="分宗切分方向"
+                className={input}
+                value={splitAxis}
+                onChange={(e) => setSplitAxis(e.currentTarget.value as SplitAxisOption)}
+              >
                 <option value="along_minor_axis">沿短轴切分 (along_minor_axis)</option>
                 <option value="along_major_axis">沿长轴切分 (along_major_axis)</option>
                 <option value="by_road_ref">沿参考道路切分 (by_road_ref)</option>
@@ -1175,7 +1248,17 @@ export function DistrictRenewalTab({
         {netOp === "merge" && (
           <label className="block space-y-1">
             <span className={hint}>合宗相邻地块编号（逗号分隔）</span>
-            <input type="text" aria-label="合宗地块编号列表" placeholder="plot_01, plot_02" className={input} value={parcelRefsStr} onChange={(e) => setParcelRefsStr(e.currentTarget.value)} />
+            <input
+              type="text"
+              aria-label="合宗地块编号列表"
+              placeholder="plot_01, plot_02"
+              className={input}
+              value={parcelRefsStr}
+              onChange={(e) => {
+                netRefsDirtyRef.current = true;
+                setParcelRefsStr(e.currentTarget.value);
+              }}
+            />
           </label>
         )}
 
@@ -1208,30 +1291,42 @@ export function DistrictRenewalTab({
               <StatusPill status={netResult.status} />
             </div>
             <dl className="grid grid-cols-2 gap-1.5 tabular-nums">
-              {netResult.deducted_area_m2 !== undefined && (
+              {netDeductedArea !== undefined && netDeductedArea !== null && (
                 <div className={statTile}>
                   <dt className={hint}>红线/切角扣减面积</dt>
-                  <dd className="font-semibold">{formatL4Metric(netResult.deducted_area_m2, " ㎡", 2)}</dd>
+                  <dd className="font-semibold">{formatL4Metric(netDeductedArea, " ㎡", 2)}</dd>
                 </div>
               )}
-              {netResult.area_conservation_error_m2 !== undefined && (
+              {netResult.area_conservation_error_m2 !== undefined && netResult.area_conservation_error_m2 !== null && (
                 <div className={statTile}>
                   <dt className={hint}>面积守恒误差</dt>
                   <dd className="font-semibold">{formatL4Metric(netResult.area_conservation_error_m2, " ㎡", 4)}</dd>
+                </div>
+              )}
+              {netResult.connector_length_m !== undefined && netResult.connector_length_m !== null && (
+                <div className={statTile}>
+                  <dt className={hint}>新增连通段长度</dt>
+                  <dd className="font-semibold">{formatL4Metric(netResult.connector_length_m, " m", 2)}</dd>
                 </div>
               )}
               {netMetricKeys.map((k) => (
                 <div key={k} className={statTile}>
                   <dt className={hint}>{k}</dt>
                   <dd className="font-semibold">
-                    {formatOperatorMetricValue(netResult.before_metrics?.[k])} → {formatOperatorMetricValue(netResult.after_metrics?.[k])}
+                    {formatOperatorMetricValue(netResult.before?.[k])} → {formatOperatorMetricValue(netResult.after?.[k])}
                   </dd>
                 </div>
               ))}
             </dl>
-            {Array.isArray(netResult.child_parcels) && netResult.child_parcels.length > 0 && (
+            {Array.isArray(netResult.collisions) && netResult.collisions.length > 0 && (
+              <p className="rounded-[7px] bg-[var(--status-err-tint,rgba(215,0,21,0.09))] px-2 py-1 text-[11px] text-[var(--status-err,#d70015)]">
+                触发保护对象锁定碰撞（{netResult.collisions.length} 处）：
+                {netResult.collisions.map((c) => c.lock_ref || "protected_lock").join("、")}
+              </p>
+            )}
+            {Array.isArray(netResult.children) && netResult.children.length > 0 && (
               <p className={hint + " tabular-nums"}>
-                已生成子地块 {netResult.child_parcels.length} 宗
+                已生成子地块 {netResult.children.length} 宗
                 {netResult.draft_id ? ` · 草案编号 ${netResult.draft_id}` : ""}。
               </p>
             )}
@@ -1336,17 +1431,19 @@ export function DistrictRenewalTab({
             <span className="text-[11px] font-semibold">人工核实产权地块明细（{ownerRows.length} 条）</span>
             <button
               type="button"
+              data-testid="add-ownership-row-btn"
               className={button + " !min-h-6 !px-2 text-[11px]"}
               aria-label="新增产权地块记录"
               onClick={() =>
                 setOwnerRows((prev) => [
                   ...prev,
                   {
-                    parcel_id: `plot_0${prev.length + 1}`,
-                    ownership_class: "collective_construction",
-                    area_m2: "4000",
-                    household_count: "40",
-                    consent_rate_pct: "85",
+                    _key: nextRowKey("own"),
+                    parcel_id: s4Parcels[prev.length]?.parcel_ref || "",
+                    ownership_class: "mixed_unknown",
+                    area_m2: "",
+                    household_count: "",
+                    consent_rate_pct: "",
                     note: "",
                   },
                 ])
@@ -1356,84 +1453,90 @@ export function DistrictRenewalTab({
             </button>
           </div>
 
-          {ownerRows.map((orow, idx) => (
-            <div key={idx} className="space-y-1 rounded-[7px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] p-1.5">
-              <div className="grid grid-cols-12 items-center gap-1">
-                <input
-                  type="text"
-                  aria-label={`产权地块编号 ${idx + 1}`}
-                  placeholder="地块号"
-                  className={input + " col-span-4 !min-h-7 !px-1.5"}
-                  value={orow.parcel_id}
-                  onChange={(e) => {
-                    const v = e.currentTarget.value;
-                    setOwnerRows((prev) => prev.map((it, k) => (k === idx ? { ...it, parcel_id: v } : it)));
-                  }}
-                />
-                <select
-                  aria-label={`产权性质 ${idx + 1}`}
-                  className={input + " col-span-7 !min-h-7 !px-1.5"}
-                  value={orow.ownership_class}
-                  onChange={(e) => {
-                    const v = e.currentTarget.value as OwnershipClass;
-                    setOwnerRows((prev) => prev.map((it, k) => (k === idx ? { ...it, ownership_class: v } : it)));
-                  }}
-                >
-                  {(Object.keys(OWNERSHIP_CLASS_LABELS) as OwnershipClass[]).map((cls) => (
-                    <option key={cls} value={cls}>{OWNERSHIP_CLASS_LABELS[cls]}</option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  aria-label={`删除产权记录 ${idx + 1}`}
-                  className="col-span-1 grid size-6 place-items-center rounded text-[var(--label-secondary,#6e6e73)] hover:text-[var(--status-err,#d70015)]"
-                  onClick={() => setOwnerRows((prev) => prev.filter((_, k) => k !== idx))}
-                >
-                  <Trash2 size={12} aria-hidden="true" />
-                </button>
+          {ownerRows.length === 0 ? (
+            <p className={hint} data-testid="ownership-empty-state">
+              当前工程尚无人工登记的产权台账（绝不预填虚构户数或同意率）；点击上方「新增」录入实测权属明细。
+            </p>
+          ) : (
+            ownerRows.map((orow, idx) => (
+              <div key={orow._key} className="space-y-1 rounded-[7px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] p-1.5">
+                <div className="grid grid-cols-12 items-center gap-1">
+                  <input
+                    type="text"
+                    aria-label={`产权地块编号 ${idx + 1}`}
+                    placeholder="地块编号"
+                    className={input + " col-span-4 !min-h-7 !px-1.5"}
+                    value={orow.parcel_id}
+                    onChange={(e) => {
+                      const v = e.currentTarget.value;
+                      setOwnerRows((prev) => prev.map((it) => (it._key === orow._key ? { ...it, parcel_id: v } : it)));
+                    }}
+                  />
+                  <select
+                    aria-label={`产权性质 ${idx + 1}`}
+                    className={input + " col-span-7 !min-h-7 !px-1.5"}
+                    value={orow.ownership_class}
+                    onChange={(e) => {
+                      const v = e.currentTarget.value as OwnershipClass;
+                      setOwnerRows((prev) => prev.map((it) => (it._key === orow._key ? { ...it, ownership_class: v } : it)));
+                    }}
+                  >
+                    {(Object.keys(OWNERSHIP_CLASS_LABELS) as OwnershipClass[]).map((cls) => (
+                      <option key={cls} value={cls}>{OWNERSHIP_CLASS_LABELS[cls]}</option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    aria-label={`删除产权记录 ${idx + 1}`}
+                    className="col-span-1 grid size-6 place-items-center rounded text-[var(--label-secondary,#6e6e73)] hover:text-[var(--status-err,#d70015)]"
+                    onClick={() => setOwnerRows((prev) => prev.filter((it) => it._key !== orow._key))}
+                  >
+                    <Trash2 size={12} aria-hidden="true" />
+                  </button>
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  <input
+                    type="number"
+                    min={1}
+                    aria-label={`权属面积 ${idx + 1}`}
+                    placeholder="实测面积㎡"
+                    className={input + " !min-h-7 !px-1.5"}
+                    value={orow.area_m2}
+                    onChange={(e) => {
+                      const v = e.currentTarget.value;
+                      setOwnerRows((prev) => prev.map((it) => (it._key === orow._key ? { ...it, area_m2: v } : it)));
+                    }}
+                  />
+                  <input
+                    type="number"
+                    min={0}
+                    aria-label={`涉及户数 ${idx + 1}`}
+                    placeholder="户数(可选)"
+                    className={input + " !min-h-7 !px-1.5"}
+                    value={orow.household_count}
+                    onChange={(e) => {
+                      const v = e.currentTarget.value;
+                      setOwnerRows((prev) => prev.map((it) => (it._key === orow._key ? { ...it, household_count: v } : it)));
+                    }}
+                  />
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={0.5}
+                    aria-label={`拆迁同意率 ${idx + 1}`}
+                    placeholder="同意率%(可选)"
+                    className={input + " !min-h-7 !px-1.5"}
+                    value={orow.consent_rate_pct}
+                    onChange={(e) => {
+                      const v = e.currentTarget.value;
+                      setOwnerRows((prev) => prev.map((it) => (it._key === orow._key ? { ...it, consent_rate_pct: v } : it)));
+                    }}
+                  />
+                </div>
               </div>
-              <div className="grid grid-cols-3 gap-1">
-                <input
-                  type="number"
-                  min={1}
-                  aria-label={`权属面积 ${idx + 1}`}
-                  placeholder="面积㎡"
-                  className={input + " !min-h-7 !px-1.5"}
-                  value={orow.area_m2}
-                  onChange={(e) => {
-                    const v = e.currentTarget.value;
-                    setOwnerRows((prev) => prev.map((it, k) => (k === idx ? { ...it, area_m2: v } : it)));
-                  }}
-                />
-                <input
-                  type="number"
-                  min={0}
-                  aria-label={`涉及户数 ${idx + 1}`}
-                  placeholder="户数"
-                  className={input + " !min-h-7 !px-1.5"}
-                  value={orow.household_count}
-                  onChange={(e) => {
-                    const v = e.currentTarget.value;
-                    setOwnerRows((prev) => prev.map((it, k) => (k === idx ? { ...it, household_count: v } : it)));
-                  }}
-                />
-                <input
-                  type="number"
-                  min={0}
-                  max={100}
-                  step={0.5}
-                  aria-label={`拆迁同意率 ${idx + 1}`}
-                  placeholder="同意率%"
-                  className={input + " !min-h-7 !px-1.5"}
-                  value={orow.consent_rate_pct}
-                  onChange={(e) => {
-                    const v = e.currentTarget.value;
-                    setOwnerRows((prev) => prev.map((it, k) => (k === idx ? { ...it, consent_rate_pct: v } : it)));
-                  }}
-                />
-              </div>
-            </div>
-          ))}
+            ))
+          )}
         </div>
 
         <button
@@ -1462,7 +1565,17 @@ export function DistrictRenewalTab({
         <div className="grid grid-cols-2 gap-1.5">
           <label className="space-y-1">
             <span className={hint}>更新用地面积 (㎡)</span>
-            <input type="number" min={1} aria-label="更新用地面积" className={input} value={siteAreaStr} onChange={(e) => setSiteAreaStr(e.currentTarget.value)} />
+            <input
+              type="number"
+              min={1}
+              aria-label="更新用地面积"
+              className={input}
+              value={siteAreaStr}
+              onChange={(e) => {
+                siteAreaDirtyRef.current = true;
+                setSiteAreaStr(e.currentTarget.value);
+              }}
+            />
           </label>
           <label className="space-y-1">
             <span className={hint}>拆除建筑面积 (㎡)</span>
@@ -1583,6 +1696,19 @@ export function DistrictRenewalTab({
               <b className="text-xs">全周期财务平衡与盈亏平衡 FAR</b>
               <StatusPill status={proformaResult.status} />
             </div>
+
+            {proformaResult.planning_conditions_meta?.locked_active && (
+              <p
+                data-testid="proforma-locked-conditions-badge"
+                className="flex items-center gap-1 rounded-[7px] bg-[var(--status-ok-tint,rgba(36,138,61,0.10))] px-2 py-1 text-[10.5px] font-medium text-[var(--status-ok,#248a3d)]"
+              >
+                <Lock size={11} aria-hidden="true" className="shrink-0" />
+                已联动锁定规划条件 v{proformaResult.planning_conditions_meta.locked_revision ?? "—"}
+                {proformaResult.planning_conditions_meta.clamped_fields?.length > 0
+                  ? `（钳制：${proformaResult.planning_conditions_meta.clamped_fields.join("、")}）`
+                  : ""}
+              </p>
+            )}
 
             {Array.isArray(proformaResult.missing_inputs) && proformaResult.missing_inputs.length > 0 && (
               <div

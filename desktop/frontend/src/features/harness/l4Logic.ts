@@ -735,6 +735,34 @@ export function parseOptionalGeoJson(raw: string): { value: Record<string, unkno
   }
 }
 
+export function parseOptionalGeoJsonList(raw: string): {
+  value: Array<Record<string, unknown>> | null;
+  error: string | null;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: null, error: null };
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) {
+      if (!parsed.every((item) => item && typeof item === "object" && !Array.isArray(item))) {
+        return { value: null, error: "JSON 数组中的每一项必须为对象（Feature 或记录字典）。" };
+      }
+      return { value: parsed as Array<Record<string, unknown>>, error: null };
+    }
+    if (parsed && typeof parsed === "object") {
+      const rec = parsed as Record<string, unknown>;
+      if (rec.type === "FeatureCollection" && Array.isArray(rec.features)) {
+        const feats = rec.features.filter((f) => f && typeof f === "object" && !Array.isArray(f));
+        return { value: feats as Array<Record<string, unknown>>, error: null };
+      }
+      return { value: [rec], error: null };
+    }
+    return { value: null, error: "GeoJSON 列表必须为 FeatureCollection、JSON 对象或对象数组。" };
+  } catch {
+    return { value: null, error: "GeoJSON 解析失败，请检查括号与引号格式。" };
+  }
+}
+
 export function createStoreLaunchRequest(
   section: WorkstationSection,
   prevNonce: number,
