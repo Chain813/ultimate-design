@@ -667,3 +667,366 @@ def test_network_edge_cases_short_stub_non_incident_and_trapezoid_three_way_spli
     )
     assert split_over["status"] == "blocked"
     assert split_over["reason_code"] == "INTERNAL_ROAD_EXCEEDS_PARCEL_WIDTH"
+
+
+def test_lexicographic_lp_under_tight_road_cap_tod_and_min_height_and_minor_fixes(
+    project_dir_with_sentinel,
+    monkeypatch,
+):
+    from desktop.backend.harness_district import capacity_transfer as ct_mod
+
+    # 1. tod_priority under tight road cap where w_office/r_office > w_res/r_res
+    #    Single-stage LP leaves GFA unabsorbed; 2-stage lexicographic LP absorbs 100%!
+    parcels_tod = [
+        {
+            "parcel_id": "S1",
+            "geometry": _rect(0, 0, 100, 100),
+            "area_m2": 10000.0,
+            "landuse_code": "R2",
+            "base_far": 2.0,
+            "max_far": 1.0,
+            "role": "sending",
+            "achievable_gfa_m2": 10000.0,
+        },
+        {
+            "parcel_id": "R_OFFICE",
+            "geometry": _rect(120, 0, 220, 100),
+            "area_m2": 10000.0,
+            "landuse_code": "B2",
+            "base_far": 1.0,
+            "max_far": 3.0,
+            "role": "receiving",
+            "transit_tod_bonus_far": 3.0,
+        },
+        {
+            "parcel_id": "R_RES",
+            "geometry": _rect(240, 0, 340, 100),
+            "area_m2": 10000.0,
+            "landuse_code": "R2",
+            "base_far": 1.0,
+            "max_far": 3.0,
+            "role": "receiving",
+            "transit_tod_bonus_far": 0.0,
+        },
+    ]
+    res_tod = solve_district_capacity_transfer(
+        parcels=parcels_tod,
+        unit_total_gfa_cap_m2=40000.0,
+        district_road_capacity_pcu_hr=82.0,
+        transfer_policy="tod_priority",
+    )
+    assert res_tod["status"] == "ok"
+    assert res_tod["traffic_capacity_status"] == "ok"
+    assert res_tod["total_transferred_gfa_m2"] == pytest.approx(10000.0, abs=0.1)
+    assert res_tod["unabsorbed_gfa_m2"] == pytest.approx(0.0, abs=0.1)
+    assert res_tod["traffic_analysis"]["post_transfer_pcu_hr"] <= 82.0 + 1e-3
+    by_id_tod = {p["parcel_id"]: p for p in res_tod["parcels"]}
+    # Stage 2 still prioritizes R_OFFICE as much as feasible within the 100% absorption budget
+    assert by_id_tod["R_OFFICE"]["transferred_gfa_m2"] > 2500.0
+
+    # 2. min_height_impact under tight road cap where w_office/r_office > w_pub/r_pub
+    parcels_mh = [
+        {
+            "parcel_id": "S1",
+            "geometry": _rect(0, 0, 100, 100),
+            "area_m2": 10000.0,
+            "landuse_code": "R2",
+            "base_far": 2.0,
+            "max_far": 1.0,
+            "role": "sending",
+            "achievable_gfa_m2": 10000.0,
+        },
+        {
+            "parcel_id": "R_OFFICE_BIG",
+            "geometry": _rect(120, 0, 320, 100),
+            "area_m2": 20000.0,
+            "landuse_code": "B2",
+            "base_far": 1.0,
+            "max_far": 2.5,
+            "max_height_m": 100.0,
+            "role": "receiving",
+        },
+        {
+            "parcel_id": "R_PUB_SMALL",
+            "geometry": _rect(340, 0, 440, 100),
+            "area_m2": 10000.0,
+            "landuse_code": "A2",
+            "base_far": 1.0,
+            "max_far": 3.0,
+            "max_height_m": 24.0,
+            "role": "receiving",
+        },
+    ]
+    res_mh = solve_district_capacity_transfer(
+        parcels=parcels_mh,
+        unit_total_gfa_cap_m2=50000.0,
+        district_road_capacity_pcu_hr=132.0,
+        transfer_policy="min_height_impact",
+    )
+    assert res_mh["status"] == "ok"
+    assert res_mh["traffic_capacity_status"] == "ok"
+    assert res_mh["total_transferred_gfa_m2"] == pytest.approx(10000.0, abs=0.1)
+    assert res_mh["traffic_analysis"]["post_transfer_pcu_hr"] <= 132.0 + 1e-3
+
+    # 3. Waterfall fallback also maximizes GFA absorption when max_extra_pcu is binding
+    wf_alloc = ct_mod._solve_allocation_waterfall(
+        headrooms=[20000.0, 20000.0],
+        objective_weights=[2.5, 1.0],
+        max_total_gfa=10000.0,
+        policy="tod_priority",
+        pcu_rates=[0.0032308, 0.0015],
+        max_extra_pcu=19.6923,
+    )
+    assert sum(wf_alloc) == pytest.approx(10000.0, abs=0.1)
+
+    # 4. Minor #8: overflow_pcu_hr aligned with unconstrained demand & baseline_overflow_pcu_hr exposed
+    res_base_over = solve_district_capacity_transfer(
+        parcels=parcels_tod,
+        unit_total_gfa_cap_m2=40000.0,
+        district_road_capacity_pcu_hr=50.0,
+    )
+    ta = res_base_over["traffic_analysis"]
+    assert ta["overflow_pcu_hr"] == pytest.approx(ta["unconstrained_post_transfer_pcu_hr"] - 50.0, abs=0.05)
+    assert ta["baseline_overflow_pcu_hr"] == pytest.approx(ta["baseline_post_send_pcu_hr"] - 50.0, abs=0.05)
+
+    # 5. Minor #9: distinguish RECEIVING_PARCEL_EXCEEDS_MAX_FAR (unlocked) vs RECEIVING_PARCEL_EXCEEDS_LOCKED_FAR
+    over_unlocked = solve_district_capacity_transfer(
+        parcels=[
+            {
+                "parcel_id": "R_OVER",
+                "area_m2": 10000.0,
+                "landuse_code": "R2",
+                "base_far": 3.5,
+                "max_far": 3.0,
+                "role": "receiving",
+            }
+        ],
+        unit_total_gfa_cap_m2=40000.0,
+    )
+    assert over_unlocked["status"] == "blocked"
+    assert over_unlocked["reason_code"] == "RECEIVING_PARCEL_EXCEEDS_MAX_FAR"
+
+    folder = project_dir_with_sentinel
+    PlanningConditionsLedgerStore(folder, PID).lock_conditions(
+        conditions={"max_far": 3.0},
+        locked_by="human_ui",
+    )
+    # 6. Minor #10: eliminate N+1 DuckDB opens (resolve_effective_planning_conditions called ONCE)
+    call_count = 0
+    orig_resolve = ct_mod.resolve_effective_planning_conditions
+
+    def _spy_resolve(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return orig_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(ct_mod, "resolve_effective_planning_conditions", _spy_resolve)
+    over_locked = solve_district_capacity_transfer(
+        parcels=[
+            {
+                "parcel_id": "R_LOCKED_1",
+                "area_m2": 10000.0,
+                "landuse_code": "R2",
+                "base_far": 3.5,
+                "max_far": 4.0,
+                "role": "receiving",
+            },
+            {
+                "parcel_id": "R_LOCKED_2",
+                "area_m2": 10000.0,
+                "landuse_code": "R2",
+                "base_far": 2.0,
+                "max_far": 4.0,
+                "role": "receiving",
+            },
+        ],
+        unit_total_gfa_cap_m2=80000.0,
+        project_dir=folder,
+        project_id=PID,
+    )
+    assert call_count == 1
+    assert over_locked["status"] == "blocked"
+    assert over_locked["reason_code"] == "RECEIVING_PARCEL_EXCEEDS_LOCKED_FAR"
+
+
+def test_road_graph_closed_loop_d_loop_and_endpoint_only_dead_end():
+    # 1. Closed ring road must have 0 fake dead ends and valid cycle meshedness
+    ring_roads = [
+        {
+            "road_ref": "R_RING",
+            "geometry": _line((0, 0), (100, 0), (100, 100), (0, 100), (0, 0)),
+        },
+        {"road_ref": "R_OUTER", "geometry": _line((150, 0), (150, 100))},
+    ]
+    ring_res = connect_dead_end_road(ring_roads, target_road_ref="R_RING")
+    assert ring_res["status"] == "blocked"
+    assert ring_res["reason_code"] == "NO_DEAD_END_ON_TARGET_ROAD"
+    # Only R_OUTER's 2 endpoints are dead ends; R_RING contributes 0 dead ends
+    assert ring_res["before"]["dead_end_count"] == 2
+
+    # 2. D-loop (parallel straight + curved arc sharing 2 endpoints) preserves cycle & intersections
+    d_loop_roads = [
+        {"road_ref": "R_CHORD", "geometry": _line((0, 0), (0, 100))},
+        {"road_ref": "R_ARC", "geometry": _line((0, 0), (60, 50), (0, 100))},
+        {"road_ref": "R_TRUNK", "geometry": _line((0, 100), (0, 180))},
+        {"road_ref": "R_EAST", "geometry": _line((120, 0), (120, 240))},
+    ]
+    d_res = connect_dead_end_road(
+        d_loop_roads,
+        target_road_ref="R_TRUNK",
+        connect_to_road_ref="R_EAST",
+    )
+    assert d_res["status"] == "ok"
+    # Before: (0,100) is degree-3 intersection; (0,0) is degree-2 (NOT a dead end);
+    # dead ends are (0,180), (120,0), (120,240) = 3
+    assert d_res["before"]["intersection_count"] == 1
+    assert d_res["before"]["dead_end_count"] == 3
+    # After connecting (0,180) -> (120,180) on interior of R_EAST:
+    # dead ends drop to 2 ((120,0), (120,240)) and intersections rise to 2 ((0,100), (120,180))
+    assert d_res["after"]["dead_end_count"] == 2
+    assert d_res["after"]["intersection_count"] == 2
+    assert d_res["after"]["meshedness_alpha"] > d_res["before"]["meshedness_alpha"]
+
+    # 3. Non-target stub ending 0.08m from interior of R_WEST must NOT be hijacked when targeting R_WEST
+    loop_with_nearby_stub = [
+        {"road_ref": "R_WEST", "geometry": _line((0, 0), (0, 200))},
+        {"road_ref": "R_NORTH", "geometry": _line((0, 200), (200, 200))},
+        {"road_ref": "R_EAST", "geometry": _line((200, 0), (200, 200))},
+        {"road_ref": "R_SOUTH", "geometry": _line((0, 0), (200, 0))},
+        {"road_ref": "R_OTHER_STUB", "geometry": _line((0.08, 100), (60, 100))},
+    ]
+    iso_res = connect_dead_end_road(loop_with_nearby_stub, target_road_ref="R_WEST")
+    assert iso_res["status"] == "blocked"
+    assert iso_res["reason_code"] == "NO_DEAD_END_ON_TARGET_ROAD"
+
+
+def test_narrow_adjacent_sight_chamfer_and_untouched_kiosk_widening():
+    # Narrow 8m x 80m parcel surrounded by 4 roads with 5m chamfer -> adjacent 5m+5m > 8m collides!
+    narrow_parcel = _rect(0, 0, 8, 80)
+    roads = [
+        _line((-10, 0), (20, 0)),
+        _line((-10, 80), (20, 80)),
+        _line((0, -10), (0, 90)),
+        _line((8, -10), (8, 90)),
+    ]
+    chamfer_blocked = apply_intersection_sight_chamfer(narrow_parcel, roads, chamfer_m=5.0)
+    assert chamfer_blocked["status"] == "blocked"
+    assert chamfer_blocked["reason_code"] == "CHAMFER_EXCEEDS_EDGE_LENGTH"
+
+    # Untouched distant 150 m² kiosk must NOT trigger BELOW_MIN_BUILDABLE_AREA during widening
+    road = _line((0, 0), (150, 0))
+    parcels = [
+        {"parcel_id": "LARGE_LOT", "geometry": _rect(20, 6, 120, 86)},
+        {"parcel_id": "DISTANT_KIOSK", "geometry": _rect(20, 120, 35, 130)},  # 150 m², untouched
+    ]
+    widen_ok = widen_road_and_deduct_parcels(
+        road_geom=road,
+        parcels=parcels,
+        existing_width_m=12.0,
+        proposed_width_m=24.0,
+        min_buildable_area_m2=400.0,
+    )
+    assert widen_ok["status"] == "ok"
+    assert widen_ok["blocked_parcel_ids"] == []
+
+
+def test_merge_gap_conservation_intercomponent_gap_degenerate_split_and_zero_span_road():
+    # 1. Two 80x80 parcels with 0.40m gap (<= 0.5m contiguity, but bridging adds ~32 m² > 0.05 m²)
+    gapped = [
+        {"parcel_id": "G1", "geometry": _rect(0, 0, 80, 80)},
+        {"parcel_id": "G2", "geometry": _rect(80.4, 0, 160.4, 80)},
+    ]
+    merge_gap = subdivide_or_merge_parcels(gapped, op="merge")
+    assert merge_gap["status"] == "blocked"
+    assert merge_gap["reason_code"] == "AREA_CONSERVATION_VIOLATION"
+    assert merge_gap["merged_parcel"] is None
+    assert merge_gap["area_conservation_error_m2"] > 0.05
+
+    # 2. Inter-component min_gap_m ignores intra-component non-adjacent pair (A-C = 20m) and reports C-D (~60m)
+    chain_plus_island = [
+        {"parcel_id": "A", "geometry": _rect(0, 0, 20, 40)},
+        {"parcel_id": "B", "geometry": _rect(20, 0, 40, 40)},
+        {"parcel_id": "C", "geometry": _rect(40, 0, 60, 40)},
+        {"parcel_id": "D", "geometry": _rect(120, 0, 140, 40)},
+    ]
+    merge_disc = subdivide_or_merge_parcels(chain_plus_island, op="merge")
+    assert merge_disc["status"] == "blocked"
+    assert merge_disc["reason_code"] == "NON_CONTIGUOUS_PARCELS"
+    assert merge_disc["component_count"] == 2
+    assert merge_disc["min_gap_m"] == pytest.approx(60.0, abs=1.0)
+
+    # 3. Degenerate split_ratios=[1e-12, 0.5, 0.5] drops a zero-area slice -> blocked
+    deg_split = subdivide_or_merge_parcels(
+        [{"parcel_id": "P_DEG", "geometry": _rect(0, 0, 200, 100)}],
+        op="split_by_ratio",
+        split_axis="major",
+        split_ratios=[1e-12, 0.5, 0.5],
+    )
+    assert deg_split["status"] == "blocked"
+    assert deg_split["reason_code"] == "DEGENERATE_SPLIT_RESULT"
+
+    # 4. Zero-span by_road_ref (< 1e-3 m filtered out by _iter_line_parts) raises clean ValueError
+    tiny_road = {
+        "road_ref": "R_ZERO",
+        "geometry": {
+            "type": "LineString",
+            "coordinates": [[_LON0, _LAT0], [_LON0 + 1e-9, _LAT0]],
+        },
+    }
+    with pytest.raises(ValueError, match="Reference road has zero span"):
+        subdivide_or_merge_parcels(
+            [{"parcel_id": "P1", "geometry": _rect(0, 0, 100, 80)}],
+            op="split_by_ratio",
+            split_axis="by_road_ref",
+            split_line_road_ref="R_ZERO",
+            road_geoms=[tiny_road],
+        )
+
+
+def test_store_duplicate_id_empty_id_and_whitespace_op_kind(project_dir_with_sentinel):
+    folder = project_dir_with_sentinel
+    cap_store = DistrictCapacityTransferStore(folder, PID)
+    res = solve_district_capacity_transfer(
+        [
+            {
+                "parcel_id": "P1",
+                "area_m2": 10000.0,
+                "landuse_code": "R2",
+                "base_far": 2.0,
+                "max_far": 3.0,
+                "role": "receiving",
+            }
+        ],
+        unit_total_gfa_cap_m2=30000.0,
+    )
+    saved = cap_store.save_transfer(title="First", request_payload={}, result=res)
+    with pytest.raises(StoreError) as exc_dup:
+        cap_store.save_transfer(
+            title="Dup",
+            request_payload={},
+            result=res,
+            transfer_id=saved["transfer_id"],
+        )
+    assert exc_dup.value.status_code == 409
+    with pytest.raises(StoreError) as exc_empty_cap:
+        cap_store.save_transfer(title="Empty ID", request_payload={}, result=res, transfer_id="")
+    assert exc_empty_cap.value.code == "INVALID_TRANSFER_ID"
+
+    net_store = NetworkSubdivisionStore(folder, PID)
+    split_res = subdivide_or_merge_parcels(
+        [{"parcel_id": "B1", "geometry": _rect(0, 0, 100, 80)}],
+        op="split_by_ratio",
+        split_ratios=[0.5, 0.5],
+    )
+    net_store.save_draft(op_kind="split_by_ratio", title="Valid", request_payload={}, result=split_res)
+    with pytest.raises(StoreError) as exc_empty_net:
+        net_store.save_draft(
+            op_kind="split_by_ratio",
+            title="Empty Draft ID",
+            request_payload={},
+            result=split_res,
+            draft_id="",
+        )
+    assert exc_empty_net.value.code == "INVALID_DRAFT_ID"
+    # Whitespace-only op_kind treated as unfiltered
+    assert len(net_store.list_drafts(op_kind="   ")) == 1

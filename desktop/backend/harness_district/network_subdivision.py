@@ -207,15 +207,37 @@ def _build_planar_road_graph(lines: list[LineString]) -> tuple[nx.Graph, _Vertex
         if v not in graph:
             graph.add_node(v, xy=cluster.nodes[v])
         if u == v:
-            # Closed loop without junctions: split at midpoint to preserve cycle cleanly
-            mid = seg.interpolate(0.5, normalized=True)
-            m = cluster.get_or_add(mid.x, mid.y)
-            graph.add_node(m, xy=cluster.nodes[m])
-            if m != u:
-                graph.add_edge(u, m, length_m=float(seg.length))
+            # Closed loop without junctions: split at 1/3 and 2/3 into a 3-node cycle
+            # so every vertex has degree 2 (0 fake dead ends) and preserves loop topology.
+            p1 = seg.interpolate(1.0 / 3.0, normalized=True)
+            p2 = seg.interpolate(2.0 / 3.0, normalized=True)
+            m1 = cluster.get_or_add(p1.x, p1.y)
+            m2 = cluster.get_or_add(p2.x, p2.y)
+            for nid in (m1, m2):
+                if nid not in graph:
+                    graph.add_node(nid, xy=cluster.nodes[nid])
+            if len({u, m1, m2}) == 3:
+                third_len = float(seg.length) / 3.0
+                graph.add_edge(u, m1, length_m=third_len)
+                graph.add_edge(m1, m2, length_m=third_len)
+                graph.add_edge(m2, u, length_m=third_len)
             continue
         if graph.has_edge(u, v):
-            graph[u][v]["length_m"] = min(graph[u][v]["length_m"], float(seg.length))
+            # Parallel arc (e.g. D-loop): split the additional arc at its midpoint so
+            # intersections and meshedness_alpha are preserved accurately.
+            m: int | None = None
+            for frac in (0.5, 0.35, 0.65, 0.25, 0.75):
+                pt_m = seg.interpolate(frac, normalized=True)
+                cand = cluster.get_or_add(pt_m.x, pt_m.y)
+                if cand not in (u, v) and not graph.has_edge(u, cand) and not graph.has_edge(cand, v):
+                    m = cand
+                    break
+            if m is not None:
+                if m not in graph:
+                    graph.add_node(m, xy=cluster.nodes[m])
+                half_len = float(seg.length) / 2.0
+                graph.add_edge(u, m, length_m=half_len)
+                graph.add_edge(m, v, length_m=half_len)
         else:
             graph.add_edge(u, v, length_m=float(seg.length))
 
@@ -420,10 +442,22 @@ def connect_dead_end_road(
             })
 
     target_geom = roads_by_ref[target_ref]["proj_geom"]
+    target_endpoints: list[tuple[float, float]] = []
+    for part in _iter_line_parts(target_geom):
+        coords = list(part.coords)
+        if coords:
+            target_endpoints.append((float(coords[0][0]), float(coords[0][1])))
+            target_endpoints.append((float(coords[-1][0]), float(coords[-1][1])))
+
     dead_end_nodes = [
         (node_id, cluster_before.nodes[node_id])
         for node_id, deg in g_before.degree()
-        if deg == 1 and target_geom.distance(Point(cluster_before.nodes[node_id])) <= 0.15
+        if deg == 1
+        and any(
+            math.hypot(cluster_before.nodes[node_id][0] - ex, cluster_before.nodes[node_id][1] - ey)
+            <= _VERTEX_SNAP_TOL_M + 1e-9
+            for ex, ey in target_endpoints
+        )
     ]
 
     if not dead_end_nodes:
@@ -713,7 +747,7 @@ def widen_road_and_deduct_parcels(
         max_cons_err = max(max_cons_err, cons_err)
         total_deducted += deducted_area
 
-        below_min = remaining_area < min_area - 1e-6
+        below_min = (deducted_area > 1e-4) and (remaining_area < min_area - 1e-6)
         if below_min:
             blocked_parcels.append(p["parcel_id"])
 
@@ -753,12 +787,21 @@ def widen_road_and_deduct_parcels(
                 },
             })
 
-    is_blocked = bool(blocked_parcels)
+    if max_cons_err > 0.01:
+        overall_status = "blocked"
+        reason_code = "AREA_CONSERVATION_VIOLATION"
+    elif blocked_parcels:
+        overall_status = "blocked"
+        reason_code = "BELOW_MIN_BUILDABLE_AREA"
+    else:
+        overall_status = "ok"
+        reason_code = "OK"
+
     return {
         "operator_rev": NETWORK_SUBDIVISION_REV,
         "analysis_crs": plane.dst.to_string(),
-        "status": "blocked" if is_blocked else "ok",
-        "reason_code": "BELOW_MIN_BUILDABLE_AREA" if is_blocked else "OK",
+        "status": overall_status,
+        "reason_code": reason_code,
         "existing_width_m": w_old,
         "proposed_width_m": w_new,
         "min_buildable_area_m2": min_area,
@@ -951,6 +994,16 @@ def apply_intersection_sight_chamfer(
     corner_records: list[dict[str, Any]] = []
     edge_too_short = False
 
+    # Check adjacent selected corners sharing an edge for sight-chamfer overlap (2 * chamfer_m)
+    for v_idx in sorted(selected_by_idx):
+        next_idx = (v_idx + 1) % m
+        if next_idx in selected_by_idx:
+            p_cur = ring_corners[v_idx]
+            p_next = ring_corners[next_idx]
+            shared_len = math.hypot(p_next[0] - p_cur[0], p_next[1] - p_cur[1])
+            if shared_len <= 2.0 * ch + 1e-4:
+                edge_too_short = True
+
     for v_idx in sorted(selected_by_idx):
         v, dist_m = selected_by_idx[v_idx]
         if v["l1"] <= ch + 1e-4 or v["l2"] <= ch + 1e-4:
@@ -972,6 +1025,15 @@ def apply_intersection_sight_chamfer(
             "intersection_distance_m": round(dist_m, 2),
             "deducted_area_m2": round(float(clipped_tri.area), 4),
         })
+
+    if not edge_too_short and len(triangles) >= 2:
+        for i_t in range(len(triangles)):
+            for j_t in range(i_t + 1, len(triangles)):
+                if float(triangles[i_t].intersection(triangles[j_t]).area) > 1e-6:
+                    edge_too_short = True
+                    break
+            if edge_too_short:
+                break
 
     if triangles:
         tri_union = unary_union(triangles)
@@ -1021,6 +1083,9 @@ def apply_intersection_sight_chamfer(
     if edge_too_short or chamfered_geom is None:
         status = "blocked"
         reason_code = "CHAMFER_EXCEEDS_EDGE_LENGTH"
+    elif cons_err > 0.01:
+        status = "blocked"
+        reason_code = "AREA_CONSERVATION_VIOLATION"
     else:
         status = "ok"
         reason_code = "OK"
@@ -1198,14 +1263,11 @@ def subdivide_or_merge_parcels(
         n = len(proj_list)
         for i in range(n):
             cg.add_node(i)
-        min_pair_gap = math.inf
         for i in range(n):
             for j in range(i + 1, n):
                 d = float(proj_list[i].distance(proj_list[j]))
                 if d <= _CONTIGUITY_TOL_M + 1e-9:
                     cg.add_edge(i, j, distance_m=d)
-                else:
-                    min_pair_gap = min(min_pair_gap, d)
 
         overlay_features: list[dict[str, Any]] = []
         for p, g in zip(parsed_parcels, proj_list, strict=True):
@@ -1223,6 +1285,15 @@ def subdivide_or_merge_parcels(
 
         if not nx.is_connected(cg):
             comps = list(nx.connected_components(cg))
+            inter_comp_gap = math.inf
+            for c_idx in range(len(comps)):
+                for d_idx in range(c_idx + 1, len(comps)):
+                    for i in comps[c_idx]:
+                        for j in comps[d_idx]:
+                            inter_comp_gap = min(
+                                inter_comp_gap,
+                                float(proj_list[i].distance(proj_list[j])),
+                            )
             return {
                 "operator_rev": NETWORK_SUBDIVISION_REV,
                 "analysis_crs": plane.dst.to_string(),
@@ -1230,7 +1301,7 @@ def subdivide_or_merge_parcels(
                 "status": "blocked",
                 "reason_code": "NON_CONTIGUOUS_PARCELS",
                 "component_count": len(comps),
-                "min_gap_m": round(min_pair_gap, 3) if math.isfinite(min_pair_gap) else None,
+                "min_gap_m": round(inter_comp_gap, 3) if math.isfinite(inter_comp_gap) else None,
                 "sum_input_area_m2": round(sum_input_area, 4),
                 "merged_parcel": None,
                 "overlay_geojson": {"type": "FeatureCollection", "features": overlay_features},
@@ -1248,6 +1319,23 @@ def subdivide_or_merge_parcels(
                 merged_geom = closed
 
         merged_area = float(merged_geom.area)
+        merge_cons_err = abs(merged_area - union_area)
+        if not isinstance(merged_geom, Polygon) or merge_cons_err > 0.05:
+            return {
+                "operator_rev": NETWORK_SUBDIVISION_REV,
+                "analysis_crs": plane.dst.to_string(),
+                "op": "merge",
+                "status": "blocked",
+                "reason_code": "AREA_CONSERVATION_VIOLATION",
+                "sum_input_area_m2": round(sum_input_area, 4),
+                "union_area_m2": round(union_area, 4),
+                "overlap_area_m2": round(max(0.0, sum_input_area - union_area), 4),
+                "area_conservation_error_m2": round(merge_cons_err, 6),
+                "merged_parcel": None,
+                "overlay_geojson": {"type": "FeatureCollection", "features": overlay_features},
+                "disclaimer": LEGAL_DISCLAIMER,
+            }
+
         merged_gj = safe_geojson_output(plane, merged_geom)
         source_ids = [p["parcel_id"] for p in parsed_parcels]
         merged_id = f"merged_{'_'.join(source_ids[:3])}"[:80]
@@ -1273,7 +1361,7 @@ def subdivide_or_merge_parcels(
             "sum_input_area_m2": round(sum_input_area, 4),
             "union_area_m2": round(union_area, 4),
             "overlap_area_m2": round(max(0.0, sum_input_area - union_area), 4),
-            "area_conservation_error_m2": round(abs(merged_area - union_area), 6),
+            "area_conservation_error_m2": round(merge_cons_err, 6),
             "merged_parcel": {
                 "parcel_id": merged_id,
                 "source_parcel_ids": source_ids,
@@ -1330,6 +1418,8 @@ def subdivide_or_merge_parcels(
         ref_road = next(r for r in parsed_roads if r["road_ref"] == split_line_road_ref.strip())
         road_proj = plane.project(ref_road["wgs_geom"])
         parts = _iter_line_parts(road_proj)
+        if not parts:
+            raise ValueError("Reference road has zero span")
         longest = max(parts, key=lambda ln: ln.length)
         c0 = longest.coords[0]
         c1 = longest.coords[-1]
@@ -1388,6 +1478,25 @@ def subdivide_or_merge_parcels(
     total_child_area = float(sum(g.area for g in child_geoms_proj))
     total_road_area = float(sum(g.area for g in road_geoms_proj))
     cons_err = abs(total_child_area + total_road_area - parent_area)
+
+    if len(child_geoms_proj) != len(norm_ratios) or cons_err > 0.05:
+        return {
+            "operator_rev": NETWORK_SUBDIVISION_REV,
+            "analysis_crs": plane.dst.to_string(),
+            "op": "split_by_ratio",
+            "status": "blocked",
+            "reason_code": "DEGENERATE_SPLIT_RESULT",
+            "split_axis": axis_mode,
+            "parent_parcel_id": parent_id,
+            "parent_area_m2": round(parent_area, 4),
+            "total_children_area_m2": round(total_child_area, 4),
+            "total_internal_road_area_m2": round(total_road_area, 4),
+            "area_conservation_error_m2": round(cons_err, 6),
+            "children": [],
+            "internal_roads": [],
+            "overlay_geojson": {"type": "FeatureCollection", "features": []},
+            "disclaimer": LEGAL_DISCLAIMER,
+        }
 
     overlay_features = []
     children_out: list[dict[str, Any]] = []
@@ -1515,7 +1624,11 @@ class NetworkSubdivisionStore:
         result: dict[str, Any],
         draft_id: str | None = None,
     ) -> dict[str, Any]:
-        did = _check_ref(draft_id, "INVALID_DRAFT_ID") if draft_id else f"net_{uuid4().hex[:12]}"
+        did = (
+            _check_ref(draft_id, "INVALID_DRAFT_ID")
+            if draft_id is not None
+            else f"net_{uuid4().hex[:12]}"
+        )
         clean_op = str(op_kind or "").strip()[:40]
         if not clean_op:
             raise StoreError("INVALID_OP_KIND")
@@ -1574,7 +1687,8 @@ class NetworkSubdivisionStore:
             with closing(duckdb.connect(str(path), read_only=True, config=_DB_CONFIG)) as db:
                 if not _table_exists_ro(db, "network_subdivision_drafts"):
                     return []
-                if op_kind:
+                op_filter = str(op_kind).strip() if op_kind is not None else ""
+                if op_filter:
                     rows = db.execute(
                         """
                         SELECT project_id, draft_id, op_kind, title, status, reason_code,
@@ -1584,7 +1698,7 @@ class NetworkSubdivisionStore:
                         ORDER BY created_at DESC, draft_id DESC
                         LIMIT ?
                         """,
-                        [self.project_id, str(op_kind).strip(), cap],
+                        [self.project_id, op_filter, cap],
                     ).fetchall()
                 else:
                     rows = db.execute(

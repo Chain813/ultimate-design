@@ -177,19 +177,49 @@ def _solve_allocation_lp(
             b_eq = np.zeros(len(eq_rows), dtype=float)
 
     try:
-        res = linprog(
-            c=c,
-            A_ub=np.array(a_ub_rows, dtype=float),
-            b_ub=np.array(b_ub_vals, dtype=float),
-            A_eq=a_eq,
-            b_eq=b_eq,
-            bounds=bounds,
-            method="highs",
-        )
-        if res.success and res.x is not None and len(res.x) == n:
-            sol = [min(headrooms[i], max(0.0, float(res.x[i]))) for i in range(n)]
-            if all(math.isfinite(v) for v in sol):
-                return sol
+        if pcu_rates is not None and max_extra_pcu is not None and policy != "proportional_headroom":
+            # Two-stage lexicographic LP:
+            # Stage 1: maximize total absorbed GFA under headroom + unit cap + traffic cap
+            res1 = linprog(
+                c=-np.ones(n, dtype=float),
+                A_ub=np.array(a_ub_rows, dtype=float),
+                b_ub=np.array(b_ub_vals, dtype=float),
+                bounds=bounds,
+                method="highs",
+            )
+            if res1.success and res1.x is not None and len(res1.x) == n:
+                sol1 = [min(headrooms[i], max(0.0, float(res1.x[i]))) for i in range(n)]
+                if all(math.isfinite(v) for v in sol1):
+                    g_star = sum(sol1)
+                    # Stage 2: maximize policy priority while preserving max feasible absorbed GFA
+                    stage2_a_ub = [*a_ub_rows, [-1.0] * n]
+                    stage2_b_ub = [*b_ub_vals, -max(0.0, g_star - 1e-5)]
+                    res2 = linprog(
+                        c=c,
+                        A_ub=np.array(stage2_a_ub, dtype=float),
+                        b_ub=np.array(stage2_b_ub, dtype=float),
+                        bounds=bounds,
+                        method="highs",
+                    )
+                    if res2.success and res2.x is not None and len(res2.x) == n:
+                        sol2 = [min(headrooms[i], max(0.0, float(res2.x[i]))) for i in range(n)]
+                        if all(math.isfinite(v) for v in sol2):
+                            return sol2
+                    return sol1
+        else:
+            res = linprog(
+                c=c,
+                A_ub=np.array(a_ub_rows, dtype=float),
+                b_ub=np.array(b_ub_vals, dtype=float),
+                A_eq=a_eq,
+                b_eq=b_eq,
+                bounds=bounds,
+                method="highs",
+            )
+            if res.success and res.x is not None and len(res.x) == n:
+                sol = [min(headrooms[i], max(0.0, float(res.x[i]))) for i in range(n)]
+                if all(math.isfinite(v) for v in sol):
+                    return sol
     except Exception:
         pass
 
@@ -224,7 +254,21 @@ def _solve_allocation_waterfall(
                 lam = min(lam, max(0.0, max_extra_pcu) / full_pcu)
         return [max(0.0, headrooms[i] * lam) for i in range(n)]
 
-    order = sorted(range(n), key=lambda i: (-objective_weights[i], i))
+    prio_order = sorted(range(n), key=lambda i: (-objective_weights[i], i))
+    order = prio_order
+    if pcu_rates is not None and max_extra_pcu is not None:
+        # Check if max_extra_pcu is binding for the policy-priority allocation
+        rem_check = max(0.0, max_total_gfa)
+        prio_pcu_needed = 0.0
+        for idx in prio_order:
+            if rem_check <= 1e-9:
+                break
+            take_check = min(headrooms[idx], rem_check)
+            prio_pcu_needed += take_check * pcu_rates[idx]
+            rem_check -= take_check
+        if prio_pcu_needed > max_extra_pcu + 1e-9:
+            order = sorted(range(n), key=lambda i: (pcu_rates[i], -objective_weights[i], i))
+
     alloc = [0.0] * n
     rem_gfa = max(0.0, max_total_gfa)
     rem_pcu = max(0.0, max_extra_pcu) if max_extra_pcu is not None else None
@@ -467,11 +511,27 @@ def solve_district_capacity_transfer(
         if p["area_m2"] <= 0.0:
             raise ValueError(f"Parcel {p['parcel_id']}: computed area_m2 must be > 0")
 
-    # Resolve base L6-A locked planning conditions (strictly read-only)
+    # Resolve base L6-A locked planning conditions ONCE (strictly read-only, zero N+1 DB opens)
     base_locked_cond, base_locked_meta = resolve_effective_planning_conditions(
         project_dir,
         project_id,
         caller_conditions={},
+    )
+    locked_active = bool(base_locked_meta.get("locked_active", False))
+    locked_max_far: float | None = (
+        float(base_locked_cond["max_far"])
+        if locked_active and base_locked_cond.get("max_far") is not None
+        else None
+    )
+    locked_max_height: float | None = (
+        float(base_locked_cond["max_height_m"])
+        if locked_active and base_locked_cond.get("max_height_m") is not None
+        else None
+    )
+    locked_min_far: float | None = (
+        float(base_locked_cond["min_far"])
+        if locked_active and base_locked_cond.get("min_far") is not None
+        else None
     )
     clamped_fields_all: set[str] = set(base_locked_meta.get("clamped_fields") or [])
     clamped_parcels: list[str] = []
@@ -501,45 +561,64 @@ def solve_district_capacity_transfer(
             p["effective_max_far"] = round(achievable_gfa / p["area_m2"], 6)
             p["effective_max_height_m"] = p["max_height_in"]
             p["headroom_gfa_m2"] = 0.0
+            p["locked_far_tighter"] = False
             sending_deficit_total += deficit
 
         elif p["role"] == "receiving":
             receiving_indices.append(idx)
             raw_max_far = p["max_far_in"] if p["max_far_in"] is not None else p["base_far"]
             candidate_far = raw_max_far + p["tod_bonus"]
-            caller_cond: dict[str, Any] = {"max_far": candidate_far}
-            if p["max_height_in"] is not None:
-                caller_cond["max_height_m"] = p["max_height_in"]
-            if p["min_far_in"] is not None:
-                caller_cond["min_far"] = p["min_far_in"]
+            eff_max_far = candidate_far
+            eff_max_height = p["max_height_in"]
+            p_clamped: list[str] = []
+            locked_far_tighter = False
 
-            eff_cond, p_meta = resolve_effective_planning_conditions(
-                project_dir,
-                project_id,
-                caller_conditions=caller_cond,
-            )
-            eff_max_far = float(eff_cond["max_far"])
-            eff_max_height = eff_cond.get("max_height_m", p["max_height_in"])
-            p_clamped = list(p_meta.get("clamped_fields") or [])
+            if locked_max_far is not None:
+                if eff_max_far > locked_max_far + 1e-9:
+                    eff_max_far = locked_max_far
+                    p_clamped.append("max_far")
+                    locked_far_tighter = True
+                elif p["base_far"] > locked_max_far + 1e-5:
+                    locked_far_tighter = True
+
+            if locked_max_height is not None:
+                if eff_max_height is None:
+                    eff_max_height = locked_max_height
+                elif eff_max_height > locked_max_height + 1e-9:
+                    eff_max_height = locked_max_height
+                    p_clamped.append("max_height_m")
+
+            if (
+                locked_min_far is not None
+                and p["min_far_in"] is not None
+                and p["min_far_in"] < locked_min_far - 1e-9
+            ):
+                p_clamped.append("min_far")
+
+            if p["parcel_locked_far"] is not None:
+                if eff_max_far > p["parcel_locked_far"] + 1e-9:
+                    eff_max_far = float(p["parcel_locked_far"])
+                    if "max_far" not in p_clamped:
+                        p_clamped.append("max_far")
+                    locked_far_tighter = True
+                elif p["base_far"] > p["parcel_locked_far"] + 1e-5:
+                    locked_far_tighter = True
+
             if p_clamped:
                 clamped_fields_all.update(p_clamped)
                 clamped_parcels.append(p["parcel_id"])
 
-            if p["parcel_locked_far"] is not None and eff_max_far > p["parcel_locked_far"] + 1e-9:
-                eff_max_far = float(p["parcel_locked_far"])
-                clamped_fields_all.add("max_far")
-                if p["parcel_id"] not in clamped_parcels:
-                    clamped_parcels.append(p["parcel_id"])
-
             p["effective_max_far"] = eff_max_far
             p["effective_max_height_m"] = eff_max_height
             p["headroom_gfa_m2"] = max(0.0, p["area_m2"] * eff_max_far - before_gfa)
+            p["locked_far_tighter"] = locked_far_tighter
             p["sending_deficit_m2"] = 0.0
 
         else:  # fixed
             p["effective_max_far"] = p["max_far_in"] if p["max_far_in"] is not None else p["base_far"]
             p["effective_max_height_m"] = p["max_height_in"]
             p["headroom_gfa_m2"] = 0.0
+            p["locked_far_tighter"] = False
             p["sending_deficit_m2"] = 0.0
 
     # Baseline floor GFA (sending parcels at achievable, others at baseline)
@@ -600,6 +679,7 @@ def solve_district_capacity_transfer(
     # Step 2b: Apply district road capacity constraint if provided
     traffic_curtailed_gfa = 0.0
     overflow_pcu = 0.0
+    baseline_overflow_pcu = max(0.0, baseline_post_send_pcu - road_cap) if road_cap is not None else 0.0
     if road_cap is None:
         final_alloc = demand_alloc
         post_transfer_pcu = unconstrained_post_pcu
@@ -612,7 +692,7 @@ def solve_district_capacity_transfer(
         # Even zero transfer already exceeds road capacity
         final_alloc = [0.0] * len(receiving_indices)
         post_transfer_pcu = baseline_post_send_pcu
-        overflow_pcu = post_transfer_pcu - road_cap
+        overflow_pcu = max(0.0, unconstrained_post_pcu - road_cap)
         traffic_curtailed_gfa = demand_transferred
         traffic_capacity_status = "blocked"
     else:
@@ -647,6 +727,7 @@ def solve_district_capacity_transfer(
     parcel_rows: list[dict[str, Any]] = []
     overlay_features: list[dict[str, Any]] = []
     all_receiving_within_cap = True
+    any_receiving_exceeds_locked_far = False
 
     post_res_gfa = 0.0
     post_public_service_gfa = 0.0
@@ -664,6 +745,8 @@ def solve_district_capacity_transfer(
             layer_name = "far_transfer_receiving"
             if (after_gfa / p["area_m2"]) > p["effective_max_far"] + 1e-5:
                 all_receiving_within_cap = False
+                if p.get("locked_far_tighter"):
+                    any_receiving_exceeds_locked_far = True
         else:
             after_gfa = p["before_gfa_m2"]
             delta_gfa = 0.0
@@ -807,7 +890,11 @@ def solve_district_capacity_transfer(
         reason_code = "UNIT_GFA_CAP_EXCEEDED"
     elif not all_receiving_within_cap:
         overall_status = "blocked"
-        reason_code = "RECEIVING_PARCEL_EXCEEDS_LOCKED_FAR"
+        reason_code = (
+            "RECEIVING_PARCEL_EXCEEDS_LOCKED_FAR"
+            if any_receiving_exceeds_locked_far
+            else "RECEIVING_PARCEL_EXCEEDS_MAX_FAR"
+        )
     elif traffic_capacity_status == "blocked":
         overall_status = "blocked"
         reason_code = "TRAFFIC_CAPACITY_OVERFLOW"
@@ -856,6 +943,7 @@ def solve_district_capacity_transfer(
             "post_transfer_pcu_hr": round(post_transfer_pcu, 2),
             "district_road_capacity_pcu_hr": round(road_cap, 2) if road_cap is not None else None,
             "overflow_pcu_hr": round(overflow_pcu, 2),
+            "baseline_overflow_pcu_hr": round(baseline_overflow_pcu, 2),
             "traffic_curtailed_gfa_m2": round(traffic_curtailed_gfa, 2),
             "assumptions": {
                 "auto_mode_share": mode_share,
@@ -930,7 +1018,7 @@ class DistrictCapacityTransferStore:
     ) -> dict[str, Any]:
         tid = (
             _check_ref(transfer_id, "INVALID_TRANSFER_ID")
-            if transfer_id
+            if transfer_id is not None
             else f"cap_{uuid4().hex[:12]}"
         )
         clean_title = str(title or "").strip()[:120] or f"capacity_transfer_{tid[-6:]}"
