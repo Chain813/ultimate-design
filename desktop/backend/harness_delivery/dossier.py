@@ -638,6 +638,9 @@ def _read_proposals_snapshot_ro(
         "delivery_bundles": [],
         "locked_planning_conditions": None,
         "locked_conditions_revision": None,
+        "latest_capacity_transfer": None,
+        "latest_renewal_proforma": None,
+        "latest_rural_consolidation": None,
     }
 
     with mcp._file_ro("harness-proposals.duckdb", use_proposals_lock=True) as db:
@@ -902,6 +905,121 @@ def _read_proposals_snapshot_ro(
                     if isinstance(parsed_cond, dict):
                         out["locked_conditions_revision"] = int(row[0])
                         out["locked_planning_conditions"] = parsed_cond
+            except Exception:
+                pass
+
+        # 9. L6-B district_capacity_transfers (latest audit snapshot, strictly read-only)
+        if "district_capacity_transfers" in tables:
+            try:
+                row = db.execute(
+                    """
+                    SELECT transfer_id, title, transfer_policy, status, reason_code,
+                           unit_total_gfa_cap_m2, total_transferred_gfa_m2, unabsorbed_gfa_m2,
+                           unit_balance_ok, analysis_crs, result_json, created_at
+                    FROM district_capacity_transfers
+                    WHERE project_id = ?
+                    ORDER BY created_at DESC, transfer_id DESC
+                    LIMIT 1
+                    """,
+                    [project_id],
+                ).fetchone()
+                if row:
+                    parsed_res = _safe_json_loads(row[10], {})
+                    res_dict = parsed_res if isinstance(parsed_res, dict) else {}
+                    out["latest_capacity_transfer"] = {
+                        "transfer_id": str(row[0]),
+                        "title": str(row[1]),
+                        "transfer_policy": str(row[2]),
+                        "status": str(row[3]),
+                        "reason_code": str(row[4]),
+                        "unit_total_gfa_cap_m2": _opt_float(row[5], 2),
+                        "total_transferred_gfa_m2": _opt_float(row[6], 2),
+                        "unabsorbed_gfa_m2": _opt_float(row[7], 2),
+                        "unit_balance_ok": bool(row[8]),
+                        "analysis_crs": row[9],
+                        "traffic_capacity_status": (
+                            str(res_dict["traffic_capacity_status"])
+                            if isinstance(res_dict.get("traffic_capacity_status"), str)
+                            else None
+                        ),
+                        "created_at": str(row[11]),
+                    }
+            except Exception:
+                pass
+
+        # 10. L6-B renewal_proforma_models (latest financial balance model, strictly read-only)
+        if "renewal_proforma_models" in tables:
+            try:
+                row = db.execute(
+                    """
+                    SELECT model_id, title, status, reason_code, result_json,
+                           model_digest, created_by, created_at
+                    FROM renewal_proforma_models
+                    WHERE project_id = ?
+                    ORDER BY created_at DESC, model_id DESC
+                    LIMIT 1
+                    """,
+                    [project_id],
+                ).fetchone()
+                if row:
+                    parsed_res = _safe_json_loads(row[4], {})
+                    res_dict = parsed_res if isinstance(parsed_res, dict) else {}
+                    out["latest_renewal_proforma"] = {
+                        "model_id": str(row[0]),
+                        "title": str(row[1]),
+                        "status": str(row[2]),
+                        "reason_code": str(row[3]),
+                        "npv_cny": _opt_float(res_dict.get("npv_cny"), 2),
+                        "irr_pct": _opt_float(res_dict.get("irr_pct"), 4),
+                        "dynamic_payback_years": _opt_float(res_dict.get("dynamic_payback_years"), 4),
+                        "peak_funding_gap_cny": _opt_float(res_dict.get("peak_funding_gap_cny"), 2),
+                        "break_even_far": _opt_float(res_dict.get("break_even_far"), 4),
+                        "locked_max_far": _opt_float(res_dict.get("locked_max_far"), 4),
+                        "feasible_under_locked_far": (
+                            res_dict["feasible_under_locked_far"]
+                            if isinstance(res_dict.get("feasible_under_locked_far"), bool)
+                            else None
+                        ),
+                        "model_digest": str(row[5]),
+                        "created_by": str(row[6]),
+                        "created_at": str(row[7]),
+                    }
+            except Exception:
+                pass
+
+        # 11. L6-B rural_consolidation_plans (latest consolidation & hazard audit, strictly read-only)
+        if "rural_consolidation_plans" in tables:
+            try:
+                row = db.execute(
+                    """
+                    SELECT plan_id, village_name, status, reason_code, operator_rev,
+                           analysis_crs, result_json, result_digest, created_at
+                    FROM rural_consolidation_plans
+                    WHERE project_id = ?
+                    ORDER BY created_at DESC, plan_id DESC
+                    LIMIT 1
+                    """,
+                    [project_id],
+                ).fetchone()
+                if row:
+                    parsed_res = _safe_json_loads(row[6], {})
+                    res_dict = parsed_res if isinstance(parsed_res, dict) else {}
+                    sub_st = res_dict.get("sub_statuses")
+                    recl = res_dict.get("homestead_reclamation")
+                    recl_d = recl if isinstance(recl, dict) else {}
+                    out["latest_rural_consolidation"] = {
+                        "plan_id": str(row[0]),
+                        "village_name": str(row[1]),
+                        "status": str(row[2]),
+                        "reason_code": str(row[3]),
+                        "operator_rev": str(row[4]),
+                        "analysis_crs": row[5],
+                        "sub_statuses": sub_st if isinstance(sub_st, dict) else {},
+                        "reclaimed_farmland_m2": _opt_float(recl_d.get("reclaimed_farmland_m2"), 2),
+                        "transferable_quota_m2": _opt_float(recl_d.get("transferable_quota_m2"), 2),
+                        "result_digest": str(row[7]),
+                        "created_at": str(row[8]),
+                    }
             except Exception:
                 pass
 
@@ -1804,7 +1922,13 @@ def assemble_delivery_dossier(
             "statutory_sunlight_png_b64": None,
         }
 
-    has_any_data = any(readiness.values())
+    district_economics_summary: dict[str, Any] = {
+        "latest_capacity_transfer": prop_snap.get("latest_capacity_transfer"),
+        "latest_renewal_proforma": prop_snap.get("latest_renewal_proforma"),
+        "latest_rural_consolidation": prop_snap.get("latest_rural_consolidation"),
+    }
+
+    has_any_data = any(readiness.values()) or any(v is not None for v in district_economics_summary.values())
     return {
         "status": "ok" if has_any_data else "insufficient_data",
         "reason_code": "OK" if has_any_data else "INSUFFICIENT_DATA",
@@ -1824,6 +1948,7 @@ def assemble_delivery_dossier(
         "readiness_score_pct": readiness_score_pct,
         "statutory_rows": statutory_rows,
         "statutory_summary": statutory_summary,
+        "district_economics_summary": district_economics_summary,
         "variant_comparison": variant_comparison,
         "negotiation_summary": neg_summary,
         "phasing_summary": phasing_summary,

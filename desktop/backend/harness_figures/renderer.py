@@ -55,6 +55,10 @@ VISUAL_TOOL_SPECS: dict[str, tuple[str, str, str]] = {
     "compare_dual_track_sunlight_audit": ("双轨场内外日照不恶化终审对比", "spatial", "#D97706"),
     "check_three_lines_compliance": ("三区三线合规核查", "spatial", "#DC2626"),
     "check_district_fabric": ("多地块片区肌理协调", "spatial", "#4F46E5"),
+    "solve_district_capacity_transfer": ("片区单元容量统筹与容积率转移", "spatial", "#2563EB"),
+    "preview_network_and_parcel_subdivision": ("语义路网连通与宗地分合重构", "spatial", "#0284C7"),
+    "evaluate_renewal_financial_proforma": ("城市更新全周期财务平衡测算", "chart", "#0F766E"),
+    "evaluate_rural_consolidation_and_hazards": ("全域土地综合整治与灾害避让", "spatial", "#15803D"),
     "evaluate_rural_village_plan": ("多规合一村庄规划评估", "spatial", "#15803D"),
     "estimate_solar_microclimate": ("太阳辐射与微气候估算", "chart", "#EA580C"),
     "estimate_sponge_city_runoff": ("海绵城市径流与内涝核算", "chart", "#0284C7"),
@@ -103,6 +107,21 @@ _METRIC_LABELS: dict[str, tuple[str, str]] = {
     "layer_count": ("图层数量", " 层"),
     "consensus_score": ("综合共识度", ""),
     "demolition_ratio": ("拆建比", ""),
+    "total_transferred_gfa_m2": ("已转移建面", " ㎡"),
+    "unabsorbed_gfa_m2": ("未消纳缺口", " ㎡"),
+    "before_unit_gfa_m2": ("转移前总建面", " ㎡"),
+    "after_unit_gfa_m2": ("转移后总建面", " ㎡"),
+    "npv_cny": ("净现值 NPV", " 元"),
+    "irr_pct": ("内部收益率 IRR", "%"),
+    "dynamic_payback_years": ("动态回收期", " 年"),
+    "break_even_far": ("盈亏平衡容积率", ""),
+    "total_capex_cny": ("总投资 CapEx", " 元"),
+    "total_revenue_cny": ("总收益", " 元"),
+    "peak_funding_gap_cny": ("峰值资金缺口", " 元"),
+    "reclaimed_farmland_m2": ("复垦耕地规模", " ㎡"),
+    "transferable_quota_m2": ("结余挂钩指标", " ㎡"),
+    "connector_length_m": ("断头路打通长度", " m"),
+    "area_conservation_error_m2": ("面积守恒误差", " ㎡"),
 }
 
 
@@ -185,6 +204,9 @@ def _extract_flat_metrics(raw_result: dict[str, Any]) -> dict[str, Any]:
         "audit_summary",
         "variant_a",
         "variant_b",
+        "traffic_analysis",
+        "delta",
+        "homestead_reclamation",
     ):
         sub = raw_result.get(nested_key)
         if isinstance(sub, dict):
@@ -222,6 +244,16 @@ def _semantic_style(props: dict[str, Any], default_accent: str) -> tuple[str, st
 
     if "boundary" in layer or "redline" in layer or "scope" in layer:
         return "#E11D48", "none", 2.0, 1.0, "研究范围 / 红线"
+    if "hazard_zone_intrusion" in layer:
+        return "#DC2626", "#FCA5A5", 1.9, 0.78, "灾害红线侵占区"
+    if "flood_inundation" in layer or "geohazard" in layer or "steep_slope" in layer:
+        return "#EA580C", "#FED7AA", 1.3, 0.45, "自然灾害风险区"
+    if "far_transfer_sending" in layer:
+        return "#D97706", "#FDE68A", 1.4, 0.62, "容积率转出地块"
+    if "far_transfer_receiving" in layer:
+        return "#2563EB", "#93C5FD", 1.4, 0.65, "容积率受让地块"
+    if "far_transfer_arc" in layer:
+        return "#06B6D4", "#A5F3FC", 2.0, 0.90, "容量转移流向"
     if "fire" in layer or "conflict" in layer or status == "blocked" or "violation" in layer or op == "discuss_removal":
         return "#DC2626", "#FCA5A5", 1.8, 0.72, "冲突 / 超限告警"
     if "shadow" in layer or "sunlight" in layer:

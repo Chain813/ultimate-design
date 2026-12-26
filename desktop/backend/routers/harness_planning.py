@@ -40,6 +40,7 @@ from desktop.backend.harness_planning import (
     LocalRegulationProfileStore,
     PlanningConditionsLedgerStore,
     PlanningReceiptStore,
+    RuralConsolidationStore,
     RuralVillagePlanStore,
     evaluate_global_regulations,
     expand_context_overrides_map,
@@ -50,6 +51,7 @@ from desktop.backend.harness_planning import (
     recommend_global_pack,
     resolve_effective_planning_conditions,
     solve_district_fabric,
+    solve_rural_consolidation,
     solve_rural_village_plan,
     solve_sunlight_and_fire,
     solve_three_lines_compliance,
@@ -200,6 +202,39 @@ class RuralVillageBody(StrictBody):
     persist: StrictBool = True
     register_tree: StrictBool = False
     analysis_crs: str | None = Field(default=None, max_length=32)
+
+
+class RuralConsolidationBody(StrictBody):
+    project_id: str = Field(min_length=1, max_length=96)
+    village_name: str = Field(default="未命名村庄", min_length=1, max_length=120)
+    existing_farmland_patches: list[dict[str, Any]] | None = Field(default=None, max_length=500)
+    consolidated_farmland_patches: list[dict[str, Any]] | None = Field(default=None, max_length=500)
+    agri_roads_or_canals: list[dict[str, Any]] | dict[str, Any] | None = None
+    occupied_farmland_records: list[dict[str, Any]] | None = Field(default=None, max_length=500)
+    supplemented_farmland_records: list[dict[str, Any]] | None = Field(default=None, max_length=500)
+    tractor_access_radius_m: float = Field(default=250.0, gt=0.0, le=5000.0, allow_inf_nan=False)
+    idle_homesteads: list[dict[str, Any]] | None = Field(default=None, max_length=500)
+    reclamation_yield_ratio: float = Field(default=0.80, ge=0.60, le=0.95, allow_inf_nan=False)
+    village_self_retained_quota_m2: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    point_supply_allocations: list[dict[str, Any]] | None = Field(default=None, max_length=200)
+    proposed_sites: list[dict[str, Any]] | None = Field(default=None, max_length=500)
+    flood_inundation_zones: list[dict[str, Any]] | dict[str, Any] | None = None
+    geohazard_zones: list[dict[str, Any]] | dict[str, Any] | None = None
+    geohazard_buffer_m: float = Field(default=30.0, ge=0.0, le=1000.0, allow_inf_nan=False)
+    steep_slope_gt25_zones: list[dict[str, Any]] | dict[str, Any] | None = None
+    permanent_population: float | None = Field(default=None, gt=0.0, le=1_000_000.0, allow_inf_nan=False)
+    elderly_65_plus_pct: float | None = Field(default=None, ge=0.0, le=100.0, allow_inf_nan=False)
+    holiday_peak_population: float | None = Field(default=None, ge=0.0, le=5_000_000.0, allow_inf_nan=False)
+    distance_to_township_km: float | None = Field(default=None, ge=0.0, le=500.0, allow_inf_nan=False)
+    provided_facilities: dict[str, Any] | None = None
+    water_l_per_capita_day: float = Field(default=120.0, gt=0.0, le=1000.0, allow_inf_nan=False)
+    sewage_discharge_coeff: float = Field(default=0.80, gt=0.0, le=1.0, allow_inf_nan=False)
+    parking_spaces_per_100_peak_pop: float = Field(default=5.0, ge=0.0, le=100.0, allow_inf_nan=False)
+    boundary_revision: str | None = Field(default=None, max_length=64)
+    project_version: int | None = Field(default=None, ge=0)
+    note: str | None = Field(default=None, max_length=500)
+    analysis_crs: str | None = Field(default=None, max_length=32)
+    persist: StrictBool = True
 
 
 @contextmanager
@@ -1372,3 +1407,78 @@ def post_context_buildings_override(body: ContextBuildingOverridesBody) -> dict[
             "updated_count": len(body.overrides),
             "context_overrides": updated,
         }
+
+
+# ---------------------------------------------------------------------------
+# 7. Comprehensive Rural Land Consolidation & Natural Hazard Avoidance (L6-B)
+# ---------------------------------------------------------------------------
+
+
+@router.post("/rural-consolidation")
+def post_rural_consolidation(body: RuralConsolidationBody) -> dict[str, Any]:
+    with _project_locked(body.project_id) as (_engine, pid, folder):
+        try:
+            result = solve_rural_consolidation(
+                village_name=body.village_name,
+                existing_farmland_patches=body.existing_farmland_patches,
+                consolidated_farmland_patches=body.consolidated_farmland_patches,
+                agri_roads_or_canals=body.agri_roads_or_canals,
+                occupied_farmland_records=body.occupied_farmland_records,
+                supplemented_farmland_records=body.supplemented_farmland_records,
+                tractor_access_radius_m=body.tractor_access_radius_m,
+                idle_homesteads=body.idle_homesteads,
+                reclamation_yield_ratio=body.reclamation_yield_ratio,
+                point_supply_allocations=body.point_supply_allocations,
+                village_self_retained_quota_m2=body.village_self_retained_quota_m2,
+                proposed_sites=body.proposed_sites,
+                flood_inundation_zones=body.flood_inundation_zones,
+                geohazard_zones=body.geohazard_zones,
+                geohazard_buffer_m=body.geohazard_buffer_m,
+                steep_slope_gt25_zones=body.steep_slope_gt25_zones,
+                permanent_population=body.permanent_population,
+                elderly_65_plus_pct=body.elderly_65_plus_pct,
+                holiday_peak_population=body.holiday_peak_population,
+                distance_to_township_km=body.distance_to_township_km,
+                provided_facilities=body.provided_facilities,
+                water_l_per_capita_day=body.water_l_per_capita_day,
+                sewage_discharge_coeff=body.sewage_discharge_coeff,
+                parking_spaces_per_100_peak_pop=body.parking_spaces_per_100_peak_pop,
+                analysis_crs=body.analysis_crs,
+            )
+        except StoreError as exc:
+            raise HTTPException(exc.status_code, detail=exc.code) from exc
+        except (ValueError, *_GEOM_ERRORS) as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+
+        if body.persist:
+            try:
+                saved = RuralConsolidationStore(folder, pid).save_plan(
+                    request_payload=body.model_dump(mode="json"),
+                    result=result,
+                    boundary_revision=body.boundary_revision,
+                    project_version=body.project_version,
+                    note=body.note,
+                )
+            except StoreError as exc:
+                raise HTTPException(exc.status_code, detail=exc.code) from exc
+            result = {
+                **result,
+                "plan_id": saved["plan_id"],
+                "result_digest": saved["result_digest"],
+                "created_at": saved["created_at"],
+                "receipt_id": saved["plan_id"],
+            }
+            fig = maybe_record_tool_figure(
+                project_dir=folder,
+                project_id=pid,
+                tool_name="evaluate_rural_consolidation_and_hazards",
+                raw_result=result,
+                overlay_geojson=result.get("overlay_geojson"),
+                receipt_id=result.get("receipt_id"),
+                title_override=f"全域土地综合整治 · {body.village_name}",
+                origin="human",
+            )
+            if fig is not None:
+                result["figure"] = fig
+
+        return result

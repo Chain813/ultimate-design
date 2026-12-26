@@ -234,6 +234,11 @@ def create_app() -> FastAPI:
     except ModuleNotFoundError:
         pass
     try:
+        from desktop.backend.routers.harness_district import router as harness_district_router
+        application.include_router(harness_district_router)
+    except ModuleNotFoundError:
+        pass
+    try:
         from desktop.backend.routers.harness_modeling import router as harness_modeling_router
         application.include_router(harness_modeling_router)
     except ModuleNotFoundError:
