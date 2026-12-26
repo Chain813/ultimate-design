@@ -19,7 +19,7 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch, Polygon as MplPolygon
 from PIL import Image
 from pyproj import Transformer
-from shapely import force_2d
+from shapely import force_2d, make_valid
 from shapely.geometry import shape
 from shapely.ops import transform as shapely_transform
 
@@ -59,6 +59,11 @@ VISUAL_TOOL_SPECS: dict[str, tuple[str, str, str]] = {
     "preview_network_and_parcel_subdivision": ("语义路网连通与宗地分合重构", "spatial", "#0284C7"),
     "evaluate_renewal_financial_proforma": ("城市更新全周期财务平衡测算", "chart", "#0F766E"),
     "evaluate_rural_consolidation_and_hazards": ("全域土地综合整治与灾害避让", "spatial", "#15803D"),
+    "evaluate_terrain_vertical_grading": ("DEM 竖向标高与土方平衡", "spatial", "#B45309"),
+    "evaluate_underground_space_and_green_discount": ("地下车库效率与覆土绿地折算", "spatial", "#0F766E"),
+    "simulate_spatial_sponge_inundation": ("真空间场内涝积水与海绵径流模拟", "spatial", "#0284C7"),
+    "simulate_wind_ventilation_fai": ("主导风迎风面积指数与通风廊道", "spatial", "#0EA5E9"),
+    "audit_municipal_capacity_and_nimby": ("市政管网负荷与邻避设施校核", "spatial", "#7C3AED"),
     "evaluate_rural_village_plan": ("多规合一村庄规划评估", "spatial", "#15803D"),
     "estimate_solar_microclimate": ("太阳辐射与微气候估算", "chart", "#EA580C"),
     "estimate_sponge_city_runoff": ("海绵城市径流与内涝核算", "chart", "#0284C7"),
@@ -122,6 +127,26 @@ _METRIC_LABELS: dict[str, tuple[str, str]] = {
     "transferable_quota_m2": ("结余挂钩指标", " ㎡"),
     "connector_length_m": ("断头路打通长度", " m"),
     "area_conservation_error_m2": ("面积守恒误差", " ㎡"),
+    "mean_slope_pct": ("平均地形坡度", "%"),
+    "max_slope_pct": ("最大地形坡度", "%"),
+    "cut_volume_m3": ("总挖方量", " m³"),
+    "fill_volume_m3": ("总填方量", " m³"),
+    "total_cut_volume_m3": ("总挖方量", " m³"),
+    "total_fill_volume_m3": ("总填方量", " m³"),
+    "net_earthwork_m3": ("净土方平衡", " m³"),
+    "required_levels": ("地下室需求层数", " 层"),
+    "stalls_per_floor": ("单层车位数", " 辆"),
+    "effective_green_ratio_pct": ("覆土折算绿地率", "%"),
+    "annual_runoff_control_rate_pct": ("年径流总量控制率", "%"),
+    "lid_mitigated_peak_discharge_m3_s": ("LID 削峰后洪峰流量", " m³/s"),
+    "required_detention_storage_m3": ("需增设调蓄容积", " m³"),
+    "mean_fai": ("平均迎风面积指数 FAI", ""),
+    "max_fai": ("峰值迎风面积指数 FAI", ""),
+    "stagnation_cell_count": ("滞风阻挡网格数", " 个"),
+    "water_demand_m3_day": ("日均给水需水量", " m³/d"),
+    "sewage_discharge_m3_day": ("日均污水排放量", " m³/d"),
+    "electric_load_kw": ("计算电力负荷", " kW"),
+    "district_heating_load_mw": ("北方采暖热负荷", " MW"),
 }
 
 
@@ -223,6 +248,13 @@ def _extract_flat_metrics(raw_result: dict[str, Any]) -> dict[str, Any]:
         "traffic_analysis",
         "delta",
         "homestead_reclamation",
+        "terrain_summary",
+        "earthwork_summary",
+        "envelope",
+        "parking_audit",
+        "green_audit",
+        "demands",
+        "capacity_audit",
     ):
         sub = raw_result.get(nested_key)
         if isinstance(sub, dict):
@@ -281,6 +313,36 @@ def _semantic_style(props: dict[str, Any], default_accent: str) -> tuple[str, st
         return "#2563EB", "#93C5FD", 1.4, 0.65, "容积率受让地块"
     if "far_transfer_arc" in layer:
         return "#06B6D4", "#A5F3FC", 2.0, 0.90, "容量转移流向"
+    if "cut_zone" in layer:
+        return "#B45309", "#FDE68A", 1.2, 0.60, "场地挖方区"
+    if "fill_zone" in layer:
+        return "#2563EB", "#BFDBFE", 1.2, 0.60, "场地填方区"
+    if "high_retaining_wall" in layer or "steep_road_violation" in layer or "nimby_buffer_conflict" in layer:
+        return "#DC2626", "#FCA5A5", 1.9, 0.80, "工程限值/邻避冲突"
+    if "inundation_hotspot" in layer:
+        sev = str(props.get("severity") or "").lower()
+        if sev == "high":
+            return "#DC2626", "#FCA5A5", 1.6, 0.72, "高风险内涝积水点"
+        return "#0369A1", "#7DD3FC", 1.4, 0.65, "内涝积水风险区"
+    if "runoff_flow_path" in layer:
+        return "#0284C7", "#BAE6FD", 1.6, 0.88, "地表径流汇流路径"
+    if "fai_wind_cell" in layer:
+        tier = str(props.get("tier") or "").lower()
+        if tier == "wind_blocking":
+            return "#DC2626", "#FCA5A5", 0.9, 0.62, "滞风阻挡网格 (FAI>0.5)"
+        if tier == "moderate":
+            return "#D97706", "#FDE68A", 0.8, 0.50, "中等通风网格 (0.35-0.5)"
+        return "#15803D", "#BBF7D0", 0.7, 0.42, "畅通通风网格 (FAI≤0.35)"
+    if "ventilation_corridor" in layer:
+        return "#0EA5E9", "#BAE6FD", 2.2, 0.92, "主导风通风廊道"
+    if "basement_envelope" in layer:
+        return "#0F766E", "#99F6E4", 1.4, 0.55, "地下车库净包络"
+    if "over_slab_green_zone" in layer:
+        return "#0D9488", "#A7F3D0", 1.1, 0.52, "顶板覆土折算绿地"
+    if "natural_soil_zone" in layer:
+        return "#15803D", "#86EFAC", 1.1, 0.55, "自然实土绿地"
+    if "tod_concourse" in layer:
+        return "#7C3AED", "#DDD6FE", 1.8, 0.82, "TOD 地下连通道"
     if "fire" in layer or "conflict" in layer or status == "blocked" or "violation" in layer or op == "discuss_removal":
         return "#DC2626", "#FCA5A5", 1.8, 0.72, "冲突 / 超限告警"
     if "shadow" in layer or "sunlight" in layer:
@@ -314,6 +376,8 @@ def _render_spatial_figure(
     for feat in features:
         try:
             g = force_2d(shape(feat["geometry"]))
+            if not g.is_empty and not g.is_valid:
+                g = make_valid(g)
         except Exception:
             continue
         if g.is_empty:
@@ -334,10 +398,12 @@ def _render_spatial_figure(
             origin=origin,
         )
 
-    # Project into local metric CGCS2000 plane to avoid high-latitude distortion
-    plane = spatial._plane("EPSG:4326", anchor_geom)
-    crs_label = str(getattr(plane, "crs", None) or "CGCS2000 Local Metric")
-    to_merc = Transformer.from_crs("EPSG:4326", "EPSG:3857", always_xy=True).transform
+    # Project into local metric plane anchored at a simple Point centroid so complex grid polygons
+    # never trip anchor validity checks or mix incompatible CRS coordinates on fallback.
+    anchor_pt = anchor_geom.centroid
+    plane = spatial._plane("EPSG:4326", anchor_pt)
+    crs_label = str(getattr(plane, "dst", None) or getattr(plane, "crs", None) or "CGCS2000 Local Metric")
+    to_plane_dst = Transformer.from_crs("EPSG:4326", plane.dst, always_xy=True).transform
 
     projected: list[tuple[Any, dict[str, Any]]] = []
     minx = miny = float("inf")
@@ -346,7 +412,12 @@ def _render_spatial_figure(
         try:
             pg = plane.project(g)
         except Exception:
-            pg = shapely_transform(to_merc, g)
+            try:
+                pg = shapely_transform(to_plane_dst, g)
+                if not pg.is_empty and not pg.is_valid:
+                    pg = make_valid(pg)
+            except Exception:
+                continue
         if pg is None or pg.is_empty:
             continue
         b = pg.bounds
@@ -735,7 +806,7 @@ def maybe_record_tool_figure(
     if tool_name not in VISUAL_TOOL_SPECS:
         return None
     status = str(raw_result.get("status") or "ok").strip().lower()
-    if status in ("error", "denied", "waiting_approval"):
+    if status in ("error", "denied", "waiting_approval", "insufficient_data"):
         return None
 
     try:

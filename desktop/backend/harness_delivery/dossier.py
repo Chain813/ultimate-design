@@ -641,6 +641,11 @@ def _read_proposals_snapshot_ro(
         "latest_capacity_transfer": None,
         "latest_renewal_proforma": None,
         "latest_rural_consolidation": None,
+        "latest_terrain_grading": None,
+        "latest_underground_space": None,
+        "latest_spatial_hydrology": None,
+        "latest_wind_ventilation": None,
+        "latest_municipal_capacity": None,
     }
 
     with mcp._file_ro("harness-proposals.duckdb", use_proposals_lock=True) as db:
@@ -1025,6 +1030,218 @@ def _read_proposals_snapshot_ro(
             except Exception:
                 pass
 
+        # 12. L6-C terrain_grading_plans (prefer latest non-insufficient_data plan, strictly read-only)
+        if "terrain_grading_plans" in tables:
+            try:
+                row = db.execute(
+                    """
+                    SELECT plan_id, title, status, reason_code, operator_rev, analysis_crs,
+                           result_json, scene_ir_patch_json, result_digest, created_at
+                    FROM terrain_grading_plans
+                    WHERE project_id = ?
+                    ORDER BY CASE WHEN COALESCE(status, '') != 'insufficient_data' THEN 0 ELSE 1 END ASC,
+                             created_at DESC, plan_id DESC
+                    LIMIT 1
+                    """,
+                    [project_id],
+                ).fetchone()
+                if row:
+                    parsed_res = _safe_json_loads(row[6], {})
+                    res_dict = parsed_res if isinstance(parsed_res, dict) else {}
+                    tsum = res_dict.get("terrain_summary") if isinstance(res_dict.get("terrain_summary"), dict) else {}
+                    ew = res_dict.get("earthwork_summary") if isinstance(res_dict.get("earthwork_summary"), dict) else {}
+                    parsed_patch = _safe_json_loads(row[7], {})
+                    patch_dict = parsed_patch if isinstance(parsed_patch, dict) else {}
+                    pads_list = res_dict.get("pads") if isinstance(res_dict.get("pads"), list) else []
+                    out["latest_terrain_grading"] = {
+                        "plan_id": str(row[0]),
+                        "title": str(row[1]),
+                        "status": str(row[2]),
+                        "reason_code": str(row[3]),
+                        "operator_rev": str(row[4]),
+                        "analysis_crs": row[5],
+                        "mean_slope_pct": _opt_float(tsum.get("mean_slope_pct"), 2),
+                        "max_slope_pct": _opt_float(tsum.get("max_slope_pct"), 2),
+                        "total_cut_volume_m3": _opt_float(ew.get("total_cut_volume_m3"), 2),
+                        "total_fill_volume_m3": _opt_float(ew.get("total_fill_volume_m3"), 2),
+                        "net_earthwork_m3": _opt_float(ew.get("net_earthwork_m3"), 2),
+                        "balance_imbalance_pct": _opt_float(ew.get("balance_imbalance_pct"), 2),
+                        "pad_count": len(pads_list),
+                        "scene_ir_patch_count": len(patch_dict),
+                        "result_digest": str(row[8]),
+                        "created_at": str(row[9]),
+                    }
+            except Exception:
+                pass
+
+        # 13. L6-C underground_space_studies (prefer latest non-insufficient_data study, strictly read-only)
+        if "underground_space_studies" in tables:
+            try:
+                row = db.execute(
+                    """
+                    SELECT study_id, title, status, reason_code, operator_rev, analysis_crs,
+                           result_json, result_digest, created_at
+                    FROM underground_space_studies
+                    WHERE project_id = ?
+                    ORDER BY CASE WHEN COALESCE(status, '') != 'insufficient_data' THEN 0 ELSE 1 END ASC,
+                             created_at DESC, study_id DESC
+                    LIMIT 1
+                    """,
+                    [project_id],
+                ).fetchone()
+                if row:
+                    parsed_res = _safe_json_loads(row[6], {})
+                    res_dict = parsed_res if isinstance(parsed_res, dict) else {}
+                    env = res_dict.get("envelope") if isinstance(res_dict.get("envelope"), dict) else {}
+                    park = res_dict.get("parking_audit") if isinstance(res_dict.get("parking_audit"), dict) else {}
+                    green = res_dict.get("green_audit") if isinstance(res_dict.get("green_audit"), dict) else {}
+                    out["latest_underground_space"] = {
+                        "study_id": str(row[0]),
+                        "title": str(row[1]),
+                        "status": str(row[2]),
+                        "reason_code": str(row[3]),
+                        "operator_rev": str(row[4]),
+                        "analysis_crs": row[5],
+                        "net_basement_area_m2": _opt_float(env.get("net_basement_area_m2"), 2),
+                        "stalls_per_floor": _opt_int(park.get("stalls_per_floor")),
+                        "required_levels": _opt_int(park.get("required_levels")),
+                        "soil_cover_depth_m": _opt_float(green.get("soil_cover_depth_m"), 2),
+                        "effective_green_ratio_pct": _opt_float(green.get("effective_green_ratio_pct"), 2),
+                        "target_min_green_ratio_pct": _opt_float(green.get("target_min_green_ratio_pct"), 2),
+                        "result_digest": str(row[7]),
+                        "created_at": str(row[8]),
+                    }
+            except Exception:
+                pass
+
+        # 14 & 15. L6-C spatial_field_simulations (`spatial_hydrology` & `wind_ventilation`, strictly read-only)
+        if "spatial_field_simulations" in tables:
+            try:
+                row = db.execute(
+                    """
+                    SELECT simulation_id, simulation_kind, status, reason_code, operator_rev,
+                           analysis_crs, result_json, result_digest, created_at
+                    FROM spatial_field_simulations
+                    WHERE project_id = ? AND simulation_kind = 'spatial_hydrology'
+                    ORDER BY CASE WHEN COALESCE(status, '') != 'insufficient_data' THEN 0 ELSE 1 END ASC,
+                             created_at DESC, simulation_id DESC
+                    LIMIT 1
+                    """,
+                    [project_id],
+                ).fetchone()
+                if row:
+                    parsed_res = _safe_json_loads(row[6], {})
+                    res_dict = parsed_res if isinstance(parsed_res, dict) else {}
+                    hs_list = res_dict.get("inundation_hotspots") if isinstance(res_dict.get("inundation_hotspots"), list) else []
+                    out["latest_spatial_hydrology"] = {
+                        "simulation_id": str(row[0]),
+                        "simulation_kind": str(row[1]),
+                        "status": str(row[2]),
+                        "reason_code": str(row[3]),
+                        "operator_rev": str(row[4]),
+                        "analysis_crs": row[5],
+                        "engine_backend": (
+                            str(res_dict["engine_backend"])
+                            if isinstance(res_dict.get("engine_backend"), str)
+                            else None
+                        ),
+                        "subcatchment_count": _opt_int(res_dict.get("subcatchment_count")),
+                        "annual_runoff_control_rate_pct": _opt_float(res_dict.get("annual_runoff_control_rate_pct"), 2),
+                        "target_control_rate_pct": _opt_float(res_dict.get("target_control_rate_pct"), 2),
+                        "lid_mitigated_peak_discharge_m3_s": _opt_float(res_dict.get("lid_mitigated_peak_discharge_m3_s"), 5),
+                        "required_detention_storage_m3": _opt_float(res_dict.get("required_detention_storage_m3"), 2),
+                        "inundation_hotspot_count": len(hs_list),
+                        "result_digest": str(row[7]),
+                        "created_at": str(row[8]),
+                    }
+            except Exception:
+                pass
+
+            try:
+                row = db.execute(
+                    """
+                    SELECT simulation_id, simulation_kind, status, reason_code, operator_rev,
+                           analysis_crs, result_json, result_digest, created_at
+                    FROM spatial_field_simulations
+                    WHERE project_id = ? AND simulation_kind = 'wind_ventilation'
+                    ORDER BY CASE WHEN COALESCE(status, '') != 'insufficient_data' THEN 0 ELSE 1 END ASC,
+                             created_at DESC, simulation_id DESC
+                    LIMIT 1
+                    """,
+                    [project_id],
+                ).fetchone()
+                if row:
+                    parsed_res = _safe_json_loads(row[6], {})
+                    res_dict = parsed_res if isinstance(parsed_res, dict) else {}
+                    corr_list = res_dict.get("corridors") if isinstance(res_dict.get("corridors"), list) else []
+                    out["latest_wind_ventilation"] = {
+                        "simulation_id": str(row[0]),
+                        "simulation_kind": str(row[1]),
+                        "status": str(row[2]),
+                        "reason_code": str(row[3]),
+                        "operator_rev": str(row[4]),
+                        "analysis_crs": row[5],
+                        "dominant_wind_dir_deg": _opt_float(res_dict.get("dominant_wind_dir_deg"), 2),
+                        "mean_fai": _opt_float(res_dict.get("mean_fai"), 4),
+                        "max_fai": _opt_float(res_dict.get("max_fai"), 4),
+                        "stagnation_cell_count": _opt_int(res_dict.get("stagnation_cell_count")),
+                        "ventilation_tier": (
+                            str(res_dict["ventilation_tier"])
+                            if isinstance(res_dict.get("ventilation_tier"), str)
+                            else None
+                        ),
+                        "corridor_count": len(corr_list),
+                        "result_digest": str(row[7]),
+                        "created_at": str(row[8]),
+                    }
+            except Exception:
+                pass
+
+        # 16. L6-C municipal_capacity_audits (prefer latest non-insufficient_data audit, strictly read-only)
+        if "municipal_capacity_audits" in tables:
+            try:
+                row = db.execute(
+                    """
+                    SELECT audit_id, status, reason_code, operator_rev, analysis_crs,
+                           result_json, result_digest, created_at
+                    FROM municipal_capacity_audits
+                    WHERE project_id = ?
+                    ORDER BY CASE WHEN COALESCE(status, '') != 'insufficient_data' THEN 0 ELSE 1 END ASC,
+                             created_at DESC, audit_id DESC
+                    LIMIT 1
+                    """,
+                    [project_id],
+                ).fetchone()
+                if row:
+                    parsed_res = _safe_json_loads(row[5], {})
+                    res_dict = parsed_res if isinstance(parsed_res, dict) else {}
+                    dem = res_dict.get("demands") if isinstance(res_dict.get("demands"), dict) else {}
+                    cbal = res_dict.get("capacity_balance") if isinstance(res_dict.get("capacity_balance"), dict) else {}
+                    nimby = res_dict.get("nimby_siting") if isinstance(res_dict.get("nimby_siting"), dict) else {}
+                    viols = res_dict.get("violations") if isinstance(res_dict.get("violations"), list) else []
+                    out["latest_municipal_capacity"] = {
+                        "audit_id": str(row[0]),
+                        "status": str(row[1]),
+                        "reason_code": str(row[2]),
+                        "operator_rev": str(row[3]),
+                        "analysis_crs": row[4],
+                        "water_demand_m3_day": _opt_float(dem.get("water_demand_m3_day"), 3),
+                        "sewage_discharge_m3_day": _opt_float(dem.get("sewage_discharge_m3_day"), 3),
+                        "electric_load_kw": _opt_float(dem.get("electric_load_kw"), 3),
+                        "district_heating_load_mw": _opt_float(dem.get("district_heating_load_mw"), 4),
+                        "capacity_balance_status": (
+                            str(cbal["status"]) if isinstance(cbal.get("status"), str) else None
+                        ),
+                        "nimby_status": (
+                            str(nimby["status"]) if isinstance(nimby.get("status"), str) else None
+                        ),
+                        "violation_count": len(viols),
+                        "result_digest": str(row[6]),
+                        "created_at": str(row[7]),
+                    }
+            except Exception:
+                pass
+
     return out
 
 
@@ -1037,12 +1254,79 @@ def _status_label(status: str) -> str:
     return "数据不足（未实测）"
 
 
+def _build_engineering_fields_markdown(summary: dict[str, Any]) -> str:
+    """Format grounded Chinese Markdown summary of L6-C engineering & spatial field audits."""
+    lines: list[str] = ["### 竖向工程、地下空间与市政物理场校核摘要"]
+    has_item = False
+
+    vg = summary.get("latest_terrain_grading")
+    if isinstance(vg, dict):
+        has_item = True
+        lines.append(
+            f"- **DEM 竖向标高与土方平衡**（{_status_label(vg.get('status', ''))}）："
+            f"平均坡度 {_fmt_metric(vg.get('mean_slope_pct'), '%')}，"
+            f"总挖方 {_fmt_metric(vg.get('total_cut_volume_m3'), ' m³')}，"
+            f"总填方 {_fmt_metric(vg.get('total_fill_volume_m3'), ' m³')}，"
+            f"净土方 {_fmt_metric(vg.get('net_earthwork_m3'), ' m³')}。"
+        )
+
+    ug = summary.get("latest_underground_space")
+    if isinstance(ug, dict):
+        has_item = True
+        lines.append(
+            f"- **地下空间与覆土绿地折算**（{_status_label(ug.get('status', ''))}）："
+            f"地下净面积 {_fmt_metric(ug.get('net_basement_area_m2'), ' m²')}，"
+            f"需开挖 {_fmt_metric(ug.get('required_levels'), ' 层')}，"
+            f"覆土 {_fmt_metric(ug.get('soil_cover_depth_m'), ' m')}，"
+            f"有效绿地率 {_fmt_metric(ug.get('effective_green_ratio_pct'), '%')} "
+            f"（下限 {_fmt_metric(ug.get('target_min_green_ratio_pct'), '%')}）。"
+        )
+
+    hy = summary.get("latest_spatial_hydrology")
+    if isinstance(hy, dict):
+        has_item = True
+        lines.append(
+            f"- **真空间场海绵径流与内涝模拟**（{_status_label(hy.get('status', ''))}）："
+            f"年径流控制率 {_fmt_metric(hy.get('annual_runoff_control_rate_pct'), '%')} "
+            f"（目标 {_fmt_metric(hy.get('target_control_rate_pct'), '%')}），"
+            f"需增调蓄 {_fmt_metric(hy.get('required_detention_storage_m3'), ' m³')}，"
+            f"积水热点 {_fmt_metric(hy.get('inundation_hotspot_count'), ' 处')}。"
+        )
+
+    wi = summary.get("latest_wind_ventilation")
+    if isinstance(wi, dict):
+        has_item = True
+        lines.append(
+            f"- **主导风迎风面积指数（FAI）与通风廊道**（{_status_label(wi.get('status', ''))}）："
+            f"平均 FAI {_fmt_metric(wi.get('mean_fai'))}，"
+            f"峰值 FAI {_fmt_metric(wi.get('max_fai'))}，"
+            f"滞风网格 {_fmt_metric(wi.get('stagnation_cell_count'), ' 个')}，"
+            f"主次廊道 {_fmt_metric(wi.get('corridor_count'), ' 条')}。"
+        )
+
+    mc = summary.get("latest_municipal_capacity")
+    if isinstance(mc, dict):
+        has_item = True
+        lines.append(
+            f"- **市政管网负荷与邻避选址校核**（{_status_label(mc.get('status', ''))}）："
+            f"给水 {_fmt_metric(mc.get('water_demand_m3_day'), ' m³/d')}，"
+            f"电力 {_fmt_metric(mc.get('electric_load_kw'), ' kW')}，"
+            f"采暖 {_fmt_metric(mc.get('district_heating_load_mw'), ' MW')}，"
+            f"违规项 {_fmt_metric(mc.get('violation_count'), ' 处')}。"
+        )
+
+    if not has_item:
+        lines.append("- 尚未运行 L6-C 竖向土方、地下空间、水文风场或市政容量校核。")
+    return "\n".join(lines)
+
+
 def _build_statutory_rows(
     statutory_receipts: dict[str, Any],
     raytrace_3d: dict[str, Any] | None,
     massing_study: dict[str, Any] | None,
     rural_plan: dict[str, Any] | None,
     metric_receipt: dict[str, Any],
+    engineering_fields_summary: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
 
@@ -1258,6 +1542,74 @@ def _build_statutory_rows(
             "value_display": str(rural_plan.get("village_category") or ""),
             "threshold_display": "宅基地限额 / 耕地占补平衡 / 风貌保护",
             "detail": f"村庄：{rural_plan.get('village_name') or ''}，原因码：{rural_plan.get('reason_code') or 'OK'}。",
+        })
+
+    # 8. Optional L6-C Engineering & Spatial Field Audit Rows (only appended when persisted)
+    ef = engineering_fields_summary if isinstance(engineering_fields_summary, dict) else {}
+    vg = ef.get("latest_terrain_grading")
+    if isinstance(vg, dict):
+        st = str(vg.get("status") or "insufficient_data")
+        rows.append({
+            "code": "L6C_TERRAIN_GRADING",
+            "name": "DEM 竖向标高与土方平衡",
+            "standard": "CJJ 37 / 竖向工程控规校核",
+            "status": st,
+            "status_label": _status_label(st),
+            "value_display": f"均值坡度 {_fmt_metric(vg.get('mean_slope_pct'), '%')} / 净土方 {_fmt_metric(vg.get('net_earthwork_m3'), ' m³')}",
+            "threshold_display": "挡墙 ≤ 6.0 m / 道路分级纵坡合规",
+            "detail": f"方案：{vg.get('title') or vg.get('plan_id')}，原因码：{vg.get('reason_code') or 'OK'}。",
+        })
+    ug = ef.get("latest_underground_space")
+    if isinstance(ug, dict):
+        st = str(ug.get("status") or "insufficient_data")
+        rows.append({
+            "code": "L6C_UNDERGROUND_GREEN",
+            "name": "地下车库层数与覆土绿地折算",
+            "standard": "车库建筑规范 & L6-A 锁定绿地率",
+            "status": st,
+            "status_label": _status_label(st),
+            "value_display": f"有效绿地率 {_fmt_metric(ug.get('effective_green_ratio_pct'), '%')} / 需求 {_fmt_metric(ug.get('required_levels'), ' 层')}",
+            "threshold_display": f"绿地率 ≥ {_fmt_metric(ug.get('target_min_green_ratio_pct'), '%')}",
+            "detail": f"研究：{ug.get('title') or ug.get('study_id')}，原因码：{ug.get('reason_code') or 'OK'}。",
+        })
+    hy = ef.get("latest_spatial_hydrology")
+    if isinstance(hy, dict):
+        st = str(hy.get("status") or "insufficient_data")
+        rows.append({
+            "code": "L6C_SPATIAL_HYDROLOGY",
+            "name": "真空间场内涝积水与海绵径流",
+            "standard": "GB/T 51345 海绵城市建设评价标准",
+            "status": st,
+            "status_label": _status_label(st),
+            "value_display": f"年径流控制率 {_fmt_metric(hy.get('annual_runoff_control_rate_pct'), '%')}",
+            "threshold_display": f"≥ {_fmt_metric(hy.get('target_control_rate_pct'), '%')}",
+            "detail": f"求解引擎：{hy.get('engine_backend') or 'N/A'}，积水热点 {_fmt_metric(hy.get('inundation_hotspot_count'), ' 处')}。",
+        })
+    wi = ef.get("latest_wind_ventilation")
+    if isinstance(wi, dict):
+        st = str(wi.get("status") or "insufficient_data")
+        rows.append({
+            "code": "L6C_WIND_VENTILATION_FAI",
+            "name": "主导风迎风面积指数（FAI）与通风廊道",
+            "standard": "QX/T 437-2018 城市通风廊道气候可行性论证",
+            "status": st,
+            "status_label": _status_label(st),
+            "value_display": f"平均 FAI {_fmt_metric(wi.get('mean_fai'))} / 峰值 {_fmt_metric(wi.get('max_fai'))}",
+            "threshold_display": "畅通 ≤ 0.35 / 阻挡 > 0.50",
+            "detail": f"滞风网格 {_fmt_metric(wi.get('stagnation_cell_count'), ' 个')}，廊道 {_fmt_metric(wi.get('corridor_count'), ' 条')}。",
+        })
+    mc = ef.get("latest_municipal_capacity")
+    if isinstance(mc, dict):
+        st = str(mc.get("status") or "insufficient_data")
+        rows.append({
+            "code": "L6C_MUNICIPAL_CAPACITY",
+            "name": "市政管网容量与邻避设施选址",
+            "standard": "GB 50282 / GB 50014 / GB/T 50293 / CJJ/T 34",
+            "status": st,
+            "status_label": _status_label(st),
+            "value_display": f"电力 {_fmt_metric(mc.get('electric_load_kw'), ' kW')} / 给水 {_fmt_metric(mc.get('water_demand_m3_day'), ' m³/d')}",
+            "threshold_display": "管网余量充足 / 邻避与消防覆盖达标",
+            "detail": f"违规项 {_fmt_metric(mc.get('violation_count'), ' 处')}，原因码：{mc.get('reason_code') or 'OK'}。",
         })
 
     return rows
@@ -1779,8 +2131,24 @@ def assemble_delivery_dossier(
     if tree_nodes:
         metric_receipt["proposal_tree_node_count"] = len(tree_nodes)
 
+    engineering_fields_summary: dict[str, Any] = {
+        "latest_terrain_grading": prop_snap.get("latest_terrain_grading"),
+        "latest_underground_space": prop_snap.get("latest_underground_space"),
+        "latest_spatial_hydrology": prop_snap.get("latest_spatial_hydrology"),
+        "latest_wind_ventilation": prop_snap.get("latest_wind_ventilation"),
+        "latest_municipal_capacity": prop_snap.get("latest_municipal_capacity"),
+    }
+    engineering_fields_summary["markdown_summary"] = _build_engineering_fields_markdown(engineering_fields_summary)
+
     # Structured summaries
-    statutory_rows = _build_statutory_rows(statutory_receipts, raytrace_3d, massing_study, rural_plan, metric_receipt)
+    statutory_rows = _build_statutory_rows(
+        statutory_receipts,
+        raytrace_3d,
+        massing_study,
+        rural_plan,
+        metric_receipt,
+        engineering_fields_summary=engineering_fields_summary,
+    )
     global_reg_rec = statutory_receipts.get("global_regulations")
     statutory_summary: dict[str, Any] = {
         "locked_planning_conditions": prop_snap.get("locked_planning_conditions"),
@@ -1930,7 +2298,21 @@ def assemble_delivery_dossier(
         "latest_rural_consolidation": prop_snap.get("latest_rural_consolidation"),
     }
 
-    has_any_data = any(readiness.values()) or any(v is not None for v in district_economics_summary.values())
+    has_engineering_data = any(
+        engineering_fields_summary[k] is not None
+        for k in (
+            "latest_terrain_grading",
+            "latest_underground_space",
+            "latest_spatial_hydrology",
+            "latest_wind_ventilation",
+            "latest_municipal_capacity",
+        )
+    )
+    has_any_data = (
+        any(readiness.values())
+        or any(v is not None for v in district_economics_summary.values())
+        or has_engineering_data
+    )
     return {
         "status": "ok" if has_any_data else "insufficient_data",
         "reason_code": "OK" if has_any_data else "INSUFFICIENT_DATA",
@@ -1951,6 +2333,7 @@ def assemble_delivery_dossier(
         "statutory_rows": statutory_rows,
         "statutory_summary": statutory_summary,
         "district_economics_summary": district_economics_summary,
+        "engineering_fields_summary": engineering_fields_summary,
         "variant_comparison": variant_comparison,
         "negotiation_summary": neg_summary,
         "phasing_summary": phasing_summary,
