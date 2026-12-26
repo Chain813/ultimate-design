@@ -33,15 +33,15 @@ from uuid import uuid4
 import duckdb
 import networkx as nx
 import numpy as np
-from shapely import STRtree, make_valid
-from shapely.ops import unary_union
+from shapely import GEOSException, STRtree, force_2d, make_valid, minimum_bounding_radius
+from shapely.geometry import LineString, Point, shape
+from shapely.ops import snap as shapely_snap, unary_union
 
 from desktop.backend.harness_planning import (
     LEGAL_DISCLAIMER,
     _now_iso,
     _num,
     build_analysis_plane,
-    extract_geometries,
     safe_geojson_output,
 )
 from desktop.backend.harness_planning.conditions_ledger import _safe_rollback, _table_exists_ro
@@ -135,6 +135,104 @@ def _iter_linestrings(geom: Any) -> list[Any]:
     return []
 
 
+def _check_finite_coords(coords: Any) -> None:
+    """Recursively verify GeoJSON coordinates contain only finite numeric values (no bool/NaN/Inf)."""
+    if not isinstance(coords, (list, tuple)) or not coords:
+        raise ValueError("INVALID_GEOMETRY")
+    first = coords[0]
+    if isinstance(first, (list, tuple)):
+        for sub in coords:
+            _check_finite_coords(sub)
+    else:
+        if len(coords) < 2 or not all(_num(v) for v in coords[:2]):
+            raise ValueError("NON_FINITE_COORDINATES")
+
+
+def _parse_single_local_geom(
+    raw: Any,
+    *,
+    allowed_kinds: tuple[str, ...],
+    repair_polygons: bool,
+) -> list[Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("INVALID_GEOMETRY")
+    geom_dict = raw.get("geometry") if raw.get("type") == "Feature" else raw
+    if not isinstance(geom_dict, dict):
+        raise ValueError("INVALID_GEOMETRY")
+    gtype = geom_dict.get("type")
+    if gtype not in allowed_kinds:
+        raise ValueError("INVALID_GEOMETRY_TYPE")
+    _check_finite_coords(geom_dict.get("coordinates"))
+    if gtype in ("Polygon", "MultiPolygon"):
+        coords = geom_dict.get("coordinates")
+        parts = [coords] if gtype == "Polygon" else coords
+        for part in parts:
+            if not isinstance(part, (list, tuple)) or not part:
+                raise ValueError("INVALID_GEOMETRY")
+            for ring in part:
+                if not isinstance(ring, (list, tuple)) or len(ring) < 4 or tuple(ring[0][:2]) != tuple(ring[-1][:2]):
+                    raise ValueError("INVALID_POLYGON_RING")
+    try:
+        geom = force_2d(shape(geom_dict))
+    except (TypeError, ValueError, KeyError, GEOSException) as exc:
+        raise ValueError("INVALID_GEOMETRY") from exc
+
+    if geom.is_empty:
+        if repair_polygons:
+            raise ValueError("INVALID_GEOMETRY")
+        return []
+    if not all(math.isfinite(v) for v in geom.bounds):
+        raise ValueError("NON_FINITE_COORDINATES")
+
+    if repair_polygons:
+        repaired = _extract_polygonal(geom)
+        if repaired is None:
+            raise ValueError("INVALID_GEOMETRY")
+        return [repaired]
+
+    return _iter_linestrings(geom)
+
+
+def _parse_local_geometries(
+    raw: Any,
+    *,
+    allowed_kinds: tuple[str, ...],
+    repair_polygons: bool,
+) -> list[Any]:
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        out: list[Any] = []
+        for item in raw:
+            out.extend(
+                _parse_local_geometries(
+                    item,
+                    allowed_kinds=allowed_kinds,
+                    repair_polygons=repair_polygons,
+                )
+            )
+        return out
+    if isinstance(raw, dict) and raw.get("type") == "FeatureCollection":
+        feats = raw.get("features")
+        if not isinstance(feats, (list, tuple)):
+            raise ValueError("INVALID_FEATURE_COLLECTION")
+        out_fc: list[Any] = []
+        for feat in feats:
+            out_fc.extend(
+                _parse_local_geometries(
+                    feat,
+                    allowed_kinds=allowed_kinds,
+                    repair_polygons=repair_polygons,
+                )
+            )
+        return out_fc
+    return _parse_single_local_geom(
+        raw,
+        allowed_kinds=allowed_kinds,
+        repair_polygons=repair_polygons,
+    )
+
+
 def _validate_epoch_year(raw: Any) -> int:
     if isinstance(raw, bool) or not isinstance(raw, int):
         raise ValueError(f"INVALID_EPOCH_YEAR: epoch_year 必须为整数，收到 {raw!r}。")
@@ -184,13 +282,13 @@ def _parse_epoch_buildings(raw: Any, *, epoch_year: int) -> list[dict[str, Any]]
         if rec.get("type") == "Feature":
             if rec.get("geometry") is None:
                 continue
-            geoms = extract_geometries(rec, allowed_kinds=_POLY_KINDS)
+            geoms = _parse_local_geometries(rec, allowed_kinds=_POLY_KINDS, repair_polygons=True)
         elif "geometry" in rec:
             if rec["geometry"] is None:
                 continue
-            geoms = extract_geometries(rec["geometry"], allowed_kinds=_POLY_KINDS)
+            geoms = _parse_local_geometries(rec["geometry"], allowed_kinds=_POLY_KINDS, repair_polygons=True)
         elif rec.get("type") in _POLY_KINDS:
-            geoms = extract_geometries(rec, allowed_kinds=_POLY_KINDS)
+            geoms = _parse_local_geometries(rec, allowed_kinds=_POLY_KINDS, repair_polygons=True)
         else:
             raise ValueError(f"INVALID_BUILDING_GEOMETRY: epoch {epoch_year} buildings[{idx}]")
         if not geoms:
@@ -230,47 +328,187 @@ def _parse_epoch_roads(raw: Any, *, epoch_year: int) -> tuple[list[Any], bool]:
         if rec.get("type") == "Feature":
             if rec.get("geometry") is None:
                 continue
-            geoms = extract_geometries(rec, allowed_kinds=_LINE_KINDS)
+            geoms = _parse_local_geometries(rec, allowed_kinds=_LINE_KINDS, repair_polygons=False)
         elif "geometry" in rec:
             if rec["geometry"] is None:
                 continue
-            geoms = extract_geometries(rec["geometry"], allowed_kinds=_LINE_KINDS)
+            geoms = _parse_local_geometries(rec["geometry"], allowed_kinds=_LINE_KINDS, repair_polygons=False)
         elif rec.get("type") in _LINE_KINDS:
-            geoms = extract_geometries(rec, allowed_kinds=_LINE_KINDS)
+            geoms = _parse_local_geometries(rec, allowed_kinds=_LINE_KINDS, repair_polygons=False)
         else:
             raise ValueError(f"INVALID_ROAD_GEOMETRY: epoch {epoch_year} roads[{idx}]")
-        for g in geoms:
-            lines.extend(_iter_linestrings(g))
+        lines.extend(geoms)
     return lines, bool(lines)
 
 
-def _count_road_intersections(lines_proj: list[Any], *, snap_tol_m: float = ROAD_SNAP_TOLERANCE_M) -> int:
-    """Count degree >= 3 topological road intersections after exact geometric noding."""
-    if not lines_proj:
+def _cluster_points_union_find(points: list[Point], tol: float) -> tuple[list[int], dict[int, Point]]:
+    """Cluster 2D Points within Euclidean distance `tol` via STRtree + Union-Find."""
+    n = len(points)
+    if n == 0:
+        return [], {}
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    tree = STRtree(points)
+    for i, pt in enumerate(points):
+        for j_raw in tree.query(pt, predicate="dwithin", distance=tol):
+            j = int(j_raw)
+            if j > i and float(pt.distance(points[j])) <= tol + 1e-9:
+                _union(i, j)
+
+    roots = [_find(i) for i in range(n)]
+    grouped: dict[int, list[Point]] = {}
+    for idx, r in enumerate(roots):
+        grouped.setdefault(r, []).append(points[idx])
+
+    centroids: dict[int, Point] = {}
+    for r, pts in grouped.items():
+        cx = sum(float(p.x) for p in pts) / float(len(pts))
+        cy = sum(float(p.y) for p in pts) / float(len(pts))
+        centroids[r] = Point(cx, cy)
+    return roots, centroids
+
+
+def _replace_line_endpoint(line: LineString, end_pos: int, new_xy: tuple[float, float]) -> LineString:
+    coords = list(line.coords)
+    if len(coords) < 2:
+        return line
+    if end_pos == 0:
+        coords[0] = new_xy
+    else:
+        coords[-1] = new_xy
+    return LineString(coords)
+
+
+def _count_road_intersections(
+    lines_proj: list[Any],
+    *,
+    snap_tol_m: float = ROAD_SNAP_TOLERANCE_M,
+    parcel_proj: Any | None = None,
+) -> int:
+    """Count degree >= 3 topological road intersections with tolerance-aware snapping & STRtree clustering."""
+    work_lines: list[LineString] = [seg for g in lines_proj for seg in _iter_linestrings(g)]
+    if not work_lines:
         return 0
-    noded = unary_union(lines_proj)
+    tol = max(1e-3, float(snap_tol_m))
+
+    # 1. Snap nearby line endpoints within `tol` onto their cluster centroid
+    raw_end_pts: list[Point] = []
+    raw_end_refs: list[tuple[int, int]] = []
+    for li, line in enumerate(work_lines):
+        coords = list(line.coords)
+        raw_end_pts.append(Point(coords[0][0], coords[0][1]))
+        raw_end_refs.append((li, 0))
+        raw_end_pts.append(Point(coords[-1][0], coords[-1][1]))
+        raw_end_refs.append((li, 1))
+
+    end_roots, end_centroids = _cluster_points_union_find(raw_end_pts, tol)
+    cluster_members: dict[int, list[tuple[int, int]]] = {}
+    for ref, root in zip(raw_end_refs, end_roots, strict=True):
+        cluster_members.setdefault(root, []).append(ref)
+
+    for root, members in cluster_members.items():
+        if len(members) <= 1:
+            continue
+        c_pt = end_centroids[root]
+        c_xy = (float(c_pt.x), float(c_pt.y))
+        for li, end_pos in members:
+            candidate = _replace_line_endpoint(work_lines[li], end_pos, c_xy)
+            if float(candidate.length) > 1e-6:
+                work_lines[li] = candidate
+
+    # 2. Snap dangling endpoints (degree-1 loose ends) within `tol` onto nearby line interiors
+    line_tree = STRtree(work_lines)
+    interior_snap_targets: dict[int, list[Point]] = {}
+    for root, members in cluster_members.items():
+        if len(members) != 1:
+            continue
+        li, end_pos = members[0]
+        coords = list(work_lines[li].coords)
+        pt = Point(coords[0][0], coords[0][1]) if end_pos == 0 else Point(coords[-1][0], coords[-1][1])
+        best_dist = tol + 1.0
+        best_target: tuple[int, Point] | None = None
+        for lj_raw in line_tree.query(pt, predicate="dwithin", distance=tol):
+            lj = int(lj_raw)
+            if lj == li:
+                continue
+            other = work_lines[lj]
+            proj_pt = other.interpolate(other.project(pt))
+            dist = float(pt.distance(proj_pt))
+            if dist <= tol + 1e-9 and dist < best_dist:
+                best_dist = dist
+                best_target = (lj, proj_pt)
+        if best_target is not None:
+            lj, proj_pt = best_target
+            candidate = _replace_line_endpoint(work_lines[li], end_pos, (float(proj_pt.x), float(proj_pt.y)))
+            if float(candidate.length) > 1e-6:
+                work_lines[li] = candidate
+                interior_snap_targets.setdefault(lj, []).append(proj_pt)
+
+    for lj, snap_pts in interior_snap_targets.items():
+        updated = work_lines[lj]
+        for sp in snap_pts:
+            updated = shapely_snap(updated, sp, 1e-4)
+        work_lines[lj] = updated
+
+    # 3. Exact geometric noding via unary_union
+    noded = unary_union(work_lines)
     segments = _iter_linestrings(noded)
     if not segments:
         return 0
-    tol = max(1e-3, float(snap_tol_m))
-    graph: nx.MultiGraph = nx.MultiGraph()
-    seen_edges: set[tuple[tuple[int, int], tuple[int, int], tuple[int, int]]] = set()
+
+    # 4. Cluster noded segment endpoints via STRtree + Union-Find (no grid-cell seam distortion)
+    seg_end_pts: list[Point] = []
     for seg in segments:
         coords = list(seg.coords)
-        if len(coords) < 2:
-            continue
-        p0 = coords[0]
-        p1 = coords[-1]
-        u = (int(round(float(p0[0]) / tol)), int(round(float(p0[1]) / tol)))
-        v = (int(round(float(p1[0]) / tol)), int(round(float(p1[1]) / tol)))
-        if u == v:
-            continue
+        seg_end_pts.append(Point(coords[0][0], coords[0][1]))
+        seg_end_pts.append(Point(coords[-1][0], coords[-1][1]))
+
+    seg_roots, node_points = _cluster_points_union_find(seg_end_pts, tol)
+
+    # 5. Build MultiGraph preserving real closed loops / roundabouts (`length > 2 * tol`) as self-loops
+    graph: nx.MultiGraph = nx.MultiGraph()
+    edge_midpoints: dict[tuple[int, int], list[Point]] = {}
+
+    for idx, seg in enumerate(segments):
+        u = seg_roots[2 * idx]
+        v = seg_roots[2 * idx + 1]
+        seg_len = float(seg.length)
         mid = seg.interpolate(0.5, normalized=True)
-        mid_key = (int(round(float(mid.x) / tol)), int(round(float(mid.y) / tol)))
-        edge_sig = (u, v, mid_key) if u <= v else (v, u, mid_key)
-        if edge_sig not in seen_edges:
-            seen_edges.add(edge_sig)
-            graph.add_edge(u, v)
+
+        if u == v:
+            if seg_len <= 2.0 * tol:
+                continue
+            key = (u, u)
+        else:
+            key = (u, v) if u < v else (v, u)
+
+        existing_mids = edge_midpoints.setdefault(key, [])
+        if any(float(mid.distance(em)) <= tol for em in existing_mids):
+            continue
+        existing_mids.append(mid)
+        graph.add_edge(key[0], key[1])
+
+    if parcel_proj is not None:
+        clip_region = parcel_proj.buffer(tol)
+        return sum(
+            1
+            for node, deg in graph.degree()
+            if deg >= 3 and clip_region.covers(node_points[node])
+        )
     return sum(1 for _, deg in graph.degree() if deg >= 3)
 
 
@@ -289,14 +527,14 @@ def _compute_shape_metrics(geoms_proj: list[Any]) -> tuple[float | None, float |
         mean_elong = round(sum(elong_vals) / len(elong_vals), 4) if elong_vals else None
         return mean_comp, mean_elong, True
     except Exception:
-        # Deterministic pure-Shapely fallback (Polsby-Popper compactness & MRR aspect ratio)
+        # Deterministic pure-Shapely fallback matching momepy.circular_compactness via minimum_bounding_radius
         comp_list: list[float] = []
         elong_list: list[float] = []
         for g in geoms_proj:
             area = float(g.area)
-            perim = float(g.length)
-            if area > 0.0 and perim > 0.0:
-                comp_list.append(min(1.0, (4.0 * math.pi * area) / (perim * perim)))
+            radius = float(minimum_bounding_radius(g))
+            if area > 0.0 and math.isfinite(radius) and radius > 0.0:
+                comp_list.append(min(1.0, area / (math.pi * radius * radius)))
             mrr = g.minimum_rotated_rectangle
             if mrr.geom_type == "Polygon":
                 ring = list(mrr.exterior.coords)
@@ -578,19 +816,15 @@ def solve_morphology_evolution(
 
     parcel_raw_geom: Any | None = None
     if parcel_boundary is not None:
-        p_geoms = extract_geometries(parcel_boundary, allowed_kinds=_POLY_KINDS)
+        p_geoms = _parse_local_geometries(parcel_boundary, allowed_kinds=_POLY_KINDS, repair_polygons=True)
         if not p_geoms:
             raise ValueError("INVALID_PARCEL_BOUNDARY")
         parcel_raw_geom = _extract_polygonal(unary_union(p_geoms) if len(p_geoms) > 1 else p_geoms[0])
+        if parcel_raw_geom is None:
+            raise ValueError("INVALID_PARCEL_BOUNDARY")
 
-    all_raw_geoms: list[Any] = []
-    if parcel_raw_geom is not None:
-        all_raw_geoms.append(parcel_raw_geom)
-    for ep in parsed_epochs:
-        all_raw_geoms.extend(b["geom"] for b in ep["buildings"])
-        all_raw_geoms.extend(ep["roads"])
-
-    if not all_raw_geoms:
+    # C3 Honesty (I1): gate MISSING_EPOCH_GEOMETRIES strictly on epoch geometries BEFORE adding parcel_boundary
+    if not any(ep["buildings"] or ep["roads"] for ep in parsed_epochs):
         return {
             "operator_rev": MORPHOLOGY_EVOLUTION_REV,
             "analysis_crs": None,
@@ -614,13 +848,22 @@ def solve_morphology_evolution(
             "disclaimer": LEGAL_DISCLAIMER,
         }
 
+    all_raw_geoms: list[Any] = []
+    if parcel_raw_geom is not None:
+        all_raw_geoms.append(parcel_raw_geom)
+    for ep in parsed_epochs:
+        all_raw_geoms.extend(b["geom"] for b in ep["buildings"])
+        all_raw_geoms.extend(ep["roads"])
+
     # Project all epochs + optional parcel boundary onto ONE shared metric plane
     plane = build_analysis_plane(all_raw_geoms, crs=crs, analysis_crs=norm_crs)
     analysis_crs_str = plane.dst.to_string()
 
-    parcel_proj: Any | None = (
-        _extract_polygonal(plane.project(parcel_raw_geom)) if parcel_raw_geom is not None else None
-    )
+    parcel_proj: Any | None = None
+    if parcel_raw_geom is not None:
+        raw_p_proj = plane.project(parcel_raw_geom)
+        if not raw_p_proj.is_empty and all(math.isfinite(v) for v in raw_p_proj.bounds):
+            parcel_proj = _extract_polygonal(raw_p_proj)
     parcel_area_m2 = float(parcel_proj.area) if parcel_proj is not None and float(parcel_proj.area) > 0.0 else None
 
     all_proj_for_envelope: list[Any] = []
@@ -630,7 +873,10 @@ def solve_morphology_evolution(
     for ep in parsed_epochs:
         b_proj_list: list[dict[str, Any]] = []
         for b in ep["buildings"]:
-            gp = _extract_polygonal(plane.project(b["geom"]))
+            raw_gp = plane.project(b["geom"])
+            if raw_gp.is_empty or not all(math.isfinite(v) for v in raw_gp.bounds):
+                continue
+            gp = _extract_polygonal(raw_gp)
             if gp is None or float(gp.area) <= 0.0:
                 continue
             b_proj_list.append({
@@ -643,7 +889,10 @@ def solve_morphology_evolution(
 
         r_proj_list: list[Any] = []
         for r in ep["roads"]:
-            rp = _ensure_valid(plane.project(r))
+            raw_rp = plane.project(r)
+            if raw_rp.is_empty or not all(math.isfinite(v) for v in raw_rp.bounds):
+                continue
+            rp = _ensure_valid(raw_rp)
             segs = _iter_linestrings(rp)
             r_proj_list.extend(segs)
             all_proj_for_envelope.extend(segs)
@@ -685,7 +934,10 @@ def solve_morphology_evolution(
         height_cov_pct = round((len(heights) / float(len(bldgs))) * 100.0, 2) if bldgs else None
 
         if ep["has_roads"] and ep["roads_proj"]:
-            inter_cnt: int | None = _count_road_intersections(ep["roads_proj"])
+            inter_cnt: int | None = _count_road_intersections(
+                ep["roads_proj"],
+                parcel_proj=parcel_proj,
+            )
             inter_density: float | None = (
                 round(inter_cnt / ref_area_km2, 2) if (ref_area_km2 is not None and ref_area_km2 > 0.0) else None
             )
@@ -806,9 +1058,16 @@ def _decode_json_value(raw: Any, *, allow_none: bool = False) -> Any:
     if not isinstance(raw, str):
         raise StoreError("CORRUPT_EPOCH_SNAPSHOT", status_code=500)
     try:
-        return json.loads(raw)
+        parsed = json.loads(raw)
     except (TypeError, ValueError, json.JSONDecodeError) as exc:
         raise StoreError("CORRUPT_EPOCH_SNAPSHOT", status_code=500) from exc
+    if parsed is None:
+        if allow_none:
+            return None
+        raise StoreError("CORRUPT_EPOCH_SNAPSHOT", status_code=500)
+    if not isinstance(parsed, (list, dict)):
+        raise StoreError("CORRUPT_EPOCH_SNAPSHOT", status_code=500)
+    return parsed
 
 
 def _decode_json_dict(raw: Any) -> dict[str, Any]:
@@ -830,7 +1089,7 @@ def _parse_store_limit(limit: Any) -> int:
         iv = int(fv)
     elif isinstance(limit, str):
         s = limit.strip()
-        if not s or not s.isdigit():
+        if not s or not (s.isascii() and s.isdigit()):
             raise StoreError("INVALID_LIMIT", status_code=400)
         iv = int(s)
     else:
@@ -842,11 +1101,25 @@ def _parse_store_limit(limit: Any) -> int:
 
 def _count_collection_items(payload: Any) -> int | None:
     if isinstance(payload, list):
-        return len(payload)
-    if isinstance(payload, dict) and payload.get("type") == "FeatureCollection":
-        feats = payload.get("features")
-        if isinstance(feats, list):
-            return len(feats)
+        return sum(
+            1
+            for item in payload
+            if not (isinstance(item, dict) and "geometry" in item and item["geometry"] is None)
+        )
+    if isinstance(payload, dict):
+        if payload.get("type") == "FeatureCollection":
+            feats = payload.get("features")
+            if isinstance(feats, list):
+                return sum(
+                    1
+                    for feat in feats
+                    if not (isinstance(feat, dict) and feat.get("geometry") is None)
+                )
+            return None
+        if payload.get("type") == "Feature":
+            return 0 if payload.get("geometry") is None else 1
+        if payload.get("type") in _POLY_KINDS:
+            return 1
     return None
 
 
@@ -888,6 +1161,16 @@ class MorphologyEpochStore:
             raise StoreError("INVALID_EPOCH_LABEL")
         if metrics is not None and not isinstance(metrics, dict):
             raise StoreError("INVALID_METRICS_PAYLOAD")
+
+        try:
+            parsed_buildings = _parse_epoch_buildings(buildings, epoch_year=clean_year)
+        except ValueError as exc:
+            raise StoreError("INVALID_BUILDINGS_PAYLOAD", status_code=422) from exc
+        if roads is not None:
+            try:
+                _parse_epoch_roads(roads, epoch_year=clean_year)
+            except ValueError as exc:
+                raise StoreError("INVALID_ROADS_PAYLOAD", status_code=422) from exc
 
         clean_id = (
             _check_ref(epoch_id, "INVALID_EPOCH_ID")
@@ -940,7 +1223,7 @@ class MorphologyEpochStore:
             "project_id": self.project_id,
             "epoch_year": clean_year,
             "label": clean_label,
-            "building_count": _count_collection_items(buildings),
+            "building_count": len(parsed_buildings),
             "created_at": now,
         }
 

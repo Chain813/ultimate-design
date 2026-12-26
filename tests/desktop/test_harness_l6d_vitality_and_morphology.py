@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import math
 from pathlib import Path
+import sys
 from typing import Any
 
 import duckdb
@@ -722,3 +723,308 @@ def test_morphology_epoch_store_crud_409_corrupt_limit_and_ro_immutability(tmp_p
     s_other = other_store.save_epoch(epoch_id="ep_1995", epoch_year=1995, buildings=b_1995)
     assert s_other["project_id"] == "proj_other"
     assert len(other_store.list_epochs()) == 1
+
+
+# ===========================================================================
+# Stage 1 + Stage 2 Review Regression Tests (B1-B3, I1-I5, M1-M2)
+# ===========================================================================
+def test_b1_zero_pii_bypass_matrix_raw_values_and_store_nondict(tmp_path: Path) -> None:
+    # Punctuation, token-pair, compact, Chinese, schema subtree, set/frozenset, raw MAC & email
+    bypass_payloads: list[Any] = [
+        [{"zone_id": "z1", "period": "midday", "count": 10, "user:id": "u1"}],
+        [{"zone_id": "z1", "period": "midday", "count": 10, "phone#1": "13800000000"}],
+        [{"zone_id": "z1", "period": "midday", "count": 10, "mac@addr": "001122"}],
+        [{"zone_id": "z1", "period": "midday", "count": 10, "user_hash": "abc"}],
+        [{"zone_id": "z1", "period": "midday", "count": 10, "device_uuid": "d-1"}],
+        [{"zone_id": "z1", "period": "midday", "count": 10, "deviceUuid": "d-2"}],
+        [{"zone_id": "z1", "period": "midday", "count": 10, "phoneHash": "h1"}],
+        [{"zone_id": "z1", "period": "midday", "count": 10, "id_no": "123456"}],
+        [{"zone_id": "z1", "period": "midday", "count": 10, "idfa": "apple-idfa"}],
+        [{"zone_id": "z1", "period": "midday", "count": 10, "oaid": "msa-oaid"}],
+        [{"zone_id": "z1", "period": "midday", "count": 10, "手机号": "13800000000"}],
+        [{"zone_id": "z1", "period": "midday", "count": 10, "身份证号": "220101199001011234"}],
+        [{"zone_id": "z1", "period": "midday", "count": 10, "设备ID": "dev01"}],
+        [{"zone_id": "z1", "period": "midday", "count": 10, "真实姓名": "张三"}],
+        [{"zone_id": "z1", "period": "midday", "count": 10, "邮箱": "test"}],
+        # Schema / header / mapping subtrees (nested descriptor dicts & delimited strings)
+        {"schema_info": [{"name": "phone_hash", "type": "string"}]},
+        {"csv_header": "zone_id,phone,count"},
+        {"field_mapping": {"col_a": "zone_id", "col_b": "device_fingerprint"}},
+        {"raw_headers": "zone_id;id_card_no\tcount"},
+        # set / frozenset traversal
+        {"tags": {"ok_tag", "aa:bb:cc:dd:ee:ff"}},
+        {"fields": frozenset({"zone_id", "imsi_code"})},
+        # Unambiguous raw PII string values anywhere (6-octet MAC and email)
+        [{"zone_id": "z1", "period": "midday", "count": 10, "note": "AA:BB:CC:DD:EE:FF"}],
+        [{"zone_id": "z1", "period": "midday", "count": 10, "note": "aa-bb-cc-dd-ee-ff"}],
+        [{"zone_id": "z1", "period": "midday", "count": 10, "note": "planner@example.edu.cn"}],
+    ]
+    for bad in bypass_payloads:
+        with pytest.raises(ValueError, match="PII_COLUMN_FORBIDDEN"):
+            assert_no_pii_payload(bad)
+
+    # Non-false-positive legitimate spatial/aggregate identifiers
+    safe_payload = [
+        {
+            "zone_id": "z1",
+            "grid_id": "g1",
+            "parcel_id": "p1",
+            "plot_id": "pl1",
+            "road_id": "rd1",
+            "segment_id": "seg1",
+            "record_id": "rec1",
+            "profile_id": "prof1",
+            "project_id": "proj1",
+            "building_id": "b1",
+            "id": "row1",
+            "hotel_count": 3,
+            "macro_zone": "north",
+            "macadam_area": 120.0,
+            "fluid_id": "f1",
+            "period": "midday",
+            "count": 500,
+        },
+        {
+            "zone_id": "z1",
+            "period": "night",
+            "count": 400,
+        },
+    ]
+    assert_no_pii_payload(safe_payload)
+    assert solve_vitality_tidal_diagnostics(safe_payload)["status"] == "ok"
+
+    # Store save_profile MUST raise PII_COLUMN_FORBIDDEN even for non-dict payloads (before dict check)
+    store = VitalityTidalStore(tmp_path, "proj_pii")
+    with pytest.raises(ValueError, match="PII_COLUMN_FORBIDDEN"):
+        store.save_profile(
+            request_payload=[{"phone": "13800000000"}],  # type: ignore[arg-type]
+            result={"status": "ok"},
+        )
+    with pytest.raises(ValueError, match="PII_COLUMN_FORBIDDEN"):
+        store.save_profile(
+            request_payload={"records": []},
+            result=[{"device_id": "d1"}],  # type: ignore[arg-type]
+        )
+
+
+def test_b2_and_i4_vitality_c3_honesty_disjoint_zones_and_symmetric_night() -> None:
+    # B2a: Daytime-only 2 periods MUST NOT be classified as balanced_all_day!
+    res_day_only = solve_vitality_tidal_diagnostics([
+        {"zone_id": "z1", "period": "morning_peak", "count": 450},
+        {"zone_id": "z1", "period": "midday", "count": 460},
+    ])
+    assert res_day_only["status"] == "ok"
+    assert res_day_only["zones"][0]["night_vitality_retention_pct"] is None
+    assert res_day_only["zones"][0]["typology"] == "transitional_mixed"
+    assert res_day_only["district_typology"] == "transitional_mixed"
+    assert "MISSING_DAY_OR_NIGHT_PERIOD" in res_day_only["warnings"]
+
+    # B2b: Disjoint single-period zones -> NO zone has >= 2 periods -> insufficient_data
+    res_disjoint = solve_vitality_tidal_diagnostics([
+        {"zone_id": "z_day_only", "period": "midday", "count": 1000},
+        {"zone_id": "z_night_only", "period": "night", "count": 120},
+    ])
+    assert res_disjoint["status"] == "insufficient_data"
+    assert res_disjoint["reason_code"] == "INSUFFICIENT_TIME_PERIODS"
+    assert "at_least_two_time_periods" in res_disjoint["missing_inputs"]
+
+    # B2c: District metrics computed exclusively over eligible zones (len(pm) >= 2)
+    res_mixed_elig = solve_vitality_tidal_diagnostics([
+        {"zone_id": "z_full", "period": "midday", "count": 1000},
+        {"zone_id": "z_full", "period": "night", "count": 500},
+        {"zone_id": "z_partial", "period": "midday", "count": 9000},
+    ])
+    assert res_mixed_elig["status"] == "ok"
+    assert res_mixed_elig["district_metrics"]["night_vitality_retention_pct"] == pytest.approx(50.0, abs=0.01)
+    assert "PARTIAL_ZONE_PERIOD_COVERAGE" in res_mixed_elig["warnings"]
+
+    # I4: Symmetric night average across both `night` and `weekend_night`
+    res_sym = solve_vitality_tidal_diagnostics([
+        {"zone_id": "z1", "period": "midday", "count": 1000},
+        {"zone_id": "z1", "period": "night", "count": 200},
+        {"zone_id": "z1", "period": "weekend_night", "count": 600},
+    ])
+    # night_avg = (200 + 600) / 2 = 400 -> 400 / 1000 = 40.0%
+    assert res_sym["zones"][0]["night_vitality_retention_pct"] == pytest.approx(40.0, abs=0.01)
+    assert res_sym["district_metrics"]["night_vitality_retention_pct"] == pytest.approx(40.0, abs=0.01)
+
+
+def test_b3_i1_i2_i3_morphology_bowtie_multipolygon_momepy_fallback_and_roads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # B3a: Self-intersecting bowtie building repaired via make_valid (must NOT crash!)
+    bowtie = {
+        "type": "Polygon",
+        "coordinates": [[
+            _xy_to_lonlat(0.0, 0.0),
+            _xy_to_lonlat(20.0, 20.0),
+            _xy_to_lonlat(20.0, 0.0),
+            _xy_to_lonlat(0.0, 20.0),
+            _xy_to_lonlat(0.0, 0.0),
+        ]],
+    }
+    # MultiPolygon building matching across epochs
+    multi_bldg = {
+        "type": "MultiPolygon",
+        "coordinates": [
+            [[
+                _xy_to_lonlat(40.0, 0.0),
+                _xy_to_lonlat(55.0, 0.0),
+                _xy_to_lonlat(55.0, 12.0),
+                _xy_to_lonlat(40.0, 12.0),
+                _xy_to_lonlat(40.0, 0.0),
+            ]],
+            [[
+                _xy_to_lonlat(60.0, 0.0),
+                _xy_to_lonlat(75.0, 0.0),
+                _xy_to_lonlat(75.0, 12.0),
+                _xy_to_lonlat(60.0, 12.0),
+                _xy_to_lonlat(60.0, 0.0),
+            ]],
+        ],
+    }
+    # Zero-length road dropped cleanly instead of crashing
+    zero_len_road = _line_geom([(10.0, 10.0), (10.0, 10.0)])
+
+    res_repair = solve_morphology_evolution([
+        {"epoch_year": 1995, "buildings": [{"id": "bow1", "geometry": bowtie}, {"id": "mp1", "geometry": multi_bldg}], "roads": [zero_len_road]},
+        {"epoch_year": 2025, "buildings": [{"id": "bow1_25", "geometry": bowtie}, {"id": "mp1_25", "geometry": multi_bldg}]},
+    ])
+    assert res_repair["status"] == "ok"
+    assert res_repair["baseline_to_latest"]["persisted_count"] == 2
+    assert res_repair["historic_fabric_survival_pct"] == pytest.approx(100.0, abs=0.01)
+
+    # I1: Two empty epochs + parcel_boundary MUST return insufficient_data (MISSING_EPOCH_GEOMETRIES)
+    parcel = _rect_poly(0.0, 0.0, 100.0, 100.0)
+    res_empty_ep = solve_morphology_evolution(
+        [
+            {"epoch_year": 1995, "buildings": []},
+            {"epoch_year": 2025, "buildings": []},
+        ],
+        parcel_boundary=parcel,
+    )
+    assert res_empty_ep["status"] == "insufficient_data"
+    assert res_empty_ep["reason_code"] == "MISSING_EPOCH_GEOMETRIES"
+
+    # I2: Shapely fallback circular compactness matches momepy to 4 decimal places
+    pair_epochs = [
+        {"epoch_year": 1995, "buildings": [{"id": "b1", "geometry": _rect_poly(0, 0, 10, 18)}]},
+        {"epoch_year": 2025, "buildings": [{"id": "b1", "geometry": _rect_poly(0, 0, 20, 30)}]},
+    ]
+    res_momepy = solve_morphology_evolution(pair_epochs)
+    assert res_momepy["momepy_enriched"] is True
+    monkeypatch.setitem(sys.modules, "momepy", None)
+    res_fallback = solve_morphology_evolution(pair_epochs)
+    assert res_fallback["momepy_enriched"] is False
+    assert res_fallback["epochs_summary"][0]["mean_circular_compactness"] == pytest.approx(
+        res_momepy["epochs_summary"][0]["mean_circular_compactness"],
+        abs=1e-4,
+    )
+    assert res_fallback["epochs_summary"][1]["mean_circular_compactness"] == pytest.approx(
+        res_momepy["epochs_summary"][1]["mean_circular_compactness"],
+        abs=1e-4,
+    )
+
+    # B3b + I3: Road intersection topology:
+    # - 0.4m T-gap snaps onto horizontal road -> 1 intersection
+    # - 0.02m grid-seam split across x=50.5 (50.49 vs 50.51) clusters cleanly -> 1 intersection (4-way)
+    # - Roundabout self-loop (radius ~10m) with 1 approach road -> degree 3 -> 1 intersection
+    # - Off-parcel intersection at (200, 200) outside parcel (0..100, 0..100) -> excluded when parcel_boundary given!
+    roads_topo = [
+        # 0.4m T-gap at (20, 20): horizontal road y=20, vertical stem stops at y=19.6
+        _line_geom([(5.0, 20.0), (35.0, 20.0)]),
+        _line_geom([(20.0, 5.0), (20.0, 19.6)]),
+        # 0.02m grid-seam split around (50.5, 50.5): 4 segments meeting with 0.02m gap
+        _line_geom([(40.0, 50.5), (50.49, 50.5)]),
+        _line_geom([(50.51, 50.5), (62.0, 50.5)]),
+        _line_geom([(50.5, 40.0), (50.5, 50.49)]),
+        _line_geom([(50.5, 50.51), (50.5, 62.0)]),
+        # Roundabout self-loop at (80, 80) + 1 feeder road from (80, 65) to (80, 72)
+        _line_geom([(80.0, 72.0), (88.0, 80.0), (80.0, 88.0), (72.0, 80.0), (80.0, 72.0)]),
+        _line_geom([(80.0, 65.0), (80.0, 72.0)]),
+        # Off-parcel crossroad at (200, 200) -> must be excluded when parcel is (0..100, 0..100)
+        _line_geom([(180.0, 200.0), (220.0, 200.0)]),
+        _line_geom([(200.0, 180.0), (200.0, 220.0)]),
+    ]
+    res_roads_clipped = solve_morphology_evolution(
+        [
+            {"epoch_year": 1995, "buildings": [], "roads": roads_topo},
+            {"epoch_year": 2025, "buildings": [], "roads": roads_topo[:2]},
+        ],
+        parcel_boundary=parcel,
+    )
+    assert res_roads_clipped["status"] == "ok"
+    assert res_roads_clipped["epochs_summary"][0]["road_intersection_count"] == 3
+    assert res_roads_clipped["epochs_summary"][1]["road_intersection_count"] == 1
+
+    # Without parcel_boundary, off-parcel crossroad IS counted -> 4 intersections
+    res_roads_unclipped = solve_morphology_evolution([
+        {"epoch_year": 1995, "buildings": [], "roads": roads_topo},
+        {"epoch_year": 2025, "buildings": [], "roads": roads_topo[:2]},
+    ])
+    assert res_roads_unclipped["epochs_summary"][0]["road_intersection_count"] == 4
+
+
+def test_i5_and_m1_store_validation_unicode_limit_and_scalar_corrupt_json(tmp_path: Path) -> None:
+    v_store = VitalityTidalStore(tmp_path, "proj_m1")
+    m_store = MorphologyEpochStore(tmp_path, "proj_m1")
+
+    # M1: Unicode superscript digit "²" MUST raise StoreError("INVALID_LIMIT", 400), NOT ValueError
+    with pytest.raises(StoreError) as v_lim:
+        v_store.list_profiles(limit="²")  # type: ignore[arg-type]
+    assert v_lim.value.status_code == 400
+    assert v_lim.value.code == "INVALID_LIMIT"
+
+    with pytest.raises(StoreError) as m_lim:
+        m_store.list_epochs(limit="²")  # type: ignore[arg-type]
+    assert m_lim.value.status_code == 400
+    assert m_lim.value.code == "INVALID_LIMIT"
+
+    # I5a: save_epoch validates building and road payloads (422 StoreError)
+    with pytest.raises(StoreError) as bad_bldg:
+        m_store.save_epoch(epoch_year=1995, buildings=[{"bad_key": 123}])
+    assert bad_bldg.value.status_code == 422
+
+    with pytest.raises(StoreError) as bad_road:
+        m_store.save_epoch(
+            epoch_year=1995,
+            buildings=[{"id": "b1", "geometry": _rect_poly(0, 0, 10, 10)}],
+            roads=[{"bad_road": True}],
+        )
+    assert bad_road.value.status_code == 422
+
+    # I5b: save_epoch building_count uses parsed count (ignoring null-geometry features)
+    saved = m_store.save_epoch(
+        epoch_id="ep_valid",
+        epoch_year=1995,
+        buildings=[
+            {"id": "b1", "geometry": _rect_poly(0, 0, 10, 10)},
+            {"id": "b_null", "geometry": None},
+        ],
+    )
+    assert saved["building_count"] == 1
+
+    # I5c: _decode_json_value rejects scalar JSON (e.g. "42") as corrupt 500
+    db_file = _db_path(tmp_path)
+    with duckdb.connect(str(db_file), config=_DB_CONFIG) as db:
+        db.execute(
+            """
+            INSERT INTO morphology_epoch_snapshots(
+                epoch_id, project_id, epoch_year, label,
+                buildings_json, roads_json, landuse_json, metrics_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+            """,
+            [
+                "ep_scalar",
+                "proj_m1",
+                2005,
+                "scalar",
+                "42",
+                "{}",
+                "2026-12-26T00:00:00+00:00",
+            ],
+        )
+    with pytest.raises(StoreError) as scalar_exc:
+        m_store.get_epoch("ep_scalar")
+    assert scalar_exc.value.status_code == 500
+    assert [e["epoch_id"] for e in m_store.list_epochs()] == ["ep_valid"]

@@ -74,59 +74,134 @@ DEFAULT_MIN_ACTIVE_THRESHOLD = 5.0
 
 _ANY_GEOM_KINDS = ("Point", "MultiPoint", "LineString", "MultiLineString", "Polygon", "MultiPolygon")
 
-# Normalized personal-identifier keys strictly forbidden in aggregated vitality payloads.
-# Legitimate spatial/aggregate keys (zone_id, grid_id, parcel_id, record_id, profile_id) are safe.
-FORBIDDEN_PII_KEYS = frozenset({
+# Whole-token personal-identifier names strictly forbidden in aggregated vitality payloads.
+# Trailing digits are stripped per token while preserving legitimate aggregate/spatial keys
+# (`zone_id`, `grid_id`, `parcel_id`, `plot_id`, `road_id`, `segment_id`, `record_id`,
+# `profile_id`, `project_id`, `building_id`, `id`, `hotel_count`, `macro_zone`, `macadam`, `fluid_id`).
+_PII_SINGLE_TOKENS = frozenset({
     "phone",
-    "phone_number",
     "mobile",
-    "mobile_number",
-    "mobile_phone",
     "cellphone",
-    "cell_phone",
     "telephone",
     "tel",
     "msisdn",
     "imsi",
-    "imsi_number",
     "imei",
-    "imei_number",
     "mac",
-    "mac_addr",
-    "mac_address",
-    "device_mac",
-    "id_card",
-    "identity_card",
-    "id_number",
-    "national_id",
-    "citizen_id",
-    "resident_id",
     "ssn",
     "passport",
-    "passport_number",
-    "user_id",
     "uid",
-    "subscriber_id",
-    "device_id",
     "openid",
-    "open_id",
     "unionid",
-    "union_id",
     "email",
-    "email_address",
-    "person_name",
-    "real_name",
-    "full_name",
+    "subscriber",
+    "idfa",
+    "oaid",
+    "gaid",
+    "udid",
+    "iccid",
 })
 
-_COLUMN_LIST_KEYS = frozenset({
-    "columns",
-    "column_names",
-    "fields",
-    "field_names",
-    "headers",
-    "schema_columns",
+_PII_ADJACENT_PAIRS: frozenset[tuple[str, str]] = frozenset({
+    ("id", "card"),
+    ("identity", "card"),
+    ("id", "number"),
+    ("id", "no"),
+    ("id", "num"),
+    ("national", "id"),
+    ("citizen", "id"),
+    ("resident", "id"),
+    ("user", "id"),
+    ("user", "uuid"),
+    ("user", "guid"),
+    ("user", "hash"),
+    ("user", "token"),
+    ("user", "key"),
+    ("user", "code"),
+    ("user", "no"),
+    ("user", "name"),
+    ("device", "id"),
+    ("device", "uuid"),
+    ("device", "guid"),
+    ("device", "hash"),
+    ("device", "token"),
+    ("device", "key"),
+    ("device", "code"),
+    ("device", "sn"),
+    ("device", "no"),
+    ("device", "fingerprint"),
+    ("person", "id"),
+    ("person", "name"),
+    ("real", "name"),
+    ("full", "name"),
+    ("open", "id"),
+    ("union", "id"),
+    ("android", "id"),
+    ("apple", "id"),
+    ("account", "id"),
+    ("member", "id"),
 })
+
+_CHINESE_PII_LABELS = frozenset({
+    "手机号",
+    "手机号码",
+    "电话号码",
+    "联系电话",
+    "身份证",
+    "身份证号",
+    "身份证号码",
+    "设备号",
+    "设备id",
+    "用户id",
+    "真实姓名",
+    "邮箱",
+})
+
+_PII_COMPACT_FORMS = frozenset({
+    "userid",
+    "deviceid",
+    "deviceuuid",
+    "idcard",
+    "idcardno",
+    "idcardnum",
+    "macaddr",
+    "macaddress",
+    "phonenumber",
+    "phonehash",
+    "phoneno",
+    "mobilenumber",
+    "mobileno",
+    "imsicode",
+    "imeicode",
+    "subscriberid",
+    "nationalid",
+    "citizenid",
+    "residentid",
+    "realname",
+    "personname",
+    "fullname",
+}) | _CHINESE_PII_LABELS
+
+_SCHEMA_KEY_TOKENS = frozenset({
+    "col",
+    "cols",
+    "column",
+    "columns",
+    "field",
+    "fields",
+    "header",
+    "headers",
+    "schema",
+    "mapping",
+    "字段",
+    "列名",
+    "表头",
+})
+
+_RAW_MAC_RE = re.compile(r"^(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$")
+_RAW_EMAIL_RE = re.compile(
+    r"(?:^|[\s<,;(])([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})(?:$|[\s>,;)])"
+)
 
 
 def _normalize_identifier_key(raw_key: Any) -> str:
@@ -135,17 +210,80 @@ def _normalize_identifier_key(raw_key: Any) -> str:
         return ""
     text = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", text)
     text = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", text)
-    text = re.sub(r"[\s\-./]+", "_", text.lower())
+    text = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "_", text.lower())
     return re.sub(r"_+", "_", text).strip("_")
 
 
+def _identifier_tokens(norm_key: str) -> list[str]:
+    if not norm_key:
+        return []
+    out: list[str] = []
+    for raw_tok in norm_key.split("_"):
+        if not raw_tok:
+            continue
+        cleaned = re.sub(r"\d+$", "", raw_tok)
+        if cleaned:
+            out.append(cleaned)
+    return out
+
+
+def _is_forbidden_pii_identifier(raw_key: Any) -> bool:
+    norm = _normalize_identifier_key(raw_key)
+    if not norm:
+        return False
+    tokens = _identifier_tokens(norm)
+    if any(tok in _PII_SINGLE_TOKENS for tok in tokens):
+        return True
+    if any((a, b) in _PII_ADJACENT_PAIRS for a, b in zip(tokens, tokens[1:], strict=False)):
+        return True
+    compact = re.sub(r"\d+$", "", norm.replace("_", ""))
+    if compact in _PII_COMPACT_FORMS:
+        return True
+    if any(tok in _PII_COMPACT_FORMS for tok in tokens):
+        return True
+    return any(label in compact for label in _CHINESE_PII_LABELS)
+
+
+def _is_raw_pii_value(raw_val: str) -> bool:
+    stripped = raw_val.strip()
+    if not stripped:
+        return False
+    if _RAW_MAC_RE.fullmatch(stripped):
+        return True
+    return bool(_RAW_EMAIL_RE.search(stripped))
+
+
+def _is_schema_key(norm_key: str) -> bool:
+    return any(tok in _SCHEMA_KEY_TOKENS for tok in _identifier_tokens(norm_key))
+
+
 def assert_no_pii_payload(payload: Any, *, _path: str = "$") -> None:
-    """Recursively reject any personal-identifier keys or declared column names with ValueError."""
+    """Recursively reject any personal-identifier keys, schema column names, or raw MAC/email values."""
     active_ids: set[int] = set()
 
-    def _walk(obj: Any, path: str, depth: int) -> None:
+    def _walk(obj: Any, path: str, depth: int, *, in_schema_subtree: bool = False) -> None:
         if depth > 64:
             raise ValueError("PII_SCAN_DEPTH_EXCEEDED: 输入嵌套层级过深。")
+        if isinstance(obj, str):
+            if _is_raw_pii_value(obj):
+                raise ValueError(
+                    f"PII_COLUMN_FORBIDDEN: 检测到禁止的个人敏感原始值 {path}，"
+                    "仅允许脱敏聚合分区计数。"
+                )
+            if in_schema_subtree:
+                if _is_forbidden_pii_identifier(obj):
+                    raise ValueError(
+                        f"PII_COLUMN_FORBIDDEN: 检测到禁止的个人敏感列名 "
+                        f"{path} ({obj!r})，仅允许脱敏聚合分区计数。"
+                    )
+                parts = [p.strip() for p in re.split(r"[,;\t\r\n]+", obj) if p.strip()]
+                for part in parts:
+                    if _is_forbidden_pii_identifier(part):
+                        raise ValueError(
+                            f"PII_COLUMN_FORBIDDEN: 检测到禁止的个人敏感列名 "
+                            f"{path} ({part!r})，仅允许脱敏聚合分区计数。"
+                        )
+            return
         if isinstance(obj, dict):
             oid = id(obj)
             if oid in active_ids:
@@ -153,37 +291,33 @@ def assert_no_pii_payload(payload: Any, *, _path: str = "$") -> None:
             active_ids.add(oid)
             try:
                 for raw_key, val in obj.items():
-                    norm_key = _normalize_identifier_key(raw_key)
                     child_path = f"{path}.{raw_key}"
-                    if norm_key in FORBIDDEN_PII_KEYS:
+                    if _is_forbidden_pii_identifier(raw_key):
                         raise ValueError(
                             f"PII_COLUMN_FORBIDDEN: 检测到禁止的个人敏感标识字段 {child_path} ({raw_key!r})，"
                             "仅允许脱敏聚合分区计数。"
                         )
-                    if norm_key in _COLUMN_LIST_KEYS and isinstance(val, (list, tuple)):
-                        for idx, col in enumerate(val):
-                            if isinstance(col, str):
-                                norm_col = _normalize_identifier_key(col)
-                                if norm_col in FORBIDDEN_PII_KEYS:
-                                    raise ValueError(
-                                        f"PII_COLUMN_FORBIDDEN: 检测到禁止的个人敏感列名 "
-                                        f"{child_path}[{idx}] ({col!r})，仅允许脱敏聚合分区计数。"
-                                    )
-                    _walk(val, child_path, depth + 1)
+                    if isinstance(raw_key, str) and _is_raw_pii_value(raw_key):
+                        raise ValueError(
+                            f"PII_COLUMN_FORBIDDEN: 检测到禁止的个人敏感键名 {child_path}，"
+                            "仅允许脱敏聚合分区计数。"
+                        )
+                    child_schema = in_schema_subtree or _is_schema_key(_normalize_identifier_key(raw_key))
+                    _walk(val, child_path, depth + 1, in_schema_subtree=child_schema)
             finally:
                 active_ids.discard(oid)
-        elif isinstance(obj, (list, tuple)):
+        elif isinstance(obj, (list, tuple, set, frozenset)):
             oid = id(obj)
             if oid in active_ids:
                 return
             active_ids.add(oid)
             try:
                 for idx, item in enumerate(obj):
-                    _walk(item, f"{path}[{idx}]", depth + 1)
+                    _walk(item, f"{path}[{idx}]", depth + 1, in_schema_subtree=in_schema_subtree)
             finally:
                 active_ids.discard(oid)
 
-    _walk(payload, _path, 0)
+    _walk(payload, _path, 0, in_schema_subtree=False)
 
 
 def _normalize_analysis_crs(analysis_crs: Any) -> str | None:
@@ -306,11 +440,8 @@ def _compute_profile_metrics(
     daytime_vals = [float(period_counts[p]) for p in DAYTIME_PERIODS if p in period_counts]
     daytime_avg = (sum(daytime_vals) / float(len(daytime_vals))) if daytime_vals else None
 
-    night_val: float | None = None
-    if "night" in period_counts:
-        night_val = float(period_counts["night"])
-    elif "weekend_night" in period_counts:
-        night_val = float(period_counts["weekend_night"])
+    night_vals = [float(period_counts[p]) for p in NIGHT_PERIODS if p in period_counts]
+    night_val = (sum(night_vals) / float(len(night_vals))) if night_vals else None
 
     if night_val is not None and daytime_avg is not None and daytime_avg > 0.0:
         night_retention_pct: float | None = round((night_val / daytime_avg) * 100.0, 2)
@@ -337,7 +468,7 @@ def _compute_profile_metrics(
         typology = "daytime_cbd_hollow_night"
     elif daytime_to_night_ratio is not None and daytime_to_night_ratio < 0.45:
         typology = "dormitory_tidal_outflow"
-    elif entropy >= 0.80 and (night_retention_pct is None or night_retention_pct >= 45.0):
+    elif entropy >= 0.80 and night_retention_pct is not None and night_retention_pct >= 45.0:
         typology = "balanced_all_day"
     else:
         typology = "transitional_mixed"
@@ -396,7 +527,6 @@ def solve_vitality_tidal_diagnostics(
     zone_period_counts: dict[str, dict[str, float]] = {}
     zone_day_types: dict[str, set[str]] = {}
     observed_periods_set: set[str] = set()
-    district_period_raw: dict[str, float] = {}
 
     for idx, rec in enumerate(raw_records):
         if not isinstance(rec, dict):
@@ -438,13 +568,17 @@ def solve_vitality_tidal_diagnostics(
         z_map[period] = z_map.get(period, 0.0) + count_val
         zone_day_types.setdefault(zid, set()).add(day_type)
         observed_periods_set.add(period)
-        district_period_raw[period] = district_period_raw.get(period, 0.0) + count_val
 
     observed_periods = [p for p in ALLOWED_VITALITY_PERIODS if p in observed_periods_set]
+    eligible_zids = [zid for zid, pm in zone_period_counts.items() if len(pm) >= 2]
 
-    # 2. C3 Honesty: fewer than 2 distinct time periods -> insufficient_data
-    if len(observed_periods) < 2:
-        district_rounded = {p: round(district_period_raw[p], 4) for p in observed_periods}
+    # 2. C3 Honesty: fewer than 2 distinct time periods OR no zone with >= 2 periods -> insufficient_data
+    if len(observed_periods) < 2 or not eligible_zids:
+        all_period_raw: dict[str, float] = {}
+        for pm in zone_period_counts.values():
+            for p, c in pm.items():
+                all_period_raw[p] = all_period_raw.get(p, 0.0) + c
+        district_rounded = {p: round(all_period_raw[p], 4) for p in observed_periods}
         return {
             "operator_rev": VITALITY_TIDAL_REV,
             "analysis_crs": None,
@@ -459,7 +593,7 @@ def solve_vitality_tidal_diagnostics(
             "district_metrics": {
                 "period_counts": district_rounded,
                 "period_count": len(observed_periods),
-                "total_count": round(sum(district_period_raw.values()), 4) if observed_periods else None,
+                "total_count": round(sum(all_period_raw.values()), 4) if observed_periods else None,
                 "tidal_amplitude_ratio": None,
                 "zero_period_present": None,
                 "night_vitality_retention_pct": None,
@@ -475,7 +609,12 @@ def solve_vitality_tidal_diagnostics(
             "disclaimer": LEGAL_DISCLAIMER,
         }
 
-    # 3. Compute per-zone and district-wide metrics
+    # 3. Compute district-wide metrics exclusively over eligible zones (>= 2 periods)
+    district_period_raw: dict[str, float] = {}
+    for zid in eligible_zids:
+        for p, c in zone_period_counts[zid].items():
+            district_period_raw[p] = district_period_raw.get(p, 0.0) + c
+
     district_summary = _compute_profile_metrics(
         district_period_raw,
         min_active_threshold=active_thresh,
@@ -488,10 +627,15 @@ def solve_vitality_tidal_diagnostics(
     dormitory_ids: list[str] = []
     inactive_ids: list[str] = []
     partial_zone_present = False
+    missing_day_or_night = (
+        not any(p in district_period_raw for p in DAYTIME_PERIODS)
+        or not any(p in district_period_raw for p in NIGHT_PERIODS)
+    )
 
     for zid in zone_period_counts:
+        z_periods = zone_period_counts[zid]
         z_metrics = _compute_profile_metrics(
-            zone_period_counts[zid],
+            z_periods,
             min_active_threshold=active_thresh,
         )
         typ = str(z_metrics["typology"])
@@ -504,6 +648,11 @@ def solve_vitality_tidal_diagnostics(
             inactive_ids.append(zid)
         elif typ == "insufficient_data":
             partial_zone_present = True
+        if typ != "insufficient_data" and (
+            not any(p in z_periods for p in DAYTIME_PERIODS)
+            or not any(p in z_periods for p in NIGHT_PERIODS)
+        ):
+            missing_day_or_night = True
 
         zone_results.append({
             "zone_id": zid,
@@ -520,6 +669,8 @@ def solve_vitality_tidal_diagnostics(
         warnings.append("CHRONICALLY_INACTIVE_ZONES_DETECTED")
     if partial_zone_present:
         warnings.append("PARTIAL_ZONE_PERIOD_COVERAGE")
+    if missing_day_or_night:
+        warnings.append("MISSING_DAY_OR_NIGHT_PERIOD")
 
     # 4. Build GeoJSON overlay on shared metric analysis plane when geometries exist
     active_zone_geoms = {
@@ -632,7 +783,7 @@ def _parse_store_limit(limit: Any) -> int:
         iv = int(fv)
     elif isinstance(limit, str):
         s = limit.strip()
-        if not s or not s.isdigit():
+        if not s or not (s.isascii() and s.isdigit()):
             raise StoreError("INVALID_LIMIT", status_code=400)
         iv = int(s)
     else:
@@ -681,13 +832,15 @@ class VitalityTidalStore:
         project_version: int | None = None,
         note: str | None = None,
     ) -> dict[str, Any]:
+        # Defense-in-depth: scan before type checks so non-dict PII payloads still raise PII_COLUMN_FORBIDDEN
+        assert_no_pii_payload(request_payload, _path="$request")
+        assert_no_pii_payload(result, _path="$result")
+        if note is not None:
+            assert_no_pii_payload(note, _path="$note")
         if not isinstance(request_payload, dict):
             raise StoreError("INVALID_REQUEST_PAYLOAD")
         if not isinstance(result, dict):
             raise StoreError("INVALID_RESULT_PAYLOAD")
-        # Defense-in-depth: never persist any PII payload into DuckDB
-        assert_no_pii_payload(request_payload, _path="$request")
-        assert_no_pii_payload(result, _path="$result")
 
         if project_version is not None and (
             isinstance(project_version, bool) or not isinstance(project_version, int)
