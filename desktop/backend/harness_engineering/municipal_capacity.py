@@ -128,9 +128,29 @@ def _required_nimby_buffer_m(kind: str, scale: str | None) -> float:
     if kind == "sewage_pump_station":
         return 20.0
     if kind == "waste_transfer_station":
-        norm_scale = (str(scale or "small")).strip().lower()
-        return 30.0 if norm_scale in ("medium", "large") else 15.0
+        if scale is None:
+            return 15.0
+        if not isinstance(scale, str):
+            raise ValueError(f"waste_transfer_station.scale 必须为 small/medium/large: {scale!r}")
+        norm_scale = scale.strip().lower()
+        if norm_scale in ("", "small"):
+            return 15.0
+        if norm_scale in ("medium", "large"):
+            return 30.0
+        raise ValueError(f"不支持的垃圾转运站规模 scale: {scale!r}（仅支持 small / medium / large）。")
     raise ValueError(f"不支持的邻避设施类型: {kind}")
+
+
+def _has_geo_entries(raw: Any) -> bool:
+    """Return True iff raw carries at least one non-empty geographic feature/record."""
+    if raw is None:
+        return False
+    if isinstance(raw, dict) and raw.get("type") == "FeatureCollection":
+        feats = raw.get("features")
+        return bool(isinstance(feats, (list, tuple)) and len(feats) > 0)
+    if isinstance(raw, (list, tuple)):
+        return len(raw) > 0
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -667,7 +687,7 @@ def solve_municipal_capacity_and_nimby(
         simultaneity_factor=simultaneity_factor,
     )
 
-    if facilities is not None or receptors is not None:
+    if _has_geo_entries(facilities) or _has_geo_entries(receptors):
         nimby_res = check_municipal_nimby_siting(
             facilities,
             receptors,

@@ -565,6 +565,7 @@ def test_spatial_hydrology_geotiff_dem_and_oversized_grid_downsampling(tmp_path:
 
 def test_wind_ventilation_diagonal_wind_and_40x40_grid_clamping() -> None:
     import json
+    import time
 
     # 2400m x 2400m site with 50m cell request -> auto-clamped <= 40 x 40
     large_parcel = _rect_poly(0.0, 0.0, 2400.0, 2400.0)
@@ -572,24 +573,332 @@ def test_wind_ventilation_diagonal_wind_and_40x40_grid_clamping() -> None:
         {"id": f"b_{i}", "geometry": _rect_poly(200.0 + i * 350.0, 400.0 + i * 250.0, 240.0 + i * 350.0, 440.0 + i * 250.0), "height_m": 24.0}
         for i in range(5)
     ]
+    t0 = time.perf_counter()
     res = solve_wind_ventilation_corridor(
         buildings,
         parcel_boundary=large_parcel,
         prevailing_wind_dir_deg=135.0,
         cell_size_m=50.0,
     )
+    elapsed_5_ms = (time.perf_counter() - t0) * 1000.0
     assert res["grid_shape"][0] <= 40
     assert res["grid_shape"][1] <= 40
     assert res["status"] == "ok"
     assert len(res["corridors"]) >= 1
+    # Critical #1: diagonal corridor must traverse the full study extent, NOT cut a corner!
+    assert res["corridors"][0]["length_m"] > 1500.0
+    assert elapsed_5_ms < 80.0
     json.dumps(res, allow_nan=False)
 
+    # Diagonal 45 deg and 135 deg on 200m x 200m open site -> cross-site length >= 140m
+    small_parcel = _rect_poly(0.0, 0.0, 200.0, 200.0)
+    for deg in (45.0, 135.0):
+        diag_res = solve_wind_ventilation_corridor(
+            [],
+            parcel_boundary=small_parcel,
+            prevailing_wind_dir_deg=deg,
+            cell_size_m=50.0,
+        )
+        assert diag_res["status"] == "ok"
+        assert len(diag_res["corridors"]) >= 1
+        assert diag_res["corridors"][0]["length_m"] >= 140.0
+
     # Empty buildings on valid parcel -> smooth open site
-    empty_res = solve_wind_ventilation_corridor([], parcel_boundary=_rect_poly(0.0, 0.0, 200.0, 200.0), prevailing_wind_dir_deg=180.0)
+    empty_res = solve_wind_ventilation_corridor([], parcel_boundary=small_parcel, prevailing_wind_dir_deg=180.0)
     assert empty_res["status"] == "ok"
     assert empty_res["mean_fai"] == 0.0
     assert empty_res["max_fai"] == 0.0
     assert empty_res["ventilation_tier"] == "smooth"
+
+
+def test_wind_ventilation_out_of_parcel_buildings_qxt_tier_and_100bldg_perf() -> None:
+    import time
+
+    # Important #6a: far-away context buildings must NOT inflate parcel grid extent/resolution
+    parcel = _rect_poly(0.0, 0.0, 200.0, 200.0)
+    inside_only = [{"id": "inside_1", "geometry": _rect_poly(20.0, 20.0, 45.0, 45.0), "height_m": 20.0}]
+    buildings_with_far_context = [
+        *inside_only,
+        {"id": "far_away_1", "geometry": _rect_poly(5000.0, 5000.0, 5080.0, 5080.0), "height_m": 120.0},
+    ]
+    res_base = solve_wind_ventilation_corridor(
+        inside_only,
+        parcel_boundary=parcel,
+        prevailing_wind_dir_deg=180.0,
+        cell_size_m=50.0,
+    )
+    res_ctx = solve_wind_ventilation_corridor(
+        buildings_with_far_context,
+        parcel_boundary=parcel,
+        prevailing_wind_dir_deg=180.0,
+        cell_size_m=50.0,
+    )
+    assert res_ctx["cell_size_m"] == pytest.approx(50.0, abs=1.0)
+    assert res_ctx["grid_shape"] == res_base["grid_shape"]
+    assert res_ctx["mean_fai"] == pytest.approx(res_base["mean_fai"], abs=1e-4)
+    assert "far_away_1" not in res_ctx["wind_blocking_building_ids"]
+
+    # Minor #9: QX/T 437-2018 consistency — ~0.47 uniform FAI (<= 0.50) must be "moderate" & "ok", NOT "blocked"
+    # 144m x 144m parcel with 3x3 cells (~48x48 = 2304 m2 each). One 44m wide x 24.5m tall building per cell -> FAI ~0.47
+    mod_parcel = _rect_poly(0.0, 0.0, 144.0, 144.0)
+    mod_buildings = [
+        {
+            "id": f"m_{ix}_{iy}",
+            "geometry": _rect_poly(
+                ix * 48.0 + 2.0,
+                iy * 48.0 + 14.0,
+                ix * 48.0 + 46.0,
+                iy * 48.0 + 34.0,
+            ),
+            "height_m": 25.8,
+        }
+        for ix in range(3)
+        for iy in range(3)
+    ]
+    res_mod = solve_wind_ventilation_corridor(
+        mod_buildings,
+        parcel_boundary=mod_parcel,
+        prevailing_wind_dir_deg=180.0,
+        cell_size_m=50.0,
+    )
+    assert 0.45 < res_mod["mean_fai"] <= 0.50
+    assert res_mod["max_fai"] <= 0.50
+    assert res_mod["stagnation_cell_count"] == 0
+    assert res_mod["ventilation_tier"] == "moderate"
+    assert res_mod["status"] == "ok"
+    assert res_mod["wind_blocking_building_ids"] == []
+
+    # Important #6b: 40x40 grid with 100 buildings runs in < 80ms
+    large_parcel = _rect_poly(0.0, 0.0, 2400.0, 2400.0)
+    bldgs_100 = [
+        {
+            "id": f"b_{ix}_{iy}",
+            "geometry": _rect_poly(
+                80.0 + ix * 220.0,
+                80.0 + iy * 220.0,
+                125.0 + ix * 220.0,
+                115.0 + iy * 220.0,
+            ),
+            "height_m": 24.0,
+        }
+        for ix in range(10)
+        for iy in range(10)
+    ]
+    # Warm up CRS/transformer cache once, then take best of 3 runs (immune to transient OS/GC jitter)
+    _ = solve_wind_ventilation_corridor(bldgs_100, parcel_boundary=large_parcel, prevailing_wind_dir_deg=135.0, cell_size_m=50.0)
+    timings_ms: list[float] = []
+    res_100 = None
+    for _ in range(3):
+        t0 = time.perf_counter()
+        res_100 = solve_wind_ventilation_corridor(
+            bldgs_100,
+            parcel_boundary=large_parcel,
+            prevailing_wind_dir_deg=135.0,
+            cell_size_m=50.0,
+        )
+        timings_ms.append((time.perf_counter() - t0) * 1000.0)
+    assert res_100 is not None
+    assert res_100["grid_shape"] == [40, 40]
+    assert res_100["corridors"][0]["length_m"] > 1500.0
+    assert min(timings_ms) < 80.0
+
+
+def test_hydrology_non_covering_dem_nan_hole_and_downsample_nan_preservation() -> None:
+    parcel = _rect_poly(0.0, 0.0, 200.0, 200.0)
+
+    # Critical #2a: non-overlapping dem_grid bounds -> insufficient_data (NEVER outside-parcel fallback!)
+    far_bounds = [*_xy_to_lonlat(1000.0, 1000.0), *_xy_to_lonlat(1500.0, 1500.0)]
+    res_far = solve_spatial_sponge_hydrology(
+        parcel,
+        dem_grid={"z": _make_sloped_dem(10, 10), "origin": "north_up", "bounds": far_bounds},
+    )
+    assert res_far["status"] == "insufficient_data"
+    assert res_far["reason_code"] == "MISSING_DEM_OR_SUBCATCHMENTS"
+
+    # Critical #2b: dem_grid covering wider area whose parcel interior is all NaN -> insufficient_data
+    wider_bounds = [*_xy_to_lonlat(-200.0, -200.0), *_xy_to_lonlat(400.0, 400.0)]
+    hole_z = [[15.0 for _ in range(12)] for _ in range(12)]
+    for r in range(3, 9):
+        for c in range(3, 9):
+            hole_z[r][c] = float("nan")
+    res_hole = solve_spatial_sponge_hydrology(
+        parcel,
+        dem_grid={"z": hole_z, "origin": "north_up", "bounds": wider_bounds},
+    )
+    assert res_hole["status"] == "insufficient_data"
+    assert res_hole["reason_code"] == "MISSING_DEM_OR_SUBCATCHMENTS"
+
+    # Critical #2c: oversized > 96x96 DEM with all-NaN parcel interior must preserve NaN after zoom -> insufficient_data
+    big_hole_z = [[15.0 for _ in range(120)] for _ in range(120)]
+    for r in range(35, 85):
+        for c in range(35, 85):
+            big_hole_z[r][c] = float("nan")
+    res_big_hole = solve_spatial_sponge_hydrology(
+        parcel,
+        dem_grid={"z": big_hole_z, "origin": "north_up", "bounds": wider_bounds},
+    )
+    assert res_big_hole["status"] == "insufficient_data"
+    assert res_big_hole["reason_code"] == "MISSING_DEM_OR_SUBCATCHMENTS"
+
+    # Minor #12: dem_grid.bounds with bool must raise ValueError
+    with pytest.raises(ValueError):
+        solve_spatial_sponge_hydrology(
+            parcel,
+            dem_grid={"z": _make_sloped_dem(6, 6), "bounds": [False, 0.0, True, 1.0]},
+        )
+
+
+def test_hydrology_dem_path_security_and_invalid_geotiff(tmp_path: Path) -> None:
+    parcel = _rect_poly(0.0, 0.0, 200.0, 200.0)
+
+    # Critical #3a: path traversal `..` raises ValueError
+    with pytest.raises(ValueError, match="DEM_PATH_TRAVERSAL"):
+        solve_spatial_sponge_hydrology(parcel, dem_path=str(tmp_path / ".." / "secret.tif"))
+
+    # Critical #3b: NUL byte raises ValueError
+    with pytest.raises(ValueError, match="INVALID_DEM_PATH"):
+        solve_spatial_sponge_hydrology(parcel, dem_path="bad\x00dem.tif")
+
+    # Critical #3c: disallowed allowed_root raises ValueError
+    allowed_dir = tmp_path / "allowed"
+    outside_dir = tmp_path / "outside"
+    allowed_dir.mkdir()
+    outside_dir.mkdir()
+    outside_file = outside_dir / "outside.tif"
+    outside_file.write_bytes(b"not a real tif")
+    with pytest.raises(ValueError, match="DEM_PATH_TRAVERSAL"):
+        solve_spatial_sponge_hydrology(parcel, dem_path=outside_file, allowed_root=allowed_dir)
+
+    # Critical #3d: corrupt file inside allowed_root raises clean ValueError (not raw PIL/OSError)
+    corrupt_file = allowed_dir / "corrupt.tif"
+    corrupt_file.write_bytes(b"corrupt tiff bytes")
+    with pytest.raises(ValueError):
+        solve_spatial_sponge_hydrology(parcel, dem_path=corrupt_file, allowed_root=allowed_dir)
+
+
+def test_hydrology_coincident_elevation_points_feature_subcatchments_flat_sink_and_large_site() -> None:
+    parcel = _rect_poly(0.0, 0.0, 200.0, 200.0)
+
+    # Important #4a: 3 coincident elevation points -> deduplicated (< 3 unique) -> insufficient_data (no QhullError!)
+    coinc_pts = [
+        {"geometry": _point_geom(100.0, 100.0), "z_m": 12.0},
+        {"geometry": _point_geom(100.0, 100.0), "z_m": 12.4},
+        {"geometry": _point_geom(100.0, 100.0), "z_m": 12.8},
+    ]
+    res_coinc = solve_spatial_sponge_hydrology(parcel, elevation_points=coinc_pts)
+    assert res_coinc["status"] == "insufficient_data"
+    assert res_coinc["reason_code"] == "MISSING_DEM_OR_SUBCATCHMENTS"
+
+    # Important #4b: 3 distinct collinear points -> QhullError caught cleanly, falls back to nearest without crash
+    collinear_pts = [
+        {"geometry": _point_geom(20.0, 100.0), "z_m": 10.0},
+        {"geometry": _point_geom(100.0, 100.0), "z_m": 12.0},
+        {"geometry": _point_geom(180.0, 100.0), "z_m": 14.0},
+    ]
+    res_collinear = solve_spatial_sponge_hydrology(
+        parcel,
+        elevation_points=collinear_pts,
+        lid_ratios={"bioretention_pct": 20.0, "permeable_paving_pct": 30.0, "green_roof_pct": 20.0},
+    )
+    assert res_collinear["engine_backend"] == "pyswmm_multi_subcatchment"
+
+    # Important #5a: GeoJSON Feature subcatchments with properties (slope_pct, imperv_pct, id)
+    feature_subs = [
+        {
+            "type": "Feature",
+            "geometry": _rect_poly(0.0, 0.0, 100.0, 200.0),
+            "properties": {"id": "feat_west", "slope_pct": 2.2, "imperv_pct": 60.0},
+        },
+        {
+            "type": "Feature",
+            "geometry": _rect_poly(100.0, 0.0, 200.0, 200.0),
+            "properties": {"id": "feat_east", "slope_pct": 1.4, "imperv_pct": 50.0},
+        },
+    ]
+    res_feat = solve_spatial_sponge_hydrology(
+        parcel,
+        subcatchments=feature_subs,
+        lid_ratios={"bioretention_pct": 20.0, "permeable_paving_pct": 30.0, "green_roof_pct": 20.0},
+    )
+    assert res_feat["engine_backend"] == "pyswmm_multi_subcatchment"
+    assert {s["id"] for s in res_feat["subcatchments"]} == {"feat_west", "feat_east"}
+    sub_by_id = {s["id"]: s for s in res_feat["subcatchments"]}
+    assert sub_by_id["feat_west"]["slope_pct"] == pytest.approx(2.2, abs=0.01)
+    assert sub_by_id["feat_west"]["raw_imperv_pct"] == pytest.approx(60.0, abs=0.01)
+
+    # Important #5b: > 16 explicit subcatchments raises clear ValueError("TOO_MANY_SUBCATCHMENTS")
+    too_many = [
+        {"id": f"s_{i}", "geometry": _rect_poly(i * 10.0, 0.0, (i + 1) * 10.0, 200.0), "slope_pct": 1.5}
+        for i in range(17)
+    ]
+    with pytest.raises(ValueError, match="TOO_MANY_SUBCATCHMENTS"):
+        solve_spatial_sponge_hydrology(parcel, subcatchments=too_many)
+
+    # Minor #11: malformed building dict raises ValueError("INVALID_GEOMETRY")
+    with pytest.raises(ValueError, match="INVALID_GEOMETRY"):
+        solve_spatial_sponge_hydrology(
+            parcel,
+            buildings=[{"not_a_geom": 123}],
+            dem_grid={"z": _make_sloped_dem(10, 10), "origin": "north_up"},
+        )
+
+    # Minor #13: wide flat-bottomed sink center cell (flow_acc == 1.0) must NOT punch a hole in hotspot polygon
+    flat_basin = [[15.0 for _ in range(12)] for _ in range(12)]
+    for r in range(3, 9):
+        for c in range(3, 9):
+            flat_basin[r][c] = 13.0
+    res_flat = solve_spatial_sponge_hydrology(
+        parcel,
+        dem_grid={"z": flat_basin, "origin": "north_up"},
+    )
+    assert len(res_flat["inundation_hotspots"]) == 1
+    hs_geom = res_flat["inundation_hotspots"][0]["geometry"]
+    # Solid 6x6 depression must have NO interior hole ring
+    assert hs_geom["type"] == "Polygon"
+    assert len(hs_geom["coordinates"]) == 1
+
+    # Minor #8: large 50 ha site (707m x 707m) scales SWMM5 conduit diameter without choking
+    big_parcel = _rect_poly(0.0, 0.0, 707.0, 707.0)
+    res_50ha = solve_spatial_sponge_hydrology(
+        big_parcel,
+        buildings=[{"id": "mega_b", "geometry": _rect_poly(100.0, 100.0, 500.0, 500.0)}],
+        dem_grid={"z": _make_sloped_dem(16, 16), "origin": "north_up"},
+        lid_ratios={"bioretention_pct": 25.0, "permeable_paving_pct": 35.0, "green_roof_pct": 30.0},
+    )
+    assert res_50ha["engine_backend"] == "pyswmm_multi_subcatchment"
+    assert res_50ha["post_dev_peak_discharge_m3_s"] > res_50ha["lid_mitigated_peak_discharge_m3_s"] > 0.0
+
+
+def test_municipal_empty_facilities_default_and_unknown_waste_scale() -> None:
+    # Important #7: facilities=[] and receptors=[] / None must leave nimby_siting="not_evaluated"
+    res_empty_list = solve_municipal_capacity_and_nimby(
+        {"residential": 50_000.0},
+        climate_zone="IV",
+        available_capacities={"water_m3_day": 1_000.0, "sewage_m3_day": 900.0, "electric_kw": 5_000.0},
+        facilities=[],
+        receptors=[],
+    )
+    assert res_empty_list["nimby_siting"]["status"] == "not_evaluated"
+    assert res_empty_list["status"] == "ok"
+    assert res_empty_list["reason_code"] == "OK"
+
+    res_empty_fac_none_rec = solve_municipal_capacity_and_nimby(
+        {"residential": 50_000.0},
+        climate_zone="IV",
+        available_capacities={"water_m3_day": 1_000.0, "sewage_m3_day": 900.0, "electric_kw": 5_000.0},
+        facilities=[],
+        receptors=None,
+    )
+    assert res_empty_fac_none_rec["nimby_siting"]["status"] == "not_evaluated"
+    assert res_empty_fac_none_rec["status"] == "ok"
+
+    # Minor #10: unknown waste_transfer_station scale raises ValueError instead of relaxing to 15m
+    receptors = [{"id": "res_1", "kind": "residential", "geometry": _rect_poly(0.0, 0.0, 20.0, 20.0)}]
+    with pytest.raises(ValueError):
+        check_municipal_nimby_siting(
+            [{"id": "wts_bad", "kind": "waste_transfer_station", "scale": "super_jumbo", "geometry": _rect_poly(40.0, 0.0, 50.0, 10.0)}],
+            receptors,
+        )
 
 
 def test_municipal_all_nimby_kinds_overlap_and_zero_supply_json_safety() -> None:

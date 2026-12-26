@@ -20,6 +20,7 @@ from __future__ import annotations
 from collections import deque
 from contextlib import closing
 from datetime import datetime, timedelta
+from functools import lru_cache
 import heapq
 import json
 import math
@@ -31,13 +32,18 @@ from uuid import uuid4
 import duckdb
 import networkx as nx
 import numpy as np
+from PIL import Image
 from pyproj import Transformer
+from pyproj.exceptions import ProjError
 from scipy.interpolate import griddata
 from scipy.ndimage import map_coordinates, zoom
-from shapely import STRtree, contains_xy, make_valid
+from scipy.spatial import QhullError
+from shapely import clip_by_rect, contains_xy, make_valid, transform as shapely_transform
 from shapely.geometry import LineString, Point, box
 from shapely.ops import unary_union
+from shapely.prepared import prep
 
+from desktop.backend.harness_engineering.vertical_grading import _validate_dem_path
 from desktop.backend.harness_planning import (
     LEGAL_DISCLAIMER,
     _now_iso,
@@ -155,12 +161,14 @@ def _extract_feature_items(
             if rec.get("geometry") is None:
                 continue
             geoms = extract_geometries(rec, allowed_kinds=allowed_kinds)
-        elif "geometry" in rec and rec["geometry"] is not None:
+        elif "geometry" in rec:
+            if rec["geometry"] is None:
+                continue
             geoms = extract_geometries(rec["geometry"], allowed_kinds=allowed_kinds)
         elif rec.get("type") in allowed_kinds:
             geoms = extract_geometries(rec, allowed_kinds=allowed_kinds)
         else:
-            continue
+            raise ValueError("INVALID_GEOMETRY")
         if not geoms:
             continue
         geom = _ensure_valid(unary_union(geoms)) if len(geoms) > 1 else geoms[0]
@@ -185,6 +193,50 @@ def _parse_bounded_float(val: Any, name: str, lo: float, hi: float, *, default: 
 # ---------------------------------------------------------------------------
 # Terrain Grid Ingestion & D8 Hydrology / Priority-Flood Depression Analysis
 # ---------------------------------------------------------------------------
+def _compute_parcel_dem_mask(
+    z: np.ndarray,
+    minx: float,
+    maxy: float,
+    dx: float,
+    dy: float,
+    parcel_proj: Any,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute boolean mask of finite DEM cells overlapping `parcel_proj` (NEVER falls back outside parcel)."""
+    nrows, ncols = z.shape
+    xs = minx + (np.arange(ncols, dtype=np.float64) + 0.5) * dx
+    ys = maxy - (np.arange(nrows, dtype=np.float64) + 0.5) * dy
+    xx, yy = np.meshgrid(xs, ys)
+    finite_mask = np.isfinite(z)
+    parcel_mask = np.zeros((nrows, ncols), dtype=bool)
+    if not finite_mask.any():
+        return xs, ys, xx, yy, parcel_mask
+
+    p_minx, p_miny, p_maxx, p_maxy = (float(v) for v in parcel_proj.bounds)
+    g_maxx = minx + ncols * dx
+    g_miny = maxy - nrows * dy
+    if p_maxx <= minx or p_minx >= g_maxx or p_maxy <= g_miny or p_miny >= maxy:
+        return xs, ys, xx, yy, parcel_mask
+
+    parcel_mask = finite_mask & contains_xy(parcel_proj, xx, yy)
+    if not parcel_mask.any():
+        # Narrow parcel inside DEM bounds may miss cell centers; check positive-area overlap with cell boxes
+        c0 = max(0, int(math.floor((p_minx - minx) / dx)))
+        c1 = min(ncols - 1, int(math.floor((p_maxx - minx) / dx)))
+        r0 = max(0, int(math.floor((maxy - p_maxy) / dy)))
+        r1 = min(nrows - 1, int(math.floor((maxy - p_miny) / dy)))
+        prep_parcel = prep(parcel_proj)
+        for r in range(r0, r1 + 1):
+            y1 = maxy - r * dy
+            y0 = y1 - dy
+            for c in range(c0, c1 + 1):
+                if finite_mask[r, c]:
+                    x0 = minx + c * dx
+                    cell_box = box(x0, y0, x0 + dx, y1)
+                    if prep_parcel.intersects(cell_box) and float(cell_box.intersection(parcel_proj).area) > 1e-6:
+                        parcel_mask[r, c] = True
+    return xs, ys, xx, yy, parcel_mask
+
+
 def _build_metric_dem_grid(
     parcel_proj: Any,
     plane: Any,
@@ -192,6 +244,7 @@ def _build_metric_dem_grid(
     dem_path: str | Path | None = None,
     elevation_points: list[dict[str, Any]] | dict[str, Any] | None = None,
     dem_grid: dict[str, Any] | None = None,
+    allowed_root: str | Path | None = None,
 ) -> dict[str, Any] | None:
     """Build a bounded north-up metric DEM grid (`<= 96x96`) covering `parcel_proj`."""
     minx, miny, maxx, maxy = (float(v) for v in parcel_proj.bounds)
@@ -219,9 +272,13 @@ def _build_metric_dem_grid(
 
             g_minx, g_miny, g_maxx, g_maxy = minx, miny, maxx, maxy
             raw_bounds = dem_grid.get("bounds")
-            if isinstance(raw_bounds, (list, tuple)) and len(raw_bounds) == 4:
+            if raw_bounds is not None:
+                if not isinstance(raw_bounds, (list, tuple)) or len(raw_bounds) != 4:
+                    raise ValueError("dem_grid.bounds 必须为 4 元数值列表。")
+                if not all(_num(v) for v in raw_bounds):
+                    raise ValueError("dem_grid.bounds 必须为有限数值（不能为布尔值）。")
                 bx0, by0, bx1, by1 = (float(v) for v in raw_bounds)
-                if not all(math.isfinite(v) for v in (bx0, by0, bx1, by1)) or bx1 <= bx0 or by1 <= by0:
+                if bx1 <= bx0 or by1 <= by0:
                     raise ValueError("dem_grid.bounds 无效。")
                 grid_crs = str(dem_grid.get("crs") or "").strip().lower()
                 if grid_crs != "metric" and plane.src.is_geographic and (-180.0 <= bx0 <= bx1 <= 180.0 and -90.0 <= by0 <= by1 <= 90.0):
@@ -237,13 +294,19 @@ def _build_metric_dem_grid(
                 target_r = max(3, int(round(nrows * scale)))
                 target_c = max(3, int(round(ncols * scale)))
                 finite_mask = np.isfinite(arr)
-                fill_val = float(np.nanmedian(arr))
-                filled = np.where(finite_mask, arr, fill_val)
-                arr = zoom(filled, (target_r / nrows, target_c / ncols), order=1)
+                zoom_factors = (target_r / nrows, target_c / ncols)
+                weighted = np.where(finite_mask, arr, 0.0)
+                z_num = zoom(weighted, zoom_factors, order=1)
+                z_den = zoom(finite_mask.astype(np.float64), zoom_factors, order=1)
+                valid_zoom = z_den >= 0.5
+                arr = np.where(valid_zoom, z_num / np.where(valid_zoom, z_den, 1.0), np.nan)
                 nrows, ncols = arr.shape
 
             dx = (g_maxx - g_minx) / float(ncols)
             dy = (g_maxy - g_miny) / float(nrows)
+            _, _, _, _, parcel_mask = _compute_parcel_dem_mask(arr, g_minx, g_maxy, dx, dy, parcel_proj)
+            if not parcel_mask.any():
+                return None
             return {
                 "z": arr,
                 "minx": g_minx,
@@ -255,15 +318,18 @@ def _build_metric_dem_grid(
                 "source": "dem_grid",
             }
 
-    # Priority 2: GeoTIFF DEM via src.engines.map_relief._read
-    if dem_path is not None and str(dem_path).strip():
-        p = Path(dem_path)
-        if not p.is_file():
-            raise ValueError(f"DEM 文件不存在: {p}")
+    # Priority 2: GeoTIFF DEM via src.engines.map_relief._read (with path-traversal / root guard)
+    if dem_path is not None and not (isinstance(dem_path, str) and not dem_path.strip()):
+        resolved = _validate_dem_path(dem_path, allowed_root=allowed_root)
         from src.engines.map_relief import _read as read_dem_tiff
 
-        with p.open("rb") as fh:
-            elev_raw, dem_crs, x0, y0, r_dx, r_dy = read_dem_tiff(fh)
+        try:
+            with resolved.open("rb") as fh:
+                elev_raw, dem_crs, x0, y0, r_dx, r_dy = read_dem_tiff(fh)
+        except ValueError:
+            raise
+        except (OSError, ProjError, Image.DecompressionBombError) as exc:
+            raise ValueError(f"INVALID_DEM_GEOTIFF: 无法读取高程 GeoTIFF ({resolved.name})。") from exc
 
         target_cell = max(2.0, max(span_x, span_y) / 64.0)
         ncols = max(6, min(MAX_DEM_GRID_DIM, int(math.ceil(span_x / target_cell))))
@@ -274,8 +340,12 @@ def _build_metric_dem_grid(
         xs = minx + (np.arange(ncols) + 0.5) * dx
         ys = maxy - (np.arange(nrows) + 0.5) * dy
         xx, yy = np.meshgrid(xs, ys)
-        to_dem = Transformer.from_crs(plane.dst, dem_crs, always_xy=True)
-        dx_coords, dy_coords = to_dem.transform(xx, yy)
+        try:
+            to_dem = Transformer.from_crs(plane.dst, dem_crs, always_xy=True)
+            dx_coords, dy_coords = to_dem.transform(xx, yy, errcheck=True)
+        except ProjError as exc:
+            raise ValueError("DEM_CRS_TRANSFORM_ERROR: 高程 GeoTIFF 坐标系转换失败。") from exc
+
         sampled = map_coordinates(
             elev_raw.astype(np.float64),
             [(y0 - dy_coords) / r_dy, (dx_coords - x0) / r_dx],
@@ -283,8 +353,9 @@ def _build_metric_dem_grid(
             mode="constant",
             cval=np.nan,
         )
-        if not np.isfinite(sampled).any():
-            raise ValueError("DEM 栅格未覆盖当前地块范围。")
+        _, _, _, _, parcel_mask = _compute_parcel_dem_mask(sampled, minx, maxy, dx, dy, parcel_proj)
+        if not parcel_mask.any():
+            return None
         return {
             "z": sampled,
             "minx": minx,
@@ -312,7 +383,7 @@ def _build_metric_dem_grid(
             if not isinstance(item, dict):
                 continue
             props = dict(item.get("properties") or {}) if isinstance(item.get("properties"), dict) else {}
-            merged = {**item, **props}
+            merged = {**props, **{k: v for k, v in item.items() if v is not None}}
             z_raw = None
             for zk in ("z_m", "z", "elevation_m", "elevation", "elev_m"):
                 if zk in merged and merged[zk] is not None:
@@ -339,8 +410,15 @@ def _build_metric_dem_grid(
                 pts_xy.append((float(pt_geom.x), float(pt_geom.y)))
                 pts_z.append(z_val)
 
-        if len(pts_xy) < 3:
+        # Deduplicate coincident (x, y) coordinates (averaging z_m) to prevent QhullError
+        grouped_pts: dict[tuple[float, float], list[float]] = {}
+        for (px, py), zv in zip(pts_xy, pts_z, strict=True):
+            grouped_pts.setdefault((round(px, 6), round(py, 6)), []).append(zv)
+        if len(grouped_pts) < 3:
             return None
+
+        uniq_xy = list(grouped_pts.keys())
+        uniq_z = [sum(zs) / float(len(zs)) for zs in grouped_pts.values()]
 
         target_cell = max(2.0, max(span_x, span_y) / 36.0)
         ncols = max(8, min(MAX_DEM_GRID_DIM, int(math.ceil(span_x / target_cell))))
@@ -351,13 +429,20 @@ def _build_metric_dem_grid(
         ys = maxy - (np.arange(nrows) + 0.5) * dy
         xx, yy = np.meshgrid(xs, ys)
 
-        xy_arr = np.asarray(pts_xy, dtype=np.float64)
-        z_arr = np.asarray(pts_z, dtype=np.float64)
-        z_lin = griddata(xy_arr, z_arr, (xx, yy), method="linear")
+        xy_arr = np.asarray(uniq_xy, dtype=np.float64)
+        z_arr = np.asarray(uniq_z, dtype=np.float64)
         z_near = griddata(xy_arr, z_arr, (xx, yy), method="nearest")
-        z_interp = np.where(np.isfinite(z_lin), z_lin, z_near)
+        try:
+            z_lin = griddata(xy_arr, z_arr, (xx, yy), method="linear")
+            z_interp = np.where(np.isfinite(z_lin), z_lin, z_near)
+        except QhullError:
+            z_interp = z_near
+        arr = z_interp.astype(np.float64)
+        _, _, _, _, parcel_mask = _compute_parcel_dem_mask(arr, minx, maxy, dx, dy, parcel_proj)
+        if not parcel_mask.any():
+            return None
         return {
-            "z": z_interp.astype(np.float64),
+            "z": arr,
             "minx": minx,
             "miny": miny,
             "maxx": maxx,
@@ -434,15 +519,10 @@ def _analyze_d8_surface(
     dx, dy = float(dem["dx"]), float(dem["dy"])
     cell_area = dx * dy
 
-    xs = minx + (np.arange(ncols) + 0.5) * dx
-    ys = maxy - (np.arange(nrows) + 0.5) * dy
-    xx, yy = np.meshgrid(xs, ys)
-
+    xs, ys, xx, yy, parcel_mask = _compute_parcel_dem_mask(z, minx, maxy, dx, dy, parcel_proj)
     finite_mask = np.isfinite(z)
-    parcel_mask = finite_mask & contains_xy(parcel_proj, xx, yy)
     if not parcel_mask.any():
-        # Small/narrow parcel might miss cell centers; use bbox fallback inside finite DEM
-        parcel_mask = finite_mask.copy()
+        raise ValueError("DEM 栅格未覆盖当前地块范围。")
 
     imperv_mask = (
         parcel_mask & contains_xy(imperv_union, xx, yy)
@@ -495,8 +575,9 @@ def _analyze_d8_surface(
     parcel_z_vals = z[parcel_mask]
     low_z_q20 = float(np.percentile(parcel_z_vals, 20.0))
 
-    # 3. Inundation hotspots: topographic depressions (pond_depth >= 0.05m) OR low impermeable high-acc pockets
-    sink_mask = parcel_mask & (pond_depth >= 0.05) & (flow_acc >= 2.0)
+    # 3. Inundation hotspots: topographic depressions (pond_depth >= 0.05m, incl. flat-bottom centers)
+    #    OR low impermeable high-acc pockets
+    sink_mask = parcel_mask & (pond_depth >= 0.05)
     high_acc_thresh = max(5.0, 0.08 * n_parcel_cells)
     pocket_mask = (
         parcel_mask
@@ -648,6 +729,55 @@ def _analyze_d8_surface(
     }
 
 
+def _normalize_explicit_subcatchments(
+    subcatchments: list[dict[str, Any]] | dict[str, Any] | None,
+) -> list[dict[str, Any]] | None:
+    """Normalize explicit subcatchments (dicts or GeoJSON Features/FeatureCollection) enforcing <= 16."""
+    if subcatchments is None:
+        return None
+    if isinstance(subcatchments, dict) and subcatchments.get("type") == "FeatureCollection":
+        raw_list = list(subcatchments.get("features") or [])
+    elif isinstance(subcatchments, (list, tuple)):
+        raw_list = list(subcatchments)
+    else:
+        raise ValueError("subcatchments 必须为列表或 FeatureCollection。")
+
+    if not raw_list:
+        return None
+    if len(raw_list) > MAX_SUBCATCHMENTS:
+        raise ValueError(f"TOO_MANY_SUBCATCHMENTS: 显式子汇水区数量 ({len(raw_list)}) 超过上限 {MAX_SUBCATCHMENTS}。")
+
+    normalized: list[dict[str, Any]] = []
+    for idx, raw in enumerate(raw_list, start=1):
+        if not isinstance(raw, dict):
+            raise ValueError("subcatchments 元素必须为对象字典。")
+        props = raw.get("properties") if isinstance(raw.get("properties"), dict) else {}
+        # Top-level fields take precedence over GeoJSON properties
+        merged = {**props, **{k: v for k, v in raw.items() if k != "properties" and v is not None}}
+        raw_geom = raw if raw.get("type") == "Feature" else (raw["geometry"] if "geometry" in raw else raw)
+        geoms = extract_geometries(raw_geom, allowed_kinds=_POLY_KINDS)
+        if not geoms:
+            raise ValueError(f"subcatchments[{idx - 1}] 缺少有效面几何。")
+        geom = _ensure_valid(unary_union(geoms)) if len(geoms) > 1 else geoms[0]
+
+        sid = str(merged.get("id") or f"sub_{idx}").strip()[:48] or f"sub_{idx}"
+        slope_raw = merged.get("slope_pct")
+        imperv_raw = merged.get("imperv_pct")
+        lid_overrides: dict[str, float] = {}
+        for lid_key in ("bioretention_pct", "permeable_paving_pct", "green_roof_pct"):
+            if merged.get(lid_key) is not None:
+                lid_overrides[lid_key] = _parse_bounded_float(merged.get(lid_key), f"subcatchment.{lid_key}", 0.0, 100.0)
+
+        normalized.append({
+            "id": sid,
+            "geom": geom,
+            "explicit_slope_pct": float(slope_raw) if _num(slope_raw) and float(slope_raw) > 0.0 else None,
+            "explicit_imperv_pct": float(imperv_raw) if _num(imperv_raw) and 0.0 <= float(imperv_raw) <= 100.0 else None,
+            "lid_overrides": lid_overrides,
+        })
+    return normalized
+
+
 def _partition_subcatchments(
     parcel_proj: Any,
     *,
@@ -662,23 +792,39 @@ def _partition_subcatchments(
     items: list[dict[str, Any]] = []
 
     if explicit_subcatchments:
-        for idx, raw in enumerate(explicit_subcatchments[:MAX_SUBCATCHMENTS], start=1):
-            if not isinstance(raw, dict):
-                raise ValueError("subcatchments 元素必须为对象字典。")
-            raw_geom = raw.get("geometry") if "geometry" in raw else raw
-            geoms = extract_geometries(raw_geom, allowed_kinds=_POLY_KINDS)
-            poly_proj = _extract_polygonal(plane.project(unary_union(geoms)))
+        for raw in explicit_subcatchments:
+            poly_proj = _extract_polygonal(plane.project(raw["geom"]))
             if poly_proj is None or float(poly_proj.area) <= 1.0:
                 continue
-            sid = str(raw.get("id") or f"sub_{idx}").strip()[:48] or f"sub_{idx}"
-            slope_raw = raw.get("slope_pct")
-            imperv_raw = raw.get("imperv_pct")
             items.append({
-                "id": sid,
+                "id": raw["id"],
                 "poly": poly_proj,
-                "explicit_slope_pct": float(slope_raw) if _num(slope_raw) and float(slope_raw) >= 0.0 else None,
-                "explicit_imperv_pct": float(imperv_raw) if _num(imperv_raw) and 0.0 <= float(imperv_raw) <= 100.0 else None,
+                "explicit_slope_pct": raw["explicit_slope_pct"],
+                "explicit_imperv_pct": raw["explicit_imperv_pct"],
+                "lid_overrides": dict(raw.get("lid_overrides") or {}),
             })
+        # Enforce K in [2, 16]: split a single explicit polygon into 2 balanced halves preserving attributes
+        if len(items) == 1:
+            only = items[0]
+            s_minx, s_miny, s_maxx, s_maxy = (float(v) for v in only["poly"].bounds)
+            scx, scy = float(only["poly"].centroid.x), float(only["poly"].centroid.y)
+            if (s_maxx - s_minx) >= (s_maxy - s_miny):
+                halves = [box(s_minx, s_miny, scx, s_maxy), box(scx, s_miny, s_maxx, s_maxy)]
+            else:
+                halves = [box(s_minx, s_miny, s_maxx, scy), box(s_minx, scy, s_maxx, s_maxy)]
+            split_items: list[dict[str, Any]] = []
+            for h_idx, half in enumerate(halves, start=1):
+                clipped = _extract_polygonal(only["poly"].intersection(half))
+                if clipped is not None and float(clipped.area) > 1.0:
+                    split_items.append({
+                        "id": f"{only['id']}_{h_idx}",
+                        "poly": clipped,
+                        "explicit_slope_pct": only["explicit_slope_pct"],
+                        "explicit_imperv_pct": only["explicit_imperv_pct"],
+                        "lid_overrides": dict(only["lid_overrides"]),
+                    })
+            if len(split_items) >= MIN_SUBCATCHMENTS:
+                items = split_items
     else:
         minx, miny, maxx, maxy = (float(v) for v in parcel_proj.bounds)
         span_x = max(1.0, maxx - minx)
@@ -706,6 +852,7 @@ def _partition_subcatchments(
                         "poly": clipped,
                         "explicit_slope_pct": None,
                         "explicit_imperv_pct": None,
+                        "lid_overrides": {},
                     })
                     idx += 1
 
@@ -725,6 +872,7 @@ def _partition_subcatchments(
                         "poly": clipped,
                         "explicit_slope_pct": None,
                         "explicit_imperv_pct": None,
+                        "lid_overrides": {},
                     })
 
     if not items:
@@ -732,7 +880,7 @@ def _partition_subcatchments(
 
     # Enrich each subcatchment with exact imperviousness, slope, and elevation
     enriched: list[dict[str, Any]] = []
-    for item in items[:MAX_SUBCATCHMENTS]:
+    for item in items:
         poly = item["poly"]
         area_m2 = float(poly.area)
 
@@ -782,6 +930,7 @@ def _partition_subcatchments(
             "raw_imperv_pct": raw_imperv_pct,
             "slope_pct": slope_pct,
             "mean_elevation_m": mean_elev,
+            "lid_overrides": item.get("lid_overrides") or {},
         })
 
     # Order upstream -> downstream by descending elevation (deterministic tie-break by id)
@@ -910,6 +1059,10 @@ def _run_pyswmm_multi_subcatchment(
     xsec_lines: list[str] = ["[XSECTIONS]"]
 
     n_subs = len(sub_models)
+    total_area_ha = sum(max(0.05, sm["area_ha"]) for sm in sub_models)
+    conduit_diam_m = max(1.5, min(6.0, math.sqrt(max(total_area_ha, 0.01)) * 0.6))
+    junc_max_depth_m = max(4.0, round(conduit_diam_m + 1.5, 2))
+    inv_step_m = max(1.2, round(conduit_diam_m * 0.4, 2))
     branches = ("PRE", "POST", "LID")
 
     for br in branches:
@@ -918,8 +1071,8 @@ def _run_pyswmm_multi_subcatchment(
         for idx, sm in enumerate(sub_models):
             s_name = f"{br}_S{idx + 1}"
             j_name = f"{br}_J{idx + 1}"
-            inv_elev = round((n_subs - idx) * 1.2, 2)
-            junc_lines.append(f"{j_name:<16} {inv_elev:<10.2f} 4.0        0          0          0")
+            inv_elev = round((n_subs - idx) * inv_step_m, 2)
+            junc_lines.append(f"{j_name:<16} {inv_elev:<10.2f} {junc_max_depth_m:<10.2f} 0          0          0")
 
             area_ha = max(0.05, sm["area_ha"])
             width_m = max(10.0, math.sqrt(sm["area_m2"]))
@@ -959,7 +1112,7 @@ def _run_pyswmm_multi_subcatchment(
             cond_lines.append(
                 f"{c_name:<16} {j_name:<16} {to_node:<16} {c_len:<8.2f} 0.013      0          0          0          0"
             )
-            xsec_lines.append(f"{c_name:<16} CIRCULAR         1.50       0          0          0          1")
+            xsec_lines.append(f"{c_name:<16} CIRCULAR         {conduit_diam_m:<10.2f} 0          0          0          1")
 
     ts_lines = ["[TIMESERIES]"]
     for t_str, val in hyetograph:
@@ -1096,13 +1249,14 @@ def solve_spatial_sponge_hydrology(
     dem_path: str | Path | None = None,
     elevation_points: list[dict[str, Any]] | dict[str, Any] | None = None,
     dem_grid: dict[str, Any] | None = None,
-    subcatchments: list[dict[str, Any]] | None = None,
+    subcatchments: list[dict[str, Any]] | dict[str, Any] | None = None,
     lid_ratios: dict[str, Any] | None = None,
     design_storm_mm: float = 80.0,
     storm_duration_hr: float = 2.0,
     target_control_rate_pct: float = 75.0,
     crs: str = "EPSG:4326",
     analysis_crs: str | None = "auto",
+    allowed_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Multi-subcatchment DEM D8 hydrology, sink inundation hotspots, and PySWMM5 runoff routing."""
     storm_mm = _parse_bounded_float(design_storm_mm, "design_storm_mm", 1.0, 2000.0)
@@ -1154,30 +1308,33 @@ def solve_spatial_sponge_hydrology(
         allowed_kinds=("LineString", "MultiLineString", "Polygon", "MultiPolygon"),
         default_prefix="road",
     )
+    norm_subcatchments = _normalize_explicit_subcatchments(subcatchments)
 
-    plane_geoms = [parcel_raw, *(b["geom"] for b in bldg_items), *(r["geom"] for r in road_items)]
+    plane_geoms = [
+        parcel_raw,
+        *(b["geom"] for b in bldg_items),
+        *(r["geom"] for r in road_items),
+        *((sc["geom"] for sc in norm_subcatchments) if norm_subcatchments else ()),
+    ]
     plane = build_analysis_plane(plane_geoms, crs=crs, analysis_crs=norm_crs)
     crs_str = plane.dst.to_string()
     parcel_proj = _extract_polygonal(plane.project(parcel_raw))
     if parcel_proj is None or float(parcel_proj.area) <= 1.0:
         raise ValueError("INVALID_PARCEL_BOUNDARY")
 
-    # Build metric DEM if provided
+    # Build metric DEM if provided (validates parcel overlap, path traversal, and NaN holes)
     dem = _build_metric_dem_grid(
         parcel_proj,
         plane,
         dem_path=dem_path,
         elevation_points=elevation_points,
         dem_grid=dem_grid,
+        allowed_root=allowed_root,
     )
 
     has_explicit_slopes = bool(
-        isinstance(subcatchments, (list, tuple))
-        and len(subcatchments) >= 1
-        and all(
-            isinstance(sc, dict) and _num(sc.get("slope_pct")) and float(sc["slope_pct"]) > 0.0
-            for sc in subcatchments
-        )
+        norm_subcatchments
+        and all(sc["explicit_slope_pct"] is not None for sc in norm_subcatchments)
     )
 
     # Strict C3 honesty: no terrain AND no explicit subcatchment slopes -> insufficient_data
@@ -1226,18 +1383,19 @@ def solve_spatial_sponge_hydrology(
     # Spatial subcatchments + LID parameters
     sub_models = _partition_subcatchments(
         parcel_proj,
-        explicit_subcatchments=subcatchments,
+        explicit_subcatchments=norm_subcatchments,
         plane=plane,
         bldg_union=bldg_union,
         road_union=road_union,
         dem_analysis=dem_analysis,
     )
     for sm in sub_models:
+        ov = sm.get("lid_overrides") or {}
         lid_info = _apply_lid_to_subcatchment(
             sm,
-            bioretention_pct=bio_pct,
-            permeable_paving_pct=perm_pct,
-            green_roof_pct=green_pct,
+            bioretention_pct=float(ov.get("bioretention_pct", bio_pct)),
+            permeable_paving_pct=float(ov.get("permeable_paving_pct", perm_pct)),
+            green_roof_pct=float(ov.get("green_roof_pct", green_pct)),
         )
         sm.update(lid_info)
 
@@ -1466,6 +1624,11 @@ def _classify_fai_tier(fai: float) -> str:
     return "wind_blocking"
 
 
+@lru_cache(maxsize=32)
+def _cached_transformer(src_crs: str, dst_crs: str) -> Transformer:
+    return Transformer.from_crs(src_crs, dst_crs, always_xy=True)
+
+
 def solve_wind_ventilation_corridor(
     buildings: list[dict[str, Any]] | dict[str, Any] | None,
     *,
@@ -1535,25 +1698,41 @@ def solve_wind_ventilation_corridor(
 
     parcel_proj = _extract_polygonal(plane.project(parcel_raw)) if parcel_raw is not None else None
     projected_buildings: list[dict[str, Any]] = []
-    for item in bldg_items:
-        bp = _extract_polygonal(plane.project(item["geom"]))
-        if bp is None or float(bp.area) <= 0.1:
-            continue
-        h_m = _extract_building_height_m(item["props"])
-        projected_buildings.append({
-            "id": item["id"],
-            "geom": bp,
-            "area_m2": float(bp.area),
-            "height_m": h_m,
-        })
+    if bldg_items:
+        raw_b_geoms = [item["geom"] for item in bldg_items]
+        if parcel_proj is None:
+            # Validate CRS/seam bounds via r0.spatial plane on anchor building when parcel is omitted
+            _ = plane.project(raw_b_geoms[0])
+        if plane.src == plane.dst:
+            proj_b_geoms = raw_b_geoms
+        else:
+            fwd_tf = _cached_transformer(plane.src.to_string(), plane.dst.to_string())
 
-    # Determine metric study extent
-    extent_parts = [b["geom"] for b in projected_buildings]
+            def _tf_xy(coords: np.ndarray) -> np.ndarray:
+                tx, ty = fwd_tf.transform(coords[:, 0], coords[:, 1])
+                return np.column_stack((tx, ty))
+
+            proj_b_geoms = shapely_transform(raw_b_geoms, _tf_xy).tolist()
+
+        for item, pg in zip(bldg_items, proj_b_geoms, strict=True):
+            bp = _extract_polygonal(pg)
+            if bp is None or float(bp.area) <= 0.1:
+                continue
+            h_m = _extract_building_height_m(item["props"])
+            projected_buildings.append({
+                "id": item["id"],
+                "geom": bp,
+                "area_m2": float(bp.area),
+                "height_m": h_m,
+            })
+
+    # Determine metric study extent: anchor strictly on parcel_proj when supplied
+    # so distant out-of-parcel context buildings cannot inflate grid resolution
     if parcel_proj is not None:
-        extent_parts.append(parcel_proj)
-    extent_union = unary_union(extent_parts)
-    minx, miny, maxx, maxy = (float(v) for v in extent_union.bounds)
-    if parcel_proj is None:
+        minx, miny, maxx, maxy = (float(v) for v in parcel_proj.bounds)
+    else:
+        extent_union = unary_union([b["geom"] for b in projected_buildings])
+        minx, miny, maxx, maxy = (float(v) for v in extent_union.bounds)
         pad = max(20.0, req_cell_size * 0.5)
         minx -= pad
         miny -= pad
@@ -1581,67 +1760,83 @@ def solve_wind_ventilation_corridor(
         )
         bldg_weighted_af.append(weighted_af)
 
-    # Build grid cells (north-up indexing: row 0 = northmost)
-    cell_polys: list[list[Any]] = []
-    cell_centers: list[list[tuple[float, float]]] = []
-    active_mask = np.zeros((ny_cells, nx_cells), dtype=bool)
+    # Build grid centers & corners + fast vectorized active mask (north-up indexing: row 0 = northmost)
+    x_edges = minx + np.arange(nx_cells + 1, dtype=np.float64) * dx
+    y_edges = maxy - np.arange(ny_cells + 1, dtype=np.float64) * dy
+    ex_grid, ey_grid = np.meshgrid(x_edges, y_edges)
+    cx_arr = x_edges[:-1] + 0.5 * dx
+    cy_arr = y_edges[:-1] - 0.5 * dy
+    cx_grid, cy_grid = np.meshgrid(cx_arr, cy_arr)
+
+    bbox_area = span_x * span_y
+    if parcel_proj is None or abs(float(parcel_proj.area) - bbox_area) <= 1e-3 * bbox_area:
+        active_mask = np.ones((ny_cells, nx_cells), dtype=bool)
+    else:
+        center_in = contains_xy(parcel_proj, cx_grid, cy_grid)
+        corner_in = contains_xy(parcel_proj, ex_grid, ey_grid)
+        active_mask = (
+            center_in
+            | corner_in[:-1, :-1]
+            | corner_in[:-1, 1:]
+            | corner_in[1:, :-1]
+            | corner_in[1:, 1:]
+        )
+        if not active_mask.any():
+            active_mask = np.ones((ny_cells, nx_cells), dtype=bool)
+
     fai_grid = np.zeros((ny_cells, nx_cells), dtype=np.float64)
 
-    for r in range(ny_cells):
-        row_polys: list[Any] = []
-        row_centers: list[tuple[float, float]] = []
-        y1 = maxy - r * dy
-        y0 = y1 - dy
-        cy = 0.5 * (y0 + y1)
-        for c in range(nx_cells):
-            x0 = minx + c * dx
-            x1 = x0 + dx
-            cx = 0.5 * (x0 + x1)
-            cp = box(x0, y0, x1, y1)
-            row_polys.append(cp)
-            row_centers.append((cx, cy))
-            if parcel_proj is None or cp.intersects(parcel_proj):
-                active_mask[r, c] = True
-        cell_polys.append(row_polys)
-        cell_centers.append(row_centers)
-
-    # Apportion building frontal area across intersecting cells by exact footprint area share (no double-counting!)
+    # Apportion building frontal area directly over each building's overlapping cell index window
+    # using GEOS clip_by_rect (zero box() allocations, preserves exact total frontal area without double-counting)
     cell_bldg_contribs: dict[tuple[int, int], list[tuple[str, float]]] = {}
-    if projected_buildings:
-        b_geoms = [b["geom"] for b in projected_buildings]
-        tree = STRtree(b_geoms)
-        for r in range(ny_cells):
-            for c in range(nx_cells):
+    for bi, b in enumerate(projected_buildings):
+        bx0, by0, bx1, by1 = (float(v) for v in b["geom"].bounds)
+        if bx1 <= minx or bx0 >= maxx or by1 <= miny or by0 >= maxy:
+            continue
+        c0 = max(0, int(math.floor((bx0 - minx) / dx)))
+        c1 = min(nx_cells - 1, int(math.floor((bx1 - minx - 1e-9) / dx)))
+        r0 = max(0, int(math.floor((maxy - by1) / dy)))
+        r1 = min(ny_cells - 1, int(math.floor((maxy - by0 - 1e-9) / dy)))
+        if c1 < c0 or r1 < r0:
+            continue
+
+        af_total = bldg_weighted_af[bi]
+        if c0 == c1 and r0 == r1 and bx0 >= minx and bx1 <= maxx and by0 >= miny and by1 <= maxy:
+            if active_mask[r0, c0]:
+                delta_fai = af_total / cell_area
+                fai_grid[r0, c0] += delta_fai
+                cell_bldg_contribs.setdefault((r0, c0), []).append((b["id"], delta_fai))
+            continue
+
+        b_geom = b["geom"]
+        b_area = b["area_m2"]
+        for r in range(r0, r1 + 1):
+            y1 = float(y_edges[r])
+            y0 = float(y_edges[r + 1])
+            for c in range(c0, c1 + 1):
                 if not active_mask[r, c]:
                     continue
-                cp = cell_polys[r][c]
-                hit_indices = tree.query(cp, predicate="intersects")
-                if len(hit_indices) == 0:
+                x0 = float(x_edges[c])
+                x1 = float(x_edges[c + 1])
+                clipped = clip_by_rect(b_geom, x0, y0, x1, y1)
+                inter_area = float(clipped.area)
+                if inter_area <= 1e-6:
                     continue
-                cell_af = 0.0
-                contribs: list[tuple[str, float]] = []
-                for b_idx in hit_indices:
-                    bi = int(b_idx)
-                    b = projected_buildings[bi]
-                    inter_area = float(cp.intersection(b["geom"]).area)
-                    if inter_area <= 1e-6:
-                        continue
-                    share = min(1.0, inter_area / b["area_m2"])
-                    af_share = bldg_weighted_af[bi] * share
-                    cell_af += af_share
-                    contribs.append((b["id"], af_share / cell_area))
-                fai_grid[r, c] = cell_af / cell_area
-                if contribs:
-                    cell_bldg_contribs[(r, c)] = contribs
+                share = min(1.0, inter_area / b_area)
+                delta_fai = (af_total * share) / cell_area
+                fai_grid[r, c] += delta_fai
+                cell_bldg_contribs.setdefault((r, c), []).append((b["id"], delta_fai))
 
-    active_cells = [(r, c) for r in range(ny_cells) for c in range(nx_cells) if active_mask[r, c]]
-    active_fais = [float(fai_grid[r, c]) for r, c in active_cells]
-    mean_fai = round(sum(active_fais) / float(max(1, len(active_fais))), 4)
-    max_fai = round(max(active_fais) if active_fais else 0.0, 4)
+    active_rows, active_cols = np.nonzero(active_mask)
+    active_cells = list(zip(active_rows.tolist(), active_cols.tolist(), strict=True))
+    active_fais = fai_grid[active_mask]
+    mean_fai = round(float(active_fais.mean()) if active_fais.size > 0 else 0.0, 4)
+    max_fai = round(float(active_fais.max()) if active_fais.size > 0 else 0.0, 4)
     stagnation_cells = [(r, c) for r, c in active_cells if float(fai_grid[r, c]) > 0.50 + 1e-9]
     stagnation_count = len(stagnation_cells)
 
-    if max_fai > 0.50 + 1e-9 or mean_fai > 0.45 + 1e-9:
+    # Align QX/T 437-2018 tiers strictly with _classify_fai_tier (<=0.35 smooth, 0.35-0.50 moderate, >0.50 wind_blocking)
+    if max_fai > 0.50 + 1e-9:
         ventilation_tier = "wind_blocking"
         status = "blocked"
         reason_code = "WIND_VENTILATION_BLOCKED"
@@ -1654,12 +1849,9 @@ def solve_wind_ventilation_corridor(
         status = "ok"
         reason_code = "OK"
 
-    # Rank top wind-blocking buildings contributing to >0.50 stagnation cells (or >0.35 if mean_fai blocked)
+    # Rank top wind-blocking buildings contributing to >0.50 stagnation cells
     blocker_scores: dict[str, float] = {}
-    target_cells = stagnation_cells if stagnation_cells else [
-        (r, c) for r, c in active_cells if float(fai_grid[r, c]) > 0.35 + 1e-9
-    ]
-    for rc in target_cells:
+    for rc in stagnation_cells:
         for bid, contrib in cell_bldg_contribs.get(rc, ()):
             blocker_scores[bid] = blocker_scores.get(bid, 0.0) + contrib
     wind_blocking_ids = [
@@ -1667,106 +1859,147 @@ def solve_wind_ventilation_corridor(
         for bid, _ in sorted(blocker_scores.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
     ]
 
-    # Build 8-connected NetworkX graph and solve Dijkstra LCP ventilation corridors
+    # Select upwind/downwind boundary terminals cleanly without diagonal corner-cutting
     dom_deg = max(sectors, key=lambda s: s[1])[0]
     dom_rad = math.radians(dom_deg)
     ux, uy = math.sin(dom_rad), math.cos(dom_rad)
 
     upwind_nodes: list[tuple[int, int]] = []
     downwind_nodes: list[tuple[int, int]] = []
-    for r, c in active_cells:
-        is_up = False
-        is_dn = False
-        if uy > 0.25:
-            if r == 0:
-                is_up = True
-            if r == ny_cells - 1:
-                is_dn = True
-        elif uy < -0.25:
-            if r == ny_cells - 1:
-                is_up = True
-            if r == 0:
-                is_dn = True
-        if ux > 0.25:
-            if c == nx_cells - 1:
-                is_up = True
-            if c == 0:
-                is_dn = True
-        elif ux < -0.25:
-            if c == 0:
-                is_up = True
-            if c == nx_cells - 1:
-                is_dn = True
-        if is_up and not is_dn:
-            upwind_nodes.append((r, c))
-        elif is_dn and not is_up:
-            downwind_nodes.append((r, c))
+    if min(abs(ux), abs(uy)) <= 0.25:
+        # Near-cardinal wind: single opposing upwind vs downwind edge of active cells
+        if abs(uy) >= abs(ux):
+            up_r = 0 if uy > 0.0 else ny_cells - 1
+            dn_r = ny_cells - 1 if uy > 0.0 else 0
+            upwind_nodes = [(up_r, c) for c in range(nx_cells) if active_mask[up_r, c]]
+            downwind_nodes = [(dn_r, c) for c in range(nx_cells) if active_mask[dn_r, c]]
+        else:
+            up_c = nx_cells - 1 if ux > 0.0 else 0
+            dn_c = 0 if ux > 0.0 else nx_cells - 1
+            upwind_nodes = [(r, up_c) for r in range(ny_cells) if active_mask[r, up_c]]
+            downwind_nodes = [(r, dn_c) for r in range(ny_cells) if active_mask[r, dn_c]]
 
-    # Fallback for irregular parcel masks not touching outer grid boundary
+    # Diagonal winds OR irregular parcel masks: select opposite extreme active boundary cells along projection p
     if not upwind_nodes or not downwind_nodes:
-        projs = [((cell_centers[r][c][0] * ux + cell_centers[r][c][1] * uy), (r, c)) for r, c in active_cells]
-        projs.sort(key=lambda t: t[0])
-        k_edge = max(1, len(projs) // 5)
-        downwind_nodes = [rc for _, rc in projs[:k_edge]]
-        upwind_nodes = [rc for _, rc in projs[-k_edge:]]
+        boundary_cells: list[tuple[int, int]] = []
+        for r, c in active_cells:
+            if (
+                r == 0
+                or r == ny_cells - 1
+                or c == 0
+                or c == nx_cells - 1
+                or not active_mask[r - 1, c]
+                or not active_mask[r + 1, c]
+                or not active_mask[r, c - 1]
+                or not active_mask[r, c + 1]
+            ):
+                boundary_cells.append((r, c))
+        if not boundary_cells:
+            boundary_cells = active_cells
+
+        cx_l = cx_arr.tolist()
+        cy_l = cy_arr.tolist()
+        b_projs = [((cx_l[c] * ux + cy_l[r] * uy), (r, c)) for r, c in boundary_cells]
+        b_projs.sort(key=lambda t: t[0])
+        if len(b_projs) >= 2:
+            p_min = b_projs[0][0]
+            p_max = b_projs[-1][0]
+            p_span = max(0.0, p_max - p_min)
+            up_thresh = p_max - 0.15 * p_span
+            dn_thresh = p_min + 0.15 * p_span
+            upwind_nodes = [rc for pv, rc in b_projs if pv >= up_thresh - 1e-9]
+            up_set = set(upwind_nodes)
+            downwind_nodes = [rc for pv, rc in b_projs if pv <= dn_thresh + 1e-9 and rc not in up_set]
+            if not downwind_nodes:
+                downwind_nodes = [rc for _, rc in b_projs if rc not in up_set][:1]
+
+    # Build 8-connected NetworkX graph using flat integer node IDs (u = r * nx_cells + c)
+    up_id, dn_id = -1, -2
+    c_flat = (0.05 + fai_grid * fai_grid).ravel().tolist()
+    act_flat = active_mask.ravel().tolist()
+    diag_dist = math.hypot(dx, dy)
+    edges: list[tuple[int, int, float]] = []
+    for r, c in active_cells:
+        u = r * nx_cells + c
+        cu = c_flat[u]
+        if c + 1 < nx_cells and act_flat[u + 1]:
+            edges.append((u, u + 1, 0.5 * (cu + c_flat[u + 1]) * dx))
+        if r + 1 < ny_cells:
+            d = u + nx_cells
+            if act_flat[d]:
+                edges.append((u, d, 0.5 * (cu + c_flat[d]) * dy))
+            if c > 0 and act_flat[d - 1]:
+                edges.append((u, d - 1, 0.5 * (cu + c_flat[d - 1]) * diag_dist))
+            if c + 1 < nx_cells and act_flat[d + 1]:
+                edges.append((u, d + 1, 0.5 * (cu + c_flat[d + 1]) * diag_dist))
+    for r, c in upwind_nodes:
+        edges.append((up_id, r * nx_cells + c, 0.0))
+    for r, c in downwind_nodes:
+        edges.append((dn_id, r * nx_cells + c, 0.0))
 
     G = nx.Graph()
-    for r, c in active_cells:
-        G.add_node((r, c))
-    for r, c in active_cells:
-        cu = 0.05 + float(fai_grid[r, c]) ** 2
-        for dr, dc in _D8_OFFSETS:
-            nr, nc = r + dr, c + dc
-            if 0 <= nr < ny_cells and 0 <= nc < nx_cells and active_mask[nr, nc] and (nr, nc) > (r, c):
-                cv = 0.05 + float(fai_grid[nr, nc]) ** 2
-                dist = math.hypot(dr * dy, dc * dx)
-                G.add_edge((r, c), (nr, nc), weight=0.5 * (cu + cv) * dist)
-
-    for rc in upwind_nodes:
-        G.add_edge("__UPWIND__", rc, weight=0.0)
-    for rc in downwind_nodes:
-        G.add_edge("__DOWNWIND__", rc, weight=0.0)
+    G.add_weighted_edges_from(edges)
 
     corridors: list[dict[str, Any]] = []
-    if upwind_nodes and downwind_nodes and nx.has_path(G, "__UPWIND__", "__DOWNWIND__"):
-        primary_raw = nx.shortest_path(G, "__UPWIND__", "__DOWNWIND__", weight="weight")
-        primary_cells = [n for n in primary_raw if isinstance(n, tuple)]
-        if len(primary_cells) >= 2:
-            corridors.append(_format_corridor("primary_corridor", 1, primary_cells, G, fai_grid, cell_centers, plane))
+    if upwind_nodes and downwind_nodes:
+        try:
+            primary_raw = nx.dijkstra_path(G, up_id, dn_id, weight="weight")
+        except nx.NetworkXNoPath:
+            primary_raw = []
+        primary_ids = [n for n in primary_raw if n >= 0]
+        if len(primary_ids) >= 2:
+            corridors.append(
+                _format_corridor("primary_corridor", 1, primary_ids, nx_cells, G, fai_grid, cx_arr, cy_arr, plane)
+            )
 
-            # Secondary corridor: penalize primary path edges to discover an alternative branch
-            G_sec = G.copy()
-            primary_set = set(primary_cells)
-            for u, v, data in G_sec.edges(data=True):
-                if u in primary_set or v in primary_set:
-                    data["weight"] = float(data["weight"]) * 5.0
-            if nx.has_path(G_sec, "__UPWIND__", "__DOWNWIND__"):
-                sec_raw = nx.shortest_path(G_sec, "__UPWIND__", "__DOWNWIND__", weight="weight")
-                sec_cells = [n for n in sec_raw if isinstance(n, tuple)]
-                if len(sec_cells) >= 2:
-                    distinct_ratio = len(set(sec_cells) - primary_set) / float(len(sec_cells))
-                    if distinct_ratio >= 0.40:
-                        corridors.append(
-                            _format_corridor("secondary_corridor", 2, sec_cells, G, fai_grid, cell_centers, plane)
-                        )
+            # Secondary corridor: scale weights in-place (avoids O(V+E) G.copy()), run Dijkstra, then restore
+            primary_set = set(primary_ids)
+            modified_edges: list[tuple[int, int, float]] = []
+            seen_mod: set[tuple[int, int]] = set()
+            for p_node in primary_set:
+                for nbr, edata in G[p_node].items():
+                    ekey = (p_node, nbr) if p_node <= nbr else (nbr, p_node)
+                    if ekey in seen_mod:
+                        continue
+                    seen_mod.add(ekey)
+                    old_w = float(edata["weight"])
+                    modified_edges.append((p_node, nbr, old_w))
+                    edata["weight"] = old_w * 5.0
+            try:
+                sec_raw = nx.dijkstra_path(G, up_id, dn_id, weight="weight")
+            except nx.NetworkXNoPath:
+                sec_raw = []
+            finally:
+                for u_n, v_n, old_w in modified_edges:
+                    G[u_n][v_n]["weight"] = old_w
 
-    # Vectorized single-pass inverse projection for all grid cell corners (< 1 ms even at 40x40)
-    x_edges = minx + np.arange(nx_cells + 1, dtype=np.float64) * dx
-    y_edges = maxy - np.arange(ny_cells + 1, dtype=np.float64) * dy
-    ex_grid, ey_grid = np.meshgrid(x_edges, y_edges)
+            sec_ids = [n for n in sec_raw if n >= 0]
+            if len(sec_ids) >= 2:
+                distinct_ratio = len(set(sec_ids) - primary_set) / float(len(sec_ids))
+                if distinct_ratio >= 0.40:
+                    corridors.append(
+                        _format_corridor("secondary_corridor", 2, sec_ids, nx_cells, G, fai_grid, cx_arr, cy_arr, plane)
+                    )
+
+    # Vectorized single-pass inverse projection + NumPy rounding for all grid cell corners (< 2 ms at 40x40)
     if plane.dst == plane.src:
         out_x, out_y = ex_grid, ey_grid
     else:
-        inv_tf = Transformer.from_crs(plane.dst, plane.src, always_xy=True)
+        inv_tf = _cached_transformer(plane.dst.to_string(), plane.src.to_string())
         out_x, out_y = inv_tf.transform(ex_grid, ey_grid)
+
+    ox_l = np.round(out_x, 7).tolist()
+    oy_l = np.round(out_y, 7).tolist()
+    fai_l = np.round(fai_grid, 4).tolist()
+    cell_area_r = round(cell_area, 2)
 
     overlay_features: list[dict[str, Any]] = []
     for r, c in active_cells:
-        fai_val = round(float(fai_grid[r, c]), 4)
-        p00 = [round(float(out_x[r + 1, c]), 7), round(float(out_y[r + 1, c]), 7)]
-        p10 = [round(float(out_x[r + 1, c + 1]), 7), round(float(out_y[r + 1, c + 1]), 7)]
-        p11 = [round(float(out_x[r, c + 1]), 7), round(float(out_y[r, c + 1]), 7)]
-        p01 = [round(float(out_x[r, c]), 7), round(float(out_y[r, c]), 7)]
+        fai_val = fai_l[r][c]
+        p00 = [ox_l[r + 1][c], oy_l[r + 1][c]]
+        p10 = [ox_l[r + 1][c + 1], oy_l[r + 1][c + 1]]
+        p11 = [ox_l[r][c + 1], oy_l[r][c + 1]]
+        p01 = [ox_l[r][c], oy_l[r][c]]
         overlay_features.append({
             "type": "Feature",
             "geometry": {"type": "Polygon", "coordinates": [[p00, p10, p11, p01, p00]]},
@@ -1777,7 +2010,7 @@ def solve_wind_ventilation_corridor(
                 "col": c,
                 "fai": fai_val,
                 "tier": _classify_fai_tier(fai_val),
-                "cell_area_m2": round(cell_area, 2),
+                "cell_area_m2": cell_area_r,
             },
         })
     for corr in corridors:
@@ -1821,20 +2054,22 @@ def solve_wind_ventilation_corridor(
 def _format_corridor(
     corridor_id: str,
     rank: int,
-    cells: list[tuple[int, int]],
+    node_ids: list[int],
+    nx_cells: int,
     graph: nx.Graph,
     fai_grid: np.ndarray,
-    cell_centers: list[list[tuple[float, float]]],
+    cx_arr: np.ndarray,
+    cy_arr: np.ndarray,
     plane: Any,
 ) -> dict[str, Any]:
-    coords = [cell_centers[r][c] for r, c in cells]
+    coords = [(float(cx_arr[nid % nx_cells]), float(cy_arr[nid // nx_cells])) for nid in node_ids]
     line = LineString(coords)
-    fais = [float(fai_grid[r, c]) for r, c in cells]
-    cost = sum(float(graph[cells[i]][cells[i + 1]]["weight"]) for i in range(len(cells) - 1))
+    fais = [float(fai_grid[nid // nx_cells, nid % nx_cells]) for nid in node_ids]
+    cost = sum(float(graph[node_ids[i]][node_ids[i + 1]]["weight"]) for i in range(len(node_ids) - 1))
     return {
         "corridor_id": corridor_id,
         "rank": rank,
-        "cell_count": len(cells),
+        "cell_count": len(node_ids),
         "length_m": round(float(line.length), 2),
         "mean_fai": round(sum(fais) / float(len(fais)), 4),
         "max_fai": round(max(fais), 4),
