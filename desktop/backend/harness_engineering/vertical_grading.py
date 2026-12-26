@@ -302,6 +302,30 @@ def _iter_linestrings(geom: Any) -> list[LineString]:
     return []
 
 
+def _first_present(item: dict[str, Any], props: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    """Look up the first non-empty key in top-level `item` before falling back to `props`."""
+    for container in (item, props):
+        for key in keys:
+            if key in container:
+                val = container[key]
+                if val is None:
+                    continue
+                if isinstance(val, str) and not val.strip():
+                    continue
+                return val
+    return None
+
+
+def _safe_json_dict(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def _validate_dem_path(dem_path: str | Path, *, allowed_root: str | Path | None = None) -> Path:
     if isinstance(dem_path, bool) or not isinstance(dem_path, (str, Path)):
         raise ValueError("INVALID_DEM_PATH: dem_path 必须为有效文件路径。")
@@ -312,8 +336,9 @@ def _validate_dem_path(dem_path: str | Path, *, allowed_root: str | Path | None 
     p = Path(raw_str)
     if ".." in p.parts:
         raise ValueError("DEM_PATH_TRAVERSAL: DEM 文件路径不允许包含上级跳转（..）。")
-    if p.is_symlink() or p.is_junction():
-        raise ValueError("DEM_PATH_SYMLINK_FORBIDDEN: 禁止读取符号链接或目录联接 DEM。")
+    for candidate in (p, *p.parents):
+        if candidate.is_symlink() or candidate.is_junction():
+            raise ValueError("DEM_PATH_SYMLINK_FORBIDDEN: 禁止读取符号链接或目录联接 DEM。")
 
     try:
         resolved = p.resolve()
@@ -802,6 +827,34 @@ def compute_horn_slope_aspect(
     dz_dx = ((ne + 2.0 * e + se) - (nw + 2.0 * w + sw)) / (8.0 * cell)
     dz_dy = ((nw + 2.0 * n + ne) - (sw + 2.0 * s + se)) / (8.0 * cell)
 
+    # For valid finite cells bordering NaN (e.g. tightly-clipped small rasters),
+    # fall back to finite centered or one-sided orthogonal axial differences.
+    c = zp[1:-1, 1:-1]
+    c_fin = np.isfinite(c)
+    e_fin, w_fin = np.isfinite(e), np.isfinite(w)
+    n_fin, s_fin = np.isfinite(n), np.isfinite(s)
+    with np.errstate(invalid="ignore"):
+        fb_dx = np.where(
+            e_fin & w_fin,
+            (e - w) / (2.0 * cell),
+            np.where(
+                e_fin & c_fin,
+                (e - c) / cell,
+                np.where(w_fin & c_fin, (c - w) / cell, np.nan),
+            ),
+        )
+        fb_dy = np.where(
+            n_fin & s_fin,
+            (n - s) / (2.0 * cell),
+            np.where(
+                n_fin & c_fin,
+                (n - c) / cell,
+                np.where(s_fin & c_fin, (c - s) / cell, np.nan),
+            ),
+        )
+    dz_dx = np.where(c_fin, np.where(np.isfinite(dz_dx), dz_dx, fb_dx), np.nan)
+    dz_dy = np.where(c_fin, np.where(np.isfinite(dz_dy), dz_dy, fb_dy), np.nan)
+
     slope_ratio = np.hypot(dz_dx, dz_dy)
     slope_pct = slope_ratio * 100.0
     slope_deg = np.degrees(np.arctan(slope_ratio))
@@ -866,17 +919,21 @@ def _sample_pad_cells(
     grid: TerrainGrid,
     grid_xx: np.ndarray,
     grid_yy: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
-    """Return `(x_pts, y_pts, z_pts, dx_cell, dy_cell)` sampled inside `pad_proj`."""
-    in_pad = contains_xy(pad_proj, grid_xx, grid_yy) & np.isfinite(grid.elevations_m)
-    count = int(np.count_nonzero(in_pad))
-    if count >= 16:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float, int, int]:
+    """Return `(x_pts, y_pts, z_pts, dx_cell, dy_cell, total_count, finite_count)` inside `pad_proj`."""
+    in_pad_geom = contains_xy(pad_proj, grid_xx, grid_yy)
+    total_coarse = int(np.count_nonzero(in_pad_geom))
+    if total_coarse >= 16:
+        in_pad_valid = in_pad_geom & np.isfinite(grid.elevations_m)
+        finite_count = int(np.count_nonzero(in_pad_valid))
         return (
-            grid_xx[in_pad],
-            grid_yy[in_pad],
-            grid.elevations_m[in_pad],
+            grid_xx[in_pad_valid],
+            grid_yy[in_pad_valid],
+            grid.elevations_m[in_pad_valid],
             grid.cell_size_m,
             grid.cell_size_m,
+            total_coarse,
+            finite_count,
         )
 
     # Local fine sub-grid for small pads so cut-fill integration remains accurate
@@ -891,7 +948,8 @@ def _sample_pad_cells(
     ys = miny + (np.arange(ny, dtype=np.float64) + 0.5) * dy
     sx, sy = np.meshgrid(xs, ys)
     inside = contains_xy(pad_proj, sx, sy)
-    if not np.any(inside):
+    total_fine = int(np.count_nonzero(inside))
+    if total_fine == 0:
         c = pad_proj.representative_point()
         z_c = grid.sample_xy(float(c.x), float(c.y))
         if np.isfinite(z_c):
@@ -901,12 +959,15 @@ def _sample_pad_cells(
                 np.array([float(z_c)], dtype=np.float64),
                 w,
                 h,
+                1,
+                1,
             )
-        return np.empty(0), np.empty(0), np.empty(0), dx, dy
+        return np.empty(0), np.empty(0), np.empty(0), dx, dy, 1, 0
 
     sz = grid.sample_xy(sx[inside], sy[inside])
     finite = np.isfinite(sz)
-    return sx[inside][finite], sy[inside][finite], sz[finite], dx, dy
+    finite_count = int(np.count_nonzero(finite))
+    return sx[inside][finite], sy[inside][finite], sz[finite], dx, dy, total_fine, finite_count
 
 
 def _build_zone_polygon(
@@ -947,11 +1008,27 @@ def _evaluate_pad_perimeter_walls(
         if ring_len <= 1e-6:
             continue
         step = max(1.0, min(grid.cell_size_m, 2.0, ring_len / 16.0))
-        n_seg = max(4, min(256, int(math.ceil(ring_len / step))))
-        dists = np.linspace(0.0, ring_len, n_seg + 1)
-        pts = [ring.interpolate(float(d)) for d in dists]
-        xs = np.array([float(p.x) for p in pts], dtype=np.float64)
-        ys = np.array([float(p.y) for p in pts], dtype=np.float64)
+        edge_step = max(step, ring_len / 256.0)
+        coords = list(ring.coords)
+        sample_pts: list[tuple[float, float]] = []
+        for i in range(len(coords) - 1):
+            x0, y0 = float(coords[i][0]), float(coords[i][1])
+            x1, y1 = float(coords[i + 1][0]), float(coords[i + 1][1])
+            seg_len = math.hypot(x1 - x0, y1 - y0)
+            if seg_len <= 1e-9:
+                continue
+            sub_n = max(1, min(64, int(math.ceil(seg_len / edge_step))))
+            if not sample_pts:
+                sample_pts.append((x0, y0))
+            for j in range(1, sub_n + 1):
+                t = j / float(sub_n)
+                sample_pts.append((x0 + t * (x1 - x0), y0 + t * (y1 - y0)))
+
+        if len(sample_pts) < 2:
+            continue
+        n_seg = len(sample_pts) - 1
+        xs = np.array([p[0] for p in sample_pts], dtype=np.float64)
+        ys = np.array([p[1] for p in sample_pts], dtype=np.float64)
         zs = grid.sample_xy(xs, ys)
 
         walls = np.abs(z_pad - zs)
@@ -993,11 +1070,13 @@ def _evaluate_road(
     road_sample_step_m: float,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Sample DEM along road polyline every `road_sample_step_m`, checking grade caps & flat drainage."""
-    raw_id = road_item.get("id") or road_item.get("road_ref") or road_item.get("road_id")
+    props = road_item.get("properties") if isinstance(road_item.get("properties"), dict) else {}
+    raw_id = _first_present(road_item, props, ("id", "road_ref", "road_id"))
     road_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else f"road_{idx + 1}"
-    road_name = str(road_item.get("name") or road_id).strip()[:120]
+    raw_name = _first_present(road_item, props, ("name",))
+    road_name = str(raw_name if raw_name is not None else road_id).strip()[:120]
     road_class, max_allowed_pct = _normalize_road_class(
-        road_item.get("road_class") if road_item.get("road_class") is not None else road_item.get("level")
+        _first_present(road_item, props, ("road_class", "level"))
     )
 
     line_geoms_wgs = extract_geometries(road_item.get("geometry", road_item), allowed_kinds=_LINE_KINDS)
@@ -1008,6 +1087,8 @@ def _evaluate_road(
     total_length_m = sum(float(ln.length) for ln in lines_proj)
     seg_grades: list[float] = []
     seg_lengths: list[float] = []
+    total_eval_length_m = 0.0
+    skipped_nan_segments = 0
     road_violations: list[dict[str, Any]] = []
     road_warnings: list[dict[str, Any]] = []
     overlay_feats: list[dict[str, Any]] = []
@@ -1050,8 +1131,13 @@ def _evaluate_road(
 
         for k in range(n_segs):
             ds = float(dists[k + 1] - dists[k])
+            if ds <= 1e-6:
+                _flush_viol()
+                continue
+            total_eval_length_m += ds
             z0, z1 = float(zs[k]), float(zs[k + 1])
-            if ds <= 1e-6 or not (math.isfinite(z0) and math.isfinite(z1)):
+            if not (math.isfinite(z0) and math.isfinite(z1)):
+                skipped_nan_segments += 1
                 _flush_viol()
                 continue
             dz = z1 - z0
@@ -1094,6 +1180,9 @@ def _evaluate_road(
             "max_allowed_grade_pct": max_allowed_pct,
             "length_m": round(total_length_m, 3),
             "sampled_segment_count": 0,
+            "skipped_nan_segments": skipped_nan_segments,
+            "dem_coverage_pct": 0.0,
+            "partial_dem_coverage": False,
             "max_grade_pct": None,
             "min_grade_pct": None,
             "mean_grade_pct": None,
@@ -1113,6 +1202,12 @@ def _evaluate_road(
         if total_sampled_len > 0.0
         else sum(seg_grades) / len(seg_grades)
     )
+    dem_coverage_pct = (
+        round((total_sampled_len / total_eval_length_m) * 100.0, 2)
+        if total_eval_length_m > 0.0
+        else 0.0
+    )
+    partial_dem_coverage = skipped_nan_segments > 0
 
     if min_grade < MIN_DRAINAGE_GRADE_PCT - 1e-9:
         road_warnings.append({
@@ -1129,6 +1224,9 @@ def _evaluate_road(
     if road_violations:
         status = "blocked"
         reason_code = "ROAD_LONGITUDINAL_SLOPE_EXCEEDED"
+    elif partial_dem_coverage:
+        status = "insufficient_data"
+        reason_code = "PARTIAL_DEM_NODATA"
     else:
         status = "ok"
         reason_code = "OK"
@@ -1140,6 +1238,9 @@ def _evaluate_road(
         "max_allowed_grade_pct": max_allowed_pct,
         "length_m": round(total_length_m, 3),
         "sampled_segment_count": len(seg_grades),
+        "skipped_nan_segments": skipped_nan_segments,
+        "dem_coverage_pct": dem_coverage_pct,
+        "partial_dem_coverage": partial_dem_coverage,
         "max_grade_pct": round(max_grade, 3),
         "min_grade_pct": round(min_grade, 3),
         "mean_grade_pct": round(mean_grade, 3),
@@ -1225,17 +1326,24 @@ def solve_vertical_grading(
     road_items = list(roads or [])
 
     parsed_pads: list[dict[str, Any]] = []
+    seen_pad_ids: set[str] = set()
     for idx, p_item in enumerate(pad_items):
         if not isinstance(p_item, dict):
             raise ValueError("pads 每一项必须为对象字典。")
-        raw_id = p_item.get("id") or p_item.get("building_id") or p_item.get("pad_id")
+        p_props = p_item.get("properties") if isinstance(p_item.get("properties"), dict) else {}
+        raw_id = _first_present(p_item, p_props, ("id", "building_id", "pad_id"))
         pad_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else f"pad_{idx + 1}"
-        pad_name = str(p_item.get("name") or pad_id).strip()[:120]
+        if pad_id in seen_pad_ids:
+            raise ValueError(f"DUPLICATE_PAD_ID: 检测到重复台地标识 ({pad_id})。")
+        seen_pad_ids.add(pad_id)
+        raw_name = _first_present(p_item, p_props, ("name",))
+        pad_name = str(raw_name if raw_name is not None else pad_id).strip()[:120]
         p_geoms = extract_geometries(p_item.get("geometry", p_item), allowed_kinds=_POLY_KINDS)
         if not p_geoms:
             raise ValueError(f"台地 {pad_id} 缺少有效多边形 geometry。")
         p_wgs = unary_union(p_geoms)
-        caller_z = _validate_float(p_item.get("design_z_m"), f"pads[{pad_id}].design_z_m", allow_none=True)
+        raw_z = p_item["design_z_m"] if p_item.get("design_z_m") is not None else p_props.get("design_z_m")
+        caller_z = _validate_float(raw_z, f"pads[{pad_id}].design_z_m", allow_none=True)
         geom_pool.append(p_wgs)
         parsed_pads.append({
             "pad_id": pad_id,
@@ -1244,10 +1352,15 @@ def solve_vertical_grading(
             "caller_design_z_m": caller_z,
         })
 
-    for r_item in road_items:
+    for idx, r_item in enumerate(road_items):
         if not isinstance(r_item, dict):
             raise ValueError("roads 每一项必须为对象字典。")
+        r_props = r_item.get("properties") if isinstance(r_item.get("properties"), dict) else {}
+        raw_rid = _first_present(r_item, r_props, ("id", "road_ref", "road_id"))
+        road_id = str(raw_rid).strip() if raw_rid is not None and str(raw_rid).strip() else f"road_{idx + 1}"
         r_geoms = extract_geometries(r_item.get("geometry", r_item), allowed_kinds=_LINE_KINDS)
+        if not r_geoms:
+            raise ValueError(f"道路 {road_id} 缺少有效线几何 geometry。")
         geom_pool.extend(r_geoms)
 
     plane = build_analysis_plane(geom_pool, crs="EPSG:4326", analysis_crs=norm_crs)
@@ -1263,9 +1376,11 @@ def solve_vertical_grading(
 
     study_geoms_proj = [parcel_proj]
     for p in parsed_pads:
-        p["proj_geom"] = _extract_polygonal(plane.project(p["wgs_geom"]))
-        if p["proj_geom"] is not None:
-            study_geoms_proj.append(p["proj_geom"])
+        proj_geom = _extract_polygonal(plane.project(p["wgs_geom"]))
+        if proj_geom is None:
+            raise ValueError(f"台地 {p['pad_id']} 投影后无有效多边形面积。")
+        p["proj_geom"] = proj_geom
+        study_geoms_proj.append(proj_geom)
     for r_item in road_items:
         for g in extract_geometries(r_item.get("geometry", r_item), allowed_kinds=_LINE_KINDS):
             study_geoms_proj.append(plane.project(g))
@@ -1325,6 +1440,13 @@ def solve_vertical_grading(
             analysis_crs=crs_str,
         )
 
+    parcel_cell_count = int(np.count_nonzero(parcel_mask))
+    parcel_dem_coverage_pct = (
+        round((float(horn["valid_cell_count"]) / float(parcel_cell_count)) * 100.0, 2)
+        if parcel_cell_count > 0
+        else 0.0
+    )
+
     terrain_summary = {
         "mean_slope_pct": horn["mean_slope_pct"],
         "max_slope_pct": horn["max_slope_pct"],
@@ -1338,6 +1460,7 @@ def solve_vertical_grading(
         "cell_size_m": round(grid.cell_size_m, 3),
         "grid_shape": [grid.shape[0], grid.shape[1]],
         "valid_cell_count": horn["valid_cell_count"],
+        "dem_coverage_pct": parcel_dem_coverage_pct,
     }
 
     # 5. Balanced Pad Elevations, Cut-Fill Earthwork & Retaining Wall Check
@@ -1346,11 +1469,19 @@ def solve_vertical_grading(
     violations: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     overlay_features: list[dict[str, Any]] = []
+    missing_inputs: list[str] = []
+
+    def _add_missing(ref: str) -> None:
+        if ref not in missing_inputs:
+            missing_inputs.append(ref)
 
     total_cut = 0.0
     total_fill = 0.0
     max_wall_site: float | None = None
     partial_missing = False
+    if parcel_cell_count > 0 and parcel_dem_coverage_pct < 95.0:
+        partial_missing = True
+        _add_missing("dem_coverage")
 
     for p in parsed_pads:
         pad_id = p["pad_id"]
@@ -1359,13 +1490,24 @@ def solve_vertical_grading(
         caller_z = p["caller_design_z_m"]
         pad_area_m2 = float(pad_proj.area)
 
-        xs_p, ys_p, zs_p, dx_p, dy_p = _sample_pad_cells(pad_proj, grid, grid_xx, grid_yy)
+        xs_p, ys_p, zs_p, dx_p, dy_p, total_p, finite_p = _sample_pad_cells(
+            pad_proj, grid, grid_xx, grid_yy
+        )
+        coverage_ratio = (float(finite_p) / float(total_p)) if total_p > 0 else 0.0
+        pad_dem_coverage_pct = round(coverage_ratio * 100.0, 2)
+        covered_area_m2 = pad_area_m2 * coverage_ratio
+
         if zs_p.size == 0:
             partial_missing = True
+            _add_missing("dem_coverage")
+            _add_missing(f"pad:{pad_id}")
             pad_results.append({
                 "pad_id": pad_id,
                 "name": pad_name,
                 "area_m2": round(pad_area_m2, 3),
+                "covered_area_m2": 0.0,
+                "dem_coverage_pct": 0.0,
+                "partial_dem_coverage": False,
                 "natural_z_min_m": None,
                 "natural_z_mean_m": None,
                 "natural_z_max_m": None,
@@ -1385,6 +1527,12 @@ def solve_vertical_grading(
                 "reason_code": "PAD_OUTSIDE_DEM_COVERAGE",
             })
             continue
+
+        pad_partial_dem = finite_p < total_p
+        if pad_partial_dem:
+            partial_missing = True
+            _add_missing("dem_coverage")
+            _add_missing(f"pad:{pad_id}")
 
         z_min = float(np.min(zs_p))
         z_mean = float(np.mean(zs_p))
@@ -1415,7 +1563,8 @@ def solve_vertical_grading(
                 flood_clamped = True
                 elev_src = "flood_floor_clamped"
 
-        d_area = pad_area_m2 / float(zs_p.size)
+        # Integrate earthwork strictly over DEM-covered area (never extrapolate missing nodata to 100%)
+        d_area = covered_area_m2 / float(zs_p.size)
         cut_depths = np.maximum(zs_p - z_pad, 0.0)
         fill_depths = np.maximum(z_pad - zs_p, 0.0)
         cut_vol = float(np.sum(cut_depths) * d_area)
@@ -1502,17 +1651,24 @@ def solve_vertical_grading(
         elif wall_exceeded:
             pad_status = "blocked"
             pad_reason = "RETAINING_WALL_HEIGHT_EXCEEDED"
+        elif pad_partial_dem:
+            pad_status = "insufficient_data"
+            pad_reason = "PARTIAL_DEM_NODATA"
         else:
             pad_status = "ok"
             pad_reason = "OK"
 
         z_pad_rounded = round(z_pad, 3)
-        scene_ir_patch[pad_id] = z_pad_rounded
+        if pad_status != "insufficient_data":
+            scene_ir_patch[pad_id] = z_pad_rounded
 
         pad_results.append({
             "pad_id": pad_id,
             "name": pad_name,
             "area_m2": round(pad_area_m2, 3),
+            "covered_area_m2": round(covered_area_m2, 3),
+            "dem_coverage_pct": pad_dem_coverage_pct,
+            "partial_dem_coverage": pad_partial_dem,
             "natural_z_min_m": round(z_min, 3),
             "natural_z_mean_m": round(z_mean, 3),
             "natural_z_max_m": round(z_max, 3),
@@ -1536,8 +1692,10 @@ def solve_vertical_grading(
     road_results: list[dict[str, Any]] = []
     for idx, r_item in enumerate(road_items):
         r_summary, r_viols, r_warns, r_overlays = _evaluate_road(r_item, idx, plane, grid, road_step)
-        if r_summary["status"] == "insufficient_data":
+        if r_summary["status"] == "insufficient_data" or r_summary.get("partial_dem_coverage"):
             partial_missing = True
+            _add_missing("dem_coverage")
+            _add_missing(f"road:{r_summary['road_id']}")
         road_results.append(r_summary)
         violations.extend(r_viols)
         warnings.extend(r_warns)
@@ -1561,6 +1719,7 @@ def solve_vertical_grading(
         "flood_safety_floor_m": round(flood_floor_m, 3) if flood_floor_m is not None else None,
         "max_retaining_wall_m_limit": round(wall_limit, 3),
         "max_retaining_wall_m_actual": round(max_wall_site, 3) if max_wall_site is not None else None,
+        "partial_dem_coverage": any(p.get("partial_dem_coverage") for p in pad_results),
     }
 
     if violations:
@@ -1569,6 +1728,8 @@ def solve_vertical_grading(
     elif partial_missing:
         overall_status = "insufficient_data"
         overall_reason = "PARTIAL_DEM_COVERAGE"
+        if not missing_inputs:
+            missing_inputs.append("dem_coverage")
     else:
         overall_status = "ok"
         overall_reason = "OK"
@@ -1578,7 +1739,7 @@ def solve_vertical_grading(
         "analysis_crs": crs_str,
         "status": overall_status,
         "reason_code": overall_reason,
-        "missing_inputs": [],
+        "missing_inputs": missing_inputs,
         "terrain_source": grid.source,
         "terrain_summary": terrain_summary,
         "earthwork_summary": earthwork_summary,
@@ -1641,8 +1802,8 @@ class TerrainGradingStore:
             "boundary_revision": row[7],
             "project_version": row[8],
             "note": row[9],
-            "result": json.loads(row[10]),
-            "scene_ir_elevation_patch": json.loads(row[11]),
+            "result": _safe_json_dict(row[10]),
+            "scene_ir_elevation_patch": _safe_json_dict(row[11]),
             "result_digest": row[12],
             "created_at": row[13],
         }
@@ -1799,9 +1960,9 @@ class TerrainGradingStore:
                     "boundary_revision": row[7],
                     "project_version": row[8],
                     "note": row[9],
-                    "request": json.loads(row[10]),
-                    "result": json.loads(row[11]),
-                    "scene_ir_elevation_patch": json.loads(row[12]),
+                    "request": _safe_json_dict(row[10]),
+                    "result": _safe_json_dict(row[11]),
+                    "scene_ir_elevation_patch": _safe_json_dict(row[12]),
                     "result_digest": row[13],
                     "created_at": row[14],
                 }

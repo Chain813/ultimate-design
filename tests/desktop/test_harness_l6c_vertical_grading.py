@@ -21,7 +21,10 @@ Covers:
 from __future__ import annotations
 
 from hashlib import sha256
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 import duckdb
 import numpy as np
@@ -39,6 +42,7 @@ from desktop.backend.harness_engineering import (
     compute_horn_slope_aspect,
     solve_vertical_grading,
 )
+from desktop.backend.harness_engineering.vertical_grading import _validate_dem_path
 from desktop.backend.harness_r0 import spatial
 from desktop.backend.harness_sp1.store import StoreError, _DB_CONFIG
 
@@ -695,3 +699,583 @@ def test_terrain_grading_store_roundtrip_duplicate_409_and_readonly_immutability
 
     # 6) workspace.duckdb untouched
     assert sha256(ws_path.read_bytes()).hexdigest() == ws_sha_before
+
+
+# ── 8. Review-Fix Regression Tests (Issues #1–#6 + Additional Edge Cases) ──
+
+
+def _poly_wgs84(ring_m: list[tuple[float, float]], lon0: float = CD_LON, lat0: float = CD_LAT) -> dict:
+    """Build a WGS-84 Polygon from a closed ring of local metric offsets (meters)."""
+    plane, origin_m = _plane_origin(lon0, lat0)
+    coords = []
+    for x, y in ring_m:
+        out = plane.output(Point(origin_m.x + x, origin_m.y + y))
+        coords.append([float(out["coordinates"][0]), float(out["coordinates"][1])])
+    if coords[0] != coords[-1]:
+        coords.append(coords[0])
+    return {"type": "Polygon", "coordinates": [coords]}
+
+
+def test_vertical_grading_rejects_symlink_or_junction_ancestor_dir(tmp_path):
+    """Issue #1: Symlink or NTFS junction ancestor directory MUST be rejected."""
+    target_dir = tmp_path / "real_dem_target"
+    nested_dir = target_dir / "nested"
+    nested_dir.mkdir(parents=True)
+
+    plane, origin_m = _plane_origin()
+    epsg = plane.dst.to_epsg()
+    assert epsg is not None
+    z_flat = np.full((10, 10), 100.0, dtype=np.float32)
+    _write_geotiff(
+        target_dir / "dem.tif",
+        z_flat,
+        epsg=epsg,
+        origin_x=origin_m.x - 10.0,
+        origin_y=origin_m.y + 110.0,
+        dx=12.0,
+        dy=12.0,
+    )
+    _write_geotiff(
+        nested_dir / "deep.tif",
+        z_flat,
+        epsg=epsg,
+        origin_x=origin_m.x - 10.0,
+        origin_y=origin_m.y + 110.0,
+        dx=12.0,
+        dy=12.0,
+    )
+
+    junc_dir = tmp_path / "junc_dir"
+    if sys.platform == "win32":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junc_dir), str(target_dir)],
+            check=True,
+            capture_output=True,
+        )
+        assert junc_dir.is_junction()
+    else:
+        os.symlink(target_dir, junc_dir, target_is_directory=True)
+        assert junc_dir.is_symlink()
+
+    parcel = _rect_wgs84(0, 0, 100, 100)
+    try:
+        with pytest.raises(ValueError, match="DEM_PATH_SYMLINK_FORBIDDEN"):
+            _validate_dem_path(junc_dir / "dem.tif")
+        with pytest.raises(ValueError, match="DEM_PATH_SYMLINK_FORBIDDEN"):
+            _validate_dem_path(junc_dir / "nested" / "deep.tif")
+        with pytest.raises(ValueError, match="DEM_PATH_SYMLINK_FORBIDDEN"):
+            solve_vertical_grading(
+                parcel_boundary=parcel,
+                dem_path=junc_dir / "dem.tif",
+                allowed_dem_root=tmp_path,
+            )
+    finally:
+        if junc_dir.exists() or junc_dir.is_symlink():
+            if sys.platform == "win32":
+                os.rmdir(junc_dir)
+            else:
+                junc_dir.unlink()
+
+
+def test_partial_dem_nodata_pad_no_area_extrapolation_and_honest_status(tmp_path):
+    """Issue #2 (Pad): Half-nodata pad MUST NOT extrapolate earthwork to 100% area or return ok."""
+    parcel = _rect_wgs84(0, 0, 120, 100)
+    pad_box = _rect_wgs84(20, 20, 60, 60)  # 40m x 40m = 1600 m2
+    plane, origin_m = _plane_origin()
+    epsg = plane.dst.to_epsg()
+    assert epsg is not None
+
+    cell = 2.0
+    nrows, ncols = 80, 90
+    west_x = origin_m.x - 20.0
+    north_y = origin_m.y + 130.0
+    x_centers = west_x + (np.arange(ncols, dtype=np.float32) + 0.5) * cell
+    # Flat 100m terrain so explicit design_z_m=102.0 has exact 2.0m fill depth:
+    # full pad fill = 1600 * 2.0 = 3200 m3; half-covered pad MUST be ~1600 m3 (NEVER 3200 m3!)
+    z_full = np.full((nrows, ncols), 100.0, dtype=np.float32)
+    z_half = z_full.copy()
+    # Mark east half of pad (x >= origin_m.x + 40.0) as -9999 nodata
+    z_half[:, x_centers >= (origin_m.x + 40.0)] = -9999.0
+
+    tif_full = _write_geotiff(
+        tmp_path / "flat_full.tif",
+        z_full,
+        epsg=epsg,
+        origin_x=west_x,
+        origin_y=north_y,
+        dx=cell,
+        dy=cell,
+        nodata=-9999.0,
+    )
+    tif_half = _write_geotiff(
+        tmp_path / "flat_half_nodata.tif",
+        z_half,
+        epsg=epsg,
+        origin_x=west_x,
+        origin_y=north_y,
+        dx=cell,
+        dy=cell,
+        nodata=-9999.0,
+    )
+
+    pad_caller = {"id": "p_half", "geometry": pad_box, "design_z_m": 102.0}
+    res_full = solve_vertical_grading(parcel_boundary=parcel, pads=[pad_caller], dem_path=tif_full)
+    res_half = solve_vertical_grading(parcel_boundary=parcel, pads=[pad_caller], dem_path=tif_half)
+
+    assert res_full["status"] == "ok"
+    assert res_full["pads"][0]["fill_volume_m3"] == pytest.approx(3200.0, rel=0.05)
+
+    assert res_half["status"] == "insufficient_data"
+    assert res_half["missing_inputs"]  # NEVER empty on insufficient_data
+    assert "dem_coverage" in res_half["missing_inputs"]
+    pad_half = res_half["pads"][0]
+    assert pad_half["status"] == "insufficient_data"
+    assert pad_half["reason_code"] == "PARTIAL_DEM_NODATA"
+    assert pad_half["partial_dem_coverage"] is True
+    assert 40.0 <= pad_half["dem_coverage_pct"] <= 60.0
+    assert pad_half["covered_area_m2"] == pytest.approx(800.0, rel=0.15)
+    # Must NOT extrapolate to 3200 m3!
+    assert pad_half["fill_volume_m3"] == pytest.approx(1600.0, rel=0.15)
+    assert pad_half["fill_volume_m3"] < 0.7 * res_full["pads"][0]["fill_volume_m3"]
+
+    # Hard violation on covered portion (caller design_z_m=102.0 < flood_floor 105.5) keeps status="blocked"
+    # while still exposing partial_dem_coverage=True and dem_coverage_pct!
+    res_half_flood = solve_vertical_grading(
+        parcel_boundary=parcel,
+        pads=[pad_caller],
+        dem_path=tif_half,
+        design_flood_level_m=105.0,
+        flood_freeboard_m=0.5,
+    )
+    assert res_half_flood["status"] == "blocked"
+    assert res_half_flood["reason_code"] == "PAD_BELOW_FLOOD_SAFETY_FLOOR"
+    pad_hf = res_half_flood["pads"][0]
+    assert pad_hf["status"] == "blocked"
+    assert pad_hf["partial_dem_coverage"] is True
+    assert 40.0 <= pad_hf["dem_coverage_pct"] <= 60.0
+
+
+def test_partial_dem_nodata_road_honest_status_and_violation_priority():
+    """Issue #2 (Road): Road partially crossing NaN nodata MUST NOT return ok; hard grade violation stays blocked."""
+    parcel = _rect_wgs84(0, 0, 120, 100)
+    plane, origin_m = _plane_origin()
+    cell = 2.0
+    nrows, ncols = 70, 80
+    ox = origin_m.x - 10.0
+    oy = origin_m.y - 10.0
+    _, cc = np.indices((nrows, ncols), dtype=np.float64)
+    x_centers = ox + (cc + 0.5) * cell
+
+    # 1) Compliant 3% slope on west half, NaN nodata on east half (x > origin_m.x + 60)
+    elev_ok = 100.0 + 0.03 * (x_centers - origin_m.x)
+    elev_ok[x_centers > (origin_m.x + 60.0)] = np.nan
+
+    road = {
+        "id": "rd_partial",
+        "geometry": _line_wgs84([(10, 50), (110, 50)]),
+        "road_class": "arterial",
+    }
+    res_partial = solve_vertical_grading(
+        parcel_boundary=parcel,
+        roads=[road],
+        dem_grid={"elevations_m": elev_ok, "cell_size_m": cell, "origin_x_m": ox, "origin_y_m": oy},
+    )
+    assert res_partial["status"] == "insufficient_data"
+    assert res_partial["missing_inputs"]
+    assert "dem_coverage" in res_partial["missing_inputs"]
+    r_sum = res_partial["road_slopes"][0]
+    assert r_sum["status"] == "insufficient_data"
+    assert r_sum["reason_code"] == "PARTIAL_DEM_NODATA"
+    assert r_sum["skipped_nan_segments"] > 0
+    assert r_sum["partial_dem_coverage"] is True
+    assert 30.0 <= r_sum["dem_coverage_pct"] <= 70.0
+
+    # 2) Steep 10% slope (> 5% arterial cap) on west half, NaN on east half -> keeps blocked + partial flag
+    elev_steep = 100.0 + 0.10 * (x_centers - origin_m.x)
+    elev_steep[x_centers > (origin_m.x + 60.0)] = np.nan
+    res_steep = solve_vertical_grading(
+        parcel_boundary=parcel,
+        roads=[road],
+        dem_grid={"elevations_m": elev_steep, "cell_size_m": cell, "origin_x_m": ox, "origin_y_m": oy},
+    )
+    assert res_steep["status"] == "blocked"
+    assert res_steep["reason_code"] == "ROAD_LONGITUDINAL_SLOPE_EXCEEDED"
+    r_steep = res_steep["road_slopes"][0]
+    assert r_steep["status"] == "blocked"
+    assert r_steep["skipped_nan_segments"] > 0
+    assert r_steep["partial_dem_coverage"] is True
+    assert 30.0 <= r_steep["dem_coverage_pct"] <= 70.0
+
+
+def test_geojson_feature_properties_honored_for_pads_and_roads():
+    """Issue #3: Standard GeoJSON Feature properties MUST be read identically to flat dicts."""
+    parcel = _rect_wgs84(0, 0, 140, 100)
+    # 7% east slope: exceeds arterial 5.0% cap, would wrongly pass if dropped to default branch 8.0%
+    pts = _slope_points(slope_x=0.07, slope_y=0.0, z0=100.0)
+
+    pad_feature = {
+        "type": "Feature",
+        "geometry": _rect_wgs84(20, 20, 60, 50),
+        "properties": {
+            "building_id": "b_feat",
+            "name": "特征台地A",
+            "design_z_m": 103.0,
+        },
+    }
+    road_feature = {
+        "type": "Feature",
+        "geometry": _line_wgs84([(10, 75), (120, 75)]),
+        "properties": {
+            "id": "r_feat",
+            "name": "特征主干路",
+            "road_class": "arterial",
+        },
+    }
+
+    pad_flat = {
+        "building_id": "b_feat",
+        "name": "特征台地A",
+        "geometry": _rect_wgs84(20, 20, 60, 50),
+        "design_z_m": 103.0,
+    }
+    road_flat = {
+        "id": "r_feat",
+        "name": "特征主干路",
+        "geometry": _line_wgs84([(10, 75), (120, 75)]),
+        "road_class": "arterial",
+    }
+
+    res_feat = solve_vertical_grading(
+        parcel_boundary=parcel,
+        pads=[pad_feature],
+        roads=[road_feature],
+        elevation_points=pts,
+        design_flood_level_m=104.0,
+        flood_freeboard_m=0.5,
+    )
+    res_flat = solve_vertical_grading(
+        parcel_boundary=parcel,
+        pads=[pad_flat],
+        roads=[road_flat],
+        elevation_points=pts,
+        design_flood_level_m=104.0,
+        flood_freeboard_m=0.5,
+    )
+
+    assert res_feat["status"] == "blocked"
+    assert res_feat["pads"][0]["pad_id"] == "b_feat"
+    assert res_feat["pads"][0]["name"] == "特征台地A"
+    assert res_feat["pads"][0]["design_z_m"] == pytest.approx(103.0)
+    assert res_feat["pads"][0]["flood_violation"] is True
+    assert res_feat["pads"][0]["status"] == "blocked"
+    assert res_feat["pads"][0]["reason_code"] == "PAD_BELOW_FLOOD_SAFETY_FLOOR"
+
+    assert res_feat["road_slopes"][0]["road_id"] == "r_feat"
+    assert res_feat["road_slopes"][0]["name"] == "特征主干路"
+    assert res_feat["road_slopes"][0]["road_class"] == "arterial"
+    assert res_feat["road_slopes"][0]["max_allowed_grade_pct"] == pytest.approx(5.0)
+    assert res_feat["road_slopes"][0]["status"] == "blocked"
+    assert res_feat["road_slopes"][0]["reason_code"] == "ROAD_LONGITUDINAL_SLOPE_EXCEEDED"
+
+    # Parity with flat dict inputs
+    assert res_feat["pads"] == res_flat["pads"]
+    assert res_feat["road_slopes"] == res_flat["road_slopes"]
+    assert res_feat["scene_ir_elevation_patch"] == res_flat["scene_ir_elevation_patch"]
+
+
+def test_terrain_grading_store_malformed_json_rows_do_not_crash(tmp_path):
+    """Issue #4: Corrupt JSON or non-dict JSON in DuckDB rows MUST safely fall back to {}."""
+    project_dir = tmp_path / PID
+    store = TerrainGradingStore(project_dir, PID)
+    parcel = _rect_wgs84(0, 0, 100, 100)
+    res = solve_vertical_grading(parcel_boundary=parcel, elevation_points=_slope_points())
+
+    store.save_plan(request_payload={"a": 1}, result=res, plan_id="tgp_corrupt_1", title="损坏JSON行")
+    store.save_plan(request_payload={"a": 2}, result=res, plan_id="tgp_non_dict_2", title="数组JSON行")
+
+    db_file = project_dir / "harness-proposals.duckdb"
+    with duckdb.connect(str(db_file), config=_DB_CONFIG) as db:
+        db.execute(
+            """
+            UPDATE terrain_grading_plans
+            SET request_json = '{bad json',
+                result_json = 'not_json_at_all',
+                scene_ir_patch_json = '{unclosed'
+            WHERE plan_id = 'tgp_corrupt_1'
+            """
+        )
+        db.execute(
+            """
+            UPDATE terrain_grading_plans
+            SET request_json = '[1, 2, 3]',
+                result_json = '"just_a_string"',
+                scene_ir_patch_json = 'null'
+            WHERE plan_id = 'tgp_non_dict_2'
+            """
+        )
+
+    sha_before = sha256(db_file.read_bytes()).hexdigest()
+    listed = store.list_plans()
+    assert len(listed) == 2
+    by_id = {item["plan_id"]: item for item in listed}
+    assert by_id["tgp_corrupt_1"]["result"] == {}
+    assert by_id["tgp_corrupt_1"]["scene_ir_elevation_patch"] == {}
+    assert by_id["tgp_non_dict_2"]["result"] == {}
+    assert by_id["tgp_non_dict_2"]["scene_ir_elevation_patch"] == {}
+
+    fetched_1 = store.get_plan("tgp_corrupt_1")
+    assert fetched_1 is not None
+    assert fetched_1["request"] == {}
+    assert fetched_1["result"] == {}
+    assert fetched_1["scene_ir_elevation_patch"] == {}
+
+    fetched_2 = store.get_plan("tgp_non_dict_2")
+    assert fetched_2 is not None
+    assert fetched_2["request"] == {}
+    assert fetched_2["result"] == {}
+    assert fetched_2["scene_ir_elevation_patch"] == {}
+
+    # Read-only 0-byte immutability preserved
+    assert sha256(db_file.read_bytes()).hexdigest() == sha_before
+
+
+def test_tightly_clipped_small_geotiff_and_grid_compute_finite_accurate_slope(tmp_path):
+    """Issue #5: Tightly-clipped 2x2 / 3x3 DEM grid or GeoTIFF MUST yield finite accurate slope metrics."""
+    # 1) Direct Horn call on 2x2 finite island surrounded by NaN margin (12% E + 5% N -> 13% slope)
+    z_island = np.full((6, 6), np.nan, dtype=np.float64)
+    cell = 10.0
+    for r_i in range(2):
+        for c_i in range(2):
+            z_island[2 + r_i, 2 + c_i] = 100.0 + 0.12 * (c_i * cell) + 0.05 * (r_i * cell)
+    horn = compute_horn_slope_aspect(z_island, cell_size_m=cell)
+    assert horn["valid_gradient_cell_count"] == 4
+    assert horn["mean_slope_pct"] == pytest.approx(13.0, abs=0.05)
+    assert horn["max_slope_pct"] == pytest.approx(13.0, abs=0.05)
+    assert horn["steep_area_gt25_pct"] == pytest.approx(0.0, abs=1e-6)
+    expected_aspect = (np.degrees(np.arctan2(-0.12, -0.05)) + 360.0) % 360.0
+    assert float(np.nanmean(horn["aspect_deg_grid"][2:4, 2:4])) == pytest.approx(expected_aspect, abs=0.2)
+
+    # Isolated 1x1 finite cell surrounded by NaN MUST NOT fabricate 0% flat slope
+    z_single = np.full((5, 5), np.nan, dtype=np.float64)
+    z_single[2, 2] = 100.0
+    horn_single = compute_horn_slope_aspect(z_single, cell_size_m=cell)
+    assert horn_single["valid_cell_count"] == 1
+    assert horn_single["valid_gradient_cell_count"] == 0
+    assert horn_single["mean_slope_pct"] is None
+
+    # 2) Tightly-clipped 2x2 GeoTIFF covering exact 2m x 2m parcel (60% E slope -> 30.96 deg > 25 deg)
+    plane, origin_m = _plane_origin()
+    epsg = plane.dst.to_epsg()
+    assert epsg is not None
+    parcel_2x2 = _rect_wgs84(0, 0, 2, 2)
+    z_2x2 = np.array([[100.0, 100.6], [100.0, 100.6]], dtype=np.float32)
+    tif_2x2 = _write_geotiff(
+        tmp_path / "tight_2x2.tif",
+        z_2x2,
+        epsg=epsg,
+        origin_x=origin_m.x,
+        origin_y=origin_m.y + 2.0,
+        dx=1.0,
+        dy=1.0,
+    )
+    res_2x2 = solve_vertical_grading(parcel_boundary=parcel_2x2, dem_path=tif_2x2)
+    assert res_2x2["status"] == "ok"
+    ts2 = res_2x2["terrain_summary"]
+    assert ts2["mean_slope_pct"] == pytest.approx(60.0, abs=0.5)
+    assert ts2["max_slope_pct"] == pytest.approx(60.0, abs=0.5)
+    assert ts2["steep_area_gt25_pct"] == pytest.approx(100.0, abs=1e-3)
+
+    # 3) Tightly-clipped 3x3 GeoTIFF covering exact 3m x 3m parcel (12% E slope)
+    parcel_3x3 = _rect_wgs84(0, 0, 3, 3)
+    z_3x3 = np.array(
+        [[100.0, 100.12, 100.24], [100.0, 100.12, 100.24], [100.0, 100.12, 100.24]],
+        dtype=np.float32,
+    )
+    tif_3x3 = _write_geotiff(
+        tmp_path / "tight_3x3.tif",
+        z_3x3,
+        epsg=epsg,
+        origin_x=origin_m.x,
+        origin_y=origin_m.y + 3.0,
+        dx=1.0,
+        dy=1.0,
+    )
+    res_3x3 = solve_vertical_grading(parcel_boundary=parcel_3x3, dem_path=tif_3x3)
+    assert res_3x3["status"] == "ok"
+    ts3 = res_3x3["terrain_summary"]
+    assert ts3["mean_slope_pct"] == pytest.approx(12.0, abs=0.5)
+    assert ts3["max_slope_pct"] == pytest.approx(12.0, abs=0.5)
+    assert ts3["steep_area_gt25_pct"] == pytest.approx(0.0, abs=1e-3)
+
+
+def test_defensive_hygiene_null_projected_pad_raises_value_error(monkeypatch):
+    """Issue #6a: If pad projection yields None (_extract_polygonal -> None), MUST raise ValueError upfront."""
+    import desktop.backend.harness_engineering.vertical_grading as vg
+
+    parcel = _rect_wgs84(0, 0, 120, 100)
+    pad = {"id": "collapse_pad", "geometry": _rect_wgs84(20, 20, 40, 40)}
+    real_extract = vg._extract_polygonal
+    calls = {"n": 0}
+
+    def _collapse_second(geom):
+        calls["n"] += 1
+        # First call is parcel_proj (must succeed), second call is pad proj_geom -> returns None
+        if calls["n"] == 2:
+            return None
+        return real_extract(geom)
+
+    monkeypatch.setattr(vg, "_extract_polygonal", _collapse_second)
+    with pytest.raises(ValueError, match="collapse_pad|有效多边形|面积"):
+        solve_vertical_grading(parcel_boundary=parcel, pads=[pad], elevation_points=_slope_points())
+
+
+def test_defensive_hygiene_none_road_geometry_and_duplicate_pad_id_raise_value_error():
+    """Issue #6b & #6c: roads=[{'id':'r1','geometry':None}] and duplicate explicit pad_id MUST raise ValueError."""
+    parcel = _rect_wgs84(0, 0, 160, 160)
+    pts = _slope_points(slope_x=0.10, slope_y=0.0, z0=100.0)
+
+    # 1) roads with geometry=None raises ValueError (consistent with pads)
+    with pytest.raises(ValueError):
+        solve_vertical_grading(
+            parcel_boundary=parcel,
+            roads=[{"id": "r1", "geometry": None}],
+            elevation_points=pts,
+        )
+
+    # 2) Duplicate explicit pad_id raises ValueError so scene_ir_elevation_patch is never silently overwritten
+    with pytest.raises(ValueError, match="DUPLICATE_PAD_ID|重复"):
+        solve_vertical_grading(
+            parcel_boundary=parcel,
+            pads=[
+                {"id": "dup_b1", "geometry": _rect_wgs84(10, 10, 30, 30)},
+                {"id": "dup_b1", "geometry": _rect_wgs84(40, 40, 60, 60)},
+            ],
+            elevation_points=pts,
+        )
+    with pytest.raises(ValueError, match="DUPLICATE_PAD_ID|重复"):
+        solve_vertical_grading(
+            parcel_boundary=parcel,
+            pads=[
+                {"id": "dup_b2", "geometry": _rect_wgs84(10, 10, 30, 30)},
+                {"type": "Feature", "geometry": _rect_wgs84(40, 40, 60, 60), "properties": {"building_id": "dup_b2"}},
+            ],
+            elevation_points=pts,
+        )
+
+
+def test_defensive_hygiene_sharp_corner_retaining_wall_vertices_never_skipped():
+    """Issue #6d: Perimeter wall sampling MUST include every exterior & interior ring vertex."""
+    # Polygon with long west edge at x=180 (y in [50, 455]) and narrow protruding tooth to (210, 252.5).
+    # Perimeter ~= 865m -> uniform 256 samples has step ~3.38m and skips the exact tooth tip!
+    # z(x) = 100 + 0.205 * (x - 180), design_z_m = 100.0:
+    # - Everywhere along base (x=180): wall = 0.0m
+    # - At exact tooth tip (x=210): wall = 6.15m (> 6.0m limit -> MUST block!)
+    # - Even 1.0m back along the tooth edge: wall <= 5.94m (< 6.0m -> uniform linspace misses it!)
+    big_parcel = _rect_wgs84(0, 0, 500, 500)
+    plane, origin_m = _plane_origin()
+    cell = 5.0
+    ox, oy = origin_m.x - 20.0, origin_m.y - 20.0
+    _, cc = np.indices((110, 110), dtype=np.float64)
+    x_c = ox + (cc + 0.5) * cell
+    elev_ramp = 100.0 + 0.205 * (x_c - (origin_m.x + 180.0))
+
+    tooth_pad = {
+        "id": "sharp_corner_pad",
+        "geometry": _poly_wgs84([
+            (180, 50),
+            (180, 250),
+            (210, 252.5),
+            (180, 255),
+            (180, 455),
+            (175, 455),
+            (175, 50),
+        ]),
+        "design_z_m": 100.0,
+    }
+    res_tooth = solve_vertical_grading(
+        parcel_boundary=big_parcel,
+        pads=[tooth_pad],
+        dem_grid={"elevations_m": elev_ramp, "cell_size_m": cell, "origin_x_m": ox, "origin_y_m": oy},
+        max_retaining_wall_m=6.0,
+    )
+    assert res_tooth["status"] == "blocked"
+    assert res_tooth["reason_code"] == "RETAINING_WALL_HEIGHT_EXCEEDED"
+    assert res_tooth["pads"][0]["retaining_wall_exceeded"] is True
+    assert res_tooth["pads"][0]["max_retaining_wall_m_actual"] >= 6.10
+
+
+def test_north_south_sloped_geotiff_multilinestring_and_short_road(tmp_path):
+    """Issue #6 extra coverage: y_increases_down=True, N-S sloped GeoTIFF, MultiLineString road, and <10m short road."""
+    # 1) Direct compute_horn_slope_aspect with y_increases_down=True (north-down raster)
+    cell = 5.0
+    rr, _ = np.indices((16, 16), dtype=np.float64)
+    # Row 0 is North: decreasing z with row => North-rising => downhill faces South (180 deg)
+    z_north_high = 200.0 - 0.15 * rr * cell
+    res_nh = compute_horn_slope_aspect(z_north_high, cell_size_m=cell, y_increases_down=True)
+    assert res_nh["mean_slope_pct"] == pytest.approx(15.0, abs=0.05)
+    assert float(np.nanmean(res_nh["aspect_deg_grid"][2:-2, 2:-2])) == pytest.approx(180.0, abs=0.5)
+
+    # Row 0 is North: increasing z with row => South-rising => downhill faces North (0 deg)
+    z_south_high = 100.0 + 0.15 * rr * cell
+    res_sh = compute_horn_slope_aspect(z_south_high, cell_size_m=cell, y_increases_down=True)
+    assert res_sh["mean_slope_pct"] == pytest.approx(15.0, abs=0.05)
+    # Aspect near 0/360 deg: check circular distance to 0 deg
+    asp = res_sh["aspect_deg_grid"][2:-2, 2:-2]
+    circ_err = np.minimum(asp, 360.0 - asp)
+    assert float(np.nanmean(circ_err)) < 0.5
+
+    # 2) Real North-South sloped UTM GeoTIFF (z = 100 + 0.12 * (y - origin_m.y))
+    parcel = _rect_wgs84(0, 0, 120, 100)
+    plane, origin_m = _plane_origin()
+    epsg = plane.dst.to_epsg()
+    assert epsg is not None
+    g_cell = 2.0
+    nrows, ncols = 80, 90
+    west_x = origin_m.x - 20.0
+    north_y = origin_m.y + 130.0
+    y_centers = north_y - (np.arange(nrows, dtype=np.float32) + 0.5) * g_cell
+    z_ns = np.tile((100.0 + 0.12 * (y_centers - origin_m.y))[:, None], (1, ncols)).astype(np.float32)
+    ns_tif = _write_geotiff(
+        tmp_path / "ns_slope_12pct.tif",
+        z_ns,
+        epsg=epsg,
+        origin_x=west_x,
+        origin_y=north_y,
+        dx=g_cell,
+        dy=g_cell,
+    )
+
+    # MultiLineString road: Leg 1 is flat E-W (40m, 0% -> drainage warning), Leg 2 is steep N-S (40m, 12% -> blocked)
+    leg_ew = _line_wgs84([(20, 20), (60, 20)])["coordinates"]
+    leg_ns = _line_wgs84([(80, 20), (80, 60)])["coordinates"]
+    multi_road = {
+        "id": "rd_multi",
+        "geometry": {"type": "MultiLineString", "coordinates": [leg_ew, leg_ns]},
+        "road_class": "collector",
+    }
+    # Short road (< 10m default step, 5m N-S on 12% slope)
+    short_road = {
+        "id": "rd_short_5m",
+        "geometry": _line_wgs84([(40, 40), (40, 45)]),
+        "road_class": "branch",
+    }
+
+    res = solve_vertical_grading(
+        parcel_boundary=parcel,
+        roads=[multi_road, short_road],
+        dem_path=ns_tif,
+    )
+    assert res["status"] == "blocked"
+    assert res["terrain_summary"]["mean_slope_pct"] == pytest.approx(12.0, abs=0.5)
+    rmap = {r["road_id"]: r for r in res["road_slopes"]}
+
+    assert rmap["rd_multi"]["length_m"] == pytest.approx(80.0, abs=1.0)
+    assert rmap["rd_multi"]["max_grade_pct"] == pytest.approx(12.0, abs=0.5)
+    assert rmap["rd_multi"]["min_grade_pct"] < MIN_DRAINAGE_GRADE_PCT
+    assert rmap["rd_multi"]["status"] == "blocked"
+    assert any(w["code"] == "DRAINAGE_SLOPE_TOO_FLAT" and w["road_id"] == "rd_multi" for w in res["warnings"])
+
+    assert rmap["rd_short_5m"]["length_m"] == pytest.approx(5.0, abs=0.2)
+    assert rmap["rd_short_5m"]["sampled_segment_count"] == 1
+    assert rmap["rd_short_5m"]["max_grade_pct"] == pytest.approx(12.0, abs=0.5)
+    assert rmap["rd_short_5m"]["status"] == "blocked"
