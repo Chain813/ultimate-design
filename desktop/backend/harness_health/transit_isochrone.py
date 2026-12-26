@@ -31,7 +31,7 @@ import zipfile
 
 import duckdb
 import networkx as nx
-from shapely import force_2d, make_valid
+from shapely import force_2d, get_coordinates, make_valid
 from shapely.geometry import LineString, Point, shape
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
@@ -167,15 +167,20 @@ def _parse_gtfs_time_min(raw: Any, field_name: str = "time") -> float:
         raise ValueError(f"{field_name} 必须为 HH:MM 或 HH:MM:SS 时间字符串。")
     text = raw.strip()
     parts = text.split(":")
-    if len(parts) not in (2, 3):
+    if len(parts) not in (2, 3) or not all(p and p.isascii() and p.isdigit() for p in parts):
         raise ValueError(f"{field_name} 时间格式无效: {raw!r}。")
-    try:
-        hours = int(parts[0])
-        minutes = int(parts[1])
-        seconds = int(parts[2]) if len(parts) == 3 else 0
-    except ValueError as exc:
-        raise ValueError(f"{field_name} 时间格式无效: {raw!r}。") from exc
-    if hours < 0 or hours > 48 or minutes < 0 or minutes >= 60 or seconds < 0 or seconds >= 60:
+    hours = int(parts[0])
+    minutes = int(parts[1])
+    seconds = int(parts[2]) if len(parts) == 3 else 0
+    if (
+        hours < 0
+        or hours > 48
+        or (hours == 48 and (minutes > 0 or seconds > 0))
+        or minutes < 0
+        or minutes >= 60
+        or seconds < 0
+        or seconds >= 60
+    ):
         raise ValueError(f"{field_name} 时间超出有效范围: {raw!r}。")
     return hours * 60.0 + minutes + seconds / 60.0
 
@@ -212,6 +217,8 @@ def _normalize_mode(raw: Any, *, route_name_hint: str = "") -> str:
         code = int(text)
     except ValueError as exc:
         raise ValueError(f"不支持的公共交通模式/route_type: {raw!r}。") from exc
+    if code < 0:
+        raise ValueError(f"不支持的负数 route_type: {raw!r}。")
 
     if code in {0, 1, 2, 5, 12} or (100 <= code <= 199) or (400 <= code <= 499) or (900 <= code <= 999):
         return "rail"
@@ -671,6 +678,16 @@ def parse_gtfs_zip_bytes(
 # ── 2. Structured JSON Schedule Normalizer ──────────────────────────────────
 
 
+def _first_non_none(item: dict[str, Any], props: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    """Look up canonical keys in priority order across top-level `item` then `props`, ignoring `None`."""
+    for key in keys:
+        for container in (item, props):
+            val = container.get(key)
+            if val is not None:
+                return val
+    return None
+
+
 def _extract_stop_lon_lat(item: dict[str, Any], stop_id: str) -> tuple[float, float]:
     props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
     if "geometry" in item and item["geometry"] is not None:
@@ -682,10 +699,12 @@ def _extract_stop_lon_lat(item: dict[str, Any], stop_id: str) -> tuple[float, fl
             raise ValueError(f"stops[{stop_id}].geometry.coordinates 无效。")
         lon = float(_validate_float(coords[0], f"stops[{stop_id}].lon", min_val=-180.0, max_val=180.0))
         lat = float(_validate_float(coords[1], f"stops[{stop_id}].lat", min_val=-90.0, max_val=90.0))
+        if len(coords) >= 3 and coords[2] is not None:
+            _validate_float(coords[2], f"stops[{stop_id}].z")
         return lon, lat
 
-    lon_raw = item.get("lon") if "lon" in item else item.get("lng", props.get("lon", props.get("lng")))
-    lat_raw = item.get("lat") if "lat" in item else props.get("lat")
+    lon_raw = _first_non_none(item, props, ("lon", "lng"))
+    lat_raw = _first_non_none(item, props, ("lat",))
     lon = float(_validate_float(lon_raw, f"stops[{stop_id}].lon", min_val=-180.0, max_val=180.0))
     lat = float(_validate_float(lat_raw, f"stops[{stop_id}].lat", min_val=-90.0, max_val=90.0))
     return lon, lat
@@ -729,7 +748,7 @@ def _validate_normalized_network(raw: dict[str, Any]) -> dict[str, Any]:
         travels = edge.get("travel_minutes")
         if not isinstance(deps, list) or not isinstance(travels, list) or len(deps) != len(travels):
             raise ValueError(f"scheduled_edges[{idx}] departures_min / travel_minutes 无效。")
-        clean_deps = [float(_validate_float(d, f"scheduled_edges[{idx}].dep", min_val=0.0, max_val=2880.0)) for d in deps]
+        clean_deps = [float(_validate_float(d, f"scheduled_edges[{idx}].dep", min_val=0.0, max_val=3480.0)) for d in deps]
         clean_tr = [float(_validate_float(t, f"scheduled_edges[{idx}].travel", min_val=0.0, max_val=600.0)) for t in travels]
         pairs = [(d, d + t) for d, t in zip(clean_deps, clean_tr)]
         p_deps, p_tr = _prune_fifo_departures(pairs)
@@ -777,8 +796,8 @@ def _validate_normalized_network(raw: dict[str, Any]) -> dict[str, Any]:
         for w in raw_wins:
             if not isinstance(w, dict):
                 raise ValueError(f"headway_edges[{idx}].windows 元素必须为对象。")
-            s_m = float(_validate_float(w.get("start_min"), "window.start_min", min_val=0.0, max_val=2880.0))
-            e_m = float(_validate_float(w.get("end_min"), "window.end_min", min_val=0.0, max_val=2880.0))
+            s_m = float(_validate_float(w.get("start_min"), "window.start_min", min_val=0.0, max_val=3480.0))
+            e_m = float(_validate_float(w.get("end_min"), "window.end_min", min_val=0.0, max_val=3480.0))
             h_m = float(_validate_float(w.get("headway_min"), "window.headway_min", min_val=0.0, strict_min=True))
             if e_m <= s_m:
                 raise ValueError("window.end_min 必须大于 start_min。")
@@ -848,8 +867,8 @@ def normalize_transit_network(raw_network: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"stops[{idx}] 缺少有效 stop_id。")
         sid = sid_raw.strip()
         lon, lat = _extract_stop_lon_lat(item, sid)
-        name_raw = item.get("name") or props.get("name") or sid
-        mode_raw = item.get("mode") if "mode" in item else props.get("mode")
+        name_raw = _first_non_none(item, props, ("name",)) or sid
+        mode_raw = _first_non_none(item, props, ("mode",))
         explicit_mode = _normalize_mode(mode_raw) if mode_raw is not None else None
         stops_by_id[sid] = {
             "stop_id": sid,
@@ -1011,7 +1030,12 @@ def _unwrap_items(raw: Any, field_name: str) -> list[dict[str, Any]]:
             feats = raw.get("features")
             if not isinstance(feats, (list, tuple)):
                 raise ValueError(f"{field_name} FeatureCollection 格式无效。")
-            return [f for f in feats if isinstance(f, dict)]
+            out_fc: list[dict[str, Any]] = []
+            for idx, feat in enumerate(feats):
+                if not isinstance(feat, dict):
+                    raise ValueError(f"{field_name}.features[{idx}] 必须为对象字典。")
+                out_fc.append(feat)
+            return out_fc
         return [raw]
     if isinstance(raw, (list, tuple)):
         out: list[dict[str, Any]] = []
@@ -1023,6 +1047,94 @@ def _unwrap_items(raw: Any, field_name: str) -> list[dict[str, Any]]:
     raise ValueError(f"{field_name} 必须为要素列表、GeoJSON Feature 或 FeatureCollection。")
 
 
+def _validate_geojson_pos(pos: Any, field_name: str) -> tuple[float, float]:
+    if not isinstance(pos, (list, tuple)) or len(pos) < 2:
+        raise ValueError(f"{field_name} 坐标点必须为至少包含 [lon, lat] 的数组。")
+    lon = float(_validate_float(pos[0], f"{field_name}.lon", min_val=-180.0, max_val=180.0))
+    lat = float(_validate_float(pos[1], f"{field_name}.lat", min_val=-90.0, max_val=90.0))
+    if len(pos) >= 3 and pos[2] is not None:
+        _validate_float(pos[2], f"{field_name}.z")
+    return lon, lat
+
+
+def _validate_geojson_ring(ring: Any, field_name: str) -> None:
+    if not isinstance(ring, (list, tuple)) or len(ring) < 4:
+        raise ValueError(f"{field_name} 多边形环必须包含至少 4 个闭合顶点。")
+    pts = [_validate_geojson_pos(p, field_name) for p in ring]
+    if pts[0] != pts[-1]:
+        raise ValueError(f"{field_name} 多边形环未闭合。")
+
+
+def _validate_geojson_coords(gtype: str, coords: Any, field_name: str) -> None:
+    if gtype == "Point":
+        _validate_geojson_pos(coords, field_name)
+    elif gtype == "MultiPoint":
+        if not isinstance(coords, (list, tuple)) or not coords:
+            raise ValueError(f"{field_name} MultiPoint 坐标不能为空。")
+        for pos in coords:
+            _validate_geojson_pos(pos, field_name)
+    elif gtype == "LineString":
+        if not isinstance(coords, (list, tuple)) or len(coords) < 2:
+            raise ValueError(f"{field_name} LineString 必须包含至少 2 个顶点。")
+        for pos in coords:
+            _validate_geojson_pos(pos, field_name)
+    elif gtype == "MultiLineString":
+        if not isinstance(coords, (list, tuple)) or not coords:
+            raise ValueError(f"{field_name} MultiLineString 坐标不能为空。")
+        for line in coords:
+            if not isinstance(line, (list, tuple)) or len(line) < 2:
+                raise ValueError(f"{field_name} MultiLineString 子线必须包含至少 2 个顶点。")
+            for pos in line:
+                _validate_geojson_pos(pos, field_name)
+    elif gtype == "Polygon":
+        if not isinstance(coords, (list, tuple)) or not coords:
+            raise ValueError(f"{field_name} Polygon 必须包含至少一个闭合环。")
+        for ring in coords:
+            _validate_geojson_ring(ring, field_name)
+    elif gtype == "MultiPolygon":
+        if not isinstance(coords, (list, tuple)) or not coords:
+            raise ValueError(f"{field_name} MultiPolygon 坐标不能为空。")
+        for poly in coords:
+            if not isinstance(poly, (list, tuple)) or not poly:
+                raise ValueError(f"{field_name} MultiPolygon 子多边形必须包含至少一个闭合环。")
+            for ring in poly:
+                _validate_geojson_ring(ring, field_name)
+    else:
+        raise ValueError(f"{field_name} 不支持的 GeoJSON 几何类型: {gtype!r}。")
+
+
+def _safe_rep_point(geom: Any, field_name: str) -> Point:
+    try:
+        pt = geom if geom.geom_type == "Point" else geom.representative_point()
+    except _GEOM_ERRORS as exc:
+        raise ValueError(f"{field_name} 无法计算代表点。") from exc
+    if pt.is_empty or not (math.isfinite(float(pt.x)) and math.isfinite(float(pt.y))):
+        raise ValueError(f"{field_name} 代表点坐标无效。")
+    return pt
+
+
+def _parcel_snap_points(gp: Any, field_name: str) -> list[Point]:
+    """Return representative point(s) inside a parcel (one per polygonal part for MultiPolygon/GC)."""
+    if gp.geom_type == "Point":
+        return [gp]
+    if gp.geom_type == "MultiPolygon":
+        pts = [_safe_rep_point(sub, field_name) for sub in gp.geoms if not sub.is_empty and float(sub.area) > 0.0]
+        return pts or [_safe_rep_point(gp, field_name)]
+    if gp.geom_type == "GeometryCollection":
+        poly_pts: list[Point] = []
+        for sub in gp.geoms:
+            if sub.is_empty:
+                continue
+            if sub.geom_type == "Polygon" and float(sub.area) > 0.0:
+                poly_pts.append(_safe_rep_point(sub, field_name))
+            elif sub.geom_type == "MultiPolygon":
+                for p in sub.geoms:
+                    if not p.is_empty and float(p.area) > 0.0:
+                        poly_pts.append(_safe_rep_point(p, field_name))
+        return poly_pts or [_safe_rep_point(gp, field_name)]
+    return [_safe_rep_point(gp, field_name)]
+
+
 def _parse_wgs84_geom(item: dict[str, Any], field_name: str):
     if "geometry" in item and item["geometry"] is not None:
         gdict = item["geometry"]
@@ -1030,8 +1142,8 @@ def _parse_wgs84_geom(item: dict[str, Any], field_name: str):
         gdict = item
     else:
         props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
-        lon_raw = item.get("lon") if "lon" in item else item.get("lng", props.get("lon", props.get("lng")))
-        lat_raw = item.get("lat") if "lat" in item else props.get("lat")
+        lon_raw = _first_non_none(item, props, ("lon", "lng"))
+        lat_raw = _first_non_none(item, props, ("lat",))
         if lon_raw is not None and lat_raw is not None:
             lon = float(_validate_float(lon_raw, f"{field_name}.lon", min_val=-180.0, max_val=180.0))
             lat = float(_validate_float(lat_raw, f"{field_name}.lat", min_val=-90.0, max_val=90.0))
@@ -1040,16 +1152,28 @@ def _parse_wgs84_geom(item: dict[str, Any], field_name: str):
 
     if not isinstance(gdict, dict):
         raise ValueError(f"{field_name}.geometry 格式无效。")
+    gtype = gdict.get("type")
+    if not isinstance(gtype, str):
+        raise ValueError(f"{field_name}.geometry 缺少有效 type。")
+    _validate_geojson_coords(gtype, gdict.get("coordinates"), field_name)
     try:
         geom = force_2d(shape(gdict))
+        if geom.is_empty:
+            raise ValueError(f"{field_name} 几何为空。")
+        if not geom.is_valid:
+            geom = make_valid(geom)
+        if geom.is_empty:
+            raise ValueError(f"{field_name} 几何为空。")
+        raw_coords = get_coordinates(geom)
+        if raw_coords.size == 0 or not all(math.isfinite(float(v)) for xy in raw_coords for v in xy):
+            raise ValueError(f"{field_name} 几何坐标包含非有限值。")
+        bounds = geom.bounds
+        if not all(math.isfinite(v) for v in bounds):
+            raise ValueError(f"{field_name} 几何坐标无效。")
+    except ValueError:
+        raise
     except _GEOM_ERRORS as exc:
         raise ValueError(f"{field_name} 几何解析失败。") from exc
-    if geom.is_empty:
-        raise ValueError(f"{field_name} 几何为空。")
-    if not geom.is_valid:
-        geom = make_valid(geom)
-    if geom.is_empty or not all(math.isfinite(v) for v in geom.bounds):
-        raise ValueError(f"{field_name} 几何坐标无效。")
     return geom
 
 
@@ -1070,57 +1194,77 @@ def _iter_linestrings(geom: Any) -> list[LineString]:
 
 def _extract_first_numeric(item: dict[str, Any], keys: tuple[str, ...], field_name: str) -> float | None:
     props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
-    for container in (item, props):
-        for key in keys:
-            if key in container and container[key] is not None:
-                return _validate_float(container[key], f"{field_name}.{key}", min_val=0.0)
+    for key in keys:
+        for container in (item, props):
+            val = container.get(key)
+            if val is not None:
+                return _validate_float(val, f"{field_name}.{key}", min_val=0.0)
     return None
 
 
 def _build_road_walk_graph(
     road_lines_proj: list[LineString],
     snap_points: dict[str, Point],
-    max_walk_access_m: float,
-) -> tuple[nx.Graph, dict[Any, tuple[float, float]], set[Any]]:
-    """Build planar-noded metric walking graph with exact projection snapping for origins/stops/parcels/dests."""
+    snap_cutoff_m: float,
+) -> tuple[nx.Graph, dict[Any, tuple[float, float]], dict[str, float]]:
+    """Build planar-noded metric walking graph with exact vertex preservation & projection snapping."""
     noded = unary_union(road_lines_proj)
     raw_segs = _iter_linestrings(noded)
     if not raw_segs:
-        return nx.Graph(), {}, set()
+        return nx.Graph(), {}, {}
 
-    total_len = sum(float(s.length) for s in raw_segs)
+    # Explode multi-vertex polylines & closed loops into straight 2-point segments so corners/loops never vanish
+    straight_segs: list[LineString] = []
+    for seg in raw_segs:
+        coords = list(seg.coords)
+        for i in range(len(coords) - 1):
+            c0 = coords[i]
+            c1 = coords[i + 1]
+            if math.hypot(float(c1[0]) - float(c0[0]), float(c1[1]) - float(c0[1])) > 0.1:
+                straight_segs.append(LineString([(float(c0[0]), float(c0[1])), (float(c1[0]), float(c1[1]))]))
+
+    if not straight_segs:
+        return nx.Graph(), {}, {}
+
+    total_len = sum(float(s.length) for s in straight_segs)
     sub_step = max(50.0, total_len / 1500.0)
 
-    # Subdivide long straight lines into bounded segments
+    # Subdivide only long individual straight 2-point segments (exact linear interpolation)
     segments: list[LineString] = []
-    for seg in raw_segs:
+    for seg in straight_segs:
         slen = float(seg.length)
         if slen <= sub_step:
             segments.append(seg)
         else:
             n_parts = max(2, int(math.ceil(slen / sub_step)))
-            pts = [seg.interpolate(slen * k / n_parts) for k in range(n_parts + 1)]
+            x0, y0 = float(seg.coords[0][0]), float(seg.coords[0][1])
+            x1, y1 = float(seg.coords[-1][0]), float(seg.coords[-1][1])
             for k in range(n_parts):
-                sub = LineString([pts[k], pts[k + 1]])
+                f0 = k / n_parts
+                f1 = (k + 1) / n_parts
+                sub = LineString([
+                    (x0 + (x1 - x0) * f0, y0 + (y1 - y0) * f0),
+                    (x0 + (x1 - x0) * f1, y0 + (y1 - y0) * f1),
+                ])
                 if float(sub.length) > 0.1:
                     segments.append(sub)
 
     if not segments:
-        return nx.Graph(), {}, set()
+        return nx.Graph(), {}, {}
 
-    # Snap each point of interest onto its nearest road segment (within max_walk_access_m)
+    # Snap each point of interest onto its nearest road segment (within snap_cutoff_m)
     tree = STRtree(segments)
     snaps_per_seg: dict[int, list[tuple[float, str, float]]] = {}
-    snapped_keys: set[Any] = set()
+    snap_dists: dict[str, float] = {}
 
     for key, pt in snap_points.items():
         seg_idx = int(tree.nearest(pt))
         seg = segments[seg_idx]
         d_perp = float(pt.distance(seg))
-        if d_perp <= max_walk_access_m + 1e-6:
+        if d_perp <= snap_cutoff_m + 1e-6:
             pos = float(seg.project(pt))
             snaps_per_seg.setdefault(seg_idx, []).append((pos, key, d_perp))
-            snapped_keys.add(key)
+            snap_dists[key] = d_perp
 
     graph = nx.Graph()
     node_xy: dict[Any, tuple[float, float]] = {}
@@ -1189,7 +1333,7 @@ def _build_road_walk_graph(
             if prev_e is None or rem_len < prev_e["length_m"]:
                 graph.add_edge(prev_nid, u1, length_m=rem_len, is_road=True)
 
-    return graph, node_xy, snapped_keys
+    return graph, node_xy, snap_dists
 
 
 # ── 4. Time-Dependent Multi-Modal Dijkstra & Isochrone Solver ───────────────
@@ -1202,14 +1346,22 @@ def _resolve_headway_min(
 ) -> float | None:
     windows = edge.get("windows") or []
     if windows:
-        # Match operating window (checking both exact time and mod-1440 wrap)
-        for win in windows:
-            if win["start_min"] <= t_ready_min < win["end_min"]:
-                return float(win["headway_min"])
+        # Match all active operating windows (exact first, then mod-1440 wrap) and take minimum headway
+        exact_matches = [
+            float(win["headway_min"])
+            for win in windows
+            if win["start_min"] <= t_ready_min < win["end_min"]
+        ]
+        if exact_matches:
+            return min(exact_matches)
         mod_t = t_ready_min % 1440.0
-        for win in windows:
-            if win["start_min"] <= mod_t < win["end_min"]:
-                return float(win["headway_min"])
+        wrap_matches = [
+            float(win["headway_min"])
+            for win in windows
+            if win["start_min"] <= mod_t < win["end_min"]
+        ]
+        if wrap_matches:
+            return min(wrap_matches)
         return None
 
     if period_mode == "peak":
@@ -1228,16 +1380,17 @@ def _run_time_dependent_dijkstra(
     stop_transfer_walks: dict[str, list[tuple[str, float]]],
     sched_adj: dict[str, list[dict[str, Any]]],
     hw_adj: dict[str, list[dict[str, Any]]],
-) -> dict[str, float]:
-    """Run schedule-aware + headway multi-modal Dijkstra returning minimum elapsed minutes per stop.
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Run schedule-aware + headway multi-modal Dijkstra returning `(best_stop_elapsed, transit_alighted_elapsed)`.
 
     State tuples:
     - `("walk", stop_id, prev_mode_group, can_walk_transfer)` where `prev_mode_group` in `{None, "rail", "other"}`
-    - `("board", stop_id, line_id, mode)` while onboard a specific directed transit line
+    - `("board", stop_id, line_id, mode)` strictly reached after riding >= 1 transit segment
     """
     t_limit = t0_min + max_budget_min
     best_state: dict[tuple[Any, ...], float] = {}
     best_stop_elapsed: dict[str, float] = {}
+    transit_alighted_elapsed: dict[str, float] = {}
     pq: list[tuple[float, int, tuple[Any, ...]]] = []
     seq_counter = 0
 
@@ -1269,7 +1422,7 @@ def _run_time_dependent_dijkstra(
             if prev_best is None or elapsed < prev_best:
                 best_stop_elapsed[sid] = elapsed
 
-            # 1) Exact scheduled departures from stop `sid`
+            # 1) Exact scheduled departures from stop `sid` (traverses >= 1 segment)
             for edge in sched_adj.get(sid, ()):
                 mode = edge["mode"]
                 penalty = _transfer_penalty_min(prev_mode_group, mode)
@@ -1282,13 +1435,8 @@ def _run_time_dependent_dijkstra(
                     arr_next = deps[idx] + edge["travel_minutes"][idx]
                     push(("board", edge["to_stop_id"], edge["line_id"], mode), arr_next)
 
-            # 2) Headway-based boarding from stop `sid` (wait paid ONCE on boarding!)
-            seen_hw_lines: set[str] = set()
+            # 2) Headway-based boarding from stop `sid` (wait paid ONCE & directly traverses >= 1 segment)
             for edge in hw_adj.get(sid, ()):
-                lid = edge["line_id"]
-                if lid in seen_hw_lines:
-                    continue
-                seen_hw_lines.add(lid)
                 mode = edge["mode"]
                 penalty = _transfer_penalty_min(prev_mode_group, mode)
                 t_ready = cur_t + penalty
@@ -1297,21 +1445,24 @@ def _run_time_dependent_dijkstra(
                 hw = _resolve_headway_min(edge, t_ready, period_mode)
                 if hw is None:
                     continue
-                board_time = t_ready + 0.5 * hw
-                push(("board", sid, lid, mode), board_time)
+                arr_next = t_ready + 0.5 * hw + edge["travel_min"]
+                push(("board", edge["to_stop_id"], edge["line_id"], mode), arr_next)
 
-            # 3) Single-hop walking transfer to nearby stops (prevents unbounded walk-chaining)
+            # 3) Single-hop walking transfer to nearby stops (only after alighting from transit)
             if prev_mode_group is not None and can_walk_transfer:
                 for nxt_sid, walk_t in stop_transfer_walks.get(sid, ()):
                     push(("walk", nxt_sid, prev_mode_group, False), cur_t + walk_t)
 
         else:
-            # Onboard state: ("board", sid, line_id, mode)
+            # Onboard state: ("board", sid, line_id, mode) — guaranteed >= 1 transit segment ridden
             _, sid, lid, mode = state
             elapsed = cur_t - t0_min
             prev_best = best_stop_elapsed.get(sid)
             if prev_best is None or elapsed < prev_best:
                 best_stop_elapsed[sid] = elapsed
+            prev_alighted = transit_alighted_elapsed.get(sid)
+            if prev_alighted is None or elapsed < prev_alighted:
+                transit_alighted_elapsed[sid] = elapsed
 
             mode_group = "rail" if mode == "rail" else "other"
             # Alight at `sid` (0.0 min cost for egress or one transfer walk)
@@ -1327,13 +1478,13 @@ def _run_time_dependent_dijkstra(
                     arr_next = deps[idx] + edge["travel_minutes"][idx]
                     push(("board", edge["to_stop_id"], lid, mode), arr_next)
 
-            # Stay onboard same directed line on headway segments (0 extra headway wait!)
+            # Stay onboard same directed line on headway segments (0 extra headway wait, 0 transfer penalty)
             for edge in hw_adj.get(sid, ()):
                 if edge["line_id"] != lid:
                     continue
                 push(("board", edge["to_stop_id"], lid, mode), cur_t + edge["travel_min"])
 
-    return best_stop_elapsed
+    return best_stop_elapsed, transit_alighted_elapsed
 
 
 def _build_isochrone_polygon(
@@ -1348,14 +1499,14 @@ def _build_isochrone_polygon(
     detour_factor: float,
     road_graph: nx.Graph | None,
     road_node_xy: dict[Any, tuple[float, float]],
-    snapped_keys: set[Any],
+    walk_snapped_keys: set[str],
     origin_road_dists: dict[int, dict[Any, float]],
     stop_road_dists: dict[str, dict[Any, float]],
 ) -> Any:
     """Build metric-CRS isochrone polygon for `threshold_min`, monotonically expanding with threshold."""
     parts: list[Any] = []
 
-    if network_mode == "road_graph" and road_graph is not None and road_graph.number_of_edges() > 0:
+    if network_mode == "road_graph" and road_graph is not None:
         # Compute earliest arrival & remaining walk budget at every reachable road node
         node_best_time: dict[int, float] = {}
         node_best_rem_m: dict[int, float] = {}
@@ -1377,29 +1528,23 @@ def _build_isochrone_polygon(
                     node_best_rem_m[nid] = rem_walk
 
         for o_idx, dist_map in origin_road_dists.items():
-            update_from_source(0.0, dist_map)
             okey = f"orig:{o_idx}"
-            if okey not in snapped_keys:
-                rad = min(max_walk_access_m, threshold_min * walk_speed_m_per_min) / detour_factor
-                if rad > 0.5:
-                    parts.append(origin_points[o_idx].buffer(rad, quad_segs=16))
-            else:
-                rad = min(60.0, min(max_walk_access_m, threshold_min * walk_speed_m_per_min))
-                parts.append(origin_points[o_idx].buffer(max(10.0, rad), quad_segs=16))
+            if okey not in walk_snapped_keys:
+                continue
+            update_from_source(0.0, dist_map)
+            rad = min(60.0, min(max_walk_access_m, threshold_min * walk_speed_m_per_min))
+            parts.append(origin_points[o_idx].buffer(max(10.0, rad), quad_segs=16))
 
         for sid, e_min in stop_elapsed.items():
             if e_min > threshold_min + 1e-6:
                 continue
             skey = f"stop:{sid}"
-            if skey in snapped_keys and sid in stop_road_dists:
-                update_from_source(e_min, stop_road_dists[sid])
-                rem = min(max_walk_access_m, (threshold_min - e_min) * walk_speed_m_per_min)
-                if rem > 0.5:
-                    parts.append(stop_points[sid].buffer(max(10.0, min(60.0, rem)), quad_segs=16))
-            else:
-                rad = min(max_walk_access_m, (threshold_min - e_min) * walk_speed_m_per_min) / detour_factor
-                if rad > 0.5:
-                    parts.append(stop_points[sid].buffer(rad, quad_segs=16))
+            if skey not in walk_snapped_keys or sid not in stop_road_dists:
+                continue
+            update_from_source(e_min, stop_road_dists[sid])
+            rem = min(max_walk_access_m, (threshold_min - e_min) * walk_speed_m_per_min)
+            if rem > 0.5:
+                parts.append(stop_points[sid].buffer(max(10.0, min(60.0, rem)), quad_segs=16))
 
         for u, v, edata in road_graph.edges(data=True):
             if not edata.get("is_road", False):
@@ -1598,21 +1743,26 @@ def solve_multimodal_transit_isochrone(
     origin_wgs: list[Point] = []
     for idx, item in enumerate(raw_origin_items):
         geom = _parse_wgs84_geom(item, f"origins[{idx}]")
-        origin_wgs.append(geom if geom.geom_type == "Point" else geom.centroid)
+        origin_wgs.append(_safe_rep_point(geom, f"origins[{idx}]"))
 
     parcel_records_wgs: list[dict[str, Any]] = []
     for idx, item in enumerate(raw_parcel_items):
         geom = _parse_wgs84_geom(item, f"parcels[{idx}]")
         props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
-        pid = str(item.get("id") or item.get("parcel_id") or props.get("id") or f"parcel_{idx + 1}")
+        pid = str(
+            item.get("id")
+            or item.get("parcel_id")
+            or props.get("id")
+            or props.get("parcel_id")
+            or f"parcel_{idx + 1}"
+        )
         pop = _extract_first_numeric(item, ("pop_total", "population", "pop"), f"parcels[{pid}]")
         parcel_records_wgs.append({"id": pid, "geom": geom, "pop": pop})
 
-    # If caller omitted explicit origins, derive origins from parcel/demand_zone centroids
+    # If caller omitted explicit origins, derive origins from parcel/demand_zone representative points
     if not origin_wgs and parcel_records_wgs:
         for rec in parcel_records_wgs:
-            g = rec["geom"]
-            origin_wgs.append(g if g.geom_type == "Point" else g.centroid)
+            origin_wgs.append(_safe_rep_point(rec["geom"], f"parcels[{rec['id']}]"))
 
     if not origin_wgs:
         return _insufficient_result(
@@ -1630,12 +1780,18 @@ def solve_multimodal_transit_isochrone(
     for idx, item in enumerate(raw_dest_items):
         geom = _parse_wgs84_geom(item, f"destinations[{idx}]")
         props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
-        did = str(item.get("id") or props.get("id") or f"dest_{idx + 1}")
+        did = str(
+            item.get("id")
+            or item.get("dest_id")
+            or props.get("id")
+            or props.get("dest_id")
+            or f"dest_{idx + 1}"
+        )
         wt = _extract_first_numeric(item, ("jobs", "employment", "weight", "demand", "count"), f"destinations[{did}]")
         dest_records_wgs.append({
             "id": did,
-            "pt": geom if geom.geom_type == "Point" else geom.centroid,
-            "weight": 1.0 if wt is None else wt,
+            "pt": _safe_rep_point(geom, f"destinations[{did}]"),
+            "raw_weight": wt,
         })
 
     road_wgs_geoms = [_parse_wgs84_geom(item, f"roads[{idx}]") for idx, item in enumerate(raw_road_items)]
@@ -1654,15 +1810,16 @@ def solve_multimodal_transit_isochrone(
     parcel_records: list[dict[str, Any]] = []
     for rec in parcel_records_wgs:
         gp = plane.project(rec["geom"])
+        rep_pts = _parcel_snap_points(gp, f"parcels[{rec['id']}]")
         parcel_records.append({
             "id": rec["id"],
             "geom": gp,
-            "centroid": gp if gp.geom_type == "Point" else gp.centroid,
-            "area_m2": float(gp.area) if gp.geom_type in {"Polygon", "MultiPolygon"} else 0.0,
+            "rep_points": rep_pts,
+            "area_m2": float(gp.area),
             "pop": rec["pop"],
         })
     dest_records: list[dict[str, Any]] = [
-        {"id": d["id"], "pt": plane.project(d["pt"]), "weight": d["weight"]}
+        {"id": d["id"], "pt": plane.project(d["pt"]), "raw_weight": d["raw_weight"]}
         for d in dest_records_wgs
     ]
 
@@ -1676,19 +1833,30 @@ def solve_multimodal_transit_isochrone(
         snap_points[f"orig:{idx}"] = pt
     for sid, pt in stop_proj.items():
         snap_points[f"stop:{sid}"] = pt
+    parcel_snap_keys: list[list[str]] = []
     for idx, rec in enumerate(parcel_records):
-        snap_points[f"parcel:{idx}"] = rec["centroid"]
+        pkeys: list[str] = []
+        for part_idx, rpt in enumerate(rec["rep_points"]):
+            pkey = f"parcel:{idx}:{part_idx}"
+            snap_points[pkey] = rpt
+            pkeys.append(pkey)
+        parcel_snap_keys.append(pkeys)
     for idx, d in enumerate(dest_records):
         snap_points[f"dest:{idx}"] = d["pt"]
 
     road_graph: nx.Graph | None = None
     road_node_xy: dict[Any, tuple[float, float]] = {}
-    snapped_keys: set[Any] = set()
+    snap_dists: dict[str, float] = {}
     if road_lines_proj:
         snap_cutoff = max(max_walk, RAIL_COVERAGE_RADIUS_M)
-        road_graph, road_node_xy, snapped_keys = _build_road_walk_graph(road_lines_proj, snap_points, snap_cutoff)
+        road_graph, road_node_xy, snap_dists = _build_road_walk_graph(road_lines_proj, snap_points, snap_cutoff)
 
-    network_mode = "road_graph" if (road_graph is not None and road_graph.number_of_edges() > 0) else "detour_fallback"
+    has_road_edges = road_graph is not None and any(
+        edata.get("is_road", False) for _, _, edata in road_graph.edges(data=True)
+    )
+    network_mode = "road_graph" if has_road_edges else "detour_fallback"
+    walk_snapped_keys: set[str] = {k for k, d in snap_dists.items() if d <= max_walk + 1e-6}
+    rail_snapped_keys: set[str] = {k for k, d in snap_dists.items() if d <= RAIL_COVERAGE_RADIUS_M + 1e-6}
 
     # Precompute walking distance tables once (reused for primary, peak, and offpeak!)
     origin_road_dists: dict[int, dict[Any, float]] = {}
@@ -1699,7 +1867,7 @@ def solve_multimodal_transit_isochrone(
     if network_mode == "road_graph" and road_graph is not None:
         for o_idx in range(len(origin_proj)):
             okey = f"orig:{o_idx}"
-            if okey in snapped_keys:
+            if okey in walk_snapped_keys:
                 origin_road_dists[o_idx] = nx.single_source_dijkstra_path_length(
                     road_graph, okey, cutoff=max_walk, weight="length_m"
                 )
@@ -1708,49 +1876,45 @@ def solve_multimodal_transit_isochrone(
 
         for sid in stop_proj:
             skey = f"stop:{sid}"
-            if skey in snapped_keys:
+            if skey in walk_snapped_keys:
                 stop_road_dists[sid] = nx.single_source_dijkstra_path_length(
                     road_graph, skey, cutoff=max_walk, weight="length_m"
                 )
             else:
                 stop_road_dists[sid] = {}
 
-        # Origin -> Stop walking access time (minutes)
-        for o_idx, opt in enumerate(origin_proj):
+        # Origin -> Stop walking access time (strictly road_graph; unsnapped never teleports!)
+        for o_idx in range(len(origin_proj)):
             okey = f"orig:{o_idx}"
+            if okey not in walk_snapped_keys:
+                continue
             dmap = origin_road_dists[o_idx]
-            for sid, spt in stop_proj.items():
+            for sid in stop_proj:
                 skey = f"stop:{sid}"
-                walk_m: float | None = None
-                if okey in snapped_keys and skey in snapped_keys:
-                    walk_m = dmap.get(skey)
-                else:
-                    cand = float(opt.distance(spt)) * detour
-                    if cand <= max_walk + 1e-6:
-                        walk_m = cand
+                if skey not in walk_snapped_keys:
+                    continue
+                walk_m = dmap.get(skey)
                 if walk_m is not None:
                     t_min = walk_m / walk_speed
                     prev = origin_stop_walks.get(sid)
                     if prev is None or t_min < prev:
                         origin_stop_walks[sid] = t_min
 
-        # Stop -> Stop walking transfers
+        # Stop -> Stop walking transfers (strictly road_graph; unsnapped never teleports!)
         stop_ids = list(stop_proj.keys())
         for sid in stop_ids:
             skey = f"stop:{sid}"
+            if skey not in walk_snapped_keys:
+                continue
             dmap = stop_road_dists[sid]
             transfers: list[tuple[str, float]] = []
             for other_id in stop_ids:
                 if other_id == sid:
                     continue
                 other_key = f"stop:{other_id}"
-                walk_m = None
-                if skey in snapped_keys and other_key in snapped_keys:
-                    walk_m = dmap.get(other_key)
-                else:
-                    cand = float(stop_proj[sid].distance(stop_proj[other_id])) * detour
-                    if cand <= max_walk + 1e-6:
-                        walk_m = cand
+                if other_key not in walk_snapped_keys:
+                    continue
+                walk_m = dmap.get(other_key)
                 if walk_m is not None:
                     transfers.append((other_id, walk_m / walk_speed))
             if transfers:
@@ -1794,8 +1958,8 @@ def solve_multimodal_transit_isochrone(
         t_dep_min: float,
         p_mode: str,
         eval_thresholds: list[int | float],
-    ) -> tuple[dict[str, float], dict[str, float], dict[int | float, Any]]:
-        stop_el = _run_time_dependent_dijkstra(
+    ) -> tuple[dict[str, float], dict[str, float], dict[str, float], dict[int | float, Any]]:
+        stop_el, alighted_el = _run_time_dependent_dijkstra(
             t0_min=t_dep_min,
             max_budget_min=max_budget,
             period_mode=p_mode,
@@ -1812,36 +1976,36 @@ def solve_multimodal_transit_isochrone(
                 network_mode=network_mode,
                 origin_points=origin_proj,
                 stop_points=stop_proj,
-                stop_elapsed=stop_el,
+                stop_elapsed=alighted_el,
                 walk_speed_m_per_min=walk_speed,
                 max_walk_access_m=max_walk,
                 detour_factor=detour,
                 road_graph=road_graph,
                 road_node_xy=road_node_xy,
-                snapped_keys=snapped_keys,
+                walk_snapped_keys=walk_snapped_keys,
                 origin_road_dists=origin_road_dists,
                 stop_road_dists=stop_road_dists,
             )
             polys[t_val] = poly
             area_km2 = float(poly.area) / 1_000_000.0 if (poly is not None and not poly.is_empty) else 0.0
             areas[str(t_val)] = round(area_km2, 4)
-        return stop_el, areas, polys
+        return stop_el, alighted_el, areas, polys
 
     # Primary departure evaluation
-    primary_stop_elapsed, primary_areas, primary_polys = evaluate_departure(
+    primary_stop_elapsed, primary_alighted_elapsed, primary_areas, primary_polys = evaluate_departure(
         dep_min, clean_period_mode, clean_thresholds
     )
 
-    # Peak & off-peak evaluation (reusing primary when departure & period match)
-    if abs(peak_min - dep_min) < 1e-6 and clean_period_mode in {"auto", "peak"}:
+    # Peak & off-peak evaluation (only reuse primary when period_mode matches or schedule is exact)
+    if abs(peak_min - dep_min) < 1e-6 and (clean_period_mode == "peak" or schedule_mode == "exact_schedule"):
         peak_areas = dict(primary_areas)
     else:
-        _, peak_areas, _ = evaluate_departure(peak_min, "peak", clean_thresholds)
+        _, _, peak_areas, _ = evaluate_departure(peak_min, "peak", clean_thresholds)
 
-    if abs(offpeak_min - dep_min) < 1e-6 and clean_period_mode in {"auto", "offpeak"}:
+    if abs(offpeak_min - dep_min) < 1e-6 and (clean_period_mode == "offpeak" or schedule_mode == "exact_schedule"):
         offpeak_areas = dict(primary_areas)
     else:
-        _, offpeak_areas, _ = evaluate_departure(offpeak_min, "offpeak", clean_thresholds)
+        _, _, offpeak_areas, _ = evaluate_departure(offpeak_min, "offpeak", clean_thresholds)
 
     peak_comp_area = peak_areas.get(str(comp_threshold), 0.0)
     offpeak_comp_area = offpeak_areas.get(str(comp_threshold), 0.0)
@@ -1875,13 +2039,13 @@ def solve_multimodal_transit_isochrone(
             network_mode=network_mode,
             origin_points=origin_proj,
             stop_points=stop_proj,
-            stop_elapsed=primary_stop_elapsed,
+            stop_elapsed=primary_alighted_elapsed,
             walk_speed_m_per_min=walk_speed,
             max_walk_access_m=max_walk,
             detour_factor=detour,
             road_graph=road_graph,
             road_node_xy=road_node_xy,
-            snapped_keys=snapped_keys,
+            walk_snapped_keys=walk_snapped_keys,
             origin_road_dists=origin_road_dists,
             stop_road_dists=stop_road_dists,
         )
@@ -1890,10 +2054,19 @@ def solve_multimodal_transit_isochrone(
     commute_45_pct: float | None = None
     commute_45_basis = "reach_area_km2"
     if dest_records:
-        total_wt = sum(d["weight"] for d in dest_records)
+        all_have_wt = all(d["raw_weight"] is not None for d in dest_records)
+        total_raw_wt = sum(float(d["raw_weight"]) for d in dest_records if d["raw_weight"] is not None) if all_have_wt else 0.0
+        if all_have_wt and total_raw_wt > 0.0:
+            dest_weights = [float(d["raw_weight"]) for d in dest_records]
+            commute_45_basis = "employment_nodes_weighted_pct"
+        else:
+            dest_weights = [1.0 for _ in dest_records]
+            commute_45_basis = "employment_nodes_count_pct"
+
+        total_wt = sum(dest_weights)
         if total_wt > 0.0:
             reached_wt = 0.0
-            for d_idx, d in enumerate(dest_records):
+            for d_idx, (d, d_wt) in enumerate(zip(dest_records, dest_weights)):
                 dkey = f"dest:{d_idx}"
                 dpt = d["pt"]
                 best_t = math.inf
@@ -1902,8 +2075,9 @@ def solve_multimodal_transit_isochrone(
                 for o_idx, opt in enumerate(origin_proj):
                     okey = f"orig:{o_idx}"
                     walk_m: float | None = None
-                    if network_mode == "road_graph" and okey in snapped_keys and dkey in snapped_keys:
-                        walk_m = origin_road_dists[o_idx].get(dkey)
+                    if network_mode == "road_graph":
+                        if okey in walk_snapped_keys and dkey in walk_snapped_keys:
+                            walk_m = origin_road_dists[o_idx].get(dkey)
                     else:
                         cand = float(opt.distance(dpt)) * detour
                         if cand <= max_walk + 1e-6:
@@ -1911,14 +2085,15 @@ def solve_multimodal_transit_isochrone(
                     if walk_m is not None:
                         best_t = min(best_t, walk_m / walk_speed)
 
-                # Option B: Transit to stop `sid` + walk egress to destination
-                for sid, e_min in primary_stop_elapsed.items():
+                # Option B: Transit alighting at stop `sid` (>= 1 segment ridden) + walk egress
+                for sid, e_min in primary_alighted_elapsed.items():
                     if e_min > 45.0 + 1e-6:
                         continue
                     skey = f"stop:{sid}"
                     walk_m = None
-                    if network_mode == "road_graph" and skey in snapped_keys and dkey in snapped_keys:
-                        walk_m = stop_road_dists[sid].get(dkey)
+                    if network_mode == "road_graph":
+                        if skey in walk_snapped_keys and dkey in walk_snapped_keys:
+                            walk_m = stop_road_dists[sid].get(dkey)
                     else:
                         cand = float(stop_proj[sid].distance(dpt)) * detour
                         if cand <= max_walk + 1e-6:
@@ -1927,10 +2102,9 @@ def solve_multimodal_transit_isochrone(
                         best_t = min(best_t, e_min + walk_m / walk_speed)
 
                 if best_t <= 45.0 + 1e-6:
-                    reached_wt += d["weight"]
+                    reached_wt += d_wt
 
             commute_45_pct = round((reached_wt / total_wt) * 100.0, 2)
-            commute_45_basis = "employment_nodes_weighted_pct"
 
     # 7) 800m Rail Coverage (2025 Urban Health Check Statutory Indicator)
     rail_stop_ids = [st["stop_id"] for st in normalized["stops"] if st["mode"] == "rail"]
@@ -1963,8 +2137,8 @@ def solve_multimodal_transit_isochrone(
             if network_mode == "road_graph" and road_graph is not None:
                 for rsid in rail_stop_ids:
                     rkey = f"stop:{rsid}"
-                    if rkey in snapped_keys:
-                        if abs(max_walk - RAIL_COVERAGE_RADIUS_M) < 1e-6:
+                    if rkey in rail_snapped_keys:
+                        if abs(max_walk - RAIL_COVERAGE_RADIUS_M) < 1e-6 and rkey in walk_snapped_keys:
                             rail_road_800[rsid] = stop_road_dists.get(rsid, {})
                         else:
                             rail_road_800[rsid] = nx.single_source_dijkstra_path_length(
@@ -1974,14 +2148,20 @@ def solve_multimodal_transit_isochrone(
             covered_w = 0.0
             total_w = sum(weights)
             for p_idx, (rec, wt) in enumerate(zip(parcel_records, weights)):
-                pkey = f"parcel:{p_idx}"
+                pkeys = parcel_snap_keys[p_idx]
                 covered = False
                 for rsid in rail_stop_ids:
                     rkey = f"stop:{rsid}"
-                    if network_mode == "road_graph" and rkey in snapped_keys and pkey in snapped_keys:
-                        d_m = rail_road_800.get(rsid, {}).get(pkey)
-                        if d_m is not None and d_m <= RAIL_COVERAGE_RADIUS_M + 1e-6:
-                            covered = True
+                    if network_mode == "road_graph":
+                        if rkey in rail_snapped_keys:
+                            rmap = rail_road_800.get(rsid, {})
+                            for pkey in pkeys:
+                                if pkey in rail_snapped_keys:
+                                    d_m = rmap.get(pkey)
+                                    if d_m is not None and d_m <= RAIL_COVERAGE_RADIUS_M + 1e-6:
+                                        covered = True
+                                        break
+                        if covered:
                             break
                     else:
                         if float(rec["geom"].distance(stop_proj[rsid])) <= RAIL_COVERAGE_RADIUS_M + 1e-6:
@@ -1999,8 +2179,8 @@ def solve_multimodal_transit_isochrone(
             if network_mode == "road_graph" and road_graph is not None:
                 for rsid in rail_stop_ids:
                     rkey = f"stop:{rsid}"
-                    if rkey in snapped_keys:
-                        if abs(max_walk - RAIL_COVERAGE_RADIUS_M) < 1e-6:
+                    if rkey in rail_snapped_keys:
+                        if abs(max_walk - RAIL_COVERAGE_RADIUS_M) < 1e-6 and rkey in walk_snapped_keys:
                             rail_road_800_orig[rsid] = stop_road_dists.get(rsid, {})
                         else:
                             rail_road_800_orig[rsid] = nx.single_source_dijkstra_path_length(
@@ -2012,11 +2192,12 @@ def solve_multimodal_transit_isochrone(
                 covered = False
                 for rsid in rail_stop_ids:
                     rkey = f"stop:{rsid}"
-                    if network_mode == "road_graph" and road_graph is not None and rkey in snapped_keys and okey in snapped_keys:
-                        d_m = rail_road_800_orig.get(rsid, {}).get(okey)
-                        if d_m is not None and d_m <= RAIL_COVERAGE_RADIUS_M + 1e-6:
-                            covered = True
-                            break
+                    if network_mode == "road_graph":
+                        if rkey in rail_snapped_keys and okey in rail_snapped_keys:
+                            d_m = rail_road_800_orig.get(rsid, {}).get(okey)
+                            if d_m is not None and d_m <= RAIL_COVERAGE_RADIUS_M + 1e-6:
+                                covered = True
+                                break
                     else:
                         if float(opt.distance(stop_proj[rsid])) <= RAIL_COVERAGE_RADIUS_M + 1e-6:
                             covered = True
@@ -2124,6 +2305,29 @@ def solve_multimodal_transit_isochrone(
 # ── 5. Isolated DuckDB Persistence (`TransitFeedStore`) ─────────────────────
 
 
+def _parse_store_limit(limit: Any) -> int:
+    """Strictly validate list_feeds limit: reject bool, non-int floats, non-ASCII digits, <= 0, > 200."""
+    if isinstance(limit, bool):
+        raise StoreError("INVALID_LIMIT", status_code=400)
+    if isinstance(limit, int):
+        iv = limit
+    elif isinstance(limit, (float, Decimal)):
+        fv = float(limit)
+        if not math.isfinite(fv) or not fv.is_integer():
+            raise StoreError("INVALID_LIMIT", status_code=400)
+        iv = int(fv)
+    elif isinstance(limit, str):
+        s = limit.strip()
+        if not s or not (s.isascii() and s.isdigit()):
+            raise StoreError("INVALID_LIMIT", status_code=400)
+        iv = int(s)
+    else:
+        raise StoreError("INVALID_LIMIT", status_code=400)
+    if iv < 1 or iv > 200:
+        raise StoreError("INVALID_LIMIT", status_code=400)
+    return iv
+
+
 def _init_transit_feed_tables(db: duckdb.DuckDBPyConnection) -> None:
     _init_tables(db)
     db.execute("""
@@ -2203,12 +2407,20 @@ class TransitFeedStore:
         title: str | None = None,
         note: str | None = None,
     ) -> dict[str, Any]:
+        if gtfs_zip_bytes is not None and network is not None:
+            raise StoreError("AMBIGUOUS_TRANSIT_FEED_PAYLOAD", status_code=400)
         if gtfs_zip_bytes is not None:
             normalized = parse_gtfs_zip_bytes(gtfs_zip_bytes)
         elif network is not None:
             normalized = normalize_transit_network(network)
         else:
             raise StoreError("MISSING_TRANSIT_FEED_PAYLOAD", status_code=400)
+
+        if (
+            not normalized["stops"]
+            or (not normalized["scheduled_edges"] and not normalized["headway_edges"])
+        ):
+            raise StoreError("EMPTY_TRANSIT_FEED", status_code=400)
 
         clean_feed_id = (
             _check_ref(feed_id, "INVALID_TRANSIT_FEED_ID")
@@ -2279,8 +2491,7 @@ class TransitFeedStore:
         }
 
     def list_feeds(self, limit: int = 30) -> list[dict[str, Any]]:
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 200:
-            raise StoreError("INVALID_LIMIT", status_code=400)
+        cap = _parse_store_limit(limit)
         with _DB_LOCK:
             path = _db_path(self.folder)
             if not path.exists():
@@ -2298,7 +2509,7 @@ class TransitFeedStore:
                     ORDER BY created_at DESC, rowid DESC, feed_id DESC
                     LIMIT ?
                     """,
-                    [self.project_id, limit],
+                    [self.project_id, cap],
                 ).fetchall()
                 return [self._row_to_summary(r) for r in rows]
 
