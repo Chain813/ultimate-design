@@ -3,6 +3,14 @@ import type { Map as MapLibre } from "maplibre-gl";
 import { Crosshair, FileSearch, Globe, Lock, Mountain, Plus, RefreshCw, ShieldCheck, Trash2, Unlock } from "lucide-react";
 import type { Project } from "./contract";
 import { DistrictRenewalTab } from "./DistrictRenewalTab";
+import { EngineeringFieldsTab, type EngineeringOverlaySource } from "./EngineeringFieldsTab";
+import type {
+  MunicipalCapacityResponse,
+  SpatialHydrologyResponse,
+  UndergroundSpaceResponse,
+  VerticalGradingResponse,
+  WindVentilationResponse,
+} from "./engineeringClient";
 import { locateOverlay, type HarnessOverlay } from "./overlay";
 import { button, card, hint, input, insetCard, primary, row, section, statTile } from "./HarnessControls";
 import { listS4Parcels, type S4ParcelItem } from "./s4Client";
@@ -57,6 +65,7 @@ import {
   extractBuildingsFromWorkspace,
   extractDistrictFabricOverlay,
   extractDistrictRenewalOverlay,
+  extractEngineeringFieldsOverlay,
   extractGlobalRegulationsOverlay,
   extractParcelsForPlanning,
   extractRuralConsolidationOverlay,
@@ -238,6 +247,14 @@ export function PlanningSolversPane({
   const [netSubdivResult, setNetSubdivResult] = useState<NetworkSubdivisionResponse | null>(null);
   const [proformaResult, setProformaResult] = useState<RenewalProformaResponse | null>(null);
 
+  // ⑦ Engineering & Spatial Fields (L6-C) results lifted across sub-tab switches
+  const [gradingResult, setGradingResult] = useState<VerticalGradingResponse | null>(null);
+  const [undergroundResult, setUndergroundResult] = useState<UndergroundSpaceResponse | null>(null);
+  const [hydrologyResult, setHydrologyResult] = useState<SpatialHydrologyResponse | null>(null);
+  const [windResult, setWindResult] = useState<WindVentilationResponse | null>(null);
+  const [municipalResult, setMunicipalResult] = useState<MunicipalCapacityResponse | null>(null);
+  const [engineeringOverlaySource, setEngineeringOverlaySource] = useState<EngineeringOverlaySource | null>(null);
+
   // ⑤ Global Statutory Regulations & Planning Conditions Ledger state
   const [packsState, setPacksState] = useState<GlobalRegulationPacksResponse | null>(null);
   const [selectedPackId, setSelectedPackId] = useState("");
@@ -336,6 +353,12 @@ export function PlanningSolversPane({
     setCapTransferResult(null);
     setNetSubdivResult(null);
     setProformaResult(null);
+    setGradingResult(null);
+    setUndergroundResult(null);
+    setHydrologyResult(null);
+    setWindResult(null);
+    setMunicipalResult(null);
+    setEngineeringOverlaySource(null);
     setSavedPlans([]);
     setPacksState(null);
     setSelectedPackId("");
@@ -484,6 +507,24 @@ export function PlanningSolversPane({
     if (subTab === "district_renewal") {
       return extractDistrictRenewalOverlay(capTransferResult, netSubdivResult);
     }
+    if (subTab === "engineering_fields") {
+      if (engineeringOverlaySource === "grading") {
+        return extractEngineeringFieldsOverlay(gradingResult?.overlay_geojson, "grading");
+      }
+      if (engineeringOverlaySource === "underground") {
+        return extractEngineeringFieldsOverlay(undergroundResult?.overlay_geojson, "underground");
+      }
+      if (engineeringOverlaySource === "hydrology") {
+        return extractEngineeringFieldsOverlay(hydrologyResult?.overlay_geojson, "hydrology");
+      }
+      if (engineeringOverlaySource === "wind") {
+        return extractEngineeringFieldsOverlay(windResult?.overlay_geojson, "wind");
+      }
+      if (engineeringOverlaySource === "municipal") {
+        return extractEngineeringFieldsOverlay(municipalResult?.overlay_geojson, "municipal");
+      }
+      return null;
+    }
     return extractGlobalRegulationsOverlay(globalEvalResult);
   }, [
     subTab,
@@ -495,6 +536,12 @@ export function PlanningSolversPane({
     globalEvalResult,
     capTransferResult,
     netSubdivResult,
+    engineeringOverlaySource,
+    gradingResult,
+    undergroundResult,
+    hydrologyResult,
+    windResult,
+    municipalResult,
   ]);
 
   useEffect(() => {
@@ -2919,6 +2966,41 @@ export function PlanningSolversPane({
           proformaResult={proformaResult}
           onProformaResult={setProformaResult}
           hasActiveOverlay={Boolean(activeOverlayFc)}
+          onLocateOverlay={handleLocateOverlay}
+        />
+      )}
+
+      {/* ⑦ Vertical Grading, Underground Space, Spatial Hydrology/Wind & Municipal Capacity (L6-C) */}
+      {subTab === "engineering_fields" && (
+        <EngineeringFieldsTab
+          projectId={project.project}
+          s4Parcels={parcels}
+          workspaceParcelGeometry={workspace.latestMassing?.parcel_geometry ?? null}
+          workspaceBuildings={workspaceBuildings}
+          lockedMinGreenRatioPct={
+            typeof conditionsState?.locked?.conditions?.min_green_ratio_pct === "number" &&
+            Number.isFinite(conditionsState.locked.conditions.min_green_ratio_pct)
+              ? conditionsState.locked.conditions.min_green_ratio_pct
+              : null
+          }
+          lockedParkingPer100m2={
+            typeof conditionsState?.locked?.conditions?.parking_per_100m2 === "number" &&
+            Number.isFinite(conditionsState.locked.conditions.parking_per_100m2)
+              ? conditionsState.locked.conditions.parking_per_100m2
+              : null
+          }
+          gradingResult={gradingResult}
+          onGradingResult={setGradingResult}
+          undergroundResult={undergroundResult}
+          onUndergroundResult={setUndergroundResult}
+          hydrologyResult={hydrologyResult}
+          onHydrologyResult={setHydrologyResult}
+          windResult={windResult}
+          onWindResult={setWindResult}
+          municipalResult={municipalResult}
+          onMunicipalResult={setMunicipalResult}
+          activeOverlaySource={engineeringOverlaySource}
+          onSelectOverlaySource={setEngineeringOverlaySource}
           onLocateOverlay={handleLocateOverlay}
         />
       )}

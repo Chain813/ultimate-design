@@ -47,6 +47,11 @@ const L6B_CRIMSON_LAYERS = new Set<string>([
   "steep_slope_intrusion",
   "protected_lock_collision",
 ]);
+const L6C_CRIMSON_LAYERS = new Set<string>([
+  "steep_road_violation",
+  "high_retaining_wall",
+  "nimby_buffer_conflict",
+]);
 
 export function color(feature: Feature, selected: string, fill=false):Color {
   const p=feature.properties ?? {};
@@ -96,9 +101,50 @@ export function color(feature: Feature, selected: string, fill=false):Color {
     L6A_CRIMSON_LAYERS.has(String(p.layer ?? "")) ||
     L6A_CRIMSON_LAYERS.has(String(p.kind ?? "")) ||
     L6B_CRIMSON_LAYERS.has(String(p.layer ?? "")) ||
-    L6B_CRIMSON_LAYERS.has(String(p.kind ?? ""))
+    L6B_CRIMSON_LAYERS.has(String(p.kind ?? "")) ||
+    L6C_CRIMSON_LAYERS.has(String(p.layer ?? "")) ||
+    L6C_CRIMSON_LAYERS.has(String(p.kind ?? ""))
   ) {
     return [215, 0, 21, fill ? 95 : 245];
+  }
+  // L6-C Vertical Grading, Underground Space, Spatial Hydrology & Wind Ventilation (FAI) layers
+  if (p.layer === "cut_zone" || p.kind === "cut_zone") {
+    return [234, 88, 12, fill ? 82 : 235];
+  }
+  if (p.layer === "fill_zone" || p.kind === "fill_zone") {
+    return [2, 132, 199, fill ? 82 : 235];
+  }
+  if (p.layer === "basement_envelope" || p.kind === "basement_envelope") {
+    return [71, 85, 105, fill ? 68 : 225];
+  }
+  if (p.layer === "over_slab_green_zone" || p.kind === "over_slab_green_zone") {
+    return [13, 148, 136, fill ? 74 : 230];
+  }
+  if (p.layer === "natural_soil_zone" || p.kind === "natural_soil_zone") {
+    return [21, 128, 61, fill ? 70 : 230];
+  }
+  if (p.layer === "tod_concourse" || p.kind === "tod_concourse") {
+    return [0, 113, 227, fill ? 76 : 240];
+  }
+  if (p.layer === "inundation_hotspot" || p.kind === "inundation_hotspot") {
+    return [190, 18, 60, fill ? 102 : 245];
+  }
+  if (p.layer === "runoff_flow_path" || p.kind === "runoff_flow_path") {
+    return [8, 145, 178, fill ? 70 : 235];
+  }
+  if (p.layer === "fai_wind_cell" || p.kind === "fai_wind_cell") {
+    const tier = typeof p.tier === "string" ? p.tier.trim().toLowerCase() : "";
+    const faiVal = typeof p.fai === "number" && Number.isFinite(p.fai) ? p.fai : null;
+    if (tier === "wind_blocking" || (tier === "" && faiVal !== null && faiVal > 0.5)) {
+      return [215, 0, 21, fill ? 96 : 240];
+    }
+    if (tier === "moderate" || (tier === "" && faiVal !== null && faiVal > 0.35)) {
+      return [217, 119, 6, fill ? 80 : 230];
+    }
+    return [16, 185, 129, fill ? 64 : 220];
+  }
+  if (p.layer === "ventilation_corridor" || p.kind === "ventilation_corridor") {
+    return [6, 182, 212, fill ? 72 : 245];
   }
   // L6-B District Capacity Transfer, Semantic Road/Parcel Subdivision & Rural Consolidation layers
   if (p.layer === "far_transfer_sending" || p.kind === "far_transfer_sending") {

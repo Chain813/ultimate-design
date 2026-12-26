@@ -22,6 +22,10 @@ import type {
   RelocationRiskTier,
   RuralConsolidationResponse,
 } from "./districtClient.ts";
+import type {
+  UndergroundSpaceResponse,
+  VentilationTier,
+} from "./engineeringClient.ts";
 import type { S4ParcelItem } from "./s4Client.ts";
 import { parseOptionalNumber } from "./sp2Logic.ts";
 import type { HarnessWorkspaceState, WorkstationSection } from "./workspaceState.ts";
@@ -33,7 +37,8 @@ export type PlanningSolverTab =
   | "district_fabric"
   | "rural_village"
   | "global_regulations"
-  | "district_renewal";
+  | "district_renewal"
+  | "engineering_fields";
 
 export const PROVIDER_MODE_LABELS: Record<ProviderMode, string> = {
   auto: "自动路由（依课程/设置）",
@@ -95,6 +100,7 @@ export const PLANNING_SOLVER_TABS: Array<[PlanningSolverTab, string]> = [
   ["rural_village", "乡村与村庄"],
   ["global_regulations", "全球法规与规划条件"],
   ["district_renewal", "片区统筹与更新算账"],
+  ["engineering_fields", "竖向地下与市政物理场"],
 ];
 
 export const OWNERSHIP_CLASS_LABELS: Record<OwnershipClass, string> = {
@@ -120,6 +126,158 @@ function addThousandsSeparators(numStr: string): string {
   const [intPart, decPart] = numStr.split(".");
   const grouped = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
   return decPart !== undefined ? `${grouped}.${decPart}` : grouped;
+}
+
+export function formatEarthworkVolumeM3(
+  val: number | null | undefined,
+  missingLabel = "数据不足",
+): string {
+  if (typeof val !== "number" || !Number.isFinite(val)) return missingLabel;
+  const normalized = Object.is(val, -0) || Math.abs(val) < 0.05 ? 0 : val;
+  const sign = normalized < 0 ? "-" : "";
+  const formatted = addThousandsSeparators(Math.abs(normalized).toFixed(1));
+  return `${sign}${formatted} m³`;
+}
+
+export function soilCoverCreditBadge(
+  depthM: number | null | undefined,
+  credit?: number | null,
+): { tone: PlanningSolverStatus; label: string; creditText: string } {
+  const hasDepth = typeof depthM === "number" && Number.isFinite(depthM) && depthM >= 0;
+  const hasCredit = typeof credit === "number" && Number.isFinite(credit) && credit >= 0;
+  if (!hasDepth && !hasCredit) {
+    return {
+      tone: "insufficient_data",
+      label: "覆土深度数据不足",
+      creditText: "数据不足",
+    };
+  }
+  const effCredit = hasCredit
+    ? credit
+    : (depthM as number) >= 3.0
+    ? 1.0
+    : (depthM as number) >= 1.5
+    ? 0.7
+    : (depthM as number) >= 0.6
+    ? 0.5
+    : 0.0;
+  const pct = Math.round(effCredit * 100);
+  const creditText = effCredit.toFixed(2);
+  if (effCredit >= 1.0 - 1e-6) {
+    return { tone: "ok", label: "全额折算 (100%)", creditText };
+  }
+  if (effCredit >= 0.7 - 1e-6) {
+    return { tone: "ok", label: `深覆土折算 (${pct}%)`, creditText };
+  }
+  if (effCredit > 0) {
+    return { tone: "insufficient_data", label: `浅覆土折算 (${pct}%)`, creditText };
+  }
+  return { tone: "blocked", label: "覆土不足 · 不计绿地 (0%)", creditText: "0.00" };
+}
+
+export function undergroundStatusSummary(
+  res: UndergroundSpaceResponse | null | undefined,
+): { tone: PlanningSolverStatus; label: string; detail: string } {
+  if (!res) {
+    return {
+      tone: "insufficient_data",
+      label: "尚未执行地下空间评估",
+      detail: "填写实测总计容建面、覆土深度或停车配建指标后运行校核。",
+    };
+  }
+  const overall = solverStatusTone(res.overall_status ?? res.status);
+  const green = res.green_audit;
+  const parking = res.parking_audit;
+
+  if (overall === "blocked") {
+    if (green?.status === "blocked") {
+      const eff = formatL4Percent(green.effective_green_ratio_pct, false, 2);
+      const tgt = formatL4Percent(green.target_min_green_ratio_pct, false, 2);
+      const parts = [`覆土折算后有效绿地率 ${eff} 低于法定下限 ${tgt}`];
+      if (typeof green.basement_shrink_m2_needed === "number" && Number.isFinite(green.basement_shrink_m2_needed)) {
+        parts.push(`需缩减地下室突出面积 ${addThousandsSeparators(green.basement_shrink_m2_needed.toFixed(1))} m²`);
+      }
+      if (typeof green.min_soil_depth_m_needed === "number" && Number.isFinite(green.min_soil_depth_m_needed)) {
+        parts.push(`或加厚覆土至 ≥${green.min_soil_depth_m_needed.toFixed(2)} m`);
+      }
+      return {
+        tone: "blocked",
+        label: "地下室侵蚀绿地率（阻断）",
+        detail: `${parts.join("，")}。`,
+      };
+    }
+    if (parking?.status === "blocked") {
+      return {
+        tone: "blocked",
+        label: "地下车库层数或包络超限（阻断）",
+        detail:
+          parking.required_levels != null && parking.max_basement_levels != null
+            ? `需开挖 B${parking.required_levels}，超出最大允许层数 B${parking.max_basement_levels}。`
+            : `车库净包络面积无法满足配建停车需求（${parking.reason_code || res.reason_code}）。`,
+      };
+    }
+    return {
+      tone: "blocked",
+      label: "地下空间存在规范阻断",
+      detail: `校核未通过（${res.reason_code || "BLOCKED"}），请查看下方分项违规明细。`,
+    };
+  }
+
+  if (overall === "insufficient_data") {
+    const missing = Array.isArray(res.missing_inputs) && res.missing_inputs.length > 0
+      ? `缺失输入：${res.missing_inputs.join("、")}`
+      : `缺少关键输入（${res.reason_code || "INSUFFICIENT_DATA"}）`;
+    return {
+      tone: "insufficient_data",
+      label: "地下空间评估数据不足",
+      detail: `${missing}。系统已按 C3 诚实原则保留空值，未补造指标。`,
+    };
+  }
+
+  const lvlTxt = parking?.required_levels != null ? `B${parking.required_levels}` : "—";
+  const greenTxt = formatL4Percent(green?.effective_green_ratio_pct, false, 2);
+  return {
+    tone: "ok",
+    label: "地下车库与覆土绿地均通过",
+    detail: `建议地下车库 ${lvlTxt}，折算有效绿地率 ${greenTxt}，满足法定与工程约束。`,
+  };
+}
+
+export function faiVentilationTierMeta(
+  tier: VentilationTier | string | null | undefined,
+  fai?: number | null,
+): { tone: PlanningSolverStatus; label: string; badge: string } {
+  let resolved = typeof tier === "string" ? tier.trim().toLowerCase() : "";
+  if (resolved !== "smooth" && resolved !== "moderate" && resolved !== "wind_blocking") {
+    if (typeof fai === "number" && Number.isFinite(fai)) {
+      resolved = fai > 0.5 ? "wind_blocking" : fai > 0.35 ? "moderate" : "smooth";
+    } else {
+      resolved = "";
+    }
+  }
+  if (resolved === "smooth") {
+    return { tone: "ok", label: "通风顺畅 (λF ≤ 0.35)", badge: "SMOOTH" };
+  }
+  if (resolved === "moderate") {
+    return { tone: "insufficient_data", label: "中等风阻 (0.35 < λF ≤ 0.50)", badge: "MODERATE" };
+  }
+  if (resolved === "wind_blocking") {
+    return { tone: "blocked", label: "风墙阻断 (λF > 0.50)", badge: "WIND_BLOCKING" };
+  }
+  return { tone: "insufficient_data", label: "风场数据不足", badge: "INSUFFICIENT_DATA" };
+}
+
+export function formatUtilityLoad(
+  value: number | null | undefined,
+  unit: string,
+  digits = 2,
+): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return "数据不足（未实测）";
+  }
+  const normalized = Object.is(value, -0) ? 0 : Number(value.toFixed(digits));
+  const formatted = addThousandsSeparators(String(normalized));
+  return unit ? `${formatted} ${unit}` : formatted;
 }
 
 export function formatCnyCompact(
@@ -471,7 +629,8 @@ export function normalizePlanningSubTab(raw: string | undefined): PlanningSolver
     raw === "district_fabric" ||
     raw === "rural_village" ||
     raw === "global_regulations" ||
-    raw === "district_renewal"
+    raw === "district_renewal" ||
+    raw === "engineering_fields"
   ) {
     return raw;
   }
@@ -486,6 +645,17 @@ export function normalizePlanningSubTab(raw: string | undefined): PlanningSolver
     raw === "network_subdivision"
   ) {
     return "district_renewal";
+  }
+  if (
+    raw === "engineering" ||
+    raw === "vertical_grading" ||
+    raw === "underground_space" ||
+    raw === "spatial_fields" ||
+    raw === "spatial_hydrology" ||
+    raw === "wind_ventilation" ||
+    raw === "municipal_capacity"
+  ) {
+    return "engineering_fields";
   }
   return null;
 }
@@ -598,6 +768,40 @@ export function extractRuralConsolidationOverlay(
 ): GeoJsonFeatureCollection | null {
   if (!ruralConsRes) return null;
   return normalizePlanningOverlay(ruralConsRes.overlay_geojson, "rural_consolidation");
+}
+
+export function extractEngineeringFieldsOverlay(
+  fc: GeoJsonFeatureCollection | null | undefined,
+  fallbackPrefix = "engineering",
+): GeoJsonFeatureCollection | null {
+  if (!fc || !Array.isArray(fc.features) || fc.features.length === 0) return null;
+  const features: GeoJsonFeature[] = [];
+  for (let i = 0; i < fc.features.length; i++) {
+    const f = fc.features[i];
+    if (!f?.geometry?.coordinates) continue;
+    const p = { ...(f.properties ?? {}) };
+    const existingRef = String(
+      p.feature_ref ??
+        p.pad_id ??
+        p.road_id ??
+        p.hotspot_id ??
+        p.cell_id ??
+        p.corridor_id ??
+        p.facility_id ??
+        p.building_id ??
+        p.parcel_id ??
+        f.id ??
+        "",
+    ).trim();
+    p.feature_ref = existingRef || `${fallbackPrefix}_${i + 1}`;
+    features.push({
+      type: "Feature",
+      id: f.id ?? p.feature_ref,
+      geometry: f.geometry,
+      properties: p,
+    });
+  }
+  return features.length > 0 ? { type: "FeatureCollection", features } : null;
 }
 
 export function extractBuildingsFromWorkspace(workspace: HarnessWorkspaceState): SunlightBuildingInput[] {
