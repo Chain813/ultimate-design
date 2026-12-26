@@ -705,3 +705,198 @@ def test_health_check_assessment_store_crud_duplicate_corrupt_limit_and_ro_immut
     assert other_store.get_assessment("hca_any") is None
     assert other_store.get_latest_assessment() is None
     assert _file_sha256(other_db) == other_sha
+
+
+def test_important1_capacity_alias_scoped_to_allowed_units_and_unit_conflict():
+    """IMPORTANT-1: Unrelated GIS capacity fields (e.g. area_m2 on kindergarten, seats on park_green)
+    must never crash or mask missing/valid allowed-unit fields; conflicting explicit unit raises ValueError."""
+    zone = {"zone_id": "z1", "geometry": _pt_wgs(0, 0), "pop_total": 1000, "age_0_6_pct": 8.0}
+
+    # (a) Real GIS kindergarten polygon carrying area_m2 (footprint area) but no seats -> C3 insufficient_data
+    kg_gis_area_only = {
+        "type": "Feature",
+        "geometry": _rect_wgs(100, 0, 140, 40),
+        "properties": {"facility_id": "kg_gis", "category": "kindergarten", "area_m2": 1600.0},
+    }
+    res_a = solve_facility_supply_demand_e2sfca([zone], [kg_gis_area_only], analysis_crs="EPSG:32650")
+    assert res_a["status"] == "insufficient_data"
+    assert res_a["reason_code"] == "MISSING_DEMOGRAPHIC_OR_CAPACITY_DATA"
+    assert "kindergarten.capacity_value" in res_a["missing_inputs"]
+
+    # (b) Kindergarten GeoJSON Feature with top-level area_m2 and properties.seats=100 uses seats=100
+    kg_feat_top_area = {
+        "type": "Feature",
+        "area_m2": 1600.0,
+        "geometry": _rect_wgs(100, 0, 140, 40),
+        "properties": {"facility_id": "kg_prop_seats", "category": "kindergarten", "seats": 100},
+    }
+    res_b = solve_facility_supply_demand_e2sfca([zone], [kg_feat_top_area], analysis_crs="EPSG:32650")
+    assert res_b["status"] == "ok"
+    assert res_b["categories"]["kindergarten"]["capacity_unit"] == "seats"
+    assert res_b["categories"]["kindergarten"]["total_supplied_capacity"] == pytest.approx(100.0)
+
+    # (c) park_green carrying both seats=20 and area_m2=10000.0 succeeds using area_m2=10000.0
+    park_with_benches = {
+        "facility_id": "park_bench",
+        "category": "park_green",
+        "geometry": _rect_wgs(100, 0, 200, 100),
+        "seats": 20,
+        "area_m2": 10000.0,
+    }
+    res_c = solve_facility_supply_demand_e2sfca([zone], [park_with_benches], analysis_crs="EPSG:32650")
+    assert res_c["status"] == "ok"
+    assert res_c["categories"]["park_green"]["capacity_unit"] == "area_m2"
+    assert res_c["categories"]["park_green"]["total_supplied_capacity"] == pytest.approx(10000.0)
+
+    # (d) Conflicting explicit unit="doctors" with area_m2 on community_health raises ValueError
+    clinic_conflict = {
+        "facility_id": "ch_conflict",
+        "category": "community_health",
+        "geometry": _pt_wgs(150, 0),
+        "unit": "doctors",
+        "area_m2": 300.0,
+    }
+    with pytest.raises(ValueError):
+        solve_facility_supply_demand_e2sfca([zone], [clinic_conflict], analysis_crs="EPSG:32650")
+
+
+def test_important2_save_assessment_validates_path_before_mkdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """IMPORTANT-2: save_assessment must validate _db_path before mkdir so invalid/relative paths
+    raise ValueError without creating any stray directory on disk."""
+    monkeypatch.chdir(tmp_path)
+    rel_dir = Path("stray_rel_dir_must_not_exist")
+    assert not rel_dir.exists()
+
+    store = HealthCheckAssessmentStore(rel_dir, "proj_rel")
+    with pytest.raises(ValueError):
+        store.save_assessment(
+            assessment_id="hca_rel_01",
+            assessment_kind="facility_e2sfca",
+            request_payload={},
+            result={"status": "ok", "reason_code": "OK"},
+        )
+    assert not rel_dir.exists()
+
+
+def test_important3_multicategory_reason_code_prioritizes_overload_deterministically():
+    """IMPORTANT-3: Multi-category overall reason_code must return FACILITY_CAPACITY_OVERLOADED
+    whenever any category is overloaded, even if an earlier category has FACILITY_ACCESSIBILITY_DEFICIT."""
+    zone = {
+        "zone_id": "z_multi",
+        "geometry": _pt_wgs(0, 0),
+        "pop_total": 2000,
+        "age_0_6_pct": 8.0,      # 160 kids
+        "age_65_plus_pct": 25.0,  # 500 seniors -> 17.5 beds required
+    }
+    # kindergarten is far away (2000m > 500m) -> FACILITY_ACCESSIBILITY_DEFICIT (not overloaded)
+    # elderly_care is nearby (200m < 800m) with only 5 beds -> FACILITY_CAPACITY_OVERLOADED
+    facs = [
+        {"facility_id": "kg_far", "category": "kindergarten", "geometry": _pt_wgs(2000, 0), "seats": 200},
+        {"facility_id": "ec_ov", "category": "elderly_care", "geometry": _pt_wgs(200, 0), "beds": 5},
+    ]
+    res = solve_facility_supply_demand_e2sfca([zone], facs, analysis_crs="EPSG:32650")
+    assert res["categories"]["kindergarten"]["reason_code"] == "FACILITY_ACCESSIBILITY_DEFICIT"
+    assert res["categories"]["elderly_care"]["reason_code"] == "FACILITY_CAPACITY_OVERLOADED"
+    assert res["status"] == "blocked"
+    assert res["overloaded_facility_ids"] == ["ec_ov"]
+    assert res["reason_code"] == "FACILITY_CAPACITY_OVERLOADED"
+
+
+def test_important4_reachable_zero_capacity_vs_exact_d0_boundary_consistency():
+    """IMPORTANT-4: Reachable seats=0 facility reports 100% walking coverage & 0 uncovered_pocket shortfall;
+    exact d == d0 boundary has mutually consistent within_catchment, walking_coverage_pct, and uncovered shortfall."""
+    zone = {"zone_id": "z_bdy", "geometry": _pt_wgs(0, 0), "pop_total": 1000, "age_0_6_pct": 10.0}  # 100 children
+
+    # (a) Reachable 50m seats=0 kindergarten -> within catchment (100% walk coverage), 0 uncovered pocket shortfall
+    kg_zero = {"facility_id": "kg_zero", "category": "kindergarten", "geometry": _pt_wgs(50, 0), "seats": 0}
+    res_zero = solve_facility_supply_demand_e2sfca([zone], [kg_zero], analysis_crs="EPSG:32650")
+    cat_z = res_zero["categories"]["kindergarten"]
+    assert cat_z["walking_coverage_pct"] == pytest.approx(100.0)
+    assert cat_z["zones"][0]["within_catchment"] is True
+    assert cat_z["uncovered_pocket_shortfall_capacity"] == 0
+    assert cat_z["system_shortfall_capacity"] == 100
+    assert cat_z["additional_capacity_needed"] == 100
+
+    # (b) Exact d == d0 boundary (500.0m straight road, d0=500.0m, 1000 seats):
+    # W(500, 500) == 0.0 -> strictly outside Gaussian catchment support, so within_catchment,
+    # walking_coverage_pct, accessibility_score, and uncovered_pocket_shortfall_capacity are mutually consistent!
+    kg_exact_d0 = {"facility_id": "kg_d0", "category": "kindergarten", "geometry": _pt_wgs(500, 0), "seats": 1000}
+    road_500 = [_line_wgs([(0, 0), (500, 0)])]
+    res_d0 = solve_facility_supply_demand_e2sfca(
+        [zone], [kg_exact_d0], roads=road_500, analysis_crs="EPSG:32650"
+    )
+    cat_d0 = res_d0["categories"]["kindergarten"]
+    assert cat_d0["zones"][0]["nearest_distance_m"] == pytest.approx(500.0, abs=0.05)
+    assert cat_d0["zones"][0]["accessibility_score"] == pytest.approx(0.0)
+    assert cat_d0["zones"][0]["within_catchment"] is False
+    assert cat_d0["walking_coverage_pct"] == pytest.approx(0.0)
+    assert cat_d0["uncovered_pocket_shortfall_capacity"] == 100
+    assert cat_d0["system_shortfall_capacity"] == 0
+    assert cat_d0["additional_capacity_needed"] == 100
+
+
+def test_minor_1_2_3_unicode_limit_project_version_bounds_and_zero_pop_plot(tmp_path: Path):
+    """MINOR-1: non-ASCII unicode digits like '²' rejected with StoreError(INVALID_LIMIT, 400).
+    MINOR-2: negative or > INT64_MAX project_version rejected with StoreError(INVALID_PROJECT_VERSION, 400).
+    MINOR-3: pop_total=0 commercial plot without age_*_pct does not force insufficient_data."""
+    store = HealthCheckAssessmentStore(tmp_path, "proj_minor")
+
+    # MINOR-1: Unicode superscript digit '²' & Arabic-Indic digit '٣'
+    for bad_unicode_limit in ("²", "٣", "①"):
+        with pytest.raises(StoreError) as exc_lim:
+            store.list_assessments(limit=bad_unicode_limit)  # type: ignore[arg-type]
+        assert exc_lim.value.code == "INVALID_LIMIT"
+        assert exc_lim.value.status_code == 400
+
+    # MINOR-2: project_version bounds [0, 2**63 - 1]
+    for bad_pv in (-1, 2**63, -999999):
+        with pytest.raises(StoreError) as exc_pv:
+            store.save_assessment(
+                assessment_id=f"hca_pv_{abs(bad_pv)}",
+                assessment_kind="facility_e2sfca",
+                request_payload={},
+                result={"status": "ok", "reason_code": "OK"},
+                project_version=bad_pv,
+            )
+        assert exc_pv.value.code == "INVALID_PROJECT_VERSION"
+        assert exc_pv.value.status_code == 400
+
+    # Boundary valid project_version=0 and 2**63 - 1 succeed
+    rec_zero = store.save_assessment(
+        assessment_id="hca_pv_zero",
+        assessment_kind="facility_e2sfca",
+        request_payload={},
+        result={"status": "ok", "reason_code": "OK"},
+        project_version=0,
+    )
+    assert rec_zero["assessment_id"] == "hca_pv_zero"
+    rec_max = store.save_assessment(
+        assessment_id="hca_pv_max",
+        assessment_kind="facility_e2sfca",
+        request_payload={},
+        result={"status": "ok", "reason_code": "OK"},
+        project_version=2**63 - 1,
+    )
+    assert rec_max["assessment_id"] == "hca_pv_max"
+
+    # MINOR-3: Commercial plot with pop_total=0 and no age_*_pct alongside residential plot with age_0_6_pct
+    zones_mixed = [
+        {"zone_id": "z_res", "geometry": _pt_wgs(0, 0), "pop_total": 1000, "age_0_6_pct": 8.0},
+        {"zone_id": "z_comm", "geometry": _pt_wgs(100, 0), "pop_total": 0},
+    ]
+    kg = {"facility_id": "kg_ok", "category": "kindergarten", "geometry": _pt_wgs(150, 0), "seats": 100}
+    res_mixed = solve_facility_supply_demand_e2sfca(zones_mixed, [kg], analysis_crs="EPSG:32650")
+    assert res_mixed["status"] == "ok"
+    assert res_mixed["categories"]["kindergarten"]["total_target_population"] == pytest.approx(80.0)
+    comm_rec = next(z for z in res_mixed["categories"]["kindergarten"]["zones"] if z["zone_id"] == "z_comm")
+    assert comm_rec["target_population"] == 0.0
+    assert comm_rec["is_deficit"] is False
+
+    # Contradictory positive age_0_6_pop on pop_total=0 still raises ValueError
+    with pytest.raises(ValueError):
+        solve_facility_supply_demand_e2sfca(
+            [{"zone_id": "z_bad", "geometry": _pt_wgs(0, 0), "pop_total": 0, "age_0_6_pop": 5}],
+            [kg],
+            analysis_crs="EPSG:32650",
+        )
+

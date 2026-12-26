@@ -460,6 +460,8 @@ def _resolve_zone_cohort_pop(
     """Return `(target_pop, formula_label, missing_input_key)` without ever guessing missing age shares."""
     pop_total = zone["pop_total"]
     assert pop_total is not None
+    if pop_total <= 1e-12:
+        return 0.0, "zero_pop:pop_total == 0", None
 
     if category == "kindergarten":
         if benchmark_mode == "per_1000_pop":
@@ -654,7 +656,7 @@ def solve_facility_supply_demand_e2sfca(
         spec = FACILITY_CATEGORY_SPECS[cat]
 
         cap_key, cap_raw = _prop_with_precedence(
-            item, "capacity_value", "capacity", "seats", "beds", "doctors", "area_m2"
+            item, "capacity_value", "capacity", *spec["allowed_units"]
         )
         cap_val = _parse_float(cap_raw, f"facilities[{idx}].capacity_value", optional=True, min_val=0.0)
 
@@ -663,6 +665,10 @@ def solve_facility_supply_demand_e2sfca(
             if not isinstance(unit_raw, str) or not unit_raw.strip():
                 raise ValueError(f"facilities[{idx}].capacity_unit 必须为非空字符串。")
             unit = unit_raw.strip().lower()
+            if cap_key in ("seats", "beds", "doctors", "area_m2") and cap_key != unit:
+                raise ValueError(
+                    f"facilities[{idx}] 显式单位 {unit!r} 与容量字段 {cap_key!r} 不一致。"
+                )
         elif cap_key in ("seats", "beds", "doctors", "area_m2"):
             unit = cap_key
         else:
@@ -888,7 +894,7 @@ def solve_facility_supply_demand_e2sfca(
                     if z_node in lengths:
                         d_ij = float(lengths[z_node])
                         dist_mat[zi][fj] = d_ij
-                        if d_ij <= d0_m:
+                        if d_ij < d0_m - 1e-9:
                             weight_mat[zi][fj] = gaussian_decay_weight(d_ij, d0_m)
         else:
             for zi in range(n_zones):
@@ -897,7 +903,7 @@ def solve_facility_supply_demand_e2sfca(
                     f_pt = fac_pts[fac["global_idx"]]
                     d_ij = float(z_pt.distance(f_pt)) * detour
                     dist_mat[zi][fj] = d_ij
-                    if d_ij <= d0_m:
+                    if d_ij < d0_m - 1e-9:
                         weight_mat[zi][fj] = gaussian_decay_weight(d_ij, d0_m)
 
         # Step 1: E2SFCA facility supply-to-demand ratio R_j and catchment-conserving load ratio
@@ -1003,7 +1009,7 @@ def solve_facility_supply_demand_e2sfca(
 
             finite_dists = [dist_mat[zi][fj] for fj in range(n_facs) if math.isfinite(dist_mat[zi][fj])]
             nearest_d = min(finite_dists) if finite_dists else None
-            within_cat = bool(nearest_d is not None and nearest_d <= d0_m + 1e-9)
+            within_cat = bool(sum(weight_mat[zi]) > 1e-12)
             within_catchment_flags[zi] = within_cat
 
             has_demand = p_i > 1e-9
@@ -1012,7 +1018,7 @@ def solve_facility_supply_demand_e2sfca(
             if is_deficit:
                 deficit_ids.append(z["zone_id"])
                 deficit_shortfall_raw += raw_z_shortfall
-            if has_demand and a_i <= 1e-12:
+            if has_demand and not within_cat:
                 uncovered_shortfall_raw += p_i * threshold
 
             z_shortfall_fmt = _format_capacity_shortfall(raw_z_shortfall, cat_unit)
@@ -1135,7 +1141,11 @@ def solve_facility_supply_demand_e2sfca(
 
     if blocked_cats:
         overall_status = "blocked"
-        reason_code = str(blocked_cats[0]["reason_code"])
+        reason_code = (
+            "FACILITY_CAPACITY_OVERLOADED"
+            if any(c["reason_code"] == "FACILITY_CAPACITY_OVERLOADED" for c in blocked_cats)
+            else "FACILITY_ACCESSIBILITY_DEFICIT"
+        )
     elif insuff_cats or not eval_categories:
         overall_status = "insufficient_data"
         reason_code = "MISSING_DEMOGRAPHIC_OR_CAPACITY_DATA"
@@ -1232,7 +1242,7 @@ def _parse_store_limit(limit: Any) -> int:
         iv = int(fv)
     elif isinstance(limit, str):
         s = limit.strip()
-        if not s or not s.isdigit():
+        if not s or not (s.isascii() and s.isdigit()):
             raise StoreError("INVALID_LIMIT", status_code=400)
         iv = int(s)
     else:
@@ -1343,9 +1353,12 @@ class HealthCheckAssessmentStore:
         if not isinstance(result, dict):
             raise StoreError("INVALID_RESULT_PAYLOAD")
         if project_version is not None and (
-            isinstance(project_version, bool) or not isinstance(project_version, int)
+            isinstance(project_version, bool)
+            or not isinstance(project_version, int)
+            or project_version < 0
+            or project_version > (2**63 - 1)
         ):
-            raise StoreError("INVALID_PROJECT_VERSION")
+            raise StoreError("INVALID_PROJECT_VERSION", status_code=400)
         if boundary_revision is not None and not isinstance(boundary_revision, str):
             raise StoreError("INVALID_BOUNDARY_REVISION")
 
@@ -1369,8 +1382,8 @@ class HealthCheckAssessmentStore:
         now = _now_iso()
 
         with _DB_LOCK:
-            self.folder.mkdir(parents=True, exist_ok=True)
             path = _db_path(self.folder)
+            self.folder.mkdir(parents=True, exist_ok=True)
             with closing(duckdb.connect(str(path), config=_DB_CONFIG)) as db:
                 _init_health_assessment_tables(db)
                 db.execute("BEGIN TRANSACTION")
