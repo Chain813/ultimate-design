@@ -289,6 +289,12 @@ def build_default_registry(*, include_extensions: bool = True) -> ToolRegistry:
             register_terrain_underground_infra(reg)
         except ImportError:
             pass
+        try:
+            from desktop.backend.harness_health.tool_pack import register as register_urban_health_check
+
+            register_urban_health_check(reg)
+        except ImportError:
+            pass
         for pack, tools in _EXTENSION_PACKS:
             if reg.get_pack(pack.pack_id) is None:
                 reg.register_pack(pack)

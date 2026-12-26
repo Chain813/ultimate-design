@@ -1,6 +1,43 @@
-"""L6-D Dynamic Spatiotemporal Urban Health Check Package."""
+"""L6-D Dynamic Spatiotemporal Urban Health Check Package (`动态城乡体检时空底座`)."""
 from __future__ import annotations
 
+from desktop.backend.harness_health.facility_capacity import (
+    ALLOWED_ASSESSMENT_KINDS,
+    ALLOWED_BENCHMARK_MODES,
+    CANONICAL_CATEGORIES,
+    COMMUNITY_HEALTH_AREA_M2_PER_CAPITA,
+    COMMUNITY_HEALTH_DOCTORS_PER_CAPITA,
+    DEFAULT_ELDERLY_BEDS_PER_1000_SENIORS,
+    DEFAULT_OVERLOAD_THRESHOLD,
+    DEFAULT_SNAP_TOLERANCE_M,
+    FACILITY_CATEGORY_SPECS,
+    FACILITY_E2SFCA_REV,
+    KINDERGARTEN_PER_1000_SEATS,
+    PARK_GREEN_M2_PER_CAPITA,
+    HealthCheckAssessmentStore,
+    gaussian_decay_weight,
+    solve_facility_supply_demand_e2sfca,
+)
+from desktop.backend.harness_health.morphology_evolution import (
+    DEFAULT_FLOOR_HEIGHT_M,
+    MAX_EPOCH_YEAR,
+    MIN_EPOCH_YEAR,
+    MODIFIED_IOU_THRESHOLD,
+    MORPHOLOGY_EVOLUTION_REV,
+    PERSISTED_IOU_THRESHOLD,
+    ROAD_SNAP_TOLERANCE_M,
+    MorphologyEpochStore,
+    solve_morphology_evolution,
+)
+from desktop.backend.harness_health.tool_pack import (
+    HEALTH_SCORECARD_REV,
+    PACK_URBAN_HEALTH_CHECK,
+    build_urban_health_scorecard_ro,
+    decode_gtfs_zip_base64,
+    map_canonical_facility_category,
+    read_urban_health_scorecard_from_db_ro,
+    register as register_urban_health_check_pack,
+)
 from desktop.backend.harness_health.transit_isochrone import (
     ALLOWED_PERIOD_MODES,
     ALLOWED_TRANSIT_MODES,
@@ -24,8 +61,21 @@ from desktop.backend.harness_health.transit_isochrone import (
     parse_gtfs_zip_bytes,
     solve_multimodal_transit_isochrone,
 )
+from desktop.backend.harness_health.vitality_tidal import (
+    ALLOWED_DAY_TYPES,
+    ALLOWED_VITALITY_PERIODS,
+    ALLOWED_VITALITY_PERIODS_SET,
+    DAYTIME_PERIODS,
+    DEFAULT_MIN_ACTIVE_THRESHOLD,
+    NIGHT_PERIODS,
+    VITALITY_TIDAL_REV,
+    VitalityTidalStore,
+    assert_no_pii_payload,
+    solve_vitality_tidal_diagnostics,
+)
 
 __all__ = [
+    # transit_isochrone
     "ALLOWED_PERIOD_MODES",
     "ALLOWED_TRANSIT_MODES",
     "DEFAULT_DETOUR_FACTOR",
@@ -47,4 +97,49 @@ __all__ = [
     "normalize_transit_network",
     "parse_gtfs_zip_bytes",
     "solve_multimodal_transit_isochrone",
+    # facility_capacity
+    "ALLOWED_ASSESSMENT_KINDS",
+    "ALLOWED_BENCHMARK_MODES",
+    "CANONICAL_CATEGORIES",
+    "COMMUNITY_HEALTH_AREA_M2_PER_CAPITA",
+    "COMMUNITY_HEALTH_DOCTORS_PER_CAPITA",
+    "DEFAULT_ELDERLY_BEDS_PER_1000_SENIORS",
+    "DEFAULT_OVERLOAD_THRESHOLD",
+    "DEFAULT_SNAP_TOLERANCE_M",
+    "FACILITY_CATEGORY_SPECS",
+    "FACILITY_E2SFCA_REV",
+    "KINDERGARTEN_PER_1000_SEATS",
+    "PARK_GREEN_M2_PER_CAPITA",
+    "HealthCheckAssessmentStore",
+    "gaussian_decay_weight",
+    "solve_facility_supply_demand_e2sfca",
+    # vitality_tidal
+    "ALLOWED_DAY_TYPES",
+    "ALLOWED_VITALITY_PERIODS",
+    "ALLOWED_VITALITY_PERIODS_SET",
+    "DAYTIME_PERIODS",
+    "DEFAULT_MIN_ACTIVE_THRESHOLD",
+    "NIGHT_PERIODS",
+    "VITALITY_TIDAL_REV",
+    "VitalityTidalStore",
+    "assert_no_pii_payload",
+    "solve_vitality_tidal_diagnostics",
+    # morphology_evolution
+    "DEFAULT_FLOOR_HEIGHT_M",
+    "MAX_EPOCH_YEAR",
+    "MIN_EPOCH_YEAR",
+    "MODIFIED_IOU_THRESHOLD",
+    "MORPHOLOGY_EVOLUTION_REV",
+    "PERSISTED_IOU_THRESHOLD",
+    "ROAD_SNAP_TOLERANCE_M",
+    "MorphologyEpochStore",
+    "solve_morphology_evolution",
+    # tool_pack
+    "HEALTH_SCORECARD_REV",
+    "PACK_URBAN_HEALTH_CHECK",
+    "build_urban_health_scorecard_ro",
+    "decode_gtfs_zip_base64",
+    "map_canonical_facility_category",
+    "read_urban_health_scorecard_from_db_ro",
+    "register_urban_health_check_pack",
 ]

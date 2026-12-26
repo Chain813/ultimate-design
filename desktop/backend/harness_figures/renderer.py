@@ -64,6 +64,10 @@ VISUAL_TOOL_SPECS: dict[str, tuple[str, str, str]] = {
     "simulate_spatial_sponge_inundation": ("真空间场内涝积水与海绵径流模拟", "spatial", "#0284C7"),
     "simulate_wind_ventilation_fai": ("主导风迎风面积指数与通风廊道", "spatial", "#0EA5E9"),
     "audit_municipal_capacity_and_nimby": ("市政管网负荷与邻避设施校核", "spatial", "#7C3AED"),
+    "evaluate_multimodal_transit_isochrone": ("多模式公交与轨交时刻表等时圈", "spatial", "#0284C7"),
+    "evaluate_facility_supply_demand_e2sfca": ("分龄公服设施 E2SFCA 真实容量供需", "spatial", "#D97706"),
+    "analyze_diurnal_vitality_tidal": ("零 PII 昼夜人群活力潮汐诊断", "spatial", "#0F766E"),
+    "analyze_historical_morphology_evolution": ("多期历史建筑与街巷肌理演变", "spatial", "#059669"),
     "evaluate_rural_village_plan": ("多规合一村庄规划评估", "spatial", "#15803D"),
     "estimate_solar_microclimate": ("太阳辐射与微气候估算", "chart", "#EA580C"),
     "estimate_sponge_city_runoff": ("海绵城市径流与内涝核算", "chart", "#0284C7"),
@@ -147,6 +151,27 @@ _METRIC_LABELS: dict[str, tuple[str, str]] = {
     "sewage_discharge_m3_day": ("日均污水排放量", " m³/d"),
     "electric_load_kw": ("计算电力负荷", " kW"),
     "district_heating_load_mw": ("北方采暖热负荷", " MW"),
+    "reach_area_45min_km2": ("45 分钟等时圈面积", " km²"),
+    "commute_45min_job_or_area_coverage_pct": ("45 分钟通勤覆盖率", "%"),
+    "rail_800m_population_or_plot_coverage_pct": ("800m 轨道覆盖率", "%"),
+    "rail_stop_count": ("轨道交通站点数", " 座"),
+    "peak_vs_offpeak_reach_ratio": ("夜间/高峰可达比值", ""),
+    "stop_count": ("公交/轨交总站点数", " 座"),
+    "reachable_stop_count": ("可达站点数", " 座"),
+    "supply_demand_ratio": ("公服综合供需比", ""),
+    "additional_capacity_needed": ("需补齐设施容量", ""),
+    "overloaded_facility_count": ("超负荷设施数", " 处"),
+    "deficit_parcel_count": ("供需缺口地块数", " 块"),
+    "tidal_amplitude_ratio": ("昼夜潮汐波幅", "×"),
+    "night_vitality_retention_pct": ("夜间活力留存率", "%"),
+    "diurnal_shannon_entropy": ("24h 香农活力熵", ""),
+    "historic_fabric_survival_pct": ("历史肌理存留率", "%"),
+    "demolition_rate_pct": ("历史拆除率", "%"),
+    "mean_footprint_coarsening_ratio": ("基底颗粒粗化倍率", "×"),
+    "building_coverage_delta_pct": ("建筑密度演变", "%"),
+    "mean_height_drift_m": ("平均高度漂移", " m"),
+    "road_intersection_density_delta": ("交叉口密度演变", " /km²"),
+    "epoch_count": ("对比历史期数", " 期"),
 }
 
 
@@ -255,6 +280,9 @@ def _extract_flat_metrics(raw_result: dict[str, Any]) -> dict[str, Any]:
         "green_audit",
         "demands",
         "capacity_audit",
+        "district_metrics",
+        "transit_summary",
+        "baseline_to_latest",
     ):
         sub = raw_result.get(nested_key)
         if isinstance(sub, dict):
@@ -343,6 +371,49 @@ def _semantic_style(props: dict[str, Any], default_accent: str) -> tuple[str, st
         return "#15803D", "#86EFAC", 1.1, 0.55, "自然实土绿地"
     if "tod_concourse" in layer:
         return "#7C3AED", "#DDD6FE", 1.8, 0.82, "TOD 地下连通道"
+    if "transit_isochrone" in layer:
+        thresh_raw = props.get("threshold_min")
+        try:
+            thresh_val = float(thresh_raw) if thresh_raw is not None else 45.0
+        except (TypeError, ValueError):
+            thresh_val = 45.0
+        if thresh_val <= 15.0:
+            return "#0284C7", "#7DD3FC", 1.5, 0.55, "15 分钟公交等时圈"
+        if thresh_val <= 30.0:
+            return "#0EA5E9", "#BAE6FD", 1.3, 0.42, "30 分钟公交等时圈"
+        return "#38BDF8", "#E0F2FE", 1.1, 0.32, "45 分钟公交等时圈"
+    if "transit_stop" in layer:
+        mode = str(props.get("mode") or "").lower()
+        if mode == "rail":
+            return "#4F46E5", "#C7D2FE", 1.6, 0.95, "轨道交通站点"
+        if mode == "brt":
+            return "#0891B2", "#A5F3FC", 1.4, 0.90, "BRT 快速公交站"
+        return "#475569", "#CBD5E1", 1.2, 0.85, "常规公交站点"
+    if "e2sfca_deficit" in layer:
+        return "#EA580C", "#FED7AA", 1.6, 0.65, "公服供需缺口地块"
+    if "facility_overloaded" in layer:
+        return "#DC2626", "#FCA5A5", 1.9, 0.85, "超负荷公服设施"
+    if "facility_adequate" in layer:
+        return "#16A34A", "#BBF7D0", 1.4, 0.78, "容量充足公服设施"
+    if "vitality_tidal_zone" in layer:
+        typ = str(props.get("typology") or "").lower()
+        if typ == "balanced_all_day":
+            return "#16A34A", "#BBF7D0", 1.3, 0.58, "全天候均衡活力区"
+        if typ == "daytime_cbd_hollow_night":
+            return "#DC2626", "#FCA5A5", 1.6, 0.65, "白昼CBD·夜间空城"
+        if typ == "dormitory_tidal_outflow":
+            return "#D97706", "#FDE68A", 1.4, 0.60, "睡城潮汐外流区"
+        if typ == "chronically_inactive":
+            return "#64748B", "#E2E8F0", 1.2, 0.50, "全天低活力区"
+        return "#0F766E", "#99F6E4", 1.2, 0.52, "昼夜活力过渡混合区"
+    if "epoch_persisted" in layer:
+        return "#059669", "#A7F3D0", 1.3, 0.72, "历史存留肌理建筑"
+    if "epoch_modified" in layer:
+        return "#D97706", "#FDE68A", 1.3, 0.70, "改扩建肌理建筑"
+    if "epoch_demolished" in layer:
+        return "#DC2626", "#FCA5A5", 1.5, 0.68, "历史已拆除肌理"
+    if "epoch_newly_built" in layer:
+        return "#2563EB", "#93C5FD", 1.3, 0.72, "后期新建建筑"
     if "fire" in layer or "conflict" in layer or status == "blocked" or "violation" in layer or op == "discuss_removal":
         return "#DC2626", "#FCA5A5", 1.8, 0.72, "冲突 / 超限告警"
     if "shadow" in layer or "sunlight" in layer:

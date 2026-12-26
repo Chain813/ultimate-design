@@ -67,7 +67,18 @@ COMMUNITY_HEALTH_AREA_M2_PER_CAPITA = 0.06
 PARK_GREEN_M2_PER_CAPITA = 8.0
 
 ALLOWED_BENCHMARK_MODES = frozenset({"age_cohort", "per_1000_pop"})
-ALLOWED_ASSESSMENT_KINDS = frozenset({"facility_e2sfca", "health_scorecard"})
+ALLOWED_ASSESSMENT_KINDS = frozenset({
+    "transit_isochrone",
+    "facility_e2sfca",
+    "morphology_evolution",
+    "health_scorecard",
+})
+_DEFAULT_ASSESSMENT_TITLES: dict[str, str] = {
+    "transit_isochrone": "多模式公交与轨交等时圈体检",
+    "facility_e2sfca": "公服设施E2SFCA容量体检",
+    "morphology_evolution": "多期历史肌理演变体检",
+    "health_scorecard": "城市体检综合评分卡",
+}
 _DISCRETE_UNITS = frozenset({"seats", "beds", "doctors"})
 _POINT_OR_POLY_KINDS = ("Point", "MultiPoint", "Polygon", "MultiPolygon")
 _LINE_KINDS = ("LineString", "MultiLineString")
@@ -1367,7 +1378,7 @@ class HealthCheckAssessmentStore:
             if assessment_id is not None
             else f"hca_{uuid4().hex[:12]}"
         )
-        default_title = "城市体检综合评分卡" if clean_kind == "health_scorecard" else "公服设施E2SFCA容量体检"
+        default_title = _DEFAULT_ASSESSMENT_TITLES.get(clean_kind, "动态城乡体检评估")
         raw_title = title if title is not None else request_payload.get("title")
         clean_title = (str(raw_title).strip()[:120] if raw_title is not None else "") or default_title
         status = str(result.get("overall_status") or result.get("status") or "insufficient_data")[:32]

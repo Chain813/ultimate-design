@@ -36,6 +36,7 @@ from shapely import force_2d
 from shapely.geometry import LineString, MultiLineString, MultiPolygon, Polygon, shape
 from shapely.ops import transform as shapely_transform, unary_union
 
+from desktop.backend.harness_health.tool_pack import read_urban_health_scorecard_from_db_ro
 from desktop.backend.harness_s5.readonly_mcp import (
     ReadOnlyHarnessMCPServer,
     _main_tables,
@@ -646,6 +647,7 @@ def _read_proposals_snapshot_ro(
         "latest_spatial_hydrology": None,
         "latest_wind_ventilation": None,
         "latest_municipal_capacity": None,
+        "urban_health_check": read_urban_health_scorecard_from_db_ro(None, project_id, include_overlays=False),
     }
 
     with mcp._file_ro("harness-proposals.duckdb", use_proposals_lock=True) as db:
@@ -1242,6 +1244,26 @@ def _read_proposals_snapshot_ro(
             except Exception:
                 pass
 
+        # 17. L6-D Urban Health Check tables (strictly read-only inside existing RO connection)
+        if any(
+            tbl in tables
+            for tbl in (
+                "gtfs_transit_feeds",
+                "health_check_assessments",
+                "vitality_tidal_profiles",
+                "morphology_epoch_snapshots",
+            )
+        ):
+            try:
+                out["urban_health_check"] = read_urban_health_scorecard_from_db_ro(
+                    db,
+                    project_id,
+                    tables=tables,
+                    include_overlays=False,
+                )
+            except Exception:
+                pass
+
     return out
 
 
@@ -1317,6 +1339,63 @@ def _build_engineering_fields_markdown(summary: dict[str, Any]) -> str:
 
     if not has_item:
         lines.append("- 尚未运行 L6-C 竖向土方、地下空间、水文风场或市政容量校核。")
+    return "\n".join(lines)
+
+
+def _build_urban_health_check_markdown(summary: dict[str, Any]) -> str:
+    """Format grounded Chinese Markdown summary of L6-D dynamic urban health check dimensions."""
+    completed = _opt_int(summary.get("completed_dimensions")) or 0
+    total = _opt_int(summary.get("total_dimensions")) or 4
+    lines: list[str] = [
+        f"### 2025 动态城乡体检时空诊断摘要（已完成 {completed}/{total} 维）"
+    ]
+    has_item = False
+
+    ti = summary.get("transit_isochrone")
+    if isinstance(ti, dict):
+        has_item = True
+        lines.append(
+            f"- **多模式公交与轨交等时圈**（{_status_label(ti.get('status', ''))}）："
+            f"45 分钟等时圈面积 {_fmt_metric(ti.get('reach_area_45min_km2'), ' km²')}，"
+            f"800m 轨道覆盖率 {_fmt_metric(ti.get('rail_800m_population_or_plot_coverage_pct'), '%')}，"
+            f"夜间/高峰可达比值 {_fmt_metric(ti.get('peak_vs_offpeak_reach_ratio'))}。"
+        )
+
+    fc = summary.get("facility_e2sfca")
+    if isinstance(fc, dict):
+        has_item = True
+        lines.append(
+            f"- **分龄公服设施 E2SFCA 真实容量供需**（{_status_label(fc.get('status', ''))}）："
+            f"综合供需比 {_fmt_metric(fc.get('supply_demand_ratio'))}，"
+            f"超负荷设施 {_fmt_metric(fc.get('overloaded_facility_count'), ' 处')}，"
+            f"缺口地块 {_fmt_metric(fc.get('deficit_parcel_count'), ' 块')}。"
+        )
+
+    vt = summary.get("vitality_tidal")
+    if isinstance(vt, dict):
+        has_item = True
+        lines.append(
+            f"- **零 PII 昼夜人群活力潮汐诊断**（{_status_label(vt.get('status', ''))}）："
+            f"片区类型 {vt.get('district_typology') or '数据不足（未实测）'}，"
+            f"潮汐波幅 {_fmt_metric(vt.get('tidal_amplitude_ratio'), '×')}，"
+            f"夜间活力留存率 {_fmt_metric(vt.get('night_vitality_retention_pct'), '%')}，"
+            f"24h 香农熵 {_fmt_metric(vt.get('diurnal_shannon_entropy'))}。"
+        )
+
+    me = summary.get("morphology_evolution")
+    if isinstance(me, dict):
+        has_item = True
+        years = me.get("epoch_years") if isinstance(me.get("epoch_years"), list) else []
+        yr_str = "→".join(str(y) for y in years) if years else "未登记"
+        lines.append(
+            f"- **多期历史建筑与街巷肌理演变**（{_status_label(me.get('status', ''))}，时期 {yr_str}）："
+            f"历史肌理存留率 {_fmt_metric(me.get('historic_fabric_survival_pct'), '%')}，"
+            f"拆除率 {_fmt_metric(me.get('demolition_rate_pct'), '%')}，"
+            f"基底颗粒粗化倍率 {_fmt_metric(me.get('mean_footprint_coarsening_ratio'), '×')}。"
+        )
+
+    if not has_item:
+        lines.append("- 尚未运行 L6-D 公交等时圈、公服 E2SFCA、昼夜活力潮汐或历史肌理演变体检。")
     return "\n".join(lines)
 
 
@@ -2140,6 +2219,16 @@ def assemble_delivery_dossier(
     }
     engineering_fields_summary["markdown_summary"] = _build_engineering_fields_markdown(engineering_fields_summary)
 
+    raw_uhc = prop_snap.get("urban_health_check")
+    urban_health_check_summary: dict[str, Any] = (
+        dict(raw_uhc)
+        if isinstance(raw_uhc, dict)
+        else read_urban_health_scorecard_from_db_ro(None, pid, include_overlays=False)
+    )
+    urban_health_check_summary["markdown_summary"] = _build_urban_health_check_markdown(
+        urban_health_check_summary
+    )
+
     # Structured summaries
     statutory_rows = _build_statutory_rows(
         statutory_receipts,
@@ -2308,10 +2397,16 @@ def assemble_delivery_dossier(
             "latest_municipal_capacity",
         )
     )
+    has_health_check_data = bool(
+        (urban_health_check_summary.get("completed_dimensions") or 0) > 0
+        or (urban_health_check_summary.get("transit_feed_count") or 0) > 0
+        or (urban_health_check_summary.get("morphology_epoch_count") or 0) > 0
+    )
     has_any_data = (
         any(readiness.values())
         or any(v is not None for v in district_economics_summary.values())
         or has_engineering_data
+        or has_health_check_data
     )
     return {
         "status": "ok" if has_any_data else "insufficient_data",
@@ -2334,6 +2429,7 @@ def assemble_delivery_dossier(
         "statutory_summary": statutory_summary,
         "district_economics_summary": district_economics_summary,
         "engineering_fields_summary": engineering_fields_summary,
+        "urban_health_check_summary": urban_health_check_summary,
         "variant_comparison": variant_comparison,
         "negotiation_summary": neg_summary,
         "phasing_summary": phasing_summary,
