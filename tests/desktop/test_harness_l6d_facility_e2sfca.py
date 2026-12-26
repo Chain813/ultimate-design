@@ -899,4 +899,3 @@ def test_minor_1_2_3_unicode_limit_project_version_bounds_and_zero_pop_plot(tmp_
             [kg],
             analysis_crs="EPSG:32650",
         )
-

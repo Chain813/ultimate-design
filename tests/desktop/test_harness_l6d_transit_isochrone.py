@@ -1484,4 +1484,3 @@ def test_m1_m2_m3_store_empty_ambiguous_neg_route_type_symlink_and_spoofed_bomb(
     fake_info.file_size = 16
     with pytest.raises(ValueError, match="GTFS_ZIP_BOMB_DETECTED"):
         _read_bounded_zip_text(_FakeBombZip(), fake_info, [0], 128 * 1024)  # type: ignore[arg-type]
-
