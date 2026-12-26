@@ -178,18 +178,34 @@ def _extract_flat_metrics(raw_result: dict[str, Any]) -> dict[str, Any]:
     if isinstance(status, str) and status:
         out["status"] = status
 
+    labeled: dict[str, Any] = {}
+    unlabeled: dict[str, Any] = {}
+    skip_keys = {
+        "overlay_geojson",
+        "shadow_geojson",
+        "conflict_geojson",
+        "features",
+        "geometry",
+        "buildings",
+        "rows",
+        "disclaimer",
+    }
+
     def _harvest(d: dict[str, Any], prefix: str = "") -> None:
         for k, v in d.items():
-            if len(out) >= 14:
-                return
-            if k in ("overlay_geojson", "shadow_geojson", "conflict_geojson", "features", "geometry", "buildings", "rows", "disclaimer"):
+            if k in skip_keys:
                 continue
             if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
-                key = k if k in _METRIC_LABELS else (f"{prefix}{k}" if prefix else k)
-                if key not in out:
-                    out[key] = round(float(v), 4) if isinstance(v, float) else int(v)
-            elif v is None and k in _METRIC_LABELS and k not in out:
-                out[k] = None
+                val = round(float(v), 4) if isinstance(v, float) else int(v)
+                if k in _METRIC_LABELS:
+                    if k not in labeled:
+                        labeled[k] = val
+                else:
+                    key = f"{prefix}{k}" if prefix else k
+                    if key not in unlabeled:
+                        unlabeled[key] = val
+            elif v is None and k in _METRIC_LABELS and k not in labeled:
+                labeled[k] = None
 
     _harvest(raw_result)
     for nested_key in (
@@ -211,6 +227,17 @@ def _extract_flat_metrics(raw_result: dict[str, Any]) -> dict[str, Any]:
         sub = raw_result.get(nested_key)
         if isinstance(sub, dict):
             _harvest(sub)
+
+    for k, v in labeled.items():
+        if len(out) >= 14:
+            break
+        if k not in out:
+            out[k] = v
+    for k, v in unlabeled.items():
+        if len(out) >= 14:
+            break
+        if k not in out:
+            out[k] = v
     return out
 
 

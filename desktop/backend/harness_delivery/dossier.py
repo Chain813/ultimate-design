@@ -908,7 +908,7 @@ def _read_proposals_snapshot_ro(
             except Exception:
                 pass
 
-        # 9. L6-B district_capacity_transfers (latest audit snapshot, strictly read-only)
+        # 9. L6-B district_capacity_transfers (prefer latest non-insufficient_data audit, strictly read-only)
         if "district_capacity_transfers" in tables:
             try:
                 row = db.execute(
@@ -918,7 +918,8 @@ def _read_proposals_snapshot_ro(
                            unit_balance_ok, analysis_crs, result_json, created_at
                     FROM district_capacity_transfers
                     WHERE project_id = ?
-                    ORDER BY created_at DESC, transfer_id DESC
+                    ORDER BY CASE WHEN COALESCE(status, '') != 'insufficient_data' THEN 0 ELSE 1 END ASC,
+                             created_at DESC, transfer_id DESC
                     LIMIT 1
                     """,
                     [project_id],
@@ -947,7 +948,7 @@ def _read_proposals_snapshot_ro(
             except Exception:
                 pass
 
-        # 10. L6-B renewal_proforma_models (latest financial balance model, strictly read-only)
+        # 10. L6-B renewal_proforma_models (prefer latest non-insufficient_data model, strictly read-only)
         if "renewal_proforma_models" in tables:
             try:
                 row = db.execute(
@@ -956,7 +957,8 @@ def _read_proposals_snapshot_ro(
                            model_digest, created_by, created_at
                     FROM renewal_proforma_models
                     WHERE project_id = ?
-                    ORDER BY created_at DESC, model_id DESC
+                    ORDER BY CASE WHEN COALESCE(status, '') != 'insufficient_data' THEN 0 ELSE 1 END ASC,
+                             created_at DESC, model_id DESC
                     LIMIT 1
                     """,
                     [project_id],

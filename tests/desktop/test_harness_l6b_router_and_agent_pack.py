@@ -870,3 +870,242 @@ def test_harness_district_and_rural_http_routes_auth_strict_and_dossier_sync(tmp
             assert sha256(ws_path.read_bytes()).hexdigest() == ws_sha_before
     finally:
         _close_engine(engine)
+
+
+# ── 4. Audit Regression Tests (Partial Missing FAR, Extreme 1e200 Bounds, Explicit Null Coalescing, Metrics) ──
+
+
+def test_audit_regressions_partial_far_bounds_null_coalescing_and_dossier_protection(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from desktop.backend.harness_district import solve_renewal_proforma
+    from desktop.backend.harness_figures.renderer import _extract_flat_metrics
+
+    # 4a. `_extract_flat_metrics` MUST prioritize `_METRIC_LABELS` keys so Pro Forma KPIs are never truncated
+    pf_raw = solve_renewal_proforma(**_sample_proforma_inputs())
+    flat = _extract_flat_metrics(pf_raw)
+    assert "dynamic_payback_years" in flat, flat
+    assert "peak_funding_gap_cny" in flat, flat
+    assert "break_even_far" in flat, flat
+    assert "npv_cny" in flat and "irr_pct" in flat, flat
+
+    engine, folder, ws_path, _ws_sha, pm_path, pm_sha_before = _seed_workspace_project(tmp_path, monkeypatch)
+    try:
+        # Remove `plot_massing_schemes` row for plot 102 ONLY (partial missing target_far: 1 of 2 plots!)
+        db = engine._get_connection(PID)
+        db.execute("DELETE FROM plot_massing_schemes WHERE plot_id = 102")
+        db.execute("CHECKPOINT")
+        _close_engine(engine)
+        ws_sha_before = sha256(ws_path.read_bytes()).hexdigest()
+        engine._get_connection(PID)
+
+        # 4b. Tool pack `solve_district_capacity_transfer` MUST return insufficient_data on partial missing target_far
+        reg = build_default_registry(include_extensions=True)
+        pipeline = ToolExecutionPipeline(reg)
+        agent_tools = AgentToolRegistry(reg, mode="general")
+        agent_tools.load_pack("pack_district_economics_rural")
+        snap = agent_tools.capture_turn_snapshot()
+        ctx = ToolContext(
+            project_id=PID,
+            project_dir=folder,
+            engine=engine,
+            permission_preset="auto_sandbox",
+            agent_tools=agent_tools,
+        )
+        tool_cap = pipeline.execute(
+            "solve_district_capacity_transfer",
+            {"unit_total_gfa_cap_m2": 50_000.0},
+            ctx,
+            turn_snapshot=snap,
+        )
+        assert tool_cap["status"] == "insufficient_data", tool_cap
+        assert tool_cap["result"]["reason_code"] == "MISSING_PARCEL_BASE_FAR"
+        assert any("plot_102" in m for m in tool_cap["result"]["missing_inputs"]), tool_cap["result"]
+
+        app = backend_main.create_app()
+        with TestClient(app, headers={"X-UD-Token": "test-token"}, raise_server_exceptions=False) as client:
+            backend_main._spatial_warmup_done.wait(10.0)
+            _close_engine(engine)
+            ws_sha_before = sha256(ws_path.read_bytes()).hexdigest()
+            engine._get_connection(PID)
+
+            # 4c. HTTP POST /capacity-transfer with partial missing workspace target_far -> full CapacityTransferResponse
+            r_partial = client.post(
+                "/api/v1/harness-district/capacity-transfer",
+                json={"project_id": PID, "unit_total_gfa_cap_m2": 50_000.0, "parcels": [], "persist": False},
+            )
+            assert r_partial.status_code == 200, r_partial.text
+            pdata = r_partial.json()
+            assert pdata["status"] == "insufficient_data"
+            assert pdata["reason_code"] == "MISSING_PARCEL_BASE_FAR"
+            assert any("plot_102" in m for m in pdata["missing_inputs"]), pdata
+            assert pdata["parcels"] == []
+            assert pdata["unit_total_gfa_cap_m2"] == 50_000.0
+            assert pdata["before_unit_gfa_m2"] is None
+            assert pdata["after_unit_gfa_m2"] is None
+            assert pdata["total_transferred_gfa_m2"] is None
+            assert pdata["unabsorbed_gfa_m2"] is None
+            assert pdata["unit_balance_ok"] is None
+            assert pdata["traffic_capacity_status"] == "insufficient_data"
+            assert pdata.get("disclaimer")
+
+            # 4d. `RenewalProFormaBody` with extreme 1e200 MUST return HTTP 422 (NOT 500!)
+            for extreme_field in ("site_area_m2", "sale_price_per_m2", "government_subsidy_cny", "infra_share_cny"):
+                r_ext = client.post(
+                    "/api/v1/harness-district/renewal-proforma",
+                    json={"project_id": PID, **_sample_proforma_inputs(), extreme_field: 1e200, "persist": False},
+                )
+                assert r_ext.status_code == 422, f"{extreme_field}=1e200 got {r_ext.status_code}: {r_ext.text}"
+
+            # 4e. `post_renewal_proforma` exposes operator_rev, disclaimer, planning_conditions_meta & locked_conditions_meta
+            r_pf_valid = client.post(
+                "/api/v1/harness-district/renewal-proforma",
+                json={"project_id": PID, **_sample_proforma_inputs(), "persist": True},
+            )
+            assert r_pf_valid.status_code == 200, r_pf_valid.text
+            pf_valid = r_pf_valid.json()
+            assert pf_valid.get("operator_rev")
+            assert pf_valid.get("disclaimer")
+            assert isinstance(pf_valid.get("planning_conditions_meta"), dict)
+            assert pf_valid.get("locked_conditions_meta") == pf_valid["planning_conditions_meta"]
+            valid_model_id = pf_valid["model_id"]
+
+            # Follow-up insufficient_data run with persist=True MUST NOT persist or clobber dossier summary!
+            pf_empty_price = _sample_proforma_inputs()
+            pf_empty_price.pop("sale_price_per_m2")
+            r_pf_insuff = client.post(
+                "/api/v1/harness-district/renewal-proforma",
+                json={"project_id": PID, **pf_empty_price, "persist": True},
+            )
+            assert r_pf_insuff.status_code == 200, r_pf_insuff.text
+            pf_insuff_data = r_pf_insuff.json()
+            assert pf_insuff_data["status"] == "insufficient_data"
+            assert "model_id" not in pf_insuff_data
+            assert pf_insuff_data.get("operator_rev")
+            assert pf_insuff_data.get("disclaimer")
+            assert pf_insuff_data.get("locked_conditions_meta") == pf_insuff_data.get("planning_conditions_meta")
+
+            # Also verify dossier prefers valid row even if an insufficient_data row exists directly in DuckDB!
+            prop_db_path = folder / "harness-proposals.duckdb"
+            with duckdb.connect(str(prop_db_path)) as pdb:
+                pdb.execute(
+                    """
+                    INSERT INTO renewal_proforma_models VALUES (
+                        ?, 'pf_insuff_newer', 'empty', 'insufficient_data', 'MISSING_PROFORMA_INPUTS',
+                        '{}', '{"status":"insufficient_data"}', 'dig_ins', 'human_ui', NULL, '2099-01-01T00:00:00+00:00'
+                    )
+                    """,
+                    [PID],
+                )
+            dos = assemble_delivery_dossier(engine, folder, PID, generate_figures=False)
+            assert dos["district_economics_summary"]["latest_renewal_proforma"]["model_id"] == valid_model_id
+
+            # Also verify district_capacity_transfers prefers valid row over newer insufficient_data row
+            r_cap_valid = client.post(
+                "/api/v1/harness-district/capacity-transfer",
+                json={
+                    "project_id": PID,
+                    "unit_total_gfa_cap_m2": 60_000.0,
+                    "parcels": _sample_capacity_parcels(),
+                    "persist": True,
+                },
+            )
+            assert r_cap_valid.status_code == 200, r_cap_valid.text
+            valid_tid = r_cap_valid.json()["transfer_id"]
+            with duckdb.connect(str(prop_db_path)) as pdb:
+                pdb.execute(
+                    """
+                    INSERT INTO district_capacity_transfers VALUES (
+                        ?, 'cap_insuff_newer', 'empty', 'tod_priority', 'insufficient_data', 'NO_PARCELS',
+                        50000.0, 0.0, 0.0, FALSE, NULL, '{}', '{"status":"insufficient_data"}',
+                        '2099-01-01T00:00:00+00:00'
+                    )
+                    """,
+                    [PID],
+                )
+            dos2 = assemble_delivery_dossier(engine, folder, PID, generate_figures=False)
+            assert dos2["district_economics_summary"]["latest_capacity_transfer"]["transfer_id"] == valid_tid
+
+            # 4f. Explicit `null` on optional defaulted fields across all 3 bodies -> HTTP 200 (NOT 422!)
+            r_net_null = client.post(
+                "/api/v1/harness-district/network-subdivision",
+                json={
+                    "project_id": PID,
+                    "op": "widen_road",
+                    "target_road_ref": "road_1",
+                    "parcel_refs": ["plot_101"],
+                    "existing_width_m": 10.0,
+                    "proposed_width_m": 18.0,
+                    "new_width_m": None,
+                    "min_buildable_area_m2": None,
+                    "chamfer_m": None,
+                    "split_axis": None,
+                    "internal_road_width_m": None,
+                    "persist": False,
+                },
+            )
+            assert r_net_null.status_code == 200, r_net_null.text
+            widen_data = r_net_null.json()
+            assert widen_data["status"] == "ok"
+            assert "deducted_area_m2" in widen_data
+            assert widen_data["deducted_area_m2"] == widen_data["total_deducted_area_m2"]
+
+            r_own_null = client.post(
+                "/api/v1/harness-district/ownership",
+                json={
+                    "project_id": PID,
+                    "renewal_mode": None,
+                    "records": [
+                        {
+                            "parcel_id": "plot_101",
+                            "ownership_class": "state_owned_granted",
+                            "area_m2": 10_000.0,
+                            "household_count": None,
+                            "consent_rate_pct": 100.0,
+                        }
+                    ],
+                },
+            )
+            assert r_own_null.status_code == 200, r_own_null.text
+            assert r_own_null.json()["records"][0]["household_count"] == 0
+
+            r_pf_null = client.post(
+                "/api/v1/harness-district/renewal-proforma",
+                json={
+                    "project_id": PID,
+                    **_sample_proforma_inputs(),
+                    "resettlement_return_gfa_m2": None,
+                    "public_handover_gfa_m2": None,
+                    "self_held_operating_gfa_m2": None,
+                    "underground_gfa_m2": None,
+                    "government_subsidy_cny": None,
+                    "debt_ratio_pct": None,
+                    "debt_interest_rate_pct": None,
+                    "persist": False,
+                },
+            )
+            assert r_pf_null.status_code == 200, r_pf_null.text
+            assert r_pf_null.json()["status"] in ("ok", "blocked")
+
+            r_rc_null = client.post(
+                "/api/v1/harness-planning/rural-consolidation",
+                json={
+                    "project_id": PID,
+                    **_sample_rural_payload(intrude_flood=False),
+                    "village_name": None,
+                    "reclamation_yield_ratio": None,
+                    "village_self_retained_quota_m2": None,
+                    "geohazard_buffer_m": None,
+                    "persist": False,
+                },
+            )
+            assert r_rc_null.status_code == 200, r_rc_null.text
+            assert r_rc_null.json()["status"] == "ok"
+
+            assert sha256(pm_path.read_bytes()).hexdigest() == pm_sha_before
+            _close_engine(engine)
+            assert sha256(ws_path.read_bytes()).hexdigest() == ws_sha_before
+    finally:
+        _close_engine(engine)
+

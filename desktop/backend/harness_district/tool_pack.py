@@ -234,7 +234,10 @@ def dispatch_network_subdivision_op(
             min_buildable_area_m2=min_buildable_area_m2,
             analysis_crs=analysis_crs,
         )
-        return {"op": "widen_road", **res}
+        out_widen = {"op": "widen_road", **res}
+        if "total_deducted_area_m2" in out_widen:
+            out_widen.setdefault("deducted_area_m2", out_widen["total_deducted_area_m2"])
+        return out_widen
 
     if op_clean == "sight_chamfer":
         selected_parcels = _filter_parcels_by_refs(parcel_list, parcel_refs)
@@ -294,14 +297,20 @@ def dispatch_network_subdivision_op(
     )
 
 
-def _read_workspace_plots_for_capacity_ro(ctx: ToolContext, *, limit: int = 200) -> tuple[list[dict[str, Any]], bool]:
+def _read_workspace_plots_for_capacity_ro(
+    ctx: ToolContext,
+    *,
+    limit: int = 200,
+) -> tuple[list[dict[str, Any]], list[str]]:
     """Read workspace plots + optional `plot_massing_schemes` strictly read-only.
 
-    Returns `(parcels, missing_far_flag)` so missing FAR values are NEVER fabricated as 0.
+    Returns `(parcels, missing_parcel_ids)`. If ANY valid workspace plot lacks a finite
+    non-negative `target_far`, `missing_parcel_ids` captures all such plot IDs so callers
+    NEVER silently drop plots and distort unit total GFA balance.
     """
     feats, _ = read_layer_features_ro(ctx, "plots", limit=limit)
     if not feats:
-        return [], False
+        return [], []
 
     schemes: dict[str, dict[str, Any]] = {}
     with open_workspace_ro(ctx) as (db, _src):
@@ -324,23 +333,24 @@ def _read_workspace_plots_for_capacity_ro(ctx: ToolContext, *, limit: int = 200)
                     pass
 
     out: list[dict[str, Any]] = []
-    missing_far = False
-    for f in feats:
+    missing_parcel_ids: list[str] = []
+    for idx, f in enumerate(feats):
         geom = f.get("geometry")
         if not isinstance(geom, dict) or geom.get("type") not in ("Polygon", "MultiPolygon"):
             continue
         fid = str(f.get("id") or "").strip()
+        parcel_id = f"plot_{fid}" if fid and not fid.startswith("plot_") else (fid or f"plot_{idx + 1}")
         props = f.get("properties") or {}
         sch = schemes.get(fid) or {}
         raw_far = sch.get("far")
         if not is_num(raw_far):
             raw_far = props.get("target_far") if is_num(props.get("target_far")) else props.get("far")
-        if not is_num(raw_far):
-            missing_far = True
+        if not is_num(raw_far) or float(raw_far) < 0.0:
+            missing_parcel_ids.append(parcel_id)
             continue
         far_val = float(raw_far)
         rec: dict[str, Any] = {
-            "parcel_id": f"plot_{fid}" if fid and not fid.startswith("plot_") else (fid or f"plot_{len(out) + 1}"),
+            "parcel_id": parcel_id,
             "geometry": geom,
             "landuse_code": str(sch.get("landuse_code") or props.get("landuse_code") or ""),
             "base_far": far_val,
@@ -351,7 +361,7 @@ def _read_workspace_plots_for_capacity_ro(ctx: ToolContext, *, limit: int = 200)
             rec["max_height_m"] = float(sch["max_height_m"])
         out.append(rec)
 
-    return out, (missing_far and not out)
+    return out, missing_parcel_ids
 
 
 def _read_workspace_roads_named_ro(ctx: ToolContext, *, limit: int = 300) -> list[dict[str, Any]]:
@@ -386,16 +396,52 @@ def _read_workspace_parcels_named_ro(ctx: ToolContext, *, limit: int = 200) -> l
 
 
 def _handle_solve_district_capacity_transfer(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    transfer_policy = str(args.get("transfer_policy") or "tod_priority")
     parcels = list(args.get("parcels") or [])
     if not parcels:
-        ws_parcels, missing_far = _read_workspace_plots_for_capacity_ro(ctx)
-        if missing_far:
+        ws_parcels, missing_parcel_ids = _read_workspace_plots_for_capacity_ro(ctx)
+        if missing_parcel_ids:
+            missing_inputs = [
+                "parcels.base_far",
+                *[f"parcels[{mpid}].base_far" for mpid in missing_parcel_ids],
+            ]
             return {
                 "operator_rev": CAPACITY_TRANSFER_REV,
+                "analysis_crs": None,
                 "status": "insufficient_data",
                 "reason_code": "MISSING_PARCEL_BASE_FAR",
-                "missing_inputs": ["parcels.base_far"],
-                "message": "工作空间地块尚未配置基准容积率（plot_massing_schemes.target_far），请显式传入地块基准容积率参数。",
+                "transfer_policy": transfer_policy,
+                "unit_total_gfa_cap_m2": round(float(args["unit_total_gfa_cap_m2"]), 2),
+                "before_unit_gfa_m2": None,
+                "after_unit_gfa_m2": None,
+                "sending_deficit_gfa_m2": None,
+                "total_receiving_headroom_gfa_m2": None,
+                "total_transferred_gfa_m2": None,
+                "unabsorbed_gfa_m2": None,
+                "unit_balance_ok": None,
+                "traffic_capacity_status": "insufficient_data",
+                "traffic_analysis": None,
+                "facility_capacity": {
+                    "status": "insufficient_data",
+                    "reason_code": "MISSING_PARCEL_BASE_FAR",
+                    "missing_inputs": missing_inputs,
+                    "estimated_population": None,
+                    "residential_gfa_m2": None,
+                    "requirements_m2": None,
+                    "supplied_m2": args.get("supplied_facilities_m2"),
+                    "deficits_m2": None,
+                },
+                "locked_conditions_meta": None,
+                "parcels": [],
+                "transfer_flows": [],
+                "overlay_geojson": {"type": "FeatureCollection", "features": []},
+                "missing_inputs": missing_inputs,
+                "missing_parcel_ids": missing_parcel_ids,
+                "message": (
+                    f"工作空间地块（{', '.join(missing_parcel_ids[:10])}）尚未配置有效基准容积率"
+                    "（plot_massing_schemes.target_far），为避免单元总建面失真，请显式传入完整地块基准容积率参数。"
+                ),
+                "disclaimer": LEGAL_DISCLAIMER,
                 "receipt_id": make_receipt_id("cap_xfer"),
             }
         parcels = ws_parcels
@@ -406,7 +452,7 @@ def _handle_solve_district_capacity_transfer(ctx: ToolContext, args: dict[str, A
         population_per_100m2_res=args.get("population_per_100m2_res"),
         district_road_capacity_pcu_hr=args.get("district_road_capacity_pcu_hr"),
         supplied_facilities_m2=args.get("supplied_facilities_m2"),
-        transfer_policy=str(args.get("transfer_policy") or "tod_priority"),
+        transfer_policy=transfer_policy,
         project_dir=ctx.project_dir,
         project_id=ctx.project_id,
         auto_mode_share=float(args.get("auto_mode_share", 0.30)),
@@ -528,6 +574,9 @@ def _handle_evaluate_renewal_financial_proforma(ctx: ToolContext, args: dict[str
         project_dir=ctx.project_dir,
         project_id=ctx.project_id,
     )
+    res.setdefault("operator_rev", "l6b-renewal-proforma.v1")
+    res.setdefault("disclaimer", LEGAL_DISCLAIMER)
+    res["locked_conditions_meta"] = res.get("planning_conditions_meta")
     return {**res, "receipt_id": make_receipt_id("proforma")}
 
 
@@ -796,8 +845,8 @@ def register(registry: ToolRegistry) -> None:
                     "horizon_years": {"type": ["integer", "null"], "minimum": 1, "maximum": 50},
                     "transition_rent_per_m2_yr": {"type": "number", "minimum": 0.0, "maximum": 100000.0},
                     "transition_years": {"type": "number", "minimum": 0.0, "maximum": 20.0},
-                    "infra_share_cny": {"type": "number", "minimum": 0.0},
-                    "land_premium_cny": {"type": "number", "minimum": 0.0},
+                    "infra_share_cny": {"type": "number", "minimum": 0.0, "maximum": 1e14},
+                    "land_premium_cny": {"type": "number", "minimum": 0.0, "maximum": 1e14},
                     "debt_ratio_pct": {"type": "number", "minimum": 0.0, "maximum": 100.0},
                     "debt_interest_rate_pct": {"type": "number", "minimum": 0.0, "maximum": 50.0},
                     "occupancy_curve": {
@@ -808,7 +857,7 @@ def register(registry: ToolRegistry) -> None:
                     },
                     "opex_ratio_pct": {"type": "number", "minimum": 0.0, "maximum": 100.0},
                     "cap_rate_pct": {"type": ["number", "null"], "minimum": 0.01, "maximum": 100.0},
-                    "government_subsidy_cny": {"type": "number", "minimum": 0.0},
+                    "government_subsidy_cny": {"type": "number", "minimum": 0.0, "maximum": 1e14},
                     "min_target_irr_pct": {"type": ["number", "null"], "minimum": -50.0, "maximum": 200.0},
                     "phasing_weights": {
                         "type": "array",
