@@ -26,6 +26,7 @@ Extends L4 `rural_village.py` (preserving 100% backward compatibility on `solve_
 from __future__ import annotations
 
 from contextlib import closing
+from decimal import Decimal
 import json
 import math
 from pathlib import Path
@@ -33,13 +34,14 @@ from typing import Any
 from uuid import uuid4
 
 import duckdb
+from shapely import STRtree, make_valid
 from shapely.ops import unary_union
+from shapely.prepared import prep
 
 from desktop.backend.harness_planning import (
     LEGAL_DISCLAIMER,
     _now_iso,
     _num,
-    _opt_float,
     build_analysis_plane,
     extract_geometries,
     safe_geojson_output,
@@ -47,6 +49,7 @@ from desktop.backend.harness_planning import (
 from desktop.backend.harness_planning.conditions_ledger import _safe_rollback, _table_exists_ro
 from desktop.backend.harness_r0.spatial import _Plane
 from desktop.backend.harness_sp1.store import (
+    StoreError,
     _DB_CONFIG,
     _DB_LOCK,
     _check_ref,
@@ -83,18 +86,36 @@ _ALL_HAZARD_KINDS = (
 )
 
 
+def _ensure_valid(geom: Any) -> Any:
+    """Repair invalid intermediate Shapely geometries via make_valid."""
+    if geom is None or geom.is_empty:
+        return geom
+    if not geom.is_valid:
+        return make_valid(geom)
+    return geom
+
+
+def _normalize_analysis_crs(analysis_crs: Any) -> str | None:
+    """Normalize None / blank / 'auto' (case-insensitive) -> None; reject non-string values."""
+    if analysis_crs is None:
+        return None
+    if not isinstance(analysis_crs, str):
+        raise ValueError("analysis_crs 必须为字符串或空。")
+    cleaned = analysis_crs.strip()
+    if not cleaned or cleaned.lower() == "auto":
+        return None
+    return cleaned
+
+
 def _extract_polygonal(geom: Any) -> Any | None:
-    """Return only polygonal (2D) parts of a Shapely geometry, or None if empty."""
+    """Return only valid polygonal (2D) parts with positive area, or None if empty."""
+    geom = _ensure_valid(geom)
     if geom is None or geom.is_empty:
         return None
-    if geom.geom_type in _POLY_KINDS:
-        return geom
-    if geom.geom_type == "GeometryCollection":
-        polys = [g for g in geom.geoms if g.geom_type in _POLY_KINDS and not g.is_empty]
-        if not polys:
-            return None
-        return unary_union(polys) if len(polys) > 1 else polys[0]
-    return None
+    polys = [p for p in _iter_polygons(geom) if float(p.area) > 0.0]
+    if not polys:
+        return None
+    return _ensure_valid(unary_union(polys)) if len(polys) > 1 else polys[0]
 
 
 def _iter_polygons(geom: Any) -> list[Any]:
@@ -111,6 +132,68 @@ def _iter_polygons(geom: Any) -> list[Any]:
             out.extend(_iter_polygons(sub))
         return out
     return []
+
+
+def _iter_non_polygonal(geom: Any) -> list[Any]:
+    """Explode Point/MultiPoint/LineString/MultiLineString/GeometryCollection into atomic Point/LineString parts."""
+    if geom is None or geom.is_empty:
+        return []
+    gtype = geom.geom_type
+    if gtype in ("Point", "LineString"):
+        return [geom]
+    if gtype in ("MultiPoint", "MultiLineString", "GeometryCollection"):
+        out: list[Any] = []
+        for sub in geom.geoms:
+            out.extend(_iter_non_polygonal(sub))
+        return out
+    return []
+
+
+def _covered_area_with_prep(target_geom: Any, access_zone: Any, prep_access: Any) -> float:
+    """Compute area of target_geom inside access_zone using prepared geometry contains/disjoint fast-paths."""
+    if target_geom is None or target_geom.is_empty or access_zone is None or access_zone.is_empty:
+        return 0.0
+    covered = 0.0
+    for poly in _iter_polygons(target_geom):
+        poly_area = float(poly.area)
+        if poly_area <= 0.0:
+            continue
+        if prep_access.contains(poly):
+            covered += poly_area
+        elif prep_access.disjoint(poly):
+            continue
+        else:
+            inter = _extract_polygonal(poly.intersection(access_zone))
+            if inter is not None and float(inter.area) > 0.0:
+                covered += float(inter.area)
+    return covered
+
+
+def _parse_optional_population(val: Any) -> float | None:
+    """Parse optional population: None/blank -> None; bool/NaN/inf/non-numeric -> ValueError."""
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError("permanent_population 必须为有限数值，不能为布尔值。")
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            fv = float(s)
+        except ValueError as exc:
+            raise ValueError(f"permanent_population 数值格式无效: {val!r}") from exc
+    elif isinstance(val, (int, float, Decimal)):
+        fv = float(val)
+    else:
+        raise ValueError("permanent_population 必须为有限数值或空。")
+    if not math.isfinite(fv):
+        raise ValueError("permanent_population 必须为有限数值。")
+    return fv
+
+
+def _fmt_deficit(val: float) -> str:
+    return f"{val:.4f}" if abs(val) < 0.01 else f"{val:.2f}"
 
 
 def _extract_layer_geoms(raw: Any, *, allowed_kinds: tuple[str, ...]) -> list[Any]:
@@ -152,7 +235,7 @@ def _extract_item_geom(item: dict[str, Any], *, allowed_kinds: tuple[str, ...] =
         return None
     if not geoms:
         return None
-    return unary_union(geoms) if len(geoms) > 1 else geoms[0]
+    return _ensure_valid(unary_union(geoms)) if len(geoms) > 1 else geoms[0]
 
 
 def _validate_positive_float(val: Any, name: str) -> float:
@@ -239,8 +322,12 @@ def _compute_patch_metrics(projected_patches: list[dict[str, Any]]) -> dict[str,
 
 
 def _parse_farmland_patches(raw_patches: list[dict[str, Any]] | None, *, prefix: str) -> list[dict[str, Any]]:
+    if raw_patches is None:
+        return []
+    if not isinstance(raw_patches, (list, tuple)):
+        raise ValueError(f"{prefix} 必须为列表或空。")
     parsed: list[dict[str, Any]] = []
-    for idx, item in enumerate(raw_patches or []):
+    for idx, item in enumerate(raw_patches):
         if not isinstance(item, dict):
             raise ValueError(f"{prefix} 第 {idx + 1} 项必须为对象字典。")
         wgs_geom = _extract_item_geom(item, allowed_kinds=_POLY_KINDS)
@@ -285,11 +372,14 @@ def _evaluate_farmland_records(
     for idx, rec in enumerate(records):
         if not isinstance(rec, dict):
             raise ValueError(f"{field_name}[{idx}] 必须为对象字典。")
+        props = rec.get("properties") if isinstance(rec.get("properties"), dict) else {}
         raw_area = rec.get("area_m2")
+        if raw_area is None or raw_area == "":
+            raw_area = props.get("area_m2")
         area_val: float | None = None
         if raw_area is not None and raw_area != "":
             area_val = _validate_non_negative_float(raw_area, f"{field_name}[{idx}].area_m2")
-        elif rec.get("geometry") is not None and plane is not None:
+        elif plane is not None:
             g = _extract_item_geom(rec, allowed_kinds=_POLY_KINDS)
             if g is not None:
                 area_val = float(plane.project(g).area)
@@ -300,6 +390,8 @@ def _evaluate_farmland_records(
         raw_total += area_val
 
         raw_grade = rec.get("quality_grade_coeff")
+        if raw_grade is None or raw_grade == "":
+            raw_grade = props.get("quality_grade_coeff")
         if raw_grade is None or raw_grade == "":
             has_missing_grade = True
             missing.append(f"{field_name}.quality_grade_coeff")
@@ -327,6 +419,7 @@ def analyze_farmland_consolidation(
 ) -> dict[str, Any]:
     """Analyze farmland patch contiguity, irrigation/tractor-road proximity, and quality-grade balance."""
     radius_m = _validate_positive_float(tractor_access_radius_m, "tractor_access_radius_m")
+    norm_crs = _normalize_analysis_crs(analysis_crs)
 
     parsed_existing = _parse_farmland_patches(existing_farmland_patches, prefix="existing_farmland")
     parsed_consolidated = _parse_farmland_patches(consolidated_farmland_patches, prefix="consolidated_farmland")
@@ -336,7 +429,7 @@ def analyze_farmland_consolidation(
     for rec_list in (occupied_farmland_records, supplemented_farmland_records):
         if isinstance(rec_list, (list, tuple)):
             for rec in rec_list:
-                if isinstance(rec, dict) and rec.get("geometry") is not None:
+                if isinstance(rec, dict):
                     g = _extract_item_geom(rec, allowed_kinds=_POLY_KINDS)
                     if g is not None:
                         record_wgs.append(g)
@@ -348,7 +441,7 @@ def analyze_farmland_consolidation(
         *record_wgs,
     ]
     if plane is None and geom_pool:
-        plane = build_analysis_plane(geom_pool, crs="EPSG:4326", analysis_crs=analysis_crs)
+        plane = build_analysis_plane(geom_pool, crs="EPSG:4326", analysis_crs=norm_crs)
     crs_str = plane.dst.to_string() if plane is not None else None
 
     overlay_features: list[dict[str, Any]] = []
@@ -414,7 +507,7 @@ def analyze_farmland_consolidation(
     # Irrigation & tractor-road proximity coverage (<= tractor_access_radius_m)
     target_patches = parsed_consolidated if parsed_consolidated else parsed_existing
     target_union = (
-        unary_union([p["proj_geom"] for p in target_patches if p["proj_geom"] is not None])
+        _extract_polygonal(unary_union([p["proj_geom"] for p in target_patches if p["proj_geom"] is not None]))
         if target_patches and plane is not None
         else None
     )
@@ -444,7 +537,7 @@ def analyze_farmland_consolidation(
             "total_farmland_area_m2": None,
         }
     else:
-        road_proj_list = [plane.project(g) for g in road_wgs_list]
+        road_proj_list = [_ensure_valid(plane.project(g)) for g in road_wgs_list]
         for idx, rg in enumerate(road_proj_list):
             gj = safe_geojson_output(plane, rg)
             if gj is not None:
@@ -456,21 +549,25 @@ def analyze_farmland_consolidation(
                         "index": idx + 1,
                     },
                 })
-        road_union = unary_union(road_proj_list) if len(road_proj_list) > 1 else road_proj_list[0]
-        access_zone = road_union.buffer(radius_m)
-        covered_geom = target_union.intersection(access_zone)
-        covered_area = float(covered_geom.area)
+        road_union = _ensure_valid(unary_union(road_proj_list) if len(road_proj_list) > 1 else road_proj_list[0])
+        access_zone = _extract_polygonal(road_union.buffer(radius_m))
+        prep_access = prep(access_zone) if access_zone is not None else None
+        covered_area = (
+            _covered_area_with_prep(target_union, access_zone, prep_access)
+            if prep_access is not None
+            else 0.0
+        )
         cov_pct = round(min(100.0, (covered_area / target_area) * 100.0), 2)
         uncovered_area = round(max(0.0, target_area - covered_area), 2)
 
         before_cov_pct: float | None = None
         if parsed_existing and parsed_consolidated:
-            ex_union = unary_union([p["proj_geom"] for p in parsed_existing if p["proj_geom"] is not None])
-            if ex_union.area > 0.0:
-                before_cov_pct = round(
-                    min(100.0, (float(ex_union.intersection(access_zone).area) / float(ex_union.area)) * 100.0),
-                    2,
-                )
+            ex_union = _extract_polygonal(
+                unary_union([p["proj_geom"] for p in parsed_existing if p["proj_geom"] is not None])
+            )
+            if ex_union is not None and ex_union.area > 0.0 and prep_access is not None:
+                ex_covered = _covered_area_with_prep(ex_union, access_zone, prep_access)
+                before_cov_pct = round(min(100.0, (ex_covered / float(ex_union.area)) * 100.0), 2)
 
         tractor_access = {
             "status": "ok",
@@ -517,15 +614,17 @@ def analyze_farmland_consolidation(
             "missing_inputs": qb_missing,
         }
     elif weighted_supp_f < weighted_occ_f - 1e-6:
-        deficit = round(weighted_occ_f - weighted_supp_f, 4)
+        deficit_raw = weighted_occ_f - weighted_supp_f
+        deficit = round(deficit_raw, 4)
+        fmt = ".4f" if deficit_raw < 0.01 else ".2f"
         v = {
             "code": "FARMLAND_QUALITY_BALANCE_DEFICIT",
             "weighted_occupied_m2": weighted_occ,
             "weighted_supplemented_m2": weighted_supp,
             "weighted_deficit_m2": deficit,
             "message": (
-                f"耕地质量等别占补不平衡：补充耕地加权当量 {weighted_supp:.2f} m² "
-                f"< 占用耕地加权当量 {weighted_occ:.2f} m²（缺口 {deficit:.2f} m²）。"
+                f"耕地质量等别占补不平衡：补充耕地加权当量 {weighted_supp_f:{fmt}} m² "
+                f"< 占用耕地加权当量 {weighted_occ_f:{fmt}} m²（缺口 {deficit_raw:{fmt}} m²）。"
             ),
         }
         violations.append(v)
@@ -595,6 +694,7 @@ def evaluate_homestead_reclamation(
     plane: _Plane | None = None,
 ) -> dict[str, Any]:
     """Evaluate hollow-village idle homestead reclamation, transferable quota & point-supply balance."""
+    norm_crs = _normalize_analysis_crs(analysis_crs)
     if not _num(reclamation_yield_ratio):
         raise ValueError("reclamation_yield_ratio 必须为有限数值。")
     yield_ratio = float(reclamation_yield_ratio)
@@ -635,7 +735,7 @@ def evaluate_homestead_reclamation(
             geom_pool.append(g)
 
     if plane is None and geom_pool:
-        plane = build_analysis_plane(geom_pool, crs="EPSG:4326", analysis_crs=analysis_crs)
+        plane = build_analysis_plane(geom_pool, crs="EPSG:4326", analysis_crs=norm_crs)
     crs_str = plane.dst.to_string() if plane is not None else None
 
     overlay_features: list[dict[str, Any]] = []
@@ -782,22 +882,40 @@ def evaluate_homestead_reclamation(
 
     reclaimed_raw = idle_total_raw * yield_ratio
     transferable_raw = max(0.0, reclaimed_raw - retained_m2)
-    remaining_raw = transferable_raw - ps_total_raw
+    total_allocated = retained_m2 + ps_total_raw
+    remaining_raw = reclaimed_raw - total_allocated
+    total_overflow_raw = max(0.0, total_allocated - reclaimed_raw)
+
+    if retained_m2 > reclaimed_raw + 1e-6:
+        self_ov = round(retained_m2 - reclaimed_raw, 2)
+        violations.append({
+            "code": "SELF_RETAINED_QUOTA_EXCEEDS_RECLAIMED",
+            "reclaimed_farmland_m2": round(reclaimed_raw, 2),
+            "village_self_retained_quota_m2": round(retained_m2, 2),
+            "overflow_m2": self_ov,
+            "message": (
+                f"村庄自留建新指标 {retained_m2:.2f} m² 超过复垦耕地规模 "
+                f"{reclaimed_raw:.2f} m²（超额 {self_ov:.2f} m²）。"
+            ),
+        })
 
     if ps_total_raw > transferable_raw + 1e-6:
-        overflow_m2 = round(ps_total_raw - transferable_raw, 2)
-        status = "blocked"
-        reason_code = "POINT_SUPPLY_QUOTA_OVERFLOW"
+        ps_ov = round(ps_total_raw - transferable_raw, 2)
         violations.append({
             "code": "POINT_SUPPLY_QUOTA_OVERFLOW",
             "transferable_quota_m2": round(transferable_raw, 2),
             "point_supply_total_m2": round(ps_total_raw, 2),
-            "overflow_m2": overflow_m2,
+            "overflow_m2": ps_ov,
             "message": (
                 f"乡村产业点状供地总面积 {ps_total_raw:.2f} m² 超过增减挂钩结余指标 "
-                f"{transferable_raw:.2f} m²（超额 {overflow_m2:.2f} m²）。"
+                f"{transferable_raw:.2f} m²（超额 {ps_ov:.2f} m²）。"
             ),
         })
+
+    if violations:
+        overflow_m2 = round(total_overflow_raw, 2)
+        status = "blocked"
+        reason_code = str(violations[0]["code"])
     else:
         overflow_m2 = 0.0
         status = "ok"
@@ -837,20 +955,26 @@ def check_rural_hazard_avoidance(
 ) -> dict[str, Any]:
     """Check proposed rural sites against flood inundation, buffered geohazard, and >25° steep slopes."""
     buf_m = _validate_non_negative_float(geohazard_buffer_m, "geohazard_buffer_m")
+    norm_crs = _normalize_analysis_crs(analysis_crs)
+
+    if proposed_sites is not None and not isinstance(proposed_sites, (list, tuple)):
+        raise ValueError("proposed_sites 必须为列表或空。")
 
     parsed_sites: list[dict[str, Any]] = []
+    unverified_site_ids: list[str] = []
     for idx, item in enumerate(proposed_sites or []):
         if not isinstance(item, dict):
             raise ValueError(f"proposed_sites[{idx}] 必须为对象字典。")
-        wgs_g = _extract_item_geom(item, allowed_kinds=_POLY_KINDS)
-        if wgs_g is None:
-            continue
         props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
         sid = str(
             item.get("id") or item.get("site_id") or props.get("id") or props.get("site_id") or f"site_{idx + 1}"
         ).strip()[:80]
         sname = str(item.get("name") or props.get("name") or sid).strip()[:120]
         skind = str(item.get("kind") or props.get("kind") or "rural_site").strip()[:40]
+        wgs_g = _extract_item_geom(item, allowed_kinds=_POLY_KINDS)
+        if wgs_g is None:
+            unverified_site_ids.append(sid)
+            continue
         parsed_sites.append({
             "id": sid,
             "name": sname,
@@ -878,13 +1002,13 @@ def check_rural_hazard_avoidance(
         *steep_wgs_list,
     ]
     if plane is None and geom_pool:
-        plane = build_analysis_plane(geom_pool, crs="EPSG:4326", analysis_crs=analysis_crs)
+        plane = build_analysis_plane(geom_pool, crs="EPSG:4326", analysis_crs=norm_crs)
     crs_str = plane.dst.to_string() if plane is not None else None
 
     overlay_features: list[dict[str, Any]] = []
     if plane is not None:
         for s in parsed_sites:
-            s["proj_geom"] = plane.project(s["wgs_geom"])
+            s["proj_geom"] = _ensure_valid(plane.project(s["wgs_geom"]))
             gj = safe_geojson_output(plane, s["proj_geom"])
             if gj is not None:
                 overlay_features.append({
@@ -900,7 +1024,9 @@ def check_rural_hazard_avoidance(
                 })
 
     if not parsed_sites:
-        missing_all = _dedup_list(["proposed_sites", *missing_hazard_layers])
+        site_missing_key = "proposed_sites.geometry" if unverified_site_ids else "proposed_sites"
+        site_rc = "MISSING_SITE_GEOMETRY" if unverified_site_ids else "NO_PROPOSED_SITES"
+        missing_all = _dedup_list([site_missing_key, *missing_hazard_layers])
         empty_check = lambda rc, extra=None: {  # noqa: E731
             "status": "insufficient_data",
             "reason_code": rc,
@@ -912,13 +1038,14 @@ def check_rural_hazard_avoidance(
         return {
             "analysis_crs": crs_str,
             "status": "insufficient_data",
-            "reason_code": "NO_PROPOSED_SITES",
+            "reason_code": site_rc,
             "checked_site_count": 0,
+            "unverified_site_ids": unverified_site_ids,
             "geohazard_buffer_m": buf_m,
             "checks": {
-                "flood_inundation": empty_check("NO_PROPOSED_SITES"),
-                "geohazard": empty_check("NO_PROPOSED_SITES", {"buffer_m": buf_m}),
-                "steep_slope_gt25": empty_check("NO_PROPOSED_SITES"),
+                "flood_inundation": empty_check(site_rc),
+                "geohazard": empty_check(site_rc, {"buffer_m": buf_m}),
+                "steep_slope_gt25": empty_check(site_rc),
             },
             "missing_inputs": missing_all,
             "violations": [],
@@ -971,128 +1098,160 @@ def check_rural_hazard_avoidance(
             }
             continue
 
-        proj_parts = [plane.project(g) for g in wgs_list]
-        hazard_raw = unary_union(proj_parts) if len(proj_parts) > 1 else proj_parts[0]
-        hazard_zone = hazard_raw.buffer(layer_buf) if layer_buf > 0.0 else _extract_polygonal(hazard_raw)
-        hazard_zone = _extract_polygonal(hazard_zone)
+        proj_parts = [_ensure_valid(plane.project(g)) for g in wgs_list]
+        if layer_buf > 0.0:
+            buf_polys: list[Any] = []
+            for part in proj_parts:
+                if part is None or part.is_empty:
+                    continue
+                b = _ensure_valid(part.buffer(layer_buf))
+                buf_polys.extend(sub for sub in _iter_polygons(b) if float(sub.area) > 0.0)
+            hazard_poly_union = _extract_polygonal(unary_union(buf_polys)) if buf_polys else None
+            hazard_polys = (
+                [sub for sub in _iter_polygons(hazard_poly_union) if float(sub.area) > 0.0]
+                if hazard_poly_union is not None
+                else []
+            )
+            non_poly_parts: list[Any] = []
+        else:
+            # Extract polygonal AND non-polygonal (Point/LineString) parts SEPARATELY so zero-buffer
+            # mixed Polygon + Point/LineString geohazard layers ALWAYS check BOTH!
+            raw_polys = [sub for part in proj_parts for sub in _iter_polygons(part) if float(sub.area) > 0.0]
+            hazard_poly_union = _extract_polygonal(unary_union(raw_polys)) if raw_polys else None
+            hazard_polys = (
+                [sub for sub in _iter_polygons(hazard_poly_union) if float(sub.area) > 0.0]
+                if hazard_poly_union is not None
+                else []
+            )
+            non_poly_parts = [sub for part in proj_parts for sub in _iter_non_polygonal(part)]
 
-        if hazard_zone is None or hazard_zone.is_empty:
-            # Guard zero-buffer point/line geohazard geometries sitting directly inside a proposed site
-            direct_hits: list[dict[str, Any]] = []
-            direct_geoms: list[Any] = []
-            if not hazard_raw.is_empty:
-                for s in parsed_sites:
-                    if not s["proj_geom"].intersects(hazard_raw):
-                        continue
-                    hit_geom = s["proj_geom"].intersection(hazard_raw)
-                    if hit_geom.is_empty:
-                        continue
-                    direct_geoms.append(hit_geom)
-                    direct_hits.append({
-                        "site_id": s["id"],
-                        "site_name": s["name"],
-                        "site_kind": s["kind"],
-                        "hazard_type": check_key,
-                        "overlap_area_m2": 0.0,
-                    })
-                    violations.append({
-                        "code": "HAZARD_ZONE_INTRUSION",
-                        "hazard_type": check_key,
-                        "site_id": s["id"],
-                        "site_name": s["name"],
-                        "overlap_area_m2": 0.0,
-                        "message": f"拟建用地 {s['name']}({s['id']}) 与{zh_label}点/线要素直接重叠，存在重大自然灾害风险。",
-                    })
-                    igj = safe_geojson_output(plane, hit_geom)
-                    if igj is not None:
-                        overlay_features.append({
-                            "type": "Feature",
-                            "geometry": igj,
-                            "properties": {
-                                "layer": "hazard_zone_intrusion",
-                                "hazard_type": check_key,
-                                "site_id": s["id"],
-                                "site_name": s["name"],
-                                "reason_code": "HAZARD_ZONE_INTRUSION",
-                                "overlap_area_m2": 0.0,
-                            },
-                        })
-            if direct_hits:
-                hit_union = unary_union(direct_geoms) if len(direct_geoms) > 1 else direct_geoms[0]
-                checks[check_key] = {
-                    "status": "blocked",
-                    "reason_code": "HAZARD_ZONE_INTRUSION",
-                    "overlap_area_m2": 0.0,
-                    "overlap_geojson": safe_geojson_output(plane, hit_union),
-                    "site_overlaps": direct_hits,
-                    **extra,
-                }
-            else:
-                checks[check_key] = {
-                    "status": "ok",
-                    "reason_code": "OK",
-                    "overlap_area_m2": 0.0,
-                    "overlap_geojson": None,
-                    "site_overlaps": [],
-                    **extra,
-                }
-            continue
-
-        hz_gj = safe_geojson_output(plane, hazard_zone)
-        if hz_gj is not None:
-            overlay_features.append({
-                "type": "Feature",
-                "geometry": hz_gj,
-                "properties": {
-                    "layer": overlay_layer,
-                    "hazard_type": check_key,
-                    **extra,
-                },
-            })
-
-        site_overlaps: list[dict[str, Any]] = []
-        conflict_polys: list[Any] = []
-        for s in parsed_sites:
-            inter = _extract_polygonal(s["proj_geom"].intersection(hazard_zone))
-            if inter is None or inter.area <= HAZARD_OVERLAP_TOLERANCE_M2:
-                continue
-            ov_area = round(float(inter.area), 3)
-            conflict_polys.append(inter)
-            site_overlaps.append({
-                "site_id": s["id"],
-                "site_name": s["name"],
-                "site_kind": s["kind"],
-                "hazard_type": check_key,
-                "overlap_area_m2": ov_area,
-            })
-            violations.append({
-                "code": "HAZARD_ZONE_INTRUSION",
-                "hazard_type": check_key,
-                "site_id": s["id"],
-                "site_name": s["name"],
-                "overlap_area_m2": ov_area,
-                "message": (
-                    f"拟建用地 {s['name']}({s['id']}) 侵占{zh_label} {ov_area:.2f} m²，存在重大自然灾害风险。"
-                ),
-            })
-            igj = safe_geojson_output(plane, inter)
-            if igj is not None:
+        if hazard_poly_union is not None:
+            hz_gj = safe_geojson_output(plane, hazard_poly_union)
+            if hz_gj is not None:
                 overlay_features.append({
                     "type": "Feature",
-                    "geometry": igj,
+                    "geometry": hz_gj,
                     "properties": {
-                        "layer": "hazard_zone_intrusion",
+                        "layer": overlay_layer,
                         "hazard_type": check_key,
-                        "site_id": s["id"],
-                        "site_name": s["name"],
-                        "reason_code": "HAZARD_ZONE_INTRUSION",
-                        "overlap_area_m2": ov_area,
+                        **extra,
+                    },
+                })
+        if non_poly_parts:
+            np_union = _ensure_valid(unary_union(non_poly_parts)) if len(non_poly_parts) > 1 else non_poly_parts[0]
+            np_gj = safe_geojson_output(plane, np_union)
+            if np_gj is not None:
+                overlay_features.append({
+                    "type": "Feature",
+                    "geometry": np_gj,
+                    "properties": {
+                        "layer": overlay_layer,
+                        "hazard_type": check_key,
+                        **extra,
                     },
                 })
 
-        if conflict_polys:
-            conflict_union = unary_union(conflict_polys) if len(conflict_polys) > 1 else conflict_polys[0]
-            total_ov_area = round(float(conflict_union.area), 3)
+        poly_tree = STRtree(hazard_polys) if hazard_polys else None
+        non_poly_tree = STRtree(non_poly_parts) if non_poly_parts else None
+
+        site_overlaps: list[dict[str, Any]] = []
+        conflict_polys: list[Any] = []
+        direct_geoms: list[Any] = []
+
+        for s in parsed_sites:
+            sg = s["proj_geom"]
+            # 1. Polygonal hazard overlap check via STRtree index
+            if poly_tree is not None:
+                cand_idxs = poly_tree.query(sg, predicate="intersects")
+                if len(cand_idxs) > 0:
+                    cands = [hazard_polys[int(i)] for i in cand_idxs]
+                    cand_geom = cands[0] if len(cands) == 1 else _ensure_valid(unary_union(cands))
+                    inter = _extract_polygonal(sg.intersection(cand_geom))
+                    if inter is not None and float(inter.area) > HAZARD_OVERLAP_TOLERANCE_M2:
+                        ov_area = round(float(inter.area), 3)
+                        conflict_polys.append(inter)
+                        site_overlaps.append({
+                            "site_id": s["id"],
+                            "site_name": s["name"],
+                            "site_kind": s["kind"],
+                            "hazard_type": check_key,
+                            "overlap_area_m2": ov_area,
+                        })
+                        violations.append({
+                            "code": "HAZARD_ZONE_INTRUSION",
+                            "hazard_type": check_key,
+                            "site_id": s["id"],
+                            "site_name": s["name"],
+                            "overlap_area_m2": ov_area,
+                            "message": (
+                                f"拟建用地 {s['name']}({s['id']}) 侵占{zh_label} {ov_area:.2f} m²，存在重大自然灾害风险。"
+                            ),
+                        })
+                        igj = safe_geojson_output(plane, inter)
+                        if igj is not None:
+                            overlay_features.append({
+                                "type": "Feature",
+                                "geometry": igj,
+                                "properties": {
+                                    "layer": "hazard_zone_intrusion",
+                                    "hazard_type": check_key,
+                                    "site_id": s["id"],
+                                    "site_name": s["name"],
+                                    "reason_code": "HAZARD_ZONE_INTRUSION",
+                                    "overlap_area_m2": ov_area,
+                                },
+                            })
+
+            # 2. Non-polygonal (Point/LineString) zero-buffer hazard check via STRtree index
+            if non_poly_tree is not None:
+                np_idxs = non_poly_tree.query(sg, predicate="intersects")
+                if len(np_idxs) > 0:
+                    np_cands = [non_poly_parts[int(i)] for i in np_idxs]
+                    np_cand_geom = np_cands[0] if len(np_cands) == 1 else _ensure_valid(unary_union(np_cands))
+                    hit_geom = _ensure_valid(sg.intersection(np_cand_geom))
+                    if hit_geom is not None and not hit_geom.is_empty:
+                        direct_geoms.append(hit_geom)
+                        site_overlaps.append({
+                            "site_id": s["id"],
+                            "site_name": s["name"],
+                            "site_kind": s["kind"],
+                            "hazard_type": check_key,
+                            "overlap_area_m2": 0.0,
+                        })
+                        violations.append({
+                            "code": "HAZARD_ZONE_INTRUSION",
+                            "hazard_type": check_key,
+                            "site_id": s["id"],
+                            "site_name": s["name"],
+                            "overlap_area_m2": 0.0,
+                            "message": (
+                                f"拟建用地 {s['name']}({s['id']}) 与{zh_label}点/线要素直接重叠，存在重大自然灾害风险。"
+                            ),
+                        })
+                        igj = safe_geojson_output(plane, hit_geom)
+                        if igj is not None:
+                            overlay_features.append({
+                                "type": "Feature",
+                                "geometry": igj,
+                                "properties": {
+                                    "layer": "hazard_zone_intrusion",
+                                    "hazard_type": check_key,
+                                    "site_id": s["id"],
+                                    "site_name": s["name"],
+                                    "reason_code": "HAZARD_ZONE_INTRUSION",
+                                    "overlap_area_m2": 0.0,
+                                },
+                            })
+
+        if conflict_polys or direct_geoms:
+            poly_conflict_union = (
+                _extract_polygonal(unary_union(conflict_polys)) if conflict_polys else None
+            )
+            total_ov_area = round(float(poly_conflict_union.area), 3) if poly_conflict_union is not None else 0.0
+            all_conflicts = [*conflict_polys, *direct_geoms]
+            conflict_union = (
+                _ensure_valid(unary_union(all_conflicts)) if len(all_conflicts) > 1 else all_conflicts[0]
+            )
             checks[check_key] = {
                 "status": "blocked",
                 "reason_code": "HAZARD_ZONE_INTRUSION",
@@ -1111,12 +1270,20 @@ def check_rural_hazard_avoidance(
                 **extra,
             }
 
+    all_missing_inputs = _dedup_list([
+        *missing_hazard_layers,
+        *(["proposed_sites.geometry"] if unverified_site_ids else []),
+    ])
+
     if violations:
         status = "blocked"
         reason_code = "HAZARD_ZONE_INTRUSION"
     elif missing_hazard_layers:
         status = "insufficient_data"
         reason_code = "MISSING_HAZARD_LAYERS"
+    elif unverified_site_ids:
+        status = "insufficient_data"
+        reason_code = "MISSING_SITE_GEOMETRY"
     else:
         status = "ok"
         reason_code = "OK"
@@ -1126,9 +1293,10 @@ def check_rural_hazard_avoidance(
         "status": status,
         "reason_code": reason_code,
         "checked_site_count": len(parsed_sites),
+        "unverified_site_ids": unverified_site_ids,
         "geohazard_buffer_m": buf_m,
         "checks": checks,
-        "missing_inputs": missing_hazard_layers,
+        "missing_inputs": all_missing_inputs,
         "violations": violations,
         "overlay_geojson": {"type": "FeatureCollection", "features": overlay_features},
     }
@@ -1154,27 +1322,31 @@ def evaluate_elastic_rural_facilities(
         parking_spaces_per_100_peak_pop, "parking_spaces_per_100_peak_pop"
     )
 
+    elderly_raw: float | None = None
     elderly_pct: float | None = None
     if elderly_65_plus_pct is not None and elderly_65_plus_pct != "":
         if not _num(elderly_65_plus_pct) or not (0.0 <= float(elderly_65_plus_pct) <= 100.0):
             raise ValueError("elderly_65_plus_pct 须在 [0.0, 100.0] 范围内。")
-        elderly_pct = round(float(elderly_65_plus_pct), 2)
+        elderly_raw = float(elderly_65_plus_pct)
+        elderly_pct = round(elderly_raw, 2)
 
     holiday_pop: float | None = None
     if holiday_peak_population is not None and holiday_peak_population != "":
         holiday_pop = _validate_non_negative_float(holiday_peak_population, "holiday_peak_population")
 
+    dist_raw: float | None = None
     dist_km: float | None = None
     if distance_to_township_km is not None and distance_to_township_km != "":
-        dist_km = round(_validate_non_negative_float(distance_to_township_km, "distance_to_township_km"), 3)
+        dist_raw = _validate_non_negative_float(distance_to_township_km, "distance_to_township_km")
+        dist_km = round(dist_raw, 3)
 
     if provided_facilities is not None and not isinstance(provided_facilities, dict):
         raise ValueError("provided_facilities 必须为字典或空。")
 
-    is_high_aging = (elderly_pct >= HIGH_AGING_THRESHOLD_PCT) if elderly_pct is not None else None
-    township_shared_eligible = (dist_km <= TOWNSHIP_SHARED_MAX_KM) if dist_km is not None else None
+    is_high_aging = (elderly_raw >= HIGH_AGING_THRESHOLD_PCT) if elderly_raw is not None else None
+    township_shared_eligible = (dist_raw <= TOWNSHIP_SHARED_MAX_KM) if dist_raw is not None else None
 
-    perm_pop = _opt_float(permanent_population)
+    perm_pop = _parse_optional_population(permanent_population)
     if perm_pop is None or perm_pop <= 0.0:
         return {
             "status": "insufficient_data",
@@ -1192,6 +1364,8 @@ def evaluate_elastic_rural_facilities(
                 "status": "insufficient_data",
                 "reason_code": "MISSING_PERMANENT_POPULATION",
                 "required_village_facilities": [],
+                "has_clinic": None,
+                "has_elderly_canteen_or_daycare": None,
                 "missing_facilities": [],
             },
             "township_service_tier": {
@@ -1226,18 +1400,20 @@ def evaluate_elastic_rural_facilities(
     design_peak_pop = int(math.ceil(design_peak_float))
     peak_ratio = round(design_peak_float / perm_pop, 3)
 
-    req_water = round(design_peak_float * (water_norm / 1000.0), 2)
-    req_sewage = round(req_water * sewage_coeff, 2)
-    req_parking = int(math.ceil(design_peak_float * (parking_norm / 100.0)))
+    req_water_raw = design_peak_float * (water_norm / 1000.0)
+    req_sewage_raw = req_water_raw * sewage_coeff
+    req_water = round(req_water_raw, 2)
+    req_sewage = round(req_sewage_raw, 2)
+    req_parking = max(0, int(math.ceil((design_peak_float * parking_norm) / 100.0 - 1e-9)))
 
     missing_inputs: list[str] = []
     violations: list[dict[str, Any]] = []
 
     if provided_facilities is None:
         missing_inputs.append("provided_facilities")
-        if elderly_pct is None:
+        if elderly_raw is None:
             missing_inputs.append("elderly_65_plus_pct")
-        if dist_km is None:
+        if dist_raw is None:
             missing_inputs.append("distance_to_township_km")
         return {
             "status": "insufficient_data",
@@ -1257,6 +1433,8 @@ def evaluate_elastic_rural_facilities(
                 "required_village_facilities": (
                     ["clinic", "elderly_canteen_or_daycare"] if is_high_aging else []
                 ),
+                "has_clinic": None,
+                "has_elderly_canteen_or_daycare": None,
                 "missing_facilities": [],
             },
             "township_service_tier": {
@@ -1366,12 +1544,13 @@ def evaluate_elastic_rural_facilities(
         }
     elif township_shared_eligible is False:
         if local_missing_tier:
+            dist_disp = f"{dist_raw:.4f}" if (dist_raw - TOWNSHIP_SHARED_MAX_KM) < 0.01 else f"{dist_km:.2f}"
             violations.append({
                 "code": "REMOTE_VILLAGE_SERVICE_DEFICIT",
                 "distance_to_township_km": dist_km,
                 "missing_facilities": local_missing_tier,
                 "message": (
-                    f"村庄距乡镇中心 {dist_km:.2f} km (> {TOWNSHIP_SHARED_MAX_KM:.1f} km)，"
+                    f"村庄距乡镇中心 {dist_disp} km (> {TOWNSHIP_SHARED_MAX_KM:.1f} km)，"
                     f"不可仅依赖乡镇共享，须落实村级服务设施：{', '.join(local_missing_tier)}。"
                 ),
             })
@@ -1436,16 +1615,18 @@ def evaluate_elastic_rural_facilities(
     water_deficit: float | None = None
     if sup_water is None:
         seasonal_missing.append("provided_facilities.water_capacity_m3_day")
-    elif sup_water < req_water - 1e-6:
-        water_deficit = round(req_water - sup_water, 2)
+    elif sup_water < req_water_raw - 1e-6:
+        water_deficit_raw = req_water_raw - sup_water
+        water_deficit = round(water_deficit_raw, 4) if water_deficit_raw < 0.01 else round(water_deficit_raw, 2)
+        w_fmt = ".4f" if water_deficit_raw < 0.01 else ".2f"
         seasonal_violations.append({
             "code": "SEASONAL_WATER_CAPACITY_SHORTFALL",
             "required_m3_day": req_water,
             "supplied_m3_day": round(sup_water, 2),
             "deficit_m3_day": water_deficit,
             "message": (
-                f"节假日峰值人口（{design_peak_pop}人）需水 {req_water:.2f} m³/d，"
-                f"现状/规划供水能力仅 {sup_water:.2f} m³/d（缺口 {water_deficit:.2f} m³/d）。"
+                f"节假日峰值人口（{design_peak_pop}人）需水 {req_water_raw:{w_fmt}} m³/d，"
+                f"现状/规划供水能力仅 {sup_water:{w_fmt}} m³/d（缺口 {_fmt_deficit(water_deficit_raw)} m³/d）。"
             ),
         })
     else:
@@ -1454,34 +1635,37 @@ def evaluate_elastic_rural_facilities(
     sewage_deficit: float | None = None
     if sup_sewage is None:
         seasonal_missing.append("provided_facilities.sewage_capacity_m3_day")
-    elif sup_sewage < req_sewage - 1e-6:
-        sewage_deficit = round(req_sewage - sup_sewage, 2)
+    elif sup_sewage < req_sewage_raw - 1e-6:
+        sewage_deficit_raw = req_sewage_raw - sup_sewage
+        sewage_deficit = round(sewage_deficit_raw, 4) if sewage_deficit_raw < 0.01 else round(sewage_deficit_raw, 2)
+        s_fmt = ".4f" if sewage_deficit_raw < 0.01 else ".2f"
         seasonal_violations.append({
             "code": "SEASONAL_SEWAGE_CAPACITY_SHORTFALL",
             "required_m3_day": req_sewage,
             "supplied_m3_day": round(sup_sewage, 2),
             "deficit_m3_day": sewage_deficit,
             "message": (
-                f"节假日峰值人口（{design_peak_pop}人）污水产生量 {req_sewage:.2f} m³/d，"
-                f"污水处理能力仅 {sup_sewage:.2f} m³/d（缺口 {sewage_deficit:.2f} m³/d）。"
+                f"节假日峰值人口（{design_peak_pop}人）污水产生量 {req_sewage_raw:{s_fmt}} m³/d，"
+                f"污水处理能力仅 {sup_sewage:{s_fmt}} m³/d（缺口 {_fmt_deficit(sewage_deficit_raw)} m³/d）。"
             ),
         })
     else:
         sewage_deficit = 0.0
 
+    sup_parking_usable = int(math.floor(sup_parking + 1e-9)) if sup_parking is not None else None
     parking_deficit: int | None = None
-    if sup_parking is None:
+    if sup_parking is None or sup_parking_usable is None:
         seasonal_missing.append("provided_facilities.parking_spaces")
     elif sup_parking < req_parking - 1e-6:
-        parking_deficit = int(math.ceil(req_parking - sup_parking))
+        parking_deficit = max(1, req_parking - sup_parking_usable)
         seasonal_violations.append({
             "code": "SEASONAL_PARKING_CAPACITY_SHORTFALL",
             "required_spaces": req_parking,
-            "supplied_spaces": int(round(sup_parking)),
+            "supplied_spaces": sup_parking_usable,
             "deficit_spaces": parking_deficit,
             "message": (
                 f"节假日峰值访客/返乡停车需求 {req_parking} 泊位，"
-                f"供给仅 {int(round(sup_parking))} 泊位（缺口 {parking_deficit} 泊位）。"
+                f"供给仅 {sup_parking_usable} 泊位（缺口 {parking_deficit} 泊位）。"
             ),
         })
     else:
@@ -1510,7 +1694,7 @@ def evaluate_elastic_rural_facilities(
         "supplied_sewage_m3_day": round(sup_sewage, 2) if sup_sewage is not None else None,
         "sewage_deficit_m3_day": sewage_deficit,
         "required_parking_spaces": req_parking,
-        "supplied_parking_spaces": int(round(sup_parking)) if sup_parking is not None else None,
+        "supplied_parking_spaces": sup_parking_usable,
         "parking_deficit_spaces": parking_deficit,
         "norms": {
             "water_l_per_capita_day": water_norm,
@@ -1590,6 +1774,7 @@ def solve_rural_consolidation(
 ) -> dict[str, Any]:
     """Orchestrate all 4 L6-B rural consolidation sub-analyzers on a single unified metric plane."""
     vname = str(village_name or "").strip()[:120] or "未命名村庄"
+    norm_crs = _normalize_analysis_crs(analysis_crs)
 
     # Build one unified metric analysis plane across all spatial inputs
     geom_pool: list[Any] = []
@@ -1614,7 +1799,7 @@ def solve_rural_consolidation(
     geom_pool.extend(_extract_layer_geoms(geohazard_zones, allowed_kinds=_ALL_HAZARD_KINDS))
     geom_pool.extend(_extract_layer_geoms(steep_slope_gt25_zones, allowed_kinds=_POLY_KINDS))
 
-    plane = build_analysis_plane(geom_pool, crs="EPSG:4326", analysis_crs=analysis_crs) if geom_pool else None
+    plane = build_analysis_plane(geom_pool, crs="EPSG:4326", analysis_crs=norm_crs) if geom_pool else None
     crs_str = plane.dst.to_string() if plane is not None else None
 
     farmland_res = analyze_farmland_consolidation(
@@ -1624,7 +1809,7 @@ def solve_rural_consolidation(
         occupied_farmland_records=occupied_farmland_records,
         supplemented_farmland_records=supplemented_farmland_records,
         tractor_access_radius_m=tractor_access_radius_m,
-        analysis_crs=analysis_crs,
+        analysis_crs=norm_crs,
         plane=plane,
     )
     reclamation_res = evaluate_homestead_reclamation(
@@ -1632,7 +1817,7 @@ def solve_rural_consolidation(
         reclamation_yield_ratio=reclamation_yield_ratio,
         point_supply_allocations=point_supply_allocations,
         village_self_retained_quota_m2=village_self_retained_quota_m2,
-        analysis_crs=analysis_crs,
+        analysis_crs=norm_crs,
         plane=plane,
     )
     hazard_res = check_rural_hazard_avoidance(
@@ -1641,7 +1826,7 @@ def solve_rural_consolidation(
         geohazard_zones=geohazard_zones,
         geohazard_buffer_m=geohazard_buffer_m,
         steep_slope_gt25_zones=steep_slope_gt25_zones,
-        analysis_crs=analysis_crs,
+        analysis_crs=norm_crs,
         plane=plane,
     )
     facilities_res = evaluate_elastic_rural_facilities(
@@ -1768,11 +1953,23 @@ class RuralConsolidationStore:
         *,
         request_payload: dict[str, Any],
         result: dict[str, Any],
+        plan_id: str | None = None,
         boundary_revision: str | None = None,
         project_version: int | None = None,
         note: str | None = None,
     ) -> dict[str, Any]:
-        plan_id = f"rcp_{uuid4().hex[:12]}"
+        if not isinstance(request_payload, dict):
+            raise StoreError("INVALID_REQUEST_PAYLOAD")
+        if not isinstance(result, dict):
+            raise StoreError("INVALID_RESULT_PAYLOAD")
+        if project_version is not None and (
+            isinstance(project_version, bool) or not isinstance(project_version, int)
+        ):
+            raise StoreError("INVALID_PROJECT_VERSION")
+        if boundary_revision is not None and not isinstance(boundary_revision, str):
+            raise StoreError("INVALID_BOUNDARY_REVISION")
+
+        clean_plan_id = _check_ref(plan_id, "INVALID_PLAN_ID") if plan_id is not None else f"rcp_{uuid4().hex[:12]}"
         now = _now_iso()
         vname = str(result.get("village_name") or request_payload.get("village_name") or "未命名村庄")[:120]
         status = str(result.get("overall_status") or result.get("status") or "insufficient_data")[:32]
@@ -1784,6 +1981,7 @@ class RuralConsolidationStore:
         res_digest = _digest(result)
 
         with _DB_LOCK:
+            self.folder.mkdir(parents=True, exist_ok=True)
             path = _db_path(self.folder)
             with closing(duckdb.connect(str(path), config=_DB_CONFIG)) as db:
                 _init_rural_consolidation_tables(db)
@@ -1799,7 +1997,7 @@ class RuralConsolidationStore:
                         """,
                         [
                             self.project_id,
-                            plan_id,
+                            clean_plan_id,
                             vname,
                             status,
                             reason_code,
@@ -1815,13 +2013,16 @@ class RuralConsolidationStore:
                         ],
                     )
                     db.execute("COMMIT")
+                except duckdb.ConstraintException as exc:
+                    _safe_rollback(db)
+                    raise StoreError("DUPLICATE_PLAN_ID", status_code=409) from exc
                 except Exception:
                     _safe_rollback(db)
                     raise
 
         return {
             "project_id": self.project_id,
-            "plan_id": plan_id,
+            "plan_id": clean_plan_id,
             "village_name": vname,
             "status": status,
             "reason_code": reason_code,

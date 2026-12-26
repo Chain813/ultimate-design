@@ -21,10 +21,12 @@ Covers:
 from __future__ import annotations
 
 from hashlib import sha256
+import math
+import time
 
 import duckdb
 import pytest
-from shapely.geometry import Point, box
+from shapely.geometry import Point, Polygon, box
 
 from desktop.backend.harness_planning import (
     RURAL_CONSOLIDATION_REV,
@@ -38,7 +40,7 @@ from desktop.backend.harness_planning import (
     solve_rural_village_plan,
 )
 from desktop.backend.harness_r0 import spatial
-from desktop.backend.harness_sp1.store import _DB_CONFIG
+from desktop.backend.harness_sp1.store import StoreError, _DB_CONFIG
 
 PID = "l6b_rural_site"
 CD_LON, CD_LAT = 104.082, 30.669
@@ -654,3 +656,431 @@ def test_rural_consolidation_store_roundtrip_and_readonly_zero_byte_immutability
     assert missing_store.list_plans() == []
     assert missing_store.get_plan("rcp_missing002") is None
     assert not missing_dir.exists()
+
+
+# ── 6. Stage 2 Code Quality Review Regressions (Items 1–11) ──
+
+def test_hazard_zero_buffer_mixed_polygon_and_point_or_line_blocks_life_safety():
+    """Review Item 1 (Critical): zero-buffer geohazard mixing a faraway Polygon with a Point/LineString
+    inside a proposed site MUST detect and block BOTH (never skip non-polygonal parts!)."""
+    site_a = {
+        "id": "site_a",
+        "name": "北片宅基地",
+        "kind": "homestead",
+        "geometry": _rect_wgs84(CD_LON, CD_LAT, 0, 0, 20, 20),
+    }
+    site_b = {
+        "id": "site_b",
+        "name": "南片宅基地",
+        "kind": "homestead",
+        "geometry": _rect_wgs84(CD_LON, CD_LAT, 100, 0, 120, 20),
+    }
+    safe_flood = [_rect_wgs84(CD_LON, CD_LAT, -300, -300, -200, -200)]
+    safe_steep = [_rect_wgs84(CD_LON, CD_LAT, -300, 300, -200, 400)]
+
+    far_geo_poly = _rect_wgs84(CD_LON, CD_LAT, 500, 500, 550, 550)
+    pt_in_a = {"type": "Point", "coordinates": _line_wgs84(CD_LON, CD_LAT, [(10, 10)])["coordinates"][0]}
+    line_in_b = _line_wgs84(CD_LON, CD_LAT, [(105, -5), (105, 25)])
+
+    # Faraway Polygon + Point inside site_a + LineString crossing site_b, with geohazard_buffer_m=0.0
+    res = check_rural_hazard_avoidance(
+        proposed_sites=[site_a, site_b],
+        flood_inundation_zones=safe_flood,
+        geohazard_zones=[far_geo_poly, pt_in_a, line_in_b],
+        geohazard_buffer_m=0.0,
+        steep_slope_gt25_zones=safe_steep,
+    )
+    assert res["status"] == "blocked"
+    assert res["reason_code"] == "HAZARD_ZONE_INTRUSION"
+    geo_chk = res["checks"]["geohazard"]
+    assert geo_chk["status"] == "blocked"
+    hit_ids = {ov["site_id"] for ov in geo_chk["site_overlaps"]}
+    assert hit_ids == {"site_a", "site_b"}
+    assert geo_chk["overlap_geojson"] is not None
+    intrusion_feats = [
+        f for f in res["overlay_geojson"]["features"]
+        if f["properties"].get("layer") == "hazard_zone_intrusion"
+    ]
+    assert {f["properties"]["site_id"] for f in intrusion_feats} == {"site_a", "site_b"}
+
+    # Mixed hit: Polygon overlaps site_a (200 m2) AND LineString crosses site_b simultaneously
+    overlap_geo_poly = _rect_wgs84(CD_LON, CD_LAT, 10, 0, 40, 20)
+    both = check_rural_hazard_avoidance(
+        proposed_sites=[site_a, site_b],
+        flood_inundation_zones=safe_flood,
+        geohazard_zones=[overlap_geo_poly, line_in_b],
+        geohazard_buffer_m=0.0,
+        steep_slope_gt25_zones=safe_steep,
+    )
+    assert both["status"] == "blocked"
+    both_geo = both["checks"]["geohazard"]
+    assert both_geo["overlap_area_m2"] == pytest.approx(200.0, rel=0.05)
+    assert {ov["site_id"] for ov in both_geo["site_overlaps"]} == {"site_a", "site_b"}
+    assert both_geo["overlap_geojson"] is not None
+
+
+def test_homestead_reclamation_blocks_when_self_retained_quota_exceeds_reclaimed():
+    """Review Item 2: village_self_retained_quota_m2 > reclaimed_farmland_m2 MUST block
+    with SELF_RETAINED_QUOTA_EXCEEDS_RECLAIMED and report true shortfall in remaining & overflow."""
+    # Idle 1000 m2 * 0.80 = 800 m2 reclaimed; retained = 1000 m2 -> shortfall 200 m2 even with 0 point supply
+    res_only_ret = evaluate_homestead_reclamation(
+        idle_homesteads=[{"id": "ih_1", "area_m2": 1000.0}],
+        reclamation_yield_ratio=0.80,
+        village_self_retained_quota_m2=1000.0,
+        point_supply_allocations=[],
+    )
+    assert res_only_ret["status"] == "blocked"
+    assert res_only_ret["reason_code"] == "SELF_RETAINED_QUOTA_EXCEEDS_RECLAIMED"
+    assert res_only_ret["reclaimed_farmland_m2"] == pytest.approx(800.0, abs=0.1)
+    assert res_only_ret["transferable_quota_m2"] == pytest.approx(0.0, abs=0.1)
+    assert res_only_ret["remaining_quota_m2"] == pytest.approx(-200.0, abs=0.1)
+    assert res_only_ret["overflow_m2"] == pytest.approx(200.0, abs=0.1)
+    assert any(v["code"] == "SELF_RETAINED_QUOTA_EXCEEDS_RECLAIMED" for v in res_only_ret["violations"])
+
+    # Retained 1000 m2 + point supply 300 m2 against 800 m2 reclaimed -> total shortfall 500 m2
+    res_both = evaluate_homestead_reclamation(
+        idle_homesteads=[{"id": "ih_1", "area_m2": 1000.0}],
+        reclamation_yield_ratio=0.80,
+        village_self_retained_quota_m2=1000.0,
+        point_supply_allocations=[{"id": "ps_1", "name": "乡创驿站", "area_m2": 300.0}],
+    )
+    assert res_both["status"] == "blocked"
+    assert res_both["reason_code"] == "SELF_RETAINED_QUOTA_EXCEEDS_RECLAIMED"
+    assert res_both["remaining_quota_m2"] == pytest.approx(-500.0, abs=0.1)
+    assert res_both["overflow_m2"] == pytest.approx(500.0, abs=0.1)
+    codes = {v["code"] for v in res_both["violations"]}
+    assert codes == {"SELF_RETAINED_QUOTA_EXCEEDS_RECLAIMED", "POINT_SUPPLY_QUOTA_OVERFLOW"}
+
+
+def test_farmland_records_geojson_feature_properties_and_small_deficit_formatting():
+    """Review Items 3 & 11: _evaluate_farmland_records reads GeoJSON Feature.properties fallback
+    (area_m2, quality_grade_coeff) and computes geometry area when area_m2 omitted; <0.01 m2 deficit uses .4f."""
+    occ_feature = {
+        "type": "Feature",
+        "geometry": _rect_wgs84(CD_LON, CD_LAT, 0, 0, 20, 50),  # ~1000 m2
+        "properties": {"quality_grade_coeff": 1.2},
+    }
+    supp_feature = {
+        "type": "Feature",
+        "geometry": _rect_wgs84(CD_LON, CD_LAT, 100, 0, 150, 30),
+        "properties": {"area_m2": 1500.0, "quality_grade_coeff": 0.9},
+    }
+    res = analyze_farmland_consolidation(
+        existing_farmland_patches=[
+            {
+                "type": "Feature",
+                "geometry": _rect_wgs84(CD_LON, CD_LAT, 0, 0, 50, 50),
+                "properties": {"id": "ef_feat", "quality_grade_coeff": 1.0},
+            }
+        ],
+        consolidated_farmland_patches=[
+            {
+                "type": "Feature",
+                "geometry": _rect_wgs84(CD_LON, CD_LAT, 0, 0, 50, 50),
+                "properties": {"id": "cf_feat", "quality_grade_coeff": 1.0},
+            }
+        ],
+        agri_roads_or_canals=[_line_wgs84(CD_LON, CD_LAT, [(-5, 0), (-5, 50)])],
+        occupied_farmland_records=[occ_feature],
+        supplemented_farmland_records=[supp_feature],
+    )
+    assert res["status"] == "ok"
+    assert res["quality_balance"]["status"] == "ok"
+    assert res["quality_balance"]["raw_occupied_m2"] == pytest.approx(1000.0, rel=0.02)
+    assert res["quality_balance"]["weighted_occupied_m2"] == pytest.approx(1200.0, rel=0.02)
+    assert res["quality_balance"]["weighted_supplemented_m2"] == pytest.approx(1350.0, abs=0.1)
+
+    # Review Item 11: small quality deficit (< 0.01 m2) message formats with 4 decimals (never "缺口 0.00 m²")
+    tiny = analyze_farmland_consolidation(
+        existing_farmland_patches=[{"id": "ef_1", "geometry": _rect_wgs84(CD_LON, CD_LAT, 0, 0, 50, 50)}],
+        consolidated_farmland_patches=[{"id": "cf_1", "geometry": _rect_wgs84(CD_LON, CD_LAT, 0, 0, 50, 50)}],
+        agri_roads_or_canals=[_line_wgs84(CD_LON, CD_LAT, [(-5, 0), (-5, 50)])],
+        occupied_farmland_records=[{"area_m2": 100.0, "quality_grade_coeff": 1.00004}],
+        supplemented_farmland_records=[{"area_m2": 100.0, "quality_grade_coeff": 1.00001}],
+    )
+    assert tiny["status"] == "blocked"
+    msg = tiny["violations"][0]["message"]
+    assert "0.0030" in msg
+    assert "缺口 0.00 m²" not in msg
+
+
+def test_analysis_crs_normalization_auto_blank_and_non_string_rejected():
+    """Review Item 4: analysis_crs='auto' / '' / '  ' normalize to None across all 4 spatial functions;
+    non-string analysis_crs raises ValueError."""
+    kw = _compliant_consolidation_kwargs()
+    for crs_val in ("auto", "AUTO", "", "   "):
+        r_all = solve_rural_consolidation(**kw, analysis_crs=crs_val)
+        assert r_all["overall_status"] == "ok"
+        assert r_all["analysis_crs"]
+
+        r_farm = analyze_farmland_consolidation(
+            existing_farmland_patches=kw["existing_farmland_patches"],
+            consolidated_farmland_patches=kw["consolidated_farmland_patches"],
+            agri_roads_or_canals=kw["agri_roads_or_canals"],
+            occupied_farmland_records=kw["occupied_farmland_records"],
+            supplemented_farmland_records=kw["supplemented_farmland_records"],
+            analysis_crs=crs_val,
+        )
+        assert r_farm["status"] == "ok"
+
+        r_rec = evaluate_homestead_reclamation(
+            idle_homesteads=[{"id": "ih", "geometry": _rect_wgs84(CD_LON, CD_LAT, 0, 0, 50, 50)}],
+            reclamation_yield_ratio=0.80,
+            analysis_crs=crs_val,
+        )
+        assert r_rec["status"] == "ok"
+
+        r_haz = check_rural_hazard_avoidance(
+            proposed_sites=kw["proposed_sites"],
+            flood_inundation_zones=kw["flood_inundation_zones"],
+            geohazard_zones=kw["geohazard_zones"],
+            steep_slope_gt25_zones=kw["steep_slope_gt25_zones"],
+            analysis_crs=crs_val,
+        )
+        assert r_haz["status"] == "ok"
+
+    for bad_crs in (4326, True, ["EPSG:4525"]):
+        with pytest.raises(ValueError):
+            solve_rural_consolidation(**kw, analysis_crs=bad_crs)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            analyze_farmland_consolidation(analysis_crs=bad_crs)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            evaluate_homestead_reclamation(analysis_crs=bad_crs)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            check_rural_hazard_avoidance(analysis_crs=bad_crs)  # type: ignore[arg-type]
+
+
+def test_elastic_facilities_exact_thresholds_ceil_epsilon_validation_and_schema_polish():
+    """Review Items 5, 8 & 11: unrounded threshold comparisons, exact parking ceil (300*7/100==21),
+    strict permanent_population validation (bool/NaN/inf/bad str), fractional parking floor, and aging_care schema."""
+    # 1. Exact threshold checks: 19.996% < 20.0% (NOT high aging!), 3.0004 km > 3.0 km (NOT township shared!)
+    edge = evaluate_elastic_rural_facilities(
+        permanent_population=300,
+        elderly_65_plus_pct=19.996,
+        holiday_peak_population=300,
+        distance_to_township_km=3.0004,
+        parking_spaces_per_100_peak_pop=7.0,
+        provided_facilities={
+            "clinic": False,
+            "elderly_canteen": False,
+            "primary_school": False,
+            "cultural_hall": False,
+            "water_capacity_m3_day": 40.0,
+            "sewage_capacity_m3_day": 35.0,
+            "parking_spaces": 21,
+        },
+    )
+    assert edge["is_high_aging_village"] is False
+    assert edge["aging_care"]["status"] == "ok"
+    assert edge["township_shared_eligible"] is False
+    assert edge["township_service_tier"]["status"] == "blocked"
+    assert edge["reason_code"] == "REMOTE_VILLAGE_SERVICE_DEFICIT"
+    # IEEE-754 ceil phantom +1 check: 300 * 7.0 / 100.0 MUST equal 21 (not 22)
+    assert edge["seasonal_infrastructure"]["required_parking_spaces"] == 21
+    assert edge["seasonal_infrastructure"]["parking_deficit_spaces"] == 0
+    assert edge["seasonal_infrastructure"]["status"] == "ok"
+
+    # 2. Unrounded req_water_raw & req_sewage_raw comparison:
+    # 333 * 120 / 1000 = 39.96 (exact); 333 * 100.1 / 1000 = 33.3333 -> sewage = 33.3333 * 0.8 = 26.66664
+    # Supplied sewage = 26.664 (< 26.66664 - 1e-6) MUST block even though round(33.33, 2) * 0.8 = 26.664!
+    unrounded_sewage = evaluate_elastic_rural_facilities(
+        permanent_population=333,
+        elderly_65_plus_pct=10.0,
+        holiday_peak_population=333,
+        distance_to_township_km=1.0,
+        water_l_per_capita_day=100.1,
+        sewage_discharge_coeff=0.80,
+        provided_facilities={
+            "clinic": True,
+            "water_capacity_m3_day": 33.34,
+            "sewage_capacity_m3_day": 26.664,
+            "parking_spaces": 20,
+        },
+    )
+    assert unrounded_sewage["seasonal_infrastructure"]["status"] == "blocked"
+    assert unrounded_sewage["seasonal_infrastructure"]["sewage_deficit_m3_day"] > 0.0
+
+    # 3. Fractional parking supply (20.6 against required 21) must NOT say "供给仅 21 泊位（缺口 1 泊位）"
+    frac_park = evaluate_elastic_rural_facilities(
+        permanent_population=300,
+        elderly_65_plus_pct=10.0,
+        holiday_peak_population=300,
+        distance_to_township_km=1.0,
+        parking_spaces_per_100_peak_pop=7.0,
+        provided_facilities={
+            "water_capacity_m3_day": 40.0,
+            "sewage_capacity_m3_day": 35.0,
+            "parking_spaces": 20.6,
+        },
+    )
+    assert frac_park["seasonal_infrastructure"]["status"] == "blocked"
+    assert frac_park["seasonal_infrastructure"]["supplied_parking_spaces"] == 20
+    assert frac_park["seasonal_infrastructure"]["parking_deficit_spaces"] == 1
+    p_msg = frac_park["violations"][0]["message"]
+    assert "供给仅 20 泊位" in p_msg
+
+    # 4. Review Item 8: permanent_population rejects bool, non-numeric str, NaN, inf with ValueError
+    for bad_pop in (True, False, "not_a_number", float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            evaluate_elastic_rural_facilities(permanent_population=bad_pop)  # type: ignore[arg-type]
+
+    # Empty string still yields insufficient_data
+    empty_str_pop = evaluate_elastic_rural_facilities(permanent_population="")  # type: ignore[arg-type]
+    assert empty_str_pop["status"] == "insufficient_data"
+    assert "has_clinic" in empty_str_pop["aging_care"]
+    assert empty_str_pop["aging_care"]["has_clinic"] is None
+    assert empty_str_pop["aging_care"]["has_elderly_canteen_or_daycare"] is None
+
+    # 5. Review Item 11: early-return aging_care when provided_facilities is None includes has_* keys
+    no_fac = evaluate_elastic_rural_facilities(
+        permanent_population=500,
+        elderly_65_plus_pct=25.0,
+        distance_to_township_km=2.0,
+        provided_facilities=None,
+    )
+    assert no_fac["status"] == "insufficient_data"
+    assert no_fac["aging_care"]["has_clinic"] is None
+    assert no_fac["aging_care"]["has_elderly_canteen_or_daycare"] is None
+
+
+def test_hazard_proposed_sites_missing_geometry_honesty_and_list_validation():
+    """Review Items 6 & 9: proposed_sites missing geometry NEVER silently passes as 'ok';
+    non-list inputs raise ValueError consistently."""
+    safe_flood = [_rect_wgs84(CD_LON, CD_LAT, -300, -300, -200, -200)]
+    safe_geo = [_rect_wgs84(CD_LON, CD_LAT, 400, 400, 450, 450)]
+    safe_steep = [_rect_wgs84(CD_LON, CD_LAT, -300, 300, -200, 400)]
+
+    # Mix of 1 valid clear site + 1 site with geometry=None -> MUST degrade to insufficient_data!
+    mixed = check_rural_hazard_avoidance(
+        proposed_sites=[
+            {"id": "site_ok", "geometry": _rect_wgs84(CD_LON, CD_LAT, 0, 0, 20, 20)},
+            {"id": "site_no_geom", "geometry": None},
+        ],
+        flood_inundation_zones=safe_flood,
+        geohazard_zones=safe_geo,
+        steep_slope_gt25_zones=safe_steep,
+    )
+    assert mixed["status"] == "insufficient_data"
+    assert mixed["reason_code"] == "MISSING_SITE_GEOMETRY"
+    assert "proposed_sites.geometry" in mixed["missing_inputs"]
+    assert mixed["unverified_site_ids"] == ["site_no_geom"]
+    assert mixed["checked_site_count"] == 1
+
+    # All sites missing geometry -> insufficient_data with unverified_site_ids populated
+    all_null = check_rural_hazard_avoidance(
+        proposed_sites=[{"id": "site_only_null"}],
+        flood_inundation_zones=safe_flood,
+        geohazard_zones=safe_geo,
+        steep_slope_gt25_zones=safe_steep,
+    )
+    assert all_null["status"] == "insufficient_data"
+    assert "proposed_sites.geometry" in all_null["missing_inputs"]
+    assert all_null["unverified_site_ids"] == ["site_only_null"]
+
+    # Review Item 9: non-list inputs raise ValueError (never TypeError)
+    with pytest.raises(ValueError):
+        analyze_farmland_consolidation(existing_farmland_patches="not_a_list")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        analyze_farmland_consolidation(consolidated_farmland_patches=123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        check_rural_hazard_avoidance(proposed_sites={"id": "single_dict"})  # type: ignore[arg-type]
+
+
+def test_hazard_strtree_250_site_benchmark_and_make_valid_resilience():
+    """Review Item 7: 250-site hazard benchmark runs quickly via STRtree, and _ensure_valid repairs bowtie polygons."""
+    from desktop.backend.harness_planning.rural_consolidation import _ensure_valid
+
+    # Self-intersecting bowtie polygon repaired cleanly by _ensure_valid
+    bowtie = Polygon([(0, 0), (10, 10), (10, 0), (0, 10), (0, 0)])
+    assert not bowtie.is_valid
+    fixed = _ensure_valid(bowtie)
+    assert fixed.is_valid
+    assert fixed.area > 0.0
+
+    # 250 sites on a 25x10 grid (25m spacing, each 12m x 12m)
+    sites = [
+        {
+            "id": f"s_{r}_{c}",
+            "kind": "homestead",
+            "geometry": _rect_wgs84(CD_LON, CD_LAT, c * 25.0, r * 25.0, c * 25.0 + 12.0, r * 25.0 + 12.0),
+        }
+        for r in range(10)
+        for c in range(25)
+    ]
+    # 60 hazard polygons scattered around the perimeter + 2 hitting sites s_0_0 and s_5_12
+    flood_zones = [
+        _rect_wgs84(CD_LON, CD_LAT, -500 + i * 25, -400, -485 + i * 25, -385)
+        for i in range(30)
+    ] + [_rect_wgs84(CD_LON, CD_LAT, 0, 0, 8, 12)]  # hits s_0_0 (~96 m2)
+    geo_zones = [
+        _rect_wgs84(CD_LON, CD_LAT, -500 + i * 25, 600, -485 + i * 25, 615)
+        for i in range(20)
+    ] + [_rect_wgs84(CD_LON, CD_LAT, 12 * 25.0 + 15.0, 5 * 25.0, 12 * 25.0 + 20.0, 5 * 25.0 + 12.0)]  # within 30m of s_5_12
+    steep_zones = [
+        _rect_wgs84(CD_LON, CD_LAT, 900 + i * 25, 0, 915 + i * 25, 15)
+        for i in range(10)
+    ]
+
+    t0 = time.perf_counter()
+    res = check_rural_hazard_avoidance(
+        proposed_sites=sites,
+        flood_inundation_zones=flood_zones,
+        geohazard_zones=geo_zones,
+        geohazard_buffer_m=10.0,
+        steep_slope_gt25_zones=steep_zones,
+    )
+    elapsed_s = time.perf_counter() - t0
+
+    assert res["status"] == "blocked"
+    assert res["checked_site_count"] == 250
+    assert any(ov["site_id"] == "s_0_0" for ov in res["checks"]["flood_inundation"]["site_overlaps"])
+    assert any(ov["site_id"] == "s_5_12" for ov in res["checks"]["geohazard"]["site_overlaps"])
+    assert res["checks"]["steep_slope_gt25"]["status"] == "ok"
+    assert elapsed_s < 5.0, f"250-site hazard check took too long: {elapsed_s:.2f}s"
+    assert math.isfinite(elapsed_s)
+
+
+def test_rural_consolidation_store_save_validation_mkdir_and_duplicate_plan_id(tmp_path):
+    """Review Item 10: save_plan validates dict payloads & non-bool project_version, creates missing folder
+    only on write (never on read), accepts optional plan_id, and wraps duplicate PK into StoreError(409)."""
+    nested_dir = tmp_path / "deep" / "new_rural_project"
+    store = RuralConsolidationStore(nested_dir, PID)
+
+    # Read on non-existent nested dir MUST NOT create directories
+    assert store.list_plans() == []
+    assert store.get_plan("rcp_fixed_001") is None
+    assert not nested_dir.exists()
+
+    # Non-dict payloads and bool project_version rejected with StoreError
+    with pytest.raises(StoreError):
+        store.save_plan(request_payload="bad", result={"status": "ok"})  # type: ignore[arg-type]
+    with pytest.raises(StoreError):
+        store.save_plan(request_payload={"village_name": "x"}, result=["bad"])  # type: ignore[arg-type]
+    with pytest.raises(StoreError):
+        store.save_plan(
+            request_payload={"village_name": "x"},
+            result={"status": "ok"},
+            project_version=True,  # type: ignore[arg-type]
+        )
+    assert not nested_dir.exists()
+
+    # Valid save_plan creates missing folder and persists custom plan_id
+    solved = solve_rural_consolidation(**_compliant_consolidation_kwargs())
+    saved = store.save_plan(
+        request_payload={"village_name": "测试村"},
+        result=solved,
+        plan_id="rcp_custom_001",
+        project_version=1,
+    )
+    assert nested_dir.is_dir()
+    assert saved["plan_id"] == "rcp_custom_001"
+
+    # Duplicate plan_id raises StoreError("DUPLICATE_PLAN_ID", status_code=409)
+    with pytest.raises(StoreError) as exc_info:
+        store.save_plan(
+            request_payload={"village_name": "测试村"},
+            result=solved,
+            plan_id="rcp_custom_001",
+        )
+    assert exc_info.value.code == "DUPLICATE_PLAN_ID"
+    assert exc_info.value.status_code == 409
