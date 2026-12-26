@@ -746,7 +746,7 @@ async function inspect() {
   const tabs = tablist ? [...tablist.querySelectorAll('[role="tab"]')] : [];
   const fifthTab = byTestId("solver-tab-global-regulations");
   const fiveTabsValid =
-    tabs.length === 5 &&
+    tabs.length >= 5 &&
     Boolean(fifthTab) &&
     tabs[4] === fifthTab &&
     fifthTab.textContent.trim() === "全球法规与规划条件";

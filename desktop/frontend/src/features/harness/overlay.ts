@@ -40,6 +40,12 @@ const L6A_CRIMSON_LAYERS = new Set<string>([
   "abstand_violation",
   "slope_setback_violation",
 ]);
+const L6B_CRIMSON_LAYERS = new Set<string>([
+  "hazard_zone_intrusion",
+  "flood_intrusion",
+  "geohazard_intrusion",
+  "steep_slope_intrusion",
+]);
 
 export function color(feature: Feature, selected: string, fill=false):Color {
   const p=feature.properties ?? {};
@@ -87,9 +93,36 @@ export function color(feature: Feature, selected: string, fill=false):Color {
   }
   if (
     L6A_CRIMSON_LAYERS.has(String(p.layer ?? "")) ||
-    L6A_CRIMSON_LAYERS.has(String(p.kind ?? ""))
+    L6A_CRIMSON_LAYERS.has(String(p.kind ?? "")) ||
+    L6B_CRIMSON_LAYERS.has(String(p.layer ?? "")) ||
+    L6B_CRIMSON_LAYERS.has(String(p.kind ?? ""))
   ) {
     return [215, 0, 21, fill ? 95 : 245];
+  }
+  // L6-B District Capacity Transfer & Semantic Road/Parcel Subdivision layers
+  if (p.layer === "far_transfer_sending" || p.kind === "far_transfer_sending") {
+    return [245, 158, 11, fill ? 78 : 235];
+  }
+  if (p.layer === "far_transfer_receiving" || p.kind === "far_transfer_receiving") {
+    return [37, 99, 235, fill ? 78 : 235];
+  }
+  if (p.layer === "far_transfer_arc" || p.kind === "far_transfer_arc") {
+    return [6, 182, 212, 240];
+  }
+  if (p.layer === "network_connector" || p.kind === "network_connector") {
+    return [16, 185, 129, fill ? 80 : 240];
+  }
+  if (p.layer === "road_widening_strip" || p.kind === "road_widening_strip") {
+    return [234, 88, 12, fill ? 88 : 235];
+  }
+  if (p.layer === "sight_chamfer" || p.kind === "sight_chamfer") {
+    return [147, 51, 234, fill ? 88 : 235];
+  }
+  if (p.layer === "parcel_split_child" || p.kind === "parcel_split_child") {
+    return [79, 70, 229, fill ? 68 : 230];
+  }
+  if (p.layer === "parcel_merged" || p.kind === "parcel_merged") {
+    return [5, 150, 105, fill ? 68 : 230];
   }
   if (p.status === "blocked" || p.op === "discuss_removal") return [191,44,88,alpha];
   if (p.status === "insufficient_data" || p.op === "needs_verification") return [202,112,0,alpha];

@@ -15,6 +15,13 @@ import type {
   ThreeLinesResponse,
   VillageCategory,
 } from "./planningClient.ts";
+import type {
+  CapacityTransferResponse,
+  NetworkSubdivisionResponse,
+  OwnershipClass,
+  RelocationRiskTier,
+  RuralConsolidationResponse,
+} from "./districtClient.ts";
 import type { S4ParcelItem } from "./s4Client.ts";
 import { parseOptionalNumber } from "./sp2Logic.ts";
 import type { HarnessWorkspaceState, WorkstationSection } from "./workspaceState.ts";
@@ -25,7 +32,8 @@ export type PlanningSolverTab =
   | "three_lines"
   | "district_fabric"
   | "rural_village"
-  | "global_regulations";
+  | "global_regulations"
+  | "district_renewal";
 
 export const PROVIDER_MODE_LABELS: Record<ProviderMode, string> = {
   auto: "自动路由（依课程/设置）",
@@ -86,7 +94,89 @@ export const PLANNING_SOLVER_TABS: Array<[PlanningSolverTab, string]> = [
   ["district_fabric", "多地块肌理"],
   ["rural_village", "乡村与村庄"],
   ["global_regulations", "全球法规与规划条件"],
+  ["district_renewal", "片区统筹与更新算账"],
 ];
+
+export const OWNERSHIP_CLASS_LABELS: Record<OwnershipClass, string> = {
+  state_owned_allocated: "国有划拨用地",
+  state_owned_granted: "国有出让用地",
+  collective_construction: "集体经营性建设用地",
+  private_residential_strata: "私人区分所有住宅",
+  public_institution: "行政/公益事业单位用地",
+  mixed_unknown: "混合/权属待核实",
+};
+
+export const RELOCATION_RISK_META: Record<
+  RelocationRiskTier,
+  { tone: PlanningSolverStatus; label: string; badge: string }
+> = {
+  low: { tone: "ok", label: "低拆迁阻力", badge: "LOW_RISK" },
+  medium: { tone: "insufficient_data", label: "中等协商难度", badge: "MEDIUM_RISK" },
+  high: { tone: "insufficient_data", label: "高破碎度预警", badge: "HIGH_RISK" },
+  critical_holdout_risk: { tone: "blocked", label: "高钉子户/阻断风险", badge: "CRITICAL_HOLDOUT_RISK" },
+};
+
+function addThousandsSeparators(numStr: string): string {
+  const [intPart, decPart] = numStr.split(".");
+  const grouped = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return decPart !== undefined ? `${grouped}.${decPart}` : grouped;
+}
+
+export function formatCnyCompact(
+  val: number | null | undefined,
+  missingLabel = "—",
+): string {
+  if (typeof val !== "number" || !Number.isFinite(val)) return missingLabel;
+  if (val === 0) return "¥0";
+  const sign = val < 0 ? "-" : "";
+  const abs = Math.abs(val);
+  if (abs >= 1e8) {
+    return `${sign}¥${(abs / 1e8).toFixed(2)} 亿`;
+  }
+  if (abs >= 1e4) {
+    return `${sign}¥${addThousandsSeparators((abs / 1e4).toFixed(1))} 万`;
+  }
+  return `${sign}¥${addThousandsSeparators(String(Math.round(abs)))}`;
+}
+
+export function formatBreakEvenFarStatus(
+  breakEvenFar: number | null | undefined,
+  lockedMaxFar: number | null | undefined,
+  feasibleUnderLockedFar: boolean | null | undefined,
+): { tone: PlanningSolverStatus; label: string; detail: string } {
+  if (typeof breakEvenFar !== "number" || !Number.isFinite(breakEvenFar)) {
+    return {
+      tone: "insufficient_data",
+      label: "盈亏平衡 FAR 数据不足",
+      detail: "缺少有效经济参数或现金流解，无法测算盈亏平衡容积率。",
+    };
+  }
+  const hasLocked = typeof lockedMaxFar === "number" && Number.isFinite(lockedMaxFar);
+  const exceedsLocked = hasLocked && breakEvenFar > lockedMaxFar;
+  if (feasibleUnderLockedFar === false || exceedsLocked) {
+    return {
+      tone: "blocked",
+      label: "盈亏平衡 FAR 超出锁定上限",
+      detail: hasLocked
+        ? `盈亏平衡容积率 ${breakEvenFar.toFixed(2)} ＞ 法定锁定上限 ${lockedMaxFar.toFixed(2)}（缺口 +${Math.max(0, breakEvenFar - lockedMaxFar).toFixed(2)}），需财政补贴、降本或跨地块容量转移。`
+        : `盈亏平衡容积率 ${breakEvenFar.toFixed(2)} 超出法定锁定上限，当前更新方案财务不可行。`,
+    };
+  }
+  if (feasibleUnderLockedFar === true || (hasLocked && breakEvenFar <= lockedMaxFar)) {
+    return {
+      tone: "ok",
+      label: "锁定容积率内可平衡",
+      detail: hasLocked
+        ? `盈亏平衡容积率 ${breakEvenFar.toFixed(2)} ≤ 法定锁定上限 ${lockedMaxFar.toFixed(2)}（余量 ${(lockedMaxFar - breakEvenFar).toFixed(2)}）。`
+        : `盈亏平衡容积率 ${breakEvenFar.toFixed(2)} 位于法定可控范围内。`,
+    };
+  }
+  return {
+    tone: "insufficient_data",
+    label: "未绑定法定上限",
+    detail: `盈亏平衡容积率 ${breakEvenFar.toFixed(2)}（尚未设定或锁定法定最大容积率上限）。`,
+  };
+}
 
 export const GLOBAL_SOLAR_DAY_OPTIONS: Array<[StandardSolarDay, string]> = [
   ["dahan", "大寒日 (北半球 1月20日)"],
@@ -380,12 +470,22 @@ export function normalizePlanningSubTab(raw: string | undefined): PlanningSolver
     raw === "three_lines" ||
     raw === "district_fabric" ||
     raw === "rural_village" ||
-    raw === "global_regulations"
+    raw === "global_regulations" ||
+    raw === "district_renewal"
   ) {
     return raw;
   }
   if (raw === "regulations" || raw === "conditions") {
     return "global_regulations";
+  }
+  if (
+    raw === "capacity_transfer" ||
+    raw === "proforma" ||
+    raw === "renewal_proforma" ||
+    raw === "ownership" ||
+    raw === "network_subdivision"
+  ) {
+    return "district_renewal";
   }
   return null;
 }
@@ -481,6 +581,23 @@ export function extractGlobalRegulationsOverlay(
 ): GeoJsonFeatureCollection | null {
   if (!res) return null;
   return normalizePlanningOverlay(res.overlay_geojson, "global_reg");
+}
+
+export function extractDistrictRenewalOverlay(
+  capRes: CapacityTransferResponse | null,
+  netRes: NetworkSubdivisionResponse | null,
+): GeoJsonFeatureCollection | null {
+  return mergeOverlayCollections([
+    normalizePlanningOverlay(capRes?.overlay_geojson, "far_transfer"),
+    normalizePlanningOverlay(netRes?.overlay_geojson, "net_subdiv"),
+  ]);
+}
+
+export function extractRuralConsolidationOverlay(
+  ruralConsRes: RuralConsolidationResponse | null,
+): GeoJsonFeatureCollection | null {
+  if (!ruralConsRes) return null;
+  return normalizePlanningOverlay(ruralConsRes.overlay_geojson, "rural_consolidation");
 }
 
 export function extractBuildingsFromWorkspace(workspace: HarnessWorkspaceState): SunlightBuildingInput[] {

@@ -1,11 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { Map as MapLibre } from "maplibre-gl";
-import { Crosshair, FileSearch, Globe, Lock, Plus, RefreshCw, ShieldCheck, Trash2, Unlock } from "lucide-react";
+import { Crosshair, FileSearch, Globe, Lock, Mountain, Plus, RefreshCw, ShieldCheck, Trash2, Unlock } from "lucide-react";
 import type { Project } from "./contract";
+import { DistrictRenewalTab } from "./DistrictRenewalTab";
 import { locateOverlay, type HarnessOverlay } from "./overlay";
 import { button, card, hint, input, insetCard, primary, row, section, statTile } from "./HarnessControls";
 import { listS4Parcels, type S4ParcelItem } from "./s4Client";
 import { parseOptionalNumber } from "./sp2Logic";
+import {
+  solveRuralConsolidation,
+  type CapacityTransferResponse,
+  type NetworkSubdivisionResponse,
+  type RenewalProformaResponse,
+  type RuralConsolidationResponse,
+} from "./districtClient";
 import {
   evaluateGlobalRegulations,
   extractPlanningConditionsDraft,
@@ -48,8 +56,10 @@ import {
   EMPTY_CONDITIONS_FORM,
   extractBuildingsFromWorkspace,
   extractDistrictFabricOverlay,
+  extractDistrictRenewalOverlay,
   extractGlobalRegulationsOverlay,
   extractParcelsForPlanning,
+  extractRuralConsolidationOverlay,
   extractRuralVillageOverlay,
   extractSunlightFireOverlay,
   extractThreeLinesOverlay,
@@ -60,6 +70,7 @@ import {
   formatOffsiteSunlightDelta,
   formatOperatorMetricValue,
   GLOBAL_SOLAR_DAY_OPTIONS,
+  mergeOverlayCollections,
   normalizePlanningSubTab,
   parseOptionalGeoJson,
   PLANNING_SOLVER_TABS,
@@ -194,6 +205,24 @@ export function PlanningSolversPane({
   const [ruralResult, setRuralResult] = useState<RuralVillageResponse | null>(null);
   const [savedPlans, setSavedPlans] = useState<RuralVillageSavedPlan[]>([]);
 
+  // ④-B Rural Land Consolidation & Hazard Avoidance (L6-B) state
+  const [reclamationYieldStr, setReclamationYieldStr] = useState("0.80");
+  const [ruralPermPopStr, setRuralPermPopStr] = useState("");
+  const [elderlyPctStr, setElderlyPctStr] = useState("");
+  const [holidayPeakPopStr, setHolidayPeakPopStr] = useState("");
+  const [townshipDistKmStr, setTownshipDistKmStr] = useState("");
+  const [geohazardBufStr, setGeohazardBufStr] = useState("");
+  const [floodGeoText, setFloodGeoText] = useState("");
+  const [geohazardGeoText, setGeohazardGeoText] = useState("");
+  const [steepSlopeGeoText, setSteepSlopeGeoText] = useState("");
+  const [proposedSitesGeoText, setProposedSitesGeoText] = useState("");
+  const [ruralConsResult, setRuralConsResult] = useState<RuralConsolidationResponse | null>(null);
+
+  // ⑥ District Capacity, Subdivision & Renewal Pro Forma (L6-B) results lifted across sub-tab switches
+  const [capTransferResult, setCapTransferResult] = useState<CapacityTransferResponse | null>(null);
+  const [netSubdivResult, setNetSubdivResult] = useState<NetworkSubdivisionResponse | null>(null);
+  const [proformaResult, setProformaResult] = useState<RenewalProformaResponse | null>(null);
+
   // ⑤ Global Statutory Regulations & Planning Conditions Ledger state
   const [packsState, setPacksState] = useState<GlobalRegulationPacksResponse | null>(null);
   const [selectedPackId, setSelectedPackId] = useState("");
@@ -281,6 +310,10 @@ export function PlanningSolversPane({
     setThreeLinesResult(null);
     setFabricResult(null);
     setRuralResult(null);
+    setRuralConsResult(null);
+    setCapTransferResult(null);
+    setNetSubdivResult(null);
+    setProformaResult(null);
     setSavedPlans([]);
     setPacksState(null);
     setSelectedPackId("");
@@ -417,9 +450,27 @@ export function PlanningSolversPane({
     if (subTab === "sunlight_fire") return extractSunlightFireOverlay(sunFireResult);
     if (subTab === "three_lines") return extractThreeLinesOverlay(threeLinesResult);
     if (subTab === "district_fabric") return extractDistrictFabricOverlay(fabricResult);
-    if (subTab === "rural_village") return extractRuralVillageOverlay(ruralResult);
+    if (subTab === "rural_village") {
+      return mergeOverlayCollections([
+        extractRuralVillageOverlay(ruralResult),
+        extractRuralConsolidationOverlay(ruralConsResult),
+      ]);
+    }
+    if (subTab === "district_renewal") {
+      return extractDistrictRenewalOverlay(capTransferResult, netSubdivResult);
+    }
     return extractGlobalRegulationsOverlay(globalEvalResult);
-  }, [subTab, sunFireResult, threeLinesResult, fabricResult, ruralResult, globalEvalResult]);
+  }, [
+    subTab,
+    sunFireResult,
+    threeLinesResult,
+    fabricResult,
+    ruralResult,
+    ruralConsResult,
+    globalEvalResult,
+    capTransferResult,
+    netSubdivResult,
+  ]);
 
   useEffect(() => {
     if (!active) return;
@@ -707,6 +758,71 @@ export function PlanningSolversPane({
     const { ctrl, reqProjectId } = flight;
     try {
       await loadRuralPlans(ctrl.signal, reqProjectId);
+    } finally {
+      finishAction(ctrl);
+    }
+  };
+
+  // ④-B Run L6-B Comprehensive Rural Land Consolidation & Natural Hazard Avoidance
+  const handleRunRuralConsolidation = async () => {
+    const flood = parseOptionalGeoJson(floodGeoText);
+    const geo = parseOptionalGeoJson(geohazardGeoText);
+    const slope = parseOptionalGeoJson(steepSlopeGeoText);
+    const proposed = parseOptionalGeoJson(proposedSitesGeoText);
+    const parseErr = flood.error || geo.error || slope.error || proposed.error;
+    if (parseErr) {
+      setError(parseErr);
+      setNotice("");
+      return;
+    }
+
+    const flight = beginAction("正在运行乡村全域整治与地质灾害避让校核");
+    if (!flight) return;
+    const { ctrl, reqProjectId } = flight;
+    try {
+      const yieldRatio = parseOptionalNumber(reclamationYieldStr);
+      const permPop = parseOptionalNumber(ruralPermPopStr);
+      const elderlyPct = parseOptionalNumber(elderlyPctStr);
+      const holidayPop = parseOptionalNumber(holidayPeakPopStr);
+      const townshipKm = parseOptionalNumber(townshipDistKmStr);
+      const geoBuf = parseOptionalNumber(geohazardBufStr);
+
+      let proposedSites: Array<Record<string, unknown>> | undefined;
+      if (proposed.value) {
+        if (proposed.value.type === "FeatureCollection" && Array.isArray(proposed.value.features)) {
+          proposedSites = proposed.value.features as Array<Record<string, unknown>>;
+        } else {
+          proposedSites = [proposed.value];
+        }
+      }
+
+      const res = await solveRuralConsolidation(
+        {
+          project_id: reqProjectId,
+          ...(villageName.trim() ? { village_name: villageName.trim() } : {}),
+          ...(yieldRatio != null ? { reclamation_yield_ratio: yieldRatio } : {}),
+          ...(permPop != null && permPop > 0 ? { permanent_population: Math.round(permPop) } : {}),
+          ...(elderlyPct != null ? { elderly_65_plus_pct: elderlyPct } : {}),
+          ...(holidayPop != null ? { holiday_peak_population: Math.round(holidayPop) } : {}),
+          ...(townshipKm != null ? { distance_to_township_km: townshipKm } : {}),
+          ...(geoBuf != null ? { geohazard_buffer_m: geoBuf } : {}),
+          ...(flood.value ? { flood_inundation_zones: flood.value } : {}),
+          ...(geo.value ? { geohazard_zones: geo.value } : {}),
+          ...(slope.value ? { steep_slope_gt25_zones: slope.value } : {}),
+          ...(proposedSites ? { proposed_sites: proposedSites } : {}),
+          provided_facilities: facilities,
+          persist: true,
+        },
+        ctrl.signal,
+      );
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
+      setRuralConsResult(res);
+      setPickedRef("");
+      const overall = res.overall_status ?? res.status;
+      setNotice(`乡村全域整治与地灾避让校核完成（综合判定：${solverStatusLabel(overall)}）。`);
+    } catch (e) {
+      if (ctrl.signal.aborted || isAbortError(e) || activeProjectRef.current !== reqProjectId) return;
+      setError(e instanceof Error ? e.message : "乡村全域整治与地灾避让校核失败");
     } finally {
       finishAction(ctrl);
     }
@@ -1881,6 +1997,237 @@ export function PlanningSolversPane({
             </div>
           )}
 
+          {/* L6-B Comprehensive Rural Land Consolidation & Natural Hazard Avoidance */}
+          <div className={card} data-testid="rural-consolidation-card">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <Mountain size={13} aria-hidden="true" className="shrink-0 text-[var(--accent,#0071e3)]" />
+                <b className="truncate text-xs">乡村全域整治与地质灾害避让 (L6-B)</b>
+              </div>
+              {ruralConsResult && (
+                <StatusPill status={ruralConsResult.overall_status ?? ruralConsResult.status} />
+              )}
+            </div>
+            <p className={hint}>
+              评估高标准农田连片度与质量占补、空心村宅基地复垦结余指标、山洪/地灾/＞25°陡坡红线避让，以及老龄化与返乡峰值弹性公服配建。
+            </p>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              <label className="space-y-1">
+                <span className={hint}>闲置宅基地复垦折算率 (0.60–0.95)</span>
+                <input
+                  type="number"
+                  step={0.05}
+                  min={0.6}
+                  max={0.95}
+                  aria-label="闲置宅基地复垦折算率"
+                  className={input}
+                  value={reclamationYieldStr}
+                  onChange={(e) => setReclamationYieldStr(e.currentTarget.value)}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className={hint}>村庄常住人口（人，留空标数据不足）</span>
+                <input
+                  type="number"
+                  min={1}
+                  step={50}
+                  aria-label="村庄常住人口"
+                  placeholder="可选"
+                  className={input}
+                  value={ruralPermPopStr}
+                  onChange={(e) => setRuralPermPopStr(e.currentTarget.value)}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className={hint}>65岁以上老龄化比例 (%)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  step={1}
+                  aria-label="65岁以上老龄化比例"
+                  placeholder="≥20% 触发适老刚性配建"
+                  className={input}
+                  value={elderlyPctStr}
+                  onChange={(e) => setElderlyPctStr(e.currentTarget.value)}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className={hint}>节假日返乡峰值人口（人）</span>
+                <input
+                  type="number"
+                  min={0}
+                  step={50}
+                  aria-label="节假日返乡峰值人口"
+                  placeholder="核算给排水与停车峰值"
+                  className={input}
+                  value={holidayPeakPopStr}
+                  onChange={(e) => setHolidayPeakPopStr(e.currentTarget.value)}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className={hint}>距乡镇中心距离 (km)</span>
+                <input
+                  type="number"
+                  min={0}
+                  step={0.5}
+                  aria-label="距乡镇中心距离"
+                  placeholder="≤3km 可与乡镇共享公服"
+                  className={input}
+                  value={townshipDistKmStr}
+                  onChange={(e) => setTownshipDistKmStr(e.currentTarget.value)}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className={hint}>地灾隐患区安全缓冲距离 (m)</span>
+                <input
+                  type="number"
+                  min={0}
+                  step={5}
+                  aria-label="地灾隐患区安全缓冲距离"
+                  placeholder="默认 30"
+                  className={input}
+                  value={geohazardBufStr}
+                  onChange={(e) => setGeohazardBufStr(e.currentTarget.value)}
+                />
+              </label>
+            </div>
+
+            <details className="rounded-[8px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)] p-2">
+              <summary className="cursor-pointer text-[11px] font-medium text-[var(--label-primary,#1d1d1f)]">
+                山洪 / 地质灾害 / ＞25° 陡坡与拟选址 GeoJSON（可选，缺失标数据不足）
+              </summary>
+              <div className="mt-2 space-y-1.5">
+                <label className="block space-y-1">
+                  <span className={hint}>山洪淹没线 GeoJSON</span>
+                  <textarea
+                    rows={2}
+                    aria-label="山洪淹没线 GeoJSON"
+                    placeholder='{"type":"FeatureCollection","features":[...]}'
+                    className={input + " font-mono text-[11px]"}
+                    value={floodGeoText}
+                    onChange={(e) => setFloodGeoText(e.currentTarget.value)}
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className={hint}>滑坡/泥石流地灾隐患区 GeoJSON</span>
+                  <textarea
+                    rows={2}
+                    aria-label="地质灾害隐患区 GeoJSON"
+                    placeholder='{"type":"FeatureCollection","features":[...]}'
+                    className={input + " font-mono text-[11px]"}
+                    value={geohazardGeoText}
+                    onChange={(e) => setGeohazardGeoText(e.currentTarget.value)}
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className={hint}>＞25° 陡坡禁建区 GeoJSON</span>
+                  <textarea
+                    rows={2}
+                    aria-label="陡坡禁建区 GeoJSON"
+                    placeholder='{"type":"FeatureCollection","features":[...]}'
+                    className={input + " font-mono text-[11px]"}
+                    value={steepSlopeGeoText}
+                    onChange={(e) => setSteepSlopeGeoText(e.currentTarget.value)}
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className={hint}>拟建宅基地/公服选址 GeoJSON</span>
+                  <textarea
+                    rows={2}
+                    aria-label="乡村拟建选址 GeoJSON"
+                    placeholder='{"type":"FeatureCollection","features":[...]}'
+                    className={input + " font-mono text-[11px]"}
+                    value={proposedSitesGeoText}
+                    onChange={(e) => setProposedSitesGeoText(e.currentTarget.value)}
+                  />
+                </label>
+              </div>
+            </details>
+
+            <div className={row}>
+              <button
+                type="button"
+                data-testid="run-rural-consolidation-btn"
+                aria-label="运行乡村全域整治与地灾避让校核"
+                className={primary + " flex-1"}
+                disabled={!!busy}
+                onClick={() => void handleRunRuralConsolidation()}
+              >
+                运行乡村全域整治与地灾避让校核
+              </button>
+              {activeOverlayFc && (
+                <button type="button" className={button} aria-label="定位乡村地灾与整治图斑" onClick={handleLocateOverlay}>
+                  <Crosshair size={13} aria-hidden="true" /> 定位
+                </button>
+              )}
+            </div>
+
+            {ruralConsResult && (
+              <div className="space-y-2 border-t border-[var(--sep-hairline,rgba(0,0,0,0.08))] pt-2" data-testid="rural-consolidation-result">
+                <div className="grid grid-cols-2 gap-1.5 tabular-nums">
+                  <div className={statTile}>
+                    <div className="flex items-center justify-between gap-1">
+                      <span className={hint}>农田连片与占补</span>
+                      <StatusPill status={ruralConsResult.farmland_consolidation?.status} />
+                    </div>
+                    <div className="mt-1 text-[11px] font-semibold">
+                      图斑 {formatL4Metric(ruralConsResult.farmland_consolidation?.before_patch_count, "", 0)} → {formatL4Metric(ruralConsResult.farmland_consolidation?.after_patch_count, "", 0)} · 灌排 {formatL4Percent(ruralConsResult.farmland_consolidation?.irrigation_coverage_pct, false, 1)}
+                    </div>
+                  </div>
+                  <div className={statTile}>
+                    <div className="flex items-center justify-between gap-1">
+                      <span className={hint}>空心村复垦指标</span>
+                      <StatusPill status={ruralConsResult.homestead_reclamation?.status} />
+                    </div>
+                    <div className="mt-1 text-[11px] font-semibold">
+                      复垦 {formatL4Metric(ruralConsResult.homestead_reclamation?.reclaimed_farmland_m2, " ㎡", 0)} · 结余 {formatL4Metric(ruralConsResult.homestead_reclamation?.transferable_quota_m2, " ㎡", 0)}
+                    </div>
+                  </div>
+                  <div className={statTile}>
+                    <div className="flex items-center justify-between gap-1">
+                      <span className={hint}>地灾/山洪红线避让</span>
+                      <StatusPill status={ruralConsResult.hazard_avoidance?.status} />
+                    </div>
+                    <div className="mt-1 text-[11px] font-semibold">
+                      侵入 {ruralConsResult.hazard_avoidance?.intrusion_count ?? "—"} 处 · 山洪 {formatL4Metric(ruralConsResult.hazard_avoidance?.flood_overlap_m2, " ㎡", 1)}
+                    </div>
+                  </div>
+                  <div className={statTile}>
+                    <div className="flex items-center justify-between gap-1">
+                      <span className={hint}>老龄化/弹性公服</span>
+                      <StatusPill status={ruralConsResult.elastic_facilities?.status} />
+                    </div>
+                    <div className="mt-1 text-[11px] font-semibold">
+                      {ruralConsResult.elastic_facilities?.high_aging_mode ? "高龄刚性配建" : "常规配建"} · {ruralConsResult.elastic_facilities?.township_shared_eligible ? "可乡镇共享" : "村级自配"}
+                    </div>
+                  </div>
+                </div>
+                {ruralConsResult.elastic_facilities && (
+                  <p className={hint + " tabular-nums"}>
+                    返乡峰值配套：供水 {formatL4Metric(ruralConsResult.elastic_facilities.peak_water_m3_day, " m³/d", 1)} · 污水 {formatL4Metric(ruralConsResult.elastic_facilities.peak_sewage_m3_day, " m³/d", 1)} · 停车 {formatL4Metric(ruralConsResult.elastic_facilities.peak_parking_spaces, " 位", 0)}
+                  </p>
+                )}
+                {Array.isArray(ruralConsResult.missing_inputs) && ruralConsResult.missing_inputs.length > 0 && (
+                  <p className="rounded-[7px] bg-[var(--status-warn-tint,rgba(178,80,0,0.10))] px-2 py-1 text-[10.5px] text-[var(--status-warn,#b25000)]">
+                    缺失输入图层或参数：{ruralConsResult.missing_inputs.join("、")}
+                  </p>
+                )}
+                {Array.isArray(ruralConsResult.violations) && ruralConsResult.violations.length > 0 && (
+                  <ul className="space-y-1">
+                    {ruralConsResult.violations.map((v, idx) => (
+                      <li key={idx} className="rounded-[7px] bg-[var(--status-err-tint,rgba(215,0,21,0.09))] px-2 py-1 text-[11px] text-[var(--status-err,#d70015)]">
+                        {v.message || v.code || "乡村全域整治合规阻断"}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {ruralConsResult.disclaimer && <p className={hint}>{ruralConsResult.disclaimer}</p>}
+              </div>
+            )}
+          </div>
+
           {/* Persisted Rural Village Plans */}
           <div className={section}>
             <div className="flex items-center justify-between">
@@ -2392,6 +2739,29 @@ export function PlanningSolversPane({
             )}
           </div>
         </div>
+      )}
+
+      {/* ⑥ District Capacity, Subdivision, Ownership & Renewal Pro Forma (L6-B) */}
+      {subTab === "district_renewal" && (
+        <DistrictRenewalTab
+          projectId={project.project}
+          active={active}
+          s4Parcels={parcels}
+          lockedMaxFar={
+            typeof conditionsState?.locked?.conditions?.max_far === "number" &&
+            Number.isFinite(conditionsState.locked.conditions.max_far)
+              ? conditionsState.locked.conditions.max_far
+              : null
+          }
+          capResult={capTransferResult}
+          onCapResult={setCapTransferResult}
+          netResult={netSubdivResult}
+          onNetResult={setNetSubdivResult}
+          proformaResult={proformaResult}
+          onProformaResult={setProformaResult}
+          hasActiveOverlay={Boolean(activeOverlayFc)}
+          onLocateOverlay={handleLocateOverlay}
+        />
       )}
     </div>
   );

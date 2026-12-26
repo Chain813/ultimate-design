@@ -24,9 +24,9 @@ import type {
   SunlightFireResponse,
 } from "../src/features/harness/planningClient.ts";
 
-test("PLANNING_SOLVER_TABS exposes 5 tabs and normalizePlanningSubTab handles global regulation aliases", () => {
-  assert.equal(PLANNING_SOLVER_TABS.length, 5);
-  assert.deepEqual(PLANNING_SOLVER_TABS, [
+test("PLANNING_SOLVER_TABS exposes at least 5 tabs with all L6-A tabs intact and normalizePlanningSubTab handles global regulation aliases", () => {
+  assert.ok(PLANNING_SOLVER_TABS.length >= 5);
+  assert.deepEqual(PLANNING_SOLVER_TABS.slice(0, 5), [
     ["sunlight_fire", "日照与消防"],
     ["three_lines", "三区三线"],
     ["district_fabric", "多地块肌理"],
