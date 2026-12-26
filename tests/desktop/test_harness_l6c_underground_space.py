@@ -946,5 +946,3 @@ def test_direct_soil_cover_nan_geometry_and_non_monotonic_credit_table_raise_val
             soil_cover_credit_table=non_monotonic,
             analysis_crs="EPSG:32650",
         )
-
-

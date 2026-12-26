@@ -943,4 +943,3 @@ def test_municipal_all_nimby_kinds_overlap_and_zero_supply_json_safety() -> None
     no_rec = check_municipal_nimby_siting(facilities, receptors=None)
     assert no_rec["status"] == "insufficient_data"
     assert no_rec["reason_code"] == "MISSING_SENSITIVE_RECEPTORS"
-
