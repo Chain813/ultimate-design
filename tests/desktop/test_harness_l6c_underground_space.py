@@ -6,12 +6,14 @@ from hashlib import sha256
 import math
 from pathlib import Path
 
+import duckdb
 from pyproj import Transformer
 import pytest
-from shapely.geometry import LineString, Point, Polygon, mapping
+from shapely.geometry import LineString, MultiPolygon, Point, Polygon, mapping
 from shapely.ops import transform
 
 from desktop.backend.harness_engineering.underground_space import (
+    MAX_ALLOWED_BASEMENT_LEVELS,
     UndergroundSpaceStore,
     soil_cover_green_audit,
     solve_underground_space,
@@ -587,6 +589,9 @@ def test_unrounded_green_boundary_locked_direct_parking_clamp_and_edge_cases(tmp
     )
     assert res_cd_no_gfa["civil_defense_audit"]["status"] == "insufficient_data"
     assert res_cd_no_gfa["civil_defense_audit"]["missing_inputs"] == ["total_gfa_m2"]
+    assert res_cd_no_gfa["status"] == "insufficient_data"
+    assert res_cd_no_gfa["overall_status"] == "insufficient_data"
+    assert res_cd_no_gfa["reason_code"] == "MISSING_CIVIL_DEFENSE_INPUTS"
 
     # TOD concourse missing clear_height_m -> insufficient_data; negative corridor_width_m -> ValueError
     connected = _line_wgs([(-20, 50), (30, 50)])
@@ -601,6 +606,9 @@ def test_unrounded_green_boundary_locked_direct_parking_clamp_and_edge_cases(tmp
     )
     assert res_tod_missing["tod_concourse_audit"]["status"] == "insufficient_data"
     assert res_tod_missing["tod_concourse_audit"]["missing_inputs"] == ["tod_concourse.clear_height_m"]
+    assert res_tod_missing["status"] == "insufficient_data"
+    assert res_tod_missing["overall_status"] == "insufficient_data"
+    assert res_tod_missing["reason_code"] == "MISSING_TOD_CONCOURSE_DIMENSIONS"
 
     with pytest.raises(ValueError):
         solve_underground_space(
@@ -608,4 +616,335 @@ def test_unrounded_green_boundary_locked_direct_parking_clamp_and_edge_cases(tmp
             [],
             tod_concourse={"geometry": connected, "corridor_width_m": -1.0, "clear_height_m": 3.5},
         )
+
+
+def test_c3_overall_status_rollup_partial_missing_active_audits():
+    """Issue #1: Missing parking demand, missing green target, active civil defense with missing GFA,
+    or supplied TOD concourse with missing dims must NOT roll up to overall 'ok'."""
+    parcel = _rect_wgs(0, 0, 100, 100)
+    bldg = _rect_wgs(20, 20, 70, 50)
+
+    # 1. Partial missing parking (green passes, parking insufficient_data) -> overall insufficient_data
+    res_no_parking = solve_underground_space(
+        parcel,
+        [bldg],
+        min_green_ratio_pct=30.0,
+        soil_cover_depth_m=2.0,
+        analysis_crs="EPSG:32650",
+    )
+    assert res_no_parking["green_audit"]["status"] == "ok"
+    assert res_no_parking["parking_audit"]["status"] == "insufficient_data"
+    assert res_no_parking["status"] == "insufficient_data"
+    assert res_no_parking["overall_status"] == "insufficient_data"
+    assert res_no_parking["reason_code"] == "MISSING_PARKING_DEMAND_INPUTS"
+
+    # 2. Partial missing green target (parking passes, green insufficient_data) -> overall insufficient_data
+    res_no_green = solve_underground_space(
+        parcel,
+        [bldg],
+        required_parking_spaces=120,
+        soil_cover_depth_m=2.0,
+        analysis_crs="EPSG:32650",
+    )
+    assert res_no_green["parking_audit"]["status"] == "ok"
+    assert res_no_green["green_audit"]["status"] == "insufficient_data"
+    assert res_no_green["status"] == "insufficient_data"
+    assert res_no_green["overall_status"] == "insufficient_data"
+    assert res_no_green["reason_code"] == "MISSING_MIN_GREEN_RATIO_TARGET"
+
+    # 3. Blocked takes precedence over active insufficient_data
+    res_blocked_over_insuff = solve_underground_space(
+        parcel,
+        [bldg],
+        required_parking_spaces=1000,  # exceeds max_basement_levels=3
+        soil_cover_depth_m=2.0,        # min_green_ratio_pct missing -> insufficient_data
+        analysis_crs="EPSG:32650",
+    )
+    assert res_blocked_over_insuff["parking_audit"]["status"] == "blocked"
+    assert res_blocked_over_insuff["green_audit"]["status"] == "insufficient_data"
+    assert res_blocked_over_insuff["status"] == "blocked"
+    assert res_blocked_over_insuff["reason_code"] == "BASEMENT_LEVELS_EXCEEDED"
+
+
+def test_soil_cover_remedy_ceil_roundtrip_tiny_deficit_and_nonpositive_gain():
+    """Issue #2: basement_shrink_m2_needed rounds UP so analytical roundtrip always restores target;
+    tiny blocked deficits stay strictly > 0; custom min_soil_depth_m_needed never rounds downward;
+    green_share_natural <= green_share_over_slab * credit cleanly returns basement_shrink_m2_needed=None."""
+    parcel = Polygon([(0, 0), (100, 0), (100, 100), (0, 100)])  # 10,000 m2
+    bldg = Polygon([(15, 25), (85, 25), (85, 75), (15, 75)])    # 3,500 m2
+    bsmt = Polygon([(5, 5), (95, 5), (95, 95), (5, 95)])        # 8,100 m2; nat=1900, over_slab=4600
+
+    # 1. Construct case where raw_shrink = 100.004 m2 -> round(raw, 2) would round DOWN to 100.00!
+    # At depth=0.5m (credit=0.0), natural_eff = 1900*0.85 = 1615.0; marginal_gain = 0.85
+    # target_green_m2 = 1615.0 + 100.004 * 0.85 = 1700.0034 => target_pct = 17.000034%
+    target_pct = (1615.0 + 100.004 * 0.85) / 10000.0 * 100.0
+    audit = soil_cover_green_audit(
+        parcel,
+        bldg,
+        bsmt,
+        soil_cover_depth_m=0.5,
+        min_green_ratio_pct=target_pct,
+    )
+    assert audit["status"] == "blocked"
+    shrink = audit["basement_shrink_m2_needed"]
+    assert shrink is not None
+    assert shrink == pytest.approx(100.01, abs=1e-9)
+    # Analytical roundtrip using reported shrink MUST satisfy >= target_pct - 1e-9
+    restored_eff_pct = (
+        ((audit["natural_soil_area_m2"] + shrink) * 0.85 + (audit["over_slab_area_m2"] - shrink) * 0.80 * 0.0)
+        / audit["parcel_area_m2"]
+        * 100.0
+    )
+    assert restored_eff_pct >= target_pct - 1e-9
+
+    # 2. Tiny blocked deficit (1e-5%) must still report green_ratio_deficit_pct > 0.0
+    tiny_target_pct = 16.15 + 1e-5
+    tiny_audit = soil_cover_green_audit(
+        parcel,
+        bldg,
+        bsmt,
+        soil_cover_depth_m=0.5,
+        min_green_ratio_pct=tiny_target_pct,
+    )
+    assert tiny_audit["status"] == "blocked"
+    assert tiny_audit["green_ratio_deficit_pct"] is not None
+    assert tiny_audit["green_ratio_deficit_pct"] > 0.0
+
+    # 3. Custom tier depth 1.2344 must NOT round downward to 1.234 (which would fail tier lookup)
+    custom_table = [
+        {"min_depth_m": 0.0, "credit": 0.0},
+        {"min_depth_m": 1.2344, "credit": 0.75},
+    ]
+    tier_audit = soil_cover_green_audit(
+        parcel,
+        bldg,
+        bsmt,
+        soil_cover_depth_m=0.5,
+        soil_cover_credit_table=custom_table,
+        min_green_ratio_pct=35.0,
+    )
+    assert tier_audit["status"] == "blocked"
+    needed_depth = tier_audit["min_soil_depth_m_needed"]
+    assert needed_depth is not None
+    assert needed_depth >= 1.2344
+    # Re-evaluating at needed_depth MUST restore status == "ok"
+    restored_depth_audit = soil_cover_green_audit(
+        parcel,
+        bldg,
+        bsmt,
+        soil_cover_depth_m=needed_depth,
+        soil_cover_credit_table=custom_table,
+        min_green_ratio_pct=35.0,
+    )
+    assert restored_depth_audit["status"] == "ok"
+
+    # 4. Non-positive marginal gain (green_share_natural <= green_share_over_slab * credit) -> shrink is None
+    no_gain_audit = soil_cover_green_audit(
+        parcel,
+        bldg,
+        bsmt,
+        soil_cover_depth_m=3.0,  # credit = 1.0
+        green_share_natural=0.70,
+        green_share_over_slab=0.80,  # 0.70 <= 0.80 * 1.0 -> shrinking basement loses green area
+        min_green_ratio_pct=60.0,
+    )
+    assert no_gain_audit["status"] == "blocked"
+    assert no_gain_audit["basement_shrink_m2_needed"] is None
+
+
+def test_max_basement_levels_b1_to_b4_bounds():
+    """Issue #3: Enforce B1..B4 upper bound (MAX_ALLOWED_BASEMENT_LEVELS == 4)."""
+    assert MAX_ALLOWED_BASEMENT_LEVELS == 4
+    parcel = _rect_wgs(0, 0, 100, 100)
+
+    # max_basement_levels=4 succeeds
+    res4 = solve_underground_space(
+        parcel,
+        [],
+        required_parking_spaces=700,
+        max_basement_levels=4,
+        min_green_ratio_pct=30.0,
+        soil_cover_depth_m=2.0,
+        analysis_crs="EPSG:32650",
+    )
+    assert res4["parking_audit"]["max_basement_levels"] == 4
+    assert res4["parking_audit"]["required_levels"] == 4
+    assert res4["status"] == "ok"
+
+    # max_basement_levels=5 raises ValueError
+    with pytest.raises(ValueError):
+        solve_underground_space(
+            parcel,
+            [],
+            required_parking_spaces=100,
+            max_basement_levels=5,
+            analysis_crs="EPSG:32650",
+        )
+
+
+def test_multipolygon_per_part_inscribed_width_and_linear_water_blueline():
+    """Issue #4: MultiPolygon computes per-part width & stall efficiency (wide 20x20 + narrow 12x200 wing);
+    LineString water_blueline genuinely carves/splits basement instead of being a 1D no-op."""
+    # 1. MultiPolygon explicit basement: Part A = 20x20m (wide, 400m2 -> usable 328m2 -> floor(328/35)=9)
+    #    Part B = 12x200m (narrow, 2400m2 -> usable 1968m2 -> floor(1968/44)=44); total = 53 stalls
+    parcel = _rect_wgs(0, 0, 260, 220)
+    wide_part = _rect_wgs_shapely(10, 10, 30, 30)     # 20m x 20m
+    narrow_wing = _rect_wgs_shapely(40, 10, 52, 210)  # 12m x 200m
+    multi_bsmt = mapping(MultiPolygon([wide_part, narrow_wing]))
+
+    res_mp = solve_underground_space(
+        parcel,
+        [],
+        basement_footprint=multi_bsmt,
+        required_parking_spaces=50,
+        core_mep_ratio=0.18,
+        min_green_ratio_pct=30.0,
+        soil_cover_depth_m=2.0,
+        analysis_crs="EPSG:32650",
+    )
+    assert res_mp["envelope"]["inscribed_width_m"] == pytest.approx(12.0, abs=0.1)
+    assert res_mp["envelope"]["is_narrow_layout"] is True
+    assert "NARROW_BASEMENT_LAYOUT_WARNING" in res_mp["warnings"]
+    assert res_mp["parking_audit"]["stalls_per_floor"] == 9 + 44
+
+    # 2. LineString water_blueline bisecting a 50m x 100m parcel along x=25:
+    #    With basement_setback_m=5.0, raw basement is 40m x 90m (x in [5, 45]).
+    #    Water centerline at x=25 buffered by 5.0m removes a 10m x 90m strip (x in [20, 30]),
+    #    leaving two 15m x 90m narrow halves (inscribed_width=15m < 16.5m, excluded=900 m2)!
+    bisected_parcel = _rect_wgs(0, 0, 50, 100)
+    river_line = _line_wgs([(25, -10), (25, 110)])
+    res_river = solve_underground_space(
+        bisected_parcel,
+        [],
+        water_blueline=river_line,
+        basement_setback_m=5.0,
+        required_parking_spaces=40,
+        min_green_ratio_pct=30.0,
+        soil_cover_depth_m=2.0,
+        analysis_crs="EPSG:32650",
+    )
+    assert res_river["envelope"]["excluded_area_m2"] == pytest.approx(900.0, abs=5.0)
+    assert res_river["envelope"]["net_basement_area_m2"] == pytest.approx(2700.0, abs=5.0)
+    assert res_river["envelope"]["inscribed_width_m"] == pytest.approx(15.0, abs=0.15)
+    assert res_river["envelope"]["is_narrow_layout"] is True
+    assert "NARROW_BASEMENT_LAYOUT_WARNING" in res_river["warnings"]
+
+
+def test_store_corrupt_json_and_strict_limit_validation(tmp_path: Path):
+    """Issue #5: Corrupt JSON in DuckDB raises StoreError(500) in get_study and is skipped cleanly
+    in list_studies; invalid limits raise StoreError('INVALID_LIMIT', status_code=400)."""
+    project_id = "proj_l6c_corrupt"
+    store = UndergroundSpaceStore(tmp_path, project_id)
+    parcel = _rect_wgs(0, 0, 100, 100)
+    valid_res = solve_underground_space(
+        parcel,
+        [],
+        required_parking_spaces=100,
+        min_green_ratio_pct=30.0,
+        soil_cover_depth_m=2.0,
+        analysis_crs="EPSG:32650",
+    )
+    store.save_study(
+        study_id="ugs_good_01",
+        request_payload={"required_parking_spaces": 100},
+        result=valid_res,
+    )
+    store.save_study(
+        study_id="ugs_bad_01",
+        request_payload={"required_parking_spaces": 100},
+        result=valid_res,
+    )
+
+    # Corrupt one row directly in harness-proposals.duckdb
+    db_file = tmp_path / "harness-proposals.duckdb"
+    con = duckdb.connect(str(db_file))
+    try:
+        con.execute(
+            "UPDATE underground_space_studies SET result_json = '{not-valid-json' WHERE study_id = 'ugs_bad_01'"
+        )
+    finally:
+        con.close()
+
+    # list_studies skips the corrupt row without crashing and keeps the valid row
+    listed = store.list_studies(limit=10)
+    assert [row["study_id"] for row in listed] == ["ugs_good_01"]
+
+    # get_study on corrupt row raises deterministic StoreError(CORRUPT_STUDY_RECORD, 500)
+    with pytest.raises(StoreError) as exc_corrupt:
+        store.get_study("ugs_bad_01")
+    assert exc_corrupt.value.code == "CORRUPT_STUDY_RECORD"
+    assert exc_corrupt.value.status_code == 500
+
+    # Strict limit validation
+    for bad_limit in (float("nan"), float("inf"), "abc", 1.5, True, False, 0, -3, None):
+        with pytest.raises(StoreError) as exc_lim:
+            store.list_studies(limit=bad_limit)  # type: ignore[arg-type]
+        assert exc_lim.value.code == "INVALID_LIMIT"
+        assert exc_lim.value.status_code == 400
+
+
+def test_locked_only_green_does_not_falsely_clamp_direct_parking_spaces(tmp_path: Path):
+    """Issue #6: Locking ONLY min_green_ratio_pct must NOT falsely clamp explicit
+    required_parking_spaces using caller's unlocked parking_per_100m2."""
+    pid = "proj_l6c_green_only_lock"
+    PlanningConditionsLedgerStore(tmp_path, pid).lock_conditions(
+        conditions={"min_green_ratio_pct": 25.0},
+        locked_by="human_ui",
+    )
+    parcel = _rect_wgs(0, 0, 100, 100)
+    res = solve_underground_space(
+        parcel,
+        [],
+        total_gfa_m2=20000.0,
+        parking_per_100m2=1.0,
+        required_parking_spaces=50,
+        soil_cover_depth_m=2.0,
+        project_dir=tmp_path,
+        project_id=pid,
+        analysis_crs="EPSG:32650",
+    )
+    assert res["locked_conditions_meta"]["locked_active"] is True
+    assert res["parking_audit"]["required_parking_spaces"] == 50
+    assert "required_parking_spaces" not in res["locked_conditions_meta"]["clamped_fields"]
+    assert res["status"] == "ok"
+
+
+def test_direct_soil_cover_nan_geometry_and_non_monotonic_credit_table_raise_value_error():
+    """Minor #7 & #8: NaN/non-geometry inputs to soil_cover_green_audit raise ValueError (not GEOSException);
+    non-monotonic custom soil_cover_credit_table raises ValueError."""
+    valid_parcel = Polygon([(0, 0), (100, 0), (100, 100), (0, 100)])
+    nan_poly = Polygon([(0, 0), (100, 0), (100, float("nan")), (0, 100), (0, 0)])
+
+    with pytest.raises(ValueError):
+        soil_cover_green_audit(nan_poly, None, None, min_green_ratio_pct=30.0)
+
+    with pytest.raises(ValueError):
+        soil_cover_green_audit(valid_parcel, nan_poly, None, min_green_ratio_pct=30.0)
+
+    with pytest.raises(ValueError):
+        soil_cover_green_audit("not_a_geometry", None, None)  # type: ignore[arg-type]
+
+    # Non-monotonic schedule: deeper 2.0m has lower credit (0.4) than shallower 0.6m (0.6)
+    non_monotonic = [
+        {"min_depth_m": 0.6, "credit": 0.6},
+        {"min_depth_m": 2.0, "credit": 0.4},
+    ]
+    with pytest.raises(ValueError):
+        soil_cover_green_audit(
+            valid_parcel,
+            None,
+            None,
+            soil_cover_depth_m=1.5,
+            soil_cover_credit_table=non_monotonic,
+            min_green_ratio_pct=30.0,
+        )
+
+    with pytest.raises(ValueError):
+        solve_underground_space(
+            _rect_wgs(0, 0, 100, 100),
+            [],
+            soil_cover_credit_table=non_monotonic,
+            analysis_crs="EPSG:32650",
+        )
+
 

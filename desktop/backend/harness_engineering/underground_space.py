@@ -23,7 +23,7 @@ from typing import Any
 from uuid import uuid4
 
 import duckdb
-from shapely import force_2d, make_valid
+from shapely import force_2d, get_coordinates, make_valid
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
@@ -55,6 +55,8 @@ UNDERGROUND_SPACE_REV = "l6c-underground-space.v1"
 DEFAULT_BASEMENT_SETBACK_M = 5.0
 DEFAULT_CORE_MEP_RATIO = 0.18
 DEFAULT_MAX_BASEMENT_LEVELS = 3
+MAX_ALLOWED_BASEMENT_LEVELS = 4
+MIN_LINEAR_WATER_CUT_HALF_WIDTH_M = 0.5
 DEFAULT_SOIL_COVER_DEPTH_M = 1.5
 DEFAULT_GREEN_SHARE_NATURAL = 0.85
 DEFAULT_GREEN_SHARE_OVER_SLAB = 0.80
@@ -118,7 +120,13 @@ def _parse_float(
     return fv
 
 
-def _parse_int(val: Any, name: str, *, min_val: int = 1) -> int:
+def _parse_int(
+    val: Any,
+    name: str,
+    *,
+    min_val: int = 1,
+    max_val: int | None = None,
+) -> int:
     if isinstance(val, bool):
         raise ValueError(f"{name} 必须为整数，不能为布尔值。")
     if isinstance(val, int):
@@ -132,11 +140,16 @@ def _parse_int(val: Any, name: str, *, min_val: int = 1) -> int:
         raise ValueError(f"{name} 必须为整数。")
     if iv < min_val:
         raise ValueError(f"{name} 不得小于 {min_val}: {iv}")
+    if max_val is not None and iv > max_val:
+        raise ValueError(f"{name} 不得大于 {max_val}: {iv}")
     return iv
 
 
 def _normalize_soil_cover_credit_table(raw: Any) -> tuple[tuple[float, float], ...]:
-    """Validate and sort soil-cover green credit schedule descending by min_depth_m."""
+    """Validate and sort soil-cover green credit schedule descending by min_depth_m.
+
+    Enforces monotonic non-decreasing credits with increasing soil cover depth.
+    """
     if raw is None:
         return DEFAULT_SOIL_COVER_CREDIT_TABLE
     if not isinstance(raw, (list, tuple)) or not raw:
@@ -166,8 +179,19 @@ def _normalize_soil_cover_credit_table(raw: Any) -> tuple[tuple[float, float], .
         seen_depths.add(key)
         parsed.append((depth, credit))
 
-    parsed.sort(key=lambda pair: pair[0], reverse=True)
-    return tuple(parsed)
+    # Verify monotonicity in ascending depth order: deeper soil cover cannot have lower credit
+    parsed_asc = sorted(parsed, key=lambda pair: pair[0])
+    for idx in range(1, len(parsed_asc)):
+        prev_depth, prev_credit = parsed_asc[idx - 1]
+        cur_depth, cur_credit = parsed_asc[idx]
+        if cur_credit < prev_credit - 1e-12:
+            raise ValueError(
+                f"soil_cover_credit_table 折算系数必须随覆土深度单调非递减: "
+                f"depth={cur_depth}m (credit={cur_credit}) < depth={prev_depth}m (credit={prev_credit})"
+            )
+
+    parsed_asc.reverse()
+    return tuple(parsed_asc)
 
 
 def _lookup_soil_credit(depth_m: float, tiers_desc: tuple[tuple[float, float], ...]) -> float:
@@ -211,18 +235,64 @@ def _extract_polygonal(geom: Any) -> Any | None:
     return _ensure_valid(unary_union(polys)) if len(polys) > 1 else polys[0]
 
 
+def _validate_direct_geom(geom: Any, name: str, *, required: bool) -> BaseGeometry | None:
+    """Validate a direct Shapely geometry input (type, 2D projection, finite bounds/vertices)
+    before passing to GEOS operations so NaN/Inf/bad types always raise deterministic ValueError."""
+    if geom is None:
+        if required:
+            raise ValueError(f"{name} 不能为空。")
+        return None
+    if not isinstance(geom, BaseGeometry):
+        raise ValueError(f"{name} 必须为有效的 Shapely 几何对象。")
+    if geom.is_empty:
+        if required:
+            raise ValueError(f"{name} 不能为空几何。")
+        return None
+    g2d = force_2d(geom)
+    bounds = g2d.bounds
+    if not bounds or not all(math.isfinite(v) for v in bounds):
+        raise ValueError(f"{name} 包含非有限坐标 (NaN/Inf)。")
+    coords = get_coordinates(g2d)
+    if coords.size == 0 or not all(math.isfinite(float(v)) for v in coords.ravel()):
+        raise ValueError(f"{name} 包含非有限坐标 (NaN/Inf)。")
+    return g2d
+
+
+def _buffer_exclusion_geoms(geoms: list[BaseGeometry], linear_half_width_m: float) -> list[BaseGeometry]:
+    """Convert exclusion geometries into 2D polygonal masks.
+
+    Polygonal exclusions remain unchanged; linear watercourses (`LineString`/`MultiLineString`)
+    are buffered by `linear_half_width_m` (`max(basement_setback_m, 0.5m)`) so that linear
+    bluelines genuinely carve/split the underground basement envelope rather than acting as a
+    zero-area 1D no-op under polygonal `difference()`.
+    """
+    out: list[BaseGeometry] = []
+    for geom in geoms:
+        if geom is None or geom.is_empty:
+            continue
+        gtype = geom.geom_type
+        if gtype in ("Polygon", "MultiPolygon"):
+            out.append(_ensure_valid(geom))
+        elif gtype in ("LineString", "MultiLineString"):
+            buffered = _ensure_valid(geom.buffer(linear_half_width_m))
+            if buffered is not None and not buffered.is_empty:
+                out.append(buffered)
+        elif gtype == "GeometryCollection":
+            out.extend(_buffer_exclusion_geoms(list(geom.geoms), linear_half_width_m))
+    return out
+
+
 def _extract_geoms_flexible(raw: Any, *, allowed_kinds: tuple[str, ...]) -> list[BaseGeometry]:
     """Extract valid 2D Shapely geometries from GeoJSON, Feature/FeatureCollection, dicts, or Shapely objects."""
     if raw is None:
         return []
     if isinstance(raw, BaseGeometry):
-        g = force_2d(raw)
-        if g.is_empty or not g.is_valid:
+        g = _validate_direct_geom(raw, "geometry", required=True)
+        assert g is not None
+        if not g.is_valid:
             raise ValueError("INVALID_GEOMETRY")
         if g.geom_type not in allowed_kinds:
             raise ValueError("INVALID_GEOMETRY_TYPE")
-        if not all(math.isfinite(v) for v in g.bounds):
-            raise ValueError("NON_FINITE_COORDINATES")
         return [g]
     if isinstance(raw, (list, tuple)):
         out: list[BaseGeometry] = []
@@ -299,13 +369,17 @@ def _compute_soil_cover_green_audit(
     assert depth_m is not None and g_nat is not None and g_slab is not None
     tiers_desc = _normalize_soil_cover_credit_table(soil_cover_credit_table)
 
-    parcel_poly = _extract_polygonal(parcel_geom)
+    valid_parcel = _validate_direct_geom(parcel_geom, "parcel_geom", required=True)
+    valid_bldg = _validate_direct_geom(building_union_geom, "building_union_geom", required=False)
+    valid_bsmt = _validate_direct_geom(basement_geom, "basement_geom", required=False)
+
+    parcel_poly = _extract_polygonal(valid_parcel)
     if parcel_poly is None or float(parcel_poly.area) <= 0.0:
         raise ValueError("INVALID_PARCEL_BOUNDARY")
     parcel_area_m2 = float(parcel_poly.area)
 
-    bldg_poly = _extract_polygonal(building_union_geom) if building_union_geom is not None else None
-    bsmt_poly = _extract_polygonal(basement_geom) if basement_geom is not None else None
+    bldg_poly = _extract_polygonal(valid_bldg) if valid_bldg is not None else None
+    bsmt_poly = _extract_polygonal(valid_bsmt) if valid_bsmt is not None else None
 
     if bldg_poly is not None:
         bldg_in_parcel = _extract_polygonal(parcel_poly.intersection(bldg_poly))
@@ -349,22 +423,44 @@ def _compute_soil_cover_green_audit(
         status = "blocked"
         reason_code = "UNDERGROUND_ERODED_GREEN_RATIO"
         raw_deficit_pct = target_pct - raw_eff_green_ratio_pct
-        deficit_pct = round(raw_deficit_pct, 4) if raw_deficit_pct < 0.01 else round(raw_deficit_pct, 2)
+        if raw_deficit_pct >= 0.01:
+            deficit_pct = round(raw_deficit_pct, 2)
+        elif raw_deficit_pct >= 0.0001:
+            deficit_pct = round(raw_deficit_pct, 4)
+        else:
+            deficit_pct = round(math.ceil(raw_deficit_pct * 1e6) / 1e6, 6)
+            if deficit_pct <= 0.0:
+                deficit_pct = 1e-6
 
         target_green_m2 = parcel_area_m2 * (target_pct / 100.0)
         deficit_green_m2 = target_green_m2 - raw_eff_green_m2
         marginal_gain = g_nat - g_slab * credit
-        if over_slab_area_m2 > 0.0 and marginal_gain > 1e-12:
+        max_after_shrink_pct = ((natural_soil_area_m2 + over_slab_area_m2) * g_nat / parcel_area_m2) * 100.0
+        if over_slab_area_m2 > 0.0 and marginal_gain > 1e-12 and max_after_shrink_pct >= target_pct - 1e-9:
             raw_shrink = deficit_green_m2 / marginal_gain
-            if raw_shrink <= over_slab_area_m2 + 1e-9:
-                basement_shrink_m2_needed = round(min(over_slab_area_m2, max(0.0, raw_shrink)), 2)
+            clamped_raw = min(over_slab_area_m2, max(0.0, raw_shrink))
+            # Always ceil upward so shrinking by the reported area restores >= target_pct - 1e-9
+            ceil_2 = round(math.ceil(clamped_raw * 100.0 - 1e-9) / 100.0, 2)
+            if ceil_2 <= over_slab_area_m2 + 1e-12:
+                basement_shrink_m2_needed = ceil_2
+            else:
+                ceil_4 = round(math.ceil(clamped_raw * 10000.0 - 1e-9) / 10000.0, 4)
+                basement_shrink_m2_needed = (
+                    ceil_4 if ceil_4 <= over_slab_area_m2 + 1e-12 else over_slab_area_m2
+                )
 
         # Evaluate schedule tiers in ascending depth order to find minimum soil depth restoring target
         for tier_depth, tier_credit in sorted(tiers_desc, key=lambda pair: pair[0]):
             tier_eff_m2 = natural_eff_green_m2 + over_slab_area_m2 * g_slab * tier_credit
             tier_eff_pct = (tier_eff_m2 / parcel_area_m2) * 100.0
             if tier_eff_pct >= target_pct - 1e-9:
-                min_soil_depth_m_needed = round(tier_depth, 3)
+                rounded_depth = round(tier_depth, 3)
+                # Never round downward below tier_depth (would fall into a lower credit tier)
+                min_soil_depth_m_needed = (
+                    rounded_depth
+                    if rounded_depth >= tier_depth - 1e-12
+                    else round(math.ceil(tier_depth * 1000.0 - 1e-9) / 1000.0, 3)
+                )
                 break
     else:
         status = "ok"
@@ -382,7 +478,7 @@ def _compute_soil_cover_green_audit(
         "soil_cover_depth_m": round(depth_m, 3),
         "soil_cover_credit": round(credit, 4),
         "soil_cover_credit_schedule": [
-            {"min_depth_m": round(d, 3), "credit": round(c, 4)} for d, c in tiers_desc
+            {"min_depth_m": round(d, 4), "credit": round(c, 4)} for d, c in tiers_desc
         ],
         "green_share_natural": round(g_nat, 4),
         "green_share_over_slab": round(g_slab, 4),
@@ -457,7 +553,12 @@ def solve_underground_space(
     caller_parking_rate = _parse_float(parking_per_100m2, "parking_per_100m2", optional=True, min_val=0.0)
     setback_m = _parse_float(basement_setback_m, "basement_setback_m", min_val=0.0)
     mep_ratio = _parse_float(core_mep_ratio, "core_mep_ratio", min_val=0.0, exclusive_max=1.0)
-    max_levels = _parse_int(max_basement_levels, "max_basement_levels", min_val=1)
+    max_levels = _parse_int(
+        max_basement_levels,
+        "max_basement_levels",
+        min_val=1,
+        max_val=MAX_ALLOWED_BASEMENT_LEVELS,
+    )
     depth_m = _parse_float(soil_cover_depth_m, "soil_cover_depth_m", min_val=0.0)
     g_nat = _parse_float(green_share_natural, "green_share_natural", min_val=0.0, max_val=1.0)
     g_slab = _parse_float(green_share_over_slab, "green_share_over_slab", min_val=0.0, max_val=1.0)
@@ -521,21 +622,24 @@ def solve_underground_space(
         geom_pool.append(tod_station_wgs)
 
     plane = build_analysis_plane(geom_pool, crs="EPSG:4326", analysis_crs=norm_crs)
-    parcel_proj = _extract_polygonal(plane.project(parcel_wgs))
+    parcel_proj = _extract_polygonal(_ensure_valid(plane.project(parcel_wgs)))
     if parcel_proj is None or float(parcel_proj.area) <= 0.0:
         raise ValueError("INVALID_PARCEL_BOUNDARY")
 
-    bldg_proj_list = [plane.project(g) for g in bldg_wgs_list]
+    bldg_proj_list = [_ensure_valid(plane.project(g)) for g in bldg_wgs_list]
     bldg_union = _extract_polygonal(unary_union(bldg_proj_list)) if bldg_proj_list else None
 
-    heritage_proj = [plane.project(g) for g in heritage_wgs_list]
-    water_proj = [plane.project(g) for g in water_wgs_list]
-    exclusion_parts = [g for g in (*heritage_proj, *water_proj) if not g.is_empty]
+    heritage_proj = [_ensure_valid(plane.project(g)) for g in heritage_wgs_list]
+    water_proj = [_ensure_valid(plane.project(g)) for g in water_wgs_list]
+    water_linear_half_width_m = max(setback_m, MIN_LINEAR_WATER_CUT_HALF_WIDTH_M)
+    water_exclusions = _buffer_exclusion_geoms(water_proj, water_linear_half_width_m)
+    exclusion_parts = [g for g in (*heritage_proj, *water_exclusions) if g is not None and not g.is_empty]
     exclusion_union = _ensure_valid(unary_union(exclusion_parts)) if exclusion_parts else None
 
     # 3. Compute net underground basement envelope
     if bsmt_wgs_list:
-        raw_bsmt = _extract_polygonal(unary_union([plane.project(g) for g in bsmt_wgs_list]))
+        bsmt_proj_list = [_ensure_valid(plane.project(g)) for g in bsmt_wgs_list]
+        raw_bsmt = _extract_polygonal(unary_union(bsmt_proj_list))
         raw_bsmt = _extract_polygonal(raw_bsmt.intersection(parcel_proj)) if raw_bsmt is not None else None
     else:
         raw_bsmt = _extract_polygonal(parcel_proj.buffer(-setback_m) if setback_m > 0.0 else parcel_proj)
@@ -549,11 +653,14 @@ def solve_underground_space(
     net_basement_area_m2 = float(basement_poly.area) if basement_poly is not None else 0.0
     excluded_area_m2 = max(0.0, raw_bsmt_area - net_basement_area_m2)
 
-    # 4. Inherit L6-A human-locked planning conditions ONCE (strictly read-only)
+    # 4. Inherit L6-A human-locked planning conditions ONCE (strictly read-only).
+    # When direct `required_parking_spaces` is supplied, omit `parking_per_100m2` from
+    # `caller_conditions` so `effective_conditions.get("parking_per_100m2")` is present
+    # IF AND ONLY IF the L6-A ledger actually locked `parking_per_100m2`.
     caller_conditions: dict[str, Any] = {}
     if caller_min_green is not None:
         caller_conditions["min_green_ratio_pct"] = caller_min_green
-    if caller_parking_rate is not None:
+    if req_spaces_raw is None and caller_parking_rate is not None:
         caller_conditions["parking_per_100m2"] = caller_parking_rate
 
     effective_conditions, conditions_meta = resolve_effective_planning_conditions(
@@ -562,19 +669,72 @@ def solve_underground_space(
         caller_conditions,
     )
     effective_min_green = effective_conditions.get("min_green_ratio_pct")
-    effective_parking_rate = effective_conditions.get("parking_per_100m2")
+    locked_parking_rate = effective_conditions.get("parking_per_100m2") if req_spaces_raw is not None else None
+    if req_spaces_raw is not None:
+        if locked_parking_rate is not None and caller_parking_rate is not None:
+            effective_parking_rate = max(locked_parking_rate, caller_parking_rate)
+            if caller_parking_rate < locked_parking_rate - 1e-9:
+                clamped = list(conditions_meta.get("clamped_fields") or [])
+                if "parking_per_100m2" not in clamped:
+                    clamped.append("parking_per_100m2")
+                conditions_meta = {**conditions_meta, "clamped_fields": sorted(set(clamped))}
+        elif locked_parking_rate is not None:
+            effective_parking_rate = locked_parking_rate
+        else:
+            effective_parking_rate = caller_parking_rate
+    else:
+        effective_parking_rate = effective_conditions.get("parking_per_100m2")
 
-    # 5. Minimum inscribed width probe & parking layout efficiency
-    inscribed_width_m = _min_inscribed_width_m(basement_poly)
-    is_narrow = inscribed_width_m < MIN_DOUBLE_LOADED_WIDTH_M - 1e-4
-    stall_area_m2 = NARROW_STALL_AREA_M2 if is_narrow else STANDARD_STALL_AREA_M2
+    # 5. Per-part minimum inscribed width probe & parking layout efficiency
+    basement_parts = _iter_polygons(basement_poly) if basement_poly is not None else []
+    part_stats: list[dict[str, Any]] = []
+    for part in basement_parts:
+        part_area = float(part.area)
+        if part_area <= 0.0:
+            continue
+        part_usable = part_area * (1.0 - mep_ratio)
+        part_width = _min_inscribed_width_m(part)
+        part_narrow = part_width < MIN_DOUBLE_LOADED_WIDTH_M - 1e-4
+        part_stall_area = NARROW_STALL_AREA_M2 if part_narrow else STANDARD_STALL_AREA_M2
+        part_stalls = int(math.floor(part_usable / part_stall_area + 1e-9))
+        part_stats.append({
+            "area_m2": part_area,
+            "usable_area_m2": part_usable,
+            "inscribed_width_m": part_width,
+            "is_narrow": part_narrow,
+            "stall_area_m2": part_stall_area,
+            "stalls": part_stalls,
+        })
+
+    meaningful_parts = [
+        p for p in part_stats if p["usable_area_m2"] >= NARROW_STALL_AREA_M2 - 1e-9 or p["stalls"] > 0
+    ]
+    if not meaningful_parts and part_stats:
+        meaningful_parts = [max(part_stats, key=lambda p: p["area_m2"])]
+
+    if meaningful_parts:
+        inscribed_width_m = min(p["inscribed_width_m"] for p in meaningful_parts)
+        is_narrow = any(p["is_narrow"] for p in meaningful_parts)
+        total_meaningful_usable = sum(p["usable_area_m2"] for p in meaningful_parts)
+        if total_meaningful_usable > 0.0:
+            stall_area_m2 = round(
+                sum(p["usable_area_m2"] * p["stall_area_m2"] for p in meaningful_parts)
+                / total_meaningful_usable,
+                2,
+            )
+        else:
+            stall_area_m2 = NARROW_STALL_AREA_M2 if is_narrow else STANDARD_STALL_AREA_M2
+    else:
+        inscribed_width_m = 0.0
+        is_narrow = True
+        stall_area_m2 = NARROW_STALL_AREA_M2
 
     warnings: list[str] = []
-    if is_narrow and net_basement_area_m2 > 0.0:
+    if meaningful_parts and is_narrow and net_basement_area_m2 > 0.0:
         warnings.append("NARROW_BASEMENT_LAYOUT_WARNING")
 
     usable_parking_area_per_floor = net_basement_area_m2 * (1.0 - mep_ratio)
-    stalls_per_floor = int(math.floor(usable_parking_area_per_floor / stall_area_m2 + 1e-9))
+    stalls_per_floor = sum(p["stalls"] for p in part_stats)
 
     # Resolve required parking stalls without fabricating 0 when inputs are missing
     parking_missing: list[str] = []
@@ -583,10 +743,10 @@ def solve_underground_space(
         caller_stalls = 0 if req_spaces_raw <= 0.0 else int(math.ceil(req_spaces_raw - 1e-9))
         if (
             conditions_meta["locked_active"]
-            and effective_parking_rate is not None
+            and locked_parking_rate is not None
             and gfa_m2 is not None
         ):
-            locked_raw = gfa_m2 / 100.0 * effective_parking_rate
+            locked_raw = gfa_m2 / 100.0 * locked_parking_rate
             locked_min_stalls = 0 if locked_raw <= 0.0 else int(math.ceil(locked_raw - 1e-9))
             if caller_stalls < locked_min_stalls:
                 required_stalls = locked_min_stalls
@@ -754,8 +914,10 @@ def solve_underground_space(
         }
     else:
         assert tod_geom_wgs is not None
-        tod_proj = plane.project(tod_geom_wgs)
-        tod_station_proj = plane.project(tod_station_wgs) if tod_station_wgs is not None else None
+        tod_proj = _ensure_valid(plane.project(tod_geom_wgs))
+        tod_station_proj = (
+            _ensure_valid(plane.project(tod_station_wgs)) if tod_station_wgs is not None else None
+        )
 
         intersects_basement = bool(
             basement_poly is not None and not basement_poly.is_empty and tod_proj.intersects(basement_poly)
@@ -825,26 +987,38 @@ def solve_underground_space(
             "missing_inputs": tod_missing,
         }
 
-    # 9. Overall status rollup (blocked > any applicable ok > insufficient_data)
+    # 9. Overall status rollup (precedence: blocked > active insufficient_data > ok).
+    # Optional omitted civil_defense (`civil_defense_ratio_pct is None`) stays
+    # `civil_defense_audit.status == "insufficient_data"` without downgrading an otherwise passing run,
+    # whereas active audits (parking, soil_cover_green, supplied TOD concourse, and explicitly-requested
+    # civil_defense) strictly require all inputs before overall status can be "ok".
     ordered_subs = (
         ("parking", parking_audit),
         ("soil_cover_green", green_audit),
         ("civil_defense", civil_defense_audit),
         ("tod_concourse", tod_concourse_audit),
     )
+    active_subs: list[tuple[str, dict[str, Any]]] = [
+        ("parking", parking_audit),
+        ("soil_cover_green", green_audit),
+    ]
+    if cd_ratio_pct is not None:
+        active_subs.append(("civil_defense", civil_defense_audit))
+    if tod_concourse is not None:
+        active_subs.append(("tod_concourse", tod_concourse_audit))
+
     blocked_subs = [sub for _, sub in ordered_subs if sub["status"] == "blocked"]
-    ok_subs = [sub for _, sub in ordered_subs if sub["status"] == "ok"]
-    insuff_subs = [sub for _, sub in ordered_subs if sub["status"] == "insufficient_data"]
+    active_insuff_subs = [sub for _, sub in active_subs if sub["status"] == "insufficient_data"]
 
     if blocked_subs:
         overall_status = "blocked"
         reason_code = str(blocked_subs[0]["reason_code"])
-    elif ok_subs:
+    elif active_insuff_subs:
+        overall_status = "insufficient_data"
+        reason_code = str(active_insuff_subs[0]["reason_code"])
+    else:
         overall_status = "ok"
         reason_code = "OK"
-    else:
-        overall_status = "insufficient_data"
-        reason_code = str(insuff_subs[0]["reason_code"]) if insuff_subs else "INSUFFICIENT_DATA"
 
     all_missing: list[str] = []
     for _, sub in ordered_subs:
@@ -970,6 +1144,42 @@ def _init_underground_tables(db: duckdb.DuckDBPyConnection) -> None:
     """)
 
 
+def _decode_json_dict(raw: Any) -> dict[str, Any]:
+    """Decode a persisted JSON object column strictly into a dict or raise StoreError(500)."""
+    if not isinstance(raw, str):
+        raise StoreError("CORRUPT_STUDY_RECORD", status_code=500)
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise StoreError("CORRUPT_STUDY_RECORD", status_code=500) from exc
+    if not isinstance(parsed, dict):
+        raise StoreError("CORRUPT_STUDY_RECORD", status_code=500)
+    return parsed
+
+
+def _parse_store_limit(limit: Any) -> int:
+    """Strictly validate list_studies limit: reject bool, non-int floats, NaN/Inf, bad strings, <= 0."""
+    if isinstance(limit, bool):
+        raise StoreError("INVALID_LIMIT", status_code=400)
+    if isinstance(limit, int):
+        iv = limit
+    elif isinstance(limit, (float, Decimal)):
+        fv = float(limit)
+        if not math.isfinite(fv) or not fv.is_integer():
+            raise StoreError("INVALID_LIMIT", status_code=400)
+        iv = int(fv)
+    elif isinstance(limit, str):
+        s = limit.strip()
+        if not s or not s.isdigit():
+            raise StoreError("INVALID_LIMIT", status_code=400)
+        iv = int(s)
+    else:
+        raise StoreError("INVALID_LIMIT", status_code=400)
+    if iv <= 0:
+        raise StoreError("INVALID_LIMIT", status_code=400)
+    return min(100, iv)
+
+
 class UndergroundSpaceStore:
     """Persists L6-C underground space studies strictly inside <project_dir>/harness-proposals.duckdb.
 
@@ -994,7 +1204,7 @@ class UndergroundSpaceStore:
             "boundary_revision": row[7],
             "project_version": row[8],
             "note": row[9],
-            "result": json.loads(row[10]),
+            "result": _decode_json_dict(row[10]),
             "result_digest": row[11],
             "created_at": row[12],
         }
@@ -1087,9 +1297,7 @@ class UndergroundSpaceStore:
         }
 
     def list_studies(self, limit: int = 30) -> list[dict[str, Any]]:
-        if isinstance(limit, bool):
-            raise StoreError("INVALID_LIMIT")
-        cap = max(1, min(100, int(limit)))
+        cap = _parse_store_limit(limit)
         with _DB_LOCK:
             path = _db_path(self.folder)
             if not path.exists():
@@ -1109,7 +1317,13 @@ class UndergroundSpaceStore:
                     """,
                     [self.project_id, cap],
                 ).fetchall()
-                return [self._row_to_summary(r) for r in rows]
+                summaries: list[dict[str, Any]] = []
+                for row in rows:
+                    try:
+                        summaries.append(self._row_to_summary(row))
+                    except StoreError:
+                        continue
+                return summaries
 
     def get_study(self, study_id: str) -> dict[str, Any] | None:
         clean_id = _check_ref(study_id, "INVALID_STUDY_ID")
@@ -1144,8 +1358,8 @@ class UndergroundSpaceStore:
                     "boundary_revision": row[7],
                     "project_version": row[8],
                     "note": row[9],
-                    "request": json.loads(row[10]),
-                    "result": json.loads(row[11]),
+                    "request": _decode_json_dict(row[10]),
+                    "result": _decode_json_dict(row[11]),
                     "result_digest": row[12],
                     "created_at": row[13],
                 }
