@@ -48,6 +48,15 @@ ALLOWED_OWNERSHIP_CLASSES = frozenset({
     "mixed_unknown",
 })
 
+ALLOWED_RENEWAL_MODES = frozenset({
+    "organic_mixed",
+    "micro_renewal",
+    "partial_demolition",
+    "full_demolition",
+})
+
+_MAX_INT64 = (1 << 63) - 1
+
 _COMPLEX_OWNERSHIP_CLASSES = frozenset({
     "private_residential_strata",
     "collective_construction",
@@ -75,6 +84,16 @@ _IRR_TOL = 1e-11  # 1e-9 in percentage points
 
 def _clean_zero(val: float) -> float:
     return 0.0 if val == 0.0 else val
+
+
+def _safe_json_dict(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def _init_renewal_tables(db: duckdb.DuckDBPyConnection) -> None:
@@ -139,7 +158,10 @@ def _parse_finite_float(
 ) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float, Decimal)):
         raise ValueError(f"{field} must be a finite number")
-    fv = float(val)
+    try:
+        fv = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"{field} must be finite") from exc
     if not math.isfinite(fv):
         raise ValueError(f"{field} must be finite")
     if min_val is not None:
@@ -250,13 +272,17 @@ class ParcelOwnershipStore:
         default_actor = _clean_actor(verified_by, "INVALID_VERIFIED_BY")
 
         validated: list[tuple[Any, ...]] = []
+        seen_parcel_ids: set[str] = set()
         for item in records:
             if not isinstance(item, dict):
                 raise StoreError("INVALID_OWNERSHIP_RECORD")
             raw_pid = item.get("parcel_id")
-            if raw_pid is None or isinstance(raw_pid, bool):
+            if not isinstance(raw_pid, str):
                 raise StoreError("INVALID_PARCEL_ID")
-            parcel_id = _check_ref(str(raw_pid).strip(), "INVALID_PARCEL_ID")
+            parcel_id = _check_ref(raw_pid.strip(), "INVALID_PARCEL_ID")
+            if parcel_id in seen_parcel_ids:
+                raise StoreError("DUPLICATE_PARCEL_ID")
+            seen_parcel_ids.add(parcel_id)
 
             raw_cls = item.get("ownership_class")
             if not isinstance(raw_cls, str) or raw_cls.strip() not in ALLOWED_OWNERSHIP_CLASSES:
@@ -274,14 +300,24 @@ class ParcelOwnershipStore:
             household_count = (
                 0
                 if raw_hh is None
-                else _parse_store_int(raw_hh, "INVALID_HOUSEHOLD_COUNT", min_val=0)
+                else _parse_store_int(
+                    raw_hh,
+                    "INVALID_HOUSEHOLD_COUNT",
+                    min_val=0,
+                    max_val=_MAX_INT64,
+                )
             )
 
             raw_owners = item.get("owner_count")
             owner_count = (
                 None
                 if raw_owners is None
-                else _parse_store_int(raw_owners, "INVALID_OWNER_COUNT", min_val=0)
+                else _parse_store_int(
+                    raw_owners,
+                    "INVALID_OWNER_COUNT",
+                    min_val=0,
+                    max_val=_MAX_INT64,
+                )
             )
 
             raw_consent = item.get("consent_rate_pct")
@@ -375,7 +411,9 @@ class ParcelOwnershipStore:
 
     def get_record(self, parcel_id: str) -> dict[str, Any] | None:
         """Strictly read-only single-parcel lookup."""
-        pid = _check_ref(parcel_id, "INVALID_PARCEL_ID")
+        if not isinstance(parcel_id, str):
+            raise StoreError("INVALID_PARCEL_ID")
+        pid = _check_ref(parcel_id.strip(), "INVALID_PARCEL_ID")
         with _DB_LOCK:
             path = _db_path(self.folder)
             if not path.exists():
@@ -403,8 +441,10 @@ def analyze_ownership_fragmentation(
     consent_threshold_pct: float | None = None,
 ) -> dict[str, Any]:
     """Compute ownership fragmentation index, Shannon entropy, consent rate, and holdout risk."""
-    if not isinstance(renewal_mode, str) or not renewal_mode.strip():
-        raise ValueError("renewal_mode must be a non-empty string")
+    if not isinstance(renewal_mode, str) or renewal_mode.strip().lower() not in ALLOWED_RENEWAL_MODES:
+        raise ValueError(
+            f"renewal_mode must be one of {sorted(ALLOWED_RENEWAL_MODES)}, got {renewal_mode!r}"
+        )
     mode = renewal_mode.strip().lower()
 
     if consent_threshold_pct is not None:
@@ -448,13 +488,17 @@ def analyze_ownership_fragmentation(
         }
 
     parsed: list[dict[str, Any]] = []
+    seen_parcel_ids: set[str] = set()
     for idx, rec in enumerate(items):
         if not isinstance(rec, dict):
             raise ValueError(f"ownership record #{idx} must be a dict")
         raw_pid = rec.get("parcel_id")
-        if raw_pid is None or isinstance(raw_pid, bool) or not str(raw_pid).strip():
+        if not isinstance(raw_pid, str) or not raw_pid.strip():
             raise ValueError(f"ownership record #{idx} missing valid parcel_id")
-        parcel_id = str(raw_pid).strip()
+        parcel_id = raw_pid.strip()
+        if parcel_id in seen_parcel_ids:
+            raise ValueError(f"DUPLICATE_PARCEL_ID:{parcel_id}")
+        seen_parcel_ids.add(parcel_id)
 
         raw_cls = rec.get("ownership_class")
         if not isinstance(raw_cls, str) or raw_cls.strip() not in ALLOWED_OWNERSHIP_CLASSES:
@@ -471,7 +515,12 @@ def analyze_ownership_fragmentation(
         household_count = (
             0
             if raw_hh is None
-            else _parse_int(raw_hh, f"records[{parcel_id}].household_count", min_val=0)
+            else _parse_int(
+                raw_hh,
+                f"records[{parcel_id}].household_count",
+                min_val=0,
+                max_val=_MAX_INT64,
+            )
         )
         raw_consent = rec.get("consent_rate_pct")
         consent_rate_pct = (
@@ -494,7 +543,7 @@ def analyze_ownership_fragmentation(
 
     total_area_m2 = sum(r["area_m2"] for r in parsed)
     total_households = sum(r["household_count"] for r in parsed)
-    households_per_ha = total_households / (total_area_m2 / 10_000.0)
+    households_per_ha = (total_households * 10_000.0) / total_area_m2
 
     class_areas: dict[str, float] = {}
     for r in parsed:
@@ -641,24 +690,36 @@ def _default_absorption_weights(horizon_years: int) -> list[float]:
     return weights
 
 
-def _normalize_schedule(
+def _validate_raw_schedule(
     raw: list[float] | tuple[float, ...] | None,
     field: str,
-    horizon_years: int,
-    default_fn,
-) -> list[float]:
-    n = horizon_years + 1
+    horizon_years: int | None,
+) -> list[float] | None:
     if raw is None:
-        return default_fn(horizon_years)
+        return None
     if not isinstance(raw, (list, tuple)) or len(raw) == 0:
         raise ValueError(f"{field} must be a non-empty list of non-negative weights")
-    if len(raw) > n:
-        raise ValueError(f"{field} length ({len(raw)}) exceeds horizon_years + 1 ({n})")
+    if horizon_years is not None and len(raw) > horizon_years + 1:
+        raise ValueError(f"{field} length ({len(raw)}) exceeds horizon_years + 1 ({horizon_years + 1})")
     parsed = [_parse_finite_float(v, f"{field}[{i}]", min_val=0.0) for i, v in enumerate(raw)]
     total = sum(parsed)
     if total <= 0.0:
         raise ValueError(f"{field} must sum to a positive number")
-    normalized = [v / total for v in parsed]
+    return [v / total for v in parsed]
+
+
+def _normalize_schedule(
+    raw: list[float] | tuple[float, ...] | None,
+    field: str,
+    horizon_years: int | None,
+    default_fn,
+) -> list[float] | None:
+    normalized = _validate_raw_schedule(raw, field, horizon_years)
+    if horizon_years is None:
+        return None
+    if normalized is None:
+        return default_fn(horizon_years)
+    n = horizon_years + 1
     if len(normalized) < n:
         normalized.extend([0.0] * (n - len(normalized)))
     return normalized
@@ -687,49 +748,22 @@ def _pv_weight_sum(weights: list[float], rate: float) -> float:
     return sum(w / (base**t) for t, w in enumerate(weights))
 
 
-def _solve_irr_pct(cash_flows: list[float]) -> float | None:
-    """Deterministic bracketed bisection over [-50%, +200%] with <= 1e-7% tolerance."""
-    has_pos = any(cf > 1e-12 for cf in cash_flows)
-    has_neg = any(cf < -1e-12 for cf in cash_flows)
-    if not (has_pos and has_neg):
-        return None
+def _opposite_signs(a: float, b: float) -> bool:
+    return (a < 0.0) != (b < 0.0)
 
-    f_lo = _npv_at_rate(cash_flows, _IRR_MIN)
-    f_hi = _npv_at_rate(cash_flows, _IRR_MAX)
-    if abs(f_lo) <= 1e-9:
-        return round(_IRR_MIN * 100.0, 8)
-    if abs(f_hi) <= 1e-9:
-        return round(_IRR_MAX * 100.0, 8)
 
-    lo: float | None = None
-    hi: float | None = None
-    if f_lo * f_hi < 0.0:
-        lo, hi = _IRR_MIN, _IRR_MAX
-    else:
-        steps = 250
-        step = (_IRR_MAX - _IRR_MIN) / steps
-        prev_r = _IRR_MIN
-        prev_f = f_lo
-        for i in range(1, steps + 1):
-            cur_r = _IRR_MIN + i * step
-            cur_f = _npv_at_rate(cash_flows, cur_r)
-            if abs(cur_f) <= 1e-9:
-                return _clean_zero(round(cur_r * 100.0, 8))
-            if prev_f * cur_f < 0.0:
-                lo, hi = prev_r, cur_r
-                f_lo = prev_f
-                break
-            prev_r, prev_f = cur_r, cur_f
-
-    if lo is None or hi is None:
-        return None
-
+def _bisect_irr_bracket(
+    scaled_cfs: list[float],
+    lo: float,
+    hi: float,
+    f_lo: float,
+) -> float:
     for _ in range(100):
         mid = 0.5 * (lo + hi)
-        f_mid = _npv_at_rate(cash_flows, mid)
-        if abs(f_mid) <= 1e-9 or (hi - lo) <= _IRR_TOL:
+        f_mid = _npv_at_rate(scaled_cfs, mid)
+        if f_mid == 0.0 or (hi - lo) <= _IRR_TOL:
             return _clean_zero(round(mid * 100.0, 8))
-        if f_lo * f_mid <= 0.0:
+        if _opposite_signs(f_lo, f_mid):
             hi = mid
         else:
             lo = mid
@@ -737,25 +771,89 @@ def _solve_irr_pct(cash_flows: list[float]) -> float | None:
     return _clean_zero(round(0.5 * (lo + hi) * 100.0, 8))
 
 
+def _solve_irr_pct(cash_flows: list[float]) -> float | None:
+    """Deterministic scale-invariant bracketed bisection over [-50%, +200%]."""
+    scale = max((abs(cf) for cf in cash_flows), default=0.0)
+    if scale == 0.0:
+        return None
+
+    scaled = [cf / scale for cf in cash_flows]
+    f_tol = 1e-12
+    has_pos = any(c > f_tol for c in scaled)
+    has_neg = any(c < -f_tol for c in scaled)
+    if not (has_pos and has_neg):
+        return None
+
+    steps = 500
+    step = (_IRR_MAX - _IRR_MIN) / steps
+    rs = [_IRR_MIN + i * step for i in range(steps)]
+    rs.append(_IRR_MAX)
+    fs = [_npv_at_rate(scaled, rv) for rv in rs]
+
+    inv_candidates: list[tuple[str, Any]] = []
+    other_candidates: list[tuple[str, Any]] = []
+
+    for i, (rv, fv) in enumerate(zip(rs, fs)):
+        if abs(fv) <= f_tol:
+            if (
+                fv != 0.0
+                and 0 < i < steps
+                and abs(fs[i - 1]) > f_tol
+                and abs(fs[i + 1]) > f_tol
+                and _opposite_signs(fs[i - 1], fs[i + 1])
+            ):
+                if fs[i - 1] > 0.0 and fs[i + 1] < 0.0:
+                    inv_candidates.append(("bracket", (rs[i - 1], rs[i + 1], fs[i - 1])))
+                else:
+                    other_candidates.append(("bracket", (rs[i - 1], rs[i + 1], fs[i - 1])))
+            else:
+                left_pos = i > 0 and fs[i - 1] > f_tol
+                right_neg = i < steps and fs[i + 1] < -f_tol
+                if left_pos or right_neg:
+                    inv_candidates.append(("exact", rv))
+                else:
+                    other_candidates.append(("exact", rv))
+        if i < steps:
+            nxt = fs[i + 1]
+            if abs(fv) > f_tol and abs(nxt) > f_tol and _opposite_signs(fv, nxt):
+                if fv > 0.0 and nxt < 0.0:
+                    inv_candidates.append(("bracket", (rv, rs[i + 1], fv)))
+                else:
+                    other_candidates.append(("bracket", (rv, rs[i + 1], fv)))
+
+    chosen = inv_candidates[0] if inv_candidates else (other_candidates[0] if other_candidates else None)
+    if chosen is None:
+        return None
+    kind, payload = chosen
+    if kind == "exact":
+        return _clean_zero(round(float(payload) * 100.0, 8))
+    lo, hi, f_lo = payload
+    return _bisect_irr_bracket(scaled, lo, hi, f_lo)
+
+
 def _solve_dynamic_payback_years(
     discounted_cfs: list[float],
     cumulative_discounted_cfs: list[float],
 ) -> float | None:
     """Exact linear interpolation when cumulative discounted CF crosses from < 0 to >= 0."""
-    if not cumulative_discounted_cfs or cumulative_discounted_cfs[-1] < -1e-9:
+    if not cumulative_discounted_cfs:
         return None
-    if all(c >= -1e-9 for c in cumulative_discounted_cfs):
+    scale = max((abs(c) for c in discounted_cfs), default=0.0)
+    tol = 1e-12 * scale
+    if cumulative_discounted_cfs[-1] < -tol:
+        return None
+    if all(c >= -tol for c in cumulative_discounted_cfs):
         return 0.0
 
     last_neg = -1
     for t, cum in enumerate(cumulative_discounted_cfs):
-        if cum < -1e-9:
+        if cum < -tol:
             last_neg = t
     if last_neg < 0 or last_neg >= len(discounted_cfs) - 1:
         return None
 
     dcf_next = discounted_cfs[last_neg + 1]
-    if dcf_next <= 1e-12:
+    if dcf_next <= tol:
         return None
     frac = (-cumulative_discounted_cfs[last_neg]) / dcf_next
     return round(last_neg + min(1.0, max(0.0, frac)), 6)
@@ -938,23 +1036,21 @@ def solve_renewal_proforma(
         else _parse_finite_float(locked_max_far, "locked_max_far", min_val=0.0, strict_min=True)
     )
 
-    # Validate phasing/absorption schedules if horizon_years is available
+    # Validate phasing/absorption weights BEFORE missing-input checks (length check gated on horizon_years)
     horizon_opt = validated_required["horizon_years"]
-    phasing_opt: list[float] | None = None
-    absorption_opt: list[float] | None = None
-    if isinstance(horizon_opt, int):
-        phasing_opt = _normalize_schedule(
-            phasing_weights,
-            "phasing_weights",
-            horizon_opt,
-            _default_phasing_weights,
-        )
-        absorption_opt = _normalize_schedule(
-            absorption_weights,
-            "absorption_weights",
-            horizon_opt,
-            _default_absorption_weights,
-        )
+    horizon_int = horizon_opt if isinstance(horizon_opt, int) else None
+    phasing_opt = _normalize_schedule(
+        phasing_weights,
+        "phasing_weights",
+        horizon_int,
+        _default_phasing_weights,
+    )
+    absorption_opt = _normalize_schedule(
+        absorption_weights,
+        "absorption_weights",
+        horizon_int,
+        _default_absorption_weights,
+    )
 
     # Resolve L6-A locked planning conditions (strictly read-only)
     caller_cond = {"max_far": explicit_locked_far} if explicit_locked_far is not None else {}
@@ -1124,22 +1220,45 @@ def solve_renewal_proforma(
     current_far = new_gfa / site_area
     total_site_far = (new_gfa + renovate_gfa) / site_area
 
+    net_cfs = calc["net_cfs"]
+    cf_scale = max((abs(cf) for cf in net_cfs), default=0.0)
+    npv_tol = 1e-12 * cf_scale
+
     if resolved_locked_far is None:
         feasible_under_locked_far: bool | None = None
     elif break_even_far is not None:
         feasible_under_locked_far = bool(break_even_far <= resolved_locked_far + 1e-6)
-    elif npv_cny >= -1e-9:
+    elif npv_cny >= -npv_tol:
         feasible_under_locked_far = bool(total_site_far <= resolved_locked_far + 1e-6)
     else:
         feasible_under_locked_far = False
 
     # 5. Status & Actionable Levers
-    irr_ok = (
-        True
-        if target_irr is None
-        else (irr_pct is not None and irr_pct >= target_irr - 1e-9)
-    )
-    if npv_cny >= -1e-9 and irr_ok:
+    if target_irr is None:
+        irr_ok = True
+        npv_at_target = 0.0
+    else:
+        npv_at_target = _npv_at_rate(net_cfs, target_irr / 100.0)
+        npv_at_irr_max = _npv_at_rate(net_cfs, _IRR_MAX)
+        all_nonneg_pos = (
+            cf_scale > 0.0
+            and min(net_cfs) >= -npv_tol
+            and max(net_cfs) > npv_tol
+        )
+        if all_nonneg_pos:
+            irr_ok = True
+        elif irr_pct is not None:
+            irr_ok = (irr_pct >= target_irr - 1e-9) or (
+                npv_at_target >= -npv_tol and npv_at_irr_max > npv_tol
+            )
+        else:
+            irr_ok = (
+                cf_scale > 0.0
+                and npv_at_target >= -npv_tol
+                and npv_at_irr_max > npv_tol
+            )
+
+    if npv_cny >= -npv_tol and irr_ok:
         status = "ok"
         reason_code = "OK"
         needed_subsidy = 0.0
@@ -1149,11 +1268,7 @@ def solve_renewal_proforma(
         status = "blocked"
         reason_code = "FINANCIAL_DEFICIT_UNBALANCED"
         deficit_disc = max(0.0, -npv_cny)
-        deficit_target = (
-            max(0.0, -_npv_at_rate(calc["net_cfs"], target_irr / 100.0))
-            if target_irr is not None
-            else 0.0
-        )
+        deficit_target = max(0.0, -npv_at_target) if target_irr is not None else 0.0
         raw_subsidy = max(deficit_disc, deficit_target)
         needed_subsidy = math.ceil(raw_subsidy * 100.0) / 100.0 if raw_subsidy > 0.0 else 0.0
 
@@ -1166,9 +1281,17 @@ def solve_renewal_proforma(
             pv_capex_target = total_capex * _pv_weight_sum(phasing, target_irr / 100.0)
             if pv_capex_target > 0.0:
                 pct_candidates.append((deficit_target / pv_capex_target) * 100.0)
-        needed_cost_reduction_pct = (
-            round(max(pct_candidates), 2) if pct_candidates else None
-        )
+        if pct_candidates:
+            raw_pct = max(pct_candidates)
+            if raw_pct <= 100.0 + 1e-9:
+                needed_cost_reduction_pct = min(
+                    100.0,
+                    math.ceil(raw_pct * 100.0 - 1e-9) / 100.0,
+                )
+            else:
+                needed_cost_reduction_pct = None
+        else:
+            needed_cost_reduction_pct = None
 
         shortfall_rates: list[float] = []
         if deficit_disc > 0.0:
@@ -1262,8 +1385,8 @@ class RenewalProFormaStore:
             "title": row[2],
             "status": row[3],
             "reason_code": row[4],
-            "inputs": json.loads(row[5]),
-            "result": json.loads(row[6]),
+            "inputs": _safe_json_dict(row[5]),
+            "result": _safe_json_dict(row[6]),
             "model_digest": row[7],
             "created_by": row[8],
             "note": row[9],
@@ -1279,6 +1402,7 @@ class RenewalProFormaStore:
         created_by: str = "human_ui",
         note: str | None = None,
         model_id: str | None = None,
+        overwrite: bool = False,
     ) -> dict[str, Any]:
         if not isinstance(title, str) or not title.strip():
             raise StoreError("INVALID_MODEL_TITLE")
@@ -1286,10 +1410,16 @@ class RenewalProFormaStore:
             raise StoreError("INVALID_MODEL_INPUTS")
         if not isinstance(result, dict):
             raise StoreError("INVALID_MODEL_RESULT")
+        if not isinstance(overwrite, bool):
+            raise StoreError("INVALID_OVERWRITE_FLAG")
         actor = _clean_actor(created_by, "INVALID_CREATED_BY")
         clean_title = title.strip()[:120]
         clean_note = _clean_opt_text(note, 500)
-        mid = _check_ref(model_id, "INVALID_MODEL_ID") if model_id else f"pf_{uuid4().hex[:12]}"
+        mid = (
+            _check_ref(model_id, "INVALID_MODEL_ID")
+            if model_id is not None
+            else f"pf_{uuid4().hex[:12]}"
+        )
 
         status = str(result.get("status") or "unknown")[:40]
         reason_code = str(result.get("reason_code") or "UNKNOWN")[:64]
@@ -1304,38 +1434,68 @@ class RenewalProFormaStore:
                 _init_renewal_tables(db)
                 db.execute("BEGIN TRANSACTION")
                 try:
-                    db.execute(
-                        """
-                        INSERT INTO renewal_proforma_models(
-                            project_id, model_id, title, status, reason_code,
-                            inputs_json, result_json, model_digest, created_by,
-                            note, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT (project_id, model_id) DO UPDATE SET
-                            title = excluded.title,
-                            status = excluded.status,
-                            reason_code = excluded.reason_code,
-                            inputs_json = excluded.inputs_json,
-                            result_json = excluded.result_json,
-                            model_digest = excluded.model_digest,
-                            created_by = excluded.created_by,
-                            note = excluded.note,
-                            created_at = excluded.created_at
-                        """,
-                        [
-                            self.project_id,
-                            mid,
-                            clean_title,
-                            status,
-                            reason_code,
-                            inputs_json,
-                            result_json,
-                            model_digest,
-                            actor,
-                            clean_note,
-                            now,
-                        ],
-                    )
+                    if not overwrite:
+                        exists = db.execute(
+                            "SELECT 1 FROM renewal_proforma_models WHERE project_id = ? AND model_id = ?",
+                            [self.project_id, mid],
+                        ).fetchone()
+                        if exists is not None:
+                            raise StoreError("DUPLICATE_MODEL_ID", 409)
+                        db.execute(
+                            """
+                            INSERT INTO renewal_proforma_models(
+                                project_id, model_id, title, status, reason_code,
+                                inputs_json, result_json, model_digest, created_by,
+                                note, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            [
+                                self.project_id,
+                                mid,
+                                clean_title,
+                                status,
+                                reason_code,
+                                inputs_json,
+                                result_json,
+                                model_digest,
+                                actor,
+                                clean_note,
+                                now,
+                            ],
+                        )
+                    else:
+                        db.execute(
+                            """
+                            INSERT INTO renewal_proforma_models(
+                                project_id, model_id, title, status, reason_code,
+                                inputs_json, result_json, model_digest, created_by,
+                                note, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT (project_id, model_id) DO UPDATE SET
+                                title = excluded.title,
+                                status = excluded.status,
+                                reason_code = excluded.reason_code,
+                                inputs_json = excluded.inputs_json,
+                                result_json = excluded.result_json,
+                                model_digest = excluded.model_digest,
+                                created_by = excluded.created_by,
+                                note = excluded.note,
+                                created_at = excluded.created_at
+                            """,
+                            [
+                                self.project_id,
+                                mid,
+                                clean_title,
+                                status,
+                                reason_code,
+                                inputs_json,
+                                result_json,
+                                model_digest,
+                                actor,
+                                clean_note,
+                                now,
+                            ],
+                        )
                     db.execute("COMMIT")
                 except Exception:
                     _safe_rollback(db)
@@ -1354,8 +1514,10 @@ class RenewalProFormaStore:
             "created_at": now,
         }
 
-    def list_models(self) -> list[dict[str, Any]]:
+    def list_models(self, *, limit: int = 100) -> list[dict[str, Any]]:
         """Strictly read-only query; never runs DDL or mutates `harness-proposals.duckdb`."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 500):
+            raise StoreError("INVALID_LIMIT")
         with _DB_LOCK:
             path = _db_path(self.folder)
             if not path.exists():
@@ -1371,8 +1533,9 @@ class RenewalProFormaStore:
                     FROM renewal_proforma_models
                     WHERE project_id = ?
                     ORDER BY created_at ASC, model_id ASC
+                    LIMIT ?
                     """,
-                    [self.project_id],
+                    [self.project_id, limit],
                 ).fetchall()
                 return [self._row_to_dict(r) for r in rows]
 

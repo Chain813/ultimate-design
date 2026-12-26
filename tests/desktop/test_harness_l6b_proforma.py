@@ -11,8 +11,10 @@ import pytest
 
 from desktop.backend.harness_district.renewal_proforma import (
     ALLOWED_OWNERSHIP_CLASSES,
+    ALLOWED_RENEWAL_MODES,
     ParcelOwnershipStore,
     RenewalProFormaStore,
+    _solve_irr_pct,
     analyze_ownership_fragmentation,
     solve_renewal_proforma,
 )
@@ -728,3 +730,358 @@ def test_ownership_and_proforma_stores_readonly_immutability_and_transactions(tm
     assert fetched["result"]["npv_cny"] == pytest.approx(result["npv_cny"])
     assert own_store.list_records()[0]["parcel_id"] == "P-01"
     assert _file_sha256(db_path) == sha_after_writes
+
+
+def test_irr_ok_high_irr_over_200_and_all_positive_inflows_and_multi_sign_subsidy():
+    # 1. IRR = +300% (> +200% upper search bound, so irr_pct is None) MUST pass min_target_irr_pct=15%
+    high_irr = solve_renewal_proforma(
+        site_area_m2=10_000.0,
+        demolish_gfa_m2=0.0,
+        retain_renovate_gfa_m2=0.0,
+        new_build_gfa_m2=10_000.0,
+        relocation_cost_per_m2=0.0,
+        renovation_cost_per_m2=0.0,
+        new_build_cost_per_m2=10_000.0,
+        sale_price_per_m2=40_000.0,
+        annual_rent_per_m2=0.0,
+        discount_rate_pct=8.0,
+        horizon_years=1,
+        phasing_weights=[1.0, 0.0],
+        absorption_weights=[0.0, 1.0],
+        min_target_irr_pct=15.0,
+    )
+    assert high_irr["irr_pct"] is None
+    assert high_irr["npv_cny"] > 0.0
+    assert high_irr["status"] == "ok"
+    assert high_irr["reason_code"] == "OK"
+
+    # 2. All-nonnegative stream with positive inflow (0 cost, positive sales) MUST pass min_target_irr_pct
+    all_pos = solve_renewal_proforma(
+        site_area_m2=10_000.0,
+        demolish_gfa_m2=0.0,
+        retain_renovate_gfa_m2=0.0,
+        new_build_gfa_m2=10_000.0,
+        relocation_cost_per_m2=0.0,
+        renovation_cost_per_m2=0.0,
+        new_build_cost_per_m2=0.0,
+        sale_price_per_m2=10_000.0,
+        annual_rent_per_m2=0.0,
+        discount_rate_pct=8.0,
+        horizon_years=1,
+        phasing_weights=[1.0, 0.0],
+        absorption_weights=[0.0, 1.0],
+        min_target_irr_pct=15.0,
+    )
+    assert all_pos["irr_pct"] is None
+    assert all_pos["status"] == "ok"
+
+    # 3. All-zero, all-negative, and sub--50% IRR (-75%) remain blocked under min_target_irr_pct
+    for build_c, sale_p, target in [
+        (0.0, 0.0, 10.0),
+        (10_000.0, 0.0, 10.0),
+        (10_000.0, 2_500.0, -40.0),
+    ]:
+        blk = solve_renewal_proforma(
+            site_area_m2=10_000.0,
+            demolish_gfa_m2=0.0,
+            retain_renovate_gfa_m2=0.0,
+            new_build_gfa_m2=10_000.0,
+            relocation_cost_per_m2=0.0,
+            renovation_cost_per_m2=0.0,
+            new_build_cost_per_m2=build_c,
+            sale_price_per_m2=sale_p,
+            annual_rent_per_m2=0.0,
+            discount_rate_pct=8.0,
+            horizon_years=1,
+            phasing_weights=[1.0, 0.0],
+            absorption_weights=[0.0, 1.0],
+            min_target_irr_pct=target,
+        )
+        assert blk["status"] == "blocked"
+        assert blk["reason_code"] == "FINANCIAL_DEFICIT_UNBALANCED"
+
+    # 4. Multi-sign-change phased project with large t=0 needed_subsidy_cny roundtrip MUST return status="ok"
+    phased_kwargs = {
+        "site_area_m2": 10_000.0,
+        "demolish_gfa_m2": 15_000.0,
+        "retain_renovate_gfa_m2": 0.0,
+        "new_build_gfa_m2": 20_000.0,
+        "relocation_cost_per_m2": 20_000.0,
+        "renovation_cost_per_m2": 0.0,
+        "new_build_cost_per_m2": 10_000.0,
+        "sale_price_per_m2": 12_000.0,
+        "annual_rent_per_m2": 0.0,
+        "discount_rate_pct": 8.0,
+        "horizon_years": 4,
+        "phasing_weights": [0.4, 0.35, 0.25, 0.0, 0.0],
+        "absorption_weights": [0.0, 0.0, 0.3, 0.4, 0.3],
+        "min_target_irr_pct": 15.0,
+    }
+    phased_blk = solve_renewal_proforma(**phased_kwargs)
+    assert phased_blk["status"] == "blocked"
+    assert phased_blk["needed_subsidy_cny"] > 0.0
+    phased_sub = solve_renewal_proforma(
+        **phased_kwargs,
+        government_subsidy_cny=phased_blk["needed_subsidy_cny"],
+    )
+    assert phased_sub["cash_flow_table"][0]["net_cf_cny"] > 0.0
+    assert phased_sub["cash_flow_table"][1]["net_cf_cny"] < 0.0
+    assert phased_sub["status"] == "ok"
+
+
+def test_irr_scale_invariance_small_and_large_cashflows():
+    # Small-scale cash flows must not trip absolute 1e-9 endpoint/zero tolerance
+    assert _solve_irr_pct([-1e-9, 2e-9]) == pytest.approx(100.0, abs=1e-6)
+    assert _solve_irr_pct([-1e-9, 1.5e-9]) == pytest.approx(50.0, abs=1e-6)
+
+    # Large-scale long-horizon (50 yr) cash flows must not overflow float64 sign products
+    long_cfs = [-1e15] + [0.0] * 49 + [2e15]
+    expected_50yr = ((2.0 ** (1.0 / 50.0)) - 1.0) * 100.0
+    assert _solve_irr_pct(long_cfs) == pytest.approx(expected_50yr, abs=1e-5)
+
+    # Multi-sign-change cash flow with both +->- (50%) and -->+ (100%) prefers investment +->- root
+    # NPV(r) = 100 - 350/(1+r) + 300/(1+r)^2 = 100*(1 - 1.5x)*(1 - 2x) => roots r=50% (+->-) and r=100% (-->+)
+    assert _solve_irr_pct([100.0, -350.0, 300.0]) == pytest.approx(50.0, abs=1e-5)
+
+
+def test_needed_cost_reduction_pct_ceil_roundtrip_and_zero_discount_rate():
+    # Exact raw_pct = 2.344% at discount_rate_pct=0.0: ceil gives 2.35% (old round() gave 2.34% -> still blocked)
+    kwargs = {
+        "site_area_m2": 10_000.0,
+        "demolish_gfa_m2": 0.0,
+        "retain_renovate_gfa_m2": 0.0,
+        "new_build_gfa_m2": 10_000.0,
+        "relocation_cost_per_m2": 0.0,
+        "renovation_cost_per_m2": 0.0,
+        "new_build_cost_per_m2": 10_000.0,
+        "sale_price_per_m2": 9_765.6,
+        "annual_rent_per_m2": 0.0,
+        "discount_rate_pct": 0.0,
+        "horizon_years": 1,
+        "phasing_weights": [1.0, 0.0],
+        "absorption_weights": [0.0, 1.0],
+    }
+    res = solve_renewal_proforma(**kwargs)
+    assert res["status"] == "blocked"
+    assert res["npv_cny"] == pytest.approx(res["net_profit_cny"], abs=0.01)
+    assert res["needed_cost_reduction_pct"] == pytest.approx(2.35, abs=1e-6)
+
+    # Applying needed_cost_reduction_pct to CapEx deterministically balances NPV >= 0 & status="ok"
+    cut = 1.0 - res["needed_cost_reduction_pct"] / 100.0
+    cut_kwargs = dict(kwargs)
+    cut_kwargs["new_build_cost_per_m2"] = kwargs["new_build_cost_per_m2"] * cut
+    cut_res = solve_renewal_proforma(**cut_kwargs)
+    assert cut_res["npv_cny"] >= 0.0
+    assert cut_res["status"] == "ok"
+
+    # Zero revenue -> needed_cost_reduction_pct clamped at 100.0 (never > 100.0)
+    zero_rev = dict(kwargs)
+    zero_rev["sale_price_per_m2"] = 0.0
+    zr_res = solve_renewal_proforma(**zero_rev)
+    assert zr_res["needed_cost_reduction_pct"] == pytest.approx(100.0)
+
+
+def test_validation_edge_cases_weights_overflow_and_renewal_mode():
+    # Invalid weights must raise ValueError BEFORE missing-input check even when horizon_years=None
+    for bad_kw in [
+        {"phasing_weights": [-0.1, 1.1]},
+        {"phasing_weights": [0.0, 0.0]},
+        {"phasing_weights": "invalid"},
+        {"absorption_weights": [-1.0, 2.0]},
+        {"absorption_weights": []},
+    ]:
+        with pytest.raises(ValueError):
+            solve_renewal_proforma(horizon_years=None, sale_price_per_m2=None, **bad_kw)
+
+    # Giant int causing float(val) OverflowError must raise ValueError cleanly
+    kwargs = _base_proforma_kwargs()
+    kwargs["sale_price_per_m2"] = 10**400
+    with pytest.raises(ValueError):
+        solve_renewal_proforma(**kwargs)
+
+    # Explicit ALLOWED_RENEWAL_MODES rejects typos like "full_demolish"
+    assert "full_demolition" in ALLOWED_RENEWAL_MODES
+    assert "organic_mixed" in ALLOWED_RENEWAL_MODES
+    with pytest.raises(ValueError):
+        analyze_ownership_fragmentation([], renewal_mode="full_demolish")
+
+    # Duplicate parcel_id and non-string parcel_id rejected in analyze_ownership_fragmentation
+    with pytest.raises(ValueError, match="DUPLICATE_PARCEL_ID"):
+        analyze_ownership_fragmentation([
+            {
+                "parcel_id": "P-01",
+                "ownership_class": "state_owned_granted",
+                "area_m2": 2_000.0,
+                "household_count": 0,
+                "consent_rate_pct": 100.0,
+            },
+            {
+                "parcel_id": "P-01",
+                "ownership_class": "collective_construction",
+                "area_m2": 3_000.0,
+                "household_count": 10,
+                "consent_rate_pct": 90.0,
+            },
+        ])
+
+    with pytest.raises(ValueError):
+        analyze_ownership_fragmentation([
+            {
+                "parcel_id": 123,
+                "ownership_class": "state_owned_granted",
+                "area_m2": 2_000.0,
+                "household_count": 0,
+                "consent_rate_pct": 100.0,
+            }
+        ])
+
+
+def test_stores_hardening_duplicates_malformed_json_limits_and_types(tmp_path: Path):
+    import duckdb
+
+    pid = "proj_l6b_hardening"
+    own_store = ParcelOwnershipStore(tmp_path, pid)
+    pf_store = RenewalProFormaStore(tmp_path, pid)
+
+    # 1. ParcelOwnershipStore: duplicate parcel_id in batch, non-string parcel_id, overflow float & int64
+    with pytest.raises(StoreError) as dup_exc:
+        own_store.upsert_records(
+            [
+                {
+                    "parcel_id": "P-01",
+                    "ownership_class": "state_owned_granted",
+                    "area_m2": 2_000.0,
+                    "household_count": 0,
+                    "consent_rate_pct": 100.0,
+                },
+                {
+                    "parcel_id": "P-01",
+                    "ownership_class": "collective_construction",
+                    "area_m2": 3_000.0,
+                    "household_count": 5,
+                    "consent_rate_pct": 90.0,
+                },
+            ],
+            verified_by="surveyor_wang",
+        )
+    assert dup_exc.value.code == "DUPLICATE_PARCEL_ID"
+
+    with pytest.raises(StoreError) as non_str_exc:
+        own_store.upsert_records(
+            [
+                {
+                    "parcel_id": 123,
+                    "ownership_class": "state_owned_granted",
+                    "area_m2": 2_000.0,
+                    "household_count": 0,
+                    "consent_rate_pct": 100.0,
+                }
+            ],
+            verified_by="surveyor_wang",
+        )
+    assert non_str_exc.value.code == "INVALID_PARCEL_ID"
+
+    with pytest.raises(StoreError) as get_non_str:
+        own_store.get_record(123)  # type: ignore[arg-type]
+    assert get_non_str.value.code == "INVALID_PARCEL_ID"
+
+    with pytest.raises(StoreError) as overflow_exc:
+        own_store.upsert_records(
+            [
+                {
+                    "parcel_id": "P-OVF",
+                    "ownership_class": "state_owned_granted",
+                    "area_m2": 10**400,
+                    "household_count": 0,
+                    "consent_rate_pct": 100.0,
+                }
+            ],
+            verified_by="surveyor_wang",
+        )
+    assert overflow_exc.value.code == "INVALID_AREA_M2"
+
+    for field, code in [
+        ("household_count", "INVALID_HOUSEHOLD_COUNT"),
+        ("owner_count", "INVALID_OWNER_COUNT"),
+    ]:
+        rec = {
+            "parcel_id": "P-BIG",
+            "ownership_class": "state_owned_granted",
+            "area_m2": 2_000.0,
+            "household_count": 0,
+            "consent_rate_pct": 100.0,
+            field: 2**63,
+        }
+        with pytest.raises(StoreError) as int_exc:
+            own_store.upsert_records([rec], verified_by="surveyor_wang")
+        assert int_exc.value.code == code
+
+    # 2. RenewalProFormaStore: duplicate model_id -> 409, overwrite=True works, limit validation, corrupt JSON safe
+    inputs = _base_proforma_kwargs()
+    result = solve_renewal_proforma(**inputs)
+    m1 = pf_store.save_model(
+        title="Model One",
+        inputs=inputs,
+        result=result,
+        created_by="planner_chen",
+        model_id="pf_fixed_01",
+    )
+    assert m1["model_id"] == "pf_fixed_01"
+
+    with pytest.raises(StoreError) as dup_model_exc:
+        pf_store.save_model(
+            title="Duplicate Attempt",
+            inputs=inputs,
+            result=result,
+            created_by="planner_chen",
+            model_id="pf_fixed_01",
+        )
+    assert dup_model_exc.value.code == "DUPLICATE_MODEL_ID"
+    assert dup_model_exc.value.status_code == 409
+
+    m1_updated = pf_store.save_model(
+        title="Model One Updated",
+        inputs=inputs,
+        result=result,
+        created_by="planner_chen",
+        model_id="pf_fixed_01",
+        overwrite=True,
+    )
+    assert m1_updated["title"] == "Model One Updated"
+
+    pf_store.save_model(
+        title="Model Two",
+        inputs=inputs,
+        result=result,
+        created_by="planner_chen",
+        model_id="pf_fixed_02",
+    )
+    assert len(pf_store.list_models(limit=1)) == 1
+    assert len(pf_store.list_models(limit=10)) == 2
+    for bad_limit in [True, False, 0, -1, 501, "10"]:
+        with pytest.raises(StoreError) as lim_exc:
+            pf_store.list_models(limit=bad_limit)  # type: ignore[arg-type]
+        assert lim_exc.value.code == "INVALID_LIMIT"
+
+    # Corrupt JSON directly in DuckDB and verify read methods degrade safely without raising JSONDecodeError
+    db_path = tmp_path / "harness-proposals.duckdb"
+    con = duckdb.connect(str(db_path))
+    try:
+        con.execute(
+            """
+            UPDATE renewal_proforma_models
+            SET inputs_json = '{malformed', result_json = 'truncated'
+            WHERE project_id = ? AND model_id = ?
+            """,
+            [pid, "pf_fixed_01"],
+        )
+    finally:
+        con.close()
+
+    corrupt_one = pf_store.get_model("pf_fixed_01")
+    assert corrupt_one is not None
+    assert corrupt_one["inputs"] == {}
+    assert corrupt_one["result"] == {}
+    all_models = pf_store.list_models()
+    assert len(all_models) == 2
+
