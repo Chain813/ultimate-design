@@ -271,49 +271,62 @@ export function DynamicHealthView({ project, active = true, onOverlay }: Dynamic
   }, [projectId]);
 
   // Read-only scorecard loader
-  const fetchScorecard = useCallback(async (targetProjectId: string, hydrateExisting: boolean) => {
-    if (!targetProjectId) return;
-    scorecardCtrlRef.current?.abort();
-    const ctrl = new AbortController();
-    scorecardCtrlRef.current = ctrl;
-    setScorecardLoading(true);
-    try {
-      const data = await getHealthScorecard(targetProjectId, ctrl.signal);
-      if (ctrl.signal.aborted || activeProjectRef.current !== targetProjectId) return;
-      setScorecard(data);
-      if (data.latest_transit_feed) {
-        setLatestFeed(data.latest_transit_feed);
-      }
-      if (Array.isArray(data.morphology_epochs)) {
-        setMorphologyEpochs(
-          [...data.morphology_epochs].sort((a, b) => a.epoch_year - b.epoch_year),
-        );
-      }
-      if (hydrateExisting) {
-        if (data.transit_isochrone) setTransitResult((prev) => prev ?? data.transit_isochrone ?? null);
-        if (data.facility_e2sfca) setE2sfcaResult((prev) => prev ?? data.facility_e2sfca ?? null);
-        if (data.vitality_tidal) setVitalityResult((prev) => prev ?? data.vitality_tidal ?? null);
-        if (data.morphology_evolution) {
-          setMorphologyResult((prev) => prev ?? data.morphology_evolution ?? null);
+  const fetchScorecard = useCallback(
+    async (
+      targetProjectId: string,
+      mode: "hydrate_missing" | "replace" | "meta_only" = "hydrate_missing",
+    ) => {
+      if (!targetProjectId) return;
+      scorecardCtrlRef.current?.abort();
+      const ctrl = new AbortController();
+      scorecardCtrlRef.current = ctrl;
+      setScorecardLoading(true);
+      try {
+        const data = await getHealthScorecard(targetProjectId, ctrl.signal);
+        if (ctrl.signal.aborted || activeProjectRef.current !== targetProjectId) return;
+        setScorecard(data);
+        if (mode === "replace") {
+          setLatestFeed(data.latest_transit_feed ?? null);
+        } else if (data.latest_transit_feed) {
+          setLatestFeed(data.latest_transit_feed);
+        }
+        if (Array.isArray(data.morphology_epochs)) {
+          setMorphologyEpochs(
+            [...data.morphology_epochs].sort((a, b) => a.epoch_year - b.epoch_year),
+          );
+        }
+        if (mode === "replace") {
+          setTransitResult(data.transit_isochrone ?? null);
+          setE2sfcaResult(data.facility_e2sfca ?? null);
+          setVitalityResult(data.vitality_tidal ?? null);
+          setMorphologyResult(data.morphology_evolution ?? null);
+        } else if (mode === "hydrate_missing") {
+          if (data.transit_isochrone) setTransitResult((prev) => prev ?? data.transit_isochrone ?? null);
+          if (data.facility_e2sfca) setE2sfcaResult((prev) => prev ?? data.facility_e2sfca ?? null);
+          if (data.vitality_tidal) setVitalityResult((prev) => prev ?? data.vitality_tidal ?? null);
+          if (data.morphology_evolution) {
+            setMorphologyResult((prev) => prev ?? data.morphology_evolution ?? null);
+          }
+        }
+      } catch (e) {
+        if (ctrl.signal.aborted || isAbortError(e) || activeProjectRef.current !== targetProjectId) return;
+        setError(e instanceof Error ? e.message : "读取动态城乡体检总览失败。");
+      } finally {
+        if (scorecardCtrlRef.current === ctrl) {
+          scorecardCtrlRef.current = null;
+          setScorecardLoading(false);
         }
       }
-    } catch (e) {
-      if (ctrl.signal.aborted || isAbortError(e) || activeProjectRef.current !== targetProjectId) return;
-      setError(e instanceof Error ? e.message : "读取动态城乡体检总览失败。");
-    } finally {
-      if (scorecardCtrlRef.current === ctrl) {
-        scorecardCtrlRef.current = null;
-        setScorecardLoading(false);
-      }
-    }
-  }, []);
+    },
+    [],
+  );
 
   // Auto-fetch read-only scorecard upon entering the tab or switching project
   useEffect(() => {
     if (!active || !projectId) return;
     if (fetchedProjectRef.current === projectId) return;
     fetchedProjectRef.current = projectId;
-    void fetchScorecard(projectId, true);
+    void fetchScorecard(projectId, "hydrate_missing");
   }, [active, projectId, fetchScorecard]);
 
   // Derive normalized active overlay for the map
@@ -376,7 +389,7 @@ export function DynamicHealthView({ project, active = true, onOverlay }: Dynamic
           ? `已保存城市体检综合总览卡（编号 ${res.assessment_id ?? "已落盘"}）。`
           : `体检总览状态：${healthStatusMeta(res.status).label}（暂未落盘）。`,
       );
-      void fetchScorecard(reqProjectId, false);
+      void fetchScorecard(reqProjectId, "meta_only");
     } catch (e) {
       if (ctrl.signal.aborted || isAbortError(e) || activeProjectRef.current !== reqProjectId) return;
       setError(e instanceof Error ? e.message : "保存城市体检综合总览卡失败。");
@@ -392,16 +405,20 @@ export function DynamicHealthView({ project, active = true, onOverlay }: Dynamic
     const lower = file.name.toLowerCase();
     try {
       if (lower.endsWith(".zip")) {
+        if (file.size > 25 * 1024 * 1024) {
+          setError("GTFS 压缩包不能超过 25 MB。");
+          return;
+        }
         const buf = await file.arrayBuffer();
         setGtfsZipBase64(arrayBufferToBase64(buf));
-        setGtfsFileName(file.name);
+        setGtfsFileName(file.name.slice(0, 120));
         setTransitFeedInput("");
         setNotice(`已载入 GTFS 压缩包「${file.name}」，点击「上传公交线网」即可入库。`);
       } else {
         const text = await file.text();
         setTransitFeedInput(text);
         setGtfsZipBase64("");
-        setGtfsFileName(file.name);
+        setGtfsFileName(file.name.slice(0, 120));
         setNotice(`已载入线网文件「${file.name}」。`);
       }
     } catch {
@@ -429,12 +446,15 @@ export function DynamicHealthView({ project, active = true, onOverlay }: Dynamic
           project_id: reqProjectId,
           ...(parsed.transit_network ? { transit_network: parsed.transit_network } : {}),
           ...(parsed.gtfs_zip_base64 ? { gtfs_zip_base64: parsed.gtfs_zip_base64 } : {}),
-          ...(gtfsFileName ? { title: gtfsFileName } : {}),
+          ...(gtfsFileName ? { title: gtfsFileName.slice(0, 120) } : {}),
         },
         ctrl.signal,
       );
       if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setLatestFeed(res.feed);
+      setGtfsZipBase64("");
+      setGtfsFileName("");
+      setTransitFeedInput("");
       setNotice(
         `已入库公交线网（${res.feed.stop_count} 站 / ${res.feed.line_count} 线 / 轨交 ${res.feed.rail_stop_count} 站）。`,
       );
@@ -457,6 +477,9 @@ export function DynamicHealthView({ project, active = true, onOverlay }: Dynamic
     if (!flight) return;
     const { ctrl, reqProjectId } = flight;
     try {
+      const peakDep = departureTime.trim() || "08:00";
+      const offpeakDep = offpeakTime.trim() || "21:00";
+      const activeDeparture = periodMode === "offpeak" ? offpeakDep : peakDep;
       const payload: TransitIsochroneRequest = {
         project_id: reqProjectId,
         ...(latestFeed?.feed_id && !parsed.transit_network && !parsed.gtfs_zip_base64
@@ -464,9 +487,9 @@ export function DynamicHealthView({ project, active = true, onOverlay }: Dynamic
           : {}),
         ...(parsed.transit_network ? { transit_network: parsed.transit_network } : {}),
         ...(parsed.gtfs_zip_base64 ? { gtfs_zip_base64: parsed.gtfs_zip_base64 } : {}),
-        departure_time_hhmm: departureTime.trim() || "08:00",
-        peak_departure_hhmm: departureTime.trim() || "08:00",
-        offpeak_departure_hhmm: offpeakTime.trim() || "21:00",
+        departure_time_hhmm: activeDeparture,
+        peak_departure_hhmm: peakDep,
+        offpeak_departure_hhmm: offpeakDep,
         period_mode: periodMode,
         thresholds_min: [15, 30, 45],
         persist: true,
@@ -508,7 +531,7 @@ export function DynamicHealthView({ project, active = true, onOverlay }: Dynamic
     try {
       const payload: FacilityE2sfcaRequest = {
         project_id: reqProjectId,
-        categories: selectedCategories.length > 0 ? selectedCategories : ALL_CATEGORIES,
+        ...(selectedCategories.length > 0 ? { categories: selectedCategories } : {}),
         benchmark_mode: benchmarkMode,
         ...(demandParsed.value !== undefined ? { demand_zones: demandParsed.value } : {}),
         ...(facParsed.value !== undefined ? { facilities: facParsed.value } : {}),
@@ -765,7 +788,7 @@ export function DynamicHealthView({ project, active = true, onOverlay }: Dynamic
             data-testid="health-scorecard-refresh"
             className={button + " flex-1"}
             disabled={!projectId || scorecardLoading || !!busy}
-            onClick={() => void fetchScorecard(projectId, true)}
+            onClick={() => void fetchScorecard(projectId, "replace")}
           >
             <RefreshCw size={12} aria-hidden="true" className={scorecardLoading ? "animate-spin" : ""} />
             {scorecardLoading ? "读取中…" : "刷新只读总览"}
@@ -920,7 +943,11 @@ export function DynamicHealthView({ project, active = true, onOverlay }: Dynamic
               type="file"
               accept=".zip,.json"
               className="hidden"
-              onChange={(e) => void handleTransitFileChange(e.currentTarget.files?.[0] ?? null)}
+              onChange={(e) => {
+                const file = e.currentTarget.files?.[0] ?? null;
+                e.currentTarget.value = "";
+                void handleTransitFileChange(file);
+              }}
             />
             <button
               type="button"
@@ -1125,7 +1152,7 @@ export function DynamicHealthView({ project, active = true, onOverlay }: Dynamic
               <textarea
                 rows={2}
                 aria-label="需求片区人口 JSON"
-                placeholder='留空读取工程底数或触发 C3 数据不足；示例 [{"zone_id":"Z1","pop_total":2400,"age_0_6":150,"geometry":{...}}]'
+                placeholder='留空读取工程底数或触发 C3 数据不足；示例 [{"zone_id":"Z1","pop_total":2400,"age_0_6_pop":150,"geometry":{...}}]'
                 className={input + " font-mono text-[11px]"}
                 value={e2sfcaDemandJson}
                 onChange={(e) => setE2sfcaDemandJson(e.currentTarget.value)}
@@ -1178,7 +1205,10 @@ export function DynamicHealthView({ project, active = true, onOverlay }: Dynamic
                         : ""
                     }`}
                   >
-                    {e2sfcaResult.overloaded_facility_ids.length} 处
+                    {(e2sfcaResult.overall_status ?? e2sfcaResult.status) === "insufficient_data" &&
+                    e2sfcaResult.evaluated_categories.length === 0
+                      ? HEALTH_MISSING_LABEL
+                      : `${e2sfcaResult.overloaded_facility_ids.length} 处`}
                   </p>
                 </div>
                 <div className={statTile + " !p-2"}>
@@ -1190,7 +1220,10 @@ export function DynamicHealthView({ project, active = true, onOverlay }: Dynamic
                         : ""
                     }`}
                   >
-                    {e2sfcaResult.deficit_parcel_ids.length} 块
+                    {(e2sfcaResult.overall_status ?? e2sfcaResult.status) === "insufficient_data" &&
+                    e2sfcaResult.evaluated_categories.length === 0
+                      ? HEALTH_MISSING_LABEL
+                      : `${e2sfcaResult.deficit_parcel_ids.length} 块`}
                   </p>
                 </div>
               </div>
@@ -1358,10 +1391,10 @@ export function DynamicHealthView({ project, active = true, onOverlay }: Dynamic
                 已观测时段（{vitalityResult.period_count}）：
                 {vitalityResult.observed_periods.length > 0
                   ? vitalityResult.observed_periods.join("、")
-                  : HEALTH_MISSING_LABEL}{" "}
-                · 夜间空城 {vitalityResult.hollow_night_zone_ids.length} · 睡城外流{" "}
-                {vitalityResult.dormitory_zone_ids.length} · 低活力{" "}
-                {vitalityResult.inactive_zone_ids.length}
+                  : HEALTH_MISSING_LABEL}
+                {vitalityResult.status === "insufficient_data"
+                  ? ` · 片区活力统计：${HEALTH_MISSING_LABEL}`
+                  : ` · 夜间空城 ${vitalityResult.hollow_night_zone_ids.length} · 睡城外流 ${vitalityResult.dormitory_zone_ids.length} · 低活力 ${vitalityResult.inactive_zone_ids.length}`}
               </p>
 
               {vitalityResult.missing_inputs.length > 0 && (
@@ -1540,7 +1573,7 @@ export function DynamicHealthView({ project, active = true, onOverlay }: Dynamic
                 <div className={statTile + " !p-2"}>
                   <p className={hint}>路网交叉变化</p>
                   <p className="text-xs font-semibold tabular-nums">
-                    {formatHealthSignedDelta(morphologyResult.road_intersection_density_delta, "", 2)}
+                    {formatHealthSignedDelta(morphologyResult.road_intersection_density_delta, " /km²", 2)}
                   </p>
                 </div>
               </div>

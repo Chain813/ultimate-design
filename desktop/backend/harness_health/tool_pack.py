@@ -1050,7 +1050,7 @@ def register(registry: ToolRegistry) -> None:
                     "departure_time_hhmm": {"type": ["string", "null"], "minLength": 4, "maxLength": 12},
                     "peak_departure_hhmm": {"type": ["string", "null"], "minLength": 4, "maxLength": 12},
                     "offpeak_departure_hhmm": {"type": ["string", "null"], "minLength": 4, "maxLength": 12},
-                    "period_mode": {"type": ["string", "null"], "enum": ["auto", "peak", "offpeak"]},
+                    "period_mode": {"type": ["string", "null"], "enum": ["auto", "peak", "offpeak", None]},
                     "thresholds_min": {
                         "type": ["array", "null"],
                         "items": {"type": "number", "minimum": 1.0, "maximum": 240.0},
@@ -1091,7 +1091,7 @@ def register(registry: ToolRegistry) -> None:
                         "minItems": 1,
                         "maxItems": 6,
                     },
-                    "benchmark_mode": {"type": ["string", "null"], "enum": ["age_cohort", "per_1000_pop"]},
+                    "benchmark_mode": {"type": ["string", "null"], "enum": ["age_cohort", "per_1000_pop", None]},
                     "elderly_beds_per_1000_seniors": {"type": ["number", "null"], "minimum": 0.1, "maximum": 500.0},
                     "overload_threshold": {"type": ["number", "null"], "minimum": 0.1, "maximum": 10.0},
                     "detour_factor": {"type": ["number", "null"], "minimum": 1.0, "maximum": 5.0},

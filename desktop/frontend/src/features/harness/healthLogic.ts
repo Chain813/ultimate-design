@@ -140,6 +140,8 @@ export function vitalityTypologyMeta(typology: string | null | undefined): {
       return { tone: "insufficient_data", label: "睡城潮汐外流型" };
     case "chronically_inactive":
       return { tone: "neutral", label: "全天低活力区" };
+    case "transitional_mixed":
+      return { tone: "neutral", label: "昼夜过渡混合型" };
     default:
       return { tone: "insufficient_data", label: HEALTH_MISSING_LABEL };
   }
@@ -438,7 +440,7 @@ export function parseEpochYear(raw: string): { year: number | null; error: strin
 }
 
 export function parseVitalityInputJson(raw: string): {
-  records?: unknown[];
+  records?: unknown[] | Record<string, unknown>;
   zones?: unknown;
   columns?: unknown;
   metadata?: Record<string, unknown>;
@@ -464,8 +466,35 @@ export function parseVitalityInputJson(raw: string): {
   }
   if (parsed && typeof parsed === "object") {
     const obj = parsed as Record<string, unknown>;
+    if (obj.type === "FeatureCollection" || obj.type === "Feature") {
+      return { records: obj, error: null, piiOffenders: pii.offenders };
+    }
+    const recordsVal =
+      Array.isArray(obj.records) ||
+      (obj.records &&
+        typeof obj.records === "object" &&
+        !Array.isArray(obj.records) &&
+        ((obj.records as Record<string, unknown>).type === "FeatureCollection" ||
+          (obj.records as Record<string, unknown>).type === "Feature"))
+        ? (obj.records as unknown[] | Record<string, unknown>)
+        : undefined;
+    const hasRecognized =
+      recordsVal !== undefined ||
+      obj.zones !== undefined ||
+      obj.columns !== undefined ||
+      (obj.metadata !== undefined &&
+        obj.metadata !== null &&
+        typeof obj.metadata === "object" &&
+        !Array.isArray(obj.metadata));
+    if (!hasRecognized) {
+      return {
+        error:
+          "聚合活力 JSON 对象需包含 records / zones / columns / metadata，或直接传入聚合数组或 GeoJSON FeatureCollection。",
+        piiOffenders: pii.offenders,
+      };
+    }
     return {
-      ...(Array.isArray(obj.records) ? { records: obj.records } : {}),
+      ...(recordsVal !== undefined ? { records: recordsVal } : {}),
       ...(obj.zones !== undefined ? { zones: obj.zones } : {}),
       ...(obj.columns !== undefined ? { columns: obj.columns } : {}),
       ...(obj.metadata && typeof obj.metadata === "object" && !Array.isArray(obj.metadata)
@@ -537,6 +566,7 @@ export function buildHealthOverlayLegend(
     case "vitality":
       return [
         { label: "全天候均衡", rgb: [22, 163, 74] },
+        { label: "过渡混合区", rgb: [124, 58, 237] },
         { label: "夜间空城", rgb: [220, 38, 38] },
         { label: "睡城外流", rgb: [217, 119, 6] },
         { label: "低活力区", rgb: [100, 116, 139] },

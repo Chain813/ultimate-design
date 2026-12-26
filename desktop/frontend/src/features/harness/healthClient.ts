@@ -160,7 +160,7 @@ export interface FacilityE2sfcaResponse {
 // ---------------------------------------------------------------------------
 export interface VitalityTidalRequest {
   project_id: string;
-  records?: unknown[];
+  records?: unknown[] | Record<string, unknown>;
   zones?: unknown;
   metadata?: Record<string, unknown>;
   columns?: unknown;
@@ -177,7 +177,7 @@ export interface VitalityDistrictMetrics {
 
 export interface VitalityZoneRow {
   zone_id: string;
-  status: string;
+  status?: string;
   typology: string | null;
   tidal_amplitude_ratio: number | null;
   night_vitality_retention_pct: number | null;

@@ -58,11 +58,11 @@ test("C3 honesty formatters strictly emit 数据不足 on missing/non-finite inp
 test("detectPiiInPayload and parseVitalityInputJson reject all PII identifiers while allowing legitimate aggregate keys", () => {
   // Legitimate aggregated urban vitality payload MUST pass cleanly
   const cleanPayload = {
-    columns: ["zone_id", "grid_id", "parcel_id", "period", "active_count", "hotel_count", "macro_zone"],
+    columns: ["zone_id", "grid_id", "parcel_id", "period", "count", "hotel_count", "macro_zone"],
     metadata: { project_id: "proj_1", record_id: "rec_1", profile_id: "prof_1", building_id: "b_1" },
     records: [
-      { zone_id: "z_north", grid_id: "g_01", period: "morning_peak", active_count: 420 },
-      { zone_id: "z_north", grid_id: "g_01", period: "night", active_count: 185 },
+      { zone_id: "z_north", grid_id: "g_01", period: "morning_peak", count: 420 },
+      { zone_id: "z_north", grid_id: "g_01", period: "night", count: 185 },
     ],
   };
   const cleanCheck = detectPiiInPayload(cleanPayload);
@@ -71,7 +71,7 @@ test("detectPiiInPayload and parseVitalityInputJson reject all PII identifiers w
 
   // Direct, nested, Chinese, camelCase, schema-column, and raw MAC/email PII MUST be caught
   const piiSamples: Array<[string, unknown]> = [
-    ["phone key", [{ zone_id: "z1", period: "midday", active_count: 50, phone: "13800138000" }]],
+    ["phone key", [{ zone_id: "z1", period: "midday", count: 50, phone: "13800138000" }]],
     ["imsi key", [{ zone_id: "z1", imsi: "460001234567890" }]],
     ["imei key", [{ zone_id: "z1", imei: "356938035643809" }]],
     ["mac_address key", [{ zone_id: "z1", mac_address: "aa:bb:cc:dd:ee:ff" }]],
@@ -80,7 +80,7 @@ test("detectPiiInPayload and parseVitalityInputJson reject all PII identifiers w
     ["device_id nested", { metadata: { device_id: "dev_42" }, records: [] }],
     ["Chinese 身份证号", [{ zone_id: "z1", 身份证号: "110101199001011234" }]],
     ["Chinese 手机号", [{ zone_id: "z1", 手机号: "13900001111" }]],
-    ["schema columns array", { columns: ["zone_id", "openid", "active_count"], records: [] }],
+    ["schema columns array", { columns: ["zone_id", "openid", "count"], records: [] }],
     ["raw MAC value", [{ zone_id: "z1", label: "AA:BB:CC:DD:EE:FF" }]],
     ["raw email value", [{ zone_id: "z1", note: "contact alice@example.org" }]],
   ];
@@ -91,19 +91,34 @@ test("detectPiiInPayload and parseVitalityInputJson reject all PII identifiers w
     assert.ok(check.offenders.length > 0, `expected non-empty offenders for ${desc}`);
   }
 
-  // parseVitalityInputJson supports both raw record array and full object
+  // parseVitalityInputJson supports raw record arrays, GeoJSON FeatureCollection/Feature, and full objects
   const parsedArr = parseVitalityInputJson(
     JSON.stringify([
-      { zone_id: "z1", period: "morning_peak", active_count: 100 },
-      { zone_id: "z1", period: "night", active_count: 60 },
+      { zone_id: "z1", period: "morning_peak", count: 100 },
+      { zone_id: "z1", period: "night", count: 60 },
     ]),
   );
   assert.equal(parsedArr.error, null);
   assert.equal(parsedArr.piiOffenders.length, 0);
-  assert.equal(parsedArr.records?.length, 2);
+  assert.equal(Array.isArray(parsedArr.records) ? parsedArr.records.length : 0, 2);
+
+  const parsedFc = parseVitalityInputJson(
+    JSON.stringify({
+      type: "FeatureCollection",
+      features: [
+        { type: "Feature", properties: { zone_id: "z1", period: "midday", count: 200 }, geometry: null },
+      ],
+    }),
+  );
+  assert.equal(parsedFc.error, null);
+  assert.equal(parsedFc.piiOffenders.length, 0);
+  assert.ok(parsedFc.records && !Array.isArray(parsedFc.records) && parsedFc.records.type === "FeatureCollection");
+
+  const parsedUnrecognized = parseVitalityInputJson(JSON.stringify({ foo: 1 }));
+  assert.ok(parsedUnrecognized.error);
 
   const parsedPii = parseVitalityInputJson(
-    JSON.stringify([{ zone_id: "z1", period: "midday", active_count: 10, mobile: "13800000000" }]),
+    JSON.stringify([{ zone_id: "z1", period: "midday", count: 10, mobile: "13800000000" }]),
   );
   assert.equal(parsedPii.error, null);
   assert.ok(parsedPii.piiOffenders.length > 0);
@@ -165,7 +180,10 @@ test("hasNighttimeTransitDesert, vitalityTypologyMeta, healthStatusMeta & catego
   assert.equal(vitalityTypologyMeta("daytime_cbd_hollow_night").tone, "blocked");
   assert.equal(vitalityTypologyMeta("dormitory_tidal_outflow").tone, "insufficient_data");
   assert.equal(vitalityTypologyMeta("chronically_inactive").tone, "neutral");
+  assert.equal(vitalityTypologyMeta("transitional_mixed").tone, "neutral");
+  assert.equal(vitalityTypologyMeta("transitional_mixed").label, "昼夜过渡混合型");
   assert.equal(vitalityTypologyMeta(null).label, HEALTH_MISSING_LABEL);
+  assert.equal(buildHealthOverlayLegend("vitality").some((e) => e.label === "过渡混合区"), true);
 });
 
 test("normalizeHealthOverlay ensures non-empty feature_ref for MapLibre fill rendering and builds semantic legends", () => {
