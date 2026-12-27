@@ -68,6 +68,10 @@ VISUAL_TOOL_SPECS: dict[str, tuple[str, str, str]] = {
     "evaluate_facility_supply_demand_e2sfca": ("分龄公服设施 E2SFCA 真实容量供需", "spatial", "#D97706"),
     "analyze_diurnal_vitality_tidal": ("零 PII 昼夜人群活力潮汐诊断", "spatial", "#0F766E"),
     "analyze_historical_morphology_evolution": ("多期历史建筑与街巷肌理演变", "spatial", "#059669"),
+    "compile_control_unit_sheet": ("控规分地块法定图则卡", "spatial", "#0071E3"),
+    "compile_street_cross_section": ("参数化街道横断面 (U-Section)", "chart", "#0F766E"),
+    "compile_streetscape_elevation": ("连续街景立面与天际线剖面", "spatial", "#2563EB"),
+    "compile_spatial_structure_diagram": ("零漂移矢量空间结构意向图", "spatial", "#7C3AED"),
     "evaluate_rural_village_plan": ("多规合一村庄规划评估", "spatial", "#15803D"),
     "estimate_solar_microclimate": ("太阳辐射与微气候估算", "chart", "#EA580C"),
     "estimate_sponge_city_runoff": ("海绵城市径流与内涝核算", "chart", "#0284C7"),
@@ -172,6 +176,13 @@ _METRIC_LABELS: dict[str, tuple[str, str]] = {
     "mean_height_drift_m": ("平均高度漂移", " m"),
     "road_intersection_density_delta": ("交叉口密度演变", " /km²"),
     "epoch_count": ("对比历史期数", " 期"),
+    "redline_width_m": ("道路红线宽度", " m"),
+    "d_to_h_ratio": ("街道高宽比 D/H", ""),
+    "corridor_length_m": ("街景立面长度", " m"),
+    "street_wall_continuity_ratio": ("贴线连续率", ""),
+    "scale_denominator": ("制图比例尺分母", ""),
+    "no_access_segment_count": ("禁止开口段数", " 处"),
+    "projected_building_count": ("投影沿街建筑", " 栋"),
 }
 
 
@@ -329,6 +340,34 @@ def _semantic_style(props: dict[str, Any], default_accent: str) -> tuple[str, st
     status = str(props.get("status") or "").lower()
     op = str(props.get("op") or "").lower()
 
+    if "control_redline" in layer:
+        return "#D70015", "none", 2.2, 1.0, "规划用地红线"
+    if "control_setback" in layer:
+        return "#BE185D", "#FCE7F3", 1.5, 0.38, "建筑控制线（退线包络）"
+    if "control_no_access" in layer:
+        return "#DC2626", "#FCA5A5", 2.4, 0.95, "机动车禁止开口段 (×-×)"
+    if "control_entry_arrow" in layer:
+        return "#1D4ED8", "#BFDBFE", 2.0, 0.95, "推荐出入口方向"
+    if "streetscape_corridor_axis" in layer:
+        return "#0F766E", "#CCFBF1", 2.0, 0.92, "街景立面投影轴线"
+    if "streetscape_facade_building" in layer:
+        if props.get("breaches_height_limit"):
+            return "#DC2626", "#FCA5A5", 1.8, 0.82, "沿街限高突破建筑"
+        if str(props.get("role") or "").lower() == "heritage_protected":
+            return "#B45309", "#FDE68A", 1.5, 0.78, "历史风貌沿街建筑"
+        return "#1D4ED8", "#93C5FD", 1.3, 0.72, "沿街立面投影建筑"
+    if "diagram_axis" in layer:
+        return "#EA580C", "#FED7AA", 2.4, 0.92, "空间结构发展轴"
+    if "diagram_core" in layer:
+        return "#DC2626", "#FCA5A5", 1.8, 0.68, "空间结构核心节点"
+    if "diagram_cluster" in layer:
+        return "#7C3AED", "#DDD6FE", 1.5, 0.42, "功能组团包络"
+    if "diagram_corridor" in layer:
+        return "#0284C7", "#BAE6FD", 1.8, 0.65, "视线 / 慢行空间通廊"
+    if "diagram_gateway" in layer:
+        return "#B91C1C", "#FECACA", 1.8, 0.90, "形象门户节点"
+    if "diagram_renewal_action" in layer:
+        return "#0F766E", "#99F6E4", 1.4, 0.68, "城市更新分类行动"
     if "boundary" in layer or "redline" in layer or "scope" in layer:
         return "#E11D48", "none", 2.0, 1.0, "研究范围 / 红线"
     if "hazard_zone_intrusion" in layer:
@@ -867,31 +906,60 @@ def maybe_record_tool_figure(
     title_override: str | None = None,
     subtitle_override: str | None = None,
     origin: str = "ai",
+    precompiled_png_bytes: bytes | None = None,
+    precompiled_svg_bytes: bytes | None = None,
+    crs_label_override: str | None = None,
 ) -> dict[str, Any] | None:
     """Fail-safe hook: renders & persists a 300 DPI PNG + SVG figure for visual planning tools.
 
-    Silently skips non-visual metadata tools or error responses, and never raises onto callers.
+    Supports direct passthrough of precompiled 300 DPI PNG + SVG bytes (e.g. L6-E cartography
+    compilers) without re-rendering via matplotlib. Silently skips non-visual metadata tools,
+    error/insufficient_data responses, and width-mismatched sections, and never raises onto callers.
     """
     if not project_dir or not project_id or not isinstance(raw_result, dict):
         return None
     if tool_name not in VISUAL_TOOL_SPECS:
         return None
     status = str(raw_result.get("status") or "ok").strip().lower()
+    reason_code = str(raw_result.get("reason_code") or "").strip().upper()
     if status in ("error", "denied", "waiting_approval", "insufficient_data"):
         return None
+    if reason_code == "SECTION_WIDTH_MISMATCH" or (
+        tool_name == "compile_street_cross_section" and status == "blocked"
+    ):
+        return None
+
+    # Deduplication guard: when a tool handler already registered a precompiled figure and
+    # attached `raw_result["figure"]`, avoid duplicate fallback rendering in ToolExecutionPipeline.
+    existing_fig = raw_result.get("figure")
+    if (
+        precompiled_png_bytes is None
+        and isinstance(existing_fig, dict)
+        and existing_fig.get("figure_id")
+    ):
+        return existing_fig
 
     try:
         spec = VISUAL_TOOL_SPECS[tool_name]
-        png_b, svg_b, w, h, crs_label, metrics = render_tool_figure_pair(
-            tool_name=tool_name,
-            raw_result=raw_result,
-            overlay_geojson=overlay_geojson,
-            project_id=str(project_id),
-            title_override=title_override,
-            subtitle_override=subtitle_override,
-            receipt_id=receipt_id or raw_result.get("receipt_id"),
-            origin=origin,
-        )
+        if precompiled_png_bytes is not None and len(precompiled_png_bytes) >= 24:
+            with Image.open(BytesIO(precompiled_png_bytes)) as im:
+                w, h = im.size
+            png_b = precompiled_png_bytes
+            svg_b = precompiled_svg_bytes if (precompiled_svg_bytes and len(precompiled_svg_bytes) > 20) else None
+            metrics = _extract_flat_metrics(raw_result)
+            crs_raw = crs_label_override or raw_result.get("analysis_crs") or "CARTOGRAPHY"
+            crs_label = str(crs_raw).strip()[:48] if crs_raw else "CARTOGRAPHY"
+        else:
+            png_b, svg_b, w, h, crs_label, metrics = render_tool_figure_pair(
+                tool_name=tool_name,
+                raw_result=raw_result,
+                overlay_geojson=overlay_geojson,
+                project_id=str(project_id),
+                title_override=title_override,
+                subtitle_override=subtitle_override,
+                receipt_id=receipt_id or raw_result.get("receipt_id"),
+                origin=origin,
+            )
         store = FigureGalleryStore(project_dir, str(project_id))
         return store.register_figure(
             source_tool=tool_name,
@@ -901,8 +969,8 @@ def maybe_record_tool_figure(
             receipt_id=str(receipt_id or raw_result.get("receipt_id") or "") or None,
             png_bytes=png_b,
             svg_bytes=svg_b,
-            width_px=w,
-            height_px=h,
+            width_px=int(w),
+            height_px=int(h),
             crs=crs_label,
             metrics=metrics,
         )

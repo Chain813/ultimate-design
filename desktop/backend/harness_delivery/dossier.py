@@ -36,6 +36,7 @@ from shapely import force_2d
 from shapely.geometry import LineString, MultiLineString, MultiPolygon, Polygon, shape
 from shapely.ops import transform as shapely_transform, unary_union
 
+from desktop.backend.harness_cartography.tool_pack import read_planning_cartography_summary_from_db_ro
 from desktop.backend.harness_health.tool_pack import read_urban_health_scorecard_from_db_ro
 from desktop.backend.harness_s5.readonly_mcp import (
     ReadOnlyHarnessMCPServer,
@@ -648,6 +649,7 @@ def _read_proposals_snapshot_ro(
         "latest_wind_ventilation": None,
         "latest_municipal_capacity": None,
         "urban_health_check": read_urban_health_scorecard_from_db_ro(None, project_id, include_overlays=False),
+        "planning_cartography": read_planning_cartography_summary_from_db_ro(None, project_id),
     }
 
     with mcp._file_ro("harness-proposals.duckdb", use_proposals_lock=True) as db:
@@ -1264,6 +1266,24 @@ def _read_proposals_snapshot_ro(
             except Exception:
                 pass
 
+        # 18. L6-E Statutory Planning Cartography tables (strictly read-only inside existing RO connection)
+        if any(
+            tbl in tables
+            for tbl in (
+                "control_unit_sheets",
+                "street_section_designs",
+                "structure_diagram_layouts",
+            )
+        ):
+            try:
+                out["planning_cartography"] = read_planning_cartography_summary_from_db_ro(
+                    db,
+                    project_id,
+                    tables=tables,
+                )
+            except Exception:
+                pass
+
     return out
 
 
@@ -1396,6 +1416,62 @@ def _build_urban_health_check_markdown(summary: dict[str, Any]) -> str:
 
     if not has_item:
         lines.append("- 尚未运行 L6-D 公交等时圈、公服 E2SFCA、昼夜活力潮汐或历史肌理演变体检。")
+    return "\n".join(lines)
+
+
+def _build_planning_cartography_markdown(summary: dict[str, Any]) -> str:
+    """Format grounded Chinese Markdown summary of L6-E statutory planning cartography deliverables."""
+    total = _opt_int(summary.get("total_count")) or 0
+    counts = summary.get("counts") if isinstance(summary.get("counts"), dict) else {}
+    lines: list[str] = [
+        f"### 法定控规图则与参数化制图成果摘要（已编译 {total} 项）"
+    ]
+    has_item = False
+
+    cus = summary.get("latest_control_unit_sheet")
+    if isinstance(cus, dict):
+        has_item = True
+        scale_str = f"1:{cus['scale_denominator']}" if cus.get("scale_denominator") else "数据不足（未实测）"
+        lines.append(
+            f"- **控规分地块法定图则卡**（共 {int(counts.get('control_unit_sheet') or 0)} 张，最新 `{cus.get('sheet_id')}`）："
+            f"宗地 {cus.get('parcel_ref') or '未标注'}，比例尺 {scale_str}，"
+            f"用地面积 {_fmt_metric(cus.get('site_area_m2'), ' m²')}，"
+            f"禁止开口段 {_fmt_metric(cus.get('no_access_segment_count'), ' 处')}（SVG/300DPI PNG/DXF）。"
+        )
+
+    sec = summary.get("latest_street_section")
+    if isinstance(sec, dict):
+        has_item = True
+        lines.append(
+            f"- **参数化街道横断面（U-Section）**（共 {int(counts.get('street_section') or 0)} 张，最新 `{sec.get('design_id')}`）："
+            f"{sec.get('street_name') or '未命名道路'}，红线宽 {_fmt_metric(sec.get('redline_width_m'), ' m')}，"
+            f"街谷高宽比 D/H {_fmt_metric(sec.get('d_to_h_ratio'))}（{sec.get('enclosure_label') or '未评定'}）。"
+        )
+
+    elev = summary.get("latest_streetscape_elevation")
+    if isinstance(elev, dict):
+        has_item = True
+        cont = elev.get("street_wall_continuity_ratio")
+        cont_pct = round(float(cont) * 100.0, 1) if _is_num(cont) else None
+        lines.append(
+            f"- **连续街景立面与天际线剖面**（共 {int(counts.get('streetscape_elevation') or 0)} 张，最新 `{elev.get('design_id')}`）："
+            f"{elev.get('street_name') or '未命名道路'}，街段长 {_fmt_metric(elev.get('corridor_length_m'), ' m')}，"
+            f"投影建筑 {_fmt_metric(elev.get('projected_building_count'), ' 栋')}，"
+            f"贴线连续率 {_fmt_metric(cont_pct, '%')}，法定限高 {_fmt_metric(elev.get('locked_max_height_m'), ' m')}。"
+        )
+
+    diag = summary.get("latest_structure_diagram")
+    if isinstance(diag, dict):
+        has_item = True
+        scale_str = f"1:{diag['scale_denominator']}" if diag.get("scale_denominator") else "数据不足（未实测）"
+        lines.append(
+            f"- **零漂移矢量空间结构意向图**（共 {int(counts.get('structure_diagram') or 0)} 张，最新 `{diag.get('layout_id')}`）："
+            f"{diag.get('title') or diag.get('diagram_kind')}，比例尺 {scale_str}，"
+            f"锚定底图实体 {_fmt_metric(diag.get('resolved_ref_count'), ' 处')}（Illustrator 分层 SVG/300DPI PNG）。"
+        )
+
+    if not has_item:
+        lines.append("- 尚未编译 L6-E 控规分地块法定图则卡、街道横断面、街景立面或空间结构意向图。")
     return "\n".join(lines)
 
 
@@ -2366,6 +2442,34 @@ def assemble_delivery_dossier(
             "source": "delivery_bundles",
         })
 
+    raw_carto = prop_snap.get("planning_cartography")
+    planning_cartography_summary: dict[str, Any] = (
+        dict(raw_carto)
+        if isinstance(raw_carto, dict)
+        else read_planning_cartography_summary_from_db_ro(None, pid)
+    )
+    planning_cartography_summary["markdown_summary"] = _build_planning_cartography_markdown(
+        planning_cartography_summary
+    )
+
+    for c_key, c_kind, c_label, c_id_field, c_ext in (
+        ("latest_control_unit_sheet", "control_unit_sheet", "控规分地块法定图则卡", "sheet_id", "svg/png/dxf"),
+        ("latest_street_section", "street_section", "参数化街道横断面 (U-Section)", "design_id", "svg/png/dxf"),
+        ("latest_streetscape_elevation", "streetscape_elevation", "连续街景立面与天际线剖面", "design_id", "svg/png"),
+        ("latest_structure_diagram", "structure_diagram", "零漂移矢量空间结构意向图", "layout_id", "svg/png"),
+    ):
+        c_rec = planning_cartography_summary.get(c_key)
+        if isinstance(c_rec, dict) and c_rec.get(c_id_field):
+            cid = str(c_rec[c_id_field])
+            deliverables_inventory.append({
+                "kind": c_kind,
+                "name": str(c_rec.get("title") or c_rec.get("street_name") or c_label),
+                "filename": f"{cid}.({c_ext})",
+                "status": str(c_rec.get("status") or "ok"),
+                "created_at": str(c_rec.get("created_at") or ""),
+                "source": "planning_cartography",
+            })
+
     if generate_figures:
         figures = {
             "hero_white_model_png_b64": _render_hero_white_model_b64(scene_ir, project_meta, metric_receipt),
@@ -2402,11 +2506,13 @@ def assemble_delivery_dossier(
         or (urban_health_check_summary.get("transit_feed_count") or 0) > 0
         or (urban_health_check_summary.get("morphology_epoch_count") or 0) > 0
     )
+    has_cartography_data = (planning_cartography_summary.get("total_count") or 0) > 0
     has_any_data = (
         any(readiness.values())
         or any(v is not None for v in district_economics_summary.values())
         or has_engineering_data
         or has_health_check_data
+        or has_cartography_data
     )
     return {
         "status": "ok" if has_any_data else "insufficient_data",
@@ -2430,6 +2536,7 @@ def assemble_delivery_dossier(
         "district_economics_summary": district_economics_summary,
         "engineering_fields_summary": engineering_fields_summary,
         "urban_health_check_summary": urban_health_check_summary,
+        "planning_cartography_summary": planning_cartography_summary,
         "variant_comparison": variant_comparison,
         "negotiation_summary": neg_summary,
         "phasing_summary": phasing_summary,
