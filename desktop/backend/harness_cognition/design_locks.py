@@ -41,6 +41,7 @@ from desktop.backend.harness_planning import build_analysis_plane
 from desktop.backend.harness_planning.conditions_ledger import (
     _safe_rollback,
     _table_exists_ro,
+    normalize_conditions_dict,
     resolve_effective_planning_conditions,
 )
 from desktop.backend.harness_r0.spatial import _GEOM_ERRORS
@@ -308,7 +309,8 @@ def _extract_scene_crs_info(doc: dict[str, Any]) -> tuple[str | None, tuple[floa
     crs_epsg: str | None = None
     raw_crs = meta.get("crs_epsg") or doc.get("crs_epsg") or doc.get("source_crs")
     if isinstance(raw_crs, str) and raw_crs.strip():
-        crs_epsg = raw_crs.strip()
+        cleaned_crs = raw_crs.strip()
+        crs_epsg = None if cleaned_crs.upper() == "LOCAL_METRIC" else cleaned_crs
     else:
         ref_sys = meta.get("referenceSystem")
         if isinstance(ref_sys, str):
@@ -337,7 +339,7 @@ def _local_ring_to_wgs_geom(
     origin_xy: tuple[float, float],
     target_crs: str,
     apply_origin_offset: bool = True,
-) -> tuple[BaseGeometry, dict[str, Any]]:
+) -> tuple[BaseGeometry, dict[str, Any], bool]:
     _check_raw_coords(ring, f"{name}.footprint_local_m")
     if len(ring) < 3:
         raise ValueError(f"{name}.footprint_local_m must have >= 3 vertices.")
@@ -358,6 +360,7 @@ def _local_ring_to_wgs_geom(
         raise ValueError(f"{name}.footprint_local_m is invalid or empty.")
     if apply_origin_offset and (origin_xy[0] != 0.0 or origin_xy[1] != 0.0):
         poly = affinity.translate(poly, xoff=origin_xy[0], yoff=origin_xy[1])
+    is_local_metric = src_crs_epsg is None
     if src_crs_epsg and src_crs_epsg.upper() != target_crs.upper():
         tx = Transformer.from_crs(src_crs_epsg, target_crs, always_xy=True).transform
         poly = shapely_transform(tx, poly)
@@ -365,7 +368,7 @@ def _local_ring_to_wgs_geom(
     if poly.is_empty or not poly.is_valid:
         raise ValueError(f"{name} transformed geometry is invalid.")
     geom_dict = json.loads(_encode(mapping(poly)))
-    return poly, geom_dict
+    return poly, geom_dict, is_local_metric
 
 
 @dataclass
@@ -379,6 +382,7 @@ class _NormalizedBuilding:
     geom_src: BaseGeometry
     geom_geojson: dict[str, Any]
     poly_m: BaseGeometry | None = None
+    is_local_metric: bool = False
 
 
 def _normalize_building_item(
@@ -431,7 +435,7 @@ def _normalize_building_item(
         raw_h = props.get("total_height_m")
     if raw_h is None:
         raw_h = props.get("height")
-    height_m = _parse_float(raw_h, f"{prefix}[{idx}].height_m", optional=True, min_val=0.0, max_val=1000.0)
+    height_m = _parse_float(raw_h, f"{prefix}[{idx}].height_m", optional=True, exclusive_min=0.0, max_val=1000.0)
 
     raw_fl = props.get("floors")
     if raw_fl is None:
@@ -452,6 +456,7 @@ def _normalize_building_item(
         max_val=20.0,
     )
 
+    is_local_metric = False
     if "geometry" in item and item["geometry"] is not None:
         geom, gdict = _parse_geojson_geometry(
             item["geometry"],
@@ -461,7 +466,7 @@ def _normalize_building_item(
     elif item.get("type") in ("Polygon", "MultiPolygon"):
         geom, gdict = _parse_geojson_geometry(item, f"{prefix}[{idx}]", ("Polygon", "MultiPolygon"))
     elif "footprint_local_m" in item and item["footprint_local_m"] is not None:
-        geom, gdict = _local_ring_to_wgs_geom(
+        geom, gdict, is_local_metric = _local_ring_to_wgs_geom(
             item["footprint_local_m"],
             item.get("holes_local_m"),
             name=f"{prefix}[{idx}]",
@@ -482,6 +487,7 @@ def _normalize_building_item(
         floor_height_m=round(floor_h, 3) if floor_h is not None else None,
         geom_src=geom,
         geom_geojson=gdict,
+        is_local_metric=is_local_metric,
     )
 
 
@@ -736,13 +742,20 @@ def compute_human_edit_diff(
     resolved_crs = _normalize_analysis_crs(analysis_crs)
     resolved_diff_id = _check_ref(diff_id, "INVALID_DIFF_ID") if diff_id else f"diff_{uuid4().hex[:12]}"
 
-    # If caller passed ONLY a blocked DXF audit (e.g. binary DWG), never emit false deletions
-    if edited_buildings is None and isinstance(imported_dxf_audit, dict) and imported_dxf_audit.get("status") == "blocked":
+    # If caller passed ONLY a blocked or insufficient_data DXF audit (e.g. binary DWG or empty DXF),
+    # never emit false DELETED_AI_BUILDING records.
+    if (
+        edited_buildings is None
+        and isinstance(imported_dxf_audit, dict)
+        and imported_dxf_audit.get("status") in ("blocked", "insufficient_data")
+    ):
+        dxf_status = str(imported_dxf_audit["status"])
+        default_reason = "BLOCKED_DXF_IMPORT" if dxf_status == "blocked" else "EMPTY_DXF_IMPORT"
         return {
             "operator_rev": DESIGN_LOCKS_REV,
             "diff_id": resolved_diff_id,
-            "status": "blocked",
-            "reason_code": str(imported_dxf_audit.get("reason_code") or "BLOCKED_DXF_IMPORT"),
+            "status": dxf_status,
+            "reason_code": str(imported_dxf_audit.get("reason_code") or default_reason),
             "analysis_crs": None,
             "summary": {
                 "moved_count": 0,
@@ -801,19 +814,33 @@ def compute_human_edit_diff(
             "disclaimer": LEGAL_DISCLAIMER,
         }
 
-    all_geoms: list[BaseGeometry] = (
-        [b.geom_src for b in base_list]
-        + [e.geom_src for e in edit_list]
-        + [a["geom_src"] for a in anchor_list]
-    )
-    plane = build_analysis_plane(all_geoms, crs=crs, analysis_crs=resolved_crs)
+    all_bldgs = base_list + edit_list
+    any_local = any(b.is_local_metric for b in all_bldgs)
+    all_local = bool(all_bldgs) and all(b.is_local_metric for b in all_bldgs) and not anchor_list
+    if any_local and not all_local:
+        raise ValueError("MISSING_SCENE_CRS_EPSG")
 
-    for b in base_list:
-        b.poly_m = plane.project(b.geom_src)
-    for e in edit_list:
-        e.poly_m = plane.project(e.geom_src)
-    for a in anchor_list:
-        a["geom_m"] = plane.project(a["geom_src"])
+    if all_local:
+        analysis_crs_str = "LOCAL_METRIC"
+        for b in base_list:
+            b.poly_m = b.geom_src
+        for e in edit_list:
+            e.poly_m = e.geom_src
+    else:
+        all_geoms: list[BaseGeometry] = (
+            [b.geom_src for b in base_list]
+            + [e.geom_src for e in edit_list]
+            + [a["geom_src"] for a in anchor_list]
+        )
+        plane = build_analysis_plane(all_geoms, crs=crs, analysis_crs=resolved_crs)
+        analysis_crs_str = plane.dst.to_string()
+
+        for b in base_list:
+            b.poly_m = plane.project(b.geom_src)
+        for e in edit_list:
+            e.poly_m = plane.project(e.geom_src)
+        for a in anchor_list:
+            a["geom_m"] = plane.project(a["geom_src"])
 
     matched_pairs: list[tuple[int, int]] = []
     matched_base: set[int] = set()
@@ -1210,7 +1237,7 @@ def compute_human_edit_diff(
         "diff_id": resolved_diff_id,
         "status": "ok",
         "reason_code": "OK",
-        "analysis_crs": plane.dst.to_string(),
+        "analysis_crs": analysis_crs_str,
         "summary": {
             "moved_count": moved_count,
             "resized_count": resized_count,
@@ -1258,9 +1285,57 @@ def _init_cognition_lock_tables(db: duckdb.DuckDBPyConnection) -> None:
 
 
 def _require_human_ui_actor(actor: Any) -> str:
-    if not isinstance(actor, str) or actor.strip() != "human_ui":
+    if not isinstance(actor, str) or actor != "human_ui":
         raise StoreError("HUMAN_ONLY_LOCK_SOVEREIGNTY", status_code=403)
     return "human_ui"
+
+
+def _validate_lock_params(raw_params: Any, *, for_store: bool = False) -> dict[str, Any]:
+    """Strictly validate lock params (JSON without NaN/Inf + positive bounds on physical dimensions)."""
+    def _fail(msg: str) -> None:
+        if for_store:
+            raise StoreError("INVALID_LOCK_PARAMS", status_code=400)
+        raise ValueError(msg)
+
+    if raw_params is None:
+        return {}
+    if not isinstance(raw_params, dict):
+        _fail("lock.params must be a dict.")
+
+    try:
+        _encode(raw_params)
+    except StoreError as exc:
+        if for_store:
+            raise StoreError("INVALID_LOCK_PARAMS", status_code=400) from exc
+        raise ValueError("lock.params must be strictly JSON-serializable without NaN/Inf.") from exc
+
+    try:
+        if "height_m" in raw_params and raw_params["height_m"] is not None:
+            if raw_params["height_m"] == "":
+                raise ValueError("params.height_m cannot be empty string.")
+            _parse_float(raw_params["height_m"], "params.height_m", exclusive_min=0.0, max_val=1000.0)
+        if "floors" in raw_params and raw_params["floors"] is not None:
+            if raw_params["floors"] == "":
+                raise ValueError("params.floors cannot be empty string.")
+            _parse_opt_int(raw_params["floors"], "params.floors", min_val=1, max_val=300)
+        if "floor_height_m" in raw_params and raw_params["floor_height_m"] is not None:
+            if raw_params["floor_height_m"] == "":
+                raise ValueError("params.floor_height_m cannot be empty string.")
+            _parse_float(raw_params["floor_height_m"], "params.floor_height_m", exclusive_min=0.0, max_val=20.0)
+        if "min_width_m" in raw_params and raw_params["min_width_m"] is not None:
+            if raw_params["min_width_m"] == "":
+                raise ValueError("params.min_width_m cannot be empty string.")
+            _parse_float(raw_params["min_width_m"], "params.min_width_m", exclusive_min=0.0, max_val=500.0)
+        if "width_m" in raw_params and raw_params["width_m"] is not None:
+            if raw_params["width_m"] == "":
+                raise ValueError("params.width_m cannot be empty string.")
+            _parse_float(raw_params["width_m"], "params.width_m", exclusive_min=0.0, max_val=500.0)
+    except ValueError as exc:
+        if for_store:
+            raise StoreError("INVALID_LOCK_PARAMS", status_code=400) from exc
+        raise
+
+    return deepcopy(raw_params)
 
 
 def _validate_lock_payload(
@@ -1303,14 +1378,7 @@ def _validate_lock_payload(
         except ValueError as exc:
             raise StoreError("INVALID_LOCK_GEOMETRY", status_code=422) from exc
 
-    raw_params = raw.get("params")
-    if raw_params is None:
-        clean_params: dict[str, Any] = {}
-    elif isinstance(raw_params, dict):
-        _encode(raw_params)  # Validates strict JSON-serializability without NaN/Inf
-        clean_params = deepcopy(raw_params)
-    else:
-        raise StoreError("INVALID_LOCK_PARAMS", status_code=422)
+    clean_params = _validate_lock_params(raw.get("params"), for_store=True)
 
     raw_src_diff = raw.get("source_diff_id") if raw.get("source_diff_id") is not None else default_source_diff_id
     if raw_src_diff is None or raw_src_diff == "":
@@ -1520,6 +1588,28 @@ class HumanDesignLockStore:
                     [self.project_id, clean_id],
                 ).fetchone()
                 return self._row_to_record(row) if row is not None else None
+
+    def _list_all_active_locks_ro(self) -> list[dict[str, Any]]:
+        """Internal uncapped read-only loader returning ALL active locks ordered oldest-to-newest."""
+        with _DB_LOCK:
+            path = _db_path(self.folder)
+            if not path.exists():
+                return []
+            with closing(duckdb.connect(str(path), read_only=True, config=_DB_CONFIG)) as db:
+                if not _table_exists_ro(db, "human_design_locks"):
+                    return []
+                rows = db.execute(
+                    """
+                    SELECT project_id, lock_id, lock_kind, target_ref,
+                           geometry_json, params_json, source_diff_id,
+                           confirmed_by, active, note, created_at
+                    FROM human_design_locks
+                    WHERE project_id = ? AND active = TRUE
+                    ORDER BY created_at ASC, seq_no ASC, lock_id ASC
+                    """,
+                    [self.project_id],
+                ).fetchall()
+                return [self._row_to_record(r) for r in rows]
 
     def list_locks(self, *, active_only: bool = True, limit: int = 100) -> list[dict[str, Any]]:
         if not isinstance(active_only, bool):
@@ -1835,17 +1925,42 @@ def rebalance_unlocked_parcels_around_locks(
         ("Polygon", "MultiPolygon"),
     )
 
-    # 1. Read active locks strictly read-only from store & merge explicit locks
-    merged_locks_map: dict[str, dict[str, Any]] = {}
+    # 1. Read ALL persisted active locks strictly read-only (uncapped, oldest-to-newest)
+    persisted_locks: list[dict[str, Any]] = []
     if project_dir is not None and project_id:
         pdir = Path(project_dir)
         if pdir.is_dir():
             try:
-                stored_locks = HumanDesignLockStore(pdir, str(project_id)).list_locks(active_only=True, limit=200)
+                persisted_locks = HumanDesignLockStore(pdir, str(project_id))._list_all_active_locks_ro()
             except StoreError:
-                stored_locks = []
-            for lk in stored_locks:
-                merged_locks_map[lk["lock_id"]] = lk
+                persisted_locks = []
+
+    persisted_by_id: dict[str, dict[str, Any]] = {}
+    persisted_fp_refs: set[str] = set()
+    persisted_geom_refs: set[str] = set()
+    persisted_ht_refs: set[str] = set()
+    persisted_fp_params_refs: set[str] = set()
+
+    for lk in persisted_locks:
+        lid = str(lk["lock_id"])
+        lkind = str(lk["lock_kind"])
+        tref = str(lk.get("target_ref") or lid).strip() or lid
+        persisted_by_id[lid] = lk
+        p_params = lk.get("params") if isinstance(lk.get("params"), dict) else {}
+        if lkind == "keep_building_footprint":
+            persisted_fp_refs.add(tref)
+            if lk.get("geometry") is not None:
+                persisted_geom_refs.add(tref)
+            if p_params.get("height_m") is not None or p_params.get("floors") is not None:
+                persisted_fp_params_refs.add(tref)
+        elif lkind == "keep_building_height":
+            persisted_ht_refs.add(tref)
+            if lk.get("geometry") is not None:
+                persisted_geom_refs.add(tref)
+
+    warnings: list[str] = []
+    accepted_inline_locks: list[dict[str, Any]] = []
+    inline_seen_ids: set[str] = set()
 
     if active_locks is not None:
         if not isinstance(active_locks, (list, tuple)):
@@ -1853,21 +1968,98 @@ def rebalance_unlocked_parcels_around_locks(
         for idx, raw_lk in enumerate(active_locks):
             if not isinstance(raw_lk, dict):
                 raise ValueError(f"active_locks[{idx}] must be a dict.")
-            if raw_lk.get("active", True) is False:
-                continue
+            if "active" in raw_lk and not isinstance(raw_lk["active"], bool):
+                raise ValueError(f"active_locks[{idx}].active must be a boolean.")
+            active_flag = raw_lk.get("active", True)
+
+            lid = str(raw_lk.get("lock_id") or f"inline_lk_{idx + 1}")
+            if lid in persisted_by_id and active_flag is False:
+                raise StoreError("HUMAN_ONLY_LOCK_SOVEREIGNTY", status_code=403)
+
             lkind = str(raw_lk.get("lock_kind") or "").strip()
             if lkind not in ALLOWED_LOCK_KINDS:
                 raise ValueError(f"active_locks[{idx}].lock_kind invalid: {lkind!r}")
-            lid = str(raw_lk.get("lock_id") or f"inline_lk_{idx + 1}")
-            merged_locks_map[lid] = raw_lk
 
-    merged_locks = list(merged_locks_map.values())
+            tref = str(raw_lk.get("target_ref") or lid).strip() or lid
+            clean_params = _validate_lock_params(raw_lk.get("params"), for_store=False)
 
-    # 2. Resolve L6-A locked statutory conditions strictly read-only
+            raw_g = raw_lk.get("geometry")
+            clean_g: dict[str, Any] | None = None
+            if raw_g is not None:
+                _, clean_g = _parse_geojson_geometry(
+                    raw_g,
+                    f"active_locks[{idx}].geometry",
+                    _LOCK_GEOM_TYPES[lkind],
+                )
+            elif lid not in persisted_by_id and active_flag and lkind != "keep_building_height":
+                raise ValueError(f"active_locks[{idx}].geometry is required for lock_kind={lkind!r}.")
+
+            # C7 Sovereignty Guard: inline lock MUST NOT spoof/mutate/deactivate a persisted lock_id
+            if lid in persisted_by_id:
+                p_lk = persisted_by_id[lid]
+                p_kind = str(p_lk["lock_kind"])
+                p_tref = str(p_lk.get("target_ref") or lid).strip() or lid
+                p_geom_enc = _encode(p_lk.get("geometry"))
+                in_geom_enc = _encode(clean_g)
+                p_params_enc = _encode(p_lk.get("params") or {})
+                in_params_enc = _encode(clean_params)
+                if (
+                    active_flag is False
+                    or lkind != p_kind
+                    or tref != p_tref
+                    or in_geom_enc != p_geom_enc
+                    or in_params_enc != p_params_enc
+                ):
+                    raise StoreError("HUMAN_ONLY_LOCK_SOVEREIGNTY", status_code=403)
+                # Exact verbatim duplicate of persisted lock: persisted copy already active
+                continue
+
+            if active_flag is False:
+                continue
+
+            # C7 Sovereignty Guard: inline lock MUST NOT overwrite persisted target_ref geometry/height
+            if lkind == "keep_building_footprint" and (tref in persisted_fp_refs or tref in persisted_geom_refs):
+                warn = f"INLINE_LOCK_OVERRIDE_IGNORED:{tref}"
+                if warn not in warnings:
+                    warnings.append(warn)
+                continue
+            if lkind == "keep_building_height" and (tref in persisted_ht_refs or tref in persisted_fp_params_refs):
+                warn = f"INLINE_LOCK_OVERRIDE_IGNORED:{tref}"
+                if warn not in warnings:
+                    warnings.append(warn)
+                continue
+
+            if lid in inline_seen_ids:
+                accepted_inline_locks = [x for x in accepted_inline_locks if str(x["lock_id"]) != lid]
+            inline_seen_ids.add(lid)
+            accepted_inline_locks.append({
+                "lock_id": lid,
+                "lock_kind": lkind,
+                "target_ref": tref,
+                "geometry": clean_g,
+                "params": clean_params,
+                "active": True,
+            })
+
+    tagged_locks: list[tuple[dict[str, Any], bool]] = [
+        (lk, True) for lk in persisted_locks
+    ] + [
+        (lk, False) for lk in accepted_inline_locks
+    ]
+
+    # 2. Strictly validate caller planning_conditions & resolve L6-A locked statutory bounds (read-only)
+    validated_caller_conditions: dict[str, Any] | None = None
+    if planning_conditions is not None:
+        normalized_caller = normalize_conditions_dict(planning_conditions)
+        validated_caller_conditions = {
+            k: normalized_caller[k]
+            for k in normalized_caller
+            if k in planning_conditions
+        }
     effective_conditions, locked_meta = resolve_effective_planning_conditions(
         project_dir,
         project_id,
-        planning_conditions,
+        validated_caller_conditions,
     )
     max_far = _opt_float_safe(effective_conditions.get("max_far"))
     max_height_m = _opt_float_safe(effective_conditions.get("max_height_m"))
@@ -1875,7 +2067,6 @@ def rebalance_unlocked_parcels_around_locks(
     min_green_ratio_pct = _opt_float_safe(effective_conditions.get("min_green_ratio_pct"))
     min_setback_m = _opt_float_safe(effective_conditions.get("min_setback_m"))
 
-    warnings: list[str] = []
     eff_setback_m = max(sb_m, min_setback_m) if min_setback_m is not None else sb_m
     if req_target_far is not None:
         if max_far is not None and req_target_far > max_far + 1e-9:
@@ -1891,7 +2082,7 @@ def rebalance_unlocked_parcels_around_locks(
     # 3. Parse lock geometries & build single unified metric plane
     parsed_lock_geoms: dict[str, tuple[BaseGeometry, dict[str, Any]]] = {}
     all_geoms: list[BaseGeometry] = [parcel_geom_src]
-    for lk in merged_locks:
+    for lk, _ in tagged_locks:
         raw_g = lk.get("geometry")
         if raw_g is not None:
             lkind = str(lk["lock_kind"])
@@ -1915,11 +2106,13 @@ def rebalance_unlocked_parcels_around_locks(
     corridor_polys_m: list[BaseGeometry] = []
     overlay_features: list[dict[str, Any]] = []
 
-    for lk in merged_locks:
+    for lk, is_persisted in tagged_locks:
         lid = str(lk.get("lock_id") or "")
         lkind = str(lk["lock_kind"])
         tref = str(lk.get("target_ref") or lid).strip() or lid
-        params = lk.get("params") if isinstance(lk.get("params"), dict) else {}
+        params = _validate_lock_params(lk.get("params"), for_store=False) if not is_persisted else (
+            lk.get("params") if isinstance(lk.get("params"), dict) else {}
+        )
         geom_entry = parsed_lock_geoms.get(lid)
 
         if lkind in ("keep_building_footprint", "keep_building_height"):
@@ -1934,6 +2127,7 @@ def rebalance_unlocked_parcels_around_locks(
                     "poly_m": None,
                     "locked_height_m": None,
                     "locked_floors": None,
+                    "locked_floor_height_m": None,
                     "fallback_height_m": None,
                     "fallback_floors": None,
                 },
@@ -1941,25 +2135,36 @@ def rebalance_unlocked_parcels_around_locks(
             spec["lock_ids"].append(lid)
             spec["lock_kinds"].append(lkind)
             if geom_entry is not None:
-                # Footprint lock takes precedence for verbatim geometry; height lock supplies geometry if standalone
-                if lkind == "keep_building_footprint" or spec["geometry_raw"] is None:
+                # Persisted geometry is NEVER overwritten by inline lock; footprint takes precedence over height-only
+                can_set_geom = (
+                    (is_persisted and (lkind == "keep_building_footprint" or spec["geometry_raw"] is None))
+                    or (
+                        not is_persisted
+                        and tref not in persisted_geom_refs
+                        and (lkind == "keep_building_footprint" or spec["geometry_raw"] is None)
+                    )
+                )
+                if can_set_geom:
                     spec["geometry_raw"] = deepcopy(geom_entry[1])
                     spec["geometry_clean"] = geom_entry[1]
                     spec["poly_m"] = plane.project(geom_entry[0])
             p_h = _opt_float_safe(params.get("height_m"))
             p_fl = _opt_float_safe(params.get("floors"))
+            p_fl_h = _opt_float_safe(params.get("floor_height_m"))
             if lkind == "keep_building_height":
-                if p_h is not None:
+                if p_h is not None and p_h > 0.0:
                     spec["locked_height_m"] = round(p_h, 3)
-                if p_fl is not None:
+                if p_fl is not None and p_fl >= 1.0:
                     spec["locked_floors"] = max(1, int(round(p_fl)))
+                if p_fl_h is not None and p_fl_h > 0.0:
+                    spec["locked_floor_height_m"] = round(p_fl_h, 3)
             else:
-                if p_h is not None:
+                if p_h is not None and p_h > 0.0:
                     spec["fallback_height_m"] = round(p_h, 3)
-                if p_fl is not None:
+                if p_fl is not None and p_fl >= 1.0:
                     spec["fallback_floors"] = max(1, int(round(p_fl)))
 
-            if geom_entry is not None:
+            if geom_entry is not None and (is_persisted or tref not in persisted_geom_refs):
                 overlay_features.append({
                     "type": "Feature",
                     "geometry": deepcopy(geom_entry[1]),
@@ -2007,19 +2212,34 @@ def rebalance_unlocked_parcels_around_locks(
     for tref in sorted(frozen_specs):
         spec = frozen_specs[tref]
         poly_m = spec["poly_m"]
-        h_val = spec["locked_height_m"] if spec["locked_height_m"] is not None else spec["fallback_height_m"]
-        fl_val = spec["locked_floors"] if spec["locked_floors"] is not None else spec["fallback_floors"]
+        locked_h = spec["locked_height_m"]
+        locked_fl = spec["locked_floors"]
+        eff_bldg_fl_h = spec["locked_floor_height_m"] if spec["locked_floor_height_m"] is not None else fl_h
 
-        if h_val is None and fl_val is not None:
-            h_val = round(fl_val * fl_h, 2)
-        elif fl_val is None and h_val is not None:
-            fl_val = max(1, int(round(h_val / fl_h)))
-        elif h_val is None and fl_val is None:
-            default_fl = 4
-            if max_height_m is not None:
-                default_fl = max(1, min(4, int(math.floor((max_height_m + 1e-9) / fl_h))))
-            fl_val = default_fl
-            h_val = round(fl_val * fl_h, 2)
+        if locked_h is not None and locked_fl is not None:
+            h_val = locked_h
+            fl_val = locked_fl
+        elif locked_h is not None:
+            # Height lock specifies height_m only -> derive consistent floors (never reuse stale fallback_floors)
+            h_val = locked_h
+            fl_val = max(1, int(round(locked_h / eff_bldg_fl_h)))
+        elif locked_fl is not None:
+            # Height lock specifies floors only -> derive consistent height_m (never reuse stale fallback_height_m)
+            fl_val = locked_fl
+            h_val = round(locked_fl * eff_bldg_fl_h, 2)
+        else:
+            h_val = spec["fallback_height_m"]
+            fl_val = spec["fallback_floors"]
+            if h_val is None and fl_val is not None:
+                h_val = round(fl_val * fl_h, 2)
+            elif fl_val is None and h_val is not None:
+                fl_val = max(1, int(round(h_val / fl_h)))
+            elif h_val is None and fl_val is None:
+                default_fl = 4
+                if max_height_m is not None:
+                    default_fl = max(1, min(4, int(math.floor((max_height_m + 1e-9) / fl_h))))
+                fl_val = default_fl
+                h_val = round(fl_val * fl_h, 2)
 
         if max_height_m is not None and h_val > max_height_m + 1e-6:
             warnings.append(f"LOCKED_BUILDING_EXCEEDS_STATUTORY_HEIGHT:{tref}")
@@ -2256,7 +2476,7 @@ def rebalance_unlocked_parcels_around_locks(
         "reason_code": reason_code,
         "parcel_ref": clean_parcel_ref,
         "analysis_crs": plane.dst.to_string(),
-        "active_lock_count": len(merged_locks),
+        "active_lock_count": len(tagged_locks),
         "locked_buildings": locked_buildings,
         "infill_buildings": infill_buildings,
         "all_buildings": all_buildings,

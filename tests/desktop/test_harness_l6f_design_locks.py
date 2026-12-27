@@ -686,3 +686,429 @@ def test_sp1_anchors_only_explicit_clear_and_geometryless_height_lock_merge():
     assert rebal["locked_buildings"][0]["floors"] == 7
     assert rebal["locked_buildings"][0]["height_m"] == pytest.approx(22.4, abs=1e-6)
     assert rebal["locked_buildings"][0]["geometry"] == b1_geom
+
+
+def test_b3_whitespace_padded_actor_rejected_403(tmp_path: Path):
+    """B3: Whitespace-padded 'human_ui' actors must be hard-rejected with 403 HUMAN_ONLY_LOCK_SOVEREIGNTY."""
+    plane, ox, oy = _make_metric_plane()
+    b1_geom = _rect_wgs84(plane, ox, oy, 10.0, 10.0, 30.0, 24.0)
+    store = HumanDesignLockStore(tmp_path / "proj_b3", "proj_b3")
+    sample_lock = {
+        "lock_id": "lock_b3_1",
+        "lock_kind": "keep_building_footprint",
+        "target_ref": "B1",
+        "geometry": b1_geom,
+        "params": {"floors": 5, "height_m": 16.0},
+    }
+
+    for padded in (" human_ui ", "\thuman_ui\n", "human_ui ", " human_ui"):
+        with pytest.raises(StoreError) as exc_confirm:
+            store.confirm_locks(locks=[sample_lock], confirmed_by=padded)
+        assert exc_confirm.value.code == "HUMAN_ONLY_LOCK_SOVEREIGNTY"
+        assert exc_confirm.value.status_code == 403
+
+        with pytest.raises(StoreError) as exc_item:
+            store.confirm_locks(locks=[{**sample_lock, "confirmed_by": padded}], confirmed_by="human_ui")
+        assert exc_item.value.code == "HUMAN_ONLY_LOCK_SOVEREIGNTY"
+        assert exc_item.value.status_code == 403
+
+    store.confirm_locks(locks=[sample_lock], confirmed_by="human_ui")
+    for padded in (" human_ui ", "\thuman_ui\n", "human_ui "):
+        with pytest.raises(StoreError) as exc_deact:
+            store.deactivate_lock("lock_b3_1", actor=padded)
+        assert exc_deact.value.code == "HUMAN_ONLY_LOCK_SOVEREIGNTY"
+        assert exc_deact.value.status_code == 403
+
+
+def test_b2_and_m3_persisted_lock_sovereignty_and_uncapped_loader(tmp_path: Path):
+    """B2 + M3:
+    - Inline active_locks MUST NOT spoof/replace persisted lock_ids (403 HUMAN_ONLY_LOCK_SOVEREIGNTY).
+    - Inline active_locks with new lock_ids MUST NOT overwrite persisted geometry/height/floors on same target_ref.
+    - Rebalance loads ALL persisted active locks uncapped (>200 locks never truncated).
+    """
+    plane, ox, oy = _make_metric_plane()
+    parcel_geom = _rect_wgs84(plane, ox, oy, 0.0, 0.0, 120.0, 100.0)
+    b1_geom = _rect_wgs84(plane, ox, oy, 10.0, 10.0, 30.0, 24.0)
+    b1_spoof_geom = _rect_wgs84(plane, ox, oy, 70.0, 70.0, 90.0, 84.0)
+    b2_geom = _rect_wgs84(plane, ox, oy, 45.0, 10.0, 65.0, 24.0)
+    b3_forbid = _rect_wgs84(plane, ox, oy, 80.0, 10.0, 100.0, 24.0)
+
+    proj_dir = tmp_path / "proj_b2"
+    proj_id = "proj_b2"
+    store = HumanDesignLockStore(proj_dir, proj_id)
+    store.confirm_locks(
+        locks=[
+            {
+                "lock_id": "persisted_fp_b1",
+                "lock_kind": "keep_building_footprint",
+                "target_ref": "B1",
+                "geometry": b1_geom,
+                "params": {"height_m": 19.2, "floors": 6},
+            },
+            {
+                "lock_id": "persisted_ht_b2",
+                "lock_kind": "keep_building_height",
+                "target_ref": "B2",
+                "geometry": b2_geom,
+                "params": {"height_m": 25.6, "floors": 8},
+            },
+            {
+                "lock_id": "persisted_forbid_b3",
+                "lock_kind": "forbid_building_zone",
+                "target_ref": "B3",
+                "geometry": b3_forbid,
+                "params": {},
+            },
+        ],
+        confirmed_by="human_ui",
+    )
+
+    # 1. Spoofing persisted lock_id with weakened/mutated lock_kind or active=False -> 403
+    for spoof_payload in (
+        {"lock_id": "persisted_forbid_b3", "active": False},
+        {
+            "lock_id": "persisted_forbid_b3",
+            "lock_kind": "keep_building_height",
+            "target_ref": "B3",
+            "geometry": None,
+            "params": {"height_m": 12.0},
+            "active": True,
+        },
+        {
+            "lock_id": "persisted_forbid_b3",
+            "lock_kind": "forbid_building_zone",
+            "target_ref": "B3",
+            "geometry": b3_forbid,
+            "params": {},
+            "active": False,
+        },
+        {
+            "lock_id": "persisted_fp_b1",
+            "lock_kind": "keep_building_footprint",
+            "target_ref": "B1",
+            "geometry": b1_spoof_geom,
+            "params": {"height_m": 19.2, "floors": 6},
+            "active": True,
+        },
+    ):
+        with pytest.raises(StoreError) as exc_spoof:
+            rebalance_unlocked_parcels_around_locks(
+                parcel_geometry=parcel_geom,
+                project_dir=proj_dir,
+                project_id=proj_id,
+                active_locks=[spoof_payload],
+                target_far=1.5,
+            )
+        assert exc_spoof.value.code == "HUMAN_ONLY_LOCK_SOVEREIGNTY"
+        assert exc_spoof.value.status_code == 403
+
+    # Passing the exact unchanged persisted locks from store.list_locks() succeeds cleanly (no false 403)
+    rebal_passthrough = rebalance_unlocked_parcels_around_locks(
+        parcel_geometry=parcel_geom,
+        project_dir=proj_dir,
+        project_id=proj_id,
+        active_locks=store.list_locks(active_only=True),
+        target_far=1.5,
+    )
+    assert rebal_passthrough["status"] == "ok"
+    assert rebal_passthrough["active_lock_count"] == 3
+    assert rebal_passthrough["lock_compliance_audit"]["all_locks_honored"] is True
+
+    # 2. Inline lock with brand-new lock_id attempting to overwrite persisted target_ref geometry/height
+    rebal_override = rebalance_unlocked_parcels_around_locks(
+        parcel_geometry=parcel_geom,
+        project_dir=proj_dir,
+        project_id=proj_id,
+        active_locks=[
+            {
+                "lock_id": "inline_override_b1",
+                "lock_kind": "keep_building_footprint",
+                "target_ref": "B1",
+                "geometry": b1_spoof_geom,
+                "params": {"height_m": 9.6, "floors": 3},
+                "active": True,
+            },
+            {
+                "lock_id": "inline_override_b2",
+                "lock_kind": "keep_building_height",
+                "target_ref": "B2",
+                "geometry": b1_spoof_geom,
+                "params": {"height_m": 9.6, "floors": 3},
+                "active": True,
+            },
+        ],
+        target_far=1.5,
+    )
+    locked_by_id = {b["building_id"]: b for b in rebal_override["locked_buildings"]}
+    assert locked_by_id["B1"]["geometry"] == b1_geom
+    assert locked_by_id["B1"]["floors"] == 6
+    assert locked_by_id["B2"]["geometry"] == b2_geom
+    assert locked_by_id["B2"]["height_m"] == pytest.approx(25.6, abs=1e-6)
+    assert locked_by_id["B2"]["floors"] == 8
+    assert rebal_override["lock_compliance_audit"]["all_locks_honored"] is True
+    assert any(w.startswith("INLINE_LOCK_OVERRIDE_IGNORED:") for w in rebal_override["warnings"])
+
+    # 3. M3: Uncapped loader loads >200 active locks (205 locks, including forbid zone #205)
+    proj_many = tmp_path / "proj_many"
+    store_many = HumanDesignLockStore(proj_many, "proj_many")
+    # Insert 1 critical forbid zone first (oldest), followed by 204 small external forbid zones
+    # so a LIMIT 200 DESC query would drop the critical oldest lock!
+    first_forbid = _rect_wgs84(plane, ox, oy, 20.0, 20.0, 100.0, 80.0)
+    store_many.confirm_locks(
+        locks=[{
+            "lock_id": "lk_oldest_critical_forbid",
+            "lock_kind": "forbid_building_zone",
+            "target_ref": "PLAZA_CRITICAL",
+            "geometry": first_forbid,
+            "params": {},
+        }],
+        confirmed_by="human_ui",
+    )
+    filler_locks = [
+        {
+            "lock_id": f"lk_filler_{i:03d}",
+            "lock_kind": "forbid_building_zone",
+            "target_ref": f"EXT_{i:03d}",
+            "geometry": _rect_wgs84(plane, ox, oy, 200.0 + i * 2.0, 200.0, 201.0 + i * 2.0, 201.0),
+            "params": {},
+        }
+        for i in range(204)
+    ]
+    store_many.confirm_locks(locks=filler_locks, confirmed_by="human_ui")
+
+    db_many = proj_many / "harness-proposals.duckdb"
+    sha_before = _sha256_file(db_many)
+    rebal_many = rebalance_unlocked_parcels_around_locks(
+        parcel_geometry=parcel_geom,
+        project_dir=proj_many,
+        project_id="proj_many",
+        target_far=1.5,
+    )
+    assert _sha256_file(db_many) == sha_before
+    assert rebal_many["active_lock_count"] == 205
+    assert rebal_many["lock_compliance_audit"]["forbid_zone_intrusion_m2"] == 0.0
+    first_forbid_m = plane.project(shape(first_forbid))
+    for inf in rebal_many["infill_buildings"]:
+        assert plane.project(shape(inf["geometry"])).intersection(first_forbid_m).area == 0.0
+
+
+def test_b5_paired_footprint_and_height_lock_derives_consistent_floors_and_gfa():
+    """B5: Paired footprint + height locks derive consistent floors/height/GFA without reusing stale fallback values."""
+    plane, ox, oy = _make_metric_plane()
+    parcel_geom = _rect_wgs84(plane, ox, oy, 0.0, 0.0, 120.0, 100.0)
+    b1_geom = _rect_wgs84(plane, ox, oy, 10.0, 10.0, 30.0, 20.0)  # 200 m²
+    b2_geom = _rect_wgs84(plane, ox, oy, 45.0, 10.0, 65.0, 20.0)  # 200 m²
+
+    rebal = rebalance_unlocked_parcels_around_locks(
+        parcel_geometry=parcel_geom,
+        floor_height_m=3.2,
+        active_locks=[
+            # B1: footprint lock carries stale 5F / 16.0m; height lock sets height_m=25.6 only -> must derive 8F!
+            {
+                "lock_id": "lk_b1_fp",
+                "lock_kind": "keep_building_footprint",
+                "target_ref": "B1",
+                "geometry": b1_geom,
+                "params": {"height_m": 16.0, "floors": 5},
+                "active": True,
+            },
+            {
+                "lock_id": "lk_b1_ht",
+                "lock_kind": "keep_building_height",
+                "target_ref": "B1",
+                "geometry": None,
+                "params": {"height_m": 25.6},
+                "active": True,
+            },
+            # B2: footprint lock carries stale 5F / 16.0m; height lock sets floors=9 only -> must derive 28.8m!
+            {
+                "lock_id": "lk_b2_fp",
+                "lock_kind": "keep_building_footprint",
+                "target_ref": "B2",
+                "geometry": b2_geom,
+                "params": {"height_m": 16.0, "floors": 5},
+                "active": True,
+            },
+            {
+                "lock_id": "lk_b2_ht",
+                "lock_kind": "keep_building_height",
+                "target_ref": "B2",
+                "geometry": None,
+                "params": {"floors": 9},
+                "active": True,
+            },
+        ],
+        target_far=1.2,
+    )
+    locked_by_id = {b["building_id"]: b for b in rebal["locked_buildings"]}
+    assert locked_by_id["B1"]["height_m"] == pytest.approx(25.6, abs=1e-6)
+    assert locked_by_id["B1"]["floors"] == 8
+    assert locked_by_id["B1"]["gfa_m2"] == pytest.approx(locked_by_id["B1"]["footprint_area_m2"] * 8, abs=0.5)
+
+    assert locked_by_id["B2"]["floors"] == 9
+    assert locked_by_id["B2"]["height_m"] == pytest.approx(28.8, abs=1e-6)
+    assert locked_by_id["B2"]["gfa_m2"] == pytest.approx(locked_by_id["B2"]["footprint_area_m2"] * 9, abs=0.5)
+    assert rebal["lock_compliance_audit"]["all_locks_honored"] is True
+
+
+def test_i1_and_m4_strict_lock_params_planning_conditions_and_non_bool_active(tmp_path: Path):
+    """I1 + M4:
+    - Reject negative/zero/bool/NaN/Inf height_m, floors, min_width_m, width_m in BOTH store & rebalance.
+    - Reject NaN/Inf/bool/negative planning_conditions in rebalance (instead of silently dropping).
+    - Reject non-boolean `active` values in active_locks.
+    """
+    plane, ox, oy = _make_metric_plane()
+    parcel_geom = _rect_wgs84(plane, ox, oy, 0.0, 0.0, 100.0, 80.0)
+    b1_geom = _rect_wgs84(plane, ox, oy, 10.0, 10.0, 30.0, 24.0)
+    corr_line = _line_wgs84(plane, ox, oy, [(50.0, 0.0), (50.0, 80.0)])
+
+    store = HumanDesignLockStore(tmp_path / "proj_i1", "proj_i1")
+
+    bad_param_cases = [
+        ("keep_building_height", b1_geom, {"height_m": -5.0}),
+        ("keep_building_height", b1_geom, {"height_m": 0.0}),
+        ("keep_building_height", b1_geom, {"height_m": True}),
+        ("keep_building_height", b1_geom, {"height_m": float("nan")}),
+        ("keep_building_height", b1_geom, {"height_m": float("inf")}),
+        ("keep_building_height", b1_geom, {"floors": 0}),
+        ("keep_building_height", b1_geom, {"floors": -2}),
+        ("keep_building_height", b1_geom, {"floors": True}),
+        ("keep_building_height", b1_geom, {"floors": 3.5}),
+        ("preserve_open_corridor", corr_line, {"min_width_m": 0.0}),
+        ("preserve_open_corridor", corr_line, {"min_width_m": -10.0}),
+        ("preserve_open_corridor", corr_line, {"width_m": False}),
+        ("preserve_open_corridor", corr_line, {"width_m": 999.0}),
+    ]
+    for idx, (lkind, lgeom, bad_params) in enumerate(bad_param_cases):
+        lk = {
+            "lock_id": f"lk_bad_{idx}",
+            "lock_kind": lkind,
+            "target_ref": f"T_{idx}",
+            "geometry": lgeom,
+            "params": bad_params,
+        }
+        with pytest.raises(StoreError) as exc_store:
+            store.confirm_locks(locks=[lk], confirmed_by="human_ui")
+        assert exc_store.value.status_code in (400, 422)
+
+        with pytest.raises(ValueError):
+            rebalance_unlocked_parcels_around_locks(
+                parcel_geometry=parcel_geom,
+                active_locks=[{**lk, "active": True}],
+            )
+
+    # Strict planning_conditions validation
+    for bad_cond in (
+        {"max_far": float("nan")},
+        {"max_far": float("inf")},
+        {"max_far": True},
+        {"max_far": -1.5},
+        {"max_height_m": False},
+        {"max_height_m": -10.0},
+        {"max_density_pct": -5.0},
+        {"min_green_ratio_pct": float("nan")},
+        {"min_setback_m": -2.0},
+    ):
+        with pytest.raises(ValueError):
+            rebalance_unlocked_parcels_around_locks(
+                parcel_geometry=parcel_geom,
+                planning_conditions=bad_cond,
+            )
+
+    # M4: Non-bool `active` rejected
+    for bad_active in ("false", "true", 0, 1, None):
+        with pytest.raises(ValueError):
+            rebalance_unlocked_parcels_around_locks(
+                parcel_geometry=parcel_geom,
+                active_locks=[{
+                    "lock_id": "lk_nonbool_active",
+                    "lock_kind": "keep_building_footprint",
+                    "target_ref": "B1",
+                    "geometry": b1_geom,
+                    "params": {},
+                    "active": bad_active,
+                }],
+            )
+
+
+def test_i3_empty_dxf_audit_insufficient_data_emits_zero_false_deletions():
+    """I3: Empty DXF audit (`status='insufficient_data'`) must short-circuit with 0 false DELETED_AI_BUILDING."""
+    import ezdxf
+    from io import StringIO
+
+    doc = ezdxf.new("R2010")
+    buf = StringIO()
+    doc.write(buf)
+    empty_audit = import_and_audit_dxf(buf.getvalue().encode("utf-8"), filename="empty.dxf")
+    assert empty_audit["status"] == "insufficient_data"
+
+    plane, ox, oy = _make_metric_plane()
+    b1 = {"building_id": "B1", "role": "proposed", "height_m": 16.0, "floors": 5, "geometry": _rect_wgs84(plane, ox, oy, 10, 10, 30, 24)}
+    diff = compute_human_edit_diff(baseline_buildings=[b1], imported_dxf_audit=empty_audit)
+    assert diff["status"] == "insufficient_data"
+    assert diff["reason_code"] == "EMPTY_MODELSPACE"
+    assert diff["summary"]["deleted_count"] == 0
+    assert diff["changes"] == []
+    assert diff["proposed_locks"] == []
+
+
+def test_i4_local_metric_scene_ir_pure_and_mixed_crs():
+    """I4:
+    - Pure LOCAL_METRIC SceneIR baseline & edited (no crs_epsg) diff cleanly in local meters.
+    - Mixing LOCAL_METRIC SceneIR (no crs_epsg) with geographic inputs raises ValueError('MISSING_SCENE_CRS_EPSG').
+    """
+    local_base = {
+        "metadata": {},
+        "buildings": [
+            {
+                "building_id": "LB1",
+                "role": "proposed",
+                "height_m": 18.0,
+                "floors": 6,
+                "footprint_local_m": [[10.0, 10.0], [30.0, 10.0], [30.0, 24.0], [10.0, 24.0], [10.0, 10.0]],
+            },
+            {
+                "building_id": "LB2",
+                "role": "proposed",
+                "height_m": 18.0,
+                "floors": 6,
+                "footprint_local_m": [[150.0, 100.0], [170.0, 100.0], [170.0, 114.0], [150.0, 114.0], [150.0, 100.0]],
+            },
+        ],
+    }
+    local_edit = {
+        "metadata": {"crs_epsg": "LOCAL_METRIC"},
+        "buildings": [
+            {
+                "building_id": "LB1",
+                "role": "proposed",
+                "height_m": 24.0,
+                "floors": 8,
+                "footprint_local_m": [[18.0, 10.0], [38.0, 10.0], [38.0, 24.0], [18.0, 24.0], [18.0, 10.0]],
+            },
+        ],
+    }
+
+    diff_local = compute_human_edit_diff(baseline_buildings=local_base, edited_buildings=local_edit)
+    assert diff_local["status"] == "ok"
+    assert diff_local["analysis_crs"] == "LOCAL_METRIC"
+    assert diff_local["summary"]["moved_count"] == 1
+    assert diff_local["summary"]["resized_count"] == 1
+    assert diff_local["summary"]["deleted_count"] == 1
+    moved = next(c for c in diff_local["changes"] if c["diff_kind"] == "MOVED_FOOTPRINT")
+    assert moved["centroid_shift_m"] == pytest.approx(8.0, abs=0.01)
+
+    # Mixed LOCAL_METRIC SceneIR + geographic WGS-84 edited building -> clear ValueError("MISSING_SCENE_CRS_EPSG")
+    plane, ox, oy = _make_metric_plane()
+    geo_bldg = {"building_id": "GB1", "height_m": 18.0, "floors": 6, "geometry": _rect_wgs84(plane, ox, oy, 10, 10, 30, 24)}
+    with pytest.raises(ValueError, match="MISSING_SCENE_CRS_EPSG"):
+        compute_human_edit_diff(baseline_buildings=local_base, edited_buildings=[geo_bldg])
+
+    # Mixed LOCAL_METRIC SceneIR + geographic SP1 anchor -> clear ValueError("MISSING_SCENE_CRS_EPSG")
+    corr_geo = _rect_wgs84(plane, ox, oy, 40.0, 20.0, 60.0, 45.0)
+    with pytest.raises(ValueError, match="MISSING_SCENE_CRS_EPSG"):
+        compute_human_edit_diff(
+            baseline_buildings=local_base,
+            edited_buildings=local_edit,
+            sp1_anchors=[{"anchor_id": "anc_c", "kind": "corridor", "geometry": corr_geo}],
+        )
