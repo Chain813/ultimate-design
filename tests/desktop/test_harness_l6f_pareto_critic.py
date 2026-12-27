@@ -26,6 +26,7 @@ from desktop.backend.harness_cognition.pareto_critic import (
     evaluate_spatial_morphology_critic,
     solve_pareto_massing_frontier,
 )
+from desktop.backend.harness_modeling.scene_ir import build_scene_ir_from_geometries
 from desktop.backend.harness_planning import build_analysis_plane
 from desktop.backend.harness_planning.conditions_ledger import PlanningConditionsLedgerStore
 from desktop.backend.harness_planning.sunlight_fire import solve_sunlight_and_fire
@@ -1355,5 +1356,45 @@ def test_plain_road_wrapper_dicts_parsed_and_malformed_roads_rejected():
             solve_pareto_massing_frontier(
                 parcel_ref="p_bad_road", parcel_geometry=parcel, abutting_roads=bad_road, max_evals=12, seed=42
             )
+
+
+def test_r1_empty_scene_ir_honest_insufficient_data_and_nan_bool_local_parcel_rejected():
+    parcel = _rect_wgs84(0.0, 0.0, 100.0, 80.0)
+    real_empty_scene = build_scene_ir_from_geometries(
+        project_id="p_empty_real",
+        site_boundary_wgs84=parcel,
+        buildings=[],
+    )
+    res = evaluate_spatial_morphology_critic(buildings=real_empty_scene)
+    assert res["operator_rev"] == MORPHOLOGY_CRITIC_REV
+    assert res["status"] == "insufficient_data"
+    assert res["reason_code"] == "MISSING_BUILDING_MASSING"
+    assert res["morphology_score_0_100"] is None
+    assert res["building_count"] == 0
+    assert res["missing_inputs"] == ["buildings"]
+
+    # Empty-building SceneIR with NaN or bool in local-metric parcel ring MUST still raise ValueError
+    for bad_ring in (
+        [[0.0, 0.0], [float("nan"), 0.0], [80.0, 60.0], [0.0, 60.0], [0.0, 0.0]],
+        [[0.0, 0.0], [True, 0.0], [80.0, 60.0], [0.0, 60.0], [0.0, 0.0]],
+    ):
+        bad_scene_parcel = {
+            "type": "CityJSON",
+            "version": "2.0",
+            "parcels": [{"parcel_id": "p1", "footprint_local_m": bad_ring}],
+            "buildings": [],
+        }
+        with pytest.raises(ValueError):
+            evaluate_spatial_morphology_critic(buildings=bad_scene_parcel)
+
+        bad_scene_sb = {
+            "type": "CityJSON",
+            "version": "2.0",
+            "site_boundary": {"rings_local_m": [bad_ring]},
+            "buildings": [],
+        }
+        with pytest.raises(ValueError):
+            evaluate_spatial_morphology_critic(buildings=bad_scene_sb)
+
 
 

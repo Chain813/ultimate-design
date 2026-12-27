@@ -1246,7 +1246,11 @@ def _parse_building_inputs_for_critic(
         raw_items = [b for b in buildings if isinstance(b, dict)]
 
     # Detect local-metric SceneIR mode vs GeoJSON mode
-    has_local = any("footprint_local_m" in item for item in raw_items)
+    has_local = (
+        any("footprint_local_m" in item for item in raw_items)
+        or (isinstance(eff_parcel, dict) and ("footprint_local_m" in eff_parcel or "rings_local_m" in eff_parcel))
+        or (isinstance(eff_roads, list) and any(isinstance(r, dict) and "centerline_local_m" in r for r in eff_roads))
+    )
     mode = "local_metric" if has_local else "geographic"
 
     parsed: list[dict[str, Any]] = []
@@ -1391,9 +1395,30 @@ def evaluate_spatial_morphology_critic(
     )
     if not parsed:
         # Still validate caller-supplied parcel_boundary / abutting_roads so NaN/Inf/bool never silently pass
-        if eff_parcel is not None and mode == "geographic":
-            _validate_raw_geojson_coords(eff_parcel, "parcel_boundary")
-            extract_geometries(eff_parcel, allowed_kinds=("Polygon", "MultiPolygon"))
+        if eff_parcel is not None:
+            if mode == "local_metric":
+                if isinstance(eff_parcel, dict):
+                    if "footprint_local_m" in eff_parcel:
+                        _ring_to_polygon(
+                            eff_parcel.get("footprint_local_m"),
+                            eff_parcel.get("holes_local_m"),
+                            name="parcel_boundary.footprint_local_m",
+                        )
+                    elif "rings_local_m" in eff_parcel and eff_parcel["rings_local_m"]:
+                        rings = eff_parcel["rings_local_m"]
+                        _ring_to_polygon(
+                            rings[0],
+                            rings[1:] or None,
+                            name="parcel_boundary.rings_local_m",
+                        )
+                    else:
+                        _validate_raw_geojson_coords(eff_parcel, "parcel_boundary")
+                        extract_geometries(eff_parcel, allowed_kinds=("Polygon", "MultiPolygon"))
+                else:
+                    raise ValueError("INVALID_PARCEL_BOUNDARY")
+            else:
+                _validate_raw_geojson_coords(eff_parcel, "parcel_boundary")
+                extract_geometries(eff_parcel, allowed_kinds=("Polygon", "MultiPolygon"))
         if eff_roads is not None:
             _extract_road_lines(eff_roads)
         return _evaluate_spatial_morphology_metric(
@@ -1408,10 +1433,18 @@ def evaluate_spatial_morphology_critic(
         parcel_m: Polygon | MultiPolygon | None = None
         if isinstance(eff_parcel, dict):
             if "footprint_local_m" in eff_parcel:
-                parcel_m = _ring_to_polygon(eff_parcel.get("footprint_local_m"), eff_parcel.get("holes_local_m"))
+                parcel_m = _ring_to_polygon(
+                    eff_parcel.get("footprint_local_m"),
+                    eff_parcel.get("holes_local_m"),
+                    name="parcel_boundary.footprint_local_m",
+                )
             elif "rings_local_m" in eff_parcel and eff_parcel["rings_local_m"]:
                 rings = eff_parcel["rings_local_m"]
-                parcel_m = _ring_to_polygon(rings[0], rings[1:])
+                parcel_m = _ring_to_polygon(
+                    rings[0],
+                    rings[1:] or None,
+                    name="parcel_boundary.rings_local_m",
+                )
         roads_m = _extract_road_lines(eff_roads)
         return _evaluate_spatial_morphology_metric(
             units=parsed,
