@@ -22,6 +22,9 @@ ALLOWED_TOOL_RISKS: frozenset[str] = frozenset({
     "paid_media",
 })
 
+# Active per-turn visible tool cap (strictly < 48 urban-draw / provider relay cap).
+MAX_ACTIVE_TURN_TOOLS: int = 36
+
 # Default active tool windows per mode (Spec §3: 10 / 12 / 10 tools)
 MODE_DEFAULT_TOOLS: dict[str, tuple[str, ...]] = {
     "general": (
@@ -568,7 +571,9 @@ def verify_tool_catalog(registry: ToolRegistry) -> dict[str, Any]:
 
 
 class AgentToolRegistry:
-    """Per-session dynamic tool visibility view with immutable per-turn snapshots."""
+    """Per-session dynamic tool visibility view with immutable per-turn snapshots
+    and deterministic LRU pack eviction bounded by `max_active_tools` (default 36 < 48).
+    """
 
     def __init__(
         self,
@@ -577,12 +582,17 @@ class AgentToolRegistry:
         mode: str = "general",
         initial_packs: Iterable[str] | None = None,
         initial_tools: Iterable[str] | None = None,
+        max_active_tools: int = MAX_ACTIVE_TURN_TOOLS,
     ) -> None:
+        if isinstance(max_active_tools, bool) or not isinstance(max_active_tools, int) or max_active_tools < 2:
+            raise ValueError(f"max_active_tools must be an integer >= 2, got {max_active_tools!r}")
         self.registry = registry
         self.mode = mode if mode in MODE_DEFAULT_TOOLS else "general"
+        self.max_active_tools = int(max_active_tools)
         self._visible: list[str] = []
         self._visible_set: set[str] = set()
         self._explicit_packs: list[str] = []
+        self._pack_lru: list[str] = []
         self.last_turn_snapshot: frozenset[str] = frozenset()
 
         if initial_packs is not None or initial_tools is not None:
@@ -614,13 +624,30 @@ class AgentToolRegistry:
             if t is not None and t.pack_id not in packs_seen:
                 packs_seen.append(t.pack_id)
         self._explicit_packs = packs_seen
+        for pid in packs_seen:
+            if pid != "pack_meta" and pid not in self._pack_lru:
+                self._pack_lru.append(pid)
+
+    def _ensure_meta_pack_visible(self) -> None:
+        if self.registry.get_pack("pack_meta") is None:
+            return
+        meta_tools = [t.name for t in self.registry.list_tools("pack_meta")]
+        missing = [n for n in meta_tools if n not in self._visible_set]
+        if missing:
+            self._visible = missing + self._visible
+            self._visible_set.update(missing)
+        if "pack_meta" not in self._explicit_packs:
+            self._explicit_packs.insert(0, "pack_meta")
 
     def add_tool(self, name: str) -> bool:
-        if self.registry.get(name) is None:
+        t = self.registry.get(name)
+        if t is None:
             return False
         if name not in self._visible_set:
             self._visible.append(name)
             self._visible_set.add(name)
+            if t.pack_id != "pack_meta" and t.pack_id not in self._pack_lru:
+                self._pack_lru.append(t.pack_id)
             return True
         return False
 
@@ -645,12 +672,47 @@ class AgentToolRegistry:
         pack = self.registry.get_pack(pack_id)
         if pack is None:
             raise KeyError(f"Unknown tool pack: {pack_id}")
+
+        self._ensure_meta_pack_visible()
+
         added: list[str] = []
         for t in self.registry.list_tools(pack_id):
             if self.add_tool(t.name):
                 added.append(t.name)
         if pack_id not in self._explicit_packs:
             self._explicit_packs.append(pack_id)
+
+        # Ensure all currently visible non-meta packs are tracked in LRU order,
+        # then move the requested pack to the most-recently-used end.
+        for tname in self._visible:
+            t = self.registry.get(tname)
+            if t is not None and t.pack_id != "pack_meta" and t.pack_id not in self._pack_lru:
+                self._pack_lru.append(t.pack_id)
+        if pack_id != "pack_meta":
+            self._pack_lru = [p for p in self._pack_lru if p != pack_id]
+            self._pack_lru.append(pack_id)
+
+        evicted_packs: list[str] = []
+        evicted_tools: list[str] = []
+        while len(self._visible) > self.max_active_tools:
+            victim = next(
+                (pid for pid in self._pack_lru if pid != "pack_meta" and pid != pack_id),
+                None,
+            )
+            if victim is None:
+                break
+            victim_tool_names = {t.name for t in self.registry.list_tools(victim)}
+            removed = [n for n in self._visible if n in victim_tool_names]
+            self._visible = [n for n in self._visible if n not in victim_tool_names]
+            self._visible_set = set(self._visible)
+            self._explicit_packs = [p for p in self._explicit_packs if p != victim]
+            self._pack_lru = [p for p in self._pack_lru if p != victim]
+            if removed:
+                evicted_packs.append(victim)
+                evicted_tools.extend(removed)
+
+        self._ensure_meta_pack_visible()
+
         return {
             "pack_id": pack_id,
             "title": pack.title,
@@ -658,6 +720,9 @@ class AgentToolRegistry:
             "pack_tools": [t.name for t in self.registry.list_tools(pack_id)],
             "loaded_packs": self.loaded_packs(),
             "total_visible": len(self._visible),
+            "evicted_packs": evicted_packs,
+            "evicted_tools": evicted_tools,
+            "max_active_tools": self.max_active_tools,
         }
 
     def unload_pack(self, pack_id: str) -> dict[str, Any]:
@@ -671,6 +736,7 @@ class AgentToolRegistry:
         self._visible = [n for n in self._visible if n not in pack_tool_names]
         self._visible_set = set(self._visible)
         self._explicit_packs = [p for p in self._explicit_packs if p != pack_id]
+        self._pack_lru = [p for p in self._pack_lru if p != pack_id]
         return {
             "pack_id": pack_id,
             "removed_tools": removed,

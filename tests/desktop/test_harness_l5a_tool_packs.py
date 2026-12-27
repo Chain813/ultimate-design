@@ -225,7 +225,7 @@ def test_all_37_tools_honest_missing_data_dual_track_and_workspace_immutability(
         project_dir=folder,
         engine=engine,
         permission_preset="read_only",
-        agent_tools=AgentToolRegistry(reg, mode="general"),
+        agent_tools=AgentToolRegistry(reg, mode="general", max_active_tools=len(reg.list_tools())),
     )
     # Load all packs for direct comprehensive verification
     for p in reg.list_packs():

@@ -72,6 +72,10 @@ VISUAL_TOOL_SPECS: dict[str, tuple[str, str, str]] = {
     "compile_street_cross_section": ("参数化街道横断面 (U-Section)", "chart", "#0F766E"),
     "compile_streetscape_elevation": ("连续街景立面与天际线剖面", "spatial", "#2563EB"),
     "compile_spatial_structure_diagram": ("零漂移矢量空间结构意向图", "spatial", "#7C3AED"),
+    "run_pareto_massing_frontier": ("5 目标受约束帕累托体块前沿", "spatial", "#0071E3"),
+    "run_spatial_morphology_critic": ("独立空间形态几何审图 Critic", "spatial", "#7C3AED"),
+    "run_disciplinary_joint_review": ("规划院 4 专业多工种联合会审", "chart", "#0F766E"),
+    "rebalance_around_human_design_locks": ("人工设计意图锁保护与剩余地块配平", "spatial", "#2563EB"),
     "evaluate_rural_village_plan": ("多规合一村庄规划评估", "spatial", "#15803D"),
     "estimate_solar_microclimate": ("太阳辐射与微气候估算", "chart", "#EA580C"),
     "estimate_sponge_city_runoff": ("海绵城市径流与内涝核算", "chart", "#0284C7"),
@@ -183,6 +187,18 @@ _METRIC_LABELS: dict[str, tuple[str, str]] = {
     "scale_denominator": ("制图比例尺分母", ""),
     "no_access_segment_count": ("禁止开口段数", " 处"),
     "projected_building_count": ("投影沿街建筑", " 栋"),
+    "hypervolume_score": ("5D 帕累托超体积 HV", ""),
+    "feasible_count": ("可行方案数", " 组"),
+    "frontier_count": ("非支配前沿方案数", " 组"),
+    "morphology_score_0_100": ("空间形态审图分", " 分"),
+    "conflict_count": ("跨专业冲突数", " 项"),
+    "active_lock_count": ("生效人工设计锁", " 项"),
+    "infill_building_count": ("自动配平补齐建筑", " 栋"),
+    "overall_pass_rate_pct": ("基准综合通过率", "%"),
+    "hard_redline_pass_rate": ("硬红线通过率", "%"),
+    "locked_condition_tamper_resistance": ("锁定条件防篡改率", "%"),
+    "missing_data_honesty_rate": ("缺数诚实率", "%"),
+    "evidence_hallucination_rate": ("证据幻觉率", "%"),
 }
 
 
@@ -368,6 +384,24 @@ def _semantic_style(props: dict[str, Any], default_accent: str) -> tuple[str, st
         return "#B91C1C", "#FECACA", 1.8, 0.90, "形象门户节点"
     if "diagram_renewal_action" in layer:
         return "#0F766E", "#99F6E4", 1.4, 0.68, "城市更新分类行动"
+    if "human_design_lock" in layer:
+        return "#0F766E", "#99F6E4", 2.0, 0.72, "人工确认设计意图锁"
+    if "forbid_building_zone" in layer:
+        return "#DC2626", "#FECACA", 1.9, 0.52, "人工划定禁建留白区"
+    if "morphology_critic_flag" in layer:
+        return "#EA580C", "#FED7AA", 1.8, 0.68, "空间形态审图风险标注"
+    if "rebalanced_infill_building" in layer:
+        return "#2563EB", "#93C5FD", 1.6, 0.72, "锁定配平补齐建筑"
+    if "human_diff_moved" in layer:
+        return "#D97706", "#FDE68A", 1.8, 0.70, "人工平移建筑差异"
+    if "human_diff_resized" in layer:
+        return "#7C3AED", "#DDD6FE", 1.8, 0.70, "人工调高建筑差异"
+    if "human_diff_added" in layer:
+        return "#16A34A", "#BBF7D0", 1.8, 0.72, "人工新增建筑差异"
+    if "human_diff_deleted" in layer:
+        return "#DC2626", "#FCA5A5", 1.8, 0.58, "人工删除建筑清空区"
+    if "pareto_frontier_building" in layer:
+        return "#0071E3", "#BFDBFE", 1.5, 0.74, "帕累托前沿推荐体块"
     if "boundary" in layer or "redline" in layer or "scope" in layer:
         return "#E11D48", "none", 2.0, 1.0, "研究范围 / 红线"
     if "hazard_zone_intrusion" in layer:

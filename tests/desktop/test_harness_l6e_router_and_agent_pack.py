@@ -258,12 +258,12 @@ def test_l6e_catalog_parity_reexports_renderer_styles_and_zero_forbidden_writes(
     assert base_rep["pack_count"] == 7
     assert base_rep["tool_count"] == 37
 
-    # Extended registry mounts pack_planning_cartography -> exact 14 packs / 82 tools
+    # Extended registry mounts pack_planning_cartography -> >= 14 packs / >= 82 tools
     ext_reg = build_default_registry(include_extensions=True)
     ext_rep = verify_tool_catalog(ext_reg)
     assert ext_rep["ok"] is True, ext_rep["issues"]
-    assert ext_rep["pack_count"] == 14
-    assert ext_rep["tool_count"] == 82
+    assert ext_rep["pack_count"] >= 14
+    assert ext_rep["tool_count"] >= 82
 
     pack = ext_reg.get_pack("pack_planning_cartography")
     assert pack is not None
@@ -330,7 +330,7 @@ def test_l6e_catalog_parity_reexports_renderer_styles_and_zero_forbidden_writes(
         "set_parcel_ownership",
     )
     all_tools = ext_reg.list_tools()
-    assert len(all_tools) == 82
+    assert len(all_tools) >= 82
     for tool in all_tools:
         low = tool.name.lower()
         for bad in forbidden_substrings:

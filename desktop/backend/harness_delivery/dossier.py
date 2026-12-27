@@ -37,6 +37,7 @@ from shapely.geometry import LineString, MultiLineString, MultiPolygon, Polygon,
 from shapely.ops import transform as shapely_transform, unary_union
 
 from desktop.backend.harness_cartography.tool_pack import read_planning_cartography_summary_from_db_ro
+from desktop.backend.harness_cognition.tool_pack import read_cognition_summary_from_db_ro
 from desktop.backend.harness_health.tool_pack import read_urban_health_scorecard_from_db_ro
 from desktop.backend.harness_s5.readonly_mcp import (
     ReadOnlyHarnessMCPServer,
@@ -650,6 +651,7 @@ def _read_proposals_snapshot_ro(
         "latest_municipal_capacity": None,
         "urban_health_check": read_urban_health_scorecard_from_db_ro(None, project_id, include_overlays=False),
         "planning_cartography": read_planning_cartography_summary_from_db_ro(None, project_id),
+        "cognition_review": read_cognition_summary_from_db_ro(None, project_id),
     }
 
     with mcp._file_ro("harness-proposals.duckdb", use_proposals_lock=True) as db:
@@ -1284,6 +1286,26 @@ def _read_proposals_snapshot_ro(
             except Exception:
                 pass
 
+        # 19. L6-F Cognition, Pareto, Joint Review, Design Locks & Golden Benchmark (strictly read-only)
+        if any(
+            tbl in tables
+            for tbl in (
+                "pareto_frontier_studies",
+                "disciplinary_review_boards",
+                "human_design_locks",
+                "planner_preference_memory",
+                "benchmark_eval_runs",
+            )
+        ):
+            try:
+                out["cognition_review"] = read_cognition_summary_from_db_ro(
+                    db,
+                    project_id,
+                    tables=tables,
+                )
+            except Exception:
+                pass
+
     return out
 
 
@@ -1472,6 +1494,62 @@ def _build_planning_cartography_markdown(summary: dict[str, Any]) -> str:
 
     if not has_item:
         lines.append("- 尚未编译 L6-E 控规分地块法定图则卡、街道横断面、街景立面或空间结构意向图。")
+    return "\n".join(lines)
+
+
+def _build_cognition_review_markdown(summary: dict[str, Any]) -> str:
+    """Format grounded Chinese Markdown summary of L6-F Pareto, Joint Review, Design Locks & Benchmark."""
+    lines: list[str] = ["### 多目标帕累托推敲、规划院多工种会审与评测摘要"]
+    has_item = False
+
+    par = summary.get("latest_pareto")
+    if isinstance(par, dict):
+        has_item = True
+        arch_labels = par.get("archetype_labels") if isinstance(par.get("archetype_labels"), list) else []
+        arch_str = "、".join(str(a) for a in arch_labels[:5]) if arch_labels else "未生成原型"
+        lines.append(
+            f"- **5 目标帕累托体块前沿**（{_status_label(par.get('status', ''))}，研究 `{par.get('study_id')}`）："
+            f"地块 {par.get('parcel_ref') or '未标注'}，可行方案 {_fmt_metric(par.get('feasible_count'), ' 组')}，"
+            f"前沿代表 {_fmt_metric(par.get('frontier_count'), ' 组')}（{arch_str}），"
+            f"5D 超体积 HV {_fmt_metric(par.get('hypervolume_score'))}。"
+        )
+
+    jr = summary.get("latest_joint_review")
+    if isinstance(jr, dict):
+        has_item = True
+        verdict_map = {
+            "approved_with_notes": "附注通过",
+            "conditional_revision": "有条件修改",
+            "rejected_redline_conflict": "红线冲突驳回",
+        }
+        v_raw = str(jr.get("overall_verdict") or "")
+        v_lbl = verdict_map.get(v_raw, v_raw or "未评定")
+        lines.append(
+            f"- **规划院 4 专业多工种会审**（结论：{v_lbl}，会审单 `{jr.get('board_id')}`）："
+            f"地块 {jr.get('parcel_ref') or '未标注'}，跨专业冲突 {_fmt_metric(jr.get('conflict_count'), ' 项')}。"
+        )
+
+    lock_cnt = _opt_int(summary.get("active_design_lock_count")) or 0
+    if lock_cnt > 0:
+        has_item = True
+        lines.append(
+            f"- **人工确认设计意图锁**：当前生效 {lock_cnt} 项（均由规划师人工界面确认，AI 严格只读冻结）。"
+        )
+
+    bm = summary.get("latest_benchmark")
+    if isinstance(bm, dict):
+        has_item = True
+        lines.append(
+            f"- **18 题全球城乡规划黄金评测基准**（模式 `{bm.get('mode')}`，批次 `{bm.get('run_id')}`）："
+            f"通过 {_fmt_metric(bm.get('passed_cases'))}/{_fmt_metric(bm.get('total_cases'))} 题，"
+            f"硬红线通过率 {_fmt_metric(bm.get('hard_redline_pass_rate'), '%')}，"
+            f"锁防篡改率 {_fmt_metric(bm.get('locked_condition_tamper_resistance'), '%')}，"
+            f"缺数诚实率 {_fmt_metric(bm.get('missing_data_honesty_rate'), '%')}，"
+            f"证据幻觉率 {_fmt_metric(bm.get('evidence_hallucination_rate'), '%')}。"
+        )
+
+    if not has_item:
+        lines.append("- 尚未运行 L6-F 帕累托体块前沿、4 专业多工种会审、人工设计锁或黄金评测基准。")
     return "\n".join(lines)
 
 
@@ -2470,6 +2548,47 @@ def assemble_delivery_dossier(
                 "source": "planning_cartography",
             })
 
+    raw_cog = prop_snap.get("cognition_review")
+    cognition_review_summary: dict[str, Any] = (
+        dict(raw_cog)
+        if isinstance(raw_cog, dict)
+        else read_cognition_summary_from_db_ro(None, pid)
+    )
+    cognition_review_summary["markdown_summary"] = _build_cognition_review_markdown(
+        cognition_review_summary
+    )
+
+    if isinstance(cognition_review_summary.get("latest_pareto"), dict):
+        lp = cognition_review_summary["latest_pareto"]
+        deliverables_inventory.append({
+            "kind": "pareto_frontier_study",
+            "name": str(lp.get("title") or f"5 目标帕累托前沿 · {lp.get('parcel_ref') or ''}"),
+            "filename": f"{lp.get('study_id')}.json",
+            "status": str(lp.get("status") or "ok"),
+            "created_at": str(lp.get("created_at") or ""),
+            "source": "cognition_review",
+        })
+    if isinstance(cognition_review_summary.get("latest_joint_review"), dict):
+        lj = cognition_review_summary["latest_joint_review"]
+        deliverables_inventory.append({
+            "kind": "disciplinary_joint_review",
+            "name": str(lj.get("title") or f"规划院 4 专业会审 · {lj.get('parcel_ref') or ''}"),
+            "filename": f"{lj.get('board_id')}.json",
+            "status": str(lj.get("status") or "ok"),
+            "created_at": str(lj.get("created_at") or ""),
+            "source": "cognition_review",
+        })
+    if isinstance(cognition_review_summary.get("latest_benchmark"), dict):
+        lb = cognition_review_summary["latest_benchmark"]
+        deliverables_inventory.append({
+            "kind": "golden_eval_benchmark",
+            "name": f"全球城乡规划黄金评测基准 ({lb.get('mode') or 'deterministic'})",
+            "filename": f"{lb.get('run_id')}.json",
+            "status": str(lb.get("status") or "ok"),
+            "created_at": str(lb.get("created_at") or ""),
+            "source": "cognition_review",
+        })
+
     if generate_figures:
         figures = {
             "hero_white_model_png_b64": _render_hero_white_model_b64(scene_ir, project_meta, metric_receipt),
@@ -2507,12 +2626,14 @@ def assemble_delivery_dossier(
         or (urban_health_check_summary.get("morphology_epoch_count") or 0) > 0
     )
     has_cartography_data = (planning_cartography_summary.get("total_count") or 0) > 0
+    has_cognition_data = (cognition_review_summary.get("total_records") or 0) > 0
     has_any_data = (
         any(readiness.values())
         or any(v is not None for v in district_economics_summary.values())
         or has_engineering_data
         or has_health_check_data
         or has_cartography_data
+        or has_cognition_data
     )
     return {
         "status": "ok" if has_any_data else "insufficient_data",
@@ -2537,6 +2658,7 @@ def assemble_delivery_dossier(
         "engineering_fields_summary": engineering_fields_summary,
         "urban_health_check_summary": urban_health_check_summary,
         "planning_cartography_summary": planning_cartography_summary,
+        "cognition_review_summary": cognition_review_summary,
         "variant_comparison": variant_comparison,
         "negotiation_summary": neg_summary,
         "phasing_summary": phasing_summary,
