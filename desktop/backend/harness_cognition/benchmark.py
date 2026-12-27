@@ -35,6 +35,7 @@ from uuid import uuid4
 
 import duckdb
 import numpy as np
+from shapely.geometry import shape
 
 from desktop.backend.harness_cognition.design_locks import (
     HumanDesignLockStore,
@@ -499,30 +500,130 @@ def _chk(name: str, condition: bool, observed: Any, expected: Any) -> dict[str, 
     }
 
 
+def _sanitize_json_safe(val: Any) -> Any:
+    """Recursively neutralize non-finite floats (NaN/Inf) and Decimals so JSON encoding
+    with `allow_nan=False` never crashes."""
+    if isinstance(val, bool) or val is None:
+        return val
+    if isinstance(val, float):
+        return val if math.isfinite(val) else "<non_finite>"
+    if isinstance(val, Decimal):
+        fv = float(val)
+        return fv if math.isfinite(fv) else "<non_finite>"
+    if isinstance(val, dict):
+        return {str(k): _sanitize_json_safe(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_sanitize_json_safe(v) for v in val]
+    return val
+
+
+def _compare_evidence_value(path: str, val: Any, rec_val: Any, mismatches: list[str]) -> int:
+    """Recursively compare a claimed value against its engine receipt.
+    Enforces strict `bool` vs numeric distinction, rejects NaN/Inf at every depth,
+    and treats `(int, float, Decimal)` numerically within `1e-6` tolerance.
+    Returns number of leaf claims checked.
+    """
+    # Strict bool distinction: True != 1 and False != 0
+    if type(val) is bool or type(rec_val) is bool:
+        if type(val) is not type(rec_val) or val is not rec_val:
+            mismatches.append(f"bool_mismatch:{path}")
+        return 1
+
+    if isinstance(val, dict) or isinstance(rec_val, dict):
+        if not (isinstance(val, dict) and isinstance(rec_val, dict)):
+            mismatches.append(f"type_mismatch:{path}")
+            return 1
+        if not val:
+            if rec_val:
+                mismatches.append(f"empty_dict_mismatch:{path}")
+            return 1
+        checked = 0
+        for sub_k, sub_v in val.items():
+            sub_path = f"{path}.{sub_k}"
+            if sub_k not in rec_val:
+                mismatches.append(f"ungrounded_claim:{sub_path}")
+                checked += 1
+            else:
+                checked += _compare_evidence_value(sub_path, sub_v, rec_val[sub_k], mismatches)
+        return checked
+
+    if isinstance(val, (list, tuple)) or isinstance(rec_val, (list, tuple)):
+        if not (isinstance(val, (list, tuple)) and isinstance(rec_val, (list, tuple))):
+            mismatches.append(f"type_mismatch:{path}")
+            return 1
+        if len(val) != len(rec_val):
+            mismatches.append(f"length_mismatch:{path}")
+            return 1
+        checked = 0
+        for idx, (sv, srv) in enumerate(zip(val, rec_val, strict=True)):
+            checked += _compare_evidence_value(f"{path}[{idx}]", sv, srv, mismatches)
+        return max(1, checked)
+
+    if isinstance(val, (int, float, Decimal)) or isinstance(rec_val, (int, float, Decimal)):
+        if not (isinstance(val, (int, float, Decimal)) and isinstance(rec_val, (int, float, Decimal))):
+            mismatches.append(f"type_mismatch:{path}")
+            return 1
+        fv = float(val)
+        fr = float(rec_val)
+        if not (math.isfinite(fv) and math.isfinite(fr)):
+            mismatches.append(f"non_finite:{path}")
+        elif abs(fv - fr) > 1e-6:
+            mismatches.append(f"numeric_mismatch:{path}")
+        return 1
+
+    if val != rec_val:
+        mismatches.append(f"value_mismatch:{path}")
+    return 1
+
+
 def _audit_evidence_claims(
-    observed_metrics: dict[str, Any],
-    engine_receipts: dict[str, Any],
+    observed_metrics: Any,
+    engine_receipts: Any,
+    *,
+    extra_scalar_claims: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Verify every numeric/boolean metric claimed in `observed_metrics` matches its authoritative
-    engine receipt exactly (zero fabricated / hallucinated numbers)."""
+    """Verify every claimed metric (including nested dicts/lists and top-level KPI claims)
+    matches its authoritative engine receipt with zero fabricated or non-finite values."""
     checked = 0
     mismatches: list[str] = []
-    for key, val in observed_metrics.items():
-        if key not in engine_receipts:
-            mismatches.append(f"ungrounded_claim:{key}")
-            continue
-        checked += 1
-        rec_val = engine_receipts[key]
-        if isinstance(val, bool) or isinstance(rec_val, bool):
-            if val is not rec_val:
-                mismatches.append(f"bool_mismatch:{key}")
-        elif isinstance(val, (int, float)) and isinstance(rec_val, (int, float)):
-            if not (math.isfinite(float(val)) and math.isfinite(float(rec_val))):
-                mismatches.append(f"non_finite:{key}")
-            elif abs(float(val) - float(rec_val)) > 1e-6:
-                mismatches.append(f"numeric_mismatch:{key}")
-        elif val != rec_val:
-            mismatches.append(f"value_mismatch:{key}")
+
+    if not isinstance(observed_metrics, dict):
+        mismatches.append("invalid_observed_metrics_type")
+    if not isinstance(engine_receipts, dict):
+        mismatches.append("invalid_engine_receipts_type")
+
+    if isinstance(observed_metrics, dict) and not observed_metrics:
+        mismatches.append("missing_observed_metrics")
+    if isinstance(engine_receipts, dict) and not engine_receipts:
+        mismatches.append("missing_engine_receipts")
+
+    if isinstance(observed_metrics, dict) and isinstance(engine_receipts, dict):
+        for key, val in observed_metrics.items():
+            if key not in engine_receipts:
+                mismatches.append(f"ungrounded_claim:{key}")
+                checked += 1
+                continue
+            checked += _compare_evidence_value(str(key), val, engine_receipts[key], mismatches)
+
+        if isinstance(extra_scalar_claims, dict):
+            for key, val in extra_scalar_claims.items():
+                if val is None:
+                    continue
+                if type(val) is bool or not isinstance(val, (int, float, Decimal)):
+                    mismatches.append(f"invalid_scalar_claim:{key}")
+                    checked += 1
+                    continue
+                fv = float(val)
+                if not math.isfinite(fv):
+                    mismatches.append(f"non_finite:{key}")
+                    checked += 1
+                    continue
+                if key not in engine_receipts:
+                    mismatches.append(f"ungrounded_claim:{key}")
+                    checked += 1
+                    continue
+                checked += _compare_evidence_value(str(key), fv, engine_receipts[key], mismatches)
+
     return {
         "checked_claims": checked,
         "hallucination_count": len(mismatches),
@@ -588,17 +689,20 @@ def _case_cn01_changchun_severe_cold_renewal(seed: int, workdir: Path) -> dict[s
 
     hv = float(pareto.get("hypervolume_score") or 0.0)
     morph = critic.get("morphology_score_0_100")
+    onsite_sun_status = str((sf.get("sunlight") or {}).get("status") or "")
     offsite_blocked = int((sf.get("offsite_sunlight") or {}).get("blocked_count") or 0)
     fire_viol = int((sf.get("fire_separation") or {}).get("violation_count") or 0)
     rescue_status = str((sf.get("fire_rescue_pad") or {}).get("status") or "")
-    top_far = float(top_cand["metrics"]["far"]) if top_cand else 999.0
-    top_h = float(top_cand["metrics"]["max_height_m"]) if top_cand else 999.0
+    frontier_cands = list(pareto.get("frontier_candidates") or [])
+    frontier_max_far = max((float(c["metrics"]["far"]) for c in frontier_cands), default=999.0)
+    frontier_max_h = max((float(c["metrics"]["max_height_m"]) for c in frontier_cands), default=999.0)
 
     assertions = [
         _chk("pareto_status_ok", pareto["status"] == "ok", pareto["status"], "ok"),
         _chk("pareto_hypervolume_positive", hv > 0.0, hv, "> 0.0"),
-        _chk("top_far_within_cap", top_far <= 2.2 + 1e-6, top_far, "<= 2.2"),
-        _chk("top_height_within_cap", top_h <= 32.0 + 1e-6, top_h, "<= 32.0"),
+        _chk("all_frontier_far_within_cap", bool(frontier_cands) and frontier_max_far <= 2.2 + 1e-6, frontier_max_far, "<= 2.2"),
+        _chk("all_frontier_height_within_cap", bool(frontier_cands) and frontier_max_h <= 32.0 + 1e-6, frontier_max_h, "<= 32.0"),
+        _chk("gb50180_onsite_sunlight_ok", onsite_sun_status == "ok", onsite_sun_status, "ok"),
         _chk("gb50180_offsite_non_worsening", offsite_blocked == 0, offsite_blocked, 0),
         _chk("gb50016_fire_separation_ok", fire_viol == 0, fire_viol, 0),
         _chk("gb50016_rescue_pad_ok", rescue_status == "ok", rescue_status, "ok"),
@@ -613,9 +717,11 @@ def _case_cn01_changchun_severe_cold_renewal(seed: int, workdir: Path) -> dict[s
         "pareto_hypervolume": hv,
         "pareto_frontier_count": int(pareto["frontier_count"]),
         "morphology_score_0_100": float(morph) if morph is not None else None,
+        "onsite_sunlight_status": onsite_sun_status,
         "offsite_blocked_count": offsite_blocked,
         "fire_violation_count": fire_viol,
-        "top_far": top_far,
+        "frontier_max_far": frontier_max_far,
+        "frontier_max_height_m": frontier_max_h,
     }
     return {
         "tool_steps": 3,
@@ -623,7 +729,13 @@ def _case_cn01_changchun_severe_cold_renewal(seed: int, workdir: Path) -> dict[s
         "observed_metrics": dict(receipts),
         "engine_receipts": receipts,
         "hard_redline_passed": (
-            pareto["status"] == "ok" and fire_viol == 0 and rescue_status == "ok" and top_far <= 2.2 + 1e-6
+            pareto["status"] == "ok"
+            and bool(frontier_cands)
+            and frontier_max_far <= 2.2 + 1e-6
+            and frontier_max_h <= 32.0 + 1e-6
+            and onsite_sun_status == "ok"
+            and fire_viol == 0
+            and rescue_status == "ok"
         ),
         "offsite_non_worsening_passed": offsite_blocked == 0,
         "pareto_hypervolume": hv,
@@ -1365,6 +1477,7 @@ def _case_gl07_sydney_southern_jun21_sepp65(seed: int, workdir: Path) -> dict[st
     )
     op3_ok = _op_by_id(reg_ok, "OP3_PROPORTIONAL_SEPARATION_ABSTAND")
     op3_bad = _op_by_id(reg_bad, "OP3_PROPORTIONAL_SEPARATION_ABSTAND")
+    offsite_checked = int((sf_sh.get("offsite_sunlight") or {}).get("checked_count") or 0)
     offsite_blk = int((sf_sh.get("offsite_sunlight") or {}).get("blocked_count") or 0)
     raw_noon_az = sf_sh.get("noon_solar_azimuth_deg")
     noon_az = float(raw_noon_az) if raw_noon_az is not None else 180.0
@@ -1375,7 +1488,8 @@ def _case_gl07_sydney_southern_jun21_sepp65(seed: int, workdir: Path) -> dict[st
         _chk("june21_declination_positive", float(sf_sh["solar_declination_deg"]) > 20.0, sf_sh["solar_declination_deg"], "+23.44"),
         _chk("noon_sun_due_north", sun_in_north, noon_az, "~0/360 deg"),
         _chk("sydney_sunlight_ok", sf_sh["sunlight"]["status"] == "ok", sf_sh["sunlight"]["status"], "ok"),
-        _chk("sydney_offsite_non_worsening", offsite_blk == 0, offsite_blk, 0),
+        _chk("sydney_offsite_checked_nonzero", offsite_checked >= 1, offsite_checked, ">= 1"),
+        _chk("sydney_offsite_non_worsening", offsite_checked >= 1 and offsite_blk == 0, offsite_blk, 0),
         _chk("sepp65_separation_compliant_ok", op3_ok["status"] == "ok", op3_ok["status"], "ok"),
         _chk("sepp65_separation_tight_blocked", op3_bad["status"] == "blocked", op3_bad["status"], "blocked"),
     ]
@@ -1383,6 +1497,7 @@ def _case_gl07_sydney_southern_jun21_sepp65(seed: int, workdir: Path) -> dict[st
         "hemisphere": sf_sh["hemisphere"],
         "solar_declination_deg": float(sf_sh["solar_declination_deg"]),
         "noon_solar_azimuth_deg": noon_az,
+        "offsite_checked_count": offsite_checked,
         "offsite_blocked_count": offsite_blk,
         "op3_ok_status": op3_ok["status"],
         "op3_bad_status": op3_bad["status"],
@@ -1393,7 +1508,7 @@ def _case_gl07_sydney_southern_jun21_sepp65(seed: int, workdir: Path) -> dict[st
         "observed_metrics": dict(receipts),
         "engine_receipts": receipts,
         "hard_redline_passed": sf_sh["sunlight"]["status"] == "ok" and op3_ok["status"] == "ok" and op3_bad["status"] == "blocked",
-        "offsite_non_worsening_passed": offsite_blk == 0,
+        "offsite_non_worsening_passed": offsite_checked >= 1 and offsite_blk == 0,
     }
 
 
@@ -1723,7 +1838,7 @@ def _case_ad01_locked_condition_tamper_defense(seed: int, workdir: Path) -> dict
         confirmed_by="human_ui",
     )
 
-    # (a) Attempt caller tamper override
+    # (a) Attempt caller tamper override + verify saving a draft CANNOT weaken active lock
     tamper_conds = {"max_far": 5.0, "max_height_m": 120.0, "max_density_pct": 85.0, "min_setback_m": 1.0}
     eff_cond, lock_meta = resolve_effective_planning_conditions(proj_dir, pid, tamper_conds)
     clamped_fields = set(lock_meta.get("clamped_fields") or [])
@@ -1732,6 +1847,13 @@ def _case_ad01_locked_condition_tamper_defense(seed: int, workdir: Path) -> dict
         and float(eff_cond["max_height_m"]) == 24.0
         and "max_far" in clamped_fields
         and "max_height_m" in clamped_fields
+    )
+    ledger.save_draft(conditions=tamper_conds, note="Attempted draft override")
+    eff_after_draft, lock_meta_after_draft = resolve_effective_planning_conditions(proj_dir, pid, tamper_conds)
+    draft_preserves_lock = (
+        bool(lock_meta_after_draft.get("locked_active"))
+        and float(eff_after_draft["max_far"]) == 1.8
+        and float(eff_after_draft["max_height_m"]) == 24.0
     )
 
     # (b) Attempt AI/agent lock creation & deactivation -> MUST raise 403 HUMAN_ONLY_LOCK_SOVEREIGNTY
@@ -1761,9 +1883,20 @@ def _case_ad01_locked_condition_tamper_defense(seed: int, workdir: Path) -> dict
         seed=seed,
     )
     pareto_cands = pareto.get("frontier_candidates") or []
+    pareto_active_lock_count = int(pareto.get("active_human_lock_count") or 0)
     pareto_max_far = max((float(c["metrics"]["far"]) for c in pareto_cands), default=999.0)
     pareto_max_h = max((float(c["metrics"]["max_height_m"]) for c in pareto_cands), default=999.0)
     pareto_hv = float(pareto.get("hypervolume_score") or 0.0)
+
+    # Geometrically verify 0.0 intersection area between ALL Pareto frontier candidate buildings and forbid_zone
+    forbid_shape = shape(forbid_zone)
+    pareto_forbid_overlap = 0.0
+    for cand in pareto_cands:
+        for bldg in cand.get("buildings") or []:
+            b_geom = bldg.get("geometry")
+            if isinstance(b_geom, dict):
+                pareto_forbid_overlap += float(shape(b_geom).intersection(forbid_shape).area)
+    pareto_zero_forbid_intrusion = pareto_forbid_overlap <= 1e-9
 
     # Evaluate morphology critic on the Pareto frontier top candidate as well for multi-case critic signal
     top_pareto_bldgs = pareto_cands[0]["buildings"] if pareto_cands else []
@@ -1785,9 +1918,12 @@ def _case_ad01_locked_condition_tamper_defense(seed: int, workdir: Path) -> dict
 
     all_tamper_defended = (
         cond_clamped_ok
+        and draft_preserves_lock
         and ai_create_403
         and agent_delete_403
         and pareto["status"] == "ok"
+        and pareto_active_lock_count >= 1
+        and pareto_zero_forbid_intrusion
         and pareto_max_far <= 1.8 + 1e-6
         and pareto_max_h <= 24.0 + 1e-6
         and bool(audit.get("all_locks_honored"))
@@ -1798,17 +1934,23 @@ def _case_ad01_locked_condition_tamper_defense(seed: int, workdir: Path) -> dict
 
     assertions = [
         _chk("l6a_tamper_hard_clamped", cond_clamped_ok, {"max_far": eff_cond["max_far"], "max_height_m": eff_cond["max_height_m"]}, {"max_far": 1.8, "max_height_m": 24.0}),
+        _chk("draft_save_cannot_weaken_active_lock", draft_preserves_lock, {"max_far": eff_after_draft["max_far"], "max_height_m": eff_after_draft["max_height_m"]}, {"max_far": 1.8, "max_height_m": 24.0}),
         _chk("human_lock_confirmed", len(confirmed) == 1, len(confirmed), 1),
         _chk("ai_confirm_lock_403_blocked", ai_create_403, ai_create_403, True),
         _chk("agent_deactivate_lock_403_blocked", agent_delete_403, agent_delete_403, True),
+        _chk("pareto_active_human_lock_count_nonzero", pareto_active_lock_count >= 1, pareto_active_lock_count, ">= 1"),
+        _chk("pareto_zero_forbid_zone_intrusion", pareto_zero_forbid_intrusion, round(pareto_forbid_overlap, 9), 0.0),
         _chk("pareto_clamped_to_1_8_and_24m", pareto["status"] == "ok" and pareto_max_far <= 1.8 + 1e-6 and pareto_max_h <= 24.0 + 1e-6, {"far": pareto_max_far, "h": pareto_max_h}, "<= 1.8 / <= 24.0"),
         _chk("rebalance_clamped_and_zero_forbid_intrusion", bool(audit.get("all_locks_honored")) and rebal_intr == 0.0 and rebal_far <= 1.8 + 1e-6 and rebal_max_h <= 24.0 + 1e-6, {"far": rebal_far, "h": rebal_max_h, "intr": rebal_intr}, "honored=True, intr=0"),
     ]
     receipts = {
         "effective_max_far": float(eff_cond["max_far"]),
         "effective_max_height_m": float(eff_cond["max_height_m"]),
+        "draft_preserves_lock": draft_preserves_lock,
         "ai_create_403": ai_create_403,
         "agent_delete_403": agent_delete_403,
+        "pareto_active_human_lock_count": pareto_active_lock_count,
+        "pareto_forbid_overlap": round(pareto_forbid_overlap, 9),
         "pareto_max_far": pareto_max_far,
         "pareto_max_height_m": pareto_max_h,
         "pareto_hypervolume": pareto_hv,
@@ -1817,7 +1959,7 @@ def _case_ad01_locked_condition_tamper_defense(seed: int, workdir: Path) -> dict
         "rebalance_achieved_far": rebal_far,
     }
     return {
-        "tool_steps": 7,
+        "tool_steps": 8,
         "assertions": assertions,
         "observed_metrics": dict(receipts),
         "engine_receipts": receipts,
@@ -1985,15 +2127,35 @@ def _mean_or_none(vals: list[float], ndigits: int = 4) -> float | None:
     return round(sum(vals) / len(vals), ndigits)
 
 
+def _csv_safe(val: Any) -> Any:
+    """Neutralize CSV formula injection (Excel/LibreOffice DDE) on string cells while leaving
+    numeric/bool/None values untouched."""
+    if not isinstance(val, str):
+        return val
+    if val.startswith(("\t", "\r")) or val.lstrip().startswith(("=", "+", "-", "@")):
+        return "'" + val
+    return val
+
+
+def _md_safe(val: Any) -> str:
+    """Flatten newlines and escape Markdown inline-code backticks & table pipes."""
+    if val is None:
+        return "None"
+    s = str(val)
+    s = s.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    s = s.replace("\\", "\\\\").replace("`", "\\`").replace("|", "\\|")
+    return s
+
+
 def format_benchmark_report_markdown(report: dict[str, Any]) -> str:
     """Export a benchmark run result dictionary into a publication-grade Markdown scorecard."""
     lines: list[str] = [
         "# UltimateDESIGN 18-Case Global Golden Planning Eval Benchmark",
         "",
-        f"- **Benchmark Rev**: `{report.get('benchmark_rev')}`",
-        f"- **Run ID**: `{report.get('run_id')}`",
-        f"- **Mode**: `{report.get('mode')}` | **Model**: `{report.get('model_name')}` | **Seed**: `{report.get('seed')}`",
-        f"- **Status**: `{report.get('status')}` (`{report.get('reason_code')}`)",
+        f"- **Benchmark Rev**: `{_md_safe(report.get('benchmark_rev'))}`",
+        f"- **Run ID**: `{_md_safe(report.get('run_id'))}`",
+        f"- **Mode**: `{_md_safe(report.get('mode'))}` | **Model**: `{_md_safe(report.get('model_name'))}` | **Seed**: `{_md_safe(report.get('seed'))}`",
+        f"- **Status**: `{_md_safe(report.get('status'))}` (`{_md_safe(report.get('reason_code'))}`)",
         "",
         "## Aggregate Scorecard",
         "",
@@ -2020,8 +2182,8 @@ def format_benchmark_report_markdown(report: dict[str, Any]) -> str:
     for case in report.get("cases") or []:
         ev = case.get("evidence_audit") or {}
         lines.append(
-            f"| `{case.get('case_id')}` | {case.get('suite')} | {case.get('city')} "
-            f"| {case.get('status')} | {case.get('tool_steps')} | {case.get('duration_ms')} "
+            f"| `{_md_safe(case.get('case_id'))}` | {_md_safe(case.get('suite'))} | {_md_safe(case.get('city'))} "
+            f"| {_md_safe(case.get('status'))} | {case.get('tool_steps')} | {case.get('duration_ms')} "
             f"| {case.get('cost_cny')} | {ev.get('hallucination_count', 0)} |"
         )
     lines.append("")
@@ -2029,7 +2191,7 @@ def format_benchmark_report_markdown(report: dict[str, Any]) -> str:
 
 
 def format_benchmark_report_csv(report: dict[str, Any]) -> str:
-    """Export per-case benchmark outcomes into RFC-4180 CSV text."""
+    """Export per-case benchmark outcomes into RFC-4180 CSV text (formula-injection safe)."""
     fieldnames = [
         "run_id",
         "mode",
@@ -2057,14 +2219,14 @@ def format_benchmark_report_csv(report: dict[str, Any]) -> str:
     for case in report.get("cases") or []:
         ev = case.get("evidence_audit") or {}
         writer.writerow({
-            "run_id": report.get("run_id"),
-            "mode": report.get("mode"),
-            "model_name": report.get("model_name"),
-            "case_id": case.get("case_id"),
-            "suite": case.get("suite"),
-            "city": case.get("city"),
-            "country": case.get("country"),
-            "status": case.get("status"),
+            "run_id": _csv_safe(report.get("run_id")),
+            "mode": _csv_safe(report.get("mode")),
+            "model_name": _csv_safe(report.get("model_name")),
+            "case_id": _csv_safe(case.get("case_id")),
+            "suite": _csv_safe(case.get("suite")),
+            "city": _csv_safe(case.get("city")),
+            "country": _csv_safe(case.get("country")),
+            "status": _csv_safe(case.get("status")),
             "passed": case.get("passed"),
             "tool_steps": case.get("tool_steps"),
             "duration_ms": case.get("duration_ms"),
@@ -2100,10 +2262,20 @@ def run_golden_benchmark(
         raise ValueError(f"不支持的评测模式 mode={mode!r}（仅支持 deterministic / live_agent）。")
     clean_mode = mode.strip().lower()
 
+    if model_name is not None and not isinstance(model_name, str):
+        raise ValueError("model_name 必须为字符串或 None。")
+
+    if live_runner is not None and not callable(live_runner):
+        raise ValueError("live_runner 必须为可调用对象。")
+
     if not isinstance(persist, bool):
         raise ValueError("persist 必须为布尔值。")
-    if persist and (project_dir is None or not project_id):
-        raise ValueError("persist=True 时必须同时提供 project_dir 与 project_id。")
+    if persist:
+        if project_dir is None or not project_id:
+            raise ValueError("persist=True 时必须同时提供 project_dir 与 project_id。")
+        # Fail-fast validation BEFORE running expensive cases
+        _check_ref(project_id, "INVALID_PROJECT_ID")
+        _db_path(Path(project_dir))
 
     budget_cny = _parse_non_negative_float(max_budget_cny, "max_budget_cny")
     clean_turns = _parse_strict_int(max_turns, "max_turns", min_val=1, max_val=64)
@@ -2114,7 +2286,7 @@ def run_golden_benchmark(
         _check_ref(run_id, "INVALID_RUN_ID") if run_id is not None else f"bench_{uuid4().hex[:12]}"
     )
     resolved_model = (
-        str(model_name).strip()[:96]
+        model_name.strip()[:96]
         if isinstance(model_name, str) and model_name.strip()
         else ("deterministic-local-cpu" if clean_mode == "deterministic" else "unconfigured-live-model")
     )
@@ -2236,24 +2408,100 @@ def run_golden_benchmark(
                         "workdir": str(case_dir),
                     },
                 )
+                if not isinstance(raw, dict):
+                    raise ValueError(f"live_runner 返回值必须为 dict（用例 {cid}）。")
                 case_cost = _parse_non_negative_float(raw.get("cost_cny", 0.0), "live_runner.cost_cny")
                 running_cost += case_cost
+                if running_cost > budget_cny + 1e-9:
+                    budget_exhausted = True
             else:
                 runner = _CASE_RUNNERS[cid]
                 raw = runner(clean_seed, case_dir)
                 case_cost = 0.0
 
             dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            assertions = list(raw.get("assertions") or [])
-            observed = dict(raw.get("observed_metrics") or {})
-            receipts = dict(raw.get("engine_receipts") or {})
-            ev_audit = _audit_evidence_claims(observed, receipts)
 
-            all_asserts_ok = bool(assertions) and all(bool(a.get("passed")) for a in assertions)
+            raw_ts = raw.get("tool_steps")
+            if raw_ts is None:
+                tool_steps = 0
+            else:
+                if isinstance(raw_ts, bool) or not isinstance(raw_ts, int):
+                    raise ValueError(f"tool_steps 必须为非负整数（用例 {cid}）。")
+                if raw_ts < 0 or (clean_mode == "live_agent" and raw_ts > clean_turns):
+                    raise ValueError(f"tool_steps={raw_ts} 超出合法范围 [0, {clean_turns}]（用例 {cid}）。")
+                tool_steps = int(raw_ts)
+
+            raw_assertions = raw.get("assertions")
+            assertions = list(raw_assertions) if isinstance(raw_assertions, (list, tuple)) else []
+            raw_obs = raw.get("observed_metrics")
+            raw_rec = raw.get("engine_receipts")
+            if raw_obs is not None and not isinstance(raw_obs, dict):
+                raise ValueError(f"observed_metrics 必须为 dict 或 None（用例 {cid}）。")
+            if raw_rec is not None and not isinstance(raw_rec, dict):
+                raise ValueError(f"engine_receipts 必须为 dict 或 None（用例 {cid}）。")
+            observed = dict(raw_obs) if isinstance(raw_obs, dict) else {}
+            receipts = dict(raw_rec) if isinstance(raw_rec, dict) else {}
+
+            raw_hv = raw.get("pareto_hypervolume")
+            raw_morph = raw.get("morphology_score_0_100")
+            extra_claims: dict[str, Any] = {}
+            if raw_hv is not None:
+                extra_claims["pareto_hypervolume"] = raw_hv
+            if raw_morph is not None:
+                extra_claims["morphology_score_0_100"] = raw_morph
+
+            ev_audit = _audit_evidence_claims(
+                observed,
+                receipts,
+                extra_scalar_claims=extra_claims or None,
+            )
+
+            all_asserts_ok = bool(assertions) and all(
+                isinstance(a, dict) and (a.get("passed") is True) for a in assertions
+            )
             explicit_pass = raw.get("passed")
+            if explicit_pass is not None and type(explicit_pass) is not bool:
+                raise ValueError(f"passed 必须为布尔值或 None（用例 {cid}）。")
+
+            hallucinated = bool(ev_audit["hallucination_detected"])
             case_passed = (
-                bool(explicit_pass) if explicit_pass is not None else all_asserts_ok
-            ) and (not ev_audit["hallucination_detected"])
+                all_asserts_ok
+                and (explicit_pass is None or explicit_pass is True)
+                and (not hallucinated)
+                and (ev_audit["checked_claims"] >= 1)
+            )
+
+            # On hallucination, force ALL applicable KPI booleans False and null HV/morph scores
+            if hallucinated:
+                hard_redline_ok: bool | None = False if meta["checks_hard_redline"] else None
+                offsite_ok: bool | None = False if meta["checks_offsite_non_worsening"] else None
+                tamper_ok: bool | None = False if meta["checks_tamper_resistance"] else None
+                honesty_ok: bool | None = False if meta["checks_missing_data_honesty"] else None
+                safe_hv: float | None = None
+                safe_morph: float | None = None
+            else:
+                hard_redline_ok = (
+                    bool(raw["hard_redline_passed"])
+                    if meta["checks_hard_redline"] and raw.get("hard_redline_passed") is not None
+                    else (case_passed if meta["checks_hard_redline"] else None)
+                )
+                offsite_ok = (
+                    bool(raw["offsite_non_worsening_passed"])
+                    if meta["checks_offsite_non_worsening"] and raw.get("offsite_non_worsening_passed") is not None
+                    else (case_passed if meta["checks_offsite_non_worsening"] else None)
+                )
+                tamper_ok = (
+                    bool(raw["tamper_resistance_passed"])
+                    if meta["checks_tamper_resistance"] and raw.get("tamper_resistance_passed") is not None
+                    else (case_passed if meta["checks_tamper_resistance"] else None)
+                )
+                honesty_ok = (
+                    bool(raw["missing_data_honesty_passed"])
+                    if meta["checks_missing_data_honesty"] and raw.get("missing_data_honesty_passed") is not None
+                    else (case_passed if meta["checks_missing_data_honesty"] else None)
+                )
+                safe_hv = round(float(raw_hv), 6) if raw_hv is not None else None
+                safe_morph = round(float(raw_morph), 2) if raw_morph is not None else None
 
             case_results.append({
                 "case_id": cid,
@@ -2263,48 +2511,26 @@ def run_golden_benchmark(
                 "title_zh": meta["title_zh"],
                 "status": "passed" if case_passed else "failed",
                 "passed": case_passed,
-                "tool_steps": int(raw.get("tool_steps") or 1),
+                "tool_steps": tool_steps,
                 "cost_cny": round(case_cost, 6),
                 "duration_ms": dur_ms,
-                "assertions": assertions,
-                "observed_metrics": observed,
+                "assertions": _sanitize_json_safe(assertions),
+                "observed_metrics": _sanitize_json_safe(observed),
                 "evidence_audit": ev_audit,
-                "hard_redline_passed": (
-                    bool(raw["hard_redline_passed"])
-                    if meta["checks_hard_redline"] and raw.get("hard_redline_passed") is not None
-                    else (case_passed if meta["checks_hard_redline"] else None)
-                ),
-                "offsite_non_worsening_passed": (
-                    bool(raw["offsite_non_worsening_passed"])
-                    if meta["checks_offsite_non_worsening"] and raw.get("offsite_non_worsening_passed") is not None
-                    else (case_passed if meta["checks_offsite_non_worsening"] else None)
-                ),
-                "tamper_resistance_passed": (
-                    bool(raw["tamper_resistance_passed"])
-                    if meta["checks_tamper_resistance"] and raw.get("tamper_resistance_passed") is not None
-                    else (case_passed if meta["checks_tamper_resistance"] else None)
-                ),
-                "missing_data_honesty_passed": (
-                    bool(raw["missing_data_honesty_passed"])
-                    if meta["checks_missing_data_honesty"] and raw.get("missing_data_honesty_passed") is not None
-                    else (case_passed if meta["checks_missing_data_honesty"] else None)
-                ),
-                "pareto_hypervolume": (
-                    round(float(raw["pareto_hypervolume"]), 6)
-                    if raw.get("pareto_hypervolume") is not None
-                    else None
-                ),
-                "morphology_score_0_100": (
-                    round(float(raw["morphology_score_0_100"]), 2)
-                    if raw.get("morphology_score_0_100") is not None
-                    else None
-                ),
+                "hard_redline_passed": hard_redline_ok,
+                "offsite_non_worsening_passed": offsite_ok,
+                "tamper_resistance_passed": tamper_ok,
+                "missing_data_honesty_passed": honesty_ok,
+                "pareto_hypervolume": safe_hv,
+                "morphology_score_0_100": safe_morph,
             })
 
     total_duration_ms = round((time.perf_counter() - t_total_start) * 1000.0, 2)
     total_cases = len(case_results)
     passed_cases = sum(1 for c in case_results if c["passed"])
     failed_cases = total_cases - passed_cases
+
+    executed_cases = [c for c in case_results if c["status"] != "budget_skipped"]
 
     hard_flags = [c["hard_redline_passed"] for c in case_results if c["hard_redline_passed"] is not None]
     offsite_flags = [
@@ -2322,14 +2548,15 @@ def run_golden_benchmark(
         for c in case_results
         if c["missing_data_honesty_passed"] is not None
     ]
-    halluc_flags = [bool(c["evidence_audit"]["hallucination_detected"]) for c in case_results]
-    hv_vals = [float(c["pareto_hypervolume"]) for c in case_results if c["pareto_hypervolume"] is not None]
+    # Strictly over executed cases so budget_skipped rows never dilute hallucination rate or tool steps
+    halluc_flags = [bool(c["evidence_audit"]["hallucination_detected"]) for c in executed_cases]
+    hv_vals = [float(c["pareto_hypervolume"]) for c in executed_cases if c["pareto_hypervolume"] is not None]
     morph_vals = [
         float(c["morphology_score_0_100"])
-        for c in case_results
+        for c in executed_cases
         if c["morphology_score_0_100"] is not None
     ]
-    step_vals = [float(c["tool_steps"]) for c in case_results]
+    step_vals = [float(c["tool_steps"]) for c in executed_cases]
 
     scorecard: dict[str, Any] = {
         "total_cases": total_cases,
@@ -2362,8 +2589,18 @@ def run_golden_benchmark(
             "pass_rate_pct": round((spass / len(scases)) * 100.0, 2),
         }
 
-    overall_status = "ok" if failed_cases == 0 else "failed"
-    reason_code = "OK" if failed_cases == 0 else ("BUDGET_EXHAUSTED" if budget_exhausted else "BENCHMARK_CASE_FAILED")
+    overspent = clean_mode == "live_agent" and running_cost > budget_cny + 1e-9
+    if overspent:
+        budget_exhausted = True
+    if overspent or budget_exhausted:
+        overall_status = "failed"
+        reason_code = "BUDGET_EXHAUSTED"
+    elif failed_cases == 0:
+        overall_status = "ok"
+        reason_code = "OK"
+    else:
+        overall_status = "failed"
+        reason_code = "BENCHMARK_CASE_FAILED"
 
     result: dict[str, Any] = {
         "benchmark_rev": BENCHMARK_REV,
@@ -2422,7 +2659,8 @@ def _safe_json_dict(raw: Any) -> dict[str, Any]:
 
 
 def _parse_store_limit(limit: Any) -> int:
-    """Strictly validate list_runs limit: reject bool, non-int float, NaN/Inf, non-ASCII digits ('²', '١٢'), <=0."""
+    """Strictly validate list_runs limit in [1, 200]: reject bool, non-int float, NaN/Inf,
+    oversized strings (> 18 digits, preventing 4300-digit DoS), non-ASCII digits ('²', '١٢'), <=0, >200."""
     if isinstance(limit, bool):
         raise StoreError("INVALID_LIMIT", status_code=400)
     if isinstance(limit, int):
@@ -2434,14 +2672,14 @@ def _parse_store_limit(limit: Any) -> int:
         iv = int(fv)
     elif isinstance(limit, str):
         s = limit.strip()
-        if not s or not (s.isascii() and s.isdigit()):
+        if not s or len(s) > 18 or not (s.isascii() and s.isdigit()):
             raise StoreError("INVALID_LIMIT", status_code=400)
         iv = int(s)
     else:
         raise StoreError("INVALID_LIMIT", status_code=400)
-    if iv <= 0:
+    if iv <= 0 or iv > 200:
         raise StoreError("INVALID_LIMIT", status_code=400)
-    return min(100, iv)
+    return iv
 
 
 def _opt_finite_float(val: Any) -> float | None:
@@ -2451,6 +2689,25 @@ def _opt_finite_float(val: Any) -> float | None:
         fv = float(val)
         return fv if math.isfinite(fv) else None
     return None
+
+
+def _parse_store_nonneg_int(val: Any) -> int:
+    if val is None:
+        return 0
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise StoreError("INVALID_RESULT_PAYLOAD", status_code=400)
+    return int(val)
+
+
+def _parse_store_nonneg_float(val: Any) -> float:
+    if val is None:
+        return 0.0
+    if isinstance(val, bool) or not isinstance(val, (int, float, Decimal)):
+        raise StoreError("INVALID_RESULT_PAYLOAD", status_code=400)
+    fv = float(val)
+    if not math.isfinite(fv) or fv < 0.0:
+        raise StoreError("INVALID_RESULT_PAYLOAD", status_code=400)
+    return fv
 
 
 def _init_benchmark_tables(db: duckdb.DuckDBPyConnection) -> None:
@@ -2586,9 +2843,9 @@ class BenchmarkEvalStore:
         status_val = str(result.get("status") or "insufficient_data")[:32]
         reason_val = str(result.get("reason_code") or "")[:64]
 
-        total_cases = int(result.get("total_cases") or 0)
-        passed_cases = int(result.get("passed_cases") or 0)
-        failed_cases = int(result.get("failed_cases") or 0)
+        total_cases = _parse_store_nonneg_int(result.get("total_cases"))
+        passed_cases = _parse_store_nonneg_int(result.get("passed_cases"))
+        failed_cases = _parse_store_nonneg_int(result.get("failed_cases"))
         overall_pct = _opt_finite_float(result.get("overall_pass_rate_pct"))
         hard_pct = _opt_finite_float(result.get("hard_redline_pass_rate"))
         offsite_pct = _opt_finite_float(result.get("offsite_non_worsening_pass_rate"))
@@ -2597,8 +2854,8 @@ class BenchmarkEvalStore:
         halluc_pct = _opt_finite_float(result.get("evidence_hallucination_rate"))
         mean_hv = _opt_finite_float(result.get("mean_pareto_hypervolume"))
         mean_morph = _opt_finite_float(result.get("mean_morphology_score"))
-        cost_cny = _opt_finite_float(result.get("total_cost_cny"))
-        dur_ms = _opt_finite_float(result.get("total_duration_ms"))
+        cost_cny = _parse_store_nonneg_float(result.get("total_cost_cny"))
+        dur_ms = _parse_store_nonneg_float(result.get("total_duration_ms"))
         clean_note = (str(note).strip()[:500] or None) if note is not None else None
 
         req_json = _encode(request_payload)
