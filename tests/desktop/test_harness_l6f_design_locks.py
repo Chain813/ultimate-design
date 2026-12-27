@@ -1112,3 +1112,21 @@ def test_i4_local_metric_scene_ir_pure_and_mixed_crs():
             edited_buildings=local_edit,
             sp1_anchors=[{"anchor_id": "anc_c", "kind": "corridor", "geometry": corr_geo}],
         )
+
+
+def test_design_lock_store_forbids_omitting_confirmed_by_and_actor(tmp_path: Path):
+    """C7 Sovereignty: omitting `confirmed_by` or `actor` MUST fail immediately (no silent default)."""
+    plane, ox, oy = _make_metric_plane()
+    store = HumanDesignLockStore(tmp_path, "proj_no_default_actor")
+    sample_lock = {
+        "lock_id": "lock_req_actor",
+        "lock_kind": "keep_building_footprint",
+        "target_ref": "B1",
+        "geometry": _rect_wgs84(plane, ox, oy, 10, 10, 30, 24),
+    }
+    with pytest.raises(TypeError):
+        store.confirm_locks(locks=[sample_lock])  # type: ignore[call-arg]
+
+    store.confirm_locks(locks=[sample_lock], confirmed_by="human_ui")
+    with pytest.raises(TypeError):
+        store.deactivate_lock("lock_req_actor")  # type: ignore[call-arg]

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ChangeEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import type { Map as MapLibre } from "maplibre-gl";
 import { Box, Camera, Check, Crosshair, Download, FileCode2, GitCompare, Lock, RefreshCw, Send, Sliders, Sun, Trash2, Upload } from "lucide-react";
 import type { Project } from "./contract";
@@ -69,6 +69,7 @@ import {
   formatLockKindLabel,
   type CognitionTone,
 } from "./cognitionLogic";
+import { formatFetchErrorMessage, isIgnorableFetchError } from "./l4Logic";
 
 const LOCK_TONE_CLASS: Record<CognitionTone, string> = {
   accent: "bg-[var(--accent-tint,rgba(0,113,227,0.10))] text-[var(--accent,#0071e3)]",
@@ -171,15 +172,26 @@ export function ModelingStudioPane({
     if (next) setSubTab(next);
   }, [initialSubTab, launchNonce]);
 
+  const activeProjectRef = useRef(project.project);
+  activeProjectRef.current = project.project;
+
   const loadSceneList = useCallback(
     async (signal?: AbortSignal) => {
+      const reqProjectId = project.project;
       try {
-        const res = await listSceneIrs(project.project, 20, signal);
-        if (!signal?.aborted) {
+        const res = await listSceneIrs(reqProjectId, 20, signal);
+        if (!signal?.aborted && activeProjectRef.current === reqProjectId) {
           setSceneList(Array.isArray(res?.items) ? res.items : []);
         }
-      } catch {
-        // Project may not have any persisted Scene IR snapshots yet
+      } catch (e) {
+        if (activeProjectRef.current !== reqProjectId) return;
+        if (isIgnorableFetchError(e, signal)) {
+          if (!signal?.aborted && !(e instanceof DOMException && e.name === "AbortError")) {
+            setSceneList([]);
+          }
+          return;
+        }
+        setError(formatFetchErrorMessage(e, "读取场景模型列表失败"));
       }
     },
     [project.project],

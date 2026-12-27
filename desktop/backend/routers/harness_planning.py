@@ -1,6 +1,6 @@
-"""L4/L6-A Statutory Planning & Global Regulations Router (`/api/v1/harness-planning`).
+"""L4/L6-A/L6-B Statutory Planning & Global Regulations Router (`/api/v1/harness-planning`).
 
-Endpoints:
+Endpoints (14 routes):
 - POST /api/v1/harness-planning/sunlight-fire
 - POST /api/v1/harness-planning/three-lines
 - POST /api/v1/harness-planning/district-fabric
@@ -14,6 +14,7 @@ Endpoints:
 - POST /api/v1/harness-planning/conditions/lock          (Human UI Action ONLY)
 - POST /api/v1/harness-planning/conditions/unlock        (Human UI Action ONLY)
 - POST /api/v1/harness-planning/context-buildings/override
+- POST /api/v1/harness-planning/rural-consolidation
 
 Security & Isolation Invariants:
 - Protected by `Depends(verify_session_token)` and bound via `active_project(project_id)`.
@@ -29,7 +30,7 @@ import math
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 from shapely.ops import unary_union
 
 from desktop.backend.deps import verify_session_token
@@ -58,7 +59,7 @@ from desktop.backend.harness_planning import (
 )
 from desktop.backend.harness_r0.scope import active_project
 from desktop.backend.harness_r0.spatial import _GEOM_ERRORS
-from desktop.backend.harness_sp1.store import StoreError
+from desktop.backend.harness_sp1.store import StoreError, parse_store_limit
 from desktop.backend.project_layer_settings import LayerConflict, _active_dir
 
 router = APIRouter(
@@ -66,6 +67,9 @@ router = APIRouter(
     tags=["harness-planning"],
     dependencies=[Depends(verify_session_token)],
 )
+
+
+FiniteFloat = Annotated[float, Field(allow_inf_nan=False)]
 
 
 class StrictBody(BaseModel):
@@ -79,10 +83,10 @@ class SunlightFireBody(StrictBody):
     include_workspace_buildings: StrictBool = True
     standard_day: Literal["dahan", "dongzhi", "winter_solstice_north", "winter_solstice_south", "equinox"] | None = None
     climate_zone: Literal["I", "II", "III", "IV", "V", "VI", "VII"] | None = None
-    required_hours: float | None = Field(default=None, ge=0.0, le=12.0)
-    step_minutes: int = Field(default=15, ge=5, le=60)
-    sill_height_m: float = Field(default=0.0, ge=0.0, le=3.0)
-    fire_lane_width_m: float | None = Field(default=None, ge=0.0, le=100.0)
+    required_hours: float | None = Field(default=None, ge=0.0, le=12.0, allow_inf_nan=False)
+    step_minutes: StrictInt = Field(default=15, ge=5, le=60)
+    sill_height_m: float = Field(default=0.0, ge=0.0, le=3.0, allow_inf_nan=False)
+    fire_lane_width_m: float | None = Field(default=None, ge=0.0, le=100.0, allow_inf_nan=False)
     untagged_context_policy: Literal["conservative_residential", "require_verified_use"] = "conservative_residential"
     is_old_city_renewal: StrictBool = False
     check_offsite_impact: StrictBool = True
@@ -111,7 +115,7 @@ class GlobalRegulationEvaluateBody(StrictBody):
     slope_geoms: list[dict[str, Any]] | dict[str, Any] | None = None
     open_spaces: list[dict[str, Any]] | dict[str, Any] | None = None
     front_road_width_m: float | None = Field(default=None, gt=0.0, le=200.0, allow_inf_nan=False)
-    surface_areas_m2: dict[str, float] | None = None
+    surface_areas_m2: dict[str, FiniteFloat] | None = None
     exempt_gfa_m2: float | None = Field(default=None, ge=0.0, le=10_000_000.0, allow_inf_nan=False)
     pops_area_m2: float | None = Field(default=None, ge=0.0, le=10_000_000.0, allow_inf_nan=False)
     arcade_frontage_ratio_pct: float | None = Field(default=None, ge=0.0, le=100.0, allow_inf_nan=False)
@@ -169,11 +173,11 @@ class DistrictFabricBody(StrictBody):
     buildings: list[dict[str, Any]] = Field(default_factory=list, max_length=1000)
     roads: list[dict[str, Any]] = Field(default_factory=list, max_length=500)
     view_corridor: dict[str, Any] | None = None
-    population: float | None = Field(default=None, gt=0.0, le=10_000_000.0)
+    population: float | None = Field(default=None, gt=0.0, le=10_000_000.0, allow_inf_nan=False)
     provided_facilities: dict[str, Any] | None = None
-    proposed_parking_spaces: int | None = Field(default=None, ge=0, le=1_000_000)
-    parking_rates: dict[str, float] | None = None
-    auto_mode_share: float = Field(default=0.30, ge=0.05, le=0.95)
+    proposed_parking_spaces: StrictInt | None = Field(default=None, ge=0, le=1_000_000)
+    parking_rates: dict[str, FiniteFloat] | None = None
+    auto_mode_share: float = Field(default=0.30, ge=0.05, le=0.95, allow_inf_nan=False)
     include_workspace_context: StrictBool = True
     analysis_crs: str | None = Field(default=None, max_length=32)
     persist: StrictBool = True
@@ -185,20 +189,20 @@ class RuralVillageBody(StrictBody):
     village_category: Literal["jiju_tisheng", "chengjiao_ronghe", "tese_baohu", "banqian_chebing"]
     village_boundary: dict[str, Any] | None = None
     homesteads: list[dict[str, Any]] = Field(default_factory=list, max_length=1000)
-    homestead_cap_m2: float = Field(default=160.0, ge=80.0, le=240.0)
-    max_floors: int = Field(default=3, ge=1, le=6)
-    max_height_m: float | None = Field(default=None, gt=0.0, le=30.0)
-    occupied_farmland_m2: float | None = Field(default=None, ge=0.0)
-    supplemented_farmland_m2: float | None = Field(default=None, ge=0.0)
-    occupied_permanent_farmland_m2: float = Field(default=0.0, ge=0.0)
+    homestead_cap_m2: float = Field(default=160.0, ge=80.0, le=240.0, allow_inf_nan=False)
+    max_floors: StrictInt = Field(default=3, ge=1, le=6)
+    max_height_m: float | None = Field(default=None, gt=0.0, le=30.0, allow_inf_nan=False)
+    occupied_farmland_m2: float | None = Field(default=None, ge=0.0, le=1_000_000_000.0, allow_inf_nan=False)
+    supplemented_farmland_m2: float | None = Field(default=None, ge=0.0, le=1_000_000_000.0, allow_inf_nan=False)
+    occupied_permanent_farmland_m2: float = Field(default=0.0, ge=0.0, le=1_000_000_000.0, allow_inf_nan=False)
     collective_commercial_parcels: list[dict[str, Any]] = Field(default_factory=list, max_length=200)
-    collective_commercial_area_m2: float | None = Field(default=None, ge=0.0)
-    collective_commercial_max_ratio_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    collective_commercial_area_m2: float | None = Field(default=None, ge=0.0, le=1_000_000_000.0, allow_inf_nan=False)
+    collective_commercial_max_ratio_pct: float | None = Field(default=None, ge=0.0, le=100.0, allow_inf_nan=False)
     heritage_preserved: StrictBool | None = None
-    heritage_demolition_count: int = Field(default=0, ge=0, le=10000)
-    facilities_checklist: dict[str, bool] | None = None
+    heritage_demolition_count: StrictInt = Field(default=0, ge=0, le=10000)
+    facilities_checklist: dict[str, StrictBool] | None = None
     boundary_revision: str | None = Field(default=None, max_length=64)
-    project_version: int | None = Field(default=None, ge=0)
+    project_version: StrictInt | None = Field(default=None, ge=0, le=2**63 - 1)
     persist: StrictBool = True
     register_tree: StrictBool = False
     analysis_crs: str | None = Field(default=None, max_length=32)
@@ -231,7 +235,7 @@ class RuralConsolidationBody(StrictBody):
     sewage_discharge_coeff: float | None = Field(default=None, gt=0.0, le=1.0, allow_inf_nan=False)
     parking_spaces_per_100_peak_pop: float | None = Field(default=None, ge=0.0, le=100.0, allow_inf_nan=False)
     boundary_revision: str | None = Field(default=None, max_length=64)
-    project_version: int | None = Field(default=None, ge=0)
+    project_version: StrictInt | None = Field(default=None, ge=0, le=2**63 - 1)
     note: str | None = Field(default=None, max_length=500)
     analysis_crs: str | None = Field(default=None, max_length=32)
     persist: StrictBool = True
@@ -975,11 +979,12 @@ def post_rural_village(body: RuralVillageBody) -> dict[str, Any]:
 @router.get("/rural-village/plans")
 def get_rural_village_plans(
     project_id: str,
-    limit: int = Query(default=30, ge=1, le=100),
+    limit: str | None = Query(None),
 ) -> dict[str, Any]:
     with _project_locked(project_id) as (_engine, pid, folder):
         try:
-            items = RuralVillagePlanStore(folder, pid).list_plans(limit=limit)
+            cap = parse_store_limit(limit, default=30)
+            items = RuralVillagePlanStore(folder, pid).list_plans(limit=cap)
         except StoreError as exc:
             raise HTTPException(exc.status_code, detail=exc.code) from exc
         return {

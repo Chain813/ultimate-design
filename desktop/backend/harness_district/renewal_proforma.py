@@ -37,6 +37,7 @@ from desktop.backend.harness_sp1.store import (
     _encode,
     _init_tables,
     _now_iso,
+    parse_store_limit,
 )
 
 ALLOWED_OWNERSHIP_CLASSES = frozenset({
@@ -137,6 +138,12 @@ def _clean_actor(actor: Any, code: str) -> str:
     if not isinstance(actor, str) or not actor.strip():
         raise StoreError(code)
     return actor.strip()[:64]
+
+
+def _require_human_ui_ownership_actor(actor: Any) -> str:
+    if not isinstance(actor, str) or actor != "human_ui":
+        raise StoreError("HUMAN_ONLY_OWNERSHIP_SOVEREIGNTY", status_code=403)
+    return "human_ui"
 
 
 def _clean_opt_text(value: Any, limit: int) -> str | None:
@@ -267,9 +274,9 @@ class ParcelOwnershipStore:
         *,
         verified_by: str = "human_ui",
     ) -> list[dict[str, Any]]:
+        default_actor = _require_human_ui_ownership_actor(verified_by)
         if not isinstance(records, (list, tuple)):
             raise StoreError("INVALID_RECORDS_LIST")
-        default_actor = _clean_actor(verified_by, "INVALID_VERIFIED_BY")
 
         validated: list[tuple[Any, ...]] = []
         seen_parcel_ids: set[str] = set()
@@ -341,7 +348,7 @@ class ParcelOwnershipStore:
 
             raw_actor = item.get("verified_by")
             actor = (
-                _clean_actor(raw_actor, "INVALID_VERIFIED_BY")
+                _require_human_ui_ownership_actor(raw_actor)
                 if raw_actor is not None
                 else default_actor
             )
@@ -1516,8 +1523,7 @@ class RenewalProFormaStore:
 
     def list_models(self, *, limit: int = 100) -> list[dict[str, Any]]:
         """Strictly read-only query; never runs DDL or mutates `harness-proposals.duckdb`."""
-        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 500):
-            raise StoreError("INVALID_LIMIT")
+        cap = parse_store_limit(limit, default=None)
         with _DB_LOCK:
             path = _db_path(self.folder)
             if not path.exists():
@@ -1535,7 +1541,7 @@ class RenewalProFormaStore:
                     ORDER BY created_at ASC, model_id ASC
                     LIMIT ?
                     """,
-                    [self.project_id, limit],
+                    [self.project_id, cap],
                 ).fetchall()
                 return [self._row_to_dict(r) for r in rows]
 

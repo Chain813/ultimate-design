@@ -998,8 +998,10 @@ def raytrace_scene_3d(
     overlay_features: list[dict[str, Any]] = []
     passed_count = 0
     blocked_count = 0
+    polar_insuff_count = 0
     min_sun_h: float | None = None
     all_bldg_avgs: list[float] = []
+    primary_polar_low = (len(_get_sun_dirs(day_key)) == 0 and noon_alt <= MIN_SOLAR_ALTITUDE_DEG)
 
     for b in targets:
         bid = str(b["building_id"])
@@ -1008,49 +1010,71 @@ def raytrace_scene_3d(
         target_req_h = max(3.0, req_h) if b_sens == "special_sensitive" else req_h
         sun_dir_arr = _get_sun_dirs(eval_day)
         n_sun = len(sun_dir_arr)
+        eval_decl = float(STANDARD_DAYS[eval_day]["declination_deg"])
+        eval_noon_alt, _ = solar_position(site_lat, eval_decl, 12.0)
+        is_polar_low = (n_sun == 0 and eval_noon_alt <= MIN_SOLAR_ALTITUDE_DEG)
 
         sample_pts = _sample_south_facade_points_3d(b, site_lat_deg=site_lat)
-        if not sample_pts or n_sun == 0:
-            sun_h, avg_h, max_h = 0.0, 0.0, 0.0
+        if is_polar_low:
+            polar_insuff_count += 1
+            row = {
+                "building_id": bid,
+                "name": b.get("name", bid),
+                "role": b.get("role", "proposed"),
+                "sensitivity": b_sens,
+                "standard_day_evaluated": eval_day,
+                "total_height_m": b.get("total_height_m"),
+                "sample_point_count": len(sample_pts),
+                "sunshine_hours": None,
+                "avg_sunshine_hours": None,
+                "max_sunshine_hours": None,
+                "required_hours": target_req_h,
+                "status": "insufficient_data",
+                "reason_code": "POLAR_LOW_SOLAR_ALTITUDE",
+            }
+            sunlight_rows.append(row)
         else:
-            n_pts = len(sample_pts)
-            pts_arr = np.asarray(sample_pts, dtype=np.float64)
-            # Tile (n_pts * n_sun, 3)
-            origins = np.repeat(pts_arr, n_sun, axis=0)
-            dirs = np.tile(sun_dir_arr, (n_pts, 1))
-            # Cast against all building meshes (points are nudged 0.15m outward from own facade)
-            blocked_mask = _raycast_mesh_list_any(origins, dirs, bldg_mesh_entries)
-            blocked_2d = blocked_mask.reshape(n_pts, n_sun)
-            unobstructed_counts = np.sum(~blocked_2d, axis=1)
-            pt_hours = unobstructed_counts.astype(np.float64) * dt_h
-            sun_h = round(float(np.min(pt_hours)), 2)
-            avg_h = round(float(np.mean(pt_hours)), 2)
-            max_h = round(float(np.max(pt_hours)), 2)
+            if not sample_pts or n_sun == 0:
+                sun_h, avg_h, max_h = 0.0, 0.0, 0.0
+            else:
+                n_pts = len(sample_pts)
+                pts_arr = np.asarray(sample_pts, dtype=np.float64)
+                # Tile (n_pts * n_sun, 3)
+                origins = np.repeat(pts_arr, n_sun, axis=0)
+                dirs = np.tile(sun_dir_arr, (n_pts, 1))
+                # Cast against all building meshes (points are nudged 0.15m outward from own facade)
+                blocked_mask = _raycast_mesh_list_any(origins, dirs, bldg_mesh_entries)
+                blocked_2d = blocked_mask.reshape(n_pts, n_sun)
+                unobstructed_counts = np.sum(~blocked_2d, axis=1)
+                pt_hours = unobstructed_counts.astype(np.float64) * dt_h
+                sun_h = round(float(np.min(pt_hours)), 2)
+                avg_h = round(float(np.mean(pt_hours)), 2)
+                max_h = round(float(np.max(pt_hours)), 2)
 
-        b_status = "ok" if sun_h + 1e-6 >= target_req_h else "blocked"
-        if b_status == "ok":
-            passed_count += 1
-        else:
-            blocked_count += 1
-        if min_sun_h is None or sun_h < min_sun_h:
-            min_sun_h = sun_h
-        all_bldg_avgs.append(avg_h)
+            b_status = "ok" if sun_h + 1e-6 >= target_req_h else "blocked"
+            if b_status == "ok":
+                passed_count += 1
+            else:
+                blocked_count += 1
+            if min_sun_h is None or sun_h < min_sun_h:
+                min_sun_h = sun_h
+            all_bldg_avgs.append(avg_h)
 
-        row = {
-            "building_id": bid,
-            "name": b.get("name", bid),
-            "role": b.get("role", "proposed"),
-            "sensitivity": b_sens,
-            "standard_day_evaluated": eval_day,
-            "total_height_m": b.get("total_height_m"),
-            "sample_point_count": len(sample_pts),
-            "sunshine_hours": sun_h,
-            "avg_sunshine_hours": avg_h,
-            "max_sunshine_hours": max_h,
-            "required_hours": target_req_h,
-            "status": b_status,
-        }
-        sunlight_rows.append(row)
+            row = {
+                "building_id": bid,
+                "name": b.get("name", bid),
+                "role": b.get("role", "proposed"),
+                "sensitivity": b_sens,
+                "standard_day_evaluated": eval_day,
+                "total_height_m": b.get("total_height_m"),
+                "sample_point_count": len(sample_pts),
+                "sunshine_hours": sun_h,
+                "avg_sunshine_hours": avg_h,
+                "max_sunshine_hours": max_h,
+                "required_hours": target_req_h,
+                "status": b_status,
+            }
+            sunlight_rows.append(row)
 
         gj = _local_poly_to_wgs_geojson(b.get("footprint_local_m") or [])
         if gj is not None:
@@ -1064,7 +1088,14 @@ def raytrace_scene_3d(
                 },
             })
 
-    sun_status = "blocked" if blocked_count > 0 else ("ok" if sunlight_rows else "not_applicable")
+    if blocked_count > 0:
+        sun_status = "blocked"
+    elif polar_insuff_count > 0:
+        sun_status = "insufficient_data"
+    elif sunlight_rows:
+        sun_status = "ok"
+    else:
+        sun_status = "not_applicable"
     avg_sun_h = round(sum(all_bldg_avgs) / len(all_bldg_avgs), 2) if all_bldg_avgs else None
 
     # ------------------------------------------------------------------
@@ -1078,6 +1109,7 @@ def raytrace_scene_3d(
     offsite_3d_rows: list[dict[str, Any]] = []
     offsite_3d_impacted = 0
     offsite_3d_blocked = 0
+    offsite_3d_polar_insuff = 0
 
     for b in existing_bldgs:
         bid = str(b["building_id"])
@@ -1086,8 +1118,29 @@ def raytrace_scene_3d(
         target_req_h = max(3.0, req_h) if b_sens == "special_sensitive" else req_h
         sun_dir_arr = _get_sun_dirs(eval_day)
         n_sun = len(sun_dir_arr)
+        eval_decl = float(STANDARD_DAYS[eval_day]["declination_deg"])
+        eval_noon_alt, _ = solar_position(site_lat, eval_decl, 12.0)
+        is_polar_low = (n_sun == 0 and eval_noon_alt <= MIN_SOLAR_ALTITUDE_DEG)
 
         sample_pts = _sample_south_facade_points_3d(b, site_lat_deg=site_lat)
+        if is_polar_low:
+            offsite_3d_polar_insuff += 1
+            offsite_3d_rows.append({
+                "building_id": bid,
+                "name": b.get("name", bid),
+                "role": "existing",
+                "sensitivity": b_sens,
+                "standard_day_evaluated": eval_day,
+                "total_height_m": b.get("total_height_m"),
+                "sample_point_count": len(sample_pts),
+                "required_hours": target_req_h,
+                "baseline_hours": None,
+                "post_hours": None,
+                "delta_hours": None,
+                "status": "insufficient_data",
+                "violation_type": "POLAR_LOW_SOLAR_ALTITUDE",
+            })
+            continue
         if not sample_pts or n_sun == 0:
             base_pt_list: list[float] = []
             post_pt_list: list[float] = []
@@ -1141,6 +1194,8 @@ def raytrace_scene_3d(
 
     if offsite_3d_blocked > 0:
         offsite_3d_status = "blocked"
+    elif offsite_3d_polar_insuff > 0:
+        offsite_3d_status = "insufficient_data"
     elif offsite_3d_rows:
         offsite_3d_status = "ok"
     else:
@@ -1364,6 +1419,9 @@ def raytrace_scene_3d(
     elif vc_result["status"] == "blocked":
         overall_status = "blocked"
         reason_code = "VIEW_CORRIDOR_3D_OBSTRUCTED"
+    elif primary_polar_low or polar_insuff_count > 0 or offsite_3d_polar_insuff > 0:
+        overall_status = "insufficient_data"
+        reason_code = "POLAR_LOW_SOLAR_ALTITUDE"
 
     return {
         "operator_rev": RAYTRACE_3D_REV,
@@ -1382,6 +1440,11 @@ def raytrace_scene_3d(
         "noon_shadow_factor": noon_shadow_factor,
         "sunlight_3d": {
             "status": sun_status,
+            **(
+                {"reason_code": "POLAR_LOW_SOLAR_ALTITUDE"}
+                if (primary_polar_low or polar_insuff_count > 0)
+                else {}
+            ),
             "passed_count": passed_count,
             "blocked_count": blocked_count,
             "min_sunshine_hours": min_sun_h,

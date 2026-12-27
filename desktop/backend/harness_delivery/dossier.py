@@ -39,6 +39,7 @@ from shapely.ops import transform as shapely_transform, unary_union
 from desktop.backend.harness_cartography.tool_pack import read_planning_cartography_summary_from_db_ro
 from desktop.backend.harness_cognition.tool_pack import read_cognition_summary_from_db_ro
 from desktop.backend.harness_health.tool_pack import read_urban_health_scorecard_from_db_ro
+from desktop.backend.harness_planning.conditions_ledger import _table_exists_ro
 from desktop.backend.harness_s5.readonly_mcp import (
     ReadOnlyHarnessMCPServer,
     _main_tables,
@@ -289,8 +290,9 @@ class DeliveryBundleStore:
             path = _db_path(self.folder)
             if not path.exists():
                 return None
-            with closing(duckdb.connect(str(path), config=_DB_CONFIG)) as db:
-                _init_delivery_tables(db)
+            with closing(duckdb.connect(str(path), read_only=True, config=_DB_CONFIG)) as db:
+                if not _table_exists_ro(db, "delivery_bundles"):
+                    return None
                 row = db.execute(
                     """
                     SELECT bundle_id, project_id, kind, filename, title, origin,
@@ -325,8 +327,9 @@ class DeliveryBundleStore:
             path = _db_path(self.folder)
             if not path.exists():
                 return []
-            with closing(duckdb.connect(str(path), config=_DB_CONFIG)) as db:
-                _init_delivery_tables(db)
+            with closing(duckdb.connect(str(path), read_only=True, config=_DB_CONFIG)) as db:
+                if not _table_exists_ro(db, "delivery_bundles"):
+                    return []
                 if kind:
                     rows = db.execute(
                         """

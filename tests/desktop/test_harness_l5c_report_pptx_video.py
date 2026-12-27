@@ -509,3 +509,269 @@ def test_create_app_harness_delivery_routes_auth_and_immutability(tmp_path, monk
             assert _ws_sha(engine, folder) == ws_sha_before
     finally:
         _close_engine(engine)
+
+
+# ── 7. C1 Read-Only Immutability for DeliveryBundleStore.get_bundle / list_bundles ──
+
+def test_delivery_bundle_store_reads_leave_proposals_db_sha256_unchanged(tmp_path):
+    """C1 read-only guarantee: get_bundle & list_bundles must never write DDL or mutate harness-proposals.duckdb."""
+    import duckdb
+
+    folder = tmp_path / "ro_bundle_proj"
+    folder.mkdir()
+    store = DeliveryBundleStore(folder, PID)
+    prop_db = folder / "harness-proposals.duckdb"
+
+    # 1. Missing DB must NOT be created on read
+    assert store.get_bundle("bnd_missing_01") is None
+    assert store.list_bundles(limit=10) == []
+    assert not prop_db.exists()
+
+    # 2. Existing DB WITHOUT `delivery_bundles` table must remain 0-byte SHA-256 unchanged on read
+    with duckdb.connect(str(prop_db)) as db:
+        db.execute("CREATE TABLE sentinel_only (id INTEGER)")
+        db.execute("INSERT INTO sentinel_only VALUES (1)")
+        db.execute("CHECKPOINT")
+    sha_no_tbl = sha256(prop_db.read_bytes()).hexdigest()
+    assert store.get_bundle("bnd_missing_02") is None
+    assert store.list_bundles(limit=10) == []
+    assert sha256(prop_db.read_bytes()).hexdigest() == sha_no_tbl
+
+    # 3. Existing DB WITH `delivery_bundles` row must remain 0-byte SHA-256 unchanged on read
+    rec = store.record_bundle(
+        bundle_id="bnd_ro_check1",
+        kind="report_docx",
+        filename="ud_report.docx",
+        title="只读验证报告",
+        origin="human",
+        status="ok",
+        contradiction_count=0,
+        byte_size=1234,
+        content_sha256="a" * 64,
+        receipt={"verified": True},
+    )
+    assert rec["bundle_id"] == "bnd_ro_check1"
+    sha_with_row = sha256(prop_db.read_bytes()).hexdigest()
+
+    got = store.get_bundle("bnd_ro_check1")
+    listed = store.list_bundles(kind="report_docx", limit=10)
+    assert got is not None and got["title"] == "只读验证报告"
+    assert len(listed) == 1 and listed[0]["bundle_id"] == "bnd_ro_check1"
+    assert sha256(prop_db.read_bytes()).hexdigest() == sha_with_row
+
+
+# ── 8. Grounded L6-A..L6-F Specialist Appendix & L6-E Cartography PNG Embedding ──
+
+def test_report_docx_l6_specialist_appendix_grounding_and_cartography_figures(tmp_path):
+    """DOCX appendix renders grounded L6-A..L6-F summaries, embeds safe L6-E PNGs, and marks missing as 数据不足（未实测）."""
+    engine, folder, scene_id, _ir = _seed_l5c_project(tmp_path)
+    try:
+        dossier = assemble_delivery_dossier(
+            engine, folder, PID, scene_id=scene_id, variant="A", generate_figures=True
+        )
+
+        # Case A: All L6 summaries empty/missing -> appendix still present and honestly marks 数据不足（未实测）
+        docx_empty, meta_empty = generate_full_report_docx(
+            dossier, mode="deterministic", origin="human", project_dir=folder, project_id=PID
+        )
+        assert meta_empty["section_count"] == 27
+        assert meta_empty["roundtrip_ok"] is True
+        assert meta_empty["audit"]["contradiction_count"] == 0
+        doc_empty = Document(io.BytesIO(docx_empty))
+        empty_text = "\n".join(p.text for p in doc_empty.paragraphs) + "\n" + "\n".join(
+            c.text for t in doc_empty.tables for r in t.rows for c in r.cells
+        )
+        assert "L6 专项深化与综合评审附录" in empty_text
+        assert "数据不足（未实测）" in empty_text
+
+        # Case B: Populated L6-A..L6-F summaries + verified L6-E PNGs inside `<project_dir>/harness_exports/cartography/`
+        carto_dir = folder / "harness_exports" / "cartography"
+        carto_dir.mkdir(parents=True, exist_ok=True)
+        cus_png = carto_dir / "cus_demo_01.png"
+        sec_png = carto_dir / "sec_demo_01.png"
+        diag_png = carto_dir / "sdiag_demo_01.png"
+        for idx, p in enumerate((cus_png, sec_png, diag_png)):
+            im = Image.new("RGB", (320, 200), color=(220 - idx * 20, 232, 244))
+            im.save(p, format="PNG")
+
+        # Also create an out-of-bounds PNG outside cartography/ that MUST be rejected by containment check
+        outside_png = tmp_path / "escaped_outside.png"
+        Image.new("RGB", (120, 80), color=(255, 0, 0)).save(outside_png, format="PNG")
+
+        enriched = json.loads(json.dumps(dossier))
+        enriched["statutory_summary"] = {
+            "locked_conditions_revision": 3,
+            "locked_planning_conditions": {
+                "max_far": 2.4,
+                "max_height_m": 45.0,
+                "max_density_pct": 32.0,
+                "min_green_ratio_pct": 35.0,
+            },
+            "global_regulations_receipt": {
+                "receipt_id": "rcpt_reg_01",
+                "status": "ok",
+                "reason_code": "OK",
+                "summary": {"pack_id": "cn_north_severe_cold", "operator_count": 9},
+            },
+            "offsite_sunlight": {"status": "ok", "worsened_count": 0},
+            "fire_rescue_pad": {"status": "ok", "compliant_count": 2},
+        }
+        enriched["district_economics_summary"] = {
+            "latest_capacity_transfer": {
+                "transfer_id": "tr_01",
+                "status": "ok",
+                "total_transferred_gfa_m2": 3200.0,
+                "unabsorbed_gfa_m2": 0.0,
+                "unit_balance_ok": True,
+            },
+            "latest_renewal_proforma": {
+                "model_id": "pf_01",
+                "status": "ok",
+                "npv_cny": 18500000.0,
+                "irr_pct": 11.8,
+                "break_even_far": 1.85,
+            },
+            "latest_rural_consolidation": None,
+        }
+        enriched["engineering_fields_summary"] = {
+            "latest_terrain_grading": {
+                "plan_id": "tg_01",
+                "status": "ok",
+                "mean_slope_pct": 4.2,
+                "net_earthwork_m3": -120.5,
+            },
+            "latest_underground_space": {
+                "study_id": "ug_01",
+                "status": "ok",
+                "required_levels": 2,
+                "effective_green_ratio_pct": 36.4,
+            },
+            "latest_spatial_hydrology": None,
+            "latest_wind_ventilation": {
+                "simulation_id": "wi_01",
+                "status": "ok",
+                "mean_fai": 0.28,
+                "stagnation_cell_count": 1,
+            },
+            "latest_municipal_capacity": None,
+        }
+        enriched["urban_health_check_summary"] = {
+            "completed_dimensions": 2,
+            "total_dimensions": 4,
+            "transit_isochrone": {
+                "status": "ok",
+                "reach_area_45min_km2": 18.6,
+                "rail_800m_population_or_plot_coverage_pct": 74.5,
+            },
+            "facility_e2sfca": {
+                "status": "blocked",
+                "supply_demand_ratio": 0.72,
+                "overloaded_facility_count": 2,
+            },
+            "vitality_tidal": None,
+            "morphology_evolution": None,
+        }
+        enriched["planning_cartography_summary"] = {
+            "status": "ok",
+            "total_count": 4,
+            "counts": {
+                "control_unit_sheet": 1,
+                "street_section": 1,
+                "streetscape_elevation": 1,
+                "structure_diagram": 1,
+            },
+            "latest_control_unit_sheet": {
+                "sheet_id": "cus_demo_01",
+                "parcel_ref": "plot_401",
+                "title": "东侧启动地块控规法定图则卡",
+                "scale_denominator": 1000,
+                "site_area_m2": 12000.0,
+                "png_path": str(cus_png),
+            },
+            "latest_street_section": {
+                "design_id": "sec_demo_01",
+                "street_name": "滨河路",
+                "redline_width_m": 24.0,
+                "d_to_h_ratio": 1.25,
+                "png_path": str(sec_png),
+            },
+            "latest_streetscape_elevation": {
+                "design_id": "elev_escape_01",
+                "street_name": "越界测试路",
+                "corridor_length_m": 220.0,
+                "png_path": str(outside_png),
+            },
+            "latest_structure_diagram": {
+                "layout_id": "sdiag_demo_01",
+                "diagram_kind": "spatial_structure",
+                "title": "片区一轴两核空间结构图",
+                "scale_denominator": 2000,
+                "resolved_ref_count": 6,
+                "png_path": str(diag_png),
+            },
+        }
+        enriched["cognition_review_summary"] = {
+            "total_records": 3,
+            "active_design_lock_count": 2,
+            "latest_pareto": {
+                "study_id": "par_01",
+                "parcel_ref": "plot_401",
+                "status": "ok",
+                "feasible_count": 14,
+                "frontier_count": 5,
+                "hypervolume_score": 0.642,
+                "archetype_labels": ["高容开发型", "日照宜居型"],
+            },
+            "latest_joint_review": {
+                "board_id": "jrb_01",
+                "parcel_ref": "plot_401",
+                "overall_verdict": "approved_with_notes",
+                "conflict_count": 1,
+            },
+            "latest_benchmark": {
+                "run_id": "bm_01",
+                "mode": "deterministic",
+                "passed_cases": 18,
+                "total_cases": 18,
+                "hard_redline_pass_rate": 100.0,
+            },
+        }
+
+        docx_rich, meta_rich = generate_full_report_docx(
+            enriched, mode="deterministic", origin="human", project_dir=folder, project_id=PID
+        )
+        assert meta_rich["section_count"] == 27
+        assert meta_rich["roundtrip_ok"] is True
+        assert meta_rich["audit"]["contradiction_count"] == 0
+        # 4 base figures + 3 embedded L6-E cartography figures (escaped outside PNG rejected!)
+        assert meta_rich["figure_count"] == meta_empty["figure_count"] + 3
+
+        doc_rich = Document(io.BytesIO(docx_rich))
+        rich_text = "\n".join(p.text for p in doc_rich.paragraphs) + "\n" + "\n".join(
+            c.text for t in doc_rich.tables for r in t.rows for c in r.cells
+        )
+        for token in (
+            "L6 专项深化与综合评审附录",
+            "cn_north_severe_cold",
+            "3200",
+            "11.8%",
+            "4.2%",
+            "0.28",
+            "18.6 km²",
+            "0.72",
+            "cus_demo_01",
+            "滨河路",
+            "片区一轴两核空间结构图",
+            "HV 0.64",
+            "附注通过",
+            "18/18",
+            "数据不足（未实测）",
+        ):
+            assert token in rich_text, f"Expected grounded L6 appendix token {token!r} in DOCX"
+        # Verify 3 cartography PNGs were actually embedded inside word/media/
+        with zipfile.ZipFile(io.BytesIO(docx_empty), "r") as z_e, zipfile.ZipFile(io.BytesIO(docx_rich), "r") as z_r:
+            media_e = [n for n in z_e.namelist() if n.startswith("word/media/")]
+            media_r = [n for n in z_r.namelist() if n.startswith("word/media/")]
+            assert len(media_r) == len(media_e) + 3
+    finally:
+        _close_engine(engine)

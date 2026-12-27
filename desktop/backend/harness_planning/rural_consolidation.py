@@ -57,6 +57,7 @@ from desktop.backend.harness_sp1.store import (
     _digest,
     _encode,
     _init_tables,
+    parse_store_limit,
 )
 
 RURAL_CONSOLIDATION_REV = "l6b-rural-consolidation.v1"
@@ -2032,7 +2033,7 @@ class RuralConsolidationStore:
         }
 
     def list_plans(self, limit: int = 30) -> list[dict[str, Any]]:
-        cap = max(1, min(100, int(limit)))
+        cap = parse_store_limit(limit, default=None)
         with _DB_LOCK:
             path = _db_path(self.folder)
             if not path.exists():

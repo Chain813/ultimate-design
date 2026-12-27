@@ -59,6 +59,7 @@ from desktop.backend.harness_sp1.store import (
     _encode,
     _init_tables,
     _now_iso,
+    parse_store_limit,
 )
 
 NETWORK_SUBDIVISION_REV = "l6b-network-subdivision.v1"
@@ -1677,9 +1678,7 @@ class NetworkSubdivisionStore:
         return self.get_draft(did)
 
     def list_drafts(self, *, op_kind: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
-        if isinstance(limit, bool) or not isinstance(limit, int):
-            raise StoreError("INVALID_LIMIT")
-        cap = max(1, min(100, limit))
+        cap = parse_store_limit(limit, default=None)
         with _DB_LOCK:
             path = _db_path(self.folder)
             if not path.exists():

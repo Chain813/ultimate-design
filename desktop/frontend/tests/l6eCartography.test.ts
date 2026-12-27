@@ -25,6 +25,7 @@ import {
   DELIVERY_SUBTABS,
   normalizeDeliverySubTab,
 } from "../src/features/harness/deliveryStudioLogic.ts";
+import { color } from "../src/features/harness/overlay.ts";
 import { WORKSTATION_CORE_TABS } from "../src/features/harness/workspaceState.ts";
 import type { CartographyArtifactsListResponse } from "../src/features/harness/cartographyClient.ts";
 
@@ -405,4 +406,61 @@ test("artifact list summarizer, warning formatter, and DeliverySubTab cartograph
   const zeroH = computeStreetCanyonEnclosure(18, 0, 0);
   assert.equal(zeroH.ratio, 18);
   assert.equal(zeroH.label, "开敞疏离");
+});
+
+test("overlay.ts maps all 12 L6-E cartography layers with renderer.py hex-hue parity", () => {
+  const poly = {
+    type: "Polygon" as const,
+    coordinates: [[[116.4, 39.9], [116.401, 39.9], [116.401, 39.901], [116.4, 39.9]]],
+  };
+  const mk = (props: Record<string, unknown>) => ({
+    type: "Feature" as const,
+    geometry: poly,
+    properties: { feature_ref: "carto_f1", ...props },
+  });
+  const genericDefault = [90, 74, 201];
+
+  // Exact hex-to-RGB parity with desktop/backend/harness_figures/renderer.py:349-376
+  const expected: Array<[string, [number, number, number], Record<string, unknown>?]> = [
+    ["control_redline", [215, 0, 21]],             // #D70015
+    ["control_setback", [190, 24, 93]],            // #BE185D
+    ["control_no_access", [220, 38, 38]],          // #DC2626
+    ["control_entry_arrow", [29, 78, 216]],        // #1D4ED8
+    ["streetscape_corridor_axis", [15, 118, 110]], // #0F766E
+    ["streetscape_facade_building", [29, 78, 216]], // #1D4ED8 default
+    ["diagram_axis", [234, 88, 12]],               // #EA580C
+    ["diagram_core", [220, 38, 38]],               // #DC2626
+    ["diagram_cluster", [124, 58, 237]],           // #7C3AED
+    ["diagram_corridor", [2, 132, 199]],           // #0284C7
+    ["diagram_gateway", [185, 28, 28]],            // #B91C1C
+    ["diagram_renewal_action", [15, 118, 110]],    // #0F766E
+  ];
+
+  for (const [layer, rgb] of expected) {
+    const strokeByLayer = color(mk({ layer }), "", false);
+    const fillByLayer = color(mk({ layer }), "", true);
+    const strokeByKind = color(mk({ kind: layer }), "", false);
+    assert.notDeepEqual(strokeByLayer.slice(0, 3), genericDefault, `${layer} must not fall back to generic purple`);
+    assert.deepEqual(strokeByLayer.slice(0, 3), rgb, `${layer} stroke RGB must match renderer.py`);
+    assert.deepEqual(fillByLayer.slice(0, 3), rgb, `${layer} fill RGB must match renderer.py`);
+    assert.deepEqual(strokeByKind.slice(0, 3), rgb, `${layer} kind RGB must match renderer.py`);
+  }
+
+  // control_redline is outline-only (transparent fill matching renderer.py face="none")
+  assert.equal(color(mk({ layer: "control_redline" }), "", true)[3], 0);
+  assert.ok(color(mk({ layer: "control_redline" }), "", false)[3] >= 230);
+
+  // streetscape_facade_building 3-way semantic split matching renderer.py:360-364
+  assert.deepEqual(
+    color(mk({ layer: "streetscape_facade_building", breaches_height_limit: true }), "", false).slice(0, 3),
+    [220, 38, 38], // #DC2626 height-limit breach
+  );
+  assert.deepEqual(
+    color(mk({ layer: "streetscape_facade_building", role: "heritage_protected" }), "", false).slice(0, 3),
+    [180, 83, 9], // #B45309 heritage protected
+  );
+  assert.deepEqual(
+    color(mk({ layer: "streetscape_facade_building", role: "standard" }), "", false).slice(0, 3),
+    [29, 78, 216], // #1D4ED8 standard projected facade
+  );
 });

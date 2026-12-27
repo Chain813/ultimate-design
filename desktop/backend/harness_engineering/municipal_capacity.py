@@ -48,6 +48,7 @@ from desktop.backend.harness_sp1.store import (
     _digest,
     _encode,
     _init_tables,
+    parse_store_limit,
 )
 
 MUNICIPAL_CAPACITY_REV = "l6c-municipal-capacity.v1"
@@ -891,7 +892,7 @@ class MunicipalCapacityStore:
         }
 
     def list_audits(self, limit: int = 30) -> list[dict[str, Any]]:
-        cap = max(1, min(100, int(limit)))
+        cap = parse_store_limit(limit, default=None)
         with _DB_LOCK:
             path = _db_path(self.folder)
             if not path.exists():

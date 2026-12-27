@@ -54,6 +54,7 @@ from desktop.backend.harness_sp1.store import (
     _digest,
     _encode,
     _init_tables,
+    parse_store_limit,
 )
 from desktop.backend.harness_sp2.rules_engine import LEGAL_DISCLAIMER
 
@@ -174,26 +175,8 @@ def _opt_float_safe(val: Any) -> float | None:
 
 
 def _parse_store_limit(limit: Any) -> int:
-    """Strictly validate list limit: reject bool, non-int floats, NaN/Inf, non-ASCII digits, <=0, >200."""
-    if isinstance(limit, bool):
-        raise StoreError("INVALID_LIMIT", status_code=400)
-    if isinstance(limit, int):
-        iv = limit
-    elif isinstance(limit, (float, Decimal)):
-        fv = float(limit)
-        if not math.isfinite(fv) or not fv.is_integer():
-            raise StoreError("INVALID_LIMIT", status_code=400)
-        iv = int(fv)
-    elif isinstance(limit, str):
-        s = limit.strip()
-        if not s or not (s.isascii() and s.isdigit()):
-            raise StoreError("INVALID_LIMIT", status_code=400)
-        iv = int(s)
-    else:
-        raise StoreError("INVALID_LIMIT", status_code=400)
-    if iv <= 0 or iv > 200:
-        raise StoreError("INVALID_LIMIT", status_code=400)
-    return iv
+    """Strictly validate list limit in [1, 200] via centralized `parse_store_limit`."""
+    return parse_store_limit(limit, default=None)
 
 
 def _safe_json_dict(raw: Any) -> dict[str, Any]:
@@ -1432,7 +1415,7 @@ class HumanDesignLockStore:
         self,
         *,
         locks: list[dict[str, Any]],
-        confirmed_by: str = "human_ui",
+        confirmed_by: str,
         source_diff_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Persist human-confirmed design locks atomically. Strictly rejects non-`human_ui` origins (403)."""
@@ -1520,7 +1503,7 @@ class HumanDesignLockStore:
                     raise
         return inserted
 
-    def deactivate_lock(self, lock_id: str, *, actor: str = "human_ui") -> dict[str, Any]:
+    def deactivate_lock(self, lock_id: str, *, actor: str) -> dict[str, Any]:
         """Mark an existing design lock inactive (human_ui ONLY -> 403 on AI/agent, 404 if missing)."""
         _require_human_ui_actor(actor)
         clean_id = _check_ref(lock_id, "INVALID_LOCK_ID")

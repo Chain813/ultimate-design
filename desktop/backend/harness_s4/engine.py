@@ -44,6 +44,8 @@ from desktop.backend.harness_sp1.store import (
     _db_path,
     _encode,
     _init_tables,
+    _table_exists_ro,
+    parse_store_limit,
 )
 from desktop.backend.harness_sp2.rules_engine import LEGAL_DISCLAIMER, evaluate_rules_and_rag
 
@@ -1492,13 +1494,14 @@ class MassingStudyStore:
         return {"study_id": sid, "tree_node_id": tree_node_id, "selected_variant": selected_var, "created_at": now}
 
     def list_studies(self, limit: int = 30) -> list[dict[str, Any]]:
-        cap = max(1, min(100, int(limit)))
+        cap = parse_store_limit(limit, default=None)
         with _DB_LOCK:
             path = _db_path(self.folder)
             if not path.exists():
                 return []
-            with closing(duckdb.connect(str(path), config=_DB_CONFIG)) as db:
-                _init_s4_tables(db)
+            with closing(duckdb.connect(str(path), read_only=True, config=_DB_CONFIG)) as db:
+                if not _table_exists_ro(db, "massing_studies"):
+                    return []
                 rows = db.execute(
                     """
                     SELECT study_id, parcel_ref, parcel_name, origin, boundary_revision,

@@ -1028,3 +1028,29 @@ def test_i5_and_m1_store_validation_unicode_limit_and_scalar_corrupt_json(tmp_pa
         m_store.get_epoch("ep_scalar")
     assert scalar_exc.value.status_code == 500
     assert [e["epoch_id"] for e in m_store.list_epochs()] == ["ep_valid"]
+
+
+def test_pii_nfkc_fullwidth_keys_cn_mobile_and_gb11643_id_guard() -> None:
+    # 1. Fullwidth NFKC obfuscated PII identifier keys MUST be blocked
+    for bad_key in ("ｕｓｅｒ_ｉｄ", "ｐｈｏｎｅ", "ｉｍｅｉ", "ＵｓｅｒＩＤ"):
+        with pytest.raises(ValueError, match="PII_COLUMN_FORBIDDEN"):
+            assert_no_pii_payload({"records": [{"zone_id": "Z1", bad_key: "anon"}]})
+
+    # 2. Raw Chinese 11-digit mobile numbers (plain, embedded, fullwidth) MUST be blocked
+    for bad_mobile in ("13812345678", "联系人 13900001111 备注", "１３８００１３８０００"):
+        with pytest.raises(ValueError, match="PII_COLUMN_FORBIDDEN"):
+            assert_no_pii_payload({"records": [{"zone_id": "Z1", "note": bad_mobile}]})
+
+    # 3. Checksum-valid GB 11643-1999 18-digit national IDs MUST be blocked
+    for valid_cn_id in ("11010519491231002X", "11010519491231002x", "440524188001010014"):
+        with pytest.raises(ValueError, match="PII_COLUMN_FORBIDDEN"):
+            assert_no_pii_payload({"records": [{"zone_id": "Z1", "note": f"ref:{valid_cn_id}"}]})
+
+    # 4. Non-checksum 18-digit GIS/parcel numeric IDs & 20-digit numeric IDs MUST NOT false-positive
+    assert_no_pii_payload({
+        "records": [
+            {"zone_id": "110105194912310029", "period": "midday", "count": 420},  # invalid mod-11 check digit
+            {"zone_id": "510104202502300011", "period": "night", "count": 180},   # invalid calendar date Feb 30
+            {"zone_id": "12345678901234567890", "period": "midday", "count": 300},  # 20-digit GIS ID
+        ]
+    })

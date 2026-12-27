@@ -24,12 +24,14 @@ Hard invariants:
 from __future__ import annotations
 
 from contextlib import closing
+from datetime import date
 from decimal import Decimal
 import json
 import math
 from pathlib import Path
 import re
 from typing import Any
+import unicodedata
 from uuid import uuid4
 
 import duckdb
@@ -54,6 +56,7 @@ from desktop.backend.harness_sp1.store import (
     _digest,
     _encode,
     _init_tables,
+    parse_store_limit,
 )
 
 VITALITY_TIDAL_REV = "l6d-vitality-tidal.v1"
@@ -202,10 +205,32 @@ _RAW_MAC_RE = re.compile(r"^(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$")
 _RAW_EMAIL_RE = re.compile(
     r"(?:^|[\s<,;(])([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})(?:$|[\s>,;)])"
 )
+_RAW_CN_MOBILE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+_RAW_CN_ID18_RE = re.compile(
+    r"(?<![A-Za-z0-9])([1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx])(?![A-Za-z0-9])"
+)
+_CN_ID_WEIGHTS: tuple[int, ...] = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
+_CN_ID_CHECK_MAP: tuple[str, ...] = ("1", "0", "X", "9", "8", "7", "6", "5", "4", "3", "2")
+_MAX_CN_ID_CHECKS_PER_VAL = 64
+
+
+def _is_valid_cn_id18(candidate: str) -> bool:
+    """Validate GB 11643-1999 18-digit Chinese national ID via calendar date & mod-11 check digit."""
+    if len(candidate) != 18:
+        return False
+    body = candidate[:17]
+    if not (body.isascii() and body.isdigit()):
+        return False
+    try:
+        date(int(body[6:10]), int(body[10:12]), int(body[12:14]))
+    except ValueError:
+        return False
+    total = sum(int(ch) * w for ch, w in zip(body, _CN_ID_WEIGHTS, strict=True))
+    return candidate[17].upper() == _CN_ID_CHECK_MAP[total % 11]
 
 
 def _normalize_identifier_key(raw_key: Any) -> str:
-    text = str(raw_key).strip()
+    text = unicodedata.normalize("NFKC", str(raw_key)).strip()
     if not text:
         return ""
     text = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", text)
@@ -245,12 +270,21 @@ def _is_forbidden_pii_identifier(raw_key: Any) -> bool:
 
 
 def _is_raw_pii_value(raw_val: str) -> bool:
-    stripped = raw_val.strip()
+    stripped = unicodedata.normalize("NFKC", raw_val).strip()
     if not stripped:
         return False
     if _RAW_MAC_RE.fullmatch(stripped):
         return True
-    return bool(_RAW_EMAIL_RE.search(stripped))
+    if _RAW_EMAIL_RE.search(stripped):
+        return True
+    if _RAW_CN_MOBILE_RE.search(stripped):
+        return True
+    for idx, match in enumerate(_RAW_CN_ID18_RE.finditer(stripped)):
+        if idx >= _MAX_CN_ID_CHECKS_PER_VAL:
+            break
+        if _is_valid_cn_id18(match.group(1)):
+            return True
+    return False
 
 
 def _is_schema_key(norm_key: str) -> bool:
@@ -772,25 +806,7 @@ def _decode_json_dict(raw: Any) -> dict[str, Any]:
 
 
 def _parse_store_limit(limit: Any) -> int:
-    if isinstance(limit, bool):
-        raise StoreError("INVALID_LIMIT", status_code=400)
-    if isinstance(limit, int):
-        iv = limit
-    elif isinstance(limit, (float, Decimal)):
-        fv = float(limit)
-        if not math.isfinite(fv) or not fv.is_integer():
-            raise StoreError("INVALID_LIMIT", status_code=400)
-        iv = int(fv)
-    elif isinstance(limit, str):
-        s = limit.strip()
-        if not s or not (s.isascii() and s.isdigit()):
-            raise StoreError("INVALID_LIMIT", status_code=400)
-        iv = int(s)
-    else:
-        raise StoreError("INVALID_LIMIT", status_code=400)
-    if iv <= 0:
-        raise StoreError("INVALID_LIMIT", status_code=400)
-    return min(100, iv)
+    return parse_store_limit(limit, default=None)
 
 
 class VitalityTidalStore:

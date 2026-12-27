@@ -422,14 +422,39 @@ class AutonomousAgentRuntime:
         except TypeError:
             agent_reg = AgentToolRegistry(reg)
 
+        initial_lru = self._extract_active_lru_packs(agent_reg, [])
         current_packs = set(self._extract_loaded_packs(agent_reg, []))
         packs_to_add: list[str] = []
         if extra_loaded_packs:
-            packs_to_add.extend(extra_loaded_packs)
+            clean_extra = list(
+                dict.fromkeys(
+                    str(p).strip()
+                    for p in extra_loaded_packs
+                    if str(p).strip() and str(p).strip() != "pack_meta"
+                )
+            )
+            extra_set = set(clean_extra)
+            loaded_set = {str(p).strip() for p in (loaded_packs or []) if str(p).strip()}
+            if hasattr(agent_reg, "unload_pack"):
+                for dp in initial_lru:
+                    if dp not in extra_set and (not loaded_set or dp not in loaded_set):
+                        try:
+                            agent_reg.unload_pack(dp)
+                        except Exception:
+                            pass
+            remaining_lru = self._extract_active_lru_packs(agent_reg, [])
+            keep_prefix = 0
+            while (
+                keep_prefix < len(remaining_lru)
+                and keep_prefix < len(clean_extra)
+                and remaining_lru[keep_prefix] == clean_extra[keep_prefix]
+            ):
+                keep_prefix += 1
+            packs_to_add.extend(clean_extra[keep_prefix:])
         elif loaded_packs:
             default_mode_packs = set(DEFAULT_PACKS_BY_MODE.get(mode, DEFAULT_PACKS_BY_MODE["general"]))
             for pid in loaded_packs:
-                if pid not in current_packs and pid not in default_mode_packs:
+                if pid not in current_packs and pid not in default_mode_packs and pid != "pack_meta":
                     packs_to_add.append(pid)
         if hasattr(agent_reg, "load_pack"):
             for pid in packs_to_add:
@@ -450,6 +475,25 @@ class AutonomousAgentRuntime:
                 if packs:
                     return list(dict.fromkeys(packs))
         return list(dict.fromkeys(fallback))
+
+    @classmethod
+    def _extract_active_lru_packs(cls, agent_reg: Any, fallback: list[str]) -> list[str]:
+        """Extract ONLY currently active non-meta pack IDs in exact LRU -> MRU order."""
+        lru_fn = getattr(agent_reg, "active_lru_packs", None)
+        if callable(lru_fn):
+            val = lru_fn()
+            if isinstance(val, (list, tuple)):
+                return list(dict.fromkeys(str(p) for p in val if str(p).strip() and str(p) != "pack_meta"))
+        raw_lru = getattr(agent_reg, "_pack_lru", None)
+        active = cls._extract_loaded_packs(agent_reg, fallback)
+        if isinstance(raw_lru, (list, tuple)):
+            active_set = set(active)
+            ordered = [str(p) for p in raw_lru if str(p).strip() and str(p) != "pack_meta" and str(p) in active_set]
+            for p in active:
+                if p != "pack_meta" and p not in ordered:
+                    ordered.append(p)
+            return ordered
+        return [p for p in active if p != "pack_meta"]
 
     def _load_session_extra(self, session: dict[str, Any]) -> dict[str, Any]:
         sid = session["session_id"]
@@ -1670,6 +1714,9 @@ class AutonomousAgentRuntime:
                     cfg["pending_tail_tool_calls"] = parsed_calls[idx + 1 :]
                     self._sync_session_extra(sid, cfg, tool_ctx)
                     new_packs = self._extract_loaded_packs(agent_reg, session.get("loaded_packs") or [])
+                    active_lru = self._extract_active_lru_packs(agent_reg, new_packs)
+                    cfg["extra_loaded_packs"] = active_lru
+                    session["loaded_packs"] = new_packs
                     self._update_session_state(
                         sid,
                         status="waiting_approval",
@@ -1718,25 +1765,14 @@ class AutonomousAgentRuntime:
 
                 self._sync_session_extra(sid, cfg, tool_ctx)
 
-                # Sync loaded packs (e.g., if `load_tool_pack` ran)
+                # Sync ONLY currently active non-meta LRU-ordered packs from `agent_reg`
+                # (pruning evicted packs and preserving exact MRU tail order across turns)
                 new_packs = self._extract_loaded_packs(agent_reg, session.get("loaded_packs") or [])
-                explicit_packs: list[str] = []
-                if tool_name == "load_tool_pack" and exec_res["status"] == "ok":
-                    if isinstance(args_dict.get("pack_id"), str) and args_dict["pack_id"].strip():
-                        explicit_packs.append(args_dict["pack_id"].strip())
-                    if isinstance(args_dict.get("pack_ids"), list):
-                        explicit_packs.extend(str(p).strip() for p in args_dict["pack_ids"] if str(p).strip())
-                if new_packs != session.get("loaded_packs") or explicit_packs:
-                    default_mode_packs = set(DEFAULT_PACKS_BY_MODE.get(session["mode"], DEFAULT_PACKS_BY_MODE["general"]))
-                    extra_packs = list(dict.fromkeys([
-                        *list(cfg.get("extra_loaded_packs") or []),
-                        *[p for p in new_packs if p not in default_mode_packs],
-                        *explicit_packs,
-                    ]))
-                    merged_packs = list(dict.fromkeys([*new_packs, *explicit_packs]))
-                    cfg["extra_loaded_packs"] = extra_packs
-                    session["loaded_packs"] = merged_packs
-                    self._update_session_state(sid, loaded_packs=merged_packs, config=cfg)
+                active_lru = self._extract_active_lru_packs(agent_reg, new_packs)
+                if new_packs != session.get("loaded_packs") or active_lru != list(cfg.get("extra_loaded_packs") or []):
+                    cfg["extra_loaded_packs"] = active_lru
+                    session["loaded_packs"] = new_packs
+                    self._update_session_state(sid, loaded_packs=new_packs, config=cfg)
 
                 yield {
                     "event": "tool_result",
@@ -2039,6 +2075,9 @@ class AutonomousAgentRuntime:
                 tool_call_id=call_id,
             )
             new_packs = self._extract_loaded_packs(agent_reg, session.get("loaded_packs") or [])
+            active_lru = self._extract_active_lru_packs(agent_reg, new_packs)
+            cfg_init["extra_loaded_packs"] = active_lru
+            session["loaded_packs"] = new_packs
             self._sync_session_extra(sid, cfg_init, tool_ctx)
             self._update_session_state(sid, loaded_packs=new_packs, config=cfg_init)
 
@@ -2117,7 +2156,11 @@ class AutonomousAgentRuntime:
                 tool_call_id=tc_id,
             )
             self._sync_session_extra(sid, cfg, tool_ctx)
-            self._update_session_state(sid, config=cfg)
+            tail_packs = self._extract_loaded_packs(agent_reg, session.get("loaded_packs") or [])
+            tail_lru = self._extract_active_lru_packs(agent_reg, tail_packs)
+            cfg["extra_loaded_packs"] = tail_lru
+            session["loaded_packs"] = tail_packs
+            self._update_session_state(sid, loaded_packs=tail_packs, config=cfg)
 
         if resume:
             return self.run_turn(sid, trace_id=tid)

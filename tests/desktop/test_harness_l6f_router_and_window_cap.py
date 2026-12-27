@@ -1,6 +1,6 @@
 """Strict TDD integration, window-cap & double-sovereignty tests for L6-F Task 3:
 - `pack_l6_cognition_benchmark` (6 Agent Tools -> exact 15 packs / 88 tools extended, 7 / 37 base)
-- `AgentToolRegistry` active turn window cap (`MAX_ACTIVE_TURN_TOOLS = 36 < 48` `urban-draw` cap)
+- `AgentToolRegistry` active turn window cap (`MAX_ACTIVE_TURN_TOOLS = 36 < 48` provider relay 48-tool cap)
   with deterministic LRU pack eviction keeping `pack_meta` + newly loaded pack pinned
 - Double C7 Human-Sovereignty scan across ALL 88 tools (ZERO tools mutating
   `planning_conditions_ledger` OR `human_design_locks`)
@@ -320,11 +320,6 @@ def test_l6f_catalog_parity_reexports_renderer_styles_and_double_sovereignty():
         assert edge == expected_edge, f"Hue mismatch for {layer_name}: {edge} != {expected_edge}"
         assert label != "分析图层要素", f"Generic renderer legend for {layer_name}"
 
-    # Defensive fallback: `massing_volume` kind also resolves to pareto_frontier_building hue
-    mv_edge, _mv_face, _mv_lw, _mv_alpha, mv_lbl = _semantic_style({"kind": "massing_volume"}, default_sentinel)
-    assert mv_edge == "#0071E3"
-    assert mv_lbl != "分析图层要素"
-
     # DOUBLE HUMAN-SOVEREIGNTY SECURITY PROOF across ALL 88 tools:
     # ZERO tool may lock/edit/unlock `planning_conditions_ledger` OR confirm/modify/delete `human_design_locks`!
     forbidden_substrings = (
@@ -367,7 +362,7 @@ def test_l6f_catalog_parity_reexports_renderer_styles_and_double_sovereignty():
 
 def test_agent_tool_registry_36_tool_lru_window_cap_across_all_15_packs(tmp_path: Path):
     assert MAX_ACTIVE_TURN_TOOLS == 36
-    assert MAX_ACTIVE_TURN_TOOLS < 48  # Strictly below urban-draw relay 48-tool cap
+    assert MAX_ACTIVE_TURN_TOOLS < 48  # Strictly below provider relay 48-tool cap
 
     ext_reg = build_default_registry(include_extensions=True)
     assert len(ext_reg.list_packs()) == 15
@@ -781,6 +776,18 @@ def test_harness_cognition_router_full_lifecycle_dossier_and_immutability(tmp_pa
         proposed_locks = diff_data["proposed_locks"]
         assert len(proposed_locks) >= 3
 
+        # Omitting confirmed_by MUST be rejected (HTTP 422; no silent default to "human_ui")
+        r_omit_confirm = client.post(
+            "/api/v1/harness-cognition/design-locks/confirm",
+            headers=headers,
+            json={
+                "project_id": PID,
+                "locks": proposed_locks,
+                "source_diff_id": diff_data["diff_id"],
+            },
+        )
+        assert r_omit_confirm.status_code == 422
+
         # Agent attempt to confirm design locks MUST return 403 HUMAN_ONLY_LOCK_SOVEREIGNTY!
         r_agent_confirm = client.post(
             "/api/v1/harness-cognition/design-locks/confirm",
@@ -828,6 +835,13 @@ def test_harness_cognition_router_full_lifecycle_dossier_and_immutability(tmp_pa
         assert reb_audit["forbid_zone_intrusion_m2"] == 0.0
         assert reb_audit["corridor_intrusion_m2"] == 0.0
         assert reb_audit["locked_footprint_intrusion_m2"] == 0.0
+
+        # Omitting actor on DELETE MUST be rejected (HTTP 422; no silent default to "human_ui")
+        r_omit_del = client.delete(
+            f"/api/v1/harness-cognition/design-locks/{first_lock_id}?project_id={PID}",
+            headers=headers,
+        )
+        assert r_omit_del.status_code == 422
 
         # Agent attempt to DELETE a lock MUST return 403!
         r_agent_del = client.delete(
@@ -991,3 +1005,96 @@ def test_protected_files_zero_byte_diff():
         check=True,
     )
     assert res.stdout == "", f"Protected files modified:\n{res.stdout}"
+
+
+def test_centralized_parse_store_limit_uniform_dos_and_range_across_all_l6_stores(tmp_path: Path):
+    from decimal import Decimal
+    from desktop.backend.harness_cartography.control_unit_sheet import ControlUnitSheetStore
+    from desktop.backend.harness_cartography.street_sections import StreetSectionStore
+    from desktop.backend.harness_cartography.structure_diagrams import StructureDiagramStore
+    from desktop.backend.harness_cartography.tool_pack import list_cartography_artifacts_ro
+    from desktop.backend.harness_district.capacity_transfer import DistrictCapacityTransferStore
+    from desktop.backend.harness_district.network_subdivision import NetworkSubdivisionStore
+    from desktop.backend.harness_district.renewal_proforma import RenewalProFormaStore
+    from desktop.backend.harness_engineering.municipal_capacity import MunicipalCapacityStore
+    from desktop.backend.harness_engineering.spatial_fields import SpatialFieldSimulationStore
+    from desktop.backend.harness_engineering.underground_space import UndergroundSpaceStore
+    from desktop.backend.harness_engineering.vertical_grading import TerrainGradingStore
+    from desktop.backend.harness_health.facility_capacity import HealthCheckAssessmentStore
+    from desktop.backend.harness_health.morphology_evolution import MorphologyEpochStore
+    from desktop.backend.harness_health.transit_isochrone import TransitFeedStore
+    from desktop.backend.harness_health.vitality_tidal import VitalityTidalStore
+    from desktop.backend.harness_planning.rural_consolidation import RuralConsolidationStore
+    from desktop.backend.harness_sp1.store import StoreError, parse_store_limit
+
+    # Direct `parse_store_limit` unit checks
+    assert parse_store_limit(None) == 100
+    assert parse_store_limit(None, default=30) == 30
+    assert parse_store_limit(1) == 1
+    assert parse_store_limit(200) == 200
+    assert parse_store_limit("150") == 150
+    assert parse_store_limit(10.0) == 10
+    assert parse_store_limit(Decimal("25")) == 25
+
+    bad_limits = (
+        True,
+        False,
+        0,
+        -1,
+        201,
+        999,
+        1.5,
+        float("nan"),
+        float("inf"),
+        Decimal("NaN"),
+        Decimal("Infinity"),
+        "²",
+        "١٢",
+        "１０",
+        "9" * 5000,  # 4300-digit int() DoS blocked BEFORE int(s)
+        "abc",
+        "",
+    )
+    for bad in bad_limits:
+        with pytest.raises(StoreError) as exc:
+            parse_store_limit(bad)
+        assert exc.value.code == "INVALID_LIMIT"
+        assert exc.value.status_code == 400
+
+    with pytest.raises(StoreError) as exc_none:
+        parse_store_limit(None, default=None)
+    assert exc_none.value.code == "INVALID_LIMIT"
+    assert exc_none.value.status_code == 400
+
+    # Uniform strict 400 INVALID_LIMIT (1..200) + 5000-digit DoS check across ALL L6 stores
+    pid = "proj_limit_uniform"
+    store_callers = [
+        lambda lim: HumanDesignLockStore(tmp_path, pid).list_locks(limit=lim),
+        lambda lim: PlannerPreferenceStore(tmp_path, pid).list_preferences(limit=lim),
+        lambda lim: DisciplinaryReviewStore(tmp_path, pid).list_boards(limit=lim),
+        lambda lim: ParetoFrontierStore(tmp_path, pid).list_studies(limit=lim),
+        lambda lim: BenchmarkEvalStore(tmp_path, pid).list_runs(limit=lim),
+        lambda lim: ControlUnitSheetStore(tmp_path, pid).list_sheets(limit=lim),
+        lambda lim: StreetSectionStore(tmp_path, pid).list_designs(limit=lim),
+        lambda lim: StructureDiagramStore(tmp_path, pid).list_layouts(limit=lim),
+        lambda lim: list_cartography_artifacts_ro(tmp_path, pid, limit=lim),
+        lambda lim: TransitFeedStore(tmp_path, pid).list_feeds(limit=lim),
+        lambda lim: HealthCheckAssessmentStore(tmp_path, pid).list_assessments(limit=lim),
+        lambda lim: VitalityTidalStore(tmp_path, pid).list_profiles(limit=lim),
+        lambda lim: MorphologyEpochStore(tmp_path, pid).list_epochs(limit=lim),
+        lambda lim: TerrainGradingStore(tmp_path, pid).list_plans(limit=lim),
+        lambda lim: UndergroundSpaceStore(tmp_path, pid).list_studies(limit=lim),
+        lambda lim: SpatialFieldSimulationStore(tmp_path, pid).list_simulations(limit=lim),
+        lambda lim: MunicipalCapacityStore(tmp_path, pid).list_audits(limit=lim),
+        lambda lim: DistrictCapacityTransferStore(tmp_path, pid).list_transfers(limit=lim),
+        lambda lim: NetworkSubdivisionStore(tmp_path, pid).list_drafts(limit=lim),
+        lambda lim: RenewalProFormaStore(tmp_path, pid).list_models(limit=lim),
+        lambda lim: RuralConsolidationStore(tmp_path, pid).list_plans(limit=lim),
+    ]
+    for fn in store_callers:
+        assert fn(200) is not None
+        for bad in (0, 201, True, "²", "9" * 5000):
+            with pytest.raises(StoreError) as exc_s:
+                fn(bad)
+            assert exc_s.value.code == "INVALID_LIMIT"
+            assert exc_s.value.status_code == 400

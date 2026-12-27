@@ -885,3 +885,22 @@ def test_save_run_strict_validation_and_workspace_materials_zero_byte_unchanged(
     # Immutability still preserved
     assert _sha256_file(ws_file) == ws_sha
     assert _sha256_file(pm_file) == pm_sha
+
+
+def test_csv_safe_strips_leading_ascii_control_chars_before_formula_check() -> None:
+    from desktop.backend.harness_cognition.benchmark import _csv_safe
+
+    for payload in (
+        "\x00=CMD('calc')",
+        "\x01+1+1",
+        "\x0b@SUM(A1:A2)",
+        "\x0c-2+3",
+        "\x1f\t=HYPERLINK(\"http://evil\")",
+        "\x00\x02  =1+1",
+    ):
+        safe = _csv_safe(payload)
+        assert isinstance(safe, str) and safe.startswith("'"), f"Failed to neutralize {payload!r}: {safe!r}"
+
+    assert _csv_safe("plain_text") == "plain_text"
+    assert _csv_safe(42) == 42
+    assert _csv_safe(None) is None

@@ -24,6 +24,7 @@ HARD SECURITY INVARIANTS:
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Any
 
 from shapely import force_2d, make_valid
@@ -89,6 +90,9 @@ PACK_TERRAIN_UNDERGROUND_INFRA = ToolPack(
 # ---------------------------------------------------------------------------
 
 
+_DEM_DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
+
+
 def _resolve_project_dem_path(
     dem_path: Any,
     project_dir: Path | str | None,
@@ -105,12 +109,19 @@ def _resolve_project_dem_path(
         return None, root
     if "\x00" in raw:
         raise ValueError("INVALID_DEM_PATH: dem_path 包含非法空字符。")
+    # Reject UNC / Windows device paths / drive-relative paths BEFORE any FS syscall
+    if len(raw) >= 2 and raw[0] in ("\\", "/") and raw[1] in ("\\", "/"):
+        raise ValueError("DEM_PATH_UNC_FORBIDDEN: 禁止读取 UNC 网络共享或 Windows 设备路径 DEM。")
+    if _DEM_DRIVE_RELATIVE_RE.match(raw):
+        raise ValueError("DEM_PATH_DRIVE_RELATIVE_FORBIDDEN: 禁止使用驱动器相对路径 DEM。")
+    p = Path(raw)
+    if (bool(p.drive) or bool(p.root)) and not p.is_absolute():
+        raise ValueError("DEM_PATH_DRIVE_RELATIVE_FORBIDDEN: 禁止使用驱动器相对路径 DEM。")
+    if ".." in p.parts:
+        raise ValueError("DEM_PATH_TRAVERSAL: DEM 文件路径不允许包含上级跳转（..）。")
     if not project_dir:
         raise ValueError("DEM_PATH_TRAVERSAL: 未绑定项目根目录，禁止读取外部 DEM 文件。")
     root = Path(project_dir).resolve()
-    p = Path(raw)
-    if ".." in p.parts:
-        raise ValueError("DEM_PATH_TRAVERSAL: DEM 文件路径不允许包含上级跳转（..）。")
     if not p.is_absolute():
         return str(root / p), root
     return raw, root

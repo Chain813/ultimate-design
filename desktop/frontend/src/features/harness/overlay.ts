@@ -33,8 +33,8 @@ type Color = [number,number,number,number];
 const L6A_CRIMSON_LAYERS = new Set<string>([
   "slant_plane_breach",
   "shadow_isochrone",
-  "setback_deficit",
-  "offsite_sunlight_blocked",
+  "setback_deficit", // Legacy receipt alias
+  "offsite_sunlight_blocked", // Legacy receipt alias
   "setback_violation",
   "separation_violation",
   "abstand_violation",
@@ -42,9 +42,6 @@ const L6A_CRIMSON_LAYERS = new Set<string>([
 ]);
 const L6B_CRIMSON_LAYERS = new Set<string>([
   "hazard_zone_intrusion",
-  "flood_intrusion",
-  "geohazard_intrusion",
-  "steep_slope_intrusion",
   "protected_lock_collision",
 ]);
 const L6C_CRIMSON_LAYERS = new Set<string>([
@@ -115,7 +112,7 @@ export function color(feature: Feature, selected: string, fill=false):Color {
     return [2, 132, 199, fill ? 82 : 235];
   }
   if (p.layer === "basement_envelope" || p.kind === "basement_envelope") {
-    return [71, 85, 105, fill ? 68 : 225];
+    return [15, 118, 110, fill ? 74 : 235];
   }
   if (p.layer === "over_slab_green_zone" || p.kind === "over_slab_green_zone") {
     return [13, 148, 136, fill ? 74 : 230];
@@ -124,10 +121,15 @@ export function color(feature: Feature, selected: string, fill=false):Color {
     return [21, 128, 61, fill ? 70 : 230];
   }
   if (p.layer === "tod_concourse" || p.kind === "tod_concourse") {
-    return [0, 113, 227, fill ? 76 : 240];
+    return [124, 58, 237, fill ? 84 : 240];
   }
   if (p.layer === "inundation_hotspot" || p.kind === "inundation_hotspot") {
-    return [190, 18, 60, fill ? 102 : 245];
+    const sev = typeof p.severity === "string" ? p.severity.trim().toLowerCase() : "";
+    const st = typeof p.status === "string" ? p.status.trim().toLowerCase() : "";
+    if (sev === "high" || sev === "blocked" || st === "blocked") {
+      return [190, 18, 60, fill ? 102 : 245];
+    }
+    return [2, 132, 199, fill ? 84 : 235];
   }
   if (p.layer === "runoff_flow_path" || p.kind === "runoff_flow_path") {
     return [8, 145, 178, fill ? 70 : 235];
@@ -162,8 +164,8 @@ export function color(feature: Feature, selected: string, fill=false):Color {
   if (
     p.layer === "dead_end_connector" ||
     p.kind === "dead_end_connector" ||
-    p.layer === "network_connector" ||
-    p.kind === "network_connector"
+    p.layer === "network_connector" || // Legacy receipt alias
+    p.kind === "network_connector" // Legacy receipt alias
   ) {
     return [16, 185, 129, fill ? 80 : 240];
   }
@@ -182,8 +184,8 @@ export function color(feature: Feature, selected: string, fill=false):Color {
   if (
     p.layer === "sight_chamfer_triangle" ||
     p.kind === "sight_chamfer_triangle" ||
-    p.layer === "sight_chamfer" ||
-    p.kind === "sight_chamfer"
+    p.layer === "sight_chamfer" || // Legacy receipt alias
+    p.kind === "sight_chamfer" // Legacy receipt alias
   ) {
     return [147, 51, 234, fill ? 88 : 235];
   }
@@ -193,8 +195,8 @@ export function color(feature: Feature, selected: string, fill=false):Color {
   if (
     p.layer === "subdivided_parcel" ||
     p.kind === "subdivided_parcel" ||
-    p.layer === "parcel_split_child" ||
-    p.kind === "parcel_split_child"
+    p.layer === "parcel_split_child" || // Legacy receipt alias
+    p.kind === "parcel_split_child" // Legacy receipt alias
   ) {
     return [79, 70, 229, fill ? 68 : 230];
   }
@@ -204,8 +206,8 @@ export function color(feature: Feature, selected: string, fill=false):Color {
   if (
     p.layer === "merged_parcel" ||
     p.kind === "merged_parcel" ||
-    p.layer === "parcel_merged" ||
-    p.kind === "parcel_merged"
+    p.layer === "parcel_merged" || // Legacy receipt alias
+    p.kind === "parcel_merged" // Legacy receipt alias
   ) {
     return [5, 150, 105, fill ? 68 : 230];
   }
@@ -262,6 +264,49 @@ export function color(feature: Feature, selected: string, fill=false):Color {
   }
   if (p.layer === "epoch_newly_built" || p.kind === "epoch_newly_built") {
     return [37, 99, 235, fill ? 80 : 236];
+  }
+  // L6-E Cartography (Control Unit Sheet, Streetscape Elevation & Spatial Structure Diagrams) — renderer.py hue parity
+  if (p.layer === "control_redline" || p.kind === "control_redline") {
+    return [215, 0, 21, fill ? 0 : 245]; // #D70015
+  }
+  if (p.layer === "control_setback" || p.kind === "control_setback") {
+    return [190, 24, 93, fill ? 70 : 235]; // #BE185D
+  }
+  if (p.layer === "control_no_access" || p.kind === "control_no_access") {
+    return [220, 38, 38, fill ? 92 : 245]; // #DC2626
+  }
+  if (p.layer === "control_entry_arrow" || p.kind === "control_entry_arrow") {
+    return [29, 78, 216, fill ? 88 : 245]; // #1D4ED8
+  }
+  if (p.layer === "streetscape_corridor_axis" || p.kind === "streetscape_corridor_axis") {
+    return [15, 118, 110, fill ? 78 : 240]; // #0F766E
+  }
+  if (p.layer === "streetscape_facade_building" || p.kind === "streetscape_facade_building") {
+    if (p.breaches_height_limit) {
+      return [220, 38, 38, fill ? 92 : 245]; // #DC2626
+    }
+    if (typeof p.role === "string" && p.role.trim().toLowerCase() === "heritage_protected") {
+      return [180, 83, 9, fill ? 84 : 235]; // #B45309
+    }
+    return [29, 78, 216, fill ? 76 : 235]; // #1D4ED8
+  }
+  if (p.layer === "diagram_axis" || p.kind === "diagram_axis") {
+    return [234, 88, 12, fill ? 84 : 240]; // #EA580C
+  }
+  if (p.layer === "diagram_core" || p.kind === "diagram_core") {
+    return [220, 38, 38, fill ? 86 : 240]; // #DC2626
+  }
+  if (p.layer === "diagram_cluster" || p.kind === "diagram_cluster") {
+    return [124, 58, 237, fill ? 68 : 230]; // #7C3AED
+  }
+  if (p.layer === "diagram_corridor" || p.kind === "diagram_corridor") {
+    return [2, 132, 199, fill ? 74 : 235]; // #0284C7
+  }
+  if (p.layer === "diagram_gateway" || p.kind === "diagram_gateway") {
+    return [185, 28, 28, fill ? 92 : 245]; // #B91C1C
+  }
+  if (p.layer === "diagram_renewal_action" || p.kind === "diagram_renewal_action") {
+    return [15, 118, 110, fill ? 78 : 235]; // #0F766E
   }
   // L6-F Pareto Frontier, Spatial Morphology Critic & Human Design Lock layers
   if (p.layer === "human_design_lock" || p.kind === "human_design_lock") {

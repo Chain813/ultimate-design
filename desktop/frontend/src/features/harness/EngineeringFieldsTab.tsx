@@ -38,6 +38,7 @@ import {
 import {
   faiVentilationTierMeta,
   formatEarthworkVolumeM3,
+  formatHonestCount,
   formatL4Metric,
   formatL4Percent,
   formatUtilityLoad,
@@ -1490,7 +1491,13 @@ export function EngineeringFieldsTab({
                     <dt className={hint}>需调蓄容积 / 内涝点</dt>
                     <dd className="font-semibold">
                       {formatEarthworkVolumeM3(hydrologyResult.required_detention_storage_m3)} ·{" "}
-                      {hydrologyResult.inundation_hotspots?.length ?? 0} 处
+                      {formatHonestCount(
+                        Array.isArray(hydrologyResult.inundation_hotspots)
+                          ? hydrologyResult.inundation_hotspots.length
+                          : null,
+                        " 处",
+                        hydrologyResult.status,
+                      )}
                     </dd>
                   </div>
                   <div className={statTile}>
@@ -1610,7 +1617,12 @@ export function EngineeringFieldsTab({
                   <div className={statTile}>
                     <dt className={hint}>静风阻断格 / 通风廊道</dt>
                     <dd className="font-semibold">
-                      {formatL4Metric(windResult.stagnation_cell_count, " 格", 0)} / {windResult.corridors?.length ?? 0} 条
+                      {formatL4Metric(windResult.stagnation_cell_count, " 格", 0)} /{" "}
+                      {formatHonestCount(
+                        Array.isArray(windResult.corridors) ? windResult.corridors.length : null,
+                        " 条",
+                        windResult.status,
+                      )}
                     </dd>
                   </div>
                 </dl>
@@ -1918,7 +1930,12 @@ export function EngineeringFieldsTab({
               {municipalResult.nimby_siting && municipalResult.nimby_siting.status !== "not_evaluated" && (
                 <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-[7px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)] px-2 py-1.5 text-[10.5px]">
                   <span>
-                    邻避选址核查（{municipalResult.nimby_siting.checked_nimby_pairs ?? 0} 对
+                    邻避选址核查（
+                    {formatHonestCount(
+                      municipalResult.nimby_siting.checked_nimby_pairs,
+                      " 对",
+                      municipalResult.nimby_siting.status,
+                    )}
                     {municipalResult.nimby_siting.fire_station_coverage
                       ? ` · 消防最远 ${formatL4Metric(municipalResult.nimby_siting.fire_station_coverage.farthest_distance_m, "m", 0)}`
                       : ""}

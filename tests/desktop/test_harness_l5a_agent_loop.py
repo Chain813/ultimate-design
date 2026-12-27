@@ -685,3 +685,89 @@ def test_create_app_agent_routes_sse_stream_and_ollama_rejection(tmp_path, monke
         conn = engine._connections.pop(PID, None)
         if conn is not None:
             conn.close()
+
+
+def test_cross_turn_lru_eviction_reload_replay_preserves_reloaded_pack(tmp_path: Path):
+    """Multi-turn LRU eviction replay proof:
+    Turn 1 loads 7 packs starting with `pack_global_regulations` so `pack_global_regulations` is evicted;
+    Turn 2 reloads `pack_global_regulations`;
+    Turn 3 replays `cfg['extra_loaded_packs']` and MUST keep `pack_global_regulations` visible!"""
+    from desktop.backend.harness_core.tool_packs import build_default_registry
+
+    engine, folder = _seed_agent_project(tmp_path)
+    try:
+        ext_reg = build_default_registry(include_extensions=True)
+        svc = AutonomousAgentRuntime(folder, PID, engine=engine, registry=ext_reg)
+        sess = svc.create_session(
+            title="LRU Cross-Turn Replay Test",
+            mode="general",
+            permission_preset="balanced",
+            provider_mode="gemini_direct",
+            allow_remote_summary=True,
+            public_data_confirmed=True,
+        )
+        sid = sess["session_id"]
+
+        # Turn 1: load all 6 L6 packs in sequence (2 meta + 35 L6 = 37 > 36 -> evicts pack_global_regulations!)
+        turn1_packs = [
+            "pack_global_regulations",
+            "pack_district_economics_rural",
+            "pack_terrain_underground_infra",
+            "pack_urban_health_check",
+            "pack_planning_cartography",
+            "pack_l6_cognition_benchmark",
+        ]
+        turn1_replies = [
+            _tc_reply("t1_load", "load_tool_pack", {"pack_ids": turn1_packs}),
+            _final_reply("Turn 1 loaded all 6 L6 packs."),
+        ]
+        t1_idx = {"i": 0}
+        with patch(
+            "desktop.backend.harness_core.agent_loop.call_tool_chat_turn",
+            side_effect=lambda **_kw: turn1_replies[t1_idx.__setitem__("i", t1_idx["i"] + 1) or (t1_idx["i"] - 1)],
+        ):
+            svc.run_turn(sid, message="Load 6 L6 packs")
+
+        sess_after_t1 = svc.get_session(sid)
+        assert "pack_global_regulations" not in sess_after_t1["loaded_packs"]
+        assert "pack_global_regulations" not in (sess_after_t1["config"].get("extra_loaded_packs") or [])
+
+        # Turn 2: reload `pack_global_regulations` -> moves to MRU tail, evicting `pack_district_economics_rural`
+        turn2_replies = [
+            _tc_reply("t2_reload", "load_tool_pack", {"pack_id": "pack_global_regulations"}),
+            _final_reply("Turn 2 reloaded pack_global_regulations."),
+        ]
+        t2_idx = {"i": 0}
+        with patch(
+            "desktop.backend.harness_core.agent_loop.call_tool_chat_turn",
+            side_effect=lambda **_kw: turn2_replies[t2_idx.__setitem__("i", t2_idx["i"] + 1) or (t2_idx["i"] - 1)],
+        ):
+            svc.run_turn(sid, message="Reload global regulations")
+
+        sess_after_t2 = svc.get_session(sid)
+        assert "pack_global_regulations" in sess_after_t2["loaded_packs"]
+        extra_t2 = sess_after_t2["config"].get("extra_loaded_packs") or []
+        assert extra_t2[-1] == "pack_global_regulations"
+        assert "pack_district_economics_rural" not in extra_t2
+
+        # Turn 3: fresh `_build_agent_registry` replay MUST keep `pack_global_regulations` visible to LLM!
+        turn3_seen_tools: list[str] = []
+
+        def _turn3_llm(**kw):
+            turn3_seen_tools.extend(
+                str((t.get("function") or {}).get("name") or "")
+                for t in (kw.get("tools") or [])
+            )
+            return _final_reply("Turn 3 verified visible tools.")
+
+        with patch("desktop.backend.harness_core.agent_loop.call_tool_chat_turn", side_effect=_turn3_llm):
+            svc.run_turn(sid, message="Verify global regulations remains visible")
+
+        assert len(turn3_seen_tools) <= 36
+        assert "evaluate_global_zoning_envelope" in turn3_seen_tools
+        assert "list_global_regulation_packs" in turn3_seen_tools
+        assert "solve_district_capacity_transfer" not in turn3_seen_tools
+    finally:
+        conn = engine._connections.pop(PID, None)
+        if conn is not None:
+            conn.close()

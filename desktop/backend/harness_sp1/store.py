@@ -7,8 +7,10 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime, timezone
+from decimal import Decimal
 from hashlib import sha256
 import json
+import math
 from pathlib import Path
 import re
 from threading import RLock
@@ -75,6 +77,59 @@ def _check_ref(value: Any, code: str = "INVALID_REFERENCE") -> str:
     if not isinstance(value, str) or not _REF_RE.fullmatch(value):
         raise StoreError(code)
     return value
+
+
+def parse_store_limit(
+    limit: Any,
+    *,
+    default: int | None = 100,
+    min_limit: int = 1,
+    max_limit: int = 200,
+) -> int:
+    """Strictly validate list/query `limit` in `[min_limit, max_limit]`.
+
+    Rejects `bool`, non-int/non-finite floats & Decimals, strings with `len(s) > 18` BEFORE
+    `int(s)` (blocking 4300-digit `int()` DoS), non-ASCII digits (`'²'`, `'١٢'`, `'１０'`),
+    and out-of-range values with `StoreError("INVALID_LIMIT", status_code=400)`.
+    """
+    if limit is None:
+        if default is None:
+            raise StoreError("INVALID_LIMIT", status_code=400)
+        iv = int(default)
+    elif isinstance(limit, bool):
+        raise StoreError("INVALID_LIMIT", status_code=400)
+    elif isinstance(limit, int):
+        iv = limit
+    elif isinstance(limit, (float, Decimal)):
+        try:
+            fv = float(limit)
+        except OverflowError as exc:
+            raise StoreError("INVALID_LIMIT", status_code=400) from exc
+        if not math.isfinite(fv) or not fv.is_integer():
+            raise StoreError("INVALID_LIMIT", status_code=400)
+        iv = int(fv)
+    elif isinstance(limit, str):
+        s = limit.strip()
+        if not s or len(s) > 18 or not (s.isascii() and s.isdigit()):
+            raise StoreError("INVALID_LIMIT", status_code=400)
+        iv = int(s)
+    else:
+        raise StoreError("INVALID_LIMIT", status_code=400)
+    if iv < min_limit or iv > max_limit:
+        raise StoreError("INVALID_LIMIT", status_code=400)
+    return iv
+
+
+def _table_exists_ro(db: duckdb.DuckDBPyConnection, table_name: str) -> bool:
+    row = db.execute(
+        """
+        SELECT 1 FROM information_schema.tables
+        WHERE table_catalog = current_database() AND table_schema = 'main' AND table_name = ?
+        LIMIT 1
+        """,
+        [table_name],
+    ).fetchone()
+    return row is not None
 
 
 def _validate_anchor_geometry(kind: str, raw_geom: Any) -> dict[str, Any]:

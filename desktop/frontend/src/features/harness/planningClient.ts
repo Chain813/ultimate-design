@@ -689,6 +689,10 @@ export function extractPlanningConditionsDraft(
   return apiPost<PlanningConditionsExtractResponse>(`${planningBase}/conditions/extract`, payload, { signal });
 }
 
+/**
+ * Human UI Action ONLY (C7): backend `ConditionsLockBody` enforces `extra="forbid"`
+ * and `post_lock_planning_conditions` binds `locked_by="human_ui"` server-side.
+ */
 export function lockPlanningConditions(
   payload: {
     project_id: string;
@@ -701,6 +705,10 @@ export function lockPlanningConditions(
   return apiPost<PlanningConditionsMutationResponse>(`${planningBase}/conditions/lock`, payload, { signal });
 }
 
+/**
+ * Human UI Action ONLY (C7): backend `ConditionsUnlockBody` enforces `extra="forbid"`
+ * and `post_unlock_planning_conditions` binds `locked_by="human_ui"` server-side.
+ */
 export function unlockPlanningConditions(
   payload: { project_id: string; note?: string },
   signal?: AbortSignal,

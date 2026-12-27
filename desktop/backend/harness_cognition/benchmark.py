@@ -28,6 +28,7 @@ import io
 import json
 import math
 from pathlib import Path
+import re
 import tempfile
 import time
 from typing import Any
@@ -82,6 +83,7 @@ from desktop.backend.harness_sp1.store import (
     _digest,
     _encode,
     _init_tables,
+    parse_store_limit,
 )
 
 BENCHMARK_REV = "l6f-golden-benchmark.v1"
@@ -2127,12 +2129,20 @@ def _mean_or_none(vals: list[float], ndigits: int = 4) -> float | None:
     return round(sum(vals) / len(vals), ndigits)
 
 
+_CSV_LEADING_CTRL_RE = re.compile(r"^[\x00-\x08\x0b\x0c\x0e-\x1f]+")
+
+
 def _csv_safe(val: Any) -> Any:
     """Neutralize CSV formula injection (Excel/LibreOffice DDE) on string cells while leaving
     numeric/bool/None values untouched."""
     if not isinstance(val, str):
         return val
-    if val.startswith(("\t", "\r")) or val.lstrip().startswith(("=", "+", "-", "@")):
+    stripped_ctrl = _CSV_LEADING_CTRL_RE.sub("", val)
+    if (
+        val.startswith(("\t", "\r"))
+        or stripped_ctrl.startswith(("\t", "\r"))
+        or stripped_ctrl.lstrip().startswith(("=", "+", "-", "@"))
+    ):
         return "'" + val
     return val
 
@@ -2659,27 +2669,8 @@ def _safe_json_dict(raw: Any) -> dict[str, Any]:
 
 
 def _parse_store_limit(limit: Any) -> int:
-    """Strictly validate list_runs limit in [1, 200]: reject bool, non-int float, NaN/Inf,
-    oversized strings (> 18 digits, preventing 4300-digit DoS), non-ASCII digits ('²', '١٢'), <=0, >200."""
-    if isinstance(limit, bool):
-        raise StoreError("INVALID_LIMIT", status_code=400)
-    if isinstance(limit, int):
-        iv = limit
-    elif isinstance(limit, (float, Decimal)):
-        fv = float(limit)
-        if not math.isfinite(fv) or not fv.is_integer():
-            raise StoreError("INVALID_LIMIT", status_code=400)
-        iv = int(fv)
-    elif isinstance(limit, str):
-        s = limit.strip()
-        if not s or len(s) > 18 or not (s.isascii() and s.isdigit()):
-            raise StoreError("INVALID_LIMIT", status_code=400)
-        iv = int(s)
-    else:
-        raise StoreError("INVALID_LIMIT", status_code=400)
-    if iv <= 0 or iv > 200:
-        raise StoreError("INVALID_LIMIT", status_code=400)
-    return iv
+    """Strictly validate list_runs limit in [1, 200] via centralized `parse_store_limit`."""
+    return parse_store_limit(limit, default=None)
 
 
 def _opt_finite_float(val: Any) -> float | None:

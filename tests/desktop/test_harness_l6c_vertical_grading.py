@@ -1279,3 +1279,53 @@ def test_north_south_sloped_geotiff_multilinestring_and_short_road(tmp_path):
     assert rmap["rd_short_5m"]["sampled_segment_count"] == 1
     assert rmap["rd_short_5m"]["max_grade_pct"] == pytest.approx(12.0, abs=0.5)
     assert rmap["rd_short_5m"]["status"] == "blocked"
+
+
+def test_dem_path_blocks_unc_device_drive_relative_before_fs_syscalls_and_hardlinks(tmp_path: Path, monkeypatch) -> None:
+    import os
+    from desktop.backend.harness_engineering.tool_pack import _resolve_project_dem_path
+
+    proj_dir = tmp_path / "proj_dem_guard"
+    proj_dir.mkdir()
+    outside_tif = tmp_path / "outside_secret.tif"
+    outside_tif.write_bytes(b"fake-dem-bytes")
+
+    # 1. Hardlink inside project pointing to outside file MUST be rejected via st_nlink != 1
+    hardlink_tif = proj_dir / "linked_dem.tif"
+    os.link(outside_tif, hardlink_tif)
+    assert hardlink_tif.stat().st_nlink >= 2
+    with pytest.raises(ValueError, match="DEM_PATH_HARDLINK_FORBIDDEN"):
+        _validate_dem_path(hardlink_tif, allowed_root=proj_dir)
+
+    # Regular file with st_nlink == 1 inside proj_dir succeeds
+    normal_tif = proj_dir / "ok_dem.tif"
+    normal_tif.write_bytes(b"normal-dem-bytes")
+    assert _validate_dem_path(normal_tif, allowed_root=proj_dir) == normal_tif.resolve()
+
+    # 2. UNC, Windows device paths, and drive-relative paths MUST be rejected BEFORE ANY FS syscall
+    def _forbidden_syscall(*_args, **_kwargs):
+        raise AssertionError("Filesystem syscall executed on forbidden UNC/device/drive-relative DEM path!")
+
+    monkeypatch.setattr(Path, "is_symlink", _forbidden_syscall)
+    monkeypatch.setattr(Path, "is_junction", _forbidden_syscall)
+    monkeypatch.setattr(Path, "resolve", _forbidden_syscall)
+    monkeypatch.setattr(Path, "stat", _forbidden_syscall)
+    monkeypatch.setattr(Path, "exists", _forbidden_syscall)
+
+    for unc_or_dev in (
+        r"\\attacker.invalid\share\dem.tif",
+        "//attacker.invalid/share/dem.tif",
+        r"\/attacker.invalid\share\dem.tif",
+        r"\\?\C:\Windows\System32\drivers\etc\hosts",
+        r"\\.\pipe\named_pipe",
+    ):
+        with pytest.raises(ValueError, match="DEM_PATH_UNC_FORBIDDEN"):
+            _validate_dem_path(unc_or_dev, allowed_root=proj_dir)
+        with pytest.raises(ValueError, match="DEM_PATH_UNC_FORBIDDEN"):
+            _resolve_project_dem_path(unc_or_dev, proj_dir)
+
+    for drive_rel in ("C:relative.tif", "d:sub\\dem.tif"):
+        with pytest.raises(ValueError, match="DEM_PATH_DRIVE_RELATIVE_FORBIDDEN"):
+            _validate_dem_path(drive_rel, allowed_root=proj_dir)
+        with pytest.raises(ValueError, match="DEM_PATH_DRIVE_RELATIVE_FORBIDDEN"):
+            _resolve_project_dem_path(drive_rel, proj_dir)

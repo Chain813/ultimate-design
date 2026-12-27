@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Award,
   CheckCircle2,
@@ -152,22 +152,46 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
   const [benchmarkHistory, setBenchmarkHistory] = useState<BenchmarkRunResponse[]>([]);
   const [availableCases, setAvailableCases] = useState<BenchmarkCaseMeta[]>([]);
 
-  // Reset all project-scoped L6-F state whenever active project changes
+  const activeProjectRef = useRef(project.project);
+  activeProjectRef.current = project.project;
+  const prevProjectRef = useRef(project.project);
+  const actionCtrlRef = useRef<AbortController | null>(null);
+
   useEffect(() => {
+    return () => {
+      actionCtrlRef.current?.abort();
+      actionCtrlRef.current = null;
+    };
+  }, []);
+
+  // Reset all project-scoped L6-F state (including override JSON inputs) whenever active project changes
+  useEffect(() => {
+    activeProjectRef.current = project.project;
+    if (prevProjectRef.current === project.project) return;
+    prevProjectRef.current = project.project;
+    actionCtrlRef.current?.abort();
+    actionCtrlRef.current = null;
     setBusy("");
     setError("");
     setNotice("");
     setPickedRef("");
     setParcelRef("");
+    setMaxEvalsStr("24");
+    setSeedStr("42");
     setPareto(null);
     setSelectedCandidateId("");
     setCritic(null);
     setActiveLockCount(null);
     setJointReview(null);
+    setConditionsOverrideJson("");
+    setUndergroundOverrideJson("");
+    setProformaOverrideJson("");
+    setSelectedSuites(["A", "B", "C"]);
     setBenchmark(null);
     setBenchmarkHistory([]);
     setAvailableCases([]);
-  }, [project.project]);
+    onOverlay?.(null);
+  }, [project.project, onOverlay]);
 
   const pushOverlay = useCallback(
     (fc: HarnessOverlay["data"] | null) => {
@@ -187,11 +211,12 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
 
   const refreshOverview = useCallback(
     async (signal?: AbortSignal) => {
+      const reqProjectId = project.project;
       const [ovOutcome, runsOutcome] = await Promise.allSettled([
-        getCognitionOverview(project.project, signal),
-        listBenchmarkRuns(project.project, 15, signal),
+        getCognitionOverview(reqProjectId, signal),
+        listBenchmarkRuns(reqProjectId, 15, signal),
       ]);
-      if (signal?.aborted) return;
+      if (signal?.aborted || activeProjectRef.current !== reqProjectId) return;
 
       const errors: string[] = [];
       let normalizedHistory: BenchmarkRunResponse[] = [];
@@ -272,6 +297,10 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
   }, [pareto]);
 
   const handleRunPareto = async () => {
+    const reqProjectId = activeProjectRef.current;
+    actionCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    actionCtrlRef.current = ctrl;
     setBusy("正在运行 5 目标约束帕累托前沿搜索");
     setError("");
     setNotice("");
@@ -282,13 +311,17 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
         : 24;
       const parsedSeed = Number(seedStr);
       const seed = Number.isFinite(parsedSeed) ? Math.round(parsedSeed) : 42;
-      const res = await runParetoFrontier({
-        project_id: project.project,
-        parcel_ref: parcelRef.trim() || undefined,
-        max_evals: maxEvals,
-        seed,
-        persist: true,
-      });
+      const res = await runParetoFrontier(
+        {
+          project_id: reqProjectId,
+          parcel_ref: parcelRef.trim() || undefined,
+          max_evals: maxEvals,
+          seed,
+          persist: true,
+        },
+        ctrl.signal,
+      );
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setPareto(res);
       if (typeof res.active_human_lock_count === "number" && Number.isFinite(res.active_human_lock_count)) {
         setActiveLockCount(res.active_human_lock_count);
@@ -307,9 +340,13 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
         `帕累托前沿计算完成：可行 ${formatCognitionCount(res.feasible_count)}/${formatCognitionCount(res.evaluated_count)}，提取 ${candCountText} 个典型原型方案。`,
       );
     } catch (e) {
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setError(e instanceof Error ? e.message : "运行 5 目标帕累托前沿失败");
     } finally {
-      setBusy("");
+      if (actionCtrlRef.current === ctrl) {
+        actionCtrlRef.current = null;
+        setBusy("");
+      }
     }
   };
 
@@ -325,23 +362,35 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
   };
 
   const handleRunCritic = async () => {
+    const reqProjectId = activeProjectRef.current;
+    actionCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    actionCtrlRef.current = ctrl;
     setBusy("正在运行独立空间形态审图 Critic");
     setError("");
     setNotice("");
     try {
-      const res = await runMorphologyCritic({
-        project_id: project.project,
-        parcel_ref: parcelRef.trim() || undefined,
-      });
+      const res = await runMorphologyCritic(
+        {
+          project_id: reqProjectId,
+          parcel_ref: parcelRef.trim() || undefined,
+        },
+        ctrl.signal,
+      );
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setCritic(res);
       if (res.overlay_geojson && res.overlay_geojson.features?.length) {
         pushOverlay(res.overlay_geojson);
       }
       setNotice(`空间形态审图完成：综合得分 ${formatMorphologyScore(res.morphology_score_0_100)}。`);
     } catch (e) {
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setError(e instanceof Error ? e.message : "运行空间形态审图 Critic 失败");
     } finally {
-      setBusy("");
+      if (actionCtrlRef.current === ctrl) {
+        actionCtrlRef.current = null;
+        setBusy("");
+      }
     }
   };
 
@@ -361,18 +410,26 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
       setError(`财务测算参数覆盖 ${pfParsed.error}`);
       return;
     }
+    const reqProjectId = activeProjectRef.current;
+    actionCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    actionCtrlRef.current = ctrl;
     setBusy("正在执行规划院 4 专业并行联合会审");
     setError("");
     setNotice("");
     try {
-      const res = await runJointReview({
-        project_id: project.project,
-        parcel_ref: parcelRef.trim() || undefined,
-        planning_conditions: condParsed.value,
-        underground_params: ugParsed.value,
-        proforma_params: pfParsed.value,
-        persist: true,
-      });
+      const res = await runJointReview(
+        {
+          project_id: reqProjectId,
+          parcel_ref: parcelRef.trim() || undefined,
+          planning_conditions: condParsed.value,
+          underground_params: ugParsed.value,
+          proforma_params: pfParsed.value,
+          persist: true,
+        },
+        ctrl.signal,
+      );
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setJointReview(res);
       if (res.overlay_geojson && res.overlay_geojson.features?.length) {
         pushOverlay(res.overlay_geojson);
@@ -385,9 +442,13 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
         `4 专业并行会审完成：总评「${badge.label}」，识别 ${conflictCountText} 项跨专业冲突。`,
       );
     } catch (e) {
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setError(e instanceof Error ? e.message : "运行 4 专业并行会审失败");
     } finally {
-      setBusy("");
+      if (actionCtrlRef.current === ctrl) {
+        actionCtrlRef.current = null;
+        setBusy("");
+      }
     }
   };
 
@@ -401,26 +462,35 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
   };
 
   const handleRunBenchmark = async () => {
+    const reqProjectId = activeProjectRef.current;
+    actionCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    actionCtrlRef.current = ctrl;
     setBusy("正在执行 18 题确定性黄金规划评测 (¥0)");
     setError("");
     setNotice("");
     try {
       const suitesToRun = selectedSuites.length > 0 ? selectedSuites : ["A", "B", "C"];
-      const rawRes = await runGoldenBenchmark({
-        project_id: project.project,
-        suites: suitesToRun,
-        mode: "deterministic",
-        max_budget_cny: 0.0,
-        seed: 42,
-        persist: true,
-      });
+      const rawRes = await runGoldenBenchmark(
+        {
+          project_id: reqProjectId,
+          suites: suitesToRun,
+          mode: "deterministic",
+          max_budget_cny: 0.0,
+          seed: 42,
+          persist: true,
+        },
+        ctrl.signal,
+      );
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       const res = normalizeBenchmarkRun(rawRes) ?? rawRes;
       setBenchmark(res);
       setNotice(
         `黄金评测完成：通过 ${formatCognitionCount(res.passed_cases)}/${formatCognitionCount(res.total_cases)} 题（${formatBenchmarkKpiPct(res.overall_pass_rate_pct)}），成本 ${formatCnyBenchmarkCost(res.total_cost_cny)}。`,
       );
       try {
-        const runsRes = await listBenchmarkRuns(project.project, 15);
+        const runsRes = await listBenchmarkRuns(reqProjectId, 15, ctrl.signal);
+        if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
         if (Array.isArray(runsRes.items)) {
           setBenchmarkHistory(
             runsRes.items
@@ -429,18 +499,21 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
           );
         }
       } catch (histErr) {
-        if (!isAbortOr404(histErr)) {
-          setError(
-            histErr instanceof Error
-              ? `评测已完成，但刷新历史列表失败：${histErr.message}`
-              : "评测已完成，但刷新历史列表失败",
-          );
-        }
+        if (activeProjectRef.current !== reqProjectId || isAbortOr404(histErr, ctrl.signal)) return;
+        setError(
+          histErr instanceof Error
+            ? `评测已完成，但刷新历史列表失败：${histErr.message}`
+            : "评测已完成，但刷新历史列表失败",
+        );
       }
     } catch (e) {
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setError(e instanceof Error ? e.message : "运行黄金评测失败");
     } finally {
-      setBusy("");
+      if (actionCtrlRef.current === ctrl) {
+        actionCtrlRef.current = null;
+        setBusy("");
+      }
     }
   };
 
@@ -826,7 +899,7 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
                 rows={2}
                 aria-label="地下空间参数覆盖 JSON"
                 className={input + " font-mono text-[10.5px]"}
-                placeholder='{"basement_coverage_pct": 65}'
+                placeholder='{"soil_cover_depth_m": 0.5, "min_green_ratio_pct": 35}'
                 value={undergroundOverrideJson}
                 onChange={(e) => setUndergroundOverrideJson(e.currentTarget.value)}
               />
@@ -837,7 +910,7 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
                 rows={2}
                 aria-label="更新测算参数覆盖 JSON"
                 className={input + " font-mono text-[10.5px]"}
-                placeholder='{"target_irr_pct": 12}'
+                placeholder='{"min_target_irr_pct": 12, "discount_rate_pct": 8}'
                 value={proformaOverrideJson}
                 onChange={(e) => setProformaOverrideJson(e.currentTarget.value)}
               />

@@ -1470,3 +1470,77 @@ def test_vectorized_shadow_sweep_and_batch_geojson_exact_equivalence():
     for bg, sg in zip(batch_id, scalar_id):
         assert bg is not None and sg is not None
         assert np.allclose(bg["coordinates"][0], sg["coordinates"][0], atol=1e-11)
+
+
+def test_polar_low_solar_altitude_68n_dongzhi_returns_insufficient_data():
+    """Sites at |lat| > 60 deg on winter solstice (noon alt <= 5 deg, effective_steps == 0)
+    MUST return status='insufficient_data', reason_code='POLAR_LOW_SOLAR_ALTITUDE' (NEVER 0h blocked)."""
+    from desktop.backend.harness_modeling.mesh_3d import raytrace_scene_3d
+    from desktop.backend.harness_modeling.scene_ir import build_scene_ir_from_geometries
+
+    polar_lon, polar_lat = 18.9553, 68.0  # Arctic Circle ~68 deg N
+    parcel = _rect_wgs84(polar_lon, polar_lat, -50, -50, 50, 50)
+    bldg = {
+        "building_id": "arctic_res_1",
+        "name": "Polar Residence",
+        "geometry": _rect_wgs84(polar_lon, polar_lat, -12, -8, 12, 8),
+        "height_m": 15.0,
+        "floors": 5,
+        "role": "proposed",
+        "sensitivity": "residential",
+    }
+
+    # Track-1 (2.5D) on dongzhi at 68°N
+    res_25d = solve_sunlight_and_fire(
+        buildings=[bldg],
+        parcel_boundary=parcel,
+        standard_day="dongzhi",
+        step_minutes=15,
+    )
+    assert res_25d["effective_steps"] == 0
+    assert res_25d["noon_solar_altitude_deg"] <= 5.0
+    assert res_25d["status"] == "insufficient_data"
+    assert res_25d["reason_code"] == "POLAR_LOW_SOLAR_ALTITUDE"
+    assert res_25d["sunlight"]["status"] == "insufficient_data"
+    assert res_25d["sunlight"]["blocked_count"] == 0
+    assert res_25d["sunlight"]["min_sunshine_hours"] is None
+    assert res_25d["sunlight"]["buildings"][0]["sunshine_hours"] is None
+    assert res_25d["sunlight"]["buildings"][0]["status"] == "insufficient_data"
+    assert res_25d["sunlight"]["buildings"][0]["reason_code"] == "POLAR_LOW_SOLAR_ALTITUDE"
+
+    # Track-2 (3D Trimesh raytrace) on dongzhi at 68°N
+    scene = build_scene_ir_from_geometries(
+        project_id="proj_arctic_68n",
+        site_boundary_wgs84=parcel,
+        buildings=[{
+            "building_id": "arctic_res_1",
+            "geometry": bldg["geometry"],
+            "height_m": 15.0,
+            "floors": 5,
+            "role": "proposed",
+            "is_residential": True,
+        }],
+    )
+    res_3d = raytrace_scene_3d(scene, standard_day="dongzhi", step_minutes=15)
+    assert res_3d["noon_solar_altitude_deg"] <= 5.0
+    assert res_3d["status"] == "insufficient_data"
+    assert res_3d["reason_code"] == "POLAR_LOW_SOLAR_ALTITUDE"
+    assert res_3d["sunlight_3d"]["status"] == "insufficient_data"
+    assert res_3d["sunlight_3d"]["blocked_count"] == 0
+    assert res_3d["sunlight_3d"]["min_sunshine_hours"] is None
+    assert res_3d["sunlight_3d"]["buildings"][0]["sunshine_hours"] is None
+
+    # Same 68°N site on equinox (noon alt = 22 deg > 5 deg) evaluates normally -> status="ok"
+    res_eq_25d = solve_sunlight_and_fire(
+        buildings=[bldg],
+        parcel_boundary=parcel,
+        standard_day="equinox",
+        step_minutes=30,
+    )
+    assert res_eq_25d["effective_steps"] > 0
+    assert res_eq_25d["status"] == "ok"
+    assert res_eq_25d["sunlight"]["min_sunshine_hours"] >= 2.0
+
+    res_eq_3d = raytrace_scene_3d(scene, standard_day="equinox", step_minutes=30)
+    assert res_eq_3d["status"] == "ok"
+    assert res_eq_3d["sunlight_3d"]["min_sunshine_hours"] >= 2.0

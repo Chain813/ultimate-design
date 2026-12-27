@@ -14,9 +14,12 @@ import {
   extractThreeLinesOverlay,
   formatCnyCost,
   formatDuplicateHouseholds,
+  formatFetchErrorMessage,
+  formatHonestCount,
   formatL4Metric,
   formatL4Percent,
   formatTokenCount,
+  isIgnorableFetchError,
   normalizePlanningOverlay,
   normalizePlanningSubTab,
   parseOptionalGeoJson,
@@ -375,4 +378,54 @@ test("rural 6-key facility parity, duplicate_households object formatting, and b
   }
   // Village construction boundary -> green
   assert.deepEqual(color(mk("village_construction_boundary"), "", false), [36, 138, 61, 225]);
+});
+
+test("formatHonestCount enforces C3 missing-data honesty while preserving real numeric 0", () => {
+  // insufficient_data status ALWAYS renders 数据不足 even if a numeric 0 or positive count is present
+  assert.equal(formatHonestCount(0, " 处", "insufficient_data"), "数据不足");
+  assert.equal(formatHonestCount(3, " 栋", "insufficient_data"), "数据不足");
+  assert.equal(formatHonestCount(0, " 条", "INSUFFICIENT_DATA"), "数据不足");
+  assert.equal(formatHonestCount(0, " 对", "insufficient_data", "—"), "—");
+
+  // null / undefined / NaN / Infinity render missingLabel regardless of status
+  assert.equal(formatHonestCount(null, " 处", "ok"), "数据不足");
+  assert.equal(formatHonestCount(undefined, " 条", "ok"), "数据不足");
+  assert.equal(formatHonestCount(Number.NaN, " 对", "ok"), "数据不足");
+  assert.equal(formatHonestCount(Number.POSITIVE_INFINITY, " 栋", "ok"), "数据不足");
+  assert.equal(formatHonestCount(null, "", undefined, "—"), "—");
+
+  // Genuine numeric 0 and positive counts are preserved when status !== insufficient_data
+  assert.equal(formatHonestCount(0, " 处", "ok"), "0 处");
+  assert.equal(formatHonestCount(-0, " 条", "ok"), "0 条");
+  assert.equal(formatHonestCount(0, " 对", "blocked"), "0 对");
+  assert.equal(formatHonestCount(0, "", undefined, "—"), "0");
+  assert.equal(formatHonestCount(4, " 处", "blocked"), "4 处");
+  assert.equal(formatHonestCount(12, " 栋", "ok"), "12 栋");
+});
+
+test("isIgnorableFetchError ignores AbortError and HTTP 404 while surfacing real 401/403/500/network failures", () => {
+  const aborted = new AbortController();
+  aborted.abort();
+  assert.equal(isIgnorableFetchError(new Error("anything"), aborted.signal), true);
+
+  assert.equal(isIgnorableFetchError(new DOMException("aborted", "AbortError")), true);
+  assert.equal(isIgnorableFetchError({ name: "AbortError", message: "The operation was aborted." }), true);
+  assert.equal(isIgnorableFetchError({ status: 404, message: "Not Found" }), true);
+  assert.equal(isIgnorableFetchError(new Error("404 Not Found")), true);
+  assert.equal(isIgnorableFetchError(new Error("Not Found")), true);
+  assert.equal(isIgnorableFetchError(new Error("PROJECT_NOT_FOUND")), true);
+
+  // Real auth/server/network errors MUST NOT be swallowed
+  assert.equal(isIgnorableFetchError({ status: 401, message: "Unauthorized" }), false);
+  assert.equal(isIgnorableFetchError({ status: 403, message: "Forbidden" }), false);
+  assert.equal(isIgnorableFetchError({ status: 500, message: "Internal Server Error" }), false);
+  assert.equal(isIgnorableFetchError(new Error("401 Unauthorized")), false);
+  assert.equal(isIgnorableFetchError(new Error("403 Forbidden")), false);
+  assert.equal(isIgnorableFetchError(new Error("500 Internal Server Error")), false);
+  assert.equal(isIgnorableFetchError(new TypeError("Failed to fetch")), false);
+  assert.equal(isIgnorableFetchError(null), false);
+
+  assert.equal(formatFetchErrorMessage(new Error("500 DB failed"), "读取列表失败"), "读取列表失败：500 DB failed");
+  assert.equal(formatFetchErrorMessage(new Error("   "), "读取列表失败"), "读取列表失败");
+  assert.equal(formatFetchErrorMessage(null, "读取列表失败"), "读取列表失败");
 });

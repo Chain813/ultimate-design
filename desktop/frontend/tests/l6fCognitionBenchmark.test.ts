@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   COGNITION_MISSING_LABEL,
   extractCandidateOverlay,
@@ -386,4 +389,27 @@ test("overlay.ts assigns aligned RGBA colors for all 9 L6-F layers and massing_v
   assert.deepEqual(color(polyFeature({ kind: "massing_volume" }), "", true), [0, 113, 227, 78]);
   // Explicit status="blocked" still takes warning/blocked semantics
   assert.deepEqual(color(polyFeature({ kind: "massing_volume", status: "blocked" }), "", false), [191, 44, 88, 245]);
+});
+
+test("L6-F client/pane hygiene: 14-endpoint header, explicit human_ui C7, real override placeholders, neutral city defaults", () => {
+  const harnessDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/features/harness");
+  const cognitionClientSrc = readFileSync(path.join(harnessDir, "cognitionClient.ts"), "utf8");
+  const cognitionPaneSrc = readFileSync(path.join(harnessDir, "CognitionReviewPane.tsx"), "utf8");
+  const cartoPaneSrc = readFileSync(path.join(harnessDir, "CartographyStudioPane.tsx"), "utf8");
+  const figPaneSrc = readFileSync(path.join(harnessDir, "FigureGalleryPane.tsx"), "utf8");
+
+  assert.ok(cognitionClientSrc.includes("(All 14 Canonical Endpoints)"));
+  assert.ok(!cognitionClientSrc.includes("(All 12 Canonical Endpoints)"));
+  assert.ok(cognitionClientSrc.includes('confirmed_by: "human_ui"'));
+  assert.ok(cognitionClientSrc.includes('actor: "human_ui"'));
+  assert.ok(cognitionClientSrc.includes('origin: "human_ui"'));
+
+  assert.ok(cognitionPaneSrc.includes('{"soil_cover_depth_m": 0.5, "min_green_ratio_pct": 35}'));
+  assert.ok(cognitionPaneSrc.includes('{"min_target_irr_pct": 12, "discount_rate_pct": 8}'));
+  assert.ok(cognitionPaneSrc.includes("activeProjectRef"));
+
+  assert.ok(!cartoPaneSrc.includes("人民大街"), "CartographyStudioPane must not hardcode Changchun street default");
+  assert.ok(cartoPaneSrc.includes('useState("沿街主干道")'));
+  assert.ok(!figPaneSrc.includes("长春"), "FigureGalleryPane must not hardcode Changchun placeholder");
+  assert.ok(figPaneSrc.includes('placeholder="例如：片区现状三维鸟瞰"'));
 });

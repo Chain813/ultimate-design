@@ -260,7 +260,11 @@ test("overlay color() styles ALL 13 real L6-C backend layers distinctly includin
     assert.deepEqual(color(mkPoly({ layer: crimsonLayer }), "", true), [215, 0, 21, 95], `${crimsonLayer} fill must be crimson`);
   }
 
-  // Underground layers distinct from one another
+  // Underground layers distinct from one another and aligned with renderer.py hues
+  assert.deepEqual(color(mkPoly({ layer: "basement_envelope" }), "", false), [15, 118, 110, 235]);
+  assert.deepEqual(color(mkPoly({ layer: "basement_envelope" }), "", true), [15, 118, 110, 74]);
+  assert.deepEqual(color(mkPoly({ layer: "tod_concourse" }), "", false), [124, 58, 237, 240]);
+  assert.deepEqual(color(mkPoly({ layer: "tod_concourse" }), "", true), [124, 58, 237, 84]);
   const ugRgbs = new Set(
     ["basement_envelope", "over_slab_green_zone", "natural_soil_zone", "tod_concourse"].map((layer) =>
       color(mkPoly({ layer }), "", false).slice(0, 3).join(","),
@@ -268,10 +272,18 @@ test("overlay color() styles ALL 13 real L6-C backend layers distinctly includin
   );
   assert.equal(ugRgbs.size, 4, "all 4 underground layers should have distinct RGB colors");
 
-  // Hydrology: inundation_hotspot (alert crimson/rose) vs runoff_flow_path (cyan/blue)
-  const hotspotRgb = color(mkPoly({ layer: "inundation_hotspot" }), "", false).slice(0, 3);
+  // Hydrology: inundation_hotspot severity-split (crimson for high/blocked vs sky-blue for low/moderate) + runoff_flow_path
+  const hotspotHighRgb = color(mkPoly({ layer: "inundation_hotspot", severity: "high" }), "", false).slice(0, 3);
+  const hotspotBlockedSevRgb = color(mkPoly({ layer: "inundation_hotspot", severity: "blocked" }), "", false).slice(0, 3);
+  const hotspotBlockedStatusRgb = color(mkPoly({ layer: "inundation_hotspot", status: "blocked" }), "", false).slice(0, 3);
+  const hotspotModRgb = color(mkPoly({ layer: "inundation_hotspot", severity: "moderate" }), "", false).slice(0, 3);
+  const hotspotDefaultRgb = color(mkPoly({ layer: "inundation_hotspot" }), "", false).slice(0, 3);
   const flowRgb = color(mkLine({ layer: "runoff_flow_path" }), "", false).slice(0, 3);
-  assert.ok(hotspotRgb[0] > 170 && hotspotRgb[1] < 60, "inundation_hotspot should be deep crimson/rose alert");
+  assert.deepEqual(hotspotHighRgb, [190, 18, 60], "high severity inundation_hotspot must be crimson");
+  assert.deepEqual(hotspotBlockedSevRgb, [190, 18, 60], "blocked severity inundation_hotspot must be crimson");
+  assert.deepEqual(hotspotBlockedStatusRgb, [190, 18, 60], "blocked status inundation_hotspot must be crimson");
+  assert.deepEqual(hotspotModRgb, [2, 132, 199], "moderate inundation_hotspot must be sky-blue");
+  assert.deepEqual(hotspotDefaultRgb, [2, 132, 199], "default/low inundation_hotspot must be sky-blue");
   assert.ok(flowRgb[2] > 150, "runoff_flow_path should be cyan/blue");
 
   // FAI wind cells: 3 distinct tier colors via p.tier AND numeric p.fai fallback

@@ -198,7 +198,7 @@ def test_joint_review_fires_locked_far_vs_proforma_and_plaza_vs_underground_gree
             "min_green_ratio_pct": 35.0,
             "min_setback_m": 5.0,
         },
-        locked_by="chief_planner_ui",
+        locked_by="human_ui",
         note="法定规划条件锁定",
     )
 
@@ -1364,3 +1364,70 @@ def test_n1_n2_precomputed_shared_status_no_cross_subcheck_leakage():
     assert "CONFLICT_STATUTORY_CAP_VS_PROFORMA_BREAKEVEN" in res_pf_blk_e2_ok["conflict_codes"]
     assert "CONFLICT_CAPACITY_VS_E2SFCA_DEFICIT" not in res_pf_blk_e2_ok["conflict_codes"]
     assert res_pf_blk_e2_ok["verifier5_audit"]["contradiction_count"] == 0
+
+
+def test_joint_review_all_suggested_tools_are_registered_in_default_registry() -> None:
+    from desktop.backend.harness_core.tool_packs import build_default_registry
+
+    ext_reg = build_default_registry(include_extensions=True)
+    registered_names = {t.name for t in ext_reg.list_tools()}
+
+    # Trigger ALL 4 canonical cross-discipline conflicts simultaneously
+    res = run_disciplinary_joint_review(
+        parcel_ref="parcel_all_4_conflicts",
+        precomputed_receipts={
+            "statutory_zoning": {
+                "status": "blocked",
+                "locked_max_far": 1.8,
+                "locked_min_green_ratio_pct": 35.0,
+                "offsite_sunlight_status": "blocked",
+                "offsite_blocked_count": 2,
+                "sunlight_status": "ok",
+                "fire_status": "ok",
+            },
+            "urban_design_critic": {
+                "status": "warning",
+                "morphology_score_0_100": 62.0,
+                "actual_green_ratio_pct": 22.0,
+                "target_min_green_ratio_pct": 35.0,
+            },
+            "transport_infra": {
+                "status": "blocked",
+                "effective_green_ratio_pct": 22.0,
+                "target_min_green_ratio_pct": 35.0,
+                "green_ratio_deficit_pct": 13.0,
+                "min_soil_depth_m_needed": 1.5,
+                "basement_shrink_m2_needed": 850.0,
+                "max_fai": 0.68,
+                "stagnation_cell_count": 4,
+            },
+            "renewal_governance": {
+                "status": "blocked",
+                "break_even_far": 2.4,
+                "locked_max_far": 1.8,
+                "feasible_under_locked_far": False,
+                "needed_extra_far": 0.6,
+                "overloaded_facility_ids": ["school_01"],
+                "deficit_parcel_ids": ["parcel_all_4_conflicts"],
+                "additional_capacity_needed": 120,
+            },
+        },
+    )
+
+    assert len(res["cross_discipline_conflicts"]) == 4
+    conflict_tools = {
+        c["code"]: c["suggested_tool"]
+        for c in res["cross_discipline_conflicts"]
+    }
+    assert conflict_tools["CONFLICT_PLAZA_VS_UNDERGROUND_GREEN"] == "evaluate_underground_space_and_green_discount"
+    assert conflict_tools["CONFLICT_CAPACITY_VS_E2SFCA_DEFICIT"] == "evaluate_facility_supply_demand_e2sfca"
+
+    for c in res["cross_discipline_conflicts"]:
+        st = c.get("suggested_tool")
+        if st is not None:
+            assert st in registered_names, f"Unregistered conflict suggested_tool: {st}"
+
+    for act in res["prioritized_remediation_actions"]:
+        st = act.get("suggested_tool")
+        if st is not None:
+            assert st in registered_names, f"Unregistered remediation suggested_tool: {st}"

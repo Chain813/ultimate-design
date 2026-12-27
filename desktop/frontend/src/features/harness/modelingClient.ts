@@ -11,7 +11,12 @@ import { parseDownloadFilename } from "./s6Logic";
 export const modelingBase = "/api/v1/harness-modeling";
 
 export type ModelingStatus = "ok" | "blocked" | "insufficient_data";
-export type StandardSolarDay = "dahan" | "dongzhi";
+export type StandardSolarDay =
+  | "dahan"
+  | "dongzhi"
+  | "winter_solstice_north"
+  | "winter_solstice_south"
+  | "equinox";
 export type CadExportMode = "both" | "2d" | "3d";
 export type DccTarget = "sketchup" | "blender" | "autocad";
 export type RoofType = "flat" | "gable" | "hip" | "terrace";
@@ -325,7 +330,7 @@ export function buildSceneIr(
     title?: string;
     include_existing_buildings?: boolean;
     massing_study_id?: string | null;
-    crs_mode?: "cgcs2000_3deg" | "cgcs2000_6deg" | "cgcs2000_geo";
+    crs_mode?: "cgcs2000_3deg" | "cgcs2000_6deg";
     persist?: boolean;
   },
   signal?: AbortSignal,

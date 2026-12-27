@@ -62,6 +62,7 @@ from desktop.backend.harness_sp1.store import (
     _digest,
     _encode,
     _init_tables,
+    parse_store_limit,
 )
 
 SPATIAL_HYDROLOGY_REV = "l6c-spatial-hydrology.v1"
@@ -2231,7 +2232,7 @@ class SpatialFieldSimulationStore:
     ) -> list[dict[str, Any]]:
         if simulation_kind is not None and simulation_kind not in ALLOWED_SIMULATION_KINDS:
             raise StoreError("INVALID_SIMULATION_KIND")
-        cap = max(1, min(100, int(limit)))
+        cap = parse_store_limit(limit, default=None)
         with _DB_LOCK:
             path = _db_path(self.folder)
             if not path.exists():

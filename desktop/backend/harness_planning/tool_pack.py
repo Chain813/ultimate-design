@@ -307,6 +307,25 @@ def _handle_evaluate_global_zoning_envelope(ctx: ToolContext, args: dict[str, An
     water_feats, _ = read_layer_features_ro(ctx, "water", limit=100)
     water_geoms = [f["geometry"] for f in water_feats if isinstance(f.get("geometry"), dict)]
 
+    open_spaces: list[dict[str, Any]] = []
+    for os_tbl in ("open_spaces", "green", "parks"):
+        os_feats, _ = read_layer_features_ro(ctx, os_tbl, limit=100)
+        for f in os_feats:
+            g = f.get("geometry")
+            if isinstance(g, dict) and g.get("type") in ("Polygon", "MultiPolygon"):
+                open_spaces.append(g)
+        if open_spaces:
+            break
+
+    slope_geoms: list[dict[str, Any]] = []
+    for sl_tbl in ("slope_geoms", "slopes", "steep_slopes"):
+        sl_feats, _ = read_layer_features_ro(ctx, sl_tbl, limit=100)
+        for f in sl_feats:
+            if isinstance(f.get("geometry"), dict):
+                slope_geoms.append(f)
+        if slope_geoms:
+            break
+
     merged_overrides: dict[str, Any] = {}
     if isinstance(profile, dict) and profile.get("pack_id") == resolved_pack_id:
         if isinstance(profile.get("custom_overrides"), dict):
@@ -320,6 +339,8 @@ def _handle_evaluate_global_zoning_envelope(ctx: ToolContext, args: dict[str, An
         buildings=buildings,
         roads=roads or None,
         water_geoms=water_geoms or None,
+        slope_geoms=slope_geoms or None,
+        open_spaces=open_spaces or None,
         front_road_width_m=args.get("front_road_width_m"),
         surface_areas_m2=args.get("surface_areas_m2"),
         exempt_gfa_m2=args.get("exempt_gfa_m2"),

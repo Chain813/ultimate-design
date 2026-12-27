@@ -354,6 +354,7 @@ def _semantic_style(props: dict[str, Any], default_accent: str) -> tuple[str, st
     """Return `(edge, face, lw, alpha, legend_label)` for a projected GeoJSON feature."""
     layer = str(props.get("layer") or props.get("kind") or props.get("role") or "").lower()
     status = str(props.get("status") or "").lower()
+    severity = str(props.get("severity") or "").lower()
     op = str(props.get("op") or "").lower()
 
     if "control_redline" in layer:
@@ -400,10 +401,22 @@ def _semantic_style(props: dict[str, Any], default_accent: str) -> tuple[str, st
         return "#16A34A", "#BBF7D0", 1.8, 0.72, "人工新增建筑差异"
     if "human_diff_deleted" in layer:
         return "#E11D48", "#FECDD3", 1.8, 0.58, "人工删除建筑清空区"
-    if "pareto_frontier_building" in layer or "massing_volume" in layer:
+    if "pareto_frontier_building" in layer:
         return "#0071E3", "#BFDBFE", 1.5, 0.74, "帕累托前沿推荐体块"
     if "boundary" in layer or "redline" in layer or "scope" in layer:
         return "#E11D48", "none", 2.0, 1.0, "研究范围 / 红线"
+    if "fire_rescue_pad" in layer:
+        if status == "blocked" or severity == "blocked":
+            return "#DC2626", "#FECACA", 1.9, 0.78, "消防登高场地超限"
+        if status == "insufficient_data":
+            return "#CA7000", "#FDE68A", 1.6, 0.65, "消防登高场地待核验"
+        return "#059669", "#A7F3D0", 1.6, 0.68, "消防登高操作场地（合规）"
+    if (
+        "slant_plane_breach" in layer
+        or "protected_lock_collision" in layer
+        or "landuse_incompatibility" in layer
+    ):
+        return "#DC2626", "#FCA5A5", 1.9, 0.78, "法定退线 / 保护锁 / 用地冲突"
     if "hazard_zone_intrusion" in layer:
         return "#DC2626", "#FCA5A5", 1.9, 0.78, "灾害红线侵占区"
     if "flood_inundation" in layer or "geohazard" in layer or "steep_slope" in layer:
@@ -414,6 +427,12 @@ def _semantic_style(props: dict[str, Any], default_accent: str) -> tuple[str, st
         return "#2563EB", "#93C5FD", 1.4, 0.65, "容积率受让地块"
     if "far_transfer_arc" in layer:
         return "#06B6D4", "#A5F3FC", 2.0, 0.90, "容量转移流向"
+    if "parcel_deducted_strip" in layer:
+        return "#D97706", "#FDE68A", 1.5, 0.65, "地块拓宽扣减带"
+    if "road_widening_strip" in layer:
+        return "#EA580C", "#FED7AA", 1.6, 0.72, "道路拓宽占用带"
+    if "internal_branch_road" in layer:
+        return "#F59E0B", "#FEF3C7", 1.5, 0.75, "地块内部支路"
     if "cut_zone" in layer:
         return "#B45309", "#FDE68A", 1.2, 0.60, "场地挖方区"
     if "fill_zone" in layer:
@@ -421,10 +440,9 @@ def _semantic_style(props: dict[str, Any], default_accent: str) -> tuple[str, st
     if "high_retaining_wall" in layer or "steep_road_violation" in layer or "nimby_buffer_conflict" in layer:
         return "#DC2626", "#FCA5A5", 1.9, 0.80, "工程限值/邻避冲突"
     if "inundation_hotspot" in layer:
-        sev = str(props.get("severity") or "").lower()
-        if sev == "high":
-            return "#DC2626", "#FCA5A5", 1.6, 0.72, "高风险内涝积水点"
-        return "#0369A1", "#7DD3FC", 1.4, 0.65, "内涝积水风险区"
+        if severity in ("high", "blocked") or status == "blocked":
+            return "#BE123C", "#FDA4AF", 1.6, 0.74, "高风险内涝积水点"
+        return "#0284C7", "#7DD3FC", 1.4, 0.65, "内涝积水风险区"
     if "runoff_flow_path" in layer:
         return "#0284C7", "#BAE6FD", 1.6, 0.88, "地表径流汇流路径"
     if "fai_wind_cell" in layer:
@@ -478,7 +496,7 @@ def _semantic_style(props: dict[str, Any], default_accent: str) -> tuple[str, st
             return "#D97706", "#FDE68A", 1.4, 0.60, "睡城潮汐外流区"
         if typ == "chronically_inactive":
             return "#64748B", "#E2E8F0", 1.2, 0.50, "全天低活力区"
-        return "#0F766E", "#99F6E4", 1.2, 0.52, "昼夜活力过渡混合区"
+        return "#7C3AED", "#DDD6FE", 1.2, 0.52, "昼夜活力过渡混合区"
     if "epoch_persisted" in layer:
         return "#059669", "#A7F3D0", 1.3, 0.72, "历史存留肌理建筑"
     if "epoch_modified" in layer:
@@ -487,14 +505,25 @@ def _semantic_style(props: dict[str, Any], default_accent: str) -> tuple[str, st
         return "#DC2626", "#FCA5A5", 1.5, 0.68, "历史已拆除肌理"
     if "epoch_newly_built" in layer:
         return "#2563EB", "#93C5FD", 1.3, 0.72, "后期新建建筑"
-    if "fire" in layer or "conflict" in layer or status == "blocked" or "violation" in layer or op == "discuss_removal":
+    if (
+        "fire" in layer
+        or "conflict" in layer
+        or status == "blocked"
+        or severity == "blocked"
+        or "violation" in layer
+        or op == "discuss_removal"
+    ):
         return "#DC2626", "#FCA5A5", 1.8, 0.72, "冲突 / 超限告警"
+    if status == "insufficient_data" or op == "needs_verification":
+        return "#CA7000", "#FDE68A", 1.5, 0.62, "数据不足 / 待核验"
     if "shadow" in layer or "sunlight" in layer:
-        return "#D97706", "#FCD34D", 0.7, 0.28, "日照阴影区"
+        return "#334155", "#CBD5E1", 0.7, 0.34, "日照阴影区"
     if "green" in layer or "park" in layer or "ecological" in layer or "sponge" in layer or status == "ok":
         return "#15803D", "#86EFAC", 1.1, 0.55, "生态 / 达标要素"
     if "farmland" in layer:
         return "#B45309", "#FDE68A", 1.2, 0.50, "永久基本农田"
+    if "massing_volume" in layer:
+        return "#0071E3", "#BFDBFE", 1.3, 0.74, "拟建 / 体块方案"
     if "massing" in layer or "proposed" in layer or props.get("height_m"):
         if str(props.get("role") or "").lower() == "context" or props.get("baseline"):
             return "#64748B", "#CBD5E1", 0.7, 0.55, "现状周边建筑"

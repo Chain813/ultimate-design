@@ -1440,3 +1440,21 @@ def test_osm_digit_only_entity_ids_complex_numbers_and_space_separated_ref_coord
         with pytest.raises(ContractError) as exc:
             assert_semantic_spec_no_raw_coords(bad)
         assert "RAW_COORDINATES_FORBIDDEN" in str(exc.value), f"Expected ContractError for {bad!r}"
+
+
+def test_c2_guard_rejects_easting_northing_utm_semicolon_pairs_and_numeric_keys() -> None:
+    bad_specs: list[dict[str, Any]] = [
+        {"cores": [{"ref": "P-NW", "easting": 410234.5}]},
+        {"cores": [{"ref": "P-NW", "northing": 3391234.5}]},
+        {"cores": [{"ref": "P-NW", "utm": "48N"}]},
+        {"cores": [{"ref": "P-NW", "utmZone": "48N"}]},
+        {"cores": [{"ref": "104.066;30.572"}]},
+        {"cores": [{"label": "node 104.066 ; 30.572", "ref": "P-NW"}]},
+        {"cores": [{"ref": "P-NW", "104.066": 30.572}]},
+        {"cores": [{"ref": "P-NW", "0": 104.066, "1": 30.572}]},
+        {"cores": [{"ref": "P-NW", 104.066: 30.572}]},  # type: ignore[dict-item]
+    ]
+    for bad in bad_specs:
+        with pytest.raises(ContractError) as exc:
+            assert_semantic_spec_no_raw_coords(bad)
+        assert "RAW_COORDINATES_FORBIDDEN" in str(exc.value), f"Expected ContractError for {bad!r}"

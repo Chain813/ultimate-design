@@ -22,7 +22,7 @@ ALLOWED_TOOL_RISKS: frozenset[str] = frozenset({
     "paid_media",
 })
 
-# Active per-turn visible tool cap (strictly < 48 urban-draw / provider relay cap).
+# Active per-turn visible tool cap (strictly below provider relay 48-tool cap).
 MAX_ACTIVE_TURN_TOOLS: int = 36
 
 # Default active tool windows per mode (Spec §3: 10 / 12 / 10 tools)
@@ -674,6 +674,19 @@ class AgentToolRegistry:
             if t is not None and t.pack_id not in packs:
                 packs.append(t.pack_id)
         return packs
+
+    def active_lru_packs(self) -> list[str]:
+        """Return currently active non-meta pack IDs in exact LRU -> MRU order."""
+        visible_pack_ids = {
+            t.pack_id
+            for tname in self._visible
+            if (t := self.registry.get(tname)) is not None and t.pack_id != "pack_meta"
+        }
+        ordered: list[str] = [p for p in self._pack_lru if p in visible_pack_ids]
+        for pid in self._explicit_packs:
+            if pid != "pack_meta" and pid in visible_pack_ids and pid not in ordered:
+                ordered.append(pid)
+        return ordered
 
     def load_pack(self, pack_id: str) -> dict[str, Any]:
         pack = self.registry.get_pack(pack_id)

@@ -17,6 +17,7 @@ import base64
 from hashlib import sha256
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
@@ -323,14 +324,10 @@ def _add_body_para(doc: Document, text: str, *, indent: bool = True, size_pt: fl
     _set_run_font(run, east_asia_font="宋体", size_pt=size_pt, color=color)
 
 
-def _add_figure_from_b64(doc: Document, b64_str: str | None, caption: str, *, width_in: float = 5.7) -> bool:
-    if not b64_str or not isinstance(b64_str, str):
+def _add_figure_from_bytes(doc: Document, raw: bytes | None, caption: str, *, width_in: float = 5.7) -> bool:
+    if not raw or not isinstance(raw, (bytes, bytearray)) or len(raw) < 64:
         return False
-    try:
-        raw = base64.b64decode(b64_str)
-    except Exception:
-        return False
-    if len(raw) < 64:
+    if bytes(raw[:8]) != b"\x89PNG\r\n\x1a\n":
         return False
     p_img = doc.add_paragraph()
     p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -345,6 +342,412 @@ def _add_figure_from_b64(doc: Document, b64_str: str | None, caption: str, *, wi
     r_cap = p_cap.add_run(caption)
     _set_run_font(r_cap, east_asia_font="黑体", size_pt=9.0, color=_MUTED_RGB)
     return True
+
+
+def _add_figure_from_b64(doc: Document, b64_str: str | None, caption: str, *, width_in: float = 5.7) -> bool:
+    if not b64_str or not isinstance(b64_str, str):
+        return False
+    try:
+        raw = base64.b64decode(b64_str)
+    except Exception:
+        return False
+    return _add_figure_from_bytes(doc, raw, caption, width_in=width_in)
+
+
+_MISSING_LABEL = "数据不足（未实测）"
+
+
+def _status_zh(raw: Any) -> str:
+    s = str(raw or "").strip().lower()
+    if s in ("ok", "pass", "passed"):
+        return "通过"
+    if s in ("blocked", "fail", "failed", "violation"):
+        return "阻断/待整改"
+    if s in ("warning", "conditional"):
+        return "需人工复核"
+    return _MISSING_LABEL
+
+
+def _load_safe_cartography_png(project_dir: Path | str | None, raw_path: Any) -> bytes | None:
+    """Read a precompiled L6-E PNG strictly contained inside `<project_dir>/harness_exports/cartography/`."""
+    if not project_dir or not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    try:
+        base_folder = Path(project_dir)
+        if any(p.is_symlink() or p.is_junction() for p in (base_folder, *base_folder.parents)):
+            return None
+        resolved_root = base_folder.resolve()
+        exports_dir = resolved_root / "harness_exports"
+        carto_dir = exports_dir / "cartography"
+        for cand in (exports_dir, carto_dir):
+            if not cand.exists() or cand.is_symlink() or cand.is_junction():
+                return None
+        resolved_carto = carto_dir.resolve()
+        resolved_carto.relative_to(resolved_root)
+
+        target_raw = Path(raw_path.strip())
+        if not target_raw.is_absolute():
+            target_raw = resolved_carto / target_raw
+        if target_raw.is_symlink() or target_raw.is_junction():
+            return None
+        resolved_target = target_raw.resolve()
+        rel = resolved_target.relative_to(resolved_carto)
+        if not rel.parts or resolved_target.suffix.lower() != ".png":
+            return None
+        # Ensure no intermediate symlink inside cartography/
+        cur = resolved_carto
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink() or cur.is_junction():
+                return None
+        st = os.lstat(resolved_target)
+        if st.st_nlink != 1 or st.st_size < 64 or st.st_size > 25 * 1024 * 1024:
+            return None
+        if not resolved_target.is_file():
+            return None
+        raw = resolved_target.read_bytes()
+        return raw if raw[:8] == b"\x89PNG\r\n\x1a\n" else None
+    except (OSError, ValueError):
+        return None
+
+
+def _render_l6_specialist_appendix(
+    doc: Document,
+    dossier: dict[str, Any],
+    *,
+    project_dir: Path | str | None,
+) -> int:
+    """Append grounded L6-A..L6-F specialist summary table and up to 3 safe L6-E cartography PNG figures."""
+    h_l6 = doc.add_heading("L6 专项深化与综合评审附录", level=1)
+    for r in h_l6.runs:
+        _set_run_font(r, east_asia_font="黑体", size_pt=14, bold=True, color=_NAVY_RGB)
+
+    _add_body_para(
+        doc,
+        "本附录汇总项目本地只读底账中的 L6-A 至 L6-F 专项深化测算与评审回执；"
+        "凡尚未执行或缺少底层输入的专项均如实标注为“数据不足（未实测）”，严禁以零值替代或凭空补全。",
+        indent=False,
+        size_pt=9.5,
+        color=_MUTED_RGB,
+    )
+
+    rows: list[tuple[str, str, str, str]] = []
+
+    # ── L6-A 全球法规与上位规划条件 ──
+    stat_sum = dossier.get("statutory_summary") if isinstance(dossier.get("statutory_summary"), dict) else {}
+    l6a_parts: list[str] = []
+    l6a_status = "insufficient_data"
+    locked_cond = stat_sum.get("locked_planning_conditions")
+    if isinstance(locked_cond, dict) and locked_cond:
+        l6a_status = "ok"
+        rev = stat_sum.get("locked_conditions_revision")
+        cond_bits = [
+            f"锁定版本 rev={rev}" if rev is not None else "已锁定上位条件",
+            f"容积率上限 {_format_receipt_value(locked_cond.get('max_far'))}",
+            f"限高 {_format_receipt_value(locked_cond.get('max_height_m'), ' m')}",
+            f"绿地率下限 {_format_receipt_value(locked_cond.get('min_green_ratio_pct'), '%')}",
+        ]
+        l6a_parts.append("上位规划条件：" + "，".join(cond_bits))
+    greg = stat_sum.get("global_regulations_receipt")
+    if isinstance(greg, dict):
+        g_st = str(greg.get("status") or "insufficient_data").lower()
+        if g_st in ("ok", "blocked"):
+            l6a_status = "blocked" if g_st == "blocked" else l6a_status
+            if l6a_status == "insufficient_data":
+                l6a_status = g_st
+        g_sum = greg.get("summary") if isinstance(greg.get("summary"), dict) else {}
+        pack_id = g_sum.get("pack_id") or greg.get("reason_code") or _MISSING_LABEL
+        l6a_parts.append(f"全球法系校核：规则包 {pack_id}（{_status_zh(g_st)}）")
+    offsite = stat_sum.get("offsite_sunlight")
+    if isinstance(offsite, dict):
+        o_st = str(offsite.get("status") or "insufficient_data").lower()
+        if o_st == "blocked":
+            l6a_status = "blocked"
+        elif o_st == "ok" and l6a_status == "insufficient_data":
+            l6a_status = "ok"
+        l6a_parts.append(
+            f"场外日照不恶化：{_status_zh(o_st)}（恶化客体 {_format_receipt_value(offsite.get('worsened_count'), ' 栋')}）"
+        )
+    fpad = stat_sum.get("fire_rescue_pad")
+    if isinstance(fpad, dict):
+        fp_st = str(fpad.get("status") or "insufficient_data").lower()
+        if fp_st == "blocked":
+            l6a_status = "blocked"
+        elif fp_st == "ok" and l6a_status == "insufficient_data":
+            l6a_status = "ok"
+        l6a_parts.append(f"高层消防登高场地：{_status_zh(fp_st)}")
+    rows.append((
+        "L6-A 全球法规与法定条件",
+        _status_zh(l6a_status),
+        l6a_status,
+        "；".join(l6a_parts) if l6a_parts else _MISSING_LABEL,
+    ))
+
+    # ── L6-B 片区统筹、更新算账与全域整治 ──
+    de_sum = dossier.get("district_economics_summary") if isinstance(dossier.get("district_economics_summary"), dict) else {}
+    l6b_parts: list[str] = []
+    l6b_status = "insufficient_data"
+    cap = de_sum.get("latest_capacity_transfer")
+    if isinstance(cap, dict):
+        c_st = str(cap.get("status") or "insufficient_data").lower()
+        if c_st in ("ok", "blocked"):
+            l6b_status = "blocked" if c_st == "blocked" else ("ok" if l6b_status == "insufficient_data" else l6b_status)
+        l6b_parts.append(
+            f"容量转移（{_status_zh(c_st)}）：已转移 {_format_receipt_value(cap.get('total_transferred_gfa_m2'), ' m²')}，"
+            f"未消纳缺口 {_format_receipt_value(cap.get('unabsorbed_gfa_m2'), ' m²')}"
+        )
+    pf = de_sum.get("latest_renewal_proforma")
+    if isinstance(pf, dict):
+        p_st = str(pf.get("status") or "insufficient_data").lower()
+        if p_st == "blocked":
+            l6b_status = "blocked"
+        elif p_st == "ok" and l6b_status == "insufficient_data":
+            l6b_status = "ok"
+        l6b_parts.append(
+            f"更新财务 Pro Forma（{_status_zh(p_st)}）：NPV {_format_receipt_value(pf.get('npv_cny'), ' 元')}，"
+            f"IRR {_format_receipt_value(pf.get('irr_pct'), '%')}，"
+            f"盈亏平衡 FAR {_format_receipt_value(pf.get('break_even_far'))}"
+        )
+    rc = de_sum.get("latest_rural_consolidation")
+    if isinstance(rc, dict):
+        r_st = str(rc.get("status") or "insufficient_data").lower()
+        if r_st == "blocked":
+            l6b_status = "blocked"
+        elif r_st == "ok" and l6b_status == "insufficient_data":
+            l6b_status = "ok"
+        l6b_parts.append(
+            f"全域整治（{_status_zh(r_st)}）：复垦耕地 {_format_receipt_value(rc.get('reclaimed_farmland_m2'), ' m²')}，"
+            f"结余指标 {_format_receipt_value(rc.get('transferable_quota_m2'), ' m²')}"
+        )
+    rows.append((
+        "L6-B 片区统筹与更新算账",
+        _status_zh(l6b_status),
+        l6b_status,
+        "；".join(l6b_parts) if l6b_parts else _MISSING_LABEL,
+    ))
+
+    # ── L6-C 竖向地形、地下空间与市政物理场 ──
+    ef_sum = dossier.get("engineering_fields_summary") if isinstance(dossier.get("engineering_fields_summary"), dict) else {}
+    l6c_parts: list[str] = []
+    l6c_status = "insufficient_data"
+
+    def _merge_st(cur: str, nxt: Any) -> str:
+        ns = str(nxt or "insufficient_data").lower()
+        if ns == "blocked":
+            return "blocked"
+        if ns == "ok" and cur == "insufficient_data":
+            return "ok"
+        return cur
+
+    vg = ef_sum.get("latest_terrain_grading")
+    if isinstance(vg, dict):
+        l6c_status = _merge_st(l6c_status, vg.get("status"))
+        l6c_parts.append(
+            f"竖向土方：平均坡度 {_format_receipt_value(vg.get('mean_slope_pct'), '%')}，"
+            f"净土方 {_format_receipt_value(vg.get('net_earthwork_m3'), ' m³')}"
+        )
+    ug = ef_sum.get("latest_underground_space")
+    if isinstance(ug, dict):
+        l6c_status = _merge_st(l6c_status, ug.get("status"))
+        l6c_parts.append(
+            f"地下空间：需开挖 {_format_receipt_value(ug.get('required_levels'), ' 层')}，"
+            f"有效绿地率 {_format_receipt_value(ug.get('effective_green_ratio_pct'), '%')}"
+        )
+    hy = ef_sum.get("latest_spatial_hydrology")
+    if isinstance(hy, dict):
+        l6c_status = _merge_st(l6c_status, hy.get("status"))
+        l6c_parts.append(
+            f"海绵内涝：年径流控制率 {_format_receipt_value(hy.get('annual_runoff_control_rate_pct'), '%')}，"
+            f"积水热点 {_format_receipt_value(hy.get('inundation_hotspot_count'), ' 处')}"
+        )
+    wi = ef_sum.get("latest_wind_ventilation")
+    if isinstance(wi, dict):
+        l6c_status = _merge_st(l6c_status, wi.get("status"))
+        l6c_parts.append(
+            f"风环境 FAI：均值 {_format_receipt_value(wi.get('mean_fai'))}，"
+            f"滞风网格 {_format_receipt_value(wi.get('stagnation_cell_count'), ' 个')}"
+        )
+    mc = ef_sum.get("latest_municipal_capacity")
+    if isinstance(mc, dict):
+        l6c_status = _merge_st(l6c_status, mc.get("status"))
+        l6c_parts.append(
+            f"市政容量：给水 {_format_receipt_value(mc.get('water_demand_m3_day'), ' m³/d')}，"
+            f"电力 {_format_receipt_value(mc.get('electric_load_kw'), ' kW')}，"
+            f"违规 {_format_receipt_value(mc.get('violation_count'), ' 处')}"
+        )
+    rows.append((
+        "L6-C 竖向地下与市政物理场",
+        _status_zh(l6c_status),
+        l6c_status,
+        "；".join(l6c_parts) if l6c_parts else _MISSING_LABEL,
+    ))
+
+    # ── L6-D 动态时空城乡体检 ──
+    uhc = dossier.get("urban_health_check_summary") if isinstance(dossier.get("urban_health_check_summary"), dict) else {}
+    l6d_parts: list[str] = []
+    l6d_status = "insufficient_data"
+    ti = uhc.get("transit_isochrone")
+    if isinstance(ti, dict):
+        l6d_status = _merge_st(l6d_status, ti.get("status"))
+        l6d_parts.append(
+            f"公交等时圈：45min 覆盖 {_format_receipt_value(ti.get('reach_area_45min_km2'), ' km²')}，"
+            f"800m 轨道覆盖率 {_format_receipt_value(ti.get('rail_800m_population_or_plot_coverage_pct'), '%')}"
+        )
+    fc = uhc.get("facility_e2sfca")
+    if isinstance(fc, dict):
+        l6d_status = _merge_st(l6d_status, fc.get("status"))
+        l6d_parts.append(
+            f"公服 E2SFCA：供需比 {_format_receipt_value(fc.get('supply_demand_ratio'))}，"
+            f"超负荷设施 {_format_receipt_value(fc.get('overloaded_facility_count'), ' 处')}"
+        )
+    vt = uhc.get("vitality_tidal")
+    if isinstance(vt, dict):
+        l6d_status = _merge_st(l6d_status, vt.get("status"))
+        l6d_parts.append(
+            f"活力潮汐（零 PII）：波幅 {_format_receipt_value(vt.get('tidal_amplitude_ratio'), '×')}，"
+            f"夜间留存 {_format_receipt_value(vt.get('night_vitality_retention_pct'), '%')}"
+        )
+    me = uhc.get("morphology_evolution")
+    if isinstance(me, dict):
+        l6d_status = _merge_st(l6d_status, me.get("status"))
+        l6d_parts.append(
+            f"肌理演变：历史存留率 {_format_receipt_value(me.get('historic_fabric_survival_pct'), '%')}，"
+            f"粗化倍率 {_format_receipt_value(me.get('mean_footprint_coarsening_ratio'), '×')}"
+        )
+    rows.append((
+        "L6-D 动态时空城乡体检",
+        _status_zh(l6d_status),
+        l6d_status,
+        "；".join(l6d_parts) if l6d_parts else _MISSING_LABEL,
+    ))
+
+    # ── L6-E 法定控规图则与参数化制图 ──
+    pcs = dossier.get("planning_cartography_summary") if isinstance(dossier.get("planning_cartography_summary"), dict) else {}
+    l6e_parts: list[str] = []
+    l6e_status = "ok" if (isinstance(pcs.get("total_count"), int) and pcs["total_count"] > 0) else "insufficient_data"
+    cus = pcs.get("latest_control_unit_sheet")
+    if isinstance(cus, dict):
+        l6e_status = "ok"
+        scale_txt = f"1:{cus['scale_denominator']}" if cus.get("scale_denominator") else _MISSING_LABEL
+        l6e_parts.append(
+            f"控规图则卡 `{cus.get('sheet_id') or ''}`（宗地 {cus.get('parcel_ref') or _MISSING_LABEL}，比例尺 {scale_txt}，"
+            f"面积 {_format_receipt_value(cus.get('site_area_m2'), ' m²')}）"
+        )
+    sec = pcs.get("latest_street_section")
+    if isinstance(sec, dict):
+        l6e_status = "ok"
+        l6e_parts.append(
+            f"街道断面 {sec.get('street_name') or _MISSING_LABEL}（红线 {_format_receipt_value(sec.get('redline_width_m'), ' m')}，"
+            f"D/H {_format_receipt_value(sec.get('d_to_h_ratio'))}）"
+        )
+    elev = pcs.get("latest_streetscape_elevation")
+    if isinstance(elev, dict):
+        l6e_status = "ok"
+        l6e_parts.append(
+            f"街景立面 {elev.get('street_name') or _MISSING_LABEL}（长 {_format_receipt_value(elev.get('corridor_length_m'), ' m')}，"
+            f"投影建筑 {_format_receipt_value(elev.get('projected_building_count'), ' 栋')}）"
+        )
+    sdiag = pcs.get("latest_structure_diagram")
+    if isinstance(sdiag, dict):
+        l6e_status = "ok"
+        l6e_parts.append(
+            f"空间结构图 {sdiag.get('title') or sdiag.get('diagram_kind') or _MISSING_LABEL}（锚定底图 {_format_receipt_value(sdiag.get('resolved_ref_count'), ' 处')}）"
+        )
+    rows.append((
+        "L6-E 法定规划制图编译",
+        _status_zh(l6e_status),
+        l6e_status,
+        "；".join(l6e_parts) if l6e_parts else _MISSING_LABEL,
+    ))
+
+    # ── L6-F 多目标帕累托优化、多工种会审与黄金评测 ──
+    cog = dossier.get("cognition_review_summary") if isinstance(dossier.get("cognition_review_summary"), dict) else {}
+    l6f_parts: list[str] = []
+    l6f_status = "insufficient_data"
+    par = cog.get("latest_pareto")
+    if isinstance(par, dict):
+        l6f_status = _merge_st(l6f_status, par.get("status"))
+        l6f_parts.append(
+            f"5 目标帕累托前沿：可行 {_format_receipt_value(par.get('feasible_count'), ' 组')}，"
+            f"前沿 {_format_receipt_value(par.get('frontier_count'), ' 组')}，"
+            f"HV {_format_receipt_value(par.get('hypervolume_score'))}"
+        )
+    jr = cog.get("latest_joint_review")
+    if isinstance(jr, dict):
+        verdict_map = {
+            "approved_with_notes": "附注通过",
+            "conditional_revision": "有条件修改",
+            "rejected_redline_conflict": "红线冲突驳回",
+        }
+        v_raw = str(jr.get("overall_verdict") or "")
+        v_zh = verdict_map.get(v_raw, v_raw or _MISSING_LABEL)
+        if v_raw == "rejected_redline_conflict":
+            l6f_status = "blocked"
+        elif v_raw in ("approved_with_notes", "conditional_revision") and l6f_status == "insufficient_data":
+            l6f_status = "ok"
+        l6f_parts.append(
+            f"4 专业联合会审：{v_zh}（跨专业冲突 {_format_receipt_value(jr.get('conflict_count'), ' 项')}）"
+        )
+    lock_cnt = cog.get("active_design_lock_count")
+    if isinstance(lock_cnt, int) and not isinstance(lock_cnt, bool) and lock_cnt > 0:
+        if l6f_status == "insufficient_data":
+            l6f_status = "ok"
+        l6f_parts.append(f"人工设计意图锁：{lock_cnt} 项生效")
+    bm = cog.get("latest_benchmark")
+    if isinstance(bm, dict):
+        if l6f_status == "insufficient_data":
+            l6f_status = "ok"
+        p_c = bm.get("passed_cases")
+        t_c = bm.get("total_cases")
+        ratio_txt = f"{p_c}/{t_c}" if (p_c is not None and t_c is not None) else _MISSING_LABEL
+        l6f_parts.append(
+            f"黄金评测基准（{bm.get('mode') or 'deterministic'}）：通过 {ratio_txt}，"
+            f"硬红线通过率 {_format_receipt_value(bm.get('hard_redline_pass_rate'), '%')}"
+        )
+    rows.append((
+        "L6-F 多目标优化与多工种会审",
+        _status_zh(l6f_status),
+        l6f_status,
+        "；".join(l6f_parts) if l6f_parts else _MISSING_LABEL,
+    ))
+
+    l6_tbl = doc.add_table(rows=1, cols=3)
+    l6_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    _set_table_borders(l6_tbl)
+    _style_table_header(l6_tbl.rows[0], ["专项阶段", "核验状态", "本地实测底账摘要"])
+    for idx, (stage_lbl, status_lbl, status_code, detail_txt) in enumerate(rows):
+        _fill_table_row(
+            l6_tbl.add_row(),
+            [stage_lbl, status_lbl, detail_txt],
+            zebra=(idx % 2 == 1),
+            status_col=1,
+            status_code=status_code,
+        )
+
+    doc.add_paragraph()
+
+    # Embed up to 3 representative verified L6-E cartography PNGs strictly inside `<project_dir>/harness_exports/cartography/`
+    embedded_count = 0
+    carto_candidates: list[tuple[dict[str, Any] | None, str]] = [
+        (cus if isinstance(cus, dict) else None, "附图 L6-E-1  控规分地块法定图则卡"),
+        (sec if isinstance(sec, dict) else None, "附图 L6-E-2  参数化街道横断面（U-Section）"),
+        (sdiag if isinstance(sdiag, dict) else None, "附图 L6-E-3  零漂移矢量空间结构意向图"),
+        (elev if isinstance(elev, dict) else None, "附图 L6-E-4  连续街景立面与天际线剖面"),
+    ]
+    for rec, base_cap in carto_candidates:
+        if embedded_count >= 3:
+            break
+        if not isinstance(rec, dict):
+            continue
+        png_bytes = _load_safe_cartography_png(project_dir, rec.get("png_path"))
+        if png_bytes is None:
+            continue
+        extra_title = str(rec.get("title") or rec.get("street_name") or "").strip()
+        caption = f"{base_cap}（{extra_title}）" if extra_title else base_cap
+        if _add_figure_from_bytes(doc, png_bytes, caption, width_in=5.7):
+            embedded_count += 1
+
+    return embedded_count
 
 
 def _inject_docx_gb45438_archive(docx_bytes: bytes, gb_meta: dict[str, Any]) -> bytes:
@@ -766,6 +1169,10 @@ def generate_full_report_docx(
                         ],
                         zebra=(pidx % 2 == 1),
                     )
+
+    # ── Grounded L6-A..L6-F Specialist Appendix & L6-E Cartography Figures ──
+    doc.add_page_break()
+    figure_count += _render_l6_specialist_appendix(doc, dossier, project_dir=project_dir)
 
     # ── Compliance, Deliverables Inventory & Disclaimers Appendix ──
     doc.add_page_break()

@@ -53,6 +53,7 @@ from desktop.backend.harness_sp1.store import (
     _encode,
     _init_tables,
     _now_iso,
+    parse_store_limit,
 )
 
 TRANSIT_ISOCHRONE_REV = "l6d-transit-isochrone.v1"
@@ -2306,26 +2307,8 @@ def solve_multimodal_transit_isochrone(
 
 
 def _parse_store_limit(limit: Any) -> int:
-    """Strictly validate list_feeds limit: reject bool, non-int floats, non-ASCII digits, <= 0, > 200."""
-    if isinstance(limit, bool):
-        raise StoreError("INVALID_LIMIT", status_code=400)
-    if isinstance(limit, int):
-        iv = limit
-    elif isinstance(limit, (float, Decimal)):
-        fv = float(limit)
-        if not math.isfinite(fv) or not fv.is_integer():
-            raise StoreError("INVALID_LIMIT", status_code=400)
-        iv = int(fv)
-    elif isinstance(limit, str):
-        s = limit.strip()
-        if not s or not (s.isascii() and s.isdigit()):
-            raise StoreError("INVALID_LIMIT", status_code=400)
-        iv = int(s)
-    else:
-        raise StoreError("INVALID_LIMIT", status_code=400)
-    if iv < 1 or iv > 200:
-        raise StoreError("INVALID_LIMIT", status_code=400)
-    return iv
+    """Strictly validate list_feeds limit in [1, 200] via centralized `parse_store_limit`."""
+    return parse_store_limit(limit, default=None)
 
 
 def _init_transit_feed_tables(db: duckdb.DuckDBPyConnection) -> None:

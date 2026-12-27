@@ -614,7 +614,7 @@ async function cognitionDelete<T>(
 }
 
 // ---------------------------------------------------------------------------
-// Public API Client Functions (All 12 Canonical Endpoints)
+// Public API Client Functions (All 14 Canonical Endpoints)
 // ---------------------------------------------------------------------------
 export function getCognitionOverview(
   projectId: string,
@@ -690,7 +690,7 @@ export function confirmDesignLocks(
 ): Promise<DesignLocksConfirmResponse> {
   return cognitionPost<DesignLocksConfirmResponse>(
     `${cognitionBase}/design-locks/confirm`,
-    payload,
+    { ...payload, confirmed_by: "human_ui" as const },
     signal,
   );
 }
@@ -736,7 +736,7 @@ export function upsertPlannerPreference(
 ): Promise<PlannerPreferenceUpsertResponse> {
   return cognitionPost<PlannerPreferenceUpsertResponse>(
     `${cognitionBase}/preferences`,
-    payload,
+    { ...payload, origin: "human_ui" as const },
     signal,
   );
 }

@@ -1359,6 +1359,7 @@ def solve_sunlight_and_fire(
     dt_h = step_min / 60.0
     effective_step_count: int | None = None
     primary_w_key = (decl_deg, start_h, end_h)
+    polar_low_by_day_key: dict[str, bool] = {}
 
     for (w_decl, w_start, w_end), grp in window_groups.items():
         grp_onsite: list[int] = grp["onsite"]
@@ -1378,6 +1379,10 @@ def solve_sunlight_and_fire(
             sill_h=sill_h,
             caster_pack=shared_caster_pack,
         )
+        w_noon_alt, _ = solar_position(site_lat_deg, w_decl, 12.0)
+        w_polar_low = (e_eff == 0 and w_noon_alt <= MIN_SOLAR_ALTITUDE_DEG)
+        for ek in grp["keys"]:
+            polar_low_by_day_key[ek] = w_polar_low
         for ti in grp_onsite:
             unobstructed_steps[ti] = p_steps[ti]
             blocker_hits[ti] = b_hits[ti]
@@ -1395,6 +1400,9 @@ def solve_sunlight_and_fire(
             for k in range(n_req_steps)
             if solar_position(site_lat_deg, decl_deg, start_h + (k + 0.5) * dt_h)[0] > MIN_SOLAR_ALTITUDE_DEG
         )
+
+    primary_polar_low_solar = (effective_step_count == 0 and noon_alt_deg <= MIN_SOLAR_ALTITUDE_DEG)
+    polar_low_by_day_key.setdefault(day_key, primary_polar_low_solar)
 
     # Optional West-facade afternoon solar exposure (13:00-17:00, alpha > 5 deg) for low latitudes (|lat| <= 28)
     west_exposure_by_idx: dict[int, float | None] = {ti: None for ti in target_indices}
@@ -1468,15 +1476,16 @@ def solve_sunlight_and_fire(
     sunlight_rows: list[dict[str, Any]] = []
     passed_count = 0
     blocked_count = 0
+    polar_insuff_count = 0
     min_sun_hours: float | None = None
     west_vals: list[float] = []
 
     for i in target_indices:
         b = all_bldgs[i]
+        target_req_h = onsite_req_by_idx[i]
+        target_day_key = onsite_day_by_idx[i]
+        is_polar_low = bool(polar_low_by_day_key.get(target_day_key, primary_polar_low_solar))
         pt_hours = [round(c * dt_h, 4) for c in unobstructed_steps[i]]
-        sun_h = round(min(pt_hours), 2) if pt_hours else 0.0
-        avg_h = round(sum(pt_hours) / len(pt_hours), 2) if pt_hours else 0.0
-        max_h = round(max(pt_hours), 2) if pt_hours else 0.0
 
         # Identify dominant equatorward blocker (most shadow hits, fallback to closest equatorward building)
         hits = blocker_hits[i]
@@ -1509,8 +1518,38 @@ def solve_sunlight_and_fire(
             if dom_b["height_m"] > 0.0:
                 spacing_ratio = round(dist_l / dom_b["height_m"], 3)
 
-        target_req_h = onsite_req_by_idx[i]
-        target_day_key = onsite_day_by_idx[i]
+        west_h = west_exposure_by_idx[i]
+        if west_h is not None:
+            west_vals.append(west_h)
+
+        if is_polar_low:
+            polar_insuff_count += 1
+            row_out: dict[str, Any] = {
+                "building_id": b["building_id"],
+                "name": b["name"],
+                "role": b["role"],
+                "sensitivity": b["sensitivity"],
+                "height_m": b["height_m"],
+                "is_residential": True,
+                "standard_day_evaluated": target_day_key,
+                "sunshine_hours": None,
+                "avg_sunshine_hours": None,
+                "max_sunshine_hours": None,
+                "west_facade_exposure_hours": west_h,
+                "sample_point_count": len(pt_hours),
+                "required_hours": target_req_h,
+                "spacing_ratio": spacing_ratio,
+                "dominant_blocker_id": dom_id,
+                "status": "insufficient_data",
+                "reason_code": "POLAR_LOW_SOLAR_ALTITUDE",
+            }
+            sunlight_rows.append(row_out)
+            continue
+
+        sun_h = round(min(pt_hours), 2) if pt_hours else 0.0
+        avg_h = round(sum(pt_hours) / len(pt_hours), 2) if pt_hours else 0.0
+        max_h = round(max(pt_hours), 2) if pt_hours else 0.0
+
         b_status = "ok" if sun_h + 1e-6 >= target_req_h else "blocked"
         if b_status == "ok":
             passed_count += 1
@@ -1518,10 +1557,6 @@ def solve_sunlight_and_fire(
             blocked_count += 1
         if min_sun_hours is None or sun_h < min_sun_hours:
             min_sun_hours = sun_h
-
-        west_h = west_exposure_by_idx[i]
-        if west_h is not None:
-            west_vals.append(west_h)
 
         sunlight_rows.append({
             "building_id": b["building_id"],
@@ -1546,6 +1581,8 @@ def solve_sunlight_and_fire(
         sunlight_status = "insufficient_data"
     elif blocked_count > 0:
         sunlight_status = "blocked"
+    elif polar_insuff_count > 0:
+        sunlight_status = "insufficient_data"
     else:
         sunlight_status = "ok"
     sunlight_west_max = round(max(west_vals), 2) if west_vals else None
@@ -1556,11 +1593,31 @@ def solve_sunlight_and_fire(
     offsite_rows: list[dict[str, Any]] = []
     offsite_impacted_count = 0
     offsite_blocked_count = 0
+    offsite_polar_insuff_count = 0
     unverified_impacted_ids: list[str] = []
 
     for ci in non_exempt_ctx:
         cb = all_bldgs[ci]
         target_req_h = offsite_req_by_idx[ci]
+        target_day_key = offsite_day_by_idx[ci]
+        if polar_low_by_day_key.get(target_day_key, primary_polar_low_solar):
+            offsite_polar_insuff_count += 1
+            offsite_rows.append({
+                "building_id": cb["building_id"],
+                "name": cb["name"],
+                "role": cb["role"],
+                "height_m": cb["height_m"],
+                "sensitivity": cb["sensitivity"],
+                "use_verified": cb["use_verified"],
+                "standard_day_evaluated": target_day_key,
+                "required_hours": target_req_h,
+                "baseline_hours": None,
+                "post_hours": None,
+                "delta_hours": None,
+                "status": "insufficient_data",
+                "violation_type": "POLAR_LOW_SOLAR_ALTITUDE",
+            })
+            continue
         b_pts = [c * dt_h for c in offsite_base_steps[ci]]
         p_pts = [c * dt_h for c in offsite_post_steps[ci]]
         base_h, post_h, delta_h, impacted, r_status, v_type = _classify_offsite_point_pairs(
@@ -1584,7 +1641,7 @@ def solve_sunlight_and_fire(
             "height_m": cb["height_m"],
             "sensitivity": cb["sensitivity"],
             "use_verified": cb["use_verified"],
-            "standard_day_evaluated": offsite_day_by_idx[ci],
+            "standard_day_evaluated": target_day_key,
             "required_hours": target_req_h,
             "baseline_hours": base_h,
             "post_hours": post_h,
@@ -1595,7 +1652,7 @@ def solve_sunlight_and_fire(
 
     if offsite_blocked_count > 0:
         offsite_status = "blocked"
-    elif unverified_impacted_ids:
+    elif unverified_impacted_ids or offsite_polar_insuff_count > 0:
         offsite_status = "insufficient_data"
     elif offsite_rows:
         offsite_status = "ok"
@@ -1749,6 +1806,9 @@ def solve_sunlight_and_fire(
     if blocked_reasons:
         overall_status = "blocked"
         reason_code = blocked_reasons[0] if len(blocked_reasons) == 1 else "SUNLIGHT_AND_FIRE_VIOLATION"
+    elif primary_polar_low_solar or polar_insuff_count > 0 or offsite_polar_insuff_count > 0:
+        overall_status = "insufficient_data"
+        reason_code = "POLAR_LOW_SOLAR_ALTITUDE"
     elif offsite_status == "insufficient_data":
         overall_status = "insufficient_data"
         reason_code = "UNVERIFIED_IMPACTED_CONTEXT"
@@ -1812,6 +1872,11 @@ def solve_sunlight_and_fire(
         "noon_shadow_factor": noon_shadow_factor,
         "sunlight": {
             "status": sunlight_status,
+            **(
+                {"reason_code": "POLAR_LOW_SOLAR_ALTITUDE"}
+                if (primary_polar_low_solar or polar_insuff_count > 0)
+                else {}
+            ),
             "passed_count": passed_count,
             "blocked_count": blocked_count,
             "min_sunshine_hours": min_sun_hours,

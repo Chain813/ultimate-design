@@ -19,10 +19,10 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 import json
 import math
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 from desktop.backend.deps import verify_session_token
 from desktop.backend.harness_district import (
@@ -50,6 +50,9 @@ router = APIRouter(
 )
 
 
+FiniteFloat = Annotated[float, Field(allow_inf_nan=False)]
+
+
 class StrictBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -60,7 +63,7 @@ class CapacityTransferBody(StrictBody):
     parcels: list[dict[str, Any]] | None = Field(default=None, max_length=300)
     population_per_100m2_res: float | None = Field(default=None, gt=0.0, le=50.0, allow_inf_nan=False)
     district_road_capacity_pcu_hr: float | None = Field(default=None, gt=0.0, le=1_000_000.0, allow_inf_nan=False)
-    supplied_facilities_m2: dict[str, float] | None = None
+    supplied_facilities_m2: dict[str, FiniteFloat] | None = None
     transfer_policy: Literal["tod_priority", "proportional_headroom", "min_height_impact"] | None = None
     auto_mode_share: float | None = Field(default=None, ge=0.05, le=0.95, allow_inf_nan=False)
     avg_occupancy: float | None = Field(default=None, ge=1.0, le=4.0, allow_inf_nan=False)
@@ -82,7 +85,7 @@ class NetworkSubdivisionBody(StrictBody):
     proximity_tolerance_m: float | None = Field(default=None, gt=0.0, le=200.0, allow_inf_nan=False)
     parcel_refs: list[str] | None = Field(default=None, max_length=200)
     split_axis: Literal["major", "along_major_axis", "minor", "along_minor_axis", "by_road_ref"] | None = None
-    split_ratios: list[float] | None = Field(default=None, max_length=50)
+    split_ratios: list[FiniteFloat] | None = Field(default=None, max_length=50)
     split_line_road_ref: str | None = Field(default=None, max_length=128)
     internal_road_width_m: float | None = Field(default=None, ge=0.0, le=100.0, allow_inf_nan=False)
     roads: list[dict[str, Any]] | None = Field(default=None, max_length=500)
@@ -104,8 +107,8 @@ class OwnershipRecordItemBody(StrictBody):
         "mixed_unknown",
     ]
     area_m2: float = Field(gt=0.0, le=100_000_000_000.0, allow_inf_nan=False)
-    household_count: int | None = Field(default=None, ge=0)
-    owner_count: int | None = Field(default=None, ge=0)
+    household_count: StrictInt | None = Field(default=None, ge=0, le=2**63 - 1)
+    owner_count: StrictInt | None = Field(default=None, ge=0, le=2**63 - 1)
     consent_rate_pct: float | None = Field(default=None, ge=0.0, le=100.0, allow_inf_nan=False)
     existing_gfa_m2: float | None = Field(default=None, ge=0.0, le=100_000_000_000.0, allow_inf_nan=False)
     source_ref: str | None = Field(default=None, max_length=200)
@@ -136,7 +139,7 @@ class RenewalProFormaBody(StrictBody):
     sale_price_per_m2: float | None = Field(default=None, ge=0.0, le=10_000_000.0, allow_inf_nan=False)
     annual_rent_per_m2: float | None = Field(default=None, ge=0.0, le=10_000_000.0, allow_inf_nan=False)
     discount_rate_pct: float | None = Field(default=None, ge=0.0, le=100.0, allow_inf_nan=False)
-    horizon_years: int | None = Field(default=None, ge=1, le=50)
+    horizon_years: StrictInt | None = Field(default=None, ge=1, le=50)
     min_target_irr_pct: float | None = Field(default=None, ge=-50.0, le=200.0, allow_inf_nan=False)
     government_subsidy_cny: float | None = Field(default=None, ge=0.0, le=1e14, allow_inf_nan=False)
     locked_max_far: float | None = Field(default=None, gt=0.0, le=30.0, allow_inf_nan=False)
@@ -146,11 +149,11 @@ class RenewalProFormaBody(StrictBody):
     transition_years: float | None = Field(default=None, ge=0.0, le=20.0, allow_inf_nan=False)
     infra_share_cny: float | None = Field(default=None, ge=0.0, le=1e14, allow_inf_nan=False)
     land_premium_cny: float | None = Field(default=None, ge=0.0, le=1e14, allow_inf_nan=False)
-    occupancy_curve: list[float] | None = Field(default=None, max_length=55)
+    occupancy_curve: list[FiniteFloat] | None = Field(default=None, max_length=55)
     opex_ratio_pct: float | None = Field(default=None, ge=0.0, le=100.0, allow_inf_nan=False)
     cap_rate_pct: float | None = Field(default=None, gt=0.0, le=100.0, allow_inf_nan=False)
-    phasing_weights: list[float] | None = Field(default=None, max_length=55)
-    absorption_weights: list[float] | None = Field(default=None, max_length=55)
+    phasing_weights: list[FiniteFloat] | None = Field(default=None, max_length=55)
+    absorption_weights: list[FiniteFloat] | None = Field(default=None, max_length=55)
     title: str | None = Field(default=None, max_length=120)
     note: str | None = Field(default=None, max_length=500)
     persist: StrictBool = True

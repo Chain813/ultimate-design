@@ -29,6 +29,7 @@ from __future__ import annotations
 from contextlib import closing
 from decimal import Decimal
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -83,8 +84,11 @@ from desktop.backend.harness_sp1.store import (
     _DB_LOCK,
     _check_ref,
     _db_path,
+    parse_store_limit,
 )
 from desktop.backend.project_layer_settings import _checked_file
+
+logger = logging.getLogger(__name__)
 
 PACK_ID = "pack_planning_cartography"
 CARTOGRAPHY_SUMMARY_REV = "l6e-cartography-summary.v1"
@@ -751,9 +755,7 @@ def list_cartography_artifacts_ro(
     Guarantees 0-byte SHA-256 unchanged on `harness-proposals.duckdb` (even when DB is missing).
     """
     pid = _check_ref(project_id, "INVALID_PROJECT_ID")
-    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 200:
-        raise StoreError("INVALID_LIMIT", status_code=400)
-    cap = min(100, limit)
+    cap = parse_store_limit(limit, default=None)
 
     counts: dict[str, int] = {
         "control_unit_sheet": 0,
@@ -820,8 +822,8 @@ def list_cartography_artifacts_ro(
                                 "no_access_segment_count": _opt_int(m.get("no_access_segment_count")),
                             },
                         })
-                except Exception:
-                    pass
+                except (duckdb.Error, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                    logger.warning("Failed to list control_unit_sheets for project %s: %s", pid, exc)
 
             # 2. Street Cross-Sections & Streetscape Elevations
             if _table_exists_ro(db, "street_section_designs"):
@@ -905,8 +907,8 @@ def list_cartography_artifacts_ro(
                             "download_urls": build_cartography_download_urls(pid, aid, fmts),
                             "metrics": metrics,
                         })
-                except Exception:
-                    pass
+                except (duckdb.Error, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                    logger.warning("Failed to list street_section_designs for project %s: %s", pid, exc)
 
             # 3. Structure Diagrams
             if _table_exists_ro(db, "structure_diagram_layouts"):
@@ -953,8 +955,8 @@ def list_cartography_artifacts_ro(
                                 "resolved_ref_count": _opt_int(zd.get("resolved_ref_count")),
                             },
                         })
-                except Exception:
-                    pass
+                except (duckdb.Error, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                    logger.warning("Failed to list structure_diagram_layouts for project %s: %s", pid, exc)
 
     items.sort(key=lambda it: (str(it.get("created_at") or ""), str(it.get("artifact_id") or "")), reverse=True)
     return {
@@ -1148,8 +1150,8 @@ def read_planning_cartography_summary_from_db_ro(
                         "result_digest": str(row[12]),
                         "created_at": str(row[13]),
                     }
-            except Exception:
-                pass
+            except (duckdb.Error, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                logger.warning("Failed to read control_unit_sheets summary for project %s: %s", pid, exc)
 
         if _has_table("street_section_designs"):
             for dk, count_key in (
@@ -1212,8 +1214,8 @@ def read_planning_cartography_summary_from_db_ro(
                                 "png_path": (arts.get("png") or {}).get("path") if isinstance(arts.get("png"), dict) else None,
                                 "created_at": str(row[6]),
                             }
-                except Exception:
-                    pass
+                except (duckdb.Error, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                    logger.warning("Failed to read street_section_designs (%s) summary for project %s: %s", dk, pid, exc)
 
         if _has_table("structure_diagram_layouts"):
             try:
@@ -1256,8 +1258,8 @@ def read_planning_cartography_summary_from_db_ro(
                         "result_digest": str(row[10]),
                         "created_at": str(row[11]),
                     }
-            except Exception:
-                pass
+            except (duckdb.Error, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                logger.warning("Failed to read structure_diagram_layouts summary for project %s: %s", pid, exc)
 
     total_count = sum(counts.values())
     return {
@@ -1772,7 +1774,7 @@ def _handle_compile_spatial_structure_diagram(ctx: ToolContext, args: dict[str, 
 
 
 def _handle_list_cartography_artifacts(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
-    limit = 30 if args.get("limit") is None else int(args["limit"])
+    limit = parse_store_limit(args.get("limit"), default=30)
     listing = list_cartography_artifacts_ro(ctx.project_dir, ctx.project_id, limit=limit)
     return {
         "status": "ok",
@@ -1941,7 +1943,7 @@ def register(registry: ToolRegistry) -> None:
             input_schema={
                 "type": "object",
                 "properties": {
-                    "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 100},
+                    "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 200},
                 },
                 "additionalProperties": False,
             },

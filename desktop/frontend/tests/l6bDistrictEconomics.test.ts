@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildParcelOwnershipQueryParams,
   extractDistrictRenewalOverlay,
   extractRuralConsolidationOverlay,
   formatBreakEvenFarStatus,
@@ -345,4 +346,30 @@ test("overlay color() renders ALL real L6-B backend layer names distinctly and m
     seenRgb.add(stroke.slice(0, 3).join(","));
   }
   assert.equal(seenRgb.size, aliasLayers.length, "each alias subdivision layer should have a distinct RGB color");
+
+  // Pruned unused hazard aliases must no longer map to L6-B crimson (only canonical hazard_zone_intrusion & protected_lock_collision)
+  for (const pruned of ["flood_intrusion", "geohazard_intrusion", "steep_slope_intrusion"]) {
+    assert.deepEqual(color(mkPoly({ layer: pruned }), "", false).slice(0, 3), genericDefault);
+  }
+});
+
+test("buildParcelOwnershipQueryParams forwards optional renewal_mode and consent_threshold_pct honestly", () => {
+  assert.deepEqual(buildParcelOwnershipQueryParams("proj_a"), { project_id: "proj_a" });
+  assert.deepEqual(
+    buildParcelOwnershipQueryParams("proj_a", { renewal_mode: "full_demolition", consent_threshold_pct: 90 }),
+    { project_id: "proj_a", renewal_mode: "full_demolition", consent_threshold_pct: 90 },
+  );
+  // Preserves explicit 0 threshold while omitting null/undefined/NaN
+  assert.deepEqual(
+    buildParcelOwnershipQueryParams("proj_a", { renewal_mode: "micro_renewal", consent_threshold_pct: 0 }),
+    { project_id: "proj_a", renewal_mode: "micro_renewal", consent_threshold_pct: 0 },
+  );
+  assert.deepEqual(
+    buildParcelOwnershipQueryParams("proj_a", { renewal_mode: "organic_mixed", consent_threshold_pct: null }),
+    { project_id: "proj_a", renewal_mode: "organic_mixed" },
+  );
+  assert.deepEqual(
+    buildParcelOwnershipQueryParams("proj_a", { consent_threshold_pct: Number.NaN }),
+    { project_id: "proj_a" },
+  );
 });

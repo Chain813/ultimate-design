@@ -74,11 +74,14 @@ import {
   extractThreeLinesOverlay,
   formatConditionsLockBadge,
   formatDuplicateHouseholds,
+  formatFetchErrorMessage,
+  formatHonestCount,
   formatL4Metric,
   formatL4Percent,
   formatOffsiteSunlightDelta,
   formatOperatorMetricValue,
   GLOBAL_SOLAR_DAY_OPTIONS,
+  isIgnorableFetchError,
   mergeOverlayCollections,
   normalizePlanningSubTab,
   parseOptionalGeoJson,
@@ -338,10 +341,59 @@ export function PlanningSolversPane({
     setBusy("");
     setError("");
     setNotice("");
+    setStandardDay("dahan");
+    setClimateZone("");
+    setRequiredHoursStr("");
+    setFireLaneWidthStr("4.0");
+    setIncludeWorkspaceBuildings(true);
+    setUntaggedContextPolicy("conservative_residential");
+    setIsOldCityRenewal(false);
     setSunFireResult(null);
+    setProjectType("urban_construction");
+    setFarmlandGeoText("");
+    setEcoGeoText("");
+    setUdbGeoText("");
     setThreeLinesResult(null);
+    setPopulationStr("");
+    setParkingStr("");
+    setUseViewCorridor(false);
+    setVpLon("");
+    setVpLat("");
+    setVpEyeH("1.6");
+    setLmLon("");
+    setLmLat("");
+    setLmH("45");
+    setCorridorWidthStr("30");
     setFabricResult(null);
+    setVillageName("");
+    setVillageCategory("jiju_tisheng");
+    setHomesteadCapStr("160");
+    setMaxFloorsStr("3");
+    setMaxHeightStr("");
+    setOccFarmlandStr("");
+    setSuppFarmlandStr("");
+    setOccPermFarmlandStr("0");
+    setCollectiveAreaStr("");
+    setVillageBoundaryText("");
+    setRegisterTree(false);
+    setHomesteads([
+      { id: "hs_1", household_id: "hh_01", footprint_m2: "140", floors: "2", height_m: "7.2", is_new: false },
+    ]);
+    setFacilities({
+      village_clinic: true,
+      elderly_daycare: true,
+      cultural_square: true,
+      sewage_treatment: true,
+      waste_sorting_station: true,
+      drinking_water_safe: true,
+    });
     setRuralResult(null);
+    setReclamationYieldStr("0.80");
+    setRuralPermPopStr("");
+    setElderlyPctStr("");
+    setHolidayPeakPopStr("");
+    setTownshipDistKmStr("");
+    setGeohazardBufStr("");
     setHasPrimarySchool(false);
     setRuralWaterCapStr("");
     setRuralSewageCapStr("");
@@ -349,6 +401,10 @@ export function PlanningSolversPane({
     setIdleHomesteadsGeoText("");
     setExistingFarmlandGeoText("");
     setConsolidatedFarmlandGeoText("");
+    setFloodGeoText("");
+    setGeohazardGeoText("");
+    setSteepSlopeGeoText("");
+    setProposedSitesGeoText("");
     setRuralConsResult(null);
     setCapTransferResult(null);
     setNetSubdivResult(null);
@@ -385,8 +441,15 @@ export function PlanningSolversPane({
         if (!signal?.aborted && activeProjectRef.current === reqProjectId) {
           setSavedPlans(Array.isArray(res?.items) ? res.items : []);
         }
-      } catch {
-        // Rural list may be empty or backend still initializing
+      } catch (e) {
+        if (activeProjectRef.current !== reqProjectId) return;
+        if (isIgnorableFetchError(e, signal)) {
+          if (!signal?.aborted && !isAbortError(e)) {
+            setSavedPlans([]);
+          }
+          return;
+        }
+        setError(formatFetchErrorMessage(e, "读取村庄规划历史记录失败"));
       }
     },
     [project.project],
@@ -397,21 +460,40 @@ export function PlanningSolversPane({
     if (!active) return;
     const reqProjectId = project.project;
     const ctrl = new AbortController();
-    listS4Parcels(reqProjectId, ctrl.signal)
-      .then((res) => {
-        if (!ctrl.signal.aborted && activeProjectRef.current === reqProjectId) {
-          setParcelsState({
-            projectId: reqProjectId,
-            items: Array.isArray(res?.parcels) ? res.parcels : [],
-          });
+    void (async () => {
+      const [parcelsOutcome, ruralOutcome] = await Promise.allSettled([
+        listS4Parcels(reqProjectId, ctrl.signal),
+        listRuralVillagePlans(reqProjectId, 30, ctrl.signal),
+      ]);
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
+      const loadErrors: string[] = [];
+      if (parcelsOutcome.status === "fulfilled") {
+        setParcelsState({
+          projectId: reqProjectId,
+          items: Array.isArray(parcelsOutcome.value?.parcels) ? parcelsOutcome.value.parcels : [],
+        });
+      } else if (isIgnorableFetchError(parcelsOutcome.reason, ctrl.signal)) {
+        if (!isAbortError(parcelsOutcome.reason)) {
+          setParcelsState({ projectId: reqProjectId, items: [] });
         }
-      })
-      .catch(() => {
-        // Project may rely directly on workspace DuckDB buildings/layers
-      });
-    void loadRuralPlans(ctrl.signal, reqProjectId);
+      } else {
+        loadErrors.push(formatFetchErrorMessage(parcelsOutcome.reason, "读取工程地块列表失败"));
+      }
+      if (ruralOutcome.status === "fulfilled") {
+        setSavedPlans(Array.isArray(ruralOutcome.value?.items) ? ruralOutcome.value.items : []);
+      } else if (isIgnorableFetchError(ruralOutcome.reason, ctrl.signal)) {
+        if (!isAbortError(ruralOutcome.reason)) {
+          setSavedPlans([]);
+        }
+      } else {
+        loadErrors.push(formatFetchErrorMessage(ruralOutcome.reason, "读取村庄规划历史记录失败"));
+      }
+      if (loadErrors.length > 0) {
+        setError(loadErrors.join("；"));
+      }
+    })();
     return () => ctrl.abort();
-  }, [active, project.project, loadRuralPlans]);
+  }, [active, project.project]);
 
   // Refresh planning conditions state ONLY (without re-fetching packs or clobbering selectedPackId)
   const refreshConditionsState = useCallback(
@@ -1356,7 +1438,12 @@ export function PlanningSolversPane({
                   <div className={statTile}>
                     <dt className={hint}>消防间距违规 / 车道净宽</dt>
                     <dd className="font-semibold">
-                      {sunFireResult.fire_separation?.violation_count ?? 0} 处 / {formatL4Metric(sunFireResult.fire_lane?.min_perimeter_clearance_m, " m", 1)}
+                      {formatHonestCount(
+                        sunFireResult.fire_separation?.violation_count,
+                        " 处",
+                        sunFireResult.fire_separation?.status,
+                      )}{" "}
+                      / {formatL4Metric(sunFireResult.fire_lane?.min_perimeter_clearance_m, " m", 1)}
                     </dd>
                   </div>
                 </dl>
@@ -1675,7 +1762,24 @@ export function PlanningSolversPane({
                   <StatusPill status={threeLinesResult.landuse_compatibility?.status} />
                 </div>
                 <p className={hint}>
-                  核查地块 {threeLinesResult.landuse_compatibility?.checked_parcels ?? 0} 个 · 阻断冲突 {threeLinesResult.landuse_compatibility?.conflict_count ?? 0} 处 · 预警 {threeLinesResult.landuse_compatibility?.warning_count ?? 0} 处
+                  核查地块{" "}
+                  {formatHonestCount(
+                    threeLinesResult.landuse_compatibility?.checked_parcels,
+                    " 个",
+                    threeLinesResult.landuse_compatibility?.status,
+                  )}{" "}
+                  · 阻断冲突{" "}
+                  {formatHonestCount(
+                    threeLinesResult.landuse_compatibility?.conflict_count,
+                    " 处",
+                    threeLinesResult.landuse_compatibility?.status,
+                  )}{" "}
+                  · 预警{" "}
+                  {formatHonestCount(
+                    threeLinesResult.landuse_compatibility?.warning_count,
+                    " 处",
+                    threeLinesResult.landuse_compatibility?.status,
+                  )}
                 </p>
                 {threeLinesResult.landuse_compatibility?.conflicts?.length > 0 && (
                   <ul className="space-y-1">
@@ -1794,7 +1898,13 @@ export function PlanningSolversPane({
                   <div className={statTile}>
                     <dt className={hint}>街道界面连续度</dt>
                     <dd className="font-semibold">
-                      {formatL4Percent(fabricResult.street_wall?.continuity_ratio, true, 1)}（道路 {fabricResult.street_wall?.road_count ?? 0} 条）
+                      {formatL4Percent(fabricResult.street_wall?.continuity_ratio, true, 1)}（道路{" "}
+                      {formatHonestCount(
+                        fabricResult.street_wall?.road_count,
+                        " 条",
+                        fabricResult.street_wall?.status,
+                      )}
+                      ）
                     </dd>
                   </div>
                   <div className={statTile}>
@@ -1823,7 +1933,15 @@ export function PlanningSolversPane({
                     ))}
                   </ul>
                 ) : (
-                  <p className={hint}>视廊穿透建筑：{fabricResult.view_corridor?.intrusion_count ?? 0} 栋。</p>
+                  <p className={hint}>
+                    视廊穿透建筑：
+                    {formatHonestCount(
+                      fabricResult.view_corridor?.intrusion_count,
+                      " 栋",
+                      fabricResult.view_corridor?.status,
+                    )}
+                    。
+                  </p>
                 )}
                 <p className={hint}>
                   公服人口基数：{formatL4Metric(fabricResult.public_facilities?.population, " 人", 0, "数据不足（未提供规划人口）")}
@@ -2376,7 +2494,15 @@ export function PlanningSolversPane({
                       <StatusPill status={ruralConsResult.hazard_avoidance?.status} />
                     </div>
                     <div className="mt-1 text-[11px] font-semibold">
-                      侵入 {ruralConsResult.hazard_avoidance ? (ruralConsResult.hazard_avoidance.violations?.length ?? 0) : "—"} 处 · 山洪 {formatL4Metric(ruralConsResult.hazard_avoidance?.checks?.flood_inundation?.overlap_area_m2, " ㎡", 1)}
+                      侵入{" "}
+                      {formatHonestCount(
+                        Array.isArray(ruralConsResult.hazard_avoidance?.violations)
+                          ? ruralConsResult.hazard_avoidance.violations.length
+                          : null,
+                        " 处",
+                        ruralConsResult.hazard_avoidance?.status,
+                      )}{" "}
+                      · 山洪 {formatL4Metric(ruralConsResult.hazard_avoidance?.checks?.flood_inundation?.overlap_area_m2, " ㎡", 1)}
                     </div>
                     {(ruralConsResult.hazard_avoidance?.checks?.geohazard?.overlap_area_m2 != null ||
                       ruralConsResult.hazard_avoidance?.checks?.steep_slope_gt25?.overlap_area_m2 != null) && (

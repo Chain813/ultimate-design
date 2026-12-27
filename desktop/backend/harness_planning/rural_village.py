@@ -48,6 +48,8 @@ from desktop.backend.harness_sp1.store import (
     _db_path,
     _encode,
     _init_tables,
+    _table_exists_ro,
+    parse_store_limit,
 )
 
 RURAL_VILLAGE_REV = "l4-rural-village.v1"
@@ -731,13 +733,14 @@ class RuralVillagePlanStore:
         }
 
     def list_plans(self, limit: int = 30) -> list[dict[str, Any]]:
-        cap = max(1, min(100, int(limit)))
+        cap = parse_store_limit(limit, default=None)
         with _DB_LOCK:
             path = _db_path(self.folder)
             if not path.exists():
                 return []
-            with closing(duckdb.connect(str(path), config=_DB_CONFIG)) as db:
-                _init_rural_tables(db)
+            with closing(duckdb.connect(str(path), read_only=True, config=_DB_CONFIG)) as db:
+                if not _table_exists_ro(db, "rural_village_plans"):
+                    return []
                 rows = db.execute(
                     """
                     SELECT plan_id, village_name, village_category, status, reason_code,

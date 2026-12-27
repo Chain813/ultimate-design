@@ -692,6 +692,12 @@ def _clean_actor(actor: Any, code: str) -> str:
     return actor.strip()[:64]
 
 
+def _require_human_ui_condition_actor(actor: Any) -> str:
+    if not isinstance(actor, str) or actor != "human_ui":
+        raise StoreError("HUMAN_ONLY_CONDITION_LOCK_SOVEREIGNTY", status_code=403)
+    return "human_ui"
+
+
 def _clean_note(note: Any) -> str | None:
     if note is None:
         return None
@@ -842,9 +848,9 @@ class PlanningConditionsLedgerStore:
         locked_by: str = "human_ui",
     ) -> dict[str, Any]:
         """Append a human-verified locked revision that hard-clamps downstream solvers."""
+        actor = _require_human_ui_condition_actor(locked_by)
         norm = normalize_conditions_dict(conditions)
         prov = _clean_provenance(provenance)
-        actor = _clean_actor(locked_by, "INVALID_LOCKED_BY")
         return self._insert_revision(
             status="locked",
             conditions=norm,
@@ -860,7 +866,7 @@ class PlanningConditionsLedgerStore:
         locked_by: str = "human_ui",
     ) -> dict[str, Any]:
         """Append an unlocked revision clearing active enforcement while preserving audit trail."""
-        actor = _clean_actor(locked_by, "INVALID_LOCKED_BY")
+        actor = _require_human_ui_condition_actor(locked_by)
         clean_note = _clean_note(note)
 
         with _DB_LOCK:

@@ -57,6 +57,7 @@ from desktop.backend.harness_sp1.store import (
     _encode,
     _init_tables,
     _now_iso,
+    parse_store_limit,
 )
 
 CAPACITY_TRANSFER_REV = "l6b-capacity-transfer.v1"
@@ -1070,9 +1071,7 @@ class DistrictCapacityTransferStore:
         return self.get_transfer(tid)
 
     def list_transfers(self, *, limit: int = 30) -> list[dict[str, Any]]:
-        if isinstance(limit, bool) or not isinstance(limit, int):
-            raise StoreError("INVALID_LIMIT")
-        cap = max(1, min(100, limit))
+        cap = parse_store_limit(limit, default=None)
         with _DB_LOCK:
             path = _db_path(self.folder)
             if not path.exists():

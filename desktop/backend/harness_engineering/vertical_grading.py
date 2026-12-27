@@ -22,6 +22,7 @@ from decimal import Decimal
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any
 from uuid import uuid4
 
@@ -55,6 +56,7 @@ from desktop.backend.harness_sp1.store import (
     _encode,
     _init_tables,
     _now_iso,
+    parse_store_limit,
 )
 from src.engines.map_relief import _read as _read_dem_geotiff
 
@@ -326,6 +328,23 @@ def _safe_json_dict(raw: Any) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+_DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
+
+
+def _validate_dem_path_lexical(raw_str: str) -> Path:
+    """Purely lexical DEM path guard run BEFORE any filesystem syscall (blocks UNC/SMB egress)."""
+    if len(raw_str) >= 2 and raw_str[0] in ("\\", "/") and raw_str[1] in ("\\", "/"):
+        raise ValueError("DEM_PATH_UNC_FORBIDDEN: 禁止读取 UNC 网络共享或 Windows 设备路径 DEM。")
+    if _DRIVE_RELATIVE_RE.match(raw_str):
+        raise ValueError("DEM_PATH_DRIVE_RELATIVE_FORBIDDEN: 禁止使用驱动器相对路径 DEM。")
+    p = Path(raw_str)
+    if (bool(p.drive) or bool(p.root)) and not p.is_absolute():
+        raise ValueError("DEM_PATH_DRIVE_RELATIVE_FORBIDDEN: 禁止使用驱动器相对路径 DEM。")
+    if ".." in p.parts:
+        raise ValueError("DEM_PATH_TRAVERSAL: DEM 文件路径不允许包含上级跳转（..）。")
+    return p
+
+
 def _validate_dem_path(dem_path: str | Path, *, allowed_root: str | Path | None = None) -> Path:
     if isinstance(dem_path, bool) or not isinstance(dem_path, (str, Path)):
         raise ValueError("INVALID_DEM_PATH: dem_path 必须为有效文件路径。")
@@ -333,9 +352,8 @@ def _validate_dem_path(dem_path: str | Path, *, allowed_root: str | Path | None 
     if not raw_str or "\x00" in raw_str:
         raise ValueError("INVALID_DEM_PATH: dem_path 包含空值或非法字符。")
 
-    p = Path(raw_str)
-    if ".." in p.parts:
-        raise ValueError("DEM_PATH_TRAVERSAL: DEM 文件路径不允许包含上级跳转（..）。")
+    # Lexical UNC / device / drive-relative / traversal guard BEFORE any FS syscall
+    p = _validate_dem_path_lexical(raw_str)
     for candidate in (p, *p.parents):
         if candidate.is_symlink() or candidate.is_junction():
             raise ValueError("DEM_PATH_SYMLINK_FORBIDDEN: 禁止读取符号链接或目录联接 DEM。")
@@ -354,6 +372,12 @@ def _validate_dem_path(dem_path: str | Path, *, allowed_root: str | Path | None 
 
     if not resolved.exists() or not resolved.is_file():
         raise ValueError(f"DEM_FILE_NOT_FOUND: 高程文件不存在或不可读 ({p.name})。")
+    try:
+        st = resolved.stat()
+    except OSError as exc:
+        raise ValueError("INVALID_DEM_PATH: 无法读取 DEM 文件元数据。") from exc
+    if st.st_nlink != 1:
+        raise ValueError("DEM_PATH_HARDLINK_FORBIDDEN: 禁止读取硬链接 DEM 文件。")
     return resolved
 
 
@@ -1903,9 +1927,7 @@ class TerrainGradingStore:
         }
 
     def list_plans(self, limit: int = 30) -> list[dict[str, Any]]:
-        if isinstance(limit, bool) or not isinstance(limit, int):
-            raise StoreError("INVALID_LIMIT")
-        cap = max(1, min(100, limit))
+        cap = parse_store_limit(limit, default=None)
         with _DB_LOCK:
             path = _db_path(self.folder)
             if not path.exists():

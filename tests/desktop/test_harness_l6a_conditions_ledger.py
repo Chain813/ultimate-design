@@ -852,3 +852,60 @@ def test_readonly_project_dir_never_creates_dirs_and_empty_override_skips_db_cre
     assert not (folder / "harness-proposals.duckdb").exists()
 
 
+def test_conditions_ledger_strict_human_ui_sovereignty_403(project_env):
+    _engine, folder, _ws, _ws_sha = project_env
+    store = PlanningConditionsLedgerStore(folder, PID)
+    db_file = folder / "harness-proposals.duckdb"
+
+    for bad_actor in ("agent", "ai", " human_ui ", "HUMAN_UI", "planner_a", "", None, 123):
+        with pytest.raises(StoreError) as exc_lock:
+            store.lock_conditions(
+                conditions={"max_far": 2.0},
+                locked_by=bad_actor,  # type: ignore[arg-type]
+            )
+        assert exc_lock.value.code == "HUMAN_ONLY_CONDITION_LOCK_SOVEREIGNTY"
+        assert exc_lock.value.status_code == 403
+
+        with pytest.raises(StoreError) as exc_unlock:
+            store.unlock_conditions(
+                note="attempt",
+                locked_by=bad_actor,  # type: ignore[arg-type]
+            )
+        assert exc_unlock.value.code == "HUMAN_ONLY_CONDITION_LOCK_SOVEREIGNTY"
+        assert exc_unlock.value.status_code == 403
+
+    assert not db_file.exists()
+
+    # Exact "human_ui" succeeds
+    lk = store.lock_conditions(conditions={"max_far": 2.0}, locked_by="human_ui")
+    assert lk["locked_by"] == "human_ui"
+    unlk = store.unlock_conditions(note="human unlock", locked_by="human_ui")
+    assert unlk["locked_by"] == "human_ui"
+
+
+def test_preexisting_stores_strict_c1_readonly_immutability(tmp_path):
+    import duckdb
+    from desktop.backend.harness_planning import PlanningReceiptStore, RuralVillagePlanStore
+    from desktop.backend.harness_s4.engine import MassingStudyStore
+    from desktop.backend.harness_sp1.store import _DB_CONFIG, _init_tables
+
+    proj_missing = tmp_path / "missing_db"
+    proj_missing.mkdir()
+    pid = "proj_c1_ro"
+    assert RuralVillagePlanStore(proj_missing, pid).list_plans() == []
+    assert PlanningReceiptStore(proj_missing, pid).list_receipts() == []
+    assert MassingStudyStore(proj_missing, pid).list_studies() == []
+    assert not (proj_missing / "harness-proposals.duckdb").exists()
+
+    # Existing DB containing ONLY SP1 base tables (lacking rural_village_plans, planning_solver_receipts, massing_studies)
+    proj_existing = tmp_path / "existing_db"
+    proj_existing.mkdir()
+    db_path = proj_existing / "harness-proposals.duckdb"
+    with duckdb.connect(str(db_path), config=_DB_CONFIG) as db:
+        _init_tables(db)
+    sha_before = sha256(db_path.read_bytes()).hexdigest()
+
+    assert RuralVillagePlanStore(proj_existing, pid).list_plans() == []
+    assert PlanningReceiptStore(proj_existing, pid).list_receipts() == []
+    assert MassingStudyStore(proj_existing, pid).list_studies() == []
+    assert sha256(db_path.read_bytes()).hexdigest() == sha_before

@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import type { Project } from "./contract";
 import { button, card, hint, input, insetCard, primary, row } from "./HarnessControls";
+import { formatFetchErrorMessage, isIgnorableFetchError } from "./l4Logic";
 import type { HarnessOverlay } from "./overlay";
 import {
   approveAgentCall,
@@ -155,6 +156,8 @@ export function AgentSessionPane({
   const timelineEndRef = useRef<HTMLDivElement | null>(null);
   const pushedOverlayRef = useRef<boolean>(false);
   const catalogLoadedForRef = useRef<string>("");
+  const activeProjectRef = useRef(project.project);
+  activeProjectRef.current = project.project;
 
   const activeModelValue =
     providerMode === "custom_openai" ? customModel.trim() : model;
@@ -191,21 +194,30 @@ export function AgentSessionPane({
 
   const refreshCatalogAndSessions = useCallback(
     async (signal?: AbortSignal) => {
-      try {
-        const [catRes, sessList] = await Promise.all([
-          getAgentToolCatalog(project.project, signal),
-          listAgentSessions(project.project, 20, signal).catch(() => []),
-        ]);
-        if (signal?.aborted) return;
-        setCatalog(catRes);
-        setSessions(sessList);
-        catalogLoadedForRef.current = project.project;
-      } catch (e) {
-        if (!signal?.aborted) {
-          setError(
-            e instanceof Error ? e.message : "未能读取自主规划工具目录",
-          );
+      const reqProjectId = project.project;
+      const [catOutcome, sessOutcome] = await Promise.allSettled([
+        getAgentToolCatalog(reqProjectId, signal),
+        listAgentSessions(reqProjectId, 20, signal),
+      ]);
+      if (signal?.aborted || activeProjectRef.current !== reqProjectId) return;
+      const loadErrors: string[] = [];
+      if (catOutcome.status === "fulfilled") {
+        setCatalog(catOutcome.value);
+        catalogLoadedForRef.current = reqProjectId;
+      } else if (!isIgnorableFetchError(catOutcome.reason, signal)) {
+        loadErrors.push(formatFetchErrorMessage(catOutcome.reason, "未能读取自主规划工具目录"));
+      }
+      if (sessOutcome.status === "fulfilled") {
+        setSessions(sessOutcome.value);
+      } else if (isIgnorableFetchError(sessOutcome.reason, signal)) {
+        if (!(sessOutcome.reason instanceof DOMException && sessOutcome.reason.name === "AbortError")) {
+          setSessions([]);
         }
+      } else {
+        loadErrors.push(formatFetchErrorMessage(sessOutcome.reason, "读取自主规划会话列表失败"));
+      }
+      if (loadErrors.length > 0) {
+        setError(loadErrors.join("；"));
       }
     },
     [project.project],

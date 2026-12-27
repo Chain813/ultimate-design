@@ -159,7 +159,7 @@ def test_locked_conditions_soil_cover_green_discount_and_remedies(tmp_path: Path
             "min_green_ratio_pct": 35.0,
             "parking_per_100m2": 1.0,
         },
-        locked_by="chief_planner",
+        locked_by="human_ui",
         note="法定规划条件锁定",
     )
 

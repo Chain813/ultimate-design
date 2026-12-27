@@ -319,3 +319,60 @@ def test_figures_http_routes_snapshot_list_image_export_delete(tmp_path: Path, m
     assert del_res.json()["deleted"] is True
     r_after = client.get("/api/v1/harness-figures/list", params={"project_id": "proj_http"})
     assert r_after.json()["count"] == 0
+
+
+def test_semantic_style_status_alerts_l6_layers_and_overlay_parity():
+    from desktop.backend.harness_figures.renderer import _semantic_style
+
+    sentinel = "#123456"
+
+    # 1. S4 massing_volume alert states MUST NOT be hijacked as blue Pareto
+    blocked_mv = _semantic_style({"kind": "massing_volume", "status": "blocked"}, sentinel)
+    assert blocked_mv[0] == "#DC2626", f"Expected crimson for blocked massing_volume, got {blocked_mv}"
+    assert blocked_mv[0] != "#0071E3"
+
+    insuff_mv = _semantic_style({"kind": "massing_volume", "status": "insufficient_data"}, sentinel)
+    assert insuff_mv[0] == "#CA7000", f"Expected amber for insufficient_data massing_volume, got {insuff_mv}"
+    assert insuff_mv[0] != "#0071E3"
+
+    # Explicit Pareto frontier layer remains #0071E3; non-alert massing_volume retains proposed blue
+    pareto_edge = _semantic_style({"layer": "pareto_frontier_building"}, sentinel)[0]
+    assert pareto_edge == "#0071E3"
+    ok_mv = _semantic_style({"kind": "massing_volume"}, sentinel)
+    assert ok_mv[0] == "#0071E3"
+
+    # 2. fire_rescue_pad is status-aware BEFORE generic "fire" crimson
+    pad_ok = _semantic_style({"layer": "fire_rescue_pad", "status": "ok"}, sentinel)
+    assert pad_ok[0] == "#059669" and pad_ok[1] == "#A7F3D0"
+    pad_blocked = _semantic_style({"layer": "fire_rescue_pad", "status": "blocked"}, sentinel)
+    assert pad_blocked[0] == "#DC2626" and pad_blocked[1] == "#FECACA"
+    pad_insuff = _semantic_style({"layer": "fire_rescue_pad", "status": "insufficient_data"}, sentinel)
+    assert pad_insuff[0] == "#CA7000"
+
+    # 3. Explicit crimson rules for slant_plane_breach, protected_lock_collision, landuse_incompatibility & severity="blocked"
+    for props in (
+        {"layer": "slant_plane_breach"},
+        {"layer": "protected_lock_collision"},
+        {"layer": "landuse_incompatibility"},
+        {"layer": "landuse_incompatibility", "severity": "blocked"},
+        {"kind": "massing_volume", "severity": "blocked"},
+    ):
+        edge, _face, _lw, _alpha, label = _semantic_style(props, sentinel)
+        assert edge == "#DC2626", f"Expected crimson for {props}, got {edge}"
+        assert label != "分析图层要素"
+
+    # 4. L6-B semantic strip/branch road rules BEFORE generic "road" blue
+    assert _semantic_style({"layer": "parcel_deducted_strip"}, sentinel)[0] == "#D97706"
+    assert _semantic_style({"layer": "road_widening_strip"}, sentinel)[0] == "#EA580C"
+    assert _semantic_style({"layer": "internal_branch_road"}, sentinel)[0] == "#F59E0B"
+
+    # 5. Shared 5 color-family parity with Track 3 (overlay.ts)
+    assert _semantic_style({"layer": "tod_concourse"}, sentinel)[0] == "#7C3AED"
+    assert _semantic_style({"layer": "basement_envelope"}, sentinel)[0] == "#0F766E"
+    vt_default = _semantic_style({"layer": "vitality_tidal_zone", "typology": "transitional_mixed"}, sentinel)
+    assert vt_default[0] == "#7C3AED" and vt_default[1] == "#DDD6FE"
+    assert _semantic_style({"layer": "inundation_hotspot", "severity": "high"}, sentinel)[0] == "#BE123C"
+    assert _semantic_style({"layer": "inundation_hotspot", "severity": "blocked"}, sentinel)[0] == "#BE123C"
+    assert _semantic_style({"layer": "inundation_hotspot", "severity": "moderate"}, sentinel)[0] == "#0284C7"
+    shadow_style = _semantic_style({"layer": "sunlight_shadow"}, sentinel)
+    assert shadow_style[0] == "#334155" and shadow_style[1] == "#CBD5E1"

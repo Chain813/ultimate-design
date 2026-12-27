@@ -1395,3 +1395,22 @@ def test_r1_empty_scene_ir_honest_insufficient_data_and_nan_bool_local_parcel_re
         }
         with pytest.raises(ValueError):
             evaluate_spatial_morphology_critic(buildings=bad_scene_sb)
+
+
+def test_pareto_frontier_buildings_emit_direct_layer_property():
+    parcel = _rect_wgs84(0.0, 0.0, 100.0, 90.0)
+    res = solve_pareto_massing_frontier(
+        parcel_ref="plot_layer_check",
+        parcel_geometry=parcel,
+        planning_conditions={"max_far": 2.2, "max_height_m": 36.0, "max_density_pct": 35.0},
+        max_evals=16,
+        seed=42,
+    )
+    assert res["status"] == "ok"
+    assert len(res["frontier_candidates"]) >= 1
+    feats = res["frontier_candidates"][0]["features"]["features"]
+    assert len(feats) >= 1
+    for feat in feats:
+        props = feat["properties"]
+        assert props["layer"] == "pareto_frontier_building"
+        assert props["kind"] == "massing_volume"

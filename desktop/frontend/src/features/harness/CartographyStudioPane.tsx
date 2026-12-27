@@ -166,7 +166,7 @@ export function CartographyStudioPane({
   const [sectionResult, setSectionResult] = useState<StreetSectionResponse | null>(null);
 
   // Card 3: Continuous Streetscape Elevation & Skyline
-  const [elevStreetName, setElevStreetName] = useState("人民大街");
+  const [elevStreetName, setElevStreetName] = useState("沿街主干道");
   const [elevRoadRef, setElevRoadRef] = useState("");
   const [elevSide, setElevSide] = useState<ElevationSide>("north");
   const [elevDepthStr, setElevDepthStr] = useState("45");
@@ -261,9 +261,46 @@ export function CartographyStudioPane({
     setBusy("");
     setError("");
     setNotice("");
+
+    // Reset Card 1–4 inputs & results cleanly on project switch
+    setSheetParcelRef("");
+    setSheetUnitCode("");
+    setSheetParcelName("");
+    setSheetLandUseCode("");
+    setSheetLandUseName("");
+    setSheetScaleStr("");
+    setSheetConditionsJson("");
+    setSheetGeometryJson("");
+    setSheetRoadsJson("");
     setSheetResult(null);
+
+    setSectionStreetName("规划支路一");
+    setSectionRoadClass("branch");
+    setSectionRedlineStr("18");
+    setSectionLeftSetbackStr("3");
+    setSectionRightSetbackStr("3");
+    setSectionLeftHeightStr("");
+    setSectionRightHeightStr("");
+    setSectionCommercial(false);
+    setSectionZones(cloneDefaultZones());
+    setSectionPipesJson("");
     setSectionResult(null);
+
+    setElevStreetName("沿街主干道");
+    setElevRoadRef("");
+    setElevSide("north");
+    setElevDepthStr("45");
+    setElevLockedHeightStr("");
+    setElevRoadGeomJson("");
+    setElevBuildingsJson("");
     setElevResult(null);
+
+    setDiagramKind("spatial_structure");
+    setDiagramTitle("片区空间结构意向图");
+    setDiagramScaleStr("");
+    setDiagramStrictRefs(true);
+    setDiagramSpecJson(DEFAULT_DIAGRAM_SPEC_JSON);
+    setDiagramBasemapJson("");
     setDiagramResult(null);
     setDiagramError("");
   }, [projectId, clearPreview]);

@@ -41,7 +41,7 @@ from desktop.backend.harness_cartography import (
 )
 from desktop.backend.harness_r0.scope import active_project
 from desktop.backend.harness_r0.spatial import _GEOM_ERRORS
-from desktop.backend.harness_sp1.store import StoreError
+from desktop.backend.harness_sp1.store import StoreError, parse_store_limit
 from desktop.backend.project_layer_settings import LayerConflict, _active_dir
 
 router = APIRouter(
@@ -317,11 +317,12 @@ def post_structure_diagram(body: StructureDiagramBody) -> dict[str, Any]:
 @router.get("/artifacts")
 def get_cartography_artifacts(
     project_id: str = Query(..., min_length=1, max_length=96),
-    limit: int = Query(default=30, ge=1, le=100),
+    limit: str | None = Query(None),
 ) -> dict[str, Any]:
     with _project_locked(project_id) as (_engine, pid, folder):
         try:
-            return list_cartography_artifacts_ro(folder, pid, limit=limit)
+            cap = parse_store_limit(limit, default=30)
+            return list_cartography_artifacts_ro(folder, pid, limit=cap)
         except StoreError as exc:
             raise HTTPException(exc.status_code, detail=exc.code) from exc
         except LayerConflict as exc:

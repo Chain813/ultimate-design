@@ -1437,3 +1437,99 @@ def test_stage2_http422_cache_invalidation_and_cross_scope_isolation(tmp_path: P
     finally:
         _close_engine(engine)
 
+
+def test_global_zoning_tool_passes_workspace_open_spaces_and_slope_geoms_and_router_strict_limits(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """Verify:
+    1) `evaluate_global_zoning_envelope` reads workspace `open_spaces` & `slope_geoms` matching router parity.
+    2) GET `/api/v1/harness-planning/rural-village/plans` & `/api/v1/harness-cartography/artifacts`
+       enforce strict HTTP 400 `INVALID_LIMIT` (1..200 + 4300-digit DoS guard).
+    3) Strict Pydantic `StrictInt` & `allow_inf_nan=False` reject bool/float/NaN on planning & district routes."""
+    import duckdb
+
+    engine, folder, ws_path, _ws_sha = _seed_workspace_project(tmp_path, monkeypatch)
+    try:
+        # Seed optional `open_spaces` and `slope_geoms` tables in workspace.duckdb
+        _close_engine(engine)
+        with duckdb.connect(str(ws_path)) as db:
+            db.execute("INSTALL spatial; LOAD spatial;")
+            db.execute("CREATE TABLE open_spaces (id VARCHAR, geom GEOMETRY);")
+            db.execute(
+                "INSERT INTO open_spaces VALUES ('os_1', ST_GeomFromText('POLYGON((104.0820 30.6690, 104.0828 30.6690, 104.0828 30.6698, 104.0820 30.6698, 104.0820 30.6690))'))"
+            )
+            db.execute("CREATE TABLE slope_geoms (id VARCHAR, slope_height_m DOUBLE, geom GEOMETRY);")
+            db.execute(
+                "INSERT INTO slope_geoms VALUES ('sl_1', 12.0, ST_GeomFromText('LINESTRING(104.0835 30.6690, 104.0835 30.6700)'))"
+            )
+        engine._get_connection(PID)
+
+        ext_reg = build_default_registry(include_extensions=True)
+        agent_tools = AgentToolRegistry(ext_reg, mode="general")
+        agent_tools.load_pack("pack_global_regulations")
+        snap = agent_tools.capture_turn_snapshot()
+        ctx = ToolContext(
+            project_dir=folder,
+            project_id=PID,
+            engine=engine,
+            permission_preset="balanced",
+        )
+        pipeline = ToolExecutionPipeline(ext_reg)
+        res = pipeline.execute(
+            "evaluate_global_zoning_envelope",
+            {"pack_id": "cn_southwest_mountain", "source": "workspace_buildings"},
+            ctx,
+            turn_snapshot=snap,
+        )
+        assert res["status"] in ("ok", "blocked"), res
+        op_map = {op["operator_id"]: op for op in res["result"]["operator_results"]}
+        # With workspace slope_geoms (and slope_height_m=12.0), OP9 MUST NOT report missing slope_geoms!
+        assert "slope_geoms" not in (op_map["OP9_CLIMATE_ARCADE_CANYON_AND_SLOPE_SAFETY"].get("missing_inputs") or [])
+
+        # HTTP router checks: strict 400 INVALID_LIMIT + StrictInt rejection
+        app = backend_main.create_app()
+        headers = {"X-UD-Token": "test-token"}
+        with TestClient(app) as client:
+            for ep in (
+                f"/api/v1/harness-planning/rural-village/plans?project_id={PID}",
+                f"/api/v1/harness-cartography/artifacts?project_id={PID}",
+            ):
+                for bad_lim in ("0", "201", "²", "9" * 5000):
+                    r_bad = client.get(f"{ep}&limit={bad_lim}", headers=headers)
+                    assert r_bad.status_code == 400, f"{ep}&limit={bad_lim[:16]}: {r_bad.status_code} {r_bad.text}"
+                    assert r_bad.json()["detail"] == "INVALID_LIMIT"
+                r_ok = client.get(f"{ep}&limit=200", headers=headers)
+                assert r_ok.status_code == 200, r_ok.text
+
+            # StrictInt rejects bool/float strings on planning & district routes (422)
+            r_bool_step = client.post(
+                "/api/v1/harness-planning/sunlight-fire",
+                headers=headers,
+                json={"project_id": PID, "step_minutes": True, "persist": False},
+            )
+            assert r_bool_step.status_code == 422
+
+            r_bool_hh = client.post(
+                "/api/v1/harness-district/ownership",
+                headers=headers,
+                json={
+                    "project_id": PID,
+                    "records": [{
+                        "parcel_id": "P1",
+                        "ownership_class": "state_owned_granted",
+                        "area_m2": 1000.0,
+                        "household_count": True,
+                    }],
+                },
+            )
+            assert r_bool_hh.status_code == 422
+
+            r_bool_hy = client.post(
+                "/api/v1/harness-district/renewal-proforma",
+                headers=headers,
+                json={"project_id": PID, "horizon_years": True, "persist": False},
+            )
+            assert r_bool_hy.status_code == 422
+    finally:
+        _close_engine(engine)

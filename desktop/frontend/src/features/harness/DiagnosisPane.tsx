@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Activity, Download, MapPin, ShieldCheck } from "lucide-react";
 import { button, card, hint, input, primary, row, section } from "./HarnessControls";
 import type { HarnessOverlay } from "./overlay";
@@ -35,6 +35,27 @@ export function DiagnosisPane({ project, active = true, onOverlay, onJumpToBackf
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
 
+  const activeProjectRef = useRef(project.project);
+  activeProjectRef.current = project.project;
+  const prevProjectRef = useRef(project.project);
+
+  // Reset all project-scoped S2 diagnosis state cleanly on project switch
+  useEffect(() => {
+    activeProjectRef.current = project.project;
+    if (prevProjectRef.current === project.project) return;
+    prevProjectRef.current = project.project;
+    setBufferM("0");
+    setTopPct("20");
+    setLowGviPct("15");
+    setUseAi(false);
+    setAiConsent(false);
+    setResult(null);
+    setSelectedRef("");
+    setBusy("");
+    setError("");
+    onOverlay(null);
+  }, [project.project, onOverlay]);
+
   const ready = Number.isInteger(project.version) && !!project.boundaryRevision;
   const staticActive = active && subTab === "static_s2";
 
@@ -54,11 +75,12 @@ export function DiagnosisPane({ project, active = true, onOverlay, onJumpToBackf
 
   async function handleRun() {
     if (!ready) return;
+    const reqProjectId = activeProjectRef.current;
     setBusy("正在运行定量诊断");
     setError("");
     try {
       const res = await runQuantitativeDiagnosis({
-        project_id: project.project,
+        project_id: reqProjectId,
         project_version: project.version!,
         boundary_revision: project.boundaryRevision!,
         buffer_m: Number(bufferM) || 0,
@@ -68,32 +90,36 @@ export function DiagnosisPane({ project, active = true, onOverlay, onJumpToBackf
         allow_remote_summary: useAi && aiConsent,
         public_data_confirmed: useAi && aiConsent,
       });
+      if (activeProjectRef.current !== reqProjectId) return;
       setResult(res);
       setSelectedRef("");
       onDiagnosisResult?.(res);
     } catch (e) {
+      if (activeProjectRef.current !== reqProjectId) return;
       setError(e instanceof Error ? e.message : "定量现状诊断未完成。");
     } finally {
-      setBusy("");
+      if (activeProjectRef.current === reqProjectId) setBusy("");
     }
   }
 
   async function handleExportMap() {
     if (!result || !ready) return;
+    const reqProjectId = activeProjectRef.current;
     setBusy("生成编号定位图");
     setError("");
     try {
       const blob = await downloadNumberedSurveyMap({
-        project_id: project.project,
+        project_id: reqProjectId,
         project_version: project.version!,
         boundary_revision: project.boundaryRevision!,
         survey_items: result.survey_items,
-        title: `Survey_${project.project}`,
+        title: `Survey_${reqProjectId}`,
       });
+      if (activeProjectRef.current !== reqProjectId) return;
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
-      link.download = `编号补调研定位图_${project.project}.png`;
+      link.download = `编号补调研定位图_${reqProjectId}.png`;
       document.body.appendChild(link);
       try {
         link.click();
@@ -102,9 +128,10 @@ export function DiagnosisPane({ project, active = true, onOverlay, onJumpToBackf
         window.setTimeout(() => URL.revokeObjectURL(url), 30000);
       }
     } catch (e) {
+      if (activeProjectRef.current !== reqProjectId) return;
       setError(e instanceof Error ? e.message : "导出定位图失败。");
     } finally {
-      setBusy("");
+      if (activeProjectRef.current === reqProjectId) setBusy("");
     }
   }
 

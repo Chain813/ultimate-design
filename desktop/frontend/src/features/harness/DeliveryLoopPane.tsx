@@ -30,6 +30,7 @@ import { ReportingStudioPane } from "./ReportingStudioPane";
 import { FigureGalleryPane } from "./FigureGalleryPane";
 import { CartographyStudioPane } from "./CartographyStudioPane";
 import { DELIVERY_SUBTABS, normalizeDeliverySubTab, type DeliverySubTab } from "./deliveryStudioLogic";
+import { formatFetchErrorMessage, isIgnorableFetchError } from "./l4Logic";
 import type { HarnessWorkspaceState, WorkstationSection } from "./workspaceState";
 
 interface Props {
@@ -85,19 +86,42 @@ export function DeliveryLoopPane({
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const activeProjectRef = useRef(project.project);
+  activeProjectRef.current = project.project;
 
   const loadSavedContext = async (signal?: AbortSignal) => {
+    const reqProjectId = project.project;
     setLoadingContext(true);
     try {
-      const [studiesRes, treeRes] = await Promise.all([
-        listS4Studies(project.project, 20, signal).catch(() => ({ project_id: project.project, items: [] as S4SavedStudy[] })),
-        listProposalTree(project.project, signal).catch(() => ({ project_id: project.project, items: [] as ProposalTreeNode[] })),
+      const [studiesOutcome, treeOutcome] = await Promise.allSettled([
+        listS4Studies(reqProjectId, 20, signal),
+        listProposalTree(reqProjectId, signal),
       ]);
-      if (signal?.aborted) return;
-      setSavedStudies(studiesRes.items || []);
-      setTreeNodes(treeRes.items || []);
+      if (signal?.aborted || activeProjectRef.current !== reqProjectId) return;
+      const loadErrors: string[] = [];
+      if (studiesOutcome.status === "fulfilled") {
+        setSavedStudies(studiesOutcome.value.items || []);
+      } else if (isIgnorableFetchError(studiesOutcome.reason, signal)) {
+        if (!(studiesOutcome.reason instanceof DOMException && studiesOutcome.reason.name === "AbortError")) {
+          setSavedStudies([]);
+        }
+      } else {
+        loadErrors.push(formatFetchErrorMessage(studiesOutcome.reason, "读取体块研究记录失败"));
+      }
+      if (treeOutcome.status === "fulfilled") {
+        setTreeNodes(treeOutcome.value.items || []);
+      } else if (isIgnorableFetchError(treeOutcome.reason, signal)) {
+        if (!(treeOutcome.reason instanceof DOMException && treeOutcome.reason.name === "AbortError")) {
+          setTreeNodes([]);
+        }
+      } else {
+        loadErrors.push(formatFetchErrorMessage(treeOutcome.reason, "读取方案谱系记录失败"));
+      }
+      if (loadErrors.length > 0) {
+        setError(loadErrors.join("；"));
+      }
     } finally {
-      if (!signal?.aborted) setLoadingContext(false);
+      if (!signal?.aborted && activeProjectRef.current === reqProjectId) setLoadingContext(false);
     }
   };
 

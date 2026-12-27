@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import type { StandardSolarDay } from "../src/features/harness/modelingClient.ts";
 import {
   buildBuildingSemanticEditOps,
   extractModelingOverlay,
@@ -222,4 +226,22 @@ test("DCC bridge badges, overlay semantic colors, file sizes, and Content-Dispos
     parseDownloadFilename("attachment; filename*=UTF-8''ud_sketchup_%E6%B5%8B%E8%AF%95.zip", "fallback.zip"),
     "ud_sketchup_测试.zip",
   );
+});
+
+test("modelingClient.ts StandardSolarDay matches all 5 backend global days and narrows buildSceneIr crs_mode", () => {
+  const allDays: StandardSolarDay[] = [
+    "dahan",
+    "dongzhi",
+    "winter_solstice_north",
+    "winter_solstice_south",
+    "equinox",
+  ];
+  assert.equal(allDays.length, 5);
+
+  const harnessDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/features/harness");
+  const modelingClientSrc = readFileSync(path.join(harnessDir, "modelingClient.ts"), "utf8");
+  for (const day of allDays) {
+    assert.ok(modelingClientSrc.includes(`"${day}"`), `modelingClient.ts must declare StandardSolarDay "${day}"`);
+  }
+  assert.ok(!modelingClientSrc.includes('"cgcs2000_geo"'), "buildSceneIr crs_mode must not include unsupported cgcs2000_geo");
 });

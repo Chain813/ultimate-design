@@ -5,6 +5,7 @@ import {
   type LockedConditionsMeta,
   type PlanningSolverStatus,
 } from "./planningClient";
+import { buildParcelOwnershipQueryParams } from "./l4Logic";
 
 export const districtBase = "/api/v1/harness-district";
 
@@ -546,13 +547,27 @@ export function runNetworkSubdivision(
   return apiPost<NetworkSubdivisionResponse>(`${districtBase}/network-subdivision`, payload, { signal });
 }
 
+export interface FetchParcelOwnershipOptions {
+  renewal_mode?: RenewalMode;
+  consent_threshold_pct?: number | null;
+}
+
 export function fetchParcelOwnership(
   projectId: string,
   signal?: AbortSignal,
+  options?: FetchParcelOwnershipOptions,
 ): Promise<ParcelOwnershipResponse> {
-  return apiGet<ParcelOwnershipResponse>(`${districtBase}/ownership`, { project_id: projectId }, { signal });
+  return apiGet<ParcelOwnershipResponse>(
+    `${districtBase}/ownership`,
+    buildParcelOwnershipQueryParams(projectId, options),
+    { signal },
+  );
 }
 
+/**
+ * Human UI Action ONLY (C7): backend `OwnershipUpsertBody` enforces `extra="forbid"`
+ * and `post_ownership_upsert` binds `verified_by="human_ui"` server-side.
+ */
 export function saveParcelOwnership(
   payload: ParcelOwnershipSaveRequest,
   signal?: AbortSignal,

@@ -84,6 +84,7 @@ from desktop.backend.harness_sp1.store import (
     _digest,
     _encode,
     _init_tables,
+    parse_store_limit,
 )
 from desktop.backend.project_layer_settings import _checked_file
 
@@ -212,6 +213,9 @@ _FORBIDDEN_KEY_TOKENS: frozenset[str] = frozenset({
     "latlng",
     "lonlat",
     "lnglat",
+    "easting",
+    "northing",
+    "utm",
 })
 
 _FORBIDDEN_COLLAPSED_KEYS: frozenset[str] = frozenset({
@@ -295,6 +299,9 @@ _NUMERIC_LITERAL_RE = re.compile(
 _UNSIGNED_INT_ID_RE = re.compile(r"^\d+$")
 _SPACE_SEP_DECIMAL_PAIR_RE = re.compile(
     r"^\s*[+-]?(?:\d+\.\d+|\.\d+)(?:[eE][+-]?\d+)?\s+[+-]?(?:\d+\.\d+|\.\d+)(?:[eE][+-]?\d+)?\s*$"
+)
+_SEMICOLON_SEP_DECIMAL_PAIR_RE = re.compile(
+    r"(?<![A-Za-z0-9_.+-])[+-]?(?:\d+\.\d+|\.\d+)(?:[eE][+-]?\d+)?\s*;\s*[+-]?(?:\d+\.\d+|\.\d+)(?:[eE][+-]?\d+)?(?![A-Za-z0-9_.+-])"
 )
 _COORD_PAIR_STR_RE = re.compile(
     rf"^\s*[\[\(]?\s*{_SCI_NUM}\s*,\s*{_SCI_NUM}(?:\s*,\s*{_SCI_NUM})*\s*[\]\)]?\s*$"
@@ -499,12 +506,31 @@ def assert_semantic_spec_no_raw_coords(spec: Any) -> None:
 
         if isinstance(node, Mapping):
             for raw_k, val in node.items():
+                if _is_raw_number(raw_k) or (
+                    isinstance(raw_k, numbers.Complex) and not isinstance(raw_k, bool)
+                ):
+                    raise ContractError(
+                        f"语义结构图禁止使用数值键 '{raw_k}' 夹带原始坐标（路径：{path}）。"
+                    )
                 k_str = str(raw_k)
-                k_norm = unicodedata.normalize("NFKC", k_str).strip().lower()
+                k_clean = unicodedata.normalize("NFKC", k_str).strip()
+                k_norm = k_clean.lower()
                 child_path = f"{path}.{k_str}" if path else k_str
                 if _is_forbidden_coord_key(k_str):
                     raise ContractError(
                         f"语义结构图禁止注入原始坐标键 '{k_str}'（路径：{child_path}），"
+                        "请改用底图真实实体语义引用（parcel_ref / road_ref / building_id / anchor_id）。"
+                    )
+                if (
+                    _NUMERIC_LITERAL_RE.fullmatch(k_clean)
+                    or _WKT_RE.search(k_clean)
+                    or _COORD_PAIR_STR_RE.fullmatch(k_clean)
+                    or _EMBEDDED_COORD_PAIR_RE.search(k_clean)
+                    or _SPACE_SEP_DECIMAL_PAIR_RE.fullmatch(k_clean)
+                    or _SEMICOLON_SEP_DECIMAL_PAIR_RE.search(k_clean)
+                ):
+                    raise ContractError(
+                        f"语义结构图禁止使用数值或坐标文本键 '{k_str[:48]}'（路径：{child_path}），"
                         "请改用底图真实实体语义引用（parcel_ref / road_ref / building_id / anchor_id）。"
                     )
                 if in_ref_field:
@@ -541,7 +567,11 @@ def assert_semantic_spec_no_raw_coords(spec: Any) -> None:
                 raise ContractError(
                     f"语义结构图禁止注入 WKT/EWKT 几何文本（路径：{path}）。"
                 )
-            if _COORD_PAIR_STR_RE.fullmatch(cleaned) or _EMBEDDED_COORD_PAIR_RE.search(cleaned):
+            if (
+                _COORD_PAIR_STR_RE.fullmatch(cleaned)
+                or _EMBEDDED_COORD_PAIR_RE.search(cleaned)
+                or _SEMICOLON_SEP_DECIMAL_PAIR_RE.search(cleaned)
+            ):
                 raise ContractError(
                     f"语义结构图禁止夹带原始经纬度/平面坐标文本 '{cleaned[:48]}'（路径：{path}）。"
                 )
@@ -2616,25 +2646,7 @@ def _safe_json_dict(raw: Any) -> dict[str, Any]:
 
 
 def _parse_store_limit(limit: Any) -> int:
-    if isinstance(limit, bool):
-        raise StoreError("INVALID_LIMIT", status_code=400)
-    if isinstance(limit, int):
-        iv = limit
-    elif isinstance(limit, (float, Decimal)):
-        fv = float(limit)
-        if not math.isfinite(fv) or not fv.is_integer():
-            raise StoreError("INVALID_LIMIT", status_code=400)
-        iv = int(fv)
-    elif isinstance(limit, str):
-        s = limit.strip()
-        if not s or not (s.isascii() and s.isdigit()):
-            raise StoreError("INVALID_LIMIT", status_code=400)
-        iv = int(s)
-    else:
-        raise StoreError("INVALID_LIMIT", status_code=400)
-    if iv <= 0:
-        raise StoreError("INVALID_LIMIT", status_code=400)
-    return min(100, iv)
+    return parse_store_limit(limit, default=None)
 
 
 def _validate_diagram_kind_store(kind: Any) -> str:

@@ -234,7 +234,7 @@ def test_unbalanced_renewal_blocks_and_flags_locked_far_gap(tmp_path: Path):
     ledger = PlanningConditionsLedgerStore(tmp_path, pid)
     ledger.lock_conditions(
         conditions={"max_far": 2.2, "max_height_m": 60.0},
-        locked_by="chief_planner_lin",
+        locked_by="human_ui",
         note="Statutory district regulatory plan cap",
     )
 
@@ -616,11 +616,11 @@ def test_ownership_and_proforma_stores_readonly_immutability_and_transactions(tm
                     "consent_rate_pct": 90.0,
                 },
             ],
-            verified_by="surveyor_wang",
+            verified_by="human_ui",
         )
     assert own_store.list_records() == []
 
-    # Empty verified_by, out-of-range consent_rate_pct, invalid area_m2 / household_count rejected
+    # Empty/non-human_ui verified_by, out-of-range consent_rate_pct, invalid area_m2 / household_count rejected
     for bad_records, bad_actor in [
         (
             [{
@@ -640,7 +640,7 @@ def test_ownership_and_proforma_stores_readonly_immutability_and_transactions(tm
                 "household_count": 0,
                 "consent_rate_pct": 105.0,
             }],
-            "surveyor_wang",
+            "human_ui",
         ),
         (
             [{
@@ -650,7 +650,7 @@ def test_ownership_and_proforma_stores_readonly_immutability_and_transactions(tm
                 "household_count": 0,
                 "consent_rate_pct": 90.0,
             }],
-            "surveyor_wang",
+            "human_ui",
         ),
         (
             [{
@@ -660,11 +660,31 @@ def test_ownership_and_proforma_stores_readonly_immutability_and_transactions(tm
                 "household_count": -1,
                 "consent_rate_pct": 90.0,
             }],
-            "surveyor_wang",
+            "human_ui",
         ),
     ]:
         with pytest.raises(StoreError):
             own_store.upsert_records(bad_records, verified_by=bad_actor)
+
+    # C7 Ownership Sovereignty: exact "human_ui" required (top-level AND per-item) -> 403
+    valid_own_item = {
+        "parcel_id": "P-SOV",
+        "ownership_class": "state_owned_granted",
+        "area_m2": 4_000.0,
+        "household_count": 0,
+        "consent_rate_pct": 100.0,
+    }
+    for bad_actor in ("agent", "ai", " human_ui ", "HUMAN_UI", "surveyor_wang", "", None):
+        with pytest.raises(StoreError) as exc_top:
+            own_store.upsert_records([valid_own_item], verified_by=bad_actor)  # type: ignore[arg-type]
+        assert exc_top.value.code == "HUMAN_ONLY_OWNERSHIP_SOVEREIGNTY"
+        assert exc_top.value.status_code == 403
+
+        if bad_actor is not None:
+            with pytest.raises(StoreError) as exc_item:
+                own_store.upsert_records([{**valid_own_item, "verified_by": bad_actor}], verified_by="human_ui")
+            assert exc_item.value.code == "HUMAN_ONLY_OWNERSHIP_SOVEREIGNTY"
+            assert exc_item.value.status_code == 403
 
     # 4. Valid upsert + update-on-conflict + read-only SHA-256 immutability after write
     saved = own_store.upsert_records(
@@ -685,7 +705,7 @@ def test_ownership_and_proforma_stores_readonly_immutability_and_transactions(tm
                 "consent_rate_pct": None,
             },
         ],
-        verified_by="surveyor_wang",
+        verified_by="human_ui",
     )
     assert len(saved) == 2
     assert own_store.get_record("P-01")["consent_rate_pct"] == pytest.approx(72.0)
@@ -702,11 +722,11 @@ def test_ownership_and_proforma_stores_readonly_immutability_and_transactions(tm
                 "consent_rate_pct": 88.0,
             }
         ],
-        verified_by="surveyor_li",
+        verified_by="human_ui",
     )
     rec2 = own_store.get_record("P-02")
     assert rec2["consent_rate_pct"] == pytest.approx(88.0)
-    assert rec2["verified_by"] == "surveyor_li"
+    assert rec2["verified_by"] == "human_ui"
 
     # 5. Save & reload RenewalProFormaStore model + verify read-only SHA-256 invariance
     inputs = _base_proforma_kwargs()
@@ -962,7 +982,7 @@ def test_stores_hardening_duplicates_malformed_json_limits_and_types(tmp_path: P
                     "consent_rate_pct": 90.0,
                 },
             ],
-            verified_by="surveyor_wang",
+            verified_by="human_ui",
         )
     assert dup_exc.value.code == "DUPLICATE_PARCEL_ID"
 
@@ -977,7 +997,7 @@ def test_stores_hardening_duplicates_malformed_json_limits_and_types(tmp_path: P
                     "consent_rate_pct": 100.0,
                 }
             ],
-            verified_by="surveyor_wang",
+            verified_by="human_ui",
         )
     assert non_str_exc.value.code == "INVALID_PARCEL_ID"
 
@@ -996,7 +1016,7 @@ def test_stores_hardening_duplicates_malformed_json_limits_and_types(tmp_path: P
                     "consent_rate_pct": 100.0,
                 }
             ],
-            verified_by="surveyor_wang",
+            verified_by="human_ui",
         )
     assert overflow_exc.value.code == "INVALID_AREA_M2"
 
@@ -1013,7 +1033,7 @@ def test_stores_hardening_duplicates_malformed_json_limits_and_types(tmp_path: P
             field: 2**63,
         }
         with pytest.raises(StoreError) as int_exc:
-            own_store.upsert_records([rec], verified_by="surveyor_wang")
+            own_store.upsert_records([rec], verified_by="human_ui")
         assert int_exc.value.code == code
 
     # 2. RenewalProFormaStore: duplicate model_id -> 409, overwrite=True works, limit validation, corrupt JSON safe
@@ -1058,10 +1078,12 @@ def test_stores_hardening_duplicates_malformed_json_limits_and_types(tmp_path: P
     )
     assert len(pf_store.list_models(limit=1)) == 1
     assert len(pf_store.list_models(limit=10)) == 2
-    for bad_limit in [True, False, 0, -1, 501, "10"]:
+    assert len(pf_store.list_models(limit="10")) == 2  # type: ignore[arg-type]
+    for bad_limit in [True, False, 0, -1, 201, 501, "abc", "²", "9" * 5000, 1.5, float("nan"), None]:
         with pytest.raises(StoreError) as lim_exc:
             pf_store.list_models(limit=bad_limit)  # type: ignore[arg-type]
         assert lim_exc.value.code == "INVALID_LIMIT"
+        assert lim_exc.value.status_code == 400
 
     # Corrupt JSON directly in DuckDB and verify read methods degrade safely without raising JSONDecodeError
     db_path = tmp_path / "harness-proposals.duckdb"

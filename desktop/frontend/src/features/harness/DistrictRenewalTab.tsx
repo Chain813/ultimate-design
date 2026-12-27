@@ -275,6 +275,10 @@ export function DistrictRenewalTab({
   const activeProjectRef = useRef(projectId);
   activeProjectRef.current = projectId;
   const prevProjectRef = useRef(projectId);
+  const renewalModeRef = useRef<RenewalMode>(renewalMode);
+  renewalModeRef.current = renewalMode;
+  const consentThresholdStrRef = useRef(consentThresholdStr);
+  consentThresholdStrRef.current = consentThresholdStr;
   const actionCtrlRef = useRef<AbortController | null>(null);
   const ownershipCtrlRef = useRef<AbortController | null>(null);
   const ownershipSeqRef = useRef(0);
@@ -336,11 +340,56 @@ export function DistrictRenewalTab({
     setError("");
     setNotice("");
     setLoadingOwnership(false);
+    // Reset ① Capacity Transfer inputs
+    setTransferPolicy("tod_priority");
+    setUnitCapStr("50000");
+    setRoadCapStr("");
+    setPopDensityStr("");
+    setCapParcels(buildDefaultCapParcels([]));
+    // Reset ② Network & Subdivision inputs
+    setNetOp("connect_dead_end");
+    setTargetRoadRef("road_dead_01");
+    setConnectToRoadRef("");
+    setNewRoadWidthStr("12");
+    setExistingWidthStr("12");
+    setProposedWidthStr("20");
+    setMinBuildableStr("400");
+    setChamferStr("5");
+    setParcelRefsStr("plot_01");
+    setSplitAxis("along_minor_axis");
+    setSplitRatiosStr("0.4, 0.6");
+    setSplitLineRoadRef("");
+    setInternalRoadWidthStr("10");
+    setNetPersist(true);
+    // Reset ③ Ownership Registry inputs & state
+    renewalModeRef.current = "organic_mixed";
+    consentThresholdStrRef.current = "";
+    setRenewalMode("organic_mixed");
+    setConsentThresholdStr("");
     setFragmentation(null);
     setOwnerRows([]);
-    setCapParcels(buildDefaultCapParcels([]));
-    setParcelRefsStr("plot_01");
+    // Reset ④ Urban Renewal Pro Forma inputs (all economic inputs blank per C3 honesty)
     setSiteAreaStr("10000");
+    setDemolishGfaStr("8000");
+    setRetainGfaStr("2000");
+    setNewBuildGfaStr("25000");
+    setResettlementGfaStr("");
+    setPublicHandoverGfaStr("");
+    setSelfHeldGfaStr("");
+    setUndergroundGfaStr("");
+    setRelocationCostStr("");
+    setRenovationCostStr("");
+    setNewBuildCostStr("");
+    setUndergroundCostStr("");
+    setSalePriceStr("");
+    setAnnualRentStr("");
+    setDiscountRateStr("");
+    setHorizonYearsStr("");
+    setMinIrrStr("");
+    setSubsidyStr("");
+    setLockedFarInputStr("");
+    setDebtRatioStr("");
+    setDebtRateStr("");
   }, [projectId]);
 
   // One-shot hydration when the active project's s4Parcels arrive asynchronously (never clobbers user edits)
@@ -360,6 +409,12 @@ export function DistrictRenewalTab({
   }, [projectId, s4Parcels]);
 
   const loadOwnershipRegistry = useCallback(async () => {
+    const rawThreshold = parseOptionalNumber(consentThresholdStrRef.current);
+    if (rawThreshold != null && (rawThreshold < 0 || rawThreshold > 100)) {
+      setError("法定同意率阈值须位于 0–100% 之间。");
+      setNotice("");
+      return;
+    }
     ownershipCtrlRef.current?.abort();
     const ctrl = new AbortController();
     ownershipCtrlRef.current = ctrl;
@@ -367,7 +422,10 @@ export function DistrictRenewalTab({
     const reqProjectId = projectId;
     setLoadingOwnership(true);
     try {
-      const res = await fetchParcelOwnership(reqProjectId, ctrl.signal);
+      const res = await fetchParcelOwnership(reqProjectId, ctrl.signal, {
+        renewal_mode: renewalModeRef.current,
+        ...(rawThreshold != null ? { consent_threshold_pct: rawThreshold } : {}),
+      });
       if (ctrl.signal.aborted || ownershipSeqRef.current !== seq || activeProjectRef.current !== reqProjectId) {
         return;
       }

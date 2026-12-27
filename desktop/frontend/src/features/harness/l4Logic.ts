@@ -17,6 +17,7 @@ import type {
 } from "./planningClient.ts";
 import type {
   CapacityTransferResponse,
+  FetchParcelOwnershipOptions,
   NetworkSubdivisionResponse,
   OwnershipClass,
   RelocationRiskTier,
@@ -557,6 +558,76 @@ export function formatCnyCost(value: number | null | undefined, missingLabel = "
 export function formatTokenCount(value: number | null | undefined, missingLabel = "未统计"): string {
   if (typeof value !== "number" || !Number.isFinite(value)) return missingLabel;
   return Math.round(value).toLocaleString("zh-CN");
+}
+
+/**
+ * C3 honest count formatter:
+ * - Returns `missingLabel` ("数据不足") whenever `status === "insufficient_data"` or `count` is null/undefined/non-finite.
+ * - Preserves genuine numeric `0` ONLY when `status !== "insufficient_data"` and `count` is finite `0`.
+ */
+export function formatHonestCount(
+  count: number | null | undefined,
+  unit = "",
+  status?: string | null,
+  missingLabel = "数据不足",
+): string {
+  if (String(status ?? "").trim().toLowerCase() === "insufficient_data") {
+    return missingLabel;
+  }
+  if (typeof count !== "number" || !Number.isFinite(count)) {
+    return missingLabel;
+  }
+  const normalized = Object.is(count, -0) ? 0 : Math.round(count);
+  return `${normalized}${unit}`;
+}
+
+/**
+ * Classify fetch errors that should be silently ignored during lazy background panel loads:
+ * - Aborted requests (`signal?.aborted` or `AbortError`)
+ * - Expected empty-history HTTP 404 (`status === 404` or 404 / Not Found error detail)
+ * Real auth/server/network errors (401/403/500/TypeError) ALWAYS return `false` so UI surfaces them.
+ */
+export function isIgnorableFetchError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (typeof err === "object" && err !== null) {
+    const obj = err as { name?: unknown; status?: unknown; statusCode?: unknown; message?: unknown };
+    if (obj.name === "AbortError") return true;
+    if (obj.status === 404 || obj.statusCode === 404) return true;
+    if (typeof obj.message === "string") {
+      const msg = obj.message.trim();
+      if (/\b404\b/i.test(msg) || /^not\s*found$/i.test(msg) || /(?:^|_)not_found\b/i.test(msg)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function formatFetchErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error) {
+    const msg = err.message.trim();
+    if (msg) return `${fallback}：${msg}`;
+  }
+  return fallback;
+}
+
+export function buildParcelOwnershipQueryParams(
+  projectId: string,
+  options?: FetchParcelOwnershipOptions,
+): Record<string, string | number | undefined> {
+  const params: Record<string, string | number | undefined> = {
+    project_id: projectId,
+  };
+  if (options?.renewal_mode) {
+    params.renewal_mode = options.renewal_mode;
+  }
+  if (
+    typeof options?.consent_threshold_pct === "number" &&
+    Number.isFinite(options.consent_threshold_pct)
+  ) {
+    params.consent_threshold_pct = options.consent_threshold_pct;
+  }
+  return params;
 }
 
 export function solverStatusTone(status: string | null | undefined): PlanningSolverStatus {

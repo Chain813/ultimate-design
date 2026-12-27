@@ -335,7 +335,7 @@ export function FigureGalleryPane({ project, map, active = true }: Props) {
             className={input + " flex-1"}
             value={snapshotTitle}
             onChange={(e) => setSnapshotTitle(e.currentTarget.value)}
-            placeholder="例如：长春片区现状三维鸟瞰"
+            placeholder="例如：片区现状三维鸟瞰"
           />
           <button
             type="button"

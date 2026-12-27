@@ -27,6 +27,7 @@ import binascii
 from contextlib import closing
 from decimal import Decimal
 import json
+import logging
 import math
 from pathlib import Path
 from typing import Any
@@ -89,6 +90,8 @@ from desktop.backend.harness_sp1.store import (
 )
 
 HEALTH_SCORECARD_REV = "l6d-health-scorecard.v1"
+
+logger = logging.getLogger(__name__)
 
 _SCORECARD_DIMENSIONS: tuple[str, ...] = (
     "transit_isochrone",
@@ -500,8 +503,8 @@ def read_urban_health_scorecard_from_db_ro(
                         "note": frow[9],
                         "created_at": str(frow[10]),
                     }
-            except Exception:
-                pass
+            except (duckdb.Error, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                logger.warning("Failed to read gtfs_transit_feeds summary for project %s: %s", pid, exc)
 
         # 2. health_check_assessments (latest non-insufficient_data per kind)
         if _has_table("health_check_assessments"):
@@ -539,8 +542,13 @@ def read_urban_health_scorecard_from_db_ro(
                             )
                         elif target_slot == "saved_scorecard":
                             saved_scorecard = _summarize_saved_scorecard_row(arow)
-                except Exception:
-                    pass
+                except (duckdb.Error, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                    logger.warning(
+                        "Failed to read health_check_assessments (%s) summary for project %s: %s",
+                        kind,
+                        pid,
+                        exc,
+                    )
 
         # 3. vitality_tidal_profiles (latest non-insufficient_data)
         if _has_table("vitality_tidal_profiles"):
@@ -561,8 +569,8 @@ def read_urban_health_scorecard_from_db_ro(
                     vitality_tidal = _summarize_vitality_tidal_row(
                         vrow, include_overlay=include_overlays
                     )
-            except Exception:
-                pass
+            except (duckdb.Error, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                logger.warning("Failed to read vitality_tidal_profiles summary for project %s: %s", pid, exc)
 
         # 4. morphology_epoch_snapshots (count + chronological metadata summaries)
         if _has_table("morphology_epoch_snapshots"):
@@ -592,8 +600,8 @@ def read_urban_health_scorecard_from_db_ro(
                         "has_landuse": er[5] is not None,
                         "created_at": str(er[6]),
                     })
-            except Exception:
-                pass
+            except (duckdb.Error, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                logger.warning("Failed to read morphology_epoch_snapshots summary for project %s: %s", pid, exc)
 
     dim_map: dict[str, dict[str, Any] | None] = {
         "transit_isochrone": transit_isochrone,

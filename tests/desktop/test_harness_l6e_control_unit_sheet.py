@@ -226,7 +226,7 @@ def test_locked_l6a_conditions_verbatim_and_missing_honesty(tmp_path: Path) -> N
             "min_setback_m": 0.0,  # real explicit 0 must NOT be turned into 未核定（待补录）
             "required_facilities_m2": {"kindergarten_m2": 3200.0},
         },
-        locked_by="chief_planner",
+        locked_by="human_ui",
         note="成都市规划条件通知书 [2026]018",
     )
 
@@ -738,7 +738,7 @@ def test_b2_per_field_lock_provenance_and_road_setbacks_alias_canonicalization(t
             "road_setbacks_m": {"主干路": 14.0},
             "required_facilities_m2": {"kindergarten_m2": 3200.0},
         },
-        locked_by="chief_planner",
+        locked_by="human_ui",
     )
 
     res = compile_control_unit_sheet(

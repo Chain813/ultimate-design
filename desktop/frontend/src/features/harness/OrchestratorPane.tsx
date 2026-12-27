@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pause, Play, RefreshCw, Square } from "lucide-react";
 import type { Project } from "./contract";
 import { button, card, hint, input, insetCard, primary, row, section, statTile } from "./HarnessControls";
@@ -23,8 +23,11 @@ import {
   canCancelPipelineRun,
   canResumePipelineRun,
   formatCnyCost,
+  formatFetchErrorMessage,
+  formatHonestCount,
   formatL4Metric,
   formatTokenCount,
+  isIgnorableFetchError,
   pipelineDisplayLabel,
   pipelineStatusLabel,
   PROVIDER_MODE_LABELS,
@@ -114,6 +117,40 @@ export function OrchestratorPane({ project, active = true, initialSubTab, launch
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
+  const activeProjectRef = useRef(project.project);
+  activeProjectRef.current = project.project;
+  const prevProjectRef = useRef(project.project);
+  const actionCtrlRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      actionCtrlRef.current?.abort();
+      actionCtrlRef.current = null;
+    };
+  }, []);
+
+  // Reset all project-scoped orchestrator state cleanly on project switch
+  useEffect(() => {
+    activeProjectRef.current = project.project;
+    if (prevProjectRef.current === project.project) return;
+    prevProjectRef.current = project.project;
+    actionCtrlRef.current?.abort();
+    actionCtrlRef.current = null;
+    setProvidersInfo(null);
+    setPipelines(DEFAULT_PIPELINES);
+    setSelectedPipeline("urban_renewal_full");
+    setProviderMode("auto");
+    setPauseAfterStepStr("");
+    setAllowRemoteConsent(false);
+    setPublicDataConfirmed(false);
+    setRuns([]);
+    setActiveRun(null);
+    setLedger(null);
+    setBusy("");
+    setError("");
+    setNotice("");
+  }, [project.project]);
+
   useEffect(() => {
     if (initialSubTab === "ledger") setSubView("ledger");
     else if (initialSubTab === "agent") {
@@ -127,33 +164,55 @@ export function OrchestratorPane({ project, active = true, initialSubTab, launch
 
   const refreshAll = useCallback(
     async (signal?: AbortSignal) => {
-      try {
-        const [provRes, pipeRes, runsRes, ledgerRes] = await Promise.all([
-          listCoreProviders(project.project, signal).catch(() => null),
-          listCorePipelines(project.project, signal).catch(() => null),
-          listOrchestratorRuns(project.project, 20, signal).catch(() => null),
-          getCoreLedger(project.project, 30, 30, signal).catch(() => null),
-        ]);
-        if (signal?.aborted) return;
-        if (provRes) setProvidersInfo(provRes);
-        if (Array.isArray(pipeRes?.pipelines) && pipeRes.pipelines.length > 0) {
-          setPipelines(pipeRes.pipelines);
+      const reqProjectId = project.project;
+      const [provOutcome, pipeOutcome, runsOutcome, ledgerOutcome] = await Promise.allSettled([
+        listCoreProviders(reqProjectId, signal),
+        listCorePipelines(reqProjectId, signal),
+        listOrchestratorRuns(reqProjectId, 20, signal),
+        getCoreLedger(reqProjectId, 30, 30, signal),
+      ]);
+      if (signal?.aborted || activeProjectRef.current !== reqProjectId) return;
+
+      const loadErrors: string[] = [];
+
+      if (provOutcome.status === "fulfilled") {
+        if (provOutcome.value) setProvidersInfo(provOutcome.value);
+      } else if (!isIgnorableFetchError(provOutcome.reason, signal)) {
+        loadErrors.push(formatFetchErrorMessage(provOutcome.reason, "读取模型通道失败"));
+      }
+
+      if (pipeOutcome.status === "fulfilled") {
+        if (Array.isArray(pipeOutcome.value?.pipelines) && pipeOutcome.value.pipelines.length > 0) {
+          setPipelines(pipeOutcome.value.pipelines);
         }
-        if (Array.isArray(runsRes?.items)) {
-          setRuns(runsRes.items);
-          if (runsRes.items.length > 0) {
+      } else if (!isIgnorableFetchError(pipeOutcome.reason, signal)) {
+        loadErrors.push(formatFetchErrorMessage(pipeOutcome.reason, "读取编排流水线失败"));
+      }
+
+      if (runsOutcome.status === "fulfilled") {
+        if (Array.isArray(runsOutcome.value?.items)) {
+          const items = runsOutcome.value.items;
+          setRuns(items);
+          if (items.length > 0) {
             setActiveRun((cur) => {
-              if (!cur) return runsRes.items[0];
-              const match = runsRes.items.find((r) => r.run_id === cur.run_id);
+              if (!cur) return items[0];
+              const match = items.find((r) => r.run_id === cur.run_id);
               return match ? { ...cur, ...match, trace_events: cur.trace_events } : cur;
             });
           }
         }
-        if (ledgerRes) setLedger(ledgerRes);
-      } catch (e) {
-        if (!signal?.aborted) {
-          setError(e instanceof Error ? e.message : "读取智能体编排服务状态失败");
-        }
+      } else if (!isIgnorableFetchError(runsOutcome.reason, signal)) {
+        loadErrors.push(formatFetchErrorMessage(runsOutcome.reason, "读取编排运行记录失败"));
+      }
+
+      if (ledgerOutcome.status === "fulfilled") {
+        if (ledgerOutcome.value) setLedger(ledgerOutcome.value);
+      } else if (!isIgnorableFetchError(ledgerOutcome.reason, signal)) {
+        loadErrors.push(formatFetchErrorMessage(ledgerOutcome.reason, "读取费用台账失败"));
+      }
+
+      if (loadErrors.length > 0) {
+        setError(loadErrors.join("；"));
       }
     },
     [project.project],
@@ -172,6 +231,10 @@ export function OrchestratorPane({ project, active = true, initialSubTab, launch
   );
 
   const handleStartRun = async (forcePauseStep?: number | null) => {
+    const reqProjectId = activeProjectRef.current;
+    actionCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    actionCtrlRef.current = ctrl;
     setBusy("正在启动多技能规划编排");
     setError("");
     setNotice("");
@@ -183,76 +246,115 @@ export function OrchestratorPane({ project, active = true, initialSubTab, launch
           ? Math.max(0, Math.floor(Number(pauseAfterStepStr)))
           : null;
 
-      const created = await startOrchestratorRun({
-        project_id: project.project,
-        pipeline_id: selectedPipeline,
-        provider_mode: providerMode,
-        pause_after_step: parsedPause,
-        allow_remote_summary: allowRemoteConsent,
-        public_data_confirmed: publicDataConfirmed,
-      });
+      const created = await startOrchestratorRun(
+        {
+          project_id: reqProjectId,
+          pipeline_id: selectedPipeline,
+          provider_mode: providerMode,
+          pause_after_step: parsedPause,
+          allow_remote_summary: allowRemoteConsent,
+          public_data_confirmed: publicDataConfirmed,
+        },
+        ctrl.signal,
+      );
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setActiveRun(created);
       setNotice(
         created.status === "paused"
           ? `已在检查点暂停（运行 ${created.run_id.slice(0, 12)}，已完成 ${created.step_index}/${created.total_steps} 步），核验后可继续执行。`
           : `编排运行已更新：${pipelineStatusLabel(created.status)}（${created.run_id.slice(0, 12)}）。`,
       );
-      await refreshAll();
+      await refreshAll(ctrl.signal);
     } catch (e) {
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setError(e instanceof Error ? e.message : "启动规划编排失败");
     } finally {
-      setBusy("");
+      if (actionCtrlRef.current === ctrl) {
+        actionCtrlRef.current = null;
+        setBusy("");
+      }
     }
   };
 
   const handleResumeRun = async (runId: string) => {
+    const reqProjectId = activeProjectRef.current;
+    actionCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    actionCtrlRef.current = ctrl;
     setBusy("正在从持久化检查点恢复运行");
     setError("");
     setNotice("");
     try {
-      const resumed = await resumeOrchestratorRun(runId, {
-        project_id: project.project,
-        pause_after_step: null,
-        provider_mode: providerMode,
-        allow_remote_summary: allowRemoteConsent,
-        public_data_confirmed: publicDataConfirmed,
-      });
+      const resumed = await resumeOrchestratorRun(
+        runId,
+        {
+          project_id: reqProjectId,
+          pause_after_step: null,
+          provider_mode: providerMode,
+          allow_remote_summary: allowRemoteConsent,
+          public_data_confirmed: publicDataConfirmed,
+        },
+        ctrl.signal,
+      );
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setActiveRun(resumed);
       setNotice(`已从检查点恢复运行（${pipelineStatusLabel(resumed.status)}）。`);
-      await refreshAll();
+      await refreshAll(ctrl.signal);
     } catch (e) {
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setError(e instanceof Error ? e.message : "恢复编排运行失败");
     } finally {
-      setBusy("");
+      if (actionCtrlRef.current === ctrl) {
+        actionCtrlRef.current = null;
+        setBusy("");
+      }
     }
   };
 
   const handleCancelRun = async (runId: string) => {
+    const reqProjectId = activeProjectRef.current;
+    actionCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    actionCtrlRef.current = ctrl;
     setBusy("正在取消编排任务");
     setError("");
     setNotice("");
     try {
-      const cancelled = await cancelOrchestratorRun(runId, project.project);
+      const cancelled = await cancelOrchestratorRun(runId, reqProjectId, ctrl.signal);
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setActiveRun(cancelled);
       setNotice(`已取消编排运行 ${runId.slice(0, 12)}。`);
-      await refreshAll();
+      await refreshAll(ctrl.signal);
     } catch (e) {
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setError(e instanceof Error ? e.message : "取消编排任务失败");
     } finally {
-      setBusy("");
+      if (actionCtrlRef.current === ctrl) {
+        actionCtrlRef.current = null;
+        setBusy("");
+      }
     }
   };
 
   const handleInspectRun = async (runId: string) => {
+    const reqProjectId = activeProjectRef.current;
+    actionCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    actionCtrlRef.current = ctrl;
     setBusy("正在读取检查点与追踪详情");
     setError("");
     try {
-      const detail = await getOrchestratorRun(runId, project.project);
+      const detail = await getOrchestratorRun(runId, reqProjectId, ctrl.signal);
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setActiveRun(detail);
     } catch (e) {
+      if (ctrl.signal.aborted || activeProjectRef.current !== reqProjectId) return;
       setError(e instanceof Error ? e.message : "读取运行详情失败");
     } finally {
-      setBusy("");
+      if (actionCtrlRef.current === ctrl) {
+        actionCtrlRef.current = null;
+        setBusy("");
+      }
     }
   };
 
@@ -615,11 +717,11 @@ export function OrchestratorPane({ project, active = true, initialSubTab, launch
             <dl className="grid grid-cols-3 gap-1.5 tabular-nums">
               <div className={statTile}>
                 <dt className={hint}>调用次数</dt>
-                <dd className="font-semibold">{formatTokenCount(ledger?.total_calls, "0")}</dd>
+                <dd className="font-semibold">{formatTokenCount(ledger?.total_calls, "数据不足")}</dd>
               </div>
               <div className={statTile}>
                 <dt className={hint}>累计 Token</dt>
-                <dd className="font-semibold">{formatTokenCount(ledger?.total_tokens, "0")}</dd>
+                <dd className="font-semibold">{formatTokenCount(ledger?.total_tokens, "数据不足")}</dd>
               </div>
               <div className={statTile}>
                 <dt className={hint}>估算费用 (CNY)</dt>
@@ -628,7 +730,9 @@ export function OrchestratorPane({ project, active = true, initialSubTab, launch
             </dl>
             {ledger?.avg_latency_ms != null && (
               <p className={hint + " tabular-nums"}>
-                平均响应耗时 {formatL4Metric(ledger.avg_latency_ms, " ms", 0)} · 成功 {ledger.ok_calls ?? 0} / 异常 {ledger.error_calls ?? 0}
+                平均响应耗时 {formatL4Metric(ledger.avg_latency_ms, " ms", 0)} · 成功{" "}
+                {formatHonestCount(ledger.ok_calls, "", undefined, "—")} / 异常{" "}
+                {formatHonestCount(ledger.error_calls, "", undefined, "—")}
               </p>
             )}
           </div>

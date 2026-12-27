@@ -440,7 +440,7 @@ def test_streetscape_elevation_projects_roles_roofs_skyline_and_locked_height_li
     ledger = PlanningConditionsLedgerStore(tmp_path, pid)
     ledger.lock_conditions(
         conditions={"max_height_m": 40.0, "landuse_code": "B1"},
-        locked_by="chief_planner",
+        locked_by="human_ui",
         note="历史风貌协调区限高40米",
     )
 
@@ -791,7 +791,7 @@ def test_street_section_store_crud_409_400_corrupt_json_and_ro_immutability(tmp_
 def test_streetscape_elevation_sides_featurecollection_partial_heights_and_ro_locked_lookup(tmp_path: Path) -> None:
     pid = "proj_l6e_sides"
     ledger = PlanningConditionsLedgerStore(tmp_path, pid)
-    ledger.lock_conditions(conditions={"max_height_m": 25.0}, locked_by="reviewer")
+    ledger.lock_conditions(conditions={"max_height_m": 25.0}, locked_by="human_ui")
     db_file = _db_path(tmp_path)
     db_sha_before = _file_sha256(db_file)
 

@@ -50,7 +50,7 @@ from desktop.backend.harness_cognition import (
 )
 from desktop.backend.harness_r0.scope import active_project
 from desktop.backend.harness_r0.spatial import _GEOM_ERRORS
-from desktop.backend.harness_sp1.store import StoreError
+from desktop.backend.harness_sp1.store import StoreError, parse_store_limit
 from desktop.backend.project_layer_settings import LayerConflict, _active_dir
 
 router = APIRouter(
@@ -129,7 +129,7 @@ class ConfirmDesignLocksBody(StrictBody):
     project_id: str = Field(min_length=1, max_length=96)
     locks: list[dict[str, Any]] = Field(min_length=1, max_length=100)
     source_diff_id: str | None = Field(default=None, min_length=1, max_length=128)
-    confirmed_by: str = Field(default="human_ui", min_length=1, max_length=64)
+    confirmed_by: str = Field(..., min_length=1, max_length=64)
 
 
 class RebalanceDesignLocksBody(StrictBody):
@@ -165,18 +165,8 @@ class BenchmarkRunBody(StrictBody):
 
 
 def _parse_query_limit(raw: str | None, *, default: int) -> int:
-    """Strictly validate query `limit` in [1, 200], raising HTTP 400 `INVALID_LIMIT`
-    for non-ASCII digits, non-integers, oversized (>18 digits), `<= 0`, or `> 200`.
-    """
-    if raw is None:
-        return default
-    s = raw.strip()
-    if not s or len(s) > 18 or not (s.isascii() and s.isdigit()):
-        raise StoreError("INVALID_LIMIT", status_code=400)
-    iv = int(s)
-    if iv <= 0 or iv > 200:
-        raise StoreError("INVALID_LIMIT", status_code=400)
-    return iv
+    """Strictly validate query `limit` in [1, 200] via centralized `parse_store_limit`."""
+    return parse_store_limit(raw, default=default)
 
 
 @contextmanager
@@ -385,7 +375,7 @@ def post_confirm_design_locks(body: ConfirmDesignLocksBody) -> dict[str, Any]:
 def delete_design_lock(
     lock_id: str,
     project_id: str = Query(..., min_length=1, max_length=96),
-    actor: str = Query("human_ui", min_length=1, max_length=64),
+    actor: str = Query(..., min_length=1, max_length=64),
 ) -> dict[str, Any]:
     """Human UI ONLY deactivation endpoint (`actor != 'human_ui'` -> HTTP 403, missing -> HTTP 404)."""
     with _project_locked(project_id) as (_engine, pid, folder):
@@ -434,7 +424,7 @@ def post_rebalance_design_locks(body: RebalanceDesignLocksBody) -> dict[str, Any
 
 
 # ---------------------------------------------------------------------------
-# 9. Planner Preference Memory (Read / Set / Delete)
+# 9–11. Planner Preference Memory (Read / Set / Delete)
 # ---------------------------------------------------------------------------
 
 
@@ -504,7 +494,7 @@ def delete_preference(
 
 
 # ---------------------------------------------------------------------------
-# 10–11. 18-Case Global Golden Planning Eval Benchmark
+# 12–13. 18-Case Global Golden Planning Eval Benchmark
 # ---------------------------------------------------------------------------
 
 
@@ -559,7 +549,7 @@ def get_benchmark_runs(
 
 
 # ---------------------------------------------------------------------------
-# 12. Strictly Read-Only Overview Aggregate
+# 14. Strictly Read-Only Overview Aggregate
 # ---------------------------------------------------------------------------
 
 
