@@ -1274,3 +1274,96 @@ def test_m8_m9_m10_oversized_limit_bool_parcel_ref_and_none_fai_guards(
     assert any(f["code"] == "WIND_VENTILATION_MODERATE" for f in ti_mod["findings"])
 
 
+def test_n1_n2_precomputed_shared_status_no_cross_subcheck_leakage():
+    """N1 & N2: Parent/shared 'status' in nested or mixed flat precomputed_receipts never leaks across
+    underground green, parking, wind, proforma, and E2SFCA subchecks or causes Verifier-5 contradictions."""
+    # 1. N1a: Parking-only nested blocked underground (NO green_audit) must NOT fire green conflict
+    res_park = run_disciplinary_joint_review(
+        parcel_ref="parcel_n1_parking",
+        precomputed_receipts={
+            "transport_infra": {
+                "underground": {
+                    "status": "blocked",
+                    "parking_audit": {
+                        "status": "blocked",
+                        "required_levels": 5,
+                        "max_basement_levels": 3,
+                    },
+                    "violations": [
+                        {"code": "BASEMENT_LEVELS_EXCEEDED", "message": "地下车库层数超限"}
+                    ],
+                }
+            }
+        },
+    )
+    ti_park = next(r for r in res_park["discipline_reports"] if r["discipline_id"] == "transport_infra_reviewer")
+    assert ti_park["status"] == "blocked"
+    assert ti_park["receipts"]["parking_status"] == "blocked"
+    assert ti_park["receipts"]["green_audit_status"] is None
+    assert "CONFLICT_PLAZA_VS_UNDERGROUND_GREEN" not in res_park["conflict_codes"]
+    assert res_park["verifier5_audit"]["contradiction_count"] == 0
+
+    # 2. N1b: Mixed flat green-pass (40% >= 35%) + wind-blocked (max_fai=0.68) with shared status="blocked"
+    res_g_ok_w_blk = run_disciplinary_joint_review(
+        parcel_ref="parcel_n1_mixed_wind",
+        precomputed_receipts={
+            "transport_infra": {
+                "effective_green_ratio_pct": 40.0,
+                "target_min_green_ratio_pct": 35.0,
+                "max_fai": 0.68,
+                "status": "blocked",
+            }
+        },
+    )
+    ti_gw = next(r for r in res_g_ok_w_blk["discipline_reports"] if r["discipline_id"] == "transport_infra_reviewer")
+    assert ti_gw["status"] == "blocked"
+    assert ti_gw["receipts"]["green_audit_status"] == "ok"
+    assert ti_gw["receipts"]["wind_status"] == "blocked"
+    assert "CONFLICT_PLAZA_VS_UNDERGROUND_GREEN" not in res_g_ok_w_blk["conflict_codes"]
+    assert "CONFLICT_DENSITY_VS_OFFSITE_SUNLIGHT_OR_FAI" in res_g_ok_w_blk["conflict_codes"]
+    assert res_g_ok_w_blk["verifier5_audit"]["contradiction_count"] == 0
+
+    # 3. N2a: Mixed flat green-blocked (20% < 35%) + wind-pass (max_fai=0.20, stag=0) with shared status="blocked"
+    res_g_blk_w_ok = run_disciplinary_joint_review(
+        parcel_ref="parcel_n2_mixed_green",
+        precomputed_receipts={
+            "transport_infra": {
+                "effective_green_ratio_pct": 20.0,
+                "target_min_green_ratio_pct": 35.0,
+                "max_fai": 0.20,
+                "stagnation_cell_count": 0,
+                "status": "blocked",
+            }
+        },
+    )
+    ti_wg = next(r for r in res_g_blk_w_ok["discipline_reports"] if r["discipline_id"] == "transport_infra_reviewer")
+    assert ti_wg["status"] == "blocked"
+    assert ti_wg["receipts"]["green_audit_status"] == "blocked"
+    assert ti_wg["receipts"]["wind_status"] == "ok"
+    assert "CONFLICT_PLAZA_VS_UNDERGROUND_GREEN" in res_g_blk_w_ok["conflict_codes"]
+    assert "CONFLICT_DENSITY_VS_OFFSITE_SUNLIGHT_OR_FAI" not in res_g_blk_w_ok["conflict_codes"]
+    assert res_g_blk_w_ok["verifier5_audit"]["contradiction_count"] == 0
+
+    # 4. N2b: Mixed flat proforma-blocked (2.4 > 1.8) + e2sfca-pass (0 overload/deficit) with shared status="blocked"
+    res_pf_blk_e2_ok = run_disciplinary_joint_review(
+        parcel_ref="parcel_n2_mixed_proforma",
+        precomputed_receipts={
+            "renewal_governance": {
+                "break_even_far": 2.4,
+                "locked_max_far": 1.8,
+                "overloaded_facility_ids": [],
+                "additional_capacity_needed": 0,
+                "status": "blocked",
+            }
+        },
+    )
+    rg_pe = next(r for r in res_pf_blk_e2_ok["discipline_reports"] if r["discipline_id"] == "renewal_governance_reviewer")
+    assert rg_pe["status"] == "blocked"
+    assert rg_pe["receipts"]["proforma_status"] == "blocked"
+    assert rg_pe["receipts"]["e2sfca_status"] == "ok"
+    assert "CONFLICT_STATUTORY_CAP_VS_PROFORMA_BREAKEVEN" in res_pf_blk_e2_ok["conflict_codes"]
+    assert "CONFLICT_CAPACITY_VS_E2SFCA_DEFICIT" not in res_pf_blk_e2_ok["conflict_codes"]
+    assert res_pf_blk_e2_ok["verifier5_audit"]["contradiction_count"] == 0
+
+
+

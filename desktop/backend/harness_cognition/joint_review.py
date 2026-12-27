@@ -1309,7 +1309,7 @@ def _run_transport_infra_reviewer(
             max_basement_levels = _opt_int(pa_pre.get("max_basement_levels"))
 
             green_audit_status = ga_pre.get("green_audit_status") or (
-                ga_pre.get("status") if ga_pre is not ug_pre else ug_pre.get("status")
+                ga_pre.get("status") if ga_pre is not ug_pre else None
             )
             if (
                 effective_green_ratio_pct is not None
@@ -1324,7 +1324,14 @@ def _run_transport_infra_reviewer(
             ):
                 green_audit_status = "ok"
 
-            raw_ug_status = ug_pre.get("underground_status") or ug_pre.get("overall_status") or ug_pre.get("status")
+            has_flat_wind_keys = ug_pre is pre and any(
+                k in pre for k in ("max_fai", "mean_fai", "stagnation_cell_count", "wind_status")
+            )
+            raw_ug_status = (
+                ug_pre.get("underground_status")
+                or ug_pre.get("overall_status")
+                or (ug_pre.get("status") if not has_flat_wind_keys else None)
+            )
             if green_audit_status == "blocked" or parking_status == "blocked" or raw_ug_status == "blocked":
                 underground_status = "blocked"
             elif raw_ug_status == "insufficient_data" or green_audit_status == "insufficient_data":
@@ -1371,9 +1378,16 @@ def _run_transport_infra_reviewer(
             stagnation_cell_count = _opt_int(w_pre.get("stagnation_cell_count"))
             ventilation_tier = w_pre.get("ventilation_tier")
             wind_blocking_building_ids = list(w_pre.get("wind_blocking_building_ids") or [])
-            wind_status = w_pre.get("wind_status") or w_pre.get("status")
-            if wind_status is None and max_fai is not None:
-                wind_status = "blocked" if max_fai > 0.50 + 1e-9 else "ok"
+            wind_status = w_pre.get("wind_status") or (
+                w_pre.get("status") if (w_pre is not pre or underground_status is None) else None
+            )
+            if wind_status is None:
+                if (max_fai is not None and max_fai > 0.50 + 1e-9) or (
+                    stagnation_cell_count is not None and stagnation_cell_count > 0
+                ):
+                    wind_status = "blocked"
+                elif max_fai is not None or stagnation_cell_count is not None:
+                    wind_status = "ok"
             sub_statuses.append(str(wind_status or "ok"))
             if wind_status == "blocked" or (max_fai is not None and max_fai > 0.50 + 1e-9):
                 findings.append({
@@ -1679,10 +1693,23 @@ def _run_renewal_governance_reviewer(
                     needed_extra_far = raw_extra_far
             else:
                 needed_extra_far = raw_extra_far
+            has_flat_e2_keys = pf_pre is pre and any(
+                k in pre
+                for k in (
+                    "overloaded_facility_ids",
+                    "additional_capacity_needed",
+                    "additional_capacity_by_category",
+                    "e2sfca_status",
+                )
+            )
             proforma_status = (
                 "blocked"
                 if feasible_under_locked_far is False
-                else (pf_pre.get("proforma_status") or pf_pre.get("status") or "ok")
+                else (
+                    pf_pre.get("proforma_status")
+                    or (pf_pre.get("status") if not has_flat_e2_keys else None)
+                    or "ok"
+                )
             )
             sub_statuses.append(str(proforma_status))
             if feasible_under_locked_far is False:
@@ -1706,10 +1733,18 @@ def _run_renewal_governance_reviewer(
             for cname, cval in additional_capacity_by_category.items():
                 if _opt_float(cval) is not None and float(cval) > 0.0:
                     overloaded_categories.append(str(cname))
-            e2sfca_status = e2_pre.get("e2sfca_status") or e2_pre.get("status")
+            any_cat_deficit = any(
+                _opt_float(cval) is not None and float(cval) > 0.0
+                for cval in additional_capacity_by_category.values()
+            )
+            e2sfca_status = e2_pre.get("e2sfca_status") or (
+                e2_pre.get("status") if (e2_pre is not pre or proforma_status is None) else None
+            )
             if e2sfca_status is None:
-                is_ov = bool(overloaded_facility_ids) or (
-                    additional_capacity_needed is not None and float(additional_capacity_needed) > 0.0
+                is_ov = (
+                    bool(overloaded_facility_ids)
+                    or (additional_capacity_needed is not None and float(additional_capacity_needed) > 0.0)
+                    or any_cat_deficit
                 )
                 e2sfca_status = "blocked" if is_ov else "ok"
             sub_statuses.append(str(e2sfca_status))
