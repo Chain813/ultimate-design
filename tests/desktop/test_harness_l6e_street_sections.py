@@ -907,3 +907,486 @@ def test_cross_section_duplicate_design_id_409_does_not_clobber_disk_artifacts(t
     assert exc.value.code == "DUPLICATE_DESIGN_ID"
     assert _file_sha256(svg_path) == sha_svg
 
+
+# ---------------------------------------------------------------------------
+# Stage 1 + Stage 2 Adversarial Review Regression Tests (B1-B4, I5-I7, M8-M11)
+# ---------------------------------------------------------------------------
+def test_b1_filesystem_isolation_reserved_ids_hardlink_directory_collision_and_junction(tmp_path: Path) -> None:
+    import os
+    import subprocess
+
+    zones = [{"kind": "sidewalk", "width_m": 3.0}, {"kind": "motor_lane", "width_m": 3.5}, {"kind": "sidewalk", "width_m": 3.5}]
+
+    # 1. Cross-platform reserved names & colon ADS rejected in compiler AND store
+    store = StreetSectionStore(tmp_path / "proj_res", "proj_res")
+    for bad_id in ("CON", "con", "NUL", "PRN", "AUX", "COM1", "LPT9", "con.txt", "sec:ads"):
+        with pytest.raises(ValueError):
+            compile_street_cross_section(
+                street_name="保留名测试街",
+                road_class="branch",
+                redline_width_m=10.0,
+                zones=zones,
+                design_id=bad_id,
+                write_artifacts=False,
+            )
+        with pytest.raises(StoreError) as st_exc:
+            store.save_design(
+                design_id=bad_id,
+                design_kind="cross_section",
+                street_name="保留名存储",
+                request_payload={},
+                result={"status": "ok"},
+            )
+        assert st_exc.value.status_code in (400, 422)
+
+    # 2. Hardlink target overwrite rejection (st_nlink > 1) -> zero overwrite, no orphan DB row
+    proj_hl = tmp_path / "proj_hardlink"
+    carto_hl = proj_hl / "harness_exports" / "cartography"
+    carto_hl.mkdir(parents=True, exist_ok=True)
+    victim = tmp_path / "outside_victim.svg"
+    victim.write_bytes(b"<svg>VICTIM_ORIGINAL</svg>")
+    os.link(victim, carto_hl / "sec_hl_01.svg")
+    with pytest.raises(ValueError):
+        compile_street_cross_section(
+            street_name="硬链接攻击街",
+            road_class="branch",
+            redline_width_m=10.0,
+            zones=zones,
+            project_dir=proj_hl,
+            project_id="proj_hl",
+            design_id="sec_hl_01",
+            write_artifacts=True,
+        )
+    assert victim.read_bytes() == b"<svg>VICTIM_ORIGINAL</svg>"
+    assert StreetSectionStore(proj_hl, "proj_hl").get_design("sec_hl_01") is None
+    with pytest.raises(ValueError):
+        read_artifact_bytes("sec_hl_01", "svg", project_dir=proj_hl)
+
+    # 3. Directory collision at target file path -> rejected BEFORE save_design (no orphan DB row or partial files)
+    proj_dir_col = tmp_path / "proj_dir_collision"
+    (proj_dir_col / "harness_exports" / "cartography" / "sec_dir_hit.svg").mkdir(parents=True, exist_ok=True)
+    with pytest.raises(ValueError):
+        compile_street_cross_section(
+            street_name="目录碰撞测试街",
+            road_class="branch",
+            redline_width_m=10.0,
+            zones=zones,
+            project_dir=proj_dir_col,
+            project_id="proj_dir_col",
+            design_id="sec_dir_hit",
+            write_artifacts=True,
+        )
+    assert StreetSectionStore(proj_dir_col, "proj_dir_col").get_design("sec_dir_hit") is None
+    assert not (proj_dir_col / "harness_exports" / "cartography" / "sec_dir_hit.png").exists()
+
+    # 4. NTFS junction / symlink project_dir rejected BEFORE mkdir/write/read
+    real_target = tmp_path / "real_target_dir"
+    real_target.mkdir()
+    junc_dir = tmp_path / "junction_proj_dir"
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junc_dir), str(real_target)],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        junc_dir.symlink_to(real_target, target_is_directory=True)
+    with pytest.raises(ValueError):
+        compile_street_cross_section(
+            street_name="联接点逃逸街",
+            road_class="branch",
+            redline_width_m=10.0,
+            zones=zones,
+            project_dir=junc_dir,
+            project_id="proj_junc",
+            design_id="sec_junc_01",
+            write_artifacts=True,
+        )
+    assert not (real_target / "harness_exports").exists()
+    with pytest.raises(ValueError):
+        read_artifact_bytes("sec_junc_01", "svg", project_dir=junc_dir)
+
+
+def test_b2_artifact_cache_isolation_non_poisoning_and_persisted_skip(tmp_path: Path) -> None:
+    from desktop.backend.harness_cartography import street_sections as ss
+
+    zones = [{"kind": "sidewalk", "width_m": 3.0}, {"kind": "motor_lane", "width_m": 3.5}, {"kind": "sidewalk", "width_m": 3.5}]
+    road = {"type": "LineString", "coordinates": [[104.0800, 30.6700], [104.0815, 30.6700]]}
+    bldg = {
+        "building_id": "b_c1",
+        "height_m": 18.0,
+        "geometry": _rect_poly_wgs84(104.0802, 30.67010, 104.0807, 30.67022),
+    }
+
+    # 1. Cross-project in-memory cache isolation with identical design_id
+    compile_street_cross_section(
+        street_name="项目A街道",
+        road_class="branch",
+        redline_width_m=10.0,
+        zones=zones,
+        project_id="proj_iso_A",
+        design_id="sec_same_id",
+        write_artifacts=False,
+    )
+    compile_street_cross_section(
+        street_name="项目B街道",
+        road_class="branch",
+        redline_width_m=10.0,
+        zones=zones,
+        project_id="proj_iso_B",
+        design_id="sec_same_id",
+        write_artifacts=False,
+    )
+    svg_a = read_artifact_bytes("sec_same_id", "svg", project_id="proj_iso_A").decode("utf-8")
+    svg_b = read_artifact_bytes("sec_same_id", "svg", project_id="proj_iso_B").decode("utf-8")
+    assert "项目A街道" in svg_a and "项目B街道" not in svg_a
+    assert "项目B街道" in svg_b and "项目A街道" not in svg_b
+    with pytest.raises(ValueError):
+        read_artifact_bytes("sec_same_id", "svg")  # ambiguous across 2 projects!
+
+    # 2. Persisted designs skip memory cache AND 409 duplicate NEVER poisons cache (cross-section + elevation)
+    compile_street_cross_section(
+        street_name="持久化原版断面",
+        road_class="branch",
+        redline_width_m=10.0,
+        zones=zones,
+        project_dir=tmp_path,
+        project_id="proj_cache_np",
+        design_id="sec_np_01",
+        write_artifacts=True,
+    )
+    assert all(k[1] != "sec_np_01" for k in ss._ARTIFACT_BYTE_CACHE)
+    with pytest.raises(StoreError) as dup_sec:
+        compile_street_cross_section(
+            street_name="恶意冲突投毒断面",
+            road_class="branch",
+            redline_width_m=10.0,
+            zones=zones,
+            project_dir=tmp_path,
+            project_id="proj_cache_np",
+            design_id="sec_np_01",
+            write_artifacts=True,
+        )
+    assert dup_sec.value.status_code == 409
+    assert all(k[1] != "sec_np_01" for k in ss._ARTIFACT_BYTE_CACHE)
+
+    compile_streetscape_elevation(
+        street_name="持久化原版立面",
+        road_geometry=road,
+        buildings=[bldg],
+        side="north",
+        project_dir=tmp_path,
+        project_id="proj_cache_np",
+        design_id="elev_np_01",
+        write_artifacts=True,
+    )
+    assert all(k[1] != "elev_np_01" for k in ss._ARTIFACT_BYTE_CACHE)
+    with pytest.raises(StoreError) as dup_el:
+        compile_streetscape_elevation(
+            street_name="恶意冲突投毒立面",
+            road_geometry=road,
+            buildings=[bldg],
+            side="north",
+            project_dir=tmp_path,
+            project_id="proj_cache_np",
+            design_id="elev_np_01",
+            write_artifacts=True,
+        )
+    assert dup_el.value.status_code == 409
+    assert all(k[1] != "elev_np_01" for k in ss._ARTIFACT_BYTE_CACHE)
+    assert "持久化原版立面" in read_artifact_bytes("elev_np_01", "svg", project_dir=tmp_path).decode("utf-8")
+    # Verify bounded total byte cap (<= 32 MiB)
+    assert ss._ARTIFACT_CACHE_MAX_BYTES == 32 * 1024 * 1024
+    assert ss._ARTIFACT_CACHE_TOTAL_BYTES <= ss._ARTIFACT_CACHE_MAX_BYTES
+
+
+def test_b3_utm_meridian_convergence_orthogonal_cardinal_side_and_diagonal_curved_roads() -> None:
+    # 1. Pure WGS84 N-S road in Chengdu (non-zero UTM meridian convergence ~1.5 deg!)
+    road_ns = {"type": "LineString", "coordinates": [[104.0800, 30.6700], [104.0800, 30.6716]]}
+    ns_buildings = [
+        {"building_id": "b_east", "height_m": 18.0, "geometry": _rect_poly_wgs84(104.08012, 30.6703, 104.08025, 30.6708)},
+        {"building_id": "b_west", "height_m": 22.0, "geometry": _rect_poly_wgs84(104.07975, 30.6703, 104.07988, 30.6708)},
+    ]
+    for ortho_side in ("north", "south"):
+        res_ortho = compile_streetscape_elevation(
+            street_name="纯南北向道路正交测试",
+            road_geometry=road_ns,
+            buildings=ns_buildings,
+            side=ortho_side,
+            write_artifacts=False,
+        )
+        assert res_ortho["status"] == "insufficient_data"
+        assert res_ortho["reason_code"] == "NO_CORRIDOR_BUILDINGS"
+
+    # 2. Pure WGS84 E-W road requesting east/west MUST return NO_CORRIDOR_BUILDINGS
+    road_ew = {"type": "LineString", "coordinates": [[104.0800, 30.6700], [104.0820, 30.6700]]}
+    ew_buildings = [
+        {"building_id": "b_north", "height_m": 20.0, "geometry": _rect_poly_wgs84(104.0804, 30.67010, 104.0809, 30.67022)},
+        {"building_id": "b_south", "height_m": 16.0, "geometry": _rect_poly_wgs84(104.0804, 30.66975, 104.0809, 30.66990)},
+    ]
+    for ortho_side in ("east", "west"):
+        res_ortho_ew = compile_streetscape_elevation(
+            street_name="纯东西向道路正交测试",
+            road_geometry=road_ew,
+            buildings=ew_buildings,
+            side=ortho_side,
+            write_artifacts=False,
+        )
+        assert res_ortho_ew["status"] == "insufficient_data"
+        assert res_ortho_ew["reason_code"] == "NO_CORRIDOR_BUILDINGS"
+
+    # 3. Curved SW->NE diagonal road cleanly distinguishes NW (north/west) vs SE (south/east)
+    road_curved = {
+        "type": "LineString",
+        "coordinates": [[104.0800, 30.6700], [104.0808, 30.6707], [104.0815, 30.6715]],
+    }
+    diag_buildings = [
+        {"building_id": "b_nw", "height_m": 24.0, "geometry": _rect_poly_wgs84(104.0804, 30.67085, 104.0806, 30.67100)},
+        {"building_id": "b_se", "height_m": 18.0, "geometry": _rect_poly_wgs84(104.0809, 30.67040, 104.0811, 30.67055)},
+    ]
+    res_nw = compile_streetscape_elevation(
+        street_name="斜向曲线北西侧", road_geometry=road_curved, buildings=diag_buildings, side="north", write_artifacts=False
+    )
+    assert [b["building_id"] for b in res_nw["buildings"]] == ["b_nw"]
+    res_se = compile_streetscape_elevation(
+        street_name="斜向曲线南东侧", road_geometry=road_curved, buildings=diag_buildings, side="east", write_artifacts=False
+    )
+    assert [b["building_id"] for b in res_se["buildings"]] == ["b_se"]
+
+
+def test_b4_dxf_embeds_gb45438_custom_vars_and_explicit_dimension_notice() -> None:
+    zones = [{"kind": "sidewalk", "width_m": 3.0}, {"kind": "motor_lane", "width_m": 3.5}, {"kind": "sidewalk", "width_m": 3.5}]
+    res = compile_street_cross_section(
+        street_name="合规标识断面街",
+        road_class="branch",
+        redline_width_m=10.0,
+        zones=zones,
+        origin="ai",
+        write_artifacts=False,
+    )
+    assert res["artifacts"]["dxf"]["gb45438_embedded"] is True
+    dxf_bytes = read_artifact_bytes(res["design_id"], "dxf")
+    doc = ezdxf.read(StringIO(dxf_bytes.decode("utf-8")))
+    custom_vars = dict(doc.header.custom_vars)
+    assert custom_vars.get("GB45438_STANDARD") == GB45438_STANDARD
+    assert custom_vars.get("GB45438_ORIGIN") == "ai"
+    aigc_parsed = json.loads(custom_vars["GB45438_AIGC"])
+    assert aigc_parsed["Label"] == "1"
+    assert aigc_parsed["ContentProducer"]
+    dim_texts = [
+        str(e.dxf.text)
+        for e in doc.modelspace()
+        if e.dxftype() == "TEXT" and e.dxf.layer == "05_DIMENSIONS"
+    ]
+    assert any(GB45438_STANDARD in t for t in dim_texts)
+
+
+def test_i5_geojson_validation_upper_bounds_xml_control_chars_and_superscript_limit(tmp_path: Path) -> None:
+    road = {"type": "LineString", "coordinates": [[104.0800, 30.6700], [104.0815, 30.6700]]}
+    valid_bldg = {
+        "building_id": "b1",
+        "height_m": 18.0,
+        "geometry": _rect_poly_wgs84(104.0802, 30.67010, 104.0807, 30.67022),
+    }
+
+    # 1. Malformed GeoJSON coordinates -> ValueError (never raw KeyError/TypeError)
+    bad_roads = [
+        {"type": "LineString"},  # missing coordinates
+        {"type": "LineString", "coordinates": [[104.08, 30.67]]},  # 1-point LineString
+        {"type": "LineString", "coordinates": [[True, 30.67], [104.081, 30.67]]},  # bool coord
+        {"type": "LineString", "coordinates": [["104.08", 30.67], [104.081, 30.67]]},  # str coord
+        {"type": "LineString", "coordinates": [[float("nan"), 30.67], [104.081, 30.67]]},  # NaN
+    ]
+    for br in bad_roads:
+        with pytest.raises(ValueError):
+            compile_streetscape_elevation(
+                street_name="坏道路测试", road_geometry=br, buildings=[valid_bldg], write_artifacts=False
+            )
+
+    bad_bldg_geoms = [
+        {"type": "Polygon"},  # missing coordinates
+        {"type": "Polygon", "coordinates": [[[104.08, 30.67], [104.081, 30.67], [104.08, 30.67]]]},  # < 4 pts
+        {"type": "Polygon", "coordinates": [[["bad", 30.67], [104.081, 30.67], [104.081, 30.671], ["bad", 30.67]]]},
+        {"type": "Polygon", "coordinates": [[[True, 30.67], [104.081, 30.67], [104.081, 30.671], [True, 30.67]]]},
+    ]
+    for bg in bad_bldg_geoms:
+        with pytest.raises(ValueError):
+            compile_streetscape_elevation(
+                street_name="坏建筑测试",
+                road_geometry=road,
+                buildings=[{"building_id": "b_bad", "height_m": 12.0, "geometry": bg}],
+                write_artifacts=False,
+            )
+
+    # 2. Numeric upper bounds rejected
+    with pytest.raises(ValueError):
+        compile_street_cross_section(
+            street_name="超宽红线",
+            road_class="arterial",
+            redline_width_m=500.0,
+            zones=[{"kind": "sidewalk", "width_m": 500.0}],
+            write_artifacts=False,
+        )
+    with pytest.raises(ValueError):
+        compile_street_cross_section(
+            street_name="超高建筑",
+            road_class="branch",
+            redline_width_m=10.0,
+            zones=[{"kind": "sidewalk", "width_m": 10.0}],
+            left_building_h_m=2000.0,
+            write_artifacts=False,
+        )
+    with pytest.raises(ValueError):
+        compile_streetscape_elevation(
+            street_name="超深走廊",
+            road_geometry=road,
+            buildings=[valid_bldg],
+            corridor_depth_m=900.0,
+            write_artifacts=False,
+        )
+    with pytest.raises(ValueError):
+        compile_streetscape_elevation(
+            street_name="超高楼层",
+            road_geometry=road,
+            buildings=[{**valid_bldg, "height_m": None, "floors": 500}],
+            write_artifacts=False,
+        )
+
+    # 3. XML 1.0 illegal control characters stripped cleanly (ET.fromstring succeeds!)
+    res_ctrl = compile_street_cross_section(
+        street_name="控制符\x00\x0b\x1f示范街",
+        road_class="branch",
+        redline_width_m=10.0,
+        zones=[{"kind": "sidewalk", "width_m": 10.0, "label": "人行\x07道"}],
+        underground_pipes=[{"kind": "water", "depth_m": 1.2, "offset_m": 3.0, "label": "给\x08水"}],
+        write_artifacts=False,
+    )
+    assert "\x00" not in res_ctrl["street_name"] and "\x0b" not in res_ctrl["street_name"]
+    ET.fromstring(read_artifact_bytes(res_ctrl["design_id"], "svg").decode("utf-8"))
+
+    # 4. Superscript digit limit="²" rejected with 400 INVALID_LIMIT, invalid street_name -> 400 INVALID_STREET_NAME
+    st = StreetSectionStore(tmp_path / "proj_lim", "proj_lim")
+    with pytest.raises(StoreError) as sup_exc:
+        st.list_designs(limit="²")  # type: ignore[arg-type]
+    assert sup_exc.value.status_code == 400 and sup_exc.value.code == "INVALID_LIMIT"
+    with pytest.raises(StoreError) as name_exc:
+        st.save_design(
+            design_kind="cross_section",
+            street_name="   \x00  ",
+            request_payload={},
+            result={"status": "ok"},
+        )
+    assert name_exc.value.status_code == 400 and name_exc.value.code == "INVALID_STREET_NAME"
+
+
+def test_i6_ieee754_width_boundary_and_utility_tunnel_clear_spacing() -> None:
+    # 1. IEEE-754 exact 0.01m boundary: 10.21 - 10.2 = 0.010000000000001563 MUST pass conservation!
+    res_tol = compile_street_cross_section(
+        street_name="浮点容差边界街",
+        road_class="branch",
+        redline_width_m=10.2,
+        zones=[{"kind": "sidewalk", "width_m": 3.21}, {"kind": "motor_lane", "width_m": 3.5}, {"kind": "motor_lane", "width_m": 3.5}],
+        write_artifacts=False,
+    )
+    assert res_tol["status"] == "ok"
+    assert res_tol["width_conserved"] is True
+    assert res_tol["width_delta_m"] == pytest.approx(0.01, abs=1e-6)
+
+    # 2. Utility tunnel (1.8m wide -> half_w=0.9m) overlapping water pipe at center dx=0.8m (> 0.5m center!)
+    res_pipe = compile_street_cross_section(
+        street_name="综合管廊净距冲突街",
+        road_class="collector",
+        redline_width_m=16.0,
+        zones=[
+            {"kind": "sidewalk", "width_m": 3.0},
+            {"kind": "motor_lane", "width_m": 3.5},
+            {"kind": "motor_lane", "width_m": 3.5},
+            {"kind": "motor_lane", "width_m": 3.0},
+            {"kind": "sidewalk", "width_m": 3.0},
+        ],
+        underground_pipes=[
+            {"kind": "utility_tunnel", "depth_m": 2.0, "offset_m": 8.0, "diameter_m": 1.8},
+            {"kind": "water", "depth_m": 2.2, "offset_m": 8.8, "diameter_m": 0.35},
+        ],
+        write_artifacts=False,
+    )
+    assert "UNDERGROUND_PIPE_CLEARANCE_WARNING" in res_pipe["warning_codes"]
+    pipe_warns = [w for w in res_pipe["warnings"] if w["code"] == "UNDERGROUND_PIPE_CLEARANCE_WARNING"]
+    assert len(pipe_warns) == 1
+    assert pipe_warns[0]["horizontal_clearance_m"] < 0.0
+    assert pipe_warns[0]["overlaps"] is True
+
+
+def test_i7_m8_m10_true_1_to_1_elevation_scale_roof_skyline_and_zero_matplotlib_warnings(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    import warnings
+
+    # Long low street (~380m long, 12m tall gable + hip + terrace) where old SVG stretched Y vertically
+    road_long = {"type": "LineString", "coordinates": [[104.0800, 30.6700], [104.0840, 30.6700]]}
+    buildings = [
+        {
+            "building_id": "b_gable",
+            "role": "heritage_protected",
+            "roof_type": "gable",
+            "height_m": 12.0,
+            "geometry": _rect_poly_wgs84(104.0802, 30.67010, 104.0806, 30.67022),
+        },
+        {
+            "building_id": "b_hip",
+            "role": "existing",
+            "roof_type": "hip",
+            "height_m": 15.0,
+            "geometry": _rect_poly_wgs84(104.0812, 30.67010, 104.0818, 30.67022),
+        },
+        {
+            "building_id": "b_terrace",
+            "role": "proposed_podium",
+            "roof_type": "terrace",
+            "height_m": 18.0,
+            "geometry": _rect_poly_wgs84(104.0824, 30.67010, 104.0832, 30.67022),
+        },
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="matplotlib"), warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        res_el = compile_streetscape_elevation(
+            street_name="长街等比立面与屋顶天际线",
+            road_geometry=road_long,
+            buildings=buildings,
+            side="north",
+            write_artifacts=False,
+        )
+        res_sec = compile_street_cross_section(
+            street_name="零告警横断面",
+            road_class="collector",
+            redline_width_m=24.0,
+            zones=_sample_24m_collector_zones(),
+            left_building_h_m=20.0,
+            right_building_h_m=20.0,
+            write_artifacts=False,
+        )
+
+    mpl_warns = [w for w in caught if issubclass(w.category, UserWarning) and "matplotlib" in str(w.filename).lower()]
+    assert mpl_warns == [], f"Unexpected Matplotlib UserWarnings: {[str(w.message) for w in mpl_warns]}"
+    mpl_logs = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING and r.name.startswith("matplotlib")]
+    assert mpl_logs == [], f"Unexpected Matplotlib log warnings: {mpl_logs}"
+    assert res_sec["status"] == "ok"
+
+    # I7: True 1:1 vertical exaggeration = 1.0 in result + both SVG & PNG metadata
+    assert res_el["vertical_exaggeration"] == pytest.approx(1.0, abs=1e-6)
+    assert res_el["artifacts"]["svg"]["vertical_exaggeration"] == pytest.approx(1.0, abs=1e-6)
+    assert res_el["artifacts"]["png"]["vertical_exaggeration"] == pytest.approx(1.0, abs=1e-6)
+    svg_text = read_artifact_bytes(res_el["design_id"], "svg").decode("utf-8")
+    assert "1:1" in svg_text
+
+    # M10: Skyline profile traces actual roof silhouette vertices (gable eave 9.6 -> peak 12.0, terrace step 12.96 -> 18.0)
+    sky_heights = [pt["h_m"] for pt in res_el["skyline_profile"]]
+    assert any(abs(h - 9.6) < 0.1 for h in sky_heights), f"Missing gable eave 9.6m in skyline: {sky_heights}"
+    assert any(abs(h - 12.0) < 0.1 for h in sky_heights), f"Missing gable peak 12.0m in skyline: {sky_heights}"
+    assert any(abs(h - 12.3) < 0.1 for h in sky_heights), f"Missing hip eave 12.3m in skyline: {sky_heights}"
+    assert any(abs(h - 12.96) < 0.1 for h in sky_heights), f"Missing terrace step 12.96m in skyline: {sky_heights}"
+    assert any(abs(h - 18.0) < 0.1 for h in sky_heights), f"Missing terrace top 18.0m in skyline: {sky_heights}"
+
+

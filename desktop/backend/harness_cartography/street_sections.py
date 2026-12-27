@@ -29,6 +29,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 from threading import RLock
 from typing import Any
 from uuid import uuid4
@@ -57,9 +58,11 @@ from desktop.backend.harness_planning.conditions_ledger import (
     _table_exists_ro,
     resolve_effective_planning_conditions,
 )
+from desktop.backend.harness_r0.spatial import _GEOM_ERRORS
 from desktop.backend.harness_s6.compliance import (
     GB45438_EXPLICIT_SHORT,
     GB45438_HUMAN_SHORT,
+    GB45438_STANDARD,
     build_gb45438_metadata,
     build_gb45438_xmp_packet,
     stamp_png_gb45438,
@@ -74,6 +77,7 @@ from desktop.backend.harness_sp1.store import (
     _encode,
     _init_tables,
 )
+from desktop.backend.project_layer_settings import _checked_file
 
 matplotlib.rcParams["font.sans-serif"] = [
     "Microsoft YaHei",
@@ -208,13 +212,37 @@ _CARDINAL_VECTORS: dict[str, tuple[float, float]] = {
     "east": (1.0, 0.0),
     "west": (-1.0, 0.0),
 }
+_CARDINAL_COSINE_MIN = 0.15  # ~8.6 deg, safely above max ~2 deg UTM/CGCS2000 meridian convergence
 _LINE_KINDS = ("LineString", "MultiLineString")
 _POLY_KINDS = ("Polygon", "MultiPolygon")
 
-# Bounded thread-safe in-memory artifact cache for write_artifacts=False / project_dir=None reads
+# Cross-platform reserved Windows device stems & XML 1.0 illegal control chars
+_WINDOWS_RESERVED_STEMS = frozenset({
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+# Numeric safety upper bounds (I5)
+_MAX_REDLINE_WIDTH_M = 300.0
+_MAX_SETBACK_M = 200.0
+_MAX_BUILDING_HEIGHT_M = 1000.0
+_MAX_PIPE_DEPTH_M = 100.0
+_MAX_PIPE_DIAMETER_M = 20.0
+_MAX_CORRIDOR_DEPTH_M = 500.0
+_MAX_FLOORS = 300.0
+_MAX_FLOOR_HEIGHT_M = 30.0
+
+# Bounded thread-safe in-memory artifact cache (project-scoped, skipped when persisted to disk)
 _ARTIFACT_CACHE_LOCK = RLock()
 _ARTIFACT_CACHE_MAX = 48
-_ARTIFACT_BYTE_CACHE: OrderedDict[tuple[str, str], bytes] = OrderedDict()
+_ARTIFACT_CACHE_MAX_BYTES = 32 * 1024 * 1024  # 32 MiB total byte cap
+_ARTIFACT_BYTE_CACHE: OrderedDict[tuple[str, str, str], bytes] = OrderedDict()
+_ARTIFACT_CACHE_TOTAL_BYTES = 0
 
 
 def _load_ezdxf():
@@ -223,36 +251,77 @@ def _load_ezdxf():
     return ezdxf
 
 
-def _cache_artifact_bytes(design_id: str, fmt: str, data: bytes) -> None:
-    key = (design_id, fmt)
+def _cache_scope(project_id: str | None) -> str:
+    return f"pid:{project_id}" if project_id else "_global"
+
+
+def _cache_artifact_bytes(
+    design_id: str,
+    fmt: str,
+    data: bytes,
+    *,
+    project_id: str | None = None,
+) -> None:
+    global _ARTIFACT_CACHE_TOTAL_BYTES
+    if len(data) > _ARTIFACT_CACHE_MAX_BYTES:
+        return
+    key = (_cache_scope(project_id), design_id, fmt)
     with _ARTIFACT_CACHE_LOCK:
+        old = _ARTIFACT_BYTE_CACHE.get(key)
+        if old is not None:
+            _ARTIFACT_CACHE_TOTAL_BYTES -= len(old)
         _ARTIFACT_BYTE_CACHE[key] = data
+        _ARTIFACT_CACHE_TOTAL_BYTES += len(data)
         _ARTIFACT_BYTE_CACHE.move_to_end(key)
-        while len(_ARTIFACT_BYTE_CACHE) > _ARTIFACT_CACHE_MAX:
-            _ARTIFACT_BYTE_CACHE.popitem(last=False)
+        while (
+            len(_ARTIFACT_BYTE_CACHE) > _ARTIFACT_CACHE_MAX
+            or _ARTIFACT_CACHE_TOTAL_BYTES > _ARTIFACT_CACHE_MAX_BYTES
+        ):
+            _, evicted = _ARTIFACT_BYTE_CACHE.popitem(last=False)
+            _ARTIFACT_CACHE_TOTAL_BYTES -= len(evicted)
+
+
+def _validate_safe_design_id(design_id: str) -> str:
+    """Validate design_id strictly across all platforms (rejects ':' ADS and Windows reserved stems)."""
+    clean_id = _check_ref(design_id, "INVALID_DESIGN_ID")
+    stem = clean_id.split(".", 1)[0].upper()
+    if ":" in clean_id or stem in _WINDOWS_RESERVED_STEMS or (os.name == "nt" and os.path.isreserved(clean_id)):
+        raise StoreError("INVALID_DESIGN_ID", status_code=400)
+    return clean_id
 
 
 def _artifact_file_path(project_dir: Path | str, design_id: str, fmt: str) -> tuple[Path, Path]:
-    """Validate and resolve `<project_dir>/harness_exports/cartography/<design_id>.<fmt>` without creating dirs."""
-    clean_id = _check_ref(design_id, "INVALID_DESIGN_ID")
-    if os.name == "nt" and os.path.isreserved(clean_id):
-        raise ValueError(f"非法的保留文件名 design_id: {clean_id!r}")
+    """Validate project_dir, export subdirs, and target file via `_checked_file` BEFORE mkdir/write/read."""
+    clean_id = _validate_safe_design_id(design_id)
     clean_fmt = str(fmt or "").strip().lower()
     if clean_fmt not in ALLOWED_ARTIFACT_FMTS:
         raise ValueError(f"不支持的图纸格式: {fmt!r}")
 
-    base = Path(project_dir).resolve()
-    exports_dir = base / "harness_exports"
+    folder = Path(project_dir)
+    if any(p.is_symlink() or p.is_junction() for p in (folder, *folder.parents)):
+        raise StoreError("UNSAFE_EXPORT_DIR", status_code=400)
+    resolved_folder = folder.resolve()
+    if folder.is_absolute() and resolved_folder != folder:
+        raise StoreError("UNSAFE_EXPORT_DIR", status_code=400)
+    if resolved_folder.exists() and not resolved_folder.is_dir():
+        raise StoreError("UNSAFE_EXPORT_DIR", status_code=400)
+
+    exports_dir = resolved_folder / "harness_exports"
     carto_dir = exports_dir / "cartography"
-    for parent in (exports_dir, carto_dir):
-        if parent.is_symlink() or parent.is_junction():
-            raise ValueError("非法的符号链接导出目录。")
-    target = carto_dir / f"{clean_id}.{clean_fmt}"
-    if target.is_symlink() or target.is_junction():
-        raise ValueError("非法的符号链接导出文件。")
-    if target.resolve().parent != carto_dir.resolve():
-        raise ValueError("导出文件路径超出工程目录范围。")
-    return target, carto_dir
+    for cand in (exports_dir, carto_dir):
+        if cand.is_symlink() or cand.is_junction():
+            raise StoreError("UNSAFE_EXPORT_DIR", status_code=400)
+        if cand.exists() and not cand.is_dir():
+            raise StoreError("UNSAFE_EXPORT_DIR", status_code=400)
+
+    candidate = carto_dir / f"{clean_id}.{clean_fmt}"
+    try:
+        checked = _checked_file(candidate)
+    except ValueError as exc:
+        raise StoreError("UNSAFE_EXPORT_FILE", status_code=400) from exc
+    if checked.resolve().parent != carto_dir.resolve():
+        raise StoreError("UNSAFE_EXPORT_FILENAME", status_code=400)
+    return checked, carto_dir
 
 
 def read_artifact_bytes(
@@ -260,9 +329,10 @@ def read_artifact_bytes(
     fmt: str,
     *,
     project_dir: Path | str | None = None,
+    project_id: str | None = None,
 ) -> bytes:
-    """Read compiled SVG/PNG/DXF artifact bytes safely from disk (if persisted) or memory cache."""
-    clean_id = _check_ref(design_id, "INVALID_DESIGN_ID")
+    """Read compiled SVG/PNG/DXF artifact bytes safely from disk (if persisted) or scoped memory cache."""
+    clean_id = _validate_safe_design_id(design_id)
     clean_fmt = str(fmt or "").strip().lower()
     if clean_fmt not in ALLOWED_ARTIFACT_FMTS:
         raise ValueError(f"不支持的图纸格式: {fmt!r}")
@@ -273,10 +343,27 @@ def read_artifact_bytes(
             return target.read_bytes()
 
     with _ARTIFACT_CACHE_LOCK:
-        cached = _ARTIFACT_BYTE_CACHE.get((clean_id, clean_fmt))
-        if cached is not None:
-            _ARTIFACT_BYTE_CACHE.move_to_end((clean_id, clean_fmt))
-            return cached
+        if project_id is not None:
+            key = (_cache_scope(project_id), clean_id, clean_fmt)
+            cached = _ARTIFACT_BYTE_CACHE.get(key)
+            if cached is not None:
+                _ARTIFACT_BYTE_CACHE.move_to_end(key)
+                return cached
+        else:
+            global_key = ("_global", clean_id, clean_fmt)
+            cached = _ARTIFACT_BYTE_CACHE.get(global_key)
+            if cached is not None:
+                _ARTIFACT_BYTE_CACHE.move_to_end(global_key)
+                return cached
+            matches = [k for k in _ARTIFACT_BYTE_CACHE if k[1] == clean_id and k[2] == clean_fmt]
+            if len(matches) == 1:
+                only_key = matches[0]
+                _ARTIFACT_BYTE_CACHE.move_to_end(only_key)
+                return _ARTIFACT_BYTE_CACHE[only_key]
+            if len(matches) > 1:
+                raise ValueError(
+                    f"AMBIGUOUS_DESIGN_ID: design_id={clean_id} 存在多个项目缓存，请显式传入 project_id 或 project_dir。"
+                )
 
     raise FileNotFoundError(f"未找到制图成果文件: design_id={clean_id}, fmt={clean_fmt}")
 
@@ -319,10 +406,34 @@ def _parse_bool(val: Any, name: str, *, default: bool = False) -> bool:
     return val
 
 
+def _clean_text(val: str, max_len: int) -> str:
+    return _XML_CTRL_RE.sub("", val).strip()[:max_len]
+
+
 def _clean_street_name(street_name: Any) -> str:
-    if not isinstance(street_name, str) or not street_name.strip():
+    if not isinstance(street_name, str):
         raise ValueError("street_name 必须为非空字符串。")
-    return street_name.strip()[:120]
+    cleaned = _clean_text(street_name, 120)
+    if not cleaned:
+        raise ValueError("street_name 必须为非空字符串。")
+    return cleaned
+
+
+def _nice_step(span: float, max_ticks: int = 12) -> float:
+    raw = max(float(span), 1.0) / max(1, int(max_ticks))
+    exp = math.floor(math.log10(raw))
+    base = 10.0**exp
+    for mult in (1.0, 2.0, 2.5, 5.0, 10.0):
+        step = mult * base
+        if span / step <= max_ticks:
+            return step
+    return 10.0 * base
+
+
+def _floor_line_step(height_m: float, max_lines: int = 28) -> float:
+    if height_m <= 3.2 * max_lines:
+        return 3.2
+    return math.ceil((height_m / max_lines) / 3.2) * 3.2
 
 
 def _normalize_road_class(road_class: Any) -> str:
@@ -355,10 +466,7 @@ def _normalize_analysis_crs(analysis_crs: Any) -> str | None:
 def _resolve_design_id(design_id: str | None, prefix: str) -> str:
     if design_id is None:
         return f"{prefix}_{uuid4().hex[:12]}"
-    clean = _check_ref(design_id, "INVALID_DESIGN_ID")
-    if os.name == "nt" and os.path.isreserved(clean):
-        raise ValueError(f"非法的保留文件名 design_id: {clean!r}")
-    return clean
+    return _validate_safe_design_id(design_id)
 
 
 def _dedup_list(items: list[str]) -> list[str]:
@@ -412,7 +520,9 @@ def _parse_and_layout_zones(
             raise ValueError(f"zones[{idx}].kind 不受支持: {raw_kind!r}")
         kind = raw_kind.strip().lower()
 
-        width_m = _parse_float(item.get("width_m"), f"zones[{idx}].width_m", exclusive_min=0.0)
+        width_m = _parse_float(
+            item.get("width_m"), f"zones[{idx}].width_m", exclusive_min=0.0, max_val=_MAX_REDLINE_WIDTH_M
+        )
         assert width_m is not None
 
         raw_out = item.get("outside_redline")
@@ -433,7 +543,8 @@ def _parse_and_layout_zones(
         raw_label = item.get("label")
         if raw_label is not None and not isinstance(raw_label, str):
             raise ValueError(f"zones[{idx}].label 必须为字符串或空。")
-        label = (raw_label.strip()[:48] if isinstance(raw_label, str) and raw_label.strip() else ZONE_SPECS[kind]["label"])
+        cleaned_lbl = _clean_text(raw_label, 48) if isinstance(raw_label, str) else ""
+        label = cleaned_lbl or ZONE_SPECS[kind]["label"]
 
         parsed.append({
             "index": idx,
@@ -504,7 +615,9 @@ def _parse_underground_pipes(
         if not isinstance(raw_kind, str) or raw_kind.strip().lower() not in VALID_PIPE_KINDS:
             raise ValueError(f"underground_pipes[{idx}].kind 不受支持: {raw_kind!r}")
         kind = raw_kind.strip().lower()
-        depth_m = _parse_float(item.get("depth_m"), f"underground_pipes[{idx}].depth_m", min_val=0.0)
+        depth_m = _parse_float(
+            item.get("depth_m"), f"underground_pipes[{idx}].depth_m", min_val=0.0, max_val=_MAX_PIPE_DEPTH_M
+        )
         offset_m = _parse_float(item.get("offset_m"), f"underground_pipes[{idx}].offset_m")
         assert depth_m is not None and offset_m is not None
         if offset_m < min_offset_m - 1e-9 or offset_m > max_offset_m + 1e-9:
@@ -515,7 +628,12 @@ def _parse_underground_pipes(
         diam_default = float(PIPE_SPECS[kind]["diameter_m"])
         raw_diam = item.get("diameter_m")
         diameter_m = (
-            _parse_float(raw_diam, f"underground_pipes[{idx}].diameter_m", exclusive_min=0.0)
+            _parse_float(
+                raw_diam,
+                f"underground_pipes[{idx}].diameter_m",
+                exclusive_min=0.0,
+                max_val=_MAX_PIPE_DIAMETER_M,
+            )
             if raw_diam is not None
             else diam_default
         )
@@ -523,11 +641,8 @@ def _parse_underground_pipes(
         raw_label = item.get("label")
         if raw_label is not None and not isinstance(raw_label, str):
             raise ValueError(f"underground_pipes[{idx}].label 必须为字符串或空。")
-        label = (
-            raw_label.strip()[:40]
-            if isinstance(raw_label, str) and raw_label.strip()
-            else PIPE_SPECS[kind]["label"]
-        )
+        cleaned_plbl = _clean_text(raw_label, 40) if isinstance(raw_label, str) else ""
+        label = cleaned_plbl or PIPE_SPECS[kind]["label"]
         out.append({
             "index": idx,
             "kind": kind,
@@ -598,14 +713,27 @@ def _audit_cjj37_and_pipes(
                 "message": f"第 {z['index'] + 1} 带公交专用道宽 {w:.2f}m，超出 CJJ 37 规范区间 [3.25m, 3.75m]。",
             })
 
-    # Underground pipe horizontal + vertical clearance check (< 0.5m in BOTH directions)
+    # Underground pipe clear-spacing audit (subtracting outer pipe radii / tunnel half-extents)
+    def _pipe_half_extents(pipe: dict[str, Any]) -> tuple[float, float]:
+        if pipe["kind"] == "utility_tunnel":
+            tw = max(1.4, float(pipe["diameter_m"]))
+            th = max(1.2, float(pipe["diameter_m"]) * 0.85)
+            return 0.5 * tw, 0.5 * th
+        rad = 0.5 * float(pipe["diameter_m"])
+        return rad, rad
+
     for i in range(len(pipes)):
         for j in range(i + 1, len(pipes)):
             pi = pipes[i]
             pj = pipes[j]
-            dx = abs(float(pi["offset_m"]) - float(pj["offset_m"]))
-            dy = abs(float(pi["depth_m"]) - float(pj["depth_m"]))
-            if dx < PIPE_MIN_CLEARANCE_M - 1e-9 and dy < PIPE_MIN_CLEARANCE_M - 1e-9:
+            dx_center = abs(float(pi["offset_m"]) - float(pj["offset_m"]))
+            dy_center = abs(float(pi["depth_m"]) - float(pj["depth_m"]))
+            hw_i, hh_i = _pipe_half_extents(pi)
+            hw_j, hh_j = _pipe_half_extents(pj)
+            clear_dx = dx_center - hw_i - hw_j
+            clear_dy = dy_center - hh_i - hh_j
+            overlaps = clear_dx < -1e-9 and clear_dy < -1e-9
+            if overlaps or (clear_dx < PIPE_MIN_CLEARANCE_M - 1e-9 and clear_dy < PIPE_MIN_CLEARANCE_M - 1e-9):
                 conflict_pipe_indices.add(i)
                 conflict_pipe_indices.add(j)
                 warnings.append({
@@ -613,12 +741,16 @@ def _audit_cjj37_and_pipes(
                     "severity": "warning",
                     "pipe_indices": [i, j],
                     "pipe_kinds": [pi["kind"], pj["kind"]],
-                    "horizontal_clearance_m": round(dx, 3),
-                    "vertical_clearance_m": round(dy, 3),
+                    "horizontal_clearance_m": round(clear_dx, 3),
+                    "vertical_clearance_m": round(clear_dy, 3),
+                    "center_dx_m": round(dx_center, 3),
+                    "center_dy_m": round(dy_center, 3),
+                    "overlaps": overlaps,
                     "min_m": PIPE_MIN_CLEARANCE_M,
                     "message": (
                         f"地下管线 {pi['label']}({pi['kind']}) 与 {pj['label']}({pj['kind']}) "
-                        f"水平净距 {dx:.2f}m、竖向净距 {dy:.2f}m，均小于 {PIPE_MIN_CLEARANCE_M:.1f}m 安全间距。"
+                        f"{'存在实体碰撞重叠，' if overlaps else ''}"
+                        f"水平净距 {clear_dx:.2f}m、竖向净距 {clear_dy:.2f}m，小于 {PIPE_MIN_CLEARANCE_M:.1f}m 安全净距。"
                     ),
                 })
 
@@ -753,15 +885,16 @@ def _render_section_svg(
             f'    <rect x="{rx:.2f}" y="{ry:.2f}" width="{rw:.2f}" height="{rh:.2f}" '
             f'fill="#E2E8F0" stroke="#334155" stroke-width="1.8"/>'
         )
-        # Floor lines every 3.2m
-        fl = 3.2
+        # Floor lines (adaptive step to avoid excessive loop on supertall heights)
+        fl_step = _floor_line_step(bh)
+        fl = fl_step
         while fl < bh - 0.6:
             fy = sy(fl)
             lines.append(
                 f'    <line x1="{rx + 3:.2f}" y1="{fy:.2f}" x2="{rx + rw - 3:.2f}" y2="{fy:.2f}" '
                 f'stroke="#94A3B8" stroke-width="0.8" stroke-dasharray="4,3"/>'
             )
-            fl += 3.2
+            fl += fl_step
         lines.append(
             f'    <text x="{rx + rw * 0.5:.2f}" y="{ry - 6:.2f}" text-anchor="middle" '
             f'font-size="11" font-weight="600" fill="#1E293B">左侧建筑 H={bh:.1f}m</text>'
@@ -776,14 +909,15 @@ def _render_section_svg(
             f'    <rect x="{rx:.2f}" y="{ry:.2f}" width="{rw:.2f}" height="{rh:.2f}" '
             f'fill="#E2E8F0" stroke="#334155" stroke-width="1.8"/>'
         )
-        fl = 3.2
+        fl_step = _floor_line_step(bh)
+        fl = fl_step
         while fl < bh - 0.6:
             fy = sy(fl)
             lines.append(
                 f'    <line x1="{rx + 3:.2f}" y1="{fy:.2f}" x2="{rx + rw - 3:.2f}" y2="{fy:.2f}" '
                 f'stroke="#94A3B8" stroke-width="0.8" stroke-dasharray="4,3"/>'
             )
-            fl += 3.2
+            fl += fl_step
         lines.append(
             f'    <text x="{rx + rw * 0.5:.2f}" y="{ry - 6:.2f}" text-anchor="middle" '
             f'font-size="11" font-weight="600" fill="#1E293B">右侧建筑 H={bh:.1f}m</text>'
@@ -1092,9 +1226,9 @@ def _render_section_png(
     FigureCanvasAgg(fig)
     ax = fig.add_axes([0.05, 0.10, 0.90, 0.76])
     ax.set_facecolor("#FFFFFF")
-    ax.set_aspect("equal", adjustable="datalim")
     ax.set_xlim(bounds["x_min"], bounds["x_max"])
     ax.set_ylim(bounds["y_min"], bounds["y_max"])
+    ax.set_aspect("equal", adjustable="box")
     ax.axis("off")
 
     stub_w = bounds["stub_w"]
@@ -1108,10 +1242,11 @@ def _render_section_png(
         ax.add_patch(
             Rectangle((bx0, 0.0), stub_w, float(bh), facecolor="#E2E8F0", edgecolor="#334155", linewidth=1.3, zorder=2)
         )
-        fl = 3.2
+        fl_step = _floor_line_step(float(bh))
+        fl = fl_step
         while fl < float(bh) - 0.6:
             ax.plot([bx0 + 0.25, bx0 + stub_w - 0.25], [fl, fl], color="#94A3B8", linestyle="--", linewidth=0.6, zorder=3)
-            fl += 3.2
+            fl += fl_step
         ax.text(bx0 + stub_w * 0.5, float(bh) + 0.6, f"{tag} H={bh:.1f}m", ha="center", va="bottom", fontsize=7.5, color="#1E293B", fontweight="bold")
     if left_building_h_m is None and right_building_h_m is None:
         ax.text(redline_width_m * 0.5, 5.8, "未提供两侧建筑高度（待补录）", ha="center", va="center", fontsize=7.5, color="#64748B")
@@ -1261,12 +1396,20 @@ def _render_section_dxf(
     pipes: list[dict[str, Any]],
     d_to_h_ratio: float | None,
     enclosure_label: str,
+    compliance_meta: dict[str, Any],
 ) -> tuple[bytes, dict[str, Any]]:
-    """Render AutoCAD R2010 Metric 2D DXF (`INSUNITS=6`) with 5 semantic layers and `ezdxf.read()` verification."""
+    """Render AutoCAD R2010 Metric 2D DXF (`INSUNITS=6`) with 5 semantic layers, GB 45438 metadata,
+    and `ezdxf.read()` roundtrip verification."""
     ezdxf = _load_ezdxf()
     doc = ezdxf.new("R2010", setup=True)
     doc.header["$INSUNITS"] = 6  # Meters
     doc.header["$MEASUREMENT"] = 1  # Metric
+    doc.header.custom_vars.append("GB45438_STANDARD", str(compliance_meta.get("standard") or GB45438_STANDARD))
+    doc.header.custom_vars.append("GB45438_ORIGIN", str(compliance_meta.get("origin") or "ai"))
+    doc.header.custom_vars.append(
+        "GB45438_AIGC",
+        json.dumps(compliance_meta.get("AIGC") or {}, ensure_ascii=True, sort_keys=True, separators=(",", ":")),
+    )
     msp = doc.modelspace()
 
     for lyr_name, spec in SECTION_DXF_LAYERS.items():
@@ -1366,6 +1509,11 @@ def _render_section_dxf(
     msp.add_text(
         _sanitize_dxf_text(f"{street_name} | {road_class} | W={redline_width_m:.2f}m | {dh_str} | {enclosure_label}"),
         dxfattribs={"layer": "05_DIMENSIONS", "height": 0.5},
+    ).set_placement((0.0, rl_top + 1.5))
+    short_notice = str(compliance_meta.get("explicit_short_label") or GB45438_EXPLICIT_SHORT)
+    msp.add_text(
+        _sanitize_dxf_text(f"[{GB45438_STANDARD}] {short_notice}"),
+        dxfattribs={"layer": "05_DIMENSIONS", "height": 0.36},
     ).set_placement((0.0, rl_top + 0.8))
 
     stream = StringIO()
@@ -1373,16 +1521,22 @@ def _render_section_dxf(
     dxf_text = stream.getvalue()
     dxf_bytes = dxf_text.encode("utf-8")
 
-    # Mandatory ezdxf.read() roundtrip verification
+    # Mandatory ezdxf.read() roundtrip verification (including GB 45438 custom_vars)
     doc_back = ezdxf.read(StringIO(dxf_text))
     back_layers = {str(lyr.dxf.name) for lyr in doc_back.layers}
     missing_layers = sorted(set(SECTION_DXF_LAYERS.keys()) - back_layers)
     total_entities = sum(1 for _ in doc_back.modelspace())
     insunits = int(doc_back.header.get("$INSUNITS", 0))
-    if missing_layers or total_entities == 0 or doc_back.dxfversion != "AC1024" or insunits != 6:
+    back_custom = dict(doc_back.header.custom_vars)
+    gb_ok = (
+        back_custom.get("GB45438_STANDARD") == str(compliance_meta.get("standard") or GB45438_STANDARD)
+        and bool(back_custom.get("GB45438_ORIGIN"))
+        and "Label" in json.loads(back_custom.get("GB45438_AIGC") or "{}")
+    )
+    if missing_layers or total_entities == 0 or doc_back.dxfversion != "AC1024" or insunits != 6 or not gb_ok:
         raise RuntimeError(
             f"STREET_SECTION_DXF_ROUNDTRIP_FAILED: version={doc_back.dxfversion}, "
-            f"insunits={insunits}, missing_layers={missing_layers}, entities={total_entities}"
+            f"insunits={insunits}, missing_layers={missing_layers}, entities={total_entities}, gb_ok={gb_ok}"
         )
 
     dxf_meta = {
@@ -1390,6 +1544,7 @@ def _render_section_dxf(
         "insunits": insunits,
         "layers": sorted(SECTION_DXF_LAYERS.keys()),
         "total_entities": total_entities,
+        "gb45438_embedded": True,
         "roundtrip_verified": True,
     }
     return dxf_bytes, dxf_meta
@@ -1420,11 +1575,15 @@ def compile_street_cross_section(
     norm_commercial = _parse_bool(is_commercial_frontage, "is_commercial_frontage")
     norm_write = _parse_bool(write_artifacts, "write_artifacts", default=True)
 
-    rl_w = _parse_float(redline_width_m, "redline_width_m", exclusive_min=0.0)
-    l_sb = _parse_float(left_setback_m, "left_setback_m", min_val=0.0)
-    r_sb = _parse_float(right_setback_m, "right_setback_m", min_val=0.0)
-    l_bh = _parse_float(left_building_h_m, "left_building_h_m", optional=True, min_val=0.0)
-    r_bh = _parse_float(right_building_h_m, "right_building_h_m", optional=True, min_val=0.0)
+    rl_w = _parse_float(redline_width_m, "redline_width_m", exclusive_min=0.0, max_val=_MAX_REDLINE_WIDTH_M)
+    l_sb = _parse_float(left_setback_m, "left_setback_m", min_val=0.0, max_val=_MAX_SETBACK_M)
+    r_sb = _parse_float(right_setback_m, "right_setback_m", min_val=0.0, max_val=_MAX_SETBACK_M)
+    l_bh = _parse_float(
+        left_building_h_m, "left_building_h_m", optional=True, min_val=0.0, max_val=_MAX_BUILDING_HEIGHT_M
+    )
+    r_bh = _parse_float(
+        right_building_h_m, "right_building_h_m", optional=True, min_val=0.0, max_val=_MAX_BUILDING_HEIGHT_M
+    )
     assert rl_w is not None and l_sb is not None and r_sb is not None
 
     clean_design_id = _resolve_design_id(design_id, "sec")
@@ -1439,7 +1598,7 @@ def compile_street_cross_section(
     )
 
     width_delta_m = round(redline_zone_sum_m - rl_w, 4)
-    width_conserved = abs(redline_zone_sum_m - rl_w) <= WIDTH_CONSERVATION_TOL_M
+    width_conserved = abs(width_delta_m) <= WIDTH_CONSERVATION_TOL_M + 1e-9
     total_corridor_width_m = round(rl_w + eff_left_sb + eff_right_sb, 4)
 
     warnings, conflict_pipe_indices = _audit_cjj37_and_pipes(
@@ -1498,6 +1657,17 @@ def compile_street_cross_section(
             "persisted": False,
         }
 
+    # Pre-validate target export paths BEFORE rendering, save_design, and mkdir (B1/B2)
+    targets: dict[str, Path] = {}
+    carto_dir: Path | None = None
+    will_persist_disk = norm_write and project_dir is not None
+    if will_persist_disk:
+        assert project_dir is not None
+        for fmt_key in ("svg", "png", "dxf"):
+            tpath, cdir = _artifact_file_path(project_dir, clean_design_id, fmt_key)
+            targets[fmt_key] = tpath
+            carto_dir = cdir
+
     # Compile SVG + 300 DPI PNG + Metric 2D DXF
     svg_bytes = _render_section_svg(
         street_name=clean_name,
@@ -1543,11 +1713,8 @@ def compile_street_cross_section(
         pipes=parsed_pipes,
         d_to_h_ratio=d_to_h_ratio,
         enclosure_label=enclosure_label,
+        compliance_meta=compliance_meta,
     )
-
-    _cache_artifact_bytes(clean_design_id, "svg", svg_bytes)
-    _cache_artifact_bytes(clean_design_id, "png", png_bytes)
-    _cache_artifact_bytes(clean_design_id, "dxf", dxf_bytes)
 
     artifacts_meta: dict[str, Any] = {
         "svg": {
@@ -1588,14 +1755,10 @@ def compile_street_cross_section(
         "persisted": False,
     }
 
-    if norm_write and project_dir is not None:
-        targets = {}
-        carto_dir: Path | None = None
+    if will_persist_disk:
+        assert project_dir is not None and carto_dir is not None
         for fmt_key in ("svg", "png", "dxf"):
-            tpath, cdir = _artifact_file_path(project_dir, clean_design_id, fmt_key)
-            targets[fmt_key] = tpath
-            carto_dir = cdir
-            artifacts_meta[fmt_key]["path"] = str(tpath)
+            artifacts_meta[fmt_key]["path"] = str(targets[fmt_key])
             artifacts_meta[fmt_key]["rel_path"] = f"harness_exports/cartography/{clean_design_id}.{fmt_key}"
 
         if project_id is not None:
@@ -1622,11 +1785,14 @@ def compile_street_cross_section(
             )
             result["persisted"] = True
 
-        assert carto_dir is not None
         carto_dir.mkdir(parents=True, exist_ok=True)
         targets["svg"].write_bytes(svg_bytes)
         targets["png"].write_bytes(png_bytes)
         targets["dxf"].write_bytes(dxf_bytes)
+    else:
+        _cache_artifact_bytes(clean_design_id, "svg", svg_bytes, project_id=project_id)
+        _cache_artifact_bytes(clean_design_id, "png", png_bytes, project_id=project_id)
+        _cache_artifact_bytes(clean_design_id, "dxf", dxf_bytes, project_id=project_id)
 
     return result
 
@@ -1670,6 +1836,79 @@ def _validate_finite_geom(geom: BaseGeometry, name: str) -> BaseGeometry:
     return g2d
 
 
+def _validate_coord_pair(pt: Any, ctx: str) -> tuple[float, float]:
+    if not isinstance(pt, (list, tuple)) or len(pt) < 2 or len(pt) > 3:
+        raise ValueError(f"{ctx} 坐标必须为 [x, y] 数值对。")
+    vals: list[float] = []
+    for coord in pt:
+        if isinstance(coord, bool) or not isinstance(coord, (int, float, Decimal)):
+            raise ValueError(f"{ctx} 坐标元素必须为有限数值，不能为布尔值或字符串。")
+        fv = float(coord)
+        if not math.isfinite(fv):
+            raise ValueError(f"{ctx} 包含非有限坐标 (NaN/Inf)。")
+        vals.append(fv)
+    return vals[0], vals[1]
+
+
+def _validate_line_coords(coords: Any, ctx: str) -> None:
+    if not isinstance(coords, (list, tuple)) or len(coords) < 2:
+        raise ValueError(f"{ctx} LineString 至少需要 2 个坐标点。")
+    for idx, pt in enumerate(coords):
+        _validate_coord_pair(pt, f"{ctx}.coordinates[{idx}]")
+
+
+def _validate_polygon_coords(coords: Any, ctx: str) -> None:
+    if not isinstance(coords, (list, tuple)) or len(coords) == 0:
+        raise ValueError(f"{ctx} Polygon 至少需要 1 个闭合环。")
+    for r_idx, ring in enumerate(coords):
+        if not isinstance(ring, (list, tuple)) or len(ring) < 4:
+            raise ValueError(f"{ctx} Polygon 环[{r_idx}] 至少需要 4 个闭合坐标点。")
+        pts = [_validate_coord_pair(pt, f"{ctx}.ring[{r_idx}][{p_idx}]") for p_idx, pt in enumerate(ring)]
+        if pts[0] != pts[-1]:
+            raise ValueError(f"{ctx} Polygon 环[{r_idx}] 未闭合。")
+
+
+def _validate_raw_geojson(raw: Any, name: str, allowed_kinds: tuple[str, ...]) -> None:
+    """Recursively validate raw GeoJSON structure & coordinates BEFORE Shapely/extract_geometries."""
+    if isinstance(raw, BaseGeometry):
+        return
+    if not isinstance(raw, dict):
+        raise ValueError(f"{name} 必须为 GeoJSON 对象。")
+    rtype = raw.get("type")
+    if rtype == "FeatureCollection":
+        feats = raw.get("features")
+        if not isinstance(feats, (list, tuple)):
+            raise ValueError(f"{name}.features 必须为列表。")
+        for idx, feat in enumerate(feats):
+            _validate_raw_geojson(feat, f"{name}.features[{idx}]", allowed_kinds)
+        return
+    if rtype == "Feature":
+        geom = raw.get("geometry")
+        if not isinstance(geom, dict):
+            raise ValueError(f"{name}.geometry 必须为 GeoJSON 几何对象。")
+        _validate_raw_geojson(geom, f"{name}.geometry", allowed_kinds)
+        return
+    if rtype not in allowed_kinds:
+        raise ValueError(f"{name} 几何类型不受支持: {rtype!r}（仅支持 {allowed_kinds}）。")
+    if "coordinates" not in raw:
+        raise ValueError(f"{name} 缺少 coordinates 字段。")
+    coords = raw["coordinates"]
+    if rtype == "LineString":
+        _validate_line_coords(coords, name)
+    elif rtype == "MultiLineString":
+        if not isinstance(coords, (list, tuple)) or len(coords) == 0:
+            raise ValueError(f"{name} MultiLineString 不能为空。")
+        for idx, part in enumerate(coords):
+            _validate_line_coords(part, f"{name}[{idx}]")
+    elif rtype == "Polygon":
+        _validate_polygon_coords(coords, name)
+    elif rtype == "MultiPolygon":
+        if not isinstance(coords, (list, tuple)) or len(coords) == 0:
+            raise ValueError(f"{name} MultiPolygon 不能为空。")
+        for idx, part in enumerate(coords):
+            _validate_polygon_coords(part, f"{name}[{idx}]")
+
+
 def _extract_road_line(road_geometry: Any) -> BaseGeometry:
     if road_geometry is None:
         raise ValueError("road_geometry 不能为空。")
@@ -1678,7 +1917,11 @@ def _extract_road_line(road_geometry: Any) -> BaseGeometry:
         if g.geom_type not in _LINE_KINDS:
             raise ValueError(f"road_geometry 必须为 LineString/MultiLineString: {g.geom_type}")
         return g
-    geoms = extract_geometries(road_geometry, allowed_kinds=_LINE_KINDS)
+    _validate_raw_geojson(road_geometry, "road_geometry", _LINE_KINDS)
+    try:
+        geoms = extract_geometries(road_geometry, allowed_kinds=_LINE_KINDS)
+    except (*_GEOM_ERRORS, KeyError, TypeError) as exc:
+        raise ValueError(f"road_geometry 几何解析失败: {exc}") from exc
     if not geoms:
         raise ValueError("road_geometry 缺少有效道路折线几何。")
     cleaned = [_validate_finite_geom(g, "road_geometry") for g in geoms]
@@ -1714,17 +1957,23 @@ def _extract_building_records(buildings: Any) -> list[dict[str, Any]]:
             if geom.geom_type not in _POLY_KINDS:
                 raise ValueError(f"buildings[{idx}] 几何必须为 Polygon/MultiPolygon: {geom.geom_type}")
         else:
-            geoms = extract_geometries(raw_geom, allowed_kinds=_POLY_KINDS)
+            _validate_raw_geojson(raw_geom, f"buildings[{idx}]", _POLY_KINDS)
+            try:
+                geoms = extract_geometries(raw_geom, allowed_kinds=_POLY_KINDS)
+            except (*_GEOM_ERRORS, KeyError, TypeError) as exc:
+                raise ValueError(f"buildings[{idx}] 几何解析失败: {exc}") from exc
             if not geoms:
                 raise ValueError(f"buildings[{idx}] 缺少有效建筑基底多边形。")
             cleaned = [_validate_finite_geom(g, f"buildings[{idx}]") for g in geoms]
             geom = _ensure_valid(unary_union(cleaned)) if len(cleaned) > 1 else cleaned[0]
 
         _, bid_raw = _prop_with_precedence(item, "building_id", "id")
-        bid = str(bid_raw).strip()[:64] if bid_raw is not None and str(bid_raw).strip() else f"bldg_{idx + 1}"
+        cleaned_bid = _clean_text(str(bid_raw), 64) if bid_raw is not None else ""
+        bid = cleaned_bid or f"bldg_{idx + 1}"
 
         _, name_raw = _prop_with_precedence(item, "name", "label")
-        bname = str(name_raw).strip()[:64] if name_raw is not None and str(name_raw).strip() else bid
+        cleaned_bname = _clean_text(str(name_raw), 64) if name_raw is not None else ""
+        bname = cleaned_bname or bid
 
         _, role_raw = _prop_with_precedence(item, "role", "building_role")
         if role_raw is None:
@@ -1749,17 +1998,26 @@ def _extract_building_records(buildings: Any) -> list[dict[str, Any]]:
         height_m: float | None = None
         height_source = "missing"
         if h_raw is not None:
-            height_m = _parse_float(h_raw, f"buildings[{idx}].height_m", exclusive_min=0.0)
+            height_m = _parse_float(
+                h_raw, f"buildings[{idx}].height_m", exclusive_min=0.0, max_val=_MAX_BUILDING_HEIGHT_M
+            )
             height_source = "explicit_height_m"
         elif floors_raw is not None:
-            floors_v = _parse_float(floors_raw, f"buildings[{idx}].floors", exclusive_min=0.0)
+            floors_v = _parse_float(floors_raw, f"buildings[{idx}].floors", exclusive_min=0.0, max_val=_MAX_FLOORS)
             fh_v = (
-                _parse_float(fh_raw, f"buildings[{idx}].floor_height_m", exclusive_min=0.0)
+                _parse_float(
+                    fh_raw, f"buildings[{idx}].floor_height_m", exclusive_min=0.0, max_val=_MAX_FLOOR_HEIGHT_M
+                )
                 if fh_raw is not None
                 else 3.0
             )
             assert floors_v is not None and fh_v is not None
-            height_m = round(floors_v * fh_v, 3)
+            derived_h = round(floors_v * fh_v, 3)
+            if derived_h > _MAX_BUILDING_HEIGHT_M:
+                raise ValueError(
+                    f"buildings[{idx}] 推算高度 {derived_h}m 超出上限 {_MAX_BUILDING_HEIGHT_M}m。"
+                )
+            height_m = derived_h
             height_source = "derived_from_floors"
 
         parsed.append({
@@ -1830,7 +2088,7 @@ def _resolve_side_sign(road: LineString, side: str) -> tuple[float | None, tuple
         return None, cvec
     nl_x, nl_y = -dy / chord, dx / chord
     dot = nl_x * cvec[0] + nl_y * cvec[1]
-    if abs(dot) <= 1e-6:
+    if abs(dot) < _CARDINAL_COSINE_MIN:
         return None, cvec
     return (1.0 if dot > 0.0 else -1.0), None
 
@@ -1868,39 +2126,122 @@ def _compute_street_wall_continuity(facades: list[dict[str, Any]], corridor_leng
     return round(max(0.0, min(1.0, covered / corridor_length_m)), 4)
 
 
+def _facade_roof_segments(s0: float, s1: float, h: float, roof_type: str) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """Return ordered upper-roof linear segments ((xa, ya), (xb, yb)) matching `_facade_polygon_points`."""
+    w = s1 - s0
+    if w <= 1e-4:
+        return []
+    if roof_type == "gable":
+        eave = h * 0.80
+        mid = 0.5 * (s0 + s1)
+        return [((s0, eave), (mid, h)), ((mid, h), (s1, eave))]
+    if roof_type == "hip":
+        eave = h * 0.82
+        p1 = s0 + 0.26 * w
+        p2 = s0 + 0.74 * w
+        return [((s0, eave), (p1, h)), ((p1, h), (p2, h)), ((p2, h), (s1, eave))]
+    if roof_type == "terrace":
+        step_h = h * 0.72
+        inset = 0.14 * w
+        p1 = s0 + inset
+        p2 = s1 - inset
+        return [((s0, step_h), (p1, step_h)), ((p1, h), (p2, h)), ((p2, step_h), (s1, step_h))]
+    return [((s0, h), (s1, h))]
+
+
+def _seg_eval(seg: tuple[tuple[float, float], tuple[float, float]], x: float) -> float:
+    (xa, ya), (xb, yb) = seg
+    dx = xb - xa
+    if dx <= 1e-9:
+        return max(ya, yb)
+    t = max(0.0, min(1.0, (x - xa) / dx))
+    return ya + t * (yb - ya)
+
+
 def _compute_skyline_profile(
     facades: list[dict[str, Any]],
     corridor_length_m: float,
 ) -> list[dict[str, float]]:
+    """Compute exact piecewise-linear upper skyline envelope tracing actual roof silhouettes."""
     if corridor_length_m <= 1e-9 or not facades:
         return []
-    breaks_set: set[float] = {0.0, round(corridor_length_m, 3)}
+
+    segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    raw_breaks: list[float] = [0.0, float(corridor_length_m)]
     for f in facades:
-        breaks_set.add(round(float(f["s_start_m"]), 3))
-        breaks_set.add(round(float(f["s_end_m"]), 3))
-    breaks = sorted(breaks_set)
+        s0 = max(0.0, float(f["s_start_m"]))
+        s1 = min(float(corridor_length_m), float(f["s_end_m"]))
+        segs = _facade_roof_segments(s0, s1, float(f["height_m"]), str(f.get("roof_type") or "flat"))
+        for seg in segs:
+            if seg[1][0] - seg[0][0] > 1e-5:
+                segments.append(seg)
+                raw_breaks.append(seg[0][0])
+                raw_breaks.append(seg[1][0])
+
+    # Include interior crossing points between any two sloped/overlapping roof segments
+    n_seg = len(segments)
+    for i in range(n_seg):
+        (x1a, y1a), (x1b, y1b) = segments[i]
+        m1 = (y1b - y1a) / (x1b - x1a)
+        for j in range(i + 1, n_seg):
+            (x2a, y2a), (x2b, y2b) = segments[j]
+            lo = max(x1a, x2a)
+            hi = min(x1b, x2b)
+            if hi - lo <= 1e-5:
+                continue
+            m2 = (y2b - y2a) / (x2b - x2a)
+            if abs(m1 - m2) <= 1e-9:
+                continue
+            x_int = ((y2a - m2 * x2a) - (y1a - m1 * x1a)) / (m1 - m2)
+            if lo + 1e-5 < x_int < hi - 1e-5:
+                raw_breaks.append(x_int)
+
+    raw_breaks.sort()
+    breaks: list[float] = []
+    for x in raw_breaks:
+        if not breaks or x - breaks[-1] > 1e-4:
+            breaks.append(x)
 
     profile: list[dict[str, float]] = []
-    prev_h: float | None = None
     for i in range(len(breaks) - 1):
-        s0 = breaks[i]
-        s1 = breaks[i + 1]
-        if s1 - s0 < 1e-4:
+        a = breaks[i]
+        b = breaks[i + 1]
+        if b - a <= 1e-4:
             continue
-        mid = 0.5 * (s0 + s1)
-        h_env = max(
-            (float(f["height_m"]) for f in facades if float(f["s_start_m"]) - 1e-6 <= mid <= float(f["s_end_m"]) + 1e-6),
-            default=0.0,
-        )
-        h_env = round(h_env, 3)
-        if prev_h is None:
-            profile.append({"s_m": s0, "h_m": h_env})
-        elif abs(h_env - prev_h) > 1e-4:
-            profile.append({"s_m": s0, "h_m": prev_h})
-            profile.append({"s_m": s0, "h_m": h_env})
-        prev_h = h_env
-    if prev_h is not None:
-        profile.append({"s_m": breaks[-1], "h_m": prev_h})
+        mid = 0.5 * (a + b)
+        best_seg: tuple[tuple[float, float], tuple[float, float]] | None = None
+        best_mid_h = 0.0
+        for seg in segments:
+            if seg[0][0] - 1e-6 <= mid <= seg[1][0] + 1e-6:
+                val = _seg_eval(seg, mid)
+                if best_seg is None or val > best_mid_h + 1e-9:
+                    best_mid_h = val
+                    best_seg = seg
+        if best_seg is not None:
+            hl = round(_seg_eval(best_seg, a), 3)
+            hr = round(_seg_eval(best_seg, b), 3)
+        else:
+            hl = 0.0
+            hr = 0.0
+        ar = round(a, 3)
+        br = round(b, 3)
+
+        if not profile:
+            profile.append({"s_m": ar, "h_m": hl})
+            profile.append({"s_m": br, "h_m": hr})
+        else:
+            if abs(profile[-1]["h_m"] - hl) > 1e-4:
+                profile.append({"s_m": ar, "h_m": hl})
+            # Merge strictly flat consecutive spans at identical height to keep output compact
+            if (
+                len(profile) >= 2
+                and abs(profile[-2]["h_m"] - hl) <= 1e-4
+                and abs(profile[-1]["h_m"] - hl) <= 1e-4
+                and abs(hl - hr) <= 1e-4
+            ):
+                profile[-1]["s_m"] = br
+            else:
+                profile.append({"s_m": br, "h_m": hr})
     return profile
 
 
@@ -1943,18 +2284,19 @@ def _render_elevation_svg(
     compliance_meta: dict[str, Any],
 ) -> bytes:
     max_h = max((float(f["height_m"]) for f in facades), default=12.0)
-    y_top = max(max_h * 1.25, (effective_max_height_m or 0.0) * 1.18, 18.0)
+    y_base = max(max_h * 1.25, (effective_max_height_m or 0.0) * 1.18, 18.0)
 
     header_px = 78.0
     footer_px = 52.0
     margin_l = 64.0
     margin_r = 44.0
     plot_target_w = 1240.0
-    px_per_m = max(2.0, min(14.0, plot_target_w / max(corridor_length_m, 1.0)))
+    # Unified strict 1:1 metric aspect ratio (vertical_exaggeration == 1.0, NO vertical stretching)
+    px_per_m = max(1.5, min(14.0, plot_target_w / max(corridor_length_m, 1.0)))
+    y_top = max(y_base, 140.0 / px_per_m)
+    y_px_per_m = px_per_m
     plot_w = corridor_length_m * px_per_m
-    plot_h = max(180.0, y_top * px_per_m)
-    # Use consistent 1:1 scale unless corridor is extremely long vs low buildings
-    y_px_per_m = px_per_m if (y_top * px_per_m >= 180.0) else (180.0 / max(y_top, 1.0))
+    plot_h = y_top * y_px_per_m
     svg_w = margin_l + plot_w + margin_r
     svg_h = header_px + plot_h + footer_px
 
@@ -1986,7 +2328,7 @@ def _render_elevation_svg(
 
     # 1. Axis & Grid (<g id="elevation_axis">)
     lines.append('  <g id="elevation_axis">')
-    h_step = 10.0 if y_top <= 80.0 else 20.0
+    h_step = _nice_step(y_top, max_ticks=8)
     hv = 0.0
     while hv <= y_top + 1e-6:
         py = sy(hv)
@@ -1995,7 +2337,7 @@ def _render_elevation_svg(
         lines.append(f'    <line x1="{sx(0.0):.2f}" y1="{py:.2f}" x2="{sx(corridor_length_m):.2f}" y2="{py:.2f}" stroke="{stroke}" stroke-width="{sw}"/>')
         lines.append(f'    <text x="{margin_l - 8:.2f}" y="{py + 3.5:.2f}" text-anchor="end" font-size="9.5" fill="#475569">+{hv:.0f}m</text>')
         hv += h_step
-    s_step = 20.0 if corridor_length_m <= 250.0 else (50.0 if corridor_length_m <= 600.0 else 100.0)
+    s_step = _nice_step(corridor_length_m, max_ticks=12)
     sv = 0.0
     while sv <= corridor_length_m + 1e-6:
         px = sx(sv)
@@ -2019,9 +2361,10 @@ def _render_elevation_svg(
             f'    <polygon points="{pts_attr}" fill="{rspec["fill"]}" fill-opacity="0.90" '
             f'stroke="{stroke}" stroke-width="{sw}"{dash}/>'
         )
-        # Subtle floor horizontal lines
-        fl = 3.2
+        # Subtle floor horizontal lines (adaptive step for extreme valid heights)
         eave_cap = float(b["height_m"]) * (0.72 if b["roof_type"] == "terrace" else (0.78 if b["roof_type"] in ("gable", "hip") else 0.96))
+        fl_step = _floor_line_step(eave_cap, max_lines=24)
+        fl = fl_step
         while fl < eave_cap:
             fy = sy(fl)
             lines.append(
@@ -2029,7 +2372,7 @@ def _render_elevation_svg(
                 f'x2="{sx(float(b["s_end_m"])) - 2:.2f}" y2="{fy:.2f}" '
                 f'stroke="{rspec["stroke"]}" stroke-opacity="0.28" stroke-width="0.7"/>'
             )
-            fl += 3.2
+            fl += fl_step
         cx = sx(0.5 * (float(b["s_start_m"]) + float(b["s_end_m"])))
         top_y = sy(float(b["height_m"])) - 6.0
         tag = f"{b['name']} ({b['height_m']:.1f}m)"
@@ -2084,7 +2427,7 @@ def _render_elevation_svg(
     lines.append(
         f'    <text x="{margin_l:.1f}" y="54" font-size="11.5" fill="#475569">'
         f'街段长 {corridor_length_m:.1f}m  |  投影建筑 {len(facades)} 栋  |  '
-        f'贴线连续率 {street_wall_continuity_ratio * 100:.1f}%  |  {esc(breach_txt)}</text>'
+        f'贴线连续率 {street_wall_continuity_ratio * 100:.1f}%  |  {esc(breach_txt)}  |  比例 1:1 等比米制</text>'
     )
     lines.append(
         f'    <text x="{margin_l:.1f}" y="{svg_h - 12:.1f}" font-size="10" fill="#64748B">'
@@ -2112,18 +2455,22 @@ def _render_elevation_png(
     compliance_meta: dict[str, Any],
 ) -> tuple[bytes, int, int]:
     max_h = max((float(f["height_m"]) for f in facades), default=12.0)
-    y_top = max(max_h * 1.25, (effective_max_height_m or 0.0) * 1.18, 18.0)
+    y_base = max(max_h * 1.25, (effective_max_height_m or 0.0) * 1.18, 18.0)
 
+    # Unified strict 1:1 metric scale (vertical_exaggeration == 1.0, adjustable='box' -> 0 Matplotlib warnings)
     fig_w = 11.0
-    fig_h = max(4.6, min(7.2, fig_w * (y_top / max(corridor_length_m, 1.0)) + 1.8))
+    ax_w_in = fig_w * 0.88
+    in_per_m = ax_w_in / max(corridor_length_m, 1.0)
+    y_top = max(y_base, 1.5 / in_per_m)
+    ax_h_in = y_top * in_per_m
+    fig_h = max(4.2, min(9.0, ax_h_in + 1.6))
     fig = Figure(figsize=(fig_w, fig_h), dpi=300, facecolor="#FFFFFF")
     FigureCanvasAgg(fig)
-    ax = fig.add_axes([0.07, 0.14, 0.89, 0.70])
+    ax = fig.add_axes([0.07, 0.14, 0.88, 0.70])
     ax.set_facecolor("#FFFFFF")
-    if corridor_length_m / max(y_top, 1.0) <= 5.5:
-        ax.set_aspect("equal", adjustable="datalim")
     ax.set_xlim(0.0, corridor_length_m)
     ax.set_ylim(0.0, y_top)
+    ax.set_aspect("equal", adjustable="box")
     ax.grid(axis="y", color="#E2E8F0", linewidth=0.7, zorder=0)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
@@ -2189,7 +2536,8 @@ def _render_elevation_png(
     fig.text(
         0.07,
         0.885,
-        f"街段长 {corridor_length_m:.1f}m  |  投影建筑 {len(facades)} 栋  |  贴线连续率 {street_wall_continuity_ratio * 100:.1f}%",
+        f"街段长 {corridor_length_m:.1f}m  |  投影建筑 {len(facades)} 栋  |  "
+        f"贴线连续率 {street_wall_continuity_ratio * 100:.1f}%  |  比例 1:1 等比米制",
         fontsize=8.5,
         color="#475569",
     )
@@ -2224,8 +2572,12 @@ def compile_streetscape_elevation(
     if not isinstance(side, str) or side.strip().lower() not in VALID_ELEVATION_SIDES:
         raise ValueError(f"side 仅支持 {sorted(VALID_ELEVATION_SIDES)}: {side!r}")
     norm_side = side.strip().lower()
-    depth_m = _parse_float(corridor_depth_m, "corridor_depth_m", exclusive_min=0.0)
-    caller_max_h = _parse_float(locked_max_height_m, "locked_max_height_m", optional=True, exclusive_min=0.0)
+    depth_m = _parse_float(
+        corridor_depth_m, "corridor_depth_m", exclusive_min=0.0, max_val=_MAX_CORRIDOR_DEPTH_M
+    )
+    caller_max_h = _parse_float(
+        locked_max_height_m, "locked_max_height_m", optional=True, exclusive_min=0.0, max_val=_MAX_BUILDING_HEIGHT_M
+    )
     assert depth_m is not None
     norm_origin = _validate_origin(origin)
     norm_write = _parse_bool(write_artifacts, "write_artifacts", default=True)
@@ -2258,8 +2610,11 @@ def compile_streetscape_elevation(
 
     # Build ONE unified metric CRS analysis plane
     geom_pool: list[BaseGeometry] = [road_wgs] + [b["wgs_geom"] for b in parsed_buildings]
-    plane = build_analysis_plane(geom_pool, crs=crs, analysis_crs=norm_crs)
-    road_proj = _single_road_linestring(_ensure_valid(plane.project(road_wgs)))
+    try:
+        plane = build_analysis_plane(geom_pool, crs=crs, analysis_crs=norm_crs)
+        road_proj = _single_road_linestring(_ensure_valid(plane.project(road_wgs)))
+    except (*_GEOM_ERRORS, KeyError, TypeError) as exc:
+        raise ValueError(f"坐标系投影或道路几何处理失败: {exc}") from exc
     corridor_length_m = round(float(road_proj.length), 3)
     if corridor_length_m <= 0.1:
         raise ValueError("road_geometry 长度过短（需大于 0.1m）。")
@@ -2268,7 +2623,10 @@ def compile_streetscape_elevation(
 
     corridor_candidates: list[dict[str, Any]] = []
     for b in parsed_buildings:
-        b_proj = _ensure_valid(plane.project(b["wgs_geom"]))
+        try:
+            b_proj = _ensure_valid(plane.project(b["wgs_geom"]))
+        except (*_GEOM_ERRORS, KeyError, TypeError) as exc:
+            raise ValueError(f"建筑 {b['building_id']} 几何投影失败: {exc}") from exc
         min_dist = float(b_proj.distance(road_proj))
         if min_dist > depth_m + 1e-6:
             continue
@@ -2280,11 +2638,16 @@ def compile_streetscape_elevation(
         if normal_sign is not None:
             nl_x, nl_y = _local_left_normal(road_proj, s_c)
             signed_off = vx * (normal_sign * nl_x) + vy * (normal_sign * nl_y)
+            if signed_off <= 1e-6:
+                continue
         else:
             assert fallback_cardinal is not None
-            signed_off = vx * fallback_cardinal[0] + vy * fallback_cardinal[1]
-        if signed_off <= 1e-6:
-            continue
+            vnorm = math.hypot(vx, vy)
+            if vnorm <= 1e-6:
+                continue
+            cos_align = (vx * fallback_cardinal[0] + vy * fallback_cardinal[1]) / vnorm
+            if cos_align <= _CARDINAL_COSINE_MIN:
+                continue
         s_start, s_end = _building_stationing_span(road_proj, b_proj)
         if s_end - s_start < 1e-2:
             continue
@@ -2471,6 +2834,17 @@ def compile_streetscape_elevation(
                 },
             })
 
+    # Pre-validate export paths BEFORE rendering, save_design, and mkdir (B1/B2)
+    targets: dict[str, Path] = {}
+    carto_dir: Path | None = None
+    will_persist_disk = norm_write and project_dir is not None
+    if will_persist_disk:
+        assert project_dir is not None
+        for fmt_key in ("svg", "png"):
+            tpath, cdir = _artifact_file_path(project_dir, clean_design_id, fmt_key)
+            targets[fmt_key] = tpath
+            carto_dir = cdir
+
     svg_bytes = _render_elevation_svg(
         street_name=clean_name,
         side=norm_side,
@@ -2496,15 +2870,13 @@ def compile_streetscape_elevation(
         compliance_meta=compliance_meta,
     )
 
-    _cache_artifact_bytes(clean_design_id, "svg", svg_bytes)
-    _cache_artifact_bytes(clean_design_id, "png", png_bytes)
-
     artifacts_meta: dict[str, Any] = {
         "svg": {
             "format": "svg",
             "bytes": len(svg_bytes),
             "sha256": sha256(svg_bytes).hexdigest(),
             "groups": list(ELEVATION_SVG_GROUPS),
+            "vertical_exaggeration": 1.0,
             "xml_verified": True,
             "path": None,
             "rel_path": None,
@@ -2516,6 +2888,7 @@ def compile_streetscape_elevation(
             "width_px": png_w,
             "height_px": png_h,
             "dpi": 300,
+            "vertical_exaggeration": 1.0,
             "gb45438_stamped": True,
             "path": None,
             "rel_path": None,
@@ -2532,6 +2905,7 @@ def compile_streetscape_elevation(
         "analysis_crs": plane.dst.to_string(),
         "status": "ok",
         "reason_code": "OK" if not breach_ids else "HEIGHT_LIMIT_BREACH_DETECTED",
+        "vertical_exaggeration": 1.0,
         "corridor_depth_m": round(depth_m, 3),
         "corridor_length_m": corridor_length_m,
         "locked_max_height_m": effective_max_height_m,
@@ -2557,14 +2931,10 @@ def compile_streetscape_elevation(
         "disclaimer": LEGAL_DISCLAIMER,
     }
 
-    if norm_write and project_dir is not None:
-        targets = {}
-        carto_dir: Path | None = None
+    if will_persist_disk:
+        assert project_dir is not None and carto_dir is not None
         for fmt_key in ("svg", "png"):
-            tpath, cdir = _artifact_file_path(project_dir, clean_design_id, fmt_key)
-            targets[fmt_key] = tpath
-            carto_dir = cdir
-            artifacts_meta[fmt_key]["path"] = str(tpath)
+            artifacts_meta[fmt_key]["path"] = str(targets[fmt_key])
             artifacts_meta[fmt_key]["rel_path"] = f"harness_exports/cartography/{clean_design_id}.{fmt_key}"
 
         if project_id is not None:
@@ -2589,10 +2959,12 @@ def compile_streetscape_elevation(
             )
             result["persisted"] = True
 
-        assert carto_dir is not None
         carto_dir.mkdir(parents=True, exist_ok=True)
         targets["svg"].write_bytes(svg_bytes)
         targets["png"].write_bytes(png_bytes)
+    else:
+        _cache_artifact_bytes(clean_design_id, "svg", svg_bytes, project_id=project_id)
+        _cache_artifact_bytes(clean_design_id, "png", png_bytes, project_id=project_id)
 
     return result
 
@@ -2706,7 +3078,10 @@ class StreetSectionStore:
         design_id: str | None = None,
     ) -> dict[str, Any]:
         clean_kind = _validate_design_kind(design_kind)
-        clean_name = _clean_street_name(street_name)
+        try:
+            clean_name = _clean_street_name(street_name)
+        except ValueError as exc:
+            raise StoreError("INVALID_STREET_NAME", status_code=400) from exc
         if not isinstance(request_payload, dict):
             raise StoreError("INVALID_REQUEST_PAYLOAD")
         if not isinstance(result, dict):
@@ -2716,12 +3091,10 @@ class StreetSectionStore:
 
         prefix = "sec" if clean_kind == "cross_section" else "elev"
         clean_id = (
-            _check_ref(design_id, "INVALID_DESIGN_ID")
+            _validate_safe_design_id(design_id)
             if design_id is not None
             else f"{prefix}_{uuid4().hex[:12]}"
         )
-        if os.name == "nt" and os.path.isreserved(clean_id):
-            raise StoreError("INVALID_DESIGN_ID", status_code=400)
         status = str(result.get("status") or "ok")[:32]
         reason_code = str(result.get("reason_code") or "")[:64]
         req_json = _encode(request_payload)
@@ -2781,7 +3154,7 @@ class StreetSectionStore:
         }
 
     def get_design(self, design_id: str) -> dict[str, Any] | None:
-        clean_id = _check_ref(design_id, "INVALID_DESIGN_ID")
+        clean_id = _validate_safe_design_id(design_id)
         with _DB_LOCK:
             path = _db_path(self.folder)
             if not path.exists():
