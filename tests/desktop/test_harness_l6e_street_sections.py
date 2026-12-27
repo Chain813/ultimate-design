@@ -1388,5 +1388,3 @@ def test_i7_m8_m10_true_1_to_1_elevation_scale_roof_skyline_and_zero_matplotlib_
     assert any(abs(h - 12.3) < 0.1 for h in sky_heights), f"Missing hip eave 12.3m in skyline: {sky_heights}"
     assert any(abs(h - 12.96) < 0.1 for h in sky_heights), f"Missing terrace step 12.96m in skyline: {sky_heights}"
     assert any(abs(h - 18.0) < 0.1 for h in sky_heights), f"Missing terrace top 18.0m in skyline: {sky_heights}"
-
-

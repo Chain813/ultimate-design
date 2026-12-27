@@ -1440,4 +1440,3 @@ def test_osm_digit_only_entity_ids_complex_numbers_and_space_separated_ref_coord
         with pytest.raises(ContractError) as exc:
             assert_semantic_spec_no_raw_coords(bad)
         assert "RAW_COORDINATES_FORBIDDEN" in str(exc.value), f"Expected ContractError for {bad!r}"
-

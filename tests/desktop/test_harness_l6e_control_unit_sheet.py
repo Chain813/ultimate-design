@@ -1077,4 +1077,3 @@ def test_i8_i9_m10_m11_m12_bounds_threads_t_junction_setback_basis_and_polish() 
             ],
             write_artifacts=False,
         )
-
