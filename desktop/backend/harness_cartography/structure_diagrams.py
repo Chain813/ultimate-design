@@ -292,6 +292,10 @@ _NUMERIC_LITERAL_RE = re.compile(
     rf"^\s*(?:{_SCI_NUM}|[+-]?(?:nan|inf|infinity))\s*$",
     re.IGNORECASE,
 )
+_UNSIGNED_INT_ID_RE = re.compile(r"^\d+$")
+_SPACE_SEP_DECIMAL_PAIR_RE = re.compile(
+    r"^\s*[+-]?(?:\d+\.\d+|\.\d+)(?:[eE][+-]?\d+)?\s+[+-]?(?:\d+\.\d+|\.\d+)(?:[eE][+-]?\d+)?\s*$"
+)
 _COORD_PAIR_STR_RE = re.compile(
     rf"^\s*[\[\(]?\s*{_SCI_NUM}\s*,\s*{_SCI_NUM}(?:\s*,\s*{_SCI_NUM})*\s*[\]\)]?\s*$"
 )
@@ -433,6 +437,19 @@ def _is_numeric_like(val: Any) -> bool:
     return False
 
 
+def _is_coord_like_numeric_in_ref(val: Any) -> bool:
+    """Inside ref lists, reject raw numbers and float/signed/sci/nan/inf strings while allowing
+    real OSM/GIS unsigned digit-only entity IDs (e.g. '518392014', '101')."""
+    if _is_raw_number(val) or (isinstance(val, numbers.Complex) and not isinstance(val, bool)):
+        return True
+    if isinstance(val, str):
+        norm = unicodedata.normalize("NFKC", val).strip()
+        if not norm or _UNSIGNED_INT_ID_RE.fullmatch(norm):
+            return False
+        return bool(_NUMERIC_LITERAL_RE.fullmatch(norm))
+    return False
+
+
 def _is_forbidden_coord_key(raw_key: Any) -> bool:
     norm = unicodedata.normalize("NFKC", str(raw_key)).strip()
     lowered = norm.lower()
@@ -471,6 +488,12 @@ def assert_semantic_spec_no_raw_coords(spec: Any) -> None:
                 "所有空间要素必须锚定于底图真实几何实体。"
             )
 
+        if isinstance(node, numbers.Complex) and not isinstance(node, (bool, numbers.Real)):
+            raise ContractError(
+                f"语义结构图禁止传入复数坐标对象（路径：{path}），"
+                "所有空间要素必须锚定于底图真实几何实体。"
+            )
+
         if hasattr(node, "tolist") and not isinstance(node, (str, bytes, bytearray, Mapping)):
             node = node.tolist()
 
@@ -496,7 +519,8 @@ def assert_semantic_spec_no_raw_coords(spec: Any) -> None:
 
         if isinstance(node, Collection) and not isinstance(node, str):
             items = list(node)
-            num_count = sum(1 for item in items if _is_numeric_like(item))
+            checker = _is_coord_like_numeric_in_ref if in_ref_field else _is_numeric_like
+            num_count = sum(1 for item in items if checker(item))
             if num_count >= 2:
                 raise ContractError(
                     f"语义结构图禁止注入原始数值坐标序列或集合（路径：{path}），"
@@ -520,6 +544,10 @@ def assert_semantic_spec_no_raw_coords(spec: Any) -> None:
             if _COORD_PAIR_STR_RE.fullmatch(cleaned) or _EMBEDDED_COORD_PAIR_RE.search(cleaned):
                 raise ContractError(
                     f"语义结构图禁止夹带原始经纬度/平面坐标文本 '{cleaned[:48]}'（路径：{path}）。"
+                )
+            if in_ref_field and _SPACE_SEP_DECIMAL_PAIR_RE.fullmatch(cleaned):
+                raise ContractError(
+                    f"语义引用字段禁止夹带空格分隔坐标对 '{cleaned[:48]}'（路径：{path}）。"
                 )
             if (cleaned.startswith("{") and cleaned.endswith("}")) or (
                 cleaned.startswith("[") and cleaned.endswith("]")

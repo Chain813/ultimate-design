@@ -1374,3 +1374,70 @@ def test_i7_i8_m10_m11_courtyard_png_hole_winding_oo_matplotlib_and_svg_zero_dri
     b01_solid = b01_outer.difference(b01_hole)
     assert b01_solid.covers(b01_pt)
     assert not b01_hole.contains(b01_pt)
+
+
+def test_osm_digit_only_entity_ids_complex_numbers_and_space_separated_ref_coords():
+    """Verify real OSM/GIS unsigned digit-only entity IDs in ref lists compile cleanly, while
+    float/signed/sci coord strings, raw Python numeric ref lists, complex numbers, and
+    space-separated decimal pairs in ref fields raise ContractError."""
+    osm_basemap = {
+        "boundary": {"type": "Feature", "properties": {"id": "1"}, "geometry": _rect_wgs(0, 0, 300, 200)},
+        "roads": [
+            {
+                "type": "Feature",
+                "properties": {"road_ref": "518392014", "name": "OSM主干道西段"},
+                "geometry": _line_wgs([(0, 100), (150, 100)]),
+            },
+            {
+                "type": "Feature",
+                "properties": {"road_ref": "518392015", "name": "OSM主干道东段"},
+                "geometry": _line_wgs([(150, 100), (300, 100)]),
+            },
+        ],
+        "parcels": [
+            {
+                "type": "Feature",
+                "properties": {"parcel_ref": "101"},
+                "geometry": _rect_wgs(20, 115, 130, 185),
+            },
+            {
+                "type": "Feature",
+                "properties": {"parcel_ref": "102"},
+                "geometry": _rect_wgs(170, 115, 280, 185),
+            },
+        ],
+    }
+
+    valid_osm_spec = {
+        "axes": [{"id": "AX-OSM", "label": "OSM干道主轴", "road_refs": ["518392014", "518392015"], "style": "primary"}],
+        "clusters": [{"id": "CL-OSM", "label": "双宗地组团", "member_refs": ["101", "102"]}],
+    }
+    res = compile_spatial_structure_diagram(
+        diagram_kind="spatial_structure",
+        title="OSM纯数字ID语义结构图",
+        spec=valid_osm_spec,
+        basemap=osm_basemap,
+        analysis_crs="EPSG:32648",
+        write_artifacts=False,
+    )
+    assert res["status"] == "ok"
+    assert res["elements"]["axes"][0]["source_refs"] == ["518392014", "518392015"]
+    assert res["elements"]["axes"][0]["length_m"] == pytest.approx(300.0, abs=0.05)
+    assert res["elements"]["clusters"][0]["member_refs"] == ["101", "102"]
+
+    # Reject coordinate-like strings, raw numeric ref lists, complex numbers, space-separated pairs, and non-ref int arrays
+    bad_cases: list[dict[str, Any]] = [
+        {"axes": [{"label": "a", "road_refs": ["104.08", "30.67"]}]},
+        {"axes": [{"label": "a", "road_refs": ["-122.4", "37.8"]}]},
+        {"axes": [{"label": "a", "road_refs": ["1e2", "3e1"]}]},
+        {"axes": [{"label": "a", "road_refs": [518392014, 518392015]}]},
+        {"cores": [{"label": "c", "ref": "101", "extra": complex(104.08, 30.67)}]},
+        {"cores": [{"label": "c", "ref": "104.08 30.67"}]},
+        {"cores": [{"label": "c", "ref": "1.0408e2 3.067e1"}]},
+        {"cores": [{"label": "c", "ref": "101", "extra": [1, 2]}]},
+    ]
+    for bad in bad_cases:
+        with pytest.raises(ContractError) as exc:
+            assert_semantic_spec_no_raw_coords(bad)
+        assert "RAW_COORDINATES_FORBIDDEN" in str(exc.value), f"Expected ContractError for {bad!r}"
+
