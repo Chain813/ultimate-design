@@ -1395,6 +1395,3 @@ def test_r1_empty_scene_ir_honest_insufficient_data_and_nan_bool_local_parcel_re
         }
         with pytest.raises(ValueError):
             evaluate_spatial_morphology_critic(buildings=bad_scene_sb)
-
-
-

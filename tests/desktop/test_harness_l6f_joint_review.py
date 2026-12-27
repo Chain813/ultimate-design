@@ -1364,6 +1364,3 @@ def test_n1_n2_precomputed_shared_status_no_cross_subcheck_leakage():
     assert "CONFLICT_STATUTORY_CAP_VS_PROFORMA_BREAKEVEN" in res_pf_blk_e2_ok["conflict_codes"]
     assert "CONFLICT_CAPACITY_VS_E2SFCA_DEFICIT" not in res_pf_blk_e2_ok["conflict_codes"]
     assert res_pf_blk_e2_ok["verifier5_audit"]["contradiction_count"] == 0
-
-
-
