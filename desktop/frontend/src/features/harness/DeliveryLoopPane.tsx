@@ -28,6 +28,7 @@ import {
 import { listProposalTree, type ProposalTreeNode } from "./sp1Client";
 import { ReportingStudioPane } from "./ReportingStudioPane";
 import { FigureGalleryPane } from "./FigureGalleryPane";
+import { CartographyStudioPane } from "./CartographyStudioPane";
 import { DELIVERY_SUBTABS, normalizeDeliverySubTab, type DeliverySubTab } from "./deliveryStudioLogic";
 import type { HarnessWorkspaceState, WorkstationSection } from "./workspaceState";
 
@@ -53,6 +54,7 @@ export function DeliveryLoopPane({
   const [subTab, setSubTab] = useState<DeliverySubTab>(() => normalizeDeliverySubTab(initialSubTab) ?? "s6");
   const [visitedReporting, setVisitedReporting] = useState<boolean>(() => normalizeDeliverySubTab(initialSubTab) === "reporting");
   const [visitedFigures, setVisitedFigures] = useState<boolean>(() => normalizeDeliverySubTab(initialSubTab) === "figures");
+  const [visitedCartography, setVisitedCartography] = useState<boolean>(() => normalizeDeliverySubTab(initialSubTab) === "cartography");
   const [savedStudies, setSavedStudies] = useState<S4SavedStudy[]>([]);
   const [treeNodes, setTreeNodes] = useState<ProposalTreeNode[]>([]);
   const [loadingContext, setLoadingContext] = useState(false);
@@ -105,6 +107,7 @@ export function DeliveryLoopPane({
       setSubTab(next);
       if (next === "reporting") setVisitedReporting(true);
       if (next === "figures") setVisitedFigures(true);
+      if (next === "cartography") setVisitedCartography(true);
     }
   }, [initialSubTab, launchNonce]);
 
@@ -112,6 +115,7 @@ export function DeliveryLoopPane({
     setSubTab(next);
     if (next === "reporting") setVisitedReporting(true);
     if (next === "figures") setVisitedFigures(true);
+    if (next === "cartography") setVisitedCartography(true);
   };
 
   useEffect(() => {
@@ -344,7 +348,7 @@ export function DeliveryLoopPane({
       <div
         role="group"
         aria-label="交付工作台视图切换"
-        className="flex gap-0.5 rounded-[9px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-secondary,#efeff4)] p-0.5"
+        className="grid grid-cols-2 gap-0.5 rounded-[9px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-secondary,#efeff4)] p-0.5"
       >
         {DELIVERY_SUBTABS.map(([id, label]) => (
           <button
@@ -352,7 +356,7 @@ export function DeliveryLoopPane({
             type="button"
             data-testid={`delivery-tab-${id}`}
             aria-pressed={subTab === id}
-            className="flex-1 rounded-[7px] px-1.5 py-1.5 text-[10.5px] font-medium text-[var(--label-secondary,#6e6e73)] transition-colors duration-150 aria-pressed:bg-[var(--surface-paper,#ffffff)] aria-pressed:text-[var(--accent,#0071e3)] aria-pressed:shadow-2xs"
+            className="rounded-[7px] px-1.5 py-1.5 text-[10.5px] font-medium text-[var(--label-secondary,#6e6e73)] transition-colors duration-150 aria-pressed:bg-[var(--surface-paper,#ffffff)] aria-pressed:text-[var(--accent,#0071e3)] aria-pressed:shadow-2xs"
             onClick={() => switchSubTab(id)}
           >
             {label}
@@ -369,6 +373,16 @@ export function DeliveryLoopPane({
       {visitedFigures && (
         <div className={subTab === "figures" ? "contents" : "hidden"} aria-hidden={subTab !== "figures"}>
           <FigureGalleryPane project={project} map={map} active={active && subTab === "figures"} />
+        </div>
+      )}
+
+      {visitedCartography && (
+        <div className={subTab === "cartography" ? "contents" : "hidden"} aria-hidden={subTab !== "cartography"}>
+          <CartographyStudioPane
+            project={project}
+            active={active && subTab === "cartography"}
+            onOpenFigures={() => switchSubTab("figures")}
+          />
         </div>
       )}
 

@@ -8,12 +8,13 @@ import type {
 } from "./deliveryStudioClient.ts";
 import { formatCnyCost, formatL4Metric, formatTokenCount } from "./l4Logic.ts";
 
-export type DeliverySubTab = "s6" | "reporting" | "figures";
+export type DeliverySubTab = "s6" | "reporting" | "figures" | "cartography";
 
 export const DELIVERY_SUBTABS: Array<[DeliverySubTab, string]> = [
   ["s6", "专题图与矢量"],
   ["reporting", "完整文本 (.docx)"],
   ["figures", "过程图库导出"],
+  ["cartography", "控规图则与断面"],
 ];
 
 export const REPORT_MODE_OPTIONS: Array<{
@@ -55,6 +56,17 @@ export function normalizeDeliverySubTab(raw: string | null | undefined): Deliver
   }
   if (v === "figures" || v === "gallery" || v === "images" || v === "export-images") {
     return "figures";
+  }
+  if (
+    v === "cartography" ||
+    v === "control-sheet" ||
+    v === "control_sheet" ||
+    v === "street-section" ||
+    v === "street_section" ||
+    v === "elevation" ||
+    v === "diagram"
+  ) {
+    return "cartography";
   }
   return null;
 }

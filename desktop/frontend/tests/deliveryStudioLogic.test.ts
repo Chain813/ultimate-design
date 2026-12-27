@@ -19,7 +19,7 @@ test("delivery subtab normalization keeps WORKSTATION_CORE_TABS strictly at 3", 
   assert.equal(WORKSTATION_CORE_TABS.length, 3);
   assert.deepEqual(
     DELIVERY_SUBTABS.map(([id]) => id),
-    ["s6", "reporting", "figures"],
+    ["s6", "reporting", "figures", "cartography"],
   );
   assert.equal(normalizeDeliverySubTab("s6"), "s6");
   assert.equal(normalizeDeliverySubTab("vector"), "s6");
@@ -29,6 +29,13 @@ test("delivery subtab normalization keeps WORKSTATION_CORE_TABS strictly at 3", 
   assert.equal(normalizeDeliverySubTab("video"), "reporting");
   assert.equal(normalizeDeliverySubTab("figures"), "figures");
   assert.equal(normalizeDeliverySubTab("gallery"), "figures");
+  assert.equal(normalizeDeliverySubTab("cartography"), "cartography");
+  assert.equal(normalizeDeliverySubTab("control-sheet"), "cartography");
+  assert.equal(normalizeDeliverySubTab("control_sheet"), "cartography");
+  assert.equal(normalizeDeliverySubTab("street-section"), "cartography");
+  assert.equal(normalizeDeliverySubTab("street_section"), "cartography");
+  assert.equal(normalizeDeliverySubTab("elevation"), "cartography");
+  assert.equal(normalizeDeliverySubTab("diagram"), "cartography");
   assert.equal(normalizeDeliverySubTab("unknown"), null);
 });
 
