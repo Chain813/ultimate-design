@@ -4,6 +4,7 @@ import type { Project } from "./contract";
 import { button, card, hint, input, insetCard, primary, row, section, statTile } from "./HarnessControls";
 import type { HarnessOverlay } from "./overlay";
 import { AgentSessionPane } from "./AgentSessionPane";
+import { CognitionReviewPane } from "./CognitionReviewPane";
 import {
   cancelOrchestratorRun,
   getCoreLedger,
@@ -33,7 +34,7 @@ import {
 } from "./l4Logic";
 import type { WorkstationSection } from "./workspaceState";
 
-type OrchestratorSubView = "runs" | "ledger" | "agent";
+type OrchestratorSubView = "runs" | "ledger" | "agent" | "cognition";
 
 const DEFAULT_PIPELINES: CorePipelineInfo[] = [
   {
@@ -88,9 +89,16 @@ interface Props {
 
 export function OrchestratorPane({ project, active = true, initialSubTab, launchNonce, onOverlay, onJumpSection }: Props) {
   const [subView, setSubView] = useState<OrchestratorSubView>(() =>
-    initialSubTab === "ledger" ? "ledger" : initialSubTab === "agent" ? "agent" : "runs",
+    initialSubTab === "ledger"
+      ? "ledger"
+      : initialSubTab === "agent"
+      ? "agent"
+      : initialSubTab === "cognition"
+      ? "cognition"
+      : "runs",
   );
   const [visitedAgent, setVisitedAgent] = useState<boolean>(() => initialSubTab === "agent");
+  const [visitedCognition, setVisitedCognition] = useState<boolean>(() => initialSubTab === "cognition");
   const [providersInfo, setProvidersInfo] = useState<CoreProvidersResponse | null>(null);
   const [pipelines, setPipelines] = useState<CorePipelineInfo[]>(DEFAULT_PIPELINES);
   const [selectedPipeline, setSelectedPipeline] = useState("urban_renewal_full");
@@ -111,6 +119,9 @@ export function OrchestratorPane({ project, active = true, initialSubTab, launch
     else if (initialSubTab === "agent") {
       setVisitedAgent(true);
       setSubView("agent");
+    } else if (initialSubTab === "cognition") {
+      setVisitedCognition(true);
+      setSubView("cognition");
     } else if (initialSubTab === "runs") setSubView("runs");
   }, [initialSubTab, launchNonce]);
 
@@ -300,13 +311,14 @@ export function OrchestratorPane({ project, active = true, initialSubTab, launch
       <div
         role="group"
         aria-label="编排总控视图"
-        className="flex gap-0.5 rounded-[9px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-secondary,#efeff4)] p-0.5"
+        className="grid grid-cols-2 gap-0.5 rounded-[9px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-secondary,#efeff4)] p-0.5"
       >
         {(
           [
             ["runs", "流水线编排与追踪", "orchestrator-runs-tab"],
             ["ledger", "Token 与费用台账", "orchestrator-ledger-tab"],
             ["agent", "自主规划 Agent", "orchestrator-agent-view"],
+            ["cognition", "多工种会审与评测", "orchestrator-l6-cognition-view"],
           ] as Array<[OrchestratorSubView, string, string]>
         ).map(([id, title, testId]) => (
           <button
@@ -314,9 +326,10 @@ export function OrchestratorPane({ project, active = true, initialSubTab, launch
             type="button"
             data-testid={testId}
             aria-pressed={subView === id}
-            className="flex-1 rounded-[7px] px-1.5 py-1.5 font-medium text-[var(--label-secondary,#6e6e73)] transition-colors duration-150 aria-pressed:bg-[var(--surface-paper,#ffffff)] aria-pressed:text-[var(--accent,#0071e3)] aria-pressed:shadow-2xs"
+            className="rounded-[7px] px-1.5 py-1.5 text-[11px] font-medium text-[var(--label-secondary,#6e6e73)] transition-colors duration-150 aria-pressed:bg-[var(--surface-paper,#ffffff)] aria-pressed:text-[var(--accent,#0071e3)] aria-pressed:shadow-2xs"
             onClick={() => {
               if (id === "agent") setVisitedAgent(true);
+              if (id === "cognition") setVisitedCognition(true);
               setSubView(id);
             }}
           >
@@ -681,6 +694,19 @@ export function OrchestratorPane({ project, active = true, initialSubTab, launch
           <AgentSessionPane
             project={project}
             active={active && subView === "agent"}
+            onOverlay={onOverlay}
+          />
+        </div>
+      )}
+      {visitedCognition && (
+        <div
+          className={subView === "cognition" ? "block" : "hidden"}
+          aria-hidden={subView !== "cognition"}
+          data-testid="orchestrator-l6-cognition-panel"
+        >
+          <CognitionReviewPane
+            project={project}
+            active={active && subView === "cognition"}
             onOverlay={onOverlay}
           />
         </div>

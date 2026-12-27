@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ChangeEvent } from "react";
 import type { Map as MapLibre } from "maplibre-gl";
-import { Box, Camera, Crosshair, Download, FileCode2, RefreshCw, Send, Sun, Upload } from "lucide-react";
+import { Box, Camera, Check, Crosshair, Download, FileCode2, GitCompare, Lock, RefreshCw, Send, Sliders, Sun, Trash2, Upload } from "lucide-react";
 import type { Project } from "./contract";
 import { locateOverlay, type HarnessOverlay } from "./overlay";
 import { button, card, hint, input, insetCard, Options, primary, row, section, statTile } from "./HarnessControls";
@@ -50,6 +50,31 @@ import {
   type ModelingSubTab,
 } from "./modelingLogic";
 import type { HarnessWorkspaceState } from "./workspaceState";
+import {
+  computeDesignLockDiff,
+  confirmDesignLocks,
+  deleteDesignLock,
+  listDesignLocks,
+  rebalanceDesignLocks,
+  type DesignLockDiffResponse,
+  type DesignLocksRebalanceResponse,
+  type HumanDesignLockRecord,
+} from "./cognitionClient";
+import {
+  formatCognitionNumber,
+  formatDiffKindBadge,
+  formatLockKindLabel,
+  type CognitionTone,
+} from "./cognitionLogic";
+
+const LOCK_TONE_CLASS: Record<CognitionTone, string> = {
+  accent: "bg-[var(--accent-tint,rgba(0,113,227,0.10))] text-[var(--accent,#0071e3)]",
+  ok: "bg-[var(--status-ok-tint,rgba(36,138,61,0.10))] text-[var(--status-ok,#248a3d)]",
+  warn: "bg-[var(--status-warn-tint,rgba(178,80,0,0.10))] text-[var(--status-warn,#b25000)]",
+  err: "bg-[var(--status-err-tint,rgba(215,0,21,0.09))] text-[var(--status-err,#d70015)]",
+  violet: "bg-[rgba(124,58,237,0.10)] text-[#6d28d9]",
+  neutral: "bg-[var(--surface-secondary,#efeff4)] text-[var(--label-secondary,#6e6e73)]",
+};
 
 const STATUS_BADGE: Record<ModelingStatus, string> = {
   ok: "bg-[var(--status-ok-tint,rgba(36,138,61,0.10))] text-[var(--status-ok,#248a3d)]",
@@ -129,6 +154,15 @@ export function ModelingStudioPane({
   const [suCapture, setSuCapture] = useState<DccViewportCaptureResponse | null>(null);
   const [blenderCapture, setBlenderCapture] = useState<DccViewportCaptureResponse | null>(null);
 
+  // L6-F Human-Edit Diff & Human-Only Design Locks state
+  const [baselineBuildings, setBaselineBuildings] = useState<unknown[] | null>(null);
+  const [editedOverrideJson, setEditedOverrideJson] = useState("");
+  const [diffResult, setDiffResult] = useState<DesignLockDiffResponse | null>(null);
+  const [selectedProposedLockIds, setSelectedProposedLockIds] = useState<string[]>([]);
+  const [activeLocks, setActiveLocks] = useState<HumanDesignLockRecord[]>([]);
+  const [rebalanceResult, setRebalanceResult] = useState<DesignLocksRebalanceResponse | null>(null);
+  const [lockOverlayFc, setLockOverlayFc] = useState<HarnessOverlay["data"] | null>(null);
+
   useEffect(() => {
     const next = normalizeModelingSubTab(initialSubTab);
     if (next) setSubTab(next);
@@ -148,6 +182,20 @@ export function ModelingStudioPane({
     [project.project],
   );
 
+  const loadDesignLocks = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        const res = await listDesignLocks(project.project, true, 100, signal);
+        if (!signal?.aborted) {
+          setActiveLocks(Array.isArray(res?.items) ? res.items : []);
+        }
+      } catch {
+        // Project may not have confirmed design locks yet
+      }
+    },
+    [project.project],
+  );
+
   // Only fetch saved scene list once the modeling pane is actually active (never on default r0).
   useEffect(() => {
     if (!active) return;
@@ -155,6 +203,14 @@ export function ModelingStudioPane({
     void loadSceneList(ctrl.signal);
     return () => ctrl.abort();
   }, [active, loadSceneList]);
+
+  // Read-only fetch of confirmed human design locks when active in scene or cad subtabs.
+  useEffect(() => {
+    if (!active || (subTab !== "scene" && subTab !== "cad")) return;
+    const ctrl = new AbortController();
+    void loadDesignLocks(ctrl.signal);
+    return () => ctrl.abort();
+  }, [active, subTab, loadDesignLocks]);
 
   const buildings = useMemo(() => extractSceneBuildings(scene?.scene_ir), [scene?.scene_ir]);
   const sceneSummary = useMemo(() => formatSceneSummary(scene), [scene]);
@@ -185,12 +241,15 @@ export function ModelingStudioPane({
   }, [buildings, editBuildingId]);
 
   const activeOverlayFc = useMemo(() => {
+    if ((subTab === "scene" || subTab === "cad") && lockOverlayFc) {
+      return lockOverlayFc;
+    }
     if (subTab === "cad") return extractModelingOverlay(cadAudit?.preview_geojson);
     if (subTab === "scene") {
       return extractModelingOverlay(raytrace?.overlay_geojson) ?? extractModelingOverlay(scene?.overlay_geojson);
     }
     return extractModelingOverlay(scene?.overlay_geojson);
-  }, [subTab, cadAudit, raytrace, scene]);
+  }, [subTab, lockOverlayFc, cadAudit, raytrace, scene]);
 
   useEffect(() => {
     if (!active) return;
@@ -228,6 +287,8 @@ export function ModelingStudioPane({
         persist: true,
       });
       setScene(res);
+      setBaselineBuildings(Array.isArray(res.scene_ir?.buildings) ? res.scene_ir.buildings : null);
+      setLockOverlayFc(null);
       setRaytrace(null);
       setPickedRef("");
       const ov = extractModelingOverlay(res.overlay_geojson);
@@ -241,6 +302,8 @@ export function ModelingStudioPane({
     void runAction("正在加载场景模型", async () => {
       const res = await getSceneIr(sceneId, project.project);
       setScene(res);
+      setBaselineBuildings(Array.isArray(res.scene_ir?.buildings) ? res.scene_ir.buildings : null);
+      setLockOverlayFc(null);
       setRaytrace(null);
       setNotice(`已切换至场景模型 ${res.scene_id}。`);
     });
@@ -342,6 +405,7 @@ export function ModelingStudioPane({
         dxf_base64: cadBase64,
       });
       setCadAudit(res);
+      setLockOverlayFc(null);
       const ov = extractModelingOverlay(res.preview_geojson);
       if (ov) onOverlay({ data: ov, selected: "", pick: setPickedRef });
       setNotice(res.reason_code === "UNSUPPORTED_BINARY_DWG" ? "已识别为二进制 DWG，请按提示转为 DXF。" : `图纸校核完成：${res.filename}`);
@@ -433,6 +497,109 @@ export function ModelingStudioPane({
       if (target === "sketchup") setSuCapture(res);
       else setBlenderCapture(res);
       setNotice(`视口预览已就绪（${res.mode || res.status}）。`);
+    });
+
+  const handleComputeDiff = () => {
+    let parsedOverride: unknown = undefined;
+    const trimmed = editedOverrideJson.trim();
+    if (trimmed) {
+      try {
+        parsedOverride = JSON.parse(trimmed);
+      } catch (e) {
+        setError(`改图 JSON 覆盖解析失败：${e instanceof Error ? e.message : "请检查格式"}`);
+        return;
+      }
+    }
+    void runAction("正在计算改图几何 Diff 并提取候选设计锁", async () => {
+      const currentSceneBuildings = Array.isArray(scene?.scene_ir?.buildings)
+        ? scene?.scene_ir?.buildings
+        : undefined;
+      const res = await computeDesignLockDiff({
+        project_id: project.project,
+        baseline_buildings: baselineBuildings ?? currentSceneBuildings,
+        edited_buildings:
+          parsedOverride !== undefined
+            ? parsedOverride
+            : subTab === "scene" && baselineBuildings && currentSceneBuildings
+            ? currentSceneBuildings
+            : undefined,
+        imported_dxf_audit:
+          subTab === "cad" && cadAudit
+            ? (cadAudit as unknown as Record<string, unknown>)
+            : null,
+        move_threshold_m: 0.5,
+        height_threshold_m: 0.3,
+      });
+      setDiffResult(res);
+      const proposedIds = (res.proposed_locks ?? []).map((l) => l.lock_id);
+      setSelectedProposedLockIds(proposedIds);
+      const ov = extractModelingOverlay(res.overlay_geojson);
+      if (ov) {
+        setLockOverlayFc(ov);
+        onOverlay({ data: ov, selected: "", pick: setPickedRef });
+      }
+      setNotice(
+        `Diff 计算完成：检出 ${res.changes?.length ?? 0} 处变更，提取 ${res.proposed_locks?.length ?? 0} 项候选设计意图锁。`,
+      );
+    });
+  };
+
+  const toggleProposedLock = (lockId: string) => {
+    setSelectedProposedLockIds((cur) =>
+      cur.includes(lockId) ? cur.filter((id) => id !== lockId) : [...cur, lockId],
+    );
+  };
+
+  const handleConfirmLocks = () => {
+    const chosen = (diffResult?.proposed_locks ?? []).filter((l) =>
+      selectedProposedLockIds.includes(l.lock_id),
+    );
+    if (chosen.length === 0) {
+      setError("请至少勾选 1 项候选设计意图锁后再确认。");
+      return;
+    }
+    void runAction("正在写入人工确认设计意图锁", async () => {
+      const res = await confirmDesignLocks({
+        project_id: project.project,
+        locks: chosen,
+        source_diff_id: diffResult?.diff_id ?? null,
+        confirmed_by: "human_ui",
+      });
+      if (Array.isArray(res.active_locks)) {
+        setActiveLocks(res.active_locks);
+      } else {
+        await loadDesignLocks();
+      }
+      setNotice(`已由人工确认 ${res.confirmed_count} 项设计意图锁，AI 后续重算将严格冻结这些要素。`);
+    });
+  };
+
+  const handleDeleteLock = (lockId: string) =>
+    runAction("正在解除人工设计意图锁", async () => {
+      await deleteDesignLock(lockId, project.project);
+      setActiveLocks((cur) => cur.filter((l) => l.lock_id !== lockId));
+      setNotice(`已解除设计意图锁 ${lockId}。`);
+    });
+
+  const handleRebalanceLocks = () =>
+    runAction("正在冻结人工设计锁并自动配平其余地块", async () => {
+      const res = await rebalanceDesignLocks({
+        project_id: project.project,
+        active_locks: activeLocks.length > 0 ? activeLocks : undefined,
+        floor_height_m: 3.2,
+        setback_m: 5.0,
+      });
+      setRebalanceResult(res);
+      const ov = extractModelingOverlay(res.overlay_geojson);
+      if (ov) {
+        setLockOverlayFc(ov);
+        onOverlay({ data: ov, selected: "", pick: setPickedRef });
+      }
+      const lockedCnt = res.summary?.locked_building_count ?? res.locked_buildings?.length ?? 0;
+      const infillCnt = res.summary?.infill_building_count ?? res.infill_buildings?.length ?? 0;
+      setNotice(
+        `锁后自动配平完成：冻结 ${lockedCnt} 栋锁定建筑，在其余可建区配平 ${infillCnt} 栋体块（FAR ${formatCognitionNumber(res.summary?.achieved_far, "", 2)}）。`,
+      );
     });
 
   const handleLocateOverlay = () => {
@@ -995,6 +1162,230 @@ export function ModelingStudioPane({
             )}
           </section>
         </div>
+      )}
+
+      {(subTab === "scene" || subTab === "cad") && (
+        <section className={card} data-testid="modeling-design-locks-panel">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 font-semibold">
+              <GitCompare size={14} aria-hidden="true" className="text-[var(--accent,#0071e3)]" />
+              <span>CAD/SU 改回 Diff → 人工设计意图锁</span>
+            </div>
+            <span className="apple-badge-neutral inline-flex items-center gap-1 tabular-nums">
+              <Lock size={11} aria-hidden="true" />
+              生效 {activeLocks.length} 项
+            </span>
+          </div>
+          <p className={hint}>
+            比对 AI 基准方案与人工在 CAD / SketchUp / 语义面板改回的建筑体块，仅允许人工点击确认或解除设计意图锁。
+          </p>
+
+          <details className="rounded-[8px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)] p-2">
+            <summary className="cursor-pointer text-[11px] font-medium">
+              可选：粘贴改图后建筑 JSON / GeoJSON 覆盖（留空则自动读取当前场景/DXF）
+            </summary>
+            <textarea
+              rows={3}
+              aria-label="改图后建筑 JSON 覆盖"
+              className={input + " mt-1.5 font-mono text-[10.5px]"}
+              placeholder='[{"building_id":"B1","height_m":24,"geometry":{"type":"Polygon","coordinates":[...]}}]'
+              value={editedOverrideJson}
+              onChange={(e) => setEditedOverrideJson(e.currentTarget.value)}
+            />
+          </details>
+
+          <div className={row}>
+            <button
+              type="button"
+              data-testid="modeling-compute-diff"
+              className={button + " flex-1"}
+              disabled={!!busy}
+              onClick={handleComputeDiff}
+            >
+              <GitCompare size={13} aria-hidden="true" />
+              计算改图 Diff 并提取候选锁
+            </button>
+            <button
+              type="button"
+              aria-label="刷新已确认设计意图锁"
+              className={button}
+              disabled={!!busy}
+              onClick={() => void loadDesignLocks()}
+            >
+              <RefreshCw size={12} aria-hidden="true" />
+            </button>
+          </div>
+
+          {diffResult && (
+            <div className={insetCard + " space-y-2"} data-testid="modeling-diff-summary">
+              <div className="flex flex-wrap items-center justify-between gap-1">
+                <span className="text-[11px] font-semibold">
+                  几何 Diff 检出（{diffResult.changes?.length ?? 0} 处变更）
+                </span>
+                {diffResult.analysis_crs && (
+                  <span className="apple-badge-neutral">{diffResult.analysis_crs}</span>
+                )}
+              </div>
+
+              {diffResult.changes?.length > 0 ? (
+                <div className="flex flex-wrap gap-1">
+                  {diffResult.changes.map((ch, idx) => {
+                    const badge = formatDiffKindBadge(ch.diff_kind);
+                    return (
+                      <span
+                        key={`${ch.target_ref}-${ch.diff_kind}-${idx}`}
+                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${LOCK_TONE_CLASS[badge.tone]}`}
+                      >
+                        {badge.label} · {ch.target_ref}
+                      </span>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className={hint}>当前基准与改图之间未检测到超阈值几何变化。</p>
+              )}
+
+              {diffResult.proposed_locks?.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-semibold">
+                    候选设计意图锁（勾选后由人工确认生效）
+                  </div>
+                  <ul className="space-y-1">
+                    {diffResult.proposed_locks.map((lk) => {
+                      const checked = selectedProposedLockIds.includes(lk.lock_id);
+                      const diffBadge = lk.diff_kind ? formatDiffKindBadge(lk.diff_kind) : null;
+                      return (
+                        <li
+                          key={lk.lock_id}
+                          className="flex items-start gap-2 rounded-[7px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] p-1.5"
+                        >
+                          <input
+                            type="checkbox"
+                            aria-label={`选择候选锁 ${lk.lock_id}`}
+                            className="mt-0.5 size-3.5 shrink-0 accent-[var(--accent,#0071e3)]"
+                            checked={checked}
+                            onChange={() => toggleProposedLock(lk.lock_id)}
+                          />
+                          <div className="min-w-0 flex-1 text-[11px]">
+                            <div className="flex flex-wrap items-center gap-1">
+                              <span className="font-semibold">{formatLockKindLabel(lk.lock_kind)}</span>
+                              <span className="font-mono text-[10px] text-[var(--label-secondary,#6e6e73)]">
+                                {lk.target_ref}
+                              </span>
+                              {diffBadge && (
+                                <span
+                                  className={`inline-flex rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold ${LOCK_TONE_CLASS[diffBadge.tone]}`}
+                                >
+                                  {diffBadge.label}
+                                </span>
+                              )}
+                            </div>
+                            {lk.note && <p className={hint}>{lk.note}</p>}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  <button
+                    type="button"
+                    data-testid="modeling-confirm-locks"
+                    className={primary}
+                    disabled={!!busy || selectedProposedLockIds.length === 0}
+                    onClick={handleConfirmLocks}
+                  >
+                    <Check size={13} aria-hidden="true" />
+                    确认人工设计意图锁（{selectedProposedLockIds.length}）
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Confirmed Human Design Locks List */}
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-semibold">已确认生效的人工设计意图锁</div>
+            {activeLocks.length === 0 ? (
+              <p className={hint} data-testid="modeling-active-locks-list">
+                当前工程尚无已确认的人工设计意图锁。计算 Diff 并确认后，AI 将严格冻结对应建筑与开敞禁建区。
+              </p>
+            ) : (
+              <ul className="space-y-1" data-testid="modeling-active-locks-list">
+                {activeLocks.map((lk) => (
+                  <li
+                    key={lk.lock_id}
+                    className="flex items-center justify-between gap-2 rounded-[7px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)] px-2 py-1.5"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                        <span className="font-semibold text-[#6d28d9]">
+                          {formatLockKindLabel(lk.lock_kind)}
+                        </span>
+                        <span className="font-mono text-[10px]">{lk.target_ref}</span>
+                      </div>
+                      {lk.note && <p className="truncate text-[10.5px] text-[var(--label-secondary,#6e6e73)]">{lk.note}</p>}
+                    </div>
+                    <button
+                      type="button"
+                      data-testid={`modeling-delete-lock-${lk.lock_id}`}
+                      aria-label={`解除设计意图锁 ${lk.lock_id}`}
+                      className={button + " !min-h-7 !px-2 text-[var(--status-err,#d70015)]"}
+                      disabled={!!busy}
+                      onClick={() => void handleDeleteLock(lk.lock_id)}
+                    >
+                      <Trash2 size={12} aria-hidden="true" />
+                      解除
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          <button
+            type="button"
+            data-testid="modeling-rebalance-locks"
+            className={primary}
+            disabled={!!busy}
+            onClick={() => void handleRebalanceLocks()}
+          >
+            <Sliders size={13} aria-hidden="true" />
+            锁定设计意图并自动配平其余地块
+          </button>
+
+          {rebalanceResult && (
+            <div className={insetCard + " space-y-1.5"} data-testid="modeling-rebalance-result">
+              <div className="text-[11px] font-semibold">锁后其余地块配平结果</div>
+              <dl className="grid grid-cols-3 gap-1.5 tabular-nums">
+                <div className={statTile}>
+                  <dt className={hint}>冻结 / 配平</dt>
+                  <dd className="text-xs font-semibold">
+                    {rebalanceResult.summary?.locked_building_count ?? 0} /{" "}
+                    {rebalanceResult.summary?.infill_building_count ?? 0} 栋
+                  </dd>
+                </div>
+                <div className={statTile}>
+                  <dt className={hint}>配平后 FAR</dt>
+                  <dd className="text-xs font-semibold text-[var(--accent,#0071e3)]">
+                    {formatCognitionNumber(rebalanceResult.summary?.achieved_far, "", 2)}
+                  </dd>
+                </div>
+                <div className={statTile}>
+                  <dt className={hint}>总计容 GFA</dt>
+                  <dd className="text-xs font-semibold">
+                    {formatCognitionNumber(rebalanceResult.summary?.total_gfa_m2, " ㎡", 0)}
+                  </dd>
+                </div>
+              </dl>
+              {rebalanceResult.warnings && rebalanceResult.warnings.length > 0 && (
+                <ul className="list-disc space-y-0.5 pl-4 text-[10.5px] text-[var(--status-warn,#b25000)]">
+                  {rebalanceResult.warnings.map((w, idx) => (
+                    <li key={idx}>{w}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </section>
       )}
 
       <div className={section}>

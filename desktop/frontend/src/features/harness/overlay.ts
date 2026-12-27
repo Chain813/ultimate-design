@@ -263,6 +263,34 @@ export function color(feature: Feature, selected: string, fill=false):Color {
   if (p.layer === "epoch_newly_built" || p.kind === "epoch_newly_built") {
     return [37, 99, 235, fill ? 80 : 236];
   }
+  // L6-F Pareto Frontier, Spatial Morphology Critic & Human Design Lock layers
+  if (p.layer === "human_design_lock" || p.kind === "human_design_lock") {
+    return [124, 58, 237, fill ? 88 : 245];
+  }
+  if (p.layer === "forbid_building_zone" || p.kind === "forbid_building_zone") {
+    return [220, 38, 38, fill ? 92 : 245];
+  }
+  if (p.layer === "morphology_critic_flag" || p.kind === "morphology_critic_flag") {
+    return [234, 88, 12, fill ? 92 : 245];
+  }
+  if (p.layer === "rebalanced_infill_building" || p.kind === "rebalanced_infill_building") {
+    return [0, 113, 227, fill ? 82 : 240];
+  }
+  if (p.layer === "pareto_frontier_building" || p.kind === "pareto_frontier_building") {
+    return [14, 116, 144, fill ? 78 : 235];
+  }
+  if (p.layer === "human_diff_moved" || p.kind === "human_diff_moved") {
+    return [79, 70, 229, fill ? 84 : 240];
+  }
+  if (p.layer === "human_diff_resized" || p.kind === "human_diff_resized") {
+    return [217, 119, 6, fill ? 84 : 240];
+  }
+  if (p.layer === "human_diff_added" || p.kind === "human_diff_added") {
+    return [22, 163, 74, fill ? 84 : 240];
+  }
+  if (p.layer === "human_diff_deleted" || p.kind === "human_diff_deleted") {
+    return [225, 29, 72, fill ? 92 : 245];
+  }
   if (p.status === "blocked" || p.op === "discuss_removal") return [191,44,88,alpha];
   if (p.status === "insufficient_data" || p.op === "needs_verification") return [202,112,0,alpha];
   if (p.op === "repair" || p.op === "reuse") return [4,134,93,alpha];
