@@ -164,6 +164,59 @@ def _opt_int(val: Any) -> int | None:
     return None
 
 
+def _parse_capacity_number(val: Any) -> int | float | None:
+    """Strictly parse numeric capacity counts, rejecting bool and non-numeric strings."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    return _opt_float(val)
+
+
+def _compute_green_deficit_pct(effective: float, target: float) -> float:
+    raw_diff = max(0.0, target - effective)
+    if raw_diff >= 0.01 or raw_diff == 0.0:
+        return round(raw_diff, 2)
+    return round(raw_diff, 4)
+
+
+def _is_security_or_store_error(exc: Exception) -> bool:
+    """Return True for fail-closed storage or path/link security errors that must re-raise."""
+    if isinstance(exc, StoreError):
+        return True
+    if isinstance(exc, ValueError):
+        msg = str(exc)
+        if "Unexpected project link" in msg or "Unexpected project file" in msg:
+            return True
+    return False
+
+
+def _build_discipline_error_report(did: str, exc: Exception, parcel_ref: str) -> dict[str, Any]:
+    meta = DISCIPLINE_METADATA[did]
+    err_name = type(exc).__name__
+    return {
+        "discipline_id": did,
+        **meta,
+        "status": "insufficient_data",
+        "has_partial_insufficient_data": True,
+        "receipts": {
+            "error_type": err_name,
+        },
+        "findings": [
+            {
+                "code": "DISCIPLINE_EXECUTION_ERROR",
+                "severity": "warning",
+                "message": f"{meta['label_zh']}执行异常（{err_name}），该专业结果暂缺，需排查输入或重试。",
+                "target_refs": [parcel_ref],
+            }
+        ],
+        "missing_inputs": [f"{did}_execution_error"],
+        "overlay_features": [],
+        "worker_thread": threading.current_thread().name,
+        "elapsed_ms": 0.0,
+    }
+
+
 def _ensure_valid(geom: Any) -> Any:
     if geom is None or geom.is_empty:
         return geom
@@ -720,6 +773,9 @@ def _run_statutory_zoning_reviewer(
     if isinstance(pre.get("sunlight_fire"), dict):
         sf_res = pre["sunlight_fire"]
         evaluated_any = True
+    elif any(isinstance(pre.get(k), dict) for k in ("sunlight", "offsite_sunlight", "fire_separation")):
+        sf_res = pre
+        evaluated_any = True
     elif any(
         k in pre
         for k in (
@@ -833,6 +889,8 @@ def _run_statutory_zoning_reviewer(
         status = "warning"
     elif sunlight_fire_status == "insufficient_data" and proposed_far is None and max_building_height_m is None:
         status = "insufficient_data"
+        if not missing_inputs:
+            missing_inputs.append("buildings")
     else:
         status = "ok"
 
@@ -880,6 +938,7 @@ def _run_urban_design_critic_reviewer(
     buildings_list: list[dict[str, Any]],
     abutting_roads_list: list[dict[str, Any]],
     effective_cond: dict[str, Any],
+    lock_meta: dict[str, Any],
     geom_metrics: dict[str, Any],
     precomputed: dict[str, Any] | None,
     crs: str,
@@ -890,8 +949,11 @@ def _run_urban_design_critic_reviewer(
     target_min_green = _opt_float(pre.get("target_min_green_ratio_pct"))
     if target_min_green is None:
         target_min_green = _opt_float(pre.get("open_space_target_pct"))
+    eff_locked_green = _opt_float(effective_cond.get("min_green_ratio_pct"))
     if target_min_green is None:
-        target_min_green = _opt_float(effective_cond.get("min_green_ratio_pct"))
+        target_min_green = eff_locked_green
+    elif lock_meta.get("locked_active") and eff_locked_green is not None:
+        target_min_green = max(target_min_green, eff_locked_green)
 
     btz_setback_m = _opt_float(effective_cond.get("min_setback_m")) or 6.0
     findings: list[dict[str, Any]] = []
@@ -919,49 +981,55 @@ def _run_urban_design_critic_reviewer(
         critic_status = str(pre.get("status") or "").lower() or None
         if isinstance(pre.get("overlay_geojson"), dict):
             overlay_features.extend(pre["overlay_geojson"].get("features") or [])
-    elif buildings_list:
-        critic_fn = None
-        try:
-            from desktop.backend.harness_cognition.pareto_critic import (
-                evaluate_spatial_morphology_critic,
-            )
-
-            critic_fn = evaluate_spatial_morphology_critic
-        except ImportError:
-            critic_fn = None
-
-        if critic_fn is not None:
-            critic_res = critic_fn(
-                buildings=buildings_list,
-                parcel_boundary=parcel_geometry,
-                abutting_roads=abutting_roads_list or None,
-                btz_setback_m=btz_setback_m,
-                crs=crs,
-                analysis_crs=norm_crs if norm_crs is not None else "auto",
-            )
-            critic_source = "pareto_critic"
-        else:
-            critic_res = _fallback_morphology_evaluation(
-                geom_metrics=geom_metrics,
-                btz_setback_m=btz_setback_m,
-            )
-            critic_source = "joint_review_geometric_fallback"
-
-        morphology_score = _opt_float(critic_res.get("morphology_score_0_100"))
-        subscores = dict(critic_res.get("subscores") or {}) if isinstance(critic_res.get("subscores"), dict) else {}
-        critic_status = str(critic_res.get("status") or "").lower() or None
-        for f in critic_res.get("findings") or []:
-            if isinstance(f, dict):
-                findings.append({
-                    "code": str(f.get("code") or "MORPHOLOGY_FINDING"),
-                    "severity": str(f.get("severity") or "warning").lower(),
-                    "message": str(f.get("message") or ""),
-                    "target_refs": list(f.get("target_refs") or []),
-                })
-        if isinstance(critic_res.get("overlay_geojson"), dict):
-            overlay_features.extend(critic_res["overlay_geojson"].get("features") or [])
     else:
-        missing_inputs.append("buildings")
+        proposed_only = [
+            b
+            for b in buildings_list
+            if str(_read_prop(b, "role") or "proposed").strip().lower() != "context"
+        ]
+        if proposed_only:
+            critic_fn = None
+            try:
+                from desktop.backend.harness_cognition.pareto_critic import (
+                    evaluate_spatial_morphology_critic,
+                )
+
+                critic_fn = evaluate_spatial_morphology_critic
+            except ImportError:
+                critic_fn = None
+
+            if critic_fn is not None:
+                critic_res = critic_fn(
+                    buildings=proposed_only,
+                    parcel_boundary=parcel_geometry,
+                    abutting_roads=abutting_roads_list or None,
+                    btz_setback_m=btz_setback_m,
+                    crs=crs,
+                    analysis_crs=norm_crs if norm_crs is not None else "auto",
+                )
+                critic_source = "pareto_critic"
+            else:
+                critic_res = _fallback_morphology_evaluation(
+                    geom_metrics=geom_metrics,
+                    btz_setback_m=btz_setback_m,
+                )
+                critic_source = "joint_review_geometric_fallback"
+
+            morphology_score = _opt_float(critic_res.get("morphology_score_0_100"))
+            subscores = dict(critic_res.get("subscores") or {}) if isinstance(critic_res.get("subscores"), dict) else {}
+            critic_status = str(critic_res.get("status") or "").lower() or None
+            for f in critic_res.get("findings") or []:
+                if isinstance(f, dict):
+                    findings.append({
+                        "code": str(f.get("code") or "MORPHOLOGY_FINDING"),
+                        "severity": str(f.get("severity") or "warning").lower(),
+                        "message": str(f.get("message") or ""),
+                        "target_refs": list(f.get("target_refs") or []),
+                    })
+            if isinstance(critic_res.get("overlay_geojson"), dict):
+                overlay_features.extend(critic_res["overlay_geojson"].get("features") or [])
+        else:
+            missing_inputs.append("proposed_buildings" if buildings_list else "buildings")
 
     if critic_source is None or critic_status == "insufficient_data":
         status = "insufficient_data"
@@ -1166,17 +1234,23 @@ def _run_transport_infra_reviewer(
         wind_blocking_building_ids = list(w_res.get("wind_blocking_building_ids") or [])
 
         if wind_status == "blocked" or (max_fai is not None and max_fai > 0.50 + 1e-9):
+            fai_desc = (
+                f"最大迎风面积指数 FAI 达 {max_fai:.2f}（超 0.50 风墙阻滞阈值）"
+                if max_fai is not None
+                else "风环境通风评估未达标（风墙阻滞）"
+            )
             findings.append({
                 "code": "WIND_VENTILATION_BLOCKED",
                 "severity": "blocked",
-                "message": f"最大迎风面积指数 FAI 达 {max_fai:.2f}（超 0.50 风墙阻滞阈值），停滞网格 {stagnation_cell_count or 0} 个。",
+                "message": f"{fai_desc}，停滞网格 {stagnation_cell_count or 0} 个。",
                 "target_refs": wind_blocking_building_ids or [parcel_ref],
             })
         elif ventilation_tier == "moderate":
+            mean_desc = f"场地平均 FAI 为 {mean_fai:.2f}" if mean_fai is not None else "场地风环境"
             findings.append({
                 "code": "WIND_VENTILATION_MODERATE",
                 "severity": "warning",
-                "message": f"场地平均 FAI 为 {mean_fai:.2f}，处于中等阻风区间，建议预留次级通廊。",
+                "message": f"{mean_desc}，处于中等阻风区间，建议预留次级通廊。",
                 "target_refs": [parcel_ref],
             })
         elif wind_status == "insufficient_data":
@@ -1189,9 +1263,18 @@ def _run_transport_infra_reviewer(
     if pre:
         ug_pre = pre.get("underground") if isinstance(pre.get("underground"), dict) else pre
         if underground_status is None and any(
-            k in ug_pre for k in ("effective_green_ratio_pct", "green_audit_status", "underground_status")
+            k in ug_pre
+            for k in (
+                "green_audit",
+                "parking_audit",
+                "effective_green_ratio_pct",
+                "green_audit_status",
+                "underground_status",
+            )
         ):
             ga_pre = ug_pre.get("green_audit") if isinstance(ug_pre.get("green_audit"), dict) else ug_pre
+            pa_pre = ug_pre.get("parking_audit") if isinstance(ug_pre.get("parking_audit"), dict) else ug_pre
+
             effective_green_ratio_pct = _opt_float(ga_pre.get("effective_green_ratio_pct"))
             target_min_green_ratio_pct = _opt_float(ga_pre.get("target_min_green_ratio_pct"))
             eff_locked_green = _opt_float(effective_cond.get("min_green_ratio_pct"))
@@ -1199,11 +1282,35 @@ def _run_transport_infra_reviewer(
                 target_min_green_ratio_pct = eff_locked_green
             elif lock_meta.get("locked_active") and eff_locked_green is not None:
                 target_min_green_ratio_pct = max(target_min_green_ratio_pct, eff_locked_green)
-            green_ratio_deficit_pct = _opt_float(ga_pre.get("green_ratio_deficit_pct"))
+
+            raw_deficit = _opt_float(ga_pre.get("green_ratio_deficit_pct"))
+            if effective_green_ratio_pct is not None and target_min_green_ratio_pct is not None:
+                recomputed_deficit = _compute_green_deficit_pct(
+                    effective_green_ratio_pct, target_min_green_ratio_pct
+                )
+                if raw_deficit is None or abs(raw_deficit - recomputed_deficit) > 1e-4:
+                    green_ratio_deficit_pct = recomputed_deficit
+                else:
+                    green_ratio_deficit_pct = raw_deficit
+            else:
+                green_ratio_deficit_pct = raw_deficit
+
             soil_cover_depth_m = _opt_float(ga_pre.get("soil_cover_depth_m"))
             basement_shrink_m2_needed = _opt_float(ga_pre.get("basement_shrink_m2_needed"))
             min_soil_depth_m_needed = _opt_float(ga_pre.get("min_soil_depth_m_needed"))
-            green_audit_status = ga_pre.get("green_audit_status") or ga_pre.get("status")
+
+            parking_status = pa_pre.get("parking_status") or (
+                pa_pre.get("status") if pa_pre is not ug_pre else None
+            )
+            req_lvls = pa_pre.get("required_levels")
+            if req_lvls is None:
+                req_lvls = pa_pre.get("required_basement_levels")
+            required_basement_levels = _opt_int(req_lvls)
+            max_basement_levels = _opt_int(pa_pre.get("max_basement_levels"))
+
+            green_audit_status = ga_pre.get("green_audit_status") or (
+                ga_pre.get("status") if ga_pre is not ug_pre else ug_pre.get("status")
+            )
             if (
                 effective_green_ratio_pct is not None
                 and target_min_green_ratio_pct is not None
@@ -1216,19 +1323,46 @@ def _run_transport_infra_reviewer(
                 and target_min_green_ratio_pct is not None
             ):
                 green_audit_status = "ok"
-            underground_status = (
-                "blocked"
-                if green_audit_status == "blocked"
-                else (ug_pre.get("underground_status") or green_audit_status or "ok")
-            )
+
+            raw_ug_status = ug_pre.get("underground_status") or ug_pre.get("overall_status") or ug_pre.get("status")
+            if green_audit_status == "blocked" or parking_status == "blocked" or raw_ug_status == "blocked":
+                underground_status = "blocked"
+            elif raw_ug_status == "insufficient_data" or green_audit_status == "insufficient_data":
+                underground_status = "insufficient_data"
+            else:
+                underground_status = str(raw_ug_status or green_audit_status or parking_status or "ok")
             sub_statuses.append(str(underground_status))
-            if green_audit_status == "blocked":
+
+            seen_v_codes: set[str] = set()
+            for v in ug_pre.get("violations") or []:
+                if isinstance(v, dict):
+                    vcode = str(v.get("code") or "UNDERGROUND_VIOLATION")
+                    seen_v_codes.add(vcode)
+                    findings.append({
+                        "code": vcode,
+                        "severity": "blocked",
+                        "message": str(v.get("message") or ""),
+                        "target_refs": [parcel_ref],
+                    })
+            if green_audit_status == "blocked" and "UNDERGROUND_ERODED_GREEN_RATIO" not in seen_v_codes:
                 findings.append({
                     "code": "UNDERGROUND_ERODED_GREEN_RATIO",
                     "severity": "blocked",
                     "message": "地下室顶板覆土折算有效绿地率低于法定控制下限。",
                     "target_refs": [parcel_ref],
                 })
+            for w in ug_pre.get("warnings") or []:
+                findings.append({
+                    "code": str(w),
+                    "severity": "warning",
+                    "message": f"地下车库布置预警：{w}",
+                    "target_refs": [parcel_ref],
+                })
+            if underground_status == "insufficient_data":
+                has_partial_insuff = True
+                missing_inputs.extend(ug_pre.get("missing_inputs") or [])
+            if isinstance(ug_pre.get("overlay_geojson"), dict):
+                overlay_features.extend(ug_pre["overlay_geojson"].get("features") or [])
 
         w_pre = pre.get("wind") if isinstance(pre.get("wind"), dict) else pre
         if wind_status is None and any(k in w_pre for k in ("max_fai", "mean_fai", "stagnation_cell_count", "wind_status")):
@@ -1475,7 +1609,7 @@ def _run_renewal_governance_reviewer(
         overloaded_facility_ids = list(e2_res.get("overloaded_facility_ids") or [])
         deficit_parcel_ids = list(e2_res.get("deficit_parcel_ids") or [])
         supply_demand_ratio = _opt_float(e2_res.get("supply_demand_ratio"))
-        additional_capacity_needed = e2_res.get("additional_capacity_needed")
+        additional_capacity_needed = _parse_capacity_number(e2_res.get("additional_capacity_needed"))
         additional_capacity_by_category = dict(e2_res.get("additional_capacity_by_category") or {})
 
         cats_map = e2_res.get("categories") or {}
@@ -1536,7 +1670,15 @@ def _run_renewal_governance_reviewer(
             npv_cny = _opt_float(pf_pre.get("npv_cny"))
             irr_pct = _opt_float(pf_pre.get("irr_pct"))
             needed_subsidy_cny = _opt_float(pf_pre.get("needed_subsidy_cny"))
-            needed_extra_far = _opt_float(pf_pre.get("needed_extra_far"))
+            raw_extra_far = _opt_float(pf_pre.get("needed_extra_far"))
+            if break_even_far is not None and locked_max_far is not None:
+                recomputed_extra_far = round(max(0.0, break_even_far - locked_max_far), 4)
+                if raw_extra_far is None or abs(raw_extra_far - recomputed_extra_far) > 1e-4:
+                    needed_extra_far = recomputed_extra_far
+                else:
+                    needed_extra_far = raw_extra_far
+            else:
+                needed_extra_far = raw_extra_far
             proforma_status = (
                 "blocked"
                 if feasible_under_locked_far is False
@@ -1559,7 +1701,7 @@ def _run_renewal_governance_reviewer(
             overloaded_facility_ids = list(e2_pre.get("overloaded_facility_ids") or [])
             deficit_parcel_ids = list(e2_pre.get("deficit_parcel_ids") or [])
             supply_demand_ratio = _opt_float(e2_pre.get("supply_demand_ratio"))
-            additional_capacity_needed = e2_pre.get("additional_capacity_needed")
+            additional_capacity_needed = _parse_capacity_number(e2_pre.get("additional_capacity_needed"))
             additional_capacity_by_category = dict(e2_pre.get("additional_capacity_by_category") or {})
             for cname, cval in additional_capacity_by_category.items():
                 if _opt_float(cval) is not None and float(cval) > 0.0:
@@ -1633,13 +1775,26 @@ def _format_grounded_number(val: int | float, unit: str = "") -> str:
     if isinstance(val, int) and not isinstance(val, bool):
         return f"{val}{unit}"
     fv = float(val)
-    if abs(fv) >= 0.01 or fv == 0.0:
-        num_str = f"{fv:.2f}".rstrip("0").rstrip(".")
-    else:
+    if fv == 0.0:
+        num_str = "0"
+    elif abs(fv) >= 1e-4:
         num_str = f"{fv:.4f}".rstrip("0").rstrip(".")
-    if num_str == "-0":
+    else:
+        num_str = f"{fv:.6f}".rstrip("0").rstrip(".")
+    if num_str in ("-0", ""):
         num_str = "0"
     return f"{num_str}{unit}"
+
+
+def _parse_rendered_numeric(rendered_val: str) -> float | None:
+    m = re.match(r"^-?\d+(?:\.\d+)?", rendered_val)
+    if m is None:
+        return None
+    try:
+        fv = float(m.group(0))
+    except ValueError:
+        return None
+    return fv if math.isfinite(fv) else None
 
 
 def _build_verifier5_executive_summary(
@@ -1698,6 +1853,7 @@ def _build_verifier5_executive_summary(
             parts.append("或需收缩地下室投影面积 {{transport_basement_shrink_m2_needed}}。")
 
     if "CONFLICT_DENSITY_VS_OFFSITE_SUNLIGHT_OR_FAI" in conflict_codes:
+        emitted_df = False
         if (
             "statutory_offsite_sunlight_worsened_count" in grounded_metrics
             and float(grounded_metrics["statutory_offsite_sunlight_worsened_count"]) > 0.0
@@ -1706,6 +1862,7 @@ def _build_verifier5_executive_summary(
                 "建筑体量导致基地外周边敏感建筑日照恶化栋数为 {{statutory_offsite_sunlight_worsened_count}}，"
                 "建议塔楼退台或加大北向退界。"
             )
+            emitted_df = True
         if "transport_max_fai" in grounded_metrics and float(grounded_metrics["transport_max_fai"]) > 0.50:
             if "transport_stagnation_cell_count" in grounded_metrics:
                 parts.append(
@@ -1714,6 +1871,11 @@ def _build_verifier5_executive_summary(
                 )
             else:
                 parts.append("风环境最大迎风面积指数为 {{transport_max_fai}}，存在风墙阻滞，建议拆分为双塔或退台布局。")
+            emitted_df = True
+        if not emitted_df:
+            parts.append(
+                "高强度建筑体量触发基地外日照非恶化或风环境通风阻滞冲突，建议采取裙房塔楼退台、加大北向退界或拆分双塔布局。"
+            )
 
     if "CONFLICT_CAPACITY_VS_E2SFCA_DEFICIT" in conflict_codes:
         if (
@@ -1739,13 +1901,68 @@ def _build_verifier5_executive_summary(
     raw_in_tpl = _RAW_NUMBER_RE.findall(_PLACEHOLDER_RE.sub("", template))
 
     used_keys: list[str] = []
+    rendered_numeric: dict[str, float] = {}
 
     def _sub(match: re.Match[str]) -> str:
         key = match.group(1)
+        if key not in grounded_metrics:
+            return ""
         used_keys.append(key)
-        return _format_grounded_number(grounded_metrics[key], units.get(key, ""))
+        rendered_val = _format_grounded_number(grounded_metrics[key], units.get(key, ""))
+        parsed_num = _parse_rendered_numeric(rendered_val)
+        if parsed_num is not None:
+            rendered_numeric[key] = parsed_num
+        return rendered_val
 
     rendered = _PLACEHOLDER_RE.sub(_sub, template)
+
+    # Actively verify rendered numeric inequalities & verdict-conflict consistency
+    contradictions: list[str] = []
+    if status == "ok" and conflict_codes:
+        contradictions.append("STATUS_OK_WITH_ACTIVE_CONFLICTS")
+    if overall_verdict == "approved_with_notes" and conflict_codes:
+        contradictions.append("APPROVED_VERDICT_WITH_ACTIVE_CONFLICTS")
+    if (
+        "CONFLICT_STATUTORY_CAP_VS_PROFORMA_BREAKEVEN" in conflict_codes
+        and "statutory_locked_max_far" in rendered_numeric
+        and "renewal_break_even_far" in rendered_numeric
+        and not (rendered_numeric["renewal_break_even_far"] > rendered_numeric["statutory_locked_max_far"])
+    ):
+        contradictions.append("PROFORMA_BREAKEVEN_NOT_GT_LOCKED_FAR")
+    if (
+        "CONFLICT_PLAZA_VS_UNDERGROUND_GREEN" in conflict_codes
+        and "transport_effective_green_ratio_pct" in rendered_numeric
+        and "transport_target_min_green_ratio_pct" in rendered_numeric
+        and not (
+            rendered_numeric["transport_effective_green_ratio_pct"]
+            < rendered_numeric["transport_target_min_green_ratio_pct"]
+        )
+    ):
+        contradictions.append("EFFECTIVE_GREEN_NOT_LT_TARGET")
+    if "CONFLICT_DENSITY_VS_OFFSITE_SUNLIGHT_OR_FAI" in conflict_codes:
+        if "transport_max_fai" in rendered_numeric and not (rendered_numeric["transport_max_fai"] > 0.50):
+            contradictions.append("MAX_FAI_NOT_GT_THRESHOLD")
+        if (
+            "statutory_offsite_sunlight_worsened_count" in rendered_numeric
+            and not (rendered_numeric["statutory_offsite_sunlight_worsened_count"] > 0.0)
+        ):
+            contradictions.append("OFFSITE_SUNLIGHT_COUNT_NOT_GT_ZERO")
+    if (
+        "CONFLICT_CAPACITY_VS_E2SFCA_DEFICIT" in conflict_codes
+        and "renewal_additional_capacity_needed" in rendered_numeric
+        and not (rendered_numeric["renewal_additional_capacity_needed"] > 0.0)
+    ):
+        contradictions.append("ADDITIONAL_CAPACITY_NOT_GT_ZERO")
+    if (
+        not conflict_codes
+        and status == "ok"
+        and "statutory_proposed_far" in rendered_numeric
+        and "statutory_locked_max_far" in rendered_numeric
+        and rendered_numeric["statutory_proposed_far"] > rendered_numeric["statutory_locked_max_far"]
+    ):
+        contradictions.append("PROPOSED_FAR_EXCEEDS_LOCKED_WHILE_OK")
+
+    contradiction_count = len(contradictions)
     audit = {
         "verifier": "verifier_5_placeholder_lock",
         "raw_numbers_blocked": len(raw_in_tpl) > 0,
@@ -1753,8 +1970,11 @@ def _build_verifier5_executive_summary(
         "unknown_placeholders_blocked": unknown_ph,
         "grounded_keys": _dedup_list(used_keys),
         "fabricated_number_count": len(raw_in_tpl) + len(unknown_ph),
-        "contradiction_count": 0,
-        "post_filter_hallucination_rate": 0.0 if (not raw_in_tpl and not unknown_ph) else 1.0,
+        "contradiction_count": contradiction_count,
+        "contradictions": contradictions,
+        "post_filter_hallucination_rate": (
+            0.0 if (not raw_in_tpl and not unknown_ph and contradiction_count == 0) else 1.0
+        ),
     }
     return rendered, audit
 
@@ -1805,32 +2025,50 @@ def chief_planner_arbitration(discipline_reports: list[dict[str, Any]]) -> dict[
                 grounded_metrics[key] = fv
                 metric_units[key] = unit
 
-    _reg_num("statutory_locked_max_far", st_r.get("locked_max_far") if st_r.get("locked_max_far") is not None else rg_r.get("locked_max_far"))
+    # Resolve strictest cross-discipline caps/targets across all disciplines
+    far_candidates = [
+        v
+        for v in (
+            _opt_float(st_r.get("locked_max_far")),
+            _opt_float(rg_r.get("locked_max_far")),
+        )
+        if v is not None
+    ]
+    locked_far = min(far_candidates) if far_candidates else None
+
+    green_candidates = [
+        v
+        for v in (
+            _opt_float(ti_r.get("target_min_green_ratio_pct")),
+            _opt_float(ud_r.get("target_min_green_ratio_pct")),
+            _opt_float(st_r.get("locked_min_green_ratio_pct")),
+        )
+        if v is not None
+    ]
+    target_green = max(green_candidates) if green_candidates else None
+
+    parsed_add_cap = _parse_capacity_number(rg_r.get("additional_capacity_needed"))
+
+    _reg_num("statutory_locked_max_far", locked_far)
     _reg_num("statutory_locked_max_height_m", st_r.get("locked_max_height_m"), "米")
     _reg_num("statutory_proposed_far", st_r.get("proposed_far"))
     _reg_num("statutory_offsite_sunlight_worsened_count", st_r.get("offsite_sunlight_worsened_count"))
     _reg_num("statutory_fire_violation_count", st_r.get("fire_violation_count"))
     _reg_num("urban_morphology_score_0_100", ud_r.get("morphology_score_0_100"))
     _reg_num("transport_effective_green_ratio_pct", ti_r.get("effective_green_ratio_pct"), "%")
+    _reg_num("transport_target_min_green_ratio_pct", target_green, "%")
     _reg_num("transport_min_soil_depth_m_needed", ti_r.get("min_soil_depth_m_needed"), "米")
     _reg_num("transport_basement_shrink_m2_needed", ti_r.get("basement_shrink_m2_needed"), "㎡")
     _reg_num("transport_max_fai", ti_r.get("max_fai"))
     _reg_num("transport_stagnation_cell_count", ti_r.get("stagnation_cell_count"))
     _reg_num("renewal_break_even_far", rg_r.get("break_even_far"))
     _reg_num("renewal_needed_subsidy_cny", rg_r.get("needed_subsidy_cny"), "元")
-    _reg_num("renewal_additional_capacity_needed", rg_r.get("additional_capacity_needed"))
+    _reg_num("renewal_additional_capacity_needed", parsed_add_cap)
 
     # ------------------------------------------------------------------
     # Canonical Conflict 1: CONFLICT_PLAZA_VS_UNDERGROUND_GREEN
     # ------------------------------------------------------------------
     eff_green = _opt_float(ti_r.get("effective_green_ratio_pct"))
-    target_green = _opt_float(ti_r.get("target_min_green_ratio_pct"))
-    if target_green is None:
-        target_green = _opt_float(ud_r.get("target_min_green_ratio_pct"))
-    if target_green is None:
-        target_green = _opt_float(st_r.get("locked_min_green_ratio_pct"))
-    if target_green is not None:
-        _reg_num("transport_target_min_green_ratio_pct", target_green, "%")
 
     green_status = ti_r.get("green_audit_status")
     if green_status == "blocked" or (
@@ -1838,12 +2076,20 @@ def chief_planner_arbitration(discipline_reports: list[dict[str, Any]]) -> dict[
     ):
         min_soil_needed = _opt_float(ti_r.get("min_soil_depth_m_needed"))
         shrink_needed = _opt_float(ti_r.get("basement_shrink_m2_needed"))
+        raw_def = _opt_float(ti_r.get("green_ratio_deficit_pct"))
+        if eff_green is not None and target_green is not None:
+            recomputed_def = _compute_green_deficit_pct(eff_green, target_green)
+            eff_def: float | None = (
+                recomputed_def if (raw_def is None or abs(raw_def - recomputed_def) > 1e-4) else raw_def
+            )
+        else:
+            eff_def = raw_def
         ev_ug = {
             k: v
             for k, v in {
                 "effective_green_ratio_pct": eff_green,
                 "target_min_green_ratio_pct": target_green,
-                "green_ratio_deficit_pct": _opt_float(ti_r.get("green_ratio_deficit_pct")),
+                "green_ratio_deficit_pct": eff_def,
                 "soil_cover_depth_m": _opt_float(ti_r.get("soil_cover_depth_m")),
                 "min_soil_depth_m_needed": min_soil_needed,
                 "basement_shrink_m2_needed": shrink_needed,
@@ -1888,9 +2134,6 @@ def chief_planner_arbitration(discipline_reports: list[dict[str, Any]]) -> dict[
     # ------------------------------------------------------------------
     # Canonical Conflict 2: CONFLICT_STATUTORY_CAP_VS_PROFORMA_BREAKEVEN
     # ------------------------------------------------------------------
-    locked_far = _opt_float(st_r.get("locked_max_far"))
-    if locked_far is None:
-        locked_far = _opt_float(rg_r.get("locked_max_far"))
     break_even_far = _opt_float(rg_r.get("break_even_far"))
     feasible_locked = rg_r.get("feasible_under_locked_far")
 
@@ -1898,6 +2141,14 @@ def chief_planner_arbitration(discipline_reports: list[dict[str, Any]]) -> dict[
         break_even_far is not None and locked_far is not None and break_even_far > locked_far + 1e-6
     ):
         subsidy_needed = _opt_float(rg_r.get("needed_subsidy_cny"))
+        raw_extra = _opt_float(rg_r.get("needed_extra_far"))
+        if break_even_far is not None and locked_far is not None:
+            recomputed_extra = round(max(0.0, break_even_far - locked_far), 4)
+            eff_extra: float | None = (
+                recomputed_extra if (raw_extra is None or abs(raw_extra - recomputed_extra) > 1e-4) else raw_extra
+            )
+        else:
+            eff_extra = raw_extra
         ev_pf = {
             k: v
             for k, v in {
@@ -1907,7 +2158,7 @@ def chief_planner_arbitration(discipline_reports: list[dict[str, Any]]) -> dict[
                 "npv_cny": _opt_float(rg_r.get("npv_cny")),
                 "irr_pct": _opt_float(rg_r.get("irr_pct")),
                 "needed_subsidy_cny": subsidy_needed,
-                "needed_extra_far": _opt_float(rg_r.get("needed_extra_far")),
+                "needed_extra_far": eff_extra,
             }.items()
             if v is not None
         }
@@ -2011,7 +2262,7 @@ def chief_planner_arbitration(discipline_reports: list[dict[str, Any]]) -> dict[
     # Canonical Conflict 4: CONFLICT_CAPACITY_VS_E2SFCA_DEFICIT
     # ------------------------------------------------------------------
     overloaded_ids = list(rg_r.get("overloaded_facility_ids") or [])
-    add_cap = _opt_float(rg_r.get("additional_capacity_needed"))
+    add_cap = float(parsed_add_cap) if parsed_add_cap is not None else None
     add_by_cat = rg_r.get("additional_capacity_by_category") if isinstance(rg_r.get("additional_capacity_by_category"), dict) else {}
     any_cat_deficit = any(_opt_float(v) is not None and float(v) > 0.0 for v in add_by_cat.values())
     e2_blocked = (
@@ -2033,13 +2284,13 @@ def chief_planner_arbitration(discipline_reports: list[dict[str, Any]]) -> dict[
             ev_cap["deficit_parcel_ids"] = list(rg_r["deficit_parcel_ids"])
         if rg_r.get("supply_demand_ratio") is not None:
             ev_cap["supply_demand_ratio"] = _opt_float(rg_r.get("supply_demand_ratio"))
-        if add_cap is not None:
-            ev_cap["additional_capacity_needed"] = rg_r.get("additional_capacity_needed")
+        if parsed_add_cap is not None:
+            ev_cap["additional_capacity_needed"] = parsed_add_cap
         if add_by_cat:
             ev_cap["additional_capacity_by_category"] = dict(add_by_cat)
 
         cap_clause = (
-            f"至少补充 {rg_r.get('additional_capacity_needed')} 个学位/床位/服务容量"
+            f"至少补充 {parsed_add_cap} 个学位/床位/服务容量"
             if add_cap is not None and add_cap > 0.0
             else "补足超载设施对应学位/床位配建指标"
         )
@@ -2204,7 +2455,7 @@ def _parse_store_limit(limit: Any) -> int:
         iv = int(fv)
     elif isinstance(limit, str):
         s = limit.strip()
-        if not s or not (s.isascii() and s.isdigit()):
+        if not s or len(s) > 18 or not (s.isascii() and s.isdigit()):
             raise StoreError("INVALID_LIMIT", status_code=400)
         iv = int(s)
     else:
@@ -2329,7 +2580,9 @@ class DisciplinaryReviewStore:
             else f"jrb_{uuid4().hex[:12]}"
         )
         raw_parcel = parcel_ref if parcel_ref is not None else result.get("parcel_ref") or "parcel_1"
-        clean_parcel_ref = _check_ref(str(raw_parcel).strip(), "INVALID_PARCEL_REF")
+        if not isinstance(raw_parcel, str) or not raw_parcel.strip():
+            raise StoreError("INVALID_PARCEL_REF", status_code=400)
+        clean_parcel_ref = _check_ref(raw_parcel.strip(), "INVALID_PARCEL_REF")
 
         raw_title = title if title is not None else request_payload.get("title")
         clean_title = (
@@ -2559,6 +2812,16 @@ def run_disciplinary_joint_review(
         raise ValueError("precomputed_receipts 必须为字典或空。")
     if planning_conditions is not None and not isinstance(planning_conditions, dict):
         raise ValueError("planning_conditions 必须为字典或空。")
+    if underground_params is not None and not isinstance(underground_params, dict):
+        raise ValueError("underground_params 必须为字典或空。")
+    if wind_params is not None and not isinstance(wind_params, dict):
+        raise ValueError("wind_params 必须为字典或空。")
+    if proforma_params is not None and not isinstance(proforma_params, dict):
+        raise ValueError("proforma_params 必须为字典或空。")
+    if e2sfca_params is not None and not isinstance(e2sfca_params, dict):
+        raise ValueError("e2sfca_params 必须为字典或空。")
+    if ownership_parcels is not None and not isinstance(ownership_parcels, (list, tuple)):
+        raise ValueError("ownership_parcels 必须为列表或空。")
     if persist and (project_dir is None or not project_id):
         raise ValueError("persist=True 时必须同时提供 project_dir 与 project_id。")
 
@@ -2617,6 +2880,7 @@ def run_disciplinary_joint_review(
                 buildings_list=buildings_list,
                 abutting_roads_list=roads_list,
                 effective_cond=effective_cond,
+                lock_meta=lock_meta,
                 geom_metrics=geom_metrics,
                 precomputed=pre_morphology,
                 crs=crs,
@@ -2653,7 +2917,14 @@ def run_disciplinary_joint_review(
                 norm_crs=norm_crs,
             ),
         }
-        raw_reports = [futures[did].result() for did in DISCIPLINE_IDS]
+        raw_reports: list[dict[str, Any]] = []
+        for did in DISCIPLINE_IDS:
+            try:
+                raw_reports.append(futures[did].result())
+            except Exception as exc:
+                if _is_security_or_store_error(exc):
+                    raise
+                raw_reports.append(_build_discipline_error_report(did, exc, clean_parcel_ref))
 
     overlay_features: list[dict[str, Any]] = []
     clean_reports: list[dict[str, Any]] = []

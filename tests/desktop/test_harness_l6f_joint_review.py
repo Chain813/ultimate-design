@@ -750,3 +750,527 @@ def test_precomputed_receipts_cannot_bypass_l6a_locks_and_partial_missing_data_h
     with pytest.raises(ValueError):
         chief_planner_arbitration("not_a_list")  # type: ignore[arg-type]
 
+
+def test_b1_precomputed_real_nested_underground_and_direct_sunlight_fire_receipts():
+    """B1: Real solve_underground_space() dicts (nested or direct) and direct solve_sunlight_and_fire()
+    dicts passed via precomputed_receipts are parsed cleanly instead of falling through to insufficient_data."""
+    from desktop.backend.harness_engineering.underground_space import solve_underground_space
+    from desktop.backend.harness_planning.sunlight_fire import solve_sunlight_and_fire
+
+    parcel = _rect_wgs(0.0, 0.0, 100.0, 100.0)
+    proposed = [
+        {
+            "building_id": "tower_south",
+            "geometry": _rect_wgs(15.0, 50.0, 65.0, 68.0),
+            "height_m": 60.0,
+            "floors": 20,
+            "role": "proposed",
+        }
+    ]
+    context = [
+        {
+            "building_id": "ctx_north_res",
+            "geometry": _rect_wgs(20.0, 85.0, 60.0, 98.0),
+            "height_m": 18.0,
+            "floors": 6,
+            "role": "context",
+            "sensitivity": "residential",
+            "use_verified": True,
+        }
+    ]
+
+    ug_real = solve_underground_space(
+        parcel,
+        building_footprints=[proposed[0]["geometry"]],
+        required_parking_spaces=180,
+        basement_setback_m=1.0,
+        soil_cover_depth_m=0.5,
+        min_green_ratio_pct=35.0,
+        max_basement_levels=3,
+        analysis_crs="EPSG:32650",
+    )
+    assert ug_real["status"] == "blocked"
+    assert ug_real["green_audit"]["status"] == "blocked"
+
+    sf_real = solve_sunlight_and_fire(
+        proposed,
+        context_buildings=context,
+        parcel_boundary=parcel,
+        analysis_crs="EPSG:32650",
+    )
+    assert sf_real["status"] == "blocked"
+    assert sf_real["offsite_sunlight"]["blocked_count"] > 0
+
+    # (a) Nested under transport_infra.underground + direct statutory solve_sunlight_and_fire dict
+    res_nested = run_disciplinary_joint_review(
+        parcel_ref="parcel_b1_nested",
+        precomputed_receipts={
+            "statutory": sf_real,
+            "transport_infra": {"underground": ug_real},
+        },
+    )
+    st_n = next(r for r in res_nested["discipline_reports"] if r["discipline_id"] == "statutory_zoning_reviewer")
+    ti_n = next(r for r in res_nested["discipline_reports"] if r["discipline_id"] == "transport_infra_reviewer")
+    assert st_n["status"] == "blocked"
+    assert st_n["receipts"]["offsite_sunlight_worsened_count"] > 0
+    assert ti_n["status"] == "blocked"
+    assert ti_n["receipts"]["green_audit_status"] == "blocked"
+    assert ti_n["receipts"]["effective_green_ratio_pct"] == pytest.approx(
+        ug_real["green_audit"]["effective_green_ratio_pct"]
+    )
+    assert ti_n["receipts"]["parking_status"] == ug_real["parking_audit"]["status"]
+    assert "CONFLICT_PLAZA_VS_UNDERGROUND_GREEN" in res_nested["conflict_codes"]
+    assert "CONFLICT_DENSITY_VS_OFFSITE_SUNLIGHT_OR_FAI" in res_nested["conflict_codes"]
+
+    # (b) Direct solve_underground_space dict under transport_infra
+    res_direct = run_disciplinary_joint_review(
+        parcel_ref="parcel_b1_direct",
+        precomputed_receipts={"transport_infra": ug_real},
+    )
+    ti_d = next(r for r in res_direct["discipline_reports"] if r["discipline_id"] == "transport_infra_reviewer")
+    assert ti_d["status"] == "blocked"
+    assert "CONFLICT_PLAZA_VS_UNDERGROUND_GREEN" in res_direct["conflict_codes"]
+
+
+def test_b2_lock_clamp_on_urban_design_and_strictest_cross_discipline_resolution(tmp_path: Path):
+    """B2: L6-A locks clamp morphology target_min_green_ratio_pct, and chief_planner_arbitration
+    picks the strictest max(green_targets) and min(far_caps) across all discipline reports."""
+    project_id = "proj_l6f_b2"
+    PlanningConditionsLedgerStore(tmp_path, project_id).lock_conditions(
+        conditions={"max_far": 1.8, "min_green_ratio_pct": 35.0},
+        locked_by="human_ui",
+    )
+
+    res = run_disciplinary_joint_review(
+        parcel_ref="parcel_b2",
+        project_dir=tmp_path,
+        project_id=project_id,
+        precomputed_receipts={
+            "morphology": {
+                "status": "ok",
+                "morphology_score_0_100": 82.0,
+                "target_min_green_ratio_pct": 12.0,  # looser than locked 35%
+            },
+        },
+    )
+    ud = next(r for r in res["discipline_reports"] if r["discipline_id"] == "urban_design_critic_reviewer")
+    assert ud["receipts"]["target_min_green_ratio_pct"] == pytest.approx(35.0)
+
+    # Standalone chief_planner_arbitration strictest cross-discipline resolution:
+    # green targets: ti=20.0, ud=40.0, st=35.0 -> max=40.0 > effective=36.0 -> Conflict 1 fires!
+    # far caps: st=2.5, rg=1.8 -> min=1.8 < break_even=2.1 -> Conflict 2 fires with locked_max_far=1.8!
+    arb = chief_planner_arbitration([
+        {
+            "discipline_id": "statutory_zoning_reviewer",
+            "status": "ok",
+            "receipts": {"locked_max_far": 2.5, "locked_min_green_ratio_pct": 35.0},
+            "findings": [],
+            "missing_inputs": [],
+        },
+        {
+            "discipline_id": "urban_design_critic_reviewer",
+            "status": "ok",
+            "receipts": {"morphology_score_0_100": 80.0, "target_min_green_ratio_pct": 40.0},
+            "findings": [],
+            "missing_inputs": [],
+        },
+        {
+            "discipline_id": "transport_infra_reviewer",
+            "status": "ok",
+            "receipts": {
+                "effective_green_ratio_pct": 36.0,
+                "target_min_green_ratio_pct": 20.0,
+                "green_audit_status": "ok",
+            },
+            "findings": [],
+            "missing_inputs": [],
+        },
+        {
+            "discipline_id": "renewal_governance_reviewer",
+            "status": "ok",
+            "receipts": {
+                "break_even_far": 2.1,
+                "locked_max_far": 1.8,
+                "feasible_under_locked_far": True,
+            },
+            "findings": [],
+            "missing_inputs": [],
+        },
+    ])
+    by_code = {c["code"]: c for c in arb["cross_discipline_conflicts"]}
+    assert "CONFLICT_PLAZA_VS_UNDERGROUND_GREEN" in by_code
+    assert by_code["CONFLICT_PLAZA_VS_UNDERGROUND_GREEN"]["evidence"]["target_min_green_ratio_pct"] == pytest.approx(40.0)
+    assert by_code["CONFLICT_PLAZA_VS_UNDERGROUND_GREEN"]["evidence"]["green_ratio_deficit_pct"] == pytest.approx(4.0)
+    assert "CONFLICT_STATUTORY_CAP_VS_PROFORMA_BREAKEVEN" in by_code
+    assert by_code["CONFLICT_STATUTORY_CAP_VS_PROFORMA_BREAKEVEN"]["evidence"]["locked_max_far"] == pytest.approx(1.8)
+    assert by_code["CONFLICT_STATUTORY_CAP_VS_PROFORMA_BREAKEVEN"]["evidence"]["needed_extra_far"] == pytest.approx(0.3)
+    assert "1.8" in arb["executive_summary"]
+    assert "40%" in arb["executive_summary"]
+
+
+def test_b3_upfront_container_validation_and_per_discipline_exception_isolation(monkeypatch: pytest.MonkeyPatch):
+    """B3: Top-level container parameters are validated eagerly before ThreadPoolExecutor;
+    unexpected per-discipline runtime errors isolate cleanly while StoreError & link errors re-raise."""
+    import desktop.backend.harness_cognition.joint_review as jr_mod
+
+    # 1. Eager container validation BEFORE launching workers
+    called_worker = {"flag": False}
+    orig_stat = jr_mod._run_statutory_zoning_reviewer
+
+    def _spy_stat(**kwargs):
+        called_worker["flag"] = True
+        return orig_stat(**kwargs)
+
+    monkeypatch.setattr(jr_mod, "_run_statutory_zoning_reviewer", _spy_stat)
+    for bad_kwargs in (
+        {"underground_params": "not_a_dict"},
+        {"wind_params": ["not_a_dict"]},
+        {"proforma_params": 42},
+        {"e2sfca_params": "not_a_dict"},
+        {"ownership_parcels": {"not": "a_list"}},
+    ):
+        with pytest.raises(ValueError):
+            run_disciplinary_joint_review(**bad_kwargs)  # type: ignore[arg-type]
+    assert called_worker["flag"] is False
+    monkeypatch.setattr(jr_mod, "_run_statutory_zoning_reviewer", orig_stat)
+
+    # 2. Per-discipline runtime exception is isolated while other 3 disciplines finish cleanly
+    parcel = _rect_wgs(0.0, 0.0, 100.0, 100.0)
+    bldg = [
+        {"building_id": "b1", "geometry": _rect_wgs(10.0, 10.0, 35.0, 25.0), "height_m": 12.0, "floors": 4},
+        {"building_id": "b2", "geometry": _rect_wgs(65.0, 65.0, 90.0, 82.0), "height_m": 18.0, "floors": 6},
+    ]
+
+    def _boom_wind(*args, **kwargs):
+        raise RuntimeError("transient solver crash")
+
+    monkeypatch.setattr(jr_mod, "solve_wind_ventilation_corridor", _boom_wind)
+    res_iso = run_disciplinary_joint_review(
+        parcel_ref="parcel_b3_iso",
+        parcel_geometry=parcel,
+        buildings=bldg,
+        wind_params={"prevailing_wind_dir_deg": 180.0},
+        precomputed_receipts={
+            "morphology": {"status": "ok", "morphology_score_0_100": 80.0},
+            "renewal_governance": {"break_even_far": 1.2, "locked_max_far": 2.0, "feasible_under_locked_far": True},
+        },
+        planning_conditions={"max_far": 2.0, "max_height_m": 40.0},
+        analysis_crs="EPSG:32650",
+    )
+    by_id = {r["discipline_id"]: r for r in res_iso["discipline_reports"]}
+    assert by_id["statutory_zoning_reviewer"]["status"] == "ok"
+    assert by_id["urban_design_critic_reviewer"]["status"] == "ok"
+    assert by_id["renewal_governance_reviewer"]["status"] == "ok"
+    ti_err = by_id["transport_infra_reviewer"]
+    assert ti_err["status"] == "insufficient_data"
+    assert ti_err["has_partial_insufficient_data"] is True
+    assert ti_err["receipts"]["error_type"] == "RuntimeError"
+    assert "transport_infra_reviewer_execution_error" in ti_err["missing_inputs"]
+    assert any(f["code"] == "DISCIPLINE_EXECUTION_ERROR" for f in ti_err["findings"])
+    assert res_iso["overall_verdict"] == "conditional_revision"
+
+    # 3. Fail-closed StoreError and symlink/junction security ValueError MUST re-raise
+    def _boom_store(**kwargs):
+        raise StoreError("DISK_CORRUPT", status_code=500)
+
+    monkeypatch.setattr(jr_mod, "_run_transport_infra_reviewer", _boom_store)
+    with pytest.raises(StoreError) as exc_se:
+        run_disciplinary_joint_review(parcel_ref="parcel_b3_se")
+    assert exc_se.value.code == "DISK_CORRUPT"
+
+    def _boom_link(**kwargs):
+        raise ValueError("Unexpected project link")
+
+    monkeypatch.setattr(jr_mod, "_run_transport_infra_reviewer", _boom_link)
+    with pytest.raises(ValueError, match="Unexpected project link"):
+        run_disciplinary_joint_review(parcel_ref="parcel_b3_link")
+
+
+def test_b4_verifier5_4decimal_precision_and_active_contradiction_detection():
+    """B4: Verifier-5 preserves 4-decimal boundary precision (1.804 vs 1.8, 34.996 vs 35, 0.504 vs 0.5)
+    and actively detects contradictions instead of hardcoding contradiction_count=0."""
+    from desktop.backend.harness_cognition.joint_review import _build_verifier5_executive_summary
+
+    arb = chief_planner_arbitration([
+        {
+            "discipline_id": "statutory_zoning_reviewer",
+            "status": "ok",
+            "receipts": {"locked_max_far": 1.8, "locked_min_green_ratio_pct": 35.0},
+            "findings": [],
+            "missing_inputs": [],
+        },
+        {
+            "discipline_id": "urban_design_critic_reviewer",
+            "status": "ok",
+            "receipts": {"morphology_score_0_100": 78.5},
+            "findings": [],
+            "missing_inputs": [],
+        },
+        {
+            "discipline_id": "transport_infra_reviewer",
+            "status": "blocked",
+            "receipts": {
+                "effective_green_ratio_pct": 34.996,
+                "target_min_green_ratio_pct": 35.0,
+                "green_audit_status": "blocked",
+                "max_fai": 0.504,
+                "stagnation_cell_count": 1,
+                "wind_status": "blocked",
+            },
+            "findings": [],
+            "missing_inputs": [],
+        },
+        {
+            "discipline_id": "renewal_governance_reviewer",
+            "status": "blocked",
+            "receipts": {
+                "break_even_far": 1.804,
+                "locked_max_far": 1.8,
+                "feasible_under_locked_far": False,
+            },
+            "findings": [],
+            "missing_inputs": [],
+        },
+    ])
+    assert "1.804" in arb["executive_summary"]
+    assert "34.996%" in arb["executive_summary"]
+    assert "0.504" in arb["executive_summary"]
+    assert arb["verifier5_audit"]["contradiction_count"] == 0
+
+    # Active contradiction check: status="ok" with active conflict -> contradiction_count >= 1
+    _, audit_ok_conflict = _build_verifier5_executive_summary(
+        overall_verdict="approved_with_notes",
+        status="ok",
+        conflict_codes=["CONFLICT_CAPACITY_VS_E2SFCA_DEFICIT"],
+        grounded_metrics={"renewal_additional_capacity_needed": 50},
+        units={},
+    )
+    assert audit_ok_conflict["contradiction_count"] >= 1
+
+    # Active contradiction check: green conflict rendered with effective == target (35% < 35%)
+    _, audit_green_eq = _build_verifier5_executive_summary(
+        overall_verdict="rejected_redline_conflict",
+        status="blocked",
+        conflict_codes=["CONFLICT_PLAZA_VS_UNDERGROUND_GREEN"],
+        grounded_metrics={
+            "transport_effective_green_ratio_pct": 35.0,
+            "transport_target_min_green_ratio_pct": 35.0,
+        },
+        units={
+            "transport_effective_green_ratio_pct": "%",
+            "transport_target_min_green_ratio_pct": "%",
+        },
+    )
+    assert audit_green_eq["contradiction_count"] >= 1
+
+    # Active contradiction check: proforma conflict rendered with break_even <= locked
+    _, audit_far_eq = _build_verifier5_executive_summary(
+        overall_verdict="rejected_redline_conflict",
+        status="blocked",
+        conflict_codes=["CONFLICT_STATUTORY_CAP_VS_PROFORMA_BREAKEVEN"],
+        grounded_metrics={"statutory_locked_max_far": 1.8, "renewal_break_even_far": 1.8},
+        units={},
+    )
+    assert audit_far_eq["contradiction_count"] >= 1
+
+
+def test_i5_context_buildings_filtered_before_morphology_critic(monkeypatch: pytest.MonkeyPatch):
+    """I5: Off-site role='context' buildings are filtered out before calling evaluate_spatial_morphology_critic."""
+    parcel = _rect_wgs(0.0, 0.0, 100.0, 100.0)
+    prop_bldg = {"building_id": "p1", "geometry": _rect_wgs(15.0, 15.0, 45.0, 35.0), "height_m": 18.0, "role": "proposed"}
+    ctx_bldg = {"building_id": "c1", "geometry": _rect_wgs(120.0, 15.0, 150.0, 35.0), "height_m": 24.0, "role": "context"}
+
+    seen_ids: list[list[str]] = []
+    fake_mod = types.ModuleType("desktop.backend.harness_cognition.pareto_critic")
+
+    def _spy_critic(*, buildings, parcel_boundary=None, abutting_roads=None, btz_setback_m=6.0, crs="EPSG:4326", analysis_crs="auto"):
+        seen_ids.append([b["building_id"] for b in buildings])
+        return {
+            "status": "ok",
+            "morphology_score_0_100": 84.0,
+            "subscores": {},
+            "findings": [],
+            "overlay_geojson": {"type": "FeatureCollection", "features": []},
+        }
+
+    fake_mod.evaluate_spatial_morphology_critic = _spy_critic  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "desktop.backend.harness_cognition.pareto_critic", fake_mod)
+
+    # Mixed list: only proposed building forwarded
+    res_mixed = run_disciplinary_joint_review(
+        parcel_geometry=parcel,
+        buildings=[prop_bldg, ctx_bldg],
+        analysis_crs="EPSG:32650",
+    )
+    assert seen_ids == [["p1"]]
+    ud_mixed = next(r for r in res_mixed["discipline_reports"] if r["discipline_id"] == "urban_design_critic_reviewer")
+    assert ud_mixed["status"] == "ok"
+
+    # Context-only list: critic NOT called, returns insufficient_data
+    seen_ids.clear()
+    res_ctx_only = run_disciplinary_joint_review(
+        parcel_geometry=parcel,
+        buildings=[ctx_bldg],
+        analysis_crs="EPSG:32650",
+    )
+    assert seen_ids == []
+    ud_ctx = next(r for r in res_ctx_only["discipline_reports"] if r["discipline_id"] == "urban_design_critic_reviewer")
+    assert ud_ctx["status"] == "insufficient_data"
+    assert ud_ctx["receipts"]["morphology_score_0_100"] is None
+
+
+def test_i6_recompute_stale_derived_fields_and_reject_bool_capacity(tmp_path: Path):
+    """I6: Recomputes stale green_ratio_deficit_pct & needed_extra_far after L6-A lock clamp,
+    and strictly rejects bool / non-numeric strings for additional_capacity_needed."""
+    project_id = "proj_l6f_i6"
+    PlanningConditionsLedgerStore(tmp_path, project_id).lock_conditions(
+        conditions={"max_far": 1.8, "min_green_ratio_pct": 35.0},
+        locked_by="human_ui",
+    )
+
+    res = run_disciplinary_joint_review(
+        parcel_ref="parcel_i6",
+        project_dir=tmp_path,
+        project_id=project_id,
+        precomputed_receipts={
+            "transport_infra": {
+                "effective_green_ratio_pct": 22.0,
+                "target_min_green_ratio_pct": 10.0,
+                "green_ratio_deficit_pct": 0.0,  # stale before lock clamp
+                "green_audit_status": "ok",
+            },
+            "renewal_governance": {
+                "break_even_far": 2.3,
+                "locked_max_far": 3.5,
+                "needed_extra_far": 0.0,  # stale before lock clamp
+                "feasible_under_locked_far": True,
+                "overloaded_facility_ids": [],
+                "additional_capacity_needed": True,  # bool must NOT coerce to 1.0!
+            },
+        },
+    )
+    ti = next(r for r in res["discipline_reports"] if r["discipline_id"] == "transport_infra_reviewer")
+    rg = next(r for r in res["discipline_reports"] if r["discipline_id"] == "renewal_governance_reviewer")
+    assert ti["receipts"]["green_ratio_deficit_pct"] == pytest.approx(13.0)
+    assert rg["receipts"]["needed_extra_far"] == pytest.approx(0.5)
+    assert rg["receipts"]["additional_capacity_needed"] is None
+    assert "CONFLICT_CAPACITY_VS_E2SFCA_DEFICIT" not in res["conflict_codes"]
+
+    # Non-numeric string on additional_capacity_needed also rejected cleanly without crashing
+    res_str = run_disciplinary_joint_review(
+        parcel_ref="parcel_i6_str",
+        precomputed_receipts={
+            "renewal_governance": {
+                "overloaded_facility_ids": [],
+                "additional_capacity_needed": "not_a_number",
+            }
+        },
+    )
+    rg_str = next(r for r in res_str["discipline_reports"] if r["discipline_id"] == "renewal_governance_reviewer")
+    assert rg_str["receipts"]["additional_capacity_needed"] is None
+    assert "CONFLICT_CAPACITY_VS_E2SFCA_DEFICIT" not in res_str["conflict_codes"]
+
+
+def test_i7_density_conflict_number_free_fallback_summary():
+    """I7: CONFLICT_DENSITY_VS_OFFSITE_SUNLIGHT_OR_FAI emits a number-free fallback sentence
+    when triggered without numeric count/max_fai values."""
+    arb = chief_planner_arbitration([
+        {
+            "discipline_id": "statutory_zoning_reviewer",
+            "status": "blocked",
+            "receipts": {
+                "offsite_sunlight_status": "blocked",
+                "offsite_sunlight_worsened_count": None,
+            },
+            "findings": [],
+            "missing_inputs": [],
+        },
+        {
+            "discipline_id": "urban_design_critic_reviewer",
+            "status": "insufficient_data",
+            "receipts": {},
+            "findings": [],
+            "missing_inputs": ["buildings"],
+        },
+        {
+            "discipline_id": "transport_infra_reviewer",
+            "status": "insufficient_data",
+            "receipts": {},
+            "findings": [],
+            "missing_inputs": ["underground_params"],
+        },
+        {
+            "discipline_id": "renewal_governance_reviewer",
+            "status": "insufficient_data",
+            "receipts": {},
+            "findings": [],
+            "missing_inputs": ["proforma_params"],
+        },
+    ])
+    assert "CONFLICT_DENSITY_VS_OFFSITE_SUNLIGHT_OR_FAI" in arb["conflict_codes"]
+    assert "日照" in arb["executive_summary"] or "风" in arb["executive_summary"]
+    assert _extract_numeric_tokens(arb["executive_summary"]) == []
+    assert arb["verifier5_audit"]["fabricated_number_count"] == 0
+    assert arb["verifier5_audit"]["contradiction_count"] == 0
+
+
+def test_m8_m9_m10_oversized_limit_bool_parcel_ref_and_none_fai_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """M8: >4300-digit limit string raises StoreError(400); M9: bool parcel_ref raises StoreError(400);
+    M10: None max_fai/mean_fai in wind results do not raise TypeError during finding formatting."""
+    import desktop.backend.harness_cognition.joint_review as jr_mod
+
+    store = DisciplinaryReviewStore(tmp_path, "proj_l6f_minor")
+
+    # M8: 5000-digit string must raise StoreError("INVALID_LIMIT", 400), NOT raw ValueError
+    with pytest.raises(StoreError) as exc_m8:
+        store.list_boards(limit="9" * 5000)  # type: ignore[arg-type]
+    assert exc_m8.value.code == "INVALID_LIMIT"
+    assert exc_m8.value.status_code == 400
+
+    # M9: bool parcel_ref must raise StoreError("INVALID_PARCEL_REF", 400)
+    with pytest.raises(StoreError) as exc_m9:
+        store.save_board(parcel_ref=True, request_payload={}, result={})  # type: ignore[arg-type]
+    assert exc_m9.value.code == "INVALID_PARCEL_REF"
+    assert exc_m9.value.status_code == 400
+
+    # M10: None max_fai (blocked) and None mean_fai (moderate) must not crash formatting
+    monkeypatch.setattr(
+        jr_mod,
+        "solve_wind_ventilation_corridor",
+        lambda *a, **kw: {
+            "status": "blocked",
+            "max_fai": None,
+            "mean_fai": None,
+            "stagnation_cell_count": 2,
+            "ventilation_tier": "wind_blocking",
+            "wind_blocking_building_ids": ["b1"],
+            "overlay_geojson": {"type": "FeatureCollection", "features": []},
+        },
+    )
+    res_blk = run_disciplinary_joint_review(wind_params={"prevailing_wind_dir_deg": 180.0})
+    ti_blk = next(r for r in res_blk["discipline_reports"] if r["discipline_id"] == "transport_infra_reviewer")
+    assert ti_blk["status"] == "blocked"
+    assert any(f["code"] == "WIND_VENTILATION_BLOCKED" for f in ti_blk["findings"])
+
+    monkeypatch.setattr(
+        jr_mod,
+        "solve_wind_ventilation_corridor",
+        lambda *a, **kw: {
+            "status": "ok",
+            "max_fai": None,
+            "mean_fai": None,
+            "stagnation_cell_count": 0,
+            "ventilation_tier": "moderate",
+            "wind_blocking_building_ids": [],
+            "overlay_geojson": {"type": "FeatureCollection", "features": []},
+        },
+    )
+    res_mod = run_disciplinary_joint_review(wind_params={"prevailing_wind_dir_deg": 180.0})
+    ti_mod = next(r for r in res_mod["discipline_reports"] if r["discipline_id"] == "transport_infra_reviewer")
+    assert ti_mod["status"] == "warning"
+    assert any(f["code"] == "WIND_VENTILATION_MODERATE" for f in ti_mod["findings"])
+
+
