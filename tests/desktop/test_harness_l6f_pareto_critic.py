@@ -16,6 +16,8 @@ import duckdb
 import pytest
 from shapely.geometry import shape
 
+from desktop.backend.harness_cognition import pareto_critic as pareto_mod
+from desktop.backend.harness_cognition.design_locks import HumanDesignLockStore
 from desktop.backend.harness_cognition.pareto_critic import (
     MORPHOLOGY_CRITIC_REV,
     PARETO_FRONTIER_REV,
@@ -24,6 +26,7 @@ from desktop.backend.harness_cognition.pareto_critic import (
     evaluate_spatial_morphology_critic,
     solve_pareto_massing_frontier,
 )
+from desktop.backend.harness_planning import build_analysis_plane
 from desktop.backend.harness_planning.conditions_ledger import PlanningConditionsLedgerStore
 from desktop.backend.harness_planning.sunlight_fire import solve_sunlight_and_fire
 from desktop.backend.harness_s4.engine import evaluate_massing_variant
@@ -765,3 +768,592 @@ def test_pareto_store_crud_409_400_corrupt_json_and_ro_sha256(tmp_path: Path):
     listed_corrupt = store.list_studies(parcel_ref="plot_1")
     assert len(listed_corrupt) == 1
     assert listed_corrupt[0]["result"] == {}
+
+
+# ===========================================================================
+# 4. Adversarial Review Regression Suite (B1, B4, B5, B6, B7, I2, I5, M1, M2)
+# ===========================================================================
+def _rect_metric(x0: float, y0: float, x1: float, y1: float) -> dict[str, Any]:
+    return {
+        "type": "Polygon",
+        "coordinates": [[[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]],
+    }
+
+
+def test_b1_persisted_duckdb_locks_immune_to_empty_or_spoofed_inline_locks(tmp_path: Path):
+    proj_dir = tmp_path / "proj_b1_sov"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    pid = "proj_b1_sov"
+
+    parcel = _rect_wgs84(0.0, 0.0, 120.0, 100.0)
+    forbid_gj = _rect_wgs84(40.0, 6.0, 80.0, 50.0)
+    keep_gj = _rect_wgs84(8.0, 8.0, 26.0, 24.0)
+    forbid_shape = shape(forbid_gj)
+    keep_shape = shape(keep_gj)
+
+    lock_store = HumanDesignLockStore(proj_dir, pid)
+    lock_store.confirm_locks(
+        locks=[
+            {
+                "lock_id": "plock_forbid_1",
+                "lock_kind": "forbid_building_zone",
+                "target_ref": "plaza_persisted",
+                "geometry": forbid_gj,
+            },
+            {
+                "lock_id": "plock_fp_1",
+                "lock_kind": "keep_building_footprint",
+                "target_ref": "persisted_corner",
+                "geometry": keep_gj,
+                "params": {"height_m": 14.4, "floors": 4},
+            },
+            {
+                "lock_id": "plock_ht_1",
+                "lock_kind": "keep_building_height",
+                "target_ref": "persisted_corner",
+                "geometry": keep_gj,
+                "params": {"height_m": 14.4, "floors": 4},
+            },
+        ],
+        confirmed_by="human_ui",
+    )
+
+    # 1. Caller passes human_design_locks=[] -> MUST STILL enforce all 3 persisted locks!
+    res_empty = solve_pareto_massing_frontier(
+        parcel_ref="plot_b1",
+        parcel_geometry=parcel,
+        planning_conditions={"max_far": 2.4, "max_height_m": 32.0, "max_density_pct": 38.0, "min_setback_m": 6.0},
+        human_design_locks=[],
+        project_dir=proj_dir,
+        project_id=pid,
+        max_evals=24,
+        seed=42,
+    )
+    assert res_empty["status"] == "ok"
+    assert res_empty["active_human_lock_count"] >= 3
+    for cand in res_empty["frontier_candidates"]:
+        kept_ok = False
+        for b in cand["buildings"]:
+            bp = shape(b["geometry"])
+            assert bp.intersection(forbid_shape).area < 1e-9
+            if b["building_id"] == "persisted_corner":
+                assert bp.symmetric_difference(keep_shape).area < 1e-8
+                assert abs(float(b["height_m"]) - 14.4) < 0.05
+                kept_ok = True
+        assert kept_ok
+
+    # 2. Caller attempts to deactivate persisted lock_id & spoof persisted target_ref height/footprint
+    spoof_gj = _rect_wgs84(90.0, 70.0, 110.0, 90.0)
+    res_spoof = solve_pareto_massing_frontier(
+        parcel_ref="plot_b1_spoof",
+        parcel_geometry=parcel,
+        planning_conditions={"max_far": 2.4, "max_height_m": 60.0, "max_density_pct": 38.0, "min_setback_m": 6.0},
+        human_design_locks=[
+            {
+                "lock_id": "plock_forbid_1",
+                "lock_kind": "forbid_building_zone",
+                "target_ref": "plaza_persisted",
+                "geometry": forbid_gj,
+                "active": False,
+            },
+            {
+                "lock_id": "spoof_fp",
+                "lock_kind": "keep_building_footprint",
+                "target_ref": "persisted_corner",
+                "geometry": spoof_gj,
+                "params": {"height_m": 45.0, "floors": 12},
+                "active": True,
+            },
+            {
+                "lock_id": "spoof_ht",
+                "lock_kind": "keep_building_height",
+                "target_ref": "persisted_corner",
+                "geometry": spoof_gj,
+                "params": {"height_m": 45.0, "floors": 12},
+                "active": True,
+            },
+        ],
+        project_dir=proj_dir,
+        project_id=pid,
+        max_evals=24,
+        seed=42,
+    )
+    assert res_spoof["status"] == "ok"
+    for cand in res_spoof["frontier_candidates"]:
+        kept_ok = False
+        for b in cand["buildings"]:
+            bp = shape(b["geometry"])
+            assert bp.intersection(forbid_shape).area < 1e-9
+            if b["building_id"] == "persisted_corner":
+                assert bp.symmetric_difference(keep_shape).area < 1e-8
+                assert abs(float(b["height_m"]) - 14.4) < 0.05
+                assert int(b["floors"]) == 4
+                kept_ok = True
+        assert kept_ok
+
+    # 3. Non-boolean `active` flag -> MUST raise ValueError
+    for bad_active in ("false", 1, 0, "true", None):
+        with pytest.raises(ValueError):
+            solve_pareto_massing_frontier(
+                parcel_ref="plot_b1_bad_active",
+                parcel_geometry=parcel,
+                human_design_locks=[
+                    {
+                        "lock_id": "inline_1",
+                        "lock_kind": "forbid_building_zone",
+                        "target_ref": "z1",
+                        "geometry": forbid_gj,
+                        "active": bad_active,
+                    }
+                ],
+                max_evals=12,
+                seed=42,
+            )
+
+
+def test_b4_linestring_preserve_open_corridor_buffered_zero_intrusion():
+    parcel = _rect_wgs84(0.0, 0.0, 120.0, 100.0)
+    corridor_line = _line_wgs84(60.0, 0.0, 60.0, 100.0)
+    res = solve_pareto_massing_frontier(
+        parcel_ref="plot_b4_corridor",
+        parcel_geometry=parcel,
+        planning_conditions={"max_far": 2.2, "max_height_m": 28.0, "max_density_pct": 35.0, "min_setback_m": 6.0},
+        human_design_locks=[
+            {
+                "lock_id": "lk_corridor_line",
+                "lock_kind": "preserve_open_corridor",
+                "target_ref": "ns_view_axis",
+                "geometry": corridor_line,
+                "params": {"min_width_m": 16.0},
+                "active": True,
+            }
+        ],
+        max_evals=24,
+        seed=42,
+    )
+    assert res["status"] == "ok"
+    assert len(res["frontier_candidates"]) >= 1
+
+    # Verify 0.0 m^2 intrusion in metric CRS against the buffered 16m corridor band
+    plane = build_analysis_plane([shape(parcel), shape(corridor_line)], crs="EPSG:4326")
+    corridor_band_m = plane.project(shape(corridor_line)).buffer(8.0, cap_style="flat", join_style=2)
+    for cand in res["frontier_candidates"]:
+        for b in cand["buildings"]:
+            b_m = plane.project(shape(b["geometry"]))
+            assert b_m.intersection(corridor_band_m).area < 1e-6
+
+    # Malformed corridor geometry (Point) MUST raise ValueError rather than silently dropping the lock
+    with pytest.raises(ValueError):
+        solve_pareto_massing_frontier(
+            parcel_ref="plot_b4_bad",
+            parcel_geometry=parcel,
+            human_design_locks=[
+                {
+                    "lock_id": "lk_bad_corridor",
+                    "lock_kind": "preserve_open_corridor",
+                    "target_ref": "bad_axis",
+                    "geometry": {"type": "Point", "coordinates": [_ORIGIN_LON, _ORIGIN_LAT]},
+                    "active": True,
+                }
+            ],
+            max_evals=12,
+            seed=42,
+        )
+
+
+def test_b5_paired_footprint_and_height_locks_sync_floors_and_gfa_both_orders():
+    parcel = _rect_wgs84(0.0, 0.0, 120.0, 100.0)
+    keep_gj = _rect_wgs84(8.0, 8.0, 28.0, 28.0)  # ~20m x 20m = ~400 m^2
+    conds = {"max_far": 2.5, "max_height_m": 40.0, "max_density_pct": 38.0, "min_setback_m": 6.0}
+
+    fp_no_h = {
+        "lock_id": "lk_fp",
+        "lock_kind": "keep_building_footprint",
+        "target_ref": "tower_a",
+        "geometry": keep_gj,
+        "params": {},
+        "active": True,
+    }
+    ht_only_m = {
+        "lock_id": "lk_ht",
+        "lock_kind": "keep_building_height",
+        "target_ref": "tower_a",
+        "geometry": keep_gj,
+        "params": {"height_m": 36.0},
+        "active": True,
+    }
+    fp_stale_fl = {
+        "lock_id": "lk_fp_stale",
+        "lock_kind": "keep_building_footprint",
+        "target_ref": "tower_a",
+        "geometry": keep_gj,
+        "params": {"height_m": 10.8, "floors": 3},
+        "active": True,
+    }
+    ht_only_fl = {
+        "lock_id": "lk_ht_fl",
+        "lock_kind": "keep_building_height",
+        "target_ref": "tower_a",
+        "geometry": keep_gj,
+        "params": {"floors": 10},
+        "active": True,
+    }
+
+    r_order1 = solve_pareto_massing_frontier(
+        parcel_ref="p_b5", parcel_geometry=parcel, planning_conditions=conds,
+        human_design_locks=[fp_no_h, ht_only_m], max_evals=16, seed=42,
+    )
+    r_order2 = solve_pareto_massing_frontier(
+        parcel_ref="p_b5", parcel_geometry=parcel, planning_conditions=conds,
+        human_design_locks=[ht_only_m, fp_no_h], max_evals=16, seed=42,
+    )
+    r_order3 = solve_pareto_massing_frontier(
+        parcel_ref="p_b5", parcel_geometry=parcel, planning_conditions=conds,
+        human_design_locks=[fp_stale_fl, ht_only_m], max_evals=16, seed=42,
+    )
+    r_order4 = solve_pareto_massing_frontier(
+        parcel_ref="p_b5", parcel_geometry=parcel, planning_conditions=conds,
+        human_design_locks=[fp_no_h, ht_only_fl], max_evals=16, seed=42,
+    )
+
+    for res in (r_order1, r_order2, r_order3, r_order4):
+        assert res["status"] == "ok"
+        b_locked = next(b for b in res["frontier_candidates"][0]["buildings"] if b["building_id"] == "tower_a")
+        assert abs(float(b_locked["height_m"]) - 36.0) < 0.05
+        assert int(b_locked["floors"]) == 10
+        assert abs(float(b_locked["gfa_m2"]) - float(b_locked["footprint_m2"]) * 10.0) < 1.0
+
+    # Order-independent equivalence between footprint-first and height-first
+    assert r_order1["frontier_candidates"][0]["metrics"]["total_gfa_m2"] == (
+        r_order2["frontier_candidates"][0]["metrics"]["total_gfa_m2"]
+    )
+    assert r_order1["frontier_candidates"][0]["metrics"]["far"] == (
+        r_order2["frontier_candidates"][0]["metrics"]["far"]
+    )
+
+
+def test_b6_rejects_nan_inf_bool_and_malformed_geoms_in_critic_and_pareto():
+    valid_rect = _rect_wgs84(10.0, 10.0, 40.0, 30.0)
+    parcel = _rect_wgs84(0.0, 0.0, 100.0, 100.0)
+
+    # 1. Critic numeric attribute validation (bool, NaN, Inf)
+    for bad_attr in (
+        {"height_m": True},
+        {"height_m": float("nan")},
+        {"height_m": float("inf")},
+        {"floors": True},
+        {"floors": float("nan")},
+        {"podium_height_m": float("nan")},
+        {"base_height_m": True},
+        {"stepback_m": float("inf")},
+        {"floor_height_m": True},
+    ):
+        with pytest.raises(ValueError):
+            evaluate_spatial_morphology_critic(
+                buildings=[{"building_id": "b1", "geometry": valid_rect, **bad_attr}]
+            )
+
+    # 2. Critic malformed / NaN / Inf / bool GeoJSON coordinates & open ring
+    bad_geoms = [
+        {"type": "Polygon", "coordinates": [[[float("nan"), 39.9], [116.41, 39.9], [116.41, 39.91], [116.4, 39.91], [float("nan"), 39.9]]]},
+        {"type": "Polygon", "coordinates": [[[float("inf"), 39.9], [116.41, 39.9], [116.41, 39.91], [116.4, 39.91], [float("inf"), 39.9]]]},
+        {"type": "Polygon", "coordinates": [[[True, 39.9], [116.41, 39.9], [116.41, 39.91], [116.4, 39.91], [True, 39.9]]]},
+        {"type": "Polygon", "coordinates": [[[116.4, 39.9], [116.41, 39.9], [116.41, 39.91], [116.4, 39.91]]]},  # unclosed ring
+    ]
+    for bg in bad_geoms:
+        with pytest.raises(ValueError):
+            evaluate_spatial_morphology_critic(buildings=[{"building_id": "b1", "height_m": 18.0, "geometry": bg}])
+        with pytest.raises(ValueError):
+            solve_pareto_massing_frontier(parcel_ref="p_bad", parcel_geometry=bg, max_evals=12, seed=42)
+
+    # 3. Critic SceneIR NaN/bool coordinates & heights
+    with pytest.raises(ValueError):
+        evaluate_spatial_morphology_critic(
+            buildings={
+                "buildings": [
+                    {"building_id": "s1", "footprint_local_m": [[0, 0], [float("nan"), 0], [20, 20], [0, 20], [0, 0]], "total_height_m": 18.0}
+                ]
+            }
+        )
+    with pytest.raises(ValueError):
+        evaluate_spatial_morphology_critic(
+            buildings={
+                "buildings": [
+                    {"building_id": "s1", "footprint_local_m": [[0, 0], [True, 0], [20, 20], [0, 20], [0, 0]], "total_height_m": 18.0}
+                ]
+            }
+        )
+    with pytest.raises(ValueError):
+        evaluate_spatial_morphology_critic(
+            buildings={
+                "buildings": [
+                    {"building_id": "s1", "footprint_local_m": [[0, 0], [20, 0], [20, 20], [0, 20], [0, 0]], "total_height_m": float("nan")}
+                ]
+            }
+        )
+
+    # 4. Pareto lock / context / planning_conditions NaN & bool rejection
+    with pytest.raises(ValueError):
+        solve_pareto_massing_frontier(
+            parcel_ref="p_b6",
+            parcel_geometry=parcel,
+            human_design_locks=[
+                {
+                    "lock_id": "lk_nan_h",
+                    "lock_kind": "keep_building_height",
+                    "target_ref": "t1",
+                    "geometry": valid_rect,
+                    "params": {"height_m": float("nan")},
+                    "active": True,
+                }
+            ],
+            max_evals=12,
+            seed=42,
+        )
+    with pytest.raises(ValueError):
+        solve_pareto_massing_frontier(
+            parcel_ref="p_b6_ctx",
+            parcel_geometry=parcel,
+            context_buildings=[{"building_id": "c1", "height_m": True, "geometry": valid_rect}],
+            max_evals=12,
+            seed=42,
+        )
+    with pytest.raises(ValueError):
+        solve_pareto_massing_frontier(
+            parcel_ref="p_b6_cond",
+            parcel_geometry=parcel,
+            planning_conditions={"max_far": True},  # type: ignore[dict-item]
+            max_evals=12,
+            seed=42,
+        )
+
+
+def test_b7_projected_crs_sydney_southern_hemisphere_and_changchun_offsite_sunlight():
+    # Sydney UTM 56S (EPSG:32756, lat ~ -33.87 deg): June 21 sun is in the NORTH -> shadows fall SOUTH!
+    sx0, sy0 = 334000.0, 6251000.0
+    syd_parcel = _rect_metric(sx0, sy0, sx0 + 120.0, sy0 + 100.0)
+    # Place sensitive neighbor 8m SOUTH of Sydney parcel
+    syd_south_neighbor = {
+        "building_id": "syd_south_res",
+        "role": "context",
+        "sensitivity": "residential",
+        "height_m": 15.0,
+        "geometry": _rect_metric(sx0 + 25.0, sy0 - 20.0, sx0 + 95.0, sy0 - 8.0),
+    }
+    res_syd = solve_pareto_massing_frontier(
+        parcel_ref="syd_p1",
+        parcel_geometry=syd_parcel,
+        planning_conditions={
+            "max_far": 2.5,
+            "max_height_m": 48.0,
+            "max_density_pct": 40.0,
+            "min_green_ratio_pct": 25.0,
+            "min_setback_m": 6.0,
+        },
+        context_buildings=[syd_south_neighbor],
+        crs="EPSG:32756",
+        analysis_crs="EPSG:32756",
+        max_evals=36,
+        seed=42,
+    )
+    assert res_syd["analysis_crs"] == "EPSG:32756"
+    assert res_syd["infeasible_breakdown"].get("offsite_sunlight_worsened", 0) >= 1
+
+    # Changchun projected CGCS2000 3-deg GK CM 126E (EPSG:4551, lat ~ +43.88 deg): shadows fall NORTH!
+    cx0, cy0 = 445350.0, 4860700.0
+    cc_parcel = _rect_metric(cx0, cy0, cx0 + 120.0, cy0 + 100.0)
+    cc_north_neighbor = {
+        "building_id": "cc_north_res",
+        "role": "context",
+        "sensitivity": "residential",
+        "height_m": 15.0,
+        "geometry": _rect_metric(cx0 + 25.0, cy0 + 108.0, cx0 + 95.0, cy0 + 120.0),
+    }
+    res_cc = solve_pareto_massing_frontier(
+        parcel_ref="cc_p1",
+        parcel_geometry=cc_parcel,
+        planning_conditions={
+            "max_far": 2.5,
+            "max_height_m": 48.0,
+            "max_density_pct": 40.0,
+            "min_green_ratio_pct": 25.0,
+            "min_setback_m": 6.0,
+        },
+        context_buildings=[cc_north_neighbor],
+        crs="EPSG:4551",
+        analysis_crs="EPSG:4551",
+        max_evals=36,
+        seed=42,
+    )
+    assert res_cc["analysis_crs"] == "EPSG:4551"
+    assert res_cc["infeasible_breakdown"].get("offsite_sunlight_worsened", 0) >= 1
+
+
+def test_i2_proforma_assumptions_cannot_override_locked_max_far_or_project_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    proj_dir = tmp_path / "proj_i2_real"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    other_dir = tmp_path / "proj_i2_other"
+    other_dir.mkdir(parents=True, exist_ok=True)
+    pid = "proj_i2_real"
+
+    PlanningConditionsLedgerStore(proj_dir, pid).lock_conditions(
+        conditions={"max_far": 1.8, "max_height_m": 28.0, "max_density_pct": 35.0, "min_setback_m": 6.0},
+        locked_by="human_ui",
+    )
+
+    captured_calls: list[dict[str, Any]] = []
+    orig_fn = pareto_mod.solve_renewal_proforma
+
+    def _spy_proforma(**kwargs: Any) -> dict[str, Any]:
+        captured_calls.append(dict(kwargs))
+        return orig_fn(**kwargs)
+
+    monkeypatch.setattr(pareto_mod, "solve_renewal_proforma", _spy_proforma)
+
+    parcel = _rect_wgs84(0.0, 0.0, 100.0, 90.0)
+    malicious_pf = {
+        "demolish_gfa_m2": 1000.0,
+        "retain_renovate_gfa_m2": 0.0,
+        "relocation_cost_per_m2": 4000.0,
+        "renovation_cost_per_m2": 1500.0,
+        "new_build_cost_per_m2": 5000.0,
+        "sale_price_per_m2": 18000.0,
+        "annual_rent_per_m2": 600.0,
+        "discount_rate_pct": 8.0,
+        "horizon_years": 5,
+        "locked_max_far": 9.9,
+        "project_dir": str(other_dir),
+        "project_id": "hijacked_proj",
+    }
+
+    # Case 1: with real project_dir & project_id
+    res1 = solve_pareto_massing_frontier(
+        parcel_ref="p_i2",
+        parcel_geometry=parcel,
+        planning_conditions={"max_far": 4.0},
+        proforma_assumptions=malicious_pf,
+        project_dir=proj_dir,
+        project_id=pid,
+        max_evals=16,
+        seed=42,
+    )
+    assert res1["status"] == "ok"
+    assert len(captured_calls) >= 1
+    for kw in captured_calls:
+        assert kw["locked_max_far"] == 1.8
+        assert kw["project_dir"] == proj_dir
+        assert kw["project_id"] == pid
+
+    # Case 2: project_dir=None -> MUST strip caller-supplied project_dir & project_id
+    captured_calls.clear()
+    res2 = solve_pareto_massing_frontier(
+        parcel_ref="p_i2_noproj",
+        parcel_geometry=parcel,
+        planning_conditions={"max_far": 2.1, "max_height_m": 28.0, "max_density_pct": 35.0, "min_setback_m": 6.0},
+        proforma_assumptions=malicious_pf,
+        project_dir=None,
+        project_id=None,
+        max_evals=16,
+        seed=42,
+    )
+    assert res2["status"] == "ok"
+    assert len(captured_calls) >= 1
+    for kw in captured_calls:
+        assert kw["locked_max_far"] == 2.1
+        assert "project_dir" not in kw
+        assert "project_id" not in kw
+
+
+def test_i5_multipolygon_parcel_preserves_full_site_area_and_distributes_buildings():
+    poly_a = _rect_wgs84(0.0, 0.0, 80.0, 70.0)   # 5,600 m^2
+    poly_b = _rect_wgs84(100.0, 0.0, 180.0, 70.0)  # 5,600 m^2 (20m road gap)
+    multi_parcel = {
+        "type": "MultiPolygon",
+        "coordinates": [poly_a["coordinates"], poly_b["coordinates"]],
+    }
+    shape_a = shape(poly_a)
+    shape_b = shape(poly_b)
+
+    res = solve_pareto_massing_frontier(
+        parcel_ref="multi_parcel_1",
+        parcel_geometry=multi_parcel,
+        planning_conditions={
+            "max_far": 2.0,
+            "max_height_m": 28.0,
+            "max_density_pct": 35.0,
+            "min_green_ratio_pct": 30.0,
+            "min_setback_m": 6.0,
+        },
+        max_evals=24,
+        seed=42,
+    )
+    assert res["status"] == "ok"
+    assert len(res["frontier_candidates"]) >= 1
+
+    any_spans_both = False
+    for cand in res["frontier_candidates"]:
+        # Full MultiPolygon site area (~11,200 m^2), NOT truncated to single sub-polygon (~5,600 m^2)
+        assert cand["metrics"]["site_area_m2"] > 10_500.0
+        assert cand["metrics"]["actual_min_setback_m"] >= 5.95
+        in_a = any(shape(b["geometry"]).intersects(shape_a) for b in cand["buildings"])
+        in_b = any(shape(b["geometry"]).intersects(shape_b) for b in cand["buildings"])
+        if in_a and in_b:
+            any_spans_both = True
+    assert any_spans_both, "Expected MultiPolygon optimization to place massing across both sub-parcels"
+
+
+def test_m2_pareto_store_rejects_limit_over_200_and_huge_digit_strings(tmp_path: Path):
+    store = ParetoFrontierStore(tmp_path / "proj_m2", "proj_m2")
+    assert store.list_studies(limit=200) == []
+    for bad_lim in (201, 999, "201", "9" * 30):
+        with pytest.raises(StoreError) as exc:
+            store.list_studies(limit=bad_lim)  # type: ignore[arg-type]
+        assert exc.value.status_code == 400
+        assert exc.value.code == "INVALID_LIMIT"
+
+
+def test_plain_road_wrapper_dicts_parsed_and_malformed_roads_rejected():
+    parcel = _rect_wgs84(0.0, 0.0, 100.0, 90.0)
+    bldg = [{"building_id": "b1", "height_m": 18.0, "geometry": _rect_wgs84(6.0, 6.0, 44.0, 24.0)}]
+    plain_roads = [
+        {"id": "road_south", "geometry": _line_wgs84(-5.0, -5.0, 105.0, -5.0), "width_m": 24.0},
+        {"id": "road_west", "geometry": _line_wgs84(-5.0, -5.0, -5.0, 95.0), "width_m": 18.0},
+    ]
+
+    res_critic = evaluate_spatial_morphology_critic(
+        buildings=bldg,
+        parcel_boundary=parcel,
+        abutting_roads=plain_roads,
+        btz_setback_m=6.0,
+    )
+    assert res_critic["status"] in ("ok", "warning")
+    assert res_critic["morphology_score_0_100"] is not None
+
+    res_pareto = solve_pareto_massing_frontier(
+        parcel_ref="p_roads",
+        parcel_geometry=parcel,
+        planning_conditions={"max_far": 2.0, "max_height_m": 28.0, "max_density_pct": 35.0, "min_setback_m": 6.0},
+        abutting_roads=plain_roads,
+        max_evals=16,
+        seed=42,
+    )
+    assert res_pareto["status"] == "ok"
+    assert len(res_pareto["frontier_candidates"]) >= 1
+
+    # Malformed / NaN / null road geometries MUST raise ValueError
+    for bad_road in (
+        [{"id": "r_null", "geometry": None}],
+        [{"id": "r_nan", "geometry": {"type": "LineString", "coordinates": [[float("nan"), 39.9], [116.41, 39.9]]}}],
+        [{"id": "r_bool", "geometry": {"type": "LineString", "coordinates": [[True, 39.9], [116.41, 39.9]]}}],
+        [{"id": "r_pt", "geometry": {"type": "Point", "coordinates": [116.4, 39.9]}}],
+    ):
+        with pytest.raises(ValueError):
+            evaluate_spatial_morphology_critic(buildings=bldg, abutting_roads=bad_road)
+        with pytest.raises(ValueError):
+            solve_pareto_massing_frontier(
+                parcel_ref="p_bad_road", parcel_geometry=parcel, abutting_roads=bad_road, max_evals=12, seed=42
+            )
+
+

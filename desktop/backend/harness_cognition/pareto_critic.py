@@ -30,6 +30,7 @@ from uuid import uuid4
 
 import duckdb
 import numpy as np
+from pyproj import Transformer
 from shapely import STRtree, affinity, force_2d, make_valid
 from shapely.geometry import LineString, MultiLineString, MultiPolygon, Point, Polygon, box, mapping
 from shapely.geometry.base import BaseGeometry
@@ -104,6 +105,13 @@ _LAYOUT_ORDER: tuple[str, ...] = (
     "row_bars",
 )
 
+ALLOWED_LOCK_KINDS = frozenset({
+    "keep_building_footprint",
+    "keep_building_height",
+    "forbid_building_zone",
+    "preserve_open_corridor",
+})
+
 _NON_BUILDING_KINDS = frozenset({"envelope", "parcel_boundary", "setback"})
 _NON_BUILDING_LAYERS = frozenset({
     "sunlight_shadow",
@@ -131,6 +139,7 @@ def _parse_finite_float(
     *,
     min_val: float | None = None,
     max_val: float | None = None,
+    exclusive_min: float | None = None,
 ) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float, Decimal)):
         raise ValueError(f"{name} 必须为有限数值，不能为布尔值或非数值类型。")
@@ -139,9 +148,131 @@ def _parse_finite_float(
         raise ValueError(f"{name} 必须为有限数值。")
     if min_val is not None and fv < min_val:
         raise ValueError(f"{name} 不得小于 {min_val}: {fv}")
+    if exclusive_min is not None and fv <= exclusive_min:
+        raise ValueError(f"{name} 必须严格大于 {exclusive_min}: {fv}")
     if max_val is not None and fv > max_val:
         raise ValueError(f"{name} 不得大于 {max_val}: {fv}")
     return fv
+
+
+def _parse_opt_finite_float(
+    val: Any,
+    name: str,
+    *,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    exclusive_min: float | None = None,
+) -> float | None:
+    """Strictly parse optional numeric attribute: rejects bool, non-numeric, NaN, and Inf."""
+    if val is None or val == "":
+        return None
+    return _parse_finite_float(
+        val,
+        name,
+        min_val=min_val,
+        max_val=max_val,
+        exclusive_min=exclusive_min,
+    )
+
+
+def _parse_opt_int_attr(
+    val: Any,
+    name: str,
+    *,
+    min_val: int = 1,
+    max_val: int = 300,
+) -> int | None:
+    """Strictly parse optional integer attribute: rejects bool, non-numeric, NaN/Inf, non-integers."""
+    if val is None or val == "":
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, float, Decimal)):
+        raise ValueError(f"{name} 必须为有限整数，不能为布尔值或非数值类型。")
+    fv = float(val)
+    if not math.isfinite(fv) or not fv.is_integer():
+        raise ValueError(f"{name} 必须为有限整数: {val!r}")
+    iv = int(fv)
+    if iv < min_val or iv > max_val:
+        raise ValueError(f"{name} 超出合法区间 [{min_val}, {max_val}]: {iv}")
+    return iv
+
+
+def _check_raw_coords(coords: Any, name: str) -> None:
+    """Recursively reject bools, non-numeric coordinates, and NaN/Inf before Shapely parsing."""
+    if not isinstance(coords, (list, tuple)) or not coords:
+        raise ValueError(f"{name} 坐标为空或格式无效。")
+    first = coords[0]
+    if isinstance(first, (list, tuple)):
+        for sub in coords:
+            _check_raw_coords(sub, name)
+        return
+    if len(coords) < 2:
+        raise ValueError(f"{name} 坐标点至少需要 2 个数值。")
+    for v in coords:
+        if isinstance(v, bool) or not isinstance(v, (int, float, Decimal)):
+            raise ValueError(f"{name} 坐标必须为有限数值（拒绝布尔值/非数值）。")
+        if not math.isfinite(float(v)):
+            raise ValueError(f"{name} 坐标包含非有限数值 (NaN/Inf)。")
+
+
+def _validate_raw_geojson_coords(raw: Any, name: str) -> None:
+    """Recursively inspect raw GeoJSON structures for bool / non-numeric / NaN / Inf coordinates."""
+    if raw is None:
+        return
+    if isinstance(raw, (list, tuple)):
+        for idx, item in enumerate(raw):
+            _validate_raw_geojson_coords(item, f"{name}[{idx}]")
+        return
+    if not isinstance(raw, dict):
+        raise ValueError(f"{name} 必须为 GeoJSON 字典。")
+    gtype = raw.get("type")
+    if gtype == "FeatureCollection":
+        feats = raw.get("features")
+        if not isinstance(feats, (list, tuple)):
+            raise ValueError(f"{name}.features 必须为列表。")
+        for idx, feat in enumerate(feats):
+            _validate_raw_geojson_coords(feat, f"{name}.features[{idx}]")
+        return
+    if gtype == "Feature":
+        geom = raw.get("geometry")
+        if geom is None:
+            raise ValueError(f"{name}.geometry 不能为空。")
+        _validate_raw_geojson_coords(geom, f"{name}.geometry")
+        return
+    if "geometry" in raw and isinstance(raw.get("geometry"), dict):
+        _validate_raw_geojson_coords(raw["geometry"], f"{name}.geometry")
+        return
+    if gtype == "GeometryCollection":
+        geoms = raw.get("geometries")
+        if not isinstance(geoms, (list, tuple)):
+            raise ValueError(f"{name}.geometries 必须为列表。")
+        for idx, g in enumerate(geoms):
+            _validate_raw_geojson_coords(g, f"{name}.geometries[{idx}]")
+        return
+    if "coordinates" in raw:
+        _check_raw_coords(raw["coordinates"], name)
+
+
+def _validate_planning_conditions_strict(raw: Any) -> None:
+    """Reject bool / NaN / Inf / non-numeric planning condition bounds before clamp & sanitize."""
+    if raw is None:
+        return
+    if not isinstance(raw, dict):
+        raise ValueError("planning_conditions 必须为对象字典。")
+    numeric_keys = (
+        "max_far",
+        "min_far",
+        "max_density_pct",
+        "min_green_ratio_pct",
+        "max_height_m",
+        "min_setback_m",
+        "max_demolition_ratio_pct",
+        "site_total_existing_gfa_m2",
+        "existing_parcel_gfa_m2",
+        "parking_per_100m2",
+    )
+    for key in numeric_keys:
+        if key in raw and raw[key] is not None and raw[key] != "":
+            _parse_finite_float(raw[key], f"planning_conditions.{key}")
 
 
 def _opt_float(val: Any) -> float | None:
@@ -212,70 +343,58 @@ def _ensure_valid_poly(
     return None
 
 
-def _ring_to_polygon(ring: Any, holes: Any = None) -> Polygon | None:
+def _ring_to_polygon(
+    ring: Any,
+    holes: Any = None,
+    *,
+    name: str = "footprint_local_m",
+) -> Polygon | None:
+    if ring is None:
+        return None
+    _check_raw_coords(ring, name)
     if not isinstance(ring, (list, tuple)) or len(ring) < 3:
-        return None
-    pts: list[tuple[float, float]] = []
-    for pt in ring:
-        if not isinstance(pt, (list, tuple)) or len(pt) < 2:
-            return None
-        x = _opt_float(pt[0])
-        y = _opt_float(pt[1])
-        if x is None or y is None:
-            return None
-        pts.append((x, y))
-    if len(pts) < 3:
-        return None
+        raise ValueError(f"{name} 至少需要 3 个顶点。")
+    pts: list[tuple[float, float]] = [(float(pt[0]), float(pt[1])) for pt in ring]
     if pts[0] != pts[-1]:
         pts.append(pts[0])
     if len(pts) < 4:
-        return None
+        raise ValueError(f"{name} 无法构成闭合多边形。")
 
     clean_holes: list[list[tuple[float, float]]] = []
-    if isinstance(holes, (list, tuple)):
-        for h in holes:
-            if not isinstance(h, (list, tuple)) or len(h) < 3:
-                continue
-            h_pts: list[tuple[float, float]] = []
-            valid_h = True
-            for pt in h:
-                if not isinstance(pt, (list, tuple)) or len(pt) < 2:
-                    valid_h = False
-                    break
-                x, y = _opt_float(pt[0]), _opt_float(pt[1])
-                if x is None or y is None:
-                    valid_h = False
-                    break
-                h_pts.append((x, y))
-            if valid_h and len(h_pts) >= 3:
-                if h_pts[0] != h_pts[-1]:
-                    h_pts.append(h_pts[0])
-                if len(h_pts) >= 4:
-                    clean_holes.append(h_pts)
+    if holes is not None:
+        if not isinstance(holes, (list, tuple)):
+            raise ValueError(f"{name}.holes 必须为列表。")
+        for h_idx, h in enumerate(holes):
+            _check_raw_coords(h, f"{name}.holes[{h_idx}]")
+            if len(h) < 3:
+                raise ValueError(f"{name}.holes[{h_idx}] 至少需要 3 个顶点。")
+            h_pts = [(float(pt[0]), float(pt[1])) for pt in h]
+            if h_pts[0] != h_pts[-1]:
+                h_pts.append(h_pts[0])
+            if len(h_pts) < 4:
+                raise ValueError(f"{name}.holes[{h_idx}] 无法构成闭合孔洞。")
+            clean_holes.append(h_pts)
+
     poly = Polygon(pts, clean_holes if clean_holes else None)
-    checked = _ensure_valid_poly(poly)
+    checked = _ensure_valid_poly(poly, min_area=1e-4)
     if isinstance(checked, Polygon):
         return checked
     if isinstance(checked, MultiPolygon):
         return max(checked.geoms, key=lambda p: p.area)
-    return None
+    raise ValueError(f"{name} 多边形面积为零或几何无效。")
 
 
-def _ring_to_linestring(coords: Any) -> LineString | None:
+def _ring_to_linestring(coords: Any, *, name: str = "centerline_local_m") -> LineString | None:
+    if coords is None:
+        return None
+    _check_raw_coords(coords, name)
     if not isinstance(coords, (list, tuple)) or len(coords) < 2:
-        return None
-    pts: list[tuple[float, float]] = []
-    for pt in coords:
-        if not isinstance(pt, (list, tuple)) or len(pt) < 2:
-            return None
-        x, y = _opt_float(pt[0]), _opt_float(pt[1])
-        if x is None or y is None:
-            return None
-        pts.append((x, y))
-    if len(pts) < 2:
-        return None
+        raise ValueError(f"{name} 至少需要 2 个顶点。")
+    pts: list[tuple[float, float]] = [(float(pt[0]), float(pt[1])) for pt in coords]
     line = LineString(pts)
-    return line if (not line.is_empty and line.length > 0.1) else None
+    if line.is_empty or line.length <= 0.0:
+        raise ValueError(f"{name} 折线长度必须大于 0。")
+    return line
 
 
 def _prop_get(item: dict[str, Any], *keys: str) -> Any:
@@ -290,22 +409,62 @@ def _prop_get(item: dict[str, Any], *keys: str) -> Any:
     return None
 
 
+def _prop_get_validated_float(
+    item: dict[str, Any],
+    keys: tuple[str, ...],
+    prefix: str,
+    *,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    exclusive_min: float | None = None,
+) -> float | None:
+    """Validate ALL present non-None alias keys against bool/NaN/Inf and return first by priority."""
+    props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
+    chosen: float | None = None
+    for k in keys:
+        if k in item and item[k] is not None and item[k] != "":
+            fv = _parse_finite_float(
+                item[k],
+                f"{prefix}.{k}",
+                min_val=min_val,
+                max_val=max_val,
+                exclusive_min=exclusive_min,
+            )
+            if chosen is None:
+                chosen = fv
+    for k in keys:
+        if k in props and props[k] is not None and props[k] != "":
+            fv = _parse_finite_float(
+                props[k],
+                f"{prefix}.properties.{k}",
+                min_val=min_val,
+                max_val=max_val,
+                exclusive_min=exclusive_min,
+            )
+            if chosen is None:
+                chosen = fv
+    return chosen
+
+
 def _extract_road_lines(raw_roads: Any) -> list[LineString]:
     if raw_roads is None:
         return []
     items: list[Any]
     if isinstance(raw_roads, dict):
         if raw_roads.get("type") == "FeatureCollection":
-            items = list(raw_roads.get("features") or [])
+            feats = raw_roads.get("features")
+            if not isinstance(feats, (list, tuple)):
+                raise ValueError("abutting_roads.features 必须为列表。")
+            items = list(feats)
         else:
             items = [raw_roads]
     elif isinstance(raw_roads, (list, tuple)):
         items = list(raw_roads)
     else:
-        return []
+        raise ValueError("abutting_roads 必须为折线列表或 GeoJSON FeatureCollection。")
 
     lines: list[LineString] = []
-    for item in items:
+    for idx, item in enumerate(items):
         if isinstance(item, LineString):
             if not item.is_empty and item.length > 0.0:
                 lines.append(force_2d(item))
@@ -316,19 +475,26 @@ def _extract_road_lines(raw_roads: Any) -> list[LineString]:
                     lines.append(force_2d(sub))
             continue
         if not isinstance(item, dict):
-            continue
+            raise ValueError(f"abutting_roads[{idx}] 必须为字典或折线几何。")
         if "centerline_local_m" in item:
-            ln = _ring_to_linestring(item.get("centerline_local_m"))
+            ln = _ring_to_linestring(
+                item.get("centerline_local_m"),
+                name=f"abutting_roads[{idx}].centerline_local_m",
+            )
             if ln is not None:
                 lines.append(ln)
             continue
-        try:
-            geoms = extract_geometries(
-                item,
-                allowed_kinds=("LineString", "MultiLineString", "Polygon", "MultiPolygon"),
-            )
-        except Exception:
-            continue
+        if "geometry" in item and item.get("type") not in ("Feature", "FeatureCollection"):
+            geom_raw = item["geometry"]
+            if geom_raw is None:
+                raise ValueError(f"abutting_roads[{idx}].geometry 不能为空。")
+        else:
+            geom_raw = item
+        _validate_raw_geojson_coords(geom_raw, f"abutting_roads[{idx}]")
+        geoms = extract_geometries(
+            geom_raw,
+            allowed_kinds=("LineString", "MultiLineString", "Polygon", "MultiPolygon"),
+        )
         for g in geoms:
             if isinstance(g, LineString) and g.length > 0.0:
                 lines.append(g)
@@ -677,25 +843,27 @@ def _evaluate_spatial_morphology_metric(
     bldg_union = unary_union([u["geom"] for u in grouped])
     roads_list = roads_m or []
 
-    parcel_poly: Polygon | None = None
+    parcel_polys: list[Polygon] = []
     if isinstance(parcel_m, Polygon):
-        parcel_poly = parcel_m
+        parcel_polys = [parcel_m]
     elif isinstance(parcel_m, MultiPolygon) and parcel_m.geoms:
-        parcel_poly = max(parcel_m.geoms, key=lambda p: p.area)
+        parcel_polys = [p for p in parcel_m.geoms if not p.is_empty and p.area > 1e-4]
 
     frontage_edges: list[LineString] = []
     corner_pts: list[Point] = []
     edge_band_m = btz_setback_m + 8.0
     corner_band_m = math.sqrt(2.0) * btz_setback_m + 8.5
 
-    if parcel_poly is not None:
-        ext_coords = list(parcel_poly.exterior.coords)
+    if parcel_polys:
         parcel_segs: list[LineString] = []
-        for i in range(len(ext_coords) - 1):
-            seg = LineString([ext_coords[i], ext_coords[i + 1]])
-            if seg.length >= 2.0:
-                parcel_segs.append(seg)
-        all_corners = _extract_corner_points(parcel_poly)
+        all_corners: list[Point] = []
+        for p_sub in parcel_polys:
+            ext_coords = list(p_sub.exterior.coords)
+            for i in range(len(ext_coords) - 1):
+                seg = LineString([ext_coords[i], ext_coords[i + 1]])
+                if seg.length >= 2.0:
+                    parcel_segs.append(seg)
+            all_corners.extend(_extract_corner_points(p_sub))
         if roads_list:
             road_union = unary_union(roads_list)
             road_facing = [s for s in parcel_segs if float(s.distance(road_union)) <= 25.0]
@@ -961,9 +1129,11 @@ def _evaluate_spatial_morphology_metric(
             courtyard_score = 90.0 + min(10.0, ((min_aspect - 1.0) / 0.5) * 10.0)
         else:
             courtyard_score = max(78.0, 100.0 - (min_aspect - 2.5) * 4.0)
-    elif parcel_poly is not None:
-        open_area = max(0.0, float(parcel_poly.area) - float(bldg_union.area))
-        eff_yard_w = open_area / max(float(parcel_poly.exterior.length), 1.0) * 2.0
+    elif parcel_polys:
+        tot_parcel_area = sum(float(p.area) for p in parcel_polys)
+        tot_parcel_perim = sum(float(p.exterior.length) for p in parcel_polys)
+        open_area = max(0.0, tot_parcel_area - float(bldg_union.area))
+        eff_yard_w = open_area / max(tot_parcel_perim, 1.0) * 2.0
         min_aspect = eff_yard_w / max(mean_h, 1.0)
         if min_aspect < 0.50:
             courtyard_score = max(35.0, min(62.0, 35.0 + (min_aspect / 0.50) * 27.0))
@@ -1089,29 +1259,64 @@ def _parse_building_inputs_for_critic(
         bid = str(
             _prop_get(item, "building_id", "feature_ref", "id") or f"bldg_{idx + 1}"
         ).strip()
+        prefix = f"buildings[{idx}]"
 
-        raw_h = _opt_float(_prop_get(item, "total_height_m", "height_m", "height"))
-        floors = _opt_float(_prop_get(item, "total_floors", "top_floors", "floors"))
-        fl_h = _opt_float(_prop_get(item, "floor_height_m")) or 3.2
+        raw_h = _prop_get_validated_float(
+            item, ("total_height_m", "height_m", "height"), prefix, min_val=0.0, max_val=1000.0
+        )
+        floors = _prop_get_validated_float(
+            item, ("total_floors", "top_floors", "floors"), prefix, min_val=0.0, max_val=300.0
+        )
+        fl_h_opt = _prop_get_validated_float(
+            item, ("floor_height_m",), prefix, exclusive_min=0.0, max_val=20.0
+        )
+        fl_h = fl_h_opt if fl_h_opt is not None else 3.2
         if raw_h is None or raw_h <= 0.0:
             if floors is not None and floors > 0.0:
                 raw_h = floors * fl_h
             else:
                 raw_h = 12.0  # geometric fallback when height attribute omitted on a valid footprint
 
-        base_h = _opt_float(_prop_get(item, "base_height_m")) or 0.0
-        podium_h = _opt_float(_prop_get(item, "podium_height_m"))
-        podium_fl = _opt_float(_prop_get(item, "podium_floors"))
-        tower_fl = _opt_float(_prop_get(item, "tower_floors"))
-        stepback_m = _opt_float(_prop_get(item, "stepback_m")) or 0.0
+        base_h_opt = _prop_get_validated_float(
+            item, ("base_height_m",), prefix, min_val=0.0, max_val=1000.0
+        )
+        base_h = base_h_opt if base_h_opt is not None else 0.0
+        podium_h = _prop_get_validated_float(
+            item, ("podium_height_m",), prefix, min_val=0.0, max_val=1000.0
+        )
+        podium_fl = _prop_get_validated_float(
+            item, ("podium_floors",), prefix, min_val=0.0, max_val=300.0
+        )
+        tower_fl = _prop_get_validated_float(
+            item, ("tower_floors",), prefix, min_val=0.0, max_val=300.0
+        )
+        stepback_opt = _prop_get_validated_float(
+            item, ("stepback_m",), prefix, min_val=0.0, max_val=200.0
+        )
+        stepback_m = stepback_opt if stepback_opt is not None else 0.0
+
+        tower_geom_raw = _prop_get(item, "tower_geometry")
+        if tower_geom_raw is not None:
+            _validate_raw_geojson_coords(tower_geom_raw, f"{prefix}.tower_geometry")
+        tower_local_raw = _prop_get(item, "tower_footprint_local_m")
+        if tower_local_raw is not None:
+            _check_raw_coords(tower_local_raw, f"{prefix}.tower_footprint_local_m")
+
         has_podium_tower = bool(
             (podium_h is not None and 0.0 < podium_h < raw_h - 0.5)
             or (podium_fl is not None and podium_fl > 0 and tower_fl is not None and tower_fl > 0)
-            or _prop_get(item, "tower_geometry", "tower_footprint_local_m") is not None
+            or tower_geom_raw is not None
+            or tower_local_raw is not None
         )
 
         if mode == "local_metric":
-            poly = _ring_to_polygon(item.get("footprint_local_m"), item.get("holes_local_m"))
+            if item.get("footprint_local_m") is None:
+                continue
+            poly = _ring_to_polygon(
+                item.get("footprint_local_m"),
+                item.get("holes_local_m"),
+                name=f"{prefix}.footprint_local_m",
+            )
             if poly is None:
                 continue
             parsed.append({
@@ -1124,18 +1329,28 @@ def _parse_building_inputs_for_critic(
                 "stepback_m": max(0.0, float(stepback_m)),
             })
         else:
-            geom_raw = item.get("geometry") if "geometry" in item else item
+            if "geometry" in item:
+                geom_raw = item["geometry"]
+                if geom_raw is None:
+                    continue
+            elif "coordinates" in item or item.get("type") in (
+                "Polygon",
+                "MultiPolygon",
+                "Feature",
+                "FeatureCollection",
+            ):
+                geom_raw = item
+            else:
+                continue
             if not isinstance(geom_raw, dict):
-                continue
-            try:
-                geoms = extract_geometries(geom_raw, allowed_kinds=("Polygon", "MultiPolygon"))
-            except Exception:
-                continue
+                raise ValueError(f"{prefix}.geometry 必须为 GeoJSON 字典。")
+            _validate_raw_geojson_coords(geom_raw, f"{prefix}.geometry")
+            geoms = extract_geometries(geom_raw, allowed_kinds=("Polygon", "MultiPolygon"))
             if not geoms:
-                continue
+                raise ValueError(f"{prefix}.geometry 缺少有效多边形几何。")
             g = _ensure_valid_poly(unary_union(geoms) if len(geoms) > 1 else geoms[0])
             if g is None:
-                continue
+                raise ValueError(f"{prefix}.geometry 面积为零或无效。")
             parsed.append({
                 "building_id": bid,
                 "wgs_geom": g,
@@ -1175,6 +1390,12 @@ def evaluate_spatial_morphology_critic(
         buildings, parcel_boundary, abutting_roads
     )
     if not parsed:
+        # Still validate caller-supplied parcel_boundary / abutting_roads so NaN/Inf/bool never silently pass
+        if eff_parcel is not None and mode == "geographic":
+            _validate_raw_geojson_coords(eff_parcel, "parcel_boundary")
+            extract_geometries(eff_parcel, allowed_kinds=("Polygon", "MultiPolygon"))
+        if eff_roads is not None:
+            _extract_road_lines(eff_roads)
         return _evaluate_spatial_morphology_metric(
             units=[],
             parcel_m=None,
@@ -1204,12 +1425,13 @@ def evaluate_spatial_morphology_critic(
     # Geographic / GeoJSON CRS mode -> project onto ONE unified metric plane
     parcel_wgs: Polygon | MultiPolygon | None = None
     if eff_parcel is not None:
-        try:
-            p_geoms = extract_geometries(eff_parcel, allowed_kinds=("Polygon", "MultiPolygon"))
-            if p_geoms:
-                parcel_wgs = _ensure_valid_poly(unary_union(p_geoms) if len(p_geoms) > 1 else p_geoms[0])
-        except Exception:
-            parcel_wgs = None
+        _validate_raw_geojson_coords(eff_parcel, "parcel_boundary")
+        p_geoms = extract_geometries(eff_parcel, allowed_kinds=("Polygon", "MultiPolygon"))
+        if not p_geoms:
+            raise ValueError("INVALID_PARCEL_BOUNDARY")
+        parcel_wgs = _ensure_valid_poly(unary_union(p_geoms) if len(p_geoms) > 1 else p_geoms[0])
+        if parcel_wgs is None:
+            raise ValueError("INVALID_PARCEL_BOUNDARY")
     roads_wgs = _extract_road_lines(eff_roads)
 
     geom_pool: list[BaseGeometry] = [u["wgs_geom"] for u in parsed]
@@ -1300,15 +1522,16 @@ def _load_active_human_locks_ro(folder: Path | str | None, project_id: str | Non
     return out
 
 
-def _synthesize_pareto_volumes(
-    parcel_m: Polygon,
+def _synthesize_pareto_volumes_for_zone(
+    parcel_poly_ref: Polygon,
+    main_zone: Polygon,
     buildable_m: BaseGeometry,
     params: dict[str, Any],
     conditions: dict[str, Any],
     *,
-    target_new_fp_m2: float,
+    target_zone_fp_m2: float,
 ) -> list[dict[str, Any]]:
-    """Synthesize articulated, fire-code-aware 3D massing volumes strictly inside `buildable_m`."""
+    """Synthesize articulated, fire-code-aware 3D massing volumes strictly inside a single `main_zone`."""
     layout = params["layout_type"]
     orient_deg = float(params["orientation_deg"])
     podium_fl = int(params["podium_floors"])
@@ -1320,10 +1543,6 @@ def _synthesize_pareto_volumes(
     main_h = main_fl * fl_h
     sep_req = 13.5 if max_h > HIGH_RISE_THRESHOLD_M else (9.5 if main_h > HIGH_RISE_THRESHOLD_M else 6.5)
 
-    parts = _extract_polygons(buildable_m)
-    if not parts:
-        return []
-    main_zone = max(parts, key=lambda p: p.area)
     cx, cy = main_zone.centroid.x, main_zone.centroid.y
     rot_zone = affinity.rotate(main_zone, -orient_deg, origin=(cx, cy)) if orient_deg else main_zone
     minx, miny, maxx, maxy = rot_zone.bounds
@@ -1364,13 +1583,13 @@ def _synthesize_pareto_volumes(
             clipped = w_box.intersection(c_zone)
             if eff_orient:
                 clipped = affinity.rotate(clipped, eff_orient, origin=(cx, cy))
-            clipped = clipped.intersection(buildable_m)
+            clipped = clipped.intersection(main_zone)
             c_polys = _extract_polygons(clipped)
             if c_polys:
                 raw_vols.append((max(c_polys, key=lambda p: p.area), tier, bfl, tfl))
     elif layout == "podium_tower":
         # Articulated podium + edge-aligned recessed tower (ensures <= 3.5m protrusion for GB 50016 §7.2 rescue pad)
-        podium_poly = _scale_polygon_to_area(main_zone, target_new_fp_m2).intersection(buildable_m)
+        podium_poly = _scale_polygon_to_area(main_zone, target_zone_fp_m2).intersection(main_zone)
         p_parts = _extract_polygons(podium_poly)
         if p_parts:
             p0 = max(p_parts, key=lambda p: p.area)
@@ -1379,7 +1598,7 @@ def _synthesize_pareto_volumes(
             if isinstance(pmrr, Polygon):
                 _, p_long, _ = _footprint_orientation_and_dims(p0)
                 if p_long > 56.0:
-                    p0 = _scale_polygon_to_area(p0, p0.area * (54.0 / p_long) ** 2).intersection(buildable_m)
+                    p0 = _scale_polygon_to_area(p0, p0.area * (54.0 / p_long) ** 2).intersection(main_zone)
                     p_parts2 = _extract_polygons(p0)
                     p0 = max(p_parts2, key=lambda p: p.area) if p_parts2 else p0
             if isinstance(p0, Polygon) and p0.area >= 36.0:
@@ -1404,13 +1623,12 @@ def _synthesize_pareto_volumes(
                     top_fl = max(eff_pod_fl + 1, high_fl)
                     raw_vols.append((t0, "tower", eff_pod_fl, top_fl))
     elif layout == "point_towers":
-        side = max(12.0, min(22.0, math.sqrt(max(target_new_fp_m2, 144.0) / 3.0)))
+        side = max(12.0, min(22.0, math.sqrt(max(target_zone_fp_m2, 144.0) / 3.0)))
         gap = max(sep_req + 0.5, side * 0.65)
         nx = max(1, min(3, int((span_x + gap) // (side + gap)) or 1))
         ny = max(1, min(3, int((span_y + gap) // (side + gap)) or 1))
         xs = [minx + (i + 0.5) * span_x / nx for i in range(nx)]
         ys = [miny + (j + 0.5) * span_y / ny for j in range(ny)]
-        idx = 0
         for j, py in enumerate(ys):
             for i, px in enumerate(xs):
                 w_var = side * (1.08 if (i + j) % 2 == 0 else 0.90)
@@ -1419,15 +1637,13 @@ def _synthesize_pareto_volumes(
                 clipped = t_box.intersection(rot_zone)
                 if orient_deg:
                     clipped = affinity.rotate(clipped, orient_deg, origin=(cx, cy))
-                clipped = clipped.intersection(buildable_m)
+                clipped = clipped.intersection(main_zone)
                 c_polys = _extract_polygons(clipped)
                 if c_polys:
-                    # North row taller than south row for solar stepping
                     fl = high_fl if (j == ny - 1 and high_fl > main_fl) else (
                         max(1, main_fl - 1) if (j == 0 and ny > 1 and main_fl > 2) else main_fl
                     )
                     raw_vols.append((max(c_polys, key=lambda p: p.area), "point_tower", 0, fl))
-                    idx += 1
     elif layout == "row_bars":
         bar_depth = max(10.0, min(15.0, span_y * 0.24))
         spacing = max(sep_req + 0.8, bar_depth * 1.15, main_h * 0.85)
@@ -1439,7 +1655,6 @@ def _synthesize_pareto_volumes(
             y1 = min(maxy, y0 + bar_depth)
             if y1 - y0 < 8.0:
                 continue
-            # Split long slabs > 52m into two breezeway-separated wings to avoid mega-wall
             if span_x > 54.0:
                 breezeway = max(sep_req + 0.5, 10.0)
                 half_x = (span_x - breezeway) * 0.5
@@ -1453,29 +1668,28 @@ def _synthesize_pareto_volumes(
                 slab = box(rx0, y0, rx1, y1).intersection(rot_zone)
                 if orient_deg:
                     slab = affinity.rotate(slab, orient_deg, origin=(cx, cy))
-                slab = slab.intersection(buildable_m)
+                slab = slab.intersection(main_zone)
                 c_polys = _extract_polygons(slab)
                 if c_polys:
                     raw_vols.append((max(c_polys, key=lambda p: p.area), "bar", 0, fl))
 
     ground_vols_check = [v for v in raw_vols if v[2] == 0]
     ground_area_check = sum(v[0].area for v in ground_vols_check)
-    if not raw_vols or ground_area_check < max(48.0, 0.30 * target_new_fp_m2):
-        # Clean fallback to S4 deterministic synthesizer when oblique clipping eroded too much footprint
-        fallback = _synthesize_volumes_metric(parcel_m, buildable_m, params, conditions)
+    if not raw_vols or ground_area_check < max(48.0, 0.30 * target_zone_fp_m2):
+        fallback = _synthesize_volumes_metric(parcel_poly_ref, main_zone, params, conditions)
         if fallback and sum(v["footprint_m2"] for v in fallback if v["base_floors"] == 0) > ground_area_check:
             return fallback
         if not raw_vols:
             return fallback
 
-    # Cap total new ground footprint to target_new_fp_m2 while preserving buildable_m containment
+    # Cap total new ground footprint to target_zone_fp_m2 while preserving buildable_m containment
     ground_vols = [v for v in raw_vols if v[2] == 0]
     ground_area = sum(v[0].area for v in ground_vols)
-    if ground_area > target_new_fp_m2 * 1.02 and ground_area > 1e-3:
-        ratio = target_new_fp_m2 / ground_area
+    if ground_area > target_zone_fp_m2 * 1.02 and ground_area > 1e-3:
+        ratio = target_zone_fp_m2 / ground_area
         adjusted: list[tuple[Polygon, str, int, int]] = []
         for poly, tier, bfl, tfl in raw_vols:
-            scaled = _scale_polygon_to_area(poly, poly.area * ratio).intersection(buildable_m)
+            scaled = _scale_polygon_to_area(poly, poly.area * ratio).intersection(main_zone)
             sp = _extract_polygons(scaled)
             if sp:
                 adjusted.append((max(sp, key=lambda x: x.area), tier, bfl, tfl))
@@ -1503,9 +1717,62 @@ def _synthesize_pareto_volumes(
     return volumes
 
 
+def _synthesize_pareto_volumes(
+    parcel_m: Polygon | MultiPolygon,
+    buildable_m: BaseGeometry,
+    params: dict[str, Any],
+    conditions: dict[str, Any],
+    *,
+    target_new_fp_m2: float,
+) -> list[dict[str, Any]]:
+    """Synthesize articulated, fire-code-aware 3D massing volumes across ALL buildable sub-polygons."""
+    parts = sorted(
+        (p for p in _extract_polygons(buildable_m) if p.area >= 36.0),
+        key=lambda p: p.area,
+        reverse=True,
+    )[:6]
+    if not parts:
+        return []
+
+    parcel_poly_ref = (
+        max(parcel_m.geoms, key=lambda p: p.area)
+        if isinstance(parcel_m, MultiPolygon)
+        else parcel_m
+    )
+    if len(parts) == 1:
+        return _synthesize_pareto_volumes_for_zone(
+            parcel_poly_ref,
+            parts[0],
+            buildable_m,
+            params,
+            conditions,
+            target_zone_fp_m2=target_new_fp_m2,
+        )
+
+    total_parts_area = sum(p.area for p in parts)
+    combined: list[dict[str, Any]] = []
+    for part in parts:
+        zone_target = target_new_fp_m2 * (part.area / max(total_parts_area, 1.0))
+        if zone_target < 36.0:
+            continue
+        zone_vols = _synthesize_pareto_volumes_for_zone(
+            parcel_poly_ref,
+            part,
+            buildable_m,
+            params,
+            conditions,
+            target_zone_fp_m2=zone_target,
+        )
+        combined.extend(zone_vols)
+
+    for idx, vol in enumerate(combined, 1):
+        vol["index"] = idx
+    return combined
+
+
 def _check_fire_separation_and_rescue_pad_fast(
     units: list[dict[str, Any]],
-    parcel_m: Polygon,
+    parcel_m: Polygon | MultiPolygon,
 ) -> tuple[bool, bool, float | None]:
     """Fast metric GB 50016 pairwise fire separation + §7.2 high-rise rescue pad verification.
 
@@ -1915,8 +2182,8 @@ def compute_5d_hypervolume(
 ) -> float:
     """Compute deterministic 5D normalized Hypervolume indicator in [0, 1].
 
-    Uses exact analytical HSO slicing for <= 28 Rank-1 points (microseconds, strictly monotone),
-    and deterministic stratified Monte Carlo (`N=4096`) when a front exceeds 28 points.
+    Uses exact analytical HSO slicing for <= 64 Rank-1 points (strictly monotone),
+    and deterministic stratified Monte Carlo (`N=4096`) when a front exceeds 64 points.
     """
     pts = [
         tuple(_clamp(v, 0.0, 1.0) for v in p)
@@ -1981,13 +2248,15 @@ def solve_pareto_massing_frontier(
         else f"pareto_{uuid4().hex[:12]}"
     )
 
-    # 1. Resolve L6-A human-locked planning conditions strictly read-only
+    # 1. Validate caller planning_conditions & resolve L6-A human-locked planning conditions strictly read-only
+    _validate_planning_conditions_strict(planning_conditions)
     eff_cond_raw, locked_meta = resolve_effective_planning_conditions(
         project_dir, project_id, planning_conditions
     )
     eff_cond = sanitize_planning_conditions(eff_cond_raw)
 
     # 2. Parse parcel geometry, locks, context buildings & roads onto ONE unified metric CRS plane
+    _validate_raw_geojson_coords(parcel_geometry, "parcel_geometry")
     try:
         parcel_geoms = extract_geometries(parcel_geometry, allowed_kinds=("Polygon", "MultiPolygon"))
     except Exception as exc:
@@ -1998,92 +2267,185 @@ def solve_pareto_massing_frontier(
     if parcel_wgs is None:
         raise ValueError("INVALID_PARCEL_GEOMETRY")
 
-    # Protected heritage locks
+    # Protected heritage locks (strict geometry validation, never silently swallowed)
     prot_wgs_list: list[BaseGeometry] = []
     if protected_locks is not None:
         prot_items = protected_locks if isinstance(protected_locks, (list, tuple)) else [protected_locks]
-        for item in prot_items:
-            try:
-                raw_g = item.get("geometry", item) if isinstance(item, dict) else item
-                prot_wgs_list.extend(extract_geometries(raw_g, allowed_kinds=("Polygon", "MultiPolygon")))
-            except Exception:
-                continue
+        for idx, item in enumerate(prot_items):
+            raw_g = item.get("geometry", item) if isinstance(item, dict) else item
+            _validate_raw_geojson_coords(raw_g, f"protected_locks[{idx}]")
+            gs = extract_geometries(raw_g, allowed_kinds=("Polygon", "MultiPolygon"))
+            if not gs:
+                raise ValueError(f"protected_locks[{idx}] 缺少有效多边形几何。")
+            prot_wgs_list.extend(gs)
 
-    # Human design locks (use explicit list if supplied; else read-only check DuckDB)
-    raw_locks = (
-        list(human_design_locks)
-        if human_design_locks is not None
-        else _load_active_human_locks_ro(project_dir, project_id)
-    )
-    active_locks = [lk for lk in raw_locks if isinstance(lk, dict) and lk.get("active", True)]
+    # Human design locks — C7 Sovereignty: ALWAYS load persisted DuckDB locks first and merge inline additively!
+    persisted_locks = _load_active_human_locks_ro(project_dir, project_id)
+    persisted_lock_ids = {str(lk["lock_id"]) for lk in persisted_locks if lk.get("lock_id")}
+    merged_locks: list[dict[str, Any]] = [dict(lk, _persisted=True) for lk in persisted_locks]
+
+    if human_design_locks is not None:
+        if not isinstance(human_design_locks, (list, tuple)):
+            raise ValueError("human_design_locks 必须为锁定对象列表。")
+        for idx, lk in enumerate(human_design_locks):
+            if not isinstance(lk, dict):
+                raise ValueError(f"human_design_locks[{idx}] 必须为字典。")
+            active_raw = lk.get("active", True)
+            if not isinstance(active_raw, bool):
+                raise ValueError(f"human_design_locks[{idx}].active 必须为布尔值。")
+            if not active_raw:
+                # Never allow inline active=False to suppress or deactivate persisted DuckDB locks
+                continue
+            lkind = str(lk.get("lock_kind") or "").strip().lower()
+            if lkind not in ALLOWED_LOCK_KINDS:
+                raise ValueError(f"human_design_locks[{idx}].lock_kind 无效: {lkind!r}")
+            lid = lk.get("lock_id")
+            if lid is not None and str(lid) in persisted_lock_ids:
+                # Persisted lock wins unconditionally over spoofed inline lock_id
+                continue
+            merged_locks.append(dict(lk, _persisted=False))
+
+    active_locks = merged_locks
 
     forbid_wgs_list: list[BaseGeometry] = []
-    kept_specs: dict[str, dict[str, Any]] = {}  # keyed by target_ref or lock_id
-    height_locks_by_ref: dict[str, float] = {}
+    corridor_wgs_items: list[tuple[BaseGeometry, float]] = []
+    kept_specs: dict[str, dict[str, Any]] = {}  # keyed by target_ref
 
     for idx, lk in enumerate(active_locks):
+        is_persisted = bool(lk.get("_persisted", False))
         kind = str(lk.get("lock_kind") or "").strip().lower()
         tref = str(lk.get("target_ref") or lk.get("lock_id") or f"hlock_{idx + 1}").strip()
         params_lk = lk.get("params") if isinstance(lk.get("params"), dict) else {}
         geom_raw = lk.get("geometry")
+        lk_prefix = f"human_design_locks[{tref}]"
 
-        if kind in ("forbid_building_zone", "preserve_open_corridor"):
-            if geom_raw is not None:
-                try:
-                    forbid_wgs_list.extend(extract_geometries(geom_raw, allowed_kinds=("Polygon", "MultiPolygon")))
-                except Exception:
-                    continue
-        elif kind == "keep_building_footprint":
+        if kind == "forbid_building_zone":
             if geom_raw is None:
-                continue
-            try:
-                gs = extract_geometries(geom_raw, allowed_kinds=("Polygon", "MultiPolygon"))
-            except Exception:
-                continue
+                raise ValueError(f"{lk_prefix}.geometry 不能为空。")
+            _validate_raw_geojson_coords(geom_raw, f"{lk_prefix}.geometry")
+            gs = extract_geometries(geom_raw, allowed_kinds=("Polygon", "MultiPolygon"))
             if not gs:
-                continue
-            g_wgs = _ensure_valid_poly(unary_union(gs) if len(gs) > 1 else gs[0])
-            if g_wgs is None:
-                continue
-            h_val = _opt_float(params_lk.get("height_m"))
-            fl_val = _opt_float(params_lk.get("floors"))
-            if h_val is None and fl_val is not None and fl_val > 0:
-                h_val = fl_val * 3.6
-            kept_specs[tref] = {
-                "building_id": tref,
-                "wgs_geom": g_wgs,
-                "orig_geojson": geom_raw.get("geometry", geom_raw) if isinstance(geom_raw, dict) else mapping(g_wgs),
-                "height_m": float(h_val) if (h_val is not None and h_val > 0) else 12.0,
-                "floors": int(round(fl_val)) if (fl_val is not None and fl_val > 0) else max(1, int(round((h_val or 12.0) / 3.6))),
-            }
-        elif kind == "keep_building_height":
-            h_val = _opt_float(params_lk.get("height_m"))
-            fl_val = _opt_float(params_lk.get("floors"))
-            if h_val is None and fl_val is not None and fl_val > 0:
-                h_val = fl_val * 3.6
-            if h_val is not None and h_val > 0:
-                height_locks_by_ref[tref] = float(h_val)
-                if tref not in kept_specs and geom_raw is not None:
-                    try:
-                        gs = extract_geometries(geom_raw, allowed_kinds=("Polygon", "MultiPolygon"))
-                    except Exception:
-                        gs = []
-                    if gs:
-                        g_wgs = _ensure_valid_poly(unary_union(gs) if len(gs) > 1 else gs[0])
-                        if g_wgs is not None:
-                            kept_specs[tref] = {
-                                "building_id": tref,
-                                "wgs_geom": g_wgs,
-                                "orig_geojson": geom_raw.get("geometry", geom_raw) if isinstance(geom_raw, dict) else mapping(g_wgs),
-                                "height_m": float(h_val),
-                                "floors": int(round(fl_val)) if (fl_val is not None and fl_val > 0) else max(1, int(round(h_val / 3.6))),
-                            }
+                raise ValueError(f"{lk_prefix}.geometry 缺少有效多边形几何。")
+            forbid_wgs_list.extend(gs)
+        elif kind == "preserve_open_corridor":
+            if geom_raw is None:
+                raise ValueError(f"{lk_prefix}.geometry 不能为空。")
+            _validate_raw_geojson_coords(geom_raw, f"{lk_prefix}.geometry")
+            gs = extract_geometries(geom_raw, allowed_kinds=("Polygon", "MultiPolygon", "LineString"))
+            if not gs:
+                raise ValueError(f"{lk_prefix}.geometry 缺少有效几何。")
+            raw_w = params_lk.get("min_width_m") if params_lk.get("min_width_m") is not None else params_lk.get("width_m")
+            width_opt = _parse_opt_finite_float(
+                raw_w, f"{lk_prefix}.min_width_m", exclusive_min=0.0, max_val=500.0
+            )
+            width_m = width_opt if width_opt is not None else 12.0
+            for g_c in gs:
+                corridor_wgs_items.append((g_c, width_m))
+        elif kind in ("keep_building_footprint", "keep_building_height"):
+            p_h = _parse_opt_finite_float(
+                params_lk.get("height_m"), f"{lk_prefix}.height_m", exclusive_min=0.0, max_val=1000.0
+            )
+            p_fl = _parse_opt_int_attr(
+                params_lk.get("floors"), f"{lk_prefix}.floors", min_val=1, max_val=300
+            )
+            p_fl_h = _parse_opt_finite_float(
+                params_lk.get("floor_height_m"), f"{lk_prefix}.floor_height_m", min_val=2.0, max_val=10.0
+            )
 
-    for tref, h_val in height_locks_by_ref.items():
-        if tref in kept_specs:
-            kept_specs[tref]["height_m"] = h_val
+            g_wgs: Polygon | MultiPolygon | None = None
+            orig_gj: dict[str, Any] | None = None
+            if geom_raw is not None:
+                _validate_raw_geojson_coords(geom_raw, f"{lk_prefix}.geometry")
+                gs = extract_geometries(geom_raw, allowed_kinds=("Polygon", "MultiPolygon"))
+                if not gs:
+                    raise ValueError(f"{lk_prefix}.geometry 缺少有效多边形几何。")
+                g_wgs = _ensure_valid_poly(unary_union(gs) if len(gs) > 1 else gs[0])
+                if g_wgs is None:
+                    raise ValueError(f"{lk_prefix}.geometry 多边形面积为零或无效。")
+                orig_gj = geom_raw.get("geometry", geom_raw) if isinstance(geom_raw, dict) else mapping(g_wgs)
+            elif kind == "keep_building_footprint":
+                raise ValueError(f"{lk_prefix}.geometry 不能为空。")
 
-    # Context buildings (off-site sunlight non-worsening)
+            spec = kept_specs.setdefault(
+                tref,
+                {
+                    "building_id": tref,
+                    "wgs_geom": None,
+                    "orig_geojson": None,
+                    "fp_persisted": False,
+                    "ht_persisted": False,
+                    "locked_height_m": None,
+                    "locked_floors": None,
+                    "locked_floor_h": None,
+                    "fallback_height_m": None,
+                    "fallback_floors": None,
+                    "fallback_floor_h": None,
+                },
+            )
+            if kind == "keep_building_footprint":
+                # Persisted footprint lock cannot be overwritten by an inline lock
+                if is_persisted or not spec["fp_persisted"]:
+                    spec["wgs_geom"] = g_wgs
+                    spec["orig_geojson"] = orig_gj
+                    if is_persisted:
+                        spec["fp_persisted"] = True
+                    if p_h is not None:
+                        spec["fallback_height_m"] = float(p_h)
+                    if p_fl is not None:
+                        spec["fallback_floors"] = int(p_fl)
+                    if p_fl_h is not None:
+                        spec["fallback_floor_h"] = float(p_fl_h)
+            else:  # keep_building_height
+                if g_wgs is not None and spec["wgs_geom"] is None:
+                    spec["wgs_geom"] = g_wgs
+                    spec["orig_geojson"] = orig_gj
+                    if is_persisted:
+                        spec["fp_persisted"] = True
+                # Persisted height OR persisted footprint's explicit height cannot be spoofed by inline locks
+                persisted_has_height = spec["ht_persisted"] or (
+                    spec["fp_persisted"]
+                    and (spec["fallback_height_m"] is not None or spec["fallback_floors"] is not None)
+                )
+                if is_persisted or not persisted_has_height:
+                    if is_persisted:
+                        spec["ht_persisted"] = True
+                    if p_h is not None:
+                        spec["locked_height_m"] = float(p_h)
+                    if p_fl is not None:
+                        spec["locked_floors"] = int(p_fl)
+                    if p_fl_h is not None:
+                        spec["locked_floor_h"] = float(p_fl_h)
+
+    # Order-independent final resolution of height_m & floors for every kept locked building
+    resolved_kept_specs: list[dict[str, Any]] = []
+    for tref, spec in kept_specs.items():
+        if spec["wgs_geom"] is None:
+            continue
+        fl_h_ref = spec["locked_floor_h"] or spec["fallback_floor_h"] or 3.6
+        if spec["locked_height_m"] is not None or spec["locked_floors"] is not None:
+            h_final = spec["locked_height_m"]
+            fl_final = spec["locked_floors"]
+        else:
+            h_final = spec["fallback_height_m"]
+            fl_final = spec["fallback_floors"]
+
+        if h_final is None and fl_final is not None:
+            h_final = round(fl_final * fl_h_ref, 2)
+        elif fl_final is None and h_final is not None:
+            fl_final = max(1, int(round(h_final / fl_h_ref)))
+        elif h_final is None and fl_final is None:
+            h_final = 12.0
+            fl_final = max(1, int(round(12.0 / fl_h_ref)))
+
+        resolved_kept_specs.append({
+            "building_id": tref,
+            "wgs_geom": spec["wgs_geom"],
+            "orig_geojson": spec["orig_geojson"],
+            "height_m": round(float(h_final), 3),
+            "floors": int(fl_final),
+        })
+
+    # Context buildings (off-site sunlight non-worsening; strict validation, never swallowed)
     ctx_wgs_records: list[dict[str, Any]] = []
     if context_buildings is not None:
         raw_ctx = (
@@ -2093,47 +2455,72 @@ def solve_pareto_massing_frontier(
         )
         for idx, item in enumerate(raw_ctx):
             if not isinstance(item, dict):
-                continue
+                raise ValueError(f"context_buildings[{idx}] 必须为字典。")
             sens = str(_prop_get(item, "sensitivity") or "residential").strip().lower()
+            prefix = f"context_buildings[{idx}]"
+            raw_h = _prop_get_validated_float(
+                item, ("height_m", "total_height_m", "height"), prefix, min_val=0.0, max_val=1000.0
+            )
+            fl = _prop_get_validated_float(
+                item, ("floors", "total_floors"), prefix, min_val=0.0, max_val=300.0
+            )
+            geom_raw = item.get("geometry", item)
+            _validate_raw_geojson_coords(geom_raw, f"{prefix}.geometry")
+            gs = extract_geometries(geom_raw, allowed_kinds=("Polygon", "MultiPolygon"))
+            if not gs:
+                raise ValueError(f"{prefix}.geometry 缺少有效多边形几何。")
+            g_wgs = _ensure_valid_poly(unary_union(gs) if len(gs) > 1 else gs[0])
+            if g_wgs is None:
+                raise ValueError(f"{prefix}.geometry 多边形面积为零或无效。")
             if sens == "commercial_exempt":
                 continue
-            raw_h = _opt_float(_prop_get(item, "height_m", "total_height_m", "height"))
-            fl = _opt_float(_prop_get(item, "floors"))
             h_m = raw_h if (raw_h is not None and raw_h > 0) else ((fl * 3.0) if (fl is not None and fl > 0) else 15.0)
-            try:
-                gs = extract_geometries(item.get("geometry", item), allowed_kinds=("Polygon", "MultiPolygon"))
-            except Exception:
-                continue
-            if gs:
-                g_wgs = _ensure_valid_poly(unary_union(gs) if len(gs) > 1 else gs[0])
-                if g_wgs is not None:
-                    ctx_wgs_records.append({
-                        "building_id": str(_prop_get(item, "building_id", "id") or f"ctx_{idx + 1}"),
-                        "sensitivity": sens,
-                        "height_m": float(h_m),
-                        "wgs_geom": g_wgs,
-                    })
+            ctx_wgs_records.append({
+                "building_id": str(_prop_get(item, "building_id", "id") or f"ctx_{idx + 1}"),
+                "sensitivity": sens,
+                "height_m": float(h_m),
+                "wgs_geom": g_wgs,
+            })
 
     roads_wgs = _extract_road_lines(abutting_roads)
 
-    geom_pool: list[BaseGeometry] = [parcel_wgs] + prot_wgs_list + forbid_wgs_list + roads_wgs
-    geom_pool.extend(k["wgs_geom"] for k in kept_specs.values())
+    geom_pool: list[BaseGeometry] = (
+        [parcel_wgs]
+        + prot_wgs_list
+        + forbid_wgs_list
+        + [g_c for g_c, _ in corridor_wgs_items]
+        + roads_wgs
+    )
+    geom_pool.extend(k["wgs_geom"] for k in resolved_kept_specs)
     geom_pool.extend(c["wgs_geom"] for c in ctx_wgs_records)
 
     plane = build_analysis_plane(geom_pool, crs=crs.strip(), analysis_crs=norm_crs)
-    parcel_proj_raw = _ensure_valid_poly(plane.project(parcel_wgs))
+    parcel_proj_raw = _ensure_valid_poly(plane.project(parcel_wgs), min_area=1e-4)
     if parcel_proj_raw is None:
         raise ValueError("INVALID_PARCEL_GEOMETRY")
-    parcel_m = (
-        max(parcel_proj_raw.geoms, key=lambda p: p.area)
-        if isinstance(parcel_proj_raw, MultiPolygon)
-        else parcel_proj_raw
-    )
+    # Preserve FULL MultiPolygon parcel (never truncate secondary sub-polygons)
+    parcel_m: Polygon | MultiPolygon = parcel_proj_raw
     site_area_m2 = round(float(parcel_m.area), 2)
-    site_lat_deg = float(parcel_wgs.centroid.y) if crs.strip().upper() in ("EPSG:4326", "OGC:CRS84") else 35.0
+
+    # Exact hemisphere & latitude derivation for BOTH geographic and projected CRS (e.g. Sydney EPSG:32756, Changchun EPSG:4544)
+    if plane.src.is_geographic:
+        site_lat_deg = float(parcel_wgs.centroid.y)
+    else:
+        _, lat_wgs = Transformer.from_crs(
+            plane.dst, "EPSG:4326", always_xy=True
+        ).transform(float(parcel_m.centroid.x), float(parcel_m.centroid.y))
+        if not math.isfinite(lat_wgs):
+            raise ValueError("INVALID_PROJECTED_LATITUDE")
+        site_lat_deg = float(lat_wgs)
 
     prot_union_m = unary_union([plane.project(g) for g in prot_wgs_list]) if prot_wgs_list else None
-    forbid_union_m = unary_union([plane.project(g) for g in forbid_wgs_list]) if forbid_wgs_list else None
+    forbid_polys_m: list[BaseGeometry] = [plane.project(g) for g in forbid_wgs_list]
+    for g_c, width_m in corridor_wgs_items:
+        gm = plane.project(g_c)
+        if gm.geom_type == "LineString":
+            gm = gm.buffer(max(1.0, width_m * 0.5), cap_style="flat", join_style=2)
+        forbid_polys_m.append(gm)
+    forbid_union_m = unary_union(forbid_polys_m) if forbid_polys_m else None
 
     roads_m: list[LineString] = []
     for rd in roads_wgs:
@@ -2144,8 +2531,8 @@ def solve_pareto_massing_frontier(
             roads_m.extend(s for s in pr.geoms if s.length > 0.1)
 
     kept_units_m: list[dict[str, Any]] = []
-    for k in kept_specs.values():
-        kg = _ensure_valid_poly(plane.project(k["wgs_geom"]))
+    for k in resolved_kept_specs:
+        kg = _ensure_valid_poly(plane.project(k["wgs_geom"]), min_area=1e-4)
         if kg is None:
             continue
         kept_units_m.append({
@@ -2167,7 +2554,7 @@ def solve_pareto_massing_frontier(
     solar_steps, solar_dt_h = _precompute_solar_vectors(site_lat_deg)
     context_units_m: list[dict[str, Any]] = []
     for c in ctx_wgs_records:
-        cg = _ensure_valid_poly(plane.project(c["wgs_geom"]))
+        cg = _ensure_valid_poly(plane.project(c["wgs_geom"]), min_area=1e-4)
         if cg is None:
             continue
         spts = _sample_equatorward_facade_points(cg, lat_deg=site_lat_deg)
@@ -2196,7 +2583,12 @@ def solve_pareto_massing_frontier(
 
     # 3. Build deterministic stratified parameter grid across all 4 layout archetypes
     rng = np.random.default_rng(clean_seed)
-    parcel_angle, parcel_long, parcel_short = _footprint_orientation_and_dims(parcel_m)
+    primary_parcel_poly = (
+        max(parcel_m.geoms, key=lambda p: p.area)
+        if isinstance(parcel_m, MultiPolygon)
+        else parcel_m
+    )
+    parcel_angle, parcel_long, parcel_short = _footprint_orientation_and_dims(primary_parcel_poly)
     min_sb = max(4.0, float(eff_cond["min_setback_m"] or 5.0))
     max_sb = min(max(min_sb + 1.0, parcel_short * 0.20), min_sb + 10.0)
     max_h_cap = float(eff_cond["max_height_m"]) if eff_cond["max_height_m"] is not None else 60.0
@@ -2331,7 +2723,11 @@ def solve_pareto_massing_frontier(
         max_possible_green = max(0.0, round((1.0 - footprint_area_m2 / site_area_m2) * 100.0 - 10.0, 2))
         green_ratio_pct = round(min(float(cand_params["green_open_ratio_pct"]), max_possible_green), 2)
         max_height_m = round(max(float(u["height_m"]) for u in grouped_units), 2)
-        actual_min_setback_m = round(float(ground_union.distance(parcel_m.boundary)), 2)
+        actual_min_setback_m = (
+            round(float(ground_union.distance(parcel_m.boundary)), 2)
+            if parcel_m.buffer(0.05).covers(ground_union)
+            else 0.0
+        )
 
         # ---- HARD REDLINE GATE ----
         if eff_cond["max_far"] is not None and far > eff_cond["max_far"] + 1e-6:
@@ -2359,10 +2755,10 @@ def solve_pareto_massing_frontier(
                 _bump("protected_lock_violated")
                 continue
 
-        # Human forbid_building_zone / preserve_open_corridor check (0 overlap on any new building)
+        # Human forbid_building_zone / preserve_open_corridor check (0.0 m^2 overlap on any new building)
         if forbid_union_m is not None and not forbid_union_m.is_empty:
             if any(
-                (not u.get("locked")) and u["geom"].intersection(forbid_union_m).area > 1e-3
+                (not u.get("locked")) and u["geom"].intersection(forbid_union_m).area > 1e-9
                 for u in grouped_units
             ):
                 _bump("human_design_lock_violated")
@@ -2416,11 +2812,14 @@ def solve_pareto_massing_frontier(
             pf_kwargs = dict(proforma_assumptions)
             pf_kwargs["site_area_m2"] = site_area_m2
             pf_kwargs["new_build_gfa_m2"] = total_gfa_m2
-            if eff_cond["max_far"] is not None and "locked_max_far" not in pf_kwargs:
+            if eff_cond["max_far"] is not None:
                 pf_kwargs["locked_max_far"] = eff_cond["max_far"]
             if project_dir is not None and project_id is not None:
-                pf_kwargs.setdefault("project_dir", project_dir)
-                pf_kwargs.setdefault("project_id", project_id)
+                pf_kwargs["project_dir"] = project_dir
+                pf_kwargs["project_id"] = project_id
+            else:
+                pf_kwargs.pop("project_dir", None)
+                pf_kwargs.pop("project_id", None)
             try:
                 pf_res = solve_renewal_proforma(**pf_kwargs)
             except Exception:
@@ -2740,7 +3139,7 @@ def _safe_json_dict(raw: Any) -> dict[str, Any]:
 
 
 def _parse_store_limit(limit: Any) -> int:
-    """Strictly validate list_studies limit (rejects bool, non-int float, NaN/Inf, non-ASCII digits, <= 0)."""
+    """Strictly validate list_studies limit: reject bool, non-int float, NaN/Inf, non-ASCII digits, <= 0, > 200."""
     if isinstance(limit, bool):
         raise StoreError("INVALID_LIMIT", status_code=400)
     if isinstance(limit, int):
@@ -2752,14 +3151,14 @@ def _parse_store_limit(limit: Any) -> int:
         iv = int(fv)
     elif isinstance(limit, str):
         s = limit.strip()
-        if not s or not (s.isascii() and s.isdigit()):
+        if not s or len(s) > 18 or not (s.isascii() and s.isdigit()):
             raise StoreError("INVALID_LIMIT", status_code=400)
         iv = int(s)
     else:
         raise StoreError("INVALID_LIMIT", status_code=400)
-    if iv <= 0:
+    if iv <= 0 or iv > 200:
         raise StoreError("INVALID_LIMIT", status_code=400)
-    return min(100, iv)
+    return iv
 
 
 def _init_pareto_tables(db: duckdb.DuckDBPyConnection) -> None:
