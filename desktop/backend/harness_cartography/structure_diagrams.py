@@ -26,6 +26,7 @@ Hard invariants:
 from __future__ import annotations
 
 import base64
+from collections.abc import Collection, Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from decimal import Decimal
@@ -33,9 +34,12 @@ from hashlib import sha256
 from io import BytesIO
 import json
 import math
+import numbers
+import os
 from pathlib import Path
 import re
 from typing import Any
+import unicodedata
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
@@ -43,13 +47,15 @@ from xml.sax.saxutils import escape as xml_escape
 import duckdb
 import matplotlib
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
 from matplotlib.patches import Circle, FancyArrowPatch, FancyBboxPatch, PathPatch, Polygon as MplPolygon
 from matplotlib.path import Path as MplPath
 from PIL import Image
 from shapely import force_2d, get_coordinates, make_valid
 from shapely.geometry import LineString, MultiLineString, MultiPolygon, Point, Polygon
 from shapely.geometry.base import BaseGeometry
+from shapely.geometry.polygon import orient
 from shapely.ops import linemerge, unary_union
 
 from desktop.backend.harness_planning import (
@@ -81,8 +87,8 @@ from desktop.backend.harness_sp1.store import (
 )
 from desktop.backend.project_layer_settings import _checked_file
 
-plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "PingFang SC", "Noto Sans CJK SC", "DejaVu Sans"]
-plt.rcParams["axes.unicode_minus"] = False
+matplotlib.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "PingFang SC", "Noto Sans CJK SC", "DejaVu Sans"]
+matplotlib.rcParams["axes.unicode_minus"] = False
 
 STRUCTURE_DIAGRAM_REV = "l6e-structure-diagram.v1"
 
@@ -171,6 +177,67 @@ FORBIDDEN_COORD_KEYS: frozenset[str] = frozenset({
     "geojson",
 })
 
+_FORBIDDEN_KEY_TOKENS: frozenset[str] = frozenset({
+    "x",
+    "y",
+    "xy",
+    "xyz",
+    "lon",
+    "lat",
+    "lng",
+    "longitude",
+    "latitude",
+    "coord",
+    "coords",
+    "coordinate",
+    "coordinates",
+    "xcoord",
+    "ycoord",
+    "boundingbox",
+    "geom",
+    "geometry",
+    "geojson",
+    "point",
+    "points",
+    "polygon",
+    "polygons",
+    "linestring",
+    "multipoint",
+    "multilinestring",
+    "multipolygon",
+    "geometrycollection",
+    "bbox",
+    "wkt",
+    "ewkt",
+    "latlng",
+    "lonlat",
+    "lnglat",
+})
+
+_FORBIDDEN_COLLAPSED_KEYS: frozenset[str] = frozenset({
+    "geojson",
+    "boundingbox",
+    "latlng",
+    "lonlat",
+    "lnglat",
+    "xcoord",
+    "ycoord",
+    "linestring",
+    "multipolygon",
+    "multilinestring",
+    "multipoint",
+    "geometrycollection",
+})
+
+_WINDOWS_RESERVED_STEMS: frozenset[str] = frozenset({
+    "con",
+    "prn",
+    "aux",
+    "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+
 BASEMAP_PALETTE: dict[str, str] = {
     "buildings_fill": "#E5E7EB",
     "buildings_stroke": "#CBD5E1",
@@ -216,13 +283,25 @@ _REF_FIELD_NAMES: frozenset[str] = frozenset({
     "toward_ref",
 })
 
+_SCI_NUM = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 _WKT_RE = re.compile(
-    r"^\s*(?:MULTI)?(?:POINT|LINESTRING|POLYGON|GEOMETRYCOLLECTION)\s*(?:Z|M|ZM)?\s*\(",
+    r"(?:\bSRID\s*=\s*\d+\s*;\s*)?\b(?:MULTI)?(?:POINT|LINESTRING|POLYGON|GEOMETRYCOLLECTION)\s*(?:Z|M|ZM)?\s*\(",
+    re.IGNORECASE,
+)
+_NUMERIC_LITERAL_RE = re.compile(
+    rf"^\s*(?:{_SCI_NUM}|[+-]?(?:nan|inf|infinity))\s*$",
     re.IGNORECASE,
 )
 _COORD_PAIR_STR_RE = re.compile(
-    r"^\s*[\[\(]?\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?(?:\s*,\s*-?\d+(?:\.\d+)?)*\s*[\]\)]?\s*$"
+    rf"^\s*[\[\(]?\s*{_SCI_NUM}\s*,\s*{_SCI_NUM}(?:\s*,\s*{_SCI_NUM})*\s*[\]\)]?\s*$"
 )
+_EMBEDDED_COORD_PAIR_RE = re.compile(
+    rf"(?:[\[\(]\s*{_SCI_NUM}\s*,\s*{_SCI_NUM}(?:\s*,\s*{_SCI_NUM})*\s*[\]\)]"
+    rf"|(?<![A-Za-z0-9_.+-])(?:[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|[+-]?\d+[eE][+-]?\d+)\s*,\s*{_SCI_NUM}(?![A-Za-z0-9_.+-]))"
+)
+_KEY_CAMEL_TOKEN_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\d|$)|[A-Z]?[a-z]+|\d+")
+_NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9]+")
+_XML10_ILLEGAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _SAFE_LAYOUT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$")
 
@@ -279,8 +358,13 @@ def _dedup_list(items: list[str]) -> list[str]:
     return out
 
 
+def _clean_text(val: Any, *, max_len: int = 120) -> str:
+    return _XML10_ILLEGAL_CTRL_RE.sub("", str(val)).strip()[:max_len]
+
+
 def _xml_esc(val: Any) -> str:
-    return xml_escape(str(val), {'"': "&quot;", "'": "&apos;"})
+    cleaned = _XML10_ILLEGAL_CTRL_RE.sub("", str(val))
+    return xml_escape(cleaned, {'"': "&quot;", "'": "&apos;"})
 
 
 def _clean_hex_color(val: Any, fallback: str) -> str:
@@ -330,41 +414,72 @@ def _validate_layout_id(layout_id: str | None) -> str:
         return f"sdiag_{uuid4().hex[:12]}"
     if not isinstance(layout_id, str) or not _SAFE_LAYOUT_ID_RE.fullmatch(layout_id):
         raise StoreError("INVALID_LAYOUT_ID", status_code=400)
+    stem = layout_id.split(".", 1)[0].lower()
+    if stem in _WINDOWS_RESERVED_STEMS or (os.name == "nt" and os.path.isreserved(layout_id)):
+        raise StoreError("INVALID_LAYOUT_ID", status_code=400)
     return layout_id
 
 
 def _is_raw_number(val: Any) -> bool:
-    return isinstance(val, (int, float, Decimal)) and not isinstance(val, bool)
+    return isinstance(val, (int, float, Decimal, numbers.Real)) and not isinstance(val, bool)
 
 
-def _is_numeric_coord_seq(seq: Any) -> bool:
-    """Detect raw numeric coordinate pairs/triples/bboxes `[lon, lat]` or nested `[[lon, lat], ...]`."""
-    if not isinstance(seq, (list, tuple)) or not seq:
-        return False
-    if len(seq) >= 2 and all(_is_raw_number(item) for item in seq):
+def _is_numeric_like(val: Any) -> bool:
+    if _is_raw_number(val):
         return True
-    if all(_is_numeric_coord_seq(item) for item in seq):
+    if isinstance(val, str):
+        norm = unicodedata.normalize("NFKC", val).strip()
+        return bool(norm and _NUMERIC_LITERAL_RE.fullmatch(norm))
+    return False
+
+
+def _is_forbidden_coord_key(raw_key: Any) -> bool:
+    norm = unicodedata.normalize("NFKC", str(raw_key)).strip()
+    lowered = norm.lower()
+    if lowered in FORBIDDEN_COORD_KEYS:
         return True
+    collapsed = _NON_ALNUM_RE.sub("", lowered)
+    if collapsed in _FORBIDDEN_COLLAPSED_KEYS:
+        return True
+    for chunk in _NON_ALNUM_RE.split(norm):
+        if not chunk:
+            continue
+        for tok in _KEY_CAMEL_TOKEN_RE.findall(chunk):
+            if tok.lower() in _FORBIDDEN_KEY_TOKENS:
+                return True
     return False
 
 
 def assert_semantic_spec_no_raw_coords(spec: Any) -> None:
     """Recursively guard semantic diagram specs against ANY raw coordinate / geometry injection.
 
-    Raises `ContractError("RAW_COORDINATES_FORBIDDEN: ...")` if any forbidden coordinate key,
-    numeric coordinate pair/ring array, or WKT / coordinate-pair string in a ref field appears
-    anywhere inside `spec`.
+    Raises `ContractError("RAW_COORDINATES_FORBIDDEN: ...")` if any forbidden coordinate key
+    (after NFKC normalization + camelCase/delimiter tokenization), Shapely geometry, numeric /
+    numeric-literal sequence or set, WKT/EWKT text, scientific-notation coordinate pair, or
+    embedded JSON geometry appears anywhere inside `spec`.
     """
-    if not isinstance(spec, dict):
+    if not isinstance(spec, Mapping):
         raise ContractError("语义结构图 spec 必须为字典对象，禁止传入原始坐标数组。")
 
-    def _walk(node: Any, path: str, *, in_ref_field: bool = False) -> None:
-        if isinstance(node, dict):
+    def _walk(node: Any, path: str, *, in_ref_field: bool = False, depth: int = 0) -> None:
+        if depth > 16:
+            raise ContractError(f"语义结构图嵌套深度超限（路径：{path}）。")
+
+        if isinstance(node, BaseGeometry):
+            raise ContractError(
+                f"语义结构图禁止直接传入 Shapely 几何对象（路径：{path}），"
+                "所有空间要素必须锚定于底图真实几何实体。"
+            )
+
+        if hasattr(node, "tolist") and not isinstance(node, (str, bytes, bytearray, Mapping)):
+            node = node.tolist()
+
+        if isinstance(node, Mapping):
             for raw_k, val in node.items():
                 k_str = str(raw_k)
-                k_norm = k_str.strip().lower()
+                k_norm = unicodedata.normalize("NFKC", k_str).strip().lower()
                 child_path = f"{path}.{k_str}" if path else k_str
-                if k_norm in FORBIDDEN_COORD_KEYS:
+                if _is_forbidden_coord_key(k_str):
                     raise ContractError(
                         f"语义结构图禁止注入原始坐标键 '{k_str}'（路径：{child_path}），"
                         "请改用底图真实实体语义引用（parcel_ref / road_ref / building_id / anchor_id）。"
@@ -373,47 +488,52 @@ def assert_semantic_spec_no_raw_coords(spec: Any) -> None:
                     raise ContractError(
                         f"引用字段不允许嵌套对象（路径：{child_path}），仅接受真实实体 ID 字符串。"
                     )
-                _walk(val, child_path, in_ref_field=(k_norm in _REF_FIELD_NAMES))
+                _walk(val, child_path, in_ref_field=(k_norm in _REF_FIELD_NAMES), depth=depth + 1)
             return
 
-        if isinstance(node, (list, tuple)):
-            if _is_numeric_coord_seq(node):
+        if isinstance(node, (bytes, bytearray, memoryview)):
+            raise ContractError(f"语义结构图禁止传入二进制几何或坐标字节串（路径：{path}）。")
+
+        if isinstance(node, Collection) and not isinstance(node, str):
+            items = list(node)
+            num_count = sum(1 for item in items if _is_numeric_like(item))
+            if num_count >= 2:
                 raise ContractError(
-                    f"语义结构图禁止注入原始数值坐标数组（路径：{path}），"
+                    f"语义结构图禁止注入原始数值坐标序列或集合（路径：{path}），"
                     "所有空间要素必须锚定于底图真实几何实体。"
                 )
-            for idx, item in enumerate(node):
+            for idx, item in enumerate(items):
                 child_path = f"{path}[{idx}]"
                 if in_ref_field and not isinstance(item, str):
                     raise ContractError(
                         f"语义引用列表元素必须为实体 ID 字符串，禁止注入原始坐标（路径：{child_path}）。"
                     )
-                _walk(item, child_path, in_ref_field=in_ref_field)
+                _walk(item, child_path, in_ref_field=in_ref_field, depth=depth + 1)
             return
 
-        if in_ref_field:
-            if not isinstance(node, str):
-                if node is not None:
-                    raise ContractError(
-                        f"语义引用字段必须为实体 ID 字符串（路径：{path}）。"
-                    )
-                return
-            cleaned = node.strip()
-            if _WKT_RE.match(cleaned) or _COORD_PAIR_STR_RE.match(cleaned):
+        if isinstance(node, str):
+            cleaned = unicodedata.normalize("NFKC", node).strip()
+            if _WKT_RE.search(cleaned):
                 raise ContractError(
-                    f"语义引用字段禁止夹带 WKT 或原始经纬度坐标字符串 '{cleaned[:48]}'（路径：{path}）。"
+                    f"语义结构图禁止注入 WKT/EWKT 几何文本（路径：{path}）。"
                 )
-            if cleaned.startswith("{") and cleaned.endswith("}"):
+            if _COORD_PAIR_STR_RE.fullmatch(cleaned) or _EMBEDDED_COORD_PAIR_RE.search(cleaned):
+                raise ContractError(
+                    f"语义结构图禁止夹带原始经纬度/平面坐标文本 '{cleaned[:48]}'（路径：{path}）。"
+                )
+            if (cleaned.startswith("{") and cleaned.endswith("}")) or (
+                cleaned.startswith("[") and cleaned.endswith("]")
+            ):
                 try:
                     parsed_embedded = json.loads(cleaned)
                 except (TypeError, ValueError, json.JSONDecodeError):
                     parsed_embedded = None
-                if isinstance(parsed_embedded, dict):
-                    _walk(parsed_embedded, f"{path}<json>", in_ref_field=False)
-        elif isinstance(node, str) and _WKT_RE.match(node.strip()):
-            raise ContractError(
-                f"语义结构图禁止注入 WKT 几何文本（路径：{path}）。"
-            )
+                if isinstance(parsed_embedded, (dict, list)):
+                    _walk(parsed_embedded, f"{path}<json>", in_ref_field=False, depth=depth + 1)
+            return
+
+        if in_ref_field and node is not None:
+            raise ContractError(f"语义引用字段必须为实体 ID 字符串（路径：{path}）。")
 
     _walk(spec, "spec")
 
@@ -680,10 +800,8 @@ def _build_sightline_wedge(p0: Point, p1: Point, spread_deg: float) -> Polygon:
     dy = float(p1.y - p0.y)
     dist = math.hypot(dx, dy)
     if dist < 1e-3:
-        dist = 20.0
-        bearing = 0.0
-    else:
-        bearing = math.atan2(dy, dx)
+        raise ValueError("DEGENERATE_VIEW_CORRIDOR: 视线通廊起点与终点重合，无法构建零漂移视线扇面。")
+    bearing = math.atan2(dy, dx)
     half_rad = math.radians(spread_deg / 2.0)
     steps = 18
     arc_pts: list[tuple[float, float]] = [(float(p0.x), float(p0.y))]
@@ -740,9 +858,12 @@ def _extract_ref_list(item: dict[str, Any], *keys: str) -> list[str]:
 
 def _validate_artifact_paths(project_dir: Path | str, layout_id: str) -> tuple[Path, Path, Path]:
     """Validate artifact destination paths via `_checked_file` BEFORE creating any directories."""
+    clean_id = _validate_layout_id(layout_id)
     base = Path(project_dir)
     if base.is_symlink() or base.is_junction() or base.resolve() != base:
         raise ValueError("Unexpected project link")
+    if base.exists() and not base.is_dir():
+        raise ValueError("Unexpected project file")
     exp_root = base / "harness_exports"
     carto_dir = exp_root / "cartography"
     for d in (exp_root, carto_dir):
@@ -750,8 +871,8 @@ def _validate_artifact_paths(project_dir: Path | str, layout_id: str) -> tuple[P
             raise ValueError("Unexpected project link")
         if d.exists() and not d.is_dir():
             raise ValueError("Unexpected project file")
-    svg_path = _checked_file(carto_dir / f"{layout_id}.svg")
-    png_path = _checked_file(carto_dir / f"{layout_id}.png")
+    svg_path = _checked_file(carto_dir / f"{clean_id}.svg")
+    png_path = _checked_file(carto_dir / f"{clean_id}.png")
     return carto_dir, svg_path, png_path
 
 
@@ -1240,15 +1361,17 @@ def _render_layered_svg(
 # 300 DPI PNG Renderer (Matplotlib Agg + GB 45438 Stamping)
 # ---------------------------------------------------------------------------
 def _plot_polygon_patch(ax, poly: Polygon, **kwargs: Any) -> None:
-    ext = list(poly.exterior.coords)
-    if len(ext) < 3:
+    if poly.is_empty or len(poly.exterior.coords) < 3:
         return
     if not poly.interiors:
-        ax.add_patch(MplPolygon(ext, closed=True, **kwargs))
+        ax.add_patch(MplPolygon(list(poly.exterior.coords), closed=True, **kwargs))
         return
+    # Enforce canonical opposite winding (CCW exterior, CW holes) so Matplotlib Agg
+    # non-zero winding rule reliably punches out courtyard holes regardless of input winding.
+    oriented = orient(poly, sign=1.0)
     verts: list[tuple[float, float]] = []
     codes: list[int] = []
-    for ring in [poly.exterior, *list(poly.interiors)]:
+    for ring in [oriented.exterior, *list(oriented.interiors)]:
         r_coords = list(ring.coords)
         if len(r_coords) < 3:
             continue
@@ -1291,7 +1414,8 @@ def _render_png_300dpi(
     explicit_short = GB45438_EXPLICIT_SHORT if origin in ("ai", "ai_edited") else GB45438_HUMAN_SHORT
 
     dpi = 300
-    fig = plt.figure(figsize=(2800 / dpi, 1800 / dpi), dpi=dpi, facecolor="#F8FAFC")
+    fig = Figure(figsize=(2800 / dpi, 1800 / dpi), dpi=dpi, facecolor="#F8FAFC")
+    FigureCanvasAgg(fig)
     try:
         ax = fig.add_axes([0.026, 0.072, 0.716, 0.824])
         ax_leg = fig.add_axes([0.756, 0.072, 0.218, 0.824])
@@ -1448,6 +1572,17 @@ def _render_png_300dpi(
                         zorder=10,
                     )
                 )
+                ax.add_patch(
+                    FancyArrowPatch(
+                        coords[1],
+                        coords[0],
+                        arrowstyle="-|>",
+                        mutation_scale=10,
+                        color=color,
+                        linewidth=1.1,
+                        zorder=10,
+                    )
+                )
             mid = ln.interpolate(0.5, normalized=True)
             ax.text(
                 float(mid.x),
@@ -1539,14 +1674,27 @@ def _render_png_300dpi(
                 zorder=13,
             )
 
-        # 10. Gateways
+        # 10. Gateways (bearing-rotated chevron inside white circle matching SVG)
+        gw_r = max(view_w, view_h) * 0.014
         for gw in compiled_gateways:
             color = gw["color"]
             gx, gy = gw["point_xy"]
-            ax.scatter([gx], [gy], marker="D", facecolor=color, edgecolor="#FFFFFF", s=52, linewidths=1.2, zorder=12)
+            ang = math.radians(gw["bearing_deg"])
+            ux, uy = math.cos(ang), math.sin(ang)
+            px, py = -uy, ux
+            ax.add_patch(
+                Circle((gx, gy), gw_r, facecolor="#FFFFFF", edgecolor=color, alpha=0.92, linewidth=1.2, zorder=11)
+            )
+            chev_pts = [
+                (gx + ux * gw_r * 0.95, gy + uy * gw_r * 0.95),
+                (gx - ux * gw_r * 0.55 + px * gw_r * 0.70, gy - uy * gw_r * 0.55 + py * gw_r * 0.70),
+                (gx - ux * gw_r * 0.18, gy - uy * gw_r * 0.18),
+                (gx - ux * gw_r * 0.55 - px * gw_r * 0.70, gy - uy * gw_r * 0.55 - py * gw_r * 0.70),
+            ]
+            ax.add_patch(MplPolygon(chev_pts, closed=True, facecolor=color, edgecolor="none", zorder=12))
             ax.text(
                 gx,
-                gy + view_h * 0.025,
+                gy + gw_r * 1.45,
                 gw["label"][:20],
                 ha="center",
                 va="bottom",
@@ -1663,7 +1811,7 @@ def _render_png_300dpi(
         fig.savefig(buf, format="png", dpi=dpi, facecolor=fig.get_facecolor())
         raw_png = buf.getvalue()
     finally:
-        plt.close(fig)
+        fig.clf()
 
     gb_meta = build_gb45438_metadata(
         origin=origin,
@@ -1723,7 +1871,7 @@ def compile_spatial_structure_diagram(
 
     norm_crs = _normalize_analysis_crs(analysis_crs)
     clean_layout_id = _validate_layout_id(layout_id)
-    clean_title = (str(title).strip()[:120] if title is not None else "") or kind_spec["title_zh"]
+    clean_title = (_clean_text(title, max_len=120) if title is not None else "") or kind_spec["title_zh"]
     clean_pid = str(project_id).strip()[:128] if project_id is not None and str(project_id).strip() else None
 
     # Validate artifact path upfront (BEFORE mkdir) if caller requested disk persistence
@@ -1899,8 +2047,8 @@ def compile_spatial_structure_diagram(
 
     # 3a. Axes
     for idx, item in enumerate(section_lists["axes"]):
-        ax_id = str(item.get("id") or f"AX-{idx + 1}").strip()[:64]
-        label = str(item.get("label") or f"结构轴线 {idx + 1}").strip()[:60]
+        ax_id = _clean_text(item.get("id") or f"AX-{idx + 1}", max_len=64) or f"AX-{idx + 1}"
+        label = _clean_text(item.get("label") or f"结构轴线 {idx + 1}", max_len=60) or f"结构轴线 {idx + 1}"
         style_key = str(item.get("style") or "primary").strip().lower()
         if style_key not in _AXIS_STYLES:
             style_key = "primary"
@@ -1944,6 +2092,8 @@ def compile_spatial_structure_diagram(
             max_anchor_drift_m = max(max_anchor_drift_m, d_start, d_end)
         else:
             if len(entities) < 2:
+                if not missing_here:
+                    unresolved_refs.append(f"{ax_id}:<requires_at_least_2_nonline_refs>")
                 continue
             anchors = [_anchor_point(e.geom_proj) for e in entities]
             raw_pts = [(float(p.x), float(p.y)) for p in anchors]
@@ -1969,8 +2119,8 @@ def compile_spatial_structure_diagram(
 
     # 3b. Cores
     for idx, item in enumerate(section_lists["cores"]):
-        core_id = str(item.get("id") or f"CORE-{idx + 1}").strip()[:64]
-        label = str(item.get("label") or f"核心节点 {idx + 1}").strip()[:60]
+        core_id = _clean_text(item.get("id") or f"CORE-{idx + 1}", max_len=64) or f"CORE-{idx + 1}"
+        label = _clean_text(item.get("label") or f"核心节点 {idx + 1}", max_len=60) or f"核心节点 {idx + 1}"
         tier = str(item.get("tier") or "primary").strip().lower()
         if tier not in ("primary", "secondary"):
             tier = "primary"
@@ -2001,8 +2151,8 @@ def compile_spatial_structure_diagram(
 
     # 3c. Clusters
     for idx, item in enumerate(section_lists["clusters"]):
-        cl_id = str(item.get("id") or f"CL-{idx + 1}").strip()[:64]
-        label = str(item.get("label") or f"功能组团 {idx + 1}").strip()[:60]
+        cl_id = _clean_text(item.get("id") or f"CL-{idx + 1}", max_len=64) or f"CL-{idx + 1}"
+        label = _clean_text(item.get("label") or f"功能组团 {idx + 1}", max_len=60) or f"功能组团 {idx + 1}"
         m_refs = _extract_ref_list(item, "member_refs", "refs", "parcel_refs", "building_ids")
         if not m_refs:
             unresolved_refs.append(f"{cl_id}:<missing_member_refs>")
@@ -2020,7 +2170,12 @@ def compile_spatial_structure_diagram(
         union_m = unary_union([e.geom_proj for e in members])
         buf_opt = _parse_pos_float(item.get("buffer_m"), f"clusters[{idx}].buffer_m", optional=True, min_val=0.0)
         pad_m = float(buf_opt) if buf_opt is not None else max(6.0, min(35.0, bm_span * 0.02))
-        halo = union_m.convex_hull.buffer(pad_m, quad_segs=24, join_style=1)
+        hull = union_m.convex_hull
+        if hull.geom_type not in _POLY_KINDS and pad_m <= 0.0:
+            raise ValueError(f"clusters[{idx}].buffer_m 必须大于 0 以包络点/线状要素。")
+        halo = hull.buffer(pad_m, quad_segs=24, join_style=1) if pad_m > 0.0 else hull
+        if halo.is_empty or halo.geom_type not in _POLY_KINDS:
+            raise ValueError(f"clusters[{idx}].buffer_m 必须大于 0 以包络点/线状要素。")
         if not halo.is_valid:
             halo = make_valid(halo)
         c_pt = _anchor_point(halo)
@@ -2038,8 +2193,8 @@ def compile_spatial_structure_diagram(
 
     # 3d. Corridors (view sightline fan OR slow_loop mobility trail)
     for idx, item in enumerate(section_lists["corridors"]):
-        cor_id = str(item.get("id") or f"COR-{idx + 1}").strip()[:64]
-        label = str(item.get("label") or f"空间通廊 {idx + 1}").strip()[:60]
+        cor_id = _clean_text(item.get("id") or f"COR-{idx + 1}", max_len=64) or f"COR-{idx + 1}"
+        label = _clean_text(item.get("label") or f"空间通廊 {idx + 1}", max_len=60) or f"空间通廊 {idx + 1}"
         default_cor_kind = "slow_loop" if clean_kind == "slow_mobility_loop" else "view"
         cor_kind = str(item.get("kind") or default_cor_kind).strip().lower()
         if cor_kind not in ("view", "slow_loop"):
@@ -2114,6 +2269,8 @@ def compile_spatial_structure_diagram(
                 loop_line = _chain_lines(parts)
             else:
                 if len(ents) < 2:
+                    if not missing_here:
+                        unresolved_refs.append(f"{cor_id}:<requires_at_least_2_nonline_refs>")
                     continue
                 pts = [(float(p.x), float(p.y)) for p in (_anchor_point(e.geom_proj) for e in ents)]
                 loop_line = LineString(_chaikin_smooth_pinned(pts, iterations=2))
@@ -2132,8 +2289,8 @@ def compile_spatial_structure_diagram(
 
     # 3e. Gateways
     for idx, item in enumerate(section_lists["gateways"]):
-        gw_id = str(item.get("id") or f"GW-{idx + 1}").strip()[:64]
-        label = str(item.get("label") or f"形象门户 {idx + 1}").strip()[:60]
+        gw_id = _clean_text(item.get("id") or f"GW-{idx + 1}", max_len=64) or f"GW-{idx + 1}"
+        label = _clean_text(item.get("label") or f"形象门户 {idx + 1}", max_len=60) or f"形象门户 {idx + 1}"
         refs = _extract_ref_list(item, "ref", "anchor_id", "parcel_ref", "road_ref", "target_ref")
         if not refs:
             unresolved_refs.append(f"{gw_id}:<missing_ref>")
@@ -2181,11 +2338,11 @@ def compile_spatial_structure_diagram(
             anchor = _anchor_point(geom_p)
             fill = _clean_hex_color(item.get("color"), act_spec["fill"])
             compiled_actions.append({
-                "id": str(item.get("id") or f"ACT-{idx + 1}-{r_idx + 1}").strip()[:64],
+                "id": _clean_text(item.get("id") or f"ACT-{idx + 1}-{r_idx + 1}", max_len=64) or f"ACT-{idx + 1}-{r_idx + 1}",
                 "ref": ent.canonical_id,
                 "action": action_key,
                 "action_label_zh": act_spec["label_zh"],
-                "label": str(item.get("label") or act_spec["label_zh"]).strip()[:48],
+                "label": _clean_text(item.get("label") or act_spec["label_zh"], max_len=48),
                 "fill": fill,
                 "stroke": act_spec["stroke"],
                 "area_m2": round(float(geom_p.area), 2),
@@ -2559,6 +2716,7 @@ class StructureDiagramStore:
         clean_kind = _validate_diagram_kind_store(diagram_kind)
         if not isinstance(spec, dict):
             raise StoreError("INVALID_SPEC_PAYLOAD", status_code=400)
+        assert_semantic_spec_no_raw_coords(spec)
         if not isinstance(result, dict):
             raise StoreError("INVALID_RESULT_PAYLOAD", status_code=400)
         if project_version is not None and (
@@ -2581,21 +2739,30 @@ class StructureDiagramStore:
         raw_crs = result.get("analysis_crs")
         clean_crs = str(raw_crs).strip()[:64] if raw_crs is not None and str(raw_crs).strip() else None
         raw_scale = result.get("scale_denominator")
-        clean_scale = (
-            int(raw_scale)
-            if isinstance(raw_scale, int) and not isinstance(raw_scale, bool) and raw_scale > 0
-            else None
-        )
-        clean_svg = str(svg_path).strip()[:500] if svg_path is not None and str(svg_path).strip() else (
-            str(result["svg_path"]).strip()[:500] if isinstance(result.get("svg_path"), str) else None
-        )
-        clean_png = str(png_path).strip()[:500] if png_path is not None and str(png_path).strip() else (
-            str(result["png_path"]).strip()[:500] if isinstance(result.get("png_path"), str) else None
-        )
+        if raw_scale is None:
+            clean_scale = None
+        elif isinstance(raw_scale, bool) or not isinstance(raw_scale, int) or not (1 <= raw_scale <= (2**31 - 1)):
+            raise StoreError("INVALID_SCALE_DENOMINATOR", status_code=400)
+        else:
+            clean_scale = raw_scale
+
+        def _clean_opt_path(explicit: str | None, fallback: Any) -> str | None:
+            if explicit is not None:
+                if not isinstance(explicit, str):
+                    raise StoreError("INVALID_ARTIFACT_PATH", status_code=400)
+                s = explicit.strip()
+                return s[:500] if s else None
+            if isinstance(fallback, str):
+                s = fallback.strip()
+                return s[:500] if s else None
+            return None
+
+        clean_svg = _clean_opt_path(svg_path, result.get("svg_path"))
+        clean_png = _clean_opt_path(png_path, result.get("png_path"))
         clean_note = (str(note).strip()[:500] or None) if note is not None else None
 
-        # Strip transient base64 PNG blob from persisted JSON so DuckDB stays compact
-        stored_result = {k: v for k, v in result.items() if k != "png_base64"}
+        # Strip large transient blobs (base64 PNG & inline SVG XML) so DuckDB stays compact
+        stored_result = {k: v for k, v in result.items() if k not in ("png_base64", "svg_content")}
         spec_json = _encode(spec)
         res_json = _encode(stored_result)
         res_digest = _digest(stored_result)

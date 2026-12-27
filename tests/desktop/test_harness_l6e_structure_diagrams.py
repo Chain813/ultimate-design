@@ -24,9 +24,13 @@ from typing import Any
 import xml.etree.ElementTree as ET
 
 import duckdb
+import numpy as np
 from PIL import Image
 from pyproj import Transformer
 import pytest
+from shapely.geometry import Point, Polygon
+
+from desktop.backend.harness_cartography import structure_diagrams as sd_mod
 
 from desktop.backend.harness_cartography.structure_diagrams import (
     ALLOWED_DIAGRAM_KINDS,
@@ -949,3 +953,424 @@ def test_structure_diagram_store_crud_409_400_corrupt_json_and_ro_immutability(
             result=res1,
         )
     assert not stray_dir.exists()
+
+
+def test_b1_expanded_c2_raw_coord_bypasses_and_legitimate_keys_non_regression():
+    """B1 regression: NFKC/camelCase/delimited keys, Shapely geometries, sets, numpy arrays,
+    mixed numeric/string-numeric sequences, unanchored WKT/EWKT, scientific-notation coords,
+    and JSON strings in non-ref fields MUST raise ContractError; legitimate keys MUST pass."""
+    bypass_specs: list[dict[str, Any]] = [
+        # NFKC fullwidth & camelCase / delimited key bypasses
+        {"axes": [{"label": "a", "road_refs": ["R-MAIN"], "ｃｏｏｒｄｓ": [[1, 2]]}]},
+        {"cores": [{"label": "c", "ref": "P-NW", "ｌｏｎ": 104.08}]},
+        {"cores": [{"label": "c", "ref": "P-NW", "startX": 104.08}]},
+        {"cores": [{"label": "c", "ref": "P-NW", "centerLon": 104.08}]},
+        {"cores": [{"label": "c", "ref": "P-NW", "geoJson": {"type": "Point"}}]},
+        {"clusters": [{"label": "cl", "member_refs": ["P-NW"], "bounding_box": [1, 2, 3, 4]}]},
+        {"cores": [{"label": "c", "ref": "P-NW", "lat_lng": "ok"}]},
+        {"axes": [{"label": "a", "road_refs": ["R-MAIN"], "rawCoordinates": "nope"}]},
+        {"cores": [{"label": "c", "ref": "P-NW", "x_coord": 412000}]},
+        {"clusters": [{"label": "cl", "member_refs": ["P-NW"], "MultiPolygon": "bad"}]},
+        {"gateways": [{"label": "g", "ref": "ANC-GATE-W", "ewkt": "bad"}]},
+        # Shapely geometry, set/frozenset, numpy ndarray, mixed numeric & numeric-literal strings
+        {"cores": [{"label": "c", "ref": "P-NW", "extra": Point(104.08, 30.67)}]},
+        {"cores": [{"label": "c", "ref": "P-NW", "extra": {104.08, 30.67}}]},
+        {"cores": [{"label": "c", "ref": "P-NW", "extra": frozenset({104.08, 30.67})}]},
+        {"axes": [{"label": "a", "road_refs": ["R-MAIN"], "extra": np.array([[104.08, 30.67], [104.09, 30.68]])}]},
+        {"cores": [{"label": "c", "ref": "P-NW", "extra": [104.08, 30.67, None]}]},
+        {"cores": [{"label": "c", "ref": "P-NW", "extra": ["tag", 104.08, 30.67]}]},
+        {"cores": [{"label": "c", "ref": "P-NW", "extra": ["104.08", "30.67"]}]},
+        # Unanchored WKT/EWKT, scientific notation, and embedded JSON in NON-ref fields (label/extra)
+        {"cores": [{"label": "SRID=4326;POINT(104.08 30.67)", "ref": "P-NW"}]},
+        {"cores": [{"label": "中心节点 POLYGON Z ((0 0 0, 1 0 0, 1 1 0, 0 0 0))", "ref": "P-NW"}]},
+        {"cores": [{"label": "1.0408e2, 3.067e1", "ref": "P-NW"}]},
+        {"cores": [{"label": "位于 (1.0408e2, 3.067e1) 附近", "ref": "P-NW"}]},
+        {"cores": [{"label": '{"coordinates": [[104.08, 30.67]]}', "ref": "P-NW"}]},
+        {"axes": [{"label": "ok", "road_refs": ["R-MAIN"], "extra": "[104.08, 30.67]"}]},
+        {"axes": [{"label": "ok", "road_refs": ["R-MAIN"], "extra": '["104.08", "30.67"]'}]},
+    ]
+    for bad in bypass_specs:
+        with pytest.raises(ContractError) as exc:
+            assert_semantic_spec_no_raw_coords(bad)
+        assert "RAW_COORDINATES_FORBIDDEN" in str(exc.value), f"Failed for {bad!r}"
+
+    # Legitimate semantic keys MUST remain strictly allowed (zero false positives)
+    legit_spec = {
+        "template": "statutory_v1",
+        "max_scale": 2000,
+        "axes": [
+            {
+                "id": "AX-1",
+                "label": "主发展轴（一轴两带）",
+                "road_refs": ["R-MAIN"],
+                "style": "primary",
+                "color": "#EA580C",
+                "index": 1,
+                "priority": 10,
+                "opacity": 0.85,
+            }
+        ],
+        "cores": [
+            {"id": "C-1", "label": "文创中心", "ref": "P-NW", "tier": "primary", "radius_m": 25.0}
+        ],
+        "clusters": [
+            {"id": "CL-1", "label": "北部组团", "member_refs": ["P-NW", "P-NE"], "buffer_m": 10.0}
+        ],
+        "corridors": [
+            {
+                "id": "VC-1",
+                "label": "主视线通廊",
+                "from_ref": "ANC-VIEW-S",
+                "to_ref": "ANC-TOWER-N",
+                "spread_deg": 20.0,
+                "kind": "view",
+            }
+        ],
+        "gateways": [
+            {"id": "GW-1", "label": "西门户", "ref": "ANC-GATE-W"}
+        ],
+        "action_assignments": [
+            {"ref": "B-01", "action": "preserve", "label": "原真保护"}
+        ],
+    }
+    assert_semantic_spec_no_raw_coords(legit_spec)
+
+
+def test_b2_windows_reserved_layout_ids_and_existing_file_project_dir(tmp_path: Path):
+    """B2 regression: Windows reserved device names rejected as layout_id (400), and existing
+    regular file passed as project_dir raises ValueError BEFORE rendering/mkdir."""
+    basemap = _build_grounded_basemap()
+    spec = {"cores": [{"label": "核", "ref": "P-NW"}]}
+
+    for reserved in ("CON", "con", "PRN", "AUX", "NUL", "COM1", "com9", "LPT1", "lpt9"):
+        with pytest.raises(StoreError) as exc:
+            compile_spatial_structure_diagram(
+                diagram_kind="spatial_structure",
+                title="保留名测试",
+                spec=spec,
+                basemap=basemap,
+                project_dir=tmp_path,
+                layout_id=reserved,
+                write_artifacts=False,
+            )
+        assert exc.value.code == "INVALID_LAYOUT_ID"
+        assert exc.value.status_code == 400
+
+    store = StructureDiagramStore(tmp_path, "proj_res")
+    with pytest.raises(StoreError) as exc_s:
+        store.save_layout(
+            layout_id="NUL",
+            diagram_kind="spatial_structure",
+            title="保留名",
+            spec=spec,
+            result={"status": "ok", "reason_code": "OK"},
+        )
+    assert exc_s.value.code == "INVALID_LAYOUT_ID"
+    assert exc_s.value.status_code == 400
+
+    # Existing regular file passed as project_dir must fail BEFORE rendering/mkdir
+    file_as_dir = tmp_path / "already_a_file.txt"
+    file_as_dir.write_text("occupied", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unexpected project file"):
+        compile_spatial_structure_diagram(
+            diagram_kind="spatial_structure",
+            title="文件充当目录",
+            spec=spec,
+            basemap=basemap,
+            project_dir=file_as_dir,
+            project_id="proj_file",
+            write_artifacts=True,
+        )
+
+
+def test_i3_store_strips_svg_content_and_enforces_defense_in_depth(tmp_path: Path):
+    """I3 regression: DuckDB persisted result_json strips BOTH svg_content and png_base64;
+    save_layout re-validates spec via C2, bounds scale_denominator, and normalizes empty paths."""
+    basemap = _build_grounded_basemap()
+    spec = {"cores": [{"id": "C1", "label": "主核心", "ref": "P-NW"}]}
+    res = compile_spatial_structure_diagram(
+        diagram_kind="spatial_structure",
+        title="瘦身持久化",
+        spec=spec,
+        basemap=basemap,
+        project_dir=None,
+        project_id="proj_i3",
+        layout_id="sdiag_i3_lean",
+        write_artifacts=False,
+    )
+    assert isinstance(res["svg_content"], str) and len(res["svg_content"]) > 500
+    assert isinstance(res["png_base64"], str) and len(res["png_base64"]) > 500
+
+    store = StructureDiagramStore(tmp_path, "proj_i3")
+    saved = store.save_layout(
+        layout_id="sdiag_i3_lean",
+        diagram_kind="spatial_structure",
+        title="瘦身持久化",
+        spec=spec,
+        result=res,
+        svg_path="   ",
+        png_path="",
+    )
+    assert saved["svg_path"] is None
+    assert saved["png_path"] is None
+
+    got = store.get_layout("sdiag_i3_lean")
+    assert got is not None
+    assert "svg_content" not in got["result"]
+    assert "png_base64" not in got["result"]
+    assert got["svg_path"] is None
+    assert got["png_path"] is None
+
+    # Direct SQL check on DuckDB row
+    con = duckdb.connect(str(tmp_path / "harness-proposals.duckdb"), read_only=True)
+    try:
+        raw_res_json = con.execute(
+            "SELECT result_json FROM structure_diagram_layouts WHERE layout_id = 'sdiag_i3_lean'"
+        ).fetchone()[0]
+    finally:
+        con.close()
+    parsed_raw = json.loads(raw_res_json)
+    assert "svg_content" not in parsed_raw
+    assert "png_base64" not in parsed_raw
+
+    # Store defense-in-depth: raw coordinates in spec rejected even when calling save_layout directly
+    with pytest.raises(ContractError):
+        store.save_layout(
+            layout_id="sdiag_i3_raw",
+            diagram_kind="spatial_structure",
+            title="绕过测试",
+            spec={"cores": [{"label": "x", "coordinates": [104.08, 30.67]}]},
+            result={"status": "ok", "reason_code": "OK"},
+        )
+
+    # Out-of-range int32 scale_denominator rejected cleanly with 400
+    for idx_sc, bad_scale in enumerate((2**31, -5, 0, True, "1000")):
+        with pytest.raises(StoreError) as exc_sc:
+            store.save_layout(
+                layout_id=f"sdiag_sc_{idx_sc}",
+                diagram_kind="spatial_structure",
+                title="超界比例尺",
+                spec=spec,
+                result={"status": "ok", "reason_code": "OK", "scale_denominator": bad_scale},
+            )
+        assert exc_sc.value.status_code == 400
+
+
+def test_i4_i5_i6_m9_edge_cases_cluster_zero_buf_xml_ctrl_single_ref_and_coincident_view(tmp_path: Path):
+    """I4/I5/I6/M9 regressions:
+    - I4: buffer_m=0 on 1-point or collinear cluster raises clean ValueError (not GEOSException).
+    - I5: XML 1.0 control characters in title/labels stripped before XML parse.
+    - I6: Single non-line ref on axis or slow_loop corridor surfaced under strict_refs=True.
+    - M9: Coincident view corridor (from_ref == to_ref) raises ValueError('DEGENERATE_VIEW_CORRIDOR').
+    """
+    basemap = _build_grounded_basemap()
+
+    # I4: 1-point cluster with buffer_m=0
+    with pytest.raises(ValueError, match="buffer_m"):
+        compile_spatial_structure_diagram(
+            diagram_kind="spatial_structure",
+            title="单点零缓冲",
+            spec={"clusters": [{"id": "CL-PT", "label": "单点组团", "member_refs": ["ANC-GATE-W"], "buffer_m": 0}]},
+            basemap=basemap,
+            write_artifacts=False,
+        )
+    # I4: collinear 2-point cluster with buffer_m=0
+    with pytest.raises(ValueError, match="buffer_m"):
+        compile_spatial_structure_diagram(
+            diagram_kind="spatial_structure",
+            title="共线零缓冲",
+            spec={
+                "clusters": [
+                    {"id": "CL-LN", "label": "共线组团", "member_refs": ["ANC-GATE-W", "ANC-GATE-E"], "buffer_m": 0}
+                ]
+            },
+            basemap=basemap,
+            write_artifacts=False,
+        )
+
+    # I5: XML 1.0 illegal control characters in title & labels
+    res_ctrl = compile_spatial_structure_diagram(
+        diagram_kind="spatial_structure",
+        title="控制字符\x00\x07\x0b\x0c\x1f\x7f标题",
+        spec={"cores": [{"id": "C-CTRL", "label": "节点\x00\x08\x1f标签", "ref": "P-NW"}]},
+        basemap=basemap,
+        write_artifacts=False,
+    )
+    assert res_ctrl["status"] == "ok"
+    ET.fromstring(res_ctrl["svg_content"].encode("utf-8"))
+    for ch in ("\x00", "\x07", "\x0b", "\x0c", "\x1f", "\x7f"):
+        assert ch not in res_ctrl["svg_content"]
+
+    # I6: Single non-line ref axis alongside valid core must NOT be silently dropped under strict_refs=True
+    res_single_ax = compile_spatial_structure_diagram(
+        diagram_kind="spatial_structure",
+        title="单点轴拦截",
+        spec={
+            "axes": [{"id": "AX-ONE", "label": "单地块轴", "refs": ["P-NW"]}],
+            "cores": [{"id": "C-OK", "label": "有效核", "ref": "P-SE"}],
+        },
+        basemap=basemap,
+        project_dir=tmp_path,
+        strict_refs=True,
+        write_artifacts=True,
+    )
+    assert res_single_ax["status"] == "insufficient_data"
+    assert res_single_ax["reason_code"] == "UNRESOLVED_SEMANTIC_REFS"
+    assert "AX-ONE:<requires_at_least_2_nonline_refs>" in res_single_ax["unresolved_refs"]
+    assert not (tmp_path / "harness_exports").exists()
+
+    # I6: Single non-line ref slow_loop corridor surfaced under strict_refs=True
+    res_single_loop = compile_spatial_structure_diagram(
+        diagram_kind="slow_mobility_loop",
+        title="单点环网拦截",
+        spec={
+            "corridors": [{"id": "LP-ONE", "label": "单点环", "refs": ["ANC-GATE-W"], "kind": "slow_loop"}],
+            "gateways": [{"id": "GW-OK", "label": "有效门户", "ref": "ANC-GATE-E"}],
+        },
+        basemap=basemap,
+        strict_refs=True,
+        write_artifacts=False,
+    )
+    assert res_single_loop["status"] == "insufficient_data"
+    assert "LP-ONE:<requires_at_least_2_nonline_refs>" in res_single_loop["unresolved_refs"]
+
+    # M9: Coincident view corridor rejected with DEGENERATE_VIEW_CORRIDOR
+    with pytest.raises(ValueError, match="DEGENERATE_VIEW_CORRIDOR"):
+        compile_spatial_structure_diagram(
+            diagram_kind="view_corridor_skyline",
+            title="重合视廊",
+            spec={
+                "corridors": [
+                    {
+                        "id": "VC-DEG",
+                        "label": "重合视廊",
+                        "from_ref": "ANC-VIEW-S",
+                        "to_ref": "ANC-VIEW-S",
+                        "kind": "view",
+                    }
+                ]
+            },
+            basemap=basemap,
+            write_artifacts=False,
+        )
+
+
+def test_i7_i8_m10_m11_courtyard_png_hole_winding_oo_matplotlib_and_svg_zero_drift_inversion():
+    """I7/I8/M10/M11 regressions:
+    - I7: Courtyard polygon with SAME-WINDING (both CCW) exterior & hole preserves hollow center in PNG.
+    - I8: Module does NOT bind global `matplotlib.pyplot` (`plt`).
+    - M11: SVG XML coordinate inversion recovers exact metric coordinates (< 0.05m) AND courtyard
+      `B-01` core lies strictly inside solid wall (not hollow courtyard).
+    """
+    # I8: Verify thread-safe OO Matplotlib (no global pyplot imported)
+    assert not hasattr(sd_mod, "plt")
+
+    # I7: Same-winding CCW outer + CCW inner hole courtyard building
+    outer_ccw = [(40, 40), (160, 40), (160, 160), (40, 160), (40, 40)]
+    inner_same_ccw = [(75, 75), (125, 75), (125, 125), (75, 125), (75, 75)]
+    same_winding_poly = {
+        "type": "Polygon",
+        "coordinates": [
+            [list(_TO_WGS(_ORIGIN_X + dx, _ORIGIN_Y + dy)) for dx, dy in outer_ccw],
+            [list(_TO_WGS(_ORIGIN_X + dx, _ORIGIN_Y + dy)) for dx, dy in inner_same_ccw],
+        ],
+    }
+    bm_hole = {
+        "boundary": {"type": "Feature", "properties": {"id": "S-1"}, "geometry": _rect_wgs(0, 0, 200, 200)},
+        "buildings": [
+            {"type": "Feature", "properties": {"building_id": "B-CCW"}, "geometry": same_winding_poly}
+        ],
+    }
+    res_hole = compile_spatial_structure_diagram(
+        diagram_kind="renewal_action_map",
+        title="同向环四合院中庭保洞测试",
+        spec={"action_assignments": [{"ref": "B-CCW", "action": "preserve", "label": " "}]},
+        basemap=bm_hole,
+        analysis_crs="EPSG:32648",
+        write_artifacts=False,
+    )
+    assert res_hole["status"] == "ok"
+    png_bytes = base64.b64decode(res_hole["png_base64"])
+    im = Image.open(BytesIO(png_bytes)).convert("RGB")
+    w_px, h_px = im.size
+
+    # Map axis occupies [0.026, 0.072, 0.716, 0.824] of figure -> convert metric (mx, my) to PNG pixel
+    vminx, vminy, vmaxx, vmaxy = res_hole["metric_bounds"]["viewport"]
+    ax_left_px = 0.026 * w_px
+    ax_width_px = 0.716 * w_px
+    ax_bottom_px = (1.0 - 0.072) * h_px
+    ax_height_px = 0.824 * h_px
+
+    def metric_to_px(dx: float, dy: float) -> tuple[int, int]:
+        mx, my = _ORIGIN_X + dx, _ORIGIN_Y + dy
+        px = int(round(ax_left_px + ((mx - vminx) / (vmaxx - vminx)) * ax_width_px))
+        py = int(round(ax_bottom_px - ((my - vminy) / (vmaxy - vminy)) * ax_height_px))
+        return (px, py)
+
+    # Center of courtyard hole (100, 100) must remain white canvas (~255,255,255), NOT teal #0F766E (15,118,110)
+    hole_rgb = im.getpixel(metric_to_px(100, 100))
+    wall_rgb = im.getpixel(metric_to_px(55, 100))
+    assert hole_rgb[0] > 235 and hole_rgb[1] > 235 and hole_rgb[2] > 235, f"Courtyard hole filled! rgb={hole_rgb}"
+    # Wall pixel should be teal-tinted (R significantly lower than G/B)
+    assert wall_rgb[0] < 120 and wall_rgb[1] > 100, f"Courtyard wall not colored! rgb={wall_rgb}"
+
+    # M11: SVG XML coordinate inversion zero-drift + courtyard B-01 core interior check
+    basemap = _build_grounded_basemap()
+    res_inv = compile_spatial_structure_diagram(
+        diagram_kind="spatial_structure",
+        title="SVG反算零漂移与回字形核心校验",
+        spec={
+            "cores": [
+                {"id": "CORE-PNW", "label": "西北核", "ref": "P-NW", "tier": "primary"},
+                {"id": "CORE-B01", "label": "四合院核", "ref": "B-01", "tier": "secondary"},
+            ],
+            "axes": [
+                {"id": "AX-BI", "label": "双向主轴", "road_refs": ["R-MAIN"], "style": "primary"},
+            ],
+            "gateways": [
+                {"id": "GW-W", "label": "西门户", "ref": "ANC-GATE-W"},
+            ],
+        },
+        basemap=basemap,
+        analysis_crs="EPSG:32648",
+        write_artifacts=False,
+    )
+    assert res_inv["status"] == "ok"
+    root = ET.fromstring(res_inv["svg_content"].encode("utf-8"))
+    b_vminx, b_vminy, b_vmaxx, b_vmaxy = [float(v) for v in root.attrib["data-bounds-metric"].split(",")]
+    sx = float(root.attrib["data-scale-x"])
+    sy = float(root.attrib["data-scale-y"])
+    assert sx == pytest.approx(sy, rel=1e-9)
+
+    def _ns_strip(tag: str) -> str:
+        return tag.split("}")[-1]
+
+    cores_g = next(e for e in root.iter() if _ns_strip(e.tag) == "g" and e.attrib.get("id") == "diagram_cores")
+    pnw_g = next(e for e in cores_g if _ns_strip(e.tag) == "g" and e.attrib.get("data-id") == "CORE-PNW")
+    pnw_circle = next(e for e in pnw_g if _ns_strip(e.tag) == "circle")
+    svg_cx = float(pnw_circle.attrib["cx"])
+    svg_cy = float(pnw_circle.attrib["cy"])
+    # Invert _MAP_X0 = 36.0, _MAP_Y1 = 836.0
+    inv_mx = b_vminx + (svg_cx - 36.0) / sx
+    inv_my = b_vminy + (836.0 - svg_cy) / sy
+    assert inv_mx == pytest.approx(_ORIGIN_X + 92.5, abs=0.05)
+    assert inv_my == pytest.approx(_ORIGIN_Y + 192.5, abs=0.05)
+
+    # Verify courtyard B-01 core lies strictly inside solid wall, NOT inside courtyard hole (52..78, 68..92)
+    b01_core = next(c for c in res_inv["elements"]["cores"] if c["id"] == "CORE-B01")
+    b01_pt = Point(b01_core["center_xy"][0], b01_core["center_xy"][1])
+    b01_outer = Polygon([
+        (_ORIGIN_X + 35, _ORIGIN_Y + 55),
+        (_ORIGIN_X + 95, _ORIGIN_Y + 55),
+        (_ORIGIN_X + 95, _ORIGIN_Y + 105),
+        (_ORIGIN_X + 35, _ORIGIN_Y + 105),
+    ])
+    b01_hole = Polygon([
+        (_ORIGIN_X + 52, _ORIGIN_Y + 68),
+        (_ORIGIN_X + 78, _ORIGIN_Y + 68),
+        (_ORIGIN_X + 78, _ORIGIN_Y + 92),
+        (_ORIGIN_X + 52, _ORIGIN_Y + 92),
+    ])
+    b01_solid = b01_outer.difference(b01_hole)
+    assert b01_solid.covers(b01_pt)
+    assert not b01_hole.contains(b01_pt)
