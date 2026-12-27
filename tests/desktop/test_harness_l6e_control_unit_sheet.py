@@ -662,3 +662,419 @@ def test_control_unit_sheet_store_crud_409_400_corrupt_json_and_ro_immutability(
     finally:
         if sym_proj.exists() or sym_proj.is_symlink() or sym_proj.is_junction():
             os.rmdir(sym_proj)
+
+
+def test_b1_windows_ads_reserved_names_relative_and_dotdot_paths(tmp_path: Path) -> None:
+    """B1: Reject NTFS ADS (`:`), Windows reserved device names, `..`, trailing `.`,
+    and relative / `..` project_dir paths up front BEFORE rendering or creating directories.
+    """
+    bad_sheet_ids = [
+        "cus:ads",
+        "cus:stream.txt",
+        "bad..id",
+        "trailing.",
+        "CON",
+        "con",
+        "nul",
+        "AUX",
+        "aux.1",
+        "prn.svg",
+        "COM1",
+        "com9.dxf",
+        "LPT1",
+        "lpt9.png",
+    ]
+    for bad_id in bad_sheet_ids:
+        with pytest.raises(StoreError) as exc_info:
+            compile_control_unit_sheet_bundle(
+                parcel_ref="CD-B1-01",
+                parcel_geometry=_make_corner_parcel_geojson(),
+                project_dir=tmp_path,
+                project_id="proj_b1",
+                sheet_id=bad_id,
+                write_artifacts=True,
+            )
+        assert exc_info.value.code == "INVALID_SHEET_ID"
+
+    # Store must also reject reserved/ADS sheet_ids
+    store = ControlUnitSheetStore(tmp_path / "store_b1", "proj_b1")
+    for bad_id in ("cus:ads", "CON", "aux.1", "a..b"):
+        with pytest.raises(StoreError) as s_exc:
+            store.get_sheet(bad_id)
+        assert s_exc.value.code == "INVALID_SHEET_ID"
+
+    # Relative project_dir rejected up front
+    with pytest.raises(ValueError):
+        compile_control_unit_sheet_bundle(
+            parcel_ref="CD-B1-REL",
+            parcel_geometry=_make_corner_parcel_geojson(),
+            project_dir=Path("relative_proj_dir"),
+            project_id="proj_b1",
+            write_artifacts=True,
+        )
+
+    # Path with `..` component rejected up front
+    dotdot_dir = tmp_path / "sub_a" / ".." / "sub_b"
+    with pytest.raises(ValueError):
+        compile_control_unit_sheet_bundle(
+            parcel_ref="CD-B1-DOTDOT",
+            parcel_geometry=_make_corner_parcel_geojson(),
+            project_dir=dotdot_dir,
+            project_id="proj_b1",
+            write_artifacts=True,
+        )
+    assert not (tmp_path / "sub_b").exists()
+
+
+def test_b2_per_field_lock_provenance_and_road_setbacks_alias_canonicalization(tmp_path: Path) -> None:
+    """B2: Mark `source='locked_ledger', verified=True` strictly per locked field/facility key,
+    and canonicalize `road_setbacks_m` aliases (`主干路` <-> `arterial`) during lock resolution.
+    """
+    pid = "proj_l6e_b2"
+    ledger = PlanningConditionsLedgerStore(tmp_path, pid)
+    ledger.lock_conditions(
+        conditions={
+            "max_far": 2.4,
+            "road_setbacks_m": {"主干路": 14.0},
+            "required_facilities_m2": {"kindergarten_m2": 3200.0},
+        },
+        locked_by="chief_planner",
+    )
+
+    res = compile_control_unit_sheet(
+        parcel_ref="CD-B2-01",
+        parcel_geometry=_make_corner_parcel_geojson(),
+        abutting_roads=_make_corner_roads(),
+        conditions={
+            "max_far": 3.8,          # conflicts with locked 2.4
+            "max_height_m": 75.0,    # unverified caller field (NOT locked!)
+            "road_setbacks_m": {"arterial": 6.0, "branch": 4.0},  # alias conflict with locked 主干路=14.0
+            "required_facilities_m2": {
+                "kindergarten_m2": 1000.0,  # conflicts with locked 3200.0
+                "elderly_care_m2": 600.0,   # unverified caller facility
+            },
+        },
+        project_dir=tmp_path,
+        project_id=pid,
+        write_artifacts=False,
+    )
+
+    mand = {row["key"]: row for row in res["mandatory_indicators"]}
+    # Locked field -> verified=True, source='locked_ledger'
+    assert mand["max_far"]["value"] == 2.4
+    assert mand["max_far"]["source"] == "locked_ledger"
+    assert mand["max_far"]["verified"] is True
+
+    # Unverified caller field on partially locked project -> MUST NOT claim locked_ledger / verified=True
+    assert mand["max_height_m"]["value"] == 75.0
+    assert mand["max_height_m"]["source"] == "caller_unverified"
+    assert mand["max_height_m"]["verified"] is False
+
+    # Mixed required_facilities_m2 -> per-key provenance preserved, overall verified=False
+    fac_row = mand["required_facilities_m2"]
+    assert fac_row["value"]["kindergarten_m2"] == 3200.0
+    assert fac_row["value"]["elderly_care_m2"] == 600.0
+    assert fac_row["verified"] is False
+    assert fac_row["field_sources"]["kindergarten_m2"] == "locked_ledger"
+    assert fac_row["field_sources"]["elderly_care_m2"] == "caller_unverified"
+
+    # Canonicalized road_setbacks_m: locked `主干路: 14.0` overrides caller `arterial: 6.0`
+    assert res["effective_conditions"]["road_setbacks_m"]["arterial"] == 14.0
+    assert "road_setbacks_m" in res["locked_conditions_meta"]["clamped_fields"]
+    arterial_edges = [e for e in res["redline"]["edges"] if e["road_class"] == "arterial"]
+    assert arterial_edges and arterial_edges[0]["setback_m"] == 14.0
+
+
+def test_b3_svg_access_arrow_shapes_xml_ctrl_chars_and_mathtext_safety() -> None:
+    """B3: `<g id='access_arrows'>` contains actual `<path>` arrow shapes AND `<text>` labels;
+    XML 1.0 control characters and malformed Matplotlib mathtext `$\\frac{1}{$` never crash or leak.
+    """
+    roads = _make_corner_roads()
+    roads[0]["name"] = "天府$A\\frac{1}{$大道\x00\x07\n南段"
+    roads[1]["name"] = "锦悦$B_2^{$支路\x1b"
+
+    res, blobs = compile_control_unit_sheet_bundle(
+        parcel_ref="CD-$\\frac{1}{$-01\x00\x08",
+        unit_code="UNIT\x0b$x^2_",
+        parcel_name="示例$100\\alpha{\x1f\r\n地块",
+        land_use_code="R2",
+        land_use_name="居住$R2\x0c用地",
+        parcel_geometry=_make_corner_parcel_geojson(),
+        abutting_roads=roads,
+        conditions={"protected_heritage_notes": "保护$\\sqrt{\x01遗址"},
+        write_artifacts=False,
+    )
+
+    # Sanitized metadata has zero illegal XML control chars
+    for txt in (res["parcel_ref"], res["unit_code"], res["parcel_name"]):
+        assert not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in txt)
+
+    # SVG is valid XML and `<g id='access_arrows'>` contains BOTH arrow <path> shapes and <text> labels
+    svg_root = ET.fromstring(blobs["svg"])
+    arrow_groups = [el for el in svg_root.iter() if el.tag.endswith("g") and el.attrib.get("id") == "access_arrows"]
+    assert len(arrow_groups) == 1
+    arrow_g = arrow_groups[0]
+    path_els = [el for el in arrow_g.iter() if el.tag.endswith("path")]
+    text_els = [el for el in arrow_g.iter() if el.tag.endswith("text")]
+    assert len(path_els) >= 2, f"Expected arrow <path> shapes inside <g id='access_arrows'>, got {len(path_els)}"
+    assert len(text_els) >= 2, f"Expected arrow <text> labels inside <g id='access_arrows'>, got {len(text_els)}"
+
+    # DXF also parses cleanly
+    ezdxf.read(StringIO(blobs["dxf"].decode("utf-8")))
+
+
+def test_i4_i5_polygon_with_hole_and_concave_u_courtyard_occlusion() -> None:
+    """I4: Polygons with holes render with compound paths, emit hole rings in DXF `02_BUILDING_CONTROL_LINE`,
+    and apply setback clearance around interior holes.
+    I5: Concave parcel self-occlusion prevents an inner edge from falsely matching an exterior road.
+    """
+    # I4: 120m x 100m parcel with 30m x 30m central hole
+    x0, y0 = _LON0, _LAT0
+    x1, y1 = _LON0 + _DLON_120M, _LAT0 + _DLAT_100M
+    hx0 = _LON0 + 45.0 / 95785.0
+    hx1 = _LON0 + 75.0 / 95785.0
+    hy0 = _LAT0 + 35.0 / 110865.0
+    hy1 = _LAT0 + 65.0 / 110865.0
+    holed_parcel = {
+        "type": "Polygon",
+        "coordinates": [
+            [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]],
+            [[hx0, hy0], [hx0, hy1], [hx1, hy1], [hx1, hy0], [hx0, hy0]],
+        ],
+    }
+
+    res_hole, blobs_hole = compile_control_unit_sheet_bundle(
+        parcel_ref="CD-HOLE-01",
+        parcel_geometry=holed_parcel,
+        conditions={"min_setback_m": 5.0},
+        write_artifacts=False,
+    )
+    # Parcel area ≈ 120*100 - 30*30 = 11,100 m².
+    # Setback envelope: outer inset 5m -> 110*90 = 9,900 m²; hole expands outward 5m -> 40*40 = 1,600 m²;
+    # net buildable envelope ≈ 8,300 m² (WITHOUT hole setback it would be ~9,000 m²!).
+    assert 10800.0 <= res_hole["metrics"]["site_area_m2"] <= 11400.0
+    assert 8050.0 <= res_hole["metrics"]["setback_envelope_area_m2"] <= 8550.0
+
+    # DXF `02_BUILDING_CONTROL_LINE` must emit BOTH exterior and interior hole polylines
+    doc_hole = ezdxf.read(StringIO(blobs_hole["dxf"].decode("utf-8")))
+    sb_lwpolys = [
+        e for e in doc_hole.modelspace()
+        if e.dxftype() == "LWPOLYLINE" and str(e.dxf.layer) == "02_BUILDING_CONTROL_LINE"
+    ]
+    assert len(sb_lwpolys) >= 2
+    ET.fromstring(blobs_hole["svg"])
+
+    # I5: C-shaped concave parcel (opening East, with a bottom wing at y in [0, 12]
+    # shielding an inner South-facing edge at y=24 from the South road at y=-5)
+    from shapely.geometry import LineString, Polygon
+
+    c_parcel = Polygon([
+        (0.0, 0.0),
+        (100.0, 0.0),
+        (100.0, 12.0),
+        (20.0, 12.0),
+        (20.0, 24.0),
+        (100.0, 24.0),
+        (100.0, 80.0),
+        (0.0, 80.0),
+    ])
+    south_road = [
+        {
+            "road_id": "rd_south",
+            "name": "南侧主干路",
+            "road_class": "arterial",
+            "width_m": 10.0,
+            "geometry": LineString([(-20.0, -5.0), (120.0, -5.0)]),
+        }
+    ]
+    ac = compute_access_controls(c_parcel, south_road)
+    # ONLY the outer bottom edge (length 100m at y=0) should match the South road,
+    # NOT the occluded inner courtyard ceiling (length 80m at y=24)!
+    matched_lengths = [s["length_m"] for s in ac["eligible_access"]]
+    assert len(matched_lengths) == 1
+    assert math.isclose(matched_lengths[0], 100.0, abs_tol=0.5)
+
+
+def test_i6_i7_png_phys_300dpi_and_narrow_parcel_icon_packing() -> None:
+    """I6: Stamped PNG preserves 300 DPI `pHYs` chunk AND all GB 45438 chunks.
+    I7: Narrow parcel with 6 floating facilities packs all icons strictly inside the setback
+    envelope with pairwise spacing >= 2.05 * radius_m.
+    """
+    # I6: 300 DPI pHYs + GB 45438 metadata preserved simultaneously
+    _, blobs = compile_control_unit_sheet_bundle(
+        parcel_ref="CD-DPI-01",
+        parcel_geometry=_make_corner_parcel_geojson(),
+        abutting_roads=_make_corner_roads(),
+        origin="ai",
+        write_artifacts=False,
+    )
+    with Image.open(BytesIO(blobs["png"])) as img:
+        assert "dpi" in img.info, "Missing PNG pHYs DPI metadata"
+        assert round(img.info["dpi"][0]) == 300
+        assert round(img.info["dpi"][1]) == 300
+    gb_read = read_png_gb45438_metadata(blobs["png"])
+    assert gb_read is not None
+    assert gb_read["standard"] == "GB 45438-2025"
+    assert gb_read["AIGC"]["Label"] == "1"
+    assert gb_read["xmp_present"] is True
+
+    # I7: Narrow 14m (E-W) x 75m (N-S) parcel with 6 floating icons
+    dx14 = 14.0 / 95785.0
+    dy75 = 75.0 / 110865.0
+    narrow_parcel = {
+        "type": "Polygon",
+        "coordinates": [[
+            [_LON0, _LAT0],
+            [_LON0 + dx14, _LAT0],
+            [_LON0 + dx14, _LAT0 + dy75],
+            [_LON0, _LAT0 + dy75],
+            [_LON0, _LAT0],
+        ]],
+    }
+    res_narrow = compile_control_unit_sheet(
+        parcel_ref="CD-NARROW-01",
+        parcel_geometry=narrow_parcel,
+        conditions={
+            "min_setback_m": 1.0,
+            "required_facilities_m2": {
+                "kindergarten_m2": 1200.0,
+                "elderly_care_m2": 600.0,
+                "community_center_m2": 800.0,
+                "health_station_m2": 400.0,
+            },
+            "parking_spaces": 50,
+            "pocket_park_m2": 300.0,
+        },
+        write_artifacts=False,
+    )
+    icons = res_narrow["floating_facilities"]
+    assert len(icons) == 6
+    # Verify all 6 icons sit strictly inside the setback polygon (projected from overlay_geojson)
+    from desktop.backend.harness_planning import build_analysis_plane
+    from shapely.geometry import Point, shape
+
+    sb_feats = [f for f in res_narrow["overlay_geojson"]["features"] if f["properties"]["layer"] == "control_setback"]
+    assert len(sb_feats) == 1
+    sb_wgs = shape(sb_feats[0]["geometry"])
+    plane = build_analysis_plane([sb_wgs], crs="EPSG:4326", analysis_crs=res_narrow["analysis_crs"])
+    sb_proj = plane.project(sb_wgs)
+    for ic in icons:
+        pt = Point(ic["x_m"], ic["y_m"])
+        assert sb_proj.buffer(0.05).covers(pt), f"Icon {ic['code']} placed outside setback envelope"
+    for i in range(len(icons)):
+        for j in range(i + 1, len(icons)):
+            d = math.hypot(icons[i]["x_m"] - icons[j]["x_m"], icons[i]["y_m"] - icons[j]["y_m"])
+            assert d >= icons[i]["radius_m"] * 2.05
+
+
+def test_i8_i9_m10_m11_m12_bounds_threads_t_junction_setback_basis_and_polish() -> None:
+    """I8: Physical bounds validation on unlocked conditions.
+    I9: Thread-safe concurrent OO Matplotlib rendering.
+    M10: Mid-block T-intersection clearance includes `other_hw`.
+    M11: `setback_basis` reports `default_code_reference` when class default > `min_setback_m`.
+    M12: Direct `width_m` validation, unclosed context polygon rejection, and `sheet_id` forwarding.
+    """
+    # I8: Physical bounds validation on unlocked numeric conditions
+    invalid_condition_cases = [
+        {"max_far": 0.0},
+        {"max_far": -1.5},
+        {"min_far": 0.0},
+        {"min_far": -0.5},
+        {"min_far": 3.0, "max_far": 2.0},
+        {"max_density_pct": -1.0},
+        {"max_density_pct": 105.0},
+        {"min_green_ratio_pct": -5.0},
+        {"min_green_ratio_pct": 120.0},
+        {"max_height_m": 0.0},
+        {"max_height_m": -10.0},
+        {"min_setback_m": -2.0},
+        {"parking_per_100m2": -0.5},
+    ]
+    for bad_cond in invalid_condition_cases:
+        with pytest.raises(ValueError):
+            compile_control_unit_sheet(
+                parcel_ref="CD-I8-BAD",
+                parcel_geometry=_make_corner_parcel_geojson(),
+                conditions=bad_cond,
+                write_artifacts=False,
+            )
+
+    # I9: Concurrent rendering across threads without pyplot global state conflicts
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _compile_one(idx: int) -> tuple[dict, dict[str, bytes]]:
+        return compile_control_unit_sheet_bundle(
+            parcel_ref=f"CD-THR-{idx}",
+            parcel_geometry=_make_corner_parcel_geojson(),
+            abutting_roads=_make_corner_roads(),
+            write_artifacts=False,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(_compile_one, i) for i in range(2)]
+        results = [f.result() for f in futs]
+    for res_t, blobs_t in results:
+        assert res_t["status"] == "ok"
+        ET.fromstring(blobs_t["svg"])
+        ezdxf.read(StringIO(blobs_t["dxf"].decode("utf-8")))
+
+    # M10: Mid-block T-intersection clearance includes crossing road half-width `other_hw`
+    from shapely.geometry import LineString, Polygon
+
+    long_parcel = Polygon([(0.0, 0.0), (200.0, 0.0), (200.0, 80.0), (0.0, 80.0)])
+    t_roads = [
+        {
+            "road_id": "r_main",
+            "name": "主干路",
+            "road_class": "arterial",
+            "width_m": 30.0,
+            "geometry": LineString([(-20.0, -15.0), (220.0, -15.0)]),
+        },
+        {
+            "road_id": "r_stem",
+            "name": "丁字支路",
+            "road_class": "branch",
+            "width_m": 20.0,  # other_hw = 10.0m
+            "geometry": LineString([(100.0, -15.0), (100.0, -80.0)]),
+        },
+    ]
+    ac_t = compute_access_controls(long_parcel, t_roads)
+    assert len(ac_t["no_vehicular_access"]) == 1
+    # [100 - 10 - 70, 100 + 10 + 70] = [20, 180] -> length = 160m
+    assert math.isclose(ac_t["no_vehicular_access"][0]["length_m"], 160.0, abs_tol=0.5)
+
+    # M11: `setback_basis` reports `default_code_reference` when class default (10m arterial) > min_setback_m (5m)
+    res_m11 = compile_control_unit_sheet(
+        parcel_ref="CD-M11-01",
+        parcel_geometry=_make_corner_parcel_geojson(),
+        abutting_roads=_make_corner_roads(),
+        conditions={"min_setback_m": 5.0},
+        sheet_id="cus_m11_forwarded",
+        write_artifacts=False,
+    )
+    assert res_m11["metrics"]["setback_basis"] == "default_code_reference"
+    # M12: `sheet_id` forwarded cleanly through `compile_control_unit_sheet`
+    assert res_m11["sheet_id"] == "cus_m11_forwarded"
+
+    # M12: `compute_access_controls` rejects bool/negative width_m
+    for bad_w in (True, -5.0, float("nan")):
+        with pytest.raises(ValueError):
+            compute_access_controls(
+                long_parcel,
+                [{"road_id": "r_bad", "width_m": bad_w, "geometry": LineString([(0.0, -10.0), (200.0, -10.0)])}],
+            )
+
+    # M12: `_parse_context_polygons` rejects unclosed polygon ring
+    with pytest.raises(ValueError):
+        compile_control_unit_sheet(
+            parcel_ref="CD-M12-UNCLOSED",
+            parcel_geometry=_make_corner_parcel_geojson(),
+            adjacent_parcels=[
+                {
+                    "type": "Polygon",
+                    "coordinates": [[[_LON0, _LAT0], [_LON0 + _DLON_15M, _LAT0], [_LON0 + _DLON_15M, _LAT0 + _DLAT_15M], [_LON0, _LAT0 + _DLAT_15M]]],
+                }
+            ],
+            write_artifacts=False,
+        )
+

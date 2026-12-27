@@ -30,17 +30,23 @@ from hashlib import sha256
 from io import BytesIO, StringIO
 import json
 import math
+import os
 from pathlib import Path
+import re
+import struct
+import threading
 from typing import Any
 from uuid import uuid4
 import xml.etree.ElementTree as ET
+import zlib
 
 import duckdb
 import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib.patches import Circle, FancyBboxPatch, Polygon as MplPolygon, Rectangle
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.backends.backend_svg import FigureCanvasSVG
+from matplotlib.figure import Figure
+from matplotlib.patches import Circle, FancyArrowPatch, FancyBboxPatch, PathPatch, Rectangle
+from matplotlib.path import Path as MplPath
 from shapely import force_2d, get_coordinates, make_valid
 from shapely.geometry import LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon, shape
 from shapely.geometry.base import BaseGeometry
@@ -54,6 +60,7 @@ from desktop.backend.harness_planning import (
     safe_geojson_output,
 )
 from desktop.backend.harness_planning.conditions_ledger import (
+    PLANNING_CONDITION_BOUNDS,
     _safe_rollback,
     _table_exists_ro,
     resolve_effective_planning_conditions,
@@ -79,8 +86,18 @@ from desktop.backend.harness_sp1.store import (
 )
 from desktop.backend.project_layer_settings import _checked_file
 
-plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "PingFang SC", "Noto Sans CJK SC", "DejaVu Sans"]
-plt.rcParams["axes.unicode_minus"] = False
+_RENDER_LOCK = threading.Lock()
+_CJK_FONTS = ["Microsoft YaHei", "SimHei", "PingFang SC", "Noto Sans CJK SC", "DejaVu Sans"]
+_SHEET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_WIN_RESERVED_STEMS = frozenset({
+    "con",
+    "prn",
+    "aux",
+    "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+_ILLEGAL_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 CONTROL_UNIT_SHEET_REV = "l6e-control-unit-sheet.v1"
 MISSING_REGULATORY_LABEL = "未核定（待补录）"
@@ -181,6 +198,35 @@ def _load_ezdxf():
     import ezdxf
 
     return ezdxf
+
+
+def _sanitize_text(val: Any, *, max_len: int | None = None) -> str:
+    """Strip XML 1.0 illegal control characters and normalize CR/LF/TAB to spaces."""
+    if val is None:
+        return ""
+    s = str(val).replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    s = _ILLEGAL_XML_CTRL_RE.sub("", s).strip()
+    if max_len is not None and len(s) > max_len:
+        return s[:max_len]
+    return s
+
+
+def _validate_sheet_id(raw_sid: Any) -> str:
+    """Validate `sheet_id` forbidding NTFS ADS (`:`), `..`, trailing `.`, and Windows reserved names."""
+    clean = _check_ref(raw_sid, "INVALID_SHEET_ID")
+    if (
+        not _SHEET_ID_RE.fullmatch(clean)
+        or ":" in clean
+        or ".." in clean
+        or clean.endswith(".")
+    ):
+        raise StoreError("INVALID_SHEET_ID", status_code=400)
+    stem = clean.split(".", 1)[0].lower()
+    if stem in _WIN_RESERVED_STEMS:
+        raise StoreError("INVALID_SHEET_ID", status_code=400)
+    if os.name == "nt" and any(os.path.isreserved(f"{clean}.{ext}") for ext in ("svg", "png", "dxf")):
+        raise StoreError("INVALID_SHEET_ID", status_code=400)
+    return clean
 
 
 def _normalize_analysis_crs(analysis_crs: Any) -> str | None:
@@ -462,11 +508,8 @@ def _parse_road_records(raw: Any, *, crs: str) -> list[dict[str, Any]]:
         )
         cls_raw = _prop_get(item, "road_class", "class", "highway", "level")
         road_class = _normalize_road_class(cls_raw, width_m=width_m)
-        road_name = (
-            str(name_raw).strip()[:64]
-            if name_raw is not None and str(name_raw).strip()
-            else f"{ROAD_CLASS_ZH[road_class]}{idx + 1}"
-        )
+        sanitized_rname = _sanitize_text(name_raw, max_len=64) if name_raw is not None else ""
+        road_name = sanitized_rname or f"{ROAD_CLASS_ZH[road_class]}{idx + 1}"
         out.append({
             "road_id": road_id,
             "name": road_name,
@@ -494,7 +537,19 @@ def _parse_context_polygons(raw: Any, name: str, *, crs: str) -> list[dict[str, 
             gtype = raw_geom.get("type")
             if gtype not in ("Polygon", "MultiPolygon"):
                 raise ValueError(f"{name}[{idx}] 必须为多边形几何: {gtype!r}")
-            _validate_coord_tree(raw_geom.get("coordinates"), f"{name}[{idx}]", check_wgs84=check_wgs84)
+            raw_coords = raw_geom.get("coordinates")
+            _validate_coord_tree(raw_coords, f"{name}[{idx}]", check_wgs84=check_wgs84)
+            parts = [raw_coords] if gtype == "Polygon" else raw_coords
+            if not isinstance(parts, (list, tuple)) or not parts:
+                raise ValueError(f"{name}[{idx}] 多边形坐标环为空。")
+            for part in parts:
+                if not isinstance(part, (list, tuple)) or not part:
+                    raise ValueError(f"{name}[{idx}] 多边形坐标环为空。")
+                for ring in part:
+                    if not isinstance(ring, (list, tuple)) or len(ring) < 4:
+                        raise ValueError(f"{name}[{idx}] INVALID_POLYGON_RING: 多边形环至少需要 4 个闭合顶点。")
+                    if tuple(ring[0][:2]) != tuple(ring[-1][:2]):
+                        raise ValueError(f"{name}[{idx}] INVALID_POLYGON_RING: 多边形首尾顶点必须闭合。")
             g2d = force_2d(shape(raw_geom))
         else:
             raise ValueError(f"{name}[{idx}] 缺少有效几何。")
@@ -504,8 +559,9 @@ def _parse_context_polygons(raw: Any, name: str, *, crs: str) -> list[dict[str, 
         if poly is None:
             continue
         lbl = _prop_get(item, "label", "name", "parcel_ref", "lock_id", "id")
+        clean_lbl = _sanitize_text(lbl, max_len=48) if lbl is not None else ""
         out.append({
-            "label": str(lbl).strip()[:48] if lbl is not None and str(lbl).strip() else f"{name}_{idx + 1}",
+            "label": clean_lbl or f"{name}_{idx + 1}",
             "geometry": poly,
         })
     return out
@@ -521,8 +577,10 @@ def _edge_faces_road(
     out_normal: tuple[float, float],
     road_geom: BaseGeometry,
     max_dist_m: float,
+    *,
+    parcel_proj: Polygon | MultiPolygon | None = None,
 ) -> float | None:
-    """Return distance to `road_geom` if `seg` genuinely faces outward along it within `max_dist_m`."""
+    """Return distance to `road_geom` if `seg` genuinely faces outward along it without self-occlusion."""
     if road_geom is None or road_geom.is_empty:
         return None
     seg_len = float(seg.length)
@@ -544,6 +602,10 @@ def _edge_faces_road(
         return 0.0
     facing_cos = (dx / dist) * out_normal[0] + (dy / dist) * out_normal[1]
     if facing_cos < 0.35:
+        return None
+
+    # Concave parcel self-occlusion guard: reject inner courtyard edges looking across own wing
+    if parcel_proj is not None and float(LineString([mid, p_tgt]).intersection(parcel_proj).length) > 0.5:
         return None
 
     # Guard against a perpendicular crossing road off the edge's end claiming this edge
@@ -599,7 +661,9 @@ def _extract_redline_edges(
             for r_idx, rd in enumerate(roads_proj):
                 w_m = rd.get("width_m") or 0.0
                 max_d = max(w_m * 0.5 + 15.0, 32.0)
-                d = _edge_faces_road(seg, (out_nx, out_ny), rd["geometry"], max_d)
+                d = _edge_faces_road(
+                    seg, (out_nx, out_ny), rd["geometry"], max_d, parcel_proj=parcel_proj
+                )
                 if d is not None and (best_dist is None or d < best_dist - 1e-6):
                     best_dist = d
                     best_road_idx = r_idx
@@ -654,13 +718,16 @@ def _normalize_proj_roads(roads_proj: list[Any] | None) -> list[dict[str, Any]]:
                 "geometry": item,
             })
         elif isinstance(item, dict) and isinstance(item.get("geometry"), BaseGeometry):
-            width_m = item.get("width_m")
+            width_m = _parse_finite_float(
+                item.get("width_m"), f"roads_proj[{idx}].width_m", optional=True, exclusive_min=0.0, max_val=200.0
+            )
             rc = _normalize_road_class(item.get("road_class"), width_m=width_m)
+            clean_name = _sanitize_text(item.get("name"), max_len=64) if item.get("name") is not None else ""
             norm.append({
                 "road_id": str(item.get("road_id") or f"road_{idx + 1}"),
-                "name": str(item.get("name") or f"{ROAD_CLASS_ZH[rc]}{idx + 1}"),
+                "name": clean_name or f"{ROAD_CLASS_ZH[rc]}{idx + 1}",
                 "road_class": rc,
-                "width_m": float(width_m) if width_m is not None else None,
+                "width_m": width_m,
                 "geometry": item["geometry"],
             })
     return norm
@@ -773,8 +840,8 @@ def compute_access_controls(
                 continue
 
             if 0.0 <= s_raw <= seg_len:
-                a = max(0.0, s_raw - c_m)
-                b = min(seg_len, s_raw + c_m)
+                a = max(0.0, s_raw - other_hw - c_m)
+                b = min(seg_len, s_raw + other_hw + c_m)
                 if b - a > 0.1:
                     blocked_raw.append((a, b))
             elif s_raw > seg_len:
@@ -914,26 +981,57 @@ def compute_access_controls(
     }
 
 
+def _canonicalize_road_setbacks_map(raw_map: Any) -> dict[str, float]:
+    """Canonicalize road setback keys via `ROAD_CLASS_ALIASES` (conservative `max()` on collisions)."""
+    if not isinstance(raw_map, dict):
+        return {}
+    out: dict[str, float] = {}
+    for rk, rv in raw_map.items():
+        if rv is None or rv == "":
+            continue
+        fv = _parse_finite_float(rv, f"road_setbacks_m.{rk}", optional=True, min_val=0.0, max_val=100.0)
+        if fv is None:
+            continue
+        rk_str = str(rk).strip()
+        rk_low = rk_str.lower()
+        mapped = ROAD_CLASS_ALIASES.get(rk_low, ROAD_CLASS_ALIASES.get(rk_str, rk_low))
+        if mapped == "lot_line":
+            mapped = "lot"
+        prev = out.get(mapped)
+        out[mapped] = fv if prev is None else max(prev, fv)
+    return out
+
+
+def _canonicalize_facilities_map(raw_map: Any) -> dict[str, float]:
+    if not isinstance(raw_map, dict):
+        return {}
+    out: dict[str, float] = {}
+    for fk, rv in raw_map.items():
+        if rv is None or rv == "":
+            continue
+        fv = _parse_finite_float(rv, f"required_facilities_m2.{fk}", optional=True, min_val=0.0, max_val=1_000_000.0)
+        if fv is None:
+            continue
+        ck = str(fk).strip().lower()[:40]
+        if not ck:
+            continue
+        prev = out.get(ck)
+        out[ck] = fv if prev is None else max(prev, fv)
+    return out
+
+
 def _compute_piecewise_setback_envelope(
     parcel_proj: Polygon | MultiPolygon,
     edges: list[dict[str, Any]],
     effective_conditions: dict[str, Any],
 ) -> tuple[Polygon | MultiPolygon | None, list[dict[str, Any]], str]:
-    """Derive inward building control line (`建筑控制线`) via exact metric piecewise edge setbacks."""
+    """Derive inward building control line (`建筑控制线`) via exact metric piecewise edge setbacks,
+    including lot-line setback clearance around any interior polygon holes (`poly.interiors`).
+    """
     raw_rs = effective_conditions.get("road_setbacks_m")
     if raw_rs is None and isinstance(effective_conditions.get("road_setback_m"), dict):
         raw_rs = effective_conditions.get("road_setback_m")
-
-    norm_rs: dict[str, float] = {}
-    if isinstance(raw_rs, dict):
-        for rk, rv in raw_rs.items():
-            fv = _parse_finite_float(rv, f"road_setbacks_m.{rk}", optional=True, min_val=0.0, max_val=100.0)
-            if fv is None:
-                continue
-            rk_clean = str(rk).strip().lower()
-            mapped = ROAD_CLASS_ALIASES.get(rk_clean, ROAD_CLASS_ALIASES.get(str(rk).strip(), rk_clean))
-            prev = norm_rs.get(mapped)
-            norm_rs[mapped] = fv if prev is None else max(prev, fv)
+    norm_rs = _canonicalize_road_setbacks_map(raw_rs)
 
     scalar_road_sb = None
     if not isinstance(effective_conditions.get("road_setback_m"), dict):
@@ -963,16 +1061,21 @@ def _compute_piecewise_setback_envelope(
                     sb = 0.0
                     basis = "statutory_zero_setback"
                 else:
-                    sb = max(min_sb, DEFAULT_ROAD_CLASS_SETBACK_M[r_cls])
-                    basis = "statutory_min_and_road_class"
+                    default_cls_sb = DEFAULT_ROAD_CLASS_SETBACK_M[r_cls]
+                    if default_cls_sb > min_sb + 1e-9:
+                        sb = default_cls_sb
+                        basis = "statutory_min_and_road_class"
+                        used_default_reference = True
+                    else:
+                        sb = min_sb
+                        basis = "statutory_min_setback"
             else:
                 sb = DEFAULT_ROAD_CLASS_SETBACK_M[r_cls]
                 basis = "default_code_reference"
                 used_default_reference = True
         else:
-            if "lot" in norm_rs or "lot_line" in norm_rs:
-                lot_val = max(norm_rs.get("lot", 0.0), norm_rs.get("lot_line", 0.0))
-                sb = max(lot_val, min_sb if min_sb is not None else 0.0)
+            if "lot" in norm_rs:
+                sb = max(norm_rs["lot"], min_sb if min_sb is not None else 0.0)
                 basis = "statutory_lot_setback"
             elif min_sb is not None:
                 sb = min_sb
@@ -993,6 +1096,22 @@ def _compute_piecewise_setback_envelope(
         })
         if sb > 1e-6:
             cut_bands.append(edge["seg"].buffer(float(sb), quad_segs=16))
+
+    # Apply lot-line / min_setback_m clearance around interior polygon holes (`poly.interiors`)
+    if "lot" in norm_rs:
+        hole_sb = max(norm_rs["lot"], min_sb if min_sb is not None else 0.0)
+    elif min_sb is not None:
+        hole_sb = min_sb
+    else:
+        hole_sb = DEFAULT_LOT_SETBACK_M
+
+    for poly in _iter_polygons(parcel_proj):
+        for hole in poly.interiors:
+            if min_sb is None and "lot" not in norm_rs:
+                used_default_reference = True
+            hcoords = list(hole.coords)
+            if hole_sb > 1e-6 and len(hcoords) >= 2:
+                cut_bands.append(LineString(hcoords).buffer(float(hole_sb), quad_segs=16))
 
     if not cut_bands:
         return parcel_proj, edge_setbacks, "statutory_zero_setback"
@@ -1017,31 +1136,82 @@ def _resolve_regulatory_conditions(
     project_id: str | None,
     caller_conditions: dict[str, Any] | None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Resolve effective conditions strictly read-only, giving L6-A locked ledger verbatim precedence."""
-    effective, meta = resolve_effective_planning_conditions(project_dir, project_id, caller_conditions)
+    """Resolve effective conditions strictly read-only, giving L6-A locked ledger verbatim precedence
+    with exact per-field & per-facility-key provenance and canonicalized `road_setbacks_m` aliases.
+    """
+    caller_copy = dict(caller_conditions) if isinstance(caller_conditions, dict) else {}
+    raw_caller_rs = caller_copy.get("road_setbacks_m")
+    if raw_caller_rs is None and isinstance(caller_copy.get("road_setback_m"), dict):
+        raw_caller_rs = caller_copy.get("road_setback_m")
+    canon_caller_rs = _canonicalize_road_setbacks_map(raw_caller_rs)
+    if canon_caller_rs:
+        caller_copy["road_setbacks_m"] = dict(canon_caller_rs)
+
+    canon_caller_fac = _canonicalize_facilities_map(caller_copy.get("required_facilities_m2"))
+    if canon_caller_fac:
+        caller_copy["required_facilities_m2"] = dict(canon_caller_fac)
+
+    effective, meta = resolve_effective_planning_conditions(project_dir, project_id, caller_copy)
+    locked_fields: set[str] = set()
+    locked_facility_keys: set[str] = set()
+    locked_road_setback_keys: set[str] = set()
+    clamped = set(meta.get("clamped_fields") or [])
+
     if meta.get("locked_active"):
-        # Enforce verbatim L6-A locked statutory truth on every locked field (0 numeric contradictions)
+        # Read verbatim L6-A locked fields (strictly read-only) so per-field provenance is exact
         locked_only, _ = resolve_effective_planning_conditions(project_dir, project_id, None)
-        clamped = set(meta.get("clamped_fields") or [])
         for key, lval in locked_only.items():
             if lval is None:
                 continue
-            if isinstance(lval, dict):
-                if not lval:
+            if key == "road_setbacks_m":
+                locked_rs = _canonicalize_road_setbacks_map(lval)
+                if not locked_rs:
                     continue
-                merged_map = dict(effective.get(key) or {}) if isinstance(effective.get(key), dict) else {}
-                for sk, sv in lval.items():
-                    if sv is not None:
-                        if sk in merged_map and merged_map[sk] != sv:
-                            clamped.add(key)
-                        merged_map[sk] = sv
-                effective[key] = merged_map
+                merged_rs = dict(canon_caller_rs)
+                for ck, lv in locked_rs.items():
+                    locked_road_setback_keys.add(ck)
+                    if ck in canon_caller_rs and abs(canon_caller_rs[ck] - lv) > 1e-9:
+                        clamped.add("road_setbacks_m")
+                    merged_rs[ck] = lv
+                effective["road_setbacks_m"] = merged_rs
+                locked_fields.add("road_setbacks_m")
+            elif key == "required_facilities_m2":
+                locked_fac = _canonicalize_facilities_map(lval)
+                if not locked_fac:
+                    continue
+                merged_fac = dict(canon_caller_fac)
+                for fk, lv in locked_fac.items():
+                    locked_facility_keys.add(fk)
+                    if fk in canon_caller_fac and abs(canon_caller_fac[fk] - lv) > 1e-9:
+                        clamped.add("required_facilities_m2")
+                    merged_fac[fk] = lv
+                effective["required_facilities_m2"] = merged_fac
+                locked_fields.add("required_facilities_m2")
             else:
-                if effective.get(key) is not None and effective.get(key) != lval:
-                    clamped.add(key)
+                locked_fields.add(key)
+                cval = caller_copy.get(key)
+                if cval is not None:
+                    if isinstance(lval, (int, float, Decimal)) and not isinstance(lval, bool):
+                        c_num = _parse_finite_float(cval, key, optional=True)
+                        if c_num is None or abs(c_num - float(lval)) > 1e-9:
+                            clamped.add(key)
+                    elif key == "landuse_code" and isinstance(cval, str):
+                        if cval.strip().upper() != str(lval).strip().upper():
+                            clamped.add(key)
+                    elif cval != lval:
+                        clamped.add(key)
                 effective[key] = lval
-        meta = {**meta, "clamped_fields": sorted(clamped)}
-    return effective, meta
+    elif canon_caller_rs:
+        effective["road_setbacks_m"] = dict(canon_caller_rs)
+
+    enriched_meta = {
+        **meta,
+        "clamped_fields": sorted(clamped),
+        "locked_fields": sorted(locked_fields),
+        "locked_facility_keys": sorted(locked_facility_keys),
+        "locked_road_setback_keys": sorted(locked_road_setback_keys),
+    }
+    return effective, enriched_meta
 
 
 def _fmt_num_bound(val: Any, *, prefix: str = "", unit: str = "", digits: int = 2) -> str:
@@ -1061,15 +1231,24 @@ def _build_indicator_tables(
     access_controls: dict[str, Any],
     solver_receipts: dict[str, Any] | None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    locked_active = bool(locked_meta.get("locked_active"))
-    src_tag = "locked_ledger" if locked_active else "caller_unverified"
+    locked_fields = set(locked_meta.get("locked_fields") or [])
+    locked_facility_keys = set(locked_meta.get("locked_facility_keys") or [])
+
+    def _field_prov(cond_key: str, val: Any) -> tuple[str, bool]:
+        if val is None:
+            return "missing", False
+        if cond_key in locked_fields:
+            return "locked_ledger", True
+        return "caller_unverified", False
 
     # Land use: locked ledger wins over parameter `land_use_code`
-    eff_lu_code = effective_conditions.get("landuse_code") or effective_conditions.get("land_use_code")
-    if not eff_lu_code and isinstance(land_use_code, str) and land_use_code.strip():
-        eff_lu_code = land_use_code.strip().upper()[:16]
+    eff_lu_raw = effective_conditions.get("landuse_code") or effective_conditions.get("land_use_code")
+    if not eff_lu_raw and isinstance(land_use_code, str) and land_use_code.strip():
+        eff_lu_raw = land_use_code
+    eff_lu_code = _sanitize_text(eff_lu_raw, max_len=16).upper() or None
+
     raw_lu_name = land_use_name if land_use_name is not None else effective_conditions.get("land_use_name")
-    lu_name_clean = raw_lu_name.strip()[:48] if isinstance(raw_lu_name, str) and raw_lu_name.strip() else None
+    lu_name_clean = _sanitize_text(raw_lu_name, max_len=48) or None
 
     if eff_lu_code and lu_name_clean:
         lu_display = f"{eff_lu_code} {lu_name_clean}"
@@ -1080,30 +1259,84 @@ def _build_indicator_tables(
     else:
         lu_display = MISSING_REGULATORY_LABEL
 
-    max_far = _parse_finite_float(effective_conditions.get("max_far"), "max_far", optional=True)
-    min_far = _parse_finite_float(effective_conditions.get("min_far"), "min_far", optional=True)
-    max_density = _parse_finite_float(effective_conditions.get("max_density_pct"), "max_density_pct", optional=True)
-    max_height = _parse_finite_float(effective_conditions.get("max_height_m"), "max_height_m", optional=True)
-    min_green = _parse_finite_float(
-        effective_conditions.get("min_green_ratio_pct"), "min_green_ratio_pct", optional=True
+    # I8: Enforce physical bounds aligned with conditions_ledger.PLANNING_CONDITION_BOUNDS
+    max_far = _parse_finite_float(
+        effective_conditions.get("max_far"),
+        "max_far",
+        optional=True,
+        exclusive_min=0.0,
+        max_val=PLANNING_CONDITION_BOUNDS["max_far"][1],
     )
-    min_setback = _parse_finite_float(effective_conditions.get("min_setback_m"), "min_setback_m", optional=True)
+    min_far = _parse_finite_float(
+        effective_conditions.get("min_far"),
+        "min_far",
+        optional=True,
+        exclusive_min=0.0,
+        max_val=PLANNING_CONDITION_BOUNDS["min_far"][1],
+    )
+    if min_far is not None and max_far is not None and min_far > max_far + 1e-9:
+        raise ValueError(f"规划条件 min_far ({min_far}) 不得大于 max_far ({max_far})。")
+    max_density = _parse_finite_float(
+        effective_conditions.get("max_density_pct"),
+        "max_density_pct",
+        optional=True,
+        min_val=0.0,
+        max_val=100.0,
+    )
+    max_height = _parse_finite_float(
+        effective_conditions.get("max_height_m"),
+        "max_height_m",
+        optional=True,
+        exclusive_min=0.0,
+        max_val=PLANNING_CONDITION_BOUNDS["max_height_m"][1],
+    )
+    min_green = _parse_finite_float(
+        effective_conditions.get("min_green_ratio_pct"),
+        "min_green_ratio_pct",
+        optional=True,
+        min_val=0.0,
+        max_val=100.0,
+    )
+    min_setback = _parse_finite_float(
+        effective_conditions.get("min_setback_m"),
+        "min_setback_m",
+        optional=True,
+        min_val=0.0,
+        max_val=PLANNING_CONDITION_BOUNDS["min_setback_m"][1],
+    )
     parking_rate = _parse_finite_float(
-        effective_conditions.get("parking_per_100m2"), "parking_per_100m2", optional=True
+        effective_conditions.get("parking_per_100m2"),
+        "parking_per_100m2",
+        optional=True,
+        min_val=0.0,
+        max_val=PLANNING_CONDITION_BOUNDS["parking_per_100m2"][1],
     )
 
     req_fac = effective_conditions.get("required_facilities_m2")
     fac_parts: list[str] = []
+    active_fac_map: dict[str, float] = {}
+    facility_field_sources: dict[str, str] = {}
     if isinstance(req_fac, dict):
         for fk, fv_raw in req_fac.items():
             fv = _parse_finite_float(fv_raw, f"required_facilities_m2.{fk}", optional=True, min_val=0.0)
             if fv is not None and fv > 0.0:
-                spec = FACILITY_ICON_CODES.get(str(fk).strip().lower())
-                lbl = spec[1] if spec else str(fk)
+                ck = str(fk).strip().lower()
+                active_fac_map[ck] = fv
+                facility_field_sources[ck] = "locked_ledger" if ck in locked_facility_keys else "caller_unverified"
+                spec = FACILITY_ICON_CODES.get(ck)
+                lbl = spec[1] if spec else _sanitize_text(fk, max_len=24)
                 unit = spec[2] if spec else "m²"
                 fac_parts.append(f"{lbl}≥{fv:,.0f}{unit}")
     fac_display = "；".join(fac_parts) if fac_parts else MISSING_REGULATORY_LABEL
-    fac_value = dict(req_fac) if fac_parts and isinstance(req_fac, dict) else None
+    fac_value = active_fac_map if active_fac_map else None
+    if not active_fac_map:
+        fac_source, fac_verified = "missing", False
+    elif all(v == "locked_ledger" for v in facility_field_sources.values()):
+        fac_source, fac_verified = "locked_ledger", True
+    elif any(v == "locked_ledger" for v in facility_field_sources.values()):
+        fac_source, fac_verified = "mixed_locked_and_caller_unverified", False
+    else:
+        fac_source, fac_verified = "caller_unverified", False
 
     def _row(
         key: str,
@@ -1114,8 +1347,9 @@ def _build_indicator_tables(
         tier: str,
         source: str,
         verified: bool,
+        extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        return {
+        rec = {
             "key": key,
             "label": label,
             "value": value,
@@ -1125,18 +1359,23 @@ def _build_indicator_tables(
             "source": source,
             "verified": verified,
         }
+        if extra:
+            rec.update(extra)
+        return rec
+
+    lu_src, lu_ver = (
+        ("locked_ledger", True)
+        if "landuse_code" in locked_fields and eff_lu_code
+        else (("caller_unverified", False) if (eff_lu_code or lu_name_clean) else ("missing", False))
+    )
+    mf_src, mf_ver = _field_prov("max_far", max_far)
+    md_src, md_ver = _field_prov("max_density_pct", max_density)
+    mh_src, mh_ver = _field_prov("max_height_m", max_height)
+    mg_src, mg_ver = _field_prov("min_green_ratio_pct", min_green)
+    ms_src, ms_ver = _field_prov("min_setback_m", min_setback)
 
     mandatory: list[dict[str, Any]] = [
-        _row(
-            "land_use",
-            "用地性质",
-            eff_lu_code,
-            "",
-            lu_display,
-            "mandatory",
-            src_tag if eff_lu_code else "missing",
-            bool(eff_lu_code and locked_active),
-        ),
+        _row("land_use", "用地性质", eff_lu_code, "", lu_display, "mandatory", lu_src, lu_ver),
         _row(
             "site_area_m2",
             "用地面积",
@@ -1147,16 +1386,7 @@ def _build_indicator_tables(
             "cgcs2000_projected_geometry",
             True,
         ),
-        _row(
-            "max_far",
-            "容积率上限",
-            max_far,
-            "",
-            _fmt_num_bound(max_far, prefix="≤ ", digits=2),
-            "mandatory",
-            src_tag if max_far is not None else "missing",
-            bool(max_far is not None and locked_active),
-        ),
+        _row("max_far", "容积率上限", max_far, "", _fmt_num_bound(max_far, prefix="≤ ", digits=2), "mandatory", mf_src, mf_ver),
         _row(
             "max_density_pct",
             "建筑密度上限",
@@ -1164,8 +1394,8 @@ def _build_indicator_tables(
             "%",
             _fmt_num_bound(max_density, prefix="≤ ", unit="%", digits=1),
             "mandatory",
-            src_tag if max_density is not None else "missing",
-            bool(max_density is not None and locked_active),
+            md_src,
+            md_ver,
         ),
         _row(
             "max_height_m",
@@ -1174,8 +1404,8 @@ def _build_indicator_tables(
             "m",
             _fmt_num_bound(max_height, prefix="≤ ", unit=" m", digits=1),
             "mandatory",
-            src_tag if max_height is not None else "missing",
-            bool(max_height is not None and locked_active),
+            mh_src,
+            mh_ver,
         ),
         _row(
             "min_green_ratio_pct",
@@ -1184,8 +1414,8 @@ def _build_indicator_tables(
             "%",
             _fmt_num_bound(min_green, prefix="≥ ", unit="%", digits=1),
             "mandatory",
-            src_tag if min_green is not None else "missing",
-            bool(min_green is not None and locked_active),
+            mg_src,
+            mg_ver,
         ),
         _row(
             "min_setback_m",
@@ -1194,8 +1424,8 @@ def _build_indicator_tables(
             "m",
             _fmt_num_bound(min_setback, prefix="≥ " if (min_setback or 0.0) > 0.0 else "", unit=" m", digits=1),
             "mandatory",
-            src_tag if min_setback is not None else "missing",
-            bool(min_setback is not None and locked_active),
+            ms_src,
+            ms_ver,
         ),
         _row(
             "required_facilities_m2",
@@ -1204,8 +1434,9 @@ def _build_indicator_tables(
             "m²",
             fac_display,
             "mandatory",
-            src_tag if fac_value is not None else "missing",
-            bool(fac_value is not None and locked_active),
+            fac_source,
+            fac_verified,
+            extra={"field_sources": facility_field_sources},
         ),
     ]
 
@@ -1227,8 +1458,13 @@ def _build_indicator_tables(
 
     receipts = solver_receipts if isinstance(solver_receipts, dict) else {}
     ug_parts: list[str] = []
+    ug_verified_parts = 0
+    ug_total_parts = 0
     if parking_rate is not None:
         ug_parts.append(f"车位≥{parking_rate:.2f}个/100m²")
+        ug_total_parts += 1
+        if "parking_per_100m2" in locked_fields:
+            ug_verified_parts += 1
     park_spaces = _parse_finite_float(
         effective_conditions.get("parking_spaces", effective_conditions.get("public_parking")),
         "parking_spaces",
@@ -1237,40 +1473,51 @@ def _build_indicator_tables(
     )
     if park_spaces is not None and park_spaces > 0.0:
         ug_parts.append(f"公共停车≥{park_spaces:,.0f}位")
+        ug_total_parts += 1
     ug_rcpt = receipts.get("underground")
     if isinstance(ug_rcpt, dict):
         lv_raw = ug_rcpt.get("required_levels")
         if isinstance(lv_raw, int) and not isinstance(lv_raw, bool) and lv_raw > 0:
             ug_parts.append(f"建议地下{lv_raw}层")
+            ug_total_parts += 1
+            ug_verified_parts += 1
     ug_val = "；".join(ug_parts) if ug_parts else None
     ug_disp = ug_val if ug_val else MISSING_REGULATORY_LABEL
+    ug_verified = ug_total_parts > 0 and ug_verified_parts == ug_total_parts
+    ug_src = "missing" if not ug_val else ("conditions_and_receipts" if ug_verified else "caller_unverified")
 
     sky_parts: list[str] = []
-    heritage = effective_conditions.get("protected_heritage_notes")
-    if isinstance(heritage, str) and heritage.strip():
-        sky_parts.append(heritage.strip()[:60])
+    sky_verified_parts = 0
+    sky_total_parts = 0
+    heritage = _sanitize_text(effective_conditions.get("protected_heritage_notes"), max_len=60)
+    if heritage:
+        sky_parts.append(heritage)
+        sky_total_parts += 1
+        if "protected_heritage_notes" in locked_fields:
+            sky_verified_parts += 1
     sun_rcpt = receipts.get("sunlight")
     if isinstance(sun_rcpt, dict):
         hrs_raw = sun_rcpt.get("min_effective_sunlight_hours", sun_rcpt.get("min_sunshine_hours"))
         if isinstance(hrs_raw, (int, float, Decimal)) and not isinstance(hrs_raw, bool) and math.isfinite(float(hrs_raw)):
             sky_parts.append(f"日照实测≥{float(hrs_raw):.2f}h")
+            sky_total_parts += 1
+            sky_verified_parts += 1
     sky_rcpt = receipts.get("skyline")
     if isinstance(sky_rcpt, dict) and sky_rcpt.get("summary"):
-        sky_parts.append(str(sky_rcpt["summary"])[:50])
+        clean_sky = _sanitize_text(sky_rcpt["summary"], max_len=50)
+        if clean_sky:
+            sky_parts.append(clean_sky)
+            sky_total_parts += 1
+            sky_verified_parts += 1
     sky_val = "；".join(sky_parts) if sky_parts else None
     sky_disp = sky_val if sky_val else MISSING_REGULATORY_LABEL
+    sky_verified = sky_total_parts > 0 and sky_verified_parts == sky_total_parts
+    sky_src = "missing" if not sky_val else ("conditions_and_receipts" if sky_verified else "caller_unverified")
+
+    minf_src, minf_ver = _field_prov("min_far", min_far)
 
     guidance: list[dict[str, Any]] = [
-        _row(
-            "min_far",
-            "容积率下限",
-            min_far,
-            "",
-            _fmt_num_bound(min_far, prefix="≥ ", digits=2),
-            "guidance",
-            src_tag if min_far is not None else "missing",
-            bool(min_far is not None and locked_active),
-        ),
+        _row("min_far", "容积率下限", min_far, "", _fmt_num_bound(min_far, prefix="≥ ", digits=2), "guidance", minf_src, minf_ver),
         _row(
             "recommended_vehicular_road",
             "推荐机动车开口道路",
@@ -1298,8 +1545,8 @@ def _build_indicator_tables(
             "",
             ug_disp,
             "guidance",
-            "conditions_and_receipts" if ug_val else "missing",
-            bool(ug_val),
+            ug_src,
+            ug_verified,
         ),
         _row(
             "skyline_sunlight_guidance",
@@ -1308,8 +1555,8 @@ def _build_indicator_tables(
             "",
             sky_disp,
             "guidance",
-            "conditions_and_receipts" if sky_val else "missing",
-            bool(sky_val),
+            sky_src,
+            sky_verified,
         ),
     ]
 
@@ -1356,42 +1603,91 @@ def _place_floating_facility_icons(
 
     host = setback_geom if setback_geom is not None and not setback_geom.is_empty else parcel_proj
     minx, miny, maxx, maxy = host.bounds
-    span = max(8.0, min(maxx - minx, maxy - miny))
-    radius = max(2.2, min(8.0, span * 0.085))
-    min_sep = radius * 2.35
+    width_m = max(1e-3, maxx - minx)
+    height_m = max(1e-3, maxy - miny)
+    area_m2 = max(1.0, float(host.area))
     anchor = host.representative_point()
 
-    # Deterministic radial-grid search centered at `anchor`
-    placed_pts: list[tuple[float, float]] = []
-    step_candidates = [min_sep, min_sep * 0.85, max(radius * 2.05, 1.5)]
+    # I7: Adaptive radius shrinking with strict inside-host & pairwise separation (>= 2.05 * rad)
+    base_rad = max(
+        0.5,
+        min(
+            8.0,
+            min(width_m, height_m) * 0.14,
+            math.sqrt(area_m2 / max(len(items) * 7.5, 1.0)),
+        ),
+    )
+    scale_factors = (1.0, 0.82, 0.66, 0.52, 0.40, 0.30, 0.22, 0.15, 0.10, 0.06)
 
-    for idx_item in range(len(items)):
-        chosen: tuple[float, float] | None = None
-        for step in step_candidates:
-            # Generate deterministic ring offsets around anchor
-            candidates: list[tuple[float, float]] = [(float(anchor.x), float(anchor.y))]
-            for ring in range(1, 7):
-                for gx in range(-ring, ring + 1):
-                    for gy in range(-ring, ring + 1):
-                        if max(abs(gx), abs(gy)) != ring:
-                            continue
-                        candidates.append((float(anchor.x) + gx * step, float(anchor.y) + gy * step))
-            for cx, cy in candidates:
-                pt = Point(cx, cy)
-                if not host.covers(pt):
-                    continue
-                if all(math.hypot(cx - px, cy - py) >= min_sep for px, py in placed_pts):
-                    chosen = (cx, cy)
-                    break
-            if chosen is not None:
+    def _pack_in_region(region: BaseGeometry, rad: float, sep: float) -> list[tuple[float, float]] | None:
+        r_minx, r_miny, r_maxx, r_maxy = region.bounds
+        rw = max(1e-6, r_maxx - r_minx)
+        rh = max(1e-6, r_maxy - r_miny)
+        step = max(rad * 0.9, max(rw, rh) / 28.0, 0.15)
+        nx = max(3, min(32, int(math.ceil(rw / step)) + 1))
+        ny = max(3, min(32, int(math.ceil(rh / step)) + 1))
+
+        rep = region.representative_point()
+        raw_cands: list[tuple[float, float]] = [(float(rep.x), float(rep.y))]
+        for ix in range(nx):
+            fx = (ix + 0.5) / nx
+            cx = r_minx + fx * rw
+            for iy in range(ny):
+                fy = (iy + 0.5) / ny
+                cy = r_miny + fy * rh
+                raw_cands.append((cx, cy))
+
+        # Deterministic sort closest to anchor so badges cluster near the parcel center
+        valid_cands = [pt for pt in raw_cands if region.covers(Point(pt[0], pt[1]))]
+        valid_cands.sort(key=lambda p: (math.hypot(p[0] - float(anchor.x), p[1] - float(anchor.y)), p[0], p[1]))
+
+        picked: list[tuple[float, float]] = []
+        for cx, cy in valid_cands:
+            if all(math.hypot(cx - px, cy - py) >= sep for px, py in picked):
+                picked.append((cx, cy))
+                if len(picked) == len(items):
+                    return picked
+        return None
+
+    chosen_radius = max(0.15, base_rad)
+    placed_pts: list[tuple[float, float]] | None = None
+
+    # Pass 1: Prefer inner shrunk region `host.buffer(-rad)` so entire badge circle fits inside `host`
+    for sf in scale_factors:
+        rad = max(0.15, base_rad * sf)
+        inner = _extract_polygonal(host.buffer(-rad))
+        if inner is None:
+            continue
+        pts = _pack_in_region(inner, rad, rad * 2.35)
+        if pts is None:
+            pts = _pack_in_region(inner, rad, rad * 2.15)
+        if pts is not None:
+            chosen_radius = rad
+            placed_pts = pts
+            break
+
+    # Pass 2: Fallback to badge centers strictly covered by `host` (`host.covers(pt)`)
+    if placed_pts is None:
+        for sf in scale_factors:
+            rad = max(0.15, base_rad * sf)
+            pts = _pack_in_region(host, rad, rad * 2.10)
+            if pts is not None:
+                chosen_radius = rad
+                placed_pts = pts
                 break
 
-        if chosen is None:
-            # Tiny collapsed envelope fallback: arrange in a tight deterministic row around representative_point
-            offset_x = (idx_item - (len(items) - 1) * 0.5) * (radius * 2.15)
-            chosen = (float(anchor.x) + offset_x, float(anchor.y))
-
-        placed_pts.append(chosen)
+    # Pass 3: Degenerate micro-host fallback along longest interior chord through representative_point
+    if placed_pts is None:
+        chosen_radius = max(0.15, min(width_m, height_m) / max(len(items) * 2.5, 4.0))
+        placed_pts = []
+        for idx_item in range(len(items)):
+            offset = (idx_item - (len(items) - 1) * 0.5) * (chosen_radius * 2.15)
+            cand = (
+                (float(anchor.x), float(anchor.y) + offset)
+                if height_m >= width_m
+                else (float(anchor.x) + offset, float(anchor.y))
+            )
+            placed_pts.append(cand)
 
     placed_records: list[dict[str, Any]] = []
     for (fk, code, label, req_val, unit), (cx, cy) in zip(items, placed_pts):
@@ -1404,7 +1700,7 @@ def _place_floating_facility_icons(
             "unit": unit,
             "x_m": round(cx, 3),
             "y_m": round(cy, 3),
-            "radius_m": round(radius, 3),
+            "radius_m": round(chosen_radius, 3),
             "wgs84_point": wgs_pt,
         })
     return placed_records
@@ -1508,6 +1804,55 @@ def _postprocess_svg(raw_svg: bytes, gb_meta: dict[str, Any]) -> bytes:
     return final_bytes
 
 
+def _polygon_to_mpl_path(poly: Polygon) -> MplPath:
+    """Build a Matplotlib compound `Path` preserving interior holes (exterior CCW, holes CW)."""
+    oriented = orient(poly, sign=1.0)
+
+    def _ring_path(coords_seq: Any) -> MplPath:
+        pts = [(float(c[0]), float(c[1])) for c in coords_seq]
+        if len(pts) >= 2 and pts[0] != pts[-1]:
+            pts.append(pts[0])
+        codes = [MplPath.MOVETO] + [MplPath.LINETO] * (len(pts) - 2) + [MplPath.CLOSEPOLY]
+        return MplPath(pts, codes)
+
+    ring_paths = [_ring_path(oriented.exterior.coords)]
+    for hole in oriented.interiors:
+        if len(hole.coords) >= 4:
+            ring_paths.append(_ring_path(hole.coords))
+    return ring_paths[0] if len(ring_paths) == 1 else MplPath.make_compound_path(*ring_paths)
+
+
+def _ensure_png_dpi_chunk(png_bytes: bytes, dpi: int = 300) -> bytes:
+    """Inject a PNG-spec `pHYs` chunk (pixels/meter for `dpi`) immediately after `IHDR`,
+    preserving all existing chunks (including GB 45438 `tEXt`/`iTXt`/`XMP`) bit-for-bit verbatim.
+    """
+    sig = b"\x89PNG\r\n\x1a\n"
+    if not png_bytes.startswith(sig):
+        return png_bytes
+    ppm = int(round(dpi / 0.0254))
+    phys_data = struct.pack(">IIB", ppm, ppm, 1)
+    phys_crc = zlib.crc32(b"pHYs" + phys_data) & 0xFFFFFFFF
+    phys_chunk = struct.pack(">I", 9) + b"pHYs" + phys_data + struct.pack(">I", phys_crc)
+
+    out = bytearray(sig)
+    pos = len(sig)
+    total = len(png_bytes)
+    inserted = False
+    while pos + 12 <= total:
+        length = struct.unpack(">I", png_bytes[pos : pos + 4])[0]
+        ctype = png_bytes[pos + 4 : pos + 8]
+        chunk_end = pos + 12 + length
+        if chunk_end > total:
+            return png_bytes
+        if ctype != b"pHYs":
+            out.extend(png_bytes[pos:chunk_end])
+        if ctype == b"IHDR" and not inserted:
+            out.extend(phys_chunk)
+            inserted = True
+        pos = chunk_end
+    return bytes(out) if inserted else png_bytes
+
+
 def _render_svg_and_png(
     *,
     parcel_ref: str,
@@ -1529,486 +1874,509 @@ def _render_svg_and_png(
     origin: str,
     project_id: str | None,
 ) -> tuple[bytes, bytes, int, int, dict[str, Any]]:
-    """Render true 1:1 metric A3 landscape SVG (layered) and GB 45438-stamped 300 DPI PNG."""
+    """Render true 1:1 metric A3 landscape SVG (layered) and GB 45438-stamped 300 DPI PNG
+    using thread-safe OO Matplotlib (`Figure` + `FigureCanvasAgg`/`FigureCanvasSVG`).
+    """
     dpi = 300
     fig_w_in, fig_h_in = 11.69, 8.27  # A3/A4 ISO landscape aspect ratio -> 3507 x 2481 px @ 300 DPI
-    fig = plt.figure(figsize=(fig_w_in, fig_h_in), dpi=dpi, facecolor="#F8FAFC")
 
-    try:
-        gs = fig.add_gridspec(
-            1, 2, width_ratios=[1.58, 1.0], wspace=0.035, left=0.025, right=0.975, top=0.885, bottom=0.065
-        )
-        ax = fig.add_subplot(gs[0, 0])
-        ax_tbl = fig.add_subplot(gs[0, 1])
+    with (
+        _RENDER_LOCK,
+        matplotlib.rc_context({
+            "font.sans-serif": _CJK_FONTS,
+            "axes.unicode_minus": False,
+            "text.parse_math": False,
+            "svg.fonttype": "none",
+        }),
+    ):
+        fig = Figure(figsize=(fig_w_in, fig_h_in), dpi=dpi, facecolor="#F8FAFC")
+        try:
+            gs = fig.add_gridspec(
+                1, 2, width_ratios=[1.58, 1.0], wspace=0.035, left=0.025, right=0.975, top=0.885, bottom=0.065
+            )
+            ax = fig.add_subplot(gs[0, 0])
+            ax_tbl = fig.add_subplot(gs[0, 1])
 
-        # Header block
-        header_code = f"{unit_code} / {parcel_ref}" if unit_code and unit_code != parcel_ref else parcel_ref
-        name_suffix = f" · {parcel_name}" if parcel_name else ""
-        fig.text(
-            0.025,
-            0.96,
-            f"控规分地块法定图则卡  |  {header_code}{name_suffix}",
-            fontsize=12.5,
-            fontweight="bold",
-            color="#0F172A",
-            va="top",
-        )
-        fig.text(
-            0.025,
-            0.918,
-            f"比例尺 1:{scale_denominator}  ·  坐标系 {analysis_crs}  ·  真 1:1 米制平面图",
-            fontsize=7.2,
-            color="#475569",
-            va="top",
-        )
+            # Header block (sanitized plain text, mathtext disabled)
+            safe_pref = _sanitize_text(parcel_ref, max_len=128)
+            safe_uc = _sanitize_text(unit_code, max_len=64) if unit_code else ""
+            safe_pname = _sanitize_text(parcel_name, max_len=128) if parcel_name else ""
+            header_code = f"{safe_uc} / {safe_pref}" if safe_uc and safe_uc != safe_pref else safe_pref
+            name_suffix = f" · {safe_pname}" if safe_pname else ""
+            fig.text(
+                0.025,
+                0.96,
+                f"控规分地块法定图则卡  |  {header_code}{name_suffix}",
+                fontsize=12.5,
+                fontweight="bold",
+                color="#0F172A",
+                va="top",
+            )
+            fig.text(
+                0.025,
+                0.918,
+                f"比例尺 1:{scale_denominator}  ·  坐标系 {analysis_crs}  ·  真 1:1 米制平面图",
+                fontsize=7.2,
+                color="#475569",
+                va="top",
+            )
 
-        # Map viewport bounds
-        minx, miny, maxx, maxy = parcel_proj.bounds
-        span_x = max(20.0, maxx - minx)
-        span_y = max(20.0, maxy - miny)
-        pad = max(span_x, span_y) * 0.24
+            # Map viewport bounds
+            minx, miny, maxx, maxy = parcel_proj.bounds
+            span_x = max(20.0, maxx - minx)
+            span_y = max(20.0, maxy - miny)
+            pad = max(span_x, span_y) * 0.24
 
-        ax.set_facecolor("#FFFFFF")
-        ax.set_aspect("equal", adjustable="box")
-        for sp in ax.spines.values():
-            sp.set_edgecolor("#CBD5E1")
-            sp.set_linewidth(0.9)
-        ax.set_xlim(minx - pad, maxx + pad)
-        ax.set_ylim(miny - pad, maxy + pad)
-        ax.grid(True, linestyle=":", linewidth=0.4, color="#E2E8F0", zorder=0)
-        ax.tick_params(axis="both", labelsize=5.5, colors="#64748B")
+            ax.set_facecolor("#FFFFFF")
+            ax.set_aspect("equal", adjustable="box")
+            for sp in ax.spines.values():
+                sp.set_edgecolor("#CBD5E1")
+                sp.set_linewidth(0.9)
+            ax.set_xlim(minx - pad, maxx + pad)
+            ax.set_ylim(miny - pad, maxy + pad)
+            ax.grid(True, linestyle=":", linewidth=0.4, color="#E2E8F0", zorder=0)
+            ax.tick_params(axis="both", labelsize=5.5, colors="#64748B")
 
-        # Background context: adjacent parcels & protected locks
-        for adj in adjacent_proj:
-            for poly in _iter_polygons(adj["geometry"]):
-                ax.add_patch(
-                    MplPolygon(
-                        list(poly.exterior.coords),
-                        closed=True,
-                        facecolor="#F1F5F9",
-                        edgecolor="#94A3B8",
-                        linewidth=0.7,
-                        linestyle="--",
-                        zorder=1,
-                    )
-                )
-
-        for lck in locks_proj:
-            for poly in _iter_polygons(lck["geometry"]):
-                ax.add_patch(
-                    MplPolygon(
-                        list(poly.exterior.coords),
-                        closed=True,
-                        facecolor="#FEF3C7",
-                        edgecolor="#D97706",
-                        linewidth=0.9,
-                        hatch="///",
-                        alpha=0.55,
-                        zorder=2,
-                    )
-                )
-
-        # Abutting roads (ribbon + centerline + label)
-        for rd in roads_proj:
-            w_m = rd.get("width_m") or (24.0 if rd["road_class"] == "arterial" else (18.0 if rd["road_class"] == "collector" else 12.0))
-            for line in _iter_lines(rd["geometry"]):
-                ribbon = line.buffer(w_m * 0.5, cap_style="flat")
-                for rp in _iter_polygons(ribbon):
+            # Background context: adjacent parcels & protected locks (hole-preserving compound paths)
+            for adj in adjacent_proj:
+                for poly in _iter_polygons(adj["geometry"]):
                     ax.add_patch(
-                        MplPolygon(
-                            list(rp.exterior.coords),
-                            closed=True,
-                            facecolor="#E2E8F0",
-                            edgecolor="#CBD5E1",
-                            linewidth=0.5,
-                            alpha=0.7,
+                        PathPatch(
+                            _polygon_to_mpl_path(poly),
+                            facecolor="#F1F5F9",
+                            edgecolor="#94A3B8",
+                            linewidth=0.7,
+                            linestyle="--",
                             zorder=1,
                         )
                     )
-                xs, ys = zip(*line.coords)
-                ax.plot(xs, ys, color="#64748B", linewidth=0.7, linestyle="-.", zorder=2)
-                mid_r = line.interpolate(0.5, normalized=True)
-                if (minx - pad) <= mid_r.x <= (maxx + pad) and (miny - pad) <= mid_r.y <= (maxy + pad):
-                    ax.text(
-                        mid_r.x,
-                        mid_r.y,
-                        f"{rd['name']}({ROAD_CLASS_ZH[rd['road_class']]})",
-                        fontsize=5.8,
-                        color="#334155",
-                        ha="center",
-                        va="center",
-                        bbox={"facecolor": "#FFFFFF", "edgecolor": "none", "alpha": 0.72, "pad": 0.8},
-                        zorder=3,
+
+            for lck in locks_proj:
+                for poly in _iter_polygons(lck["geometry"]):
+                    ax.add_patch(
+                        PathPatch(
+                            _polygon_to_mpl_path(poly),
+                            facecolor="#FEF3C7",
+                            edgecolor="#D97706",
+                            linewidth=0.9,
+                            hatch="///",
+                            alpha=0.55,
+                            zorder=2,
+                        )
                     )
 
-        # Layer 1: Parcel Redline (`<g id="redline">`)
-        rl_idx = 0
-        for poly in _iter_polygons(parcel_proj):
-            ax.add_patch(
-                MplPolygon(
-                    list(poly.exterior.coords),
-                    closed=True,
-                    facecolor="#FFF1F2",
-                    edgecolor="#D70015",
-                    linewidth=2.0,
-                    alpha=0.35,
-                    gid=f"grp_redline_{rl_idx}",
-                    zorder=4,
+            # Abutting roads (ribbon + centerline + label)
+            for rd in roads_proj:
+                w_m = rd.get("width_m") or (
+                    24.0 if rd["road_class"] == "arterial" else (18.0 if rd["road_class"] == "collector" else 12.0)
                 )
-            )
-            rl_idx += 1
-            xs, ys = zip(*poly.exterior.coords)
-            ax.plot(xs, ys, color="#D70015", linewidth=2.1, gid=f"grp_redline_{rl_idx}", zorder=5)
-            rl_idx += 1
+                for line in _iter_lines(rd["geometry"]):
+                    ribbon = line.buffer(w_m * 0.5, cap_style="flat")
+                    for rp in _iter_polygons(ribbon):
+                        ax.add_patch(
+                            PathPatch(
+                                _polygon_to_mpl_path(rp),
+                                facecolor="#E2E8F0",
+                                edgecolor="#CBD5E1",
+                                linewidth=0.5,
+                                alpha=0.7,
+                                zorder=1,
+                            )
+                        )
+                    xs, ys = zip(*line.coords)
+                    ax.plot(xs, ys, color="#64748B", linewidth=0.7, linestyle="-.", zorder=2)
+                    mid_r = line.interpolate(0.5, normalized=True)
+                    if (minx - pad) <= mid_r.x <= (maxx + pad) and (miny - pad) <= mid_r.y <= (maxy + pad):
+                        ax.text(
+                            mid_r.x,
+                            mid_r.y,
+                            f"{_sanitize_text(rd['name'], max_len=64)}({ROAD_CLASS_ZH[rd['road_class']]})",
+                            fontsize=5.8,
+                            color="#334155",
+                            ha="center",
+                            va="center",
+                            bbox={"facecolor": "#FFFFFF", "edgecolor": "none", "alpha": 0.72, "pad": 0.8},
+                            zorder=3,
+                        )
 
-        # Vertex labels J1..Jn and edge lengths
-        lbl_off = max(span_x, span_y) * 0.028
-        for v in vertices:
-            ax.plot(
-                [v["x_m"]],
-                [v["y_m"]],
-                marker="o",
-                markersize=3.2,
-                color="#D70015",
-                gid=f"grp_redline_{rl_idx}",
-                zorder=6,
-            )
-            rl_idx += 1
-            ax.text(
-                v["x_m"] + lbl_off * 0.45,
-                v["y_m"] + lbl_off * 0.45,
-                v["label"],
-                fontsize=5.8,
-                fontweight="bold",
-                color="#991B1B",
-                gid=f"grp_redline_{rl_idx}",
-                zorder=6,
-            )
-            rl_idx += 1
-
-        for edge in edges:
-            mid = edge["seg"].interpolate(0.5, normalized=True)
-            out_nx, out_ny = edge["out_normal"]
-            ax.text(
-                float(mid.x) + out_nx * lbl_off * 0.9,
-                float(mid.y) + out_ny * lbl_off * 0.9,
-                f"{edge['length_m']:.1f}m",
-                fontsize=5.4,
-                color="#7F1D1D",
-                ha="center",
-                va="center",
-                bbox={"facecolor": "#FFFFFF", "edgecolor": "none", "alpha": 0.72, "pad": 0.6},
-                gid=f"grp_redline_{rl_idx}",
-                zorder=6,
-            )
-            rl_idx += 1
-
-        # Layer 2: Building Control Line (`<g id="setback">`)
-        sb_idx = 0
-        if setback_geom is not None:
-            for poly in _iter_polygons(setback_geom):
+            # Layer 1: Parcel Redline (`<g id="redline">`) with hole support
+            rl_idx = 0
+            for poly in _iter_polygons(parcel_proj):
                 ax.add_patch(
-                    MplPolygon(
-                        list(poly.exterior.coords),
-                        closed=True,
-                        facecolor="#FCE7F3",
-                        edgecolor="#BE185D",
-                        linewidth=1.4,
-                        linestyle="--",
-                        alpha=0.45,
-                        gid=f"grp_setback_{sb_idx}",
-                        zorder=5,
+                    PathPatch(
+                        _polygon_to_mpl_path(poly),
+                        facecolor="#FFF1F2",
+                        edgecolor="#D70015",
+                        linewidth=2.0,
+                        alpha=0.35,
+                        gid=f"grp_redline_{rl_idx}",
+                        zorder=4,
                     )
                 )
-                sb_idx += 1
+                rl_idx += 1
+                xs, ys = zip(*poly.exterior.coords)
+                ax.plot(xs, ys, color="#D70015", linewidth=2.1, gid=f"grp_redline_{rl_idx}", zorder=5)
+                rl_idx += 1
+                for hole in poly.interiors:
+                    hxs, hys = zip(*hole.coords)
+                    ax.plot(hxs, hys, color="#D70015", linewidth=1.6, gid=f"grp_redline_{rl_idx}", zorder=5)
+                    rl_idx += 1
 
-        # Layer 3: No-Vehicular-Access Bars (`×-×-×`, `<g id="no_access">`)
-        na_idx = 0
-        bar_offset = max(1.6, min(span_x, span_y) * 0.022)
-        cross_half = max(1.0, bar_offset * 0.65)
-        for seg_rec in access_controls.get("no_vehicular_access") or []:
-            line: LineString = seg_rec["geometry"]
-            out_nx, out_ny = seg_rec["outward_normal"]
-            off_pts = [(float(x) + out_nx * bar_offset, float(y) + out_ny * bar_offset) for x, y in line.coords]
-            xs, ys = zip(*off_pts)
-            ax.plot(xs, ys, color="#DC2626", linewidth=1.8, gid=f"grp_no_access_{na_idx}", zorder=7)
-            na_idx += 1
-
-            # Draw `×` ticks along the offset no-access bar
-            seg_len = float(line.length)
-            step = max(5.0, min(10.0, seg_len / 5.0))
-            n_ticks = max(2, int(seg_len / step))
-            for k in range(n_ticks + 1):
-                pt = line.interpolate(k / n_ticks, normalized=True)
-                cx = float(pt.x) + out_nx * bar_offset
-                cy = float(pt.y) + out_ny * bar_offset
+            # Vertex labels J1..Jn and edge lengths
+            lbl_off = max(span_x, span_y) * 0.028
+            for v in vertices:
                 ax.plot(
-                    [cx - cross_half, cx + cross_half],
-                    [cy - cross_half, cy + cross_half],
-                    color="#DC2626",
-                    linewidth=1.1,
-                    gid=f"grp_no_access_{na_idx}",
-                    zorder=7,
+                    [v["x_m"]],
+                    [v["y_m"]],
+                    marker="o",
+                    markersize=3.2,
+                    color="#D70015",
+                    gid=f"grp_redline_{rl_idx}",
+                    zorder=6,
                 )
-                na_idx += 1
-                ax.plot(
-                    [cx - cross_half, cx + cross_half],
-                    [cy + cross_half, cy - cross_half],
-                    color="#DC2626",
-                    linewidth=1.1,
-                    gid=f"grp_no_access_{na_idx}",
-                    zorder=7,
+                rl_idx += 1
+                ax.text(
+                    v["x_m"] + lbl_off * 0.45,
+                    v["y_m"] + lbl_off * 0.45,
+                    v["label"],
+                    fontsize=5.8,
+                    fontweight="bold",
+                    color="#991B1B",
+                    gid=f"grp_redline_{rl_idx}",
+                    zorder=6,
                 )
+                rl_idx += 1
+
+            for edge in edges:
+                mid = edge["seg"].interpolate(0.5, normalized=True)
+                out_nx, out_ny = edge["out_normal"]
+                ax.text(
+                    float(mid.x) + out_nx * lbl_off * 0.9,
+                    float(mid.y) + out_ny * lbl_off * 0.9,
+                    f"{edge['length_m']:.1f}m",
+                    fontsize=5.4,
+                    color="#7F1D1D",
+                    ha="center",
+                    va="center",
+                    bbox={"facecolor": "#FFFFFF", "edgecolor": "none", "alpha": 0.72, "pad": 0.6},
+                    gid=f"grp_redline_{rl_idx}",
+                    zorder=6,
+                )
+                rl_idx += 1
+
+            # Layer 2: Building Control Line (`<g id="setback">`) with hole support
+            sb_idx = 0
+            if setback_geom is not None:
+                for poly in _iter_polygons(setback_geom):
+                    ax.add_patch(
+                        PathPatch(
+                            _polygon_to_mpl_path(poly),
+                            facecolor="#FCE7F3",
+                            edgecolor="#BE185D",
+                            linewidth=1.4,
+                            linestyle="--",
+                            alpha=0.45,
+                            gid=f"grp_setback_{sb_idx}",
+                            zorder=5,
+                        )
+                    )
+                    sb_idx += 1
+                    for hole in poly.interiors:
+                        hxs, hys = zip(*hole.coords)
+                        ax.plot(
+                            hxs,
+                            hys,
+                            color="#BE185D",
+                            linewidth=1.3,
+                            linestyle="--",
+                            gid=f"grp_setback_{sb_idx}",
+                            zorder=5,
+                        )
+                        sb_idx += 1
+
+            # Layer 3: No-Vehicular-Access Bars (`×-×-×`, `<g id="no_access">`)
+            na_idx = 0
+            bar_offset = max(1.6, min(span_x, span_y) * 0.022)
+            cross_half = max(1.0, bar_offset * 0.65)
+            for seg_rec in access_controls.get("no_vehicular_access") or []:
+                line: LineString = seg_rec["geometry"]
+                out_nx, out_ny = seg_rec["outward_normal"]
+                off_pts = [(float(x) + out_nx * bar_offset, float(y) + out_ny * bar_offset) for x, y in line.coords]
+                xs, ys = zip(*off_pts)
+                ax.plot(xs, ys, color="#DC2626", linewidth=1.8, gid=f"grp_no_access_{na_idx}", zorder=7)
                 na_idx += 1
 
-        # Layer 4: Recommended Entry Arrows (`<g id="access_arrows">`)
-        ar_idx = 0
-        arrow_len = max(8.0, min(span_x, span_y) * 0.11)
-        for entry_key, color, label_txt, is_solid in (
-            ("recommended_vehicular_entry", "#0F172A", "推荐车行入口", True),
-            ("recommended_pedestrian_entry", "#0071E3", "推荐人行入口", False),
-        ):
-            ent = access_controls.get(entry_key)
-            if not isinstance(ent, dict):
-                continue
-            ex, ey = float(ent["x_m"]), float(ent["y_m"])
-            in_nx, in_ny = float(ent["inward_normal"][0]), float(ent["inward_normal"][1])
-            out_nx, out_ny = float(ent["outward_normal"][0]), float(ent["outward_normal"][1])
-            start_x, start_y = ex + out_nx * arrow_len, ey + out_ny * arrow_len
-            end_x, end_y = ex + in_nx * (arrow_len * 0.55), ey + in_ny * (arrow_len * 0.55)
+                seg_len = float(line.length)
+                step = max(5.0, min(10.0, seg_len / 5.0))
+                n_ticks = max(2, int(seg_len / step))
+                for k in range(n_ticks + 1):
+                    pt = line.interpolate(k / n_ticks, normalized=True)
+                    cx = float(pt.x) + out_nx * bar_offset
+                    cy = float(pt.y) + out_ny * bar_offset
+                    ax.plot(
+                        [cx - cross_half, cx + cross_half],
+                        [cy - cross_half, cy + cross_half],
+                        color="#DC2626",
+                        linewidth=1.1,
+                        gid=f"grp_no_access_{na_idx}",
+                        zorder=7,
+                    )
+                    na_idx += 1
+                    ax.plot(
+                        [cx - cross_half, cx + cross_half],
+                        [cy + cross_half, cy - cross_half],
+                        color="#DC2626",
+                        linewidth=1.1,
+                        gid=f"grp_no_access_{na_idx}",
+                        zorder=7,
+                    )
+                    na_idx += 1
+
+            # Layer 4: Recommended Entry Arrows (`<g id="access_arrows">`) — explicit FancyArrowPatch + text
+            ar_idx = 0
+            arrow_len = max(8.0, min(span_x, span_y) * 0.11)
+            for entry_key, color, label_txt, is_solid in (
+                ("recommended_vehicular_entry", "#0F172A", "推荐车行入口", True),
+                ("recommended_pedestrian_entry", "#0071E3", "推荐人行入口", False),
+            ):
+                ent = access_controls.get(entry_key)
+                if not isinstance(ent, dict):
+                    continue
+                ex, ey = float(ent["x_m"]), float(ent["y_m"])
+                in_nx, in_ny = float(ent["inward_normal"][0]), float(ent["inward_normal"][1])
+                out_nx, out_ny = float(ent["outward_normal"][0]), float(ent["outward_normal"][1])
+                start_x, start_y = ex + out_nx * arrow_len, ey + out_ny * arrow_len
+                end_x, end_y = ex + in_nx * (arrow_len * 0.55), ey + in_ny * (arrow_len * 0.55)
+                arrow_patch = FancyArrowPatch(
+                    (start_x, start_y),
+                    (end_x, end_y),
+                    arrowstyle="-|>" if is_solid else "->",
+                    color=color,
+                    linewidth=2.0 if is_solid else 1.7,
+                    mutation_scale=13,
+                    gid=f"grp_access_arrows_{ar_idx}",
+                    zorder=8,
+                )
+                ax.add_patch(arrow_patch)
+                ar_idx += 1
+                ax.text(
+                    start_x + out_nx * (arrow_len * 0.28),
+                    start_y + out_ny * (arrow_len * 0.28),
+                    label_txt,
+                    fontsize=5.8,
+                    fontweight="bold",
+                    color=color,
+                    ha="center",
+                    va="center",
+                    bbox={"facecolor": "#FFFFFF", "edgecolor": color, "linewidth": 0.6, "alpha": 0.9, "pad": 1.0},
+                    gid=f"grp_access_arrows_{ar_idx}",
+                    zorder=8,
+                )
+                ar_idx += 1
+
+            # Layer 5: Floating Public Facility Icons (`<g id="facility_icons">`)
+            fi_idx = 0
+            for ic in floating_facilities:
+                cx, cy, rad = float(ic["x_m"]), float(ic["y_m"]), float(ic["radius_m"])
+                ax.add_patch(
+                    Circle(
+                        (cx, cy),
+                        radius=rad,
+                        facecolor="#FFFFFF",
+                        edgecolor="#0F766E",
+                        linewidth=1.5,
+                        gid=f"grp_facility_icons_{fi_idx}",
+                        zorder=9,
+                    )
+                )
+                fi_idx += 1
+                ax.text(
+                    cx,
+                    cy,
+                    _sanitize_text(ic["code"], max_len=4),
+                    fontsize=7.2,
+                    fontweight="bold",
+                    color="#0F766E",
+                    ha="center",
+                    va="center",
+                    gid=f"grp_facility_icons_{fi_idx}",
+                    zorder=10,
+                )
+                fi_idx += 1
+
+            # North arrow (top-right inside map)
             ax.annotate(
-                "",
-                xy=(end_x, end_y),
-                xytext=(start_x, start_y),
-                arrowprops={
-                    "arrowstyle": "-|>" if is_solid else "->",
-                    "color": color,
-                    "lw": 2.0 if is_solid else 1.7,
-                    "mutation_scale": 13,
-                },
-                gid=f"grp_access_arrows_{ar_idx}",
-                zorder=8,
-            )
-            ar_idx += 1
-            ax.text(
-                start_x + out_nx * (arrow_len * 0.28),
-                start_y + out_ny * (arrow_len * 0.28),
-                label_txt,
-                fontsize=5.8,
-                fontweight="bold",
-                color=color,
+                "N",
+                xy=(0.95, 0.955),
+                xytext=(0.95, 0.865),
+                xycoords="axes fraction",
+                textcoords="axes fraction",
                 ha="center",
                 va="center",
-                bbox={"facecolor": "#FFFFFF", "edgecolor": color, "linewidth": 0.6, "alpha": 0.9, "pad": 1.0},
-                gid=f"grp_access_arrows_{ar_idx}",
-                zorder=8,
+                fontsize=8.0,
+                fontweight="bold",
+                color="#0F172A",
+                arrowprops={"arrowstyle": "-|>", "color": "#0F172A", "lw": 1.3},
+                zorder=11,
             )
-            ar_idx += 1
 
-        # Layer 5: Floating Public Facility Icons (`<g id="facility_icons">`)
-        fi_idx = 0
-        for ic in floating_facilities:
-            cx, cy, rad = float(ic["x_m"]), float(ic["y_m"]), float(ic["radius_m"])
-            ax.add_patch(
-                Circle(
-                    (cx, cy),
-                    radius=rad,
-                    facecolor="#FFFFFF",
-                    edgecolor="#0F766E",
-                    linewidth=1.5,
-                    gid=f"grp_facility_icons_{fi_idx}",
-                    zorder=9,
-                )
-            )
-            fi_idx += 1
+            # Metric graphic scale bar + 1:N label (bottom-left inside map)
+            bar_m = _nice_scale_bar_m(span_x)
+            xl0, xl1 = ax.get_xlim()
+            yl0, yl1 = ax.get_ylim()
+            bx0 = xl0 + (xl1 - xl0) * 0.04
+            by0 = yl0 + (yl1 - yl0) * 0.055
+            th = (yl1 - yl0) * 0.012
+            ax.plot([bx0, bx0 + bar_m], [by0, by0], color="#0F172A", linewidth=2.0, zorder=11)
+            ax.plot([bx0, bx0], [by0 - th, by0 + th], color="#0F172A", linewidth=1.2, zorder=11)
+            ax.plot([bx0 + bar_m, bx0 + bar_m], [by0 - th, by0 + th], color="#0F172A", linewidth=1.2, zorder=11)
             ax.text(
-                cx,
-                cy,
-                ic["code"],
+                bx0 + bar_m * 0.5,
+                by0 + (yl1 - yl0) * 0.022,
+                f"{int(bar_m)} m  (1:{scale_denominator})",
+                ha="center",
+                va="bottom",
+                fontsize=6.2,
+                fontweight="bold",
+                color="#0F172A",
+                bbox={"facecolor": "#FFFFFF", "edgecolor": "none", "alpha": 0.82, "pad": 1.0},
+                zorder=11,
+            )
+
+            # Layer 6: Right-Hand Statutory Indicator Table (`<g id="control_table">`)
+            ax_tbl.set_facecolor("#FFFFFF")
+            for sp in ax_tbl.spines.values():
+                sp.set_edgecolor("#CBD5E1")
+                sp.set_linewidth(0.9)
+            ax_tbl.set_xlim(0.0, 1.0)
+            ax_tbl.set_ylim(0.0, 1.0)
+            ax_tbl.set_xticks([])
+            ax_tbl.set_yticks([])
+
+            ct_idx = 0
+
+            def _tbl_text(x: float, y: float, s: str, **kwargs: Any) -> None:
+                nonlocal ct_idx
+                ax_tbl.text(x, y, _sanitize_text(s), gid=f"grp_control_table_{ct_idx}", **kwargs)
+                ct_idx += 1
+
+            def _tbl_rect(x: float, y: float, w: float, h: float, **kwargs: Any) -> None:
+                nonlocal ct_idx
+                ax_tbl.add_patch(Rectangle((x, y), w, h, gid=f"grp_control_table_{ct_idx}", **kwargs))
+                ct_idx += 1
+
+            # Mandatory Indicators Header
+            y_cur = 0.965
+            _tbl_rect(0.03, y_cur - 0.042, 0.94, 0.042, facecolor="#0F172A", edgecolor="none")
+            _tbl_text(
+                0.055,
+                y_cur - 0.021,
+                "一、强制性指标（Mandatory Statutory Controls）",
                 fontsize=7.2,
                 fontweight="bold",
-                color="#0F766E",
-                ha="center",
-                va="center",
-                gid=f"grp_facility_icons_{fi_idx}",
-                zorder=10,
-            )
-            fi_idx += 1
-
-        # North arrow (top-right inside map)
-        ax.annotate(
-            "N",
-            xy=(0.95, 0.955),
-            xytext=(0.95, 0.865),
-            xycoords="axes fraction",
-            textcoords="axes fraction",
-            ha="center",
-            va="center",
-            fontsize=8.0,
-            fontweight="bold",
-            color="#0F172A",
-            arrowprops={"arrowstyle": "-|>", "color": "#0F172A", "lw": 1.3},
-            zorder=11,
-        )
-
-        # Metric graphic scale bar + 1:N label (bottom-left inside map)
-        bar_m = _nice_scale_bar_m(span_x)
-        xl0, xl1 = ax.get_xlim()
-        yl0, yl1 = ax.get_ylim()
-        bx0 = xl0 + (xl1 - xl0) * 0.04
-        by0 = yl0 + (yl1 - yl0) * 0.055
-        th = (yl1 - yl0) * 0.012
-        ax.plot([bx0, bx0 + bar_m], [by0, by0], color="#0F172A", linewidth=2.0, zorder=11)
-        ax.plot([bx0, bx0], [by0 - th, by0 + th], color="#0F172A", linewidth=1.2, zorder=11)
-        ax.plot([bx0 + bar_m, bx0 + bar_m], [by0 - th, by0 + th], color="#0F172A", linewidth=1.2, zorder=11)
-        ax.text(
-            bx0 + bar_m * 0.5,
-            by0 + (yl1 - yl0) * 0.022,
-            f"{int(bar_m)} m  (1:{scale_denominator})",
-            ha="center",
-            va="bottom",
-            fontsize=6.2,
-            fontweight="bold",
-            color="#0F172A",
-            bbox={"facecolor": "#FFFFFF", "edgecolor": "none", "alpha": 0.82, "pad": 1.0},
-            zorder=11,
-        )
-
-        # Layer 6: Right-Hand Statutory Indicator Table (`<g id="control_table">`)
-        ax_tbl.set_facecolor("#FFFFFF")
-        for sp in ax_tbl.spines.values():
-            sp.set_edgecolor("#CBD5E1")
-            sp.set_linewidth(0.9)
-        ax_tbl.set_xlim(0.0, 1.0)
-        ax_tbl.set_ylim(0.0, 1.0)
-        ax_tbl.set_xticks([])
-        ax_tbl.set_yticks([])
-
-        ct_idx = 0
-
-        def _tbl_text(x: float, y: float, s: str, **kwargs: Any) -> None:
-            nonlocal ct_idx
-            ax_tbl.text(x, y, s, gid=f"grp_control_table_{ct_idx}", **kwargs)
-            ct_idx += 1
-
-        def _tbl_rect(x: float, y: float, w: float, h: float, **kwargs: Any) -> None:
-            nonlocal ct_idx
-            ax_tbl.add_patch(Rectangle((x, y), w, h, gid=f"grp_control_table_{ct_idx}", **kwargs))
-            ct_idx += 1
-
-        # Mandatory Indicators Header
-        y_cur = 0.965
-        _tbl_rect(0.03, y_cur - 0.042, 0.94, 0.042, facecolor="#0F172A", edgecolor="none")
-        _tbl_text(
-            0.055,
-            y_cur - 0.021,
-            "一、强制性指标（Mandatory Statutory Controls）",
-            fontsize=7.2,
-            fontweight="bold",
-            color="#FFFFFF",
-            va="center",
-        )
-        y_cur -= 0.044
-
-        row_h = 0.049
-        for r_i, row in enumerate(mandatory_indicators):
-            bg = "#F8FAFC" if r_i % 2 == 0 else "#FFFFFF"
-            _tbl_rect(0.03, y_cur - row_h, 0.94, row_h, facecolor=bg, edgecolor="#E2E8F0", linewidth=0.5)
-            _tbl_text(0.055, y_cur - row_h * 0.5, row["label"], fontsize=6.4, color="#334155", va="center")
-            is_missing = row["display"] == MISSING_REGULATORY_LABEL
-            val_color = "#B45309" if is_missing else "#0F172A"
-            _tbl_text(
-                0.945,
-                y_cur - row_h * 0.5,
-                str(row["display"])[:34],
-                fontsize=6.3,
-                fontweight="bold",
-                color=val_color,
-                ha="right",
+                color="#FFFFFF",
                 va="center",
             )
-            y_cur -= row_h
+            y_cur -= 0.044
 
-        # Guidance Indicators Header
-        y_cur -= 0.022
-        _tbl_rect(0.03, y_cur - 0.042, 0.94, 0.042, facecolor="#1E3A8A", edgecolor="none")
-        _tbl_text(
-            0.055,
-            y_cur - 0.021,
-            "二、引导性指标（Guidance Controls）",
-            fontsize=7.2,
-            fontweight="bold",
-            color="#FFFFFF",
-            va="center",
-        )
-        y_cur -= 0.044
-
-        for r_i, row in enumerate(guidance_indicators):
-            bg = "#F8FAFC" if r_i % 2 == 0 else "#FFFFFF"
-            _tbl_rect(0.03, y_cur - row_h, 0.94, row_h, facecolor=bg, edgecolor="#E2E8F0", linewidth=0.5)
-            _tbl_text(0.055, y_cur - row_h * 0.5, row["label"], fontsize=6.3, color="#334155", va="center")
-            is_missing = row["display"] == MISSING_REGULATORY_LABEL
-            val_color = "#B45309" if is_missing else "#1E293B"
-            _tbl_text(
-                0.945,
-                y_cur - row_h * 0.5,
-                str(row["display"])[:30],
-                fontsize=6.1,
-                fontweight="bold",
-                color=val_color,
-                ha="right",
-                va="center",
-            )
-            y_cur -= row_h
-
-        # Compact Cartographic Legend inside right panel
-        y_cur -= 0.025
-        _tbl_text(0.05, y_cur, "图例（Legend）", fontsize=6.8, fontweight="bold", color="#0F172A", va="top")
-        y_cur -= 0.036
-        legend_items = [
-            ("#D70015", "#FFF1F2", "规划用地红线 (J1..Jn)"),
-            ("#BE185D", "#FCE7F3", "建筑控制线 (分道路退界)"),
-            ("#DC2626", "#FEE2E2", "机动车禁止开口段 (×-×-×)"),
-            ("#0F172A", "#E2E8F0", "推荐车行 / 人行出入口"),
-            ("#0F766E", "#FFFFFF", "虚位公服控制符号 (幼/老/社/卫/P/绿)"),
-        ]
-        for edge_c, face_c, leg_lbl in legend_items:
-            if y_cur < 0.03:
-                break
-            ax_tbl.add_patch(
-                FancyBboxPatch(
-                    (0.05, y_cur - 0.018),
-                    0.065,
-                    0.022,
-                    boxstyle="round,pad=0.002",
-                    facecolor=face_c,
-                    edgecolor=edge_c,
-                    linewidth=1.0,
-                    gid=f"grp_control_table_{ct_idx}",
+            row_h = 0.049
+            for r_i, row in enumerate(mandatory_indicators):
+                bg = "#F8FAFC" if r_i % 2 == 0 else "#FFFFFF"
+                _tbl_rect(0.03, y_cur - row_h, 0.94, row_h, facecolor=bg, edgecolor="#E2E8F0", linewidth=0.5)
+                _tbl_text(0.055, y_cur - row_h * 0.5, row["label"], fontsize=6.4, color="#334155", va="center")
+                is_missing = row["display"] == MISSING_REGULATORY_LABEL
+                val_color = "#B45309" if is_missing else "#0F172A"
+                _tbl_text(
+                    0.945,
+                    y_cur - row_h * 0.5,
+                    _sanitize_text(row["display"], max_len=34),
+                    fontsize=6.3,
+                    fontweight="bold",
+                    color=val_color,
+                    ha="right",
+                    va="center",
                 )
+                y_cur -= row_h
+
+            # Guidance Indicators Header
+            y_cur -= 0.022
+            _tbl_rect(0.03, y_cur - 0.042, 0.94, 0.042, facecolor="#1E3A8A", edgecolor="none")
+            _tbl_text(
+                0.055,
+                y_cur - 0.021,
+                "二、引导性指标（Guidance Controls）",
+                fontsize=7.2,
+                fontweight="bold",
+                color="#FFFFFF",
+                va="center",
             )
-            ct_idx += 1
-            _tbl_text(0.14, y_cur - 0.007, leg_lbl, fontsize=5.8, color="#475569", va="center")
-            y_cur -= 0.034
+            y_cur -= 0.044
 
-        # Compliance footer
-        short_mark = GB45438_HUMAN_SHORT if origin == "human" else GB45438_EXPLICIT_SHORT
-        fig.text(
-            0.025,
-            0.02,
-            f"UltimateDESIGN 法定图则卡编译器 ({CONTROL_UNIT_SHEET_REV})  ·  {short_mark}  ·  仅供规划方案编制与审查参考",
-            fontsize=6.0,
-            color="#64748B",
-            va="bottom",
-        )
+            for r_i, row in enumerate(guidance_indicators):
+                bg = "#F8FAFC" if r_i % 2 == 0 else "#FFFFFF"
+                _tbl_rect(0.03, y_cur - row_h, 0.94, row_h, facecolor=bg, edgecolor="#E2E8F0", linewidth=0.5)
+                _tbl_text(0.055, y_cur - row_h * 0.5, row["label"], fontsize=6.3, color="#334155", va="center")
+                is_missing = row["display"] == MISSING_REGULATORY_LABEL
+                val_color = "#B45309" if is_missing else "#1E293B"
+                _tbl_text(
+                    0.945,
+                    y_cur - row_h * 0.5,
+                    _sanitize_text(row["display"], max_len=30),
+                    fontsize=6.1,
+                    fontweight="bold",
+                    color=val_color,
+                    ha="right",
+                    va="center",
+                )
+                y_cur -= row_h
 
-        png_buf = BytesIO()
-        fig.savefig(png_buf, format="png", dpi=dpi)
-        svg_buf = BytesIO()
-        with plt.rc_context({"svg.fonttype": "none"}):
-            fig.savefig(svg_buf, format="svg")
-    finally:
-        plt.close(fig)
+            # Compact Cartographic Legend inside right panel
+            y_cur -= 0.025
+            _tbl_text(0.05, y_cur, "图例（Legend）", fontsize=6.8, fontweight="bold", color="#0F172A", va="top")
+            y_cur -= 0.036
+            legend_items = [
+                ("#D70015", "#FFF1F2", "规划用地红线 (J1..Jn)"),
+                ("#BE185D", "#FCE7F3", "建筑控制线 (分道路退界)"),
+                ("#DC2626", "#FEE2E2", "机动车禁止开口段 (×-×-×)"),
+                ("#0F172A", "#E2E8F0", "推荐车行 / 人行出入口"),
+                ("#0F766E", "#FFFFFF", "虚位公服控制符号 (幼/老/社/卫/P/绿)"),
+            ]
+            for edge_c, face_c, leg_lbl in legend_items:
+                if y_cur < 0.03:
+                    break
+                ax_tbl.add_patch(
+                    FancyBboxPatch(
+                        (0.05, y_cur - 0.018),
+                        0.065,
+                        0.022,
+                        boxstyle="round,pad=0.002",
+                        facecolor=face_c,
+                        edgecolor=edge_c,
+                        linewidth=1.0,
+                        gid=f"grp_control_table_{ct_idx}",
+                    )
+                )
+                ct_idx += 1
+                _tbl_text(0.14, y_cur - 0.007, leg_lbl, fontsize=5.8, color="#475569", va="center")
+                y_cur -= 0.034
+
+            # Compliance footer
+            short_mark = GB45438_HUMAN_SHORT if origin == "human" else GB45438_EXPLICIT_SHORT
+            fig.text(
+                0.025,
+                0.02,
+                f"UltimateDESIGN 法定图则卡编译器 ({CONTROL_UNIT_SHEET_REV})  ·  {short_mark}  ·  仅供规划方案编制与审查参考",
+                fontsize=6.0,
+                color="#64748B",
+                va="bottom",
+            )
+
+            png_buf = BytesIO()
+            FigureCanvasAgg(fig).print_figure(png_buf, format="png", dpi=dpi, facecolor=fig.get_facecolor())
+            svg_buf = BytesIO()
+            FigureCanvasSVG(fig).print_figure(svg_buf, format="svg", facecolor=fig.get_facecolor())
+        finally:
+            fig.clear()
 
     raw_png = png_buf.getvalue()
     gb_meta = build_gb45438_metadata(
@@ -2017,7 +2385,7 @@ def _render_svg_and_png(
         content_bytes=raw_png,
         project_id=project_id,
     )
-    png_stamped = stamp_png_gb45438(raw_png, gb_meta)
+    png_stamped = _ensure_png_dpi_chunk(stamp_png_gb45438(raw_png, gb_meta), dpi=dpi)
     svg_final = _postprocess_svg(svg_buf.getvalue(), gb_meta)
     width_px = int(round(fig_w_in * dpi))
     height_px = int(round(fig_h_in * dpi))
@@ -2038,7 +2406,7 @@ def _add_dxf_layer(doc: Any, name: str, spec: dict[str, Any]) -> None:
 
 
 def _sanitize_dxf_text(val: Any) -> str:
-    return str(val or "").replace("\r", " ").replace("\n", " ").strip()
+    return _sanitize_text(val)
 
 
 def _build_metric_dxf(
@@ -2105,12 +2473,16 @@ def _build_metric_dxf(
             dxfattribs={"layer": "01_REDLINE", "height": txt_h * 0.75},
         ).set_placement((round(float(mid.x) + out_nx * txt_h, 3), round(float(mid.y) + out_ny * txt_h, 3)))
 
-    # 2. 02_BUILDING_CONTROL_LINE: setback LWPOLYLINE (or explicit collapsed note)
+    # 2. 02_BUILDING_CONTROL_LINE: setback exterior + interior hole LWPOLYLINEs (or collapsed note)
     if setback_geom is not None:
         for poly in _iter_polygons(setback_geom):
             pts = [(round(float(x), 3), round(float(y), 3)) for x, y in list(poly.exterior.coords)[:-1]]
             if len(pts) >= 3:
                 msp.add_lwpolyline(pts, close=True, dxfattribs={"layer": "02_BUILDING_CONTROL_LINE"})
+            for hole in poly.interiors:
+                hpts = [(round(float(x), 3), round(float(y), 3)) for x, y in list(hole.coords)[:-1]]
+                if len(hpts) >= 3:
+                    msp.add_lwpolyline(hpts, close=True, dxfattribs={"layer": "02_BUILDING_CONTROL_LINE"})
     else:
         c = parcel_proj.representative_point()
         msp.add_text(
@@ -2263,12 +2635,14 @@ def _build_metric_dxf(
 
 def _resolve_safe_export_paths(project_dir: Path | str, sheet_id: str) -> tuple[Path, dict[str, Path]]:
     """Validate project_dir, export subdirectories, and target files BEFORE calling `mkdir`."""
-    clean_sid = _check_ref(sheet_id, "INVALID_SHEET_ID")
+    clean_sid = _validate_sheet_id(sheet_id)
     folder = Path(project_dir)
+    if ".." in folder.parts or not folder.is_absolute():
+        raise StoreError("UNSAFE_EXPORT_DIR", 400)
     if any(p.is_symlink() or p.is_junction() for p in (folder, *folder.parents)):
         raise StoreError("UNSAFE_EXPORT_DIR", 400)
     resolved_folder = folder.resolve()
-    if folder.is_absolute() and resolved_folder != folder:
+    if resolved_folder != folder:
         raise StoreError("UNSAFE_EXPORT_DIR", 400)
     if resolved_folder.exists() and not resolved_folder.is_dir():
         raise StoreError("UNSAFE_EXPORT_DIR", 400)
@@ -2319,9 +2693,13 @@ def compile_control_unit_sheet_bundle(
     sheet_id: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, bytes]]:
     """Compile a Statutory Control Unit Sheet returning `(json_safe_result, {"svg", "png", "dxf"})`."""
-    if not isinstance(parcel_ref, str) or not parcel_ref.strip():
+    if not isinstance(parcel_ref, str):
         raise ValueError("INVALID_PARCEL_REF: parcel_ref 必须为非空字符串。")
-    clean_parcel_ref = parcel_ref.strip()[:128]
+    clean_parcel_ref = _sanitize_text(parcel_ref, max_len=128)
+    if not clean_parcel_ref:
+        raise ValueError("INVALID_PARCEL_REF: parcel_ref 必须为非空字符串。")
+    clean_unit_code = _sanitize_text(unit_code, max_len=64) or None if unit_code is not None else None
+    clean_parcel_name = _sanitize_text(parcel_name, max_len=128) or None if parcel_name is not None else None
 
     if not isinstance(origin, str) or origin not in ALLOWED_ORIGINS:
         raise ValueError(f"INVALID_ORIGIN: origin 必须属于 {sorted(ALLOWED_ORIGINS)}: {origin!r}")
@@ -2330,10 +2708,14 @@ def compile_control_unit_sheet_bundle(
 
     norm_crs = _normalize_analysis_crs(analysis_crs)
     clean_sid = (
-        _check_ref(sheet_id, "INVALID_SHEET_ID")
+        _validate_sheet_id(sheet_id)
         if sheet_id is not None
         else f"cus_{uuid4().hex[:12]}"
     )
+
+    # B1: Validate export paths & filenames UP FRONT before any geometry/render work
+    if write_artifacts and project_dir is not None:
+        _resolve_safe_export_paths(project_dir, clean_sid)
 
     # 1. Strict geometry parsing & coordinate validation
     parcel_raw, was_repaired = _parse_parcel_polygon(parcel_geometry, crs=crs)
@@ -2413,8 +2795,8 @@ def compile_control_unit_sheet_bundle(
 
     svg_bytes, png_bytes, width_px, height_px, gb_meta = _render_svg_and_png(
         parcel_ref=clean_parcel_ref,
-        unit_code=unit_code,
-        parcel_name=parcel_name,
+        unit_code=clean_unit_code,
+        parcel_name=clean_parcel_name,
         parcel_proj=parcel_proj,
         setback_geom=setback_geom,
         roads_proj=roads_proj,
@@ -2434,7 +2816,7 @@ def compile_control_unit_sheet_bundle(
 
     dxf_bytes, dxf_roundtrip = _build_metric_dxf(
         parcel_ref=clean_parcel_ref,
-        unit_code=unit_code,
+        unit_code=clean_unit_code,
         parcel_proj=parcel_proj,
         setback_geom=setback_geom,
         vertices=vertices,
@@ -2603,8 +2985,8 @@ def compile_control_unit_sheet_bundle(
         "status": status,
         "reason_code": reason_code,
         "parcel_ref": clean_parcel_ref,
-        "unit_code": unit_code,
-        "parcel_name": parcel_name,
+        "unit_code": clean_unit_code,
+        "parcel_name": clean_parcel_name,
         "project_id": project_id,
         "origin": origin,
         "analysis_crs": crs_str,
@@ -2668,6 +3050,7 @@ def compile_control_unit_sheet(
     crs: str = "EPSG:4326",
     analysis_crs: str | None = "auto",
     write_artifacts: bool = True,
+    sheet_id: str | None = None,
 ) -> dict[str, Any]:
     """Compile a Parcel-Level Statutory Control Unit Sheet (`控规分地块法定图则卡`).
 
@@ -2693,6 +3076,7 @@ def compile_control_unit_sheet(
         crs=crs,
         analysis_crs=analysis_crs,
         write_artifacts=write_artifacts,
+        sheet_id=sheet_id,
     )
     return result
 
@@ -2806,7 +3190,7 @@ class ControlUnitSheetStore:
             raise StoreError("INVALID_RESULT_PAYLOAD")
         raw_sid = sheet_id if sheet_id is not None else result.get("sheet_id")
         clean_id = (
-            _check_ref(raw_sid, "INVALID_SHEET_ID")
+            _validate_sheet_id(raw_sid)
             if raw_sid is not None
             else f"cus_{uuid4().hex[:12]}"
         )
@@ -2904,7 +3288,7 @@ class ControlUnitSheetStore:
         }
 
     def get_sheet(self, sheet_id: str) -> dict[str, Any] | None:
-        clean_id = _check_ref(sheet_id, "INVALID_SHEET_ID")
+        clean_id = _validate_sheet_id(sheet_id)
         with _DB_LOCK:
             path = _db_path(self.folder)
             if not path.exists():
