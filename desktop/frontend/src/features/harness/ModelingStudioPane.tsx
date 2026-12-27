@@ -51,6 +51,7 @@ import {
 } from "./modelingLogic";
 import type { HarnessWorkspaceState } from "./workspaceState";
 import {
+  CognitionApiError,
   computeDesignLockDiff,
   confirmDesignLocks,
   deleteDesignLock,
@@ -61,8 +62,10 @@ import {
   type HumanDesignLockRecord,
 } from "./cognitionClient";
 import {
+  formatCognitionCount,
   formatCognitionNumber,
   formatDiffKindBadge,
+  formatLockComplianceSummary,
   formatLockKindLabel,
   type CognitionTone,
 } from "./cognitionLogic";
@@ -182,6 +185,17 @@ export function ModelingStudioPane({
     [project.project],
   );
 
+  // Reset L6-F project-scoped design-lock state when active project changes
+  useEffect(() => {
+    setBaselineBuildings(null);
+    setEditedOverrideJson("");
+    setDiffResult(null);
+    setSelectedProposedLockIds([]);
+    setActiveLocks([]);
+    setRebalanceResult(null);
+    setLockOverlayFc(null);
+  }, [project.project]);
+
   const loadDesignLocks = useCallback(
     async (signal?: AbortSignal) => {
       try {
@@ -189,8 +203,14 @@ export function ModelingStudioPane({
         if (!signal?.aborted) {
           setActiveLocks(Array.isArray(res?.items) ? res.items : []);
         }
-      } catch {
-        // Project may not have confirmed design locks yet
+      } catch (e) {
+        if (signal?.aborted) return;
+        if (e instanceof DOMException && e.name === "AbortError") return;
+        if (e instanceof CognitionApiError && e.status === 404) {
+          setActiveLocks([]);
+          return;
+        }
+        setError(e instanceof Error ? `读取人工设计意图锁失败：${e.message}` : "读取人工设计意图锁失败");
       }
     },
     [project.project],
@@ -538,8 +558,10 @@ export function ModelingStudioPane({
         setLockOverlayFc(ov);
         onOverlay({ data: ov, selected: "", pick: setPickedRef });
       }
+      const changeCount = Array.isArray(res.changes) ? res.changes.length : null;
+      const proposedCount = Array.isArray(res.proposed_locks) ? res.proposed_locks.length : null;
       setNotice(
-        `Diff 计算完成：检出 ${res.changes?.length ?? 0} 处变更，提取 ${res.proposed_locks?.length ?? 0} 项候选设计意图锁。`,
+        `Diff 计算完成：检出 ${formatCognitionCount(changeCount)} 处变更，提取 ${formatCognitionCount(proposedCount)} 项候选设计意图锁。`,
       );
     });
   };
@@ -570,7 +592,7 @@ export function ModelingStudioPane({
       } else {
         await loadDesignLocks();
       }
-      setNotice(`已由人工确认 ${res.confirmed_count} 项设计意图锁，AI 后续重算将严格冻结这些要素。`);
+      setNotice(`已由人工确认 ${formatCognitionCount(res.confirmed_count)} 项设计意图锁，AI 后续重算将严格冻结这些要素。`);
     });
   };
 
@@ -595,10 +617,10 @@ export function ModelingStudioPane({
         setLockOverlayFc(ov);
         onOverlay({ data: ov, selected: "", pick: setPickedRef });
       }
-      const lockedCnt = res.summary?.locked_building_count ?? res.locked_buildings?.length ?? 0;
-      const infillCnt = res.summary?.infill_building_count ?? res.infill_buildings?.length ?? 0;
+      const lockedCnt = Array.isArray(res.locked_buildings) ? res.locked_buildings.length : null;
+      const infillCnt = Array.isArray(res.infill_buildings) ? res.infill_buildings.length : null;
       setNotice(
-        `锁后自动配平完成：冻结 ${lockedCnt} 栋锁定建筑，在其余可建区配平 ${infillCnt} 栋体块（FAR ${formatCognitionNumber(res.summary?.achieved_far, "", 2)}）。`,
+        `锁后自动配平完成：冻结 ${formatCognitionCount(lockedCnt)} 栋锁定建筑，在其余可建区配平 ${formatCognitionCount(infillCnt)} 栋体块（FAR ${formatCognitionNumber(res.metrics?.achieved_far, "", 2)}）。`,
       );
     });
 
@@ -1220,7 +1242,7 @@ export function ModelingStudioPane({
             <div className={insetCard + " space-y-2"} data-testid="modeling-diff-summary">
               <div className="flex flex-wrap items-center justify-between gap-1">
                 <span className="text-[11px] font-semibold">
-                  几何 Diff 检出（{diffResult.changes?.length ?? 0} 处变更）
+                  几何 Diff 检出（{formatCognitionCount(Array.isArray(diffResult.changes) ? diffResult.changes.length : null)} 处变更）
                 </span>
                 {diffResult.analysis_crs && (
                   <span className="apple-badge-neutral">{diffResult.analysis_crs}</span>
@@ -1352,39 +1374,58 @@ export function ModelingStudioPane({
             锁定设计意图并自动配平其余地块
           </button>
 
-          {rebalanceResult && (
-            <div className={insetCard + " space-y-1.5"} data-testid="modeling-rebalance-result">
-              <div className="text-[11px] font-semibold">锁后其余地块配平结果</div>
-              <dl className="grid grid-cols-3 gap-1.5 tabular-nums">
-                <div className={statTile}>
-                  <dt className={hint}>冻结 / 配平</dt>
-                  <dd className="text-xs font-semibold">
-                    {rebalanceResult.summary?.locked_building_count ?? 0} /{" "}
-                    {rebalanceResult.summary?.infill_building_count ?? 0} 栋
-                  </dd>
+          {rebalanceResult && (() => {
+            const lockedCount = Array.isArray(rebalanceResult.locked_buildings)
+              ? rebalanceResult.locked_buildings.length
+              : null;
+            const infillCount = Array.isArray(rebalanceResult.infill_buildings)
+              ? rebalanceResult.infill_buildings.length
+              : null;
+            const compliance = formatLockComplianceSummary(rebalanceResult.lock_compliance_audit);
+            return (
+              <div className={insetCard + " space-y-1.5"} data-testid="modeling-rebalance-result">
+                <div className="flex flex-wrap items-center justify-between gap-1">
+                  <span className="text-[11px] font-semibold">锁后其余地块配平结果</span>
+                  <span
+                    data-testid="modeling-rebalance-compliance-badge"
+                    className={`inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-[10px] font-semibold ${LOCK_TONE_CLASS[compliance.tone]}`}
+                  >
+                    {compliance.badgeLabel}
+                  </span>
                 </div>
-                <div className={statTile}>
-                  <dt className={hint}>配平后 FAR</dt>
-                  <dd className="text-xs font-semibold text-[var(--accent,#0071e3)]">
-                    {formatCognitionNumber(rebalanceResult.summary?.achieved_far, "", 2)}
-                  </dd>
-                </div>
-                <div className={statTile}>
-                  <dt className={hint}>总计容 GFA</dt>
-                  <dd className="text-xs font-semibold">
-                    {formatCognitionNumber(rebalanceResult.summary?.total_gfa_m2, " ㎡", 0)}
-                  </dd>
-                </div>
-              </dl>
-              {rebalanceResult.warnings && rebalanceResult.warnings.length > 0 && (
-                <ul className="list-disc space-y-0.5 pl-4 text-[10.5px] text-[var(--status-warn,#b25000)]">
-                  {rebalanceResult.warnings.map((w, idx) => (
-                    <li key={idx}>{w}</li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
+                <dl className="grid grid-cols-3 gap-1.5 tabular-nums">
+                  <div className={statTile}>
+                    <dt className={hint}>冻结 / 配平</dt>
+                    <dd className="text-xs font-semibold">
+                      {formatCognitionCount(lockedCount)} / {formatCognitionCount(infillCount)} 栋
+                    </dd>
+                  </div>
+                  <div className={statTile}>
+                    <dt className={hint}>配平后 FAR</dt>
+                    <dd className="text-xs font-semibold text-[var(--accent,#0071e3)]">
+                      {formatCognitionNumber(rebalanceResult.metrics?.achieved_far, "", 2)}
+                    </dd>
+                  </div>
+                  <div className={statTile}>
+                    <dt className={hint}>总计容 GFA</dt>
+                    <dd className="text-xs font-semibold">
+                      {formatCognitionNumber(rebalanceResult.metrics?.total_gfa_m2, " ㎡", 0)}
+                    </dd>
+                  </div>
+                </dl>
+                <p className={hint + " tabular-nums"} data-testid="modeling-rebalance-compliance-detail">
+                  锁合规审计：{compliance.detailText}
+                </p>
+                {rebalanceResult.warnings && rebalanceResult.warnings.length > 0 && (
+                  <ul className="list-disc space-y-0.5 pl-4 text-[10.5px] text-[var(--status-warn,#b25000)]">
+                    {rebalanceResult.warnings.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            );
+          })()}
         </section>
       )}
 

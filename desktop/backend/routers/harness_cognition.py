@@ -2,7 +2,7 @@
 Human-Only Design Lock Co-Creation & Golden Planning Eval Benchmark Router
 (`/api/v1/harness-cognition`).
 
-Endpoints (12 routes):
+Endpoints (14 routes):
  1. POST   /api/v1/harness-cognition/pareto-frontier
  2. POST   /api/v1/harness-cognition/morphology-critic
  3. POST   /api/v1/harness-cognition/joint-review
@@ -164,6 +164,21 @@ class BenchmarkRunBody(StrictBody):
     persist: StrictBool = True
 
 
+def _parse_query_limit(raw: str | None, *, default: int) -> int:
+    """Strictly validate query `limit` in [1, 200], raising HTTP 400 `INVALID_LIMIT`
+    for non-ASCII digits, non-integers, oversized (>18 digits), `<= 0`, or `> 200`.
+    """
+    if raw is None:
+        return default
+    s = raw.strip()
+    if not s or len(s) > 18 or not (s.isascii() and s.isdigit()):
+        raise StoreError("INVALID_LIMIT", status_code=400)
+    iv = int(s)
+    if iv <= 0 or iv > 200:
+        raise StoreError("INVALID_LIMIT", status_code=400)
+    return iv
+
+
 @contextmanager
 def _project_locked(project_id: str):
     engine, pid, _folder = active_project(project_id)
@@ -315,13 +330,14 @@ def post_design_locks_diff(body: DesignLockDiffBody) -> dict[str, Any]:
 def get_design_locks(
     project_id: str = Query(..., min_length=1, max_length=96),
     active_only: bool = Query(True),
-    limit: int = Query(100, ge=1, le=200),
+    limit: str | None = Query(None),
 ) -> dict[str, Any]:
     with _project_locked(project_id) as (_engine, pid, folder):
         try:
+            cap = _parse_query_limit(limit, default=100)
             items = HumanDesignLockStore(folder, pid).list_locks(
                 active_only=active_only,
-                limit=limit,
+                limit=cap,
             )
             return {
                 "status": "ok",
@@ -425,11 +441,12 @@ def post_rebalance_design_locks(body: RebalanceDesignLocksBody) -> dict[str, Any
 @router.get("/preferences")
 def get_preferences(
     project_id: str = Query(..., min_length=1, max_length=96),
-    limit: int = Query(100, ge=1, le=200),
+    limit: str | None = Query(None),
 ) -> dict[str, Any]:
     with _project_locked(project_id) as (_engine, pid, folder):
         try:
-            items = PlannerPreferenceStore(folder, pid).list_preferences(limit=limit)
+            cap = _parse_query_limit(limit, default=100)
+            items = PlannerPreferenceStore(folder, pid).list_preferences(limit=cap)
             return {
                 "status": "ok",
                 "project_id": pid,
@@ -520,11 +537,12 @@ def post_benchmark_run(body: BenchmarkRunBody) -> dict[str, Any]:
 def get_benchmark_runs(
     project_id: str = Query(..., min_length=1, max_length=96),
     mode: BenchmarkModeLiteral | None = Query(None),
-    limit: int = Query(30, ge=1, le=200),
+    limit: str | None = Query(None),
 ) -> dict[str, Any]:
     with _project_locked(project_id) as (_engine, pid, folder):
         try:
-            items = BenchmarkEvalStore(folder, pid).list_runs(mode=mode, limit=limit)
+            cap = _parse_query_limit(limit, default=30)
+            items = BenchmarkEvalStore(folder, pid).list_runs(mode=mode, limit=cap)
             return {
                 "status": "ok",
                 "project_id": pid,

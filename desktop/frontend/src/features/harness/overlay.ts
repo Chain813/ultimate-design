@@ -274,10 +274,14 @@ export function color(feature: Feature, selected: string, fill=false):Color {
     return [234, 88, 12, fill ? 92 : 245];
   }
   if (p.layer === "rebalanced_infill_building" || p.kind === "rebalanced_infill_building") {
-    return [0, 113, 227, fill ? 82 : 240];
+    return [37, 99, 235, fill ? 82 : 240];
   }
-  if (p.layer === "pareto_frontier_building" || p.kind === "pareto_frontier_building") {
-    return [14, 116, 144, fill ? 78 : 235];
+  if (
+    p.layer === "pareto_frontier_building" ||
+    p.kind === "pareto_frontier_building" ||
+    (!p.layer && p.kind === "massing_volume" && p.status !== "blocked" && p.status !== "insufficient_data")
+  ) {
+    return [0, 113, 227, fill ? 78 : 235];
   }
   if (p.layer === "human_diff_moved" || p.kind === "human_diff_moved") {
     return [79, 70, 229, fill ? 84 : 240];

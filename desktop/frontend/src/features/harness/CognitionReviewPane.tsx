@@ -13,11 +13,13 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Wrench,
 } from "lucide-react";
 import type { Project } from "./contract";
 import { button, card, hint, input, insetCard, primary, row, statTile } from "./HarnessControls";
 import type { HarnessOverlay } from "./overlay";
 import {
+  CognitionApiError,
   getCognitionOverview,
   listBenchmarkRuns,
   runGoldenBenchmark,
@@ -28,20 +30,25 @@ import {
   type BenchmarkRunResponse,
   type JointReviewResponse,
   type MorphologyCriticResponse,
+  type ParetoFrontierCandidate,
   type ParetoFrontierResponse,
 } from "./cognitionClient";
 import {
   BENCHMARK_SUITE_OPTIONS,
+  COGNITION_MISSING_LABEL,
   extractCandidateOverlay,
   formatArchetypeMeta,
   formatBenchmarkKpiPct,
   formatCnyBenchmarkCost,
+  formatCognitionCount,
   formatCognitionNumber,
   formatConflictBadge,
   formatHypervolume,
   formatMorphologyScore,
   formatMorphologySubscoreLabel,
   formatVerdictBadge,
+  formatVerifier5Audit,
+  normalizeBenchmarkRun,
   PARETO_OBJECTIVE_LABELS,
   safeJsonObjectParse,
   type CognitionTone,
@@ -82,6 +89,24 @@ function disciplineStatusTone(status: string | null | undefined): { label: strin
   return { label: s || "待审", tone: "neutral" };
 }
 
+function formatEvidenceValue(val: unknown): string {
+  if (val === null || val === undefined) return COGNITION_MISSING_LABEL;
+  if (typeof val === "number") {
+    return Number.isFinite(val) ? (Number.isInteger(val) ? String(val) : val.toFixed(2)) : COGNITION_MISSING_LABEL;
+  }
+  if (typeof val === "boolean") return val ? "是" : "否";
+  if (Array.isArray(val)) return val.map((v) => String(v)).join("、");
+  if (typeof val === "object") return JSON.stringify(val);
+  return String(val);
+}
+
+function isAbortOr404(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (err instanceof DOMException && err.name === "AbortError") return true;
+  if (err instanceof CognitionApiError && err.status === 404) return true;
+  return false;
+}
+
 function downloadTextBlob(content: string, filename: string, mimeType: string) {
   const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
@@ -113,7 +138,7 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
   const [pareto, setPareto] = useState<ParetoFrontierResponse | null>(null);
   const [selectedCandidateId, setSelectedCandidateId] = useState("");
   const [critic, setCritic] = useState<MorphologyCriticResponse | null>(null);
-  const [activeLockCount, setActiveLockCount] = useState<number>(0);
+  const [activeLockCount, setActiveLockCount] = useState<number | null>(null);
 
   // Card 2: 4-Discipline Joint Review
   const [jointReview, setJointReview] = useState<JointReviewResponse | null>(null);
@@ -126,6 +151,23 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
   const [benchmark, setBenchmark] = useState<BenchmarkRunResponse | null>(null);
   const [benchmarkHistory, setBenchmarkHistory] = useState<BenchmarkRunResponse[]>([]);
   const [availableCases, setAvailableCases] = useState<BenchmarkCaseMeta[]>([]);
+
+  // Reset all project-scoped L6-F state whenever active project changes
+  useEffect(() => {
+    setBusy("");
+    setError("");
+    setNotice("");
+    setPickedRef("");
+    setParcelRef("");
+    setPareto(null);
+    setSelectedCandidateId("");
+    setCritic(null);
+    setActiveLockCount(null);
+    setJointReview(null);
+    setBenchmark(null);
+    setBenchmarkHistory([]);
+    setAvailableCases([]);
+  }, [project.project]);
 
   const pushOverlay = useCallback(
     (fc: HarnessOverlay["data"] | null) => {
@@ -145,41 +187,71 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
 
   const refreshOverview = useCallback(
     async (signal?: AbortSignal) => {
-      try {
-        const [ov, runsRes] = await Promise.all([
-          getCognitionOverview(project.project, signal).catch(() => null),
-          listBenchmarkRuns(project.project, 15, signal).catch(() => null),
-        ]);
-        if (signal?.aborted) return;
-        if (ov) {
-          if (ov.latest_pareto) {
-            setPareto((prev) => prev ?? ov.latest_pareto ?? null);
-          }
-          if (ov.latest_joint_review) {
-            setJointReview((prev) => prev ?? ov.latest_joint_review ?? null);
-          }
-          if (Array.isArray(ov.active_design_locks)) {
-            setActiveLockCount(ov.active_design_locks.length);
-          }
-          if (ov.latest_benchmark) {
-            setBenchmark((prev) => prev ?? ov.latest_benchmark ?? null);
-          }
-          if (Array.isArray(ov.available_cases) && ov.available_cases.length > 0) {
-            setAvailableCases(ov.available_cases);
-          }
+      const [ovOutcome, runsOutcome] = await Promise.allSettled([
+        getCognitionOverview(project.project, signal),
+        listBenchmarkRuns(project.project, 15, signal),
+      ]);
+      if (signal?.aborted) return;
+
+      const errors: string[] = [];
+      let normalizedHistory: BenchmarkRunResponse[] = [];
+
+      if (runsOutcome.status === "fulfilled") {
+        const runsRes = runsOutcome.value;
+        normalizedHistory = Array.isArray(runsRes.items)
+          ? runsRes.items
+              .map((item) => normalizeBenchmarkRun(item))
+              .filter((item): item is BenchmarkRunResponse => item !== null)
+          : [];
+        setBenchmarkHistory(normalizedHistory);
+        if (Array.isArray(runsRes.available_cases) && runsRes.available_cases.length > 0) {
+          setAvailableCases(runsRes.available_cases);
         }
-        if (runsRes) {
-          if (Array.isArray(runsRes.items)) {
-            setBenchmarkHistory(runsRes.items);
-          }
-          if (Array.isArray(runsRes.available_cases) && runsRes.available_cases.length > 0) {
-            setAvailableCases(runsRes.available_cases);
-          }
+      } else if (!isAbortOr404(runsOutcome.reason, signal)) {
+        errors.push(
+          runsOutcome.reason instanceof Error
+            ? `评测历史读取失败：${runsOutcome.reason.message}`
+            : "评测历史读取失败",
+        );
+      }
+
+      if (ovOutcome.status === "fulfilled") {
+        const ov = ovOutcome.value;
+        setPareto(ov.latest_pareto ?? null);
+        const latestCands = ov.latest_pareto?.frontier_candidates ?? ov.latest_pareto?.frontier_archetypes ?? [];
+        setSelectedCandidateId(latestCands[0]?.candidate_id ?? "");
+        setJointReview(ov.latest_joint_review ?? null);
+        setActiveLockCount(
+          Array.isArray(ov.active_design_locks) ? ov.active_design_locks.length : null,
+        );
+
+        const ovBench = normalizeBenchmarkRun(ov.latest_benchmark);
+        if (ovBench) {
+          const matchingHistory = ovBench.run_id
+            ? normalizedHistory.find((r) => r.run_id === ovBench.run_id)
+            : undefined;
+          setBenchmark(
+            matchingHistory && (!ovBench.cases?.length || !ovBench.report_markdown)
+              ? matchingHistory
+              : ovBench,
+          );
+        } else {
+          setBenchmark(normalizedHistory[0] ?? null);
         }
-      } catch (e) {
-        if (!signal?.aborted) {
-          setError(e instanceof Error ? e.message : "读取多目标与会审概览失败");
+
+        if (Array.isArray(ov.available_cases) && ov.available_cases.length > 0) {
+          setAvailableCases(ov.available_cases);
         }
+      } else if (!isAbortOr404(ovOutcome.reason, signal)) {
+        errors.push(
+          ovOutcome.reason instanceof Error
+            ? `会审概览读取失败：${ovOutcome.reason.message}`
+            : "会审概览读取失败",
+        );
+      }
+
+      if (errors.length > 0) {
+        setError(errors.join("；"));
       }
     },
     [project.project],
@@ -191,6 +263,13 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
     void refreshOverview(ctrl.signal);
     return () => ctrl.abort();
   }, [active, refreshOverview]);
+
+  const frontierCandidates: ParetoFrontierCandidate[] = useMemo(() => {
+    if (!pareto) return [];
+    if (Array.isArray(pareto.frontier_candidates)) return pareto.frontier_candidates;
+    if (Array.isArray(pareto.frontier_archetypes)) return pareto.frontier_archetypes;
+    return [];
+  }, [pareto]);
 
   const handleRunPareto = async () => {
     setBusy("正在运行 5 目标约束帕累托前沿搜索");
@@ -211,15 +290,21 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
         persist: true,
       });
       setPareto(res);
-      if (typeof res.active_human_lock_count === "number") {
+      if (typeof res.active_human_lock_count === "number" && Number.isFinite(res.active_human_lock_count)) {
         setActiveLockCount(res.active_human_lock_count);
       }
-      const firstCand = res.frontier_candidates?.[0] ?? null;
+      const cands = Array.isArray(res.frontier_candidates)
+        ? res.frontier_candidates
+        : Array.isArray(res.frontier_archetypes)
+        ? res.frontier_archetypes
+        : [];
+      const firstCand = cands[0] ?? null;
       setSelectedCandidateId(firstCand?.candidate_id ?? "");
       const ov = extractCandidateOverlay(firstCand, res.overlay_geojson);
       if (ov) pushOverlay(ov);
+      const candCountText = formatCognitionCount(cands.length);
       setNotice(
-        `帕累托前沿计算完成：可行 ${res.feasible_count ?? 0}/${res.evaluated_count ?? 0}，提取 ${res.frontier_candidates?.length ?? 0} 个典型原型方案。`,
+        `帕累托前沿计算完成：可行 ${formatCognitionCount(res.feasible_count)}/${formatCognitionCount(res.evaluated_count)}，提取 ${candCountText} 个典型原型方案。`,
       );
     } catch (e) {
       setError(e instanceof Error ? e.message : "运行 5 目标帕累托前沿失败");
@@ -230,7 +315,7 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
 
   const handleSelectCandidate = (candidateId: string) => {
     setSelectedCandidateId(candidateId);
-    const cand = pareto?.frontier_candidates?.find((c) => c.candidate_id === candidateId) ?? null;
+    const cand = frontierCandidates.find((c) => c.candidate_id === candidateId) ?? null;
     const ov = extractCandidateOverlay(cand, pareto?.overlay_geojson);
     if (ov) {
       pushOverlay(ov);
@@ -293,8 +378,11 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
         pushOverlay(res.overlay_geojson);
       }
       const badge = formatVerdictBadge(res.overall_verdict);
+      const conflictCountText = formatCognitionCount(
+        Array.isArray(res.cross_discipline_conflicts) ? res.cross_discipline_conflicts.length : null,
+      );
       setNotice(
-        `4 专业并行会审完成：总评「${badge.label}」，识别 ${res.cross_discipline_conflicts?.length ?? 0} 项跨专业冲突。`,
+        `4 专业并行会审完成：总评「${badge.label}」，识别 ${conflictCountText} 项跨专业冲突。`,
       );
     } catch (e) {
       setError(e instanceof Error ? e.message : "运行 4 专业并行会审失败");
@@ -318,7 +406,7 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
     setNotice("");
     try {
       const suitesToRun = selectedSuites.length > 0 ? selectedSuites : ["A", "B", "C"];
-      const res = await runGoldenBenchmark({
+      const rawRes = await runGoldenBenchmark({
         project_id: project.project,
         suites: suitesToRun,
         mode: "deterministic",
@@ -326,15 +414,29 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
         seed: 42,
         persist: true,
       });
+      const res = normalizeBenchmarkRun(rawRes) ?? rawRes;
       setBenchmark(res);
       setNotice(
-        `黄金评测完成：通过 ${res.passed_cases ?? 0}/${res.total_cases ?? 0} 题（${formatBenchmarkKpiPct(res.overall_pass_rate_pct)}），成本 ${formatCnyBenchmarkCost(res.total_cost_cny)}。`,
+        `黄金评测完成：通过 ${formatCognitionCount(res.passed_cases)}/${formatCognitionCount(res.total_cases)} 题（${formatBenchmarkKpiPct(res.overall_pass_rate_pct)}），成本 ${formatCnyBenchmarkCost(res.total_cost_cny)}。`,
       );
-      void listBenchmarkRuns(project.project, 15)
-        .then((r) => {
-          if (Array.isArray(r.items)) setBenchmarkHistory(r.items);
-        })
-        .catch(() => null);
+      try {
+        const runsRes = await listBenchmarkRuns(project.project, 15);
+        if (Array.isArray(runsRes.items)) {
+          setBenchmarkHistory(
+            runsRes.items
+              .map((item) => normalizeBenchmarkRun(item))
+              .filter((item): item is BenchmarkRunResponse => item !== null),
+          );
+        }
+      } catch (histErr) {
+        if (!isAbortOr404(histErr)) {
+          setError(
+            histErr instanceof Error
+              ? `评测已完成，但刷新历史列表失败：${histErr.message}`
+              : "评测已完成，但刷新历史列表失败",
+          );
+        }
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : "运行黄金评测失败");
     } finally {
@@ -345,6 +447,11 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
   const verdictBadge = useMemo(
     () => (jointReview ? formatVerdictBadge(jointReview.overall_verdict) : null),
     [jointReview],
+  );
+
+  const verifier5Summary = useMemo(
+    () => formatVerifier5Audit(jointReview?.verifier5_audit),
+    [jointReview?.verifier5_audit],
   );
 
   const subscoreEntries = useMemo(() => {
@@ -364,7 +471,7 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
   }, [critic]);
 
   const effectiveLockCount =
-    typeof pareto?.active_human_lock_count === "number"
+    typeof pareto?.active_human_lock_count === "number" && Number.isFinite(pareto.active_human_lock_count)
       ? pareto.active_human_lock_count
       : activeLockCount;
 
@@ -381,18 +488,21 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
             aria-label="刷新会审与评测概览"
             className={button + " !min-h-6 !px-2 text-[11px]"}
             disabled={!!busy}
-            onClick={() => void refreshOverview()}
+            onClick={() => {
+              setError("");
+              void refreshOverview();
+            }}
           >
             <RefreshCw size={12} aria-hidden="true" /> 刷新
           </button>
         </div>
         <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
-          <span className="apple-badge-neutral inline-flex items-center gap-1">
+          <span className="apple-badge-neutral inline-flex items-center gap-1 tabular-nums">
             <Lock size={11} aria-hidden="true" />
-            生效人工设计锁：{effectiveLockCount} 项
+            生效人工设计锁：{formatCognitionCount(effectiveLockCount, " 项")}
           </span>
-          <span className="apple-badge-neutral">
-            题库规模：{availableCases.length > 0 ? availableCases.length : 18} 题
+          <span className="apple-badge-neutral tabular-nums">
+            题库规模：{availableCases.length > 0 ? `${availableCases.length} 题` : "18 题"}
           </span>
           <span className="apple-badge-neutral">确定性基线 ¥0.00</span>
         </div>
@@ -510,20 +620,21 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
               <div className={statTile}>
                 <dt className={hint}>可行 / 评估</dt>
                 <dd className="text-xs font-semibold">
-                  {pareto.feasible_count ?? 0} / {pareto.evaluated_count ?? 0}
+                  {formatCognitionCount(pareto.feasible_count)} /{" "}
+                  {formatCognitionCount(pareto.evaluated_count)}
                 </dd>
               </div>
               <div className={statTile}>
                 <dt className={hint}>生效设计锁</dt>
                 <dd className="text-xs font-semibold">
-                  {pareto.active_human_lock_count ?? activeLockCount} 项
+                  {formatCognitionCount(effectiveLockCount, " 项")}
                 </dd>
               </div>
             </dl>
 
-            {pareto.frontier_candidates?.length > 0 ? (
+            {frontierCandidates.length > 0 ? (
               <div className="space-y-1.5" aria-label="帕累托典型原型方案">
-                {pareto.frontier_candidates.map((cand, idx) => {
+                {frontierCandidates.map((cand, idx) => {
                   const meta = formatArchetypeMeta(cand.archetype_label);
                   const isSelected = selectedCandidateId === cand.candidate_id;
                   const m = cand.metrics ?? {};
@@ -575,21 +686,31 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
                       <div className="mt-1.5 grid grid-cols-5 gap-1">
                         {PARETO_OBJECTIVE_LABELS.map(([objKey, objLabel]) => {
                           const rawVal = objs[objKey];
-                          const pct =
-                            typeof rawVal === "number" && Number.isFinite(rawVal)
-                              ? Math.max(0, Math.min(100, Math.round(rawVal * 100)))
-                              : 0;
+                          const valid = typeof rawVal === "number" && Number.isFinite(rawVal);
+                          const pct = valid
+                            ? Math.max(0, Math.min(100, Math.round(rawVal * 100)))
+                            : null;
                           return (
-                            <div key={objKey} className="space-y-0.5">
+                            <div
+                              key={objKey}
+                              className="space-y-0.5"
+                              title={valid ? `${objLabel}：${pct}%` : `${objLabel}：${COGNITION_MISSING_LABEL}`}
+                            >
                               <div className="truncate text-[9.5px] text-[var(--label-secondary,#6e6e73)]">
                                 {objLabel}
                               </div>
-                              <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-tertiary,#e5e5ea)]">
-                                <div
-                                  className="h-full rounded-full bg-[var(--accent,#0071e3)]"
-                                  style={{ width: `${pct}%` }}
-                                />
-                              </div>
+                              {pct !== null ? (
+                                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-tertiary,#e5e5ea)]">
+                                  <div
+                                    className="h-full rounded-full bg-[var(--accent,#0071e3)]"
+                                    style={{ width: `${pct}%` }}
+                                  />
+                                </div>
+                              ) : (
+                                <div className="text-[9px] text-[var(--label-tertiary,#8e8e93)]">
+                                  {COGNITION_MISSING_LABEL}
+                                </div>
+                              )}
                             </div>
                           );
                         })}
@@ -737,15 +858,22 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
 
         {jointReview && (
           <div className="space-y-2 pt-1">
-            {/* Verifier-5 grounding badge */}
+            {/* Verifier-5 grounding badge (strictly C3 honest: never substitutes 0 for null) */}
             <div className={insetCard + " flex flex-wrap items-center justify-between gap-1.5"}>
               <span className="inline-flex items-center gap-1 text-[11px] font-medium">
-                <CheckCircle2 size={13} aria-hidden="true" className="text-[var(--status-ok,#248a3d)]" />
+                <CheckCircle2
+                  size={13}
+                  aria-hidden="true"
+                  className={
+                    verifier5Summary.isComplete
+                      ? "text-[var(--status-ok,#248a3d)]"
+                      : "text-[var(--status-warn,#b25000)]"
+                  }
+                />
                 Verifier-5 证据锚定核验
               </span>
-              <span className="apple-badge-neutral tabular-nums">
-                {jointReview.verifier5_audit?.fabricated_number_count ?? 0} 编造数字 ·{" "}
-                {jointReview.verifier5_audit?.contradiction_count ?? 0} 矛盾
+              <span className="apple-badge-neutral tabular-nums" data-testid="cognition-verifier5-badge">
+                {verifier5Summary.label}
               </span>
             </div>
 
@@ -755,7 +883,9 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
                 const st = disciplineStatusTone(rep.status);
                 const label =
                   rep.label_zh || DISCIPLINE_FALLBACK_LABELS[rep.discipline_id] || rep.discipline_id;
-                const findingCount = Array.isArray(rep.findings) ? rep.findings.length : 0;
+                const findingText = Array.isArray(rep.findings)
+                  ? `${rep.findings.length} 项`
+                  : COGNITION_MISSING_LABEL;
                 return (
                   <div
                     key={rep.discipline_id}
@@ -766,7 +896,7 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
                       <TonePill tone={st.tone} label={st.label} />
                     </div>
                     <p className={hint + " mt-1 tabular-nums"}>
-                      审查发现 {findingCount} 项
+                      审查发现 {findingText}
                       {rep.missing_inputs && rep.missing_inputs.length > 0
                         ? ` · 缺 ${rep.missing_inputs.length} 项输入`
                         : ""}
@@ -778,32 +908,67 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
 
             {/* Cross-discipline conflicts */}
             {jointReview.cross_discipline_conflicts?.length > 0 ? (
-              <div className="space-y-1.5" aria-label="跨专业冲突仲裁">
+              <div className="space-y-1.5" aria-label="跨专业冲突仲裁" data-testid="cognition-conflicts-list">
                 <div className="flex items-center gap-1 text-[11px] font-semibold">
                   <ShieldAlert size={13} aria-hidden="true" className="text-[var(--status-err,#d70015)]" />
                   <span>跨专业冲突仲裁（{jointReview.cross_discipline_conflicts.length}）</span>
                 </div>
                 {jointReview.cross_discipline_conflicts.map((conflict, idx) => {
-                  const badge = formatConflictBadge(conflict.conflict_code, conflict.severity);
+                  const badge = formatConflictBadge(conflict.code, conflict.severity);
+                  const evidenceEntries =
+                    conflict.evidence && typeof conflict.evidence === "object"
+                      ? Object.entries(conflict.evidence).slice(0, 6)
+                      : [];
+                  const disciplineNames = Array.isArray(conflict.disciplines)
+                    ? conflict.disciplines.map((d) => DISCIPLINE_FALLBACK_LABELS[d] ?? d)
+                    : [];
                   return (
                     <div
-                      key={`${conflict.conflict_code}-${idx}`}
-                      className="rounded-[8px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] p-2 space-y-1"
+                      key={`${conflict.code ?? "unknown"}-${idx}`}
+                      className="space-y-1.5 rounded-[8px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] p-2"
                     >
                       <div className="flex items-start justify-between gap-1.5">
-                        <span className="text-[11px] font-semibold">
-                          {conflict.title_zh || badge.title}
-                        </span>
+                        <div className="min-w-0">
+                          <div className="text-[11px] font-semibold">
+                            {conflict.title_zh || badge.title}
+                          </div>
+                          <div className="font-mono text-[9.5px] text-[var(--label-secondary,#6e6e73)]">
+                            {badge.code}
+                          </div>
+                        </div>
                         <TonePill tone={badge.tone} label={badge.severityLabel} />
                       </div>
-                      {conflict.summary && (
-                        <p className="text-[11px] text-[var(--label-secondary,#6e6e73)]">
-                          {conflict.summary}
-                        </p>
+
+                      {disciplineNames.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {disciplineNames.map((name) => (
+                            <span key={name} className="apple-badge-neutral">
+                              {name}
+                            </span>
+                          ))}
+                          {conflict.suggested_tool && (
+                            <span className="apple-badge-accent inline-flex items-center gap-1 font-mono">
+                              <Wrench size={10} aria-hidden="true" />
+                              {conflict.suggested_tool}
+                            </span>
+                          )}
+                        </div>
                       )}
-                      {conflict.remediation_action && (
+
+                      {evidenceEntries.length > 0 && (
+                        <dl className="grid grid-cols-2 gap-1 rounded-[6px] bg-[var(--surface-canvas,#f5f5f7)] px-2 py-1 text-[10px] tabular-nums">
+                          {evidenceEntries.map(([k, v]) => (
+                            <div key={k} className="truncate">
+                              <span className="text-[var(--label-secondary,#6e6e73)]">{k}: </span>
+                              <span className="font-medium">{formatEvidenceValue(v)}</span>
+                            </div>
+                          ))}
+                        </dl>
+                      )}
+
+                      {conflict.recommended_action && (
                         <p className="rounded-[6px] bg-[var(--surface-canvas,#f5f5f7)] px-2 py-1 text-[10.5px] font-medium text-[var(--label-primary,#1d1d1f)]">
-                          仲裁建议：{conflict.remediation_action}
+                          仲裁建议：{conflict.recommended_action}
                         </p>
                       )}
                     </div>
@@ -813,6 +978,44 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
             ) : (
               <p className={hint}>未检测到跨专业硬冲突。</p>
             )}
+
+            {/* Prioritized remediation actions (structured objects) */}
+            {Array.isArray(jointReview.prioritized_remediation_actions) &&
+              jointReview.prioritized_remediation_actions.length > 0 && (
+                <div className="space-y-1" data-testid="cognition-remediation-actions">
+                  <div className="text-[11px] font-semibold">
+                    按优先级排序的整改清单（{jointReview.prioritized_remediation_actions.length}）
+                  </div>
+                  <ol className="space-y-1">
+                    {jointReview.prioritized_remediation_actions.map((act, idx) => {
+                      const actBadge = formatConflictBadge(act.source_code, act.severity);
+                      return (
+                        <li
+                          key={`${act.source_code ?? "action"}-${act.priority ?? idx}-${idx}`}
+                          className="rounded-[7px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)] px-2 py-1.5 text-[10.5px]"
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="font-semibold tabular-nums">
+                              P{act.priority ?? idx + 1} · {act.source_code || "整改项"}
+                            </span>
+                            <TonePill tone={actBadge.tone} label={actBadge.severityLabel} />
+                          </div>
+                          {act.action_zh && (
+                            <p className="mt-0.5 text-[var(--label-primary,#1d1d1f)]">
+                              {act.action_zh}
+                            </p>
+                          )}
+                          {act.suggested_tool && (
+                            <p className="mt-0.5 font-mono text-[10px] text-[var(--accent,#0071e3)]">
+                              建议工具：{act.suggested_tool}
+                            </p>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ol>
+                </div>
+              )}
 
             {jointReview.executive_summary && (
               <div className={insetCard}>
@@ -911,7 +1114,7 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
                 <dd className="text-xs font-semibold text-[var(--accent,#0071e3)]">
                   {formatBenchmarkKpiPct(benchmark.overall_pass_rate_pct)}
                   {benchmark.total_cases != null
-                    ? ` (${benchmark.passed_cases ?? 0}/${benchmark.total_cases})`
+                    ? ` (${formatCognitionCount(benchmark.passed_cases)}/${formatCognitionCount(benchmark.total_cases)})`
                     : ""}
                 </dd>
               </div>
@@ -1003,10 +1206,11 @@ export function CognitionReviewPane({ project, active = true, onOverlay }: Props
                   <button
                     type="button"
                     className="min-w-0 flex-1 text-left hover:text-[var(--accent,#0071e3)]"
-                    onClick={() => setBenchmark(run)}
+                    onClick={() => setBenchmark(normalizeBenchmarkRun(run))}
                   >
                     <span className="font-mono">{(run.run_id || `run-${idx}`).slice(0, 14)}</span>{" "}
-                    · {run.mode || "deterministic"} · {run.passed_cases ?? 0}/{run.total_cases ?? 0}
+                    · {run.mode || "deterministic"} ·{" "}
+                    {formatCognitionCount(run.passed_cases)}/{formatCognitionCount(run.total_cases)}
                   </button>
                   <span className="font-semibold text-[var(--accent,#0071e3)]">
                     {formatBenchmarkKpiPct(run.overall_pass_rate_pct)}

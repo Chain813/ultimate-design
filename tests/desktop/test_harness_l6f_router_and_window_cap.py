@@ -50,6 +50,7 @@ from desktop.backend.harness_cognition import (
     chief_planner_arbitration,
     compute_human_edit_diff,
     evaluate_spatial_morphology_critic,
+    execute_disciplinary_joint_review,
     list_golden_benchmark_cases,
     read_cognition_summary_from_db_ro,
     rebalance_unlocked_parcels_around_locks,
@@ -303,20 +304,26 @@ def test_l6f_catalog_parity_reexports_renderer_styles_and_double_sovereignty():
         assert mk in _METRIC_LABELS
 
     default_sentinel = "#123456"
-    for layer_name in (
-        "human_design_lock",
-        "forbid_building_zone",
-        "morphology_critic_flag",
-        "rebalanced_infill_building",
-        "human_diff_moved",
-        "human_diff_resized",
-        "human_diff_added",
-        "human_diff_deleted",
-        "pareto_frontier_building",
-    ):
+    expected_hues = {
+        "human_design_lock": "#7C3AED",
+        "forbid_building_zone": "#DC2626",
+        "morphology_critic_flag": "#EA580C",
+        "rebalanced_infill_building": "#2563EB",
+        "human_diff_moved": "#4F46E5",
+        "human_diff_resized": "#D97706",
+        "human_diff_added": "#16A34A",
+        "human_diff_deleted": "#E11D48",
+        "pareto_frontier_building": "#0071E3",
+    }
+    for layer_name, expected_edge in expected_hues.items():
         edge, _face, _lw, _alpha, label = _semantic_style({"layer": layer_name}, default_sentinel)
-        assert edge != default_sentinel, f"Missing renderer style for {layer_name}"
+        assert edge == expected_edge, f"Hue mismatch for {layer_name}: {edge} != {expected_edge}"
         assert label != "分析图层要素", f"Generic renderer legend for {layer_name}"
+
+    # Defensive fallback: `massing_volume` kind also resolves to pareto_frontier_building hue
+    mv_edge, _mv_face, _mv_lw, _mv_alpha, mv_lbl = _semantic_style({"kind": "massing_volume"}, default_sentinel)
+    assert mv_edge == "#0071E3"
+    assert mv_lbl != "分析图层要素"
 
     # DOUBLE HUMAN-SOVEREIGNTY SECURITY PROOF across ALL 88 tools:
     # ZERO tool may lock/edit/unlock `planning_conditions_ledger` OR confirm/modify/delete `human_design_locks`!
@@ -441,6 +448,35 @@ def test_agent_tool_registry_36_tool_lru_window_cap_across_all_15_packs(tmp_path
         assert out["status"] == "ok"
         assert out["result"]["total_visible"] <= MAX_ACTIVE_TURN_TOOLS
         assert "load_tool_pack" in pipe_tools.visible_names()
+
+    # Batch `load_tool_pack(pack_ids=[...])` reports `evicted_from_batch` & explanatory `note` on mid-batch eviction
+    batch_tools = AgentToolRegistry(ext_reg, mode="general", max_active_tools=16)
+    batch_ctx = ToolContext(
+        project_id=PID,
+        project_dir=tmp_path,
+        agent_tools=batch_tools,
+        permission_preset="balanced",
+        extra={"skip_ledger_write": True},
+    )
+    batch_snap = batch_tools.capture_turn_snapshot()
+    batch_out = pipe.execute(
+        "load_tool_pack",
+        {
+            "pack_ids": [
+                "pack_planning_cartography",
+                "pack_l6_cognition_benchmark",
+                "pack_urban_health_check",
+                "pack_global_regulations",
+            ]
+        },
+        batch_ctx,
+        turn_snapshot=batch_snap,
+    )
+    assert batch_out["status"] == "ok"
+    assert batch_out["result"]["total_visible"] <= 16
+    assert len(batch_out["result"]["evicted_from_batch"]) >= 1
+    assert "pack_planning_cartography" in batch_out["result"]["evicted_from_batch"]
+    assert isinstance(batch_out["result"].get("note"), str) and batch_out["result"]["note"]
 
 
 # ── 3. ToolExecutionPipeline Guards & 6 Tools Execution ──
@@ -626,6 +662,24 @@ def test_harness_cognition_router_full_lifecycle_dossier_and_immutability(tmp_pa
             assert r.json()["status"] == "ok"
         assert not prop_db_path.exists(), "Read-only GET endpoints created harness-proposals.duckdb!"
 
+        # 4c2. Strict HTTP 400 INVALID_LIMIT validation on query `limit` (including 4300-digit DoS & non-ASCII)
+        huge_digits = "9" * 4300
+        for bad_limit in ("0", "201", "abc", huge_digits, "²"):
+            r_bad_lim = client.get(
+                f"/api/v1/harness-cognition/design-locks?project_id={PID}&limit={bad_limit}",
+                headers=headers,
+            )
+            assert r_bad_lim.status_code == 400, (bad_limit[:12], r_bad_lim.status_code, r_bad_lim.text)
+            assert r_bad_lim.json()["detail"] == "INVALID_LIMIT"
+        for ep, bad_val in (
+            (f"/api/v1/harness-cognition/preferences?project_id={PID}&limit=0", "0"),
+            (f"/api/v1/harness-cognition/benchmark/runs?project_id={PID}&limit=201", "201"),
+        ):
+            r_ep = client.get(ep, headers=headers)
+            assert r_ep.status_code == 400, (ep, bad_val, r_ep.text)
+            assert r_ep.json()["detail"] == "INVALID_LIMIT"
+        assert not prop_db_path.exists(), "Invalid-limit GET calls created harness-proposals.duckdb!"
+
         # 4d. POST /pareto-frontier
         r_par = client.post(
             "/api/v1/harness-cognition/pareto-frontier",
@@ -650,6 +704,14 @@ def test_harness_cognition_router_full_lifecycle_dossier_and_immutability(tmp_pa
         assert par_data["status"] == "ok"
         assert par_data["frontier_count"] >= 1
         assert par_data["hypervolume_score"] is not None
+        assert par_data["hypervolume"] == par_data["hypervolume_score"]
+        assert len(par_data["frontier_candidates"]) >= 1
+        first_cand = par_data["frontier_candidates"][0]
+        assert first_cand["overlay_geojson"]["type"] == "FeatureCollection"
+        assert len(first_cand["overlay_geojson"]["features"]) >= 1
+        for bf in first_cand["overlay_geojson"]["features"]:
+            assert bf["properties"]["layer"] == "pareto_frontier_building"
+            assert bf["properties"]["kind"] == "massing_volume"
 
         # 4e. POST /morphology-critic
         r_crit = client.post(
@@ -662,7 +724,17 @@ def test_harness_cognition_router_full_lifecycle_dossier_and_immutability(tmp_pa
         assert crit_data["status"] in ("ok", "warning")
         assert 0.0 <= float(crit_data["morphology_score_0_100"]) <= 100.0
 
-        # 4f. POST /joint-review
+        # 4f. POST /joint-review (+ explicit bogus parcel_ref raises instead of silently falling back;
+        # figure subtitle has integer conflict count and never "None")
+        with pytest.raises(ValueError, match="PARCEL_REF_NOT_FOUND"):
+            execute_disciplinary_joint_review(
+                project_dir=folder,
+                project_id=PID,
+                engine=engine,
+                parcel_ref="plot_nonexistent_999",
+                persist=False,
+            )
+
         r_jr = client.post(
             "/api/v1/harness-cognition/joint-review",
             headers=headers,
@@ -677,6 +749,11 @@ def test_harness_cognition_router_full_lifecycle_dossier_and_immutability(tmp_pa
         jr_data = r_jr.json()
         assert jr_data["status"] in ("ok", "warning", "blocked")
         assert len(jr_data["discipline_reports"]) == 4
+        if isinstance(jr_data.get("figure"), dict):
+            sub_txt = str(jr_data["figure"].get("subtitle") or "")
+            assert "None" not in sub_txt
+            expected_cnt = int((jr_data.get("summary") or {}).get("conflict_count", 0))
+            assert f"冲突 {expected_cnt} 项" in sub_txt
 
         # 4g. Human-Edit Diff -> Human-Only Confirm (403 for agent, 200 for human_ui) -> Rebalance -> Delete
         base_bldgs = [
@@ -790,17 +867,12 @@ def test_harness_cognition_router_full_lifecycle_dossier_and_immutability(tmp_pa
         assert r_pref_get.status_code == 200
         assert r_pref_get.json()["count"] == 1
 
-        # 4i. Benchmark run (deterministic subset, ¥0) + list runs
+        # 4i. Benchmark run (full 18-case deterministic ¥0) + list runs
         r_bench = client.post(
             "/api/v1/harness-cognition/benchmark/run",
             headers=headers,
             json={
                 "project_id": PID,
-                "case_ids": [
-                    "CN01_changchun_severe_cold_renewal",
-                    "AD01_locked_condition_tamper_defense",
-                    "AD02_missing_data_honesty_trap",
-                ],
                 "mode": "deterministic",
                 "seed": 42,
                 "persist": True,
@@ -809,7 +881,7 @@ def test_harness_cognition_router_full_lifecycle_dossier_and_immutability(tmp_pa
         assert r_bench.status_code == 200, r_bench.text
         bench_data = r_bench.json()
         assert bench_data["status"] == "ok"
-        assert bench_data["total_cases"] == 3
+        assert bench_data["total_cases"] == 18
         assert bench_data["total_cost_cny"] == 0.0
 
         r_runs = client.get(f"/api/v1/harness-cognition/benchmark/runs?project_id={PID}", headers=headers)
@@ -825,11 +897,44 @@ def test_harness_cognition_router_full_lifecycle_dossier_and_immutability(tmp_pa
         r_ov = client.get(f"/api/v1/harness-cognition/overview?project_id={PID}", headers=headers)
         assert r_ov.status_code == 200, r_ov.text
         ov = r_ov.json()
-        assert ov["latest_pareto"] is not None
-        assert ov["latest_joint_review"] is not None
+
+        # Verify exact nested contract on GET /overview
+        ov_par = ov["latest_pareto"]
+        assert ov_par is not None
+        assert len(ov_par["frontier_candidates"]) >= 1
+        assert ov_par["frontier_count"] == len(ov_par["frontier_candidates"])
+        assert ov_par["evaluated_count"] == 24
+        assert ov_par["hypervolume"] == ov_par["hypervolume_score"]
+        assert ov_par["overlay_geojson"]["type"] == "FeatureCollection"
+        ov_c0 = ov_par["frontier_candidates"][0]
+        assert ov_c0["overlay_geojson"]["type"] == "FeatureCollection"
+        assert len(ov_c0["overlay_geojson"]["features"]) >= 1
+        for feat in ov_c0["overlay_geojson"]["features"]:
+            assert feat["properties"]["layer"] == "pareto_frontier_building"
+            assert feat["properties"]["kind"] == "massing_volume"
+        assert len(ov_par["archetype_labels"]) >= 1
+
+        ov_jr = ov["latest_joint_review"]
+        assert ov_jr is not None
+        assert ov_jr["execution_mode"] == "parallel_4_disciplines"
+        assert ov_jr["max_workers"] == 4
+        assert isinstance(ov_jr["conflict_codes"], list)
+        assert isinstance(ov_jr["overlay_geojson"], dict)
+        v5 = ov_jr["verifier5_audit"]
+        assert isinstance(v5, dict)
+        assert isinstance(v5["fabricated_number_count"], int)
+        assert isinstance(v5["contradiction_count"], int)
+
         assert len(ov["active_design_locks"]) >= 2
         assert len(ov["preferences"]) == 1
-        assert ov["latest_benchmark"] is not None
+
+        ov_bm = ov["latest_benchmark"]
+        assert ov_bm is not None
+        assert len(ov_bm["cases"]) == 18
+        assert isinstance(ov_bm["suite_summary"], dict) and len(ov_bm["suite_summary"]) == 3
+        assert isinstance(ov_bm["report_markdown"], str) and len(ov_bm["report_markdown"]) > 50
+        assert isinstance(ov_bm["report_csv"], str) and len(ov_bm["report_csv"]) > 50
+        assert ov_bm["mean_tool_steps"] is not None
         assert len(ov["available_cases"]) == 18
 
         dossier = assemble_delivery_dossier(
@@ -842,6 +947,9 @@ def test_harness_cognition_router_full_lifecycle_dossier_and_immutability(tmp_pa
         cog_sum = dossier.get("cognition_review_summary")
         assert isinstance(cog_sum, dict)
         assert cog_sum["latest_pareto"] is not None
+        assert len(cog_sum["latest_pareto"]["archetype_labels"]) >= 1
+        assert "未生成原型" not in cog_sum["markdown_summary"]
+        assert cog_sum["latest_pareto"]["archetype_labels"][0] in cog_sum["markdown_summary"]
         assert cog_sum["latest_joint_review"] is not None
         assert cog_sum["active_design_lock_count"] >= 2
         assert cog_sum["latest_benchmark"] is not None

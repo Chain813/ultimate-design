@@ -3,7 +3,7 @@ import {
   ensureRuntimeInitialized,
   getSessionToken,
 } from "../../services/apiClient";
-import type { GeoJsonFeatureCollection } from "../../types/api";
+import type { GeoJsonFeature, GeoJsonFeatureCollection } from "../../types/api";
 
 export const cognitionBase = "/api/v1/harness-cognition";
 
@@ -73,6 +73,8 @@ export interface ParetoFrontierCandidate {
   layout_type?: string | null;
   metrics?: ParetoCandidateMetrics;
   objectives?: ParetoCandidateObjectives;
+  buildings?: unknown[];
+  features?: GeoJsonFeatureCollection | GeoJsonFeature[] | null;
   overlay_geojson?: GeoJsonFeatureCollection | null;
   [key: string]: unknown;
 }
@@ -96,7 +98,8 @@ export interface ParetoFrontierResponse {
   evaluated_count?: number | null;
   feasible_count?: number | null;
   frontier_count?: number | null;
-  frontier_candidates: ParetoFrontierCandidate[];
+  frontier_candidates?: ParetoFrontierCandidate[];
+  frontier_archetypes?: ParetoFrontierCandidate[];
   active_human_lock_count?: number | null;
   locked_conditions_meta?: Record<string, unknown> | null;
   overlay_geojson?: GeoJsonFeatureCollection | null;
@@ -164,12 +167,26 @@ export interface DisciplineReport {
 }
 
 export interface CrossDisciplineConflict {
-  conflict_code: string;
-  severity?: string;
+  code: string;
   title_zh?: string;
+  severity?: string;
   disciplines?: string[];
-  summary?: string;
-  remediation_action?: string;
+  evidence?: Record<string, unknown>;
+  recommended_action?: string;
+  suggested_tool?: string | null;
+  forbids_locked_condition_tampering?: boolean;
+  [key: string]: unknown;
+}
+
+export interface PrioritizedRemediationAction {
+  priority: number;
+  severity?: string;
+  source_code?: string;
+  disciplines?: string[];
+  action_zh?: string;
+  suggested_tool?: string | null;
+  forbids_locked_condition_tampering?: boolean;
+  grounded_evidence?: Record<string, unknown>;
   [key: string]: unknown;
 }
 
@@ -205,7 +222,7 @@ export interface JointReviewResponse {
   discipline_reports: DisciplineReport[];
   cross_discipline_conflicts: CrossDisciplineConflict[];
   conflict_codes?: string[];
-  prioritized_remediation_actions?: string[];
+  prioritized_remediation_actions?: PrioritizedRemediationAction[];
   executive_summary?: string | null;
   verifier5_audit?: Verifier5Audit | null;
   missing_inputs?: string[];
@@ -311,26 +328,48 @@ export interface DesignLocksRebalanceRequest {
   setback_m?: number;
 }
 
-export interface DesignLocksRebalanceSummary {
+export interface DesignLockComplianceAudit {
+  all_locks_honored?: boolean | null;
+  forbid_zone_intrusion_m2?: number | null;
+  corridor_intrusion_m2?: number | null;
+  locked_footprint_intrusion_m2?: number | null;
+  frozen_footprint_drift_m?: number | null;
+  frozen_height_drift_m?: number | null;
+  [key: string]: unknown;
+}
+
+export interface DesignLocksRebalanceMetrics {
+  site_area_m2?: number | null;
+  locked_gfa_m2?: number | null;
+  infill_gfa_m2?: number | null;
   total_gfa_m2?: number | null;
   achieved_far?: number | null;
+  target_far?: number | null;
+  unmet_gfa_m2?: number | null;
   remaining_buildable_area_m2?: number | null;
-  locked_building_count?: number | null;
-  infill_building_count?: number | null;
+  building_density_pct?: number | null;
+  max_height_m?: number | null;
   [key: string]: unknown;
 }
 
 export interface DesignLocksRebalanceResponse {
+  operator_rev?: string;
   status: CognitionStatus | string;
   reason_code?: string;
   parcel_ref?: string | null;
+  analysis_crs?: string | null;
   active_lock_count?: number | null;
   locked_buildings?: unknown[];
   infill_buildings?: unknown[];
   all_buildings?: unknown[];
-  summary?: DesignLocksRebalanceSummary | null;
+  unmet_gfa_m2?: number | null;
+  planning_conditions_meta?: Record<string, unknown> | null;
+  effective_conditions?: Record<string, unknown> | null;
+  lock_compliance_audit?: DesignLockComplianceAudit | null;
+  metrics?: DesignLocksRebalanceMetrics | null;
   warnings?: string[];
   overlay_geojson?: GeoJsonFeatureCollection | null;
+  disclaimer?: string;
   [key: string]: unknown;
 }
 
@@ -361,7 +400,7 @@ export interface PlannerPreferenceUpsertRequest {
 export interface PlannerPreferenceUpsertResponse {
   status: CognitionStatus | string;
   project_id: string;
-  item?: PlannerPreferenceRecord | null;
+  preference?: PlannerPreferenceRecord | null;
 }
 
 export interface PlannerPreferenceDeleteResponse {
@@ -436,6 +475,7 @@ export interface BenchmarkRunResponse {
   cases?: BenchmarkCaseResult[];
   report_markdown?: string | null;
   report_csv?: string | null;
+  result?: Record<string, unknown> | null;
   persisted?: boolean;
   created_at?: string;
   [key: string]: unknown;

@@ -1506,6 +1506,13 @@ def _build_cognition_review_markdown(summary: dict[str, Any]) -> str:
     if isinstance(par, dict):
         has_item = True
         arch_labels = par.get("archetype_labels") if isinstance(par.get("archetype_labels"), list) else []
+        if not arch_labels and isinstance(par.get("frontier_candidates"), list):
+            arch_labels = [
+                str(c.get("archetype_label") or c.get("archetype_id") or c.get("label") or "").strip()
+                for c in par["frontier_candidates"]
+                if isinstance(c, dict)
+            ]
+            arch_labels = [lbl for lbl in arch_labels if lbl]
         arch_str = "、".join(str(a) for a in arch_labels[:5]) if arch_labels else "未生成原型"
         lines.append(
             f"- **5 目标帕累托体块前沿**（{_status_label(par.get('status', ''))}，研究 `{par.get('study_id')}`）："

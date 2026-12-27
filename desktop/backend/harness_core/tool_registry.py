@@ -640,6 +640,13 @@ class AgentToolRegistry:
             self._explicit_packs.insert(0, "pack_meta")
 
     def add_tool(self, name: str) -> bool:
+        """Register an individual tool name into the visible list.
+
+        Note: `add_tool` is a low-level registration helper used during `__init__`
+        (mode defaults / explicit `initial_tools`) and inside `load_pack`. Active-window
+        LRU eviction against `self.max_active_tools` is enforced deterministically at
+        the pack boundary by `load_pack()`.
+        """
         t = self.registry.get(name)
         if t is None:
             return False

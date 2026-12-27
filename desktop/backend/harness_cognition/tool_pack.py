@@ -24,8 +24,10 @@ HARD SECURITY & IMMUTABILITY INVARIANTS (Double C7 Sovereignty):
 from __future__ import annotations
 
 from contextlib import closing
+from copy import deepcopy
 from decimal import Decimal
 import json
+import logging
 import math
 from pathlib import Path
 from typing import Any
@@ -75,6 +77,9 @@ from desktop.backend.harness_sp1.store import (
 
 PACK_ID = "pack_l6_cognition_benchmark"
 COGNITION_SUMMARY_REV = "l6f-cognition-summary.v1"
+
+logger = logging.getLogger(__name__)
+_READ_DB_ERRORS = (duckdb.Error, ValueError, TypeError, KeyError, json.JSONDecodeError)
 
 PACK_L6_COGNITION_BENCHMARK = ToolPack(
     pack_id=PACK_ID,
@@ -550,6 +555,109 @@ def resolve_buildings_for_review_ro(
 
 
 # ---------------------------------------------------------------------------
+# Pareto Candidate Overlay Contract Enrichment (Blocker 1 & Blocker 4)
+# ---------------------------------------------------------------------------
+
+
+def _tag_pareto_building_features(raw_features: Any) -> list[dict[str, Any]]:
+    """Return a non-mutating copy of GeoJSON Feature dicts where massing/building features
+    explicitly carry `properties['layer'] = 'pareto_frontier_building'` while preserving
+    `kind: 'massing_volume'` and leaving critic/lock overlays untouched.
+    """
+    if isinstance(raw_features, dict) and raw_features.get("type") == "FeatureCollection":
+        items = raw_features.get("features") if isinstance(raw_features.get("features"), list) else []
+    elif isinstance(raw_features, list):
+        items = raw_features
+    else:
+        return []
+
+    out: list[dict[str, Any]] = []
+    for feat in items:
+        if not isinstance(feat, dict):
+            continue
+        fcopy = deepcopy(feat)
+        props = fcopy.get("properties")
+        if not isinstance(props, dict):
+            props = {}
+            fcopy["properties"] = props
+        existing_layer = str(props.get("layer") or "").strip()
+        kind_val = str(props.get("kind") or "").strip().lower()
+        if kind_val == "massing_volume" or not existing_layer:
+            props["layer"] = "pareto_frontier_building"
+            if not props.get("kind"):
+                props["kind"] = "massing_volume"
+        out.append(fcopy)
+    return out
+
+
+def _extract_archetype_labels(candidates: list[dict[str, Any]]) -> list[str]:
+    labels: list[str] = []
+    for cand in candidates:
+        if not isinstance(cand, dict):
+            continue
+        raw_lbl = cand.get("archetype_label") or cand.get("archetype_id") or cand.get("label")
+        if isinstance(raw_lbl, str) and raw_lbl.strip():
+            labels.append(raw_lbl.strip())
+    return labels
+
+
+def enrich_pareto_result_overlay_contract(result: dict[str, Any]) -> dict[str, Any]:
+    """Return a non-mutating enriched copy of a Pareto frontier result dict ensuring:
+    - `frontier_candidates` is populated (canonical key) with every candidate carrying
+      `overlay_geojson` as a GeoJSON `FeatureCollection` whose building features set
+      `properties['layer'] = 'pareto_frontier_building'` while preserving `kind: 'massing_volume'`;
+    - top-level `overlay_geojson` building features are similarly tagged;
+    - `archetype_labels` and `hypervolume` alias are populated cleanly.
+    """
+    if not isinstance(result, dict):
+        return {}
+    out = deepcopy(result)
+
+    raw_cands = out.get("frontier_candidates")
+    if not isinstance(raw_cands, list):
+        alt = out.get("frontier_archetypes")
+        raw_cands = alt if isinstance(alt, list) else []
+
+    enriched_cands: list[dict[str, Any]] = []
+    for cand in raw_cands:
+        if not isinstance(cand, dict):
+            continue
+        ccopy = dict(cand)
+        src_geo = ccopy.get("overlay_geojson") if isinstance(ccopy.get("overlay_geojson"), dict) else ccopy.get("features")
+        tagged_feats = _tag_pareto_building_features(src_geo)
+        fc: dict[str, Any] = {
+            "type": "FeatureCollection",
+            "features": tagged_feats,
+        }
+        ccopy["overlay_geojson"] = fc
+        ccopy["features"] = deepcopy(fc)
+        enriched_cands.append(ccopy)
+
+    out["frontier_candidates"] = enriched_cands
+    out["archetype_labels"] = _extract_archetype_labels(enriched_cands)
+
+    hv = _opt_float(out.get("hypervolume_score"), 4)
+    if hv is None:
+        hv = _opt_float(out.get("hypervolume"), 4)
+    if hv is not None:
+        out["hypervolume_score"] = hv
+        out["hypervolume"] = hv
+
+    top_ov = out.get("overlay_geojson")
+    if isinstance(top_ov, dict) and top_ov.get("type") == "FeatureCollection":
+        out["overlay_geojson"] = {
+            "type": "FeatureCollection",
+            "features": _tag_pareto_building_features(top_ov),
+        }
+    elif enriched_cands:
+        out["overlay_geojson"] = deepcopy(enriched_cands[0]["overlay_geojson"])
+    else:
+        out["overlay_geojson"] = {"type": "FeatureCollection", "features": []}
+
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Strictly Read-Only Cognition Summary Loader (Overview + Delivery Dossier)
 # ---------------------------------------------------------------------------
 
@@ -572,6 +680,7 @@ def _query_cognition_summary_on_conn(
     active_design_locks: list[dict[str, Any]] = []
     preferences: list[dict[str, Any]] = []
     latest_benchmark: dict[str, Any] | None = None
+    read_warnings: list[str] = []
 
     def _has_table(name: str) -> bool:
         if db is None:
@@ -603,7 +712,11 @@ def _query_cognition_summary_on_conn(
                 ).fetchone()
                 if row is not None:
                     res = _safe_json_dict(row[10])
-                    frontier = res.get("frontier_archetypes") if isinstance(res.get("frontier_archetypes"), list) else []
+                    enriched_res = enrich_pareto_result_overlay_contract(res)
+                    frontier_cands = enriched_res.get("frontier_candidates") or []
+                    hv_val = _opt_float(row[7], 4)
+                    if hv_val is None:
+                        hv_val = _opt_float(enriched_res.get("hypervolume_score"), 4)
                     latest_pareto = {
                         "study_id": str(row[0]),
                         "parcel_ref": str(row[1]),
@@ -612,20 +725,26 @@ def _query_cognition_summary_on_conn(
                         "reason_code": str(row[4]),
                         "operator_rev": str(row[5]),
                         "analysis_crs": row[6],
-                        "hypervolume_score": _opt_float(row[7], 4),
+                        "hypervolume_score": hv_val,
+                        "hypervolume": hv_val,
+                        "evaluated_count": _opt_int(enriched_res.get("evaluated_count")),
                         "feasible_count": _opt_int(row[8]),
-                        "frontier_count": _opt_int(row[9]),
-                        "archetype_labels": [
-                            str(a.get("archetype_label") or "")
-                            for a in frontier
-                            if isinstance(a, dict) and a.get("archetype_label")
-                        ],
-                        "frontier_archetypes": frontier,
+                        "frontier_count": len(frontier_cands) if frontier_cands else _opt_int(row[9]),
+                        "active_human_lock_count": _opt_int(enriched_res.get("active_human_lock_count")),
+                        "archetype_labels": enriched_res.get("archetype_labels") or [],
+                        "frontier_candidates": frontier_cands,
+                        "locked_conditions_meta": (
+                            enriched_res.get("locked_conditions_meta")
+                            if isinstance(enriched_res.get("locked_conditions_meta"), dict)
+                            else None
+                        ),
+                        "overlay_geojson": enriched_res.get("overlay_geojson"),
                         "result_digest": str(row[11]),
                         "created_at": str(row[12]),
                     }
-            except Exception:
-                pass
+            except _READ_DB_ERRORS as exc:
+                logger.warning("Failed reading pareto_frontier_studies for project_id=%s: %s", pid, exc)
+                read_warnings.append(f"pareto_frontier_studies: {exc}")
 
         # 2. disciplinary_review_boards
         if _has_table("disciplinary_review_boards"):
@@ -658,8 +777,21 @@ def _query_cognition_summary_on_conn(
                         "reason_code": str(row[5]),
                         "operator_rev": str(row[6]),
                         "analysis_crs": row[7],
+                        "execution_mode": (
+                            str(res["execution_mode"]) if isinstance(res.get("execution_mode"), str) else None
+                        ),
+                        "max_workers": _opt_int(res.get("max_workers")),
                         "conflict_count": _opt_int(row[8]),
-                        "discipline_reports": res.get("discipline_reports") if isinstance(res.get("discipline_reports"), list) else [],
+                        "conflict_codes": (
+                            [str(c) for c in res["conflict_codes"] if isinstance(c, str)]
+                            if isinstance(res.get("conflict_codes"), list)
+                            else []
+                        ),
+                        "discipline_reports": (
+                            res.get("discipline_reports")
+                            if isinstance(res.get("discipline_reports"), list)
+                            else []
+                        ),
                         "cross_discipline_conflicts": (
                             res.get("cross_discipline_conflicts")
                             if isinstance(res.get("cross_discipline_conflicts"), list)
@@ -671,11 +803,26 @@ def _query_cognition_summary_on_conn(
                             else []
                         ),
                         "executive_summary": res.get("executive_summary"),
+                        "verifier5_audit": (
+                            res.get("verifier5_audit")
+                            if isinstance(res.get("verifier5_audit"), dict)
+                            else None
+                        ),
+                        "summary": res.get("summary") if isinstance(res.get("summary"), dict) else None,
+                        "missing_inputs": (
+                            res.get("missing_inputs") if isinstance(res.get("missing_inputs"), list) else []
+                        ),
+                        "overlay_geojson": (
+                            res.get("overlay_geojson")
+                            if isinstance(res.get("overlay_geojson"), dict)
+                            else None
+                        ),
                         "result_digest": str(row[10]),
                         "created_at": str(row[11]),
                     }
-            except Exception:
-                pass
+            except _READ_DB_ERRORS as exc:
+                logger.warning("Failed reading disciplinary_review_boards for project_id=%s: %s", pid, exc)
+                read_warnings.append(f"disciplinary_review_boards: {exc}")
 
         # 3. human_design_locks (active only)
         if _has_table("human_design_locks"):
@@ -709,8 +856,9 @@ def _query_cognition_summary_on_conn(
                         "note": r[8],
                         "created_at": str(r[9]),
                     })
-            except Exception:
-                pass
+            except _READ_DB_ERRORS as exc:
+                logger.warning("Failed reading human_design_locks for project_id=%s: %s", pid, exc)
+                read_warnings.append(f"human_design_locks: {exc}")
 
         # 4. planner_preference_memory
         if _has_table("planner_preference_memory"):
@@ -737,8 +885,9 @@ def _query_cognition_summary_on_conn(
                         "origin": str(r[2]),
                         "updated_at": str(r[3]),
                     })
-            except Exception:
-                pass
+            except _READ_DB_ERRORS as exc:
+                logger.warning("Failed reading planner_preference_memory for project_id=%s: %s", pid, exc)
+                read_warnings.append(f"planner_preference_memory: {exc}")
 
         # 5. benchmark_eval_runs
         if _has_table("benchmark_eval_runs"):
@@ -756,7 +905,7 @@ def _query_cognition_summary_on_conn(
                            locked_condition_tamper_resistance, missing_data_honesty_rate,
                            evidence_hallucination_rate, mean_pareto_hypervolume,
                            mean_morphology_score, total_cost_cny, total_duration_ms,
-                           result_digest, created_at
+                           result_json, result_digest, created_at
                     FROM benchmark_eval_runs
                     WHERE project_id = ?
                     ORDER BY created_at DESC, seq_no DESC, run_id DESC
@@ -765,6 +914,7 @@ def _query_cognition_summary_on_conn(
                     [pid],
                 ).fetchone()
                 if row is not None:
+                    res = _safe_json_dict(row[19])
                     latest_benchmark = {
                         "run_id": str(row[0]),
                         "benchmark_rev": str(row[1]),
@@ -783,13 +933,25 @@ def _query_cognition_summary_on_conn(
                         "evidence_hallucination_rate": _opt_float(row[14], 2),
                         "mean_pareto_hypervolume": _opt_float(row[15], 4),
                         "mean_morphology_score": _opt_float(row[16], 2),
+                        "mean_tool_steps": _opt_float(res.get("mean_tool_steps"), 2),
                         "total_cost_cny": _opt_float(row[17], 4),
                         "total_duration_ms": _opt_float(row[18], 2),
-                        "result_digest": str(row[19]),
-                        "created_at": str(row[20]),
+                        "suite_summary": (
+                            res.get("suite_summary") if isinstance(res.get("suite_summary"), dict) else {}
+                        ),
+                        "cases": res.get("cases") if isinstance(res.get("cases"), list) else [],
+                        "report_markdown": (
+                            res.get("report_markdown") if isinstance(res.get("report_markdown"), str) else None
+                        ),
+                        "report_csv": (
+                            res.get("report_csv") if isinstance(res.get("report_csv"), str) else None
+                        ),
+                        "result_digest": str(row[20]),
+                        "created_at": str(row[21]),
                     }
-            except Exception:
-                pass
+            except _READ_DB_ERRORS as exc:
+                logger.warning("Failed reading benchmark_eval_runs for project_id=%s: %s", pid, exc)
+                read_warnings.append(f"benchmark_eval_runs: {exc}")
 
     return {
         "summary_rev": COGNITION_SUMMARY_REV,
@@ -803,6 +965,7 @@ def _query_cognition_summary_on_conn(
         "latest_benchmark": latest_benchmark,
         "counts": counts,
         "total_records": sum(counts.values()),
+        "read_warnings": read_warnings,
         "disclaimer": LEGAL_DISCLAIMER,
     }
 
@@ -868,16 +1031,11 @@ def execute_pareto_massing_frontier(
         abutting_roads=abutting_roads,
         context_buildings=context_buildings,
     )
-    locks_in = human_design_locks
-    if locks_in is None:
-        persisted_locks = HumanDesignLockStore(project_dir, project_id).list_locks(active_only=True)
-        locks_in = persisted_locks if persisted_locks else None
-
-    result = solve_pareto_massing_frontier(
+    raw_result = solve_pareto_massing_frontier(
         parcel_ref=resolved_ref,
         parcel_geometry=resolved_geom,
         planning_conditions=planning_conditions,
-        human_design_locks=locks_in,
+        human_design_locks=human_design_locks,
         protected_locks=protected_locks,
         context_buildings=resolved_ctx,
         abutting_roads=resolved_roads,
@@ -890,6 +1048,7 @@ def execute_pareto_massing_frontier(
         analysis_crs=analysis_crs,
         persist=persist,
     )
+    result = enrich_pareto_result_overlay_contract(raw_result)
     if record_figure and result.get("status") == "ok":
         fig = maybe_record_tool_figure(
             project_dir=project_dir,
@@ -980,9 +1139,11 @@ def execute_disciplinary_joint_review(
             resolved_roads = r_roads
             if resolved_ctx is None:
                 resolved_ctx = r_ctx
-        except ValueError:
-            if resolved_ref is None:
+        except ValueError as exc:
+            if resolved_ref is None and str(exc).startswith("MISSING_PARCEL_GEOMETRY"):
                 resolved_ref = "parcel_1"
+            else:
+                raise
 
     resolved_bldgs, resolved_geom2, resolved_roads2 = resolve_buildings_for_review_ro(
         project_dir,
@@ -1018,6 +1179,11 @@ def execute_disciplinary_joint_review(
         persist=persist,
     )
     if record_figure and result.get("status") in ("ok", "warning", "blocked"):
+        summary_dict = result.get("summary") if isinstance(result.get("summary"), dict) else {}
+        conflict_cnt = _opt_int(summary_dict.get("conflict_count"))
+        if conflict_cnt is None:
+            conflict_cnt = _opt_int(result.get("conflict_count"))
+        conflict_text = f"冲突 {conflict_cnt} 项" if conflict_cnt is not None else "冲突数量待核查"
         fig = maybe_record_tool_figure(
             project_dir=project_dir,
             project_id=project_id,
@@ -1025,7 +1191,7 @@ def execute_disciplinary_joint_review(
             raw_result=result,
             overlay_geojson=result.get("overlay_geojson"),
             receipt_id=result.get("board_id"),
-            subtitle_override=f"地块 {resolved_ref or 'parcel_1'} · 结论 {result.get('overall_verdict')} · 冲突 {result.get('conflict_count')} 项",
+            subtitle_override=f"地块 {resolved_ref or 'parcel_1'} · 结论 {result.get('overall_verdict')} · {conflict_text}",
             origin=origin,
         )
         if fig is not None:
@@ -1515,6 +1681,7 @@ __all__ = [
     "COGNITION_SUMMARY_REV",
     "PACK_ID",
     "PACK_L6_COGNITION_BENCHMARK",
+    "enrich_pareto_result_overlay_contract",
     "execute_disciplinary_joint_review",
     "execute_golden_benchmark",
     "execute_human_edit_diff",

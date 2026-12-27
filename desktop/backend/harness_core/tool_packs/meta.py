@@ -54,10 +54,14 @@ def _handle_load_tool_pack(ctx: ToolContext, args: dict[str, Any]) -> dict[str, 
         }
 
     loaded_details: list[dict[str, Any]] = []
+    loaded_in_batch: list[str] = []
     unknown: list[str] = []
     for pid in requested:
         try:
-            loaded_details.append(agent_tools.load_pack(pid))
+            detail = agent_tools.load_pack(pid)
+            loaded_details.append(detail)
+            if pid not in loaded_in_batch:
+                loaded_in_batch.append(pid)
         except KeyError:
             unknown.append(pid)
 
@@ -70,16 +74,32 @@ def _handle_load_tool_pack(ctx: ToolContext, args: dict[str, Any]) -> dict[str, 
             "receipt_id": make_receipt_id("load_pack"),
         }
 
-    return {
+    final_loaded_packs = agent_tools.loaded_packs()
+    final_loaded_set = set(final_loaded_packs)
+    evicted_from_batch = [pid for pid in loaded_in_batch if pid not in final_loaded_set]
+    note: str | None = None
+    if evicted_from_batch:
+        note = (
+            f"受单轮激活窗口上限（{agent_tools.max_active_tools} 项工具）限制，"
+            f"本批次较早加载的工具包已被 LRU 自动换出：{', '.join(evicted_from_batch)}；"
+            "如需使用请分轮按需重新挂载。"
+        )
+
+    out: dict[str, Any] = {
         "status": "ok",
         "reason_code": "OK" if not unknown else "PARTIAL_PACK_LOAD",
         "loaded": loaded_details,
         "unknown_pack_ids": unknown,
-        "loaded_packs": agent_tools.loaded_packs(),
+        "loaded_packs": final_loaded_packs,
+        "evicted_from_batch": evicted_from_batch,
+        "max_active_tools": agent_tools.max_active_tools,
         "visible_tools": agent_tools.visible_names(),
         "total_visible": len(agent_tools.visible_names()),
         "receipt_id": make_receipt_id("load_pack"),
     }
+    if note is not None:
+        out["note"] = note
+    return out
 
 
 def _handle_search_tools(ctx: ToolContext, args: dict[str, Any], registry: ToolRegistry) -> dict[str, Any]:

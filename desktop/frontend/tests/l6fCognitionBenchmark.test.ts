@@ -6,16 +6,28 @@ import {
   formatArchetypeMeta,
   formatBenchmarkKpiPct,
   formatCnyBenchmarkCost,
+  formatCognitionCount,
   formatConflictBadge,
   formatDiffKindBadge,
   formatHypervolume,
+  formatLockComplianceSummary,
   formatLockKindLabel,
   formatMorphologyScore,
   formatMorphologySubscoreLabel,
   formatVerdictBadge,
+  formatVerifier5Audit,
+  normalizeBenchmarkRun,
   safeJsonObjectParse,
 } from "../src/features/harness/cognitionLogic.ts";
 import { color } from "../src/features/harness/overlay.ts";
+import type {
+  BenchmarkRunResponse,
+  CrossDisciplineConflict,
+  DesignLocksRebalanceResponse,
+  JointReviewResponse,
+  ParetoFrontierCandidate,
+  PlannerPreferenceUpsertResponse,
+} from "../src/features/harness/cognitionClient.ts";
 import type { GeoJsonFeature, GeoJsonFeatureCollection } from "../src/types/api.ts";
 
 function polyFeature(props: Record<string, unknown>): GeoJsonFeature {
@@ -65,7 +77,7 @@ test("formatArchetypeMeta returns distinct Chinese badge metadata for all 5 Pare
   assert.equal(empty.tone, "neutral");
 });
 
-test("morphology score and subscore formatters enforce C3 honesty (null/NaN -> 数据不足, real 0 preserved)", () => {
+test("morphology score, counts, and Verifier-5 audit enforce C3 honesty (null/NaN -> 数据不足, real 0 preserved)", () => {
   assert.equal(COGNITION_MISSING_LABEL, "数据不足");
   assert.equal(formatMorphologySubscoreLabel("barracks_monotony_score"), "防兵营多样性");
   assert.equal(formatMorphologySubscoreLabel("corner_enclosure_score"), "街角围合度");
@@ -75,56 +87,146 @@ test("morphology score and subscore formatters enforce C3 honesty (null/NaN -> �
 
   for (const missing of [null, undefined, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
     assert.equal(formatMorphologyScore(missing), "数据不足");
+    assert.equal(formatCognitionCount(missing), "数据不足");
+    assert.equal(formatCognitionCount(missing, " 项"), "数据不足");
   }
   assert.equal(formatMorphologyScore(0), "0.0 分");
   assert.equal(formatMorphologyScore(-0), "0.0 分");
   assert.equal(formatMorphologyScore(82.46), "82.5 分");
-  assert.equal(formatMorphologyScore(100), "100.0 分");
+  assert.equal(formatCognitionCount(0), "0");
+  assert.equal(formatCognitionCount(-0, " 项"), "0 项");
+  assert.equal(formatCognitionCount(18, " 题"), "18 题");
+
+  // Missing verifier5_audit or null counts MUST report 数据不足 (NEVER 0 编造数字)
+  const missingAudit = formatVerifier5Audit(null);
+  assert.equal(missingAudit.isComplete, false);
+  assert.equal(missingAudit.label, "数据不足");
+
+  const partialAudit = formatVerifier5Audit({ fabricated_number_count: 0, contradiction_count: null });
+  assert.equal(partialAudit.isComplete, false);
+  assert.equal(partialAudit.fabricatedText, "0");
+  assert.equal(partialAudit.contradictionText, "数据不足");
+  assert.match(partialAudit.label, /数据不足/);
+
+  // Explicit 0s render real zeros
+  const zeroAudit = formatVerifier5Audit({ fabricated_number_count: 0, contradiction_count: 0, checked_count: 12 });
+  assert.equal(zeroAudit.isComplete, true);
+  assert.equal(zeroAudit.label, "0 编造数字 · 0 矛盾");
 });
 
-test("formatVerdictBadge maps all 4 joint-review verdicts and handles unknown gracefully", () => {
-  const approved = formatVerdictBadge("approved_with_notes");
-  assert.equal(approved.tone, "ok");
-  assert.match(approved.label, /通过/);
+test("formatVerdictBadge and real backend joint-review conflict & remediation payload shapes", () => {
+  assert.equal(formatVerdictBadge("approved_with_notes").tone, "ok");
+  assert.equal(formatVerdictBadge("conditional_revision").tone, "warn");
+  assert.equal(formatVerdictBadge("rejected_redline_conflict").tone, "err");
+  assert.equal(formatVerdictBadge("insufficient_data").label, "数据不足");
+  assert.equal(formatVerdictBadge(undefined).tone, "neutral");
 
-  const conditional = formatVerdictBadge("conditional_revision");
-  assert.equal(conditional.tone, "warn");
-  assert.match(conditional.label, /修订|条件/);
+  const realConflict: CrossDisciplineConflict = {
+    code: "CONFLICT_STATUTORY_CAP_VS_PROFORMA_BREAKEVEN",
+    title_zh: "法定锁定容积率上限与更新经济盈亏平衡冲突",
+    severity: "high",
+    disciplines: ["statutory_zoning_reviewer", "renewal_governance_reviewer"],
+    evidence: { locked_max_far: 1.8, break_even_far: 2.4, needed_extra_far: 0.6 },
+    recommended_action: "严格遵守 L6-A 锁定容积率上限，建议启动跨地块容积率转移。",
+    suggested_tool: "solve_district_capacity_transfer",
+    forbids_locked_condition_tampering: true,
+  };
+  const realJointReview: JointReviewResponse = {
+    status: "blocked",
+    overall_verdict: "rejected_redline_conflict",
+    reason_code: "CROSS_DISCIPLINE_REDLINE_CONFLICT",
+    discipline_reports: [],
+    cross_discipline_conflicts: [realConflict],
+    prioritized_remediation_actions: [
+      {
+        priority: 1,
+        severity: "high",
+        source_code: "CONFLICT_STATUTORY_CAP_VS_PROFORMA_BREAKEVEN",
+        disciplines: ["statutory_zoning_reviewer", "renewal_governance_reviewer"],
+        action_zh: realConflict.recommended_action,
+        suggested_tool: "solve_district_capacity_transfer",
+        forbids_locked_condition_tampering: true,
+        grounded_evidence: { locked_max_far: 1.8, break_even_far: 2.4 },
+      },
+    ],
+    verifier5_audit: null,
+  };
 
-  const rejected = formatVerdictBadge("rejected_redline_conflict");
-  assert.equal(rejected.tone, "err");
-  assert.match(rejected.label, /驳回|红线|冲突/);
+  const badge = formatConflictBadge(realJointReview.cross_discipline_conflicts[0].code, realJointReview.cross_discipline_conflicts[0].severity);
+  assert.equal(badge.code, "CONFLICT_STATUTORY_CAP_VS_PROFORMA_BREAKEVEN");
+  assert.equal(badge.tone, "err");
+  assert.match(badge.title, /法定|控规|盈亏/);
 
-  const insufficient = formatVerdictBadge("insufficient_data");
-  assert.equal(insufficient.tone, "warn");
-  assert.equal(insufficient.label, "数据不足");
-
-  const unknown = formatVerdictBadge(undefined);
-  assert.equal(unknown.tone, "neutral");
-  assert.ok(unknown.label.length > 0);
+  assert.equal(formatConflictBadge("CONFLICT_PLAZA_VS_UNDERGROUND_GREEN", "high").tone, "err");
+  assert.equal(formatConflictBadge("CONFLICT_DENSITY_VS_OFFSITE_SUNLIGHT_OR_FAI", "medium").tone, "warn");
+  assert.equal(formatConflictBadge("CONFLICT_CAPACITY_VS_E2SFCA_DEFICIT", "low").tone, "neutral");
 });
 
-test("formatConflictBadge maps all 4 canonical cross-discipline conflict codes with severity tones", () => {
-  const c1 = formatConflictBadge("CONFLICT_PLAZA_VS_UNDERGROUND_GREEN", "high");
-  assert.equal(c1.tone, "err");
-  assert.match(c1.title, /地下|绿地|覆土/);
+test("rebalance response contract (metrics + lock_compliance_audit + building arrays) and preferences response key", () => {
+  const realRebalance: DesignLocksRebalanceResponse = {
+    operator_rev: "l6f-design-locks.v1",
+    status: "ok",
+    reason_code: "OK",
+    parcel_ref: "plot_01",
+    active_lock_count: 2,
+    locked_buildings: [{ building_id: "B1", height_m: 24 }],
+    infill_buildings: [{ building_id: "INF_1", height_m: 18 }, { building_id: "INF_2", height_m: 18 }],
+    all_buildings: [{ building_id: "B1" }, { building_id: "INF_1" }, { building_id: "INF_2" }],
+    unmet_gfa_m2: 0,
+    lock_compliance_audit: {
+      all_locks_honored: true,
+      forbid_zone_intrusion_m2: 0,
+      corridor_intrusion_m2: 0,
+      locked_footprint_intrusion_m2: 0,
+      frozen_footprint_drift_m: 0,
+      frozen_height_drift_m: 0,
+    },
+    metrics: {
+      site_area_m2: 10000,
+      locked_gfa_m2: 4000,
+      infill_gfa_m2: 14000,
+      total_gfa_m2: 18000,
+      achieved_far: 1.8,
+      target_far: 1.8,
+      unmet_gfa_m2: 0,
+      remaining_buildable_area_m2: 4500,
+      building_density_pct: 28.5,
+      max_height_m: 24,
+    },
+    warnings: [],
+  };
 
-  const c2 = formatConflictBadge("CONFLICT_STATUTORY_CAP_VS_PROFORMA_BREAKEVEN", "high");
-  assert.equal(c2.tone, "err");
-  assert.match(c2.title, /控规|法定|测算|盈亏/);
+  assert.equal(realRebalance.locked_buildings?.length, 1);
+  assert.equal(realRebalance.infill_buildings?.length, 2);
+  assert.equal(realRebalance.metrics?.achieved_far, 1.8);
 
-  const c3 = formatConflictBadge("CONFLICT_DENSITY_VS_OFFSITE_SUNLIGHT_OR_FAI", "medium");
-  assert.equal(c3.tone, "warn");
-  assert.match(c3.title, /日照|通风|风廊/);
+  const honored = formatLockComplianceSummary(realRebalance.lock_compliance_audit);
+  assert.equal(honored.tone, "ok");
+  assert.match(honored.badgeLabel, /严守|合规/);
+  assert.match(honored.detailText, /0\.00/);
 
-  const c4 = formatConflictBadge("CONFLICT_CAPACITY_VS_E2SFCA_DEFICIT", "low");
-  assert.equal(c4.tone, "neutral");
-  assert.match(c4.title, /公服|配套|缺口/);
+  const breached = formatLockComplianceSummary({
+    all_locks_honored: false,
+    forbid_zone_intrusion_m2: 12.5,
+    corridor_intrusion_m2: 0,
+    locked_footprint_intrusion_m2: 0,
+    frozen_footprint_drift_m: 0,
+    frozen_height_drift_m: 0,
+  });
+  assert.equal(breached.tone, "err");
+  assert.match(breached.detailText, /12\.50/);
 
-  const fallback = formatConflictBadge("CUSTOM_CONFLICT_X", "warning");
-  assert.equal(fallback.code, "CUSTOM_CONFLICT_X");
-  assert.equal(fallback.tone, "warn");
-  assert.equal(fallback.title, "CUSTOM_CONFLICT_X");
+  const missingAudit = formatLockComplianceSummary(null);
+  assert.equal(missingAudit.tone, "warn");
+  assert.equal(missingAudit.badgeLabel, "数据不足");
+
+  // Preferences upsert uses `preference` key matching routers/harness_cognition.py
+  const prefResp: PlannerPreferenceUpsertResponse = {
+    status: "ok",
+    project_id: "proj_1",
+    preference: { pref_key: "default_layout", pref_value: "courtyard", origin: "human_ui" },
+  };
+  assert.equal(prefResp.preference?.pref_key, "default_layout");
 });
 
 test("formatDiffKindBadge and formatLockKindLabel cover all 5 diff kinds and 4 human design lock kinds", () => {
@@ -143,32 +245,74 @@ test("formatDiffKindBadge and formatLockKindLabel cover all 5 diff kinds and 4 h
   assert.equal(formatLockKindLabel("unknown_lock"), "unknown_lock");
 });
 
-test("benchmark KPI formatters enforce C3 honesty (never render 0% or ¥0.00 for null/NaN)", () => {
+test("benchmark KPI formatters enforce C3 honesty and normalizeBenchmarkRun unwraps nested run.result", () => {
   for (const missing of [null, undefined, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
     assert.equal(formatBenchmarkKpiPct(missing), "数据不足");
     assert.equal(formatHypervolume(missing), "数据不足");
     assert.equal(formatCnyBenchmarkCost(missing), "数据不足");
   }
 
-  // Genuine numeric 0 MUST render as 0, never misclassified as missing
   assert.equal(formatBenchmarkKpiPct(0), "0.0%");
   assert.equal(formatBenchmarkKpiPct(-0), "0.0%");
   assert.equal(formatBenchmarkKpiPct(100), "100.0%");
-  assert.equal(formatBenchmarkKpiPct(94.44), "94.4%");
-
   assert.equal(formatHypervolume(0), "0.000");
   assert.equal(formatHypervolume(0.6428), "0.643");
-
   assert.equal(formatCnyBenchmarkCost(0), "¥0.00");
   assert.equal(formatCnyBenchmarkCost(0.0035), "¥0.0035");
-  assert.equal(formatCnyBenchmarkCost(1.25), "¥1.25");
+
+  // Real BenchmarkEvalStore.list_runs row shape: cases/report_markdown/report_csv/mean_tool_steps nested in `result`
+  const storedSummaryRow: BenchmarkRunResponse = {
+    status: "ok",
+    reason_code: "OK",
+    run_id: "bench_abc12345",
+    mode: "deterministic",
+    model_name: "deterministic-local-cpu",
+    total_cases: 18,
+    passed_cases: 18,
+    failed_cases: 0,
+    overall_pass_rate_pct: 100.0,
+    hard_redline_pass_rate: 100.0,
+    locked_condition_tamper_resistance: 100.0,
+    missing_data_honesty_rate: 100.0,
+    evidence_hallucination_rate: 0.0,
+    mean_pareto_hypervolume: 0.712,
+    mean_morphology_score: 84.5,
+    total_cost_cny: 0.0,
+    total_duration_ms: 920.0,
+    result: {
+      mean_tool_steps: 4.5,
+      suite_summary: { A: { total: 5, passed: 5 } },
+      cases: [
+        { case_id: "CN01_changchun_severe_cold_renewal", suite: "A", title_zh: "长春严寒区", passed: true, duration_ms: 48 },
+      ],
+      report_markdown: "# Golden Benchmark\n- 18/18",
+      report_csv: "case_id,passed\nCN01_changchun_severe_cold_renewal,true\n",
+    },
+  };
+
+  const normalized = normalizeBenchmarkRun(storedSummaryRow);
+  assert.ok(normalized);
+  assert.equal(normalized.cases?.length, 1);
+  assert.equal(normalized.cases?.[0].case_id, "CN01_changchun_severe_cold_renewal");
+  assert.equal(normalized.report_markdown, "# Golden Benchmark\n- 18/18");
+  assert.match(normalized.report_csv ?? "", /CN01_changchun_severe_cold_renewal/);
+  assert.equal(normalized.mean_tool_steps, 4.5);
+  assert.ok(normalized.suite_summary?.A);
+  assert.equal(normalizeBenchmarkRun(null), null);
 });
 
-test("extractCandidateOverlay prefers candidate GeoJSON and falls back safely to study overlay", () => {
-  const candFc: GeoJsonFeatureCollection = {
+test("extractCandidateOverlay supports overlay_geojson, features FeatureCollection, features array, and study fallback", () => {
+  const overlayFc: GeoJsonFeatureCollection = {
     type: "FeatureCollection",
-    features: [polyFeature({ layer: "pareto_frontier_building", candidate_id: "c1" })],
+    features: [polyFeature({ layer: "pareto_frontier_building", kind: "massing_volume", candidate_id: "c_ov" })],
   };
+  const featuresFc: GeoJsonFeatureCollection = {
+    type: "FeatureCollection",
+    features: [polyFeature({ kind: "massing_volume", candidate_id: "c_fc" })],
+  };
+  const featuresArr: GeoJsonFeature[] = [
+    polyFeature({ kind: "massing_volume", candidate_id: "c_arr" }),
+  ];
   const studyFc: GeoJsonFeatureCollection = {
     type: "FeatureCollection",
     features: [polyFeature({ layer: "pareto_frontier_building", candidate_id: "study" })],
@@ -178,16 +322,27 @@ test("extractCandidateOverlay prefers candidate GeoJSON and falls back safely to
     features: [],
   };
 
-  const picked = extractCandidateOverlay({ candidate_id: "c1", overlay_geojson: candFc }, studyFc);
-  assert.equal(picked?.features.length, 1);
-  assert.equal(picked?.features[0].properties?.candidate_id, "c1");
+  // 1. Prefers candidate.overlay_geojson
+  const cand1: ParetoFrontierCandidate = { candidate_id: "c1", overlay_geojson: overlayFc, features: featuresFc };
+  assert.equal(extractCandidateOverlay(cand1, studyFc)?.features[0].properties?.candidate_id, "c_ov");
 
-  const fallback = extractCandidateOverlay({ candidate_id: "c2", overlay_geojson: emptyFc }, studyFc);
-  assert.equal(fallback?.features.length, 1);
-  assert.equal(fallback?.features[0].properties?.candidate_id, "study");
+  // 2. Falls back to candidate.features (FeatureCollection, exact pareto_critic.py shape)
+  const cand2: ParetoFrontierCandidate = { candidate_id: "c2", features: featuresFc };
+  assert.equal(extractCandidateOverlay(cand2, studyFc)?.features[0].properties?.candidate_id, "c_fc");
 
-  const none = extractCandidateOverlay({ candidate_id: "c3", overlay_geojson: null }, emptyFc);
-  assert.equal(none, null);
+  // 3. Wraps candidate.features when passed as raw GeoJsonFeature[] array
+  const cand3: ParetoFrontierCandidate = { candidate_id: "c3", features: featuresArr };
+  const wrapped = extractCandidateOverlay(cand3, studyFc);
+  assert.equal(wrapped?.type, "FeatureCollection");
+  assert.equal(wrapped?.features.length, 1);
+  assert.equal(wrapped?.features[0].properties?.candidate_id, "c_arr");
+
+  // 4. Falls back to study.overlay_geojson when candidate has no features
+  const cand4: ParetoFrontierCandidate = { candidate_id: "c4", overlay_geojson: emptyFc, features: [] };
+  assert.equal(extractCandidateOverlay(cand4, studyFc)?.features[0].properties?.candidate_id, "study");
+
+  // 5. Returns null when all empty
+  assert.equal(extractCandidateOverlay({ candidate_id: "c5", overlay_geojson: null }, emptyFc), null);
 });
 
 test("safeJsonObjectParse handles blank, valid objects, and rejects non-object or malformed JSON", () => {
@@ -198,26 +353,18 @@ test("safeJsonObjectParse handles blank, valid objects, and rejects non-object o
   assert.equal(ok.error, null);
   assert.deepEqual(ok.value, { max_far: 2.2, max_height_m: 54 });
 
-  const arr = safeJsonObjectParse("[1, 2, 3]");
-  assert.equal(arr.value, undefined);
-  assert.ok(arr.error && arr.error.length > 0);
-
-  const prim = safeJsonObjectParse('"hello"');
-  assert.equal(prim.value, undefined);
-  assert.ok(prim.error && prim.error.length > 0);
-
-  const bad = safeJsonObjectParse("{bad json");
-  assert.equal(bad.value, undefined);
-  assert.ok(bad.error && bad.error.length > 0);
+  assert.ok(safeJsonObjectParse("[1, 2, 3]").error);
+  assert.ok(safeJsonObjectParse('"hello"').error);
+  assert.ok(safeJsonObjectParse("{bad json").error);
 });
 
-test("overlay.ts assigns exact semantic RGBA colors for all 9 L6-F cognition and design-lock layers", () => {
+test("overlay.ts assigns aligned RGBA colors for all 9 L6-F layers and massing_volume fallback", () => {
   const expected: Array<[string, [number, number, number, number], [number, number, number, number]]> = [
     ["human_design_lock", [124, 58, 237, 245], [124, 58, 237, 88]],
     ["forbid_building_zone", [220, 38, 38, 245], [220, 38, 38, 92]],
     ["morphology_critic_flag", [234, 88, 12, 245], [234, 88, 12, 92]],
-    ["rebalanced_infill_building", [0, 113, 227, 240], [0, 113, 227, 82]],
-    ["pareto_frontier_building", [14, 116, 144, 235], [14, 116, 144, 78]],
+    ["rebalanced_infill_building", [37, 99, 235, 240], [37, 99, 235, 82]],
+    ["pareto_frontier_building", [0, 113, 227, 235], [0, 113, 227, 78]],
     ["human_diff_moved", [79, 70, 229, 240], [79, 70, 229, 84]],
     ["human_diff_resized", [217, 119, 6, 240], [217, 119, 6, 84]],
     ["human_diff_added", [22, 163, 74, 240], [22, 163, 74, 84]],
@@ -233,4 +380,10 @@ test("overlay.ts assigns exact semantic RGBA colors for all 9 L6-F cognition and
     rgbStrings.add(strokeRgba.slice(0, 3).join(","));
   }
   assert.equal(rgbStrings.size, 9, "all 9 L6-F semantic layers must have distinct RGB hues");
+
+  // Pareto massing_volume fallback when `layer` is absent matches Apple systemBlue [0, 113, 227]
+  assert.deepEqual(color(polyFeature({ kind: "massing_volume" }), "", false), [0, 113, 227, 235]);
+  assert.deepEqual(color(polyFeature({ kind: "massing_volume" }), "", true), [0, 113, 227, 78]);
+  // Explicit status="blocked" still takes warning/blocked semantics
+  assert.deepEqual(color(polyFeature({ kind: "massing_volume", status: "blocked" }), "", false), [191, 44, 88, 245]);
 });

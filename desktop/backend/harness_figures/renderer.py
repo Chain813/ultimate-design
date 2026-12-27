@@ -385,22 +385,22 @@ def _semantic_style(props: dict[str, Any], default_accent: str) -> tuple[str, st
     if "diagram_renewal_action" in layer:
         return "#0F766E", "#99F6E4", 1.4, 0.68, "城市更新分类行动"
     if "human_design_lock" in layer:
-        return "#0F766E", "#99F6E4", 2.0, 0.72, "人工确认设计意图锁"
+        return "#7C3AED", "#DDD6FE", 2.0, 0.72, "人工确认设计意图锁"
     if "forbid_building_zone" in layer:
         return "#DC2626", "#FECACA", 1.9, 0.52, "人工划定禁建留白区"
     if "morphology_critic_flag" in layer:
         return "#EA580C", "#FED7AA", 1.8, 0.68, "空间形态审图风险标注"
     if "rebalanced_infill_building" in layer:
-        return "#2563EB", "#93C5FD", 1.6, 0.72, "锁定配平补齐建筑"
+        return "#2563EB", "#BFDBFE", 1.6, 0.72, "锁定配平补齐建筑"
     if "human_diff_moved" in layer:
-        return "#D97706", "#FDE68A", 1.8, 0.70, "人工平移建筑差异"
+        return "#4F46E5", "#C7D2FE", 1.8, 0.70, "人工平移建筑差异"
     if "human_diff_resized" in layer:
-        return "#7C3AED", "#DDD6FE", 1.8, 0.70, "人工调高建筑差异"
+        return "#D97706", "#FDE68A", 1.8, 0.70, "人工调高建筑差异"
     if "human_diff_added" in layer:
         return "#16A34A", "#BBF7D0", 1.8, 0.72, "人工新增建筑差异"
     if "human_diff_deleted" in layer:
-        return "#DC2626", "#FCA5A5", 1.8, 0.58, "人工删除建筑清空区"
-    if "pareto_frontier_building" in layer:
+        return "#E11D48", "#FECDD3", 1.8, 0.58, "人工删除建筑清空区"
+    if "pareto_frontier_building" in layer or "massing_volume" in layer:
         return "#0071E3", "#BFDBFE", 1.5, 0.74, "帕累托前沿推荐体块"
     if "boundary" in layer or "redline" in layer or "scope" in layer:
         return "#E11D48", "none", 2.0, 1.0, "研究范围 / 红线"

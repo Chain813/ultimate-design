@@ -1,5 +1,11 @@
-import type { GeoJsonFeatureCollection } from "../../types/api";
-import type { ParetoFrontierCandidate } from "./cognitionClient.ts";
+import type { GeoJsonFeature, GeoJsonFeatureCollection } from "../../types/api";
+import type {
+  BenchmarkCaseResult,
+  BenchmarkRunResponse,
+  DesignLockComplianceAudit,
+  ParetoFrontierCandidate,
+  Verifier5Audit,
+} from "./cognitionClient.ts";
 
 export const COGNITION_MISSING_LABEL = "数据不足";
 
@@ -94,6 +100,101 @@ export function formatMorphologyScore(score: number | null | undefined): string 
   return `${normalized.toFixed(1)} 分`;
 }
 
+export function formatCognitionCount(
+  val: number | null | undefined,
+  suffix = "",
+): string {
+  if (!isValidNumber(val)) return COGNITION_MISSING_LABEL;
+  const normalized = Object.is(val, -0) ? 0 : Math.trunc(val);
+  return `${normalized}${suffix}`;
+}
+
+export interface Verifier5AuditSummary {
+  isComplete: boolean;
+  fabricatedText: string;
+  contradictionText: string;
+  label: string;
+}
+
+export function formatVerifier5Audit(
+  audit: Verifier5Audit | null | undefined,
+): Verifier5AuditSummary {
+  if (!audit || typeof audit !== "object") {
+    return {
+      isComplete: false,
+      fabricatedText: COGNITION_MISSING_LABEL,
+      contradictionText: COGNITION_MISSING_LABEL,
+      label: COGNITION_MISSING_LABEL,
+    };
+  }
+  const hasFab = isValidNumber(audit.fabricated_number_count);
+  const hasCon = isValidNumber(audit.contradiction_count);
+  const fabricatedText = hasFab ? formatCognitionCount(audit.fabricated_number_count) : COGNITION_MISSING_LABEL;
+  const contradictionText = hasCon ? formatCognitionCount(audit.contradiction_count) : COGNITION_MISSING_LABEL;
+  if (!hasFab && !hasCon) {
+    return {
+      isComplete: false,
+      fabricatedText,
+      contradictionText,
+      label: COGNITION_MISSING_LABEL,
+    };
+  }
+  return {
+    isComplete: hasFab && hasCon,
+    fabricatedText,
+    contradictionText,
+    label: `${fabricatedText} 编造数字 · ${contradictionText} 矛盾`,
+  };
+}
+
+export interface LockComplianceSummary {
+  tone: CognitionTone;
+  badgeLabel: string;
+  detailText: string;
+}
+
+export function formatLockComplianceSummary(
+  audit: DesignLockComplianceAudit | null | undefined,
+): LockComplianceSummary {
+  if (!audit || typeof audit !== "object" || typeof audit.all_locks_honored !== "boolean") {
+    return {
+      tone: "warn",
+      badgeLabel: COGNITION_MISSING_LABEL,
+      detailText: "未返回锁合规审计字段",
+    };
+  }
+  const forbidM2 = isValidNumber(audit.forbid_zone_intrusion_m2) ? audit.forbid_zone_intrusion_m2 : null;
+  const corridorM2 = isValidNumber(audit.corridor_intrusion_m2) ? audit.corridor_intrusion_m2 : null;
+  const lockedFpM2 = isValidNumber(audit.locked_footprint_intrusion_m2)
+    ? audit.locked_footprint_intrusion_m2
+    : null;
+  const totalIntrusionM2 =
+    forbidM2 !== null && corridorM2 !== null && lockedFpM2 !== null
+      ? forbidM2 + corridorM2 + lockedFpM2
+      : null;
+  const fpDriftM = isValidNumber(audit.frozen_footprint_drift_m) ? audit.frozen_footprint_drift_m : null;
+  const hDriftM = isValidNumber(audit.frozen_height_drift_m) ? audit.frozen_height_drift_m : null;
+  const intrusionText =
+    totalIntrusionM2 !== null ? `${totalIntrusionM2.toFixed(2)} ㎡` : COGNITION_MISSING_LABEL;
+  const driftText =
+    fpDriftM !== null && hDriftM !== null
+      ? `基底偏移 ${fpDriftM.toFixed(2)}m · 高度偏移 ${hDriftM.toFixed(2)}m`
+      : COGNITION_MISSING_LABEL;
+
+  if (audit.all_locks_honored) {
+    return {
+      tone: "ok",
+      badgeLabel: "全部冻结锁严守合规",
+      detailText: `禁建/通廊入侵 ${intrusionText} · ${driftText}`,
+    };
+  }
+  return {
+    tone: "err",
+    badgeLabel: "存在设计锁入侵风险",
+    detailText: `禁建/通廊入侵 ${intrusionText} · ${driftText}`,
+  };
+}
+
 export interface VerdictBadgeMeta {
   verdict: string;
   label: string;
@@ -124,10 +225,10 @@ export interface ConflictBadgeMeta {
 }
 
 const CANONICAL_CONFLICT_TITLES: Record<string, string> = {
-  CONFLICT_PLAZA_VS_UNDERGROUND_GREEN: "开敞广场与地下室覆土绿地率冲突",
-  CONFLICT_STATUTORY_CAP_VS_PROFORMA_BREAKEVEN: "法定控规上限与更新测算盈亏平衡冲突",
-  CONFLICT_DENSITY_VS_OFFSITE_SUNLIGHT_OR_FAI: "高密开发与基地外日照/迎风通风冲突",
-  CONFLICT_CAPACITY_VS_E2SFCA_DEFICIT: "新增人口容量与公服 E2SFCA 缺口冲突",
+  CONFLICT_PLAZA_VS_UNDERGROUND_GREEN: "地表开敞绿地目标与地下车库覆土折算冲突",
+  CONFLICT_STATUTORY_CAP_VS_PROFORMA_BREAKEVEN: "法定锁定容积率上限与更新经济盈亏平衡冲突",
+  CONFLICT_DENSITY_VS_OFFSITE_SUNLIGHT_OR_FAI: "高强度建筑体量与基地外日照非恶化/通风风墙阻滞冲突",
+  CONFLICT_CAPACITY_VS_E2SFCA_DEFICIT: "住宅开发增量人口与周边公服 E2SFCA 承载超载冲突",
 };
 
 function severityToTone(severity: string | null | undefined): { label: string; tone: CognitionTone } {
@@ -222,6 +323,87 @@ export function formatCognitionNumber(
   return `${normalized.toFixed(digits)}${suffix}`;
 }
 
+export function normalizeBenchmarkRun(
+  run: BenchmarkRunResponse | null | undefined,
+): BenchmarkRunResponse | null {
+  if (!run || typeof run !== "object") return null;
+  const nested =
+    run.result && typeof run.result === "object" && !Array.isArray(run.result)
+      ? (run.result as Record<string, unknown>)
+      : null;
+  if (!nested) return run;
+
+  const numOrFallback = (top: unknown, inner: unknown): number | null => {
+    if (isValidNumber(top)) return top;
+    if (isValidNumber(inner)) return inner;
+    return null;
+  };
+
+  const cases = Array.isArray(run.cases)
+    ? run.cases
+    : Array.isArray(nested.cases)
+    ? (nested.cases as BenchmarkCaseResult[])
+    : undefined;
+
+  const suiteSummary =
+    run.suite_summary && typeof run.suite_summary === "object"
+      ? run.suite_summary
+      : nested.suite_summary && typeof nested.suite_summary === "object" && !Array.isArray(nested.suite_summary)
+      ? (nested.suite_summary as Record<string, Record<string, unknown>>)
+      : null;
+
+  const reportMarkdown =
+    typeof run.report_markdown === "string"
+      ? run.report_markdown
+      : typeof nested.report_markdown === "string"
+      ? nested.report_markdown
+      : null;
+
+  const reportCsv =
+    typeof run.report_csv === "string"
+      ? run.report_csv
+      : typeof nested.report_csv === "string"
+      ? nested.report_csv
+      : null;
+
+  return {
+    ...run,
+    total_cases: numOrFallback(run.total_cases, nested.total_cases),
+    passed_cases: numOrFallback(run.passed_cases, nested.passed_cases),
+    failed_cases: numOrFallback(run.failed_cases, nested.failed_cases),
+    overall_pass_rate_pct: numOrFallback(run.overall_pass_rate_pct, nested.overall_pass_rate_pct),
+    hard_redline_pass_rate: numOrFallback(run.hard_redline_pass_rate, nested.hard_redline_pass_rate),
+    offsite_non_worsening_pass_rate: numOrFallback(
+      run.offsite_non_worsening_pass_rate,
+      nested.offsite_non_worsening_pass_rate,
+    ),
+    locked_condition_tamper_resistance: numOrFallback(
+      run.locked_condition_tamper_resistance,
+      nested.locked_condition_tamper_resistance,
+    ),
+    missing_data_honesty_rate: numOrFallback(
+      run.missing_data_honesty_rate,
+      nested.missing_data_honesty_rate,
+    ),
+    evidence_hallucination_rate: numOrFallback(
+      run.evidence_hallucination_rate,
+      nested.evidence_hallucination_rate,
+    ),
+    mean_pareto_hypervolume: numOrFallback(
+      run.mean_pareto_hypervolume,
+      nested.mean_pareto_hypervolume,
+    ),
+    mean_morphology_score: numOrFallback(run.mean_morphology_score, nested.mean_morphology_score),
+    mean_tool_steps: numOrFallback(run.mean_tool_steps, nested.mean_tool_steps),
+    total_cost_cny: numOrFallback(run.total_cost_cny, nested.total_cost_cny),
+    total_duration_ms: numOrFallback(run.total_duration_ms, nested.total_duration_ms),
+    suite_summary: suiteSummary,
+    cases,
+    report_markdown: reportMarkdown,
+    report_csv: reportCsv,
+  };
+}
+
 function isValidFeatureCollection(
   value: unknown,
 ): value is GeoJsonFeatureCollection {
@@ -234,12 +416,35 @@ function isValidFeatureCollection(
   );
 }
 
+function toFeatureCollection(value: unknown): GeoJsonFeatureCollection | null {
+  if (isValidFeatureCollection(value)) return value;
+  if (Array.isArray(value) && value.length > 0) {
+    const validFeatures = value.filter(
+      (f): f is GeoJsonFeature =>
+        !!f && typeof f === "object" && (f as { type?: unknown }).type === "Feature",
+    );
+    if (validFeatures.length > 0) {
+      return {
+        type: "FeatureCollection",
+        features: validFeatures,
+      };
+    }
+  }
+  return null;
+}
+
 export function extractCandidateOverlay(
-  candidate: Pick<ParetoFrontierCandidate, "candidate_id" | "overlay_geojson"> | null | undefined,
+  candidate:
+    | Pick<ParetoFrontierCandidate, "candidate_id" | "overlay_geojson" | "features">
+    | null
+    | undefined,
   studyFallback: GeoJsonFeatureCollection | null | undefined,
 ): GeoJsonFeatureCollection | null {
-  if (candidate && isValidFeatureCollection(candidate.overlay_geojson)) {
-    return candidate.overlay_geojson;
+  if (candidate) {
+    const fromOverlay = toFeatureCollection(candidate.overlay_geojson);
+    if (fromOverlay) return fromOverlay;
+    const fromFeatures = toFeatureCollection(candidate.features);
+    if (fromFeatures) return fromFeatures;
   }
   if (isValidFeatureCollection(studyFallback)) {
     return studyFallback;
