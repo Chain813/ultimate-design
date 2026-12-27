@@ -94,9 +94,11 @@ export interface ControlUnitSheetResponse {
   mandatory_indicators: ControlUnitIndicator[];
   guidance_indicators: ControlUnitIndicator[];
   locked_conditions_meta?: {
-    locked?: boolean;
-    revision?: number | null;
+    locked_active?: boolean;
+    locked_revision?: number | null;
     clamped_fields?: string[];
+    locked_fields?: string[];
+    locked_condition_enforced?: boolean;
   };
   warnings: string[];
   persisted: boolean;
@@ -221,7 +223,7 @@ export interface StructureDiagramRequest {
 export interface ZeroDriftVerification {
   raw_coords_rejected: boolean;
   all_elements_grounded: boolean;
-  max_anchor_drift_m: number;
+  max_anchor_drift_m: number | null;
   resolved_ref_count: number;
   unresolved_ref_count: number;
 }

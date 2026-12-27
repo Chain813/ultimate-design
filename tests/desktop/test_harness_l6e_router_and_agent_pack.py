@@ -1109,6 +1109,111 @@ def test_harness_cartography_http_routes_downloads_security_and_dossier_sync(tmp
         _close_engine(engine)
 
 
+def test_l6e_review_hardening_unmatched_refs_floor_mapping_and_download_filename(
+    tmp_path: Path, monkeypatch
+):
+    """Regression suite for Task 3 & 4 review findings:
+    - Unmatched explicit parcel_ref raises 422 PARCEL_REF_NOT_FOUND instead of substituting plots[0]
+    - Unmatched explicit road_ref returns insufficient_data ROAD_REF_NOT_FOUND instead of substituting longest road
+    - Invalid design_id on missing road returns 400 upfront
+    - Workspace `buildings.floor` maps to `floors` for streetscape elevation
+    - Tampered DuckDB artifact path pointing to a different filename returns 400 UNSAFE_ARTIFACT_PATH
+    """
+    engine, folder, _ws_path, _ws_sha, _pm_path, _pm_sha = _seed_workspace_project(tmp_path, monkeypatch)
+    # Replace buildings with a single floor-only building (`height_m=NULL`, `floor=5.0`) on north side of road_1
+    db = engine._get_connection(PID)
+    b_floor_poly = _rect_wgs84(CD_LON, CD_LAT, 15.0, 4.0, 45.0, 22.0)
+    db.execute("DELETE FROM buildings")
+    db.execute(
+        """
+        INSERT INTO buildings(bldg_id, floor, height_m, is_historical, hist_name, footprint_m2, geom)
+        VALUES (301, 5.0, NULL, FALSE, '五层商住楼', 540.0, ST_GeomFromGeoJSON(?))
+        """,
+        [json.dumps(b_floor_poly)],
+    )
+    db.execute("CHECKPOINT")
+    try:
+        app = backend_main.create_app()
+        with TestClient(app) as client:
+            headers = {"X-UD-Token": "test-token"}
+
+            # 1. Unmatched explicit parcel_ref -> 422 PARCEL_REF_NOT_FOUND (never borrows plot_101!)
+            r_bad_parcel = client.post(
+                "/api/v1/harness-cartography/control-unit-sheet",
+                headers=headers,
+                json={"project_id": PID, "parcel_ref": "plot_does_not_exist_999"},
+            )
+            assert r_bad_parcel.status_code == 422
+            assert "PARCEL_REF_NOT_FOUND" in str(r_bad_parcel.json())
+
+            # 2. Unmatched explicit road_ref -> 200 insufficient_data ROAD_REF_NOT_FOUND (persisted=False)
+            r_bad_road = client.post(
+                "/api/v1/harness-cartography/streetscape-elevation",
+                headers=headers,
+                json={"project_id": PID, "street_name": "不存在道路", "road_ref": "road_nonexistent_999"},
+            )
+            assert r_bad_road.status_code == 200
+            bad_road_body = r_bad_road.json()
+            assert bad_road_body["status"] == "insufficient_data"
+            assert bad_road_body["reason_code"] == "ROAD_REF_NOT_FOUND"
+            assert bad_road_body["persisted"] is False
+
+            # 3. Invalid design_id on missing road still rejected upfront with 400
+            r_bad_did = client.post(
+                "/api/v1/harness-cartography/streetscape-elevation",
+                headers=headers,
+                json={
+                    "project_id": PID,
+                    "street_name": "非法ID测试",
+                    "road_ref": "road_nonexistent_999",
+                    "design_id": "CON",
+                },
+            )
+            assert r_bad_did.status_code == 400
+
+            # 4. Floor-only workspace building (`floor=5.0`, `height_m=NULL`) maps cleanly to `floors=5`
+            r_floor_elev = client.post(
+                "/api/v1/harness-cartography/streetscape-elevation",
+                headers=headers,
+                json={
+                    "project_id": PID,
+                    "street_name": "人民南主干道",
+                    "road_ref": "road_1",
+                    "side": "north",
+                    "design_id": "elev_floor_01",
+                },
+            )
+            assert r_floor_elev.status_code == 200, r_floor_elev.text
+            floor_body = r_floor_elev.json()
+            assert floor_body["status"] == "ok"
+            assert floor_body["projected_building_count"] == 1
+            assert floor_body["max_facade_height_m"] is not None and floor_body["max_facade_height_m"] > 14.0
+
+            # 5. Tampered DB row redirecting download to another filename in cartography/ -> 400 UNSAFE_ARTIFACT_PATH
+            carto_dir = folder / "harness_exports" / "cartography"
+            decoy_svg = carto_dir / "other_artifact.svg"
+            decoy_svg.write_text("<svg/>", encoding="utf-8")
+            prop_db_path = folder / "harness-proposals.duckdb"
+            with duckdb.connect(str(prop_db_path)) as pdb:
+                pdb.execute(
+                    """
+                    UPDATE street_section_designs
+                    SET artifacts_json = ?
+                    WHERE project_id = ? AND design_id = ?
+                    """,
+                    [json.dumps({"svg": {"path": str(decoy_svg)}}), PID, "elev_floor_01"],
+                )
+            r_tamper = client.get(
+                "/api/v1/harness-cartography/artifacts/elev_floor_01/download",
+                headers=headers,
+                params={"project_id": PID, "fmt": "svg"},
+            )
+            assert r_tamper.status_code == 400
+            assert "UNSAFE_ARTIFACT_PATH" in str(r_tamper.json())
+    finally:
+        _close_engine(engine)
+
+
 # ── 4. Hard Architectural Invariant: 0-Byte Diff on Kernel, Runner & SpatialMap3D ──
 
 

@@ -20,6 +20,7 @@ export const CONTROL_SHEET_SCALE_OPTIONS: Array<{ value: string; label: string }
   { value: "1000", label: "1:1000" },
   { value: "2000", label: "1:2000" },
   { value: "5000", label: "1:5000" },
+  { value: "10000", label: "1:10000" },
 ];
 
 export const STREET_ROAD_CLASS_OPTIONS: Array<{ value: StreetRoadClass; label: string }> = [
@@ -89,8 +90,8 @@ export const DEFAULT_STREET_ZONES: SectionZoneDraft[] = [
 
 export const DEFAULT_DIAGRAM_SPEC_JSON = JSON.stringify(
   {
-    axes: [{ label: "主要活力发展轴", style: "primary", via_refs: [] }],
-    cores: [{ label: "公共核心节点", anchor_id: "" }],
+    axes: [{ label: "主要活力发展轴", style: "primary", road_refs: [] }],
+    cores: [{ label: "公共核心节点", ref: "" }],
     clusters: [],
   },
   null,
@@ -364,7 +365,7 @@ export function computeStreetCanyonEnclosure(
   }
   const provided: number[] = [];
   for (const h of [leftBuildingHM, rightBuildingHM]) {
-    if (typeof h === "number" && Number.isFinite(h) && h > 0) {
+    if (typeof h === "number" && Number.isFinite(h) && h >= 0) {
       provided.push(h);
     }
   }
@@ -703,6 +704,11 @@ export function detectRawCoordsInDiagramSpec(spec: unknown): RawCoordCheckResult
           // ignore non-JSON bracketed text
         }
       }
+      return;
+    }
+
+    if (inRefField) {
+      addOffender(`${path}(non_string_ref)`);
     }
   }
 

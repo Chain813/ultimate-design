@@ -5,6 +5,8 @@ import {
   cartographyStatusMeta,
   classifyStreetCanyonRatio,
   computeStreetCanyonEnclosure,
+  CONTROL_SHEET_SCALE_OPTIONS,
+  DEFAULT_DIAGRAM_SPEC_JSON,
   DEFAULT_STREET_ZONES,
   detectRawCoordsInDiagramSpec,
   formatCartographyMetric,
@@ -228,7 +230,7 @@ test("C2 raw-coordinate client pre-check rejects raw coords/keys/WKT while allow
   // Legitimate semantic spec including OSM unsigned digit-only IDs MUST PASS
   const cleanSpec = {
     axes: [
-      { label: "人民大街活力主轴", style: "primary", via_refs: ["518392014", "518392015", "road_01"] },
+      { label: "人民大街活力主轴", style: "primary", road_refs: ["518392014", "518392015", "road_01"] },
     ],
     cores: [
       { label: "核心枢纽广场", anchor_id: "518392014", parcel_ref: "101" },
@@ -256,8 +258,10 @@ test("C2 raw-coordinate client pre-check rejects raw coords/keys/WKT while allow
     ["geometry key", { axes: [{ label: "主轴", geometry: { type: "LineString" } }] }],
     ["bbox key", { bbox: [125.3, 43.8, 125.4, 43.9] }],
     ["numeric coordinate array", { cores: [{ label: "核心", pos: [125.32, 43.88] }] }],
-    ["raw number array in ref list", { axes: [{ label: "主轴", via_refs: [518392014, 518392015] }] }],
-    ["float string pair in ref list", { axes: [{ label: "主轴", via_refs: ["125.32", "43.88"] }] }],
+    ["raw number array in ref list", { axes: [{ label: "主轴", road_refs: [518392014, 518392015] }] }],
+    ["scalar non-string ref number", { cores: [{ label: "核心", anchor_id: 123 }] }],
+    ["scalar non-string ref bool", { cores: [{ label: "核心", ref: true }] }],
+    ["float string pair in ref list", { axes: [{ label: "主轴", road_refs: ["125.32", "43.88"] }] }],
     ["WKT point string", { cores: [{ label: "POINT(125.32 43.88)", anchor_id: "p1" }] }],
     ["coord pair string", { cores: [{ label: "125.32, 43.88", anchor_id: "p1" }] }],
     ["embedded JSON coords", { cores: [{ note: '{"lon": 125.32, "lat": 43.88}', anchor_id: "p1" }] }],
@@ -391,4 +395,14 @@ test("artifact list summarizer, warning formatter, and DeliverySubTab cartograph
     "人行道净宽不足 2.0m",
   );
   assert.equal(formatCartographyWarning({ code: "PIPE_CONFLICT" }), "PIPE_CONFLICT");
+
+  // Review regression assertions: 1:10000 scale, road_refs default template, null drift honesty, 0m height parity
+  assert.ok(CONTROL_SHEET_SCALE_OPTIONS.some((opt) => opt.value === "10000"));
+  const defaultSpec = JSON.parse(DEFAULT_DIAGRAM_SPEC_JSON);
+  assert.ok(Array.isArray(defaultSpec.axes?.[0]?.road_refs));
+  assert.equal(defaultSpec.axes?.[0]?.via_refs, undefined);
+  assert.equal(formatCartographyMetric(null, " m", 2), MISSING_DATA_LABEL);
+  const zeroH = computeStreetCanyonEnclosure(18, 0, 0);
+  assert.equal(zeroH.ratio, 18);
+  assert.equal(zeroH.label, "开敞疏离");
 });

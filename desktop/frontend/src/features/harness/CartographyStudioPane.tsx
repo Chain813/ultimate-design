@@ -117,7 +117,7 @@ function cloneDefaultZones(): SectionZoneDraft[] {
 }
 
 function pickPreviewFormat(formats: string[] | undefined): "svg" | "png" | null {
-  if (!Array.isArray(formats) || formats.length === 0) return "svg";
+  if (!Array.isArray(formats) || formats.length === 0) return null;
   const lower = formats.map((f) => f.toLowerCase());
   if (lower.includes("svg")) return "svg";
   if (lower.includes("png")) return "png";
@@ -142,10 +142,10 @@ export function CartographyStudioPane({
 
   // Card 1: Control Unit Sheet
   const [sheetParcelRef, setSheetParcelRef] = useState("");
-  const [sheetUnitCode, setSheetUnitCode] = useState("A-01");
+  const [sheetUnitCode, setSheetUnitCode] = useState("");
   const [sheetParcelName, setSheetParcelName] = useState("");
-  const [sheetLandUseCode, setSheetLandUseCode] = useState("0701");
-  const [sheetLandUseName, setSheetLandUseName] = useState("城镇住宅用地");
+  const [sheetLandUseCode, setSheetLandUseCode] = useState("");
+  const [sheetLandUseName, setSheetLandUseName] = useState("");
   const [sheetScaleStr, setSheetScaleStr] = useState("");
   const [sheetConditionsJson, setSheetConditionsJson] = useState("");
   const [sheetGeometryJson, setSheetGeometryJson] = useState("");
@@ -707,6 +707,7 @@ export function CartographyStudioPane({
           f === "svg" || f === "png" || f === "dxf",
         )
       : [];
+    if (cleanFormats.length === 0) return null;
     const pvFmt = pickPreviewFormat(cleanFormats);
     return (
       <div className={row}>
@@ -994,7 +995,7 @@ export function CartographyStudioPane({
               aria-label="控规条件 JSON"
               className={input + " font-mono text-[10.5px]"}
               rows={2}
-              placeholder='规划条件 JSON（如 {"far_max": 2.2, "max_height_m": 54}；已被人工锁定的字段由台账强制优先）'
+              placeholder='规划条件 JSON（如 {"max_far": 2.2, "max_height_m": 54}；已被人工锁定的字段由台账强制优先）'
               value={sheetConditionsJson}
               onChange={(e) => setSheetConditionsJson(e.currentTarget.value)}
             />
@@ -1034,12 +1035,12 @@ export function CartographyStudioPane({
               <span className="font-semibold text-[var(--label-primary,#1d1d1f)]">
                 {sheetResult.unit_code || sheetResult.parcel_ref} · 1:{sheetResult.scale_denominator} · {sheetResult.analysis_crs}
               </span>
-              {sheetResult.locked_conditions_meta?.locked && (
+              {sheetResult.locked_conditions_meta?.locked_active && (
                 <span className="inline-flex items-center gap-1 rounded-full bg-[var(--status-ok-tint,rgba(36,138,61,0.10))] px-2 py-0.5 text-[10px] font-semibold text-[var(--status-ok,#248a3d)]">
                   <ShieldCheck size={11} aria-hidden="true" />
                   已绑定锁定规划条件
-                  {sheetResult.locked_conditions_meta.revision != null
-                    ? ` (Rev.${sheetResult.locked_conditions_meta.revision})`
+                  {sheetResult.locked_conditions_meta.locked_revision != null
+                    ? ` (Rev.${sheetResult.locked_conditions_meta.locked_revision})`
                     : ""}
                 </span>
               )}
@@ -1751,8 +1752,12 @@ export function CartographyStudioPane({
                   }`}
                 >
                   <ShieldCheck size={11} aria-hidden="true" />
-                  零漂移校验 · 漂移 {diagramResult.zero_drift_verification.max_anchor_drift_m.toFixed(2)} m · 已锚定{" "}
-                  {diagramResult.zero_drift_verification.resolved_ref_count} 项
+                  零漂移校验 · 漂移{" "}
+                  {typeof diagramResult.zero_drift_verification.max_anchor_drift_m === "number" &&
+                  Number.isFinite(diagramResult.zero_drift_verification.max_anchor_drift_m)
+                    ? `${diagramResult.zero_drift_verification.max_anchor_drift_m.toFixed(2)} m`
+                    : MISSING_DATA_LABEL}{" "}
+                  · 已锚定 {diagramResult.zero_drift_verification.resolved_ref_count} 项
                 </span>
               )}
             </div>

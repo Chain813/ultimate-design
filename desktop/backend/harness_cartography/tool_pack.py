@@ -432,6 +432,8 @@ def read_workspace_cartography_layers_ro(
                 val = _opt_float(p.get(num_col))
                 if val is not None:
                     item[num_col] = val
+            if "floors" not in item and "floor" in item:
+                item["floors"] = item["floor"]
             for str_col in ("role", "roof_type"):
                 if isinstance(p.get(str_col), str) and p[str_col].strip():
                     item[str_col] = p[str_col].strip()
@@ -512,9 +514,11 @@ def resolve_control_unit_inputs_ro(
         layers = _ws()
         plots = layers["plots"]
         matched = _match_feature_by_ref(plots, resolved_ref, prefix="plot")
-        if matched is None and resolved_ref is not None and plots:
-            matched = plots[0]
-        if matched is None and layers["boundary"]:
+        if resolved_ref is not None and matched is None:
+            raise ValueError(
+                f"PARCEL_REF_NOT_FOUND: 未在项目空间底库找到地块引用 '{resolved_ref}'。"
+            )
+        if matched is None and resolved_ref is None and layers["boundary"]:
             matched = layers["boundary"][0]
         if matched is None:
             raise ValueError("MISSING_PARCEL_GEOMETRY: 未提供 parcel_geometry 且项目空间底库无可用 plots 或 boundary。")
@@ -564,11 +568,13 @@ def resolve_streetscape_inputs_ro(
         return ws
 
     resolved_road = road_geometry
+    clean_road_ref = str(road_ref).strip() if isinstance(road_ref, str) and road_ref.strip() else None
     if resolved_road is None:
         roads = _ws()["roads"]
-        matched = _match_feature_by_ref(roads, road_ref, prefix="road") if road_ref else None
-        if matched is None and roads:
-            # Pick longest road polyline deterministically
+        if clean_road_ref is not None:
+            matched = _match_feature_by_ref(roads, clean_road_ref, prefix="road")
+        elif roads:
+            # Pick longest road polyline deterministically only when caller omitted road_ref
             def _road_len(item: dict[str, Any]) -> float:
                 try:
                     return float(shape(item["geometry"]).length)
@@ -576,6 +582,8 @@ def resolve_streetscape_inputs_ro(
                     return 0.0
 
             matched = max(roads, key=_road_len)
+        else:
+            matched = None
         if matched is not None:
             resolved_road = matched["geometry"]
 
@@ -1057,7 +1065,7 @@ def resolve_cartography_artifact_download_ro(
         raise StoreError("UNSAFE_ARTIFACT_PATH", status_code=400) from exc
 
     resolved_target = checked.resolve()
-    if resolved_target.parent != carto_dir.resolve():
+    if resolved_target.parent != carto_dir.resolve() or resolved_target.name != f"{clean_aid}.{fmt_clean}":
         raise StoreError("UNSAFE_ARTIFACT_PATH", status_code=400)
     if not resolved_target.is_file():
         raise StoreError("ARTIFACT_FILE_MISSING", status_code=404)
@@ -1458,19 +1466,23 @@ def execute_compile_streetscape_elevation(
     persist: bool = True,
 ) -> dict[str, Any]:
     folder = Path(project_dir)
+    if design_id is not None:
+        _validate_artifact_id(design_id)
+    clean_road_ref = str(road_ref).strip() if isinstance(road_ref, str) and road_ref.strip() else None
     resolved_road, resolved_bldgs = resolve_streetscape_inputs_ro(
         folder,
         project_id,
         engine=engine,
-        road_ref=road_ref,
+        road_ref=clean_road_ref,
         road_geometry=road_geometry,
         buildings=buildings,
     )
     if resolved_road is None:
         fallback_id = design_id or make_receipt_id("elev")
+        reason = "ROAD_REF_NOT_FOUND" if clean_road_ref is not None else "MISSING_ROAD_GEOMETRY"
         return {
             "status": "insufficient_data",
-            "reason_code": "MISSING_ROAD_GEOMETRY",
+            "reason_code": reason,
             "design_id": fallback_id,
             "design_kind": "streetscape_elevation",
             "street_name": street_name,

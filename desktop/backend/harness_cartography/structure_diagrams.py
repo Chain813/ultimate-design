@@ -2084,7 +2084,9 @@ def compile_spatial_structure_diagram(
         color = _clean_hex_color(item.get("color"), st["color"])
 
         road_refs = _extract_ref_list(item, "road_refs", "road_ref")
-        other_refs = _extract_ref_list(item, "refs", "parcel_refs", "anchor_ids", "building_ids", "from_ref", "to_ref")
+        other_refs = _extract_ref_list(
+            item, "via_refs", "refs", "parcel_refs", "anchor_ids", "building_ids", "from_ref", "to_ref"
+        )
         ordered_refs = road_refs + [r for r in other_refs if r not in road_refs]
         if not ordered_refs:
             unresolved_refs.append(f"{ax_id}:<missing_ref>")
