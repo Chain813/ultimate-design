@@ -19,6 +19,12 @@ const DEFAULT_DOWNLOAD_TIMEOUT_MS = 20000;
 const DEFAULT_CHUNK_TIMEOUT_MS = 30000;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
 
+function createAbortError(message = "下载已取消") {
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
+
 function normalizeSha256Hex(raw) {
   const cleaned = String(raw || "").trim().toLowerCase();
   return SHA256_HEX_RE.test(cleaned) ? cleaned : "";
@@ -29,10 +35,90 @@ function normalizePositiveBytes(raw) {
   return Number.isSafeInteger(num) && num > 0 ? num : 0;
 }
 
-function createAbortError(message = "下载已取消") {
-  const err = new Error(message);
-  err.name = "AbortError";
-  return err;
+function stripHotSuffix(raw) {
+  const cleaned = String(raw || "").trim().replace(/^v/i, "");
+  const core = cleaned.split(/[+-]/)[0] || "";
+  return /^\d+\.\d+\.\d+$/.test(core) ? core : "";
+}
+
+function waitForWriteStreamDrain(ws, getError) {
+  return new Promise((resolve, reject) => {
+    const existing = getError();
+    if (existing) {
+      reject(existing);
+      return;
+    }
+    if (ws.destroyed) {
+      reject(new Error("写入流已意外关闭"));
+      return;
+    }
+    const onDrain = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = (err) => {
+      cleanup();
+      reject(err);
+    };
+    const onClose = () => {
+      cleanup();
+      const err = getError();
+      if (err) reject(err);
+      else resolve();
+    };
+    const cleanup = () => {
+      ws.off("drain", onDrain);
+      ws.off("error", onError);
+      ws.off("close", onClose);
+    };
+    ws.once("drain", onDrain);
+    ws.once("error", onError);
+    ws.once("close", onClose);
+  });
+}
+
+function closeWriteStream(ws, getError) {
+  return new Promise((resolve, reject) => {
+    const existing = getError();
+    if (existing) {
+      try {
+        ws.destroy();
+      } catch (_err) {
+        // ignore
+      }
+      reject(existing);
+      return;
+    }
+    if (ws.destroyed || ws.writableEnded) {
+      resolve();
+      return;
+    }
+    const onFinish = () => {
+      cleanup();
+      const err = getError();
+      if (err) reject(err);
+      else resolve();
+    };
+    const onError = (err) => {
+      cleanup();
+      reject(err);
+    };
+    const onClose = () => {
+      cleanup();
+      const err = getError();
+      if (err) reject(err);
+      else resolve();
+    };
+    const cleanup = () => {
+      ws.off("finish", onFinish);
+      ws.off("error", onError);
+      ws.off("close", onClose);
+    };
+    ws.once("finish", onFinish);
+    ws.once("error", onError);
+    ws.once("close", onClose);
+    ws.end();
+  });
 }
 
 function normalizeHotUpdateFeedUrl(rawUrl) {
@@ -762,6 +848,7 @@ async function checkForHotUpdate({
   }
 
   const latestVersion = String(manifest.bundleVersion || manifest.version || "").trim();
+  const installerVersion = stripHotSuffix(manifest.version || latestVersion) || latestVersion;
   const snapshot = getHotUpdateStatusSnapshot(userDataDir, bundledShellVersion, targetUrl);
   const currentVersion = snapshot.effectiveVersion;
 
@@ -780,6 +867,7 @@ async function checkForHotUpdate({
       currentVersion,
       shellVersion: bundledShellVersion,
       latestVersion,
+      installerVersion,
       notes: String(manifest.notes || ""),
       publishedAt: String(manifest.publishedAt || ""),
       installerUrl,
@@ -798,6 +886,7 @@ async function checkForHotUpdate({
       currentVersion,
       shellVersion: bundledShellVersion,
       latestVersion,
+      installerVersion,
       minShellVersion,
       notes: String(manifest.notes || ""),
       publishedAt: String(manifest.publishedAt || ""),
@@ -817,6 +906,7 @@ async function checkForHotUpdate({
       currentVersion,
       shellVersion: bundledShellVersion,
       latestVersion,
+      installerVersion,
       minShellVersion,
       notes: String(manifest.notes || ""),
       publishedAt: String(manifest.publishedAt || ""),
@@ -835,6 +925,7 @@ async function checkForHotUpdate({
     currentVersion,
     shellVersion: bundledShellVersion,
     latestVersion,
+    installerVersion,
     minShellVersion,
     hotBundleUrl,
     hotBundleMirrors,
@@ -992,6 +1083,10 @@ async function downloadAndInstallHotBundle({
 
       const totalBytes = Number(res.headers?.get?.("content-length") || 0);
       const ws = fs.createWriteStream(zipPath);
+      let wsError = null;
+      ws.on("error", (err) => {
+        wsError = err;
+      });
       let receivedBytes = 0;
 
       try {
@@ -1000,9 +1095,12 @@ async function downloadAndInstallHotBundle({
           while (true) {
             const { done, value } = await reader.read();
             if (done) break;
+            if (wsError) throw wsError;
             const chunk = Buffer.from(value);
             receivedBytes += chunk.length;
-            ws.write(chunk);
+            if (!ws.write(chunk)) {
+              await waitForWriteStreamDrain(ws, () => wsError);
+            }
             if (typeof onProgress === "function") {
               onProgress({
                 receivedBytes,
@@ -1014,14 +1112,17 @@ async function downloadAndInstallHotBundle({
         } else {
           const arr = Buffer.from(await res.arrayBuffer());
           receivedBytes = arr.length;
-          ws.write(arr);
+          if (!ws.write(arr)) {
+            await waitForWriteStreamDrain(ws, () => wsError);
+          }
           if (typeof onProgress === "function") {
             onProgress({ receivedBytes, totalBytes: arr.length, percent: 100 });
           }
         }
       } finally {
-        await new Promise((resolve) => ws.end(resolve));
+        await closeWriteStream(ws, () => wsError).catch(() => {});
       }
+      if (wsError) throw wsError;
 
       const record = stageExtractedHotBundle({
         zipPath,
@@ -1077,6 +1178,7 @@ async function downloadAndStageFullInstaller({
   installerMirrors = [],
   expectedSha256 = "",
   expectedBytes = 0,
+  installerVersion = "",
   latestVersion = "",
   notes = "",
   userDataDir,
@@ -1098,7 +1200,9 @@ async function downloadAndStageFullInstaller({
   if (!normSha) {
     throw new Error("更新清单缺少有效的 installerSha256 校验值，已拒绝客户端内自动执行");
   }
-  const targetVersion = String(latestVersion || "").trim();
+  // NSIS installer always installs the base shell semver (e.g. 7.5.0), never a +hot/-hot suffix.
+  const targetVersion =
+    stripHotSuffix(installerVersion || latestVersion) || String(installerVersion || latestVersion || "").trim();
   if (!targetVersion || compareVersions(targetVersion, bundledShellVersion) <= 0) {
     throw new Error(
       `完整安装包版本 (${targetVersion || "未知"}) 不高于当前内置壳版本 (${bundledShellVersion})`
@@ -1171,29 +1275,31 @@ async function downloadAndStageFullInstaller({
         }
       }
 
-      // If `.part` already holds the complete verified installer, skip network entirely
-      if (
-        existingBytes > 0 &&
-        normExpectedBytes > 0 &&
-        existingBytes === normExpectedBytes &&
-        hasValidPeHeader(partPath) &&
-        computeFileSha256(partPath) === normSha
-      ) {
-        fs.renameSync(partPath, finalExePath);
-        const record = {
-          version: targetVersion,
-          installerPath: finalExePath,
-          sha256: normSha,
-          bytes: existingBytes,
-          notes: String(notes || "").trim(),
-          stagedAt: new Date().toISOString(),
-        };
-        writeStagedInstallerRecord(userDataDir, record);
-        pruneInstallerFiles(userDataDir, [finalExePath]);
-        if (typeof onProgress === "function") {
-          onProgress({ receivedBytes: existingBytes, totalBytes: existingBytes, percent: 100 });
+      // If `.part` already equals expectedBytes, either promote if valid or discard immediately
+      if (existingBytes > 0 && normExpectedBytes > 0 && existingBytes === normExpectedBytes) {
+        if (hasValidPeHeader(partPath) && computeFileSha256(partPath) === normSha) {
+          fs.renameSync(partPath, finalExePath);
+          const record = {
+            version: targetVersion,
+            installerPath: finalExePath,
+            sha256: normSha,
+            bytes: existingBytes,
+            notes: String(notes || "").trim(),
+            stagedAt: new Date().toISOString(),
+          };
+          writeStagedInstallerRecord(userDataDir, record);
+          pruneInstallerFiles(userDataDir, [finalExePath]);
+          if (typeof onProgress === "function") {
+            onProgress({ receivedBytes: existingBytes, totalBytes: existingBytes, percent: 100 });
+          }
+          return record;
         }
-        return record;
+        try {
+          fs.rmSync(partPath, { force: true });
+        } catch (_rmErr) {
+          // ignore
+        }
+        existingBytes = 0;
       }
 
       try {
@@ -1265,6 +1371,10 @@ async function downloadAndStageFullInstaller({
         }
 
         const ws = fs.createWriteStream(partPath, { flags: appendMode ? "a" : "w" });
+        let wsError = null;
+        ws.on("error", (err) => {
+          wsError = err;
+        });
         let lastProgressEmit = 0;
         const emitProgress = (force = false) => {
           if (typeof onProgress !== "function") return;
@@ -1285,22 +1395,29 @@ async function downloadAndStageFullInstaller({
             while (true) {
               const { done, value } = await readChunkWithTimeout(reader, chunkTimeoutMs, signal);
               if (done) break;
+              if (wsError) throw wsError;
               const chunk = Buffer.from(value);
               receivedBytes += chunk.length;
               if (!ws.write(chunk)) {
-                await new Promise((resolve) => ws.once("drain", resolve));
+                await waitForWriteStreamDrain(ws, () => wsError);
               }
               emitProgress(false);
             }
           } else {
             if (signal?.aborted) throw createAbortError();
+            if (wsError) throw wsError;
             const arr = Buffer.from(await res.arrayBuffer());
             receivedBytes += arr.length;
-            ws.write(arr);
+            if (!ws.write(arr)) {
+              await waitForWriteStreamDrain(ws, () => wsError);
+            }
             emitProgress(true);
           }
         } finally {
-          await new Promise((resolve) => ws.end(resolve));
+          await closeWriteStream(ws, () => wsError).catch(() => {});
+        }
+        if (wsError) {
+          throw wsError;
         }
 
         if (signal?.aborted) {
@@ -1314,7 +1431,13 @@ async function downloadAndStageFullInstaller({
           } catch (_err) {
             // ignore
           }
-          throw new Error(`安装包字节长度不匹配 (期望 ${normExpectedBytes}，实际 ${finalSize})`);
+          const sizeErr = new Error(`安装包字节长度不匹配 (期望 ${normExpectedBytes}，实际 ${finalSize})`);
+          if (pass === 0 && existingBytes > 0) {
+            lastErr = sizeErr;
+            attemptFreshRetry = true;
+            continue;
+          }
+          throw sizeErr;
         }
         if (!hasValidPeHeader(partPath)) {
           try {
@@ -1322,7 +1445,13 @@ async function downloadAndStageFullInstaller({
           } catch (_err) {
             // ignore
           }
-          throw new Error("下载的文件不是有效的 Windows 安装程序 (缺少 MZ 文件头)");
+          const peErr = new Error("下载的文件不是有效的 Windows 安装程序 (缺少 MZ 文件头)");
+          if (pass === 0 && existingBytes > 0) {
+            lastErr = peErr;
+            attemptFreshRetry = true;
+            continue;
+          }
+          throw peErr;
         }
         const actualSha = computeFileSha256(partPath);
         if (actualSha !== normSha) {
@@ -1331,9 +1460,15 @@ async function downloadAndStageFullInstaller({
           } catch (_err) {
             // ignore
           }
-          throw new Error(
+          const shaErr = new Error(
             `安装包 SHA-256 校验失败 (期望 ${normSha.slice(0, 12)}，实际 ${actualSha.slice(0, 12)})`
           );
+          if (pass === 0 && existingBytes > 0) {
+            lastErr = shaErr;
+            attemptFreshRetry = true;
+            continue;
+          }
+          throw shaErr;
         }
 
         if (fs.existsSync(finalExePath)) {
@@ -1459,9 +1594,10 @@ async function autoCheckAndDownloadHotUpdate({
   }
 
   if (checkRes.status === "installer-required") {
+    const targetInstVer = checkRes.installerVersion || checkRes.latestVersion;
     const alreadyStaged =
       snapshot.stagedInstaller &&
-      compareVersions(snapshot.stagedInstaller.version, checkRes.latestVersion) >= 0 &&
+      compareVersions(snapshot.stagedInstaller.version, targetInstVer) >= 0 &&
       (!checkRes.installerSha256 || snapshot.stagedInstaller.sha256 === checkRes.installerSha256);
     if (alreadyStaged) {
       return emit({
@@ -1479,7 +1615,7 @@ async function autoCheckAndDownloadHotUpdate({
     }
     return emit({
       phase: "installer-required",
-      latestVersion: checkRes.latestVersion,
+      latestVersion: targetInstVer,
       notes: checkRes.notes || "",
       installerUrl: checkRes.installerUrl || "",
       installerMirrors: checkRes.installerMirrors || [],

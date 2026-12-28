@@ -1007,6 +1007,9 @@ async function runBackgroundAutoUpdate(force = false) {
   if (!force && !app.isPackaged && desktopPrefs.hotUpdateFeedUrl === hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL) {
     return autoUpdateState;
   }
+  if (installerDownloadPromise) {
+    return autoUpdateState;
+  }
   if (autoUpdatePromise) {
     return autoUpdatePromise;
   }
@@ -1271,7 +1274,10 @@ function registerIpcHandlers() {
     const expectedBytes = Number(
       payload.expectedBytes || payload.installerBytes || autoUpdateState.installerBytes || 0
     );
-    const latestVersion = String(payload.latestVersion || autoUpdateState.latestVersion || "").trim();
+    const installerVersion = String(
+      payload.installerVersion || payload.latestVersion || autoUpdateState.latestVersion || ""
+    ).trim();
+    const latestVersion = installerVersion;
     const notes = String(payload.notes || autoUpdateState.notes || "");
 
     const ctrl = new AbortController();
@@ -1297,6 +1303,7 @@ function registerIpcHandlers() {
         installerMirrors,
         expectedSha256,
         expectedBytes,
+        installerVersion,
         latestVersion,
         notes,
         userDataDir: app.getPath("userData"),

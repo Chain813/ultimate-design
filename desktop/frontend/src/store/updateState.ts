@@ -90,7 +90,14 @@ export function resolveUpdate(runtime?: Runtime, disk?: UdHotUpdateStatus, auto?
   if (!running || !shell || !next || !disk || version(disk.shellVersion) !== shell
     || newer(shell, running) || typeof disk.verified !== "boolean") return unknown();
 
-  if (stagedInst && newer(stagedInst, running) && newer(stagedInst, shell) && disk.stagedInstaller?.sha256) {
+  if (
+    stagedInst &&
+    newer(stagedInst, running) &&
+    newer(stagedInst, shell) &&
+    typeof disk.stagedInstaller?.sha256 === "string" &&
+    /^[a-f0-9]{64}$/i.test(disk.stagedInstaller.sha256) &&
+    Number(disk.stagedInstaller.bytes) > 0
+  ) {
     return view(
       "installer-staged",
       "完整更新已就绪 · 待重启",

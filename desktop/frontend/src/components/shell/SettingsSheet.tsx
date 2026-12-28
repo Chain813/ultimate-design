@@ -366,7 +366,7 @@ export function SettingsSheet() {
         installerMirrors: hotCheckResult.installerMirrors,
         installerSha256: hotCheckResult.installerSha256,
         installerBytes: hotCheckResult.installerBytes,
-        latestVersion: hotCheckResult.latestVersion,
+        latestVersion: hotCheckResult.installerVersion || hotCheckResult.latestVersion,
         notes: hotCheckResult.notes,
       });
       if (res?.canceled) {

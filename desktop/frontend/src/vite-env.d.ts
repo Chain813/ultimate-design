@@ -25,6 +25,7 @@ export interface UdHotUpdateCheckResult {
   currentVersion: string;
   shellVersion: string;
   latestVersion: string;
+  installerVersion?: string;
   minShellVersion?: string;
   hotBundleUrl?: string;
   hotBundleMirrors?: string[];
@@ -171,6 +172,7 @@ export interface UdDesktopBridge {
     installerSha256?: string;
     expectedBytes?: number;
     installerBytes?: number;
+    installerVersion?: string;
     latestVersion?: string;
     notes?: string;
   }) => Promise<{ ok: boolean; canceled?: boolean; error?: string; record?: UdStagedInstallerRecord }>;

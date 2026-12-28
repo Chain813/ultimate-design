@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Download, RefreshCw, Sparkles, X } from "lucide-react";
 import {
   cancelInAppInstallerDownload,
@@ -18,9 +18,13 @@ export function AutoUpdateBanner() {
   const [dismissedKey, setDismissedKey] = useState<string>("");
   const [bannerError, setBannerError] = useState<string>("");
 
+  const key = state ? `${state.phase}:${state.latestVersion}` : "";
+  useEffect(() => {
+    setBannerError("");
+  }, [key]);
+
   if (!state) return null;
 
-  const key = `${state.phase}:${state.latestVersion}`;
   if (dismissedKey === key) return null;
 
   const versionLabel = state.latestVersion
@@ -90,7 +94,10 @@ export function AutoUpdateBanner() {
               {state.phase === "installer-downloading" && `正在客户端内下载 ${versionLabel}`}
               {state.phase === "ready" && `${versionLabel} 已暂存，待下次启动验证`}
               {state.phase === "installer-ready" && `${versionLabel} 已就绪，重启即可自动更新`}
-              {state.phase === "installer-required" && `发现大版本 ${versionLabel}（支持内建一键更新）`}
+              {state.phase === "installer-required" &&
+                (canInAppInstaller
+                  ? `发现大版本 ${versionLabel}（支持客户端内一键更新）`
+                  : `发现新版本 ${versionLabel}（需完整安装包）`)}
             </div>
             <button
               type="button"

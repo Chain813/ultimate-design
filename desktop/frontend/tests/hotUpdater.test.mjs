@@ -533,6 +533,50 @@ test("downloadAndStageFullInstaller enforces SHA-256 + MZ header, resumes via HT
     assert.equal(hotUpdater.cleanupSupersededStagedInstaller(userData, "7.5.0"), true);
     assert.equal(hotUpdater.resolveStagedInstaller(userData, "7.5.0"), null);
     assert.equal(fs.existsSync(staged.installerPath), false);
+
+    // 6. Manifest with bundleVersion="7.5.0-hot.1" must stage base shell "7.5.0" (prevents post-upgrade infinite loop)
+    //    AND corrupt partial resume on mirror 1 retries cleanly from byte 0 on mirror 1 before falling back
+    const stalePart = path.join(partDir, "UltimateDESIGN-Setup-7.5.0-x64.exe.part");
+    fs.writeFileSync(stalePart, Buffer.concat([Buffer.from("MZ"), Buffer.alloc(510, 0x99)]));
+    const mirror1Calls = [];
+    const stagedNormalized = await hotUpdater.downloadAndStageFullInstaller({
+      installerUrl: "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.5.0/setup.exe",
+      installerMirrors: ["https://github.com/Chain813/ultimate-design/releases/download/v7.5.0/setup.exe"],
+      expectedSha256: goodSha,
+      expectedBytes: fakeExe.length,
+      latestVersion: "7.5.0-hot.1",
+      userDataDir: userData,
+      bundledShellVersion: "7.4.0",
+      fetchImpl: async (url, init) => {
+        mirror1Calls.push({ url, range: init?.headers?.Range || "" });
+        if (init?.headers?.Range) {
+          const tail = fakeExe.subarray(512);
+          return {
+            ok: true,
+            status: 206,
+            headers: new Map([
+              ["content-length", String(tail.length)],
+              ["content-range", `bytes 512-${fakeExe.length - 1}/${fakeExe.length}`],
+            ]),
+            arrayBuffer: async () => tail.buffer.slice(tail.byteOffset, tail.byteOffset + tail.byteLength),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([["content-length", String(fakeExe.length)]]),
+          arrayBuffer: async () => fakeExe.buffer.slice(fakeExe.byteOffset, fakeExe.byteOffset + fakeExe.byteLength),
+        };
+      },
+    });
+    assert.equal(stagedNormalized.version, "7.5.0");
+    assert.equal(mirror1Calls.length, 2);
+    assert.equal(mirror1Calls[0].url, "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.5.0/setup.exe");
+    assert.equal(mirror1Calls[0].range, "bytes=512-");
+    assert.equal(mirror1Calls[1].url, "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.5.0/setup.exe");
+    assert.equal(mirror1Calls[1].range, "");
+    assert.equal(hotUpdater.cleanupSupersededStagedInstaller(userData, "7.5.0"), true);
+    assert.equal(hotUpdater.resolveStagedInstaller(userData, "7.5.0"), null);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
