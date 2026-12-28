@@ -327,6 +327,7 @@ export function SettingsSheet() {
     try {
       await window.udDesktop.installHotUpdate({
         hotBundleUrl: hotCheckResult.hotBundleUrl,
+        hotBundleMirrors: hotCheckResult.hotBundleMirrors,
         expectedSha256: hotCheckResult.hotBundleSha256,
         latestVersion: hotCheckResult.latestVersion,
         notes: hotCheckResult.notes,
@@ -976,14 +977,26 @@ export function SettingsSheet() {
                     )}
 
                     {hotCheckResult?.status === "installer-required" && hotCheckResult.installerUrl && (
-                      <AppleButton
-                        variant="bordered"
-                        size="sm"
-                        onClick={() => void window.udDesktop?.openExternalUrl?.(hotCheckResult.installerUrl!)}
-                      >
-                        <ExternalLink className="h-3.5 w-3.5" />
-                        <span>下载完整安装包</span>
-                      </AppleButton>
+                      <>
+                        <AppleButton
+                          variant="prominent"
+                          size="sm"
+                          onClick={() => void window.udDesktop?.openExternalUrl?.(hotCheckResult.installerUrl!)}
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          <span>下载完整安装包（国内直连）</span>
+                        </AppleButton>
+                        {hotCheckResult.installerMirrors?.[0] && (
+                          <AppleButton
+                            variant="bordered"
+                            size="sm"
+                            onClick={() => void window.udDesktop?.openExternalUrl?.(hotCheckResult.installerMirrors![0])}
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" />
+                            <span>备用源</span>
+                          </AppleButton>
+                        )}
+                      </>
                     )}
 
                     {update.canDisable && window.udDesktop.rollbackHotBundle && (
@@ -1031,13 +1044,13 @@ export function SettingsSheet() {
 
                   <details className="text-[11px] text-[var(--label-secondary)]">
                     <summary className="cursor-pointer select-none hover:text-[var(--label-primary)]">
-                      更新源地址（仅用于检查更新，不随模型配置保存）
+                      更新源地址（默认国内高速源优先，GitHub 自动兜底；不随模型配置保存）
                     </summary>
                     <input
                       type="url"
                       value={hotFeedUrl}
                       onChange={(e) => setHotFeedUrl(e.target.value)}
-                      placeholder="https://github.com/Chain813/ultimate-design/releases/latest/download/hot-update-manifest.json"
+                      placeholder="https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/hot-update-manifest.json"
                       className="apple-field mt-1.5 w-full font-mono text-[11px]"
                     />
                   </details>

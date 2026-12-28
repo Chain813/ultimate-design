@@ -5,12 +5,17 @@ const fs = require("fs");
 const path = require("path");
 const zlib = require("zlib");
 
+const DEFAULT_HOT_UPDATE_FEED_URL =
+  "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/hot-update-manifest.json";
+const FALLBACK_HOT_UPDATE_FEED_URL =
+  "https://github.com/Chain813/ultimate-design/releases/latest/download/hot-update-manifest.json";
 const LEGACY_HOT_UPDATE_FEED_URLS = new Set([
   "https://github.com/Chain813/urban-planning-system/releases/latest/download/hot-update-manifest.json",
+  FALLBACK_HOT_UPDATE_FEED_URL,
 ]);
-const DEFAULT_HOT_UPDATE_FEED_URL =
-  "https://github.com/Chain813/ultimate-design/releases/latest/download/hot-update-manifest.json";
 const MAX_BOOT_FAILURES_BEFORE_ROLLBACK = 2;
+const DEFAULT_MANIFEST_TIMEOUT_MS = 8000;
+const DEFAULT_DOWNLOAD_TIMEOUT_MS = 20000;
 
 function normalizeHotUpdateFeedUrl(rawUrl) {
   const cleaned = String(rawUrl || "").trim();
@@ -18,6 +23,48 @@ function normalizeHotUpdateFeedUrl(rawUrl) {
     return DEFAULT_HOT_UPDATE_FEED_URL;
   }
   return cleaned;
+}
+
+function resolveHotUpdateFeedCandidates(rawUrl) {
+  const primary = normalizeHotUpdateFeedUrl(rawUrl);
+  if (primary === DEFAULT_HOT_UPDATE_FEED_URL) {
+    return [DEFAULT_HOT_UPDATE_FEED_URL, FALLBACK_HOT_UPDATE_FEED_URL];
+  }
+  return [primary];
+}
+
+function normalizeHttpUrlList(primaryUrl, extraUrls) {
+  const out = [];
+  const seen = new Set();
+  const push = (val) => {
+    const s = String(val || "").trim();
+    if (!s || !/^https?:\/\//i.test(s) || seen.has(s)) return;
+    seen.add(s);
+    out.push(s);
+  };
+  push(primaryUrl);
+  if (Array.isArray(extraUrls)) {
+    for (const item of extraUrls) push(item);
+  }
+  return out;
+}
+
+async function fetchWithTimeout(fetchImpl, url, init = {}, timeoutMs = DEFAULT_MANIFEST_TIMEOUT_MS) {
+  if (!(timeoutMs > 0) || typeof AbortController !== "function") {
+    return fetchImpl(url, init);
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => {
+    ctrl.abort(new Error(`请求超时 (${timeoutMs}ms)`));
+  }, timeoutMs);
+  if (typeof timer.unref === "function") {
+    timer.unref();
+  }
+  try {
+    return await fetchImpl(url, { ...init, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const CRC32_TABLE = (() => {
@@ -415,29 +462,57 @@ async function checkForHotUpdate({
   bundledShellVersion,
   userDataDir,
   fetchImpl = globalThis.fetch,
+  timeoutMs = DEFAULT_MANIFEST_TIMEOUT_MS,
 }) {
   if (typeof fetchImpl !== "function") {
     throw new Error("当前运行时缺少 HTTP fetch 能力");
   }
   const targetUrl = normalizeHotUpdateFeedUrl(feedUrl);
-  const res = await fetchImpl(targetUrl, {
-    headers: { Accept: "application/json", "Cache-Control": "no-cache" },
-  });
-  if (!res.ok) {
-    throw new Error(`检查更新失败 (HTTP ${res.status})`);
+  const feedCandidates = resolveHotUpdateFeedCandidates(targetUrl);
+
+  let manifest = null;
+  let resolvedFeedUrl = "";
+  let lastErr = null;
+  for (const candidateUrl of feedCandidates) {
+    try {
+      const res = await fetchWithTimeout(
+        fetchImpl,
+        candidateUrl,
+        { headers: { Accept: "application/json", "Cache-Control": "no-cache" } },
+        timeoutMs
+      );
+      if (!res || !res.ok) {
+        throw new Error(`检查更新失败 (HTTP ${res ? res.status : "unknown"})`);
+      }
+      const parsed = await res.json();
+      if (!parsed || typeof parsed !== "object") {
+        throw new Error("热更新清单格式无效");
+      }
+      const ver = String(parsed.bundleVersion || parsed.version || "").trim();
+      if (!ver) {
+        throw new Error("热更新清单缺少版本号");
+      }
+      manifest = parsed;
+      resolvedFeedUrl = candidateUrl;
+      break;
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+    }
   }
-  const manifest = await res.json();
-  if (!manifest || typeof manifest !== "object") {
-    throw new Error("热更新清单格式无效");
+  if (!manifest) {
+    throw lastErr || new Error("检查更新失败：所有更新源均不可达");
   }
 
   const latestVersion = String(manifest.bundleVersion || manifest.version || "").trim();
-  if (!latestVersion) {
-    throw new Error("热更新清单缺少版本号");
-  }
-
   const snapshot = getHotUpdateStatusSnapshot(userDataDir, bundledShellVersion, targetUrl);
   const currentVersion = snapshot.effectiveVersion;
+
+  const installerCandidates = normalizeHttpUrlList(manifest.installerUrl, manifest.installerMirrors);
+  const installerUrl = installerCandidates[0] || "";
+  const installerMirrors = installerCandidates.slice(1);
+  const hotBundleCandidates = normalizeHttpUrlList(manifest.hotBundleUrl, manifest.hotBundleMirrors);
+  const hotBundleUrl = hotBundleCandidates[0] || "";
+  const hotBundleMirrors = hotBundleCandidates.slice(1);
 
   if (compareVersions(latestVersion, currentVersion) <= 0) {
     return {
@@ -447,7 +522,9 @@ async function checkForHotUpdate({
       latestVersion,
       notes: String(manifest.notes || ""),
       publishedAt: String(manifest.publishedAt || ""),
-      installerUrl: String(manifest.installerUrl || ""),
+      installerUrl,
+      installerMirrors,
+      resolvedFeedUrl,
       manifest,
     };
   }
@@ -462,12 +539,13 @@ async function checkForHotUpdate({
       minShellVersion,
       notes: String(manifest.notes || ""),
       publishedAt: String(manifest.publishedAt || ""),
-      installerUrl: String(manifest.installerUrl || ""),
+      installerUrl,
+      installerMirrors,
+      resolvedFeedUrl,
       manifest,
     };
   }
 
-  const hotBundleUrl = String(manifest.hotBundleUrl || "").trim();
   if (!hotBundleUrl) {
     return {
       status: "installer-required",
@@ -477,7 +555,9 @@ async function checkForHotUpdate({
       minShellVersion,
       notes: String(manifest.notes || ""),
       publishedAt: String(manifest.publishedAt || ""),
-      installerUrl: String(manifest.installerUrl || ""),
+      installerUrl,
+      installerMirrors,
+      resolvedFeedUrl,
       manifest,
     };
   }
@@ -489,11 +569,14 @@ async function checkForHotUpdate({
     latestVersion,
     minShellVersion,
     hotBundleUrl,
+    hotBundleMirrors,
     hotBundleSha256: String(manifest.hotBundleSha256 || "").toLowerCase(),
     hotBundleBytes: Number(manifest.hotBundleBytes || 0),
     notes: String(manifest.notes || ""),
     publishedAt: String(manifest.publishedAt || ""),
-    installerUrl: String(manifest.installerUrl || ""),
+    installerUrl,
+    installerMirrors,
+    resolvedFeedUrl,
     manifest,
   };
 }
@@ -596,6 +679,7 @@ function stageExtractedHotBundle({
 
 async function downloadAndInstallHotBundle({
   hotBundleUrl,
+  hotBundleMirrors = [],
   expectedSha256 = "",
   latestVersion = "",
   notes = "",
@@ -603,10 +687,16 @@ async function downloadAndInstallHotBundle({
   bundledShellVersion,
   fetchImpl = globalThis.fetch,
   onProgress = null,
+  timeoutMs = DEFAULT_DOWNLOAD_TIMEOUT_MS,
 }) {
   if (typeof fetchImpl !== "function") {
     throw new Error("当前运行时缺少 HTTP fetch 能力");
   }
+  const downloadCandidates = normalizeHttpUrlList(hotBundleUrl, hotBundleMirrors);
+  if (downloadCandidates.length === 0) {
+    throw new Error("缺少有效的热更新包下载地址");
+  }
+
   const downloadsDir = path.join(getHotBundlesRoot(userDataDir), "downloads");
   fs.mkdirSync(downloadsDir, { recursive: true });
   const zipPath = path.join(
@@ -614,63 +704,83 @@ async function downloadAndInstallHotBundle({
     `${sanitizeBundleFolderName(latestVersion || "update")}.zip`
   );
 
-  const res = await fetchImpl(hotBundleUrl, {
-    headers: { "Cache-Control": "no-cache" },
-  });
-  if (!res.ok) {
-    throw new Error(`下载热更新包失败 (HTTP ${res.status})`);
-  }
-
-  const totalBytes = Number(res.headers.get("content-length") || 0);
-  const ws = fs.createWriteStream(zipPath);
-  let receivedBytes = 0;
-
-  try {
-    if (res.body && typeof res.body.getReader === "function") {
-      const reader = res.body.getReader();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const chunk = Buffer.from(value);
-        receivedBytes += chunk.length;
-        ws.write(chunk);
-        if (typeof onProgress === "function") {
-          onProgress({
-            receivedBytes,
-            totalBytes,
-            percent: totalBytes > 0 ? Math.min(99, Math.round((receivedBytes * 100) / totalBytes)) : 0,
-          });
-        }
-      }
-    } else {
-      const arr = Buffer.from(await res.arrayBuffer());
-      receivedBytes = arr.length;
-      ws.write(arr);
+  let lastErr = null;
+  for (const candidateUrl of downloadCandidates) {
+    try {
       if (typeof onProgress === "function") {
-        onProgress({ receivedBytes, totalBytes: arr.length, percent: 100 });
+        onProgress({ receivedBytes: 0, totalBytes: 0, percent: 0 });
+      }
+      const res = await fetchWithTimeout(
+        fetchImpl,
+        candidateUrl,
+        { headers: { "Cache-Control": "no-cache" } },
+        timeoutMs
+      );
+      if (!res || !res.ok) {
+        throw new Error(`下载热更新包失败 (HTTP ${res ? res.status : "unknown"})`);
+      }
+
+      const totalBytes = Number(res.headers?.get?.("content-length") || 0);
+      const ws = fs.createWriteStream(zipPath);
+      let receivedBytes = 0;
+
+      try {
+        if (res.body && typeof res.body.getReader === "function") {
+          const reader = res.body.getReader();
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const chunk = Buffer.from(value);
+            receivedBytes += chunk.length;
+            ws.write(chunk);
+            if (typeof onProgress === "function") {
+              onProgress({
+                receivedBytes,
+                totalBytes,
+                percent: totalBytes > 0 ? Math.min(99, Math.round((receivedBytes * 100) / totalBytes)) : 0,
+              });
+            }
+          }
+        } else {
+          const arr = Buffer.from(await res.arrayBuffer());
+          receivedBytes = arr.length;
+          ws.write(arr);
+          if (typeof onProgress === "function") {
+            onProgress({ receivedBytes, totalBytes: arr.length, percent: 100 });
+          }
+        }
+      } finally {
+        await new Promise((resolve) => ws.end(resolve));
+      }
+
+      const record = stageExtractedHotBundle({
+        zipPath,
+        expectedSha256,
+        bundleVersionOverride: latestVersion,
+        notesOverride: notes,
+        source: "remote",
+        userDataDir,
+        bundledShellVersion,
+      });
+
+      try {
+        fs.rmSync(zipPath, { force: true });
+      } catch (_err) {
+        // non-fatal
+      }
+
+      return record;
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+      try {
+        fs.rmSync(zipPath, { force: true });
+      } catch (_cleanupErr) {
+        // ignore
       }
     }
-  } finally {
-    await new Promise((resolve) => ws.end(resolve));
   }
 
-  const record = stageExtractedHotBundle({
-    zipPath,
-    expectedSha256,
-    bundleVersionOverride: latestVersion,
-    notesOverride: notes,
-    source: "remote",
-    userDataDir,
-    bundledShellVersion,
-  });
-
-  try {
-    fs.rmSync(zipPath, { force: true });
-  } catch (_err) {
-    // non-fatal
-  }
-
-  return record;
+  throw lastErr || new Error("下载热更新包失败：所有镜像源均不可用");
 }
 
 async function autoCheckAndDownloadHotUpdate({
@@ -689,6 +799,7 @@ async function autoCheckAndDownloadHotUpdate({
       percent: 0,
       notes: "",
       installerUrl: "",
+      installerMirrors: [],
       hotBundleBytes: 0,
       error: "",
       ...patch,
@@ -739,6 +850,7 @@ async function autoCheckAndDownloadHotUpdate({
       latestVersion: checkRes.latestVersion,
       notes: checkRes.notes || "",
       installerUrl: checkRes.installerUrl || "",
+      installerMirrors: checkRes.installerMirrors || [],
     });
   }
 
@@ -748,6 +860,7 @@ async function autoCheckAndDownloadHotUpdate({
       latestVersion: checkRes.latestVersion,
       notes: checkRes.notes || "",
       installerUrl: checkRes.installerUrl || "",
+      installerMirrors: checkRes.installerMirrors || [],
     });
   }
 
@@ -757,12 +870,14 @@ async function autoCheckAndDownloadHotUpdate({
     notes: checkRes.notes || "",
     hotBundleBytes: Number(checkRes.hotBundleBytes || 0),
     installerUrl: checkRes.installerUrl || "",
+    installerMirrors: checkRes.installerMirrors || [],
     percent: 0,
   });
 
   try {
     await downloadAndInstallHotBundle({
       hotBundleUrl: checkRes.hotBundleUrl,
+      hotBundleMirrors: checkRes.hotBundleMirrors || [],
       expectedSha256: checkRes.hotBundleSha256 || "",
       latestVersion: checkRes.latestVersion,
       notes: checkRes.notes || "",
@@ -776,6 +891,7 @@ async function autoCheckAndDownloadHotUpdate({
           notes: checkRes.notes || "",
           hotBundleBytes: Number(checkRes.hotBundleBytes || p.totalBytes || 0),
           installerUrl: checkRes.installerUrl || "",
+          installerMirrors: checkRes.installerMirrors || [],
           percent: Number(p.percent || 0),
         });
       },
@@ -786,6 +902,7 @@ async function autoCheckAndDownloadHotUpdate({
       notes: checkRes.notes || "",
       hotBundleBytes: Number(checkRes.hotBundleBytes || 0),
       installerUrl: checkRes.installerUrl || "",
+      installerMirrors: checkRes.installerMirrors || [],
       percent: 100,
     });
   } catch (err) {
@@ -799,8 +916,10 @@ async function autoCheckAndDownloadHotUpdate({
 
 module.exports = {
   DEFAULT_HOT_UPDATE_FEED_URL,
+  FALLBACK_HOT_UPDATE_FEED_URL,
   MAX_BOOT_FAILURES_BEFORE_ROLLBACK,
   normalizeHotUpdateFeedUrl,
+  resolveHotUpdateFeedCandidates,
   parseVersion,
   compareVersions,
   shellSatisfiesMin,

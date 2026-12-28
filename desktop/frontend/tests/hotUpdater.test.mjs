@@ -78,9 +78,13 @@ function writeTestZip(zipPath, filesMap) {
   fs.writeFileSync(zipPath, Buffer.concat([...localParts, cdBuf, eocd]));
 }
 
-test("DEFAULT_HOT_UPDATE_FEED_URL targets ultimate-design and migrates retired urban-planning-system URL", () => {
+test("DEFAULT_HOT_UPDATE_FEED_URL targets China OSS mirror, migrates legacy GitHub URLs, and keeps GitHub fallback", () => {
   assert.equal(
     hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL,
+    "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/hot-update-manifest.json"
+  );
+  assert.equal(
+    hotUpdater.FALLBACK_HOT_UPDATE_FEED_URL,
     "https://github.com/Chain813/ultimate-design/releases/latest/download/hot-update-manifest.json"
   );
   assert.equal(
@@ -90,8 +94,22 @@ test("DEFAULT_HOT_UPDATE_FEED_URL targets ultimate-design and migrates retired u
     hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL
   );
   assert.equal(
+    hotUpdater.normalizeHotUpdateFeedUrl(
+      "https://github.com/Chain813/ultimate-design/releases/latest/download/hot-update-manifest.json"
+    ),
+    hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL
+  );
+  assert.deepEqual(
+    hotUpdater.resolveHotUpdateFeedCandidates(hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL),
+    [hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL, hotUpdater.FALLBACK_HOT_UPDATE_FEED_URL]
+  );
+  assert.equal(
     hotUpdater.normalizeHotUpdateFeedUrl("https://mirror.example.edu.cn/hot-update-manifest.json"),
     "https://mirror.example.edu.cn/hot-update-manifest.json"
+  );
+  assert.deepEqual(
+    hotUpdater.resolveHotUpdateFeedCandidates("https://mirror.example.edu.cn/hot-update-manifest.json"),
+    ["https://mirror.example.edu.cn/hot-update-manifest.json"]
   );
 });
 
@@ -304,6 +322,95 @@ test("autoCheckAndDownloadHotUpdate checks, pulls update, skips offline errors, 
     });
     assert.equal(cachedReady.phase, "ready");
     assert.equal(fetchCalls, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("checkForHotUpdate and downloadAndInstallHotBundle automatically fall back across mirrors on failure or hash mismatch", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ud-hot-mirror-"));
+  try {
+    const userData = path.join(tmp, "userData");
+    const zipPath = path.join(tmp, "bundle.zip");
+    writeTestZip(zipPath, {
+      "hot-bundle-meta.json": JSON.stringify({
+        schemaVersion: 1,
+        bundleVersion: "7.4.0-hot.3",
+        minShellVersion: "7.4.0",
+        notes: "Mirror fallback test",
+      }),
+      "frontend-dist/index.html": "<!doctype html><html><body>mirror-ok</body></html>",
+    });
+    const goodBytes = fs.readFileSync(zipPath);
+    const goodSha = hotUpdater.computeFileSha256(zipPath);
+
+    // 1. Default feed: OSS fails -> automatically falls back to GitHub manifest
+    const triedFeeds = [];
+    const checkRes = await hotUpdater.checkForHotUpdate({
+      feedUrl: hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL,
+      bundledShellVersion: "7.4.0",
+      userDataDir: userData,
+      fetchImpl: async (url) => {
+        triedFeeds.push(url);
+        if (url === hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL) {
+          throw new Error("OSS transient timeout");
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            bundleVersion: "7.4.0-hot.3",
+            minShellVersion: "7.4.0",
+            hotBundleUrl: "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/hot.zip",
+            hotBundleMirrors: ["https://github.com/Chain813/ultimate-design/releases/download/v7.4.0/hot.zip"],
+            hotBundleSha256: goodSha,
+            hotBundleBytes: goodBytes.length,
+            installerUrl: "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/setup.exe",
+            installerMirrors: ["https://github.com/Chain813/ultimate-design/releases/download/v7.4.0/setup.exe"],
+          }),
+        };
+      },
+    });
+    assert.deepEqual(triedFeeds, [
+      hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL,
+      hotUpdater.FALLBACK_HOT_UPDATE_FEED_URL,
+    ]);
+    assert.equal(checkRes.status, "hot-update-available");
+    assert.equal(checkRes.resolvedFeedUrl, hotUpdater.FALLBACK_HOT_UPDATE_FEED_URL);
+    assert.deepEqual(checkRes.hotBundleMirrors, [
+      "https://github.com/Chain813/ultimate-design/releases/download/v7.4.0/hot.zip",
+    ]);
+    assert.deepEqual(checkRes.installerMirrors, [
+      "https://github.com/Chain813/ultimate-design/releases/download/v7.4.0/setup.exe",
+    ]);
+
+    // 2. Primary ZIP returns corrupt bytes (SHA mismatch) -> automatically falls back to mirror 2
+    const triedDownloads = [];
+    const record = await hotUpdater.downloadAndInstallHotBundle({
+      hotBundleUrl: checkRes.hotBundleUrl,
+      hotBundleMirrors: checkRes.hotBundleMirrors,
+      expectedSha256: goodSha,
+      latestVersion: checkRes.latestVersion,
+      notes: "Mirror fallback test",
+      userDataDir: userData,
+      bundledShellVersion: "7.4.0",
+      fetchImpl: async (url) => {
+        triedDownloads.push(url);
+        const payload = triedDownloads.length === 1 ? Buffer.from("corrupt-data") : goodBytes;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([["content-length", String(payload.length)]]),
+          arrayBuffer: async () => payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength),
+        };
+      },
+    });
+    assert.deepEqual(triedDownloads, [
+      "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/hot.zip",
+      "https://github.com/Chain813/ultimate-design/releases/download/v7.4.0/hot.zip",
+    ]);
+    assert.equal(record.bundleVersion, "7.4.0-hot.3");
+    assert.equal(record.sha256, goodSha);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

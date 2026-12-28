@@ -78,6 +78,18 @@ def test_build_hot_bundle_includes_dcc_bridges_and_l6_cognition(tmp_path: Path, 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["minShellVersion"] == "7.4.0"
     assert manifest["bundleVersion"] == "7.4.0-hot.1"
+    assert manifest["hotBundleUrl"] == (
+        "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/UltimateDESIGN-HotUpdate-7.4.0-hot.1.zip"
+    )
+    assert manifest["hotBundleMirrors"] == [
+        "https://github.com/Chain813/ultimate-design/releases/download/v7.4.0/UltimateDESIGN-HotUpdate-7.4.0-hot.1.zip"
+    ]
+    assert manifest["installerUrl"] == (
+        "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe"
+    )
+    assert manifest["installerMirrors"] == [
+        "https://github.com/Chain813/ultimate-design/releases/download/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe"
+    ]
     with zipfile.ZipFile(zip_path, "r") as zf:
         names = set(zf.namelist())
     assert "workspace-patch/tools/dcc_bridges/sketchup_bridge/ud_sketchup_bridge.rb" in names
@@ -86,3 +98,41 @@ def test_build_hot_bundle_includes_dcc_bridges_and_l6_cognition(tmp_path: Path, 
     assert "workspace-patch/desktop/backend/harness_planning/local_packs/cn_northeast_severe_cold.yaml" in names
     assert "workspace-patch/desktop/backend/harness_planning/local_packs/jp_bsa_slant_shadow.yaml" in names
     assert sum(1 for n in names if n.startswith("workspace-patch/desktop/backend/harness_planning/local_packs/") and n.endswith(".yaml")) == 12
+
+
+def test_sync_release_to_oss_discovery_ordering_and_signing(tmp_path: Path):
+    from tools import sync_release_to_oss as oss_sync
+
+    sub_a = tmp_path / "inst"
+    sub_b = tmp_path / "hot"
+    sub_a.mkdir()
+    sub_b.mkdir()
+    (sub_a / "UltimateDESIGN-Setup-7.4.0-x64.exe").write_bytes(b"exe")
+    (sub_a / "UltimateDESIGN-Setup-7.4.0-x64.exe.blockmap").write_bytes(b"bm")
+    (sub_a / "SHA256SUMS.txt").write_text("abc  UltimateDESIGN-Setup-7.4.0-x64.exe\n", encoding="utf-8")
+    (sub_b / "UltimateDESIGN-HotUpdate-7.4.0-hot.3.zip").write_bytes(b"zip")
+    (sub_b / "hot-update-manifest.json").write_text('{"version":"7.4.0"}', encoding="utf-8")
+    (sub_b / "unrelated.tmp").write_text("ignore", encoding="utf-8")
+
+    binaries, manifest = oss_sync.discover_release_files(tmp_path)
+    assert [p.name for p in binaries] == [
+        "UltimateDESIGN-Setup-7.4.0-x64.exe",
+        "UltimateDESIGN-Setup-7.4.0-x64.exe.blockmap",
+        "UltimateDESIGN-HotUpdate-7.4.0-hot.3.zip",
+        "SHA256SUMS.txt",
+    ]
+    assert manifest is not None and manifest.name == "hot-update-manifest.json"
+    assert oss_sync.cache_control_for_name("hot-update-manifest.json") == "no-cache, max-age=60"
+    assert "immutable" in oss_sync.cache_control_for_name("UltimateDESIGN-Setup-7.4.0-x64.exe")
+
+    headers = oss_sync.build_oss_auth_headers(
+        "PUT",
+        "releases/v7.4.0/hot-update-manifest.json",
+        "TEST_AK",
+        "TEST_SK",
+        content_type="application/json; charset=utf-8",
+        oss_headers={"x-oss-meta-sha256": "deadbeef"},
+        date_str="Mon, 28 Dec 2026 12:00:00 GMT",
+    )
+    assert headers["Authorization"].startswith("OSS TEST_AK:")
+    assert headers["x-oss-meta-sha256"] == "deadbeef"

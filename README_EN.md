@@ -2,7 +2,7 @@
 
 [![License: CC BY-NC 4.0 + No Claude (MITNC-1.0)](https://img.shields.io/badge/License-CC_BY--NC_4.0_%2B_No_Claude_%28MITNC--1.0%29-red.svg)](LICENSE)
 
-[简体中文](README.md) · [Documentation](docs/README.md) · [Technical Module Specs](docs/HARNESS_MODULES.md) · [Releases](https://github.com/Chain813/ultimate-design/releases) · [Changes](CHANGELOG.md)
+[简体中文](README.md) · [Documentation](docs/README.md) · [Technical Module Specs](docs/HARNESS_MODULES.md) · [China OSS Direct Download (v7.4.0)](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe) · [GitHub Releases](https://github.com/Chain813/ultimate-design/releases) · [Changes](CHANGELOG.md)
 
 UltimateDESIGN is an open-source **Agent Harness dedicated to urban design, urban renewal, and urban/rural planning**, built as a 3D desktop workstation.
 
@@ -14,7 +14,7 @@ Rather than a text-only chat wrapper, it gives AI models a structured, verifiabl
 
 ## Get started
 
-**Windows x64** · Choose a [release](https://github.com/Chain813/ultimate-design/releases) that includes an `UltimateDESIGN-Setup-…-x64.exe` installer. A hot-update ZIP requires a compatible desktop installation. The [source version](src/__version__.py) is **7.4.0**. Check the attached files for the version actually distributed.
+**Windows x64** · Download `UltimateDESIGN-Setup-7.4.0-x64.exe` directly via the [Mainland China OSS Mirror (Aliyun Beijing)](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe) ([SHA256SUMS.txt](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/SHA256SUMS.txt)) or from [GitHub Releases](https://github.com/Chain813/ultimate-design/releases). Desktop hot-updates automatically prefer the China OSS mirror with GitHub fallback. A hot-update ZIP requires a compatible desktop installation. The [source version](src/__version__.py) is **7.4.0**. Check the attached files for the version actually distributed.
 
 **From source** · Use Python 3.13, Node.js 24, pnpm 11 and npm. Run these commands in PowerShell. The setup script handles the Python environment and builds the web interface when missing. Install Electron separately.
 

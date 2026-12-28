@@ -4,7 +4,7 @@ import type { UdAutoUpdateState, UdDesktopBridge, UdHotUpdateStatus, UdRuntimeCo
 type Runtime = Pick<UdRuntimeConfig, "version" | "shellVersion" | "hotUpdate"> & { buildCommit?: string };
 type Kind = "unknown" | "builtin" | "verified" | "verifying" | "verification-failed" | "staged"
   | "rollback-pending" | "rolled-back" | "disabled";
-type Notice = Pick<UdAutoUpdateState, "phase" | "latestVersion" | "percent" | "installerUrl">;
+type Notice = Pick<UdAutoUpdateState, "phase" | "latestVersion" | "percent" | "installerUrl" | "installerMirrors">;
 
 // Match the shell's numeric +hot/-hot ordering, but don't silently coerce corrupt versions to zero.
 function version(value?: string) {
@@ -35,11 +35,17 @@ export function resolveUpdate(runtime?: Runtime, disk?: UdHotUpdateStatus, auto?
   const view = (kind: Kind, title: string, detail: string, restartTarget = "") => {
     let notice: Notice | null = null;
     if (kind === "staged") {
-      notice = { phase: "ready", latestVersion: next, percent: 100, installerUrl: "" };
+      notice = { phase: "ready", latestVersion: next, percent: 100, installerUrl: "", installerMirrors: [] };
     } else if ((kind === "verified" || kind === "builtin" || kind === "rolled-back" || kind === "disabled")
       && newer(latest, running) && (auto?.phase === "downloading" || auto?.phase === "installer-required")) {
       const percent = Math.max(0, Math.min(100, Math.round(Number(auto.percent) || 0)));
-      notice = { phase: auto.phase, latestVersion: latest, percent, installerUrl: auto.installerUrl || "" };
+      notice = {
+        phase: auto.phase,
+        latestVersion: latest,
+        percent,
+        installerUrl: auto.installerUrl || "",
+        installerMirrors: Array.isArray(auto.installerMirrors) ? auto.installerMirrors : [],
+      };
     }
     const restartKey = restartTarget && [kind, restartTarget, disk?.installedAt].join(":");
     return { kind, title, detail, running, shell, overlay, commit, restartTarget, restartKey, notice,

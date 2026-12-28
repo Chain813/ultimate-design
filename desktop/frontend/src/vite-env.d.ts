@@ -18,11 +18,14 @@ export interface UdHotUpdateCheckResult {
   latestVersion: string;
   minShellVersion?: string;
   hotBundleUrl?: string;
+  hotBundleMirrors?: string[];
   hotBundleSha256?: string;
   hotBundleBytes?: number;
   notes?: string;
   publishedAt?: string;
   installerUrl?: string;
+  installerMirrors?: string[];
+  resolvedFeedUrl?: string;
 }
 
 export interface UdAutoUpdateState {
@@ -33,6 +36,7 @@ export interface UdAutoUpdateState {
   percent: number;
   notes: string;
   installerUrl: string;
+  installerMirrors?: string[];
   hotBundleBytes: number;
   error: string;
 }
@@ -130,6 +134,7 @@ export interface UdDesktopBridge {
   checkHotUpdate?: (options?: { feedUrl?: string }) => Promise<UdHotUpdateCheckResult>;
   installHotUpdate?: (payload: {
     hotBundleUrl: string;
+    hotBundleMirrors?: string[];
     expectedSha256?: string;
     latestVersion?: string;
     notes?: string;

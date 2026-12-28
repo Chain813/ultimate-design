@@ -31,6 +31,7 @@ from src.__version__ import __version__ as APP_VERSION  # noqa: E402
 
 FRONTEND_DIST = REPO_ROOT / "desktop" / "frontend" / "dist"
 RELEASE_DIR = REPO_ROOT / "release"
+DEFAULT_CN_RELEASE_BASE_URL = "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases"
 EXCLUDED_CONFIG_FILES = {"student_info.json", "author.json", "project.yaml", "custom_site.json", ".env", ".env.local"}
 EXCLUDED_DIR_NAMES = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
 EXCLUDED_FILE_NAMES = {".env", ".env.local"}
@@ -104,6 +105,8 @@ def build_hot_bundle(
     include_intro: bool,
     notes: str,
     out_dir: Path,
+    download_base_url: str = DEFAULT_CN_RELEASE_BASE_URL,
+    fallback_download_base_url: str = "",
 ) -> tuple[Path, Path]:
     if not (FRONTEND_DIST / "index.html").exists():
         raise RuntimeError(
@@ -169,7 +172,32 @@ def build_hot_bundle(
     sha256 = _sha256_file(zip_path)
     byte_size = zip_path.stat().st_size
     tag_or_ver = release_tag or f"v{APP_VERSION}"
-    base_dl = f"https://github.com/{repo_slug}/releases/download/{tag_or_ver}"
+    github_dl = f"https://github.com/{repo_slug}/releases/download/{tag_or_ver}"
+
+    raw_primary = str(download_base_url or "").strip().rstrip("/")
+    if not raw_primary or raw_primary.lower() == "github":
+        primary_dl = github_dl
+    elif raw_primary.endswith(f"/{tag_or_ver}"):
+        primary_dl = raw_primary
+    else:
+        primary_dl = f"{raw_primary}/{tag_or_ver}"
+
+    raw_fallback = str(fallback_download_base_url or "").strip().rstrip("/")
+    if not raw_fallback:
+        fallback_dl = github_dl
+    elif raw_fallback.endswith(f"/{tag_or_ver}"):
+        fallback_dl = raw_fallback
+    else:
+        fallback_dl = f"{raw_fallback}/{tag_or_ver}"
+
+    installer_name = f"UltimateDESIGN-Setup-{APP_VERSION}-x64.exe"
+    hot_primary = f"{primary_dl}/{zip_name}"
+    hot_fallback = f"{fallback_dl}/{zip_name}"
+    inst_primary = f"{primary_dl}/{installer_name}"
+    inst_fallback = f"{fallback_dl}/{installer_name}"
+
+    hot_mirrors = [hot_fallback] if hot_fallback != hot_primary else []
+    inst_mirrors = [inst_fallback] if inst_fallback != inst_primary else []
 
     manifest = {
         "schemaVersion": 1,
@@ -181,10 +209,12 @@ def build_hot_bundle(
         "gitCommit": commit,
         "includeIntro": include_intro,
         "notes": notes,
-        "hotBundleUrl": f"{base_dl}/{zip_name}",
+        "hotBundleUrl": hot_primary,
+        "hotBundleMirrors": hot_mirrors,
         "hotBundleSha256": sha256,
         "hotBundleBytes": byte_size,
-        "installerUrl": f"{base_dl}/UltimateDESIGN-Setup-{APP_VERSION}-x64.exe",
+        "installerUrl": inst_primary,
+        "installerMirrors": inst_mirrors,
     }
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -213,6 +243,16 @@ def main() -> int:
     parser.add_argument("--min-shell-version", default="7.0.0", help="Minimum Electron shell version compatible with this bundle")
     parser.add_argument("--release-tag", default="", help="GitHub Release tag for download URLs")
     parser.add_argument("--repo", default="Chain813/ultimate-design", help="GitHub owner/repo slug")
+    parser.add_argument(
+        "--download-base-url",
+        default=DEFAULT_CN_RELEASE_BASE_URL,
+        help="Primary download root URL (default: Aliyun Beijing OSS domestic mirror; pass 'github' for GitHub primary)",
+    )
+    parser.add_argument(
+        "--fallback-download-base-url",
+        default="",
+        help="Optional fallback download root URL (defaults to GitHub Releases)",
+    )
     parser.add_argument("--include-intro", action="store_true", help="Include desktop/frontend/dist/intro media in the hot-update zip")
     parser.add_argument("--notes", default="", help="Human-readable release notes for the hot update")
     parser.add_argument("--out-dir", default=str(RELEASE_DIR), help="Output directory")
@@ -226,6 +266,8 @@ def main() -> int:
         include_intro=bool(args.include_intro),
         notes=args.notes,
         out_dir=Path(args.out_dir),
+        download_base_url=args.download_base_url,
+        fallback_download_base_url=args.fallback_download_base_url,
     )
     return 0
 

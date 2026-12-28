@@ -97,7 +97,7 @@ export function AutoUpdateBanner() {
           )}
 
           {state.phase === "installer-required" && state.installerUrl && (
-            <div className="mt-2 flex items-center gap-2">
+            <div className="mt-2 flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => {
@@ -108,8 +108,22 @@ export function AutoUpdateBanner() {
                 className="inline-flex h-7 items-center gap-1 rounded-full bg-[#FF9500] px-3 text-[11.5px] font-semibold text-white transition-colors hover:bg-[#e58600]"
               >
                 <Download size={12} />
-                <span>前往下载安装包</span>
+                <span>下载安装包（国内直连）</span>
               </button>
+              {state.installerMirrors?.[0] && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const fallback = state.installerMirrors?.[0];
+                    if (fallback) {
+                      void window.udDesktop?.openExternalUrl?.(fallback);
+                    }
+                  }}
+                  className="inline-flex h-7 items-center rounded-full px-2.5 text-[11.5px] font-medium text-[#6e6e73] transition-colors hover:bg-black/[0.05] hover:text-[#1d1d1f]"
+                >
+                  备用源
+                </button>
+              )}
             </div>
           )}
         </div>

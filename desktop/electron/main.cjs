@@ -1162,10 +1162,11 @@ function registerIpcHandlers() {
   ipcMain.handle("ud:triggerAutoUpdateCheck", async () => runBackgroundAutoUpdate(true));
 
   ipcMain.handle("ud:checkHotUpdate", async (_event, options = {}) => {
-    const feedUrl =
+    const feedUrl = hotUpdater.normalizeHotUpdateFeedUrl(
       (options?.feedUrl && String(options.feedUrl).trim()) ||
-      desktopPrefs.hotUpdateFeedUrl ||
-      hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL;
+        desktopPrefs.hotUpdateFeedUrl ||
+        hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL
+    );
     if (options?.feedUrl && feedUrl !== desktopPrefs.hotUpdateFeedUrl) {
       saveDesktopPreferences({ hotUpdateFeedUrl: feedUrl });
     }
@@ -1188,6 +1189,7 @@ function registerIpcHandlers() {
         : globalThis.fetch;
     const record = await hotUpdater.downloadAndInstallHotBundle({
       hotBundleUrl: payload.hotBundleUrl,
+      hotBundleMirrors: Array.isArray(payload.hotBundleMirrors) ? payload.hotBundleMirrors : [],
       expectedSha256: payload.expectedSha256 || "",
       latestVersion: payload.latestVersion || "",
       notes: payload.notes || "",
