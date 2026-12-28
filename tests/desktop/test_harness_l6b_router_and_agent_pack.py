@@ -1109,3 +1109,75 @@ def test_audit_regressions_partial_far_bounds_null_coalescing_and_dossier_protec
     finally:
         _close_engine(engine)
 
+
+def test_connect_dead_end_t_junction_noding_survives_sub_ulp_and_reprojection_drift():
+    """Regression for cross-OS / GEOS 3.14 / PROJ 3.8 floating-point T-junction noding:
+    - Reprojected WGS-84 roads with ~1e-10 m ULP drift at T-junctions MUST still node
+      cleanly in `_build_planar_road_graph` (both `before` and `after`).
+    - `connect_dead_end_road` across slanted / rotated networks (where `nearest_points`
+      rounds +/-1 ULP across the destination line) MUST deterministically yield
+      `dead_end_delta == -1` and `intersection_delta == 1`.
+    - Gaps strictly exceeding `_VERTEX_SNAP_TOL_M` (0.05 m), e.g. 0.08 m, MUST NOT snap.
+    """
+    import math
+
+    from desktop.backend.harness_district.network_subdivision import (
+        _build_planar_road_graph,
+        connect_dead_end_road,
+    )
+
+    # 1. Exact workspace-seeded network round-tripped through WGS-84
+    roads = [
+        {"road_ref": "road_1", "geometry": _line_wgs84(CD_LON, CD_LAT, [(0, 0), (200, 0)])},
+        {"road_ref": "road_2", "geometry": _line_wgs84(CD_LON, CD_LAT, [(0, 120), (200, 120)])},
+        {"road_ref": "road_3", "geometry": _line_wgs84(CD_LON, CD_LAT, [(0, 0), (0, 120)])},
+        {"road_ref": "road_4", "geometry": _line_wgs84(CD_LON, CD_LAT, [(100, 0), (100, 75)])},
+    ]
+    res = connect_dead_end_road(roads, target_road_ref="road_4", connect_to_road_ref="road_2")
+    assert res["status"] == "ok"
+    assert res["before"]["intersection_count"] == 1
+    assert res["before"]["dead_end_count"] == 3
+    assert res["after"]["intersection_count"] == 2
+    assert res["after"]["dead_end_count"] == 2
+    assert res["delta"]["dead_end_delta"] == -1
+    assert res["delta"]["intersection_delta"] == 1
+
+    # 2. Direct 1-ULP short T-junction at UTM scale (~3.39e6 m) MUST node cleanly
+    y_utm = 3393454.150099553
+    x_utm = 412107.44599811244
+    road_top = LineString([(x_utm, y_utm), (x_utm + 200.0, y_utm)])
+    road_bot = LineString([(x_utm, y_utm - 120.0), (x_utm + 200.0, y_utm - 120.0)])
+    road_west = LineString([(x_utm, y_utm - 120.0), (x_utm, y_utm)])
+    # Stop 1 ULP short of road_top and 1 ULP short of road_bot
+    spur_1ulp = LineString([
+        (x_utm + 100.0, math.nextafter(y_utm - 120.0, math.inf)),
+        (x_utm + 100.0, math.nextafter(y_utm, -math.inf)),
+    ])
+    g_1ulp, _, _ = _build_planar_road_graph([road_top, road_bot, road_west, spur_1ulp])
+    assert sum(1 for _, deg in g_1ulp.degree() if deg == 1) == 2
+    assert sum(1 for _, deg in g_1ulp.degree() if deg >= 3) == 2
+
+    # 3. 0.08 m gap (> 0.05 m tolerance) MUST NOT snap
+    spur_far = LineString([(x_utm + 100.0, y_utm - 120.0 + 0.08), (x_utm + 100.0, y_utm - 45.0)])
+    g_far, _, _ = _build_planar_road_graph([road_top, road_bot, road_west, spur_far])
+    assert sum(1 for _, deg in g_far.degree() if deg >= 3) == 0
+    assert sum(1 for _, deg in g_far.degree() if deg == 1) == 4
+
+    # 4. Slanted / rotated networks where nearest_points hits +/-1 ULP rounding
+    for deg in (13, 29, 47, 61, 79, 113, 137, 163):
+        rad = math.radians(deg)
+        c, s = math.cos(rad), math.sin(rad)
+
+        def _rot(x: float, y: float) -> tuple[float, float]:
+            return (x * c - y * s, x * s + y * c)
+
+        rot_roads = [
+            {"road_ref": "road_1", "geometry": _line_wgs84(CD_LON, CD_LAT, [_rot(0, 0), _rot(200, 0)])},
+            {"road_ref": "road_2", "geometry": _line_wgs84(CD_LON, CD_LAT, [_rot(0, 120), _rot(200, 120)])},
+            {"road_ref": "road_3", "geometry": _line_wgs84(CD_LON, CD_LAT, [_rot(0, 0), _rot(0, 120)])},
+            {"road_ref": "road_4", "geometry": _line_wgs84(CD_LON, CD_LAT, [_rot(100, 0), _rot(100, 75)])},
+        ]
+        rot_res = connect_dead_end_road(rot_roads, target_road_ref="road_4", connect_to_road_ref="road_2")
+        assert rot_res["status"] == "ok", f"angle={deg}: {rot_res}"
+        assert rot_res["delta"]["dead_end_delta"] == -1, f"angle={deg}: {rot_res['delta']}"
+        assert rot_res["delta"]["intersection_delta"] == 1, f"angle={deg}: {rot_res['delta']}"

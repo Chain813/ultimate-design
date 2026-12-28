@@ -31,6 +31,7 @@ from shapely.geometry import LineString, MultiPolygon, Point, Polygon, mapping
 from shapely.geometry.polygon import orient
 from shapely.ops import nearest_points, unary_union
 
+from desktop.backend.harness_core.rust_spatial_kernel import rust_sunlight_25d_dual_sweep
 from desktop.backend.harness_planning import (
     LEGAL_DISCLAIMER,
     _num,
@@ -562,6 +563,67 @@ def _prepare_vectorized_caster_pack(
         cvx_xy2_buf = np.empty((0, 2), dtype=np.float64)
         cvx_idx2_all = np.empty(0, dtype=np.intp)
 
+    # Compact CSR polygon rings for Rust 2.5D Minkowski-sum dual sunlight kernel
+    all_rings: list[Any] = []
+    part_ring_offsets: list[int] = [0]
+    r_eff_h: list[float] = []
+    r_owner: list[int] = []
+    r_is_ctx: list[int] = []
+    rust_ok = True
+    for owner_idx, is_ctx, parts in caster_entries:
+        ctx_flag = 1 if is_ctx else 0
+        for part_geom, part_h, _, _ in parts:
+            if part_geom is None or part_geom.is_empty:
+                continue
+            if isinstance(part_geom, Polygon):
+                sub_polys: tuple[Any, ...] = (part_geom,)
+            elif isinstance(part_geom, MultiPolygon):
+                sub_polys = tuple(p for p in part_geom.geoms if isinstance(p, Polygon) and not p.is_empty)
+            else:
+                rust_ok = False
+                break
+            eff_h_val = max(0.0, float(part_h) - sill_h)
+            for poly in sub_polys:
+                ext = poly.exterior
+                if ext is None or ext.is_empty:
+                    continue
+                all_rings.append(ext)
+                for hole in poly.interiors:
+                    if not hole.is_empty:
+                        all_rings.append(hole)
+                part_ring_offsets.append(len(all_rings))
+                r_eff_h.append(eff_h_val)
+                r_owner.append(int(owner_idx))
+                r_is_ctx.append(ctx_flag)
+        if not rust_ok:
+            break
+
+    rust_csr: dict[str, np.ndarray] | None
+    if rust_ok:
+        n_rings = len(all_rings)
+        if n_rings > 0:
+            rings_arr = np.empty(n_rings, dtype=object)
+            rings_arr[:] = all_rings
+            ring_xy_raw, ring_idx = shapely.get_coordinates(rings_arr, return_index=True)
+            ring_counts = np.bincount(ring_idx, minlength=n_rings)
+            ring_vert_offsets = np.empty(n_rings + 1, dtype=np.uint32)
+            ring_vert_offsets[0] = 0
+            np.cumsum(ring_counts, out=ring_vert_offsets[1:])
+            ring_xy = np.ascontiguousarray(ring_xy_raw, dtype=np.float64)
+        else:
+            ring_vert_offsets = np.zeros(1, dtype=np.uint32)
+            ring_xy = np.empty((0, 2), dtype=np.float64)
+        rust_csr = {
+            "part_ring_offsets": np.asarray(part_ring_offsets, dtype=np.uint32),
+            "ring_vert_offsets": ring_vert_offsets,
+            "ring_xy": ring_xy,
+            "part_eff_h": np.asarray(r_eff_h, dtype=np.float64),
+            "part_owner": np.asarray(r_owner, dtype=np.int32),
+            "part_is_ctx": np.asarray(r_is_ctx, dtype=np.uint8),
+        }
+    else:
+        rust_csr = None
+
     return {
         "n_parts": n_parts,
         "entry_slices": entry_slices,
@@ -582,6 +644,7 @@ def _prepare_vectorized_caster_pack(
         "cvx_part_id": cvx_part_id,
         "cvx_xy2_buf": cvx_xy2_buf,
         "cvx_idx2_all": cvx_idx2_all,
+        "rust_csr": rust_csr,
     }
 
 
@@ -691,6 +754,7 @@ def _evaluate_sunshine_window_dual(
     }
 
     flat_pts: list[Point] = []
+    flat_xy_list: list[tuple[float, float]] = []
     flat_ti_list: list[int] = []
     flat_need_k_list: list[bool] = []
     target_slices: list[tuple[int, int, int, bool]] = []
@@ -709,6 +773,7 @@ def _evaluate_sunshine_window_dual(
             flat_ti_list.append(ti)
             flat_need_k_list.append(need_k)
             px, py = pt.x, pt.y
+            flat_xy_list.append((px, py))
             if px < pts_minx:
                 pts_minx = px
             if px > pts_maxx:
@@ -721,17 +786,70 @@ def _evaluate_sunshine_window_dual(
         target_slices.append((ti, s0, pt_cursor, need_b))
 
     n_flat = len(flat_pts)
-    flat_pts_arr = np.empty(n_flat, dtype=object)
-    if n_flat > 0:
-        flat_pts_arr[:] = flat_pts
     flat_ti_arr = np.asarray(flat_ti_list, dtype=np.intp)
     flat_need_k_arr = np.asarray(flat_need_k_list, dtype=bool)
     any_baseline = bool(need_baseline_set) and n_flat > 0
     any_blockers = bool(need_blockers_set) and n_flat > 0
-    post_cnt = np.zeros(n_flat, dtype=np.int32)
-    base_cnt = np.zeros(n_flat, dtype=np.int32)
+
+    eff_steps: list[tuple[float, float]] = []
+    for k in range(n_steps):
+        t_h = start_h + (k + 0.5) * dt_h
+        alt_deg, az_deg = solar_position(site_lat_deg, decl_deg, t_h)
+        if alt_deg <= MIN_SOLAR_ALTITUDE_DEG:
+            continue
+        alt_rad = math.radians(alt_deg)
+        az_rad = math.radians(az_deg)
+        inv_tan_alt = 1.0 / math.tan(alt_rad)
+        eff_steps.append((-inv_tan_alt * math.sin(az_rad), -inv_tan_alt * math.cos(az_rad)))
+    effective_step_count = len(eff_steps)
+
+    if n_flat == 0 or effective_step_count == 0:
+        return post_steps, base_steps, blocker_hits, effective_step_count, dt_h
 
     pack = caster_pack if caster_pack is not None else _prepare_vectorized_caster_pack(caster_entries, sill_h=sill_h)
+
+    # Fast Rust 2.5D Minkowski-sum dual sweep (single FFI call across all effective solar steps)
+    rust_csr = pack.get("rust_csr")
+    if rust_csr is not None:
+        rust_res = rust_sunlight_25d_dual_sweep(
+            part_ring_offsets=rust_csr["part_ring_offsets"],
+            ring_vert_offsets=rust_csr["ring_vert_offsets"],
+            ring_xy=rust_csr["ring_xy"],
+            part_eff_h=rust_csr["part_eff_h"],
+            part_owner=rust_csr["part_owner"],
+            part_is_ctx=rust_csr["part_is_ctx"],
+            pt_xy=np.asarray(flat_xy_list, dtype=np.float64),
+            pt_owner=flat_ti_arr.astype(np.int32, copy=False),
+            step_ux=np.asarray([u for u, _ in eff_steps], dtype=np.float64),
+            step_uy=np.asarray([v for _, v in eff_steps], dtype=np.float64),
+            need_baseline=any_baseline,
+            pt_need_blocker=flat_need_k_arr.astype(np.uint8, copy=False),
+            need_blockers=any_blockers,
+        )
+        if rust_res is not None:
+            r_post, r_base, r_blk = rust_res
+            post_list = r_post.tolist()
+            base_list = r_base.tolist() if (any_baseline and r_base is not None) else []
+            for ti, s0, s1, need_b in target_slices:
+                post_steps[ti] = post_list[s0:s1]
+                if need_b:
+                    base_steps[ti] = base_list[s0:s1]
+            if any_blockers and r_blk is not None:
+                valid_mask = r_blk >= 0
+                if np.any(valid_mask):
+                    _, pt_cols = np.nonzero(valid_mask)
+                    hit_owners_flat = r_blk[valid_mask]
+                    hit_targets_flat = flat_ti_arr[pt_cols]
+                    for ti_k, own_i in zip(hit_targets_flat.tolist(), hit_owners_flat.tolist()):
+                        hits = blocker_hits[ti_k]
+                        hits[own_i] = hits.get(own_i, 0) + 1
+            return post_steps, base_steps, blocker_hits, effective_step_count, dt_h
+
+    # Automatic pure-Python Shapely STRtree fallback
+    flat_pts_arr = np.empty(n_flat, dtype=object)
+    flat_pts_arr[:] = flat_pts
+    post_cnt = np.zeros(n_flat, dtype=np.int32)
+    base_cnt = np.zeros(n_flat, dtype=np.int32)
     eff_h_arr = pack["eff_h"]
     bminx_arr = pack["bminx"]
     bminy_arr = pack["bminy"]
@@ -740,26 +858,12 @@ def _evaluate_sunshine_window_dual(
     owners_arr = pack["owners"]
     is_ctx_arr = pack["is_ctx"]
 
-    effective_step_count = 0
-    for k in range(n_steps):
-        t_h = start_h + (k + 0.5) * dt_h
-        alt_deg, az_deg = solar_position(site_lat_deg, decl_deg, t_h)
-        if alt_deg <= MIN_SOLAR_ALTITUDE_DEG:
-            continue
-        effective_step_count += 1
-        if n_flat == 0:
-            continue
+    for ux, uy in eff_steps:
         if pack["n_parts"] == 0:
             post_cnt += 1
             if any_baseline:
                 base_cnt += 1
             continue
-
-        alt_rad = math.radians(alt_deg)
-        az_rad = math.radians(az_deg)
-        inv_tan_alt = 1.0 / math.tan(alt_rad)
-        ux = -inv_tan_alt * math.sin(az_rad)
-        uy = -inv_tan_alt * math.cos(az_rad)
 
         dx_all = eff_h_arr * ux
         dy_all = eff_h_arr * uy

@@ -185,6 +185,120 @@ class _VertexCluster:
         return idx
 
 
+def _node_t_junction_endpoints(
+    lines: list[LineString],
+    tol_m: float = _VERTEX_SNAP_TOL_M,
+) -> list[LineString]:
+    """Split lines where another line's endpoint touches their interior within `tol_m`.
+
+    GEOS `unary_union` relies on exact floating-point segment intersections, so a T-junction
+    endpoint (e.g. from WGS-84/UTM round-tripping or `nearest_points`) that lands even 1 ULP
+    (~5e-10 m at UTM northings) short of a road interior is NOT noded and turns into a phantom
+    degree-1 dead end. Splitting target segments directly at near-touching endpoints before
+    `unary_union` guarantees deterministic bit-identical junction vertices across OS/GEOS/PROJ.
+    """
+    if len(lines) < 2:
+        return lines
+
+    endpoints: list[tuple[int, float, float]] = []
+    for idx, ln in enumerate(lines):
+        coords = list(ln.coords)
+        if len(coords) < 2:
+            continue
+        endpoints.append((idx, float(coords[0][0]), float(coords[0][1])))
+        endpoints.append((idx, float(coords[-1][0]), float(coords[-1][1])))
+
+    result: list[LineString] = []
+    for line_idx, ln in enumerate(lines):
+        raw_coords = [(float(c[0]), float(c[1])) for c in ln.coords]
+        if len(raw_coords) < 2:
+            continue
+        v_start = raw_coords[0]
+        v_end = raw_coords[-1]
+        minx, miny, maxx, maxy = ln.bounds
+
+        splits: list[tuple[int, float, float, float]] = []
+        for src_idx, px, py in endpoints:
+            if src_idx == line_idx:
+                continue
+            if px < minx - tol_m or px > maxx + tol_m or py < miny - tol_m or py > maxy + tol_m:
+                continue
+            if math.hypot(px - v_start[0], py - v_start[1]) <= tol_m:
+                continue
+            if math.hypot(px - v_end[0], py - v_end[1]) <= tol_m:
+                continue
+
+            best_dist = tol_m + 1e-12
+            best_hit: tuple[int, float] | None = None
+            for seg_idx in range(len(raw_coords) - 1):
+                ax, ay = raw_coords[seg_idx]
+                bx, by = raw_coords[seg_idx + 1]
+                if (
+                    px < min(ax, bx) - tol_m
+                    or px > max(ax, bx) + tol_m
+                    or py < min(ay, by) - tol_m
+                    or py > max(ay, by) + tol_m
+                ):
+                    continue
+                dx = bx - ax
+                dy = by - ay
+                len2 = dx * dx + dy * dy
+                if len2 <= 1e-18:
+                    continue
+                t = ((px - ax) * dx + (py - ay) * dy) / len2
+                t_c = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+                cx = ax + t_c * dx
+                cy = ay + t_c * dy
+                dist = math.hypot(px - cx, py - cy)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_hit = (seg_idx, t_c)
+
+            if best_hit is not None:
+                splits.append((best_hit[0], best_hit[1], px, py))
+
+        if not splits:
+            result.append(ln)
+            continue
+
+        splits.sort(key=lambda s: (s[0], s[1]))
+        dedup_splits: list[tuple[int, float, float, float]] = []
+        for sp in splits:
+            if dedup_splits and math.hypot(sp[2] - dedup_splits[-1][2], sp[3] - dedup_splits[-1][3]) <= tol_m:
+                continue
+            dedup_splits.append(sp)
+
+        splits_by_seg: dict[int, list[tuple[float, float]]] = {}
+        for seg_idx, _t, px, py in dedup_splits:
+            splits_by_seg.setdefault(seg_idx, []).append((px, py))
+
+        cur_coords: list[tuple[float, float]] = [raw_coords[0]]
+        last_seg_idx = len(raw_coords) - 2
+        for seg_idx in range(len(raw_coords) - 1):
+            for px, py in splits_by_seg.get(seg_idx, ()):
+                d_prev = math.hypot(px - cur_coords[-1][0], py - cur_coords[-1][1])
+                if d_prev <= tol_m and len(cur_coords) >= 2:
+                    cur_coords[-1] = (px, py)
+                elif d_prev > 1e-9:
+                    cur_coords.append((px, py))
+                if len(cur_coords) >= 2:
+                    part = LineString(cur_coords)
+                    if part.length > 1e-3:
+                        result.append(part)
+                cur_coords = [(px, py)]
+            nxt = raw_coords[seg_idx + 1]
+            d_nxt = math.hypot(nxt[0] - cur_coords[-1][0], nxt[1] - cur_coords[-1][1])
+            if d_nxt > tol_m or seg_idx == last_seg_idx:
+                if d_nxt > 1e-9:
+                    cur_coords.append(nxt)
+        if len(cur_coords) >= 2:
+            part = LineString(cur_coords)
+            if part.length > 1e-3:
+                result.append(part)
+
+    return result
+
+
 def _build_planar_road_graph(lines: list[LineString]) -> tuple[nx.Graph, _VertexCluster, list[LineString]]:
     """Build planar `networkx.Graph` from noded road LineStrings."""
     clean_lines: list[LineString] = []
@@ -196,7 +310,8 @@ def _build_planar_road_graph(lines: list[LineString]) -> tuple[nx.Graph, _Vertex
     if not clean_lines:
         return graph, cluster, []
 
-    noded = unary_union(clean_lines)
+    snapped_lines = _node_t_junction_endpoints(clean_lines, _VERTEX_SNAP_TOL_M)
+    noded = unary_union(snapped_lines)
     seg_parts = _iter_line_parts(noded, min_len=1e-3)
 
     for seg in seg_parts:

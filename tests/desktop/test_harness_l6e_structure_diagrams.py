@@ -1309,10 +1309,16 @@ def test_i7_i8_m10_m11_courtyard_png_hole_winding_oo_matplotlib_and_svg_zero_dri
 
     # Center of courtyard hole (100, 100) must remain white canvas (~255,255,255), NOT teal #0F766E (15,118,110)
     hole_rgb = im.getpixel(metric_to_px(100, 100))
-    wall_rgb = im.getpixel(metric_to_px(55, 100))
     assert hole_rgb[0] > 235 and hole_rgb[1] > 235 and hole_rgb[2] > 235, f"Courtyard hole filled! rgb={hole_rgb}"
-    # Wall pixel should be teal-tinted (R significantly lower than G/B)
-    assert wall_rgb[0] < 120 and wall_rgb[1] > 100, f"Courtyard wall not colored! rgb={wall_rgb}"
+    # Check unobstructed courtyard walls (N, S, plus the E/W side opposite the representative_point() label badge,
+    # whose tie-break between west (57.5, 100) and east (142.5, 100) varies across GEOS 3.13 vs 3.14).
+    act_anchor_x = res_hole["elements"]["action_assignments"][0]["anchor_xy"][0]
+    opp_ew_dx = 145.0 if act_anchor_x < (_ORIGIN_X + 100.0) else 55.0
+    for wall_name, (wdx, wdy) in (("north", (100.0, 145.0)), ("south", (100.0, 55.0)), ("side", (opp_ew_dx, 100.0))):
+        wall_rgb = im.getpixel(metric_to_px(wdx, wdy))
+        assert wall_rgb[0] < 120 and wall_rgb[1] > 100, (
+            f"Courtyard {wall_name} wall ({wdx}, {wdy}) not colored! rgb={wall_rgb}"
+        )
 
     # M11: SVG XML coordinate inversion zero-drift + courtyard B-01 core interior check
     basemap = _build_grounded_basemap()

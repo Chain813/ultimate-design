@@ -43,6 +43,11 @@ from shapely.geometry import LineString, Point, box
 from shapely.ops import unary_union
 from shapely.prepared import prep
 
+from desktop.backend.harness_core.rust_spatial_kernel import (
+    rust_d8_flow_routing,
+    rust_grid_lcp_corridors,
+    rust_priority_flood_pond_depth,
+)
 from desktop.backend.harness_engineering.vertical_grading import _validate_dem_path
 from desktop.backend.harness_planning import (
     LEGAL_DISCLAIMER,
@@ -472,6 +477,10 @@ def _compute_horn_slope_pct(z: np.ndarray, dx: float, dy: float) -> np.ndarray:
 
 def _priority_flood_pond_depth(z: np.ndarray, valid_mask: np.ndarray) -> np.ndarray:
     """Exact Barnes Priority-Flood depression filling returning ponding depth (m) per cell."""
+    rust_pond = rust_priority_flood_pond_depth(z, valid_mask)
+    if rust_pond is not None:
+        return rust_pond
+
     nrows, ncols = z.shape
     filled = np.full_like(z, np.nan, dtype=np.float64)
     visited = np.zeros((nrows, ncols), dtype=bool)
@@ -534,43 +543,47 @@ def _analyze_d8_surface(
     slope_pct_grid = _compute_horn_slope_pct(z, dx, dy)
     pond_depth = _priority_flood_pond_depth(z, finite_mask)
 
-    # 1. D8 steepest-descent receiver for every finite cell
-    step_dists = [math.hypot(dr * dy, dc * dx) for dr, dc in _D8_OFFSETS]
-    rec_r = np.full((nrows, ncols), -1, dtype=np.int32)
-    rec_c = np.full((nrows, ncols), -1, dtype=np.int32)
-
-    for r in range(nrows):
-        for c in range(ncols):
-            if not finite_mask[r, c]:
-                continue
-            zc = float(z[r, c])
-            best_slope = 0.0
-            br, bc = -1, -1
-            for (dr, dc), dstep in zip(_D8_OFFSETS, step_dists, strict=True):
-                nr, nc = r + dr, c + dc
-                if 0 <= nr < nrows and 0 <= nc < ncols and finite_mask[nr, nc]:
-                    dz = zc - float(z[nr, nc])
-                    if dz > 1e-9:
-                        slp = dz / dstep
-                        if slp > best_slope:
-                            best_slope = slp
-                            br, bc = nr, nc
-            rec_r[r, c] = br
-            rec_c[r, c] = bc
-
-    # 2. Topologically sorted O(N log N) flow accumulation (descending elevation)
+    # Collect parcel cells sorted descending by elevation (reused for runoff flow path tracing)
+    pr_rows, pr_cols = np.nonzero(parcel_mask)
     active_coords = [
         (float(z[r, c]), r, c)
-        for r in range(nrows)
-        for c in range(ncols)
-        if parcel_mask[r, c]
+        for r, c in zip(pr_rows.tolist(), pr_cols.tolist(), strict=True)
     ]
     active_coords.sort(key=lambda t: (-t[0], t[1], t[2]))
-    flow_acc = np.where(parcel_mask, 1.0, 0.0)
-    for _, r, c in active_coords:
-        nr, nc = int(rec_r[r, c]), int(rec_c[r, c])
-        if nr >= 0 and nc >= 0:
-            flow_acc[nr, nc] += flow_acc[r, c]
+
+    # 1 & 2. D8 steepest-descent receiver + O(N log N) flow accumulation (Rust fast path + Python fallback)
+    rust_d8 = rust_d8_flow_routing(z, finite_mask, parcel_mask, dx, dy)
+    if rust_d8 is not None:
+        rec_r, rec_c, flow_acc = rust_d8
+    else:
+        step_dists = [math.hypot(dr * dy, dc * dx) for dr, dc in _D8_OFFSETS]
+        rec_r = np.full((nrows, ncols), -1, dtype=np.int32)
+        rec_c = np.full((nrows, ncols), -1, dtype=np.int32)
+
+        for r in range(nrows):
+            for c in range(ncols):
+                if not finite_mask[r, c]:
+                    continue
+                zc = float(z[r, c])
+                best_slope = 0.0
+                br, bc = -1, -1
+                for (dr, dc), dstep in zip(_D8_OFFSETS, step_dists, strict=True):
+                    nr, nc = r + dr, c + dc
+                    if 0 <= nr < nrows and 0 <= nc < ncols and finite_mask[nr, nc]:
+                        dz = zc - float(z[nr, nc])
+                        if dz > 1e-9:
+                            slp = dz / dstep
+                            if slp > best_slope:
+                                best_slope = slp
+                                br, bc = nr, nc
+                rec_r[r, c] = br
+                rec_c[r, c] = bc
+
+        flow_acc = np.where(parcel_mask, 1.0, 0.0)
+        for _, r, c in active_coords:
+            nr, nc = int(rec_r[r, c]), int(rec_c[r, c])
+            if nr >= 0 and nc >= 0:
+                flow_acc[nr, nc] += flow_acc[r, c]
 
     n_parcel_cells = max(1, int(parcel_mask.sum()))
     parcel_z_vals = z[parcel_mask]
@@ -1914,73 +1927,111 @@ def solve_wind_ventilation_corridor(
             if not downwind_nodes:
                 downwind_nodes = [rc for _, rc in b_projs if rc not in up_set][:1]
 
-    # Build 8-connected NetworkX graph using flat integer node IDs (u = r * nx_cells + c)
-    up_id, dn_id = -1, -2
-    c_flat = (0.05 + fai_grid * fai_grid).ravel().tolist()
-    act_flat = active_mask.ravel().tolist()
-    diag_dist = math.hypot(dx, dy)
-    edges: list[tuple[int, int, float]] = []
-    for r, c in active_cells:
-        u = r * nx_cells + c
-        cu = c_flat[u]
-        if c + 1 < nx_cells and act_flat[u + 1]:
-            edges.append((u, u + 1, 0.5 * (cu + c_flat[u + 1]) * dx))
-        if r + 1 < ny_cells:
-            d = u + nx_cells
-            if act_flat[d]:
-                edges.append((u, d, 0.5 * (cu + c_flat[d]) * dy))
-            if c > 0 and act_flat[d - 1]:
-                edges.append((u, d - 1, 0.5 * (cu + c_flat[d - 1]) * diag_dist))
-            if c + 1 < nx_cells and act_flat[d + 1]:
-                edges.append((u, d + 1, 0.5 * (cu + c_flat[d + 1]) * diag_dist))
-    for r, c in upwind_nodes:
-        edges.append((up_id, r * nx_cells + c, 0.0))
-    for r, c in downwind_nodes:
-        edges.append((dn_id, r * nx_cells + c, 0.0))
-
-    G = nx.Graph()
-    G.add_weighted_edges_from(edges)
-
     corridors: list[dict[str, Any]] = []
     if upwind_nodes and downwind_nodes:
-        try:
-            primary_raw = nx.dijkstra_path(G, up_id, dn_id, weight="weight")
-        except nx.NetworkXNoPath:
-            primary_raw = []
-        primary_ids = [n for n in primary_raw if n >= 0]
-        if len(primary_ids) >= 2:
-            corridors.append(
-                _format_corridor("primary_corridor", 1, primary_ids, nx_cells, G, fai_grid, cx_arr, cy_arr, plane)
-            )
-
-            # Secondary corridor: scale weights in-place (avoids O(V+E) G.copy()), run Dijkstra, then restore
-            primary_set = set(primary_ids)
-            modified_edges: list[tuple[int, int, float]] = []
-            seen_mod: set[tuple[int, int]] = set()
-            for p_node in primary_set:
-                for nbr, edata in G[p_node].items():
-                    ekey = (p_node, nbr) if p_node <= nbr else (nbr, p_node)
-                    if ekey in seen_mod:
-                        continue
-                    seen_mod.add(ekey)
-                    old_w = float(edata["weight"])
-                    modified_edges.append((p_node, nbr, old_w))
-                    edata["weight"] = old_w * 5.0
-            try:
-                sec_raw = nx.dijkstra_path(G, up_id, dn_id, weight="weight")
-            except nx.NetworkXNoPath:
-                sec_raw = []
-            finally:
-                for u_n, v_n, old_w in modified_edges:
-                    G[u_n][v_n]["weight"] = old_w
-
-            sec_ids = [n for n in sec_raw if n >= 0]
-            if len(sec_ids) >= 2:
-                distinct_ratio = len(set(sec_ids) - primary_set) / float(len(sec_ids))
-                if distinct_ratio >= 0.40:
-                    corridors.append(
-                        _format_corridor("secondary_corridor", 2, sec_ids, nx_cells, G, fai_grid, cx_arr, cy_arr, plane)
+        up_flat = np.asarray([r * nx_cells + c for r, c in upwind_nodes], dtype=np.int32)
+        dn_flat = np.asarray([r * nx_cells + c for r, c in downwind_nodes], dtype=np.int32)
+        rust_lcp = rust_grid_lcp_corridors(fai_grid, active_mask, dx, dy, up_flat, dn_flat)
+        if rust_lcp is not None:
+            primary_ids, primary_cost, sec_ids, sec_cost = rust_lcp
+            if len(primary_ids) >= 2:
+                corridors.append(
+                    _format_corridor(
+                        "primary_corridor",
+                        1,
+                        primary_ids,
+                        nx_cells,
+                        None,
+                        fai_grid,
+                        cx_arr,
+                        cy_arr,
+                        plane,
+                        total_cost=primary_cost,
                     )
+                )
+            if len(sec_ids) >= 2:
+                corridors.append(
+                    _format_corridor(
+                        "secondary_corridor",
+                        2,
+                        sec_ids,
+                        nx_cells,
+                        None,
+                        fai_grid,
+                        cx_arr,
+                        cy_arr,
+                        plane,
+                        total_cost=sec_cost,
+                    )
+                )
+        else:
+            # Pure-Python fallback: build 8-connected NetworkX graph using flat integer node IDs
+            up_id, dn_id = -1, -2
+            c_flat = (0.05 + fai_grid * fai_grid).ravel().tolist()
+            act_flat = active_mask.ravel().tolist()
+            diag_dist = math.hypot(dx, dy)
+            edges: list[tuple[int, int, float]] = []
+            for r, c in active_cells:
+                u = r * nx_cells + c
+                cu = c_flat[u]
+                if c + 1 < nx_cells and act_flat[u + 1]:
+                    edges.append((u, u + 1, 0.5 * (cu + c_flat[u + 1]) * dx))
+                if r + 1 < ny_cells:
+                    d = u + nx_cells
+                    if act_flat[d]:
+                        edges.append((u, d, 0.5 * (cu + c_flat[d]) * dy))
+                    if c > 0 and act_flat[d - 1]:
+                        edges.append((u, d - 1, 0.5 * (cu + c_flat[d - 1]) * diag_dist))
+                    if c + 1 < nx_cells and act_flat[d + 1]:
+                        edges.append((u, d + 1, 0.5 * (cu + c_flat[d + 1]) * diag_dist))
+            for r, c in upwind_nodes:
+                edges.append((up_id, r * nx_cells + c, 0.0))
+            for r, c in downwind_nodes:
+                edges.append((dn_id, r * nx_cells + c, 0.0))
+
+            G = nx.Graph()
+            G.add_weighted_edges_from(edges)
+
+            try:
+                primary_raw = nx.dijkstra_path(G, up_id, dn_id, weight="weight")
+            except nx.NetworkXNoPath:
+                primary_raw = []
+            primary_ids = [n for n in primary_raw if n >= 0]
+            if len(primary_ids) >= 2:
+                corridors.append(
+                    _format_corridor("primary_corridor", 1, primary_ids, nx_cells, G, fai_grid, cx_arr, cy_arr, plane)
+                )
+
+                # Secondary corridor: scale weights in-place (avoids O(V+E) G.copy()), run Dijkstra, then restore
+                primary_set = set(primary_ids)
+                modified_edges: list[tuple[int, int, float]] = []
+                seen_mod: set[tuple[int, int]] = set()
+                for p_node in primary_set:
+                    for nbr, edata in G[p_node].items():
+                        ekey = (p_node, nbr) if p_node <= nbr else (nbr, p_node)
+                        if ekey in seen_mod:
+                            continue
+                        seen_mod.add(ekey)
+                        old_w = float(edata["weight"])
+                        modified_edges.append((p_node, nbr, old_w))
+                        edata["weight"] = old_w * 5.0
+                try:
+                    sec_raw = nx.dijkstra_path(G, up_id, dn_id, weight="weight")
+                except nx.NetworkXNoPath:
+                    sec_raw = []
+                finally:
+                    for u_n, v_n, old_w in modified_edges:
+                        G[u_n][v_n]["weight"] = old_w
+
+                sec_ids = [n for n in sec_raw if n >= 0]
+                if len(sec_ids) >= 2:
+                    distinct_ratio = len(set(sec_ids) - primary_set) / float(len(sec_ids))
+                    if distinct_ratio >= 0.40:
+                        corridors.append(
+                            _format_corridor(
+                                "secondary_corridor", 2, sec_ids, nx_cells, G, fai_grid, cx_arr, cy_arr, plane
+                            )
+                        )
 
     # Vectorized single-pass inverse projection + NumPy rounding for all grid cell corners (< 2 ms at 40x40)
     if plane.dst == plane.src:
@@ -2057,16 +2108,28 @@ def _format_corridor(
     rank: int,
     node_ids: list[int],
     nx_cells: int,
-    graph: nx.Graph,
+    graph: nx.Graph | None,
     fai_grid: np.ndarray,
     cx_arr: np.ndarray,
     cy_arr: np.ndarray,
     plane: Any,
+    *,
+    total_cost: float | None = None,
 ) -> dict[str, Any]:
     coords = [(float(cx_arr[nid % nx_cells]), float(cy_arr[nid // nx_cells])) for nid in node_ids]
     line = LineString(coords)
     fais = [float(fai_grid[nid // nx_cells, nid % nx_cells]) for nid in node_ids]
-    cost = sum(float(graph[node_ids[i]][node_ids[i + 1]]["weight"]) for i in range(len(node_ids) - 1))
+    if total_cost is not None:
+        cost = float(total_cost)
+    elif graph is not None:
+        cost = sum(float(graph[node_ids[i]][node_ids[i + 1]]["weight"]) for i in range(len(node_ids) - 1))
+    else:
+        cost = 0.0
+        for i in range(len(node_ids) - 1):
+            c0 = 0.05 + fais[i] * fais[i]
+            c1 = 0.05 + fais[i + 1] * fais[i + 1]
+            step_d = math.hypot(coords[i + 1][0] - coords[i][0], coords[i + 1][1] - coords[i][1])
+            cost += 0.5 * (c0 + c1) * step_d
     return {
         "corridor_id": corridor_id,
         "rank": rank,

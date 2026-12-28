@@ -31,11 +31,17 @@ import zipfile
 
 import duckdb
 import networkx as nx
+import numpy as np
 from shapely import force_2d, get_coordinates, make_valid
 from shapely.geometry import LineString, Point, shape
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
+from desktop.backend.harness_core.rust_spatial_kernel import (
+    is_rust_spatial_kernel_available,
+    rust_csr_multi_source_dijkstra_cutoff,
+    rust_transit_td_dijkstra,
+)
 from desktop.backend.harness_planning import (
     LEGAL_DISCLAIMER,
     build_analysis_plane,
@@ -1340,6 +1346,266 @@ def _build_road_walk_graph(
 # ── 4. Time-Dependent Multi-Modal Dijkstra & Isochrone Solver ───────────────
 
 
+def _pack_road_graph_csr(road_graph: nx.Graph, *, weight: str = "length_m") -> dict[str, Any]:
+    """Convert an undirected NetworkX road graph into compact CSR arrays once for parallel Rust Dijkstra."""
+    nodes_list = list(road_graph.nodes())
+    n_nodes = len(nodes_list)
+    node_to_idx = {node: i for i, node in enumerate(nodes_list)}
+    row_ptr = np.empty(n_nodes + 1, dtype=np.uint32)
+    row_ptr[0] = 0
+    col_list: list[int] = []
+    wt_list: list[float] = []
+    adj = road_graph.adj
+    for i, u in enumerate(nodes_list):
+        for v, edata in adj[u].items():
+            col_list.append(node_to_idx[v])
+            wt_list.append(float(edata.get(weight, 1.0)))
+        row_ptr[i + 1] = len(col_list)
+    return {
+        "nodes_list": nodes_list,
+        "node_to_idx": node_to_idx,
+        "n_nodes": n_nodes,
+        "row_ptr": row_ptr,
+        "col_idx": np.fromiter(col_list, dtype=np.uint32, count=len(col_list)),
+        "weights": np.fromiter(wt_list, dtype=np.float64, count=len(wt_list)),
+    }
+
+
+def _batch_road_dijkstra_cutoff(
+    road_graph: nx.Graph,
+    source_keys: list[Any],
+    cutoff: float,
+    *,
+    weight: str = "length_m",
+    csr_pack: dict[str, Any] | None = None,
+) -> dict[Any, dict[Any, float]]:
+    """Run cutoff single-source shortest path lengths across `source_keys` in parallel via Rust CSR Dijkstra."""
+    if not source_keys:
+        return {}
+
+    if is_rust_spatial_kernel_available():
+        pack = csr_pack if csr_pack is not None else _pack_road_graph_csr(road_graph, weight=weight)
+        node_to_idx = pack["node_to_idx"]
+        nodes_list = pack["nodes_list"]
+        valid_keys = [k for k in source_keys if k in node_to_idx]
+        if not valid_keys:
+            return {}
+        src_indices = np.asarray([node_to_idx[k] for k in valid_keys], dtype=np.uint32)
+        rust_res = rust_csr_multi_source_dijkstra_cutoff(
+            pack["n_nodes"],
+            pack["row_ptr"],
+            pack["col_idx"],
+            pack["weights"],
+            src_indices,
+            float(cutoff),
+        )
+        if rust_res is not None:
+            out: dict[Any, dict[Any, float]] = {}
+            for key, (n_arr, d_arr) in zip(valid_keys, rust_res, strict=True):
+                out[key] = {
+                    nodes_list[ni]: dist
+                    for ni, dist in zip(n_arr.tolist(), d_arr.tolist(), strict=True)
+                }
+            return out
+
+    return {
+        key: nx.single_source_dijkstra_path_length(road_graph, key, cutoff=cutoff, weight=weight)
+        for key in source_keys
+        if key in road_graph
+    }
+
+
+def _encode_transit_mode_u8(mode: str) -> int:
+    if mode == "rail":
+        return 1
+    if mode == "brt":
+        return 2
+    return 0
+
+
+def _pack_td_transit_csr(
+    *,
+    origin_stop_walks: dict[str, float],
+    stop_transfer_walks: dict[str, list[tuple[str, float]]],
+    sched_adj: dict[str, list[dict[str, Any]]],
+    hw_adj: dict[str, list[dict[str, Any]]],
+) -> dict[str, Any]:
+    """Pack multi-modal transit graph into CSR arrays for `rust_transit_td_dijkstra`."""
+    stop_to_idx: dict[str, int] = {}
+    stop_list: list[str] = []
+
+    def _reg_stop(sid: str) -> int:
+        idx = stop_to_idx.get(sid)
+        if idx is None:
+            idx = len(stop_list)
+            stop_to_idx[sid] = idx
+            stop_list.append(sid)
+        return idx
+
+    for sid in origin_stop_walks:
+        _reg_stop(sid)
+    for sid, xfers in stop_transfer_walks.items():
+        _reg_stop(sid)
+        for nxt_sid, _ in xfers:
+            _reg_stop(nxt_sid)
+    for sid, edges in sched_adj.items():
+        _reg_stop(sid)
+        for edge in edges:
+            _reg_stop(edge["to_stop_id"])
+    for sid, edges in hw_adj.items():
+        _reg_stop(sid)
+        for edge in edges:
+            _reg_stop(edge["to_stop_id"])
+
+    n_stops = len(stop_list)
+    if n_stops == 0:
+        return {"stop_list": stop_list, "n_stops": 0}
+
+    orig_ids = np.asarray([stop_to_idx[sid] for sid in origin_stop_walks], dtype=np.uint32)
+    orig_walks = np.asarray([float(w) for w in origin_stop_walks.values()], dtype=np.float64)
+
+    # Transfer walk CSR
+    has_xfers = any(stop_transfer_walks.values())
+    if has_xfers:
+        x_rp = np.empty(n_stops + 1, dtype=np.uint32)
+        x_rp[0] = 0
+        x_to_l: list[int] = []
+        x_min_l: list[float] = []
+        for i, sid in enumerate(stop_list):
+            for nxt_sid, wt in stop_transfer_walks.get(sid, ()):
+                x_to_l.append(stop_to_idx[nxt_sid])
+                x_min_l.append(float(wt))
+            x_rp[i + 1] = len(x_to_l)
+        xfer_pack: dict[str, np.ndarray | None] = {
+            "xfer_row_ptr": x_rp,
+            "xfer_to_stop": np.asarray(x_to_l, dtype=np.uint32),
+            "xfer_walk_min": np.asarray(x_min_l, dtype=np.float64),
+        }
+    else:
+        xfer_pack = {"xfer_row_ptr": None, "xfer_to_stop": None, "xfer_walk_min": None}
+
+    line_to_idx: dict[Any, int] = {}
+
+    def _reg_line(lid: Any) -> int:
+        idx = line_to_idx.get(lid)
+        if idx is None:
+            idx = len(line_to_idx)
+            line_to_idx[lid] = idx
+        return idx
+
+    # Scheduled edges CSR
+    has_sched = any(sched_adj.values())
+    if has_sched:
+        s_rp = np.empty(n_stops + 1, dtype=np.uint32)
+        s_rp[0] = 0
+        s_to_l: list[int] = []
+        s_lid_l: list[int] = []
+        s_mode_l: list[int] = []
+        s_doff_l: list[int] = [0]
+        s_deps_l: list[float] = []
+        s_trav_l: list[float] = []
+        for i, sid in enumerate(stop_list):
+            for edge in sched_adj.get(sid, ()):
+                s_to_l.append(stop_to_idx[edge["to_stop_id"]])
+                s_lid_l.append(_reg_line(edge["line_id"]))
+                s_mode_l.append(_encode_transit_mode_u8(str(edge["mode"])))
+                deps = edge["departures_min"]
+                travs = edge["travel_minutes"]
+                s_deps_l.extend(deps)
+                s_trav_l.extend(travs)
+                s_doff_l.append(len(s_deps_l))
+            s_rp[i + 1] = len(s_to_l)
+        sched_pack: dict[str, np.ndarray | None] = {
+            "sched_row_ptr": s_rp,
+            "sched_to_stop": np.fromiter(s_to_l, dtype=np.uint32, count=len(s_to_l)),
+            "sched_line_id": np.fromiter(s_lid_l, dtype=np.uint32, count=len(s_lid_l)),
+            "sched_mode": np.fromiter(s_mode_l, dtype=np.uint8, count=len(s_mode_l)),
+            "sched_dep_offsets": np.fromiter(s_doff_l, dtype=np.uint32, count=len(s_doff_l)),
+            "sched_deps_min": np.fromiter(s_deps_l, dtype=np.float64, count=len(s_deps_l)),
+            "sched_trav_min": np.fromiter(s_trav_l, dtype=np.float64, count=len(s_trav_l)),
+        }
+    else:
+        sched_pack = {
+            "sched_row_ptr": None,
+            "sched_to_stop": None,
+            "sched_line_id": None,
+            "sched_mode": None,
+            "sched_dep_offsets": None,
+            "sched_deps_min": None,
+            "sched_trav_min": None,
+        }
+
+    # Headway edges CSR + optional operating windows
+    has_hw = any(hw_adj.values())
+    if has_hw:
+        h_rp = np.empty(n_stops + 1, dtype=np.uint32)
+        h_rp[0] = 0
+        h_to_l: list[int] = []
+        h_lid_l: list[int] = []
+        h_mode_l: list[int] = []
+        h_trav_l: list[float] = []
+        h_pk_l: list[float] = []
+        h_opk_l: list[float] = []
+        h_woff_l: list[int] = [0]
+        h_ws_l: list[float] = []
+        h_we_l: list[float] = []
+        h_whw_l: list[float] = []
+        for i, sid in enumerate(stop_list):
+            for edge in hw_adj.get(sid, ()):
+                h_to_l.append(stop_to_idx[edge["to_stop_id"]])
+                h_lid_l.append(_reg_line(edge["line_id"]))
+                h_mode_l.append(_encode_transit_mode_u8(str(edge["mode"])))
+                h_trav_l.append(float(edge["travel_min"]))
+                pk_v = edge.get("peak_headway_min")
+                opk_v = edge.get("offpeak_headway_min")
+                h_pk_l.append(float(pk_v) if pk_v is not None else math.nan)
+                h_opk_l.append(float(opk_v) if opk_v is not None else math.nan)
+                for win in edge.get("windows") or ():
+                    h_ws_l.append(float(win["start_min"]))
+                    h_we_l.append(float(win["end_min"]))
+                    h_whw_l.append(float(win["headway_min"]))
+                h_woff_l.append(len(h_ws_l))
+            h_rp[i + 1] = len(h_to_l)
+        has_wins = len(h_ws_l) > 0
+        hw_pack: dict[str, np.ndarray | None] = {
+            "hw_row_ptr": h_rp,
+            "hw_to_stop": np.fromiter(h_to_l, dtype=np.uint32, count=len(h_to_l)),
+            "hw_line_id": np.fromiter(h_lid_l, dtype=np.uint32, count=len(h_lid_l)),
+            "hw_mode": np.fromiter(h_mode_l, dtype=np.uint8, count=len(h_mode_l)),
+            "hw_travel_min": np.fromiter(h_trav_l, dtype=np.float64, count=len(h_trav_l)),
+            "hw_peak_hw": np.fromiter(h_pk_l, dtype=np.float64, count=len(h_pk_l)),
+            "hw_offpeak_hw": np.fromiter(h_opk_l, dtype=np.float64, count=len(h_opk_l)),
+            "hw_win_offsets": np.fromiter(h_woff_l, dtype=np.uint32, count=len(h_woff_l)) if has_wins else None,
+            "hw_win_start": np.fromiter(h_ws_l, dtype=np.float64, count=len(h_ws_l)) if has_wins else None,
+            "hw_win_end": np.fromiter(h_we_l, dtype=np.float64, count=len(h_we_l)) if has_wins else None,
+            "hw_win_hw": np.fromiter(h_whw_l, dtype=np.float64, count=len(h_whw_l)) if has_wins else None,
+        }
+    else:
+        hw_pack = {
+            "hw_row_ptr": None,
+            "hw_to_stop": None,
+            "hw_line_id": None,
+            "hw_mode": None,
+            "hw_travel_min": None,
+            "hw_peak_hw": None,
+            "hw_offpeak_hw": None,
+            "hw_win_offsets": None,
+            "hw_win_start": None,
+            "hw_win_end": None,
+            "hw_win_hw": None,
+        }
+
+    return {
+        "stop_list": stop_list,
+        "n_stops": n_stops,
+        "origin_stop_ids": orig_ids,
+        "origin_walk_mins": orig_walks,
+        **xfer_pack,
+        **sched_pack,
+        **hw_pack,
+    }
+
+
 def _resolve_headway_min(
     edge: dict[str, Any],
     t_ready_min: float,
@@ -1381,6 +1647,7 @@ def _run_time_dependent_dijkstra(
     stop_transfer_walks: dict[str, list[tuple[str, float]]],
     sched_adj: dict[str, list[dict[str, Any]]],
     hw_adj: dict[str, list[dict[str, Any]]],
+    _packed_td: dict[str, Any] | None = None,
 ) -> tuple[dict[str, float], dict[str, float]]:
     """Run schedule-aware + headway multi-modal Dijkstra returning `(best_stop_elapsed, transit_alighted_elapsed)`.
 
@@ -1388,6 +1655,63 @@ def _run_time_dependent_dijkstra(
     - `("walk", stop_id, prev_mode_group, can_walk_transfer)` where `prev_mode_group` in `{None, "rail", "other"}`
     - `("board", stop_id, line_id, mode)` strictly reached after riding >= 1 transit segment
     """
+    if is_rust_spatial_kernel_available():
+        p_code = 1 if period_mode == "peak" else (2 if period_mode == "offpeak" else 0)
+        td = (
+            _packed_td
+            if _packed_td is not None
+            else _pack_td_transit_csr(
+                origin_stop_walks=origin_stop_walks,
+                stop_transfer_walks=stop_transfer_walks,
+                sched_adj=sched_adj,
+                hw_adj=hw_adj,
+            )
+        )
+        n_stops = int(td["n_stops"])
+        if n_stops == 0:
+            return {}, {}
+        rust_res = rust_transit_td_dijkstra(
+            t0_min=t0_min,
+            max_budget_min=max_budget_min,
+            period_mode=p_code,
+            n_stops=n_stops,
+            origin_stop_ids=td["origin_stop_ids"],
+            origin_walk_mins=td["origin_walk_mins"],
+            xfer_row_ptr=td["xfer_row_ptr"],
+            xfer_to_stop=td["xfer_to_stop"],
+            xfer_walk_min=td["xfer_walk_min"],
+            sched_row_ptr=td["sched_row_ptr"],
+            sched_to_stop=td["sched_to_stop"],
+            sched_line_id=td["sched_line_id"],
+            sched_mode=td["sched_mode"],
+            sched_dep_offsets=td["sched_dep_offsets"],
+            sched_deps_min=td["sched_deps_min"],
+            sched_trav_min=td["sched_trav_min"],
+            hw_row_ptr=td["hw_row_ptr"],
+            hw_to_stop=td["hw_to_stop"],
+            hw_line_id=td["hw_line_id"],
+            hw_mode=td["hw_mode"],
+            hw_travel_min=td["hw_travel_min"],
+            hw_peak_hw=td["hw_peak_hw"],
+            hw_offpeak_hw=td["hw_offpeak_hw"],
+            hw_win_offsets=td["hw_win_offsets"],
+            hw_win_start=td["hw_win_start"],
+            hw_win_end=td["hw_win_end"],
+            hw_win_hw=td["hw_win_hw"],
+        )
+        if rust_res is not None:
+            out_best, out_alighted = rust_res
+            stop_list = td["stop_list"]
+            best_map = {
+                stop_list[i]: float(out_best[i])
+                for i in np.flatnonzero(np.isfinite(out_best)).tolist()
+            }
+            alighted_map = {
+                stop_list[i]: float(out_alighted[i])
+                for i in np.flatnonzero(np.isfinite(out_alighted)).tolist()
+            }
+            return best_map, alighted_map
+
     t_limit = t0_min + max_budget_min
     best_state: dict[tuple[Any, ...], float] = {}
     best_stop_elapsed: dict[str, float] = {}
@@ -1864,25 +2188,32 @@ def solve_multimodal_transit_isochrone(
     stop_road_dists: dict[str, dict[Any, float]] = {}
     origin_stop_walks: dict[str, float] = {}
     stop_transfer_walks: dict[str, list[tuple[str, float]]] = {}
+    road_csr_pack: dict[str, Any] | None = None
 
     if network_mode == "road_graph" and road_graph is not None:
+        if is_rust_spatial_kernel_available():
+            road_csr_pack = _pack_road_graph_csr(road_graph, weight="length_m")
+
+        walk_batch_keys: list[str] = []
         for o_idx in range(len(origin_proj)):
             okey = f"orig:{o_idx}"
             if okey in walk_snapped_keys:
-                origin_road_dists[o_idx] = nx.single_source_dijkstra_path_length(
-                    road_graph, okey, cutoff=max_walk, weight="length_m"
-                )
-            else:
-                origin_road_dists[o_idx] = {}
-
+                walk_batch_keys.append(okey)
         for sid in stop_proj:
             skey = f"stop:{sid}"
             if skey in walk_snapped_keys:
-                stop_road_dists[sid] = nx.single_source_dijkstra_path_length(
-                    road_graph, skey, cutoff=max_walk, weight="length_m"
-                )
-            else:
-                stop_road_dists[sid] = {}
+                walk_batch_keys.append(skey)
+
+        walk_batch_res = _batch_road_dijkstra_cutoff(
+            road_graph, walk_batch_keys, cutoff=max_walk, weight="length_m", csr_pack=road_csr_pack
+        )
+        for o_idx in range(len(origin_proj)):
+            okey = f"orig:{o_idx}"
+            origin_road_dists[o_idx] = walk_batch_res.get(okey, {}) if okey in walk_snapped_keys else {}
+
+        for sid in stop_proj:
+            skey = f"stop:{sid}"
+            stop_road_dists[sid] = walk_batch_res.get(skey, {}) if skey in walk_snapped_keys else {}
 
         # Origin -> Stop walking access time (strictly road_graph; unsnapped never teleports!)
         for o_idx in range(len(origin_proj)):
@@ -1954,6 +2285,16 @@ def solve_multimodal_transit_isochrone(
 
     max_budget = float(max(max(clean_thresholds), 45.0))
     comp_threshold = 30 if 30 in clean_thresholds else max(clean_thresholds)
+    packed_td_csr = (
+        _pack_td_transit_csr(
+            origin_stop_walks=origin_stop_walks,
+            stop_transfer_walks=stop_transfer_walks,
+            sched_adj=sched_adj,
+            hw_adj=hw_adj,
+        )
+        if is_rust_spatial_kernel_available()
+        else None
+    )
 
     def evaluate_departure(
         t_dep_min: float,
@@ -1968,6 +2309,7 @@ def solve_multimodal_transit_isochrone(
             stop_transfer_walks=stop_transfer_walks,
             sched_adj=sched_adj,
             hw_adj=hw_adj,
+            _packed_td=packed_td_csr,
         )
         areas: dict[str, float] = {}
         polys: dict[int | float, Any] = {}
@@ -2136,15 +2478,24 @@ def solve_multimodal_transit_isochrone(
             # Precompute exact 800m road distances from rail stops when in road_graph mode
             rail_road_800: dict[str, dict[Any, float]] = {}
             if network_mode == "road_graph" and road_graph is not None:
+                missing_rail_keys: list[str] = []
                 for rsid in rail_stop_ids:
                     rkey = f"stop:{rsid}"
                     if rkey in rail_snapped_keys:
                         if abs(max_walk - RAIL_COVERAGE_RADIUS_M) < 1e-6 and rkey in walk_snapped_keys:
                             rail_road_800[rsid] = stop_road_dists.get(rsid, {})
                         else:
-                            rail_road_800[rsid] = nx.single_source_dijkstra_path_length(
-                                road_graph, rkey, cutoff=RAIL_COVERAGE_RADIUS_M, weight="length_m"
-                            )
+                            missing_rail_keys.append(rkey)
+                if missing_rail_keys:
+                    batch_800 = _batch_road_dijkstra_cutoff(
+                        road_graph,
+                        missing_rail_keys,
+                        cutoff=RAIL_COVERAGE_RADIUS_M,
+                        weight="length_m",
+                        csr_pack=road_csr_pack,
+                    )
+                    for rkey in missing_rail_keys:
+                        rail_road_800[rkey[5:]] = batch_800.get(rkey, {})
 
             covered_w = 0.0
             total_w = sum(weights)
@@ -2178,15 +2529,24 @@ def solve_multimodal_transit_isochrone(
         else:
             rail_road_800_orig: dict[str, dict[Any, float]] = {}
             if network_mode == "road_graph" and road_graph is not None:
+                missing_rail_keys_orig: list[str] = []
                 for rsid in rail_stop_ids:
                     rkey = f"stop:{rsid}"
                     if rkey in rail_snapped_keys:
                         if abs(max_walk - RAIL_COVERAGE_RADIUS_M) < 1e-6 and rkey in walk_snapped_keys:
                             rail_road_800_orig[rsid] = stop_road_dists.get(rsid, {})
                         else:
-                            rail_road_800_orig[rsid] = nx.single_source_dijkstra_path_length(
-                                road_graph, rkey, cutoff=RAIL_COVERAGE_RADIUS_M, weight="length_m"
-                            )
+                            missing_rail_keys_orig.append(rkey)
+                if missing_rail_keys_orig:
+                    batch_800_orig = _batch_road_dijkstra_cutoff(
+                        road_graph,
+                        missing_rail_keys_orig,
+                        cutoff=RAIL_COVERAGE_RADIUS_M,
+                        weight="length_m",
+                        csr_pack=road_csr_pack,
+                    )
+                    for rkey in missing_rail_keys_orig:
+                        rail_road_800_orig[rkey[5:]] = batch_800_orig.get(rkey, {})
             covered_cnt = 0
             for o_idx, opt in enumerate(origin_proj):
                 okey = f"orig:{o_idx}"

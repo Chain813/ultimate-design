@@ -105,6 +105,16 @@ def _create_dir_link(target: Path, link: Path) -> None:
     pytest.skip("OS does not permit creating directory links")
 
 
+def _remove_dir_link(link: Path) -> None:
+    """Remove a directory symlink (POSIX/Windows) or NTFS junction cleanly."""
+    if not (link.exists() or link.is_symlink() or link.is_junction()):
+        return
+    try:
+        link.unlink()
+    except OSError:
+        os.rmdir(link)
+
+
 def test_corner_parcel_no_access_bars_entry_arrows_and_floating_icons(tmp_path: Path) -> None:
     """Corner parcel bounded by arterial (south) + branch (east):
     - Arterial corner receives ~70m no-vehicular-access clearance; branch corner receives ~30m.
@@ -569,8 +579,7 @@ def test_invalid_geometry_and_path_traversal_guards(tmp_path: Path) -> None:
             )
         assert list(outside.iterdir()) == []
     finally:
-        if link_path.exists() or link_path.is_symlink() or link_path.is_junction():
-            os.rmdir(link_path)
+        _remove_dir_link(link_path)
 
 
 def test_control_unit_sheet_store_crud_409_400_corrupt_json_and_ro_immutability(tmp_path: Path) -> None:
@@ -660,8 +669,7 @@ def test_control_unit_sheet_store_crud_409_400_corrupt_json_and_ro_immutability(
             sym_store.save_sheet(result=compiled, sheet_id="cus_sym_001")
         assert not (outside / "harness-proposals.duckdb").exists()
     finally:
-        if sym_proj.exists() or sym_proj.is_symlink() or sym_proj.is_junction():
-            os.rmdir(sym_proj)
+        _remove_dir_link(sym_proj)
 
 
 def test_b1_windows_ads_reserved_names_relative_and_dotdot_paths(tmp_path: Path) -> None:

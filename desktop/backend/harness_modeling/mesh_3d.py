@@ -23,6 +23,11 @@ from shapely.geometry import LineString, MultiPolygon, Point, Polygon, mapping
 from shapely.geometry.polygon import orient
 from shapely.ops import transform as shapely_transform, unary_union
 
+from desktop.backend.harness_core.rust_spatial_kernel import (
+    is_rust_spatial_kernel_available,
+    rust_raycast_triangles_any,
+    rust_raycast_triangles_first_hit,
+)
 from desktop.backend.harness_modeling.scene_ir import (
     MATERIAL_PALETTE,
     UrbanDesignSceneIR,
@@ -668,10 +673,15 @@ def _ray_triangles_first_hit(
     Returns `(hit_mask (M,), min_t (M,))` where `min_t` is `inf` on miss.
     """
     m = len(origins)
+    if m == 0 or len(triangles) == 0:
+        return np.zeros(m, dtype=bool), np.full(m, np.inf, dtype=np.float64)
+
+    rust_res = rust_raycast_triangles_first_hit(origins, dirs, triangles, max_t=max_t)
+    if rust_res is not None:
+        return rust_res
+
     hit_mask = np.zeros(m, dtype=bool)
     min_t = np.full(m, np.inf, dtype=np.float64)
-    if m == 0 or len(triangles) == 0:
-        return hit_mask, min_t
 
     v0 = triangles[:, 0, :]  # (T, 3)
     e1 = triangles[:, 1, :] - v0
@@ -716,11 +726,28 @@ def _raycast_mesh_list_any(
     mesh_entries: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
     *,
     max_t: float = 1e6,
+    packed_tris: np.ndarray | None = None,
 ) -> np.ndarray:
     """Check if each ray hits ANY mesh in `mesh_entries` (`[(bmin, bmax, triangles), ...]`)."""
     m = len(origins)
+    if m == 0 or (packed_tris is None and not mesh_entries):
+        return np.zeros(m, dtype=bool)
+    if packed_tris is not None and len(packed_tris) == 0:
+        return np.zeros(m, dtype=bool)
+
+    if is_rust_spatial_kernel_available():
+        tris_all = packed_tris
+        if tris_all is None:
+            valid_tris = [t for _, _, t in mesh_entries if len(t) > 0]
+            if not valid_tris:
+                return np.zeros(m, dtype=bool)
+            tris_all = valid_tris[0] if len(valid_tris) == 1 else np.concatenate(valid_tris, axis=0)
+        rust_hit = rust_raycast_triangles_any(origins, dirs, tris_all, max_t=max_t)
+        if rust_hit is not None:
+            return rust_hit
+
     hit = np.zeros(m, dtype=bool)
-    if m == 0 or not mesh_entries:
+    if not mesh_entries:
         return hit
 
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -920,6 +947,18 @@ def raytrace_scene_3d(
             proposed_mesh_entries.append(entry)
         meshes_by_bid.setdefault(str(bid), []).append(entry)
 
+    def _pack_mesh_tris(entries: list[tuple[np.ndarray, np.ndarray, np.ndarray]]) -> np.ndarray:
+        valid = [t for _, _, t in entries if len(t) > 0]
+        if not valid:
+            return np.empty((0, 3, 3), dtype=np.float64)
+        if len(valid) == 1:
+            return np.ascontiguousarray(valid[0], dtype=np.float64)
+        return np.ascontiguousarray(np.concatenate(valid, axis=0), dtype=np.float64)
+
+    bldg_all_tris = _pack_mesh_tris(bldg_mesh_entries)
+    existing_bldg_tris = _pack_mesh_tris(existing_mesh_entries)
+    proposed_bldg_tris = _pack_mesh_tris(proposed_mesh_entries)
+
     inv = Transformer.from_crs(crs_epsg, "EPSG:4326", always_xy=True).transform
     fwd = Transformer.from_crs("EPSG:4326", crs_epsg, always_xy=True).transform
 
@@ -1043,7 +1082,9 @@ def raytrace_scene_3d(
                 origins = np.repeat(pts_arr, n_sun, axis=0)
                 dirs = np.tile(sun_dir_arr, (n_pts, 1))
                 # Cast against all building meshes (points are nudged 0.15m outward from own facade)
-                blocked_mask = _raycast_mesh_list_any(origins, dirs, bldg_mesh_entries)
+                blocked_mask = _raycast_mesh_list_any(
+                    origins, dirs, bldg_mesh_entries, packed_tris=bldg_all_tris
+                )
                 blocked_2d = blocked_mask.reshape(n_pts, n_sun)
                 unobstructed_counts = np.sum(~blocked_2d, axis=1)
                 pt_hours = unobstructed_counts.astype(np.float64) * dt_h
@@ -1150,7 +1191,9 @@ def raytrace_scene_3d(
             origins = np.repeat(pts_arr, n_sun, axis=0)
             dirs = np.tile(sun_dir_arr, (n_pts, 1))
             # Reuse baseline ray hits: only raycast proposed meshes on rays unobstructed by existing context
-            base_blocked_flat = _raycast_mesh_list_any(origins, dirs, existing_mesh_entries)
+            base_blocked_flat = _raycast_mesh_list_any(
+                origins, dirs, existing_mesh_entries, packed_tris=existing_bldg_tris
+            )
             post_blocked_flat = base_blocked_flat.copy()
             if proposed_mesh_entries:
                 unblocked_idx = np.flatnonzero(~base_blocked_flat)
@@ -1159,6 +1202,7 @@ def raytrace_scene_3d(
                         origins[unblocked_idx],
                         dirs[unblocked_idx],
                         proposed_mesh_entries,
+                        packed_tris=proposed_bldg_tris,
                     )
                     post_blocked_flat[unblocked_idx[prop_hit]] = True
             base_blocked = base_blocked_flat.reshape(n_pts, n_sun)
@@ -1268,7 +1312,9 @@ def raytrace_scene_3d(
             axis=0,
         )
         svf_dirs = np.tile(sky_dirs, (n_svf, 1))
-        svf_blocked = _raycast_mesh_list_any(svf_origins, svf_dirs, bldg_mesh_entries).reshape(n_svf, n_sky)
+        svf_blocked = _raycast_mesh_list_any(
+            svf_origins, svf_dirs, bldg_mesh_entries, packed_tris=bldg_all_tris
+        ).reshape(n_svf, n_sky)
         for idx, (lx, ly) in enumerate(svf_points_local):
             unblocked_w = float(np.sum(sky_weights[~svf_blocked[idx]]))
             svf_val = round(max(0.0, min(1.0, unblocked_w / total_sky_w)), 4)

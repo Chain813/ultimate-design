@@ -9,24 +9,87 @@
 //!   3. `rs_measure_shadows_batch` — Parallel anti-solar ray-casting shadow length + confidence
 //!      photogrammetry across all extracted building components in a single FFI call.
 
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 use std::thread;
 
-fn ranges_overlap(a_addr: usize, a_bytes: usize, b_addr: usize, b_bytes: usize) -> bool {
+pub mod hydrology;
+pub mod routing;
+pub mod sunlight;
+
+pub use hydrology::{rs_d8_flow_routing, rs_priority_flood_pond_depth};
+pub use routing::{
+    rs_csr_multi_source_dijkstra_cutoff, rs_grid_lcp_corridors, rs_transit_td_dijkstra,
+};
+pub use sunlight::{
+    rs_raycast_triangles_any, rs_raycast_triangles_first_hit, rs_sunlight_25d_dual_sweep,
+};
+
+pub(crate) fn ranges_overlap(a_addr: usize, a_bytes: usize, b_addr: usize, b_bytes: usize) -> bool {
     let a_end = a_addr.saturating_add(a_bytes);
     let b_end = b_addr.saturating_add(b_bytes);
     a_addr < b_end && b_addr < a_end
 }
 
-fn checked_slice_len<T>(count: usize) -> Option<usize> {
+pub(crate) fn ptrs_overlap<A, B>(a: *const A, a_len: usize, b: *const B, b_len: usize) -> bool {
+    if a_len == 0 || b_len == 0 || a.is_null() || b.is_null() {
+        return false;
+    }
+    let a_bytes = a_len.saturating_mul(size_of::<A>());
+    let b_bytes = b_len.saturating_mul(size_of::<B>());
+    ranges_overlap(a as usize, a_bytes, b as usize, b_bytes)
+}
+
+pub(crate) fn checked_slice_len<T>(count: usize) -> Option<usize> {
     let max_elems = (isize::MAX as usize) / size_of::<T>().max(1);
     if count <= max_elems {
         Some(count)
     } else {
         None
+    }
+}
+
+/// Total-ordered wrapper for `f64` normalizing `-0.0 -> +0.0` (matching Python IEEE-754 tie semantics)
+/// and canonicalizing NaNs for panic-free `BinaryHeap` / `sort` ordering.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct OrderedF64(pub(crate) f64);
+
+impl OrderedF64 {
+    #[inline]
+    pub(crate) fn new(v: f64) -> Self {
+        if v == 0.0 {
+            Self(0.0)
+        } else if v.is_nan() {
+            Self(f64::NAN)
+        } else {
+            Self(v)
+        }
+    }
+}
+
+impl PartialEq for OrderedF64 {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0) == Ordering::Equal
+    }
+}
+
+impl Eq for OrderedF64 {}
+
+impl PartialOrd for OrderedF64 {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrderedF64 {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
     }
 }
 
@@ -468,6 +531,12 @@ pub extern "C" fn rs_kernel_version() -> i32 {
     100
 }
 
+/// Return kernel ABI version (`2` = v2 extending MBI/Moore/Shadows with Hydrology, 3D BVH, 2.5D Sunlight & Routing).
+#[no_mangle]
+pub extern "C" fn rs_kernel_abi_version() -> u32 {
+    2
+}
+
 /// C-ABI: Compute 4-direction multi-scale MBI on a `(h, w)` contiguous f32 brightness array.
 /// Returns `0` on success, `-1` on invalid pointer/dimensions/alignment/overlap/panic.
 #[no_mangle]
@@ -786,5 +855,11 @@ mod tests {
         let (len_px, conf) = measure_single_building_shadow(&labels, &shadow, &bldg, h, w, 1, 40, 55, 30, 50, 0.0, -1.0, 60);
         assert!((len_px - 18.0).abs() <= 0.5, "expected ~18 px, got {len_px}");
         assert!(conf >= 0.85, "expected high confidence, got {conf}");
+    }
+
+    #[test]
+    fn test_kernel_version_and_abi_version() {
+        assert_eq!(rs_kernel_version(), 100);
+        assert_eq!(rs_kernel_abi_version(), 2);
     }
 }
