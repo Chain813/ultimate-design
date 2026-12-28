@@ -692,6 +692,9 @@ def select_keys_to_prune(
             # Root-level file under prefix (e.g. releases/hot-update-manifest.json) -> always keep
             continue
         tag_seg, remainder = rel.split("/", 1)
+        if tag_seg == "runtime":
+            # Decoupled Python + DuckDB runtime packs are managed independently by tools/runtime_pack.py
+            continue
         scoped.append((tag_seg, remainder, {"key": key, "size": int(obj.get("size") or 0)}))
         if tag_seg != clean_tag:
             other_tags.add(tag_seg)

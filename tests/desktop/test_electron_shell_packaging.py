@@ -32,9 +32,12 @@ def _asar_index(path, filenames):
 
 def test_shell_module_closure_requires_close_guard(tmp_path: Path):
     asar = tmp_path / "app.asar"
-    modules = {"main.cjs", "preload.cjs", "hotUpdater.cjs", "urbanDrawAuth.cjs"}
+    modules = {"main.cjs", "preload.cjs", "hotUpdater.cjs", "urbanDrawAuth.cjs", "runtimeManager.cjs"}
     _asar_index(asar, modules)
     with pytest.raises(RuntimeError, match="closeGuard"):
+        verify_packaged_electron_shell(asar, ELECTRON_DIR)
+    _asar_index(asar, (modules - {"runtimeManager.cjs"}) | {"closeGuard.cjs"})
+    with pytest.raises(RuntimeError, match="runtimeManager"):
         verify_packaged_electron_shell(asar, ELECTRON_DIR)
     _asar_index(asar, modules | {"closeGuard.cjs"})
     verify_packaged_electron_shell(asar, ELECTRON_DIR)
@@ -144,6 +147,8 @@ def test_sync_release_to_oss_pruning_keeps_latest_and_protects_live_assets():
     objects = [
         {"key": "gis-data/catalog.json", "size": 100},
         {"key": "releases/hot-update-manifest.json", "size": 894},
+        {"key": "releases/runtime/UltimateDESIGN-Runtime-py313-win64-abcdef012345.tar.gz", "size": 380_000_000},
+        {"key": "releases/runtime/runtime-manifest-py313-win64-abcdef012345.json", "size": 700},
         {"key": "releases/v7.3.9/UltimateDESIGN-Setup-7.3.9-x64.exe", "size": 580_000_000},
         {"key": "releases/v7.3.9/SHA256SUMS.txt", "size": 200},
         {"key": "releases/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe", "size": 611_000_000},
@@ -177,6 +182,8 @@ def test_sync_release_to_oss_pruning_keeps_latest_and_protects_live_assets():
     assert "releases/v7.5.0/hot-update-manifest.json" not in pruned_v750
     assert "releases/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe" in pruned_v750
     assert "releases/v7.3.9/UltimateDESIGN-Setup-7.3.9-x64.exe" in pruned_v750
+    assert "releases/runtime/UltimateDESIGN-Runtime-py313-win64-abcdef012345.tar.gz" not in pruned_v750
+    assert "releases/runtime/runtime-manifest-py313-win64-abcdef012345.json" not in pruned_v750
 
     # keep_versions=1 on v7.4.0 -> also prunes superseded hot.1 / hot.2 inside v7.4.0 while keeping active hot.3
     pruned_v740 = [
@@ -265,4 +272,36 @@ def test_nsis_packaging_direct_extract_and_upgrade_in_place_config():
     assert "!macro customInstall" in nsh
     assert "!pragma warning disable 6010" in nsh
     assert "APP_INSTALLER_STORE_FILE" in nsh
+    assert ".ud-runtime-preserve" in nsh
+    assert "runtimeManager.cjs" in pkg["build"]["files"]
+
+
+def test_runtime_pack_id_determinism_and_manifest_generation(tmp_path: Path):
+    from tools.runtime_pack import build_runtime_pack, compute_runtime_id
+
+    rid1 = compute_runtime_id(REPO_ROOT)
+    rid2 = compute_runtime_id(REPO_ROOT)
+    assert rid1 == rid2
+    assert rid1.startswith("py313-win64-")
+    assert len(rid1.split("-")[-1]) == 12
+
+    fake_rt = tmp_path / "rt"
+    (fake_rt / "python").mkdir(parents=True)
+    (fake_rt / "python" / "python.exe").write_bytes(b"MZ" + b"0" * 128)
+    (fake_rt / "duckdb_extensions").mkdir(parents=True)
+    (fake_rt / "duckdb_extensions" / "spatial.duckdb_extension").write_bytes(b"EXT")
+
+    out_dir = tmp_path / "out"
+    archive_path, manifest_path, manifest = build_runtime_pack(
+        runtime_dir=fake_rt,
+        out_dir=out_dir,
+        runtime_id=rid1,
+    )
+    assert archive_path.is_file()
+    assert manifest_path.is_file()
+    assert manifest["runtimeId"] == rid1
+    assert len(manifest["sha256"]) == 64
+    assert manifest["bytes"] == archive_path.stat().st_size
+    assert manifest["downloadUrl"].startswith("https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/runtime/")
+    assert manifest["mirrors"][0].startswith("https://github.com/Chain813/ultimate-design/releases/download/runtime-")
 

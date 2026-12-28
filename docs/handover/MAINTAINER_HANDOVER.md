@@ -25,7 +25,11 @@ npm --prefix desktop/electron ci
 .\.venv\Scripts\python.exe tools/build_desktop_release.py --target dir
 ```
 
-[完整打包脚本](../../tools/build_desktop_release.py)接受 `dir`、`nsis` 和 `all`。先检查 `release/win-unpacked/`，再按需要构建安装器。确认嵌入 Python、空间扩展、Rust 内核、示范缓存、前端及片头资源均可读取。当前文档复制范围包含根目录 `LICENSE`、`SKILLS.md`、文档索引、现状页、`handover/` 和 `practitioner/`。仓库链接与附加手册可能只在源码中存在。
+[完整打包脚本](../../tools/build_desktop_release.py)接受 `dir`、`nsis` 和 `all`，并支持两种运行时封装模式：
+- `--runtime-mode slim`（CI 默认）：仅内置 `runtime-manifest.json`，生成约 170–190 MB 的轻量化极速安装器（~690 个文件，常规发版 2 分钟内完成）；客户端首次启动时由 [runtimeManager.cjs](../../desktop/electron/runtimeManager.cjs) 自动从阿里云北京 OSS（失败回退 GitHub Releases）断点续传拉取并强校验一次独立的 Python 3.13 + DuckDB 空间算力运行时包，直接解压到用户所选安装盘（`resources/runtime-packs/<runtimeId>`），后续永久离线运行且客户端大版本原地升级时通过同盘重命名零拷贝保留该运行时。
+- `--runtime-mode bundled`（本地默认 / 离线合体包）：直接将便携 Python 3.13 与 DuckDB 空间扩展完整打入安装器，适用于纯断网实验室分发。
+
+独立运行时包由 [runtime_pack.py](../../tools/runtime_pack.py) 根据 `requirements.lock.txt` 生成确定性 `runtimeId`，仅在 Python 依赖锁文件变更时由 `release.yml` 的 `runtime-pack` 作业重建并同步至阿里云北京 OSS（`releases/runtime/`）与 GitHub 预发布回退标签（`runtime-<runtimeId>`）。当前文档复制范围包含根目录 `LICENSE`、`SKILLS.md`、文档索引、现状页、`handover/` 和 `practitioner/`。仓库链接与附加手册可能只在源码中存在。
 
 [增量打包脚本](../../tools/build_hot_bundle.py)读取已有前端构建，以下是本地试包参数示例，版本号仅示意。
 
@@ -55,15 +59,15 @@ $env:OSS_ACCESS_KEY_SECRET = "<your-ak-secret>"
 
 [CI](../../.github/workflows/ci.yml)对主分支推送及拉取请求运行代码检查、测试和基础诊断。[Release](../../.github/workflows/release.yml)使用标签或手动触发。普通主分支提交不生成安装器。
 
-| 触发 | 源码骨架 | 热更新 | Windows 安装器 |
-| --- | --- | --- | --- |
-| 常规 `v*` 标签 | 是 | 是 | 是 |
-| `hot-*` 或含 `-hot` 的 `v*` 标签 | 否 | 是 | 否 |
-| 手动 `all` | 是 | 是 | 是 |
-| 手动 `hot-only` | 否 | 是 | 否 |
-| 手动 `full-only` | 否 | 否 | 是 |
+| 触发 | 源码骨架 | 热更新 | Windows 安装器 | 运行时包 (`runtime-pack`) |
+| --- | --- | --- | --- | --- |
+| 手动 `all`（默认 `slim`） | 是 | 是 | 是（~180 MB 轻量化） | 按 `requirements.lock.txt` 哈希自动探测，线上已存在则跳过 |
+| 手动 `hot-only` | 否 | 是 | 否 | 跳过 |
+| 手动 `full-only` | 否 | 否 | 是 | 仅在 `slim` 且线上缺失时构建 |
+| 手动 `runtime-only` | 否 | 否 | 否 | 强制重建并发布到 OSS + GitHub |
+| 手动 `sync-oss-only` | 否 | 否 | 否 | 跳过 |
 
-手动构建可将 `tag` 留空，先检查构建结果。指定标签或推送匹配标签可能上传发布附件。已有同名安装器时工作流可跳过重建，检查 `force_rebuild` 的实际设置。手动设置 `bundle_version` 可避免将标签文本误用为补丁版本。
+手动构建可将 `tag` 留空（自动对齐当前壳版本），默认开启 `publish_to_release=true` 由 GitHub Actions 节点在 OSS 同步核验通过后直接推送至对应 GitHub Release，无需本地二次上传。手动设置 `bundle_version` 可避免将标签文本误用为补丁版本。
 
 ## 发布前后核对
 

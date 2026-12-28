@@ -426,6 +426,41 @@ def verify_staged_runtime_dependencies(
     print(f"[BUILD] Verified staged Python runtime ({len(required_imports)} core packages + 15/88 Harness catalog + DCC bridges)")
 
 
+def stage_slim_runtime_manifest(manifest_path: Path | None = None) -> Path:
+    """Stage ONLY `runtime-manifest.json` into `bundled/runtime/` for fast slim installers (~160 MB)."""
+    if BUNDLED_RUNTIME.exists():
+        shutil.rmtree(BUNDLED_RUNTIME)
+    BUNDLED_RUNTIME.mkdir(parents=True, exist_ok=True)
+    dst = BUNDLED_RUNTIME / "runtime-manifest.json"
+
+    if manifest_path is not None and manifest_path.is_file():
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        dst.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"[BUILD] Staged slim runtime manifest from {manifest_path} (runtimeId={data.get('runtimeId')})")
+        return dst
+
+    from tools.runtime_pack import check_runtime_live, compute_runtime_id
+
+    runtime_id = compute_runtime_id(REPO_ROOT)
+    live = check_runtime_live(runtime_id)
+    if live is None:
+        raise RuntimeError(
+            f"Decoupled runtime pack {runtime_id} is not yet live on OSS/GitHub. "
+            "Run `release.yml` with release_mode=runtime-only (or build & upload tools/runtime_pack.py) first, "
+            "or pass --runtime-mode bundled to build an offline mega-bundle."
+        )
+    dst.write_text(json.dumps(live, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"[BUILD] Staged live slim runtime manifest (runtimeId={runtime_id}, {live['bytes'] / 1024 / 1024:.1f} MB pack)")
+    return dst
+
+
+def verify_staged_workspace_assets(workspace_dir: Path) -> None:
+    missing_assets = [rel for rel in REQUIRED_WORKSPACE_FILES if not (workspace_dir / rel).is_file()]
+    if missing_assets:
+        raise RuntimeError(f"Staged workspace missing required assets: {', '.join(missing_assets)}")
+    print(f"[BUILD] Verified staged workspace assets ({len(REQUIRED_WORKSPACE_FILES)} critical files present)")
+
+
 def run_electron_builder(target: str) -> None:
     eb_bin = ELECTRON_DIR / "node_modules" / ".bin" / ("electron-builder.cmd" if os.name == "nt" else "electron-builder")
     if not eb_bin.exists():
@@ -544,6 +579,17 @@ def main() -> int:
         help="复用已同步的 desktop/electron/bundled/runtime",
     )
     parser.add_argument(
+        "--runtime-mode",
+        choices=["slim", "bundled"],
+        default="bundled",
+        help="运行时打包模式: slim (解耦底座 ~160 MB 极速构建, 首次启动自动拉取北京 OSS 运行时) 或 bundled (全离线合体包)",
+    )
+    parser.add_argument(
+        "--runtime-manifest",
+        default="",
+        help="slim 模式下指定本地 runtime-manifest.json 路径（留空则自动按当前 requirements.lock.txt 从北京 OSS 拉取）",
+    )
+    parser.add_argument(
         "--python-dir",
         default=None,
         help="可选：显式指定待内嵌的 Windows Python 根目录（默认优先 WinPython/python，回退 sys.base_prefix）",
@@ -551,14 +597,18 @@ def main() -> int:
     args = parser.parse_args()
 
     print("=" * 74)
-    print(f"  UltimateDESIGN v{APP_VERSION} Zero-Omission All-in-One Standalone Release Compiler")
+    print(f"  UltimateDESIGN v{APP_VERSION} Desktop Release Compiler (runtime_mode={args.runtime_mode})")
     print("=" * 74)
 
     build_frontend(skip=args.skip_frontend)
     sync_frontend_into_electron()
     stage_standalone_workspace()
-    stage_standalone_runtime(skip_sync=args.skip_runtime_sync, python_dir=args.python_dir)
-    verify_staged_runtime_dependencies(BUNDLED_RUNTIME / "python" / "python.exe", BUNDLED_WORKSPACE)
+    if args.runtime_mode == "slim":
+        stage_slim_runtime_manifest(Path(args.runtime_manifest).resolve() if args.runtime_manifest else None)
+        verify_staged_workspace_assets(BUNDLED_WORKSPACE)
+    else:
+        stage_standalone_runtime(skip_sync=args.skip_runtime_sync, python_dir=args.python_dir)
+        verify_staged_runtime_dependencies(BUNDLED_RUNTIME / "python" / "python.exe", BUNDLED_WORKSPACE)
     run_electron_builder(args.target)
 
     unpacked_exe = RELEASE_DIR / "win-unpacked" / "UltimateDESIGN.exe"

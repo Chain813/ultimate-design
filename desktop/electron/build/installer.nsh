@@ -39,8 +39,17 @@
     ${endIf}
   !macroend
 
-  ; Reclaim electron-builder's unused cached installer copy on C: drive.
+  ; Restore preserved decoupled Python runtime packs back into the upgraded app directory
+  ; (instant same-drive NTFS rename, 0 bytes copied) and reclaim electron-builder's unused
+  ; cached installer copy on C: drive.
   !macro customInstall
+    ${if} ${FileExists} "$INSTDIR\..\.ud-runtime-preserve\*.*"
+      CreateDirectory "$INSTDIR\resources"
+      RMDir /r "$INSTDIR\resources\runtime-packs"
+      Rename "$INSTDIR\..\.ud-runtime-preserve" "$INSTDIR\resources\runtime-packs"
+      ClearErrors
+    ${endif}
+
     !ifdef APP_INSTALLER_STORE_FILE
       ${if} $installMode == "all"
         SetShellVarContext current
@@ -60,6 +69,15 @@
   ; when customRemoveFiles replaces them with fast same-drive removal.
   !pragma warning disable 6010
   !macro customRemoveFiles
+    ${if} ${isUpdated}
+      ; Preserve decoupled Python runtime packs on the SAME drive (instant NTFS rename)
+      ; so shell upgrades never force re-downloading or re-copying the 1.1 GB Python runtime.
+      ${if} ${FileExists} "$INSTDIR\resources\runtime-packs\*.*"
+        RMDir /r "$INSTDIR\..\.ud-runtime-preserve"
+        Rename "$INSTDIR\resources\runtime-packs" "$INSTDIR\..\.ud-runtime-preserve"
+        ClearErrors
+      ${endif}
+    ${endif}
     SetOutPath $TEMP
     RMDir /r "$INSTDIR"
     ClearErrors

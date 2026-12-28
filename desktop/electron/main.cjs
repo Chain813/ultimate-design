@@ -21,6 +21,7 @@ const crypto = require("crypto");
 const { pathToFileURL } = require("url");
 const { spawn, execSync } = require("child_process");
 const hotUpdater = require("./hotUpdater.cjs");
+const runtimeManager = require("./runtimeManager.cjs");
 const urbanDrawAuth = require("./urbanDrawAuth.cjs");
 const { createWindowCloseGuard } = require("./closeGuard.cjs");
 
@@ -174,6 +175,11 @@ if (!gotSingleInstanceLock) {
 
 const repoRoot = resolveWorkspaceRoot();
 let activeHotBundle = null;
+let activeRuntime = null;
+let activeRuntimeManifest = null;
+let runtimeBootstrapAbortController = null;
+let runtimeBootstrapInFlight = false;
+let runtimeBootstrapHasCustomProtocol = false;
 let autoUpdateState = {
   phase: "idle",
   currentVersion: "",
@@ -348,7 +354,23 @@ function discoverSidecarCommand(port) {
     }
   }
 
-  // Tier 2: Bundled portable Python / WinPython
+  // Tier 2: Decoupled runtime pack or bundled portable Python / WinPython
+  if (activeRuntime && activeRuntime.pythonExe && fs.existsSync(activeRuntime.pythonExe)) {
+    sidecarMode = activeRuntime.mode === "runtime-pack" ? "runtime-pack-python" : "embedded-python";
+    return {
+      command: activeRuntime.pythonExe,
+      args: [
+        "-m",
+        "uvicorn",
+        "desktop.backend.main:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(port),
+      ],
+    };
+  }
+
   const pythonCandidates = [
     path.join(process.resourcesPath || "", "runtime", "python", "python.exe"),
     path.join(exeDir, "WinPython", "python", "python.exe"),
@@ -476,7 +498,10 @@ function spawnSidecar(port, options = {}) {
   const pythonPort = gatewayBin ? backendPort : port;
   const { command, args } = discoverSidecarCommand(pythonPort);
   const writableUserDir = resolveWritableUserDataDir();
-  const bundledDuckdbExt = path.join(process.resourcesPath || "", "runtime", "duckdb_extensions");
+  const bundledDuckdbExt =
+    (activeRuntime && activeRuntime.duckdbExtDir && fs.existsSync(activeRuntime.duckdbExtDir)
+      ? activeRuntime.duckdbExtDir
+      : "") || path.join(process.resourcesPath || "", "runtime", "duckdb_extensions");
   const pythonPathEntries = [];
   if (activeHotBundle && activeHotBundle.workspaceDir && fs.existsSync(activeHotBundle.workspaceDir)) {
     pythonPathEntries.push(activeHotBundle.workspaceDir);
@@ -630,6 +655,106 @@ function getRuntimeConfigObject() {
     unlockFps: Boolean(desktopPrefs.unlockFps),
     displayRefreshHz: primaryDisplay?.displayFrequency || 60,
   };
+}
+
+function buildRuntimeBootstrapSplashDataUrl(manifest) {
+  const totalMb = manifest?.bytes ? (manifest.bytes / 1024 / 1024).toFixed(1) : "";
+  const rtLabel = manifest?.runtimeId || "py313";
+  const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>UltimateDESIGN · 首次环境初始化</title>
+<style>
+  body {
+    margin: 0; height: 100vh; display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    background: #f5f5f7; color: #1d1d1f;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    user-select: none;
+  }
+  .card {
+    background: #ffffff; border: 1px solid rgba(0,0,0,0.08); border-radius: 20px;
+    padding: 36px 44px; box-shadow: 0 20px 50px rgba(0,0,0,0.07);
+    text-align: center; width: 460px; max-width: calc(100vw - 48px);
+  }
+  .badge {
+    display: inline-block; padding: 4px 12px; border-radius: 999px;
+    background: rgba(0,113,227,0.1); color: #0071e3;
+    font-size: 12px; font-weight: 600; margin-bottom: 14px;
+  }
+  h1 { margin: 0 0 8px 0; font-size: 20px; font-weight: 700; color: #1d1d1f; }
+  .sub { margin: 0 0 22px 0; font-size: 13px; color: #515154; line-height: 1.6; }
+  .bar-wrap { height: 8px; border-radius: 999px; background: rgba(0,0,0,0.07); overflow: hidden; margin-bottom: 10px; }
+  .bar { height: 100%; width: 4%; background: #0071e3; border-radius: 999px; transition: width 0.18s ease; }
+  .meta { display: flex; justify-content: space-between; font-size: 12px; color: #6e6e73; font-variant-numeric: tabular-nums; }
+  .err { margin-top: 14px; padding: 10px 12px; border-radius: 10px; background: rgba(215,0,21,0.08); color: #d70015; font-size: 12px; text-align: left; display: none; word-break: break-word; }
+  .actions { margin-top: 18px; display: none; justify-content: center; gap: 10px; }
+  button {
+    height: 34px; padding: 0 16px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
+    cursor: pointer; border: 1px solid rgba(0,0,0,0.12); background: #fff; color: #1d1d1f;
+  }
+  button.primary { background: #0071e3; border-color: #0071e3; color: #fff; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">首次启动 · 一次性空间算力运行时配置</div>
+    <h1>正在准备本地空间算力引擎</h1>
+    <p class="sub" id="msg">正在连接国内高速源拉取 Python 3.13 + DuckDB 空间底座（${rtLabel}${totalMb ? " · 约 " + totalMb + " MB" : ""}），完成后永久离线可用，后续升级客户端无需重下。</p>
+    <div class="bar-wrap"><div class="bar" id="bar"></div></div>
+    <div class="meta">
+      <span id="bytes">准备中…</span>
+      <span id="pct">0%</span>
+    </div>
+    <div class="err" id="err"></div>
+    <div class="actions" id="actions">
+      <button class="primary" id="retryBtn">重试下载</button>
+      <button id="importBtn">导入本地离线运行时包 (.tar.gz)</button>
+    </div>
+  </div>
+  <script>
+    const bar = document.getElementById("bar");
+    const msg = document.getElementById("msg");
+    const bytesEl = document.getElementById("bytes");
+    const pctEl = document.getElementById("pct");
+    const errEl = document.getElementById("err");
+    const actionsEl = document.getElementById("actions");
+    const fmtMb = (b) => (b / 1024 / 1024).toFixed(1) + " MB";
+    if (window.udDesktop && window.udDesktop.onRuntimeBootstrapState) {
+      window.udDesktop.onRuntimeBootstrapState((st) => {
+        if (st.message) msg.textContent = st.message;
+        const p = Math.max(2, Math.min(100, Math.round(st.percent || 0)));
+        bar.style.width = p + "%";
+        pctEl.textContent = p + "%";
+        if (st.totalBytes > 0) {
+          const speed = st.speedBytesPerSec > 0 ? " · " + (st.speedBytesPerSec / 1024 / 1024).toFixed(1) + " MB/s" : "";
+          bytesEl.textContent = fmtMb(st.receivedBytes || 0) + " / " + fmtMb(st.totalBytes) + speed;
+        } else if (st.phase) {
+          bytesEl.textContent = st.phase === "extracting" ? "正在解压到安装盘…" : st.phase === "verifying" ? "SHA-256 校验中…" : "连接中…";
+        }
+        if (st.phase === "error") {
+          errEl.style.display = "block";
+          errEl.textContent = st.error || "初始化失败，请检查网络或导入本地离线包";
+          actionsEl.style.display = "flex";
+        } else {
+          errEl.style.display = "none";
+          actionsEl.style.display = "none";
+        }
+      });
+    }
+    document.getElementById("retryBtn").onclick = () => {
+      errEl.style.display = "none";
+      actionsEl.style.display = "none";
+      window.udDesktop && window.udDesktop.retryRuntimeBootstrap && window.udDesktop.retryRuntimeBootstrap();
+    };
+    document.getElementById("importBtn").onclick = () => {
+      window.udDesktop && window.udDesktop.importLocalRuntimePack && window.udDesktop.importLocalRuntimePack();
+    };
+  </script>
+</body>
+</html>`;
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
 }
 
 function buildLoadingSplashDataUrl(message) {
@@ -1479,11 +1604,40 @@ function registerIpcHandlers() {
   ipcMain.handle("ud:relaunchApp", async () => {
     windowCloseGuard.allowImmediateExit();
     isQuitting = true;
+    if (runtimeBootstrapAbortController) runtimeBootstrapAbortController.abort();
     urbanDrawAuthManager.cleanup();
     stopSidecar();
     app.relaunch();
     app.exit(0);
     return true;
+  });
+
+  ipcMain.handle("ud:retryRuntimeBootstrap", async () => {
+    if (!activeRuntimeManifest || runtimeBootstrapInFlight) {
+      return { ok: false };
+    }
+    void runRuntimeBootstrapAndLaunch(runtimeBootstrapHasCustomProtocol, activeRuntimeManifest);
+    return { ok: true };
+  });
+
+  ipcMain.handle("ud:importLocalRuntimePack", async () => {
+    if (!activeRuntimeManifest || runtimeBootstrapInFlight) {
+      return { ok: false, canceled: true };
+    }
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: `选择离线空间算力运行时包 (${activeRuntimeManifest.archiveName})`,
+      filters: [{ name: "UltimateDESIGN 运行时包 (*.tar.gz)", extensions: ["gz", "tgz"] }],
+      properties: ["openFile"],
+    });
+    if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
+      return { ok: false, canceled: true };
+    }
+    void runRuntimeBootstrapAndLaunch(
+      runtimeBootstrapHasCustomProtocol,
+      activeRuntimeManifest,
+      res.filePaths[0]
+    );
+    return { ok: true, canceled: false };
   });
 }
 
@@ -1491,7 +1645,115 @@ function registerIpcHandlers() {
 // 4. Main Window Bootstrap
 // ============================================================================
 
-async function createMainWindow(hasCustomProtocol) {
+async function startSidecarServices() {
+  const gatewayBin = discoverRustGatewayBinary();
+  if (gatewayBin) {
+    const [gwPort, pyPort] = await allocateDistinctLoopbackPorts(2);
+    sidecarPort = gwPort;
+    pythonBackendPort = pyPort;
+    spawnSidecar(sidecarPort, { gatewayBin, backendPort: pythonBackendPort });
+  } else {
+    sidecarPort = await allocateFreeLoopbackPort();
+    pythonBackendPort = 0;
+    spawnSidecar(sidecarPort);
+  }
+}
+
+function emitRuntimeBootstrapState(payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("ud:runtime-bootstrap-state", payload);
+  }
+}
+
+async function finishBootIntoStudio(hasCustomProtocol) {
+  if (!mainWindow || mainWindow.isDestroyed() || isQuitting) return;
+  const hotBundleSupportsEarlyOpen =
+    Boolean(activeHotBundle?.bundleVersion) &&
+    hotUpdater.compareVersions(activeHotBundle.bundleVersion, "7.3.0") >= 0;
+  const openEarly =
+    hasCustomProtocol && (!activeHotBundle?.frontendDir || hotBundleSupportsEarlyOpen);
+  const pageUrl = hasCustomProtocol
+    ? "app://ultimatedesign/index.html"
+    : `http://127.0.0.1:${sidecarPort}/?token=${encodeURIComponent(sessionToken)}`;
+  sidecarHealth = waitForSidecarHealth(() => sidecarPort, 45000).then(async (ok) => {
+    if (ok && gatewayProc) {
+      gatewayReady = true;
+    }
+    if (ok && !isQuitting) {
+      await urbanDrawAuthManager.syncPersistedSessionToSidecar().catch(() => {});
+    }
+    return ok;
+  });
+  pythonSidecarHealth =
+    pythonBackendPort > 0
+      ? waitForSidecarHealth(pythonBackendPort, 45000).catch(() => false)
+      : sidecarHealth;
+  await Promise.all([
+    sidecarHealth,
+    mainWindow.loadURL(openEarly ? pageUrl : buildLoadingSplashDataUrl("正在准备工作台…")),
+  ]);
+  if (!mainWindow || mainWindow.isDestroyed() || isQuitting) return;
+  if (!openEarly) await mainWindow.loadURL(pageUrl);
+  if (desktopPrefs.autoUpdateEnabled) {
+    setTimeout(() => {
+      void runBackgroundAutoUpdate(false);
+    }, 2500).unref();
+  }
+}
+
+async function runRuntimeBootstrapAndLaunch(hasCustomProtocol, manifest, localArchivePath = "") {
+  if (runtimeBootstrapInFlight || isQuitting) return;
+  runtimeBootstrapInFlight = true;
+  const ctrl = new AbortController();
+  runtimeBootstrapAbortController = ctrl;
+  try {
+    const fetcher =
+      electronNet && typeof electronNet.fetch === "function"
+        ? (...args) => electronNet.fetch(...args)
+        : globalThis.fetch;
+    activeRuntime = localArchivePath
+      ? await runtimeManager.importLocalRuntimeArchive({
+          archivePath: localArchivePath,
+          manifest,
+          resourcesPath: process.resourcesPath,
+          userDataDir: app.getPath("userData"),
+          onProgress: (st) => emitRuntimeBootstrapState(st),
+        })
+      : await runtimeManager.ensureRuntimePack({
+          manifest,
+          resourcesPath: process.resourcesPath,
+          userDataDir: app.getPath("userData"),
+          fetchImpl: fetcher,
+          signal: ctrl.signal,
+          onProgress: (st) => emitRuntimeBootstrapState(st),
+        });
+    if (isQuitting || !mainWindow || mainWindow.isDestroyed()) return;
+    emitRuntimeBootstrapState({
+      phase: "ready",
+      percent: 100,
+      receivedBytes: manifest.bytes,
+      totalBytes: manifest.bytes,
+      message: "空间算力运行时就绪，正在启动工作站…",
+    });
+    await startSidecarServices();
+    await finishBootIntoStudio(hasCustomProtocol);
+  } catch (err) {
+    if (isQuitting) return;
+    emitRuntimeBootstrapState({
+      phase: "error",
+      percent: 0,
+      error: err instanceof Error ? err.message : String(err),
+      message: "空间算力运行时准备未完成，可点击重试（支持断点续传）或导入本地离线运行时包。",
+    });
+  } finally {
+    runtimeBootstrapInFlight = false;
+    if (runtimeBootstrapAbortController === ctrl) {
+      runtimeBootstrapAbortController = null;
+    }
+  }
+}
+
+async function createMainWindow(hasCustomProtocol, needsRuntimeBootstrap = false) {
   const saved = desktopPrefs.windowBounds || { width: 1600, height: 980 };
   mainWindow = new BrowserWindow({
     width: Math.max(1280, saved.width || 1600),
@@ -1522,40 +1784,13 @@ async function createMainWindow(hasCustomProtocol) {
   });
 
   try {
-    // Bundled UI and v7.3.0+ hot bundles can display the intro independently of the backend.
-    // Older hot bundles and the HTTP fallback still need a healthy sidecar on load.
-    const hotBundleSupportsEarlyOpen =
-      Boolean(activeHotBundle?.bundleVersion) &&
-      hotUpdater.compareVersions(activeHotBundle.bundleVersion, "7.3.0") >= 0;
-    const openEarly =
-      hasCustomProtocol && (!activeHotBundle?.frontendDir || hotBundleSupportsEarlyOpen);
-    const pageUrl = hasCustomProtocol
-      ? "app://ultimatedesign/index.html"
-      : `http://127.0.0.1:${sidecarPort}/?token=${encodeURIComponent(sessionToken)}`;
-    sidecarHealth = waitForSidecarHealth(() => sidecarPort, 45000).then(async (ok) => {
-      if (ok && gatewayProc) {
-        gatewayReady = true;
-      }
-      if (ok && !isQuitting) {
-        await urbanDrawAuthManager.syncPersistedSessionToSidecar().catch(() => {});
-      }
-      return ok;
-    });
-    pythonSidecarHealth =
-      pythonBackendPort > 0
-        ? waitForSidecarHealth(pythonBackendPort, 45000).catch(() => false)
-        : sidecarHealth;
-    await Promise.all([
-      sidecarHealth,
-      mainWindow.loadURL(openEarly ? pageUrl : buildLoadingSplashDataUrl("正在准备工作台…")),
-    ]);
-    if (!mainWindow || mainWindow.isDestroyed() || isQuitting) return;
-    if (!openEarly) await mainWindow.loadURL(pageUrl);
-    if (desktopPrefs.autoUpdateEnabled) {
-      setTimeout(() => {
-        void runBackgroundAutoUpdate(false);
-      }, 2500).unref();
+    if (needsRuntimeBootstrap && activeRuntimeManifest) {
+      runtimeBootstrapHasCustomProtocol = hasCustomProtocol;
+      await mainWindow.loadURL(buildRuntimeBootstrapSplashDataUrl(activeRuntimeManifest));
+      void runRuntimeBootstrapAndLaunch(hasCustomProtocol, activeRuntimeManifest);
+      return;
     }
+    await finishBootIntoStudio(hasCustomProtocol);
   } catch (err) {
     if (!mainWindow || mainWindow.isDestroyed() || isQuitting) return;
     await mainWindow.loadURL(
@@ -1581,21 +1816,27 @@ if (gotSingleInstanceLock) {
       app.getPath("userData"),
       app.getVersion()
     );
+    activeRuntimeManifest = app.isPackaged
+      ? runtimeManager.readRuntimeManifest(process.resourcesPath)
+      : null;
+    activeRuntime = app.isPackaged
+      ? runtimeManager.findReadyRuntime(
+          process.resourcesPath,
+          app.getPath("userData"),
+          activeRuntimeManifest
+        )
+      : null;
+    const needsRuntimeBootstrap = Boolean(
+      app.isPackaged && activeRuntimeManifest && !activeRuntime
+    );
+
     const hasCustomProtocol = registerDesktopAppProtocol();
     registerIpcHandlers();
     buildNativeApplicationMenu();
-    const gatewayBin = discoverRustGatewayBinary();
-    if (gatewayBin) {
-      const [gwPort, pyPort] = await allocateDistinctLoopbackPorts(2);
-      sidecarPort = gwPort;
-      pythonBackendPort = pyPort;
-      spawnSidecar(sidecarPort, { gatewayBin, backendPort: pythonBackendPort });
-    } else {
-      sidecarPort = await allocateFreeLoopbackPort();
-      pythonBackendPort = 0;
-      spawnSidecar(sidecarPort);
+    if (!needsRuntimeBootstrap) {
+      await startSidecarServices();
     }
-    await createMainWindow(hasCustomProtocol);
+    await createMainWindow(hasCustomProtocol, needsRuntimeBootstrap);
   });
 }
 
@@ -1605,6 +1846,7 @@ app.on("before-quit", (event) => {
 
 app.on("will-quit", () => {
   isQuitting = true;
+  if (runtimeBootstrapAbortController) runtimeBootstrapAbortController.abort();
   urbanDrawAuthManager.cleanup();
   stopSidecar();
 });

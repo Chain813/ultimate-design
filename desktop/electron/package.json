@@ -29,6 +29,7 @@
     "files": [
       "main.cjs",
       "hotUpdater.cjs",
+      "runtimeManager.cjs",
       "urbanDrawAuth.cjs",
       "closeGuard.cjs",
       "preload.cjs",

@@ -14,7 +14,7 @@
 
 1. **国内校园网与个人网络推荐优先使用阿里云北京 OSS 直连**：直接下载 [UltimateDESIGN-Setup-7.4.0-x64.exe（国内直连）](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe) 与 [SHA256SUMS.txt](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/SHA256SUMS.txt)。海外或备用通道可打开 [GitHub Releases](https://github.com/Chain813/ultimate-design/releases) 展开对应版本附件。仅含热更新 ZIP 的发布记录需要已有兼容桌面程序，首次安装请使用 `UltimateDESIGN-Setup-…-x64.exe`。
 2. 如有同版 `SHA256SUMS.txt`，可在下载目录用 `Get-FileHash -Algorithm SHA256 -Path .\UltimateDESIGN-Setup-*-x64.exe` 逐个核对文件名和摘要。
-3. 运行安装器，选择目录，打开 UltimateDESIGN。安装器包含桌面壳和 Python 运行环境。进入开场后可点「跳过」，也可勾选「下次跳过开场」。工具栏可重播。
+3. 运行安装器，首次安装可自由选择安装盘符与目录（如 `D:\` 或 `E:\`），后续版本升级会自动跳过路径选择并原地覆盖到原目录。轻量化安装器首次启动时会自动从阿里云北京 OSS 国内直连源（支持断点续传、SHA-256 校验与本地 `.tar.gz` 离线导入）一次性拉取 Python 3.13 + DuckDB 空间算力底座到所选安装盘；完成后永久离线可用，后续客户端大版本升级也无需重复下载运行时。进入开场后可点「跳过」，也可勾选「下次跳过开场」。工具栏可重播。
 
 ### 从源码启动
 

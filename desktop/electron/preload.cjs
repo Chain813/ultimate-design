@@ -74,6 +74,18 @@ contextBridge.exposeInMainWorld("udDesktop", {
   },
 
   /**
+   * Decoupled Spatial Runtime Pack Bootstrap APIs (slim installer first-launch setup)
+   */
+  onRuntimeBootstrapState: (callback) => {
+    if (typeof callback !== "function") return () => {};
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on("ud:runtime-bootstrap-state", handler);
+    return () => ipcRenderer.removeListener("ud:runtime-bootstrap-state", handler);
+  },
+  retryRuntimeBootstrap: () => ipcRenderer.invoke("ud:retryRuntimeBootstrap"),
+  importLocalRuntimePack: () => ipcRenderer.invoke("ud:importLocalRuntimePack"),
+
+  /**
    * Opens native OS file picker and returns array of absolute file paths
    */
   pickFile: (options = {}) => ipcRenderer.invoke("ud:pickFile", options),

@@ -1,15 +1,15 @@
 name: Release candidate artifacts
 
-# Build only. Promote independently reviewed assets through a draft release.
+# Decoupled runtime + fast slim Windows installer + automatic China OSS & GitHub Release sync.
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Artifact URL label (default: v + checked-out version; never creates a release)'
+        description: 'Release tag label (default: v + checked-out version)'
         required: false
         type: string
       release_mode:
-        description: 'Artifacts: all, hot-only, full-only, or sync-oss-only'
+        description: 'Mode: all, hot-only, full-only, runtime-only, or sync-oss-only'
         required: false
         default: 'all'
         type: choice
@@ -17,9 +17,18 @@ on:
           - all
           - hot-only
           - full-only
+          - runtime-only
           - sync-oss-only
+      runtime_mode:
+        description: 'Installer runtime mode: slim (~180 MB fast decoupled pack) or bundled (offline mega-bundle)'
+        required: false
+        default: 'slim'
+        type: choice
+        options:
+          - slim
+          - bundled
       bundle_version:
-        description: 'Compatible hot update for this exact shell (e.g. 7.4.0-hot.1)'
+        description: 'Compatible hot update for this exact shell (e.g. 7.4.0-hot.6)'
         required: false
         type: string
       include_intro:
@@ -27,10 +36,123 @@ on:
         required: false
         default: false
         type: boolean
+      publish_to_release:
+        description: 'Upload verified artifacts directly to GitHub Release tag (eliminates slow local upload)'
+        required: false
+        default: true
+        type: boolean
+
 permissions:
-  contents: read
+  contents: write
 
 jobs:
+  check-runtime:
+    name: Check Decoupled Runtime Pack Status (Ubuntu)
+    if: |
+      inputs.release_mode == 'runtime-only' ||
+      (inputs.runtime_mode == 'slim' && inputs.release_mode != 'hot-only' && inputs.release_mode != 'sync-oss-only')
+    runs-on: ubuntu-latest
+    outputs:
+      runtime_id: ${{ steps.probe.outputs.runtime_id }}
+      runtime_live: ${{ steps.probe.outputs.runtime_live }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Compute runtimeId & check OSS availability
+        id: probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          pip install --quiet requests
+          RID=$(python3 tools/runtime_pack.py --print-id)
+          echo "runtime_id=$RID" >> "$GITHUB_OUTPUT"
+          if python3 tools/runtime_pack.py --check-live >/dev/null 2>&1; then
+            echo "runtime_live=true" >> "$GITHUB_OUTPUT"
+            echo "[RUNTIME] Already live on OSS/GitHub: $RID (will skip Python runtime build!)"
+          else
+            echo "runtime_live=false" >> "$GITHUB_OUTPUT"
+            echo "[RUNTIME] Not live yet: $RID (runtime-pack job will build & publish it)"
+          fi
+
+  runtime-pack:
+    name: Build & Publish Decoupled Python+DuckDB Runtime Pack (Windows)
+    needs: [check-runtime]
+    if: |
+      always() && !cancelled() &&
+      needs.check-runtime.result == 'success' &&
+      (inputs.release_mode == 'runtime-only' || needs.check-runtime.outputs.runtime_live != 'true')
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Cache uv / pip wheels
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\AppData\Local\uv\cache
+            ~\AppData\Local\pip\Cache
+          key: win-py313-wheels-${{ hashFiles('requirements.lock.txt', 'pyproject.toml') }}
+          restore-keys: win-py313-wheels-
+
+      - name: Install Python Spatial Runtime Dependencies (fast uv)
+        shell: pwsh
+        run: |
+          python -m pip install --quiet --upgrade uv
+          uv pip install --system -e ".[dev]"
+          python -c "import duckdb; c = duckdb.connect(':memory:'); c.execute('INSTALL spatial; LOAD spatial;'); c.close(); print('DuckDB spatial extension ready')"
+
+      - name: Stage, verify & pack decoupled runtime archive (.tar.gz)
+        shell: pwsh
+        run: |
+          python -c "import sys; sys.path.insert(0, '.'); from tools.build_desktop_release import stage_standalone_workspace, stage_standalone_runtime, verify_staged_runtime_dependencies, BUNDLED_RUNTIME, BUNDLED_WORKSPACE; stage_standalone_workspace(); stage_standalone_runtime(skip_sync=False); verify_staged_runtime_dependencies(BUNDLED_RUNTIME / 'python' / 'python.exe', BUNDLED_WORKSPACE)"
+          python tools/runtime_pack.py --build-from-dir desktop/electron/bundled/runtime --out-dir release/runtime-pack
+
+      - name: Upload runtime pack to Aliyun Beijing OSS
+        shell: pwsh
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+        run: |
+          if (-not $env:OSS_ACCESS_KEY_ID -or -not $env:OSS_ACCESS_KEY_SECRET) {
+            Write-Host "[RUNTIME-OSS] OSS secrets not configured; skipping OSS upload."
+            exit 0
+          }
+          $rid = "${{ needs.check-runtime.outputs.runtime_id }}"
+          python -c "import os, sys; sys.path.insert(0, '.'); from pathlib import Path; import tools.runtime_pack as rp; out = Path('release/runtime-pack'); rp.sync_runtime_pack_to_oss(archive_path=out / rp.runtime_archive_name('$rid'), manifest_path=out / rp.runtime_manifest_name('$rid'), runtime_id='$rid', ak_id=os.environ['OSS_ACCESS_KEY_ID'], ak_secret=os.environ['OSS_ACCESS_KEY_SECRET'], workers=12, prune_old=True)"
+
+      - name: Publish runtime pack fallback to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $rid = "${{ needs.check-runtime.outputs.runtime_id }}"
+          $rtag = "runtime-$rid"
+          $arch = "release/runtime-pack/UltimateDESIGN-Runtime-$rid.tar.gz"
+          $man = "release/runtime-pack/runtime-manifest-$rid.json"
+          gh release view $rtag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $rtag $arch $man --title "Runtime Pack $rid" --notes "Decoupled Windows x64 Python 3.13 + DuckDB Spatial runtime pack for UltimateDESIGN (auto-downloaded by slim desktop installer on first launch; overseas fallback mirror for Aliyun Beijing OSS)." --prerelease
+          } else {
+            gh release upload $rtag $arch $man --clobber
+          }
+
   skeleton:
     name: Source Skeleton Archive (Ubuntu)
     if: inputs.release_mode == 'all'
@@ -56,11 +178,9 @@ jobs:
 
   hot-update:
     name: Lightweight Hot-Update Bundle (Ubuntu)
-    needs: [skeleton]
     if: |
-      always() && !cancelled() &&
-      (needs.skeleton.result == 'success' || needs.skeleton.result == 'skipped') &&
       inputs.release_mode != 'full-only' &&
+      inputs.release_mode != 'runtime-only' &&
       inputs.release_mode != 'sync-oss-only'
     runs-on: ubuntu-latest
 
@@ -143,12 +263,14 @@ jobs:
           retention-days: 30
 
   windows-desktop:
-    name: Standalone Windows Offline Installer (NSIS)
-    needs: [skeleton]
+    name: Windows Installer (NSIS · ${{ inputs.runtime_mode }})
+    needs: [check-runtime, runtime-pack]
     if: |
       always() && !cancelled() &&
-      (needs.skeleton.result == 'success' || needs.skeleton.result == 'skipped') &&
+      (needs.check-runtime.result == 'success' || needs.check-runtime.result == 'skipped') &&
+      (needs.runtime-pack.result == 'success' || needs.runtime-pack.result == 'skipped') &&
       inputs.release_mode != 'hot-only' &&
+      inputs.release_mode != 'runtime-only' &&
       inputs.release_mode != 'sync-oss-only'
     runs-on: windows-latest
     env:
@@ -176,27 +298,58 @@ jobs:
           cache: "pnpm"
           cache-dependency-path: desktop/frontend/pnpm-lock.yaml
 
-      - name: Install Python Spatial Runtime Dependencies
-        shell: pwsh
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
-          python -c "import duckdb; c = duckdb.connect(':memory:'); c.execute('INSTALL spatial; LOAD spatial;'); c.close(); print('DuckDB spatial extension ready')"
+      - name: Cache Electron & electron-builder binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\AppData\Local\electron\Cache
+            ~\AppData\Local\electron-builder\Cache
+            desktop\electron\node_modules
+          key: win-electron-${{ hashFiles('desktop/electron/package-lock.json', 'desktop/electron/package.json') }}
+          restore-keys: win-electron-
 
-      - name: Pre-bake Core GeoParquet Cache
+      - name: Cache Rust Cargo builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.cargo\registry\index
+            ~\.cargo\registry\cache
+            ~\.cargo\git\db
+            native\rs_building_kernel\target
+            native\ud_fast_gateway\target
+          key: win-cargo-${{ hashFiles('native/rs_building_kernel/Cargo.*', 'native/rs_building_kernel/src/**', 'native/ud_fast_gateway/Cargo.*', 'native/ud_fast_gateway/src/**') }}
+          restore-keys: win-cargo-
+
+      - name: Install Python Dependencies (slim = requests only; bundled = full stack)
         shell: pwsh
         run: |
-          python -c "from src.core.spatial_engine_v2 import get_spatial_engine_v2; info = get_spatial_engine_v2().ensure_project_initialized('changchun_default'); print('GeoParquet cache warmed:', info.get('project_id'))"
+          if ("${{ inputs.runtime_mode }}" -eq "slim") {
+            python -m pip install --quiet requests
+          } else {
+            python -m pip install --quiet --upgrade uv
+            uv pip install --system -e ".[dev]"
+            python -c "import duckdb; c = duckdb.connect(':memory:'); c.execute('INSTALL spatial; LOAD spatial;'); c.close(); print('DuckDB spatial extension ready')"
+          }
+
+      - name: Fetch verified decoupled runtime manifest (slim mode)
+        if: inputs.runtime_mode == 'slim'
+        shell: pwsh
+        run: python tools/runtime_pack.py --fetch-manifest release/runtime-manifest.json
 
       - name: Install Frontend Dependencies
         working-directory: desktop/frontend
         shell: pwsh
         run: pnpm install --frozen-lockfile
 
-      - name: Install Electron Packaging Dependencies
+      - name: Install Electron Packaging Dependencies (skipped if cached)
         working-directory: desktop/electron
         shell: pwsh
-        run: npm install --no-audit --no-fund
+        run: |
+          if (-not (Test-Path "node_modules/.bin/electron-builder.cmd")) {
+            npm ci --no-audit --no-fund
+          } else {
+            Write-Host "[CACHE] Reusing cached desktop/electron/node_modules"
+          }
 
       - name: Build & test Rust C-ABI building extraction kernel (Windows)
         shell: pwsh
@@ -214,42 +367,54 @@ jobs:
           New-Item -ItemType Directory -Force -Path native/ud_fast_gateway/bin | Out-Null
           Copy-Item -Force native/ud_fast_gateway/target/release/ud-gateway.exe native/ud_fast_gateway/bin/ud-gateway.exe
 
-      - name: Compile Zero-Omission Offline Windows NSIS Installer
+      - name: Compile Windows NSIS Installer
         shell: pwsh
-        run: python tools/build_desktop_release.py --target all
+        run: |
+          if ("${{ inputs.runtime_mode }}" -eq "slim") {
+            python tools/build_desktop_release.py --target all --runtime-mode slim --runtime-manifest release/runtime-manifest.json
+          } else {
+            python tools/build_desktop_release.py --target all --runtime-mode bundled
+          }
 
-      - name: Verify Packaged Portable Sidecar Runtime
+      - name: Verify Packaged Shell & Assets
         shell: pwsh
         run: |
           $unpacked = Resolve-Path "release/win-unpacked"
-          $py = Join-Path $unpacked "resources/runtime/python/python.exe"
-          $ws = Join-Path $unpacked "resources/workspace"
-          $ext = Join-Path $unpacked "resources/runtime/duckdb_extensions"
-          $env:PYTHONNOUSERSITE = "1"
-          $env:PYTHONPATH = $ws
-          $env:UD_WORKSPACE_ROOT = $ws
-          $env:UD_DUCKDB_EXT_DIR = $ext
-          & $py -c "import os, duckdb, fastapi, geopandas, ezdxf, momepy, ladybug, pyswmm, trimesh, pptx, desktop.backend.main; from desktop.backend.harness_core.tool_packs import build_default_registry; from desktop.backend.harness_core.rust_spatial_kernel import is_rust_spatial_kernel_available; assert is_rust_spatial_kernel_available(), 'Rust C-ABI v2 kernel unavailable'; reg = build_default_registry(include_extensions=True); assert len(reg.list_packs()) == 15 and len(reg.list_tools()) == 88; c=duckdb.connect(':memory:'); c.execute('SET extension_directory=' + repr(os.environ['UD_DUCKDB_EXT_DIR'])); c.execute('LOAD spatial'); c.close(); print('Packaged sidecar, Rust ABI v2 kernel, L0-L6 deps (15/88), and offline DuckDB spatial verified')"
           if (-not (Test-Path (Join-Path $unpacked "resources/app.asar.unpacked/frontend-dist/intro/plates/plate-01.webp"))) {
             throw "Missing unpacked intro assets in release/win-unpacked"
           }
           if (-not (Test-Path (Join-Path $unpacked "resources/workspace/native/rs_building_kernel/bin/rs_building_kernel.dll"))) {
-            throw "Missing Rust C-ABI building extraction kernel binary (rs_building_kernel.dll) in release/win-unpacked"
+            throw "Missing Rust C-ABI kernel binary (rs_building_kernel.dll)"
           }
           if (-not (Test-Path (Join-Path $unpacked "resources/workspace/native/ud_fast_gateway/bin/ud-gateway.exe"))) {
-            throw "Missing Rust Fast-Boot Local Gateway binary (ud-gateway.exe) in release/win-unpacked"
+            throw "Missing Rust Fast-Boot Local Gateway binary (ud-gateway.exe)"
           }
           if (-not (Test-Path (Join-Path $unpacked "resources/workspace/tools/dcc_bridges/sketchup_bridge/ud_sketchup_bridge.rb"))) {
-            throw "Missing SketchUp DCC bridge sources in release/win-unpacked"
+            throw "Missing SketchUp DCC bridge sources"
           }
           if (-not (Test-Path (Join-Path $unpacked "resources/workspace/tools/dcc_bridges/blender_addon/ud_blender_bridge.py"))) {
-            throw "Missing Blender DCC bridge addon in release/win-unpacked"
+            throw "Missing Blender DCC bridge addon"
+          }
+          if ("${{ inputs.runtime_mode }}" -eq "slim") {
+            $rm = Join-Path $unpacked "resources/runtime/runtime-manifest.json"
+            if (-not (Test-Path $rm)) { throw "Missing slim runtime-manifest.json in packaged resources/runtime/" }
+            if (Test-Path (Join-Path $unpacked "resources/runtime/python/python.exe")) { throw "Slim installer unexpectedly bundled python.exe" }
+            Write-Host "Slim packaged shell, decoupled runtime-manifest.json, Rust ABI v2 DLL, Gateway, and DCC bridges verified!"
+          } else {
+            $py = Join-Path $unpacked "resources/runtime/python/python.exe"
+            $ws = Join-Path $unpacked "resources/workspace"
+            $ext = Join-Path $unpacked "resources/runtime/duckdb_extensions"
+            $env:PYTHONNOUSERSITE = "1"
+            $env:PYTHONPATH = $ws
+            $env:UD_WORKSPACE_ROOT = $ws
+            $env:UD_DUCKDB_EXT_DIR = $ext
+            & $py -c "import os, duckdb, fastapi, geopandas, ezdxf, momepy, ladybug, pyswmm, trimesh, pptx, desktop.backend.main; from desktop.backend.harness_core.tool_packs import build_default_registry; from desktop.backend.harness_core.rust_spatial_kernel import is_rust_spatial_kernel_available; assert is_rust_spatial_kernel_available(); reg = build_default_registry(include_extensions=True); assert len(reg.list_packs()) == 15 and len(reg.list_tools()) == 88; c=duckdb.connect(':memory:'); c.execute('SET extension_directory=' + repr(os.environ['UD_DUCKDB_EXT_DIR'])); c.execute('LOAD spatial'); c.close(); print('Bundled offline sidecar verified')"
           }
 
       - name: Generate SHA256SUMS.txt
         shell: pwsh
         run: |
-          $lines = Get-ChildItem release/UltimateDESIGN-Setup-*-x64.exe, release/UltimateDESIGN-Setup-*-x64.exe.blockmap -ErrorAction SilentlyContinue | ForEach-Object {
+          $lines = Get-ChildItem release/UltimateDESIGN-Setup-*-x64.exe -ErrorAction SilentlyContinue | ForEach-Object {
             $h = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLower()
             "$h  $($_.Name)"
           }
@@ -266,10 +431,11 @@ jobs:
           retention-days: 14
 
   sync-oss:
-    name: Sync Release Artifacts to Aliyun Beijing OSS (China Mirror)
+    name: Sync to Aliyun Beijing OSS & GitHub Release
     needs: [hot-update, windows-desktop]
     if: |
       always() && !cancelled() &&
+      inputs.release_mode != 'runtime-only' &&
       (needs.hot-update.result == 'success' || needs.hot-update.result == 'skipped') &&
       (needs.windows-desktop.result == 'success' || needs.windows-desktop.result == 'skipped')
     runs-on: ubuntu-latest
@@ -289,22 +455,20 @@ jobs:
             echo "::error::OSS_ACCESS_KEY_ID and OSS_ACCESS_KEY_SECRET must be set for release_mode=sync-oss-only"
             exit 1
           else
-            echo "[OSS] OSS_ACCESS_KEY_ID / OSS_ACCESS_KEY_SECRET not set in repo secrets; skipping automatic OSS sync."
+            echo "[OSS] OSS_ACCESS_KEY_ID / OSS_ACCESS_KEY_SECRET not set; skipping OSS sync."
             echo "has_oss_secrets=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Checkout
-        if: steps.check_secrets.outputs.has_oss_secrets == 'true'
         uses: actions/checkout@v5
 
       - name: Setup Python 3.13
-        if: steps.check_secrets.outputs.has_oss_secrets == 'true'
         uses: actions/setup-python@v6
         with:
           python-version: "3.13"
 
       - name: Download built release artifacts
-        if: steps.check_secrets.outputs.has_oss_secrets == 'true' && inputs.release_mode != 'sync-oss-only'
+        if: inputs.release_mode != 'sync-oss-only'
         uses: actions/download-artifact@v5
         with:
           path: release-artifacts
@@ -324,14 +488,42 @@ jobs:
           SHELL_VERSION=$(python3 -c 'import runpy; print(runpy.run_path("src/__version__.py")["__version__"])')
           TAG="${RELEASE_TAG:-v$SHELL_VERSION}"
           if [ "$RELEASE_MODE" = "sync-oss-only" ]; then
-            python3 tools/sync_release_to_oss.py --tag "$TAG" --from-gh-release "$TAG" --workers 6 --prune-old-versions --keep-versions 1 --write-enriched-manifest release-artifacts/hot-update-manifest.json
+            python3 tools/sync_release_to_oss.py --tag "$TAG" --from-gh-release "$TAG" --workers 12 --prune-old-versions --keep-versions 1 --write-enriched-manifest release-artifacts/hot-update-manifest.json
             python3 tools/sync_release_to_oss.py --check-only --tag "$TAG"
           else
-            python3 tools/sync_release_to_oss.py --tag "$TAG" --dir release-artifacts --workers 6 --prune-old-versions --keep-versions 1 --write-enriched-manifest release-artifacts/hot-update-manifest.json
+            python3 tools/sync_release_to_oss.py --tag "$TAG" --dir release-artifacts --workers 12 --prune-old-versions --keep-versions 1 --write-enriched-manifest release-artifacts/hot-update-manifest.json
             if find release-artifacts -name 'hot-update-manifest.json' -print -quit | grep -q .; then
               python3 tools/sync_release_to_oss.py --check-only --tag "$TAG"
             fi
           fi
+
+      - name: Publish verified artifacts directly to GitHub Release
+        if: inputs.publish_to_release && inputs.release_mode != 'sync-oss-only'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          SHELL_VERSION=$(python3 -c 'import runpy; print(runpy.run_path("src/__version__.py")["__version__"])')
+          TAG="${RELEASE_TAG:-v$SHELL_VERSION}"
+          UPLOAD_FILES=()
+          while IFS= read -r -d '' f; do UPLOAD_FILES+=("$f"); done < <(find release-artifacts -type f \( -name 'UltimateDESIGN-Setup-*-x64.exe' -o -name 'SHA256SUMS.txt' -o -name 'UltimateDESIGN-HotUpdate-*.zip' \) -print0)
+          if [ -f release-artifacts/hot-update-manifest.json ]; then
+            UPLOAD_FILES+=("release-artifacts/hot-update-manifest.json")
+          else
+            while IFS= read -r -d '' f; do UPLOAD_FILES+=("$f"); done < <(find release-artifacts -type f -name 'hot-update-manifest.json' -print0)
+          fi
+          if [ ${#UPLOAD_FILES[@]} -eq 0 ]; then
+            echo "[GH-RELEASE] No files to publish"
+            exit 0
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${UPLOAD_FILES[@]}" --clobber
+          else
+            gh release create "$TAG" "${UPLOAD_FILES[@]}" --title "UltimateDESIGN $SHELL_VERSION" --generate-notes
+          fi
+          echo "[GH-RELEASE] Published ${#UPLOAD_FILES[@]} file(s) directly to $TAG"
 
       - name: Upload Enriched Manifest Artifact (with installerSha256)
         if: steps.check_secrets.outputs.has_oss_secrets == 'true'
