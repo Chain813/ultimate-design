@@ -1,5 +1,7 @@
 # UltimateDESIGN
 
+[![License: CC BY-NC 4.0 + No Claude (MITNC-1.0)](https://img.shields.io/badge/License-CC_BY--NC_4.0_%2B_No_Claude_%28MITNC--1.0%29-red.svg)](LICENSE)
+
 [简体中文](README.md) · [Documentation](docs/README.md) · [Technical Module Specs](docs/HARNESS_MODULES.md) · [Releases](https://github.com/Chain813/ultimate-design/releases) · [Changes](CHANGELOG.md)
 
 UltimateDESIGN is an open-source **Agent Harness dedicated to urban design, urban renewal, and urban/rural planning**, built as a 3D desktop workstation.
@@ -89,4 +91,4 @@ Open settings with `Ctrl+,`. Sign in with an UrbanDraw account (Gemini / DeepSee
 
 The detailed guides are in Chinese. Start with [installation](docs/handover/GETTING_STARTED.md), [site import](docs/handover/NEW_SITE_TUTORIAL.md), [image generation](docs/handover/AIGC_STUDIO_GUIDE.md), [delivery checks](docs/practitioner/DELIVERABLES_STANDARDS.md) or [troubleshooting](docs/handover/FAQ.md). For development, see [architecture](docs/handover/ARCHITECTURE.md), [contributing](CONTRIBUTING.md) and [security](SECURITY.md).
 
-The free edition is covered by [CC BY-NC 4.0](LICENSE). Credit Chain813 and UltimateDESIGN, link to the license and note modifications. Separate commercial terms apply to the paid edition and paid services. Third-party terms apply to external components and data. When citing [UltimateDESIGN](https://github.com/Chain813/ultimate-design), include the version or commit used and credit data sources separately.
+The free edition is covered by [CC BY-NC 4.0 with the No Claude (MITNC-1.0) exclusion & TDM reservation addendum](LICENSE) (preserving the ODbL 1.0 carve-out for external OpenStreetMap datasets). Credit Chain813 and UltimateDESIGN, link to the license and note modifications. Separate commercial terms apply to the paid edition and paid services. Third-party terms apply to external components and data. When citing [UltimateDESIGN](https://github.com/Chain813/ultimate-design), include the version or commit used and credit data sources separately.

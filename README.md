@@ -1,5 +1,7 @@
 # UltimateDESIGN
 
+[![License: CC BY-NC 4.0 + No Claude (MITNC-1.0)](https://img.shields.io/badge/License-CC_BY--NC_4.0_%2B_No_Claude_%28MITNC--1.0%29-red.svg)](LICENSE)
+
 [English](README_EN.md) · [文档中心](docs/README.md) · [功能与模块边界](docs/HARNESS_MODULES.md) · [安装与启动](docs/handover/GETTING_STARTED.md) · [版本记录](CHANGELOG.md) · [下载发布包](https://github.com/Chain813/ultimate-design/releases)
 
 UltimateDESIGN 是一套**专用于城市设计、城市更新与城镇规划的开源 Agent Harness（智能体工作底座）**与三维桌面工作站。
@@ -104,7 +106,7 @@ npm --prefix desktop/electron ci
 
 ## 许可与引用
 
-[LICENSE](LICENSE) 规定免费版使用 **CC BY-NC 4.0**，须署名、附上许可链接并说明修改。Chain813 另行提供适用商业条款的付费版和服务。第三方数据、组件和服务各有使用条件。请勿将个人密钥、授权信息或受限资料随工程分享，详见[安全说明](SECURITY.md)。
+[LICENSE](LICENSE) 规定免费版使用 **CC BY-NC 4.0** 并附加 **No Claude（MITNC-1.0 排除与 TDM 权利保留）**条款（保留 ODbL 1.0 外部 OpenStreetMap 数据独立豁免），须署名、附上许可链接并说明修改。Chain813 另行提供适用商业条款的付费版和服务。第三方数据、组件和服务各有使用条件。请勿将个人密钥、授权信息或受限资料随工程分享，详见[安全说明](SECURITY.md)。
 
 建议引用时标明实际使用的版本或提交，并另列所用数据来源。
 

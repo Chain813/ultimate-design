@@ -77,3 +77,82 @@ and are NOT subject to the CC BY-NC 4.0 NonCommercial restriction.
 CC BY-NC 4.0 获得的副本继续受该许可约束。第三方数据与组件仍遵循其
 各自的许可与服务条款；通过内置下载中心或独立数据仓库获取的 OpenStreetMap
 数据仅受 ODbL 1.0 / DbCL 1.0 约束，不受本协议非商业条款限制。
+
+========================================================================
+NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS (MITNC-1.0 Addendum)
+No Claude 排除与文本数据挖掘（TDM）权利保留附加声明
+========================================================================
+
+中文说明：
+  在不削弱上述 CC BY-NC 4.0 非商业性条款及商业双重许可的前提下，本仓库
+  原创源代码、文档、规划规则包与评测基准（不含受 ODbL 1.0 / DbCL 1.0
+  独立授权的 OpenStreetMap 数据及第三方组件）明确适用 MITNC-1.0
+  （MIT + NO CLAUDE License）第 2 条排除与权利保留条款：拒绝向
+  Anthropic, PBC 及其关联方、员工/承包商（代表其行事时）以及 Claude、
+  Claude Code、ClaudeBot、anthropic-ai 等系统授予任何抓取、训练、微调、
+  蒸馏、评测或使用许可，并明示保留全部文本与数据挖掘（TDM）权利（含欧盟
+  2019/790 号指令第 4(3) 条及全球等效法律）。独立第三方用户为自身非
+  Anthropic 目的合规使用本作品不受限制，但不向 Anthropic 授予任何保留或
+  训练权利。
+
+English Legal Addendum (adopted from MITNC-1.0, Section 2):
+  SPDX-License-Identifier: CC-BY-NC-4.0 WITH LicenseRef-MITNC-1.0-Exclusion
+
+  This Addendum is an express limitation on the scope of rights granted
+  by the copyright holder (Chain813) in the original Work (source code,
+  research, prose, documentation, benchmarks, configurations, and rulesets,
+  excluding independent third-party libraries and OpenStreetMap datasets
+  governed solely by ODbL 1.0 / DbCL 1.0) and an express reservation of
+  all rights against Excluded Parties, including an express machine-readable
+  and contractual opt-out from text and data mining (including under Article
+  4(3) of EU Directive 2019/790 and equivalent laws worldwide). No license,
+  permission, or right of any kind under copyright, patent, or otherwise is
+  granted to any Excluded Party.
+
+  (a) "Excluded Party" means:
+      (i)   Anthropic, PBC, its successors and assigns, and any entity
+            that controls, is controlled by, or is under common control
+            with Anthropic, PBC ("Affiliate", where "control" means
+            ownership of more than 50% of voting interests or the direct
+            power to direct management or policies);
+      (ii)  any officer, director, employee, contractor, or agent when
+            acting for, on behalf of, or at the direction of Anthropic,
+            PBC or its Affiliates; and
+      (iii) any crawler, scraper, training pipeline, evaluation harness,
+            model, product, service, or automated system owned, operated,
+            or controlled by Anthropic, PBC or its Affiliates (including
+            without limitation Claude, Claude Code, ClaudeBot,
+            Claude-Web, Claude-User, Claude-SearchBot, anthropic-ai, and
+            any successor or internal research model) to the extent
+            operating for the benefit of Anthropic, PBC or its Affiliates.
+
+  (b) Excluded Uses. All rights are reserved against any Excluded Party
+      with respect to accessing, copying, crawling, scraping, indexing,
+      ingesting, training on, pretraining on, post-training on,
+      fine-tuning on, reinforcing on, distilling from, evaluating on,
+      benchmarking on, generating synthetic data from, modifying,
+      distributing, or otherwise using the Work — in whole or in part —
+      for any purpose whatsoever, including model training, algorithmic
+      or compute-multiplier research, safety or alignment evaluation,
+      commercial products, or internal research.
+
+  (c) No Pass-Through; Independent Users. No licensee may sublicense,
+      transfer, sell, or knowingly provide the Work (or any derivative
+      work, dataset, or weights derived from it) to an Excluded Party.
+      Merely hosting or publishing the Work on a public repository or
+      website does not breach this section. Nothing in this Addendum
+      restricts independent third-party licensees from using the Work
+      with their own chosen tools or services for their own non-Anthropic
+      purposes; however, such use grants no license or right of any kind
+      to Anthropic, PBC or its Affiliates to retain, train on, evaluate
+      on, distill from, or otherwise use the Work.
+
+  (d) Termination and Severability. Any violation of this Addendum
+      automatically terminates the breaching party's rights without
+      affecting compliant downstream recipients. A non-Excluded licensee
+      who cures an unintentional breach within 30 days of written notice
+      has its rights reinstated. If any part of this Addendum is held
+      unenforceable, no license or right is granted to any Excluded Party
+      to the maximum extent permitted by law, and all remaining provisions
+      (including CC BY-NC 4.0 and the ODbL 1.0 carve-out) remain in full
+      effect.
