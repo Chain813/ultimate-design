@@ -262,7 +262,6 @@ jobs:
           name: ultimatedesign-windows-installer
           path: |
             release/UltimateDESIGN-Setup-*-x64.exe
-            release/UltimateDESIGN-Setup-*-x64.exe.blockmap
             release/SHA256SUMS.txt
           retention-days: 14
 

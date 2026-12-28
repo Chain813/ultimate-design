@@ -246,3 +246,23 @@ def test_enrich_manifest_stamps_installer_sha256_from_local_and_remote(tmp_path:
     assert enriched_remote["installerSha256"] == "b" * 64
     assert enriched_remote["installerBytes"] == 611_633_882
 
+
+def test_nsis_packaging_direct_extract_and_upgrade_in_place_config():
+    pkg = json.loads((REPO_ROOT / "desktop" / "electron" / "package.json").read_text(encoding="utf-8"))
+    nsis = pkg["build"]["nsis"]
+    assert nsis["oneClick"] is False
+    assert nsis["allowToChangeInstallationDirectory"] is True
+    assert nsis["differentialPackage"] is False
+    assert nsis["useZip"] is True
+    assert nsis["include"] == "build/installer.nsh"
+
+    nsh_path = REPO_ROOT / "desktop" / "electron" / "build" / "installer.nsh"
+    assert nsh_path.exists()
+    nsh = nsh_path.read_text(encoding="utf-8")
+    assert "!macro _isUpdatedOrExisting" in nsh
+    assert "!macro customInstallMode" in nsh
+    assert "!macro customRemoveFiles" in nsh
+    assert "!macro customInstall" in nsh
+    assert "!pragma warning disable 6010" in nsh
+    assert "APP_INSTALLER_STORE_FILE" in nsh
+
