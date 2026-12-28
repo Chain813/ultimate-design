@@ -40,16 +40,16 @@ npm --prefix desktop/electron ci
 [同步脚本](../../tools/sync_release_to_oss.py)采用标准库 HMAC-SHA1 + `requests` 实现零 SDK 上传，对超过 16 MB 的完整安装包自动启用 8 MB 并发分片上传，并遵循「先传版本化二进制 → `HEAD` 校验字节数 → 最后更新版本化与根目录 `hot-update-manifest.json`」的原子顺序，避免用户读到尚未就绪的清单。密钥仅通过环境变量读取，严禁写入仓库文件。
 
 ```powershell
-# 1) 从本地目录或已有 GitHub Release 同步到阿里云北京 OSS
+# 1) 从本地目录或已有 GitHub Release 同步到阿里云北京 OSS（校验新版本 HTTP 200 后自动清理旧版本安装包，仅保留最新 1 个大版本）
 $env:OSS_ACCESS_KEY_ID = "<your-ak-id>"
 $env:OSS_ACCESS_KEY_SECRET = "<your-ak-secret>"
-.\.venv\Scripts\python.exe tools/sync_release_to_oss.py --tag v7.4.0 --from-gh-release v7.4.0
+.\.venv\Scripts\python.exe tools/sync_release_to_oss.py --tag v7.4.0 --from-gh-release v7.4.0 --prune-old-versions --keep-versions 1
 
 # 2) 免密钥巡检线上国内直连清单与下载链接（HTTP 200 与字节长度）
 .\.venv\Scripts\python.exe tools/sync_release_to_oss.py --check-only --tag v7.4.0
 ```
 
-在仓库 `Settings → Secrets and variables → Actions` 配置 `OSS_ACCESS_KEY_ID` 与 `OSS_ACCESS_KEY_SECRET` 后，[Release 工作流](../../.github/workflows/release.yml)中的 `sync-oss` 作业会在每次构建完成后自动把安装器、热更新包和清单同步至阿里云北京 OSS；未配置密钥时该作业会自动跳过而不阻断构建。
+在仓库 `Settings → Secrets and variables → Actions` 配置 `OSS_ACCESS_KEY_ID` 与 `OSS_ACCESS_KEY_SECRET` 后，[Release 工作流](../../.github/workflows/release.yml)中的 `sync-oss` 作业会在每次构建完成后自动把安装器、热更新包和清单同步至阿里云北京 OSS，并在新版本 `HEAD` 核验通过后自动删除旧版 `releases/<old-tag>/` 及当前版本已被取代的旧热更新 ZIP（GitHub Releases 仍永久保留历史版本归档）；另支持手动选择 `release_mode=sync-oss-only` 快速同步已有 GitHub Release。未配置密钥时该作业会自动跳过而不阻断构建。
 
 ## GitHub Actions 触发关系
 

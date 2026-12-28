@@ -325,10 +325,10 @@ jobs:
           SHELL_VERSION=$(python3 -c 'import runpy; print(runpy.run_path("src/__version__.py")["__version__"])')
           TAG="${RELEASE_TAG:-v$SHELL_VERSION}"
           if [ "$RELEASE_MODE" = "sync-oss-only" ]; then
-            python3 tools/sync_release_to_oss.py --tag "$TAG" --from-gh-release "$TAG" --workers 6
+            python3 tools/sync_release_to_oss.py --tag "$TAG" --from-gh-release "$TAG" --workers 6 --prune-old-versions --keep-versions 1
             python3 tools/sync_release_to_oss.py --check-only --tag "$TAG"
           else
-            python3 tools/sync_release_to_oss.py --tag "$TAG" --dir release-artifacts --workers 6
+            python3 tools/sync_release_to_oss.py --tag "$TAG" --dir release-artifacts --workers 6 --prune-old-versions --keep-versions 1
             if find release-artifacts -name 'hot-update-manifest.json' -print -quit | grep -q .; then
               python3 tools/sync_release_to_oss.py --check-only --tag "$TAG"
             fi

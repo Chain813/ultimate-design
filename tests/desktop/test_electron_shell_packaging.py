@@ -136,3 +136,64 @@ def test_sync_release_to_oss_discovery_ordering_and_signing(tmp_path: Path):
     )
     assert headers["Authorization"].startswith("OSS TEST_AK:")
     assert headers["x-oss-meta-sha256"] == "deadbeef"
+
+
+def test_sync_release_to_oss_pruning_keeps_latest_and_protects_live_assets():
+    from tools.sync_release_to_oss import select_keys_to_prune
+
+    objects = [
+        {"key": "gis-data/catalog.json", "size": 100},
+        {"key": "releases/hot-update-manifest.json", "size": 894},
+        {"key": "releases/v7.3.9/UltimateDESIGN-Setup-7.3.9-x64.exe", "size": 580_000_000},
+        {"key": "releases/v7.3.9/SHA256SUMS.txt", "size": 200},
+        {"key": "releases/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe", "size": 611_000_000},
+        {"key": "releases/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe.blockmap", "size": 631_000},
+        {"key": "releases/v7.4.0/SHA256SUMS.txt", "size": 213},
+        {"key": "releases/v7.4.0/hot-update-manifest.json", "size": 894},
+        {"key": "releases/v7.4.0/UltimateDESIGN-HotUpdate-7.4.0-hot.1.zip", "size": 4_000_000},
+        {"key": "releases/v7.4.0/UltimateDESIGN-HotUpdate-7.4.0-hot.2.zip", "size": 4_100_000},
+        {"key": "releases/v7.4.0/UltimateDESIGN-HotUpdate-7.4.0-hot.3.zip", "size": 4_188_441},
+        {"key": "releases/v7.5.0/UltimateDESIGN-Setup-7.5.0-x64.exe", "size": 620_000_000},
+        {"key": "releases/v7.5.0/hot-update-manifest.json", "size": 900},
+        {"key": "releases/v7.5.0/UltimateDESIGN-HotUpdate-7.5.0-hot.1.zip", "size": 4_200_000},
+    ]
+
+    # keep_versions=1 on v7.5.0 -> deletes ALL of v7.3.9 and v7.4.0, keeps root manifest & v7.5.0, never touches gis-data/
+    pruned_v750 = [
+        item["key"]
+        for item in select_keys_to_prune(
+            objects=objects,
+            prefix="releases",
+            current_tag="v7.5.0",
+            keep_versions=1,
+            active_installer_key="releases/v7.5.0/UltimateDESIGN-Setup-7.5.0-x64.exe",
+            active_hot_bundle_key="releases/v7.5.0/UltimateDESIGN-HotUpdate-7.5.0-hot.1.zip",
+        )
+    ]
+    assert "gis-data/catalog.json" not in pruned_v750
+    assert "releases/hot-update-manifest.json" not in pruned_v750
+    assert "releases/v7.5.0/UltimateDESIGN-Setup-7.5.0-x64.exe" not in pruned_v750
+    assert "releases/v7.5.0/UltimateDESIGN-HotUpdate-7.5.0-hot.1.zip" not in pruned_v750
+    assert "releases/v7.5.0/hot-update-manifest.json" not in pruned_v750
+    assert "releases/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe" in pruned_v750
+    assert "releases/v7.3.9/UltimateDESIGN-Setup-7.3.9-x64.exe" in pruned_v750
+
+    # keep_versions=1 on v7.4.0 -> also prunes superseded hot.1 / hot.2 inside v7.4.0 while keeping active hot.3
+    pruned_v740 = [
+        item["key"]
+        for item in select_keys_to_prune(
+            objects=[o for o in objects if not o["key"].startswith("releases/v7.5.0/")],
+            prefix="releases",
+            current_tag="v7.4.0",
+            keep_versions=1,
+            active_installer_key="releases/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe",
+            active_hot_bundle_key="releases/v7.4.0/UltimateDESIGN-HotUpdate-7.4.0-hot.3.zip",
+        )
+    ]
+    assert pruned_v740 == [
+        "releases/v7.3.9/SHA256SUMS.txt",
+        "releases/v7.3.9/UltimateDESIGN-Setup-7.3.9-x64.exe",
+        "releases/v7.4.0/UltimateDESIGN-HotUpdate-7.4.0-hot.1.zip",
+        "releases/v7.4.0/UltimateDESIGN-HotUpdate-7.4.0-hot.2.zip",
+    ]
+

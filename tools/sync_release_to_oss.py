@@ -45,6 +45,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -52,6 +53,7 @@ import tempfile
 import threading
 import time
 from typing import Any
+from urllib.parse import quote
 import xml.etree.ElementTree as ET
 
 import requests
@@ -491,6 +493,276 @@ def sync_release_directory(
     }
 
 
+def _parse_semver_tag(tag: str) -> tuple[int, int, int, str]:
+    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)", tag.strip())
+    if not m:
+        return (-1, -1, -1, tag.strip())
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), tag.strip())
+
+
+def list_oss_objects(
+    prefix: str,
+    *,
+    ak_id: str,
+    ak_secret: str,
+    bucket: str = DEFAULT_OSS_BUCKET,
+    endpoint: str = DEFAULT_OSS_ENDPOINT,
+    use_env_proxy: bool = False,
+) -> list[dict[str, Any]]:
+    """List objects strictly under `prefix` using Aliyun OSS ListObjectsV2."""
+    clean_prefix = prefix.lstrip("/")
+    if not clean_prefix:
+        raise ValueError("Refusing to list OSS bucket root with empty prefix")
+    sess = _make_session(use_env_proxy=use_env_proxy)
+    objects: list[dict[str, Any]] = []
+    continuation_token = ""
+    while True:
+        query = f"list-type=2&max-keys=1000&prefix={quote(clean_prefix, safe='')}"
+        if continuation_token:
+            query += f"&continuation-token={quote(continuation_token, safe='')}"
+        headers = build_oss_auth_headers("GET", "", ak_id, ak_secret, bucket=bucket)
+        url = f"https://{bucket}.{endpoint}/?{query}"
+        resp = sess.get(url, headers=headers, timeout=(10, 30))
+        if resp.status_code != 200:
+            raise RuntimeError(f"OSS ListObjectsV2 HTTP {resp.status_code}: {resp.text[:300]}")
+        root = ET.fromstring(resp.text)
+        for item in root.findall(".//{*}Contents"):
+            key_el = item.find("{*}Key")
+            size_el = item.find("{*}Size")
+            if key_el is None or not key_el.text:
+                continue
+            size_val = int(size_el.text) if size_el is not None and size_el.text and size_el.text.isdigit() else 0
+            objects.append({"key": key_el.text, "size": size_val})
+        trunc_el = root.find(".//{*}IsTruncated")
+        is_trunc = trunc_el is not None and str(trunc_el.text or "").strip().lower() == "true"
+        if not is_trunc:
+            break
+        tok_el = root.find(".//{*}NextContinuationToken")
+        continuation_token = str(tok_el.text or "").strip() if tok_el is not None else ""
+        if not continuation_token:
+            break
+    return objects
+
+
+def delete_oss_object(
+    object_key: str,
+    *,
+    ak_id: str,
+    ak_secret: str,
+    bucket: str = DEFAULT_OSS_BUCKET,
+    endpoint: str = DEFAULT_OSS_ENDPOINT,
+    use_env_proxy: bool = False,
+    max_retries: int = 3,
+) -> None:
+    key_clean = object_key.lstrip("/")
+    if not key_clean or key_clean.endswith("/"):
+        raise ValueError(f"Invalid OSS object key for deletion: {object_key!r}")
+    url = oss_public_url(key_clean, bucket=bucket, endpoint=endpoint)
+    last_err: Exception | None = None
+    for attempt in range(1, max_retries + 1):
+        headers = build_oss_auth_headers("DELETE", key_clean, ak_id, ak_secret, bucket=bucket)
+        sess = _make_session(use_env_proxy=use_env_proxy)
+        try:
+            resp = sess.delete(url, headers=headers, timeout=(10, 30))
+            if resp.status_code in (200, 204, 404):
+                return
+            raise RuntimeError(f"OSS DELETE HTTP {resp.status_code}: {resp.text[:300]}")
+        except Exception as exc:
+            last_err = exc
+            if attempt < max_retries:
+                time.sleep(min(5.0, 1.5 * attempt))
+    raise RuntimeError(f"Failed to delete {key_clean} after {max_retries} attempts: {last_err}")
+
+
+def select_keys_to_prune(
+    *,
+    objects: list[dict[str, Any]],
+    prefix: str,
+    current_tag: str,
+    keep_versions: int = 1,
+    active_installer_key: str = "",
+    active_hot_bundle_key: str = "",
+) -> list[dict[str, Any]]:
+    """Select obsolete OSS release keys to delete while keeping `keep_versions` latest tags
+    and never touching root manifests or active live assets."""
+    clean_prefix = prefix.strip().strip("/")
+    clean_tag = current_tag.strip().strip("/")
+    if not clean_prefix or not clean_tag:
+        raise ValueError("prefix and current_tag must be non-empty")
+    keep_n = max(1, int(keep_versions))
+
+    protected = {
+        f"{clean_prefix}/hot-update-manifest.json",
+        f"{clean_prefix}/{clean_tag}/hot-update-manifest.json",
+    }
+    if active_installer_key:
+        protected.add(active_installer_key.lstrip("/"))
+    if active_hot_bundle_key:
+        protected.add(active_hot_bundle_key.lstrip("/"))
+
+    prefix_slash = f"{clean_prefix}/"
+    scoped: list[tuple[str, str, dict[str, Any]]] = []
+    other_tags: set[str] = set()
+    for obj in objects:
+        key = str(obj.get("key") or "").lstrip("/")
+        if not key.startswith(prefix_slash) or key.endswith("/"):
+            continue
+        rel = key[len(prefix_slash):]
+        if "/" not in rel:
+            # Root-level file under prefix (e.g. releases/hot-update-manifest.json) -> always keep
+            continue
+        tag_seg, remainder = rel.split("/", 1)
+        scoped.append((tag_seg, remainder, {"key": key, "size": int(obj.get("size") or 0)}))
+        if tag_seg != clean_tag:
+            other_tags.add(tag_seg)
+
+    keep_tags = {clean_tag}
+    if keep_n > 1:
+        extra_keep = sorted(other_tags, key=_parse_semver_tag, reverse=True)[: keep_n - 1]
+        keep_tags.update(extra_keep)
+
+    current_tag_prefix = f"{clean_prefix}/{clean_tag}/"
+    active_hot_clean = active_hot_bundle_key.lstrip("/")
+    prune_superseded_hot_zips = bool(
+        active_hot_clean and active_hot_clean.startswith(current_tag_prefix)
+    )
+
+    to_delete: list[dict[str, Any]] = []
+    for tag_seg, remainder, item in scoped:
+        key = item["key"]
+        if key in protected:
+            continue
+        if tag_seg not in keep_tags:
+            to_delete.append(item)
+            continue
+        if (
+            tag_seg == clean_tag
+            and prune_superseded_hot_zips
+            and "/" not in remainder
+            and remainder.startswith("UltimateDESIGN-HotUpdate-")
+            and remainder.endswith(".zip")
+            and key != active_hot_clean
+        ):
+            to_delete.append(item)
+    return sorted(to_delete, key=lambda x: x["key"])
+
+
+def _oss_key_from_public_url(url: str, *, bucket: str, endpoint: str) -> str:
+    expected_host = f"https://{bucket}.{endpoint}/"
+    cleaned = str(url or "").strip()
+    if cleaned.startswith(expected_host):
+        return cleaned[len(expected_host):].split("?", 1)[0].lstrip("/")
+    return ""
+
+
+def prune_old_oss_releases(
+    *,
+    current_tag: str,
+    keep_versions: int = 1,
+    bucket: str = DEFAULT_OSS_BUCKET,
+    endpoint: str = DEFAULT_OSS_ENDPOINT,
+    prefix: str = DEFAULT_OSS_PREFIX,
+    ak_id: str = "",
+    ak_secret: str = "",
+    use_env_proxy: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Safely delete obsolete release versions under `<prefix>/` ONLY AFTER verifying
+    that `<prefix>/hot-update-manifest.json` points to `current_tag` and its live OSS
+    installer & hot-bundle assets return HTTP 200."""
+    clean_prefix = prefix.strip().strip("/")
+    clean_tag = current_tag.strip().strip("/")
+    if not ak_id or not ak_secret:
+        raise RuntimeError("Missing OSS_ACCESS_KEY_ID / OSS_ACCESS_KEY_SECRET for pruning")
+
+    sess = _make_session(use_env_proxy=use_env_proxy)
+    feed_url = oss_public_url(f"{clean_prefix}/hot-update-manifest.json", bucket=bucket, endpoint=endpoint)
+    resp = sess.get(feed_url, timeout=(8, 15))
+    if resp.status_code != 200:
+        reason = f"live manifest unavailable (HTTP {resp.status_code})"
+        _log(f"[OSS] PRUNE SKIPPED: {reason}")
+        return {"skipped": True, "reason": reason, "deleted": [], "freedBytes": 0}
+    manifest = resp.json()
+    live_tag = str(manifest.get("releaseTag") or "").strip()
+    if live_tag != clean_tag:
+        reason = f"live manifest releaseTag={live_tag!r} != current_tag={clean_tag!r}"
+        _log(f"[OSS] PRUNE SKIPPED: {reason}")
+        return {"skipped": True, "reason": reason, "deleted": [], "freedBytes": 0}
+
+    installer_url = str(manifest.get("installerUrl") or "").strip()
+    hot_url = str(manifest.get("hotBundleUrl") or "").strip()
+    active_installer_key = _oss_key_from_public_url(installer_url, bucket=bucket, endpoint=endpoint)
+    active_hot_key = _oss_key_from_public_url(hot_url, bucket=bucket, endpoint=endpoint)
+    expected_tag_prefix = f"{clean_prefix}/{clean_tag}/"
+    if not active_installer_key.startswith(expected_tag_prefix):
+        reason = f"installerUrl does not point to {expected_tag_prefix}: {installer_url!r}"
+        _log(f"[OSS] PRUNE SKIPPED: {reason}")
+        return {"skipped": True, "reason": reason, "deleted": [], "freedBytes": 0}
+
+    inst_head = head_remote_object(active_installer_key, bucket=bucket, endpoint=endpoint, use_env_proxy=use_env_proxy)
+    if not inst_head or inst_head["size"] <= 0:
+        reason = f"active installer HEAD failed for {active_installer_key}"
+        _log(f"[OSS] PRUNE SKIPPED: {reason}")
+        return {"skipped": True, "reason": reason, "deleted": [], "freedBytes": 0}
+
+    if active_hot_key:
+        hot_head = head_remote_object(active_hot_key, bucket=bucket, endpoint=endpoint, use_env_proxy=use_env_proxy)
+        if not hot_head or hot_head["size"] <= 0:
+            reason = f"active hot bundle HEAD failed for {active_hot_key}"
+            _log(f"[OSS] PRUNE SKIPPED: {reason}")
+            return {"skipped": True, "reason": reason, "deleted": [], "freedBytes": 0}
+
+    objects = list_oss_objects(
+        f"{clean_prefix}/",
+        ak_id=ak_id,
+        ak_secret=ak_secret,
+        bucket=bucket,
+        endpoint=endpoint,
+        use_env_proxy=use_env_proxy,
+    )
+    candidates = select_keys_to_prune(
+        objects=objects,
+        prefix=clean_prefix,
+        current_tag=clean_tag,
+        keep_versions=keep_versions,
+        active_installer_key=active_installer_key,
+        active_hot_bundle_key=active_hot_key,
+    )
+
+    deleted: list[str] = []
+    freed_bytes = 0
+    for item in candidates:
+        key = item["key"]
+        size = int(item["size"])
+        if dry_run:
+            _log(f"[OSS] PRUNE (dry-run): would delete {key} ({size / 1024 / 1024:.2f} MB)")
+        else:
+            _log(f"[OSS] PRUNE DELETE: {key} ({size / 1024 / 1024:.2f} MB)")
+            delete_oss_object(
+                key,
+                ak_id=ak_id,
+                ak_secret=ak_secret,
+                bucket=bucket,
+                endpoint=endpoint,
+                use_env_proxy=use_env_proxy,
+            )
+        deleted.append(key)
+        freed_bytes += size
+
+    _log(
+        f"[OSS] PRUNE COMPLETE: {'would remove' if dry_run else 'removed'} {len(deleted)} object(s), "
+        f"freed {freed_bytes / 1024 / 1024:.2f} MB (kept latest {max(1, int(keep_versions))} version(s): {clean_tag})"
+    )
+    return {
+        "skipped": False,
+        "dryRun": dry_run,
+        "keptTag": clean_tag,
+        "keepVersions": max(1, int(keep_versions)),
+        "deleted": deleted,
+        "freedBytes": freed_bytes,
+    }
+
+
 def check_live_oss_release(
     *,
     tag: str,
@@ -545,6 +817,18 @@ def main() -> int:
     parser.add_argument("--workers", type=int, default=4, help="Concurrent multipart upload workers (default: 4)")
     parser.add_argument("--force", action="store_true", help="Re-upload even when remote size & SHA-256 already match")
     parser.add_argument("--skip-latest-manifest", action="store_true", help="Upload only versioned manifest, do not update latest feed pointer")
+    parser.add_argument(
+        "--prune-old-versions",
+        action="store_true",
+        help="After uploading & verifying live manifest/binaries, delete older release folders and superseded hot zips under <prefix>/",
+    )
+    parser.add_argument(
+        "--keep-versions",
+        type=int,
+        default=1,
+        help="Number of latest release versions to keep in OSS when --prune-old-versions is enabled (default: 1)",
+    )
+    parser.add_argument("--prune-dry-run", action="store_true", help="Log which old OSS objects would be pruned without deleting them")
     parser.add_argument("--use-env-proxy", action="store_true", help="Respect HTTP(S)_PROXY env vars (default: direct domestic upload)")
     parser.add_argument("--check-only", action="store_true", help="Audit live OSS manifest & binary URLs without credentials")
     args = parser.parse_args()
@@ -597,6 +881,18 @@ def main() -> int:
             use_env_proxy=args.use_env_proxy,
             skip_latest_manifest=args.skip_latest_manifest,
         )
+        if args.prune_old_versions:
+            summary["prune"] = prune_old_oss_releases(
+                current_tag=args.tag,
+                keep_versions=args.keep_versions,
+                bucket=args.bucket,
+                endpoint=args.endpoint,
+                prefix=args.prefix,
+                ak_id=ak_id,
+                ak_secret=ak_secret,
+                use_env_proxy=args.use_env_proxy,
+                dry_run=args.prune_dry_run,
+            )
         _log(f"[OSS] DONE: {json.dumps(summary, ensure_ascii=False)}")
         return 0
     finally:
