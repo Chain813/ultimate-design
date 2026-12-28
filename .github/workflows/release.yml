@@ -18,7 +18,7 @@ on:
           - hot-only
           - full-only
       bundle_version:
-        description: 'Compatible hot update for this exact shell (e.g. 7.3.9-hot.3)'
+        description: 'Compatible hot update for this exact shell (e.g. 7.4.0-hot.1)'
         required: false
         type: string
       include_intro:
@@ -217,12 +217,18 @@ jobs:
           $env:PYTHONPATH = $ws
           $env:UD_WORKSPACE_ROOT = $ws
           $env:UD_DUCKDB_EXT_DIR = $ext
-          & $py -c "import os, duckdb, fastapi, geopandas, desktop.backend.main; c=duckdb.connect(':memory:'); c.execute('SET extension_directory=' + repr(os.environ['UD_DUCKDB_EXT_DIR'])); c.execute('LOAD spatial'); c.close(); print('Packaged sidecar and offline DuckDB spatial verified')"
+          & $py -c "import os, duckdb, fastapi, geopandas, ezdxf, momepy, ladybug, pyswmm, trimesh, pptx, desktop.backend.main; from desktop.backend.harness_core.tool_packs import build_default_registry; reg = build_default_registry(include_extensions=True); assert len(reg.list_packs()) == 15 and len(reg.list_tools()) == 88; c=duckdb.connect(':memory:'); c.execute('SET extension_directory=' + repr(os.environ['UD_DUCKDB_EXT_DIR'])); c.execute('LOAD spatial'); c.close(); print('Packaged sidecar, L0-L6 deps (15/88), and offline DuckDB spatial verified')"
           if (-not (Test-Path (Join-Path $unpacked "resources/app.asar.unpacked/frontend-dist/intro/plates/plate-01.webp"))) {
             throw "Missing unpacked intro assets in release/win-unpacked"
           }
           if (-not (Test-Path (Join-Path $unpacked "resources/workspace/native/ud_fast_gateway/bin/ud-gateway.exe"))) {
             throw "Missing Rust Fast-Boot Local Gateway binary (ud-gateway.exe) in release/win-unpacked"
+          }
+          if (-not (Test-Path (Join-Path $unpacked "resources/workspace/tools/dcc_bridges/sketchup_bridge/ud_sketchup_bridge.rb"))) {
+            throw "Missing SketchUp DCC bridge sources in release/win-unpacked"
+          }
+          if (-not (Test-Path (Join-Path $unpacked "resources/workspace/tools/dcc_bridges/blender_addon/ud_blender_bridge.py"))) {
+            throw "Missing Blender DCC bridge addon in release/win-unpacked"
           }
 
       - name: Generate SHA256SUMS.txt

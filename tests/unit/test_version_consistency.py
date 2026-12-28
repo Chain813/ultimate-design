@@ -1,6 +1,7 @@
-"""Verify application version is synchronized across Python and desktop manifests."""
+"""Verify application version is synchronized across Python, desktop manifests, and citation metadata."""
 
 import json
+import re
 import tomllib
 from pathlib import Path
 
@@ -12,8 +13,14 @@ def test_versions_are_consistent_across_manifests():
 
     pyproj = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     electron_pkg = json.loads((ROOT / "desktop/electron/package.json").read_text(encoding="utf-8"))
+    electron_lock = json.loads((ROOT / "desktop/electron/package-lock.json").read_text(encoding="utf-8"))
     frontend_pkg = json.loads((ROOT / "desktop/frontend/package.json").read_text(encoding="utf-8"))
+    citation_text = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
+    citation_match = re.search(r'^version:\s*"([^"]+)"', citation_text, flags=re.MULTILINE)
 
     assert pyproj["project"]["version"] == __version__
     assert electron_pkg["version"] == __version__
+    assert electron_lock["version"] == __version__
+    assert electron_lock["packages"][""]["version"] == __version__
     assert frontend_pkg["version"] == __version__
+    assert citation_match is not None and citation_match.group(1) == __version__

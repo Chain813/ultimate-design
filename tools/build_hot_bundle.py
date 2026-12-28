@@ -145,6 +145,7 @@ def build_hot_bundle(
         total_files += _add_directory(zf, REPO_ROOT / "desktop" / "backend", "workspace-patch/desktop/backend")
         total_files += _add_directory(zf, REPO_ROOT / "src", "workspace-patch/src")
         total_files += _add_directory(zf, REPO_ROOT / "tools" / "drawings", "workspace-patch/tools/drawings")
+        total_files += _add_directory(zf, REPO_ROOT / "tools" / "dcc_bridges", "workspace-patch/tools/dcc_bridges")
         total_files += _add_directory(
             zf,
             REPO_ROOT / "native" / "rs_building_kernel" / "bin",

@@ -2,7 +2,7 @@
 
 [项目首页](../README.md) · [文档中心](README.md) · [架构与接口](handover/ARCHITECTURE.md) · [功能现状与适用范围](ROADMAP_AND_STATUS.md)
 
-本文档为 UltimateDESIGN（当前源码版本 **7.3.9**）全量模块的单一权威功能约束说明，界定**基础工作台（六大工作室）**与**规划智能体工作站（Urban Planning Harness L0–L6）**各模块的职责、输入输出、权限边界与禁区。
+本文档为 UltimateDESIGN（当前源码版本 **7.4.0**）全量模块的单一权威功能约束说明，界定**基础工作台（六大工作室）**与**规划智能体工作站（Urban Planning Harness L0–L6）**各模块的职责、输入输出、权限边界与禁区。
 
 ---
 

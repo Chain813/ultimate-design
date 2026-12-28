@@ -12,7 +12,7 @@ Rather than a text-only chat wrapper, it gives AI models a structured, verifiabl
 
 ## Get started
 
-**Windows x64** · Choose a [release](https://github.com/Chain813/ultimate-design/releases) that includes an `UltimateDESIGN-Setup-…-x64.exe` installer. A hot-update ZIP requires a compatible desktop installation. The [source version](src/__version__.py) is **7.3.9**. Check the attached files for the version actually distributed.
+**Windows x64** · Choose a [release](https://github.com/Chain813/ultimate-design/releases) that includes an `UltimateDESIGN-Setup-…-x64.exe` installer. A hot-update ZIP requires a compatible desktop installation. The [source version](src/__version__.py) is **7.4.0**. Check the attached files for the version actually distributed.
 
 **From source** · Use Python 3.13, Node.js 24, pnpm 11 and npm. Run these commands in PowerShell. The setup script handles the Python environment and builds the web interface when missing. Install Electron separately.
 

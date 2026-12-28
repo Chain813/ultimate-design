@@ -1,10 +1,18 @@
 import json
 from pathlib import Path
 import struct
+import sys
+import zipfile
 
 import pytest
 
-from tools.build_desktop_release import ELECTRON_DIR, verify_packaged_electron_shell
+from tools import build_hot_bundle
+from tools.build_desktop_release import (
+    ELECTRON_DIR,
+    REPO_ROOT,
+    verify_packaged_electron_shell,
+    verify_staged_runtime_dependencies,
+)
 
 
 def _asar_index(path, filenames):
@@ -39,3 +47,42 @@ def test_shell_module_closure_requires_close_guard(tmp_path: Path):
 def test_actual_builder_manifest_lists_close_guard():
     manifest = json.loads((ELECTRON_DIR / "package.json").read_text(encoding="utf-8"))
     assert "closeGuard.cjs" in manifest["build"]["files"]
+
+
+def test_verify_staged_runtime_dependencies_passes_current_venv_and_catches_missing_pkg():
+    verify_staged_runtime_dependencies(Path(sys.executable), REPO_ROOT)
+    with pytest.raises(RuntimeError, match="missing required L0-L6 packages"):
+        verify_staged_runtime_dependencies(
+            Path(sys.executable),
+            REPO_ROOT,
+            required_imports=("duckdb", "_nonexistent_l6_sentinel_pkg_xyz"),
+        )
+
+
+def test_build_hot_bundle_includes_dcc_bridges_and_l6_cognition(tmp_path: Path, monkeypatch):
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    (dist_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+    monkeypatch.setattr(build_hot_bundle, "FRONTEND_DIST", dist_dir)
+
+    out_dir = tmp_path / "hot-out"
+    zip_path, manifest_path = build_hot_bundle.build_hot_bundle(
+        bundle_version="7.4.0-hot.1",
+        min_shell_version="7.4.0",
+        release_tag="v7.4.0",
+        repo_slug="Chain813/ultimate-design",
+        include_intro=False,
+        notes="preflight",
+        out_dir=out_dir,
+    )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["minShellVersion"] == "7.4.0"
+    assert manifest["bundleVersion"] == "7.4.0-hot.1"
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = set(zf.namelist())
+    assert "workspace-patch/tools/dcc_bridges/sketchup_bridge/ud_sketchup_bridge.rb" in names
+    assert "workspace-patch/tools/dcc_bridges/blender_addon/ud_blender_bridge.py" in names
+    assert "workspace-patch/desktop/backend/harness_cognition/benchmark.py" in names
+    assert "workspace-patch/desktop/backend/harness_planning/local_packs/cn_northeast_severe_cold.yaml" in names
+    assert "workspace-patch/desktop/backend/harness_planning/local_packs/jp_bsa_slant_shadow.yaml" in names
+    assert sum(1 for n in names if n.startswith("workspace-patch/desktop/backend/harness_planning/local_packs/") and n.endswith(".yaml")) == 12

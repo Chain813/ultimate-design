@@ -20,7 +20,7 @@ UltimateDESIGN 是一套**专用于城市设计、城市更新与城镇规划的
 | 检查图纸与报告 | 先读[交付检查表](docs/practitioner/DELIVERABLES_STANDARDS.md)与[模块功能与边界](docs/HARNESS_MODULES.md)，核对底图、CGCS2000 矢量、DXF 图层和 Word 说明书内容。 |
 | 运行或修改源码 | 按下方命令启动。模块关系见[架构说明](docs/handover/ARCHITECTURE.md)与[模块约束](docs/HARNESS_MODULES.md)，提交流程见[贡献指南](CONTRIBUTING.md)。 |
 
-本分支的[源码版本](src/__version__.py)为 **7.3.9**。发布页可能同时有安装器、热更新 ZIP 和源码包。首次安装请选择 Windows x64 安装器，具体版本以该条发布记录的附件为准。
+本分支的[源码版本](src/__version__.py)为 **7.4.0**。发布页可能同时有安装器、热更新 ZIP 和源码包。首次安装请选择 Windows x64 安装器，具体版本以该条发布记录的附件为准。
 
 ## 用长春工程走一遍设计流程
 

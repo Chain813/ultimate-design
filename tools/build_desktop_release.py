@@ -200,7 +200,7 @@ def stage_standalone_workspace() -> None:
             shutil.copy2(REPO_ROOT / root_doc, BUNDLED_WORKSPACE / root_doc)
     docs_dst = BUNDLED_WORKSPACE / "docs"
     docs_dst.mkdir(parents=True, exist_ok=True)
-    for top_doc in ("README.md", "ROADMAP_AND_STATUS.md"):
+    for top_doc in ("README.md", "ROADMAP_AND_STATUS.md", "HARNESS_MODULES.md"):
         doc_path = REPO_ROOT / "docs" / top_doc
         if doc_path.exists():
             shutil.copy2(doc_path, docs_dst / top_doc)
@@ -216,6 +216,13 @@ def stage_standalone_workspace() -> None:
         _robocopy(
             REPO_ROOT / "tools" / "drawings",
             tools_dst / "drawings",
+            exclude_dirs=["__pycache__"],
+            exclude_files=["*.pyc"],
+        )
+    if (REPO_ROOT / "tools" / "dcc_bridges").exists():
+        _robocopy(
+            REPO_ROOT / "tools" / "dcc_bridges",
+            tools_dst / "dcc_bridges",
             exclude_dirs=["__pycache__"],
             exclude_files=["*.pyc"],
         )
@@ -324,6 +331,99 @@ def stage_standalone_runtime(skip_sync: bool = False, python_dir: str | None = N
 
     rt_mb = sum(f.stat().st_size for f in BUNDLED_RUNTIME.rglob("*") if f.is_file()) / 1024 / 1024
     print(f"[BUILD] Staged standalone runtime + DuckDB spatial extension: {rt_mb:.1f} MB")
+
+
+REQUIRED_RUNTIME_IMPORTS: tuple[str, ...] = (
+    "duckdb",
+    "fastapi",
+    "pydantic",
+    "geopandas",
+    "shapely",
+    "pyproj",
+    "numpy",
+    "scipy",
+    "matplotlib",
+    "PIL",
+    "yaml",
+    "docx",
+    "pptx",
+    "ezdxf",
+    "momepy",
+    "ladybug",
+    "pyswmm",
+    "trimesh",
+    "orjson",
+    "httpx",
+)
+
+REQUIRED_WORKSPACE_FILES: tuple[str, ...] = (
+    "desktop/backend/main.py",
+    "tools/dcc_bridges/sketchup_bridge/ud_sketchup_bridge.rb",
+    "tools/dcc_bridges/blender_addon/ud_blender_bridge.py",
+    "docs/HARNESS_MODULES.md",
+    "data/rag_knowledge.json",
+)
+
+
+def verify_staged_runtime_dependencies(
+    py_exe: Path,
+    workspace_dir: Path,
+    *,
+    required_imports: tuple[str, ...] = REQUIRED_RUNTIME_IMPORTS,
+) -> None:
+    """Fail fast if the staged Python runtime or workspace misses L0-L6 dependencies/assets."""
+    if not py_exe.is_file():
+        raise RuntimeError(f"Missing staged Python executable: {py_exe}")
+    missing_assets = [rel for rel in REQUIRED_WORKSPACE_FILES if not (workspace_dir / rel).is_file()]
+    if missing_assets:
+        raise RuntimeError(f"Staged workspace missing required assets: {', '.join(missing_assets)}")
+
+    probe = (
+        "import importlib.util, json, sys; "
+        f"mods = {list(required_imports)!r}; "
+        "missing = [m for m in mods if importlib.util.find_spec(m) is None]; "
+        "print(json.dumps({'missing': missing})); "
+        "sys.exit(0 if not missing else 2)"
+    )
+    env = os.environ.copy()
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PYTHONPATH"] = str(workspace_dir)
+    proc = subprocess.run(
+        [str(py_exe), "-c", probe],
+        cwd=str(workspace_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stdout or proc.stderr or "").strip()
+        raise RuntimeError(
+            f"Staged Python runtime ({py_exe}) is missing required L0-L6 packages: {detail}. "
+            "Sync dependencies into the bundled Python environment (`pip install -e .` or `pip install -r requirements.lock.txt`) "
+            "before building the standalone Windows installer."
+        )
+
+    catalog_probe = (
+        "from desktop.backend.harness_core.tool_packs import build_default_registry; "
+        "base = build_default_registry(include_extensions=False); "
+        "ext = build_default_registry(include_extensions=True); "
+        "assert len(base.list_packs()) == 7 and len(base.list_tools()) == 37, (len(base.list_packs()), len(base.list_tools())); "
+        "assert len(ext.list_packs()) == 15 and len(ext.list_tools()) == 88, (len(ext.list_packs()), len(ext.list_tools())); "
+        "print('CATALOG_OK 7/37 15/88')"
+    )
+    cat_proc = subprocess.run(
+        [str(py_exe), "-c", catalog_probe],
+        cwd=str(workspace_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if cat_proc.returncode != 0:
+        detail = (cat_proc.stderr or cat_proc.stdout or "").strip()
+        raise RuntimeError(f"Staged backend catalog verification failed: {detail}")
+    print(f"[BUILD] Verified staged Python runtime ({len(required_imports)} core packages + 15/88 Harness catalog + DCC bridges)")
 
 
 def run_electron_builder(target: str) -> None:
@@ -458,6 +558,7 @@ def main() -> int:
     sync_frontend_into_electron()
     stage_standalone_workspace()
     stage_standalone_runtime(skip_sync=args.skip_runtime_sync, python_dir=args.python_dir)
+    verify_staged_runtime_dependencies(BUNDLED_RUNTIME / "python" / "python.exe", BUNDLED_WORKSPACE)
     run_electron_builder(args.target)
 
     unpacked_exe = RELEASE_DIR / "win-unpacked" / "UltimateDESIGN.exe"
