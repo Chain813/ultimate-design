@@ -14,7 +14,7 @@ Rather than a text-only chat wrapper, it gives AI models a structured, verifiabl
 
 ## Get started
 
-**Windows x64** · Download `UltimateDESIGN-Setup-7.4.0-x64.exe` directly via the [Mainland China OSS Mirror (Aliyun Beijing)](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe) ([SHA256SUMS.txt](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/SHA256SUMS.txt)) or from [GitHub Releases](https://github.com/Chain813/ultimate-design/releases). Desktop hot-updates automatically prefer the China OSS mirror with GitHub fallback. A hot-update ZIP requires a compatible desktop installation. The [source version](src/__version__.py) is **7.4.0**. Check the attached files for the version actually distributed.
+**Windows x64** · Download the slim `~256 MB` `UltimateDESIGN-Setup-7.4.0-x64.exe` directly via the [Mainland China OSS Mirror (Aliyun Beijing)](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe) ([SHA256SUMS.txt](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/SHA256SUMS.txt)) or from [GitHub Releases](https://github.com/Chain813/ultimate-design/releases). First-time installs let you pick any drive (`D:` / `E:`); subsequent shell and hot updates download in-app with resumable HTTP Range + SHA-256 verification and upgrade directly in place without bouncing files through `C:\`. On first launch, the slim client downloads the decoupled Python 3.13 + DuckDB Spatial runtime pack (`~447 MB`, Aliyun Beijing OSS primary with GitHub fallback and offline `.tar.gz` import) once onto your chosen install drive, runs 100% offline thereafter, and preserves the runtime across future upgrades with zero-copy NTFS rename. The [source version](src/__version__.py) is **7.4.0**. Check the attached files for the version actually distributed.
 
 **From source** · Use Python 3.13, Node.js 24, pnpm 11 and npm. Run these commands in PowerShell. The setup script handles the Python environment and builds the web interface when missing. Install Electron separately.
 
@@ -73,7 +73,7 @@ In GIS-guided mode, the design studio renders a fresh reference for the current 
 
 *Live screenshots captured from the current build running the bundled Changchun example (`1606×996`, click to view full size). Basemap © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) and © [CARTO](https://carto.com/attributions).*
 
-> For developers and reviewers: see the full engineering specification, 53-tool catalog, and safety boundaries in [Technical Module Specs](docs/HARNESS_MODULES.md).
+> For developers and reviewers: see the full engineering specification, **15-pack / 88-tool catalog** (`MAX_ACTIVE_TURN_TOOLS = 36`), and safety boundaries in [Technical Module Specs](docs/HARNESS_MODULES.md).
 
 ## Before starting a new site
 

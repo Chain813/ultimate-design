@@ -8,7 +8,7 @@
 
 | 现在要做什么 | 阅读顺序 |
 | --- | --- |
-| 了解各模块能力、权限边界与 53 项智能体工具 | [模块功能与边界约束](HARNESS_MODULES.md) → [本地 DCC 桥接](../tools/dcc_bridges/README.md) → [功能边界](ROADMAP_AND_STATUS.md) |
+| 了解各模块能力、权限边界与 15 包 / 88 项智能体工具 | [模块功能与边界约束](HARNESS_MODULES.md) → [本地 DCC 桥接](../tools/dcc_bridges/README.md) → [功能边界](ROADMAP_AND_STATUS.md) |
 | 找入口、快捷键或阶段编号 | [工作室手册](handover/USER_GUIDE.md) → [工作流与阶段表](WORKFLOW.md) → [术语表](GLOSSARY.md) |
 | 导入 GIS、下载底图或提取建筑 | [建库教程](handover/NEW_SITE_TUTORIAL.md) → [字段与坐标检查](practitioner/DATA_PREPARATION_WORKFLOW.md) → [数据来源与存储](handover/DATA_SOURCES.md) |
 | 接入文本模型、生成图像或视频 | [地段生形与 Nano Banana](handover/AIGC_STUDIO_GUIDE.md) · [账号和隐私](../SECURITY.md) · [旧版 Ollama 参考](handover/OLLAMA_GUIDE.md) |

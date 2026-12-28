@@ -16,13 +16,13 @@ UltimateDESIGN 是一套**专用于城市设计、城市更新与城镇规划的
 
 | 你的目标 | 第一步 |
 | --- | --- |
-| 第一次打开工作台 | **国内推荐直接下载** [UltimateDESIGN-Setup-7.4.0-x64.exe（阿里云北京 OSS 直连）](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe)（[SHA256SUMS.txt](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/SHA256SUMS.txt)），海外或备用可访问 [GitHub Releases](https://github.com/Chain813/ultimate-design/releases)，按[快速上手](docs/handover/GETTING_STARTED.md)查看长春工程。 |
+| 第一次打开工作台 | **国内推荐直接下载** [UltimateDESIGN-Setup-7.4.0-x64.exe（阿里云北京 OSS 直连 · 轻量化 ~256 MB）](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe)（[SHA256SUMS.txt](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/SHA256SUMS.txt)），海外或备用可访问 [GitHub Releases](https://github.com/Chain813/ultimate-design/releases)，按[快速上手](docs/handover/GETTING_STARTED.md)查看长春工程。 |
 | 研究自己的基地 | 在顶栏点「新建库」，取消复制示范底图，按[建库教程](docs/handover/NEW_SITE_TUTORIAL.md)导入研究范围和地块。 |
 | 准备课程设计或研究 | 从[选题与实验设计](docs/handover/THESIS_TOPICS.md)选一个可以检验的问题，按[成果整理指南](docs/handover/THESIS_GUIDE.md)记录数据和参数。 |
 | 检查图纸与报告 | 先读[交付检查表](docs/practitioner/DELIVERABLES_STANDARDS.md)与[模块功能与边界](docs/HARNESS_MODULES.md)，核对底图、CGCS2000 矢量、DXF 图层和 Word 说明书内容。 |
 | 运行或修改源码 | 按下方命令启动。模块关系见[架构说明](docs/handover/ARCHITECTURE.md)与[模块约束](docs/HARNESS_MODULES.md)，提交流程见[贡献指南](CONTRIBUTING.md)。 |
 
-本分支的[源码版本](src/__version__.py)为 **7.4.0**。桌面端增量更新与完整安装包链接默认优先走**阿里云北京 OSS 国内直连源**（不可达时自动切换至 GitHub Releases 备用源）。首次安装请选择 Windows x64 安装器，具体版本以当前发布记录与 `SHA256SUMS.txt` 为准。
+本分支的[源码版本](src/__version__.py)为 **7.4.0**。Windows 安装器采用**外壳与空间运行时解耦架构**（安装器约 **256 MB**，首次安装可自选 `D:/E:` 等目标盘，后续大/小版本均支持**客户端内断点续传 + SHA-256 校验一键原地静默升级**，不再重复选择路径也不占用 C 盘临时空间）；首次启动时会自动从**阿里云北京 OSS 国内直连源**（不可达时自动回退 GitHub Releases，亦支持本地离线 `.tar.gz` 导入）一次性拉取 Python 3.13 + DuckDB 空间算力底座（约 **447 MB**）至安装盘，完成后永久离线可用且后续客户端升级零拷贝保留。具体版本与摘要以发布页及 `SHA256SUMS.txt` 为准。
 
 ## 用长春工程走一遍设计流程
 

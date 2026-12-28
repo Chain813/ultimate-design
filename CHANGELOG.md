@@ -13,7 +13,9 @@
 - **L6-D 动态时空城乡体检**　对标《国土空间规划城市体检评估规程》（2025 版），支持多模式 GTFS/时刻表公交轨交等时圈、高斯 E2SFCA 公服供需匹配、严格零 PII（含全角 NFKC、手机号与国标身份证校验位拦截）昼夜活力潮汐诊断与多期肌理演变分析。
 - **L6-E 法定规划制图编译器**　新增控规分地块法定图则卡（SVG / 300 DPI GB 45438-2025 PNG / 6 层 R2010 米制 DXF）、参数化街道 U 型断面与连续沿街立面天际线，以及前置 C2 零漂移校验的矢量空间结构意向图，并实现过程图库预编译直通与 27 节 Word 附录嵌入。
 - **L6-F 多目标帕累托优化、多工种会审、设计锁协同与黄金评测**　新增 5 目标帕累托体块前沿（5 原型 / 5D 超体积）与独立空间形态 Critic、4 专业并行会审 + 总规划师 4 类跨专业冲突仲裁 + Verifier-5 摘要、CAD/SU/SP1 双向几何 Diff → 双 C7 人工独占设计意图锁与剩余地块配平，以及 18 案例零费用确定性全球规划黄金评测基准。
-- **打包与交付同步**　新增完整安装包打包校验（同步内嵌 `tools/dcc_bridges/` 与 `docs/HARNESS_MODULES.md`，并校验 `ezdxf`、`pyswmm`、`trimesh`、`momepy`、`ladybug-core` 与 `python-pptx` 运行时完整可用）；因本次新增多项 Python 运行时依赖，**须升级完整 Windows x64 `.exe` 安装器**（`minShellVersion = 7.4.0`）。
+- **打包与交付同步**　新增完整安装包打包校验（同步内嵌 `tools/dcc_bridges/`、`docs/HARNESS_MODULES.md` 与 Rust 快速启动网关 `ud-gateway.exe`，并校验 `ezdxf`、`pyswmm`、`trimesh`、`momepy`、`ladybug-core` 与 `python-pptx` 运行时完整可用）；因本次新增多项 Python 运行时依赖，**须升级完整 Windows x64 `.exe` 安装器**（`minShellVersion = 7.4.0`）。
+- **国内北京 OSS 直连、端内一键静默更新与旧版自动清理**　桌面更新清单与安装器默认优先使用阿里云北京 OSS 国内高速直连源并保留 GitHub Releases 自动回退；客户端同时支持热更新 ZIP 与完整安装器在端内断点续传下载、PE 头与 SHA-256 强校验以及点击「重启并自动更新」静默原地升级；CI 同步脚本（`tools/sync_release_to_oss.py`）在核验新版本全部 HTTP 200 后自动清理 OSS 旧版安装器（仅保留最新 1 个大版本与当前热更新包），GitHub Releases 保持完整历史归档。
+- **安装器瘦身、空间运行时解耦与目标盘原地升级**　新增 `tools/runtime_pack.py` 与 `desktop/electron/runtimeManager.cjs`，将 1.1 GB / 18,450 个文件的 Python 3.13 + DuckDB 空间底座解耦为按 `requirements.lock.txt` 哈希版本化的独立运行时包（`~447 MB` `.tar.gz`，托管于阿里云北京 OSS 并附 GitHub 预发布镜像），轻量化安装器由 ~690 MB 缩减至 **~256 MB**（~690 个文件）；客户端首次启动自动断点续传拉取并经由 Unicode 安全的 Windows 原生 `tar.exe` 管道解压至用户所选安装盘（亦支持断网环境本地 `.tar.gz` 离线导入）。同步新增 `desktop/electron/build/installer.nsh` 自定义 NSIS 逻辑：首装自由选盘，后续升级自动跳过目录选择、直解目标盘、消除 C 盘临时目录复制与残留缓存，并通过同盘 NTFS 零拷贝重命名保留已就绪的空间运行时；同时 `release.yml` 接入依赖缓存、按需构建运行时包与云端直推 GitHub Release。
 
 ## 7.3.9（AI 规划助手、三维建模联动与完整文本交付）
 

@@ -38,6 +38,11 @@
 
 上述工具与桌面「图册导出」采用不同入口。增加独立绘图模块后仍需核对桌面图号和实际取图逻辑，见[制图手册](../docs/skills/code_drawing_skill.md)。
 
-## 构建
+## 构建与发布
 
-[build_desktop_release.py](build_desktop_release.py) 负责 Windows 目录版与 NSIS 打包。[build_hot_bundle.py](build_hot_bundle.py) 负责 `UltimateDESIGN-HotUpdate-*.zip` 与版本清单。外壳或运行时变化请查[发版流程](../docs/handover/MAINTAINER_HANDOVER.md)。
+- [build_desktop_release.py](build_desktop_release.py) 负责 Windows 目录版与 NSIS 安装器打包（支持 `--runtime-mode slim` 轻量化模式与 `--runtime-mode bundled` 全离线合体模式）。
+- [runtime_pack.py](runtime_pack.py) 根据 `requirements.lock.txt` 生成确定性 `runtimeId`，负责独立 Python 3.13 + DuckDB 空间算力运行时包（`.tar.gz`）的打包、线上巡检（`--check-live`）与阿里云北京 OSS 上传/旧包清理。
+- [build_hot_bundle.py](build_hot_bundle.py) 负责轻量热更新 `UltimateDESIGN-HotUpdate-*.zip` 与版本清单。
+- [sync_release_to_oss.py](sync_release_to_oss.py) 负责将发布产物并发分片同步至阿里云北京 OSS、回填 `installerSha256`、线上 `HEAD` 巡检并自动清理旧版本安装包。
+
+外壳或运行时发版流程请查[发版手册](../docs/handover/MAINTAINER_HANDOVER.md)。
