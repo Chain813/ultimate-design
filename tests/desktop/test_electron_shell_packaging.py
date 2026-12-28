@@ -197,3 +197,52 @@ def test_sync_release_to_oss_pruning_keeps_latest_and_protects_live_assets():
         "releases/v7.4.0/UltimateDESIGN-HotUpdate-7.4.0-hot.2.zip",
     ]
 
+
+def test_enrich_manifest_stamps_installer_sha256_from_local_and_remote(tmp_path: Path, monkeypatch):
+    import hashlib
+    import tools.sync_release_to_oss as oss_sync
+
+    exe = tmp_path / "UltimateDESIGN-Setup-7.4.0-x64.exe"
+    exe.write_bytes(b"MZ" + b"X" * 2048)
+    expected_sha = hashlib.sha256(exe.read_bytes()).hexdigest()
+
+    manifest_file = tmp_path / "hot-update-manifest.json"
+    manifest_file.write_text(
+        json.dumps(
+            {
+                "version": "7.4.0",
+                "bundleVersion": "7.4.0-hot.4",
+                "releaseTag": "v7.4.0",
+                "installerUrl": "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_path = tmp_path / "out" / "hot-update-manifest.json"
+    enriched, _raw = oss_sync.enrich_manifest_with_installer_metadata(
+        manifest_file,
+        binaries=[exe],
+        tag="v7.4.0",
+        write_enriched_path=out_path,
+    )
+    assert enriched["installerSha256"] == expected_sha
+    assert enriched["installerBytes"] == 2050
+    assert json.loads(out_path.read_text(encoding="utf-8"))["installerSha256"] == expected_sha
+
+    # Hot-only fallback: no local .exe -> falls back to remote OSS HEAD x-oss-meta-sha256
+    monkeypatch.setattr(
+        oss_sync,
+        "head_remote_object",
+        lambda key, **_kw: {"size": 611_633_882, "sha256": "b" * 64, "etag": "e"}
+        if key == "releases/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe"
+        else None,
+    )
+    enriched_remote, _raw2 = oss_sync.enrich_manifest_with_installer_metadata(
+        manifest_file,
+        binaries=[],
+        tag="v7.4.0",
+    )
+    assert enriched_remote["installerSha256"] == "b" * 64
+    assert enriched_remote["installerBytes"] == 611_633_882
+

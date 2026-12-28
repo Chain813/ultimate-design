@@ -180,12 +180,20 @@ let autoUpdateState = {
   shellVersion: "",
   latestVersion: "",
   percent: 0,
+  receivedBytes: 0,
+  totalBytes: 0,
   notes: "",
   installerUrl: "",
+  installerMirrors: [],
+  installerSha256: "",
+  installerBytes: 0,
   hotBundleBytes: 0,
   error: "",
 };
 let autoUpdatePromise = null;
+let installerDownloadPromise = null;
+let installerDownloadAbortController = null;
+let installerApplyInFlight = false;
 let gatewayProc = null;
 let gatewayReady = false;
 let sidecarProc = null;
@@ -1241,6 +1249,183 @@ function registerIpcHandlers() {
     return { canceled: false, record };
   });
 
+  ipcMain.handle("ud:downloadFullInstaller", async (_event, payload = {}) => {
+    if (process.platform !== "win32") {
+      throw new Error("当前平台暂不支持客户端内静默安装器更新，请使用浏览器下载对应安装包");
+    }
+    if (installerDownloadPromise) {
+      return installerDownloadPromise;
+    }
+    const fetcher =
+      electronNet && typeof electronNet.fetch === "function"
+        ? (...args) => electronNet.fetch(...args)
+        : globalThis.fetch;
+
+    const installerUrl = String(payload.installerUrl || autoUpdateState.installerUrl || "").trim();
+    const installerMirrors = Array.isArray(payload.installerMirrors)
+      ? payload.installerMirrors
+      : autoUpdateState.installerMirrors || [];
+    const expectedSha256 = String(
+      payload.expectedSha256 || payload.installerSha256 || autoUpdateState.installerSha256 || ""
+    ).trim();
+    const expectedBytes = Number(
+      payload.expectedBytes || payload.installerBytes || autoUpdateState.installerBytes || 0
+    );
+    const latestVersion = String(payload.latestVersion || autoUpdateState.latestVersion || "").trim();
+    const notes = String(payload.notes || autoUpdateState.notes || "");
+
+    const ctrl = new AbortController();
+    installerDownloadAbortController = ctrl;
+
+    setAutoUpdateState({
+      phase: "installer-downloading",
+      latestVersion,
+      notes,
+      installerUrl,
+      installerMirrors,
+      installerSha256: expectedSha256,
+      installerBytes: expectedBytes,
+      receivedBytes: 0,
+      totalBytes: expectedBytes,
+      percent: 0,
+      error: "",
+    });
+
+    installerDownloadPromise = hotUpdater
+      .downloadAndStageFullInstaller({
+        installerUrl,
+        installerMirrors,
+        expectedSha256,
+        expectedBytes,
+        latestVersion,
+        notes,
+        userDataDir: app.getPath("userData"),
+        bundledShellVersion: app.getVersion(),
+        fetchImpl: fetcher,
+        signal: ctrl.signal,
+        onProgress: (progress) => {
+          setAutoUpdateState({
+            phase: "installer-downloading",
+            latestVersion,
+            notes,
+            installerUrl,
+            installerMirrors,
+            installerSha256: expectedSha256,
+            installerBytes: expectedBytes || progress.totalBytes || 0,
+            receivedBytes: Number(progress.receivedBytes || 0),
+            totalBytes: Number(progress.totalBytes || expectedBytes || 0),
+            percent: Number(progress.percent || 0),
+            error: "",
+          });
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send("ud:hot-update-progress", progress);
+          }
+        },
+      })
+      .then(async (record) => {
+        await session.defaultSession.clearCache().catch(() => {});
+        setAutoUpdateState({
+          phase: "installer-ready",
+          latestVersion: record.version || latestVersion,
+          notes: record.notes || notes,
+          installerUrl,
+          installerMirrors,
+          installerSha256: record.sha256,
+          installerBytes: record.bytes,
+          receivedBytes: record.bytes,
+          totalBytes: record.bytes,
+          percent: 100,
+          error: "",
+        });
+        return { ok: true, record };
+      })
+      .catch((err) => {
+        const canceled = err?.name === "AbortError" || ctrl.signal.aborted;
+        const msg = canceled ? "下载已取消，下次点击可断点续传" : err instanceof Error ? err.message : String(err);
+        setAutoUpdateState({
+          phase: "installer-required",
+          latestVersion,
+          notes,
+          installerUrl,
+          installerMirrors,
+          installerSha256: expectedSha256,
+          installerBytes: expectedBytes,
+          receivedBytes: 0,
+          totalBytes: expectedBytes,
+          percent: 0,
+          error: canceled ? "" : msg,
+        });
+        if (canceled) {
+          return { ok: false, canceled: true, error: msg };
+        }
+        throw err;
+      })
+      .finally(() => {
+        installerDownloadPromise = null;
+        if (installerDownloadAbortController === ctrl) {
+          installerDownloadAbortController = null;
+        }
+      });
+
+    return installerDownloadPromise;
+  });
+
+  ipcMain.handle("ud:cancelFullInstallerDownload", async () => {
+    if (installerDownloadAbortController) {
+      installerDownloadAbortController.abort();
+      return { canceled: true };
+    }
+    return { canceled: false };
+  });
+
+  ipcMain.handle("ud:applyStagedInstallerAndRestart", async () => {
+    if (process.platform !== "win32") {
+      return { ok: false, error: "仅 Windows 桌面端支持安装器原地静默更新" };
+    }
+    if (installerApplyInFlight) {
+      return { ok: false, error: "正在启动安装更新程序，请稍候" };
+    }
+    let verified;
+    try {
+      verified = hotUpdater.verifyStagedInstallerBeforeLaunch(
+        app.getPath("userData"),
+        app.getVersion()
+      );
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    installerApplyInFlight = true;
+    try {
+      windowCloseGuard.allowImmediateExit();
+      isQuitting = true;
+      urbanDrawAuthManager.cleanup();
+      stopSidecar();
+
+      const child = spawn(verified.installerPath, verified.silentArgs, {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      child.unref();
+
+      setTimeout(() => {
+        app.exit(0);
+      }, 120);
+      return { ok: true, version: verified.version };
+    } catch (err) {
+      installerApplyInFlight = false;
+      isQuitting = false;
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  });
+
   ipcMain.handle("ud:rollbackHotBundle", async () => {
     const res = hotUpdater.rollbackHotBundle(app.getPath("userData"));
     await session.defaultSession.clearCache().catch(() => {});
@@ -1381,6 +1566,10 @@ app.on("second-instance", () => {
 
 if (gotSingleInstanceLock) {
   app.whenReady().then(async () => {
+    hotUpdater.cleanupSupersededStagedInstaller(
+      app.getPath("userData"),
+      app.getVersion()
+    );
     activeHotBundle = hotUpdater.resolveActiveHotBundle(
       app.getPath("userData"),
       app.getVersion()

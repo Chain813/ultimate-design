@@ -46,4 +46,4 @@ npm --prefix desktop/electron ci
 
 ## 升级与保留工程
 
-关掉工作台后备份[工程与输出目录](DATA_SOURCES.md)。在桌面设置中找到「版本与更新」，可检查更新、切换启动时自动检查或导入发布方提供的本地 ZIP。桌面端默认优先连接**阿里云北京 OSS 国内直连源**（`https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/hot-update-manifest.json`），若主源不可达会自动回退至 GitHub Releases 备用源；此前旧版本已保存默认 GitHub 地址的用户在升级到新版外壳后会自动迁移到国内优先源。核对最低壳版本和更新来源，按提示重启。若要求升级外壳，可点击弹窗或设置页中的「下载安装包（国内直连）」或「备用源」获取对应安装器。遇到问题时记录外壳和补丁版本，见[排错指南](FAQ.md)。
+关掉工作台后备份[工程与输出目录](DATA_SOURCES.md)。在桌面设置中找到「版本与更新」，可检查更新、切换启动时自动检查或导入发布方提供的本地 ZIP。桌面端默认优先连接**阿里云北京 OSS 国内直连源**（`https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/hot-update-manifest.json`），若主源不可达会自动回退至 GitHub Releases 备用源；此前旧版本已保存默认 GitHub 地址的用户在升级到新版外壳后会自动迁移到国内优先源。无论小补丁（热更新 ZIP）还是大版本（完整安装器），Windows 客户端均支持**直接在客户端内断点续传下载并完成 SHA-256 强校验，点击「重启并自动更新」即可静默原地升级并重新启动**，无需经由浏览器手动下载运行；如遇特殊环境限制，亦保留「浏览器下载」与「备用源」入口。遇到问题时记录外壳和补丁版本，见[排错指南](FAQ.md)。

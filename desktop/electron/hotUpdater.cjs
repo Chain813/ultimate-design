@@ -16,6 +16,24 @@ const LEGACY_HOT_UPDATE_FEED_URLS = new Set([
 const MAX_BOOT_FAILURES_BEFORE_ROLLBACK = 2;
 const DEFAULT_MANIFEST_TIMEOUT_MS = 8000;
 const DEFAULT_DOWNLOAD_TIMEOUT_MS = 20000;
+const DEFAULT_CHUNK_TIMEOUT_MS = 30000;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
+
+function normalizeSha256Hex(raw) {
+  const cleaned = String(raw || "").trim().toLowerCase();
+  return SHA256_HEX_RE.test(cleaned) ? cleaned : "";
+}
+
+function normalizePositiveBytes(raw) {
+  const num = Number(raw);
+  return Number.isSafeInteger(num) && num > 0 ? num : 0;
+}
+
+function createAbortError(message = "下载已取消") {
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
 
 function normalizeHotUpdateFeedUrl(rawUrl) {
   const cleaned = String(rawUrl || "").trim();
@@ -49,22 +67,101 @@ function normalizeHttpUrlList(primaryUrl, extraUrls) {
   return out;
 }
 
-async function fetchWithTimeout(fetchImpl, url, init = {}, timeoutMs = DEFAULT_MANIFEST_TIMEOUT_MS) {
-  if (!(timeoutMs > 0) || typeof AbortController !== "function") {
+async function fetchWithTimeout(
+  fetchImpl,
+  url,
+  init = {},
+  timeoutMs = DEFAULT_MANIFEST_TIMEOUT_MS,
+  externalSignal = null
+) {
+  if (externalSignal?.aborted) {
+    throw createAbortError();
+  }
+  if ((!(timeoutMs > 0) && !externalSignal) || typeof AbortController !== "function") {
     return fetchImpl(url, init);
   }
   const ctrl = new AbortController();
-  const timer = setTimeout(() => {
-    ctrl.abort(new Error(`请求超时 (${timeoutMs}ms)`));
-  }, timeoutMs);
-  if (typeof timer.unref === "function") {
-    timer.unref();
+  const onExternalAbort = () => {
+    ctrl.abort(externalSignal.reason || createAbortError());
+  };
+  if (externalSignal) {
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  let timer = null;
+  if (timeoutMs > 0) {
+    timer = setTimeout(() => {
+      ctrl.abort(new Error(`请求超时 (${timeoutMs}ms)`));
+    }, timeoutMs);
+    if (typeof timer.unref === "function") {
+      timer.unref();
+    }
   }
   try {
     return await fetchImpl(url, { ...init, signal: ctrl.signal });
   } finally {
-    clearTimeout(timer);
+    if (timer) clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
   }
+}
+
+async function readChunkWithTimeout(reader, chunkTimeoutMs, externalSignal) {
+  if (externalSignal?.aborted) {
+    throw createAbortError();
+  }
+  if (!(chunkTimeoutMs > 0) && !externalSignal) {
+    return reader.read();
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onAbort);
+      }
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      Promise.resolve(reader.cancel?.()).catch(() => {});
+      reject(createAbortError());
+    };
+    if (externalSignal) {
+      externalSignal.addEventListener("abort", onAbort, { once: true });
+    }
+    if (chunkTimeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        Promise.resolve(reader.cancel?.()).catch(() => {});
+        reject(new Error(`下载数据流超时 (${chunkTimeoutMs}ms)`));
+      }, chunkTimeoutMs);
+      if (typeof timer.unref === "function") {
+        timer.unref();
+      }
+    }
+    reader.read().then(
+      (res) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(res);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      }
+    );
+  });
 }
 
 const CRC32_TABLE = (() => {
@@ -138,6 +235,157 @@ function getHotBundlesRoot(userDataDir) {
 
 function getActivePointerPath(userDataDir) {
   return path.join(getHotBundlesRoot(userDataDir), "active.json");
+}
+
+function getInstallersRoot(userDataDir) {
+  return path.join(getHotBundlesRoot(userDataDir), "installers");
+}
+
+function getStagedInstallerPointerPath(userDataDir) {
+  return path.join(getInstallersRoot(userDataDir), "staged-installer.json");
+}
+
+function isPathStrictlyInside(parentDir, candidatePath) {
+  const root = path.resolve(parentDir);
+  const resolved = path.resolve(candidatePath);
+  const rel = path.relative(root, resolved);
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function readStagedInstallerRecord(userDataDir) {
+  const p = getStagedInstallerPointerPath(userDataDir);
+  if (!fs.existsSync(p)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(p, "utf-8"));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch (_err) {
+    return null;
+  }
+}
+
+function writeStagedInstallerRecord(userDataDir, record) {
+  const root = getInstallersRoot(userDataDir);
+  fs.mkdirSync(root, { recursive: true });
+  const target = getStagedInstallerPointerPath(userDataDir);
+  const tmp = `${target}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(record, null, 2), "utf-8");
+  fs.renameSync(tmp, target);
+}
+
+function pruneInstallerFiles(userDataDir, keepFilePaths = []) {
+  const root = getInstallersRoot(userDataDir);
+  if (!fs.existsSync(root)) return;
+  const keepSet = new Set(
+    keepFilePaths.filter(Boolean).map((p) => path.resolve(p).toLowerCase())
+  );
+  keepSet.add(path.resolve(getStagedInstallerPointerPath(userDataDir)).toLowerCase());
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const full = path.resolve(root, entry.name);
+    if (keepSet.has(full.toLowerCase())) continue;
+    try {
+      fs.rmSync(full, { force: true });
+    } catch (_err) {
+      // ignore locked temp file
+    }
+  }
+}
+
+function hasValidPeHeader(filePath) {
+  let fd = -1;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const hdr = Buffer.allocUnsafe(2);
+    const readBytes = fs.readSync(fd, hdr, 0, 2, 0);
+    return readBytes === 2 && hdr[0] === 0x4d && hdr[1] === 0x5a; // "MZ"
+  } catch (_err) {
+    return false;
+  } finally {
+    if (fd !== -1) {
+      try {
+        fs.closeSync(fd);
+      } catch (_closeErr) {
+        // ignore
+      }
+    }
+  }
+}
+
+function cleanupSupersededStagedInstaller(userDataDir, bundledShellVersion) {
+  const record = readStagedInstallerRecord(userDataDir);
+  if (!record) return false;
+  const ver = String(record.version || "").trim();
+  if (!ver || compareVersions(ver, bundledShellVersion) <= 0) {
+    try {
+      fs.rmSync(getStagedInstallerPointerPath(userDataDir), { force: true });
+    } catch (_err) {
+      // ignore
+    }
+    pruneInstallerFiles(userDataDir, []);
+    return true;
+  }
+  return false;
+}
+
+function resolveStagedInstaller(userDataDir, bundledShellVersion) {
+  if (!userDataDir || !bundledShellVersion) return null;
+  if (cleanupSupersededStagedInstaller(userDataDir, bundledShellVersion)) {
+    return null;
+  }
+  const record = readStagedInstallerRecord(userDataDir);
+  if (!record) return null;
+
+  const ver = String(record.version || "").trim();
+  const sha256 = normalizeSha256Hex(record.sha256);
+  const bytes = normalizePositiveBytes(record.bytes);
+  const installerPath = String(record.installerPath || "").trim();
+  if (!ver || !sha256 || !bytes || !installerPath) return null;
+  if (compareVersions(ver, bundledShellVersion) <= 0) return null;
+  if (!isPathStrictlyInside(getInstallersRoot(userDataDir), installerPath)) return null;
+
+  try {
+    const stat = fs.statSync(installerPath);
+    if (!stat.isFile() || stat.size !== bytes) {
+      return null;
+    }
+  } catch (_err) {
+    return null;
+  }
+
+  return {
+    version: ver,
+    installerPath: path.resolve(installerPath),
+    sha256,
+    bytes,
+    notes: String(record.notes || ""),
+    stagedAt: String(record.stagedAt || ""),
+  };
+}
+
+function verifyStagedInstallerBeforeLaunch(userDataDir, bundledShellVersion) {
+  const staged = resolveStagedInstaller(userDataDir, bundledShellVersion);
+  if (!staged) {
+    throw new Error("未找到已就绪的完整更新安装程序，请先下载更新包");
+  }
+  if (!hasValidPeHeader(staged.installerPath)) {
+    throw new Error("更新安装程序文件头无效，已拒绝执行");
+  }
+  const actualSha = computeFileSha256(staged.installerPath);
+  if (actualSha !== staged.sha256) {
+    try {
+      fs.rmSync(staged.installerPath, { force: true });
+      fs.rmSync(getStagedInstallerPointerPath(userDataDir), { force: true });
+    } catch (_err) {
+      // ignore
+    }
+    throw new Error(
+      `更新安装程序 SHA-256 复验失败 (期望 ${staged.sha256.slice(0, 12)}，实际 ${actualSha.slice(0, 12)})，已清除损坏文件`
+    );
+  }
+  return {
+    ...staged,
+    silentArgs: ["--updated", "--force-run", "/S"],
+  };
 }
 
 function readActiveRecord(userDataDir) {
@@ -445,6 +693,7 @@ function getHotUpdateStatusSnapshot(userDataDir, bundledShellVersion, feedUrl) {
     compareVersions(record.bundleVersion, bundledShellVersion) > 0
       ? record
       : null;
+  const stagedInstaller = resolveStagedInstaller(userDataDir, bundledShellVersion);
   return {
     shellVersion: bundledShellVersion,
     effectiveVersion: active ? active.bundleVersion : bundledShellVersion,
@@ -454,6 +703,15 @@ function getHotUpdateStatusSnapshot(userDataDir, bundledShellVersion, feedUrl) {
     notes: active?.notes || "",
     lastDisabledReason: !active ? record?.disabledReason || "" : "",
     feedUrl: normalizeHotUpdateFeedUrl(feedUrl),
+    stagedInstaller: stagedInstaller
+      ? {
+          version: stagedInstaller.version,
+          sha256: stagedInstaller.sha256,
+          bytes: stagedInstaller.bytes,
+          notes: stagedInstaller.notes,
+          stagedAt: stagedInstaller.stagedAt,
+        }
+      : null,
   };
 }
 
@@ -510,6 +768,8 @@ async function checkForHotUpdate({
   const installerCandidates = normalizeHttpUrlList(manifest.installerUrl, manifest.installerMirrors);
   const installerUrl = installerCandidates[0] || "";
   const installerMirrors = installerCandidates.slice(1);
+  const installerSha256 = normalizeSha256Hex(manifest.installerSha256);
+  const installerBytes = normalizePositiveBytes(manifest.installerBytes);
   const hotBundleCandidates = normalizeHttpUrlList(manifest.hotBundleUrl, manifest.hotBundleMirrors);
   const hotBundleUrl = hotBundleCandidates[0] || "";
   const hotBundleMirrors = hotBundleCandidates.slice(1);
@@ -524,6 +784,8 @@ async function checkForHotUpdate({
       publishedAt: String(manifest.publishedAt || ""),
       installerUrl,
       installerMirrors,
+      installerSha256,
+      installerBytes,
       resolvedFeedUrl,
       manifest,
     };
@@ -541,6 +803,9 @@ async function checkForHotUpdate({
       publishedAt: String(manifest.publishedAt || ""),
       installerUrl,
       installerMirrors,
+      installerSha256,
+      installerBytes,
+      stagedInstaller: snapshot.stagedInstaller,
       resolvedFeedUrl,
       manifest,
     };
@@ -557,6 +822,9 @@ async function checkForHotUpdate({
       publishedAt: String(manifest.publishedAt || ""),
       installerUrl,
       installerMirrors,
+      installerSha256,
+      installerBytes,
+      stagedInstaller: snapshot.stagedInstaller,
       resolvedFeedUrl,
       manifest,
     };
@@ -576,6 +844,8 @@ async function checkForHotUpdate({
     publishedAt: String(manifest.publishedAt || ""),
     installerUrl,
     installerMirrors,
+    installerSha256,
+    installerBytes,
     resolvedFeedUrl,
     manifest,
   };
@@ -783,6 +1053,322 @@ async function downloadAndInstallHotBundle({
   throw lastErr || new Error("下载热更新包失败：所有镜像源均不可用");
 }
 
+function parseContentRangeTotal(contentRangeHeader, expectedStart) {
+  const m = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(String(contentRangeHeader || "").trim());
+  if (!m) return null;
+  const start = Number(m[1]);
+  const end = Number(m[2]);
+  const total = m[3] === "*" ? 0 : Number(m[3]);
+  if (!Number.isSafeInteger(start) || start !== expectedStart || end < start) {
+    return null;
+  }
+  return { start, end, total: Number.isSafeInteger(total) ? total : 0 };
+}
+
+/**
+ * Download a full Windows NSIS installer directly inside the desktop client with:
+ * - Aliyun OSS primary + GitHub mirror fallback
+ * - HTTP Range resumable download (preserves `.exe.part` on transient drops/cancel)
+ * - Fail-closed SHA-256 + Windows PE ("MZ") header verification
+ * - Atomic staging under `<userData>/hot-bundles/installers/`
+ */
+async function downloadAndStageFullInstaller({
+  installerUrl,
+  installerMirrors = [],
+  expectedSha256 = "",
+  expectedBytes = 0,
+  latestVersion = "",
+  notes = "",
+  userDataDir,
+  bundledShellVersion,
+  fetchImpl = globalThis.fetch,
+  onProgress = null,
+  signal = null,
+  timeoutMs = DEFAULT_DOWNLOAD_TIMEOUT_MS,
+  chunkTimeoutMs = DEFAULT_CHUNK_TIMEOUT_MS,
+}) {
+  if (typeof fetchImpl !== "function") {
+    throw new Error("当前运行时缺少 HTTP fetch 能力");
+  }
+  const downloadCandidates = normalizeHttpUrlList(installerUrl, installerMirrors);
+  if (downloadCandidates.length === 0) {
+    throw new Error("缺少有效的完整安装包下载地址");
+  }
+  const normSha = normalizeSha256Hex(expectedSha256);
+  if (!normSha) {
+    throw new Error("更新清单缺少有效的 installerSha256 校验值，已拒绝客户端内自动执行");
+  }
+  const targetVersion = String(latestVersion || "").trim();
+  if (!targetVersion || compareVersions(targetVersion, bundledShellVersion) <= 0) {
+    throw new Error(
+      `完整安装包版本 (${targetVersion || "未知"}) 不高于当前内置壳版本 (${bundledShellVersion})`
+    );
+  }
+  const normExpectedBytes = normalizePositiveBytes(expectedBytes);
+
+  const installersDir = getInstallersRoot(userDataDir);
+  fs.mkdirSync(installersDir, { recursive: true });
+  const safeName = sanitizeBundleFolderName(targetVersion);
+  const finalExePath = path.join(installersDir, `UltimateDESIGN-Setup-${safeName}-x64.exe`);
+  const partPath = `${finalExePath}.part`;
+
+  // Fast path: already downloaded & verified on disk
+  if (fs.existsSync(finalExePath)) {
+    try {
+      const st = fs.statSync(finalExePath);
+      if (
+        st.isFile() &&
+        hasValidPeHeader(finalExePath) &&
+        computeFileSha256(finalExePath) === normSha &&
+        (!normExpectedBytes || st.size === normExpectedBytes)
+      ) {
+        const record = {
+          version: targetVersion,
+          installerPath: finalExePath,
+          sha256: normSha,
+          bytes: st.size,
+          notes: String(notes || "").trim(),
+          stagedAt: new Date().toISOString(),
+        };
+        writeStagedInstallerRecord(userDataDir, record);
+        pruneInstallerFiles(userDataDir, [finalExePath]);
+        if (typeof onProgress === "function") {
+          onProgress({ receivedBytes: st.size, totalBytes: st.size, percent: 100 });
+        }
+        return record;
+      }
+      fs.rmSync(finalExePath, { force: true });
+    } catch (_err) {
+      try {
+        fs.rmSync(finalExePath, { force: true });
+      } catch (_rmErr) {
+        // ignore
+      }
+    }
+  }
+
+  let lastErr = null;
+  for (const candidateUrl of downloadCandidates) {
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+    let attemptFreshRetry = false;
+    for (let pass = 0; pass < 2; pass += 1) {
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
+      let existingBytes = 0;
+      if (!attemptFreshRetry && fs.existsSync(partPath)) {
+        try {
+          const st = fs.statSync(partPath);
+          if (st.isFile() && st.size > 0 && (!normExpectedBytes || st.size <= normExpectedBytes)) {
+            existingBytes = st.size;
+          } else {
+            fs.rmSync(partPath, { force: true });
+          }
+        } catch (_err) {
+          existingBytes = 0;
+        }
+      }
+
+      // If `.part` already holds the complete verified installer, skip network entirely
+      if (
+        existingBytes > 0 &&
+        normExpectedBytes > 0 &&
+        existingBytes === normExpectedBytes &&
+        hasValidPeHeader(partPath) &&
+        computeFileSha256(partPath) === normSha
+      ) {
+        fs.renameSync(partPath, finalExePath);
+        const record = {
+          version: targetVersion,
+          installerPath: finalExePath,
+          sha256: normSha,
+          bytes: existingBytes,
+          notes: String(notes || "").trim(),
+          stagedAt: new Date().toISOString(),
+        };
+        writeStagedInstallerRecord(userDataDir, record);
+        pruneInstallerFiles(userDataDir, [finalExePath]);
+        if (typeof onProgress === "function") {
+          onProgress({ receivedBytes: existingBytes, totalBytes: existingBytes, percent: 100 });
+        }
+        return record;
+      }
+
+      try {
+        const reqHeaders = { "Cache-Control": "no-cache" };
+        if (existingBytes > 0) {
+          reqHeaders.Range = `bytes=${existingBytes}-`;
+        }
+        const res = await fetchWithTimeout(
+          fetchImpl,
+          candidateUrl,
+          { headers: reqHeaders },
+          timeoutMs,
+          signal
+        );
+
+        if (res && res.status === 416 && existingBytes > 0) {
+          // Server rejected Range offset; delete stale partial file and retry cleanly from 0
+          try {
+            fs.rmSync(partPath, { force: true });
+          } catch (_err) {
+            // ignore
+          }
+          attemptFreshRetry = true;
+          continue;
+        }
+
+        if (!res || !res.ok) {
+          throw new Error(`下载完整安装包失败 (HTTP ${res ? res.status : "unknown"})`);
+        }
+
+        let appendMode = false;
+        let receivedBytes = 0;
+        const respContentLength = Number(res.headers?.get?.("content-length") || 0);
+        let totalBytes = normExpectedBytes || respContentLength;
+
+        if (res.status === 206 && existingBytes > 0) {
+          const parsedRange = parseContentRangeTotal(
+            res.headers?.get?.("content-range"),
+            existingBytes
+          );
+          if (!parsedRange) {
+            try {
+              fs.rmSync(partPath, { force: true });
+            } catch (_err) {
+              // ignore
+            }
+            attemptFreshRetry = true;
+            continue;
+          }
+          appendMode = true;
+          receivedBytes = existingBytes;
+          totalBytes =
+            parsedRange.total ||
+            normExpectedBytes ||
+            (respContentLength > 0 ? existingBytes + respContentLength : 0);
+        } else {
+          appendMode = false;
+          receivedBytes = 0;
+          totalBytes = respContentLength || normExpectedBytes;
+        }
+
+        if (typeof onProgress === "function") {
+          onProgress({
+            receivedBytes,
+            totalBytes,
+            percent:
+              totalBytes > 0 ? Math.min(99, Math.round((receivedBytes * 100) / totalBytes)) : 0,
+          });
+        }
+
+        const ws = fs.createWriteStream(partPath, { flags: appendMode ? "a" : "w" });
+        let lastProgressEmit = 0;
+        const emitProgress = (force = false) => {
+          if (typeof onProgress !== "function") return;
+          const now = Date.now();
+          if (!force && now - lastProgressEmit < 120) return;
+          lastProgressEmit = now;
+          onProgress({
+            receivedBytes,
+            totalBytes,
+            percent:
+              totalBytes > 0 ? Math.min(99, Math.round((receivedBytes * 100) / totalBytes)) : 0,
+          });
+        };
+
+        try {
+          if (res.body && typeof res.body.getReader === "function") {
+            const reader = res.body.getReader();
+            while (true) {
+              const { done, value } = await readChunkWithTimeout(reader, chunkTimeoutMs, signal);
+              if (done) break;
+              const chunk = Buffer.from(value);
+              receivedBytes += chunk.length;
+              if (!ws.write(chunk)) {
+                await new Promise((resolve) => ws.once("drain", resolve));
+              }
+              emitProgress(false);
+            }
+          } else {
+            if (signal?.aborted) throw createAbortError();
+            const arr = Buffer.from(await res.arrayBuffer());
+            receivedBytes += arr.length;
+            ws.write(arr);
+            emitProgress(true);
+          }
+        } finally {
+          await new Promise((resolve) => ws.end(resolve));
+        }
+
+        if (signal?.aborted) {
+          throw createAbortError();
+        }
+
+        const finalSize = fs.statSync(partPath).size;
+        if (normExpectedBytes > 0 && finalSize !== normExpectedBytes) {
+          try {
+            fs.rmSync(partPath, { force: true });
+          } catch (_err) {
+            // ignore
+          }
+          throw new Error(`安装包字节长度不匹配 (期望 ${normExpectedBytes}，实际 ${finalSize})`);
+        }
+        if (!hasValidPeHeader(partPath)) {
+          try {
+            fs.rmSync(partPath, { force: true });
+          } catch (_err) {
+            // ignore
+          }
+          throw new Error("下载的文件不是有效的 Windows 安装程序 (缺少 MZ 文件头)");
+        }
+        const actualSha = computeFileSha256(partPath);
+        if (actualSha !== normSha) {
+          try {
+            fs.rmSync(partPath, { force: true });
+          } catch (_err) {
+            // ignore
+          }
+          throw new Error(
+            `安装包 SHA-256 校验失败 (期望 ${normSha.slice(0, 12)}，实际 ${actualSha.slice(0, 12)})`
+          );
+        }
+
+        if (fs.existsSync(finalExePath)) {
+          fs.rmSync(finalExePath, { force: true });
+        }
+        fs.renameSync(partPath, finalExePath);
+
+        const record = {
+          version: targetVersion,
+          installerPath: finalExePath,
+          sha256: actualSha,
+          bytes: finalSize,
+          notes: String(notes || "").trim(),
+          stagedAt: new Date().toISOString(),
+        };
+        writeStagedInstallerRecord(userDataDir, record);
+        pruneInstallerFiles(userDataDir, [finalExePath]);
+        if (typeof onProgress === "function") {
+          onProgress({ receivedBytes: finalSize, totalBytes: finalSize, percent: 100 });
+        }
+        return record;
+      } catch (err) {
+        if (err?.name === "AbortError" || signal?.aborted) {
+          // Keep `.part` on disk so subsequent retry resumes cleanly via HTTP Range
+          throw createAbortError();
+        }
+        lastErr = err instanceof Error ? err : new Error(String(err));
+        break;
+      }
+    }
+  }
+
+  throw lastErr || new Error("下载完整安装包失败：所有镜像源均不可用");
+}
+
 async function autoCheckAndDownloadHotUpdate({
   feedUrl = DEFAULT_HOT_UPDATE_FEED_URL,
   bundledShellVersion,
@@ -797,9 +1383,13 @@ async function autoCheckAndDownloadHotUpdate({
       shellVersion: bundledShellVersion,
       latestVersion: "",
       percent: 0,
+      receivedBytes: 0,
+      totalBytes: 0,
       notes: "",
       installerUrl: "",
       installerMirrors: [],
+      installerSha256: "",
+      installerBytes: 0,
       hotBundleBytes: 0,
       error: "",
       ...patch,
@@ -809,6 +1399,20 @@ async function autoCheckAndDownloadHotUpdate({
     }
     return next;
   };
+
+  // If a verified full installer is already staged on disk waiting for restart, report ready immediately
+  if (snapshot.stagedInstaller && compareVersions(snapshot.stagedInstaller.version, snapshot.effectiveVersion) > 0) {
+    return emit({
+      phase: "installer-ready",
+      latestVersion: snapshot.stagedInstaller.version,
+      notes: snapshot.stagedInstaller.notes || "",
+      installerSha256: snapshot.stagedInstaller.sha256,
+      installerBytes: snapshot.stagedInstaller.bytes,
+      receivedBytes: snapshot.stagedInstaller.bytes,
+      totalBytes: snapshot.stagedInstaller.bytes,
+      percent: 100,
+    });
+  }
 
   // If a newly staged bundle is already waiting for restart, do not download again
   const activeRecord = readActiveRecord(userDataDir);
@@ -855,12 +1459,32 @@ async function autoCheckAndDownloadHotUpdate({
   }
 
   if (checkRes.status === "installer-required") {
+    const alreadyStaged =
+      snapshot.stagedInstaller &&
+      compareVersions(snapshot.stagedInstaller.version, checkRes.latestVersion) >= 0 &&
+      (!checkRes.installerSha256 || snapshot.stagedInstaller.sha256 === checkRes.installerSha256);
+    if (alreadyStaged) {
+      return emit({
+        phase: "installer-ready",
+        latestVersion: snapshot.stagedInstaller.version,
+        notes: checkRes.notes || snapshot.stagedInstaller.notes || "",
+        installerUrl: checkRes.installerUrl || "",
+        installerMirrors: checkRes.installerMirrors || [],
+        installerSha256: snapshot.stagedInstaller.sha256,
+        installerBytes: snapshot.stagedInstaller.bytes,
+        receivedBytes: snapshot.stagedInstaller.bytes,
+        totalBytes: snapshot.stagedInstaller.bytes,
+        percent: 100,
+      });
+    }
     return emit({
       phase: "installer-required",
       latestVersion: checkRes.latestVersion,
       notes: checkRes.notes || "",
       installerUrl: checkRes.installerUrl || "",
       installerMirrors: checkRes.installerMirrors || [],
+      installerSha256: checkRes.installerSha256 || "",
+      installerBytes: Number(checkRes.installerBytes || 0),
     });
   }
 
@@ -933,5 +1557,9 @@ module.exports = {
   checkForHotUpdate,
   stageExtractedHotBundle,
   downloadAndInstallHotBundle,
+  resolveStagedInstaller,
+  cleanupSupersededStagedInstaller,
+  verifyStagedInstallerBeforeLaunch,
+  downloadAndStageFullInstaller,
   autoCheckAndDownloadHotUpdate,
 };

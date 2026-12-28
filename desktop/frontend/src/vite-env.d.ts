@@ -1,5 +1,13 @@
 /// <reference types="vite/client" />
 
+export interface UdStagedInstallerRecord {
+  version: string;
+  sha256: string;
+  bytes: number;
+  notes?: string;
+  stagedAt?: string;
+}
+
 export interface UdHotUpdateStatus {
   shellVersion: string;
   effectiveVersion: string;
@@ -9,6 +17,7 @@ export interface UdHotUpdateStatus {
   notes: string;
   lastDisabledReason?: string;
   feedUrl: string;
+  stagedInstaller?: UdStagedInstallerRecord | null;
 }
 
 export interface UdHotUpdateCheckResult {
@@ -25,18 +34,33 @@ export interface UdHotUpdateCheckResult {
   publishedAt?: string;
   installerUrl?: string;
   installerMirrors?: string[];
+  installerSha256?: string;
+  installerBytes?: number;
+  stagedInstaller?: UdStagedInstallerRecord | null;
   resolvedFeedUrl?: string;
 }
 
 export interface UdAutoUpdateState {
-  phase: "idle" | "checking" | "downloading" | "ready" | "installer-required" | "up-to-date";
+  phase:
+    | "idle"
+    | "checking"
+    | "downloading"
+    | "ready"
+    | "installer-required"
+    | "installer-downloading"
+    | "installer-ready"
+    | "up-to-date";
   currentVersion: string;
   shellVersion: string;
   latestVersion: string;
   percent: number;
+  receivedBytes?: number;
+  totalBytes?: number;
   notes: string;
   installerUrl: string;
   installerMirrors?: string[];
+  installerSha256?: string;
+  installerBytes?: number;
   hotBundleBytes: number;
   error: string;
 }
@@ -140,6 +164,18 @@ export interface UdDesktopBridge {
     notes?: string;
   }) => Promise<unknown>;
   installLocalHotBundle?: (zipPath?: string) => Promise<{ canceled: boolean; record?: unknown }>;
+  downloadFullInstaller?: (payload: {
+    installerUrl: string;
+    installerMirrors?: string[];
+    expectedSha256?: string;
+    installerSha256?: string;
+    expectedBytes?: number;
+    installerBytes?: number;
+    latestVersion?: string;
+    notes?: string;
+  }) => Promise<{ ok: boolean; canceled?: boolean; error?: string; record?: UdStagedInstallerRecord }>;
+  cancelFullInstallerDownload?: () => Promise<{ canceled: boolean }>;
+  applyStagedInstallerAndRestart?: () => Promise<{ ok: boolean; version?: string; error?: string }>;
   rollbackHotBundle?: () => Promise<{ rolledBack: boolean; previousVersion?: string }>;
   confirmHotBundleBoot?: () => Promise<boolean>;
   relaunchApp?: () => Promise<boolean>;

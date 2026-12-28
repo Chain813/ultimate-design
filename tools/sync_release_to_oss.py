@@ -392,6 +392,70 @@ def put_multipart_file(
         raise
 
 
+def enrich_manifest_with_installer_metadata(
+    manifest_path: Path,
+    *,
+    binaries: list[Path],
+    bucket: str = DEFAULT_OSS_BUCKET,
+    endpoint: str = DEFAULT_OSS_ENDPOINT,
+    prefix: str = DEFAULT_OSS_PREFIX,
+    tag: str = "",
+    use_env_proxy: bool = False,
+    write_enriched_path: Path | None = None,
+) -> tuple[dict[str, Any], bytes]:
+    """Ensure `hot-update-manifest.json` carries `installerSha256` and `installerBytes`
+    so desktop clients can safely download and execute in-app full installer upgrades."""
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    installer_url = str(manifest.get("installerUrl") or "").strip()
+    expected_name = installer_url.rsplit("/", 1)[-1].split("?", 1)[0] if installer_url else ""
+
+    inst_sha = str(manifest.get("installerSha256") or "").strip().lower()
+    inst_bytes = int(manifest.get("installerBytes") or 0)
+
+    # Priority 1: local installer binary present in this build/sync directory
+    matched_local: Path | None = None
+    for fp in binaries:
+        if expected_name and fp.name == expected_name:
+            matched_local = fp
+            break
+    if matched_local is None and not expected_name:
+        for fp in binaries:
+            if fp.name.lower().endswith(".exe"):
+                matched_local = fp
+                break
+
+    if matched_local is not None and matched_local.is_file():
+        inst_sha = sha256_file(matched_local)
+        inst_bytes = matched_local.stat().st_size
+    elif expected_name and (not re.fullmatch(r"[a-f0-9]{64}", inst_sha) or inst_bytes <= 0):
+        # Priority 2 (hot-only release): preserve existing installer metadata from live OSS HEAD
+        clean_prefix = prefix.strip().strip("/")
+        clean_tag = (tag or str(manifest.get("releaseTag") or "")).strip().strip("/")
+        if clean_tag:
+            remote = head_remote_object(
+                f"{clean_prefix}/{clean_tag}/{expected_name}",
+                bucket=bucket,
+                endpoint=endpoint,
+                use_env_proxy=use_env_proxy,
+            )
+            if remote:
+                if re.fullmatch(r"[a-f0-9]{64}", remote.get("sha256", "")):
+                    inst_sha = remote["sha256"]
+                if int(remote.get("size") or 0) > 0:
+                    inst_bytes = int(remote["size"])
+
+    if re.fullmatch(r"[a-f0-9]{64}", inst_sha):
+        manifest["installerSha256"] = inst_sha
+    if inst_bytes > 0:
+        manifest["installerBytes"] = inst_bytes
+
+    payload_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if write_enriched_path is not None:
+        write_enriched_path.parent.mkdir(parents=True, exist_ok=True)
+        write_enriched_path.write_bytes(payload_bytes)
+    return manifest, payload_bytes
+
+
 def sync_release_directory(
     *,
     tag: str,
@@ -405,6 +469,7 @@ def sync_release_directory(
     workers: int = 4,
     use_env_proxy: bool = False,
     skip_latest_manifest: bool = False,
+    write_enriched_manifest: Path | None = None,
 ) -> dict[str, Any]:
     if not tag.strip():
         raise ValueError("Missing release tag (e.g. v7.4.0)")
@@ -463,25 +528,40 @@ def sync_release_directory(
             raise RuntimeError(f"Post-upload HEAD verification failed for {obj_key}: {verify}")
         uploaded.append(obj_key)
 
-    # Step 3: Upload manifest LAST (both versioned and latest feed pointer)
+    # Step 3: Upload manifest LAST (enriched with installerSha256 + installerBytes)
     if manifest_path is not None:
-        manifest_sha = sha256_file(manifest_path)
-        manifest_keys = [f"{clean_prefix}/{clean_tag}/hot-update-manifest.json"]
-        if not skip_latest_manifest:
-            manifest_keys.append(f"{clean_prefix}/hot-update-manifest.json")
-        for m_key in manifest_keys:
-            _log(f"[OSS] UPLOAD MANIFEST: {m_key}")
-            put_small_file(
-                manifest_path,
-                m_key,
-                ak_id=ak_id,
-                ak_secret=ak_secret,
-                bucket=bucket,
-                endpoint=endpoint,
-                file_sha256=manifest_sha,
-                use_env_proxy=use_env_proxy,
-            )
-            uploaded.append(m_key)
+        _enriched_obj, enriched_bytes = enrich_manifest_with_installer_metadata(
+            manifest_path,
+            binaries=binaries,
+            bucket=bucket,
+            endpoint=endpoint,
+            prefix=clean_prefix,
+            tag=clean_tag,
+            use_env_proxy=use_env_proxy,
+            write_enriched_path=write_enriched_manifest,
+        )
+        enriched_tmp = Path(tempfile.mkdtemp(prefix="ud-oss-manifest-")) / "hot-update-manifest.json"
+        try:
+            enriched_tmp.write_bytes(enriched_bytes)
+            manifest_sha = sha256_file(enriched_tmp)
+            manifest_keys = [f"{clean_prefix}/{clean_tag}/hot-update-manifest.json"]
+            if not skip_latest_manifest:
+                manifest_keys.append(f"{clean_prefix}/hot-update-manifest.json")
+            for m_key in manifest_keys:
+                _log(f"[OSS] UPLOAD MANIFEST: {m_key}")
+                put_small_file(
+                    enriched_tmp,
+                    m_key,
+                    ak_id=ak_id,
+                    ak_secret=ak_secret,
+                    bucket=bucket,
+                    endpoint=endpoint,
+                    file_sha256=manifest_sha,
+                    use_env_proxy=use_env_proxy,
+                )
+                uploaded.append(m_key)
+        finally:
+            shutil.rmtree(enriched_tmp.parent, ignore_errors=True)
 
     return {
         "tag": clean_tag,
@@ -791,10 +871,22 @@ def check_live_oss_release(
             continue
         hr = sess.head(u, timeout=(8, 15), allow_redirects=True)
         cl = hr.headers.get("Content-Length", "?")
+        remote_sha = str(hr.headers.get("x-oss-meta-sha256") or "").strip().lower()
         status_str = "OK" if hr.status_code == 200 else "FAIL"
         _log(f"[CHECK] {status_str} {field}: HTTP {hr.status_code} ({cl} B) -> {u}")
         if hr.status_code != 200:
             ok = False
+        if field == "installerUrl" and hr.status_code == 200:
+            exp_sha = str(manifest.get("installerSha256") or "").strip().lower()
+            exp_bytes = int(manifest.get("installerBytes") or 0)
+            if exp_sha and remote_sha and exp_sha != remote_sha:
+                _log(f"[CHECK] FAIL installerSha256 mismatch: manifest={exp_sha[:12]} remote={remote_sha[:12]}")
+                ok = False
+            elif exp_sha:
+                _log(f"[CHECK] OK installerSha256: {exp_sha[:12]}... ({exp_bytes} B)")
+            if exp_bytes > 0 and cl.isdigit() and int(cl) != exp_bytes:
+                _log(f"[CHECK] FAIL installerBytes mismatch: manifest={exp_bytes} remote={cl}")
+                ok = False
     return 0 if ok else 1
 
 
@@ -829,6 +921,11 @@ def main() -> int:
         help="Number of latest release versions to keep in OSS when --prune-old-versions is enabled (default: 1)",
     )
     parser.add_argument("--prune-dry-run", action="store_true", help="Log which old OSS objects would be pruned without deleting them")
+    parser.add_argument(
+        "--write-enriched-manifest",
+        default="",
+        help="Optional local path to save the enriched hot-update-manifest.json (with installerSha256 & installerBytes)",
+    )
     parser.add_argument("--use-env-proxy", action="store_true", help="Respect HTTP(S)_PROXY env vars (default: direct domestic upload)")
     parser.add_argument("--check-only", action="store_true", help="Audit live OSS manifest & binary URLs without credentials")
     args = parser.parse_args()
@@ -880,6 +977,9 @@ def main() -> int:
             workers=args.workers,
             use_env_proxy=args.use_env_proxy,
             skip_latest_manifest=args.skip_latest_manifest,
+            write_enriched_manifest=Path(args.write_enriched_manifest).resolve()
+            if args.write_enriched_manifest
+            else None,
         )
         if args.prune_old_versions:
             summary["prune"] = prune_old_oss_releases(

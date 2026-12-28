@@ -107,6 +107,9 @@ def build_hot_bundle(
     out_dir: Path,
     download_base_url: str = DEFAULT_CN_RELEASE_BASE_URL,
     fallback_download_base_url: str = "",
+    installer_path: Path | None = None,
+    installer_sha256: str = "",
+    installer_bytes: int = 0,
 ) -> tuple[Path, Path]:
     if not (FRONTEND_DIST / "index.html").exists():
         raise RuntimeError(
@@ -199,6 +202,12 @@ def build_hot_bundle(
     hot_mirrors = [hot_fallback] if hot_fallback != hot_primary else []
     inst_mirrors = [inst_fallback] if inst_fallback != inst_primary else []
 
+    inst_sha = str(installer_sha256 or "").strip().lower()
+    inst_size = int(installer_bytes or 0)
+    if installer_path is not None and installer_path.is_file():
+        inst_sha = _sha256_file(installer_path)
+        inst_size = installer_path.stat().st_size
+
     manifest = {
         "schemaVersion": 1,
         "version": APP_VERSION,
@@ -216,6 +225,10 @@ def build_hot_bundle(
         "installerUrl": inst_primary,
         "installerMirrors": inst_mirrors,
     }
+    if inst_sha:
+        manifest["installerSha256"] = inst_sha
+    if inst_size > 0:
+        manifest["installerBytes"] = inst_size
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     print(
@@ -254,6 +267,9 @@ def main() -> int:
         help="Optional fallback download root URL (defaults to GitHub Releases)",
     )
     parser.add_argument("--include-intro", action="store_true", help="Include desktop/frontend/dist/intro media in the hot-update zip")
+    parser.add_argument("--installer-path", default="", help="Optional path to Windows NSIS installer .exe to stamp installerSha256/installerBytes")
+    parser.add_argument("--installer-sha256", default="", help="Optional explicit installer SHA-256 hex digest")
+    parser.add_argument("--installer-bytes", type=int, default=0, help="Optional explicit installer size in bytes")
     parser.add_argument("--notes", default="", help="Human-readable release notes for the hot update")
     parser.add_argument("--out-dir", default=str(RELEASE_DIR), help="Output directory")
     args = parser.parse_args()
@@ -268,6 +284,9 @@ def main() -> int:
         out_dir=Path(args.out_dir),
         download_base_url=args.download_base_url,
         fallback_download_base_url=args.fallback_download_base_url,
+        installer_path=Path(args.installer_path).resolve() if args.installer_path else None,
+        installer_sha256=args.installer_sha256,
+        installer_bytes=args.installer_bytes,
     )
     return 0
 

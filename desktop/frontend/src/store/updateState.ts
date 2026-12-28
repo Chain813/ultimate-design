@@ -3,8 +3,21 @@ import type { UdAutoUpdateState, UdDesktopBridge, UdHotUpdateStatus, UdRuntimeCo
 
 type Runtime = Pick<UdRuntimeConfig, "version" | "shellVersion" | "hotUpdate"> & { buildCommit?: string };
 type Kind = "unknown" | "builtin" | "verified" | "verifying" | "verification-failed" | "staged"
-  | "rollback-pending" | "rolled-back" | "disabled";
-type Notice = Pick<UdAutoUpdateState, "phase" | "latestVersion" | "percent" | "installerUrl" | "installerMirrors">;
+  | "installer-staged" | "rollback-pending" | "rolled-back" | "disabled";
+type RestartMode = "" | "hot" | "installer";
+type Notice = Pick<
+  UdAutoUpdateState,
+  | "phase"
+  | "latestVersion"
+  | "percent"
+  | "receivedBytes"
+  | "totalBytes"
+  | "installerUrl"
+  | "installerMirrors"
+  | "installerSha256"
+  | "installerBytes"
+  | "error"
+>;
 
 // Match the shell's numeric +hot/-hot ordering, but don't silently coerce corrupt versions to zero.
 function version(value?: string) {
@@ -32,28 +45,60 @@ export function resolveUpdate(runtime?: Runtime, disk?: UdHotUpdateStatus, auto?
   const commit = typeof hash === "string" && /^[a-f0-9]{7,40}$/i.test(hash) ? hash : "";
   const next = version(disk?.effectiveVersion);
   const latest = version(auto?.latestVersion);
-  const view = (kind: Kind, title: string, detail: string, restartTarget = "") => {
+  const stagedInst = version(disk?.stagedInstaller?.version);
+  const view = (kind: Kind, title: string, detail: string, restartTarget = "", restartMode: RestartMode = restartTarget ? "hot" : "") => {
     let notice: Notice | null = null;
-    if (kind === "staged") {
-      notice = { phase: "ready", latestVersion: next, percent: 100, installerUrl: "", installerMirrors: [] };
+    if (kind === "installer-staged") {
+      const bytes = Number(disk?.stagedInstaller?.bytes || 0);
+      notice = {
+        phase: "installer-ready",
+        latestVersion: stagedInst,
+        percent: 100,
+        receivedBytes: bytes,
+        totalBytes: bytes,
+        installerUrl: "",
+        installerMirrors: [],
+        installerSha256: disk?.stagedInstaller?.sha256 || "",
+        installerBytes: bytes,
+        error: "",
+      };
+    } else if (kind === "staged") {
+      notice = { phase: "ready", latestVersion: next, percent: 100, installerUrl: "", installerMirrors: [], error: "" };
     } else if ((kind === "verified" || kind === "builtin" || kind === "rolled-back" || kind === "disabled")
-      && newer(latest, running) && (auto?.phase === "downloading" || auto?.phase === "installer-required")) {
+      && newer(latest, running)
+      && (auto?.phase === "downloading" || auto?.phase === "installer-downloading" || auto?.phase === "installer-required")) {
       const percent = Math.max(0, Math.min(100, Math.round(Number(auto.percent) || 0)));
       notice = {
         phase: auto.phase,
         latestVersion: latest,
         percent,
+        receivedBytes: Number(auto.receivedBytes || 0),
+        totalBytes: Number(auto.totalBytes || auto.installerBytes || 0),
         installerUrl: auto.installerUrl || "",
         installerMirrors: Array.isArray(auto.installerMirrors) ? auto.installerMirrors : [],
+        installerSha256: auto.installerSha256 || "",
+        installerBytes: Number(auto.installerBytes || 0),
+        error: auto.error || "",
       };
     }
-    const restartKey = restartTarget && [kind, restartTarget, disk?.installedAt].join(":");
-    return { kind, title, detail, running, shell, overlay, commit, restartTarget, restartKey, notice,
+    const stamp = restartMode === "installer" ? disk?.stagedInstaller?.stagedAt : disk?.installedAt;
+    const restartKey = restartTarget && [kind, restartMode, restartTarget, stamp].join(":");
+    return { kind, title, detail, running, shell, overlay, commit, restartTarget, restartMode, restartKey, notice,
       canDisable: kind !== "unknown" && disk?.hotUpdateActive === true, feedUrl: disk?.feedUrl || "" };
   };
   const unknown = () => view("unknown", "状态未确认", "暂时无法核对运行版本与更新记录。请刷新状态后再操作。");
   if (!running || !shell || !next || !disk || version(disk.shellVersion) !== shell
     || newer(shell, running) || typeof disk.verified !== "boolean") return unknown();
+
+  if (stagedInst && newer(stagedInst, running) && newer(stagedInst, shell) && disk.stagedInstaller?.sha256) {
+    return view(
+      "installer-staged",
+      "完整更新已就绪 · 待重启",
+      `v${stagedInst} 完整安装包已下载并通过 SHA-256 校验。请先保存工作并等待任务结束，点击「重启并更新」即可自动完成升级。`,
+      stagedInst,
+      "installer"
+    );
+  }
 
   if (disk.hotUpdateActive === true) {
     if (!newer(next, shell) || disk.lastDisabledReason) return unknown();
@@ -135,7 +180,7 @@ export function createUpdateMonitor(getBridge: () => UdDesktopBridge | undefined
     listeners.add(listener);
     if (listeners.size === 1) {
       unsubscribe = getBridge()?.onAutoUpdateState?.(event => {
-        if (event.phase === "downloading" && runtime && disk) {
+        if ((event.phase === "downloading" || event.phase === "installer-downloading") && runtime && disk) {
           revision++;
           publish(event);
         } else void refresh(event);
@@ -173,10 +218,52 @@ export function createUpdateMonitor(getBridge: () => UdDesktopBridge | undefined
 export const updateMonitor = createUpdateMonitor(() => window.udDesktop);
 export const useUpdateState = () => useSyncExternalStore(updateMonitor.subscribe, updateMonitor.getSnapshot);
 
-export async function requestUpdateRestart() {
-  const { restartTarget: target, restartKey } = updateMonitor.getSnapshot();
+export async function startInAppInstallerDownload(payload: {
+  installerUrl: string;
+  installerMirrors?: string[];
+  installerSha256?: string;
+  installerBytes?: number;
+  latestVersion?: string;
+  notes?: string;
+}) {
   const desktop = window.udDesktop;
-  if (!target || !desktop?.relaunchApp) return;
+  if (!desktop?.downloadFullInstaller) {
+    throw new Error("当前运行环境不支持客户端内下载完整安装包");
+  }
+  const result = await desktop.downloadFullInstaller({
+    installerUrl: payload.installerUrl,
+    installerMirrors: payload.installerMirrors,
+    expectedSha256: payload.installerSha256,
+    expectedBytes: payload.installerBytes,
+    latestVersion: payload.latestVersion,
+    notes: payload.notes,
+  });
+  await updateMonitor.refresh();
+  return result;
+}
+
+export async function cancelInAppInstallerDownload() {
+  const desktop = window.udDesktop;
+  if (!desktop?.cancelFullInstallerDownload) return;
+  await read(() => desktop.cancelFullInstallerDownload?.());
+  await updateMonitor.refresh();
+}
+
+export async function requestUpdateRestart() {
+  const { restartTarget: target, restartKey, restartMode } = updateMonitor.getSnapshot();
+  const desktop = window.udDesktop;
+  if (!target) return;
+  if (restartMode === "installer") {
+    if (!desktop?.applyStagedInstallerAndRestart) return;
+    if (!window.confirm(`重启会中断正在运行的任务。请先保存工作并等待任务结束。现在重启并自动安装 v${target} 吗？`)) return;
+    if ((await updateMonitor.refresh()).restartKey !== restartKey) return;
+    const res = await read(() => desktop.applyStagedInstallerAndRestart?.());
+    if (!res || res.ok !== true) {
+      window.alert(res?.error || "无法启动更新安装程序。请保存工作后重试。");
+    }
+    return;
+  }
+  if (!desktop?.relaunchApp) return;
   if (!window.confirm(`重启会中断正在运行的任务。请先保存工作并等待任务结束。现在重启以加载 v${target} 吗？`)) return;
   if ((await updateMonitor.refresh()).restartKey !== restartKey) return;
   if (!await read(() => desktop.relaunchApp?.())) window.alert("无法请求重启。请保存工作后手动重新打开应用。");

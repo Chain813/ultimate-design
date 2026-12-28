@@ -39,7 +39,13 @@ import type {
 import type {
   UdHotUpdateCheckResult,
 } from "../../vite-env";
-import { requestUpdateRestart, updateMonitor, useUpdateState } from "../../store/updateState";
+import {
+  cancelInAppInstallerDownload,
+  requestUpdateRestart,
+  startInAppInstallerDownload,
+  updateMonitor,
+  useUpdateState,
+} from "../../store/updateState";
 const OFFICIAL_GOOGLE_GEMINI_URL = "https://generativelanguage.googleapis.com";
 const URBANDRAW_CLOUD_URL = "https://draw.239020.xyz";
 const URBANDRAW_WEB_URL = "https://draw.jiyan.ink";
@@ -269,7 +275,8 @@ export function SettingsSheet() {
   const [hotChecking, setHotChecking] = useState(false);
   const [hotInstalling, setHotInstalling] = useState(false);
   const [manualProgress, setHotProgress] = useState<number | null>(null);
-  const downloading = update.notice?.phase === "downloading";
+  const downloading =
+    update.notice?.phase === "downloading" || update.notice?.phase === "installer-downloading";
   const hotProgress = hotInstalling ? manualProgress : downloading ? update.notice?.percent ?? 0 : null;
   const [hotCheckResult, setHotCheckResult] = useState<UdHotUpdateCheckResult | null>(null);
   const [hotFeedback, setHotFeedback] = useState<string>("");
@@ -307,7 +314,12 @@ export function SettingsSheet() {
       if (res.status === "up-to-date") {
         setHotFeedback("更新源暂未提供更高版本。");
       } else if (res.status === "installer-required") {
-        setHotFeedback(`发现新版本 ${res.latestVersion}，内核需升级，请下载完整安装包`);
+        const mb = res.installerBytes ? `约 ${(res.installerBytes / 1024 / 1024).toFixed(1)} MB` : "完整安装包";
+        setHotFeedback(
+          res.installerSha256 && window.udDesktop?.downloadFullInstaller && window.udDesktop?.runtimeConfig?.platform === "win32"
+            ? `发现大版本 ${res.latestVersion}（${mb}），支持直接在客户端内下载并重启自动更新`
+            : `发现新版本 ${res.latestVersion}（${mb}），内核需升级，请下载完整安装包`
+        );
       } else {
         const mb = res.hotBundleBytes ? `约 ${(res.hotBundleBytes / 1024 / 1024).toFixed(1)} MB` : "轻量增量包";
         setHotFeedback(`发现轻量热更新 ${res.latestVersion}（${mb}）`);
@@ -337,6 +349,34 @@ export function SettingsSheet() {
       await updateMonitor.refresh();
     } catch (cause) {
       setHotFeedback(`安装失败：${cause instanceof Error ? cause.message : String(cause)}`);
+    } finally {
+      setHotInstalling(false);
+      setHotProgress(null);
+    }
+  };
+
+  const handleDownloadFullInstaller = async () => {
+    if (!hotCheckResult?.installerUrl) return;
+    setHotInstalling(true);
+    setHotProgress(0);
+    setHotFeedback("正在客户端内下载完整安装包（支持断点续传与 SHA-256 校验）…");
+    try {
+      const res = await startInAppInstallerDownload({
+        installerUrl: hotCheckResult.installerUrl,
+        installerMirrors: hotCheckResult.installerMirrors,
+        installerSha256: hotCheckResult.installerSha256,
+        installerBytes: hotCheckResult.installerBytes,
+        latestVersion: hotCheckResult.latestVersion,
+        notes: hotCheckResult.notes,
+      });
+      if (res?.canceled) {
+        setHotFeedback("已暂停下载，再次点击可断点续传。");
+      } else {
+        setHotCheckResult(null);
+        setHotFeedback("");
+      }
+    } catch (cause) {
+      setHotFeedback(`下载失败：${cause instanceof Error ? cause.message : String(cause)}`);
     } finally {
       setHotInstalling(false);
       setHotProgress(null);
@@ -976,16 +1016,45 @@ export function SettingsSheet() {
                       </AppleButton>
                     )}
 
-                    {hotCheckResult?.status === "installer-required" && hotCheckResult.installerUrl && (
+                    {hotCheckResult?.status === "installer-required" && hotCheckResult.installerUrl && !update.restartTarget && !downloading && (
                       <>
-                        <AppleButton
-                          variant="prominent"
-                          size="sm"
-                          onClick={() => void window.udDesktop?.openExternalUrl?.(hotCheckResult.installerUrl!)}
-                        >
-                          <ExternalLink className="h-3.5 w-3.5" />
-                          <span>下载完整安装包（国内直连）</span>
-                        </AppleButton>
+                        {hotCheckResult.installerSha256 &&
+                        window.udDesktop?.downloadFullInstaller &&
+                        window.udDesktop?.runtimeConfig?.platform === "win32" ? (
+                          <>
+                            <AppleButton
+                              variant="prominent"
+                              size="sm"
+                              data-testid="install-full-installer-btn"
+                              disabled={hotChecking || hotInstalling}
+                              onClick={() => void handleDownloadFullInstaller()}
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              <span>
+                                {hotInstalling
+                                  ? `下载中 ${hotProgress ?? 0}%`
+                                  : `客户端内下载并更新 ${hotCheckResult.latestVersion}`}
+                              </span>
+                            </AppleButton>
+                            <AppleButton
+                              variant="bordered"
+                              size="sm"
+                              onClick={() => void window.udDesktop?.openExternalUrl?.(hotCheckResult.installerUrl!)}
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                              <span>浏览器下载</span>
+                            </AppleButton>
+                          </>
+                        ) : (
+                          <AppleButton
+                            variant="prominent"
+                            size="sm"
+                            onClick={() => void window.udDesktop?.openExternalUrl?.(hotCheckResult.installerUrl!)}
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" />
+                            <span>下载完整安装包（国内直连）</span>
+                          </AppleButton>
+                        )}
                         {hotCheckResult.installerMirrors?.[0] && (
                           <AppleButton
                             variant="bordered"
@@ -1011,7 +1080,10 @@ export function SettingsSheet() {
                       </AppleButton>
                     )}
 
-                    {update.restartTarget && window.udDesktop.relaunchApp && (
+                    {update.restartTarget &&
+                      (update.restartMode === "installer"
+                        ? window.udDesktop.applyStagedInstallerAndRestart
+                        : window.udDesktop.relaunchApp) && (
                       <AppleButton
                         variant="prominent"
                         size="sm"
@@ -1019,14 +1091,31 @@ export function SettingsSheet() {
                         disabled={hotChecking || hotInstalling || downloading}
                         onClick={() => void requestUpdateRestart()}
                       >
-                        <span>重启应用</span>
+                        <span>{update.restartMode === "installer" ? "重启并自动更新" : "重启应用"}</span>
                       </AppleButton>
                     )}
                   </div>
 
-                  {downloading && <p role="status" className="text-[11.5px] text-[var(--label-secondary)]">
-                    正在下载 v{update.notice?.latestVersion} · {hotProgress}%
-                  </p>}
+                  {downloading && (
+                    <div role="status" className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--label-secondary)]">
+                      <span>
+                        正在下载 v{update.notice?.latestVersion}
+                        {update.notice?.phase === "installer-downloading" && update.notice?.totalBytes
+                          ? `（${((update.notice.receivedBytes || 0) / 1024 / 1024).toFixed(1)} / ${(update.notice.totalBytes / 1024 / 1024).toFixed(1)} MB）`
+                          : ""}
+                        {" "}· {hotProgress}%
+                      </span>
+                      {update.notice?.phase === "installer-downloading" && window.udDesktop.cancelFullInstallerDownload && (
+                        <button
+                          type="button"
+                          onClick={() => void cancelInAppInstallerDownload()}
+                          className="shrink-0 text-[var(--accent)] hover:underline"
+                        >
+                          暂停 / 取消
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {hotProgress !== null && (
                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-secondary)]">
                       <div

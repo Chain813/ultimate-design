@@ -196,3 +196,72 @@ test("cancel or a changed target prevents relaunch; an unchanged confirmed targe
   await requestUpdateRestart();
   assert.equal(requests, 1);
 });
+
+test("staged full installer resolves to installer-staged and requestUpdateRestart dispatches to applyStagedInstallerAndRestart", async t => {
+  const stagedInstDisk = {
+    ...builtin,
+    stagedInstaller: {
+      version: "7.5.0",
+      sha256: "a".repeat(64),
+      bytes: 611_633_882,
+      stagedAt: "2026-12-28T16:00:00Z",
+    },
+  };
+  const view = resolveUpdate({ version: "7.3.2", shellVersion: "7.3.2" }, stagedInstDisk);
+  assert.equal(view.kind, "installer-staged");
+  assert.equal(view.restartTarget, "7.5.0");
+  assert.equal(view.restartMode, "installer");
+  assert.equal(view.notice?.phase, "installer-ready");
+  assert.equal(view.notice?.installerBytes, 611_633_882);
+
+  // In-app full installer downloading notice preserves byte progress
+  const dlView = resolveUpdate(
+    { version: "7.3.2", shellVersion: "7.3.2" },
+    builtin,
+    {
+      phase: "installer-downloading",
+      currentVersion: "7.3.2",
+      shellVersion: "7.3.2",
+      latestVersion: "7.5.0",
+      percent: 42,
+      receivedBytes: 250_000_000,
+      totalBytes: 600_000_000,
+      notes: "",
+      installerUrl: "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.5.0/setup.exe",
+      installerSha256: "b".repeat(64),
+      installerBytes: 600_000_000,
+      hotBundleBytes: 0,
+      error: "",
+    }
+  );
+  assert.equal(dlView.notice?.phase, "installer-downloading");
+  assert.equal(dlView.notice?.percent, 42);
+  assert.equal(dlView.notice?.receivedBytes, 250_000_000);
+  assert.equal(dlView.notice?.totalBytes, 600_000_000);
+
+  let installerApplies = 0;
+  let hotRelaunches = 0;
+  const original = globalThis.window;
+  t.after(() => {
+    if (original) globalThis.window = original;
+    else Reflect.deleteProperty(globalThis, "window");
+  });
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    writable: true,
+    value: {
+      confirm: () => true,
+      alert: () => {},
+      udDesktop: {
+        runtimeConfig: { version: "7.3.2", shellVersion: "7.3.2" },
+        getHotUpdateStatus: async () => stagedInstDisk,
+        relaunchApp: async () => { hotRelaunches++; return true; },
+        applyStagedInstallerAndRestart: async () => { installerApplies++; return { ok: true, version: "7.5.0" }; },
+      },
+    },
+  });
+  await updateMonitor.refresh();
+  await requestUpdateRestart();
+  assert.equal(installerApplies, 1);
+  assert.equal(hotRelaunches, 0);
+});

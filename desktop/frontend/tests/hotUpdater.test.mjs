@@ -415,3 +415,125 @@ test("checkForHotUpdate and downloadAndInstallHotBundle automatically fall back 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("downloadAndStageFullInstaller enforces SHA-256 + MZ header, resumes via HTTP Range 206, detects tamper, and cleans up after upgrade", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ud-full-inst-"));
+  try {
+    const userData = path.join(tmp, "userData");
+    const fakeExe = Buffer.concat([Buffer.from("MZ\x90\x00"), Buffer.alloc(4096, 0x41)]);
+    const exePathTmp = path.join(tmp, "truth.exe");
+    fs.writeFileSync(exePathTmp, fakeExe);
+    const goodSha = hotUpdater.computeFileSha256(exePathTmp);
+
+    // 1. Fail-closed when installerSha256 is missing
+    await assert.rejects(
+      () =>
+        hotUpdater.downloadAndStageFullInstaller({
+          installerUrl: "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.5.0/setup.exe",
+          expectedSha256: "",
+          latestVersion: "7.5.0",
+          userDataDir: userData,
+          bundledShellVersion: "7.4.0",
+          fetchImpl: async () => {
+            throw new Error("should not fetch without SHA-256");
+          },
+        }),
+      /installerSha256/
+    );
+
+    // 2. Pre-seed half-downloaded `.part` file -> verify HTTP Range 206 resume & mirror fallback
+    const splitAt = 1024;
+    const partDir = path.join(userData, "hot-bundles", "installers");
+    fs.mkdirSync(partDir, { recursive: true });
+    const partPath = path.join(partDir, "UltimateDESIGN-Setup-7.5.0-x64.exe.part");
+    fs.writeFileSync(partPath, fakeExe.subarray(0, splitAt));
+
+    const rangeHeadersSeen = [];
+    const urlsTried = [];
+    const staged = await hotUpdater.downloadAndStageFullInstaller({
+      installerUrl: "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.5.0/setup.exe",
+      installerMirrors: ["https://github.com/Chain813/ultimate-design/releases/download/v7.5.0/setup.exe"],
+      expectedSha256: goodSha,
+      expectedBytes: fakeExe.length,
+      latestVersion: "7.5.0",
+      notes: "Major 7.5.0 upgrade",
+      userDataDir: userData,
+      bundledShellVersion: "7.4.0",
+      fetchImpl: async (url, init) => {
+        urlsTried.push(url);
+        const rangeHdr = init?.headers?.Range || "";
+        rangeHeadersSeen.push(rangeHdr);
+        if (urlsTried.length === 1) {
+          throw new Error("OSS transient disconnect");
+        }
+        assert.equal(rangeHdr, `bytes=${splitAt}-`);
+        const tail = fakeExe.subarray(splitAt);
+        return {
+          ok: true,
+          status: 206,
+          headers: new Map([
+            ["content-length", String(tail.length)],
+            ["content-range", `bytes ${splitAt}-${fakeExe.length - 1}/${fakeExe.length}`],
+          ]),
+          arrayBuffer: async () => tail.buffer.slice(tail.byteOffset, tail.byteOffset + tail.byteLength),
+        };
+      },
+    });
+
+    assert.equal(urlsTried.length, 2);
+    assert.equal(staged.version, "7.5.0");
+    assert.equal(staged.sha256, goodSha);
+    assert.equal(staged.bytes, fakeExe.length);
+    assert.ok(fs.existsSync(staged.installerPath));
+    assert.equal(fs.existsSync(partPath), false);
+
+    // 3. Already staged -> short-circuits with 0 network calls
+    const cached = await hotUpdater.downloadAndStageFullInstaller({
+      installerUrl: "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.5.0/setup.exe",
+      expectedSha256: goodSha,
+      expectedBytes: fakeExe.length,
+      latestVersion: "7.5.0",
+      userDataDir: userData,
+      bundledShellVersion: "7.4.0",
+      fetchImpl: async () => {
+        throw new Error("must not fetch when already staged & verified");
+      },
+    });
+    assert.equal(cached.sha256, goodSha);
+
+    // 4. verifyStagedInstallerBeforeLaunch returns silent NSIS args and blocks tampering
+    const verified = hotUpdater.verifyStagedInstallerBeforeLaunch(userData, "7.4.0");
+    assert.deepEqual(verified.silentArgs, ["--updated", "--force-run", "/S"]);
+    assert.equal(verified.version, "7.5.0");
+
+    // Simulate on-disk tampering -> must fail closed and delete corrupt file
+    const tampered = Buffer.from(fakeExe);
+    tampered[tampered.length - 1] ^= 0xff;
+    fs.writeFileSync(staged.installerPath, tampered);
+    assert.throws(
+      () => hotUpdater.verifyStagedInstallerBeforeLaunch(userData, "7.4.0"),
+      /SHA-256 复验失败/
+    );
+    assert.equal(fs.existsSync(staged.installerPath), false);
+
+    // 5. Re-stage and confirm boot on upgraded shell 7.5.0 automatically cleans up the 7.5.0 installer cache
+    fs.writeFileSync(staged.installerPath, fakeExe);
+    await hotUpdater.downloadAndStageFullInstaller({
+      installerUrl: "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.5.0/setup.exe",
+      expectedSha256: goodSha,
+      expectedBytes: fakeExe.length,
+      latestVersion: "7.5.0",
+      userDataDir: userData,
+      bundledShellVersion: "7.4.0",
+      fetchImpl: async () => {
+        throw new Error("should fast-path");
+      },
+    });
+    assert.ok(hotUpdater.resolveStagedInstaller(userData, "7.4.0"));
+    assert.equal(hotUpdater.cleanupSupersededStagedInstaller(userData, "7.5.0"), true);
+    assert.equal(hotUpdater.resolveStagedInstaller(userData, "7.5.0"), null);
+    assert.equal(fs.existsSync(staged.installerPath), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
