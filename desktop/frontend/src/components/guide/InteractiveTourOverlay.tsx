@@ -28,7 +28,6 @@ function measureTarget(selector?: string): RectBox | null {
 export function InteractiveTourOverlay() {
   const tourActive = useStudioStore((s) => s.tourActive);
   const tourStepIndex = useStudioStore((s) => s.tourStepIndex);
-  const introVisible = useStudioStore((s) => s.introVisible);
   const setTourStepIndex = useStudioStore((s) => s.setTourStepIndex);
   const finishTour = useStudioStore((s) => s.finishTour);
   const navigateToStudio = useStudioStore((s) => s.navigateToStudio);
@@ -59,7 +58,7 @@ export function InteractiveTourOverlay() {
 
   // Synchronize live workbench state + measure target atomically before browser paint
   useLayoutEffect(() => {
-    if (!tourActive || introVisible) return;
+    if (!tourActive) return;
     if (typeof step.sidebarCollapsed === "boolean") {
       setSidebarCollapsed(step.sidebarCollapsed);
     }
@@ -74,7 +73,6 @@ export function InteractiveTourOverlay() {
     }
   }, [
     tourActive,
-    introVisible,
     step,
     navigateToStudio,
     setSidebarCollapsed,
@@ -84,7 +82,7 @@ export function InteractiveTourOverlay() {
 
   // Continuously track target bounding box & viewport atomically across lazy mounts and resizes
   useLayoutEffect(() => {
-    if (!tourActive || introVisible) return;
+    if (!tourActive) return;
     let rafId = 0;
     let retryTimer = 0;
     let attempts = 0;
@@ -141,10 +139,10 @@ export function InteractiveTourOverlay() {
       window.removeEventListener("resize", onViewportChange);
       window.removeEventListener("scroll", onViewportChange, true);
     };
-  }, [tourActive, introVisible, step]);
+  }, [tourActive, step]);
 
   useLayoutEffect(() => {
-    if (!tourActive || introVisible || !cardRef.current) return;
+    if (!tourActive || !cardRef.current) return;
     const rect = cardRef.current.getBoundingClientRect();
     if (rect.width > 0 && rect.height > 0) {
       setCardSize((prev) =>
@@ -153,7 +151,7 @@ export function InteractiveTourOverlay() {
           : prev,
       );
     }
-  }, [tourActive, introVisible, safeIndex, viewport.width]);
+  }, [tourActive, safeIndex, viewport.width]);
 
   const handleNext = useCallback(() => {
     if (isLast) {
@@ -170,7 +168,7 @@ export function InteractiveTourOverlay() {
   }, [isFirst, safeIndex, setTourStepIndex]);
 
   useEffect(() => {
-    if (!tourActive || introVisible) return;
+    if (!tourActive) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
@@ -186,9 +184,9 @@ export function InteractiveTourOverlay() {
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [tourActive, introVisible, finishTour, handleNext, handlePrev]);
+  }, [tourActive, finishTour, handleNext, handlePrev]);
 
-  if (!tourActive || introVisible) return null;
+  if (!tourActive) return null;
 
   const spotlight = targetRect ? expandSpotlightRect(targetRect, viewport, 6) : null;
   const effectiveCardWidth = Math.min(cardSize.width || DEFAULT_CARD_WIDTH, viewport.width - 32);

@@ -41,6 +41,7 @@ ELECTRON_EMBEDDED_DIST = ELECTRON_DIR / "frontend-dist"
 BUNDLED_DIR = ELECTRON_DIR / "bundled"
 BUNDLED_WORKSPACE = BUNDLED_DIR / "workspace"
 BUNDLED_RUNTIME = BUNDLED_DIR / "runtime"
+BUNDLED_LAUNCHER = BUNDLED_DIR / "launcher"
 RELEASE_DIR = REPO_ROOT / "release"
 ICON_ICO = ELECTRON_DIR / "build" / "icon.ico"
 
@@ -68,24 +69,9 @@ EXCLUDED_STATIC_FILES = {
     "演讲稿.docx",
 }
 
-PYTHON_EXCLUDE_DIRS = [
-    "__pycache__",
-    "tests",
-    "test",
-    "selenium",
-    "webdriver_manager",
-    "speech_recognition",
-    "pytest",
-    "_pytest",
-    "xdist",
-    "ruff",
-    "mypy",
-    "pre_commit",
-    "pip",
-    "wheel",
-    "setuptools",
-    "pkg_resources",
-]
+from tools.runtime_pack import DESKTOP_RUNTIME_EXCLUDE_DIRS
+
+PYTHON_EXCLUDE_DIRS = list(DESKTOP_RUNTIME_EXCLUDE_DIRS)
 
 
 def _run(cmd: list[str], cwd: Path, env: dict[str, str] | None = None, check: bool = True) -> int:
@@ -354,6 +340,10 @@ REQUIRED_RUNTIME_IMPORTS: tuple[str, ...] = (
     "trimesh",
     "orjson",
     "httpx",
+    "fitz",
+    "jieba",
+    "markitdown",
+    "sklearn",
 )
 
 REQUIRED_WORKSPACE_FILES: tuple[str, ...] = (
@@ -405,7 +395,10 @@ def verify_staged_runtime_dependencies(
         )
 
     catalog_probe = (
+        "from desktop.backend.main import create_app; "
+        "from markitdown import MarkItDown; "
         "from desktop.backend.harness_core.tool_packs import build_default_registry; "
+        "assert create_app() is not None and MarkItDown is not None; "
         "base = build_default_registry(include_extensions=False); "
         "ext = build_default_registry(include_extensions=True); "
         "assert len(base.list_packs()) == 7 and len(base.list_tools()) == 37, (len(base.list_packs()), len(base.list_tools())); "
@@ -424,6 +417,19 @@ def verify_staged_runtime_dependencies(
         detail = (cat_proc.stderr or cat_proc.stdout or "").strip()
         raise RuntimeError(f"Staged backend catalog verification failed: {detail}")
     print(f"[BUILD] Verified staged Python runtime ({len(required_imports)} core packages + 15/88 Harness catalog + DCC bridges)")
+
+
+def stage_launcher_assets() -> None:
+    """Stage permanent Rust stub launcher (`UltimateDESIGN.exe`) and `icon.ico` into `bundled/launcher/`."""
+    if BUNDLED_LAUNCHER.exists():
+        shutil.rmtree(BUNDLED_LAUNCHER)
+    BUNDLED_LAUNCHER.mkdir(parents=True, exist_ok=True)
+    launcher_bin = REPO_ROOT / "native" / "ud_launcher" / "bin" / "ud-launcher.exe"
+    if launcher_bin.is_file():
+        shutil.copy2(launcher_bin, BUNDLED_LAUNCHER / "UltimateDESIGN.exe")
+    if ICON_ICO.is_file():
+        shutil.copy2(ICON_ICO, BUNDLED_LAUNCHER / "icon.ico")
+    print(f"[BUILD] Staged launcher assets -> {BUNDLED_LAUNCHER}")
 
 
 def stage_slim_runtime_manifest(manifest_path: Path | None = None) -> Path:
@@ -580,9 +586,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--runtime-mode",
-        choices=["slim", "bundled"],
+        choices=["cas", "slim", "bundled"],
         default="bundled",
-        help="运行时打包模式: slim (解耦底座 ~160 MB 极速构建, 首次启动自动拉取北京 OSS 运行时) 或 bundled (全离线合体包)",
+        help="运行时打包模式: cas (5层 Zstd-19 极速无 NSIS 目录构建), slim (轻量化 NSIS) 或 bundled (全离线合体包)",
     )
     parser.add_argument(
         "--runtime-manifest",
@@ -603,13 +609,15 @@ def main() -> int:
     build_frontend(skip=args.skip_frontend)
     sync_frontend_into_electron()
     stage_standalone_workspace()
-    if args.runtime_mode == "slim":
+    stage_launcher_assets()
+    if args.runtime_mode in {"cas", "slim"}:
         stage_slim_runtime_manifest(Path(args.runtime_manifest).resolve() if args.runtime_manifest else None)
         verify_staged_workspace_assets(BUNDLED_WORKSPACE)
     else:
         stage_standalone_runtime(skip_sync=args.skip_runtime_sync, python_dir=args.python_dir)
         verify_staged_runtime_dependencies(BUNDLED_RUNTIME / "python" / "python.exe", BUNDLED_WORKSPACE)
-    run_electron_builder(args.target)
+    effective_target = "dir" if args.runtime_mode == "cas" else args.target
+    run_electron_builder(effective_target)
 
     unpacked_exe = RELEASE_DIR / "win-unpacked" / "UltimateDESIGN.exe"
     if args.target in {"dir", "all"} and not unpacked_exe.is_file():

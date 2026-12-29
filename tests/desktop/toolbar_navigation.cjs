@@ -45,10 +45,10 @@ async function setup(t,part="bar"){
     scrollIntoView:()=>calls.push(["reveal",target])})};
   const state={activeProjectId:"alpha",activeStudio:"site",activeInspectorTab:"documents",sidebarCollapsed:false,
     projects:[{id:"alpha",name:"甲项目"},{id:"beta",name:"乙项目"}],settingsOpen:false,guideOpen:false,
-    introVisible:false,inspectorOpen:true,copilotOpen:false,fusedPlots:[],urbanDrawSession:{connected:true},
+    inspectorOpen:true,copilotOpen:false,fusedPlots:[],urbanDrawSession:{connected:true},
     urbanDrawWallet:{email_masked:"DO_NOT_SHARE",balance_yuan:"123.45",relay_active:true,available:true,connected:true},
     refreshUrbanDrawState:async()=>{},openUrbanDrawRecharge:()=>assert.fail("no recharge"),
-    setGuideOpen:v=>{state.guideOpen=v;},openIntro:()=>calls.push(["intro"]),
+    setGuideOpen:v=>{state.guideOpen=v;},
     setSettingsOpen:v=>{state.settingsOpen=v;},setSidebarCollapsed:v=>{state.sidebarCollapsed=v;},
     setCopilotOpen:v=>{state.copilotOpen=v;},setInspectorOpen:v=>{state.inspectorOpen=v;},
     switchProject:pid=>calls.push(["switch",pid]),
@@ -88,7 +88,7 @@ test("top header is context, account, help and running version only; no monetary
   await h.frame();await h.frame();
   assert.deepEqual(h.calls.slice(-2),[["focus","ud-account-section"],["reveal","ud-account-section"]]);
 });
-test("help routes to the real active project popout, guide and replay, with Escape consumed before global shortcuts",async t=>{
+test("help routes to the real active project popout and guide, with Escape consumed before global shortcuts",async t=>{
   const h=await setup(t);
   h.state.copilotOpen=true;
   await h.click("帮助");
@@ -98,9 +98,8 @@ test("help routes to the real active project popout, guide and replay, with Esca
   assert.equal(h.state.copilotOpen,true);assert.deepEqual(h.calls.pop(),["return"]);
   await h.click("帮助");await h.click("演示大屏");
   assert.deepEqual(h.calls.at(-1),["presentation","alpha"]);
-  await h.click("帮助");await h.click("replay-intro-btn");
-  assert.deepEqual(h.calls.at(-1),["intro"]);
-  await h.click("帮助");await h.click("open-guide-btn");assert.equal(h.state.guideOpen,true);
+  await h.click("帮助");assert.equal(h.find("replay-intro-btn"),undefined);
+  await h.click("open-guide-btn");assert.equal(h.state.guideOpen,true);
   h.state.guideOpen=false;await h.render();await h.click("帮助");
   h.state.activeProjectId="beta";await h.render();
   assert.equal(h.find("演示大屏"),undefined);

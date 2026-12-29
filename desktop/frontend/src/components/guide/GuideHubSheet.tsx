@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
-  AudioLines,
   Compass,
   Cpu,
   Keyboard,
@@ -28,7 +27,6 @@ export function GuideHubSheet() {
   const guideOpen = useStudioStore((s) => s.guideOpen);
   const setGuideOpen = useStudioStore((s) => s.setGuideOpen);
   const startTour = useStudioStore((s) => s.startTour);
-  const openIntro = useStudioStore((s) => s.openIntro);
   const setSettingsOpen = useStudioStore((s) => s.setSettingsOpen);
   const navigateToStudio = useStudioStore((s) => s.navigateToStudio);
 
@@ -70,7 +68,7 @@ export function GuideHubSheet() {
                 使用说明
               </h2>
               <p className="text-[12px] text-[var(--label-secondary)]">
-                随时启动分步教程、重温开场，或查看六大工作室、AI 方案推演与快捷键。
+                随时启动分步教程，或查看六大工作室、AI 方案推演与快捷键。
               </p>
             </div>
           </div>
@@ -109,17 +107,6 @@ export function GuideHubSheet() {
               >
                 <Play size={13} fill="currentColor" />
                 <span>开始教程</span>
-              </AppleButton>
-              <AppleButton
-                variant="bordered"
-                data-testid="guide-replay-intro-btn"
-                onClick={() => {
-                  setGuideOpen(false);
-                  openIntro();
-                }}
-              >
-                <AudioLines size={14} className="text-[var(--accent)]" />
-                <span>重温开场</span>
               </AppleButton>
             </div>
           </div>

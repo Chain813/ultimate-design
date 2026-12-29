@@ -1,6 +1,6 @@
 name: Release candidate artifacts
 
-# Decoupled runtime + fast slim Windows installer + automatic China OSS & GitHub Release sync.
+# 5-layer Zstd-19 CAS + ~415 KB native Rust Win32 online installer + A/B atomic dual-slot + China OSS & GitHub Release sync.
 on:
   workflow_dispatch:
     inputs:
@@ -20,22 +20,18 @@ on:
           - runtime-only
           - sync-oss-only
       runtime_mode:
-        description: 'Installer runtime mode: slim (~180 MB fast decoupled pack) or bundled (offline mega-bundle)'
+        description: 'Distribution mode: cas (default 5-layer Zstd-19 + ~415 KB Rust online installer), slim (legacy NSIS), or bundled (offline NSIS mega-bundle)'
         required: false
-        default: 'slim'
+        default: 'cas'
         type: choice
         options:
+          - cas
           - slim
           - bundled
       bundle_version:
-        description: 'Compatible hot update for this exact shell (e.g. 7.4.0-hot.6)'
+        description: 'Compatible hot update for this exact shell (e.g. 7.4.0-hot.7)'
         required: false
         type: string
-      include_intro:
-        description: 'Include 2K intro plates/videos inside hot-update zip (only enable when intro media changed)'
-        required: false
-        default: false
-        type: boolean
       publish_to_release:
         description: 'Upload verified artifacts directly to GitHub Release tag (eliminates slow local upload)'
         required: false
@@ -50,7 +46,7 @@ jobs:
     name: Check Decoupled Runtime Pack Status (Ubuntu)
     if: |
       inputs.release_mode == 'runtime-only' ||
-      (inputs.runtime_mode == 'slim' && inputs.release_mode != 'hot-only' && inputs.release_mode != 'sync-oss-only')
+      ((inputs.runtime_mode == 'cas' || inputs.runtime_mode == 'slim') && inputs.release_mode != 'hot-only' && inputs.release_mode != 'sync-oss-only')
     runs-on: ubuntu-latest
     outputs:
       runtime_id: ${{ steps.probe.outputs.runtime_id }}
@@ -78,11 +74,11 @@ jobs:
             echo "[RUNTIME] Already live on OSS/GitHub: $RID (will skip Python runtime build!)"
           else
             echo "runtime_live=false" >> "$GITHUB_OUTPUT"
-            echo "[RUNTIME] Not live yet: $RID (runtime-pack job will build & publish it)"
+            echo "[RUNTIME] Not live yet: $RID (runtime-pack job will build & publish Zstd-19 desktop pack)"
           fi
 
   runtime-pack:
-    name: Build & Publish Decoupled Python+DuckDB Runtime Pack (Windows)
+    name: Build & Publish Desktop-Slimmed Python+DuckDB Runtime Pack (Zstd-19)
     needs: [check-runtime]
     if: |
       always() && !cancelled() &&
@@ -115,14 +111,14 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --quiet --upgrade uv
-          uv pip install --system -e ".[dev]"
+          uv pip install --system -e ".[dev]" zstandard
           python -c "import duckdb; c = duckdb.connect(':memory:'); c.execute('INSTALL spatial; LOAD spatial;'); c.close(); print('DuckDB spatial extension ready')"
 
-      - name: Stage, verify & pack decoupled runtime archive (.tar.gz)
+      - name: Stage, verify & pack Zstd-19 desktop runtime archive (.tar.zst)
         shell: pwsh
         run: |
           python -c "import sys; sys.path.insert(0, '.'); from tools.build_desktop_release import stage_standalone_workspace, stage_standalone_runtime, verify_staged_runtime_dependencies, BUNDLED_RUNTIME, BUNDLED_WORKSPACE; stage_standalone_workspace(); stage_standalone_runtime(skip_sync=False); verify_staged_runtime_dependencies(BUNDLED_RUNTIME / 'python' / 'python.exe', BUNDLED_WORKSPACE)"
-          python tools/runtime_pack.py --build-from-dir desktop/electron/bundled/runtime --out-dir release/runtime-pack
+          python tools/runtime_pack.py --build-from-dir desktop/electron/bundled/runtime --out-dir release/runtime-pack --format tar.zst --zstd-level 19
 
       - name: Upload runtime pack to Aliyun Beijing OSS
         shell: pwsh
@@ -135,7 +131,7 @@ jobs:
             exit 0
           }
           $rid = "${{ needs.check-runtime.outputs.runtime_id }}"
-          python -c "import os, sys; sys.path.insert(0, '.'); from pathlib import Path; import tools.runtime_pack as rp; out = Path('release/runtime-pack'); rp.sync_runtime_pack_to_oss(archive_path=out / rp.runtime_archive_name('$rid'), manifest_path=out / rp.runtime_manifest_name('$rid'), runtime_id='$rid', ak_id=os.environ['OSS_ACCESS_KEY_ID'], ak_secret=os.environ['OSS_ACCESS_KEY_SECRET'], workers=12, prune_old=True)"
+          python -c "import os, sys; sys.path.insert(0, '.'); from pathlib import Path; import tools.runtime_pack as rp; out = Path('release/runtime-pack'); rp.sync_runtime_pack_to_oss(archive_path=out / rp.runtime_archive_name('$rid', 'tar.zst'), manifest_path=out / rp.runtime_manifest_name('$rid'), runtime_id='$rid', ak_id=os.environ['OSS_ACCESS_KEY_ID'], ak_secret=os.environ['OSS_ACCESS_KEY_SECRET'], workers=12, prune_old=True)"
 
       - name: Publish runtime pack fallback to GitHub Release
         shell: pwsh
@@ -144,11 +140,11 @@ jobs:
         run: |
           $rid = "${{ needs.check-runtime.outputs.runtime_id }}"
           $rtag = "runtime-$rid"
-          $arch = "release/runtime-pack/UltimateDESIGN-Runtime-$rid.tar.gz"
+          $arch = "release/runtime-pack/UltimateDESIGN-Runtime-$rid.tar.zst"
           $man = "release/runtime-pack/runtime-manifest-$rid.json"
           gh release view $rtag *> $null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $rtag $arch $man --title "Runtime Pack $rid" --notes "Decoupled Windows x64 Python 3.13 + DuckDB Spatial runtime pack for UltimateDESIGN (auto-downloaded by slim desktop installer on first launch; overseas fallback mirror for Aliyun Beijing OSS)." --prerelease
+            gh release create $rtag $arch $man --title "Runtime Pack $rid (Zstd-19)" --notes "Decoupled desktop-slimmed Windows x64 Python 3.13 + DuckDB Spatial runtime pack (Zstd-19 .tar.zst) for UltimateDESIGN. Primary mirror: Aliyun Beijing OSS; this release serves as overseas fallback." --prerelease
           } else {
             gh release upload $rtag $arch $man --clobber
           }
@@ -241,17 +237,12 @@ jobs:
 
       - name: Build Hot-Update ZIP & Manifest
         run: |
-          EXTRA_ARGS=""
-          if [ "${{ inputs.include_intro }}" = "true" ]; then
-            EXTRA_ARGS="--include-intro"
-          fi
           python tools/build_hot_bundle.py \
             --bundle-version "${{ steps.meta.outputs.bundle_version }}" \
             --release-tag "${{ steps.meta.outputs.tag }}" \
             --repo "${{ github.repository }}" \
             --min-shell-version "${{ steps.meta.outputs.min_shell }}" \
-            --download-base-url "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases" \
-            $EXTRA_ARGS
+            --download-base-url "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases"
 
       - name: Upload Hot-Update Workflow Artifact
         uses: actions/upload-artifact@v6
@@ -263,7 +254,7 @@ jobs:
           retention-days: 30
 
   windows-desktop:
-    name: Windows Installer (NSIS · ${{ inputs.runtime_mode }})
+    name: Windows Desktop Release (${{ inputs.runtime_mode }})
     needs: [check-runtime, runtime-pack]
     if: |
       always() && !cancelled() &&
@@ -317,22 +308,23 @@ jobs:
             ~\.cargo\git\db
             native\rs_building_kernel\target
             native\ud_fast_gateway\target
-          key: win-cargo-${{ hashFiles('native/rs_building_kernel/Cargo.*', 'native/rs_building_kernel/src/**', 'native/ud_fast_gateway/Cargo.*', 'native/ud_fast_gateway/src/**') }}
-          restore-keys: win-cargo-
+            native\ud_launcher\target
+          key: win-cargo-v2-${{ hashFiles('native/rs_building_kernel/Cargo.*', 'native/rs_building_kernel/src/**', 'native/ud_fast_gateway/Cargo.*', 'native/ud_fast_gateway/src/**', 'native/ud_launcher/Cargo.*', 'native/ud_launcher/src/**') }}
+          restore-keys: win-cargo-v2-
 
-      - name: Install Python Dependencies (slim = requests only; bundled = full stack)
+      - name: Install Python Dependencies (cas/slim = requests+zstandard only; bundled = full stack)
         shell: pwsh
         run: |
-          if ("${{ inputs.runtime_mode }}" -eq "slim") {
-            python -m pip install --quiet requests
-          } else {
+          if ("${{ inputs.runtime_mode }}" -eq "bundled") {
             python -m pip install --quiet --upgrade uv
-            uv pip install --system -e ".[dev]"
+            uv pip install --system -e ".[dev]" zstandard
             python -c "import duckdb; c = duckdb.connect(':memory:'); c.execute('INSTALL spatial; LOAD spatial;'); c.close(); print('DuckDB spatial extension ready')"
+          } else {
+            python -m pip install --quiet requests zstandard
           }
 
-      - name: Fetch verified decoupled runtime manifest (slim mode)
-        if: inputs.runtime_mode == 'slim'
+      - name: Fetch verified decoupled runtime manifest (cas/slim modes)
+        if: inputs.runtime_mode != 'bundled'
         shell: pwsh
         run: python tools/runtime_pack.py --fetch-manifest release/runtime-manifest.json
 
@@ -351,7 +343,7 @@ jobs:
             Write-Host "[CACHE] Reusing cached desktop/electron/node_modules"
           }
 
-      - name: Build & test Rust C-ABI building extraction kernel (Windows)
+      - name: Build & test Rust C-ABI building kernel, Fast-Boot Gateway & A/B Launcher/Installer (Windows)
         shell: pwsh
         run: |
           cargo test --manifest-path native/rs_building_kernel/Cargo.toml
@@ -359,18 +351,23 @@ jobs:
           New-Item -ItemType Directory -Force -Path native/rs_building_kernel/bin | Out-Null
           Copy-Item -Force native/rs_building_kernel/target/release/rs_building_kernel.dll native/rs_building_kernel/bin/rs_building_kernel.dll
 
-      - name: Build & test Rust Fast-Boot Local Gateway (Windows)
-        shell: pwsh
-        run: |
           cargo test --manifest-path native/ud_fast_gateway/Cargo.toml
           cargo build --release --manifest-path native/ud_fast_gateway/Cargo.toml
           New-Item -ItemType Directory -Force -Path native/ud_fast_gateway/bin | Out-Null
           Copy-Item -Force native/ud_fast_gateway/target/release/ud-gateway.exe native/ud_fast_gateway/bin/ud-gateway.exe
 
-      - name: Compile Windows NSIS Installer
+          cargo test --manifest-path native/ud_launcher/Cargo.toml
+          cargo build --release --manifest-path native/ud_launcher/Cargo.toml
+          New-Item -ItemType Directory -Force -Path native/ud_launcher/bin | Out-Null
+          Copy-Item -Force native/ud_launcher/target/release/ud-launcher.exe native/ud_launcher/bin/ud-launcher.exe
+          Copy-Item -Force native/ud_launcher/target/release/ud-installer.exe native/ud_launcher/bin/ud-installer.exe
+
+      - name: Compile Electron Shell & Package Target (${{ inputs.runtime_mode }})
         shell: pwsh
         run: |
-          if ("${{ inputs.runtime_mode }}" -eq "slim") {
+          if ("${{ inputs.runtime_mode }}" -eq "cas") {
+            python tools/build_desktop_release.py --target dir --runtime-mode cas --runtime-manifest release/runtime-manifest.json
+          } elseif ("${{ inputs.runtime_mode }}" -eq "slim") {
             python tools/build_desktop_release.py --target all --runtime-mode slim --runtime-manifest release/runtime-manifest.json
           } else {
             python tools/build_desktop_release.py --target all --runtime-mode bundled
@@ -380,14 +377,14 @@ jobs:
         shell: pwsh
         run: |
           $unpacked = Resolve-Path "release/win-unpacked"
-          if (-not (Test-Path (Join-Path $unpacked "resources/app.asar.unpacked/frontend-dist/intro/plates/plate-01.webp"))) {
-            throw "Missing unpacked intro assets in release/win-unpacked"
-          }
           if (-not (Test-Path (Join-Path $unpacked "resources/workspace/native/rs_building_kernel/bin/rs_building_kernel.dll"))) {
             throw "Missing Rust C-ABI kernel binary (rs_building_kernel.dll)"
           }
           if (-not (Test-Path (Join-Path $unpacked "resources/workspace/native/ud_fast_gateway/bin/ud-gateway.exe"))) {
             throw "Missing Rust Fast-Boot Local Gateway binary (ud-gateway.exe)"
+          }
+          if (-not (Test-Path (Join-Path $unpacked "resources/launcher/UltimateDESIGN.exe"))) {
+            throw "Missing permanent Rust A/B stub launcher (resources/launcher/UltimateDESIGN.exe)"
           }
           if (-not (Test-Path (Join-Path $unpacked "resources/workspace/tools/dcc_bridges/sketchup_bridge/ud_sketchup_bridge.rb"))) {
             throw "Missing SketchUp DCC bridge sources"
@@ -395,11 +392,14 @@ jobs:
           if (-not (Test-Path (Join-Path $unpacked "resources/workspace/tools/dcc_bridges/blender_addon/ud_blender_bridge.py"))) {
             throw "Missing Blender DCC bridge addon"
           }
-          if ("${{ inputs.runtime_mode }}" -eq "slim") {
+          if (Test-Path (Join-Path $unpacked "resources/app.asar.unpacked/frontend-dist/intro")) {
+            throw "Unexpected retired intro media found in packaged win-unpacked"
+          }
+          if ("${{ inputs.runtime_mode }}" -ne "bundled") {
             $rm = Join-Path $unpacked "resources/runtime/runtime-manifest.json"
-            if (-not (Test-Path $rm)) { throw "Missing slim runtime-manifest.json in packaged resources/runtime/" }
-            if (Test-Path (Join-Path $unpacked "resources/runtime/python/python.exe")) { throw "Slim installer unexpectedly bundled python.exe" }
-            Write-Host "Slim packaged shell, decoupled runtime-manifest.json, Rust ABI v2 DLL, Gateway, and DCC bridges verified!"
+            if (-not (Test-Path $rm)) { throw "Missing runtime-manifest.json in packaged resources/runtime/" }
+            if (Test-Path (Join-Path $unpacked "resources/runtime/python/python.exe")) { throw "Decoupled shell unexpectedly bundled python.exe" }
+            Write-Host "Decoupled shell, permanent A/B launcher, runtime-manifest.json, Rust ABI v2 DLL, Gateway, and DCC bridges verified!"
           } else {
             $py = Join-Path $unpacked "resources/runtime/python/python.exe"
             $ws = Join-Path $unpacked "resources/workspace"
@@ -408,10 +408,33 @@ jobs:
             $env:PYTHONPATH = $ws
             $env:UD_WORKSPACE_ROOT = $ws
             $env:UD_DUCKDB_EXT_DIR = $ext
-            & $py -c "import os, duckdb, fastapi, geopandas, ezdxf, momepy, ladybug, pyswmm, trimesh, pptx, desktop.backend.main; from desktop.backend.harness_core.tool_packs import build_default_registry; from desktop.backend.harness_core.rust_spatial_kernel import is_rust_spatial_kernel_available; assert is_rust_spatial_kernel_available(); reg = build_default_registry(include_extensions=True); assert len(reg.list_packs()) == 15 and len(reg.list_tools()) == 88; c=duckdb.connect(':memory:'); c.execute('SET extension_directory=' + repr(os.environ['UD_DUCKDB_EXT_DIR'])); c.execute('LOAD spatial'); c.close(); print('Bundled offline sidecar verified')"
+            & $py -c "import os, duckdb, fastapi, geopandas, ezdxf, momepy, ladybug, pyswmm, trimesh, pptx, fitz, jieba, markitdown, desktop.backend.main; from desktop.backend.harness_core.tool_packs import build_default_registry; from desktop.backend.harness_core.rust_spatial_kernel import is_rust_spatial_kernel_available; assert is_rust_spatial_kernel_available(); reg = build_default_registry(include_extensions=True); assert len(reg.list_packs()) == 15 and len(reg.list_tools()) == 88; c=duckdb.connect(':memory:'); c.execute('SET extension_directory=' + repr(os.environ['UD_DUCKDB_EXT_DIR'])); c.execute('LOAD spatial'); c.close(); print('Bundled offline sidecar verified')"
           }
 
-      - name: Generate SHA256SUMS.txt
+      - name: Build 5-Layer Zstd-19 CAS Release & Native Installer (cas mode)
+        if: inputs.runtime_mode == 'cas'
+        shell: pwsh
+        run: |
+          $ver = python -c "import runpy; print(runpy.run_path('src/__version__.py')['__version__'])"
+          $tag = "${{ inputs.tag }}"
+          if (-not $tag) { $tag = "v$ver" }
+          python tools/cas_pack.py `
+            --unpacked-dir release/win-unpacked `
+            --out-dir release/cas `
+            --version "$ver" `
+            --tag "$tag" `
+            --runtime-manifest release/runtime-manifest.json `
+            --installer-exe native/ud_launcher/bin/ud-installer.exe `
+            --zstd-level 19
+          $lines = @(Get-Item release/cas/UltimateDESIGN-Installer.exe) + @(Get-ChildItem release/cas/layers/ud-layer-*.tar.zst) | ForEach-Object {
+            $h = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLower()
+            "$h  $($_.Name)"
+          }
+          $lines | Set-Content -Path release/cas/SHA256SUMS.txt -Encoding ascii
+          Get-Content release/cas/SHA256SUMS.txt
+
+      - name: Generate Legacy NSIS SHA256SUMS.txt (slim/bundled modes)
+        if: inputs.runtime_mode != 'cas'
         shell: pwsh
         run: |
           $lines = Get-ChildItem release/UltimateDESIGN-Setup-*-x64.exe -ErrorAction SilentlyContinue | ForEach-Object {
@@ -421,7 +444,20 @@ jobs:
           $lines | Set-Content -Path release/SHA256SUMS.txt -Encoding ascii
           Get-Content release/SHA256SUMS.txt
 
-      - name: Upload Windows Installer Artifact
+      - name: Upload CAS Release Artifact (cas mode)
+        if: inputs.runtime_mode == 'cas'
+        uses: actions/upload-artifact@v6
+        with:
+          name: ultimatedesign-cas-release
+          path: |
+            release/cas/UltimateDESIGN-Installer.exe
+            release/cas/channel-stable.json
+            release/cas/SHA256SUMS.txt
+            release/cas/layers/ud-layer-*.tar.zst
+          retention-days: 14
+
+      - name: Upload Legacy Windows NSIS Installer Artifact (slim/bundled modes)
+        if: inputs.runtime_mode != 'cas'
         uses: actions/upload-artifact@v6
         with:
           name: ultimatedesign-windows-installer
@@ -473,7 +509,7 @@ jobs:
         with:
           path: release-artifacts
 
-      - name: Upload artifacts to Aliyun Beijing OSS
+      - name: Upload CAS layers, online installer & hot-update to Aliyun Beijing OSS
         if: steps.check_secrets.outputs.has_oss_secrets == 'true'
         shell: bash
         env:
@@ -491,13 +527,17 @@ jobs:
             python3 tools/sync_release_to_oss.py --tag "$TAG" --from-gh-release "$TAG" --workers 12 --prune-old-versions --keep-versions 1 --write-enriched-manifest release-artifacts/hot-update-manifest.json
             python3 tools/sync_release_to_oss.py --check-only --tag "$TAG"
           else
+            if [ -f release-artifacts/ultimatedesign-cas-release/channel-stable.json ]; then
+              python3 tools/cas_pack.py --out-dir release-artifacts/ultimatedesign-cas-release --upload-oss --workers 12
+              python3 tools/cas_pack.py --check-only
+            fi
             python3 tools/sync_release_to_oss.py --tag "$TAG" --dir release-artifacts --workers 12 --prune-old-versions --keep-versions 1 --write-enriched-manifest release-artifacts/hot-update-manifest.json
             if find release-artifacts -name 'hot-update-manifest.json' -print -quit | grep -q .; then
               python3 tools/sync_release_to_oss.py --check-only --tag "$TAG"
             fi
           fi
 
-      - name: Publish verified artifacts directly to GitHub Release
+      - name: Publish verified artifacts directly to GitHub Release (skipping unchanged CAS layers)
         if: inputs.publish_to_release && inputs.release_mode != 'sync-oss-only'
         shell: bash
         env:
@@ -507,15 +547,27 @@ jobs:
           set -euo pipefail
           SHELL_VERSION=$(python3 -c 'import runpy; print(runpy.run_path("src/__version__.py")["__version__"])')
           TAG="${RELEASE_TAG:-v$SHELL_VERSION}"
+          EXISTING_ASSETS=""
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            EXISTING_ASSETS=$(gh release view "$TAG" --json assets --jq '.assets[] | "\(.name):\(.size)"')
+          fi
           UPLOAD_FILES=()
-          while IFS= read -r -d '' f; do UPLOAD_FILES+=("$f"); done < <(find release-artifacts -type f \( -name 'UltimateDESIGN-Setup-*-x64.exe' -o -name 'SHA256SUMS.txt' -o -name 'UltimateDESIGN-HotUpdate-*.zip' \) -print0)
+          while IFS= read -r -d '' f; do
+            fname=$(basename "$f")
+            fsize=$(stat -c%s "$f")
+            if [[ "$fname" == ud-layer-*.tar.zst ]] && echo "$EXISTING_ASSETS" | grep -Fxq "${fname}:${fsize}"; then
+              echo "[GH-RELEASE] SKIP unchanged CAS layer: $fname ($fsize B)"
+              continue
+            fi
+            UPLOAD_FILES+=("$f")
+          done < <(find release-artifacts -type f \( -name 'UltimateDESIGN-Installer.exe' -o -name 'UltimateDESIGN-Setup-*-x64.exe' -o -name 'channel-stable.json' -o -name 'ud-layer-*.tar.zst' -o -name 'SHA256SUMS.txt' -o -name 'UltimateDESIGN-HotUpdate-*.zip' \) -print0)
           if [ -f release-artifacts/hot-update-manifest.json ]; then
             UPLOAD_FILES+=("release-artifacts/hot-update-manifest.json")
           else
             while IFS= read -r -d '' f; do UPLOAD_FILES+=("$f"); done < <(find release-artifacts -type f -name 'hot-update-manifest.json' -print0)
           fi
           if [ ${#UPLOAD_FILES[@]} -eq 0 ]; then
-            echo "[GH-RELEASE] No files to publish"
+            echo "[GH-RELEASE] All assets already up to date"
             exit 0
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -525,11 +577,13 @@ jobs:
           fi
           echo "[GH-RELEASE] Published ${#UPLOAD_FILES[@]} file(s) directly to $TAG"
 
-      - name: Upload Enriched Manifest Artifact (with installerSha256)
+      - name: Upload Enriched Manifest Artifact
         if: steps.check_secrets.outputs.has_oss_secrets == 'true'
         uses: actions/upload-artifact@v6
         with:
           name: ultimatedesign-final-manifest
-          path: release-artifacts/hot-update-manifest.json
+          path: |
+            release-artifacts/hot-update-manifest.json
+            release-artifacts/ultimatedesign-cas-release/channel-stable.json
           if-no-files-found: ignore
           retention-days: 30

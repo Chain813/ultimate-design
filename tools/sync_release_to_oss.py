@@ -64,6 +64,7 @@ DEFAULT_OSS_PREFIX = "releases"
 MULTIPART_THRESHOLD_BYTES = 16 * 1024 * 1024  # 16 MB
 PART_SIZE_BYTES = 8 * 1024 * 1024  # 8 MB parts
 UPLOAD_ALLOWED_PATTERNS = (
+    "UltimateDESIGN-Installer.exe",
     "UltimateDESIGN-Setup-*-x64.exe",
     "UltimateDESIGN-Setup-*-x64.exe.blockmap",
     "UltimateDESIGN-HotUpdate-*.zip",
@@ -140,13 +141,16 @@ def content_type_for_name(filename: str) -> str:
         return "text/plain; charset=utf-8"
     if lower.endswith(".zip"):
         return "application/zip"
+    if lower.endswith(".zst"):
+        return "application/zstd"
     if lower.endswith(".exe"):
         return "application/vnd.microsoft.portable-executable"
     return "application/octet-stream"
 
 
 def cache_control_for_name(filename: str) -> str:
-    if filename.lower() == "hot-update-manifest.json":
+    lower = filename.lower()
+    if lower in {"hot-update-manifest.json", "channel-stable.json", "latest-runtime-manifest.json"}:
         return "no-cache, max-age=60"
     return "public, max-age=31536000, immutable"
 
@@ -418,6 +422,11 @@ def enrich_manifest_with_installer_metadata(
         if expected_name and fp.name == expected_name:
             matched_local = fp
             break
+    if matched_local is None:
+        for fp in binaries:
+            if fp.name == "UltimateDESIGN-Installer.exe":
+                matched_local = fp
+                break
     if matched_local is None and not expected_name:
         for fp in binaries:
             if fp.name.lower().endswith(".exe"):
@@ -427,6 +436,18 @@ def enrich_manifest_with_installer_metadata(
     if matched_local is not None and matched_local.is_file():
         inst_sha = sha256_file(matched_local)
         inst_bytes = matched_local.stat().st_size
+        if matched_local.name == "UltimateDESIGN-Installer.exe":
+            clean_prefix = prefix.strip().strip("/")
+            clean_tag = (tag or str(manifest.get("releaseTag") or "")).strip().strip("/")
+            manifest["installerUrl"] = oss_public_url(
+                f"{clean_prefix}/UltimateDESIGN-Installer.exe",
+                bucket=bucket,
+                endpoint=endpoint,
+            )
+            if clean_tag:
+                manifest["installerMirrors"] = [
+                    f"https://github.com/Chain813/ultimate-design/releases/download/{clean_tag}/UltimateDESIGN-Installer.exe"
+                ]
     elif expected_name and (not re.fullmatch(r"[a-f0-9]{64}", inst_sha) or inst_bytes <= 0):
         # Priority 2 (hot-only release): preserve existing installer metadata from live OSS HEAD
         clean_prefix = prefix.strip().strip("/")
@@ -487,7 +508,11 @@ def sync_release_directory(
 
     # Step 1: Upload binaries FIRST
     for fp in binaries:
-        obj_key = f"{clean_prefix}/{clean_tag}/{fp.name}"
+        obj_key = (
+            f"{clean_prefix}/UltimateDESIGN-Installer.exe"
+            if fp.name == "UltimateDESIGN-Installer.exe"
+            else f"{clean_prefix}/{clean_tag}/{fp.name}"
+        )
         local_size = fp.stat().st_size
         local_sha = sha256_file(fp)
         existing = None if force else head_remote_object(
@@ -692,8 +717,8 @@ def select_keys_to_prune(
             # Root-level file under prefix (e.g. releases/hot-update-manifest.json) -> always keep
             continue
         tag_seg, remainder = rel.split("/", 1)
-        if tag_seg == "runtime":
-            # Decoupled Python + DuckDB runtime packs are managed independently by tools/runtime_pack.py
+        if tag_seg in {"runtime", "cas"}:
+            # Decoupled runtime packs & CAS content-addressed layers are managed by runtime_pack.py / cas_pack.py
             continue
         scoped.append((tag_seg, remainder, {"key": key, "size": int(obj.get("size") or 0)}))
         if tag_seg != clean_tag:
@@ -777,8 +802,9 @@ def prune_old_oss_releases(
     active_installer_key = _oss_key_from_public_url(installer_url, bucket=bucket, endpoint=endpoint)
     active_hot_key = _oss_key_from_public_url(hot_url, bucket=bucket, endpoint=endpoint)
     expected_tag_prefix = f"{clean_prefix}/{clean_tag}/"
-    if not active_installer_key.startswith(expected_tag_prefix):
-        reason = f"installerUrl does not point to {expected_tag_prefix}: {installer_url!r}"
+    valid_root_installer = f"{clean_prefix}/UltimateDESIGN-Installer.exe"
+    if not (active_installer_key.startswith(expected_tag_prefix) or active_installer_key == valid_root_installer):
+        reason = f"installerUrl does not point to {expected_tag_prefix} or {valid_root_installer}: {installer_url!r}"
         _log(f"[OSS] PRUNE SKIPPED: {reason}")
         return {"skipped": True, "reason": reason, "deleted": [], "freedBytes": 0}
 

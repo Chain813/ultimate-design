@@ -1,0 +1,28 @@
+[package]
+name = "ud_launcher"
+version = "0.1.0"
+edition = "2021"
+description = "Native Win32 online installer, permanent A/B dual-slot launcher, and pure-Rust tar.zst streaming extractor for UltimateDESIGN Desktop."
+license = "CC-BY-NC-4.0"
+
+[lib]
+name = "ud_launcher"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ud-launcher"
+path = "src/bin/ud_launcher.rs"
+
+[[bin]]
+name = "ud-installer"
+path = "src/bin/ud_installer.rs"
+
+[dependencies]
+ruzstd = "0.9"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

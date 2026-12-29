@@ -1,5 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
-import { DesertRingIntro } from "./components/intro/DesertRingIntro";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { AutoUpdateBanner } from "./components/shell/AutoUpdateBanner";
 import { updateMonitor } from "./store/updateState";
 import { WorkbenchShell } from "./components/shell/WorkbenchShell";
@@ -17,19 +16,8 @@ export function App() {
   const [commandOpen, setCommandOpen] = useState(false);
   const [inPopout, setInPopout] = useState(() => resolveStudioHash(window.location.hash)?.studio === "datav-popout");
   const studio = useStudioStore((state) => state.activeStudio);
-  const introVisible = useStudioStore((state) => state.introVisible);
   const [backendReady, setBackendReady] = useState(() => !window.udDesktop?.whenBackendReady);
-  const [workbenchMounted, setWorkbenchMounted] = useState(
-    () => !useStudioStore.getState().introVisible || resolveStudioHash(window.location.hash)?.studio === "datav-popout",
-  );
   const previous = useRef<StudioDestination>({ studio: "overview" });
-  const prepareWorkbench = useCallback(() => setWorkbenchMounted(true), []);
-
-  useEffect(() => {
-    if (!introVisible || inPopout) {
-      setWorkbenchMounted(true);
-    }
-  }, [introVisible, inPopout]);
 
   useEffect(() => {
     const store = useStudioStore.getState();
@@ -44,9 +32,6 @@ export function App() {
     window.addEventListener("hashchange", applyHash);
     const unsubscribeMenu = window.udDesktop?.onMenuCommand?.((event) => {
       const state = useStudioStore.getState();
-      if (state.introVisible && (event.command === "navigate" || event.command === "open-settings")) {
-        state.dismissIntro();
-      }
       if (event.command === "navigate" && event.route) {
         const found = resolveStudioHash("#/" + event.route + (event.subTab ? "/" + event.subTab : ""));
         if (found) state.navigateToStudio(found.studio, found.tab);
@@ -86,9 +71,9 @@ export function App() {
     return () => { cancelled = true; };
   }, []);
 
-  // Defer heavy spatial telemetry & background job polling until the intro portal closes so intro video & 2K compositing get uncontested GPU/CPU.
+  // Initialize spatial telemetry & background job polling once backend is ready.
   useEffect(() => {
-    if (!backendReady || (introVisible && !inPopout)) return;
+    if (!backendReady || inPopout) return;
     const store = useStudioStore.getState();
     let cancelled = false;
     void ensureRuntimeInitialized().then(() => {
@@ -105,7 +90,7 @@ export function App() {
       cancelled = true;
       window.clearInterval(poll);
     };
-  }, [backendReady, introVisible, inPopout]);
+  }, [backendReady, inPopout]);
 
   useEffect(() => {
     const state = useStudioStore.getState();
@@ -121,7 +106,7 @@ export function App() {
     const toggleCommand = () => setCommandOpen((open) => !open);
     const onKeyDown = (event: KeyboardEvent) => {
       const state = useStudioStore.getState();
-      if (event.defaultPrevented || state.introVisible || inPopout) return;
+      if (event.defaultPrevented || inPopout) return;
       if (event.key === "Escape") {
         if (state.tourActive) state.finishTour(true);
         else if (state.urbanDrawRechargeOpen) state.closeUrbanDrawRecharge();
@@ -159,7 +144,7 @@ export function App() {
     };
   }, [inPopout]);
 
-  if (!backendReady && (inPopout || !introVisible)) {
+  if (!backendReady) {
     return (
       <div role="status" className="flex h-screen items-center justify-center gap-3 bg-[#f5f5f7] text-sm text-[#48484a]">
         <span aria-hidden="true" className="size-4 rounded-full border-2 border-black/10 border-t-[#0071e3] motion-safe:animate-spin" />
@@ -171,11 +156,8 @@ export function App() {
   if (inPopout) return <Suspense fallback={<div className="h-screen bg-[#0b1120]" />}><DatavPopoutView /></Suspense>;
 
   return <>
-    {introVisible && <DesertRingIntro onExitStart={prepareWorkbench} />}
-    {backendReady && (workbenchMounted || !introVisible) && (
-      <WorkbenchShell commandOpen={commandOpen} onToggleCommand={() => setCommandOpen(!commandOpen)}
-        onCloseCommand={() => setCommandOpen(false)} />
-    )}
+    <WorkbenchShell commandOpen={commandOpen} onToggleCommand={() => setCommandOpen(!commandOpen)}
+      onCloseCommand={() => setCommandOpen(false)} />
     <AutoUpdateBanner />
   </>;
 }

@@ -25,7 +25,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
   const [index, setIndex] = useState(0);
   const {
     activeProjectId, fusedPlots, selectedPlotId, navigateToStudio, navigateToStage,
-    setSelectedPlotId, lockTargetPlot, startTour, setGuideOpen, openIntro, requestOpenHarness,
+    setSelectedPlotId, lockTargetPlot, startTour, setGuideOpen, requestOpenHarness,
   } = useStudioStore();
   useEffect(() => { if (open) { setQuery(""); setIndex(0); } }, [open]);
   const commands = useMemo(() => {
@@ -47,7 +47,6 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
       { id: "aigc-chat", label: "打开 Nano Banana 画室", keywords: "nano banana omni aigc image video render gemini urbandraw 生图 视频 效果图 渲染", run: () => navigateToStudio("nano-banana") },
       { id: "tour", label: "开始分步教程", keywords: "guide tour onboarding help 教程 新手 引导", run: () => startTour(0) },
       { id: "guide", label: "打开使用说明与快捷键", keywords: "help manual docs f1 说明 帮助 快捷键", run: () => setGuideOpen(true) },
-      { id: "intro", label: "重播开场引导", keywords: "intro replay portal 开场 片头", run: () => openIntro() },
       { id: "dxf", label: "导出 CAD 图纸 (DXF)", keywords: "autocad cad 工程 13", run: () => navigateToStage("13") },
       { id: "lock", label: "锁定目标地块", run: () => {
         if (selectedPlotId) void lockTargetPlot(selectedPlotId);
@@ -68,7 +67,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
         navigateToStudio("diagnosis", "targeting");
       } }));
     return [...studios, ...actions, ...stages, ...plots];
-  }, [activeProjectId, fusedPlots, selectedPlotId, navigateToStage, navigateToStudio, setSelectedPlotId, lockTargetPlot, startTour, setGuideOpen, openIntro, requestOpenHarness]);
+  }, [activeProjectId, fusedPlots, selectedPlotId, navigateToStage, navigateToStudio, setSelectedPlotId, lockTargetPlot, startTour, setGuideOpen, requestOpenHarness]);
   const results = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return commands.slice(0, 10);

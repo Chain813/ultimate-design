@@ -118,8 +118,6 @@ test("F1 and tutorial queue navigation; Continue stays, discard navigates once",
   const h=await mount(t);await h.dirty();
   await act(()=>h.state().setGuideOpen(true));assert.ok(h.confirm());assert.equal(h.state().guideOpen,false);
   await h.click("settings-continue");assert.equal(h.state().guideOpen,false);
-  await act(()=>h.state().openIntro());assert.ok(h.confirm());await h.click("settings-continue");
-  assert.equal(h.state().introVisible,false);
   await act(()=>h.state().startTour(2));await h.click("settings-continue");assert.equal(h.state().tourActive,false);
   await act(()=>h.state().startTour(2));await h.click("settings-discard");
   assert.equal(h.state().tourActive,true);assert.equal(h.state().tourStepIndex,2);assert.equal(h.tree,null);

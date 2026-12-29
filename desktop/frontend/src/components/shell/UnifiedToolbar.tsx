@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type RefObject } from "react";
-import { AudioLines, Bot, CircleHelp, CircleUserRound, Info, MonitorUp, PanelRightClose, PanelRightOpen } from "lucide-react";
+import { Bot, CircleHelp, CircleUserRound, Info, MonitorUp, PanelRightClose, PanelRightOpen } from "lucide-react";
 import { openDatavPopout } from "../../services/apiClient";
 import { shellStudio } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
@@ -12,7 +12,7 @@ type Popover = "help" | "version";
 type Target = "ud-account-section" | "ud-version-section";
 
 export function UnifiedToolbar() {
-  const { activeProjectId, activeStudio, activeInspectorTab, settingsOpen, setSettingsOpen, introVisible, openIntro,
+  const { activeProjectId, activeStudio, activeInspectorTab, settingsOpen, setSettingsOpen,
     setGuideOpen, guideOpen, enginesHud, refreshUrbanDrawState } = useStudioStore();
   const update = useUpdateState();
   const notice = update.notice;
@@ -26,7 +26,7 @@ export function UnifiedToolbar() {
     void refreshUrbanDrawState();
   }, [refreshUrbanDrawState, enginesHud?.image?.gemini_base_url, enginesHud?.image?.urban_draw_connected]);
 
-  useEffect(() => { setPopover(null); }, [activeProjectId, activeStudio, activeInspectorTab, settingsOpen, guideOpen, introVisible]);
+  useEffect(() => { setPopover(null); }, [activeProjectId, activeStudio, activeInspectorTab, settingsOpen, guideOpen]);
 
   useEffect(() => {
     if (!popover) return;
@@ -119,8 +119,6 @@ export function UnifiedToolbar() {
             onClick={() => run(() => setGuideOpen(true))}><CircleHelp size={15} />使用说明与快捷键<kbd className="ml-auto">F1</kbd></button>
           <button type="button" aria-label="演示大屏" className={row} onClick={() => run(() => void openDatavPopout(activeProjectId))}>
             <MonitorUp size={15} />演示大屏<kbd className="ml-auto">Ctrl+Shift+D</kbd></button>
-          <button type="button" data-testid="replay-intro-btn" className={row} disabled={introVisible}
-            onClick={() => run(openIntro)}><AudioLines size={15} />重播开场引导</button>
         </> : <>
           <div className="space-y-1 px-2 py-1.5 leading-relaxed">
             <strong>当前运行 {update.running ? version : "未知"} · {update.title}</strong>

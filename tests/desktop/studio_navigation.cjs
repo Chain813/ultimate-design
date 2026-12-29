@@ -61,7 +61,7 @@ test("all existing tabs, stage destinations and legacy hashes retain their meani
 
 test("real App keydown keeps Ctrl+0–7, Ctrl+O and hashchange destinations", () => {
   const effects = [], listeners = {}, visits = [];
-  const state = { activeStudio:"overview", introVisible:true, navigateToStudio:(...args) => visits.push(args) };
+  const state = { activeStudio:"overview", navigateToStudio:(...args) => visits.push(args) };
   state.copilotOpen = false;
   state.inspectorOpen = false;
   state.setCopilotOpen = value => {state.copilotOpen=value;};
@@ -74,14 +74,13 @@ test("real App keydown keeps Ctrl+0–7, Ctrl+O and hashchange destinations", ()
   const app = load("App.tsx", {
     react:{ ...dep("react"), useCallback:f=>f, useEffect:f=>effects.push(f), useRef:value=>({current:value}),
       useState:value=>[typeof value === "function" ? value() : value, () => {}] },
-    "./components/intro/DesertRingIntro":{}, "./components/shell/AutoUpdateBanner":{},
+    "./components/shell/AutoUpdateBanner":{},
     "./components/shell/WorkbenchShell":{}, "./services/apiClient":{},
     "./store/updateState":{updateMonitor:{confirmBoot() {}}},
     "./store/studioRegistry":registry, "./store/useStudioStore":{useStudioStore},
   }, win);
   app.App();
   const cleanups = effects.map((f) => f());
-  state.introVisible = false;
   shortcutOrder.forEach((id, i) => {
     let handled = false;
     listeners.keydown({ctrlKey:true, key:String(i), preventDefault:() => {handled = true;}});

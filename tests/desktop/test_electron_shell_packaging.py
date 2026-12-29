@@ -32,12 +32,22 @@ def _asar_index(path, filenames):
 
 def test_shell_module_closure_requires_close_guard(tmp_path: Path):
     asar = tmp_path / "app.asar"
-    modules = {"main.cjs", "preload.cjs", "hotUpdater.cjs", "urbanDrawAuth.cjs", "runtimeManager.cjs"}
+    modules = {
+        "main.cjs",
+        "preload.cjs",
+        "hotUpdater.cjs",
+        "casUpdater.cjs",
+        "urbanDrawAuth.cjs",
+        "runtimeManager.cjs",
+    }
     _asar_index(asar, modules)
     with pytest.raises(RuntimeError, match="closeGuard"):
         verify_packaged_electron_shell(asar, ELECTRON_DIR)
     _asar_index(asar, (modules - {"runtimeManager.cjs"}) | {"closeGuard.cjs"})
     with pytest.raises(RuntimeError, match="runtimeManager"):
+        verify_packaged_electron_shell(asar, ELECTRON_DIR)
+    _asar_index(asar, (modules - {"casUpdater.cjs"}) | {"closeGuard.cjs"})
+    with pytest.raises(RuntimeError, match="casUpdater"):
         verify_packaged_electron_shell(asar, ELECTRON_DIR)
     _asar_index(asar, modules | {"closeGuard.cjs"})
     verify_packaged_electron_shell(asar, ELECTRON_DIR)
@@ -274,6 +284,7 @@ def test_nsis_packaging_direct_extract_and_upgrade_in_place_config():
     assert "APP_INSTALLER_STORE_FILE" in nsh
     assert ".ud-runtime-preserve" in nsh
     assert "runtimeManager.cjs" in pkg["build"]["files"]
+    assert "casUpdater.cjs" in pkg["build"]["files"]
 
 
 def test_runtime_pack_id_determinism_and_manifest_generation(tmp_path: Path):
@@ -282,7 +293,7 @@ def test_runtime_pack_id_determinism_and_manifest_generation(tmp_path: Path):
     rid1 = compute_runtime_id(REPO_ROOT)
     rid2 = compute_runtime_id(REPO_ROOT)
     assert rid1 == rid2
-    assert rid1.startswith("py313-win64-")
+    assert rid1.startswith("py313-desktop-win64-")
     assert len(rid1.split("-")[-1]) == 12
 
     fake_rt = tmp_path / "rt"

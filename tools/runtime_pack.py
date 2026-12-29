@@ -2,12 +2,10 @@
 # -*- coding: utf-8 -*-
 """Build, inspect, fetch, and sync versioned UltimateDESIGN Python + DuckDB runtime packs.
 
-Decouples the ~1.1 GB / 18,450-file portable Python + DuckDB Spatial runtime from the
-desktop Electron shell installer so:
-  - Daily/shell releases only compile & ship ~690 files (~160 MB, ~60-90s end-to-end).
-  - The runtime pack is rebuilt ONLY when `requirements.lock.txt` changes.
-  - Users download the runtime pack once from Aliyun Beijing OSS (with GitHub fallback)
-    directly onto their chosen installation drive (D:/E:), then run 100% offline.
+Decouples the portable Python 3.13 + DuckDB Spatial runtime from the desktop Electron shell,
+slimming out verified zero-backend-import legacy Streamlit/dev packages (~125 MB saved)
+and compressing at Zstandard level 19 (`.tar.zst`, ~240-260 MB) for fast China OSS delivery
+and 3-5x faster streaming extraction via `ud-launcher.exe --extract-tar-zst`.
 """
 
 from __future__ import annotations
@@ -22,7 +20,6 @@ import shutil
 import subprocess
 import sys
 import tarfile
-import tempfile
 from typing import Any
 
 import requests
@@ -46,7 +43,59 @@ from tools.sync_release_to_oss import (  # noqa: E402
 
 DEFAULT_REPO_SLUG = "Chain813/ultimate-design"
 DEFAULT_CN_RUNTIME_BASE_URL = "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/runtime"
-RUNTIME_SCHEMA_VERSION = 1
+RUNTIME_SCHEMA_VERSION = 2
+
+# Verified legacy Streamlit web-shell & dev/test packages never imported by `desktop/backend`.
+# Explicitly RETAINED: markitdown (+ magika/onnxruntime), pymupdf (fitz), jieba, sklearn, momepy,
+# geopandas, duckdb, ezdxf, trimesh, ladybug, pyswmm, python-docx, python-pptx, fastapi, uvicorn.
+DESKTOP_RUNTIME_EXCLUDE_DIRS: tuple[str, ...] = (
+    "__pycache__",
+    "tests",
+    "test",
+    "selenium",
+    "webdriver_manager",
+    "speech_recognition",
+    "pydub",
+    "youtube_transcript_api",
+    "pytest",
+    "_pytest",
+    "xdist",
+    "execnet",
+    "iniconfig",
+    "pluggy",
+    "ruff",
+    "mypy",
+    "pre_commit",
+    "virtualenv",
+    "distlib",
+    "nodeenv",
+    "identify",
+    "cfgv",
+    "pip",
+    "wheel",
+    "setuptools",
+    "pkg_resources",
+    "streamlit",
+    "streamlit_folium",
+    "folium",
+    "branca",
+    "plotly",
+    "pydeck",
+    "altair",
+    "narwhals",
+    "webview",
+    "pywebview",
+    "pythonnet",
+    "clr_loader",
+    "proxy_tools",
+    "bottle",
+    "tornado",
+    "watchdog",
+    "git",
+    "gitdb",
+    "smmap",
+)
+
 REQUIRED_RUNTIME_MODULES = (
     "duckdb",
     "fastapi",
@@ -68,6 +117,10 @@ REQUIRED_RUNTIME_MODULES = (
     "trimesh",
     "orjson",
     "httpx",
+    "fitz",
+    "jieba",
+    "markitdown",
+    "sklearn",
 )
 
 
@@ -76,8 +129,9 @@ def compute_runtime_id(
     *,
     python_minor: str = "3.13",
     platform_tag: str = "win64",
+    archive_format: str = "tar.zst",
 ) -> str:
-    """Deterministic 12-hex runtime identifier derived from normalized requirements.lock.txt."""
+    """Deterministic 12-hex runtime identifier derived from requirements.lock.txt + desktop profile."""
     lock_file = repo_root / "requirements.lock.txt"
     if not lock_file.is_file():
         raise FileNotFoundError(f"Missing requirements.lock.txt at {lock_file}")
@@ -88,14 +142,25 @@ def compute_runtime_id(
             continue
         lines.append(stripped)
     lines.sort()
-    fingerprint = f"schema={RUNTIME_SCHEMA_VERSION}\npython={python_minor}\nplatform={platform_tag}\n" + "\n".join(lines) + "\n"
+    excludes = ",".join(sorted(DESKTOP_RUNTIME_EXCLUDE_DIRS))
+    fingerprint = (
+        f"schema={RUNTIME_SCHEMA_VERSION}\n"
+        f"flavor=desktop\n"
+        f"format={archive_format}\n"
+        f"python={python_minor}\n"
+        f"platform={platform_tag}\n"
+        f"excludes={excludes}\n"
+        + "\n".join(lines)
+        + "\n"
+    )
     digest = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:12]
     py_tag = "py" + python_minor.replace(".", "")
-    return f"{py_tag}-{platform_tag}-{digest}"
+    return f"{py_tag}-desktop-{platform_tag}-{digest}"
 
 
-def runtime_archive_name(runtime_id: str) -> str:
-    return f"UltimateDESIGN-Runtime-{runtime_id}.tar.gz"
+def runtime_archive_name(runtime_id: str, archive_format: str = "tar.zst") -> str:
+    ext = "tar.zst" if archive_format == "tar.zst" else "tar.gz"
+    return f"UltimateDESIGN-Runtime-{runtime_id}.{ext}"
 
 
 def runtime_manifest_name(runtime_id: str) -> str:
@@ -113,8 +178,90 @@ def _windows_bsdtar_path() -> Path | None:
     return cand if cand.is_file() else None
 
 
-def pack_runtime_archive(runtime_dir: Path, out_archive: Path) -> None:
-    """Compress `runtime_dir` (containing `python/` and optionally `duckdb_extensions/`) into `.tar.gz`."""
+def _bsdtar_supports_zstd(tar_exe: Path) -> bool:
+    try:
+        out = subprocess.check_output([str(tar_exe), "--version"], text=True, stderr=subprocess.STDOUT)
+        return "libzstd" in out.lower()
+    except Exception:
+        return False
+
+
+def create_tar_zst_archive(
+    root_dir: Path,
+    members: list[str],
+    out_archive: Path,
+    *,
+    zstd_level: int = 19,
+) -> None:
+    """Create a deterministic Zstandard-compressed `.tar.zst` archive from `members` inside `root_dir`.
+
+    Prefers native Windows `bsdtar --zstd --options zstd:compression-level=19` (multi-100 MB/s C),
+    falling back to `zstd` CLI or Python `zstandard` + `tarfile` on systems without libzstd bsdtar.
+    """
+    out_archive.parent.mkdir(parents=True, exist_ok=True)
+    tmp_archive = out_archive.with_name(out_archive.name + ".tmp")
+    if tmp_archive.exists():
+        tmp_archive.unlink()
+
+    try:
+        bsdtar = _windows_bsdtar_path()
+        if bsdtar is not None and _bsdtar_supports_zstd(bsdtar):
+            cmd = [
+                str(bsdtar),
+                "--zstd",
+                "--options",
+                f"zstd:compression-level={zstd_level}",
+                "-cf",
+                "-",
+                *members,
+            ]
+            with tmp_archive.open("wb") as out_fh:
+                subprocess.run(cmd, cwd=str(root_dir), stdout=out_fh, check=True)
+        elif shutil.which("zstd"):
+            zstd_bin = shutil.which("zstd")
+            assert zstd_bin is not None
+            with tmp_archive.open("wb") as out_fh:
+                proc = subprocess.Popen(
+                    [zstd_bin, f"-{zstd_level}", "-T0", "-q", "-c"],
+                    stdin=subprocess.PIPE,
+                    stdout=out_fh,
+                )
+                assert proc.stdin is not None
+                with tarfile.open(fileobj=proc.stdin, mode="w|", format=tarfile.PAX_FORMAT) as tf:
+                    for rel in members:
+                        tf.add(root_dir / rel, arcname=rel)
+                proc.stdin.close()
+                rc = proc.wait()
+                if rc != 0:
+                    raise RuntimeError(f"zstd exited with status {rc}")
+        else:
+            import zstandard as zstd  # type: ignore[import-not-found]
+
+            cctx = zstd.ZstdCompressor(level=zstd_level, threads=-1)
+            with tmp_archive.open("wb") as raw_fh, cctx.stream_writer(raw_fh) as zfh:
+                with tarfile.open(fileobj=zfh, mode="w|", format=tarfile.PAX_FORMAT) as tf:
+                    for rel in members:
+                        tf.add(root_dir / rel, arcname=rel)
+    except Exception:
+        if tmp_archive.exists():
+            tmp_archive.unlink(missing_ok=True)
+        raise
+
+    if out_archive.exists():
+        out_archive.unlink()
+    tmp_archive.rename(out_archive)
+
+
+def pack_runtime_archive(
+    runtime_dir: Path,
+    out_archive: Path,
+    *,
+    archive_format: str = "tar.zst",
+    zstd_level: int = 19,
+) -> int:
+    """Compress `runtime_dir` (containing `python/` and optionally `duckdb_extensions/`).
+    Returns total unpacked byte size.
+    """
     py_dir = runtime_dir / "python"
     if not (py_dir / "python.exe").is_file():
         raise RuntimeError(f"Runtime directory missing python/python.exe: {runtime_dir}")
@@ -123,26 +270,39 @@ def pack_runtime_archive(runtime_dir: Path, out_archive: Path) -> None:
     if (runtime_dir / "duckdb_extensions").is_dir():
         members.append("duckdb_extensions")
 
+    unpacked_bytes = sum(
+        f.stat().st_size
+        for m in members
+        for f in (runtime_dir / m).rglob("*")
+        if f.is_file()
+    )
+
+    if archive_format == "tar.zst":
+        print(
+            f"[RUNTIME] Packing zstd-{zstd_level} archive {out_archive.name} "
+            f"(unpacked {unpacked_bytes / 1024 / 1024:.1f} MB)...",
+            flush=True,
+        )
+        create_tar_zst_archive(runtime_dir, members, out_archive, zstd_level=zstd_level)
+        return unpacked_bytes
+
     out_archive.parent.mkdir(parents=True, exist_ok=True)
-    tmp_archive = out_archive.with_suffix(".gz.tmp")
+    tmp_archive = out_archive.with_name(out_archive.name + ".tmp")
     if tmp_archive.exists():
         tmp_archive.unlink()
-
     bsdtar = _windows_bsdtar_path()
     if bsdtar is not None:
         cmd = [str(bsdtar), "-czf", "-", *members]
-        print(f"[RUNTIME] Packing via native bsdtar (cwd={runtime_dir}): {' '.join(cmd)}", flush=True)
         with tmp_archive.open("wb") as out_fh:
             subprocess.run(cmd, cwd=str(runtime_dir), stdout=out_fh, check=True)
     else:
-        print(f"[RUNTIME] Packing via Python tarfile: {tmp_archive}", flush=True)
         with tarfile.open(tmp_archive, "w:gz", compresslevel=6) as tf:
             for member in members:
                 tf.add(runtime_dir / member, arcname=member)
-
     if out_archive.exists():
         out_archive.unlink()
     tmp_archive.rename(out_archive)
+    return unpacked_bytes
 
 
 def build_runtime_pack(
@@ -153,12 +313,19 @@ def build_runtime_pack(
     repo_slug: str = DEFAULT_REPO_SLUG,
     download_base_url: str = DEFAULT_CN_RUNTIME_BASE_URL,
     python_version: str = "3.13",
+    archive_format: str = "tar.zst",
+    zstd_level: int = 19,
 ) -> tuple[Path, Path, dict[str, Any]]:
-    """Build versioned `.tar.gz` runtime archive and `runtime-manifest.json`."""
+    """Build versioned `.tar.zst` (or `.tar.gz`) runtime archive and `runtime-manifest.json`."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    archive_name = runtime_archive_name(runtime_id)
+    archive_name = runtime_archive_name(runtime_id, archive_format=archive_format)
     archive_path = out_dir / archive_name
-    pack_runtime_archive(runtime_dir, archive_path)
+    unpacked_bytes = pack_runtime_archive(
+        runtime_dir,
+        archive_path,
+        archive_format=archive_format,
+        zstd_level=zstd_level,
+    )
 
     digest = sha256_file(archive_path)
     byte_size = archive_path.stat().st_size
@@ -175,12 +342,15 @@ def build_runtime_pack(
         "pythonVersion": python_version,
         "platform": "win32",
         "arch": "x64",
+        "archiveFormat": archive_format,
         "archiveName": archive_name,
         "releaseTag": rel_tag,
         "downloadUrl": primary_url,
+        "url": primary_url,
         "mirrors": mirrors,
         "sha256": digest,
         "bytes": byte_size,
+        "unpackedBytes": unpacked_bytes,
         "builtAt": built_at,
         "requiredModules": list(REQUIRED_RUNTIME_MODULES),
     }
@@ -192,7 +362,8 @@ def build_runtime_pack(
     manifest_versioned.write_text(payload, encoding="utf-8")
 
     print(
-        f"[RUNTIME] Built {archive_path} ({byte_size / 1024 / 1024:.2f} MB, sha256={digest[:12]}...)",
+        f"[RUNTIME] Built {archive_path} ({byte_size / 1024 / 1024:.2f} MB compressed / "
+        f"{unpacked_bytes / 1024 / 1024:.1f} MB unpacked, sha256={digest[:12]}...)",
         flush=True,
     )
     return archive_path, manifest_versioned, manifest
@@ -227,7 +398,7 @@ def check_runtime_live(
                 continue
             sha = str(manifest.get("sha256") or "").strip().lower()
             exp_bytes = int(manifest.get("bytes") or 0)
-            dl_url = str(manifest.get("downloadUrl") or "").strip()
+            dl_url = str(manifest.get("downloadUrl") or manifest.get("url") or "").strip()
             if len(sha) != 64 or exp_bytes <= 0 or not dl_url:
                 continue
             hr = sess.head(dl_url, timeout=(8, 15), allow_redirects=True)
@@ -255,7 +426,7 @@ def sync_runtime_pack_to_oss(
     keep_runtimes: int = 1,
     use_env_proxy: bool = False,
 ) -> dict[str, Any]:
-    """Upload runtime `.tar.gz` first, HEAD-verify, then upload manifest, then optionally prune old runtimes."""
+    """Upload runtime archive first, HEAD-verify, then upload manifest, then optionally prune old runtimes."""
     if not ak_id or not ak_secret:
         raise RuntimeError("Missing OSS_ACCESS_KEY_ID / OSS_ACCESS_KEY_SECRET for runtime sync")
     clean_prefix = prefix.strip().strip("/")
@@ -322,7 +493,6 @@ def sync_runtime_pack_to_oss(
             endpoint=endpoint,
             use_env_proxy=use_env_proxy,
         )
-        # Keep only the current runtime pack when keep_runtimes == 1
         if max(1, int(keep_runtimes)) == 1:
             for obj in objs:
                 k = str(obj.get("key") or "").lstrip("/")
@@ -356,22 +526,24 @@ def main() -> int:
             except Exception:
                 pass
 
-    parser = argparse.ArgumentParser(description="UltimateDESIGN decoupled Python + DuckDB runtime pack tool")
+    parser = argparse.ArgumentParser(description="UltimateDESIGN decoupled desktop Python + DuckDB runtime pack tool")
     parser.add_argument("--print-id", action="store_true", help="Print deterministic runtimeId for current requirements.lock.txt")
-    parser.add_argument("--check-live", action="store_true", help="Exit 0 if current runtimeId is live on OSS/GitHub (prints manifest JSON), else exit 1")
+    parser.add_argument("--check-live", action="store_true", help="Exit 0 if current runtimeId is live on OSS/GitHub")
     parser.add_argument("--fetch-manifest", default="", help="Download live runtime-manifest.json for current runtimeId to this path")
     parser.add_argument("--build-from-dir", default="", help="Pack an already-staged runtime directory (containing python/ + duckdb_extensions/)")
-    parser.add_argument("--out-dir", default=str(REPO_ROOT / "release" / "runtime-pack"), help="Output directory for built runtime archive & manifest")
+    parser.add_argument("--out-dir", default=str(REPO_ROOT / "release" / "runtime-pack"), help="Output directory")
+    parser.add_argument("--format", choices=["tar.zst", "tar.gz"], default="tar.zst", help="Archive compression format (default: tar.zst)")
+    parser.add_argument("--zstd-level", type=int, default=19, help="Zstandard compression level (default: 19)")
     parser.add_argument("--upload-oss", action="store_true", help="Upload built runtime archive & manifest to Aliyun Beijing OSS")
     parser.add_argument("--prune-old-runtimes", action="store_true", help="Delete superseded runtime packs under releases/runtime/ after upload")
-    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--workers", type=int, default=12)
     parser.add_argument("--repo", default=DEFAULT_REPO_SLUG)
     parser.add_argument("--bucket", default=os.environ.get("OSS_BUCKET", DEFAULT_OSS_BUCKET))
     parser.add_argument("--endpoint", default=os.environ.get("OSS_ENDPOINT", DEFAULT_OSS_ENDPOINT))
     parser.add_argument("--prefix", default=os.environ.get("OSS_RELEASE_PREFIX", DEFAULT_OSS_PREFIX))
     args = parser.parse_args()
 
-    runtime_id = compute_runtime_id(REPO_ROOT)
+    runtime_id = compute_runtime_id(REPO_ROOT, archive_format=args.format)
     if args.print_id:
         print(runtime_id)
         return 0
@@ -404,6 +576,8 @@ def main() -> int:
             runtime_id=runtime_id,
             repo_slug=args.repo,
             download_base_url=f"https://{args.bucket}.{args.endpoint}/{args.prefix.strip('/')}/runtime",
+            archive_format=args.format,
+            zstd_level=args.zstd_level,
         )
         if args.upload_oss:
             summary = sync_runtime_pack_to_oss(

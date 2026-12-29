@@ -17,7 +17,6 @@
     "copyright": "Copyright © 2026 UltimateDESIGN Urban Renewal Studio",
     "asar": true,
     "asarUnpack": [
-      "frontend-dist/intro/**",
       "frontend-dist/assets/*.mp4",
       "frontend-dist/assets/*.webm"
     ],
@@ -29,6 +28,7 @@
     "files": [
       "main.cjs",
       "hotUpdater.cjs",
+      "casUpdater.cjs",
       "runtimeManager.cjs",
       "urbanDrawAuth.cjs",
       "closeGuard.cjs",
@@ -49,6 +49,13 @@
       {
         "from": "bundled/runtime",
         "to": "runtime",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "bundled/launcher",
+        "to": "launcher",
         "filter": [
           "**/*"
         ]

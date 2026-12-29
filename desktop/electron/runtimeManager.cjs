@@ -84,6 +84,13 @@ function isDirectoryWritable(dirPath) {
  * only when the install directory is read-only (e.g. Program Files).
  */
 function resolveRuntimeStorageRoot(resourcesPath, userDataDir) {
+  const installRoot = String(process.env.UD_INSTALL_ROOT || "").trim();
+  if (installRoot) {
+    const shared = path.join(installRoot, "runtime-packs");
+    if (isDirectoryWritable(shared)) {
+      return shared;
+    }
+  }
   if (resourcesPath) {
     const preferred = path.join(resourcesPath, "runtime-packs");
     if (isDirectoryWritable(preferred)) {
@@ -142,8 +149,10 @@ function findReadyRuntime(resourcesPath, userDataDir, manifest = null) {
     return null;
   }
 
-  // 2. Installed runtime pack on user's chosen drive first, then userData fallback
+  // 2. Installed runtime pack: shared A/B installRoot first, then resourcesPath, then userData fallback
   const roots = [];
+  const installRoot = String(process.env.UD_INSTALL_ROOT || "").trim();
+  if (installRoot) roots.push(path.join(installRoot, "runtime-packs"));
   if (resourcesPath) roots.push(path.join(resourcesPath, "runtime-packs"));
   if (userDataDir) roots.push(path.join(userDataDir, "runtime-packs"));
   for (const root of roots) {
@@ -221,6 +230,32 @@ function runTarWithStdinFile(cmd, args, archivePath, options = {}) {
 }
 
 async function verifyAndExtractTarGz(archivePath, targetDir) {
+  // Support Zstandard-compressed `.tar.zst` archives via bundled pure-Rust `ud-launcher.exe`
+  if (String(archivePath || "").toLowerCase().endsWith(".tar.zst")) {
+    const launcherCand = [
+      String(process.env.UD_LAUNCHER_EXE || "").trim(),
+      path.join(process.resourcesPath || "", "launcher", "UltimateDESIGN.exe"),
+    ].find((p) => p && fs.existsSync(p));
+    if (launcherCand) {
+      fs.mkdirSync(targetDir, { recursive: true });
+      await new Promise((resolve, reject) => {
+        const child = spawn(launcherCand, ["--extract-tar-zst", archivePath, targetDir], {
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stderr = "";
+        child.stderr.on("data", (d) => {
+          stderr += d.toString("utf-8");
+        });
+        child.on("error", reject);
+        child.on("close", (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(`zstd 运行时解压失败 (exit ${code}): ${stderr.trim().slice(0, 300)}`));
+        });
+      });
+      return;
+    }
+  }
   const tarExe = getSystemTarExecutable();
   // Stream via stdin + Win32 UTF-16 cwd so Unicode/Chinese install paths never break Windows bsdtar argv encoding.
   const listRes = await runTarWithStdinFile(tarExe, ["-tzf", "-"], archivePath);

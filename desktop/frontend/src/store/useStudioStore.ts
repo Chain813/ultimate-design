@@ -296,7 +296,6 @@ function writeHarnessDrawerWidth(width: HarnessDrawerWidth): void {
   }
 }
 
-const INTRO_SKIP_STORAGE_KEY = "ud_intro_skip_v1";
 const TOUR_DONE_STORAGE_KEY = "ud_onboarding_tour_done_v1";
 
 function readTourCompleted(): boolean {
@@ -315,35 +314,6 @@ function writeTourCompleted(done: boolean): void {
   } catch {
     // Ignore storage restriction
   }
-}
-
-function readIntroSkipPreference(): boolean {
-  if (typeof window === "undefined") return false;
-  try {
-    return window.localStorage.getItem(INTRO_SKIP_STORAGE_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function writeIntroSkipPreference(skip: boolean): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(INTRO_SKIP_STORAGE_KEY, skip ? "1" : "0");
-  } catch {
-    // Ignore storage restriction in private/locked contexts
-  }
-}
-
-function shouldShowIntroOnBoot(): boolean {
-  if (typeof window !== "undefined") {
-    const hash = window.location.hash || "";
-    const destination = resolveStudioHash(hash);
-    if (destination && destination.studio !== "overview") {
-      return false;
-    }
-  }
-  return !readIntroSkipPreference();
 }
 
 export interface StudioStoreState {
@@ -380,8 +350,6 @@ export interface StudioStoreState {
   tourActive: boolean;
   tourStepIndex: number;
   tourCompleted: boolean;
-  introVisible: boolean;
-  introSkipPreference: boolean;
   loading: boolean;
   mvtRevision: number;
   showOsmContext: boolean;
@@ -440,9 +408,6 @@ export interface StudioStoreState {
   startTour: (stepIndex?: number) => void;
   setTourStepIndex: (index: number) => void;
   finishTour: (markDone?: boolean) => void;
-  openIntro: () => void;
-  dismissIntro: (targetRoute?: StudioRoute) => void;
-  setIntroSkipPreference: (skip: boolean) => void;
   refreshSystemHud: () => Promise<void>;
   refreshFusedPlots: (fresh?: boolean) => Promise<void>;
   switchProject: (projectId: string) => Promise<void>;
@@ -505,8 +470,6 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   tourActive: false,
   tourStepIndex: 0,
   tourCompleted: readTourCompleted(),
-  introVisible: shouldShowIntroOnBoot(),
-  introSkipPreference: readIntroSkipPreference(),
   loading: false,
   mvtRevision: 1,
   showOsmContext: true,
@@ -859,7 +822,6 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
 
   startTour: (stepIndex = 0) => onSettingsExit(get().settingsOpen, () => {
     set({
-      introVisible: false,
       guideOpen: false,
       settingsOpen: false,
       sidebarCollapsed: false,
@@ -884,22 +846,6 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
       tourStepIndex: 0,
       ...(markDone ? { tourCompleted: true } : {}),
     });
-  },
-
-  openIntro: () => onSettingsExit(get().settingsOpen, () => {
-    set({ introVisible: true, guideOpen: false, tourActive: false, settingsOpen: false });
-  }),
-
-  dismissIntro: (targetRoute) => {
-    if (targetRoute) {
-      get().setActiveRoute(targetRoute);
-    }
-    set({ introVisible: false });
-  },
-
-  setIntroSkipPreference: (skip) => {
-    writeIntroSkipPreference(skip);
-    set({ introSkipPreference: skip });
   },
 
   refreshSystemHud: async () => {

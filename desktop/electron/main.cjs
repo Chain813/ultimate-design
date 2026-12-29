@@ -21,6 +21,7 @@ const crypto = require("crypto");
 const { pathToFileURL } = require("url");
 const { spawn, execSync } = require("child_process");
 const hotUpdater = require("./hotUpdater.cjs");
+const casUpdater = require("./casUpdater.cjs");
 const runtimeManager = require("./runtimeManager.cjs");
 const urbanDrawAuth = require("./urbanDrawAuth.cjs");
 const { createWindowCloseGuard } = require("./closeGuard.cjs");
@@ -1143,6 +1144,39 @@ async function runBackgroundAutoUpdate(force = false) {
       ? (...args) => electronNet.fetch(...args)
       : globalThis.fetch;
 
+  const slotCtx = casUpdater.getSlotContext();
+  if (slotCtx.managed) {
+    autoUpdatePromise = casUpdater
+      .checkAndPrestageSlotUpdate({
+        installRoot: slotCtx.installRoot,
+        launcherExe: slotCtx.launcherExe,
+        currentSlotDir: slotCtx.currentSlotDir,
+        runningVersion: slotCtx.runningVersion || app.getVersion(),
+        fetchImpl: fetcher,
+        onStateChange: (next) => {
+          setAutoUpdateState(next);
+          if (next.phase === "installer-downloading" && mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send("ud:hot-update-progress", {
+              receivedBytes: Number(next.receivedBytes || 0),
+              totalBytes: Number(next.totalBytes || 0),
+              percent: Number(next.percent || 0),
+            });
+          }
+        },
+      })
+      .then(async (finalState) => {
+        if (finalState.phase === "installer-ready") {
+          await session.defaultSession.clearCache().catch(() => {});
+        }
+        return finalState;
+      })
+      .catch(() => autoUpdateState)
+      .finally(() => {
+        autoUpdatePromise = null;
+      });
+    return autoUpdatePromise;
+  }
+
   autoUpdatePromise = hotUpdater
     .autoCheckAndDownloadHotUpdate({
       feedUrl: desktopPrefs.hotUpdateFeedUrl || hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL,
@@ -1174,12 +1208,26 @@ async function runBackgroundAutoUpdate(force = false) {
 }
 
 function getHotUpdateStatusWithAuto() {
-  const shellVersion = app.getVersion();
-  return hotUpdater.getHotUpdateStatusSnapshot(
+  const slotCtx = casUpdater.getSlotContext();
+  const shellVersion = (slotCtx.managed && slotCtx.runningVersion) || app.getVersion();
+  const snapshot = hotUpdater.getHotUpdateStatusSnapshot(
     app.getPath("userData"),
     shellVersion,
     desktopPrefs.hotUpdateFeedUrl
   );
+  if (slotCtx.managed) {
+    const stagedSlot = casUpdater.readStagedSlotRecord(slotCtx.installRoot);
+    if (stagedSlot) {
+      snapshot.stagedInstaller = {
+        version: stagedSlot.version,
+        sha256: stagedSlot.sha256,
+        bytes: stagedSlot.bytes,
+        notes: stagedSlot.notes,
+        stagedAt: stagedSlot.stagedAt,
+      };
+    }
+  }
+  return snapshot;
 }
 
 function registerIpcHandlers() {
@@ -1512,11 +1560,49 @@ function registerIpcHandlers() {
 
   ipcMain.handle("ud:applyStagedInstallerAndRestart", async () => {
     if (process.platform !== "win32") {
-      return { ok: false, error: "仅 Windows 桌面端支持安装器原地静默更新" };
+      return { ok: false, error: "仅 Windows 桌面端支持原地静默更新" };
     }
     if (installerApplyInFlight) {
-      return { ok: false, error: "正在启动安装更新程序，请稍候" };
+      return { ok: false, error: "正在切换新版本，请稍候" };
     }
+
+    // Fast path: A/B dual-slot 1-2 second atomic switch via permanent Rust launcher
+    const slotCtx = casUpdater.getSlotContext();
+    if (slotCtx.managed) {
+      let switched;
+      try {
+        switched = casUpdater.preparePendingSlotSwitch(slotCtx.installRoot, slotCtx.launcherExe);
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+      installerApplyInFlight = true;
+      try {
+        windowCloseGuard.allowImmediateExit();
+        isQuitting = true;
+        urbanDrawAuthManager.cleanup();
+        stopSidecar();
+        const child = spawn(
+          switched.launcherExe,
+          ["--apply-slot-switch", "--wait-pid", String(process.pid)],
+          {
+            cwd: slotCtx.installRoot,
+            detached: true,
+            stdio: "ignore",
+            windowsHide: true,
+          }
+        );
+        child.unref();
+        setTimeout(() => {
+          app.exit(0);
+        }, 80);
+        return { ok: true, version: switched.version };
+      } catch (err) {
+        installerApplyInFlight = false;
+        isQuitting = false;
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
     let verified;
     try {
       verified = hotUpdater.verifyStagedInstallerBeforeLaunch(
@@ -1569,6 +1655,17 @@ function registerIpcHandlers() {
     const backendOk = await pythonSidecarHealth.catch(() => false);
     if (!backendOk || isQuitting) {
       return false;
+    }
+    const slotCtx = casUpdater.getSlotContext();
+    if (slotCtx.managed) {
+      casUpdater.confirmSlotBoot(slotCtx.installRoot);
+      setTimeout(() => {
+        try {
+          casUpdater.pruneObsoleteSlots(slotCtx.installRoot);
+        } catch (_err) {
+          // ignore
+        }
+      }, 10000).unref();
     }
     return hotUpdater.confirmHotBundleBoot(app.getPath("userData"));
   });
@@ -1773,6 +1870,23 @@ async function createMainWindow(hasCustomProtocol, needsRuntimeBootstrap = false
   });
 
   mainWindow.once("ready-to-show", () => {
+    if (process.platform === "win32" && typeof mainWindow?.setAppDetails === "function") {
+      const slotCtx = casUpdater.getSlotContext();
+      if (slotCtx.managed && slotCtx.launcherExe && fs.existsSync(slotCtx.launcherExe)) {
+        try {
+          const iconPath = path.join(slotCtx.installRoot, "icon.ico");
+          mainWindow.setAppDetails({
+            appId: "com.ultimatedesign.studio",
+            appIconPath: fs.existsSync(iconPath) ? iconPath : slotCtx.launcherExe,
+            appIconIndex: 0,
+            relaunchCommand: `"${slotCtx.launcherExe}"`,
+            relaunchDisplayName: "UltimateDESIGN",
+          });
+        } catch (_err) {
+          // ignore on unsupported Windows builds
+        }
+      }
+    }
     mainWindow?.show();
   });
   mainWindow.on("closed", () => {

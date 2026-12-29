@@ -30,7 +30,7 @@ export function WorkbenchShell({ commandOpen, onToggleCommand, onCloseCommand }:
   const inspector = useRef<HTMLElement>(null);
   const mapControls = useRef<HTMLDivElement>(null);
   const {
-    activeProjectId, activeStudio, activeInspectorTab, sidebarCollapsed, inspectorOpen, introVisible,
+    activeProjectId, activeStudio, activeInspectorTab, sidebarCollapsed, inspectorOpen,
     setInspectorOpen, setInspectorPaneMode, navigateToStudio, harnessLaunchRequest,
     regionHydrateJob, cancelRegionAutoHydrate, dismissRegionHydrateBanner,
   } = useStudioStore();
@@ -52,8 +52,8 @@ export function WorkbenchShell({ commandOpen, onToggleCommand, onCloseCommand }:
     "--inspector-width": "min(352px, max(280px, calc(34vw - 20px)))",
     "--inspector-space": inspectorOpen ? "calc(var(--inspector-width) + 20px)" : "64px",
   } as CSSProperties;
-  return <div data-studio={activeStudio} className="relative isolate h-full overflow-hidden bg-[var(--surface-canvas)]" style={style} inert={introVisible}>
-    <MapStageHost studio={activeStudio} paused={introVisible} eagerActivate={Boolean(harnessLaunchRequest)} sidebarRef={sidebar} inspectorRef={inspector} inspectorControlsRef={mapControls}
+  return <div data-studio={activeStudio} className="relative isolate h-full overflow-hidden bg-[var(--surface-canvas)]" style={style}>
+    <MapStageHost studio={activeStudio} paused={false} eagerActivate={Boolean(harnessLaunchRequest)} sidebarRef={sidebar} inspectorRef={inspector} inspectorControlsRef={mapControls}
       onOpenInspector={() => { setInspectorOpen(true); setInspectorPaneMode("inspector"); }} />
     <UnifiedToolbar />
     {regionHydrateJob && (
