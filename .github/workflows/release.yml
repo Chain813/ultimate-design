@@ -425,8 +425,9 @@ jobs:
             --tag "$tag" `
             --runtime-manifest release/runtime-manifest.json `
             --installer-exe native/ud_launcher/bin/ud-installer.exe `
-            --zstd-level 19
-          $lines = @(Get-Item release/cas/UltimateDESIGN-Installer.exe) + @(Get-ChildItem release/cas/layers/ud-layer-*.tar.zst) | ForEach-Object {
+            --zstd-level 19 `
+            --reuse-live-layers
+          $lines = @(Get-Item release/cas/UltimateDESIGN-Installer.exe) + @(Get-ChildItem release/cas/layers/ud-layer-*.tar.zst -ErrorAction SilentlyContinue) | ForEach-Object {
             $h = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLower()
             "$h  $($_.Name)"
           }

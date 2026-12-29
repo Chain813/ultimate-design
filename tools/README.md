@@ -40,9 +40,10 @@
 
 ## 构建与发布
 
-- [build_desktop_release.py](build_desktop_release.py) 负责 Windows 目录版与 NSIS 安装器打包（支持 `--runtime-mode slim` 轻量化模式与 `--runtime-mode bundled` 全离线合体模式）。
-- [runtime_pack.py](runtime_pack.py) 根据 `requirements.lock.txt` 生成确定性 `runtimeId`，负责独立 Python 3.13 + DuckDB 空间算力运行时包（`.tar.gz`）的打包、线上巡检（`--check-live`）与阿里云北京 OSS 上传/旧包清理。
-- [build_hot_bundle.py](build_hot_bundle.py) 负责轻量热更新 `UltimateDESIGN-HotUpdate-*.zip` 与版本清单。
+- [build_desktop_release.py](build_desktop_release.py) 负责 Windows 目录版与 NSIS 安装器打包（支持 `--runtime-mode cas` 极速目录构建、`slim` 轻量化 NSIS 与 `bundled` 全离线合体模式）。
+- [cas_pack.py](cas_pack.py) 将 `win-unpacked/` 切分为 4 个 Zstd-19 内容寻址分层（`electron`/`demo-data`/`native`/`app`），生成 `channel-stable.json` 与 `slot-manifest.json`，支持 `--reuse-live-layers` 零重压复用、增量同步北京 OSS、在线巡检（`--check-only`）及引用计数安全 GC。
+- [runtime_pack.py](runtime_pack.py) 根据 `requirements.lock.txt` 与桌面排除清单生成确定性 `runtimeId`，负责精简桌面 Python 3.13 + DuckDB 空间算力运行时包（Zstd-19 `.tar.zst`）的多线程打包、线上巡检与 OSS 同步。
+- [build_hot_bundle.py](build_hot_bundle.py) 负责兼容旧版外壳的轻量热更新 `UltimateDESIGN-HotUpdate-*.zip` 与版本清单。
 - [sync_release_to_oss.py](sync_release_to_oss.py) 负责将发布产物并发分片同步至阿里云北京 OSS、回填 `installerSha256`、线上 `HEAD` 巡检并自动清理旧版本安装包。
 
 外壳或运行时发版流程请查[发版手册](../docs/handover/MAINTAINER_HANDOVER.md)。

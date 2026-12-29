@@ -135,6 +135,7 @@ def build_cas_release(
     endpoint: str = DEFAULT_OSS_ENDPOINT,
     prefix: str = DEFAULT_OSS_PREFIX,
     zstd_level: int = 19,
+    reuse_live_layers: bool = False,
 ) -> tuple[Path, dict[str, Any], list[Path]]:
     """Pack `unpacked_dir` into 4 Zstd-19 content-addressed layers + `channel-stable.json`."""
     unpacked_dir = unpacked_dir.resolve()
@@ -190,24 +191,54 @@ def build_cas_release(
         lhash, _records, unpacked_bytes = layer_meta[lid]
         archive_name = f"ud-layer-{lid}-{lhash}.tar.zst"
         archive_path = layers_out / archive_name
+        oss_key = f"{clean_prefix}/cas/layers/{archive_name}"
+        oss_url = oss_public_url(oss_key, bucket=bucket, endpoint=endpoint)
+        gh_url = f"https://github.com/{repo_slug}/releases/download/{clean_tag}/{archive_name}"
 
-        tmp_stage = Path(tempfile.mkdtemp(prefix=f"ud-cas-{lid}-"))
-        try:
-            top_members = _copy_layer_to_stage(unpacked_dir, rel_paths, tmp_stage)
+        reused_head = None
+        if reuse_live_layers:
+            oss_head = head_remote_object(oss_key, bucket=bucket, endpoint=endpoint)
+            if oss_head and oss_head.get("size", 0) > 0 and len(oss_head.get("sha256", "")) == 64:
+                try:
+                    import requests
+
+                    gh_sess = requests.Session()
+                    gh_sess.trust_env = True
+                    gh_r = gh_sess.head(gh_url, timeout=(8, 12), allow_redirects=True)
+                    gh_cl = gh_r.headers.get("Content-Length", "")
+                    if gh_r.status_code == 200 and gh_cl.isdigit() and int(gh_cl) == int(oss_head["size"]):
+                        reused_head = oss_head
+                except Exception:
+                    reused_head = None
+        if reused_head and reused_head.get("size", 0) > 0 and len(reused_head.get("sha256", "")) == 64:
+            arch_sha = reused_head["sha256"]
+            arch_bytes = int(reused_head["size"])
             print(
-                f"[CAS] Packing layer={lid} ({len(rel_paths)} files, "
-                f"{unpacked_bytes / 1024 / 1024:.1f} MB unpacked) -> {archive_name}",
+                f"[CAS] REUSE live unchanged layer={lid}: {archive_name} "
+                f"({arch_bytes / 1024 / 1024:.2f} MB, 0s recompression)",
                 flush=True,
             )
-            create_tar_zst_archive(tmp_stage, top_members, archive_path, zstd_level=zstd_level)
-        finally:
-            shutil.rmtree(tmp_stage, ignore_errors=True)
+        else:
+            tmp_stage = Path(tempfile.mkdtemp(prefix=f"ud-cas-{lid}-"))
+            try:
+                top_members = _copy_layer_to_stage(unpacked_dir, rel_paths, tmp_stage)
+                print(
+                    f"[CAS] Packing layer={lid} ({len(rel_paths)} files, "
+                    f"{unpacked_bytes / 1024 / 1024:.1f} MB unpacked) -> {archive_name}",
+                    flush=True,
+                )
+                create_tar_zst_archive(tmp_stage, top_members, archive_path, zstd_level=zstd_level)
+            finally:
+                shutil.rmtree(tmp_stage, ignore_errors=True)
 
-        arch_sha = sha256_file(archive_path)
-        arch_bytes = archive_path.stat().st_size
-        oss_url = oss_public_url(f"{clean_prefix}/cas/layers/{archive_name}", bucket=bucket, endpoint=endpoint)
-        gh_url = f"https://github.com/{repo_slug}/releases/download/{clean_tag}/{archive_name}"
-        built_archives.append(archive_path)
+            arch_sha = sha256_file(archive_path)
+            arch_bytes = archive_path.stat().st_size
+            built_archives.append(archive_path)
+            print(
+                f"[CAS]   -> {archive_name}: {arch_bytes / 1024 / 1024:.2f} MB "
+                f"({arch_bytes * 100.0 / max(1, unpacked_bytes):.1f}% ratio)",
+                flush=True,
+            )
         manifest_layers.append(
             {
                 "id": lid,
@@ -220,11 +251,6 @@ def build_cas_release(
                 "unpackedBytes": unpacked_bytes,
                 "fileCount": len(rel_paths),
             }
-        )
-        print(
-            f"[CAS]   -> {archive_name}: {arch_bytes / 1024 / 1024:.2f} MB "
-            f"({arch_bytes * 100.0 / max(1, unpacked_bytes):.1f}% ratio)",
-            flush=True,
         )
 
     installer_obj: dict[str, Any] = {}
@@ -363,13 +389,21 @@ def sync_cas_release_to_oss(
             raise RuntimeError(f"Post-upload HEAD verification failed for {obj_key}: {verify}")
         uploaded.append(obj_key)
 
-    # 1. Upload changed shell layers first
+    # 1. Upload changed shell layers first (skip layers reused remotely via --reuse-live-layers)
     layers_dir = cas_dir / "layers"
     for layer in channel.get("layers", []):
         aname = layer["archiveName"]
         obj_key = f"{clean_prefix}/cas/layers/{aname}"
         referenced_keys.add(obj_key)
-        _upload_if_needed(layers_dir / aname, obj_key)
+        local_arch = layers_dir / aname
+        if not local_arch.is_file():
+            existing = head_remote_object(obj_key, bucket=bucket, endpoint=endpoint, use_env_proxy=use_env_proxy)
+            if existing and existing["size"] == int(layer["bytes"]):
+                print(f"[CAS-OSS] VERIFIED LIVE (reused remotely): {obj_key}", flush=True)
+                skipped.append(obj_key)
+                continue
+            raise FileNotFoundError(f"Missing local layer archive and not live on OSS: {local_arch}")
+        _upload_if_needed(local_arch, obj_key)
 
     # 2. Verify live runtime pack on OSS BEFORE publishing channel-stable.json
     rt_url = str(channel["runtime"]["url"])
@@ -514,6 +548,7 @@ def main() -> int:
     parser.add_argument("--installer-exe", default="", help="Path to compiled ud-installer.exe")
     parser.add_argument("--notes", default="")
     parser.add_argument("--zstd-level", type=int, default=19)
+    parser.add_argument("--reuse-live-layers", action="store_true", help="Skip re-compressing unchanged layers already live on OSS with matching layerHash")
     parser.add_argument("--upload-oss", action="store_true")
     parser.add_argument("--no-prune", action="store_true")
     parser.add_argument("--check-only", action="store_true")
@@ -550,6 +585,7 @@ def main() -> int:
             endpoint=args.endpoint,
             prefix=args.prefix,
             zstd_level=args.zstd_level,
+            reuse_live_layers=args.reuse_live_layers,
         )
 
     if args.upload_oss:

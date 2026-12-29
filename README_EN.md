@@ -2,7 +2,7 @@
 
 [![License: CC BY-NC 4.0 + No Claude (MITNC-1.0)](https://img.shields.io/badge/License-CC_BY--NC_4.0_%2B_No_Claude_%28MITNC--1.0%29-red.svg)](LICENSE)
 
-[简体中文](README.md) · [Documentation](docs/README.md) · [Technical Module Specs](docs/HARNESS_MODULES.md) · [China OSS Direct Download (v7.4.0)](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe) · [GitHub Releases](https://github.com/Chain813/ultimate-design/releases) · [Changes](CHANGELOG.md)
+[简体中文](README.md) · [Documentation](docs/README.md) · [Technical Module Specs](docs/HARNESS_MODULES.md) · [China OSS Online Installer (~416 KB)](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/UltimateDESIGN-Installer.exe) · [GitHub Releases](https://github.com/Chain813/ultimate-design/releases) · [Changes](CHANGELOG.md)
 
 UltimateDESIGN is an open-source **Agent Harness dedicated to urban design, urban renewal, and urban/rural planning**, built as a 3D desktop workstation.
 
@@ -14,7 +14,7 @@ Rather than a text-only chat wrapper, it gives AI models a structured, verifiabl
 
 ## Get started
 
-**Windows x64** · Download the slim `~256 MB` `UltimateDESIGN-Setup-7.4.0-x64.exe` directly via the [Mainland China OSS Mirror (Aliyun Beijing)](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe) ([SHA256SUMS.txt](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/SHA256SUMS.txt)) or from [GitHub Releases](https://github.com/Chain813/ultimate-design/releases). First-time installs let you pick any drive (`D:` / `E:`); subsequent shell and hot updates download in-app with resumable HTTP Range + SHA-256 verification and upgrade directly in place without bouncing files through `C:\`. On first launch, the slim client downloads the decoupled Python 3.13 + DuckDB Spatial runtime pack (`~447 MB`, Aliyun Beijing OSS primary with GitHub fallback and offline `.tar.gz` import) once onto your chosen install drive, runs 100% offline thereafter, and preserves the runtime across future upgrades with zero-copy NTFS rename. The [source version](src/__version__.py) is **7.4.0**. Check the attached files for the version actually distributed.
+**Windows x64** · Download the **~416 KB** native Rust Win32 online installer [`UltimateDESIGN-Installer.exe`](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/UltimateDESIGN-Installer.exe) ([SHA256SUMS.txt](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/SHA256SUMS.txt)) from the Aliyun Beijing OSS China mirror or [GitHub Releases](https://github.com/Chain813/ultimate-design/releases). Pick any drive (`D:` / `E:`, Unicode paths supported) and install all 5 Zstd-19 content-addressed layers (~449 MB total: 128.8 MB shell + 320.2 MB desktop-slimmed Python 3.13 + DuckDB Spatial runtime; 98 MB intro videos removed for direct workbench boot) in one pass with Range-206 resume and offline `.tar.zst` auto-detection. All subsequent updates—including Electron, Rust, and backend changes—pre-stage silently in the background via **NTFS zero-copy hardlinks** (downloading only ~7.4 MB changed layers) and switch A/B slots in **1–2 seconds on restart** with automatic 2-strike crash rollback. The [source version](src/__version__.py) is **7.4.0**.
 
 **From source** · Use Python 3.13, Node.js 24, pnpm 11 and npm. Run these commands in PowerShell. The setup script handles the Python environment and builds the web interface when missing. Install Electron separately.
 

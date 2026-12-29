@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 
@@ -97,9 +98,9 @@ def test_cas_four_layer_partition_build_and_rust_extraction(tmp_path: Path):
     assert channel["installer"]["name"] == "UltimateDESIGN-Installer.exe"
     assert len(channel["installer"]["sha256"]) == 64
 
-    # Verify our compiled Rust `ud-launcher.exe --extract-tar-zst` can extract all 4 CAS layers + runtime cleanly!
+    # Verify our compiled Windows Rust `ud-launcher.exe --extract-tar-zst` can extract all 4 CAS layers cleanly!
     launcher_bin = Path("native/ud_launcher/bin/ud-launcher.exe").resolve()
-    if launcher_bin.is_file():
+    if os.name == "nt" and launcher_bin.is_file():
         extracted_slot = tmp_path / "中文槽位" / "app-7.4.0"
         for arch in archives:
             res = subprocess.run(

@@ -25,11 +25,12 @@ npm --prefix desktop/electron ci
 .\.venv\Scripts\python.exe tools/build_desktop_release.py --target dir
 ```
 
-[完整打包脚本](../../tools/build_desktop_release.py)接受 `dir`、`nsis` 和 `all`，并支持两种运行时封装模式：
-- `--runtime-mode slim`（CI 默认）：仅内置 `runtime-manifest.json`，生成约 **256 MB** 的轻量化安装器（~690 个文件，跳过运行时重建时常规全量构建仅数分钟完成）；客户端首次启动时由 [runtimeManager.cjs](../../desktop/electron/runtimeManager.cjs) 自动从阿里云北京 OSS（失败回退 GitHub Releases）断点续传拉取并强校验一次独立的 Python 3.13 + DuckDB 空间算力运行时包（约 **447 MB** `.tar.gz`），通过 Unicode 安全的 Windows 原生 `tar.exe` 管道直接解压到用户所选安装盘（`resources/runtime-packs/<runtimeId>`），后续永久离线运行；在后续大版本原地升级时由 [installer.nsh](../../desktop/electron/build/installer.nsh) 通过同盘 NTFS 零拷贝重命名保留该运行时并自动清理 C 盘升级缓存。
-- `--runtime-mode bundled`（本地默认 / 离线合体包）：直接将便携 Python 3.13 与 DuckDB 空间扩展完整打入安装器，适用于纯断网实验室分发。
+[完整打包脚本](../../tools/build_desktop_release.py)接受 `dir`、`nsis` 和 `all`，并支持三种运行时分发模式：
+- `--runtime-mode cas`（**CI 默认 · 推荐**）：跳过 `makensis`，直接由 `win-unpacked` 经 [cas_pack.py](../../tools/cas_pack.py) 切分为 4 个内容寻址 Zstd-19 外壳层（`electron` 89.3 MB / `demo-data` 31.7 MB / `native` 0.42 MB / 日常变动层 `app` **7.4 MB**）并配合 ~416 KB 纯 Rust 原生在线安装器 `native/ud_launcher/bin/ud-installer.exe` 与永久引导器 `ud-launcher.exe`（372 KB）发布至 `releases/cas/channel-stable.json`；客户端后台通过 [casUpdater.cjs](../../desktop/electron/casUpdater.cjs) 对未变层执行 **NTFS 零拷贝硬链接**、仅拉取变动层并在重启时 **1–2 秒 A/B 原子切换**（附 2 次崩溃自动回滚与任务栏固定绑定）。CI 侧启用 `--reuse-live-layers` + 多线程 `zstandard`，对 OSS 与 GitHub 双端均已存在的未变层实现 0 秒跳过重压与 0 秒跳过上传。
+- `--runtime-mode slim`（按需兼容 NSIS）：生成不含内嵌 Python 的轻量化 NSIS 安装器，由 [runtimeManager.cjs](../../desktop/electron/runtimeManager.cjs) 首次拉取运行时包。
+- `--runtime-mode bundled`（本地默认 / 断网合体包）：直接将精简 Python 3.13 与 DuckDB 空间扩展完整打入单文件 NSIS 安装器，适用于纯断网实验室。
 
-独立运行时包由 [runtime_pack.py](../../tools/runtime_pack.py) 根据 `requirements.lock.txt` 生成确定性 `runtimeId`，仅在 Python 依赖锁文件变更时由 `release.yml` 的 `runtime-pack` 作业重建并同步至阿里云北京 OSS（`releases/runtime/`，自动保留最新运行时包）与 GitHub 预发布回退标签（`runtime-<runtimeId>`）。可在本地用 `.\.venv\Scripts\python.exe tools/runtime_pack.py --print-id` 与 `--check-live` 核对线上运行时包状态。当前文档复制范围包含根目录 `LICENSE`、`SKILLS.md`、文档索引、现状页、`handover/` 和 `practitioner/`。仓库链接与附加手册可能只在源码中存在。
+独立精简桌面运行时包由 [runtime_pack.py](../../tools/runtime_pack.py) 根据 `requirements.lock.txt` 与桌面排除列表（剔除零后端引用的旧版 Streamlit/Plotly/PyDeck/测试包，完整校验保留 `markitdown`/`fitz`/`jieba`/`sklearn` 与 15 包 / 88 工具）生成确定性 `runtimeId`（如 `py313-desktop-win64-1cbf58d18eb5`），以 Zstd-19 压至约 **320 MB**（`.tar.zst`），仅在依赖变更时由 `release.yml` 重建并同步至阿里云北京 OSS（`releases/runtime/`）与 GitHub 预发布回退标签（`runtime-<runtimeId>`）。OSS 清理严格遵循**引用计数安全 GC**（仅删除不再被现役清单引用的孤立旧层，绝不因新版本自然超过 1 GB 而丢弃现役文件）。当前文档复制范围包含根目录 `LICENSE`、`SKILLS.md`、文档索引、现状页、`handover/` 和 `practitioner/`。
 
 [增量打包脚本](../../tools/build_hot_bundle.py)读取已有前端构建，以下是本地试包参数示例，版本号仅示意。
 
@@ -59,15 +60,15 @@ $env:OSS_ACCESS_KEY_SECRET = "<your-ak-secret>"
 
 [CI](../../.github/workflows/ci.yml)对主分支推送及拉取请求运行代码检查、测试和基础诊断。[Release](../../.github/workflows/release.yml)使用标签或手动触发。普通主分支提交不生成安装器。
 
-| 触发 | 源码骨架 | 热更新 | Windows 安装器 | 运行时包 (`runtime-pack`) |
+| 触发 | 源码骨架 | 热更新 | Windows 分发产物 | 运行时包 (`runtime-pack`) |
 | --- | --- | --- | --- | --- |
-| 手动 `all`（默认 `slim`） | 是 | 是 | 是（~256 MB 轻量化） | 按 `requirements.lock.txt` 哈希自动探测，线上已存在则跳过 |
+| 手动 `all`（默认 `cas`） | 是 | 是 | 5 层 Zstd-19 CAS + ~416 KB `UltimateDESIGN-Installer.exe` | 按 `requirements.lock.txt` 哈希自动探测，线上已存在则跳过 |
 | 手动 `hot-only` | 否 | 是 | 否 | 跳过 |
-| 手动 `full-only` | 否 | 否 | 是 | 仅在 `slim` 且线上缺失时构建 |
-| 手动 `runtime-only` | 否 | 否 | 否 | 强制重建并发布到 OSS + GitHub |
+| 手动 `full-only` | 否 | 否 | 按 `runtime_mode`（`cas`/`slim`/`bundled`）构建 | 仅在 `cas`/`slim` 且线上缺失时构建 |
+| 手动 `runtime-only` | 否 | 否 | 否 | 强制重建并发布 Zstd-19 运行时包到 OSS + GitHub |
 | 手动 `sync-oss-only` | 否 | 否 | 否 | 跳过 |
 
-手动构建可将 `tag` 留空（自动对齐当前壳版本），重打完整安装器时建议使用 `release_mode=all` 以便自动将最新 `installerSha256` 同步回填进 `hot-update-manifest.json`；默认开启 `publish_to_release=true` 由 GitHub Actions 节点在 OSS 同步核验通过后直接推送至对应 GitHub Release，无需本地二次上传。手动设置 `bundle_version` 可避免将标签文本误用为补丁版本。
+手动构建可将 `tag` 留空（自动对齐当前壳版本），默认开启 `publish_to_release=true` 由 GitHub Actions 节点在 OSS 同步与 `cas_pack.py --check-only` 核验通过后直接推送至对应 GitHub Release（自动跳过 GitHub 已存在的未变 `.tar.zst` 层），无需本地二次上传。手动设置 `bundle_version` 可避免将标签文本误用为补丁版本。
 
 ## 发布前后核对
 

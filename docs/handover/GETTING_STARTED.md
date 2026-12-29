@@ -12,9 +12,9 @@
 
 ### 使用安装器
 
-1. **国内校园网与个人网络推荐优先使用阿里云北京 OSS 直连**：直接下载 [UltimateDESIGN-Setup-7.4.0-x64.exe（国内直连）](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe) 与 [SHA256SUMS.txt](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/SHA256SUMS.txt)。海外或备用通道可打开 [GitHub Releases](https://github.com/Chain813/ultimate-design/releases) 展开对应版本附件。仅含热更新 ZIP 的发布记录需要已有兼容桌面程序，首次安装请使用 `UltimateDESIGN-Setup-…-x64.exe`。
-2. 如有同版 `SHA256SUMS.txt`，可在下载目录用 `Get-FileHash -Algorithm SHA256 -Path .\UltimateDESIGN-Setup-*-x64.exe` 逐个核对文件名和摘要。
-3. 运行安装器（轻量化版本约 **256 MB**），首次安装可自由选择安装盘符与目录（如 `D:\` 或 `E:\`，支持中文路径），后续版本升级会自动跳过路径选择、直接解压到原目标盘并清理升级缓存，不占 C 盘临时空间。首次启动时客户端会自动从阿里云北京 OSS 国内直连源（失败自动回退 GitHub Releases，支持断点续传、SHA-256 校验与断网环境本地 `.tar.gz` 离线导入）一次性拉取 Python 3.13 + DuckDB 空间算力底座（约 **447 MB**）到所选安装盘；完成后永久离线可用，后续客户端大版本升级通过同盘零拷贝保留该运行时，无需重复下载。进入开场后可点「跳过」，也可勾选「下次跳过开场」。工具栏可重播。
+1. **国内校园网与个人网络推荐优先使用阿里云北京 OSS 直连**：直接下载仅 **~416 KB** 的原生在线安装器 [UltimateDESIGN-Installer.exe（国内直连）](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/UltimateDESIGN-Installer.exe) 与 [SHA256SUMS.txt](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/SHA256SUMS.txt)。海外或备用通道可打开 [GitHub Releases](https://github.com/Chain813/ultimate-design/releases) 展开对应版本附件。仅含热更新 ZIP 的发布记录供旧版兼容外壳增量加载，首次安装请直接运行 `UltimateDESIGN-Installer.exe`。
+2. 如有同版 `SHA256SUMS.txt`，可在下载目录用 `Get-FileHash -Algorithm SHA256 -Path .\UltimateDESIGN-Installer.exe` 核对摘要。
+3. 运行 `UltimateDESIGN-Installer.exe`，自由选择安装盘符与目录（默认优先推荐非系统盘如 `D:\UltimateDESIGN`，支持中文路径），点击「立即安装」即自动检查剩余空间并 5 路并发直连阿里云北京 OSS（失败自动回退 GitHub Releases，支持 HTTP Range 断点续传与同目录本地 `.tar.zst` 离线包识别），一次性拉取并 Zstd 流式解压全部外壳分层（128.8 MB）与精简 Python 3.13 + DuckDB 空间算力底座（320.2 MB，合计约 **449 MB**）。安装完成即**直达三维工作台**（无需等待片头动画或二次下载运行时），此后永久离线可用。
 
 ### 从源码启动
 
@@ -46,4 +46,4 @@ npm --prefix desktop/electron ci
 
 ## 升级与保留工程
 
-关掉工作台后备份[工程与输出目录](DATA_SOURCES.md)。在桌面设置中找到「版本与更新」，可检查更新、切换启动时自动检查或导入发布方提供的本地 ZIP。桌面端默认优先连接**阿里云北京 OSS 国内直连源**（`https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/hot-update-manifest.json`），若主源不可达会自动回退至 GitHub Releases 备用源；此前旧版本已保存默认 GitHub 地址的用户在升级到新版外壳后会自动迁移到国内优先源。无论小补丁（热更新 ZIP）还是大版本（完整安装器），Windows 客户端均支持**直接在客户端内断点续传下载并完成 SHA-256 强校验，点击「重启并自动更新」即可静默原地升级并重新启动**，无需经由浏览器手动下载运行；如遇特殊环境限制，亦保留「浏览器下载」与「备用源」入口。遇到问题时记录外壳和补丁版本，见[排错指南](FAQ.md)。
+关掉工作台后备份[工程与输出目录](DATA_SOURCES.md)。在桌面设置中找到「版本与更新」，可查看当前槽位版本、检查更新或切换启动时自动检查。桌面端默认优先连接**阿里云北京 OSS 国内直连源**（A/B 分层频道 `https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/cas/channel-stable.json` 与兼容热更清单 `https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/hot-update-manifest.json`），主源不可达时自动回退至 GitHub Releases。采用新架构安装后，无论前端、后端、Rust 网关还是 Electron 外壳更新，均会在后台静默仅拉取变动分层（日常仅 **~7.4 MB**），未变分层通过 **NTFS 硬链接 0 字节复用**进新槽位，100% SHA-256 校验就绪后只需点击「重启并自动更新」即可 **1–2 秒完成 A/B 原子切换**（连续启动异常时自动 1 毫秒回滚旧槽）；旧版 NSIS 安装用户点一次端内更新也会原地静默迁移至 A/B 架构，无需手动重选盘符。遇到问题时记录外壳和补丁版本，见[排错指南](FAQ.md)。

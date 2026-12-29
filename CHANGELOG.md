@@ -15,7 +15,11 @@
 - **L6-F 多目标帕累托优化、多工种会审、设计锁协同与黄金评测**　新增 5 目标帕累托体块前沿（5 原型 / 5D 超体积）与独立空间形态 Critic、4 专业并行会审 + 总规划师 4 类跨专业冲突仲裁 + Verifier-5 摘要、CAD/SU/SP1 双向几何 Diff → 双 C7 人工独占设计意图锁与剩余地块配平，以及 18 案例零费用确定性全球规划黄金评测基准。
 - **打包与交付同步**　新增完整安装包打包校验（同步内嵌 `tools/dcc_bridges/`、`docs/HARNESS_MODULES.md` 与 Rust 快速启动网关 `ud-gateway.exe`，并校验 `ezdxf`、`pyswmm`、`trimesh`、`momepy`、`ladybug-core` 与 `python-pptx` 运行时完整可用）；因本次新增多项 Python 运行时依赖，**须升级完整 Windows x64 `.exe` 安装器**（`minShellVersion = 7.4.0`）。
 - **国内北京 OSS 直连、端内一键静默更新与旧版自动清理**　桌面更新清单与安装器默认优先使用阿里云北京 OSS 国内高速直连源并保留 GitHub Releases 自动回退；客户端同时支持热更新 ZIP 与完整安装器在端内断点续传下载、PE 头与 SHA-256 强校验以及点击「重启并自动更新」静默原地升级；CI 同步脚本（`tools/sync_release_to_oss.py`）在核验新版本全部 HTTP 200 后自动清理 OSS 旧版安装器（仅保留最新 1 个大版本与当前热更新包），GitHub Releases 保持完整历史归档。
-- **安装器瘦身、空间运行时解耦与目标盘原地升级**　新增 `tools/runtime_pack.py` 与 `desktop/electron/runtimeManager.cjs`，将 1.1 GB / 18,450 个文件的 Python 3.13 + DuckDB 空间底座解耦为按 `requirements.lock.txt` 哈希版本化的独立运行时包（`~447 MB` `.tar.gz`，托管于阿里云北京 OSS 并附 GitHub 预发布镜像），轻量化安装器由 ~690 MB 缩减至 **~256 MB**（~690 个文件）；客户端首次启动自动断点续传拉取并经由 Unicode 安全的 Windows 原生 `tar.exe` 管道解压至用户所选安装盘（亦支持断网环境本地 `.tar.gz` 离线导入）。同步新增 `desktop/electron/build/installer.nsh` 自定义 NSIS 逻辑：首装自由选盘，后续升级自动跳过目录选择、直解目标盘、消除 C 盘临时目录复制与残留缓存，并通过同盘 NTFS 零拷贝重命名保留已就绪的空间运行时；同时 `release.yml` 接入依赖缓存、按需构建运行时包与云端直推 GitHub Release。
+- **5 层 Zstd-19 内容寻址分层、A/B 原子双槽 1–2 秒瞬切与 ~416 KB 原生 Rust 在线安装器**　新增纯 Rust 桌面引导与安装套件 `native/ud_launcher`（`ud-launcher.exe` 372 KB + `ud-installer.exe` 416 KB，内置纯 Rust `ruzstd` 流式解压，零外部 DLL 依赖且原生支持全中文路径）及 `tools/cas_pack.py` + `desktop/electron/casUpdater.cjs`：
+  - **彻底移除 97.8 MB 开场过场视频**（`DesertRingIntro` 与全部重播入口），双击图标直达三维工作台；
+  - **安全瘦身桌面 Python 3.13 运行时**（剔除旧版 Streamlit/Plotly/PyDeck/Folium/测试包，完整保留并校验 `markitdown`/`pymupdf`/`jieba`/`sklearn` 及全部 15 包 / 88 工具）并以 Zstd-19 压至 **320.2 MB**（较原 447.3 MB 再减 127 MB），首装 5 层总传输量降至 **449.0 MB**，单屏在线安装器一次装齐外壳与底座；
+  - **端内全量升级对标 Antigravity 体验**：日常发版在后台仅增量拉取 **~7.4 MB** 变动层，未变层（Electron 89 MB / 示范底图 32 MB / Rust 内核）通过 **NTFS 硬链接 0 字节复用**并共享 `runtime-packs`，100% 校验就绪后点「重启」由永久引导器 **1–2 秒原子切换 A/B 槽位**（支持连续 2 次启动失败自动回滚、Windows 任务栏固定防失效、以及旧版 NSIS 客户端通过 `--updated /S` 一键无感迁移）；
+  - **阿里云北京 OSS 零重复存储与引用计数 GC**：总占用由 ~707 MB 压至 ~450 MB，且严格按现役清单引用清理孤立旧层，绝不因版本体积自然增长而丢弃现役资产。
 
 ## 7.3.9（AI 规划助手、三维建模联动与完整文本交付）
 

@@ -204,19 +204,18 @@ def create_tar_zst_archive(
         tmp_archive.unlink()
 
     try:
-        bsdtar = _windows_bsdtar_path()
-        if bsdtar is not None and _bsdtar_supports_zstd(bsdtar):
-            cmd = [
-                str(bsdtar),
-                "--zstd",
-                "--options",
-                f"zstd:compression-level={zstd_level}",
-                "-cf",
-                "-",
-                *members,
-            ]
-            with tmp_archive.open("wb") as out_fh:
-                subprocess.run(cmd, cwd=str(root_dir), stdout=out_fh, check=True)
+        try:
+            import zstandard as zstd  # type: ignore[import-not-found]
+        except Exception:
+            zstd = None
+
+        if zstd is not None:
+            # Multi-threaded libzstd (uses all runner cores; 3-4x faster than single-threaded Windows bsdtar)
+            cctx = zstd.ZstdCompressor(level=zstd_level, threads=-1)
+            with tmp_archive.open("wb") as raw_fh, cctx.stream_writer(raw_fh) as zfh:
+                with tarfile.open(fileobj=zfh, mode="w|", format=tarfile.PAX_FORMAT) as tf:
+                    for rel in members:
+                        tf.add(root_dir / rel, arcname=rel)
         elif shutil.which("zstd"):
             zstd_bin = shutil.which("zstd")
             assert zstd_bin is not None
@@ -235,13 +234,20 @@ def create_tar_zst_archive(
                 if rc != 0:
                     raise RuntimeError(f"zstd exited with status {rc}")
         else:
-            import zstandard as zstd  # type: ignore[import-not-found]
-
-            cctx = zstd.ZstdCompressor(level=zstd_level, threads=-1)
-            with tmp_archive.open("wb") as raw_fh, cctx.stream_writer(raw_fh) as zfh:
-                with tarfile.open(fileobj=zfh, mode="w|", format=tarfile.PAX_FORMAT) as tf:
-                    for rel in members:
-                        tf.add(root_dir / rel, arcname=rel)
+            bsdtar = _windows_bsdtar_path()
+            if bsdtar is None or not _bsdtar_supports_zstd(bsdtar):
+                raise RuntimeError("No zstd compressor available (install zstandard or zstd)")
+            cmd = [
+                str(bsdtar),
+                "--zstd",
+                "--options",
+                f"zstd:compression-level={zstd_level}",
+                "-cf",
+                "-",
+                *members,
+            ]
+            with tmp_archive.open("wb") as out_fh:
+                subprocess.run(cmd, cwd=str(root_dir), stdout=out_fh, check=True)
     except Exception:
         if tmp_archive.exists():
             tmp_archive.unlink(missing_ok=True)

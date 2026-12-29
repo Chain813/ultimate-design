@@ -7,7 +7,7 @@
 | 层次 | 入口 | 职责 |
 | --- | --- | --- |
 | 本机启动 | [start.bat](../../start.bat)、[run_desktop.py](../../run_desktop.py) | 选择 Python、检查前端产物、启动已编译程序、Electron 或本机服务 |
-| 桌面外壳 | [main.cjs](../../desktop/electron/main.cjs)、[preload.cjs](../../desktop/electron/preload.cjs)、[runtimeManager.cjs](../../desktop/electron/runtimeManager.cjs)、[hotUpdater.cjs](../../desktop/electron/hotUpdater.cjs)、[installer.nsh](../../desktop/electron/build/installer.nsh) | 首次启动拉取/校验独立 Python+DuckDB 空间运行时、拉起 Rust 快速网关（`ud-gateway.exe`）与后端、传递运行配置、管理窗口、文件对话框、账号、端内原地更新与同盘保留运行时 |
+| 桌面外壳与分发 | [ud_launcher.rs](../../native/ud_launcher/src/bin/ud_launcher.rs)、[ud_installer.rs](../../native/ud_launcher/src/bin/ud_installer.rs)、[main.cjs](../../desktop/electron/main.cjs)、[preload.cjs](../../desktop/electron/preload.cjs)、[casUpdater.cjs](../../desktop/electron/casUpdater.cjs)、[runtimeManager.cjs](../../desktop/electron/runtimeManager.cjs)、[hotUpdater.cjs](../../desktop/electron/hotUpdater.cjs) | ~416 KB 原生 Win32 在线安装器 + 永久 A/B 槽位引导器（含 2 次崩溃回滚与 `ruzstd` 流式解压）、后台 NTFS 硬链接增量预装、拉起 Rust 快速网关（`ud-gateway.exe`）与后端、管理窗口、文件对话框、账号与任务栏固定绑定 |
 | 工作台 | [App.tsx](../../desktop/frontend/src/App.tsx)、[WorkbenchShell.tsx](../../desktop/frontend/src/components/shell/WorkbenchShell.tsx) | 开场、路由、快捷键、侧栏、地图与检查器 |
 | 前端状态 | [studioRegistry.ts](../../desktop/frontend/src/store/studioRegistry.ts)、[useStudioStore.ts](../../desktop/frontend/src/store/useStudioStore.ts) | 工作室与阶段映射、活动项目、任务和界面状态 |
 | 请求层 | [apiClient.ts](../../desktop/frontend/src/services/apiClient.ts)、[main.py](../../desktop/backend/main.py) | 运行时地址、会话、HTTP、SSE、路由注册和静态资源 |
