@@ -7,6 +7,8 @@ export interface StyleAnchorRef {
   image_path: string;
   image_url: string;
   label?: string;
+  cloud_synced?: boolean;
+  local_asset_available?: boolean;
 }
 
 export type ImageStudioMode =
@@ -167,6 +169,12 @@ export interface NanoBananaTurn {
   balance_yuan?: string;
   search_suggestions_html?: string;
   citations?: StudioCitation[];
+  layer_count?: number;
+  has_svg?: boolean;
+  has_local_video?: boolean;
+  origin_device_id?: string;
+  cloud_synced?: boolean;
+  local_asset_available?: boolean;
   created_at: string;
 }
 
@@ -175,6 +183,8 @@ export interface NanoBananaSession {
   title: string;
   created_at: string;
   updated_at: string;
+  cloud_synced?: boolean;
+  local_asset_available?: boolean;
   style_anchor?: StyleAnchorRef | null;
   turns: NanoBananaTurn[];
 }

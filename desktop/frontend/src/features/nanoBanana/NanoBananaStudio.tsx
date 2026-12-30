@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import {
   Archive,
   ArrowRightLeft,
+  Cloud,
   Download,
   Film,
   ImagePlus,
@@ -34,6 +35,8 @@ import {
   apiPost,
   apiUpload,
   buildApiUrl,
+  getUrbanDrawChatSyncStatus,
+  pullUrbanDrawChatSync,
 } from "../../services/apiClient";
 import { useStudioStore } from "../../store/useStudioStore";
 import { StudioFeatureSlots, type StudioFeatureProps } from "../studioFeature";
@@ -76,6 +79,8 @@ const VIDEO_MODE_LABELS: Record<string, string> = {
   edit: "修改视频",
   extend: "续写视频",
 };
+
+const REMOTE_LOCAL_ONLY_TOOLTIP = "高清原件位于原生成设备，可在此下载预览图";
 
 const FALLBACK_PLANNING_STYLES: ReadonlyArray<{ id: string; name: string }> = [
   { id: "historic_restoration", name: "历史街区修缮" },
@@ -167,6 +172,8 @@ export function NanoBananaStudio({
     setSettingsOpen,
     openUrbanDrawRecharge,
     refreshUrbanDrawState,
+    urbanDrawSession,
+    urbanDrawWallet,
     urbanDrawLastPaidAt,
     pendingStudioCapture,
     consumePendingStudioCapture,
@@ -254,6 +261,7 @@ export function NanoBananaStudio({
   const [uploading, setUploading] = useState(false);
   const [notice, setNotice] = useState<NoticeState | null>(null);
   const [insufficientBalance, setInsufficientBalance] = useState<InsufficientBalanceState | null>(null);
+  const [failedPreviewTurnIds, setFailedPreviewTurnIds] = useState<Set<string>>(() => new Set());
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const enhancePopoverRef = useRef<HTMLDivElement | null>(null);
@@ -261,6 +269,9 @@ export function NanoBananaStudio({
   const pollTimerRef = useRef<number | null>(null);
   const pollTokenRef = useRef(0);
   const mountedRef = useRef(true);
+  const cloudSyncSeqRef = useRef(0);
+  const prevCloudAuthorizedRef = useRef<boolean | null>(null);
+  const hasRemoteSessionsRef = useRef(false);
   const handoffSeq = useRef(0);
   useLayoutEffect(() => {
     handoffSeq.current++;
@@ -396,7 +407,11 @@ export function NanoBananaStudio({
   }, []);
 
   const reconcileSessions = useCallback((list: NanoBananaSession[]) => {
+    hasRemoteSessionsRef.current = list.some(
+      (s) => s.cloud_synced === true || s.turns.some((t) => t.local_asset_available === false),
+    );
     setSessions(list);
+    setFailedPreviewTurnIds((prev) => (prev.size > 0 ? new Set() : prev));
     if (!list.some(s => s.id === selectedCanvas.current)) {
       selectCanvas(list[0]?.id ?? null, true);
     }
@@ -435,11 +450,78 @@ export function NanoBananaStudio({
     }
   }, [showNotice, reconcileSessions]);
 
+  const refreshSessions = useCallback(async (silent = false) => {
+    try {
+      const data = await apiGet<{ sessions: NanoBananaSession[] }>("/api/v1/nano-banana/sessions");
+      if (!mountedRef.current) return;
+      const list = data.sessions || [];
+      reconcileSessions(list);
+    } catch {
+      if (mountedRef.current && !silent) {
+        showNotice("画室记录暂时无法刷新，请先检查任务状态，避免重复提交。", "error");
+      }
+    }
+  }, [showNotice, reconcileSessions]);
+
+  const syncCloudSessionsIfAuthorized = useCallback(
+    async (projectId?: string) => {
+      if (
+        typeof getUrbanDrawChatSyncStatus !== "function" ||
+        typeof pullUrbanDrawChatSync !== "function"
+      ) {
+        return;
+      }
+      const seq = ++cloudSyncSeqRef.current;
+      const targetProjectId = projectId ?? useStudioStore.getState().activeProjectId;
+      try {
+        const status = await getUrbanDrawChatSyncStatus();
+        if (
+          !mountedRef.current ||
+          cloudSyncSeqRef.current !== seq ||
+          useStudioStore.getState().activeProjectId !== targetProjectId
+        ) {
+          return;
+        }
+        const isAuthorized = Boolean(status?.enabled && status?.authorized);
+        const hadAuthorized = prevCloudAuthorizedRef.current === true;
+        prevCloudAuthorizedRef.current = isAuthorized;
+
+        if (!isAuthorized) {
+          if (hadAuthorized || hasRemoteSessionsRef.current) {
+            await refreshSessions(true);
+          }
+          return;
+        }
+
+        const pullRes = await pullUrbanDrawChatSync(targetProjectId || undefined);
+        if (
+          !mountedRef.current ||
+          cloudSyncSeqRef.current !== seq ||
+          useStudioStore.getState().activeProjectId !== targetProjectId
+        ) {
+          return;
+        }
+        if (pullRes?.status === "ok" || pullRes?.status === "skipped") {
+          if (pullRes.status === "skipped") {
+            prevCloudAuthorizedRef.current = false;
+          }
+          await refreshSessions(true);
+        }
+      } catch {
+        // Non-blocking best-effort cloud pull; never disrupt local studio state
+      }
+    },
+    [refreshSessions],
+  );
+
+  const walletSyncKey = `${urbanDrawSession?.connected ? "1" : "0"}|${urbanDrawWallet?.connected ? "1" : "0"}|${urbanDrawWallet?.chat_cloud_enabled ? "1" : "0"}|${urbanDrawWallet?.chat_sync_authorized ? "1" : "0"}|${urbanDrawWallet?.account_key || ""}`;
+
   useEffect(() => {
     mountedRef.current = true;
     void loadCatalogAndSessions();
     return () => {
       mountedRef.current = false;
+      cloudSyncSeqRef.current += 1;
       pollTokenRef.current += 1;
       if (pollTimerRef.current !== null) {
         window.clearTimeout(pollTimerRef.current);
@@ -447,14 +529,24 @@ export function NanoBananaStudio({
     };
   }, [loadCatalogAndSessions]);
 
+  // Non-blocking cloud chat pull on mount, project switch, wallet state change, or recharge;
+  // reloads sessions immediately on disconnect so remote-only sessions clear right away.
+  useEffect(() => {
+    void syncCloudSessionsIfAuthorized(activeProjectId);
+  }, [activeProjectId, walletSyncKey, urbanDrawLastPaidAt, syncCloudSessionsIfAuthorized]);
+
   // Refetch catalog when SettingsSheet closes so updated API key / gateway reflects immediately
   useEffect(() => {
     if (prevSettingsOpenRef.current && !settingsOpen) {
       void refreshCatalog();
-      void refreshUrbanDrawState();
+      void Promise.resolve(refreshUrbanDrawState?.()).finally(() => {
+        if (mountedRef.current) {
+          void syncCloudSessionsIfAuthorized(useStudioStore.getState().activeProjectId);
+        }
+      });
     }
     prevSettingsOpenRef.current = settingsOpen;
-  }, [settingsOpen, refreshCatalog, refreshUrbanDrawState]);
+  }, [settingsOpen, refreshCatalog, refreshUrbanDrawState, syncCloudSessionsIfAuthorized]);
 
   // After recharge completes, surface manual retry button — NEVER auto-resubmit paid generation calls
   useEffect(() => {
@@ -468,7 +560,7 @@ export function NanoBananaStudio({
   }, [urbanDrawLastPaidAt]);
 
   const activeSessionAnchorKey = activeSession?.style_anchor
-    ? `${activeSession.id}|${activeSession.style_anchor.turn_id}|${activeSession.style_anchor.image_path}`
+    ? `${activeSession.id}|${activeSession.style_anchor.turn_id}|${activeSession.style_anchor.image_path}|${activeSession.style_anchor.image_url}`
     : `${activeSession?.id ?? ""}|none`;
 
   useEffect(() => {
@@ -754,7 +846,7 @@ export function NanoBananaStudio({
   };
 
   const handleSetStyleAnchor = async (turn: NanoBananaTurn) => {
-    if (!turn.image_path || !turn.image_url) return;
+    if (turn.local_asset_available === false || !turn.image_path || !turn.image_url) return;
     const prev = styleAnchor;
     const next: StyleAnchorRef = {
       turn_id: turn.id,
@@ -787,6 +879,7 @@ export function NanoBananaStudio({
   const handleClearStyleAnchor = async () => {
     const prev = styleAnchor;
     setStyleAnchor(null);
+    if (prev?.local_asset_available === false) return;
     if (activeSessionId) {
       const targetSid = activeSessionId;
       try {
@@ -835,17 +928,6 @@ export function NanoBananaStudio({
       if (mountedRef.current) setTranslating(false);
     }
   };
-
-  const refreshSessions = useCallback(async () => {
-    try {
-      const data = await apiGet<{ sessions: NanoBananaSession[] }>("/api/v1/nano-banana/sessions");
-      if (!mountedRef.current) return;
-      const list = data.sessions || [];
-      reconcileSessions(list);
-    } catch {
-      if (mountedRef.current) showNotice("画室记录暂时无法刷新，请先检查任务状态，避免重复提交。", "error");
-    }
-  }, [showNotice, reconcileSessions]);
 
   const stopPolling = useCallback(() => {
     pollTokenRef.current += 1;
@@ -1172,7 +1254,7 @@ export function NanoBananaStudio({
 
   // Quick actions from generated image cards
   const attachTurnImage = (turn: NanoBananaTurn): UploadedMediaItem | null => {
-    if (!turn.image_path || !turn.image_url) return null;
+    if (turn.local_asset_available === false || !turn.image_path || !turn.image_url) return null;
     return {
       kind: "image",
       filename: `${turn.id}.png`,
@@ -1185,6 +1267,7 @@ export function NanoBananaStudio({
   };
 
   const handleRefineTurn = (turn: NanoBananaTurn) => {
+    if (turn.local_asset_available === false) return;
     const item = attachTurnImage(turn);
     if (!item) return;
     switchEngineTab("image");
@@ -1204,6 +1287,7 @@ export function NanoBananaStudio({
   };
 
   const handleOpenMaskForTurn = (turn: NanoBananaTurn) => {
+    if (turn.local_asset_available === false) return;
     const item = attachTurnImage(turn);
     if (!item) return;
     const nb3 = catalog?.image_models.find((m) => m.id === "gemini-nano-banana-3") ?? null;
@@ -1227,6 +1311,7 @@ export function NanoBananaStudio({
   };
 
   const handleUpscaleTurn = (turn: NanoBananaTurn) => {
+    if (turn.local_asset_available === false) return;
     const item = attachTurnImage(turn);
     if (!item) return;
     if (turn.image_size === "8K") {
@@ -1256,6 +1341,7 @@ export function NanoBananaStudio({
   };
 
   const handleDecomposeTurn = (turn: NanoBananaTurn) => {
+    if (turn.local_asset_available === false) return;
     const item = attachTurnImage(turn);
     if (!item) return;
     let targetSize = imageSize;
@@ -1283,6 +1369,7 @@ export function NanoBananaStudio({
   };
 
   const handleBeforeAfterVideoTurn = (turn: NanoBananaTurn) => {
+    if (turn.local_asset_available === false) return;
     if (turn.project_id && turn.project_id !== activeProjectId) {
       showNotice("请切回原工程再生成现状→方案视频", "error");
       return;
@@ -1311,6 +1398,7 @@ export function NanoBananaStudio({
   };
 
   const handleImageToVideo = (turn: NanoBananaTurn, role: "i2v" | "first" | "last") => {
+    if (turn.local_asset_available === false) return;
     const item = attachTurnImage(turn);
     if (!item) return;
     switchEngineTab("video");
@@ -1331,7 +1419,7 @@ export function NanoBananaStudio({
   };
 
   const handleSendToStage10 = async (turn: NanoBananaTurn) => {
-    if (!turn.image_path) return;
+    if (turn.local_asset_available === false || !turn.image_path) return;
     const plotId = String(lockedTargetPlot?.plot_id ?? "").trim();
     const plotName = lockedTargetPlot?.name?.trim();
     if (!activeProjectId || !plotId || !plotName) {
@@ -1388,7 +1476,7 @@ export function NanoBananaStudio({
   };
 
   const handleSendToAtlas = async (turn: NanoBananaTurn) => {
-    if (!turn.image_path) return;
+    if (turn.local_asset_available === false || !turn.image_path) return;
     if (!activeProjectId) {
       showNotice("请先选择当前工程，再送入 A3 展板。", "error");
       return;
@@ -1591,6 +1679,11 @@ export function NanoBananaStudio({
             ) : (
               sessions.map((s) => {
                 const active = s.id === activeSessionId;
+                const hasAnyLocalTurn = s.turns.some((t) => t.local_asset_available !== false);
+                const isRemoteOnlySession = Boolean(
+                  s.cloud_synced &&
+                    (s.turns.length > 0 ? !hasAnyLocalTurn : s.local_asset_available === false),
+                );
                 return (
                   <div
                     key={s.id}
@@ -1621,6 +1714,16 @@ export function NanoBananaStudio({
                         >
                           {s.title}
                         </button>
+                        {isRemoteOnlySession && (
+                          <span
+                            data-testid={`nb-session-cloud-badge-${s.id}`}
+                            title="云端同步画布（高清原件位于原设备）"
+                            className="inline-flex shrink-0 items-center gap-0.5 rounded bg-black/[0.06] px-1 py-0.5 text-[9.5px] font-medium text-[var(--label-secondary)]"
+                          >
+                            <Cloud size={10} />
+                            <span>云端</span>
+                          </span>
+                        )}
                         <span className="text-[10px] text-[var(--label-tertiary)] ud-tabular">
                           {s.turns.length}
                         </span>
@@ -1878,6 +1981,18 @@ export function NanoBananaStudio({
           ) : (
             <div className="mx-auto max-w-4xl space-y-5">
               {turns.map((turn) => {
+                const isRemoteOnlyTurn = turn.local_asset_available === false;
+                const isRemotePreviewExpired =
+                  turn.kind === "image" &&
+                  isRemoteOnlyTurn &&
+                  turn.status !== "pending" &&
+                  turn.status !== "failed" &&
+                  turn.status !== "interrupted" &&
+                  (!turn.image_url || failedPreviewTurnIds.has(turn.id));
+                const showImageOutput =
+                  turn.kind === "image" &&
+                  Boolean(turn.image_url) &&
+                  !isRemotePreviewExpired;
                 const safeCitations = (turn.citations ?? [])
                   .map((c) => {
                     const safe = toSafeHttpUrl(c.url);
@@ -1912,6 +2027,15 @@ export function NanoBananaStudio({
                       )}
                       {turn.style_anchor_url && (
                         <span className="rounded bg-black/[0.06] px-1.5 py-0.5">风格锚定</span>
+                      )}
+                      {isRemoteOnlyTurn && (
+                        <span
+                          data-testid={`nb-turn-cloud-preview-badge-${turn.id}`}
+                          className="inline-flex items-center gap-1 rounded bg-black/[0.06] px-1.5 py-0.5 text-[10.5px] text-[var(--label-secondary)]"
+                        >
+                          <Cloud size={11} />
+                          <span>云端预览 · 高清原件位于原设备</span>
+                        </span>
                       )}
                       {turn.kind === "image" ? (
                         <span className="ml-auto text-[var(--label-primary)] ud-tabular">
@@ -1994,8 +2118,19 @@ export function NanoBananaStudio({
                       </div>
                     )}
 
+                    {/* Expired remote preview placeholder */}
+                    {isRemotePreviewExpired && (
+                      <div
+                        data-testid={`nb-remote-preview-expired-${turn.id}`}
+                        className="flex items-center gap-2 rounded-xl border border-dashed border-[var(--sep-hairline)] bg-black/[0.02] px-4 py-6 text-xs text-[var(--label-secondary)]"
+                      >
+                        <Cloud size={15} className="shrink-0 opacity-70" />
+                        <span>预览图已超过 30 天有效期（高清原件位于原设备）</span>
+                      </div>
+                    )}
+
                     {/* Image output */}
-                    {turn.kind === "image" && turn.image_url && (
+                    {showImageOutput && turn.image_url && (
                       <div>
                         <div
                           className={`relative overflow-hidden rounded-xl border border-[var(--sep-hairline)] ${
@@ -2005,9 +2140,19 @@ export function NanoBananaStudio({
                           }`}
                         >
                           <img
-                            src={buildApiUrl(turn.image_url)}
+                            src={buildApiUrl(turn.image_url, true)}
                             alt={turn.prompt || turn.id}
                             onClick={() => setLightboxUrl(turn.original_url || turn.image_url || null)}
+                            onError={() => {
+                              if (isRemoteOnlyTurn) {
+                                setFailedPreviewTurnIds((prev) => {
+                                  if (prev.has(turn.id)) return prev;
+                                  const next = new Set(prev);
+                                  next.add(turn.id);
+                                  return next;
+                                });
+                              }
+                            }}
                             className="max-h-[460px] w-full cursor-zoom-in object-contain"
                           />
                         </div>
@@ -2026,7 +2171,7 @@ export function NanoBananaStudio({
                                 className="group relative shrink-0 overflow-hidden rounded-lg border border-[var(--sep-hairline)] bg-[conic-gradient(#e5e5ea_90deg,#fff_90deg_180deg,#e5e5ea_180deg_270deg,#fff_270deg)] [background-size:10px_10px]"
                               >
                                 <img
-                                  src={buildApiUrl(lu)}
+                                  src={buildApiUrl(lu, true)}
                                   alt={`Layer ${idx}`}
                                   className="h-14 w-20 object-contain"
                                 />
@@ -2039,13 +2184,16 @@ export function NanoBananaStudio({
                               <button
                                 type="button"
                                 data-testid={`nb-download-layers-zip-${turn.id}`}
-                                onClick={() =>
+                                disabled={isRemoteOnlyTurn}
+                                title={isRemoteOnlyTurn ? REMOTE_LOCAL_ONLY_TOOLTIP : "打包全部图层 (.zip)"}
+                                onClick={() => {
+                                  if (isRemoteOnlyTurn) return;
                                   void handleDownload(
                                     `/api/v1/nano-banana/sessions/${encodeURIComponent(activeSessionId)}/turns/${encodeURIComponent(turn.id)}/layers.zip`,
                                     `${turn.id}_layers.zip`,
-                                  )
-                                }
-                                className="ml-auto inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--accent)]/35 bg-[var(--accent-tint)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--accent)] hover:opacity-90"
+                                  );
+                                }}
+                                className="ml-auto inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--accent)]/35 bg-[var(--accent-tint)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--accent)] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
                               >
                                 <Archive size={12} /> 打包全部图层 (.zip)
                               </button>
@@ -2074,36 +2222,59 @@ export function NanoBananaStudio({
                         <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11.5px]">
                           <button
                             type="button"
+                            disabled={isRemoteOnlyTurn}
+                            title={isRemoteOnlyTurn ? REMOTE_LOCAL_ONLY_TOOLTIP : undefined}
                             onClick={() => handleRefineTurn(turn)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--sep-hairline)] px-2 py-1 hover:bg-black/[0.04]"
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--sep-hairline)] px-2 py-1 hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <Wand2 size={12} /> 精修
                           </button>
                           <button
                             type="button"
+                            disabled={isRemoteOnlyTurn}
+                            title={isRemoteOnlyTurn ? REMOTE_LOCAL_ONLY_TOOLTIP : undefined}
                             onClick={() => handleOpenMaskForTurn(turn)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--sep-hairline)] px-2 py-1 hover:bg-black/[0.04]"
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--sep-hairline)] px-2 py-1 hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <Paintbrush size={12} /> 蒙版重绘
                           </button>
                           <button
                             type="button"
+                            disabled={isRemoteOnlyTurn}
+                            title={isRemoteOnlyTurn ? REMOTE_LOCAL_ONLY_TOOLTIP : undefined}
                             onClick={() => handleUpscaleTurn(turn)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--sep-hairline)] px-2 py-1 hover:bg-black/[0.04]"
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--sep-hairline)] px-2 py-1 hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <Maximize2 size={12} /> 超分
                           </button>
                           <button
                             type="button"
+                            disabled={isRemoteOnlyTurn}
+                            title={isRemoteOnlyTurn ? REMOTE_LOCAL_ONLY_TOOLTIP : undefined}
                             onClick={() => handleDecomposeTurn(turn)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--sep-hairline)] px-2 py-1 hover:bg-black/[0.04]"
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--sep-hairline)] px-2 py-1 hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <Layers size={12} /> 拆层导出
                           </button>
+                          {isRemoteOnlyTurn &&
+                            !(Array.isArray(turn.layer_urls) && turn.layer_urls.length > 1) &&
+                            (turn.layer_count ?? 0) > 1 && (
+                              <button
+                                type="button"
+                                data-testid={`nb-download-layers-zip-${turn.id}`}
+                                disabled
+                                title={REMOTE_LOCAL_ONLY_TOOLTIP}
+                                className="inline-flex items-center gap-1 rounded-lg border border-[var(--sep-hairline)] px-2 py-1 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                <Archive size={12} /> 打包全部图层 (.zip)
+                              </button>
+                            )}
                           <button
                             type="button"
+                            disabled={isRemoteOnlyTurn}
+                            title={isRemoteOnlyTurn ? REMOTE_LOCAL_ONLY_TOOLTIP : undefined}
                             onClick={() => void handleSetStyleAnchor(turn)}
-                            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 transition-colors ${
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                               styleAnchor?.turn_id === turn.id
                                 ? "border-[var(--accent)]/40 bg-[var(--accent-tint)] font-medium text-[var(--accent)]"
                                 : "border-[var(--sep-hairline)] hover:bg-black/[0.04]"
@@ -2113,19 +2284,27 @@ export function NanoBananaStudio({
                           </button>
                           <button
                             type="button"
+                            disabled={isRemoteOnlyTurn}
+                            title={isRemoteOnlyTurn ? REMOTE_LOCAL_ONLY_TOOLTIP : undefined}
                             onClick={() => handleImageToVideo(turn, "i2v")}
-                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--sep-hairline)] px-2 py-1 hover:bg-black/[0.04]"
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--sep-hairline)] px-2 py-1 hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <Video size={12} /> 转视频
                           </button>
-                          {turn.source_before_path && turn.source_before_url && (
+                          {((turn.source_before_path && turn.source_before_url) ||
+                            (isRemoteOnlyTurn && turn.source_before_url)) && (
                             <button
                               type="button"
-                              disabled={Boolean(turn.project_id) && turn.project_id !== activeProjectId}
+                              disabled={
+                                isRemoteOnlyTurn ||
+                                (Boolean(turn.project_id) && turn.project_id !== activeProjectId)
+                              }
                               title={
-                                turn.project_id && turn.project_id !== activeProjectId
-                                  ? "请切回原工程再生成现状→方案视频"
-                                  : "使用现状底图与方案图生成首尾帧过渡视频"
+                                isRemoteOnlyTurn
+                                  ? REMOTE_LOCAL_ONLY_TOOLTIP
+                                  : turn.project_id && turn.project_id !== activeProjectId
+                                    ? "请切回原工程再生成现状→方案视频"
+                                    : "使用现状底图与方案图生成首尾帧过渡视频"
                               }
                               onClick={() => handleBeforeAfterVideoTurn(turn)}
                               className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent)]/35 bg-[var(--accent-tint)] px-2 py-1 font-medium text-[var(--accent)] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
@@ -2135,28 +2314,42 @@ export function NanoBananaStudio({
                           )}
                           <button
                             type="button"
+                            disabled={isRemoteOnlyTurn}
+                            title={isRemoteOnlyTurn ? REMOTE_LOCAL_ONLY_TOOLTIP : undefined}
                             onClick={() => handleImageToVideo(turn, "first")}
-                            className="rounded-lg border border-[var(--sep-hairline)] px-2 py-1 hover:bg-black/[0.04]"
+                            className="rounded-lg border border-[var(--sep-hairline)] px-2 py-1 hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             设为首帧
                           </button>
                           <button
                             type="button"
+                            disabled={isRemoteOnlyTurn}
+                            title={isRemoteOnlyTurn ? REMOTE_LOCAL_ONLY_TOOLTIP : undefined}
                             onClick={() => handleImageToVideo(turn, "last")}
-                            className="rounded-lg border border-[var(--sep-hairline)] px-2 py-1 hover:bg-black/[0.04]"
+                            className="rounded-lg border border-[var(--sep-hairline)] px-2 py-1 hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             设为尾帧
                           </button>
-                          {!turn.project_id && (
+                          {!turn.project_id && !isRemoteOnlyTurn && (
                             <span className="text-[11px] text-[var(--label-secondary)]">
                               历史图未绑定工程 · 目标 {activeProjectId} / {lockedTargetPlot?.name || "待锁定"}
                             </span>
                           )}
                           <button
                             type="button"
-                            disabled={!!turn.project_id && turn.project_id !== activeProjectId}
-                            title={turn.project_id && turn.project_id !== activeProjectId ? "请切回原工程再送至卷帘" :
-                              lockedTargetPlot?.name ? (turn.source_before_url ? "同步前后对比：" : "送至卷帘：") + lockedTargetPlot.name : "请先锁定目标地块"}
+                            disabled={
+                              isRemoteOnlyTurn ||
+                              (!!turn.project_id && turn.project_id !== activeProjectId)
+                            }
+                            title={
+                              isRemoteOnlyTurn
+                                ? REMOTE_LOCAL_ONLY_TOOLTIP
+                                : turn.project_id && turn.project_id !== activeProjectId
+                                  ? "请切回原工程再送至卷帘"
+                                  : lockedTargetPlot?.name
+                                    ? (turn.source_before_url ? "同步前后对比：" : "送至卷帘：") + lockedTargetPlot.name
+                                    : "请先锁定目标地块"
+                            }
                             onClick={() => void handleSendToStage10(turn)}
                             className="inline-flex items-center gap-1 rounded-lg border border-[var(--sep-hairline)] px-2 py-1 hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-50"
                           >
@@ -2165,13 +2358,16 @@ export function NanoBananaStudio({
                           <button
                             type="button"
                             disabled={
+                              isRemoteOnlyTurn ||
                               sendingAtlasTurnId === turn.id ||
                               (Boolean(turn.project_id) && turn.project_id !== activeProjectId)
                             }
                             title={
-                              turn.project_id && turn.project_id !== activeProjectId
-                                ? "请切回原工程再送入 A3 展板"
-                                : "送入导则与交付 · A3 图册拼装"
+                              isRemoteOnlyTurn
+                                ? REMOTE_LOCAL_ONLY_TOOLTIP
+                                : turn.project_id && turn.project_id !== activeProjectId
+                                  ? "请切回原工程再送入 A3 展板"
+                                  : "送入导则与交付 · A3 图册拼装"
                             }
                             onClick={() => void handleSendToAtlas(turn)}
                             className="inline-flex items-center gap-1 rounded-lg border border-[var(--sep-hairline)] px-2 py-1 hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-50"
@@ -2194,14 +2390,33 @@ export function NanoBananaStudio({
                           )}
                           <button
                             type="button"
-                            onClick={() => void handleDownload(turn.original_url || turn.image_url || "")}
+                            data-testid={`nb-download-turn-${turn.id}`}
+                            onClick={() =>
+                              void handleDownload(
+                                turn.original_url || turn.image_url || "",
+                                isRemoteOnlyTurn ? `${turn.id}_preview.webp` : undefined,
+                              )
+                            }
                             className="ml-auto inline-flex items-center gap-1 rounded-lg border border-[var(--sep-hairline)] px-2 py-1 hover:bg-black/[0.04]"
                           >
-                            <Download size={12} /> 下载
+                            <Download size={12} /> {isRemoteOnlyTurn ? "下载预览图" : "下载"}
                           </button>
                         </div>
                       </div>
                     )}
+
+                    {/* Remote-only video metadata placeholder */}
+                    {turn.kind === "video" &&
+                      isRemoteOnlyTurn &&
+                      !turn.video_url &&
+                      turn.status !== "pending" &&
+                      turn.status !== "failed" &&
+                      turn.status !== "interrupted" && (
+                        <div className="flex items-center gap-2 rounded-xl border border-dashed border-[var(--sep-hairline)] bg-black/[0.02] px-4 py-5 text-xs text-[var(--label-secondary)]">
+                          <Film size={15} className="shrink-0 opacity-70" />
+                          <span>原视频文件位于原生成设备（仅同步任务记录）</span>
+                        </div>
+                      )}
 
                     {/* Video output */}
                     {turn.kind === "video" && turn.video_url && (
@@ -2293,20 +2508,22 @@ export function NanoBananaStudio({
                   data-testid="nb-style-anchor-chip"
                   className="flex items-center gap-1.5 rounded-lg border border-[var(--accent)]/35 bg-[var(--accent-tint)] p-1 pr-2 text-[var(--accent)]"
                 >
-                  <button
-                    type="button"
-                    title="预览风格锚点"
-                    onClick={() => setLightboxUrl(styleAnchor.image_url)}
-                  >
-                    <img
-                      src={buildApiUrl(styleAnchor.image_url)}
-                      alt="风格锚点"
-                      className="size-9 cursor-zoom-in rounded object-cover"
-                    />
-                  </button>
-                  <div className="max-w-[96px] text-[10.5px]">
+                  {styleAnchor.image_url && (
+                    <button
+                      type="button"
+                      title="预览风格锚点"
+                      onClick={() => setLightboxUrl(styleAnchor.image_url)}
+                    >
+                      <img
+                        src={buildApiUrl(styleAnchor.image_url, true)}
+                        alt="风格锚点"
+                        className="size-9 cursor-zoom-in rounded object-cover"
+                      />
+                    </button>
+                  )}
+                  <div className="max-w-[116px] text-[10.5px]">
                     <div className="inline-flex items-center gap-1 font-semibold">
-                      <Palette size={10} /> 风格锚点
+                      <Palette size={10} /> {styleAnchor.local_asset_available === false ? "风格锚点（原设备）" : "风格锚点"}
                     </div>
                     {styleAnchor.label && (
                       <div className="truncate opacity-80">{styleAnchor.label}</div>

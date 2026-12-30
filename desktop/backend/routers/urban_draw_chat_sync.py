@@ -1342,12 +1342,13 @@ class ChatSyncCoordinator:
             with _STATE_LOCK:
                 existing_cached = _REMOTE_CACHE.get(account_key, {}).get(channel, {}).get(tid)
                 existing_ver = _CLOUD_VERSIONS.get((account_key, tid))
-            if existing_cached is not None and isinstance(sum_ver, int) and existing_ver == sum_ver:
-                # Overlay authoritative summary title in case a lightweight PATCH renamed it without bumping version
-                if summary.get("title"):
-                    existing_cached = {**existing_cached, "title": summary["title"]}
-                pulled.append(dict(existing_cached))
-                continue
+                if existing_cached is not None and isinstance(sum_ver, int) and existing_ver == sum_ver:
+                    # Overlay authoritative summary title in case a lightweight PATCH renamed it without bumping version
+                    if summary.get("title") and existing_cached.get("title") != summary["title"]:
+                        existing_cached = {**existing_cached, "title": summary["title"]}
+                        _REMOTE_CACHE[account_key][channel][tid] = existing_cached
+                    pulled.append(dict(existing_cached))
+                    continue
 
             live_auth = self._verify_auth_guard(
                 write=False,

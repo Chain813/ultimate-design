@@ -27,6 +27,7 @@ import {
   apiPost,
   apiPut,
   deleteUrbanDrawSession,
+  pullUrbanDrawChatSync,
 } from "../../services/apiClient";
 import { registerSettingsCloseGuard, useStudioStore } from "../../store/useStudioStore";
 import { hasDraft, modelRows, settingsSnapshot, type SettingsSnapshot } from "./settingsDraft";
@@ -132,6 +133,7 @@ function revealSection(e: React.FocusEvent<HTMLElement>) {
 
 export function SettingsSheet() {
   const {
+    activeProjectId,
     settingsOpen,
     setSettingsOpen,
     enginesHud,
@@ -464,6 +466,17 @@ export function SettingsSheet() {
     tone: "ok" | "warn" | "err" | "info";
     text: string;
   } | null>(null);
+  const [chatSyncPulling, setChatSyncPulling] = useState(false);
+  const [chatSyncNotice, setChatSyncNotice] = useState<string | null>(null);
+  const chatSyncSeqRef = useRef(0);
+  useEffect(() => () => {
+    chatSyncSeqRef.current++;
+  }, []);
+  useEffect(() => {
+    chatSyncSeqRef.current++;
+    setChatSyncPulling(false);
+    setChatSyncNotice(null);
+  }, [settingsOpen, urbanDrawWallet?.account_key, urbanDrawSession?.connected]);
   useEffect(() => {
     if (settingsOpen && !prevSettingsOpenRef.current) {
       settingsOpenerRef.current = document.activeElement as HTMLElement | null;
@@ -698,6 +711,9 @@ export function SettingsSheet() {
 
   const handleDisconnectUrbanDraw = async () => {
     if (urbanDrawDisconnecting) return;
+    chatSyncSeqRef.current++;
+    setChatSyncPulling(false);
+    setChatSyncNotice(null);
     setUrbanDrawDisconnecting(true);
     revision.current++;
     setImageTestFeedback(null);
@@ -724,6 +740,37 @@ export function SettingsSheet() {
       setUrbanDrawDisconnecting(false);
     }
   };
+  const handleManualChatSyncPull = async () => {
+    if (chatSyncPulling || urbanDrawDisconnecting || urbanDrawLoggingIn) return;
+    if (typeof pullUrbanDrawChatSync !== "function") return;
+    const seq = ++chatSyncSeqRef.current;
+    const expectedAccount = urbanDrawWallet?.account_key || "";
+    setChatSyncPulling(true);
+    setChatSyncNotice(null);
+    try {
+      const res = await pullUrbanDrawChatSync(activeProjectId || undefined);
+      if (seq !== chatSyncSeqRef.current) return;
+      const liveWallet = useStudioStore.getState().urbanDrawWallet;
+      if (expectedAccount && liveWallet?.account_key && liveWallet.account_key !== expectedAccount) {
+        return;
+      }
+      if (res?.status === "ok") {
+        const total = (Number(res.copilot_count) || 0) + (Number(res.studio_count) || 0);
+        setChatSyncNotice(total > 0 ? `已同步 ${total} 条云端记录` : "已是最新");
+      } else {
+        setChatSyncNotice("暂未启用云同步");
+      }
+    } catch {
+      if (seq === chatSyncSeqRef.current) {
+        setChatSyncNotice("同步失败，请稍后重试");
+      }
+    } finally {
+      if (seq === chatSyncSeqRef.current) {
+        setChatSyncPulling(false);
+      }
+    }
+  };
+
   const handleTestImageConnection = async () => {
     if (!baseline || saving.current || imageTesting) return;
     const check = revision.current;
@@ -1285,6 +1332,79 @@ export function SettingsSheet() {
                   {urbanDrawFeedback.text}
                 </div>
               )}
+              {!settingsSaving &&
+                effectiveUrbanDrawConnected &&
+                urbanDrawWallet?.connected === true &&
+                urbanDrawWallet.available === true &&
+                urbanDrawWallet.auth_mode === "device" &&
+                urbanDrawWallet.chat_cloud_enabled === true && (
+                  urbanDrawWallet.chat_sync_authorized !== true ? (
+                    <div
+                      data-testid="urbandraw-chat-sync-upgrade"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-[9px] border border-[var(--separator)] bg-[var(--surface-secondary)]/65 px-3 py-2 text-[11.5px] text-[var(--label-secondary)]"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                        <span>跨设备云同步需升级设备授权</span>
+                      </span>
+                      <AppleButton
+                        variant="tinted"
+                        size="sm"
+                        data-testid="urbandraw-upgrade-chat-sync-btn"
+                        disabled={!baseline || settingsSaving || urbanDrawLoggingIn || urbanDrawDisconnecting}
+                        onClick={() => void handleUrbanDrawOneClickLogin()}
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        <span>重新授权开启云同步</span>
+                      </AppleButton>
+                    </div>
+                  ) : (
+                    <div
+                      data-testid="urbandraw-chat-sync-status"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-[9px] border border-[var(--separator)] bg-[var(--surface-secondary)]/65 px-3 py-1.5 text-[11.5px] text-[var(--label-secondary)]"
+                    >
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <CheckCircle2
+                          className="h-3.5 w-3.5 shrink-0"
+                          style={{
+                            color: urbanDrawWallet.chat_storage_readonly
+                              ? "var(--status-warn)"
+                              : "var(--status-ok)",
+                          }}
+                        />
+                        <span>
+                          {urbanDrawWallet.chat_storage_readonly === true
+                            ? "云同步当前为只读模式"
+                            : "云同步已开启（180天对话 / 30天预览）"}
+                        </span>
+                        {chatSyncNotice && (
+                          <span
+                            role="status"
+                            data-testid="urbandraw-chat-sync-notice"
+                            className="text-[11px] text-[var(--label-tertiary)]"
+                          >
+                            · {chatSyncNotice}
+                          </span>
+                        )}
+                      </div>
+                      <AppleButton
+                        variant="bordered"
+                        size="sm"
+                        data-testid="urbandraw-sync-now-btn"
+                        disabled={chatSyncPulling || urbanDrawWalletLoading || urbanDrawDisconnecting}
+                        onClick={() => void handleManualChatSyncPull()}
+                      >
+                        {chatSyncPulling ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <RefreshCw className="h-3 w-3" />
+                        )}
+                        <span>{chatSyncPulling ? "同步中…" : "立即同步"}</span>
+                      </AppleButton>
+                    </div>
+                  )
+                )}
+
               {!settingsSaving && !urbanDrawLoggingIn && !urbanDrawDisconnecting && (
                 urbanDrawWalletLoading ? <p role="status">正在核对账户与钱包…</p> :
                 urbanDrawWallet?.connected && urbanDrawWallet.available && urbanDrawSession &&

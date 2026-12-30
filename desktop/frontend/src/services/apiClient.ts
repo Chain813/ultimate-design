@@ -633,6 +633,42 @@ export async function getUrbanDrawWallet(): Promise<UrbanDrawWalletSummary> {
   return apiGet<UrbanDrawWalletSummary>("/api/urban-draw/wallet");
 }
 
+export interface UrbanDrawChatSyncStatus {
+  status: string;
+  enabled: boolean;
+  authorized: boolean;
+  readonly: boolean;
+  account_key: string;
+  device_id: string;
+  last_sync_at: string;
+  pending_count: number;
+  cached_copilot_threads: number;
+  cached_studio_threads: number;
+}
+
+export interface UrbanDrawChatSyncPullResponse {
+  status: string;
+  reason?: string;
+  account_key: string;
+  project_id?: string;
+  copilot_count: number;
+  studio_count: number;
+  last_sync_at?: string;
+}
+
+export async function getUrbanDrawChatSyncStatus(): Promise<UrbanDrawChatSyncStatus> {
+  return apiGet<UrbanDrawChatSyncStatus>("/api/urban-draw/chat-sync/status");
+}
+
+export async function pullUrbanDrawChatSync(
+  projectId?: string
+): Promise<UrbanDrawChatSyncPullResponse> {
+  return apiPost<UrbanDrawChatSyncPullResponse>(
+    "/api/urban-draw/chat-sync/pull",
+    projectId ? { project_id: projectId } : {}
+  );
+}
+
 export async function getUrbanDrawProducts(): Promise<UrbanDrawProductsResponse> {
   return apiGet<UrbanDrawProductsResponse>("/api/urban-draw/products");
 }

@@ -1652,3 +1652,68 @@ def test_important_5_queue_ordering_push_delete_push_and_401_wallet_revocation_f
         w_revoked = client.get("/api/urban-draw/wallet").json()
         assert w_revoked["auth_expired"] is True
         assert chat_sync._REMOTE_CACHE == {}
+
+
+def test_pull_version_match_fast_path_writes_renamed_title_back_to_remote_cache(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from desktop.backend.routers import urban_draw_chat_sync as chat_sync
+
+    _setup_isolated_env(tmp_path, monkeypatch)
+    dev_tok = _make_demo_token("ud_dev", "title_writeback_01")
+    ak = "u_7777666655554444"
+    tid = "th_stu_nb_rename_wb"
+
+    app = create_app()
+    with TestClient(app) as client:
+        _connect_device_and_authorize(client, monkeypatch, dev_token=dev_tok, account_key=ak)
+
+        with chat_sync._STATE_LOCK:
+            chat_sync._REMOTE_CACHE.setdefault(ak, {}).setdefault("desktop_studio", {})[tid] = {
+                "id": tid,
+                "channel": "desktop_studio",
+                "project_id": "proj_alpha",
+                "title": "旧画布标题",
+                "version": 3,
+                "updated_at": "2026-12-30T08:00:00Z",
+                "messages": [],
+            }
+            chat_sync._CLOUD_VERSIONS[(ak, tid)] = 3
+
+        detail_fetches = 0
+
+        def _fake_list_only(method: str, url: str, **kw):
+            nonlocal detail_fetches
+            if url.endswith("/api/chats"):
+                return _fake_httpx_response(
+                    200,
+                    {
+                        "threads": [
+                            {
+                                "id": tid,
+                                "channel": "desktop_studio",
+                                "project_id": "proj_alpha",
+                                "title": "网页端重命名后的标题",
+                                "version": 3,
+                            }
+                        ]
+                    },
+                    url=url,
+                )
+            detail_fetches += 1
+            raise AssertionError(f"Version-match fast path must not fetch detail: {method} {url}")
+
+        monkeypatch.setattr(httpx, "request", _fake_list_only)
+
+        coord = chat_sync.get_chat_sync_coordinator()
+        pulled = coord.pull_channel_threads("desktop_studio", "")
+        assert detail_fetches == 0
+        assert len(pulled) == 1
+        assert pulled[0]["title"] == "网页端重命名后的标题"
+
+        # Subsequent cache read (e.g. GET /api/v1/nano-banana/sessions) sees the written-back title too
+        with chat_sync._STATE_LOCK:
+            assert chat_sync._REMOTE_CACHE[ak]["desktop_studio"][tid]["title"] == "网页端重命名后的标题"
+        cached_sessions = coord.get_cached_studio_sessions()
+        assert len(cached_sessions) == 1
+        assert cached_sessions[0]["title"] == "网页端重命名后的标题"
