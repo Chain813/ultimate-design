@@ -399,15 +399,25 @@ def test_generate_multi_reference_images_and_refine_mode(tmp_path: Path, monkeyp
     assert "把前景行道树换成银杏" in payloads[1]["input"][0]["text"]
 
 
-def test_extract_402_details_uses_10000_micro_yuan_scale(monkeypatch) -> None:
-    engine = GeminiImageEngine(
+def test_extract_402_details_uses_10000_micro_yuan_scale(tmp_path: Path, monkeypatch) -> None:
+    from src.engines.gemini_video_engine import GeminiVideoEngine, GeminiVideoError
+
+    relay_engine = GeminiImageEngine(
         api_key="ud_live_test_key",
         base_url="https://draw.239020.xyz",
         model="gemini-nano-banana-3",
     )
+    custom_engine = GeminiImageEngine(
+        api_key="sk-custom-gateway-key",
+        base_url="https://custom-proxy.example.org",
+        model="gemini-nano-banana-3",
+    )
 
-    def _fake_402_prehold(url: str, **kwargs):
-        return _DummyResponse(
+    # 1) Relay scales prehold_micro & balance_micro using 10,000 micro_yuan = ¥1.00
+    monkeypatch.setattr(
+        requests,
+        "post",
+        lambda url, **kw: _DummyResponse(
             402,
             {
                 "error": {
@@ -418,19 +428,29 @@ def test_extract_402_details_uses_10000_micro_yuan_scale(monkeypatch) -> None:
                 }
             },
             "Payment Required",
-        )
-
-    monkeypatch.setattr(requests, "post", _fake_402_prehold)
+        ),
+    )
     with pytest.raises(GeminiImageError) as exc_info:
-        engine.generate(prompt="测试 prehold_micro 换算")
+        relay_engine.generate(prompt="测试 prehold_micro 换算")
     assert exc_info.value.status_code == 402
     assert exc_info.value.code == "insufficient_balance"
     assert exc_info.value.details["required_prehold_yuan"] == "0.45"
+    assert exc_info.value.details["balance_yuan"] == "0.12"
     assert exc_info.value.details["prehold_micro"] == 4500
     assert exc_info.value.details["balance_micro"] == 1200
 
-    def _fake_402_required(url: str, **kwargs):
-        return _DummyResponse(
+    # 2) Non-relay third-party gateway MUST NOT assume 10,000 scale on micro fields
+    with pytest.raises(GeminiImageError) as exc_custom:
+        custom_engine.generate(prompt="测试第三方网关不误缩放")
+    assert exc_custom.value.status_code == 402
+    assert "required_prehold_yuan" not in exc_custom.value.details
+    assert "balance_yuan" not in exc_custom.value.details
+
+    # 3) required_micro alone converts accurately on relay
+    monkeypatch.setattr(
+        requests,
+        "post",
+        lambda url, **kw: _DummyResponse(
             402,
             {
                 "error": {
@@ -440,13 +460,76 @@ def test_extract_402_details_uses_10000_micro_yuan_scale(monkeypatch) -> None:
                 }
             },
             "Payment Required",
-        )
-
-    monkeypatch.setattr(requests, "post", _fake_402_required)
+        ),
+    )
     with pytest.raises(GeminiImageError) as exc_req:
-        engine.generate(prompt="测试 required_micro 换算")
+        relay_engine.generate(prompt="测试 required_micro 换算")
     assert exc_req.value.status_code == 402
     assert exc_req.value.details["required_prehold_yuan"] == "1.25"
+
+    # 4) Malformed / bool / negative / float / overflow prehold_micro falls back to valid required_micro
+    for bad_prehold, good_req, expected_yuan in (
+        (True, 12500, "1.25"),
+        (False, "8000", "0.80"),
+        (-4500, 4550, "0.46"),
+        ("not-a-number", 9999, "1.00"),
+        (4500.5, 500, "0.05"),
+        (2**53, "0", "0.00"),
+    ):
+        monkeypatch.setattr(
+            requests,
+            "post",
+            lambda url, _bp=bad_prehold, _gr=good_req, **kw: _DummyResponse(
+                402,
+                {
+                    "error": {
+                        "code": "INSUFFICIENT_BALANCE",
+                        "message": "余额不足",
+                        "prehold_micro": _bp,
+                        "required_micro": _gr,
+                        "balance_micro": True,
+                    }
+                },
+                "Payment Required",
+            ),
+        )
+        with pytest.raises(GeminiImageError) as exc_fb:
+            relay_engine.generate(prompt="测试非法 prehold_micro 回退")
+        assert exc_fb.value.details["required_prehold_yuan"] == expected_yuan
+        assert "balance_yuan" not in exc_fb.value.details
+
+    # 5) Empty-body 402 fallback copy is relay-scoped
+    monkeypatch.setattr(requests, "post", lambda url, **kw: _DummyResponse(402, {}, ""))
+    with pytest.raises(GeminiImageError) as exc_empty_relay:
+        relay_engine.generate(prompt="测试空响应回退文案")
+    assert str(exc_empty_relay.value) == "账户余额不足，请先在极研充值后重试。"
+
+    with pytest.raises(GeminiImageError) as exc_empty_custom:
+        custom_engine.generate(prompt="测试非中转空响应回退文案")
+    assert str(exc_empty_custom.value) == "账户余额不足，请充值后重试。"
+
+    # 6) Video engine passes on_relay cleanly for 10,000 scale + fallback copy
+    monkeypatch.setattr(
+        "src.engines.gemini_video_engine.requests.post",
+        lambda url, **kw: _DummyResponse(
+            402,
+            {"error": {"code": "INSUFFICIENT_BALANCE", "prehold_micro": 65000, "balance_micro": 12000}},
+            "",
+        ),
+    )
+    relay_vid = GeminiVideoEngine(api_key="ud_live_test_key", base_url="https://draw.jiyan.ink")
+    with pytest.raises(GeminiVideoError) as exc_vid_relay:
+        relay_vid.generate("Aerial street walk", tmp_path / "v1.mp4")
+    assert str(exc_vid_relay.value) == "账户余额不足，请先在极研充值后重试。"
+    assert exc_vid_relay.value.details["required_prehold_yuan"] == "6.50"
+    assert exc_vid_relay.value.details["balance_yuan"] == "1.20"
+
+    custom_vid = GeminiVideoEngine(api_key="sk-custom-gateway-key", base_url="https://custom-proxy.example.org")
+    with pytest.raises(GeminiVideoError) as exc_vid_custom:
+        custom_vid.generate("Aerial street walk", tmp_path / "v2.mp4")
+    assert str(exc_vid_custom.value) == "账户余额不足，请充值后重试。"
+    assert "required_prehold_yuan" not in exc_vid_custom.value.details
+    assert "balance_yuan" not in exc_vid_custom.value.details
 
 
 def test_relay_image_generate_strips_previous_interaction_id(monkeypatch) -> None:
@@ -498,7 +581,22 @@ def test_relay_image_generate_strips_previous_interaction_id(monkeypatch) -> Non
     )
     assert "previous_interaction_id" not in payloads[-1]
 
-    # 2) Direct Google API (generativelanguage.googleapis.com + AIzaSy_test) MUST preserve previous_interaction_id
+    # 2) Single-condition relay detection (draw.jiyan.ink + ud_dev_, host-only, key-only) MUST strip
+    for base_url, api_key in (
+        ("https://draw.jiyan.ink", "ud_dev_test_key"),
+        ("https://draw.jiyan.ink", "AIzaSy_test"),
+        ("https://custom-mirror.example.org", "ud_live_test_key"),
+        ("https://custom-mirror.example.org", "ud_dev_test_key"),
+    ):
+        eng = GeminiImageEngine(api_key=api_key, base_url=base_url, model="gemini-nano-banana-3")
+        eng.generate(
+            prompt="单条件中转剥离测试",
+            generation_mode="text_only",
+            previous_interaction_id="inter_prev_single",
+        )
+        assert "previous_interaction_id" not in payloads[-1], (base_url, api_key)
+
+    # 3) Direct Google API (generativelanguage.googleapis.com + AIzaSy_test) MUST preserve previous_interaction_id
     direct_engine = GeminiImageEngine(
         api_key="AIzaSy_test",
         base_url="https://generativelanguage.googleapis.com",
@@ -527,3 +625,16 @@ def test_relay_image_generate_strips_previous_interaction_id(monkeypatch) -> Non
         previous_interaction_id="inter_prev_123",
     )
     assert payloads[-1]["previous_interaction_id"] == "inter_prev_123"
+
+    # 4) Custom non-relay third-party gateway MUST preserve previous_interaction_id
+    custom_engine = GeminiImageEngine(
+        api_key="sk-third-party-key",
+        base_url="https://custom-proxy.example.org",
+        model="gemini-nano-banana-3",
+    )
+    custom_engine.generate(
+        prompt="第三方网关保留链式调用",
+        generation_mode="text_only",
+        previous_interaction_id="inter_prev_custom",
+    )
+    assert payloads[-1]["previous_interaction_id"] == "inter_prev_custom"

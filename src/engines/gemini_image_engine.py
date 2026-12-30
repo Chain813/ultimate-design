@@ -39,6 +39,9 @@ URBAN_DRAW_RELAY_HOSTS: frozenset[str] = frozenset(
         "draw.jiyan.ink",
     }
 )
+URBAN_DRAW_MICRO_PER_YUAN = 10_000
+_MICRO_DIGITS_RE = re.compile(r"[0-9]{1,16}")
+_MAX_SAFE_MICRO = 2**53 - 1
 DEFAULT_GEMINI_IMAGE_MODEL = "gemini-nano-banana-3"
 STUDIO_DEFAULT_IMAGE_MODEL = "gemini-nano-banana-3"
 API_REVISION_HEADER = "2026-05-20"
@@ -596,7 +599,30 @@ def _extract_api_error_detail(resp: requests.Response) -> str:
     return (resp.text or "").strip()[:240]
 
 
-def _extract_402_details(resp: requests.Response, detail_text: str = "") -> dict[str, Any]:
+def _micro_to_yuan_2dp(raw: Any) -> str | None:
+    """Convert a non-negative 极研 micro_yuan integer (10,000 = ¥1.00) to a 2dp yuan string."""
+    if type(raw) is int:
+        val = raw
+    elif isinstance(raw, str):
+        cleaned = raw.strip()
+        if not _MICRO_DIGITS_RE.fullmatch(cleaned):
+            return None
+        val = int(cleaned)
+    else:
+        return None
+    if val < 0 or val > _MAX_SAFE_MICRO:
+        return None
+    cents = (val + (URBAN_DRAW_MICRO_PER_YUAN // 200)) // (URBAN_DRAW_MICRO_PER_YUAN // 100)
+    yuan, rem = divmod(cents, 100)
+    return f"{yuan}.{rem:02d}"
+
+
+def _extract_402_details(
+    resp: requests.Response,
+    detail_text: str = "",
+    *,
+    on_relay: bool = False,
+) -> dict[str, Any]:
     """Extract structured prehold / balance fields from HTTP 402 responses."""
     info: dict[str, Any] = {}
     try:
@@ -626,20 +652,20 @@ def _extract_402_details(resp: requests.Response, detail_text: str = "") -> dict
             info["required_prehold_yuan"] = str(info["prehold_yuan"])
         elif info.get("required_yuan") is not None:
             info["required_prehold_yuan"] = str(info["required_yuan"])
-        elif info.get("prehold_micro") is not None:
-            try:
-                info["required_prehold_yuan"] = f"{int(info['prehold_micro']) / 10_000:.2f}"
-            except (TypeError, ValueError):
-                pass
-        elif info.get("required_micro") is not None:
-            try:
-                info["required_prehold_yuan"] = f"{int(info['required_micro']) / 10_000:.2f}"
-            except (TypeError, ValueError):
-                pass
+        elif on_relay:
+            for micro_key in ("prehold_micro", "required_micro"):
+                converted = _micro_to_yuan_2dp(info.get(micro_key))
+                if converted is not None:
+                    info["required_prehold_yuan"] = converted
+                    break
     if "required_prehold_yuan" not in info and detail_text:
         m = re.search(r"(?:预冻结|预扣|本次需|需要|需)\s*[¥￥]\s*([0-9]+(?:\.[0-9]+)?)", detail_text)
         if m:
             info["required_prehold_yuan"] = m.group(1)
+    if "balance_yuan" not in info and on_relay:
+        converted_bal = _micro_to_yuan_2dp(info.get("balance_micro"))
+        if converted_bal is not None:
+            info["balance_yuan"] = converted_bal
     if "balance_yuan" not in info and detail_text:
         m = re.search(r"(?:当前余额|当前|余额)\s*[¥￥]\s*([0-9]+(?:\.[0-9]+)?)", detail_text)
         if m:
@@ -769,6 +795,8 @@ class GeminiImageEngine:
         req_timeout = self.timeout
         want_alpha = preserve_alpha
         on_relay = is_urban_draw_relay(self.base_url, self.api_key)
+        # 极研 enforces store: false on images, so previous_interaction_id cannot be chained on relay.
+        eff_prev_id = "" if on_relay else str(previous_interaction_id or "").strip()
 
         if norm_studio_mode == "upscale":
             if not all_refs:
@@ -837,8 +865,6 @@ class GeminiImageEngine:
             payload["response_modalities"] = ["text", "image"]
             response_format["aspect_ratio"] = safe_aspect
             response_format["image_size"] = safe_size
-            if previous_interaction_id and not on_relay:
-                payload["previous_interaction_id"] = previous_interaction_id
             req_timeout = max(req_timeout, 300.0)
 
         elif norm_studio_mode == "svg_layering":
@@ -874,8 +900,6 @@ class GeminiImageEngine:
             response_format["image_size"] = safe_size
             response_format["background"] = "auto"
             generation_config["thinking_level"] = "high"
-            if previous_interaction_id and not on_relay:
-                payload["previous_interaction_id"] = previous_interaction_id
             req_timeout = max(req_timeout, 300.0)
             want_alpha = True
 
@@ -916,8 +940,9 @@ class GeminiImageEngine:
                     want_alpha = True
             if norm_studio_mode in ("transparent", "segment") or eff_bg == "transparent":
                 req_timeout = max(req_timeout, 240.0)
-            if previous_interaction_id and not on_relay:
-                payload["previous_interaction_id"] = previous_interaction_id
+
+        if eff_prev_id and norm_studio_mode not in ("upscale", "svg_layering"):
+            payload["previous_interaction_id"] = eff_prev_id
 
         # Thinking level (when supported and not already locked by layer_decompose)
         if (
@@ -970,11 +995,12 @@ class GeminiImageEngine:
 
         if resp.status_code == 402:
             detail = _extract_api_error_detail(resp)
+            fallback_msg = "账户余额不足，请先在极研充值后重试。" if on_relay else "账户余额不足，请充值后重试。"
             raise GeminiImageError(
-                detail or "账户余额不足，请先在极研充值后重试。",
+                detail or fallback_msg,
                 status_code=402,
                 code="insufficient_balance",
-                details=_extract_402_details(resp, detail),
+                details=_extract_402_details(resp, detail, on_relay=on_relay),
             )
         if resp.status_code in (401, 403):
             detail = _extract_api_error_detail(resp)

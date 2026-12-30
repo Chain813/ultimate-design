@@ -438,11 +438,12 @@ class GeminiVideoEngine:
 
         if resp.status_code == 402:
             detail = _extract_api_error_detail(resp)
+            fallback_msg = "账户余额不足，请先在极研充值后重试。" if is_relay else "账户余额不足，请充值后重试。"
             raise GeminiVideoError(
-                detail or "账户余额不足。",
+                detail or fallback_msg,
                 status_code=402,
                 code="insufficient_balance",
-                details=_extract_402_details(resp, detail),
+                details=_extract_402_details(resp, detail, on_relay=is_relay),
             )
         if resp.status_code in (401, 403):
             detail = _extract_api_error_detail(resp)

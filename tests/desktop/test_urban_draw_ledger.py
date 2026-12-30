@@ -190,6 +190,7 @@ def test_known_wallet_contract_accepts_jiyan_site_name():
     assert ud._known_wallet_contract({}) is True
     assert ud._known_wallet_contract({"site_name": "EvilRelay"}) is False
     assert ud._known_wallet_contract({"site_name": ""}) is False
+    assert ud._known_wallet_contract({"site_name": None}) is False
 
     with account() as c:
         c.payload = {"balance_micro": 4500, "site_name": "极研"}
