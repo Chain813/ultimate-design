@@ -718,16 +718,20 @@ def test_generate_with_style_anchor_and_gis_base_orders_refs_and_injects_directi
     assert _decode_input_image(inp_multi[3]).size == (100, 80)
     assert res_multi.metadata["has_style_anchor"] is True
 
-    # refine_mode takes precedence over style anchor directive
-    engine.generate(
+    # refine_mode takes precedence over style anchor directive and must not upload anchor
+    res_refine = engine.generate(
         prompt="把天空调整为黄昏暖光",
         reference_image=gis_wm_path,
         style_anchor_image=anchor_path,
         generation_mode="gis_guided",
         refine_mode=True,
     )
+    assert len(payloads[2]["input"]) == 2
+    assert payloads[2]["input"][1]["type"] == "image"
+    assert _decode_input_image(payloads[2]["input"][1]).size == (160, 120)
     assert "微调" in payloads[2]["input"][0]["text"]
     assert "把天空调整为黄昏暖光" in payloads[2]["input"][0]["text"]
+    assert res_refine.metadata["has_style_anchor"] is False
 
 
 def test_generate_with_style_anchor_text_only_attaches_anchor_as_image_1(
@@ -824,3 +828,115 @@ def test_generate_with_style_anchor_deduplicates_same_path_and_ignores_in_upscal
     assert inp_up[0]["type"] == "image"
     assert _decode_input_image(inp_up[0]).size == (180, 120)
     assert res_up.metadata["has_style_anchor"] is False
+
+
+def test_generate_with_style_anchor_edge_cases_dedup_max_refs_and_other_modes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    payloads: list[dict[str, Any]] = []
+    out_b64 = _make_sample_png_b64((95, 145, 195), (160, 90))
+
+    def _fake_post(url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: float):
+        payloads.append(json)
+        return _DummyResponse(
+            200,
+            {"id": f"inter_edge_{len(payloads)}", "output_image": {"mime_type": "image/png", "data": out_b64}},
+        )
+
+    monkeypatch.setattr(requests, "post", _fake_post)
+    engine = GeminiImageEngine(api_key="sk-test-unit-key", model="gemini-nano-banana-3")
+
+    # 1) PIL.Image identity dedup & bytes/bytearray value dedup & empty bytes treated as unset
+    pil_base = Image.new("RGB", (110, 90), (150, 160, 170))
+    res_pil_same = engine.generate(
+        prompt="同 PIL 实例不重复",
+        reference_image=pil_base,
+        style_anchor_image=pil_base,
+        generation_mode="gis_guided",
+        verbatim_prompt=True,
+    )
+    assert len(payloads[-1]["input"]) == 2
+    assert res_pil_same.metadata["has_style_anchor"] is False
+
+    buf = BytesIO()
+    pil_base.save(buf, format="PNG")
+    raw_bytes = buf.getvalue()
+    res_bytes_same = engine.generate(
+        prompt="同 bytes/bytearray 不重复",
+        reference_image=raw_bytes,
+        style_anchor_image=bytearray(raw_bytes),
+        generation_mode="gis_guided",
+        verbatim_prompt=True,
+    )
+    assert len(payloads[-1]["input"]) == 2
+    assert res_bytes_same.metadata["has_style_anchor"] is False
+
+    res_empty_bytes = engine.generate(
+        prompt="空字节锚点视作未设置",
+        reference_image=None,
+        style_anchor_image=b"",
+        generation_mode="text_only",
+        verbatim_prompt=True,
+    )
+    assert len(payloads[-1]["input"]) == 1
+    assert res_empty_bytes.metadata["has_style_anchor"] is False
+
+    res_empty_ba = engine.generate(
+        prompt="空 bytearray 锚点视作未设置",
+        reference_image=None,
+        style_anchor_image=bytearray(),
+        generation_mode="text_only",
+        verbatim_prompt=True,
+    )
+    assert len(payloads[-1]["input"]) == 1
+    assert res_empty_ba.metadata["has_style_anchor"] is False
+
+    # 2) max_refs=14 boundary: 14 distinct refs + distinct anchor -> capped at 14 images with anchor at index 1
+    ref_paths: list[Path] = []
+    for idx in range(14):
+        p = tmp_path / f"ref14_{idx}.png"
+        Image.new("RGB", (80 + idx, 60), (idx * 15, 100, 180)).save(p, "PNG")
+        ref_paths.append(p)
+    anchor_14 = tmp_path / "anchor_14.png"
+    Image.new("RGB", (123, 77), (210, 70, 30)).save(anchor_14, "PNG")
+
+    res_max = engine.generate(
+        prompt="满额 14 参考图时锚点置入图 2 且总数截断至 14",
+        reference_image=ref_paths[0],
+        reference_images=ref_paths[1:],
+        style_anchor_image=anchor_14,
+        generation_mode="gis_guided",
+        verbatim_prompt=True,
+    )
+    img_blocks_max = [b for b in payloads[-1]["input"] if b["type"] == "image"]
+    assert len(img_blocks_max) == 14
+    assert _decode_input_image(img_blocks_max[0]).size == (80, 60)
+    assert _decode_input_image(img_blocks_max[1]).size == (123, 77)
+    assert _decode_input_image(img_blocks_max[2]).size == (81, 60)
+    assert res_max.metadata["has_style_anchor"] is True
+
+    # 3) Non-generate studio modes must ignore style_anchor_image and report has_style_anchor is False
+    base_path = ref_paths[0]
+    mask_img = Image.new("RGB", (80, 60), (255, 255, 255))
+
+    res_inpaint = engine.generate(
+        prompt="仅重绘局部天空",
+        reference_image=base_path,
+        mask_image=mask_img,
+        style_anchor_image=anchor_14,
+        studio_mode="inpaint",
+    )
+    assert len([b for b in payloads[-1]["input"] if b["type"] == "image"]) == 2
+    assert res_inpaint.metadata["has_style_anchor"] is False
+
+    for mode_name in ("transparent", "segment", "layer_decompose", "svg_layering"):
+        res_mode = engine.generate(
+            prompt=f"测试 {mode_name} 模式忽略风格锚点",
+            reference_image=base_path,
+            style_anchor_image=anchor_14,
+            studio_mode=mode_name,
+        )
+        img_blocks_mode = [b for b in payloads[-1]["input"] if b["type"] == "image"]
+        assert len(img_blocks_mode) == 1, mode_name
+        assert _decode_input_image(img_blocks_mode[0]).size == (80, 60), mode_name
+        assert res_mode.metadata["has_style_anchor"] is False, mode_name

@@ -439,6 +439,16 @@ def _normalize_ref_path_key(item: Any) -> str | None:
     return str(p)
 
 
+def _is_same_ref(a: Any, b: Any, a_key: str | None = None) -> bool:
+    if a is b:
+        return True
+    if a_key is not None:
+        b_key = _normalize_ref_path_key(b)
+        if b_key is not None and a_key == b_key:
+            return True
+    return isinstance(a, (bytes, bytearray)) and isinstance(b, (bytes, bytearray)) and a == b
+
+
 def _build_urban_planning_prompt(
     prompt: str,
     generation_mode: str,
@@ -802,6 +812,8 @@ class GeminiImageEngine:
                 continue
             if isinstance(item, str) and not item.strip():
                 continue
+            if isinstance(item, (bytes, bytearray)) and len(item) == 0:
+                continue
             norm = _normalize_ref_path_key(item)
             if norm is not None:
                 if norm in seen_paths:
@@ -941,37 +953,19 @@ class GeminiImageEngine:
                 if (
                     style_anchor_image is None
                     or (isinstance(style_anchor_image, str) and not style_anchor_image.strip())
+                    or (isinstance(style_anchor_image, (bytes, bytearray)) and len(style_anchor_image) == 0)
                 )
                 else style_anchor_image
             )
-            if norm_studio_mode == "generate" and clean_anchor is not None:
+            if norm_studio_mode == "generate" and clean_anchor is not None and not (refine_mode and has_geometry_ref):
                 anchor_key = _normalize_ref_path_key(clean_anchor)
                 if has_geometry_ref:
-                    base_key = _normalize_ref_path_key(effective_refs[0])
-                    is_same_as_base = (
-                        (anchor_key is not None and base_key is not None and anchor_key == base_key)
-                        or (clean_anchor is effective_refs[0])
-                        or (
-                            isinstance(clean_anchor, bytes)
-                            and isinstance(effective_refs[0], bytes)
-                            and clean_anchor == effective_refs[0]
-                        )
-                    )
-                    if not is_same_as_base and max_refs >= 2:
-                        remaining_refs: list[Path | str | Image.Image | bytes] = []
-                        for extra_ref in effective_refs[1:]:
-                            extra_key = _normalize_ref_path_key(extra_ref)
-                            if (
-                                (anchor_key is not None and extra_key is not None and anchor_key == extra_key)
-                                or (extra_ref is clean_anchor)
-                                or (
-                                    isinstance(clean_anchor, bytes)
-                                    and isinstance(extra_ref, bytes)
-                                    and clean_anchor == extra_ref
-                                )
-                            ):
-                                continue
-                            remaining_refs.append(extra_ref)
+                    if not _is_same_ref(clean_anchor, effective_refs[0], anchor_key) and max_refs >= 2:
+                        remaining_refs = [
+                            extra_ref
+                            for extra_ref in effective_refs[1:]
+                            if not _is_same_ref(clean_anchor, extra_ref, anchor_key)
+                        ]
                         effective_refs = [effective_refs[0], clean_anchor, *remaining_refs][:max_refs]
                         anchor_attached_at = 1
                         anchor_used = True
