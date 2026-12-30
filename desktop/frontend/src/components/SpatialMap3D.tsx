@@ -9,10 +9,13 @@ import {
   AlertTriangle,
   ArrowRight,
   Box,
+  Camera,
   Check,
   ChevronDown,
   ChevronUp,
+  Eye,
   Layers,
+  Loader2,
   Minus,
   Plus,
   Lock,
@@ -459,6 +462,70 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   const visibleLayers = useMemo(() => ({ ...configured, syntax: configured.syntax && !!stamp }),
     [configured,stamp]);
 
+  // WYSIWYG 3D white-model shutter capture mode
+  const [whiteModelCaptureMode, setWhiteModelCaptureMode] = useState(false);
+  const [capturingMapShot, setCapturingMapShot] = useState(false);
+  const [captureError, setCaptureError] = useState<string | null>(null);
+  const captureSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (paused) {
+      captureSeqRef.current += 1;
+      setWhiteModelCaptureMode(false);
+      setCapturingMapShot(false);
+      setCaptureError(null);
+    }
+  }, [paused]);
+
+  useEffect(() => {
+    captureSeqRef.current += 1;
+    setWhiteModelCaptureMode(false);
+    setCapturingMapShot(false);
+    setCaptureError(null);
+  }, [activeProjectId]);
+
+  useEffect(() => {
+    return () => {
+      captureSeqRef.current += 1;
+    };
+  }, []);
+
+  const renderVisibleLayers = useMemo(() => {
+    if (!whiteModelCaptureMode) return visibleLayers;
+    return {
+      ...visibleLayers,
+      syntax: false,
+      gvi: false,
+      poi: false,
+      traffic: false,
+      landuse: false,
+      buildings: true,
+      roads: true,
+      water: true,
+      boundary: true,
+      plots: true,
+    };
+  }, [visibleLayers, whiteModelCaptureMode]);
+
+  const renderStyles = useMemo(() => {
+    if (!whiteModelCaptureMode) return styles;
+    return {
+      ...styles,
+      buildings: styles.buildings
+        ? { ...styles.buildings, color: null, rgb: undefined, opacity: 1 }
+        : undefined,
+      plots: styles.plots
+        ? { ...styles.plots, color: null, rgb: undefined, opacity: 1 }
+        : undefined,
+      roads: styles.roads
+        ? { ...styles.roads, color: null, rgb: undefined, opacity: 1 }
+        : undefined,
+      water: styles.water
+        ? { ...styles.water, color: null, rgb: undefined, opacity: 1 }
+        : undefined,
+    };
+  }, [styles, whiteModelCaptureMode]);
+
   // Solar, Space Syntax, Regulatory Envelope & Interactive Height / Drawing states
   const [solarHour, setSolarHour] = useState<number>(14.5);
   const [solarSeason, setSolarSeason] = useState<SolarSeasonKey>("great_cold");
@@ -599,6 +666,15 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     }
   }, [mapDrawMode, activeProjectId]);
 
+  useEffect(() => {
+    if (drawingMode || harnessOpen || analysisOpen) {
+      captureSeqRef.current += 1;
+      setWhiteModelCaptureMode(false);
+      setCapturingMapShot(false);
+      setCaptureError(null);
+    }
+  }, [drawingMode, harnessOpen, analysisOpen]);
+
   // Boundary draft controls never write GIS data, submit or change the active plot.
   const draftPose = useRef<{ projectId: string; pitch: number; bearing: number } | null>(null);
   useLayoutEffect(() => { draftPose.current = null; }, [activeProjectId, mapDrawMode]);
@@ -639,9 +715,9 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   } | null>(null);
 
   const layerKey = JSON.stringify([activeProjectId, mvtRevision]);
-  const gvi = useOptionalLayer("gvi", layerKey, !paused && visibleLayers.gvi);
-  const poi = useOptionalLayer("poi", layerKey, !paused && visibleLayers.poi);
-  const traffic = useOptionalLayer("traffic", layerKey, !paused && visibleLayers.traffic);
+  const gvi = useOptionalLayer("gvi", layerKey, !paused && renderVisibleLayers.gvi);
+  const poi = useOptionalLayer("poi", layerKey, !paused && renderVisibleLayers.poi);
+  const traffic = useOptionalLayer("traffic", layerKey, !paused && renderVisibleLayers.traffic);
   const binaryCache = useMemo(() => ({ gvi: gvi.data, poi: poi.data, traffic: traffic.data }),
     [gvi.data, poi.data, traffic.data]);
   const binaryStatus = useMemo(() => ({ gvi: gvi.status, poi: poi.status, traffic: traffic.status }),
@@ -652,10 +728,26 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   }, [propSyntaxMetric,activeProjectId]);
 
   const syntaxOwner = useMemo(()=>({project:activeProjectId,stamp}),[activeProjectId,stamp]);
-  const mvtSettingsRef = useRef({ syntaxMetric, visibleLayers, styles, mvtRevision, showOsmContext, syntaxOwner });
+  const mvtSettingsRef = useRef({
+    syntaxMetric,
+    visibleLayers: renderVisibleLayers,
+    styles: renderStyles,
+    mvtRevision,
+    showOsmContext,
+    syntaxOwner,
+    whiteModelCaptureMode,
+  });
   useLayoutEffect(() => {
-    mvtSettingsRef.current = { syntaxMetric, visibleLayers, styles, mvtRevision, showOsmContext, syntaxOwner };
-  }, [syntaxMetric, visibleLayers, styles, mvtRevision, showOsmContext, syntaxOwner]);
+    mvtSettingsRef.current = {
+      syntaxMetric,
+      visibleLayers: renderVisibleLayers,
+      styles: renderStyles,
+      mvtRevision,
+      showOsmContext,
+      syntaxOwner,
+      whiteModelCaptureMode,
+    };
+  }, [syntaxMetric, renderVisibleLayers, renderStyles, mvtRevision, showOsmContext, syntaxOwner, whiteModelCaptureMode]);
 
   const syncSatelliteBasemap = useCallback((map: maplibregl.Map, enabled: boolean) => {
     const imgLayerId = "ud-basemap-satellite-img";
@@ -731,7 +823,14 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   // Mount MVT sources once per project/revision. Layer changes only update the existing style.
   const attachLocalMvtLayers = useCallback(
     (map: maplibregl.Map, styleOnly = false) => {
-      const { syntaxMetric, visibleLayers, styles, mvtRevision: rev, showOsmContext: incOsm } = mvtSettingsRef.current;
+      const {
+        syntaxMetric,
+        visibleLayers,
+        styles,
+        mvtRevision: rev,
+        showOsmContext: incOsm,
+        whiteModelCaptureMode: captureWhite,
+      } = mvtSettingsRef.current;
       const mvtConfigs: Array<{
         sourceId: string;
         layerName: string;
@@ -748,7 +847,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             source: "ud-mvt-water",
             "source-layer": "water",
             paint: {
-              "fill-color": "#93c5fd",
+              "fill-color": captureWhite ? "#dbeafe" : "#93c5fd",
               "fill-opacity": 0.72,
             },
           },
@@ -783,12 +882,14 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             source: "ud-mvt-roads",
             "source-layer": "roads",
             paint: {
-              "line-color": [
-                "case",
-                ["==", ["get", "data_source"], "osm_context"],
-                "#cbd5e1",
-                "#64748b",
-              ] as any,
+              "line-color": captureWhite
+                ? "#cbd5e1"
+                : ([
+                    "case",
+                    ["==", ["get", "data_source"], "osm_context"],
+                    "#cbd5e1",
+                    "#64748b",
+                  ] as any),
               "line-width": [
                 "interpolate",
                 ["linear"],
@@ -858,7 +959,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             "source-layer": "buildings",
             filter: ["==", ["get", "data_source"], "osm_context"] as any,
             paint: {
-              "fill-extrusion-color": "#e2e8f0",
+              "fill-extrusion-color": captureWhite ? "#f1f5f9" : "#e2e8f0",
               "fill-extrusion-height": [
                 "case",
                 [">", ["to-number", ["get", "height_m"], 0], 0],
@@ -868,7 +969,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
                 12,
               ] as any,
               "fill-extrusion-base": 0,
-              "fill-extrusion-opacity": 0.48,
+              "fill-extrusion-opacity": captureWhite ? 0.72 : 0.48,
             },
           },
         },
@@ -883,36 +984,38 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             "source-layer": "buildings",
             filter: ["!=", ["get", "data_source"], "osm_context"] as any,
             paint: {
-              "fill-extrusion-color": [
-                "case",
-                [
-                  "any",
-                  ["==", ["get", "is_historical"], true],
-                  ["==", ["get", "is_historical"], 1],
-                  ["==", ["get", "is_historical"], "1"],
-                ],
-                "#d97706",
-                [
-                  "interpolate",
-                  ["linear"],
-                  [
+              "fill-extrusion-color": captureWhite
+                ? "#f8fafc"
+                : ([
                     "case",
-                    [">", ["to-number", ["get", "height_m"], 0], 0],
-                    ["to-number", ["get", "height_m"], 12],
-                    [">", ["to-number", ["get", "floor"], 0], 0],
-                    ["*", ["to-number", ["get", "floor"], 3], 3.2],
-                    12,
-                  ],
-                  0,
-                  "#e2e8f0",
-                  24,
-                  "#cbd5e1",
-                  60,
-                  "#93c5fd",
-                  110,
-                  "#3b82f6",
-                ],
-              ] as any,
+                    [
+                      "any",
+                      ["==", ["get", "is_historical"], true],
+                      ["==", ["get", "is_historical"], 1],
+                      ["==", ["get", "is_historical"], "1"],
+                    ],
+                    "#d97706",
+                    [
+                      "interpolate",
+                      ["linear"],
+                      [
+                        "case",
+                        [">", ["to-number", ["get", "height_m"], 0], 0],
+                        ["to-number", ["get", "height_m"], 12],
+                        [">", ["to-number", ["get", "floor"], 0], 0],
+                        ["*", ["to-number", ["get", "floor"], 3], 3.2],
+                        12,
+                      ],
+                      0,
+                      "#e2e8f0",
+                      24,
+                      "#cbd5e1",
+                      60,
+                      "#93c5fd",
+                      110,
+                      "#3b82f6",
+                    ],
+                  ] as any),
               "fill-extrusion-height": [
                 "case",
                 [">", ["to-number", ["get", "height_m"], 0], 0],
@@ -922,7 +1025,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
                 12,
               ] as any,
               "fill-extrusion-base": 0,
-              "fill-extrusion-opacity": 0.88,
+              "fill-extrusion-opacity": captureWhite ? 0.96 : 0.88,
             },
           },
         },
@@ -976,6 +1079,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       pitch: initialPitch,
       bearing: -14,
       attributionControl: false,
+      canvasContextAttributes: { preserveDrawingBuffer: true, antialias: true },
     });
 
     if (isOfflineEnv) {
@@ -1136,8 +1240,8 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapLoaded) return;
-    syncSatelliteBasemap(map, satelliteBasemap);
-  }, [satelliteBasemap, mapLoaded, syncSatelliteBasemap]);
+    syncSatelliteBasemap(map, satelliteBasemap && !whiteModelCaptureMode);
+  }, [satelliteBasemap, whiteModelCaptureMode, mapLoaded, syncSatelliteBasemap]);
 
   const frame = useMemo(() => projectFrame(activeProjectId,projectViewport), [activeProjectId,projectViewport]);
   const lastFrame = useRef("");
@@ -1169,6 +1273,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     styles: unknown;
     visibleLayers: unknown;
     syntaxMetric: unknown;
+    whiteModelCaptureMode: boolean;
     attach: unknown;
   } | null>(null);
   useEffect(() => {
@@ -1178,16 +1283,24 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     if (
       prev &&
       prev.map === map &&
-      prev.styles === styles &&
-      prev.visibleLayers === visibleLayers &&
+      prev.styles === renderStyles &&
+      prev.visibleLayers === renderVisibleLayers &&
       prev.syntaxMetric === syntaxMetric &&
+      prev.whiteModelCaptureMode === whiteModelCaptureMode &&
       prev.attach === attachLocalMvtLayers
     ) {
       return;
     }
-    lastMvtStyleRef.current = { map, styles, visibleLayers, syntaxMetric, attach: attachLocalMvtLayers };
+    lastMvtStyleRef.current = {
+      map,
+      styles: renderStyles,
+      visibleLayers: renderVisibleLayers,
+      syntaxMetric,
+      whiteModelCaptureMode,
+      attach: attachLocalMvtLayers,
+    };
     attachLocalMvtLayers(map, true);
-  }, [styles, visibleLayers, syntaxMetric, mapLoaded, paused, attachLocalMvtLayers]);
+  }, [renderStyles, renderVisibleLayers, syntaxMetric, whiteModelCaptureMode, mapLoaded, paused, attachLocalMvtLayers]);
 
   // Smooth camera flyTo + inspector feedback pulse when selectedPlotId changes
   const canFocusSelection = !paused && (!stageHud || mapLoaded);
@@ -1291,8 +1404,9 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     projectOverlays.layers,
     projectOverlays.shapes,
     live, liveStyle, showLive,
-    visibleLayers,
-    styles,
+    renderVisibleLayers,
+    renderStyles,
+    whiteModelCaptureMode,
     boundaryGeojson,
     fusedPlotsGeojson,
     massingGeojson,
@@ -1338,9 +1452,9 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     ) return;
 
     const layers: any[] = [];
-    const plotRgb = styles.plots?.rgb;
+    const plotRgb = renderStyles.plots?.rgb;
     // 1. Study Scope Red Boundary Layer
-    if (visibleLayers.boundary && boundaryGeojson?.features?.length) {
+    if (renderVisibleLayers.boundary && boundaryGeojson?.features?.length) {
       layers.push(
         new GeoJsonLayer({
           id: "ud-deck-boundary",
@@ -1348,26 +1462,26 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           filled: false,
           stroked: true,
           lineWidthMinPixels: 2.4,
-          getLineColor: [...(styles.boundary?.rgb ?? [225, 29, 72]), 225],
-          opacity: styles.boundary?.opacity ?? 1,
+          getLineColor: [...(renderStyles.boundary?.rgb ?? [225, 29, 72]), 225],
+          opacity: renderStyles.boundary?.opacity ?? 1,
           pickable: false,
         })
       );
     }
 
     // 2. Interactive Parametric Plots Layer (Custom Height + Landuse Coloring + Live Drag)
-    if (visibleLayers.plots && fusedPlotsGeojson?.features?.length) {
+    if (renderVisibleLayers.plots && fusedPlotsGeojson?.features?.length) {
       layers.push(
         new GeoJsonLayer({
           id: "ud-deck-fused-plots",
-          opacity: styles.plots?.opacity ?? 1,
+          opacity: renderStyles.plots?.opacity ?? 1,
           data: fusedPlotsGeojson as any,
-          pickable: !drawingMode,
+          pickable: !drawingMode && !whiteModelCaptureMode,
           stroked: true,
           filled: true,
           extruded: true,
-          wireframe: true,
-          lineWidthMinPixels: 2,
+          wireframe: !whiteModelCaptureMode,
+          lineWidthMinPixels: whiteModelCaptureMode ? 1.2 : 2,
           transitions: {
             getElevation: { duration: 240 },
             getFillColor: { duration: 220 },
@@ -1394,6 +1508,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             return isLocked ? 22 : isSelected ? 17 : 9;
           },
           getFillColor: (f: any) => {
+            if (whiteModelCaptureMode) return [248, 250, 252, 255];
             const props = f?.properties || {};
             const pid = String(props.plot_id ?? props.id ?? f?.id ?? "");
             const live = liveHeightMap[pid];
@@ -1415,6 +1530,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             return [0, 113, 227, 84];
           },
           getLineColor: (f: any) => {
+            if (whiteModelCaptureMode) return [148, 163, 184, 185];
             const props = f?.properties || {};
             const pid = String(props.plot_id ?? props.id ?? f?.id ?? "");
             const live = liveHeightMap[pid];
@@ -1429,14 +1545,16 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           },
           updateTriggers: {
             getFillColor: [
-              styles.plots?.color,
+              whiteModelCaptureMode,
+              renderStyles.plots?.color,
               effectiveSelectedPlotId,
               lockedTargetPlot?.plot_id,
               colorByLanduse,
               liveHeightSignature,
             ],
             getLineColor: [
-              styles.plots?.color,
+              whiteModelCaptureMode,
+              renderStyles.plots?.color,
               effectiveSelectedPlotId,
               lockedTargetPlot?.plot_id,
               liveHeightSignature,
@@ -1492,7 +1610,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     }
 
     // 2B. Stepped Tower Massing Layer (above podium) + Regulatory Height Limit Envelope Box
-    if (visibleLayers.plots && massingGeojson?.features?.length) {
+    if (renderVisibleLayers.plots && massingGeojson?.features?.length) {
       const towerFeatures = massingGeojson.features.filter((ft: any) => {
         const pid = String(ft?.properties?.plot_id ?? "");
         const live = liveHeightMap[pid];
@@ -1505,20 +1623,21 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         layers.push(
           new GeoJsonLayer({
             id: "ud-deck-parametric-towers",
-            opacity: styles.plots?.opacity ?? 1,
+            opacity: renderStyles.plots?.opacity ?? 1,
             data: { type: "FeatureCollection", features: towerFeatures } as any,
             pickable: false,
             filled: true,
             stroked: true,
             extruded: true,
-            wireframe: true,
-            lineWidthMinPixels: 1.5,
+            wireframe: !whiteModelCaptureMode,
+            lineWidthMinPixels: whiteModelCaptureMode ? 1.1 : 1.5,
             getElevation: (ft: any) => {
               const pid = String(ft?.properties?.plot_id ?? "");
               const live = liveHeightMap[pid];
               return live ? live.effective_height_m : Number(ft?.properties?.height_m || 24);
             },
             getFillColor: (ft: any) => {
+              if (whiteModelCaptureMode) return [248, 250, 252, 255];
               const pid = String(ft?.properties?.plot_id ?? "");
               const live = liveHeightMap[pid];
               const effH = live ? live.effective_height_m : Number(ft?.properties?.height_m || 24);
@@ -1536,16 +1655,23 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
                 ? [0, 113, 227, 215]
                 : [148, 163, 184, 190];
             },
-            getLineColor: [255, 255, 255, 165],
+            getLineColor: whiteModelCaptureMode ? [148, 163, 184, 185] : [255, 255, 255, 165],
             updateTriggers: {
               getElevation: [liveHeightSignature],
-              getFillColor: [effectiveSelectedPlotId, lockedTargetPlot?.plot_id, colorByLanduse, liveHeightSignature, styles.plots?.color],
+              getFillColor: [
+                whiteModelCaptureMode,
+                effectiveSelectedPlotId,
+                lockedTargetPlot?.plot_id,
+                colorByLanduse,
+                liveHeightSignature,
+                renderStyles.plots?.color,
+              ],
             },
           })
         );
       }
 
-      if (showEnvelope) {
+      if (showEnvelope && !whiteModelCaptureMode) {
         const envFeatures = massingGeojson.features.filter(
           (ft: any) => ft?.properties?.tier === "envelope"
         );
@@ -1553,7 +1679,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           layers.push(
             new GeoJsonLayer({
               id: "ud-deck-height-envelope",
-              opacity: styles.plots?.opacity ?? 1,
+              opacity: renderStyles.plots?.opacity ?? 1,
               data: { type: "FeatureCollection", features: envFeatures } as any,
               pickable: false,
               filled: false,
@@ -1587,7 +1713,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     }
 
     // 2D. Persisted Custom Space Syntax Scope Polygon Highlight
-    if (syntaxScopePolygon && !isSyntaxScopeDrawing) {
+    if (syntaxScopePolygon && !isSyntaxScopeDrawing && !whiteModelCaptureMode) {
       layers.push(
         new GeoJsonLayer({
           id: "ud-deck-syntax-scope",
@@ -1605,7 +1731,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     }
 
     // 3. Zero-Copy Binary GVI / SVF 3D Extruded Prisms (GeoJsonLayer avoids ANGLE D3D11 ColumnLayer UBO context loss)
-    if (visibleLayers.gvi && binaryCache.gvi) {
+    if (renderVisibleLayers.gvi && binaryCache.gvi) {
       // DuckDB stores GVI in percentage points, including values between 0 and 1.
       const gviPts = buildBinaryPoints(binaryCache.gvi).filter(
         point => Number.isFinite(point.value) && point.value >= 0 && point.value <= 100
@@ -1652,7 +1778,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     }
 
     // 4. Zero-Copy Binary POI Vitality Heatmap
-    if (visibleLayers.poi && binaryCache.poi) {
+    if (renderVisibleLayers.poi && binaryCache.poi) {
       const poiPts = buildBinaryPoints(binaryCache.poi);
       if (poiPts.length > 0) {
         layers.push(
@@ -1672,7 +1798,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     }
 
     // 5. Zero-Copy Binary Traffic Load Nodes
-    if (visibleLayers.traffic && binaryCache.traffic) {
+    if (renderVisibleLayers.traffic && binaryCache.traffic) {
       const trafficPts = buildBinaryPoints(binaryCache.traffic);
       if (trafficPts.length > 0) {
         layers.push(
@@ -1709,7 +1835,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
 
     // This is a temporary diagnostic overlay, not a material change to any project layer.
     // Use the solver's uncut geometry and class breaks shared with the analysis sheet.
-    const result = showLive && live && liveStyle ? [new GeoJsonLayer({
+    const result = !whiteModelCaptureMode && showLive && live && liveStyle ? [new GeoJsonLayer({
       id:"ud-deck-syntax-result", data:live as any, filled:false, stroked:true, pickable:false,
       lineWidthUnits:"pixels", getLineWidth:3.2, lineJointRounded:true, lineCapRounded:true,
       getLineColor:liveStyle.color, updateTriggers:{getLineColor:[liveStyle]},
@@ -1717,7 +1843,11 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     })] : [];
     overlay.setProps({
       // Files are visual underlays, below the study boundary, plot feedback and drawing tools.
-      layers: [...overlayDeckLayers(projectOverlays), ...orderedDeckLayers(layers, styles), ...result],
+      layers: [
+        ...(whiteModelCaptureMode ? [] : overlayDeckLayers(projectOverlays)),
+        ...orderedDeckLayers(layers, renderStyles),
+        ...result,
+      ],
       effects: [lightingEffect],
     });
     appliedDeckLayers.current = { overlay, inputs: deckLayerInputs };
@@ -1745,6 +1875,128 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     const map = mapRef.current;
     if (map && frame?.bounds) locate(map, frame, false, is3DPitch ? 52 : 0);
   };
+
+  const handleDropToStreetLevel = useCallback(() => {
+    const map = mapRef.current;
+    if (!map || !mapLoaded || capturingMapShot) return;
+    setIs3DPitch(true);
+    map.easeTo({
+      pitch: 76,
+      zoom: Math.max(map.getZoom(), 17.6),
+      duration: 620,
+      essential: true,
+    });
+  }, [mapLoaded, capturingMapShot]);
+
+  const handleExitWhiteModelCapture = useCallback(() => {
+    if (capturingMapShot) return;
+    captureSeqRef.current += 1;
+    setWhiteModelCaptureMode(false);
+    setCaptureError(null);
+  }, [capturingMapShot]);
+
+  const handleCaptureWhiteModelShot = useCallback(async () => {
+    const map = mapRef.current;
+    if (!map || !mapLoaded || capturingMapShot || !activeProjectId) return;
+    const captureProjectId = activeProjectId;
+    const seq = ++captureSeqRef.current;
+    setCapturingMapShot(true);
+    setCaptureError(null);
+    try {
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          window.requestAnimationFrame(() => {
+            window.requestAnimationFrame(() => resolve());
+          });
+        };
+        map.once("render", finish);
+        map.triggerRepaint();
+        window.setTimeout(finish, 300);
+      });
+
+      if (
+        seq !== captureSeqRef.current ||
+        pausedRef.current ||
+        useStudioStore.getState().activeProjectId !== captureProjectId
+      ) {
+        return;
+      }
+
+      const pitch = map.getPitch();
+      const bearing = map.getBearing();
+      const canvas = map.getCanvas();
+      const blob = await new Promise<Blob | null>((resolve) => {
+        canvas.toBlob((b) => resolve(b), "image/png");
+      });
+      if (!blob || blob.size === 0) {
+        throw new Error("未能读取三维画布图像，请确认地图已渲染完成。");
+      }
+
+      const filename = `map3d_${Math.round(pitch)}p_${Date.now()}.png`;
+      const formData = new FormData();
+      formData.append("file", blob, filename);
+
+      const uploaded = await apiUpload<{
+        kind: "image";
+        filename: string;
+        path: string;
+        url: string;
+        width?: number;
+        height?: number;
+        has_alpha?: boolean;
+        size_bytes?: number;
+      }>("/api/v1/nano-banana/upload", formData);
+
+      if (
+        seq !== captureSeqRef.current ||
+        pausedRef.current ||
+        useStudioStore.getState().activeProjectId !== captureProjectId
+      ) {
+        return;
+      }
+      if (!uploaded?.path || !uploaded?.url) {
+        throw new Error("白模截图上传返回不完整，请重试。");
+      }
+
+      const cameraLabel =
+        pitch >= 62
+          ? `3D人视 · 俯仰${Math.round(pitch)}°`
+          : `3D鸟瞰 · 俯仰${Math.round(pitch)}°`;
+
+      const store = useStudioStore.getState();
+      store.setPendingStudioCapture({
+        projectId: captureProjectId,
+        strictGisAnchor: true,
+        cameraLabel,
+        item: {
+          kind: "image",
+          filename: uploaded.filename || filename,
+          path: uploaded.path,
+          url: uploaded.url,
+          width: uploaded.width,
+          height: uploaded.height,
+          has_alpha: uploaded.has_alpha,
+          size_bytes: uploaded.size_bytes,
+          project_id: captureProjectId,
+          control_mode: "white_model",
+          view_preset: `map3d_b${Math.round(bearing)}_p${Math.round(pitch)}`,
+        },
+      });
+      setWhiteModelCaptureMode(false);
+      store.navigateToStudio("studio", "aigc");
+    } catch (err) {
+      if (seq === captureSeqRef.current) {
+        setCaptureError(err instanceof Error ? err.message : "白模截取失败，请重试。");
+      }
+    } finally {
+      if (seq === captureSeqRef.current) {
+        setCapturingMapShot(false);
+      }
+    }
+  }, [activeProjectId, capturingMapShot, mapLoaded]);
 
   const handleToggleDrawing = () => {
     const nextMode = mapDrawMode !== "none" ? "none" : "plot";
@@ -2779,13 +3031,65 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             right: viewportPadding?.right ?? 0,
           }}
           onKeyDown={(event) => {
-            if (event.key === "Escape" && (layerDrawerOpen || solarPopoverOpen)) {
+            if (event.key === "Escape" && (layerDrawerOpen || solarPopoverOpen || (whiteModelCaptureMode && !capturingMapShot))) {
               event.stopPropagation();
               setLayerDrawerOpen(false);
               setSolarPopoverOpen(false);
+              if (!capturingMapShot) {
+                setWhiteModelCaptureMode(false);
+                setCaptureError(null);
+              }
             }
           }}
         >
+          {whiteModelCaptureMode && !paused && (
+            <div
+              role="region"
+              aria-label="白模取景快门"
+              data-testid="white-model-shutter-pill"
+              className="apple-glass-regular pointer-events-auto flex max-w-[calc(100%-16px)] flex-col items-center gap-1.5 rounded-2xl px-3 py-2"
+              style={FROSTED_HUD_STYLE}
+            >
+              <div className="flex flex-wrap items-center justify-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={capturingMapShot}
+                  onClick={handleDropToStreetLevel}
+                  className="ud-btn-press inline-flex min-h-8 items-center gap-1.5 rounded-full border border-slate-900/10 bg-white/90 px-3 text-xs font-semibold text-[#1d1d1f] transition-colors hover:bg-white disabled:opacity-50"
+                >
+                  <Eye className="size-3.5 text-[#0071e3]" />
+                  <span>落到人视</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={capturingMapShot}
+                  onClick={() => void handleCaptureWhiteModelShot()}
+                  className="ud-btn-press inline-flex min-h-8 items-center gap-1.5 rounded-full bg-[#0071e3] px-3.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#0077ed] disabled:opacity-60"
+                >
+                  {capturingMapShot ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <Camera className="size-3.5" />
+                  )}
+                  <span>{capturingMapShot ? "正在截取并送入生图…" : "截取当前视角 → 送入生图"}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={capturingMapShot}
+                  onClick={handleExitWhiteModelCapture}
+                  className="ud-btn-press inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 text-xs font-medium text-[#515154] transition-colors hover:bg-black/5 hover:text-[#1d1d1f] disabled:opacity-50"
+                >
+                  <X className="size-3.5" />
+                  <span>退出取景</span>
+                </button>
+              </div>
+              {captureError && (
+                <p role="alert" className="text-[11px] font-medium text-rose-700">
+                  {captureError}
+                </p>
+              )}
+            </div>
+          )}
           {live && liveStyle && !drawingMode && !analysisOpen && (
             <div aria-label="本次句法结果" className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-2 rounded-xl bg-white/95 px-3 py-2 text-xs text-slate-700 shadow-sm">
               <button type="button" aria-pressed={showLive} className="font-medium text-[#0066cc]"
@@ -2843,6 +3147,22 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             </button>
             <button type="button" className={STAGE_TOOL} onClick={handleTogglePitch} aria-pressed={is3DPitch}>
               {is3DPitch ? "3D 轴测" : "2D 平面"}
+            </button>
+            <button
+              type="button"
+              className={STAGE_TOOL}
+              aria-pressed={whiteModelCaptureMode}
+              disabled={!mapLoaded || drawingMode || harnessOpen || analysisOpen || !activeProjectId}
+              onClick={() => {
+                setLayerDrawerOpen(false);
+                setSolarPopoverOpen(false);
+                setHoverPlot(null);
+                setCaptureError(null);
+                setWhiteModelCaptureMode((v) => !v);
+              }}
+              title="切换纯净建筑白模取景，自由旋转或落到人视后送入 AI 生图"
+            >
+              <Camera className="size-4" /> 白模取景
             </button>
             <button type="button" className={STAGE_TOOL} disabled={harnessOpen || drawingMode || !frame}
               onClick={() => setMapDrawMode("boundary")}>绘制研究范围</button>

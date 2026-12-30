@@ -32,6 +32,12 @@ import type {
 } from "../types/api";
 
 import type { WorkstationSection } from "../features/harness/workspaceState";
+import {
+  takePendingAtlasForProject,
+  takePendingCaptureForProject,
+  type PendingAtlasImage,
+  type PendingStudioCapture,
+} from "../features/nanoBanana/captureHandoff";
 
 // In-flight deduplication and monotonic sequence guards to eliminate burst duplicates & stale overwrites
 let _inFlightHudPromise: Promise<void> | null = null;
@@ -365,7 +371,13 @@ export interface StudioStoreState {
   urbanDrawLastPaidAt: number;
   harnessLaunchRequest: HarnessLaunchRequest | null;
   harnessDrawerWidth: HarnessDrawerWidth;
+  pendingStudioCapture: PendingStudioCapture | null;
+  pendingAtlasImage: PendingAtlasImage | null;
 
+  setPendingStudioCapture: (cap: PendingStudioCapture | null) => void;
+  consumePendingStudioCapture: () => PendingStudioCapture | null;
+  setPendingAtlasImage: (img: PendingAtlasImage | null) => void;
+  consumePendingAtlasImage: () => PendingAtlasImage | null;
   requestOpenHarness: (section: WorkstationSection, subTab?: string) => void;
   clearHarnessLaunchRequest: () => void;
   setHarnessDrawerWidth: (width: HarnessDrawerWidth) => void;
@@ -485,6 +497,30 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   urbanDrawLastPaidAt: 0,
   harnessLaunchRequest: null,
   harnessDrawerWidth: readHarnessDrawerWidth(),
+  pendingStudioCapture: null,
+  pendingAtlasImage: null,
+
+  setPendingStudioCapture: (cap) => set({ pendingStudioCapture: cap }),
+
+  consumePendingStudioCapture: () => {
+    const state = get();
+    const matched = takePendingCaptureForProject(state.pendingStudioCapture, state.activeProjectId);
+    if (state.pendingStudioCapture !== null) {
+      set({ pendingStudioCapture: null });
+    }
+    return matched;
+  },
+
+  setPendingAtlasImage: (img) => set({ pendingAtlasImage: img }),
+
+  consumePendingAtlasImage: () => {
+    const state = get();
+    const matched = takePendingAtlasForProject(state.pendingAtlasImage, state.activeProjectId);
+    if (state.pendingAtlasImage !== null) {
+      set({ pendingAtlasImage: null });
+    }
+    return matched;
+  },
 
   requestOpenHarness: (section, subTab) => {
     const nonce = ++_harnessLaunchNonce;
@@ -893,6 +929,11 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
           }
         }
 
+        if (updates.activeProjectId && updates.activeProjectId !== get().activeProjectId) {
+          updates.pendingStudioCapture = null;
+          updates.pendingAtlasImage = null;
+        }
+
         set(updates);
       } catch (_err) {
         // Keep existing state if backend is still warming up
@@ -1031,6 +1072,8 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
         mapDrawMode: "none",
         syntaxScopePolygon: null,
         osmContextMeta: null,
+        pendingStudioCapture: null,
+        pendingAtlasImage: null,
         mvtRevision: get().mvtRevision + 1,
         projectViewport: res?.viewport?.project_id === projectId ? res.viewport : null,
       });
@@ -1076,6 +1119,8 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
         mapDrawMode: "none",
         syntaxScopePolygon: null,
         osmContextMeta: null,
+        pendingStudioCapture: null,
+        pendingAtlasImage: null,
         mvtRevision: get().mvtRevision + 1,
         projectViewport: res.viewport,
       });
@@ -1117,6 +1162,8 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
         mapDrawMode: "none",
         syntaxScopePolygon: null,
         osmContextMeta: null,
+        pendingStudioCapture: null,
+        pendingAtlasImage: null,
         mvtRevision: get().mvtRevision + 1,
       });
       await Promise.all([get().refreshSystemHud(), get().refreshFusedPlots()]);

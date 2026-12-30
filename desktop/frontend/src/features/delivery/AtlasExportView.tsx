@@ -90,8 +90,12 @@ export function AtlasExportView({ active, openTask, inspectorTarget: drawer, tar
   const boundary = useStudioStore(store => store.boundaryGeojson);
   const viewport = useStudioStore(store => store.projectViewport);
   const loading = useStudioStore(store => store.loading);
+  const pendingAtlasImage = useStudioStore((store) => store.pendingAtlasImage);
+  const consumePendingAtlasImage = useStudioStore((store) => store.consumePendingAtlasImage);
   const demo = activeProjectId === "changchun_default";
   const [a3SourcePath, setA3SourcePath] = useState("");
+  const a3SourcePathRef = useRef(a3SourcePath);
+  a3SourcePathRef.current = a3SourcePath;
   const navigateToStage = useStudioStore((store) => store.navigateToStage);
   const { trackStream, releaseStream } = useActiveStreams();
   const { guidelineRevision } = guidelineArtifact;
@@ -138,6 +142,8 @@ export function AtlasExportView({ active, openTask, inspectorTarget: drawer, tar
     useState<DrawingCatalogItem[]>(DEFAULT_DRAWINGS);
   const [selectedDrawingCode, setSelectedDrawingCode] =
     useState<string>("dr_005");
+  const selectedDrawingCodeRef = useRef(selectedDrawingCode);
+  selectedDrawingCodeRef.current = selectedDrawingCode;
   const [renderingSingleDrawing, setRenderingSingleDrawing] = useState(false);
   const [composingA3, setComposingA3] = useState(false);
   const [a3ZoomPct, setA3ZoomPct] = useState<number>(100);
@@ -194,6 +200,8 @@ export function AtlasExportView({ active, openTask, inspectorTarget: drawer, tar
     setRecent([]);
     setDrawings(DEFAULT_DRAWINGS);
     setSelectedDrawingCode("dr_005");
+    selectedDrawingCodeRef.current = "dr_005";
+    a3SourcePathRef.current = "";
     setA3SourcePath("");
     setDxfOutputPath("");
     setDxfSizeBytes(0);
@@ -210,6 +218,30 @@ export function AtlasExportView({ active, openTask, inspectorTarget: drawer, tar
     setPackageStepProgress(null);
     setCompletionNotice(null);
   }, [owner, initialLog]);
+
+  useEffect(() => {
+    if (!active || !pendingAtlasImage || pendingAtlasImage.projectId !== activeProjectId) {
+      return;
+    }
+    const picked = consumePendingAtlasImage();
+    if (!picked) return;
+    ++selection.current;
+    a3SourcePathRef.current = picked.path;
+    setA3SourcePath(picked.path);
+    setDrawings((prev) =>
+      prev.map((d) =>
+        d.code === selectedDrawingCode
+          ? { ...d, a3Url: undefined, imageUrl: undefined, outputPath: undefined, sizeBytes: undefined }
+          : d
+      )
+    );
+    setCompletionNotice({
+      tone: "info",
+      title: "已载入画室效果图",
+      detail: `已选底图「${picked.label}」，可直接点击「拼装 A3 图纸」。`,
+      timestamp: new Date().toLocaleTimeString(),
+    });
+  }, [active, pendingAtlasImage, activeProjectId, consumePendingAtlasImage, selectedDrawingCode]);
 
   // Refresh verified history on a direct Word export without resetting the A3 form.
   useEffect(() => {
@@ -240,7 +272,9 @@ export function AtlasExportView({ active, openTask, inspectorTarget: drawer, tar
           if (file.kind !== "drawing" && file.kind !== "a3") continue;
           const key = receiptCode(file);
           const row = key && rows.get(key);
-          if (row && !row.outputPath) rows.set(row.code, attachDrawing(row, file));
+          if (row && !row.outputPath && !(a3SourcePathRef.current && row.code === selectedDrawingCodeRef.current)) {
+            rows.set(row.code, attachDrawing(row, file));
+          }
         }
         setHistoryHint(invalid ? "有文件已丢失或变更，已忽略。"
           : visible.length ? "显示最近核验的本工程文件；源数据修改后请重新导出。" : "当前范围暂无已核验文件。");
