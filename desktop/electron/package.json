@@ -27,6 +27,7 @@
     },
     "files": [
       "main.cjs",
+      "updateVerify.cjs",
       "hotUpdater.cjs",
       "casUpdater.cjs",
       "runtimeManager.cjs",

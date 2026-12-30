@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +9,36 @@ import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 const hotUpdater = require("../../electron/hotUpdater.cjs");
+
+function createTestEd25519Keypair() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+  return {
+    publicKeys: { "test-v1": publicKey.export({ type: "spki", format: "pem" }) },
+    privateKey,
+  };
+}
+
+function makeSignedManifestBuffers(payload, privateKey) {
+  const raw = Buffer.from(JSON.stringify(payload), "utf-8");
+  const sha256 = crypto.createHash("sha256").update(raw).digest("hex");
+  const sig = crypto.sign(null, raw, privateKey).toString("base64");
+  const sigBuf = Buffer.from(
+    JSON.stringify({ alg: "Ed25519", keyId: "test-v1", sha256, sig }),
+    "utf-8"
+  );
+  return { raw, sigBuf };
+}
+
+function bufResp(buf) {
+  return {
+    ok: true,
+    status: 200,
+    headers: new Map([["content-length", String(buf.length)]]),
+    arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+    text: async () => buf.toString("utf-8"),
+    json: async () => JSON.parse(buf.toString("utf-8")),
+  };
+}
 
 function crc32Raw(buf) {
   let c = 0xffffffff;
@@ -105,11 +136,11 @@ test("DEFAULT_HOT_UPDATE_FEED_URL targets China OSS mirror, migrates legacy GitH
   );
   assert.equal(
     hotUpdater.normalizeHotUpdateFeedUrl("https://mirror.example.edu.cn/hot-update-manifest.json"),
-    "https://mirror.example.edu.cn/hot-update-manifest.json"
+    hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL
   );
   assert.deepEqual(
     hotUpdater.resolveHotUpdateFeedCandidates("https://mirror.example.edu.cn/hot-update-manifest.json"),
-    ["https://mirror.example.edu.cn/hot-update-manifest.json"]
+    []
   );
 });
 
@@ -196,42 +227,46 @@ test("checkForHotUpdate detects hot-update-available, up-to-date, and installer-
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ud-hot-check-"));
   try {
     const userData = path.join(tmp, "userData");
-    const mockFetch = (payload) => async () => ({
-      ok: true,
-      status: 200,
-      json: async () => payload,
-    });
+    const { publicKeys, privateKey } = createTestEd25519Keypair();
+    const trustedFeed = "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/hot-update-manifest.json";
+    const mockFetch = (payload) => {
+      const { raw, sigBuf } = makeSignedManifestBuffers(payload, privateKey);
+      return async (url) => (String(url).endsWith(".sig") ? bufResp(sigBuf) : bufResp(raw));
+    };
 
     const resAvail = await hotUpdater.checkForHotUpdate({
-      feedUrl: "https://example.invalid/hot-update-manifest.json",
+      feedUrl: trustedFeed,
       bundledShellVersion: "7.2.0",
       userDataDir: userData,
+      publicKeys,
       fetchImpl: mockFetch({
         bundleVersion: "7.2.0+hot.2",
         minShellVersion: "7.0.0",
-        hotBundleUrl: "https://example.invalid/bundle.zip",
-        hotBundleSha256: "abc",
+        hotBundleUrl: "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.2.0/bundle.zip",
+        hotBundleSha256: "a".repeat(64),
         hotBundleBytes: 5120000,
       }),
     });
     assert.equal(resAvail.status, "hot-update-available");
 
     const resReq = await hotUpdater.checkForHotUpdate({
-      feedUrl: "https://example.invalid/hot-update-manifest.json",
+      feedUrl: trustedFeed,
       bundledShellVersion: "7.2.0",
       userDataDir: userData,
+      publicKeys,
       fetchImpl: mockFetch({
         bundleVersion: "8.0.0",
         minShellVersion: "8.0.0",
-        installerUrl: "https://example.invalid/setup.exe",
+        installerUrl: "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v8.0.0/setup.exe",
       }),
     });
     assert.equal(resReq.status, "installer-required");
 
     const resUp = await hotUpdater.checkForHotUpdate({
-      feedUrl: "https://example.invalid/hot-update-manifest.json",
+      feedUrl: trustedFeed,
       bundledShellVersion: "7.2.0",
       userDataDir: userData,
+      publicKeys,
       fetchImpl: mockFetch({
         bundleVersion: "7.2.0",
         minShellVersion: "7.0.0",
@@ -247,6 +282,8 @@ test("autoCheckAndDownloadHotUpdate checks, pulls update, skips offline errors, 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ud-hot-auto-"));
   try {
     const userData = path.join(tmp, "userData");
+    const { publicKeys, privateKey } = createTestEd25519Keypair();
+    const trustedFeed = "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/hot-update-manifest.json";
     const zipPath = path.join(tmp, "bundle.zip");
     writeTestZip(zipPath, {
       "hot-bundle-meta.json": JSON.stringify({
@@ -262,9 +299,10 @@ test("autoCheckAndDownloadHotUpdate checks, pulls update, skips offline errors, 
 
     // Offline network error must fail silently with phase="idle"
     const offlineState = await hotUpdater.autoCheckAndDownloadHotUpdate({
-      feedUrl: "https://example.invalid/hot-update-manifest.json",
+      feedUrl: trustedFeed,
       bundledShellVersion: "7.2.1",
       userDataDir: userData,
+      publicKeys,
       fetchImpl: async () => {
         throw new Error("ENOTFOUND offline");
       },
@@ -272,34 +310,33 @@ test("autoCheckAndDownloadHotUpdate checks, pulls update, skips offline errors, 
     assert.equal(offlineState.phase, "idle");
 
     // Online check finds 7.2.1-hot.1 and downloads + stages cleanly
+    const signed = makeSignedManifestBuffers(
+      {
+        bundleVersion: "7.2.1-hot.1",
+        minShellVersion: "7.0.0",
+        hotBundleUrl: "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.2.1/bundle.zip",
+        hotBundleSha256: sha,
+        hotBundleBytes: zipBytes.length,
+        notes: "Auto background update",
+      },
+      privateKey
+    );
     const phases = [];
     const fetchImpl = async (url) => {
       if (url.endsWith("manifest.json")) {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            bundleVersion: "7.2.1-hot.1",
-            minShellVersion: "7.0.0",
-            hotBundleUrl: "https://example.invalid/bundle.zip",
-            hotBundleSha256: sha,
-            hotBundleBytes: zipBytes.length,
-            notes: "Auto background update",
-          }),
-        };
+        return bufResp(signed.raw);
       }
-      return {
-        ok: true,
-        status: 200,
-        headers: new Map([["content-length", String(zipBytes.length)]]),
-        arrayBuffer: async () => zipBytes.buffer.slice(zipBytes.byteOffset, zipBytes.byteOffset + zipBytes.byteLength),
-      };
+      if (url.endsWith("manifest.json.sig")) {
+        return bufResp(signed.sigBuf);
+      }
+      return bufResp(zipBytes);
     };
 
     const readyState = await hotUpdater.autoCheckAndDownloadHotUpdate({
-      feedUrl: "https://example.invalid/hot-update-manifest.json",
+      feedUrl: trustedFeed,
       bundledShellVersion: "7.2.1",
       userDataDir: userData,
+      publicKeys,
       fetchImpl,
       onStateChange: (s) => phases.push(s.phase),
     });
@@ -312,9 +349,10 @@ test("autoCheckAndDownloadHotUpdate checks, pulls update, skips offline errors, 
     // Calling again before restart short-circuits directly to ready without re-downloading
     let fetchCalls = 0;
     const cachedReady = await hotUpdater.autoCheckAndDownloadHotUpdate({
-      feedUrl: "https://example.invalid/hot-update-manifest.json",
+      feedUrl: trustedFeed,
       bundledShellVersion: "7.2.1",
       userDataDir: userData,
+      publicKeys,
       fetchImpl: async () => {
         fetchCalls += 1;
         throw new Error("should not fetch again");
@@ -331,6 +369,7 @@ test("checkForHotUpdate and downloadAndInstallHotBundle automatically fall back 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ud-hot-mirror-"));
   try {
     const userData = path.join(tmp, "userData");
+    const { publicKeys, privateKey } = createTestEd25519Keypair();
     const zipPath = path.join(tmp, "bundle.zip");
     writeTestZip(zipPath, {
       "hot-bundle-meta.json": JSON.stringify({
@@ -345,30 +384,34 @@ test("checkForHotUpdate and downloadAndInstallHotBundle automatically fall back 
     const goodSha = hotUpdater.computeFileSha256(zipPath);
 
     // 1. Default feed: OSS fails -> automatically falls back to GitHub manifest
+    const signedFallback = makeSignedManifestBuffers(
+      {
+        bundleVersion: "7.4.0-hot.3",
+        minShellVersion: "7.4.0",
+        hotBundleUrl: "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/hot.zip",
+        hotBundleMirrors: ["https://github.com/Chain813/ultimate-design/releases/download/v7.4.0/hot.zip"],
+        hotBundleSha256: goodSha,
+        hotBundleBytes: goodBytes.length,
+        installerUrl: "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/setup.exe",
+        installerMirrors: ["https://github.com/Chain813/ultimate-design/releases/download/v7.4.0/setup.exe"],
+      },
+      privateKey
+    );
     const triedFeeds = [];
     const checkRes = await hotUpdater.checkForHotUpdate({
       feedUrl: hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL,
       bundledShellVersion: "7.4.0",
       userDataDir: userData,
+      publicKeys,
       fetchImpl: async (url) => {
-        triedFeeds.push(url);
+        if (!url.endsWith(".sig")) triedFeeds.push(url);
         if (url === hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL) {
           throw new Error("OSS transient timeout");
         }
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            bundleVersion: "7.4.0-hot.3",
-            minShellVersion: "7.4.0",
-            hotBundleUrl: "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/hot.zip",
-            hotBundleMirrors: ["https://github.com/Chain813/ultimate-design/releases/download/v7.4.0/hot.zip"],
-            hotBundleSha256: goodSha,
-            hotBundleBytes: goodBytes.length,
-            installerUrl: "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/setup.exe",
-            installerMirrors: ["https://github.com/Chain813/ultimate-design/releases/download/v7.4.0/setup.exe"],
-          }),
-        };
+        if (url.endsWith(".sig")) {
+          return bufResp(signedFallback.sigBuf);
+        }
+        return bufResp(signedFallback.raw);
       },
     });
     assert.deepEqual(triedFeeds, [

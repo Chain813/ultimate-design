@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +9,19 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const casUpdater = require("../../electron/casUpdater.cjs");
 const hotUpdater = require("../../electron/hotUpdater.cjs");
+
+function makeSignedJsonRoute(payloadObj) {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+  const raw = Buffer.from(JSON.stringify(payloadObj), "utf-8");
+  const sha256 = crypto.createHash("sha256").update(raw).digest("hex");
+  const sig = crypto.sign(null, raw, privateKey).toString("base64");
+  const sigBuf = Buffer.from(JSON.stringify({ alg: "Ed25519", keyId: "test-v1", sha256, sig }), "utf-8");
+  return {
+    publicKeys: { "test-v1": publicKey.export({ type: "spki", format: "pem" }) },
+    raw,
+    sigBuf,
+  };
+}
 
 test("casUpdater hardlinks unchanged layers with 0 network bytes, downloads only changed app layer, and prepares A/B switch", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ud-cas-updater-"));
@@ -92,16 +106,31 @@ test("casUpdater hardlinks unchanged layers with 0 network bytes, downloads only
       ],
     };
 
+    const signedChannel = makeSignedJsonRoute(channelPayload);
     const requestedUrls = [];
     const res = await casUpdater.checkAndPrestageSlotUpdate({
       installRoot,
       launcherExe: path.join(installRoot, "UltimateDESIGN.exe"),
       currentSlotDir: slot740,
       runningVersion: "7.4.0",
+      publicKeys: signedChannel.publicKeys,
       fetchImpl: async (url) => {
         requestedUrls.push(url);
         if (url.endsWith("channel-stable.json")) {
-          return { ok: true, status: 200, json: async () => channelPayload };
+          const b = signedChannel.raw;
+          return {
+            ok: true,
+            status: 200,
+            arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength),
+          };
+        }
+        if (url.endsWith("channel-stable.json.sig")) {
+          const b = signedChannel.sigBuf;
+          return {
+            ok: true,
+            status: 200,
+            arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength),
+          };
         }
         assert.ok(url.includes("ud-layer-app-"), `must NOT download unchanged electron/runtime layer, got ${url}`);
         return {
@@ -125,7 +154,7 @@ test("casUpdater hardlinks unchanged layers with 0 network bytes, downloads only
     assert.equal(res.latestVersion, "7.5.0");
     assert.deepEqual(res.reusedLayers, ["electron"]);
     assert.deepEqual(res.downloadedLayers, ["app"]);
-    assert.equal(requestedUrls.length, 2, "only channel-stable.json + changed app layer fetched");
+    assert.equal(requestedUrls.length, 3, "only channel-stable.json + .sig + changed app layer fetched");
 
     // Verify true NTFS zero-copy hardlink (same inode) for UltimateDESIGN.exe
     const newSlot = path.join(installRoot, "app-7.5.0");
