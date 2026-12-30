@@ -586,3 +586,138 @@ def test_pull_endpoint_caches_by_account_key_and_wipes_on_disconnect_or_switch(
         # Disconnect clears everything
         client.delete("/api/urban-draw/session")
         assert chat_sync._REMOTE_CACHE == {}
+
+
+def test_copilot_persists_per_project_survives_restart_and_syncs_async(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from desktop.backend.routers import copilot
+    from desktop.backend.routers import urban_draw_chat_sync as chat_sync
+    from src.core import runtime_adapter
+
+    _setup_isolated_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(copilot, "is_llm_configured", lambda: True)
+    monkeypatch.setattr(
+        copilot,
+        "call_llm_engine_stream",
+        lambda **kwargs: iter(["根据现行控规，", "建议建筑限高控制在 18m 以内。"]),
+    )
+    monkeypatch.setattr(
+        "src.engines.rag_engine.retrieve_rag_context",
+        lambda query, top_k=4: [(0.91, "历史片区限高 18m", "《长春历史街区控规》")],
+    )
+    monkeypatch.setattr(
+        "src.engines.rag_engine.get_decision_verdicts_for_query",
+        lambda query, top_k=4: {},
+    )
+
+    dev_tok = _make_demo_token("ud_dev", "copilot_sync_1")
+    ak = "u_cccc111122223333"
+    expected_tid = chat_sync.copilot_thread_id("proj_alpha")
+
+    app = create_app()
+    with TestClient(app) as client:
+        # 1. Offline / disconnected: local persistence still succeeds with zero errors
+        r_stream = client.post(
+            "/api/v1/copilot/chat/stream",
+            json={"message": "核心地块限高多少？", "active_stage": "07"},
+        )
+        assert r_stream.status_code == 200
+        assert '"type": "done"' in r_stream.text
+
+        sessions_path = tmp_path / "copilot" / "sessions.json"
+        assert sessions_path.is_file(), "output/copilot/sessions.json must be created on disk"
+        disk_data = json.loads(sessions_path.read_text(encoding="utf-8"))
+        assert len(disk_data["proj_alpha"]) == 2
+        assert disk_data["proj_alpha"][0]["role"] == "user"
+        assert disk_data["proj_alpha"][1]["role"] == "assistant"
+        assert disk_data["proj_alpha"][1]["citations"][0]["source"] == "《长春历史街区控规》"
+        assert all(m.get("id") and m.get("created_at") for m in disk_data["proj_alpha"])
+
+        # Simulate sidecar restart by wiping volatile runtime_state
+        runtime_adapter._PROJECT_STATES.clear()
+        r_hist = client.get("/api/v1/copilot/history")
+        assert r_hist.status_code == 200
+        h_body = r_hist.json()
+        assert h_body["status"] == "ok"
+        assert len(h_body["history"]) == 2
+        assert h_body["history"][1]["citations"][0]["source"] == "《长春历史街区控规》"
+
+        # Project isolation: proj_beta has empty history
+        monkeypatch.setattr(runtime_adapter, "_ACTIVE_PROJECT_ID", "proj_beta")
+        assert client.get("/api/v1/copilot/history").json()["history"] == []
+        monkeypatch.setattr(runtime_adapter, "_ACTIVE_PROJECT_ID", "proj_alpha")
+
+        # 2. Connect ud_dev_ (chats) -> completed exchange pushes asynchronously to desktop_copilot
+        _connect_device_and_authorize(client, monkeypatch, dev_token=dev_tok, account_key=ak)
+        recorded_ops: list[tuple[str, str, Any]] = []
+
+        def _capture_sync(method: str, url: str, **kw):
+            recorded_ops.append((method, url, kw.get("json")))
+            if method == "PUT":
+                return _fake_httpx_response(200, {"status": "ok", "version": 1}, url=url)
+            if method == "DELETE":
+                return _fake_httpx_response(200, {"status": "ok"}, url=url)
+            raise AssertionError(f"Unexpected {method} {url}")
+
+        monkeypatch.setattr(httpx, "request", _capture_sync)
+        r_stream2 = client.post(
+            "/api/v1/copilot/chat/stream",
+            json={"message": "绿地率要求是什么？", "active_stage": "07"},
+        )
+        assert r_stream2.status_code == 200
+        assert chat_sync.get_chat_sync_coordinator().flush_sync_queue(timeout=5.0)
+
+        put_calls = [(u, b) for m, u, b in recorded_ops if m == "PUT"]
+        assert len(put_calls) == 1
+        put_url, put_body = put_calls[0]
+        assert put_url.endswith(f"/api/chats/{expected_tid}")
+        assert put_body["channel"] == "desktop_copilot"
+        assert put_body["project_id"] == "proj_alpha"
+        assert len(put_body["messages"]) == 4
+        assert put_body["messages"][-1]["citations"][0]["source"] == "《长春历史街区控规》"
+
+        # 3. Pulled remote messages merge into GET /history and disappear on disconnect
+        with chat_sync._STATE_LOCK:
+            chat_sync._REMOTE_CACHE.setdefault(ak, {}).setdefault("desktop_copilot", {})[expected_tid] = {
+                "id": expected_tid,
+                "channel": "desktop_copilot",
+                "project_id": "proj_alpha",
+                "version": 2,
+                "messages": [
+                    {
+                        "id": "m_remote_pc2",
+                        "role": "user",
+                        "created_at": "2026-12-30T23:59:59Z",
+                        "text": "另一台电脑上的追问",
+                        "citations": [],
+                    }
+                ],
+            }
+        merged_hist = client.get("/api/v1/copilot/history").json()["history"]
+        assert any(m.get("id") == "m_remote_pc2" for m in merged_hist)
+        assert len(merged_hist) == 5
+
+        # 4. DELETE /history clears local disk & enqueues DELETE /api/chats/:id
+        r_del = client.delete("/api/v1/copilot/history")
+        assert r_del.status_code == 200
+        assert r_del.json()["history"] == []
+        assert chat_sync.get_chat_sync_coordinator().flush_sync_queue(timeout=5.0)
+        assert any(m == "DELETE" and u.endswith(f"/api/chats/{expected_tid}") for m, u, _ in recorded_ops)
+        disk_after = json.loads(sessions_path.read_text(encoding="utf-8"))
+        assert disk_after.get("proj_alpha", []) == []
+
+        # 5. Upstream 500 error during push NEVER fails local stream or disk write
+        monkeypatch.setattr(
+            httpx,
+            "request",
+            lambda method, url, **kw: _fake_httpx_response(500, {"error": "boom"}, url=url),
+        )
+        r_stream_err = client.post(
+            "/api/v1/copilot/chat/stream",
+            json={"message": "断网容错测试", "active_stage": "07"},
+        )
+        assert r_stream_err.status_code == 200
+        assert '"type": "done"' in r_stream_err.text
+        assert chat_sync.get_chat_sync_coordinator().flush_sync_queue(timeout=5.0)
+        assert len(client.get("/api/v1/copilot/history").json()["history"]) == 2

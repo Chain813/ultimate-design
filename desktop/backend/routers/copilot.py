@@ -1,13 +1,25 @@
-"""Global AI Planning Copilot router with Hybrid RAG citation cards and Stage Bus context."""
+"""Global AI Planning Copilot router with Hybrid RAG citation cards, local persistence, and cloud sync."""
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import hashlib
+import json
 import logging
+import os
+from pathlib import Path
+import threading
 from typing import Any
+import uuid
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 
 from desktop.backend.deps import sse_response, verify_session_token
+from desktop.backend.routers.urban_draw_chat_sync import (
+    get_chat_sync_coordinator,
+    merge_messages_by_id,
+)
+from src.config import paths as _paths_mod
 from src.config.site import get_site_city, get_site_desc, get_site_district, get_site_name
 from src.core.runtime_adapter import get_active_project_id, runtime_state
 from src.engines.llm_engine import (
@@ -26,13 +38,145 @@ router = APIRouter(
     dependencies=[Depends(verify_session_token)],
 )
 
+_COPILOT_LOCK = threading.RLock()
+_MAX_PROJECT_HISTORY = 100
+_ORIG_GET_WRITABLE_OUTPUT_DIR = _paths_mod.get_writable_output_dir
+get_writable_output_dir = _ORIG_GET_WRITABLE_OUTPUT_DIR
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _resolve_output_dir() -> Path:
+    if get_writable_output_dir is not _ORIG_GET_WRITABLE_OUTPUT_DIR:
+        return Path(get_writable_output_dir())
+    return Path(_paths_mod.get_writable_output_dir())
+
+
+def _copilot_sessions_file() -> Path:
+    root = _resolve_output_dir() / "copilot"
+    root.mkdir(parents=True, exist_ok=True)
+    return root / "sessions.json"
+
+
+def _normalize_history_entry(raw: Any, *, project_id: str, index: int) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    role = str(raw.get("role") or "").strip().lower()
+    if role == "model":
+        role = "assistant"
+    if role not in ("user", "assistant"):
+        return None
+    content = str(raw.get("content") if "content" in raw else raw.get("text", "")).strip()
+    if not content:
+        return None
+    created_at = str(raw.get("created_at") or "").strip() or _utc_now_iso()
+    raw_id = str(raw.get("id") or "").strip()
+    if not raw_id:
+        seed = f"{project_id}:{index}:{role}:{created_at}:{content[:64]}"
+        raw_id = f"cop_{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:12]}"
+    entry: dict[str, Any] = {
+        "id": raw_id,
+        "role": role,
+        "content": content,
+        "created_at": created_at,
+    }
+    if raw.get("active_stage") is not None:
+        entry["active_stage"] = raw.get("active_stage")
+    citations = raw.get("citations")
+    if isinstance(citations, list):
+        entry["citations"] = citations
+    if raw.get("cloud_synced") is True:
+        entry["cloud_synced"] = True
+    return entry
+
+
+def _load_all_sessions_unlocked() -> dict[str, list[dict[str, Any]]]:
+    sf = _copilot_sessions_file()
+    if not sf.exists():
+        return {}
+    try:
+        raw = json.loads(sf.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            cleaned: dict[str, list[dict[str, Any]]] = {}
+            for pid, items in raw.items():
+                if not isinstance(pid, str) or not isinstance(items, list):
+                    continue
+                norm_list = []
+                for idx, item in enumerate(items[-_MAX_PROJECT_HISTORY:]):
+                    norm = _normalize_history_entry(item, project_id=pid, index=idx)
+                    if norm is not None:
+                        norm_list.append(norm)
+                cleaned[pid] = norm_list
+            return cleaned
+    except Exception as exc:
+        logger.warning("Failed to read copilot sessions.json: %s", exc)
+    return {}
+
+
+def _save_all_sessions_unlocked(data: dict[str, list[dict[str, Any]]]) -> None:
+    sf = _copilot_sessions_file()
+    sf.parent.mkdir(parents=True, exist_ok=True)
+    bounded = {
+        str(pid): list(msgs[-_MAX_PROJECT_HISTORY:])
+        for pid, msgs in data.items()
+        if isinstance(pid, str) and isinstance(msgs, list)
+    }
+    tmp = sf.with_suffix(f".json.{uuid.uuid4().hex[:8]}.tmp")
+    tmp.write_text(json.dumps(bounded, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, sf)
+
+
+def _load_project_history(project_id: str) -> list[dict[str, Any]]:
+    with _COPILOT_LOCK:
+        all_sessions = _load_all_sessions_unlocked()
+        local_list = [dict(m) for m in all_sessions.get(project_id, [])]
+    runtime_state["copilot_history"] = [dict(m) for m in local_list]
+    return local_list
+
+
+def _append_project_exchange(
+    project_id: str,
+    user_entry: dict[str, Any],
+    assistant_entry: dict[str, Any],
+) -> list[dict[str, Any]]:
+    with _COPILOT_LOCK:
+        all_sessions = _load_all_sessions_unlocked()
+        entries = list(all_sessions.get(project_id, []))
+        entries.append(user_entry)
+        entries.append(assistant_entry)
+        entries = entries[-_MAX_PROJECT_HISTORY:]
+        all_sessions[project_id] = entries
+        _save_all_sessions_unlocked(all_sessions)
+        persisted = [dict(m) for m in entries]
+    runtime_state["copilot_history"] = [dict(m) for m in persisted]
+    return persisted
+
+
+def _clear_project_history(project_id: str) -> None:
+    with _COPILOT_LOCK:
+        all_sessions = _load_all_sessions_unlocked()
+        all_sessions[project_id] = []
+        _save_all_sessions_unlocked(all_sessions)
+    runtime_state["copilot_history"] = []
+
+
+def _get_merged_project_history(project_id: str) -> list[dict[str, Any]]:
+    local_history = _load_project_history(project_id)
+    try:
+        remote_history = get_chat_sync_coordinator().get_cached_copilot_messages(project_id)
+    except Exception as exc:
+        logger.debug("Copilot cloud history merge skipped: %s", exc)
+        remote_history = []
+    if not remote_history:
+        return local_history
+    merged = merge_messages_by_id(local_history, remote_history)
+    return merged[-_MAX_PROJECT_HISTORY:]
+
 
 def _get_history_list() -> list[dict[str, Any]]:
-    hist = runtime_state.get("copilot_history")
-    if not isinstance(hist, list):
-        hist = []
-        runtime_state["copilot_history"] = hist
-    return hist
+    return _load_project_history(get_active_project_id())
 
 
 def _build_stage_bus_summary() -> str:
@@ -65,10 +209,11 @@ def _build_stage_bus_summary() -> str:
 @router.get("/history")
 def get_copilot_history() -> dict[str, Any]:
     """Return the global AI Copilot conversation history for the active project."""
-    history = _get_history_list()
+    project_id = get_active_project_id()
+    history = _get_merged_project_history(project_id)
     return {
         "status": "ok",
-        "active_project_id": get_active_project_id(),
+        "active_project_id": project_id,
         "count": len(history),
         "history": history,
         "messages": history,
@@ -78,10 +223,15 @@ def get_copilot_history() -> dict[str, Any]:
 @router.delete("/history")
 def clear_copilot_history() -> dict[str, Any]:
     """Clear the global AI Copilot conversation history for the active project."""
-    runtime_state["copilot_history"] = []
+    project_id = get_active_project_id()
+    _clear_project_history(project_id)
+    try:
+        get_chat_sync_coordinator().enqueue_copilot_delete(project_id)
+    except Exception as exc:
+        logger.debug("Copilot cloud delete enqueue skipped: %s", exc)
     return {
         "status": "ok",
-        "active_project_id": get_active_project_id(),
+        "active_project_id": project_id,
         "history": [],
         "messages": [],
     }
@@ -98,6 +248,7 @@ def stream_copilot_chat(payload: dict[str, Any] = Body(default_factory=dict)):
     if not is_llm_configured():
         raise HTTPException(status_code=400, detail=LLM_UNCONFIGURED_MESSAGE)
 
+    project_id = get_active_project_id()
     active_stage = payload.get("active_stage") or payload.get("stage")
     active_stage_str = str(active_stage).strip() if active_stage is not None else None
 
@@ -133,7 +284,7 @@ def stream_copilot_chat(payload: dict[str, Any] = Body(default_factory=dict)):
     site_name = get_site_name() or "伪满皇宫周边历史文化街区"
     district_name = get_site_district() or "宽城区"
     site_desc = get_site_desc() or "历史文脉保护与城市有机更新重点片区"
-    target_plot = load_stage_output("04", "target_plot", None)
+    load_stage_output("04", "target_plot", None)
     bus_ctx = _build_stage_bus_summary()
 
     system_prompt = (
@@ -152,12 +303,14 @@ def stream_copilot_chat(payload: dict[str, Any] = Body(default_factory=dict)):
         f"3. 专业、精炼、结构清晰。"
     )
 
-    history = _get_history_list()
+    history = _get_merged_project_history(project_id)
     recent_openai_history = [
         {"role": m.get("role", "user"), "content": str(m.get("content", ""))}
         for m in history[-6:]
         if isinstance(m, dict) and m.get("role") in ("user", "assistant")
     ]
+
+    user_ts = _utc_now_iso()
 
     def _gen():
         yield {
@@ -197,20 +350,30 @@ def stream_copilot_chat(payload: dict[str, Any] = Body(default_factory=dict)):
             }
             return
 
-        cur_history = _get_history_list()
-        cur_history.append({
+        assistant_ts = _utc_now_iso()
+        if assistant_ts < user_ts:
+            assistant_ts = user_ts
+        user_entry: dict[str, Any] = {
+            "id": f"cop_{uuid.uuid4().hex[:12]}",
             "role": "user",
             "content": user_msg,
+            "created_at": user_ts,
             "active_stage": active_stage_str,
-        })
-        cur_history.append({
+        }
+        assistant_entry: dict[str, Any] = {
+            "id": f"cop_{uuid.uuid4().hex[:12]}",
             "role": "assistant",
             "content": accumulated,
+            "created_at": assistant_ts,
             "active_stage": active_stage_str,
             "citations": citations,
-        })
-        if len(cur_history) > 50:
-            runtime_state["copilot_history"] = cur_history[-50:]
+        }
+        persisted = _append_project_exchange(project_id, user_entry, assistant_entry)
+
+        try:
+            get_chat_sync_coordinator().enqueue_copilot_push(project_id, persisted)
+        except Exception as exc:
+            logger.debug("Copilot cloud push enqueue skipped: %s", exc)
 
         yield {
             "type": "done",
@@ -218,7 +381,7 @@ def stream_copilot_chat(payload: dict[str, Any] = Body(default_factory=dict)):
             "content": accumulated,
             "answer": accumulated,
             "citations": citations,
-            "history_length": len(_get_history_list()),
+            "history_length": len(persisted),
         }
 
     return sse_response(_gen())

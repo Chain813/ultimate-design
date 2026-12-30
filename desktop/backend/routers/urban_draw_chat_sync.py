@@ -1332,9 +1332,13 @@ class ChatSyncCoordinator:
         )
 
     def enqueue_copilot_delete(self, project_id: str) -> bool:
-        if not self._check_auth(write=True):
-            return False
+        auth = self._check_auth(write=True)
         tid = copilot_thread_id(project_id)
+        if auth:
+            with _STATE_LOCK:
+                _REMOTE_CACHE.get(str(auth["account_key"]), {}).get("desktop_copilot", {}).pop(tid, None)
+        else:
+            return False
         return self._enqueue_job(
             ("delete", "desktop_copilot", tid),
             {"op": "delete_copilot", "project_id": project_id},
@@ -1354,9 +1358,13 @@ class ChatSyncCoordinator:
         )
 
     def enqueue_studio_delete(self, session_id: str) -> bool:
-        if not self._check_auth(write=True):
-            return False
+        auth = self._check_auth(write=True)
         tid = studio_thread_id(session_id)
+        if auth:
+            with _STATE_LOCK:
+                _REMOTE_CACHE.get(str(auth["account_key"]), {}).get("desktop_studio", {}).pop(tid, None)
+        else:
+            return False
         return self._enqueue_job(
             ("delete", "desktop_studio", tid),
             {"op": "delete_studio", "session_id": session_id},

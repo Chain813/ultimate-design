@@ -104,7 +104,7 @@ def _start_parent_watchdog_if_configured() -> None:
 def _ensure_static_directories() -> None:
     """Ensure writable output directories exist (safe even when ROOT_DIR is read-only under Program Files)."""
     out_dir = get_writable_output_dir()
-    for sub in ("deliverables", "aigc", "aigc/previews", "nano_banana/uploads", "nano_banana/outputs"):
+    for sub in ("deliverables", "aigc", "aigc/previews", "copilot", "nano_banana/uploads", "nano_banana/outputs"):
         (out_dir / sub).mkdir(parents=True, exist_ok=True)
     for rel in ("static", "assets"):
         try:
