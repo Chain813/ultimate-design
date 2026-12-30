@@ -65,7 +65,29 @@ interface NanoBananaInspectorProps {
   onChangeVideoDuration: (sec: number) => void;
 }
 
-function formatPriceLine(model: NanoBananaImageModel): string {
+const POSITIVE_YUAN_RE = /^(0|[1-9]\d{0,11})(?:\.\d{1,4})?$/;
+
+function parseRelayYuan(raw: unknown): number | null {
+  if (typeof raw !== "string" || !POSITIVE_YUAN_RE.test(raw)) return null;
+  const val = Number(raw);
+  return Number.isFinite(val) && val > 0 ? val : null;
+}
+
+function formatPriceLine(model: NanoBananaImageModel, isRelay: boolean): string {
+  if (isRelay) {
+    if (model.available === false) return "费用核实中，暂不可用";
+    const sizes = model.relay_allowed_sizes?.length
+      ? model.relay_allowed_sizes
+      : model.resolutions;
+    const parts: string[] = [];
+    for (const res of sizes) {
+      const raw = model.relay_estimated_yuan?.[res];
+      if (parseRelayYuan(raw) !== null) {
+        parts.push(`${res} 约 ¥${raw}`);
+      }
+    }
+    return parts.length > 0 ? parts.join(" · ") : "费用核实中，暂不可用";
+  }
   return model.resolutions
     .map((res) => {
       const p = model.pricing?.[res];
@@ -121,6 +143,7 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
   const activeModel =
     catalog.image_models.find((m) => m.id === selectedModel) ?? catalog.image_models[0];
   const activeCaps = new Set(activeModel?.capabilities ?? ["generate"]);
+  const isRelay = Boolean(catalog.is_relay);
   const fx = catalog.usd_to_cny_ref || 7.25;
 
   if (engineTab === "video") {
@@ -130,6 +153,10 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
     const usdPerSec = catalog.video_model.pricing_usd_per_sec[videoResolution] ?? 0.0232;
     const estUsd = usdPerSec * clampedDur;
     const estCny = estUsd * fx;
+    const relayVideo5s = isRelay
+      ? parseRelayYuan(catalog.video_model.relay_estimated_yuan?.[videoResolution])
+      : null;
+    const relayVideoEstRmb = relayVideo5s !== null ? (relayVideo5s / 5) * clampedDur : null;
 
     return (
       <div className="space-y-4 px-3 pb-4 text-xs">
@@ -139,9 +166,11 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
               <Video size={14} className="text-[var(--accent)]" />
               Omni 1.2 Flash
             </span>
-            <span className="rounded-full bg-[#FF9500]/15 px-2 py-0.5 text-[10.5px] font-medium text-[#b25000]">
-              Paid Tier
-            </span>
+            {!isRelay && (
+              <span className="rounded-full bg-[#FF9500]/15 px-2 py-0.5 text-[10.5px] font-medium text-[#b25000]">
+                Paid Tier
+              </span>
+            )}
           </div>
           <div className="mt-1 text-[11px] text-[var(--label-secondary)]">
             24fps + 原生音效 · 支持多轮改视频与续写
@@ -175,9 +204,32 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
           </div>
           <div className="grid grid-cols-2 gap-1.5">
             {catalog.video_model.resolutions.map((res) => {
+              const selected = videoResolution === res;
+              if (isRelay) {
+                const total5s = parseRelayYuan(catalog.video_model.relay_estimated_yuan?.[res]);
+                const perSecRmb = total5s !== null ? total5s / 5 : null;
+                return (
+                  <button
+                    key={res}
+                    type="button"
+                    onClick={() => onSelectVideoResolution(res)}
+                    className={`rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
+                      selected
+                        ? "border-[var(--accent)] bg-[var(--accent-tint)] text-[var(--accent)]"
+                        : "border-[var(--sep-hairline)] hover:bg-black/[0.03]"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between font-semibold">
+                      <span className="uppercase">{res}</span>
+                      <span className="text-[10.5px] font-normal ud-tabular">
+                        {perSecRmb !== null ? `¥${perSecRmb.toFixed(2)}/s` : "以账单实扣为准"}
+                      </span>
+                    </div>
+                  </button>
+                );
+              }
               const rate = catalog.video_model.pricing_usd_per_sec[res] ?? 0;
               const rateCny = rate * fx;
-              const selected = videoResolution === res;
               return (
                 <button
                   key={res}
@@ -247,9 +299,13 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
 
         <section className="rounded-xl border border-[var(--sep-hairline)] bg-black/[0.02] p-2.5 ud-tabular">
           <div className="flex items-center justify-between text-[11px] text-[var(--label-secondary)]">
-            <span>本次预估（官方参考）</span>
+            <span>{isRelay ? "本次参考（人民币结算）" : "本次预估（官方参考）"}</span>
             <span className="font-semibold text-[var(--label-primary)]">
-              ${estUsd.toFixed(2)} · ¥{estCny.toFixed(2)}
+              {isRelay
+                ? relayVideoEstRmb !== null
+                  ? `约 ¥${relayVideoEstRmb.toFixed(2)}`
+                  : "以账单实扣为准"
+                : `$${estUsd.toFixed(2)} · ¥${estCny.toFixed(2)}`}
             </span>
           </div>
           {(videoResolution === "1080p" || videoResolution === "4k" || clampedDur > 10) && (
@@ -262,41 +318,64 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
     );
   }
 
+  const activeRelayEstRaw =
+    isRelay && activeModel?.available !== false
+      ? activeModel?.relay_estimated_yuan?.[imageSize]
+      : undefined;
+  const activeRelayEst = parseRelayYuan(activeRelayEstRaw) !== null ? activeRelayEstRaw : undefined;
+  const allowedImageSizes = isRelay
+    ? activeModel?.available === false
+      ? []
+      : activeModel?.relay_allowed_sizes ?? activeModel?.resolutions ?? []
+    : activeModel?.resolutions ?? [];
+
   // Image mode inspector
   return (
     <div className="space-y-4 px-3 pb-4 text-xs">
       <section>
-        <div className="mb-1 font-medium text-[var(--label-secondary)]">模型与基础出图参考价</div>
+        <div className="mb-1 font-medium text-[var(--label-secondary)]">
+          {isRelay ? "模型与人民币参考价" : "模型与基础出图参考价"}
+        </div>
         <p className="mb-1.5 text-[11px] leading-relaxed text-[var(--label-secondary)]">
-          仅指图像输出，不含输入、思考、联网或服务费，不是总价或扣费上限。
+          {isRelay
+            ? "按实际 Token 用量人民币结算，参考价不是扣费上限，实扣以账单为准。"
+            : "仅指图像输出，不含输入、思考、联网或服务费，不是总价或扣费上限。"}
         </p>
         <div className="space-y-1.5">
           {catalog.image_models.map((m) => {
             const active = m.id === selectedModel;
+            const unavailable = isRelay && m.available === false;
             return (
               <button
                 key={m.id}
                 type="button"
                 data-testid={`nb-model-${m.id}`}
+                disabled={unavailable}
                 onClick={() => onSelectModel(m.id)}
                 className={`w-full rounded-xl border px-2.5 py-2 text-left transition-colors ${
-                  active
-                    ? "border-[var(--accent)] bg-[var(--accent-tint)]"
-                    : "border-[var(--sep-hairline)] hover:bg-black/[0.03]"
+                  unavailable
+                    ? "cursor-not-allowed border-transparent bg-black/[0.03] text-[var(--label-tertiary)] opacity-60"
+                    : active
+                      ? "border-[var(--accent)] bg-[var(--accent-tint)]"
+                      : "border-[var(--sep-hairline)] hover:bg-black/[0.03]"
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className={`font-semibold ${active ? "text-[var(--accent)]" : ""}`}>
+                  <span className={`font-semibold ${active && !unavailable ? "text-[var(--accent)]" : ""}`}>
                     {m.short_label}
                   </span>
-                  {m.tier === "flagship" && (
+                  {unavailable ? (
+                    <span className="rounded-full bg-black/[0.07] px-1.5 py-0.5 text-[10px] font-medium text-[var(--label-secondary)]">
+                      暂不可用
+                    </span>
+                  ) : m.tier === "flagship" ? (
                     <span className="inline-flex items-center gap-0.5 rounded-full bg-[var(--accent)]/15 px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
                       <Sparkles size={10} /> 旗舰
                     </span>
-                  )}
+                  ) : null}
                 </div>
                 <div className="mt-0.5 text-[10.5px] text-[var(--label-secondary)] ud-tabular">
-                  {formatPriceLine(m)}
+                  {formatPriceLine(m, isRelay)}
                 </div>
               </button>
             );
@@ -336,13 +415,14 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
         <div className="mb-1.5 flex items-center justify-between">
           <span className="font-medium text-[var(--label-secondary)]">分辨率</span>
           <span className="text-[11px] font-medium text-[var(--label-primary)] ud-tabular">
-            暂无可靠总价
+            {isRelay ? (activeRelayEst ? `参考约 ¥${activeRelayEst}` : "费用待核实") : "暂无可靠总价"}
           </span>
         </div>
         <div className="grid grid-cols-4 gap-1.5">
           {(["1K", "2K", "4K", "8K"] as const).map((sz) => {
             const supported =
-              activeModel?.resolutions.includes(sz) &&
+              Boolean(activeModel?.resolutions.includes(sz)) &&
+              allowedImageSizes.includes(sz) &&
               !(imageMode === "upscale" && sz === "1K") &&
               !(imageMode === "svg_layering" && (sz === "4K" || sz === "8K"));
             const active = imageSize === sz;

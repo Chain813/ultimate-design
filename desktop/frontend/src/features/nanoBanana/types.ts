@@ -37,6 +37,10 @@ export interface NanoBananaImageModel {
   pricing: Record<string, ImagePriceEntry>;
   tokens: Record<string, number>;
   supports_search_grounding: boolean;
+  available?: boolean;
+  relay_allowed_sizes?: string[];
+  relay_estimated_yuan?: Record<string, string>;
+  relay_prehold_micro?: Record<string, number>;
 }
 
 export interface CostEstimate {
@@ -67,10 +71,13 @@ export interface OmniVideoModelSpec {
   pricing_usd_per_sec: Record<string, number>;
   paid_tier_only: boolean;
   sample_5s: Record<string, CostEstimate>;
+  relay_estimated_yuan?: Record<string, string>;
 }
 
 export interface NanoBananaCatalog {
   configured: boolean;
+  is_relay?: boolean;
+  relay_pricing_verified?: boolean;
   base_url: string;
   gateway_label: string;
   studio_default_model: string;

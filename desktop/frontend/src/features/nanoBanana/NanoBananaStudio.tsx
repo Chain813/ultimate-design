@@ -107,6 +107,14 @@ function parseBalanceYuan(text?: string | null): string | undefined {
   return m ? m[1] : undefined;
 }
 
+const POSITIVE_YUAN_RE = /^(0|[1-9]\d{0,11})(?:\.\d{1,4})?$/;
+
+function parsePositiveYuan(raw: unknown): number | null {
+  if (typeof raw !== "string" || !POSITIVE_YUAN_RE.test(raw)) return null;
+  const val = Number(raw);
+  return Number.isFinite(val) && val > 0 ? val : null;
+}
+
 function stillReceipt(turn: NanoBananaTurn) {
   const value: unknown = turn.charged_yuan;
   const raw = typeof value === "string" || typeof value === "number" ? String(value).trim() : "";
@@ -205,6 +213,9 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
   const activeModelObj = useMemo(
     () => catalog?.image_models.find((m) => m.id === selectedModel) ?? catalog?.image_models[0] ?? null,
     [catalog, selectedModel],
+  );
+  const relayImageUnavailable = Boolean(
+    engineTab === "image" && catalog?.is_relay && activeModelObj?.available === false,
   );
 
   const maxVideoDur = videoMode === "first_last_frame" || videoMode === "extend" ? 10 : 15;
@@ -338,12 +349,29 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
     setMaskMedia(null);
   }, [activeProjectId]);
 
+  useEffect(() => {
+    if (!catalog?.is_relay || !activeModelObj || activeModelObj.available === false) return;
+    const allowed = activeModelObj.relay_allowed_sizes;
+    if (allowed && allowed.length > 0 && !allowed.includes(imageSize)) {
+      const eligible = allowed.filter(
+        (sz) =>
+          !(imageMode === "upscale" && sz === "1K") &&
+          !(imageMode === "svg_layering" && (sz === "4K" || sz === "8K")),
+      );
+      setImageSize(eligible[0] ?? allowed[0]);
+    }
+  }, [catalog?.is_relay, activeModelObj, imageSize, imageMode]);
+
   const handleSelectModel = (modelId: string) => {
     setSelectedModel(modelId);
     const spec = catalog?.image_models.find((m) => m.id === modelId);
     if (!spec) return;
-    if (!spec.resolutions.includes(imageSize)) {
-      setImageSize(spec.resolutions[spec.resolutions.length - 1] || "1K");
+    const validSizes =
+      catalog?.is_relay && spec.relay_allowed_sizes?.length
+        ? spec.relay_allowed_sizes
+        : spec.resolutions;
+    if (!validSizes.includes(imageSize)) {
+      setImageSize(validSizes[validSizes.length - 1] || "1K");
     }
     if (imageMode !== "generate" && !spec.capabilities.includes(imageMode)) {
       setImageMode("generate");
@@ -702,6 +730,10 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
     setInsufficientBalance(null);
 
     if (engineTab === "image") {
+      if (catalog?.is_relay && activeModelObj?.available === false) {
+        showNotice("当前生图费用核实中，暂未开放生图，请稍后刷新重试", "error");
+        return;
+      }
       if (imageMode === "segment" && !attachments.length) {
         showNotice("主体抠图需先附上一张原图", "error");
         return;
@@ -743,7 +775,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
           reference_paths: attachments.map((a) => a.path),
           mask_path: imageMode === "inpaint" ? maskMedia?.path : undefined,
           previous_interaction_id:
-            imageMode !== "svg_layering" && imageMode !== "upscale"
+            !catalog?.is_relay && imageMode !== "svg_layering" && imageMode !== "upscale"
               ? activeChain?.interactionId
               : undefined,
           auto_translate_en: autoTranslateImage,
@@ -858,7 +890,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
     setImageMode("generate");
     setMaskMedia(null);
     setAttachments([item]);
-    if (turn.interaction_id) {
+    if (turn.interaction_id && !catalog?.is_relay) {
       setChainState({
         kind: "image",
         interactionId: turn.interaction_id,
@@ -985,6 +1017,23 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
 
   // Live cost summary pill for composer
   const composerCostText = useMemo(() => {
+    if (catalog?.is_relay) {
+      if (engineTab === "video") {
+        const total5s = parsePositiveYuan(catalog.video_model.relay_estimated_yuan?.[videoResolution]);
+        if (total5s !== null) {
+          const estRmb = (total5s / 5) * effectiveVideoDuration;
+          return `参考约 ¥${estRmb.toFixed(2)} · 以实际账单为准`;
+        }
+        return "以账单实扣为准";
+      }
+      if (activeModelObj?.available === false) {
+        return "当前生图费用核实中，暂不可用";
+      }
+      const est = activeModelObj?.relay_estimated_yuan?.[imageSize];
+      return parsePositiveYuan(est) !== null
+        ? `参考约 ¥${est} · 以实际账单为准`
+        : "费用核实中，暂不可用";
+    }
     const fx = catalog?.usd_to_cny_ref ?? 7.25;
     if (engineTab === "video") {
       const rate = catalog?.video_model.pricing_usd_per_sec[videoResolution] ?? 0.0232;
@@ -992,7 +1041,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
       return `约 $${usd.toFixed(2)} · ¥${(usd * fx).toFixed(2)}`;
     }
     return catalog?.configured === false ? "尚未连接生图服务" : "暂无可靠总价 · 以实际账单为准";
-  }, [catalog, engineTab, effectiveVideoDuration, videoResolution]);
+  }, [catalog, engineTab, effectiveVideoDuration, videoResolution, activeModelObj, imageSize]);
 
   const turns = activeSession?.turns ?? [];
   const autoTranslate = engineTab === "video" ? autoTranslateVideo : autoTranslateImage;
@@ -1302,6 +1351,24 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
           </div>
         )}
 
+        {/* Strict image cost policy unavailable banner */}
+        {relayImageUnavailable && (
+          <div
+            data-testid="nb-relay-image-unavailable-banner"
+            role="status"
+            className="flex items-center justify-between gap-2 border-b border-[#FF9500]/25 bg-[#FF9500]/10 px-4 py-1.5 text-xs text-[#9a4700]"
+          >
+            <span>当前生图费用核实中，暂未开放生图，请稍后刷新重试</span>
+            <button
+              type="button"
+              onClick={() => void refreshCatalog()}
+              className="shrink-0 font-medium underline hover:opacity-80"
+            >
+              刷新状态
+            </button>
+          </div>
+        )}
+
         {/* Notice banner */}
         {notice && (
           <div
@@ -1378,9 +1445,13 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
                           实扣 ¥{turn.charged_yuan}
                           {turn.balance_yuan ? ` · 余额 ¥${turn.balance_yuan}` : ""}
                         </span>
+                      ) : catalog?.is_relay ? (
+                        <span className="ml-auto text-[var(--label-primary)] ud-tabular">
+                          {turn.status === "pending" ? "费用待确认" : "未收到扣费回执，请核对账单"}
+                        </span>
                       ) : turn.cost_estimate ? (
                         <span className="ml-auto ud-tabular">
-                          参考 ${turn.cost_estimate.usd.toFixed(turn.kind === "video" ? 2 : 4)} · ¥
+                          参考 ${turn.cost_estimate.usd.toFixed(2)} · ¥
                           {turn.cost_estimate.cny_ref.toFixed(2)}
                         </span>
                       ) : null}
@@ -1850,7 +1921,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
                   variant="prominent"
                   size="sm"
                   data-testid="nb-generate-btn"
-                  disabled={busy}
+                  disabled={busy || relayImageUnavailable}
                   onClick={() => void handleSubmit()}
                 >
                   {activeJobId || submitting ? <Loader2 size={13} className="animate-spin" /> : <Send size={13} />}

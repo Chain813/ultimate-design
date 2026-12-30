@@ -83,6 +83,12 @@ logger = logging.getLogger("ultimateDESIGN.backend.nano_banana")
 router = APIRouter(prefix="/api/v1/nano-banana", tags=["nano-banana"])
 
 _SESSIONS_LOCK = threading.RLock()
+_RELAY_PRICE_LOCK = threading.Lock()
+_RELAY_PRICE_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_RELAY_PRICE_TTL_SEC = 60.0
+_RELAY_PRODUCTS_URL = "https://draw.jiyan.ink/api/payment/products"
+_POSITIVE_YUAN_RE = re.compile(r"\A(0|[1-9]\d{0,11})(?:\.(\d{1,4}))?\Z")
+_MAX_SAFE_MICRO_YUAN = (1 << 53) - 1
 _SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
 _SAFE_VIDEO_URI_RE = re.compile(
     r"^(files/[A-Za-z0-9._-]{1,128}|https://generativelanguage\.googleapis\.com/v1beta/files/[A-Za-z0-9._-]{1,128})$"
@@ -539,6 +545,181 @@ def _resolve_studio_gemini_credentials() -> tuple[str, str]:
     return base_url, get_configured_gemini_api_key()
 
 
+def _parse_positive_yuan(raw: Any) -> str | None:
+    """Validate a clean positive decimal yuan string with up to 4 decimal places."""
+    if not isinstance(raw, str):
+        return None
+    m = _POSITIVE_YUAN_RE.fullmatch(raw)
+    if not m:
+        return None
+    units = int(m.group(1))
+    frac = int((m.group(2) or "").ljust(4, "0"))
+    if units * 10_000 + frac <= 0:
+        return None
+    return raw
+
+
+def _parse_positive_prehold_micro(raw: Any) -> int | None:
+    """Validate a strict positive integer micro_yuan value (rejects bool/float/str)."""
+    if type(raw) is int and 0 < raw <= _MAX_SAFE_MICRO_YUAN:
+        return raw
+    return None
+
+
+def _clear_relay_pricing_cache() -> None:
+    with _RELAY_PRICE_LOCK:
+        _RELAY_PRICE_CACHE["ts"] = 0.0
+        _RELAY_PRICE_CACHE["data"] = None
+
+
+def _fetch_relay_products_http(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float = 4.0,
+    follow_redirects: bool = False,
+) -> Any:
+    import httpx
+
+    return httpx.get(
+        url,
+        headers=headers,
+        timeout=timeout,
+        follow_redirects=follow_redirects,
+    )
+
+
+def _get_relay_pricing_map() -> dict[str, dict[str, Any]] | None:
+    """Fetch and validate live pure-RMB pricing & strict availability from draw.jiyan.ink (60s TTL)."""
+    now = time.monotonic()
+    with _RELAY_PRICE_LOCK:
+        cached_data = _RELAY_PRICE_CACHE.get("data")
+        cached_ts = float(_RELAY_PRICE_CACHE.get("ts") or 0.0)
+        if cached_data is not None and (now - cached_ts) < _RELAY_PRICE_TTL_SEC:
+            return cached_data
+
+    try:
+        resp = _fetch_relay_products_http(
+            _RELAY_PRODUCTS_URL,
+            headers={"Accept": "application/json"},
+            timeout=4.0,
+            follow_redirects=False,
+        )
+    except Exception as exc:
+        logger.warning("Failed to fetch jiyan relay product catalog: %s", exc)
+        return None
+
+    if getattr(resp, "status_code", None) != 200:
+        return None
+
+    try:
+        payload = resp.json()
+    except Exception:
+        return None
+
+    if not isinstance(payload, dict):
+        return None
+    raw_models = payload.get("models")
+    if not isinstance(raw_models, list) or not raw_models:
+        return None
+
+    id_counts: dict[str, int] = {}
+    for entry in raw_models:
+        if isinstance(entry, dict):
+            mid = entry.get("id")
+            if isinstance(mid, str) and mid.strip():
+                id_counts[mid] = id_counts.get(mid, 0) + 1
+
+    parsed: dict[str, dict[str, Any]] = {}
+    for entry in raw_models:
+        if not isinstance(entry, dict):
+            continue
+        mid = entry.get("id")
+        if not isinstance(mid, str) or not mid.strip() or id_counts.get(mid, 0) != 1:
+            continue
+
+        media_type = entry.get("media_type")
+        is_video = media_type == "video" or (media_type is None and mid == OMNI_VIDEO_MODEL)
+        avail_raw = entry.get("available")
+        avail_ok = (avail_raw is None or avail_raw is True) and not entry.get("unavailable_code")
+        raw_sizes = entry.get("allowed_sizes")
+        raw_est = entry.get("estimated_yuan")
+        raw_hold = entry.get("prehold_micro")
+
+        if is_video:
+            clean_sizes: list[str] = []
+            clean_est: dict[str, str] = {}
+            if avail_ok and isinstance(raw_sizes, list) and raw_sizes and isinstance(raw_est, dict):
+                all_valid = True
+                for sz in raw_sizes:
+                    if not isinstance(sz, str) or not sz.strip():
+                        all_valid = False
+                        break
+                    est_val = _parse_positive_yuan(raw_est.get(sz))
+                    if est_val is None:
+                        all_valid = False
+                        break
+                    if sz not in clean_est:
+                        clean_sizes.append(sz)
+                    clean_est[sz] = est_val
+                if not all_valid:
+                    clean_sizes = []
+                    clean_est = {}
+            parsed[mid] = {
+                "media_type": "video",
+                "available": bool(clean_sizes),
+                "allowed_sizes": clean_sizes,
+                "estimated_yuan": clean_est,
+                "prehold_micro": {},
+            }
+        else:
+            if media_type not in (None, "image"):
+                continue
+            clean_sizes = []
+            clean_est = {}
+            clean_hold: dict[str, int] = {}
+            if (
+                avail_ok
+                and isinstance(raw_sizes, list)
+                and raw_sizes
+                and isinstance(raw_est, dict)
+                and isinstance(raw_hold, dict)
+            ):
+                all_valid = True
+                for sz in raw_sizes:
+                    if not isinstance(sz, str) or not sz.strip():
+                        all_valid = False
+                        break
+                    est_val = _parse_positive_yuan(raw_est.get(sz))
+                    hold_val = _parse_positive_prehold_micro(raw_hold.get(sz))
+                    if est_val is None or hold_val is None:
+                        all_valid = False
+                        break
+                    if sz not in clean_est:
+                        clean_sizes.append(sz)
+                    clean_est[sz] = est_val
+                    clean_hold[sz] = hold_val
+                if not all_valid:
+                    clean_sizes = []
+                    clean_est = {}
+                    clean_hold = {}
+            parsed[mid] = {
+                "media_type": "image",
+                "available": bool(clean_sizes),
+                "allowed_sizes": clean_sizes,
+                "estimated_yuan": clean_est,
+                "prehold_micro": clean_hold,
+            }
+
+    if not parsed:
+        return None
+
+    with _RELAY_PRICE_LOCK:
+        _RELAY_PRICE_CACHE["ts"] = time.monotonic()
+        _RELAY_PRICE_CACHE["data"] = parsed
+    return parsed
+
+
 @router.get("/catalog")
 def get_nano_banana_catalog() -> dict[str, Any]:
     """Return official Nano Banana 3 & Omni 1.2 Flash catalog, pricing, and connection state."""
@@ -553,8 +734,12 @@ def get_nano_banana_catalog() -> dict[str, Any]:
     has_llm = is_llm_configured()
     configured = bool(effective_key)
 
+    relay_map = _get_relay_pricing_map() if is_relay else None
+    relay_pricing_verified = bool(relay_map) if is_relay else True
+
     image_models_payload = []
     for item in GEMINI_IMAGE_MODELS:
+        spec_resolutions = list(item["resolutions"])
         pricing_detail = {
             res: {
                 "usd": usd,
@@ -563,40 +748,72 @@ def get_nano_banana_catalog() -> dict[str, Any]:
             }
             for res, usd in item["pricing_usd"].items()
         }
-        image_models_payload.append(
-            {
-                **item,
-                "resolutions": list(item["resolutions"]),
-                "thinking_levels": list(item["thinking_levels"]),
-                "capabilities": list(item["capabilities"]),
-                "pricing": pricing_detail,
-            }
-        )
+        model_entry: dict[str, Any] = {
+            **item,
+            "resolutions": spec_resolutions,
+            "thinking_levels": list(item["thinking_levels"]),
+            "capabilities": list(item["capabilities"]),
+            "pricing": pricing_detail,
+        }
+        if is_relay:
+            relay_item = relay_map.get(item["id"]) if relay_map else None
+            valid_sizes: list[str] = []
+            relay_est: dict[str, str] = {}
+            relay_hold: dict[str, int] = {}
+            if relay_item and relay_item.get("available") is True:
+                for sz in relay_item.get("allowed_sizes") or []:
+                    if sz in spec_resolutions:
+                        est_v = relay_item["estimated_yuan"].get(sz)
+                        hold_v = relay_item["prehold_micro"].get(sz)
+                        if est_v is not None and hold_v is not None:
+                            valid_sizes.append(sz)
+                            relay_est[sz] = est_v
+                            relay_hold[sz] = hold_v
+            model_entry["available"] = bool(valid_sizes)
+            model_entry["relay_allowed_sizes"] = valid_sizes
+            model_entry["relay_estimated_yuan"] = relay_est
+            model_entry["relay_prehold_micro"] = relay_hold
+        else:
+            model_entry["available"] = True
+        image_models_payload.append(model_entry)
 
     video_pricing = {
         res: estimate_omni_video_cost(res, 5)
         for res in SUPPORTED_VIDEO_RESOLUTIONS
     }
+    video_model_payload: dict[str, Any] = {
+        **OMNI_VIDEO_MODEL_SPEC,
+        "resolutions": list(OMNI_VIDEO_MODEL_SPEC["resolutions"]),
+        "aspect_ratios": list(OMNI_VIDEO_MODEL_SPEC["aspect_ratios"]),
+        "modes": list(OMNI_VIDEO_MODEL_SPEC["modes"]),
+        "sample_5s": video_pricing,
+    }
+    if is_relay:
+        relay_video = relay_map.get(OMNI_VIDEO_MODEL) if relay_map else None
+        video_relay_est: dict[str, str] = {}
+        if relay_video and relay_video.get("available") is True:
+            for res in OMNI_VIDEO_MODEL_SPEC["resolutions"]:
+                est_v = relay_video["estimated_yuan"].get(res)
+                if est_v is not None:
+                    video_relay_est[res] = est_v
+        video_model_payload["relay_estimated_yuan"] = video_relay_est
+
     from src.engines.white_model_renderer import PRESET_VIEWS
 
     return {
         "status": "ok",
         "configured": configured,
+        "is_relay": is_relay,
+        "relay_pricing_verified": relay_pricing_verified,
         "base_url": root_url,
-        "gateway_label": "UrbanDraw 中转站" if is_relay else ("Google 官方 API" if "googleapis.com" in root_url else root_url),
+        "gateway_label": "极研云端" if is_relay else ("Google 官方 API" if "googleapis.com" in root_url else root_url),
         "studio_default_model": STUDIO_DEFAULT_IMAGE_MODEL,
         "configured_default_model": configured_model,
         "usd_to_cny_ref": USD_TO_CNY_REF,
         "translation_available": bool(has_llm or (configured and not is_relay)),
         "aspect_ratios": list(SUPPORTED_ASPECT_RATIOS_ORDERED),
         "image_models": image_models_payload,
-        "video_model": {
-            **OMNI_VIDEO_MODEL_SPEC,
-            "resolutions": list(OMNI_VIDEO_MODEL_SPEC["resolutions"]),
-            "aspect_ratios": list(OMNI_VIDEO_MODEL_SPEC["aspect_ratios"]),
-            "modes": list(OMNI_VIDEO_MODEL_SPEC["modes"]),
-            "sample_5s": video_pricing,
-        },
+        "video_model": video_model_payload,
         "site_views": [
             {"id": k, "label": str(getattr(v, "name", k))}
             for k, v in PRESET_VIEWS.items()

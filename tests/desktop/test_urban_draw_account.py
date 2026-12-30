@@ -451,6 +451,14 @@ def test_nano_banana_uses_device_token_on_relay_and_propagates_402_prehold(
     _setup_isolated_env(tmp_path, monkeypatch)
     dev_tok = _make_demo_token("ud_dev", "studio_gen")
     monkeypatch.setenv("GEMINI_API_BASE_URL", "https://draw.239020.xyz")
+    from desktop.backend.routers import nano_banana as nb_router
+
+    nb_router._clear_relay_pricing_cache()
+    monkeypatch.setattr(
+        nb_router,
+        "_fetch_relay_products_http",
+        lambda *a, **kw: _fake_httpx_response(status_code=503, json_data={"error": "offline"}),
+    )
 
     app = create_app()
     with TestClient(app) as client:
@@ -466,7 +474,7 @@ def test_nano_banana_uses_device_token_on_relay_and_propagates_402_prehold(
         )
         cat1 = client.get("/api/v1/nano-banana/catalog").json()
         assert cat1["configured"] is True
-        assert cat1["gateway_label"] == "UrbanDraw 中转站"
+        assert cat1["gateway_label"] == "极研云端"
 
         seen_headers: list[dict[str, str]] = []
         png_b64 = base64.b64encode(_png_bytes()).decode("ascii")

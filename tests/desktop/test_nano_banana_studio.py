@@ -94,6 +94,9 @@ def _setup_isolated_env(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr("desktop.backend.main.get_writable_output_dir", lambda: tmp_path)
     monkeypatch.setattr("desktop.backend.routers.nano_banana.get_writable_output_dir", lambda: tmp_path)
     monkeypatch.setattr("desktop.backend.routers.detail_aigc.get_writable_output_dir", lambda: tmp_path)
+    from desktop.backend.routers import nano_banana as nb_router
+
+    nb_router._clear_relay_pricing_cache()
 
     # Keep the app lifespan and the stage bus away from the user's workspace, including on reload.
     monkeypatch.setenv("UD_USER_DATA_DIR", str(tmp_path))
@@ -681,6 +684,10 @@ def test_urbandraw_relay_guards_skip_translate_force_uri_and_cap_video_size(tmp_
     assert http_calls == []
 
     # 2. Catalog reports translation_available=False on relay without DeepSeek, and rejects 8K layer_decompose
+    monkeypatch.setattr(
+        "desktop.backend.routers.nano_banana._fetch_relay_products_http",
+        lambda *a, **kw: _FakeResp(status_code=503, json_data={"error": "offline"}),
+    )
     app = create_app()
     with TestClient(app) as client:
         cat = client.get("/api/v1/nano-banana/catalog", headers=auth)
@@ -762,12 +769,17 @@ def test_urbandraw_relay_guards_apply_to_draw_jiyan_ink_and_ud_live_keys(tmp_pat
         assert http_calls == []
 
         # 2. Catalog detects UrbanDraw relay & disables Gemini translation; 8K layer_decompose rejected with 422
+        monkeypatch.setattr(
+            "desktop.backend.routers.nano_banana._fetch_relay_products_http",
+            lambda *a, **kw: _FakeResp(status_code=503, json_data={"error": "offline"}),
+        )
         app = create_app()
         with TestClient(app) as client:
             cat = client.get("/api/v1/nano-banana/catalog", headers=auth)
             assert cat.status_code == 200
             cat_body = cat.json()
-            assert cat_body["gateway_label"] == "UrbanDraw 中转站"
+            assert cat_body["gateway_label"] == "极研云端"
+            assert cat_body["is_relay"] is True
             assert cat_body["translation_available"] is False
 
             r_8k_dec = client.post(
@@ -1133,3 +1145,170 @@ def test_studio_recover_video_is_get_only(tmp_path: Path, monkeypatch, failed_ge
         assert len(posts) == 1
         assert len(gets) == failed_get + 2 and all("/v1beta/files/safe-id" in u for u in gets)
         assert len(client.get("/api/v1/nano-banana/sessions").json()["sessions"][0]["turns"]) == 1
+
+
+def test_catalog_syncs_jiyan_rmb_pricing_and_strict_unavailable(tmp_path: Path, monkeypatch) -> None:
+    """Catalog syncs live pure-RMB pricing & strict unavailability from draw.jiyan.ink and fails closed."""
+    from desktop.backend.routers import nano_banana as nb
+
+    _setup_isolated_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("UD_SESSION_TOKEN", "placeholder-catalog-tok")
+    monkeypatch.setenv("GEMINI_API_BASE_URL", "https://draw.239020.xyz")
+    monkeypatch.setenv("GEMINI_API_KEY", "ud_live_fake_catalog_key")
+    auth = {"X-UD-Token": "placeholder-catalog-tok"}
+
+    if hasattr(nb, "_RELAY_PRICE_CACHE"):
+        nb._RELAY_PRICE_CACHE["ts"] = 0.0
+        nb._RELAY_PRICE_CACHE["data"] = None
+
+    calls: list[dict[str, Any]] = []
+
+    def _fake_products_ok(url: str, *, headers: dict[str, str] | None = None, timeout: float = 4.0, follow_redirects: bool = False):
+        calls.append({"url": url, "headers": headers, "timeout": timeout, "follow_redirects": follow_redirects})
+        return _FakeResp(
+            status_code=200,
+            json_data={
+                "status": "ok",
+                "models": [
+                    {
+                        "id": "gemini-nano-banana-3",
+                        "available": True,
+                        "allowed_sizes": ["1K", "2K", "4K", "8K"],
+                        "estimated_yuan": {"1K": "0.30", "2K": "0.45", "4K": "1.00", "8K": "2.97"},
+                        "prehold_micro": {"1K": 4500, "2K": 6000, "4K": 13500, "8K": 36000},
+                    },
+                    {
+                        "id": "gemini-3.1-flash-lite-image",
+                        "available": False,
+                        "unavailable_code": "IMAGE_COST_UNVERIFIED",
+                        "allowed_sizes": [],
+                        "estimated_yuan": {},
+                        "prehold_micro": {},
+                    },
+                    {
+                        "id": "gemini-omni-1.2-flash",
+                        "media_type": "video",
+                        "available": True,
+                        "allowed_sizes": ["360p", "720p", "1080p", "4k"],
+                        "estimated_yuan": {"360p": "1.01", "720p": "3.03", "1080p": "4.54", "4k": "9.08"},
+                    },
+                ],
+            },
+        )
+
+    monkeypatch.setattr(nb, "_fetch_relay_products_http", _fake_products_ok)
+
+    app = create_app()
+    with TestClient(app) as client:
+        # 1. Valid relay response: pure RMB + strict unavailability synced & cached for 60s
+        res = client.get("/api/v1/nano-banana/catalog", headers=auth)
+        assert res.status_code == 200
+        body = res.json()
+        assert body["is_relay"] is True
+        assert body["gateway_label"] == "极研云端"
+        assert body["relay_pricing_verified"] is True
+
+        models_by_id = {m["id"]: m for m in body["image_models"]}
+        nb3 = models_by_id["gemini-nano-banana-3"]
+        lite = models_by_id["gemini-3.1-flash-lite-image"]
+        assert nb3["available"] is True
+        assert nb3["relay_allowed_sizes"] == ["1K", "2K", "4K", "8K"]
+        assert nb3["relay_estimated_yuan"]["1K"] == "0.30"
+        assert nb3["relay_estimated_yuan"]["8K"] == "2.97"
+        assert nb3["relay_prehold_micro"]["1K"] == 4500
+        assert nb3["relay_prehold_micro"]["8K"] == 36000
+        assert nb3["resolutions"] == ["1K", "2K", "4K", "8K"]
+
+        assert lite["available"] is False
+        assert lite["relay_allowed_sizes"] == []
+        assert lite["relay_estimated_yuan"] == {}
+        assert lite["relay_prehold_micro"] == {}
+        assert lite["resolutions"] == ["1K"]
+
+        assert body["video_model"]["relay_estimated_yuan"]["360p"] == "1.01"
+        assert body["video_model"]["relay_estimated_yuan"]["4k"] == "9.08"
+
+        assert len(calls) == 1
+        assert calls[0]["url"] == "https://draw.jiyan.ink/api/payment/products"
+        assert calls[0]["timeout"] == 4.0
+        assert calls[0]["follow_redirects"] is False
+
+        # Second call within TTL hits cache without another HTTP request
+        res2 = client.get("/api/v1/nano-banana/catalog", headers=auth)
+        assert res2.status_code == 200
+        assert len(calls) == 1
+
+        # 2. Malformed / bool prehold or non-positive decimal string fails closed per model
+        nb._RELAY_PRICE_CACHE["ts"] = 0.0
+        nb._RELAY_PRICE_CACHE["data"] = None
+        monkeypatch.setattr(
+            nb,
+            "_fetch_relay_products_http",
+            lambda *a, **kw: _FakeResp(
+                status_code=200,
+                json_data={
+                    "models": [
+                        {
+                            "id": "gemini-nano-banana-3",
+                            "allowed_sizes": ["1K", "2K"],
+                            "estimated_yuan": {"1K": "0.30", "2K": "0.45"},
+                            "prehold_micro": {"1K": 4500, "2K": True},  # bool must be rejected
+                        },
+                        {
+                            "id": "gemini-3.1-flash-lite-image",
+                            # Omitted `available` (live jiyan shape when verified) with valid quote
+                            "allowed_sizes": ["1K"],
+                            "estimated_yuan": {"1K": "0.28"},
+                            "prehold_micro": {"1K": 4000},
+                        },
+                    ]
+                },
+            ),
+        )
+        res_mixed = client.get("/api/v1/nano-banana/catalog", headers=auth)
+        assert res_mixed.status_code == 200
+        mixed_models = {m["id"]: m for m in res_mixed.json()["image_models"]}
+        assert mixed_models["gemini-nano-banana-3"]["available"] is False
+        assert mixed_models["gemini-nano-banana-3"]["relay_estimated_yuan"] == {}
+        assert mixed_models["gemini-3.1-flash-lite-image"]["available"] is True
+        assert mixed_models["gemini-3.1-flash-lite-image"]["relay_estimated_yuan"] == {"1K": "0.28"}
+
+        # 3. Fail-closed on HTTP 503 and on 302 redirect (never fabricate RMB prices)
+        for bad_status in (503, 302):
+            nb._RELAY_PRICE_CACHE["ts"] = 0.0
+            nb._RELAY_PRICE_CACHE["data"] = None
+            monkeypatch.setattr(
+                nb,
+                "_fetch_relay_products_http",
+                lambda *a, _st=bad_status, **kw: _FakeResp(status_code=_st, json_data={"error": "unavailable"}),
+            )
+            res_fail = client.get("/api/v1/nano-banana/catalog", headers=auth)
+            assert res_fail.status_code == 200
+            fail_body = res_fail.json()
+            assert fail_body["is_relay"] is True
+            assert fail_body["gateway_label"] == "极研云端"
+            assert fail_body["relay_pricing_verified"] is False
+            for m in fail_body["image_models"]:
+                assert m["available"] is False
+                assert m["relay_allowed_sizes"] == []
+                assert m["relay_estimated_yuan"] == {}
+                assert m["relay_prehold_micro"] == {}
+            assert fail_body["video_model"].get("relay_estimated_yuan") == {}
+
+        # 4. Non-relay Google official API: never fetches relay products, image models stay available
+        monkeypatch.setenv("GEMINI_API_KEY", "AIzaSy_test")
+        monkeypatch.delenv("GEMINI_API_BASE_URL", raising=False)
+        nb._RELAY_PRICE_CACHE["ts"] = 0.0
+        nb._RELAY_PRICE_CACHE["data"] = None
+
+        def _must_not_call(*a, **kw):
+            raise AssertionError("Non-relay Google official API must not fetch relay products")
+
+        monkeypatch.setattr(nb, "_fetch_relay_products_http", _must_not_call)
+        res_google = client.get("/api/v1/nano-banana/catalog", headers=auth)
+        assert res_google.status_code == 200
+        g_body = res_google.json()
+        assert g_body["is_relay"] is False
+        assert g_body["gateway_label"] == "Google 官方 API"
+        assert g_body["relay_pricing_verified"] is True
+        assert all(m["available"] is True for m in g_body["image_models"])
