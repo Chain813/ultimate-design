@@ -1717,3 +1717,54 @@ def test_pull_version_match_fast_path_writes_renamed_title_back_to_remote_cache(
         cached_sessions = coord.get_cached_studio_sessions()
         assert len(cached_sessions) == 1
         assert cached_sessions[0]["title"] == "网页端重命名后的标题"
+
+
+def test_delete_remote_only_studio_session_clears_cache_and_enqueues_cloud_delete(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from desktop.backend.routers import urban_draw_chat_sync as chat_sync
+
+    _setup_isolated_env(tmp_path, monkeypatch)
+    dev_tok = _make_demo_token("ud_dev", "del_remote_01")
+    ak = "u_9999888877776666"
+    remote_sid = "nb_remote_del1"
+    tid = chat_sync.studio_thread_id(remote_sid)
+
+    app = create_app()
+    with TestClient(app) as client:
+        _connect_device_and_authorize(client, monkeypatch, dev_token=dev_tok, device_id="dev_pc2", account_key=ak)
+
+        with chat_sync._STATE_LOCK:
+            chat_sync._REMOTE_CACHE.setdefault(ak, {}).setdefault("desktop_studio", {})[tid] = {
+                "id": tid,
+                "channel": "desktop_studio",
+                "project_id": "proj_alpha",
+                "origin_device_id": "dev_pc1",
+                "title": "远端同步画布",
+                "version": 1,
+                "updated_at": "2026-12-30T09:00:00Z",
+                "messages": [],
+            }
+
+        delete_calls: list[tuple[str, str]] = []
+
+        def _fake_del(method: str, url: str, **kw):
+            delete_calls.append((method, url))
+            return _fake_httpx_response(200, {"status": "ok"}, url=url)
+
+        monkeypatch.setattr(httpx, "request", _fake_del)
+
+        before = client.get("/api/v1/nano-banana/sessions").json()["sessions"]
+        assert any(s["id"] == remote_sid for s in before)
+
+        res = client.delete(f"/api/v1/nano-banana/sessions/{remote_sid}")
+        assert res.status_code == 200
+        assert res.json()["deleted"] == remote_sid
+
+        after = client.get("/api/v1/nano-banana/sessions").json()["sessions"]
+        assert not any(s["id"] == remote_sid for s in after)
+
+        assert chat_sync.get_chat_sync_coordinator().flush_sync_queue(timeout=5.0)
+        assert len(delete_calls) == 1
+        assert delete_calls[0][0] == "DELETE"
+        assert delete_calls[0][1].endswith(f"/api/chats/{tid}")

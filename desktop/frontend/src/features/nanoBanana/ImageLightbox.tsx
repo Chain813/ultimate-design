@@ -87,7 +87,7 @@ export function ImageLightbox({ url, onClose, onError }: ImageLightboxProps) {
         <button type="button" title="关闭 (Esc)" onClick={onClose} className={tool}><X size={18} /></button>
       </div>
       <img
-        src={buildApiUrl(url, true)}
+        src={buildApiUrl(url, url.startsWith("/"))}
         alt="预览原图"
         draggable={false}
         onLoad={(e) => setNatural({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}

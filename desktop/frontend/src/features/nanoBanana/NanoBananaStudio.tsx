@@ -1727,17 +1727,19 @@ export function NanoBananaStudio({
                         <span className="text-[10px] text-[var(--label-tertiary)] ud-tabular">
                           {s.turns.length}
                         </span>
-                        <button
-                          type="button"
-                          title="重命名"
-                          onClick={() => {
-                            setRenamingId(s.id);
-                            setRenameDraft(s.title);
-                          }}
-                          className="hidden rounded p-0.5 text-[var(--label-secondary)] hover:bg-black/10 group-hover:inline-flex"
-                        >
-                          <Pencil size={11} />
-                        </button>
+                        {!isRemoteOnlySession && (
+                          <button
+                            type="button"
+                            title="重命名"
+                            onClick={() => {
+                              setRenamingId(s.id);
+                              setRenameDraft(s.title);
+                            }}
+                            className="hidden rounded p-0.5 text-[var(--label-secondary)] hover:bg-black/10 group-hover:inline-flex"
+                          >
+                            <Pencil size={11} />
+                          </button>
+                        )}
                         <button
                           type="button"
                           title="删除"
@@ -2140,7 +2142,7 @@ export function NanoBananaStudio({
                           }`}
                         >
                           <img
-                            src={buildApiUrl(turn.image_url, true)}
+                            src={buildApiUrl(turn.image_url, turn.image_url.startsWith("/"))}
                             alt={turn.prompt || turn.id}
                             onClick={() => setLightboxUrl(turn.original_url || turn.image_url || null)}
                             onError={() => {
@@ -2171,7 +2173,7 @@ export function NanoBananaStudio({
                                 className="group relative shrink-0 overflow-hidden rounded-lg border border-[var(--sep-hairline)] bg-[conic-gradient(#e5e5ea_90deg,#fff_90deg_180deg,#e5e5ea_180deg_270deg,#fff_270deg)] [background-size:10px_10px]"
                               >
                                 <img
-                                  src={buildApiUrl(lu, true)}
+                                  src={buildApiUrl(lu, lu.startsWith("/"))}
                                   alt={`Layer ${idx}`}
                                   className="h-14 w-20 object-contain"
                                 />
@@ -2515,7 +2517,7 @@ export function NanoBananaStudio({
                       onClick={() => setLightboxUrl(styleAnchor.image_url)}
                     >
                       <img
-                        src={buildApiUrl(styleAnchor.image_url, true)}
+                        src={buildApiUrl(styleAnchor.image_url, styleAnchor.image_url.startsWith("/"))}
                         alt="风格锚点"
                         className="size-9 cursor-zoom-in rounded object-cover"
                       />

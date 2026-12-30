@@ -1667,6 +1667,16 @@ class ChatSyncCoordinator:
             },
         )
 
+    def has_cached_studio_session(self, session_id: str) -> bool:
+        """Return True if `session_id` exists in the active account's cached remote studio sessions."""
+        ctx = urban_draw.get_chat_sync_auth_context()
+        account_key = str(ctx.get("account_key") or "").strip()
+        if not ctx.get("enabled") or not ctx.get("authorized") or not ACCOUNT_KEY_RE.fullmatch(account_key):
+            return False
+        tid = studio_thread_id(session_id)
+        with _STATE_LOCK:
+            return tid in _REMOTE_CACHE.get(account_key, {}).get("desktop_studio", {})
+
     def enqueue_studio_delete(self, session_id: str) -> bool:
         auth = self._verify_auth_guard(write=True)
         if not auth:

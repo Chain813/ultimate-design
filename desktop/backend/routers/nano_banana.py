@@ -1360,6 +1360,7 @@ def rename_session(session_id: str, req: UpdateSessionRequest) -> dict[str, Any]
 @router.delete("/sessions/{session_id}")
 def delete_session(session_id: str) -> dict[str, Any]:
     sid = _validate_session_id(session_id)
+    found_local = False
     with _SESSIONS_LOCK:
         sessions = _load_sessions_unlocked()
         _mark_interrupted_turns(sessions)
@@ -1367,9 +1368,16 @@ def delete_session(session_id: str) -> dict[str, Any]:
                for s in sessions if s["id"] == sid for t in s.get("turns", [])):
             raise HTTPException(status_code=409, detail="当前画布仍有任务运行，请等待完成后再删除。")
         kept = [s for s in sessions if s.get("id") != sid]
-        if len(kept) == len(sessions):
+        if len(kept) != len(sessions):
+            _save_sessions_unlocked(kept)
+            found_local = True
+    if not found_local:
+        coord = get_chat_sync_coordinator()
+        if not coord.has_cached_studio_session(sid):
             raise HTTPException(status_code=404, detail="会话不存在")
-        _save_sessions_unlocked(kept)
+        if not coord.enqueue_studio_delete(sid):
+            raise HTTPException(status_code=503, detail="云端同步当前只读或未授权，暂无法删除云端画布。")
+        return {"status": "ok", "deleted": sid}
     try:
         get_chat_sync_coordinator().enqueue_studio_delete(sid)
     except Exception as exc:
