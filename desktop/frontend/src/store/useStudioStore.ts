@@ -32,11 +32,9 @@ import type {
 } from "../types/api";
 
 import type { WorkstationSection } from "../features/harness/workspaceState";
-import {
-  takePendingAtlasForProject,
-  takePendingCaptureForProject,
-  type PendingAtlasImage,
-  type PendingStudioCapture,
+import type {
+  PendingAtlasImage,
+  PendingStudioCapture,
 } from "../features/nanoBanana/captureHandoff";
 
 // In-flight deduplication and monotonic sequence guards to eliminate burst duplicates & stale overwrites
@@ -504,8 +502,18 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
 
   consumePendingStudioCapture: () => {
     const state = get();
-    const matched = takePendingCaptureForProject(state.pendingStudioCapture, state.activeProjectId);
-    if (state.pendingStudioCapture !== null) {
+    const cap = state.pendingStudioCapture;
+    const pid = state.activeProjectId.trim();
+    const matched =
+      cap &&
+      pid &&
+      cap.projectId === pid &&
+      cap.item.project_id === pid &&
+      Boolean(cap.item.path?.trim()) &&
+      Boolean(cap.item.url?.trim())
+        ? cap
+        : null;
+    if (cap !== null) {
       set({ pendingStudioCapture: null });
     }
     return matched;
@@ -515,8 +523,13 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
 
   consumePendingAtlasImage: () => {
     const state = get();
-    const matched = takePendingAtlasForProject(state.pendingAtlasImage, state.activeProjectId);
-    if (state.pendingAtlasImage !== null) {
+    const img = state.pendingAtlasImage;
+    const pid = state.activeProjectId.trim();
+    const matched =
+      img && pid && img.projectId === pid && Boolean(img.path?.trim())
+        ? img
+        : null;
+    if (img !== null) {
       set({ pendingAtlasImage: null });
     }
     return matched;

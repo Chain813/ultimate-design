@@ -225,23 +225,24 @@ export function AtlasExportView({ active, openTask, inspectorTarget: drawer, tar
     }
     const picked = consumePendingAtlasImage();
     if (!picked) return;
+    const targetCode = selectedDrawingCodeRef.current;
     ++selection.current;
     a3SourcePathRef.current = picked.path;
     setA3SourcePath(picked.path);
     setDrawings((prev) =>
       prev.map((d) =>
-        d.code === selectedDrawingCode
+        d.code === targetCode
           ? { ...d, a3Url: undefined, imageUrl: undefined, outputPath: undefined, sizeBytes: undefined }
           : d
       )
     );
     setCompletionNotice({
-      tone: "info",
+      tone: "success",
       title: "已载入画室效果图",
-      detail: `已选底图「${picked.label}」，可直接点击「拼装 A3 图纸」。`,
+      detail: `已选底图「${picked.label}」，可直接点击「拼装 A3 图框」。`,
       timestamp: new Date().toLocaleTimeString(),
     });
-  }, [active, pendingAtlasImage, activeProjectId, consumePendingAtlasImage, selectedDrawingCode]);
+  }, [active, pendingAtlasImage, activeProjectId, consumePendingAtlasImage]);
 
   // Refresh verified history on a direct Word export without resetting the A3 form.
   useEffect(() => {

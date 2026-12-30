@@ -35,6 +35,7 @@ export function takePendingCaptureForProject(
   if (!cap || !pid) return null;
   if (cap.projectId !== pid || cap.item.project_id !== pid) return null;
   if (!cap.item.path || !cap.item.path.trim()) return null;
+  if (!cap.item.url || !cap.item.url.trim()) return null;
   return cap;
 }
 

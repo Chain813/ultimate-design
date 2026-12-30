@@ -88,6 +88,7 @@ export function useSiteWhiteModelPicker({
   onError,
 }: UseSiteWhiteModelPickerOptions) {
   const mvtRevision = useStudioStore((s) => s.mvtRevision);
+  const showOsmContext = useStudioStore((s) => s.showOsmContext);
 
   const onCapturedRef = useRef(onCaptured);
   const onErrorRef = useRef(onError);
@@ -100,15 +101,16 @@ export function useSiteWhiteModelPicker({
 
   const [open, setOpen] = useState(false);
   const [capturing, setCapturing] = useState(false);
+  const [captureError, setCaptureError] = useState<string | null>(null);
   const [planContext, setPlanContext] = useState<PlanContextData | null>(null);
   const [planContextLoading, setPlanContextLoading] = useState(false);
-  const [controlMode, setControlMode] = useState<WhiteModelControlMode>("white_model");
-  const [viewPreset, setViewPreset] = useState<WhiteModelViewPreset>("birdseye_sw");
+  const [controlMode, setControlModeState] = useState<WhiteModelControlMode>("white_model");
+  const [viewPreset, setViewPresetState] = useState<WhiteModelViewPreset>("birdseye_sw");
   const [baseScopeMode, setBaseScopeMode] = useState<BaseScopeMode>(initialPlot.baseScopeMode);
   const [selectedBasePlotId, setSelectedBasePlotId] = useState<string>(initialPlot.selectedBasePlotId);
   const [selectedBasePlotName, setSelectedBasePlotName] = useState<string>(initialPlot.selectedBasePlotName);
   const [customBbox, setCustomBbox] = useState<[number, number, number, number] | null>(null);
-  const [showRedlineOverlay, setShowRedlineOverlay] = useState<boolean>(true);
+  const [showRedlineOverlay, setShowRedlineOverlayState] = useState<boolean>(true);
   const [layerOverrides, setLayerOverrides] = useState<{ key: string; visible: WhiteMask } | null>(null);
   const [reloadId, setReloadId] = useState(0);
   const [preview, setPreview] = useState<DepthPreviewState>(EMPTY_PREVIEW);
@@ -118,6 +120,7 @@ export function useSiteWhiteModelPicker({
   const depthReqSeqRef = useRef(0);
   const depthAbortRef = useRef<AbortController | null>(null);
   const captureSeqRef = useRef(0);
+  const capturingRef = useRef(false);
 
   // Reset picker state when active project or locked plot target changes
   useEffect(() => {
@@ -128,14 +131,16 @@ export function useSiteWhiteModelPicker({
     depthAbortRef.current?.abort();
     depthAbortRef.current = null;
     captureSeqRef.current += 1;
+    capturingRef.current = false;
 
     const nextPlot = normalizePlotSelection(lockedTargetPlot);
     setOpen(false);
     setCapturing(false);
+    setCaptureError(null);
     setPlanContext(null);
     setPlanContextLoading(false);
-    setControlMode("white_model");
-    setViewPreset("birdseye_sw");
+    setControlModeState("white_model");
+    setViewPresetState("birdseye_sw");
     setBaseScopeMode(nextPlot.baseScopeMode);
     setSelectedBasePlotId(nextPlot.selectedBasePlotId);
     setSelectedBasePlotName(nextPlot.selectedBasePlotName);
@@ -143,6 +148,11 @@ export function useSiteWhiteModelPicker({
     setLayerOverrides(null);
     setPreview(EMPTY_PREVIEW);
   }, [activeProjectId, lockedTargetPlot?.plot_id, lockedTargetPlot?.name]);
+
+  // Clear transient capture errors when opening/closing the modal
+  useEffect(() => {
+    setCaptureError(null);
+  }, [open]);
 
   // Clean up any in-flight requests on unmount
   useEffect(() => {
@@ -152,6 +162,7 @@ export function useSiteWhiteModelPicker({
       depthReqSeqRef.current += 1;
       depthAbortRef.current?.abort();
       captureSeqRef.current += 1;
+      capturingRef.current = false;
     };
   }, []);
 
@@ -161,8 +172,8 @@ export function useSiteWhiteModelPicker({
     open && config.phase === "ready" && config.projectId === activeProjectId && layerRevision !== null;
 
   const layerKey = useMemo(
-    () => JSON.stringify([activeProjectId, mvtRevision, layerRevision, true]),
-    [activeProjectId, mvtRevision, layerRevision],
+    () => JSON.stringify([activeProjectId, mvtRevision, layerRevision, showOsmContext]),
+    [activeProjectId, mvtRevision, layerRevision, showOsmContext],
   );
   const inheritedVisible = useMemo(() => projectMask(config.layers), [config.layers]);
   const visibleLayers: WhiteMask =
@@ -172,10 +183,10 @@ export function useSiteWhiteModelPicker({
     if (!layerConfigReady || layerRevision === null) return null;
     return {
       revision: layerRevision,
-      include_osm_context: true,
+      include_osm_context: showOsmContext,
       overrides: controlMode === "canny" ? { ...visibleLayers, water: false } : visibleLayers,
     };
-  }, [layerConfigReady, layerRevision, visibleLayers, controlMode]);
+  }, [layerConfigReady, layerRevision, showOsmContext, visibleLayers, controlMode]);
 
   const fetchPlanContext = useCallback(async () => {
     if (!activeProjectId) return;
@@ -190,7 +201,7 @@ export function useSiteWhiteModelPicker({
         "/api/v1/aigc/stage15/plan-context",
         {
           project_id: activeProjectId,
-          include_osm_context: true,
+          include_osm_context: showOsmContext,
           width: 1200,
           height: 900,
         },
@@ -201,7 +212,7 @@ export function useSiteWhiteModelPicker({
         abortCtrl?.signal.aborted ||
         !res ||
         res.project_id !== activeProjectId ||
-        res.include_osm_context !== true ||
+        res.include_osm_context !== showOsmContext ||
         !validRevision(res.data_revision) ||
         !res.plan_image_url ||
         useStudioStore.getState().activeProjectId !== activeProjectId
@@ -269,7 +280,7 @@ export function useSiteWhiteModelPicker({
         setPlanContextLoading(false);
       }
     }
-  }, [activeProjectId, mvtRevision, reloadId]);
+  }, [activeProjectId, showOsmContext, mvtRevision, reloadId]);
 
   useEffect(() => {
     if (open) {
@@ -435,26 +446,50 @@ export function useSiteWhiteModelPicker({
   }, [baseScopeMode, selectedBasePlotName]);
 
   const effectiveError =
-    config.phase === "error"
+    captureError ??
+    (config.phase === "error"
       ? config.error ?? "工程图层读取失败，请重载。"
-      : preview.error;
-  const effectiveUrl = config.phase === "error" ? "" : preview.url;
-  const effectiveLoading = config.phase === "error" ? false : preview.loading;
+      : preview.error);
+  const effectiveUrl = captureError || config.phase === "error" ? "" : preview.url;
+  const effectiveLoading = captureError || config.phase === "error" ? false : preview.loading;
 
   const canApply =
     !capturing &&
+    !captureError &&
     Boolean(scene) &&
     Boolean(preview.receipt?.token) &&
     Boolean(preview.receipt?.effective.buildings) &&
     (preview.bldgCount ?? 0) > 0 &&
     planContext?.dataRevision === preview.receipt?.data_revision;
 
+  const setControlMode = useCallback((mode: WhiteModelControlMode) => {
+    if (capturingRef.current) return;
+    setCaptureError(null);
+    setControlModeState(mode);
+  }, []);
+
+  const setViewPreset = useCallback((preset: WhiteModelViewPreset) => {
+    if (capturingRef.current) return;
+    setCaptureError(null);
+    setViewPresetState(preset);
+  }, []);
+
+  const setShowRedlineOverlay = useCallback((show: boolean) => {
+    if (capturingRef.current) return;
+    setCaptureError(null);
+    setShowRedlineOverlayState(show);
+  }, []);
+
   const onSelectAllScope = useCallback(() => {
+    if (capturingRef.current) return;
+    setCaptureError(null);
     setBaseScopeMode("all");
     setCustomBbox(null);
   }, []);
 
   const onSelectPlotScope = useCallback((plotId: string, plotName: string) => {
+    if (capturingRef.current) return;
+    setCaptureError(null);
     setBaseScopeMode("plot");
     setSelectedBasePlotId(String(plotId ?? "").trim());
     setSelectedBasePlotName(String(plotName ?? "").trim());
@@ -462,6 +497,8 @@ export function useSiteWhiteModelPicker({
   }, []);
 
   const onSelectCustomBbox = useCallback((bbox: [number, number, number, number]) => {
+    if (capturingRef.current) return;
+    setCaptureError(null);
     setBaseScopeMode("bbox");
     setCustomBbox(bbox);
   }, []);
@@ -478,6 +515,7 @@ export function useSiteWhiteModelPicker({
       canApply,
       onChange: (id: WhiteRole, on: boolean) => {
         if (
+          capturingRef.current ||
           !open ||
           !scene ||
           !preview.receipt?.available[id] ||
@@ -485,15 +523,20 @@ export function useSiteWhiteModelPicker({
         ) {
           return;
         }
+        setCaptureError(null);
         setLayerOverrides({
           key: layerKey,
           visible: { ...visibleLayers, [id]: on },
         });
       },
       reset: () => {
+        if (capturingRef.current) return;
+        setCaptureError(null);
         setLayerOverrides(null);
       },
       reload: () => {
+        if (capturingRef.current) return;
+        setCaptureError(null);
         void config.reload();
         setReloadId((n) => n + 1);
       },
@@ -520,10 +563,12 @@ export function useSiteWhiteModelPicker({
   );
 
   const applySelection = useCallback(async () => {
-    if (capturing || !canApply || !activeProjectId) return;
+    if (capturingRef.current || capturing || !canApply || !activeProjectId) return;
     const captureProjectId = activeProjectId;
     const seq = ++captureSeqRef.current;
+    capturingRef.current = true;
     setCapturing(true);
+    setCaptureError(null);
     try {
       const effectiveOverrides =
         controlMode === "canny" ? { ...visibleLayers, water: false } : visibleLayers;
@@ -537,13 +582,16 @@ export function useSiteWhiteModelPicker({
         view_preset: viewPreset,
         draw_selection_outline: showRedlineOverlay,
         layer_overrides: effectiveOverrides,
-        include_osm_context: true,
+        include_osm_context: showOsmContext,
       });
       if (
         seq !== captureSeqRef.current ||
         useStudioStore.getState().activeProjectId !== captureProjectId
       ) {
         return;
+      }
+      if (res?.project_id && String(res.project_id) !== captureProjectId) {
+        throw new Error("返回的基地白模属于其他工程，已拒绝载入，请重试。");
       }
       if (!res?.path || !res?.url) {
         throw new Error("基地白模抓取结果不完整，请重试。");
@@ -567,9 +615,11 @@ export function useSiteWhiteModelPicker({
     } catch (err) {
       if (seq !== captureSeqRef.current) return;
       const msg = err instanceof Error ? err.message : "基地白模抓取失败，请重试。";
+      setCaptureError(msg);
       onErrorRef.current?.(msg);
     } finally {
       if (seq === captureSeqRef.current) {
+        capturingRef.current = false;
         setCapturing(false);
       }
     }
@@ -585,11 +635,12 @@ export function useSiteWhiteModelPicker({
     viewPreset,
     showRedlineOverlay,
     visibleLayers,
+    showOsmContext,
     activeBaseScopeLabel,
   ]);
 
   const onClose = useCallback(() => {
-    if (!capturing) setOpen(false);
+    if (!capturingRef.current && !capturing) setOpen(false);
   }, [capturing]);
 
   const modalProps = {
@@ -598,6 +649,8 @@ export function useSiteWhiteModelPicker({
     planContext,
     planContextLoading,
     onReloadPlanContext: () => {
+      if (capturingRef.current) return;
+      setCaptureError(null);
       void fetchPlanContext();
     },
     controlMode,

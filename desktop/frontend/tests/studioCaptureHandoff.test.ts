@@ -57,6 +57,26 @@ test("takePendingCaptureForProject returns capture only when both project IDs ma
     ),
     null,
   );
+  assert.equal(
+    takePendingCaptureForProject(
+      {
+        ...sampleCapture,
+        item: { ...sampleCapture.item, url: "" },
+      },
+      "proj_alpha",
+    ),
+    null,
+  );
+  assert.equal(
+    takePendingCaptureForProject(
+      {
+        ...sampleCapture,
+        item: { ...sampleCapture.item, url: "   \t " },
+      },
+      "proj_alpha",
+    ),
+    null,
+  );
 });
 
 test("takePendingAtlasForProject returns atlas handoff only for matching project with non-empty path", () => {

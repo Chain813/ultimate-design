@@ -499,6 +499,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       poi: false,
       traffic: false,
       landuse: false,
+      rails: false,
       buildings: true,
       roads: true,
       water: true,
@@ -1077,6 +1078,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       center: initialCenter,
       zoom: initialZoom,
       pitch: initialPitch,
+      maxPitch: 82,
       bearing: -14,
       attributionControl: false,
       canvasContextAttributes: { preserveDrawingBuffer: true, antialias: true },
@@ -1905,16 +1907,22 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     try {
       await new Promise<void>((resolve) => {
         let settled = false;
+        let timerId: number | null = null;
         const finish = () => {
           if (settled) return;
           settled = true;
+          if (timerId !== null) {
+            window.clearTimeout(timerId);
+            timerId = null;
+          }
+          map.off("render", finish);
           window.requestAnimationFrame(() => {
             window.requestAnimationFrame(() => resolve());
           });
         };
         map.once("render", finish);
         map.triggerRepaint();
-        window.setTimeout(finish, 300);
+        timerId = window.setTimeout(finish, 300);
       });
 
       if (
@@ -1931,6 +1939,15 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       const blob = await new Promise<Blob | null>((resolve) => {
         canvas.toBlob((b) => resolve(b), "image/png");
       });
+
+      if (
+        seq !== captureSeqRef.current ||
+        pausedRef.current ||
+        useStudioStore.getState().activeProjectId !== captureProjectId
+      ) {
+        return;
+      }
+
       if (!blob || blob.size === 0) {
         throw new Error("未能读取三维画布图像，请确认地图已渲染完成。");
       }
@@ -3152,13 +3169,17 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
               type="button"
               className={STAGE_TOOL}
               aria-pressed={whiteModelCaptureMode}
-              disabled={!mapLoaded || drawingMode || harnessOpen || analysisOpen || !activeProjectId}
+              disabled={!mapLoaded || drawingMode || harnessOpen || analysisOpen || !activeProjectId || capturingMapShot}
               onClick={() => {
+                if (whiteModelCaptureMode) {
+                  handleExitWhiteModelCapture();
+                  return;
+                }
                 setLayerDrawerOpen(false);
                 setSolarPopoverOpen(false);
                 setHoverPlot(null);
                 setCaptureError(null);
-                setWhiteModelCaptureMode((v) => !v);
+                setWhiteModelCaptureMode(true);
               }}
               title="切换纯净建筑白模取景，自由旋转或落到人视后送入 AI 生图"
             >
