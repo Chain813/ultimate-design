@@ -659,3 +659,279 @@ def test_urban_draw_keyless_4_tier_text_engine_and_host_isolation(
         # Disconnecting UrbanDraw immediately deconfigures keyless LLM
         client.delete("/api/urban-draw/session")
         assert llm_engine.is_llm_configured() is False
+
+
+def test_wallet_forwards_chat_cloud_capabilities_and_fail_closed_defaults(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _setup_isolated_env(tmp_path, monkeypatch)
+    dev_tok = _make_demo_token("ud_dev", "chat_caps_01")
+    live_tok = _make_demo_token("ud_live", "manual_no_chat")
+    valid_ak = "u_0123456789abcdef"
+
+    app = create_app()
+    with TestClient(app) as client:
+        # 1. Disconnected -> all chat capability booleans False, account_key ""
+        w_disc = client.get("/api/urban-draw/wallet").json()
+        assert w_disc["chat_cloud_enabled"] is False
+        assert w_disc["chat_storage_readonly"] is False
+        assert w_disc["chat_sync_authorized"] is False
+        assert w_disc["account_key"] == ""
+        ctx0 = urban_draw.get_chat_sync_auth_context()
+        assert ctx0["authorized"] is False
+        assert ctx0["token"] == ""
+        assert ctx0["account_key"] == ""
+
+        # 2. Active ud_dev_ device session with verified chats scope
+        client.post(
+            "/api/urban-draw/session",
+            json={
+                "device_token": dev_tok,
+                "device_id": "dev_chat_1",
+                "email_masked": "c***@jiyan.ink",
+                "username": "chat_user",
+            },
+        )
+        # Before wallet summary confirms chat_sync_authorized, context stays unauthorized
+        ctx_pre = urban_draw.get_chat_sync_auth_context()
+        assert ctx_pre["authorized"] is False
+        assert ctx_pre["token"] == ""
+
+        monkeypatch.setattr(
+            httpx,
+            "request",
+            lambda method, url, **kw: _fake_httpx_response(
+                200,
+                {
+                    "status": "ok",
+                    "balance_micro": 50000,
+                    "balance_yuan": "5.0000",
+                    "alipay_ready": True,
+                    "site_name": "极研",
+                    "credit_unit": "CNY",
+                    "chat_cloud_enabled": True,
+                    "chat_storage_readonly": False,
+                    "chat_sync_authorized": True,
+                    "account_key": valid_ak,
+                },
+                url=url,
+            ),
+        )
+        r_ok = client.get("/api/urban-draw/wallet")
+        assert r_ok.status_code == 200
+        assert dev_tok not in r_ok.text
+        w_ok = r_ok.json()
+        assert w_ok["chat_cloud_enabled"] is True
+        assert w_ok["chat_storage_readonly"] is False
+        assert w_ok["chat_sync_authorized"] is True
+        assert w_ok["account_key"] == valid_ak
+
+        ctx_ok = urban_draw.get_chat_sync_auth_context()
+        assert ctx_ok["enabled"] is True
+        assert ctx_ok["authorized"] is True
+        assert ctx_ok["readonly"] is False
+        assert ctx_ok["account_key"] == valid_ak
+        assert ctx_ok["device_id"] == "dev_chat_1"
+        assert ctx_ok["token"] == dev_tok
+        assert isinstance(ctx_ok["epoch"], int)
+
+        # 3. Malformed account_key -> sanitized to ""
+        for bad_ak in ("../etc/passwd", "u_short", "u_ZZZZZZZZZZZZZZZZ", "u_0123456789abcdef0", 12345):
+            monkeypatch.setattr(
+                httpx,
+                "request",
+                lambda method, url, _ak=bad_ak, **kw: _fake_httpx_response(
+                    200,
+                    {
+                        "status": "ok",
+                        "balance_micro": 50000,
+                        "balance_yuan": "5.0000",
+                        "chat_cloud_enabled": True,
+                        "chat_storage_readonly": True,
+                        "chat_sync_authorized": True,
+                        "account_key": _ak,
+                    },
+                    url=url,
+                ),
+            )
+            w_bad_ak = client.get("/api/urban-draw/wallet").json()
+            assert w_bad_ak["account_key"] == ""
+            assert w_bad_ak["chat_storage_readonly"] is True
+
+        # 4. Legacy ud_dev_ without chats scope -> enabled=True, authorized=False, token=""
+        monkeypatch.setattr(
+            httpx,
+            "request",
+            lambda method, url, **kw: _fake_httpx_response(
+                200,
+                {
+                    "status": "ok",
+                    "balance_micro": 50000,
+                    "balance_yuan": "5.0000",
+                    "chat_cloud_enabled": True,
+                    "chat_storage_readonly": False,
+                    "chat_sync_authorized": False,
+                    "account_key": valid_ak,
+                },
+                url=url,
+            ),
+        )
+        w_legacy = client.get("/api/urban-draw/wallet").json()
+        assert w_legacy["chat_cloud_enabled"] is True
+        assert w_legacy["chat_sync_authorized"] is False
+        assert w_legacy["account_key"] == valid_ak
+        ctx_legacy = urban_draw.get_chat_sync_auth_context()
+        assert ctx_legacy["enabled"] is True
+        assert ctx_legacy["authorized"] is False
+        assert ctx_legacy["token"] == ""
+
+        # 5. Offline / 502 / 401 -> all booleans False and account_key ""
+        def _net_err(method: str, url: str, **kw):
+            raise httpx.ConnectError("offline")
+
+        monkeypatch.setattr(httpx, "request", _net_err)
+        w_off = client.get("/api/urban-draw/wallet").json()
+        assert w_off["chat_cloud_enabled"] is False
+        assert w_off["chat_storage_readonly"] is False
+        assert w_off["chat_sync_authorized"] is False
+        assert w_off["account_key"] == ""
+
+        monkeypatch.setattr(
+            httpx,
+            "request",
+            lambda method, url, **kw: _fake_httpx_response(502, {"error": "down"}, url=url),
+        )
+        w_502 = client.get("/api/urban-draw/wallet").json()
+        assert w_502["chat_cloud_enabled"] is False
+        assert w_502["chat_sync_authorized"] is False
+        assert w_502["account_key"] == ""
+
+        monkeypatch.setattr(
+            httpx,
+            "request",
+            lambda method, url, **kw: _fake_httpx_response(401, {"error": "expired"}, url=url),
+        )
+        w_401 = client.get("/api/urban-draw/wallet").json()
+        assert w_401["auth_expired"] is True
+        assert w_401["chat_cloud_enabled"] is False
+        assert w_401["chat_sync_authorized"] is False
+        assert w_401["account_key"] == ""
+        assert urban_draw.get_chat_sync_auth_context()["authorized"] is False
+        assert urban_draw.get_chat_sync_auth_context()["token"] == ""
+
+        # 6. Manual ud_live_ key -> strictly False / "" even if upstream claims True
+        client.delete("/api/urban-draw/session")
+        monkeypatch.setenv("GEMINI_API_BASE_URL", "https://draw.239020.xyz")
+        monkeypatch.setenv("GEMINI_API_KEY", live_tok)
+        monkeypatch.setattr(
+            httpx,
+            "request",
+            lambda method, url, **kw: _fake_httpx_response(
+                200,
+                {
+                    "status": "ok",
+                    "balance_micro": 50000,
+                    "balance_yuan": "5.0000",
+                    "chat_cloud_enabled": True,
+                    "chat_storage_readonly": False,
+                    "chat_sync_authorized": True,
+                    "account_key": valid_ak,
+                },
+                url=url,
+            ),
+        )
+        w_manual = client.get("/api/urban-draw/wallet").json()
+        assert w_manual["connected"] is True
+        assert w_manual["auth_mode"] == "manual_key"
+        assert w_manual["chat_cloud_enabled"] is False
+        assert w_manual["chat_storage_readonly"] is False
+        assert w_manual["chat_sync_authorized"] is False
+        assert w_manual["account_key"] == ""
+        ctx_manual = urban_draw.get_chat_sync_auth_context()
+        assert ctx_manual["authorized"] is False
+        assert ctx_manual["token"] == ""
+
+
+def test_session_reset_listeners_and_upstream_chat_request_guards(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _setup_isolated_env(tmp_path, monkeypatch)
+    tok_a = _make_demo_token("ud_dev", "reset_a")
+    tok_b = _make_demo_token("ud_dev", "reset_b")
+    live_tok = _make_demo_token("ud_live", "forbidden_chat")
+    events: list[str] = []
+
+    def _on_reset() -> None:
+        events.append("reset")
+
+    urban_draw.register_session_reset_listener(_on_reset)
+    try:
+        app = create_app()
+        with TestClient(app) as client:
+            client.post(
+                "/api/urban-draw/session",
+                json={"device_token": tok_a, "device_id": "dev_a"},
+            )
+            monkeypatch.setattr(
+                httpx,
+                "request",
+                lambda method, url, **kw: _fake_httpx_response(
+                    200,
+                    {
+                        "status": "ok",
+                        "balance_micro": 10000,
+                        "balance_yuan": "1.0000",
+                        "chat_cloud_enabled": True,
+                        "chat_storage_readonly": False,
+                        "chat_sync_authorized": True,
+                        "account_key": "u_aaaa1111bbbb2222",
+                    },
+                    url=url,
+                ),
+            )
+            client.get("/api/urban-draw/wallet")
+            assert urban_draw.get_chat_sync_auth_context()["authorized"] is True
+            before_replace = len(events)
+
+            # Replacing session A with session B must fire listener and invalidate snapshot
+            client.post(
+                "/api/urban-draw/session",
+                json={"device_token": tok_b, "device_id": "dev_b"},
+            )
+            assert len(events) == before_replace + 1
+            ctx_after_replace = urban_draw.get_chat_sync_auth_context()
+            assert ctx_after_replace["authorized"] is False
+            assert ctx_after_replace["token"] == ""
+            assert ctx_after_replace["account_key"] == ""
+
+            # Deleting session must fire listener again
+            client.delete("/api/urban-draw/session")
+            assert len(events) == before_replace + 2
+
+        # upstream_chat_request strictly rejects non-official origins, bad paths, and ud_live_ tokens
+        called = 0
+
+        def _spy_request(method: str, url: str, **kw):
+            nonlocal called
+            called += 1
+            assert kw["follow_redirects"] is False
+            return _fake_httpx_response(200, {"status": "ok"}, url=url)
+
+        monkeypatch.setattr(httpx, "request", _spy_request)
+        with pytest.raises(ValueError):
+            urban_draw.upstream_chat_request("GET", "/api/chats", token=live_tok)
+        with pytest.raises(ValueError):
+            urban_draw.upstream_chat_request(
+                "GET", "/api/chats", token=tok_a, origin="https://evil.example.com"
+            )
+        with pytest.raises(ValueError):
+            urban_draw.upstream_chat_request("GET", "/api/wallet/summary", token=tok_a)
+        assert called == 0
+
+        resp = urban_draw.upstream_chat_request("GET", "/api/chats", token=tok_a)
+        assert resp.status_code == 200
+        assert called == 1
+    finally:
+        with urban_draw._SESSION_LOCK:
+            if _on_reset in urban_draw._SESSION_RESET_LISTENERS:
+                urban_draw._SESSION_RESET_LISTENERS.remove(_on_reset)

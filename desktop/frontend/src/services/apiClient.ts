@@ -515,6 +515,10 @@ export interface UrbanDrawWalletSummary {
   site_name: string;
   credit_unit: string;
   merchant_name: string;
+  chat_cloud_enabled?: boolean;
+  chat_storage_readonly?: boolean;
+  chat_sync_authorized?: boolean;
+  account_key?: string;
 }
 
 export interface UrbanDrawProduct {

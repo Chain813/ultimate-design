@@ -20,6 +20,7 @@ Security invariants:
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Callable
 import hashlib
 import logging
 import re
@@ -54,13 +55,36 @@ DEFAULT_MERCHANT_NAME = "官方认证收款商户"
 UPSTREAM_TIMEOUT_SEC = 10.0
 
 _ORDER_NO_RE = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
+_ACCOUNT_KEY_RE = re.compile(r"^u_[0-9a-f]{16}$")
 _SECRET_FIELD_NAMES = frozenset({"device_token", "access_token", "api_key", "token", "secret"})
 _MAX_TRACKED_ORDERS = 500
+
+
+def _empty_chat_sync_capabilities() -> dict[str, Any]:
+    return {
+        "auth_mode": "",
+        "owner": "",
+        "epoch": -1,
+        "enabled": False,
+        "authorized": False,
+        "readonly": False,
+        "account_key": "",
+    }
+
+
+_DEFAULT_WALLET_CHAT_FIELDS: dict[str, Any] = {
+    "chat_cloud_enabled": False,
+    "chat_storage_readonly": False,
+    "chat_sync_authorized": False,
+    "account_key": "",
+}
 
 _SESSION_LOCK = threading.RLock()
 _DEVICE_SESSION: dict[str, Any] | None = None
 _SESSION_EPOCH: int = 0
 _ORDER_OWNERS: OrderedDict[str, tuple[str, int]] = OrderedDict()
+_CHAT_SYNC_CAPABILITIES: dict[str, Any] = _empty_chat_sync_capabilities()
+_SESSION_RESET_LISTENERS: list[Callable[[], None]] = []
 
 _POLL_LOCK = threading.Lock()
 
@@ -226,19 +250,109 @@ def get_active_urban_draw_device_token(target_base_url: str) -> str:
         return str(_DEVICE_SESSION.get("device_token") or "").strip()
 
 
+def register_session_reset_listener(fn: Callable[[], None]) -> None:
+    """Register a callback invoked when the device session is cleared or replaced."""
+    if not callable(fn):
+        return
+    with _SESSION_LOCK:
+        if fn not in _SESSION_RESET_LISTENERS:
+            _SESSION_RESET_LISTENERS.append(fn)
+
+
+def _notify_session_reset_listeners() -> None:
+    with _SESSION_LOCK:
+        listeners = list(_SESSION_RESET_LISTENERS)
+    for fn in listeners:
+        try:
+            fn()
+        except Exception as exc:
+            logger.warning("UrbanDraw session reset listener failed: %s", exc)
+
+
 def clear_urban_draw_session(*, reset_orders: bool = False) -> None:
-    """Clear the in-memory device session and bump session epoch."""
-    global _DEVICE_SESSION, _SESSION_EPOCH
+    """Clear the in-memory device session, reset verified chat capabilities, and bump session epoch."""
+    global _DEVICE_SESSION, _SESSION_EPOCH, _CHAT_SYNC_CAPABILITIES
     with _SESSION_LOCK:
         _DEVICE_SESSION = None
         _SESSION_EPOCH += 1
+        _CHAT_SYNC_CAPABILITIES = _empty_chat_sync_capabilities()
         if reset_orders:
             _ORDER_OWNERS.clear()
+    _notify_session_reset_listeners()
+
+
+def get_chat_sync_auth_context() -> dict[str, Any]:
+    """Return latest verified cloud chat sync auth context for the active official ud_dev_ session."""
+    with _SESSION_LOCK:
+        epoch = _SESSION_EPOCH
+        if not _DEVICE_SESSION or not _DEVICE_SESSION.get("device_token"):
+            return {
+                "enabled": False,
+                "authorized": False,
+                "readonly": False,
+                "account_key": "",
+                "device_id": "",
+                "token": "",
+                "epoch": epoch,
+            }
+        tok = str(_DEVICE_SESSION.get("device_token") or "").strip()
+        did = str(_DEVICE_SESSION.get("device_id") or "")
+        web_origin = _DEVICE_SESSION.get("web_base_url", TRUSTED_WEB_ORIGIN)
+        api_origin = _DEVICE_SESSION.get("api_base_url", TRUSTED_API_ORIGIN)
+        if not tok.startswith("ud_dev_") or not _official_origin(web_origin) or not _official_origin(api_origin):
+            return {
+                "enabled": False,
+                "authorized": False,
+                "readonly": False,
+                "account_key": "",
+                "device_id": did,
+                "token": "",
+                "epoch": epoch,
+            }
+        owner = f"dev:{did}:{_token_fingerprint(tok)}"
+        caps = _CHAT_SYNC_CAPABILITIES
+        if (caps.get("auth_mode"), caps.get("owner"), caps.get("epoch")) != ("device", owner, epoch):
+            return {
+                "enabled": False,
+                "authorized": False,
+                "readonly": False,
+                "account_key": "",
+                "device_id": did,
+                "token": "",
+                "epoch": epoch,
+            }
+        enabled = bool(caps.get("enabled"))
+        authorized = bool(caps.get("authorized"))
+        readonly = bool(caps.get("readonly"))
+        account_key = str(caps.get("account_key") or "")
+        return {
+            "enabled": enabled,
+            "authorized": authorized,
+            "readonly": readonly,
+            "account_key": account_key,
+            "device_id": did,
+            "token": tok if (authorized and enabled) else "",
+            "epoch": epoch,
+        }
 
 
 # Register our host-scoped device token provider with Gemini image/video AND UrbanDraw text engines
 register_urban_draw_device_token_provider(get_active_urban_draw_device_token)
 register_urban_draw_llm_token_provider(get_active_urban_draw_device_token)
+
+
+def _validate_chat_api_path(path: str) -> str:
+    if not isinstance(path, str):
+        raise ValueError("Invalid chat API path")
+    clean = path.strip()
+    if not clean or any(ch in clean for ch in ("\r", "\n", "\x00", "\\", "#")):
+        raise ValueError("Invalid chat API path")
+    path_only = clean.split("?", 1)[0]
+    if path_only != "/api/chats" and not path_only.startswith("/api/chats/"):
+        raise ValueError("Chat API path must target /api/chats")
+    if "//" in path_only or "@" in path_only or ".." in path_only.split("/"):
+        raise ValueError("Unsafe chat API path")
+    return clean
 
 
 def _upstream_request(
@@ -248,22 +362,77 @@ def _upstream_request(
     headers: dict[str, str] | None = None,
     json_body: dict[str, Any] | None = None,
     timeout: float = UPSTREAM_TIMEOUT_SEC,
+    origin: str = TRUSTED_WEB_ORIGIN,
+    params: dict[str, Any] | None = None,
+    files: Any = None,
+    data: Any = None,
+    content: bytes | None = None,
 ) -> httpx.Response:
     """Send a strict no-redirect request to the trusted UrbanDraw web origin."""
     import httpx
 
+    if not _official_origin(origin):
+        raise ValueError("Untrusted UrbanDraw origin")
+
     clean_path = path if path.startswith("/") else f"/{path}"
-    url = f"{TRUSTED_WEB_ORIGIN}{clean_path}"
+    url = f"{origin}{clean_path}"
     req_headers = {"Accept": "application/json"}
     if headers:
         req_headers.update(headers)
-    return httpx.request(
+    kwargs: dict[str, Any] = {
+        "headers": req_headers,
+        "follow_redirects": False,
+        "timeout": timeout,
+    }
+    if params is not None:
+        kwargs["params"] = params
+    if files is not None or data is not None or content is not None:
+        if files is not None:
+            kwargs["files"] = files
+        if data is not None:
+            kwargs["data"] = data
+        if content is not None:
+            kwargs["content"] = content
+    else:
+        kwargs["json"] = json_body
+    return httpx.request(method, url, **kwargs)
+
+
+def upstream_chat_request(
+    method: str,
+    path: str,
+    *,
+    token: str,
+    origin: str = TRUSTED_WEB_ORIGIN,
+    headers: dict[str, str] | None = None,
+    json_body: dict[str, Any] | None = None,
+    params: dict[str, Any] | None = None,
+    files: Any = None,
+    data: Any = None,
+    content: bytes | None = None,
+    timeout: float = UPSTREAM_TIMEOUT_SEC,
+) -> httpx.Response:
+    """Send an authenticated, official-origin, no-redirect request to `/api/chats/*` using `ud_dev_` only."""
+    clean_tok = str(token or "").strip()
+    if not clean_tok.startswith("ud_dev_"):
+        raise ValueError("Cloud chat sync requires an active ud_dev_ device token")
+    if not _official_origin(origin):
+        raise ValueError("Cloud chat sync requires an official UrbanDraw origin")
+    clean_path = _validate_chat_api_path(path)
+    req_headers = {"Authorization": f"Bearer {clean_tok}"}
+    if headers:
+        req_headers.update(headers)
+    return _upstream_request(
         method,
-        url,
+        clean_path,
         headers=req_headers,
-        json=json_body,
-        follow_redirects=False,
+        json_body=json_body,
         timeout=timeout,
+        origin=origin,
+        params=params,
+        files=files,
+        data=data,
+        content=content,
     )
 
 
@@ -337,7 +506,7 @@ class CreateUrbanDrawOrderRequest(BaseModel):
 @router.post("/session")
 def post_urban_draw_session(payload: UrbanDrawSessionPayload) -> dict[str, Any]:
     """Store the Electron-decrypted device session strictly in memory (never written to disk)."""
-    global _DEVICE_SESSION, _SESSION_EPOCH
+    global _DEVICE_SESSION, _SESSION_EPOCH, _CHAT_SYNC_CAPABILITIES
 
     clean_token = payload.device_token.strip()
     if not clean_token:
@@ -355,9 +524,14 @@ def post_urban_draw_session(payload: UrbanDrawSessionPayload) -> dict[str, Any]:
     }
 
     with _SESSION_LOCK:
+        had_existing = bool(_DEVICE_SESSION and _DEVICE_SESSION.get("device_token"))
         _DEVICE_SESSION = record
         _SESSION_EPOCH += 1
+        _CHAT_SYNC_CAPABILITIES = _empty_chat_sync_capabilities()
         meta = _mask_session_metadata(_DEVICE_SESSION)
+
+    if had_existing:
+        _notify_session_reset_listeners()
 
     return meta
 
@@ -529,6 +703,8 @@ def get_urban_draw_activity(request: Request) -> JSONResponse:
 @router.get("/wallet")
 def get_urban_draw_wallet() -> dict[str, Any]:
     """Fetch UrbanDraw wallet summary using active device session or relay `ud_live_` key."""
+    global _CHAT_SYNC_CAPABILITIES
+
     token, auth_mode, owner, epoch, session_meta = _resolve_active_auth()
     relay_active = _is_relay_active_in_settings()
 
@@ -546,6 +722,7 @@ def get_urban_draw_wallet() -> dict[str, Any]:
             "site_name": "极研",
             "credit_unit": "CNY",
             "merchant_name": DEFAULT_MERCHANT_NAME,
+            **_DEFAULT_WALLET_CHAT_FIELDS,
         }
 
     import httpx
@@ -571,14 +748,30 @@ def get_urban_draw_wallet() -> dict[str, Any]:
             "site_name": "极研",
             "credit_unit": "CNY",
             "merchant_name": DEFAULT_MERCHANT_NAME,
+            **_DEFAULT_WALLET_CHAT_FIELDS,
         }
 
     if _resolve_active_auth()[1:4] != (auth_mode, owner, epoch) or not _wallet_source_ok(auth_mode):
-        return {"connected": False, "available": False, "auth_mode": "", "email_masked": "", "username": "",
-                "balance_micro": None, "balance_yuan": None, "alipay_ready": False,
-                "site_name": "极研", "credit_unit": "CNY", "merchant_name": DEFAULT_MERCHANT_NAME}
+        return {
+            "connected": False,
+            "available": False,
+            "auth_mode": "",
+            "email_masked": "",
+            "username": "",
+            "balance_micro": None,
+            "balance_yuan": None,
+            "alipay_ready": False,
+            "site_name": "极研",
+            "credit_unit": "CNY",
+            "merchant_name": DEFAULT_MERCHANT_NAME,
+            **_DEFAULT_WALLET_CHAT_FIELDS,
+        }
 
     if resp.status_code in (401, 403):
+        if auth_mode == "device":
+            with _SESSION_LOCK:
+                if _SESSION_EPOCH == epoch:
+                    _CHAT_SYNC_CAPABILITIES = _empty_chat_sync_capabilities()
         return {
             "connected": False,
             "available": False,
@@ -593,6 +786,7 @@ def get_urban_draw_wallet() -> dict[str, Any]:
             "site_name": "极研",
             "credit_unit": "CNY",
             "merchant_name": DEFAULT_MERCHANT_NAME,
+            **_DEFAULT_WALLET_CHAT_FIELDS,
         }
 
     if resp.status_code != 200:
@@ -609,6 +803,7 @@ def get_urban_draw_wallet() -> dict[str, Any]:
             "site_name": "极研",
             "credit_unit": "CNY",
             "merchant_name": DEFAULT_MERCHANT_NAME,
+            **_DEFAULT_WALLET_CHAT_FIELDS,
         }
 
     raw_data = _strip_secret_fields(_parse_json_dict(resp))
@@ -626,6 +821,7 @@ def get_urban_draw_wallet() -> dict[str, Any]:
             "site_name": "极研",
             "credit_unit": "CNY",
             "merchant_name": DEFAULT_MERCHANT_NAME,
+            **_DEFAULT_WALLET_CHAT_FIELDS,
         }
 
     balance_micro, balance_yuan = _wallet_amount(raw_data)
@@ -644,7 +840,35 @@ def get_urban_draw_wallet() -> dict[str, Any]:
             "site_name": str(raw_data.get("site_name") or "极研"),
             "credit_unit": str(raw_data.get("credit_unit") or "CNY"),
             "merchant_name": str(raw_data.get("merchant_name") or DEFAULT_MERCHANT_NAME),
+            **_DEFAULT_WALLET_CHAT_FIELDS,
         }
+
+    chat_cloud_enabled = False
+    chat_storage_readonly = False
+    chat_sync_authorized = False
+    account_key = ""
+    if auth_mode == "device" and token.startswith("ud_dev_") and _known_wallet_contract(raw_data):
+        chat_cloud_enabled = raw_data.get("chat_cloud_enabled") is True
+        chat_storage_readonly = raw_data.get("chat_storage_readonly") is True
+        chat_sync_authorized = raw_data.get("chat_sync_authorized") is True
+        raw_ak = raw_data.get("account_key")
+        if isinstance(raw_ak, str) and _ACCOUNT_KEY_RE.fullmatch(raw_ak):
+            account_key = raw_ak
+        with _SESSION_LOCK:
+            if (
+                _SESSION_EPOCH == epoch
+                and _DEVICE_SESSION
+                and str(_DEVICE_SESSION.get("device_token") or "").strip() == token
+            ):
+                _CHAT_SYNC_CAPABILITIES = {
+                    "auth_mode": "device",
+                    "owner": owner,
+                    "epoch": epoch,
+                    "enabled": chat_cloud_enabled,
+                    "authorized": chat_sync_authorized,
+                    "readonly": chat_storage_readonly,
+                    "account_key": account_key,
+                }
 
     return {
         "connected": True,
@@ -659,6 +883,10 @@ def get_urban_draw_wallet() -> dict[str, Any]:
         "site_name": str(raw_data.get("site_name") or "极研"),
         "credit_unit": str(raw_data.get("credit_unit") or "CNY"),
         "merchant_name": str(raw_data.get("merchant_name") or DEFAULT_MERCHANT_NAME),
+        "chat_cloud_enabled": chat_cloud_enabled,
+        "chat_storage_readonly": chat_storage_readonly,
+        "chat_sync_authorized": chat_sync_authorized,
+        "account_key": account_key,
     }
 
 
