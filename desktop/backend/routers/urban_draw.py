@@ -543,7 +543,7 @@ def get_urban_draw_wallet() -> dict[str, Any]:
             "balance_micro": None,
             "balance_yuan": None,
             "alipay_ready": False,
-            "site_name": "UrbanDraw",
+            "site_name": "极研",
             "credit_unit": "CNY",
             "merchant_name": DEFAULT_MERCHANT_NAME,
         }
@@ -568,7 +568,7 @@ def get_urban_draw_wallet() -> dict[str, Any]:
             "balance_micro": None,
             "balance_yuan": None,
             "alipay_ready": False,
-            "site_name": "UrbanDraw",
+            "site_name": "极研",
             "credit_unit": "CNY",
             "merchant_name": DEFAULT_MERCHANT_NAME,
         }
@@ -576,7 +576,7 @@ def get_urban_draw_wallet() -> dict[str, Any]:
     if _resolve_active_auth()[1:4] != (auth_mode, owner, epoch) or not _wallet_source_ok(auth_mode):
         return {"connected": False, "available": False, "auth_mode": "", "email_masked": "", "username": "",
                 "balance_micro": None, "balance_yuan": None, "alipay_ready": False,
-                "site_name": "UrbanDraw", "credit_unit": "CNY", "merchant_name": DEFAULT_MERCHANT_NAME}
+                "site_name": "极研", "credit_unit": "CNY", "merchant_name": DEFAULT_MERCHANT_NAME}
 
     if resp.status_code in (401, 403):
         return {
@@ -590,7 +590,7 @@ def get_urban_draw_wallet() -> dict[str, Any]:
             "balance_micro": None,
             "balance_yuan": None,
             "alipay_ready": False,
-            "site_name": "UrbanDraw",
+            "site_name": "极研",
             "credit_unit": "CNY",
             "merchant_name": DEFAULT_MERCHANT_NAME,
         }
@@ -606,7 +606,7 @@ def get_urban_draw_wallet() -> dict[str, Any]:
             "balance_micro": None,
             "balance_yuan": None,
             "alipay_ready": False,
-            "site_name": "UrbanDraw",
+            "site_name": "极研",
             "credit_unit": "CNY",
             "merchant_name": DEFAULT_MERCHANT_NAME,
         }
@@ -623,7 +623,7 @@ def get_urban_draw_wallet() -> dict[str, Any]:
             "balance_micro": None,
             "balance_yuan": None,
             "alipay_ready": False,
-            "site_name": "UrbanDraw",
+            "site_name": "极研",
             "credit_unit": "CNY",
             "merchant_name": DEFAULT_MERCHANT_NAME,
         }
@@ -641,7 +641,7 @@ def get_urban_draw_wallet() -> dict[str, Any]:
             "balance_micro": None,
             "balance_yuan": None,
             "alipay_ready": bool(raw_data.get("alipay_ready", False)),
-            "site_name": str(raw_data.get("site_name") or "UrbanDraw"),
+            "site_name": str(raw_data.get("site_name") or "极研"),
             "credit_unit": str(raw_data.get("credit_unit") or "CNY"),
             "merchant_name": str(raw_data.get("merchant_name") or DEFAULT_MERCHANT_NAME),
         }
@@ -656,7 +656,7 @@ def get_urban_draw_wallet() -> dict[str, Any]:
         "balance_micro": balance_micro,
         "balance_yuan": balance_yuan,
         "alipay_ready": bool(raw_data.get("alipay_ready", True)),
-        "site_name": str(raw_data.get("site_name") or "UrbanDraw"),
+        "site_name": str(raw_data.get("site_name") or "极研"),
         "credit_unit": str(raw_data.get("credit_unit") or "CNY"),
         "merchant_name": str(raw_data.get("merchant_name") or DEFAULT_MERCHANT_NAME),
     }
@@ -672,7 +672,7 @@ def get_urban_draw_products() -> dict[str, Any]:
     try:
         resp = _upstream_request("GET", "/api/payment/products", headers=headers, timeout=UPSTREAM_TIMEOUT_SEC)
     except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail="无法连接 UrbanDraw 获取充值档位，请稍后重试") from exc
+        raise HTTPException(status_code=502, detail="无法连接极研获取充值档位，请稍后重试") from exc
 
     if 300 <= resp.status_code < 400:
         raise HTTPException(status_code=502, detail="充值档位接口返回了非预期重定向")
@@ -685,7 +685,7 @@ def get_urban_draw_products() -> dict[str, Any]:
     if not data:
         raise HTTPException(status_code=502, detail="充值档位接口返回格式异常")
     data.setdefault("merchant_name", DEFAULT_MERCHANT_NAME)
-    data.setdefault("site_name", "UrbanDraw")
+    data.setdefault("site_name", "极研")
     return data
 
 
@@ -697,7 +697,7 @@ def post_urban_draw_order(
     """Create a recharge order on UrbanDraw with Idempotency-Key and strict Alipay URL check."""
     token, _, account_key, session_epoch, _ = _resolve_active_auth()
     if not token:
-        raise HTTPException(status_code=401, detail="尚未连接 UrbanDraw 账号，请先完成登录")
+        raise HTTPException(status_code=401, detail="尚未连接极研账号，请先完成登录")
 
     idem_key = (idempotency_key_header or req.idempotency_key or "").strip() or f"ud_ord_{uuid.uuid4().hex}"
     body_payload = req.model_dump(exclude_none=True, exclude={"idempotency_key"})
@@ -719,7 +719,7 @@ def post_urban_draw_order(
             timeout=UPSTREAM_TIMEOUT_SEC,
         )
     except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail="无法连接 UrbanDraw 创建充值订单，请稍后重试") from exc
+        raise HTTPException(status_code=502, detail="无法连接极研创建充值订单，请稍后重试") from exc
 
     if 300 <= resp.status_code < 400:
         raise HTTPException(status_code=502, detail="创建订单接口返回了非预期重定向")
@@ -768,7 +768,7 @@ def get_urban_draw_order_status(order_no: str):
 
     token, _, account_key, session_epoch, _ = _resolve_active_auth()
     if not token:
-        raise HTTPException(status_code=401, detail="尚未连接 UrbanDraw 账号")
+        raise HTTPException(status_code=401, detail="尚未连接极研账号")
 
     with _SESSION_LOCK:
         owner = _ORDER_OWNERS.get(clean_order_no)
@@ -807,7 +807,7 @@ def get_urban_draw_order_status(order_no: str):
                 flight.error_detail = _extract_error_message(resp, "查询订单状态失败")
         except httpx.HTTPError:
             flight.error_status = 502
-            flight.error_detail = "无法连接 UrbanDraw 查询订单状态，请稍后重试"
+            flight.error_detail = "无法连接极研查询订单状态，请稍后重试"
         finally:
             with _POLL_LOCK:
                 if _IN_FLIGHT_POLLS.get(poll_key) is flight:
@@ -821,7 +821,7 @@ def get_urban_draw_order_status(order_no: str):
     # Verify account has not disconnected or switched while the poll was in flight
     cur_token, _, cur_account_key, cur_epoch, _ = _resolve_active_auth()
     if not cur_token or (cur_account_key, cur_epoch) != (account_key, session_epoch):
-        raise HTTPException(status_code=401, detail="UrbanDraw 登录状态已变更，请重新查询")
+        raise HTTPException(status_code=401, detail="极研登录状态已变更，请重新查询")
 
     if flight.status_code == 429:
         retry_after = flight.headers.get("Retry-After") or "5"

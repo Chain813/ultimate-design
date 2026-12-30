@@ -136,7 +136,7 @@ export function UrbanDrawRechargeModal() {
     ) {
       stopPolling();
       setPhase("error");
-      setErrorMessage("UrbanDraw 账号已断开连接，已停止订单轮询。");
+      setErrorMessage("极研账号已断开连接，已停止订单轮询。");
       return;
     }
     if (
@@ -145,7 +145,7 @@ export function UrbanDrawRechargeModal() {
     ) {
       stopPolling();
       setPhase("error");
-      setErrorMessage("检测到 UrbanDraw 账号切换，已停止旧订单轮询。");
+      setErrorMessage("检测到极研账号切换，已停止旧订单轮询。");
     }
   }, [phase, currentAccountKey, urbanDrawWallet?.connected, urbanDrawSession?.connected, stopPolling]);
 
@@ -267,7 +267,10 @@ export function UrbanDrawRechargeModal() {
 
   const effectiveMerchant =
     urbanDrawWallet?.merchant_name || merchantName || DEFAULT_MERCHANT_NAME;
-  const effectiveSiteName = urbanDrawWallet?.site_name || "UrbanDraw";
+  const effectiveSiteName =
+    !urbanDrawWallet?.site_name || urbanDrawWallet.site_name === "UrbanDraw"
+      ? "极研"
+      : urbanDrawWallet.site_name;
   const effectiveEmail =
     urbanDrawWallet?.email_masked ||
     urbanDrawSession?.email_masked ||
@@ -442,7 +445,7 @@ export function UrbanDrawRechargeModal() {
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="UrbanDraw 账户充值"
+      aria-label="极研账户充值"
       data-ud-view-modal="true"
       data-testid="urbandraw-recharge-modal"
       onClick={handleClose}
@@ -463,7 +466,7 @@ export function UrbanDrawRechargeModal() {
             </div>
             <div>
               <h2 className="text-[15.5px] font-semibold tracking-[-0.015em] text-[var(--label-primary)]">
-                UrbanDraw 账户充值
+                极研账户充值
               </h2>
               <p className="text-[11.5px] text-[var(--label-secondary)] ud-tabular">
                 当前余额：

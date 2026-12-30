@@ -580,7 +580,7 @@ export function SettingsSheet() {
     invalidateUrbanDrawState();
     setUrbanDrawFeedback({
       tone: "info",
-      text: "已在系统浏览器打开 UrbanDraw 授权页，请在浏览器中确认登录…",
+      text: "已在系统浏览器打开极研授权页，请在浏览器中确认登录…",
     });
 
     try {
@@ -654,14 +654,14 @@ export function SettingsSheet() {
           setUrbanDrawFeedback({
             tone: "ok",
             text: shouldAutoSwitchLlm
-              ? "UrbanDraw 桌面端授权成功，已自动免密钥接通云端生图与文本规划推演（共用人民币余额）。"
-              : "UrbanDraw 桌面端授权成功，已自动启用 draw.239020.xyz 云端生图接口。",
+              ? "极研桌面端授权成功，已自动免密钥接通云端生图与文本规划推演（共用人民币余额）。"
+              : "极研桌面端授权成功，已自动启用 draw.239020.xyz 云端生图接口。",
           });
         } else {
           await Promise.all([refreshSystemHud(), refreshUrbanDrawState()]);
           setUrbanDrawFeedback({
             tone: "ok",
-            text: "UrbanDraw 授权成功。已预填 draw.239020.xyz（未覆盖您保存的自定义第三方密钥），如需切换请点击下方「保存配置」。",
+            text: "极研授权成功。已预填 draw.239020.xyz（未覆盖您保存的自定义第三方密钥），如需切换请点击下方「保存配置」。",
           });
         }
       } else if (res?.canceled) {
@@ -672,7 +672,7 @@ export function SettingsSheet() {
       } else {
         setUrbanDrawFeedback({
           tone: "err",
-          text: res?.error || "UrbanDraw 浏览器授权未完成，请重试。",
+          text: res?.error || "极研浏览器授权未完成，请重试。",
         });
       }
     } catch (err: any) {
@@ -713,7 +713,7 @@ export function SettingsSheet() {
       if (res?.warning) {
         setUrbanDrawFeedback({ tone: "warn", text: res.warning });
       } else {
-        setUrbanDrawFeedback({ tone: "info", text: "已断开 UrbanDraw 桌面端设备连接。" });
+        setUrbanDrawFeedback({ tone: "info", text: "已断开极研桌面端设备连接。" });
       }
     } catch (err: any) {
       setUrbanDrawFeedback({
@@ -1156,12 +1156,12 @@ export function SettingsSheet() {
               className="apple-inset-group space-y-2.5 p-4"
             >
               <details className="space-y-2.5">
-                <summary className={summary}>账户与余额 · UrbanDraw</summary>
+                <summary className={summary}>账户与余额 · 极研</summary>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--label-primary)]">
                     <Sparkles className="h-4 w-4 text-[var(--accent)]" />
-                    <span>UrbanDraw 云端账号（免粘贴密钥 · 生图与文本推演共用余额）</span>
+                    <span>极研云端账号（免粘贴密钥 · 生图与文本推演共用余额）</span>
                   </div>
                   {effectiveUrbanDrawConnected ? (
                     <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--label-secondary)]">
@@ -1231,7 +1231,7 @@ export function SettingsSheet() {
                       onClick={() => void handleUrbanDrawOneClickLogin()}
                     >
                       <LogIn className="h-3.5 w-3.5" />
-                      <span>一键登录 UrbanDraw</span>
+                      <span>一键登录极研</span>
                     </AppleButton>
                   )}
                 </div>
@@ -1239,7 +1239,7 @@ export function SettingsSheet() {
 
               {effectiveUrbanDrawConnected && !urbanDrawFeedback && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-[9px] bg-[var(--surface-secondary)]/65 px-3 py-1.5 text-[11.5px] text-[var(--label-secondary)]">
-                  <span>已免密钥接通云端接口，在模型设置中选择 UrbanDraw 即可使用。</span>
+                  <span>已免密钥接通云端接口，在模型设置中选择极研即可使用。</span>
                   <a
                     href={URBANDRAW_WEB_URL}
                     target="_blank"
@@ -1356,7 +1356,7 @@ export function SettingsSheet() {
                       <div key={row.key} className="flex items-center gap-3 py-3">
                         <span className="shrink-0 text-[13px] font-semibold">{row.title}</span>
                         <div className="min-w-0 flex-1">
-                          <p className="break-words text-[12.5px] text-[var(--label-primary)]">{row.service} · {row.model}</p>
+                          <p className="break-words text-[12.5px] text-[var(--label-primary)]">{row.service.replace(/UrbanDraw/g, "极研")} · {row.model}</p>
                           <p className="text-[11.5px] text-[var(--label-secondary)]">{row.status}</p>
                         </div>
                         <AppleButton type="button" size="sm" data-testid={"settings-change-" + row.key}
@@ -1458,7 +1458,7 @@ export function SettingsSheet() {
                     }}
                     className="apple-field w-full"
                   >
-                    <option value="urbandraw">UrbanDraw 云端（免配 Key · 4 档可选）</option>
+                    <option value="urbandraw">极研云端（免配 Key · 4 档可选）</option>
                     <option value="deepseek">DeepSeek 官方（自有 Key）</option>
                     <option value="openai">OpenAI 或兼容接口（自有 Key）</option>
                     <option value="qwen">通义千问 DashScope（自有 Key）</option>
@@ -1533,7 +1533,7 @@ export function SettingsSheet() {
                       <>
                         <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
                         <span>
-                          已免密钥接通 UrbanDraw 文本推演 ·{" "}
+                          已免密钥接通极研文本推演 ·{" "}
                           {
                             (
                               URBANDRAW_TEXT_MODEL_OPTIONS.find(
@@ -1544,7 +1544,7 @@ export function SettingsSheet() {
                         </span>
                       </>
                     ) : (
-                      <span>请先在「账户与余额」中点击「一键登录 UrbanDraw」完成免密钥授权，即可直接调用 4 档文本模型。</span>
+                      <span>请先在「账户与余额」中点击「一键登录极研」完成免密钥授权，即可直接调用 4 档文本模型。</span>
                     )}
                   </div>
                 </div>
@@ -1659,7 +1659,7 @@ export function SettingsSheet() {
                     className="apple-field w-full"
                   >
                     <option value="auto">自动选择（优先云端生图）</option>
-                    <option value="gemini">云端生图（UrbanDraw / Google）</option>
+                    <option value="gemini">云端生图（极研 / Google）</option>
                     <option value="sd_webui">本地 Stable Diffusion WebUI</option>
                   </select>
                 </div>
@@ -1712,7 +1712,7 @@ export function SettingsSheet() {
                     >
                       <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
                       <span>
-                        已由 UrbanDraw 云端账号免密钥接通（draw.239020.xyz），无需填写或粘贴任何生图密钥。
+                        已由极研云端账号免密钥接通（draw.239020.xyz），无需填写或粘贴任何生图密钥。
                       </span>
                     </div>
                   )}
@@ -1767,7 +1767,7 @@ export function SettingsSheet() {
                               gemini_api_key: e.target.value,
                             }))
                           }
-                          placeholder="粘贴自有 AIzaSy... 密钥（使用 UrbanDraw 免密钥账号时留空即可）"
+                          placeholder="粘贴自有 AIzaSy... 密钥（使用极研免密钥账号时留空即可）"
                           className="apple-field w-full"
                         />
                       </div>
@@ -1798,14 +1798,14 @@ export function SettingsSheet() {
                                   ? "border-[var(--accent)] bg-[var(--accent-tint)] text-[var(--accent)]"
                                   : "border-[var(--separator-opaque)] bg-white text-[var(--label-primary)] hover:bg-[var(--surface-secondary)]"
                               }`}
-                              title="切换回 UrbanDraw 免密钥云端地址"
+                              title="切换回极研免密钥云端地址"
                             >
                               {isUrbanDrawPresetActive ? (
                                 <Check className="h-3 w-3" />
                               ) : (
                                 <Sparkles className="h-3 w-3 text-[var(--accent)]" />
                               )}
-                              <span>UrbanDraw 云端</span>
+                              <span>极研云端</span>
                             </button>
 
                             <button

@@ -826,7 +826,7 @@ def _resolve_image_provider_status(sd_status: dict[str, Any] | None = None) -> d
     label_map = {
         "gemini": f"Google Gemini 云端生图 ({gemini_model_label})",
         "sd_webui": f"本地 Stable Diffusion WebUI ({sd_info.get('url', '127.0.0.1:7860')})",
-        "unconfigured": "未连接生图服务（请在「设置」中一键登录 UrbanDraw 或配置密钥）",
+        "unconfigured": "未连接生图服务（请在「设置」中一键登录极研账号或配置密钥）",
     }
     return {
         "configured_provider": configured_provider,
@@ -1287,7 +1287,7 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
     if explicit_provider == "offline":
         raise HTTPException(
             status_code=400,
-            detail="已永久移除离线概念合成模式，请在「设置」中连接 UrbanDraw 云端生图、Google API Key 或本地 Stable Diffusion WebUI。",
+            detail="已永久移除离线概念合成模式，请在「设置」中连接极研云端生图、Google API Key 或本地 Stable Diffusion WebUI。",
         )
 
     requested_provider = explicit_provider
@@ -1302,7 +1302,7 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
     if requested_provider == "gemini" and not gemini_ready:
         raise HTTPException(
             status_code=400,
-            detail="尚未连接云端生图服务，请先在右上角「设置」中一键登录 UrbanDraw 云端账号，或填写个人 API Key。",
+            detail="尚未连接云端生图服务，请先在右上角「设置」中一键登录极研云端账号，或填写个人 API Key。",
         )
     if requested_provider == "sd_webui" and not sd_status_preflight["online"]:
         raise HTTPException(
@@ -1312,7 +1312,7 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
     if requested_provider == "auto" and not gemini_ready and not sd_status_preflight["online"]:
         raise HTTPException(
             status_code=400,
-            detail="尚未连接任何生图服务。请先在右上角「设置」中一键登录 UrbanDraw 云端账号、填写个人 API Key，或启动本地 SD WebUI。",
+            detail="尚未连接任何生图服务。请先在右上角「设置」中一键登录极研云端账号、填写个人 API Key，或启动本地 SD WebUI。",
         )
 
     if approved:
@@ -1591,7 +1591,7 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
             }
 
         raise RuntimeError(
-            "未检测到可用的云端生图服务或本地 SD WebUI，请在右上角「设置」中一键登录 UrbanDraw 云端账号或配置密钥。"
+            "未检测到可用的云端生图服务或本地 SD WebUI，请在右上角「设置」中一键登录极研云端账号或配置密钥。"
         )
 
     job_snap = get_job_manager().submit_job(

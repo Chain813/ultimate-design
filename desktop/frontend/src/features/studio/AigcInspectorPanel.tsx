@@ -82,7 +82,7 @@ export function AigcInspectorPanel({
           <div className="apple-inset-group space-y-1 p-2.5 text-[11.5px] leading-[1.55] text-[var(--label-secondary)]">
             <div className="font-medium text-[var(--label-primary)]">首次接入步骤</div>
             <div>1. 点击下方打开「生图 API 设置」。</div>
-            <div>2. 一键登录 UrbanDraw 云端账号，或配置个人 Gemini 密钥 / 本地 SD WebUI。</div>
+            <div>2. 一键登录极研云端账号，或配置个人 Gemini 密钥 / 本地 SD WebUI。</div>
           </div>
         )}
 
