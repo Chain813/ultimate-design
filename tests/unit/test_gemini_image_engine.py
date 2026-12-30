@@ -638,3 +638,189 @@ def test_relay_image_generate_strips_previous_interaction_id(monkeypatch) -> Non
         previous_interaction_id="inter_prev_custom",
     )
     assert payloads[-1]["previous_interaction_id"] == "inter_prev_custom"
+
+
+def _decode_input_image(block: dict[str, Any]) -> Image.Image:
+    raw = base64.b64decode(block["data"])
+    with Image.open(BytesIO(raw)) as im:
+        return im.convert("RGB").copy()
+
+
+def test_generate_with_style_anchor_and_gis_base_orders_refs_and_injects_directive(
+    tmp_path: Path, monkeypatch
+) -> None:
+    payloads: list[dict[str, Any]] = []
+    gis_wm_path = tmp_path / "gis_white_model.png"
+    anchor_path = tmp_path / "style_anchor.png"
+    extra_ref_path = tmp_path / "extra_detail.png"
+    Image.new("RGB", (160, 120), (220, 220, 220)).save(gis_wm_path, "PNG")
+    Image.new("RGB", (120, 90), (180, 90, 40)).save(anchor_path, "PNG")
+    Image.new("RGB", (100, 80), (40, 140, 100)).save(extra_ref_path, "PNG")
+    out_b64 = _make_sample_png_b64((90, 150, 200), (160, 90))
+
+    def _fake_post(url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: float):
+        payloads.append(json)
+        return _DummyResponse(
+            200,
+            {"id": f"inter_anchor_{len(payloads)}", "output_image": {"mime_type": "image/png", "data": out_b64}},
+        )
+
+    monkeypatch.setattr(requests, "post", _fake_post)
+    engine = GeminiImageEngine(api_key="sk-test-unit-key", model="gemini-nano-banana-3")
+
+    user_prompt = "商业街区滨水广场人视视角，保留原有红砖与玻璃幕墙语言"
+    res = engine.generate(
+        prompt=user_prompt,
+        reference_image=gis_wm_path,
+        style_anchor_image=anchor_path,
+        generation_mode="gis_guided",
+        verbatim_prompt=True,
+        strict_reference=True,
+    )
+
+    inp = payloads[0]["input"]
+    assert len(inp) == 3
+    assert inp[0]["type"] == "text"
+    assert inp[1]["type"] == "image"
+    assert inp[2]["type"] == "image"
+
+    img1 = _decode_input_image(inp[1])
+    img2 = _decode_input_image(inp[2])
+    assert img1.size == (160, 120)
+    assert img1.getpixel((80, 60)) == (220, 220, 220)
+    assert img2.size == (120, 90)
+    assert img2.getpixel((60, 45)) == (180, 90, 40)
+
+    prompt_text = inp[0]["text"]
+    assert "第 1 张" in prompt_text
+    assert "空间透视" in prompt_text and "建筑体量" in prompt_text
+    assert "第 2 张" in prompt_text
+    assert "风格锚点" in prompt_text
+    assert "材质" in prompt_text and "光影" in prompt_text
+    assert prompt_text.endswith(user_prompt)
+    assert "严格保持所附参考底图的建筑位置" not in prompt_text
+    assert res.metadata["has_style_anchor"] is True
+
+    # Additional refs follow after Image 1 (GIS base) and Image 2 (Style Anchor)
+    res_multi = engine.generate(
+        prompt=user_prompt,
+        reference_image=gis_wm_path,
+        reference_images=[extra_ref_path],
+        style_anchor_image=anchor_path,
+        generation_mode="gis_guided",
+        verbatim_prompt=True,
+        strict_reference=True,
+    )
+    inp_multi = payloads[1]["input"]
+    assert len(inp_multi) == 4
+    assert _decode_input_image(inp_multi[1]).size == (160, 120)
+    assert _decode_input_image(inp_multi[2]).size == (120, 90)
+    assert _decode_input_image(inp_multi[3]).size == (100, 80)
+    assert res_multi.metadata["has_style_anchor"] is True
+
+    # refine_mode takes precedence over style anchor directive
+    engine.generate(
+        prompt="把天空调整为黄昏暖光",
+        reference_image=gis_wm_path,
+        style_anchor_image=anchor_path,
+        generation_mode="gis_guided",
+        refine_mode=True,
+    )
+    assert "微调" in payloads[2]["input"][0]["text"]
+    assert "把天空调整为黄昏暖光" in payloads[2]["input"][0]["text"]
+
+
+def test_generate_with_style_anchor_text_only_attaches_anchor_as_image_1(
+    tmp_path: Path, monkeypatch
+) -> None:
+    captured: dict[str, Any] = {}
+    anchor_path = tmp_path / "anchor_only.png"
+    Image.new("RGB", (140, 100), (170, 110, 60)).save(anchor_path, "PNG")
+    out_b64 = _make_sample_png_b64((120, 160, 210), (160, 90))
+
+    def _fake_post(url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: float):
+        captured["json"] = json
+        return _DummyResponse(
+            200,
+            {"id": "inter_anchor_text_only", "output_image": {"mime_type": "image/png", "data": out_b64}},
+        )
+
+    monkeypatch.setattr(requests, "post", _fake_post)
+    engine = GeminiImageEngine(api_key="sk-test-unit-key", model="gemini-nano-banana-3")
+
+    user_prompt = "同方案东侧入口广场人视透视图，清晨柔和阳光"
+    res = engine.generate(
+        prompt=user_prompt,
+        reference_image=None,
+        style_anchor_image=anchor_path,
+        generation_mode="text_only",
+        verbatim_prompt=True,
+    )
+
+    inp = captured["json"]["input"]
+    assert len(inp) == 2
+    assert inp[0]["type"] == "text"
+    assert inp[1]["type"] == "image"
+    img1 = _decode_input_image(inp[1])
+    assert img1.size == (140, 100)
+    assert img1.getpixel((70, 50)) == (170, 110, 60)
+
+    prompt_text = inp[0]["text"]
+    assert "风格锚点" in prompt_text
+    assert "材质" in prompt_text and "光影" in prompt_text
+    assert "第 2 张" not in prompt_text
+    assert "Generate a high-resolution" not in prompt_text
+    assert prompt_text.endswith(user_prompt)
+    assert res.metadata["has_style_anchor"] is True
+    assert res.generation_mode == "text_only"
+
+
+def test_generate_with_style_anchor_deduplicates_same_path_and_ignores_in_upscale(
+    tmp_path: Path, monkeypatch
+) -> None:
+    payloads: list[dict[str, Any]] = []
+    gis_wm_path = tmp_path / "same_base.png"
+    anchor_path = tmp_path / "distinct_anchor.png"
+    Image.new("RGB", (180, 120), (200, 205, 210)).save(gis_wm_path, "PNG")
+    Image.new("RGB", (120, 90), (190, 80, 50)).save(anchor_path, "PNG")
+    out_b64 = _make_sample_png_b64((100, 180, 140), (360, 240))
+
+    def _fake_post(url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: float):
+        payloads.append(json)
+        return _DummyResponse(
+            200,
+            {"id": f"inter_dedup_{len(payloads)}", "output_image": {"mime_type": "image/png", "data": out_b64}},
+        )
+
+    monkeypatch.setattr(requests, "post", _fake_post)
+    engine = GeminiImageEngine(api_key="sk-test-unit-key", model="gemini-nano-banana-3")
+
+    # 1) Same file path for reference_image and style_anchor_image MUST NOT duplicate image blocks
+    res_same = engine.generate(
+        prompt="同一张底图不重复发送",
+        reference_image=gis_wm_path,
+        style_anchor_image=str(gis_wm_path),
+        generation_mode="gis_guided",
+        verbatim_prompt=True,
+        strict_reference=True,
+    )
+    inp_same = payloads[0]["input"]
+    img_blocks_same = [b for b in inp_same if b["type"] == "image"]
+    assert len(inp_same) == 2
+    assert len(img_blocks_same) == 1
+    assert "第 2 张" not in inp_same[0]["text"]
+    assert res_same.metadata["has_style_anchor"] is False
+
+    # 2) In studio_mode="upscale", style_anchor_image MUST be ignored (single image only, no text)
+    res_up = engine.generate(
+        prompt="无损超分",
+        reference_image=gis_wm_path,
+        style_anchor_image=anchor_path,
+        studio_mode="upscale",
+        image_size="2K",
+    )
+    inp_up = payloads[1]["input"]
+    assert len(inp_up) == 1
+    assert inp_up[0]["type"] == "image"
+    assert _decode_input_image(inp_up[0]).size == (180, 120)
+    assert res_up.metadata["has_style_anchor"] is False

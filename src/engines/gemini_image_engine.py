@@ -427,6 +427,18 @@ def _encode_binary_mask(
     return base64.b64encode(buf.getvalue()).decode("ascii"), "image/png"
 
 
+def _normalize_ref_path_key(item: Any) -> str | None:
+    if not isinstance(item, (Path, str)):
+        return None
+    p = Path(item)
+    try:
+        if p.exists():
+            return str(p.resolve())
+    except OSError:
+        pass
+    return str(p)
+
+
 def _build_urban_planning_prompt(
     prompt: str,
     generation_mode: str,
@@ -435,12 +447,23 @@ def _build_urban_planning_prompt(
     verbatim_prompt: bool = False,
     strict_reference: bool = True,
     refine_mode: bool = False,
+    style_anchor_index: int | None = None,
 ) -> str:
-    """Compose image prompt; supports full verbatim passthrough, iterative refine, or optional spatial anchoring."""
+    """Compose image prompt; supports full verbatim passthrough, iterative refine, style anchor, or optional spatial anchoring."""
     clean_prompt = (prompt or "").strip() or "现代宜居历史街区微更新城市设计效果图，温暖自然光影，建筑摄影写实风格"
     if refine_mode and has_reference:
         return (
             "基于所附第 1 张当前效果图进行局部微调，保持未提及的构图、透视与主体场景一致，仅按以下要求修改：\n"
+            f"{clean_prompt}"
+        )
+    if has_reference and style_anchor_index == 1:
+        return (
+            "请严格保持第 1 张参考底图的空间透视、道路红线与建筑体量，同时完全继承第 2 张【方案风格锚点图】的建筑立面材质、色彩体系、光影氛围与植被风格，确保同方案多视角视觉统一：\n"
+            f"{clean_prompt}"
+        )
+    if not has_reference and style_anchor_index == 0:
+        return (
+            "请完全继承所附【方案风格锚点图】的建筑立面材质、色彩体系、光影氛围与植被风格，按以下视角与内容生成同一方案的新画面：\n"
             f"{clean_prompt}"
         )
     if verbatim_prompt:
@@ -718,6 +741,7 @@ class GeminiImageEngine:
         *,
         reference_image: Path | str | Image.Image | bytes | None = None,
         reference_images: list[Path | str | Image.Image | bytes] | None = None,
+        style_anchor_image: Path | str | Image.Image | bytes | None = None,
         generation_mode: str = "gis_guided",
         aspect_ratio: str = "16:9",
         image_size: str = "1K",
@@ -776,8 +800,10 @@ class GeminiImageEngine:
         for item in ([reference_image] if reference_image is not None else []) + list(reference_images or []):
             if item is None:
                 continue
-            if isinstance(item, (Path, str)):
-                norm = str(Path(item))
+            if isinstance(item, str) and not item.strip():
+                continue
+            norm = _normalize_ref_path_key(item)
+            if norm is not None:
                 if norm in seen_paths:
                     continue
                 seen_paths.add(norm)
@@ -794,6 +820,7 @@ class GeminiImageEngine:
         payload: dict[str, Any] = {"model": self.model}
         req_timeout = self.timeout
         want_alpha = preserve_alpha
+        anchor_used = False
         on_relay = is_urban_draw_relay(self.base_url, self.api_key)
         # 极研 enforces store: false on images, so previous_interaction_id cannot be chained on relay.
         eff_prev_id = "" if on_relay else str(previous_interaction_id or "").strip()
@@ -904,22 +931,71 @@ class GeminiImageEngine:
             want_alpha = True
 
         else:
-            has_ref = bool(all_refs) and (generation_mode != "text_only" or refine_mode or norm_studio_mode in ("transparent", "segment"))
+            has_geometry_ref = bool(all_refs) and (
+                generation_mode != "text_only" or refine_mode or norm_studio_mode in ("transparent", "segment")
+            )
+            effective_refs: list[Path | str | Image.Image | bytes] = list(all_refs) if has_geometry_ref else []
+            anchor_attached_at: int | None = None
+            clean_anchor = (
+                None
+                if (
+                    style_anchor_image is None
+                    or (isinstance(style_anchor_image, str) and not style_anchor_image.strip())
+                )
+                else style_anchor_image
+            )
+            if norm_studio_mode == "generate" and clean_anchor is not None:
+                anchor_key = _normalize_ref_path_key(clean_anchor)
+                if has_geometry_ref:
+                    base_key = _normalize_ref_path_key(effective_refs[0])
+                    is_same_as_base = (
+                        (anchor_key is not None and base_key is not None and anchor_key == base_key)
+                        or (clean_anchor is effective_refs[0])
+                        or (
+                            isinstance(clean_anchor, bytes)
+                            and isinstance(effective_refs[0], bytes)
+                            and clean_anchor == effective_refs[0]
+                        )
+                    )
+                    if not is_same_as_base and max_refs >= 2:
+                        remaining_refs: list[Path | str | Image.Image | bytes] = []
+                        for extra_ref in effective_refs[1:]:
+                            extra_key = _normalize_ref_path_key(extra_ref)
+                            if (
+                                (anchor_key is not None and extra_key is not None and anchor_key == extra_key)
+                                or (extra_ref is clean_anchor)
+                                or (
+                                    isinstance(clean_anchor, bytes)
+                                    and isinstance(extra_ref, bytes)
+                                    and clean_anchor == extra_ref
+                                )
+                            ):
+                                continue
+                            remaining_refs.append(extra_ref)
+                        effective_refs = [effective_refs[0], clean_anchor, *remaining_refs][:max_refs]
+                        anchor_attached_at = 1
+                        anchor_used = True
+                elif max_refs >= 1:
+                    effective_refs = [clean_anchor]
+                    anchor_attached_at = 0
+                    anchor_used = True
+
             final_text = _build_urban_planning_prompt(
                 prompt,
                 generation_mode,
-                has_ref,
+                has_geometry_ref,
                 verbatim_prompt=verbatim_prompt or norm_studio_mode in ("transparent", "segment"),
                 strict_reference=strict_reference,
                 refine_mode=refine_mode,
+                style_anchor_index=anchor_attached_at,
             )
             input_blocks.append({"type": "text", "text": final_text})
 
-            if has_ref:
-                n_refs = len(all_refs)
+            if effective_refs:
+                n_refs = len(effective_refs)
                 per_dim = 2048 if n_refs == 1 else (1536 if n_refs <= 2 else (1280 if n_refs <= 5 else 1024))
                 per_bytes = 2_400_000 if n_refs == 1 else max(500_000, 5_600_000 // n_refs)
-                for ref_item in all_refs:
+                for ref_item in effective_refs:
                     b64_data, mime_type = _encode_reference_image(
                         ref_item,
                         max_dim_limit=per_dim,
@@ -1095,6 +1171,7 @@ class GeminiImageEngine:
             "has_alpha": any_alpha,
             "layer_count": len(decoded_images),
             "has_svg": bool(svg_content),
+            "has_style_anchor": bool(anchor_used),
             "cost_estimate": cost_est,
         }
         if charged_yuan:
