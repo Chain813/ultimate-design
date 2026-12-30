@@ -1,5 +1,14 @@
 export type NanoBananaEngineTab = "image" | "video";
 
+export type SiteControlMode = "white_model" | "plan_white" | "depth" | "canny";
+
+export interface StyleAnchorRef {
+  turn_id: string;
+  image_path: string;
+  image_url: string;
+  label?: string;
+}
+
 export type ImageStudioMode =
   | "generate"
   | "inpaint"
@@ -88,6 +97,7 @@ export interface NanoBananaCatalog {
   image_models: NanoBananaImageModel[];
   video_model: OmniVideoModelSpec;
   site_views: { id: string; label: string }[];
+  planning_styles?: { id: string; name: string }[];
 }
 
 export interface UploadedMediaItem {
@@ -129,6 +139,9 @@ export interface NanoBananaTurn {
   was_translated?: boolean;
   reference_urls?: string[];
   reference_paths?: string[];
+  source_before_path?: string;
+  source_before_url?: string;
+  style_anchor_url?: string;
   image_url?: string;
   image_path?: string;
   width?: number;
@@ -162,5 +175,6 @@ export interface NanoBananaSession {
   title: string;
   created_at: string;
   updated_at: string;
+  style_anchor?: StyleAnchorRef | null;
   turns: NanoBananaTurn[];
 }

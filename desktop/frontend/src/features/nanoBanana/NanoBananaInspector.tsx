@@ -1,10 +1,11 @@
-import { Box, Globe, Layers, Loader2, Sparkles, Video } from "lucide-react";
+import { Box, Crop, Globe, Layers, Loader2, Sparkles, Video } from "lucide-react";
 import { AppleButton } from "../../components/ui";
 import type {
   ImageStudioMode,
   NanoBananaCatalog,
   NanoBananaEngineTab,
   NanoBananaImageModel,
+  SiteControlMode,
   VideoStudioMode,
 } from "./types";
 
@@ -50,10 +51,15 @@ interface NanoBananaInspectorProps {
   onChangeLayerCount: (n: number) => void;
   siteViewPreset: string;
   onChangeSiteViewPreset: (v: string) => void;
-  siteControlMode: "depth" | "canny";
-  onChangeSiteControlMode: (v: "depth" | "canny") => void;
+  siteControlMode: SiteControlMode;
+  onChangeSiteControlMode: (v: SiteControlMode) => void;
   capturingSite: boolean;
   onCaptureSiteBase: () => void;
+  onOpenWhiteModelPicker: () => void;
+  strictGisAnchor: boolean;
+  onToggleStrictGisAnchor: (v: boolean) => void;
+  hasGisAttachment: boolean;
+  activeBaseScopeLabel?: string;
   // Video props
   videoMode: VideoStudioMode;
   onSelectVideoMode: (mode: VideoStudioMode) => void;
@@ -73,12 +79,16 @@ function parseRelayYuan(raw: unknown): number | null {
   return Number.isFinite(val) && val > 0 ? val : null;
 }
 
+function hasVerifiedRelayPrice(model: NanoBananaImageModel): boolean {
+  if (model.available !== true) return false;
+  const sizes = model.relay_allowed_sizes ?? [];
+  return sizes.some((sz) => parseRelayYuan(model.relay_estimated_yuan?.[sz]) !== null);
+}
+
 function formatPriceLine(model: NanoBananaImageModel, isRelay: boolean): string {
   if (isRelay) {
-    if (model.available === false) return "费用核实中，暂不可用";
-    const sizes = model.relay_allowed_sizes?.length
-      ? model.relay_allowed_sizes
-      : model.resolutions;
+    if (model.available !== true) return "费用核实中，暂不可用";
+    const sizes = model.relay_allowed_sizes ?? [];
     const parts: string[] = [];
     for (const res of sizes) {
       const raw = model.relay_estimated_yuan?.[res];
@@ -124,6 +134,11 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
     onChangeSiteControlMode,
     capturingSite,
     onCaptureSiteBase,
+    onOpenWhiteModelPicker,
+    strictGisAnchor,
+    onToggleStrictGisAnchor,
+    hasGisAttachment,
+    activeBaseScopeLabel,
     videoMode,
     onSelectVideoMode,
     videoResolution,
@@ -318,16 +333,18 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
     );
   }
 
+  const allowedImageSizes = isRelay
+    ? activeModel?.available === true
+      ? (activeModel.relay_allowed_sizes ?? []).filter(
+          (sz) => parseRelayYuan(activeModel.relay_estimated_yuan?.[sz]) !== null,
+        )
+      : []
+    : activeModel?.resolutions ?? [];
   const activeRelayEstRaw =
-    isRelay && activeModel?.available !== false
-      ? activeModel?.relay_estimated_yuan?.[imageSize]
+    isRelay && activeModel?.available === true && allowedImageSizes.includes(imageSize)
+      ? activeModel.relay_estimated_yuan?.[imageSize]
       : undefined;
   const activeRelayEst = parseRelayYuan(activeRelayEstRaw) !== null ? activeRelayEstRaw : undefined;
-  const allowedImageSizes = isRelay
-    ? activeModel?.available === false
-      ? []
-      : activeModel?.relay_allowed_sizes ?? activeModel?.resolutions ?? []
-    : activeModel?.resolutions ?? [];
 
   // Image mode inspector
   return (
@@ -344,7 +361,7 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
         <div className="space-y-1.5">
           {catalog.image_models.map((m) => {
             const active = m.id === selectedModel;
-            const unavailable = isRelay && m.available === false;
+            const unavailable = isRelay && !hasVerifiedRelayPrice(m);
             return (
               <button
                 key={m.id}
@@ -424,7 +441,8 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
               Boolean(activeModel?.resolutions.includes(sz)) &&
               allowedImageSizes.includes(sz) &&
               !(imageMode === "upscale" && sz === "1K") &&
-              !(imageMode === "svg_layering" && (sz === "4K" || sz === "8K"));
+              !(imageMode === "svg_layering" && (sz === "4K" || sz === "8K")) &&
+              !(imageMode === "layer_decompose" && isRelay && sz === "8K");
             const active = imageSize === sz;
             return (
               <button
@@ -560,10 +578,31 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
         )}
 
       <section className="rounded-xl border border-[var(--sep-hairline)] bg-black/[0.02] p-2.5">
-        <div className="mb-2 flex items-center gap-1.5 font-medium text-[var(--label-primary)]">
-          <Box size={13} className="text-[var(--accent)]" />
-          引入当前项目 GIS 白模
+        <div className="mb-2 flex items-center justify-between gap-1.5">
+          <span className="inline-flex items-center gap-1.5 font-medium text-[var(--label-primary)]">
+            <Box size={13} className="text-[var(--accent)]" />
+            引入当前项目 GIS 白模
+          </span>
+          {activeBaseScopeLabel && (
+            <span
+              title={activeBaseScopeLabel}
+              className="max-w-[110px] truncate rounded-full bg-black/[0.05] px-1.5 py-0.5 text-[10px] text-[var(--label-secondary)]"
+            >
+              {activeBaseScopeLabel}
+            </span>
+          )}
         </div>
+        <AppleButton
+          variant="tinted"
+          size="sm"
+          data-testid="nb-open-white-model-picker-btn"
+          className="mb-2 w-full justify-center"
+          disabled={capturingSite}
+          onClick={onOpenWhiteModelPicker}
+        >
+          <Crop size={13} />
+          <span>打开平面选区 / 3D 白模…</span>
+        </AppleButton>
         <div className="grid grid-cols-2 gap-1.5">
           <select
             value={siteViewPreset}
@@ -578,9 +617,11 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
           </select>
           <select
             value={siteControlMode}
-            onChange={(e) => onChangeSiteControlMode(e.target.value as "depth" | "canny")}
+            onChange={(e) => onChangeSiteControlMode(e.target.value as SiteControlMode)}
             className="apple-field h-7 text-[11px]"
           >
+            <option value="white_model">三维白模</option>
+            <option value="plan_white">平面白模</option>
             <option value="depth">深度白模</option>
             <option value="canny">线稿轮廓</option>
           </select>
@@ -595,6 +636,25 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
           {capturingSite ? <Loader2 size={13} className="animate-spin" /> : <Box size={13} />}
           <span>{capturingSite ? "渲染中…" : "截取为参考图"}</span>
         </AppleButton>
+        {imageMode === "generate" && (
+          <label className="mt-2 flex cursor-pointer select-none items-start gap-2 rounded-lg border border-[var(--sep-hairline)] bg-[var(--surface-paper)] px-2 py-1.5 text-[11px] leading-snug text-[var(--label-primary)]">
+            <input
+              type="checkbox"
+              data-testid="nb-strict-gis-anchor-checkbox"
+              checked={strictGisAnchor}
+              onChange={(e) => onToggleStrictGisAnchor(e.target.checked)}
+              className="mt-0.5 size-3.5 shrink-0 accent-[var(--accent)]"
+            />
+            <span className="min-w-0">
+              <span className="block font-medium">保持白模建筑体量与透视（GIS 锚定）</span>
+              {hasGisAttachment && (
+                <span className="mt-0.5 block text-[10px] text-[var(--label-secondary)]">
+                  已载入 GIS 白模底图，生成时将锁定建筑轮廓与视角
+                </span>
+              )}
+            </span>
+          </label>
+        )}
       </section>
     </div>
   );
