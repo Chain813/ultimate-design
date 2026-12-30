@@ -43,6 +43,9 @@ mod app {
     use ud_launcher::sha256::sha256_file;
     use ud_launcher::slots::{write_current_state, CurrentState};
     use ud_launcher::tar_zst::extract_tar_zst_to_dir;
+    use ud_launcher::verify::{
+        build_signature_url, is_trusted_update_url, verify_manifest_signature,
+    };
     use ud_launcher::win32_io::{
         create_shortcuts, discover_existing_install_dir, download_verified_file,
         get_free_disk_bytes, http_get_text, kill_processes_in_dir, pick_folder_dialog,
@@ -302,28 +305,61 @@ mod app {
 
     fn fetch_channel_manifest(exe_dir: &Path, explicit_url: Option<&str>) -> io::Result<ChannelManifest> {
         let local_manifest = exe_dir.join("channel-stable.json");
-        if local_manifest.is_file() {
-            if let Ok(raw) = fs::read_to_string(&local_manifest) {
-                if let Ok(m) = ChannelManifest::from_json(&raw) {
-                    return Ok(m);
-                }
-            }
+        let local_sig = exe_dir.join("channel-stable.json.sig");
+        if local_manifest.is_file() && local_sig.is_file() {
+            let raw = fs::read_to_string(&local_manifest)?;
+            let raw_sig = fs::read_to_string(&local_sig)?;
+            verify_manifest_signature(raw.as_bytes(), &raw_sig).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("本地 channel-stable.json Ed25519 签名验证失败: {e}"),
+                )
+            })?;
+            return ChannelManifest::from_json(&raw)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
         }
         let mut urls: Vec<String> = Vec::new();
         if let Some(u) = explicit_url {
+            if !is_trusted_update_url(u) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("拒绝不受信任的更新清单地址 (仅允许官方 HTTPS 源): {u}"),
+                ));
+            }
             urls.push(u.to_string());
         } else {
             urls.push(DEFAULT_CHANNEL_URL.to_string());
             urls.push(FALLBACK_CHANNEL_URL.to_string());
         }
-        let mut last_err = io::Error::other("无法连接更新清单服务器");
+        let mut last_err = io::Error::other("无法连接更新清单服务器或签名校验失败");
         for u in &urls {
-            match http_get_text(u, 12_000) {
-                Ok(raw) => {
+            if !is_trusted_update_url(u) {
+                last_err = io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("拒绝不受信任的更新清单地址: {u}"),
+                );
+                continue;
+            }
+            let sig_url = build_signature_url(u);
+            match (http_get_text(u, 12_000), http_get_text(&sig_url, 12_000)) {
+                (Ok(raw), Ok(raw_sig)) => {
+                    if let Err(sig_err) = verify_manifest_signature(raw.as_bytes(), &raw_sig) {
+                        last_err = io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("更新清单 Ed25519 签名验证失败: {sig_err}"),
+                        );
+                        continue;
+                    }
                     return ChannelManifest::from_json(&raw)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
                 }
-                Err(e) => last_err = e,
+                (Err(e), _) => last_err = e,
+                (Ok(_), Err(e)) => {
+                    last_err = io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("缺少更新清单 Ed25519 签名文件 (.sig): {e}"),
+                    );
+                }
             }
         }
         Err(last_err)

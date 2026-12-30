@@ -23,9 +23,12 @@ from src.config.site_templates import UNIVERSITY_STUDIO_CITY_PRESETS
 from src.config.paths import CSV_DIR, DATA_FILES, ROOT_DIR, STREETVIEW_DIR
 from src.core.runtime_adapter import bind_project, clear_all_caches, get_active_project_id
 from src.data import DATA_CATEGORIES, check_data_exists, get_data_size
+from src.utils.safe_zip import safe_extract_zip
 from src.workflow.stage_data_bus import load_stage_output, save_stage_output
 
 DEFAULT_PROJECT_ID = "changchun_default"
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+_UPLOAD_CHUNK_BYTES = 1024 * 1024
 
 logger = logging.getLogger("ultimateDESIGN.backend.site_assets")
 
@@ -230,11 +233,14 @@ def ingest_local_file(payload: dict[str, Any] = Body(default_factory=dict)) -> d
 
 def _unpack_vector_zip(archive: Path, target: Path) -> Path:
     try:
-        with zipfile.ZipFile(archive) as zf:
-            zf.extractall(target)
+        safe_extract_zip(archive, target)
     except (OSError, zipfile.BadZipFile) as exc:
         raise ValueError("无法读取 ZIP 文件。") from exc
-    candidates = [p for p in target.rglob("*") if p.suffix.lower() in {".shp", ".geojson", ".gpkg", ".dxf", ".csv"}]
+    candidates = [
+        p
+        for p in target.rglob("*")
+        if p.is_file() and p.suffix.lower() in {".shp", ".geojson", ".gpkg", ".dxf", ".csv"}
+    ]
     if len(candidates) != 1:
         raise ValueError("ZIP 内应包含一个可导入图层和它的配套文件。")
     return candidates[0]
@@ -257,10 +263,36 @@ async def ingest_uploaded_file(
     active_id = get_active_project_id()
     raw_dir = Path(tempfile.mkdtemp(prefix="upload-", dir=engine._project_dir(active_id) / "raw"))
 
-    safe_name = Path(file.filename or f"{layer_type}.geojson").name
+    raw_filename = (file.filename or "").replace("\\", "/")
+    safe_name = Path(raw_filename).name.strip()
+    if not safe_name or safe_name in {".", ".."} or "\x00" in safe_name:
+        safe_name = f"{layer_type}.geojson"
     dest_path = raw_dir / safe_name
-    raw_bytes = await file.read()
-    dest_path.write_bytes(raw_bytes)
+
+    total_bytes = 0
+    try:
+        with dest_path.open("wb") as out_f:
+            while True:
+                chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"上传文件超过 {max(1, MAX_UPLOAD_BYTES // (1024 * 1024))} MB 大小限制。",
+                    )
+                out_f.write(chunk)
+    except HTTPException:
+        dest_path.unlink(missing_ok=True)
+        try:
+            raw_dir.rmdir()
+        except OSError:
+            pass
+        raise
+    except Exception:
+        dest_path.unlink(missing_ok=True)
+        raise
 
     target_for_ingest = dest_path
     try:

@@ -79,12 +79,58 @@ export function getSessionToken(): string {
   return runtimeToken;
 }
 
+function isLoopbackHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return (
+    lower === "127.0.0.1" ||
+    lower === "localhost" ||
+    lower === "[::1]" ||
+    lower === "::1"
+  );
+}
+
+function inspectUrlTarget(url: string): {
+  isLoopback: boolean;
+  pathname: string;
+  hasTokenParam: boolean;
+} {
+  const isProtocolRelative = url.startsWith("//");
+  const isAbsolute =
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) || isProtocolRelative;
+  try {
+    const parsed = isAbsolute
+      ? new URL(isProtocolRelative ? `https:${url}` : url)
+      : new URL(url, "http://127.0.0.1");
+    const isLoopback = !isAbsolute
+      ? true
+      : (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        isLoopbackHostname(parsed.hostname);
+    return {
+      isLoopback,
+      pathname: parsed.pathname,
+      hasTokenParam: parsed.searchParams.has("token"),
+    };
+  } catch {
+    return { isLoopback: false, pathname: "", hasTokenParam: false };
+  }
+}
+
 export function buildApiUrl(path: string, includeQueryToken = false): string {
-  const normalizedPath = path.startsWith("http")
+  const isAbsoluteInput =
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(path) || path.startsWith("//");
+  const normalizedPath = isAbsoluteInput
     ? path
     : `${runtimeBaseUrl}${path.startsWith("/") ? path : `/${path}`}`;
 
-  if (!includeQueryToken) {
+  const target = inspectUrlTarget(normalizedPath);
+  if (!target.isLoopback) {
+    return normalizedPath;
+  }
+
+  const isOutputPath =
+    target.pathname === "/output" || target.pathname.startsWith("/output/");
+  const shouldIncludeToken = includeQueryToken || isOutputPath;
+  if (!shouldIncludeToken || target.hasTokenParam) {
     return normalizedPath;
   }
 
@@ -92,8 +138,12 @@ export function buildApiUrl(path: string, includeQueryToken = false): string {
   if (!token) {
     return normalizedPath;
   }
-  const sep = normalizedPath.includes("?") ? "&" : "?";
-  return `${normalizedPath}${sep}token=${encodeURIComponent(token)}`;
+
+  const hashIdx = normalizedPath.indexOf("#");
+  const base = hashIdx >= 0 ? normalizedPath.slice(0, hashIdx) : normalizedPath;
+  const hash = hashIdx >= 0 ? normalizedPath.slice(hashIdx) : "";
+  const sep = base.includes("?") ? "&" : "?";
+  return `${base}${sep}token=${encodeURIComponent(token)}${hash}`;
 }
 
 export function appendCacheBust(url: string): string {

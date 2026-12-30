@@ -236,6 +236,8 @@ jobs:
         run: pnpm build
 
       - name: Build Hot-Update ZIP & Manifest
+        env:
+          UD_UPDATE_SIGNING_KEY: ${{ secrets.UD_UPDATE_SIGNING_KEY }}
         run: |
           python tools/build_hot_bundle.py \
             --bundle-version "${{ steps.meta.outputs.bundle_version }}" \
@@ -251,6 +253,7 @@ jobs:
           path: |
             release/UltimateDESIGN-HotUpdate-*.zip
             release/hot-update-manifest.json
+            release/hot-update-manifest.json.sig
           retention-days: 30
 
   windows-desktop:
@@ -414,6 +417,8 @@ jobs:
       - name: Build 5-Layer Zstd-19 CAS Release & Native Installer (cas mode)
         if: inputs.runtime_mode == 'cas'
         shell: pwsh
+        env:
+          UD_UPDATE_SIGNING_KEY: ${{ secrets.UD_UPDATE_SIGNING_KEY }}
         run: |
           $ver = python -c "import runpy; print(runpy.run_path('src/__version__.py')['__version__'])"
           $tag = "${{ inputs.tag }}"
@@ -453,6 +458,7 @@ jobs:
           path: |
             release/cas/UltimateDESIGN-Installer.exe
             release/cas/channel-stable.json
+            release/cas/channel-stable.json.sig
             release/cas/SHA256SUMS.txt
             release/cas/layers/ud-layer-*.tar.zst
           retention-days: 14
@@ -516,12 +522,13 @@ jobs:
         env:
           OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
           OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+          UD_UPDATE_SIGNING_KEY: ${{ secrets.UD_UPDATE_SIGNING_KEY }}
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
           RELEASE_MODE: ${{ inputs.release_mode }}
         run: |
           set -euo pipefail
-          pip install --quiet requests
+          pip install --quiet requests cryptography
           SHELL_VERSION=$(python3 -c 'import runpy; print(runpy.run_path("src/__version__.py")["__version__"])')
           TAG="${RELEASE_TAG:-v$SHELL_VERSION}"
           if [ "$RELEASE_MODE" = "sync-oss-only" ]; then
@@ -543,6 +550,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          UD_UPDATE_SIGNING_KEY: ${{ secrets.UD_UPDATE_SIGNING_KEY }}
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
@@ -561,11 +569,14 @@ jobs:
               continue
             fi
             UPLOAD_FILES+=("$f")
-          done < <(find release-artifacts -type f \( -name 'UltimateDESIGN-Installer.exe' -o -name 'UltimateDESIGN-Setup-*-x64.exe' -o -name 'channel-stable.json' -o -name 'ud-layer-*.tar.zst' -o -name 'SHA256SUMS.txt' -o -name 'UltimateDESIGN-HotUpdate-*.zip' \) -print0)
+          done < <(find release-artifacts -type f \( -name 'UltimateDESIGN-Installer.exe' -o -name 'UltimateDESIGN-Setup-*-x64.exe' -o -name 'channel-stable.json' -o -name 'channel-stable.json.sig' -o -name 'ud-layer-*.tar.zst' -o -name 'SHA256SUMS.txt' -o -name 'UltimateDESIGN-HotUpdate-*.zip' \) -print0)
           if [ -f release-artifacts/hot-update-manifest.json ]; then
             UPLOAD_FILES+=("release-artifacts/hot-update-manifest.json")
+            if [ -f release-artifacts/hot-update-manifest.json.sig ]; then
+              UPLOAD_FILES+=("release-artifacts/hot-update-manifest.json.sig")
+            fi
           else
-            while IFS= read -r -d '' f; do UPLOAD_FILES+=("$f"); done < <(find release-artifacts -type f -name 'hot-update-manifest.json' -print0)
+            while IFS= read -r -d '' f; do UPLOAD_FILES+=("$f"); done < <(find release-artifacts -type f \( -name 'hot-update-manifest.json' -o -name 'hot-update-manifest.json.sig' \) -print0)
           fi
           if [ ${#UPLOAD_FILES[@]} -eq 0 ]; then
             echo "[GH-RELEASE] All assets already up to date"
@@ -585,6 +596,8 @@ jobs:
           name: ultimatedesign-final-manifest
           path: |
             release-artifacts/hot-update-manifest.json
+            release-artifacts/hot-update-manifest.json.sig
             release-artifacts/ultimatedesign-cas-release/channel-stable.json
+            release-artifacts/ultimatedesign-cas-release/channel-stable.json.sig
           if-no-files-found: ignore
           retention-days: 30

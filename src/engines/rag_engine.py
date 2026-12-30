@@ -24,7 +24,6 @@ import logging
 import math
 import os
 from pathlib import Path
-import pickle
 import re
 import tempfile
 import threading
@@ -320,15 +319,21 @@ def get_cached_db_embeddings():
     tokenizer, model = load_bge_micro_model()
     backend_tag = "bge" if (tokenizer and model) else "fastdense_v1"
     cache_sig = f"{backend_tag}:{rag_hash}" if rag_hash else ""
-    cache_path = resolve_path("data/rag_embeddings_cache.pkl")
+    cache_npz_path = resolve_path("data/rag_embeddings_cache.npz")
+    cache_meta_path = resolve_path("data/rag_embeddings_cache.meta.json")
 
-    if cache_path.exists() and cache_sig:
+    if cache_npz_path.exists() and cache_meta_path.exists() and cache_sig:
         try:
-            with open(cache_path, "rb") as f:
-                cache_data = pickle.load(f)
-            if cache_data.get("hash") == cache_sig:
-                logger.info("Loaded RAG embeddings (%s) from persistent cache: %s", backend_tag, cache_path)
-                return cache_data["embeddings"], rag_db
+            with open(cache_meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            keys = meta.get("keys")
+            if meta.get("hash") == cache_sig and isinstance(keys, list):
+                with np.load(cache_npz_path, allow_pickle=False) as npz_data:
+                    matrix = np.array(npz_data["embeddings"], copy=True)
+                if matrix.ndim == 2 and matrix.shape[0] == len(keys):
+                    loaded_embeddings = {str(cid): matrix[idx] for idx, cid in enumerate(keys)}
+                    logger.info("Loaded RAG embeddings (%s) from persistent cache: %s", backend_tag, cache_npz_path)
+                    return loaded_embeddings, rag_db
         except Exception as e:
             logger.warning("Failed to load RAG embeddings cache, will re-compute: %s", e)
 
@@ -360,17 +365,25 @@ def get_cached_db_embeddings():
             vecs = _FAST_DENSE_EMBEDDER(texts)
             db_embeddings = dict(zip(cids, vecs))
 
-    # 3. 将计算结果持久化写入本地缓存文件
+    # 3. 将计算结果持久化写入本地安全缓存文件 (.npz + .meta.json，禁止 pickle)
     if cache_sig and db_embeddings:
         try:
-            cache_data = {
+            cache_npz_path.parent.mkdir(parents=True, exist_ok=True)
+            ordered_keys = list(db_embeddings.keys())
+            matrix = np.stack(
+                [np.asarray(db_embeddings[cid], dtype=np.float32) for cid in ordered_keys],
+                axis=0,
+            )
+            with open(cache_npz_path, "wb") as f:
+                np.savez(f, embeddings=matrix)
+            meta_payload = {
                 "hash": cache_sig,
                 "backend": backend_tag,
-                "embeddings": db_embeddings,
+                "keys": ordered_keys,
             }
-            with open(cache_path, "wb") as f:
-                pickle.dump(cache_data, f)
-            logger.info("Saved RAG embeddings (%s) to persistent cache: %s", backend_tag, cache_path)
+            with open(cache_meta_path, "w", encoding="utf-8") as f:
+                json.dump(meta_payload, f, ensure_ascii=False)
+            logger.info("Saved RAG embeddings (%s) to persistent cache: %s", backend_tag, cache_npz_path)
         except Exception as e:
             logger.warning("Failed to save RAG embeddings cache: %s", e)
 

@@ -741,20 +741,7 @@ fn is_allowed_origin(origin: &str) -> bool {
     let Some(clean) = sanitize_header_value(origin) else {
         return false;
     };
-    if matches!(
-        clean,
-        "http://127.0.0.1"
-            | "http://localhost"
-            | "http://127.0.0.1:5173"
-            | "http://localhost:5173"
-            | "http://127.0.0.1:4173"
-            | "http://localhost:4173"
-            | "file://"
-            | "null"
-    ) {
-        return true;
-    }
-    if clean.starts_with("app://") || clean.starts_with("file://") {
+    if clean == "app://ultimatedesign" {
         return true;
     }
     let rest = if let Some(r) = clean.strip_prefix("http://") {
@@ -767,6 +754,30 @@ fn is_allowed_origin(origin: &str) -> bool {
     let after_host = if let Some(r) = rest.strip_prefix("127.0.0.1") {
         r
     } else if let Some(r) = rest.strip_prefix("localhost") {
+        r
+    } else {
+        return false;
+    };
+    if after_host.is_empty() {
+        return true;
+    }
+    if let Some(port_part) = after_host.strip_prefix(':') {
+        !port_part.is_empty() && port_part.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        false
+    }
+}
+
+fn is_allowed_host(host: &str) -> bool {
+    let Some(clean) = sanitize_header_value(host) else {
+        return false;
+    };
+    let lower = clean.to_ascii_lowercase();
+    let after_host = if let Some(r) = lower.strip_prefix("127.0.0.1") {
+        r
+    } else if let Some(r) = lower.strip_prefix("localhost") {
+        r
+    } else if let Some(r) = lower.strip_prefix("[::1]") {
         r
     } else {
         return false;
@@ -1744,6 +1755,19 @@ fn parse_byte_range(header: &str, total_len: u64) -> Option<(u64, u64)> {
 }
 
 fn try_serve_static(stream: &mut TcpStream, req: &HttpRequest, state: &GatewayState) -> bool {
+    if req.path == "/output" || req.path.starts_with("/output/") {
+        if !verify_session_token(req, &state.config.session_token) {
+            send_error_json(
+                stream,
+                Some(req),
+                401,
+                "Unauthorized",
+                "未授权的桌面会话请求",
+            );
+            return true;
+        }
+    }
+
     if !req.method.eq_ignore_ascii_case("GET") && !req.method.eq_ignore_ascii_case("HEAD") {
         return false;
     }
@@ -2274,6 +2298,21 @@ fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) {
         Err(HttpReadError::Io) => return,
     };
 
+    // DNS Rebinding protection: reject missing or non-loopback Host headers before any route
+    match req.header("host") {
+        Some(host) if is_allowed_host(host) => {}
+        _ => {
+            send_error_json(
+                &mut stream,
+                None,
+                403,
+                "Forbidden",
+                "禁止非本机 Host 访问",
+            );
+            return;
+        }
+    }
+
     // Instant CORS preflight on all routes
     if req.method.eq_ignore_ascii_case("OPTIONS") {
         send_options_preflight(&mut stream, &req);
@@ -2315,7 +2354,8 @@ fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) {
     }
 
     // Direct disk serving for static mounts (fallback to Python if absent on disk)
-    if req.path.starts_with("/output/")
+    if req.path == "/output"
+        || req.path.starts_with("/output/")
         || req.path.starts_with("/static/")
         || req.path.starts_with("/legacy-assets/")
     {
@@ -2471,11 +2511,101 @@ mod tests {
         assert!(is_allowed_origin("http://127.0.0.1:5173"));
         assert!(is_allowed_origin("http://localhost:8765"));
         assert!(is_allowed_origin("https://localhost"));
-        assert!(is_allowed_origin("file://"));
-        assert!(is_allowed_origin("null"));
+        assert!(!is_allowed_origin("app://other-app"));
+        assert!(!is_allowed_origin("file://"));
+        assert!(!is_allowed_origin("file:///C:/Users/test/index.html"));
+        assert!(!is_allowed_origin("null"));
         assert!(!is_allowed_origin("https://evil.example.com"));
         assert!(!is_allowed_origin("http://127.0.0.1.evil.com"));
         assert!(!is_allowed_origin("http://localhost:80\r\nX-Injected: 1"));
+
+        assert!(is_allowed_host("127.0.0.1"));
+        assert!(is_allowed_host("127.0.0.1:8765"));
+        assert!(is_allowed_host("localhost"));
+        assert!(is_allowed_host("LOCALHOST:5173"));
+        assert!(is_allowed_host("[::1]"));
+        assert!(is_allowed_host("[::1]:8765"));
+        assert!(!is_allowed_host("evil.com"));
+        assert!(!is_allowed_host("127.0.0.1.evil.com"));
+        assert!(!is_allowed_host("localhost:abc"));
+        assert!(!is_allowed_host(""));
+    }
+
+    #[test]
+    fn test_dns_rebinding_origin_null_and_output_auth_protection() {
+        let ws = make_temp_dir("sec_hardening");
+        fs::create_dir_all(ws.join("output").join("aigc")).unwrap();
+        fs::write(ws.join("output").join("aigc").join("plan.txt"), "confidential-plan").unwrap();
+
+        let token = "sec_tok_987654";
+        let cfg = GatewayConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            backend_port: 0,
+            session_token: token.into(),
+            workspace_root: ws.clone(),
+            hot_workspace_dir: None,
+            user_data_dir: None,
+            parent_pid: None,
+            backend_wait_timeout: Duration::from_millis(100),
+        };
+        let (addr, state, _handle) = start_server(cfg).expect("start gateway");
+
+        // 1. Non-loopback Host header must return 403 on health, OPTIONS, and /output/
+        let bad_host = send_raw_http(
+            addr,
+            b"GET /api/v1/system/health HTTP/1.1\r\nHost: evil.com\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(split_http_response(&bad_host).0, 403);
+
+        let bad_host_opt = send_raw_http(
+            addr,
+            b"OPTIONS /api/v1/system/jobs HTTP/1.1\r\nHost: 127.0.0.1.evil.com\r\nOrigin: http://127.0.0.1:5173\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(split_http_response(&bad_host_opt).0, 403);
+
+        // 2. Origin: null must NOT receive Access-Control-Allow-Origin
+        let null_origin = send_raw_http(
+            addr,
+            b"GET /api/v1/system/health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: null\r\nConnection: close\r\n\r\n",
+        );
+        let (no_code, no_headers, _) = split_http_response(&null_origin);
+        assert_eq!(no_code, 200);
+        assert!(
+            !no_headers.to_ascii_lowercase().contains("access-control-allow-origin"),
+            "Origin: null must be rejected, got headers: {}",
+            no_headers
+        );
+
+        // 3. /output/* without token returns 401 (does NOT fall through to 503 backend proxy)
+        let out_unauth = send_raw_http(
+            addr,
+            b"GET /output/aigc/plan.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let (u_code, _, u_body) = split_http_response(&out_unauth);
+        assert_eq!(u_code, 401);
+        assert!(!u_body.contains("confidential-plan"));
+
+        // 4. /output/* with ?token= returns 200
+        let out_q = format!(
+            "GET /output/aigc/plan.txt?token={} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            token
+        );
+        let (q_code, _, q_body) = split_http_response(&send_raw_http(addr, out_q.as_bytes()));
+        assert_eq!(q_code, 200);
+        assert_eq!(q_body, "confidential-plan");
+
+        // 5. /output/* with X-UD-Token header returns 200
+        let out_h = format!(
+            "GET /output/aigc/plan.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nX-UD-Token: {}\r\nConnection: close\r\n\r\n",
+            token
+        );
+        let (h_code, _, h_body) = split_http_response(&send_raw_http(addr, out_h.as_bytes()));
+        assert_eq!(h_code, 200);
+        assert_eq!(h_body, "confidential-plan");
+
+        shutdown_test_server(addr, &state);
+        let _ = fs::remove_dir_all(&ws);
     }
 
     #[test]

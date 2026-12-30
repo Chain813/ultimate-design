@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::json::parse_json;
 use crate::sha256::is_valid_sha256_hex;
+use crate::verify::{is_trusted_update_url, validate_strict_segment, SegmentKind};
 
 pub const DEFAULT_CHANNEL_URL: &str =
     "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/cas/channel-stable.json";
@@ -35,7 +36,7 @@ fn collect_urls(primary: &str, mirrors: Option<&[crate::json::JsonValue]>) -> Ve
     let mut out = Vec::new();
     let mut push = |raw: &str| {
         let s = raw.trim();
-        if (s.starts_with("https://") || s.starts_with("http://")) && !out.iter().any(|u| u == s) {
+        if is_trusted_update_url(s) && !out.iter().any(|u| u == s) {
             out.push(s.to_string());
         }
     };
@@ -59,6 +60,7 @@ impl ChannelManifest {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "missing version in channel-stable.json".to_string())?
             .to_string();
+        validate_strict_segment(&version, SegmentKind::Version)?;
         let release_tag = v
             .get_str("releaseTag")
             .unwrap_or("")
@@ -76,6 +78,7 @@ impl ChannelManifest {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "missing runtime.runtimeId".to_string())?
             .to_string();
+        validate_strict_segment(&runtime_id, SegmentKind::RuntimeId)?;
         let rt_sha = rt_obj
             .get_str("sha256")
             .unwrap_or("")
@@ -93,14 +96,17 @@ impl ChannelManifest {
             rt_obj.get("mirrors").and_then(|m| m.as_array()),
         );
         if rt_urls.is_empty() {
-            return Err("missing runtime download URL".to_string());
+            return Err("missing trusted HTTPS runtime download URL".to_string());
         }
+        let rt_archive_name = rt_obj
+            .get_str("archiveName")
+            .unwrap_or("runtime.tar.zst")
+            .trim()
+            .to_string();
+        validate_strict_segment(&rt_archive_name, SegmentKind::ArchiveName)?;
         let runtime = ArchiveArtifact {
             id: "runtime".to_string(),
-            archive_name: rt_obj
-                .get_str("archiveName")
-                .unwrap_or("runtime.tar.zst")
-                .to_string(),
+            archive_name: rt_archive_name,
             urls: rt_urls,
             sha256: rt_sha,
             bytes: rt_bytes,
@@ -122,6 +128,7 @@ impl ChannelManifest {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "layer missing id".to_string())?
                 .to_string();
+            validate_strict_segment(&id, SegmentKind::LayerId)?;
             let sha = item
                 .get_str("sha256")
                 .unwrap_or("")
@@ -139,14 +146,17 @@ impl ChannelManifest {
                 item.get("mirrors").and_then(|m| m.as_array()),
             );
             if urls.is_empty() {
-                return Err(format!("missing download url on layer {id}"));
+                return Err(format!("missing trusted HTTPS download url on layer {id}"));
             }
+            let archive_name = item
+                .get_str("archiveName")
+                .unwrap_or("layer.tar.zst")
+                .trim()
+                .to_string();
+            validate_strict_segment(&archive_name, SegmentKind::ArchiveName)?;
             layers.push(ArchiveArtifact {
                 id,
-                archive_name: item
-                    .get_str("archiveName")
-                    .unwrap_or("layer.tar.zst")
-                    .to_string(),
+                archive_name,
                 urls,
                 sha256: sha,
                 bytes,
@@ -238,5 +248,51 @@ mod tests {
         assert_eq!(m.layers.len(), 2);
         assert_eq!(m.total_download_bytes(), 344_000_000);
         assert!(m.required_free_bytes() > 1_198_000_000);
+    }
+
+    #[test]
+    fn rejects_untrusted_http_urls_and_path_traversal_in_manifest() {
+        let sha = "a".repeat(64);
+        let http_manifest = format!(
+            r#"{{
+              "version": "7.4.0",
+              "runtime": {{
+                "runtimeId": "py313-desktop-win64-1234567890ab",
+                "archiveName": "rt.tar.zst",
+                "url": "http://geodatachain.oss-cn-beijing.aliyuncs.com/releases/cas/layers/rt.tar.zst",
+                "sha256": "{sha}",
+                "bytes": 100
+              }},
+              "layers": [{{
+                "id": "app",
+                "archiveName": "app.tar.zst",
+                "url": "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/cas/layers/app.tar.zst",
+                "sha256": "{sha}",
+                "bytes": 100
+              }}]
+            }}"#
+        );
+        assert!(ChannelManifest::from_json(&http_manifest).is_err());
+
+        let traversal_manifest = format!(
+            r#"{{
+              "version": "7.4.0/../../pwn",
+              "runtime": {{
+                "runtimeId": "py313-desktop-win64-1234567890ab",
+                "archiveName": "rt.tar.zst",
+                "url": "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/cas/layers/rt.tar.zst",
+                "sha256": "{sha}",
+                "bytes": 100
+              }},
+              "layers": [{{
+                "id": "app",
+                "archiveName": "app.tar.zst",
+                "url": "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/cas/layers/app.tar.zst",
+                "sha256": "{sha}",
+                "bytes": 100
+              }}]
+            }}"#
+        );
+        assert!(ChannelManifest::from_json(&traversal_manifest).is_err());
     }
 }

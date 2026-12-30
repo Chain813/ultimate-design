@@ -58,6 +58,12 @@ import xml.etree.ElementTree as ET
 
 import requests
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.sign_manifest import DEFAULT_KEY_ENV, sign_manifest_file, verify_manifest_file  # noqa: E402
+
 DEFAULT_OSS_BUCKET = "geodatachain"
 DEFAULT_OSS_ENDPOINT = "oss-cn-beijing.aliyuncs.com"
 DEFAULT_OSS_PREFIX = "releases"
@@ -135,7 +141,7 @@ def build_oss_auth_headers(
 
 def content_type_for_name(filename: str) -> str:
     lower = filename.lower()
-    if lower.endswith(".json"):
+    if lower.endswith(".json") or lower.endswith(".sig"):
         return "application/json; charset=utf-8"
     if lower.endswith(".txt"):
         return "text/plain; charset=utf-8"
@@ -150,7 +156,10 @@ def content_type_for_name(filename: str) -> str:
 
 def cache_control_for_name(filename: str) -> str:
     lower = filename.lower()
-    if lower in {"hot-update-manifest.json", "channel-stable.json", "latest-runtime-manifest.json"}:
+    if (
+        lower.endswith(".sig")
+        or lower in {"hot-update-manifest.json", "channel-stable.json", "latest-runtime-manifest.json"}
+    ):
         return "no-cache, max-age=60"
     return "public, max-age=31536000, immutable"
 
@@ -553,7 +562,7 @@ def sync_release_directory(
             raise RuntimeError(f"Post-upload HEAD verification failed for {obj_key}: {verify}")
         uploaded.append(obj_key)
 
-    # Step 3: Upload manifest LAST (enriched with installerSha256 + installerBytes)
+    # Step 3: Upload manifest LAST (enriched with installerSha256 + installerBytes) + detached Ed25519 .sig
     if manifest_path is not None:
         _enriched_obj, enriched_bytes = enrich_manifest_with_installer_metadata(
             manifest_path,
@@ -569,6 +578,21 @@ def sync_release_directory(
         try:
             enriched_tmp.write_bytes(enriched_bytes)
             manifest_sha = sha256_file(enriched_tmp)
+            sig_tmp: Path | None = None
+            if os.environ.get(DEFAULT_KEY_ENV, "").strip():
+                sig_tmp = sign_manifest_file(enriched_tmp, key_env=DEFAULT_KEY_ENV)
+                if write_enriched_manifest is not None:
+                    enriched_sig_out = write_enriched_manifest.with_name(
+                        f"{write_enriched_manifest.name}.sig"
+                    )
+                    enriched_sig_out.write_bytes(sig_tmp.read_bytes())
+                    _log(f"[OSS] Wrote signed manifest sidecar -> {enriched_sig_out}")
+            else:
+                existing_sig = manifest_path.with_name(f"{manifest_path.name}.sig")
+                if existing_sig.is_file() and manifest_path.read_bytes() == enriched_bytes:
+                    verify_manifest_file(enriched_tmp, sig_path=existing_sig)
+                    sig_tmp = existing_sig
+
             manifest_keys = [f"{clean_prefix}/{clean_tag}/hot-update-manifest.json"]
             if not skip_latest_manifest:
                 manifest_keys.append(f"{clean_prefix}/hot-update-manifest.json")
@@ -585,6 +609,20 @@ def sync_release_directory(
                     use_env_proxy=use_env_proxy,
                 )
                 uploaded.append(m_key)
+                if sig_tmp is not None and sig_tmp.is_file():
+                    sig_key = f"{m_key}.sig"
+                    _log(f"[OSS] UPLOAD MANIFEST SIG: {sig_key}")
+                    put_small_file(
+                        sig_tmp,
+                        sig_key,
+                        ak_id=ak_id,
+                        ak_secret=ak_secret,
+                        bucket=bucket,
+                        endpoint=endpoint,
+                        file_sha256=sha256_file(sig_tmp),
+                        use_env_proxy=use_env_proxy,
+                    )
+                    uploaded.append(sig_key)
         finally:
             shutil.rmtree(enriched_tmp.parent, ignore_errors=True)
 
@@ -698,7 +736,10 @@ def select_keys_to_prune(
 
     protected = {
         f"{clean_prefix}/hot-update-manifest.json",
+        f"{clean_prefix}/hot-update-manifest.json.sig",
         f"{clean_prefix}/{clean_tag}/hot-update-manifest.json",
+        f"{clean_prefix}/{clean_tag}/hot-update-manifest.json.sig",
+        f"{clean_prefix}/{clean_tag}/channel-stable.json.sig",
     }
     if active_installer_key:
         protected.add(active_installer_key.lstrip("/"))

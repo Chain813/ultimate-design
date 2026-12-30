@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterable, Iterable
+import hmac
 import inspect
 import json
 import os
@@ -12,6 +13,39 @@ from fastapi import Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
 from src.core.runtime_adapter import get_active_project_id
+
+
+def _token_matches(candidate: str | None, expected: str) -> bool:
+    """Constant-time token comparison using hmac.compare_digest."""
+    if not candidate or not expected:
+        return False
+    return hmac.compare_digest(candidate.strip().encode("utf-8"), expected.encode("utf-8"))
+
+
+def is_valid_session_token_request(request: Request) -> bool:
+    """Return True if the request carries a valid desktop session token (or if UD_SESSION_TOKEN is unset)."""
+    expected = os.environ.get("UD_SESSION_TOKEN", "").strip()
+    if not expected:
+        return True
+
+    if _token_matches(request.headers.get("X-UD-Token"), expected):
+        return True
+    if _token_matches(request.headers.get("X-UD-Session-Token"), expected):
+        return True
+    if _token_matches(request.headers.get("x-ud-token"), expected):
+        return True
+    if _token_matches(request.headers.get("x-ud-session-token"), expected):
+        return True
+
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        if _token_matches(auth_header[7:].strip(), expected):
+            return True
+
+    if _token_matches(request.query_params.get("token"), expected):
+        return True
+
+    return False
 
 
 def verify_session_token(
@@ -29,21 +63,13 @@ def verify_session_token(
     if not expected:
         return True
 
-    # Check X-UD-Token, X-UD-Session-Token, or ?token= query parameter
-    if x_ud_token == expected or x_ud_session_token == expected or token == expected:
-        return True
-
-    # Also support standard Authorization: Bearer <token>
-    auth_header = request.headers.get("Authorization", "").strip()
-    if auth_header.lower().startswith("bearer "):
-        bearer_token = auth_header[7:].strip()
-        if bearer_token == expected:
-            return True
-
-    # Also check lowercase header fallbacks
-    raw_header = request.headers.get("x-ud-token", "").strip()
-    raw_session_header = request.headers.get("x-ud-session-token", "").strip()
-    if raw_header == expected or raw_session_header == expected:
+    # Check X-UD-Token, X-UD-Session-Token, ?token=, Authorization: Bearer, and lowercase fallbacks
+    if (
+        _token_matches(x_ud_token, expected)
+        or _token_matches(x_ud_session_token, expected)
+        or _token_matches(token, expected)
+        or is_valid_session_token_request(request)
+    ):
         return True
 
     raise HTTPException(status_code=401, detail="未授权的桌面会话请求")

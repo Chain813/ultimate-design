@@ -4,6 +4,7 @@ const { spawn } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const hotUpdater = require("./hotUpdater.cjs");
+const updateVerify = require("./updateVerify.cjs");
 
 const DEFAULT_CAS_CHANNEL_URL =
   "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/cas/channel-stable.json";
@@ -22,20 +23,8 @@ function normalizeSha256(raw) {
   return SHA256_HEX_RE.test(s) ? s : "";
 }
 
-function normalizeUrlList(primary, mirrors) {
-  const out = [];
-  const seen = new Set();
-  const push = (v) => {
-    const s = String(v || "").trim();
-    if (!s || !/^https?:\/\//i.test(s) || seen.has(s)) return;
-    seen.add(s);
-    out.push(s);
-  };
-  push(primary);
-  if (Array.isArray(mirrors)) {
-    for (const item of mirrors) push(item);
-  }
-  return out;
+function normalizeUrlList(primary, mirrors, urlOpts = {}) {
+  return updateVerify.filterTrustedUrls(primary, mirrors, urlOpts);
 }
 
 function writeJsonAtomic(filePath, obj) {
@@ -204,12 +193,75 @@ async function fetchWithTimeout(fetchImpl, url, init, timeoutMs, signal) {
   }
 }
 
+function validateChannelManifestShape(data, urlOpts = {}) {
+  if (!data || typeof data !== "object" || !Array.isArray(data.layers) || data.layers.length === 0) {
+    throw new Error("channel-stable.json 缺少有效分层信息");
+  }
+  const version = updateVerify.sanitizeStrictSegment(String(data.version || ""), "version");
+
+  if (data.runtime != null) {
+    if (typeof data.runtime !== "object" || Array.isArray(data.runtime)) {
+      throw new Error("channel-stable.json runtime 字段格式无效");
+    }
+    const runtimeId = updateVerify.sanitizeStrictSegment(
+      String(data.runtime.runtimeId || ""),
+      "runtimeId"
+    );
+    const runtimeArchiveName = updateVerify.sanitizeStrictSegment(
+      String(data.runtime.archiveName || ""),
+      "archiveName"
+    );
+    const runtimeSha = normalizeSha256(data.runtime.sha256);
+    if (!runtimeSha) {
+      throw new Error("channel-stable.json 缺少合法的 runtime.sha256");
+    }
+    const runtimeUrls = normalizeUrlList(
+      data.runtime.url || data.runtime.downloadUrl,
+      data.runtime.mirrors,
+      urlOpts
+    );
+    if (runtimeUrls.length === 0) {
+      throw new Error("channel-stable.json 缺少受信任的 HTTPS runtime 下载地址");
+    }
+    data.runtime.runtimeId = runtimeId;
+    data.runtime.archiveName = runtimeArchiveName;
+    data.runtime.sha256 = runtimeSha;
+  }
+
+  for (const layer of data.layers) {
+    if (!layer || typeof layer !== "object") {
+      throw new Error("channel-stable.json 包含无效的分层对象");
+    }
+    layer.id = updateVerify.sanitizeStrictSegment(String(layer.id || ""), "layerId");
+    layer.archiveName = updateVerify.sanitizeStrictSegment(
+      String(layer.archiveName || ""),
+      "archiveName"
+    );
+    const layerSha = normalizeSha256(layer.sha256);
+    if (!layerSha) {
+      throw new Error(`channel-stable.json 分层 ${layer.id} 缺少合法的 SHA-256`);
+    }
+    layer.sha256 = layerSha;
+    const layerUrls = normalizeUrlList(layer.url, layer.mirrors, urlOpts);
+    if (layerUrls.length === 0) {
+      throw new Error(`channel-stable.json 分层 ${layer.id} 缺少受信任的 HTTPS 下载地址`);
+    }
+  }
+
+  data.version = version;
+  return data;
+}
+
 async function fetchChannelManifest({
   channelUrl = DEFAULT_CAS_CHANNEL_URL,
   fetchImpl = globalThis.fetch,
   timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
   signal = null,
+  publicKeys = updateVerify.TRUSTED_UPDATE_PUBLIC_KEYS,
+  allowLocalhostHttp = false,
+  extraAllowedHosts = null,
 }) {
+  const urlOpts = { allowLocalhostHttp, extraAllowedHosts };
   const urls =
     channelUrl === DEFAULT_CAS_CHANNEL_URL
       ? [DEFAULT_CAS_CHANNEL_URL, FALLBACK_CAS_CHANNEL_URL]
@@ -217,21 +269,16 @@ async function fetchChannelManifest({
   let lastErr = null;
   for (const url of urls) {
     try {
-      const res = await fetchWithTimeout(
+      const signed = await updateVerify.fetchSignedJson(url, {
         fetchImpl,
-        url,
-        { headers: { "Cache-Control": "no-cache" } },
         timeoutMs,
-        signal
-      );
-      if (!res || !res.ok) {
-        throw new Error(`HTTP ${res ? res.status : "unknown"}`);
-      }
-      const data = await res.json();
-      if (!data || !data.version || !Array.isArray(data.layers) || data.layers.length === 0) {
-        throw new Error("channel-stable.json 缺少有效分层信息");
-      }
-      return data;
+        signal,
+        publicKeys,
+        requireSignature: true,
+        allowLocalhostHttp,
+        extraAllowedHosts,
+      });
+      return validateChannelManifestShape(signed.json, urlOpts);
     } catch (err) {
       if (err?.name === "AbortError" || signal?.aborted) throw createAbortError();
       lastErr = err;
@@ -250,7 +297,16 @@ async function downloadVerifiedArchive({
   onDeltaBytes,
   timeoutMs = DEFAULT_DOWNLOAD_TIMEOUT_MS,
   chunkTimeoutMs = DEFAULT_CHUNK_TIMEOUT_MS,
+  allowLocalhostHttp = false,
+  extraAllowedHosts = null,
 }) {
+  const trustedUrls = updateVerify.filterTrustedUrls(null, urls, {
+    allowLocalhostHttp,
+    extraAllowedHosts,
+  });
+  if (trustedUrls.length === 0) {
+    throw new Error("缺少受信任的 HTTPS 分层包下载地址");
+  }
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
   const expSha = normalizeSha256(expectedSha256);
   if (!expSha || !(expectedBytes > 0)) {
@@ -278,7 +334,7 @@ async function downloadVerifiedArchive({
 
   const partPath = `${destPath}.part`;
   let lastErr = null;
-  for (const url of urls) {
+  for (const url of trustedUrls) {
     let forceFresh = false;
     for (let pass = 0; pass < 2; pass += 1) {
       if (signal?.aborted) throw createAbortError();
@@ -422,7 +478,9 @@ function canReuseLayerFromSlot(currentSlotDir, currentSlotManifest, remoteLayer)
   if (!localLayer || localLayer.layerHash !== remoteLayer.layerHash) return null;
   if (!Array.isArray(localLayer.files) || localLayer.files.length === 0) return null;
   for (const item of localLayer.files) {
-    const src = path.join(currentSlotDir, item.path);
+    const safeRel = updateVerify.validateSafeRelativePath(item?.path, currentSlotDir);
+    if (!safeRel) return null;
+    const src = path.resolve(currentSlotDir, safeRel);
     try {
       const st = fs.statSync(src);
       if (!st.isFile() || st.size !== Number(item.bytes)) return null;
@@ -450,9 +508,23 @@ async function checkAndPrestageSlotUpdate({
   extractTarZstImpl = extractTarZstWithLauncher,
   onStateChange = null,
   signal = null,
+  publicKeys = updateVerify.TRUSTED_UPDATE_PUBLIC_KEYS,
+  allowLocalhostHttp = false,
+  extraAllowedHosts = null,
 }) {
-  const channel = await fetchChannelManifest({ channelUrl, fetchImpl, signal });
-  const targetVersion = String(channel.version || "").trim();
+  const urlOpts = { allowLocalhostHttp, extraAllowedHosts };
+  const channel = await fetchChannelManifest({
+    channelUrl,
+    fetchImpl,
+    signal,
+    publicKeys,
+    allowLocalhostHttp,
+    extraAllowedHosts,
+  });
+  const targetVersion = updateVerify.sanitizeStrictSegment(
+    String(channel.version || "").trim(),
+    "version"
+  );
   if (!targetVersion || hotUpdater.compareVersions(targetVersion, runningVersion) <= 0) {
     return {
       phase: "up-to-date",
@@ -492,13 +564,16 @@ async function checkAndPrestageSlotUpdate({
   }
 
   const rtInfo = channel.runtime || null;
-  const rtDir =
+  const safeRuntimeId =
     rtInfo && rtInfo.runtimeId
-      ? path.join(installRoot, "runtime-packs", rtInfo.runtimeId)
+      ? updateVerify.sanitizeStrictSegment(String(rtInfo.runtimeId), "runtimeId")
       : "";
+  const rtDir = safeRuntimeId
+    ? path.join(installRoot, "runtime-packs", safeRuntimeId)
+    : "";
   const needsRuntime = Boolean(
     rtInfo &&
-      rtInfo.runtimeId &&
+      safeRuntimeId &&
       (!fs.existsSync(path.join(rtDir, "python", "python.exe")) ||
         !fs.existsSync(path.join(rtDir, ".runtime-ready.json")))
   );
@@ -532,14 +607,20 @@ async function checkAndPrestageSlotUpdate({
 
   const downloadedLayerPaths = [];
   for (const layer of toDownload) {
-    const dest = path.join(dlDir, layer.archiveName);
+    const safeArchiveName = updateVerify.sanitizeStrictSegment(
+      String(layer.archiveName || ""),
+      "archiveName"
+    );
+    const dest = path.join(dlDir, safeArchiveName);
     await downloadVerifiedArchive({
-      urls: normalizeUrlList(layer.url, layer.mirrors),
+      urls: normalizeUrlList(layer.url, layer.mirrors, urlOpts),
       destPath: dest,
       expectedSha256: layer.sha256,
       expectedBytes: Number(layer.bytes),
       fetchImpl,
       signal,
+      allowLocalhostHttp,
+      extraAllowedHosts,
       onDeltaBytes: (delta) => {
         receivedBytes += delta;
         emitProgress(null);
@@ -550,14 +631,20 @@ async function checkAndPrestageSlotUpdate({
 
   let downloadedRuntimeArchive = "";
   if (needsRuntime && rtInfo) {
-    const dest = path.join(dlDir, rtInfo.archiveName);
+    const safeRtArchive = updateVerify.sanitizeStrictSegment(
+      String(rtInfo.archiveName || ""),
+      "archiveName"
+    );
+    const dest = path.join(dlDir, safeRtArchive);
     await downloadVerifiedArchive({
-      urls: normalizeUrlList(rtInfo.url || rtInfo.downloadUrl, rtInfo.mirrors),
+      urls: normalizeUrlList(rtInfo.url || rtInfo.downloadUrl, rtInfo.mirrors, urlOpts),
       destPath: dest,
       expectedSha256: rtInfo.sha256,
       expectedBytes: Number(rtInfo.bytes),
       fetchImpl,
       signal,
+      allowLocalhostHttp,
+      extraAllowedHosts,
       onDeltaBytes: (delta) => {
         receivedBytes += delta;
         emitProgress(null);
@@ -580,9 +667,14 @@ async function checkAndPrestageSlotUpdate({
     // 1. Zero-copy NTFS hardlink unchanged layers straight from the running slot
     for (const { files } of reusable) {
       for (const item of files) {
+        const safeRel = updateVerify.validateSafeRelativePath(item?.path, currentSlotDir);
+        const safeDstRel = updateVerify.validateSafeRelativePath(item?.path, stagingSlot);
+        if (!safeRel || !safeDstRel) {
+          throw new Error(`拒绝不安全的分层复用路径: ${String(item?.path || "")}`);
+        }
         const mode = linkOrCopyFile(
-          path.join(currentSlotDir, item.path),
-          path.join(stagingSlot, item.path)
+          path.resolve(currentSlotDir, safeRel),
+          path.resolve(stagingSlot, safeDstRel)
         );
         if (mode === "hardlink") hardlinkedCount += 1;
         else copiedCount += 1;
@@ -599,13 +691,13 @@ async function checkAndPrestageSlotUpdate({
     }
 
     // 3. Stage new shared runtime pack if runtimeId changed
-    if (needsRuntime && downloadedRuntimeArchive && rtInfo) {
+    if (needsRuntime && downloadedRuntimeArchive && rtInfo && safeRuntimeId) {
       const rtRoot = path.join(installRoot, "runtime-packs");
-      const rtStaging = path.join(rtRoot, `.staging-${rtInfo.runtimeId}-${Date.now()}`);
+      const rtStaging = path.join(rtRoot, `.staging-${safeRuntimeId}-${Date.now()}`);
       try {
         await extractTarZstImpl(launcherExe, downloadedRuntimeArchive, rtStaging);
         writeJsonAtomic(path.join(rtStaging, ".runtime-ready.json"), {
-          runtimeId: rtInfo.runtimeId,
+          runtimeId: safeRuntimeId,
           sha256: normalizeSha256(rtInfo.sha256),
           bytes: Number(rtInfo.bytes),
           installedAt: new Date().toISOString(),
@@ -758,6 +850,8 @@ module.exports = {
   CURRENT_STATE_FILE,
   PENDING_SWITCH_FILE,
   STAGED_SLOT_FILE,
+  normalizeUrlList,
+  canReuseLayerFromSlot,
   getSlotContext,
   isSlotManagedInstall,
   readSlotManifest,

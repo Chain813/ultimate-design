@@ -24,6 +24,7 @@ const hotUpdater = require("./hotUpdater.cjs");
 const casUpdater = require("./casUpdater.cjs");
 const runtimeManager = require("./runtimeManager.cjs");
 const urbanDrawAuth = require("./urbanDrawAuth.cjs");
+const updateVerify = require("./updateVerify.cjs");
 const { createWindowCloseGuard } = require("./closeGuard.cjs");
 
 // ============================================================================
@@ -132,7 +133,8 @@ function loadDesktopPreferences() {
       return {
         ...defaults,
         ...parsed,
-        hotUpdateFeedUrl: hotUpdater.normalizeHotUpdateFeedUrl(parsed.hotUpdateFeedUrl),
+        // Never allow persisted preferences to hijack the built-in trusted update feed
+        hotUpdateFeedUrl: hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL,
       };
     }
   } catch (_err) {
@@ -142,7 +144,13 @@ function loadDesktopPreferences() {
 }
 
 function saveDesktopPreferences(patch) {
-  const next = { ...desktopPrefs, ...patch };
+  const safePatch = patch && typeof patch === "object" ? { ...patch } : {};
+  delete safePatch.hotUpdateFeedUrl;
+  const next = {
+    ...desktopPrefs,
+    ...safePatch,
+    hotUpdateFeedUrl: hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL,
+  };
   desktopPrefs = next;
   try {
     const prefPath = resolvePreferencesPath();
@@ -198,6 +206,7 @@ let autoUpdateState = {
   error: "",
 };
 let autoUpdatePromise = null;
+let lastVerifiedHotUpdate = null;
 let installerDownloadPromise = null;
 let installerDownloadAbortController = null;
 let installerApplyInFlight = false;
@@ -658,9 +667,81 @@ function getRuntimeConfigObject() {
   };
 }
 
+function escapeHtml(raw) {
+  return String(raw ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function isSafeExternalUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\x00-\x1f\x7f\s]/.test(trimmed)) return false;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch (_err) {
+    return false;
+  }
+  if (parsed.username || parsed.password) return false;
+  const host = String(parsed.hostname || "").toLowerCase();
+  if (parsed.protocol === "https:") {
+    return Boolean(host);
+  }
+  if (parsed.protocol === "http:") {
+    return host === "127.0.0.1" || host === "localhost";
+  }
+  return false;
+}
+
+function isAllowedWindowNavigationUrl(targetUrl) {
+  if (typeof targetUrl !== "string") return false;
+  const trimmed = targetUrl.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return false;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch (_err) {
+    return false;
+  }
+  if (parsed.protocol === "app:" && parsed.hostname === "ultimatedesign") {
+    return true;
+  }
+  if (
+    !app.isPackaged &&
+    parsed.protocol === "http:" &&
+    (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost") &&
+    parsed.port === "5173"
+  ) {
+    return true;
+  }
+  if (
+    sidecarPort > 0 &&
+    parsed.protocol === "http:" &&
+    parsed.hostname === "127.0.0.1" &&
+    Number(parsed.port) === Number(sidecarPort)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function attachWindowNavigationGuards(win) {
+  if (!win || !win.webContents) return;
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  win.webContents.on("will-navigate", (event, targetUrl) => {
+    if (!isAllowedWindowNavigationUrl(targetUrl)) {
+      event.preventDefault();
+    }
+  });
+}
+
 function buildRuntimeBootstrapSplashDataUrl(manifest) {
-  const totalMb = manifest?.bytes ? (manifest.bytes / 1024 / 1024).toFixed(1) : "";
-  const rtLabel = manifest?.runtimeId || "py313";
+  const totalMb = manifest?.bytes ? escapeHtml((manifest.bytes / 1024 / 1024).toFixed(1)) : "";
+  const rtLabel = escapeHtml(manifest?.runtimeId || "py313");
   const html = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -796,7 +877,7 @@ function buildLoadingSplashDataUrl(message) {
   <div class="card">
     <div class="badge">UltimateDESIGN v7.3 Native Desktop Workstation</div>
     <h1>正在启动空间算力与 3D 数字孪生工作站</h1>
-    <p>${message}</p>
+    <p>${escapeHtml(message)}</p>
     <div class="spinner"></div>
   </div>
 </body>
@@ -824,18 +905,7 @@ function resolveUnpackedPhysicalFile(targetPath) {
 }
 
 function resolveSafeDistFile(baseDir, pathname) {
-  if (!baseDir || !fs.existsSync(baseDir)) return null;
-  const normalizedBase = path.normalize(baseDir);
-  const candidate = path.normalize(path.join(normalizedBase, pathname));
-  if (!candidate.startsWith(normalizedBase)) return null;
-  try {
-    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-      return candidate;
-    }
-  } catch (_err) {
-    // ignore stat error
-  }
-  return null;
+  return updateVerify.resolveSafeDistFile(baseDir, pathname);
 }
 
 /**
@@ -848,8 +918,14 @@ function registerDesktopAppProtocol() {
   if (!distDir && !hotFrontendDir) return false;
 
   protocol.handle("app", (request) => {
-    const url = new URL(request.url);
-    let pathname = decodeURIComponent(url.pathname || "/");
+    let url;
+    let pathname;
+    try {
+      url = new URL(request.url);
+      pathname = decodeURIComponent(url.pathname || "/");
+    } catch (_err) {
+      return new Response("Bad Request", { status: 400 });
+    }
     if (pathname === "/" || pathname === "") {
       pathname = "/index.html";
     }
@@ -988,9 +1064,11 @@ async function openDatavPopout(projectId = "changchun_default") {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   });
+
+  attachWindowNavigationGuards(datavPopoutWindow);
 
   datavPopoutWindow.on("closed", () => {
     datavPopoutWindow = null;
@@ -1130,7 +1208,7 @@ async function runBackgroundAutoUpdate(force = false) {
   if (!force && !desktopPrefs.autoUpdateEnabled) {
     return autoUpdateState;
   }
-  if (!force && !app.isPackaged && desktopPrefs.hotUpdateFeedUrl === hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL) {
+  if (!force && !app.isPackaged) {
     return autoUpdateState;
   }
   if (installerDownloadPromise) {
@@ -1179,7 +1257,7 @@ async function runBackgroundAutoUpdate(force = false) {
 
   autoUpdatePromise = hotUpdater
     .autoCheckAndDownloadHotUpdate({
-      feedUrl: desktopPrefs.hotUpdateFeedUrl || hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL,
+      feedUrl: hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL,
       bundledShellVersion: app.getVersion(),
       userDataDir: app.getPath("userData"),
       fetchImpl: fetcher,
@@ -1197,6 +1275,18 @@ async function runBackgroundAutoUpdate(force = false) {
     .then(async (finalState) => {
       if (finalState.phase === "ready") {
         await session.defaultSession.clearCache().catch(() => {});
+      }
+      if (finalState.installerUrl && finalState.installerSha256) {
+        lastVerifiedHotUpdate = {
+          status: finalState.phase === "installer-required" ? "installer-required" : "up-to-date",
+          latestVersion: finalState.latestVersion || "",
+          installerVersion: finalState.latestVersion || "",
+          installerUrl: finalState.installerUrl,
+          installerMirrors: finalState.installerMirrors || [],
+          installerSha256: finalState.installerSha256,
+          installerBytes: Number(finalState.installerBytes || 0),
+          notes: finalState.notes || "",
+        };
       }
       return finalState;
     })
@@ -1242,7 +1332,9 @@ function registerIpcHandlers() {
 
   ipcMain.handle("ud:setDesktopPreferences", async (_event, patch = {}) => {
     const prevUnlock = Boolean(desktopPrefs.unlockFps);
-    const updated = saveDesktopPreferences(patch);
+    const safePatch = patch && typeof patch === "object" ? { ...patch } : {};
+    delete safePatch.hotUpdateFeedUrl;
+    const updated = saveDesktopPreferences(safePatch);
     buildNativeApplicationMenu();
     return {
       ...updated,
@@ -1314,19 +1406,30 @@ function registerIpcHandlers() {
     if (!targetPath || typeof targetPath !== "string") {
       return false;
     }
-    const resolved = path.isAbsolute(targetPath)
-      ? targetPath
-      : path.resolve(repoRoot, targetPath);
-    if (fs.existsSync(resolved)) {
-      shell.showItemInFolder(resolved);
-      return true;
+    const trimmed = targetPath.trim();
+    if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed) || /^(?:\\\\|\/\/)/.test(trimmed)) {
+      return false;
     }
-    const parentDir = path.dirname(resolved);
-    if (fs.existsSync(parentDir)) {
-      await shell.openPath(parentDir);
-      return true;
+    const resolved = path.isAbsolute(trimmed)
+      ? path.resolve(trimmed)
+      : path.resolve(repoRoot, trimmed);
+    if (/^(?:\\\\|\/\/)/.test(resolved)) {
+      return false;
     }
-    return false;
+    if (!fs.existsSync(resolved)) {
+      return false;
+    }
+    try {
+      const st = fs.statSync(resolved);
+      if (st.isDirectory()) {
+        await shell.openPath(resolved);
+      } else {
+        shell.showItemInFolder(resolved);
+      }
+      return true;
+    } catch (_err) {
+      return false;
+    }
   });
 
   ipcMain.handle("ud:openDatavPopoutWindow", async (_event, projectId = "changchun_default") =>
@@ -1345,38 +1448,55 @@ function registerIpcHandlers() {
 
   ipcMain.handle("ud:triggerAutoUpdateCheck", async () => runBackgroundAutoUpdate(true));
 
-  ipcMain.handle("ud:checkHotUpdate", async (_event, options = {}) => {
-    const feedUrl = hotUpdater.normalizeHotUpdateFeedUrl(
-      (options?.feedUrl && String(options.feedUrl).trim()) ||
-        desktopPrefs.hotUpdateFeedUrl ||
-        hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL
-    );
-    if (options?.feedUrl && feedUrl !== desktopPrefs.hotUpdateFeedUrl) {
-      saveDesktopPreferences({ hotUpdateFeedUrl: feedUrl });
-    }
+  async function fetchVerifiedHotUpdateManifestMain() {
     const fetcher =
       electronNet && typeof electronNet.fetch === "function"
         ? (...args) => electronNet.fetch(...args)
         : globalThis.fetch;
-    return hotUpdater.checkForHotUpdate({
-      feedUrl,
+    const result = await hotUpdater.checkForHotUpdate({
+      feedUrl: hotUpdater.DEFAULT_HOT_UPDATE_FEED_URL,
       bundledShellVersion: app.getVersion(),
       userDataDir: app.getPath("userData"),
       fetchImpl: fetcher,
     });
+    lastVerifiedHotUpdate = result;
+    return result;
+  }
+
+  ipcMain.handle("ud:checkHotUpdate", async (_event, _options = {}) => {
+    // Strictly ignore any renderer-supplied feedUrl; always verify Ed25519 manifest from trusted built-in feeds.
+    return fetchVerifiedHotUpdateManifestMain();
   });
 
-  ipcMain.handle("ud:installHotUpdate", async (_event, payload = {}) => {
+  ipcMain.handle("ud:installHotUpdate", async (_event, _payload = {}) => {
     const fetcher =
       electronNet && typeof electronNet.fetch === "function"
         ? (...args) => electronNet.fetch(...args)
         : globalThis.fetch;
+    // Ignore renderer-supplied URL/SHA-256; strictly use main-process Ed25519-verified manifest metadata.
+    let verified = lastVerifiedHotUpdate;
+    if (
+      !verified ||
+      verified.status !== "hot-update-available" ||
+      !verified.hotBundleUrl ||
+      !verified.hotBundleSha256
+    ) {
+      verified = await fetchVerifiedHotUpdateManifestMain();
+    }
+    if (
+      !verified ||
+      verified.status !== "hot-update-available" ||
+      !verified.hotBundleUrl ||
+      !verified.hotBundleSha256
+    ) {
+      throw new Error("未找到经 Ed25519 签名验证的可用热更新包");
+    }
     const record = await hotUpdater.downloadAndInstallHotBundle({
-      hotBundleUrl: payload.hotBundleUrl,
-      hotBundleMirrors: Array.isArray(payload.hotBundleMirrors) ? payload.hotBundleMirrors : [],
-      expectedSha256: payload.expectedSha256 || "",
-      latestVersion: payload.latestVersion || "",
-      notes: payload.notes || "",
+      hotBundleUrl: verified.hotBundleUrl,
+      hotBundleMirrors: Array.isArray(verified.hotBundleMirrors) ? verified.hotBundleMirrors : [],
+      expectedSha256: verified.hotBundleSha256,
+      latestVersion: verified.latestVersion || "",
+      notes: verified.notes || "",
       userDataDir: app.getPath("userData"),
       bundledShellVersion: app.getVersion(),
       fetchImpl: fetcher,
@@ -1396,19 +1516,17 @@ function registerIpcHandlers() {
     return record;
   });
 
-  ipcMain.handle("ud:installLocalHotBundle", async (_event, explicitPath = "") => {
-    let zipPath = explicitPath;
-    if (!zipPath) {
-      const res = await dialog.showOpenDialog(mainWindow, {
-        title: "选择本地轻量热更新包 (.zip)",
-        filters: [{ name: "UltimateDESIGN 热更新包 (zip)", extensions: ["zip"] }],
-        properties: ["openFile"],
-      });
-      if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
-        return { canceled: true };
-      }
-      zipPath = res.filePaths[0];
+  ipcMain.handle("ud:installLocalHotBundle", async (_event, _ignoredExplicitPath = "") => {
+    // Always prompt via native OS file dialog; ignore any renderer-supplied filesystem path.
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: "选择本地轻量热更新包 (.zip)",
+      filters: [{ name: "UltimateDESIGN 热更新包 (zip)", extensions: ["zip"] }],
+      properties: ["openFile"],
+    });
+    if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
+      return { canceled: true };
     }
+    const zipPath = res.filePaths[0];
     const record = hotUpdater.stageExtractedHotBundle({
       zipPath,
       source: "local-zip",
@@ -1425,7 +1543,7 @@ function registerIpcHandlers() {
     return { canceled: false, record };
   });
 
-  ipcMain.handle("ud:downloadFullInstaller", async (_event, payload = {}) => {
+  ipcMain.handle("ud:downloadFullInstaller", async (_event, _payload = {}) => {
     if (process.platform !== "win32") {
       throw new Error("当前平台暂不支持客户端内静默安装器更新，请使用浏览器下载对应安装包");
     }
@@ -1437,21 +1555,25 @@ function registerIpcHandlers() {
         ? (...args) => electronNet.fetch(...args)
         : globalThis.fetch;
 
-    const installerUrl = String(payload.installerUrl || autoUpdateState.installerUrl || "").trim();
-    const installerMirrors = Array.isArray(payload.installerMirrors)
-      ? payload.installerMirrors
-      : autoUpdateState.installerMirrors || [];
-    const expectedSha256 = String(
-      payload.expectedSha256 || payload.installerSha256 || autoUpdateState.installerSha256 || ""
-    ).trim();
-    const expectedBytes = Number(
-      payload.expectedBytes || payload.installerBytes || autoUpdateState.installerBytes || 0
-    );
+    // Ignore renderer-supplied URL/SHA-256; strictly use main-process Ed25519-verified manifest metadata.
+    let verified = lastVerifiedHotUpdate;
+    if (!verified || !verified.installerUrl || !verified.installerSha256) {
+      verified = await fetchVerifiedHotUpdateManifestMain();
+    }
+    const installerUrl = String(verified?.installerUrl || "").trim();
+    const installerMirrors = Array.isArray(verified?.installerMirrors)
+      ? verified.installerMirrors
+      : [];
+    const expectedSha256 = String(verified?.installerSha256 || "").trim();
+    const expectedBytes = Number(verified?.installerBytes || 0);
     const installerVersion = String(
-      payload.installerVersion || payload.latestVersion || autoUpdateState.latestVersion || ""
+      verified?.installerVersion || verified?.latestVersion || ""
     ).trim();
     const latestVersion = installerVersion;
-    const notes = String(payload.notes || autoUpdateState.notes || "");
+    const notes = String(verified?.notes || "");
+    if (!installerUrl || !expectedSha256) {
+      throw new Error("未找到经 Ed25519 签名验证的完整安装包下载地址或 SHA-256");
+    }
 
     const ctrl = new AbortController();
     installerDownloadAbortController = ctrl;
@@ -1671,7 +1793,7 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle("ud:openExternalUrl", async (_event, targetUrl) => {
-    if (typeof targetUrl === "string" && /^https?:\/\//i.test(targetUrl.trim())) {
+    if (isSafeExternalUrl(targetUrl)) {
       await shell.openExternal(targetUrl.trim());
       return true;
     }
@@ -1865,9 +1987,11 @@ async function createMainWindow(hasCustomProtocol, needsRuntimeBootstrap = false
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   });
+
+  attachWindowNavigationGuards(mainWindow);
 
   mainWindow.once("ready-to-show", () => {
     if (process.platform === "win32" && typeof mainWindow?.setAppDetails === "function") {

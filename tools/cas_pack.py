@@ -40,6 +40,7 @@ from tools.runtime_pack import (  # noqa: E402
     DEFAULT_REPO_SLUG,
     create_tar_zst_archive,
 )
+from tools.sign_manifest import DEFAULT_KEY_ENV, sign_manifest_file, verify_manifest_file  # noqa: E402
 from tools.sync_release_to_oss import (  # noqa: E402
     DEFAULT_OSS_BUCKET,
     DEFAULT_OSS_ENDPOINT,
@@ -293,6 +294,10 @@ def build_cas_release(
     channel_path = out_dir / "channel-stable.json"
     channel_path.write_text(json.dumps(channel, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+    if os.environ.get(DEFAULT_KEY_ENV, "").strip():
+        sig_path = sign_manifest_file(channel_path, key_env=DEFAULT_KEY_ENV)
+        print(f"[CAS] Signed channel-stable.json -> {sig_path}", flush=True)
+
     total_dl = channel["runtime"]["bytes"] + sum(l["bytes"] for l in manifest_layers)
     print(
         f"[CAS] Built channel-stable.json (v{version}): 4 shell layers = "
@@ -424,7 +429,13 @@ def sync_cas_release_to_oss(
             referenced_keys.add(inst_key)
             _upload_if_needed(inst_local, inst_key)
 
-    # 4. Publish channel manifests LAST (atomic flip)
+    # 4. Publish channel manifests & detached Ed25519 .sig LAST (atomic flip)
+    sig_path = channel_path.with_name(f"{channel_path.name}.sig")
+    if os.environ.get(DEFAULT_KEY_ENV, "").strip():
+        sig_path = sign_manifest_file(channel_path, sig_path=sig_path, key_env=DEFAULT_KEY_ENV)
+    elif sig_path.is_file():
+        verify_manifest_file(channel_path, sig_path=sig_path)
+
     ch_sha = sha256_file(channel_path)
     for ch_key in (
         f"{clean_prefix}/cas/channel-{clean_tag}.json",
@@ -442,6 +453,26 @@ def sync_cas_release_to_oss(
             use_env_proxy=use_env_proxy,
         )
         uploaded.append(ch_key)
+
+    if sig_path.is_file():
+        sig_sha = sha256_file(sig_path)
+        for sig_key in (
+            f"{clean_prefix}/cas/channel-{clean_tag}.json.sig",
+            f"{clean_prefix}/cas/channel-stable.json.sig",
+            f"{clean_prefix}/{clean_tag}/channel-stable.json.sig",
+        ):
+            print(f"[CAS-OSS] UPLOAD CHANNEL SIG: {sig_key}", flush=True)
+            put_small_file(
+                sig_path,
+                sig_key,
+                ak_id=ak_id,
+                ak_secret=ak_secret,
+                bucket=bucket,
+                endpoint=endpoint,
+                file_sha256=sig_sha,
+                use_env_proxy=use_env_proxy,
+            )
+            uploaded.append(sig_key)
 
     # 5. Reference-counted GC (deletes ONLY unreferenced obsolete layers; never drops active files)
     deleted: list[str] = []

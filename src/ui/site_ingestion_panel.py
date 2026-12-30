@@ -36,6 +36,7 @@ from src.engines.context_adaptive_engine import (
     infer_plot_diagnostics,
 )
 from src.engines.osm_fetcher import OSMDataFetcher, _map_landuse_standard
+from src.utils.safe_zip import safe_extract_zip
 
 logger = logging.getLogger("ultimateDESIGN.site_ingestion")
 
@@ -689,8 +690,7 @@ def parse_shapefile_zip(zip_bytes: bytes) -> Dict[str, Any]:
         zip_path = Path(tmp_dir) / "upload.zip"
         zip_path.write_bytes(zip_bytes)
 
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(tmp_dir)
+        safe_extract_zip(zip_path, Path(tmp_dir))
 
         shp_files = list(Path(tmp_dir).glob("**/*.shp"))
         if not shp_files:

@@ -28,6 +28,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.__version__ import __version__ as APP_VERSION  # noqa: E402
+from tools.sign_manifest import DEFAULT_KEY_ENV, sign_manifest_file  # noqa: E402
 
 FRONTEND_DIST = REPO_ROOT / "desktop" / "frontend" / "dist"
 RELEASE_DIR = REPO_ROOT / "release"
@@ -110,6 +111,7 @@ def build_hot_bundle(
     installer_path: Path | None = None,
     installer_sha256: str = "",
     installer_bytes: int = 0,
+    require_signature: bool = False,
 ) -> tuple[Path, Path]:
     if not (FRONTEND_DIST / "index.html").exists():
         raise RuntimeError(
@@ -231,6 +233,10 @@ def build_hot_bundle(
         manifest["installerBytes"] = inst_size
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+    if os.environ.get(DEFAULT_KEY_ENV, "").strip() or require_signature:
+        sig_path = sign_manifest_file(manifest_path, key_env=DEFAULT_KEY_ENV)
+        print(f"[HOT-BUNDLE] Signed manifest -> {sig_path}")
+
     print(
         f"[HOT-BUNDLE] Built {zip_path} ({byte_size / 1024 / 1024:.2f} MB, {total_files} files, sha256={sha256[:12]}...)"
     )
@@ -272,6 +278,11 @@ def main() -> int:
     parser.add_argument("--installer-bytes", type=int, default=0, help="Optional explicit installer size in bytes")
     parser.add_argument("--notes", default="", help="Human-readable release notes for the hot update")
     parser.add_argument("--out-dir", default=str(RELEASE_DIR), help="Output directory")
+    parser.add_argument(
+        "--require-signature",
+        action="store_true",
+        help="Fail if UD_UPDATE_SIGNING_KEY is missing instead of skipping .sig generation",
+    )
     args = parser.parse_args()
 
     build_hot_bundle(
@@ -287,6 +298,7 @@ def main() -> int:
         installer_path=Path(args.installer_path).resolve() if args.installer_path else None,
         installer_sha256=args.installer_sha256,
         installer_bytes=args.installer_bytes,
+        require_signature=bool(args.require_signature),
     )
     return 0
 

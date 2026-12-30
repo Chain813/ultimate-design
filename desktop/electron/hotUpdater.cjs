@@ -4,6 +4,7 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const zlib = require("zlib");
+const updateVerify = require("./updateVerify.cjs");
 
 const DEFAULT_HOT_UPDATE_FEED_URL =
   "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/hot-update-manifest.json";
@@ -121,36 +122,30 @@ function closeWriteStream(ws, getError) {
   });
 }
 
-function normalizeHotUpdateFeedUrl(rawUrl) {
+function normalizeHotUpdateFeedUrl(rawUrl, urlOpts = {}) {
   const cleaned = String(rawUrl || "").trim();
   if (!cleaned || LEGACY_HOT_UPDATE_FEED_URLS.has(cleaned)) {
+    return DEFAULT_HOT_UPDATE_FEED_URL;
+  }
+  if (!updateVerify.isTrustedUpdateUrl(cleaned, urlOpts)) {
     return DEFAULT_HOT_UPDATE_FEED_URL;
   }
   return cleaned;
 }
 
-function resolveHotUpdateFeedCandidates(rawUrl) {
-  const primary = normalizeHotUpdateFeedUrl(rawUrl);
-  if (primary === DEFAULT_HOT_UPDATE_FEED_URL) {
+function resolveHotUpdateFeedCandidates(rawUrl, urlOpts = {}) {
+  const cleaned = String(rawUrl || "").trim();
+  if (!cleaned || LEGACY_HOT_UPDATE_FEED_URLS.has(cleaned) || cleaned === DEFAULT_HOT_UPDATE_FEED_URL) {
     return [DEFAULT_HOT_UPDATE_FEED_URL, FALLBACK_HOT_UPDATE_FEED_URL];
   }
-  return [primary];
+  if (!updateVerify.isTrustedUpdateUrl(cleaned, urlOpts)) {
+    return [];
+  }
+  return [cleaned];
 }
 
-function normalizeHttpUrlList(primaryUrl, extraUrls) {
-  const out = [];
-  const seen = new Set();
-  const push = (val) => {
-    const s = String(val || "").trim();
-    if (!s || !/^https?:\/\//i.test(s) || seen.has(s)) return;
-    seen.add(s);
-    out.push(s);
-  };
-  push(primaryUrl);
-  if (Array.isArray(extraUrls)) {
-    for (const item of extraUrls) push(item);
-  }
-  return out;
+function normalizeHttpUrlList(primaryUrl, extraUrls, urlOpts = {}) {
+  return updateVerify.filterTrustedUrls(primaryUrl, extraUrls, urlOpts);
 }
 
 async function fetchWithTimeout(
@@ -807,28 +802,44 @@ async function checkForHotUpdate({
   userDataDir,
   fetchImpl = globalThis.fetch,
   timeoutMs = DEFAULT_MANIFEST_TIMEOUT_MS,
+  publicKeys = updateVerify.TRUSTED_UPDATE_PUBLIC_KEYS,
+  allowLocalhostHttp = false,
+  extraAllowedHosts = null,
 }) {
   if (typeof fetchImpl !== "function") {
     throw new Error("当前运行时缺少 HTTP fetch 能力");
   }
-  const targetUrl = normalizeHotUpdateFeedUrl(feedUrl);
-  const feedCandidates = resolveHotUpdateFeedCandidates(targetUrl);
+  const urlOpts = { allowLocalhostHttp, extraAllowedHosts };
+  const rawFeed = String(feedUrl || "").trim();
+  if (
+    rawFeed &&
+    !LEGACY_HOT_UPDATE_FEED_URLS.has(rawFeed) &&
+    rawFeed !== DEFAULT_HOT_UPDATE_FEED_URL &&
+    !updateVerify.isTrustedUpdateUrl(rawFeed, urlOpts)
+  ) {
+    throw new Error(`拒绝不受信任的更新源地址: ${rawFeed}`);
+  }
+  const targetUrl = normalizeHotUpdateFeedUrl(rawFeed, urlOpts);
+  const feedCandidates = resolveHotUpdateFeedCandidates(rawFeed || DEFAULT_HOT_UPDATE_FEED_URL, urlOpts);
+  if (feedCandidates.length === 0) {
+    throw new Error("没有可用的受信任 HTTPS 更新源");
+  }
 
   let manifest = null;
   let resolvedFeedUrl = "";
+  let signatureKeyId = "";
   let lastErr = null;
   for (const candidateUrl of feedCandidates) {
     try {
-      const res = await fetchWithTimeout(
+      const signed = await updateVerify.fetchSignedJson(candidateUrl, {
         fetchImpl,
-        candidateUrl,
-        { headers: { Accept: "application/json", "Cache-Control": "no-cache" } },
-        timeoutMs
-      );
-      if (!res || !res.ok) {
-        throw new Error(`检查更新失败 (HTTP ${res ? res.status : "unknown"})`);
-      }
-      const parsed = await res.json();
+        timeoutMs,
+        publicKeys,
+        requireSignature: true,
+        allowLocalhostHttp,
+        extraAllowedHosts,
+      });
+      const parsed = signed.json;
       if (!parsed || typeof parsed !== "object") {
         throw new Error("热更新清单格式无效");
       }
@@ -838,13 +849,14 @@ async function checkForHotUpdate({
       }
       manifest = parsed;
       resolvedFeedUrl = candidateUrl;
+      signatureKeyId = signed.keyId;
       break;
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error(String(err));
     }
   }
   if (!manifest) {
-    throw lastErr || new Error("检查更新失败：所有更新源均不可达");
+    throw lastErr || new Error("检查更新失败：所有更新源均不可达或签名验证失败");
   }
 
   const latestVersion = String(manifest.bundleVersion || manifest.version || "").trim();
@@ -852,14 +864,32 @@ async function checkForHotUpdate({
   const snapshot = getHotUpdateStatusSnapshot(userDataDir, bundledShellVersion, targetUrl);
   const currentVersion = snapshot.effectiveVersion;
 
-  const installerCandidates = normalizeHttpUrlList(manifest.installerUrl, manifest.installerMirrors);
+  const rawInstallerUrl = String(manifest.installerUrl || "").trim();
+  if (rawInstallerUrl && !updateVerify.isTrustedUpdateUrl(rawInstallerUrl, urlOpts)) {
+    throw new Error(`更新清单包含不受信任的安装包地址: ${rawInstallerUrl}`);
+  }
+  const rawHotBundleUrl = String(manifest.hotBundleUrl || "").trim();
+  if (rawHotBundleUrl && !updateVerify.isTrustedUpdateUrl(rawHotBundleUrl, urlOpts)) {
+    throw new Error(`更新清单包含不受信任的热更新包地址: ${rawHotBundleUrl}`);
+  }
+
+  const installerCandidates = normalizeHttpUrlList(
+    manifest.installerUrl,
+    manifest.installerMirrors,
+    urlOpts
+  );
   const installerUrl = installerCandidates[0] || "";
   const installerMirrors = installerCandidates.slice(1);
   const installerSha256 = normalizeSha256Hex(manifest.installerSha256);
   const installerBytes = normalizePositiveBytes(manifest.installerBytes);
-  const hotBundleCandidates = normalizeHttpUrlList(manifest.hotBundleUrl, manifest.hotBundleMirrors);
+  const hotBundleCandidates = normalizeHttpUrlList(
+    manifest.hotBundleUrl,
+    manifest.hotBundleMirrors,
+    urlOpts
+  );
   const hotBundleUrl = hotBundleCandidates[0] || "";
   const hotBundleMirrors = hotBundleCandidates.slice(1);
+  const hotBundleSha256 = normalizeSha256Hex(manifest.hotBundleSha256);
 
   if (compareVersions(latestVersion, currentVersion) <= 0) {
     return {
@@ -875,6 +905,7 @@ async function checkForHotUpdate({
       installerSha256,
       installerBytes,
       resolvedFeedUrl,
+      signatureKeyId,
       manifest,
     };
   }
@@ -896,6 +927,7 @@ async function checkForHotUpdate({
       installerBytes,
       stagedInstaller: snapshot.stagedInstaller,
       resolvedFeedUrl,
+      signatureKeyId,
       manifest,
     };
   }
@@ -916,8 +948,13 @@ async function checkForHotUpdate({
       installerBytes,
       stagedInstaller: snapshot.stagedInstaller,
       resolvedFeedUrl,
+      signatureKeyId,
       manifest,
     };
+  }
+
+  if (!hotBundleSha256) {
+    throw new Error("热更新清单缺少合法的 64 位 hotBundleSha256 校验值");
   }
 
   return {
@@ -929,7 +966,7 @@ async function checkForHotUpdate({
     minShellVersion,
     hotBundleUrl,
     hotBundleMirrors,
-    hotBundleSha256: String(manifest.hotBundleSha256 || "").toLowerCase(),
+    hotBundleSha256,
     hotBundleBytes: Number(manifest.hotBundleBytes || 0),
     notes: String(manifest.notes || ""),
     publishedAt: String(manifest.publishedAt || ""),
@@ -938,6 +975,7 @@ async function checkForHotUpdate({
     installerSha256,
     installerBytes,
     resolvedFeedUrl,
+    signatureKeyId,
     manifest,
   };
 }
@@ -955,9 +993,22 @@ function stageExtractedHotBundle({
     throw new Error(`未找到热更新归档文件: ${zipPath}`);
   }
   const actualSha = computeFileSha256(zipPath);
-  const normExpected = String(expectedSha256 || "").trim().toLowerCase();
-  if (normExpected && actualSha !== normExpected) {
-    throw new Error(`热更新包 SHA-256 校验失败 (期望 ${normExpected.slice(0, 12)}，实际 ${actualSha.slice(0, 12)})`);
+  const normExpected = normalizeSha256Hex(expectedSha256);
+  if (source !== "local-zip") {
+    if (!normExpected) {
+      throw new Error("热更新包缺少有效的 64 位 SHA-256 校验值，已拒绝安装");
+    }
+    if (actualSha !== normExpected) {
+      throw new Error(
+        `热更新包 SHA-256 校验失败 (期望 ${normExpected.slice(0, 12)}，实际 ${actualSha.slice(0, 12)})`
+      );
+    }
+  } else if (String(expectedSha256 || "").trim()) {
+    if (!normExpected || actualSha !== normExpected) {
+      throw new Error(
+        `热更新包 SHA-256 校验失败 (期望 ${(normExpected || String(expectedSha256)).slice(0, 12)}，实际 ${actualSha.slice(0, 12)})`
+      );
+    }
   }
 
   const stageTmpDir = path.join(
@@ -1049,13 +1100,20 @@ async function downloadAndInstallHotBundle({
   fetchImpl = globalThis.fetch,
   onProgress = null,
   timeoutMs = DEFAULT_DOWNLOAD_TIMEOUT_MS,
+  allowLocalhostHttp = false,
+  extraAllowedHosts = null,
 }) {
   if (typeof fetchImpl !== "function") {
     throw new Error("当前运行时缺少 HTTP fetch 能力");
   }
-  const downloadCandidates = normalizeHttpUrlList(hotBundleUrl, hotBundleMirrors);
+  const normSha = normalizeSha256Hex(expectedSha256);
+  if (!normSha) {
+    throw new Error("缺少有效的 64 位 hotBundleSha256 校验值，已拒绝下载热更新包");
+  }
+  const urlOpts = { allowLocalhostHttp, extraAllowedHosts };
+  const downloadCandidates = normalizeHttpUrlList(hotBundleUrl, hotBundleMirrors, urlOpts);
   if (downloadCandidates.length === 0) {
-    throw new Error("缺少有效的热更新包下载地址");
+    throw new Error("缺少受信任的 HTTPS 热更新包下载地址");
   }
 
   const downloadsDir = path.join(getHotBundlesRoot(userDataDir), "downloads");
@@ -1126,7 +1184,7 @@ async function downloadAndInstallHotBundle({
 
       const record = stageExtractedHotBundle({
         zipPath,
-        expectedSha256,
+        expectedSha256: normSha,
         bundleVersionOverride: latestVersion,
         notesOverride: notes,
         source: "remote",
@@ -1188,13 +1246,16 @@ async function downloadAndStageFullInstaller({
   signal = null,
   timeoutMs = DEFAULT_DOWNLOAD_TIMEOUT_MS,
   chunkTimeoutMs = DEFAULT_CHUNK_TIMEOUT_MS,
+  allowLocalhostHttp = false,
+  extraAllowedHosts = null,
 }) {
   if (typeof fetchImpl !== "function") {
     throw new Error("当前运行时缺少 HTTP fetch 能力");
   }
-  const downloadCandidates = normalizeHttpUrlList(installerUrl, installerMirrors);
+  const urlOpts = { allowLocalhostHttp, extraAllowedHosts };
+  const downloadCandidates = normalizeHttpUrlList(installerUrl, installerMirrors, urlOpts);
   if (downloadCandidates.length === 0) {
-    throw new Error("缺少有效的完整安装包下载地址");
+    throw new Error("缺少受信任的 HTTPS 完整安装包下载地址");
   }
   const normSha = normalizeSha256Hex(expectedSha256);
   if (!normSha) {
@@ -1510,6 +1571,9 @@ async function autoCheckAndDownloadHotUpdate({
   userDataDir,
   fetchImpl = globalThis.fetch,
   onStateChange = null,
+  publicKeys = updateVerify.TRUSTED_UPDATE_PUBLIC_KEYS,
+  allowLocalhostHttp = false,
+  extraAllowedHosts = null,
 }) {
   const snapshot = getHotUpdateStatusSnapshot(userDataDir, bundledShellVersion, feedUrl);
   const emit = (patch) => {
@@ -1574,6 +1638,9 @@ async function autoCheckAndDownloadHotUpdate({
       bundledShellVersion,
       userDataDir,
       fetchImpl,
+      publicKeys,
+      allowLocalhostHttp,
+      extraAllowedHosts,
     });
   } catch (err) {
     // Auto-update checks on startup fail silently in offline/air-gapped studios
@@ -1644,6 +1711,8 @@ async function autoCheckAndDownloadHotUpdate({
       userDataDir,
       bundledShellVersion,
       fetchImpl,
+      allowLocalhostHttp,
+      extraAllowedHosts,
       onProgress: (p) => {
         emit({
           phase: "downloading",
@@ -1680,6 +1749,7 @@ module.exports = {
   MAX_BOOT_FAILURES_BEFORE_ROLLBACK,
   normalizeHotUpdateFeedUrl,
   resolveHotUpdateFeedCandidates,
+  normalizeHttpUrlList,
   parseVersion,
   compareVersions,
   shellSatisfiesMin,

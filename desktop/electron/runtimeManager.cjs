@@ -4,6 +4,7 @@ const { spawn } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const hotUpdater = require("./hotUpdater.cjs");
+const updateVerify = require("./updateVerify.cjs");
 
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
 const DEFAULT_DOWNLOAD_TIMEOUT_MS = 20000;
@@ -15,30 +16,15 @@ function normalizeSha256(raw) {
   return SHA256_HEX_RE.test(s) ? s : "";
 }
 
-function normalizeHttpUrlList(primaryUrl, mirrors) {
-  const out = [];
-  const seen = new Set();
-  const push = (val) => {
-    const s = String(val || "").trim();
-    if (!s || !/^https?:\/\//i.test(s) || seen.has(s)) return;
-    seen.add(s);
-    out.push(s);
-  };
-  push(primaryUrl);
-  if (Array.isArray(mirrors)) {
-    for (const item of mirrors) push(item);
-  }
-  return out;
+function normalizeHttpUrlList(primaryUrl, mirrors, urlOpts = {}) {
+  return updateVerify.filterTrustedUrls(primaryUrl, mirrors, urlOpts);
 }
 
 function sanitizeRuntimeId(raw) {
-  return String(raw || "")
-    .trim()
-    .replace(/[^a-zA-Z0-9._-]+/g, "_")
-    .slice(0, 64);
+  return updateVerify.sanitizeStrictSegment(String(raw || "").trim(), "runtimeId");
 }
 
-function readRuntimeManifest(resourcesPath) {
+function readRuntimeManifest(resourcesPath, urlOpts = {}) {
   if (!resourcesPath) return null;
   const manifestPath = path.join(resourcesPath, "runtime", "runtime-manifest.json");
   if (!fs.existsSync(manifestPath)) return null;
@@ -46,16 +32,20 @@ function readRuntimeManifest(resourcesPath) {
     const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf-8"));
     if (!parsed || typeof parsed !== "object") return null;
     const runtimeId = sanitizeRuntimeId(parsed.runtimeId);
+    const archiveName = updateVerify.sanitizeStrictSegment(
+      String(parsed.archiveName || `UltimateDESIGN-Runtime-${runtimeId}.tar.gz`).trim(),
+      "archiveName"
+    );
     const sha256 = normalizeSha256(parsed.sha256);
     const bytes = Number(parsed.bytes || 0);
-    const urls = normalizeHttpUrlList(parsed.downloadUrl, parsed.mirrors);
+    const urls = normalizeHttpUrlList(parsed.downloadUrl, parsed.mirrors, urlOpts);
     if (!runtimeId || !sha256 || !Number.isSafeInteger(bytes) || bytes <= 0 || urls.length === 0) {
       return null;
     }
     return {
       runtimeId,
       pythonVersion: String(parsed.pythonVersion || "3.13"),
-      archiveName: String(parsed.archiveName || `UltimateDESIGN-Runtime-${runtimeId}.tar.gz`),
+      archiveName,
       downloadUrl: urls[0],
       mirrors: urls.slice(1),
       sha256,
@@ -229,6 +219,42 @@ function runTarWithStdinFile(cmd, args, archivePath, options = {}) {
   });
 }
 
+const BSD_TAR_LINE_RE =
+  /^([-dlhbcps][rwxstST-]{9}\S*)\s+\d+\s+\S+\s+\S+\s+\d+\s+[A-Z][a-z]{2}\s+\d{1,2}\s+(?:\d{2}:\d{2}|\d{4})\s+(.+)$/;
+const GNU_TAR_LINE_RE =
+  /^([-dlhbcps][rwxstST-]{9}\S*)\s+\S+\s+\d+\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s+(.+)$/;
+
+function validateTarVerboseListing(stdoutText) {
+  for (const rawLine of String(stdoutText || "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const firstChar = line[0];
+    if (firstChar === "l" || line.includes(" -> ")) {
+      throw new Error(`拒绝包含符号链接的运行时归档条目: ${line.slice(0, 120)}`);
+    }
+    if (firstChar === "h" || line.includes(" link to ")) {
+      throw new Error(`拒绝包含硬链接的运行时归档条目: ${line.slice(0, 120)}`);
+    }
+    if (firstChar !== "-" && firstChar !== "d") {
+      throw new Error(`拒绝不受支持的运行时归档条目类型: ${line.slice(0, 120)}`);
+    }
+    const match = BSD_TAR_LINE_RE.exec(line) || GNU_TAR_LINE_RE.exec(line);
+    if (!match || !match[2]) {
+      throw new Error(`无法安全解析运行时归档清单行: ${line.slice(0, 120)}`);
+    }
+    const entry = match[2].trim().replace(/\\/g, "/");
+    if (
+      !entry ||
+      entry.includes("\0") ||
+      entry.startsWith("/") ||
+      /^[a-zA-Z]:/.test(entry) ||
+      entry.split("/").some((seg) => seg === "..")
+    ) {
+      throw new Error(`拒绝不安全的运行时归档路径: ${entry}`);
+    }
+  }
+}
+
 async function verifyAndExtractTarGz(archivePath, targetDir) {
   // Support Zstandard-compressed `.tar.zst` archives via bundled pure-Rust `ud-launcher.exe`
   if (String(archivePath || "").toLowerCase().endsWith(".tar.zst")) {
@@ -258,18 +284,9 @@ async function verifyAndExtractTarGz(archivePath, targetDir) {
   }
   const tarExe = getSystemTarExecutable();
   // Stream via stdin + Win32 UTF-16 cwd so Unicode/Chinese install paths never break Windows bsdtar argv encoding.
-  const listRes = await runTarWithStdinFile(tarExe, ["-tzf", "-"], archivePath);
-  for (const rawLine of listRes.stdout.split(/\r?\n/)) {
-    const entry = rawLine.trim().replace(/\\/g, "/");
-    if (!entry) continue;
-    if (
-      entry.startsWith("/") ||
-      /^[a-zA-Z]:/.test(entry) ||
-      entry.split("/").some((seg) => seg === "..")
-    ) {
-      throw new Error(`拒绝不安全的运行时归档路径: ${entry}`);
-    }
-  }
+  // Use verbose listing (`-tvzf -`) to reject symlinks, hardlinks, special files, and path traversal before extraction.
+  const listRes = await runTarWithStdinFile(tarExe, ["-tvzf", "-"], archivePath);
+  validateTarVerboseListing(listRes.stdout);
   fs.mkdirSync(targetDir, { recursive: true });
   await runTarWithStdinFile(tarExe, ["-xzf", "-"], archivePath, { cwd: targetDir });
 }
@@ -537,6 +554,8 @@ async function ensureRuntimePack({
   extractArchiveImpl = verifyAndExtractTarGz,
   timeoutMs = DEFAULT_DOWNLOAD_TIMEOUT_MS,
   chunkTimeoutMs = DEFAULT_CHUNK_TIMEOUT_MS,
+  allowLocalhostHttp = false,
+  extraAllowedHosts = null,
 }) {
   const existing = findReadyRuntime(resourcesPath, userDataDir, manifest);
   if (existing) {
@@ -575,7 +594,15 @@ async function ensureRuntimePack({
     }
   }
 
-  const candidates = normalizeHttpUrlList(resolvedManifest.downloadUrl, resolvedManifest.mirrors);
+  const urlOpts = { allowLocalhostHttp, extraAllowedHosts };
+  const candidates = normalizeHttpUrlList(
+    resolvedManifest.downloadUrl,
+    resolvedManifest.mirrors,
+    urlOpts
+  );
+  if (candidates.length === 0) {
+    throw new Error("缺少受信任的 HTTPS 运行时下载地址");
+  }
   let lastErr = null;
   for (const candidateUrl of candidates) {
     if (signal?.aborted) throw createAbortError();
@@ -791,6 +818,8 @@ async function importLocalRuntimeArchive({
 
 module.exports = {
   READY_MARKER_FILENAME,
+  normalizeHttpUrlList,
+  validateTarVerboseListing,
   readRuntimeManifest,
   resolveRuntimeStorageRoot,
   findReadyRuntime,

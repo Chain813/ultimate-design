@@ -23,7 +23,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, ORJSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from desktop.backend.deps import verify_session_token
+from desktop.backend.deps import is_valid_session_token_request, verify_session_token
 from desktop.backend.routers import (
     building_extract,
     copilot,
@@ -148,6 +148,27 @@ async def _lifespan(app: FastAPI):
     yield
 
 
+def _is_allowed_host(host: str | None) -> bool:
+    """Validate Host header against loopback names to defeat DNS Rebinding attacks."""
+    if not host:
+        return False
+    clean = host.strip().lower()
+    if not clean or any(ch in clean for ch in ("\r", "\n", "\x00", "/", "\\", "@", " ")):
+        return False
+    if clean.startswith("[::1]"):
+        rest = clean[5:]
+        if not rest:
+            return True
+        return rest.startswith(":") and len(rest) > 1 and rest[1:].isdigit()
+    if ":" in clean:
+        hostname, port = clean.rsplit(":", 1)
+        if not port or not port.isdigit():
+            return False
+    else:
+        hostname = clean
+    return hostname in {"127.0.0.1", "localhost", "testserver"}
+
+
 def create_app() -> FastAPI:
     """Create and configure the UltimateDESIGN Desktop Sidecar application."""
     os.environ.setdefault("UD_DESKTOP_MODE", "1")
@@ -175,7 +196,15 @@ def create_app() -> FastAPI:
                 return await call_next(request)
         return await call_next(request)
 
-    # 1. Middlewares: GZip & Loopback/Electron CORS
+    @application.middleware("http")
+    async def protect_output_static(request, call_next):
+        route = request.url.path
+        if (route == "/output" or route.startswith("/output/")) and request.method.upper() != "OPTIONS":
+            if not is_valid_session_token_request(request):
+                return JSONResponse(status_code=401, content={"detail": "未授权的桌面会话请求"})
+        return await call_next(request)
+
+    # 1. Middlewares: GZip, Loopback/Electron CORS & DNS Rebinding Host Guard
     application.add_middleware(GZipMiddleware, minimum_size=1024)
     application.add_middleware(
         CORSMiddleware,
@@ -186,10 +215,9 @@ def create_app() -> FastAPI:
             "http://localhost:5173",
             "http://127.0.0.1:4173",
             "http://localhost:4173",
-            "file://",
-            "null",
+            "app://ultimatedesign",
         ],
-        allow_origin_regex=r"^(https?://(127\.0\.0\.1|localhost)(:\d+)?|app://.*|file://.*)$",
+        allow_origin_regex=r"^(https?://(127\.0\.0\.1|localhost)(:\d+)?|app://ultimatedesign)$",
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -206,6 +234,12 @@ def create_app() -> FastAPI:
             "X-UD-Bundle-Id",
         ],
     )
+
+    @application.middleware("http")
+    async def validate_host_header(request, call_next):
+        if not _is_allowed_host(request.headers.get("host")):
+            return JSONResponse(status_code=403, content={"detail": "禁止非本机 Host 访问"})
+        return await call_next(request)
 
     # 2. Domain Routers (9 Routers)
     # Note: `system.router` keeps `/api/v1/system/health` public for startup health polling

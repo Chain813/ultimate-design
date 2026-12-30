@@ -19,6 +19,7 @@ path = "src/bin/ud_installer.rs"
 
 [dependencies]
 ruzstd = "0.9"
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
 
 [profile.release]
 opt-level = "z"
