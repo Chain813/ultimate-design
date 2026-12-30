@@ -236,7 +236,8 @@ def _usage_context(url: str, messages: list) -> tuple[str, int | None]:
 
 
 def call_llm_engine(prompt: str, system_prompt: str = "你是一位专业的城市规划专家。",
-                    model: str = "deepseek-v4-pro", history: list | None = None) -> str:
+                    model: str = "deepseek-v4-pro", history: list | None = None,
+                    timeout_override: int | None = None, max_attempts: int = 3) -> str:
     """Call configured LLM endpoint (non-streaming). Raises LLMNotConfiguredError when unconfigured."""
     if not is_llm_configured():
         raise LLMNotConfiguredError(LLM_UNCONFIGURED_MESSAGE)
@@ -255,7 +256,10 @@ def call_llm_engine(prompt: str, system_prompt: str = "你是一位专业的城�
     url = _normalize_chat_endpoint(
         get_effective_setting("LLM_API_URL", llm_cfg.get("api_url", "https://api.deepseek.com/chat/completions"))
     )
-    timeout_val = max(int(llm_cfg.get("timeout", 120) or 120), 185 if is_urban_draw_relay(url) else 120)
+    if timeout_override is not None:
+        timeout_val = max(1, int(timeout_override))
+    else:
+        timeout_val = max(int(llm_cfg.get("timeout", 120) or 120), 185 if is_urban_draw_relay(url) else 120)
     api_key = resolve_llm_api_key_for_url(url)
     relay_mode = is_urban_draw_relay(url, api_key)
 
@@ -278,9 +282,9 @@ def call_llm_engine(prompt: str, system_prompt: str = "你是一位专业的城�
 
     observed = None
     outcome = "error"
-    max_attempts = 3
+    attempts_limit = max(1, int(max_attempts))
     res_text = ""
-    for attempt in range(max_attempts):
+    for attempt in range(attempts_limit):
         req_headers = dict(headers)
         if relay_mode:
             req_headers["Idempotency-Key"] = f"llm_{uuid.uuid4().hex}"
@@ -307,17 +311,22 @@ def call_llm_engine(prompt: str, system_prompt: str = "你是一位专业的城�
             else:
                 res_text = f"DeepSeek \u62a5\u9519: {response.status_code} - {response.text}"
             if response.status_code >= 500:
-                backoff = min(2 ** attempt, 16)
-                logger.warning("LLM server error %d, retry %d/%d in %ds",
-                               response.status_code, attempt + 1, max_attempts, backoff)
-                time.sleep(backoff)
-                continue
+                if attempt + 1 < attempts_limit:
+                    backoff = min(2 ** attempt, 16)
+                    logger.warning("LLM server error %d, retry %d/%d in %ds",
+                                   response.status_code, attempt + 1, attempts_limit, backoff)
+                    time.sleep(backoff)
+                    continue
+                break
             break  # Client errors (4xx) are not retryable
         except requests.exceptions.ConnectionError:
-            backoff = min(2 ** attempt, 16)
-            logger.warning("DeepSeek connection failed, retry %d/%d in %ds",
-                           attempt + 1, max_attempts, backoff)
-            time.sleep(backoff)
+            if attempt + 1 < attempts_limit:
+                backoff = min(2 ** attempt, 16)
+                logger.warning("DeepSeek connection failed, retry %d/%d in %ds",
+                               attempt + 1, attempts_limit, backoff)
+                time.sleep(backoff)
+            else:
+                break
         except requests.exceptions.Timeout:
             logger.warning("DeepSeek request timed out after %ds", timeout_val)
             res_text = f"DeepSeek API \u8bf7\u6c42\u8d85\u65f6\uff08{timeout_val}s\uff09\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5\u6216\u589e\u5927 config.yaml \u4e2d\u7684 timeout\u3002"
