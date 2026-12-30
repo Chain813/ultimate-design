@@ -622,7 +622,6 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
           >
             <option value="white_model">三维白模</option>
             <option value="plan_white">平面白模</option>
-            <option value="depth">深度白模</option>
             <option value="canny">线稿轮廓</option>
           </select>
         </div>

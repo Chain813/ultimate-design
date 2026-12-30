@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Archive,
   ArrowRightLeft,
@@ -152,7 +152,12 @@ function stillReceipt(turn: NanoBananaTurn) {
   return turn.status === "pending" ? "费用待确认" : "未收到扣费回执，请核对账单";
 }
 
-export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFeatureProps) {
+export function NanoBananaStudio({
+  tab,
+  stageTarget,
+  inspectorTarget,
+  headerExtra,
+}: StudioFeatureProps & { headerExtra?: ReactNode }) {
   const {
     activeStudio,
     navigateToStudio,
@@ -276,12 +281,13 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
     (model: NanoBananaImageModel | null | undefined, size: string): boolean => {
       if (!catalog?.is_relay) return false;
       if (!model || model.available !== true) return true;
+      if (imageMode === "layer_decompose" && size === "8K") return true;
       const allowed = model.relay_allowed_sizes ?? [];
       if (!allowed.includes(size)) return true;
       if (parsePositiveYuan(model.relay_estimated_yuan?.[size]) === null) return true;
       return false;
     },
-    [catalog?.is_relay],
+    [catalog?.is_relay, imageMode],
   );
   const relayImageUnavailable = Boolean(
     engineTab === "image" && isRelayImageSelectionUnavailable(activeModelObj, imageSize),
@@ -337,6 +343,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
     activeProjectId,
     lockedTargetPlot,
     onCaptured: (item, scopeLabel) => {
+      setImageMode("generate");
       setMaskMedia(null);
       setAttachments((prev) => [item, ...prev.filter((x) => x.path !== item.path)].slice(0, 14));
       setStrictGisAnchor(true);
@@ -694,6 +701,8 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
     const clean = prompt.trim();
     setEnhanceMenuOpen(false);
     const draft = draftRevision.current;
+    const targetProjectId = activeProjectId;
+    const originalPrompt = prompt;
     setEnhancing(true);
     try {
       const res = await apiPost<{
@@ -708,9 +717,15 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
         plot_name: lockedTargetPlot?.name ?? null,
         plot_id: lockedTargetPlot?.plot_id ?? null,
       });
-      if (!mountedRef.current || draft !== draftRevision.current) return;
+      if (
+        !mountedRef.current ||
+        draft !== draftRevision.current ||
+        useStudioStore.getState().activeProjectId !== targetProjectId
+      ) {
+        return;
+      }
       if (res?.enhanced_prompt) {
-        setUndoOriginalPrompt(prompt);
+        setUndoOriginalPrompt(originalPrompt);
         setPrompt(res.enhanced_prompt);
         const constraints = Array.isArray(res.constraints_applied)
           ? res.constraints_applied.filter(Boolean)
@@ -726,7 +741,13 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
         showNotice("未能生成润色结果，请重试", "error");
       }
     } catch (err: any) {
-      if (draft === draftRevision.current) showNotice(err?.message || "规划润色失败", "error");
+      if (
+        mountedRef.current &&
+        draft === draftRevision.current &&
+        useStudioStore.getState().activeProjectId === targetProjectId
+      ) {
+        showNotice(err?.message || "规划润色失败", "error");
+      }
     } finally {
       if (mountedRef.current) setEnhancing(false);
     }
@@ -734,6 +755,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
 
   const handleSetStyleAnchor = async (turn: NanoBananaTurn) => {
     if (!turn.image_path || !turn.image_url) return;
+    const prev = styleAnchor;
     const next: StyleAnchorRef = {
       turn_id: turn.id,
       image_path: turn.image_path,
@@ -749,19 +771,21 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
           { style_anchor: next },
         );
         if (mountedRef.current && res?.session) {
-          setSessions((prev) => prev.map((s) => (s.id === targetSid ? res.session! : s)));
+          setSessions((cur) => cur.map((s) => (s.id === targetSid ? res.session! : s)));
         }
       } catch (err: any) {
-        if (mountedRef.current) {
+        if (mountedRef.current && selectedCanvas.current === targetSid) {
+          setStyleAnchor(prev);
           showNotice(err?.message || "风格锚点同步画布失败", "error");
-          return;
         }
+        return;
       }
     }
     showNotice("已设为当前画布风格锚点，后续多视角生图将保持材质与光影一致");
   };
 
   const handleClearStyleAnchor = async () => {
+    const prev = styleAnchor;
     setStyleAnchor(null);
     if (activeSessionId) {
       const targetSid = activeSessionId;
@@ -771,10 +795,13 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
           { style_anchor: null },
         );
         if (mountedRef.current && res?.session) {
-          setSessions((prev) => prev.map((s) => (s.id === targetSid ? res.session! : s)));
+          setSessions((cur) => cur.map((s) => (s.id === targetSid ? res.session! : s)));
         }
       } catch (err: any) {
-        if (mountedRef.current) showNotice(err?.message || "取消风格锚点同步失败", "error");
+        if (mountedRef.current && selectedCanvas.current === targetSid) {
+          setStyleAnchor(prev);
+          showNotice(err?.message || "取消风格锚点同步失败", "error");
+        }
       }
     }
   };
@@ -1163,6 +1190,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
     switchEngineTab("image");
     setImageMode("generate");
     setMaskMedia(null);
+    setStrictGisAnchor(false);
     setAttachments([item]);
     if (turn.interaction_id && !catalog?.is_relay) {
       setChainState({
@@ -1255,6 +1283,10 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
   };
 
   const handleBeforeAfterVideoTurn = (turn: NanoBananaTurn) => {
+    if (turn.project_id && turn.project_id !== activeProjectId) {
+      showNotice("请切回原工程再生成现状→方案视频", "error");
+      return;
+    }
     const lastItem = attachTurnImage(turn);
     if (!lastItem || !turn.source_before_path || !turn.source_before_url) return;
     const firstItem: UploadedMediaItem = {
@@ -1263,6 +1295,9 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
       path: turn.source_before_path,
       url: turn.source_before_url,
     };
+    if (prompt.trim()) {
+      setUndoOriginalPrompt(prompt);
+    }
     switchEngineTab("video");
     setChainState(null);
     setSourceVideo(null);
@@ -1326,13 +1361,18 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
       const pair = receipt?.before_after;
       const afterUrl = receipt?.after_image_url || receipt?.image_url;
       const validSlot = receipt?.slot === "after" || (sendPair && receipt?.slot === "pair");
+      const pairedSynced = sendPair && Boolean(receipt?.before_image_url);
       const validBefore = !receipt?.before_image_url || pair?.before_image_url === receipt.before_image_url;
       if (receipt?.status !== "ok" || !validSlot || !afterUrl || !validBefore ||
           pair?.status !== "ok" || pair.origin !== "project" || pair.project_id !== activeProjectId ||
           String(pair.plot_id ?? "") !== plotId || pair.plot_name !== plotName || pair.after_image_url !== afterUrl)
         throw new Error("未能核对工程、地块或图片，请刷新后重试。");
       showNotice(
-        sendPair ? `已将「${plotName}」改造前后对比同步至卷帘` : `已送入「${plotName}」卷帘对比`,
+        pairedSynced
+          ? `已将「${plotName}」改造前后对比同步至卷帘`
+          : sendPair
+            ? `已将方案图送入「${plotName}」卷帘对比（未附带原底图）`
+            : `已送入「${plotName}」卷帘对比`,
         "info",
         {
           label: "前往卷帘对比",
@@ -1669,6 +1709,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
           })()}
 
           <div className="ml-auto flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs">
+            {headerExtra}
             {catalog && (
               <span
                 className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium ${
@@ -2000,10 +2041,7 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
                                 data-testid={`nb-download-layers-zip-${turn.id}`}
                                 onClick={() =>
                                   void handleDownload(
-                                    buildApiUrl(
-                                      `/api/v1/nano-banana/sessions/${encodeURIComponent(activeSessionId)}/turns/${encodeURIComponent(turn.id)}/layers.zip`,
-                                      true,
-                                    ),
+                                    `/api/v1/nano-banana/sessions/${encodeURIComponent(activeSessionId)}/turns/${encodeURIComponent(turn.id)}/layers.zip`,
                                     `${turn.id}_layers.zip`,
                                   )
                                 }
@@ -2083,8 +2121,14 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
                           {turn.source_before_path && turn.source_before_url && (
                             <button
                               type="button"
+                              disabled={Boolean(turn.project_id) && turn.project_id !== activeProjectId}
+                              title={
+                                turn.project_id && turn.project_id !== activeProjectId
+                                  ? "请切回原工程再生成现状→方案视频"
+                                  : "使用现状底图与方案图生成首尾帧过渡视频"
+                              }
                               onClick={() => handleBeforeAfterVideoTurn(turn)}
-                              className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent)]/35 bg-[var(--accent-tint)] px-2 py-1 font-medium text-[var(--accent)] hover:opacity-90"
+                              className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent)]/35 bg-[var(--accent-tint)] px-2 py-1 font-medium text-[var(--accent)] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
                             >
                               <Film size={12} /> 现状→方案视频
                             </button>
@@ -2335,7 +2379,13 @@ export function NanoBananaStudio({ tab, stageTarget, inspectorTarget }: StudioFe
                       aria-label="移除附件"
                       onClick={() => {
                         if (idx === 0) setMaskMedia(null);
-                        setAttachments((prev) => prev.filter((_, i) => i !== idx));
+                        const next = attachments.filter((_, i) => i !== idx);
+                        setAttachments(next);
+                        if (
+                          !next.some((a) => Boolean(a.project_id || a.control_mode || a.view_preset))
+                        ) {
+                          setStrictGisAnchor(false);
+                        }
                       }}
                       className="rounded p-0.5 text-[var(--label-tertiary)] hover:bg-black/10 hover:text-[var(--label-primary)]"
                     >

@@ -1,4 +1,7 @@
-import { buildApiUrl } from "../../services/apiClient";
+import { buildApiUrl, ensureRuntimeInitialized, getSessionToken } from "../../services/apiClient";
+import { resolveDownloadFilename } from "./mediaFilename";
+
+export { resolveDownloadFilename };
 
 /**
  * Download a backend media file without navigating the app window.
@@ -7,17 +10,27 @@ import { buildApiUrl } from "../../services/apiClient";
  * Chromium/Electron and navigates the whole window to the raw image (no way back).
  * Fetching the bytes and saving through a same-origin blob URL always keeps the UI intact.
  */
-export async function downloadMedia(url: string, fallbackName = "UltimateDESIGN_export.png"): Promise<void> {
+export async function downloadMedia(url: string, fallbackName?: string): Promise<void> {
   if (!url) throw new Error("找不到原文件地址");
-  const absolute = buildApiUrl(url);
-  const resp = await fetch(absolute);
+  await ensureRuntimeInitialized();
+  const absolute = buildApiUrl(url, false);
+  const headers: Record<string, string> = {};
+  const token = getSessionToken();
+  if (token) {
+    headers["X-UD-Token"] = token;
+    headers["Authorization"] = `Bearer ${token}`;
+  }
+  const resp = await fetch(absolute, { headers });
   if (!resp.ok) throw new Error(`下载失败（HTTP ${resp.status}）`);
   const blob = await resp.blob();
   if (!blob.size || /^(text\/html|application\/json)/i.test(blob.type)) {
     throw new Error("未收到有效的媒体文件");
   }
-  const basename = new URL(absolute, window.location.href).pathname.split("/").pop();
-  const name = basename ? decodeURIComponent(basename).replace(/[\\/:*?"<>|]/g, "_") : fallbackName;
+  const name = resolveDownloadFilename(
+    resp.headers.get("content-disposition"),
+    fallbackName,
+    absolute,
+  );
   const objectUrl = URL.createObjectURL(blob);
   try {
     const a = document.createElement("a");

@@ -590,7 +590,7 @@ export function useSiteWhiteModelPicker({
       ) {
         return;
       }
-      if (res?.project_id && String(res.project_id) !== captureProjectId) {
+      if (!res?.project_id || String(res.project_id) !== captureProjectId) {
         throw new Error("返回的基地白模属于其他工程，已拒绝载入，请重试。");
       }
       if (!res?.path || !res?.url) {
