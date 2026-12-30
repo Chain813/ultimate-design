@@ -9,9 +9,11 @@ Security & Architecture Invariants:
   official UrbanDraw origins (`draw.jiyan.ink` / `draw.239020.xyz`) with `follow_redirects=False`.
 - NEVER transmits `ud_live_` API keys, Cloudflare/R2 credentials, inline base64 blobs, or local
   OS filesystem paths (`C:\\...`, `E:\\...`, `/Users/...`, `/home/...`) to the cloud.
-- Generates bounded Pillow WebP previews (`<= 1280px` long edge, `<= 512 KB`) for studio turns.
-- Partitions pulled remote thread caches strictly by opaque `account_key` (`^u_[0-9a-f]{16}$`)
-  and wipes all caches immediately upon device session disconnect or account switch.
+- Generates bounded Pillow WebP previews (`<= 1280px` long edge, `<= 512 KB`) for studio turns,
+  rejecting symlinks and directory junctions.
+- Partitions pulled remote thread caches strictly by opaque `account_key` (`^u_[0-9a-f]{16}$`),
+  enforces job-level `(epoch, account_key)` guards before every outbound HTTP call, and wipes
+  all caches immediately upon device session disconnect, revocation, or account switch.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ from fastapi.responses import Response
 from PIL import Image, ImageOps
 
 from desktop.backend.routers import urban_draw
+from src.config import paths as _paths_mod
 from src.core.runtime_adapter import get_active_project_id
 
 logger = logging.getLogger("ultimateDESIGN.backend.urban_draw_chat_sync")
@@ -57,18 +60,19 @@ PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 LOCAL_SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
 
 _DATA_URI_RE = re.compile(
-    r"data:(?:image|application|video)/[A-Za-z0-9.+-]+(?:;base64)?,[A-Za-z0-9+/=_%-]*",
+    r"data:(?:image|application|video)/[A-Za-z0-9.+-]+(?:;[A-Za-z0-9=._+-]+)*,[A-Za-z0-9+/=_%-]*",
     re.IGNORECASE,
 )
-_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s\"'<>|\)\]\u3002\uff0c\uff1b\uff1a]*")
-_UNC_PATH_RE = re.compile(r"\\\\[^\s\"'<>|\)\]\u3002\uff0c\uff1b\uff1a]+")
+_WINDOWS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|\)\]\u3002\uff0c\uff1b\uff1a]*"
+)
+_UNC_PATH_RE = re.compile(r"\\\\[^\s\"'<>|\)\]\u3002\uff0c\uff1b\uff1a]*")
 _UNIX_HOME_PATH_RE = re.compile(r"/(?:Users|home)/[^\s\"'<>|\)\]\u3002\uff0c\uff1b\uff1a]*")
 
 _STATE_LOCK = threading.RLock()
 _REMOTE_CACHE: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
 _CLOUD_VERSIONS: dict[tuple[str, str], int] = {}
-_UPLOADED_SHA_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
-_UPLOADED_THREAD_SHAS: dict[tuple[str, str], set[str]] = {}
+_UPLOADED_SHA_CACHE: dict[tuple[str, str, str], dict[str, Any]] = {}
 
 
 def _utc_now_iso() -> str:
@@ -134,7 +138,6 @@ def _safe_file_name(raw: Any, fallback: str = "preview.webp") -> str:
     text = str(raw or "").strip().replace("\x00", "")
     if not text:
         return fallback
-    # Strip any Windows or POSIX directory components safely
     parts = re.split(r"[\\/]+", text)
     name = parts[-1] if parts else ""
     name = re.sub(r"^[A-Za-z]:", "", name)
@@ -156,18 +159,55 @@ def _sniff_image_magic(raw: bytes) -> str | None:
     return None
 
 
+def _is_link_or_junction(p: Path) -> bool:
+    try:
+        if p.is_symlink():
+            return True
+    except OSError:
+        return True
+    is_junc = getattr(p, "is_junction", None)
+    if callable(is_junc):
+        try:
+            if is_junc():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _assert_safe_preview_path(path: Path) -> Path:
+    if ".." in path.parts or "\x00" in str(path):
+        raise ValueError("Unsafe preview source path")
+    if _is_link_or_junction(path) or _is_link_or_junction(path.parent):
+        raise ValueError("Refusing symlink or junction preview source")
+    try:
+        out_root = Path(_paths_mod.get_writable_output_dir()).resolve()
+        abs_p = path.absolute()
+        if abs_p != out_root and abs_p.is_relative_to(out_root):
+            cur = out_root
+            for part in abs_p.relative_to(out_root).parts:
+                cur = cur / part
+                if _is_link_or_junction(cur):
+                    raise ValueError("Refusing symlink or junction inside output directory")
+    except ValueError:
+        raise
+    except OSError:
+        pass
+    if not path.is_file():
+        raise FileNotFoundError(f"Preview source file not found: {path.name}")
+    return path
+
+
 def encode_webp_preview(src_path: Path) -> tuple[bytes, int, int, str]:
-    """Encode an image on disk into a WebP preview (`<= 1280px` long edge, `<= 512 KB`).
+    """Encode a verified non-symlink image into WebP preview (`<= 1280px` long edge, `<= 512 KB`).
 
     Returns `(webp_bytes, width, height, sha256_hex)`.
     """
-    path = Path(src_path)
-    if not path.is_file():
-        raise FileNotFoundError(f"Preview source file not found: {path.name}")
+    path = _assert_safe_preview_path(Path(src_path))
 
     with Image.open(path) as raw_im:
         im = ImageOps.exif_transpose(raw_im)
-        has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
+        has_alpha = im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info)
         work = im.convert("RGBA" if has_alpha else "RGB")
 
     def _fit_edge(img: Image.Image, max_edge: int) -> Image.Image:
@@ -220,6 +260,7 @@ def encode_webp_preview(src_path: Path) -> tuple[bytes, int, int, str]:
 
 
 def _sanitize_citations(raw_citations: Any) -> list[dict[str, Any]]:
+    """Serialize citations strictly matching `chat-storage.ts` allowlist (`title, url, uri, snippet, source, index`)."""
     if not isinstance(raw_citations, list):
         return []
     out: list[dict[str, Any]] = []
@@ -228,17 +269,21 @@ def _sanitize_citations(raw_citations: Any) -> list[dict[str, Any]]:
             continue
         clean: dict[str, Any] = {}
         if item.get("source"):
-            clean["source"] = _scrub_text(item.get("source"), max_len=240).strip()
+            clean["source"] = _scrub_text(item.get("source"), max_len=200).strip()
         if item.get("title"):
-            clean["title"] = _scrub_text(item.get("title"), max_len=240).strip()
-        if item.get("content"):
-            clean["content"] = _scrub_text(item.get("content"), max_len=1200).strip()
-        score = item.get("score")
-        if isinstance(score, (int, float)) and not isinstance(score, bool):
-            clean["score"] = round(float(score), 4)
+            clean["title"] = _scrub_text(item.get("title"), max_len=300).strip()
+        raw_snippet = item.get("snippet") if item.get("snippet") is not None else item.get("content")
+        if raw_snippet:
+            clean["snippet"] = _scrub_text(raw_snippet, max_len=1000).strip()
         raw_url = str(item.get("url") or "").strip()
         if raw_url.startswith(("https://", "http://")):
-            clean["url"] = raw_url[:500]
+            clean["url"] = raw_url[:1000]
+        raw_uri = str(item.get("uri") or "").strip()
+        if raw_uri.startswith(("https://", "http://")):
+            clean["uri"] = raw_uri[:1000]
+        idx = item.get("index")
+        if isinstance(idx, int) and not isinstance(idx, bool):
+            clean["index"] = idx
         if clean:
             out.append(clean)
     return out
@@ -397,7 +442,6 @@ def sanitize_studio_session_for_cloud(
     clean_title = _scrub_text(session.get("title") or "桌面画室", max_len=60).strip() or "桌面画室"
     clean_proj_name = _scrub_text(project_name or clean_pid, max_len=80).strip()
 
-    # Whitelisted style_anchor metadata (no image_path / image_url local paths)
     style_anchor_out: dict[str, str] | None = None
     raw_anchor = session.get("style_anchor")
     if isinstance(raw_anchor, dict):
@@ -430,6 +474,7 @@ def sanitize_studio_session_for_cloud(
         model_id = _scrub_text(turn.get("model") or inferred_model, max_len=80).strip()
         model_label = _scrub_text(turn.get("model_label") or "", max_len=80).strip()
         image_size = _scrub_text(turn.get("image_size") or turn.get("resolution") or "", max_len=24).strip()
+        video_resolution = image_size if kind == "video" else ""
         aspect_ratio = _scrub_text(turn.get("aspect_ratio") or "", max_len=24).strip()
         charged_yuan = _scrub_text(turn.get("charged_yuan") or "", max_len=24).strip()
 
@@ -472,11 +517,10 @@ def sanitize_studio_session_for_cloud(
                 "attachments": clean_atts,
                 "studio_meta": {
                     "studio_mode": mode,
-                    "kind": kind,
                     "model": model_id,
-                    "model_label": model_label,
                     "status": normalized_status,
                     "image_size": image_size,
+                    "resolution": video_resolution,
                     "aspect_ratio": aspect_ratio,
                     "duration_sec": duration_sec,
                     "strict_gis_anchor": bool(turn.get("strict_gis_anchor", False)),
@@ -575,7 +619,6 @@ def merge_messages_by_id(
             else:
                 winner = dict(existing)
                 loser = item
-            # Never lose attachment references when both sides reached same status
             if _message_status_rank(winner) == _message_status_rank(loser):
                 w_atts = winner.get("attachments") if isinstance(winner.get("attachments"), list) else []
                 l_atts = loser.get("attachments") if isinstance(loser.get("attachments"), list) else []
@@ -614,9 +657,19 @@ def cloud_messages_to_copilot_history(messages: list[dict[str, Any]]) -> list[di
             "created_at": str(msg.get("created_at") or "").strip(),
             "cloud_synced": True,
         }
-        cits = msg.get("citations")
-        if isinstance(cits, list) and cits:
-            entry["citations"] = cits
+        raw_cits = msg.get("citations")
+        if isinstance(raw_cits, list) and raw_cits:
+            restored_cits: list[dict[str, Any]] = []
+            for cit in raw_cits:
+                if not isinstance(cit, dict):
+                    continue
+                c_out = dict(cit)
+                snippet_or_content = cit.get("content") or cit.get("snippet")
+                if snippet_or_content:
+                    c_out["content"] = str(snippet_or_content)
+                restored_cits.append(c_out)
+            if restored_cits:
+                entry["citations"] = restored_cits
         out.append(entry)
     return out
 
@@ -633,11 +686,18 @@ def remote_thread_to_studio_session(
     origin_device_id = str(thread.get("origin_device_id") or "").strip()
     session_meta = thread.get("session_meta") if isinstance(thread.get("session_meta"), dict) else {}
 
+    expired_ids = {
+        str(a.get("id") or "").strip()
+        for a in (thread.get("attachments") or [])
+        if isinstance(a, dict) and a.get("expired") is True and a.get("id")
+    }
+
     style_anchor_out: dict[str, Any] | None = None
     raw_anchor = session_meta.get("style_anchor")
     if isinstance(raw_anchor, dict):
         att_id = str(raw_anchor.get("attachment_id") or "").strip()
-        anchor_url = f"/api/urban-draw/chat-sync/attachments/{att_id}" if ATT_ID_RE.fullmatch(att_id) else ""
+        valid_anchor_att = ATT_ID_RE.fullmatch(att_id) is not None and att_id not in expired_ids
+        anchor_url = f"/api/urban-draw/chat-sync/attachments/{att_id}" if valid_anchor_att else ""
         style_anchor_out = {
             "turn_id": str(raw_anchor.get("turn_id") or ""),
             "image_path": "",
@@ -660,7 +720,7 @@ def remote_thread_to_studio_session(
             if not isinstance(att, dict):
                 continue
             aid = str(att.get("id") or "").strip()
-            if not ATT_ID_RE.fullmatch(aid):
+            if not ATT_ID_RE.fullmatch(aid) or aid in expired_ids:
                 continue
             kind = str(att.get("kind") or "")
             if kind == "generated_image" and not primary_att_id:
@@ -670,21 +730,32 @@ def remote_thread_to_studio_session(
             elif not primary_att_id and kind in ("upload_image", "video_poster"):
                 primary_att_id = aid
 
-        turn_kind = "video" if (smeta.get("kind") == "video" or smeta.get("has_local_video")) else "image"
+        is_video = bool(
+            smeta.get("kind") == "video"
+            or smeta.get("has_local_video")
+            or str(smeta.get("resolution") or "").strip()
+        )
+        turn_kind = "video" if is_video else "image"
+        spec_label = str(smeta.get("spec_label") or "").strip()
+        spec_first = spec_label.split(" · ")[0].strip() if spec_label else ""
+        model_id = str(smeta.get("model") or thread.get("model") or "").strip()
+        model_label = str(smeta.get("model_label") or spec_first or model_id).strip()
+        video_res = str(smeta.get("resolution") or smeta.get("image_size") or "").strip()
+
         turn_obj: dict[str, Any] = {
             "id": str(msg.get("id") or "").strip(),
             "kind": turn_kind,
             "mode": str(smeta.get("studio_mode") or "generate"),
             "project_id": project_id,
-            "model": str(smeta.get("model") or thread.get("model") or ""),
-            "model_label": str(smeta.get("model_label") or ""),
+            "model": model_id,
+            "model_label": model_label,
             "prompt": str(msg.get("text") or ""),
-            "image_size": str(smeta.get("image_size") or ""),
+            "image_size": str(smeta.get("image_size") or video_res),
             "aspect_ratio": str(smeta.get("aspect_ratio") or ""),
             "strict_gis_anchor": bool(smeta.get("strict_gis_anchor", False)),
             "layer_count": int(smeta.get("layer_count") or 0),
             "has_svg": bool(smeta.get("has_svg", False)),
-            "has_local_video": bool(smeta.get("has_local_video", turn_kind == "video")),
+            "has_local_video": bool(smeta.get("has_local_video", is_video)),
             "origin_device_id": str(smeta.get("origin_device_id") or origin_device_id),
             "charged_yuan": str(msg.get("charged_yuan") or ""),
             "citations": msg.get("citations") if isinstance(msg.get("citations"), list) else [],
@@ -694,8 +765,8 @@ def remote_thread_to_studio_session(
             "cloud_synced": True,
             "local_asset_available": False,
         }
-        if turn_kind == "video":
-            turn_obj["resolution"] = str(smeta.get("image_size") or "")
+        if is_video:
+            turn_obj["resolution"] = video_res
             turn_obj["duration_sec"] = int(smeta.get("duration_sec") or 0)
         if before_att_id:
             turn_obj["source_before_url"] = f"/api/urban-draw/chat-sync/attachments/{before_att_id}"
@@ -724,22 +795,44 @@ def remote_thread_to_studio_session(
 
 
 def _extract_thread_detail(raw: dict[str, Any]) -> dict[str, Any]:
-    """Normalize server `GET /api/chats/:id` payload across flat or nested shapes."""
+    """Normalize server `GET /api/chats/:id` payload, overlaying authoritative D1 `thread` fields."""
     if not isinstance(raw, dict):
         return {}
     nested_thread = raw.get("thread") if isinstance(raw.get("thread"), dict) else {}
     nested_payload = (
-        raw.get("payload")
-        if isinstance(raw.get("payload"), dict)
-        else (raw.get("data") if isinstance(raw.get("data"), dict) else {})
+        raw.get("data")
+        if isinstance(raw.get("data"), dict)
+        else (raw.get("payload") if isinstance(raw.get("payload"), dict) else {})
     )
+
     merged: dict[str, Any] = {}
-    merged.update(nested_thread)
+    # 1. Start with decompressed R2 payload (`data` / `payload`)
     merged.update(nested_payload)
+    # 2. Overlay flat top-level fields for legacy/test responses
     for k, v in raw.items():
-        if k not in ("thread", "payload", "data", "status"):
+        if k not in ("thread", "payload", "data", "status", "attachments"):
             merged[k] = v
-    if "messages" not in merged:
+    # 3. Overlay authoritative D1 `thread` metadata (e.g., PATCH-renamed `title`, `version`, `updated_at`)
+    for auth_key in (
+        "id",
+        "channel",
+        "project_id",
+        "origin_device_id",
+        "title",
+        "model",
+        "version",
+        "created_at",
+        "updated_at",
+        "expires_at",
+    ):
+        if auth_key in nested_thread and nested_thread[auth_key] is not None:
+            merged[auth_key] = nested_thread[auth_key]
+    # 4. Preserve top-level `attachments` metadata list (carrying `expired: bool`)
+    if isinstance(raw.get("attachments"), list):
+        merged["attachments"] = raw["attachments"]
+    elif "attachments" not in merged:
+        merged["attachments"] = []
+    if not isinstance(merged.get("messages"), list):
         if isinstance(nested_payload.get("messages"), list):
             merged["messages"] = nested_payload["messages"]
         elif isinstance(nested_thread.get("messages"), list):
@@ -753,9 +846,11 @@ class ChatSyncCoordinator:
     """Bounded non-blocking sync engine with 409 merge, WebP preview uploads, and account isolation."""
 
     def __init__(self) -> None:
-        self._queue: queue.Queue[tuple[str, str, str]] = queue.Queue(maxsize=SYNC_QUEUE_MAXSIZE)
+        self._queue: queue.Queue[int] = queue.Queue(maxsize=SYNC_QUEUE_MAXSIZE)
         self._jobs_lock = threading.Lock()
-        self._pending_jobs: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._seq_counter = 0
+        self._pending_jobs: dict[int, dict[str, Any]] = {}
+        self._latest_slot: dict[tuple[str, str], tuple[int, str]] = {}
         self._active_count = 0
         self._idle_event = threading.Event()
         self._idle_event.set()
@@ -776,9 +871,14 @@ class ChatSyncCoordinator:
 
     def _worker_loop(self) -> None:
         while True:
-            key = self._queue.get()
+            seq = self._queue.get()
             with self._jobs_lock:
-                job = self._pending_jobs.pop(key, None)
+                job = self._pending_jobs.pop(seq, None)
+                if job is not None:
+                    slot_key = (str(job.get("channel") or ""), str(job.get("thread_id") or ""))
+                    cur_slot = self._latest_slot.get(slot_key)
+                    if cur_slot is not None and cur_slot[0] == seq:
+                        self._latest_slot.pop(slot_key, None)
                 self._active_count += 1
                 self._idle_event.clear()
             try:
@@ -795,39 +895,78 @@ class ChatSyncCoordinator:
 
     def _execute_job(self, job: dict[str, Any]) -> None:
         op = job.get("op")
+        exp_epoch = job.get("expected_epoch")
+        exp_ak = job.get("expected_account_key")
         if op == "push_copilot":
             self.sync_copilot_session_now(
                 str(job.get("project_id") or ""),
                 job.get("messages") or [],
                 title=str(job.get("title") or ""),
+                expected_epoch=exp_epoch,
+                expected_account_key=exp_ak,
             )
         elif op == "delete_copilot":
-            self.delete_thread("desktop_copilot", copilot_thread_id(str(job.get("project_id") or "")))
+            self.delete_thread(
+                "desktop_copilot",
+                copilot_thread_id(str(job.get("project_id") or "")),
+                expected_epoch=exp_epoch,
+                expected_account_key=exp_ak,
+            )
         elif op == "push_studio":
             self.sync_studio_session_now(
                 job.get("session") or {},
                 project_id=str(job.get("project_id") or ""),
+                expected_epoch=exp_epoch,
+                expected_account_key=exp_ak,
             )
         elif op == "delete_studio":
-            self.delete_thread("desktop_studio", studio_thread_id(str(job.get("session_id") or "")))
+            self.delete_thread(
+                "desktop_studio",
+                studio_thread_id(str(job.get("session_id") or "")),
+                expected_epoch=exp_epoch,
+                expected_account_key=exp_ak,
+            )
 
-    def _enqueue_job(self, key: tuple[str, str, str], job: dict[str, Any]) -> bool:
+    def _enqueue_job(self, op_kind: str, channel: str, thread_id: str, job: dict[str, Any]) -> bool:
+        """Enqueue job preserving exact `delete -> push` ordering while coalescing consecutive same-op updates."""
         self._ensure_worker_started()
+        slot_key = (channel, thread_id)
+        enriched = {**job, "channel": channel, "thread_id": thread_id}
+
         with self._jobs_lock:
-            already_queued = key in self._pending_jobs
-            self._pending_jobs[key] = job
+            existing = self._latest_slot.get(slot_key)
+            if existing is not None:
+                prev_seq, prev_op = existing
+                if prev_seq in self._pending_jobs:
+                    if prev_op == op_kind:
+                        # Coalesce consecutive identical ops (e.g., push -> push) in place
+                        self._pending_jobs[prev_seq] = enriched
+                        self._idle_event.clear()
+                        return True
+                    if op_kind == "delete" and prev_op == "push":
+                        # Delete supersedes any unsent pre-delete push
+                        self._pending_jobs.pop(prev_seq, None)
+                    # Note: if op_kind == "push" and prev_op == "delete", DO NOT coalesce;
+                    # append a fresh sequence slot AFTER the delete so DELETE executes before PUT!
+
+            self._seq_counter += 1
+            seq = self._seq_counter
+            self._pending_jobs[seq] = enriched
+            self._latest_slot[slot_key] = (seq, op_kind)
             self._idle_event.clear()
-            if already_queued:
-                return True
+
         try:
-            self._queue.put_nowait(key)
+            self._queue.put_nowait(seq)
             return True
         except queue.Full:
             with self._jobs_lock:
-                self._pending_jobs.pop(key, None)
+                self._pending_jobs.pop(seq, None)
+                cur = self._latest_slot.get(slot_key)
+                if cur is not None and cur[0] == seq:
+                    self._latest_slot.pop(slot_key, None)
                 if self._active_count == 0 and self._queue.empty() and not self._pending_jobs:
                     self._idle_event.set()
-            logger.warning("Cloud chat sync queue full (maxsize=%d); coalescing skipped for %s", SYNC_QUEUE_MAXSIZE, key)
+            logger.warning("Cloud chat sync queue full (maxsize=%d); skipped %s/%s", SYNC_QUEUE_MAXSIZE, channel, thread_id)
             return False
 
     def flush_sync_queue(self, timeout: float = 5.0) -> bool:
@@ -845,6 +984,7 @@ class ChatSyncCoordinator:
     def clear_pending_jobs(self) -> None:
         with self._jobs_lock:
             self._pending_jobs.clear()
+            self._latest_slot.clear()
             while True:
                 try:
                     self._queue.get_nowait()
@@ -854,7 +994,13 @@ class ChatSyncCoordinator:
             if self._active_count == 0:
                 self._idle_event.set()
 
-    def _check_auth(self, *, write: bool) -> dict[str, Any] | None:
+    def _verify_auth_guard(
+        self,
+        *,
+        write: bool,
+        expected_epoch: int | None = None,
+        expected_account_key: str | None = None,
+    ) -> dict[str, Any] | None:
         ctx = urban_draw.get_chat_sync_auth_context()
         if not ctx.get("enabled") or not ctx.get("authorized"):
             return None
@@ -864,7 +1010,14 @@ class ChatSyncCoordinator:
         account_key = str(ctx.get("account_key") or "").strip()
         if not token.startswith("ud_dev_") or not ACCOUNT_KEY_RE.fullmatch(account_key):
             return None
+        if expected_epoch is not None and int(ctx.get("epoch") or -1) != expected_epoch:
+            return None
+        if expected_account_key is not None and account_key != expected_account_key:
+            return None
         return ctx
+
+    def _check_auth(self, *, write: bool) -> dict[str, Any] | None:
+        return self._verify_auth_guard(write=write)
 
     def upload_preview_attachment(
         self,
@@ -875,10 +1028,16 @@ class ChatSyncCoordinator:
         message_id: str = "",
         file_name: str = "",
         ctx: dict[str, Any] | None = None,
+        expected_epoch: int | None = None,
+        expected_account_key: str | None = None,
     ) -> dict[str, Any] | None:
-        """Encode WebP preview and upload via `POST /api/chats/{tid}/attachments` with local sha256 dedup."""
-        auth = ctx or self._check_auth(write=True)
-        if not auth or not THREAD_ID_RE.fullmatch(thread_id):
+        """Encode WebP preview and upload via `POST /api/chats/{tid}/attachments` with per-thread sha256 dedup."""
+        if not THREAD_ID_RE.fullmatch(thread_id):
+            return None
+        guard_epoch = expected_epoch if expected_epoch is not None else (int(ctx["epoch"]) if ctx else None)
+        guard_ak = expected_account_key if expected_account_key is not None else (str(ctx["account_key"]) if ctx else None)
+        auth = self._verify_auth_guard(write=True, expected_epoch=guard_epoch, expected_account_key=guard_ak)
+        if not auth:
             return None
 
         account_key = str(auth["account_key"])
@@ -893,10 +1052,10 @@ class ChatSyncCoordinator:
         if not safe_name.lower().endswith(".webp"):
             safe_name = f"{Path(safe_name).stem or 'preview'}.webp"
 
+        cache_key = (account_key, thread_id, sha256_hex)
         with _STATE_LOCK:
-            cached = _UPLOADED_SHA_CACHE.get((account_key, sha256_hex))
+            cached = _UPLOADED_SHA_CACHE.get(cache_key)
             if cached is not None:
-                _UPLOADED_THREAD_SHAS.setdefault((account_key, thread_id), set()).add(sha256_hex)
                 return {
                     "id": cached["id"],
                     "kind": kind,
@@ -905,13 +1064,18 @@ class ChatSyncCoordinator:
                     "height": cached.get("height", height),
                 }
 
+        # Re-verify auth guard immediately before outbound network call
+        live_auth = self._verify_auth_guard(write=True, expected_epoch=start_epoch, expected_account_key=account_key)
+        if not live_auth:
+            return None
+
         import httpx
 
         try:
             resp = urban_draw.upstream_chat_request(
                 "POST",
                 f"/api/chats/{thread_id}/attachments",
-                token=auth["token"],
+                token=live_auth["token"],
                 files={"file": (safe_name, webp_bytes, "image/webp")},
                 data={
                     "kind": kind,
@@ -949,11 +1113,9 @@ class ChatSyncCoordinator:
             "width": int(att_obj.get("width") or width),
             "height": int(att_obj.get("height") or height),
         }
-        cur_ctx = urban_draw.get_chat_sync_auth_context()
-        if cur_ctx.get("epoch") == start_epoch and cur_ctx.get("account_key") == account_key:
+        if self._verify_auth_guard(write=False, expected_epoch=start_epoch, expected_account_key=account_key):
             with _STATE_LOCK:
-                _UPLOADED_SHA_CACHE[(account_key, sha256_hex)] = dict(summary)
-                _UPLOADED_THREAD_SHAS.setdefault((account_key, thread_id), set()).add(sha256_hex)
+                _UPLOADED_SHA_CACHE[cache_key] = dict(summary)
         return summary
 
     def push_thread_with_conflict_retry(
@@ -963,24 +1125,31 @@ class ChatSyncCoordinator:
         payload: dict[str, Any],
         *,
         expected_version: int | None = None,
+        expected_epoch: int | None = None,
+        expected_account_key: str | None = None,
     ) -> dict[str, Any] | None:
         """Push a sanitized thread snapshot via `PUT /api/chats/{tid}`, retrying once on `409`."""
         if channel not in VALID_CHANNELS or not THREAD_ID_RE.fullmatch(thread_id):
             return None
-        auth = self._check_auth(write=True)
+        auth = self._verify_auth_guard(
+            write=True,
+            expected_epoch=expected_epoch,
+            expected_account_key=expected_account_key,
+        )
         if not auth:
             return None
 
         account_key = str(auth["account_key"])
         start_epoch = int(auth["epoch"])
-        token = str(auth["token"])
 
         with _STATE_LOCK:
             ver = expected_version if expected_version is not None else _CLOUD_VERSIONS.get((account_key, thread_id))
 
-        body = dict(payload)
-        if ver is not None:
-            body["expected_version"] = int(ver)
+        # Send `expected_version: 0` when local version is unknown so an existing cloud thread
+        # triggers a lossless `409 VERSION_CONFLICT` pull + union merge instead of silent overwrite.
+        committed_payload = dict(payload)
+        body = dict(committed_payload)
+        body["expected_version"] = int(ver) if ver is not None else 0
 
         import httpx
 
@@ -988,7 +1157,7 @@ class ChatSyncCoordinator:
             resp = urban_draw.upstream_chat_request(
                 "PUT",
                 f"/api/chats/{thread_id}",
-                token=token,
+                token=str(auth["token"]),
                 json_body=body,
                 timeout=UPSTREAM_SYNC_TIMEOUT_SEC,
             )
@@ -1005,12 +1174,19 @@ class ChatSyncCoordinator:
             except Exception:
                 pass
 
-            # Pull latest cloud snapshot, merge deterministically by id, and retry ONCE
+            live_auth = self._verify_auth_guard(
+                write=True,
+                expected_epoch=start_epoch,
+                expected_account_key=account_key,
+            )
+            if not live_auth:
+                return None
+
             try:
                 latest_resp = urban_draw.upstream_chat_request(
                     "GET",
                     f"/api/chats/{thread_id}",
-                    token=token,
+                    token=str(live_auth["token"]),
                     timeout=UPSTREAM_SYNC_TIMEOUT_SEC,
                 )
             except (httpx.HTTPError, ValueError) as exc:
@@ -1032,14 +1208,38 @@ class ChatSyncCoordinator:
             local_msgs = payload.get("messages") if isinstance(payload.get("messages"), list) else []
             merged_msgs = merge_messages_by_id(local_msgs, cloud_msgs)
 
-            retry_body = _bound_payload_json({**payload, "messages": merged_msgs})
+            merged_session_meta = dict(payload.get("session_meta") or {})
+            latest_session_meta = (
+                latest_detail.get("session_meta")
+                if isinstance(latest_detail.get("session_meta"), dict)
+                else {}
+            )
+            if not merged_session_meta.get("style_anchor") and latest_session_meta.get("style_anchor"):
+                merged_session_meta["style_anchor"] = dict(latest_session_meta["style_anchor"])
+
+            committed_payload = _bound_payload_json(
+                {
+                    **payload,
+                    **({"session_meta": merged_session_meta} if merged_session_meta else {}),
+                    "messages": merged_msgs,
+                }
+            )
+            retry_body = dict(committed_payload)
             retry_body["expected_version"] = latest_version
+
+            live_auth_retry = self._verify_auth_guard(
+                write=True,
+                expected_epoch=start_epoch,
+                expected_account_key=account_key,
+            )
+            if not live_auth_retry:
+                return None
 
             try:
                 resp = urban_draw.upstream_chat_request(
                     "PUT",
                     f"/api/chats/{thread_id}",
-                    token=token,
+                    token=str(live_auth_retry["token"]),
                     json_body=retry_body,
                     timeout=UPSTREAM_SYNC_TIMEOUT_SEC,
                 )
@@ -1058,15 +1258,30 @@ class ChatSyncCoordinator:
         if not isinstance(res_data, dict):
             res_data = {"status": "ok"}
 
-        new_ver = res_data.get("version")
-        if new_ver is None and isinstance(res_data.get("thread"), dict):
-            new_ver = res_data["thread"].get("version")
+        thread_meta = res_data.get("thread") if isinstance(res_data.get("thread"), dict) else {}
+        new_ver = thread_meta.get("version") if thread_meta.get("version") is not None else res_data.get("version")
 
-        cur_ctx = urban_draw.get_chat_sync_auth_context()
-        if cur_ctx.get("epoch") == start_epoch and cur_ctx.get("account_key") == account_key:
+        if self._verify_auth_guard(write=False, expected_epoch=start_epoch, expected_account_key=account_key):
             with _STATE_LOCK:
                 if isinstance(new_ver, int) and new_ver >= 1:
                     _CLOUD_VERSIONS[(account_key, thread_id)] = new_ver
+                existing_cache = _REMOTE_CACHE.get(account_key, {}).get(channel, {}).get(thread_id)
+                updated_cache = dict(committed_payload)
+                updated_cache["id"] = thread_id
+                updated_cache["channel"] = channel
+                if isinstance(new_ver, int) and new_ver >= 1:
+                    updated_cache["version"] = new_ver
+                if thread_meta.get("title"):
+                    updated_cache["title"] = thread_meta["title"]
+                if thread_meta.get("updated_at"):
+                    updated_cache["updated_at"] = thread_meta["updated_at"]
+                if thread_meta.get("created_at"):
+                    updated_cache["created_at"] = thread_meta["created_at"]
+                if thread_meta.get("origin_device_id"):
+                    updated_cache["origin_device_id"] = thread_meta["origin_device_id"]
+                if existing_cache and isinstance(existing_cache.get("attachments"), list):
+                    updated_cache.setdefault("attachments", existing_cache["attachments"])
+                _REMOTE_CACHE.setdefault(account_key, {}).setdefault(channel, {})[thread_id] = updated_cache
                 self._last_sync_at = _utc_now_iso()
         return res_data
 
@@ -1074,13 +1289,12 @@ class ChatSyncCoordinator:
         """Pull cloud thread list + details for `(channel, project_id)` into `_REMOTE_CACHE[account_key]`."""
         if channel not in VALID_CHANNELS:
             return []
-        auth = self._check_auth(write=False)
+        auth = self._verify_auth_guard(write=False)
         if not auth:
             return []
 
         account_key = str(auth["account_key"])
         start_epoch = int(auth["epoch"])
-        token = str(auth["token"])
         clean_pid = _safe_project_id(project_id)
 
         params: dict[str, Any] = {"channel": channel, "limit": 50}
@@ -1093,7 +1307,7 @@ class ChatSyncCoordinator:
             list_resp = urban_draw.upstream_chat_request(
                 "GET",
                 "/api/chats",
-                token=token,
+                token=str(auth["token"]),
                 params=params,
                 timeout=UPSTREAM_SYNC_TIMEOUT_SEC,
             )
@@ -1129,14 +1343,25 @@ class ChatSyncCoordinator:
                 existing_cached = _REMOTE_CACHE.get(account_key, {}).get(channel, {}).get(tid)
                 existing_ver = _CLOUD_VERSIONS.get((account_key, tid))
             if existing_cached is not None and isinstance(sum_ver, int) and existing_ver == sum_ver:
+                # Overlay authoritative summary title in case a lightweight PATCH renamed it without bumping version
+                if summary.get("title"):
+                    existing_cached = {**existing_cached, "title": summary["title"]}
                 pulled.append(dict(existing_cached))
                 continue
+
+            live_auth = self._verify_auth_guard(
+                write=False,
+                expected_epoch=start_epoch,
+                expected_account_key=account_key,
+            )
+            if not live_auth:
+                return []
 
             try:
                 det_resp = urban_draw.upstream_chat_request(
                     "GET",
                     f"/api/chats/{tid}",
-                    token=token,
+                    token=str(live_auth["token"]),
                     timeout=UPSTREAM_SYNC_TIMEOUT_SEC,
                 )
             except (httpx.HTTPError, ValueError) as exc:
@@ -1165,8 +1390,11 @@ class ChatSyncCoordinator:
                 detail["title"] = summary["title"]
             ver_val = detail.get("version") if isinstance(detail.get("version"), int) else sum_ver
 
-            cur_ctx = urban_draw.get_chat_sync_auth_context()
-            if cur_ctx.get("epoch") != start_epoch or cur_ctx.get("account_key") != account_key:
+            if not self._verify_auth_guard(
+                write=False,
+                expected_epoch=start_epoch,
+                expected_account_key=account_key,
+            ):
                 return []
 
             with _STATE_LOCK:
@@ -1175,22 +1403,37 @@ class ChatSyncCoordinator:
                     _CLOUD_VERSIONS[(account_key, tid)] = ver_val
             pulled.append(dict(detail))
 
-        cur_ctx = urban_draw.get_chat_sync_auth_context()
-        if cur_ctx.get("epoch") != start_epoch or cur_ctx.get("account_key") != account_key:
+        if not self._verify_auth_guard(
+            write=False,
+            expected_epoch=start_epoch,
+            expected_account_key=account_key,
+        ):
             return []
 
         with _STATE_LOCK:
             self._last_sync_at = _utc_now_iso()
         return pulled
 
-    def delete_thread(self, channel: str, thread_id: str) -> bool:
+    def delete_thread(
+        self,
+        channel: str,
+        thread_id: str,
+        *,
+        expected_epoch: int | None = None,
+        expected_account_key: str | None = None,
+    ) -> bool:
         """Delete a thread on cloud storage and purge local cache entries for it."""
         if channel not in VALID_CHANNELS or not THREAD_ID_RE.fullmatch(thread_id):
             return False
-        auth = self._check_auth(write=True)
+        auth = self._verify_auth_guard(
+            write=True,
+            expected_epoch=expected_epoch,
+            expected_account_key=expected_account_key,
+        )
         if not auth:
             return False
         account_key = str(auth["account_key"])
+        start_epoch = int(auth["epoch"])
 
         import httpx
 
@@ -1198,19 +1441,19 @@ class ChatSyncCoordinator:
             resp = urban_draw.upstream_chat_request(
                 "DELETE",
                 f"/api/chats/{thread_id}",
-                token=auth["token"],
+                token=str(auth["token"]),
                 timeout=UPSTREAM_SYNC_TIMEOUT_SEC,
             )
         except (httpx.HTTPError, ValueError) as exc:
             logger.warning("Cloud thread delete failed (%s/%s): %s", channel, thread_id, exc)
             return False
 
-        with _STATE_LOCK:
-            _REMOTE_CACHE.get(account_key, {}).get(channel, {}).pop(thread_id, None)
-            _CLOUD_VERSIONS.pop((account_key, thread_id), None)
-            shas = _UPLOADED_THREAD_SHAS.pop((account_key, thread_id), set())
-            for sha in shas:
-                _UPLOADED_SHA_CACHE.pop((account_key, sha), None)
+        if self._verify_auth_guard(write=False, expected_epoch=start_epoch, expected_account_key=account_key):
+            with _STATE_LOCK:
+                _REMOTE_CACHE.get(account_key, {}).get(channel, {}).pop(thread_id, None)
+                _CLOUD_VERSIONS.pop((account_key, thread_id), None)
+                for key in [k for k in _UPLOADED_SHA_CACHE if k[0] == account_key and k[1] == thread_id]:
+                    _UPLOADED_SHA_CACHE.pop(key, None)
         return resp.status_code in (200, 204, 404)
 
     def sync_copilot_session_now(
@@ -1219,10 +1462,18 @@ class ChatSyncCoordinator:
         messages: list[dict[str, Any]],
         *,
         title: str = "",
+        expected_epoch: int | None = None,
+        expected_account_key: str | None = None,
     ) -> dict[str, Any] | None:
-        auth = self._check_auth(write=True)
+        auth = self._verify_auth_guard(
+            write=True,
+            expected_epoch=expected_epoch,
+            expected_account_key=expected_account_key,
+        )
         if not auth:
             return None
+        account_key = str(auth["account_key"])
+        start_epoch = int(auth["epoch"])
         tid = copilot_thread_id(project_id)
         payload = sanitize_copilot_session_for_cloud(
             project_id,
@@ -1230,17 +1481,36 @@ class ChatSyncCoordinator:
             title=title,
             device_id=str(auth.get("device_id") or ""),
         )
-        return self.push_thread_with_conflict_retry("desktop_copilot", tid, payload)
+        with _STATE_LOCK:
+            cached = _REMOTE_CACHE.get(account_key, {}).get("desktop_copilot", {}).get(tid)
+        if isinstance(cached, dict) and isinstance(cached.get("messages"), list):
+            payload["messages"] = merge_messages_by_id(payload.get("messages") or [], cached["messages"])
+            payload = _bound_payload_json(payload)
+        return self.push_thread_with_conflict_retry(
+            "desktop_copilot",
+            tid,
+            payload,
+            expected_epoch=start_epoch,
+            expected_account_key=account_key,
+        )
 
     def sync_studio_session_now(
         self,
         session: dict[str, Any],
         *,
         project_id: str = "",
+        expected_epoch: int | None = None,
+        expected_account_key: str | None = None,
     ) -> dict[str, Any] | None:
-        auth = self._check_auth(write=True)
+        auth = self._verify_auth_guard(
+            write=True,
+            expected_epoch=expected_epoch,
+            expected_account_key=expected_account_key,
+        )
         if not auth:
             return None
+        account_key = str(auth["account_key"])
+        start_epoch = int(auth["epoch"])
         sid = str(session.get("id") or "").strip()
         if not sid:
             return None
@@ -1267,7 +1537,8 @@ class ChatSyncCoordinator:
                             img_p,
                             kind="generated_image",
                             message_id=turn_id,
-                            ctx=auth,
+                            expected_epoch=start_epoch,
+                            expected_account_key=account_key,
                         )
                         if uploaded:
                             turn_atts.append(uploaded)
@@ -1280,7 +1551,8 @@ class ChatSyncCoordinator:
                             before_p,
                             kind="white_model_base",
                             message_id=turn_id,
-                            ctx=auth,
+                            expected_epoch=start_epoch,
+                            expected_account_key=account_key,
                         )
                         if uploaded_b:
                             turn_atts.append(uploaded_b)
@@ -1298,7 +1570,8 @@ class ChatSyncCoordinator:
                         anchor_p,
                         kind="style_anchor",
                         message_id=str(raw_anchor.get("turn_id") or ""),
-                        ctx=auth,
+                        expected_epoch=start_epoch,
+                        expected_account_key=account_key,
                     )
                     if uploaded_a:
                         att_map["__style_anchor__"] = uploaded_a["id"]
@@ -1309,7 +1582,23 @@ class ChatSyncCoordinator:
             str(auth.get("device_id") or ""),
             project_id=project_id,
         )
-        return self.push_thread_with_conflict_retry("desktop_studio", tid, payload)
+        with _STATE_LOCK:
+            cached = _REMOTE_CACHE.get(account_key, {}).get("desktop_studio", {}).get(tid)
+        if isinstance(cached, dict):
+            if isinstance(cached.get("messages"), list):
+                payload["messages"] = merge_messages_by_id(payload.get("messages") or [], cached["messages"])
+            cached_meta = cached.get("session_meta") if isinstance(cached.get("session_meta"), dict) else {}
+            if not (payload.get("session_meta") or {}).get("style_anchor") and cached_meta.get("style_anchor"):
+                payload.setdefault("session_meta", {})["style_anchor"] = dict(cached_meta["style_anchor"])
+            payload = _bound_payload_json(payload)
+
+        return self.push_thread_with_conflict_retry(
+            "desktop_studio",
+            tid,
+            payload,
+            expected_epoch=start_epoch,
+            expected_account_key=account_key,
+        )
 
     def enqueue_copilot_push(
         self,
@@ -1318,34 +1607,46 @@ class ChatSyncCoordinator:
         *,
         title: str = "",
     ) -> bool:
-        if not self._check_auth(write=True):
+        auth = self._verify_auth_guard(write=True)
+        if not auth:
             return False
         tid = copilot_thread_id(project_id)
         return self._enqueue_job(
-            ("push", "desktop_copilot", tid),
+            "push",
+            "desktop_copilot",
+            tid,
             {
                 "op": "push_copilot",
                 "project_id": project_id,
                 "messages": [dict(m) for m in messages if isinstance(m, dict)],
                 "title": title,
+                "expected_epoch": int(auth["epoch"]),
+                "expected_account_key": str(auth["account_key"]),
             },
         )
 
     def enqueue_copilot_delete(self, project_id: str) -> bool:
-        auth = self._check_auth(write=True)
-        tid = copilot_thread_id(project_id)
-        if auth:
-            with _STATE_LOCK:
-                _REMOTE_CACHE.get(str(auth["account_key"]), {}).get("desktop_copilot", {}).pop(tid, None)
-        else:
+        auth = self._verify_auth_guard(write=True)
+        if not auth:
             return False
+        tid = copilot_thread_id(project_id)
+        with _STATE_LOCK:
+            _REMOTE_CACHE.get(str(auth["account_key"]), {}).get("desktop_copilot", {}).pop(tid, None)
         return self._enqueue_job(
-            ("delete", "desktop_copilot", tid),
-            {"op": "delete_copilot", "project_id": project_id},
+            "delete",
+            "desktop_copilot",
+            tid,
+            {
+                "op": "delete_copilot",
+                "project_id": project_id,
+                "expected_epoch": int(auth["epoch"]),
+                "expected_account_key": str(auth["account_key"]),
+            },
         )
 
     def enqueue_studio_push(self, session: dict[str, Any], *, project_id: str = "") -> bool:
-        if not self._check_auth(write=True):
+        auth = self._verify_auth_guard(write=True)
+        if not auth:
             return False
         sid = str(session.get("id") or "").strip()
         if not sid:
@@ -1353,21 +1654,35 @@ class ChatSyncCoordinator:
         tid = studio_thread_id(sid)
         snapshot = json.loads(json.dumps(session, ensure_ascii=False))
         return self._enqueue_job(
-            ("push", "desktop_studio", tid),
-            {"op": "push_studio", "session": snapshot, "project_id": project_id},
+            "push",
+            "desktop_studio",
+            tid,
+            {
+                "op": "push_studio",
+                "session": snapshot,
+                "project_id": project_id,
+                "expected_epoch": int(auth["epoch"]),
+                "expected_account_key": str(auth["account_key"]),
+            },
         )
 
     def enqueue_studio_delete(self, session_id: str) -> bool:
-        auth = self._check_auth(write=True)
-        tid = studio_thread_id(session_id)
-        if auth:
-            with _STATE_LOCK:
-                _REMOTE_CACHE.get(str(auth["account_key"]), {}).get("desktop_studio", {}).pop(tid, None)
-        else:
+        auth = self._verify_auth_guard(write=True)
+        if not auth:
             return False
+        tid = studio_thread_id(session_id)
+        with _STATE_LOCK:
+            _REMOTE_CACHE.get(str(auth["account_key"]), {}).get("desktop_studio", {}).pop(tid, None)
         return self._enqueue_job(
-            ("delete", "desktop_studio", tid),
-            {"op": "delete_studio", "session_id": session_id},
+            "delete",
+            "desktop_studio",
+            tid,
+            {
+                "op": "delete_studio",
+                "session_id": session_id,
+                "expected_epoch": int(auth["epoch"]),
+                "expected_account_key": str(auth["account_key"]),
+            },
         )
 
     def get_cached_copilot_messages(self, project_id: str) -> list[dict[str, Any]]:
@@ -1425,12 +1740,11 @@ def clear_remote_cache() -> None:
         _REMOTE_CACHE.clear()
         _CLOUD_VERSIONS.clear()
         _UPLOADED_SHA_CACHE.clear()
-        _UPLOADED_THREAD_SHAS.clear()
         _COORDINATOR._last_sync_at = ""
     _COORDINATOR.clear_pending_jobs()
 
 
-# Register immediate cache invalidation whenever device session is disconnected or switched
+# Register immediate cache invalidation whenever device session is disconnected, revoked, or switched
 urban_draw.register_session_reset_listener(clear_remote_cache)
 
 
@@ -1465,7 +1779,7 @@ def get_chat_sync_status() -> dict[str, Any]:
 @router.post("/pull")
 def post_chat_sync_pull(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     """Manually pull `desktop_copilot` and `desktop_studio` cloud threads for the active account."""
-    ctx = _COORDINATOR._check_auth(write=False)
+    ctx = _COORDINATOR._verify_auth_guard(write=False)
     if not ctx:
         return {
             "status": "skipped",
@@ -1490,7 +1804,7 @@ def post_chat_sync_pull(payload: dict[str, Any] = Body(default_factory=dict)) ->
 
 @router.get("/attachments/{att_id}")
 def get_chat_sync_attachment(att_id: str) -> Response:
-    """Proxy a private cloud WebP/PNG/JPEG preview image authenticated via active `ud_dev_` session."""
+    """Stream-proxy a private cloud WebP/PNG/JPEG preview with strict 1 MB cap and `ud_dev_` auth."""
     clean_att = str(att_id or "").strip()
     if not ATT_ID_RE.fullmatch(clean_att):
         raise HTTPException(status_code=400, detail="无效的云端预览附件 ID")
@@ -1504,30 +1818,54 @@ def get_chat_sync_attachment(att_id: str) -> Response:
     import httpx
 
     try:
-        resp = urban_draw.upstream_chat_request(
+        with urban_draw.upstream_chat_stream(
             "GET",
             f"/api/chats/attachments/{clean_att}",
             token=token,
             headers={"Accept": "image/webp,image/png,image/jpeg"},
             timeout=UPSTREAM_SYNC_TIMEOUT_SEC,
-        )
+        ) as resp:
+            cur_ctx = urban_draw.get_chat_sync_auth_context()
+            if cur_ctx.get("epoch") != start_epoch or not cur_ctx.get("authorized"):
+                raise HTTPException(status_code=404, detail="登录状态已变更")
+
+            if resp.status_code in (401, 403, 404):
+                raise HTTPException(status_code=404, detail="云端预览不存在或已过期")
+            if 300 <= resp.status_code < 400 or resp.status_code != 200:
+                raise HTTPException(status_code=502, detail="云端预览接口返回异常状态")
+
+            raw_ct = str(resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            if raw_ct not in ALLOWED_PROXY_IMAGE_MIMES:
+                raise HTTPException(status_code=502, detail="云端预览返回了不受支持的媒体类型")
+
+            raw_cl = resp.headers.get("content-length")
+            if raw_cl is not None:
+                try:
+                    declared_len = int(str(raw_cl).strip())
+                except ValueError as exc:
+                    raise HTTPException(status_code=502, detail="云端预览响应长度无效") from exc
+                if declared_len < 0 or declared_len > MAX_PROXY_ATTACHMENT_BYTES:
+                    raise HTTPException(status_code=502, detail="云端预览体积超过上限")
+
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_bytes(chunk_size=16384):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_PROXY_ATTACHMENT_BYTES:
+                    raise HTTPException(status_code=502, detail="云端预览体积超过上限")
+                chunks.append(chunk)
+            body = b"".join(chunks)
+    except HTTPException:
+        raise
     except (httpx.HTTPError, ValueError) as exc:
         raise HTTPException(status_code=502, detail="无法拉取云端预览图") from exc
 
-    cur_ctx = urban_draw.get_chat_sync_auth_context()
-    if cur_ctx.get("epoch") != start_epoch or not cur_ctx.get("authorized"):
+    cur_ctx_end = urban_draw.get_chat_sync_auth_context()
+    if cur_ctx_end.get("epoch") != start_epoch or not cur_ctx_end.get("authorized"):
         raise HTTPException(status_code=404, detail="登录状态已变更")
 
-    if resp.status_code in (401, 403, 404):
-        raise HTTPException(status_code=404, detail="云端预览不存在或已过期")
-    if 300 <= resp.status_code < 400 or resp.status_code != 200:
-        raise HTTPException(status_code=502, detail="云端预览接口返回异常状态")
-
-    raw_ct = str(resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
-    if raw_ct not in ALLOWED_PROXY_IMAGE_MIMES:
-        raise HTTPException(status_code=502, detail="云端预览返回了不受支持的媒体类型")
-
-    body = resp.content or b""
     if not body or len(body) > MAX_PROXY_ATTACHMENT_BYTES:
         raise HTTPException(status_code=502, detail="云端预览体积异常")
 

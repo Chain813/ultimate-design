@@ -124,15 +124,18 @@ def _save_all_sessions_unlocked(data: dict[str, list[dict[str, Any]]]) -> None:
         if isinstance(pid, str) and isinstance(msgs, list)
     }
     tmp = sf.with_suffix(f".json.{uuid.uuid4().hex[:8]}.tmp")
-    tmp.write_text(json.dumps(bounded, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, sf)
+    try:
+        tmp.write_text(json.dumps(bounded, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, sf)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _load_project_history(project_id: str) -> list[dict[str, Any]]:
     with _COPILOT_LOCK:
         all_sessions = _load_all_sessions_unlocked()
         local_list = [dict(m) for m in all_sessions.get(project_id, [])]
-    runtime_state["copilot_history"] = [dict(m) for m in local_list]
+        runtime_state["copilot_history"] = [dict(m) for m in local_list]
     return local_list
 
 
@@ -150,7 +153,7 @@ def _append_project_exchange(
         all_sessions[project_id] = entries
         _save_all_sessions_unlocked(all_sessions)
         persisted = [dict(m) for m in entries]
-    runtime_state["copilot_history"] = [dict(m) for m in persisted]
+        runtime_state["copilot_history"] = [dict(m) for m in persisted]
     return persisted
 
 
@@ -159,7 +162,7 @@ def _clear_project_history(project_id: str) -> None:
         all_sessions = _load_all_sessions_unlocked()
         all_sessions[project_id] = []
         _save_all_sessions_unlocked(all_sessions)
-    runtime_state["copilot_history"] = []
+        runtime_state["copilot_history"] = []
 
 
 def _get_merged_project_history(project_id: str) -> list[dict[str, Any]]:

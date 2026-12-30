@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from io import BytesIO
 import json
 import os
 from pathlib import Path
+import threading
+import time
 from typing import Any
 
 from fastapi.testclient import TestClient
@@ -82,6 +85,30 @@ def _fake_httpx_response(
         headers=resp_headers,
         request=httpx.Request("GET", url),
     )
+
+
+def _fake_stream_context(
+    status_code: int = 200,
+    chunks: list[bytes] | None = None,
+    headers: dict[str, str] | None = None,
+    consumed_counter: list[int] | None = None,
+):
+    class _StreamResp:
+        def __init__(self) -> None:
+            self.status_code = status_code
+            self.headers = httpx.Headers(headers or {})
+
+        def iter_bytes(self, chunk_size: int = 16384):
+            for c in chunks or []:
+                if consumed_counter is not None:
+                    consumed_counter[0] += 1
+                yield c
+
+    @contextmanager
+    def _cm():
+        yield _StreamResp()
+
+    return _cm()
 
 
 def _setup_isolated_env(tmp_path: Path, monkeypatch) -> None:
@@ -180,6 +207,45 @@ def test_encode_webp_preview_resizes_and_enforces_512kb_cap(tmp_path: Path) -> N
     assert len(noisy_webp) <= MAX_PREVIEW_BYTES
     assert nw > 0 and nh > 0 and len(nsha) == 64
 
+    # PA palette-with-alpha mode encodes cleanly preserving alpha
+    pa_path = tmp_path / "palette_alpha.tiff"
+    pa_img = Image.new("RGBA", (64, 48), (10, 120, 200, 128)).convert("PA")
+    pa_img.putalpha(128)
+    pa_path.write_bytes(b"placeholder")
+    orig_open = Image.open
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(Image, "open", lambda p, *a, **kw: pa_img if Path(p) == pa_path else orig_open(p, *a, **kw))
+        pa_webp, pw, ph, _ = encode_webp_preview(pa_path)
+    assert pa_webp[:4] == b"RIFF" and pa_webp[8:12] == b"WEBP"
+    assert (pw, ph) == (64, 48)
+    with Image.open(BytesIO(pa_webp)) as decoded_pa:
+        assert decoded_pa.mode == "RGBA"
+
+
+def test_encode_webp_preview_rejects_symlinks_and_junctions(tmp_path: Path, monkeypatch) -> None:
+    from desktop.backend.routers import urban_draw_chat_sync as chat_sync
+
+    img_file = _make_png(tmp_path / "real.png", size=(64, 48))
+    orig_is_symlink = Path.is_symlink
+
+    def _fake_symlink_file(self: Path) -> bool:
+        if self == img_file:
+            return True
+        return orig_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", _fake_symlink_file)
+    with pytest.raises(ValueError, match="symlink|junction"):
+        chat_sync.encode_webp_preview(img_file)
+
+    def _fake_symlink_parent(self: Path) -> bool:
+        if self == img_file.parent:
+            return True
+        return orig_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", _fake_symlink_parent)
+    with pytest.raises(ValueError, match="symlink|junction"):
+        chat_sync.encode_webp_preview(img_file)
+
 
 def test_sanitize_studio_and_copilot_strip_all_local_os_paths_and_inline_base64() -> None:
     from desktop.backend.routers.urban_draw_chat_sync import (
@@ -266,7 +332,11 @@ def test_sanitize_studio_and_copilot_strip_all_local_os_paths_and_inline_base64(
             {
                 "id": "m_1",
                 "role": "user",
-                "content": r"请核查 C:\Users\bob\控规.pdf",
+                "content": (
+                    r"See https://draw.jiyan.ink/docs and http://example.com/a "
+                    r"请核查 C:\Users\bob\控规.pdf D:/work/a.png foo \\ bar "
+                    r"data:image/png;charset=utf-8;base64,AAAA"
+                ),
                 "created_at": "2026-12-30T08:01:00Z",
             },
             {
@@ -283,7 +353,17 @@ def test_sanitize_studio_and_copilot_strip_all_local_os_paths_and_inline_base64(
     assert cop_payload["channel"] == "desktop_copilot"
     assert cop_payload["project_id"] == "proj_alpha"
     assert [m["role"] for m in cop_payload["messages"]] == ["user", "model"]
-    assert "C:\\" not in cop_dump
+    # URLs preserved 100% untouched while Windows/UNC/POSIX paths & parameterized data URIs scrubbed
+    u_text = cop_payload["messages"][0]["text"]
+    assert "https://draw.jiyan.ink/docs" in u_text
+    assert "http://example.com/a" in u_text
+    for bad in ("C:\\", "D:/", "\\\\", "data:image/"):
+        assert bad not in cop_dump
+    # Citations mapped to chat-storage.ts allowlist (`snippet` instead of `content`)
+    cit_out = cop_payload["messages"][1]["citations"][0]
+    assert cit_out["source"] == "《控规通则》"
+    assert cit_out["snippet"] == "限高 24m"
+    assert "content" not in cit_out and "score" not in cit_out
 
 
 def test_merge_messages_by_id_is_lossless_and_deterministic() -> None:
@@ -331,16 +411,27 @@ def test_push_thread_retries_once_on_409_version_conflict_with_union_merge(
                         {"code": "VERSION_CONFLICT", "current_version": 4},
                         url=url,
                     )
-                return _fake_httpx_response(200, {"status": "ok", "version": 5}, url=url)
+                return _fake_httpx_response(
+                    200,
+                    {"status": "ok", "thread": {"id": "th_cop_test12345678", "version": 5}},
+                    url=url,
+                )
             if method == "GET":
                 return _fake_httpx_response(
                     200,
                     {
-                        "id": "th_cop_test12345678",
-                        "version": 4,
-                        "messages": [
-                            {"id": "m_pc2", "role": "user", "created_at": "2026-12-30T08:02:00Z", "text": "From PC 2"},
-                        ],
+                        "status": "ok",
+                        "thread": {"id": "th_cop_test12345678", "version": 4, "title": "云端标题"},
+                        "data": {
+                            "schema_version": 1,
+                            "channel": "desktop_copilot",
+                            "project_id": "proj_alpha",
+                            "title": "旧正文标题",
+                            "messages": [
+                                {"id": "m_pc2", "role": "user", "created_at": "2026-12-30T08:02:00Z", "text": "From PC 2"},
+                            ],
+                        },
+                        "attachments": [],
                     },
                     url=url,
                 )
@@ -353,18 +444,19 @@ def test_push_thread_retries_once_on_409_version_conflict_with_union_merge(
             "proj_alpha",
             [{"id": "m_pc1", "role": "user", "content": "From PC 1", "created_at": "2026-12-30T08:05:00Z"}],
         )
+        # No expected_version supplied -> MUST send expected_version=0 so existing cloud threads trigger 409 merge!
         res = coord.push_thread_with_conflict_retry(
             "desktop_copilot",
             "th_cop_test12345678",
             payload,
-            expected_version=3,
         )
         assert res is not None
-        assert res["version"] == 5
+        assert res["thread"]["version"] == 5
         assert put_attempts == 2
-        second_put_body = [body for m, _, body in calls if m == "PUT"][1]
-        assert second_put_body["expected_version"] == 4
-        assert [m["id"] for m in second_put_body["messages"]] == ["m_pc2", "m_pc1"]
+        put_bodies = [body for m, _, body in calls if m == "PUT"]
+        assert put_bodies[0]["expected_version"] == 0
+        assert put_bodies[1]["expected_version"] == 4
+        assert [m["id"] for m in put_bodies[1]["messages"]] == ["m_pc2", "m_pc1"]
 
 
 def test_zero_egress_for_ud_live_legacy_device_readonly_and_non_official_origin(
@@ -456,16 +548,15 @@ def test_attachment_proxy_and_status_routes_validate_auth_id_mime_and_size(
 
         seen: list[dict[str, Any]] = []
 
-        def _good_att(method: str, url: str, **kw):
+        def _good_att_stream(method: str, url: str, **kw):
             seen.append({"method": method, "url": url, **kw})
-            return _fake_httpx_response(
+            return _fake_stream_context(
                 200,
-                content=valid_webp,
-                headers={"content-type": "image/webp"},
-                url=url,
+                chunks=[valid_webp[:20], valid_webp[20:]],
+                headers={"content-type": "image/webp", "content-length": str(len(valid_webp))},
             )
 
-        monkeypatch.setattr(httpx, "request", _good_att)
+        monkeypatch.setattr(httpx, "stream", _good_att_stream)
         r_ok = client.get(f"/api/urban-draw/chat-sync/attachments/{valid_att}")
         assert r_ok.status_code == 200
         assert r_ok.content == valid_webp
@@ -478,28 +569,45 @@ def test_attachment_proxy_and_status_routes_validate_auth_id_mime_and_size(
         # Reject non-image MIME (SVG / HTML)
         monkeypatch.setattr(
             httpx,
-            "request",
-            lambda method, url, **kw: _fake_httpx_response(
+            "stream",
+            lambda method, url, **kw: _fake_stream_context(
                 200,
-                content=b"<svg><script>alert(1)</script></svg>",
+                chunks=[b"<svg><script>alert(1)</script></svg>"],
                 headers={"content-type": "image/svg+xml"},
-                url=url,
             ),
         )
         assert client.get(f"/api/urban-draw/chat-sync/attachments/{valid_att}").status_code == 502
 
-        # Reject oversized > 1 MB body
+        # Reject declared Content-Length > 1 MB BEFORE reading any chunk
+        cl_consumed = [0]
         monkeypatch.setattr(
             httpx,
-            "request",
-            lambda method, url, **kw: _fake_httpx_response(
+            "stream",
+            lambda method, url, **kw: _fake_stream_context(
                 200,
-                content=valid_webp + (b"\x00" * (1024 * 1024 + 16)),
-                headers={"content-type": "image/webp"},
-                url=url,
+                chunks=[valid_webp],
+                headers={"content-type": "image/webp", "content-length": str(1024 * 1024 + 1)},
+                consumed_counter=cl_consumed,
             ),
         )
         assert client.get(f"/api/urban-draw/chat-sync/attachments/{valid_att}").status_code == 502
+        assert cl_consumed[0] == 0
+
+        # Reject chunked stream exceeding 1 MB immediately without consuming tail chunks
+        stream_consumed = [0]
+        big_chunks = [b"\x00" * (256 * 1024)] * 10  # 2.5 MB total; must abort at chunk 5
+        monkeypatch.setattr(
+            httpx,
+            "stream",
+            lambda method, url, **kw: _fake_stream_context(
+                200,
+                chunks=[valid_webp] + big_chunks,
+                headers={"content-type": "image/webp"},
+                consumed_counter=stream_consumed,
+            ),
+        )
+        assert client.get(f"/api/urban-draw/chat-sync/attachments/{valid_att}").status_code == 502
+        assert stream_consumed[0] < len(big_chunks) + 1
 
         # Status endpoint never leaks raw token
         st1 = client.get("/api/urban-draw/chat-sync/status")
@@ -545,13 +653,24 @@ def test_pull_endpoint_caches_by_account_key_and_wipes_on_disconnect_or_switch(
                 return _fake_httpx_response(
                     200,
                     {
-                        "id": "th_cop_aaaa11112222",
-                        "channel": "desktop_copilot",
-                        "project_id": "proj_alpha",
-                        "version": 2,
-                        "messages": [
-                            {"id": "mc_1", "role": "user", "created_at": "2026-12-30T08:00:00Z", "text": "云端问题"},
-                        ],
+                        "status": "ok",
+                        "thread": {
+                            "id": "th_cop_aaaa11112222",
+                            "channel": "desktop_copilot",
+                            "project_id": "proj_alpha",
+                            "title": "D1 权威标题",
+                            "version": 2,
+                        },
+                        "data": {
+                            "schema_version": 1,
+                            "channel": "desktop_copilot",
+                            "project_id": "proj_alpha",
+                            "title": "旧 R2 标题",
+                            "messages": [
+                                {"id": "mc_1", "role": "user", "created_at": "2026-12-30T08:00:00Z", "text": "云端问题"},
+                            ],
+                        },
+                        "attachments": [],
                     },
                     url=url,
                 )
@@ -655,7 +774,11 @@ def test_copilot_persists_per_project_survives_restart_and_syncs_async(
         def _capture_sync(method: str, url: str, **kw):
             recorded_ops.append((method, url, kw.get("json")))
             if method == "PUT":
-                return _fake_httpx_response(200, {"status": "ok", "version": 1}, url=url)
+                return _fake_httpx_response(
+                    200,
+                    {"status": "ok", "thread": {"id": expected_tid, "version": 1}},
+                    url=url,
+                )
             if method == "DELETE":
                 return _fake_httpx_response(200, {"status": "ok"}, url=url)
             raise AssertionError(f"Unexpected {method} {url}")
@@ -676,6 +799,7 @@ def test_copilot_persists_per_project_survives_restart_and_syncs_async(
         assert put_body["project_id"] == "proj_alpha"
         assert len(put_body["messages"]) == 4
         assert put_body["messages"][-1]["citations"][0]["source"] == "《长春历史街区控规》"
+        assert put_body["messages"][-1]["citations"][0]["snippet"] == "历史片区限高 18m"
 
         # 3. Pulled remote messages merge into GET /history and disappear on disconnect
         with chat_sync._STATE_LOCK:
@@ -778,11 +902,19 @@ def test_studio_syncs_finalized_turns_style_anchor_and_delete_with_zero_os_paths
                 att_counter += 1
                 return _fake_httpx_response(
                     200,
-                    {"id": f"att_{att_counter:024x}", "width": 320, "height": 200},
+                    {
+                        "status": "ok",
+                        "attachment": {"id": f"att_{att_counter:024x}", "width": 320, "height": 200},
+                    },
                     url=url,
                 )
             if method == "PUT":
-                return _fake_httpx_response(200, {"status": "ok", "version": len([c for c in cloud_calls if c["method"] == "PUT"])}, url=url)
+                ver = len([c for c in cloud_calls if c["method"] == "PUT"])
+                return _fake_httpx_response(
+                    200,
+                    {"status": "ok", "thread": {"id": expected_tid, "version": ver}},
+                    url=url,
+                )
             if method == "DELETE":
                 return _fake_httpx_response(200, {"status": "ok"}, url=url)
             raise AssertionError(f"Unexpected {method} {url}")
@@ -916,40 +1048,56 @@ def test_studio_pull_merges_remote_preview_blocks_handoff_and_purges_on_disconne
                 return _fake_httpx_response(
                     200,
                     {
-                        "id": "th_stu_nb_remote9999",
-                        "channel": "desktop_studio",
-                        "project_id": "proj_alpha",
-                        "origin_device_id": "dev_pc_a",
-                        "title": "另一台电脑的画布",
-                        "model": "gemini-nano-banana-3",
-                        "version": 1,
-                        "updated_at": "2026-12-30T12:00:00Z",
-                        "messages": [
+                        "status": "ok",
+                        "thread": {
+                            "id": "th_stu_nb_remote9999",
+                            "channel": "desktop_studio",
+                            "project_id": "proj_alpha",
+                            "origin_device_id": "dev_pc_a",
+                            "title": "另一台电脑的画布",
+                            "model": "gemini-nano-banana-3",
+                            "version": 1,
+                            "updated_at": "2026-12-30T12:00:00Z",
+                        },
+                        "data": {
+                            "schema_version": 1,
+                            "channel": "desktop_studio",
+                            "project_id": "proj_alpha",
+                            "title": "旧画布标题",
+                            "model": "gemini-nano-banana-3",
+                            "messages": [
+                                {
+                                    "id": "nb_remote_turn_1",
+                                    "role": "studio_turn",
+                                    "created_at": "2026-12-30T12:00:00Z",
+                                    "text": "远端设备渲染的鸟瞰方案",
+                                    "charged_yuan": "0.4500",
+                                    "attachments": [
+                                        {
+                                            "id": remote_att,
+                                            "kind": "generated_image",
+                                            "file_name": "render.webp",
+                                            "width": 1280,
+                                            "height": 720,
+                                        }
+                                    ],
+                                    "studio_meta": {
+                                        "studio_mode": "generate",
+                                        "model": "gemini-nano-banana-3",
+                                        "status": "succeeded",
+                                        "image_size": "2K",
+                                        "aspect_ratio": "16:9",
+                                        "origin_device_id": "dev_pc_a",
+                                        "spec_label": "Nano Banana 3 · 2K · 16:9",
+                                    },
+                                }
+                            ],
+                        },
+                        "attachments": [
                             {
-                                "id": "nb_remote_turn_1",
-                                "role": "studio_turn",
-                                "created_at": "2026-12-30T12:00:00Z",
-                                "text": "远端设备渲染的鸟瞰方案",
-                                "charged_yuan": "0.4500",
-                                "attachments": [
-                                    {
-                                        "id": remote_att,
-                                        "kind": "generated_image",
-                                        "file_name": "render.webp",
-                                        "width": 1280,
-                                        "height": 720,
-                                    }
-                                ],
-                                "studio_meta": {
-                                    "studio_mode": "generate",
-                                    "kind": "image",
-                                    "model": "gemini-nano-banana-3",
-                                    "model_label": "Nano Banana 3",
-                                    "status": "succeeded",
-                                    "image_size": "2K",
-                                    "aspect_ratio": "16:9",
-                                    "origin_device_id": "dev_pc_a",
-                                },
+                                "id": remote_att,
+                                "kind": "generated_image",
+                                "expired": False,
                             }
                         ],
                     },
@@ -1101,3 +1249,406 @@ def test_studio_pending_turns_skipped_offline_resilient_and_same_session_merge(
         # Remote turn was NOT written into local sessions.json on disk
         disk_raw = (tmp_path / "nano_banana" / "sessions.json").read_text(encoding="utf-8")
         assert "nb_other_pc_turn" not in disk_raw
+
+
+def test_critical_1_and_important_5_multi_pc_merge_preserves_remote_turns_and_style_anchor(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from desktop.backend.routers import urban_draw_chat_sync as chat_sync
+
+    _setup_isolated_env(tmp_path, monkeypatch)
+    dev_tok = _make_demo_token("ud_dev", "multi_pc_01")
+    ak = "u_1111222233334444"
+    remote_anc_att = "att_" + "c" * 24
+    remote_turn_att = "att_" + "d" * 24
+    sid = "nb_shared01"
+    tid = chat_sync.studio_thread_id(sid)
+
+    app = create_app()
+    with TestClient(app) as client:
+        _connect_device_and_authorize(client, monkeypatch, dev_token=dev_tok, device_id="dev_pc2", account_key=ak)
+
+        puts: list[dict[str, Any]] = []
+        put_count = 0
+
+        def _fake_cloud(method: str, url: str, **kw):
+            nonlocal put_count
+            if method == "PUT":
+                put_count += 1
+                puts.append(dict(kw.get("json") or {}))
+                if put_count == 1:
+                    return _fake_httpx_response(409, {"code": "VERSION_CONFLICT", "current_version": 2}, url=url)
+                return _fake_httpx_response(
+                    200,
+                    {"status": "ok", "thread": {"id": tid, "version": put_count + 1, "title": "共享画布"}},
+                    url=url,
+                )
+            if method == "GET" and url.endswith(f"/api/chats/{tid}"):
+                return _fake_httpx_response(
+                    200,
+                    {
+                        "status": "ok",
+                        "thread": {"id": tid, "channel": "desktop_studio", "version": 2, "title": "共享画布"},
+                        "data": {
+                            "schema_version": 1,
+                            "channel": "desktop_studio",
+                            "project_id": "proj_alpha",
+                            "title": "旧标题",
+                            "session_meta": {
+                                "project_name": "proj_alpha",
+                                "style_anchor": {
+                                    "turn_id": "nb_pc1_t1",
+                                    "attachment_id": remote_anc_att,
+                                    "label": "PC1 锚点",
+                                },
+                            },
+                            "messages": [
+                                {
+                                    "id": "nb_pc1_t1",
+                                    "role": "studio_turn",
+                                    "created_at": "2026-12-30T08:00:00Z",
+                                    "text": "PC1 渲染",
+                                    "attachments": [{"id": remote_turn_att, "kind": "generated_image", "file_name": "p1.webp"}],
+                                    "studio_meta": {"studio_mode": "generate", "status": "succeeded"},
+                                }
+                            ],
+                        },
+                        "attachments": [],
+                    },
+                    url=url,
+                )
+            raise AssertionError(f"Unexpected {method} {url}")
+
+        monkeypatch.setattr(httpx, "request", _fake_cloud)
+        coord = chat_sync.get_chat_sync_coordinator()
+
+        # First push from PC2 (no local style_anchor, no cached version):
+        # sends expected_version=0 -> 409 -> merges PC1 turn + PC1 style_anchor -> commits v3 & updates _REMOTE_CACHE!
+        res1 = coord.sync_studio_session_now(
+            {
+                "id": sid,
+                "title": "共享画布",
+                "turns": [{"id": "nb_pc2_t2", "kind": "image", "prompt": "PC2 渲染", "created_at": "2026-12-30T08:05:00Z"}],
+            },
+            project_id="proj_alpha",
+        )
+        assert res1 is not None
+        assert puts[0]["expected_version"] == 0
+        assert puts[1]["expected_version"] == 2
+        assert [m["id"] for m in puts[1]["messages"]] == ["nb_pc1_t1", "nb_pc2_t2"]
+        assert puts[1]["session_meta"]["style_anchor"]["attachment_id"] == remote_anc_att
+
+        # Second local push from PC2 (local session still has only PC2 turns + no local style_anchor):
+        # MUST merge from updated _REMOTE_CACHE so PC1 turn & style_anchor are NEVER dropped!
+        res2 = coord.sync_studio_session_now(
+            {
+                "id": sid,
+                "title": "共享画布",
+                "turns": [
+                    {"id": "nb_pc2_t2", "kind": "image", "prompt": "PC2 渲染", "created_at": "2026-12-30T08:05:00Z"},
+                    {"id": "nb_pc2_t3", "kind": "image", "prompt": "PC2 精修", "created_at": "2026-12-30T08:10:00Z"},
+                ],
+            },
+            project_id="proj_alpha",
+        )
+        assert res2 is not None
+        assert puts[2]["expected_version"] == 3
+        assert [m["id"] for m in puts[2]["messages"]] == ["nb_pc1_t1", "nb_pc2_t2", "nb_pc2_t3"]
+        assert puts[2]["session_meta"]["style_anchor"]["attachment_id"] == remote_anc_att
+
+
+def test_critical_2_job_level_epoch_and_account_guard_blocks_cross_account_writes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from desktop.backend.routers import urban_draw_chat_sync as chat_sync
+
+    _setup_isolated_env(tmp_path, monkeypatch)
+    tok_a = _make_demo_token("ud_dev", "guard_acct_a")
+    tok_b = _make_demo_token("ud_dev", "guard_acct_b")
+    ak_a = "u_aaaa999900001111"
+    ak_b = "u_bbbb999900002222"
+
+    app = create_app()
+    with TestClient(app) as client:
+        _connect_device_and_authorize(client, monkeypatch, dev_token=tok_a, device_id="dev_a", account_key=ak_a)
+        ctx_a = urban_draw.get_chat_sync_auth_context()
+        epoch_a = int(ctx_a["epoch"])
+
+        # Switch to Account B before executing a job captured under Account A
+        _connect_device_and_authorize(client, monkeypatch, dev_token=tok_b, device_id="dev_b", account_key=ak_b)
+
+        seen_tokens: list[str] = []
+
+        def _forbid_cross_account(method: str, url: str, **kw):
+            seen_tokens.append(str((kw.get("headers") or {}).get("Authorization") or ""))
+            return _fake_httpx_response(200, {"status": "ok"}, url=url)
+
+        monkeypatch.setattr(httpx, "request", _forbid_cross_account)
+        coord = chat_sync.get_chat_sync_coordinator()
+        assert coord.sync_copilot_session_now(
+            "proj_alpha",
+            [{"id": "m_a", "role": "user", "content": "Account A secret", "created_at": "2026-12-30T08:00:00Z"}],
+            expected_epoch=epoch_a,
+            expected_account_key=ak_a,
+        ) is None
+        assert coord.delete_thread(
+            "desktop_copilot",
+            chat_sync.copilot_thread_id("proj_alpha"),
+            expected_epoch=epoch_a,
+            expected_account_key=ak_a,
+        ) is False
+        assert seen_tokens == []
+
+        # Also test mid-flight account switch AFTER initial 409 PUT before refetch GET:
+        _connect_device_and_authorize(client, monkeypatch, dev_token=tok_a, device_id="dev_a", account_key=ak_a)
+        mid_calls: list[tuple[str, str]] = []
+
+        def _switch_during_409(method: str, url: str, **kw):
+            mid_calls.append((method, str((kw.get("headers") or {}).get("Authorization") or "")))
+            if method == "PUT":
+                # Simulate Account B taking over mid-flight while PUT returned 409
+                with urban_draw._SESSION_LOCK:
+                    urban_draw._DEVICE_SESSION = {
+                        "device_token": tok_b,
+                        "device_id": "dev_b",
+                        "api_base_url": urban_draw.TRUSTED_API_ORIGIN,
+                        "web_base_url": urban_draw.TRUSTED_WEB_ORIGIN,
+                    }
+                    urban_draw._SESSION_EPOCH += 1
+                return _fake_httpx_response(409, {"code": "VERSION_CONFLICT", "current_version": 2}, url=url)
+            raise AssertionError("Must NOT issue GET or retry PUT after epoch changed mid-flight!")
+
+        monkeypatch.setattr(httpx, "request", _switch_during_409)
+        payload = chat_sync.sanitize_copilot_session_for_cloud(
+            "proj_alpha",
+            [{"id": "m_mid", "role": "user", "content": "mid-flight", "created_at": "2026-12-30T08:00:00Z"}],
+        )
+        assert coord.push_thread_with_conflict_retry("desktop_copilot", "th_cop_midflight0001", payload) is None
+        assert len(mid_calls) == 1
+
+
+def test_critical_5_per_thread_sha_cache_uploads_distinct_rows_across_threads(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from desktop.backend.routers import urban_draw_chat_sync as chat_sync
+
+    _setup_isolated_env(tmp_path, monkeypatch)
+    dev_tok = _make_demo_token("ud_dev", "sha_per_thread")
+    ak = "u_5555666677778888"
+    img_path = _make_png(tmp_path / "shared_anchor.png", size=(160, 120))
+
+    app = create_app()
+    with TestClient(app) as client:
+        _connect_device_and_authorize(client, monkeypatch, dev_token=dev_tok, account_key=ak)
+        uploads: list[str] = []
+
+        def _fake_upload(method: str, url: str, **kw):
+            assert method == "POST"
+            uploads.append(url)
+            return _fake_httpx_response(
+                200,
+                {"status": "ok", "attachment": {"id": f"att_{len(uploads):024x}", "width": 160, "height": 120}},
+                url=url,
+            )
+
+        monkeypatch.setattr(httpx, "request", _fake_upload)
+        coord = chat_sync.get_chat_sync_coordinator()
+
+        # Thread A: upload twice -> 1 POST (deduped within Thread A)
+        a1 = coord.upload_preview_attachment("th_stu_thread_aaaa", img_path, kind="style_anchor")
+        a2 = coord.upload_preview_attachment("th_stu_thread_aaaa", img_path, kind="style_anchor")
+        assert a1 is not None and a2 is not None and a1["id"] == a2["id"]
+        assert len(uploads) == 1
+
+        # Thread B: same bytes MUST issue a POST for Thread B so D1 creates Thread B's chat_attachments row!
+        b1 = coord.upload_preview_attachment("th_stu_thread_bbbb", img_path, kind="style_anchor")
+        assert b1 is not None and b1["id"] != a1["id"]
+        assert len(uploads) == 2
+        assert uploads[0].endswith("/api/chats/th_stu_thread_aaaa/attachments")
+        assert uploads[1].endswith("/api/chats/th_stu_thread_bbbb/attachments")
+
+
+def test_important_1_2_3_wire_match_citations_video_title_overlay_and_expired_attachments() -> None:
+    from desktop.backend.routers import urban_draw_chat_sync as chat_sync
+
+    # 1. Copilot citations roundtrip (`content` -> `snippet` -> `content`)
+    cop = chat_sync.sanitize_copilot_session_for_cloud(
+        "proj_alpha",
+        [
+            {
+                "id": "m_cit",
+                "role": "assistant",
+                "content": "遵循限高要求",
+                "created_at": "2026-12-30T08:00:00Z",
+                "citations": [{"source": "《通则》", "content": "限高 18 米", "title": "条款 3.2", "index": 1}],
+            }
+        ],
+    )
+    assert cop["messages"][0]["citations"] == [
+        {"source": "《通则》", "title": "条款 3.2", "snippet": "限高 18 米", "index": 1}
+    ]
+    restored = chat_sync.cloud_messages_to_copilot_history(cop["messages"])
+    assert restored[0]["citations"][0]["content"] == "限高 18 米"
+    assert restored[0]["citations"][0]["source"] == "《通则》"
+
+    # 2. Studio video resolution pushed + restored when server strips `kind`/`model_label`
+    vid_payload = chat_sync.sanitize_studio_session_for_cloud(
+        {
+            "id": "nb_vid_01",
+            "title": "视频演示",
+            "turns": [
+                {
+                    "id": "omni_turn_1",
+                    "kind": "video",
+                    "mode": "text_to_video",
+                    "model": "gemini-omni-1.2-flash",
+                    "model_label": "Omni 1.2 Flash",
+                    "resolution": "720p",
+                    "duration_sec": 8,
+                    "aspect_ratio": "16:9",
+                    "prompt": "无人机鸟瞰",
+                    "created_at": "2026-12-30T09:00:00Z",
+                }
+            ],
+        },
+        {},
+        "dev_vid",
+    )
+    smeta_sent = vid_payload["messages"][0]["studio_meta"]
+    assert smeta_sent["resolution"] == "720p"
+    assert smeta_sent["has_local_video"] is True
+    assert smeta_sent["spec_label"].startswith("Omni 1.2 Flash")
+
+    # 3. Authoritative D1 `thread.title` overrides stale R2 `data.title`, and `expired: true` omits preview URLs
+    att_live = "att_" + "1" * 24
+    att_expired = "att_" + "2" * 24
+    att_anc_expired = "att_" + "3" * 24
+    raw_envelope = {
+        "status": "ok",
+        "thread": {
+            "id": "th_stu_nb_vid_01",
+            "channel": "desktop_studio",
+            "project_id": "proj_alpha",
+            "origin_device_id": "dev_vid",
+            "title": "D1 重命名后新标题",
+            "version": 4,
+            "updated_at": "2026-12-30T10:00:00Z",
+        },
+        "data": {
+            "schema_version": 1,
+            "channel": "desktop_studio",
+            "project_id": "proj_alpha",
+            "title": "R2 旧标题",
+            "session_meta": {
+                "style_anchor": {"turn_id": "t_old", "attachment_id": att_anc_expired, "label": "过期锚点"}
+            },
+            "messages": [
+                {
+                    "id": "t_expired_img",
+                    "role": "studio_turn",
+                    "created_at": "2026-12-30T09:00:00Z",
+                    "text": "过期效果图",
+                    "attachments": [
+                        {"id": att_expired, "kind": "generated_image", "file_name": "a.webp"},
+                        {"id": att_live, "kind": "white_model_base", "file_name": "b.webp"},
+                    ],
+                    "studio_meta": {
+                        "studio_mode": "generate",
+                        "model": "gemini-nano-banana-3",
+                        "status": "succeeded",
+                        "image_size": "2K",
+                        "spec_label": "Nano Banana 3 · 2K · 16:9",
+                    },
+                },
+                {
+                    "id": "omni_turn_1",
+                    "role": "studio_turn",
+                    "created_at": "2026-12-30T09:05:00Z",
+                    "text": "无人机鸟瞰",
+                    "attachments": [],
+                    "studio_meta": {
+                        "studio_mode": "text_to_video",
+                        "model": "gemini-omni-1.2-flash",
+                        "status": "succeeded",
+                        "resolution": "720p",
+                        "duration_sec": 8,
+                        "has_local_video": True,
+                        "spec_label": "Omni 1.2 Flash · 720p · 16:9",
+                    },
+                },
+            ],
+        },
+        "attachments": [
+            {"id": att_expired, "kind": "generated_image", "expired": True},
+            {"id": att_live, "kind": "white_model_base", "expired": False},
+            {"id": att_anc_expired, "kind": "style_anchor", "expired": True},
+        ],
+    }
+    detail = chat_sync._extract_thread_detail(raw_envelope)
+    assert detail["title"] == "D1 重命名后新标题"
+    sess = chat_sync.remote_thread_to_studio_session(detail)
+    assert sess["title"] == "D1 重命名后新标题"
+    assert sess["style_anchor"]["image_url"] == ""
+    t_img, t_vid = sess["turns"]
+    assert t_img["image_url"] == ""
+    assert t_img["source_before_url"] == f"/api/urban-draw/chat-sync/attachments/{att_live}"
+    assert t_img["model_label"] == "Nano Banana 3"
+    assert t_vid["kind"] == "video"
+    assert t_vid["resolution"] == "720p"
+    assert t_vid["model_label"] == "Omni 1.2 Flash"
+
+
+def test_important_5_queue_ordering_push_delete_push_and_401_wallet_revocation_flush(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from desktop.backend.routers import urban_draw_chat_sync as chat_sync
+
+    _setup_isolated_env(tmp_path, monkeypatch)
+    dev_tok = _make_demo_token("ud_dev", "queue_ord_01")
+    ak = "u_9999888877776666"
+
+    app = create_app()
+    with TestClient(app) as client:
+        _connect_device_and_authorize(client, monkeypatch, dev_token=dev_tok, account_key=ak)
+
+        coord = chat_sync.ChatSyncCoordinator()
+        gate = threading.Event()
+        blocker_entered = threading.Event()
+        executed: list[tuple[str, str]] = []
+
+        def _controlled_exec(job: dict[str, Any]) -> None:
+            if job.get("op") == "blocker":
+                blocker_entered.set()
+                gate.wait(timeout=5.0)
+                return
+            executed.append((str(job.get("op")), str(job.get("title") or "")))
+
+        monkeypatch.setattr(coord, "_execute_job", _controlled_exec)
+
+        # Hold worker on a blocker so push(1) -> delete -> push(2) all queue deterministically
+        coord._enqueue_job("push", "desktop_copilot", "th_cop_blocker00001", {"op": "blocker"})
+        assert blocker_entered.wait(timeout=3.0)
+
+        coord.enqueue_copilot_push("proj_alpha", [{"id": "m1", "role": "user", "content": "v1"}], title="obsolete_push_1")
+        coord.enqueue_copilot_delete("proj_alpha")
+        coord.enqueue_copilot_push("proj_alpha", [{"id": "m2", "role": "user", "content": "v2"}], title="fresh_push_2")
+
+        gate.set()
+        assert coord.flush_sync_queue(timeout=5.0)
+        # Obsolete push 1 was cancelled by delete; DELETE runs strictly BEFORE fresh push 2!
+        assert executed == [
+            ("delete_copilot", ""),
+            ("push_copilot", "fresh_push_2"),
+        ]
+
+        # Minor-11: 401 wallet revocation immediately clears _REMOTE_CACHE via session reset listener
+        with chat_sync._STATE_LOCK:
+            chat_sync._REMOTE_CACHE[ak] = {"desktop_copilot": {"th_cop_111122223333": {"id": "th_cop_111122223333"}}}
+        monkeypatch.setattr(
+            httpx,
+            "request",
+            lambda method, url, **kw: _fake_httpx_response(401, {"error": "revoked"}, url=url),
+        )
+        w_revoked = client.get("/api/urban-draw/wallet").json()
+        assert w_revoked["auth_expired"] is True
+        assert chat_sync._REMOTE_CACHE == {}

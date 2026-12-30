@@ -20,7 +20,8 @@ Security invariants:
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 import hashlib
 import logging
 import re
@@ -436,6 +437,41 @@ def upstream_chat_request(
     )
 
 
+@contextmanager
+def upstream_chat_stream(
+    method: str,
+    path: str,
+    *,
+    token: str,
+    origin: str = TRUSTED_WEB_ORIGIN,
+    headers: dict[str, str] | None = None,
+    params: dict[str, Any] | None = None,
+    timeout: float = UPSTREAM_TIMEOUT_SEC,
+) -> Iterator[httpx.Response]:
+    """Stream an authenticated, official-origin, no-redirect `/api/chats/*` response using `ud_dev_` only."""
+    import httpx
+
+    clean_tok = str(token or "").strip()
+    if not clean_tok.startswith("ud_dev_"):
+        raise ValueError("Cloud chat sync requires an active ud_dev_ device token")
+    if not _official_origin(origin):
+        raise ValueError("Cloud chat sync requires an official UrbanDraw origin")
+    clean_path = _validate_chat_api_path(path)
+    url = f"{origin}{clean_path}"
+    req_headers = {"Accept": "application/json", "Authorization": f"Bearer {clean_tok}"}
+    if headers:
+        req_headers.update(headers)
+    kwargs: dict[str, Any] = {
+        "headers": req_headers,
+        "follow_redirects": False,
+        "timeout": timeout,
+    }
+    if params is not None:
+        kwargs["params"] = params
+    with httpx.stream(method, url, **kwargs) as resp:
+        yield resp
+
+
 def _parse_json_dict(resp: httpx.Response) -> dict[str, Any]:
     try:
         parsed = resp.json()
@@ -768,10 +804,14 @@ def get_urban_draw_wallet() -> dict[str, Any]:
         }
 
     if resp.status_code in (401, 403):
+        should_reset = False
         if auth_mode == "device":
             with _SESSION_LOCK:
                 if _SESSION_EPOCH == epoch:
                     _CHAT_SYNC_CAPABILITIES = _empty_chat_sync_capabilities()
+                    should_reset = True
+        if should_reset:
+            _notify_session_reset_listeners()
         return {
             "connected": False,
             "available": False,
