@@ -182,3 +182,26 @@ def test_account_change_during_request_discards_wallet_and_ledger():
         c.payload = {"balance_micro": 123456, "balance_yuan": "12.35"}
         data = c.wallet()
         assert not data["available"] and data["balance_yuan"] is None
+
+
+def test_known_wallet_contract_accepts_jiyan_site_name():
+    assert ud._known_wallet_contract({"site_name": "极研"}) is True
+    assert ud._known_wallet_contract({"site_name": "UrbanDraw"}) is True
+    assert ud._known_wallet_contract({}) is True
+    assert ud._known_wallet_contract({"site_name": "EvilRelay"}) is False
+    assert ud._known_wallet_contract({"site_name": ""}) is False
+
+    with account() as c:
+        c.payload = {"balance_micro": 4500, "site_name": "极研"}
+        res_ok = c.wallet()
+        assert res_ok["available"] is True and res_ok["balance_yuan"] == "0.4500"
+
+        c.payload = {**logs([entry(1)]), "site_name": "极研"}
+        assert c.ledger().json()["status"] == "ok"
+
+        c.payload = {"balance_micro": 4500, "site_name": "EvilRelay"}
+        res_bad = c.wallet()
+        assert res_bad["available"] is False and res_bad["balance_yuan"] is None
+
+        c.payload = {**logs([entry(1)]), "site_name": "EvilRelay"}
+        assert c.ledger().json()["status"] == "unavailable"

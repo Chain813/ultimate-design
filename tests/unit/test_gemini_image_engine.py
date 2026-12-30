@@ -397,3 +397,133 @@ def test_generate_multi_reference_images_and_refine_mode(tmp_path: Path, monkeyp
     assert len(payloads[1]["input"]) == 2
     assert "微调" in payloads[1]["input"][0]["text"]
     assert "把前景行道树换成银杏" in payloads[1]["input"][0]["text"]
+
+
+def test_extract_402_details_uses_10000_micro_yuan_scale(monkeypatch) -> None:
+    engine = GeminiImageEngine(
+        api_key="ud_live_test_key",
+        base_url="https://draw.239020.xyz",
+        model="gemini-nano-banana-3",
+    )
+
+    def _fake_402_prehold(url: str, **kwargs):
+        return _DummyResponse(
+            402,
+            {
+                "error": {
+                    "code": "INSUFFICIENT_BALANCE",
+                    "message": "余额不足",
+                    "prehold_micro": 4500,
+                    "balance_micro": 1200,
+                }
+            },
+            "Payment Required",
+        )
+
+    monkeypatch.setattr(requests, "post", _fake_402_prehold)
+    with pytest.raises(GeminiImageError) as exc_info:
+        engine.generate(prompt="测试 prehold_micro 换算")
+    assert exc_info.value.status_code == 402
+    assert exc_info.value.code == "insufficient_balance"
+    assert exc_info.value.details["required_prehold_yuan"] == "0.45"
+    assert exc_info.value.details["prehold_micro"] == 4500
+    assert exc_info.value.details["balance_micro"] == 1200
+
+    def _fake_402_required(url: str, **kwargs):
+        return _DummyResponse(
+            402,
+            {
+                "error": {
+                    "code": "INSUFFICIENT_BALANCE",
+                    "message": "余额不足",
+                    "required_micro": 12500,
+                }
+            },
+            "Payment Required",
+        )
+
+    monkeypatch.setattr(requests, "post", _fake_402_required)
+    with pytest.raises(GeminiImageError) as exc_req:
+        engine.generate(prompt="测试 required_micro 换算")
+    assert exc_req.value.status_code == 402
+    assert exc_req.value.details["required_prehold_yuan"] == "1.25"
+
+
+def test_relay_image_generate_strips_previous_interaction_id(monkeypatch) -> None:
+    payloads: list[dict[str, Any]] = []
+    out_b64 = _make_sample_png_b64((70, 140, 190), (128, 72))
+
+    def _fake_post(url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: float):
+        payloads.append(json)
+        return _DummyResponse(
+            200,
+            {
+                "id": f"inter_out_{len(payloads)}",
+                "output_image": {"mime_type": "image/png", "data": out_b64},
+            },
+        )
+
+    monkeypatch.setattr(requests, "post", _fake_post)
+
+    base_img = Image.new("RGB", (128, 72), (100, 110, 120))
+    mask_img = Image.new("RGB", (128, 72), (255, 255, 255))
+
+    # 1) Relay target (draw.239020.xyz + ud_live_test_key) MUST strip previous_interaction_id in all modes
+    relay_engine = GeminiImageEngine(
+        api_key="ud_live_test_key",
+        base_url="https://draw.239020.xyz",
+        model="gemini-nano-banana-3",
+    )
+    relay_engine.generate(
+        prompt="历史街区微更新",
+        generation_mode="text_only",
+        previous_interaction_id="inter_prev_123",
+    )
+    assert "previous_interaction_id" not in payloads[-1]
+
+    relay_engine.generate(
+        prompt="重绘天空",
+        reference_image=base_img,
+        mask_image=mask_img,
+        studio_mode="inpaint",
+        previous_interaction_id="inter_prev_123",
+    )
+    assert "previous_interaction_id" not in payloads[-1]
+
+    relay_engine.generate(
+        prompt="拆分前景建筑与背景",
+        studio_mode="layer_decompose",
+        layer_count=3,
+        previous_interaction_id="inter_prev_123",
+    )
+    assert "previous_interaction_id" not in payloads[-1]
+
+    # 2) Direct Google API (generativelanguage.googleapis.com + AIzaSy_test) MUST preserve previous_interaction_id
+    direct_engine = GeminiImageEngine(
+        api_key="AIzaSy_test",
+        base_url="https://generativelanguage.googleapis.com",
+        model="gemini-nano-banana-3",
+    )
+    direct_engine.generate(
+        prompt="历史街区微更新",
+        generation_mode="text_only",
+        previous_interaction_id="inter_prev_123",
+    )
+    assert payloads[-1]["previous_interaction_id"] == "inter_prev_123"
+
+    direct_engine.generate(
+        prompt="重绘天空",
+        reference_image=base_img,
+        mask_image=mask_img,
+        studio_mode="inpaint",
+        previous_interaction_id="inter_prev_123",
+    )
+    assert payloads[-1]["previous_interaction_id"] == "inter_prev_123"
+
+    direct_engine.generate(
+        prompt="拆分前景建筑与背景",
+        studio_mode="layer_decompose",
+        layer_count=3,
+        previous_interaction_id="inter_prev_123",
+    )
+    assert payloads[-1]["previous_interaction_id"] == "inter_prev_123"

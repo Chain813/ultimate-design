@@ -628,12 +628,12 @@ def _extract_402_details(resp: requests.Response, detail_text: str = "") -> dict
             info["required_prehold_yuan"] = str(info["required_yuan"])
         elif info.get("prehold_micro") is not None:
             try:
-                info["required_prehold_yuan"] = f"{int(info['prehold_micro']) / 1_000_000:.2f}"
+                info["required_prehold_yuan"] = f"{int(info['prehold_micro']) / 10_000:.2f}"
             except (TypeError, ValueError):
                 pass
         elif info.get("required_micro") is not None:
             try:
-                info["required_prehold_yuan"] = f"{int(info['required_micro']) / 1_000_000:.2f}"
+                info["required_prehold_yuan"] = f"{int(info['required_micro']) / 10_000:.2f}"
             except (TypeError, ValueError):
                 pass
     if "required_prehold_yuan" not in info and detail_text:
@@ -768,6 +768,7 @@ class GeminiImageEngine:
         payload: dict[str, Any] = {"model": self.model}
         req_timeout = self.timeout
         want_alpha = preserve_alpha
+        on_relay = is_urban_draw_relay(self.base_url, self.api_key)
 
         if norm_studio_mode == "upscale":
             if not all_refs:
@@ -836,7 +837,7 @@ class GeminiImageEngine:
             payload["response_modalities"] = ["text", "image"]
             response_format["aspect_ratio"] = safe_aspect
             response_format["image_size"] = safe_size
-            if previous_interaction_id:
+            if previous_interaction_id and not on_relay:
                 payload["previous_interaction_id"] = previous_interaction_id
             req_timeout = max(req_timeout, 300.0)
 
@@ -873,7 +874,7 @@ class GeminiImageEngine:
             response_format["image_size"] = safe_size
             response_format["background"] = "auto"
             generation_config["thinking_level"] = "high"
-            if previous_interaction_id:
+            if previous_interaction_id and not on_relay:
                 payload["previous_interaction_id"] = previous_interaction_id
             req_timeout = max(req_timeout, 300.0)
             want_alpha = True
@@ -915,7 +916,7 @@ class GeminiImageEngine:
                     want_alpha = True
             if norm_studio_mode in ("transparent", "segment") or eff_bg == "transparent":
                 req_timeout = max(req_timeout, 240.0)
-            if previous_interaction_id:
+            if previous_interaction_id and not on_relay:
                 payload["previous_interaction_id"] = previous_interaction_id
 
         # Thinking level (when supported and not already locked by layer_decompose)
@@ -970,7 +971,7 @@ class GeminiImageEngine:
         if resp.status_code == 402:
             detail = _extract_api_error_detail(resp)
             raise GeminiImageError(
-                detail or "生图账户余额不足，请前往中转充值站随充随用后重试。",
+                detail or "账户余额不足，请先在极研充值后重试。",
                 status_code=402,
                 code="insufficient_balance",
                 details=_extract_402_details(resp, detail),
@@ -1121,7 +1122,7 @@ def probe_gemini_image_connection(
             "provider": "gemini",
             "model": eff_model,
             "latency_ms": 0,
-            "message": "尚未配置云端生图服务（请在「设置」中一键登录 UrbanDraw 账号或填写个人 API Key）",
+            "message": "尚未配置云端生图服务（请在「设置」中一键登录极研账号或填写个人 API Key）",
         }
 
     probe_url = f"{root_url}/v1beta/models/{eff_model}"

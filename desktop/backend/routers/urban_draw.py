@@ -410,7 +410,7 @@ def _official_origin(value: Any) -> bool:
 def _known_wallet_contract(data: dict[str, Any]) -> bool:
     return (data.get("micro_per_yuan", _UD_SCALE) == _UD_SCALE
             and data.get("credit_unit", "CNY") in ("CNY", "人民币余额（元）")
-            and data.get("site_name", "UrbanDraw") == "UrbanDraw"
+            and data.get("site_name", "极研") in ("UrbanDraw", "极研")
             and all(key not in data or _official_origin(data[key]) for key in ("web_base_url", "api_base_url")))
 
 
