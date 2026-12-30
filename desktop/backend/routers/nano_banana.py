@@ -47,6 +47,10 @@ from desktop.backend.routers.detail_aigc import (
     _save_comparison,
 )
 from desktop.backend.routers.urban_draw import get_active_urban_draw_device_token
+from desktop.backend.routers.urban_draw_chat_sync import (
+    get_chat_sync_coordinator,
+    studio_thread_id,
+)
 from src.config import ROOT_DIR
 from src.core.runtime_adapter import DEFAULT_PROJECT_ID, get_active_project_id
 from src.config.paths import get_writable_output_dir
@@ -346,6 +350,104 @@ def _validate_session_id(session_id: str) -> str:
     return clean
 
 
+def _is_finalized_turn(turn: dict[str, Any]) -> bool:
+    """Return True for completed/failed/interrupted turns; skip in-flight pending turns."""
+    return str(turn.get("status") or "").strip().lower() != "pending"
+
+
+def _enqueue_studio_sync(session_snapshot: dict[str, Any], *, project_id: str = "") -> None:
+    try:
+        pid = project_id or str(session_snapshot.get("project_id") or "")
+        if not pid:
+            for t in reversed(session_snapshot.get("turns") or []):
+                if isinstance(t, dict) and t.get("project_id"):
+                    pid = str(t["project_id"])
+                    break
+        get_chat_sync_coordinator().enqueue_studio_push(
+            session_snapshot,
+            project_id=pid or get_active_project_id(),
+        )
+    except Exception as exc:
+        logger.debug("Studio cloud sync enqueue skipped: %s", exc)
+
+
+def _local_turn_asset_exists(turn: dict[str, Any]) -> bool:
+    raw_path = str(turn.get("video_path") if turn.get("kind") == "video" else turn.get("image_path") or "").strip()
+    if not raw_path:
+        return False
+    try:
+        p = Path(raw_path)
+        return p.is_file() and not p.is_symlink()
+    except OSError:
+        return False
+
+
+def _merge_local_and_remote_sessions(local_sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Overlay pulled remote studio sessions for the active account without writing them to local disk."""
+    try:
+        remote_sessions = get_chat_sync_coordinator().get_cached_studio_sessions()
+    except Exception as exc:
+        logger.debug("Studio cloud sessions merge skipped: %s", exc)
+        return local_sessions
+
+    if not remote_sessions:
+        return local_sessions
+
+    merged: list[dict[str, Any]] = []
+    by_local_id: dict[str, dict[str, Any]] = {}
+    by_thread_id: dict[str, dict[str, Any]] = {}
+    for sess in local_sessions:
+        if not isinstance(sess, dict) or not sess.get("id"):
+            continue
+        copy_sess = dict(sess)
+        copy_sess["turns"] = [dict(t) for t in (sess.get("turns") or []) if isinstance(t, dict)]
+        sid = str(copy_sess["id"])
+        merged.append(copy_sess)
+        by_local_id[sid] = copy_sess
+        by_thread_id[studio_thread_id(sid)] = copy_sess
+
+    for rem in remote_sessions:
+        if not isinstance(rem, dict) or not rem.get("id"):
+            continue
+        rem_sid = str(rem["id"])
+        rem_tid = str(rem.get("cloud_thread_id") or studio_thread_id(rem_sid))
+        target = by_local_id.get(rem_sid) or by_thread_id.get(rem_tid)
+        if target is None:
+            merged.append(rem)
+            continue
+
+        target["cloud_synced"] = True
+        rem_turns = [t for t in (rem.get("turns") or []) if isinstance(t, dict) and t.get("id")]
+        rem_by_id = {str(t["id"]): t for t in rem_turns}
+        seen_local_ids: set[str] = set()
+        for lt in target["turns"]:
+            ltid = str(lt.get("id") or "")
+            if ltid:
+                seen_local_ids.add(ltid)
+            if _local_turn_asset_exists(lt):
+                lt["local_asset_available"] = True
+            elif ltid in rem_by_id and rem_by_id[ltid].get("image_url"):
+                lt["local_asset_available"] = False
+                lt["cloud_synced"] = True
+                lt["image_url"] = rem_by_id[ltid]["image_url"]
+
+        added_remote = False
+        for rt in rem_turns:
+            rtid = str(rt["id"])
+            if rtid not in seen_local_ids:
+                target["turns"].append(dict(rt))
+                added_remote = True
+
+        if added_remote:
+            target["turns"].sort(key=lambda t: (str(t.get("created_at") or ""), str(t.get("id") or "")))
+        rem_upd = str(rem.get("updated_at") or "")
+        if rem_upd > str(target.get("updated_at") or ""):
+            target["updated_at"] = rem_upd
+
+    merged.sort(key=lambda s: str(s.get("updated_at") or ""), reverse=True)
+    return merged
+
+
 def _ensure_session_and_append_turn(
     session_id: str | None,
     turn: dict[str, Any],
@@ -353,6 +455,7 @@ def _ensure_session_and_append_turn(
     default_title: str,
 ) -> dict[str, Any]:
     now = _utc_now_iso()
+    sync_snapshot: dict[str, Any] | None = None
     with _SESSIONS_LOCK:
         sessions = _load_sessions_unlocked()
         target: dict[str, Any] | None = None
@@ -379,13 +482,19 @@ def _ensure_session_and_append_turn(
         target["updated_at"] = now
         sessions.sort(key=lambda s: str(s.get("updated_at") or ""), reverse=True)
         _save_sessions_unlocked(sessions)
-        return target
+        if _is_finalized_turn(turn):
+            sync_snapshot = json.loads(json.dumps(target, ensure_ascii=False))
+    if sync_snapshot is not None:
+        _enqueue_studio_sync(sync_snapshot, project_id=str(turn.get("project_id") or ""))
+    return target
 
 
 def _record_turn(session_id: str, turn: dict[str, Any]) -> None:
     """Update the original journal entry without ever resurrecting a deleted session."""
+    sync_snapshot: dict[str, Any] | None = None
     with _SESSIONS_LOCK:
         sessions = _load_sessions_unlocked()
+        found = False
         for sess in sessions:
             if sess.get("id") == session_id:
                 for idx, old in enumerate(sess["turns"]):
@@ -393,8 +502,16 @@ def _record_turn(session_id: str, turn: dict[str, Any]) -> None:
                         sess["turns"][idx] = turn
                         sess["updated_at"] = _utc_now_iso()
                         _save_sessions_unlocked(sessions)
-                        return
-        raise RuntimeError("任务记录已不存在，已停止处理。")
+                        if _is_finalized_turn(turn):
+                            sync_snapshot = json.loads(json.dumps(sess, ensure_ascii=False))
+                        found = True
+                        break
+            if found:
+                break
+        if not found:
+            raise RuntimeError("任务记录已不存在，已停止处理。")
+    if sync_snapshot is not None:
+        _enqueue_studio_sync(sync_snapshot, project_id=str(turn.get("project_id") or ""))
 
 
 def _save_bytes(path: Path, data: bytes) -> None:
@@ -1169,7 +1286,7 @@ def get_sessions() -> dict[str, Any]:
         sessions = _load_sessions_unlocked()
         if _mark_interrupted_turns(sessions):
             _save_sessions_unlocked(sessions)
-    return {"status": "ok", "sessions": sessions}
+    return {"status": "ok", "sessions": _merge_local_and_remote_sessions(sessions)}
 
 
 @router.post("/sessions")
@@ -1218,6 +1335,8 @@ def rename_session(session_id: str, req: UpdateSessionRequest) -> dict[str, Any]
             "label": str(req.style_anchor.get("label") or "").strip()[:120],
         }
 
+    updated_item: dict[str, Any] | None = None
+    sync_snapshot: dict[str, Any] | None = None
     with _SESSIONS_LOCK:
         sessions = _load_sessions_unlocked()
         for item in sessions:
@@ -1228,8 +1347,14 @@ def rename_session(session_id: str, req: UpdateSessionRequest) -> dict[str, Any]
                     item["style_anchor"] = sanitized_anchor
                 item["updated_at"] = _utc_now_iso()
                 _save_sessions_unlocked(sessions)
-                return {"status": "ok", "session": item}
-    raise HTTPException(status_code=404, detail="会话不存在")
+                updated_item = item
+                sync_snapshot = json.loads(json.dumps(item, ensure_ascii=False))
+                break
+    if updated_item is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if sync_snapshot is not None:
+        _enqueue_studio_sync(sync_snapshot)
+    return {"status": "ok", "session": updated_item}
 
 
 @router.delete("/sessions/{session_id}")
@@ -1245,6 +1370,10 @@ def delete_session(session_id: str) -> dict[str, Any]:
         if len(kept) == len(sessions):
             raise HTTPException(status_code=404, detail="会话不存在")
         _save_sessions_unlocked(kept)
+    try:
+        get_chat_sync_coordinator().enqueue_studio_delete(sid)
+    except Exception as exc:
+        logger.debug("Studio cloud delete enqueue skipped: %s", exc)
     return {"status": "ok", "deleted": sid}
 
 

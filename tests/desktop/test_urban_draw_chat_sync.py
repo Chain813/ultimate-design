@@ -721,3 +721,383 @@ def test_copilot_persists_per_project_survives_restart_and_syncs_async(
         assert '"type": "done"' in r_stream_err.text
         assert chat_sync.get_chat_sync_coordinator().flush_sync_queue(timeout=5.0)
         assert len(client.get("/api/v1/copilot/history").json()["history"]) == 2
+
+
+def test_studio_syncs_finalized_turns_style_anchor_and_delete_with_zero_os_paths(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import base64
+    import time
+
+    from desktop.backend.routers import nano_banana as nb_router
+    from desktop.backend.routers import urban_draw_chat_sync as chat_sync
+
+    _setup_isolated_env(tmp_path, monkeypatch)
+    nb_router._clear_relay_pricing_cache()
+    dev_tok = _make_demo_token("ud_dev", "studio_sync_01")
+    ak = "u_dddd111122223333"
+    monkeypatch.setenv("GEMINI_API_BASE_URL", "https://draw.239020.xyz")
+
+    out_png = _make_png(tmp_path / "gen_src.png", size=(320, 200)).read_bytes()
+    out_b64 = base64.b64encode(out_png).decode("ascii")
+
+    class _FakeGenResp:
+        def __init__(self) -> None:
+            self.status_code = 200
+            self.headers = {"X-UD-Charged-Yuan": "0.4500", "X-UD-Balance-Yuan": "9.5500"}
+            self._payload = {
+                "id": "inter_studio_sync_1",
+                "steps": [
+                    {
+                        "type": "model_output",
+                        "content": [{"type": "image", "mime_type": "image/png", "data": out_b64}],
+                    }
+                ],
+            }
+            self.text = json.dumps(self._payload)
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    monkeypatch.setattr(
+        "src.engines.gemini_image_engine.requests.post",
+        lambda url, headers, json, timeout: _FakeGenResp(),
+    )
+
+    app = create_app()
+    with TestClient(app) as client:
+        _connect_device_and_authorize(client, monkeypatch, dev_token=dev_tok, device_id="dev_studio_a", account_key=ak)
+
+        att_counter = 0
+        cloud_calls: list[dict[str, Any]] = []
+
+        def _fake_cloud(method: str, url: str, **kw):
+            nonlocal att_counter
+            cloud_calls.append({"method": method, "url": url, "json": kw.get("json"), "data": kw.get("data"), "files": kw.get("files")})
+            if method == "POST" and url.endswith("/attachments"):
+                att_counter += 1
+                return _fake_httpx_response(
+                    200,
+                    {"id": f"att_{att_counter:024x}", "width": 320, "height": 200},
+                    url=url,
+                )
+            if method == "PUT":
+                return _fake_httpx_response(200, {"status": "ok", "version": len([c for c in cloud_calls if c["method"] == "PUT"])}, url=url)
+            if method == "DELETE":
+                return _fake_httpx_response(200, {"status": "ok"}, url=url)
+            raise AssertionError(f"Unexpected {method} {url}")
+
+        monkeypatch.setattr(httpx, "request", _fake_cloud)
+
+        # Create session, upload white-model base & style anchor
+        sid = client.post("/api/v1/nano-banana/sessions", json={"title": "街区方案"}).json()["session"]["id"]
+        expected_tid = chat_sync.studio_thread_id(sid)
+
+        up_ref = client.post(
+            "/api/v1/nano-banana/upload",
+            files={"file": ("white_model.png", _make_png(tmp_path / "wm.png", size=(200, 140)).read_bytes(), "image/png")},
+        )
+        up_anc = client.post(
+            "/api/v1/nano-banana/upload",
+            files={"file": ("anchor.png", _make_png(tmp_path / "anc.png", size=(200, 140), mode="RGBA").read_bytes(), "image/png")},
+        )
+        assert up_ref.status_code == 200 and up_anc.status_code == 200
+
+        # Pin style anchor via PATCH -> triggers studio sync push
+        r_patch = client.patch(
+            f"/api/v1/nano-banana/sessions/{sid}",
+            json={
+                "title": "历史街区更新",
+                "style_anchor": {
+                    "turn_id": "nb_anc_1",
+                    "image_path": up_anc.json()["path"],
+                    "image_url": up_anc.json()["url"],
+                    "label": "红砖拱廊风格",
+                },
+            },
+        )
+        assert r_patch.status_code == 200
+        assert chat_sync.get_chat_sync_coordinator().flush_sync_queue(timeout=5.0)
+        assert any(c["method"] == "POST" and (c.get("data") or {}).get("kind") == "style_anchor" for c in cloud_calls)
+
+        # Generate image -> finalized turn pushes generated_image + white_model_base previews with zero local paths
+        gen = client.post(
+            "/api/v1/nano-banana/generate-image",
+            json={
+                "session_id": sid,
+                "prompt": "历史红砖街区晨光写实效果",
+                "image_size": "1K",
+                "aspect_ratio": "16:9",
+                "reference_paths": [up_ref.json()["path"]],
+                "strict_gis_anchor": True,
+            },
+        )
+        assert gen.status_code == 200
+        job_id = gen.json()["job_id"]
+        deadline = time.time() + 8.0
+        job_status = ""
+        while time.time() < deadline:
+            j = client.get(f"/api/v1/system/jobs/{job_id}").json()
+            job_status = j.get("status", "")
+            if job_status in ("succeeded", "failed", "cancelled"):
+                break
+            time.sleep(0.05)
+        assert job_status == "succeeded"
+        assert chat_sync.get_chat_sync_coordinator().flush_sync_queue(timeout=5.0)
+
+        put_calls = [c for c in cloud_calls if c["method"] == "PUT" and c["url"].endswith(f"/api/chats/{expected_tid}")]
+        assert len(put_calls) >= 2
+        latest_put = put_calls[-1]["json"]
+        assert latest_put["channel"] == "desktop_studio"
+        assert latest_put["title"] == "历史街区更新"
+        assert latest_put["session_meta"]["style_anchor"]["attachment_id"].startswith("att_")
+        assert len(latest_put["messages"]) == 1
+        turn_msg = latest_put["messages"][0]
+        assert turn_msg["role"] == "studio_turn"
+        assert turn_msg["studio_meta"]["status"] == "succeeded"
+        att_kinds = {a["kind"] for a in turn_msg["attachments"]}
+        assert "generated_image" in att_kinds
+        assert "white_model_base" in att_kinds
+
+        dumped = json.dumps(latest_put, ensure_ascii=False)
+        for forbidden in ("image_path", "source_before_path", "layer_paths", "svg_path", "video_path", "C:\\", "E:\\", "/Users/", "/home/"):
+            assert forbidden not in dumped
+
+        # Style anchor image was NOT re-uploaded on the 2nd push (sha256 dedup cache)
+        anchor_uploads = [c for c in cloud_calls if c["method"] == "POST" and (c.get("data") or {}).get("kind") == "style_anchor"]
+        assert len(anchor_uploads) == 1
+
+        # Delete session -> enqueues DELETE /api/chats/{expected_tid}
+        assert client.delete(f"/api/v1/nano-banana/sessions/{sid}").status_code == 200
+        assert chat_sync.get_chat_sync_coordinator().flush_sync_queue(timeout=5.0)
+        assert any(c["method"] == "DELETE" and c["url"].endswith(f"/api/chats/{expected_tid}") for c in cloud_calls)
+
+
+def test_studio_pull_merges_remote_preview_blocks_handoff_and_purges_on_disconnect(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from desktop.backend.routers import urban_draw_chat_sync as chat_sync
+
+    _setup_isolated_env(tmp_path, monkeypatch)
+    dev_tok = _make_demo_token("ud_dev", "studio_pull_01")
+    ak = "u_eeee111122223333"
+    remote_att = "att_" + "9" * 24
+
+    app = create_app()
+    with TestClient(app) as client:
+        # Local session on disk
+        local_sid = client.post("/api/v1/nano-banana/sessions", json={"title": "本机画布"}).json()["session"]["id"]
+
+        _connect_device_and_authorize(client, monkeypatch, dev_token=dev_tok, device_id="dev_pc_b", account_key=ak)
+
+        # Pull a remote-only studio session generated on another device (dev_pc_a)
+        def _fake_pull(method: str, url: str, **kw):
+            params = kw.get("params") or {}
+            if url.endswith("/api/chats") and params.get("channel") == "desktop_copilot":
+                return _fake_httpx_response(200, {"threads": []}, url=url)
+            if url.endswith("/api/chats") and params.get("channel") == "desktop_studio":
+                return _fake_httpx_response(
+                    200,
+                    {
+                        "threads": [
+                            {
+                                "id": "th_stu_nb_remote9999",
+                                "project_id": "proj_alpha",
+                                "origin_device_id": "dev_pc_a",
+                                "title": "另一台电脑的画布",
+                                "version": 1,
+                                "updated_at": "2026-12-30T12:00:00Z",
+                            }
+                        ]
+                    },
+                    url=url,
+                )
+            if url.endswith("/api/chats/th_stu_nb_remote9999"):
+                return _fake_httpx_response(
+                    200,
+                    {
+                        "id": "th_stu_nb_remote9999",
+                        "channel": "desktop_studio",
+                        "project_id": "proj_alpha",
+                        "origin_device_id": "dev_pc_a",
+                        "title": "另一台电脑的画布",
+                        "model": "gemini-nano-banana-3",
+                        "version": 1,
+                        "updated_at": "2026-12-30T12:00:00Z",
+                        "messages": [
+                            {
+                                "id": "nb_remote_turn_1",
+                                "role": "studio_turn",
+                                "created_at": "2026-12-30T12:00:00Z",
+                                "text": "远端设备渲染的鸟瞰方案",
+                                "charged_yuan": "0.4500",
+                                "attachments": [
+                                    {
+                                        "id": remote_att,
+                                        "kind": "generated_image",
+                                        "file_name": "render.webp",
+                                        "width": 1280,
+                                        "height": 720,
+                                    }
+                                ],
+                                "studio_meta": {
+                                    "studio_mode": "generate",
+                                    "kind": "image",
+                                    "model": "gemini-nano-banana-3",
+                                    "model_label": "Nano Banana 3",
+                                    "status": "succeeded",
+                                    "image_size": "2K",
+                                    "aspect_ratio": "16:9",
+                                    "origin_device_id": "dev_pc_a",
+                                },
+                            }
+                        ],
+                    },
+                    url=url,
+                )
+            raise AssertionError(f"Unexpected {method} {url}")
+
+        monkeypatch.setattr(httpx, "request", _fake_pull)
+        r_pull = client.post("/api/urban-draw/chat-sync/pull", json={"project_id": "proj_alpha"})
+        assert r_pull.status_code == 200
+        assert r_pull.json()["studio_count"] == 1
+
+        # GET /api/v1/nano-banana/sessions merges local + remote-only session cleanly
+        sessions = client.get("/api/v1/nano-banana/sessions").json()["sessions"]
+        ids = {s["id"] for s in sessions}
+        assert local_sid in ids
+        assert "nb_remote9999" in ids
+
+        remote_sess = next(s for s in sessions if s["id"] == "nb_remote9999")
+        assert remote_sess["cloud_synced"] is True
+        assert len(remote_sess["turns"]) == 1
+        rturn = remote_sess["turns"][0]
+        assert rturn["local_asset_available"] is False
+        assert rturn["cloud_synced"] is True
+        assert rturn["image_url"] == f"/api/urban-draw/chat-sync/attachments/{remote_att}"
+        assert rturn["image_path"] == ""
+
+        # Remote-only preview turn MUST NOT bypass strict local file checks for Stage 10 / Stage 13 A3!
+        r_s10 = client.post(
+            "/api/v1/nano-banana/send-to-stage10",
+            json={
+                "image_path": f"/api/urban-draw/chat-sync/attachments/{remote_att}",
+                "turn_id": "nb_remote_turn_1",
+                "project_id": "proj_alpha",
+                "plot_id": "P1",
+                "plot_name": "North",
+            },
+        )
+        assert r_s10.status_code in (409, 422)
+
+        r_atlas = client.post(
+            "/api/v1/nano-banana/send-to-atlas",
+            json={
+                "image_path": f"/api/urban-draw/chat-sync/attachments/{remote_att}",
+                "turn_id": "nb_remote_turn_1",
+                "project_id": "proj_alpha",
+            },
+        )
+        assert r_atlas.status_code in (409, 422)
+
+        # Disconnecting immediately hides remote-only sessions while preserving local disk sessions!
+        client.delete("/api/urban-draw/session")
+        sessions_after = client.get("/api/v1/nano-banana/sessions").json()["sessions"]
+        ids_after = {s["id"] for s in sessions_after}
+        assert local_sid in ids_after
+        assert "nb_remote9999" not in ids_after
+        assert chat_sync._REMOTE_CACHE == {}
+
+
+def test_studio_pending_turns_skipped_offline_resilient_and_same_session_merge(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from desktop.backend.routers import nano_banana as nb_router
+    from desktop.backend.routers import urban_draw_chat_sync as chat_sync
+
+    _setup_isolated_env(tmp_path, monkeypatch)
+    dev_tok = _make_demo_token("ud_dev", "studio_edge_01")
+    ak = "u_ffff111122223333"
+    remote_att = "att_" + "7" * 24
+
+    app = create_app()
+    with TestClient(app) as client:
+        _connect_device_and_authorize(client, monkeypatch, dev_token=dev_tok, device_id="dev_edge", account_key=ak)
+
+        calls: list[tuple[str, str]] = []
+
+        def _fail_upstream(method: str, url: str, **kw):
+            calls.append((method, url))
+            raise httpx.ConnectError("cloud offline")
+
+        monkeypatch.setattr(httpx, "request", _fail_upstream)
+
+        # 1. Pending turn must NOT enqueue any cloud push
+        sid = "nb_pending001"
+        nb_router._ensure_session_and_append_turn(
+            sid,
+            {"id": "nb_turn_pend", "kind": "image", "status": "pending", "prompt": "running", "created_at": "2026-12-30T09:00:00Z"},
+            default_title="挂起测试",
+        )
+        assert chat_sync.get_chat_sync_coordinator().flush_sync_queue(timeout=5.0)
+        assert calls == []
+
+        # 2. Failed finalized turn enqueues push; offline ConnectError never breaks local disk write
+        nb_router._ensure_session_and_append_turn(
+            sid,
+            {"id": "nb_turn_fail", "kind": "image", "status": "failed", "prompt": "bad", "notes": "error", "created_at": "2026-12-30T09:01:00Z"},
+            default_title="挂起测试",
+        )
+        assert chat_sync.get_chat_sync_coordinator().flush_sync_queue(timeout=5.0)
+        assert len(calls) == 1
+        local_sessions = json.loads((tmp_path / "nano_banana" / "sessions.json").read_text(encoding="utf-8"))
+        assert any(s["id"] == sid for s in local_sessions)
+
+        # 3. Same-session merge: local full-res turn + remote-only turn from another PC
+        local_img = _make_png(tmp_path / "nano_banana" / "outputs" / "nb_local_ok.png", size=(120, 80))
+        nb_router._ensure_session_and_append_turn(
+            sid,
+            {
+                "id": "nb_local_ok",
+                "kind": "image",
+                "prompt": "本机原图",
+                "image_path": str(local_img),
+                "image_url": "/output/nano_banana/outputs/nb_local_ok.png",
+                "created_at": "2026-12-30T09:02:00Z",
+            },
+            default_title="挂起测试",
+        )
+        tid = chat_sync.studio_thread_id(sid)
+        with chat_sync._STATE_LOCK:
+            chat_sync._REMOTE_CACHE.setdefault(ak, {}).setdefault("desktop_studio", {})[tid] = {
+                "id": tid,
+                "channel": "desktop_studio",
+                "project_id": "proj_alpha",
+                "origin_device_id": "dev_other",
+                "title": "挂起测试",
+                "updated_at": "2026-12-30T09:05:00Z",
+                "messages": [
+                    {
+                        "id": "nb_other_pc_turn",
+                        "role": "studio_turn",
+                        "created_at": "2026-12-30T09:05:00Z",
+                        "text": "另一台电脑追加的方案",
+                        "attachments": [
+                            {"id": remote_att, "kind": "generated_image", "file_name": "p.webp", "width": 800, "height": 600}
+                        ],
+                        "studio_meta": {"studio_mode": "generate", "kind": "image", "status": "succeeded"},
+                    }
+                ],
+            }
+
+        merged = client.get("/api/v1/nano-banana/sessions").json()["sessions"]
+        sess_obj = next(s for s in merged if s["id"] == sid)
+        assert sess_obj["cloud_synced"] is True
+        by_tid = {t["id"]: t for t in sess_obj["turns"]}
+        assert by_tid["nb_local_ok"]["local_asset_available"] is True
+        assert by_tid["nb_other_pc_turn"]["local_asset_available"] is False
+        assert by_tid["nb_other_pc_turn"]["image_url"] == f"/api/urban-draw/chat-sync/attachments/{remote_att}"
+
+        # Remote turn was NOT written into local sessions.json on disk
+        disk_raw = (tmp_path / "nano_banana" / "sessions.json").read_text(encoding="utf-8")
+        assert "nb_other_pc_turn" not in disk_raw
