@@ -40,6 +40,7 @@ from desktop.backend.routers import (
     strategy_plan,
     system,
     urban_draw,
+    urban_draw_chat_sync,
 )
 from src.config.paths import ROOT_DIR, get_writable_output_dir
 
@@ -315,6 +316,10 @@ def create_app() -> FastAPI:
     )
     application.include_router(
         urban_draw.router,
+        dependencies=[Depends(verify_session_token)],
+    )
+    application.include_router(
+        urban_draw_chat_sync.router,
         dependencies=[Depends(verify_session_token)],
     )
 
