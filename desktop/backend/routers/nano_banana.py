@@ -29,13 +29,15 @@ import threading
 import time
 from typing import Any
 import uuid
+import zipfile
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field, StrictInt
 
 from desktop.backend.job_manager import JobContext, get_job_manager
 from desktop.backend.project_layer_settings import _checked_file
 from desktop.backend.routers.detail_aigc import (
+    RENEWAL_STRATEGY_STYLES,
     BeforeAfterUpdateRequest,
     _aigc_folder,
     _comparison_lock,
@@ -44,9 +46,11 @@ from desktop.backend.routers.detail_aigc import (
 )
 from desktop.backend.routers.urban_draw import get_active_urban_draw_device_token
 from src.config import ROOT_DIR
-from src.core.runtime_adapter import get_active_project_id
+from src.core.runtime_adapter import DEFAULT_PROJECT_ID, get_active_project_id
 from src.config.paths import get_writable_output_dir
 from src.config.user_settings import DEFAULT_SETTINGS, get_effective_setting
+from src.engines import llm_engine
+from src.engines.site_diagnostic_engine import metric, resolve_project_plot
 from src.engines.gemini_image_engine import (
     GEMINI_IMAGE_MODELS,
     STUDIO_DEFAULT_IMAGE_MODEL,
@@ -468,8 +472,12 @@ class CreateSessionRequest(BaseModel):
     title: str = Field(default="新建画布", max_length=60)
 
 
-class RenameSessionRequest(BaseModel):
-    title: str = Field(..., min_length=1, max_length=60)
+class UpdateSessionRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=60)
+    style_anchor: dict[str, Any] | None = Field(default=None)
+
+
+RenameSessionRequest = UpdateSessionRequest
 
 
 class CaptureSiteBaseRequest(BaseModel):
@@ -482,6 +490,9 @@ class CaptureSiteBaseRequest(BaseModel):
     bbox: list[float] | None = Field(default=None)
     width: int = Field(default=1280, ge=512, le=2048)
     height: int = Field(default=720, ge=512, le=2048)
+    layer_overrides: dict[str, bool] | None = None
+    include_osm_context: bool = True
+    draw_selection_outline: bool = False
 
 
 class GenerateImageRequest(BaseModel):
@@ -498,6 +509,8 @@ class GenerateImageRequest(BaseModel):
     layer_count: int = Field(default=4, ge=3, le=6)
     reference_paths: list[str] = Field(default_factory=list)
     mask_path: str | None = None
+    style_anchor_path: str | None = None
+    strict_gis_anchor: bool = Field(default=False)
     previous_interaction_id: str | None = None
     auto_translate_en: bool = Field(default=False)
 
@@ -525,6 +538,21 @@ class SendToStage10Request(BaseModel):
     plot_id: str | StrictInt | None = None
     slot: str = Field(default="after")  # "after" | "before"
     plot_name: str | None = None
+    send_pair: bool = Field(default=False)
+
+
+class EnhancePromptRequest(BaseModel):
+    prompt: str = Field(default="", max_length=4000)
+    style_id: str | None = None
+    plot_name: str | None = None
+    plot_id: str | int | None = None
+
+
+class SendToAtlasRequest(BaseModel):
+    image_path: str = Field(..., min_length=1)
+    turn_id: str | None = None
+    project_id: str = Field(..., min_length=1, max_length=128)
+    allow_legacy_import: bool = Field(default=False, strict=True)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -631,6 +659,7 @@ def _get_relay_pricing_map() -> dict[str, dict[str, Any]] | None:
                 id_counts[mid] = id_counts.get(mid, 0) + 1
 
     parsed: dict[str, dict[str, Any]] = {}
+    has_verified_or_paused = False
     for entry in raw_models:
         if not isinstance(entry, dict):
             continue
@@ -641,10 +670,17 @@ def _get_relay_pricing_map() -> dict[str, dict[str, Any]] | None:
         media_type = entry.get("media_type")
         is_video = media_type == "video" or (media_type is None and mid == OMNI_VIDEO_MODEL)
         avail_raw = entry.get("available")
-        avail_ok = (avail_raw is None or avail_raw is True) and not entry.get("unavailable_code")
+        has_unavail_code = bool(entry.get("unavailable_code"))
+        avail_ok = (avail_raw is None or avail_raw is True) and not has_unavail_code
         raw_sizes = entry.get("allowed_sizes")
         raw_est = entry.get("estimated_yuan")
         raw_hold = entry.get("prehold_micro")
+        empty_sizes = raw_sizes is None or (isinstance(raw_sizes, list) and len(raw_sizes) == 0)
+        is_explicit_pause = (
+            avail_raw in (None, False)
+            and (avail_raw is False or has_unavail_code)
+            and empty_sizes
+        )
 
         if is_video:
             clean_sizes: list[str] = []
@@ -665,6 +701,8 @@ def _get_relay_pricing_map() -> dict[str, dict[str, Any]] | None:
                 if not all_valid:
                     clean_sizes = []
                     clean_est = {}
+            if clean_sizes or is_explicit_pause:
+                has_verified_or_paused = True
             parsed[mid] = {
                 "media_type": "video",
                 "available": bool(clean_sizes),
@@ -703,6 +741,8 @@ def _get_relay_pricing_map() -> dict[str, dict[str, Any]] | None:
                     clean_sizes = []
                     clean_est = {}
                     clean_hold = {}
+            if clean_sizes or is_explicit_pause:
+                has_verified_or_paused = True
             parsed[mid] = {
                 "media_type": "image",
                 "available": bool(clean_sizes),
@@ -711,7 +751,7 @@ def _get_relay_pricing_map() -> dict[str, dict[str, Any]] | None:
                 "prehold_micro": clean_hold,
             }
 
-    if not parsed:
+    if not parsed or not has_verified_or_paused:
         return None
 
     with _RELAY_PRICE_LOCK:
@@ -814,10 +854,129 @@ def get_nano_banana_catalog() -> dict[str, Any]:
         "aspect_ratios": list(SUPPORTED_ASPECT_RATIOS_ORDERED),
         "image_models": image_models_payload,
         "video_model": video_model_payload,
+        "planning_styles": [{"id": s["id"], "name": s["name"]} for s in RENEWAL_STRATEGY_STYLES],
         "site_views": [
             {"id": k, "label": str(getattr(v, "name", k))}
             for k, v in PRESET_VIEWS.items()
         ],
+    }
+
+
+def _fmt_constraint_num(value: float) -> str:
+    return str(int(value)) if value == int(value) else f"{value:g}"
+
+
+def _is_truthy_heritage(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return math.isfinite(raw) and raw != 0
+    if isinstance(raw, str):
+        return raw.strip().lower() not in ("", "0", "false", "no", "none", "null", "无", "否")
+    return bool(raw)
+
+
+@router.post("/enhance-prompt")
+def post_enhance_prompt(req: EnhancePromptRequest) -> dict[str, Any]:
+    """Enhance user architectural prompt with optional strategy style and measured statutory plot constraints."""
+    matched_style: dict[str, Any] | None = None
+    raw_style = (req.style_id or "").strip()
+    if raw_style:
+        for st in RENEWAL_STRATEGY_STYLES:
+            if raw_style in (st.get("id"), st.get("name"), st.get("legacy_name")):
+                matched_style = st
+                break
+
+    tp: dict[str, Any] = {}
+    try:
+        resolved_tp, _ = resolve_project_plot(req.plot_name, req.plot_id)
+        if isinstance(resolved_tp, dict):
+            tp = resolved_tp
+    except Exception as exc:
+        logger.debug("enhance-prompt resolve_project_plot fallback: %s", exc)
+
+    resolved_plot_name = str(tp.get("name") or req.plot_name or "").strip()
+    constraints_applied: list[str] = []
+    visual_constraints: list[str] = []
+
+    height_max = metric(tp.get("height_max"))
+    if height_max is not None and height_max > 0:
+        constraints_applied.append(f"控规限高 ≤ {_fmt_constraint_num(height_max)}m")
+        visual_constraints.append("严格控制低多层建筑体量，禁止超高层加建")
+
+    if _is_truthy_heritage(tp.get("heritage_purple_line")):
+        constraints_applied.append("历史风貌紫线保护")
+        visual_constraints.append("尊重历史风貌尺度，沿用传统屋面与砌体肌理")
+
+    green_min = metric(tp.get("green_min"))
+    if green_min is not None and green_min >= 25:
+        constraints_applied.append(f"绿地率 ≥ {_fmt_constraint_num(green_min)}%")
+        visual_constraints.append("突出高绿视率乔灌复层绿化与公共绿地")
+
+    far_max = metric(tp.get("far_max"))
+    if far_max is not None and far_max > 0:
+        constraints_applied.append(f"容积率 ≤ {_fmt_constraint_num(far_max)}")
+        if far_max <= 1.5:
+            visual_constraints.append("保持疏朗低密度街区开发强度与开敞院落空间")
+        else:
+            visual_constraints.append("控制合理街区开发强度与宜人街道界面尺度")
+
+    raw_prompt = (req.prompt or "").strip()
+    parts: list[str] = []
+    if raw_prompt:
+        parts.append(raw_prompt)
+    elif resolved_plot_name:
+        parts.append(f"{resolved_plot_name}城市更新建筑空间效果图")
+    else:
+        parts.append("城市更新建筑空间写实效果图")
+
+    if matched_style:
+        parts.append(
+            f"采用「{matched_style['name']}」设计策略，"
+            f"材质质感：{matched_style['materials']}；"
+            f"光影层次：{matched_style['lighting']}；"
+            f"空间氛围：{matched_style['atmosphere']}"
+        )
+    if visual_constraints:
+        parts.append("法定控规视觉约束：" + "，".join(visual_constraints))
+    parts.append("建筑摄影写实级光影与材质细节，比例真实自然，画面中禁止出现文字、数字或水印")
+    deterministic_prompt = "。".join(p.rstrip("。；，") for p in parts if p.strip()) + "。"
+
+    enhanced = deterministic_prompt
+    if llm_engine.is_llm_configured():
+        try:
+            llm_lines = [
+                f"原始画面描述：{raw_prompt or '（请结合地块与风格补全写实城市更新场景）'}",
+            ]
+            if resolved_plot_name:
+                llm_lines.append(f"目标地块：{resolved_plot_name}")
+            if matched_style:
+                llm_lines.append(
+                    f"规划更新风格：{matched_style['name']}（材质：{matched_style['materials']}；"
+                    f"光影：{matched_style['lighting']}；氛围：{matched_style['atmosphere']}）"
+                )
+            if visual_constraints:
+                llm_lines.append("必须通过空间形态体现的控规约束：" + "；".join(visual_constraints))
+            llm_lines.append(
+                "请润色为一段简洁凝练的中文建筑视觉生图提示词（100-240字），聚焦建筑体量、立面材质、公共空间与自然光影，"
+                "严格禁止在画面中生成任何文字、数字标注、图例或水印。"
+            )
+            llm_out = llm_engine.call_llm_engine(
+                prompt="\n".join(llm_lines),
+                system_prompt="你是专业城乡规划与建筑可视化提示词工程师，只输出最终中文生图提示词，禁止输出多余解释，禁止在画面中出现文字、数字或水印。",
+                model="deepseek-v4-flash",
+            )
+            if not llm_engine.is_llm_error_text(llm_out) and len(llm_out.strip()) >= 16:
+                enhanced = llm_out.strip()
+        except Exception as exc:
+            logger.debug("enhance-prompt LLM polish fell back to deterministic prompt: %s", exc)
+
+    return {
+        "status": "ok",
+        "enhanced_prompt": enhanced,
+        "style_name": matched_style["name"] if matched_style else None,
+        "plot_name": resolved_plot_name or None,
+        "constraints_applied": constraints_applied,
     }
 
 
@@ -855,14 +1014,37 @@ def create_session(req: CreateSessionRequest) -> dict[str, Any]:
 
 
 @router.patch("/sessions/{session_id}")
-def rename_session(session_id: str, req: RenameSessionRequest) -> dict[str, Any]:
+def rename_session(session_id: str, req: UpdateSessionRequest) -> dict[str, Any]:
     sid = _validate_session_id(session_id)
-    new_title = req.title.strip()[:60]
+    has_title = "title" in req.model_fields_set
+    has_anchor = "style_anchor" in req.model_fields_set
+    new_title: str | None = None
+    if has_title:
+        clean_title = (req.title or "").strip()[:60]
+        if not clean_title:
+            raise HTTPException(status_code=422, detail="会话标题不能为空")
+        new_title = clean_title
+
+    sanitized_anchor: dict[str, Any] | None = None
+    if has_anchor and req.style_anchor is not None:
+        anchor_path = _resolve_allowed_media_path(req.style_anchor.get("image_path"), label="风格锚点图")
+        canonical_url = _to_output_url(anchor_path)
+        raw_url = str(req.style_anchor.get("image_url") or "").strip()
+        sanitized_anchor = {
+            "turn_id": str(req.style_anchor.get("turn_id") or "").strip()[:128],
+            "image_path": str(anchor_path),
+            "image_url": canonical_url or raw_url,
+            "label": str(req.style_anchor.get("label") or "").strip()[:120],
+        }
+
     with _SESSIONS_LOCK:
         sessions = _load_sessions_unlocked()
         for item in sessions:
             if item.get("id") == sid:
-                item["title"] = new_title
+                if has_title and new_title is not None:
+                    item["title"] = new_title
+                if has_anchor:
+                    item["style_anchor"] = sanitized_anchor
                 item["updated_at"] = _utc_now_iso()
                 _save_sessions_unlocked(sessions)
                 return {"status": "ok", "session": item}
@@ -961,12 +1143,24 @@ def capture_site_base(req: CaptureSiteBaseRequest) -> dict[str, Any]:
     project_id = get_active_project_id()
     if req.project_id is not None and req.project_id != project_id:
         raise HTTPException(409, "工程已切换，请重新选择白模。")
+    raw_mode = (req.control_mode or "white_model").strip().lower()
+    safe_mode = raw_mode if raw_mode in ("white_model", "plan_white", "depth", "canny") else "white_model"
     dest_path = _studio_root() / "uploads" / f"site_{uuid.uuid4().hex}.png"
     try:
         meta = render_project_white_model(
-            dest_path, project_id=project_id, scope=req.scope, plot_id=req.plot_id,
-            plot_name=req.plot_name, bbox=req.bbox, mode=req.control_mode.strip().lower(),
-            view_preset=req.view_preset, width=req.width, height=req.height,
+            dest_path,
+            project_id=project_id,
+            scope=req.scope,
+            plot_id=req.plot_id,
+            plot_name=req.plot_name,
+            bbox=req.bbox,
+            mode=safe_mode,
+            view_preset=req.view_preset,
+            width=req.width,
+            height=req.height,
+            draw_selection_outline=req.draw_selection_outline,
+            layer_overrides=req.layer_overrides,
+            include_osm_context=req.include_osm_context,
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
@@ -1020,6 +1214,7 @@ def post_generate_image(req: GenerateImageRequest) -> dict[str, Any]:
 
     ref_files = [_resolve_allowed_media_path(p, label="参考图") for p in req.reference_paths[:14]]
     mask_file = _resolve_allowed_media_path(req.mask_path, label="蒙版图") if req.mask_path else None
+    anchor_file = _resolve_allowed_media_path(req.style_anchor_path, label="风格锚点图") if req.style_anchor_path else None
 
     if mode == "segment" and not ref_files:
         raise HTTPException(status_code=422, detail="主体抠图需先附上一张原图")
@@ -1070,7 +1265,9 @@ def post_generate_image(req: GenerateImageRequest) -> dict[str, Any]:
     run_id = f"nb_{int(time.time())}_{uuid.uuid4().hex[:8]}"
     primary_out = out_dir / f"{run_id}.png"
 
-    turn = {
+    use_gis_anchor = bool(req.strict_gis_anchor and ref_files and mode == "generate")
+
+    turn: dict[str, Any] = {
         "id": run_id, "request_id": req.request_id, "kind": "image", "mode": mode,
         "project_id": get_active_project_id(),
         "model": model_id, "model_label": spec["short_label"], "prompt": req.prompt.strip(),
@@ -1078,6 +1275,13 @@ def post_generate_image(req: GenerateImageRequest) -> dict[str, Any]:
         "image_size": img_size, "aspect_ratio": req.aspect_ratio,
         "cost_estimate": cost_est, "created_at": _utc_now_iso(),
     }
+    if ref_files and mode in ("inpaint", "generate"):
+        turn["source_before_path"] = str(ref_files[0])
+        turn["source_before_url"] = _to_output_url(ref_files[0])
+    if anchor_file is not None and mode == "generate":
+        turn["style_anchor_url"] = _to_output_url(anchor_file)
+    if use_gis_anchor:
+        turn["strict_gis_anchor"] = True
 
     def generate(ctx: JobContext, sent_prompt: str, checkpoint: Callable[..., None]) -> dict[str, Any]:
         def on_received(interaction_id: str, originals: list[bytes], svg: str) -> None:
@@ -1089,12 +1293,13 @@ def post_generate_image(req: GenerateImageRequest) -> dict[str, Any]:
         res = engine.generate(
             sent_prompt,
             reference_images=ref_files if ref_files else None,
-            generation_mode="photo_guided" if ref_files else "text_only",
+            style_anchor_image=anchor_file,
+            generation_mode="gis_guided" if use_gis_anchor else ("photo_guided" if ref_files else "text_only"),
             aspect_ratio=req.aspect_ratio,
             image_size=img_size,
             previous_interaction_id=req.previous_interaction_id if mode != "svg_layering" else None,
             verbatim_prompt=True,
-            strict_reference=False,
+            strict_reference=use_gis_anchor,
             studio_mode=mode,
             mask_image=mask_file,
             background=req.background,
@@ -1249,7 +1454,79 @@ def recover_video(session_id: str, turn_id: str) -> dict[str, Any]:
         return _queue_turn(sid, turn, output, "获取原视频", download, resume=True)
 
 
-def _handoff_source(req: SendToStage10Request) -> tuple[Path, str]:
+def _verified_studio_output_file(raw_path: Any, outputs_dir: Path) -> Path:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise HTTPException(status_code=400, detail="图层路径无效")
+    p = Path(raw_path)
+    if p.is_symlink() or p.is_junction():
+        raise HTTPException(status_code=400, detail="拒绝读取符号链接文件")
+    resolved = p.resolve()
+    if resolved.parent != outputs_dir:
+        raise HTTPException(status_code=400, detail="图层路径不在允许的输出目录内")
+    if not resolved.is_file():
+        raise HTTPException(status_code=404, detail="图层文件不存在")
+    return resolved
+
+
+@router.get("/sessions/{session_id}/turns/{turn_id}/layers.zip")
+def download_turn_layers_zip(session_id: str, turn_id: str) -> Response:
+    """Package a finalized image turn's PNG layers (and optional vector SVG) into a ZIP archive."""
+    sid, tid = _validate_session_id(session_id), _validate_session_id(turn_id)
+    with _SESSIONS_LOCK:
+        turn = next(
+            (
+                t
+                for s in _load_sessions_unlocked()
+                if s.get("id") == sid
+                for t in (s.get("turns") or [])
+                if isinstance(t, dict) and t.get("id") == tid
+            ),
+            None,
+        )
+    if turn is None:
+        raise HTTPException(status_code=404, detail="未找到对应的画室记录")
+    if turn.get("kind") != "image" or turn.get("status"):
+        raise HTTPException(status_code=409, detail="该记录尚未完成或不是可导出的图像记录")
+
+    raw_layers = turn.get("layer_paths")
+    if isinstance(raw_layers, list) and raw_layers:
+        layer_candidates = raw_layers
+    elif isinstance(turn.get("image_path"), str) and turn["image_path"].strip():
+        layer_candidates = [turn["image_path"]]
+    else:
+        raise HTTPException(status_code=409, detail="当前记录不包含可导出的图像图层")
+
+    outputs_dir = (_studio_root() / "outputs").resolve()
+    verified_layers = [_verified_studio_output_file(p, outputs_dir) for p in layer_candidates]
+
+    svg_file: Path | None = None
+    raw_svg = turn.get("svg_path")
+    if isinstance(raw_svg, str) and raw_svg.strip():
+        sp = Path(raw_svg)
+        if sp.is_symlink() or sp.is_junction() or sp.resolve().parent != outputs_dir:
+            raise HTTPException(status_code=400, detail="矢量文件路径不在允许的输出目录内")
+        if sp.resolve().is_file():
+            svg_file = sp.resolve()
+
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        for idx, layer_path in enumerate(verified_layers):
+            arcname = "00_background.png" if idx == 0 else f"{idx:02d}_foreground.png"
+            zf.writestr(arcname, layer_path.read_bytes())
+        if svg_file is not None:
+            zf.writestr("vector.svg", svg_file.read_bytes())
+
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{tid}_layers.zip"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+def _handoff_source(req: SendToStage10Request | SendToAtlasRequest) -> tuple[Path, str, dict[str, Any]]:
     """Only a finalized Studio journal item, never a caller-supplied arbitrary file."""
     from PIL import Image
 
@@ -1278,32 +1555,123 @@ def _handoff_source(req: SendToStage10Request) -> tuple[Path, str]:
             image.verify()
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
         raise HTTPException(422, "无法核验画室原图，请重新选择。") from None
-    return source, "studio_legacy" if legacy else "studio"
+    return source, "studio_legacy" if legacy else "studio", turn
 
 
 @router.post("/send-to-stage10")
 def post_send_to_stage10(req: SendToStage10Request) -> dict[str, Any]:
-    """Push a Nano Banana render into Stage 10 Before/After swipe comparison & Stage 15 gallery."""
+    """Push a Nano Banana render (or verified before+after pair) into Stage 10 swipe comparison & Stage 15 gallery."""
+    from PIL import Image
+
     if not req.project_id or req.plot_id is None or not (req.plot_name or "").strip():
         raise HTTPException(409, "请先在当前工程锁定目标地块，再送至卷帘。")
     with _comparison_workspace(req.project_id, req.plot_id, req.plot_name) as (conn, owner):
         _comparison_lock(conn, owner)
-        src_path, provenance = _handoff_source(req)
+        src_path, provenance, turn = _handoff_source(req)
+        before_src: Path | None = None
+        raw_before = turn.get("source_before_path")
+        if req.send_pair and isinstance(raw_before, str) and raw_before.strip():
+            raw_before_str = raw_before.strip()
+            if not raw_before_str.startswith(("/output/", "/static/", "/legacy-assets/")):
+                raw_before_p = Path(raw_before_str)
+                if raw_before_p.is_symlink() or raw_before_p.is_junction():
+                    raise HTTPException(422, "无法核验改造前原图，请重新选择。")
+            before_src = _resolve_allowed_media_path(raw_before_str, label="改造前原图")
+            if before_src.suffix.lower() not in _ALLOWED_IMAGE_EXTS:
+                raise HTTPException(422, "无法核验改造前原图，请重新选择。")
+            try:
+                with Image.open(_checked_file(before_src)) as before_img:
+                    before_img.verify()
+            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+                raise HTTPException(422, "无法核验改造前原图，请重新选择。") from None
+
         aigc_dir, prefix = _aigc_folder()
         if aigc_dir.resolve() != aigc_dir:
             raise HTTPException(409, "当前工程图库路径异常，请重新载入。")
         aigc_dir.mkdir(parents=True, exist_ok=True)
         dst_name = f"nb_handoff_{uuid.uuid4().hex}{src_path.suffix.lower()}"
-        with src_path.open("rb") as source, (aigc_dir / dst_name).open("xb") as target:
-            shutil.copyfileobj(source, target)
-        public_url = f"{prefix}/{dst_name}"
-        slot = "before" if req.slot == "before" else "after"
-        payload = _save_comparison(conn, owner, BeforeAfterUpdateRequest(
-            **owner, **{f"{slot}_url": public_url},
-        ), source=provenance)
-    return {
+        dst_path = aigc_dir / dst_name
+        before_dst: Path | None = None
+        before_url: str | None = None
+        try:
+            with src_path.open("rb") as source, dst_path.open("xb") as target:
+                shutil.copyfileobj(source, target)
+            public_url = f"{prefix}/{dst_name}"
+            if before_src is not None:
+                before_name = f"nb_before_{uuid.uuid4().hex}{before_src.suffix.lower()}"
+                before_dst = aigc_dir / before_name
+                with before_src.open("rb") as b_source, before_dst.open("xb") as b_target:
+                    shutil.copyfileobj(b_source, b_target)
+                before_url = f"{prefix}/{before_name}"
+                slot = "after"
+                payload = _save_comparison(
+                    conn,
+                    owner,
+                    BeforeAfterUpdateRequest(**owner, before_url=before_url, after_url=public_url),
+                    source=provenance,
+                )
+            else:
+                slot = "before" if req.slot == "before" else "after"
+                payload = _save_comparison(
+                    conn,
+                    owner,
+                    BeforeAfterUpdateRequest(**owner, **{f"{slot}_url": public_url}),
+                    source=provenance,
+                )
+        except Exception:
+            dst_path.unlink(missing_ok=True)
+            if before_dst is not None:
+                before_dst.unlink(missing_ok=True)
+            raise
+    resp: dict[str, Any] = {
         "status": "ok",
         "slot": slot,
         "image_url": public_url,
         "before_after": payload,
+    }
+    if before_url is not None:
+        resp["before_image_url"] = before_url
+    return resp
+
+
+@router.post("/send-to-atlas")
+def post_send_to_atlas(req: SendToAtlasRequest) -> dict[str, Any]:
+    """Copy a finalized, project-verified Nano Banana studio render into the project's Stage 13 deliverables folder."""
+    if (
+        req.project_id != get_active_project_id()
+        or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", req.project_id)
+        or (os.name == "nt" and os.path.isreserved(req.project_id))
+    ):
+        raise HTTPException(409, "工程已切换，请刷新后重试。")
+    src_path, _provenance, _turn = _handoff_source(req)
+    deliv_root = get_writable_output_dir().resolve() / "deliverables"
+    if req.project_id == DEFAULT_PROJECT_ID:
+        deliv_dir = deliv_root
+        url_prefix = "/output/deliverables"
+    else:
+        deliv_dir = deliv_root / req.project_id
+        url_prefix = f"/output/deliverables/{req.project_id}"
+    for candidate_dir in (deliv_root, deliv_dir):
+        if (
+            candidate_dir.is_symlink()
+            or candidate_dir.is_junction()
+            or candidate_dir.resolve() != candidate_dir
+            or (candidate_dir.exists() and not candidate_dir.is_dir())
+        ):
+            raise HTTPException(409, "工程成果目录无效，请重新载入。")
+    deliv_dir.mkdir(parents=True, exist_ok=True)
+    if req.project_id != get_active_project_id():
+        raise HTTPException(409, "工程已切换，请刷新后重试。")
+    dst = deliv_dir / f"atlas_{src_path.stem}_{uuid.uuid4().hex[:6]}{src_path.suffix.lower()}"
+    try:
+        _checked_file(dst)
+    except ValueError:
+        raise HTTPException(409, "图集目标路径异常，请刷新后重试。") from None
+    with src_path.open("rb") as source, dst.open("xb") as target:
+        shutil.copyfileobj(source, target)
+    return {
+        "status": "ok",
+        "project_id": req.project_id,
+        "output_path": str(dst),
+        "image_url": f"{url_prefix}/{dst.name}",
     }

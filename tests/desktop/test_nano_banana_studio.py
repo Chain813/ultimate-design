@@ -1312,3 +1312,690 @@ def test_catalog_syncs_jiyan_rmb_pricing_and_strict_unavailable(tmp_path: Path, 
         assert g_body["gateway_label"] == "Google 官方 API"
         assert g_body["relay_pricing_verified"] is True
         assert all(m["available"] is True for m in g_body["image_models"])
+
+        # 5. Malformed pricing values (zero/negative/float/>4dp yuan or zero/negative/float prehold)
+        #    on an all-malformed 200 payload must fail closed AND never be cached for 60s
+        monkeypatch.setenv("GEMINI_API_BASE_URL", "https://draw.239020.xyz")
+        monkeypatch.setenv("GEMINI_API_KEY", "ud_live_fake_catalog_key")
+        malformed_cases = [
+            ({"1K": "0.00"}, {"1K": 4500}),
+            ({"1K": "-1.00"}, {"1K": 4500}),
+            ({"1K": 0.30}, {"1K": 4500}),
+            ({"1K": "1.23456"}, {"1K": 4500}),
+            ({"1K": "0.30"}, {"1K": 0}),
+            ({"1K": "0.30"}, {"1K": -100}),
+            ({"1K": "0.30"}, {"1K": 4500.5}),
+        ]
+        for bad_est, bad_hold in malformed_cases:
+            nb._clear_relay_pricing_cache()
+            malformed_calls = 0
+
+            def _fake_malformed(*a, _est=bad_est, _hold=bad_hold, **kw):
+                nonlocal malformed_calls
+                malformed_calls += 1
+                return _FakeResp(
+                    status_code=200,
+                    json_data={
+                        "models": [
+                            {
+                                "id": "gemini-nano-banana-3",
+                                "available": True,
+                                "allowed_sizes": ["1K"],
+                                "estimated_yuan": _est,
+                                "prehold_micro": _hold,
+                            }
+                        ]
+                    },
+                )
+
+            monkeypatch.setattr(nb, "_fetch_relay_products_http", _fake_malformed)
+            r1 = client.get("/api/v1/nano-banana/catalog", headers=auth)
+            assert r1.status_code == 200
+            b1 = r1.json()
+            assert b1["relay_pricing_verified"] is False
+            assert all(m["available"] is False for m in b1["image_models"])
+            # Must NOT have cached the malformed payload
+            r2 = client.get("/api/v1/nano-banana/catalog", headers=auth)
+            assert r2.status_code == 200
+            assert r2.json()["relay_pricing_verified"] is False
+            assert malformed_calls == 2
+
+        # 6. Legitimate explicit strict pause (available=False + empty allowed_sizes) stays verified while unavailable
+        nb._clear_relay_pricing_cache()
+        monkeypatch.setattr(
+            nb,
+            "_fetch_relay_products_http",
+            lambda *a, **kw: _FakeResp(
+                status_code=200,
+                json_data={
+                    "models": [
+                        {
+                            "id": "gemini-nano-banana-3",
+                            "available": False,
+                            "unavailable_code": "MAINTENANCE_PAUSE",
+                            "allowed_sizes": [],
+                            "estimated_yuan": {},
+                            "prehold_micro": {},
+                        }
+                    ]
+                },
+            ),
+        )
+        r_pause = client.get("/api/v1/nano-banana/catalog", headers=auth)
+        assert r_pause.status_code == 200
+        b_pause = r_pause.json()
+        assert b_pause["relay_pricing_verified"] is True
+        assert all(m["available"] is False for m in b_pause["image_models"])
+
+        # 7. Network exception (RuntimeError / httpx.TimeoutException) fails closed without caching
+        import httpx
+
+        for exc_obj in (RuntimeError("socket boom"), httpx.TimeoutException("relay timeout")):
+            nb._clear_relay_pricing_cache()
+
+            def _raise_net(*a, _exc=exc_obj, **kw):
+                raise _exc
+
+            monkeypatch.setattr(nb, "_fetch_relay_products_http", _raise_net)
+            r_net = client.get("/api/v1/nano-banana/catalog", headers=auth)
+            assert r_net.status_code == 200
+            b_net = r_net.json()
+            assert b_net["relay_pricing_verified"] is False
+            assert all(m["available"] is False for m in b_net["image_models"])
+
+
+def test_capture_site_base_supports_white_model_and_strict_gis_anchor(tmp_path: Path, monkeypatch) -> None:
+    """Feature A: capture-site-base forwards GIS options & normalizes mode; strict_gis_anchor enables gis_guided."""
+    render_calls: list[dict[str, Any]] = []
+
+    def _fake_render_white_model(output_path: Path, **kwargs: Any) -> dict[str, Any]:
+        render_calls.append(dict(kwargs))
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(_png_bytes((kwargs.get("width", 1280), kwargs.get("height", 720))))
+        return {
+            "scope": kwargs.get("scope") or "all",
+            "plot_id": kwargs.get("plot_id"),
+            "plot_name": kwargs.get("plot_name"),
+            "focus_bbox": [125.31, 43.88, 125.32, 43.89],
+            "render_bbox": [125.30, 43.87, 125.33, 43.90],
+            "view_preset": kwargs.get("view_preset", "birdseye_sw"),
+            "mode": kwargs.get("mode", "white_model"),
+            "buildings_count": 42,
+            "focused_buildings_count": 12,
+        }
+
+    monkeypatch.setattr("src.engines.white_model_renderer.render_project_white_model", _fake_render_white_model)
+
+    gen_calls: list[dict[str, Any]] = []
+    posts: list[dict[str, Any]] = []
+    orig_generate = GeminiImageEngine.generate
+
+    def _spy_generate(self, prompt: str, **kwargs: Any):
+        gen_calls.append({"prompt": prompt, **kwargs})
+        return orig_generate(self, prompt, **kwargs)
+
+    def _fake_post(url: str, headers: dict, json: dict, timeout: float):
+        posts.append(json)
+        return _FakeResp(
+            json_data={
+                "id": f"inter_gis_{len(posts)}",
+                "steps": [
+                    {
+                        "type": "model_output",
+                        "content": [{"type": "image", "mime_type": "image/png", "data": _b64(_png_bytes((128, 72)))}],
+                    }
+                ],
+            }
+        )
+
+    with _offline_studio(tmp_path, monkeypatch) as client:
+        monkeypatch.setattr(GeminiImageEngine, "generate", _spy_generate)
+        monkeypatch.setattr("src.engines.gemini_image_engine.requests.post", _fake_post)
+
+        overrides = {"boundary": True, "buildings": True, "roads": False, "water": True}
+        cap = client.post(
+            "/api/v1/nano-banana/capture-site-base",
+            json={
+                "project_id": "changchun_default",
+                "scope": "plot",
+                "plot_id": "P1",
+                "plot_name": "North",
+                "control_mode": "plan_white",
+                "view_preset": "birdseye_se",
+                "layer_overrides": overrides,
+                "include_osm_context": False,
+                "draw_selection_outline": True,
+                "width": 1024,
+                "height": 576,
+            },
+        )
+        assert cap.status_code == 200, cap.text
+        cap_body = cap.json()
+        assert cap_body["control_mode"] == "plan_white"
+        assert render_calls[-1]["mode"] == "plan_white"
+        assert render_calls[-1]["layer_overrides"] == overrides
+        assert render_calls[-1]["include_osm_context"] is False
+        assert render_calls[-1]["draw_selection_outline"] is True
+
+        # Unknown control_mode safely normalizes to white_model
+        cap_unknown = client.post(
+            "/api/v1/nano-banana/capture-site-base",
+            json={"project_id": "changchun_default", "control_mode": "weird_mode"},
+        )
+        assert cap_unknown.status_code == 200, cap_unknown.text
+        assert render_calls[-1]["mode"] == "white_model"
+
+        # strict_gis_anchor=True routes to generation_mode="gis_guided", verbatim_prompt=True, strict_reference=True
+        res_strict = client.post(
+            "/api/v1/nano-banana/generate-image",
+            json={
+                "prompt": "历史街区鸟瞰更新",
+                "reference_paths": [cap_body["path"]],
+                "strict_gis_anchor": True,
+            },
+        )
+        assert res_strict.status_code == 200, res_strict.text
+        job_strict = _wait_job(client, res_strict.json()["job_id"])
+        assert job_strict["status"] == "succeeded", job_strict
+        assert gen_calls[-1]["generation_mode"] == "gis_guided"
+        assert gen_calls[-1]["verbatim_prompt"] is True
+        assert gen_calls[-1]["strict_reference"] is True
+        sent_text_strict = [b["text"] for b in posts[-1]["input"] if b["type"] == "text"][0]
+        assert "严格保持所附参考底图" in sent_text_strict
+
+        # strict_gis_anchor=False preserves photo_guided + strict_reference=False
+        res_loose = client.post(
+            "/api/v1/nano-banana/generate-image",
+            json={
+                "prompt": "历史街区鸟瞰更新",
+                "reference_paths": [cap_body["path"]],
+                "strict_gis_anchor": False,
+            },
+        )
+        assert res_loose.status_code == 200, res_loose.text
+        job_loose = _wait_job(client, res_loose.json()["job_id"])
+        assert job_loose["status"] == "succeeded", job_loose
+        assert gen_calls[-1]["generation_mode"] == "photo_guided"
+        assert gen_calls[-1]["verbatim_prompt"] is True
+        assert gen_calls[-1]["strict_reference"] is False
+        sent_text_loose = [b["text"] for b in posts[-1]["input"] if b["type"] == "text"][0]
+        assert sent_text_loose == "历史街区鸟瞰更新"
+
+
+def test_inpaint_turn_records_before_source_and_sends_paired_stage10_comparison(tmp_path: Path, monkeypatch) -> None:
+    """Feature B: inpaint/generate turns persist source_before_path & send-to-stage10 supports send_pair=True."""
+    from src.workflow.stage_data_bus import save_stage_output
+    from tests.desktop.test_before_after_ownership import comparison_workspace
+
+    before_bytes = _png_bytes((128, 96), color=(24, 52, 88))
+    mask_bytes = _png_bytes((128, 96), color=(255, 255, 255))
+    after_bytes = _png_bytes((128, 96), color=(220, 140, 40))
+
+    with _offline_studio(tmp_path, monkeypatch) as client:
+        engine = comparison_workspace(tmp_path, monkeypatch)
+        engine.switch("qa_pair")
+        save_stage_output("04", "target_plot", {"plot_id": "P1", "name": "North"})
+
+        monkeypatch.setattr(
+            "src.engines.gemini_image_engine.requests.post",
+            lambda *a, **kw: _FakeResp(
+                json_data={
+                    "id": "inter_inpaint_pair",
+                    "steps": [
+                        {
+                            "type": "model_output",
+                            "content": [{"type": "image", "mime_type": "image/png", "data": _b64(after_bytes)}],
+                        }
+                    ],
+                }
+            ),
+        )
+
+        up_base = client.post(
+            "/api/v1/nano-banana/upload",
+            files={"file": ("before_site.png", before_bytes, "image/png")},
+        )
+        up_mask = client.post(
+            "/api/v1/nano-banana/upload",
+            files={"file": ("mask.png", mask_bytes, "image/png")},
+        )
+        assert up_base.status_code == 200 and up_mask.status_code == 200
+        base_path = up_base.json()["path"]
+        base_url = up_base.json()["url"]
+        mask_path = up_mask.json()["path"]
+
+        gen = client.post(
+            "/api/v1/nano-banana/generate-image",
+            json={
+                "studio_mode": "inpaint",
+                "prompt": "改造为银杏慢行广场",
+                "reference_paths": [base_path],
+                "mask_path": mask_path,
+            },
+        )
+        assert gen.status_code == 200, gen.text
+        done = _wait_job(client, gen.json()["job_id"])
+        assert done["status"] == "succeeded", done
+        turn = done["result"]["turn"]
+        assert turn["source_before_path"] == base_path
+        assert turn["source_before_url"] == base_url
+
+        # Paired handoff writes BOTH before_url and after_url atomically
+        handoff = client.post(
+            "/api/v1/nano-banana/send-to-stage10",
+            json={
+                "image_path": turn["image_path"],
+                "turn_id": turn["id"],
+                "project_id": "qa_pair",
+                "plot_id": "P1",
+                "plot_name": "North",
+                "send_pair": True,
+            },
+        )
+        assert handoff.status_code == 200, handoff.text
+        body = handoff.json()
+        assert body["before_image_url"].startswith("/output/aigc/qa_pair/nb_before_")
+        assert body["image_url"].startswith("/output/aigc/qa_pair/nb_handoff_")
+        assert body["before_after"]["before_url"] == body["before_image_url"]
+        assert body["before_after"]["after_url"] == body["image_url"]
+        assert client.get(body["before_image_url"]).content == before_bytes
+        assert client.get(body["image_url"]).content == after_bytes
+
+        # Single-slot handoff (send_pair=False) preserves existing single-slot contract
+        single = client.post(
+            "/api/v1/nano-banana/send-to-stage10",
+            json={
+                "image_path": turn["image_path"],
+                "turn_id": turn["id"],
+                "project_id": "qa_pair",
+                "plot_id": "P1",
+                "plot_name": "North",
+                "slot": "after",
+                "send_pair": False,
+            },
+        )
+        assert single.status_code == 200, single.text
+        single_body = single.json()
+        assert "before_image_url" not in single_body
+        assert single_body["before_after"]["before_url"] == body["before_image_url"]
+        assert single_body["before_after"]["after_url"] == single_body["image_url"]
+
+        # Corrupt before source must fail verification cleanly (422) without copying
+        Path(base_path).write_bytes(b"corrupted-not-an-image")
+        before_files = set((tmp_path / "aigc" / "qa_pair").glob("*"))
+        bad_pair = client.post(
+            "/api/v1/nano-banana/send-to-stage10",
+            json={
+                "image_path": turn["image_path"],
+                "turn_id": turn["id"],
+                "project_id": "qa_pair",
+                "plot_id": "P1",
+                "plot_name": "North",
+                "send_pair": True,
+            },
+        )
+        assert bad_pair.status_code == 422
+        assert set((tmp_path / "aigc" / "qa_pair").glob("*")) == before_files
+
+
+def test_style_anchor_pins_reference_and_persists_on_session(tmp_path: Path, monkeypatch) -> None:
+    """Feature C: style_anchor persists on session via PATCH, clears with None, and flows into engine.generate."""
+    posts: list[dict[str, Any]] = []
+
+    with _offline_studio(tmp_path, monkeypatch) as client:
+        monkeypatch.setattr(
+            "src.engines.gemini_image_engine.requests.post",
+            lambda url, headers, json, timeout: (
+                posts.append(json),
+                _FakeResp(
+                    json_data={
+                        "id": "inter_style_anchor",
+                        "steps": [
+                            {
+                                "type": "model_output",
+                                "content": [
+                                    {"type": "image", "mime_type": "image/png", "data": _b64(_png_bytes((120, 80)))}
+                                ],
+                            }
+                        ],
+                    }
+                ),
+            )[1],
+        )
+
+        s_res = client.post("/api/v1/nano-banana/sessions", json={"title": "多视角测试"})
+        assert s_res.status_code == 200
+        sid = s_res.json()["session"]["id"]
+
+        up_base = client.post(
+            "/api/v1/nano-banana/upload",
+            files={"file": ("geo.png", _png_bytes((120, 80), color=(90, 90, 90)), "image/png")},
+        )
+        up_anchor = client.post(
+            "/api/v1/nano-banana/upload",
+            files={"file": ("anchor.png", _png_bytes((120, 80), color=(180, 90, 60)), "image/png")},
+        )
+        assert up_base.status_code == 200 and up_anchor.status_code == 200
+        base_path = up_base.json()["path"]
+        anchor_path = up_anchor.json()["path"]
+        anchor_url = up_anchor.json()["url"]
+
+        # Pin style_anchor via PATCH
+        pin = client.patch(
+            f"/api/v1/nano-banana/sessions/{sid}",
+            json={
+                "style_anchor": {
+                    "turn_id": "nb_anchor_01",
+                    "image_path": anchor_path,
+                    "image_url": anchor_url,
+                    "label": "红砖立面风格锚点",
+                }
+            },
+        )
+        assert pin.status_code == 200, pin.text
+        pinned_sess = pin.json()["session"]
+        assert pinned_sess["title"] == "多视角测试"
+        assert pinned_sess["style_anchor"]["turn_id"] == "nb_anchor_01"
+        assert pinned_sess["style_anchor"]["image_path"] == str(Path(anchor_path).resolve())
+        assert pinned_sess["style_anchor"]["image_url"] == anchor_url
+        assert pinned_sess["style_anchor"]["label"] == "红砖立面风格锚点"
+
+        # Backward-compatible title-only PATCH leaves style_anchor untouched
+        rename = client.patch(f"/api/v1/nano-banana/sessions/{sid}", json={"title": "南广场多视角"})
+        assert rename.status_code == 200, rename.text
+        renamed_sess = rename.json()["session"]
+        assert renamed_sess["title"] == "南广场多视角"
+        assert renamed_sess["style_anchor"] == pinned_sess["style_anchor"]
+
+        # Invalid style_anchor path outside allowed directories is rejected
+        bad_pin = client.patch(
+            f"/api/v1/nano-banana/sessions/{sid}",
+            json={"style_anchor": {"turn_id": "x", "image_path": "C:/Windows/win.ini", "image_url": "", "label": "bad"}},
+        )
+        assert bad_pin.status_code == 400
+
+        # Generate image with style_anchor_path -> attaches anchor & records style_anchor_url on turn
+        gen = client.post(
+            "/api/v1/nano-banana/generate-image",
+            json={
+                "session_id": sid,
+                "prompt": "北侧人视街道透视",
+                "reference_paths": [base_path],
+                "style_anchor_path": anchor_path,
+            },
+        )
+        assert gen.status_code == 200, gen.text
+        done = _wait_job(client, gen.json()["job_id"])
+        assert done["status"] == "succeeded", done
+        turn = done["result"]["turn"]
+        assert turn["style_anchor_url"] == anchor_url
+        img_blocks = [b for b in posts[-1]["input"] if b["type"] == "image"]
+        txt_blocks = [b["text"] for b in posts[-1]["input"] if b["type"] == "text"]
+        assert len(img_blocks) == 2
+        assert "方案风格锚点图" in txt_blocks[0]
+
+        # Passing style_anchor=None clears it cleanly
+        clear = client.patch(f"/api/v1/nano-banana/sessions/{sid}", json={"style_anchor": None})
+        assert clear.status_code == 200, clear.text
+        assert clear.json()["session"]["style_anchor"] is None
+        listed = client.get("/api/v1/nano-banana/sessions").json()["sessions"]
+        assert next(s for s in listed if s["id"] == sid)["style_anchor"] is None
+
+
+def test_enhance_prompt_injects_locked_plot_statutory_constraints(tmp_path: Path, monkeypatch) -> None:
+    """Feature D: catalog exposes planning_styles & enhance-prompt injects measured statutory constraints only."""
+    from desktop.backend.routers import nano_banana as nb
+
+    with _offline_studio(tmp_path, monkeypatch) as client:
+        cat = client.get("/api/v1/nano-banana/catalog")
+        assert cat.status_code == 200
+        styles = cat.json().get("planning_styles")
+        assert isinstance(styles, list) and len(styles) >= 6
+        assert any(s["id"] == "historic_restoration" and s["name"] == "历史街区修缮" for s in styles)
+
+        # Locked plot with real measured statutory constraints (deterministic fallback when LLM unconfigured)
+        monkeypatch.setattr(
+            nb,
+            "resolve_project_plot",
+            lambda plot_name=None, plot_id=None: (
+                {
+                    "plot_id": "P1",
+                    "name": "老水产批发市场",
+                    "height_max": 18,
+                    "heritage_purple_line": True,
+                    "green_min": 35,
+                    "far_max": 1.4,
+                },
+                [],
+            ),
+        )
+        res = client.post(
+            "/api/v1/nano-banana/enhance-prompt",
+            json={
+                "prompt": "历史红砖街区人视透视",
+                "style_id": "historic_restoration",
+                "plot_name": "老水产批发市场",
+                "plot_id": "P1",
+            },
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["status"] == "ok"
+        assert body["style_name"] == "历史街区修缮"
+        assert body["plot_name"] == "老水产批发市场"
+        assert "控规限高 ≤ 18m" in body["constraints_applied"]
+        assert "历史风貌紫线保护" in body["constraints_applied"]
+        assert "绿地率 ≥ 35%" in body["constraints_applied"]
+        assert "严格控制低多层建筑体量，禁止超高层加建" in body["enhanced_prompt"]
+        assert "尊重历史风貌尺度，沿用传统屋面与砌体肌理" in body["enhanced_prompt"]
+        assert "突出高绿视率乔灌复层绿化与公共绿地" in body["enhanced_prompt"]
+        assert "历史红砖街区人视透视" in body["enhanced_prompt"]
+
+        # Plot with missing statutory values must NEVER fabricate constraints
+        monkeypatch.setattr(
+            nb,
+            "resolve_project_plot",
+            lambda plot_name=None, plot_id=None: ({"plot_id": "P2", "name": "一般更新地块"}, []),
+        )
+        res_plain = client.post(
+            "/api/v1/nano-banana/enhance-prompt",
+            json={"prompt": "街角口袋公园黄昏视角"},
+        )
+        assert res_plain.status_code == 200, res_plain.text
+        plain_body = res_plain.json()
+        assert plain_body["constraints_applied"] == []
+        assert plain_body["style_name"] is None
+        assert "严格控制低多层建筑体量" not in plain_body["enhanced_prompt"]
+        assert "历史风貌紫线" not in plain_body["enhanced_prompt"]
+
+        # When LLM is configured, uses concise LLM polish and falls back cleanly on error
+        monkeypatch.setattr("src.engines.llm_engine.is_llm_configured", lambda: True)
+        monkeypatch.setattr(
+            "src.engines.llm_engine.call_llm_engine",
+            lambda **kw: "低多层灰砖坡屋顶历史街区人视建筑摄影，青石慢行步道与复层银杏绿化相映，暖金色黄昏自然光影。",
+        )
+        res_llm = client.post(
+            "/api/v1/nano-banana/enhance-prompt",
+            json={"prompt": "历史红砖街区", "style_id": "历史保护修缮"},
+        )
+        assert res_llm.status_code == 200
+        assert res_llm.json()["style_name"] == "历史街区修缮"
+        assert "灰砖坡屋顶" in res_llm.json()["enhanced_prompt"]
+
+        # LLM runtime failure falls back cleanly to deterministic architectural prompt
+        def _boom(**kw):
+            raise RuntimeError("llm offline")
+
+        monkeypatch.setattr("src.engines.llm_engine.call_llm_engine", _boom)
+        res_fb = client.post(
+            "/api/v1/nano-banana/enhance-prompt",
+            json={"prompt": "历史红砖街区", "style_id": "historic_restoration"},
+        )
+        assert res_fb.status_code == 200
+        assert "历史红砖街区" in res_fb.json()["enhanced_prompt"]
+        assert "历史街区修缮" in res_fb.json()["enhanced_prompt"]
+
+
+def test_download_layers_zip_packages_all_layers_safely(tmp_path: Path, monkeypatch) -> None:
+    """Feature E: layers.zip packs background, foreground layers & optional vector.svg with strict path safety."""
+    import zipfile
+
+    from desktop.backend.routers.nano_banana import _ensure_session_and_append_turn
+
+    with _offline_studio(tmp_path, monkeypatch) as client:
+        out_dir = tmp_path / "nano_banana" / "outputs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        bg = out_dir / "nb_zip_ok.png"
+        fg1 = out_dir / "nb_zip_ok_layer1.png"
+        fg2 = out_dir / "nb_zip_ok_layer2.png"
+        svg = out_dir / "nb_zip_ok.svg"
+        bg_data = _png_bytes((64, 64), color=(10, 20, 30))
+        fg1_data = _png_bytes((64, 64), mode="RGBA", color=(40, 180, 90, 128))
+        fg2_data = _png_bytes((64, 64), mode="RGBA", color=(200, 90, 40, 200))
+        svg_data = b'<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>'
+        bg.write_bytes(bg_data)
+        fg1.write_bytes(fg1_data)
+        fg2.write_bytes(fg2_data)
+        svg.write_bytes(svg_data)
+
+        _ensure_session_and_append_turn(
+            "sess_zip_test",
+            {
+                "id": "nb_zip_ok",
+                "kind": "image",
+                "image_path": str(bg),
+                "layer_paths": [str(bg), str(fg1), str(fg2)],
+                "svg_path": str(svg),
+            },
+            default_title="拆层导出",
+        )
+
+        res = client.get("/api/v1/nano-banana/sessions/sess_zip_test/turns/nb_zip_ok/layers.zip")
+        assert res.status_code == 200, res.text
+        assert res.headers["content-type"] == "application/zip"
+        assert res.headers.get("cache-control") == "no-store"
+        assert 'nb_zip_ok_layers.zip' in res.headers.get("content-disposition", "")
+        with zipfile.ZipFile(BytesIO(res.content), "r") as zf:
+            assert zf.namelist() == ["00_background.png", "01_foreground.png", "02_foreground.png", "vector.svg"]
+            assert zf.read("00_background.png") == bg_data
+            assert zf.read("01_foreground.png") == fg1_data
+            assert zf.read("02_foreground.png") == fg2_data
+            assert zf.read("vector.svg") == svg_data
+
+        # 404 for unknown session / turn
+        assert client.get("/api/v1/nano-banana/sessions/sess_zip_test/turns/nb_missing/layers.zip").status_code == 404
+        assert client.get("/api/v1/nano-banana/sessions/sess_missing/turns/nb_zip_ok/layers.zip").status_code == 404
+
+        # 409 for pending/incomplete turn
+        _ensure_session_and_append_turn(
+            "sess_zip_test",
+            {"id": "nb_zip_pending", "kind": "image", "status": "pending", "image_path": str(bg)},
+            default_title="拆层导出",
+        )
+        assert client.get("/api/v1/nano-banana/sessions/sess_zip_test/turns/nb_zip_pending/layers.zip").status_code == 409
+
+        # Path traversal outside outputs directory must be rejected (400)
+        outside = tmp_path / "nano_banana" / "uploads" / "escape.png"
+        outside.parent.mkdir(parents=True, exist_ok=True)
+        outside.write_bytes(bg_data)
+        _ensure_session_and_append_turn(
+            "sess_zip_test",
+            {"id": "nb_zip_escape", "kind": "image", "image_path": str(outside), "layer_paths": [str(outside)]},
+            default_title="拆层导出",
+        )
+        assert client.get("/api/v1/nano-banana/sessions/sess_zip_test/turns/nb_zip_escape/layers.zip").status_code == 400
+
+        # Symlink safety: reject symlink inside outputs dir (400)
+        orig_is_symlink = Path.is_symlink
+        monkeypatch.setattr(Path, "is_symlink", lambda self: True if self.name == "nb_zip_ok.png" else orig_is_symlink(self))
+        assert client.get("/api/v1/nano-banana/sessions/sess_zip_test/turns/nb_zip_ok/layers.zip").status_code == 400
+
+
+def test_send_to_atlas_copies_verified_studio_image_into_project_folder(tmp_path: Path, monkeypatch) -> None:
+    """Feature F: send-to-atlas stages verified studio images into DeliveryScope deliverables folder."""
+    from desktop.backend.delivery_artifacts import DeliveryScope
+    from desktop.backend.routers.nano_banana import _ensure_session_and_append_turn
+    from tests.desktop.test_before_after_ownership import comparison_workspace
+
+    with _offline_studio(tmp_path, monkeypatch) as client:
+        engine = comparison_workspace(tmp_path, monkeypatch)
+
+        out_dir = tmp_path / "nano_banana" / "outputs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ok_bytes = _png_bytes((160, 120), color=(60, 130, 190))
+
+        def _make_turn(tid: str, **extra: Any) -> Path:
+            fp = out_dir / f"{tid}.png"
+            fp.write_bytes(ok_bytes)
+            _ensure_session_and_append_turn(
+                "sess_atlas",
+                {"id": tid, "kind": "image", "image_path": str(fp), **extra},
+                default_title="atlas",
+            )
+            return fp
+
+        # 1. Default project (`changchun_default`) stages flat inside `<output>/deliverables`
+        default_file = _make_turn("nb_atlas_default", project_id="changchun_default")
+        res_def = client.post(
+            "/api/v1/nano-banana/send-to-atlas",
+            json={"image_path": str(default_file), "turn_id": "nb_atlas_default", "project_id": "changchun_default"},
+        )
+        assert res_def.status_code == 200, res_def.text
+        def_body = res_def.json()
+        assert def_body["status"] == "ok"
+        assert def_body["project_id"] == "changchun_default"
+        assert def_body["image_url"].startswith("/output/deliverables/atlas_nb_atlas_default_")
+        def_dst = Path(def_body["output_path"])
+        assert def_dst.parent == (tmp_path / "deliverables").resolve()
+        assert def_dst.read_bytes() == ok_bytes
+        assert client.get(def_body["image_url"]).content == ok_bytes
+        assert DeliveryScope.safe_file(def_dst) is True
+        def_scope = DeliveryScope(tmp_path, "changchun_default")
+        assert def_dst.parent == def_scope.folder
+        def_scope.check_image(def_dst)
+
+        # 2. Custom project (`qa_atlas`) stages inside `<output>/deliverables/qa_atlas` & enforces isolation
+        engine.switch("qa_atlas")
+        ok_file = _make_turn("nb_atlas_ok", project_id="qa_atlas")
+        foreign_file = _make_turn("nb_atlas_other", project_id="qa_other")
+        pending_file = _make_turn("nb_atlas_pend", project_id="qa_atlas", status="pending")
+        rogue_file = out_dir / "rogue.png"
+        rogue_file.write_bytes(ok_bytes)
+
+        # Reject active-project mismatch, cross-project turn, pending turn, and unverified file
+        assert client.post(
+            "/api/v1/nano-banana/send-to-atlas",
+            json={"image_path": str(ok_file), "turn_id": "nb_atlas_ok", "project_id": "qa_other"},
+        ).status_code == 409
+        assert client.post(
+            "/api/v1/nano-banana/send-to-atlas",
+            json={"image_path": str(foreign_file), "turn_id": "nb_atlas_other", "project_id": "qa_atlas"},
+        ).status_code == 409
+        assert client.post(
+            "/api/v1/nano-banana/send-to-atlas",
+            json={"image_path": str(pending_file), "turn_id": "nb_atlas_pend", "project_id": "qa_atlas"},
+        ).status_code == 409
+        assert client.post(
+            "/api/v1/nano-banana/send-to-atlas",
+            json={"image_path": str(rogue_file), "project_id": "qa_atlas"},
+        ).status_code in (409, 422)
+        assert not (tmp_path / "deliverables" / "qa_atlas").exists()
+
+        # Valid handoff copies atomically into `<output>/deliverables/qa_atlas` and passes DeliveryScope.check_image
+        res = client.post(
+            "/api/v1/nano-banana/send-to-atlas",
+            json={"image_path": str(ok_file), "turn_id": "nb_atlas_ok", "project_id": "qa_atlas"},
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["status"] == "ok"
+        assert body["project_id"] == "qa_atlas"
+        assert body["image_url"].startswith("/output/deliverables/qa_atlas/atlas_nb_atlas_ok_")
+        dst = Path(body["output_path"])
+        assert dst.parent == (tmp_path / "deliverables" / "qa_atlas").resolve()
+        assert dst.is_file() and dst.read_bytes() == ok_bytes
+        assert client.get(body["image_url"]).content == ok_bytes
+        assert DeliveryScope.safe_file(dst) is True
+        qa_scope = DeliveryScope(tmp_path, "qa_atlas")
+        assert dst.parent == qa_scope.folder
+        qa_scope.check_image(dst)
