@@ -1,20 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowUp,
   Bot,
   Check,
   ChevronRight,
+  Copy,
   Eye,
+  FileCode2,
   Layers,
   Loader2,
   Play,
   Plus,
   RefreshCw,
-  Send,
   ShieldAlert,
   Square,
   X,
 } from "lucide-react";
+import { useArtifactStore } from "../../store/artifactStore";
+import { openHarnessLedgerInSettings } from "../../components/shell/HarnessLedgerSection";
+import { formatTurnStepSummary, normalizeAgentTurns } from "./turnTimeline";
 import type { Project } from "./contract";
 import { button, card, hint, input, insetCard, primary, row } from "./HarnessControls";
 import { formatFetchErrorMessage, isIgnorableFetchError } from "./l4Logic";
@@ -58,6 +63,9 @@ import {
   type AgentStatusTone,
   type AgentStreamState,
 } from "./agentLogic";
+
+const DEFAULT_VISIBLE_TURNS = 12;
+const LOAD_OLDER_STEP = 10;
 
 const TONE_CLASS: Record<AgentStatusTone, string> = {
   neutral:
@@ -151,6 +159,14 @@ export function AgentSessionPane({
   const [streaming, setStreaming] = useState<boolean>(false);
   const [error, setError] = useState<string>("");
   const [configOpen, setConfigOpen] = useState<boolean>(!compact);
+  const [visibleTurnCount, setVisibleTurnCount] = useState<number>(DEFAULT_VISIBLE_TURNS);
+
+  const allTurns = useMemo(() => normalizeAgentTurns(streamState), [streamState]);
+  const hiddenTurnCount = Math.max(0, allTurns.length - visibleTurnCount);
+  const visibleTurns = useMemo(
+    () => (hiddenTurnCount > 0 ? allTurns.slice(hiddenTurnCount) : allTurns),
+    [allTurns, hiddenTurnCount],
+  );
 
   const streamAbortRef = useRef<AbortController | null>(null);
   const timelineEndRef = useRef<HTMLDivElement | null>(null);
@@ -257,6 +273,7 @@ export function AgentSessionPane({
     setStreaming(false);
     setSessionId(null);
     setError("");
+    setVisibleTurnCount(DEFAULT_VISIBLE_TURNS);
     setStreamState(createInitialAgentStreamState());
     if (onOverlay && pushedOverlayRef.current) {
       pushedOverlayRef.current = false;
@@ -277,6 +294,7 @@ export function AgentSessionPane({
     try {
       const detail = await getAgentSession(targetId, project.project);
       setSessionId(detail.session_id);
+      setVisibleTurnCount(DEFAULT_VISIBLE_TURNS);
       setStreamState(hydrateAgentStreamStateFromSession(detail));
     } catch (e) {
       setError(e instanceof Error ? e.message : "载入会话详情失败");
@@ -826,262 +844,377 @@ export function AgentSessionPane({
         </p>
       )}
 
-      {/* Timeline */}
-      <div
-        data-testid="agent-timeline"
-        className={
-          compact
-            ? "min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain pr-0.5"
-            : "space-y-2"
-        }
-      >
-        {streamState.timeline.length === 0 && (
-          <div className="rounded-[10px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] p-3 text-[11.5px] leading-relaxed text-[var(--label-secondary,#6e6e73)]">
-            输入规划目标后，智能体将按需挂载专业工具包，自动执行诊断、规范校核与体块优化；涉及提案写入或付费生成时将内联请求人工审批。
-          </div>
-        )}
-
-        {streamState.timeline.map((item) => {
-          if (item.kind === "user_message") {
-            return (
-              <div key={item.id} className="flex justify-end">
-                <div className="max-w-[92%] whitespace-pre-wrap rounded-[12px] rounded-br-[4px] bg-[var(--accent,#0071e3)] px-3 py-2 text-[12px] leading-relaxed text-white">
-                  {item.content}
-                </div>
-              </div>
-            );
+      {/* Normalized Turn / TurnEvent Timeline + optional 28px Turn Navigator Rail */}
+      <div className={compact ? "relative flex min-h-0 flex-1 overflow-hidden" : "relative flex"}>
+        <div
+          data-testid="agent-timeline"
+          className={
+            compact
+              ? "min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain pr-1"
+              : "flex-1 space-y-3"
           }
+        >
+          {streamState.timeline.length === 0 && (
+            <div className="space-y-1.5 py-2" data-testid="agent-empty-quick-tasks">
+              {[
+                "核查重点地块日照与消防间距并给出优化建议",
+                "诊断当前场地空间短板与控规指标冲突",
+                "整理当前方案的规划校核与交付摘要",
+              ].map((quickPrompt) => (
+                <button
+                  key={quickPrompt}
+                  type="button"
+                  disabled={streaming || !!busy}
+                  onClick={() => setGoalInput(quickPrompt)}
+                  className="flex w-full items-center justify-between rounded-md border border-[var(--sep-hairline)] bg-[var(--surface-paper)] px-2.5 py-2 text-left text-xs text-[var(--label-primary)] hover:bg-[var(--surface-muted)]"
+                >
+                  <span className="truncate">{quickPrompt}</span>
+                  <ChevronRight size={12} className="shrink-0 text-[var(--label-tertiary)]" />
+                </button>
+              ))}
+            </div>
+          )}
 
-          if (item.kind === "assistant_message") {
-            return (
-              <div key={item.id} className="flex justify-start">
-                <div className="max-w-[95%] whitespace-pre-wrap rounded-[12px] rounded-bl-[4px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] px-3 py-2 text-[12px] leading-relaxed text-[var(--label-primary,#1d1d1f)]">
-                  {item.content}
-                  {item.streaming && (
-                    <span className="ml-1 inline-block h-3 w-1 animate-pulse bg-[var(--accent,#0071e3)] align-middle" />
-                  )}
-                </div>
-              </div>
-            );
-          }
+          {hiddenTurnCount > 0 && (
+            <button
+              type="button"
+              data-testid="agent-load-older"
+              onClick={() => setVisibleTurnCount((prev) => prev + LOAD_OLDER_STEP)}
+              className="w-full rounded-md border border-[var(--sep-hairline)] bg-[var(--surface-sidebar)] px-2.5 py-1.5 text-center text-[11px] font-medium text-[var(--label-secondary)] hover:bg-[var(--surface-muted)] hover:text-[var(--label-primary)] tabular-nums"
+            >
+              加载更早消息（还有 {hiddenTurnCount} 轮）
+            </button>
+          )}
 
-          if (item.kind === "tool_call") {
-            const tc = streamState.toolCalls[item.call_id];
-            if (!tc) return null;
+          {visibleTurns.map((turn) => {
+            const toolEvents = turn.events.filter((e) => e.type === "tool");
+            const nonToolEvents = turn.events.filter((e) => e.type !== "tool");
             return (
-              <div
-                key={item.id}
-                data-testid={`agent-tool-call-${tc.call_id}`}
-                className="rounded-[10px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] px-2.5 py-2 text-[11px]"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-1.5">
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <span className="truncate font-semibold text-[var(--label-primary,#1d1d1f)]">
-                      {tc.tool_name}
-                    </span>
-                    <RiskBadge risk={tc.risk_level} />
+              <article key={turn.id} id={turn.id} data-testid="agent-turn" className="space-y-2">
+                {/* User prompt: restrained light secondary surface, no heavy bubble */}
+                {turn.userPrompt && (
+                  <div className="rounded-lg bg-[var(--surface-muted)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--label-primary)] whitespace-pre-wrap">
+                    {turn.userPrompt}
                   </div>
-                  <StatusChip status={tc.status} />
-                </div>
+                )}
 
-                <details className="group mt-1">
-                  <summary className="flex cursor-pointer items-center gap-1 text-[10.5px] text-[var(--label-secondary,#6e6e73)] hover:text-[var(--accent,#0071e3)]">
-                    <ChevronRight
-                      size={11}
-                      aria-hidden="true"
-                      className="transition-transform duration-150 group-open:rotate-90"
-                    />
-                    回执与详情
-                    {tc.receipt_id ? ` · ${tc.receipt_id}` : ""}
-                    {tc.duration_ms != null ? ` · ${Math.round(tc.duration_ms)}ms` : ""}
-                  </summary>
-                  <div className="mt-1.5 space-y-1 rounded-[7px] bg-[var(--surface-canvas,#f5f5f7)] p-2 text-[10.5px] text-[var(--label-secondary,#6e6e73)] tabular-nums">
-                    <div>
-                      守卫决策：{guardDecisionLabel(tc.guard_decision)}
-                      {tc.reason_code ? ` · ${tc.reason_code}` : ""}
-                      {tc.receipt_id ? ` · 回执 ${tc.receipt_id}` : ""}
+                {/* Collapsed thought & tool summary tree */}
+                {toolEvents.length > 0 && (
+                  <details className="group rounded-md border border-[var(--sep-hairline)] bg-[var(--surface-sidebar)] px-2.5 py-1.5 text-[11px]">
+                    <summary className="flex cursor-pointer items-center gap-1.5 font-medium text-[var(--label-secondary)] hover:text-[var(--label-primary)] tabular-nums">
+                      <ChevronRight
+                        size={12}
+                        aria-hidden="true"
+                        className="shrink-0 transition-transform duration-150 group-open:rotate-90"
+                      />
+                      <span>{formatTurnStepSummary(turn)}</span>
+                    </summary>
+                    <div className="mt-1.5 space-y-1.5 border-t border-[var(--sep-hairline)] pt-1.5">
+                      {toolEvents.map((ev) => {
+                        if (ev.type !== "tool") return null;
+                        return (
+                          <div
+                            key={ev.id}
+                            data-testid={`agent-tool-call-${ev.callId}`}
+                            className="rounded bg-[var(--surface-paper)] px-2 py-1.5 text-[11px]"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span className="truncate font-semibold text-[var(--label-primary)]">
+                                  {ev.name}
+                                </span>
+                                <RiskBadge risk={ev.riskLevel} />
+                              </div>
+                              <div className="flex items-center gap-1.5 tabular-nums">
+                                {ev.durationMs != null && (
+                                  <span className="text-[10px] text-[var(--label-tertiary)]">
+                                    {Math.round(ev.durationMs)}ms
+                                  </span>
+                                )}
+                                <StatusChip status={ev.status} />
+                              </div>
+                            </div>
+                            <div className="mt-1 text-[10.5px] text-[var(--label-secondary)] tabular-nums">
+                              守卫：{guardDecisionLabel(ev.guardDecision)}
+                              {ev.reasonCode ? ` · ${ev.reasonCode}` : ""}
+                              {ev.receiptId ? ` · 回执 ${ev.receiptId}` : ""}
+                            </div>
+                            {ev.summary != null && (
+                              <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded bg-[var(--surface-canvas)] p-1.5 font-mono text-[10px] text-[var(--label-primary)]">
+                                {JSON.stringify(ev.summary, null, 2)}
+                              </pre>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
-                    {tc.summary && (
-                      <pre className="max-h-36 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] text-[var(--label-primary,#1d1d1f)]">
-                        {JSON.stringify(tc.summary, null, 2)}
-                      </pre>
-                    )}
-                    {tc.overlay_summary && (
-                      <div className="text-[10px]">
-                        叠加图层：{JSON.stringify(tc.overlay_summary)}
+                  </details>
+                )}
+
+                {/* Inline approvals, flat assistant prose, artifact cards, notices & errors */}
+                {nonToolEvents.map((ev) => {
+                  if (ev.type === "assistant") {
+                    return (
+                      <div
+                        key={ev.id}
+                        className="group relative whitespace-pre-wrap px-0.5 text-[13px] leading-relaxed text-[var(--label-primary)]"
+                      >
+                        {ev.markdown}
+                        {ev.streaming && (
+                          <span className="ml-1 inline-block h-3 w-1 animate-pulse bg-[var(--accent)] align-middle" />
+                        )}
+                        {!ev.streaming && ev.markdown && (
+                          <button
+                            type="button"
+                            aria-label="复制回复"
+                            title="复制回复"
+                            onClick={() => void navigator.clipboard?.writeText(ev.markdown).catch(() => {})}
+                            className="absolute right-0 top-0 rounded p-1 text-[var(--label-tertiary)] opacity-0 hover:bg-black/[0.06] hover:text-[var(--label-primary)] group-hover:opacity-100"
+                          >
+                            <Copy size={12} />
+                          </button>
+                        )}
                       </div>
-                    )}
-                  </div>
-                </details>
-              </div>
+                    );
+                  }
+
+                  if (ev.type === "artifact") {
+                    return (
+                      <button
+                        key={ev.id}
+                        type="button"
+                        data-testid="agent-artifact-card"
+                        onClick={() =>
+                          useArtifactStore.getState().upsertArtifact({
+                            id: ev.artifactId,
+                            title: ev.title,
+                            mimeType: ev.mimeType,
+                            content: ev.content,
+                            url: ev.url,
+                            version: ev.version,
+                          })
+                        }
+                        className="flex w-full items-center justify-between gap-2 rounded-lg border border-[var(--sep-hairline)] bg-[var(--surface-paper)] px-2.5 py-2 text-left text-xs hover:border-[var(--accent)]/40 hover:bg-[var(--surface-muted)]"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <FileCode2 size={14} className="shrink-0 text-[var(--accent)]" />
+                          <span className="truncate font-medium text-[var(--label-primary)]">
+                            {ev.title}
+                          </span>
+                        </div>
+                        <span className="shrink-0 text-[11px] text-[var(--accent)]">在右侧打开</span>
+                      </button>
+                    );
+                  }
+
+                  if (ev.type === "approval") {
+                    const isPending = ev.status === "pending";
+                    return (
+                      <div
+                        key={ev.id}
+                        data-testid="agent-approval-card"
+                        data-approval-id={ev.approvalId}
+                        className="space-y-2 rounded-lg border border-[var(--status-warn,#b25000)]/35 bg-[var(--surface-paper)] p-2.5 text-[11px]"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5 font-semibold text-[var(--label-primary)]">
+                            <ShieldAlert
+                              size={13}
+                              aria-hidden="true"
+                              className="shrink-0 text-[var(--status-warn,#b25000)]"
+                            />
+                            <span className="truncate">审批确认 · {ev.toolName}</span>
+                          </div>
+                          <RiskBadge risk={ev.riskLevel} />
+                        </div>
+                        {ev.previewSummary && (
+                          <p className="leading-relaxed text-[var(--label-secondary)]">{ev.previewSummary}</p>
+                        )}
+                        {typeof ev.estimatedCostCny === "number" && ev.estimatedCostCny > 0 && (
+                          <p className="font-medium text-[var(--accent)] tabular-nums">
+                            预估费用：¥{ev.estimatedCostCny.toFixed(4)}
+                          </p>
+                        )}
+                        {ev.arguments && Object.keys(ev.arguments).length > 0 && (
+                          <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-all rounded bg-[var(--surface-canvas)] p-2 font-mono text-[10px] text-[var(--label-primary)]">
+                            {JSON.stringify(ev.arguments, null, 2)}
+                          </pre>
+                        )}
+                        {isPending ? (
+                          <div className={row}>
+                            <button
+                              type="button"
+                              data-testid="agent-approve-btn"
+                              aria-label="批准执行"
+                              className={primary + " !min-h-8 flex-1"}
+                              disabled={!!busy || streaming}
+                              onClick={() => void handleApproveDecision(ev.approvalId, "approve")}
+                            >
+                              <Check size={12} aria-hidden="true" /> 批准执行
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="agent-deny-btn"
+                              aria-label="拒绝"
+                              className={button + " !min-h-8 text-[var(--status-err,#d70015)]"}
+                              disabled={!!busy || streaming}
+                              onClick={() => void handleApproveDecision(ev.approvalId, "deny")}
+                            >
+                              <X size={12} aria-hidden="true" /> 拒绝
+                            </button>
+                          </div>
+                        ) : (
+                          <p className="text-[10.5px] font-medium text-[var(--label-secondary)]">
+                            审批状态：{ev.status === "approved" ? "已批准" : "已拒绝"}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  }
+
+                  if (ev.type === "notice") {
+                    return (
+                      <div
+                        key={ev.id}
+                        className={`rounded-md px-2.5 py-1.5 text-[11px] ${
+                          ev.kind === "doom_loop"
+                            ? TONE_CLASS.err
+                            : ev.kind === "soft_pause"
+                            ? TONE_CLASS.warn
+                            : TONE_CLASS.neutral
+                        }`}
+                      >
+                        {ev.message}
+                      </div>
+                    );
+                  }
+
+                  if (ev.type === "error") {
+                    return (
+                      <div
+                        key={ev.id}
+                        className="rounded-md bg-[var(--status-err-tint,rgba(215,0,21,0.09))] px-2.5 py-1.5 text-[11px] text-[var(--status-err,#d70015)]"
+                      >
+                        {ev.message}
+                      </div>
+                    );
+                  }
+
+                  return null;
+                })}
+              </article>
             );
-          }
+          })}
+          <div ref={timelineEndRef} />
+        </div>
 
-          if (item.kind === "approval") {
-            const ap = streamState.approvals[item.approval_id];
-            if (!ap) return null;
-            const isPending = ap.status === "pending";
-            return (
-              <div
-                key={item.id}
-                data-testid="agent-approval-card"
-                data-approval-id={ap.approval_id}
-                className="space-y-2 rounded-[10px] border border-[var(--status-warn,#b25000)]/30 bg-[var(--surface-paper,#ffffff)] p-2.5 text-[11px]"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-1.5 font-semibold text-[var(--label-primary,#1d1d1f)]">
-                    <ShieldAlert
-                      size={13}
-                      aria-hidden="true"
-                      className="shrink-0 text-[var(--status-warn,#b25000)]"
-                    />
-                    <span className="truncate">审批确认 · {ap.tool_name}</span>
-                  </div>
-                  <RiskBadge risk={ap.risk_level} />
-                </div>
-
-                {ap.preview_summary && (
-                  <p className="leading-relaxed text-[var(--label-secondary,#6e6e73)]">
-                    {ap.preview_summary}
-                  </p>
-                )}
-                {typeof ap.estimated_cost_cny === "number" && ap.estimated_cost_cny > 0 && (
-                  <p className="font-medium text-[var(--accent,#0071e3)] tabular-nums">
-                    预估费用：¥{ap.estimated_cost_cny.toFixed(4)}
-                  </p>
-                )}
-                {ap.arguments && Object.keys(ap.arguments).length > 0 && (
-                  <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-all rounded-[7px] bg-[var(--surface-canvas,#f5f5f7)] p-2 font-mono text-[10px] text-[var(--label-primary,#1d1d1f)]">
-                    {JSON.stringify(ap.arguments, null, 2)}
-                  </pre>
-                )}
-
-                {isPending ? (
-                  <div className={row}>
-                    <button
-                      type="button"
-                      data-testid="agent-approve-btn"
-                      aria-label="批准执行"
-                      className={primary + " !min-h-8 flex-1"}
-                      disabled={!!busy || streaming}
-                      onClick={() =>
-                        void handleApproveDecision(ap.approval_id, "approve")
-                      }
-                    >
-                      <Check size={12} aria-hidden="true" /> 批准执行
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="agent-deny-btn"
-                      aria-label="拒绝"
-                      className={button + " !min-h-8 text-[var(--status-err,#d70015)]"}
-                      disabled={!!busy || streaming}
-                      onClick={() =>
-                        void handleApproveDecision(ap.approval_id, "deny")
-                      }
-                    >
-                      <X size={12} aria-hidden="true" /> 拒绝
-                    </button>
-                  </div>
-                ) : (
-                  <p className="text-[10.5px] font-medium text-[var(--label-secondary,#6e6e73)]">
-                    审批状态：{ap.status === "approved" ? "已批准" : "已拒绝"}
-                  </p>
-                )}
-              </div>
-            );
-          }
-
-          if (item.kind === "compaction") {
-            return (
-              <div
-                key={item.id}
-                className="rounded-[8px] bg-[var(--surface-secondary,#efeff4)] px-2.5 py-1.5 text-[10.5px] text-[var(--label-secondary,#6e6e73)]"
-              >
-                {item.message}
-              </div>
-            );
-          }
-
-          if (item.kind === "soft_pause" || item.kind === "doom_loop") {
-            return (
-              <div
-                key={item.id}
-                className={`rounded-[8px] px-2.5 py-1.5 text-[11px] ${
-                  item.kind === "doom_loop" ? TONE_CLASS.err : TONE_CLASS.warn
-                }`}
-              >
-                {item.message}
-              </div>
-            );
-          }
-
-          if (item.kind === "error") {
-            return (
-              <div
-                key={item.id}
-                className="rounded-[8px] bg-[var(--status-err-tint,rgba(215,0,21,0.09))] px-2.5 py-1.5 text-[11px] text-[var(--status-err,#d70015)]"
-              >
-                {item.message}
-              </div>
-            );
-          }
-
-          return null;
-        })}
-        <div ref={timelineEndRef} />
+        {/* Optional 28px conversation-navigator rail for long sessions */}
+        {allTurns.length >= 3 && (
+          <nav
+            aria-label="会话轮次导航"
+            data-testid="conversation-navigator"
+            className="flex w-7 shrink-0 flex-col items-center gap-1 border-l border-[var(--sep-hairline)] py-2"
+          >
+            {allTurns.map((turn, idx) => (
+              <button
+                key={turn.id}
+                type="button"
+                title={`第 ${turn.index} 轮：${turn.userPrompt.slice(0, 24)}`}
+                onClick={() => {
+                  const needed = allTurns.length - idx;
+                  if (needed > visibleTurnCount) {
+                    setVisibleTurnCount(needed);
+                    window.requestAnimationFrame(() => {
+                      window.requestAnimationFrame(() => {
+                        document.getElementById(turn.id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+                      });
+                    });
+                  } else {
+                    document.getElementById(turn.id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+                  }
+                }}
+                className="size-2 rounded-full bg-[var(--sep-strong)] hover:bg-[var(--accent)]"
+              />
+            ))}
+          </nav>
+        )}
       </div>
 
-      {/* Goal composer */}
+      {/* Unified Antigravity-style Composer: Agent ▾ · Model · @Project · ¥0.00 (→ Settings Ledger) · ↑ */}
       <form
-        className="shrink-0 space-y-1.5 border-t border-[var(--sep-hairline,rgba(0,0,0,0.08))] pt-2"
+        className="shrink-0 rounded-lg border border-[var(--sep-hairline)] bg-[var(--surface-paper)] p-2"
         onSubmit={(e) => {
           e.preventDefault();
           void handleSubmitGoal();
         }}
       >
-        <div className="flex items-end gap-1.5">
-          <textarea
-            data-testid="agent-goal-input"
-            aria-label="输入规划任务目标"
-            rows={compact ? 2 : 3}
-            placeholder="例如：核查重点地块日照与消防间距，若阻断则自动寻优并提交体块保存审批…"
-            className={input + " flex-1 resize-none leading-relaxed"}
-            value={goalInput}
-            disabled={streaming}
-            onChange={(e) => setGoalInput(e.currentTarget.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                void handleSubmitGoal();
-              }
-            }}
-          />
-          {canCancel ? (
+        <textarea
+          data-testid="agent-goal-input"
+          aria-label="输入规划任务目标"
+          rows={compact ? 2 : 3}
+          placeholder="描述规划目标或核查要求…"
+          className="w-full resize-none bg-transparent text-xs leading-relaxed text-[var(--label-primary)] placeholder:text-[var(--label-tertiary)] focus:outline-none"
+          value={goalInput}
+          disabled={streaming}
+          onChange={(e) => setGoalInput(e.currentTarget.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              void handleSubmitGoal();
+            }
+          }}
+        />
+        <div className="mt-1.5 flex items-center justify-between gap-2 border-t border-[var(--sep-hairline)] pt-1.5 text-[11px] text-[var(--label-secondary)]">
+          <div className="flex min-w-0 items-center gap-1.5 truncate">
             <button
               type="button"
-              data-testid="agent-cancel-btn"
-              aria-label="停止运行"
-              className={button + " !min-h-9 shrink-0 text-[var(--status-err,#d70015)]"}
-              onClick={() => void handleCancel()}
+              onClick={() => setConfigOpen((v) => !v)}
+              className="shrink-0 rounded px-1.5 py-0.5 font-medium text-[var(--label-primary)] hover:bg-black/[0.05]"
+              title="展开/收起智能体参数"
             >
-              <Square size={12} aria-hidden="true" />
+              Agent ▾
             </button>
-          ) : (
+            <span className="truncate text-[var(--label-tertiary)]" title={activeModelValue}>
+              {activeModelValue.replace(/^gemini-/, "").replace(/^deepseek-/, "ds-")}
+            </span>
+            <span className="truncate text-[var(--label-tertiary)]">@{project.project.slice(0, 12)}</span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
             <button
-              type="submit"
-              data-testid="agent-send-btn"
-              aria-label="发送任务"
-              disabled={!goalInput.trim() || streaming || !!busy}
-              className="inline-flex min-h-9 shrink-0 items-center justify-center rounded-[var(--radius-control,7px)] bg-[var(--accent,#0071e3)] px-3 text-xs font-semibold text-white transition-colors duration-150 hover:bg-[var(--accent-hover,#0077ed)] disabled:cursor-not-allowed disabled:opacity-45"
+              type="button"
+              data-testid="composer-ledger-link"
+              title="在设置中查看完整调用台账"
+              onClick={() => openHarnessLedgerInSettings()}
+              className="rounded px-1.5 py-0.5 font-medium text-[var(--label-secondary)] tabular-nums hover:bg-black/[0.05] hover:text-[var(--accent)]"
             >
-              {streaming ? (
-                <Loader2 size={14} className="animate-spin" aria-hidden="true" />
-              ) : (
-                <Send size={14} aria-hidden="true" />
-              )}
+              {costMeter.display}
             </button>
-          )}
+            {canCancel ? (
+              <button
+                type="button"
+                data-testid="agent-cancel-btn"
+                aria-label="停止运行"
+                className="grid size-7 place-items-center rounded-md bg-[var(--status-err-tint)] text-[var(--status-err)]"
+                onClick={() => void handleCancel()}
+              >
+                <Square size={12} aria-hidden="true" />
+              </button>
+            ) : (
+              <button
+                type="submit"
+                data-testid="agent-send-btn"
+                aria-label="发送任务"
+                disabled={!goalInput.trim() || streaming || !!busy}
+                className="grid size-7 place-items-center rounded-md bg-[var(--accent)] text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {streaming ? (
+                  <Loader2 size={13} className="animate-spin" aria-hidden="true" />
+                ) : (
+                  <ArrowUp size={13} aria-hidden="true" />
+                )}
+              </button>
+            )}
+          </div>
         </div>
       </form>
     </div>

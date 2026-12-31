@@ -85,6 +85,10 @@ export interface SpatialMap3DProps {
   activeLayerPreset?: Partial<Record<LayerKey, boolean>>;
   stageHud?: boolean;
   inspectorControlsTarget?: HTMLElement | null;
+  harnessMode?: "docked" | "floating";
+  harnessDockTarget?: HTMLElement | null;
+  allowDockedHarness?: boolean;
+  onHarnessOpenChange?: (open: boolean) => void;
   onOpenInspector?: () => void;
 }
 
@@ -332,6 +336,10 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   activeLayerPreset,
   stageHud = false,
   inspectorControlsTarget,
+  harnessMode = "floating",
+  harnessDockTarget = null,
+  allowDockedHarness = false,
+  onHarnessOpenChange,
   onOpenInspector,
 }) => {
   const {
@@ -564,24 +572,32 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   const harnessKey = JSON.stringify([activeProjectId,mvtRevision,projectViewport?.project_version,projectViewport?.fit_source,projectViewport?.fit_revision]);
   const briefScope = JSON.stringify([activeProjectId,projectViewport?.fit_source,projectViewport?.fit_revision]);
   const briefDraft = useRef<BriefDraft | null>(null);
-  const harnessAvailable = stageHud && !paused && mapLoaded && !analysisOpen && mapDrawMode === "none"
+  const harnessAvailable = stageHud && (!paused || allowDockedHarness) && mapLoaded && !analysisOpen && mapDrawMode === "none"
     && !!activeProjectId && projectViewport?.project_id === activeProjectId;
   const harnessOpen = harnessAvailable && harnessOwner === harnessKey;
   const harnessButton = useRef<HTMLButtonElement>(null);
   const harnessActive = useRef(false);
   const prevHarnessOpen = useRef(false);
   const nativeHarness = useRef<ReturnType<typeof attachNativeHarnessOverlay>|null>(null);
+  useEffect(() => {
+    onHarnessOpenChange?.(harnessOpen);
+  }, [harnessOpen, onHarnessOpenChange]);
+  useEffect(() => {
+    return () => {
+      onHarnessOpenChange?.(false);
+    };
+  }, [onHarnessOpenChange]);
   useLayoutEffect(()=>{
     harnessActive.current = harnessOpen;
     if (!harnessOwner) briefDraft.current = null;
-    else if (!harnessOpen && !paused) {
+    else if (!harnessOpen && (!paused || allowDockedHarness)) {
       // A solver refresh invalidates actions, not an unsubmitted same-site brief.
       if (harnessAvailable && briefDraft.current?.scope === briefScope) openHarness(harnessKey);
       else { briefDraft.current = null; openHarness(""); }
     }
-  },[harnessOpen,harnessOwner,harnessAvailable,harnessKey,briefScope,paused]);
+  },[harnessOpen,harnessOwner,harnessAvailable,harnessKey,briefScope,paused,allowDockedHarness]);
   useEffect(() => {
-    if (!harnessLaunchRequest || !stageHud || paused || !mapLoaded || !activeProjectId || projectViewport?.project_id !== activeProjectId) {
+    if (!harnessLaunchRequest || !stageHud || (paused && !allowDockedHarness) || !mapLoaded || !activeProjectId || projectViewport?.project_id !== activeProjectId) {
       return;
     }
     setLayerDrawerOpen(false);
@@ -592,15 +608,17 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     setHarnessSubTab(harnessLaunchRequest.subTab);
     setHarnessLaunchNonce(harnessLaunchRequest.nonce);
     openHarness(harnessKey);
-    setInspectorOpen?.(false);
+    if (harnessMode !== "docked") {
+      setInspectorOpen?.(false);
+    }
     clearHarnessLaunchRequest?.();
-  }, [harnessLaunchRequest, stageHud, paused, mapLoaded, activeProjectId, projectViewport, mapDrawMode, setMapDrawMode, harnessKey, setInspectorOpen, clearHarnessLaunchRequest]);
+  }, [harnessLaunchRequest, stageHud, paused, allowDockedHarness, mapLoaded, activeProjectId, projectViewport, mapDrawMode, setMapDrawMode, harnessKey, harnessMode, setInspectorOpen, clearHarnessLaunchRequest]);
   useEffect(() => {
-    if (harnessOpen && !prevHarnessOpen.current) {
+    if (harnessOpen && !prevHarnessOpen.current && harnessMode !== "docked") {
       setInspectorOpen?.(false);
     }
     prevHarnessOpen.current = harnessOpen;
-  }, [harnessOpen, setInspectorOpen]);
+  }, [harnessOpen, harnessMode, setInspectorOpen]);
   useEffect(()=>{
     const map = mapRef.current;
     if (!map || !harnessOpen) return;
@@ -3021,15 +3039,36 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         </div>
       )}
 
-      {harnessOpen && mapRef.current && (
-        <HarnessPanel key={harnessKey} briefScope={briefScope} briefDraft={briefDraft}
-          initialSection={harnessSection} initialSubTab={harnessSubTab} launchNonce={harnessLaunchNonce}
-          drawerWidth={harnessDrawerWidth} onChangeDrawerWidth={setHarnessDrawerWidth}
-          map={mapRef.current} padding={viewportPadding}
-          project={{project:activeProjectId,version:projectViewport?.project_version,
-            boundaryRevision:projectViewport?.fit_source==="boundary" ? projectViewport.fit_revision : undefined}}
-          onOverlay={setHarnessOverlay} close={()=>{openHarness("");(harnessSection==="r1"?neighborhoodButton:harnessButton).current?.focus();}}/>
-      )}
+      {harnessOpen && mapRef.current && (() => {
+        const harnessElement = (
+          <HarnessPanel
+            key={harnessKey}
+            mode={harnessMode === "docked" && harnessDockTarget ? "docked" : "floating"}
+            briefScope={briefScope}
+            briefDraft={briefDraft}
+            initialSection={harnessSection}
+            initialSubTab={harnessSubTab}
+            launchNonce={harnessLaunchNonce}
+            drawerWidth={harnessDrawerWidth}
+            onChangeDrawerWidth={setHarnessDrawerWidth}
+            map={mapRef.current}
+            padding={viewportPadding}
+            project={{
+              project: activeProjectId,
+              version: projectViewport?.project_version,
+              boundaryRevision: projectViewport?.fit_source === "boundary" ? projectViewport.fit_revision : undefined,
+            }}
+            onOverlay={setHarnessOverlay}
+            close={() => {
+              openHarness("");
+              (harnessSection === "r1" ? neighborhoodButton : harnessButton).current?.focus();
+            }}
+          />
+        );
+        return harnessMode === "docked" && harnessDockTarget
+          ? createPortal(harnessElement, harnessDockTarget)
+          : harnessElement;
+      })()}
       {analysisOpen && mapRef.current && projectViewport?.project_id === activeProjectId &&
         typeof projectViewport.project_version === "number" && (
         <AnalysisMap key={analysisKey} map={mapRef.current} project={activeProjectId}

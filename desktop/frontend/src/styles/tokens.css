@@ -38,8 +38,15 @@
   --radius-sheet: 16px;
   --radius-pill: 999px;
 
-  /* Apple Utility Springs (<= 260ms) */
+  /* Antigravity-aligned Flat Shell Surfaces & Motion */
+  --surface-sidebar: #fafafa;
+  --surface-muted: rgba(10, 10, 12, 0.038);
+  --header-height: 46px;
+  --window-controls-reserve: 96px;
+
+  /* Apple Utility Springs (<= 260ms) & Antigravity Expo-Out */
   --ease-apple: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-expo-out: cubic-bezier(0.16, 1, 0.3, 1);
   --dur-fast: 160ms;
   --dur-base: 220ms;
   --focus-ring: 0 0 0 3px rgba(0, 113, 227, 0.24);

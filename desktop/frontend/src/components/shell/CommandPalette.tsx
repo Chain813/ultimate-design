@@ -1,7 +1,9 @@
 import { useEffect,useMemo,useState } from "react";
 import { openDatavPopout } from "../../services/apiClient";
+import { useLayoutStore } from "../../store/layoutStore";
 import { STUDIOS } from "../../store/studioRegistry";
 import { STAGE_MATRIX,useStudioStore } from "../../store/useStudioStore";
+import { openHarnessLedgerInSettings } from "./HarnessLedgerSection";
 import { SheetModal } from "../ui/SheetModal";
 
 interface Command {
@@ -30,6 +32,26 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
   useEffect(() => { if (open) { setQuery(""); setIndex(0); } }, [open]);
   const commands = useMemo(() => {
     const actions: Command[] = [
+      { id: "shell-toggle-sidebar", label: "切换左侧导航栏 (Toggle Sidebar)", keywords: "toggle sidebar collapse expand left nav 侧栏 折叠 展开 导航", run: () => useLayoutStore.getState().toggleSidebar() },
+      { id: "shell-focus-aux", label: "聚焦右侧辅助栏 (Focus Aux)", keywords: "focus aux dock right panel 聚焦 右栏 辅助栏", run: () => {
+        const layout = useLayoutStore.getState();
+        layout.setAuxOpen(true);
+        window.requestAnimationFrame(() => {
+          const target =
+            document.querySelector<HTMLElement>('[data-testid="aux-dock"] [role="tab"][aria-selected="true"]') ??
+            document.querySelector<HTMLElement>('[data-testid="aux-dock"]');
+          target?.focus({ preventScroll: true });
+        });
+      } },
+      { id: "shell-toggle-aux", label: "切换右侧辅助栏 (Toggle Aux Dock)", keywords: "toggle aux dock right panel hide show 右栏 辅助栏 收起 展开", run: () => useLayoutStore.getState().toggleAux() },
+      { id: "shell-maximize-pane", label: "最大化 / 还原主工作区 (Maximize Pane)", keywords: "maximize restore pane main focus 最大化 还原 主区 全屏", run: () => useLayoutStore.getState().toggleMainMaximized() },
+      { id: "shell-open-copilot", label: "打开 AI 助手标签 (Open Copilot tab)", keywords: "open copilot tab assistant chat 助手 对话 右栏", run: () => useLayoutStore.getState().setActiveAuxTab("copilot") },
+      { id: "shell-open-inspector", label: "打开属性检查器标签 (Open Inspector tab)", keywords: "open inspector tab properties 检查器 属性 右栏", run: () => useLayoutStore.getState().setActiveAuxTab("inspector") },
+      { id: "shell-open-jobs", label: "打开后台任务标签 (Open Jobs tab)", keywords: "open jobs tab queue tasks 任务 队列 后台", run: () => useLayoutStore.getState().openAuxTab({ id: "jobs", kind: "jobs", title: "后台任务", closable: true }) },
+      { id: "shell-preset-map", label: "工作区预设：地图优先", keywords: "preset map layout 地图 设计 模式", run: () => useLayoutStore.getState().applyPreset("map") },
+      { id: "shell-preset-balanced", label: "工作区预设：均衡分屏", keywords: "preset balanced split layout 均衡 协作 分屏", run: () => useLayoutStore.getState().applyPreset("balanced") },
+      { id: "shell-preset-tool", label: "工作区预设：工具优先", keywords: "preset tool layout 工具 交付 宽表", run: () => useLayoutStore.getState().applyPreset("tool") },
+      { id: "shell-toggle-mode", label: "切换停靠 / 浮窗模式", keywords: "shell mode docked floating 停靠 浮窗 切换", run: () => useLayoutStore.getState().toggleShellMode() },
       { id: "harness-orchestrator", label: "打开规划智能体编排工作站", keywords: "harness orchestrator agent pipeline workflow 规划工作站 编排总控 智能体 流水线", run: () => requestOpenHarness("orchestrator") },
       { id: "harness-modeling", label: "打开三维建模与 CAD/SU/Blender 工作台", keywords: "modeling 3d scene ir cad dxf sketchup blender cityjson raytrace 三维建模 场景模型 联动 光追", run: () => requestOpenHarness("modeling", "scene") },
       { id: "harness-cad-import", label: "导入并校核 CAD DXF 图纸", keywords: "cad dxf import audit layer polyline autocad 导入 校核 图纸", run: () => requestOpenHarness("modeling", "cad") },
@@ -43,7 +65,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
       { id: "harness-sunlight-fire", label: "运行日照与消防规范校核", keywords: "sunlight daylight fire gb50180 gb50016 日照 阴影 消防 间距 车道 专业求解", run: () => requestOpenHarness("solvers", "sunlight_fire") },
       { id: "harness-three-lines", label: "运行三区三线与用地合规校验", keywords: "three lines farmland ecological redline udb landuse 三区三线 永农 生态红线 城镇开发边界 用地兼容", run: () => requestOpenHarness("solvers", "three_lines") },
       { id: "harness-rural-village", label: "打开乡村与村庄规划", keywords: "rural village homestead farmland 乡村 村庄规划 宅基地 占补平衡 集聚提升 特色保护", run: () => requestOpenHarness("solvers", "rural_village") },
-      { id: "harness-cost-ledger", label: "查看 AI 推演费用与追踪台账", keywords: "ledger cost token cny trace audit 费用 台账 追踪 耗时 账单", run: () => requestOpenHarness("orchestrator", "ledger") },
+      { id: "harness-cost-ledger", label: "查看 AI 推演费用与追踪台账", keywords: "ledger cost token cny trace audit settings 费用 台账 追踪 耗时 账单 设置", run: () => openHarnessLedgerInSettings() },
       { id: "aigc-chat", label: "打开 Nano Banana 画室", keywords: "nano banana omni aigc image video render gemini urbandraw 生图 视频 效果图 渲染", run: () => navigateToStudio("nano-banana") },
       { id: "tour", label: "开始分步教程", keywords: "guide tour onboarding help 教程 新手 引导", run: () => startTour(0) },
       { id: "guide", label: "打开使用说明与快捷键", keywords: "help manual docs f1 说明 帮助 快捷键", run: () => setGuideOpen(true) },

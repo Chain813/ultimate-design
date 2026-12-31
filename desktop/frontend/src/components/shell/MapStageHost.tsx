@@ -39,16 +39,24 @@ export interface MapStageHostProps {
   studio: string;
   paused?: boolean;
   eagerActivate?: boolean;
+  docked?: boolean;
+  harnessDockTarget?: HTMLElement | null;
+  onHarnessOpenChange?: (open: boolean) => void;
   sidebarRef?: RefObject<HTMLElement | null>;
   inspectorRef?: RefObject<HTMLElement | null>;
   inspectorControlsRef?: RefObject<HTMLElement | null>;
   onOpenInspector?: () => void;
 }
 
+const DOCKED_MAP_PADDING: MapViewportPadding = { top: 12, left: 12, right: 12, bottom: 12 };
+
 export function MapStageHost({
   studio,
   paused = false,
   eagerActivate = false,
+  docked = false,
+  harnessDockTarget = null,
+  onHarnessOpenChange,
   sidebarRef,
   inspectorRef,
   inspectorControlsRef,
@@ -63,16 +71,21 @@ export function MapStageHost({
     }
   }, [active, eagerActivate, mapActivated]);
   const preset = active ? MAP_PRESETS[studio] : undefined;
-  const [padding, setPadding] = useState(() => measureMapPadding());
+  const [padding, setPadding] = useState(() => (docked ? DOCKED_MAP_PADDING : measureMapPadding()));
   const [inspectorTarget, setInspectorTarget] = useState<HTMLElement | null>(null);
 
   const measure = useCallback(() => {
-    const next = measureMapPadding(sidebarRef?.current, inspectorRef?.current);
+    const next = docked ? DOCKED_MAP_PADDING : measureMapPadding(sidebarRef?.current, inspectorRef?.current);
     setPadding((current) =>
-      current.left === next.left && current.right === next.right ? current : next,
+      current.top === next.top &&
+      current.bottom === next.bottom &&
+      current.left === next.left &&
+      current.right === next.right
+        ? current
+        : next,
     );
     setInspectorTarget(inspectorControlsRef?.current ?? null);
-  }, [sidebarRef, inspectorRef, inspectorControlsRef]);
+  }, [docked, sidebarRef, inspectorRef, inspectorControlsRef]);
 
   useLayoutEffect(() => {
     measure();
@@ -87,17 +100,19 @@ export function MapStageHost({
     const sizeObserver = new ResizeObserver(scheduleMeasure);
     const visibilityObserver = new MutationObserver(scheduleMeasure);
     if (hostRef.current) sizeObserver.observe(hostRef.current);
-    for (const overlay of [sidebarRef?.current, inspectorRef?.current]) {
-      if (!overlay) continue;
-      sizeObserver.observe(overlay);
-      visibilityObserver.observe(overlay, { attributes: true, attributeFilter: ["class", "hidden", "style"] });
+    if (!docked) {
+      for (const overlay of [sidebarRef?.current, inspectorRef?.current]) {
+        if (!overlay) continue;
+        sizeObserver.observe(overlay);
+        visibilityObserver.observe(overlay, { attributes: true, attributeFilter: ["class", "hidden", "style"] });
+      }
     }
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
       sizeObserver.disconnect();
       visibilityObserver.disconnect();
     };
-  }, [studio, measure, sidebarRef, inspectorRef]);
+  }, [studio, docked, measure, sidebarRef, inspectorRef]);
 
   return (
     <div
@@ -105,7 +120,11 @@ export function MapStageHost({
       data-stage="map-host"
       aria-hidden={!active}
       inert={!active}
-      className={`absolute inset-0 ${active ? "" : "invisible pointer-events-none opacity-0"}`}
+      className={
+        docked
+          ? `relative size-full min-h-0 min-w-0 overflow-hidden ${active ? "" : "invisible pointer-events-none opacity-0"}`
+          : `absolute inset-0 ${active ? "" : "invisible pointer-events-none opacity-0"}`
+      }
     >
       {mapActivated && (
         <Suspense fallback={<div className="size-full bg-[#eef2f6]" />}>
@@ -117,6 +136,10 @@ export function MapStageHost({
             activeLayerPreset={preset}
             stageHud
             inspectorControlsTarget={inspectorTarget}
+            harnessMode={docked ? "docked" : "floating"}
+            harnessDockTarget={docked ? harnessDockTarget : null}
+            allowDockedHarness={docked && active}
+            onHarnessOpenChange={onHarnessOpenChange}
             onOpenInspector={onOpenInspector}
             onSelectPlot={onOpenInspector}
           />

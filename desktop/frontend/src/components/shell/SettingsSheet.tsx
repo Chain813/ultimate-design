@@ -21,6 +21,7 @@ import {
   Zap,
 } from "lucide-react";
 import { UrbanDrawLedger } from "./UrbanDrawLedger";
+import { HarnessLedgerSection } from "./HarnessLedgerSection";
 import { AppleButton } from "../ui";
 import {
   apiGet,
@@ -1415,6 +1416,7 @@ export function SettingsSheet() {
                     <p role="status">钱包暂不可用，请稍后重新打开设置。</p>
               )}
               </details>
+              <HarnessLedgerSection projectId={activeProjectId} />
             </section>
 
     </>

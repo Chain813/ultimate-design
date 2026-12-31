@@ -12,6 +12,7 @@ import {
 import {
   LEGACY_DEFAULT_TABS, STAGE_STUDIOS, STUDIOS, legacyRouteToStudio, resolveStudioHash, studioToHash, studioToLegacyLocation,
 } from "./studioRegistry";
+import { useLayoutStore } from "./layoutStore";
 import type {
   BackgroundJob,
   EngineStatusHud,
@@ -797,6 +798,9 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
 
   setSidebarCollapsed: (value) => {
     set({ sidebarCollapsed: value });
+    if (useLayoutStore.getState().sidebarCollapsed !== value) {
+      useLayoutStore.getState().setSidebarCollapsed(value);
+    }
     try {
       window.localStorage.setItem(SIDEBAR_STORAGE_KEY, value ? "1" : "0");
     } catch {
@@ -804,10 +808,25 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
     }
   },
 
-  setInspectorOpen: (value) => set({ inspectorOpen: value }),
+  setInspectorOpen: (value) => {
+    set({ inspectorOpen: value });
+    const layout = useLayoutStore.getState();
+    if (value) {
+      layout.setActiveAuxTab("inspector");
+    } else if (layout.auxOpen && layout.activeAuxTabId === "inspector") {
+      layout.setAuxOpen(false);
+    }
+  },
 
   // Legacy callers can still request the assistant, but neither pane resizes or closes the other.
-  setInspectorPaneMode: (mode) => set({ inspectorPaneMode: "inspector", ...(mode === "copilot" ? { copilotOpen: true } : {}) }),
+  setInspectorPaneMode: (mode) => {
+    set({ inspectorPaneMode: "inspector", ...(mode === "copilot" ? { copilotOpen: true } : {}) });
+    if (mode === "copilot") {
+      useLayoutStore.getState().setActiveAuxTab("copilot");
+    } else {
+      useLayoutStore.getState().setActiveAuxTab("inspector");
+    }
+  },
 
   setActiveRoute: (route, subTab) => {
     const destination = legacyRouteToStudio(route, subTab ?? LEGACY_DEFAULT_TABS[route]);
@@ -859,7 +878,15 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
     set({ spatialSyntaxSummary: summary });
   },
 
-  setCopilotOpen: (open) => set({ copilotOpen: open }),
+  setCopilotOpen: (open) => {
+    set({ copilotOpen: open });
+    const layout = useLayoutStore.getState();
+    if (open) {
+      layout.setActiveAuxTab("copilot");
+    } else if (layout.auxOpen && layout.activeAuxTabId === "copilot") {
+      layout.setAuxOpen(false);
+    }
+  },
 
   setSettingsOpen: (open) => onSettingsExit(!open && get().settingsOpen, () => {
     set({ settingsOpen: open, ...(open ? { guideOpen: false } : {}) });

@@ -202,7 +202,7 @@ def test():
         button("返回任务列表").click()
         mode.select_option('configured_model')
         assert confirm.is_disabled()
-        page.get_by_label('我确认项目资料可公开',exact=False).check()
+        page.get_by_label('我确认项目及现场调查资料可公开',exact=False).check()
         confirm.click()
         button("授权模型预演 A / B").wait_for()
         assert requests[-1][0]=='runs' and requests[-1][1]['public_data_confirmed'] and requests[-1][1]['allow_remote_summary']

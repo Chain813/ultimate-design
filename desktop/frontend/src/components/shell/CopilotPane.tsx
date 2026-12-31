@@ -6,6 +6,7 @@ import { STAGE_MATRIX, useStudioStore } from "../../store/useStudioStore";
 import { AgentSessionPane } from "../../features/harness/AgentSessionPane";
 import type { WorkstationSection } from "../../features/harness/workspaceState";
 import type { CopilotCitation, CopilotMessage } from "../../types/api";
+import { ResizableSplitter } from "./ResizableSplitter";
 
 const QUICK_COPILOT_PROMPTS = [
   "分析当前地块的空间短板与控规边界",
@@ -20,11 +21,12 @@ const HARNESS_HANDOFF_ACTIONS: Array<{ section: WorkstationSection; label: strin
   { section: "massing", label: "体块推敲", ariaLabel: "转入规划工作站·体块推敲" },
   { section: "delivery", label: "成果交付", ariaLabel: "转入规划工作站·成果交付" },
 ];
-export function CopilotPane() {
+export function CopilotPane({ docked = false, activeInDock = true }: { docked?: boolean; activeInDock?: boolean } = {}) {
   const {
     activeStageCode, activeStudio, activeProjectId, projects, fusedPlots,
     copilotOpen, setCopilotOpen, lockedTargetPlot, requestOpenHarness,
   } = useStudioStore();
+  const effectiveOpen = docked ? activeInDock : copilotOpen;
   const [copilotMode, setCopilotMode] = useState<"rag" | "agent">("rag");
   const [visitedAgentMode, setVisitedAgentMode] = useState(false);
   const [messages, setMessages] = useState<CopilotMessage[]>([]);
@@ -32,6 +34,7 @@ export function CopilotPane() {
   const [copilotStreaming, setCopilotStreaming] = useState(false);
   const [notice, setNotice] = useState("");
   const [clearing, setClearing] = useState(false);
+  const [copilotWidth, setCopilotWidth] = useState(384);
   const copilotAbortRef = useRef<AbortController | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const panelRef = useRef<HTMLElement | null>(null);
@@ -42,7 +45,7 @@ export function CopilotPane() {
 
   // A non-modal overlay must not pan the map or steal focus back from a canvas the user just clicked.
   useLayoutEffect(() => {
-    if (!copilotOpen) return;
+    if (!effectiveOpen || docked) return;
     const before = document.activeElement;
     const panel = panelRef.current;
     inputRef.current?.focus({ preventScroll: true });
@@ -52,11 +55,11 @@ export function CopilotPane() {
         before.focus({ preventScroll: true });
       else document.querySelector<HTMLElement>("[data-testid=toolbar-copilot]")?.focus({ preventScroll: true });
     };
-  }, [copilotOpen]);
+  }, [effectiveOpen, docked]);
 
   // WorkbenchShell keys this pane by project. Fold/unfold keeps the draft and any active stream.
   useEffect(() => {
-    if (!copilotOpen || hydrated.current) return;
+    if (!effectiveOpen || hydrated.current) return;
     let stopped = false;
     apiGet<any>("/api/v1/copilot/history").then((res) => {
       if (stopped || hydrated.current) return;
@@ -76,18 +79,18 @@ export function CopilotPane() {
       if (!stopped && !hydrated.current) setNotice("未能读取当前工程的历史对话。");
     });
     return () => { stopped = true; };
-  }, [copilotOpen, activeProjectId]);
+  }, [effectiveOpen, activeProjectId]);
 
   useEffect(() => {
-    if (copilotOpen) chatEndRef.current?.scrollIntoView({ block: "nearest" });
-  }, [messages, copilotOpen, copilotStreaming]);
+    if (effectiveOpen) chatEndRef.current?.scrollIntoView({ block: "nearest" });
+  }, [messages, effectiveOpen, copilotStreaming]);
   const currentStageMeta = activeStudio === "overview" || activeStudio === "nano-banana"
     ? { code: "", name: activeStudio === "overview" ? "项目概览" : "Nano Banana 画室" }
     : STAGE_MATRIX.find((s) => s.code === activeStageCode) ?? { code: "", name: "当前工作室" };
   const projectName = projects.find((p) => (p.id || p.project_id) === activeProjectId)?.name || activeProjectId;
   const handleSendCopilot = () => {
     const query = copilotInput.trim();
-    if (!query || sending.current || clearing || !copilotOpen
+    if (!query || sending.current || clearing || !effectiveOpen
       || activeProjectId !== useStudioStore.getState().activeProjectId) return;
     sending.current = true;
     hydrated.current = true;
@@ -216,11 +219,20 @@ export function CopilotPane() {
       setClearing(false);
     }
   };
-  if (!copilotOpen) return null;
+  if (!docked && !copilotOpen) return null;
   return (
     <aside
-      ref={panelRef} role="dialog" aria-label="AI 规划助手" data-testid="copilot-drawer"
-      className="absolute right-2.5 top-[68px] z-[35] flex h-[min(38rem,calc(100%-78px))] w-[min(24rem,calc(100%-20px))] min-h-0 flex-col overflow-hidden rounded-[var(--radius-chrome)] border border-[var(--sep-hairline)] bg-[var(--surface-paper)] shadow-xl xl:right-[var(--inspector-space)]"
+      ref={panelRef}
+      role={docked ? "region" : "dialog"}
+      aria-label="AI 规划助手"
+      data-testid="copilot-drawer"
+      hidden={docked && !activeInDock}
+      className={
+        docked
+          ? "flex h-full min-h-0 w-full flex-col overflow-hidden bg-[var(--surface-paper)]"
+          : "absolute right-2.5 top-[68px] z-[35] flex h-[min(38rem,calc(100%-78px))] min-h-0 flex-col overflow-visible rounded-[var(--radius-chrome)] border border-[var(--sep-hairline)] bg-[var(--surface-paper)] shadow-xl xl:right-[var(--inspector-space)]"
+      }
+      style={docked ? undefined : { width: `min(${copilotWidth}px, calc(100% - 20px))` }}
       onKeyDown={(event) => {
         if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key === "/") {
           event.preventDefault();
@@ -229,6 +241,22 @@ export function CopilotPane() {
         }
       }}
     >
+      {!docked && (
+        <div className="pointer-events-auto absolute inset-y-0 left-0 z-30 flex">
+          <ResizableSplitter
+            orientation="vertical"
+            testId="copilot-sash"
+            label="调整浮窗 AI 助手宽度"
+            value={copilotWidth}
+            min={320}
+            max={640}
+            direction={-1}
+            onResize={(next) => setCopilotWidth(Math.min(640, Math.max(320, Math.round(next))))}
+            onReset={() => setCopilotWidth(384)}
+          />
+        </div>
+      )}
+      <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden rounded-[inherit]">
       {/* Drawer Header */}
       <header className="flex items-center justify-between border-b border-[var(--separator)] bg-[var(--surface-paper)] px-3.5 py-2.5">
         <div className="flex items-center gap-2.5">
@@ -456,6 +484,7 @@ export function CopilotPane() {
           />
         </div>
       )}
+      </div>
     </aside>
   );
 }

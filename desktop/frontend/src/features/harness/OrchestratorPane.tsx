@@ -1,20 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pause, Play, RefreshCw, Square } from "lucide-react";
+import { ExternalLink, Pause, Play, RefreshCw, Square } from "lucide-react";
+import { openHarnessLedgerInSettings } from "../../components/shell/HarnessLedgerSection";
 import type { Project } from "./contract";
-import { button, card, hint, input, insetCard, primary, row, section, statTile } from "./HarnessControls";
+import { button, card, hint, input, insetCard, primary, row, section } from "./HarnessControls";
 import type { HarnessOverlay } from "./overlay";
 import { AgentSessionPane } from "./AgentSessionPane";
 import { CognitionReviewPane } from "./CognitionReviewPane";
 import {
   cancelOrchestratorRun,
-  getCoreLedger,
   getOrchestratorRun,
   listCorePipelines,
   listCoreProviders,
   listOrchestratorRuns,
   resumeOrchestratorRun,
   startOrchestratorRun,
-  type CoreLedgerResponse,
   type CorePipelineInfo,
   type CoreProvidersResponse,
   type OrchestratorRunRecord,
@@ -22,11 +21,8 @@ import {
 import {
   canCancelPipelineRun,
   canResumePipelineRun,
-  formatCnyCost,
   formatFetchErrorMessage,
-  formatHonestCount,
   formatL4Metric,
-  formatTokenCount,
   isIgnorableFetchError,
   pipelineDisplayLabel,
   pipelineStatusLabel,
@@ -37,7 +33,7 @@ import {
 } from "./l4Logic";
 import type { WorkstationSection } from "./workspaceState";
 
-type OrchestratorSubView = "runs" | "ledger" | "agent" | "cognition";
+type OrchestratorSubView = "runs" | "agent" | "cognition";
 
 const DEFAULT_PIPELINES: CorePipelineInfo[] = [
   {
@@ -92,9 +88,7 @@ interface Props {
 
 export function OrchestratorPane({ project, active = true, initialSubTab, launchNonce, onOverlay, onJumpSection }: Props) {
   const [subView, setSubView] = useState<OrchestratorSubView>(() =>
-    initialSubTab === "ledger"
-      ? "ledger"
-      : initialSubTab === "agent"
+    initialSubTab === "agent"
       ? "agent"
       : initialSubTab === "cognition"
       ? "cognition"
@@ -112,7 +106,6 @@ export function OrchestratorPane({ project, active = true, initialSubTab, launch
 
   const [runs, setRuns] = useState<OrchestratorRunRecord[]>([]);
   const [activeRun, setActiveRun] = useState<OrchestratorRunRecord | null>(null);
-  const [ledger, setLedger] = useState<CoreLedgerResponse | null>(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -145,15 +138,16 @@ export function OrchestratorPane({ project, active = true, initialSubTab, launch
     setPublicDataConfirmed(false);
     setRuns([]);
     setActiveRun(null);
-    setLedger(null);
     setBusy("");
     setError("");
     setNotice("");
   }, [project.project]);
 
   useEffect(() => {
-    if (initialSubTab === "ledger") setSubView("ledger");
-    else if (initialSubTab === "agent") {
+    if (initialSubTab === "ledger") {
+      setSubView("runs");
+      openHarnessLedgerInSettings();
+    } else if (initialSubTab === "agent") {
       setVisitedAgent(true);
       setSubView("agent");
     } else if (initialSubTab === "cognition") {
@@ -165,11 +159,10 @@ export function OrchestratorPane({ project, active = true, initialSubTab, launch
   const refreshAll = useCallback(
     async (signal?: AbortSignal) => {
       const reqProjectId = project.project;
-      const [provOutcome, pipeOutcome, runsOutcome, ledgerOutcome] = await Promise.allSettled([
+      const [provOutcome, pipeOutcome, runsOutcome] = await Promise.allSettled([
         listCoreProviders(reqProjectId, signal),
         listCorePipelines(reqProjectId, signal),
         listOrchestratorRuns(reqProjectId, 20, signal),
-        getCoreLedger(reqProjectId, 30, 30, signal),
       ]);
       if (signal?.aborted || activeProjectRef.current !== reqProjectId) return;
 
@@ -203,12 +196,6 @@ export function OrchestratorPane({ project, active = true, initialSubTab, launch
         }
       } else if (!isIgnorableFetchError(runsOutcome.reason, signal)) {
         loadErrors.push(formatFetchErrorMessage(runsOutcome.reason, "读取编排运行记录失败"));
-      }
-
-      if (ledgerOutcome.status === "fulfilled") {
-        if (ledgerOutcome.value) setLedger(ledgerOutcome.value);
-      } else if (!isIgnorableFetchError(ledgerOutcome.reason, signal)) {
-        loadErrors.push(formatFetchErrorMessage(ledgerOutcome.reason, "读取费用台账失败"));
       }
 
       if (loadErrors.length > 0) {
@@ -361,9 +348,6 @@ export function OrchestratorPane({ project, active = true, initialSubTab, launch
   const activeSteps = activeRun?.steps ?? [];
   const activeEvents = activeRun?.trace_events ?? [];
   const allowedCourseModes = providersInfo?.allowed_ai_modes ?? [];
-  const recentCalls = ledger?.recent_calls ?? [];
-  const recentEvents = ledger?.recent_events ?? [];
-  const skillEntries = ledger?.by_skill ? Object.entries(ledger.by_skill) : [];
 
   return (
     <div className="space-y-3" data-testid="orchestrator-pane">
@@ -373,15 +357,27 @@ export function OrchestratorPane({ project, active = true, initialSubTab, launch
           <span className="text-[11.5px] font-semibold text-[var(--label-primary,#1d1d1f)]">
             多技能规划智能体编排 · 持久化检查点
           </span>
-          <button
-            type="button"
-            aria-label="刷新编排与费用台账"
-            className={button + " !min-h-6 !px-2 text-[11px]"}
-            disabled={!!busy}
-            onClick={() => void refreshAll()}
-          >
-            <RefreshCw size={12} /> 刷新
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              data-testid="orchestrator-ledger-tab"
+              aria-label="在设置中查看 Token 与费用台账"
+              title="前往设置查看完整 Token 与费用台账"
+              className={button + " !min-h-6 !px-2 text-[11px]"}
+              onClick={() => openHarnessLedgerInSettings()}
+            >
+              <ExternalLink size={11} aria-hidden="true" /> 费用台账
+            </button>
+            <button
+              type="button"
+              aria-label="刷新编排运行记录"
+              className={button + " !min-h-6 !px-2 text-[11px]"}
+              disabled={!!busy}
+              onClick={() => void refreshAll()}
+            >
+              <RefreshCw size={12} /> 刷新
+            </button>
+          </div>
         </div>
         {providersInfo?.providers && providersInfo.providers.length > 0 && (
           <div className="flex flex-wrap gap-1" aria-label="可用模型通道">
@@ -413,12 +409,11 @@ export function OrchestratorPane({ project, active = true, initialSubTab, launch
       <div
         role="group"
         aria-label="编排总控视图"
-        className="grid grid-cols-2 gap-0.5 rounded-[9px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-secondary,#efeff4)] p-0.5"
+        className="grid grid-cols-3 gap-0.5 rounded-[9px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-secondary,#efeff4)] p-0.5"
       >
         {(
           [
             ["runs", "流水线编排与追踪", "orchestrator-runs-tab"],
-            ["ledger", "Token 与费用台账", "orchestrator-ledger-tab"],
             ["agent", "自主规划 Agent", "orchestrator-agent-view"],
             ["cognition", "多工种会审与评测", "orchestrator-l6-cognition-view"],
           ] as Array<[OrchestratorSubView, string, string]>
@@ -706,89 +701,6 @@ export function OrchestratorPane({ project, active = true, initialSubTab, launch
         </div>
       )}
 
-      {/* Token & CNY Cost Ledger View */}
-      {subView === "ledger" && (
-        <div className="space-y-3" data-testid="orchestrator-ledger-view">
-          <div className={card}>
-            <div className="flex items-center justify-between">
-              <b className="text-xs">AI 推演 Token 与人民币费用台账</b>
-              <span className="apple-badge-neutral">透明计费</span>
-            </div>
-            <dl className="grid grid-cols-3 gap-1.5 tabular-nums">
-              <div className={statTile}>
-                <dt className={hint}>调用次数</dt>
-                <dd className="font-semibold">{formatTokenCount(ledger?.total_calls, "数据不足")}</dd>
-              </div>
-              <div className={statTile}>
-                <dt className={hint}>累计 Token</dt>
-                <dd className="font-semibold">{formatTokenCount(ledger?.total_tokens, "数据不足")}</dd>
-              </div>
-              <div className={statTile}>
-                <dt className={hint}>估算费用 (CNY)</dt>
-                <dd className="font-semibold text-[var(--accent,#0071e3)]">{formatCnyCost(ledger?.total_estimated_cost_cny)}</dd>
-              </div>
-            </dl>
-            {ledger?.avg_latency_ms != null && (
-              <p className={hint + " tabular-nums"}>
-                平均响应耗时 {formatL4Metric(ledger.avg_latency_ms, " ms", 0)} · 成功{" "}
-                {formatHonestCount(ledger.ok_calls, "", undefined, "—")} / 异常{" "}
-                {formatHonestCount(ledger.error_calls, "", undefined, "—")}
-              </p>
-            )}
-          </div>
-
-          {skillEntries.length > 0 && (
-            <div className={card}>
-              <b className="text-xs">按技能统计</b>
-              <ul className="space-y-1 text-[11px] tabular-nums">
-                {skillEntries.map(([skillId, rowStats]) => (
-                  <li key={skillId} className="flex items-center justify-between rounded-[7px] bg-[var(--surface-canvas,#f5f5f7)] px-2 py-1">
-                    <span className="font-medium">{skillId}（{rowStats.calls} 次）</span>
-                    <span className="text-[var(--label-secondary,#6e6e73)]">
-                      {formatTokenCount(rowStats.total_tokens)} tok · {formatCnyCost(rowStats.estimated_cost_cny)}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          <div className={card}>
-            <b className="text-xs">近期模型调用与耗时明细（{recentCalls.length}）</b>
-            {recentCalls.length === 0 ? (
-              <p className={hint}>当前工程尚未产生模型调用计费记录。</p>
-            ) : (
-              <ul className="space-y-1.5" data-testid="orchestrator-ledger-entries">
-                {recentCalls.map((entry) => (
-                  <li key={entry.call_id} className="rounded-[8px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)] px-2.5 py-1.5 tabular-nums">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate font-medium">{entry.skill_id} · {entry.model}</span>
-                      <span className="font-semibold text-[var(--accent,#0071e3)]">{formatCnyCost(entry.estimated_cost_cny)}</span>
-                    </div>
-                    <div className={hint}>
-                      {providerModeLabel(entry.provider)} · {formatTokenCount(entry.total_tokens)} tok · {formatL4Metric(entry.latency_ms, "ms", 0, "—")} · {entry.status}
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-
-          {recentEvents.length > 0 && (
-            <details className={card}>
-              <summary className="cursor-pointer text-xs font-semibold">近期编排追踪跨度（{recentEvents.length}）</summary>
-              <ul className="mt-1.5 space-y-1 text-[10.5px] text-[var(--label-secondary,#6e6e73)] tabular-nums">
-                {recentEvents.slice(0, 15).map((ev, idx) => (
-                  <li key={ev.event_id || idx}>
-                    [{ev.event_type}] {ev.step_id || ev.run_id.slice(0, 8)}
-                    {ev.duration_ms != null ? ` (${Math.round(ev.duration_ms)}ms)` : ""}
-                  </li>
-                ))}
-              </ul>
-            </details>
-          )}
-        </div>
-      )}
       {visitedAgent && (
         <div
           className={subView === "agent" ? "block" : "hidden"}

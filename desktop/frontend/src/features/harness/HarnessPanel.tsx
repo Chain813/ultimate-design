@@ -52,6 +52,7 @@ type Props = {
   initialSection?: WorkstationSection;
   initialSubTab?: string;
   launchNonce?: number;
+  mode?: "floating" | "docked";
   drawerWidth?: "standard" | "wide";
   onChangeDrawerWidth?: (width: "standard" | "wide") => void;
   map: MapLibre;
@@ -87,9 +88,11 @@ export function HarnessPanel({
   initialSection = "r0",
   initialSubTab,
   launchNonce = 0,
+  mode = "floating",
   drawerWidth,
   onChangeDrawerWidth,
 }: Props) {
+  const isDocked = mode === "docked";
   const [localWidth, setLocalWidth] = useState<"standard" | "wide">("standard");
   const harnessDrawerWidth = drawerWidth ?? localWidth;
   const setHarnessDrawerWidth = onChangeDrawerWidth ?? setLocalWidth;
@@ -318,20 +321,27 @@ export function HarnessPanel({
     <aside
       ref={panel}
       id="ud-harness"
+      data-harness-mode={mode}
       aria-label="方案推演"
       aria-busy={waiting}
-      className="apple-glass-regular pointer-events-auto absolute z-30 flex select-text flex-col overflow-hidden rounded-[var(--radius-chrome,14px)] text-xs leading-relaxed text-[var(--label-primary,#1d1d1f)] [overflow-wrap:anywhere]"
-      style={{ left, top, width: panelWidth, maxWidth: "min(calc(100% - " + (left + right) + "px), 48vw)", maxHeight: "calc(100% - " + (top + bottom) + "px)" }}
+      className={
+        isDocked
+          ? "relative flex h-full w-full min-h-0 min-w-0 select-text flex-col overflow-hidden border-l border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] text-xs leading-relaxed text-[var(--label-primary,#1d1d1f)] [overflow-wrap:anywhere]"
+          : "pointer-events-auto absolute z-30 flex select-text flex-col overflow-hidden rounded-[var(--radius-chrome,14px)] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] text-xs leading-relaxed text-[var(--label-primary,#1d1d1f)] shadow-lg [overflow-wrap:anywhere]"
+      }
+      style={
+        isDocked
+          ? undefined
+          : { left, top, width: panelWidth, maxWidth: "min(calc(100% - " + (left + right) + "px), 48vw)", maxHeight: "calc(100% - " + (top + bottom) + "px)" }
+      }
       onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); setFold(true); } }}
     >
-      <header className="flex shrink-0 items-center gap-1 border-b border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)]/80 px-3 py-2">
-        <div className="min-w-0 flex-1">
-          <h2 className="truncate text-sm font-semibold text-[var(--label-primary,#1d1d1f)]">{title}</h2>
-          <p className={fixture ? "text-[11px] font-semibold text-amber-800" : hint}>
-            {sectionTab === "r0" && run ? modeTitles[run.mode] : "城市设计工作站 · 现状只读"}
-          </p>
+      <header className="flex h-10 shrink-0 items-center gap-1.5 border-b border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] px-3">
+        <div className="flex min-w-0 flex-1 items-baseline gap-2">
+          <h2 className="truncate text-[13px] font-semibold text-[var(--label-primary,#1d1d1f)]">{title}</h2>
+          {fixture && <span className="shrink-0 text-[10.5px] font-semibold text-amber-800">{modeTitles[run!.mode]}</span>}
         </div>
-        {!fold && (
+        {!fold && !isDocked && (
           <button
             type="button"
             data-testid="harness-width-toggle"
@@ -432,7 +442,7 @@ export function HarnessPanel({
           </div>
         )}
 
-        <div ref={scroll} className="min-h-0 min-w-0 overflow-y-auto overscroll-contain bg-[var(--surface-canvas,#f5f5f7)]/90">
+        <div ref={scroll} className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain bg-[var(--surface-canvas,#f5f5f7)]/90">
           <fieldset disabled={waiting} className="flex min-w-0 flex-col gap-3 px-3 py-2.5">
             {hasVisited("orchestrator") && (
               <div className={sectionTab === "orchestrator" ? "contents" : "hidden"} aria-hidden={sectionTab !== "orchestrator"}>

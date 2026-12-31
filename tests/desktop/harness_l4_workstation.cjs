@@ -392,11 +392,10 @@ async function inspect() {
   checks.shellAutoCollapsesInspector = window.qa.store.getState().inspectorOpen === false;
   checks.orchestratorHeaderCorrect = (panel().querySelector("h2")?.textContent || "").includes("编排");
 
-  // 3. OrchestratorPane loads providers/pipelines/ledger, runs paused checkpoint, resumes, and shows timeline + cost ledger
+  // 3. OrchestratorPane loads providers/pipelines (ledger is now migrated into SettingsSheet)
   await wait(
     () => window.qa.calls.some((c) => c.includes("/harness-core/providers"))
-      && window.qa.calls.some((c) => c.includes("/harness-core/pipelines"))
-      && window.qa.calls.some((c) => c.includes("/harness-core/ledger")),
+      && window.qa.calls.some((c) => c.includes("/harness-core/pipelines")),
     "core metadata loaded",
   );
   checks.coreMetadataLoaded = true;
@@ -425,16 +424,15 @@ async function inspect() {
     resumeReq && resumeReq.body.project_id === "qa" && panel().textContent.includes("已从检查点恢复运行"),
   );
 
-  // Switch to Token & Cost Ledger sub-view
-  btn("Token 与费用台账").click();
+  // Verify Token & Cost Ledger jumps straight to SettingsSheet flat ledger section (no inline tray)
+  byTestId("orchestrator-ledger-tab").click();
   await wait(
-    () => byTestId("orchestrator-ledger-view")
-      && byTestId("orchestrator-ledger-entries")
-      && panel().textContent.includes("¥0.0024")
-      && panel().textContent.includes("640"),
-    "cost ledger rendered",
+    () => window.qa.store.getState().settingsOpen === true,
+    "ledger button opened SettingsSheet",
   );
-  checks.orchestratorLedgerRendered = true;
+  checks.orchestratorLedgerRendered = !byTestId("orchestrator-ledger-view");
+  window.qa.store.getState().setSettingsOpen(false);
+  await delay(60);
 
   // 4. Shell store launch (`useStudioStore.requestOpenHarness("solvers", "sunlight_fire")`) switches seamlessly
   window.qa.store.getState().requestOpenHarness("solvers", "sunlight_fire");

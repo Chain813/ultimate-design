@@ -827,7 +827,6 @@ async function runBrowserPhase1() {
       agentTab &&
       cogTab &&
       runsTab.getAttribute("aria-pressed") === "true" &&
-      ledgerTab.getAttribute("aria-pressed") === "false" &&
       agentTab.getAttribute("aria-pressed") === "false" &&
       cogTab.getAttribute("aria-pressed") === "false" &&
       cogTab.textContent.trim() === "多工种会审与评测" &&

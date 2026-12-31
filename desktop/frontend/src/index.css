@@ -83,6 +83,18 @@ textarea:focus-visible,
   font-feature-settings: "tnum" 1;
 }
 
+/* Smooth sash dragging: block iframe pointer capture & disable transition lag */
+body[data-ud-resizing="1"] {
+  user-select: none;
+  -webkit-user-select: none;
+}
+body[data-ud-resizing="1"] iframe {
+  pointer-events: none !important;
+}
+body[data-ud-resizing="1"] [data-testid="workspace-shell"] * {
+  transition: none !important;
+}
+
 /* Apple Sequoia Light Frosted Glass & High-Contrast Surfaces */
 .ud-glass-bar {
   background: rgba(255, 255, 255, 0.82);

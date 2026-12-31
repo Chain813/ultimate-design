@@ -35,10 +35,22 @@ const steps: Record<InspectorTabId, [short: string, input: string, output: strin
 type Section = (typeof SHELL_STUDIOS)[number];
 const shortcut = (item: Section) => "Ctrl+" + SHELL_STUDIOS.indexOf(item);
 
-export function FloatingSidebar({ sidebarRef, onCommand }: { sidebarRef: RefObject<HTMLElement | null>; onCommand: () => void }) {
+export function FloatingSidebar({
+  sidebarRef,
+  onCommand,
+  mode = "floating",
+  width,
+}: {
+  sidebarRef: RefObject<HTMLElement | null>;
+  onCommand: () => void;
+  mode?: "docked" | "floating";
+  width?: number;
+}) {
   const { activeStudio, activeInspectorTab, sidebarCollapsed: compact, setSidebarCollapsed, navigateToStudio,
     inspectorOpen, setInspectorOpen, setSettingsOpen, requestOpenHarness,
     fusedPlots, fusedPlotsGeojson, lockedTargetPlot, loading } = useStudioStore();
+  const isDocked = mode === "docked";
+  const showLabels = isDocked || !compact;
   const current = shellStudio(activeStudio);
   const group = TASK_GROUPS.find((item) => item.studios.some(({ id }) => id === activeStudio));
   const sections = group?.studios ?? [NANO_TOOL];
@@ -65,54 +77,67 @@ export function FloatingSidebar({ sidebarRef, onCommand }: { sidebarRef: RefObje
     requestOpenHarness(section);
   }
 
-  const button = "flex h-9 w-full items-center gap-2 rounded-lg px-2.5 text-sm font-medium hover:bg-black/5 aria-[current=page]:bg-[var(--accent-tint)] aria-[current=page]:text-[var(--accent)]";
+  const button = "flex h-8 w-full items-center gap-2 rounded-[7px] px-2.5 text-[13px] font-medium hover:bg-black/[0.045] aria-[current=page]:bg-[var(--accent-tint)] aria-[current=page]:text-[var(--accent)]";
+  const resolvedWidth = isDocked ? undefined : (compact ? 56 : (width ?? 224));
+
   return <nav ref={sidebarRef} aria-label="工作室导航" data-sidebar data-tour="sidebar-nav"
-    className="apple-glass-regular absolute bottom-2.5 left-2.5 top-[68px] z-20 flex flex-col overflow-hidden rounded-[var(--radius-chrome)] p-1.5"
-    style={{ width: compact ? 56 : 224 }}>
-    <div className={"mb-1.5 flex shrink-0 items-center gap-1 border-b border-[var(--sep-hairline)] pb-1.5 " + (compact ? "flex-col" : "")}>
+    className={
+      isDocked
+        ? "flex h-full min-h-0 w-full flex-col overflow-hidden border-r border-[var(--sep-hairline)] bg-[var(--surface-sidebar)] p-2"
+        : "apple-glass-regular absolute bottom-2.5 left-2.5 top-[68px] z-20 flex flex-col overflow-hidden rounded-[var(--radius-chrome)] p-1.5"
+    }
+    style={resolvedWidth ? { width: resolvedWidth } : undefined}>
+    <div className={"mb-1.5 flex shrink-0 items-center gap-1 border-b border-[var(--sep-hairline)] pb-1.5 " + (!isDocked && compact ? "flex-col" : "")}>
       <button type="button" aria-label="命令面板" title="搜索工作室、地块或命令 (Ctrl+K)" aria-haspopup="dialog"
-        className={button + " focus-visible:outline-2 focus-visible:outline-[var(--accent)]" + (compact ? "" : " min-w-0 flex-1")} onClick={onCommand}>
-        <Search size={16} className="shrink-0" />
-        {!compact && <><span className="flex-1 text-left">搜索</span><kbd className="text-[11px] text-[var(--label-secondary)]">Ctrl+K</kbd></>}
+        className={button + " focus-visible:outline-2 focus-visible:outline-[var(--accent)]" + (!isDocked && compact ? "" : " min-w-0 flex-1")} onClick={onCommand}>
+        <Search size={15} className="shrink-0" />
+        {(isDocked || !compact) && <><span className="flex-1 text-left">搜索</span><kbd className="text-[11px] text-[var(--label-secondary)]">Ctrl+K</kbd></>}
       </button>
-      <button type="button" className="grid size-9 shrink-0 place-items-center rounded-lg hover:bg-black/5 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
-        aria-label={compact ? "展开侧栏" : "折叠侧栏"} title={"侧栏 (Ctrl+\\)"} aria-expanded={!compact} onClick={() => setSidebarCollapsed(!compact)}>
-        {compact ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
-      </button>
+      {!isDocked && (
+        <button type="button" className="grid size-8 shrink-0 place-items-center rounded-[7px] hover:bg-black/5 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+          aria-label={compact ? "展开侧栏" : "折叠侧栏"} title={"侧栏 (Ctrl+\\)"} aria-expanded={!compact} onClick={() => setSidebarCollapsed(!compact)}>
+          {compact ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+        </button>
+      )}
     </div>
     <div className="min-h-0 flex-1 overflow-y-auto [scrollbar-width:thin]">
-      {TASK_GROUPS.map(({ id, title, studios }) => {
-        const Icon = icons[id];
-        const first = studios[0];
-        const hint = studios.map((s) => `${s.title} (${shortcut(s)})`).join(" / ");
-        return <button type="button" key={id} title={title + " · " + hint} aria-label={title} className={button}
-          aria-current={group?.id === id ? "page" : undefined} onClick={() => open(first.id, first.tabs[0].id)}>
-          <Icon size={16} className="shrink-0" />
-          {!compact && <span className="flex-1 truncate text-left">{title}</span>}
-        </button>;
-      })}
-      <div role="group" aria-label="当前任务" className="mt-2 border-t border-[var(--sep-hairline)] pt-1">
-        {sections.map((section) => <div key={section.id} className="mt-1">
-          {!compact && <div className="flex items-center justify-between px-2.5 py-1 text-xs text-[var(--label-secondary)]">
-            <span>{section.title}</span><kbd className="text-[11px]">{shortcut(section)}</kbd>
-          </div>}
-          {section.tabs.map((task) => {
-            const active = activeStudio === section.id && tab.id === task.id;
-            return <button key={task.id} type="button" aria-label={task.title} aria-current={active ? "step" : undefined}
-              title={active ? context : section.title + " · " + task.title} onClick={() => open(section.id, task.id)}
-              className={`block h-7 w-full rounded-md hover:bg-black/5 aria-[current=step]:bg-[var(--accent-tint)] aria-[current=step]:font-semibold aria-[current=step]:text-[var(--accent)] ${compact ? "text-center text-xs" : "pl-5 text-left text-[13px]"}`}>
-              {compact ? steps[task.id][0] : task.title}
-            </button>;
-          })}
-        </div>)}
+      <div className="space-y-0.5">
+        {TASK_GROUPS.map(({ id, title, studios }) => {
+          const Icon = icons[id];
+          const first = studios[0];
+          const hint = studios.map((s) => `${s.title} (${shortcut(s)})`).join(" / ");
+          return <button type="button" key={id} title={title + " · " + hint} aria-label={title} className={button}
+            aria-current={group?.id === id ? "page" : undefined} onClick={() => open(first.id, first.tabs[0].id)}>
+            <Icon size={15} className="shrink-0" />
+            {(isDocked || !compact) && <span className="flex-1 truncate text-left">{title}</span>}
+          </button>;
+        })}
       </div>
-      {!compact && <div aria-label="输入、操作与输出" className="mx-1 mt-3 rounded-lg bg-black/[0.035] px-1.5 py-2 text-center text-[11px] text-[var(--label-secondary)]">
+      {/* In docked mode, Studio Inspector sub-tabs live in WorkspaceTabs inside the Primary Workspace. */}
+      {!isDocked && (
+        <div role="group" aria-label="当前任务" className="mt-2 border-t border-[var(--sep-hairline)] pt-1">
+          {sections.map((section) => <div key={section.id} className="mt-1">
+            {!compact && <div className="flex items-center justify-between px-2.5 py-1 text-xs text-[var(--label-secondary)]">
+              <span>{section.title}</span><kbd className="text-[11px]">{shortcut(section)}</kbd>
+            </div>}
+            {section.tabs.map((task) => {
+              const active = activeStudio === section.id && tab.id === task.id;
+              return <button key={task.id} type="button" aria-label={task.title} aria-current={active ? "step" : undefined}
+                title={active ? context : section.title + " · " + task.title} onClick={() => open(section.id, task.id)}
+                className={`block h-7 w-full rounded-md hover:bg-black/5 aria-[current=step]:bg-[var(--accent-tint)] aria-[current=step]:font-semibold aria-[current=step]:text-[var(--accent)] ${compact ? "text-center text-xs" : "pl-5 text-left text-[13px]"}`}>
+                {compact ? steps[task.id][0] : task.title}
+              </button>;
+            })}
+          </div>)}
+        </div>
+      )}
+      {(isDocked || !compact) && <div aria-label="输入、操作与输出" className="mx-0.5 mt-3 rounded-md bg-[var(--surface-muted)] px-2 py-1.5 text-center text-[11px] text-[var(--label-secondary)]">
         {context}
       </div>}
       {(noPlots || pickPlot) && <button type="button" title={noPlots ? "导入地块数据" : "选择对比地块"}
         onClick={() => noPlots ? open("site", "intake") : open("diagnosis", "targeting")}
         className="mt-1 w-full rounded-md py-1.5 text-xs text-[var(--accent)] hover:bg-black/5">
-        {noPlots ? (compact ? "导入" : "去导入地块数据 →") : (compact ? "选地" : "去选择对比地块 →")}
+        {noPlots ? (!isDocked && compact ? "导入" : "去导入地块数据 →") : (!isDocked && compact ? "选地" : "去选择对比地块 →")}
       </button>}
       <div role="group" aria-label="规划工作站" className="mt-2 border-t border-[var(--sep-hairline)] pt-2">
         <button
@@ -124,9 +149,9 @@ export function FloatingSidebar({ sidebarRef, onCommand }: { sidebarRef: RefObje
           onClick={() => launchHarness("orchestrator")}
         >
           <Cpu size={16} aria-hidden="true" className="shrink-0" />
-          {!compact && <span className="flex-1 truncate text-left font-semibold">规划工作站</span>}
+          {showLabels && <span className="flex-1 truncate text-left font-semibold">规划工作站</span>}
         </button>
-        {!compact && (
+        {showLabels && (
           <div className="mt-1 space-y-0.5 pl-4">
             <button
               type="button"
@@ -165,15 +190,15 @@ export function FloatingSidebar({ sidebarRef, onCommand }: { sidebarRef: RefObje
     <div className="mt-2 shrink-0 border-t border-[var(--sep-hairline)] pt-2">
       <button type="button" data-testid="sidebar-nano-banana" title="Nano Banana 画室 (Ctrl+7)" aria-label={NANO_TOOL.title}
         aria-current={activeStudio === NANO_TOOL.id ? "page" : undefined} onClick={() => open(NANO_TOOL.id, "image")}
-        className={`mx-auto flex h-9 items-center gap-2 rounded-full border border-[#e9ac4c] bg-gradient-to-r from-[#fff2bc] to-[#ffd99a] text-sm font-semibold text-[#672f07] hover:brightness-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#85400b] aria-[current=page]:border-[#b45309] aria-[current=page]:from-[#fcd34d] aria-[current=page]:to-[#fb923c] aria-[current=page]:text-[#451a03] ${compact ? "w-9 justify-center" : "w-full px-3"}`}>
+        className={`mx-auto flex h-9 items-center gap-2 rounded-full border border-[#e9ac4c] bg-gradient-to-r from-[#fff2bc] to-[#ffd99a] text-sm font-semibold text-[#672f07] hover:brightness-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#85400b] aria-[current=page]:border-[#b45309] aria-[current=page]:from-[#fcd34d] aria-[current=page]:to-[#fb923c] aria-[current=page]:text-[#451a03] ${showLabels ? "w-full px-3" : "w-9 justify-center"}`}>
         <Sparkles size={17} aria-hidden="true" className="shrink-0" />
-        {!compact && <span className="truncate">{NANO_TOOL.title}</span>}
+        {showLabels && <span className="truncate">{NANO_TOOL.title}</span>}
       </button>
       <button type="button" data-testid="sidebar-settings" aria-label="设置" title="设置 (Ctrl+,)" aria-haspopup="dialog"
         className={button + " mt-1.5 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"}
         onClick={() => setSettingsOpen(true)}>
         <Settings size={16} aria-hidden="true" className="shrink-0" />
-        {!compact && <><span className="flex-1 text-left">设置</span><kbd className="text-[11px] text-[var(--label-secondary)]">Ctrl+,</kbd></>}
+        {showLabels && <><span className="flex-1 text-left">设置</span><kbd className="text-[11px] text-[var(--label-secondary)]">Ctrl+,</kbd></>}
       </button>
     </div>
   </nav>;

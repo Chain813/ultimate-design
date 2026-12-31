@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type RefObject } from "react";
-import { Bot, CircleHelp, CircleUserRound, Info, MonitorUp, PanelRightClose, PanelRightOpen } from "lucide-react";
+import { Bot, CircleHelp, CircleUserRound, Info, LayoutGrid, MonitorUp, PanelRightClose, PanelRightOpen } from "lucide-react";
 import { openDatavPopout } from "../../services/apiClient";
+import { useLayoutStore } from "../../store/layoutStore";
 import { shellStudio } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
 import { requestUpdateRestart, useUpdateState } from "../../store/updateState";
@@ -14,6 +15,7 @@ type Target = "ud-account-section" | "ud-version-section";
 export function UnifiedToolbar() {
   const { activeProjectId, activeStudio, activeInspectorTab, settingsOpen, setSettingsOpen,
     setGuideOpen, guideOpen, enginesHud, refreshUrbanDrawState } = useStudioStore();
+  const toggleShellMode = useLayoutStore((s) => s.toggleShellMode);
   const update = useUpdateState();
   const notice = update.notice;
   const [popover, setPopover] = useState<Popover | null>(null);
@@ -97,6 +99,10 @@ export function UnifiedToolbar() {
       <span aria-label="当前位置" title={location} className="min-w-0 flex-1 truncate text-xs text-[var(--label-secondary)]">/ {location}</span>
     </div>
     <div data-tour="toolbar-utilities" ref={controls} className="relative ml-auto flex shrink-0 items-center gap-0.5">
+      <button type="button" data-testid="toolbar-toggle-shell-mode" className={action} aria-label="切换至停靠工作台" title="切换至停靠工作台"
+        onClick={() => { setPopover(null); toggleShellMode(); }}>
+        <LayoutGrid size={16} aria-hidden="true" /><span className="hidden sm:inline">停靠</span>
+      </button>
       <button type="button" className={action} aria-haspopup="dialog" aria-label="个人账户" title="账户、余额与充值"
         onClick={() => { setPopover(null); section("ud-account-section"); }}>
         <CircleUserRound size={16} aria-hidden="true" /><span className="hidden sm:inline">账户</span>
