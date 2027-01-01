@@ -87,6 +87,7 @@ export interface SpatialMap3DProps {
   inspectorControlsTarget?: HTMLElement | null;
   harnessMode?: "docked" | "floating";
   harnessDockTarget?: HTMLElement | null;
+  closeHarnessNonce?: number;
   allowDockedHarness?: boolean;
   onHarnessOpenChange?: (open: boolean) => void;
   onOpenInspector?: () => void;
@@ -338,6 +339,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   inspectorControlsTarget,
   harnessMode = "floating",
   harnessDockTarget = null,
+  closeHarnessNonce = 0,
   allowDockedHarness = false,
   onHarnessOpenChange,
   onOpenInspector,
@@ -587,6 +589,13 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       onHarnessOpenChange?.(false);
     };
   }, [onHarnessOpenChange]);
+  const prevCloseHarnessNonce = useRef(closeHarnessNonce);
+  useEffect(() => {
+    if (closeHarnessNonce !== prevCloseHarnessNonce.current) {
+      prevCloseHarnessNonce.current = closeHarnessNonce;
+      openHarness("");
+    }
+  }, [closeHarnessNonce]);
   useLayoutEffect(()=>{
     harnessActive.current = harnessOpen;
     if (!harnessOwner) briefDraft.current = null;

@@ -11,6 +11,7 @@ import {
   SIDEBAR_MAX_WIDTH,
   SIDEBAR_MIN_WIDTH,
   computeResponsiveGridMetrics,
+  hydrateLayoutFromDesktopPreferences,
   useLayoutStore,
 } from "../../store/layoutStore";
 import { InlineSkeleton } from "../ui/EmptyState";
@@ -51,6 +52,7 @@ export function WorkbenchShell({
   const [inspectorTarget, setInspectorTarget] = useState<HTMLElement | null>(null);
   const [harnessDockTarget, setHarnessDockTarget] = useState<HTMLElement | null>(null);
   const [dockedHarnessOpen, setDockedHarnessOpen] = useState(false);
+  const [closeHarnessNonce, setCloseHarnessNonce] = useState(0);
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1440,
   );
@@ -105,6 +107,11 @@ export function WorkbenchShell({
     const onResize = () => setViewportWidth(window.innerWidth);
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  // Hydrate layout from Electron desktop preferences on first mount when available.
+  useEffect(() => {
+    void hydrateLayoutFromDesktopPreferences();
   }, []);
 
   // Keep per-project layout snapshot aligned with active project.
@@ -424,7 +431,12 @@ export function WorkbenchShell({
           </button>
         )}
 
-        <WorkspaceTabs />
+        <WorkspaceTabs
+          harnessActive={dockedHarnessOpen && mapStudio}
+          onSelectTab={() => {
+            if (dockedHarnessOpen) setCloseHarnessNonce((n) => n + 1);
+          }}
+        />
 
         <div ref={centerSplitRef} className="relative flex min-h-0 flex-1 overflow-hidden">
           {/* Map Pane — always stays in the same tree position so MapLibre never rebuilds */}
@@ -441,6 +453,7 @@ export function WorkbenchShell({
               eagerActivate={Boolean(harnessLaunchRequest)}
               docked
               harnessDockTarget={harnessDockTarget}
+              closeHarnessNonce={closeHarnessNonce}
               onHarnessOpenChange={setDockedHarnessOpen}
               sidebarRef={sidebar}
               inspectorRef={inspector}

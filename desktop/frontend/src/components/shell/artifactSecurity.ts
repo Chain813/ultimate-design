@@ -1,12 +1,53 @@
 export const ARTIFACT_IFRAME_SANDBOX = "allow-scripts allow-forms";
 
 export const ARTIFACT_CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;";
+  "default-src 'none'; base-uri 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;";
 
 export type AllowedArtifactMessage =
   | { type: "ud:artifact:ready" }
   | { type: "ud:artifact:height"; height: number }
   | { type: "ud:artifact:copy"; text: string };
+
+/**
+ * Validates artifact URLs against an explicit protocol allowlist so untrusted payloads
+ * cannot inject javascript:, vbscript:, file:, or HTML/SVG data: URLs.
+ */
+export function sanitizeArtifactUrl(
+  rawUrl: string | undefined | null,
+  kind: "link" | "image" | "pdf",
+): string | null {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+
+  // Allow strictly same-origin absolute-path URLs (reject protocol-relative //host).
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    return trimmed;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  const protocol = parsed.protocol.toLowerCase();
+  if (kind === "link") {
+    return protocol === "https:" || protocol === "http:" ? trimmed : null;
+  }
+  if (kind === "pdf") {
+    return protocol === "https:" || protocol === "http:" || protocol === "blob:" ? trimmed : null;
+  }
+  // Image: allow http(s), blob, or safe raster data:image/* (reject SVG/HTML data URIs).
+  if (protocol === "https:" || protocol === "http:" || protocol === "blob:") {
+    return trimmed;
+  }
+  if (protocol === "data:" && /^data:image\/(?:png|jpe?g|webp|gif);base64,/i.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
 
 /**
  * Validates incoming postMessage events from a sandboxed ArtifactViewer iframe.
@@ -46,12 +87,15 @@ export function validateArtifactPostMessage(
  */
 export function buildSandboxedHtmlDoc(rawHtml: string): string {
   const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${ARTIFACT_CSP}">`;
-  const trimmed = rawHtml.trim();
-  if (/<head[\s>]/i.test(trimmed)) {
-    return trimmed.replace(/<head([^>]*)>/i, `<head$1>${cspMeta}`);
+  const cleaned = rawHtml
+    .trim()
+    .replace(/<meta[^>]*http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>/gi, "")
+    .replace(/<base\b[^>]*>/gi, "");
+  if (/<head[\s>]/i.test(cleaned)) {
+    return cleaned.replace(/<head([^>]*)>/i, `<head$1>${cspMeta}`);
   }
-  if (/<html[\s>]/i.test(trimmed)) {
-    return trimmed.replace(/<html([^>]*)>/i, `<html$1><head>${cspMeta}</head>`);
+  if (/<html[\s>]/i.test(cleaned)) {
+    return cleaned.replace(/<html([^>]*)>/i, `<html$1><head>${cspMeta}</head>`);
   }
-  return `<!doctype html><html><head><meta charset="utf-8">${cspMeta}<style>body{margin:16px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1d1d1f;background:#fff;line-height:1.55;}</style></head><body>${trimmed}</body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8">${cspMeta}<style>body{margin:16px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1d1d1f;background:#fff;line-height:1.55;}</style></head><body>${cleaned}</body></html>`;
 }

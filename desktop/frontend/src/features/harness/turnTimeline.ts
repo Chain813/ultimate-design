@@ -165,6 +165,19 @@ export function normalizeAgentTurns(state: AgentStreamState): NormalizedTurn[] {
 
     const turn = ensureTurn(item.id);
 
+    if (item.kind === "thought") {
+      if (typeof item.durationMs === "number" && Number.isFinite(item.durationMs) && item.durationMs > 0) {
+        turn.durationMs += item.durationMs;
+      }
+      turn.events.push({
+        type: "thought",
+        id: item.id,
+        text: item.content,
+        durationMs: item.durationMs,
+      });
+      continue;
+    }
+
     if (item.kind === "assistant_message") {
       turn.events.push({
         type: "assistant",
@@ -266,11 +279,15 @@ export function normalizeAgentTurns(state: AgentStreamState): NormalizedTurn[] {
 
 export function formatTurnStepSummary(turn: NormalizedTurn): string {
   const parts: string[] = [];
+  const hasThought = turn.events.some((ev) => ev.type === "thought");
   if (turn.durationMs > 0) {
     parts.push(`已运行 ${(turn.durationMs / 1000).toFixed(1)}s`);
   }
   if (turn.toolCount > 0) {
     parts.push(`调用 ${turn.toolCount} 个求解器/工具`);
+  }
+  if (hasThought && turn.toolCount === 0) {
+    parts.push("思考过程");
   }
   if (parts.length === 0) {
     return turn.status === "streaming" ? "正在推演…" : "已完成思考";

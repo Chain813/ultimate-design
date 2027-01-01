@@ -1,5 +1,16 @@
-import type { ReactNode, RefObject } from "react";
-import { Activity, Bot, FileCode2, Plus, RefreshCw, SlidersHorizontal, X } from "lucide-react";
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import {
+  Activity,
+  Bot,
+  FileCode2,
+  Maximize2,
+  Minimize2,
+  MoreHorizontal,
+  Plus,
+  RefreshCw,
+  SlidersHorizontal,
+  X,
+} from "lucide-react";
 import { useLayoutStore } from "../../store/layoutStore";
 import { useArtifactStore } from "../../store/artifactStore";
 import { useStudioStore } from "../../store/useStudioStore";
@@ -60,8 +71,38 @@ export interface AuxDockProps {
 }
 
 export function AuxDock({ dockRef, activeProjectId, setInspectorTarget, mapSlot }: AuxDockProps) {
-  const { auxTabs, activeAuxTabId, setActiveAuxTab, openAuxTab, closeAuxTab, setAuxOpen } = useLayoutStore();
+  const {
+    auxTabs,
+    activeAuxTabId,
+    setActiveAuxTab,
+    openAuxTab,
+    closeAuxTab,
+    setAuxOpen,
+    mainMaximized,
+    toggleMainMaximized,
+  } = useLayoutStore();
+  const refreshJobs = useStudioStore((s) => s.refreshJobs);
   const artifacts = useArtifactStore((s) => s.artifacts);
+  const [overflowOpen, setOverflowOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!overflowOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(ev.target as Node)) {
+        setOverflowOpen(false);
+      }
+    };
+    const onKey = (ev: globalThis.KeyboardEvent) => {
+      if (ev.key === "Escape") setOverflowOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [overflowOpen]);
 
   const activeTab = auxTabs.find((t) => t.id === activeAuxTabId) ?? auxTabs[0];
   const activeArtifact =
@@ -78,6 +119,22 @@ export function AuxDock({ dockRef, activeProjectId, setInspectorTarget, mapSlot 
     });
   };
 
+  const handleTabListKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const idx = auxTabs.findIndex((t) => t.id === activeAuxTabId);
+    if (idx < 0 || auxTabs.length === 0) return;
+    let nextIdx = -1;
+    if (event.key === "ArrowRight") nextIdx = (idx + 1) % auxTabs.length;
+    else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + auxTabs.length) % auxTabs.length;
+    else if (event.key === "Home") nextIdx = 0;
+    else if (event.key === "End") nextIdx = auxTabs.length - 1;
+    if (nextIdx >= 0) {
+      event.preventDefault();
+      setActiveAuxTab(auxTabs[nextIdx].id);
+      const tabButtons = event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+      tabButtons[nextIdx]?.focus({ preventScroll: true });
+    }
+  };
+
   return (
     <section
       ref={dockRef}
@@ -85,81 +142,156 @@ export function AuxDock({ dockRef, activeProjectId, setInspectorTarget, mapSlot 
       aria-label="右侧辅助停靠栏"
       className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden border-l border-[var(--sep-hairline)] bg-[var(--surface-paper)]"
     >
-      {/* 36px scrollable tab strip */}
-      <div
-        role="tablist"
-        aria-label="辅助栏标签"
-        className="flex h-9 shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--sep-hairline)] bg-[var(--surface-sidebar)] px-2 [scrollbar-width:none]"
-      >
-        {auxTabs.map((item) => {
-          const active = activeAuxTabId === item.id;
-          return (
-            <div
-              key={item.id}
-              data-testid="aux-tab"
-              data-aux-tab-kind={item.kind}
-              className={
-                "group flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-xs font-medium transition-colors " +
-                (active
-                  ? "bg-[var(--surface-paper)] text-[var(--label-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
-                  : "text-[var(--label-secondary)] hover:bg-black/[0.04] hover:text-[var(--label-primary)]")
-              }
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={active}
-                data-testid={item.kind === "copilot" ? "toolbar-copilot" : undefined}
-                onClick={() => setActiveAuxTab(item.id)}
-                className="flex max-w-[140px] items-center gap-1.5 focus-visible:outline-none"
+      {/* 36px scrollable tab strip with overflow menu and dock header controls */}
+      <div className="relative flex h-9 shrink-0 items-center gap-1 border-b border-[var(--sep-hairline)] bg-[var(--surface-sidebar)] px-2">
+        <div
+          role="tablist"
+          aria-label="辅助栏标签"
+          onKeyDown={handleTabListKeyDown}
+          className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none]"
+        >
+          {auxTabs.map((item) => {
+            const active = activeAuxTabId === item.id;
+            return (
+              <div
+                key={item.id}
+                data-testid="aux-tab"
+                data-aux-tab-kind={item.kind}
+                className={
+                  "group flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-xs font-medium transition-colors " +
+                  (active
+                    ? "bg-[var(--surface-paper)] text-[var(--label-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
+                    : "text-[var(--label-secondary)] hover:bg-black/[0.04] hover:text-[var(--label-primary)]")
+                }
               >
-                {item.kind === "copilot" ? (
-                  <Bot size={13} className="shrink-0 text-[var(--accent)]" />
-                ) : item.kind === "artifacts" ? (
-                  <FileCode2 size={13} className="shrink-0 text-[var(--accent)]" />
-                ) : item.kind === "jobs" ? (
-                  <Activity size={13} className="shrink-0 text-[var(--accent)]" />
-                ) : (
-                  <SlidersHorizontal size={13} className="shrink-0" />
-                )}
-                <span className="truncate">{item.title}</span>
-              </button>
-              {item.closable && (
                 <button
                   type="button"
-                  aria-label={`关闭 ${item.title}`}
-                  onClick={() => closeAuxTab(item.id)}
-                  className="ml-0.5 rounded p-0.5 text-[var(--label-tertiary)] hover:bg-black/[0.06] hover:text-[var(--label-primary)]"
+                  role="tab"
+                  aria-selected={active}
+                  tabIndex={active ? 0 : -1}
+                  data-testid={item.kind === "copilot" ? "toolbar-copilot" : undefined}
+                  onClick={() => setActiveAuxTab(item.id)}
+                  className="flex max-w-[140px] items-center gap-1.5 focus-visible:outline-none"
                 >
-                  <X size={11} />
+                  {item.kind === "copilot" ? (
+                    <Bot size={13} className="shrink-0 text-[var(--accent)]" />
+                  ) : item.kind === "artifacts" ? (
+                    <FileCode2 size={13} className="shrink-0 text-[var(--accent)]" />
+                  ) : item.kind === "jobs" ? (
+                    <Activity size={13} className="shrink-0 text-[var(--accent)]" />
+                  ) : (
+                    <SlidersHorizontal size={13} className="shrink-0" />
+                  )}
+                  <span className="truncate">{item.title}</span>
+                </button>
+                {item.closable && (
+                  <button
+                    type="button"
+                    aria-label={`关闭 ${item.title}`}
+                    onClick={() => closeAuxTab(item.id)}
+                    className="ml-0.5 rounded p-0.5 text-[var(--label-tertiary)] hover:bg-black/[0.06] hover:text-[var(--label-primary)]"
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        <div ref={menuRef} className="relative flex shrink-0 items-center gap-0.5">
+          {!hasJobsTab && (
+            <button
+              type="button"
+              data-testid="aux-add-jobs-tab"
+              aria-label="打开后台任务标签"
+              title="打开后台任务标签"
+              onClick={handleOpenJobsTab}
+              className="grid size-6 shrink-0 place-items-center rounded text-[var(--label-secondary)] hover:bg-black/[0.06] hover:text-[var(--label-primary)]"
+            >
+              <Plus size={13} />
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label="刷新任务队列"
+            title="刷新后台任务队列"
+            onClick={() => void refreshJobs()}
+            className="grid size-6 shrink-0 place-items-center rounded text-[var(--label-secondary)] hover:bg-black/[0.06] hover:text-[var(--label-primary)]"
+          >
+            <RefreshCw size={12} />
+          </button>
+          <button
+            type="button"
+            data-testid="aux-more-btn"
+            aria-label="辅助栏更多标签"
+            title="全部辅助栏标签"
+            aria-haspopup="menu"
+            aria-expanded={overflowOpen}
+            onClick={() => setOverflowOpen((v) => !v)}
+            className="grid size-6 shrink-0 place-items-center rounded text-[var(--label-secondary)] hover:bg-black/[0.06] hover:text-[var(--label-primary)]"
+          >
+            <MoreHorizontal size={13} />
+          </button>
+          <button
+            type="button"
+            aria-label={mainMaximized ? "还原主工作区" : "最大化主工作区"}
+            title={mainMaximized ? "还原主工作区" : "最大化主工作区"}
+            onClick={toggleMainMaximized}
+            className="grid size-6 shrink-0 place-items-center rounded text-[var(--label-secondary)] hover:bg-black/[0.06] hover:text-[var(--label-primary)]"
+          >
+            {mainMaximized ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+          </button>
+          <button
+            type="button"
+            aria-label="收起右侧辅助栏"
+            title="收起辅助栏 (Ctrl+I)"
+            onClick={() => setAuxOpen(false)}
+            className="grid size-6 shrink-0 place-items-center rounded text-[var(--label-secondary)] hover:bg-black/[0.06] hover:text-[var(--label-primary)]"
+          >
+            <X size={13} />
+          </button>
+
+          {overflowOpen && (
+            <div
+              role="menu"
+              data-testid="aux-overflow-menu"
+              className="absolute right-0 top-full z-50 mt-1 w-48 space-y-0.5 rounded-lg border border-[var(--sep-hairline)] bg-[var(--surface-paper)] p-1 text-xs shadow-lg"
+            >
+              {auxTabs.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setActiveAuxTab(item.id);
+                    setOverflowOpen(false);
+                  }}
+                  className={
+                    "flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left hover:bg-[var(--surface-secondary)] " +
+                    (item.id === activeAuxTabId ? "font-semibold text-[var(--accent)]" : "text-[var(--label-primary)]")
+                  }
+                >
+                  <span className="truncate">{item.title}</span>
+                  {item.id === activeAuxTabId && <span className="text-[10px]">当前</span>}
+                </button>
+              ))}
+              {!hasJobsTab && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    handleOpenJobsTab();
+                    setOverflowOpen(false);
+                  }}
+                  className="flex w-full items-center gap-1.5 rounded-md border-t border-[var(--sep-hairline)] px-2 pt-2 pb-1 text-left text-[var(--accent)] hover:bg-[var(--surface-secondary)]"
+                >
+                  <Plus size={12} /> 打开后台任务
                 </button>
               )}
             </div>
-          );
-        })}
-
-        {!hasJobsTab && (
-          <button
-            type="button"
-            data-testid="aux-add-jobs-tab"
-            aria-label="打开后台任务标签"
-            title="打开后台任务标签"
-            onClick={handleOpenJobsTab}
-            className="grid size-6 shrink-0 place-items-center rounded text-[var(--label-secondary)] hover:bg-black/[0.06] hover:text-[var(--label-primary)]"
-          >
-            <Plus size={13} />
-          </button>
-        )}
-
-        <button
-          type="button"
-          aria-label="收起右侧辅助栏"
-          title="收起辅助栏 (Ctrl+I)"
-          onClick={() => setAuxOpen(false)}
-          className="ml-auto grid size-6 shrink-0 place-items-center rounded text-[var(--label-secondary)] hover:bg-black/[0.06] hover:text-[var(--label-primary)]"
-        >
-          <X size={13} />
-        </button>
+          )}
+        </div>
       </div>
 
       {/* Keep inspector and copilot mounted across tab switches to preserve drafts and scroll */}

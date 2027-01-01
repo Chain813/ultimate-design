@@ -201,8 +201,10 @@ export function loadPersistedLayout(storage?: Pick<Storage, "getItem"> | null): 
 }
 
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let hasLocalLayoutMutation = false;
 
 function schedulePersistLayout(payload: PersistedLayoutPayload, immediate = false): void {
+  hasLocalLayoutMutation = true;
   if (typeof window === "undefined") return;
   const write = () => {
     persistTimer = null;
@@ -210,6 +212,11 @@ function schedulePersistLayout(payload: PersistedLayoutPayload, immediate = fals
       window.localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // Restricted renderers can continue using in-memory layout state.
+    }
+    if (window.udDesktop?.setDesktopPreferences) {
+      void window.udDesktop.setDesktopPreferences({ layout: payload as unknown as Record<string, unknown> }).catch(() => {
+        // Ignore IPC write failures; localStorage copy remains intact.
+      });
     }
   };
   if (persistTimer) {
@@ -220,6 +227,35 @@ function schedulePersistLayout(payload: PersistedLayoutPayload, immediate = fals
     write();
   } else {
     persistTimer = setTimeout(write, 200);
+  }
+}
+
+/** Hydrates layout state from Electron desktop preferences when available, without clobbering newer user changes. */
+export async function hydrateLayoutFromDesktopPreferences(): Promise<void> {
+  if (typeof window === "undefined" || !window.udDesktop?.getDesktopPreferences) return;
+  try {
+    const prefs = await window.udDesktop.getDesktopPreferences();
+    if (hasLocalLayoutMutation || !prefs?.layout || typeof prefs.layout !== "object") return;
+    const raw = prefs.layout as Partial<PersistedLayoutPayload>;
+    if (raw.version !== 1 || !raw.byProject || typeof raw.byProject !== "object") return;
+    const byProject: Record<string, ProjectLayoutSnapshot> = {};
+    for (const [key, value] of Object.entries(raw.byProject)) {
+      if (!key) continue;
+      byProject[key] = sanitizeLayoutSnapshot(value);
+    }
+    const activeProjectId =
+      typeof raw.activeProjectId === "string" && raw.activeProjectId ? raw.activeProjectId : useLayoutStore.getState().activeProjectId;
+    const currentId = useLayoutStore.getState().activeProjectId;
+    const targetProjectId = byProject[currentId] ? currentId : activeProjectId;
+    const nextSnapshot = byProject[targetProjectId] ?? createDefaultLayoutSnapshot();
+    useLayoutStore.setState({
+      version: 1,
+      activeProjectId: targetProjectId,
+      byProject: { ...byProject, [targetProjectId]: nextSnapshot },
+      ...nextSnapshot,
+    });
+  } catch {
+    // Keep localStorage/default layout state when preferences IPC is unavailable.
   }
 }
 

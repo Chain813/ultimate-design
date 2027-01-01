@@ -73,3 +73,27 @@ test("normalizeAgentTurns groups user prompt, tool calls, inline approvals, flat
   assert.match(summaryText, /已运行 1\.5s/);
   assert.match(summaryText, /调用 1 个求解器\/工具/);
 });
+
+test("thought and thought_delta events coalesce into collapsed turn thought entries", () => {
+  let state = appendUserGoalToState(createInitialAgentStreamState(), "推演地块容积率");
+  state = reduceAgentStreamEvent(state, {
+    type: "thought_delta",
+    data: { delta: "先核查日照约束，" },
+  });
+  state = reduceAgentStreamEvent(state, {
+    type: "thought_delta",
+    data: { delta: "再比选塔楼布局。", duration_ms: 800 },
+  });
+  state = reduceAgentStreamEvent(state, {
+    type: "assistant_delta",
+    data: { delta: "建议容积率控制在 2.4。" },
+  });
+
+  const turns = normalizeAgentTurns(state);
+  assert.equal(turns.length, 1);
+  const thought = turns[0].events.find((e) => e.type === "thought");
+  assert.ok(thought && thought.type === "thought");
+  assert.equal(thought.text, "先核查日照约束，再比选塔楼布局。");
+  assert.equal(thought.durationMs, 800);
+  assert.match(formatTurnStepSummary(turns[0]), /思考过程/);
+});

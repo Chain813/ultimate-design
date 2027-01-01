@@ -90,6 +90,7 @@ export interface UdDesktopPreferences {
   hotUpdateFeedUrl?: string;
   autoUpdateEnabled?: boolean;
   windowBounds?: { width: number; height: number };
+  layout?: Record<string, unknown>;
   requiresRestart?: boolean;
 }
 

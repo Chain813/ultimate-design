@@ -23,6 +23,9 @@ export type AgentRiskLevel =
 
 export type AgentSseEventType =
   | "turn_start"
+  | "thought"
+  | "thought_delta"
+  | "reasoning"
   | "assistant_delta"
   | "tool_call"
   | "approval_required"
@@ -460,6 +463,7 @@ export interface AgentApprovalEntry {
 
 export type AgentTimelineItem =
   | { id: string; kind: "user_message"; content: string }
+  | { id: string; kind: "thought"; content: string; durationMs?: number }
   | { id: string; kind: "assistant_message"; content: string; streaming?: boolean }
   | { id: string; kind: "tool_call"; call_id: string }
   | { id: string; kind: "approval"; approval_id: string }
@@ -560,6 +564,32 @@ export function reduceAgentStreamEvent(
         loadedPacks: loaded.length > 0 ? loaded : state.loadedPacks,
         activeAssistantId: null,
         lastError: null,
+      };
+    }
+
+    case "thought":
+    case "thought_delta":
+    case "reasoning": {
+      const chunk = String(payload.delta ?? payload.thought ?? payload.text ?? payload.content ?? "");
+      if (!chunk) return state;
+      const durationMs = asNumber(payload.duration_ms) ?? undefined;
+      const last = state.timeline[state.timeline.length - 1];
+      if (last && last.kind === "thought") {
+        const nextTimeline = [...state.timeline];
+        nextTimeline[nextTimeline.length - 1] = {
+          ...last,
+          content: type === "thought" ? chunk : last.content + chunk,
+          durationMs: durationMs ?? last.durationMs,
+        };
+        return { ...state, status: "running", timeline: nextTimeline };
+      }
+      return {
+        ...state,
+        status: "running",
+        timeline: [
+          ...state.timeline,
+          { id: `th-${state.turnCount}-${state.timeline.length}`, kind: "thought", content: chunk, durationMs },
+        ],
       };
     }
 
@@ -864,6 +894,7 @@ export interface AgentSessionLike {
     msg_id?: string;
     role?: string;
     content?: string | null;
+    thought?: string | null;
   }>;
   tool_calls?: Array<{
     call_id: string;
@@ -903,7 +934,15 @@ export function hydrateAgentStreamStateFromSession(session: AgentSessionLike | n
 
   for (let i = 0; i < (session.messages ?? []).length; i++) {
     const msg = session.messages![i];
+    const thoughtText = typeof msg.thought === "string" ? msg.thought.trim() : "";
     const text = typeof msg.content === "string" ? msg.content.trim() : "";
+    if (msg.role === "thought" && text) {
+      timeline.push({ id: msg.msg_id || `hm-t-${i}`, kind: "thought", content: text });
+      continue;
+    }
+    if (thoughtText) {
+      timeline.push({ id: msg.msg_id ? `${msg.msg_id}-thought` : `hm-t-${i}`, kind: "thought", content: thoughtText });
+    }
     if (!text) continue;
     if (msg.role === "user") {
       timeline.push({ id: msg.msg_id || `hm-u-${i}`, kind: "user_message", content: text });

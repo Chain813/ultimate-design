@@ -4,15 +4,23 @@ import type { ArtifactRecord } from "../../store/artifactStore";
 import {
   ARTIFACT_IFRAME_SANDBOX,
   buildSandboxedHtmlDoc,
+  sanitizeArtifactUrl,
   validateArtifactPostMessage,
 } from "./artifactSecurity";
 
-export { ARTIFACT_CSP, ARTIFACT_IFRAME_SANDBOX, buildSandboxedHtmlDoc, validateArtifactPostMessage } from "./artifactSecurity";
+export {
+  ARTIFACT_CSP,
+  ARTIFACT_IFRAME_SANDBOX,
+  buildSandboxedHtmlDoc,
+  sanitizeArtifactUrl,
+  validateArtifactPostMessage,
+} from "./artifactSecurity";
 
 export function ArtifactViewer({ artifact }: { artifact: ArtifactRecord }) {
   const [renderedVersion, setRenderedVersion] = useState(artifact.version);
   const [renderedContent, setRenderedContent] = useState(artifact.content ?? "");
   const [renderedUrl, setRenderedUrl] = useState(artifact.url ?? "");
+  const [iframeHeight, setIframeHeight] = useState<number | null>(null);
   const [updateNotice, setUpdateNotice] = useState(false);
   const [iframeKey, setIframeKey] = useState(0);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -32,6 +40,7 @@ export function ArtifactViewer({ artifact }: { artifact: ArtifactRecord }) {
     setRenderedVersion(artifact.version);
     setRenderedContent(artifact.content ?? "");
     setRenderedUrl(artifact.url ?? "");
+    setIframeHeight(null);
     setUpdateNotice(false);
     setIframeKey((k) => k + 1);
   }, [artifact.id]);
@@ -44,6 +53,8 @@ export function ArtifactViewer({ artifact }: { artifact: ArtifactRecord }) {
       if (!valid) return;
       if (valid.type === "ud:artifact:copy" && navigator.clipboard?.writeText) {
         void navigator.clipboard.writeText(valid.text).catch(() => {});
+      } else if (valid.type === "ud:artifact:height") {
+        setIframeHeight(valid.height > 0 ? Math.max(120, Math.min(20000, valid.height)) : null);
       }
     };
     window.addEventListener("message", onMessage);
@@ -55,6 +66,7 @@ export function ArtifactViewer({ artifact }: { artifact: ArtifactRecord }) {
     setRenderedVersion(artifact.version);
     setRenderedContent(artifact.content ?? "");
     setRenderedUrl(artifact.url ?? "");
+    setIframeHeight(null);
     setUpdateNotice(false);
     setIframeKey((k) => k + 1);
     window.requestAnimationFrame(() => {
@@ -68,6 +80,9 @@ export function ArtifactViewer({ artifact }: { artifact: ArtifactRecord }) {
   const isHtml = mime.includes("html");
   const isImage = mime.startsWith("image/");
   const isPdf = mime.includes("pdf");
+  const safeLinkUrl = sanitizeArtifactUrl(renderedUrl, "link");
+  const safeImageSrc = sanitizeArtifactUrl(renderedUrl || renderedContent, "image");
+  const safePdfUrl = sanitizeArtifactUrl(renderedUrl, "pdf");
 
   return (
     <div
@@ -103,9 +118,9 @@ export function ArtifactViewer({ artifact }: { artifact: ArtifactRecord }) {
           >
             <RefreshCw size={13} />
           </button>
-          {renderedUrl && !isHtml && (
+          {safeLinkUrl && !isHtml && (
             <a
-              href={renderedUrl}
+              href={safeLinkUrl}
               target="_blank"
               rel="noopener noreferrer"
               aria-label="在新窗口打开"
@@ -145,27 +160,33 @@ export function ArtifactViewer({ artifact }: { artifact: ArtifactRecord }) {
             title={artifact.title}
             data-testid="artifact-sandbox-iframe"
             sandbox={ARTIFACT_IFRAME_SANDBOX}
+            referrerPolicy="no-referrer"
             srcDoc={buildSandboxedHtmlDoc(renderedContent)}
-            className="h-full w-full border-0 bg-white"
+            style={iframeHeight ? { height: iframeHeight } : undefined}
+            className="h-full min-h-[120px] w-full border-0 bg-white"
           />
-        ) : isImage && (renderedUrl || renderedContent) ? (
+        ) : isImage && safeImageSrc ? (
           <div className="flex min-h-full items-center justify-center bg-[var(--surface-canvas)] p-4">
             <img
-              src={renderedUrl || renderedContent}
+              src={safeImageSrc}
               alt={artifact.title}
+              referrerPolicy="no-referrer"
               className="max-h-full max-w-full rounded-md border border-[var(--sep-hairline)] object-contain"
             />
           </div>
-        ) : isPdf && renderedUrl ? (
+        ) : isPdf && safePdfUrl ? (
           <iframe
             key={iframeKey}
             title={artifact.title}
-            src={renderedUrl}
+            data-testid="artifact-pdf-iframe"
+            sandbox="allow-scripts"
+            referrerPolicy="no-referrer"
+            src={safePdfUrl}
             className="h-full w-full border-0 bg-white"
           />
         ) : (
           <pre className="whitespace-pre-wrap break-words p-3.5 font-sans text-xs leading-relaxed text-[var(--label-primary)]">
-            {renderedContent || "暂无产物正文内容。"}
+            {isImage || isPdf ? "产物地址未通过安全校验或暂无可预览内容。" : renderedContent || "暂无产物正文内容。"}
           </pre>
         )}
       </div>

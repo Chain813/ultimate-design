@@ -1,5 +1,6 @@
-import { Compass, Cpu, FileOutput, House, Layers, Map, PanelLeftClose, PanelLeftOpen, Search, Settings, Sparkles } from "lucide-react";
-import type { RefObject } from "react";
+import { Compass, Cpu, FileOutput, FolderPlus, House, Layers, Map, MessageSquare, PanelLeftClose, PanelLeftOpen, Search, Settings, Sparkles } from "lucide-react";
+import { useEffect, useState, type RefObject } from "react";
+import { listAgentSessions, type AgentSessionSummary } from "../../features/harness/agentClient";
 import { isMapStudio, NANO_TOOL, SHELL_STUDIOS, shellStudio, TASK_GROUPS } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
 import type { WorkstationSection } from "../../features/harness/workspaceState";
@@ -46,9 +47,29 @@ export function FloatingSidebar({
   mode?: "docked" | "floating";
   width?: number;
 }) {
-  const { activeStudio, activeInspectorTab, sidebarCollapsed: compact, setSidebarCollapsed, navigateToStudio,
+  const { activeProjectId, activeStudio, activeInspectorTab, sidebarCollapsed: compact, setSidebarCollapsed, navigateToStudio,
     inspectorOpen, setInspectorOpen, setSettingsOpen, requestOpenHarness,
     fusedPlots, fusedPlotsGeojson, lockedTargetPlot, loading } = useStudioStore();
+  const [recentSessions, setRecentSessions] = useState<AgentSessionSummary[]>([]);
+  const [recentLoaded, setRecentLoaded] = useState(false);
+  const [recentLoading, setRecentLoading] = useState(false);
+  useEffect(() => {
+    setRecentSessions([]);
+    setRecentLoaded(false);
+  }, [activeProjectId]);
+  const loadRecentSessions = () => {
+    if (!activeProjectId || recentLoading) return;
+    setRecentLoading(true);
+    void listAgentSessions(activeProjectId, 5)
+      .then((items) => {
+        setRecentSessions(Array.isArray(items) ? items : []);
+        setRecentLoaded(true);
+      })
+      .catch(() => {
+        setRecentLoaded(true);
+      })
+      .finally(() => setRecentLoading(false));
+  };
   const isDocked = mode === "docked";
   const showLabels = isDocked || !compact;
   const current = shellStudio(activeStudio);
@@ -93,6 +114,18 @@ export function FloatingSidebar({
         <Search size={15} className="shrink-0" />
         {(isDocked || !compact) && <><span className="flex-1 text-left">搜索</span><kbd className="text-[11px] text-[var(--label-secondary)]">Ctrl+K</kbd></>}
       </button>
+      {isDocked && (
+        <button
+          type="button"
+          data-testid="sidebar-new-project"
+          aria-label="新建项目库"
+          title="新建项目库"
+          className="grid size-8 shrink-0 place-items-center rounded-[7px] text-[var(--label-secondary)] hover:bg-black/5 hover:text-[var(--label-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+          onClick={() => window.dispatchEvent(new CustomEvent("ud:open-new-project"))}
+        >
+          <FolderPlus size={15} aria-hidden="true" />
+        </button>
+      )}
       {!isDocked && (
         <button type="button" className="grid size-8 shrink-0 place-items-center rounded-[7px] hover:bg-black/5 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
           aria-label={compact ? "展开侧栏" : "折叠侧栏"} title={"侧栏 (Ctrl+\\)"} aria-expanded={!compact} onClick={() => setSidebarCollapsed(!compact)}>
@@ -184,6 +217,39 @@ export function FloatingSidebar({
               工作站交付
             </button>
           </div>
+        )}
+        {isDocked && (
+          <details
+            data-testid="sidebar-recent-sessions"
+            className="mt-2 border-t border-[var(--sep-hairline)] pt-1.5"
+            onToggle={(event) => {
+              if (event.currentTarget.open && !recentLoaded) {
+                loadRecentSessions();
+              }
+            }}
+          >
+            <summary className="flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium text-[var(--label-secondary)] hover:bg-black/5 hover:text-[var(--label-primary)]">
+              <MessageSquare size={12} aria-hidden="true" className="shrink-0" />
+              <span>近期会话</span>
+            </summary>
+            <div className="mt-1 space-y-0.5 pl-2">
+              {recentLoading && <p className="px-2 py-1 text-[11px] text-[var(--label-tertiary)]">正在读取…</p>}
+              {!recentLoading && recentSessions.length === 0 && (
+                <p className="px-2 py-1 text-[11px] text-[var(--label-tertiary)]">暂无历史会话</p>
+              )}
+              {recentSessions.map((sess) => (
+                <button
+                  key={sess.session_id}
+                  type="button"
+                  title={sess.title || sess.session_id}
+                  onClick={() => requestOpenHarness("orchestrator", "agent")}
+                  className="block h-7 w-full truncate rounded-md px-2 text-left text-[12px] text-[var(--label-secondary)] hover:bg-black/5 hover:text-[var(--label-primary)]"
+                >
+                  {sess.title || sess.session_id.slice(0, 12)}
+                </button>
+              ))}
+            </div>
+          </details>
         )}
       </div>
     </div>

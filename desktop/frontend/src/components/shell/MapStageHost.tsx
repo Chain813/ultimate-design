@@ -41,6 +41,7 @@ export interface MapStageHostProps {
   eagerActivate?: boolean;
   docked?: boolean;
   harnessDockTarget?: HTMLElement | null;
+  closeHarnessNonce?: number;
   onHarnessOpenChange?: (open: boolean) => void;
   sidebarRef?: RefObject<HTMLElement | null>;
   inspectorRef?: RefObject<HTMLElement | null>;
@@ -56,6 +57,7 @@ export function MapStageHost({
   eagerActivate = false,
   docked = false,
   harnessDockTarget = null,
+  closeHarnessNonce = 0,
   onHarnessOpenChange,
   sidebarRef,
   inspectorRef,
@@ -138,6 +140,7 @@ export function MapStageHost({
             inspectorControlsTarget={inspectorTarget}
             harnessMode={docked ? "docked" : "floating"}
             harnessDockTarget={docked ? harnessDockTarget : null}
+            closeHarnessNonce={closeHarnessNonce}
             allowDockedHarness={docked && active}
             onHarnessOpenChange={onHarnessOpenChange}
             onOpenInspector={onOpenInspector}

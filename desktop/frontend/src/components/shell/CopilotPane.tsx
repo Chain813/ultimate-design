@@ -6,7 +6,30 @@ import { STAGE_MATRIX, useStudioStore } from "../../store/useStudioStore";
 import { AgentSessionPane } from "../../features/harness/AgentSessionPane";
 import type { WorkstationSection } from "../../features/harness/workspaceState";
 import type { CopilotCitation, CopilotMessage } from "../../types/api";
+import { useLayoutStore } from "../../store/layoutStore";
 import { ResizableSplitter } from "./ResizableSplitter";
+
+const COPILOT_WIDTH_STORAGE_KEY = "ud.copilotWidth.v1";
+
+function readCopilotWidth(): number {
+  try {
+    const raw = typeof window !== "undefined" ? Number(window.localStorage.getItem(COPILOT_WIDTH_STORAGE_KEY)) : NaN;
+    if (Number.isFinite(raw)) return Math.min(640, Math.max(320, Math.round(raw)));
+  } catch {
+    // Ignore storage restrictions.
+  }
+  return 384;
+}
+
+function writeCopilotWidth(width: number): void {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(COPILOT_WIDTH_STORAGE_KEY, String(Math.round(width)));
+    }
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
 
 const QUICK_COPILOT_PROMPTS = [
   "分析当前地块的空间短板与控规边界",
@@ -24,8 +47,11 @@ const HARNESS_HANDOFF_ACTIONS: Array<{ section: WorkstationSection; label: strin
 export function CopilotPane({ docked = false, activeInDock = true }: { docked?: boolean; activeInDock?: boolean } = {}) {
   const {
     activeStageCode, activeStudio, activeProjectId, projects, fusedPlots,
-    copilotOpen, setCopilotOpen, lockedTargetPlot, requestOpenHarness,
+    copilotOpen, setCopilotOpen, inspectorOpen, lockedTargetPlot, requestOpenHarness,
   } = useStudioStore();
+  const auxWidth = useLayoutStore((s) => s.auxWidth);
+  const sidebarWidth = useLayoutStore((s) => s.sidebarWidth);
+  const sidebarCollapsed = useLayoutStore((s) => s.sidebarCollapsed);
   const effectiveOpen = docked ? activeInDock : copilotOpen;
   const [copilotMode, setCopilotMode] = useState<"rag" | "agent">("rag");
   const [visitedAgentMode, setVisitedAgentMode] = useState(false);
@@ -34,7 +60,20 @@ export function CopilotPane({ docked = false, activeInDock = true }: { docked?: 
   const [copilotStreaming, setCopilotStreaming] = useState(false);
   const [notice, setNotice] = useState("");
   const [clearing, setClearing] = useState(false);
-  const [copilotWidth, setCopilotWidth] = useState(384);
+  const [copilotWidth, setCopilotWidth] = useState<number>(readCopilotWidth);
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1440,
+  );
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  const floatingReserve =
+    (sidebarCollapsed ? 76 : sidebarWidth + 20) +
+    (inspectorOpen && viewportWidth >= 1280 ? auxWidth + 20 : 20);
+  const maxFloatingCopilotWidth = Math.max(320, Math.min(640, viewportWidth - floatingReserve - 16));
+  const clampedCopilotWidth = Math.min(maxFloatingCopilotWidth, Math.max(320, copilotWidth));
   const copilotAbortRef = useRef<AbortController | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const panelRef = useRef<HTMLElement | null>(null);
@@ -232,7 +271,7 @@ export function CopilotPane({ docked = false, activeInDock = true }: { docked?: 
           ? "flex h-full min-h-0 w-full flex-col overflow-hidden bg-[var(--surface-paper)]"
           : "absolute right-2.5 top-[68px] z-[35] flex h-[min(38rem,calc(100%-78px))] min-h-0 flex-col overflow-visible rounded-[var(--radius-chrome)] border border-[var(--sep-hairline)] bg-[var(--surface-paper)] shadow-xl xl:right-[var(--inspector-space)]"
       }
-      style={docked ? undefined : { width: `min(${copilotWidth}px, calc(100% - 20px))` }}
+      style={docked ? undefined : { width: `min(${clampedCopilotWidth}px, calc(100% - 20px))` }}
       onKeyDown={(event) => {
         if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key === "/") {
           event.preventDefault();
@@ -247,12 +286,22 @@ export function CopilotPane({ docked = false, activeInDock = true }: { docked?: 
             orientation="vertical"
             testId="copilot-sash"
             label="调整浮窗 AI 助手宽度"
-            value={copilotWidth}
+            value={clampedCopilotWidth}
             min={320}
-            max={640}
+            max={maxFloatingCopilotWidth}
             direction={-1}
-            onResize={(next) => setCopilotWidth(Math.min(640, Math.max(320, Math.round(next))))}
-            onReset={() => setCopilotWidth(384)}
+            onResize={(next) => {
+              setCopilotWidth(Math.min(maxFloatingCopilotWidth, Math.max(320, Math.round(next))));
+            }}
+            onResizeEnd={(final) => {
+              const bounded = Math.min(maxFloatingCopilotWidth, Math.max(320, Math.round(final)));
+              setCopilotWidth(bounded);
+              writeCopilotWidth(bounded);
+            }}
+            onReset={() => {
+              setCopilotWidth(384);
+              writeCopilotWidth(384);
+            }}
           />
         </div>
       )}

@@ -887,8 +887,9 @@ export function AgentSessionPane({
           )}
 
           {visibleTurns.map((turn) => {
+            const thoughtEvents = turn.events.filter((e) => e.type === "thought");
             const toolEvents = turn.events.filter((e) => e.type === "tool");
-            const nonToolEvents = turn.events.filter((e) => e.type !== "tool");
+            const nonToolEvents = turn.events.filter((e) => e.type !== "tool" && e.type !== "thought");
             return (
               <article key={turn.id} id={turn.id} data-testid="agent-turn" className="space-y-2">
                 {/* User prompt: restrained light secondary surface, no heavy bubble */}
@@ -899,7 +900,7 @@ export function AgentSessionPane({
                 )}
 
                 {/* Collapsed thought & tool summary tree */}
-                {toolEvents.length > 0 && (
+                {(thoughtEvents.length > 0 || toolEvents.length > 0) && (
                   <details className="group rounded-md border border-[var(--sep-hairline)] bg-[var(--surface-sidebar)] px-2.5 py-1.5 text-[11px]">
                     <summary className="flex cursor-pointer items-center gap-1.5 font-medium text-[var(--label-secondary)] hover:text-[var(--label-primary)] tabular-nums">
                       <ChevronRight
@@ -910,6 +911,18 @@ export function AgentSessionPane({
                       <span>{formatTurnStepSummary(turn)}</span>
                     </summary>
                     <div className="mt-1.5 space-y-1.5 border-t border-[var(--sep-hairline)] pt-1.5">
+                      {thoughtEvents.map((ev) => {
+                        if (ev.type !== "thought") return null;
+                        return (
+                          <div
+                            key={ev.id}
+                            data-testid="agent-thought-block"
+                            className="rounded border-l-2 border-[var(--accent)]/35 bg-[var(--surface-paper)] px-2 py-1.5 text-[11px] leading-relaxed text-[var(--label-secondary)] whitespace-pre-wrap"
+                          >
+                            {ev.text}
+                          </div>
+                        );
+                      })}
                       {toolEvents.map((ev) => {
                         if (ev.type !== "tool") return null;
                         return (

@@ -1332,10 +1332,16 @@ function registerIpcHandlers() {
 
   ipcMain.handle("ud:setDesktopPreferences", async (_event, patch = {}) => {
     const prevUnlock = Boolean(desktopPrefs.unlockFps);
+    const prevAutoUpdate = Boolean(desktopPrefs.autoUpdateEnabled);
     const safePatch = patch && typeof patch === "object" ? { ...patch } : {};
     delete safePatch.hotUpdateFeedUrl;
     const updated = saveDesktopPreferences(safePatch);
-    buildNativeApplicationMenu();
+    const needsMenuRebuild =
+      Boolean(updated.unlockFps) !== prevUnlock ||
+      Boolean(updated.autoUpdateEnabled) !== prevAutoUpdate;
+    if (needsMenuRebuild) {
+      buildNativeApplicationMenu();
+    }
     return {
       ...updated,
       requiresRestart: Boolean(updated.unlockFps) !== prevUnlock,

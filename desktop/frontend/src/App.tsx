@@ -4,6 +4,7 @@ import { updateMonitor } from "./store/updateState";
 import { WorkbenchShell } from "./components/shell/WorkbenchShell";
 import { ensureRuntimeInitialized, openDatavPopout } from "./services/apiClient";
 import { resolveStudioHash, STUDIOS } from "./store/studioRegistry";
+import { useLayoutStore } from "./store/layoutStore";
 import { useStudioStore } from "./store/useStudioStore";
 import type { StudioDestination } from "./store/studioRegistry";
 
@@ -11,6 +12,45 @@ const DatavPopoutView = lazy(() => import("./views/DatavPopoutView"));
 
 const isTyping = (target: EventTarget | null) => target instanceof HTMLElement &&
   Boolean(target.closest("input:not([data-ud-command-input]), textarea, select, [contenteditable='true']"));
+
+function toggleSidebarUnified() {
+  const layout = useLayoutStore.getState();
+  const studio = useStudioStore.getState();
+  if (layout.shellMode === "docked") {
+    layout.toggleSidebar();
+    studio.setSidebarCollapsed(useLayoutStore.getState().sidebarCollapsed);
+  } else {
+    studio.setSidebarCollapsed(!studio.sidebarCollapsed);
+  }
+}
+
+function toggleInspectorUnified() {
+  const layout = useLayoutStore.getState();
+  const studio = useStudioStore.getState();
+  if (layout.shellMode === "docked") {
+    if (layout.auxOpen && layout.activeAuxTabId === "inspector" && !layout.mainMaximized) {
+      layout.setAuxOpen(false);
+    } else {
+      layout.setActiveAuxTab("inspector");
+    }
+  } else {
+    studio.setInspectorOpen(!studio.inspectorOpen);
+  }
+}
+
+function toggleCopilotUnified() {
+  const layout = useLayoutStore.getState();
+  const studio = useStudioStore.getState();
+  if (layout.shellMode === "docked") {
+    if (layout.auxOpen && layout.activeAuxTabId === "copilot" && !layout.mainMaximized) {
+      layout.setAuxOpen(false);
+    } else {
+      layout.setActiveAuxTab("copilot");
+    }
+  } else {
+    studio.setCopilotOpen(!studio.copilotOpen);
+  }
+}
 
 export function App() {
   const [commandOpen, setCommandOpen] = useState(false);
@@ -38,11 +78,11 @@ export function App() {
       } else if (event.command === "toggle-command") {
         setCommandOpen((open) => !open);
       } else if (event.command === "toggle-sidebar") {
-        state.setSidebarCollapsed(!state.sidebarCollapsed);
+        toggleSidebarUnified();
       } else if (event.command === "toggle-inspector") {
-        state.setInspectorOpen(!state.inspectorOpen);
+        toggleInspectorUnified();
       } else if (event.command === "toggle-copilot") {
-        state.setCopilotOpen(!state.copilotOpen);
+        toggleCopilotUnified();
       } else if (event.command === "open-settings") {
         state.setSettingsOpen(true);
       }
@@ -113,7 +153,10 @@ export function App() {
         else if (state.guideOpen) state.setGuideOpen(false);
         else if (state.settingsOpen) state.setSettingsOpen(false);
         else if (document.querySelector("[data-ud-view-modal='true']")) return;
-        else if (state.copilotOpen) state.setCopilotOpen(false);
+        else if (useLayoutStore.getState().shellMode === "docked") {
+          const layout = useLayoutStore.getState();
+          if (layout.auxOpen && layout.activeAuxTabId === "copilot") layout.setAuxOpen(false);
+        } else if (state.copilotOpen) state.setCopilotOpen(false);
         return;
       }
       if (event.key === "F1" && !isTyping(event.target)) {
@@ -128,9 +171,9 @@ export function App() {
       else if (/^[0-6]$/.test(key)) state.navigateToStudio(key === "0" ? "overview" : STUDIOS[Number(key) - 1].id);
       else if (key === "7") state.navigateToStudio("nano-banana");
       else if (key === "k") toggleCommand();
-      else if (key === "\\") state.setSidebarCollapsed(!state.sidebarCollapsed);
-      else if (key === "i") state.setInspectorOpen(!state.inspectorOpen);
-      else if (key === "/") state.setCopilotOpen(!state.copilotOpen);
+      else if (key === "\\") toggleSidebarUnified();
+      else if (key === "i") toggleInspectorUnified();
+      else if (key === "/") toggleCopilotUnified();
       else if (key === ",") { setCommandOpen(false); state.setSettingsOpen(true); }
       else if (key === "o") state.navigateToStudio("site", "intake");
       else return;

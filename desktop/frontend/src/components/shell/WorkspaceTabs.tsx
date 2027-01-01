@@ -2,7 +2,13 @@ import { shellStudio } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
 import type { InspectorTabId } from "../../types/api";
 
-export function WorkspaceTabs() {
+export function WorkspaceTabs({
+  harnessActive = false,
+  onSelectTab,
+}: {
+  harnessActive?: boolean;
+  onSelectTab?: () => void;
+}) {
   const { activeStudio, activeInspectorTab, navigateToStudio } = useStudioStore();
   const studio = shellStudio(activeStudio);
   const tabs = studio.tabs;
@@ -20,14 +26,17 @@ export function WorkspaceTabs() {
         {studio.title}
       </span>
       {tabs.map((tab) => {
-        const active = activeInspectorTab === tab.id;
+        const active = !harnessActive && activeInspectorTab === tab.id;
         return (
           <button
             key={tab.id}
             type="button"
             role="tab"
             aria-selected={active}
-            onClick={() => navigateToStudio(activeStudio, tab.id as InspectorTabId)}
+            onClick={() => {
+              navigateToStudio(activeStudio, tab.id as InspectorTabId);
+              onSelectTab?.();
+            }}
             className={
               "h-7 shrink-0 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent)] " +
               (active
@@ -39,6 +48,15 @@ export function WorkspaceTabs() {
           </button>
         );
       })}
+      {harnessActive && (
+        <span
+          data-testid="workspace-tab-harness-active"
+          aria-current="page"
+          className="ml-auto shrink-0 rounded-md bg-[var(--accent-tint)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]"
+        >
+          规划工作站（点击左侧标签返回）
+        </span>
+      )}
     </div>
   );
 }
