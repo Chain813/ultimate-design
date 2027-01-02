@@ -39,6 +39,7 @@ def test_shell_module_closure_requires_close_guard(tmp_path: Path):
         "casUpdater.cjs",
         "urbanDrawAuth.cjs",
         "runtimeManager.cjs",
+        "updateVerify.cjs",
     }
     _asar_index(asar, modules)
     with pytest.raises(RuntimeError, match="closeGuard"):
@@ -89,7 +90,7 @@ def test_build_hot_bundle_includes_dcc_bridges_and_l6_cognition(tmp_path: Path, 
         out_dir=out_dir,
     )
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert manifest["minShellVersion"] == "7.4.0"
+    assert manifest["minShellVersion"] == build_hot_bundle.MIN_SHELL_VERSION == "7.4.0"
     assert manifest["bundleVersion"] == "7.4.0-hot.1"
     assert manifest["hotBundleUrl"] == (
         "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/UltimateDESIGN-HotUpdate-7.4.0-hot.1.zip"
@@ -97,11 +98,12 @@ def test_build_hot_bundle_includes_dcc_bridges_and_l6_cognition(tmp_path: Path, 
     assert manifest["hotBundleMirrors"] == [
         "https://github.com/Chain813/ultimate-design/releases/download/v7.4.0/UltimateDESIGN-HotUpdate-7.4.0-hot.1.zip"
     ]
+    expected_installer = f"UltimateDESIGN-Setup-{build_hot_bundle.APP_VERSION}-x64.exe"
     assert manifest["installerUrl"] == (
-        "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe"
+        f"https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/{expected_installer}"
     )
     assert manifest["installerMirrors"] == [
-        "https://github.com/Chain813/ultimate-design/releases/download/v7.4.0/UltimateDESIGN-Setup-7.4.0-x64.exe"
+        f"https://github.com/Chain813/ultimate-design/releases/download/v7.4.0/{expected_installer}"
     ]
     with zipfile.ZipFile(zip_path, "r") as zf:
         names = set(zf.namelist())

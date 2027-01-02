@@ -27,8 +27,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.__version__ import __version__ as APP_VERSION  # noqa: E402
+import src.__version__ as _version_mod  # noqa: E402
 from tools.sign_manifest import DEFAULT_KEY_ENV, sign_manifest_file  # noqa: E402
+
+APP_VERSION = _version_mod.__version__
+MIN_SHELL_VERSION = getattr(_version_mod, "MIN_SHELL_VERSION", "7.4.0")
 
 FRONTEND_DIST = REPO_ROOT / "desktop" / "frontend" / "dist"
 RELEASE_DIR = REPO_ROOT / "release"
@@ -259,7 +262,11 @@ def main() -> int:
         default=APP_VERSION,
         help="Version label advertised in hot-update-manifest.json",
     )
-    parser.add_argument("--min-shell-version", default="7.0.0", help="Minimum Electron shell version compatible with this bundle")
+    parser.add_argument(
+        "--min-shell-version",
+        default=MIN_SHELL_VERSION,
+        help="Minimum Electron shell version compatible with this bundle",
+    )
     parser.add_argument("--release-tag", default="", help="GitHub Release tag for download URLs")
     parser.add_argument("--repo", default="Chain813/ultimate-design", help="GitHub owner/repo slug")
     parser.add_argument(

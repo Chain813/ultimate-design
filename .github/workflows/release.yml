@@ -32,6 +32,10 @@ on:
         description: 'Compatible hot update for this exact shell (e.g. 7.4.0-hot.7)'
         required: false
         type: string
+      min_shell_version:
+        description: 'Minimum compatible Electron shell version (default: MIN_SHELL_VERSION in src/__version__.py)'
+        required: false
+        type: string
       publish_to_release:
         description: 'Upload verified artifacts directly to GitHub Release tag (eliminates slow local upload)'
         required: false
@@ -190,19 +194,25 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.tag }}
           REQUESTED_BUNDLE: ${{ inputs.bundle_version }}
+          REQUESTED_MIN_SHELL: ${{ inputs.min_shell_version }}
         run: |
           set -euo pipefail
           SHELL_VERSION=$(python3 -c 'import runpy; print(runpy.run_path("src/__version__.py")["__version__"])')
           TAG="$RELEASE_TAG"
           BVER="$REQUESTED_BUNDLE"
+          MIN_SHELL="$REQUESTED_MIN_SHELL"
           if [ -z "$TAG" ]; then TAG="v$SHELL_VERSION"; fi
           if [ -z "$BVER" ]; then BVER="$SHELL_VERSION-hot.1"; fi
+          if [ -z "$MIN_SHELL" ]; then
+            MIN_SHELL=$(python3 -c 'import runpy; ns = runpy.run_path("src/__version__.py"); print(ns.get("MIN_SHELL_VERSION") or ns["__version__"])')
+          fi
           test "$TAG" = "v$SHELL_VERSION"
           [[ "$BVER" == "$SHELL_VERSION"-hot.* ]]
           [[ "$BVER" =~ ^[0-9]+\.[0-9]+\.[0-9]+-hot\.[1-9][0-9]*$ ]]
+          [[ "$MIN_SHELL" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "bundle_version=$BVER" >> "$GITHUB_OUTPUT"
-          echo "min_shell=$SHELL_VERSION" >> "$GITHUB_OUTPUT"
+          echo "min_shell=$MIN_SHELL" >> "$GITHUB_OUTPUT"
 
       - name: Setup Python 3.13
         uses: actions/setup-python@v6

@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_versions_are_consistent_across_manifests():
-    from src.__version__ import __version__
+    from src.__version__ import MIN_SHELL_VERSION, __version__
 
     pyproj = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     electron_pkg = json.loads((ROOT / "desktop/electron/package.json").read_text(encoding="utf-8"))
@@ -24,3 +24,5 @@ def test_versions_are_consistent_across_manifests():
     assert electron_lock["packages"][""]["version"] == __version__
     assert frontend_pkg["version"] == __version__
     assert citation_match is not None and citation_match.group(1) == __version__
+    assert re.fullmatch(r"\d+\.\d+\.\d+", MIN_SHELL_VERSION) is not None
+    assert tuple(int(p) for p in MIN_SHELL_VERSION.split(".")) <= tuple(int(p) for p in __version__.split("."))
