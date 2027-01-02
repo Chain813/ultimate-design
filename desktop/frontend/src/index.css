@@ -58,6 +58,7 @@ body,
   height: 100%;
   background-color: var(--ud-bg-canvas);
   color: var(--ud-text-primary);
+  caret-color: var(--accent);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
     "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI",
     Roboto, sans-serif;
@@ -324,9 +325,93 @@ body[data-ud-resizing="1"] [data-testid="workspace-shell"] * {
 
   .ud-card-interactive:hover,
   .ud-card-interactive:active,
-  .ud-btn-press:active:not(:disabled) {
+  .ud-btn-press:active:not(:disabled),
+  .ud-studio-card:hover,
+  .ud-studio-card:active {
     transform: none !important;
   }
+
+  .ud-studio-card,
+  .ud-studio-card-arrow,
+  .ud-progress-fill {
+    transition: none !important;
+  }
+
+  .ud-status-beacon::after {
+    animation: none !important;
+    opacity: 0 !important;
+  }
+}
+
+/* Purposeful Operate-Mode Micro-Interactions */
+@keyframes ud-beacon-pulse {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.42;
+  }
+  70% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+}
+
+.ud-status-beacon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ud-status-beacon::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: 9999px;
+  background: var(--status-ok);
+  opacity: 0;
+  pointer-events: none;
+  animation: ud-beacon-pulse 2.6s var(--ease-expo-out) infinite;
+}
+
+.ud-studio-card {
+  position: relative;
+  overflow: hidden;
+  transition:
+    background-color var(--dur-fast) var(--ease-apple),
+    border-color var(--dur-fast) var(--ease-apple),
+    transform var(--dur-fast) var(--ease-apple),
+    box-shadow var(--dur-fast) var(--ease-apple);
+}
+
+.ud-studio-card:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 14px -6px rgba(15, 23, 42, 0.12);
+}
+
+.ud-studio-card:active {
+  transform: scale(0.992);
+}
+
+.ud-studio-card-arrow {
+  opacity: 0;
+  transform: translateX(-3px);
+  transition:
+    opacity var(--dur-fast) var(--ease-apple),
+    transform var(--dur-fast) var(--ease-apple);
+}
+
+.ud-studio-card:hover .ud-studio-card-arrow,
+.ud-studio-card:focus-visible .ud-studio-card-arrow {
+  opacity: 1;
+  transform: translateX(0);
+}
+
+.ud-progress-fill {
+  transition: width 420ms var(--ease-expo-out);
 }
 
 /* Editorial Display Typography for Light-First Portal Intro */

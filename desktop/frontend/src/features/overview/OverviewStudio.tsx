@@ -160,9 +160,11 @@ export default function OverviewStudio({
       <header data-tour="overview-hero" className="space-y-3">
         <div className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--label-secondary)]">
           <span>{project?.city || "城市更新项目"}</span>
-          <span>·</span>
+          <span aria-hidden="true">·</span>
           <span className="inline-flex items-center gap-1.5">
-            <StatusDot status={enginesHud?.status === "ok" ? "ok" : "active"} />
+            <span className={enginesHud?.status === "ok" ? "ud-status-beacon" : "inline-flex items-center"}>
+              <StatusDot status={enginesHud?.status === "ok" ? "ok" : "active"} />
+            </span>
             <span>{enginesHud?.status === "ok" ? "本地引擎就绪" : "正在连接引擎"}</span>
           </span>
         </div>
@@ -177,55 +179,61 @@ export default function OverviewStudio({
           </p>
         )}
 
-        <div className="flex flex-wrap items-center gap-2 pt-2">
-          <AppleButton
-            variant="prominent"
-            data-testid="overview-ai-kickoff-btn"
-            onClick={() => {
-              if (shellMode === "docked") {
-                setActiveAuxTab("copilot");
-              } else {
-                setCopilotOpen(true);
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <AppleButton
+              variant="prominent"
+              data-testid="overview-ai-kickoff-btn"
+              onClick={() => {
+                if (shellMode === "docked") {
+                  setActiveAuxTab("copilot");
+                } else {
+                  setCopilotOpen(true);
+                }
+                window.dispatchEvent(new CustomEvent("ud:open-ai-kickoff"));
+              }}
+            >
+              <Sparkles size={14} />
+              <span>用 AI 从零启动项目</span>
+            </AppleButton>
+            <AppleButton
+              variant="tinted"
+              data-testid="overview-load-demo-btn"
+              onClick={() =>
+                executeUiAction({
+                  kind: "load_demo_case",
+                  label: "加载示范案例",
+                })
               }
-              window.dispatchEvent(new CustomEvent("ud:open-ai-kickoff"));
-            }}
-          >
-            <Sparkles size={14} />
-            <span>用 AI 从零启动项目</span>
-          </AppleButton>
-          <AppleButton
-            variant="tinted"
-            data-testid="overview-load-demo-btn"
-            onClick={() =>
-              executeUiAction({
-                kind: "load_demo_case",
-                label: "加载示范案例",
-              })
-            }
-          >
-            <Play size={13} />
-            <span>10 秒体验长春示范库</span>
-          </AppleButton>
-          <AppleButton variant="bordered" onClick={() => navigateToStudio(next)}>
-            <span>继续作业</span>
-            <ArrowRight size={14} />
-          </AppleButton>
-          <AppleButton
-            variant="bordered"
-            data-testid="overview-start-tour-btn"
-            onClick={() => startTour(0)}
-          >
-            <Compass size={14} className="text-[var(--accent)]" />
-            <span>实机分步教程</span>
-          </AppleButton>
-          <AppleButton
-            variant="plain"
-            data-testid="overview-open-guide-btn"
-            onClick={() => setGuideOpen(true)}
-          >
-            <BookOpen size={14} className="text-[var(--label-secondary)]" />
-            <span>使用说明</span>
-          </AppleButton>
+            >
+              <Play size={13} />
+              <span>10 秒体验长春示范库</span>
+            </AppleButton>
+            <AppleButton variant="bordered" onClick={() => navigateToStudio(next)}>
+              <span>继续作业</span>
+              <ArrowRight size={14} />
+            </AppleButton>
+          </div>
+          <div className="flex items-center gap-1 border-l border-[var(--sep-hairline)] pl-2.5">
+            <AppleButton
+              size="sm"
+              variant="plain"
+              data-testid="overview-start-tour-btn"
+              onClick={() => startTour(0)}
+            >
+              <Compass size={13} className="text-[var(--accent)]" />
+              <span>分步教程</span>
+            </AppleButton>
+            <AppleButton
+              size="sm"
+              variant="plain"
+              data-testid="overview-open-guide-btn"
+              onClick={() => setGuideOpen(true)}
+            >
+              <BookOpen size={13} className="text-[var(--label-secondary)]" />
+              <span>使用说明</span>
+            </AppleButton>
+          </div>
         </div>
       </header>
 
@@ -254,71 +262,110 @@ export default function OverviewStudio({
           className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-secondary)]"
         >
           <div
-            className="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
+            className="ud-progress-fill h-full rounded-full bg-[var(--accent)]"
             style={{ width: `${overallPct}%` }}
           />
         </div>
 
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-          {studios.map((studio, index) => (
-            <button
-              key={studio.id}
-              type="button"
-              onClick={() => navigateToStudio(studio.id)}
-              className="group flex items-center justify-between gap-2 rounded-[10px] border border-[var(--sep-hairline)] bg-[var(--surface-canvas)] px-3 py-2.5 text-left transition-colors hover:border-[var(--sep-strong)] hover:bg-[var(--surface-paper)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-            >
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5">
-                  <span className="ud-tabular text-[10.5px] font-medium text-[var(--label-tertiary)]">
-                    {String(index + 1).padStart(2, "0")}
-                  </span>
-                  <span className="truncate text-[13px] font-medium text-[var(--label-primary)] group-hover:text-[var(--accent)]">
-                    {studio.title}
-                  </span>
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+          {studios.map((studio, index) => {
+            const studioPct = Math.round(studio.progress * 100);
+            const diagnosisDetail =
+              studio.id === "diagnosis" && steps
+                ? `${steps["04"].reason} · ${steps["05"].reason}`
+                : "";
+            return (
+              <button
+                key={studio.id}
+                type="button"
+                onClick={() => navigateToStudio(studio.id)}
+                className="ud-studio-card group flex flex-col justify-between rounded-[11px] border border-[var(--sep-hairline)] bg-[var(--surface-canvas)] px-3.5 py-3 text-left hover:border-[var(--sep-strong)] hover:bg-[var(--surface-paper)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="ud-tabular text-[10.5px] font-semibold text-[var(--label-tertiary)]">
+                        {String(index + 1).padStart(2, "0")}
+                      </span>
+                      <span className="truncate text-[13px] font-medium text-[var(--label-primary)] transition-colors group-hover:text-[var(--accent)]">
+                        {studio.title}
+                      </span>
+                    </div>
+                    <div className="mt-1 text-[11px] text-[var(--label-secondary)] ud-tabular">
+                      {studio.id === "diagnosis" && !steps ? "进度待核验" : `${studioPct}%`}
+                      {diagnosisDetail && (
+                        <span
+                          title={diagnosisDetail}
+                          className="mt-1 line-clamp-2 block text-[10.5px] leading-[1.45] text-[var(--label-tertiary)]"
+                        >
+                          {diagnosisDetail}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
+                    <ArrowRight
+                      size={12}
+                      aria-hidden="true"
+                      className="ud-studio-card-arrow text-[var(--accent)]"
+                    />
+                    <StatusDot
+                      status={studio.status}
+                      label={
+                        studio.status === "ok"
+                          ? "已完成"
+                          : studio.status === "active"
+                            ? "进行中"
+                            : "尚未开始"
+                      }
+                    />
+                  </div>
                 </div>
-                <div className="mt-0.5 text-[11px] text-[var(--label-secondary)] ud-tabular">
-                  {studio.id === "diagnosis" && !steps ? "进度待核验" : Math.round(studio.progress * 100) + "%"}
-                  {studio.id === "diagnosis" && steps && (
-                    <span className="mt-1 block">{steps["04"].reason} · {steps["05"].reason}</span>
-                  )}
+                <div className="mt-2.5 h-[2px] w-full overflow-hidden rounded-full bg-black/[0.045]">
+                  <div
+                    className={`ud-progress-fill h-full rounded-full ${
+                      studio.status === "ok" ? "bg-[var(--status-ok)]" : "bg-[var(--accent)]"
+                    }`}
+                    style={{ width: `${studioPct}%` }}
+                  />
                 </div>
-              </div>
-              <StatusDot
-                status={studio.status}
-                label={
-                  studio.status === "ok"
-                    ? "已完成"
-                    : studio.status === "active"
-                      ? "进行中"
-                      : "尚未开始"
-                }
-              />
-            </button>
-          ))}
+              </button>
+            );
+          })}
         </div>
       </section>
 
       {/* Core Spatial Telemetry Strip */}
       <section aria-label="空间底板指标" className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-        <div className="apple-stat-tile">
+        <div className="apple-stat-tile transition-colors hover:border-[var(--sep-strong)]">
           <div className="text-[11px] text-[var(--label-secondary)]">融合地块</div>
           <div className="ud-tabular mt-1 text-[18px] font-semibold text-[var(--label-primary)]">
             {fusedPlots.length.toLocaleString()}
           </div>
         </div>
-        <div className="apple-stat-tile">
+        <div className="apple-stat-tile transition-colors hover:border-[var(--sep-strong)]">
           <div className="text-[11px] text-[var(--label-secondary)]">路网轴线</div>
           <div className="ud-tabular mt-1 text-[18px] font-semibold text-[var(--label-primary)]">
-            {spatialSyntaxSummary?.total_segments?.toLocaleString() ?? "—"}
+            {spatialSyntaxSummary?.total_segments != null ? (
+              spatialSyntaxSummary.total_segments.toLocaleString()
+            ) : (
+              <button
+                type="button"
+                className="text-[12.5px] font-medium text-[var(--accent)] hover:underline"
+                onClick={() => navigateToStage("04")}
+              >
+                待计算 →
+              </button>
+            )}
           </div>
         </div>
-        <div className="apple-stat-tile">
+        <div className="apple-stat-tile transition-colors hover:border-[var(--sep-strong)]">
           <div className="text-[11px] text-[var(--label-secondary)]">本地空间引擎</div>
           <div className="ud-tabular mt-1 truncate text-[16px] font-semibold text-[var(--label-primary)]">
             {enginesHud?.duckdb_version ?? "—"}
           </div>
         </div>
-        <div className="apple-stat-tile">
+        <div className="apple-stat-tile transition-colors hover:border-[var(--sep-strong)]">
           <div className="text-[11px] text-[var(--label-secondary)]">目标地块</div>
           <div className="mt-1 truncate text-[13.5px] font-semibold">
             {lockedTargetPlot ? (
