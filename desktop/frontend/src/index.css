@@ -327,12 +327,16 @@ body[data-ud-resizing="1"] [data-testid="workspace-shell"] * {
   .ud-card-interactive:active,
   .ud-btn-press:active:not(:disabled),
   .ud-studio-card:hover,
-  .ud-studio-card:active {
+  .ud-studio-card:active,
+  .ud-studio-card:hover .ud-studio-card-media {
     transform: none !important;
   }
 
   .ud-studio-card,
-  .ud-studio-card-arrow,
+  .ud-studio-card::before,
+  .ud-studio-card-media,
+  .ud-light-beam,
+  .ud-light-beam-core,
   .ud-progress-fill {
     transition: none !important;
   }
@@ -343,7 +347,7 @@ body[data-ud-resizing="1"] [data-testid="workspace-shell"] * {
   }
 }
 
-/* Purposeful Operate-Mode Micro-Interactions */
+/* Purposeful Operate-Mode Micro-Interactions (<= 260ms Apple Utility Springs) */
 @keyframes ud-beacon-pulse {
   0% {
     transform: scale(0.95);
@@ -389,32 +393,18 @@ body[data-ud-resizing="1"] [data-testid="workspace-shell"] * {
 
 .ud-studio-card:hover {
   transform: translateY(-1px);
-  box-shadow: 0 4px 14px -6px rgba(15, 23, 42, 0.12);
+  box-shadow: 0 4px 14px -6px rgba(15, 23, 42, 0.14);
 }
 
 .ud-studio-card:active {
   transform: scale(0.992);
 }
 
-.ud-studio-card-arrow {
-  opacity: 0;
-  transform: translateX(-3px);
-  transition:
-    opacity var(--dur-fast) var(--ease-apple),
-    transform var(--dur-fast) var(--ease-apple);
-}
-
-.ud-studio-card:hover .ud-studio-card-arrow,
-.ud-studio-card:focus-visible .ud-studio-card-arrow {
-  opacity: 1;
-  transform: translateX(0);
-}
-
 .ud-progress-fill {
-  transition: width 420ms var(--ease-expo-out);
+  transition: width var(--dur-base) var(--ease-expo-out);
 }
 
-/* Architectural Spotlight Hero & Pointer-Tracked Light Field (inspired by HTML-Light-Demo) */
+/* Architectural Spotlight Hero & Pointer-Tracked Light Field (Zero Content-Layer Blur) */
 .ud-light-stage {
   position: relative;
   overflow: hidden;
@@ -445,7 +435,7 @@ body[data-ud-resizing="1"] [data-testid="workspace-shell"] * {
   position: absolute;
   inset: 0;
   pointer-events: none;
-  transition: opacity 280ms var(--ease-expo-out);
+  transition: opacity var(--dur-base) var(--ease-expo-out);
   background: radial-gradient(
     460px circle at var(--spot-x, 76%) var(--spot-y, 26%),
     color-mix(in srgb, var(--spot-color, #ffb36b) 26%, transparent),
@@ -458,7 +448,7 @@ body[data-ud-resizing="1"] [data-testid="workspace-shell"] * {
   position: absolute;
   inset: 0;
   pointer-events: none;
-  transition: opacity 280ms var(--ease-expo-out);
+  transition: opacity var(--dur-base) var(--ease-expo-out);
   background: radial-gradient(
     180px circle at var(--spot-x, 76%) var(--spot-y, 26%),
     color-mix(in srgb, var(--spot-color, #ffb36b) 34%, transparent),
@@ -476,9 +466,9 @@ body[data-ud-resizing="1"] [data-testid="workspace-shell"] * {
   opacity: 0;
   transition: opacity var(--dur-base) var(--ease-apple);
   background: radial-gradient(
-    240px circle at var(--card-x, 50%) var(--card-y, 20%),
-    color-mix(in srgb, var(--spot-color, #ffb36b) 28%, transparent),
-    transparent 68%
+    220px circle at var(--card-x, 50%) var(--card-y, 20%),
+    color-mix(in srgb, var(--spot-color, #ffb36b) 22%, transparent),
+    transparent 65%
   );
   mix-blend-mode: screen;
 }
@@ -488,23 +478,27 @@ body[data-ud-resizing="1"] [data-testid="workspace-shell"] * {
 }
 
 .ud-studio-card-media {
-  transition: transform 460ms var(--ease-expo-out);
+  transition: transform var(--dur-base) var(--ease-apple);
 }
 
 .ud-studio-card:hover .ud-studio-card-media {
-  transform: scale(1.055);
+  transform: scale(1.035);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .ud-light-beam,
-  .ud-light-beam-core,
-  .ud-studio-card::before,
-  .ud-studio-card-media {
-    transition: none !important;
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .ud-light-stage {
+    background: #0f141c;
+    border-color: rgba(255, 255, 255, 0.28);
   }
 
-  .ud-studio-card:hover .ud-studio-card-media {
-    transform: none !important;
+  .ud-hero-pill,
+  .ud-card-badge {
+    background: #141a24 !important;
+    border-color: rgba(255, 255, 255, 0.36) !important;
+  }
+
+  .ud-studio-card::before {
+    display: none;
   }
 }
 

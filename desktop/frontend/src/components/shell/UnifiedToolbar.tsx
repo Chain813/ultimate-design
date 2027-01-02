@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type RefObject } from "react";
-import { Bot, CircleHelp, CircleUserRound, Info, LayoutGrid, MonitorUp, PanelRightClose, PanelRightOpen } from "lucide-react";
+import { ArrowLeft, Bot, CircleHelp, CircleUserRound, Home, Info, LayoutGrid, MonitorUp, PanelRightClose, PanelRightOpen } from "lucide-react";
 import { openDatavPopout } from "../../services/apiClient";
 import { useLayoutStore } from "../../store/layoutStore";
 import { shellStudio } from "../../store/studioRegistry";
@@ -13,7 +13,7 @@ type Popover = "help" | "version";
 type Target = "ud-account-section" | "ud-version-section";
 
 export function UnifiedToolbar() {
-  const { activeProjectId, activeStudio, activeInspectorTab, settingsOpen, setSettingsOpen,
+  const { activeProjectId, activeStudio, activeInspectorTab, navigateToStudio, settingsOpen, setSettingsOpen,
     setGuideOpen, guideOpen, enginesHud, refreshUrbanDrawState } = useStudioStore();
   const toggleShellMode = useLayoutStore((s) => s.toggleShellMode);
   const update = useUpdateState();
@@ -95,6 +95,29 @@ export function UnifiedToolbar() {
     : notice?.phase === "downloading" ? "下载 " + notice.percent + "%" : "";
   return <header className="apple-glass-regular absolute inset-x-2.5 top-2.5 z-40 flex h-12 items-center gap-2 rounded-[var(--radius-chrome)] px-2.5 text-[var(--label-primary)]">
     <div data-tour="toolbar-project" className="flex min-w-0 flex-1 items-center gap-2">
+      <button
+        type="button"
+        data-testid="toolbar-back-home"
+        aria-label="返回主页"
+        aria-current={activeStudio === "overview" ? "page" : undefined}
+        title={activeStudio === "overview" ? "当前位于主页（点击回到项目概览）" : "返回项目主页"}
+        onClick={() => navigateToStudio("overview")}
+        className={
+          activeStudio === "overview"
+            ? "grid size-7 shrink-0 place-items-center rounded-md bg-[var(--accent-tint)] text-[var(--accent)] transition-colors hover:bg-[var(--accent)]/15 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+            : "group inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-[var(--sep-hairline)] bg-[var(--surface-paper)] px-2.5 text-xs font-medium text-[var(--label-primary)] transition-colors hover:border-[var(--accent)]/35 hover:bg-[var(--accent-tint)] hover:text-[var(--accent)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+        }
+      >
+        {activeStudio === "overview" ? (
+          <Home size={14} aria-hidden="true" />
+        ) : (
+          <>
+            <ArrowLeft size={12} aria-hidden="true" className="transition-transform duration-150 group-hover:-translate-x-0.5" />
+            <Home size={12} aria-hidden="true" />
+            <span>返回主页</span>
+          </>
+        )}
+      </button>
       <ProjectSwitcherMenu />
       <span aria-label="当前位置" title={location} className="min-w-0 flex-1 truncate text-xs text-[var(--label-secondary)]">/ {location}</span>
     </div>

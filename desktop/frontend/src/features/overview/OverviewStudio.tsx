@@ -43,7 +43,7 @@ const STUDIO_META: Record<string, { tag: string; preview: string; Icon: typeof L
   diagnosis: { tag: "句法 · 体检", preview: "./studio-previews/diagnosis.webp", Icon: Activity },
   strategy: { tag: "博弈 · 共识", preview: "./studio-previews/strategy.webp", Icon: Scale },
   masterplan: { tag: "控规 · 平衡", preview: "./studio-previews/masterplan.webp", Icon: LayoutGrid },
-  studio: { tag: "体块 · 生形", preview: "./studio-previews/studio.webp", Icon: Wand2 },
+  studio: { tag: "生图 · 对比", preview: "./studio-previews/studio.webp", Icon: Wand2 },
   delivery: { tag: "图则 · 交付", preview: "./studio-previews/delivery.webp", Icon: FileCheck2 },
 };
 
@@ -301,53 +301,65 @@ export default function OverviewStudio({
 
             <div className="flex items-center gap-1.5">
               <div
-                className="inline-flex items-center gap-1 rounded-full border border-white/12 bg-black/25 p-0.5 backdrop-blur-md"
+                className="ud-hero-pill inline-flex items-center gap-0.5 rounded-full border border-white/14 bg-black/38 p-0.5"
                 role="group"
                 aria-label="光影色温切换"
               >
-                {LIGHT_PRESETS.map((preset, idx) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    title={`切换为${preset.label}光照`}
-                    onClick={() => {
-                      setLightEnabled(true);
-                      setLightPresetIndex(idx);
-                    }}
-                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] transition-colors ${
-                      lightEnabled && lightPresetIndex === idx
-                        ? "bg-white/16 font-medium text-white"
-                        : "text-white/55 hover:text-white/85"
-                    }`}
-                  >
-                    <span
-                      className="size-1.5 rounded-full"
-                      style={{ backgroundColor: preset.color }}
-                    />
-                    <span>{preset.label}</span>
-                  </button>
-                ))}
+                {LIGHT_PRESETS.map((preset, idx) => {
+                  const selected = lightEnabled && lightPresetIndex === idx;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      aria-pressed={selected}
+                      title={`切换为${preset.label}光照`}
+                      onClick={() => {
+                        setLightEnabled(true);
+                        setLightPresetIndex(idx);
+                      }}
+                      className={`inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
+                        selected
+                          ? "bg-white/18 font-medium text-white"
+                          : "text-white/65 hover:text-white/90"
+                      }`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="size-1.5 rounded-full"
+                        style={{ backgroundColor: preset.color }}
+                      />
+                      <span>{preset.label}</span>
+                    </button>
+                  );
+                })}
               </div>
               <button
                 type="button"
+                aria-label={lightEnabled ? "关闭聚光灯" : "开启聚光灯"}
+                aria-pressed={lightEnabled}
                 title={lightEnabled ? "关闭聚光灯" : "开启聚光灯"}
                 onClick={() => setLightEnabled((v) => !v)}
-                className={`grid size-6 place-items-center rounded-full border border-white/12 transition-colors ${
+                className={`ud-hero-pill grid size-7 place-items-center rounded-full border border-white/14 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
                   lightEnabled
-                    ? "bg-white/14 text-amber-200 hover:bg-white/22"
-                    : "bg-black/25 text-white/45 hover:text-white/80"
+                    ? "bg-white/16 text-amber-200 hover:bg-white/24"
+                    : "bg-black/38 text-white/60 hover:text-white/90"
                 }`}
               >
-                <Sun size={12} />
+                <Sun size={13} aria-hidden="true" />
               </button>
             </div>
           </div>
 
-          {/* Crisp Title (Low Text Density) */}
+          {/* Crisp Title & Concise Project Description */}
           <div className="max-w-[540px] space-y-1.5">
             <h1 className="text-[23px] font-semibold leading-[1.26] tracking-[-0.02em] text-white sm:text-[25px]">
               {project?.name || enginesHud?.active_project_name || "项目概览"}
             </h1>
+            {project?.description && (
+              <p className="line-clamp-2 max-w-[58ch] text-[13px] leading-[1.55] text-white/75">
+                {project.description}
+              </p>
+            )}
           </div>
 
           {/* Clean Action Bar */}
@@ -355,6 +367,7 @@ export default function OverviewStudio({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                data-primary-action="true"
                 data-testid="overview-ai-kickoff-btn"
                 onClick={() => {
                   if (shellMode === "docked") {
@@ -364,9 +377,9 @@ export default function OverviewStudio({
                   }
                   window.dispatchEvent(new CustomEvent("ud:open-ai-kickoff"));
                 }}
-                className="inline-flex h-9 items-center gap-1.5 rounded-[9px] bg-[var(--accent)] px-3.5 text-[12.5px] font-medium text-white shadow-[0_6px_18px_-6px_rgba(0,113,227,0.75)] transition-all hover:bg-[var(--accent-hover)] active:scale-[0.98]"
+                className="inline-flex h-9 items-center gap-1.5 rounded-[9px] bg-[var(--accent)] px-3.5 text-[12.5px] font-medium text-white shadow-[0_6px_18px_-6px_rgba(0,113,227,0.75)] transition-all hover:bg-[var(--accent-hover)] active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-[#0f141c]"
               >
-                <Sparkles size={14} />
+                <Sparkles size={14} aria-hidden="true" />
                 <span>AI 启动项目</span>
               </button>
               <button
@@ -378,29 +391,29 @@ export default function OverviewStudio({
                     label: "加载示范案例",
                   })
                 }
-                className="inline-flex h-9 items-center gap-1.5 rounded-[9px] border border-white/15 bg-white/10 px-3.5 text-[12.5px] font-medium text-white backdrop-blur-md transition-all hover:bg-white/16 active:scale-[0.98]"
+                className="ud-hero-pill inline-flex h-9 items-center gap-1.5 rounded-[9px] border border-white/18 bg-white/12 px-3.5 text-[12.5px] font-medium text-white transition-all hover:bg-white/18 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-1 focus-visible:ring-offset-[#0f141c]"
               >
-                <Play size={13} />
+                <Play size={13} aria-hidden="true" />
                 <span>长春示范库</span>
               </button>
               <button
                 type="button"
                 onClick={() => navigateToStudio(next)}
-                className="inline-flex h-9 items-center gap-1.5 rounded-[9px] border border-white/12 bg-white/[0.04] px-3 text-[12.5px] font-medium text-white/85 transition-all hover:border-white/25 hover:bg-white/10 hover:text-white"
+                className="ud-hero-pill inline-flex h-9 items-center gap-1.5 rounded-[9px] border border-white/14 bg-white/[0.06] px-3 text-[12.5px] font-medium text-white/90 transition-all hover:border-white/25 hover:bg-white/12 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-1 focus-visible:ring-offset-[#0f141c]"
               >
                 <span>继续作业</span>
-                <ArrowRight size={13} />
+                <ArrowRight size={13} aria-hidden="true" />
               </button>
             </div>
 
-            <div className="flex items-center gap-1.5 rounded-full border border-white/14 bg-black/35 px-2.5 py-1 text-[11.5px] text-white/85 backdrop-blur-md">
+            <div className="ud-hero-pill flex items-center gap-1 rounded-full border border-white/16 bg-black/45 p-0.5 text-[11.5px] text-white/88">
               <button
                 type="button"
                 data-testid="overview-start-tour-btn"
                 onClick={() => startTour(0)}
-                className="inline-flex items-center gap-1 transition-colors hover:text-white"
+                className="inline-flex h-7 items-center gap-1 rounded-full px-2.5 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               >
-                <Compass size={13} />
+                <Compass size={13} aria-hidden="true" />
                 <span>分步教程</span>
               </button>
               <span aria-hidden="true" className="text-white/25">|</span>
@@ -408,9 +421,9 @@ export default function OverviewStudio({
                 type="button"
                 data-testid="overview-open-guide-btn"
                 onClick={() => setGuideOpen(true)}
-                className="inline-flex items-center gap-1 transition-colors hover:text-white"
+                className="inline-flex h-7 items-center gap-1 rounded-full px-2.5 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               >
-                <BookOpen size={13} />
+                <BookOpen size={13} aria-hidden="true" />
                 <span>使用说明</span>
               </button>
             </div>
@@ -466,25 +479,25 @@ export default function OverviewStudio({
                 onClick={() => navigateToStudio(studio.id)}
                 className="ud-studio-card group relative flex aspect-[16/10] w-full flex-col justify-between overflow-hidden rounded-[14px] border border-black/10 bg-[#12161f] p-3 text-left text-white shadow-[0_6px_18px_-10px_rgba(15,23,42,0.35)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               >
-                {/* Full-Bleed Studio Visual Preview */}
+                {/* Full-Bleed Studio Visual Preview (Content-only Canvas Crop, No Blur in Content Layer) */}
                 <img
                   src={meta.preview}
-                  alt={studio.title}
+                  alt=""
+                  aria-hidden="true"
                   loading="lazy"
                   decoding="async"
-                  className="ud-studio-card-media pointer-events-none absolute inset-0 h-full w-full object-cover object-center opacity-88"
+                  className="ud-studio-card-media pointer-events-none absolute inset-0 h-full w-full object-cover object-center opacity-90"
                 />
-                {/* Editorial Dark Gradient Scrim for Crisp Legibility */}
+                {/* Editorial Dark Gradient Scrim Ensuring >= 9.5:1 Text Contrast */}
                 <div
                   aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 z-[1] bg-gradient-to-t from-black/85 via-black/32 to-black/18 transition-opacity duration-200 group-hover:from-black/80"
+                  className="pointer-events-none absolute inset-0 z-[1] bg-gradient-to-t from-black/92 via-black/48 to-black/14 transition-opacity duration-200 group-hover:from-black/88"
                 />
 
-                {/* Top Row: Frosted Index Badge + Progress Pill */}
+                {/* Top Row: Opaque High-Contrast Icon + Status Chip & Action Arrow */}
                 <div className="relative z-10 flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/42 px-2 py-0.5 text-[10.5px] font-semibold text-white/92 backdrop-blur-md">
-                    <StudioIcon size={11} className="text-white/85" />
-                    <span className="ud-tabular">{String(index + 1).padStart(2, "0")}</span>
+                  <span className="ud-card-badge inline-flex h-6 items-center gap-1.5 rounded-full border border-white/18 bg-[#0d1117]/82 px-2 text-white/92">
+                    <StudioIcon size={11.5} aria-hidden="true" />
                     <StatusDot
                       status={studio.status}
                       label={
@@ -496,24 +509,37 @@ export default function OverviewStudio({
                       }
                     />
                   </span>
-                  <span className="ud-tabular rounded-full border border-white/14 bg-black/42 px-2 py-0.5 text-[10.5px] font-medium text-white/88 backdrop-blur-md">
-                    {studio.id === "diagnosis" && !steps ? "待核验" : `${studioPct}%`}
+                  <span className="ud-card-badge grid size-7 shrink-0 place-items-center rounded-[8px] border border-white/22 bg-[#0d1117]/78 text-white transition-colors duration-150 group-hover:border-white/50 group-hover:bg-[var(--accent)]">
+                    <ArrowRight size={13} aria-hidden="true" className="transition-transform duration-150 group-hover:translate-x-0.5" />
                   </span>
                 </div>
 
-                {/* Bottom Row: Title + Minimal Tag + Square Action Arrow */}
-                <div className="relative z-10 flex items-end justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="truncate text-[14px] font-semibold tracking-[-0.01em] text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.6)]">
+                {/* Bottom Row: Index + Title + Visible Scoped Diagnosis Evidence / Tag */}
+                <div className="relative z-10 min-w-0">
+                  <div className="flex items-baseline gap-1.5">
+                    <span className="ud-tabular shrink-0 text-[11px] font-semibold text-white/78">
+                      {String(index + 1).padStart(2, "0")}
+                    </span>
+                    <span className="truncate text-[14px] font-semibold tracking-[-0.01em] text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.65)]">
                       {studio.title}
-                    </div>
-                    <div className="mt-0.5 truncate text-[10.5px] text-white/75">
-                      {meta.tag}
-                    </div>
+                    </span>
                   </div>
-                  <span className="grid size-7 shrink-0 place-items-center rounded-[8px] border border-white/22 bg-white/12 text-white backdrop-blur-md transition-all duration-150 group-hover:border-white/45 group-hover:bg-[var(--accent)] group-hover:text-white">
-                    <ArrowRight size={13} className="transition-transform duration-150 group-hover:translate-x-0.5" />
-                  </span>
+                  <div className="mt-0.5 flex items-center truncate text-[11px]">
+                    <span className="ud-tabular shrink-0 font-semibold text-white/92">
+                      {studio.id === "diagnosis" && !steps ? "进度待核验" : `${studioPct}%`}
+                    </span>
+                    {studio.id === "diagnosis" ? (
+                      steps ? (
+                        <span className="truncate text-white/82 before:mx-1.5 before:text-white/45 before:content-['·']">
+                          {steps["04"].reason} · {steps["05"].reason}
+                        </span>
+                      ) : null
+                    ) : (
+                      <span className="truncate text-white/78 before:mx-1.5 before:text-white/45 before:content-['·']">
+                        {meta.tag}
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 {/* Bottom 2px Hairline Progress Bar */}
@@ -547,7 +573,7 @@ export default function OverviewStudio({
             ) : (
               <button
                 type="button"
-                className="text-[12.5px] font-medium text-[var(--accent)] hover:underline"
+                className="rounded-sm text-[12.5px] font-medium text-[var(--accent)] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                 onClick={() => navigateToStage("04")}
               >
                 待计算 →
@@ -567,7 +593,7 @@ export default function OverviewStudio({
             {lockedTargetPlot ? (
               <button
                 type="button"
-                className="truncate text-[var(--accent)] hover:underline"
+                className="max-w-full truncate rounded-sm text-[var(--accent)] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                 onClick={() => navigateToStage("05")}
               >
                 {lockedTargetPlot.name}
@@ -575,7 +601,7 @@ export default function OverviewStudio({
             ) : (
               <button
                 type="button"
-                className="text-[12.5px] font-medium text-[var(--accent)] hover:underline"
+                className="rounded-sm text-[12.5px] font-medium text-[var(--accent)] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                 onClick={() => navigateToStage("05")}
               >
                 前往锁定 →

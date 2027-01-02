@@ -174,6 +174,7 @@ export function WorkspaceHeader() {
           type="button"
           data-testid="header-back-home"
           aria-label="返回主页"
+          aria-current={activeStudio === "overview" ? "page" : undefined}
           title={activeStudio === "overview" ? "当前位于主页（点击回到项目概览）" : "返回项目主页"}
           onClick={() => navigateToStudio("overview")}
           className={
@@ -183,11 +184,11 @@ export function WorkspaceHeader() {
           }
         >
           {activeStudio === "overview" ? (
-            <Home size={14} />
+            <Home size={14} aria-hidden="true" />
           ) : (
             <>
-              <ArrowLeft size={12} className="transition-transform duration-150 group-hover:-translate-x-0.5" />
-              <Home size={12} />
+              <ArrowLeft size={12} aria-hidden="true" className="transition-transform duration-150 group-hover:-translate-x-0.5" />
+              <Home size={12} aria-hidden="true" />
               <span>返回主页</span>
             </>
           )}
