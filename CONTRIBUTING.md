@@ -46,6 +46,15 @@ git diff --check
 
 文档检查器覆盖指定入口与公开说明，无法验证外部 URL 和所有锚点。严格扫描会遍历磁盘文件，包含部分 Git 忽略项。发布前应对实际分发目录再次扫描。
 
+## 版本与热更新发布策略
+
+- **纯三段语义化版本（`MAJOR.MINOR.PATCH`，永久禁止 `-hot.N` 后缀）**：
+  - 普通修复、界面打磨或增量功能 → `PATCH + 1`（例如 `7.4.1 → 7.4.2`）；
+  - 重大功能更新 → `MINOR + 1`、`PATCH = 0`（例如 `7.4.x → 7.5.0`）；
+  - 跨代里程碑或破坏性架构调整 → `MAJOR + 1`、`MINOR = PATCH = 0`（例如 `7.x.x → 8.0.0`）。
+- **热更新始终优先（解耦 `MIN_SHELL_VERSION`）**：[src/__version__.py](src/__version__.py) 中的 `MIN_SHELL_VERSION`（当前 `"7.4.0"`）与 `__version__` 独立维护。**只有 Electron 外壳（`main.cjs`/`preload.cjs`）或 Python 运行时发生破坏性变更时才允许上调 `MIN_SHELL_VERSION`**，确保普通/次版本/主版本迭代默认通过热更新无感升级而无需用户重装安装器。
+- **发布工作流约束**：[Release 工作流](.github/workflows/release.yml) 强制校验 `bundle_version == __version__` 且为纯三段 `X.Y.Z`；桌面端 [hotUpdater.cjs](desktop/electron/hotUpdater.cjs) 仅对旧客户端遗留的 `-hot.N` 本地记录保持只读兼容。
+
 ## 提交内容
 
 - 提供问题、复现步骤、修改范围、验证结果与已知限制。界面修改附当前构建截图，注明工程类型和操作路径，遮去账号与个人路径。

@@ -4,7 +4,12 @@
 
 这里记录源码变化。安装器与补丁的可用版本请在发布页逐项核对。
 
-## 7.4.1 · 当前源码（平台级 AI Harness、安全 Markdown 渲染、红线闭环与零 JSON 规划数据体验）
+## 7.4.2 · 当前源码（纯三段语义化版本热更新与解耦最低壳版本）
+
+- **永久退役 `-hot.N` 后缀，统一纯三段 SemVer（`MAJOR.MINOR.PATCH`）**　普通修复与体验优化递增 `PATCH`（如 `7.4.1 → 7.4.2`），重大功能更新递增 `MINOR` 并归零 `PATCH`（`7.5.0`），跨代突破递增 `MAJOR`（`8.0.0`）；[Release 工作流](.github/workflows/release.yml)强制校验 `bundle_version == __version__` 且仅接受纯 `X.Y.Z`，同时桌面端 `hotUpdater.cjs` 保持对历史 `-hot.N` 本地记录的平滑向上兼容。
+- **解耦 `MIN_SHELL_VERSION` 与热更新优先策略**　在 [src/__version__.py](src/__version__.py) 中将 `MIN_SHELL_VERSION = "7.4.0"` 与 `__version__` 彻底解耦，仅在 Electron 外壳或 Python 运行时出现破坏性变更时才上调最低壳版本；同时补齐 `hot-only` 发版在 CAS 架构下回退校验根路径 `UltimateDESIGN-Installer.exe` 的清单元数据逻辑，确保所有既有 `7.4.0+` 客户端无缝通过轻量热更新升级。
+
+## 7.4.1（平台级 AI Harness、安全 Markdown 渲染、红线闭环与零 JSON 规划数据体验）
 
 - **平台级 AI Harness 工作流图与前置闭环**　新增 7 阶段里程碑有向无环图（`M0_PROJECT` → `M6_AIGC_DELIVERY`）、`/api/v1/system/project-readiness` 实时工程就绪接口与每轮 Token 有界工作区状态注入；当工具前置条件未满足时，自动返回结构化 `PREREQUISITE_UNMET`、可操作阻断卡片（`ActionableBlockerCard`）与 SSE `ui_action` / `interactive_card` 引导，不再输出死胡同纯文本报错；同时新增 `workspace_write` 分级权限策略与 5 个平台级引导工具包（地名地理编码推荐红线、确认预设红线、合规知识检索、界面跳转与 AIGC 画室直通）。
 - **安全 Markdown 渲染、工具结果摘要与全界面一致性**　AI 助手与停靠规划智能体统一升级为 `react-markdown` + `remark-gfm` 安全 Markdown 渲染（零 `dangerouslySetInnerHTML`，严格协议白名单），新增人类可读工具调用摘要卡片（`ToolResultSummary`）、可点击 UI 动作总线（`uiActionBus`）、UrbanDraw 文本模型目录更新与真实 Thinking / Token 用量实时呈现。

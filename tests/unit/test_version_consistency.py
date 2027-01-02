@@ -24,5 +24,16 @@ def test_versions_are_consistent_across_manifests():
     assert electron_lock["packages"][""]["version"] == __version__
     assert frontend_pkg["version"] == __version__
     assert citation_match is not None and citation_match.group(1) == __version__
+    assert re.fullmatch(r"\d+\.\d+\.\d+", __version__) is not None
     assert re.fullmatch(r"\d+\.\d+\.\d+", MIN_SHELL_VERSION) is not None
     assert tuple(int(p) for p in MIN_SHELL_VERSION.split(".")) <= tuple(int(p) for p in __version__.split("."))
+
+
+def test_release_workflow_enforces_pure_semver_without_hot_suffix():
+    workflow_text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    assert "$SHELL_VERSION-hot." not in workflow_text
+    assert '"$SHELL_VERSION"-hot.*' not in workflow_text
+    assert 'if [ -z "$BVER" ]; then BVER="$SHELL_VERSION"; fi' in workflow_text
+    assert '[[ "$BVER" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]]' in workflow_text
+    assert 'test "$BVER" = "$SHELL_VERSION"' in workflow_text
+    assert "MIN_SHELL_VERSION" in workflow_text

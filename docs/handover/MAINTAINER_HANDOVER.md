@@ -11,9 +11,11 @@
 | Electron 主进程、预加载桥、登录协议、运行时或新依赖 | 完整 Windows x64 安装器 | 安装启动、资源路径、服务、登录与升级 |
 | 分发可读源码 | 源码骨架或学生目录 | 文件清单、媒体、数据量、隐私和可运行性 |
 
-### 版本核对
+### 版本号与热更新规则（纯三段 SemVer + 解耦最低壳版本）
 
-比对 [Python 版本](../../src/__version__.py)、[项目元数据](../../pyproject.toml)、[前端包](../../desktop/frontend/package.json)和 [Electron 包](../../desktop/electron/package.json)。检查相应锁文件。区分应用版本、外壳版本、补丁版本和发布标签。发布成功后再向用户说明可下载的附件。
+- **统一纯三段 SemVer（`MAJOR.MINOR.PATCH`，永久禁用 `-hot.N` 后缀）**：普通修复与增量功能递增 `PATCH`（如 `7.4.1 → 7.4.2`），重大功能递增 `MINOR`（`7.5.0`），跨代突破递增 `MAJOR`（`8.0.0`）。热更新包版本（`bundleVersion`）必须与 `__version__` 一致（例如 `7.4.2`），不再追加 `-hot.N`。
+- **解耦 `MIN_SHELL_VERSION`**：[src/__version__.py](../../src/__version__.py) 单独维护 `MIN_SHELL_VERSION`（当前 `"7.4.0"`）。仅当 Electron 主进程/预加载桥或 Python 运行时出现破坏性变更时才上调该值；常规版本递增保持 `MIN_SHELL_VERSION` 不变，确保既有客户端全部走热更新而非弹窗要求重装安装器。
+- **清单同步核对**：比对 [Python 版本](../../src/__version__.py)、[项目元数据](../../pyproject.toml)、[前端包](../../desktop/frontend/package.json)、[Electron 包](../../desktop/electron/package.json)及其锁文件与 [CITATION.cff](../../CITATION.cff)。发布成功后再向用户说明可下载的附件。
 
 ### 本地构建
 
@@ -32,13 +34,13 @@ npm --prefix desktop/electron ci
 
 独立精简桌面运行时包由 [runtime_pack.py](../../tools/runtime_pack.py) 根据 `requirements.lock.txt` 与桌面排除列表（剔除零后端引用的旧版 Streamlit/Plotly/PyDeck/测试包，完整校验保留 `markitdown`/`fitz`/`jieba`/`sklearn` 与 15 包 / 88 工具）生成确定性 `runtimeId`（如 `py313-desktop-win64-1cbf58d18eb5`），以 Zstd-19 压至约 **320 MB**（`.tar.zst`），仅在依赖变更时由 `release.yml` 重建并同步至阿里云北京 OSS（`releases/runtime/`）与 GitHub 预发布回退标签（`runtime-<runtimeId>`）。OSS 清理严格遵循**引用计数安全 GC**（仅删除不再被现役清单引用的孤立旧层，绝不因新版本自然超过 1 GB 而丢弃现役文件）。当前文档复制范围包含根目录 `LICENSE`、`SKILLS.md`、文档索引、现状页、`handover/` 和 `practitioner/`。
 
-[增量打包脚本](../../tools/build_hot_bundle.py)读取已有前端构建，以下是本地试包参数示例，版本号仅示意。
+[增量打包脚本](../../tools/build_hot_bundle.py)读取已有前端构建，默认直接读取 `src/__version__.py` 的 `__version__` 与 `MIN_SHELL_VERSION`（纯三段 SemVer，不再使用 `-hot.N` 后缀），以下是本地试包参数示例：
 
 ```powershell
-.\.venv\Scripts\python.exe tools/build_hot_bundle.py --bundle-version 7.3.0-hot.1 --min-shell-version 7.3.0 --out-dir output/hot-check
+.\.venv\Scripts\python.exe tools/build_hot_bundle.py --bundle-version 7.4.2 --min-shell-version 7.4.0 --out-dir output/hot-check
 ```
 
-检查 `UltimateDESIGN-HotUpdate-*.zip`、`hot-update-manifest.json`、包内元数据、下载地址与 SHA-256。清单默认将阿里云北京 OSS（`https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/<tag>/...`）写入主字段 `hotBundleUrl` / `installerUrl`，同时将 GitHub Releases 写入 `hotBundleMirrors` / `installerMirrors` 作为自动回退备用源（如需临时改为仅 GitHub 主源，可传 `--download-base-url github`）。默认排除片头媒体，确需更新时加 `--include-intro`。补丁包含前端资源和部分工作区文件，不能更换 Electron 主进程或嵌入 Python 环境。最低外壳版本应按实际依赖确定。工作流调用构建脚本时已自动对齐当前壳版本，发布前核对生成值。
+检查 `UltimateDESIGN-HotUpdate-*.zip`、`hot-update-manifest.json`、包内元数据、下载地址与 SHA-256。清单默认将阿里云北京 OSS（`https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/<tag>/...`）写入主字段 `hotBundleUrl` / `installerUrl`，同时将 GitHub Releases 写入 `hotBundleMirrors` / `installerMirrors` 作为自动回退备用源（如需临时改为仅 GitHub 主源，可传 `--download-base-url github`）。默认排除片头媒体，确需更新时加 `--include-intro`。补丁包含前端资源和部分工作区文件，不能更换 Electron 主进程或嵌入 Python 环境。最低外壳版本由 `src/__version__.py` 中的 `MIN_SHELL_VERSION` 统一控制（发布工作流默认读取该常量，亦可通过 `min_shell_version` 输入显式覆盖），发布前核对生成值。
 
 ### 同步发布产物到阿里云北京 OSS（国内直连源）
 
@@ -68,7 +70,7 @@ $env:OSS_ACCESS_KEY_SECRET = "<your-ak-secret>"
 | 手动 `runtime-only` | 否 | 否 | 否 | 强制重建并发布 Zstd-19 运行时包到 OSS + GitHub |
 | 手动 `sync-oss-only` | 否 | 否 | 否 | 跳过 |
 
-手动构建可将 `tag` 留空（自动对齐当前壳版本），默认开启 `publish_to_release=true` 由 GitHub Actions 节点在 OSS 同步与 `cas_pack.py --check-only` 核验通过后直接推送至对应 GitHub Release（自动跳过 GitHub 已存在的未变 `.tar.zst` 层），无需本地二次上传。手动设置 `bundle_version` 可避免将标签文本误用为补丁版本。
+手动构建可将 `tag`、`bundle_version`、`min_shell_version` 留空（自动对齐 `v<__version__>`、纯三段 `<__version__>` 与 `MIN_SHELL_VERSION`），默认开启 `publish_to_release=true` 由 GitHub Actions 节点在 OSS 同步与 `cas_pack.py --check-only` 核验通过后直接推送至对应 GitHub Release（自动跳过 GitHub 已存在的未变 `.tar.zst` 层），无需本地二次上传。
 
 ## 发布前后核对
 

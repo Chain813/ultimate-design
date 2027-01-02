@@ -624,3 +624,13 @@ test("downloadAndStageFullInstaller enforces SHA-256 + MZ header, resumes via HT
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("pure 3-part SemVer hot-updates compare cleanly above legacy -hot.N and base shells", () => {
+  assert.ok(hotUpdater.compareVersions("7.4.2", "7.4.1-hot.2") > 0);
+  assert.ok(hotUpdater.compareVersions("7.4.2", "7.4.0-hot.10") > 0);
+  assert.ok(hotUpdater.compareVersions("7.4.2", "7.4.1") > 0);
+  assert.ok(hotUpdater.compareVersions("7.4.2", "7.4.0") > 0);
+  assert.equal(hotUpdater.compareVersions("7.4.2", "7.4.2"), 0);
+  assert.equal(hotUpdater.shellSatisfiesMin("7.4.0", "7.4.0"), true);
+  assert.equal(hotUpdater.shellSatisfiesMin("7.4.1", "7.4.0"), true);
+});
