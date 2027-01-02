@@ -77,7 +77,6 @@ STUDENT_ROOT_FILES = {
     "README_EN.md",
     "SECURITY.md",
     "SKILLS.md",
-    "app.py",
     "pyproject.toml",
     "requirements.lock.txt",
     "run_desktop.py",
@@ -86,13 +85,11 @@ STUDENT_ROOT_FILES = {
 
 STUDENT_ALLOWED_TOP_DIRS = {
     ".github",
-    ".streamlit",
     "assets",
     "config",
     "data",
     "desktop",
     "docs",
-    "pages",
     "scripts",
     "src",
     "static",
@@ -218,9 +215,6 @@ def _is_student_file_allowed(rel_posix: str) -> bool:
         return False
 
     if rel_posix.startswith("tools/archive/") and rel_posix not in STUDENT_ARCHIVE_ALLOWLIST:
-        return False
-
-    if rel_posix.startswith(".streamlit/") and rel_posix != ".streamlit/config.toml":
         return False
 
     if rel_posix.startswith("data/projects/"):

@@ -1,9 +1,4 @@
-"""Dual-mode runtime adapter bridging Streamlit and Desktop FastAPI Sidecar.
-
-This module decouples all 29 domain engines, config loaders, and workflow buses
-from Streamlit's global runtime while preserving 100% backward compatibility with
-existing Streamlit pages and all 361 pytest tests.
-"""
+"""Project-scoped state, ContextVar binding, and LRU+TTL cache runtime for Desktop Sidecar."""
 
 from __future__ import annotations
 
@@ -14,7 +9,6 @@ from contextvars import ContextVar
 import functools
 import hashlib
 import pickle
-import sys
 import threading
 import time
 from typing import Any, TypeVar
@@ -28,32 +22,6 @@ _BOUND_PROJECT_ID: ContextVar[str | None] = ContextVar("bound_project_id", defau
 _PROJECT_STATES: dict[str, dict[str, Any]] = {DEFAULT_PROJECT_ID: {}}
 _DATA_CACHES: list[_MemoryCache] = []
 _RESOURCE_CACHES: list[_MemoryCache] = []
-
-
-def is_streamlit_runtime() -> bool:
-    """Return True only when running inside an active Streamlit ScriptRunContext."""
-    if "streamlit" not in sys.modules:
-        return False
-    try:
-        from streamlit.runtime.scriptrunner import get_script_run_ctx
-
-        return get_script_run_ctx(suppress_warning=True) is not None
-    except Exception:
-        return False
-
-
-def _get_st_session_state() -> Any | None:
-    """Safely return st.session_state if streamlit is imported and accessible."""
-    # A worker bound to a submitted project must not read or write the foreground session.
-    if _BOUND_PROJECT_ID.get() is not None:
-        return None
-    st_mod = sys.modules.get("streamlit")
-    if st_mod is None:
-        return None
-    try:
-        return getattr(st_mod, "session_state", None)
-    except Exception:
-        return None
 
 
 def get_active_project_id() -> str:
@@ -96,14 +64,7 @@ def _current_project_dict() -> dict[str, Any]:
 
 
 def get_state(key: str, default: Any = None) -> Any:
-    """Read state key from Streamlit session_state (if present) or desktop project store."""
-    st_state = _get_st_session_state()
-    if st_state is not None:
-        try:
-            if key in st_state:
-                return st_state[key]
-        except Exception:
-            pass
+    """Read state key from the active project store."""
     with _LOCK:
         pdict = _current_project_dict()
         if key in pdict:
@@ -112,46 +73,26 @@ def get_state(key: str, default: Any = None) -> Any:
 
 
 def set_state(key: str, value: Any) -> Any:
-    """Write state key to both desktop project store and Streamlit session_state (if accessible)."""
+    """Write state key to the active project store."""
     with _LOCK:
         _current_project_dict()[key] = value
-    st_state = _get_st_session_state()
-    if st_state is not None:
-        try:
-            st_state[key] = value
-        except Exception:
-            pass
     return value
 
 
 def delete_state(key: str, default: Any = None) -> Any:
-    """Delete state key from both desktop project store and Streamlit session_state."""
+    """Delete state key from the active project store."""
     val = default
     with _LOCK:
         pdict = _current_project_dict()
         if key in pdict:
             val = pdict.pop(key)
-    st_state = _get_st_session_state()
-    if st_state is not None:
-        try:
-            if key in st_state:
-                val = st_state.pop(key)
-        except Exception:
-            pass
     return val
 
 
 class StateProxy:
-    """Dict-like and attribute-like proxy drop-in compatible with `st.session_state`."""
+    """Dict-like and attribute-like proxy scoped to the active project."""
 
     def __getitem__(self, key: str) -> Any:
-        st_state = _get_st_session_state()
-        if st_state is not None:
-            try:
-                if key in st_state:
-                    return st_state[key]
-            except Exception:
-                pass
         with _LOCK:
             pdict = _current_project_dict()
             if key in pdict:
@@ -169,13 +110,6 @@ class StateProxy:
     def __contains__(self, key: object) -> bool:
         if not isinstance(key, str):
             return False
-        st_state = _get_st_session_state()
-        if st_state is not None:
-            try:
-                if key in st_state:
-                    return True
-            except Exception:
-                pass
         with _LOCK:
             return key in _current_project_dict()
 
@@ -214,24 +148,10 @@ class StateProxy:
     def clear(self) -> None:
         with _LOCK:
             _current_project_dict().clear()
-        st_state = _get_st_session_state()
-        if st_state is not None:
-            try:
-                st_state.clear()
-            except Exception:
-                pass
 
     def to_dict(self) -> dict[str, Any]:
         with _LOCK:
-            merged = dict(_current_project_dict())
-        st_state = _get_st_session_state()
-        if st_state is not None:
-            try:
-                for k, v in st_state.items():
-                    merged[k] = v
-            except Exception:
-                pass
-        return merged
+            return dict(_current_project_dict())
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):
@@ -295,14 +215,14 @@ class _MemoryCache:
             self._store.clear()
 
 
-def _build_dual_cache_decorator(
+def _build_cache_decorator(
     registry: list[_MemoryCache],
     *dargs: Any,
     ttl: float | int | None = None,
     max_entries: int = 256,
     **dkwargs: Any,
 ) -> Any:
-    """Construct a decorator that works both in desktop mode and Streamlit mode."""
+    """Construct a project-scoped memoization decorator."""
 
     def _decorate(func: F) -> F:
         mem_cache = _MemoryCache(ttl=ttl, max_entries=max_entries)
@@ -322,13 +242,13 @@ def _build_dual_cache_decorator(
 
 
 def cache_data(*dargs: Any, ttl: float | int | None = None, max_entries: int = 256, **dkwargs: Any) -> Any:
-    """Environment-agnostic replacement for `@st.cache_data`."""
-    return _build_dual_cache_decorator(_DATA_CACHES, *dargs, ttl=ttl, max_entries=max_entries, **dkwargs)
+    """Project-scoped LRU + TTL data cache decorator."""
+    return _build_cache_decorator(_DATA_CACHES, *dargs, ttl=ttl, max_entries=max_entries, **dkwargs)
 
 
 def cache_resource(*dargs: Any, ttl: float | int | None = None, max_entries: int = 128, **dkwargs: Any) -> Any:
-    """Environment-agnostic replacement for `@st.cache_resource`."""
-    return _build_dual_cache_decorator(_RESOURCE_CACHES, *dargs, ttl=ttl, max_entries=max_entries, **dkwargs)
+    """Project-scoped LRU + TTL resource cache decorator."""
+    return _build_cache_decorator(_RESOURCE_CACHES, *dargs, ttl=ttl, max_entries=max_entries, **dkwargs)
 
 
 cache_data.clear = lambda: [c.clear() for c in list(_DATA_CACHES)]  # type: ignore[attr-defined]
@@ -336,7 +256,7 @@ cache_resource.clear = lambda: [c.clear() for c in list(_RESOURCE_CACHES)]  # ty
 
 
 def clear_all_caches() -> None:
-    """Flush all in-memory data/resource caches and Streamlit caches if imported."""
+    """Flush all registered in-memory data and resource caches."""
     with _LOCK:
         data_list = list(_DATA_CACHES)
         res_list = list(_RESOURCE_CACHES)
@@ -344,12 +264,3 @@ def clear_all_caches() -> None:
         c.clear()
     for c in res_list:
         c.clear()
-    st_mod = sys.modules.get("streamlit")
-    if st_mod is not None:
-        for attr in ("cache_data", "cache_resource"):
-            try:
-                target = getattr(st_mod, attr, None)
-                if target is not None and hasattr(target, "clear"):
-                    target.clear()
-            except Exception:
-                pass

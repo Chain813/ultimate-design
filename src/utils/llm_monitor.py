@@ -9,7 +9,7 @@ from threading import RLock
 import time
 
 from src.core.runtime_adapter import (
-    bind_project, get_active_project_id, get_bound_project_id, get_state, is_streamlit_runtime, set_state,
+    bind_project, get_active_project_id, get_state, set_state,
 )
 from src.utils.provider_usage import MAX_COUNTER, MODALITIES, ProviderUsage
 
@@ -27,16 +27,12 @@ _FIELDS = ("input_tokens", "output_tokens", "total_tokens", "thought_tokens", "c
 def metrics_scope() -> tuple:
     """Capture opaque scope at submission, before a stream or background task can outlive its project."""
     with _LOCK:
-        session = None
-        if not get_bound_project_id() and is_streamlit_runtime():
-            import streamlit as st
-            session = st.session_state.setdefault(_SCOPE_KEY, object())
         with bind_project(get_active_project_id()):
             marker = get_state(_SCOPE_KEY)
             if type(marker) is not object:
                 marker = object()
                 set_state(_SCOPE_KEY, marker)
-        return marker, session
+        return (marker,)
 
 
 def record_call(*, scope: tuple, model: str, provider: str, streamed: bool, latency: float,

@@ -18,9 +18,7 @@ PACKAGE_IMPORT_NAMES = {
     "python-pptx": "pptx",
     "PyYAML": "yaml",
     "scikit-learn": "sklearn",
-    "streamlit-folium": "streamlit_folium",
     "webdriver-manager": "webdriver_manager",
-    "pywebview": "webview",
     "pytest-xdist": "xdist",
 }
 
@@ -67,28 +65,18 @@ def main():
 
     print("\n[3/3] Checking critical data files...")
     critical_files = [
-        "app.py",
-        "pages/01_全息空间诊断与数据沙盘.py",
-        "pages/02_多主体博弈与空间AIGC工坊.py",
-        "pages/03_数字图则与工程交付枢纽.py",
-        "src/stages/stage04_diagnosis/page.py",
-        "src/stages/stage07_strategy/page.py",
-        "src/stages/stage08_master_plan/page.py",
-        "src/stages/stage09_systems/page.py",
-        "src/stages/stage10_detail_design/page.py",
-        "src/stages/stage11_implementation/page.py",
-        "src/stages/stage12_guideline/page.py",
-        "src/stages/stage13_outputs/page.py",
-        "src/stages/stage15_aigc/page.py",
-        "src/stages/stage16_skills/page.py",
+        "run_desktop.py",
+        "desktop/backend/main.py",
+        "desktop/backend/routers/system.py",
+        "desktop/backend/routers/site_assets.py",
+        "desktop/backend/routers/diagnosis.py",
+        "desktop/backend/routers/delivery_skills.py",
+        "desktop/backend/harness_core/agent_loop.py",
+        "src/core/spatial_engine_v2.py",
         "src/engines/engine_registry.py",
         "src/engines/spatial_syntax_engine.py",
-        "src/ui/app_shell.py",
-        "src/workflow/city_design_workflow.py",
-        "scripts/fetch_social_sentiment.py",
-        "src/engines/urban_image_segmentation.py",
         "src/utils/geo_transform.py",
-        "assets/datav_bigscreen.html",
+        "data/rag_knowledge.json",
     ]
 
     missing_files = []

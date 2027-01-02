@@ -2,7 +2,7 @@
 
 import inspect
 
-from tools.check_env import check_package, package_import_name
+from tools.check_env import check_package, main, package_import_name
 
 
 def test_package_import_name_known_mapping():
@@ -25,29 +25,21 @@ def test_check_package_missing():
     assert check_package("nonexistent_package_xyz_999") is False
 
 
-def test_critical_files_includes_all_pages():
-    """Verify the critical_files list includes the 3 workbenches, stage modules, and bigscreen."""
+def test_critical_files_cover_desktop_runtime_without_legacy_streamlit():
     import tools.check_env as mod
 
     source = inspect.getsource(mod.main)
-    assert "pages/01_全息空间诊断与数据沙盘.py" in source
-    assert "pages/02_多主体博弈与空间AIGC工坊.py" in source
-    assert "pages/03_数字图则与工程交付枢纽.py" in source
-    assert "src/stages/stage15_aigc/page.py" in source
-    assert "src/stages/stage16_skills/page.py" in source
-    assert "assets/datav_bigscreen.html" in source
+    assert "run_desktop.py" in source
+    assert "desktop/backend/main.py" in source
+    assert "desktop/backend/harness_core/agent_loop.py" in source
+    assert "src/core/spatial_engine_v2.py" in source
+    assert "data/rag_knowledge.json" in source
+    assert "app.py" not in source
+    assert "pages/" not in source
+    assert "src/stages/" not in source
 
 
 def test_main_returns_exit_code():
-    """Verify main() returns an integer exit code (0 or 1)."""
-    from tools.check_env import main
-
-    # In our test env streamlit is mocked, so check_package may error;
-    # we just verify the function is callable and returns int.
-    try:
-        result = main()
-        assert isinstance(result, int)
-        assert result in (0, 1)
-    except (ValueError, ModuleNotFoundError):
-        # Expected when streamlit is mocked in conftest
-        pass
+    result = main()
+    assert isinstance(result, int)
+    assert result in (0, 1)

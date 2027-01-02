@@ -978,13 +978,6 @@ class SpatialEngineV2:
         self.ensure_project_initialized(clean_id)
         set_active_project_id(clean_id, clear_cache=True)
 
-        # Synchronize Streamlit mock/runtime session_state if present so project states stay isolated
-        st_mod = sys.modules.get("streamlit")
-        if st_mod is not None:
-            st_state = getattr(st_mod, "session_state", None)
-            if isinstance(st_state, dict):
-                st_state.clear()
-
         # Restore persisted stage_bus from the project's DuckDB into runtime_state
         persisted_bus = self.load_stage_bus_flat(clean_id)
         set_state("stage_bus", persisted_bus)

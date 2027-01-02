@@ -6,6 +6,8 @@
 
 ## 7.4.3 · 未发布
 
+- 彻底移除 Streamlit 历史代码（`app.py`、`pages/`、`.streamlit/`、`src/ui/`、`src/stages/` 及旧网页守护/预热模块）与 6 项旧网页核心依赖（`streamlit`、`streamlit-folium`、`folium`、`pydeck`、`plotly`、`pywebview`），清理 33 个陈旧测试文件并移除全局 `streamlit` 测试假桩，将 `startup_smoke.py`、`check_env.py` 与 `test_backend_no_streamlit.py` 全面收口至原生桌面与 Harness 架构。
+
 - 中英文首页按城乡规划决策重写。新增[智能体实操](docs/handover/AGENT_GUIDE.md)，把调查、空间预览、人工选择与交付串起来。按实际注册表生成[工具目录](docs/HARNESS_MODULES.md)。
 - 修复设备会话测试污染。自建工程区位图和范围图校验红线来源、修订和实际几何。教学预设需核实后确认。
 - 更新内置教程和会话权限说明。载入历史会话时显示对应权限，提示自动写入范围及云端文本费用。

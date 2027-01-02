@@ -1,8 +1,7 @@
-"""Unit tests for src.core.runtime_adapter dual-mode cache and state layer."""
+"""Unit tests for src.core.runtime_adapter project-scoped cache and state layer."""
 
 from __future__ import annotations
 
-import sys
 import time
 
 import pytest
@@ -14,7 +13,6 @@ from src.core.runtime_adapter import (
     delete_state,
     get_active_project_id,
     get_state,
-    is_streamlit_runtime,
     runtime_state,
     set_active_project_id,
     set_state,
@@ -22,20 +20,13 @@ from src.core.runtime_adapter import (
 
 
 @pytest.fixture(autouse=True)
-def _clean_runtime_adapter(monkeypatch):
+def _clean_runtime_adapter():
     """Ensure clean project ID, caches, and isolated desktop state for each test."""
-    st_mod = sys.modules.get("streamlit")
-    if st_mod is not None and hasattr(st_mod, "session_state"):
-        monkeypatch.setattr(st_mod, "session_state", None, raising=False)
     set_active_project_id("changchun_default", clear_cache=True)
     runtime_state.clear()
     yield
     set_active_project_id("changchun_default", clear_cache=True)
     runtime_state.clear()
-
-
-def test_is_streamlit_runtime_false_in_pytest():
-    assert is_streamlit_runtime() is False
 
 
 def test_cache_data_memoization_and_clear():

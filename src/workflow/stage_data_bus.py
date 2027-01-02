@@ -1,6 +1,6 @@
-"""跨阶段数据总线 —— 统一管理 13 阶段之间的数据传递。
+"""跨阶段数据总线 —— 统一管理各阶段之间的数据传递。
 
-所有阶段产出均存放在 ``st.session_state["stage_bus"]`` 字典中，
+所有阶段产出均存放在活动工程的 ``runtime_state["stage_bus"]`` 与 DuckDB ``stage_bus`` 表中，
 键名格式为 ``"{stage_code}_{key}"``。
 """
 
@@ -9,12 +9,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import sys
 from pathlib import Path
 
 from src.config.paths import get_writable_output_dir
-from src.config.runtime import resolve_path
-from src.core.runtime_adapter import delete_state, get_active_project_id, get_bound_project_id, get_state, runtime_state, set_state
+from src.core.runtime_adapter import get_active_project_id, get_bound_project_id, get_state, runtime_state, set_state
 
 logger = logging.getLogger("ultimateDESIGN")
 
@@ -145,10 +143,6 @@ def _load_cache_from_disk() -> dict:
 
 
 def _bus() -> dict:
-    st_mod = sys.modules.get("streamlit")
-    st_state = getattr(st_mod, "session_state", None) if st_mod is not None else None
-    if not get_bound_project_id() and isinstance(st_state, dict) and "stage_bus" not in st_state:
-        delete_state("stage_bus")
     if "stage_bus" not in runtime_state or not isinstance(get_state("stage_bus"), dict):
         set_state("stage_bus", _load_cache_from_disk())
     return runtime_state["stage_bus"]
@@ -289,28 +283,6 @@ def list_completed_stages() -> list[str]:
     return sorted(codes)
 
 
-def require_upstream(current_stage: str, upstream_stage: str, key: str,
-                     friendly_name: str = "") -> bool:
-    """检查上游阶段数据是否就绪，未就绪时显示阻断提示。
-
-    Returns True if data is available, False if missing (error shown).
-    """
-    if stage_ready(upstream_stage, key):
-        return True
-
-    import streamlit as st
-
-    stage_name = STAGE_MAP.get(upstream_stage, f"Stage {upstream_stage}")
-    data_label = friendly_name or key
-    st.error(
-        f"⛔ **管线前置依赖缺失**\n\n"
-        f"当前阶段 (Stage {current_stage}) 需要来自 **{stage_name}** (Stage {upstream_stage}) "
-        f"的 **{data_label}** 数据。\n\n"
-        f"请先完成 Stage {upstream_stage} 的量化分析，确保数据总线中存在对应产出后再返回本页面。"
-    )
-    return False
-
-
 STAGE_MAP = {
     "00": "数据准备",
     "01": "任务解读",
@@ -328,131 +300,6 @@ STAGE_MAP = {
     "13": "成果表达",
     "15": "AIGC设计推演"
 }
-
-def render_evidence_chain_bar(current_stage: str, required_stages: list[str]):
-    """渲染增强型功能胶囊进度条，支持点击跳转页面。"""
-    import streamlit as st
-
-    completed = list_completed_stages()
-    pills = []
-    for idx, code in enumerate(required_stages):
-        done = code in completed
-        is_current = code == current_stage
-        name = STAGE_MAP.get(code, "未知阶段")
-        
-        import urllib.parse
-        page_slug = urllib.parse.quote(name)
-        
-        cls = "ec-current" if is_current else ("ec-done" if done else "ec-pending")
-        
-        # 构造 HTML
-        label_html = f'<span class="ec-num">{code}</span><span class="ec-divider"></span><span class="ec-name">{name}</span>'
-        pill_html = f'<div class="ec-pill {cls}">{label_html}</div>'
-        pills.append(pill_html)
-        if idx < len(required_stages) - 1:
-            pills.append('<span class="ec-arrow">→</span>')
-
-    # 构造完整的 HTML 并压缩
-    html_container = (
-        f'<div class="evidence-chain evidence-chain-bar">'
-        f'<span style="color:#515154; font-weight:600; font-size:13px; margin-right:4px;">🔗 阶段证据链：</span>'
-        f'{"".join(pills)}</div>'
-    )
-    style_html = """
-        <style>
-        .evidence-chain, .evidence-chain-bar { 
-            display: flex; 
-            align-items: center; 
-            gap: 10px; 
-            margin: 16px 0 24px 0; 
-            flex-wrap: wrap;
-            background: #ffffff;
-            border: 1px solid rgba(0, 0, 0, 0.08);
-            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.03);
-            border-radius: 12px;
-            padding: 10px 16px;
-        }
-        .ec-pill { 
-            display: flex;
-            align-items: center;
-            padding: 4px 12px; 
-            border-radius: 100px; 
-            font-size: 13px; 
-            transition: all 0.2s ease;
-            cursor: default;
-            border: 1px solid transparent;
-            white-space: nowrap;
-        }
-        .ec-num { 
-            font-weight: 800; 
-            opacity: 0.9;
-        }
-        .ec-divider {
-            width: 1px;
-            height: 12px;
-            background: currentColor;
-            margin: 0 8px;
-            opacity: 0.3;
-        }
-        .ec-name { 
-            font-weight: 500;
-        }
-        .ec-arrow {
-            color: #86868b;
-            font-size: 12px;
-        }
-        
-        .ec-done { 
-            background: #ecfdf5; 
-            color: #047857; 
-            border: 1px solid #a7f3d0; 
-            font-weight: 500;
-        }
-        
-        .ec-current { 
-            background: #eff6ff; 
-            color: #0071e3; 
-            border: 1px solid #93c5fd; 
-            font-weight: 600;
-            box-shadow: 0 1px 4px rgba(0, 113, 227, 0.12);
-        }
-        
-        .ec-pending { 
-            background: #f5f5f7; 
-            color: #86868b; 
-            border: 1px solid rgba(0, 0, 0, 0.06); 
-        }
-        </style>
-    """
-    # 强制单行化，防止 Markdown 误解析
-    full_html = "".join(line.strip() for line in (html_container + style_html).split("\n"))
-    st.markdown(full_html, unsafe_allow_html=True)
-
-    # ═══════════════════════════════════════════
-    # AI 规划管线交接说明 (Stage Transition Agent)
-    # ═══════════════════════════════════════════
-    # 排除数据准备阶段 00
-    if current_stage != "00":
-        with st.expander("📋 AI 规划管线交接说明", expanded=False):
-            cache_key = f"transition_summary_{current_stage}"
-            if cache_key not in runtime_state:
-                set_state(cache_key, "")
-                
-            if get_state(cache_key, "") == "":
-                c1, c2 = st.columns([3, 1])
-                with c1:
-                    st.caption("✨ AI 正在自动分析上游所有阶段的产出数据，提炼核心结论与本阶段的设计任务红线。")
-                with c2:
-                    if st.button("🧠 提取并生成行动指南", key=f"btn_transition_{current_stage}", use_container_width=True):
-                        with st.spinner("AI 正在深度解析上游决策链条..."):
-                            summary = generate_stage_transition_summary(current_stage)
-                            set_state(cache_key, summary)
-                            st.rerun()
-            else:
-                st.markdown(get_state(cache_key, ""))
-                if st.button("🔄 重新提取生成", key=f"btn_re_transition_{current_stage}"):
-                    set_state(cache_key, "")
-                    st.rerun()
 
 
 def generate_stage_transition_summary(current_stage: str) -> str:

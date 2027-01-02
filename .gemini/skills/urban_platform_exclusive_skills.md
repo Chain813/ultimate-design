@@ -8,7 +8,7 @@
 
 ## 接手一个任务时
 
-1. 确定所用入口是 Electron、浏览器模式还是历史 Streamlit 页面。记录活动项目、地块、数据来源和问题复现步骤。
+1. 确定所用入口是 Electron 桌面端还是本机浏览器模式。记录活动项目、地块、数据来源和问题复现步骤。
 2. 根据[架构表](../../docs/handover/ARCHITECTURE.md)定位组件、路由和数据层。改动阶段编号前核对[导航表](../../docs/WORKFLOW.md)。
 3. 保留用户已有修改与原始资料。项目切换、重置和导入过程中保持共享 `data/rag_knowledge.json` 不变。不要把用户目录、授权或个人图签写入示例。
 4. 涉及图号时分别核对[制图工具](../../docs/skills/code_drawing_skill.md)和[交付界面](../../docs/practitioner/DELIVERABLES_STANDARDS.md)。模型任务分别检查初始预览、最终结果和失败信息。

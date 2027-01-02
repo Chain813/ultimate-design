@@ -35,13 +35,11 @@
 | 用途 | 入口 |
 | --- | --- |
 | 白模与专题图 | [render_white_model.py](render_white_model.py)、[run_drawing_export.py](run_drawing_export.py)、[rename_atlas_sheets.py](rename_atlas_sheets.py) |
-| 协商与汇报 | [run_real_negotiation.py](run_real_negotiation.py)、[generate_negotiation_infographic.py](generate_negotiation_infographic.py)、[generate_negotiation_replay.py](generate_negotiation_replay.py)、[generate_video_data.py](generate_video_data.py) |
+| 协商与汇报 | [generate_negotiation_infographic.py](generate_negotiation_infographic.py)、[generate_negotiation_replay.py](generate_negotiation_replay.py)、[generate_video_data.py](generate_video_data.py) |
 | 报告与批处理 | [generate_report.py](generate_report.py)、[enhance_report.py](enhance_report.py)、[rebuild_all.py](rebuild_all.py) |
 
 部分脚本会调用模型、读取工作区现有素材或重写图件。先用副本检查小样，授权和费用由实际调用的服务决定。
 
 ## 源码包与历史入口
 
-[package_skeleton.py](package_skeleton.py) 默认生成 `ultimate_design_skeleton.zip`，大文件可能以占位信息代替。`--student` 模式使用单独的白名单和大小限制。**目标必须在仓库之外，脚本会清空已有目录中除 `.git` 之外的内容。** 请使用专门的新目录，避免指向现有项目。检查交付副本的依赖、原生内核、数据、媒体和说明文件。
-
-[legacy/start_streamlit.bat](legacy/start_streamlit.bat) 保留早期网页入口。[run_portable.bat](run_portable.bat) 依赖名为 `gis_ai` 的 Conda 环境及旧文件布局。当前桌面启动使用根目录 [start.bat](../start.bat)。
+[package_skeleton.py](package_skeleton.py) 默认生成 `ultimate_design_skeleton.zip`，大文件可能以占位信息代替。`--student` 模式使用单独的白名单和大小限制。**目标必须在仓库之外，脚本会清空已有目录中除 `.git` 之外的内容。** 请使用专门的新目录，避免指向现有项目。检查交付副本的依赖、原生内核、数据、媒体和说明文件。当前桌面启动统一使用根目录 [start.bat](../start.bat)。

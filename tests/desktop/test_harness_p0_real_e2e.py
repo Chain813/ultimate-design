@@ -88,6 +88,7 @@ def _seed_real_schema_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("UD_SESSION_TOKEN", "test-token")
     monkeypatch.setenv("UD_USER_DATA_DIR", str(tmp_path))
 
+    monkeypatch.setattr(runtime_adapter, "_ACTIVE_PROJECT_ID", PID)
     engine = spatial.SpatialEngineV2(tmp_path / "projects")
     engine.create_project(PID, name="成都真实架构联调片区", city="成都", clone_default=False)
     engine.switch_project(PID)
@@ -95,7 +96,6 @@ def _seed_real_schema_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(spatial, "_ENGINE_SINGLETON", engine)
     monkeypatch.setattr(spatial, "get_spatial_engine_v2", lambda: engine)
     monkeypatch.setattr(r0_scope, "get_spatial_engine_v2", lambda: engine)
-    monkeypatch.setattr(runtime_adapter, "_ACTIVE_PROJECT_ID", PID)
 
     folder = engine._project_dir(PID)
     db = engine._get_connection(PID)

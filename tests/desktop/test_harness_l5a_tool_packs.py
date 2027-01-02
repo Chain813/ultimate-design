@@ -211,7 +211,10 @@ def test_default_registry_catalog_and_mode_windows():
     assert {"momepy", "ladybug_core", "pyswmm"} <= set(enhancers.keys())
 
 
-def test_all_37_tools_honest_missing_data_dual_track_and_workspace_immutability(tmp_path):
+def test_all_37_tools_honest_missing_data_dual_track_and_workspace_immutability(tmp_path, monkeypatch):
+    from src.core import runtime_adapter
+
+    monkeypatch.setattr(runtime_adapter, "_ACTIVE_PROJECT_ID", runtime_adapter.get_active_project_id())
     engine, folder = _seed_realistic_project(tmp_path)
     ws_path = folder / "workspace.duckdb"
     engine._connections.pop(PID).close()

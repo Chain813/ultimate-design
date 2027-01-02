@@ -76,4 +76,4 @@
 - 新增页签时同步路由、类型、导航、键盘操作、帮助和测试。工作室顺序与接口所属模块不同，例如阶段 09 在「空间规划」，接口位于 `delivery`。
 - [路径配置](../../src/config/paths.py)区分程序资源和可写数据。[运行根目录](../../src/config/runtime.py)支持 `UD_WORKSPACE_ROOT`。用户设置另存于主目录，见[数据说明](DATA_SOURCES.md)。
 - 阶段 16 按二级标题解析根目录 [SKILLS.md](../../SKILLS.md)，接口另读 `docs/skills/*.md`。界面卡片还使用内置摘要，修改手册时要核对显示内容。
-- [app.py](../../app.py) 和 [pages](../../pages/) 留作旧版 Streamlit 入口。桌面端共享部分业务代码，新增桌面功能需检查 React 与 FastAPI 两端。
+- 旧版 Streamlit 入口（`app.py`、`pages/`、`src/ui/`、`src/stages/`）已正式移除，全仓统一采用 Electron/浏览器 React 工作台 + FastAPI Sidecar + DuckDB Spatial 架构。新增功能须同时核对 React 前端与 FastAPI 路由。

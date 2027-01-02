@@ -1,6 +1,5 @@
 import sys
 
-sys.modules.setdefault("streamlit", type(sys)("streamlit_mock"))
 
 from src.engines.nlp_engine import _load_sentiment_lexicon, classify_sentiment
 

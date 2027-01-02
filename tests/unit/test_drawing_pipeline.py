@@ -4,7 +4,6 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[1]
 if str(root) not in sys.path:
     sys.path.append(str(root))
-sys.modules.setdefault("streamlit", type(sys)("streamlit_mock"))
 
 from src.engines.drawing_prompt_engine import (
     CompletenessReport,

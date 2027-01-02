@@ -8,8 +8,6 @@ root = Path(__file__).resolve().parents[1]
 if str(root) not in sys.path:
     sys.path.append(str(root))
 
-# Mock streamlit before imports
-sys.modules.setdefault("streamlit", type(sys)("streamlit_mock"))
 
 from src.config.loader import load_global_config
 from src.config.runtime import resolve_path

@@ -181,9 +181,9 @@ def test_inv05_stable_uid_survives_rename_and_rejects_raw_fid(tmp_path, monkeypa
     # Real harness_sp1/drafts.py building feature_ref also survives hist_name rename
     engine = spatial.SpatialEngineV2(tmp_path / "projects")
     pid = "uid_rename_site"
+    monkeypatch.setattr(runtime_adapter, "_ACTIVE_PROJECT_ID", pid)
     engine.create_project(pid, name="UID Rename Test", city="成都", clone_default=False)
     engine.switch_project(pid)
-    monkeypatch.setattr(runtime_adapter, "_ACTIVE_PROJECT_ID", pid)
     db = engine._get_connection(pid)
     try:
         db.execute(

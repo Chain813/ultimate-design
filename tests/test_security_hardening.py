@@ -145,12 +145,6 @@ def test_site_assets_unpack_and_panel_reject_zip_slip(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         site_assets._unpack_vector_zip(malicious_zip, tmp_path / "stage")
 
-    sys.modules.setdefault("streamlit", type(sys)("streamlit_mock"))
-    from src.ui.site_ingestion_panel import parse_shapefile_zip
-
-    with pytest.raises(ValueError):
-        parse_shapefile_zip(malicious_zip_bytes)
-
 
 def test_upload_endpoint_enforces_streaming_size_cap_and_cleans_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     raw_dir = tmp_path / "raw"
@@ -268,7 +262,6 @@ def test_rag_engine_embedding_cache_roundtrip_without_pickle(tmp_path: Path, mon
     assert "pickle.load" not in rag_src
     assert "pickle.dump" not in rag_src
 
-    sys.modules.setdefault("streamlit", type(sys)("streamlit_mock"))
     from src.engines import rag_engine
 
     fake_rag_file = tmp_path / "rag_knowledge.json"

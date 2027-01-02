@@ -98,13 +98,13 @@ def test_get_plot_names_candidate_plots_and_regex(monkeypatch):
 
     # Case 1: get_active_candidate_plots mocked with custom plots
     monkeypatch.setattr(
-        "src.ui.site_ingestion_panel.get_active_candidate_plots",
+        "src.config.site.get_active_candidate_plots",
         lambda: [{"name": "自定义地块A"}, {"Name": "自定义地块B"}],
     )
     assert document_pipeline._get_plot_names() == ["自定义地块A", "自定义地块B"]
 
     # Case 2: Bullet list format from spatial_data_injector.get_key_plots_summary()
-    monkeypatch.setattr("src.ui.site_ingestion_panel.get_active_candidate_plots", lambda: [])
+    monkeypatch.setattr("src.config.site.get_active_candidate_plots", lambda: [])
     monkeypatch.setattr(
         "src.engines.spatial_data_injector.get_key_plots_summary",
         lambda: (

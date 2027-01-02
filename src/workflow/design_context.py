@@ -15,13 +15,9 @@ Usage:
 
 from __future__ import annotations
 
-import json
 import logging
-from contextlib import nullcontext
 from dataclasses import dataclass, field
-from typing import Optional
 
-from src.core.runtime_adapter import runtime_state
 from src.workflow.stage_keys import SK
 
 logger = logging.getLogger("ultimateDESIGN")
@@ -384,21 +380,11 @@ def ensure_design_brief(force: bool = False) -> str:
     if not force and "07" not in ctx.completed_stages and not ctx.strategy_matrix:
         return ""
 
-    from src.utils.runtime_flags import is_streamlit_runtime
-
-    if is_streamlit_runtime():
-        import streamlit as st
-
-        spinner_ctx = st.spinner("🧠 正在合成设计纲要...")
-    else:
-        spinner_ctx = nullcontext()
-
-    with spinner_ctx:
-        brief = synthesize_design_brief(ctx)
-        if brief:
-            from src.workflow.stage_data_bus import save_stage_output
-            save_stage_output("07", SK.DESIGN_BRIEF, brief)
-            ctx.design_brief = brief
-            logger.info("Design brief synthesized successfully.")
+    brief = synthesize_design_brief(ctx)
+    if brief:
+        from src.workflow.stage_data_bus import save_stage_output
+        save_stage_output("07", SK.DESIGN_BRIEF, brief)
+        ctx.design_brief = brief
+        logger.info("Design brief synthesized successfully.")
 
     return ctx.design_brief

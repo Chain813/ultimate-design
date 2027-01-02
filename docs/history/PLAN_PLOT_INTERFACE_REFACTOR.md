@@ -39,7 +39,7 @@
 #### [MODIFY] `assets/datav_bigscreen.html`
 - 同步引入 `/*__MAP_CONFIG__*/` 模板替换占位符，支持动态中心点定位与视口自适应。
 
-#### [MODIFY] [digital_twin.py](../../src/ui/digital_twin.py)
+#### [MODIFY] `src/ui/digital_twin.py`（已归档）
 - 修改 `render_digital_twin_map` 逻辑，在载入 HTML 模板时，读取 `config.yaml` 中的 `site.map` 参数，并序列化注入 `map3d_standalone.html`。
 
 #### [MODIFY] `pages/14_数据大屏.py`（已归档）

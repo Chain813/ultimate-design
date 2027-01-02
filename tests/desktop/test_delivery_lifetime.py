@@ -32,7 +32,6 @@ def project(tmp_path, monkeypatch):
     monkeypatch.setenv("UD_SESSION_TOKEN", "qa-only")
     monkeypatch.setattr(runtime_adapter, "_PROJECT_STATES", {})
     monkeypatch.setattr(runtime_adapter, "_ACTIVE_PROJECT_ID", PID)
-    monkeypatch.setattr(runtime_adapter, "_get_st_session_state", lambda: None)
     monkeypatch.setattr(hr, "_runs", hr.OrderedDict())
     engine = spatial.SpatialEngineV2(tmp_path / "projects")
     monkeypatch.setattr(spatial, "_ENGINE_SINGLETON", engine)

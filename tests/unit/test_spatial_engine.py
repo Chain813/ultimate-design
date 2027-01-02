@@ -1,7 +1,6 @@
 import sys
 import warnings
 
-sys.modules.setdefault("streamlit", type(sys)("streamlit_mock"))
 
 import geopandas as gpd
 from shapely.geometry import Polygon

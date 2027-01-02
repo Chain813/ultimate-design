@@ -1,23 +1,23 @@
-"""Minimal startup smoke checks for CI."""
+"""Minimal startup smoke checks for Desktop Sidecar & Harness CI."""
 
 import py_compile
 from pathlib import Path
 
 TARGETS = [
-    "app.py",
-    "pages/01_全息空间诊断与数据沙盘.py",
-    "pages/02_多主体博弈与空间AIGC工坊.py",
-    "pages/03_数字图则与工程交付枢纽.py",
-    "src/stages/stage04_diagnosis/page.py",
-    "src/stages/stage07_strategy/page.py",
-    "src/stages/stage08_master_plan/page.py",
-    "src/stages/stage09_systems/page.py",
-    "src/stages/stage10_detail_design/page.py",
-    "src/stages/stage11_implementation/page.py",
-    "src/stages/stage12_guideline/page.py",
-    "src/stages/stage13_outputs/page.py",
-    "src/stages/stage15_aigc/page.py",
-    "src/stages/stage16_skills/page.py",
+    "run_desktop.py",
+    "desktop/backend/main.py",
+    "desktop/backend/routers/system.py",
+    "desktop/backend/routers/site_assets.py",
+    "desktop/backend/routers/diagnosis.py",
+    "desktop/backend/routers/strategy_plan.py",
+    "desktop/backend/routers/detail_aigc.py",
+    "desktop/backend/routers/delivery_skills.py",
+    "desktop/backend/routers/copilot.py",
+    "desktop/backend/routers/harness_agent.py",
+    "desktop/backend/routers/harness_sp2.py",
+    "desktop/backend/routers/harness_planning.py",
+    "desktop/backend/routers/urban_draw.py",
+    "desktop/backend/harness_core/agent_loop.py",
 ]
 
 

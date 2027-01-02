@@ -45,8 +45,8 @@ from src.engines.llm_engine import (
     is_llm_configured,
     is_llm_error_text,
 )
-from src.stages.stage12_guideline.sections import GUIDELINE_SECTIONS
-from src.stages.stage16_skills.logic import get_skill_conflict_scenarios
+from src.workflow.guideline_sections import GUIDELINE_SECTIONS
+from src.workflow.skill_scenarios import get_skill_conflict_scenarios
 from src.workflow.stage_data_bus import load_stage_output, save_stage_output
 from src.workflow.stage_keys import SK
 

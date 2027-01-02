@@ -4,7 +4,6 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[1]
 if str(root) not in sys.path:
     sys.path.append(str(root))
-sys.modules.setdefault("streamlit", type(sys)("streamlit_mock"))
 
 from src.workflow.stage_data_bus import list_completed_stages, load_stage_output, save_stage_output, stage_ready
 

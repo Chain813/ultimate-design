@@ -24,7 +24,6 @@ def qa(tmp_path, monkeypatch):
     monkeypatch.setenv("UD_SESSION_TOKEN", "fixture")
     monkeypatch.setattr(runtime, "_ACTIVE_PROJECT_ID", PID)
     monkeypatch.setattr(runtime, "_PROJECT_STATES", {PID: {"stage_bus": {}}})
-    monkeypatch.setattr(runtime, "_get_st_session_state", lambda: None)
     engine = spatial.SpatialEngineV2(tmp_path / "projects")
     registry = engine._ensure_registry()
     folder = engine.projects_root / PID

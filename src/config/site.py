@@ -273,3 +273,59 @@ def get_site_adjacent() -> str:
 
 def get_site_policies() -> list[str]:
     return _get_merged("policies") or []
+
+
+def load_custom_site(config_path: str | Path | None = None) -> dict | None:
+    """Load custom site context JSON configuration when present."""
+    import json
+
+    path = Path(config_path) if config_path else (PROJECT_ROOT / "config" / "custom_site.json")
+    if not path.exists():
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else None
+    except Exception as exc:
+        logger.warning("Failed to load custom site from %s: %s", path, exc)
+        return None
+
+
+def get_active_candidate_plots() -> list[dict]:
+    """Return candidate plots for the active site (custom site state/JSON or base GIS)."""
+    import json
+
+    custom_site = get_state("custom_site_context") or load_custom_site()
+    if isinstance(custom_site, dict) and (custom_site.get("plots") or custom_site.get("candidate_plots")):
+        return list(custom_site.get("plots") or custom_site.get("candidate_plots") or [])
+
+    try:
+        from src.config.paths import SHP_FILES
+
+        p_path = SHP_FILES.get("plots")
+        if p_path and Path(p_path).exists():
+            with open(p_path, "r", encoding="utf-8") as f:
+                geo = json.load(f)
+            plots = []
+            for idx, feat in enumerate(geo.get("features", [])):
+                props = feat.get("properties", {})
+                name = props.get("name") or props.get("Name") or f"地块_{idx + 1}"
+                sqm = props.get("Shape_Area") or 35000.0
+                plots.append({
+                    "name": name,
+                    "area_ha": round(float(sqm) / 10000.0, 2),
+                    "land_use": props.get("land_use") or props.get("Type") or props.get("type") or "商业用地",
+                    "poi": int(props.get("poi") or props.get("poi_count", 20)),
+                    "gvi": float(props.get("gvi") or props.get("gvi_mean", 15.0)),
+                    "svf": float(props.get("svf") or props.get("svf_mean", 0.55)),
+                })
+            if plots:
+                return plots
+    except Exception as exc:
+        logger.debug("Failed to read base GIS key plots: %s", exc)
+
+    return [
+        {"name": "中心商业更新地块", "area_ha": 3.8, "land_use": "商业用地", "poi": 25, "gvi": 12.0, "svf": 0.58},
+        {"name": "老旧生活居住组团", "area_ha": 5.2, "land_use": "居住用地", "poi": 12, "gvi": 18.0, "svf": 0.45},
+        {"name": "工业遗存改造示范区", "area_ha": 6.5, "land_use": "工业/仓储用地", "poi": 8, "gvi": 8.5, "svf": 0.65},
+    ]

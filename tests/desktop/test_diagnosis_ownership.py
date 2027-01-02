@@ -61,7 +61,6 @@ def scene(monkeypatch):
     monkeypatch.setattr(api, "infer_plot_diagnostics", lambda *a: [])
     monkeypatch.setattr(spatial, "get_spatial_engine_v2", lambda: engine)
     monkeypatch.setattr(runtime, "_PROJECT_STATES", {PID: {"stage_bus": {}}})
-    monkeypatch.setattr(runtime, "_get_st_session_state", lambda: None)
     with runtime.bind_project(PID):
         try:
             engine.build_fused_plots_table(force_rebuild=True)

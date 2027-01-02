@@ -1,6 +1,5 @@
 import sys
 
-sys.modules.setdefault("streamlit", type(sys)("streamlit_mock"))
 
 from src.config.site import (
     get_landmarks,

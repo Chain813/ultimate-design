@@ -260,11 +260,6 @@ def _gen_strategy_matrix(pc, lc, model="deepseek-v4-pro"):
     if result and len(result) > 50:
         _save("07", SK.STRATEGY_MATRIX, result)
         _save("07", SK.NEGOTIATION_RESULT, "（全流程管道自动生成）三方基于空间数据达成共识。")
-        try:
-            from src.workflow.approval_state import ApprovalStatus, save_approval_record
-            save_approval_record("07", SK.STRATEGY_MATRIX, ApprovalStatus.APPROVED, reviewer="自动生成管道", comment="全流程管道自动推演生成并审批放行")
-        except Exception:
-            pass
         lc(f"✅ 策略矩阵生成完成 ({len(result)} 字)")
 
 
@@ -496,12 +491,12 @@ def _get_plot_names() -> list:
 
     # 1. 优先从自定义接入场地或 get_active_candidate_plots 获取
     try:
+        from src.config.site import get_active_candidate_plots, load_custom_site
         from src.core.runtime_adapter import get_state
-        from src.ui.site_ingestion_panel import get_active_candidate_plots, load_custom_site
 
         is_mocked = (
             hasattr(get_active_candidate_plots, "_mock_name")
-            or getattr(get_active_candidate_plots, "__module__", "") != "src.ui.site_ingestion_panel"
+            or getattr(get_active_candidate_plots, "__module__", "") != "src.config.site"
         )
         has_custom = bool(get_state("custom_site_context") or load_custom_site())
         if is_mocked or has_custom:
