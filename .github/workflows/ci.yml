@@ -76,6 +76,9 @@ jobs:
                   db.execute("INSTALL spatial; LOAD spatial")
           PY
 
+      - name: Contract drift & credential isolation gate
+        run: pytest tests/desktop/test_contract_drift.py -q
+
       - name: Unit tests
         run: pytest -q
 

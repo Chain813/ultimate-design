@@ -1,6 +1,6 @@
 # 贡献指南
 
-[项目首页](README.md) · [工作台架构](docs/handover/ARCHITECTURE.md) · [工程规范](SKILLS.md) · [安全报告](SECURITY.md)
+[项目首页](README.md) · [工作台架构](docs/handover/ARCHITECTURE.md) · [工程规范](SKILLS.md) · [Agent 规则](AGENTS.md) · [安全报告](SECURITY.md)
 
 ## 先确定改动位置
 
