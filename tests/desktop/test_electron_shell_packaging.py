@@ -265,6 +265,26 @@ def test_enrich_manifest_stamps_installer_sha256_from_local_and_remote(tmp_path:
     assert enriched_remote["installerSha256"] == "b" * 64
     assert enriched_remote["installerBytes"] == 611_633_882
 
+    # Hot-only fallback for CAS releases: no per-tag NSIS .exe -> falls back to root UltimateDESIGN-Installer.exe
+    monkeypatch.setattr(
+        oss_sync,
+        "head_remote_object",
+        lambda key, **_kw: {"size": 523_264, "sha256": "c" * 64, "etag": "e2"}
+        if key == "releases/UltimateDESIGN-Installer.exe"
+        else None,
+    )
+    enriched_cas, _raw3 = oss_sync.enrich_manifest_with_installer_metadata(
+        manifest_file,
+        binaries=[],
+        tag="v7.4.1",
+    )
+    assert enriched_cas["installerUrl"] == "https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/UltimateDESIGN-Installer.exe"
+    assert enriched_cas["installerMirrors"] == [
+        "https://github.com/Chain813/ultimate-design/releases/download/v7.4.1/UltimateDESIGN-Installer.exe"
+    ]
+    assert enriched_cas["installerSha256"] == "c" * 64
+    assert enriched_cas["installerBytes"] == 523_264
+
 
 def test_nsis_packaging_direct_extract_and_upgrade_in_place_config():
     pkg = json.loads((REPO_ROOT / "desktop" / "electron" / "package.json").read_text(encoding="utf-8"))

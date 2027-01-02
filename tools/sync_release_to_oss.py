@@ -468,6 +468,23 @@ def enrich_manifest_with_installer_metadata(
                 endpoint=endpoint,
                 use_env_proxy=use_env_proxy,
             )
+            if not remote:
+                # CAS releases publish a shared root online installer instead of a per-tag NSIS Setup .exe
+                remote = head_remote_object(
+                    f"{clean_prefix}/UltimateDESIGN-Installer.exe",
+                    bucket=bucket,
+                    endpoint=endpoint,
+                    use_env_proxy=use_env_proxy,
+                )
+                if remote:
+                    manifest["installerUrl"] = oss_public_url(
+                        f"{clean_prefix}/UltimateDESIGN-Installer.exe",
+                        bucket=bucket,
+                        endpoint=endpoint,
+                    )
+                    manifest["installerMirrors"] = [
+                        f"https://github.com/Chain813/ultimate-design/releases/download/{clean_tag}/UltimateDESIGN-Installer.exe"
+                    ]
             if remote:
                 if re.fullmatch(r"[a-f0-9]{64}", remote.get("sha256", "")):
                     inst_sha = remote["sha256"]
