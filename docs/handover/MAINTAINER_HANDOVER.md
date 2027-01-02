@@ -37,7 +37,7 @@ npm --prefix desktop/electron ci
 [增量打包脚本](../../tools/build_hot_bundle.py)读取已有前端构建，默认直接读取 `src/__version__.py` 的 `__version__` 与 `MIN_SHELL_VERSION`（纯三段 SemVer，不再使用 `-hot.N` 后缀），以下是本地试包参数示例：
 
 ```powershell
-.\.venv\Scripts\python.exe tools/build_hot_bundle.py --bundle-version 7.4.3 --min-shell-version 7.4.0 --out-dir output/hot-check
+.\.venv\Scripts\python.exe tools/build_hot_bundle.py --bundle-version 7.5.0 --min-shell-version 7.4.0 --out-dir output/hot-check
 ```
 
 检查 `UltimateDESIGN-HotUpdate-*.zip`、`hot-update-manifest.json`、包内元数据、下载地址与 SHA-256。清单默认将阿里云北京 OSS（`https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/<tag>/...`）写入主字段 `hotBundleUrl` / `installerUrl`，同时将 GitHub Releases 写入 `hotBundleMirrors` / `installerMirrors` 作为自动回退备用源（如需临时改为仅 GitHub 主源，可传 `--download-base-url github`）。默认排除片头媒体，确需更新时加 `--include-intro`。补丁包含前端资源和部分工作区文件，不能更换 Electron 主进程或嵌入 Python 环境。最低外壳版本由 `src/__version__.py` 中的 `MIN_SHELL_VERSION` 统一控制（发布工作流默认读取该常量，亦可通过 `min_shell_version` 输入显式覆盖），发布前核对生成值。
@@ -50,10 +50,10 @@ npm --prefix desktop/electron ci
 # 1) 从本地目录或已有 GitHub Release 同步到阿里云北京 OSS（校验新版本 HTTP 200 后自动清理旧版本安装包，仅保留最新 1 个大版本）
 $env:OSS_ACCESS_KEY_ID = "<your-ak-id>"
 $env:OSS_ACCESS_KEY_SECRET = "<your-ak-secret>"
-.\.venv\Scripts\python.exe tools/sync_release_to_oss.py --tag v7.4.0 --from-gh-release v7.4.0 --prune-old-versions --keep-versions 1
+.\.venv\Scripts\python.exe tools/sync_release_to_oss.py --tag v7.5.0 --from-gh-release v7.5.0 --prune-old-versions --keep-versions 1
 
 # 2) 免密钥巡检线上国内直连清单与下载链接（HTTP 200 与字节长度）
-.\.venv\Scripts\python.exe tools/sync_release_to_oss.py --check-only --tag v7.4.0
+.\.venv\Scripts\python.exe tools/sync_release_to_oss.py --check-only --tag v7.5.0
 ```
 
 在仓库 `Settings → Secrets and variables → Actions` 配置 `OSS_ACCESS_KEY_ID` 与 `OSS_ACCESS_KEY_SECRET` 后，[Release 工作流](../../.github/workflows/release.yml)中的 `sync-oss` 作业会在每次构建完成后自动把安装器、热更新包和清单同步至阿里云北京 OSS，并在新版本 `HEAD` 核验通过后自动删除旧版 `releases/<old-tag>/` 及当前版本已被取代的旧热更新 ZIP（GitHub Releases 仍永久保留历史版本归档）；另支持手动选择 `release_mode=sync-oss-only` 快速同步已有 GitHub Release。未配置密钥时该作业会自动跳过而不阻断构建。
@@ -76,7 +76,7 @@ $env:OSS_ACCESS_KEY_SECRET = "<your-ak-secret>"
 
 ## 发布前后核对
 
-1. 用干净环境运行安装器，确认开场、长春工程、地图、导出和重启后项目状态。另用空白工程验证红线和缺层提示。
+1. 用干净环境运行安装器，确认启动直达工作台、长春工程、地图、导出和重启后项目状态。另用空白工程验证红线和缺层提示。
 2. 检查 [hotUpdater.cjs](../../desktop/electron/hotUpdater.cjs) 的默认国内直连源、GitHub 自动回退、最低壳版本、摘要和版本比较。测试兼容补丁、主源失效自动回退、旧版本拒绝、启动确认和回退。保留上一个可用安装器。
 3. 核对发布附件、下载清单和更新源实际指向。记录已验证的系统、版本、失败项和未覆盖的服务，避免将本地构建视为已发布。
 4. 仅分发已检查的文件。`scripts/package_skeleton.py` 的默认 ZIP 和 `--student` 白名单不同，大文件可能被替代或排除。交付目标需单独执行[隐私检查](../../SECURITY.md)。

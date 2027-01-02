@@ -463,7 +463,9 @@ def test_05_aigc_stage10_and_stage15(client: TestClient, monkeypatch) -> None:
 
 
 def test_06_delivery_stage11_stage12_stage13_and_stage16(client: TestClient, monkeypatch) -> None:
+    import uuid
     from desktop.backend.routers import delivery_skills
+    run_tag = uuid.uuid4().hex[:8]
 
     # Unconfigured Stage 09 & Stage 16 streams reject honestly with HTTP 400
     monkeypatch.setattr(delivery_skills, "is_llm_configured", lambda: False)
@@ -519,7 +521,7 @@ def test_06_delivery_stage11_stage12_stage13_and_stage16(client: TestClient, mon
     r_docx = client.post(
         "/api/v1/delivery/stage12/export-docx",
         json={
-            "filename": "pytest_statutory_guideline.docx",
+            "filename": f"pytest_statutory_guideline_{run_tag}.docx",
             "content": "## 第一章 总则\n本导则控制容积率不超过 1.4，建筑限高 9-18m，绿地率不少于 25%。",
         },
     )
@@ -528,6 +530,7 @@ def test_06_delivery_stage11_stage12_stage13_and_stage16(client: TestClient, mon
     assert docx_data["status"] == "ok"
     docx_path = Path(docx_data["file_path"])
     assert docx_path.exists() and docx_path.stat().st_size > 1000
+    docx_path.unlink(missing_ok=True)
 
     # 3. /api/v1/delivery/stage13/drawings, /compose-a3, /export-dxf & /compile-report
     r_drw = client.get("/api/v1/delivery/stage13/drawings")
@@ -539,11 +542,13 @@ def test_06_delivery_stage11_stage12_stage13_and_stage16(client: TestClient, mon
         json={"drawing_number": "DR-004", "title": "现状区位与规划范围图"},
     )
     assert r_a3.status_code == 200
-    assert Path(r_a3.json()["file_path"]).exists()
+    a3_path = Path(r_a3.json()["file_path"])
+    assert a3_path.exists()
+    a3_path.unlink(missing_ok=True)
 
     r_dxf = client.post(
         "/api/v1/delivery/stage13/export-dxf",
-        json={"filename": "pytest_statutory_plan_AC1021.dxf", "max_buildings": 250},
+        json={"filename": f"pytest_statutory_plan_AC1021_{run_tag}.dxf", "max_buildings": 250},
     )
     assert r_dxf.status_code == 200
     dxf_data = r_dxf.json()
@@ -556,6 +561,7 @@ def test_06_delivery_stage11_stage12_stage13_and_stage16(client: TestClient, mon
     from src.utils.vector_exporter import read_dxf_with_declared_encoding
     ver, cp, _codec, dxf_text = read_dxf_with_declared_encoding(dxf_path)
     assert ver == "AC1021" and cp == "UTF-8" and "$ACADVER" in dxf_text[:1000]
+    dxf_path.unlink(missing_ok=True)
 
     from time import monotonic, sleep
     from docx import Document

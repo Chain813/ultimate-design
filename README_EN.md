@@ -18,7 +18,7 @@ This is a sample brief. The demo may lack some inputs. The agent should identify
 
 ## Work through the agent or the six studios
 
-The **Planning Harness** connects project data, models, analysis tools and deliverables. The agent can discover tools, inspect their results and continue across steps. Start with a blank workspace or an existing project. Use the studios for data intake, diagnosis, negotiation, spatial planning, visualization and delivery. Basic GIS work can begin without a text model.
+The **Planning Harness** connects project data, models, analysis tools and deliverables (**20 tool packs / 103 domain tools** in the full desktop configuration, dynamically mounted up to 36 active tools per turn). The agent can discover tools, inspect their results and continue across steps, while pausing on missing inputs, bounded timeouts or human approvals. Start with a blank workspace, follow the [4 end-to-end planning workflow playbooks](docs/workflows/README.md), or open an existing project. Use the six studios (or the adaptive **Back to Home** pill and `[Map | Balanced | Tool]` layout presets in the top bar) for data intake, diagnosis, negotiation, spatial planning, visualization and delivery. Basic GIS work can begin without a text model.
 
 | Decision | Available work | Check before adoption |
 | --- | --- | --- |
@@ -41,7 +41,7 @@ Changchun demo. Basemaps © [OpenStreetMap contributors](https://www.openstreetm
 - **Permissions and cost.** The default `balanced` mode requests approval for writes. `auto_sandbox` can change workspace data. Back up first. External writes and paid media require approval. Cloud text calls can also incur charges and transmit project material.
 - **Judgment.** Identify estimated heights, reference values, simulated opinions and generated images. Use sunlight and fire checks for comparing options. Formal review requires applicable local rules, verified inputs and professional judgment.
 
-[Tools and permissions](docs/HARNESS_MODULES.md) · [Scope and limitations](docs/ROADMAP_AND_STATUS.md) · [Data intake](docs/handover/NEW_SITE_TUTORIAL.md) · [Delivery checklist](docs/practitioner/DELIVERABLES_STANDARDS.md) · [Documentation in Chinese](docs/README.md)
+[Tools and permissions](docs/HARNESS_MODULES.md) · [Workflow playbooks](docs/workflows/README.md) · [Scope and limitations](docs/ROADMAP_AND_STATUS.md) · [Data intake](docs/handover/NEW_SITE_TUTORIAL.md) · [Delivery checklist](docs/practitioner/DELIVERABLES_STANDARDS.md) · [Documentation in Chinese](docs/README.md)
 
 ## Install or run from source
 

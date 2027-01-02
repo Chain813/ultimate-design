@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 本机启动 | [start.bat](../../start.bat)、[run_desktop.py](../../run_desktop.py) | 选择 Python、检查前端产物、启动已编译程序、Electron 或本机服务 |
 | 桌面外壳与分发 | [ud_launcher.rs](../../native/ud_launcher/src/bin/ud_launcher.rs)、[ud_installer.rs](../../native/ud_launcher/src/bin/ud_installer.rs)、[main.cjs](../../desktop/electron/main.cjs)、[preload.cjs](../../desktop/electron/preload.cjs)、[casUpdater.cjs](../../desktop/electron/casUpdater.cjs)、[runtimeManager.cjs](../../desktop/electron/runtimeManager.cjs)、[hotUpdater.cjs](../../desktop/electron/hotUpdater.cjs) | 原生 Win32 在线安装器与 A/B 槽位引导器（含 2 次崩溃回滚与 `ruzstd` 流式解压）、后台 NTFS 硬链接增量预装、拉起 Rust 快速网关（`ud-gateway.exe`）与后端、管理窗口、文件对话框、账号与任务栏固定绑定 |
-| 工作台 | [App.tsx](../../desktop/frontend/src/App.tsx)、[WorkbenchShell.tsx](../../desktop/frontend/src/components/shell/WorkbenchShell.tsx) | 开场、路由、快捷键、侧栏、地图与检查器 |
+| 工作台 | [App.tsx](../../desktop/frontend/src/App.tsx)、[WorkbenchShell.tsx](../../desktop/frontend/src/components/shell/WorkbenchShell.tsx)、[WorkspaceHeader.tsx](../../desktop/frontend/src/components/shell/WorkspaceHeader.tsx) | 停靠三栏网格与经典浮窗双模式、顶栏「返回主页」与 `[地图 \| 均衡 \| 工具]` 布局预设、路由、快捷键、侧栏、地图与检查器 |
 | 前端状态 | [studioRegistry.ts](../../desktop/frontend/src/store/studioRegistry.ts)、[useStudioStore.ts](../../desktop/frontend/src/store/useStudioStore.ts) | 工作室与阶段映射、活动项目、任务和界面状态 |
 | 请求层 | [apiClient.ts](../../desktop/frontend/src/services/apiClient.ts)、[main.py](../../desktop/backend/main.py) | 运行时地址、会话、HTTP、SSE、路由注册和静态资源 |
 | 计算与存储 | [spatial_engine_v2.py](../../src/core/spatial_engine_v2.py)、[runtime_adapter.py](../../src/core/runtime_adapter.py)、[领域引擎](../../src/engines/) | 项目上下文、DuckDB 空间表、GeoParquet 缓存、模型与输出 |
@@ -17,7 +17,7 @@
 
 ## 如何查看真实接口
 
-运行 `.\start.bat --server-only` 后访问 [OpenAPI 交互页](http://127.0.0.1:8765/docs)或[接口定义](http://127.0.0.1:8765/openapi.json)。桌面外壳使用动态端口，端点和参数以运行实例为准。当前 `create_app()` 共装配 **32 个路由前缀 / 294 条 OpenAPI 路径**，分为基础工作台、项目底座与规划智能体（Harness L0–L6）三组。
+运行 `.\start.bat --server-only` 后访问 [OpenAPI 交互页](http://127.0.0.1:8765/docs)或[接口定义](http://127.0.0.1:8765/openapi.json)。桌面外壳使用动态端口，端点和参数以运行实例为准。当前 `create_app()` 共装配 **32 个路由前缀 / 305 条 OpenAPI 路径**，分为基础工作台、项目底座与规划智能体（Harness L0–L6）三组。
 
 ### 1. 基础工作台与项目底座（15 组路由前缀）
 
@@ -31,7 +31,7 @@
 | `/api/v1/diagnosis` | [diagnosis](../../desktop/backend/routers/diagnosis.py) | MVT、二进制图层、地块、句法、评分与大屏数据 |
 | `/api/v1/strategy` | [strategy_plan](../../desktop/backend/routers/strategy_plan.py) | 06–08 的愿景、协商、矩阵和总图 |
 | `/api/v1/aigc` | [detail_aigc](../../desktop/backend/routers/detail_aigc.py) | 10、15 的地块画像、参考图、预览和渲染 |
-| `/api/v1/delivery` | [delivery_skills](../../desktop/backend/routers/delivery_skills.py) | 09 专项、11–13 分期与交付、16 规范听证 |
+| `/api/v1/delivery` | [delivery_skills](../../desktop/backend/routers/delivery_skills.py) | 09 专项、11–13 分期与交付、16 模拟听证 |
 | `/api/v1/copilot` | [copilot](../../desktop/backend/routers/copilot.py) | 助手对话与历史 |
 | `/api/v1/nano-banana` | [nano_banana](../../desktop/backend/routers/nano_banana.py) | 模型目录、会话、图像与视频 |
 | `/api/urban-draw` | [urban_draw](../../desktop/backend/routers/urban_draw.py) | 账号会话、余额、产品与订单（无 `v1` 前缀） |

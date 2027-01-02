@@ -15,7 +15,7 @@
 
 按 `Ctrl+,` 打开设置。文本推演与图像服务分开测试。上传前核对当前接口地址、参考图授权和预计费用。使用自有密钥时，接收请求的服务需要支持所选模型及相应的接口格式。
 
-- **UrbanDraw**　支持该入口的 Electron 版本可在设置中点「一键登录 UrbanDraw」，在系统浏览器完成授权后返回工作台。核对账号、余额与实际选中的文本和生图服务。已有自定义密钥或本地模型时不要假定它们已自动切换。当前[设置面板](../../desktop/frontend/src/components/shell/SettingsSheet.tsx)列出 DeepSeek Flash、Gemini 4 Hydrogen、Neon 和 Carbon 四档文本选项。授权、额度和模型可用性是不同条件。
+- **UrbanDraw**　支持该入口的 Electron 版本可在设置中点「一键登录 UrbanDraw」，在系统浏览器完成授权后返回工作台。核对账号、余额与实际选中的文本和生图服务。已有自定义密钥或本地模型时不要假定它们已自动切换。当前[设置面板](../../desktop/frontend/src/components/shell/SettingsSheet.tsx)与[模型目录](../../desktop/frontend/src/utils/textModelCatalog.ts)同步官方文本模型清单（含 `Gemini Helium`、`Gemini 4 Neon`、`Gemini 4 Carbon`、`DeepSeek Flash` 及 `Gemini 3.8 / 3.6 / 3.5 / 3.1` 系列，并按各模型真实支持的思考档位动态展示）。授权、额度和模型可用性是不同条件。
 - **自有云端接口**　选择云端生图，核实 Google 或兼容服务地址、模型和密钥。更换服务地址时重新确认凭据，留空保存可能清除原站点密钥。使用「测试连接」后点「保存配置」。
 - **本地 SD WebUI**　用于地段生形。确认服务已启用 API，地址与设置一致，默认使用 `http://127.0.0.1:7860`。需要 ControlNet 时还要检查对应扩展和模型。
 - **自动选择或内置预览**　自动选择会考虑已配置的云端服务和可用的本地 SD。未配置或任务降级时可能产生内置概念合成图。独立画室的云端图像与视频另需有效凭据。

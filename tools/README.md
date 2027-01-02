@@ -20,7 +20,7 @@
 | 工具 | 能确认什么 | 还要检查什么 |
 | --- | --- | --- |
 | [check_env.py](check_env.py) | Python、核心依赖和关键文件 | Electron、WebGL 和外部服务需单独测试 |
-| [startup_smoke.py](startup_smoke.py) | 指定 Streamlit 入口及阶段 Python 文件可编译 | 桌面服务需另查 `/api/v1/system/health` 并打开工作台 |
+| [startup_smoke.py](startup_smoke.py) | 桌面启动器、FastAPI Sidecar 主应用、核心路由与 Harness Agent 循环可编译 | 桌面服务需另查 `/api/v1/system/health` 并打开工作台 |
 | [data_quality_check.py](data_quality_check.py) | 样例表格字段、空间文件统计、抽样问题与地块 POI 覆盖 | 会写 `docs/STAGE2_DATA_QUALITY_REPORT.md`。即使退出码为零也可能有 B 级警告 |
 | [secret_scan.py](secret_scan.py) | 指定类型和大小范围内的凭据特征，严格模式还检查文档与个人路径 | `--target` 可指向交付副本。需要另查截图、压缩包与二进制材料 |
 

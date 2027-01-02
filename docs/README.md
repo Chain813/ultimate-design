@@ -20,7 +20,7 @@
 
 ## 工作台内的参考手册
 
-「导则与交付 → 规范听证」读取[工程规范](../SKILLS.md)。源码版的阶段 16 接口还会返回以下四份专题手册。界面卡片使用内置摘要，安装包可用内容由打包清单决定。
+「导则与交付 → 模拟听证」读取[工程规范](../SKILLS.md)。源码版的阶段 16 接口还会返回以下四份专题手册。界面卡片使用内置摘要，安装包可用内容由打包清单决定。
 
 - [从图号到成图](skills/code_drawing_skill.md)和[通用制图与排版](skills/generic_code_drawing_skill.md)介绍如何准备图件、检查比例和图例。
 - [协商与听证的输入输出](skills/open_source_urban_planning_agent_specs.md)和[设计辅助工作示例](skills/urban_design_ai_agent_skill.md)介绍如何核对模型回答。

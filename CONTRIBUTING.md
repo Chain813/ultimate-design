@@ -32,7 +32,7 @@
 .\.venv\Scripts\python.exe tools/data_quality_check.py
 ```
 
-`pyproject.toml` 默认启用 pytest-xdist。定位失败时可用 `-n 0` 串行复现。在 Linux 上测试 Rust 内核前，参考 [CI](.github/workflows/ci.yml) 编译并复制共享库。数据检查会生成本地报告。`startup_smoke.py` 只检查指定 Python 文件能否编译，桌面启动另行验证。
+`pyproject.toml` 默认启用 pytest-xdist（Windows 本地建议用 `-n 4` 控制内存占用，定位失败时用 `-n 0` 串行复现）。在 Linux 上测试 Rust 内核前，参考 [CI](.github/workflows/ci.yml) 编译并复制共享库。数据检查会生成本地报告。`startup_smoke.py` 校验桌面启动器、FastAPI Sidecar 主应用、核心路由及智能体执行循环能否编译，完整桌面启动与接口探活另行验证。
 
 ```powershell
 Push-Location desktop/frontend

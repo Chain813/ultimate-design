@@ -8,7 +8,7 @@
 
 ### 发布页只有 ZIP，怎么安装？
 
-查看其他发布记录的附件，找到 `UltimateDESIGN-Setup-…-x64.exe`。热更新 ZIP 供已有且兼容的桌面外壳加载。GitHub 自动生成的源码 ZIP 需要另行搭建环境。
+查看发布记录附件中的 `UltimateDESIGN-Installer.exe`（默认轻量在线安装器，也可从首页国内北京 OSS 镜像直下）或完整离线包 `UltimateDESIGN-Setup-…-x64.exe`。热更新 ZIP 仅供已有且兼容的桌面外壳加载。GitHub 自动生成的源码 ZIP 需要另行搭建环境。
 
 ### 为什么运行 start.bat 后只有终端，没有桌面窗口？
 

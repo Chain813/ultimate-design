@@ -18,9 +18,9 @@
 
 ## 一套工程，两种工作方式
 
-**交给 Agent 连续做。** 工作台把工程数据、规划算法、模型和成果工具接在一起，这套执行环境叫 Planning Harness。Agent 可以按任务查找工具、读取结果、继续调用，也可以在缺少条件或需要授权时暂停。你可以从空工程建库开始，也能接着已有方案工作。
+**交给 Agent 连续做。** 工作台把工程数据、规划算法、模型和成果工具接在一起，这套执行环境叫 Planning Harness（桌面完整配置共 **20 个工具包 / 103 项工具**，按需动态挂载，单轮最多可见 36 项）。Agent 可以按任务查找工具、读取结果、继续调用，也可以在缺少条件或需要授权时暂停。你可以从空工程建库开始，也能接着已有方案工作，或对照[四篇城乡规划专题工作流手册](docs/workflows/README.md)按课题推进。
 
-**在六个工作室里自己做。** 基地建库、空间诊断、博弈共识、空间规划、地段生形、导则与交付都能单独打开。用它们修正输入、复算指标、比较方案或检查输出。基础 GIS 操作可以先不接模型。[入口与快捷键](docs/handover/USER_GUIDE.md) · [工作流](docs/WORKFLOW.md)
+**在六个工作室里自己做。** 基地建库、空间诊断、博弈共识、空间规划、地段生形、导则与交付都能从首页实景画廊或左侧栏单独打开，顶栏随时可一键「返回主页」或切换 `[地图 | 均衡 | 工具]` 布局预设。用它们修正输入、复算指标、比较方案或检查输出。基础 GIS 操作可以先不接模型。[入口与快捷键](docs/handover/USER_GUIDE.md) · [工作流](docs/WORKFLOW.md)
 
 | 你要决定什么 | 工具可以帮你做什么 | 需要你核对什么 |
 | --- | --- | --- |
@@ -43,7 +43,7 @@
 - **授权和费用。** 默认「平衡审批」会为写入请求确认。「沙箱自动」可直接修改工程，请先备份。外部写入和付费媒体另需审批。云端文本调用也可能计费，发送前先核对资料权限。
 - **专业判断。** 估算高度、参考阈值、模拟意见和生成图都应标明来源。日照、消防等结果用于方案比选。正式报审仍需适用条文、实测资料和专业复核。
 
-[工具目录与权限](docs/HARNESS_MODULES.md) · [当前能力与限制](docs/ROADMAP_AND_STATUS.md) · [自己的地段怎样建库](docs/handover/NEW_SITE_TUTORIAL.md) · [交付检查表](docs/practitioner/DELIVERABLES_STANDARDS.md) · [全部文档](docs/README.md)
+[工具目录与权限](docs/HARNESS_MODULES.md) · [四大专题工作流](docs/workflows/README.md) · [当前能力与限制](docs/ROADMAP_AND_STATUS.md) · [自己的地段怎样建库](docs/handover/NEW_SITE_TUTORIAL.md) · [交付检查表](docs/practitioner/DELIVERABLES_STANDARDS.md) · [全部文档](docs/README.md)
 
 ## 安装与版本
 
