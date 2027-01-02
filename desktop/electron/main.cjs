@@ -11,6 +11,7 @@ const {
   screen,
   session,
   safeStorage,
+  nativeTheme,
   net: electronNet,
 } = require("electron");
 const path = require("path");
@@ -839,12 +840,19 @@ function buildRuntimeBootstrapSplashDataUrl(manifest) {
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
 }
 
+function getStudioWindowTitle(includeSubtitle = true) {
+  const version = typeof app?.getVersion === "function" ? app.getVersion() : "";
+  const base = version ? `UltimateDESIGN v${version} Studio` : "UltimateDESIGN Studio";
+  return includeSubtitle ? `${base} — 城市设计与微更新原生桌面工作站` : base;
+}
+
 function buildLoadingSplashDataUrl(message) {
+  const splashTitle = getStudioWindowTitle(false);
   const html = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
-<title>UltimateDESIGN v7.3 Studio</title>
+<title>${splashTitle}</title>
 <style>
   body {
     margin: 0; height: 100vh; display: flex; flex-direction: column;
@@ -1979,6 +1987,9 @@ async function runRuntimeBootstrapAndLaunch(hasCustomProtocol, manifest, localAr
 }
 
 async function createMainWindow(hasCustomProtocol, needsRuntimeBootstrap = false) {
+  if (nativeTheme && nativeTheme.themeSource !== "light") {
+    nativeTheme.themeSource = "light";
+  }
   const saved = desktopPrefs.windowBounds || { width: 1600, height: 980 };
   mainWindow = new BrowserWindow({
     width: Math.max(1280, saved.width || 1600),
@@ -1986,7 +1997,7 @@ async function createMainWindow(hasCustomProtocol, needsRuntimeBootstrap = false
     minWidth: 1200,
     minHeight: 720,
     icon: resolveAppIcon(),
-    title: "UltimateDESIGN v7.3 Studio — 城市设计与微更新原生桌面工作站",
+    title: getStudioWindowTitle(true),
     backgroundColor: "#f5f5f7",
     show: false,
     webPreferences: {
@@ -1998,6 +2009,9 @@ async function createMainWindow(hasCustomProtocol, needsRuntimeBootstrap = false
   });
 
   attachWindowNavigationGuards(mainWindow);
+  mainWindow.on("page-title-updated", (event) => {
+    event.preventDefault();
+  });
 
   mainWindow.once("ready-to-show", () => {
     if (process.platform === "win32" && typeof mainWindow?.setAppDetails === "function") {

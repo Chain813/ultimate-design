@@ -1842,7 +1842,12 @@ export function AgentSessionPane({
                 ? ` · ${activeThinkingOption.label}`
                 : ""}
             </span>
-            <span className="truncate text-[var(--label-tertiary)]">@{project.project.slice(0, 12)}</span>
+            <span
+              className="truncate text-[var(--label-tertiary)]"
+              title={`@${project.project}`}
+            >
+              @{project.project}
+            </span>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             <button
