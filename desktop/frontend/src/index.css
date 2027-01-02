@@ -58,6 +58,7 @@ body,
   height: 100%;
   background-color: var(--ud-bg-canvas);
   color: var(--ud-text-primary);
+  caret-color: var(--accent);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
     "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI",
     Roboto, sans-serif;
@@ -324,7 +325,185 @@ body[data-ud-resizing="1"] [data-testid="workspace-shell"] * {
 
   .ud-card-interactive:hover,
   .ud-card-interactive:active,
-  .ud-btn-press:active:not(:disabled) {
+  .ud-btn-press:active:not(:disabled),
+  .ud-studio-card:hover,
+  .ud-studio-card:active {
+    transform: none !important;
+  }
+
+  .ud-studio-card,
+  .ud-studio-card-arrow,
+  .ud-progress-fill {
+    transition: none !important;
+  }
+
+  .ud-status-beacon::after {
+    animation: none !important;
+    opacity: 0 !important;
+  }
+}
+
+/* Purposeful Operate-Mode Micro-Interactions */
+@keyframes ud-beacon-pulse {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.42;
+  }
+  70% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+}
+
+.ud-status-beacon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ud-status-beacon::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: 9999px;
+  background: var(--status-ok);
+  opacity: 0;
+  pointer-events: none;
+  animation: ud-beacon-pulse 2.6s var(--ease-expo-out) infinite;
+}
+
+.ud-studio-card {
+  position: relative;
+  overflow: hidden;
+  transition:
+    background-color var(--dur-fast) var(--ease-apple),
+    border-color var(--dur-fast) var(--ease-apple),
+    transform var(--dur-fast) var(--ease-apple),
+    box-shadow var(--dur-fast) var(--ease-apple);
+}
+
+.ud-studio-card:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 14px -6px rgba(15, 23, 42, 0.12);
+}
+
+.ud-studio-card:active {
+  transform: scale(0.992);
+}
+
+.ud-studio-card-arrow {
+  opacity: 0;
+  transform: translateX(-3px);
+  transition:
+    opacity var(--dur-fast) var(--ease-apple),
+    transform var(--dur-fast) var(--ease-apple);
+}
+
+.ud-studio-card:hover .ud-studio-card-arrow,
+.ud-studio-card:focus-visible .ud-studio-card-arrow {
+  opacity: 1;
+  transform: translateX(0);
+}
+
+.ud-progress-fill {
+  transition: width 420ms var(--ease-expo-out);
+}
+
+/* Architectural Spotlight Hero & Pointer-Tracked Light Field (inspired by HTML-Light-Demo) */
+.ud-light-stage {
+  position: relative;
+  overflow: hidden;
+  border-radius: 18px;
+  background:
+    radial-gradient(120% 120% at 100% 0%, rgba(30, 41, 59, 0.92) 0%, #0f141c 58%, #0a0e14 100%);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow:
+    0 18px 40px -22px rgba(10, 14, 20, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  color: #f5f5f7;
+}
+
+.ud-light-stage::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.035) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.035) 1px, transparent 1px);
+  background-size: 32px 32px;
+  mask-image: radial-gradient(ellipse 85% 90% at 75% 40%, black 35%, transparent 100%);
+  -webkit-mask-image: radial-gradient(ellipse 85% 90% at 75% 40%, black 35%, transparent 100%);
+}
+
+.ud-light-beam {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  transition: opacity 280ms var(--ease-expo-out);
+  background: radial-gradient(
+    460px circle at var(--spot-x, 76%) var(--spot-y, 26%),
+    color-mix(in srgb, var(--spot-color, #ffb36b) 26%, transparent),
+    color-mix(in srgb, var(--spot-color, #ffb36b) 8%, transparent) 38%,
+    transparent 70%
+  );
+}
+
+.ud-light-beam-core {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  transition: opacity 280ms var(--ease-expo-out);
+  background: radial-gradient(
+    180px circle at var(--spot-x, 76%) var(--spot-y, 26%),
+    color-mix(in srgb, var(--spot-color, #ffb36b) 34%, transparent),
+    transparent 72%
+  );
+  mix-blend-mode: screen;
+}
+
+.ud-studio-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--dur-base) var(--ease-apple);
+  background: radial-gradient(
+    240px circle at var(--card-x, 50%) var(--card-y, 20%),
+    color-mix(in srgb, var(--spot-color, #ffb36b) 28%, transparent),
+    transparent 68%
+  );
+  mix-blend-mode: screen;
+}
+
+.ud-studio-card:hover::before {
+  opacity: 1;
+}
+
+.ud-studio-card-media {
+  transition: transform 460ms var(--ease-expo-out);
+}
+
+.ud-studio-card:hover .ud-studio-card-media {
+  transform: scale(1.055);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ud-light-beam,
+  .ud-light-beam-core,
+  .ud-studio-card::before,
+  .ud-studio-card-media {
+    transition: none !important;
+  }
+
+  .ud-studio-card:hover .ud-studio-card-media {
     transform: none !important;
   }
 }

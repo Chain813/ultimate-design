@@ -832,10 +832,13 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
       const entry = STAGE_STUDIOS[code];
       return entry.studio === studio && (!entry.tab || entry.tab === selectedTab);
     }) ?? Object.keys(STAGE_STUDIOS).sort().find((code) => STAGE_STUDIOS[code].studio === studio);
+    const leavingMapStudio =
+      studio !== "site" && studio !== "diagnosis" && studio !== "masterplan";
     set({
       activeStudio: studio, activeInspectorTab: selectedTab,
       activeRoute: legacy.route, activeSubTab: legacy.tab,
       ...(stage ? { activeStageCode: stage } : {}),
+      ...(leavingMapStudio ? { harnessLaunchRequest: null } : {}),
     });
     if (typeof window !== "undefined") {
       const nextHash = studioToHash(studio, selectedTab);

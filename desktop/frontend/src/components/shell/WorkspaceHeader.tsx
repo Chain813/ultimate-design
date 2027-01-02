@@ -1,7 +1,9 @@
 import { useEffect, useId, useRef, useState } from "react";
 import {
+  ArrowLeft,
   CircleHelp,
   CircleUserRound,
+  Home,
   Info,
   LayoutGrid,
   Maximize2,
@@ -40,6 +42,7 @@ export function WorkspaceHeader() {
     activeProjectId,
     activeStudio,
     activeInspectorTab,
+    navigateToStudio,
     settingsOpen,
     setSettingsOpen,
     setGuideOpen,
@@ -166,6 +169,28 @@ export function WorkspaceHeader() {
           className={iconBtn}
         >
           {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+        </button>
+        <button
+          type="button"
+          data-testid="header-back-home"
+          aria-label="返回主页"
+          title={activeStudio === "overview" ? "当前位于主页（点击回到项目概览）" : "返回项目主页"}
+          onClick={() => navigateToStudio("overview")}
+          className={
+            activeStudio === "overview"
+              ? "grid size-7 shrink-0 place-items-center rounded-md bg-[var(--accent-tint)] text-[var(--accent)] transition-colors hover:bg-[var(--accent)]/15 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+              : "group inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-[var(--sep-hairline)] bg-[var(--surface-canvas)] px-2.5 text-xs font-medium text-[var(--label-primary)] shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition-all hover:border-[var(--accent)]/35 hover:bg-[var(--accent-tint)] hover:text-[var(--accent)] active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+          }
+        >
+          {activeStudio === "overview" ? (
+            <Home size={14} />
+          ) : (
+            <>
+              <ArrowLeft size={12} className="transition-transform duration-150 group-hover:-translate-x-0.5" />
+              <Home size={12} />
+              <span>返回主页</span>
+            </>
+          )}
         </button>
         <ProjectSwitcherMenu />
         <span
