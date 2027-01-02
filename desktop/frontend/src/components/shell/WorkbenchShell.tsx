@@ -132,8 +132,17 @@ export function WorkbenchShell({
     }
   }, [sidebarCollapsed, legacySidebarCollapsed, setLegacySidebarCollapsed]);
 
+  const handledHarnessNonceRef = useRef<number | null>(null);
+
   useEffect(() => {
-    if (!harnessLaunchRequest) return;
+    if (!harnessLaunchRequest) {
+      handledHarnessNonceRef.current = null;
+      return;
+    }
+    if (handledHarnessNonceRef.current === harnessLaunchRequest.nonce) {
+      return;
+    }
+    handledHarnessNonceRef.current = harnessLaunchRequest.nonce;
     if (!isMapStudio(activeStudio)) {
       navigateToStudio("diagnosis", "targeting");
     }
