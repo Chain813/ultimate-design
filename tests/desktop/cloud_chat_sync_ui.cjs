@@ -391,6 +391,7 @@ test("NanoBananaStudio: auto-pull, disconnect clear, buildApiUrl(url, true), dis
     "./NanoBananaInspector": { NanoBananaInspector: "inspector" },
     "./SvgPreviewModal": { SvgPreviewModal: "svg" },
     "./ImageLightbox": { ImageLightbox: "lightbox" },
+    "./thinkingPricing": loadTs("features/nanoBanana/thinkingPricing.ts"),
     "./mediaActions": {
       downloadMedia: async (url, name) => {
         downloads.push({ url, name });

@@ -47,6 +47,7 @@ import { NanoBananaInspector } from "./NanoBananaInspector";
 import { SvgPreviewModal } from "./SvgPreviewModal";
 import { ImageLightbox } from "./ImageLightbox";
 import { downloadMedia } from "./mediaActions";
+import { parsePositiveYuan, resolveImageThinkingEstimate } from "./thinkingPricing";
 import { useSiteWhiteModelPicker } from "./useSiteWhiteModelPicker";
 import type {
   ImageStudioMode,
@@ -134,14 +135,6 @@ function parseBalanceYuan(text?: string | null): string | undefined {
   if (!text) return undefined;
   const m = /(?:当前余额|当前|余额)\s*[¥￥]\s*([0-9]+(?:\.[0-9]+)?)/.exec(text);
   return m ? m[1] : undefined;
-}
-
-const POSITIVE_YUAN_RE = /^(0|[1-9]\d{0,11})(?:\.\d{1,4})?$/;
-
-function parsePositiveYuan(raw: unknown): number | null {
-  if (typeof raw !== "string" || !POSITIVE_YUAN_RE.test(raw)) return null;
-  const val = Number(raw);
-  return Number.isFinite(val) && val > 0 ? val : null;
 }
 
 function getVerifiedRelaySizes(model: NanoBananaImageModel | null | undefined): string[] {
@@ -638,8 +631,9 @@ export function NanoBananaStudio({
     if (validSizes.length > 0 && !validSizes.includes(imageSize)) {
       setImageSize(catalog?.is_relay ? validSizes[0] : validSizes[validSizes.length - 1]);
     }
-    if (spec.default_thinking && spec.thinking_levels.includes(spec.default_thinking)) {
-      setThinkingLevel(spec.default_thinking as "minimal" | "medium" | "high");
+    const preferredThink = spec.default_thinking_level || spec.default_thinking;
+    if (preferredThink && spec.thinking_levels.includes(preferredThink)) {
+      setThinkingLevel(preferredThink as "minimal" | "medium" | "high");
     }
   };
 
@@ -1567,6 +1561,18 @@ export function NanoBananaStudio({
       if (isRelayImageSelectionUnavailable(activeModelObj, imageSize)) {
         return "当前生图费用核实中，暂不可用";
       }
+      const thinkEst = resolveImageThinkingEstimate({
+        model: activeModelObj,
+        imageSize,
+        thinkingLevel,
+        background,
+        imageMode,
+      });
+      if (thinkEst) {
+        return thinkEst.isLayerDecomposeProtection
+          ? `参考约 ¥${thinkEst.estimatedYuan} · 预冻 ¥${thinkEst.preholdYuan}（高思考+自动背景 6× 保护）`
+          : `参考约 ¥${thinkEst.estimatedYuan} · 预冻 ¥${thinkEst.preholdYuan}（多退少补）`;
+      }
       const est = activeModelObj?.relay_estimated_yuan?.[imageSize];
       return parsePositiveYuan(est) !== null
         ? `参考约 ¥${est} · 以实际账单为准`
@@ -1579,7 +1585,7 @@ export function NanoBananaStudio({
       return `约 $${usd.toFixed(2)} · ¥${(usd * fx).toFixed(2)}`;
     }
     return catalog?.configured === false ? "尚未连接生图服务" : "暂无可靠总价 · 以实际账单为准";
-  }, [catalog, engineTab, effectiveVideoDuration, videoResolution, activeModelObj, imageSize, isRelayImageSelectionUnavailable]);
+  }, [catalog, engineTab, effectiveVideoDuration, videoResolution, activeModelObj, imageSize, thinkingLevel, background, imageMode, isRelayImageSelectionUnavailable]);
 
   const turns = activeSession?.turns ?? [];
   const autoTranslate = engineTab === "video" ? autoTranslateVideo : autoTranslateImage;

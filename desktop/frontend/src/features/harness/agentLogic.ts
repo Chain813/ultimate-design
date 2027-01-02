@@ -154,8 +154,8 @@ export const AGENT_MODEL_OPTIONS: ReadonlyArray<AgentModelOption> = [
   },
   {
     value: "deepseek-flash",
-    label: "DeepSeek Flash（校园网中转）",
-    providers: ["urbandraw_relay"],
+    label: "DeepSeek Flash（极速高性价比）",
+    providers: ["auto", "urbandraw_relay", "deepseek"],
     supportsVision: false,
   },
 ];

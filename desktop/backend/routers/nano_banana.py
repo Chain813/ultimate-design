@@ -859,6 +859,34 @@ def _parse_positive_prehold_micro(raw: Any) -> int | None:
     return None
 
 
+def _parse_thinking_price_map(
+    raw_map: Any,
+    sizes: list[str],
+    parser: Callable[[Any], Any],
+) -> dict[str, dict[str, Any]]:
+    """Parse optional `{size: {thinking_level: value}}` maps strictly, skipping invalid entries."""
+    if not isinstance(raw_map, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for sz in sizes:
+        by_level = raw_map.get(sz)
+        if not isinstance(by_level, dict):
+            continue
+        clean_levels: dict[str, Any] = {}
+        for lvl, raw_val in by_level.items():
+            if not isinstance(lvl, str):
+                continue
+            norm_lvl = lvl.strip().lower()
+            if norm_lvl not in SUPPORTED_THINKING_LEVELS:
+                continue
+            parsed_val = parser(raw_val)
+            if parsed_val is not None:
+                clean_levels[norm_lvl] = parsed_val
+        if clean_levels:
+            out[sz] = clean_levels
+    return out
+
+
 def _clear_relay_pricing_cache() -> None:
     with _RELAY_PRICE_LOCK:
         _RELAY_PRICE_CACHE["ts"] = 0.0
@@ -1010,12 +1038,28 @@ def _get_relay_pricing_map() -> dict[str, dict[str, Any]] | None:
                     clean_hold = {}
             if mid in _KNOWN_RELAY_MODEL_IDS and (clean_sizes or is_explicit_pause):
                 has_verified_or_paused = True
+            raw_def_think = entry.get("default_thinking_level")
+            def_think = (
+                raw_def_think.strip().lower()
+                if isinstance(raw_def_think, str) and raw_def_think.strip().lower() in SUPPORTED_THINKING_LEVELS
+                else None
+            )
             parsed[mid] = {
                 "media_type": "image",
                 "available": bool(clean_sizes),
                 "allowed_sizes": clean_sizes,
                 "estimated_yuan": clean_est,
                 "prehold_micro": clean_hold,
+                "default_thinking_level": def_think,
+                "estimated_yuan_by_thinking": _parse_thinking_price_map(
+                    entry.get("estimated_yuan_by_thinking"), clean_sizes, _parse_positive_yuan
+                ),
+                "prehold_micro_by_thinking": _parse_thinking_price_map(
+                    entry.get("prehold_micro_by_thinking"), clean_sizes, _parse_positive_prehold_micro
+                ),
+                "prehold_micro_by_thinking_auto": _parse_thinking_price_map(
+                    entry.get("prehold_micro_by_thinking_auto"), clean_sizes, _parse_positive_prehold_micro
+                ),
             }
 
     if not parsed or not has_verified_or_paused:
@@ -1081,6 +1125,23 @@ def get_nano_banana_catalog() -> dict[str, Any]:
             model_entry["relay_allowed_sizes"] = valid_sizes
             model_entry["relay_estimated_yuan"] = relay_est
             model_entry["relay_prehold_micro"] = relay_hold
+            if relay_item:
+                if relay_item.get("default_thinking_level") in item["thinking_levels"]:
+                    model_entry["default_thinking_level"] = relay_item["default_thinking_level"]
+                for src_key, dst_key in (
+                    ("estimated_yuan_by_thinking", "relay_estimated_yuan_by_thinking"),
+                    ("prehold_micro_by_thinking", "relay_prehold_micro_by_thinking"),
+                    ("prehold_micro_by_thinking_auto", "relay_prehold_micro_by_thinking_auto"),
+                ):
+                    raw_by_t = relay_item.get(src_key)
+                    if isinstance(raw_by_t, dict) and raw_by_t:
+                        filtered = {
+                            sz: raw_by_t[sz]
+                            for sz in valid_sizes
+                            if sz in raw_by_t and isinstance(raw_by_t[sz], dict)
+                        }
+                        if filtered:
+                            model_entry[dst_key] = filtered
         else:
             model_entry["available"] = True
         image_models_payload.append(model_entry)

@@ -431,16 +431,24 @@ export function SettingsSheet() {
     const check = revision.current;
     setTestingLlm(true);
     try {
-      const response = await apiPost<{ ok: boolean }>("/api/v1/system/settings/test-llm", {
+      const response = await apiPost<{ ok: boolean; message?: string }>("/api/v1/system/settings/test-llm", {
         model: settingsForm.llm_model, base_url: settingsForm.llm_base_url, api_key: settingsForm.llm_api_key,
       });
       if (check !== revision.current) return;
+      const detailMsg = typeof response?.message === "string"
+        ? response.message.trim().replace(/UrbanDraw/g, "极研")
+        : "";
       setTextCheck(response.ok === true);
-      setSettingsFeedback(response.ok === true ? "文本连接测试通过。" : "连接测试失败，请检查文本服务配置。");
-    } catch {
+      setSettingsFeedback(
+        detailMsg || (response.ok === true ? "文本连接测试通过。" : "连接测试失败，请检查文本服务配置。"),
+      );
+    } catch (err) {
       if (check !== revision.current) return;
       setTextCheck(false);
-      setSettingsFeedback("连接测试失败，请检查文本服务配置。");
+      const errMsg = err instanceof Error && err.message.trim()
+        ? err.message.trim().replace(/UrbanDraw/g, "极研")
+        : "";
+      setSettingsFeedback(errMsg || "连接测试失败，请检查文本服务配置。");
     } finally {
       setTestingLlm(false);
     }
@@ -1647,19 +1655,33 @@ export function SettingsSheet() {
                       ))}
                     </select>
                   ) : (
-                    <input
-                      type="text"
-                      data-testid="settings-llm-model"
-                      value={settingsForm.llm_model || ""}
-                      onChange={(e) =>
-                        setSettingsForm((s) => ({
-                          ...s,
-                          llm_model: e.target.value,
-                        }))
-                      }
-                      placeholder="deepseek-chat"
-                      className="apple-field w-full"
-                    />
+                    <>
+                      <input
+                        type="text"
+                        data-testid="settings-llm-model"
+                        list={settingsForm.llm_provider === "deepseek" ? "deepseek-direct-models" : undefined}
+                        value={settingsForm.llm_model || ""}
+                        onChange={(e) =>
+                          setSettingsForm((s) => ({
+                            ...s,
+                            llm_model: e.target.value,
+                          }))
+                        }
+                        placeholder={
+                          settingsForm.llm_provider === "deepseek"
+                            ? "deepseek-flash / deepseek-chat"
+                            : "deepseek-chat"
+                        }
+                        className="apple-field w-full"
+                      />
+                      {settingsForm.llm_provider === "deepseek" && (
+                        <datalist id="deepseek-direct-models">
+                          <option value="deepseek-flash">DeepSeek Flash（支持关闭 / Low / High / Max 4 档思考）</option>
+                          <option value="deepseek-chat">DeepSeek Chat</option>
+                          <option value="deepseek-reasoner">DeepSeek Reasoner</option>
+                        </datalist>
+                      )}
+                    </>
                   )}
                 </div>
               </div>

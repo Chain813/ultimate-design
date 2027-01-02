@@ -196,17 +196,20 @@ def test_thinking_effort_wire_mapping_and_model_whitelists() -> None:
     assert fn("gemini-2.5-flash-lite", "xhigh", "urbandraw_relay") is None
     assert fn("gemini-2.5-flash-lite", "max", "urbandraw_relay") is None
 
-    # DeepSeek Flash: effort modes on UrbanDraw relay only
-    assert fn("deepseek-flash", "none", "urbandraw_relay") == "none"
-    assert fn("deepseek-flash", "low", "urbandraw_relay") == "low"
-    assert fn("deepseek-flash", "high", "urbandraw_relay") == "high"
-    assert fn("deepseek-flash", "max", "urbandraw_relay") == "max"
-    assert fn("deepseek-flash", "xhigh", "urbandraw_relay") is None
+    # DeepSeek Flash: effort modes on BOTH UrbanDraw relay and direct DeepSeek API
+    for prov in ("urbandraw_relay", "deepseek"):
+        assert fn("deepseek-flash", "none", prov) == "none"
+        assert fn("deepseek-flash", "low", prov) == "low"
+        assert fn("deepseek-flash", "high", prov) == "high"
+        assert fn("deepseek-flash", "max", prov) == "max"
+        assert fn("deepseek-flash", "xhigh", prov) is None
 
     # Non-UrbanDraw / direct non-Gemini providers omit reasoning_effort cleanly
     assert fn("gemini-4-neon", "xhigh", "ollama") is None
     assert fn("gemini-4-neon", "xhigh", "custom_openai") is None
-    assert fn("deepseek-flash", "high", "deepseek") is None
+    assert fn("deepseek-flash", "high", "ollama") is None
+    assert fn("deepseek-flash", "high", "custom_openai") is None
+    assert fn("deepseek-chat", "high", "deepseek") is None
 
     # Expanded whitelists include all 11 official models
     for expected_id in (
@@ -486,3 +489,229 @@ def test_agent_gateway_and_loop_forward_thinking_level_thought_and_breakdown(
     assert done2["token_breakdown"]["thought_tokens"] == 190
     assert done2["token_breakdown"]["input_tokens"] == 620
     assert done2["actual_cost_yuan"] == 0.017
+
+
+def test_nano_banana_catalog_forwards_per_thinking_pricing_and_prehold_maps(monkeypatch) -> None:
+    from desktop.backend.routers import nano_banana
+
+    nano_banana._clear_relay_pricing_cache()
+    monkeypatch.setattr(
+        nano_banana,
+        "_resolve_studio_gemini_credentials",
+        lambda: ("https://draw.239020.xyz", _make_demo_token("ud_dev", "nb_price_tok")),
+    )
+
+    class _FakeResp:
+        status_code = 200
+
+        @staticmethod
+        def json() -> dict[str, Any]:
+            return {
+                "models": [
+                    {
+                        "id": "gemini-nano-banana-3",
+                        "media_type": "image",
+                        "available": True,
+                        "allowed_sizes": ["1K", "2K"],
+                        "default_thinking_level": "medium",
+                        "estimated_yuan": {"1K": "0.31", "2K": "0.45"},
+                        "prehold_micro": {"1K": 4500, "2K": 6500},
+                        "estimated_yuan_by_thinking": {
+                            "1K": {"minimal": "0.31", "medium": "0.70", "high": "0.99", "bogus": "1.23"},
+                            "2K": {"minimal": "0.45", "medium": "0.84", "high": "bad"},
+                        },
+                        "prehold_micro_by_thinking": {
+                            "1K": {"minimal": 4500, "medium": 8500, "high": 11500},
+                        },
+                        "prehold_micro_by_thinking_auto": {
+                            "1K": {"minimal": 4500, "medium": 8500, "high": 28000, "extreme": 99999},
+                            "2K": {"high": -5},
+                        },
+                    }
+                ]
+            }
+
+    monkeypatch.setattr(nano_banana, "_fetch_relay_products_http", lambda *a, **kw: _FakeResp())
+    try:
+        cat = nano_banana.get_nano_banana_catalog()
+        nb3 = next(m for m in cat["image_models"] if m["id"] == "gemini-nano-banana-3")
+        assert cat["is_relay"] is True
+        assert nb3["default_thinking_level"] == "medium"
+        assert nb3["relay_estimated_yuan_by_thinking"] == {
+            "1K": {"minimal": "0.31", "medium": "0.70", "high": "0.99"},
+            "2K": {"minimal": "0.45", "medium": "0.84"},
+        }
+        assert nb3["relay_prehold_micro_by_thinking"] == {
+            "1K": {"minimal": 4500, "medium": 8500, "high": 11500},
+        }
+        assert nb3["relay_prehold_micro_by_thinking_auto"] == {
+            "1K": {"minimal": 4500, "medium": 8500, "high": 28000},
+        }
+    finally:
+        nano_banana._clear_relay_pricing_cache()
+
+
+def test_test_llm_and_test_image_never_leak_direct_keys_to_urbandraw_relay(monkeypatch) -> None:
+    from desktop.backend.routers import system as sys_router
+    import requests
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", _make_demo_token("ds_env", "secret_key"))
+    monkeypatch.setenv("GEMINI_API_KEY", _make_demo_token("AIza_env", "google_key"))
+    monkeypatch.setattr(sys_router, "load_user_settings", lambda: {})
+
+    calls: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict[str, Any], headers: dict[str, str] | None = None):
+            self.status_code = status_code
+            self._payload = payload
+            self.headers = headers or {}
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    def _fake_get(url: str, headers: dict[str, str] | None = None, timeout: Any = None):
+        calls.append({"method": "GET", "url": url, "headers": dict(headers or {})})
+        return _FakeResp(200, {"balance_yuan": "12.34"}, {"X-UD-Balance-Yuan": "12.34"})
+
+    def _fake_post(url: str, headers: dict[str, str] | None = None, json: dict[str, Any] | None = None, timeout: Any = None):
+        calls.append({"method": "POST", "url": url, "headers": dict(headers or {}), "json": dict(json or {})})
+        if (json or {}).get("model") == "bad-model":
+            return _FakeResp(400, {"error": {"message": "Model Not Exist"}})
+        return _FakeResp(200, {"choices": [{"message": {"content": "pong"}}]})
+
+    monkeypatch.setattr(requests, "get", _fake_get)
+    monkeypatch.setattr(requests, "post", _fake_post)
+
+    # 1. UrbanDraw relay NOT logged in + DEEPSEEK_API_KEY present in env -> MUST fail closed (never send DEEPSEEK_API_KEY)
+    r_unauth = sys_router.test_llm_connectivity(
+        {"base_url": "https://draw.239020.xyz/v1/chat/completions", "model": "deepseek-flash", "api_key": ""}
+    )
+    assert r_unauth["ok"] is False
+    assert r_unauth["status"] == "unconfigured"
+    assert calls == []
+
+    # 2. UrbanDraw relay logged in + DEEPSEEK_API_KEY present in env -> MUST send ud_dev_ device token
+    dev_tok = _make_demo_token("ud_dev", "relay_probe_tok")
+    urban_draw.post_urban_draw_session(
+        urban_draw.UrbanDrawSessionPayload(
+            device_token=dev_tok,
+            device_id="dev_probe_01",
+            api_base_url="https://draw.239020.xyz",
+            web_base_url="https://draw.jiyan.ink",
+        )
+    )
+    r_ok = sys_router.test_llm_connectivity(
+        {"base_url": "https://draw.239020.xyz/v1/chat/completions", "model": "deepseek-flash", "api_key": ""}
+    )
+    assert r_ok["ok"] is True
+    assert r_ok["balance_yuan"] == "12.34"
+    assert calls[-1]["url"] == "https://draw.239020.xyz/v1/models"
+    assert calls[-1]["headers"]["Authorization"] == f"Bearer {dev_tok}"
+
+    # 3. Direct DeepSeek probe for deepseek-flash sends reasoning_effort="none" + thinking disabled
+    r_ds = sys_router.test_llm_connectivity(
+        {"base_url": "https://api.deepseek.com/chat/completions", "model": "deepseek-flash", "api_key": ""}
+    )
+    assert r_ds["ok"] is True
+    assert calls[-1]["json"]["model"] == "deepseek-flash"
+    assert calls[-1]["json"]["reasoning_effort"] == "none"
+    assert calls[-1]["json"]["thinking"] == {"type": "disabled"}
+
+    # 4. Direct DeepSeek error surfaces concise safe diagnostic message
+    r_bad = sys_router.test_llm_connectivity(
+        {"base_url": "https://api.deepseek.com/chat/completions", "model": "bad-model", "api_key": ""}
+    )
+    assert r_bad["ok"] is False
+    assert "Model Not Exist" in r_bad["message"]
+
+    # 5. test_image_connectivity MUST NOT leak AIza... GEMINI_API_KEY to UrbanDraw relay
+    urban_draw.clear_urban_draw_session(reset_orders=True)
+    monkeypatch.setattr(sys_router, "get_configured_gemini_api_key", lambda: _make_demo_token("AIza_env", "google_key"))
+    monkeypatch.setattr(sys_router, "get_effective_setting", lambda k, d="": "https://draw.239020.xyz" if k == "GEMINI_API_BASE_URL" else d)
+    r_img = sys_router.test_image_connectivity(
+        {"image_provider": "gemini", "gemini_base_url": "https://draw.239020.xyz"}
+    )
+    assert r_img["ok"] is False
+    assert r_img["status"] == "unconfigured"
+    r_img_exp = sys_router.test_image_connectivity(
+        {"image_provider": "gemini", "gemini_base_url": "https://draw.239020.xyz", "gemini_api_key": _make_demo_token("AIza", "manual")}
+    )
+    assert r_img_exp["ok"] is False
+    assert "Google API Key" in r_img_exp["message"]
+
+
+def test_deepseek_routing_in_copilot_and_agent_auto_mode(monkeypatch) -> None:
+    from desktop.backend.harness_core import gateway
+
+    monkeypatch.setattr(gateway, "_gemini_direct_is_configured", lambda: True)
+    monkeypatch.setattr(gateway, "_relay_is_configured", lambda: False)
+    monkeypatch.setattr(gateway, "_deepseek_is_configured", lambda: True)
+    monkeypatch.setattr(gateway, "_deepseek_profile", lambda: ("api.deepseek.com", "deepseek-chat", "ds_key_synthetic_123456"))
+
+    # auto + deepseek-flash MUST route to deepseek, NOT gemini_direct!
+    prov, _tpl, _lb = gateway.resolve_agent_provider("auto", model="deepseek-flash")
+    assert prov == "deepseek"
+
+    # auto + gemini-helium with only deepseek configured falls back cleanly to deepseek-chat (no HTTP 400!)
+    monkeypatch.setattr(gateway, "_gemini_direct_is_configured", lambda: False)
+    captured_bodies: list[dict[str, Any]] = []
+
+    class _FakeConn:
+        def __init__(self, host, port, timeout=None):
+            self.host = host
+
+        def request(self, method, path, body, headers):
+            captured_bodies.append(json.loads(body.decode("utf-8")))
+
+        def getresponse(self):
+            raw = json.dumps(
+                {
+                    "model": captured_bodies[-1]["model"],
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                }
+            ).encode("utf-8")
+
+            class _Resp:
+                status = 200
+
+                def read(self, _n: int = -1) -> bytes:
+                    return raw
+
+                def getheader(self, _name: str, default=None):
+                    return default
+
+            return _Resp()
+
+        def close(self):
+            pass
+
+    with patch("http.client.HTTPSConnection", _FakeConn):
+        res_gem = gateway.call_tool_chat_turn(
+            messages=[{"role": "user", "content": "hi"}],
+            provider_mode="auto",
+            model="gemini-helium",
+            opt_in=True,
+            public_data=True,
+        )
+        assert res_gem["provider"] == "deepseek"
+        assert captured_bodies[-1]["model"] == "deepseek-chat"
+        assert "reasoning_effort" not in captured_bodies[-1]
+
+        res_ds = gateway.call_tool_chat_turn(
+            messages=[{"role": "user", "content": "hi"}],
+            provider_mode="auto",
+            model="deepseek-flash",
+            thinking_level="none",
+            opt_in=True,
+            public_data=True,
+        )
+        assert res_ds["provider"] == "deepseek"
+        assert captured_bodies[-1]["model"] == "deepseek-flash"
+        assert captured_bodies[-1]["reasoning_effort"] == "none"
+        assert captured_bodies[-1]["thinking"] == {"type": "disabled"}
+
+    # _resolve_api_model prevents sending gemini-* to api.deepseek.com in Copilot RAG stream
+    assert llm_engine._resolve_api_model("https://api.deepseek.com/chat/completions", "gemini-helium") == "deepseek-chat"
+    assert llm_engine._resolve_api_model("https://api.deepseek.com/chat/completions", "deepseek-flash") == "deepseek-flash"

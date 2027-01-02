@@ -49,9 +49,13 @@ export interface NanoBananaImageModel {
   tokens: Record<string, number>;
   supports_search_grounding: boolean;
   available?: boolean;
+  default_thinking_level?: string;
   relay_allowed_sizes?: string[];
   relay_estimated_yuan?: Record<string, string>;
   relay_prehold_micro?: Record<string, number>;
+  relay_estimated_yuan_by_thinking?: Record<string, Record<string, string>>;
+  relay_prehold_micro_by_thinking?: Record<string, Record<string, number>>;
+  relay_prehold_micro_by_thinking_auto?: Record<string, Record<string, number>>;
 }
 
 export interface CostEstimate {

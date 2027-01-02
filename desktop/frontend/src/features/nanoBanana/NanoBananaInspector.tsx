@@ -1,5 +1,6 @@
 import { Box, Crop, Globe, Layers, Loader2, Sparkles, Video } from "lucide-react";
 import { AppleButton } from "../../components/ui";
+import { parsePositiveYuan, resolveImageThinkingEstimate } from "./thinkingPricing";
 import type {
   ImageStudioMode,
   NanoBananaCatalog,
@@ -71,12 +72,8 @@ interface NanoBananaInspectorProps {
   onChangeVideoDuration: (sec: number) => void;
 }
 
-const POSITIVE_YUAN_RE = /^(0|[1-9]\d{0,11})(?:\.\d{1,4})?$/;
-
 function parseRelayYuan(raw: unknown): number | null {
-  if (typeof raw !== "string" || !POSITIVE_YUAN_RE.test(raw)) return null;
-  const val = Number(raw);
-  return Number.isFinite(val) && val > 0 ? val : null;
+  return parsePositiveYuan(raw);
 }
 
 function hasVerifiedRelayPrice(model: NanoBananaImageModel): boolean {
@@ -345,6 +342,15 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
       ? activeModel.relay_estimated_yuan?.[imageSize]
       : undefined;
   const activeRelayEst = parseRelayYuan(activeRelayEstRaw) !== null ? activeRelayEstRaw : undefined;
+  const activeThinkingEstimate = isRelay
+    ? resolveImageThinkingEstimate({
+        model: activeModel,
+        imageSize,
+        thinkingLevel,
+        background,
+        imageMode,
+      })
+    : null;
 
   // Image mode inspector
   return (
@@ -431,8 +437,17 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
       <section>
         <div className="mb-1.5 flex items-center justify-between">
           <span className="font-medium text-[var(--label-secondary)]">分辨率</span>
-          <span className="text-[11px] font-medium text-[var(--label-primary)] ud-tabular">
-            {isRelay ? (activeRelayEst ? `参考约 ¥${activeRelayEst}` : "费用待核实") : "暂无可靠总价"}
+          <span
+            data-testid="nb-resolution-price-label"
+            className="text-[11px] font-medium text-[var(--label-primary)] ud-tabular"
+          >
+            {isRelay
+              ? activeThinkingEstimate
+                ? `参考约 ¥${activeThinkingEstimate.estimatedYuan} · 预冻 ¥${activeThinkingEstimate.preholdYuan}`
+                : activeRelayEst
+                  ? `参考约 ¥${activeRelayEst}`
+                  : "费用待核实"
+              : "暂无可靠总价"}
           </span>
         </div>
         <div className="grid grid-cols-4 gap-1.5">
@@ -501,6 +516,7 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
               <button
                 key={val}
                 type="button"
+                data-testid={`nb-bg-${val}`}
                 onClick={() => onSelectBackground(val)}
                 className={`rounded-lg border py-1 text-center font-medium ${
                   background === val
@@ -541,11 +557,18 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
       {activeModel && activeModel.thinking_levels.length > 0 && imageMode !== "upscale" && (
         <section>
           <div className="mb-1.5 font-medium text-[var(--label-secondary)]">思考强度</div>
-          <div className="grid grid-cols-3 gap-1.5">
+          <div
+            className="grid gap-1.5"
+            style={{
+              gridTemplateColumns: `repeat(${activeModel.thinking_levels.length}, minmax(0, 1fr))`,
+            }}
+          >
             {activeModel.thinking_levels.map((lvl) => (
               <button
                 key={lvl}
                 type="button"
+                data-testid={`nb-think-${lvl}`}
+                aria-pressed={thinkingLevel === lvl}
                 onClick={() => onSelectThinkingLevel(lvl as "minimal" | "medium" | "high")}
                 className={`rounded-lg border py-1 text-center font-medium ${
                   thinkingLevel === lvl
@@ -557,6 +580,39 @@ export function NanoBananaInspector(props: NanoBananaInspectorProps) {
               </button>
             ))}
           </div>
+          {isRelay && activeThinkingEstimate && (
+            <div
+              data-testid="nb-thinking-estimate-card"
+              className="mt-2 space-y-1 rounded-xl border border-[var(--sep-hairline)] bg-black/[0.02] p-2.5 text-[11px] ud-tabular"
+            >
+              <div className="flex items-center justify-between gap-2 text-[var(--label-secondary)]">
+                <span>本次参考估价</span>
+                <span className="font-semibold text-[var(--label-primary)]">
+                  约 ¥{activeThinkingEstimate.estimatedYuan}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[var(--label-secondary)]">
+                <span>预冻参考金额</span>
+                <span className="font-semibold text-[var(--accent)]">
+                  ¥{activeThinkingEstimate.preholdYuan}（多退少补）
+                </span>
+              </div>
+              {activeThinkingEstimate.isLayerDecomposeProtection && (
+                <div
+                  data-testid="nb-layer-protection-note"
+                  className="rounded-lg border border-[#b25000]/20 bg-[#FF9500]/10 px-2 py-1 text-[10.5px] leading-snug text-[#983914]"
+                >
+                  高思考 + 自动背景：启用 6× 多层拆解预冻保护（若仅输出单图，多余预冻自动原路退回）。
+                </div>
+              )}
+              {!activeThinkingEstimate.isLayerDecomposeProtection &&
+                activeThinkingEstimate.thoughtTokens > 0 && (
+                  <div className="text-[10.5px] text-[var(--label-tertiary)]">
+                    含约 {activeThinkingEstimate.thoughtTokens.toLocaleString("zh-CN")} tokens 思考参考预算，按实扣结算。
+                  </div>
+                )}
+            </div>
+          )}
         </section>
       )}
 

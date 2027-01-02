@@ -639,14 +639,9 @@ def update_settings(payload: dict[str, Any] = Body(default_factory=dict)) -> dic
 @router.post("/settings/test-llm", dependencies=[Depends(verify_session_token)])
 def test_llm_connectivity(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
     """Verify LLM endpoint connectivity gracefully without throwing 500 on offline/401."""
-    import sys
-
     import requests
 
     settings = load_user_settings()
-    raw_key = payload.get("api_key")
-    if not raw_key or "****" in str(raw_key):
-        raw_key = os.environ.get("DEEPSEEK_API_KEY") or settings.get("DEEPSEEK_API_KEY", "")
     api_url = (
         payload.get("base_url")
         or payload.get("api_url")
@@ -668,9 +663,23 @@ def test_llm_connectivity(payload: dict[str, Any] = Body(default_factory=dict)) 
     endpoint_url = _normalize_chat_endpoint(str(api_url))
     is_ollama_local = is_local_ollama_endpoint(endpoint_url)
     is_ud_relay = is_urban_draw_relay(endpoint_url)
-    if is_ud_relay and not raw_key:
-        raw_key = resolve_llm_api_key_for_url(endpoint_url)
     model = _resolve_api_model(endpoint_url, str(model))
+
+    explicit_raw = str(payload.get("api_key") or "").strip()
+    has_explicit_key = bool(explicit_raw and "****" not in explicit_raw)
+
+    # Resolve target-scoped credentials strictly so DEEPSEEK_API_KEY is NEVER sent to UrbanDraw relay.
+    if is_ud_relay:
+        if has_explicit_key and explicit_raw.startswith(("ud_live_", "ud_dev_")):
+            raw_key = explicit_raw
+        else:
+            raw_key = resolve_llm_api_key_for_url(endpoint_url)
+    elif is_ollama_local:
+        raw_key = ""
+    elif has_explicit_key:
+        raw_key = explicit_raw
+    else:
+        raw_key = str(os.environ.get("DEEPSEEK_API_KEY") or settings.get("DEEPSEEK_API_KEY", "") or "").strip()
 
     if not raw_key and not is_ollama_local:
         return {
@@ -689,6 +698,25 @@ def test_llm_connectivity(payload: dict[str, Any] = Body(default_factory=dict)) 
     req_headers: dict[str, str] = {"Content-Type": "application/json"}
     if raw_key:
         req_headers["Authorization"] = f"Bearer {raw_key}"
+
+    def _safe_error_snippet(resp_obj: Any) -> str:
+        detail = ""
+        try:
+            data = resp_obj.json()
+            if isinstance(data, dict):
+                err = data.get("error")
+                if isinstance(err, dict) and err.get("message"):
+                    detail = str(err["message"])
+                elif isinstance(err, str):
+                    detail = err
+                elif data.get("message"):
+                    detail = str(data["message"])
+        except Exception:
+            detail = ""
+        detail = " ".join(detail.split())[:160]
+        if raw_key and raw_key in detail:
+            detail = detail.replace(raw_key, "***")
+        return detail
 
     t0 = time.perf_counter()
     try:
@@ -716,6 +744,8 @@ def test_llm_connectivity(payload: dict[str, Any] = Body(default_factory=dict)) 
                     "latency_ms": latency_ms,
                     "message": f"UrbanDraw 云端文本推演就绪（{model}{bal_hint} · {latency_ms} ms）",
                 }
+            snippet = _safe_error_snippet(resp)
+            suffix = f"：{snippet}" if snippet else ""
             return {
                 "status": "error",
                 "ok": False,
@@ -726,20 +756,25 @@ def test_llm_connectivity(payload: dict[str, Any] = Body(default_factory=dict)) 
                 "message": (
                     "UrbanDraw 设备授权已失效，请重新一键登录"
                     if resp.status_code in (401, 403)
-                    else f"UrbanDraw 接口返回 HTTP {resp.status_code}"
+                    else f"UrbanDraw 接口返回 HTTP {resp.status_code}{suffix}"
                 ),
             }
+
+        probe_payload: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 8,
+            "stream": False,
+        }
+        if model == "deepseek-flash":
+            probe_payload["reasoning_effort"] = "none"
+            probe_payload["thinking"] = {"type": "disabled"}
 
         resp = requests.post(
             endpoint_url,
             headers=req_headers,
-            json={
-                "model": model,
-                "messages": [{"role": "user", "content": "ping"}],
-                "max_tokens": 4,
-                "stream": False,
-            },
-            timeout=8,
+            json=probe_payload,
+            timeout=15,
         )
         latency_ms = int((time.perf_counter() - t0) * 1000)
         if resp.status_code == 200:
@@ -749,8 +784,10 @@ def test_llm_connectivity(payload: dict[str, Any] = Body(default_factory=dict)) 
                 "reachable": True,
                 "model": model,
                 "latency_ms": latency_ms,
-                "message": f"大模型接口连接正常 ({latency_ms} ms)",
+                "message": f"大模型接口连接正常（{model} · {latency_ms} ms）",
             }
+        snippet = _safe_error_snippet(resp)
+        suffix = f"（{snippet}）" if snippet else ""
         return {
             "status": "error",
             "ok": False,
@@ -758,7 +795,7 @@ def test_llm_connectivity(payload: dict[str, Any] = Body(default_factory=dict)) 
             "http_status": resp.status_code,
             "model": model,
             "latency_ms": latency_ms,
-            "message": f"接口返回 HTTP {resp.status_code}，请检查 API Key、余额或接口地址",
+            "message": f"接口返回 HTTP {resp.status_code}{suffix}，请检查 API Key、余额或模型名称",
         }
     except Exception as exc:
         latency_ms = int((time.perf_counter() - t0) * 1000)
@@ -848,15 +885,42 @@ def test_image_connectivity(payload: dict[str, Any] = Body(default_factory=dict)
 
     raw_gemini_key = payload.get("gemini_api_key")
     has_explicit_key = bool(raw_gemini_key and str(raw_gemini_key).strip() and "****" not in str(raw_gemini_key))
-    if not has_explicit_key:
-        dev_token = (
-            get_active_urban_draw_device_token(gemini_base_url)
-            if is_urban_draw_relay(gemini_base_url)
-            else ""
-        )
-        if dev_token:
-            raw_gemini_key = dev_token
-        elif _origin_pair_probe(gemini_base_url) != _origin_pair_probe(saved_gemini_base):
+    is_ud_image_relay = is_urban_draw_relay(gemini_base_url)
+
+    # Strictly isolate UrbanDraw relay from Google AI Studio API keys (never leak AIza... to relay).
+    if is_ud_image_relay:
+        explicit_gem = str(raw_gemini_key or "").strip() if has_explicit_key else ""
+        if explicit_gem and not explicit_gem.startswith(("ud_live_", "ud_dev_")):
+            return {
+                "status": "error",
+                "ok": False,
+                "reachable": False,
+                "provider": "gemini",
+                "model": gemini_model,
+                "latency_ms": 0,
+                "message": "极研云端生图仅支持设备授权登录或 ud_live_ 密钥，不会发送 Google API Key。",
+            }
+        if explicit_gem:
+            raw_gemini_key = explicit_gem
+        else:
+            dev_token = get_active_urban_draw_device_token(gemini_base_url)
+            if dev_token:
+                raw_gemini_key = dev_token
+            else:
+                saved_gem = str(get_configured_gemini_api_key() or "").strip()
+                raw_gemini_key = saved_gem if saved_gem.startswith(("ud_live_", "ud_dev_")) else ""
+                if not raw_gemini_key:
+                    return {
+                        "status": "unconfigured",
+                        "ok": False,
+                        "reachable": False,
+                        "provider": "gemini",
+                        "model": gemini_model,
+                        "latency_ms": 0,
+                        "message": "请先一键登录极研云端账号（免粘贴密钥），或填写 ud_live_ 密钥。",
+                    }
+    elif not has_explicit_key:
+        if _origin_pair_probe(gemini_base_url) != _origin_pair_probe(saved_gemini_base):
             return {
                 "status": "error",
                 "ok": False,
@@ -866,8 +930,7 @@ def test_image_connectivity(payload: dict[str, Any] = Body(default_factory=dict)
                 "latency_ms": 0,
                 "message": "您切换了新的生图接口地址；为防止将旧站点的密钥发往新主机，请先填入新站点的生图密钥后再测试连接。",
             }
-        else:
-            raw_gemini_key = get_configured_gemini_api_key()
+        raw_gemini_key = get_configured_gemini_api_key()
 
     return probe_gemini_image_connection(
         api_key=str(raw_gemini_key or "").strip(),

@@ -509,15 +509,37 @@ async function inspect() {
   const meterText = byTestId("agent-cost-meter").textContent || "";
   checks.costMeterUpdated = meterText.includes("0.0082") && (meterText.includes("1,840") || meterText.includes("1840"));
 
-  // 6. Verify CopilotPane segmented toggle switches cleanly between 法规问答 and 自主工具 Agent
+  // 6. Verify CopilotPane defaults to unified Agent mode and switches cleanly to RAG ("法规问答模式") and back
   window.qa.store.setState({ copilotOpen: true });
-  await wait(() => byTestId("copilot-drawer") && byTestId("copilot-mode-rag"), "copilot drawer opened in RAG mode");
+  await wait(() => byTestId("copilot-drawer") && byTestId("copilot-mode-agent") && byTestId("copilot-mode-rag"), "copilot drawer opened in default Agent mode");
   await delay(80);
-  checks.copilotRagModeIntact = (byTestId("copilot-drawer").textContent || "").includes("法规问答模式");
+  const initialAgentPanel = byTestId("copilot-agent-panel");
+  checks.copilotDefaultAgentModeOk = Boolean(
+    byTestId("copilot-mode-agent").getAttribute("aria-pressed") === "true"
+    && initialAgentPanel
+    && initialAgentPanel.getAttribute("aria-hidden") !== "true"
+    && !initialAgentPanel.classList.contains("hidden")
+    && initialAgentPanel.querySelector('[data-testid="agent-session-pane"][data-compact="true"]'),
+  );
+
+  byTestId("copilot-mode-rag").click();
+  await wait(
+    () => {
+      const agentPanel = byTestId("copilot-agent-panel");
+      const hidden = !agentPanel || agentPanel.getAttribute("aria-hidden") === "true" || agentPanel.classList.contains("hidden");
+      return hidden && (byTestId("copilot-drawer").textContent || "").includes("法规问答模式");
+    },
+    "copilot switched into RAG mode cleanly",
+  );
+  checks.copilotRagModeIntact =
+    byTestId("copilot-mode-rag").getAttribute("aria-pressed") === "true"
+    && (byTestId("copilot-drawer").textContent || "").includes("法规问答模式");
 
   byTestId("copilot-mode-agent").click();
   await wait(
     () => byTestId("copilot-agent-panel")
+      && byTestId("copilot-agent-panel").getAttribute("aria-hidden") !== "true"
+      && !byTestId("copilot-agent-panel").classList.contains("hidden")
       && byTestId("copilot-agent-panel").querySelector('[data-testid="agent-session-pane"][data-compact="true"]'),
     "copilot compact agent mode mounted",
   );

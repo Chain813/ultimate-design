@@ -962,6 +962,7 @@ def _relay_agent_profile(requested_model: str | None = None) -> tuple[str, str, 
 def resolve_agent_provider(
     provider_mode: str = "auto",
     *,
+    model: str | None = None,
     folder: Path | str | None = None,
     project_id: str | None = None,
 ) -> tuple[str, dict[str, Any] | None, bool]:
@@ -1008,6 +1009,21 @@ def resolve_agent_provider(
         raise StoreError("COURSE_POLICY_VIOLATION", 403)
 
     if allow_remote:
+        norm_req = (normalize_agent_model(model) or "").lower()
+        if norm_req.startswith("deepseek-"):
+            preferred_url = ""
+            try:
+                url, _mdl = _configured_profile()
+                preferred_url = f"{url.scheme}://{url.netloc}".lower()
+            except (ContractError, ValueError, OSError, ImportError):
+                preferred_url = ""
+            relay_preferred = any(h in preferred_url for h in _RELAY_HOSTS)
+            if norm_req in _RELAY_MODELS and relay_preferred and _relay_is_configured():
+                return "urbandraw_relay", tpl, False
+            if _deepseek_is_configured():
+                return "deepseek", tpl, False
+            if norm_req in _RELAY_MODELS and _relay_is_configured():
+                return "urbandraw_relay", tpl, False
         if _gemini_direct_is_configured():
             return "gemini_direct", tpl, False
         if _relay_is_configured():
@@ -1264,6 +1280,7 @@ def call_tool_chat_turn(
     try:
         provider, _tpl, is_loopback = resolve_agent_provider(
             provider_mode,
+            model=model,
             folder=resolved_folder,
             project_id=resolved_pid,
         )
@@ -1319,7 +1336,12 @@ def call_tool_chat_turn(
         elif provider == "deepseek":
             host, ds_default_model, key = _deepseek_profile()
             scheme, port, path = "https", 443, _DEEPSEEK_PATH
-            actual_model = str(model or "").strip() or ds_default_model
+            req_model = str(model or "").strip()
+            actual_model = (
+                ds_default_model
+                if not req_model or req_model.lower().startswith("gemini-")
+                else req_model
+            )
             headers["Authorization"] = "Bearer " + key
             status_map = {
                 401: "DEEPSEEK_AUTH_ERROR",
@@ -1363,6 +1385,8 @@ def call_tool_chat_turn(
     )
     if reasoning_effort is not None:
         payload["reasoning_effort"] = reasoning_effort
+        if actual_model == "deepseek-flash":
+            payload["thinking"] = {"type": "disabled" if reasoning_effort == "none" else "enabled"}
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"

@@ -51,10 +51,14 @@ test("L5-A provider & model options strictly exclude ollama_local and default to
   assert.equal(supportsVisionModel("gemini_direct", "gemini-helium"), true);
   assert.equal(supportsVisionModel("urbandraw_relay", "gemini-4-neon"), true);
   assert.equal(supportsVisionModel("urbandraw_relay", "deepseek-flash"), false);
+  assert.equal(supportsVisionModel("deepseek", "deepseek-flash"), false);
   assert.equal(supportsVisionModel("deepseek", "deepseek-chat"), false);
 
   const geminiModels = modelsForProvider("gemini_direct").map((m) => m.value);
   assert.deepEqual(geminiModels, ["gemini-helium", "gemini-4-neon", "gemini-4-carbon"]);
+  assert.ok(modelsForProvider("auto").some((m) => m.value === "deepseek-flash"));
+  assert.ok(modelsForProvider("urbandraw_relay").some((m) => m.value === "deepseek-flash"));
+  assert.ok(modelsForProvider("deepseek").some((m) => m.value === "deepseek-flash"));
   assert.ok(AGENT_MODEL_OPTIONS.some((m) => m.value === "deepseek-chat"));
   assert.equal(modelsForProvider("custom_openai").length, 0);
 

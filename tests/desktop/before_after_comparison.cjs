@@ -374,6 +374,7 @@ test("Real Nano handoff: ignore late project/parcel receipts; show only verified
   const {NanoBananaStudio}=load("../nanoBanana/NanoBananaStudio.tsx",{
     "../../store/useStudioStore":{useStudioStore},"../studioFeature":{},"./MaskInpaintModal":{},
     "./NanoBananaInspector":{},"./SvgPreviewModal":{},"./ImageLightbox":{},"./mediaActions":{},
+    "./thinkingPricing":load("../nanoBanana/thinkingPricing.ts"),
     "../../services/apiClient":{
       buildApiUrl:v=>v,apiGet:async url=>url.endsWith("/sessions")
         ? {sessions:[{id:"session1",title:"offline",turns:[turn]}]} : {image_models:[]},

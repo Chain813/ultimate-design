@@ -370,6 +370,7 @@ _THINKING_EFFORT_PROVIDERS = frozenset({
     "urbandraw_relay",
     "gemini",
     "gemini_direct",
+    "deepseek",
 })
 
 
@@ -454,6 +455,8 @@ def normalize_text_model_thinking_effort(
         return None
 
     control = spec.get("thinking_control")
+    if prov == "deepseek" and control != "effort":
+        return None
     if control == "level":
         allowed = {str(opt["value"]).lower() for opt in (spec.get("thinking_levels") or ())}
         return clean if clean in allowed else None
@@ -469,7 +472,7 @@ def normalize_text_model_thinking_effort(
         return None
 
     if control == "effort":
-        if prov not in ("urbandraw", "urbandraw_relay"):
+        if prov not in ("urbandraw", "urbandraw_relay", "deepseek"):
             return None
         if clean == "off":
             clean = "none"
@@ -607,8 +610,9 @@ def _resolve_api_model(api_url: str, model: str) -> str:
         if "api.deepseek.com" in str(api_url or "").lower() and env_model in legacy_defaults:
             return "deepseek-chat"
         return env_model
-    if "api.deepseek.com" in str(api_url or "").lower() and model in legacy_defaults:
-        return "deepseek-chat"
+    if "api.deepseek.com" in str(api_url or "").lower():
+        if model in legacy_defaults or str(model or "").strip().lower().startswith("gemini-"):
+            return "deepseek-chat"
     return model
 
 
@@ -1012,6 +1016,8 @@ def call_llm_engine_stream_events(
         payload["stream_options"] = {"include_usage": True}
     if reasoning_effort is not None:
         payload["reasoning_effort"] = reasoning_effort
+        if resolved_model == "deepseek-flash":
+            payload["thinking"] = {"type": "disabled" if reasoning_effort == "none" else "enabled"}
 
     def _event_gen():
         observed = ttft_ms = None

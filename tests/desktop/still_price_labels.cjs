@@ -111,10 +111,12 @@ async function nano(t,turns=[],price={usd:0.0336,cny_ref:0.24}) {
     },
     buildApiUrl:v=>v,
   };
-  const inspector=load("nanoBanana/NanoBananaInspector.tsx");
+  const thinkingPricing = load("nanoBanana/thinkingPricing.ts");
+  const inspector=load("nanoBanana/NanoBananaInspector.tsx",{"./thinkingPricing":thinkingPricing});
   const {NanoBananaStudio}=load("nanoBanana/NanoBananaStudio.tsx",{
     "../../services/apiClient":api,"../../store/useStudioStore":device(),"../studioFeature":{StudioFeatureSlots:"slots"},
     "./MaskInpaintModal":{},"./NanoBananaInspector":inspector,"./SvgPreviewModal":{},"./ImageLightbox":{},"./mediaActions":{},
+    "./thinkingPricing":thinkingPricing,
   });
   await mount(t,()=>{
     const value=NanoBananaStudio({tab:"image",stageTarget:{},inspectorTarget:{}}).props;
