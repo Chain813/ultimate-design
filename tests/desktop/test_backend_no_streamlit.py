@@ -20,6 +20,7 @@ def test_legacy_streamlit_files_and_core_dependencies_removed():
     }
     forbidden = {"streamlit", "streamlit-folium", "folium", "pydeck", "plotly", "pywebview"}
     assert not (core_pkgs & forbidden), f"Retired web dependencies found in pyproject.toml: {core_pkgs & forbidden}"
+    assert "pyarrow" in core_pkgs, "pyarrow must remain an explicit core dependency for GeoParquet & GBA engines"
 
 
 def test_backend_import_and_runtime_do_not_pull_streamlit():

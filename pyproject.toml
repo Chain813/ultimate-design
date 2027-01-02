@@ -31,6 +31,7 @@ dependencies = [
     "PyYAML>=6.0",
     "matplotlib>=3.8.0",
     "geopandas>=1.1",
+    "pyarrow>=18.0",
     "shapely>=2.0.0",
     "pyproj>=3.6.0",
     "markdown>=3.6",

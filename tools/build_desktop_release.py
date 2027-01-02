@@ -324,6 +324,7 @@ REQUIRED_RUNTIME_IMPORTS: tuple[str, ...] = (
     "fastapi",
     "pydantic",
     "geopandas",
+    "pyarrow",
     "shapely",
     "pyproj",
     "numpy",
