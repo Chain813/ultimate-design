@@ -1,4 +1,9 @@
 import type { GeoJsonFeature, GeoJsonFeatureCollection } from "../../types/api";
+import type { InteractiveCardSpec, UiAction, UiActionKind } from "../../utils/uiActionBus";
+import {
+  normalizeTokenUsage,
+  type TokenUsageMetrics,
+} from "../../utils/textModelCatalog.ts";
 
 export type AgentProviderMode =
   | "auto"
@@ -18,6 +23,7 @@ export type AgentPermissionPreset = "balanced" | "read_only" | "auto_sandbox";
 export type AgentRiskLevel =
   | "read_only"
   | "proposal_write"
+  | "workspace_write"
   | "external_write"
   | "paid_media";
 
@@ -31,6 +37,8 @@ export type AgentSseEventType =
   | "approval_required"
   | "tool_result"
   | "overlay_update"
+  | "ui_action"
+  | "interactive_card"
   | "compaction"
   | "soft_pause"
   | "turn_complete"
@@ -46,6 +54,26 @@ export type AgentEnhancerKey =
 export type AgentStatusTone = "neutral" | "accent" | "ok" | "warn" | "err";
 
 export const DEFAULT_AGENT_MODEL = "gemini-helium";
+export const DEFAULT_AGENT_MODE: AgentMode = "general";
+
+export interface QueuedAgentPrompt {
+  text: string;
+  nonce: number;
+}
+
+/**
+ * Pure queue helper for draining external `ud:send-agent-prompt` dispatches
+ * that arrive before AgentSessionPane becomes active/idle.
+ */
+export function takePendingAgentPrompt(
+  pending: QueuedAgentPrompt | null | undefined,
+  opts: { active: boolean; streaming: boolean; busy: boolean; lastConsumedNonce: number | null },
+): QueuedAgentPrompt | null {
+  if (!opts.active || opts.streaming || opts.busy) return null;
+  if (!pending || !pending.text.trim()) return null;
+  if (opts.lastConsumedNonce === pending.nonce) return null;
+  return { text: pending.text.trim(), nonce: pending.nonce };
+}
 
 export interface AgentOptionItem<T extends string = string> {
   value: T;
@@ -187,6 +215,11 @@ export const AGENT_RISK_BADGES: Record<
     tone: "warn",
     hint: "写入独立提案库或导出文件",
   },
+  workspace_write: {
+    label: "工程写入",
+    tone: "warn",
+    hint: "通过受控服务接口写入当前工程数据或台账",
+  },
   external_write: {
     label: "外部写入",
     tone: "err",
@@ -201,6 +234,11 @@ export const AGENT_RISK_BADGES: Record<
 
 export const AGENT_PACK_LABELS: Record<string, string> = {
   pack_meta: "工具发现",
+  pack_workspace_bootstrap: "工程建库",
+  pack_data_acquisition: "数据获取",
+  pack_core_workflow_stages: "核心流程",
+  pack_aigc_studio: "AIGC 渲染",
+  pack_ui_navigation: "界面联动",
   pack_perception: "场地感知",
   pack_diagnosis: "定量诊断",
   pack_editing_massing: "体块推敲",
@@ -340,7 +378,7 @@ export function formatAgentCostMeter(
   return {
     tokensText,
     costText,
-    display: `${tokensText} tok · ${costText}`,
+    display: `${tokensText} tokens · ${costText}`,
     overSoftBudget,
   };
 }
@@ -467,6 +505,8 @@ export type AgentTimelineItem =
   | { id: string; kind: "assistant_message"; content: string; streaming?: boolean }
   | { id: string; kind: "tool_call"; call_id: string }
   | { id: string; kind: "approval"; approval_id: string }
+  | { id: string; kind: "ui_action"; action: UiAction }
+  | { id: string; kind: "interactive_card"; card: InteractiveCardSpec }
   | { id: string; kind: "compaction"; message: string; retainedReceipts: number }
   | { id: string; kind: "soft_pause"; message: string }
   | { id: string; kind: "doom_loop"; message: string }
@@ -477,6 +517,8 @@ export interface AgentStreamState {
   turnCount: number;
   totalTokens: number;
   totalCostCny: number;
+  tokenBreakdown: TokenUsageMetrics | null;
+  lastTurnUsage: TokenUsageMetrics | null;
   loadedPacks: string[];
   activeAssistantId: string | null;
   timeline: AgentTimelineItem[];
@@ -501,6 +543,8 @@ export function createInitialAgentStreamState(): AgentStreamState {
     turnCount: 0,
     totalTokens: 0,
     totalCostCny: 0,
+    tokenBreakdown: null,
+    lastTurnUsage: null,
     loadedPacks: [],
     activeAssistantId: null,
     timeline: [],
@@ -528,6 +572,65 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 function asStringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.map((v) => String(v)).filter(Boolean);
+}
+
+const VALID_UI_ACTION_KINDS = new Set<UiActionKind>([
+  "open_redline_drawer",
+  "import_layer",
+  "fetch_base_data",
+  "navigate",
+  "fly_to",
+  "open_plot_drawer",
+  "select_target_plot",
+  "open_settings",
+  "open_data_guide",
+  "load_demo_case",
+  "send_agent_prompt",
+]);
+
+function normalizeUiAction(raw: unknown): UiAction | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const kind = String(obj.kind ?? "").trim() as UiActionKind;
+  if (!VALID_UI_ACTION_KINDS.has(kind)) return null;
+  const label = String(obj.label ?? "").trim();
+  if (!label) return null;
+  const params = asRecord(obj.params ?? obj.payload);
+  return {
+    ...(typeof obj.action_id === "string" && obj.action_id.trim() ? { action_id: obj.action_id.trim() } : {}),
+    kind,
+    label,
+    ...(typeof obj.description === "string" && obj.description.trim() ? { description: obj.description.trim() } : {}),
+    ...(typeof obj.primary === "boolean" ? { primary: obj.primary } : {}),
+    ...(params ? { params } : {}),
+  };
+}
+
+function normalizeInteractiveCard(raw: unknown): InteractiveCardSpec | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const title = String(obj.title ?? "").trim();
+  const summary = String(obj.summary ?? obj.message ?? "").trim();
+  if (!title && !summary) return null;
+  const rawSeverity = String(obj.severity ?? "warning").toLowerCase();
+  const severity: InteractiveCardSpec["severity"] =
+    rawSeverity === "info" || rawSeverity === "warning" || rawSeverity === "error" || rawSeverity === "success"
+      ? rawSeverity
+      : "warning";
+  const actions: UiAction[] = Array.isArray(obj.actions)
+    ? obj.actions.map(normalizeUiAction).filter((a): a is UiAction => a !== null)
+    : [];
+  return {
+    ...(typeof obj.card_id === "string" && obj.card_id.trim() ? { card_id: obj.card_id.trim() } : {}),
+    ...(typeof obj.card_type === "string" && obj.card_type.trim() ? { card_type: obj.card_type.trim() } : {}),
+    severity,
+    title: title || "操作指引",
+    summary: summary || title,
+    ...(typeof obj.missing_milestone === "string" && obj.missing_milestone.trim()
+      ? { missing_milestone: obj.missing_milestone.trim() }
+      : {}),
+    actions,
+  };
 }
 
 export function appendUserGoalToState(state: AgentStreamState, goal: string): AgentStreamState {
@@ -766,6 +869,46 @@ export function reduceAgentStreamEvent(
       return { ...state, overlayGeoJson: merged };
     }
 
+    case "ui_action": {
+      const action = normalizeUiAction(payload.action ?? payload);
+      if (!action) return state;
+      const dedupeKey = action.action_id ? `uia-${action.action_id}` : null;
+      if (dedupeKey && state.timeline.some((item) => item.id === dedupeKey)) {
+        return state;
+      }
+      return {
+        ...state,
+        timeline: [
+          ...state.timeline,
+          {
+            id: dedupeKey ?? `uia-${state.turnCount}-${state.timeline.length}`,
+            kind: "ui_action",
+            action,
+          },
+        ],
+      };
+    }
+
+    case "interactive_card": {
+      const card = normalizeInteractiveCard(payload.card ?? payload);
+      if (!card) return state;
+      const dedupeKey = card.card_id ? `ic-${card.card_id}` : null;
+      if (dedupeKey && state.timeline.some((item) => item.id === dedupeKey)) {
+        return state;
+      }
+      return {
+        ...state,
+        timeline: [
+          ...state.timeline,
+          {
+            id: dedupeKey ?? `ic-${state.turnCount}-${state.timeline.length}`,
+            kind: "interactive_card",
+            card,
+          },
+        ],
+      };
+    }
+
     case "compaction": {
       const retained = asNumber(payload.retained_receipts ?? payload.receipt_count) ?? 0;
       const message = String(
@@ -795,12 +938,16 @@ export function reduceAgentStreamEvent(
       );
       const totalTokens = asNumber(payload.total_tokens);
       const totalCostCny = asNumber(payload.total_cost_cny);
+      const nextBreakdown = normalizeTokenUsage(payload.token_breakdown);
+      const nextTurnUsage = normalizeTokenUsage(payload.usage);
       return {
         ...state,
         status: "waiting_continue",
         activeAssistantId: null,
         totalTokens: totalTokens != null ? totalTokens : state.totalTokens,
         totalCostCny: totalCostCny != null ? totalCostCny : state.totalCostCny,
+        tokenBreakdown: nextBreakdown ?? state.tokenBreakdown,
+        lastTurnUsage: nextTurnUsage ?? state.lastTurnUsage,
         softPauseMessage: message,
         timeline: [
           ...state.timeline,
@@ -815,6 +962,8 @@ export function reduceAgentStreamEvent(
       const totalCostCny = asNumber(payload.total_cost_cny);
       const turnCount = asNumber(payload.turn_count);
       const loaded = asStringArray(payload.loaded_packs);
+      const nextBreakdown = normalizeTokenUsage(payload.token_breakdown);
+      const nextTurnUsage = normalizeTokenUsage(payload.usage);
       const finalText = String(payload.assistant_message ?? payload.message ?? payload.answer ?? "").trim();
 
       let nextTimeline = state.timeline.map((item) =>
@@ -855,6 +1004,8 @@ export function reduceAgentStreamEvent(
         turnCount: turnCount != null ? turnCount : state.turnCount,
         totalTokens: totalTokens != null ? totalTokens : state.totalTokens,
         totalCostCny: totalCostCny != null ? totalCostCny : state.totalCostCny,
+        tokenBreakdown: nextBreakdown ?? nextTurnUsage ?? state.tokenBreakdown,
+        lastTurnUsage: nextTurnUsage ?? state.lastTurnUsage,
         loadedPacks: loaded.length > 0 ? loaded : state.loadedPacks,
         doomLoopMessage,
         softPauseMessage: nextStatus === "waiting_continue" ? state.softPauseMessage : null,
@@ -889,6 +1040,7 @@ export interface AgentSessionLike {
   turn_count?: number;
   total_tokens?: number;
   total_cost_cny?: number;
+  token_breakdown?: TokenUsageMetrics | null;
   loaded_packs?: string[];
   messages?: Array<{
     msg_id?: string;
@@ -993,6 +1145,8 @@ export function hydrateAgentStreamStateFromSession(session: AgentSessionLike | n
     turnCount: typeof session.turn_count === "number" ? session.turn_count : 0,
     totalTokens: typeof session.total_tokens === "number" ? session.total_tokens : 0,
     totalCostCny: typeof session.total_cost_cny === "number" ? session.total_cost_cny : 0,
+    tokenBreakdown: normalizeTokenUsage(session.token_breakdown),
+    lastTurnUsage: null,
     loadedPacks: Array.isArray(session.loaded_packs) ? session.loaded_packs : [],
     timeline,
     toolCalls,

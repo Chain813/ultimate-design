@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Sparkles } from "lucide-react";
 import { AppleButton } from "../../components/ui/AppleButton";
 import { InspectorSection } from "../../components/ui/InspectorSection";
+import { MarkdownMessage } from "../../components/ui/MarkdownMessage";
 import { apiGet, streamSSE } from "../../services/apiClient";
 import { useStudioStore } from "../../store/useStudioStore";
 import { applySseTextEvent, StudioFeatureSlots } from "../studioFeature";
@@ -190,10 +191,16 @@ export function FourSystemsPanel({ stageTarget, inspectorTarget }: {
                   ...prev, [scope]: { ...prev[scope], [section]: value },
                 }));
               }} />
-            {streaming && <p role="status" className="whitespace-pre-wrap text-sm">{progress?.text || "等待模型返回…"}</p>}
+            {streaming && (
+              <div role="status" className="rounded-[10px] border border-[var(--sep-hairline)] bg-[var(--surface-canvas)] p-3">
+                <MarkdownMessage content={progress?.text || "等待模型返回…"} />
+              </div>
+            )}
             {draft !== undefined && original && <details className="text-sm">
               <summary className="cursor-pointer text-[var(--accent)]">查看工程专项正文（草稿未覆盖）</summary>
-              <p className="mt-2 whitespace-pre-wrap">{original}</p>
+              <div className="mt-2 rounded-[10px] border border-[var(--sep-hairline)] bg-[var(--surface-canvas)] p-3">
+                <MarkdownMessage content={original} />
+              </div>
             </details>}
           </section>}
         </div>;

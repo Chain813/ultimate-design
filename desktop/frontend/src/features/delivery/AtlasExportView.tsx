@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, Download, FileArchive, FileCheck2, FileCode2, FileText, FolderOpen, GraduationCap, Layers, Loader2, MapPin, Printer, RefreshCw, RotateCcw, Settings, UserCheck, X, ZoomIn, ZoomOut } from "lucide-react";
 import { AppleButton } from "../../components/ui";
+import { ActionableBlockerCard } from "../../components/ui/ActionableBlockerCard";
 import { apiGet, apiPost, buildApiUrl, pickLocalFile, streamSSE } from "../../services/apiClient";
 import { useStudioStore } from "../../store/useStudioStore";
 import type { FusedPlot,SystemSettingsPayload } from "../../types/api";
@@ -845,7 +846,30 @@ export function AtlasExportView({ active, openTask, inspectorTarget: drawer, tar
               <p>导则：{draftLabel}。{demo ? "单独编译说明书可能计费。" : "说明书在汇编时核对阶段文本。"}</p>
             </div>
           </div>
-          {!ready && <p role="alert" className="text-xs">工程或设计地块待核验，请检查后再导出。</p>}
+          {!ready && (
+            <ActionableBlockerCard
+              severity="warning"
+              compact
+              title="工程或目标地块待核验"
+              message="导出完整交付成果前，请先确认当前工程已保存研究红线并锁定目标地块。"
+              actions={[
+                { kind: "select_target_plot", label: "前往锁地", primary: true },
+                { kind: "open_redline_drawer", label: "绘制红线" },
+              ]}
+            />
+          )}
+          {noBoundary && (
+            <ActionableBlockerCard
+              severity="warning"
+              compact
+              title="尚未导入或绘制研究红线"
+              message="区位图与研究范围图需使用当前工程的研究红线生成，请先画红线或导入红线文件。"
+              actions={[
+                { kind: "open_redline_drawer", label: "绘制红线", primary: true },
+                { kind: "import_layer", label: "导入红线", params: { layer: "boundary" } },
+              ]}
+            />
+          )}
           {openTask && <div className="flex flex-wrap gap-3 text-xs text-[var(--accent)]">
             <button type="button" onClick={() => openTask?.("guideline")}>导则 · 可编辑草稿与依据</button>
             <span className="text-[var(--label-secondary)]">可选工具</span>

@@ -354,6 +354,28 @@ def _bound_payload_json(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+_COPILOT_USAGE_KEYS = (
+    "input_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "thought_tokens",
+    "output_tokens",
+    "total_tokens",
+)
+_CHARGED_YUAN_RE = re.compile(r"^\d{1,8}(?:\.\d{1,6})?$")
+
+
+def _sanitize_usage_counters(raw: Any) -> dict[str, int] | None:
+    if not isinstance(raw, dict):
+        return None
+    clean: dict[str, int] = {}
+    for key in _COPILOT_USAGE_KEYS:
+        val = raw.get(key)
+        if type(val) is int and 0 <= val <= 2**53 - 1:
+            clean[key] = val
+    return clean or None
+
+
 def sanitize_copilot_session_for_cloud(
     project_id: str,
     messages: list[dict[str, Any]],
@@ -366,6 +388,7 @@ def sanitize_copilot_session_for_cloud(
     clean_pid = _safe_project_id(project_id)
     clean_msgs: list[dict[str, Any]] = []
     first_user_text = ""
+    inferred_model = _scrub_text(model, max_len=80).strip()
 
     for idx, msg in enumerate(messages or []):
         if not isinstance(msg, dict):
@@ -382,20 +405,30 @@ def sanitize_copilot_session_for_cloud(
             continue
         if role == "user" and not first_user_text:
             first_user_text = text
+        if not inferred_model and isinstance(msg.get("model"), str) and msg["model"].strip():
+            inferred_model = _scrub_text(msg["model"], max_len=80).strip()
         created_at = str(msg.get("created_at") or "").strip() or _utc_now_iso()
         raw_id = str(msg.get("id") or "").strip()
         if not raw_id:
             seed = f"{clean_pid}:{idx}:{role}:{created_at}:{text[:64]}"
             raw_id = f"m_{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:16]}"
-        clean_msgs.append(
-            {
-                "id": raw_id[:64],
-                "role": role,
-                "created_at": created_at,
-                "text": text,
-                "citations": _sanitize_citations(msg.get("citations")),
-            }
-        )
+        clean_entry: dict[str, Any] = {
+            "id": raw_id[:64],
+            "role": role,
+            "created_at": created_at,
+            "text": text,
+            "citations": _sanitize_citations(msg.get("citations")),
+        }
+        thought = _scrub_text(msg.get("thought") or "", max_len=16000).strip()
+        if thought:
+            clean_entry["thought"] = thought
+        clean_usage = _sanitize_usage_counters(msg.get("usage"))
+        if clean_usage:
+            clean_entry["usage"] = clean_usage
+        charged_val = _scrub_text(msg.get("charged_yuan") or "", max_len=24).strip()
+        if charged_val and _CHARGED_YUAN_RE.fullmatch(charged_val):
+            clean_entry["charged_yuan"] = charged_val
+        clean_msgs.append(clean_entry)
 
     raw_title = title or first_user_text or (f"规划助手 · {clean_pid}" if clean_pid else "规划助手对话")
     clean_title = _scrub_text(raw_title, max_len=60).strip() or "规划助手对话"
@@ -405,7 +438,7 @@ def sanitize_copilot_session_for_cloud(
         "channel": "desktop_copilot",
         "project_id": clean_pid,
         "title": clean_title[:60],
-        "model": _scrub_text(model, max_len=80).strip(),
+        "model": inferred_model,
         "system_prompt": "",
         "session_meta": {
             "project_name": clean_pid,
@@ -670,6 +703,15 @@ def cloud_messages_to_copilot_history(messages: list[dict[str, Any]]) -> list[di
                 restored_cits.append(c_out)
             if restored_cits:
                 entry["citations"] = restored_cits
+        thought = str(msg.get("thought") or "").strip()
+        if thought:
+            entry["thought"] = thought[:16000]
+        clean_usage = _sanitize_usage_counters(msg.get("usage"))
+        if clean_usage:
+            entry["usage"] = clean_usage
+        charged_val = str(msg.get("charged_yuan") or "").strip()
+        if charged_val and _CHARGED_YUAN_RE.fullmatch(charged_val):
+            entry["charged_yuan"] = charged_val
         out.append(entry)
     return out
 

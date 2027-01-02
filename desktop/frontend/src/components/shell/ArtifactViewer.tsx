@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ExternalLink, FileCode2, FileText, Image as ImageIcon, RefreshCw } from "lucide-react";
 import type { ArtifactRecord } from "../../store/artifactStore";
+import { MarkdownMessage } from "../ui/MarkdownMessage";
 import {
   ARTIFACT_IFRAME_SANDBOX,
   buildSandboxedHtmlDoc,
@@ -78,6 +79,7 @@ export function ArtifactViewer({ artifact }: { artifact: ArtifactRecord }) {
 
   const mime = artifact.mimeType.toLowerCase();
   const isHtml = mime.includes("html");
+  const isMarkdown = mime.includes("markdown") || mime.endsWith("/md");
   const isImage = mime.startsWith("image/");
   const isPdf = mime.includes("pdf");
   const safeLinkUrl = sanitizeArtifactUrl(renderedUrl, "link");
@@ -184,6 +186,10 @@ export function ArtifactViewer({ artifact }: { artifact: ArtifactRecord }) {
             src={safePdfUrl}
             className="h-full w-full border-0 bg-white"
           />
+        ) : isMarkdown ? (
+          <div className="p-3.5">
+            <MarkdownMessage content={renderedContent || "暂无产物正文内容。"} />
+          </div>
         ) : (
           <pre className="whitespace-pre-wrap break-words p-3.5 font-sans text-xs leading-relaxed text-[var(--label-primary)]">
             {isImage || isPdf ? "产物地址未通过安全校验或暂无可预览内容。" : renderedContent || "暂无产物正文内容。"}

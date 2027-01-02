@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { apiGet, apiPost, buildApiUrl, ensureRuntimeInitialized, getSessionToken } from "../../services/apiClient";
 import { useStudioStore } from "../../store/useStudioStore";
 import { InspectorSection } from "../../components/ui/InspectorSection";
+import { ActionableBlockerCard } from "../../components/ui/ActionableBlockerCard";
 
 const ROOT = "/api/v1/assets";
 const LAYERS = { buildings: "建筑轮廓", roads: "道路" };
@@ -170,7 +171,18 @@ export function OsmReferencePanel({ ingesting }: { ingesting: boolean }) {
           onChange={() => setLayers(old => old.includes(layer) ? old.filter(k=>k!==layer) : [...old,layer])} />
         {LAYERS[layer]}
       </label>)}</div>
-      {!enabled ? <p>请先导入或绘制并保存研究红线。</p> : plan ? <>
+      {!enabled ? (
+        <ActionableBlockerCard
+          severity="warning"
+          compact
+          title="需先保存研究红线"
+          message="OSM 在线参考查询需按已保存的研究红线外接框裁剪，请先在地图上绘制或导入红线。"
+          actions={[
+            { kind: "open_redline_drawer", label: "绘制红线", primary: true },
+            { kind: "import_layer", label: "导入红线", params: { layer: "boundary" } },
+          ]}
+        />
+      ) : plan ? <>
         <p className="break-words">将向 overpass-api.de 发送所选类型与以下 WGS84 外接框，可能暴露研究位置。
           不发送红线形状或工程名称。</p>
         <p>西 {plan.bbox[0]}，南 {plan.bbox[1]}<br/>东 {plan.bbox[2]}，北 {plan.bbox[3]}</p>

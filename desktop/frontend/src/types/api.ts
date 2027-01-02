@@ -267,6 +267,15 @@ export interface CopilotCitation {
   [key: string]: any;
 }
 
+export interface CopilotTokenUsage {
+  input_tokens?: number | null;
+  cache_read_tokens?: number | null;
+  cache_write_tokens?: number | null;
+  thought_tokens?: number | null;
+  output_tokens?: number | null;
+  total_tokens?: number | null;
+}
+
 export interface CopilotMessage {
   id: string;
   role: "user" | "assistant" | "system";
@@ -274,6 +283,12 @@ export interface CopilotMessage {
   timestamp: string;
   stage_label?: string;
   citations?: CopilotCitation[];
+  thought?: string;
+  model?: string;
+  thinking_level?: string | null;
+  usage?: CopilotTokenUsage | null;
+  charged_yuan?: string | null;
+  ephemeral?: boolean;
   streaming?: boolean;
 }
 

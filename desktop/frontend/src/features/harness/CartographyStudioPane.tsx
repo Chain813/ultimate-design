@@ -11,9 +11,11 @@ import {
   RefreshCw,
   Ruler,
   ShieldCheck,
+  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
+import { SpatialSourcePicker } from "../../components/ui/SpatialSourcePicker";
 import type { Project } from "./contract";
 import { button, card, hint, input, insetCard, primary, row, statTile } from "./HarnessControls";
 import { triggerBlobDownload } from "./s6Client";
@@ -65,6 +67,96 @@ import {
   validateSectionWidthConservation,
   type SectionZoneDraft,
 } from "./cartographyLogic";
+
+const DEMO_SHEET_CONDITIONS = JSON.stringify({
+  max_far: 2.2,
+  max_height_m: 54,
+  max_bcr: 0.35,
+  min_green_ratio: 0.3,
+  setback_redline_m: 8.0,
+  source_note: "【教学示例】控规指标演示",
+}, null, 2);
+
+const DEMO_SHEET_GEOMETRY = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_unit_A1", name: "【教学示例】A-01 更新控规单元" },
+      geometry: {
+        type: "Polygon",
+        coordinates: [[[125.3375, 43.8968], [125.3398, 43.8968], [125.3398, 43.8986], [125.3375, 43.8986], [125.3375, 43.8968]]],
+      },
+    },
+  ],
+});
+
+const DEMO_SHEET_ROADS = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_rd_1", name: "【教学示例】光复北路", road_class: "arterial" },
+      geometry: { type: "LineString", coordinates: [[125.3368, 43.8966], [125.3408, 43.8966]] },
+    },
+    {
+      type: "Feature",
+      properties: { id: "demo_rd_2", name: "【教学示例】东三条街", road_class: "collector" },
+      geometry: { type: "LineString", coordinates: [[125.3400, 43.8960], [125.3400, 43.8992]] },
+    },
+  ],
+});
+
+const DEMO_SECTION_PIPES = JSON.stringify([
+  { kind: "water", depth_m: 1.4, offset_m: 2.0, diameter_m: 0.35, label: "【教学示例】给水管" },
+  { kind: "electric", depth_m: 0.9, offset_m: 4.0, diameter_m: 0.25, label: "【教学示例】电力管沟" },
+  { kind: "rainwater", depth_m: 2.2, offset_m: 9.0, diameter_m: 0.8, label: "【教学示例】雨水管" },
+  { kind: "sewage", depth_m: 2.6, offset_m: 13.5, diameter_m: 0.5, label: "【教学示例】污水管" },
+]);
+
+const DEMO_ELEV_ROAD = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_elev_rd", name: "【教学示例】新民大街示范段" },
+      geometry: { type: "LineString", coordinates: [[125.3372, 43.8975], [125.3408, 43.8975]] },
+    },
+  ],
+});
+
+const DEMO_ELEV_BUILDINGS = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_b1", height_m: 18, floors: 5, name: "【教学示例】历史修缮商业楼" },
+      geometry: { type: "Polygon", coordinates: [[[125.3375, 43.8977], [125.3383, 43.8977], [125.3383, 43.8981], [125.3375, 43.8981], [125.3375, 43.8977]]] },
+    },
+    {
+      type: "Feature",
+      properties: { id: "demo_b2", height_m: 32, floors: 9, name: "【教学示例】文创办公综合体" },
+      geometry: { type: "Polygon", coordinates: [[[125.3386, 43.8977], [125.3396, 43.8977], [125.3396, 43.8982], [125.3386, 43.8982], [125.3386, 43.8977]]] },
+    },
+    {
+      type: "Feature",
+      properties: { id: "demo_b3", height_m: 24, floors: 7, name: "【教学示例】社区文化中心" },
+      geometry: { type: "Polygon", coordinates: [[[125.3398, 43.8977], [125.3405, 43.8977], [125.3405, 43.8981], [125.3398, 43.8981], [125.3398, 43.8977]]] },
+    },
+  ],
+});
+
+const DEMO_DIAGRAM_SPEC = JSON.stringify({
+  axes: [{ id: "axis_1", label: "【教学示例】历史文化展示轴", road_refs: ["road_1"], style: "primary" }],
+  cores: [{ id: "core_1", label: "【教学示例】片区活力核心", ref: "plot_1", radius_m: 120 }],
+  clusters: [{ id: "cluster_1", label: "【教学示例】文商旅更新组团", parcel_refs: ["plot_1"] }],
+}, null, 2);
+
+const DEMO_DIAGRAM_BASEMAP = JSON.stringify({
+  parcels: JSON.parse(DEMO_SHEET_GEOMETRY),
+  roads: JSON.parse(DEMO_SHEET_ROADS),
+  buildings: JSON.parse(DEMO_ELEV_BUILDINGS),
+});
 
 export interface CartographyStudioPaneProps {
   project: Project;
@@ -1023,34 +1115,36 @@ export function CartographyStudioPane({
           </label>
         </div>
 
-        <details className="rounded-[7px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)] p-2">
+        <details className="rounded-[7px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] p-2">
           <summary className="cursor-pointer text-[10.5px] font-medium text-[var(--label-secondary,#6e6e73)]">
-            可选：自定义规划条件 / 地块几何 / 周边道路 JSON
+            可选：自定义规划条件 / 地块几何 / 周边道路图层
           </summary>
-          <div className="mt-2 space-y-1.5">
-            <textarea
-              aria-label="控规条件 JSON"
-              className={input + " font-mono text-[10.5px]"}
-              rows={2}
-              placeholder='规划条件 JSON（如 {"max_far": 2.2, "max_height_m": 54}；已被人工锁定的字段由台账强制优先）'
+          <div className="mt-2 space-y-2">
+            <SpatialSourcePicker
+              label="控规指标覆盖（已被人工锁定的台账字段仍强制优先）"
+              textareaAriaLabel="控规条件 JSON"
+              allowProjectImport={false}
+              allowFileUpload={false}
               value={sheetConditionsJson}
-              onChange={(e) => setSheetConditionsJson(e.currentTarget.value)}
+              onChange={setSheetConditionsJson}
+              demoSample={{ label: "标准商住控规指标示例", value: DEMO_SHEET_CONDITIONS }}
+              advancedLabel="高级：手动查看/编辑控规条件 JSON"
             />
-            <textarea
-              aria-label="地块几何 JSON"
-              className={input + " font-mono text-[10.5px]"}
-              rows={2}
-              placeholder="可选地块 GeoJSON Polygon / Feature"
+            <SpatialSourcePicker
+              label="地块几何（留空自动读取当前工程地块）"
+              textareaAriaLabel="地块几何 JSON"
+              geometryHint="polygon"
               value={sheetGeometryJson}
-              onChange={(e) => setSheetGeometryJson(e.currentTarget.value)}
+              onChange={setSheetGeometryJson}
+              demoSample={{ label: "A-01 控规单元示例", value: DEMO_SHEET_GEOMETRY }}
             />
-            <textarea
-              aria-label="周边道路 JSON"
-              className={input + " font-mono text-[10.5px]"}
-              rows={2}
-              placeholder="可选周边道路 GeoJSON FeatureCollection（用于计算交叉口禁开口段）"
+            <SpatialSourcePicker
+              label="周边道路（用于计算交叉口禁开口段）"
+              textareaAriaLabel="周边道路 JSON"
+              geometryHint="line"
               value={sheetRoadsJson}
-              onChange={(e) => setSheetRoadsJson(e.currentTarget.value)}
+              onChange={setSheetRoadsJson}
+              demoSample={{ label: "周边两干路交叉口示例", value: DEMO_SHEET_ROADS }}
             />
           </div>
         </details>
@@ -1380,19 +1474,16 @@ export function CartographyStudioPane({
           </div>
         </div>
 
-        <details className="rounded-[7px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)] p-2">
-          <summary className="cursor-pointer text-[10.5px] font-medium text-[var(--label-secondary,#6e6e73)]">
-            可选：地下综合管线数组 JSON（净距冲突自动校核）
-          </summary>
-          <textarea
-            aria-label="地下管线 JSON"
-            className={input + " mt-1.5 font-mono text-[10.5px]"}
-            rows={2}
-            placeholder='例如 [{"kind":"water","depth_m":1.2,"offset_m":2.0,"diameter_m":0.35},{"kind":"sewage","depth_m":2.0,"offset_m":9.0}]'
-            value={sectionPipesJson}
-            onChange={(e) => setSectionPipesJson(e.currentTarget.value)}
-          />
-        </details>
+        <SpatialSourcePicker
+          label="地下综合管线配置（净距冲突自动校核）"
+          textareaAriaLabel="地下管线 JSON"
+          allowProjectImport={false}
+          allowFileUpload={false}
+          value={sectionPipesJson}
+          onChange={setSectionPipesJson}
+          demoSample={{ label: "标准四管（给水/电力/雨水/污水）示例", value: DEMO_SECTION_PIPES }}
+          advancedLabel="高级：手动查看/编辑管线数组 JSON"
+        />
 
         <button
           type="button"
@@ -1545,26 +1636,26 @@ export function CartographyStudioPane({
           </label>
         </div>
 
-        <details className="rounded-[7px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)] p-2">
+        <details className="rounded-[7px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] p-2">
           <summary className="cursor-pointer text-[10.5px] font-medium text-[var(--label-secondary,#6e6e73)]">
-            可选：自定义道路中心线 / 沿街建筑 GeoJSON
+            可选：自定义道路中心线 / 沿街建筑图层
           </summary>
-          <div className="mt-2 space-y-1.5">
-            <textarea
-              aria-label="道路中心线 JSON"
-              className={input + " font-mono text-[10.5px]"}
-              rows={2}
-              placeholder="可选道路 GeoJSON LineString / Feature"
+          <div className="mt-2 space-y-2">
+            <SpatialSourcePicker
+              label="道路中心线（留空自动读取工程道路）"
+              textareaAriaLabel="道路中心线 JSON"
+              geometryHint="line"
               value={elevRoadGeomJson}
-              onChange={(e) => setElevRoadGeomJson(e.currentTarget.value)}
+              onChange={setElevRoadGeomJson}
+              demoSample={{ label: "示范道路中心线", value: DEMO_ELEV_ROAD }}
             />
-            <textarea
-              aria-label="沿街建筑 JSON"
-              className={input + " font-mono text-[10.5px]"}
-              rows={2}
-              placeholder="可选建筑 GeoJSON FeatureCollection（含 height_m / floors 属性）"
+            <SpatialSourcePicker
+              label="沿街建筑（含 height_m / floors 属性）"
+              textareaAriaLabel="沿街建筑 JSON"
+              geometryHint="polygon"
               value={elevBuildingsJson}
-              onChange={(e) => setElevBuildingsJson(e.currentTarget.value)}
+              onChange={setElevBuildingsJson}
+              demoSample={{ label: "3 栋沿街天际线示例建筑", value: DEMO_ELEV_BUILDINGS }}
             />
           </div>
         </details>
@@ -1721,34 +1812,45 @@ export function CartographyStudioPane({
           <span>严格语义引用模式（存在未解析实体 ID 时不降级出图）</span>
         </label>
 
-        <label className="space-y-0.5">
-          <span className={hint}>语义结构定义 spec JSON（仅允许实体 ID 引用）</span>
-          <textarea
-            data-testid="cartography-diagram-spec-input"
-            aria-label="空间结构语义定义 JSON"
-            className={input + " font-mono text-[10.5px]"}
-            rows={5}
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <span className={hint}>语义结构定义（仅允许实体 ID 引用，严禁原始经纬度）</span>
+            <button
+              type="button"
+              onClick={() => {
+                setDiagramSpecJson(DEMO_DIAGRAM_SPEC);
+                if (diagramError) setDiagramError("");
+              }}
+              className="inline-flex items-center gap-1 rounded-[7px] bg-[var(--accent-tint,rgba(0,113,227,0.10))] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent,#0071e3)] hover:bg-[rgba(0,113,227,0.16)]"
+            >
+              <Sparkles size={11} aria-hidden="true" />
+              填入教学示例结构
+            </button>
+          </div>
+          <SpatialSourcePicker
+            label="空间结构语义引用（一轴一核一组团）"
+            textareaAriaLabel="空间结构语义定义 JSON"
+            textareaTestId="cartography-diagram-spec-input"
+            allowProjectImport={false}
+            allowFileUpload={false}
             value={diagramSpecJson}
-            onChange={(e) => {
-              setDiagramSpecJson(e.currentTarget.value);
+            onChange={(next) => {
+              setDiagramSpecJson(next);
               if (diagramError) setDiagramError("");
             }}
+            demoSample={{ label: "一轴一核一组团语义示例", value: DEMO_DIAGRAM_SPEC }}
+            advancedLabel="高级：手动查看/编辑语义 spec JSON"
           />
-        </label>
-
-        <details className="rounded-[7px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)] p-2">
-          <summary className="cursor-pointer text-[10.5px] font-medium text-[var(--label-secondary,#6e6e73)]">
-            可选：自定义真实底图 GeoJSON 对象（留空自动读取当前工程底图）
-          </summary>
-          <textarea
-            aria-label="自定义底图 JSON"
-            className={input + " mt-1.5 font-mono text-[10.5px]"}
-            rows={2}
-            placeholder='例如 {"parcels": {...}, "roads": {...}, "buildings": {...}}'
+          <SpatialSourcePicker
+            label="自定义真实底图（留空自动读取当前工程底图）"
+            textareaAriaLabel="自定义底图 JSON"
+            geometryHint="any"
             value={diagramBasemapJson}
-            onChange={(e) => setDiagramBasemapJson(e.currentTarget.value)}
+            onChange={setDiagramBasemapJson}
+            demoSample={{ label: "示范片区底图数据包", value: DEMO_DIAGRAM_BASEMAP }}
+            advancedLabel="高级：手动查看/编辑自定义底图 JSON"
           />
-        </details>
+        </div>
 
         {diagramError && (
           <div

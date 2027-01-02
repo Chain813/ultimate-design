@@ -1302,7 +1302,7 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
     if requested_provider == "gemini" and not gemini_ready:
         raise HTTPException(
             status_code=400,
-            detail="尚未连接云端生图服务，请先在右上角「设置」中一键登录极研云端账号，或填写个人 API Key。",
+            detail="尚未连接云端生图服务，请先在左下角「设置」中一键登录极研云端账号，或填写个人 API Key。",
         )
     if requested_provider == "sd_webui" and not sd_status_preflight["online"]:
         raise HTTPException(
@@ -1312,7 +1312,7 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
     if requested_provider == "auto" and not gemini_ready and not sd_status_preflight["online"]:
         raise HTTPException(
             status_code=400,
-            detail="尚未连接任何生图服务。请先在右上角「设置」中一键登录极研云端账号、填写个人 API Key，或启动本地 SD WebUI。",
+            detail="尚未连接任何生图服务。请先在左下角「设置」中一键登录极研云端账号、填写个人 API Key，或启动本地 SD WebUI。",
         )
 
     if approved:
@@ -1591,7 +1591,7 @@ def post_stage15_render(req: Stage15RenderRequest) -> dict[str, Any]:
             }
 
         raise RuntimeError(
-            "未检测到可用的云端生图服务或本地 SD WebUI，请在右上角「设置」中一键登录极研云端账号或配置密钥。"
+            "未检测到可用的云端生图服务或本地 SD WebUI，请在左下角「设置」中一键登录极研云端账号或配置密钥。"
         )
 
     job_snap = get_job_manager().submit_job(

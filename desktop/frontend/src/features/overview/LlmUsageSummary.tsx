@@ -11,7 +11,8 @@ const labels = new Map([
   ["urbandraw", "UrbanDraw"], ["deepseek", "DeepSeek"], ["gemini", "Gemini"],
   ["ollama", "Ollama"], ["openai", "OpenAI"], ["compatible", "兼容接口"],
 ]);
-const model = /^(?:deepseek-(?:chat|reasoner|flash|v4-(?:pro|flash))|gemini-4-(?:hydrogen|neon|carbon))$/;
+const model =
+  /^(?:deepseek-(?:chat|reasoner|flash|v4-(?:pro|flash))|gemini-(?:helium|4-(?:hydrogen|neon|carbon)|3\.8-flash|3\.6-flash|3\.5-flash-lite|3\.1-(?:flash-lite|pro-preview)|3-flash-preview|2\.5-flash-lite))$/;
 
 function percent(rate: number) {
   if (rate > 0 && rate < 0.0001) return "<0.01%";
@@ -27,7 +28,7 @@ function modelStats(row: Record<string, unknown>) {
   const reported = (key: string) => {
     const value = row[key], n = samples[key];
     if (!integer(value) || !integer(n) || n < 1 || n > completed) return "未报告";
-    return digits(value) + "（" + n + " 次）";
+    return digits(value) + " tokens（" + n + " 次）";
   };
   // Count only complete text groups with a verified common denominator; never turn missing data into 0%.
   let hitRate = pairs && pairs < completed ? "样本不全" : "未报告";
@@ -111,13 +112,19 @@ export function LlmUsageSummary({ projectId }: { projectId: string }) {
                   <span>有缓存用量的请求 {g.pairs} / {g.completed}（同时报告输入和读取）</span>
                   <span>缓存命中率 {g.hitRate}</span>
                 </div>
-                <p>实报 Token：输入 {g.input} · 缓存读取 {g.read} · 缓存写入 {g.write}</p>
+                <p className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                  <span className="whitespace-nowrap">实报用量：输入 {g.input}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="whitespace-nowrap">缓存读取 {g.read}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="whitespace-nowrap">缓存写入 {g.write}</span>
+                </p>
                 {g.first && <p>平均首字延迟 {g.first}</p>}
               </>
             )}
           </div>
         ))}
-        {value?.estimate && <p>本地估算：{value.completed} 次已完成请求的输入和输出合计约 {value.estimate} Token。</p>}
+        {value?.estimate && <p>本地估算：{value.completed} 次已完成请求的输入和输出合计约 {value.estimate} tokens。</p>}
       </div>
     </InspectorSection>
   );

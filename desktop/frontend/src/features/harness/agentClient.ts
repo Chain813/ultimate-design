@@ -1,5 +1,6 @@
 import { apiGet, apiPost, streamSSE } from "../../services/apiClient";
 import type { GeoJsonFeatureCollection } from "../../types/api";
+import type { InteractiveCardSpec, UiAction } from "../../utils/uiActionBus";
 import type {
   AgentMode,
   AgentPermissionPreset,
@@ -9,6 +10,32 @@ import type {
 } from "./agentLogic";
 
 export const agentBase = "/api/v1/harness-core/agent";
+
+export interface AgentUiContext {
+  active_view?: string;
+  active_tab?: string;
+  active_stage?: string;
+  selected_plot_id?: string | null;
+  active_draw_mode?: string;
+}
+
+export interface ProjectReadinessMilestone {
+  id: string;
+  title: string;
+  status: "ready" | "current" | "locked" | string;
+  detail?: string;
+  actions?: UiAction[];
+}
+
+export interface ProjectReadinessResponse {
+  project_id: string;
+  project_name?: string;
+  redline_status?: string;
+  current_milestone?: string;
+  milestones: ProjectReadinessMilestone[];
+  counts?: Record<string, number>;
+  blockers?: InteractiveCardSpec[];
+}
 
 export interface AgentCatalogTool {
   name: string;
@@ -83,6 +110,15 @@ export interface AgentApprovalRecord {
   resolved_at?: string | null;
 }
 
+export interface AgentTokenBreakdown {
+  input_tokens?: number | null;
+  cache_read_tokens?: number | null;
+  cache_write_tokens?: number | null;
+  thought_tokens?: number | null;
+  output_tokens?: number | null;
+  total_tokens?: number | null;
+}
+
 export interface AgentSessionSummary {
   session_id: string;
   project_id: string;
@@ -91,11 +127,13 @@ export interface AgentSessionSummary {
   permission_preset: AgentPermissionPreset | string;
   provider_mode: AgentProviderMode | string;
   model?: string | null;
+  thinking_level?: string | null;
   status: string;
   loaded_packs: string[];
   turn_count: number;
   total_tokens: number;
   total_cost_cny: number;
+  token_breakdown?: AgentTokenBreakdown | null;
   max_turns?: number | null;
   soft_budget_cny?: number | null;
   max_budget_cny?: number | null;
@@ -121,18 +159,23 @@ export interface CreateAgentSessionRequest {
   permission_preset?: AgentPermissionPreset;
   provider_mode?: AgentProviderMode;
   model?: string | null;
+  thinking_level?: string | null;
   enable_vision_inspect?: boolean;
   max_turns?: number | null;
   soft_budget_cny?: number | null;
   max_budget_cny?: number | null;
   allow_remote_summary?: boolean;
   public_data_confirmed?: boolean;
+  ui_context?: AgentUiContext | null;
 }
 
 export interface AgentTurnRequest {
   project_id: string;
   message?: string;
   continue_from_pause?: boolean;
+  model?: string | null;
+  thinking_level?: string | null;
+  ui_context?: AgentUiContext | null;
 }
 
 export interface AgentApproveRequest {
@@ -155,6 +198,17 @@ export function getAgentToolCatalog(
 ): Promise<AgentCatalogResponse> {
   return apiGet<AgentCatalogResponse>(
     `${agentBase}/tools/catalog`,
+    { project_id: projectId },
+    { signal },
+  );
+}
+
+export function getProjectReadiness(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<ProjectReadinessResponse> {
+  return apiGet<ProjectReadinessResponse>(
+    "/api/v1/system/project-readiness",
     { project_id: projectId },
     { signal },
   );

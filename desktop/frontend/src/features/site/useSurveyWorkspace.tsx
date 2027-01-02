@@ -17,7 +17,7 @@ import { ingestReceipt, readCatalog, readQuality, type AuditSummary } from "./as
 import type { FusedPlot,SpatialSyntaxSummary } from "../../types/api";
 type DiagnosisInnerTab = "mpi" | "ai-report" | "special-analysis";
 type ResourceAnalysisType = "culture" | "industry" | "population";
-const VECTOR_FILE_EXTENSIONS = ["geojson", "json", "shp", "zip", "dxf", "csv", "gpkg"];
+const VECTOR_FILE_EXTENSIONS = ["geojson", "json", "shp", "zip", "dxf", "kml", "kmz", "csv", "xlsx", "xls", "gpkg"];
 export type LayerIngestType = "plots" | "buildings" | "landuse" | "roads" | "boundary" | "poi" | "traffic" | "gvi";
 
 export const UD_FONT_FAMILY =
@@ -47,14 +47,14 @@ interface StreetviewPointItem {
 }
 
 export const LAYER_INGEST_OPTIONS: Array<{ value: LayerIngestType; label: string }> = [
+  { value: "boundary", label: "研究红线（推荐先导入）" },
   { value: "plots", label: "重点地块" },
   { value: "buildings", label: "建筑轮廓" },
   { value: "landuse", label: "现状用地" },
   { value: "roads", label: "道路网络" },
-  { value: "boundary", label: "研究红线" },
-  { value: "poi", label: "兴趣点 CSV（Name / Lng / Lat）" },
-  { value: "traffic", label: "交通观测 CSV" },
-  { value: "gvi", label: "街景指标 CSV" },
+  { value: "poi", label: "兴趣点 Excel / CSV（Name / Lng / Lat）" },
+  { value: "traffic", label: "交通观测 Excel / CSV" },
+  { value: "gvi", label: "街景指标 Excel / CSV" },
 ];
 
 // The scoring service returns partial component scores even when it cannot rank the project.
@@ -197,8 +197,11 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
     spatialSyntaxSummary,
     loading: storeLoading,
     osmContextMeta,
+    projectViewport,
     mapDrawMode,
     syntaxScopePolygon,
+    pendingUploadLayer,
+    clearPendingUploadLayer,
     bumpMvtRevision,
     setMapDrawMode,
     setSyntaxScopePolygon,
@@ -282,17 +285,45 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
   }, []);
 
   // Stage 00-03 Assets sub-view states
-  const [ingestLayerType, selectLayer] = useState<LayerIngestType>("plots");
+  const [ingestLayerType, selectLayer] = useState<LayerIngestType>("boundary");
   const [sourceCrs, setSourceCrs] = useState("");
+  const userPickedLayerRef = useRef<string | null>(null);
   const setIngestLayerType = useCallback((layer: LayerIngestType) => {
+    userPickedLayerRef.current = activeProjectId;
     selectLayer(layer);
     setSourceCrs("");
-  }, []);
+  }, [activeProjectId]);
   const [mpiNotice, setMpiNotice] = useState("");
   const [ingestStatusMsg, setIngestStatusMsg] = useState<string>("");
   const [ingesting, setIngesting] = useState<boolean>(false);
   const [dragActive, setDragActive] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Default to "boundary" whenever the active project has no verified boundary yet
+  useEffect(() => {
+    if (userPickedLayerRef.current === activeProjectId) return;
+    const hasBoundary =
+      projectViewport?.project_id === activeProjectId &&
+      projectViewport?.fit_source === "boundary" &&
+      Boolean(projectViewport?.fit_revision);
+    selectLayer(hasBoundary ? "plots" : "boundary");
+  }, [activeProjectId, projectViewport?.project_id, projectViewport?.fit_source, projectViewport?.fit_revision]);
+
+  // Consume uiActionBus import_layer requests
+  useEffect(() => {
+    if (!pendingUploadLayer) return;
+    const validLayers: LayerIngestType[] = ["boundary", "plots", "buildings", "landuse", "roads", "poi", "traffic", "gvi"];
+    const nextLayer: LayerIngestType = validLayers.includes(pendingUploadLayer as LayerIngestType)
+      ? (pendingUploadLayer as LayerIngestType)
+      : "boundary";
+    userPickedLayerRef.current = activeProjectId;
+    selectLayer(nextLayer);
+    setSourceCrs("");
+    clearPendingUploadLayer();
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("ud:focus-upload-layer", { detail: { layer: nextLayer } }));
+    }
+  }, [pendingUploadLayer, activeProjectId, clearPendingUploadLayer]);
 
   // Stage 01: 16 Categories Catalog
   const [catalog, setCatalog] = useState<ReturnType<typeof readCatalog>>({ items: [], extra: [] });
@@ -877,7 +908,7 @@ export function useSurveyWorkspace(currentTab: 'assets' | 'diagnosis') {
     picker.current = token;
     try {
       const paths = await pickLocalFile({
-        title: layer === "boundary" ? "选择研究红线 · 校验通过后替换当前工程红线" : "选择本地规划矢量 / SHP / GeoJSON / DXF / CSV 文件",
+        title: layer === "boundary" ? "选择研究红线 · 校验通过后替换当前工程红线" : "选择本地规划矢量 / SHP / GeoJSON / DXF / KML / Excel / CSV 文件",
         filters: [{ name: "空间矢量与规划数据", extensions: VECTOR_FILE_EXTENSIONS }],
       });
       if (picker.current === token && paths?.[0]) await ingestVector(paths[0], layer, crs);

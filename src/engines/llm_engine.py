@@ -4,11 +4,13 @@ Usage:
     from src.engines.llm_engine import call_llm_engine, call_llm_engine_stream
 """
 
+import copy
 import json as _json
 import logging
 import os
+import re
 import time
-from typing import Callable
+from typing import Any, Callable
 from urllib.parse import urlparse
 import uuid
 
@@ -31,15 +33,479 @@ URBANDRAW_LLM_ENDPOINT = "https://draw.239020.xyz/v1/chat/completions"
 DEFAULT_GEMINI_TEXT_MODEL = "gemini-helium"
 GEMINI_TEXT_MODEL_ALIASES: dict[str, str] = {
     "gemini-4-hydrogen": "gemini-helium",
+    "gemini-2.5-pro": "gemini-3.8-flash",
+    "gemini-3.7-flash": "gemini-3.8-flash",
+    "gemini-3.5-flash": "gemini-3.6-flash",
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite-preview": "gemini-3.1-flash-lite",
 }
+TEXT_MODEL_ALIASES: dict[str, str] = dict(GEMINI_TEXT_MODEL_ALIASES)
 URBANDRAW_TEXT_MODELS: tuple[str, ...] = (
     "deepseek-flash",
     "gemini-helium",
     "gemini-4-neon",
     "gemini-4-carbon",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.1-pro-preview",
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash-lite",
     "gemini-4-hydrogen",
 )
 DEFAULT_URBANDRAW_TEXT_MODEL = "deepseek-flash"
+
+_CHARGED_YUAN_RE = re.compile(r"^\d{1,8}(?:\.\d{1,6})?$")
+
+_GEMINI_LEVEL_META: dict[str, tuple[str, str]] = {
+    "minimal": ("Minimal", "极简思考，超低延迟，适合直答、提取与轻量任务"),
+    "low": ("Low", "轻量思考，响应更快，适合日常问答与常规任务"),
+    "medium": ("Medium", "均衡思考，兼顾响应速度与推理深度"),
+    "high": ("High", "深度思考，适合复杂规划、代码工程与多步论证"),
+    "xhigh": ("X-High", "极限深度思考，适合高难科研推导与复杂工程（消耗更多 Token）"),
+}
+
+
+def _build_gemini_thinking_levels(
+    levels: tuple[str, ...],
+    default_level: str,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for val in levels:
+        label, desc = _GEMINI_LEVEL_META[val]
+        out.append(
+            {
+                "value": val,
+                "label": label,
+                "desc": desc,
+                "wire_key": "thinkingLevel",
+                "wire_value": val,
+                "include_thoughts": True,
+                "is_default": val == default_level,
+            }
+        )
+    return out
+
+
+FALLBACK_TEXT_MODELS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "deepseek-flash",
+        "short_label": "DeepSeek Flash",
+        "shortLabel": "DeepSeek Flash",
+        "label": "DeepSeek Flash · 高性价比规划主力（1M 上下文）",
+        "provider": "deepseek",
+        "tier": "economy",
+        "release_tag": "高性价比",
+        "recommended": True,
+        "context_window": "1M",
+        "note": "极速响应 · 规划文本撰写、诊断分析与日常高频推演首选",
+        "supports_vision": False,
+        "supports_tools": True,
+        "thinking_control": "effort",
+        "default_thinking_level": "high",
+        "thinking_levels": [
+            {
+                "value": "none",
+                "label": "关闭",
+                "desc": "关闭思考模式，直接快速输出答案",
+                "wire_key": "reasoning_effort",
+                "wire_value": "none",
+                "include_thoughts": False,
+                "is_default": False,
+            },
+            {
+                "value": "low",
+                "label": "Low",
+                "desc": "轻量思考，加快回复速度",
+                "wire_key": "reasoning_effort",
+                "wire_value": "low",
+                "include_thoughts": True,
+                "is_default": False,
+            },
+            {
+                "value": "high",
+                "label": "High",
+                "desc": "默认深度思考，适合规划推导与复杂分析",
+                "wire_key": "reasoning_effort",
+                "wire_value": "high",
+                "include_thoughts": True,
+                "is_default": True,
+            },
+            {
+                "value": "max",
+                "label": "Max",
+                "desc": "最大深度思考，适合高难分析与复杂推理（消耗更多 Token）",
+                "wire_key": "reasoning_effort",
+                "wire_value": "max",
+                "include_thoughts": True,
+                "is_default": False,
+            },
+        ],
+    },
+    {
+        "id": "gemini-helium",
+        "short_label": "Gemini Helium",
+        "shortLabel": "Gemini Helium",
+        "label": "Gemini Helium · 最新 4 代主力（2026.12）",
+        "provider": "gemini",
+        "tier": "standard",
+        "release_tag": "最新 4 代",
+        "recommended": True,
+        "context_window": "1M",
+        "note": "最新日常主力 · 5 档可调思考、高速多模态读图、工具编排与高频对话",
+        "supports_vision": True,
+        "supports_tools": True,
+        "thinking_control": "level",
+        "default_thinking_level": "high",
+        "thinking_levels": _build_gemini_thinking_levels(
+            ("minimal", "low", "medium", "high", "xhigh"),
+            "high",
+        ),
+    },
+    {
+        "id": "gemini-4-neon",
+        "short_label": "Gemini 4 Neon",
+        "shortLabel": "Gemini 4 Neon",
+        "label": "Gemini 4 Neon · 均衡深度推演",
+        "provider": "gemini",
+        "tier": "pro",
+        "release_tag": "4 代主力",
+        "recommended": True,
+        "context_window": "1M",
+        "note": "深度分析 · 总体设计策略、复杂代码工程与多轮 Agent 推演",
+        "supports_vision": True,
+        "supports_tools": True,
+        "thinking_control": "level",
+        "default_thinking_level": "high",
+        "thinking_levels": _build_gemini_thinking_levels(
+            ("low", "medium", "high", "xhigh"),
+            "high",
+        ),
+    },
+    {
+        "id": "gemini-4-carbon",
+        "short_label": "Gemini 4 Carbon",
+        "shortLabel": "Gemini 4 Carbon",
+        "label": "Gemini 4 Carbon · 顶级旗舰推演",
+        "provider": "gemini",
+        "tier": "flagship",
+        "release_tag": "4 代旗舰",
+        "recommended": False,
+        "context_window": "1M",
+        "note": "最强旗舰 · 复杂软件工程、科研推导、控制性导则与高难论证",
+        "supports_vision": True,
+        "supports_tools": True,
+        "thinking_control": "level",
+        "default_thinking_level": "medium",
+        "thinking_levels": _build_gemini_thinking_levels(
+            ("low", "medium", "high"),
+            "medium",
+        ),
+    },
+    {
+        "id": "gemini-3.8-flash",
+        "short_label": "Gemini 3.8 Flash",
+        "shortLabel": "Gemini 3.8 Flash",
+        "label": "Gemini 3.8 Flash · 最新 3 代稳定 Flash",
+        "provider": "gemini",
+        "tier": "standard",
+        "release_tag": "稳定 GA",
+        "recommended": False,
+        "context_window": "1M",
+        "note": "最新 3 代 Flash · 长程代码工程、自主 Agent 与企业级任务（官方替代 2.5 Pro）",
+        "supports_vision": True,
+        "supports_tools": True,
+        "thinking_control": "level",
+        "default_thinking_level": "medium",
+        "thinking_levels": _build_gemini_thinking_levels(
+            ("low", "medium", "high"),
+            "medium",
+        ),
+    },
+    {
+        "id": "gemini-3.6-flash",
+        "short_label": "Gemini 3.6 Flash",
+        "shortLabel": "Gemini 3.6 Flash",
+        "label": "Gemini 3.6 Flash · 均衡稳定 Flash",
+        "provider": "gemini",
+        "tier": "standard",
+        "release_tag": "稳定 GA",
+        "recommended": False,
+        "context_window": "1M",
+        "note": "稳定 GA · 速度与多模态均衡的通用对话与 Agent 任务",
+        "supports_vision": True,
+        "supports_tools": True,
+        "thinking_control": "level",
+        "default_thinking_level": "medium",
+        "thinking_levels": _build_gemini_thinking_levels(
+            ("minimal", "low", "medium", "high"),
+            "medium",
+        ),
+    },
+    {
+        "id": "gemini-3.5-flash-lite",
+        "short_label": "Gemini 3.5 Flash-Lite",
+        "shortLabel": "Gemini 3.5 Flash-Lite",
+        "label": "Gemini 3.5 Flash-Lite · 最新省钱轻量主力",
+        "provider": "gemini",
+        "tier": "economy",
+        "release_tag": "轻量",
+        "recommended": False,
+        "context_window": "1M",
+        "note": "最新轻量 GA · 高频日常问答、翻译、多模态与轻度编码（官方替代 2.5 Flash）",
+        "supports_vision": True,
+        "supports_tools": True,
+        "thinking_control": "level",
+        "default_thinking_level": "minimal",
+        "thinking_levels": _build_gemini_thinking_levels(
+            ("minimal", "low", "medium", "high"),
+            "minimal",
+        ),
+    },
+    {
+        "id": "gemini-3.1-flash-lite",
+        "short_label": "Gemini 3.1 Flash-Lite",
+        "shortLabel": "Gemini 3.1 Flash-Lite",
+        "label": "Gemini 3.1 Flash-Lite · 极速轻量低价",
+        "provider": "gemini",
+        "tier": "economy",
+        "release_tag": "低价 GA",
+        "recommended": False,
+        "context_window": "1M",
+        "note": "超低延迟 GA · 批量摘要、分类、翻译与轻度问答（替代已关停 preview）",
+        "supports_vision": True,
+        "supports_tools": True,
+        "thinking_control": "level",
+        "default_thinking_level": "minimal",
+        "thinking_levels": _build_gemini_thinking_levels(
+            ("minimal", "low", "medium", "high"),
+            "minimal",
+        ),
+    },
+    {
+        "id": "gemini-3.1-pro-preview",
+        "short_label": "Gemini 3.1 Pro",
+        "shortLabel": "Gemini 3.1 Pro",
+        "label": "Gemini 3.1 Pro Preview · 3 代强推理长上下文",
+        "provider": "gemini",
+        "tier": "pro",
+        "release_tag": "Preview",
+        "recommended": False,
+        "context_window": "1M",
+        "note": "3 代 Pro · 复杂代码重构、长文档分析与多模态深度理解",
+        "supports_vision": True,
+        "supports_tools": True,
+        "thinking_control": "level",
+        "default_thinking_level": "high",
+        "thinking_levels": _build_gemini_thinking_levels(
+            ("low", "medium", "high"),
+            "high",
+        ),
+    },
+    {
+        "id": "gemini-3-flash-preview",
+        "short_label": "Gemini 3 Flash (Legacy)",
+        "shortLabel": "Gemini 3 Flash (Legacy)",
+        "label": "Gemini 3 Flash Preview · 经典低价 Flash",
+        "provider": "gemini",
+        "tier": "standard",
+        "release_tag": "经典预览",
+        "recommended": False,
+        "context_window": "1M",
+        "note": "经典 Flash 预览版 · 兼容老客户端配置（新项目推荐 Gemini Helium 或 3.5 Flash-Lite）",
+        "supports_vision": True,
+        "supports_tools": True,
+        "thinking_control": "level",
+        "default_thinking_level": "high",
+        "thinking_levels": _build_gemini_thinking_levels(
+            ("minimal", "low", "medium", "high"),
+            "high",
+        ),
+    },
+    {
+        "id": "gemini-2.5-flash-lite",
+        "short_label": "Gemini 2.5 Flash-Lite",
+        "shortLabel": "Gemini 2.5 Flash-Lite",
+        "label": "Gemini 2.5 Flash-Lite · 旧版极致低价（限老项目）",
+        "provider": "gemini",
+        "tier": "economy",
+        "release_tag": "旧版兼容",
+        "recommended": False,
+        "context_window": "1M",
+        "note": "2.5 代旧版兼容 · 超低价批量文本处理（Google 限制仅曾使用过的项目可用）",
+        "supports_vision": True,
+        "supports_tools": True,
+        "thinking_control": "budget",
+        "default_thinking_level": "off",
+        "thinking_levels": [
+            {
+                "value": "off",
+                "label": "关闭",
+                "desc": "官方默认关闭思考，极速低耗响应（thinkingBudget: 0）",
+                "wire_key": "thinkingBudget",
+                "wire_value": 0,
+                "include_thoughts": False,
+                "is_default": True,
+            },
+            {
+                "value": "dynamic",
+                "label": "动态",
+                "desc": "按任务复杂度自动分配思考预算（thinkingBudget: -1）",
+                "wire_key": "thinkingBudget",
+                "wire_value": -1,
+                "include_thoughts": True,
+                "is_default": False,
+            },
+        ],
+    },
+)
+
+_FALLBACK_TEXT_MODEL_MAP: dict[str, dict[str, Any]] = {
+    item["id"]: item for item in FALLBACK_TEXT_MODELS
+}
+
+_THINKING_EFFORT_PROVIDERS = frozenset({
+    "urbandraw",
+    "urbandraw_relay",
+    "gemini",
+    "gemini_direct",
+})
+
+
+def get_fallback_text_models() -> list[dict[str, Any]]:
+    """Return a deep copy of the official 11-model fallback text catalog."""
+    return copy.deepcopy(list(FALLBACK_TEXT_MODELS))
+
+
+def resolve_canonical_text_model(model_id: str | None) -> str:
+    """Strip optional `models/` prefix and map known legacy aliases to canonical IDs."""
+    raw = str(model_id or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("models/"):
+        raw = raw[len("models/"):]
+    return TEXT_MODEL_ALIASES.get(raw, raw)
+
+
+def get_text_model_spec(model_id: str | None) -> dict[str, Any] | None:
+    """Return the official text model spec dict for `model_id` (or None if unknown)."""
+    canonical_id = resolve_canonical_text_model(model_id)
+    if not canonical_id:
+        return None
+    return _FALLBACK_TEXT_MODEL_MAP.get(canonical_id)
+
+
+def normalize_thinking_level_for_model(
+    model_id: str | None,
+    thinking_level: str | None,
+) -> str | None:
+    """Validate and canonicalize a UI thinking level against the model's official tiers."""
+    if thinking_level is None:
+        return None
+    clean = str(thinking_level).strip().lower()
+    if not clean:
+        return None
+    if clean in ("x-high", "x_high"):
+        clean = "xhigh"
+
+    spec = get_text_model_spec(model_id)
+    if spec is None:
+        return None
+
+    control = spec.get("thinking_control")
+    allowed = [str(opt["value"]).lower() for opt in (spec.get("thinking_levels") or ())]
+    if control == "budget":
+        if clean in ("off", "none", "0"):
+            return "off"
+        if clean in ("dynamic", "-1", "auto"):
+            return "dynamic"
+        return None
+    if control == "effort":
+        if clean == "off":
+            clean = "none"
+        return clean if clean in allowed else None
+    return clean if clean in allowed else None
+
+
+def normalize_text_model_thinking_effort(
+    model_id: str | None,
+    thinking_level: str | None,
+    provider_kind: str = "urbandraw_relay",
+) -> str | None:
+    """Map `(model_id, thinking_level, provider_kind)` to a safe OpenAI `reasoning_effort` value.
+
+    Returns `None` (omit field) when the provider does not support `reasoning_effort` or
+    the requested tier is unsupported for `model_id`, guaranteeing zero invalid upstream 400s.
+    """
+    prov = str(provider_kind or "").strip().lower()
+    if prov not in _THINKING_EFFORT_PROVIDERS:
+        return None
+    if thinking_level is None:
+        return None
+    clean = str(thinking_level).strip().lower()
+    if not clean:
+        return None
+    if clean in ("x-high", "x_high"):
+        clean = "xhigh"
+
+    spec = get_text_model_spec(model_id)
+    if spec is None:
+        return None
+
+    control = spec.get("thinking_control")
+    if control == "level":
+        allowed = {str(opt["value"]).lower() for opt in (spec.get("thinking_levels") or ())}
+        return clean if clean in allowed else None
+
+    if control == "budget":
+        # Official Gemini 2.5 OpenAI-compat mapping: off -> none, dynamic -> medium; never xhigh/max
+        if clean in ("off", "none", "0"):
+            return "none"
+        if clean in ("dynamic", "-1", "auto", "medium"):
+            return "medium"
+        if clean in ("minimal", "low", "high"):
+            return clean
+        return None
+
+    if control == "effort":
+        if prov not in ("urbandraw", "urbandraw_relay"):
+            return None
+        if clean == "off":
+            clean = "none"
+        allowed = {str(opt["value"]).lower() for opt in (spec.get("thinking_levels") or ())}
+        return clean if clean in allowed else None
+
+    return None
+
+
+def _provider_usage_to_dict(usage: Any) -> dict[str, int] | None:
+    """Convert a valid `ProviderUsage` into a sparse dict without fabricating missing zeros."""
+    if usage is None or getattr(usage, "invalid", False):
+        return None
+    out: dict[str, int] = {}
+    for field in (
+        "input_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "thought_tokens",
+        "output_tokens",
+        "total_tokens",
+    ):
+        val = getattr(usage, field, None)
+        if type(val) is int and val >= 0:
+            out[field] = val
+    return out or None
+
+
+def _parse_charged_yuan_header(headers: Any) -> str | None:
+    if not headers or not hasattr(headers, "get"):
+        return None
+    raw = headers.get("X-UD-Charged-Yuan") or headers.get("x-ud-charged-yuan")
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    return cleaned if _CHARGED_YUAN_RE.fullmatch(cleaned) else None
 
 _LLM_DEVICE_TOKEN_PROVIDER: Callable[[str], str] | None = None
 
@@ -124,8 +590,14 @@ def _resolve_api_model(api_url: str, model: str) -> str:
         clean_req = str(model or "").strip()
         if clean_req in URBANDRAW_TEXT_MODELS:
             return clean_req
+        canonical_req = resolve_canonical_text_model(clean_req)
+        if canonical_req in URBANDRAW_TEXT_MODELS:
+            return canonical_req
         if env_model in URBANDRAW_TEXT_MODELS:
             return env_model
+        canonical_env = resolve_canonical_text_model(env_model)
+        if canonical_env in URBANDRAW_TEXT_MODELS:
+            return canonical_env
         return DEFAULT_URBANDRAW_TEXT_MODEL
 
     legacy_defaults = ("deepseek-v4-pro", "deepseek-v4-flash")
@@ -474,6 +946,194 @@ def call_llm_engine_stream(prompt: str, system_prompt: str = "你是一位专业
                         latency=time.time() - t0, usage=observed, ttft_ms=ttft_ms)
 
     return _stream_gen()
+
+
+def call_llm_engine_stream_events(
+    prompt: str,
+    system_prompt: str = "你是一位专业的城市规划专家。",
+    model: str = "deepseek-v4-pro",
+    history: list | None = None,
+    thinking_level: str | None = None,
+):
+    """Structured streaming generator yielding `thought`, `token`, `meta`, and `error` events.
+
+    Preserves `call_llm_engine_stream()` untouched for legacy callers while enabling:
+    - Per-model validated `reasoning_effort` forwarding (zero invalid upstream 400s)
+    - `stream_options: {"include_usage": True}` on OpenAI-compatible endpoints
+    - Real `delta.reasoning_content` thoughts + honest sparse `usage` + `X-UD-Charged-Yuan`
+    """
+    if not is_llm_configured():
+        raise LLMNotConfiguredError(LLM_UNCONFIGURED_MESSAGE)
+
+    scope = metrics_scope()
+    t0 = time.time()
+    try:
+        system_prompt = _augment_with_rag(prompt, system_prompt)
+    except Exception:
+        logger.warning("RAG augmentation failed in structured stream mode, proceeding without policy context")
+    config = load_global_config()
+
+    from src.config.user_settings import get_effective_setting
+    llm_cfg = config.get("engines", {}).get("llm", {})
+    url = _normalize_chat_endpoint(
+        get_effective_setting("LLM_API_URL", llm_cfg.get("api_url", "https://api.deepseek.com/chat/completions"))
+    )
+    timeout_val = max(int(llm_cfg.get("timeout", 120) or 120), 185 if is_urban_draw_relay(url) else 120)
+    api_key = resolve_llm_api_key_for_url(url)
+    relay_mode = is_urban_draw_relay(url, api_key)
+    local_ollama = is_local_ollama_endpoint(url)
+
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    if relay_mode:
+        headers["Idempotency-Key"] = f"llm_{uuid.uuid4().hex}"
+
+    messages = [{"role": "system", "content": system_prompt}]
+    if history:
+        messages.extend(history)
+    messages.append({"role": "user", "content": prompt})
+
+    provider, input_chars = _usage_context(url, messages)
+    resolved_model = _resolve_api_model(url, model)
+    canonical_thinking = normalize_thinking_level_for_model(resolved_model, thinking_level)
+    reasoning_effort = normalize_text_model_thinking_effort(
+        resolved_model,
+        thinking_level,
+        provider_kind=provider,
+    )
+
+    payload: dict[str, Any] = {
+        "model": resolved_model,
+        "messages": messages,
+        "stream": True,
+    }
+    if not local_ollama:
+        payload["stream_options"] = {"include_usage": True}
+    if reasoning_effort is not None:
+        payload["reasoning_effort"] = reasoning_effort
+
+    def _event_gen():
+        observed = ttft_ms = None
+        output_chars = 0
+        outcome = "error"
+        invalid = False
+        had_error = False
+        response_model = resolved_model
+        charged_yuan: str | None = None
+        started = time.monotonic()
+        try:
+            response = requests.post(url, headers=headers, json=payload, timeout=(10, timeout_val), stream=True)
+            charged_yuan = _parse_charged_yuan_header(getattr(response, "headers", None))
+            if response.status_code == 200:
+                outcome = "incomplete"
+                for line in response.iter_lines():
+                    if not line:
+                        continue
+                    decoded_line = line.decode("utf-8") if isinstance(line, (bytes, bytearray)) else str(line)
+                    if decoded_line.startswith("data: "):
+                        data_str = decoded_line[6:]
+                        if data_str.strip() == "[DONE]":
+                            if ttft_ms is not None and not invalid:
+                                outcome = "completed"
+                            break
+                        try:
+                            chunk = _json.loads(data_str)
+                            if isinstance(chunk, dict) and isinstance(chunk.get("model"), str) and chunk["model"].strip():
+                                response_model = chunk["model"].strip()
+                            counters = parse_provider_usage(chunk)
+                            choices = chunk.get("choices") or []
+                            delta = choices[0].get("delta", {}) if choices and isinstance(choices[0], dict) else {}
+                            if not isinstance(delta, dict):
+                                delta = {}
+                            thought_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                            token = delta.get("content", "") or ""
+                            if counters is not None or token or thought_piece:
+                                if counters is not None:
+                                    observed = counters
+                            if chunk.get("error"):
+                                invalid = True
+                            if isinstance(thought_piece, str) and thought_piece:
+                                yield {"type": "thought", "text": thought_piece}
+                            if isinstance(token, str) and token:
+                                if ttft_ms is None and token.strip():
+                                    ttft_ms = round((time.monotonic() - started) * 1000)
+                                output_chars += len(token)
+                                yield {"type": "token", "text": token}
+                        except _json.JSONDecodeError:
+                            invalid = True
+                            continue
+                    elif decoded_line.startswith("{"):
+                        try:
+                            chunk = _json.loads(decoded_line)
+                            if isinstance(chunk, dict) and isinstance(chunk.get("model"), str) and chunk["model"].strip():
+                                response_model = chunk["model"].strip()
+                            counters = parse_provider_usage(chunk, native=True)
+                            msg = chunk.get("message") if isinstance(chunk.get("message"), dict) else {}
+                            thought_piece = msg.get("thinking") or msg.get("reasoning_content") or ""
+                            token = msg.get("content", "") or ""
+                            if counters is not None:
+                                observed = counters
+                            if chunk.get("error"):
+                                invalid = True
+                            if isinstance(thought_piece, str) and thought_piece:
+                                yield {"type": "thought", "text": thought_piece}
+                            if isinstance(token, str) and token:
+                                if ttft_ms is None and token.strip():
+                                    ttft_ms = round((time.monotonic() - started) * 1000)
+                                output_chars += len(token)
+                                yield {"type": "token", "text": token}
+                            if chunk.get("done"):
+                                if chunk["done"] is True and ttft_ms is not None and not invalid:
+                                    outcome = "completed"
+                                break
+                        except _json.JSONDecodeError:
+                            invalid = True
+                            continue
+                if not had_error:
+                    yield {
+                        "type": "meta",
+                        "model": response_model,
+                        "thinking_level": canonical_thinking,
+                        "reasoning_effort": reasoning_effort,
+                        "usage": _provider_usage_to_dict(observed),
+                        "charged_yuan": charged_yuan,
+                    }
+            elif relay_mode and response.status_code == 402:
+                had_error = True
+                msg = _extract_relay_error_message(response)
+                yield {"type": "error", "message": f"【UrbanDraw 余额不足】{msg or '请先前往充值后再试。'}"}
+            elif relay_mode:
+                had_error = True
+                msg = _extract_relay_error_message(response)
+                yield {"type": "error", "message": f"LLM 引擎异常: UrbanDraw HTTP {response.status_code} - {msg}"}
+            else:
+                had_error = True
+                yield {"type": "error", "message": f"DeepSeek 报错: {response.status_code} - {response.text}"}
+        except requests.exceptions.ConnectionError:
+            had_error = True
+            outcome = "error"
+            yield {"type": "error", "message": "无法连接到 DeepSeek API，请检查网络或代理设置。"}
+        except Exception as e:
+            had_error = True
+            logger.warning("Structured LLM stream call failed")
+            outcome = "error"
+            yield {"type": "error", "message": f"LLM 引擎异常: {e!s}"}
+        finally:
+            record_call(
+                scope=scope,
+                model=resolved_model,
+                provider=provider,
+                streamed=True,
+                input_chars=input_chars,
+                output_chars=output_chars,
+                outcome=outcome,
+                latency=time.time() - t0,
+                usage=observed,
+                ttft_ms=ttft_ms,
+            )
+
+    return _event_gen()
 
 
 def _augment_with_rag(prompt: str, system_prompt: str) -> str:

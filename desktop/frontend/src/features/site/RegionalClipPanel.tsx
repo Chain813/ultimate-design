@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { InspectorSection } from "../../components/ui/InspectorSection";
+import { ActionableBlockerCard } from "../../components/ui/ActionableBlockerCard";
 import { buildApiUrl, ensureRuntimeInitialized, getSessionToken } from "../../services/apiClient";
 import { useStudioStore } from "../../store/useStudioStore";
 
@@ -188,7 +189,18 @@ export function RegionalClipPanel({ingesting}: {ingesting: boolean}) {
       <p>核心按已保存红线精裁，外围另存，均排除孔洞。不联网、不挂载、不改工程。</p>
       <p>一次一层，GeoJSON 按 WGS84；SHP.zip 需同名 SHP、SHX、DBF、PRJ（4326 或 3857），中文附 CPG。整省包不适用。</p>
       <p>上限 4 MiB、5000 要素、10 万点，红线宽高各 ≤ 0.05°。</p>
-      {!enabled && <p role="status">请先导入或手绘保存红线、退出绘制再选择。</p>}
+      {!enabled && (
+        <ActionableBlockerCard
+          severity="warning"
+          compact
+          title="需先保存研究红线"
+          message="本机按红线裁剪需要先导入或手绘保存研究红线（并退出绘制模式）。"
+          actions={[
+            { kind: "open_redline_drawer", label: "绘制红线", primary: true },
+            { kind: "import_layer", label: "导入红线", params: { layer: "boundary" } },
+          ]}
+        />
+      )}
       <fieldset disabled={!enabled || busy} className="min-w-0 space-y-2">
         <label className="block">用途
           <select className={field} value={role} onChange={e=>{invalidate();setRole(e.target.value as Role);}}>

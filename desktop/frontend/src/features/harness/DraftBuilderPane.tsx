@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2, FileCheck2, RefreshCw, ShieldAlert } from "lucide-react";
+import { ActionableBlockerCard } from "../../components/ui/ActionableBlockerCard";
 import type { GeoJsonFeature } from "../../types/api";
 import { button, card, hint, input, primary, row, section } from "./HarnessControls";
 import type { HarnessOverlay } from "./overlay";
@@ -237,9 +238,16 @@ export function DraftBuilderPane({ project, active = true, onOverlay, onApplyR0S
           从当前已保存的研究红线、项目底图（建筑/道路/地块/POI）及站内工作锚点自动生成待核实草案，告别手写调查 JSON。未勾选对象绝不会自动升级为已核实证据。
         </p>
         {!ready && (
-          <p className="text-amber-800" role="status">
-            请先在底图绘制或导入并保存本项目研究红线。
-          </p>
+          <ActionableBlockerCard
+            severity="warning"
+            compact
+            title="需先保存研究红线"
+            message="请先在地图上绘制或导入并保存本项目研究红线，即可一键从只读现状底图抽取待核实草案。"
+            actions={[
+              { kind: "open_redline_drawer", label: "绘制红线", primary: true },
+              { kind: "import_layer", label: "导入红线", params: { layer: "boundary" } },
+            ]}
+          />
         )}
         <button type="button" className={primary} disabled={!ready || !!busy} onClick={() => void handleExtract()}>
           <RefreshCw size={13} className="mr-1" />

@@ -1,3 +1,4 @@
+import type { InteractiveCardSpec, UiAction } from "../../utils/uiActionBus";
 import type { AgentStreamState, AgentTimelineItem, AgentToolCallEntry } from "./agentLogic";
 
 export type NormalizedTurnEvent =
@@ -38,6 +39,8 @@ export type NormalizedTurnEvent =
       url?: string;
       version: number;
     }
+  | { type: "ui_action"; id: string; action: UiAction }
+  | { type: "interactive_card"; id: string; card: InteractiveCardSpec }
   | { type: "notice"; id: string; kind: "compaction" | "soft_pause" | "doom_loop"; message: string }
   | { type: "error"; id: string; message: string };
 
@@ -249,6 +252,24 @@ export function normalizeAgentTurns(state: AgentStreamState): NormalizedTurn[] {
         previewSummary: ap.preview_summary ?? undefined,
         estimatedCostCny: ap.estimated_cost_cny ?? undefined,
         arguments: ap.arguments ?? undefined,
+      });
+      continue;
+    }
+
+    if (item.kind === "ui_action") {
+      turn.events.push({
+        type: "ui_action",
+        id: item.id,
+        action: item.action,
+      });
+      continue;
+    }
+
+    if (item.kind === "interactive_card") {
+      turn.events.push({
+        type: "interactive_card",
+        id: item.id,
+        card: item.card,
       });
       continue;
     }

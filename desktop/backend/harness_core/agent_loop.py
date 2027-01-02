@@ -59,6 +59,7 @@ from desktop.backend.harness_sp1.store import (
     _encode,
     _init_tables,
 )
+from src.engines.llm_engine import normalize_thinking_level_for_model
 
 try:
     from .tool_registry import AgentToolRegistry, ToolContext, ToolRegistry, verify_tool_catalog
@@ -96,7 +97,13 @@ CONTEXT_BUDGET_BY_PROVIDER: dict[str, int] = {
 }
 
 DEFAULT_PACKS_BY_MODE: dict[str, tuple[str, ...]] = {
-    "general": ("pack_meta", "pack_perception", "pack_diagnosis"),
+    "general": (
+        "pack_meta",
+        "pack_workspace_bootstrap",
+        "pack_ui_navigation",
+        "pack_perception",
+        "pack_diagnosis",
+    ),
     "urban_renewal": ("pack_meta", "pack_perception", "pack_diagnosis"),
     "parcel_massing": ("pack_meta", "pack_editing_massing", "pack_statutory"),
     "rural_village": ("pack_meta", "pack_perception", "pack_statutory"),
@@ -109,10 +116,11 @@ _AGENT_SYSTEM_PROMPT = (
     "硬性准则：\n"
     "1. 严格通过已挂载的专业规划工具获取空间数据、诊断指标、强排计算与法规核查；严禁凭空编造定量数据或手写原始地块/建筑多边形坐标环。\n"
     "2. 所有定量结论必须基于工具返回并注明对应的 receipt_id；当图层、DEM、红线或统计分母缺失时，必须如实报告 insufficient_data（严禁补 0）。\n"
-    "3. 若当前可见工具窗口缺少所需专业工具，可随时调用 load_tool_pack 或 search_tools 动态挂载对应工具包（例如 pack_statutory、pack_editing_massing、pack_strategy_collab、pack_visual_delivery、pack_modeling_dcc、pack_reporting_media）；概要 PPT 与视频生成工具仅在用户明确要求时调用。\n"
+    "3. 若当前可见工具窗口缺少所需专业工具，可随时调用 load_tool_pack 或 search_tools 动态挂载对应工具包（例如 pack_data_acquisition、pack_core_workflow_stages、pack_aigc_studio、pack_statutory、pack_editing_massing、pack_strategy_collab、pack_visual_delivery、pack_modeling_dcc、pack_reporting_media）；概要 PPT 与视频生成工具仅在用户明确要求时调用。\n"
     "4. 发现日照、消防、三线或容积率等合规冲突（blocked）时，应主动调用参数优化工具进行自我修正并重新核查直至通过（ok）。\n"
-    "5. 需要持久化方案、执行外部写操作（Stage 11 落账、本机 DCC 实时桥接同步）或付费媒体生成前，清晰说明拟变更内容、依据与预估费用，等待用户审批确认。\n"
-    "6. 最终综合答复需简明、结构化、引用所有关键 receipt_id。"
+    "5. 需要持久化方案、执行工作区写入（workspace_write）、外部写操作（Stage 11 落账、本机 DCC 实时桥接同步）或付费媒体生成前，清晰说明拟变更内容、依据与预估费用，等待用户审批确认。\n"
+    "6. 当工程缺少研究红线、基础底图或目标地块等前置条件时，绝不只说“无法执行”；必须立即调用 propose_ui_action 发送可点击按钮（如 open_redline_drawer、import_layer、fetch_base_data、open_data_guide、load_demo_case），或调用 geocode_place_and_propose_redline 引导用户一步步从 0 到 1 完成。\n"
+    "7. 最终综合答复需采用清晰整洁的 Markdown 与中文规划专业术语排版，严禁向用户倾倒原始 JSON，并注明所有关键 receipt_id。"
 )
 
 
@@ -155,6 +163,41 @@ def _estimate_tokens(text: Any) -> int:
     except Exception:
         raw = str(text)
     return max(1, (len(raw) + 2) // 3) if raw else 0
+
+
+_BREAKDOWN_FIELDS = (
+    "input_tokens",
+    "cache_read_tokens",
+    "thought_tokens",
+    "output_tokens",
+    "total_tokens",
+)
+
+
+def _clean_usage_snapshot(raw: Any) -> dict[str, int] | None:
+    """Return sparse verified non-negative int token counters (never fabricate missing zeros)."""
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, int] = {}
+    for key in _BREAKDOWN_FIELDS:
+        val = raw.get(key)
+        if type(val) is int and val >= 0:
+            out[key] = val
+    return out or None
+
+
+def _accumulate_token_breakdown(
+    existing: Any,
+    delta: dict[str, int] | None,
+) -> dict[str, int] | None:
+    base = _clean_usage_snapshot(existing) or {}
+    if not delta:
+        return base or None
+    merged = dict(base)
+    for key in _BREAKDOWN_FIELDS:
+        if key in delta:
+            merged[key] = merged.get(key, 0) + delta[key]
+    return merged or None
 
 
 def _json_loads_safe(raw: str | None, default: Any = None) -> Any:
@@ -381,7 +424,10 @@ class AutonomousAgentRuntime:
         if self._registry is None:
             if build_default_registry is None:
                 raise StoreError("TOOL_REGISTRY_UNAVAILABLE", 500)
-            self._registry = build_default_registry()
+            self._registry = build_default_registry(
+                include_extensions=True,
+                include_platform_packs=True,
+            )
         return self._registry
 
     def _get_pipeline(self) -> Any:
@@ -649,6 +695,15 @@ class AutonomousAgentRuntime:
         if est_cost is None and isinstance(raw_output, dict):
             est_cost = raw_output.get("estimated_cost_cny")
 
+        ui_actions = [
+            dict(a)
+            for a in (res.get("ui_actions") or raw_output.get("ui_actions") or [])
+            if isinstance(a, dict) and a.get("kind")
+        ]
+        interactive_card = res.get("interactive_card") or raw_output.get("interactive_card")
+        if not isinstance(interactive_card, dict):
+            interactive_card = None
+
         return {
             "status": status,
             "guard_decision": guard_decision,
@@ -661,6 +716,8 @@ class AutonomousAgentRuntime:
             "raw_result": raw_output,
             "overlay_geojson": overlay_geojson if isinstance(overlay_geojson, dict) else None,
             "artifact_images": list(res.get("artifact_images") or []),
+            "ui_actions": ui_actions,
+            "interactive_card": interactive_card,
             "preview_summary": str(preview_summary),
             "estimated_cost_cny": float(est_cost) if isinstance(est_cost, (int, float)) else None,
             "duration_ms": int(res.get("duration_ms") or 0),
@@ -676,6 +733,7 @@ class AutonomousAgentRuntime:
         permission_preset: str = "balanced",
         provider_mode: str = "auto",
         model: str | None = None,
+        thinking_level: str | None = None,
         enable_vision_inspect: bool = True,
         max_turns: int | None = DEFAULT_MAX_TURNS,
         soft_budget_cny: float | None = None,
@@ -683,6 +741,7 @@ class AutonomousAgentRuntime:
         soft_turn_interval: int | None = None,
         allow_remote_summary: bool = False,
         public_data_confirmed: bool = False,
+        ui_context: dict[str, Any] | None = None,
         config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         clean_mode = str(mode or "general").strip().lower()
@@ -718,6 +777,7 @@ class AutonomousAgentRuntime:
         norm_model = normalize_agent_model(model)
         if norm_model is None and clean_provider in ("auto", "gemini_direct", "urbandraw_relay"):
             norm_model = DEFAULT_GEMINI_AGENT_MODEL
+        norm_thinking = normalize_thinking_level_for_model(norm_model, thinking_level)
 
         initial_packs = list(DEFAULT_PACKS_BY_MODE.get(clean_mode, DEFAULT_PACKS_BY_MODE["general"]))
         session_id = f"ags_{uuid4().hex[:12]}"
@@ -730,6 +790,7 @@ class AutonomousAgentRuntime:
         cfg.update(
             {
                 "model": norm_model,
+                "thinking_level": norm_thinking,
                 "enable_vision_inspect": bool(enable_vision_inspect),
                 "allow_remote_summary": bool(allow_remote_summary),
                 "public_data_confirmed": bool(public_data_confirmed),
@@ -744,6 +805,9 @@ class AutonomousAgentRuntime:
                 "extra_loaded_packs": [],
                 "ctx_extra": {},
                 "pending_tail_tool_calls": [],
+                "token_breakdown": {},
+                "actual_cost_yuan": None,
+                "ui_context": dict(ui_context) if isinstance(ui_context, dict) else {},
             }
         )
 
@@ -824,12 +888,15 @@ class AutonomousAgentRuntime:
             "permission_preset": row[4],
             "provider_mode": row[5],
             "model": cfg.get("model"),
+            "thinking_level": cfg.get("thinking_level"),
             "enable_vision_inspect": bool(cfg.get("enable_vision_inspect", True)),
             "status": row[6],
             "loaded_packs": _json_loads_safe(row[7], []) or [],
             "turn_count": int(row[8] or 0),
             "total_tokens": int(row[9] or 0),
+            "token_breakdown": _clean_usage_snapshot(cfg.get("token_breakdown")),
             "total_cost_cny": round(float(row[10] or 0.0), 6),
+            "actual_cost_yuan": cfg.get("actual_cost_yuan"),
             "max_turns": int(row[11]) if row[11] is not None else None,
             "soft_budget_cny": round(float(row[12]), 6) if row[12] is not None else None,
             "max_budget_cny": round(float(row[13]), 6) if row[13] is not None else None,
@@ -1306,17 +1373,39 @@ class AutonomousAgentRuntime:
         session: dict[str, Any],
         *,
         pending_vision_urls: list[str] | None = None,
+        ui_context: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         active_msgs = [m for m in session.get("messages", []) if not m.get("compacted")]
         cfg = session.get("config") or {}
         digest_text = cfg.get("compaction_digest")
+        effective_ui_context = (
+            ui_context
+            if isinstance(ui_context, dict) and ui_context
+            else (cfg.get("ui_context") if isinstance(cfg.get("ui_context"), dict) else None)
+        )
+        snapshot_block: str | None = None
+        try:
+            from desktop.backend.harness_core.workflow_graph import build_workspace_state_snapshot
+
+            snapshot_block = build_workspace_state_snapshot(
+                self.project_id,
+                engine=self.engine,
+                ui_context=effective_ui_context,
+                project_dir=self.folder,
+            )
+        except Exception:
+            snapshot_block = None
 
         wire: list[dict[str, Any]] = []
         inserted_digest = False
+        inserted_snapshot = False
         for m in active_msgs:
             role = m["role"]
             if role == "system":
                 wire.append({"role": "system", "content": str(m.get("content") or "")})
+                if snapshot_block and not inserted_snapshot:
+                    wire.append({"role": "system", "content": snapshot_block})
+                    inserted_snapshot = True
                 if digest_text and not inserted_digest:
                     wire.append({"role": "system", "content": str(digest_text)})
                     inserted_digest = True
@@ -1340,8 +1429,10 @@ class AutonomousAgentRuntime:
             else:
                 wire.append({"role": "user", "content": str(m.get("content") or "")})
 
+        if snapshot_block and not inserted_snapshot:
+            wire.insert(0, {"role": "system", "content": snapshot_block})
         if digest_text and not inserted_digest:
-            wire.insert(0, {"role": "system", "content": str(digest_text)})
+            wire.insert(1 if snapshot_block else 0, {"role": "system", "content": str(digest_text)})
 
         if pending_vision_urls:
             parts: list[dict[str, Any]] = [
@@ -1364,6 +1455,9 @@ class AutonomousAgentRuntime:
         *,
         message: str | None = None,
         continue_from_pause: bool = False,
+        model: str | None = None,
+        thinking_level: str | None = None,
+        ui_context: dict[str, Any] | None = None,
         trace_id: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Execute autonomous tool-calling turns, yielding structured SSE event dicts."""
@@ -1377,12 +1471,36 @@ class AutonomousAgentRuntime:
             raise StoreError("APPROVAL_PENDING", 409)
 
         cfg = dict(session.get("config") or {})
+        cfg_changed = False
+        if model is not None and str(model).strip():
+            next_model = normalize_agent_model(model)
+            if next_model and next_model != cfg.get("model"):
+                cfg["model"] = next_model
+                cfg["thinking_level"] = normalize_thinking_level_for_model(
+                    next_model,
+                    thinking_level if thinking_level is not None else cfg.get("thinking_level"),
+                )
+                cfg_changed = True
+        if thinking_level is not None:
+            eff_model = cfg.get("model")
+            next_thinking = normalize_thinking_level_for_model(eff_model, thinking_level)
+            if next_thinking != cfg.get("thinking_level"):
+                cfg["thinking_level"] = next_thinking
+                cfg_changed = True
+        if isinstance(ui_context, dict):
+            clean_ui_ctx = {k: v for k, v in ui_context.items() if v is not None}
+            if clean_ui_ctx != cfg.get("ui_context"):
+                cfg["ui_context"] = clean_ui_ctx
+                cfg_changed = True
+
         if continue_from_pause:
             cfg["doom_streak"] = 0
             cfg["last_doom_fingerprint"] = None
             cfg["last_doom_result_hash"] = None
             cfg["last_soft_budget_paused_at"] = float(session.get("total_cost_cny") or 0.0)
             cfg["last_soft_turn_paused_at"] = int(session.get("turn_count") or 0)
+            self._update_session_state(sid, status="running", config=cfg)
+        elif cfg_changed:
             self._update_session_state(sid, status="running", config=cfg)
         else:
             self._update_session_state(sid, status="running")
@@ -1393,6 +1511,7 @@ class AutonomousAgentRuntime:
 
         pending_vision_urls: list[str] = []
         steps_in_invocation = 0
+        last_turn_usage: dict[str, int] | None = None
 
         while True:
             session = self.get_session(sid)
@@ -1404,7 +1523,10 @@ class AutonomousAgentRuntime:
                         "status": "cancelled",
                         "turn_count": session["turn_count"],
                         "total_tokens": session["total_tokens"],
+                        "usage": last_turn_usage,
+                        "token_breakdown": session.get("token_breakdown"),
                         "total_cost_cny": session["total_cost_cny"],
+                        "actual_cost_yuan": session.get("actual_cost_yuan"),
                         "session": session,
                     },
                 }
@@ -1429,6 +1551,11 @@ class AutonomousAgentRuntime:
                     "reason": "max_turns_reached",
                     "turn_count": turn_count,
                     "max_turns": max_turns,
+                    "total_tokens": updated["total_tokens"],
+                    "usage": last_turn_usage,
+                    "token_breakdown": updated.get("token_breakdown"),
+                    "total_cost_cny": updated["total_cost_cny"],
+                    "actual_cost_yuan": updated.get("actual_cost_yuan"),
                     "message": f"已达到最大轮次上限（{effective_max_turns} 轮），已安全暂停。",
                 }
                 yield {"event": "soft_pause", "data": pause_payload}
@@ -1439,7 +1566,10 @@ class AutonomousAgentRuntime:
                         "status": "paused_max_turns",
                         "turn_count": updated["turn_count"],
                         "total_tokens": updated["total_tokens"],
+                        "usage": last_turn_usage,
+                        "token_breakdown": updated.get("token_breakdown"),
                         "total_cost_cny": updated["total_cost_cny"],
+                        "actual_cost_yuan": updated.get("actual_cost_yuan"),
                         "session": updated,
                     },
                 }
@@ -1452,7 +1582,11 @@ class AutonomousAgentRuntime:
                 pause_payload = {
                     "session_id": sid,
                     "reason": "max_budget_reached",
+                    "total_tokens": updated["total_tokens"],
+                    "usage": last_turn_usage,
+                    "token_breakdown": updated.get("token_breakdown"),
                     "total_cost_cny": total_cost_cny,
+                    "actual_cost_yuan": updated.get("actual_cost_yuan"),
                     "max_budget_cny": float(max_budget_cny),
                     "message": f"累计费用 ¥{total_cost_cny:.4f} 已达到预算硬上限 ¥{float(max_budget_cny):.4f}，已安全停止。",
                 }
@@ -1464,7 +1598,10 @@ class AutonomousAgentRuntime:
                         "status": "paused_budget_cap",
                         "turn_count": updated["turn_count"],
                         "total_tokens": updated["total_tokens"],
+                        "usage": last_turn_usage,
+                        "token_breakdown": updated.get("token_breakdown"),
                         "total_cost_cny": updated["total_cost_cny"],
+                        "actual_cost_yuan": updated.get("actual_cost_yuan"),
                         "session": updated,
                     },
                 }
@@ -1517,6 +1654,7 @@ class AutonomousAgentRuntime:
             llm_messages = self._build_llm_messages(
                 session,
                 pending_vision_urls=pending_vision_urls if cfg.get("enable_vision_inspect", True) else None,
+                ui_context=cfg.get("ui_context") if isinstance(cfg.get("ui_context"), dict) else None,
             )
             pending_vision_urls = []
 
@@ -1526,6 +1664,7 @@ class AutonomousAgentRuntime:
                     tools=openai_tools,
                     provider_mode=session["provider_mode"],
                     model=cfg.get("model"),
+                    thinking_level=cfg.get("thinking_level"),
                     project_id=self.project_id,
                     folder=self.folder,
                     opt_in=bool(cfg.get("allow_remote_summary", False)),
@@ -1550,12 +1689,22 @@ class AutonomousAgentRuntime:
 
             steps_in_invocation += 1
             usage = llm_res.get("usage") or {}
+            clean_turn_usage = _clean_usage_snapshot(usage)
+            last_turn_usage = clean_turn_usage
             delta_tokens = int(
                 usage.get("total_tokens")
                 or ((usage.get("input_tokens") or 0) + (usage.get("output_tokens") or 0))
                 or 0
             )
             delta_cost = float(llm_res.get("estimated_cost_cny") or 0.0)
+            explicit_actual = llm_res.get("actual_cost_yuan")
+            if isinstance(explicit_actual, (int, float)) and not isinstance(explicit_actual, bool) and explicit_actual >= 0:
+                prev_actual = cfg.get("actual_cost_yuan")
+                base_actual = float(prev_actual) if isinstance(prev_actual, (int, float)) else 0.0
+                cfg["actual_cost_yuan"] = round(base_actual + float(explicit_actual), 6)
+            updated_breakdown = _accumulate_token_breakdown(cfg.get("token_breakdown"), clean_turn_usage)
+            if updated_breakdown is not None:
+                cfg["token_breakdown"] = updated_breakdown
             turn_count += 1
             total_tokens += delta_tokens
             total_cost_cny = round(total_cost_cny + delta_cost, 6)
@@ -1564,7 +1713,23 @@ class AutonomousAgentRuntime:
                 turn_count=turn_count,
                 total_tokens=total_tokens,
                 total_cost_cny=total_cost_cny,
+                config=cfg,
             )
+
+            reasoning_text = str(llm_res.get("reasoning_content") or "").strip()
+            if reasoning_text:
+                yield {
+                    "event": "thought",
+                    "data": {
+                        "session_id": sid,
+                        "turn_index": turn_count,
+                        "thought": reasoning_text,
+                        "text": reasoning_text,
+                        "content": reasoning_text,
+                        "provider": llm_res.get("provider"),
+                        "model": llm_res.get("model"),
+                    },
+                }
 
             assistant_text = str(llm_res.get("content") or "")
             parsed_calls: list[dict[str, Any]] = list(llm_res.get("tool_calls") or [])
@@ -1614,7 +1779,12 @@ class AutonomousAgentRuntime:
                         "status": "completed",
                         "turn_count": final_session["turn_count"],
                         "total_tokens": final_session["total_tokens"],
+                        "usage": clean_turn_usage,
+                        "token_breakdown": final_session.get("token_breakdown"),
                         "total_cost_cny": final_session["total_cost_cny"],
+                        "actual_cost_yuan": final_session.get("actual_cost_yuan"),
+                        "model": llm_res.get("model"),
+                        "thinking_level": cfg.get("thinking_level"),
                         "content": assistant_text,
                         "session": final_session,
                     },
@@ -1733,7 +1903,10 @@ class AutonomousAgentRuntime:
                             "pending_approval_id": approval["approval_id"],
                             "turn_count": paused_session["turn_count"],
                             "total_tokens": paused_session["total_tokens"],
+                            "usage": last_turn_usage,
+                            "token_breakdown": paused_session.get("token_breakdown"),
                             "total_cost_cny": paused_session["total_cost_cny"],
+                            "actual_cost_yuan": paused_session.get("actual_cost_yuan"),
                             "session": paused_session,
                         },
                     }
@@ -1805,6 +1978,29 @@ class AutonomousAgentRuntime:
                         },
                     }
 
+                if exec_res.get("interactive_card"):
+                    yield {
+                        "event": "interactive_card",
+                        "data": {
+                            **dict(exec_res["interactive_card"]),
+                            "session_id": sid,
+                            "call_id": tc_id,
+                            "tool_name": tool_name,
+                        },
+                    }
+
+                for act in (exec_res.get("ui_actions") or []):
+                    if isinstance(act, dict) and act.get("kind"):
+                        yield {
+                            "event": "ui_action",
+                            "data": {
+                                **dict(act),
+                                "session_id": sid,
+                                "call_id": tc_id,
+                                "tool_name": tool_name,
+                            },
+                        }
+
                 if vision_enabled:
                     for art_img in exec_res.get("artifact_images") or []:
                         encoded = _encode_png_for_vision(str(art_img), allowed_roots=(self.folder,))
@@ -1839,6 +2035,11 @@ class AutonomousAgentRuntime:
                         "reason": "doom_loop",
                         "tool_name": tool_name,
                         "repeat_count": int(cfg["doom_streak"]),
+                        "total_tokens": paused_session["total_tokens"],
+                        "usage": last_turn_usage,
+                        "token_breakdown": paused_session.get("token_breakdown"),
+                        "total_cost_cny": paused_session["total_cost_cny"],
+                        "actual_cost_yuan": paused_session.get("actual_cost_yuan"),
                         "message": f"检测到工具 {tool_name} 连续 {cfg['doom_streak']} 次重复停滞或失败，已自动暂停防死循环。",
                     }
                     yield {"event": "soft_pause", "data": pause_payload}
@@ -1849,7 +2050,10 @@ class AutonomousAgentRuntime:
                             "status": "paused_doom_loop",
                             "turn_count": paused_session["turn_count"],
                             "total_tokens": paused_session["total_tokens"],
+                            "usage": last_turn_usage,
+                            "token_breakdown": paused_session.get("token_breakdown"),
                             "total_cost_cny": paused_session["total_cost_cny"],
+                            "actual_cost_yuan": paused_session.get("actual_cost_yuan"),
                             "session": paused_session,
                         },
                     }
@@ -1871,7 +2075,11 @@ class AutonomousAgentRuntime:
                     "data": {
                         "session_id": sid,
                         "reason": "soft_budget_reached",
+                        "total_tokens": paused_session["total_tokens"],
+                        "usage": last_turn_usage,
+                        "token_breakdown": paused_session.get("token_breakdown"),
                         "total_cost_cny": total_cost_cny,
+                        "actual_cost_yuan": paused_session.get("actual_cost_yuan"),
                         "soft_budget_cny": float(soft_budget_cny),
                         "message": f"当前累计费用 ¥{total_cost_cny:.4f} 已达到软预算提醒阈值 ¥{float(soft_budget_cny):.4f}，确认后可一键续跑。",
                     },
@@ -1883,7 +2091,10 @@ class AutonomousAgentRuntime:
                         "status": "waiting_continue",
                         "turn_count": paused_session["turn_count"],
                         "total_tokens": paused_session["total_tokens"],
+                        "usage": last_turn_usage,
+                        "token_breakdown": paused_session.get("token_breakdown"),
                         "total_cost_cny": paused_session["total_cost_cny"],
+                        "actual_cost_yuan": paused_session.get("actual_cost_yuan"),
                         "session": paused_session,
                     },
                 }
@@ -1900,6 +2111,11 @@ class AutonomousAgentRuntime:
                         "session_id": sid,
                         "reason": "soft_turn_interval_reached",
                         "turn_count": turn_count,
+                        "total_tokens": paused_session["total_tokens"],
+                        "usage": last_turn_usage,
+                        "token_breakdown": paused_session.get("token_breakdown"),
+                        "total_cost_cny": paused_session["total_cost_cny"],
+                        "actual_cost_yuan": paused_session.get("actual_cost_yuan"),
                         "soft_turn_interval": int(soft_turn_interval),
                         "message": f"已连续执行 {turn_count - last_soft_turn} 轮，确认阶段进度后可一键继续。",
                     },
@@ -1911,7 +2127,10 @@ class AutonomousAgentRuntime:
                         "status": "waiting_continue",
                         "turn_count": paused_session["turn_count"],
                         "total_tokens": paused_session["total_tokens"],
+                        "usage": last_turn_usage,
+                        "token_breakdown": paused_session.get("token_breakdown"),
                         "total_cost_cny": paused_session["total_cost_cny"],
+                        "actual_cost_yuan": paused_session.get("actual_cost_yuan"),
                         "session": paused_session,
                     },
                 }
@@ -1923,6 +2142,9 @@ class AutonomousAgentRuntime:
         *,
         message: str | None = None,
         continue_from_pause: bool = False,
+        model: str | None = None,
+        thinking_level: str | None = None,
+        ui_context: dict[str, Any] | None = None,
         trace_id: str | None = None,
     ) -> dict[str, Any]:
         """Synchronous JSON wrapper draining `run_turn_events` and returning the latest session detail."""
@@ -1931,6 +2153,9 @@ class AutonomousAgentRuntime:
                 session_id,
                 message=message,
                 continue_from_pause=continue_from_pause,
+                model=model,
+                thinking_level=thinking_level,
+                ui_context=ui_context,
                 trace_id=trace_id,
             )
         )
@@ -2194,7 +2419,15 @@ class AutonomousAgentRuntime:
 
 def get_tool_catalog_payload(project_id: str, registry: Any = None) -> dict[str, Any]:
     """Assemble `GET /api/v1/harness-core/agent/tools/catalog` response."""
-    reg = registry if registry is not None else (build_default_registry() if build_default_registry else None)
+    reg = (
+        registry
+        if registry is not None
+        else (
+            build_default_registry(include_extensions=True, include_platform_packs=True)
+            if build_default_registry
+            else None
+        )
+    )
     if reg is None:
         raise StoreError("TOOL_REGISTRY_UNAVAILABLE", 500)
 

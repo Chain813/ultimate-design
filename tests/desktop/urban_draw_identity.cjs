@@ -74,7 +74,9 @@ async function mount(t) {
     getUrbanDrawWallet: async () => env.wallet(),
   };
   const mod = load(storePath, {
-    zustand: dep("zustand"), "./studioRegistry": load("store/studioRegistry.ts"), "../services/apiClient": api,
+    zustand: dep("zustand"), "./studioRegistry": load("store/studioRegistry.ts"),
+    "./layoutStore": { useLayoutStore: { getState: () => ({ setAuxOpen() {}, setActiveAuxTab() {}, openAuxTab() {} }) } },
+    "../services/apiClient": api,
   }, win, dom);
   const store = mod.useStudioStore;
   store.setState({ settingsOpen: true, introVisible: false, tourActive: false, refreshSystemHud: async () => {} });
@@ -83,8 +85,11 @@ async function mount(t) {
     "../../utils/metrics": {
       extractUrlOrigin: url => { try { return new URL(url).origin; } catch { return ""; } }, trapFocusOnKeyDown() {},
     },
+    "../../utils/textModelCatalog": load("utils/textModelCatalog.ts"),
     "../../store/updateState": { useUpdateState: () => ({}), updateMonitor: { refresh: async () => ({}) } },
-    "./UrbanDrawLedger": { UrbanDrawLedger: "ledger" }, "../ui": { AppleButton: "button" },
+    "./UrbanDrawLedger": { UrbanDrawLedger: "ledger" },
+    "./HarnessLedgerSection": { HarnessLedgerSection: () => null },
+    "../ui": { AppleButton: "button" },
     "./settingsDraft": load("components/shell/settingsDraft.ts"),
   }, win, dom);
   const app = createRoot({ nodeType: 1, tagName: "DIV", nodeName: "DIV", ownerDocument: doc, addEventListener() {} });

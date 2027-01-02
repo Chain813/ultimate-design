@@ -110,13 +110,15 @@ export function HarnessLedgerSection({ projectId }: { projectId: string }) {
           </div>
         </div>
         <div>
-          <div className="text-[11px] text-[var(--label-secondary)]">总 Token</div>
+          <div className="text-[11px] text-[var(--label-secondary)]">总用量</div>
           <div className="text-sm font-semibold text-[var(--label-primary)] tabular-nums">
-            {formatInt(ledger?.total_tokens)}
+            {formatInt(ledger?.total_tokens)} tokens
           </div>
           {(ledger?.total_input_tokens != null || ledger?.total_output_tokens != null) && (
-            <div className="text-[10.5px] text-[var(--label-tertiary)] tabular-nums">
-              入 {formatInt(ledger?.total_input_tokens)} / 出 {formatInt(ledger?.total_output_tokens)}
+            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10.5px] text-[var(--label-tertiary)] tabular-nums">
+              <span className="whitespace-nowrap">输入 {formatInt(ledger?.total_input_tokens)} tokens</span>
+              <span aria-hidden="true">·</span>
+              <span className="whitespace-nowrap">输出 {formatInt(ledger?.total_output_tokens)} tokens</span>
             </div>
           )}
         </div>
@@ -177,7 +179,7 @@ export function HarnessLedgerSection({ projectId }: { projectId: string }) {
                     <tr key={name} className="border-b border-[var(--sep-hairline)]/60">
                       <td className="py-1 text-[var(--label-primary)]">{name}</td>
                       <td className="py-1 text-right text-[var(--label-secondary)]">{formatInt(row.calls)}</td>
-                      <td className="py-1 text-right text-[var(--label-primary)]">{formatInt(row.total_tokens)}</td>
+                      <td className="py-1 text-right whitespace-nowrap text-[var(--label-primary)]">{formatInt(row.total_tokens)} tokens</td>
                     </tr>
                   ))}
                 </tbody>
@@ -208,7 +210,7 @@ export function HarnessLedgerSection({ projectId }: { projectId: string }) {
                       <span className="font-medium text-[var(--label-primary)]">{call.skill_id}</span>
                       <span className="ml-1.5 text-[10px] text-[var(--label-tertiary)]">{call.model}</span>
                     </td>
-                    <td className="py-1 text-right text-[var(--label-secondary)]">{formatInt(call.total_tokens)}</td>
+                    <td className="py-1 text-right whitespace-nowrap text-[var(--label-secondary)]">{formatInt(call.total_tokens)} tokens</td>
                     <td className="py-1 text-right text-[var(--label-secondary)]">{formatMs(call.latency_ms)}</td>
                     <td className="py-1 text-right text-[var(--label-primary)]">{formatCost(call.estimated_cost_cny)}</td>
                   </tr>

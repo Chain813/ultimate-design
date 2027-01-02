@@ -153,11 +153,16 @@ def run_quantitative_diagnosis(
             else None
         )
         provenance = _safe_json_loads(entry[0], {}) if entry else {}
+        origin = provenance.get("origin") if isinstance(provenance, dict) else None
+        is_preset_seed = origin == "preset_seed"
         if (not isinstance(provenance, dict)
-                or provenance.get("origin") != "explicit_import"
+                or origin not in ("explicit_import", "preset_seed")
                 or provenance.get("revision") != boundary_revision
                 or provenance.get("count") != len(rows)):
-            raise HTTPException(409, "无法核实当前研究红线来源，请先保存本项目红线。")
+            raise HTTPException(
+                409,
+                "无法核实当前研究红线来源，请先在「数据与底图」绘制或导入本项目红线，或通过 AI 助手确认预设红线。",
+            )
 
         boundary_geom = union_all([force_2d(x) for x in _decode(rows)])
         demo_path = GIS_DIR / "Boundary_Scope.geojson"
@@ -511,6 +516,7 @@ def run_quantitative_diagnosis(
         "project_id": project_id,
         "project_version": project_version,
         "boundary_revision": boundary_revision,
+        "preset_boundary_warning": bool(is_preset_seed),
         "boundary": mapping(boundary_geom),
         "analysis_scope": {
             "kind": scope_kind,

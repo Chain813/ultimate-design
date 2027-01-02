@@ -53,8 +53,8 @@ test("current text only, verified paired counts and legacy estimates are distinc
   data.total_calls=data.usage_summary.calls=3;
   data.usage_summary.per_model.push({modality:"multimodal",calls:1,model:"secret",input_tokens:999});
   await ui.send(data);
-  for (const s of ["本工程","本次运行","未报告 ≠ 0","有缓存用量的请求 2 / 2","60%","1,000","缓存读取 600",
-    "缓存写入 100（1 次）","17 ms","本地估算","约 75 Token","deepseek-flash","UrbanDraw"]) assert.ok(ui.view().includes(s),s);
+  for (const s of ["本工程","本次运行","未报告 ≠ 0","有缓存用量的请求 2 / 2","60%","1,000 tokens","缓存读取 600 tokens",
+    "缓存写入 100 tokens（1 次）","17 ms","本地估算","约 75 tokens","deepseek-flash","UrbanDraw"]) assert.ok(ui.view().includes(s),s);
   assert.doesNotMatch(ui.view(),/secret|999|累计 Token/);
 });
 

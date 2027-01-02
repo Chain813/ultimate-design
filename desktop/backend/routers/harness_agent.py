@@ -38,6 +38,15 @@ class StrictBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class UiContextBody(StrictBody):
+    active_view: str | None = Field(default=None, max_length=64)
+    active_tab: str | None = Field(default=None, max_length=64)
+    active_stage: str | None = Field(default=None, max_length=32)
+    selected_plot_id: str | None = Field(default=None, max_length=64)
+    active_draw_mode: str | None = Field(default=None, max_length=32)
+    map_zoom: float | None = Field(default=None, ge=0.0, le=24.0)
+
+
 class AgentSessionCreateBody(StrictBody):
     project_id: str = Field(min_length=1, max_length=96)
     title: str | None = Field(default=None, max_length=120)
@@ -45,6 +54,7 @@ class AgentSessionCreateBody(StrictBody):
     permission_preset: PermissionPreset = "balanced"
     provider_mode: AgentProviderMode = "auto"
     model: str | None = Field(default=None, max_length=128)
+    thinking_level: str | None = Field(default=None, max_length=32)
     enable_vision_inspect: StrictBool = True
     max_turns: int | None = Field(default=DEFAULT_MAX_TURNS, ge=1, le=MAX_CONFIGURABLE_TURNS)
     soft_budget_cny: float | None = Field(default=None, gt=0)
@@ -52,12 +62,16 @@ class AgentSessionCreateBody(StrictBody):
     soft_turn_interval: int | None = Field(default=None, ge=1, le=200)
     allow_remote_summary: StrictBool = False
     public_data_confirmed: StrictBool = False
+    ui_context: UiContextBody | None = None
 
 
 class AgentTurnBody(StrictBody):
     project_id: str = Field(min_length=1, max_length=96)
     message: str | None = Field(default=None, max_length=16_000)
     continue_from_pause: StrictBool = False
+    model: str | None = Field(default=None, max_length=120)
+    thinking_level: str | None = Field(default=None, max_length=32)
+    ui_context: UiContextBody | None = None
 
 
 class AgentApproveBody(StrictBody):
@@ -114,6 +128,7 @@ def post_create_session(body: AgentSessionCreateBody) -> dict[str, Any]:
             permission_preset=body.permission_preset,
             provider_mode=body.provider_mode,
             model=body.model,
+            thinking_level=body.thinking_level,
             enable_vision_inspect=body.enable_vision_inspect,
             max_turns=body.max_turns,
             soft_budget_cny=body.soft_budget_cny,
@@ -121,6 +136,7 @@ def post_create_session(body: AgentSessionCreateBody) -> dict[str, Any]:
             soft_turn_interval=body.soft_turn_interval,
             allow_remote_summary=body.allow_remote_summary,
             public_data_confirmed=body.public_data_confirmed,
+            ui_context=body.ui_context.model_dump(exclude_none=True) if body.ui_context is not None else None,
         )
     )
 
@@ -149,6 +165,9 @@ def post_session_turn(session_id: str, body: AgentTurnBody) -> dict[str, Any]:
             session_id,
             message=body.message,
             continue_from_pause=body.continue_from_pause,
+            model=body.model,
+            thinking_level=body.thinking_level,
+            ui_context=body.ui_context.model_dump(exclude_none=True) if body.ui_context is not None else None,
         )
     )
 
@@ -166,6 +185,9 @@ def post_session_turn_stream(session_id: str, body: AgentTurnBody):
                 session_id,
                 message=body.message,
                 continue_from_pause=body.continue_from_pause,
+                model=body.model,
+                thinking_level=body.thinking_level,
+                ui_context=body.ui_context.model_dump(exclude_none=True) if body.ui_context is not None else None,
             ):
                 ev_name = str(ev.get("event") or "assistant_delta")
                 ev_data = ev.get("data") if isinstance(ev.get("data"), dict) else {}

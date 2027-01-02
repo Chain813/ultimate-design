@@ -17,6 +17,7 @@ import {
   Layers,
   Loader2,
   Minus,
+  MoreHorizontal,
   Plus,
   Lock,
   PenTool,
@@ -26,8 +27,11 @@ import {
   Sun,
   Trash2,
   Undo2,
+  Upload,
   X,
 } from "lucide-react";
+import { ActionableBlockerCard } from "./ui/ActionableBlockerCard";
+import { executeUiAction } from "../utils/uiActionBus";
 import { apiUpload, fetchBinaryLayer, getMvtTileUrl } from "../services/apiClient";
 import { addVertex, bindBoundaryUndo, canClose, DrawPreview, undoVertex } from "./DrawPreview";
 import { FloatingLayerPanel } from "./projectLayers/FloatingLayerPanel";
@@ -379,6 +383,10 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     clearHarnessLaunchRequest,
     harnessDrawerWidth,
     setHarnessDrawerWidth,
+    harnessSuspendedForDraw,
+    setHarnessSuspendedForDraw,
+    pendingMapCamera,
+    clearPendingMapCamera,
   } = useStudioStore();
 
   const effectiveSelectedPlotId = String(
@@ -580,10 +588,16 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   const harnessButton = useRef<HTMLButtonElement>(null);
   const harnessActive = useRef(false);
   const prevHarnessOpen = useRef(false);
+  const lastHarnessTargetRef = useRef<{ section: typeof harnessSection; subTab?: string; projectId: string } | null>(null);
+  const suspendedHarnessRef = useRef<{ section: typeof harnessSection; subTab?: string; projectId: string } | null>(null);
+  const wasDrawingBoundaryRef = useRef(false);
   const nativeHarness = useRef<ReturnType<typeof attachNativeHarnessOverlay>|null>(null);
   useEffect(() => {
+    if (harnessOpen) {
+      lastHarnessTargetRef.current = { section: harnessSection, subTab: harnessSubTab, projectId: activeProjectId };
+    }
     onHarnessOpenChange?.(harnessOpen);
-  }, [harnessOpen, onHarnessOpenChange]);
+  }, [harnessOpen, harnessSection, harnessSubTab, activeProjectId, onHarnessOpenChange]);
   useEffect(() => {
     return () => {
       onHarnessOpenChange?.(false);
@@ -593,6 +607,8 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   useEffect(() => {
     if (closeHarnessNonce !== prevCloseHarnessNonce.current) {
       prevCloseHarnessNonce.current = closeHarnessNonce;
+      lastHarnessTargetRef.current = null;
+      suspendedHarnessRef.current = null;
       openHarness("");
     }
   }, [closeHarnessNonce]);
@@ -646,8 +662,27 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
   const layerOpener = useRef<HTMLButtonElement>(null);
   const layerPane = stageHud ? "stage" : isCompactViewport ? "compact" : "map";
   const [solarPopoverOpen, setSolarPopoverOpen] = useState(false);
+  const [moreToolsOpen, setMoreToolsOpen] = useState(false);
+  const [mapContainerWidth, setMapContainerWidth] = useState<number>(800);
   const [showEnvelope, setShowEnvelope] = useState<boolean>(true);
   const [colorByLanduse, setColorByLanduse] = useState<boolean>(false);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const updateWidth = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0) setMapContainerWidth(rect.width);
+    };
+    updateWidth();
+    const ro = new ResizeObserver(updateWidth);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (paused) setMoreToolsOpen(false);
+  }, [paused]);
 
   // Instant 0-latency WebGL height override map while dragging sliders
   const [liveHeightMap, setLiveHeightMap] = useState<
@@ -700,8 +735,73 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       setWhiteModelCaptureMode(false);
       setCapturingMapShot(false);
       setCaptureError(null);
+      setMoreToolsOpen(false);
     }
   }, [drawingMode, harnessOpen, analysisOpen]);
+
+  // Suspend/restore Harness automatically across boundary drawing and enforce 2D top-down entry
+  useEffect(() => {
+    if (drawingBoundary) {
+      wasDrawingBoundaryRef.current = true;
+      if (
+        harnessSuspendedForDraw &&
+        !suspendedHarnessRef.current &&
+        lastHarnessTargetRef.current?.projectId === activeProjectId
+      ) {
+        suspendedHarnessRef.current = lastHarnessTargetRef.current;
+      }
+      const map = mapRef.current;
+      if (map && mapLoaded && map.getPitch() > 10) {
+        draftPose.current = { projectId: activeProjectId, pitch: map.getPitch(), bearing: map.getBearing() };
+        map.jumpTo({ pitch: 0, bearing: 0 });
+        setIs3DPitch(false);
+      }
+      return;
+    }
+
+    if (wasDrawingBoundaryRef.current && !drawingBusy) {
+      wasDrawingBoundaryRef.current = false;
+      if (harnessSuspendedForDraw) {
+        setHarnessSuspendedForDraw(false);
+      }
+      const saved = suspendedHarnessRef.current;
+      if (saved && saved.projectId === activeProjectId) {
+        suspendedHarnessRef.current = null;
+        useStudioStore.getState().requestOpenHarness(saved.section, saved.subTab);
+      }
+    }
+  }, [drawingBoundary, drawingBusy, harnessSuspendedForDraw, activeProjectId, mapLoaded, setHarnessSuspendedForDraw]);
+
+  // Consume external camera requests (from uiActionBus / AI Harness)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (paused || !mapLoaded || !map || !pendingMapCamera) return;
+    const { bbox, center, zoom, pitch, bearing } = pendingMapCamera;
+    if (bbox && bbox.length === 4 && bbox.every((n) => Number.isFinite(n))) {
+      map.fitBounds(
+        [[bbox[0], bbox[1]], [bbox[2], bbox[3]]],
+        {
+          padding: viewportPadding ?? 48,
+          pitch: pitch !== undefined ? pitch : map.getPitch(),
+          bearing: bearing !== undefined ? bearing : map.getBearing(),
+          duration: 680,
+          essential: true,
+        }
+      );
+      if (pitch !== undefined) setIs3DPitch(pitch > 10);
+    } else {
+      map.flyTo({
+        ...(center ? { center } : {}),
+        ...(zoom !== undefined ? { zoom } : {}),
+        ...(pitch !== undefined ? { pitch } : {}),
+        ...(bearing !== undefined ? { bearing } : {}),
+        duration: 650,
+        essential: true,
+      });
+      if (pitch !== undefined) setIs3DPitch(pitch > 10);
+    }
+    clearPendingMapCamera();
+  }, [paused, mapLoaded, pendingMapCamera, viewportPadding, clearPendingMapCamera]);
 
   // Boundary draft controls never write GIS data, submit or change the active plot.
   const draftPose = useRef<{ projectId: string; pitch: number; bearing: number } | null>(null);
@@ -2049,6 +2149,28 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
     if (nextMode !== "none") onOpenInspector?.();
   };
 
+  const handleStartRedlineDraw = useCallback(() => {
+    if (drawingMode || !mapLoaded) return;
+    if (harnessOpen || harnessOwner) {
+      suspendedHarnessRef.current = {
+        section: harnessSection,
+        subTab: harnessSubTab,
+        projectId: activeProjectId,
+      };
+      setHarnessSuspendedForDraw(true);
+    }
+    setLayerDrawerOpen(false);
+    setSolarPopoverOpen(false);
+    setMoreToolsOpen(false);
+    const map = mapRef.current;
+    if (map && map.getPitch() > 10) {
+      draftPose.current = { projectId: activeProjectId, pitch: map.getPitch(), bearing: map.getBearing() };
+      map.jumpTo({ pitch: 0, bearing: 0 });
+      setIs3DPitch(false);
+    }
+    setMapDrawMode("boundary");
+  }, [drawingMode, mapLoaded, harnessOpen, harnessOwner, harnessSection, harnessSubTab, activeProjectId, setHarnessSuspendedForDraw, setMapDrawMode]);
+
   const saveBoundary = async () => {
     const store = useStudioStore.getState();
     if (!drawingBoundary || !ringReady || drawingBusy || store.activeProjectId !== activeProjectId) return;
@@ -2060,12 +2182,15 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
       if (useStudioStore.getState().activeProjectId !== activeProjectId) return;
       if (res?.project_id !== activeProjectId || res?.status !== "ok" || res?.layer_type !== "boundary")
         throw Error("无法确认保存结果，请刷新工程核实。");
-      setMapDrawMode("none");
       store.bumpMvtRevision(res.project_version);
       await Promise.all([store.refreshFusedPlots(true),store.refreshSystemHud()]);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("ud:boundary-saved", { detail: { projectId: activeProjectId } }));
+      }
+      setMapDrawMode("none");
     } catch (e) {
       if (useStudioStore.getState().activeProjectId === activeProjectId)
-        setBoundaryError(e instanceof Error ? e.message : "未能保存研究范围。");
+        setBoundaryError(e instanceof Error ? e.message : "未能保存研究红线。");
     } finally {
       setDrawingBusy(false);
     }
@@ -3031,10 +3156,23 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
         <DrawPreview map={mapRef.current} mode={mapDrawMode} vertices={drawCoords} closed={ringReady} />
       )}
       {!paused && !drawingMode && frame && !frame.bounds && !projectOverlays.layers.length && (
-        <p className="pointer-events-none absolute top-20 z-10 rounded-lg bg-white/90 p-2 text-xs"
-          style={{left:(viewportPadding?.left || 0)+12}}>
-          工程暂无空间要素，请导入图层或在地图上绘制研究范围。
-        </p>
+        <div
+          className="pointer-events-auto absolute top-16 z-20 w-[min(368px,calc(100%-24px))]"
+          style={{ left: (viewportPadding?.left || 0) + 12 }}
+        >
+          <ActionableBlockerCard
+            severity="info"
+            compact
+            testId="empty-map-blocker"
+            title="当前工程尚无空间底图"
+            message="直接在地图上绘制研究红线、导入 SHP/DXF/KML/GeoJSON，或一键体验长春全要素示范案例。"
+            actions={[
+              { kind: "open_redline_drawer", label: "在地图上绘制红线", primary: true },
+              { kind: "import_layer", label: "导入红线文件", params: { layer: "boundary" } },
+              { kind: "load_demo_case", label: "体验长春示范案例" },
+            ]}
+          />
+        </div>
       )}
 
       {/* Non-blocking shimmer loading indicator positioned cleanly above bottom legend (never overlapping top HUD) */}
@@ -3069,6 +3207,9 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             }}
             onOverlay={setHarnessOverlay}
             close={() => {
+              lastHarnessTargetRef.current = null;
+              suspendedHarnessRef.current = null;
+              setHarnessSuspendedForDraw(false);
               openHarness("");
               (harnessSection === "r1" ? neighborhoodButton : harnessButton).current?.focus();
             }}
@@ -3096,10 +3237,11 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             right: viewportPadding?.right ?? 0,
           }}
           onKeyDown={(event) => {
-            if (event.key === "Escape" && (layerDrawerOpen || solarPopoverOpen || (whiteModelCaptureMode && !capturingMapShot))) {
+            if (event.key === "Escape" && (layerDrawerOpen || solarPopoverOpen || moreToolsOpen || (whiteModelCaptureMode && !capturingMapShot))) {
               event.stopPropagation();
               setLayerDrawerOpen(false);
               setSolarPopoverOpen(false);
+              setMoreToolsOpen(false);
               if (!capturingMapShot) {
                 setWhiteModelCaptureMode(false);
                 setCaptureError(null);
@@ -3180,89 +3322,156 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
               <p className="mt-1 text-[11px] text-[#515154]">太阳高度角 {solarState.altitudeDeg}° · GPU 实时阴影</p>
             </div>
           )}
-          <div
-            role="group"
-            aria-label="地图工具"
-            className="apple-glass-clear pointer-events-auto flex max-w-[calc(100%-16px)] items-center gap-0.5 overflow-x-auto rounded-full p-1"
-          >
-            <button type="button" ref={layerOpener} className={STAGE_TOOL} aria-expanded={layerDrawerOpen}
-              onClick={() => { setLayerDrawerOpen(!layerDrawerOpen); setSolarPopoverOpen(false); }}>
-              <Layers className="size-4" /> 图层
-            </button>
-            <button type="button" ref={harnessButton} className={STAGE_TOOL} aria-expanded={harnessOpen&&harnessSection==="r0"}
-              aria-controls={harnessOpen ? "ud-harness" : undefined}
-              disabled={!mapLoaded || drawingMode || !activeProjectId || projectViewport?.project_id!==activeProjectId}
-              onClick={()=>{setLayerDrawerOpen(false);setSolarPopoverOpen(false);setHarnessSection("r0");setHarnessSubTab(undefined);openHarness(harnessOpen&&harnessSection==="r0" ? "" : harnessKey);}}>
-              方案推演
-            </button>
-            <button type="button" ref={neighborhoodButton} className={STAGE_TOOL} aria-expanded={harnessOpen&&harnessSection==="r1"}
-              aria-controls={harnessOpen&&harnessSection==="r1" ? "ud-harness" : undefined}
-              disabled={!mapLoaded || drawingMode || !activeProjectId || projectViewport?.project_id!==activeProjectId}
-              onClick={()=>{setLayerDrawerOpen(false);setSolarPopoverOpen(false);setHarnessSection("r1");setHarnessSubTab(undefined);openHarness(harnessOpen&&harnessSection==="r1" ? "" : harnessKey);}}>
-              生活圈推演
-            </button>
-            <button type="button" className={STAGE_TOOL} aria-expanded={analysisOpen}
-              disabled={!mapLoaded || harnessOpen || drawingMode || !frame?.bounds || typeof projectViewport?.project_version !== "number"}
-              onClick={() => {setLayerDrawerOpen(false); setSolarPopoverOpen(false); openAnalysis(analysisKey);}}>
-              分析图
-            </button>
-            <button type="button" className={STAGE_TOOL} aria-expanded={solarPopoverOpen} disabled={!frame?.bounds}
-              onClick={() => { setSolarPopoverOpen(!solarPopoverOpen); setLayerDrawerOpen(false); }}>
-              <Sun className="size-4" /> 日照
-            </button>
-            <button type="button" className={STAGE_TOOL} onClick={handleTogglePitch} aria-pressed={is3DPitch}>
-              {is3DPitch ? "3D 轴测" : "2D 平面"}
-            </button>
-            <button
-              type="button"
-              className={STAGE_TOOL}
-              aria-pressed={whiteModelCaptureMode}
-              disabled={!mapLoaded || drawingMode || harnessOpen || analysisOpen || !activeProjectId || capturingMapShot}
-              onClick={() => {
-                if (whiteModelCaptureMode) {
-                  handleExitWhiteModelCapture();
-                  return;
-                }
-                setLayerDrawerOpen(false);
-                setSolarPopoverOpen(false);
-                setHoverPlot(null);
-                setCaptureError(null);
-                setWhiteModelCaptureMode(true);
-              }}
-              title="切换纯净建筑白模取景，自由旋转或落到人视后送入 AI 生图"
-            >
-              <Camera className="size-4" /> 白模取景
-            </button>
-            <button type="button" className={STAGE_TOOL} disabled={harnessOpen || drawingMode || !frame}
-              onClick={() => setMapDrawMode("boundary")}>绘制研究范围</button>
-            <button type="button" className={STAGE_TOOL} onClick={handleToggleDrawing} disabled={harnessOpen || drawingBoundary} aria-pressed={drawingMode && !drawingBoundary}
-              aria-label={drawingBoundary ? "手绘规划地块" : isSyntaxScopeDrawing ? "退出句法手绘范围" : drawingMode ? "取消绘地" : "手绘规划地块"}>
-              <PenTool className="size-4" />{" "}
-              {isSyntaxScopeDrawing
-                ? `取消句法手绘 (${drawCoords.length})`
-                : drawingMode && !drawingBoundary
-                ? `绘地 (${drawCoords.length})`
-                : "绘地"}
-            </button>
-            <button type="button" className={STAGE_TOOL} onClick={() => mapRef.current?.zoomOut()}
-              aria-label="缩小地图" title="缩小地图">
-              <Minus className="size-4" />
-            </button>
-            <button type="button" className={STAGE_TOOL} onClick={() => mapRef.current?.zoomIn()}
-              aria-label="放大地图" title="放大地图">
-              <Plus className="size-4" />
-            </button>
-            <button type="button" className={STAGE_TOOL} onClick={handleResetCamera}
-              aria-label="定位研究范围" title="定位研究范围（无红线时显示全部项目图层）" disabled={!frame?.bounds}>
-              <RotateCcw className="size-4" /> 定位研究范围
-            </button>
-            {!mapLoaded && <span role="status" className="sr-only">正在载入地图</span>}
-            {onOpenInspector && (
-              <button type="button" className={STAGE_TOOL} onClick={onOpenInspector} aria-label="打开地图检查器" title="打开地图检查器">
-                <Sliders className="size-4" />
-              </button>
-            )}
-          </div>
+          {(() => {
+            const isNarrowToolbar = mapContainerWidth < 860;
+            const secondaryTools = (
+              <>
+                <button type="button" ref={harnessButton} className={STAGE_TOOL} aria-expanded={harnessOpen&&harnessSection==="r0"}
+                  aria-controls={harnessOpen ? "ud-harness" : undefined}
+                  disabled={!mapLoaded || drawingMode || !activeProjectId || projectViewport?.project_id!==activeProjectId}
+                  onClick={()=>{setLayerDrawerOpen(false);setSolarPopoverOpen(false);setMoreToolsOpen(false);setHarnessSection("r0");setHarnessSubTab(undefined);openHarness(harnessOpen&&harnessSection==="r0" ? "" : harnessKey);}}>
+                  方案推演
+                </button>
+                <button type="button" ref={neighborhoodButton} className={STAGE_TOOL} aria-expanded={harnessOpen&&harnessSection==="r1"}
+                  aria-controls={harnessOpen&&harnessSection==="r1" ? "ud-harness" : undefined}
+                  disabled={!mapLoaded || drawingMode || !activeProjectId || projectViewport?.project_id!==activeProjectId}
+                  onClick={()=>{setLayerDrawerOpen(false);setSolarPopoverOpen(false);setMoreToolsOpen(false);setHarnessSection("r1");setHarnessSubTab(undefined);openHarness(harnessOpen&&harnessSection==="r1" ? "" : harnessKey);}}>
+                  生活圈推演
+                </button>
+                <button type="button" className={STAGE_TOOL} aria-expanded={analysisOpen}
+                  disabled={!mapLoaded || harnessOpen || drawingMode || !frame?.bounds || typeof projectViewport?.project_version !== "number"}
+                  onClick={() => {setLayerDrawerOpen(false); setSolarPopoverOpen(false); setMoreToolsOpen(false); openAnalysis(analysisKey);}}>
+                  分析图
+                </button>
+                <button type="button" className={STAGE_TOOL} aria-expanded={solarPopoverOpen} disabled={!frame?.bounds}
+                  onClick={() => { setSolarPopoverOpen(!solarPopoverOpen); setLayerDrawerOpen(false); setMoreToolsOpen(false); }}>
+                  <Sun className="size-4" /> 日照
+                </button>
+                <button type="button" className={STAGE_TOOL} onClick={() => { handleTogglePitch(); setMoreToolsOpen(false); }} aria-pressed={is3DPitch}>
+                  {is3DPitch ? "3D 轴测" : "2D 平面"}
+                </button>
+                <button
+                  type="button"
+                  className={STAGE_TOOL}
+                  aria-pressed={whiteModelCaptureMode}
+                  disabled={!mapLoaded || drawingMode || harnessOpen || analysisOpen || !activeProjectId || capturingMapShot}
+                  onClick={() => {
+                    setMoreToolsOpen(false);
+                    if (whiteModelCaptureMode) {
+                      handleExitWhiteModelCapture();
+                      return;
+                    }
+                    setLayerDrawerOpen(false);
+                    setSolarPopoverOpen(false);
+                    setHoverPlot(null);
+                    setCaptureError(null);
+                    setWhiteModelCaptureMode(true);
+                  }}
+                  title="切换纯净建筑白模取景，自由旋转或落到人视后送入 AI 生图"
+                >
+                  <Camera className="size-4" /> 白模取景
+                </button>
+                <button type="button" className={STAGE_TOOL} onClick={() => { setMoreToolsOpen(false); handleToggleDrawing(); }} disabled={harnessOpen || drawingBoundary} aria-pressed={drawingMode && !drawingBoundary}
+                  aria-label={drawingBoundary ? "手绘规划地块" : isSyntaxScopeDrawing ? "退出句法手绘范围" : drawingMode ? "取消绘地" : "手绘规划地块"}>
+                  <PenTool className="size-4" />{" "}
+                  {isSyntaxScopeDrawing
+                    ? `取消句法手绘 (${drawCoords.length})`
+                    : drawingMode && !drawingBoundary
+                    ? `绘地 (${drawCoords.length})`
+                    : "绘地"}
+                </button>
+                <button type="button" className={STAGE_TOOL} onClick={() => mapRef.current?.zoomOut()}
+                  aria-label="缩小地图" title="缩小地图">
+                  <Minus className="size-4" />
+                </button>
+                <button type="button" className={STAGE_TOOL} onClick={() => mapRef.current?.zoomIn()}
+                  aria-label="放大地图" title="放大地图">
+                  <Plus className="size-4" />
+                </button>
+                <button type="button" className={STAGE_TOOL} onClick={() => { setMoreToolsOpen(false); handleResetCamera(); }}
+                  aria-label="定位研究红线" title="定位研究红线（无红线时显示全部项目图层）" disabled={!frame?.bounds}>
+                  <RotateCcw className="size-4" /> 定位红线
+                </button>
+                {onOpenInspector && (
+                  <button type="button" className={STAGE_TOOL} onClick={() => { setMoreToolsOpen(false); onOpenInspector(); }} aria-label="打开地图检查器" title="打开地图检查器">
+                    <Sliders className="size-4" />
+                  </button>
+                )}
+              </>
+            );
+            return (
+              <>
+                {isNarrowToolbar && moreToolsOpen && (
+                  <div
+                    role="region"
+                    aria-label="更多地图工具"
+                    data-testid="map-more-tools-popover"
+                    className="apple-glass-regular pointer-events-auto flex max-w-[calc(100%-16px)] flex-wrap items-center justify-center gap-1 rounded-2xl p-1.5 shadow-md"
+                    style={FROSTED_HUD_STYLE}
+                  >
+                    {secondaryTools}
+                  </div>
+                )}
+                <div
+                  role="group"
+                  aria-label="地图工具"
+                  data-testid="map-stage-toolbar"
+                  className="apple-glass-clear pointer-events-auto flex max-w-[calc(100%-12px)] items-center gap-0.5 rounded-full p-1"
+                >
+                  <button
+                    type="button"
+                    data-testid="map-draw-redline-btn"
+                    className={`${STAGE_TOOL} shrink-0 font-semibold text-[#0071e3]`}
+                    disabled={drawingMode || !mapLoaded}
+                    title="在地图上点击绘制研究红线（自动切换 2D 正俯视，可随时暂停方案推演）"
+                    onClick={handleStartRedlineDraw}
+                  >
+                    <PenTool className="size-3.5" /> 绘制红线
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="map-import-redline-btn"
+                    className={`${STAGE_TOOL} shrink-0`}
+                    disabled={drawingMode}
+                    title="导入 SHP / DXF / KML / GeoJSON 研究红线"
+                    onClick={() => {
+                      setLayerDrawerOpen(false);
+                      setSolarPopoverOpen(false);
+                      setMoreToolsOpen(false);
+                      executeUiAction({ kind: "import_layer", label: "导入红线", params: { layer: "boundary" } });
+                    }}
+                  >
+                    <Upload className="size-3.5" /> 导入红线
+                  </button>
+                  <button
+                    type="button"
+                    ref={layerOpener}
+                    className={`${STAGE_TOOL} shrink-0`}
+                    aria-expanded={layerDrawerOpen}
+                    onClick={() => { setLayerDrawerOpen(!layerDrawerOpen); setSolarPopoverOpen(false); setMoreToolsOpen(false); }}
+                  >
+                    <Layers className="size-3.5" /> 图层
+                  </button>
+                  {isNarrowToolbar ? (
+                    <button
+                      type="button"
+                      data-testid="map-more-tools-btn"
+                      className={`${STAGE_TOOL} shrink-0`}
+                      aria-expanded={moreToolsOpen}
+                      aria-label="更多工具"
+                      title="更多地图工具（推演、日照、2D/3D、白模取景、绘地、缩放）"
+                      onClick={() => { setMoreToolsOpen((v) => !v); setLayerDrawerOpen(false); setSolarPopoverOpen(false); }}
+                    >
+                      <MoreHorizontal className="size-4" /> 更多工具
+                    </button>
+                  ) : (
+                    secondaryTools
+                  )}
+                  {!mapLoaded && <span role="status" className="sr-only">正在载入地图</span>}
+                </div>
+              </>
+            );
+          })()}
         </div>
       ) : (
         <div className="absolute top-3 left-3 z-20 flex flex-col gap-2 max-w-[436px]">
@@ -3358,7 +3567,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
           <div className="flex items-center justify-between gap-2">
             <span className="text-[12px] font-bold flex items-center gap-1.5 text-[#92400e] ud-tabular">
               <PenTool className="w-3.5 h-3.5 text-[#d97706] shrink-0" />
-              <span>{drawingBoundary ? "手绘研究范围" : "手绘空间句法计算范围"}（已点 {drawCoords.length} 个顶点 · 左键落点）</span>
+              <span>{drawingBoundary ? "手绘研究红线" : "手绘空间句法计算范围"}（已点 {drawCoords.length} 个顶点 · 左键落点）</span>
             </span>
             <button
               type="button"
@@ -3366,14 +3575,14 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
                 setMapDrawMode("none");
                 setDrawCoords([]);
               }}
-              disabled={drawingBusy} aria-label={drawingBoundary ? "退出绘制研究范围" : "退出手绘句法范围"}
+              disabled={drawingBusy} aria-label={drawingBoundary ? "退出绘制研究红线" : "退出手绘句法范围"}
               className="ud-btn-press p-1 rounded-lg hover:bg-black/5 text-[#515154]"
             >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
           {drawingBoundary && (
-            <div role="group" aria-label="研究范围绘制视角" className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <div role="group" aria-label="研究红线绘制视角" className="flex flex-wrap items-center gap-1.5 text-[11px]">
               <button type="button" disabled={drawingBusy} aria-label="绘制视角切到二维正俯视" onClick={() => setBoundaryView(false)}
                 className="rounded-lg border bg-white px-2 py-1 text-[#1d1d1f] disabled:opacity-40">2D 正俯视</button>
               <button type="button" disabled={drawingBusy} aria-label="绘制视角切到三维轴测" onClick={() => setBoundaryView(true)}
@@ -3382,7 +3591,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
             </div>
           )}
           {boundaryError && <p role="alert" className="text-red-700 text-xs">{boundaryError}</p>}
-          {drawCoords.length >= 3 && !ringReady && <p role="alert" className="text-xs text-red-700">范围重叠或没有面积，请撤销顶点后重试。</p>}
+          {drawCoords.length >= 3 && !ringReady && <p role="alert" className="text-xs text-red-700">红线重叠或没有面积，请撤销顶点后重试。</p>}
           <div className="flex items-center justify-between gap-2">
             <button
               type="button"
@@ -3401,7 +3610,7 @@ export const SpatialMap3D: React.FC<SpatialMap3DProps> = ({
               className="ud-btn-press px-3 py-1 rounded-lg bg-[#d97706] hover:bg-[#b45309] disabled:opacity-40 text-white text-[11px] font-bold flex items-center gap-1"
             >
               <Check className="w-3.5 h-3.5" />
-                <span>{drawingBoundary ? "确认保存研究范围" : "确认句法计算范围（至少 3 点）"}</span>
+                <span>{drawingBoundary ? "确认保存研究红线" : "确认句法计算范围（至少 3 点）"}</span>
             </button>
           </div>
         </div>

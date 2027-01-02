@@ -16,13 +16,13 @@ UltimateDESIGN 是一套**专用于城市设计、城市更新与城镇规划的
 
 | 你的目标 | 第一步 |
 | --- | --- |
-| 第一次打开工作台 | **国内推荐直接下载** [UltimateDESIGN-Installer.exe（约 416 KB · 原生极速在线安装器，直连阿里云北京 OSS）](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/UltimateDESIGN-Installer.exe)（[SHA256SUMS.txt](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/SHA256SUMS.txt)），海外或备用可访问 [GitHub Releases](https://github.com/Chain813/ultimate-design/releases)，按[快速上手](docs/handover/GETTING_STARTED.md)查看长春工程。 |
+| 第一次打开工作台 | **国内推荐直接下载** [UltimateDESIGN-Installer.exe（约 416 KB · 原生极速在线安装器，直连阿里云北京 OSS）](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/UltimateDESIGN-Installer.exe)（[SHA256SUMS.txt](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.1/SHA256SUMS.txt)），海外或备用可访问 [GitHub Releases](https://github.com/Chain813/ultimate-design/releases)，按[快速上手](docs/handover/GETTING_STARTED.md)查看长春工程。 |
 | 研究自己的基地 | 在顶栏点「新建库」，取消复制示范底图，按[建库教程](docs/handover/NEW_SITE_TUTORIAL.md)导入研究范围和地块。 |
 | 准备课程设计或研究 | 从[选题与实验设计](docs/handover/THESIS_TOPICS.md)选一个可以检验的问题，按[成果整理指南](docs/handover/THESIS_GUIDE.md)记录数据和参数。 |
 | 检查图纸与报告 | 先读[交付检查表](docs/practitioner/DELIVERABLES_STANDARDS.md)与[模块功能与边界](docs/HARNESS_MODULES.md)，核对底图、CGCS2000 矢量、DXF 图层和 Word 说明书内容。 |
 | 运行或修改源码 | 按下方命令启动。模块关系见[架构说明](docs/handover/ARCHITECTURE.md)与[模块约束](docs/HARNESS_MODULES.md)，提交流程见[贡献指南](CONTRIBUTING.md)。 |
 
-本分支的[源码版本](src/__version__.py)为 **7.4.0**。桌面端采用**极速原生在线安装器 + 5 层 Zstd-19 内容寻址分层 + A/B 原子双槽更新架构**：首次安装仅需下载 **~416 KB** 的 [UltimateDESIGN-Installer.exe](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/UltimateDESIGN-Installer.exe)，自由选择 `D:/E:` 等安装盘后即并发拉取全部 5 个高压缩分层（共约 **449 MB**，含外壳 128.8 MB 与精简桌面 Python 3.13 + DuckDB 底座 320.2 MB），一次装齐并**直进三维工作台（已移除 98 MB 过场动画）**；此后每次更新（含 Electron、Rust 与后端变更）均在后台无感只拉变更层（日常仅 **~7.4 MB**），未变层通过 **NTFS 硬链接 0 字节复用**，就绪后点「重启」**1–2 秒瞬切新版**且支持崩溃自动回滚。具体版本与摘要以发布页及 `SHA256SUMS.txt` 为准。
+本分支的[源码版本](src/__version__.py)为 **7.4.1**。桌面端采用**极速原生在线安装器 + 5 层 Zstd-19 内容寻址分层 + A/B 原子双槽更新架构**：首次安装仅需下载 **~416 KB** 的 [UltimateDESIGN-Installer.exe](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/UltimateDESIGN-Installer.exe)，自由选择 `D:/E:` 等安装盘后即并发拉取全部 5 个高压缩分层（共约 **449 MB**，含外壳 128.8 MB 与精简桌面 Python 3.13 + DuckDB 底座 320.2 MB），一次装齐并**直进三维工作台（已移除 98 MB 过场动画）**；此后每次更新（含 Electron、Rust 与后端变更）均在后台无感只拉变更层（日常仅 **~7.4 MB**），未变层通过 **NTFS 硬链接 0 字节复用**，就绪后点「重启」**1–2 秒瞬切新版**且支持崩溃自动回滚。具体版本与摘要以发布页及 `SHA256SUMS.txt` 为准。
 
 ## 用长春工程走一遍设计流程
 

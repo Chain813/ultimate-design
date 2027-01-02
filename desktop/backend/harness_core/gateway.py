@@ -51,15 +51,32 @@ from desktop.backend.harness_r0.provider import (
     _deepseek_profile,
 )
 from desktop.backend.harness_sp1.store import StoreError
+from src.engines.llm_engine import normalize_text_model_thinking_effort
 
 PROVIDER_MODES = ("auto", "deepseek", "urbandraw_relay", "ollama_local")
 AGENT_PROVIDER_MODES = ("auto", "gemini_direct", "urbandraw_relay", "deepseek", "custom_openai")
 DEFAULT_GEMINI_AGENT_MODEL = "gemini-helium"
-GEMINI_AGENT_MODELS = ("gemini-helium", "gemini-4-neon", "gemini-4-carbon")
+GEMINI_AGENT_MODELS = (
+    "gemini-helium",
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.1-pro-preview",
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash-lite",
+)
 GEMINI_MODEL_ALIASES: dict[str, str] = {
     "gemini-4-hydrogen": "gemini-helium",
+    "gemini-2.5-pro": "gemini-3.8-flash",
+    "gemini-3.7-flash": "gemini-3.8-flash",
+    "gemini-3.5-flash": "gemini-3.6-flash",
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite-preview": "gemini-3.1-flash-lite",
 }
-VISION_CAPABLE_MODELS = frozenset({"gemini-helium", "gemini-4-neon", "gemini-4-carbon"})
+VISION_CAPABLE_MODELS = frozenset(GEMINI_AGENT_MODELS)
 _GEMINI_PLACEHOLDERS = frozenset({
     "",
     "YOUR_GEMINI_API_KEY",
@@ -1088,7 +1105,11 @@ def _parse_openai_tool_calls(raw_tool_calls: Any) -> list[dict[str, Any]]:
 
 
 def _extract_usage_dict(body: dict[str, Any]) -> dict[str, int | None] | None:
-    """Extract normalized token counters from OpenAI / Gemini / DeepSeek response JSON."""
+    """Extract normalized token counters from OpenAI / Gemini / DeepSeek response JSON.
+
+    Preserves `thought_tokens` alongside `input_tokens`, `output_tokens`, `cache_read_tokens`,
+    and `total_tokens`, and NEVER fabricates `0` when a counter is omitted by the provider.
+    """
     from src.utils.provider_usage import parse_provider_usage
 
     usage = parse_provider_usage(body)
@@ -1097,6 +1118,7 @@ def _extract_usage_dict(body: dict[str, Any]) -> dict[str, int | None] | None:
             "input_tokens": usage.input_tokens,
             "output_tokens": usage.output_tokens,
             "cache_read_tokens": usage.cache_read_tokens,
+            "thought_tokens": usage.thought_tokens,
             "total_tokens": usage.total_tokens,
         }
     raw_u = body.get("usage")
@@ -1117,20 +1139,34 @@ def _extract_usage_dict(body: dict[str, Any]) -> dict[str, int | None] | None:
         raw_u.get("completion_tokens") if "completion_tokens" in raw_u else raw_u.get("output_tokens")
     )
     details = raw_u.get("prompt_tokens_details") if isinstance(raw_u.get("prompt_tokens_details"), dict) else {}
+    comp_details = (
+        raw_u.get("completion_tokens_details")
+        if isinstance(raw_u.get("completion_tokens_details"), dict)
+        else {}
+    )
     cache_tok = _int_or_none(
         raw_u.get("prompt_cache_hit_tokens")
         if "prompt_cache_hit_tokens" in raw_u
         else details.get("cached_tokens", raw_u.get("cached_tokens"))
     )
+    thought_tok = _int_or_none(
+        comp_details.get("reasoning_tokens")
+        if "reasoning_tokens" in comp_details
+        else raw_u.get(
+            "reasoning_tokens",
+            raw_u.get("thought_tokens", raw_u.get("total_thought_tokens")),
+        )
+    )
     tot_tok = _int_or_none(raw_u.get("total_tokens"))
     if tot_tok is None and in_tok is not None and out_tok is not None:
         tot_tok = in_tok + out_tok
-    if in_tok is None and out_tok is None and tot_tok is None:
+    if in_tok is None and out_tok is None and thought_tok is None and tot_tok is None:
         return None
     return {
         "input_tokens": in_tok,
         "output_tokens": out_tok,
         "cache_read_tokens": cache_tok,
+        "thought_tokens": thought_tok,
         "total_tokens": tot_tok,
     }
 
@@ -1141,6 +1177,7 @@ def call_tool_chat_turn(
     tools: list[dict[str, Any]] | None = None,
     provider_mode: str = "auto",
     model: str | None = None,
+    thinking_level: str | None = None,
     project_id: str | None = None,
     folder: Path | str | None = None,
     opt_in: bool = False,
@@ -1319,6 +1356,13 @@ def call_tool_chat_turn(
         "max_tokens": max(64, int(max_tokens)),
         "messages": wire_messages,
     }
+    reasoning_effort = normalize_text_model_thinking_effort(
+        actual_model,
+        thinking_level,
+        provider_kind=provider,
+    )
+    if reasoning_effort is not None:
+        payload["reasoning_effort"] = reasoning_effort
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
@@ -1346,6 +1390,10 @@ def call_tool_chat_turn(
 
         raw_content = message.get("content")
         content_text = raw_content if isinstance(raw_content, str) else ""
+        raw_reasoning = message.get("reasoning_content")
+        if not isinstance(raw_reasoning, str):
+            raw_reasoning = message.get("reasoning")
+        reasoning_text = raw_reasoning.strip() if isinstance(raw_reasoning, str) and raw_reasoning.strip() else None
         parsed_tool_calls = _parse_openai_tool_calls(message.get("tool_calls"))
         finish_reason = str(choice0.get("finish_reason") or ("tool_calls" if parsed_tool_calls else "stop"))
 
@@ -1367,10 +1415,13 @@ def call_tool_chat_turn(
             "provider": provider,
             "model": resp_model,
             "content": content_text,
+            "reasoning_content": reasoning_text,
+            "reasoning_effort": reasoning_effort,
             "tool_calls": parsed_tool_calls,
             "finish_reason": finish_reason,
             "usage": usage_dict,
             "estimated_cost_cny": cost_cny,
+            "actual_cost_yuan": explicit_charge,
             "latency_ms": latency_ms,
             "raw_message": message,
             "images_stripped": stripped_images,

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Sparkles } from "lucide-react";
 import { apiGet } from "../../services/apiClient";
 import { useStudioStore } from "../../store/useStudioStore";
 
@@ -7,12 +8,12 @@ interface Place {
   name: string;
   cities: { id: string; name: string }[];
 }
-interface Preset { id: string; name: string; city: string; clone_default?: boolean }
+interface Preset { id: string; name: string; city: string; clone_default?: boolean; province_code?: string }
 
 const field = "apple-field h-8 min-w-0 w-full px-2.5 text-[12px]";
 
 export function ProjectCreateForm({ onCreated }: { onCreated?: () => void }) {
-  const { createProject, navigateToStudio } = useStudioStore();
+  const { createProject, switchProject, navigateToStudio } = useStudioStore();
   const [places, setPlaces] = useState<Place[]>([]);
   const [presets, setPresets] = useState<Preset[]>([]);
   const [presetId, setPresetId] = useState("custom_blank");
@@ -62,16 +63,21 @@ export function ProjectCreateForm({ onCreated }: { onCreated?: () => void }) {
         } } : {}),
       });
       if (!created) return;
-      if (!demo && region && autoHydrate) {
+      if (autoHydrate && ((!demo && region) || (demo && !demo.clone_default))) {
         const state = useStudioStore.getState();
-        const selectedCityName = region.cities.find(c => c.id === city)?.name;
+        const selectedCityName = region?.cities.find(c => c.id === city)?.name;
         const vp = state.projectViewport;
         const center = vp?.nav_center ?? vp?.center ?? undefined;
         const bbox = vp?.bbox ?? vp?.fit_bbox ?? undefined;
+        const matchedProvince =
+          demo && !demo.clone_default
+            ? demo.province_code ||
+              places.find((p) => demo.city.includes(p.name.replace(/[省市自治区]/g, "")) || p.cities.some((c) => demo.city.includes(c.name.replace(/市$/, ""))))?.code
+            : region?.code;
         void state.startRegionAutoHydrate({
           project_id: state.activeProjectId,
-          province_code: region.code,
-          city_name: selectedCityName || (manual ? label.trim() : "") || region.name,
+          ...(matchedProvince ? { province_code: matchedProvince } : {}),
+          city_name: demo ? demo.city : (selectedCityName || (manual ? label.trim() : "") || region?.name || ""),
           ...(center ? { center } : {}),
           ...(bbox ? { bbox } : {}),
         });
@@ -86,8 +92,35 @@ export function ProjectCreateForm({ onCreated }: { onCreated?: () => void }) {
     }
   };
 
+  const handleQuickDemo = async () => {
+    if (busy.current) return;
+    busy.current = true;
+    setPending(true);
+    setError("");
+    try {
+      await switchProject("changchun_default");
+      onCreated?.();
+      navigateToStudio("diagnosis", "syntax");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "无法切换至长春示范库。");
+    } finally {
+      busy.current = false;
+      setPending(false);
+    }
+  };
+
   return (
     <form onSubmit={submit} data-testid="new-project-form" className="mt-2 grid min-w-0 gap-2 text-[12px]">
+      <button
+        type="button"
+        data-testid="quick-load-changchun-demo"
+        disabled={pending}
+        onClick={() => void handleQuickDemo()}
+        className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-tint)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent)] transition-colors hover:bg-[var(--accent)]/15 disabled:opacity-50"
+      >
+        <Sparkles size={13} />
+        <span>10 秒体验：加载长春全要素示范库</span>
+      </button>
       <select aria-label="工程类型" data-testid="new-project-preset" className={field}
         value={presetId} disabled={pending} onChange={event => {
           setPresetId(event.target.value);
@@ -102,9 +135,24 @@ export function ProjectCreateForm({ onCreated }: { onCreated?: () => void }) {
         placeholder={demo?.name ?? "工程名称"} disabled={pending} className={field}
         onChange={event => setName(event.target.value)} />
       {demo ? (
-        <p className="text-[var(--label-secondary)]">
-          {demo.clone_default ? "复制默认教学示范库，包含示范数据。" : "教学示例将生成矩形研究范围及 4 个示例地块。"}
-        </p>
+        <div className="space-y-1.5">
+          <p className="text-[var(--label-secondary)]">
+            {demo.clone_default ? "复制默认教学示范库，包含示范数据。" : "教学示例将生成矩形研究范围及 4 个示例地块。"}
+          </p>
+          {!demo.clone_default && (
+            <label className="flex items-center gap-2 rounded-md border border-[var(--sep-hairline)] bg-[var(--surface-grouped)] px-2.5 py-1.5 text-[11.5px] text-[var(--label-primary)] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                data-testid="new-project-preset-auto-hydrate"
+                checked={autoHydrate}
+                disabled={pending}
+                onChange={event => setAutoHydrate(event.target.checked)}
+                className="h-3.5 w-3.5 accent-[var(--accent)]"
+              />
+              <span>创建后自动下载并加载 {demo.city} 周边建筑与基础 SHP</span>
+            </label>
+          )}
+        </div>
       ) : (
         <>
           <label className="grid min-w-0 gap-1">导航位置（可选）

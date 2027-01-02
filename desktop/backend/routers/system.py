@@ -908,6 +908,17 @@ def read_llm_metrics() -> dict[str, Any]:
     }
 
 
+@router.get("/project-readiness", dependencies=[Depends(verify_session_token)])
+def get_project_readiness(project_id: str | None = None) -> dict[str, Any]:
+    """Return canonical 0->1 workflow milestone readiness, redline status, counts, and actionable blockers."""
+    from desktop.backend.harness_core.workflow_graph import compute_project_readiness
+    from src.core.spatial_engine_v2 import get_spatial_engine_v2
+
+    engine = get_spatial_engine_v2()
+    pid = (project_id or "").strip() or get_active_project_id()
+    return compute_project_readiness(pid, engine=engine)
+
+
 @router.get("/projects", dependencies=[Depends(verify_session_token)])
 def list_projects() -> dict[str, Any]:
     """List all registered planning projects via SpatialEngineV2."""

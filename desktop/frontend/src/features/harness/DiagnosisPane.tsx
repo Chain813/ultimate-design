@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Activity, Download, MapPin, ShieldCheck } from "lucide-react";
+import { ActionableBlockerCard } from "../../components/ui/ActionableBlockerCard";
 import { button, card, hint, input, primary, row, section } from "./HarnessControls";
 import type { HarnessOverlay } from "./overlay";
 import type { Project } from "./contract";
@@ -254,9 +255,16 @@ export function DiagnosisPane({ project, active = true, onOverlay, onJumpToBackf
         )}
 
         {!ready && (
-          <p role="status" className="text-amber-800">
-            请先在底图保存研究红线后再运行定量诊断。
-          </p>
+          <ActionableBlockerCard
+            severity="warning"
+            compact
+            title="需先保存研究红线"
+            message="请先在地图上绘制或导入并保存研究红线，再运行 S2 定量现状诊断。"
+            actions={[
+              { kind: "open_redline_drawer", label: "绘制红线", primary: true },
+              { kind: "import_layer", label: "导入红线", params: { layer: "boundary" } },
+            ]}
+          />
         )}
         <button
           type="button"

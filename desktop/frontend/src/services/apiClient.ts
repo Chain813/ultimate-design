@@ -719,6 +719,23 @@ export async function pullUrbanDrawChatSync(
   );
 }
 
+export interface UrbanDrawTextModelsResponse {
+  status?: string;
+  source?: "live" | "fallback" | string;
+  text_models?: Array<Record<string, any>>;
+  [key: string]: any;
+}
+
+export async function getUrbanDrawTextModels(
+  signal?: AbortSignal
+): Promise<UrbanDrawTextModelsResponse> {
+  return apiGet<UrbanDrawTextModelsResponse>(
+    "/api/urban-draw/text-models",
+    undefined,
+    { signal }
+  );
+}
+
 export async function getUrbanDrawProducts(): Promise<UrbanDrawProductsResponse> {
   return apiGet<UrbanDrawProductsResponse>("/api/urban-draw/products");
 }

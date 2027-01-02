@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Map as MapLibre } from "maplibre-gl";
+import { MarkdownMessage } from "../../components/ui/MarkdownMessage";
 import type { Project } from "./contract";
 import { button, card, hint, input, primary, row, section } from "./HarnessControls";
 import { listS4Studies, type S4SavedStudy } from "./s4Client";
@@ -593,7 +594,9 @@ export function DeliveryLoopPane({
         {v5Res && (
           <div className="mt-1 rounded bg-slate-50 p-1.5 text-[10px] text-slate-800">
             <div className="font-medium text-blue-800">{v5Res.gb45438.standard} · 矛盾数 {v5Res.audit.contradiction_count}</div>
-            <p className="mt-0.5 whitespace-pre-wrap">{v5Res.rendered_body}</p>
+            <div className="mt-1">
+              <MarkdownMessage content={v5Res.rendered_body} compact />
+            </div>
           </div>
         )}
       </div>

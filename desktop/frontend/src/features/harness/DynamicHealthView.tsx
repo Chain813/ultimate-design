@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   Building2,
   ClipboardCheck,
+  Download,
   Eye,
   EyeOff,
   History,
@@ -11,9 +12,12 @@ import {
   Save,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   TrainFront,
   Upload,
 } from "lucide-react";
+import { triggerTemplateDownload } from "../../components/ui/DataAcquisitionGuideSheet";
+import { SpatialSourcePicker } from "../../components/ui/SpatialSourcePicker";
 import { button, card, hint, input, primary, row, statTile } from "./HarnessControls";
 import type { Project } from "./contract";
 import type { HarnessOverlay } from "./overlay";
@@ -61,6 +65,112 @@ import {
   vitalityTypologyMeta,
   type HealthOverlaySource,
 } from "./healthLogic";
+
+const DEMO_TRANSIT_FEED = JSON.stringify({
+  title: "【教学示例】示范片区公交与轨道线网",
+  stops: [
+    { stop_id: "S1", name: "伪满皇宫站", lat: 43.9005, lon: 125.3422, mode: "rail" },
+    { stop_id: "S2", name: "光复北路站", lat: 43.8975, lon: 125.3385, mode: "bus" },
+    { stop_id: "S3", name: "东站广场站", lat: 43.8958, lon: 125.3368, mode: "bus" },
+  ],
+  lines: [
+    { line_id: "L4", name: "轨道交通4号线", mode: "rail", stop_ids: ["S1"], peak_headway_min: 5, offpeak_headway_min: 10 },
+    { line_id: "B264", name: "264路公交", mode: "bus", stop_ids: ["S1", "S2", "S3"], peak_headway_min: 8, offpeak_headway_min: 18 },
+  ],
+});
+
+const DEMO_E2SFCA_DEMAND = JSON.stringify([
+  {
+    zone_id: "demo_Z1",
+    name: "【教学示例】东站居住组团",
+    pop_total: 2400,
+    age_0_6_pop: 165,
+    age_6_12_pop: 210,
+    age_65_plus_pop: 440,
+    geometry: { type: "Point", coordinates: [125.3376, 43.8968] },
+  },
+  {
+    zone_id: "demo_Z2",
+    name: "【教学示例】光复路历史街区",
+    pop_total: 1850,
+    age_0_6_pop: 120,
+    age_6_12_pop: 150,
+    age_65_plus_pop: 480,
+    geometry: { type: "Point", coordinates: [125.3404, 43.8986] },
+  },
+  {
+    zone_id: "demo_Z3",
+    name: "【教学示例】陕西路商住片区",
+    pop_total: 2100,
+    age_0_6_pop: 145,
+    age_6_12_pop: 185,
+    age_65_plus_pop: 360,
+    geometry: { type: "Point", coordinates: [125.3392, 43.8975] },
+  },
+]);
+
+const DEMO_E2SFCA_FACILITIES = JSON.stringify([
+  {
+    facility_id: "demo_KG1",
+    name: "【教学示例】示范中心幼儿园",
+    category: "kindergarten",
+    capacity_value: 180,
+    capacity_unit: "seats",
+    geometry: { type: "Point", coordinates: [125.3388, 43.8974] },
+  },
+  {
+    facility_id: "demo_ELD1",
+    name: "【教学示例】社区日间照料中心",
+    category: "elderly_care",
+    capacity_value: 60,
+    capacity_unit: "beds",
+    geometry: { type: "Point", coordinates: [125.3402, 43.8982] },
+  },
+  {
+    facility_id: "demo_CH1",
+    name: "【教学示例】街道社区卫生服务中心",
+    category: "community_health",
+    capacity_value: 12,
+    capacity_unit: "doctors",
+    geometry: { type: "Point", coordinates: [125.3380, 43.8970] },
+  },
+]);
+
+const DEMO_VITALITY_TIDAL = JSON.stringify([
+  { zone_id: "demo_Z1", name: "【教学示例】历史文化核心区", period: "morning_peak", count: 620, geometry: { type: "Point", coordinates: [125.3388, 43.8978] } },
+  { zone_id: "demo_Z1", name: "【教学示例】历史文化核心区", period: "midday", count: 980, geometry: { type: "Point", coordinates: [125.3388, 43.8978] } },
+  { zone_id: "demo_Z1", name: "【教学示例】历史文化核心区", period: "evening_peak", count: 840, geometry: { type: "Point", coordinates: [125.3388, 43.8978] } },
+  { zone_id: "demo_Z1", name: "【教学示例】历史文化核心区", period: "night", count: 290, geometry: { type: "Point", coordinates: [125.3388, 43.8978] } },
+  { zone_id: "demo_Z2", name: "【教学示例】站前办公组团", period: "morning_peak", count: 1120, geometry: { type: "Point", coordinates: [125.3412, 43.8992] } },
+  { zone_id: "demo_Z2", name: "【教学示例】站前办公组团", period: "night", count: 110, geometry: { type: "Point", coordinates: [125.3412, 43.8992] } },
+]);
+
+const DEMO_EPOCH_BUILDINGS = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_hb_1", height_m: 12, floors: 4, name: "【教学示例】历史街区建筑 A" },
+      geometry: { type: "Polygon", coordinates: [[[125.3380, 43.8974], [125.3386, 43.8974], [125.3386, 43.8979], [125.3380, 43.8979], [125.3380, 43.8974]]] },
+    },
+    {
+      type: "Feature",
+      properties: { id: "demo_hb_2", height_m: 18, floors: 6, name: "【教学示例】历史街区建筑 B" },
+      geometry: { type: "Polygon", coordinates: [[[125.3390, 43.8975], [125.3397, 43.8975], [125.3397, 43.8981], [125.3390, 43.8981], [125.3390, 43.8975]]] },
+    },
+  ],
+});
+
+const DEMO_EPOCH_ROADS = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_hr_1", name: "【教学示例】街区骨干路" },
+      geometry: { type: "LineString", coordinates: [[125.3375, 43.8972], [125.3402, 43.8972]] },
+    },
+  ],
+});
 
 export interface DynamicHealthViewProps {
   project: Project;
@@ -918,24 +1028,23 @@ export function DynamicHealthView({ project, active = true, onOverlay }: Dynamic
             </label>
           </div>
 
-          <label className="block space-y-1">
-            <span className={hint}>公交线网 JSON 或 GTFS ZIP Base64（可选）</span>
-            <textarea
-              rows={2}
-              data-testid="health-transit-feed-input"
-              aria-label="公交时刻表或GTFS输入"
-              placeholder='示例 {"stops":[...],"lines":[...]}；或点击下方导入 .zip GTFS 包'
-              className={input + " font-mono text-[11px]"}
-              value={transitFeedInput}
-              onChange={(e) => {
-                setTransitFeedInput(e.currentTarget.value);
-                if (gtfsZipBase64) {
-                  setGtfsZipBase64("");
-                  setGtfsFileName("");
-                }
-              }}
-            />
-          </label>
+          <SpatialSourcePicker
+            label="公交线网 / GTFS 数据（支持下方上传 .zip 或一键载入示例）"
+            textareaAriaLabel="公交时刻表或GTFS输入"
+            textareaTestId="health-transit-feed-input"
+            allowProjectImport={false}
+            allowFileUpload={false}
+            value={transitFeedInput}
+            onChange={(next) => {
+              setTransitFeedInput(next);
+              if (gtfsZipBase64) {
+                setGtfsZipBase64("");
+                setGtfsFileName("");
+              }
+            }}
+            demoSample={{ label: "轨交+公交示范线网", value: DEMO_TRANSIT_FEED }}
+            advancedLabel="高级：手动查看/粘贴公交线网 JSON"
+          />
 
           <div className={row}>
             <input
@@ -1146,29 +1255,46 @@ export function DynamicHealthView({ project, active = true, onOverlay }: Dynamic
             </label>
           </div>
 
-          <div className="grid grid-cols-1 gap-1.5">
-            <label className="block space-y-1">
-              <span className={hint}>需求片区人口 JSON（可选覆盖）</span>
-              <textarea
-                rows={2}
-                aria-label="需求片区人口 JSON"
-                placeholder='留空读取工程底数或触发 C3 数据不足；示例 [{"zone_id":"Z1","pop_total":2400,"age_0_6_pop":150,"geometry":{...}}]'
-                className={input + " font-mono text-[11px]"}
-                value={e2sfcaDemandJson}
-                onChange={(e) => setE2sfcaDemandJson(e.currentTarget.value)}
-              />
-            </label>
-            <label className="block space-y-1">
-              <span className={hint}>公服设施容量 JSON（可选覆盖）</span>
-              <textarea
-                rows={2}
-                aria-label="公服设施容量 JSON"
-                placeholder='示例 [{"facility_id":"KG1","category":"kindergarten","capacity_value":120,"capacity_unit":"seats","geometry":{...}}]'
-                className={input + " font-mono text-[11px]"}
-                value={e2sfcaFacilitiesJson}
-                onChange={(e) => setE2sfcaFacilitiesJson(e.currentTarget.value)}
-              />
-            </label>
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setE2sfcaDemandJson(DEMO_E2SFCA_DEMAND);
+                  setE2sfcaFacilitiesJson(DEMO_E2SFCA_FACILITIES);
+                }}
+                className="inline-flex items-center gap-1 rounded-[7px] bg-[var(--accent-tint,rgba(0,113,227,0.10))] px-2 py-1 text-[11px] font-medium text-[var(--accent,#0071e3)] hover:bg-[rgba(0,113,227,0.16)]"
+              >
+                <Sparkles size={11} aria-hidden="true" />
+                一键填入 15 分钟生活圈教学示例
+              </button>
+              <button
+                type="button"
+                onClick={() => triggerTemplateDownload("population_facilities")}
+                className="inline-flex items-center gap-1 rounded-[7px] border border-[var(--sep-strong,rgba(0,0,0,0.12))] bg-[var(--surface-paper,#ffffff)] px-2 py-1 text-[11px] font-medium text-[var(--label-primary,#1d1d1f)] hover:bg-[var(--surface-secondary,#ececef)]"
+              >
+                <Download size={11} aria-hidden="true" />
+                下载人口公服 Excel 模板 (.xlsx)
+              </button>
+            </div>
+            <SpatialSourcePicker
+              label="需求片区人口底数（留空读取工程底数或触发数据不足）"
+              textareaAriaLabel="需求片区人口 JSON"
+              geometryHint="polygon"
+              value={e2sfcaDemandJson}
+              onChange={setE2sfcaDemandJson}
+              demoSample={{ label: "3 个分龄居住组团示例", value: DEMO_E2SFCA_DEMAND }}
+              advancedLabel="高级：手动查看/粘贴需求片区 JSON"
+            />
+            <SpatialSourcePicker
+              label="公服设施容量点位（幼儿园 / 养老 / 卫生中心等）"
+              textareaAriaLabel="公服设施容量 JSON"
+              geometryHint="point"
+              value={e2sfcaFacilitiesJson}
+              onChange={setE2sfcaFacilitiesJson}
+              demoSample={{ label: "3 处公服设施容量示例", value: DEMO_E2SFCA_FACILITIES }}
+              advancedLabel="高级：手动查看/粘贴公服设施 JSON"
+            />
           </div>
 
           <button
@@ -1304,21 +1430,31 @@ export function DynamicHealthView({ project, active = true, onOverlay }: Dynamic
             <span>仅接受聚合统计，严禁手机/IMSI/IMEI/MAC/身份证等个人标识</span>
           </div>
 
-          <label className="block space-y-1">
-            <span className={hint}>分时段聚合人数 JSON（至少 2 个时段）</span>
-            <textarea
-              rows={3}
-              data-testid="health-vitality-json-input"
-              aria-label="分时段聚合活力 JSON"
-              placeholder='示例 [{"zone_id":"Z1","period":"morning_peak","count":420},{"zone_id":"Z1","period":"night","count":180}]'
-              className={input + " font-mono text-[11px]"}
-              value={vitalityJson}
-              onChange={(e) => {
-                setVitalityJson(e.currentTarget.value);
-                if (vitalityError) setVitalityError("");
-              }}
-            />
-          </label>
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <button
+              type="button"
+              onClick={() => triggerTemplateDownload("vitality")}
+              className="inline-flex items-center gap-1 rounded-[7px] border border-[var(--sep-strong,rgba(0,0,0,0.12))] bg-[var(--surface-paper,#ffffff)] px-2 py-1 text-[11px] font-medium text-[var(--label-primary,#1d1d1f)] hover:bg-[var(--surface-secondary,#ececef)]"
+            >
+              <Download size={11} aria-hidden="true" />
+              下载分时段活力 Excel 模板 (.xlsx)
+            </button>
+          </div>
+
+          <SpatialSourcePicker
+            label="分时段聚合人数（至少 2 个时段，Zero-PII）"
+            textareaAriaLabel="分时段聚合活力 JSON"
+            textareaTestId="health-vitality-json-input"
+            allowProjectImport={false}
+            allowFileUpload={false}
+            value={vitalityJson}
+            onChange={(next) => {
+              setVitalityJson(next);
+              if (vitalityError) setVitalityError("");
+            }}
+            demoSample={{ label: "昼夜潮汐 2 片区 6 条聚合记录", value: DEMO_VITALITY_TIDAL }}
+            advancedLabel="高级：手动查看/粘贴分时段活力 JSON"
+          />
 
           <label className="block space-y-1">
             <span className={hint}>最低活跃门槛人数（可选，默认 5）</span>
@@ -1464,29 +1600,23 @@ export function DynamicHealthView({ project, active = true, onOverlay }: Dynamic
             </label>
           </div>
 
-          <label className="block space-y-1">
-            <span className={hint}>该期建筑基底 GeoJSON</span>
-            <textarea
-              rows={2}
-              aria-label="历史时期建筑基底 GeoJSON"
-              placeholder='示例 {"type":"FeatureCollection","features":[...]}'
-              className={input + " font-mono text-[11px]"}
-              value={epochBuildingsJson}
-              onChange={(e) => setEpochBuildingsJson(e.currentTarget.value)}
-            />
-          </label>
+          <SpatialSourcePicker
+            label="该期建筑基底图层（支持上传 SHP.zip / DXF / KML / GeoJSON）"
+            textareaAriaLabel="历史时期建筑基底 GeoJSON"
+            geometryHint="polygon"
+            value={epochBuildingsJson}
+            onChange={setEpochBuildingsJson}
+            demoSample={{ label: "历史建筑基底示例", value: DEMO_EPOCH_BUILDINGS }}
+          />
 
-          <label className="block space-y-1">
-            <span className={hint}>该期路网 GeoJSON（可选，用于交叉口密度变化）</span>
-            <textarea
-              rows={2}
-              aria-label="历史时期路网 GeoJSON"
-              placeholder="留空则路网交叉口密度变化如实标为「数据不足」"
-              className={input + " font-mono text-[11px]"}
-              value={epochRoadsJson}
-              onChange={(e) => setEpochRoadsJson(e.currentTarget.value)}
-            />
-          </label>
+          <SpatialSourcePicker
+            label="该期路网图层（可选，用于交叉口密度变化）"
+            textareaAriaLabel="历史时期路网 GeoJSON"
+            geometryHint="line"
+            value={epochRoadsJson}
+            onChange={setEpochRoadsJson}
+            demoSample={{ label: "历史街区路网示例", value: DEMO_EPOCH_ROADS }}
+          />
 
           <div className={row}>
             <button

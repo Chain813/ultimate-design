@@ -1,4 +1,6 @@
 import { useLayoutEffect, useState } from "react";
+import { ActionableBlockerCard } from "../../components/ui/ActionableBlockerCard";
+import { executeUiAction } from "../../utils/uiActionBus";
 import {
   briefGoals, modeTitles, skillTitles, makeStart, siteAttachment,
   type Project, type Mode, type Skill, type Summary,
@@ -83,20 +85,54 @@ export function TaskBrief({project,available,remote,modelName,history,submit,reo
         <div><dt className={hint}>筛查指标</dt><dd>R800 整合度、绿视率和样本数，不推断实际人流。</dd></div>
       </>}
     </dl>
-    {attachable && <details className={section} open={file ? true : undefined}>
-      <summary className="cursor-pointer font-medium">已有现场调查？附加核验资料（选填）</summary>
-      <p className={hint}>选择 UTF-8 JSON（≤512 KiB），须含来源、核实声明和对象集。只核验建筑时，可先不附资料，进入任务选择建筑并下载模板，填写后再新建任务。涉及通行时，另附出入口、步行网络和起终点时段。</p>
+    {attachable && <div className={section + " space-y-2"}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-medium text-slate-900">现场调查核验资料（选填）</span>
+        <button
+          type="button"
+          className={primary}
+          onClick={() => executeUiAction({ kind: "navigate", label: "从底图勾选核验生成（免写 JSON）", params: { harnessSection: "draft" } })}
+        >
+          从底图勾选核验生成（免写 JSON）
+        </button>
+      </div>
       {compiledSiteData && !file && <p className="rounded-lg bg-emerald-50 p-1.5 text-[11px] text-emerald-900">
         已载入进场草案：{compiledSiteData.label} {onClearCompiledSiteData && <button type="button" className={button}
           onClick={onClearCompiledSiteData}>清除</button>}
       </p>}
-      <input type="file" key={file ? "selected" : "empty"} className={file ? "hidden" : "block w-full py-2"} hidden={!!file} aria-label="现场资料" accept=".json,application/json"
-        onChange={e=>{clearError();setFile(e.currentTarget.files?.[0]);setVerified(false);setConsent(false);}}/>
-      {file && <p className={hint}>已选：{file.name} <button type="button" className={button}
-        onClick={()=>{clearError();setFile(undefined);setVerified(false);setConsent(false);}}>移除现场资料</button></p>}
-      {file && <label className="flex items-start gap-2"><input type="checkbox" checked={verified} onChange={e=>{setVerified(e.currentTarget.checked);setConsent(false);}}/>我已确认来源与现场调查相符</label>}
-    </details>}
-    {missing && <p role="status" className="text-amber-900">请先在「数据与底图」导入或绘制项目红线。也可以切换到独立教学示例。</p>}
+      <details open={file ? true : undefined}>
+        <summary className="cursor-pointer text-[11.5px] text-slate-600">高级：导入原始 JSON 核验文件（≤512 KiB）</summary>
+        <p className={hint + " mt-1"}>选择 UTF-8 JSON（≤512 KiB），须含来源、核实声明和对象集。只核验建筑时，也可不附资料，直接进入任务选择建筑并下载模板。</p>
+        <input type="file" key={file ? "selected" : "empty"} className={file ? "hidden" : "block w-full py-2"} hidden={!!file} aria-label="现场资料" accept=".json,application/json"
+          onChange={e=>{clearError();setFile(e.currentTarget.files?.[0]);setVerified(false);setConsent(false);}}/>
+        {file && <p className={hint}>已选：{file.name} <button type="button" className={button}
+          onClick={()=>{clearError();setFile(undefined);setVerified(false);setConsent(false);}}>移除现场资料</button></p>}
+        {file && <label className="flex items-start gap-2"><input type="checkbox" checked={verified} onChange={e=>{setVerified(e.currentTarget.checked);setConsent(false);}}/>我已确认来源与现场调查相符</label>}
+      </details>
+    </div>}
+    {missing && (
+      <ActionableBlockerCard
+        severity="warning"
+        compact
+        title="需先保存本项目研究红线"
+        message="请先在地图上绘制或导入项目研究红线，再启动当前项目的方案推演；也可直接体验独立教学示例。"
+        actions={[
+          { kind: "open_redline_drawer", label: "绘制红线", primary: true },
+          { kind: "import_layer", label: "导入红线", params: { layer: "boundary" } },
+          {
+            kind: "load_demo_case",
+            label: "切换到教学示例",
+            onClick: () => {
+              clearError();
+              setMode("fixture");
+              setFile(undefined);
+              setVerified(false);
+              setConsent(false);
+            },
+          },
+        ]}
+      />
+    )}
     <button type="button" className={primary} disabled={missing || (relay && !consent) || !goals[skill].trim() || (attachable && !!file && !verified) || !project.project}
       onClick={()=>submit(start)}>确认任务书，查看对象</button>
     {history.length>0 && <details className={section}>

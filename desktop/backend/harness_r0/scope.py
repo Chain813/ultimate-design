@@ -53,9 +53,14 @@ def _scope_build(engine, pid, revision, version, skill_id):
     with closing(engine._connections[pid].cursor()) as db:
         entry = db.execute("SELECT payload_json FROM main.stage_bus WHERE stage_code='00' AND key='layer_source_boundary'").fetchone()
         provenance = json.loads(entry[0]) if entry else {}
-        if (not isinstance(provenance, dict) or provenance.get("origin") != "explicit_import"
+        origin = provenance.get("origin") if isinstance(provenance, dict) else None
+        is_preset_seed = origin == "preset_seed"
+        if (not isinstance(provenance, dict) or origin not in ("explicit_import", "preset_seed")
                 or provenance.get("revision") != revision or provenance.get("count") != len(rows)):
-            raise HTTPException(409, "无法核实当前红线来源，请导入或手绘后保存自己的红线。")
+            raise HTTPException(
+                409,
+                "无法核实当前红线来源，请在「数据与底图」导入或手绘保存自己的红线，或通过 AI 助手确认预设红线。",
+            )
         area = union_all([force_2d(x) for x in _decode(rows)])
         demo = force_2d(from_geojson((GIS_DIR / "Boundary_Scope.geojson").read_bytes()))
         if area.is_empty or not area.is_valid or area.equals(demo):
@@ -117,12 +122,18 @@ def _scope_build(engine, pid, revision, version, skill_id):
         if not features:
             msg = "缺少现状建筑" if skill_id == "renewal_variants" else "缺少当前版本的句法或绿视率"
             raise HTTPException(422, msg + "，没有改用示范数据。")
-        return {
+        observations = ["Existing dataset has no verified gate permissions."]
+        if is_preset_seed:
+            observations.append("当前使用教学预设红线（preset_seed），建议在确认或重绘正式红线后再用于最终成果交付。")
+        scope_payload = {
             "scope_ref": _id("scope",pid,version,revision), "confirmed":True, "crs":"EPSG:4326",
             "boundary": mapping(area), "features": {"type":"FeatureCollection","features":features},
             "walk_network": None, "walk_request": None, "evidence": credentials,
-            "observations": ["Existing dataset has no verified gate permissions."],
+            "observations": observations,
         }
+        if is_preset_seed:
+            scope_payload["preset_boundary_warning"] = True
+        return scope_payload
 
 
 def active_project(pid=None):

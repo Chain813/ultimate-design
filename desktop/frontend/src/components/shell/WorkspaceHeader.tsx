@@ -13,6 +13,7 @@ import {
   PanelRightClose,
   PanelRightOpen,
   PictureInPicture2,
+  Sparkles,
 } from "lucide-react";
 import { openDatavPopout } from "../../services/apiClient";
 import { shellStudio } from "../../store/studioRegistry";
@@ -43,6 +44,8 @@ export function WorkspaceHeader() {
     setSettingsOpen,
     setGuideOpen,
     guideOpen,
+    copilotOpen,
+    setCopilotOpen,
     enginesHud,
     refreshUrbanDrawState,
   } = useStudioStore();
@@ -54,6 +57,9 @@ export function WorkspaceHeader() {
     sidebarCollapsed,
     toggleSidebar,
     auxOpen,
+    activeAuxTabId,
+    setActiveAuxTab,
+    setAuxOpen,
     toggleAux,
     mainMaximized,
     toggleMainMaximized,
@@ -128,6 +134,21 @@ export function WorkspaceHeader() {
   const hasUpdateBadge =
     notice?.phase === "ready" || notice?.phase === "installer-required" || notice?.phase === "downloading";
 
+  const copilotActive =
+    shellMode === "docked" ? auxOpen && activeAuxTabId === "copilot" && !mainMaximized : copilotOpen;
+
+  function handleToggleCopilot() {
+    if (shellMode === "docked") {
+      if (copilotActive) {
+        setAuxOpen(false);
+      } else {
+        setActiveAuxTab("copilot");
+      }
+    } else {
+      setCopilotOpen(!copilotOpen);
+    }
+  }
+
   return (
     <header
       data-testid="workspace-header"
@@ -185,8 +206,26 @@ export function WorkspaceHeader() {
         })}
       </div>
 
-      {/* Right: Compact 28x28 utility buttons (96px window-control reserve is enforced by header pr-[96px]) */}
-      <div data-tour="toolbar-utilities" ref={controlsRef} className="relative flex shrink-0 items-center gap-0.5">
+      {/* Right: Persistent AI Assistant CTA + Compact 28x28 utility buttons (96px window-control reserve is enforced by header pr-[96px]) */}
+      <div data-tour="toolbar-utilities" ref={controlsRef} className="relative flex shrink-0 items-center gap-1">
+        <button
+          type="button"
+          data-testid="header-toggle-copilot"
+          aria-label="切换 AI 助手"
+          title="AI 助手 (Ctrl+/)"
+          aria-pressed={copilotActive}
+          onClick={handleToggleCopilot}
+          className={
+            "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] px-2.5 text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent)] " +
+            (copilotActive
+              ? "bg-[var(--accent)] text-white shadow-[0_1px_2px_rgba(0,113,227,0.22)] hover:bg-[var(--accent-hover)]"
+              : "border border-[var(--accent)]/25 bg-[var(--accent-tint)] text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white")
+          }
+        >
+          <Sparkles size={13} aria-hidden="true" className="shrink-0" />
+          <span>AI 助手</span>
+        </button>
+
         <button
           type="button"
           data-testid="header-toggle-shell-mode"

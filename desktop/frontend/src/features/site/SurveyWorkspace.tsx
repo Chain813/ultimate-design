@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
+import { PenTool } from "lucide-react";
 import { ProjectMaterialsPanel } from "./ProjectMaterialsPanel";
 import { createPortal } from "react-dom";
 import { DiagnosisStudio } from "../diagnosis/DiagnosisStudio";
 import { SiteStudio } from "./SiteStudio";
 import { BoundaryDownload } from "./BoundaryDownload";
 import { useSurveyWorkspace } from "./useSurveyWorkspace";
+import { executeUiAction } from "../../utils/uiActionBus";
 
 export function SurveyWorkspace({ studio, tab, inspectorTarget }:
   { studio: "site" | "diagnosis"; tab: string; inspectorTarget: HTMLElement | null }) {
@@ -58,11 +60,17 @@ export function SurveyWorkspace({ studio, tab, inspectorTarget }:
         }}
         className="apple-glass-regular pointer-events-auto absolute bottom-16 left-0 max-w-full space-y-1 rounded-xl p-2 shadow-sm">
         <div className="flex flex-wrap items-center gap-2">
+          <button type="button" data-testid="canvas-draw-boundary" disabled={model.ingesting}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0071e3] px-3 py-2 text-xs font-semibold text-white hover:bg-[#0077ed] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0071e3] disabled:opacity-50"
+            onClick={() => executeUiAction({ kind: "open_redline_drawer", label: "在地图上绘制红线" })}>
+            <PenTool size={12} />
+            <span>在地图上绘制红线</span>
+          </button>
           <button type="button" data-testid="canvas-import-boundary" disabled={model.ingesting}
-            className="rounded-lg bg-[#0064c8] px-3 py-2 text-xs font-semibold text-white hover:bg-[#004e9c] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0064c8] disabled:opacity-50"
+            className="rounded-lg border border-black/15 bg-white px-3 py-2 text-xs font-semibold text-[#1d1d1f] hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0064c8] disabled:opacity-50"
             onClick={() => void model.handlePickNativeLocalFile("boundary")}>导入研究红线</button>
           <BoundaryDownload ingesting={model.ingesting} />
-          <span className="text-[11px] text-[var(--label-secondary)]">自动识别坐标系，校验后替换红线。无坐标系请从图层面板导入。</span>
+          <span className="text-[11px] text-[var(--label-secondary)]">支持 SHP.zip / DXF / KML / GeoJSON（自动识别 CGCS2000 坐标系），校验后替换红线。</span>
         </div>
         {model.ingestStatusMsg && <p role="status" className="max-w-xs break-words text-xs">{model.ingestStatusMsg}</p>}
       </div>

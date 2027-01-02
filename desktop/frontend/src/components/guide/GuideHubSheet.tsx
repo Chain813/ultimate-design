@@ -1,16 +1,19 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
+  BookOpen,
   Compass,
   Cpu,
   Keyboard,
   MousePointerClick,
+  PenTool,
   Play,
   ShieldCheck,
   Sparkles,
   X,
 } from "lucide-react";
 import { useStudioStore } from "../../store/useStudioStore";
+import { executeUiAction } from "../../utils/uiActionBus";
 import { AppleButton } from "../ui";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { KEYBOARD_SHORTCUTS, STUDIO_MANUAL_ITEMS } from "./tourSteps";
@@ -96,10 +99,30 @@ export function GuideHubSheet() {
                 1 分钟实机分步教程
               </div>
               <p className="mt-1 text-[12.5px] leading-[1.6] text-[var(--label-secondary)]">
-                在当前工作台逐步高亮演示导航栏、三维画布、右侧检查器与交付导出。
+                逐步高亮演示导航栏、绘制/导入研究红线、三维画布、AI 规划助手与交付导出。
               </p>
             </div>
             <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <AppleButton
+                variant="bordered"
+                onClick={() => {
+                  setGuideOpen(false);
+                  executeUiAction({ kind: "open_redline_drawer", label: "在地图上绘制红线" });
+                }}
+              >
+                <PenTool size={13} />
+                <span>去画红线</span>
+              </AppleButton>
+              <AppleButton
+                variant="bordered"
+                onClick={() => {
+                  setGuideOpen(false);
+                  executeUiAction({ kind: "open_data_guide", label: "规划数据获取指南" });
+                }}
+              >
+                <BookOpen size={13} />
+                <span>数据获取指南</span>
+              </AppleButton>
               <AppleButton
                 variant="prominent"
                 data-testid="guide-start-tour-btn"

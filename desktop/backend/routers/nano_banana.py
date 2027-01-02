@@ -1505,7 +1505,7 @@ def post_generate_image(req: GenerateImageRequest) -> dict[str, Any]:
     """Validate and dispatch an async Nano Banana image generation / editing job."""
     base_url, api_key = _resolve_studio_gemini_credentials()
     if not api_key:
-        raise HTTPException(status_code=400, detail="尚未配置 Gemini API Key 或连接极研账号，请先在右上角设置中配置")
+        raise HTTPException(status_code=400, detail="尚未配置 Gemini API Key 或连接极研账号，请先在左下角「设置」中配置")
 
     model_id = resolve_gemini_image_model(req.model or STUDIO_DEFAULT_IMAGE_MODEL)
     spec = get_gemini_model_spec(model_id)
@@ -1671,7 +1671,7 @@ def post_generate_video(req: GenerateVideoRequest) -> dict[str, Any]:
     """Validate and dispatch an async Gemini Omni 1.2 Flash video generation job."""
     base_url, api_key = _resolve_studio_gemini_credentials()
     if not api_key:
-        raise HTTPException(status_code=400, detail="尚未配置 Gemini API Key 或连接极研账号，请先在右上角设置中配置")
+        raise HTTPException(status_code=400, detail="尚未配置 Gemini API Key 或连接极研账号，请先在左下角「设置」中配置")
 
     mode = req.mode if req.mode in SUPPORTED_VIDEO_MODES else "text_to_video"
     res = (req.resolution or "360p").lower()

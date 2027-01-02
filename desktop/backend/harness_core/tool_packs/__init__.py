@@ -234,8 +234,19 @@ def register_extension_pack(
     return None
 
 
-def build_default_registry(*, include_extensions: bool = True) -> ToolRegistry:
-    """Assemble the complete 7-pack / 37-tool professional urban planning catalog."""
+def build_default_registry(
+    *,
+    include_extensions: bool = True,
+    include_platform_packs: bool = False,
+) -> ToolRegistry:
+    """Assemble the professional urban planning catalog.
+
+    - `include_extensions=False, include_platform_packs=False`: base 7 packs / 37 tools.
+    - `include_extensions=True, include_platform_packs=False`: 15 packs / 88 tools (L5/L6 core+ext).
+    - `include_platform_packs=True`: additionally mounts the 5 platform 0->1 workflow packs
+      (`pack_workspace_bootstrap`, `pack_data_acquisition`, `pack_core_workflow_stages`,
+      `pack_ui_navigation`, `pack_aigc_studio`, +15 tools -> 20 packs / 103 tools).
+    """
     from desktop.backend.harness_core.tool_packs import (
         diagnosis,
         editing_massing,
@@ -313,5 +324,10 @@ def build_default_registry(*, include_extensions: bool = True) -> ToolRegistry:
             for t in tools:
                 if reg.get(t.name) is None:
                     reg.register_tool(t)
+
+    if include_platform_packs:
+        from desktop.backend.harness_core.tool_packs import workspace_bootstrap
+
+        workspace_bootstrap.register(reg)
 
     return reg

@@ -96,20 +96,68 @@ def _bundle(raw):
         return {ext: _bounded_member(raw, item, ends[item.header_offset]) for ext, item in members.items()}
 
 
+_SUPPORTED_EPSG_CODES: tuple[int, ...] = (
+    4326,  # WGS 84
+    3857,  # Web Mercator
+    4490,  # CGCS2000 Geographic
+    *range(4491, 4555),  # CGCS2000 Gauss-Kruger 6° (4491-4512) & 3° (4513-4554) zones
+    4610,  # Xi'an 1980 Geographic
+    *range(2327, 2391),  # Xi'an 1980 Gauss-Kruger 6° & 3° zones
+    4214,  # Beijing 1954 Geographic
+    *range(2401, 2443),  # Beijing 1954 3° Gauss-Kruger zones
+    *range(21413, 21424),  # Beijing 1954 6° Gauss-Kruger zones (zone prefix)
+    *range(21453, 21464),  # Beijing 1954 6° Gauss-Kruger zones (no zone prefix)
+)
+_GEOGRAPHIC_EPSG_CODES: frozenset[int] = frozenset({4326, 4490, 4610, 4214})
+_WKT_TO_EPSG_CACHE: dict[str, int] | None = None
+_TRANSFORMER_CACHE: dict[int, object] = {}
+
+
+def _wkt_key(value: str) -> str:
+    return "".join(value.split()).upper()
+
+
+def _known_wkt_map() -> dict[str, int]:
+    global _WKT_TO_EPSG_CACHE
+    if _WKT_TO_EPSG_CACHE is None:
+        from pyproj import CRS
+
+        mapping: dict[str, int] = {}
+        for code in _SUPPORTED_EPSG_CODES:
+            try:
+                crs = CRS.from_epsg(code)
+            except Exception:
+                continue
+            for variant in ("WKT1_ESRI", "WKT1_GDAL", "WKT2_2019"):
+                try:
+                    mapping.setdefault(_wkt_key(crs.to_wkt(variant)), code)
+                except Exception:
+                    continue
+        _WKT_TO_EPSG_CACHE = mapping
+    return _WKT_TO_EPSG_CACHE
+
+
+def _transformer_to_wgs84(code: int):
+    transformer = _TRANSFORMER_CACHE.get(code)
+    if transformer is None:
+        from pyproj import CRS, Transformer
+
+        transformer = Transformer.from_crs(CRS.from_epsg(code), CRS.from_epsg(4326), always_xy=True)
+        _TRANSFORMER_CACHE[code] = transformer
+    return transformer
+
+
 def _projection(raw):
     # Only recognize known definitions generated locally. Never feed supplied WKT,
     # grids or external paths into a native CRS parser.
-    from pyproj import CRS
-
-    def key(value):
-        return "".join(value.split()).upper()
-
-    text = key(raw.decode("utf-8-sig"))
-    for code in (4326, 3857):
-        crs = CRS.from_epsg(code)
-        if any(text == key(crs.to_wkt(v)) for v in ("WKT1_ESRI", "WKT1_GDAL", "WKT2_2019")):
-            return code
-    raise BadShape("无法识别 PRJ。请用标准 WGS84 (EPSG:4326) 或 Web Mercator (EPSG:3857) 重新导出。")
+    text = _wkt_key(raw.decode("utf-8-sig"))
+    code = _known_wkt_map().get(text)
+    if code is not None:
+        return code
+    raise BadShape(
+        "无法识别 PRJ。支持 WGS84 (EPSG:4326)、Web Mercator (EPSG:3857)、"
+        "CGCS2000 (EPSG:4490 / 4491–4554)、西安80 及北京54 标准坐标系，请检查后重新导出。"
+    )
 
 
 def _attribute(field, kind, scale, encoding):
@@ -164,11 +212,23 @@ def _records(dbf, cpg, count):
 
 
 def _lonlat(x, y, code):
+    _check(math.isfinite(x) and math.isfinite(y), "坐标包含非有限数值，请核对 PRJ。")
     if code == 4326:
         _check(abs(x) <= 180 and abs(y) <= 90, "坐标超出 WGS84 经纬度范围，请核对 PRJ。")
         return [x, y]
-    _check(max(abs(x), abs(y)) <= 20037508.34279 and math.isfinite(y), "坐标超出 Web Mercator 范围。")
-    return [max(-180.0, min(180.0, math.degrees(x / 6378137))), math.degrees(math.atan(math.sinh(y / 6378137)))]
+    if code == 3857:
+        _check(max(abs(x), abs(y)) <= 20037508.34279, "坐标超出 Web Mercator 范围。")
+        return [max(-180.0, min(180.0, math.degrees(x / 6378137))), math.degrees(math.atan(math.sinh(y / 6378137)))]
+    if code in _GEOGRAPHIC_EPSG_CODES:
+        _check(abs(x) <= 180 and abs(y) <= 90, "坐标超出地理坐标系经纬度范围，请核对 PRJ。")
+    else:
+        _check(abs(x) <= 1e8 and abs(y) <= 1e8, "投影坐标超出合理范围，请核对 PRJ。")
+    lon, lat = _transformer_to_wgs84(code).transform(x, y)
+    _check(
+        math.isfinite(lon) and math.isfinite(lat) and abs(lon) <= 180 and abs(lat) <= 90,
+        "重投影后的坐标超出 WGS84 范围，请核对 PRJ。",
+    )
+    return [float(lon), float(lat)]
 
 
 def _polygon(rings):

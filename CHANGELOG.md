@@ -4,7 +4,14 @@
 
 这里记录源码变化。安装器与补丁的可用版本请在发布页逐项核对。
 
-## 7.4.0 · 当前源码（L6-A → L6-F 完整城乡规划智能体工作站）
+## 7.4.1 · 当前源码（平台级 AI Harness、安全 Markdown 渲染、红线闭环与零 JSON 规划数据体验）
+
+- **平台级 AI Harness 工作流图与前置闭环**　新增 7 阶段里程碑有向无环图（`M0_PROJECT` → `M6_AIGC_DELIVERY`）、`/api/v1/system/project-readiness` 实时工程就绪接口与每轮 Token 有界工作区状态注入；当工具前置条件未满足时，自动返回结构化 `PREREQUISITE_UNMET`、可操作阻断卡片（`ActionableBlockerCard`）与 SSE `ui_action` / `interactive_card` 引导，不再输出死胡同纯文本报错；同时新增 `workspace_write` 分级权限策略与 5 个平台级引导工具包（地名地理编码推荐红线、确认预设红线、合规知识检索、界面跳转与 AIGC 画室直通）。
+- **安全 Markdown 渲染、工具结果摘要与全界面一致性**　AI 助手与停靠规划智能体统一升级为 `react-markdown` + `remark-gfm` 安全 Markdown 渲染（零 `dangerouslySetInnerHTML`，严格协议白名单），新增人类可读工具调用摘要卡片（`ToolResultSummary`）、可点击 UI 动作总线（`uiActionBus`）、UrbanDraw 文本模型目录更新与真实 Thinking / Token 用量实时呈现。
+- **零 JSON 规划师原生数据接入与空间来源拾取器**　基地建库与资产接口全面支持规划师常用格式直拖直导：CGCS2000（EPSG:4490 / 三度带）与 Xi'an 80（EPSG:4610）Shapefile 自动投影转换、中文表头 Excel（`.xlsx`）POI 坐标纠偏导入、KML/KMZ 与 DXF 红线直读，并提供中文 Excel 模板下载、二进制 `.dwg` 转换引导、数据获取指南抽屉（`DataAcquisitionGuideSheet`）与统一空间来源拾取器（`SpatialSourcePicker`）。
+- **红线未锁定体验与预设底图溯源**　新建空白工程不再卡死在「缺少红线」死锁状态，支持预设范围溯源标记（`preset_seed`）与一键确认升级为正式红线（`explicit_import`），同时严格保留未验证来源的 409 防护。
+
+## 7.4.0（L6-A → L6-F 完整城乡规划智能体工作站）
 
 - **全量规划智能体底座（15 工具包 / 88 专业工具）**　在保持基础核心 **7 包 / 37 工具**不变的前提下，完整交付 L6-A 至 L6-F 六大专业扩展包并引入单轮活跃窗口上限 `MAX_ACTIVE_TURN_TOOLS = 36`（基于 LRU 自动包淘汰并固定 `pack_meta` 跨轮重放不漂移）。
 - **L6-A 全球法规与上位规划条件**　内置 12 套全球本地化规则包（中国 5 区 + 日/新/欧/英/美/中东/南半球）、`OP1`–`OP9` 动态几何算子、双轨（2.5D/3D 光追）场内外日照不恶化与极区低太阳高度角保护、GB 50016 §7.2 消防登高操作场地，以及 100% 本机离线零外发《规划条件》抽取与人工独占锁定台账。

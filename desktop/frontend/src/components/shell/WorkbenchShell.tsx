@@ -1,7 +1,9 @@
 import { Suspense, lazy, useEffect, useRef, useState, type CSSProperties } from "react";
-import { PanelLeftOpen } from "lucide-react";
+import { BookOpen, CheckCircle2, Database, PanelLeftOpen, PenTool, Sparkles, Upload } from "lucide-react";
 import { isMapStudio } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
+import { executeUiAction } from "../../utils/uiActionBus";
+import { DataAcquisitionGuideSheet } from "../ui/DataAcquisitionGuideSheet";
 import {
   AUX_HIDE_THRESHOLD,
   AUX_MAX_WIDTH,
@@ -72,6 +74,8 @@ export function WorkbenchShell({
     setInspectorPaneMode,
     navigateToStudio,
     harnessLaunchRequest,
+    harnessSuspendedForDraw,
+    projectViewport,
     regionHydrateJob,
     cancelRegionAutoHydrate,
     dismissRegionHydrateBanner,
@@ -238,6 +242,7 @@ export function WorkbenchShell({
       <SettingsSheet />
       <UrbanDrawRechargeModal />
       <GuideHubSheet />
+      <DataAcquisitionGuideSheet />
       <InteractiveTourOverlay />
     </>
   );
@@ -355,6 +360,12 @@ export function WorkbenchShell({
   const hideMapInToolMode = mapStudio && preset === "tool";
   const hideModuleInMapMode = mapStudio && preset === "map";
   const mapPanePct = showCenterSplit ? Math.round(centerMapRatio * 1000) / 10 : hideMapInToolMode ? 0 : 100;
+  const showHarnessDocked = dockedHarnessOpen && mapStudio && !harnessSuspendedForDraw;
+  const hasVerifiedRedline =
+    projectViewport?.project_id === activeProjectId &&
+    projectViewport?.fit_source === "boundary" &&
+    Boolean(projectViewport?.fit_revision);
+  const showSiteIntakeQuickStart = activeStudio === "site" && tab === "intake" && !showHarnessDocked;
 
   const handleCenterSplitResize = (nextPx: number) => {
     const containerWidth = centerSplitRef.current?.getBoundingClientRect().width ?? 0;
@@ -432,7 +443,7 @@ export function WorkbenchShell({
         )}
 
         <WorkspaceTabs
-          harnessActive={dockedHarnessOpen && mapStudio}
+          harnessActive={showHarnessDocked}
           onSelectTab={() => {
             if (dockedHarnessOpen) setCloseHarnessNonce((n) => n + 1);
           }}
@@ -487,20 +498,122 @@ export function WorkbenchShell({
             className={
               "relative min-h-0 min-w-0 flex-1 bg-[var(--surface-paper)] " +
               (hideModuleInMapMode ? "hidden " : "") +
-              (dockedHarnessOpen && mapStudio ? "flex flex-col overflow-hidden" : "overflow-auto")
+              (showHarnessDocked ? "flex flex-col overflow-hidden" : "overflow-auto")
             }
           >
             <div
               ref={setHarnessDockTarget}
               data-testid="harness-dock-host"
-              className={dockedHarnessOpen && mapStudio ? "flex h-full min-h-0 w-full flex-col" : "hidden"}
+              className={showHarnessDocked ? "flex h-full min-h-0 w-full flex-col" : "hidden"}
             />
             <div
               ref={setStageTarget}
               data-studio-content
-              className={dockedHarnessOpen && mapStudio ? "hidden" : "min-h-full w-full empty:hidden"}
+              className={showHarnessDocked ? "hidden" : "min-h-full w-full empty:hidden"}
             />
-            <div className={dockedHarnessOpen && mapStudio ? "hidden" : "contents"}>{studioViews}</div>
+            {showSiteIntakeQuickStart && (
+              <section
+                data-testid="site-intake-quickstart"
+                aria-label="研究红线与底图快速起步"
+                className="mx-auto flex w-full max-w-[640px] flex-col gap-4 px-5 pb-28 pt-5"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[var(--sep-hairline)] pb-3">
+                  <div>
+                    <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--label-primary)]">
+                      基地红线与现状底图快速起步
+                    </h2>
+                    <p className="mt-1 text-[12px] leading-relaxed text-[var(--label-secondary)]">
+                      划定或导入研究红线后，即可一键拉取周边路网与 3D 建筑，解锁空间句法、MPI 评分、AI 方案推演与成果导出。
+                    </p>
+                  </div>
+                  <span
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium ${
+                      hasVerifiedRedline
+                        ? "bg-[var(--status-ok-tint)] text-[var(--status-ok)]"
+                        : "bg-[var(--status-warn-tint)] text-[var(--status-warn)]"
+                    }`}
+                  >
+                    <CheckCircle2 size={12} />
+                    <span>{hasVerifiedRedline ? "已核实研究红线" : "待划定研究红线"}</span>
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() => executeUiAction({ kind: "open_redline_drawer", label: "地图直接画红线" })}
+                    className="group flex flex-col items-start gap-1.5 rounded-[var(--radius-card)] border border-[var(--sep-hairline)] bg-[var(--surface-canvas)] p-3.5 text-left transition-colors hover:border-[var(--accent)]/40 hover:bg-[var(--surface-paper)]"
+                  >
+                    <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--accent)]">
+                      <PenTool size={14} />
+                      <span>① 地图直接画红线</span>
+                    </span>
+                    <span className="text-[11.5px] leading-relaxed text-[var(--label-secondary)]">
+                      自动切换 2D 正俯视，在左侧地图点选 ≥3 个角点即可保存项目研究红线。
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      executeUiAction({ kind: "import_layer", label: "导入红线文件", params: { layer: "boundary" } })
+                    }
+                    className="group flex flex-col items-start gap-1.5 rounded-[var(--radius-card)] border border-[var(--sep-hairline)] bg-[var(--surface-canvas)] p-3.5 text-left transition-colors hover:border-[var(--accent)]/40 hover:bg-[var(--surface-paper)]"
+                  >
+                    <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--label-primary)] group-hover:text-[var(--accent)]">
+                      <Upload size={14} />
+                      <span>② 拖入 / 导入红线文件</span>
+                    </span>
+                    <span className="text-[11.5px] leading-relaxed text-[var(--label-secondary)]">
+                      支持 SHP.zip、AutoCAD DXF、奥维 KML/KMZ、GeoJSON 及 CGCS2000 自动重投影。
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => executeUiAction({ kind: "fetch_base_data", label: "自动拉取周边底图" })}
+                    className="group flex flex-col items-start gap-1.5 rounded-[var(--radius-card)] border border-[var(--sep-hairline)] bg-[var(--surface-canvas)] p-3.5 text-left transition-colors hover:border-[var(--accent)]/40 hover:bg-[var(--surface-paper)]"
+                  >
+                    <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--label-primary)] group-hover:text-[var(--accent)]">
+                      <Database size={14} />
+                      <span>③ 按地名/区划一键拉底图</span>
+                    </span>
+                    <span className="text-[11.5px] leading-relaxed text-[var(--label-secondary)]">
+                      接入内置 34 省 OSM 路网、GlobalBuildingAtlas 3D 建筑与区域红线裁切工具。
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => executeUiAction({ kind: "open_data_guide", label: "打开规划数据获取指南" })}
+                    className="group flex flex-col items-start gap-1.5 rounded-[var(--radius-card)] border border-[var(--sep-hairline)] bg-[var(--surface-canvas)] p-3.5 text-left transition-colors hover:border-[var(--accent)]/40 hover:bg-[var(--surface-paper)]"
+                  >
+                    <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--label-primary)] group-hover:text-[var(--accent)]">
+                      <BookOpen size={14} />
+                      <span>④ 打开规划数据获取指南</span>
+                    </span>
+                    <span className="text-[11.5px] leading-relaxed text-[var(--label-secondary)]">
+                      零代码获取 CAD 红线、DEM 地形、POI/活力中文 Excel 模板与控规 PDF 解析。
+                    </span>
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-card)] border border-[var(--sep-hairline)] bg-[var(--surface-canvas)] px-3.5 py-2.5 text-[12px]">
+                  <span className="text-[var(--label-secondary)]">
+                    想先快速体验完整流程？可一键切换至内置全要素示范库。
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => executeUiAction({ kind: "load_demo_case", label: "加载长春示范案例" })}
+                    className="inline-flex items-center gap-1.5 rounded-[var(--radius-control)] bg-[var(--accent)] px-3 py-1 text-[11.5px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                  >
+                    <Sparkles size={12} />
+                    <span>10 秒体验长春示范库</span>
+                  </button>
+                </div>
+              </section>
+            )}
+            <div className={showHarnessDocked ? "hidden" : "contents"}>{studioViews}</div>
           </main>
         </div>
       </div>

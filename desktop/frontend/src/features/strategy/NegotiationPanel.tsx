@@ -1,5 +1,6 @@
 import { BookOpen, Info, ChevronDown, ChevronUp, Scale, Users } from "lucide-react";
 import { AppleButton } from "../../components/ui/AppleButton";
+import { MarkdownMessage } from "../../components/ui/MarkdownMessage";
 import { StatusDot } from "../../components/ui/MetricRow";
 import type { useStrategyStudio } from "./useStrategyStudio";
 
@@ -118,17 +119,7 @@ export function NegotiationPanel({
                     </span>
                   </div>
 
-                  <p className="whitespace-pre-wrap text-[13px] leading-[1.68] text-[var(--label-primary)]">
-                    {turn.content.split(/(\*\*[^*]+\*\*)/g).map((part, idx) =>
-                      part.startsWith("**") && part.endsWith("**") ? (
-                        <strong key={idx} className="font-semibold text-[var(--label-primary)]">
-                          {part.slice(2, -2)}
-                        </strong>
-                      ) : (
-                        part
-                      )
-                    )}
-                  </p>
+                  <MarkdownMessage content={turn.content} />
 
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--sep-hairline)] pt-2.5">
                     <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] text-[var(--label-secondary)]">

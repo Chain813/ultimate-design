@@ -3,6 +3,7 @@ import { openDatavPopout } from "../../services/apiClient";
 import { useLayoutStore } from "../../store/layoutStore";
 import { STUDIOS } from "../../store/studioRegistry";
 import { STAGE_MATRIX,useStudioStore } from "../../store/useStudioStore";
+import { executeUiAction } from "../../utils/uiActionBus";
 import { openHarnessLedgerInSettings } from "./HarnessLedgerSection";
 import { SheetModal } from "../ui/SheetModal";
 
@@ -31,6 +32,35 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
   } = useStudioStore();
   useEffect(() => { if (open) { setQuery(""); setIndex(0); } }, [open]);
   const commands = useMemo(() => {
+    const priorityActions: Command[] = [
+      {
+        id: "action-draw-redline",
+        label: "绘制研究红线",
+        keywords: "draw redline boundary polygon map 绘制 红线 研究范围 边界 画图",
+        run: () => executeUiAction({ kind: "open_redline_drawer", label: "绘制研究红线" }),
+      },
+      {
+        id: "action-import-redline",
+        label: "导入研究红线",
+        keywords: "import redline boundary shp dxf kml geojson 导入 红线 上传 边界",
+        run: () => executeUiAction({ kind: "import_layer", label: "导入研究红线", params: { layer: "boundary" } }),
+      },
+      {
+        id: "action-open-data-guide",
+        label: "打开规划数据获取指南",
+        keywords: "data guide tutorial excel template osm shp dxf kml 数据 获取 指南 模板 教程",
+        run: () => executeUiAction({ kind: "open_data_guide", label: "打开规划数据获取指南" }),
+      },
+      {
+        id: "shell-open-copilot",
+        label: "打开 AI 助手",
+        keywords: "open copilot tab assistant chat harness agent ai 助手 对话 智能体 规划",
+        run: () => {
+          useStudioStore.getState().setCopilotOpen(true);
+          useLayoutStore.getState().setActiveAuxTab("copilot");
+        },
+      },
+    ];
     const actions: Command[] = [
       { id: "shell-toggle-sidebar", label: "切换左侧导航栏 (Toggle Sidebar)", keywords: "toggle sidebar collapse expand left nav 侧栏 折叠 展开 导航", run: () => useLayoutStore.getState().toggleSidebar() },
       { id: "shell-focus-aux", label: "聚焦右侧辅助栏 (Focus Aux)", keywords: "focus aux dock right panel 聚焦 右栏 辅助栏", run: () => {
@@ -45,7 +75,6 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
       } },
       { id: "shell-toggle-aux", label: "切换右侧辅助栏 (Toggle Aux Dock)", keywords: "toggle aux dock right panel hide show 右栏 辅助栏 收起 展开", run: () => useLayoutStore.getState().toggleAux() },
       { id: "shell-maximize-pane", label: "最大化 / 还原主工作区 (Maximize Pane)", keywords: "maximize restore pane main focus 最大化 还原 主区 全屏", run: () => useLayoutStore.getState().toggleMainMaximized() },
-      { id: "shell-open-copilot", label: "打开 AI 助手标签 (Open Copilot tab)", keywords: "open copilot tab assistant chat 助手 对话 右栏", run: () => useLayoutStore.getState().setActiveAuxTab("copilot") },
       { id: "shell-open-inspector", label: "打开属性检查器标签 (Open Inspector tab)", keywords: "open inspector tab properties 检查器 属性 右栏", run: () => useLayoutStore.getState().setActiveAuxTab("inspector") },
       { id: "shell-open-jobs", label: "打开后台任务标签 (Open Jobs tab)", keywords: "open jobs tab queue tasks 任务 队列 后台", run: () => useLayoutStore.getState().openAuxTab({ id: "jobs", kind: "jobs", title: "后台任务", closable: true }) },
       { id: "shell-preset-map", label: "工作区预设：地图优先", keywords: "preset map layout 地图 设计 模式", run: () => useLayoutStore.getState().applyPreset("map") },
@@ -88,7 +117,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
         setSelectedPlotId(String(plot.plot_id));
         navigateToStudio("diagnosis", "targeting");
       } }));
-    return [...studios, ...actions, ...stages, ...plots];
+    return [...priorityActions, ...studios, ...actions, ...stages, ...plots];
   }, [activeProjectId, fusedPlots, selectedPlotId, navigateToStage, navigateToStudio, setSelectedPlotId, lockTargetPlot, startTour, setGuideOpen, requestOpenHarness]);
   const results = useMemo(() => {
     const q = query.trim().toLowerCase();

@@ -28,6 +28,7 @@ import {
   apiPost,
   apiPut,
   deleteUrbanDrawSession,
+  getUrbanDrawTextModels,
   pullUrbanDrawChatSync,
 } from "../../services/apiClient";
 import { registerSettingsCloseGuard, useStudioStore } from "../../store/useStudioStore";
@@ -35,6 +36,13 @@ import { hasDraft, modelRows, settingsSnapshot, type SettingsSnapshot } from "./
 import {
 extractUrlOrigin,trapFocusOnKeyDown
 } from "../../utils/metrics";
+import {
+  FALLBACK_TEXT_MODELS,
+  buildModelPriceHint,
+  canonicalizeTextModelId,
+  normalizeTextModelCatalog,
+  type TextModelCatalogItem,
+} from "../../utils/textModelCatalog";
 import type {
   SystemSettingsPayload
 } from "../../types/api";
@@ -53,32 +61,26 @@ const URBANDRAW_CLOUD_URL = "https://draw.239020.xyz";
 const URBANDRAW_WEB_URL = "https://draw.jiyan.ink";
 const URBANDRAW_LLM_CHAT_URL = "https://draw.239020.xyz/v1/chat/completions";
 
-const URBANDRAW_TEXT_MODEL_OPTIONS: ReadonlyArray<{
+const FALLBACK_URBANDRAW_TEXT_MODEL_OPTIONS: ReadonlyArray<{
   id: string;
   label: string;
   priceHint: string;
-}> = [
-  {
-    id: "deepseek-flash",
-    label: "DeepSeek Flash · 推荐主力（约 ¥0.03/次）",
-    priceHint: "¥2.40 / ¥9.60 每百万 Token（缓存命中 ¥0.048）",
-  },
-  {
-    id: "gemini-4-hydrogen",
-    label: "Gemini 4 Hydrogen · 轻量高速推理（约 ¥0.17/次）",
-    priceHint: "¥13.05 / ¥65.25 每百万 Token（含思考）",
-  },
-  {
-    id: "gemini-4-neon",
-    label: "Gemini 4 Neon · 均衡深度推演（约 ¥0.34/次）",
-    priceHint: "¥26.10 / ¥130.50 每百万 Token（含思考）",
-  },
-  {
-    id: "gemini-4-carbon",
-    label: "Gemini 4 Carbon · 顶级旗舰推演（约 ¥0.45/次）",
-    priceHint: "¥34.80 / ¥174.00 每百万 Token（含思考）",
-  },
-];
+}> = FALLBACK_TEXT_MODELS.map((m) => ({
+  id: m.id,
+  label: m.label,
+  priceHint: buildModelPriceHint(m),
+}));
+
+function buildUrbanDrawTextModelOptions(
+  catalog: readonly TextModelCatalogItem[],
+): ReadonlyArray<{ id: string; label: string; priceHint: string }> {
+  if (!catalog.length) return FALLBACK_URBANDRAW_TEXT_MODEL_OPTIONS;
+  return catalog.map((m) => ({
+    id: m.id,
+    label: m.label,
+    priceHint: buildModelPriceHint(m),
+  }));
+}
 
 function isUrbanDrawUrl(url?: string | null): boolean {
   const norm = normalizeUrlCompare(url);
@@ -150,6 +152,10 @@ export function SettingsSheet() {
   const settingsOpenerRef = useRef<HTMLElement | null>(null);
   const prevSettingsOpenRef = useRef(false);
   const [settingsForm, applyForm] = useState(EMPTY_FORM);
+  const [textModelCatalog, setTextModelCatalog] = useState<TextModelCatalogItem[]>(() =>
+    normalizeTextModelCatalog(FALLBACK_TEXT_MODELS),
+  );
+  const urbanDrawTextModelOptions = buildUrbanDrawTextModelOptions(textModelCatalog);
   const [baseline, setBaseline] = useState<SettingsSnapshot | null>(null);
   const [editor, setEditor] = useState<"text" | "image" | "video" | null>(null);
   const [textCheck, setTextCheck] = useState<boolean | null>(null);
@@ -500,6 +506,25 @@ export function SettingsSheet() {
     if (settingsOpen) void refreshUrbanDrawState();
   }, [settingsOpen, refreshUrbanDrawState]);
   useEffect(() => {
+    if (!settingsOpen || typeof getUrbanDrawTextModels !== "function") return;
+    let active = true;
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : undefined;
+    void getUrbanDrawTextModels(ctrl?.signal)
+      .then((res) => {
+        if (!active) return;
+        if (Array.isArray(res?.text_models) && res.text_models.length > 0) {
+          setTextModelCatalog(normalizeTextModelCatalog(res.text_models));
+        }
+      })
+      .catch(() => {
+        // Keep bundled official catalog fallback
+      });
+    return () => {
+      active = false;
+      ctrl?.abort();
+    };
+  }, [settingsOpen]);
+  useEffect(() => {
     setBaseline(null);
     applyForm(EMPTY_FORM);
     setTextCheck(null);
@@ -521,10 +546,14 @@ export function SettingsSheet() {
             loadedLlmUrl,
             res.llm_provider
           );
-          const loadedLlmModel =
+          const rawLoadedLlmModel =
             res.model ||
             res.llm_model ||
             (loadedLlmProvider === "urbandraw" ? "deepseek-flash" : "deepseek-chat");
+          const loadedLlmModel =
+            loadedLlmProvider === "urbandraw"
+              ? canonicalizeTextModelId(rawLoadedLlmModel) || "deepseek-flash"
+              : rawLoadedLlmModel;
           setSavedGeminiOrigin(extractUrlOrigin(loadedBaseUrl));
           const loaded: SystemSettingsPayload = {
             ...EMPTY_FORM,
@@ -619,10 +648,11 @@ export function SettingsSheet() {
         );
         const shouldAutoSwitchLlm =
           !hasManualLlmKey && settingsForm.llm_provider !== "ollama";
-        const nextLlmModel = URBANDRAW_TEXT_MODEL_OPTIONS.some(
-          (o) => o.id === settingsForm.llm_model
+        const canonicalLlmModel = canonicalizeTextModelId(settingsForm.llm_model);
+        const nextLlmModel = urbanDrawTextModelOptions.some(
+          (o) => o.id === canonicalLlmModel
         )
-          ? settingsForm.llm_model
+          ? canonicalLlmModel
           : "deepseek-flash";
 
         setSettingsForm((s) => ({
@@ -1228,7 +1258,7 @@ export function SettingsSheet() {
                     </div>
                   ) : (
                     <p className="mt-0.5 text-[11.5px] text-[var(--label-secondary)]">
-                      一键浏览器授权即可免配 Key 使用云端生图、视频漫游与 4 档文本规划推演，纯人民币按真实 Token 结算。
+                      一键浏览器授权即可免配 Key 使用云端生图、视频漫游与多档文本规划推演，纯人民币按真实 tokens 结算。
                     </p>
                   )}
                 </div>
@@ -1528,14 +1558,15 @@ export function SettingsSheet() {
                       const nextProvider = e.target.value;
                       setSettingsForm((s) => {
                         if (nextProvider === "urbandraw") {
-                          const keepTier = URBANDRAW_TEXT_MODEL_OPTIONS.some(
-                            (o) => o.id === s.llm_model
+                          const canonical = canonicalizeTextModelId(s.llm_model);
+                          const keepTier = urbanDrawTextModelOptions.some(
+                            (o) => o.id === canonical
                           );
                           return {
                             ...s,
                             llm_provider: "urbandraw",
                             llm_base_url: URBANDRAW_LLM_CHAT_URL,
-                            llm_model: keepTier ? s.llm_model : "deepseek-flash",
+                            llm_model: keepTier ? canonical : "deepseek-flash",
                           };
                         }
                         if (nextProvider === "ollama") {
@@ -1547,7 +1578,7 @@ export function SettingsSheet() {
                             llm_model:
                               !s.llm_model ||
                               s.llm_model.startsWith("deepseek") ||
-                              s.llm_model.startsWith("gemini-4")
+                              s.llm_model.startsWith("gemini-")
                                 ? "qwen2.5:7b"
                                 : s.llm_model,
                           };
@@ -1561,7 +1592,7 @@ export function SettingsSheet() {
                             llm_model:
                               !s.llm_model ||
                               s.llm_model.includes(":") ||
-                              s.llm_model.startsWith("gemini-4")
+                              s.llm_model.startsWith("gemini-")
                                 ? "deepseek-chat"
                                 : s.llm_model,
                           };
@@ -1580,7 +1611,7 @@ export function SettingsSheet() {
                     }}
                     className="apple-field w-full"
                   >
-                    <option value="urbandraw">极研云端（免配 Key · 4 档可选）</option>
+                    <option value="urbandraw">极研云端（免配 Key · 官方多档）</option>
                     <option value="deepseek">DeepSeek 官方（自有 Key）</option>
                     <option value="openai">OpenAI 或兼容接口（自有 Key）</option>
                     <option value="qwen">通义千问 DashScope（自有 Key）</option>
@@ -1595,10 +1626,10 @@ export function SettingsSheet() {
                     <select
                       data-testid="settings-llm-model"
                       value={
-                        URBANDRAW_TEXT_MODEL_OPTIONS.some(
-                          (o) => o.id === settingsForm.llm_model
+                        urbanDrawTextModelOptions.some(
+                          (o) => o.id === canonicalizeTextModelId(settingsForm.llm_model)
                         )
-                          ? settingsForm.llm_model
+                          ? canonicalizeTextModelId(settingsForm.llm_model)
                           : "deepseek-flash"
                       }
                       onChange={(e) =>
@@ -1609,7 +1640,7 @@ export function SettingsSheet() {
                       }
                       className="apple-field w-full"
                     >
-                      {URBANDRAW_TEXT_MODEL_OPTIONS.map((opt) => (
+                      {urbanDrawTextModelOptions.map((opt) => (
                         <option key={opt.id} value={opt.id}>
                           {opt.label}
                         </option>
@@ -1658,15 +1689,15 @@ export function SettingsSheet() {
                           已免密钥接通极研文本推演 ·{" "}
                           {
                             (
-                              URBANDRAW_TEXT_MODEL_OPTIONS.find(
-                                (o) => o.id === settingsForm.llm_model
-                              ) || URBANDRAW_TEXT_MODEL_OPTIONS[0]
+                              urbanDrawTextModelOptions.find(
+                                (o) => o.id === canonicalizeTextModelId(settingsForm.llm_model)
+                              ) || urbanDrawTextModelOptions[0]
                             ).priceHint
                           }
                         </span>
                       </>
                     ) : (
-                      <span>请先在「账户与余额」中点击「一键登录极研」完成免密钥授权，即可直接调用 4 档文本模型。</span>
+                      <span>请先在「账户与余额」中点击「一键登录极研」完成免密钥授权，即可直接调用极研云端文本模型。</span>
                     )}
                   </div>
                 </div>

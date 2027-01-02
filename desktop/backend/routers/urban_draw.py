@@ -22,10 +22,12 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+import copy
 import hashlib
 import logging
 import re
 import threading
+import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 import uuid
@@ -43,7 +45,12 @@ from src.engines.gemini_image_engine import (
     is_urban_draw_relay,
     register_urban_draw_device_token_provider,
 )
-from src.engines.llm_engine import register_urban_draw_llm_token_provider
+from src.engines.llm_engine import (
+    get_fallback_text_models,
+    normalize_text_model_thinking_effort,
+    normalize_thinking_level_for_model,
+    register_urban_draw_llm_token_provider,
+)
 
 logger = logging.getLogger("ultimateDESIGN.backend.urban_draw")
 
@@ -88,6 +95,100 @@ _CHAT_SYNC_CAPABILITIES: dict[str, Any] = _empty_chat_sync_capabilities()
 _SESSION_RESET_LISTENERS: list[Callable[[], None]] = []
 
 _POLL_LOCK = threading.Lock()
+_TEXT_MODELS_CACHE_LOCK = threading.Lock()
+_TEXT_MODELS_CACHE_TTL_SEC = 120.0
+_TEXT_MODELS_CACHE: tuple[float, list[dict[str, Any]]] | None = None
+
+_VALID_THINKING_CONTROLS = frozenset({"level", "budget", "effort"})
+_VALID_TEXT_PROVIDERS = frozenset({"gemini", "deepseek"})
+
+
+def clear_text_models_cache() -> None:
+    """Reset the in-memory live text-model catalog TTL cache."""
+    global _TEXT_MODELS_CACHE
+    with _TEXT_MODELS_CACHE_LOCK:
+        _TEXT_MODELS_CACHE = None
+
+
+def _normalize_live_thinking_levels(raw_levels: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_levels, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen_values: set[str] = set()
+    for item in raw_levels:
+        if not isinstance(item, dict):
+            continue
+        value = str(item.get("value") or "").strip().lower()
+        if not value or value in seen_values:
+            continue
+        label = str(item.get("label") or value).strip()
+        desc = str(item.get("desc") or "").strip()
+        wire_key = str(item.get("wire_key") or "").strip()
+        wire_value = item.get("wire_value")
+        if wire_key not in ("thinkingLevel", "thinkingBudget", "reasoning_effort"):
+            continue
+        if not isinstance(wire_value, (str, int)) or isinstance(wire_value, bool):
+            continue
+        seen_values.add(value)
+        out.append(
+            {
+                "value": value,
+                "label": label,
+                "desc": desc,
+                "wire_key": wire_key,
+                "wire_value": wire_value,
+                "include_thoughts": bool(item.get("include_thoughts", True)),
+                "is_default": bool(item.get("is_default", False)),
+            }
+        )
+    return out
+
+
+def _normalize_live_text_model_entry(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    model_id = str(raw.get("id") or "").strip()
+    provider = str(raw.get("provider") or "").strip().lower()
+    thinking_control = str(raw.get("thinking_control") or "").strip().lower()
+    default_thinking = str(raw.get("default_thinking_level") or "").strip().lower()
+    if (
+        not model_id
+        or provider not in _VALID_TEXT_PROVIDERS
+        or thinking_control not in _VALID_THINKING_CONTROLS
+        or not default_thinking
+    ):
+        return None
+    levels = _normalize_live_thinking_levels(raw.get("thinking_levels"))
+    if not levels or not any(lvl["value"] == default_thinking for lvl in levels):
+        return None
+
+    short_label = str(raw.get("short_label") or raw.get("shortLabel") or model_id).strip()
+    label = str(raw.get("label") or short_label).strip()
+    entry: dict[str, Any] = {
+        "id": model_id,
+        "short_label": short_label,
+        "shortLabel": short_label,
+        "label": label,
+        "provider": provider,
+        "recommended": bool(raw.get("recommended", False)),
+        "thinking_control": thinking_control,
+        "default_thinking_level": default_thinking,
+        "thinking_levels": levels,
+    }
+    for opt_key in (
+        "tier",
+        "release_tag",
+        "context_window",
+        "note",
+        "billing_note",
+        "supports_vision",
+        "supports_tools",
+        "billed_rmb_per_1m",
+        "estimated_turn_yuan",
+    ):
+        if opt_key in raw and raw[opt_key] is not None:
+            entry[opt_key] = _strip_secret_fields(raw[opt_key])
+    return entry
 
 
 class _InFlightPoll:
@@ -955,6 +1056,57 @@ def get_urban_draw_products() -> dict[str, Any]:
     data.setdefault("merchant_name", DEFAULT_MERCHANT_NAME)
     data.setdefault("site_name", "极研")
     return data
+
+
+@router.get("/text-models")
+def get_urban_draw_text_models() -> dict[str, Any]:
+    """Return official UrbanDraw text model catalog with per-model thinking tiers (live + fallback)."""
+    global _TEXT_MODELS_CACHE
+
+    now = time.monotonic()
+    with _TEXT_MODELS_CACHE_LOCK:
+        if _TEXT_MODELS_CACHE is not None:
+            cached_at, cached_models = _TEXT_MODELS_CACHE
+            if (now - cached_at) < _TEXT_MODELS_CACHE_TTL_SEC and cached_models:
+                return {
+                    "status": "ok",
+                    "source": "live",
+                    "text_models": copy.deepcopy(cached_models),
+                }
+
+    token, _, _, _, _ = _resolve_active_auth()
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    import httpx
+
+    try:
+        resp = _upstream_request("GET", "/api/payment/products", headers=headers, timeout=UPSTREAM_TIMEOUT_SEC)
+        if resp.status_code == 200:
+            raw_data = _strip_secret_fields(_parse_json_dict(resp))
+            raw_models = raw_data.get("text_models") if isinstance(raw_data, dict) else None
+            if isinstance(raw_models, list):
+                normalized: list[dict[str, Any]] = []
+                seen_ids: set[str] = set()
+                for item in raw_models:
+                    clean_item = _normalize_live_text_model_entry(item)
+                    if clean_item and clean_item["id"] not in seen_ids:
+                        seen_ids.add(clean_item["id"])
+                        normalized.append(clean_item)
+                if normalized:
+                    with _TEXT_MODELS_CACHE_LOCK:
+                        _TEXT_MODELS_CACHE = (time.monotonic(), copy.deepcopy(normalized))
+                    return {
+                        "status": "ok",
+                        "source": "live",
+                        "text_models": normalized,
+                    }
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.debug("UrbanDraw live text-models fetch fell back to bundled catalog: %s", exc)
+
+    return {
+        "status": "ok",
+        "source": "fallback",
+        "text_models": get_fallback_text_models(),
+    }
 
 
 @router.post("/orders")

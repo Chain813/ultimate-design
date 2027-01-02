@@ -51,6 +51,7 @@ let _urbanDrawReqSeq = 0;
 let _regionHydrateSeq = 0;
 let _regionHydrateTimer: ReturnType<typeof setTimeout> | null = null;
 let _harnessLaunchNonce = 0;
+let _mapCameraNonce = 0;
 
 function clearRegionHydrateTimer() {
   if (_regionHydrateTimer !== null) {
@@ -282,6 +283,15 @@ export interface HarnessLaunchRequest {
   nonce: number;
 }
 
+export interface PendingMapCamera {
+  bbox?: [number, number, number, number];
+  center?: [number, number];
+  zoom?: number;
+  pitch?: number;
+  bearing?: number;
+  nonce: number;
+}
+
 function readHarnessDrawerWidth(): HarnessDrawerWidth {
   try {
     return typeof window !== "undefined" && window.localStorage.getItem(HARNESS_WIDTH_STORAGE_KEY) === "wide"
@@ -370,6 +380,10 @@ export interface StudioStoreState {
   urbanDrawLastPaidAt: number;
   harnessLaunchRequest: HarnessLaunchRequest | null;
   harnessDrawerWidth: HarnessDrawerWidth;
+  harnessSuspendedForDraw: boolean;
+  pendingMapCamera: PendingMapCamera | null;
+  pendingUploadLayer: string | null;
+  pendingIntakeTab: "upload" | "base-data" | "clip" | null;
   pendingStudioCapture: PendingStudioCapture | null;
   pendingAtlasImage: PendingAtlasImage | null;
 
@@ -380,6 +394,13 @@ export interface StudioStoreState {
   requestOpenHarness: (section: WorkstationSection, subTab?: string) => void;
   clearHarnessLaunchRequest: () => void;
   setHarnessDrawerWidth: (width: HarnessDrawerWidth) => void;
+  setHarnessSuspendedForDraw: (suspended: boolean) => void;
+  requestMapCamera: (cam: Omit<PendingMapCamera, "nonce">) => void;
+  clearPendingMapCamera: () => void;
+  requestOpenLayerUpload: (layer: string) => void;
+  clearPendingUploadLayer: () => void;
+  requestOpenIntakeTab: (tab: "upload" | "base-data" | "clip") => void;
+  clearPendingIntakeTab: () => void;
   navigateToStudio: (studio: StudioId, tab?: InspectorTabId, stageCode?: string) => void;
   invalidateUrbanDrawState: () => void;
   refreshUrbanDrawState: () => Promise<void>;
@@ -496,6 +517,10 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   urbanDrawLastPaidAt: 0,
   harnessLaunchRequest: null,
   harnessDrawerWidth: readHarnessDrawerWidth(),
+  harnessSuspendedForDraw: false,
+  pendingMapCamera: null,
+  pendingUploadLayer: null,
+  pendingIntakeTab: null,
   pendingStudioCapture: null,
   pendingAtlasImage: null,
 
@@ -556,6 +581,26 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
     writeHarnessDrawerWidth(normalized);
     set({ harnessDrawerWidth: normalized });
   },
+
+  setHarnessSuspendedForDraw: (suspended) => set({ harnessSuspendedForDraw: Boolean(suspended) }),
+
+  requestMapCamera: (cam) => {
+    const nonce = ++_mapCameraNonce;
+    set({ pendingMapCamera: { ...cam, nonce } });
+  },
+
+  clearPendingMapCamera: () => set({ pendingMapCamera: null }),
+
+  requestOpenLayerUpload: (layer) => {
+    const normalized = String(layer || "boundary").trim() || "boundary";
+    set({ pendingUploadLayer: normalized });
+  },
+
+  clearPendingUploadLayer: () => set({ pendingUploadLayer: null }),
+
+  requestOpenIntakeTab: (tab) => set({ pendingIntakeTab: tab }),
+
+  clearPendingIntakeTab: () => set({ pendingIntakeTab: null }),
 
   invalidateUrbanDrawState: () => {
     ++_urbanDrawReqSeq;

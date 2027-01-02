@@ -1,6 +1,8 @@
 import {useEffect,useMemo,useState} from "react";
 import type {Map as MapLibre,MapMouseEvent} from "maplibre-gl";
 import {X,Crosshair} from "lucide-react";
+import { ActionableBlockerCard } from "../../components/ui/ActionableBlockerCard";
+import { executeUiAction } from "../../utils/uiActionBus";
 import type {GeoJsonFeatureCollection} from "../../types/api";
 import {apiGet,apiPost,buildApiUrl,ensureRuntimeInitialized,getSessionToken} from "../../services/apiClient";
 import {button,card,hint,input,primary,row,section} from "./HarnessControls";
@@ -222,16 +224,48 @@ export function NeighborhoodPanel({project,map,onOverlay,close,embedded=false,ac
         <p className={hint}>保留现状，比较存量利用与新增服务点。结果是规划情景，不等于现状通行承诺。</p></div>
       <button type="button" className={button} aria-label={moving||pendingEdit?"放弃修改并关闭":"关闭生活圈推演"} title={moving||pendingEdit?"放弃未保存的修改并关闭":undefined} onClick={close}><X size={14}/></button>
     </header>}
-    {!ready&&<p role="status">请先在「数据与底图」保存研究边界，再开始推演。</p>}
+    {!ready && (
+      <ActionableBlockerCard
+        severity="warning"
+        compact
+        title="需先保存研究红线"
+        message="请先在地图上绘制或导入并保存本项目研究红线，再启动 15 分钟生活圈推演。"
+        actions={[
+          { kind: "open_redline_drawer", label: "绘制红线", primary: true },
+          { kind: "import_layer", label: "导入红线", params: { layer: "boundary" } },
+        ]}
+      />
+    )}
     {error&&<p role="alert" className="rounded-lg bg-red-100 p-2 text-red-900">{error}</p>}
     {notice&&<p role="status" className="rounded-lg bg-blue-100 p-2 text-blue-900">{notice}</p>}
     <section className={card}>
       <label className="block">规划目标<textarea className={input} maxLength={600} value={goal}
         onChange={e=>setGoal(e.currentTarget.value)} disabled={running}/></label>
-      <label className="block">选择本地调查 JSON 文件
-        <input aria-label="选择本地调查 JSON 文件" type="file" accept=".json,application/json"
-          disabled={running} className={input} onChange={e=>void fileChanged(e.currentTarget.files?.[0])}/>
-      </label>
+      <div className="space-y-1.5 rounded-lg border border-black/10 bg-white/80 p-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11.5px] font-medium text-slate-900">生活圈核验调查包</span>
+          <button
+            type="button"
+            className={primary}
+            disabled={running}
+            onClick={() => executeUiAction({ kind: "navigate", label: "从底图勾选核验生成（免写 JSON）", params: { harnessSection: "draft" } })}
+          >
+            从底图勾选核验生成（免写 JSON）
+          </button>
+        </div>
+        <p className={hint}>推荐从项目底图直接勾选核验路段、设施与候选地，系统自动编译标准生活圈调查包。</p>
+        <details>
+          <summary className="cursor-pointer text-[11px] text-slate-600">高级：手动导入本地调查 JSON 文件</summary>
+          <div className="mt-1.5 space-y-1.5">
+            <label className="block">选择本地调查 JSON 文件
+              <input aria-label="选择本地调查 JSON 文件" type="file" accept=".json,application/json"
+                disabled={running} className={input} onChange={e=>void fileChanged(e.currentTarget.files?.[0])}/>
+            </label>
+            <button type="button" className={button} onClick={()=>void localSave(new Blob([JSON.stringify(template(),null,2)],
+              {type:"application/json"}),"生活圈调查模板.json")}>下载空 JSON 模板</button>
+          </div>
+        </details>
+      </div>
       {survey&&<label className={row}><input type="checkbox" checked={surveyConfirmed}
         disabled={running} onChange={e=>{setSurveyConfirmed(e.currentTarget.checked);setCheck(undefined);}}/>
         我确认可在本机使用这份资料：{survey.name}</label>}
@@ -239,8 +273,6 @@ export function NeighborhoodPanel({project,map,onOverlay,close,embedded=false,ac
       <div className={row}>
         <button type="button" className={button} disabled={!ready||!!busy||running||(!!survey&&!surveyConfirmed)}
           onClick={()=>void investigate()}>盘点数据</button>
-        <button type="button" className={button} onClick={()=>void localSave(new Blob([JSON.stringify(template(),null,2)],
-          {type:"application/json"}),"生活圈调查模板.json")}>下载空模板</button>
       </div>
       {check&&<div role="status" className={card}>
         <p>核验资料：{Object.entries(check.inventory.counts??{}).map(([k,v])=>(dataLabels[k]??k)+" "+v).join(" · ")||"无"}</p>
@@ -274,7 +306,7 @@ export function NeighborhoodPanel({project,map,onOverlay,close,embedded=false,ac
     </section>
     {result&&<section className={section}>
       <h3 className="font-semibold">方案对比 · 修订 {result.revision}</h3>
-      <p className={hint}>{modeLabel(result.trace?.mode)}{result.trace?.model?" · "+result.trace.model:""}；现状数据未改。{result.trace?.usage_totals?.total_tokens!=null ? " 本次用量 "+result.trace.usage_totals.total_tokens+" tokens（缓存命中 "+(result.trace.usage_totals.cache_read_tokens ?? 0)+"）。" : ""}</p>
+      <p className={hint}>{modeLabel(result.trace?.mode)}{result.trace?.model?" · "+result.trace.model:""}；现状数据未改。{result.trace?.usage_totals?.total_tokens!=null ? " 本次用量 "+Number(result.trace.usage_totals.total_tokens).toLocaleString("zh-CN")+" tokens（缓存命中 "+Number(result.trace.usage_totals.cache_read_tokens ?? 0).toLocaleString("zh-CN")+" tokens）。" : ""}</p>
       {result.stale&&<p role="status">输入已更新，这份历史版本只读，不使用它的新旧指标直接比较。</p>}
       {!!result.trace?.events?.length&&<details className={card}><summary>查看已保存的执行轨迹</summary>
         <ol>{result.trace.events.map((ev,i)=><li key={i}>{toolLabels[ev.tool]??ev.tool} {ev.variant} ·

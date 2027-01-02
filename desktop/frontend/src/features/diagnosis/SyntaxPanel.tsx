@@ -1,6 +1,7 @@
 import { CheckCircle2, Copy, KeyRound, PenTool, RefreshCw, Sparkles, Square, Trash2 } from "lucide-react";
 import { AppleButton } from "../../components/ui/AppleButton";
 import { InspectorSection } from "../../components/ui/InspectorSection";
+import { MarkdownMessage } from "../../components/ui/MarkdownMessage";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import type { SurveyWorkspaceModel } from "../site/useSurveyWorkspace";
 
@@ -337,7 +338,7 @@ export function SyntaxPanel({ model }: { model: SurveyWorkspaceModel }) {
                 )}
               </div>
 
-              <div className="min-h-[240px] max-h-[380px] overflow-y-auto whitespace-pre-wrap rounded-[10px] border border-[var(--sep-hairline)] bg-[var(--surface-canvas)] p-3 text-[12px] leading-[1.68] text-[var(--label-primary)]">
+              <div className="min-h-[240px] max-h-[380px] overflow-y-auto rounded-[10px] border border-[var(--sep-hairline)] bg-[var(--surface-canvas)] p-3 text-[12px] leading-[1.68] text-[var(--label-primary)]">
                 {aiReportStreaming && !aiReportText ? (
                   <div className="space-y-2.5">
                     <div className="text-[12px] font-medium text-[var(--accent)]">
@@ -347,9 +348,12 @@ export function SyntaxPanel({ model }: { model: SurveyWorkspaceModel }) {
                     <div className="ud-shimmer h-3.5 w-full rounded bg-[var(--surface-secondary)]" />
                     <div className="ud-shimmer h-3.5 w-5/6 rounded bg-[var(--surface-secondary)]" />
                   </div>
+                ) : aiReportText ? (
+                  <MarkdownMessage content={aiReportText} compact />
                 ) : (
-                  aiReportText ||
-                  "点击「生成诊断报告」，系统将综合当前地块的容积率、建筑密度、绿视率与空间句法整合度，输出结构化空间体检结论。"
+                  <p className="text-[var(--label-secondary)]">
+                    点击「生成诊断报告」，系统将综合当前地块的容积率、建筑密度、绿视率与空间句法整合度，输出结构化空间体检结论。
+                  </p>
                 )}
               </div>
 
@@ -413,7 +417,7 @@ export function SyntaxPanel({ model }: { model: SurveyWorkspaceModel }) {
                 })}
               </div>
 
-              <div className="min-h-[240px] max-h-[380px] overflow-y-auto whitespace-pre-wrap rounded-[10px] border border-[var(--sep-hairline)] bg-[var(--surface-canvas)] p-3 text-[12px] leading-[1.68] text-[var(--label-primary)]">
+              <div className="min-h-[240px] max-h-[380px] overflow-y-auto rounded-[10px] border border-[var(--sep-hairline)] bg-[var(--surface-canvas)] p-3 text-[12px] leading-[1.68] text-[var(--label-primary)]">
                 {resourceStreaming && !resourceTexts[activeResourceType] ? (
                   <div className="space-y-2.5">
                     <div className="text-[12px] font-medium text-[var(--accent)]">
@@ -422,9 +426,12 @@ export function SyntaxPanel({ model }: { model: SurveyWorkspaceModel }) {
                     <div className="ud-shimmer h-3.5 w-2/3 rounded bg-[var(--surface-secondary)]" />
                     <div className="ud-shimmer h-3.5 w-full rounded bg-[var(--surface-secondary)]" />
                   </div>
+                ) : resourceTexts[activeResourceType] ? (
+                  <MarkdownMessage content={resourceTexts[activeResourceType]} compact />
                 ) : (
-                  resourceTexts[activeResourceType] ||
-                  "点击上方任一专项主题，即可触发对应维度的空间评估推演。"
+                  <p className="text-[var(--label-secondary)]">
+                    点击上方任一专项主题，即可触发对应维度的空间评估推演。
+                  </p>
                 )}
               </div>
             </div>

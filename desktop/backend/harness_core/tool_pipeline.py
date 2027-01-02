@@ -221,7 +221,7 @@ def permission_preset_guard(
         return GuardOutcome("approve", "HUMAN_APPROVED", "", "permission_preset_guard")
 
     if preset == "auto_sandbox":
-        if effective_risk == "proposal_write":
+        if effective_risk in ("proposal_write", "workspace_write"):
             return GuardOutcome(
                 "approve",
                 "AUTO_SANDBOX_PROPOSAL_APPROVED",
@@ -237,7 +237,12 @@ def permission_preset_guard(
         )
 
     # balanced (default): all non-read_only tools require human approval
-    if tool.requires_approval_in_balanced or effective_risk in ("proposal_write", "external_write", "paid_media"):
+    if tool.requires_approval_in_balanced or effective_risk in (
+        "proposal_write",
+        "workspace_write",
+        "external_write",
+        "paid_media",
+    ):
         return GuardOutcome(
             "ask",
             "APPROVAL_REQUIRED",
@@ -614,10 +619,74 @@ class ToolExecutionPipeline:
                 "overlay_geojson": None,
                 "overlay_summary": None,
                 "artifact_images": [],
+                "ui_actions": [],
+                "interactive_card": None,
                 "estimated_cost_cny": float(tool.estimated_cost_cny or 0.0),
                 "duration_ms": dur,
                 "truncated": truncated,
             }
+
+        # Stage 2.5: 0->1 Workflow Milestone Prerequisite Check
+        if tool.requires_milestones:
+            from desktop.backend.harness_core.workflow_graph import (
+                check_milestones,
+                compute_project_readiness,
+            )
+
+            readiness = compute_project_readiness(
+                ctx.project_id,
+                engine=ctx.engine,
+                project_dir=ctx.project_dir,
+            )
+            ms_check = check_milestones(tool.requires_milestones, readiness)
+            if not ms_check.get("ok"):
+                dur = max(0, int(round((perf_counter() - t0) * 1000.0)))
+                ui_actions = list(ms_check.get("ui_actions") or [])
+                interactive_card = ms_check.get("interactive_card")
+                res = {
+                    "status": "prerequisite_unmet",
+                    "reason_code": "PREREQUISITE_UNMET",
+                    "message": ms_check.get("message", "前置工作流条件未满足"),
+                    "missing_milestone": ms_check.get("missing_milestone"),
+                    "missing_milestones": ms_check.get("missing_milestones") or [],
+                    "can_auto_resolve_tools": ms_check.get("can_auto_resolve_tools") or [],
+                    "ui_actions": ui_actions,
+                    "interactive_card": interactive_card,
+                }
+                llm_content, truncated = _clip_llm_json(res, self.max_llm_output_chars)
+                self._audit(
+                    ctx=ctx,
+                    call_id=cid,
+                    tool_name=tool.name,
+                    pack_id=tool.pack_id,
+                    risk_level=effective_risk,
+                    status="prerequisite_unmet",
+                    guard_decision="deny",
+                    reason_code="PREREQUISITE_UNMET",
+                    receipt_id=None,
+                    duration_ms=dur,
+                )
+                return {
+                    "call_id": cid,
+                    "tool_name": tool.name,
+                    "pack_id": tool.pack_id,
+                    "risk_level": effective_risk,
+                    "status": "prerequisite_unmet",
+                    "guard_decision": "deny",
+                    "reason_code": "PREREQUISITE_UNMET",
+                    "receipt_id": None,
+                    "result": res,
+                    "llm_result": res,
+                    "llm_content": llm_content,
+                    "overlay_geojson": None,
+                    "overlay_summary": None,
+                    "artifact_images": [],
+                    "ui_actions": ui_actions,
+                    "interactive_card": interactive_card,
+                    "estimated_cost_cny": float(tool.estimated_cost_cny or 0.0),
+                    "duration_ms": dur,
+                    "truncated": truncated,
+                }
 
         if decision == "ask":
             dur = max(0, int(round((perf_counter() - t0) * 1000.0)))
@@ -711,6 +780,16 @@ class ToolExecutionPipeline:
             overlay_summary = summarize_overlay_geojson(overlay_geojson)
 
         artifact_images = list(raw_result.get("artifact_images") or [])
+        ui_actions = [
+            dict(a)
+            for a in (raw_result.get("ui_actions") or [])
+            if isinstance(a, dict) and a.get("kind")
+        ]
+        interactive_card = (
+            deepcopy(raw_result["interactive_card"])
+            if isinstance(raw_result.get("interactive_card"), dict)
+            else None
+        )
 
         # Stage 4b: Fail-safe auto-capture of 300 DPI PNG + SVG figure for visual/analytical tools
         figure_meta: dict[str, Any] | None = None
@@ -780,6 +859,8 @@ class ToolExecutionPipeline:
             "overlay_geojson": overlay_geojson,
             "overlay_summary": overlay_summary,
             "artifact_images": artifact_images,
+            "ui_actions": ui_actions,
+            "interactive_card": interactive_card,
             "estimated_cost_cny": float(tool.estimated_cost_cny or 0.0),
             "duration_ms": dur,
             "truncated": truncated,

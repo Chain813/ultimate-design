@@ -1,14 +1,16 @@
 import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowRight, BookOpen, Compass, FolderOpen, RefreshCw } from "lucide-react";
+import { ArrowRight, BookOpen, Compass, FolderOpen, Play, RefreshCw, Sparkles } from "lucide-react";
 import { ProjectCreateForm } from "../../components/shell/ProjectCreateForm";
 import { AppleButton } from "../../components/ui/AppleButton";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { InspectorSection } from "../../components/ui/InspectorSection";
 import { MetricRow, StatusDot } from "../../components/ui/MetricRow";
 import { apiGet, apiPost, openInExplorer, streamSSE } from "../../services/apiClient";
+import { useLayoutStore } from "../../store/layoutStore";
 import { computeStudioCompletion, STUDIOS } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
+import { executeUiAction } from "../../utils/uiActionBus";
 import { deliveryLabels, formatBytesTabular, readArtifacts, type Artifact } from "../delivery/deliveryShared";
 import { LlmUsageSummary } from "./LlmUsageSummary";
 
@@ -40,9 +42,11 @@ export default function OverviewStudio({
     refreshJobs,
     navigateToStudio,
     navigateToStage,
+    setCopilotOpen,
     startTour,
     setGuideOpen,
   } = useStudioStore();
+  const { shellMode, setActiveAuxTab } = useLayoutStore();
   const [error, setError] = useState("");
   const [logId, setLogId] = useState<string>();
   const [logs, setLogs] = useState<string[]>([]);
@@ -174,7 +178,35 @@ export default function OverviewStudio({
         )}
 
         <div className="flex flex-wrap items-center gap-2 pt-2">
-          <AppleButton variant="prominent" onClick={() => navigateToStudio(next)}>
+          <AppleButton
+            variant="prominent"
+            data-testid="overview-ai-kickoff-btn"
+            onClick={() => {
+              if (shellMode === "docked") {
+                setActiveAuxTab("copilot");
+              } else {
+                setCopilotOpen(true);
+              }
+              window.dispatchEvent(new CustomEvent("ud:open-ai-kickoff"));
+            }}
+          >
+            <Sparkles size={14} />
+            <span>用 AI 从零启动项目</span>
+          </AppleButton>
+          <AppleButton
+            variant="tinted"
+            data-testid="overview-load-demo-btn"
+            onClick={() =>
+              executeUiAction({
+                kind: "load_demo_case",
+                label: "加载示范案例",
+              })
+            }
+          >
+            <Play size={13} />
+            <span>10 秒体验长春示范库</span>
+          </AppleButton>
+          <AppleButton variant="bordered" onClick={() => navigateToStudio(next)}>
             <span>继续作业</span>
             <ArrowRight size={14} />
           </AppleButton>

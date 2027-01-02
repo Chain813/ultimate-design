@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { Map as MapLibre } from "maplibre-gl";
-import { Crosshair, FileSearch, Globe, Lock, Mountain, Plus, RefreshCw, ShieldCheck, Trash2, Unlock } from "lucide-react";
+import { Crosshair, FileSearch, Globe, Lock, Mountain, Plus, RefreshCw, ShieldCheck, Sparkles, Trash2, Unlock } from "lucide-react";
+import { SpatialSourcePicker } from "../../components/ui/SpatialSourcePicker";
 import type { Project } from "./contract";
 import { DistrictRenewalTab } from "./DistrictRenewalTab";
 import { EngineeringFieldsTab, type EngineeringOverlaySource } from "./EngineeringFieldsTab";
@@ -133,6 +134,139 @@ interface HomesteadDraftRow {
 }
 
 const DEFAULT_FACILITY_ITEMS: Array<[string, string]> = RURAL_FACILITY_CHECKLIST_ITEMS;
+
+const DEMO_THREE_LINES_FARMLAND = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_farmland_1", name: "【教学示例】永久基本农田保护片区", watermark: "教学示例数据 · 仅作演示" },
+      geometry: {
+        type: "Polygon",
+        coordinates: [[[125.331, 43.892], [125.335, 43.892], [125.335, 43.895], [125.331, 43.895], [125.331, 43.892]]],
+      },
+    },
+  ],
+});
+
+const DEMO_THREE_LINES_ECO = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_eco_1", name: "【教学示例】生态保护红线湿地缓冲带", watermark: "教学示例数据 · 仅作演示" },
+      geometry: {
+        type: "Polygon",
+        coordinates: [[[125.344, 43.901], [125.348, 43.901], [125.348, 43.904], [125.344, 43.904], [125.344, 43.901]]],
+      },
+    },
+  ],
+});
+
+const DEMO_THREE_LINES_UDB = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_udb_1", name: "【教学示例】城镇开发边界范围", watermark: "教学示例数据 · 仅作演示" },
+      geometry: {
+        type: "Polygon",
+        coordinates: [[[125.330, 43.890], [125.350, 43.890], [125.350, 43.908], [125.330, 43.908], [125.330, 43.890]]],
+      },
+    },
+  ],
+});
+
+const DEMO_VILLAGE_BOUNDARY = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_village_1", name: "【教学示例】示范村庄建设边界", watermark: "教学示例数据 · 仅作演示" },
+      geometry: {
+        type: "Polygon",
+        coordinates: [[[125.336, 43.895], [125.341, 43.895], [125.341, 43.899], [125.336, 43.899], [125.336, 43.895]]],
+      },
+    },
+  ],
+});
+
+const DEMO_IDLE_HOMESTEADS = JSON.stringify([
+  { id: "demo_ih_1", area_m2: 220, name: "【教学示例】闲置宅基地 1 号" },
+  { id: "demo_ih_2", area_m2: 185, name: "【教学示例】闲置宅基地 2 号" },
+  { id: "demo_ih_3", area_m2: 240, name: "【教学示例】闲置宅基地 3 号" },
+]);
+
+const DEMO_EXISTING_FARMLAND = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_ef_1", grade: 7, name: "【教学示例】零散耕地 A" },
+      geometry: { type: "Polygon", coordinates: [[[125.332, 43.893], [125.334, 43.893], [125.334, 43.895], [125.332, 43.895], [125.332, 43.893]]] },
+    },
+    {
+      type: "Feature",
+      properties: { id: "demo_ef_2", grade: 7, name: "【教学示例】零散耕地 B" },
+      geometry: { type: "Polygon", coordinates: [[[125.335, 43.893], [125.337, 43.893], [125.337, 43.895], [125.335, 43.895], [125.335, 43.893]]] },
+    },
+  ],
+});
+
+const DEMO_CONSOLIDATED_FARMLAND = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_cf_1", grade: 5, has_tractor_road: true, name: "【教学示例】连片高标准农田" },
+      geometry: { type: "Polygon", coordinates: [[[125.332, 43.893], [125.3375, 43.893], [125.3375, 43.8955], [125.332, 43.8955], [125.332, 43.893]]] },
+    },
+  ],
+});
+
+const DEMO_FLOOD_ZONE = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_flood_1", name: "【教学示例】山洪沟道淹没线" },
+      geometry: { type: "Polygon", coordinates: [[[125.342, 43.894], [125.344, 43.894], [125.344, 43.896], [125.342, 43.896], [125.342, 43.894]]] },
+    },
+  ],
+});
+
+const DEMO_GEOHAZARD_ZONE = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_geo_1", name: "【教学示例】滑坡隐患区" },
+      geometry: { type: "Polygon", coordinates: [[[125.345, 43.895], [125.347, 43.895], [125.347, 43.897], [125.345, 43.897], [125.345, 43.895]]] },
+    },
+  ],
+});
+
+const DEMO_STEEP_SLOPE = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_slope_1", name: "【教学示例】>25°陡坡禁建区" },
+      geometry: { type: "Polygon", coordinates: [[[125.347, 43.898], [125.349, 43.898], [125.349, 43.900], [125.347, 43.900], [125.347, 43.898]]] },
+    },
+  ],
+});
+
+const DEMO_PROPOSED_SITES = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_site_1", name: "【教学示例】拟建集中安置点" },
+      geometry: { type: "Polygon", coordinates: [[[125.338, 43.896], [125.340, 43.896], [125.340, 43.898], [125.338, 43.898], [125.338, 43.896]]] },
+    },
+  ],
+});
 
 interface Props {
   project: Project;
@@ -1678,46 +1812,49 @@ export function PlanningSolversPane({
                 <option value="linear_infrastructure">线性基础设施（依法适用线性豁免判定）</option>
               </select>
             </label>
-            <details className="rounded-[8px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)] p-2">
-              <summary className="cursor-pointer text-[11px] font-medium text-[var(--label-primary,#1d1d1f)]">
-                附加法定红线图层 GeoJSON（可选，缺失时诚实标数据不足）
-              </summary>
-              <div className="mt-2 space-y-2">
-                <label className="block space-y-1">
-                  <span className={hint}>永久基本农田图层 GeoJSON</span>
-                  <textarea
-                    rows={2}
-                    aria-label="永久基本农田图层 GeoJSON"
-                    placeholder='{"type":"FeatureCollection","features":[...]}'
-                    className={input + " font-mono text-[11px]"}
-                    value={farmlandGeoText}
-                    onChange={(e) => setFarmlandGeoText(e.currentTarget.value)}
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className={hint}>生态保护红线图层 GeoJSON</span>
-                  <textarea
-                    rows={2}
-                    aria-label="生态保护红线图层 GeoJSON"
-                    placeholder='{"type":"FeatureCollection","features":[...]}'
-                    className={input + " font-mono text-[11px]"}
-                    value={ecoGeoText}
-                    onChange={(e) => setEcoGeoText(e.currentTarget.value)}
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className={hint}>城镇开发边界图层 GeoJSON</span>
-                  <textarea
-                    rows={2}
-                    aria-label="城镇开发边界图层 GeoJSON"
-                    placeholder='{"type":"FeatureCollection","features":[...]}'
-                    className={input + " font-mono text-[11px]"}
-                    value={udbGeoText}
-                    onChange={(e) => setUdbGeoText(e.currentTarget.value)}
-                  />
-                </label>
+            <div className="space-y-2 rounded-[8px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] p-2">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="text-[11px] font-medium text-[var(--label-primary,#1d1d1f)]">
+                  法定红线图层（支持上传 SHP.zip / DXF / KML 或一键载入示例）
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFarmlandGeoText(DEMO_THREE_LINES_FARMLAND);
+                    setEcoGeoText(DEMO_THREE_LINES_ECO);
+                    setUdbGeoText(DEMO_THREE_LINES_UDB);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-[7px] bg-[var(--accent-tint,rgba(0,113,227,0.10))] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent,#0071e3)] hover:bg-[rgba(0,113,227,0.16)]"
+                >
+                  <Sparkles size={11} aria-hidden="true" />
+                  一键填入三线教学示例
+                </button>
               </div>
-            </details>
+              <SpatialSourcePicker
+                label="永久基本农田图层（可选）"
+                textareaAriaLabel="永久基本农田图层 GeoJSON"
+                geometryHint="polygon"
+                value={farmlandGeoText}
+                onChange={setFarmlandGeoText}
+                demoSample={{ label: "永久基本农田示例", value: DEMO_THREE_LINES_FARMLAND }}
+              />
+              <SpatialSourcePicker
+                label="生态保护红线图层（可选）"
+                textareaAriaLabel="生态保护红线图层 GeoJSON"
+                geometryHint="polygon"
+                value={ecoGeoText}
+                onChange={setEcoGeoText}
+                demoSample={{ label: "生态保护红线示例", value: DEMO_THREE_LINES_ECO }}
+              />
+              <SpatialSourcePicker
+                label="城镇开发边界图层（可选）"
+                textareaAriaLabel="城镇开发边界图层 GeoJSON"
+                geometryHint="polygon"
+                value={udbGeoText}
+                onChange={setUdbGeoText}
+                demoSample={{ label: "城镇开发边界示例", value: DEMO_THREE_LINES_UDB }}
+              />
+            </div>
             <div className={row}>
               <button
                 type="button"
@@ -2110,17 +2247,14 @@ export function PlanningSolversPane({
               ))}
             </div>
 
-            <details className="rounded-[8px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)] p-2">
-              <summary className="cursor-pointer text-[11px] font-medium">村庄建设边界 GeoJSON（可选）</summary>
-              <textarea
-                rows={2}
-                aria-label="村庄建设边界 GeoJSON"
-                placeholder='{"type":"Polygon","coordinates":[[...]]}'
-                className={input + " mt-1.5 font-mono text-[11px]"}
-                value={villageBoundaryText}
-                onChange={(e) => setVillageBoundaryText(e.currentTarget.value)}
-              />
-            </details>
+            <SpatialSourcePicker
+              label="村庄建设边界（可选）"
+              textareaAriaLabel="村庄建设边界 GeoJSON"
+              geometryHint="polygon"
+              value={villageBoundaryText}
+              onChange={setVillageBoundaryText}
+              demoSample={{ label: "示范村庄建设边界", value: DEMO_VILLAGE_BOUNDARY }}
+            />
 
             <label className="flex items-center gap-2 text-[11px]">
               <input
@@ -2353,88 +2487,86 @@ export function PlanningSolversPane({
               </div>
             </div>
 
-            <details className="rounded-[8px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-canvas,#f5f5f7)] p-2">
+            <details className="rounded-[8px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] p-2">
               <summary className="cursor-pointer text-[11px] font-medium text-[var(--label-primary,#1d1d1f)]">
-                农田图斑 / 闲置宅基地 / 山洪地灾与拟选址 GeoJSON（可选，缺失标数据不足）
+                农田图斑 / 闲置宅基地 / 山洪地灾与拟选址空间图层（可选）
               </summary>
-              <div className="mt-2 space-y-1.5">
-                <label className="block space-y-1">
-                  <span className={hint}>闲置宅基地 GeoJSON / 对象数组（idle_homesteads）</span>
-                  <textarea
-                    rows={2}
-                    aria-label="闲置宅基地 GeoJSON"
-                    placeholder='[{"id":"ih_1","area_m2":180}] 或 FeatureCollection'
-                    className={input + " font-mono text-[11px]"}
-                    value={idleHomesteadsGeoText}
-                    onChange={(e) => setIdleHomesteadsGeoText(e.currentTarget.value)}
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className={hint}>整治前耕地图斑 GeoJSON（existing_farmland_patches）</span>
-                  <textarea
-                    rows={2}
-                    aria-label="整治前耕地图斑 GeoJSON"
-                    placeholder='{"type":"FeatureCollection","features":[...]}'
-                    className={input + " font-mono text-[11px]"}
-                    value={existingFarmlandGeoText}
-                    onChange={(e) => setExistingFarmlandGeoText(e.currentTarget.value)}
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className={hint}>整治后高标准农田图斑 GeoJSON（consolidated_farmland_patches）</span>
-                  <textarea
-                    rows={2}
-                    aria-label="整治后农田图斑 GeoJSON"
-                    placeholder='{"type":"FeatureCollection","features":[...]}'
-                    className={input + " font-mono text-[11px]"}
-                    value={consolidatedFarmlandGeoText}
-                    onChange={(e) => setConsolidatedFarmlandGeoText(e.currentTarget.value)}
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className={hint}>山洪淹没线 GeoJSON</span>
-                  <textarea
-                    rows={2}
-                    aria-label="山洪淹没线 GeoJSON"
-                    placeholder='{"type":"FeatureCollection","features":[...]}'
-                    className={input + " font-mono text-[11px]"}
-                    value={floodGeoText}
-                    onChange={(e) => setFloodGeoText(e.currentTarget.value)}
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className={hint}>滑坡/泥石流地灾隐患区 GeoJSON</span>
-                  <textarea
-                    rows={2}
-                    aria-label="地质灾害隐患区 GeoJSON"
-                    placeholder='{"type":"FeatureCollection","features":[...]}'
-                    className={input + " font-mono text-[11px]"}
-                    value={geohazardGeoText}
-                    onChange={(e) => setGeohazardGeoText(e.currentTarget.value)}
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className={hint}>＞25° 陡坡禁建区 GeoJSON</span>
-                  <textarea
-                    rows={2}
-                    aria-label="陡坡禁建区 GeoJSON"
-                    placeholder='{"type":"FeatureCollection","features":[...]}'
-                    className={input + " font-mono text-[11px]"}
-                    value={steepSlopeGeoText}
-                    onChange={(e) => setSteepSlopeGeoText(e.currentTarget.value)}
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className={hint}>拟建宅基地/公服选址 GeoJSON</span>
-                  <textarea
-                    rows={2}
-                    aria-label="乡村拟建选址 GeoJSON"
-                    placeholder='{"type":"FeatureCollection","features":[...]}'
-                    className={input + " font-mono text-[11px]"}
-                    value={proposedSitesGeoText}
-                    onChange={(e) => setProposedSitesGeoText(e.currentTarget.value)}
-                  />
-                </label>
+              <div className="mt-2 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <span className={hint}>支持直接上传 CAD DXF / SHP.zip / KML，无需手动粘贴 GeoJSON</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIdleHomesteadsGeoText(DEMO_IDLE_HOMESTEADS);
+                      setExistingFarmlandGeoText(DEMO_EXISTING_FARMLAND);
+                      setConsolidatedFarmlandGeoText(DEMO_CONSOLIDATED_FARMLAND);
+                      setFloodGeoText(DEMO_FLOOD_ZONE);
+                      setGeohazardGeoText(DEMO_GEOHAZARD_ZONE);
+                      setSteepSlopeGeoText(DEMO_STEEP_SLOPE);
+                      setProposedSitesGeoText(DEMO_PROPOSED_SITES);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-[7px] bg-[var(--accent-tint,rgba(0,113,227,0.10))] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent,#0071e3)] hover:bg-[rgba(0,113,227,0.16)]"
+                  >
+                    <Sparkles size={11} aria-hidden="true" />
+                    一键填入乡村整治全套示例
+                  </button>
+                </div>
+                <SpatialSourcePicker
+                  label="闲置宅基地图层（idle_homesteads）"
+                  textareaAriaLabel="闲置宅基地 GeoJSON"
+                  geometryHint="polygon"
+                  value={idleHomesteadsGeoText}
+                  onChange={setIdleHomesteadsGeoText}
+                  demoSample={{ label: "3 宗闲置宅基地示例", value: DEMO_IDLE_HOMESTEADS }}
+                />
+                <SpatialSourcePicker
+                  label="整治前耕地图斑（existing_farmland_patches）"
+                  textareaAriaLabel="整治前耕地图斑 GeoJSON"
+                  geometryHint="polygon"
+                  value={existingFarmlandGeoText}
+                  onChange={setExistingFarmlandGeoText}
+                  demoSample={{ label: "整治前零散耕地", value: DEMO_EXISTING_FARMLAND }}
+                />
+                <SpatialSourcePicker
+                  label="整治后高标准农田图斑（consolidated_farmland_patches）"
+                  textareaAriaLabel="整治后农田图斑 GeoJSON"
+                  geometryHint="polygon"
+                  value={consolidatedFarmlandGeoText}
+                  onChange={setConsolidatedFarmlandGeoText}
+                  demoSample={{ label: "连片高标准农田", value: DEMO_CONSOLIDATED_FARMLAND }}
+                />
+                <SpatialSourcePicker
+                  label="山洪淹没线图层"
+                  textareaAriaLabel="山洪淹没线 GeoJSON"
+                  geometryHint="polygon"
+                  value={floodGeoText}
+                  onChange={setFloodGeoText}
+                  demoSample={{ label: "山洪淹没区示例", value: DEMO_FLOOD_ZONE }}
+                />
+                <SpatialSourcePicker
+                  label="滑坡/泥石流地灾隐患区图层"
+                  textareaAriaLabel="地质灾害隐患区 GeoJSON"
+                  geometryHint="polygon"
+                  value={geohazardGeoText}
+                  onChange={setGeohazardGeoText}
+                  demoSample={{ label: "滑坡隐患区示例", value: DEMO_GEOHAZARD_ZONE }}
+                />
+                <SpatialSourcePicker
+                  label="＞25° 陡坡禁建区图层"
+                  textareaAriaLabel="陡坡禁建区 GeoJSON"
+                  geometryHint="polygon"
+                  value={steepSlopeGeoText}
+                  onChange={setSteepSlopeGeoText}
+                  demoSample={{ label: "陡坡禁建区示例", value: DEMO_STEEP_SLOPE }}
+                />
+                <SpatialSourcePicker
+                  label="拟建宅基地/公服选址图层"
+                  textareaAriaLabel="乡村拟建选址 GeoJSON"
+                  geometryHint="polygon"
+                  value={proposedSitesGeoText}
+                  onChange={setProposedSitesGeoText}
+                  demoSample={{ label: "拟建集中安置点", value: DEMO_PROPOSED_SITES }}
+                />
               </div>
             </details>
 

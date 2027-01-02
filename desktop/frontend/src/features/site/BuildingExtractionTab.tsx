@@ -15,6 +15,7 @@ import {
   Upload,
 } from "lucide-react";
 import { AppleButton } from "../../components/ui/AppleButton";
+import { ActionableBlockerCard } from "../../components/ui/ActionableBlockerCard";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import {
   apiGet,
@@ -776,8 +777,17 @@ export function BuildingExtractionTab({
                 当前项目范围：{statusInfo.project_bbox.map((v) => v.toFixed(4)).join(", ")}
               </div>
             ) : (
-              <div className="mt-1.5 text-[10.5px] font-medium text-amber-700">
-                提示：当前项目尚未导入红线或底图，请先在上方导入研究范围后再一键提取。
+              <div className="mt-2">
+                <ActionableBlockerCard
+                  severity="warning"
+                  compact
+                  title="尚未划定研究红线"
+                  message="当前项目尚未导入或绘制研究红线，请先画红线或导入文件后再一键提取 3D 建筑。"
+                  actions={[
+                    { kind: "open_redline_drawer", label: "绘制红线", primary: true },
+                    { kind: "import_layer", label: "导入红线", params: { layer: "boundary" } },
+                  ]}
+                />
               </div>
             )}
           </div>

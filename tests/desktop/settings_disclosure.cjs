@@ -49,6 +49,7 @@ async function mount(t,read=async()=>initial){
     apiPut:async(url,data)=>{assert.equal(url,"/api/v1/system/settings");h.writes.push(data);return h.put();},
     apiPost:async url=>{h.posts.push(url);return h.post();}};
   const mod=load("store/useStudioStore.ts",{zustand:dep("zustand"),"./studioRegistry":load("store/studioRegistry.ts"),
+    "./layoutStore":{useLayoutStore:{getState:()=>({setAuxOpen(){},setActiveAuxTab(){},openAuxTab(){}})}},
     "../services/apiClient":api},win,dom);
   const state=mod.useStudioStore;
   state.setState({refreshSystemHud:async()=>{},refreshUrbanDrawState:async()=>{},settingsOpen:true,
@@ -56,8 +57,10 @@ async function mount(t,read=async()=>initial){
   h.state=state.getState;
   const deps={"../../store/useStudioStore":mod,"../../services/apiClient":api,
     "../../utils/metrics":{extractUrlOrigin:url=>{try{return new URL(url).origin;}catch{return "";}},trapFocusOnKeyDown(){}},
+    "../../utils/textModelCatalog":load("utils/textModelCatalog.ts"),
     "../../store/updateState":{useUpdateState:()=>({}),updateMonitor:{refresh:async()=>({})}},
-    "./UrbanDrawLedger":{UrbanDrawLedger:"ledger"},"../ui":{AppleButton:"button"}};
+    "./UrbanDrawLedger":{UrbanDrawLedger:"ledger"},"./HarnessLedgerSection":{HarnessLedgerSection:()=>null},
+    "../ui":{AppleButton:"button"}};
   const helper="components/shell/settingsDraft.ts";
   if(fs.existsSync(path.join(root,"src",helper)))deps["./settingsDraft"]=load(helper);
   const {SettingsSheet}=load("components/shell/SettingsSheet.tsx",deps,win,dom);

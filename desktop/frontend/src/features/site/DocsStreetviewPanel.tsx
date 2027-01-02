@@ -1,6 +1,7 @@
 import { Camera, FileText, FolderOpen, KeyRound, Settings, Sparkles } from "lucide-react";
 import { AppleButton } from "../../components/ui/AppleButton";
 import { InspectorSection } from "../../components/ui/InspectorSection";
+import { MarkdownMessage } from "../../components/ui/MarkdownMessage";
 import { apiPost } from "../../services/apiClient";
 import {
   StreetviewDirectionCard,
@@ -114,8 +115,8 @@ export function DocsStreetviewPanel({ model }: { model: SurveyWorkspaceModel }) 
                   </span>
                 ))}
               </div>
-              <div className="max-h-44 overflow-y-auto whitespace-pre-wrap rounded-lg border border-[var(--sep-hairline)] bg-[var(--surface-paper)] p-2.5 text-[12px] leading-relaxed text-[var(--label-primary)]">
-                {markitdownResult.markdown}
+              <div className="max-h-44 overflow-y-auto rounded-lg border border-[var(--sep-hairline)] bg-[var(--surface-paper)] p-2.5">
+                <MarkdownMessage content={markitdownResult.markdown} compact />
               </div>
             </div>
           )}

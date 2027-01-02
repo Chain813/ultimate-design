@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, Gavel, Loader2, Search, X } from "lucide-react";
 import { AppleButton } from "../../components/ui";
+import { ActionableBlockerCard } from "../../components/ui/ActionableBlockerCard";
 import { apiGet, streamSSE } from "../../services/apiClient";
 import { useStudioStore } from "../../store/useStudioStore";
 import type { FusedPlot } from "../../types/api";
@@ -560,6 +561,19 @@ function HearingSession({ active, inspectorTarget, targetPlot, activeProjectId, 
               </div>
               {!inspectorTarget && hearingAction}
             </header>
+
+            {!canHear && (
+              <ActionableBlockerCard
+                severity="warning"
+                compact
+                title="尚未锁定目标地块"
+                message="公众听证模拟需基于当前工程中的有效目标地块，请先前往空间诊断选择并锁定地块。"
+                actions={[
+                  { kind: "select_target_plot", label: "前往锁地", primary: true },
+                  { kind: "open_plot_drawer", label: "手绘规划地块" },
+                ]}
+              />
+            )}
 
             {hearingError && (
               <p

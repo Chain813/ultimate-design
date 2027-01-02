@@ -8,9 +8,11 @@ import {
   Layers,
   Lock,
   Mountain,
+  Sparkles,
   Wind,
   Zap,
 } from "lucide-react";
+import { SpatialSourcePicker } from "../../components/ui/SpatialSourcePicker";
 import { button, card, hint, input, primary, row, statTile } from "./HarnessControls";
 import type { S4ParcelItem } from "./s4Client";
 import { parseOptionalNumber } from "./sp2Logic";
@@ -49,6 +51,125 @@ import {
   solverStatusTone,
   undergroundStatusSummary,
 } from "./l4Logic";
+
+const CITY_WIND_ROSE_PRESETS: Array<{
+  city: string;
+  seasonNote: string;
+  dominantDir: number;
+  rose: Array<{ dir_deg: number; freq_pct: number }>;
+}> = [
+  { city: "长春", seasonNote: "夏季西南主导风（SW 225°）", dominantDir: 225, rose: [{ dir_deg: 225, freq_pct: 48 }, { dir_deg: 180, freq_pct: 32 }, { dir_deg: 270, freq_pct: 20 }] },
+  { city: "北京", seasonNote: "夏季东南/南风主导（SSE 155°）", dominantDir: 155, rose: [{ dir_deg: 155, freq_pct: 46 }, { dir_deg: 180, freq_pct: 34 }, { dir_deg: 135, freq_pct: 20 }] },
+  { city: "上海", seasonNote: "夏季东南季风主导（SE 135°）", dominantDir: 135, rose: [{ dir_deg: 135, freq_pct: 52 }, { dir_deg: 112, freq_pct: 28 }, { dir_deg: 157, freq_pct: 20 }] },
+  { city: "广州", seasonNote: "夏季东南/偏南季风（SSE 160°）", dominantDir: 160, rose: [{ dir_deg: 160, freq_pct: 50 }, { dir_deg: 135, freq_pct: 30 }, { dir_deg: 180, freq_pct: 20 }] },
+  { city: "成都", seasonNote: "全年偏北/东北弱风（NNE 25°）", dominantDir: 25, rose: [{ dir_deg: 25, freq_pct: 45 }, { dir_deg: 0, freq_pct: 35 }, { dir_deg: 45, freq_pct: 20 }] },
+  { city: "武汉", seasonNote: "夏季东南/西南交替风（SE 140°）", dominantDir: 140, rose: [{ dir_deg: 140, freq_pct: 44 }, { dir_deg: 180, freq_pct: 34 }, { dir_deg: 205, freq_pct: 22 }] },
+  { city: "南京", seasonNote: "夏季东南季风（ESE 125°）", dominantDir: 125, rose: [{ dir_deg: 125, freq_pct: 48 }, { dir_deg: 150, freq_pct: 32 }, { dir_deg: 90, freq_pct: 20 }] },
+  { city: "深圳", seasonNote: "夏季偏南/西南海风（S 185°）", dominantDir: 185, rose: [{ dir_deg: 185, freq_pct: 50 }, { dir_deg: 155, freq_pct: 30 }, { dir_deg: 210, freq_pct: 20 }] },
+];
+
+const DEMO_ELEV_POINTS = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    { type: "Feature", properties: { z_m: 214.2, label: "【教学示例】北侧高程点" }, geometry: { type: "Point", coordinates: [125.337, 43.899] } },
+    { type: "Feature", properties: { z_m: 213.5, label: "【教学示例】中北高程点" }, geometry: { type: "Point", coordinates: [125.340, 43.899] } },
+    { type: "Feature", properties: { z_m: 212.4, label: "【教学示例】中心高程点" }, geometry: { type: "Point", coordinates: [125.3385, 43.8975] } },
+    { type: "Feature", properties: { z_m: 211.6, label: "【教学示例】西南高程点" }, geometry: { type: "Point", coordinates: [125.337, 43.896] } },
+    { type: "Feature", properties: { z_m: 211.0, label: "【教学示例】东南排水口点" }, geometry: { type: "Point", coordinates: [125.341, 43.896] } },
+  ],
+});
+
+const DEMO_GRADING_PADS = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_pad_1", design_z_m: 212.8, name: "【教学示例】商业台地 A" },
+      geometry: { type: "Polygon", coordinates: [[[125.3375, 43.8970], [125.3392, 43.8970], [125.3392, 43.8982], [125.3375, 43.8982], [125.3375, 43.8970]]] },
+    },
+  ],
+});
+
+const DEMO_GRADING_ROADS = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_road_1", road_class: "collector", name: "【教学示例】片区次干路" },
+      geometry: { type: "LineString", coordinates: [[125.3368, 43.8986], [125.3390, 43.8974], [125.3412, 43.8962]] },
+    },
+  ],
+});
+
+const DEMO_UG_BASEMENT = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_bsmt_1", name: "【教学示例】地下一层车库轮廓" },
+      geometry: { type: "Polygon", coordinates: [[[125.3376, 43.8968], [125.3396, 43.8968], [125.3396, 43.8982], [125.3376, 43.8982], [125.3376, 43.8968]]] },
+    },
+  ],
+});
+
+const DEMO_UG_HERITAGE = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_heritage_1", name: "【教学示例】历史建筑地下保护区" },
+      geometry: { type: "Polygon", coordinates: [[[125.3400, 43.8985], [125.3412, 43.8985], [125.3412, 43.8994], [125.3400, 43.8994], [125.3400, 43.8985]]] },
+    },
+  ],
+});
+
+const DEMO_UG_WATER = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_blueline_1", name: "【教学示例】滨河水系蓝线" },
+      geometry: { type: "LineString", coordinates: [[125.3362, 43.8958], [125.3418, 43.8959]] },
+    },
+  ],
+});
+
+const DEMO_UG_TOD = JSON.stringify({
+  geometry: { type: "LineString", coordinates: [[125.3388, 43.8975], [125.3418, 43.8995]] },
+  corridor_width_m: 6.5,
+  clear_height_m: 3.5,
+  label: "【教学示例】地铁站至地下商业连通道",
+});
+
+const DEMO_HYDRO_SUBCATCHMENTS = JSON.stringify({
+  type: "FeatureCollection",
+  features: [
+    {
+      type: "Feature",
+      properties: { id: "demo_sc_1", slope_pct: 1.8, impervious_pct: 68, name: "【教学示例】北侧商业子汇水区" },
+      geometry: { type: "Polygon", coordinates: [[[125.3370, 43.8975], [125.3405, 43.8975], [125.3405, 43.8992], [125.3370, 43.8992], [125.3370, 43.8975]]] },
+    },
+    {
+      type: "Feature",
+      properties: { id: "demo_sc_2", slope_pct: 1.2, impervious_pct: 42, name: "【教学示例】南侧公园子汇水区" },
+      geometry: { type: "Polygon", coordinates: [[[125.3370, 43.8958], [125.3405, 43.8958], [125.3405, 43.8975], [125.3370, 43.8975], [125.3370, 43.8958]]] },
+    },
+  ],
+});
+
+const DEMO_NIMBY_FACILITIES = JSON.stringify([
+  { id: "demo_w1", kind: "waste_transfer_station", name: "【教学示例】小型垃圾转运站", geometry: { type: "Point", coordinates: [125.3365, 43.8962] } },
+  { id: "demo_f1", kind: "fire_station", name: "【教学示例】片区一级消防站", geometry: { type: "Point", coordinates: [125.3418, 43.8998] } },
+]);
+
+const DEMO_NIMBY_RECEPTORS = JSON.stringify([
+  {
+    id: "demo_r1",
+    kind: "residential",
+    name: "【教学示例】东站居住社区",
+    geometry: { type: "Polygon", coordinates: [[[125.3378, 43.8972], [125.3398, 43.8972], [125.3398, 43.8986], [125.3378, 43.8986], [125.3378, 43.8972]]] },
+  },
+]);
 
 export type EngineeringOverlaySource =
   | "grading"
@@ -757,17 +878,14 @@ export function EngineeringFieldsTab({
             />
           </label>
 
-          <label className="block space-y-1">
-            <span className={hint}>实测高程点 / 等高线 GeoJSON（可选）</span>
-            <textarea
-              rows={2}
-              aria-label="实测高程点 GeoJSON"
-              placeholder='留空测 C3 诚实拦截；示例 [{"type":"Feature","geometry":{"type":"Point","coordinates":[...]},"properties":{"z_m":12.5}}]'
-              className={input + " font-mono text-[11px]"}
-              value={elevPointsJson}
-              onChange={(e) => setElevPointsJson(e.currentTarget.value)}
-            />
-          </label>
+          <SpatialSourcePicker
+            label="实测高程点 / 等高线（可选，缺失时严格返回数据不足）"
+            textareaAriaLabel="实测高程点 GeoJSON"
+            geometryHint="point"
+            value={elevPointsJson}
+            onChange={setElevPointsJson}
+            demoSample={{ label: "5 点高程采样示例", value: DEMO_ELEV_POINTS }}
+          />
 
           <div className="grid grid-cols-2 gap-1.5">
             <label className="space-y-1">
@@ -842,28 +960,22 @@ export function EngineeringFieldsTab({
                   onChange={(e) => setRoadStepStr(e.currentTarget.value)}
                 />
               </label>
-              <label className="block space-y-1">
-                <span className={hint}>台地多边形 JSON（留空自动读取工程体块 {workspaceBuildings.length} 栋）</span>
-                <textarea
-                  rows={2}
-                  aria-label="台地多边形 JSON"
-                  placeholder="可选 GeoJSON Feature 数组"
-                  className={input + " font-mono text-[11px]"}
-                  value={gradingPadsJson}
-                  onChange={(e) => setGradingPadsJson(e.currentTarget.value)}
-                />
-              </label>
-              <label className="block space-y-1">
-                <span className={hint}>道路中心线 JSON（含 level/road_class）</span>
-                <textarea
-                  rows={2}
-                  aria-label="道路中心线 JSON"
-                  placeholder="可选 GeoJSON LineString 数组"
-                  className={input + " font-mono text-[11px]"}
-                  value={gradingRoadsJson}
-                  onChange={(e) => setGradingRoadsJson(e.currentTarget.value)}
-                />
-              </label>
+              <SpatialSourcePicker
+                label={`台地多边形（留空自动读取工程体块 ${workspaceBuildings.length} 栋）`}
+                textareaAriaLabel="台地多边形 JSON"
+                geometryHint="polygon"
+                value={gradingPadsJson}
+                onChange={setGradingPadsJson}
+                demoSample={{ label: "商业台地多边形示例", value: DEMO_GRADING_PADS }}
+              />
+              <SpatialSourcePicker
+                label="道路中心线（含 level/road_class）"
+                textareaAriaLabel="道路中心线 JSON"
+                geometryHint="line"
+                value={gradingRoadsJson}
+                onChange={setGradingRoadsJson}
+                demoSample={{ label: "片区次干路示例", value: DEMO_GRADING_ROADS }}
+              />
             </div>
           </details>
 
@@ -1136,50 +1248,38 @@ export function EngineeringFieldsTab({
                   onChange={(e) => setUgCoreMepStr(e.currentTarget.value)}
                 />
               </label>
-              <label className="block space-y-1">
-                <span className={hint}>自定义地下室轮廓 GeoJSON（可选）</span>
-                <textarea
-                  rows={2}
-                  aria-label="自定义地下室轮廓 GeoJSON"
-                  placeholder="可选 Polygon GeoJSON"
-                  className={input + " font-mono text-[11px]"}
-                  value={ugBasementJson}
-                  onChange={(e) => setUgBasementJson(e.currentTarget.value)}
-                />
-              </label>
-              <label className="block space-y-1">
-                <span className={hint}>文保地下避让区 GeoJSON（可选）</span>
-                <textarea
-                  rows={2}
-                  aria-label="文保地下避让区 GeoJSON"
-                  placeholder="可选 Polygon 列表"
-                  className={input + " font-mono text-[11px]"}
-                  value={ugHeritageJson}
-                  onChange={(e) => setUgHeritageJson(e.currentTarget.value)}
-                />
-              </label>
-              <label className="block space-y-1">
-                <span className={hint}>水系蓝线避让区 GeoJSON（可选）</span>
-                <textarea
-                  rows={2}
-                  aria-label="水系蓝线避让区 GeoJSON"
-                  placeholder="可选 Polygon/LineString 列表"
-                  className={input + " font-mono text-[11px]"}
-                  value={ugWaterBluelineJson}
-                  onChange={(e) => setUgWaterBluelineJson(e.currentTarget.value)}
-                />
-              </label>
-              <label className="block space-y-1">
-                <span className={hint}>TOD 地下连通道 JSON（含 geometry/corridor_width_m/clear_height_m）</span>
-                <textarea
-                  rows={2}
-                  aria-label="TOD 地下连通道 JSON"
-                  placeholder='例：{"geometry":{"type":"LineString","coordinates":[...]},"corridor_width_m":6.5,"clear_height_m":3.5}'
-                  className={input + " font-mono text-[11px]"}
-                  value={ugTodConcourseJson}
-                  onChange={(e) => setUgTodConcourseJson(e.currentTarget.value)}
-                />
-              </label>
+              <SpatialSourcePicker
+                label="自定义地下室轮廓（可选）"
+                textareaAriaLabel="自定义地下室轮廓 GeoJSON"
+                geometryHint="polygon"
+                value={ugBasementJson}
+                onChange={setUgBasementJson}
+                demoSample={{ label: "地下车库轮廓示例", value: DEMO_UG_BASEMENT }}
+              />
+              <SpatialSourcePicker
+                label="文保地下避让区（可选）"
+                textareaAriaLabel="文保地下避让区 GeoJSON"
+                geometryHint="polygon"
+                value={ugHeritageJson}
+                onChange={setUgHeritageJson}
+                demoSample={{ label: "历史建筑保护区示例", value: DEMO_UG_HERITAGE }}
+              />
+              <SpatialSourcePicker
+                label="水系蓝线避让区（可选）"
+                textareaAriaLabel="水系蓝线避让区 GeoJSON"
+                geometryHint="line"
+                value={ugWaterBluelineJson}
+                onChange={setUgWaterBluelineJson}
+                demoSample={{ label: "滨河蓝线示例", value: DEMO_UG_WATER }}
+              />
+              <SpatialSourcePicker
+                label="TOD 地下连通道（可选，含通道宽度与净高）"
+                textareaAriaLabel="TOD 地下连通道 JSON"
+                geometryHint="line"
+                value={ugTodConcourseJson}
+                onChange={setUgTodConcourseJson}
+                demoSample={{ label: "6.5m 宽 TOD 地下连通道", value: DEMO_UG_TOD }}
+              />
             </div>
           </details>
 
@@ -1415,9 +1515,9 @@ export function EngineeringFieldsTab({
 
             <details className="rounded-[7px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] p-2">
               <summary className="cursor-pointer text-[11px] font-medium">
-                水文 DEM / 高程点 / 子汇水区坡度 JSON（缺省时返回数据不足）
+                水文 DEM / 高程点 / 子汇水区坡度图层（缺省时返回数据不足）
               </summary>
-              <div className="mt-1.5 space-y-1.5">
+              <div className="mt-2 space-y-2">
                 <input
                   type="text"
                   aria-label="水文 DEM 路径"
@@ -1426,21 +1526,21 @@ export function EngineeringFieldsTab({
                   value={hydroDemPathStr}
                   onChange={(e) => setHydroDemPathStr(e.currentTarget.value)}
                 />
-                <textarea
-                  rows={2}
-                  aria-label="水文高程点 JSON"
-                  placeholder="高程点 GeoJSON（可选）"
-                  className={input + " font-mono text-[11px]"}
+                <SpatialSourcePicker
+                  label="水文高程点（可选）"
+                  textareaAriaLabel="水文高程点 JSON"
+                  geometryHint="point"
                   value={hydroElevPointsJson}
-                  onChange={(e) => setHydroElevPointsJson(e.currentTarget.value)}
+                  onChange={setHydroElevPointsJson}
+                  demoSample={{ label: "水文 5 点高程示例", value: DEMO_ELEV_POINTS }}
                 />
-                <textarea
-                  rows={2}
-                  aria-label="子汇水区 JSON"
-                  placeholder="显式子汇水区（含 slope_pct）GeoJSON（可选）"
-                  className={input + " font-mono text-[11px]"}
+                <SpatialSourcePicker
+                  label="子汇水区（含坡度与不透水率）"
+                  textareaAriaLabel="子汇水区 JSON"
+                  geometryHint="polygon"
                   value={hydroSubcatchmentsJson}
-                  onChange={(e) => setHydroSubcatchmentsJson(e.currentTarget.value)}
+                  onChange={setHydroSubcatchmentsJson}
+                  demoSample={{ label: "2 个典型子汇水区", value: DEMO_HYDRO_SUBCATCHMENTS }}
                 />
               </div>
             </details>
@@ -1568,17 +1668,57 @@ export function EngineeringFieldsTab({
               </label>
             </div>
 
-            <label className="block space-y-1">
-              <span className={hint}>季节风玫瑰 JSON 数组（可选，优先于单一风向角）</span>
-              <textarea
-                rows={2}
-                aria-label="季节风玫瑰 JSON"
-                placeholder='示例 [{"dir_deg":180,"freq_pct":65},{"dir_deg":135,"freq_pct":35}]'
-                className={input + " font-mono text-[11px]"}
-                value={windRoseJson}
-                onChange={(e) => setWindRoseJson(e.currentTarget.value)}
-              />
-            </label>
+            <div className="space-y-1.5 rounded-[8px] border border-[var(--sep-hairline,rgba(0,0,0,0.08))] bg-[var(--surface-paper,#ffffff)] p-2">
+              <div className="flex flex-wrap items-center justify-between gap-1">
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--label-primary,#1d1d1f)]">
+                  <Sparkles size={11} className="text-[var(--accent,#0071e3)]" aria-hidden="true" />
+                  中国主要城市季节风玫瑰预设（一键填入，教学参考）
+                </span>
+                {windRoseJson.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => setWindRoseJson("")}
+                    className="text-[10.5px] text-[var(--label-secondary,#6e6e73)] hover:text-[var(--status-err,#d70015)]"
+                  >
+                    清空风玫瑰
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {CITY_WIND_ROSE_PRESETS.map((preset) => (
+                  <button
+                    key={preset.city}
+                    type="button"
+                    title={preset.seasonNote}
+                    onClick={() => {
+                      setWindDirStr(String(preset.dominantDir));
+                      setWindRoseJson(JSON.stringify(preset.rose));
+                    }}
+                    className="rounded-[7px] border border-[var(--sep-strong,rgba(0,0,0,0.12))] bg-[var(--surface-canvas,#f5f5f7)] px-2 py-0.5 text-[11px] font-medium text-[var(--label-primary,#1d1d1f)] hover:border-[var(--accent,#0071e3)] hover:bg-[var(--accent-tint,rgba(0,113,227,0.10))] hover:text-[var(--accent,#0071e3)]"
+                  >
+                    {preset.city}
+                  </button>
+                ))}
+              </div>
+              {windRoseJson.trim() && (
+                <p className="rounded-[6px] bg-[var(--status-ok-tint,rgba(36,138,61,0.10))] px-2 py-1 text-[10.5px] font-medium text-[var(--status-ok,#248a3d)]">
+                  已载入季节风玫瑰配置（主导方位角 {windDirStr || "按玫瑰权重"}°）
+                </p>
+              )}
+              <details className="pt-0.5">
+                <summary className="cursor-pointer text-[10.5px] text-[var(--label-secondary,#6e6e73)]">
+                  高级：手动查看/编辑季节风玫瑰 JSON
+                </summary>
+                <textarea
+                  rows={2}
+                  aria-label="季节风玫瑰 JSON"
+                  placeholder='示例 [{"dir_deg":180,"freq_pct":65},{"dir_deg":135,"freq_pct":35}]'
+                  className={input + " mt-1.5 font-mono text-[11px]"}
+                  value={windRoseJson}
+                  onChange={(e) => setWindRoseJson(e.currentTarget.value)}
+                />
+              </details>
+            </div>
 
             <button
               type="button"
@@ -1823,21 +1963,21 @@ export function EngineeringFieldsTab({
                 value={fireCoverageMaxStr}
                 onChange={(e) => setFireCoverageMaxStr(e.currentTarget.value)}
               />
-              <textarea
-                rows={2}
-                aria-label="市政邻避设施 JSON"
-                placeholder='设施 JSON（变电站/垃圾转运站/污水泵站/消防站），如 [{"id":"w1","kind":"waste_transfer_station","geometry":...}]'
-                className={input + " font-mono text-[11px]"}
+              <SpatialSourcePicker
+                label="市政邻避设施（变电站 / 垃圾转运站 / 消防站等）"
+                textareaAriaLabel="市政邻避设施 JSON"
+                geometryHint="point"
                 value={nimbyFacilitiesJson}
-                onChange={(e) => setNimbyFacilitiesJson(e.currentTarget.value)}
+                onChange={setNimbyFacilitiesJson}
+                demoSample={{ label: "转运站+消防站示例", value: DEMO_NIMBY_FACILITIES }}
               />
-              <textarea
-                rows={2}
-                aria-label="敏感保护目标 JSON"
-                placeholder='敏感目标 JSON（住宅/幼儿园/学校/医院），如 [{"id":"r1","kind":"residential","geometry":...}]'
-                className={input + " font-mono text-[11px]"}
+              <SpatialSourcePicker
+                label="敏感保护目标（住宅 / 幼儿园 / 学校 / 医院）"
+                textareaAriaLabel="敏感保护目标 JSON"
+                geometryHint="polygon"
                 value={nimbyReceptorsJson}
-                onChange={(e) => setNimbyReceptorsJson(e.currentTarget.value)}
+                onChange={setNimbyReceptorsJson}
+                demoSample={{ label: "居住敏感目标示例", value: DEMO_NIMBY_RECEPTORS }}
               />
             </div>
           </details>

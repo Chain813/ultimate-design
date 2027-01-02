@@ -14,10 +14,11 @@ from pathlib import Path
 import re
 from typing import Any, Literal
 
-ToolRisk = Literal["read_only", "proposal_write", "external_write", "paid_media"]
+ToolRisk = Literal["read_only", "proposal_write", "workspace_write", "external_write", "paid_media"]
 ALLOWED_TOOL_RISKS: frozenset[str] = frozenset({
     "read_only",
     "proposal_write",
+    "workspace_write",
     "external_write",
     "paid_media",
 })
@@ -31,6 +32,16 @@ MODE_DEFAULT_TOOLS: dict[str, tuple[str, ...]] = {
         # pack_meta (2)
         "load_tool_pack",
         "search_tools",
+        # pack_workspace_bootstrap (6, auto-activated when platform packs are mounted)
+        "list_projects",
+        "get_workspace_readiness",
+        "create_project_workspace",
+        "switch_project",
+        "confirm_preset_redline",
+        "geocode_place_and_propose_redline",
+        # pack_ui_navigation (2, auto-activated when platform packs are mounted)
+        "propose_ui_action",
+        "query_statutory_rag",
         # pack_perception core subset (4)
         "get_authorized_project_meta",
         "query_site_features",
@@ -165,6 +176,8 @@ class ToolDef:
     optional_deps: tuple[str, ...] = ()
     risk_resolver: Callable[[dict[str, Any]], ToolRisk] | None = None
     estimated_cost_cny: float | None = None
+    requires_milestones: tuple[str, ...] = ()
+    async_job: bool = False
 
     def effective_risk(self, arguments: dict[str, Any] | None = None) -> ToolRisk:
         if self.risk_resolver is not None:
@@ -196,6 +209,8 @@ class ToolDef:
             "optional_deps": list(self.optional_deps),
             "has_dynamic_risk": self.risk_resolver is not None,
             "estimated_cost_cny": self.estimated_cost_cny,
+            "requires_milestones": list(self.requires_milestones),
+            "async_job": bool(self.async_job),
         }
 
 

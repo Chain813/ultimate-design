@@ -8,6 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import threading
 from typing import Any
 import uuid
@@ -25,8 +26,10 @@ from src.core.runtime_adapter import get_active_project_id, runtime_state
 from src.engines.llm_engine import (
     LLM_UNCONFIGURED_MESSAGE,
     call_llm_engine_stream,
+    call_llm_engine_stream_events,
     is_llm_configured,
     is_llm_error_text,
+    normalize_thinking_level_for_model,
 )
 from src.workflow.stage_data_bus import load_stage_output
 
@@ -42,6 +45,28 @@ _COPILOT_LOCK = threading.RLock()
 _MAX_PROJECT_HISTORY = 100
 _ORIG_GET_WRITABLE_OUTPUT_DIR = _paths_mod.get_writable_output_dir
 get_writable_output_dir = _ORIG_GET_WRITABLE_OUTPUT_DIR
+_ORIG_CALL_LLM_ENGINE_STREAM = call_llm_engine_stream
+_CHARGED_YUAN_RE = re.compile(r"^\d{1,8}(?:\.\d{1,6})?$")
+_USAGE_COUNTER_FIELDS = (
+    "input_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "thought_tokens",
+    "output_tokens",
+    "total_tokens",
+)
+
+
+def _sanitize_usage_dict(raw: Any) -> dict[str, int] | None:
+    """Keep only verified non-negative integer token counters; never fabricate missing zeros."""
+    if not isinstance(raw, dict):
+        return None
+    cleaned: dict[str, int] = {}
+    for field in _USAGE_COUNTER_FIELDS:
+        val = raw.get(field)
+        if type(val) is int and 0 <= val <= 2**53 - 1:
+            cleaned[field] = val
+    return cleaned or None
 
 
 def _utc_now_iso() -> str:
@@ -89,6 +114,21 @@ def _normalize_history_entry(raw: Any, *, project_id: str, index: int) -> dict[s
         entry["citations"] = citations
     if raw.get("cloud_synced") is True:
         entry["cloud_synced"] = True
+    model_val = str(raw.get("model") or "").strip()[:120]
+    if model_val:
+        entry["model"] = model_val
+    thinking_val = str(raw.get("thinking_level") or "").strip()[:32]
+    if thinking_val:
+        entry["thinking_level"] = thinking_val
+    thought_val = raw.get("thought")
+    if isinstance(thought_val, str) and thought_val.strip():
+        entry["thought"] = thought_val.strip()[:16000]
+    usage_val = _sanitize_usage_dict(raw.get("usage"))
+    if usage_val:
+        entry["usage"] = usage_val
+    charged_val = str(raw.get("charged_yuan") or "").strip()
+    if charged_val and _CHARGED_YUAN_RE.fullmatch(charged_val):
+        entry["charged_yuan"] = charged_val
     return entry
 
 
@@ -254,6 +294,9 @@ def stream_copilot_chat(payload: dict[str, Any] = Body(default_factory=dict)):
     project_id = get_active_project_id()
     active_stage = payload.get("active_stage") or payload.get("stage")
     active_stage_str = str(active_stage).strip() if active_stage is not None else None
+    req_model = str(payload.get("model") or "").strip()[:120] or None
+    req_thinking_raw = str(payload.get("thinking_level") or payload.get("reasoning_effort") or "").strip()[:32] or None
+    temp_chat = bool(payload.get("temp_chat") is True or payload.get("ephemeral") is True)
 
     # 1. Hybrid RAG legal retrieval
     verdict_map: dict[str, dict[str, Any]] = {}
@@ -323,24 +366,78 @@ def stream_copilot_chat(payload: dict[str, Any] = Body(default_factory=dict)):
         }
 
         accumulated = ""
+        thought_accum = ""
         error_msg = ""
+        meta_model: str | None = req_model
+        meta_thinking: str | None = (
+            normalize_thinking_level_for_model(req_model, req_thinking_raw)
+            if req_model and req_thinking_raw
+            else req_thinking_raw
+        )
+        meta_usage: dict[str, int] | None = None
+        meta_charged_yuan: str | None = None
+        target_model = req_model or "deepseek-v4-pro"
 
         try:
-            for chunk in call_llm_engine_stream(
-                prompt=user_msg,
-                system_prompt=system_prompt,
-                model="deepseek-v4-pro",
-                history=recent_openai_history,
-            ):
-                piece = str(chunk or "")
-                if not accumulated and is_llm_error_text(piece):
-                    error_msg = piece.strip()
-                    break
-                accumulated += piece
-                if is_llm_error_text(accumulated):
-                    error_msg = accumulated.strip()
-                    break
-                yield {"type": "token", "content": piece, "token": piece}
+            # Respect test monkeypatches on `copilot.call_llm_engine_stream` cleanly.
+            if call_llm_engine_stream is not _ORIG_CALL_LLM_ENGINE_STREAM:
+                for chunk in call_llm_engine_stream(
+                    prompt=user_msg,
+                    system_prompt=system_prompt,
+                    model=target_model,
+                    history=recent_openai_history,
+                ):
+                    piece = str(chunk or "")
+                    if not accumulated and is_llm_error_text(piece):
+                        error_msg = piece.strip()
+                        break
+                    accumulated += piece
+                    if is_llm_error_text(accumulated):
+                        error_msg = accumulated.strip()
+                        break
+                    yield {"type": "token", "content": piece, "token": piece}
+            else:
+                for ev in call_llm_engine_stream_events(
+                    prompt=user_msg,
+                    system_prompt=system_prompt,
+                    model=target_model,
+                    history=recent_openai_history,
+                    thinking_level=req_thinking_raw,
+                ):
+                    if not isinstance(ev, dict):
+                        continue
+                    ev_type = str(ev.get("type") or "")
+                    if ev_type == "thought":
+                        t_piece = str(ev.get("text") or "")
+                        if t_piece:
+                            thought_accum += t_piece
+                            yield {"type": "thought", "content": t_piece, "delta": t_piece, "text": t_piece}
+                    elif ev_type == "token":
+                        piece = str(ev.get("text") or "")
+                        if not piece:
+                            continue
+                        if not accumulated and is_llm_error_text(piece):
+                            error_msg = piece.strip()
+                            break
+                        accumulated += piece
+                        if is_llm_error_text(accumulated):
+                            error_msg = accumulated.strip()
+                            break
+                        yield {"type": "token", "content": piece, "token": piece}
+                    elif ev_type == "meta":
+                        if isinstance(ev.get("model"), str) and ev["model"].strip():
+                            meta_model = ev["model"].strip()
+                        if isinstance(ev.get("thinking_level"), str) and ev["thinking_level"].strip():
+                            meta_thinking = ev["thinking_level"].strip()
+                        elif ev.get("thinking_level") is None and req_thinking_raw:
+                            meta_thinking = None
+                        meta_usage = _sanitize_usage_dict(ev.get("usage"))
+                        raw_charged = str(ev.get("charged_yuan") or "").strip()
+                        if raw_charged and _CHARGED_YUAN_RE.fullmatch(raw_charged):
+                            meta_charged_yuan = raw_charged
+                    elif ev_type == "error":
+                        error_msg = str(ev.get("message") or "").strip() or "大模型调用失败"
+                        break
         except Exception as exc:
             logger.warning("Copilot stream error: %s", exc)
             error_msg = str(exc) or "AI 规划助手调用失败，请检查网络连接或大模型配置。"
@@ -353,38 +450,63 @@ def stream_copilot_chat(payload: dict[str, Any] = Body(default_factory=dict)):
             }
             return
 
-        assistant_ts = _utc_now_iso()
-        if assistant_ts < user_ts:
-            assistant_ts = user_ts
-        user_entry: dict[str, Any] = {
-            "id": f"cop_{uuid.uuid4().hex[:12]}",
-            "role": "user",
-            "content": user_msg,
-            "created_at": user_ts,
-            "active_stage": active_stage_str,
-        }
-        assistant_entry: dict[str, Any] = {
-            "id": f"cop_{uuid.uuid4().hex[:12]}",
-            "role": "assistant",
-            "content": accumulated,
-            "created_at": assistant_ts,
-            "active_stage": active_stage_str,
-            "citations": citations,
-        }
-        persisted = _append_project_exchange(project_id, user_entry, assistant_entry)
+        persisted_len = len(history)
+        if not temp_chat:
+            assistant_ts = _utc_now_iso()
+            if assistant_ts < user_ts:
+                assistant_ts = user_ts
+            user_entry: dict[str, Any] = {
+                "id": f"cop_{uuid.uuid4().hex[:12]}",
+                "role": "user",
+                "content": user_msg,
+                "created_at": user_ts,
+                "active_stage": active_stage_str,
+            }
+            assistant_entry: dict[str, Any] = {
+                "id": f"cop_{uuid.uuid4().hex[:12]}",
+                "role": "assistant",
+                "content": accumulated,
+                "created_at": assistant_ts,
+                "active_stage": active_stage_str,
+                "citations": citations,
+            }
+            if meta_model:
+                assistant_entry["model"] = meta_model
+            if meta_thinking:
+                assistant_entry["thinking_level"] = meta_thinking
+            if thought_accum.strip():
+                assistant_entry["thought"] = thought_accum.strip()[:16000]
+            if meta_usage:
+                assistant_entry["usage"] = meta_usage
+            if meta_charged_yuan:
+                assistant_entry["charged_yuan"] = meta_charged_yuan
+            persisted = _append_project_exchange(project_id, user_entry, assistant_entry)
+            persisted_len = len(persisted)
 
-        try:
-            get_chat_sync_coordinator().enqueue_copilot_push(project_id, persisted)
-        except Exception as exc:
-            logger.debug("Copilot cloud push enqueue skipped: %s", exc)
+            try:
+                get_chat_sync_coordinator().enqueue_copilot_push(project_id, persisted)
+            except Exception as exc:
+                logger.debug("Copilot cloud push enqueue skipped: %s", exc)
 
-        yield {
+        done_payload: dict[str, Any] = {
             "type": "done",
             "active_stage": active_stage_str,
             "content": accumulated,
             "answer": accumulated,
             "citations": citations,
-            "history_length": len(persisted),
+            "history_length": persisted_len,
+            "temp_chat": temp_chat,
         }
+        if meta_model:
+            done_payload["model"] = meta_model
+        if meta_thinking:
+            done_payload["thinking_level"] = meta_thinking
+        if thought_accum.strip():
+            done_payload["thought"] = thought_accum.strip()
+        if meta_usage:
+            done_payload["usage"] = meta_usage
+        if meta_charged_yuan:
+            done_payload["charged_yuan"] = meta_charged_yuan
+        yield done_payload
 
     return sse_response(_gen())

@@ -1,6 +1,7 @@
-import { Compass, Cpu, FileOutput, FolderPlus, House, Layers, Map, MessageSquare, PanelLeftClose, PanelLeftOpen, Search, Settings, Sparkles } from "lucide-react";
+import { Bot, Compass, Cpu, FileOutput, FolderPlus, House, Layers, Map, MessageSquare, PanelLeftClose, PanelLeftOpen, Search, Settings, Sparkles } from "lucide-react";
 import { useEffect, useState, type RefObject } from "react";
 import { listAgentSessions, type AgentSessionSummary } from "../../features/harness/agentClient";
+import { useLayoutStore } from "../../store/layoutStore";
 import { isMapStudio, NANO_TOOL, SHELL_STUDIOS, shellStudio, TASK_GROUPS } from "../../store/studioRegistry";
 import { useStudioStore } from "../../store/useStudioStore";
 import type { WorkstationSection } from "../../features/harness/workspaceState";
@@ -48,8 +49,9 @@ export function FloatingSidebar({
   width?: number;
 }) {
   const { activeProjectId, activeStudio, activeInspectorTab, sidebarCollapsed: compact, setSidebarCollapsed, navigateToStudio,
-    inspectorOpen, setInspectorOpen, setSettingsOpen, requestOpenHarness,
+    inspectorOpen, setInspectorOpen, setCopilotOpen, setSettingsOpen, requestOpenHarness,
     fusedPlots, fusedPlotsGeojson, lockedTargetPlot, loading } = useStudioStore();
+  const { shellMode, setActiveAuxTab } = useLayoutStore();
   const [recentSessions, setRecentSessions] = useState<AgentSessionSummary[]>([]);
   const [recentLoaded, setRecentLoaded] = useState(false);
   const [recentLoading, setRecentLoading] = useState(false);
@@ -88,6 +90,15 @@ export function FloatingSidebar({
     navigateToStudio(studio, task);
     const onCanvas = (studio === "site" && (task === "intake" || task === "documents")) || studio === "studio" || studio === "nano-banana";
     if (!onCanvas && !inspectorOpen) setInspectorOpen(true);
+  }
+
+  function openAiAssistant() {
+    if (shellMode === "docked") {
+      setActiveAuxTab("copilot");
+    } else {
+      setCopilotOpen(true);
+    }
+    window.dispatchEvent(new CustomEvent("ud:open-ai-kickoff"));
   }
 
   function launchHarness(section: WorkstationSection) {
@@ -172,7 +183,20 @@ export function FloatingSidebar({
         className="mt-1 w-full rounded-md py-1.5 text-xs text-[var(--accent)] hover:bg-black/5">
         {noPlots ? (!isDocked && compact ? "导入" : "去导入地块数据 →") : (!isDocked && compact ? "选地" : "去选择对比地块 →")}
       </button>}
-      <div role="group" aria-label="规划工作站" className="mt-2 border-t border-[var(--sep-hairline)] pt-2">
+      <div role="group" aria-label="AI 助手与规划工作站" className="mt-2 space-y-1 border-t border-[var(--sep-hairline)] pt-2">
+        <button
+          type="button"
+          data-testid="sidebar-ai-assistant"
+          aria-label="打开 AI 规划助手"
+          title="AI 规划助手 · 全流程工具编排与对话 (Ctrl+/)"
+          className={
+            "flex h-8 w-full items-center gap-2 rounded-[7px] border border-[var(--accent)]/20 bg-[var(--accent-tint)] px-2.5 text-[13px] font-semibold text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-white focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+          }
+          onClick={openAiAssistant}
+        >
+          <Bot size={16} aria-hidden="true" className="shrink-0" />
+          {showLabels && <span className="flex-1 truncate text-left">AI 规划助手</span>}
+        </button>
         <button
           type="button"
           data-testid="sidebar-harness-workstation"

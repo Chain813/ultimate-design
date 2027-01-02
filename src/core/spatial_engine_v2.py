@@ -871,6 +871,32 @@ class SpatialEngineV2:
                 [f"{city_name}·{site_name}研究红线", min_lon, min_lat, max_lon, max_lat, min_lon, min_lat, max_lon, max_lat],
             ).fetchall()
             self._normalize_geom_crs(conn, "boundary")
+            try:
+                b_rev = conn.execute(
+                    """
+                    SELECT md5(string_agg(sig, '' ORDER BY sig))
+                    FROM (SELECT md5(ST_AsWKB(geom)) AS sig FROM main.boundary)
+                    """
+                ).fetchone()[0]
+                conn.execute(
+                    "INSERT OR REPLACE INTO stage_bus VALUES ('00', 'layer_source_boundary', ?, ?)",
+                    [
+                        json.dumps(
+                            {
+                                "origin": "preset_seed",
+                                "file": f"preset_bbox:{city_name}_{site_name}",
+                                "city": city_name,
+                                "site_name": site_name,
+                                "count": 1,
+                                "revision": b_rev,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        time.time(),
+                    ],
+                ).fetchall()
+            except Exception as exc:
+                logger.debug("Preset seed boundary provenance stamp skipped: %s", exc)
 
             # Seed 2x2 editable starter planning plots inside the central 64% of the study boundary
             dlon = (max_lon - min_lon) * 0.32
@@ -1454,6 +1480,77 @@ class SpatialEngineV2:
         return self._load_or_create_table_from_parquet(conn, "water", pq_path, sql, [posix_src])
 
     @staticmethod
+    def _read_tabular_file(path: Path) -> pd.DataFrame:
+        """Read .csv, .xlsx, or .xls into a DataFrame with stripped column headers."""
+        suffix = path.suffix.lower()
+        if suffix in {".xlsx", ".xls"}:
+            engine_name = "openpyxl" if suffix == ".xlsx" else None
+            df = pd.read_excel(path, engine=engine_name)
+        else:
+            last_exc: Exception | None = None
+            df = None
+            for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk"):
+                try:
+                    df = pd.read_csv(path, encoding=enc)
+                    break
+                except UnicodeDecodeError as exc:
+                    last_exc = exc
+            if df is None:
+                raise ValueError(f"无法解码表格文件（请另存为 UTF-8 CSV 或 Excel .xlsx）：{last_exc}")
+        df.columns = [str(c).strip() for c in df.columns]
+        return df
+
+    @staticmethod
+    def _pick_col(col_map: dict[str, str], aliases: tuple[str, ...]) -> str | None:
+        for alias in aliases:
+            key = alias.strip().lower()
+            if key in col_map:
+                return col_map[key]
+        # Normalized fallback removing spaces / parentheses / units
+        norm_map = {re.sub(r"[\s()（）_\-/]+", "", k): v for k, v in col_map.items()}
+        for alias in aliases:
+            nkey = re.sub(r"[\s()（）_\-/]+", "", alias.strip().lower())
+            if nkey in norm_map:
+                return norm_map[nkey]
+        return None
+
+    @staticmethod
+    def _normalize_coord_system(coord_system: str | None) -> str:
+        raw = str(coord_system or "wgs84").strip().lower().replace("-", "").replace("_", "")
+        if raw in {"", "wgs84", "epsg4326", "4326", "gps"}:
+            return "wgs84"
+        if raw in {"gcj02", "gaode", "amap", "mars", "火星", "高德"}:
+            return "gcj02"
+        if raw in {"bd09", "baidu", "百度"}:
+            return "bd09"
+        raise ValueError(f"不支持的坐标系转换类型：{coord_system}（仅支持 wgs84 / gcj02 / bd09）。")
+
+    @classmethod
+    def _apply_coord_system_series(
+        cls,
+        lons: pd.Series,
+        lats: pd.Series,
+        coord_system: str | None,
+    ) -> tuple[pd.Series, pd.Series]:
+        cs = cls._normalize_coord_system(coord_system)
+        if cs == "wgs84":
+            return lons, lats
+        from src.utils.geo_transform import bd09_to_wgs84, gcj02_to_wgs84_safe
+
+        conv = gcj02_to_wgs84_safe if cs == "gcj02" else bd09_to_wgs84
+        out_lon: list[float] = []
+        out_lat: list[float] = []
+        for x, y in zip(lons.tolist(), lats.tolist()):
+            if pd.isna(x) or pd.isna(y):
+                out_lon.append(np.nan)
+                out_lat.append(np.nan)
+            else:
+                wx, wy = conv(float(x), float(y))
+                out_lon.append(float(wx))
+                out_lat.append(float(wy))
+        return pd.Series(out_lon, index=lons.index, dtype=float), pd.Series(out_lat, index=lats.index, dtype=float)
+
+    @staticmethod
     def _csv_lonlat(df, lon_col, lat_col, *, strict, optional=False):
         """Validate before any row filtering. Off-site WGS84 observations are legitimate."""
         lon = pd.to_numeric(df[lon_col], errors="coerce") if lon_col else pd.Series(np.nan, index=df.index)
@@ -1471,7 +1568,19 @@ class SpatialEngineV2:
                 )
         return lon, lat
 
-    def _ingest_poi(self, conn: duckdb.DuckDBPyConnection, pq_path: Path, custom_csv: Path | None = None) -> int:
+    _LON_ALIASES = ("lng", "lon", "longitude", "x", "经度", "东经", "经度(wgs84)", "经度_wgs84", "x坐标")
+    _LAT_ALIASES = ("lat", "latitude", "y", "纬度", "北纬", "纬度(wgs84)", "纬度_wgs84", "y坐标")
+    _NAME_ALIASES = ("name", "名称", "点位名", "点位名称", "设施名称", "站点名称", "poi名称", "标题")
+    _CAT_ALIASES = ("type", "category", "类别", "分类", "设施类别", "类型", "大类", "业态")
+    _ADDR_ALIASES = ("address", "地址", "详细地址", "位置")
+
+    def _ingest_poi(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        pq_path: Path,
+        custom_csv: Path | None = None,
+        coord_system: str | None = None,
+    ) -> int:
         cached = self._try_load_cached_table(conn, "poi", pq_path)
         if cached > 0:
             return cached
@@ -1481,25 +1590,27 @@ class SpatialEngineV2:
         for p in paths:
             if p and Path(p).exists():
                 try:
-                    dfs.append(pd.read_csv(p, encoding="utf-8-sig"))
+                    dfs.append(self._read_tabular_file(Path(p)))
                 except Exception:
-                    pass
+                    if custom_csv is not None:
+                        raise
         if not dfs:
             return 0
 
         df = pd.concat(dfs, ignore_index=True)
-        col_map = {str(c).lower(): c for c in df.columns}
-        lon_col = col_map.get("lng") or col_map.get("lon") or col_map.get("longitude")
-        lat_col = col_map.get("lat") or col_map.get("latitude")
-        name_col = col_map.get("name") or col_map.get("名称")
-        type_col = col_map.get("type") or col_map.get("category") or col_map.get("类别")
-        addr_col = col_map.get("address") or col_map.get("地址")
+        col_map = {str(c).strip().lower(): c for c in df.columns}
+        lon_col = self._pick_col(col_map, self._LON_ALIASES)
+        lat_col = self._pick_col(col_map, self._LAT_ALIASES)
+        name_col = self._pick_col(col_map, self._NAME_ALIASES)
+        type_col = self._pick_col(col_map, self._CAT_ALIASES)
+        addr_col = self._pick_col(col_map, self._ADDR_ALIASES)
 
         if not lon_col or not lat_col:
             if custom_csv is not None:
-                raise ValueError("缺少经纬度字段，请使用 lon/lng/longitude 和 lat/latitude。")
+                raise ValueError("缺少经纬度字段，请使用 经度/X/lon/lng 和 纬度/Y/lat。")
             return 0
         lons, lats = self._csv_lonlat(df, lon_col, lat_col, strict=custom_csv is not None)
+        lons, lats = self._apply_coord_system_series(lons, lats, coord_system)
 
         clean = pd.DataFrame({
             "name": df[name_col].fillna("POI点").astype(str) if name_col else "POI点",
@@ -1532,7 +1643,13 @@ class SpatialEngineV2:
         conn.unregister("_tmp_poi_df")
         return cnt
 
-    def _ingest_traffic(self, conn: duckdb.DuckDBPyConnection, pq_path: Path, custom_csv: Path | None = None) -> int:
+    def _ingest_traffic(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        pq_path: Path,
+        custom_csv: Path | None = None,
+        coord_system: str | None = None,
+    ) -> int:
         cached = self._try_load_cached_table(conn, "traffic", pq_path)
         if cached > 0:
             return cached
@@ -1540,20 +1657,21 @@ class SpatialEngineV2:
         src = custom_csv or Path(DATA_FILES["traffic"])
         if not src.exists():
             return 0
-        df = pd.read_csv(src, encoding="utf-8-sig")
-        col_map = {str(c).lower(): c for c in df.columns}
-        lon_col = col_map.get("lng") or col_map.get("lon") or col_map.get("longitude")
-        lat_col = col_map.get("lat") or col_map.get("latitude")
-        name_col = col_map.get("name")
-        type_col = col_map.get("type")
-        vol_col = col_map.get("volume") or col_map.get("flow")
-        cong_col = col_map.get("congestion")
+        df = self._read_tabular_file(src)
+        col_map = {str(c).strip().lower(): c for c in df.columns}
+        lon_col = self._pick_col(col_map, self._LON_ALIASES)
+        lat_col = self._pick_col(col_map, self._LAT_ALIASES)
+        name_col = self._pick_col(col_map, self._NAME_ALIASES)
+        type_col = self._pick_col(col_map, self._CAT_ALIASES)
+        vol_col = self._pick_col(col_map, ("volume", "flow", "流量", "交通量", "客流量", "车流量"))
+        cong_col = self._pick_col(col_map, ("congestion", "拥堵", "拥堵指数", "拥堵度"))
 
         if not lon_col or not lat_col:
             if custom_csv is not None:
-                raise ValueError("缺少经纬度字段，请使用 lon/lng/longitude 和 lat/latitude。")
+                raise ValueError("缺少经纬度字段，请使用 经度/X/lon/lng 和 纬度/Y/lat。")
             return 0
         lons, lats = self._csv_lonlat(df, lon_col, lat_col, strict=custom_csv is not None)
+        lons, lats = self._apply_coord_system_series(lons, lats, coord_system)
 
         n = len(df)
         volume = pd.to_numeric(df[vol_col], errors="coerce") if vol_col else pd.Series(np.nan, index=df.index)
@@ -1587,7 +1705,13 @@ class SpatialEngineV2:
         conn.unregister("_tmp_traffic_df")
         return cnt
 
-    def _ingest_gvi(self, conn: duckdb.DuckDBPyConnection, pq_path: Path, custom_csv: Path | None = None) -> int:
+    def _ingest_gvi(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        pq_path: Path,
+        custom_csv: Path | None = None,
+        coord_system: str | None = None,
+    ) -> int:
         cached = self._try_load_cached_table(conn, "gvi", pq_path)
         if cached > 0:
             return cached
@@ -1597,13 +1721,13 @@ class SpatialEngineV2:
         if not gvi_path.exists():
             return 0
 
-        df_gvi = pd.read_csv(gvi_path, encoding="utf-8-sig")
+        df_gvi = self._read_tabular_file(gvi_path)
         if "Folder" in df_gvi.columns and "ID" not in df_gvi.columns:
             df_gvi["ID"] = df_gvi["Folder"].astype(str).str.replace("Point_", "", regex=False)
             df_gvi["ID"] = pd.to_numeric(df_gvi["ID"], errors="coerce")
 
-        col_map = {str(c).lower(): c for c in df_gvi.columns}
-        has_coords = ("lng" in col_map or "lon" in col_map or "longitude" in col_map) and ("lat" in col_map or "latitude" in col_map)
+        col_map = {str(c).strip().lower(): c for c in df_gvi.columns}
+        has_coords = bool(self._pick_col(col_map, self._LON_ALIASES) and self._pick_col(col_map, self._LAT_ALIASES))
 
         if custom_csv is None and not has_coords and pts_path.exists() and "ID" in df_gvi.columns:
             try:
@@ -1614,26 +1738,26 @@ class SpatialEngineV2:
         else:
             df = df_gvi
 
-        col_map = {str(c).lower(): c for c in df.columns}
-        lon_col = col_map.get("lng") or col_map.get("lon") or col_map.get("longitude")
-        lat_col = col_map.get("lat") or col_map.get("latitude")
-        id_col = col_map.get("id") or col_map.get("point_id")
+        col_map = {str(c).strip().lower(): c for c in df.columns}
+        lon_col = self._pick_col(col_map, self._LON_ALIASES)
+        lat_col = self._pick_col(col_map, self._LAT_ALIASES)
+        id_col = self._pick_col(col_map, ("id", "point_id", "点位编号", "编号", "序号"))
         # GVI is in percentage points even below 1. Only an explicit ratio column
         # changes that contract; infer neither a unit nor a score from the value.
-        gvi_fields = [c for c in df.columns if str(c).lower() in {"gvi", "gvi_pct", "gvi_ratio"}]
+        gvi_fields = [c for c in df.columns if str(c).strip().lower() in {"gvi", "gvi_pct", "gvi_ratio", "绿视率", "绿视率(%)"}]
         if len(gvi_fields) > 1:
             raise ValueError("请仅保留一个绿视率字段：GVI 或 GVI_pct（百分数），或 GVI_ratio（0–1 比例）。")
         gvi = pd.Series(np.nan, index=df.index)
         if gvi_fields:
             field = gvi_fields[0]
             gvi = pd.to_numeric(df[field], errors="coerce")
-            if str(field).lower() == "gvi_ratio":
+            if str(field).strip().lower() == "gvi_ratio":
                 gvi = gvi * 100
             gvi = gvi.where(gvi.between(0, 100))
-        svf_col = col_map.get("svf")
-        enc_col = col_map.get("enclosure")
-        clu_col = col_map.get("clutter")
-        bvi_col = col_map.get("building") or col_map.get("bvi")
+        svf_col = self._pick_col(col_map, ("svf", "天空开敞度", "天空视角"))
+        enc_col = self._pick_col(col_map, ("enclosure", "围合度"))
+        clu_col = self._pick_col(col_map, ("clutter", "杂乱度"))
+        bvi_col = self._pick_col(col_map, ("building", "bvi", "建筑界面率"))
 
         n = len(df)
         if n == 0:
@@ -1641,6 +1765,7 @@ class SpatialEngineV2:
 
         if lon_col and lat_col:
             lons, lats = self._csv_lonlat(df, lon_col, lat_col, strict=custom_csv is not None)
+            lons, lats = self._apply_coord_system_series(lons, lats, coord_system)
         else:
             raise ValueError("缺少绿视率采样点经纬度，无法将数据定位到当前工程。")
 
@@ -1676,7 +1801,13 @@ class SpatialEngineV2:
         conn.unregister("_tmp_gvi_df")
         return cnt
 
-    def _ingest_nlp(self, conn: duckdb.DuckDBPyConnection, pq_path: Path, custom_csv: Path | None = None) -> int:
+    def _ingest_nlp(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        pq_path: Path,
+        custom_csv: Path | None = None,
+        coord_system: str | None = None,
+    ) -> int:
         cached = self._try_load_cached_table(conn, "nlp", pq_path)
         if cached > 0:
             return cached
@@ -1685,18 +1816,18 @@ class SpatialEngineV2:
         if not src.exists():
             return 0
 
-        df = pd.read_csv(src, encoding="utf-8-sig")
+        df = self._read_tabular_file(src)
         n = len(df)
         if n == 0:
             return 0
 
-        col_map = {str(c).lower(): c for c in df.columns}
-        text_col = col_map.get("text") or col_map.get("评论") or col_map.get("内容")
-        kw_col = col_map.get("keyword") or col_map.get("topic")
-        src_col = col_map.get("source")
-        score_col = col_map.get("score") or col_map.get("sentiment")
-        lon_col = col_map.get("lng") or col_map.get("lon") or col_map.get("longitude")
-        lat_col = col_map.get("lat") or col_map.get("latitude")
+        col_map = {str(c).strip().lower(): c for c in df.columns}
+        text_col = self._pick_col(col_map, ("text", "评论", "内容", "评论内容", "文本", "留言"))
+        kw_col = self._pick_col(col_map, ("keyword", "topic", "关键词", "主题", "标签"))
+        src_col = self._pick_col(col_map, ("source", "来源", "平台"))
+        score_col = self._pick_col(col_map, ("score", "sentiment", "情感分", "评分", "情感得分"))
+        lon_col = self._pick_col(col_map, self._LON_ALIASES)
+        lat_col = self._pick_col(col_map, self._LAT_ALIASES)
 
         texts = df[text_col].fillna("").astype(str).tolist() if text_col else [""] * n
         if score_col:
@@ -1707,6 +1838,7 @@ class SpatialEngineV2:
 
         # Unlocated documents can inform aggregate sentiment but must never create fake points.
         lons, lats = self._csv_lonlat(df, lon_col, lat_col, strict=custom_csv is not None, optional=True)
+        lons, lats = self._apply_coord_system_series(lons, lats, coord_system)
 
         clean = pd.DataFrame({
             "doc_id": np.arange(1, n + 1, dtype=np.int32),
@@ -3746,10 +3878,16 @@ class SpatialEngineV2:
         file_path: str | Path,
         project_id: str | None = None,
         source_crs: str | None = None,
+        coord_system: str | None = None,
     ) -> dict[str, Any]:
         """Ingest a local vector or tabular file into the project's DuckDB workspace without modifying data/gis/."""
         clean_layer = (layer_type or "").strip().lower()
-        return self.ingest_local_layers({clean_layer: Path(file_path)}, project_id, source_crs)[clean_layer]
+        return self.ingest_local_layers(
+            {clean_layer: Path(file_path)},
+            project_id,
+            source_crs,
+            coord_system=coord_system,
+        )[clean_layer]
 
     def ingest_local_layers(
         self,
@@ -3758,6 +3896,7 @@ class SpatialEngineV2:
         source_crs: str | None = None,
         check_cancelled: Callable[[], None] | None = None,
         before_commit: Callable[[], None] | None = None,
+        coord_system: str | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Validate and replace a batch of project layers together."""
         vector_readers = {
@@ -3788,7 +3927,9 @@ class SpatialEngineV2:
 
             with TemporaryDirectory(prefix="ingest-", dir=raw_dir) as staging:
                 normalized_sources = {
-                    layer: self._normalize_import_source(source, layer, Path(staging), source_crs)
+                    layer: self._normalize_import_source(
+                        source, layer, Path(staging), source_crs, coord_system=coord_system
+                    )
                     if layer in vector_readers else source
                     for layer, source in sources.items()
                 }
@@ -3809,7 +3950,9 @@ class SpatialEngineV2:
                         if layer in vector_readers:
                             cnt = vector_readers[layer](conn, source, staged_parquet)
                         else:
-                            cnt = csv_readers[layer](conn, staged_parquet, custom_csv=source)
+                            cnt = csv_readers[layer](
+                                conn, staged_parquet, custom_csv=source, coord_system=coord_system
+                            )
                         if cnt == 0:
                             raise ValueError(f"{layer} 图层没有可入库的有效记录。")
                         info = {"file": sources[layer].name, "count": cnt}
@@ -3915,13 +4058,256 @@ class SpatialEngineV2:
         return count
 
     @staticmethod
-    def _normalize_import_source(source: Path, layer: str, staging: Path, source_crs: str | None) -> Path:
+    def _parse_kml_placemarks_to_gdf(kml_bytes: bytes):
+        """Parse KML Placemark Point/LineString/Polygon/MultiGeometry via stdlib ElementTree."""
+        import xml.etree.ElementTree as ET
+        import geopandas as gpd
+        from shapely.geometry import (
+            LineString,
+            MultiLineString,
+            MultiPoint,
+            MultiPolygon,
+            Point,
+            Polygon,
+        )
+
+        def _strip_ns(tag: str) -> str:
+            return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+        def _parse_coord_text(raw_text: str | None) -> list[tuple[float, float]]:
+            pts: list[tuple[float, float]] = []
+            for token in (raw_text or "").strip().split():
+                parts = token.split(",")
+                if len(parts) >= 2:
+                    try:
+                        lon = float(parts[0])
+                        lat = float(parts[1])
+                        if math.isfinite(lon) and math.isfinite(lat):
+                            pts.append((lon, lat))
+                    except ValueError:
+                        continue
+            return pts
+
+        def _extract_geoms(elem: ET.Element) -> list[Any]:
+            tag = _strip_ns(elem.tag)
+            if tag == "Point":
+                for child in elem.iter():
+                    if _strip_ns(child.tag) == "coordinates":
+                        pts = _parse_coord_text(child.text)
+                        if pts:
+                            return [Point(pts[0])]
+                return []
+            if tag == "LineString":
+                for child in elem.iter():
+                    if _strip_ns(child.tag) == "coordinates":
+                        pts = _parse_coord_text(child.text)
+                        if len(pts) >= 2:
+                            return [LineString(pts)]
+                return []
+            if tag == "Polygon":
+                outer: list[tuple[float, float]] | None = None
+                holes: list[list[tuple[float, float]]] = []
+                for child in elem:
+                    ctag = _strip_ns(child.tag)
+                    if ctag == "outerBoundaryIs":
+                        for sub in child.iter():
+                            if _strip_ns(sub.tag) == "coordinates":
+                                pts = _parse_coord_text(sub.text)
+                                if len(pts) >= 3:
+                                    if pts[0] != pts[-1]:
+                                        pts.append(pts[0])
+                                    outer = pts
+                                break
+                    elif ctag == "innerBoundaryIs":
+                        for sub in child.iter():
+                            if _strip_ns(sub.tag) == "coordinates":
+                                pts = _parse_coord_text(sub.text)
+                                if len(pts) >= 3:
+                                    if pts[0] != pts[-1]:
+                                        pts.append(pts[0])
+                                    holes.append(pts)
+                                break
+                if outer and len(outer) >= 4:
+                    poly = Polygon(outer, holes)
+                    if not poly.is_valid:
+                        poly = poly.buffer(0)
+                    if not poly.is_empty:
+                        return [poly]
+                return []
+            if tag == "MultiGeometry":
+                collected: list[Any] = []
+                for child in elem:
+                    collected.extend(_extract_geoms(child))
+                if not collected:
+                    return []
+                gtypes = {g.geom_type for g in collected}
+                if gtypes <= {"Polygon", "MultiPolygon"}:
+                    polys: list[Polygon] = []
+                    for g in collected:
+                        polys.extend(list(g.geoms) if g.geom_type == "MultiPolygon" else [g])
+                    return [MultiPolygon(polys) if len(polys) > 1 else polys[0]]
+                if gtypes <= {"LineString", "MultiLineString"}:
+                    lines: list[LineString] = []
+                    for g in collected:
+                        lines.extend(list(g.geoms) if g.geom_type == "MultiLineString" else [g])
+                    return [MultiLineString(lines) if len(lines) > 1 else lines[0]]
+                if gtypes <= {"Point", "MultiPoint"}:
+                    points: list[Point] = []
+                    for g in collected:
+                        points.extend(list(g.geoms) if g.geom_type == "MultiPoint" else [g])
+                    return [MultiPoint(points) if len(points) > 1 else points[0]]
+                return collected
+            return []
+
+        root = ET.fromstring(kml_bytes)
+        records: list[dict[str, Any]] = []
+        geometries: list[Any] = []
+        for elem in root.iter():
+            if _strip_ns(elem.tag) != "Placemark":
+                continue
+            name_val = ""
+            desc_val = ""
+            pm_geoms: list[Any] = []
+            for child in elem:
+                ctag = _strip_ns(child.tag)
+                if ctag == "name" and child.text:
+                    name_val = child.text.strip()
+                elif ctag == "description" and child.text:
+                    desc_val = child.text.strip()
+                elif ctag in {"Point", "LineString", "Polygon", "MultiGeometry"}:
+                    pm_geoms.extend(_extract_geoms(child))
+            for g in pm_geoms:
+                records.append({"name": name_val or f"KML要素_{len(records) + 1}", "description": desc_val})
+                geometries.append(g)
+        if not geometries:
+            return gpd.GeoDataFrame({"name": [], "description": []}, geometry=[], crs="EPSG:4326")
+        return gpd.GeoDataFrame(records, geometry=geometries, crs="EPSG:4326")
+
+    @classmethod
+    def _read_kml_or_kmz(cls, source: Path, staging: Path):
+        import geopandas as gpd
+
+        kml_path = source
+        if source.suffix.lower() == ".kmz":
+            from src.utils.safe_zip import safe_extract_zip
+
+            kmz_dir = staging / "kmz_unpacked"
+            kmz_dir.mkdir(parents=True, exist_ok=True)
+            safe_extract_zip(source, kmz_dir)
+            kml_files = sorted(p for p in kmz_dir.rglob("*") if p.is_file() and p.suffix.lower() == ".kml")
+            if not kml_files:
+                raise ValueError("KMZ 压缩包内未找到 .kml 矢量文件。")
+            kml_path = kml_files[0]
+
+        data = None
+        try:
+            data = gpd.read_file(kml_path)
+            if data is not None and not data.empty:
+                from shapely import force_2d
+
+                data = data.copy()
+                data["geometry"] = data.geometry.apply(lambda g: force_2d(g) if g is not None else None)
+                if data.crs is None:
+                    data = data.set_crs("EPSG:4326")
+        except Exception:
+            data = None
+
+        if data is None or data.empty:
+            data = cls._parse_kml_placemarks_to_gdf(kml_path.read_bytes())
+        if data.empty:
+            raise ValueError("KML/KMZ 文件中未解析到有效的点/线/面要素。")
+        return data
+
+    @staticmethod
+    def _read_dxf_vector(source: Path, layer: str, source_crs: str | None):
+        import geopandas as gpd
+        from shapely.geometry import shape
+
+        from desktop.backend.harness_modeling.cad_dxf import import_and_audit_dxf
+
+        audit = import_and_audit_dxf(source.read_bytes(), filename=source.name, source_crs=source_crs)
+        if audit.get("status") == "blocked":
+            raise ValueError(str(audit.get("guidance") or "DXF 解析失败，请先另存为 AutoCAD 2010 DXF。"))
+
+        overlay_fc = audit.get("overlay_geojson") or {}
+        preview_fc = audit.get("preview_geojson") or {}
+        feats = list(overlay_fc.get("features") or [])
+        crs_val: str | None = "EPSG:4326" if feats else None
+
+        if not feats:
+            feats = list(preview_fc.get("features") or [])
+            if not feats:
+                raise ValueError("DXF 文件中未检测到有效的闭合多段线或线段要素。")
+            crs_val = source_crs.strip() if isinstance(source_crs, str) and source_crs.strip() else None
+            if crs_val is None and audit.get("coord_diag") == "degrees_wgs84_suspected":
+                crs_val = "EPSG:4326"
+
+        want_poly = layer in {"boundary", "plots", "buildings", "landuse"}
+        want_line = layer in {"roads", "rails"}
+        rows: list[dict[str, Any]] = []
+        geoms: list[Any] = []
+        for idx, feat in enumerate(feats):
+            g_raw = feat.get("geometry")
+            if not g_raw:
+                continue
+            geom = shape(g_raw)
+            if geom.is_empty:
+                continue
+            if want_poly and geom.geom_type not in {"Polygon", "MultiPolygon"}:
+                continue
+            if want_line and geom.geom_type not in {"LineString", "MultiLineString"}:
+                continue
+            props = dict(feat.get("properties") or {})
+            name_val = str(props.get("name") or props.get("dxf_layer") or f"{layer}_{idx + 1}")
+            rows.append({"name": name_val, "dxf_layer": str(props.get("dxf_layer") or "0")})
+            geoms.append(geom)
+
+        if not geoms:
+            expected_zh = "闭合多边形" if want_poly else ("线段/多段线" if want_line else "矢量要素")
+            raise ValueError(f"DXF 中未找到适用于「{layer}」图层的{expected_zh}。")
+        return gpd.GeoDataFrame(rows, geometry=geoms, crs=crs_val)
+
+    @classmethod
+    def _apply_coord_system_gdf(cls, gdf, coord_system: str | None):
+        cs = cls._normalize_coord_system(coord_system)
+        if cs == "wgs84":
+            return gdf
+        from shapely.ops import transform as shapely_transform
+        from src.utils.geo_transform import bd09_to_wgs84, gcj02_to_wgs84_safe
+
+        conv = gcj02_to_wgs84_safe if cs == "gcj02" else bd09_to_wgs84
+
+        def _tx(x, y, z=None):
+            if hasattr(x, "__iter__"):
+                xs, ys = [], []
+                for xi, yi in zip(x, y):
+                    wx, wy = conv(float(xi), float(yi))
+                    xs.append(wx)
+                    ys.append(wy)
+                return (xs, ys) if z is None else (xs, ys, z)
+            wx, wy = conv(float(x), float(y))
+            return (wx, wy) if z is None else (wx, wy, z)
+
+        out = gdf.copy()
+        out["geometry"] = out.geometry.apply(lambda g: shapely_transform(_tx, g) if g is not None and not g.is_empty else g)
+        return out
+
+    @classmethod
+    def _normalize_import_source(
+        cls,
+        source: Path,
+        layer: str,
+        staging: Path,
+        source_crs: str | None,
+        coord_system: str | None = None,
+    ) -> Path:
         import geopandas as gpd
 
         try:
             from pyproj import CRS
 
-            if source.suffix.lower() == ".gpkg":
+            suffix = source.suffix.lower()
+            if suffix == ".gpkg":
                 import pyogrio
 
                 # GDAL otherwise reads the first layer and only logs a warning.
@@ -3932,6 +4318,10 @@ class SpatialEngineV2:
                 if len(layers) != 1:
                     raise ValueError(f"此 GPKG 有 {len(layers)} 个空间图层。请将目标图层单独导出后再导入。")
                 data = gpd.read_file(source, layer=layers[0])
+            elif suffix in {".kml", ".kmz"}:
+                data = cls._read_kml_or_kmz(source, staging)
+            elif suffix == ".dxf":
+                data = cls._read_dxf_vector(source, layer, source_crs)
             else:
                 data = gpd.read_file(source)
             # A one-file hint may supply a missing CRS, never redefine a tagged dataset.
@@ -3943,10 +4333,12 @@ class SpatialEngineV2:
                 if data.crs is None:
                     data = data.set_crs(hint)
                 elif not CRS.from_user_input(data.crs).equals(hint, ignore_axis_order=True):
-                    raise ValueError("文件自带坐标系与手填值冲突，未替换图层。请清空手填值后重新导入。")
+                    if suffix != ".dxf":
+                        raise ValueError("文件自带坐标系与手填值冲突，未替换图层。请清空手填值后重新导入。")
             if data.crs is None:
                 raise ValueError("文件缺少坐标系。请在图层导入面板选择对应图层，填写本次源坐标系后重新选取文件。")
             data = data.to_crs("EPSG:4326")
+            data = cls._apply_coord_system_gdf(data, coord_system)
             if data.empty or not (data.geometry.is_valid & ~data.geometry.is_empty & data.geometry.notna()).all():
                 raise ValueError("图层为空或含无效几何，请检查自相交、空几何等问题。")
             x0, y0, x1, y1 = data.total_bounds

@@ -31,8 +31,28 @@ _CONTEXT_BYTES = 12_000
 _MAX_PROMPT_BYTES = 24_000
 _INTENTS = ("improve_walkability", "preserve_existing", "review_public_space")
 _RELAY_HOSTS = ("draw.239020.xyz", "draw.jiyan.ink")
-_RELAY_MODELS = ("deepseek-flash", "gemini-helium", "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen")
-_RELAY_MODEL_ALIASES = {"gemini-4-hydrogen": "gemini-helium"}
+_RELAY_MODELS = (
+    "deepseek-flash",
+    "gemini-helium",
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.1-pro-preview",
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash-lite",
+    "gemini-4-hydrogen",
+)
+_RELAY_MODEL_ALIASES = {
+    "gemini-4-hydrogen": "gemini-helium",
+    "gemini-2.5-pro": "gemini-3.8-flash",
+    "gemini-3.7-flash": "gemini-3.8-flash",
+    "gemini-3.5-flash": "gemini-3.6-flash",
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite-preview": "gemini-3.1-flash-lite",
+}
 _DEEPSEEK_HOST = "api.deepseek.com"
 _DEEPSEEK_PATH = "/chat/completions"
 _DEEPSEEK_MODEL = "deepseek-chat"

@@ -6,6 +6,7 @@ import {
   AGENT_MODEL_OPTIONS,
   AGENT_PERMISSION_OPTIONS,
   AGENT_PROVIDER_OPTIONS,
+  DEFAULT_AGENT_MODE,
   DEFAULT_AGENT_MODEL,
   agentStatusMeta,
   appendUserGoalToState,
@@ -23,6 +24,7 @@ import {
   reduceAgentStreamEvent,
   riskBadgeMeta,
   supportsVisionModel,
+  takePendingAgentPrompt,
 } from "../src/features/harness/agentLogic.ts";
 
 test("L5-A provider & model options strictly exclude ollama_local and default to gemini-helium", () => {
@@ -90,16 +92,17 @@ test("risk badges, guard labels, status meta, and cost meter format accurately",
   assert.equal(agentStatusMeta("completed").label, "已完成");
 
   const m0 = formatAgentCostMeter(0, 0);
-  assert.equal(m0.display, "0 tok · ¥0.0000");
+  assert.equal(m0.display, "0 tokens · ¥0.0000");
   assert.equal(m0.overSoftBudget, false);
 
   const m1 = formatAgentCostMeter(12450.6, 0.08124, 0.05);
   assert.equal(m1.tokensText, "12,451");
   assert.equal(m1.costText, "¥0.0812");
+  assert.equal(m1.display, "12,451 tokens · ¥0.0812");
   assert.equal(m1.overSoftBudget, true);
 
   const mMissing = formatAgentCostMeter(null, undefined);
-  assert.equal(mMissing.display, "0 tok · ¥0.0000");
+  assert.equal(mMissing.display, "0 tokens · ¥0.0000");
 });
 
 test("SSE reducer handles full autonomous turn lifecycle including approval, overlay, compaction, and soft pause", () => {
@@ -254,6 +257,115 @@ test("mergeAgentOverlays deduplicates by feature_ref and countLoadedTools counts
   );
   assert.deepEqual(counts, { loadedCount: 8, totalCount: 37 });
   assert.equal(packDisplayName("pack_statutory"), "法定校核");
+});
+
+import {
+  formatTurnStepSummary,
+  normalizeAgentTurns,
+} from "../src/features/harness/turnTimeline.ts";
+
+test("ui_action and interactive_card SSE events reduce cleanly and normalize into turns", () => {
+  let state = appendUserGoalToState(createInitialAgentStreamState(), "帮我从零开始长春片区规划");
+  state = reduceAgentStreamEvent(state, {
+    type: "ui_action",
+    data: {
+      action_id: "act-draw-1",
+      kind: "open_redline_drawer",
+      label: "在地图上绘制红线",
+      primary: true,
+      params: { zoom: 15 },
+    },
+  });
+  // Duplicate action_id should be ignored
+  state = reduceAgentStreamEvent(state, {
+    type: "ui_action",
+    data: {
+      action_id: "act-draw-1",
+      kind: "open_redline_drawer",
+      label: "在地图上绘制红线",
+    },
+  });
+  // Invalid kind should be ignored
+  state = reduceAgentStreamEvent(state, {
+    type: "ui_action",
+    data: { kind: "arbitrary_exec", label: "无效动作" },
+  });
+  state = reduceAgentStreamEvent(state, {
+    type: "interactive_card",
+    data: {
+      card_id: "card-m1",
+      card_type: "prerequisite_blocker",
+      severity: "warning",
+      title: "尚未划定研究红线",
+      summary: "请先在地图上绘制红线或导入 DXF/SHP 边界文件。",
+      missing_milestone: "M1_REDLINE_VERIFIED",
+      actions: [
+        { kind: "open_redline_drawer", label: "在地图上画红线", primary: true },
+        { kind: "import_layer", label: "导入边界文件", params: { layer: "boundary" } },
+      ],
+    },
+  });
+  // Duplicate card_id should be ignored
+  state = reduceAgentStreamEvent(state, {
+    type: "interactive_card",
+    data: {
+      card_id: "card-m1",
+      title: "尚未划定研究红线",
+      summary: "重复卡片",
+      actions: [],
+    },
+  });
+
+  const turns = normalizeAgentTurns(state);
+  assert.equal(turns.length, 1);
+  const uiActions = turns[0].events.filter((e) => e.type === "ui_action");
+  const cards = turns[0].events.filter((e) => e.type === "interactive_card");
+  assert.equal(uiActions.length, 1);
+  assert.equal(cards.length, 1);
+  if (uiActions[0].type === "ui_action") {
+    assert.equal(uiActions[0].action.kind, "open_redline_drawer");
+    assert.equal(uiActions[0].action.primary, true);
+  }
+  if (cards[0].type === "interactive_card") {
+    assert.equal(cards[0].card.title, "尚未划定研究红线");
+    assert.equal(cards[0].card.actions.length, 2);
+  }
+  assert.equal(riskBadgeMeta("workspace_write").label, "工程写入");
+  assert.equal(packDisplayName("pack_workspace_bootstrap"), "工程建库");
+  assert.ok(formatTurnStepSummary(turns[0]).length > 0);
+});
+
+test("DEFAULT_AGENT_MODE is general and takePendingAgentPrompt queues prompts until pane is active and idle", () => {
+  assert.equal(DEFAULT_AGENT_MODE, "general");
+
+  const queued = { text: "  请根据红线拉取周边 OSM 底图  ", nonce: 42 };
+  // Held while pane is inactive (e.g. click came from Inspector/Overview before mount/tab switch)
+  assert.equal(
+    takePendingAgentPrompt(queued, { active: false, streaming: false, busy: false, lastConsumedNonce: null }),
+    null,
+  );
+  // Held while streaming or busy
+  assert.equal(
+    takePendingAgentPrompt(queued, { active: true, streaming: true, busy: false, lastConsumedNonce: null }),
+    null,
+  );
+  assert.equal(
+    takePendingAgentPrompt(queued, { active: true, streaming: false, busy: true, lastConsumedNonce: null }),
+    null,
+  );
+  // Drained once active and idle
+  const consumed = takePendingAgentPrompt(queued, {
+    active: true,
+    streaming: false,
+    busy: false,
+    lastConsumedNonce: null,
+  });
+  assert.deepEqual(consumed, { text: "请根据红线拉取周边 OSM 底图", nonce: 42 });
+  // Never double-submitted for the same nonce
+  assert.equal(
+    takePendingAgentPrompt(queued, { active: true, streaming: false, busy: false, lastConsumedNonce: 42 }),
+    null,
+  );
 });
 
 test("hydrateAgentStreamStateFromSession restores messages, tool calls, approvals, and overlays", () => {

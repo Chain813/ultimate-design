@@ -189,6 +189,7 @@ async function mountWithBridge(t, { withElectronCloseBridge = true } = {}) {
     {
       zustand: dep("zustand"),
       "./studioRegistry": loadTs("store/studioRegistry.ts"),
+      "./layoutStore": { useLayoutStore: { getState: () => ({ setAuxOpen() {}, setActiveAuxTab() {}, openAuxTab() {} }) } },
       "../services/apiClient": api,
     },
     win,
@@ -211,11 +212,13 @@ async function mountWithBridge(t, { withElectronCloseBridge = true } = {}) {
       extractUrlOrigin: (url) => { try { return new URL(url).origin; } catch { return ""; } },
       trapFocusOnKeyDown() {},
     },
+    "../../utils/textModelCatalog": loadTs("utils/textModelCatalog.ts"),
     "../../store/updateState": {
       useUpdateState: () => ({}),
       updateMonitor: { refresh: async () => ({}) },
     },
     "./UrbanDrawLedger": { UrbanDrawLedger: "ledger" },
+    "./HarnessLedgerSection": { HarnessLedgerSection: () => null },
     "../ui": { AppleButton: "button" },
     "./settingsDraft": loadTs("components/shell/settingsDraft.ts"),
   };

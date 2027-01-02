@@ -64,8 +64,8 @@ export interface ResponsiveGridMetrics {
 
 export function createDefaultAuxTabs(): AuxTab[] {
   return [
-    { id: "inspector", kind: "inspector", title: "属性检查器", closable: false },
     { id: "copilot", kind: "copilot", title: "AI 助手", closable: false },
+    { id: "inspector", kind: "inspector", title: "属性检查器", closable: false },
   ];
 }
 
@@ -81,7 +81,7 @@ export function createDefaultLayoutSnapshot(): ProjectLayoutSnapshot {
     auxOpen: true,
     auxWidth: AUX_DEFAULT_WIDTH,
     lastExpandedAuxWidth: AUX_DEFAULT_WIDTH,
-    activeAuxTabId: "inspector",
+    activeAuxTabId: "copilot",
     auxTabs: createDefaultAuxTabs(),
     mainMaximized: false,
   };
@@ -112,7 +112,7 @@ function sanitizeAuxTabs(raw: unknown): AuxTab[] {
       ...(typeof candidate.artifactId === "string" && candidate.artifactId ? { artifactId: candidate.artifactId } : {}),
     });
   }
-  for (const base of defaults) {
+  for (const base of [...defaults].reverse()) {
     if (!seen.has(base.id)) cleaned.unshift(base);
   }
   return cleaned;
@@ -359,6 +359,7 @@ export interface LayoutStoreState extends ProjectLayoutSnapshot {
   setMainMaximized: (maximized: boolean) => void;
   toggleMainMaximized: () => void;
   ensureSplitVisible: () => void;
+  ensureMapVisible: () => void;
   resetSplit: (target: SplitTarget) => void;
 }
 
@@ -613,7 +614,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
         if (!target || !target.closable) return {};
         const auxTabs = s.auxTabs.filter((item) => item.id !== tabId);
         const activeAuxTabId =
-          s.activeAuxTabId === tabId ? auxTabs[auxTabs.length - 1]?.id ?? "inspector" : s.activeAuxTabId;
+          s.activeAuxTabId === tabId ? auxTabs[auxTabs.length - 1]?.id ?? "copilot" : s.activeAuxTabId;
         return { auxTabs, activeAuxTabId };
       }, true),
 
@@ -634,6 +635,19 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
           preset: "balanced",
           mainMaximized: false,
           centerMapRatio: clamp(s.lastExpandedMapRatio, CENTER_MAP_MIN_RATIO, CENTER_MAP_MAX_RATIO),
+        };
+      }, true),
+
+    ensureMapVisible: () =>
+      commit((s) => {
+        if (s.preset !== "tool" && s.centerMapRatio > 0 && !s.mainMaximized) return {};
+        return {
+          preset: s.preset === "tool" || s.centerMapRatio <= 0 ? "balanced" : s.preset,
+          mainMaximized: false,
+          centerMapRatio:
+            s.preset === "tool" || s.centerMapRatio <= 0
+              ? clamp(s.lastExpandedMapRatio, CENTER_MAP_MIN_RATIO, CENTER_MAP_MAX_RATIO)
+              : s.centerMapRatio,
         };
       }, true),
 

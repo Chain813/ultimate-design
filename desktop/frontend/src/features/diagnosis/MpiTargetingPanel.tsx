@@ -1,4 +1,5 @@
 import { ArrowRight, RotateCcw, Target } from "lucide-react";
+import { ActionableBlockerCard } from "../../components/ui/ActionableBlockerCard";
 import { AppleButton } from "../../components/ui/AppleButton";
 import { InspectorSection } from "../../components/ui/InspectorSection";
 import {
@@ -213,7 +214,15 @@ export function MpiTargetingPanel({ model }: { model: SurveyWorkspaceModel }) {
               {isActiveLocked && <ArrowRight size={13} />}
             </AppleButton>
           ) : (
-            <p className="text-xs text-[var(--label-secondary)]">请在地图或下方列表中选择地块。</p>
+            <ActionableBlockerCard
+              severity="info"
+              compact
+              message="请在地图或下方列表中选择一个地块；若尚未建立地块，可手绘地块或导入图层。"
+              actions={[
+                { kind: "open_plot_drawer", label: "手绘规划地块", primary: true },
+                { kind: "open_redline_drawer", label: "绘制红线" },
+              ]}
+            />
           )}
           {designError && !isActiveLocked && (
             <p role="alert" className="text-xs text-rose-700">未能设置设计地块，请检查工程后重试。</p>
@@ -236,26 +245,26 @@ export function MpiTargetingPanel({ model }: { model: SurveyWorkspaceModel }) {
             ))}
           </div>
         ) : rankedPlots.length === 0 ? (
-          <div className="apple-inset-group space-y-2.5 p-4 text-center">
-            <div className="text-[12.5px] font-semibold text-[var(--label-primary)]">
-              当前工程暂无地块融合数据
-            </div>
-            <p className="text-[11.5px] leading-relaxed text-[var(--label-secondary)]">
-              前往「基地建库」导入自定义矢量，或恢复默认示范工程。
-            </p>
-            <div className="flex justify-center gap-2">
-              <AppleButton
-                size="sm"
-                variant="tinted"
-                onClick={() => setActiveSubTab("assets" as StudioSubTab)}
-              >
-                导入矢量
-              </AppleButton>
-              <AppleButton size="sm" variant="bordered" onClick={handleRestoreDefault}>
-                恢复示范
-              </AppleButton>
-            </div>
-          </div>
+          <ActionableBlockerCard
+            severity="warning"
+            compact
+            title="当前工程暂无地块融合数据"
+            message="可直接在地图上手绘规划地块、导入地块/红线矢量，或一键加载长春示范工程。"
+            actions={[
+              { kind: "open_plot_drawer", label: "手绘地块", primary: true },
+              {
+                kind: "import_layer",
+                label: "导入地块矢量",
+                params: { layer: "plots" },
+                onClick: () => setActiveSubTab("assets" as StudioSubTab),
+              },
+              {
+                kind: "load_demo_case",
+                label: "恢复示范",
+                onClick: () => void handleRestoreDefault(),
+              },
+            ]}
+          />
         ) : (
           <ul className="max-h-60 divide-y divide-[var(--sep-hairline)] overflow-y-auto rounded-[10px] border border-[var(--sep-hairline)] bg-[var(--surface-paper)] ud-tabular">
             {rankedPlots.map((plot, idx) => {

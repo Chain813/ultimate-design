@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { buildApiUrl, ensureRuntimeInitialized, getSessionToken } from "../../services/apiClient";
 import { useStudioStore } from "../../store/useStudioStore";
+import { ActionableBlockerCard } from "../../components/ui/ActionableBlockerCard";
 
 const formats = {
   geojson: { title: "下载 GeoJSON", ext: "geojson", mime: "application/geo+json" },
@@ -74,10 +75,24 @@ export function BoundaryDownload({ ingesting }: { ingesting: boolean }) {
     }
   }
 
+  if (!ready) {
+    return (
+      <ActionableBlockerCard
+        severity="info"
+        compact
+        message="保存研究红线后即可导出 WGS84 GeoJSON 或 Shapefile ZIP。"
+        actions={[
+          { kind: "open_redline_drawer", label: "绘制红线", primary: true },
+          { kind: "import_layer", label: "导入红线", params: { layer: "boundary" } },
+        ]}
+      />
+    );
+  }
+
   return <>
     {(Object.keys(formats) as Format[]).map(kind => (
       <button key={kind} type="button" disabled={!ready || ingesting || !!busy}
-        title={ready ? "仅导出当前工程已保存的研究红线（WGS84）" : "请先导入或绘制并保存研究红线"}
+        title="仅导出当前工程已保存的研究红线（WGS84）"
         onClick={() => void download(kind)}
         className="rounded-lg border border-black/10 bg-white px-3 py-2 text-xs font-semibold text-[#0058b0] hover:bg-blue-50 disabled:opacity-50">
         {busy === kind ? "准备文件…" : formats[kind].title}

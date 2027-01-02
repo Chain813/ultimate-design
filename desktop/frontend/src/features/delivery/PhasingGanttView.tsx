@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, Calendar, CheckCircle2, Loader2, PieChart, Save } from "lucide-react";
 import { AppleButton } from "../../components/ui";
+import { ActionableBlockerCard } from "../../components/ui/ActionableBlockerCard";
 import { apiGet, apiPut } from "../../services/apiClient";
 import { useStudioStore } from "../../store/useStudioStore";
 import type { FusedPlot } from "../../types/api";
@@ -572,7 +573,19 @@ export function PhasingGanttView({ active, inspectorTarget, targetPlot }: {
             </div>
             {!inspectorTarget && phasingActions}
           </header>
-          {ready && !phasingLedger.length && <p role="status">暂无地块，请先导入地块。</p>}
+          {ready && !phasingLedger.length && (
+            <ActionableBlockerCard
+              severity="warning"
+              compact
+              title="当前工程暂无可排期地块"
+              message="分期实施与投资台账需要地块矢量数据，请先导入地块或手绘规划地块。"
+              actions={[
+                { kind: "import_layer", label: "导入地块图层", primary: true, params: { layer: "plots" } },
+                { kind: "open_plot_drawer", label: "手绘规划地块" },
+                { kind: "open_redline_drawer", label: "绘制红线" },
+              ]}
+            />
+          )}
           {invalid && <p role="alert">请核对年份（1000–9999）、正整数工期和非负投资额。</p>}
           {sample && <aside className="apple-inset-group p-3 text-xs">
             <p>{phasingFeedback}</p>
