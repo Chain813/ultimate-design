@@ -8,6 +8,10 @@ UltimateDESIGN supports **Dual-Mode 3D/CAD Modeling**:
    - **Blender**: Binary glTF 2.0 `.glb` + native `bpy` Python `build_urban_scene.py`
 2. **Live DCC Loopback Bridge Mode (Optional)**: Connects to running local desktop modeling software over strictly loopback TCP (`127.0.0.1` / `::1`) using newline-delimited JSON-RPC.
 
+## Before sending a planning proposal
+
+Check the project, proposal ID, coordinate system, units and destination in the [agent workflow](../../docs/handover/AGENT_GUIDE.md). Approve the external write only after previewing the geometry. If the call times out, inspect the target application and output files before retrying. A local draft rollback cannot undo changes in another application.
+
 ## Default Loopback Ports
 
 | Target Software | Plugin / Bridge File | Loopback Port | Environment Override |

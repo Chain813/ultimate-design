@@ -4,6 +4,7 @@ on:
   push:
     branches: ["main", "master"]
   pull_request:
+  workflow_call:
 
 jobs:
   lint:
@@ -27,7 +28,12 @@ jobs:
         run: ruff check .
 
       - name: Secret scan
-        run: python tools/secret_scan.py
+        run: python tools/secret_scan.py --strict-handover
+
+      - name: Public documentation links
+        run: |
+          python scripts/check_docs_links.py
+          python -m tools.agent_tool_catalog
 
   test:
     runs-on: ubuntu-latest
@@ -79,6 +85,13 @@ jobs:
       - name: Contract drift & credential isolation gate
         run: pytest tests/desktop/test_contract_drift.py -q
 
+      - name: Relay callback isolation in a single Python process
+        run: >-
+          pytest -q -n 0
+          tests/desktop/test_contract_drift.py::test_credential_isolation_and_provider_routing_matrix
+          tests/desktop/test_embedded_ai_thinking_and_usage.py::test_test_llm_and_test_image_never_leak_direct_keys_to_urbandraw_relay
+          tests/desktop/test_urban_draw_account.py::test_urban_draw_keyless_4_tier_text_engine_and_host_isolation
+
       - name: Unit tests
         run: pytest -q
 
@@ -118,19 +131,24 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v5
+      - uses: pnpm/action-setup@v5
         with:
-          node-version: "22"
+          version: 11
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
 
-      - name: Install frontend dependencies
+      - name: Build and test the production renderer
         working-directory: desktop/frontend
-        run: npm install --no-audit --no-fund
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec tsc --noEmit
+          pnpm build
+          node --experimental-strip-types --test tests/*.test.ts
+          node --test tests/*.test.mjs src/features/delivery/*.test.mjs
 
-      - name: Frontend typecheck (tsc --noEmit)
-        working-directory: desktop/frontend
-        run: npx tsc --noEmit
-
-      - name: Frontend TypeScript unit tests
-        working-directory: desktop/frontend
-        run: npm test
+      - name: Desktop integration
+        run: |
+          npm --prefix desktop/electron ci
+          node --test tests/desktop/copilot_overlay.cjs tests/desktop/llm_usage_summary.cjs tests/desktop/urban_draw_identity.cjs tests/desktop/urban_draw_ledger.cjs tests/desktop/cloud_chat_sync_ui.cjs
+          xvfb-run -a node tests/desktop/harness_l5a_agent_workstation.cjs

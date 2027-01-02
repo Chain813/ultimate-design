@@ -1544,3 +1544,29 @@ def test_polar_low_solar_altitude_68n_dongzhi_returns_insufficient_data():
     res_eq_3d = raytrace_scene_3d(scene, standard_day="equinox", step_minutes=30)
     assert res_eq_3d["status"] == "ok"
     assert res_eq_3d["sunlight_3d"]["min_sunshine_hours"] >= 2.0
+
+
+def test_sunlight_exposes_estimates_and_exclusions():
+    geom = _rect_wgs84(125.3, 43.9, 0, 0, 24, 15)
+    result = solve_sunlight_and_fire([
+        {"building_id": "a", "geometry": geom, "floors": 4},
+        {"building_id": "missing", "geometry": geom},
+    ], step_minutes=10)
+    info = result["assumptions"]
+    assert info["estimated_heights"] == [{"building_id": "a", "method": "floors_x_3m", "height_m": 12.0}]
+    assert info["excluded_record_count"] == 1
+    assert info["step_minutes"] == result["step_minutes"] == 10
+    assert info["high_rise_above_m"] == 24
+
+
+def test_workspace_height_provenance_survives_numeric_render_height():
+    from desktop.backend.harness_core.tool_packs.statutory import _height_method
+
+    def method(props, h=6.4, floors=2):
+        return _height_method(props, h, floors, floor_step="floors_x_3m")
+
+    assert method({"height_estimated": True}) == "source_estimate"
+    assert method({"height_method": "user_floor"}) == "floors_x_3.2m"
+    assert method({"source_height": 6.4}) == "input"
+    assert method({}, None) == "floors_x_3m"
+    assert method({}, None, None) == "default_12m"

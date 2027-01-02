@@ -1147,7 +1147,7 @@ class AutonomousAgentRuntime:
             with closing(duckdb.connect(str(_db_path(self.folder)), config=_DB_CONFIG)) as db:
                 _init_agent_tables(db)
                 db.execute(
-                    f"UPDATE agent_sessions SET {', '.join(sets)} WHERE project_id = ? AND session_id = ?",
+                    f"UPDATE agent_sessions SET {', '.join(sets)} WHERE project_id = ? AND session_id = ? AND status != 'cancelled'",
                     params,
                 )
 
@@ -1449,6 +1449,20 @@ class AutonomousAgentRuntime:
 
     # ── Autonomous Loop Execution ─────────────────────────────────────────────
 
+    def _stop_tool_batch(self, sid, result, remaining, cfg):
+        """Close unused tool call IDs so the next user message has valid chat history."""
+        if result.get("reason_code") not in {"TOOL_TIMEOUT", "TOOL_CANCELLED", "TOOL_BUSY"}:
+            return False
+        for call in remaining:
+            self._append_message(
+                sid, role="tool", tool_call_id=str(call["id"]),
+                content='{"status":"error","reason_code":"PREVIOUS_TOOL_INTERRUPTED"}',
+            )
+        cfg["pending_tail_tool_calls"] = []
+        status = "cancelled" if result["reason_code"] == "TOOL_CANCELLED" else "error"
+        self._update_session_state(sid, status=status, config=cfg)
+        return True
+
     def run_turn_events(
         self,
         session_id: str,
@@ -1687,6 +1701,9 @@ class AutonomousAgentRuntime:
                 }
                 raise
 
+            if self.get_session(sid)["status"] == "cancelled":
+                # The model may have finished after the user cancelled.
+                continue
             steps_in_invocation += 1
             usage = llm_res.get("usage") or {}
             clean_turn_usage = _clean_usage_snapshot(usage)
@@ -1966,6 +1983,14 @@ class AutonomousAgentRuntime:
                     },
                 }
 
+                if self._stop_tool_batch(sid, exec_res, parsed_calls[idx + 1:], cfg):
+                    stopped = self.get_session(sid)
+                    yield {"event": "turn_complete", "data": {
+                        "session_id": sid, "status": stopped["status"], "session": stopped,
+                        "reason_code": exec_res["reason_code"], "turn_count": turn_count,
+                    }}
+                    return
+
                 if exec_res["overlay_geojson"]:
                     yield {
                         "event": "overlay_update",
@@ -2199,6 +2224,7 @@ class AutonomousAgentRuntime:
                     UPDATE agent_approvals
                     SET status = ?, decision_note = ?, modified_arguments_json = ?, resolved_at = ?
                     WHERE session_id = ? AND approval_id = ? AND status = 'pending'
+                    RETURNING approval_id
                     """,
                     [
                         resolved_status,
@@ -2209,6 +2235,8 @@ class AutonomousAgentRuntime:
                         aid,
                     ],
                 )
+                if db.fetchone() is None:
+                    raise StoreError("APPROVAL_ALREADY_RESOLVED", 409)
 
         call_id = pending["call_id"]
         tool_name = pending["tool_name"]
@@ -2299,6 +2327,8 @@ class AutonomousAgentRuntime:
                 content=exec_res["llm_content"],
                 tool_call_id=call_id,
             )
+            if self._stop_tool_batch(sid, exec_res, cfg_init.get("pending_tail_tool_calls") or [], cfg_init):
+                return self.get_session(sid)
             new_packs = self._extract_loaded_packs(agent_reg, session.get("loaded_packs") or [])
             active_lru = self._extract_active_lru_packs(agent_reg, new_packs)
             cfg_init["extra_loaded_packs"] = active_lru
@@ -2380,6 +2410,8 @@ class AutonomousAgentRuntime:
                 content=exec_res["llm_content"],
                 tool_call_id=tc_id,
             )
+            if self._stop_tool_batch(sid, exec_res, tail_calls[idx + 1:], cfg):
+                return self.get_session(sid)
             self._sync_session_extra(sid, cfg, tool_ctx)
             tail_packs = self._extract_loaded_packs(agent_reg, session.get("loaded_packs") or [])
             tail_lru = self._extract_active_lru_packs(agent_reg, tail_packs)
@@ -2396,8 +2428,10 @@ class AutonomousAgentRuntime:
     def cancel_session(self, session_id: str) -> dict[str, Any]:
         """Cancel a running or waiting agent session cleanly without deleting history."""
         sid = _check_ref(session_id, "INVALID_SESSION_ID")
-        # Ensure session exists
+        from .tool_execution import cancel_session_tools
+
         self.get_session(sid)
+        cancel_session_tools(self.project_id, sid)
         now = _now_iso()
         with _DB_LOCK:
             with closing(duckdb.connect(str(_db_path(self.folder)), config=_DB_CONFIG)) as db:

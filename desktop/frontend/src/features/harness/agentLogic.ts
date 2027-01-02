@@ -187,17 +187,17 @@ export const AGENT_PERMISSION_OPTIONS: ReadonlyArray<AgentOptionItem<AgentPermis
   {
     value: "balanced",
     label: "平衡审批",
-    description: "只读分析自动执行；方案写入、外部写入与付费媒体需人工确认",
+    description: "自动执行只读分析。写草案、改工程、外部写入和付费媒体需审批。",
   },
   {
     value: "read_only",
     label: "只读勘察",
-    description: "仅允许只读感知与规范校核，拦截一切写入与付费调用",
+    description: "仅允许只读工具。云端文本服务仍可能计费。",
   },
   {
     value: "auto_sandbox",
     label: "沙箱自动",
-    description: "提案库内写入自动执行；外部正式写入与付费媒体仍需审批",
+    description: "可自动写入草案和当前工程，请先备份。外部写入和付费媒体仍需审批。",
   },
 ];
 

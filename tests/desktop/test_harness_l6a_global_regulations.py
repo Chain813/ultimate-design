@@ -1288,3 +1288,23 @@ def test_stage2_500_buildings_performance_and_overlay_caps():
     op3 = _op_by_id(res, "OP3_PROPORTIONAL_SEPARATION_ABSTAND")
     assert op3["metrics"]["checked_pairs"] == 500 * 499 // 2
     assert len(res["overlay_geojson"]["features"]) <= 1200
+
+
+def test_cached_shadow_samples_preserve_original_shapes():
+    from shapely.geometry import MultiPolygon, Polygon, box
+
+    from desktop.backend.harness_planning.local_regulations import _prepare_shadow_parts, _sample_shadows
+    from desktop.backend.harness_planning.sunlight_fire import cast_shadow_polygon
+
+    shapes = [
+        box(0, 0, 24, 20),
+        Polygon([(0, 0), (9, 0), (9, 1), (1, 1), (1, 5), (0, 5)]),
+        box(0, 0, 10, 10).difference(box(2, 2, 4, 4)),
+        MultiPolygon([box(0, 0, 1, 1), box(3, 2, 5, 4)]),
+    ]
+    parts = _prepare_shadow_parts([{"parts": [(g, 21.0, None) for g in shapes]}])
+    for altitude, azimuth in [(0, 0), (5, 210), (34, 91), (89, 145)]:
+        results = _sample_shadows(parts, altitude, azimuth)
+        for geom, actual in zip(shapes, results, strict=True):
+            expected = cast_shadow_polygon(geom, 21.0, altitude, azimuth)
+            assert actual.equals(expected)

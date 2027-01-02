@@ -50,6 +50,9 @@ def test_counts_are_current_and_additional_layers_do_not_inflate_catalog(sample,
     for payload, key in ((cat, "categories"), (result, "items")):
         rows = {r["id"]: r for r in payload[key] + payload["additional_layers"]}
         assert [rows[k]["record_count"] for k in ("boundary", "key_plots", "buildings", "roads", "landuse")] == [1, 2, 48, 6, 2]
+    assert rows["key_plots"]["source_kind"] == rows["roads"]["source_kind"] == "imported"
+    assert rows["poi"]["source_kind"] == "unknown"
+    assert rows["buildings"]["quality_scope"] == "geometry"
     assert rows["roads"]["valid_geom_ratio"] == 1 and rows["landuse"]["check_status"] == "pass"
     assert rows["poi"]["record_count"] == 0 and rows["poi"]["valid_geom_ratio"] is None
     assert result["overall_status"] != "PASS"

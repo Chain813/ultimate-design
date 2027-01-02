@@ -201,7 +201,7 @@ export function SyntaxPanel({ model }: { model: SurveyWorkspaceModel }) {
                 </dd>
                 {(spatialSyntaxSummary?.osm_segments || 0) > 0 && (
                   <div className="text-[10px] text-[var(--label-tertiary)]">
-                    用户精测 {spatialSyntaxSummary?.user_segments ?? 0} + OSM({spatialSyntaxSummary?.osm_data_year || "2026"}) {spatialSyntaxSummary?.osm_segments ?? 0}
+                    用户精测 {spatialSyntaxSummary?.user_segments ?? 0} + OSM({spatialSyntaxSummary?.osm_data_year || "日期未知"}) {spatialSyntaxSummary?.osm_segments ?? 0}
                     {spatialSyntaxSummary?.stitched_crossings ? ` · 桥接 ${spatialSyntaxSummary.stitched_crossings} 处` : ""}
                   </div>
                 )}

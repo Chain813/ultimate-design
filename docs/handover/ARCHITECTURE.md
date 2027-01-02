@@ -7,7 +7,7 @@
 | 层次 | 入口 | 职责 |
 | --- | --- | --- |
 | 本机启动 | [start.bat](../../start.bat)、[run_desktop.py](../../run_desktop.py) | 选择 Python、检查前端产物、启动已编译程序、Electron 或本机服务 |
-| 桌面外壳与分发 | [ud_launcher.rs](../../native/ud_launcher/src/bin/ud_launcher.rs)、[ud_installer.rs](../../native/ud_launcher/src/bin/ud_installer.rs)、[main.cjs](../../desktop/electron/main.cjs)、[preload.cjs](../../desktop/electron/preload.cjs)、[casUpdater.cjs](../../desktop/electron/casUpdater.cjs)、[runtimeManager.cjs](../../desktop/electron/runtimeManager.cjs)、[hotUpdater.cjs](../../desktop/electron/hotUpdater.cjs) | ~416 KB 原生 Win32 在线安装器 + 永久 A/B 槽位引导器（含 2 次崩溃回滚与 `ruzstd` 流式解压）、后台 NTFS 硬链接增量预装、拉起 Rust 快速网关（`ud-gateway.exe`）与后端、管理窗口、文件对话框、账号与任务栏固定绑定 |
+| 桌面外壳与分发 | [ud_launcher.rs](../../native/ud_launcher/src/bin/ud_launcher.rs)、[ud_installer.rs](../../native/ud_launcher/src/bin/ud_installer.rs)、[main.cjs](../../desktop/electron/main.cjs)、[preload.cjs](../../desktop/electron/preload.cjs)、[casUpdater.cjs](../../desktop/electron/casUpdater.cjs)、[runtimeManager.cjs](../../desktop/electron/runtimeManager.cjs)、[hotUpdater.cjs](../../desktop/electron/hotUpdater.cjs) | 原生 Win32 在线安装器与 A/B 槽位引导器（含 2 次崩溃回滚与 `ruzstd` 流式解压）、后台 NTFS 硬链接增量预装、拉起 Rust 快速网关（`ud-gateway.exe`）与后端、管理窗口、文件对话框、账号与任务栏固定绑定 |
 | 工作台 | [App.tsx](../../desktop/frontend/src/App.tsx)、[WorkbenchShell.tsx](../../desktop/frontend/src/components/shell/WorkbenchShell.tsx) | 开场、路由、快捷键、侧栏、地图与检查器 |
 | 前端状态 | [studioRegistry.ts](../../desktop/frontend/src/store/studioRegistry.ts)、[useStudioStore.ts](../../desktop/frontend/src/store/useStudioStore.ts) | 工作室与阶段映射、活动项目、任务和界面状态 |
 | 请求层 | [apiClient.ts](../../desktop/frontend/src/services/apiClient.ts)、[main.py](../../desktop/backend/main.py) | 运行时地址、会话、HTTP、SSE、路由注册和静态资源 |
@@ -38,7 +38,9 @@
 
 ### 2. 规划智能体工作站 · Urban Planning Harness（17 组路由前缀）
 
-各模块职责、约束与 **15 工具包 / 88 工具**（核心基础 7 包 / 37 工具，`MAX_ACTIVE_TURN_TOOLS = 36`）明细见 [模块功能与边界约束](../HARNESS_MODULES.md)。所有方案草稿隔离存入独立 `harness-proposals.duckdb`，严禁直接篡改现状 `workspace.duckdb`。
+从 [agent_loop.py](../../desktop/backend/harness_core/agent_loop.py) 追到 [tool_pipeline.py](../../desktop/backend/harness_core/tool_pipeline.py) 和 [tool_execution.py](../../desktop/backend/harness_core/tool_execution.py)。桌面配置在专业扩展上增加平台工具。[注册目录](../HARNESS_MODULES.md)按调用风险列出工具，单轮只挂载其中一部分。方案草稿与现状库分开，工程写工具可改变当前项目，审批要检查实际参数。
+
+执行器拷贝调用上下文并绑定工程。耗时处理在分段间检查取消，在最后可撤销点进入提交。线程等待结束和后台完成是两个事件，外部结果需通过回执核实。
 
 | 前缀 | 后端模块 | 对应阶段 / 职责 |
 | --- | --- | --- |
@@ -49,7 +51,7 @@
 | `/api/v1/harness-s4` | [harness_s4](../../desktop/backend/routers/harness_s4.py) | SP3 S4 参数化 3D 体块推敲与控规指标校验 |
 | `/api/v1/harness-s6` | [harness_s6](../../desktop/backend/routers/harness_s6.py) | SP4 Stage 11 对账、专题展板、Verifier-5、CGCS2000 导出与 GB 45438 合规 |
 | `/api/v1/harness-s5` | [harness_s5](../../desktop/backend/routers/harness_s5.py) | SP5 多方诉求协商、课程任务书模板与进程内只读 MCP |
-| `/api/v1/harness-core` | [harness_orchestrator](../../desktop/backend/routers/harness_orchestrator.py)、[harness_agent](../../desktop/backend/routers/harness_agent.py) | L4 DAG 编排/模型网关/费用台账 + L5-A 自主规划 Agent（15 工具包 / 88 工具、LRU 窗口 `<= 36`、SSE 流与审批队列） |
+| `/api/v1/harness-core` | [harness_orchestrator](../../desktop/backend/routers/harness_orchestrator.py)、[harness_agent](../../desktop/backend/routers/harness_agent.py) | L4 DAG 编排/模型网关/费用台账 + L5-A 自主规划 Agent（按需挂载工具、SSE 流与审批队列） |
 | `/api/v1/harness-planning` | [harness_planning](../../desktop/backend/routers/harness_planning.py) | L4/L6-A 全球 12 套法规、双轨日照/消防、三区三线、上位规划条件离线抽取锁定与微气候/海绵求解器 |
 | `/api/v1/harness-district` | [harness_district](../../desktop/backend/routers/harness_district.py) | L6-B 单元总容量平衡、容积率转移、路网拓扑与宗地分合、产权台账与更新财务 Pro Forma / 乡村全域整治 |
 | `/api/v1/harness-engineering` | [harness_engineering](../../desktop/backend/routers/harness_engineering.py) | L6-C DEM 竖向土方、地下车库/覆土绿地/人防、D8 内涝/PySWMM5 海绵、FAI/LCP 通风廊道与市政四网容量 |
@@ -57,7 +59,7 @@
 | `/api/v1/harness-cartography` | [harness_cartography](../../desktop/backend/routers/harness_cartography.py) | L6-E 法定控规分地块图则卡、参数化街道断面/沿街立面天际线与零漂移矢量空间结构意向图 |
 | `/api/v1/harness-cognition` | [harness_cognition](../../desktop/backend/routers/harness_cognition.py) | L6-F 5 目标帕累托优化、4 专业并行会审仲裁、CAD/SU/SP1 双向 Diff 人工设计锁与 18 案例黄金评测基准 |
 | `/api/v1/harness-modeling` | [harness_modeling](../../desktop/backend/routers/harness_modeling.py) | L5-B CityJSON 2.0 场景 IR、真 3D 光追、CAD/SketchUp/Blender 离线包与回环实时桥接（见 [DCC 桥接文档](../../tools/dcc_bridges/README.md)） |
-| `/api/v1/harness-delivery` | [harness_delivery](../../desktop/backend/routers/harness_delivery.py) | L5-C 统一交付底账、27 节零矛盾 `.docx` 与可选概要 `.pptx` / 双轨 `.mp4` |
+| `/api/v1/harness-delivery` | [harness_delivery](../../desktop/backend/routers/harness_delivery.py) | L5-C 统一交付底账、需核实图文与指标的 `.docx` 与可选概要 `.pptx` / 双轨 `.mp4` |
 | `/api/v1/harness-figures` | [harness_figures](../../desktop/backend/routers/harness_figures.py) | 过程分析图库（工具运行自动产出 300 DPI PNG + SVG、三维画布快照、自由勾选/全选直接写入自定义本地文件夹） |
 
 `GET /api/v1/system/health` 用于启动探测。[会话依赖](../../desktop/backend/deps.py)在设置 `UD_SESSION_TOKEN` 后校验受保护的路由。独立服务默认可能没有会话令牌，请保留回环绑定。静态挂载还包括 `/static`、`/output`、`/legacy-assets` 及存在前端构建产物时的 `/assets` 和首页。

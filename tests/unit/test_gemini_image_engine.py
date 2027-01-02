@@ -403,12 +403,12 @@ def test_extract_402_details_uses_10000_micro_yuan_scale(tmp_path: Path, monkeyp
     from src.engines.gemini_video_engine import GeminiVideoEngine, GeminiVideoError
 
     relay_engine = GeminiImageEngine(
-        api_key="ud_live_test_key",
+        api_key="ud_live_example_key",
         base_url="https://draw.239020.xyz",
         model="gemini-nano-banana-3",
     )
     custom_engine = GeminiImageEngine(
-        api_key="sk-custom-gateway-key",
+        api_key="sk-test-custom-gateway",
         base_url="https://custom-proxy.example.org",
         model="gemini-nano-banana-3",
     )
@@ -517,14 +517,14 @@ def test_extract_402_details_uses_10000_micro_yuan_scale(tmp_path: Path, monkeyp
             "",
         ),
     )
-    relay_vid = GeminiVideoEngine(api_key="ud_live_test_key", base_url="https://draw.jiyan.ink")
+    relay_vid = GeminiVideoEngine(api_key="ud_live_example_key", base_url="https://draw.jiyan.ink")
     with pytest.raises(GeminiVideoError) as exc_vid_relay:
         relay_vid.generate("Aerial street walk", tmp_path / "v1.mp4")
     assert str(exc_vid_relay.value) == "账户余额不足，请先在极研充值后重试。"
     assert exc_vid_relay.value.details["required_prehold_yuan"] == "6.50"
     assert exc_vid_relay.value.details["balance_yuan"] == "1.20"
 
-    custom_vid = GeminiVideoEngine(api_key="sk-custom-gateway-key", base_url="https://custom-proxy.example.org")
+    custom_vid = GeminiVideoEngine(api_key="sk-test-custom-gateway", base_url="https://custom-proxy.example.org")
     with pytest.raises(GeminiVideoError) as exc_vid_custom:
         custom_vid.generate("Aerial street walk", tmp_path / "v2.mp4")
     assert str(exc_vid_custom.value) == "账户余额不足，请充值后重试。"
@@ -553,7 +553,7 @@ def test_relay_image_generate_strips_previous_interaction_id(monkeypatch) -> Non
 
     # 1) Relay target (draw.239020.xyz + ud_live_test_key) MUST strip previous_interaction_id in all modes
     relay_engine = GeminiImageEngine(
-        api_key="ud_live_test_key",
+        api_key="ud_live_example_key",
         base_url="https://draw.239020.xyz",
         model="gemini-nano-banana-3",
     )
@@ -628,7 +628,7 @@ def test_relay_image_generate_strips_previous_interaction_id(monkeypatch) -> Non
 
     # 4) Custom non-relay third-party gateway MUST preserve previous_interaction_id
     custom_engine = GeminiImageEngine(
-        api_key="sk-third-party-key",
+        api_key="sk-test-third-party",
         base_url="https://custom-proxy.example.org",
         model="gemini-nano-banana-3",
     )

@@ -176,6 +176,31 @@ def test_catalog_34_provinces_and_year_parsing():
     assert dt == "2026-12-10"
 
 
+@pytest.mark.parametrize("readme", ["", "Generated 2023-09-03", "as of 2023-02-30T03:12:00Z"])
+def test_unverified_readme_does_not_invent_snapshot(readme):
+    assert parse_geofabrik_readme_snapshot(readme) == ("", "")
+
+
+def test_mount_preserves_date_precision_through_fusion(tmp_path):
+    engine = SpatialEngineV2(projects_root=tmp_path / "projects")
+    pid = "date_probe"
+    engine.create_project(pid, pid, clone_default=False, bbox=[125.32, 43.88, 125.34, 43.90])
+    folder = _create_synthetic_osm_dir(tmp_path / "osm")
+    for supplied, expected in [
+        ({}, ("", "")), ({"data_year": "2023"}, ("2023", "")),
+        ({"snapshot_date": "2023-09-03"}, ("2023", "2023-09-03")),
+    ]:
+        (folder / "dataset_metadata.json").write_text(json.dumps(supplied), encoding="utf-8")
+        meta = engine.mount_osm_context(folder, project_id=pid)
+        assert (meta["data_year"], meta["snapshot_date"]) == expected
+        db = engine._get_connection(pid)
+        for name in ("osm_context_buildings", "fused_mvt_buildings", "fused_mvt_roads"):
+            rows = db.execute(f"SELECT DISTINCT data_year, snapshot_date FROM {name} WHERE data_source='osm_context'").fetchall()
+            assert rows == [expected]
+    with pytest.raises(ValueError, match="冲突"):
+        engine.mount_osm_context(folder, project_id=pid, data_year="2021")
+
+
 def test_gcj02_to_wgs84_safe_preserves_taiwan_and_shifts_mainland():
     # Taipei (Taiwan) must NOT be shifted by mainland GCJ-02 offset
     assert out_of_china_gcj02(121.5654, 25.0330) is True

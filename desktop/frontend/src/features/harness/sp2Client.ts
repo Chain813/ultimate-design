@@ -126,7 +126,10 @@ export interface RuleEvalRow {
   measured_value: number | null;
   threshold_value: number | null;
   delta: number | null;
-  status: "ok" | "blocked" | "insufficient_data";
+  status: "ok" | "blocked" | "insufficient_data" | "advisory" | "manual_review";
+  threshold_source?: "locked_project" | "project_input" | "catalog" | "missing";
+  applicability?: string | null;
+  source_url?: string | null;
   reason_code: string;
   message: string;
 }
@@ -150,7 +153,7 @@ export interface RulesCheckResult {
   reason_code: string;
   ruleset_rev: string;
   skill_id: string;
-  summary: { total: number; ok: number; blocked: number; insufficient_data: number };
+  summary: { total: number; ok: number; blocked: number; insufficient_data: number; advisory?: number; manual_review?: number; complete?: boolean };
   rule_results: RuleEvalRow[];
   rag_query: string;
   retrieval_status: string;

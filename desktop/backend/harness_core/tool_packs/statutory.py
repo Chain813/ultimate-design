@@ -34,6 +34,19 @@ PACK_STATUTORY = ToolPack(
 )
 
 
+def _height_method(props: dict[str, Any], height, floors, *, floor_step: str) -> str:
+    if not (is_num(height) and height > 0):
+        return floor_step if is_num(floors) and floors > 0 else "default_12m"
+    # A numeric render height can already have been inferred during ingestion.
+    if props.get("height_method") == "user_floor":
+        return "floors_x_3.2m"
+    if props.get("height_estimated") or props.get("height_method") == "default_fallback":
+        return "source_estimate"
+    if "source_height" in props and props["source_height"] is None:
+        return "source_estimate"
+    return "input"
+
+
 def _extract_buildings_for_solver(
     ctx: ToolContext,
     *,
@@ -60,6 +73,7 @@ def _extract_buildings_for_solver(
                         buildings.append({
                             "building_id": str(props.get("feature_ref") or f"bldg_{len(buildings) + 1}"),
                             "height_m": float(props.get("height_m") or 12.0),
+                            "height_method": "input" if props.get("height_m") else "default_12m",
                             "floors": int(props.get("top_floors") or props.get("floors") or 3),
                             "is_residential": True,
                             "geometry": feat["geometry"],
@@ -79,6 +93,7 @@ def _extract_buildings_for_solver(
                 buildings.append({
                     "building_id": str(props.get("feature_ref") or f"bldg_{len(buildings) + 1}"),
                     "height_m": float(props.get("height_m") or 12.0),
+                    "height_method": "input" if props.get("height_m") else "default_12m",
                     "floors": int(props.get("top_floors") or props.get("floors") or 3),
                     "is_residential": True,
                     "geometry": feat["geometry"],
@@ -97,6 +112,7 @@ def _extract_buildings_for_solver(
             buildings.append({
                 "building_id": str(f["id"]),
                 "height_m": height_m,
+                "height_method": _height_method(props, h, fl, floor_step="floors_x_3.2m"),
                 "floors": int(fl) if (is_num(fl) and float(fl) > 0) else max(1, int(round(height_m / 3.2))),
                 "is_residential": True,
                 "geometry": g,
@@ -148,6 +164,7 @@ def _load_workspace_context_buildings(
             "building_id": bid,
             "name": str(props.get("name") or f"现状建筑 {raw_id}"),
             "height_m": round(height_m, 3),
+            "height_method": _height_method(props, h, fl, floor_step="floors_x_3m"),
             "floors": int(round(float(fl))) if (is_num(fl) and float(fl) > 0) else max(1, int(round(height_m / 3.0))),
             "role": "context",
             "use_verified": False,

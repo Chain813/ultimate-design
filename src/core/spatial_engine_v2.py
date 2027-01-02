@@ -729,8 +729,8 @@ class SpatialEngineV2:
         geojson_path: str | Path,
         *,
         source_label: str = "gba_2025",
-        data_year: str = "2025",
-        snapshot_date: str = "2025",
+        data_year: str = "",
+        snapshot_date: str = "",
         region_name: str = "",
         attribution: str = "",
         buffer_m: float | None = None,
@@ -2939,6 +2939,7 @@ class SpatialEngineV2:
         bridge_tolerance_m: float | None = None,
         max_segments: int = 20000,
         check_cancelled: Callable[[], None] | None = None,
+        begin_commit: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Compute exact O(N)-RAM multi-radius DepthMapX Integration (R400, R800, Rn) & Brandes Choice.
 
@@ -3071,6 +3072,8 @@ class SpatialEngineV2:
             n_seg = len(road_rows)
 
             if n_seg == 0:
+                if begin_commit:
+                    begin_commit()
                 conn.execute("DROP TABLE IF EXISTS road_syntax_v2")
                 (self._parquet_dir(proj_id) / "road_syntax_v2.parquet").unlink(missing_ok=True)
                 self._bump_version(proj_id)
@@ -3205,6 +3208,8 @@ class SpatialEngineV2:
                 for i in keep_indices:
                     geoms_parsed[i] = shapely_mapping(visible[int(road_rows[i][0])])
                 if not keep_indices:
+                    if begin_commit:
+                        begin_commit()
                     conn.execute("DROP TABLE IF EXISTS road_syntax_v2")
                     (self._parquet_dir(proj_id) / "road_syntax_v2.parquet").unlink(missing_ok=True)
                     self._bump_version(proj_id)
@@ -3258,6 +3263,8 @@ class SpatialEngineV2:
             if scope_geom_wkt:
                 syntax_df["visible_wkb"] = [visible[rid].wkb for rid in syntax_df["road_id"]]
                 geom_sql = "ST_SetCRS(ST_GeomFromWKB(s.visible_wkb), 'OGC:CRS84')"
+            if begin_commit:
+                begin_commit()
             conn.register("_tmp_syntax_metrics", syntax_df)
             conn.execute(
                 f"""
@@ -3526,7 +3533,8 @@ class SpatialEngineV2:
                 ).fetchall()
             }
             ds_expr = "CAST(data_source AS VARCHAR)" if "data_source" in src_cols else "'user'"
-            dy_expr = "COALESCE(NULLIF(CAST(data_year AS VARCHAR), ''), 'user')" if "data_year" in src_cols else "'user'"
+            dy_expr = "COALESCE(CAST(data_year AS VARCHAR), '')" if "data_year" in src_cols else "''"
+            snapshot_expr = "CAST(snapshot_date AS VARCHAR)" if "snapshot_date" in src_cols else "''"
             he_expr = "COALESCE(CAST(height_estimated AS BOOLEAN), FALSE)" if "height_estimated" in src_cols else "FALSE"
             fe_expr = "COALESCE(CAST(floor_estimated AS BOOLEAN), FALSE)" if "floor_estimated" in src_cols else "FALSE"
             hm_expr = "COALESCE(CAST(height_method AS VARCHAR), '')" if "height_method" in src_cols else "''"
@@ -3546,6 +3554,7 @@ class SpatialEngineV2:
                     'prop_style': COALESCE(CAST(prop_style AS VARCHAR), ''),
                     'hist_name': COALESCE(CAST(hist_name AS VARCHAR), ''),
                     'data_source': {ds_expr},
+                    'snapshot_date': {snapshot_expr},
                     'data_year': {dy_expr},
                     'height_estimated': {he_expr},
                     'floor_estimated': {fe_expr},
@@ -3560,6 +3569,7 @@ class SpatialEngineV2:
                     'gb_code': gb_code,
                     'color': color,
                     'data_source': {ds_expr},
+                    'snapshot_date': {snapshot_expr},
                     'data_year': {dy_expr}
                 """,
                 "roads": f"""
@@ -3569,6 +3579,7 @@ class SpatialEngineV2:
                     'level': level,
                     'road_type': road_type,
                     'data_source': {ds_expr},
+                    'snapshot_date': {snapshot_expr},
                     'data_year': {dy_expr}
                 """,
                 "rails": f"""
@@ -3576,6 +3587,7 @@ class SpatialEngineV2:
                     'name': name,
                     'fclass': fclass,
                     'data_source': {ds_expr},
+                    'snapshot_date': {snapshot_expr},
                     'data_year': {dy_expr}
                 """,
                 "water": f"""
@@ -3583,6 +3595,7 @@ class SpatialEngineV2:
                     'name': name,
                     'fclass': fclass,
                     'data_source': {ds_expr},
+                    'snapshot_date': {snapshot_expr},
                     'data_year': {dy_expr}
                 """,
                 "road_syntax_v2": """

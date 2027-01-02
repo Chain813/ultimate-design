@@ -1,22 +1,53 @@
 # UltimateDESIGN
 
-[![License: CC BY-NC 4.0 + No Claude (MITNC-1.0)](https://img.shields.io/badge/License-CC_BY--NC_4.0_%2B_No_Claude_%28MITNC--1.0%29-red.svg)](LICENSE)
+**Work with a planning agent on your own map.** You set the question, identify what must stay and choose the proposal. The agent can inspect spatial records, run analyses, test alternatives and prepare drawings and reports in the same urban or rural planning project.
 
-[简体中文](README.md) · [Documentation](docs/README.md) · [Technical Module Specs](docs/HARNESS_MODULES.md) · [China OSS Online Installer (~416 KB)](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/UltimateDESIGN-Installer.exe) · [GitHub Releases](https://github.com/Chain813/ultimate-design/releases) · [Changes](CHANGELOG.md)
+[Windows installer · China mirror](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/UltimateDESIGN-Installer.exe) · [GitHub Releases](https://github.com/Chain813/ultimate-design/releases) · [Guided task in Chinese](docs/handover/AGENT_GUIDE.md) · [中文](README.md)
 
-UltimateDESIGN is an open-source **Agent Harness dedicated to urban design, urban renewal, and urban/rural planning**, built as a 3D desktop workstation.
+![Agent workstation with map and tool activity](docs/handover/images/harness-agent-workstation.png)
 
-Rather than a text-only chat wrapper, it gives AI models a structured, verifiable workspace of deterministic planning tools—keeping your baseline site strictly read-only while letting you run spatial diagnosis, regulatory code checks, parametric 3D massing, **AutoCAD / SketchUp / Blender model export**, and number-checked **Word design reports** in one place.
+## Start with a decision
 
-![Changchun street network and buildings with multi-radius space syntax results in the inspector](docs/handover/images/diagnosis-syntax.png)
+> We can improve one public space for older pedestrians. Check the boundary, paths, buildings, services and candidate parcels. Which records did you inspect? What evidence is missing? Keep the main roads and compare two sites. Explain who might benefit and which areas would remain underserved. Do not save any changes yet.
 
-*The workspace running from this repository. The Changchun example shows 1,062 street segments and their local and global integration metrics. Basemap © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) and © [CARTO](https://carto.com/attributions).*
+1. **Check coverage.** Open the Changchun example. Configure a text provider in Settings (`Ctrl+,`). Use `Ctrl+K`, search for “打开规划智能体编排工作站” and select “自主规划 Agent”. Start in `read_only`. Check object IDs, counts, dates and extent. Without age data, report walking coverage and leave the number of older residents unknown.
+2. **Locate both options.** Compare the sites on the same network with the same assumptions. Inspect the parcels on the map. Check missing crossings and entrances before choosing.
+3. **Choose what to keep.** Permissions are fixed per session. Start a new `balanced` session, provide the selected parcel IDs and constraints, then approve the draft. Open the exported drawing or report and check the boundary, legend, figures and sources. Recompute affected results after changing the network or boundary.
 
-## Get started
+This is a sample brief. The demo may lack some inputs. The agent should identify gaps and pause when a decision depends on missing evidence.
 
-**Windows x64** · Download the **~416 KB** native Rust Win32 online installer [`UltimateDESIGN-Installer.exe`](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/UltimateDESIGN-Installer.exe) ([SHA256SUMS.txt](https://github.com/Chain813/ultimate-design/releases/download/v7.4.1/SHA256SUMS.txt)) from the Aliyun Beijing OSS China mirror or [GitHub Releases](https://github.com/Chain813/ultimate-design/releases). Pick any drive (`D:` / `E:`, Unicode paths supported) and install all 5 Zstd-19 content-addressed layers (~449 MB total: 128.8 MB shell + 320.2 MB desktop-slimmed Python 3.13 + DuckDB Spatial runtime; 98 MB intro videos removed for direct workbench boot) in one pass with Range-206 resume and offline `.tar.zst` auto-detection. All subsequent updates—including Electron, Rust, and backend changes—pre-stage silently in the background via **NTFS zero-copy hardlinks** (downloading only ~7.4 MB changed layers) and switch A/B slots in **1–2 seconds on restart** with automatic 2-strike crash rollback. The [source version](src/__version__.py) is **7.4.2**.
+## Work through the agent or the six studios
 
-**From source** · Use Python 3.13, Node.js 24, pnpm 11 and npm. Run these commands in PowerShell. The setup script handles the Python environment and builds the web interface when missing. Install Electron separately.
+The **Planning Harness** connects project data, models, analysis tools and deliverables. The agent can discover tools, inspect their results and continue across steps. Start with a blank workspace or an existing project. Use the studios for data intake, diagnosis, negotiation, spatial planning, visualization and delivery. Basic GIS work can begin without a text model.
+
+| Decision | Available work | Check before adoption |
+| --- | --- | --- |
+| Where to improve services | Network analysis, walking catchments and parcel rankings | Coverage, entrances, radii and weights |
+| How to distribute new development | Subdivision, capacity, massing and sunlight studies | Local conditions, surveyed heights and protected objects |
+| Which rural or renewal option to pursue | Parcel fragmentation, cost estimates and simulated stakeholder views | Ownership records, interviews and costs |
+| What to take to review | Planning sheets, CAD, atlases, reports and optional concept images | Open the files, reconcile figures and label simulations |
+
+| Network diagnosis | Sunlight study |
+| --- | --- |
+| ![Network analysis](docs/handover/images/diagnosis-syntax.png) | ![Massing and sunlight](docs/handover/images/harness-solvers-sunlight.png) |
+| **CAD handoff** | **Atlas review** |
+| ![Modeling and CAD](docs/handover/images/harness-modeling-cad.png) | ![Atlas export](docs/handover/images/delivery-atlas.png) |
+
+Changchun demo. Basemaps © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) · © [CARTO](https://carto.com/attributions).
+
+## Decisions that stay with you
+
+- **Scope.** Presets support exploration. Confirm the preset or draw or import a verified boundary before automatic DR-004 or DR-005 base-map production. Unknown dates stay unknown.
+- **Permissions and cost.** The default `balanced` mode requests approval for writes. `auto_sandbox` can change workspace data. Back up first. External writes and paid media require approval. Cloud text calls can also incur charges and transmit project material.
+- **Judgment.** Identify estimated heights, reference values, simulated opinions and generated images. Use sunlight and fire checks for comparing options. Formal review requires applicable local rules, verified inputs and professional judgment.
+
+[Tools and permissions](docs/HARNESS_MODULES.md) · [Scope and limitations](docs/ROADMAP_AND_STATUS.md) · [Data intake](docs/handover/NEW_SITE_TUTORIAL.md) · [Delivery checklist](docs/practitioner/DELIVERABLES_STANDARDS.md) · [Documentation in Chinese](docs/README.md)
+
+## Install or run from source
+
+Desktop builds target Windows x64. The installer needs the shell and runtime. Check files against the matching release checksums. A hot-update ZIP needs a compatible shell. The [source version](src/__version__.py) can differ from installed builds. See the [changelog](CHANGELOG.md).
+
+For development use Python 3.13, Node.js 24, pnpm 11 and npm in PowerShell.
 
 ```powershell
 git clone https://github.com/Chain813/ultimate-design.git
@@ -26,69 +57,8 @@ npm --prefix desktop/electron ci
 .\start.bat
 ```
 
-For browser access, skip the Electron install, run `.\start.bat --server-only` and open [the local workspace](http://127.0.0.1:8765/). Keep the server bound to loopback. Desktop integration such as account authorization, native file dialogs and hot updates depends on Electron.
+For browser-only use, skip Electron installation and run `.\start.bat --server-only`. Open [the local workspace](http://127.0.0.1:8765/). See [architecture](docs/handover/ARCHITECTURE.md), [contributing](CONTRIBUTING.md) and [security](SECURITY.md).
 
-## Try the Changchun project
-
-Use the left sidebar to switch studios and the right inspector to select a tab. Press `F1` for help or `Ctrl+K` for commands. The table includes the Chinese labels shown in the app.
-
-| Studio | A useful first task | What to inspect |
-| --- | --- | --- |
-| 01 基地建库 · Site | Compare the boundary with roads and buildings | Layer inventory, data checks and street views |
-| 02 空间诊断 · Diagnosis | Compare R400m, R800m and global integration, then adjust the scoring weights | Street metrics, plot ranking and selected target |
-| 03 博弈共识 · Strategy | Set a common question for the public authority, residents and developer | Simulated discussion and strategy matrix |
-| 04 空间规划 · Master plan | Change the land-use mix and target floor area ratio | Floor area estimates and spatial structure |
-| 05 地段生形 · Visualization | Prepare a massing view and reference images | Generated or preview images and a comparison slider |
-| 06 导则与交付 · Delivery | Edit phasing and guidelines, then export individual files | Framed A3 PNG, metric DXF and DOCX documents |
-
-[![Land-use mix, proposed floor area and 3D view of Changchun](docs/handover/images/masterplan-landuse.png)](docs/handover/images/masterplan-landuse.png)
-
-The separate Nano Banana studio (`Ctrl+7`) manages image and video sessions. Use `Ctrl+Shift+D` for the dashboard. The [workflow table](docs/WORKFLOW.md) maps the interface to stage IDs `00–16`.
-
-Site checks use the current project's records. An unverified layer is not a pass. Lock the target plot before sending an image from Nano Banana to the comparison slider.
-
-In GIS-guided mode, the design studio renders a fresh reference for the current project, selection and view. If that fails, generation stops. In Nano Banana, `1:1` and download use the saved image without increasing its resolution. After an interruption, check [the session and saved files](docs/handover/AIGC_STUDIO_GUIDE.md) before resubmitting.
-
-## An Open-Source Agent Harness for Urban Design & Planning
-
-### Core Capabilities
-
-- **Autonomous Planning Agent Harness**: Give the agent a planning goal on the 3D canvas (e.g., check sunlight & fire spacing, compare massing options, and export a SketchUp model). It dynamically calls domain tools with live step traces, budget guardrails, and human approval before any high-impact write.
-- **Offline Quantitative Analysis & Code Checks**: Run space syntax, 15-minute walkability, winter sunlight hours, fire-lane spacing, land-use compliance, district fabric, village planning, solar microclimate, and stormwater checks locally on CPU—reporting missing data honestly instead of fabricating zeros.
-- **Read-Only Baseline & Parametric Massing**: Your original site boundary, buildings, and roads are never overwritten. Every AI proposal stays in an isolated draft with version rollback, and building footprints, setbacks, heights, and floor-area ratios are computed geometrically rather than guessed by the model.
-- **Process Figure Gallery & Direct Folder Export**: Every spatial, solver, or modeling tool run automatically captures a 300 DPI PNG + editable SVG into the project's **Figure Gallery**, alongside 1-click 3D map canvas snapshots. Select individual figures or click **Select All**, pick any custom local folder, and write numbered figures directly into your presentation assets folder without overwriting existing files—ready to drop into 100+ slide review decks.
-- **CAD / SketchUp / Blender & Verified Reports**: Export layered `.dxf` drawings, `.dae/.obj/.rb` SketchUp bundles, `.glb/.py` Blender scenes, CGCS2000 GIS vectors, and automatically number-checked 27-section `.docx` reports without needing external software installed—or optionally connect to locally running CAD/SU/Blender ([Bridge Guide](tools/dcc_bridges/README.md)).
-
-### How to Use It (3 Steps)
-
-1. **Open the bundled Changchun example or import your own site**: Launch the desktop app to explore the built-in Changchun site right away, or click **新建库** to import your own GeoJSON/Shapefile boundary and fetch OSM roads & 3D buildings.
-2. **Launch the Harness (`方案推演`, `Ctrl+K`, or `Ctrl+/`)**: Run offline solvers, massing comparisons, and CAD/3D exports at zero API cost—or sign in with an UrbanDraw account / enter your own Gemini, DeepSeek, or OpenAI-compatible API key in Settings (`Ctrl+,`) to let the agent chain multi-step planning workflows automatically.
-3. **Review on the 3D map and export deliverables**: Compare options side by side on the 3D canvas, verify compliance indicators, and export editable CAD/SketchUp/Blender packages, georeferenced GIS layers, and verified Word design reports.
-
-| Agent Harness · Tool Catalog & Budget Guardrails | Statutory Solvers · Live Sunlight & Fire Checks |
-| --- | --- |
-| [![Agent Harness panel over the 3D Changchun site with domain tool packs and budget controls](docs/handover/images/harness-agent-workstation.png)](docs/handover/images/harness-agent-workstation.png) | [![Sunlight hours and fire-spacing solver running on the 3D Changchun site](docs/handover/images/harness-solvers-sunlight.png)](docs/handover/images/harness-solvers-sunlight.png) |
-
-![3D modeling studio loading 801 real buildings from the Changchun example with AutoCAD, SketchUp, and Blender workflows](docs/handover/images/harness-modeling-cad.png)
-
-*Live screenshots captured from the current build running the bundled Changchun example (`1606×996`, click to view full size). Basemap © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) and © [CARTO](https://carto.com/attributions).*
-
-> For developers and reviewers: see the full engineering specification, **15-pack / 88-tool catalog** (`MAX_ACTIVE_TURN_TOOLS = 36`), and safety boundaries in [Technical Module Specs](docs/HARNESS_MODULES.md).
-
-## Before starting a new site
-
-- The repository includes a [Changchun dataset](data/projects/changchun_default/). The 16 location presets include Changchun. The other presets supply names and extents. Leave the sample-copy option unchecked and import your own layers or download suitable data.
-- Browsing the example and running local spatial analysis do not require paid AI services. Network requests can include map tiles, place searches, downloads, model inputs, account services and updates. Review the [data guide](docs/handover/DATA_SOURCES.md) before working with restricted material.
-- Scores depend on data and weights. Simulations cannot establish public consent. For custom sites, automated base drawings cover location and extent sketches from the imported boundary. Supply project-specific artwork for other sheets. Verify DXF coverage, drawing scale, sources and all draft text before use.
-
-## Data and model options
-
-The site download panel offers regional OSM data, administrative boundaries and three building workflows. Select GlobalBuildingAtlas, a local city dataset or georeferenced imagery according to coverage and data quality. Check estimated heights against observations.
-
-Open settings with `Ctrl+,`. Sign in with an UrbanDraw account (Gemini / DeepSeek built in) or enter your own API key / OpenAI-compatible endpoint. Configure image generation separately; the visualization studio can also use a local Stable Diffusion WebUI. Check the actual engine after a job finishes, since a preview may appear before the final result.
-
-## Documentation and license
-
-The detailed guides are in Chinese. Start with [installation](docs/handover/GETTING_STARTED.md), [site import](docs/handover/NEW_SITE_TUTORIAL.md), [image generation](docs/handover/AIGC_STUDIO_GUIDE.md), [delivery checks](docs/practitioner/DELIVERABLES_STANDARDS.md) or [troubleshooting](docs/handover/FAQ.md). For development, see [architecture](docs/handover/ARCHITECTURE.md), [contributing](CONTRIBUTING.md) and [security](SECURITY.md).
+## License and citation
 
 The free edition is covered by [CC BY-NC 4.0 with the No Claude (MITNC-1.0) exclusion & TDM reservation addendum](LICENSE) (preserving the ODbL 1.0 carve-out for external OpenStreetMap datasets). Credit Chain813 and UltimateDESIGN, link to the license and note modifications. Separate commercial terms apply to the paid edition and paid services. Third-party terms apply to external components and data. When citing [UltimateDESIGN](https://github.com/Chain813/ultimate-design), include the version or commit used and credit data sources separately.

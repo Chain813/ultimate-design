@@ -71,7 +71,7 @@ export function GuideHubSheet() {
                 使用说明
               </h2>
               <p className="text-[12px] text-[var(--label-secondary)]">
-                随时启动分步教程，或查看六大工作室、AI 方案推演与快捷键。
+                从一项规划任务开始，学习查资料、比较地图上的方案和验收成果。
               </p>
             </div>
           </div>
@@ -244,7 +244,7 @@ export function GuideHubSheet() {
                     无需联网即可运行核心空间计算
                   </div>
                   <p className="mt-1 text-[12.5px] leading-[1.6] text-[var(--label-secondary)]">
-                    三维底图、路网句法、地块评分、体块测算、日照/消防/三区三线校核、CAD/SketchUp/Blender 模型导出，以及本地版 Word 完整设计说明书全部无需联网即可完成；需要 AI 规划助手、文字润色或高清效果图时，在「设置」中登录 UrbanDraw 账号或填写个人 API Key 即可开启。
+                    准备好本地数据和运行环境后，可离线分析路网、比较地块、推敲体块和制作图件。日照与消防结果用于比选，请核对估高、采样设置与当地条文。在线取数和云模型需要联网。
                   </p>
                 </div>
               </div>
@@ -255,10 +255,10 @@ export function GuideHubSheet() {
                 </span>
                 <div className="flex-1">
                   <div className="text-[13.5px] font-semibold text-[var(--label-primary)]">
-                    按需开启大模型与零显卡 AI 生图
+                    让 AI 分批调研，再由你选方案
                   </div>
                   <p className="mt-1 text-[12.5px] leading-[1.6] text-[var(--label-secondary)]">
-                    AI 规划助手与文本润色支持登录 UrbanDraw 账号一键使用（内置 Gemini / DeepSeek），也支持填写个人 API Key 或自定义兼容接口；「05 地段生形」与画室支持云端高清生图，也支持本机 SD WebUI。
+                    按 Ctrl + K 搜索「打开规划智能体编排工作站」。用「只读勘察」查候选地块和设施，核对已查对象与缺项。确认方向后，新建「平衡审批」会话，提供选定的地块编号和变更要求。
                   </p>
                   <button
                     type="button"
@@ -280,10 +280,10 @@ export function GuideHubSheet() {
                 </span>
                 <div>
                   <div className="text-[13.5px] font-semibold text-[var(--label-primary)]">
-                    本机隐私隔离与轻量化热更新
+                    核对工程写入与云端费用
                   </div>
                   <p className="mt-1 text-[12.5px] leading-[1.6] text-[var(--label-secondary)]">
-                    你的原始现状底图始终只读保护，所有 AI 方案草稿都单独存放，随时可撤销回退，不会覆盖原始数据；项目文件与个人密钥均保存在本机，重要写入和付费功能都会先弹出确认，涉密项目可全程离线使用核心分析与导出功能。
+                    「沙箱自动」会自动写入草案和当前工程，请先备份。外部写入与付费媒体仍需审批。只读勘察也可能产生云端文本费用。操作超时后请先检查工程和任务回执。
                   </p>
                 </div>
               </div>

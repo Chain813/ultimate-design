@@ -1,4 +1,4 @@
-ruleset_rev: sp2-rules.v1
+ruleset_rev: sp2-rules.v2
 disclaimer: "程序校核提示，不构成法定合规审查或工程审批结论。"
 rules:
   - rule_id: R_PLAN_FAR
@@ -74,11 +74,16 @@ rules:
   - rule_id: R_RENEWAL_DEMO_20
     title: "城市更新拆除讨论假设占比（≤20%）提示"
     category: "urban_renewal_redline"
-    source_doc: "建科〔2021〕63 号与国务院《城市更新“十五五”规划》（国发〔2026〕12 号）"
+    source_doc: "住房和城乡建设部《关于在实施城市更新行动中防止大拆大建问题的通知》建科〔2021〕63号 第一条第（一）项"
+    source_url: "https://www.pjq.gov.cn/jmpjqzjj/gkmlpt/content/2/2723/post_2723367.html"
+    applicability: "按城市更新单元或项目统一分母。违法建筑、经专业鉴定且无修缮保留价值的危房等情形需人工核实。"
+    jurisdiction: "CN"
+    condition_key: "max_discussion_removal_ratio_pct"
     clause: "城市更新单元内拆除建筑面积原则上不超过现状总建筑面积的 20%（仅作假设讨论提示，不扣减现状）"
     skills: ["renewal_variants", "massing_study"]
     machine_checkable: true
     metric_key: "discussion_removal_ratio_pct"
+    default_kind: reference
     default_threshold: 20.0
     operator: "lte"
     unit: "%"
@@ -108,6 +113,7 @@ rules:
     machine_checkable: true
     metric_key: "walk15_coverage_pct"
     condition_key: "target_walk15_coverage_pct"
+    default_kind: reference
     default_threshold: 80.0
     operator: "gte"
     unit: "%"
@@ -132,7 +138,7 @@ rules:
     skills: ["renewal_variants", "massing_study"]
     machine_checkable: false
     rag_query: "日照 消防车道 结构安全 强制性规范"
-    missing_hint: "当前版本不替代专业日照/消防/结构计算，固定标为待专业复核（insufficient_data）。"
+    missing_hint: "当前版本不替代专业日照/消防/结构计算，需由专业人员复核。"
 
   - rule_id: R_GB50180_SUNLIGHT_HOURS
     title: "居住建筑有效日照时数下限校核（GB 50180-2018）"
@@ -143,6 +149,7 @@ rules:
     machine_checkable: true
     metric_key: "min_sunshine_hours"
     condition_key: "required_sunshine_hours"
+    default_kind: reference
     default_threshold: 2.0
     operator: "gte"
     unit: "h"
@@ -171,6 +178,7 @@ rules:
     skills: ["three_lines", "rural_village", "renewal_variants", "massing_study"]
     machine_checkable: true
     metric_key: "redline_overlap_m2"
+    default_kind: geometry_tolerance
     default_threshold: 0.1
     operator: "lte"
     unit: "m²"
@@ -186,6 +194,7 @@ rules:
     machine_checkable: true
     metric_key: "max_homestead_footprint_m2"
     condition_key: "homestead_cap_m2"
+    default_kind: reference
     default_threshold: 160.0
     operator: "lte"
     unit: "m²"

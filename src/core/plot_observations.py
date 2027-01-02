@@ -211,6 +211,8 @@ def score(rows, defaults, weights=None, overrides=None):
     return {
         "ranking": ranking, "eligible_scores": eligible, "incomplete": incomplete,
         "weights": w, "simulated": simulated,
+        "weights_source": "preset" if weights is None else "provided",
+        "sentiment_policy": "field_only" if not simulated else "simulation",
         "missing_metrics": sorted({k for p in incomplete for k in p["missing_metrics"]}),
         "missing_layers": sorted({k for p in incomplete for k in p["missing_layers"]}),
         "top_plot": ranking[0] if ranking else {}, "top_score": ranking[0]["mpi_score"] if ranking else None,

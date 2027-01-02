@@ -2,13 +2,13 @@
 
 [项目首页](../README.md) · [English](../README_EN.md) · [模块功能与边界](HARNESS_MODULES.md) · [版本记录](../CHANGELOG.md) · [功能边界](ROADMAP_AND_STATUS.md)
 
-第一次使用，先[打开长春工程](handover/GETTING_STARTED.md)，在「空间诊断」找到当前路网段数，再[新建自己的工程](handover/NEW_SITE_TUTORIAL.md)。已有项目遇到问题，可直接查[故障排除](handover/FAQ.md)。
+从一个规划问题开始，跟着[智能体选址实操](handover/AGENT_GUIDE.md)查清数据、比较方案并决定是否保存。第一次运行先看[安装与启动](handover/GETTING_STARTED.md)。不接模型时也可以用[六个工作室](handover/USER_GUIDE.md)手动建库和分析。
 
 ## 按任务查阅
 
 | 现在要做什么 | 阅读顺序 |
 | --- | --- |
-| 了解各模块能力、权限边界与 15 包 / 88 项智能体工具 | [模块功能与边界约束](HARNESS_MODULES.md) → [本地 DCC 桥接](../tools/dcc_bridges/README.md) → [功能边界](ROADMAP_AND_STATUS.md) |
+| 查找工具名、运行模式、写入风险与取消行为 | [模块功能与边界约束](HARNESS_MODULES.md) → [本地 DCC 桥接](../tools/dcc_bridges/README.md) → [功能边界](ROADMAP_AND_STATUS.md) |
 | 找入口、快捷键或阶段编号 | [工作室手册](handover/USER_GUIDE.md) → [工作流与阶段表](WORKFLOW.md) → [术语表](GLOSSARY.md) |
 | 按真实规划课题串起 103 项工具与资料规范 | [专题工作流总览](workflows/README.md) → [国土空间与控规](workflows/01_territorial_spatial_planning_framework.md) · [城市更新叙事](workflows/02_sasaki_narrative_and_urban_renewal_workflow.md) · [动态体检与生活圈](workflows/03_urban_health_and_15min_life_circle_workflow.md) · [SU 白模协同](workflows/04_sketchup_white_model_and_dcc_workflow.md) |
 | 导入 GIS、下载底图或提取建筑 | [建库教程](handover/NEW_SITE_TUTORIAL.md) → [字段与坐标检查](practitioner/DATA_PREPARATION_WORKFLOW.md) → [数据来源与存储](handover/DATA_SOURCES.md) |

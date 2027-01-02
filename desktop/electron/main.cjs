@@ -1037,7 +1037,7 @@ async function openDatavPopout(projectId = "changchun_default") {
     : `http://127.0.0.1:${sidecarPort}/`;
   const targetUrl = `${baseUrl}#/datav-popout?project=${encodeURIComponent(
     projectId || "changchun_default"
-  )}&token=${encodeURIComponent(sessionToken)}`;
+  )}`;
 
   if (datavPopoutWindow && !datavPopoutWindow.isDestroyed()) {
     await datavPopoutWindow.loadURL(targetUrl);
@@ -1907,7 +1907,7 @@ async function finishBootIntoStudio(hasCustomProtocol) {
     hasCustomProtocol && (!activeHotBundle?.frontendDir || hotBundleSupportsEarlyOpen);
   const pageUrl = hasCustomProtocol
     ? "app://ultimatedesign/index.html"
-    : `http://127.0.0.1:${sidecarPort}/?token=${encodeURIComponent(sessionToken)}`;
+    : `http://127.0.0.1:${sidecarPort}/`;
   sidecarHealth = waitForSidecarHealth(() => sidecarPort, 45000).then(async (ok) => {
     if (ok && gatewayProc) {
       gatewayReady = true;

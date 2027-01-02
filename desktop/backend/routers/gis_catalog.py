@@ -104,7 +104,7 @@ def download_osm_province_async(payload: dict[str, Any] = Body(default_factory=d
             progress_cb=lambda pct, msg: ctx.update(progress=pct, message=msg, log=msg),
             check_cancelled=ctx.check_cancelled,
         )
-        ctx.update(progress=100, message=f"{res['metadata']['region']} OSM ({res['metadata']['snapshot_date']}) 已就绪", output_path=res["output_path"])
+        ctx.update(progress=100, message=f"{res['metadata']['region']} OSM ({res['metadata']['snapshot_date'] or res['metadata'].get('data_year') or '日期未知'}) 已就绪", output_path=res["output_path"])
         return res
 
     jm = get_job_manager()
@@ -182,7 +182,7 @@ def import_local_osm_async(payload: dict[str, Any] = Body(default_factory=dict))
             download_root=root,
             progress_cb=lambda pct, msg: ctx.update(progress=pct, message=msg, log=msg),
         )
-        ctx.update(progress=100, message=f"已导入本地 OSM ({res['metadata']['snapshot_date']})", output_path=res["output_path"])
+        ctx.update(progress=100, message=f"已导入本地 OSM ({res['metadata']['snapshot_date'] or res['metadata'].get('data_year') or '日期未知'})", output_path=res["output_path"])
         return res
 
     jm = get_job_manager()
@@ -301,7 +301,7 @@ def mount_context_async(payload: dict[str, Any] = Body(default_factory=dict)) ->
         clear_all_caches()
         ctx.update(
             progress=100,
-            message=f"3D 周边语境底图已挂载（{meta.get('region', '')} · {meta.get('snapshot_date', '')}）",
+            message=f"3D 周边语境底图已挂载（{meta.get('region', '')} · {meta.get('snapshot_date') or meta.get('data_year') or '日期未知'}）",
             output_path=str(osm_path),
         )
         return {"status": "ok", "context": meta, "project_version": meta.get("project_version")}

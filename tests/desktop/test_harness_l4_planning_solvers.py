@@ -567,7 +567,7 @@ def test_rural_village_four_categories_homestead_and_farmland_balance(tmp_path):
 
 def test_rules_yaml_retains_existing_10_rules_and_appends_5_l4_rules():
     cat = load_rules_catalog()
-    assert cat["ruleset_rev"] == "sp2-rules.v1"
+    assert cat["ruleset_rev"] == "sp2-rules.v2"
     ids = {r["rule_id"] for r in cat["rules"]}
     expected_legacy = {
         "R_PLAN_FAR", "R_PLAN_DENSITY", "R_PLAN_HEIGHT", "R_PLAN_GREEN", "R_PLAN_SETBACK",

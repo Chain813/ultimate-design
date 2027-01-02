@@ -7,6 +7,7 @@ from typing import Any
 from shapely import force_2d
 from shapely.geometry import LineString, mapping, shape
 
+from desktop.backend.harness_core.tool_execution import begin_tool_commit
 from desktop.backend.harness_core.tool_packs import (
     get_mcp_server,
     is_num,
@@ -764,6 +765,7 @@ def _handle_save_s4_massing_study(ctx: ToolContext, args: dict[str, Any]) -> dic
     boundary_rev, project_ver = resolve_boundary_meta_ro(ctx)
     selected_variant = "B" if str(args.get("selected_variant") or "A").upper() == "B" else "A"
     store = MassingStudyStore(ctx.project_dir, ctx.project_id)
+    begin_tool_commit()
     saved = store.save_study(
         parcel_ref=parcel_ref,
         parcel_name=parcel_name,
@@ -815,6 +817,7 @@ def _handle_fork_or_rollback_proposal(ctx: ToolContext, args: dict[str, Any]) ->
     action = str(args["action"])
     node_id = str(args["node_id"])
     store = ProposalTreeStore(ctx.project_dir, ctx.project_id)
+    begin_tool_commit()
     try:
         if action == "fork":
             node = store.fork_node(

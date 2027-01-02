@@ -184,15 +184,16 @@ def compute_sha256(file_path: Path, chunk_size: int = 1024 * 1024) -> str:
 
 def parse_geofabrik_readme_snapshot(readme_text: str) -> tuple[str, str]:
     """Extract (snapshot_iso, snapshot_date) from a Geofabrik README text."""
-    m = re.search(r"as of\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z?)", readme_text or "")
-    if m:
-        iso = m.group(1)
-        return iso, iso[:10]
-    m2 = re.search(r"(\d{4}-\d{2}-\d{2})", readme_text or "")
-    if m2:
-        return m2.group(1), m2.group(1)
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    return today, today
+    text = (readme_text or "").strip()
+    match = re.search(r"\bas of\s+(\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z?)?)\b", text, re.I)
+    value = match[1] if match else text
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z?)?", value):
+        return "", ""
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return "", ""
+    return value, value[:10]
 
 
 def check_disk_space(target_dir: Path, required_bytes: int) -> tuple[bool, int]:
@@ -818,7 +819,7 @@ def download_province_osm(
         raise RuntimeError(f"{entry.name_zh} OSM 下载失败：{'；'.join(errors)}")
 
     snapshot_iso, snapshot_date = parse_geofabrik_readme_snapshot(readme_text)
-    snapshot_month = snapshot_date[:7]
+    snapshot_month = snapshot_date[:7] or "unknown"
     data_year = snapshot_date[:4]
 
     # Atomically extract into a sibling staging dir first, then swap into extract_dir & raw_zip_dir
@@ -828,7 +829,7 @@ def download_province_osm(
         shutil.rmtree(tmp_extract_dir, ignore_errors=True)
     try:
         if progress_cb:
-            progress_cb(88, f"正在安全解压 {entry.name_zh} ({snapshot_date})…")
+            progress_cb(88, f"正在安全解压 {entry.name_zh} ({snapshot_date or '日期未知'})…")
         extracted_files = safe_extract_zip(tmp_zip, tmp_extract_dir, check_cancelled=check_cancelled)
         if check_cancelled:
             check_cancelled()
@@ -859,6 +860,7 @@ def download_province_osm(
         "snapshot_month": snapshot_month,
         "snapshot_date": snapshot_date,
         "snapshot_iso": snapshot_iso,
+        "snapshot_source": "geofabrik_readme" if snapshot_date else "unknown",
         "downloaded_at": _utc_now_iso(),
         "source": used_source,
         "source_url": dl_info["url"],
@@ -882,7 +884,7 @@ def download_province_osm(
     )
 
     if progress_cb:
-        progress_cb(100, f"{entry.name_zh} OSM ({snapshot_date}) 下载并校验完成")
+        progress_cb(100, f"{entry.name_zh} OSM ({snapshot_date or '日期未知'}) 下载并校验完成")
     return {
         "status": "ok",
         "metadata": metadata,
@@ -1106,7 +1108,7 @@ def import_local_osm_zip(
                 break
 
     snapshot_iso, snapshot_date = parse_geofabrik_readme_snapshot(readme_text)
-    snapshot_month = snapshot_date[:7]
+    snapshot_month = snapshot_date[:7] or "unknown"
     data_year = snapshot_date[:4]
 
     root = Path(download_root) if download_root else get_writable_gis_downloads_dir()
@@ -1118,7 +1120,7 @@ def import_local_osm_zip(
 
     extract_dir = root / "normalized" / "osm" / snapshot_month / pid
     if progress_cb:
-        progress_cb(55, f"正在解压 {region_name} ({snapshot_date})…")
+        progress_cb(55, f"正在解压 {region_name} ({snapshot_date or '日期未知'})…")
     extracted_files = safe_extract_zip(copied_zip, extract_dir)
     sha256_hex = compute_sha256(copied_zip)
     audit = inspect_shapefile_dir(extract_dir)
@@ -1133,6 +1135,7 @@ def import_local_osm_zip(
         "snapshot_month": snapshot_month,
         "snapshot_date": snapshot_date,
         "snapshot_iso": snapshot_iso,
+        "snapshot_source": "geofabrik_readme" if snapshot_date else "unknown",
         "downloaded_at": _utc_now_iso(),
         "source": "local_import",
         "source_url": str(src),
@@ -1155,7 +1158,7 @@ def import_local_osm_zip(
         encoding="utf-8",
     )
     if progress_cb:
-        progress_cb(100, f"本地导入 {region_name} ({snapshot_date}) 完成")
+        progress_cb(100, f"本地导入 {region_name} ({snapshot_date or '日期未知'}) 完成")
     return {"status": "ok", "metadata": metadata, "audit": audit, "output_path": str(extract_dir)}
 
 

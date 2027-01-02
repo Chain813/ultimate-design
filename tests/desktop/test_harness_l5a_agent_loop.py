@@ -771,3 +771,99 @@ def test_cross_turn_lru_eviction_reload_replay_preserves_reloaded_pack(tmp_path:
         conn = engine._connections.pop(PID, None)
         if conn is not None:
             conn.close()
+
+
+def test_agent_loop_timeout_stops_remaining_tool_batch_and_skips_late_overlays(tmp_path: Path, monkeypatch):
+    """When the first tool in a multi-tool batch times out, remaining calls are closed with
+    PREVIOUS_TOOL_INTERRUPTED, session enters terminal error state, and no late overlays fire."""
+    engine, folder = _seed_agent_project(tmp_path)
+    try:
+        runtime = AutonomousAgentRuntime(folder, PID, engine=engine)
+        sess = runtime.create_session(
+            title="Batch Timeout Guard",
+            mode="general",
+            permission_preset="balanced",
+            provider_mode="gemini_direct",
+            allow_remote_summary=True,
+            public_data_confirmed=True,
+        )
+        sid = sess["session_id"]
+
+        multi_call_reply = {
+            "call_id": "llm_multi_timeout",
+            "trace_id": "tr_agent_test",
+            "provider": "gemini_direct",
+            "model": "gemini-helium",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_timeout_1",
+                    "name": "get_authorized_project_meta",
+                    "arguments_dict": {},
+                    "raw_arguments": "{}",
+                },
+                {
+                    "id": "call_skipped_2",
+                    "name": "inspect_site_data_quality",
+                    "arguments_dict": {},
+                    "raw_arguments": "{}",
+                },
+            ],
+            "finish_reason": "tool_calls",
+            "usage": {"input_tokens": 50, "output_tokens": 20, "cache_read_tokens": 0, "total_tokens": 70},
+            "estimated_cost_cny": 0.0002,
+            "latency_ms": 20,
+            "raw_message": {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_timeout_1", "type": "function", "function": {"name": "get_authorized_project_meta", "arguments": "{}"}},
+                    {"id": "call_skipped_2", "type": "function", "function": {"name": "inspect_site_data_quality", "arguments": "{}"}},
+                ],
+            },
+            "images_stripped": 0,
+        }
+
+        pipe = runtime._get_pipeline()
+        executed: list[str] = []
+
+        def _timeout_first(tool_name, arguments, ctx, *, call_id=None, **kwargs):
+            executed.append(tool_name)
+            return {
+                "call_id": call_id or "call_timeout_1",
+                "tool_name": tool_name,
+                "pack_id": "pack_perception",
+                "risk_level": "read_only",
+                "status": "error",
+                "guard_decision": "approve",
+                "reason_code": "TOOL_TIMEOUT",
+                "receipt_id": "rcpt_timeout_1",
+                "result": {"status": "error", "reason_code": "TOOL_TIMEOUT"},
+                "llm_result": {"status": "error", "reason_code": "TOOL_TIMEOUT"},
+                "llm_content": json.dumps({"status": "error", "reason_code": "TOOL_TIMEOUT"}),
+                "overlay_geojson": {"type": "FeatureCollection", "features": [{"type": "Feature", "geometry": None, "properties": {}}]},
+                "overlay_summary": "late-overlay-must-be-skipped",
+                "artifact_images": [],
+                "estimated_cost_cny": 0.0,
+                "duration_ms": 120,
+                "truncated": False,
+            }
+
+        monkeypatch.setattr(pipe, "execute", _timeout_first)
+        with patch("desktop.backend.harness_core.agent_loop.call_tool_chat_turn", return_value=multi_call_reply):
+            events = list(runtime.run_turn_events(sid, message="Check project meta and quality"))
+
+        assert executed == ["get_authorized_project_meta"]
+        assert not any(ev.get("event") == "overlay_update" for ev in events)
+        complete_ev = [ev for ev in events if ev.get("event") == "turn_complete"]
+        assert complete_ev and complete_ev[-1]["data"]["reason_code"] == "TOOL_TIMEOUT"
+
+        detail = runtime.get_session(sid)
+        assert detail["status"] == "error"
+        tool_msgs = {m["tool_call_id"]: m["content"] for m in detail["messages"] if m.get("role") == "tool"}
+        assert "call_timeout_1" in tool_msgs and "TOOL_TIMEOUT" in tool_msgs["call_timeout_1"]
+        assert "call_skipped_2" in tool_msgs and "PREVIOUS_TOOL_INTERRUPTED" in tool_msgs["call_skipped_2"]
+    finally:
+        conn = engine._connections.pop(PID, None)
+        if conn is not None:
+            conn.close()

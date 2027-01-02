@@ -360,3 +360,117 @@ def test_verify_tool_catalog_37_tools_mcp_parity_and_workspace_immutability(tmp_
             conn.close()
 
     assert sha256(ws_path.read_bytes()).hexdigest() == ws_sha_before
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_deadline_does_not_wait_for_handler_or_publish_late_writes(tmp_path, explicit):
+    from threading import Event
+
+    from desktop.backend.harness_core.tool_execution import begin_tool_commit
+    from src.core.runtime_adapter import get_active_project_id
+
+    entered, release, done = Event(), Event(), Event()
+    committed = []
+
+    def slow(ctx, args):
+        assert get_active_project_id() == PID
+        entered.set()
+        try:
+            release.wait(5)
+            ctx.extra["state"]["old"] = False
+            begin_tool_commit()
+            committed.append(True)
+        finally:
+            done.set()
+
+    reg = ToolRegistry()
+    reg.register_pack(_make_dummy_pack())
+    reg.register_tool(_make_dummy_tool("slow", handler=slow, risk_level="workspace_write"))
+    pipeline = ToolExecutionPipeline(reg, default_timeout_s=2 if explicit else 0.12)
+    ctx = ToolContext(project_id=PID, project_dir=tmp_path, extra={"skip_ledger_write": True, "state": {"old": True}})
+    try:
+        res = pipeline.execute("slow", {}, ctx, approved=True, timeout_s=0.12 if explicit else None)
+        assert entered.is_set() and not done.is_set()
+        assert res["reason_code"] == "TOOL_TIMEOUT"
+        assert res["duration_ms"] < 1500
+        assert pipeline.execute("slow", {}, ctx, approved=True)["reason_code"] == "TOOL_BUSY"
+    finally:
+        release.set()
+        assert done.wait(2)
+    assert not committed and ctx.extra["state"]["old"]
+
+
+def test_cancel_running_call_and_distinguish_handler_timeout(tmp_path):
+    from threading import Event, Thread
+
+    from desktop.backend.harness_core.tool_execution import cancel_session_tools
+
+    entered, release = Event(), Event()
+
+    def slow(ctx, args):
+        entered.set()
+        release.wait(5)
+
+    def api_timeout(ctx, args):
+        raise TimeoutError("provider timeout")
+
+    reg = ToolRegistry()
+    reg.register_pack(_make_dummy_pack())
+    reg.register_tool(_make_dummy_tool("slow", handler=slow))
+    reg.register_tool(_make_dummy_tool("provider", handler=api_timeout))
+    pipeline = ToolExecutionPipeline(reg)
+    ctx = ToolContext(project_id=PID, project_dir=tmp_path, session_id="session1", extra={"skip_ledger_write": True})
+    results = []
+    waiter = Thread(target=lambda: results.append(pipeline.execute("slow", {}, ctx)))
+    waiter.start()
+    try:
+        assert entered.wait(2)
+        cancel_session_tools(PID, "session1")
+        waiter.join(2)
+        assert results[0]["reason_code"] == "TOOL_CANCELLED"
+    finally:
+        release.set()
+        waiter.join(2)
+    assert pipeline.execute("provider", {}, ctx)["reason_code"] == "TOOL_EXECUTION_ERROR"
+
+
+def test_nested_workspace_guard(tmp_path):
+    from desktop.backend.harness_core.tool_pipeline import readonly_workspace_guard
+    ctx = ToolContext(project_id=PID, project_dir=tmp_path)
+    tool = _make_dummy_tool("write", risk_level="workspace_write")
+    for path in ("workspace.duckdb", "../outside"):
+        result = readonly_workspace_guard(tool, {"layers": [{"output_path": path}]}, ctx, "workspace_write")
+        assert result.decision == "deny"
+
+
+def test_commit_in_progress_cannot_be_reported_cancelled(tmp_path):
+    from threading import Event, Thread
+
+    from desktop.backend.harness_core.tool_execution import begin_tool_commit, cancel_session_tools
+
+    in_commit, release = Event(), Event()
+
+    def committing_write(ctx, args):
+        begin_tool_commit()
+        in_commit.set()
+        release.wait(5)
+        return {"status": "ok", "reason_code": "OK", "receipt_id": "rcpt_committed"}
+
+    reg = ToolRegistry()
+    reg.register_pack(_make_dummy_pack())
+    reg.register_tool(_make_dummy_tool("commit_write", handler=committing_write, risk_level="workspace_write"))
+    pipeline = ToolExecutionPipeline(reg, default_timeout_s=2.0)
+    ctx = ToolContext(project_id=PID, project_dir=tmp_path, session_id="s_commit", extra={"skip_ledger_write": True})
+    results = []
+    worker = Thread(target=lambda: results.append(pipeline.execute("commit_write", {}, ctx, approved=True)))
+    worker.start()
+    try:
+        assert in_commit.wait(2)
+        # Cancel after begin_tool_commit MUST NOT mark an already-committing write as cancelled
+        cancel_session_tools(PID, "s_commit")
+        release.set()
+        worker.join(2)
+    finally:
+        release.set()
+        worker.join(2)
+    assert results and results[0]["status"] == "ok" and results[0]["receipt_id"] == "rcpt_committed"

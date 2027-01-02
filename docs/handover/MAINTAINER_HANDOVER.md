@@ -28,16 +28,16 @@ npm --prefix desktop/electron ci
 ```
 
 [完整打包脚本](../../tools/build_desktop_release.py)接受 `dir`、`nsis` 和 `all`，并支持三种运行时分发模式：
-- `--runtime-mode cas`（**CI 默认 · 推荐**）：跳过 `makensis`，直接由 `win-unpacked` 经 [cas_pack.py](../../tools/cas_pack.py) 切分为 4 个内容寻址 Zstd-19 外壳层（`electron` 89.3 MB / `demo-data` 31.7 MB / `native` 0.42 MB / 日常变动层 `app` **7.4 MB**）并配合 ~416 KB 纯 Rust 原生在线安装器 `native/ud_launcher/bin/ud-installer.exe` 与永久引导器 `ud-launcher.exe`（372 KB）发布至 `releases/cas/channel-stable.json`；客户端后台通过 [casUpdater.cjs](../../desktop/electron/casUpdater.cjs) 对未变层执行 **NTFS 零拷贝硬链接**、仅拉取变动层并在重启时 **1–2 秒 A/B 原子切换**（附 2 次崩溃自动回滚与任务栏固定绑定）。CI 侧启用 `--reuse-live-layers` + 多线程 `zstandard`，对 OSS 与 GitHub 双端均已存在的未变层实现 0 秒跳过重压与 0 秒跳过上传。
+- `--runtime-mode cas` 是分层构建入口。由 [cas_pack.py](../../tools/cas_pack.py) 划分外壳、示范数据、原生组件和应用层。运行时单独管理。以本次清单核对大小、签名与哈希。
 - `--runtime-mode slim`（按需兼容 NSIS）：生成不含内嵌 Python 的轻量化 NSIS 安装器，由 [runtimeManager.cjs](../../desktop/electron/runtimeManager.cjs) 首次拉取运行时包。
 - `--runtime-mode bundled`（本地默认 / 断网合体包）：直接将精简 Python 3.13 与 DuckDB 空间扩展完整打入单文件 NSIS 安装器，适用于纯断网实验室。
 
-独立精简桌面运行时包由 [runtime_pack.py](../../tools/runtime_pack.py) 根据 `requirements.lock.txt` 与桌面排除列表（剔除零后端引用的旧版 Streamlit/Plotly/PyDeck/测试包，完整校验保留 `markitdown`/`fitz`/`jieba`/`sklearn` 与 15 包 / 88 工具）生成确定性 `runtimeId`（如 `py313-desktop-win64-1cbf58d18eb5`），以 Zstd-19 压至约 **320 MB**（`.tar.zst`），仅在依赖变更时由 `release.yml` 重建并同步至阿里云北京 OSS（`releases/runtime/`）与 GitHub 预发布回退标签（`runtime-<runtimeId>`）。OSS 清理严格遵循**引用计数安全 GC**（仅删除不再被现役清单引用的孤立旧层，绝不因新版本自然超过 1 GB 而丢弃现役文件）。当前文档复制范围包含根目录 `LICENSE`、`SKILLS.md`、文档索引、现状页、`handover/` 和 `practitioner/`。
+独立桌面运行时由 [runtime_pack.py](../../tools/runtime_pack.py) 根据依赖锁和打包策略构建。检查精简包能否实际加载桌面注册目录，按[工具清单](../HARNESS_MODULES.md)抽检建库、取数、诊断与交付。源码注册成功无法验证精简包内依赖。
 
 [增量打包脚本](../../tools/build_hot_bundle.py)读取已有前端构建，默认直接读取 `src/__version__.py` 的 `__version__` 与 `MIN_SHELL_VERSION`（纯三段 SemVer，不再使用 `-hot.N` 后缀），以下是本地试包参数示例：
 
 ```powershell
-.\.venv\Scripts\python.exe tools/build_hot_bundle.py --bundle-version 7.4.2 --min-shell-version 7.4.0 --out-dir output/hot-check
+.\.venv\Scripts\python.exe tools/build_hot_bundle.py --bundle-version 7.4.3 --min-shell-version 7.4.0 --out-dir output/hot-check
 ```
 
 检查 `UltimateDESIGN-HotUpdate-*.zip`、`hot-update-manifest.json`、包内元数据、下载地址与 SHA-256。清单默认将阿里云北京 OSS（`https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/<tag>/...`）写入主字段 `hotBundleUrl` / `installerUrl`，同时将 GitHub Releases 写入 `hotBundleMirrors` / `installerMirrors` 作为自动回退备用源（如需临时改为仅 GitHub 主源，可传 `--download-base-url github`）。默认排除片头媒体，确需更新时加 `--include-intro`。补丁包含前端资源和部分工作区文件，不能更换 Electron 主进程或嵌入 Python 环境。最低外壳版本由 `src/__version__.py` 中的 `MIN_SHELL_VERSION` 统一控制（发布工作流默认读取该常量，亦可通过 `min_shell_version` 输入显式覆盖），发布前核对生成值。
@@ -60,11 +60,13 @@ $env:OSS_ACCESS_KEY_SECRET = "<your-ak-secret>"
 
 ## GitHub Actions 触发关系
 
-[CI](../../.github/workflows/ci.yml)对主分支推送及拉取请求运行代码检查、测试和基础诊断。[Release](../../.github/workflows/release.yml)使用标签或手动触发。普通主分支提交不生成安装器。
+[Release](../../.github/workflows/release.yml) 的标签和手动任务都会调用同一提交的 [CI](../../.github/workflows/ci.yml)。所有发布作业都依赖该检查通过。普通主分支提交只执行 CI。仅同步 OSS 时还要核对版本标签指向本次提交，以及 GitHub Release 附件名和摘要，缺失或不匹配时停止同步。
+
+发布前运行 [AGENTS.md](../../AGENTS.md) 第 6 条及全量 Python 测试，核对干净检出和交付目录的严格扫描。涉及 Electron 主进程的改动必须构建新外壳才能生效。旧外壳仍需验证兼容热更新，保持最低兼容版本独立。
 
 | 触发 | 源码骨架 | 热更新 | Windows 分发产物 | 运行时包 (`runtime-pack`) |
 | --- | --- | --- | --- | --- |
-| 手动 `all`（默认 `cas`） | 是 | 是 | 5 层 Zstd-19 CAS + ~416 KB `UltimateDESIGN-Installer.exe` | 按 `requirements.lock.txt` 哈希自动探测，线上已存在则跳过 |
+| 手动 `all`（默认 `cas`） | 是 | 是 | 5 层 Zstd-19 CAS + `UltimateDESIGN-Installer.exe` | 按 `requirements.lock.txt` 哈希自动探测，线上已存在则跳过 |
 | 手动 `hot-only` | 否 | 是 | 否 | 跳过 |
 | 手动 `full-only` | 否 | 否 | 按 `runtime_mode`（`cas`/`slim`/`bundled`）构建 | 仅在 `cas`/`slim` 且线上缺失时构建 |
 | 手动 `runtime-only` | 否 | 否 | 否 | 强制重建并发布 Zstd-19 运行时包到 OSS + GitHub |

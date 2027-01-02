@@ -141,6 +141,7 @@ def test_site_diagnostic_engine_polygon_and_multipolygon_without_shape_area(tmp_
     }
     custom_plots_file.write_text(json.dumps(fc, ensure_ascii=False), encoding="utf-8")
 
+    monkeypatch.setattr("src.engines.site_diagnostic_engine.uses_demo_site", lambda: True)
     monkeypatch.setitem(
         __import__("src.engines.site_diagnostic_engine", fromlist=["SHP_FILES"]).SHP_FILES,
         "plots",

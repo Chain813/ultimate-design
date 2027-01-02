@@ -4,6 +4,10 @@
 
 从仓库根目录运行。示例使用当前项目的 Python 3.13 虚拟环境。批量处理、修复和打包工具可能覆盖产物，先核对脚本内的输入和输出路径。
 
+## 工具目录与发布检查
+
+在仓库根目录执行 `python -m tools.agent_tool_catalog` 比较桌面注册表与[工具目录](../docs/HARNESS_MODULES.md)。有意变更时追加 `--write` 更新标记之间的表格，再审查风险分组。`verify_release_assets.py` 为仅同步发布附件的流程核对文件名与摘要。目录检查、摘要比对和最终交付扫描分别执行。
+
 ## 诊断
 
 ```powershell

@@ -32,12 +32,39 @@ def project(tmp_path, monkeypatch):
         set_active_project_id(DEFAULT_PROJECT_ID)
 
 
+@pytest.mark.parametrize("code", ["dr_004", "dr_005"])
+def test_teaching_boundary_requires_confirmation_for_delivery(project, code):
+    from desktop.backend.harness_core.tool_packs.workspace_bootstrap import _handle_confirm_preset_redline
+    from desktop.backend.harness_core.tool_registry import ToolContext
+
+    engine, client = project
+    assert engine.load_stage_bus_flat()["00_layer_source_boundary"]["origin"] == "preset_seed"
+    paths = [("compose-a3", {"code": code}), ("render-drawing", {"drawing_type": code})]
+    for endpoint, payload in paths:
+        result = client.post(f"/api/v1/delivery/stage13/{endpoint}", json=payload)
+        assert result.status_code == 422 and "教学预设" in result.json()["detail"]
+    ctx = ToolContext(project_id="nanjing", project_dir=engine.projects_root / "nanjing", engine=engine)
+    _handle_confirm_preset_redline(ctx, {})
+    for endpoint, payload in paths:
+        result = client.post(f"/api/v1/delivery/stage13/{endpoint}", json=payload)
+        assert result.status_code == 200, result.text
+    source = engine.load_stage_bus_flat()["00_layer_source_boundary"]
+    engine.save_stage_bus_item("00", "layer_source_boundary", {**source, "revision": "stale"}, "nanjing")
+    assert client.post("/api/v1/delivery/stage13/compose-a3", json={"code": code}).status_code == 409
+
+
 def test_empty_project_exports_no_demo_layers_or_image(project):
-    _, client = project
+    engine, client = project
+    # The teaching project has plots but no buildings.
     dxf = client.post("/api/v1/delivery/stage13/export-dxf", json={"max_buildings": 50})
     assert dxf.status_code == 200, dxf.text
     assert "02_EXISTING_BLDG" in dxf.json()["missing_layers"]
     assert "02_EXISTING_BLDG" not in dxf.json()["active_layers_exported"]
+
+    engine.create_project("blank", "空白工程", clone_default=False)
+    engine.switch_project("blank")
+    assert "00_layer_source_boundary" not in engine.load_stage_bus_flat()
+    assert client.post("/api/v1/delivery/stage13/export-dxf", json={}).status_code == 422
 
     a3 = client.post("/api/v1/delivery/stage13/compose-a3", json={"code": "dr_004"})
     assert a3.status_code == 422

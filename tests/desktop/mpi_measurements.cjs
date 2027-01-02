@@ -27,6 +27,7 @@ function load(file, extras = {}) {
 const Section = ({ children }) => React.createElement("section", null, children);
 const { MpiTargetingPanel } = load("features/diagnosis/MpiTargetingPanel.tsx", {
   "lucide-react": {ArrowRight: "i", RotateCcw: "i", Target: "i"},
+  "../../components/ui/ActionableBlockerCard": {ActionableBlockerCard: () => null},
   "../../components/ui/AppleButton": {AppleButton: Section},
   "../../components/ui/InspectorSection": {InspectorSection: Section},
   "../../utils/metrics": load("utils/metrics.ts")
@@ -57,7 +58,7 @@ function view(row, previous = {}) {
     visit(el.props.children);
   }
   visit(tree);
-  return { values, inputs, list, change(index, value) {
+  return { html, values, inputs, list, change(index, value) {
     controls[index].onChange({ target: {value} });
     return JSON.parse(JSON.stringify(overrides));
   }};
@@ -67,6 +68,8 @@ test("normal values retain ratio units and original list percentages", () => {
   const ui = view(measured);
   assert.deepEqual(ui.values, ["1.25", "0.32", "0.18"]);
   assert.match(ui.list, /FAR 1\.25 · 密度 32%/);
+  assert.match(ui.html, /初始权重为预设/);
+  assert.match(ui.html, /文本推估不参与排名/);
   assert.deepEqual(view({...measured, bcr: 32}).values, ui.values);
 });
 

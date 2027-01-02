@@ -40,6 +40,8 @@ export function splitHighlightSpan(
 export function ruleStatusLabel(status: string): string {
   if (status === "ok") return "满足阈值";
   if (status === "blocked") return "触发约束";
+  if (status === "advisory") return "仅供参考";
+  if (status === "manual_review") return "需人工复核";
   return "待核验/缺数据";
 }
 

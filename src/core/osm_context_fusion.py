@@ -18,6 +18,7 @@ Architecture:
 
 from __future__ import annotations
 
+from datetime import date
 import json
 import logging
 import math
@@ -317,6 +318,24 @@ def _load_clipped_shp_to_temp_geojson(
     return len(gdf)
 
 
+def _osm_dates(year: Any, snapshot: Any) -> tuple[str, str]:
+    """Keep provided precision. A year is not evidence for a particular month."""
+    year, snapshot = str(year or "").strip(), str(snapshot or "").strip()
+    year = year if len(year) == 4 and year.isdigit() and year != "0000" else ""
+    if len(snapshot) == 4 and snapshot.isdigit():
+        snapshot_year, snapshot = snapshot, ""
+    elif len(snapshot) in (7, 10):
+        try:
+            snapshot_year = date.fromisoformat(snapshot + ("-01" if len(snapshot) == 7 else "")).isoformat()[:4]
+        except ValueError:
+            return year, ""
+    else:
+        return year, ""
+    if year and year != snapshot_year:
+        raise ValueError("OSM 数据年份与快照日期冲突，请核对数据来源。")
+    return year or snapshot_year, snapshot
+
+
 def mount_osm_context_layers(
     conn: duckdb.DuckDBPyConnection,
     pq_dir: Path,
@@ -349,8 +368,7 @@ def mount_osm_context_layers(
             region_name = region_name or str(disk_meta.get("region", ""))
         except Exception:
             pass
-    data_year = data_year or (snapshot_date[:4] if snapshot_date else "2026")
-    snapshot_date = snapshot_date or f"{data_year}-12"
+    data_year, snapshot_date = _osm_dates(data_year, snapshot_date)
 
     base_bbox = explicit_bbox if explicit_bbox is not None else resolve_project_bbox(conn)
     if base_bbox is None:
@@ -428,6 +446,7 @@ def mount_osm_context_layers(
                     '' AS hist_batch,
                     'osm_context' AS data_source,
                     ? AS data_year,
+                    ? AS snapshot_date,
                     ST_Area_Spheroid(ST_FlipCoordinates(geom)) AS footprint_m2,
                     ST_XMin(geom) AS min_lon,
                     ST_YMin(geom) AS min_lat,
@@ -437,7 +456,7 @@ def mount_osm_context_layers(
                 FROM ST_Read(?)
                 WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom)
                 """,
-                [snapshot_date, posix],
+                [data_year, snapshot_date, posix],
             )
             counts["buildings"] = _table_count(conn, "osm_context_buildings")
             _normalize_table_crs84(conn, "osm_context_buildings")
@@ -473,6 +492,7 @@ def mount_osm_context_layers(
                     COALESCE(TRY_CAST(layer AS INTEGER), 0) AS layer,
                     'osm_context' AS data_source,
                     ? AS data_year,
+                    ? AS snapshot_date,
                     ST_Length_Spheroid(ST_FlipCoordinates(geom)) AS length_m,
                     ST_XMin(geom) AS min_lon,
                     ST_YMin(geom) AS min_lat,
@@ -482,7 +502,7 @@ def mount_osm_context_layers(
                 FROM ST_Read(?)
                 WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom)
                 """,
-                [snapshot_date, posix],
+                [data_year, snapshot_date, posix],
             )
             counts["roads"] = _table_count(conn, "osm_context_roads")
             _normalize_table_crs84(conn, "osm_context_roads")
@@ -509,6 +529,7 @@ def mount_osm_context_layers(
                     CAST(CASE {lu_col_cases} ELSE '#e2e8f0' END AS VARCHAR) AS color,
                     'osm_context' AS data_source,
                     ? AS data_year,
+                    ? AS snapshot_date,
                     ST_Area_Spheroid(ST_FlipCoordinates(geom)) AS area_m2,
                     ST_XMin(geom) AS min_lon,
                     ST_YMin(geom) AS min_lat,
@@ -518,7 +539,7 @@ def mount_osm_context_layers(
                 FROM ST_Read(?)
                 WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom)
                 """,
-                [snapshot_date, posix],
+                [data_year, snapshot_date, posix],
             )
             counts["landuse"] = _table_count(conn, "osm_context_landuse")
             _normalize_table_crs84(conn, "osm_context_landuse")
@@ -540,6 +561,7 @@ def mount_osm_context_layers(
                     COALESCE(CAST(fclass AS VARCHAR), 'water') AS fclass,
                     'osm_context' AS data_source,
                     ? AS data_year,
+                    ? AS snapshot_date,
                     ST_XMin(geom) AS min_lon,
                     ST_YMin(geom) AS min_lat,
                     ST_XMax(geom) AS max_lon,
@@ -548,7 +570,7 @@ def mount_osm_context_layers(
                 FROM ST_Read(?)
                 WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom)
                 """,
-                [snapshot_date, posix],
+                [data_year, snapshot_date, posix],
             )
             counts["water"] = _table_count(conn, "osm_context_water")
             _normalize_table_crs84(conn, "osm_context_water")
@@ -570,6 +592,7 @@ def mount_osm_context_layers(
                     COALESCE(CAST(fclass AS VARCHAR), 'rail') AS fclass,
                     'osm_context' AS data_source,
                     ? AS data_year,
+                    ? AS snapshot_date,
                     ST_XMin(geom) AS min_lon,
                     ST_YMin(geom) AS min_lat,
                     ST_XMax(geom) AS max_lon,
@@ -578,7 +601,7 @@ def mount_osm_context_layers(
                 FROM ST_Read(?)
                 WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom)
                 """,
-                [snapshot_date, posix],
+                [data_year, snapshot_date, posix],
             )
             counts["rails"] = _table_count(conn, "osm_context_rails")
             _normalize_table_crs84(conn, "osm_context_rails")
@@ -599,6 +622,7 @@ def mount_osm_context_layers(
         "region": region_name or province_id,
         "data_year": data_year,
         "snapshot_date": snapshot_date,
+        "date_precision": {10: "day", 7: "month"}.get(len(snapshot_date), "year" if data_year else "unknown"),
         "buffer_m": buf_m,
         "dx_m": float(dx_m),
         "dy_m": float(dy_m),
@@ -638,7 +662,7 @@ def rebuild_materialized_fusion_tables(
 
     mask_expand_m = float(ctx_meta.get("mask_expand_m", 0.0))
     layer_states = ctx_meta.get("layer_states") or {}
-    snap_date = str(ctx_meta.get("snapshot_date") or ctx_meta.get("data_year") or "2026").replace("'", "''")
+    snap_date = str(ctx_meta.get("data_year") or "").replace("'", "''")
     bbox = resolve_project_bbox(conn)
     ref_lat = 0.5 * (bbox[1] + bbox[3]) if bbox else 35.0
     fused_summary: dict[str, dict[str, int]] = {}
@@ -983,7 +1007,15 @@ def rebuild_materialized_fusion_tables(
             continue
 
         combined_sql = "\nUNION ALL\n".join(branches)
-        conn.execute(f'CREATE TABLE "{fused_tbl}" AS {combined_sql}')
+        # A building-only supplement may have a different date than the road package.
+        layer_date = (ctx_meta.get("building_context_year") if lyr == "buildings" and
+                      ctx_meta.get("building_context_source") else ctx_meta.get("snapshot_date"))
+        conn.execute(
+            f"""CREATE TABLE "{fused_tbl}" AS SELECT *,
+                CASE WHEN data_source = 'osm_context' THEN ? ELSE '' END AS snapshot_date
+                FROM ({combined_sql})""",
+            [str(layer_date or "")],
+        )
 
         conn.execute("DROP TABLE IF EXISTS _fusion_mask")
         _normalize_table_crs84(conn, fused_tbl)
@@ -1035,8 +1067,8 @@ def mount_building_context_from_geojson(
     geojson_path: Path,
     *,
     source_label: str = "gba_2025",
-    data_year: str = "2025",
-    snapshot_date: str = "2025",
+    data_year: str = "",
+    snapshot_date: str = "",
     region_name: str = "",
     attribution: str = "",
     buffer_m: float | None = None,
@@ -1187,8 +1219,8 @@ def mount_building_context_from_geojson(
         "osm_dir": existing.get("osm_dir", ""),
         "province_id": existing.get("province_id", ""),
         "region": existing.get("region") or region_name or source_label,
-        "data_year": existing.get("data_year") or data_year,
-        "snapshot_date": existing.get("snapshot_date") or snapshot_date or data_year,
+        "data_year": existing.get("data_year", data_year),
+        "snapshot_date": existing.get("snapshot_date", snapshot_date),
         "buffer_m": float(existing.get("buffer_m")) if existing.get("buffer_m") is not None else float(buffer_m if buffer_m is not None else 1000.0),
         "dx_m": float(existing.get("dx_m", 0.0)),
         "dy_m": float(existing.get("dy_m", 0.0)),

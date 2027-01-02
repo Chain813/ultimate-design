@@ -300,7 +300,7 @@ export function RulesCheckPane({ project, workspace, onJumpToMaterial, onRulesRe
 
           <div className={card} role="status">
             <p className="font-semibold">
-              校核结果 · 通过 {result.summary.ok} / 触发约束 {result.summary.blocked} / 待核验 {result.summary.insufficient_data}
+              满足阈值 {result.summary.ok} / 触发约束 {result.summary.blocked} / 参考 {result.summary.advisory ?? 0} / 人工复核 {result.summary.manual_review ?? 0} / 缺数据 {result.summary.insufficient_data}
             </p>
             <div className="max-h-48 space-y-1.5 overflow-y-auto">
               {result.rule_results.map((r) => (
@@ -320,7 +320,12 @@ export function RulesCheckPane({ project, workspace, onJumpToMaterial, onRulesRe
                     </span>
                   </div>
                   <p className="text-[11px]">{r.message}</p>
-                  <p className={hint}>依据：{r.source_doc}</p>
+                  <p className={hint}>{r.source_doc}</p>
+                  {r.applicability && <p className={hint}>{r.applicability}</p>}
+                  {r.threshold_source && r.threshold_source !== "missing" && (
+                    <p className={hint}>参数来源 · {r.threshold_source === "locked_project"
+                      ? "项目锁定条件" : r.threshold_source === "project_input" ? "本次项目输入" : "规则库预设"}</p>
+                  )}
                 </div>
               ))}
             </div>

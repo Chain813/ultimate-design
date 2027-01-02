@@ -23,7 +23,7 @@ function makeSignedJsonRoute(payloadObj) {
   };
 }
 
-test("casUpdater hardlinks unchanged layers with 0 network bytes, downloads only changed app layer, and prepares A/B switch", async () => {
+test("casUpdater reuses unchanged layers via hardlink or verified copy without downloading them", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ud-cas-updater-"));
   try {
     const installRoot = path.join(tmp, "UltimateDESIGN");
@@ -156,12 +156,30 @@ test("casUpdater hardlinks unchanged layers with 0 network bytes, downloads only
     assert.deepEqual(res.downloadedLayers, ["app"]);
     assert.equal(requestedUrls.length, 3, "only channel-stable.json + .sig + changed app layer fetched");
 
-    // Verify true NTFS zero-copy hardlink (same inode) for UltimateDESIGN.exe
+    // Probe the same directory independently. A hardlink-capable filesystem
+    // must exercise the zero-copy path. Sandboxed volumes may deny link().
+    const probe = path.join(slot740, "link-probe");
+    let linksAllowed = true;
+    try {
+      fs.linkSync(path.join(slot740, "UltimateDESIGN.exe"), probe);
+    } catch (error) {
+      if (!["EPERM", "EACCES", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"].includes(error.code)) throw error;
+      linksAllowed = false;
+      t.diagnostic(`Hardlinks unavailable (${error.code}). Verifying copy fallback.`);
+    }
+    if (linksAllowed) fs.unlinkSync(probe);
     const newSlot = path.join(installRoot, "app-7.5.0");
     assert.equal(fs.readFileSync(path.join(newSlot, "resources", "app.asar"), "utf-8"), "NEW-APP-7.5.0");
     const oldIno = fs.statSync(path.join(slot740, "UltimateDESIGN.exe")).ino;
     const newIno = fs.statSync(path.join(newSlot, "UltimateDESIGN.exe")).ino;
-    assert.equal(newIno, oldIno, "unchanged electron layer must be NTFS hardlinked (same inode)");
+    if (linksAllowed) {
+      assert.equal(newIno, oldIno, "unchanged electron layer must be NTFS hardlinked (same inode)");
+    } else {
+      assert.notEqual(newIno, oldIno, "copy fallback must produce an independent file");
+    }
+    for (const slot of [slot740, newSlot]) {
+      assert.equal(fs.readFileSync(path.join(slot, "UltimateDESIGN.exe"), "utf8"), "MZ-ELECTRON-BINARY-SHARED");
+    }
 
     // Prepare pending switch & verify pending-switch.json
     const sw = casUpdater.preparePendingSlotSwitch(installRoot, path.join(installRoot, "UltimateDESIGN.exe"));

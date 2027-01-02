@@ -11,11 +11,13 @@ from io import BytesIO
 import logging
 import math
 from pathlib import Path
+import threading
 from typing import Any
 
 import matplotlib
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
 from matplotlib.patches import FancyBboxPatch, Polygon as MplPolygon
 from PIL import Image
 from pyproj import Transformer
@@ -33,8 +35,10 @@ from desktop.backend.harness_s6.compliance import (
 )
 from desktop.backend.harness_sp1.store import StoreError
 
-plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "PingFang SC", "Noto Sans CJK SC", "DejaVu Sans"]
-plt.rcParams["axes.unicode_minus"] = False
+matplotlib.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "PingFang SC", "Noto Sans CJK SC", "DejaVu Sans"]
+matplotlib.rcParams["axes.unicode_minus"] = False
+
+_MPL_RENDER_LOCK = threading.RLock()
 
 logger = logging.getLogger("ultimatedesign.harness_figures")
 
@@ -611,7 +615,8 @@ def _render_spatial_figure(
         )
 
     width_px, height_px, dpi = 1800, 1125, 300
-    fig = plt.figure(figsize=(width_px / dpi, height_px / dpi), dpi=dpi, facecolor="#F5F5F7")
+    fig = Figure(figsize=(width_px / dpi, height_px / dpi), dpi=dpi, facecolor="#F5F5F7")
+    FigureCanvasAgg(fig)
     gs = fig.add_gridspec(1, 2, width_ratios=[2.55, 1.0], wspace=0.04, left=0.03, right=0.97, top=0.87, bottom=0.08)
     ax = fig.add_subplot(gs[0, 0])
     ax_info = fig.add_subplot(gs[0, 1])
@@ -790,7 +795,7 @@ def _render_spatial_figure(
     fig.savefig(png_buf, format="png", dpi=dpi)
     svg_buf = BytesIO()
     fig.savefig(svg_buf, format="svg")
-    plt.close(fig)
+    fig.clear()
 
     raw_png = png_buf.getvalue()
     gb_meta = build_gb45438_metadata(
@@ -814,7 +819,8 @@ def _render_chart_figure(
     origin: str = "ai",
 ) -> tuple[bytes, bytes, int, int, str]:
     width_px, height_px, dpi = 1800, 1050, 300
-    fig = plt.figure(figsize=(width_px / dpi, height_px / dpi), dpi=dpi, facecolor="#F5F5F7")
+    fig = Figure(figsize=(width_px / dpi, height_px / dpi), dpi=dpi, facecolor="#F5F5F7")
+    FigureCanvasAgg(fig)
 
     fig.text(0.04, 0.94, title, fontsize=11.5, fontweight="bold", color="#1D1D1F", va="top")
     fig.text(0.04, 0.895, (subtitle or f"工程：{project_id} · 确定性定量计算结果")[:110], fontsize=6.5, color="#6E6E73", va="top")
@@ -898,7 +904,7 @@ def _render_chart_figure(
     fig.savefig(png_buf, format="png", dpi=dpi)
     svg_buf = BytesIO()
     fig.savefig(svg_buf, format="svg")
-    plt.close(fig)
+    fig.clear()
 
     raw_png = png_buf.getvalue()
     gb_meta = build_gb45438_metadata(
@@ -934,27 +940,28 @@ def render_tool_figure_pair(
         or f"工具：{tool_name} · 状态：{status} · 工程：{project_id}"
     )
 
-    if features:
-        png_b, svg_b, w, h, crs_label = _render_spatial_figure(
-            features=features,
-            title=title,
-            subtitle=subtitle,
-            metrics=metrics,
-            accent=accent,
-            receipt_id=receipt_id,
-            project_id=project_id,
-            origin=origin,
-        )
-    else:
-        png_b, svg_b, w, h, crs_label = _render_chart_figure(
-            title=title,
-            subtitle=subtitle,
-            metrics=metrics,
-            accent=accent,
-            receipt_id=receipt_id,
-            project_id=project_id,
-            origin=origin,
-        )
+    with _MPL_RENDER_LOCK:
+        if features:
+            png_b, svg_b, w, h, crs_label = _render_spatial_figure(
+                features=features,
+                title=title,
+                subtitle=subtitle,
+                metrics=metrics,
+                accent=accent,
+                receipt_id=receipt_id,
+                project_id=project_id,
+                origin=origin,
+            )
+        else:
+            png_b, svg_b, w, h, crs_label = _render_chart_figure(
+                title=title,
+                subtitle=subtitle,
+                metrics=metrics,
+                accent=accent,
+                receipt_id=receipt_id,
+                project_id=project_id,
+                origin=origin,
+            )
     return png_b, svg_b, w, h, crs_label, metrics
 
 

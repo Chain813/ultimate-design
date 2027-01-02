@@ -67,19 +67,20 @@ test("buildApiUrl auto-attaches token to local /output/ URLs and never leaks tok
     "http://127.0.0.1:8765/output/aigc/render.png?v=1&token=existing_tok"
   );
 
-  // 3. Explicit loopback URLs targeting /output/ auto-attach token
+  // 3. Only the configured sidecar origin gets the query credential.
   assert.equal(
     buildApiUrl("http://127.0.0.1:8765/output/aigc/x.png"),
     `http://127.0.0.1:8765/output/aigc/x.png?token=${encTok}`
   );
-  assert.equal(
-    buildApiUrl("http://localhost:8765/output/aigc/x.png"),
-    `http://localhost:8765/output/aigc/x.png?token=${encTok}`
-  );
-  assert.equal(
-    buildApiUrl("http://[::1]:8765/output/aigc/x.png"),
-    `http://[::1]:8765/output/aigc/x.png?token=${encTok}`
-  );
+  for (const url of [
+    "http://localhost:8765/output/aigc/x.png",
+    "http://[::1]:8765/output/aigc/x.png",
+    "http://127.0.0.1:8766/output/aigc/x.png",
+    "https://127.0.0.1:8765/output/aigc/x.png",
+    "http://other@127.0.0.1:8765/output/aigc/x.png",
+  ]) {
+    assert.equal(buildApiUrl(url, true), url);
+  }
 
   // 4. External HTTPS/HTTP/protocol-relative URLs NEVER receive token= (even with includeQueryToken=true)
   assert.equal(

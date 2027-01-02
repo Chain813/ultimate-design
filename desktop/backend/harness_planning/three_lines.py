@@ -314,13 +314,17 @@ def solve_three_lines_compliance(
             "status": "insufficient_data",
             "reason_code": "MISSING_PERMANENT_FARMLAND_LAYER",
             "overlap_area_m2": None,
+            "raw_overlap_area_m2": None,
+            "tolerance_m2": OVERLAP_TOLERANCE_M2,
+            "tolerance_applied": False,
             "overlap_geojson": None,
             "parcel_overlaps": [],
         }
     else:
         pf_proj = plane.project(pf_wgs)
         inter = proposed_union.intersection(pf_proj)
-        ov_area = round(float(inter.area), 3)
+        raw_ov = float(inter.area)
+        ov_area = round(raw_ov, 3)
         parcel_overlaps = []
         for p in parsed_parcels:
             pi = p["proj_geom"].intersection(pf_proj)
@@ -332,6 +336,9 @@ def solve_three_lines_compliance(
                 "status": "blocked",
                 "reason_code": "ENCROACH_PERMANENT_FARMLAND",
                 "overlap_area_m2": ov_area,
+                "raw_overlap_area_m2": round(raw_ov, 6),
+                "tolerance_m2": OVERLAP_TOLERANCE_M2,
+                "tolerance_applied": False,
                 "overlap_geojson": ov_gj,
                 "parcel_overlaps": parcel_overlaps,
             }
@@ -350,6 +357,9 @@ def solve_three_lines_compliance(
                 "status": "ok",
                 "reason_code": "OK",
                 "overlap_area_m2": 0.0,
+                "raw_overlap_area_m2": round(raw_ov, 6),
+                "tolerance_m2": OVERLAP_TOLERANCE_M2,
+                "tolerance_applied": raw_ov > 0.0,
                 "overlap_geojson": None,
                 "parcel_overlaps": [],
             }
@@ -360,13 +370,17 @@ def solve_three_lines_compliance(
             "status": "insufficient_data",
             "reason_code": "MISSING_ECOLOGICAL_REDLINE_LAYER",
             "overlap_area_m2": None,
+            "raw_overlap_area_m2": None,
+            "tolerance_m2": OVERLAP_TOLERANCE_M2,
+            "tolerance_applied": False,
             "overlap_geojson": None,
             "parcel_overlaps": [],
         }
     else:
         eco_proj = plane.project(eco_wgs)
         inter = proposed_union.intersection(eco_proj)
-        ov_area = round(float(inter.area), 3)
+        raw_ov = float(inter.area)
+        ov_area = round(raw_ov, 3)
         parcel_overlaps = []
         for p in parsed_parcels:
             pi = p["proj_geom"].intersection(eco_proj)
@@ -378,6 +392,9 @@ def solve_three_lines_compliance(
                 "status": "blocked",
                 "reason_code": "ENCROACH_ECOLOGICAL_REDLINE",
                 "overlap_area_m2": ov_area,
+                "raw_overlap_area_m2": round(raw_ov, 6),
+                "tolerance_m2": OVERLAP_TOLERANCE_M2,
+                "tolerance_applied": False,
                 "overlap_geojson": ov_gj,
                 "parcel_overlaps": parcel_overlaps,
             }
@@ -396,6 +413,9 @@ def solve_three_lines_compliance(
                 "status": "ok",
                 "reason_code": "OK",
                 "overlap_area_m2": 0.0,
+                "raw_overlap_area_m2": round(raw_ov, 6),
+                "tolerance_m2": OVERLAP_TOLERANCE_M2,
+                "tolerance_applied": raw_ov > 0.0,
                 "overlap_geojson": None,
                 "parcel_overlaps": [],
             }
@@ -452,10 +472,14 @@ def solve_three_lines_compliance(
                 })
         else:
             raw_out = proposed_union.difference(udb_proj)
+            raw_out_area = float(raw_out.area)
             udb_check = {
                 "status": "ok",
-                "reason_code": "EXEMPT_RURAL_OR_LINEAR_INFRASTRUCTURE" if (all_exempt and raw_out.area > OVERLAP_TOLERANCE_M2) else "OK",
-                "outside_area_m2": round(float(raw_out.area), 3) if raw_out.area > OVERLAP_TOLERANCE_M2 else 0.0,
+                "reason_code": "EXEMPT_RURAL_OR_LINEAR_INFRASTRUCTURE" if (all_exempt and raw_out_area > OVERLAP_TOLERANCE_M2) else "OK",
+                "outside_area_m2": round(raw_out_area, 3) if raw_out_area > OVERLAP_TOLERANCE_M2 else 0.0,
+                "raw_outside_area_m2": round(raw_out_area, 6),
+                "tolerance_m2": OVERLAP_TOLERANCE_M2,
+                "tolerance_applied": 0.0 < raw_out_area <= OVERLAP_TOLERANCE_M2,
                 "exempt": all_exempt,
                 "outside_geojson": None,
                 "outside_parcels": [],
@@ -541,6 +565,10 @@ def solve_three_lines_compliance(
         float(pf_check["overlap_area_m2"] or 0.0) + float(eco_check["overlap_area_m2"] or 0.0),
         3,
     ) if (pf_check["overlap_area_m2"] is not None or eco_check["overlap_area_m2"] is not None) else None
+    raw_total_redline_overlap_m2 = round(
+        float(pf_check["raw_overlap_area_m2"] or 0.0) + float(eco_check["raw_overlap_area_m2"] or 0.0),
+        6,
+    ) if (pf_check["raw_overlap_area_m2"] is not None or eco_check["raw_overlap_area_m2"] is not None) else None
 
     return {
         "operator_rev": THREE_LINES_REV,
@@ -550,6 +578,8 @@ def solve_three_lines_compliance(
         "project_type": proj_type_clean,
         "parcel_count": len(parsed_parcels),
         "redline_overlap_m2": total_redline_overlap_m2,
+        "raw_redline_overlap_m2": raw_total_redline_overlap_m2,
+        "overlap_tolerance_m2": OVERLAP_TOLERANCE_M2,
         "checks": {
             "permanent_farmland": pf_check,
             "ecological_redline": eco_check,

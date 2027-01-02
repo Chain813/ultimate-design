@@ -10,6 +10,10 @@
 | 命令行专题制图 | [draw_scope_map.py](../../tools/draw_scope_map.py) 和 [drawings](../../tools/drawings/) | 工具加载的图层、配置、图种对应模块 |
 | 批量图册 | [generate_atlas_sheets.py](../../tools/generate_atlas_sheets.py) | 图纸清单、标题、图签和可用素材 |
 
+## 核对自动底图
+
+自建项目渲染 DR-004 或 DR-005 时，把红线来源、修订和当前几何一起核对。空工程、未确认的预设应先补齐或确认范围。来源与几何不一致时重新保存。核实实际 PNG 后再拼框，外部底图另记授权和制图时间。
+
 ## 从桌面单图开始排查
 
 1. 查看 `GET /api/v1/delivery/stage13/drawings` 的图号与题名。前端还会使用内置目录。记录选中的 `code`，例如 `dr_005`。

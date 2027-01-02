@@ -174,23 +174,27 @@ def test_city_preset_resolution_and_api_endpoints(tmp_path: Path, monkeypatch):
         assert upd.status_code == 200
         assert upd.json()["plot"]["effective_height_m"] == 33.5
 
-        dxf_out = tmp_path / "custom_height_test.dxf"
-        dxf_res = client.post(
-            "/api/v1/delivery/stage13/export-dxf",
-            headers=HEADERS,
-            json={"filename": dxf_out.name, "max_buildings": 80},
-        )
-        assert dxf_res.status_code == 200
-        exported_path = Path(dxf_res.json()["file_path"])
-        assert exported_path.exists()
-        from src.utils.vector_exporter import read_dxf_with_declared_encoding
-        ver, cp, _codec, dxf_text = read_dxf_with_declared_encoding(exported_path)
-        assert ver == "AC1021" and cp == "UTF-8"
-        assert "\n39\n33.5\n" in dxf_text or "\n39\n33.5\r\n" in dxf_text or "\n39\n" in dxf_text
-
-        # Restore plot #1 massing state on workspace changchun_default so local dev workspace stays pristine
-        client.post(
-            "/api/v1/diagnosis/plots/massing/preset",
-            headers=HEADERS,
-            json={"preset": "reset_existing"},
-        )
+        dxf_out = tmp_path / f"custom_height_test_{tmp_path.name}.dxf"
+        exported_path: Path | None = None
+        try:
+            dxf_res = client.post(
+                "/api/v1/delivery/stage13/export-dxf",
+                headers=HEADERS,
+                json={"filename": dxf_out.name, "max_buildings": 80},
+            )
+            assert dxf_res.status_code == 200, dxf_res.text
+            exported_path = Path(dxf_res.json()["file_path"])
+            assert exported_path.exists()
+            from src.utils.vector_exporter import read_dxf_with_declared_encoding
+            ver, cp, _codec, dxf_text = read_dxf_with_declared_encoding(exported_path)
+            assert ver == "AC1021" and cp == "UTF-8"
+            assert "\n39\n33.5\n" in dxf_text or "\n39\n33.5\r\n" in dxf_text or "\n39\n" in dxf_text
+        finally:
+            if exported_path is not None:
+                exported_path.unlink(missing_ok=True)
+            # Restore plot #1 massing state on workspace changchun_default so local dev workspace stays pristine
+            client.post(
+                "/api/v1/diagnosis/plots/massing/preset",
+                headers=HEADERS,
+                json={"preset": "reset_existing"},
+            )

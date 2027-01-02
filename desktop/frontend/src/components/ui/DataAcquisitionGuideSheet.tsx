@@ -326,7 +326,7 @@ export function DataAcquisitionGuideSheet({
               <ol className="list-decimal space-y-1 pl-4 text-[12px] text-[var(--label-secondary)]">
                 <li>准备自然资源部门出具的《建设用地规划条件通知书》、控规说明书或设计任务书（支持 `.pdf`、`.docx`、`.pptx`、`.md`）。</li>
                 <li>在「场地接入 → 任务书提取」或「法定底线 → 规划条件台账」直接拖入文档。</li>
-                <li>系统自动提取容积率上限、建筑限高、建筑密度、绿地率及红线退距等指标，经人工复核锁定后自动联动全部校核求解器。</li>
+                <li>提取容积率、限高、建筑密度、绿地率和退距等候选条件后，请对照原文复核并锁定。检查求解结果采用的是哪一项条件，参考值仅供讨论。</li>
               </ol>
             </div>
             <div className="rounded-[8px] border border-[var(--sep-hairline)] bg-[var(--surface-canvas)] px-3 py-2 text-[11.5px] text-[var(--label-secondary)]">

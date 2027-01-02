@@ -23,7 +23,12 @@ if (!process.versions.electron) {
   delete env.ELECTRON_RUN_AS_NODE;
   const result = require("node:child_process").spawnSync(
     electron,
-    ["--disable-background-networking", "--user-data-dir=" + scratch, __filename],
+    [
+      ...(process.platform === "linux" && process.env.CI ? ["--no-sandbox"] : []),
+      "--disable-background-networking",
+      "--user-data-dir=" + scratch,
+      __filename,
+    ],
     { env, windowsHide: true, stdio: "inherit", timeout: 115000 },
   );
   if (result.error) throw result.error;

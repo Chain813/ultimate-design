@@ -50,7 +50,7 @@ def _load_yaml_raw(path_str: str) -> dict[str, Any]:
 def load_rules_catalog() -> dict[str, Any]:
     data = _load_yaml_raw(str(RULES_PATH))
     return {
-        "ruleset_rev": str(data.get("ruleset_rev") or "sp2-rules.v1"),
+        "ruleset_rev": str(data.get("ruleset_rev") or "sp2-rules.v2"),
         "disclaimer": str(data.get("disclaimer") or LEGAL_DISCLAIMER),
         "rules": [dict(r) for r in data["rules"]],
     }
@@ -75,12 +75,21 @@ def _evaluate_single_rule(
         "unit": str(rule.get("unit") or ""),
         "measured_value": None,
         "threshold_value": None,
+        "threshold_source": "missing",
+        "assessment_kind": "project_condition",
+        "source_url": rule.get("source_url"),
+        "applicability": rule.get("applicability"),
+        "jurisdiction": rule.get("jurisdiction"),
+        "effective_from": rule.get("effective_from"),
+        "effective_to": rule.get("effective_to"),
+        "validity": rule.get("validity", "unverified"),
         "delta": None,
     }
     if not rule.get("machine_checkable"):
         return {
             **base,
-            "status": "insufficient_data",
+            "status": "manual_review",
+            "assessment_kind": "manual_review",
             "reason_code": "MANUAL_OR_SPECIALIZED_REVIEW",
             "message": str(rule.get("missing_hint") or "需人工或专门规范复核。"),
         }
@@ -91,8 +100,12 @@ def _evaluate_single_rule(
 
     measured = metrics.get(m_key) if m_key else None
     threshold = planning_conditions.get(c_key) if c_key else None
-    if not _num(threshold) and _num(rule.get("default_threshold")):
+    if _num(threshold):
+        base["threshold_source"] = "project_input"
+    elif _num(rule.get("default_threshold")):
         threshold = rule["default_threshold"]
+        base["threshold_source"] = "catalog"
+        base["assessment_kind"] = rule.get("default_kind", "constraint")
 
     if not _num(measured) or not _num(threshold):
         return {
@@ -109,6 +122,16 @@ def _evaluate_single_rule(
     delta = round(mv - tv, 4)
     passed = (mv <= tv + 1e-9) if op == "lte" else (mv >= tv - 1e-9)
     unit = base["unit"]
+    if base["assessment_kind"] in ("reference", "geometry_tolerance"):
+        tolerance = base["assessment_kind"] == "geometry_tolerance"
+        label = "几何计算容差" if tolerance else "参考值"
+        warning = "容差仅用于消除几何噪声，不代表允许占用。" if tolerance else "请核实本项目适用条件。"
+        return {
+            **base, "status": "advisory",
+            "reason_code": "GEOMETRY_TOLERANCE" if tolerance else "REFERENCE_ONLY",
+            "measured_value": mv, "threshold_value": tv, "delta": delta,
+            "message": f"当前值 {mv:g}{unit}，{label} {tv:g}{unit}，差值 {delta:+g}{unit}。{warning}",
+        }
     if passed:
         msg = f"实测/方案值 {mv:g}{unit} 满足阈值 {tv:g}{unit}（差值 {delta:+g}{unit}）。"
         status, reason = "ok", "WITHIN_THRESHOLD"
@@ -240,6 +263,13 @@ def evaluate_rules_and_rag(
 
     applicable = [r for r in catalog["rules"] if not skill_id or skill_id in (r.get("skills") or [])]
     results = [_evaluate_single_rule(r, m, cond) for r in applicable]
+    supplied = planning_conditions or {}
+    for rule, row in zip(applicable, results, strict=True):
+        key = rule.get("condition_key")
+        if row["threshold_source"] == "project_input" and locked_meta.get("locked_active"):
+            if key in locked_meta["clamped_fields"] or not _num(supplied.get(key)):
+                row["threshold_source"] = "locked_project"
+                row["locked_revision"] = locked_meta.get("locked_revision")
 
     # Construct grounded retrieval query from explicit query or triggered/blocked rules
     q = str(rag_query or "").strip()
@@ -252,6 +282,8 @@ def evaluate_rules_and_rag(
     blocked_count = sum(1 for r in results if r["status"] == "blocked")
     ok_count = sum(1 for r in results if r["status"] == "ok")
     missing_count = sum(1 for r in results if r["status"] == "insufficient_data")
+    advisory_count = sum(r["status"] == "advisory" for r in results)
+    manual_count = sum(r["status"] == "manual_review" for r in results)
     overall = "blocked" if blocked_count > 0 else ("ok" if ok_count > 0 else "insufficient_data")
 
     return {
@@ -264,6 +296,9 @@ def evaluate_rules_and_rag(
             "ok": ok_count,
             "blocked": blocked_count,
             "insufficient_data": missing_count,
+            "advisory": advisory_count,
+            "manual_review": manual_count,
+            "complete": bool(results) and blocked_count + ok_count == len(results),
         },
         "rule_results": results,
         "rag_query": q,

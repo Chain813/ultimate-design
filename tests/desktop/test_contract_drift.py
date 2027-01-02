@@ -285,7 +285,8 @@ def test_credential_isolation_and_provider_routing_matrix(monkeypatch) -> None:
     monkeypatch.setattr(llm_engine, "get_configured_gemini_api_key", lambda: gem_key)
 
     # Matrix 1: resolve_llm_api_key_for_url strictly isolates relay hosts from direct keys
-    llm_engine.register_urban_draw_llm_token_provider(None)
+    # Preserve the desktop callback registered at import time, including on failure.
+    monkeypatch.setattr(llm_engine, "_LLM_DEVICE_TOKEN_PROVIDER", None)
     try:
         for relay_url in (
             "https://draw.239020.xyz/v1/chat/completions",

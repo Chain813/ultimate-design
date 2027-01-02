@@ -34,6 +34,7 @@ import json
 import time
 from typing import Any
 
+from desktop.backend.harness_core.tool_execution import begin_tool_commit
 from desktop.backend.harness_core.tool_packs import (
     make_receipt_id,
     resolve_boundary_meta_ro,
@@ -168,6 +169,7 @@ def _handle_create_project_workspace(ctx: ToolContext, args: dict[str, Any]) -> 
             payload[key] = args[key]
 
     try:
+        begin_tool_commit()
         res = route_create_project(payload)
     except HTTPException as exc:
         return {
@@ -208,6 +210,7 @@ def _handle_switch_project(ctx: ToolContext, args: dict[str, Any]) -> dict[str, 
 
     target_pid = str(args["project_id"]).strip()
     try:
+        begin_tool_commit()
         res = route_switch_project(target_pid)
     except Exception as exc:
         return {
@@ -279,6 +282,7 @@ def _handle_confirm_preset_redline(ctx: ToolContext, args: dict[str, Any]) -> di
             "confirmed_by_user": True,
             "revision": str(revision),
         }
+        begin_tool_commit()
         conn.execute(
             "INSERT OR REPLACE INTO stage_bus (stage_code, key, payload_json, updated_at) VALUES ('00', 'layer_source_boundary', ?, ?)",
             [json.dumps(new_meta, ensure_ascii=False), time.time()],
@@ -392,6 +396,7 @@ def _handle_auto_hydrate_site_context(ctx: ToolContext, args: dict[str, Any]) ->
             payload[k] = args[k]
 
     try:
+        begin_tool_commit()
         res = auto_hydrate_region_async(payload)
     except HTTPException as exc:
         return {
@@ -455,6 +460,7 @@ def _handle_fetch_osm_reference_for_redline(ctx: ToolContext, args: dict[str, An
             bbox=list(pre["bbox"]),
             allow_bbox_transfer=True,
         )
+        begin_tool_commit()
         submitted = osm_reference.submit(confirm)
         return {
             "status": "ok",
@@ -593,6 +599,11 @@ def _handle_compute_ahp_mpi_ranking(ctx: ToolContext, args: dict[str, Any]) -> d
     out: dict[str, Any] = {
         "status": status,
         "reason_code": "OK" if status == "ok" else "MPI_MISSING_EVIDENCE",
+        "weights_source": "provided" if args.get("weights") or any(
+            k in args for k in ("w_poi", "w_soc", "w_env")
+        ) else "agent_preset",
+        "normalized_weights": res.get("normalized_weights"),
+        "sentiment_policy": res.get("sentiment_policy"),
         "top_plot": res.get("top_plot"),
         "top_score": res.get("top_score"),
         "ranking_count": len(res.get("ranking") or []),
@@ -814,6 +825,7 @@ def _handle_generate_nano_banana_image(ctx: ToolContext, args: dict[str, Any]) -
             strict_gis_anchor=bool(args.get("strict_gis_anchor", False)),
             auto_translate_en=bool(args.get("auto_translate_en", False)),
         )
+        begin_tool_commit()
         res = post_generate_image(req)
     except HTTPException as exc:
         return {

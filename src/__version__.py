@@ -6,7 +6,7 @@ Versioning policy (pure 3-part SemVer, no ``-hot.N`` suffix):
 - Generational or breaking milestones -> MAJOR + 1, MINOR = PATCH = 0 (e.g. 7.x.x -> 8.0.0)
 """
 
-__version__ = "7.4.2"
+__version__ = "7.4.3"
 # Only bump MIN_SHELL_VERSION on Electron shell or Python runtime breaking changes;
 # ordinary/minor/major bumps stay compatible so existing shells take seamless hot-updates.
 MIN_SHELL_VERSION = "7.4.0"

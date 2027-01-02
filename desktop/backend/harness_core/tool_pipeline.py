@@ -15,7 +15,6 @@ Stages:
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence, Set as AbstractSet
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from copy import deepcopy
 from dataclasses import dataclass
 import json
@@ -27,6 +26,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from desktop.backend.harness_core.observability import UsageLedgerStore, emit_structured_log
+from desktop.backend.harness_core.tool_execution import run_handler
 from desktop.backend.harness_core.tool_registry import (
     ToolContext,
     ToolDef,
@@ -166,8 +166,14 @@ def readonly_workspace_guard(
     effective_risk: ToolRisk,
 ) -> GuardOutcome:
     """Guarantee workspace.duckdb is never targeted for mutation and block path traversal."""
-    for key, val in arguments.items():
-        if isinstance(val, str):
+    pending = list(arguments.items())
+    while pending:
+        key, val = pending.pop()
+        if isinstance(val, dict):
+            pending.extend(val.items())
+        elif isinstance(val, list):
+            pending.extend((key, item) for item in val)
+        elif isinstance(val, str):
             low = val.lower()
             if effective_risk != "read_only" and "workspace.duckdb" in low:
                 return GuardOutcome(
@@ -374,7 +380,7 @@ class ToolExecutionPipeline:
     ) -> None:
         self.registry = registry
         self.max_llm_output_chars = max(512, int(max_llm_output_chars))
-        self.default_timeout_s = max(1.0, float(default_timeout_s))
+        self.default_timeout_s = max(0.05, float(default_timeout_s))
         self.extra_guards = tuple(extra_guards)
 
     def evaluate_guards(
@@ -736,23 +742,12 @@ class ToolExecutionPipeline:
         eff_timeout = self.default_timeout_s if timeout_s is None else max(0.05, float(timeout_s))
         raw_result: dict[str, Any]
         try:
-            if timeout_s is not None:
-                # Use bounded worker thread when explicit timeout_s is requested
-                with ThreadPoolExecutor(max_workers=1) as pool:
-                    fut = pool.submit(tool.handler, ctx, clean_args)
-                    out = fut.result(timeout=eff_timeout)
-            else:
-                out = tool.handler(ctx, clean_args)
+            out = run_handler(tool, ctx, clean_args, call_id=cid, timeout_s=eff_timeout,
+                              writes=effective_risk != "read_only")
             if isinstance(out, dict):
                 raw_result = dict(out)
             else:
                 raw_result = {"status": "ok", "reason_code": "OK", "value": out}
-        except FuturesTimeoutError:
-            raw_result = {
-                "status": "error",
-                "reason_code": "TOOL_TIMEOUT",
-                "message": f"工具 '{tool.name}' 执行超时（>{eff_timeout:.1f}s）。",
-            }
         except Exception as exc:
             err_code = getattr(exc, "code", None) or "TOOL_EXECUTION_ERROR"
             raw_result = {

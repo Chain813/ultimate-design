@@ -376,7 +376,7 @@ export function ChinaGisDownloadPanel() {
       if (res?.job_id) {
         setActiveJobId(String(res.job_id));
         setJobProgress(15);
-        setJobMessage(`正在裁切并物化 ${item.region} (${item.snapshot_date || item.data_year || "2026"}) 3D 周边底图…`);
+        setJobMessage(`正在裁切并物化 ${item.region} (${item.snapshot_date || item.data_year || "日期未知"}) 3D 周边底图…`);
       }
     } catch (err: any) {
       setMounting(false);
@@ -683,7 +683,7 @@ export function ChinaGisDownloadPanel() {
                         <div className="truncate font-medium text-[var(--label-primary)]">
                           {item.region}
                           <span className="ml-1 rounded bg-emerald-50 px-1 py-0.5 text-[9.5px] font-semibold text-emerald-700 ud-tabular">
-                            {item.snapshot_date || item.data_year}
+                            {item.snapshot_date || item.data_year || "日期未知"}
                           </span>
                         </div>
                         <div className="text-[10px] text-[var(--label-tertiary)]">

@@ -63,6 +63,9 @@ export function MpiTargetingPanel({ model }: { model: SurveyWorkspaceModel }) {
 
   return (
     <div className="px-3.5 pb-4">
+      <p className="mb-2 text-xs text-[var(--label-secondary)]">
+        初始权重为预设，可调整后比较排名。正式评分只采纳有评分字段的舆情记录。文本推估不参与排名。
+      </p>
       {mpiNotice && <p role="status" className="mb-3 text-sm text-[var(--label-secondary)]">{mpiNotice}</p>}
       <InspectorSection
         title="AHP 五维权重调校"

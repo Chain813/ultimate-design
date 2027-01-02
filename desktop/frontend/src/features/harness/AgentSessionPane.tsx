@@ -485,6 +485,7 @@ export function AgentSessionPane({
     streamAbortRef.current = null;
     setStreaming(false);
     setSessionId(null);
+    setPermissionPreset("balanced");
     setError("");
     setVisibleTurnCount(DEFAULT_VISIBLE_TURNS);
     setStreamState(createInitialAgentStreamState());
@@ -518,6 +519,9 @@ export function AgentSessionPane({
     try {
       const detail = await getAgentSession(targetId, project.project);
       setSessionId(detail.session_id);
+      setPermissionPreset(
+        AGENT_PERMISSION_OPTIONS.find((opt) => opt.value === detail.permission_preset)?.value ?? "balanced",
+      );
       setVisibleTurnCount(DEFAULT_VISIBLE_TURNS);
       setStreamState(hydrateAgentStreamStateFromSession(detail));
     } catch (e) {
@@ -1004,6 +1008,10 @@ export function AgentSessionPane({
             </label>
           </div>
 
+          <p className={hint}>
+            {AGENT_PERMISSION_OPTIONS.find((opt) => opt.value === permissionPreset)?.description}
+            {sessionId && " 更换权限请新建会话。"}
+          </p>
           <div className="grid grid-cols-2 gap-2">
             <label className="space-y-1">
               <span className={hint}>模型通道</span>
@@ -1374,7 +1382,7 @@ export function AgentSessionPane({
                   </span>
                 </div>
                 <p className="text-[11px] leading-relaxed text-[var(--label-secondary)]">
-                  选择任一起点，AI 助手将自动联动地图绘制、底图拉取与空间校核工具：
+                  选择起点，先查清范围与资料，再比较可定位的方案。
                 </p>
                 <div className="grid grid-cols-1 gap-1.5">
                   <button

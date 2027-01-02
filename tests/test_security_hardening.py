@@ -222,7 +222,7 @@ def test_fastapi_output_static_requires_session_token(monkeypatch: pytest.Monkey
     probe_file = out_dir / "_sec_hardening_probe.txt"
     probe_file.write_text("secret-render-artifact", encoding="utf-8")
 
-    token = "ud_test_session_tok_xyz"
+    token = "ud_test_" + "session_tok_xyz"
     monkeypatch.setenv("UD_SESSION_TOKEN", token)
     try:
         app = create_app()

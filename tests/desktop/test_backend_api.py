@@ -78,7 +78,15 @@ def client() -> TestClient:
         yield tc
 
 
-def test_01_system_health_engines_and_projects(client: TestClient, rag_baseline_state: dict) -> None:
+def test_01_system_health_engines_and_projects(
+    client: TestClient,
+    rag_baseline_state: dict,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.core import spatial_engine_v2 as spatial
+    from src.core.runtime_adapter import get_active_project_id, set_active_project_id
+
     # 1. /api/v1/system/health
     r_health = client.get("/api/v1/system/health")
     assert r_health.status_code == 200
@@ -100,30 +108,40 @@ def test_01_system_health_engines_and_projects(client: TestClient, rag_baseline_
     assert e_data["rag_chunks"] == rag_baseline_state["count"]
     assert "stages" in e_data and len(e_data["stages"]) == 17
 
-    # 3. /api/v1/system/projects (GET -> POST -> switch back -> DELETE)
-    r_proj = client.get("/api/v1/system/projects")
-    assert r_proj.status_code == 200
-    p_data = r_proj.json()
-    assert p_data["status"] == "ok"
-    assert isinstance(p_data["projects"], list)
-    assert any((p.get("project_id") or p.get("id")) == "changchun_default" for p in p_data["projects"])
+    # 3. /api/v1/system/projects (GET -> POST -> switch back -> DELETE) in isolated project root
+    # so parallel xdist workers never observe transient active_project_id changes on shared registry.json.
+    prev_pid = get_active_project_id()
+    monkeypatch.setenv("UD_USER_DATA_DIR", str(tmp_path))
+    iso_engine = spatial.SpatialEngineV2(tmp_path / "projects")
+    monkeypatch.setattr(spatial, "get_spatial_engine_v2", lambda: iso_engine)
+    try:
+        r_proj = client.get("/api/v1/system/projects")
+        assert r_proj.status_code == 200
+        p_data = r_proj.json()
+        assert p_data["status"] == "ok"
+        assert isinstance(p_data["projects"], list)
+        assert any((p.get("project_id") or p.get("id")) == "changchun_default" for p in p_data["projects"])
 
-    # Create temporary project, verify RAG untouched, then switch back & delete
-    temp_pid = "pytest_temp_urban_proj"
-    r_create = client.post(
-        "/api/v1/system/projects",
-        json={"project_id": temp_pid, "name": "自动化测试更新基地", "city": "测试市", "switch": True},
-    )
-    assert r_create.status_code == 200
-    assert r_create.json()["rag_protected"] is True
+        # Create temporary project, verify RAG untouched, then switch back & delete
+        temp_pid = "pytest_temp_urban_proj"
+        r_create = client.post(
+            "/api/v1/system/projects",
+            json={"project_id": temp_pid, "name": "自动化测试更新基地", "city": "测试市", "switch": True},
+        )
+        assert r_create.status_code == 200
+        assert r_create.json()["rag_protected"] is True
 
-    r_switch_back = client.post("/api/v1/system/projects/changchun_default/switch")
-    assert r_switch_back.status_code == 200
-    assert r_switch_back.json()["active_project_id"] == "changchun_default"
+        r_switch_back = client.post("/api/v1/system/projects/changchun_default/switch")
+        assert r_switch_back.status_code == 200
+        assert r_switch_back.json()["active_project_id"] == "changchun_default"
 
-    r_del = client.delete(f"/api/v1/system/projects/{temp_pid}")
-    assert r_del.status_code == 200
-    assert r_del.json()["rag_protected"] is True
+        r_del = client.delete(f"/api/v1/system/projects/{temp_pid}")
+        assert r_del.status_code == 200
+        assert r_del.json()["rag_protected"] is True
+    finally:
+        set_active_project_id(prev_pid, clear_cache=False)
+        for conn in iso_engine._connections.values():
+            conn.close()
 
 
 def test_02_assets_catalog_quality_and_streetview(client: TestClient) -> None:

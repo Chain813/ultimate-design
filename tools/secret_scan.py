@@ -140,9 +140,20 @@ def scan_directory(
 
         is_scanner_self = rel in {"tools/secret_scan.py", "tests/unit/test_secret_scan.py", "tests/unit/test_demo_outputs_fallback.py"}
         for line_number, line in enumerate(text.splitlines(), start=1):
-            if any(pattern.search(line) for pattern in PATTERNS):
-                if any(safe.search(line) for safe in KNOWN_SAFE_PATTERNS):
-                    continue
+            safe_spans = [
+                (m.start(), m.end())
+                for safe in KNOWN_SAFE_PATTERNS
+                for m in safe.finditer(line)
+            ]
+            has_unsafe_secret = False
+            for pattern in PATTERNS:
+                for match in pattern.finditer(line):
+                    if not any(s0 < match.end() and s1 > match.start() for s0, s1 in safe_spans):
+                        has_unsafe_secret = True
+                        break
+                if has_unsafe_secret:
+                    break
+            if has_unsafe_secret:
                 findings.append((rel, line_number, "secret"))
                 continue
             if check_personal_paths and not is_scanner_self:

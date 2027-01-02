@@ -46,9 +46,11 @@ from desktop.backend.harness_planning.sunlight_fire import (
     HIGH_RISE_THRESHOLD_M,
     MIN_SOLAR_ALTITUDE_DEG,
     STANDARD_DAYS,
+    _is_nearly_convex_polygon,
     _resolve_hemisphere,
     _sample_west_facade_points,
     cast_shadow_polygon,
+    shadow_vector,
     solar_position,
 )
 from desktop.backend.harness_r0.spatial import _GEOM_ERRORS
@@ -1953,6 +1955,33 @@ def _eval_op6_tower_and_road_far(
     )
 
 
+def _prepare_shadow_parts(buildings):
+    """Reuse footprint checks and vertices across all time samples of one study."""
+    parts = []
+    for building in buildings:
+        for geom, height, _ in building["parts"]:
+            fast = isinstance(geom, Polygon) and _is_nearly_convex_polygon(geom)
+            parts.append((geom, height, shapely.get_coordinates(geom) if fast else None))
+    return parts
+
+
+def _sample_shadows(parts, altitude, azimuth):
+    shadows = []
+    for geom, height, vertices in parts:
+        if vertices is None:
+            shadows.append(cast_shadow_polygon(geom, height, altitude, azimuth))
+            continue
+        dx, dy, _ = shadow_vector(height, altitude, azimuth)
+        if abs(dx) < 1e-6 and abs(dy) < 1e-6:
+            shadows.append(geom)
+            continue
+        # Same hull as the base and translated polygons, without rebuilding
+        # rings and a MultiPolygon for every building at every timestamp.
+        points = np.concatenate((vertices, vertices + (dx, dy)))
+        shadows.append(shapely.convex_hull(shapely.linestrings(points)))
+    return shadows
+
+
 def _eval_op7_shadow_isochrone_and_open_space_sun(
     *,
     pack: dict[str, Any],
@@ -2024,7 +2053,7 @@ def _eval_op7_shadow_isochrone_and_open_space_sun(
 
         hit_counts = [0] * len(flat_pts)
         effective_steps_iso = 0
-        proposed_parts = [(pg, ph) for b in proposed for pg, ph, _ in b["parts"]]
+        proposed_parts = _prepare_shadow_parts(proposed)
         for k in range(32):  # 08:00-16:00 at 15 min
             t_h = 8.0 + (k + 0.5) * dt_h
             alt_deg, az_deg = solar_position(lat, decl_iso, t_h)
@@ -2033,7 +2062,7 @@ def _eval_op7_shadow_isochrone_and_open_space_sun(
             effective_steps_iso += 1
             if not flat_pts or not proposed_parts:
                 continue
-            shadows = [cast_shadow_polygon(pg, ph, alt_deg, az_deg) for pg, ph in proposed_parts]
+            shadows = _sample_shadows(proposed_parts, alt_deg, az_deg)
             tree = STRtree(shadows)
             pairs = tree.query(flat_pts, predicate="covered_by")
             hit_pt_indices = set(pairs[0].tolist())
@@ -2141,7 +2170,7 @@ def _eval_op7_shadow_isochrone_and_open_space_sun(
             end_h = float(day_cfg["window_end_h"])
             decl_open = float(day_cfg["declination_deg"])
             n_steps = max(1, int(round((end_h - start_h) / dt_h)))
-            all_parts = [(pg, ph) for b in all_bldgs for pg, ph, _ in b["parts"]]
+            all_parts = _prepare_shadow_parts(all_bldgs)
             eff_steps = 0
             for k in range(n_steps):
                 t_h = start_h + (k + 0.5) * dt_h
@@ -2153,7 +2182,7 @@ def _eval_op7_shadow_isochrone_and_open_space_sun(
                     for gi in range(grid_count):
                         unobstructed[gi] += 1
                     continue
-                shadows = [cast_shadow_polygon(pg, ph, alt_deg, az_deg) for pg, ph in all_parts]
+                shadows = _sample_shadows(all_parts, alt_deg, az_deg)
                 tree = STRtree(shadows)
                 pairs = tree.query(grid_pts, predicate="covered_by")
                 shaded = set(pairs[0].tolist())

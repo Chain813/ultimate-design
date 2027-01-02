@@ -106,6 +106,7 @@ def test_compute_ahp_mpi_ranking_and_overrides(scene):
     """)
     complete(db)
     res = engine.compute_ahp_mpi(project_id=PID)
+    assert res["weights_source"] == "preset" and res["sentiment_policy"] == "field_only"
     assert len(res["radar_by_plot"]) == len(res["radar_by_plot_id"]) == 5
     assert not res["simulated"] and not res["incomplete"]
     ranking = res["ranking"]

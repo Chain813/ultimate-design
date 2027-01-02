@@ -382,10 +382,13 @@ def _save_diagnosis(engine, project_id: str, expected, entries):
     """Commit one verified stage update, restoring the prior in-memory keys on error."""
     from src.core.spatial_engine_v2 import DEFAULT_PROJECT_ID
 
+    from desktop.backend.harness_core.tool_execution import begin_tool_commit
+
     # The request's project binding can outlive the active registry selection.
     with engine._get_project_lock(project_id), engine._lock:
         if _diagnosis_stamp(engine, project_id) != expected:
             raise HTTPException(409, "工程或数据已变化，请重新计算。")
+        begin_tool_commit()
         previous = dict(get_stage_bus())
         # Custom projects share one DuckDB connection; the demo uses the legacy JSON bus.
         conn = None if project_id == DEFAULT_PROJECT_ID else engine._get_connection(project_id)
@@ -440,6 +443,7 @@ def compute_ahp_mpi(payload: dict[str, Any] = Body(default_factory=dict)) -> dic
     ranking = [{**row, **scope} for row in result["ranking"]]
     evidence = {
         **scope, "weights": raw_weights, "normalized_weights": result["weights"],
+        "weights_source": result["weights_source"], "sentiment_policy": result["sentiment_policy"],
         "ranking": ranking, "mpi_ranking": ranking, "eligible_scores": result["eligible_scores"],
         "incomplete": result["incomplete"], "missing_metrics": result["missing_metrics"],
         "missing_layers": result["missing_layers"], "simulated": result["simulated"],
@@ -616,6 +620,8 @@ def run_spatial_syntax(payload: dict[str, Any] | None = Body(default=None)) -> d
     """
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
+    from desktop.backend.harness_core.tool_execution import begin_tool_commit, check_tool_active
+
     body = payload if isinstance(payload, dict) else {}
     engine = get_spatial_engine_v2()
     pid = body.get("project_id", get_active_project_id())
@@ -639,6 +645,8 @@ def run_spatial_syntax(payload: dict[str, Any] | None = Body(default=None)) -> d
             include_footpaths=bool(body.get("include_footpaths", True)),
             bridge_tolerance_m=bridge_tol,
             max_segments=max_seg,
+            check_cancelled=check_tool_active,
+            begin_commit=begin_tool_commit,
         )
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

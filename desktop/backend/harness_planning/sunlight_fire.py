@@ -413,9 +413,15 @@ def _parse_building_records(
         ).strip()
         name = str(item.get("name") or props.get("name") or bid).strip()[:120]
         height_m = _opt_float(_field("height_m"))
+        method = str(_field("height_method") or "input")
+        if _field("height_estimated") is True or method == "default_fallback":
+            method = "source_estimate"
+        if method not in ("floors_x_3m", "floors_x_3.2m", "default_12m", "source_estimate"):
+            method = "input"
         floors = _opt_float(_field("floors", "floor"))
         if height_m is None or height_m <= 0.0:
             if floors is not None and floors > 0.0:
+                method = "floors_x_3m"
                 height_m = round(floors * 3.0, 2)
             else:
                 continue
@@ -461,6 +467,7 @@ def _parse_building_records(
             "is_residential": is_residential,
             "use_verified": use_verified,
             "height_m": height_val,
+            "height_method": method,
             "podium_height_m": podium_height_m,
             "floors": int(round(floors)) if floors is not None and floors > 0 else max(1, int(round(height_val / 3.0))),
             "wgs_geom": geom,
@@ -1967,6 +1974,18 @@ def solve_sunlight_and_fire(
         "standard_day_label": day_cfg["label"],
         "solar_declination_deg": decl_deg,
         "effective_window": f"{_format_solar_time(start_h)}-{_format_solar_time(end_h)}",
+        "assumptions": {
+            "scope": "方案比选。输入高度未独立核实，日照按时间步长采样，间距按高度简化分档，须专项复核。",
+            "estimated_heights": [
+                {"building_id": b["building_id"], "method": b["height_method"], "height_m": b["height_m"]}
+                for b in proposed + context if b["height_method"] != "input"
+            ],
+            "excluded_record_count": len(buildings) + len(context_buildings or []) - len(parsed_primary) - len(parsed_context),
+            "sill_height_m": sill_h,
+            "high_rise_above_m": HIGH_RISE_THRESHOLD_M,
+            "standard_day": day_key,
+            "step_minutes": step_min,
+        },
         "step_minutes": step_min,
         "effective_steps": effective_step_count,
         "required_hours": req_h,

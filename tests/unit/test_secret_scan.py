@@ -87,3 +87,24 @@ class TestMain:
 
         strict_findings = scan_directory(tmp_path, include_docs=True, check_personal_paths=True)
         assert any(rel == "docs/guide.md" and reason == "personal_path" for rel, _, reason in strict_findings)
+
+    def test_detects_secret_in_tests_dir_and_same_line_with_placeholder(self, tmp_path):
+        from tools.secret_scan import scan_directory
+
+        tests_dir = tmp_path / "tests"
+        tests_dir.mkdir()
+        real_sk = "sk-" + "Q" * 24
+        (tests_dir / "sample_case.py").write_text(
+            f'GOOD = "sk-test-safe-sample"; LEAK = "{real_sk}"\n',
+            encoding="utf-8",
+        )
+        findings = scan_directory(tmp_path)
+        assert ("tests/sample_case.py", 1, "secret") in findings
+
+        # Pure placeholder remains clean
+        (tests_dir / "clean_case.py").write_text(
+            'GOOD = "sk-test-safe-sample"\n',
+            encoding="utf-8",
+        )
+        findings2 = scan_directory(tmp_path)
+        assert not any(rel == "tests/clean_case.py" for rel, _, _ in findings2)

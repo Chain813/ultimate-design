@@ -95,13 +95,31 @@ def _project_base_map(code: str) -> Image.Image:
     from PIL import Image, ImageDraw
     from src.core.spatial_engine_v2 import get_spatial_engine_v2
 
+    from desktop.backend.boundary_export import _decode, _snapshot
+    from desktop.backend.project_layer_settings import LayerConflict
+
     engine = get_spatial_engine_v2()
-    if code not in {"dr_004", "dr_005"} or "00_layer_source_boundary" not in engine.load_stage_bus_flat():
-        raise HTTPException(422, "请先导入本工程红线生成区位或范围示意图，其他图种需要提供本工程的成图。")
-    features = engine.get_layer_geojson("boundary")["features"]
-    if not features:
-        raise HTTPException(422, "当前工程缺少可用的红线。")
-    frame = gpd.GeoDataFrame.from_features(features, crs="EPSG:4326")
+    pid = get_active_project_id()
+    if code not in {"dr_004", "dr_005"}:
+        raise HTTPException(422, "该专题图需要提供本工程的成图。")
+    source = engine.load_stage_bus_flat(pid).get("00_layer_source_boundary")
+    if not source:
+        raise HTTPException(422, "请先手绘或导入本工程红线，再生成区位或范围示意图。")
+    if isinstance(source, dict) and source.get("origin") == "preset_seed":
+        raise HTTPException(422, "当前为教学预设范围。请先手绘、导入红线，或在 AI 助手中确认预设红线。")
+    if not isinstance(source, dict) or source.get("origin") != "explicit_import" or not source.get("revision"):
+        raise HTTPException(409, "无法核实红线来源，请重新导入或确认当前范围。")
+    try:
+        rows = _snapshot(engine, pid, source["revision"])
+    except LayerConflict as exc:
+        raise HTTPException(409, "工程已切换，请刷新后重试。") from exc
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        raise HTTPException(422, "当前工程缺少可用的红线。") from exc
+    if len(rows) != source.get("count"):
+        raise HTTPException(409, "红线数量发生变化，请重新核实当前范围。")
+    frame = gpd.GeoDataFrame(geometry=_decode(rows), crs="EPSG:4326")
     frame = frame.to_crs(frame.estimate_utm_crs())
     min_x, min_y, max_x, max_y = frame.total_bounds
     scale = min(1440 / max(max_x - min_x, 1), 970 / max(max_y - min_y, 1))

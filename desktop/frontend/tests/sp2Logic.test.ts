@@ -36,6 +36,8 @@ test("splitHighlightSpan slices exact character offsets and rejects out-of-bound
 test("ruleStatusLabel and bytesToHex format cleanly", () => {
   assert.equal(ruleStatusLabel("ok"), "满足阈值");
   assert.equal(ruleStatusLabel("blocked"), "触发约束");
+  assert.equal(ruleStatusLabel("advisory"), "仅供参考");
+  assert.equal(ruleStatusLabel("manual_review"), "需人工复核");
   assert.equal(ruleStatusLabel("insufficient_data"), "待核验/缺数据");
   assert.equal(bytesToHex(new Uint8Array([0, 15, 255])), "000fff");
 });

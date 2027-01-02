@@ -33,7 +33,7 @@ from desktop.backend.harness_core.tool_packs import (
     read_layer_features_ro,
     safe_json_loads,
 )
-from desktop.backend.harness_core.tool_packs.statutory import _extract_buildings_for_solver
+from desktop.backend.harness_core.tool_packs.statutory import _extract_buildings_for_solver, _height_method
 from desktop.backend.harness_core.tool_registry import (
     ToolContext,
     ToolDef,
@@ -101,6 +101,7 @@ def _load_workspace_context_buildings_ro(
             "name": str(props.get("name") or f"现状建筑 {raw_id}"),
             "geometry": g,
             "height_m": round(height_m, 3),
+            "height_method": _height_method(props, h, fl, floor_step="floors_x_3m"),
             "floors": floors,
             "role": "context",
             "use_verified": False,
@@ -727,6 +728,7 @@ def _handle_compare_dual_track_sunlight_audit(ctx: ToolContext, args: dict[str, 
         "noon_solar_altitude_deg": track1.get("noon_solar_altitude_deg"),
         "noon_shadow_factor": track1.get("noon_shadow_factor"),
         "sunlight": {k: v for k, v in (track1.get("sunlight") or {}).items() if k != "shadow_geojson"},
+        "assumptions": track1.get("assumptions"),
         "offsite_sunlight": track1.get("offsite_sunlight"),
         "fire_separation": {k: v for k, v in (track1.get("fire_separation") or {}).items() if k != "conflict_geojson"},
         "fire_lane": track1.get("fire_lane"),

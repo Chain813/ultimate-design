@@ -46,7 +46,14 @@ permissions:
   contents: write
 
 jobs:
+  ci:
+    name: Verify the selected release commit
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   check-runtime:
+    needs: [ci]
     name: Check Decoupled Runtime Pack Status (Ubuntu)
     if: |
       inputs.release_mode == 'runtime-only' ||
@@ -83,9 +90,10 @@ jobs:
 
   runtime-pack:
     name: Build & Publish Desktop-Slimmed Python+DuckDB Runtime Pack (Zstd-19)
-    needs: [check-runtime]
+    needs: [ci, check-runtime]
     if: |
       always() && !cancelled() &&
+      needs.ci.result == 'success' &&
       needs.check-runtime.result == 'success' &&
       (inputs.release_mode == 'runtime-only' || needs.check-runtime.outputs.runtime_live != 'true')
     runs-on: windows-latest
@@ -154,6 +162,7 @@ jobs:
           }
 
   skeleton:
+    needs: [ci]
     name: Source Skeleton Archive (Ubuntu)
     if: inputs.release_mode == 'all'
     runs-on: ubuntu-latest
@@ -177,6 +186,7 @@ jobs:
           path: ultimate_design_skeleton.zip
 
   hot-update:
+    needs: [ci]
     name: Lightweight Hot-Update Bundle (Ubuntu)
     if: |
       inputs.release_mode != 'full-only' &&
@@ -268,9 +278,10 @@ jobs:
 
   windows-desktop:
     name: Windows Desktop Release (${{ inputs.runtime_mode }})
-    needs: [check-runtime, runtime-pack]
+    needs: [ci, check-runtime, runtime-pack]
     if: |
       always() && !cancelled() &&
+      needs.ci.result == 'success' &&
       (needs.check-runtime.result == 'success' || needs.check-runtime.result == 'skipped') &&
       (needs.runtime-pack.result == 'success' || needs.runtime-pack.result == 'skipped') &&
       inputs.release_mode != 'hot-only' &&
@@ -485,9 +496,10 @@ jobs:
 
   sync-oss:
     name: Sync to Aliyun Beijing OSS & GitHub Release
-    needs: [hot-update, windows-desktop]
+    needs: [ci, hot-update, windows-desktop]
     if: |
       always() && !cancelled() &&
+      needs.ci.result == 'success' &&
       inputs.release_mode != 'runtime-only' &&
       (needs.hot-update.result == 'success' || needs.hot-update.result == 'skipped') &&
       (needs.windows-desktop.result == 'success' || needs.windows-desktop.result == 'skipped')
@@ -520,6 +532,18 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Verify the release tag before synchronizing existing assets
+        if: inputs.release_mode == 'sync-oss-only'
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 -c 'import runpy; print(runpy.run_path("src/__version__.py")["__version__"])')
+          TAG="${RELEASE_TAG:-v$VERSION}"
+          test "$TAG" = "v$VERSION"
+          git fetch --no-tags origin "refs/tags/$TAG"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
+
       - name: Download built release artifacts
         if: inputs.release_mode != 'sync-oss-only'
         uses: actions/download-artifact@v5
@@ -542,7 +566,11 @@ jobs:
           SHELL_VERSION=$(python3 -c 'import runpy; print(runpy.run_path("src/__version__.py")["__version__"])')
           TAG="${RELEASE_TAG:-v$SHELL_VERSION}"
           if [ "$RELEASE_MODE" = "sync-oss-only" ]; then
-            python3 tools/sync_release_to_oss.py --tag "$TAG" --from-gh-release "$TAG" --workers 12 --prune-old-versions --keep-versions 1 --write-enriched-manifest release-artifacts/hot-update-manifest.json
+            mkdir -p release-artifacts
+            gh release download "$TAG" --dir release-artifacts
+            gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .id)/assets" --jq '.[] | [.digest, .name] | @tsv' > "$RUNNER_TEMP/asset-digests"
+            python3 tools/verify_release_assets.py release-artifacts "$RUNNER_TEMP/asset-digests"
+            python3 tools/sync_release_to_oss.py --tag "$TAG" --dir release-artifacts --workers 12 --prune-old-versions --keep-versions 1 --write-enriched-manifest release-artifacts/hot-update-manifest.json
             python3 tools/sync_release_to_oss.py --check-only --tag "$TAG"
           else
             if [ -f release-artifacts/ultimatedesign-cas-release/channel-stable.json ]; then

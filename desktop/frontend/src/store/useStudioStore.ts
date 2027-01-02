@@ -466,6 +466,14 @@ export interface StudioStoreState {
   refreshJobs: () => Promise<void>;
 }
 
+// UI-only metadata for all mounted-context consumers, including older map widgets.
+// Keep the transport payload and stored GIS dates unchanged.
+function osmDisplayMeta(meta: OsmContextMeta | null): OsmContextMeta | null {
+  if (!meta?.mounted) return null;
+  if (meta.snapshot_date?.trim() || meta.data_year?.trim()) return meta;
+  return { ...meta, snapshot_date: undefined, data_year: "日期未知" };
+}
+
 export const useStudioStore = create<StudioStoreState>((set, get) => ({
   activeStudio: "overview",
   activeInspectorTab: "projects",
@@ -667,13 +675,13 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
 
   setShowOsmContext: (show) => set({ showOsmContext: Boolean(show) }),
 
-  setOsmContextMeta: (meta) => set({ osmContextMeta: meta }),
+  setOsmContextMeta: (meta) => set({ osmContextMeta: osmDisplayMeta(meta) }),
 
   refreshOsmContextStatus: async () => {
     try {
       const res = await apiGet<any>("/api/v1/gis-catalog/context/status");
       if (res && typeof res === "object") {
-        set({ osmContextMeta: res.mounted ? res : null });
+        set({ osmContextMeta: osmDisplayMeta(res) });
       }
     } catch {
       // Ignore if backend is offline or older overlay
@@ -1110,7 +1118,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
           syntax.diagnosis_stamp === scope?.diagnosis_stamp ? syntax : null;
 
         if (osmCtxRes.status === "fulfilled" && osmCtxRes.value) {
-          updates.osmContextMeta = osmCtxRes.value.mounted ? osmCtxRes.value : null;
+          updates.osmContextMeta = osmDisplayMeta(osmCtxRes.value);
         }
 
         set(updates);

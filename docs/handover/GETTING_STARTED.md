@@ -6,15 +6,15 @@
 
 | 方式 | 适合的场景 | 需要准备 |
 | --- | --- | --- |
-| Windows x64 安装器 | 日常使用桌面工作台 | 发布页中的 Setup EXE |
+| Windows x64 安装器 | 日常使用桌面工作台 | 在线安装器或对应版本完整分发包 |
 | 源码 + Electron | 修改程序，调试桌面菜单、文件选择或账号授权 | Python 3.13、Node.js 24、pnpm 11、npm |
 | 源码 + 本机浏览器 | 运行地图、检查接口、调试前端 | 同上，可跳过 Electron 依赖安装 |
 
 ### 使用安装器
 
-1. **国内校园网与个人网络推荐优先使用阿里云北京 OSS 直连**：直接下载仅 **~416 KB** 的原生在线安装器 [UltimateDESIGN-Installer.exe（国内直连）](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/UltimateDESIGN-Installer.exe) 与 [SHA256SUMS.txt](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/v7.4.0/SHA256SUMS.txt)。海外或备用通道可打开 [GitHub Releases](https://github.com/Chain813/ultimate-design/releases) 展开对应版本附件。仅含热更新 ZIP 的发布记录供旧版兼容外壳增量加载，首次安装请直接运行 `UltimateDESIGN-Installer.exe`。
+1. 下载 [Windows 在线安装器](https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/UltimateDESIGN-Installer.exe)，或打开 [GitHub Releases](https://github.com/Chain813/ultimate-design/releases) 选择含安装器的版本。只有热更新 ZIP 时需已有兼容外壳。
 2. 如有同版 `SHA256SUMS.txt`，可在下载目录用 `Get-FileHash -Algorithm SHA256 -Path .\UltimateDESIGN-Installer.exe` 核对摘要。
-3. 运行 `UltimateDESIGN-Installer.exe`，自由选择安装盘符与目录（默认优先推荐非系统盘如 `D:\UltimateDESIGN`，支持中文路径），点击「立即安装」即自动检查剩余空间并 5 路并发直连阿里云北京 OSS（失败自动回退 GitHub Releases，支持 HTTP Range 断点续传与同目录本地 `.tar.zst` 离线包识别），一次性拉取并 Zstd 流式解压全部外壳分层（128.8 MB）与精简 Python 3.13 + DuckDB 空间算力底座（320.2 MB，合计约 **449 MB**）。安装完成即**直达三维工作台**（无需等待片头动画或二次下载运行时），此后永久离线可用。
+3. 选择安装目录，预留外壳、运行时、下载缓存和工程所需空间。安装用时由网络和磁盘决定。离线环境需提前备好与安装器匹配的完整分层文件，云模型和在线取数另需联网。
 
 ### 从源码启动
 
@@ -44,6 +44,10 @@ npm --prefix desktop/electron ci
 
 上述检查不要求配置云模型。需要模型时，按 `Ctrl+,` 分别设置文本和生图服务。文本可选 UrbanDraw、DeepSeek、通义千问、OpenAI 兼容接口或[本地 Ollama](OLLAMA_GUIDE.md)。图像和视频配置见[画室指南](AIGC_STUDIO_GUIDE.md)。请先查看[数据与网络说明](DATA_SOURCES.md)。原生文件选择、系统浏览器账号授权、热更新和副屏管理依赖 Electron，浏览器中的行为会有所不同。
 
+## 第一次交给 Agent 做什么
+
+按 `Ctrl+K` 搜索「打开规划智能体编排工作站」。在「自主规划 Agent」选择「只读勘察」，请它列出当前工程、红线来源、道路条数和缺失图层，和刚才的人工检查比对。需要配置文本模型，云端调用可能收费。接着做[选址比较](AGENT_GUIDE.md)。
+
 ## 升级与保留工程
 
-关掉工作台后备份[工程与输出目录](DATA_SOURCES.md)。在桌面设置中找到「版本与更新」，可查看当前槽位版本、检查更新或切换启动时自动检查。桌面端默认优先连接**阿里云北京 OSS 国内直连源**（A/B 分层频道 `https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/cas/channel-stable.json` 与兼容热更清单 `https://geodatachain.oss-cn-beijing.aliyuncs.com/releases/hot-update-manifest.json`），主源不可达时自动回退至 GitHub Releases。采用新架构安装后，无论前端、后端、Rust 网关还是 Electron 外壳更新，均会在后台静默仅拉取变动分层（日常仅 **~7.4 MB**），未变分层通过 **NTFS 硬链接 0 字节复用**进新槽位，100% SHA-256 校验就绪后只需点击「重启并自动更新」即可 **1–2 秒完成 A/B 原子切换**（连续启动异常时自动 1 毫秒回滚旧槽）；旧版 NSIS 安装用户点一次端内更新也会原地静默迁移至 A/B 架构，无需手动重选盘符。遇到问题时记录外壳和补丁版本，见[排错指南](FAQ.md)。
+关掉工作台后备份[工程与输出目录](DATA_SOURCES.md)。在「设置 → 版本与更新」核对外壳与已加载更新。重启后检查实际版本和原工程。遇到异常时记录版本、安装方式与报错，见[排错指南](FAQ.md)。

@@ -1124,10 +1124,8 @@ def resolve_effective_planning_conditions(
     if isinstance(folder, (str, Path)) and project_id:
         folder_path = Path(folder)
         if folder_path.is_dir():
-            try:
-                locked = PlanningConditionsLedgerStore(folder_path, str(project_id)).get_locked()
-            except StoreError:
-                locked = None
+            # A failed ledger read must never silently relax a locked project.
+            locked = PlanningConditionsLedgerStore(folder_path, str(project_id)).get_locked()
 
     if locked is None:
         return base, unlocked_meta

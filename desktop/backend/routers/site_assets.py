@@ -516,6 +516,7 @@ def run_assets_quality_check(*, include_layers: bool = False) -> list[dict[str, 
     project_id = get_active_project_id()
     counts = _project_asset_counts(project_id)
     engine = get_spatial_engine_v2()
+    provenance = engine.load_stage_bus_flat(project_id)
     categories = list(DATA_CATEGORIES)
     if include_layers:
         categories.extend(_extra_layers(counts))
@@ -608,7 +609,20 @@ def run_assets_quality_check(*, include_layers: bool = False) -> list[dict[str, 
             check_status, quality_score, detail_str = "pass", "A", "几何有效，坐标在 WGS84 范围内"
         else:
             check_status, quality_score, detail_str = "unchecked", "未评定", "已挂载，未进行完整几何校验"
+        layer_id = "plots" if cid == "key_plots" else cid
+        meta = provenance.get(f"00_layer_source_{layer_id}")
+        kind, label = "unknown", "来源未核实"
+        if isinstance(meta, dict) and record_count and meta.get("count") == record_count:
+            if meta.get("confirmed_by_user") and meta.get("confirmed_from") == "preset_seed":
+                kind, label = "confirmed_preset", "已确认教学预设"
+            elif meta.get("origin") == "preset_seed":
+                kind, label = "preset_seed", "教学预设"
+            elif meta.get("origin") == "explicit_import" or meta.get("file"):
+                kind, label = "imported", "有导入记录"
         results.append({
+            "source_kind": kind,
+            "source_label": label,
+            "quality_scope": "geometry" if cid in _GEOMETRY else "file",
             "id": cid,
             "title": cat.get("title") or cat.get("name", ""),
             "required": bool(cat.get("required", False)),

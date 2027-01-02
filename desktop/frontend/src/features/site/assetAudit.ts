@@ -68,7 +68,11 @@ export function readQuality(raw: unknown, projectId: string) {
       tone = "ok"; label = "通过";
     }
     return {id, name, count:n, ratio, tone, label, crs:text(row.crs),
-      message: issues || text(row.message) || text(row.details)};
+      message: [
+        issues || text(row.message) || text(row.details),
+        n ? text(row.source_label) : "",
+        n && row.quality_scope === "geometry" ? "仅检查几何与坐标，精度和时效需另核" : "",
+      ].filter(Boolean).join(" · ")};
   });
   const overall = text(r.overall_status).toUpperCase();
   const failed = result.filter(x => x.tone === "err").length;

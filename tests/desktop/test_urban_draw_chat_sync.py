@@ -258,7 +258,7 @@ def test_sanitize_studio_and_copilot_strip_all_local_os_paths_and_inline_base64(
         "title": r"C:\Users\alice\Desktop\方案一",
         "style_anchor": {
             "turn_id": "nb_turn_1",
-            "image_path": r"E:\AI-based-project\urban-platform\output\nano_banana\outputs\nb_turn_1.png",
+            "image_path": r"E:\example-studio\course-project\output\nano_banana\outputs\nb_turn_1.png",
             "image_url": "/output/nano_banana/outputs/nb_turn_1.png",
             "label": r"/Users/alice/anchor.png 砖石立面",
         },
@@ -274,7 +274,7 @@ def test_sanitize_studio_and_copilot_strip_all_local_os_paths_and_inline_base64(
                 "image_size": "2K",
                 "aspect_ratio": "16:9",
                 "strict_gis_anchor": True,
-                "image_path": r"E:\AI-based-project\urban-platform\output\nano_banana\outputs\nb_turn_1.png",
+                "image_path": r"E:\example-studio\course-project\output\nano_banana\outputs\nb_turn_1.png",
                 "source_before_path": r"C:\Users\alice\before.png",
                 "layer_paths": [r"C:\tmp\l0.png", r"C:\tmp\l1.png"],
                 "svg_path": r"C:\tmp\vec.svg",

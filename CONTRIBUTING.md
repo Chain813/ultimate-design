@@ -2,6 +2,10 @@
 
 [项目首页](README.md) · [工作台架构](docs/handover/ARCHITECTURE.md) · [工程规范](SKILLS.md) · [Agent 规则](AGENTS.md) · [安全报告](SECURITY.md)
 
+## 规划任务变更如何验收
+
+先用一个可复现的工程说明输入、受影响对象、审批路径、写入目标和缺数时的结果。新增耗时工具要验证取消、超时和重复提交。注册表变化后执行 `python -m tools.agent_tool_catalog --write`，复核[工具目录](docs/HARNESS_MODULES.md)和[任务教程](docs/handover/AGENT_GUIDE.md)。提交前按 [AGENTS.md](AGENTS.md) 第 6 条运行完整门禁。发布工作流会复用同一提交的 CI。
+
 ## 先确定改动位置
 
 | 需求 | 先看哪里 |

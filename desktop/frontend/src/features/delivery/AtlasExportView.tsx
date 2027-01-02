@@ -375,7 +375,7 @@ export function AtlasExportView({ active, openTask, inspectorTarget: drawer, tar
   const source = a3SourcePath ? "已选底图：" + a3SourcePath.split(/[\\/]/).pop()
     : demo ? canCompose ? "示范工程研究范围图" : "请先渲染所选示范单图"
     : !baseMap ? "需选择本机成图，红线不能代替专题内容"
-    : noBoundary ? "请先导入红线，或选择已有底图" : "工程红线示意，生成时校验";
+    : noBoundary ? "请先导入红线，或选择已有底图" : "使用已核实的工程红线。教学预设请先在 AI 助手中确认，或手绘、导入红线。";
   const scaleLabel = !a3SourcePath ? "示意图" : currentDrawing.scale;
   let draft: string | undefined;
   let issue = "";
