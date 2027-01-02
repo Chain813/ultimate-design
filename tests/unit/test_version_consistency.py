@@ -37,3 +37,11 @@ def test_release_workflow_enforces_pure_semver_without_hot_suffix():
     assert '[[ "$BVER" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]]' in workflow_text
     assert 'test "$BVER" = "$SHELL_VERSION"' in workflow_text
     assert "MIN_SHELL_VERSION" in workflow_text
+
+
+def test_desktop_window_title_uses_dynamic_version_without_stale_v73():
+    electron_main = (ROOT / "desktop/electron/main.cjs").read_text(encoding="utf-8")
+    frontend_html = (ROOT / "desktop/frontend/index.html").read_text(encoding="utf-8")
+    assert "UltimateDESIGN v7.3 Studio" not in electron_main
+    assert "UltimateDESIGN v7.3 Studio" not in frontend_html
+    assert "getStudioWindowTitle" in electron_main
