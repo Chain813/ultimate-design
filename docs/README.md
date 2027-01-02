@@ -10,6 +10,7 @@
 | --- | --- |
 | 了解各模块能力、权限边界与 15 包 / 88 项智能体工具 | [模块功能与边界约束](HARNESS_MODULES.md) → [本地 DCC 桥接](../tools/dcc_bridges/README.md) → [功能边界](ROADMAP_AND_STATUS.md) |
 | 找入口、快捷键或阶段编号 | [工作室手册](handover/USER_GUIDE.md) → [工作流与阶段表](WORKFLOW.md) → [术语表](GLOSSARY.md) |
+| 按真实规划课题串起 103 项工具与资料规范 | [专题工作流总览](workflows/README.md) → [国土空间与控规](workflows/01_territorial_spatial_planning_framework.md) · [城市更新叙事](workflows/02_sasaki_narrative_and_urban_renewal_workflow.md) · [动态体检与生活圈](workflows/03_urban_health_and_15min_life_circle_workflow.md) · [SU 白模协同](workflows/04_sketchup_white_model_and_dcc_workflow.md) |
 | 导入 GIS、下载底图或提取建筑 | [建库教程](handover/NEW_SITE_TUTORIAL.md) → [字段与坐标检查](practitioner/DATA_PREPARATION_WORKFLOW.md) → [数据来源与存储](handover/DATA_SOURCES.md) |
 | 接入文本模型、生成图像或视频 | [地段生形与 Nano Banana](handover/AIGC_STUDIO_GUIDE.md) · [账号和隐私](../SECURITY.md) · [旧版 Ollama 参考](handover/OLLAMA_GUIDE.md) |
 | 组织研究和课程作业 | [可复核的选题](handover/THESIS_TOPICS.md) → [课程与毕设成果](handover/THESIS_GUIDE.md) → [引用与检索](handover/REFERENCES.md) |
